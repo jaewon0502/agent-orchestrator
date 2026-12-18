@@ -1798,14 +1798,18 @@ class ScheduleMixin:
 
     def _stop_target(self, card: Card, kind: str | None) -> CardState:
         """Where a stopped attempt's card goes. A person's stop keeps it STOPPED only
-        while that stop is still in force: a resume that came before the worker had
-        exited already lifted it, and nothing else would wake the card."""
+        while that stop is still in force, or still on its way to its record: a resume
+        that came before the worker had exited already lifted it, and nothing else would
+        wake the card."""
         from orch.manager.core import CANCEL, STOP_ALL, STOP_CARD
 
         if kind == CANCEL:
             return CardState.CANCELLED
         if kind in (STOP_ALL, STOP_CARD) and (
-            self.full_stop() or self.stop_file_present() or self.card_stopped(card.id)
+            self.full_stop()
+            or self.stop_file_present()
+            or self.card_stopped(card.id)
+            or self.stop_waiting(kind, card.id)
         ):
             return CardState.STOPPED
         return CardState.READY

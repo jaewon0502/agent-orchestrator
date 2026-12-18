@@ -466,6 +466,10 @@ class Manager(ScheduleMixin, CheckMixin, JudgeMixin, MergeMixin, OpsMixin, Recov
         self._lock_fd: int | None = None
         self._server: HumanServer | None = None
         self._main_thread: threading.Thread | None = None
+        #: Stops that told the attempts off the main thread and wait in the human queue for
+        #: their record (``_stop_off_main``), by request: their scope and target.
+        self._stops_waiting: dict[int, tuple[str, str | None]] = {}
+        self._stops_waiting_lock = threading.Lock()
         self._stopping = threading.Event()
         self._closed = False
         self._started = False
@@ -699,9 +703,15 @@ class Manager(ScheduleMixin, CheckMixin, JudgeMixin, MergeMixin, OpsMixin, Recov
                 req, ctx, fut = self._human_q.get_nowait()
             except queue.Empty:
                 return
-            if not fut.set_running_or_notify_cancel():
-                continue
-            fut.set_result(self._dispatch_op(req, ctx))
+            try:
+                if not fut.set_running_or_notify_cancel():
+                    continue
+                fut.set_result(self._dispatch_op(req, ctx))
+            finally:
+                # A stop told off the main thread is recorded now, or refused: from here
+                # the store says whether it is in force.
+                with self._stops_waiting_lock:
+                    self._stops_waiting.pop(id(req), None)
 
     def spawn(self, name: str, fn: Callable[..., None], *args: Any) -> None:
         """Run ``fn(*args)`` on a worker thread; ``fn`` posts its own result callback."""
@@ -794,6 +804,10 @@ class Manager(ScheduleMixin, CheckMixin, JudgeMixin, MergeMixin, OpsMixin, Recov
 
     def _stop_off_main(self, request: Request, peer_ctx: PeerContext) -> Response:
         scope, target = request.args.get("scope", "all"), request.args.get("target")
+        # In force before any attempt hears of it: a worker that exits before the main loop
+        # records the stop keeps its card stopped (``stop_waiting``).
+        with self._stops_waiting_lock:
+            self._stops_waiting[id(request)] = (scope, target)
         told = self.stop_running(scope, target)
         fut = self._submit(request, peer_ctx)
         try:
@@ -1079,6 +1093,22 @@ class Manager(ScheduleMixin, CheckMixin, JudgeMixin, MergeMixin, OpsMixin, Recov
         except OSError:
             return False
         return stat.S_ISREG(st.st_mode)
+
+    def card_stop_waiting(self, card_id: str) -> bool:
+        """A full stop or a stop of ``card_id`` told the attempts off the main thread and
+        still waits in the human queue for its record. Other cards and offering/vendor
+        stops do not hold ``card_id`` stopped."""
+        with self._stops_waiting_lock:
+            waiting = list(self._stops_waiting.values())
+        return any(scope == "all" or (scope == "card" and target == card_id) for scope, target in waiting)
+
+    def stop_waiting(self, kind: str, card_id: str) -> bool:
+        """A person's stop that told the attempts off the main thread and waits in the human
+        queue for its record (``_stop_off_main``): for either human stop kind (``STOP_ALL``
+        or ``STOP_CARD``), a waiting full stop or a waiting stop of this card holds it
+        stopped even if a second stop changed scope. The results are drained before the human
+        requests, so a worker that exits at once is finished before its stop is recorded."""
+        return kind in (STOP_ALL, STOP_CARD) and self.card_stop_waiting(card_id)
 
     def card_stopped(self, card_id: str, stops: list[store.Stop] | None = None) -> bool:
         stops = self.stops() if stops is None else stops

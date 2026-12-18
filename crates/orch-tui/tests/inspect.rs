@@ -62,6 +62,28 @@ fn request(name: &str) -> ActionRequest {
 }
 
 #[test]
+fn settings_validate_cli_rows_without_requesting_a_new_report() {
+    for field in ["valid", "harness", "tiers"] {
+        let mut data = scenario();
+        let mut entry = cli("codex");
+        match field {
+            "harness" => entry["harness"] = json!("  "),
+            "tiers" => entry["model_tiers"] = json!(-1),
+            _ => {}
+        }
+        data["queries"] = json!({"settings":{"rows":[],"clis":[entry],"promote":[]}});
+        let mut link = connected(data);
+        if field == "valid" {
+            assert_eq!(link.settings().unwrap().clis[0].harness, "codex");
+        } else {
+            assert_eq!(link.settings(), Err(LinkError::Protocol), "{field}");
+            assert!(link.snapshot().is_none());
+        }
+        assert!(link.client_mut().requests().is_empty());
+    }
+}
+
+#[test]
 fn a_recheck_cannot_silently_report_another_cli() {
     let mut data = scenario();
     data["responses"][0]["response"]["result"]["detect"]["harness"] = json!("agy");
@@ -244,5 +266,27 @@ fn impossible_counts_or_ratios_never_reach_the_caller() {
         assert_eq!(result, Err(LinkError::Protocol), "{field}");
         assert!(link.snapshot().is_none());
         assert!(link.client_mut().requests().is_empty());
+    }
+}
+
+#[test]
+fn a_recheck_cannot_accept_a_request_and_report_an_error_at_once() {
+    for refused in [false, true] {
+        let mut data = scenario();
+        let reply = &mut data["responses"][0]["response"];
+        *reply = json!({"request_id":"","status":"accepted"});
+        if refused {
+            reply["error"] = json!({"code":"refused","message":{"key":"error.refused"}});
+        }
+        let mut link = connected(data);
+        let result = link.recheck_cli("check".into(), "codex");
+        if refused {
+            assert_eq!(result, Err(LinkError::Protocol));
+            assert!(link.snapshot().is_none());
+        } else {
+            assert_eq!(result.unwrap().status, ActionStatus::Accepted);
+            assert!(link.writable());
+        }
+        assert_eq!(link.client_mut().requests().len(), 1);
     }
 }

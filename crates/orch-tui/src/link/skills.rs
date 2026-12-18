@@ -12,18 +12,23 @@ fn selectable(skill: &PersonalSkill) -> bool {
     matches!(skill.state, SkillState::Pending | SkillState::Changed)
 }
 
+// Both queries describe one catalog. Validate each against its own contents.
+pub(super) fn valid_catalog(skills: &[PersonalSkill]) -> bool {
+    let mut seen = HashSet::new();
+    skills.iter().all(|s| {
+        parse_id(&s.skill_id, Some(Kind::Skill)).is_ok_and(|(_, n)| seen.insert(n))
+            && s.size_bytes >= 0
+            && s.sha256.len() == 64
+            && s.sha256.bytes().all(|b| b.is_ascii_hexdigit())
+    })
+}
+
 impl<C: EngineClient> EngineLink<C> {
     /// Read metadata only. The engine owns scanning and hashing the user's files.
     pub fn skills(&mut self) -> Result<Vec<PersonalSkill>, LinkError> {
         let reply = self.query("skills", &json!({}))?;
-        let mut seen = HashSet::new();
         if let Ok(skills) = serde_json::from_value::<Vec<PersonalSkill>>(reply)
-            && skills.iter().all(|s| {
-                parse_id(&s.skill_id, Some(Kind::Skill)).is_ok_and(|(_, n)| seen.insert(n))
-                    && s.size_bytes >= 0
-                    && s.sha256.len() == 64
-                    && s.sha256.bytes().all(|b| b.is_ascii_hexdigit())
-            })
+            && valid_catalog(&skills)
         {
             return Ok(skills);
         }

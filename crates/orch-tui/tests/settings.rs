@@ -59,6 +59,112 @@ const LOWER: &str = "confirm.setting.quota.human_reserve_pct.lower";
 const RAISE: &str = "confirm.setting.credits.api_daily_cap_usd.raise";
 
 #[test]
+fn scalar_prompts_can_name_the_setting_or_the_requested_change() {
+    use SettingKey as K;
+    let text = |value: &str| Scalar::Str(value.into());
+    for (key, old, new, suffix) in [
+        (
+            K::ApprovalDefault,
+            text("review_important"),
+            text("auto"),
+            "auto",
+        ),
+        (
+            K::RunMode,
+            text("unattended"),
+            text("foreground"),
+            "foreground",
+        ),
+        (
+            K::AllowApiFallback,
+            Scalar::Bool(false),
+            Scalar::Bool(true),
+            "on",
+        ),
+        (
+            K::CreditsApiUseWhen,
+            text("after_subscription"),
+            text("always"),
+            "always",
+        ),
+        (K::LandingDefault, text("draft_pr"), text("main"), "main"),
+        (K::SeedGuardrails, text("strict"), text("light"), "light"),
+        (K::SeedGuardrails, text("light"), text("off"), "off"),
+    ] {
+        let rows = json!([row(key, old, new.clone(), "weaken")]);
+        let request = change(key, new);
+        for name in [
+            format!("setting.{}", key.as_str()),
+            format!("confirm.setting.{}.{suffix}", key.as_str()),
+        ] {
+            let mut link = with_label(rows.clone(), "needs_confirm", true, json!({"key":name}));
+            let now = link.snapshot().unwrap().at;
+            assert_eq!(
+                link.act(&request).unwrap().status,
+                ActionStatus::NeedsConfirm
+            );
+            assert_eq!(
+                link.confirm("set", "ack".into(), now).unwrap().status,
+                ActionStatus::Done
+            );
+        }
+    }
+}
+
+fn reject_prompt(key: SettingKey, old: Scalar, new: Scalar, label: Value) {
+    let rows = json!([row(key, old, new.clone(), "weaken")]);
+    let request = change(key, new);
+    let mut link = with_label(rows, "needs_confirm", true, label.clone());
+    let now = link.snapshot().unwrap().at;
+    assert_eq!(link.act(&request), Err(LinkError::Protocol), "{label}");
+    assert!(link.challenge().is_none() && link.snapshot().is_none());
+    assert!(link.confirm("set", "ack".into(), now).is_err());
+    assert_eq!(link.client_mut().requests(), &[request]);
+}
+
+#[test]
+fn a_confirmation_cannot_describe_a_different_choice() {
+    for (value, label) in [("off", "light"), ("light", "off")] {
+        reject_prompt(
+            SettingKey::SeedGuardrails,
+            Scalar::Str("strict".into()),
+            Scalar::Str(value.into()),
+            json!({"key":format!("confirm.setting.seed.guardrails.{label}")}),
+        );
+    }
+    reject_prompt(
+        SettingKey::AllowApiFallback,
+        Scalar::Bool(true),
+        Scalar::Bool(false),
+        json!({"key":"confirm.setting.credits.allow_api_fallback.on"}),
+    );
+    reject_prompt(
+        SettingKey::UiMouse,
+        Scalar::Bool(false),
+        Scalar::Bool(true),
+        json!({"key":"confirm.setting.credits.allow_api_fallback.on"}),
+    );
+}
+
+#[test]
+fn a_scalar_prompt_cannot_name_another_setting_or_supply_extra_arguments() {
+    for label in [
+        json!({"key":"setting.ui.mouse"}),
+        json!({"key":"confirm.undo_goal"}),
+        json!({"key":"action.settings_set.label","args":{"value":"strict"}}),
+        json!({"key":"setting.seed.guardrails","args":{"value":"strict"}}),
+        json!({"key":"confirm.setting.seed.guardrails.off","text_args":{"extra":{"text":"note","origin":"human","tainted":false}}}),
+    ] {
+        reject_prompt(
+            SettingKey::SeedGuardrails,
+            Scalar::Str("strict".into()),
+            Scalar::Str("off".into()),
+            label,
+        );
+    }
+}
+
+#[test]
 fn numeric_setting_prompts_show_the_requested_amount() {
     for (key, old, new, label) in [
         (
@@ -126,16 +232,8 @@ fn numeric_setting_prompts_reject_misleading_amounts_before_confirmation() {
             ],
         ),
     ] {
-        let rows = json!([row(key, old, new.clone(), "weaken")]);
-        let request = change(key, new);
         for label in labels {
-            let mut link = with_label(rows.clone(), "needs_confirm", true, label.clone());
-            let now = link.snapshot().unwrap().at;
-            assert_eq!(link.act(&request), Err(LinkError::Protocol), "{label}");
-            assert!(link.challenge().is_none());
-            assert!(link.snapshot().is_none());
-            assert!(link.confirm("set", "ack".into(), now).is_err());
-            assert_eq!(link.client_mut().requests(), std::slice::from_ref(&request));
+            reject_prompt(key, old.clone(), new.clone(), label);
         }
     }
 }
