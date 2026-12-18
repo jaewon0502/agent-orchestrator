@@ -997,7 +997,7 @@ pub(super) fn advance(
     python: Option<&Path>,
     mut finish: Option<ReviewMode<'_>>,
 ) -> Result<Turn> {
-    let pump = match &mut finish {
+    let mut pump = match &mut finish {
         Some(ReviewMode::Resident { pump, .. }) => pump.take(),
         _ => None,
     };
@@ -1065,7 +1065,14 @@ pub(super) fn advance(
         .map(|_| applied::routes(conn, kind_str(c.spec.kind)))
         .transpose()?;
     let full_test = full_test(conn, repo)?;
-    let local = python.map(|path| runner(paths, path)).transpose()?;
+    // The preflight starts Python, which a loaded host can hold for seconds: people are
+    // answered meanwhile, as during the checks themselves.
+    let local = match python {
+        Some(path) => Some(super::ports::aside(pump.as_deref_mut(), conn, || {
+            runner(paths, path)
+        })?),
+        None => None,
+    };
     let place = match (&local, &config) {
         (Some(local), Some(config)) => Some(readiness::Place::local(local, &config.snapshot)),
         (None, None) => {

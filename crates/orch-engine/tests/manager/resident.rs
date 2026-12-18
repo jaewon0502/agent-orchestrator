@@ -1,6 +1,7 @@
 //! Drive real manager transitions while the test controls when each worker returns.
 
 use std::cell::RefCell;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use orch_engine::admission::{MAC_PERIOD_S, MAX_WAIT_S, Mode, STABLE_S, prior_peak};
@@ -2359,13 +2360,19 @@ fn a_person_is_answered_while_a_check_runs() {
 
 #[test]
 fn a_person_is_answered_while_a_merge_recheck_runs() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
+    /// How many times the test has run: each run adds a line.
+    fn count(runs: &Path) -> usize {
+        fs::read_to_string(runs).map_or(0, |s| s.lines().count())
+    }
     /// Passes, after marking the attempt's own check flaky so that the merge
-    /// cannot reuse it and runs the recheck.
-    struct Flaky(std::path::PathBuf);
+    /// cannot reuse it and runs the recheck. It notes the runs so far: the recheck's is next.
+    struct Flaky(PathBuf, PathBuf, Arc<AtomicUsize>);
     impl orch_engine::manager::ports::LiveJudge for Flaky {
         fn try_judge(&mut self, _: Review<'_>, _: &str) -> Result<Verdict, WorkerFailure> {
+            self.2.store(count(&self.1), Ordering::SeqCst);
             let conn = orch_store::open(&self.0).unwrap();
             let marked = conn
                 .execute(
@@ -2392,11 +2399,13 @@ fn a_person_is_answered_while_a_merge_recheck_runs() {
         },
     });
     let f = Registered::with_card(spec);
-    let tree = one_file(
-        &f.git,
-        "test_slow.py",
-        b"import time\n\ndef test_slow():\n    time.sleep(2)\n",
+    // The pause goes once the recheck's own process runs.
+    let runs = f.paths.root.join("test-runs");
+    let test = format!(
+        "import time\n\ndef test_slow():\n    with open({:?}, 'a') as runs:\n        runs.write('run\\n')\n    time.sleep(2)\n",
+        runs.to_str().unwrap()
     );
+    let tree = one_file(&f.git, "test_slow.py", test.as_bytes());
     let initial = f.git.commit_for_tree(&tree, None).unwrap();
     f.git.set_ref(MAIN, &initial).unwrap();
     let pool = Script::default();
@@ -2409,6 +2418,8 @@ fn a_person_is_answered_while_a_merge_recheck_runs() {
     pool.finish(0, pool.run(0, &f, Action::Write));
     let socket = f.paths.human_socket();
     let db = f.paths.db();
+    let judged = Arc::new(AtomicUsize::new(0));
+    let mut flaky = Flaky(f.paths.db(), runs.clone(), Arc::clone(&judged));
     let person = std::thread::spawn(move || {
         let conn = orch_store::open(&db).unwrap();
         let deadline = Instant::now() + Duration::from_secs(60);
@@ -2416,10 +2427,13 @@ fn a_person_is_answered_while_a_merge_recheck_runs() {
             assert!(Instant::now() < deadline, "the merge never started");
             std::thread::sleep(Duration::from_millis(10));
         }
+        while count(&runs) <= judged.load(Ordering::SeqCst) {
+            assert!(Instant::now() < deadline, "the recheck never started");
+            std::thread::sleep(Duration::from_millis(10));
+        }
         let started = Instant::now();
         (ask(&socket, &act_line("pause")), started.elapsed())
     });
-    let mut flaky = Flaky(f.paths.db());
     resident.step(&mut flaky).unwrap();
     let (pause, took) = person.join().unwrap();
     assert_eq!(pause["result"]["status"], "done", "{pause}");
@@ -2666,11 +2680,14 @@ fn a_card_stopped_while_its_check_runs_keeps_its_place_and_is_checked_after_the_
         },
     });
     let mut f = Registered::with_card(spec);
-    let tree = one_file(
-        &f.git,
-        "test_slow.py",
-        b"import time\n\ndef test_slow():\n    time.sleep(2)\n",
+    // The stop goes once the check's own process runs, so it is answered while the check
+    // runs, whatever the host took to prepare it.
+    let mark = f.paths.root.join("check-started");
+    let test = format!(
+        "import pathlib, time\n\ndef test_slow():\n    pathlib.Path({:?}).touch()\n    time.sleep(2)\n",
+        mark.to_str().unwrap()
     );
+    let tree = one_file(&f.git, "test_slow.py", test.as_bytes());
     let initial = f.git.commit_for_tree(&tree, None).unwrap();
     f.git.set_ref(MAIN, &initial).unwrap();
     let pool = Script::default();
@@ -2684,11 +2701,9 @@ fn a_card_stopped_while_its_check_runs_keeps_its_place_and_is_checked_after_the_
     resident.step(&mut judge).unwrap();
     pool.finish(0, pool.run(0, &f, Action::Write));
     let socket = f.paths.human_socket();
-    let db = f.paths.db();
     let person = std::thread::spawn(move || {
-        let conn = orch_store::open(&db).unwrap();
         let deadline = Instant::now() + Duration::from_secs(30);
-        while read::get_card(&conn, CARD).unwrap().unwrap().state != "checking" {
+        while !mark.exists() {
             assert!(Instant::now() < deadline, "the check never started");
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -2732,6 +2747,147 @@ fn a_card_stopped_while_its_check_runs_keeps_its_place_and_is_checked_after_the_
     assert_eq!(checked(&f), 1);
     assert!(judge.results.is_empty());
     assert_eq!(row(&f, CARD).state, "merged");
+}
+
+/// A Python that, while `slow` exists, marks `started` and then waits 2 s before it runs:
+/// each preflight of the check environment takes that long.
+fn slow_python(dir: &Path, python: &Path) -> (PathBuf, PathBuf, PathBuf) {
+    let wrapper = dir.join("python3");
+    let (slow, started) = (dir.join("slow"), dir.join("started"));
+    fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nif [ -e '{}' ]; then touch '{}'; sleep 2; fi\nexec '{}' \"$@\"\n",
+            slow.display(),
+            started.display(),
+            python.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+    (wrapper, slow, started)
+}
+
+/// Waits for `started`, then sends `line` and returns the answer with the time it took. The
+/// preflight is fast again once the person is answered.
+fn ask_when_started(
+    socket: PathBuf,
+    started: PathBuf,
+    slow: PathBuf,
+    line: String,
+) -> std::thread::JoinHandle<(serde_json::Value, std::time::Duration)> {
+    use std::time::{Duration, Instant};
+
+    std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !started.exists() {
+            assert!(Instant::now() < deadline, "the preflight never started");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let at = Instant::now();
+        let answer = ask(&socket, &line);
+        let took = at.elapsed();
+        fs::remove_file(&slow).unwrap();
+        (answer, took)
+    })
+}
+
+#[test]
+fn a_card_stopped_while_its_check_environment_is_probed_is_answered_at_once() {
+    use std::time::Duration;
+
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let (wrapper, slow, started) = slow_python(dir.path(), &python);
+    let mut spec = chore(CARD);
+    spec.done_criteria.push(DoneCriterion {
+        runner: "pytest".into(),
+        argv: vec!["pytest".into(), "test_ok.py".into()],
+        expect: Expect {
+            tests_min: 1,
+            failed: 0,
+            skipped: 0,
+        },
+    });
+    let mut f = Registered::with_card(spec);
+    let tree = one_file(&f.git, "test_ok.py", b"def test_ok():\n    pass\n");
+    let initial = f.git.commit_for_tree(&tree, None).unwrap();
+    f.git.set_ref(MAIN, &initial).unwrap();
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    judge.results.push_back(pass());
+    let clock = Manual(Cell::new(Fixed.now()));
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &wrapper, &pool, &mut measure, &clock).unwrap();
+    resident.serve_humans(operate()).unwrap();
+    resident.step(&mut judge).unwrap();
+    pool.finish(0, pool.run(0, &f, Action::Write));
+    // The worker is done: the next step saves its result and then probes the environment of
+    // the check, slowly.
+    fs::write(&slow, "").unwrap();
+    let person = ask_when_started(
+        f.paths.human_socket(),
+        started,
+        slow,
+        scoped_stop("r-1", "card", CARD),
+    );
+    resident.step(&mut judge).unwrap();
+    let (stop, took) = person.join().unwrap();
+    assert_eq!(stop["result"]["status"], "done", "{stop}");
+    assert!(took < Duration::from_secs(1), "{took:?}");
+    // As for a stop during the check: the card stays and nothing counts.
+    assert_eq!(row(&f, CARD).state, "checking");
+    let checked = |f: &Registered| -> i64 {
+        f.conn
+            .query_row(
+                "SELECT count(*) FROM check_results WHERE purpose='attempt'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(checked(&f), 0);
+    assert!(work::open_strikes(&f.conn, "L1").unwrap().is_empty());
+    assert_eq!(judge.results.len(), 1);
+    orch_store::write(&mut f.conn, |tx| {
+        clear_stop(tx, StopScope::Card, Some(CARD), Fixed.now())
+    })
+    .unwrap();
+    clock.0.set(Fixed.now() + 11.);
+    resident.step(&mut judge).unwrap();
+    assert_eq!(checked(&f), 1);
+    assert_eq!(row(&f, CARD).state, "merged");
+}
+
+#[test]
+fn a_person_is_answered_while_the_dispatch_probes_the_environment() {
+    use std::time::Duration;
+
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let (wrapper, slow, started) = slow_python(dir.path(), &python);
+    let f = Registered::new();
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &wrapper, &pool, &mut measure, &Fixed).unwrap();
+    resident.serve_humans(operate()).unwrap();
+    fs::write(&slow, "").unwrap();
+    let person = ask_when_started(f.paths.human_socket(), started, slow, act_line("pause"));
+    resident.step(&mut judge).unwrap();
+    let (pause, took) = person.join().unwrap();
+    assert_eq!(pause["result"]["status"], "done", "{pause}");
+    assert!(took < Duration::from_secs(1), "{took:?}");
+    // The pause answered during the preflight holds the dispatch.
+    assert!(control::paused(&f.conn).unwrap());
+    assert!(pool.starts.borrow().is_empty());
+    assert_eq!(pool.binds.get(), 0);
 }
 
 #[test]
