@@ -27,7 +27,7 @@
 //! A missing `python3` or an unimportable reference fails the test with the reason: it never
 //! skips.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -82,7 +82,7 @@ const WHY: &[(&str, &str)] = &[
          manager/applied.rs reads snapshots",
     ),
     (
-        "GA-3",
+        "GA-7",
         "DESIGN.md §32.2: policy.toml takes the v5 keys the screens' settings use ([approval], \
          [run], [landing], [quality], [seed], ui.locale, ui.mouse, ui.autocomplete, \
          alerts.desktop, alerts.tab_title_badge, quota.save_order, the v5 [credits] keys, \
@@ -350,7 +350,7 @@ const DEPARTURES: &[(&str, &str, &str, &[&str])] = &[
         &["routes.toml roles.test.offerings[1].route api_route"],
     ),
     (
-        "GA-3",
+        "GA-7",
         sc::POLICY,
         "[approval]\ndefault = \"auto\"\n[run]\nmode = \"unattended\"\n[landing]\ndefault = \"main\"\n\
          [quality]\npremise_review_after = 0\nverify_share_target = 0.5\narena = \"off\"\n\
@@ -359,7 +359,7 @@ const DEPARTURES: &[(&str, &str, &str, &[&str])] = &[
         &[],
     ),
     (
-        "GA-3",
+        "GA-7",
         sc::POLICY,
         "[quality]\npremise_review_after = 1\nverify_share_target = 1.5\n",
         &[
@@ -368,7 +368,7 @@ const DEPARTURES: &[(&str, &str, &str, &[&str])] = &[
         ],
     ),
     (
-        "GA-3",
+        "GA-7",
         sc::POLICY,
         "[ui]\nlocale = \"fr\"\nintent_enabled = false\n[landing]\ndefault = \"pr\"\n",
         &[
@@ -377,7 +377,7 @@ const DEPARTURES: &[(&str, &str, &str, &[&str])] = &[
         ],
     ),
     (
-        "GA-3",
+        "GA-7",
         sc::POLICY,
         "[quota]\nhuman_reserve_pct = 20\nsave_order = [\"google\", \"anthropic\"]\n\
          [credits]\nallow_api_fallback = true\napi_daily_cap_usd = 2.5\napi_use_when = \"always\"\n\
@@ -386,7 +386,7 @@ const DEPARTURES: &[(&str, &str, &str, &[&str])] = &[
         &[],
     ),
     (
-        "GA-3",
+        "GA-7",
         sc::POLICY,
         "[quota]\nsave_order = [\"google\", \"google\"]\n[credits]\napi_daily_cap_usd = 0\n\
          [parser]\npins = { review = \"x\" }\n[skills]\ndisabled = [\"\"]\n",
@@ -403,9 +403,9 @@ const DEPARTURES: &[(&str, &str, &str, &[&str])] = &[
 /// reference's `routes.toml` keeps Codex off and its example on an API route, and its
 /// `policy.toml` keeps no reserve.
 const TEMPLATE_DEPARTURES: &[(&str, &str)] = &[
-    ("GA-2", sc::ROUTES),
-    ("GA-2", sc::ALIASES),
-    ("GA-3", sc::POLICY),
+    ("GA-6", sc::ROUTES),
+    ("GA-6", sc::ALIASES),
+    ("GA-7", sc::POLICY),
 ];
 
 static REFERENCE: LazyLock<Value> = LazyLock::new(|| {
@@ -533,7 +533,7 @@ fn type_name(t: Type) -> String {
 }
 
 /// The reference's sentence for a problem.
-/// The sections and keys of `policy.toml` that only v5 has (GA-3).
+/// The sections and keys of `policy.toml` that only v5 has (GA-7).
 const V5_POLICY_NAMES: &[&str] = &[
     "approval",
     "run",
@@ -573,7 +573,7 @@ fn ko(p: &Problem) -> String {
         ProblemKind::Secret { kind } => {
             format!("비밀값처럼 보이는 값({kind})이 있습니다. 비밀값은 키체인에 넣으세요")
         }
-        // The reference does not list the v5 policy keys (GA-3).
+        // The reference does not list the v5 policy keys (GA-7).
         ProblemKind::UnknownKey { allowed } => format!(
             "모르는 키입니다. 쓸 수 있는 키: {}",
             allowed
@@ -592,7 +592,7 @@ fn ko(p: &Problem) -> String {
         ProblemKind::NotBetween { lo, hi, got } => {
             format!("{lo}~{hi} 사이여야 합니다 (지금 {})", number(*got))
         }
-        // The reference has no sentence for these: only v5 keys have the checks (GA-3).
+        // The reference has no sentence for these: only v5 keys have the checks (GA-7).
         ProblemKind::NotAllowedNumber { allowed, got } => {
             let allowed: Vec<String> = allowed.iter().map(ToString::to_string).collect();
             format!("{} 중 하나여야 합니다 (지금 {got})", allowed.join(" 또는 "))
@@ -984,10 +984,13 @@ fn engine_refuses(text: &str) {
 fn departures_differ_from_the_reference_as_the_table_says() {
     let answers = cases("departures");
     assert_eq!(answers.len(), DEPARTURES.len());
-    // The integer bounds (GA-2, read again by `integers_read_up_to_i64_bounds`) and the
-    // Codex rows (GA-6) are separate ids, each with all its rows.
+    let ids: BTreeSet<&str> = WHY.iter().map(|r| r.0).collect();
+    assert_eq!(ids.len(), WHY.len(), "each reason has its own id");
+    // The integer bounds (GA-2, read again by `integers_read_up_to_i64_bounds`), the
+    // Codex rows (GA-6) and the v5 policy rows (GA-7) are separate ids, each with all its
+    // rows.
     let rows = |id: &str| DEPARTURES.iter().filter(|d| d.0 == id).count();
-    assert_eq!((rows("GA-2"), rows("GA-6")), (2, 6));
+    assert_eq!((rows("GA-2"), rows("GA-6"), rows("GA-7")), (2, 6, 5));
     for ((id, file, text, engine), reference) in DEPARTURES.iter().zip(answers) {
         assert!(WHY.iter().any(|(w, _)| w == id), "{id} has a reason");
         assert_eq!(s(&reference["file"]), *file);
@@ -1960,6 +1963,15 @@ fn templates_are_the_references_and_written_alike() {
 
     assert_eq!(json!(init::TEMPLATE_FILES), want["files"]);
     let departs = |name: &str| TEMPLATE_DEPARTURES.iter().any(|d| d.1 == name);
+    let why: BTreeMap<&str, &str> = TEMPLATE_DEPARTURES.iter().map(|d| (d.1, d.0)).collect();
+    assert_eq!(
+        why,
+        BTreeMap::from([
+            (sc::ROUTES, "GA-6"),
+            (sc::ALIASES, "GA-6"),
+            (sc::POLICY, "GA-7")
+        ])
+    );
     for (id, _) in TEMPLATE_DEPARTURES {
         assert!(WHY.iter().any(|(w, _)| w == id), "{id} has a reason");
     }
