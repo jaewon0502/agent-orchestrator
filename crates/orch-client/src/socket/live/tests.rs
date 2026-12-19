@@ -307,6 +307,47 @@ fn resync_can_reacquire_its_own_releasing_lease_with_a_fresh_cursor() {
     );
 }
 
+/// The engine notices a closed subscription only between its 200 ms source polls, and a
+/// busy machine adds to that (CI saw `coupling_settings` fail with `Offline` on macOS).
+/// The one retry must come late enough for a release that takes well over one poll.
+#[test]
+fn a_handoff_outwaits_a_release_slower_than_one_server_poll() {
+    const RELEASE: Duration = Duration::from_millis(600);
+    exercise(
+        |listener| {
+            Peer::foreground(listener, &event(9)).closed();
+            let released = Instant::now();
+            for _ in 0..2 {
+                let mut peer = Peer::hello(listener, "operate", CONTRACT_VERSION);
+                peer.state(CONTRACT_VERSION, "foreground");
+                peer.expect(
+                    "subscribe",
+                    "ux_subscribe",
+                    json!({"since_seq":3,"lease":true}),
+                );
+                if released.elapsed() < RELEASE {
+                    let reply = json!({"v":1,"id":"subscribe","ok":false,"error":{
+                        "code":"conflict","message":{"key":"error.conflict"}
+                    }});
+                    peer.send(&format!("{reply}\n"));
+                    peer.closed();
+                    continue;
+                }
+                peer.send(&(ok("subscribe", json!({"subscribed":true,"lease":true})) + &event(4)));
+                peer.closed();
+                return;
+            }
+        },
+        |mut c| {
+            c.snapshot().unwrap();
+            assert_eq!(c.events(3).unwrap()[0].seq, 9);
+            c.hello().unwrap();
+            assert_eq!(c.start(std::thread::sleep).map(|s| s.seq), Ok(3));
+            assert!(c.has_lease());
+        },
+    );
+}
+
 #[test]
 fn an_initial_conflict_never_retries_and_a_handoff_retries_only_once() {
     exercise(

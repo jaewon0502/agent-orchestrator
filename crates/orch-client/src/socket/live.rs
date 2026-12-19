@@ -16,8 +16,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-// The server checks a closed subscription between source polls (200 ms).
-const HANDOFF: Duration = Duration::from_millis(250);
+// The server checks a closed subscription between source polls (200 ms), and a busy
+// machine can delay that further. Retry well after a few polls, inside TIMEOUT (2 s).
+const HANDOFF: Duration = Duration::from_secs(1);
 
 // Give the manager's two- and four-second waits one second of headroom
 // (backend.py STOP_TIMEOUT_S / CALL_TIMEOUT_S). Only a full stop has the
