@@ -848,7 +848,7 @@ fn materialize_replan_cards(
         }
         let mut card_spec =
             crate::model::CardSpec::new(&pc.slug, pc.kind, &pc.title.text, &pc.title.text);
-        card_spec.depends_on = pc.depends_on.clone();
+        card_spec.depends_on = deps.clone();
         card_spec.milestone = Some(pc.milestone.as_str().to_owned());
         let spec = crate::manager::codec::spec_to_value(&card_spec);
         let initial_state = if deps.is_empty() { "ready" } else { "waiting" };
@@ -1309,13 +1309,25 @@ mod tests {
             .expect("missing replacement card auth-tests");
         assert_eq!(first.state, "ready");
         assert_eq!(second.state, "waiting");
-        assert_eq!(
-            read::card_dependencies(&c2, &second.id).unwrap(),
-            vec![first.id.clone()]
+        let second_db_deps = read::card_dependencies(&c2, &second.id).unwrap();
+        assert_eq!(second_db_deps, vec![first.id.clone()]);
+        let mut first_card =
+            crate::manager::codec::card_from_row(first).expect("first replacement must decode");
+        let second_card =
+            crate::manager::codec::card_from_row(second).expect("second replacement must decode");
+        assert_eq!(second_card.spec.depends_on, second_db_deps);
+        assert!(
+            !crate::manager::rules::deps_ready(
+                &second_card,
+                &[first_card.clone(), second_card.clone()],
+            ),
+            "dependent replacement card must wait while predecessor is ready"
         );
-        for row in &active_cards {
-            crate::manager::codec::card_from_row(row).expect("replacement card must decode");
-        }
+        first_card.state = orch_contract::CardState::Merged;
+        assert!(
+            crate::manager::rules::deps_ready(&second_card, &[first_card, second_card.clone()],),
+            "dependent replacement card must become ready once predecessor is merged"
+        );
 
         // 3. Skip card cancels card and refuses one_way holds.
         let (_d3, mut c3) = setup_held_db();
