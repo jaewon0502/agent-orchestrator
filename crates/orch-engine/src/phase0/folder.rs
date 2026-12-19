@@ -177,7 +177,10 @@ pub fn inspect(raw_path: &str, guard: &FolderGuard) -> FolderInfo {
         return refused(sanitize_display(raw_path));
     }
     let Ok(canon) = path.canonicalize() else {
-        return refused(sanitize_display(raw_path));
+        let display = resolve_following_symlinks(path)
+            .map(|p| guard.display(&p))
+            .unwrap_or_else(|_| sanitize_display(raw_path));
+        return refused(display);
     };
     let display = guard.display(&canon);
     let Ok(meta) = fs::metadata(&canon) else {
@@ -213,6 +216,12 @@ pub fn inspect(raw_path: &str, guard: &FolderGuard) -> FolderInfo {
             manifests,
             languages,
         };
+    }
+
+    // Refuse broken git metadata (e.g. a `.git` file pointing to a missing worktree) so
+    // Screen 0 never offers `git init` over an unreadable or broken checkout.
+    if canon.join(".git").symlink_metadata().is_ok() {
+        return refused(display);
     }
 
     if !has_any {
@@ -288,9 +297,19 @@ fn git_default_branch(dir: &Path) -> Option<String> {
         dir,
         &["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"],
     ) {
-        let s = String::from_utf8_lossy(&out).trim().to_owned();
-        if let Some(branch) = s.strip_prefix("refs/remotes/origin/")
+        let full = String::from_utf8_lossy(&out).trim().to_owned();
+        if let Some(branch) = full.strip_prefix("refs/remotes/origin/")
             && !branch.is_empty()
+            && git_cmd(
+                dir,
+                &[
+                    "rev-parse",
+                    "--verify",
+                    "--quiet",
+                    &format!("{full}^{{commit}}"),
+                ],
+            )
+            .is_some()
         {
             return Some(branch.to_owned());
         }
@@ -465,19 +484,12 @@ mod tests {
     use std::os::unix::fs::symlink;
 
     fn run_git(dir: &Path, args: &[&str]) {
-        let status = Command::new("git")
-            .arg("-C")
-            .arg(dir)
-            .args(args)
+        let status = build_git_cmd(dir, args)
             .env("GIT_AUTHOR_NAME", "test")
             .env("GIT_AUTHOR_EMAIL", "test@example.com")
             .env("GIT_COMMITTER_NAME", "test")
             .env("GIT_COMMITTER_EMAIL", "test@example.com")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
             .status()
             .unwrap();
         assert!(status.success(), "git {args:?} failed");
@@ -534,6 +546,12 @@ mod tests {
             assert!(info.manifests.is_empty());
             assert!(info.languages.is_empty());
         }
+
+        // Missing path under $HOME still formats path_display with ~/ prefix (§27.7).
+        let missing_home = home.join("missing");
+        let missing_info = inspect(missing_home.to_str().unwrap(), &guard);
+        assert_eq!(missing_info.kind, FolderKind::Refused);
+        assert_eq!(missing_info.path_display, "~/missing");
     }
 
     #[test]
@@ -613,6 +631,26 @@ mod tests {
         run_git(&repo, &["tag", "master"]);
         let tagged = inspect(repo.to_str().unwrap(), &guard);
         assert_eq!(tagged.default_branch.as_deref(), Some("master"));
+
+        // Dangling refs/remotes/origin/HEAD pointing to a nonexistent branch falls back to HEAD.
+        run_git(
+            &repo,
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/gone",
+            ],
+        );
+        let dangling_remote = inspect(repo.to_str().unwrap(), &guard);
+        assert_eq!(dangling_remote.default_branch.as_deref(), Some("master"));
+
+        // Broken `.git` file pointing to a missing worktree is Refused (never Plain).
+        let broken = tmp.path().join("broken-wt");
+        fs::create_dir_all(&broken).unwrap();
+        fs::write(broken.join(".git"), "gitdir: ../nonexistent-worktree\n").unwrap();
+        fs::write(broken.join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
+        let broken_info = inspect(broken.to_str().unwrap(), &guard);
+        assert_eq!(broken_info.kind, FolderKind::Refused, "{broken_info:?}");
     }
 
     #[test]
@@ -644,20 +682,56 @@ mod tests {
             "read-only folder inspect must not rewrite .git/index"
         );
 
-        // Verify git command clears inherited environment (so GIT_DIR/GIT_WORK_TREE cannot leak).
-        let cmd = build_git_cmd(&repo, &["status"]);
-        let envs: Vec<_> = cmd.get_envs().collect();
-        assert!(
-            envs.iter()
-                .any(|(k, v)| *k == "GIT_OPTIONAL_LOCKS" && *v == Some(std::ffi::OsStr::new("0"))),
-            "{envs:?}"
+        // Run inspect() in a child process whose real OS environment has GIT_DIR / GIT_WORK_TREE
+        // pointing at a second repository on another branch, and verify neither repo is affected.
+        let other = tmp.path().join("other-repo");
+        fs::create_dir_all(&other).unwrap();
+        run_git(&other, &["init", "-q", "-b", "other-branch"]);
+        fs::write(other.join("other.txt"), "x\n").unwrap();
+        run_git(&other, &["add", "other.txt"]);
+        run_git(&other, &["commit", "-q", "-m", "other"]);
+        let other_index_before = fs::read(other.join(".git/index")).unwrap();
+        let other_head_before = fs::read(other.join(".git/HEAD")).unwrap();
+
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "phase0::folder::tests::child_inspect_under_polluted_git_env",
+                "--nocapture",
+            ])
+            .env("GIT_DIR", other.join(".git"))
+            .env("GIT_WORK_TREE", &other)
+            .env("ORCH_TEST_POLLUTED_REPO", &repo)
+            .env("ORCH_TEST_POLLUTED_ROOT", tmp.path())
+            .status()
+            .unwrap();
+        assert!(status.success(), "child process check failed");
+        assert_eq!(
+            fs::read(other.join(".git/index")).unwrap(),
+            other_index_before
         );
-        assert!(
-            !envs
-                .iter()
-                .any(|(k, _)| *k == "GIT_DIR" || *k == "GIT_WORK_TREE"),
-            "{envs:?}"
+        assert_eq!(
+            fs::read(other.join(".git/HEAD")).unwrap(),
+            other_head_before
         );
+        assert_eq!(fs::read(&index_path).unwrap(), before);
+    }
+
+    #[test]
+    fn child_inspect_under_polluted_git_env() {
+        let Ok(repo) = std::env::var("ORCH_TEST_POLLUTED_REPO") else {
+            return;
+        };
+        let root = PathBuf::from(std::env::var("ORCH_TEST_POLLUTED_ROOT").unwrap());
+        let guard = guard_in(&root);
+        let info = inspect(&repo, &guard);
+        assert_eq!(info.kind, FolderKind::Git, "{info:?}");
+        assert_eq!(
+            info.default_branch.as_deref(),
+            Some("main"),
+            "inherited GIT_DIR/GIT_WORK_TREE must not override target repo branch: {info:?}"
+        );
+        assert_eq!(info.dirty_files, Some(0));
     }
 
     #[test]
