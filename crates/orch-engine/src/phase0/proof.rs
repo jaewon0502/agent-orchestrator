@@ -494,6 +494,7 @@ pub fn run_cli_proofs(
 
     let mut artifacts = Vec::with_capacity(cli_steps.len());
     let mut used_filenames = HashSet::new();
+    let run_nonce = next_proof_run_nonce();
     for (idx, step) in cli_steps.iter().enumerate() {
         if !valid_id(&step.proof_id) {
             return Err(CliProofError::Invalid("invalid proof_id"));
@@ -510,7 +511,13 @@ pub fn run_cli_proofs(
         let last = if !run2.passed { &run2 } else { &run1 };
         let status = if passed { "pass" } else { "fail" }.to_owned();
 
-        let safe_name = unique_proof_filename(&step.proof_id, idx, &mut used_filenames);
+        let safe_name = unique_proof_filename(
+            req.bundle_id,
+            run_nonce,
+            &step.proof_id,
+            idx,
+            &mut used_filenames,
+        );
         let rel_file = format!("proofs/{}/{safe_name}.txt", req.goal_id);
         let cleaned_transcript = format_cleaned_transcript(last);
         write_safe_proof_file(req.state_root, req.goal_id, &safe_name, &cleaned_transcript)?;
@@ -685,19 +692,30 @@ fn run_one_cli_step(
         }
     };
 
-    if let Some(input) = stdin_text
+    let timeout = Duration::from_secs(cmd.timeout_s.clamp(1, MAX_CLI_TIMEOUT_S));
+    let deadline = Instant::now() + timeout;
+
+    if let Some(input) = stdin_text.map(str::to_owned)
         && let Some(mut stdin_pipe) = child.stdin.take()
     {
-        let _ = stdin_pipe.write_all(input.as_bytes());
+        thread::spawn(move || {
+            let _ = stdin_pipe.write_all(input.as_bytes());
+        });
+    } else {
+        drop(child.stdin.take());
     }
 
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
-    let out_handle = thread::spawn(move || read_bounded_stream(stdout_pipe, MAX_CLI_CAPTURE_BYTES));
-    let err_handle = thread::spawn(move || read_bounded_stream(stderr_pipe, MAX_CLI_CAPTURE_BYTES));
+    let (out_tx, out_rx) = std::sync::mpsc::sync_channel(1);
+    let (err_tx, err_rx) = std::sync::mpsc::sync_channel(1);
+    thread::spawn(move || {
+        let _ = out_tx.send(read_bounded_stream(stdout_pipe, MAX_CLI_CAPTURE_BYTES));
+    });
+    thread::spawn(move || {
+        let _ = err_tx.send(read_bounded_stream(stderr_pipe, MAX_CLI_CAPTURE_BYTES));
+    });
 
-    let timeout = Duration::from_secs(cmd.timeout_s.clamp(1, MAX_CLI_TIMEOUT_S));
-    let deadline = Instant::now() + timeout;
     let mut timed_out = false;
     let status = loop {
         match child.try_wait() {
@@ -714,8 +732,15 @@ fn run_one_cli_step(
         }
     };
 
-    let stdout_bytes = out_handle.join().unwrap_or_default();
-    let stderr_bytes = err_handle.join().unwrap_or_default();
+    let drain_grace = Duration::from_millis(200);
+    let out_wait = deadline
+        .saturating_duration_since(Instant::now())
+        .min(drain_grace);
+    let stdout_bytes = out_rx.recv_timeout(out_wait).unwrap_or_default();
+    let err_wait = deadline
+        .saturating_duration_since(Instant::now())
+        .min(drain_grace);
+    let stderr_bytes = err_rx.recv_timeout(err_wait).unwrap_or_default();
     let stdout = String::from_utf8_lossy(&stdout_bytes).into_owned();
     let stderr = String::from_utf8_lossy(&stderr_bytes).into_owned();
     let exit_code = if timed_out {
@@ -771,9 +796,18 @@ fn resolve_proof_cwd(work_dir: &Path, rel_cwd: &str) -> Option<PathBuf> {
     (canon_joined.starts_with(&canon_root) && canon_joined.is_dir()).then_some(canon_joined)
 }
 
-fn unique_proof_filename(proof_id: &str, idx: usize, used: &mut HashSet<String>) -> String {
-    let base: String = proof_id
-        .chars()
+fn next_proof_run_nonce() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static RUN_SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq = RUN_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as u64);
+    nanos ^ seq.rotate_left(17)
+}
+
+fn sanitize_stem(raw: &str) -> String {
+    raw.chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
                 c
@@ -781,12 +815,24 @@ fn unique_proof_filename(proof_id: &str, idx: usize, used: &mut HashSet<String>)
                 '-'
             }
         })
-        .collect();
-    let base = if base.is_empty() {
+        .collect()
+}
+
+fn unique_proof_filename(
+    bundle_id: &str,
+    run_nonce: u64,
+    proof_id: &str,
+    idx: usize,
+    used: &mut HashSet<String>,
+) -> String {
+    let bundle_part = sanitize_stem(bundle_id);
+    let proof_part = sanitize_stem(proof_id);
+    let proof_part = if proof_part.is_empty() {
         format!("proof-{}", idx + 1)
     } else {
-        base
+        proof_part
     };
+    let base = format!("{bundle_part}-{run_nonce:016x}-{}-{proof_part}", idx + 1);
     if used.insert(base.clone()) {
         return base;
     }
@@ -862,14 +908,6 @@ fn write_safe_proof_file(
             ));
         }
         let target = goal_dir.join(format!("{filename_stem}.txt"));
-        if let Ok(meta) = fs::symlink_metadata(&target) {
-            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-                return Err(CliProofError::Invalid(
-                    "proof artifact target is not a regular file",
-                ));
-            }
-            fs::remove_file(&target)?;
-        }
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -882,7 +920,11 @@ fn write_safe_proof_file(
     {
         fs::create_dir_all(&goal_dir)?;
         let target = goal_dir.join(format!("{filename_stem}.txt"));
-        fs::write(&target, contents.as_bytes())?;
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&target)?;
+        file.write_all(contents.as_bytes())?;
     }
     Ok(())
 }
@@ -1559,5 +1601,148 @@ mod tests {
         assert!(flaky_out.bundle.artifacts[0].flaky);
         assert_eq!(flaky_out.bundle.artifacts[0].status, "fail");
         assert!(!m1_preview_ready(&conn, "G1").unwrap());
+    }
+
+    #[test]
+    fn repeated_runs_with_same_proof_id_keep_distinct_immutable_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_root = tmp.path().join("state");
+        let work_dir = tmp.path().join("work");
+        fs::create_dir_all(&work_dir).unwrap();
+        let mut conn = Connection::open_in_memory().unwrap();
+        orch_store::migrate(&mut conn).unwrap();
+        seed_goal_and_card(&mut conn);
+
+        let make_step = |msg: &str| {
+            vec![ProofStep {
+                proof_id: "shared_id".into(),
+                kind: ProofKind::CliTranscript,
+                path: ProofPath::Success,
+                area: None,
+                command: Some(CommandSpec {
+                    argv: vec!["sh".into(), "-c".into(), format!("echo {msg}")],
+                    cwd: ".".into(),
+                    env: Vec::new(),
+                    timeout_s: 10,
+                    display: "echo".into(),
+                }),
+                route: None,
+                ui: Vec::new(),
+                stdin: None,
+                transitions: Vec::new(),
+                expect: orch_contract::ProofExpect {
+                    http: Vec::new(),
+                    dom: Vec::new(),
+                    exit_code: Some(0),
+                    stdout_contains: vec![msg.into()],
+                    metric_check: None,
+                    limits: None,
+                },
+                required: true,
+            }]
+        };
+
+        let first = run_cli_proofs(
+            &mut conn,
+            &CliProofRunRequest {
+                bundle_id: "pb-run-1",
+                goal_id: "G1",
+                card_id: None,
+                milestone: Milestone::M1,
+                sha: "1111111",
+                playbook: PlaybookKind::Feature,
+                state_root: &state_root,
+                work_dir: &work_dir,
+                steps: &make_step("FIRST_OUTPUT"),
+                now: 100.0,
+            },
+        )
+        .unwrap();
+        let second = run_cli_proofs(
+            &mut conn,
+            &CliProofRunRequest {
+                bundle_id: "pb-run-2",
+                goal_id: "G1",
+                card_id: None,
+                milestone: Milestone::M1,
+                sha: "2222222",
+                playbook: PlaybookKind::Feature,
+                state_root: &state_root,
+                work_dir: &work_dir,
+                steps: &make_step("SECOND_OUTPUT"),
+                now: 200.0,
+            },
+        )
+        .unwrap();
+
+        let id1 = &first.bundle.artifacts[0].artifact_id;
+        let id2 = &second.bundle.artifacts[0].artifact_id;
+        assert_ne!(id1, id2);
+        assert_ne!(
+            first.bundle.artifacts[0].file,
+            second.bundle.artifacts[0].file
+        );
+
+        let text1 = load_proof_text(&conn, &state_root, id1).unwrap();
+        let text2 = load_proof_text(&conn, &state_root, id2).unwrap();
+        assert!(text1.text.contains("FIRST_OUTPUT"));
+        assert!(!text1.text.contains("SECOND_OUTPUT"));
+        assert!(text2.text.contains("SECOND_OUTPUT"));
+        assert!(!text2.text.contains("FIRST_OUTPUT"));
+    }
+
+    #[test]
+    fn large_stdin_and_pipe_inheriting_grandchild_respect_finite_timeout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let work_dir = tmp.path().join("work");
+        fs::create_dir_all(&work_dir).unwrap();
+
+        // 1. Large stdin (>256 KiB) sent to a command that ignores stdin must time out promptly.
+        let big_stdin = "x".repeat(512 * 1024);
+        let cmd_ignore = CommandSpec {
+            argv: vec!["sh".into(), "-c".into(), "sleep 5".into()],
+            cwd: ".".into(),
+            env: Vec::new(),
+            timeout_s: 1,
+            display: "sleep".into(),
+        };
+        let expect = orch_contract::ProofExpect {
+            http: Vec::new(),
+            dom: Vec::new(),
+            exit_code: Some(0),
+            stdout_contains: Vec::new(),
+            metric_check: None,
+            limits: None,
+        };
+        let started = Instant::now();
+        let exec = run_one_cli_step(&work_dir, &cmd_ignore, Some(&big_stdin), &expect);
+        assert!(exec.timed_out);
+        assert!(!exec.passed);
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "timed-out stdin command took too long: {:?}",
+            started.elapsed()
+        );
+
+        // 2. Child that spawns a background process inheriting stdout/stderr returns within bounded time.
+        let cmd_bg = CommandSpec {
+            argv: vec![
+                "sh".into(),
+                "-c".into(),
+                "echo bg_ok; (sleep 10) & exit 0".into(),
+            ],
+            cwd: ".".into(),
+            env: Vec::new(),
+            timeout_s: 2,
+            display: "bg".into(),
+        };
+        let started2 = Instant::now();
+        let exec2 = run_one_cli_step(&work_dir, &cmd_bg, None, &expect);
+        assert!(!exec2.timed_out);
+        assert!(
+            started2.elapsed() < Duration::from_secs(4),
+            "grandchild pipe leak hung too long: {:?}",
+            started2.elapsed()
+        );
     }
 }
