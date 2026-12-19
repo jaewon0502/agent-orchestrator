@@ -34,6 +34,9 @@ pub struct DetectInputs {
     pub loose_secret_accounts: Vec<String>,
     /// True when the command is running inside an agent-controlled terminal (§22.3).
     pub agent_terminal: bool,
+    /// Adapter compatibility version specs or minimum floors keyed by harness name
+    /// (e.g., `"claude" -> ">=2.1.336,<=2.1.337"` from `Capability::tested_versions`).
+    pub tested_version_specs: BTreeMap<String, String>,
 }
 
 /// Detect host platform metadata without invoking external commands.
@@ -103,9 +106,60 @@ pub fn detect_terminal(
     }
 }
 
-/// Synthesize an [`OnboardProposal`] from detected CLIs and preferred locale.
+/// Extract the minimum supported version floor from an adapter compatibility policy spec
+/// (such as `">=2.1.336,<=2.1.337"` or `"==0.175.0"`, or a plain `"2.1.336"` floor).
+///
+/// Returns `None` when the policy carries no inclusive lower bound (`>=` / `==` / plain version).
 #[must_use]
-pub fn propose_onboarding(clis: &[CliDetect], locale: Locale) -> OnboardProposal {
+pub fn min_version_from_spec(spec: &str) -> Option<String> {
+    let mut floor: Option<((u64, u64, u64), String)> = None;
+    for raw_clause in spec.split(',') {
+        let clause = raw_clause.trim();
+        if clause.is_empty() {
+            continue;
+        }
+        let candidate = if let Some(rest) = clause.strip_prefix(">=") {
+            rest.trim()
+        } else if let Some(rest) = clause.strip_prefix("==") {
+            rest.trim()
+        } else if !clause.starts_with(['<', '>', '!', '~']) {
+            clause
+        } else {
+            continue;
+        };
+        let Some(parsed) = parse_version_tuple(candidate) else {
+            continue;
+        };
+        let canonical = format!("{}.{}.{}", parsed.0, parsed.1, parsed.2);
+        if floor.as_ref().is_none_or(|(best, _)| parsed > *best) {
+            floor = Some((parsed, canonical));
+        }
+    }
+    floor.map(|(_, ver)| ver)
+}
+
+fn parse_version_tuple(raw: &str) -> Option<(u64, u64, u64)> {
+    let mut parts = raw.trim().split('.');
+    let major: u64 = parts.next()?.parse().ok()?;
+    let minor: u64 = parts.next()?.parse().ok()?;
+    let patch: u64 = match parts.next() {
+        Some(p) => p.parse().ok()?,
+        None => 0,
+    };
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
+/// Synthesize an [`OnboardProposal`] from detected CLIs, preferred locale, and adapter
+/// compatibility version policies (`harness -> tested_versions` spec or minimum version).
+#[must_use]
+pub fn propose_onboarding(
+    clis: &[CliDetect],
+    locale: Locale,
+    tested_version_specs: &BTreeMap<String, String>,
+) -> OnboardProposal {
     let usable: Vec<&CliDetect> = clis.iter().filter(|cli| is_usable_cli(cli)).collect();
     let mut warnings = Vec::new();
     let (routes, judge_diversity) = if usable.is_empty() {
@@ -176,15 +230,16 @@ pub fn propose_onboarding(clis: &[CliDetect], locale: Locale) -> OnboardProposal
     };
 
     for cli in &usable {
-        if !cli.tested {
+        if !cli.tested
+            && let Some(min_version) = tested_version_specs
+                .get(&cli.harness)
+                .and_then(|spec| min_version_from_spec(spec))
+        {
             warnings.push(notice(
                 MessageKey::OnboardWarnVersionUntested,
                 &[
                     ("harness", Scalar::Str(cli.harness.clone())),
-                    (
-                        "min_version",
-                        Scalar::Str(cli.version.clone().unwrap_or_else(|| "unknown".to_owned())),
-                    ),
+                    ("min_version", Scalar::Str(min_version)),
                 ],
             ));
         }
@@ -205,7 +260,7 @@ pub fn propose_onboarding(clis: &[CliDetect], locale: Locale) -> OnboardProposal
 /// Build a complete [`DetectReport`] from [`DetectInputs`].
 #[must_use]
 pub fn build_detect_report(inputs: DetectInputs) -> DetectReport {
-    let proposal = propose_onboarding(&inputs.clis, inputs.locale);
+    let proposal = propose_onboarding(&inputs.clis, inputs.locale, &inputs.tested_version_specs);
     let doctor_findings = doctor::findings(
         &inputs.clis,
         &inputs.docker,
@@ -334,6 +389,7 @@ mod tests {
             locale: expected.proposal.locale,
             loose_secret_accounts: Vec::new(),
             agent_terminal: false,
+            tested_version_specs: BTreeMap::new(),
         });
         assert!(valid_detect_report(&built));
         assert_eq!(built, expected);
@@ -376,35 +432,89 @@ mod tests {
     }
 
     #[test]
-    fn agent_terminal_and_untested_cli_warnings_preserve_valid_detect_invariants() {
+    fn untested_cli_warning_uses_policy_min_version_across_different_installed_versions() {
         let doc: Value = serde_json::from_str(include_str!(
             "../../../orch-mock/scenarios/onboard_two_clis.json"
         ))
         .unwrap();
-        let mut expected: DetectReport =
-            serde_json::from_value(doc["queries"]["detect"].clone()).unwrap();
-        expected.clis[0].tested = false;
-        let built = build_detect_report(DetectInputs {
-            at: expected.at,
-            clis: expected.clis,
-            docker: expected.docker,
+        let base: DetectReport = serde_json::from_value(doc["queries"]["detect"].clone()).unwrap();
+        let specs = BTreeMap::from([
+            ("claude".to_owned(), ">=2.1.336,<=2.1.337".to_owned()),
+            ("agy".to_owned(), ">=1.5.24,<=1.5.25".to_owned()),
+            ("codex".to_owned(), "==0.175.0".to_owned()),
+        ]);
+
+        assert_eq!(
+            min_version_from_spec(">=2.1.336,<=2.1.337").as_deref(),
+            Some("2.1.336")
+        );
+        assert_eq!(
+            min_version_from_spec("==0.175.0").as_deref(),
+            Some("0.175.0")
+        );
+        assert_eq!(min_version_from_spec("<2.0.0"), None);
+
+        for installed in ["2.1.0", "2.9.9"] {
+            let mut clis = base.clis.clone();
+            clis[0].tested = false;
+            clis[0].version = Some(installed.to_owned());
+            let built = build_detect_report(DetectInputs {
+                at: base.at,
+                clis,
+                docker: base.docker.clone(),
+                git_ok: true,
+                python_ok: true,
+                platform: base.platform.clone(),
+                terminal: base.terminal.clone(),
+                folder: base.folder.clone(),
+                locale: Locale::Ko,
+                loose_secret_accounts: Vec::new(),
+                agent_terminal: true,
+                tested_version_specs: specs.clone(),
+            });
+            assert!(valid_detect_report(&built));
+            assert!(built.blockers.iter().any(|b| b.code == "agent_terminal"));
+            let warn = built
+                .proposal
+                .warnings
+                .iter()
+                .find(|w| w.key == MessageKey::OnboardWarnVersionUntested)
+                .expect("expected version_untested warning");
+            assert_eq!(
+                warn.args.get("harness"),
+                Some(&Scalar::Str("claude".to_owned()))
+            );
+            assert_eq!(
+                warn.args.get("min_version"),
+                Some(&Scalar::Str("2.1.336".to_owned()))
+            );
+        }
+
+        // Without a known policy floor, never claim the installed version is min_version.
+        let mut clis = base.clis;
+        clis[0].tested = false;
+        clis[0].version = Some("2.1.0".to_owned());
+        let without_policy = build_detect_report(DetectInputs {
+            at: base.at,
+            clis,
+            docker: base.docker,
             git_ok: true,
             python_ok: true,
-            platform: expected.platform,
-            terminal: expected.terminal,
-            folder: expected.folder,
+            platform: base.platform,
+            terminal: base.terminal,
+            folder: base.folder,
             locale: Locale::Ko,
             loose_secret_accounts: Vec::new(),
-            agent_terminal: true,
+            agent_terminal: false,
+            tested_version_specs: BTreeMap::new(),
         });
-        assert!(valid_detect_report(&built));
+        assert!(valid_detect_report(&without_policy));
         assert!(
-            built
+            !without_policy
                 .proposal
                 .warnings
                 .iter()
                 .any(|w| w.key == MessageKey::OnboardWarnVersionUntested)
         );
-        assert!(built.blockers.iter().any(|b| b.code == "agent_terminal"));
     }
 }
