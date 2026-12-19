@@ -459,29 +459,42 @@ pub fn confirm_skills(
         return Ok(ConfirmOutcome::Invalid);
     }
     orch_store::write(conn, |tx| {
-        let mut by_id: HashMap<String, (String, String)> = HashMap::new();
+        let mut by_id: HashMap<String, (String, String, String)> = HashMap::new();
         {
-            let mut stmt = tx.prepare("SELECT id, sha256, state FROM personal_skills")?;
+            let mut stmt = tx.prepare("SELECT id, path, sha256, state FROM personal_skills")?;
             let rows = stmt.query_map([], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
                     row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
                 ))
             })?;
             for item in rows {
-                let (id, sha, state) = item?;
-                by_id.insert(id, (sha, state));
+                let (id, path, sha, state) = item?;
+                by_id.insert(id, (path, sha, state));
             }
         }
+        // Validate every selected skill against both the DB row and its current regular file on
+        // disk before updating any row so a mid-review edit yields an atomic Stale outcome (§27.5).
         for (id, expected_sha) in skill_ids.iter().zip(sha256s) {
-            let Some((current_sha, state)) = by_id.get(id) else {
+            let Some((path, current_sha, state)) = by_id.get(id) else {
                 return Ok(ConfirmOutcome::Invalid);
             };
             if !matches!(state.as_str(), "pending" | "changed") {
                 return Ok(ConfirmOutcome::Invalid);
             }
             if current_sha != expected_sha {
+                return Ok(ConfirmOutcome::Stale);
+            }
+            let Some(bytes) = read_regular_file_bounded(Path::new(path), MAX_SKILL_FILE_BYTES)
+            else {
+                return Ok(ConfirmOutcome::Stale);
+            };
+            let Ok(text) = std::str::from_utf8(&bytes) else {
+                return Ok(ConfirmOutcome::Stale);
+            };
+            if !redact::find(text).is_empty() || hex::sha256(&bytes) != *expected_sha {
                 return Ok(ConfirmOutcome::Stale);
             }
         }
@@ -901,6 +914,39 @@ mod tests {
 
         let scanned = scan_roots(&[(SkillSource::Claude, root)]);
         assert!(scanned.is_empty());
+    }
+
+    #[test]
+    fn confirm_skills_returns_stale_without_partial_update_when_file_changes_before_confirm() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join(".claude").join("skills");
+        write_skill(&root, "alpha", "---\nname: alpha\n---\nKeep alpha clean.\n");
+        let beta_path = write_skill(&root, "beta", "---\nname: beta\n---\nOriginal beta body.\n");
+
+        let mut conn = orch_store::open(tmp.path().join("orch.db")).unwrap();
+        orch_store::migrate(&mut conn).unwrap();
+        let catalog = sync_skills(&mut conn, &[(SkillSource::Claude, root)], 100.0).unwrap();
+        assert_eq!(catalog.len(), 2);
+
+        // Edit only the second SKILL.md on disk WITHOUT rescanning.
+        fs::write(&beta_path, "---\nname: beta\n---\nModified after review!\n").unwrap();
+
+        let outcome = confirm_skills(
+            &mut conn,
+            &[catalog[0].skill_id.clone(), catalog[1].skill_id.clone()],
+            &[catalog[0].sha256.clone(), catalog[1].sha256.clone()],
+            110.0,
+        )
+        .unwrap();
+        assert_eq!(outcome, ConfirmOutcome::Stale);
+
+        // Neither row may be marked confirmed or have confirmed_sha256 populated.
+        let rows = v4::list_personal_skills(&conn).unwrap();
+        assert_eq!(rows.len(), 2);
+        for row in rows {
+            assert_eq!(row.state, SkillState::Pending.as_str());
+            assert_eq!(row.confirmed_sha256, None);
+        }
     }
 
     #[test]
