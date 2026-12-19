@@ -102,30 +102,30 @@ fn compute_verify_share_actual(conn: &Connection) -> Result<Option<f64>, Snapsho
         return Ok(None);
     }
     let goals = read::list_goals(conn, None, None)?;
-    let mut total: i64 = 0;
     let mut verify: i64 = 0;
+    let mut build: i64 = 0;
     for goal in &goals {
         for (role_tag, tokens) in v4::ledger_tokens_by_role(conn, &goal.id)? {
             if tokens <= 0 {
                 continue;
             }
-            total = total.saturating_add(tokens);
-            if is_verify_role(role_tag.as_deref()) {
-                verify = verify.saturating_add(tokens);
+            match role_tag.as_deref() {
+                Some("verify" | "proof" | "sweep" | "premise" | "arena") => {
+                    verify = verify.saturating_add(tokens);
+                }
+                Some("build" | "plan") => {
+                    build = build.saturating_add(tokens);
+                }
+                _ => {}
             }
         }
     }
+    let total = verify.saturating_add(build);
     if total <= 0 {
         return Ok(None);
     }
+    #[allow(clippy::cast_precision_loss)]
     Ok(Some(((verify as f64) / (total as f64)).clamp(0.0, 1.0)))
-}
-
-fn is_verify_role(role_tag: Option<&str>) -> bool {
-    matches!(
-        role_tag,
-        Some("verify" | "judge" | "verifier" | "review" | "proof")
-    )
 }
 
 fn infer_vendor(offering_id: &str, label: &str) -> String {
@@ -233,13 +233,26 @@ mod tests {
         );
         conn.execute(
             "INSERT INTO ledger (ts, attempt_id, offering_id, tokens_in, tokens_out, \
-             role_tag) VALUES (20.0, 'A1', 'claude:fast', 600, 150, 'build_fast')",
+             role_tag) VALUES (20.0, 'A1', 'claude:fast', 20, 10, 'build')",
             [],
         )
         .unwrap();
         conn.execute(
             "INSERT INTO ledger (ts, attempt_id, offering_id, tokens_in, tokens_out, \
-             role_tag) VALUES (21.0, 'A2', 'codex:verify', 200, 50, 'verify')",
+             role_tag) VALUES (21.0, 'A2', 'codex:verify', 50, 20, 'sweep')",
+            [],
+        )
+        .unwrap();
+        // Excluded role tags must NOT enter numerator or denominator.
+        conn.execute(
+            "INSERT INTO ledger (ts, attempt_id, offering_id, tokens_in, tokens_out, \
+             role_tag) VALUES (22.0, 'A1', 'claude:fast', 500, 0, 'other_misc')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO ledger (ts, attempt_id, offering_id, tokens_in, tokens_out, \
+             role_tag) VALUES (23.0, 'A1', 'claude:fast', 300, 0, NULL)",
             [],
         )
         .unwrap();
@@ -264,6 +277,28 @@ mod tests {
         assert_eq!(view.workers_by_model[0].label, "claude-sonnet-4-6");
         assert_eq!(view.workers_by_model[1].vendor, "openai");
         assert_eq!(view.workers_by_model[1].label, "gpt-5.4");
-        assert!((view.verify_share.actual.unwrap() - 0.25).abs() < 1e-9);
+        assert!((view.verify_share.actual.unwrap() - 0.7).abs() < 1e-9);
+    }
+
+    #[test]
+    fn verify_share_is_none_when_only_excluded_tags_exist() {
+        let mut conn = open_memory();
+        seed_attempt(
+            &mut conn,
+            "C1",
+            "A1",
+            "build_fast",
+            "claude:fast",
+            Some("claude-sonnet-4-6"),
+        );
+        conn.execute(
+            "INSERT INTO ledger (ts, attempt_id, offering_id, tokens_in, tokens_out, \
+             role_tag) VALUES (20.0, 'A1', 'claude:fast', 900, 100, 'misc_tag')",
+            [],
+        )
+        .unwrap();
+        let facts = EngineFacts::new("run-2", 30.0);
+        let view = build_orchestration_view(&conn, &facts, &[]).unwrap();
+        assert_eq!(view.verify_share.actual, None);
     }
 }

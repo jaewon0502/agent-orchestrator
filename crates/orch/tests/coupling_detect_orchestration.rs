@@ -99,13 +99,19 @@ impl LiveEngine {
             .unwrap();
             conn.execute(
                 "INSERT INTO ledger (ts, attempt_id, offering_id, tokens_in, tokens_out, \
-                 role_tag) VALUES (20.0, 'A1', 'claude:fast', 700, 100, 'build_fast')",
+                 role_tag) VALUES (20.0, 'A1', 'claude:fast', 20, 10, 'build')",
                 [],
             )
             .unwrap();
             conn.execute(
                 "INSERT INTO ledger (ts, attempt_id, offering_id, tokens_in, tokens_out, \
-                 role_tag) VALUES (21.0, 'A1', 'codex:verify', 150, 50, 'verify')",
+                 role_tag) VALUES (21.0, 'A1', 'codex:verify', 50, 20, 'sweep')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO ledger (ts, attempt_id, offering_id, tokens_in, tokens_out, \
+                 role_tag) VALUES (22.0, 'A1', 'claude:fast', 500, 0, 'unrelated_tag')",
                 [],
             )
             .unwrap();
@@ -259,7 +265,7 @@ fn detect_orchestration_and_cli_recheck_round_trip_over_socket() {
     assert_eq!(orch.workers_by_model[0].vendor, "anthropic");
     assert_eq!(orch.workers_by_model[0].label, "claude-sonnet-4-6");
     assert_eq!(orch.workers_by_model[0].running, 1);
-    assert!((orch.verify_share.actual.unwrap() - 0.2).abs() < 1e-9);
+    assert!((orch.verify_share.actual.unwrap() - 0.7).abs() < 1e-9);
 
     // 3. cli_recheck invokes probe, returns ActionResult::CliDetect, and updates cached detect.
     let resp = link
@@ -306,13 +312,49 @@ fn detect_orchestration_and_cli_recheck_round_trip_over_socket() {
 }
 
 #[test]
-fn detect_falls_back_to_valid_default_report_when_unseeded() {
-    let engine = LiveEngine::start(Board::new(), false);
-    let mut link = engine.connect();
+fn detect_and_cli_recheck_without_probe_refuses_and_probe_without_seed_persists() {
+    // 1. Without a probe, detect falls back to default report and cli_recheck is refused (not Done).
+    let engine_no_probe = LiveEngine::start(Board::new(), false);
+    let mut link = engine_no_probe.connect();
     let report = link.detect().expect("default detect report");
     assert!(report.clis.is_empty());
+    let before_at = report.at;
+    let refused_resp = link
+        .recheck_cli("req-no-probe".into(), "claude")
+        .expect("recheck without probe");
+    assert_eq!(refused_resp.status, ActionStatus::Rejected);
+    assert!(refused_resp.result.is_none());
+    let after = link.detect().expect("detect unchanged");
+    assert!(after.clis.is_empty());
+    assert_eq!(after.at, before_at);
+
     let orch = link.orchestration().expect("empty orchestration");
     assert!(orch.roles.is_empty());
     assert!(orch.workers_by_model.is_empty());
     assert_eq!(orch.verify_share.actual, None);
+
+    // 2. With a probe and NO seeded DetectReport, cli_recheck persists its result for subsequent detect().
+    let board_probe_only = Board::new().with_cli_probe(|harness| CliDetect {
+        harness: harness.to_owned(),
+        path_display: Some("/usr/local/bin/codex".into()),
+        version: Some("0.175.0".into()),
+        tested: true,
+        adapter: harness.to_owned(),
+        login: LoginState::Ok,
+        credential: "oauth".into(),
+        model_tiers: Some(2),
+        quota_source: QuotaSource::Probe,
+        catalog_source: "cli".into(),
+    });
+    let engine_probe = LiveEngine::start(board_probe_only, false);
+    let mut link2 = engine_probe.connect();
+    let ok = link2
+        .recheck_cli("req-probe-unseeded".into(), "codex")
+        .expect("recheck with probe on unseeded board");
+    assert_eq!(ok.status, ActionStatus::Done);
+    let after_probe = link2.detect().expect("detect reflects persisted probe");
+    assert_eq!(after_probe.clis.len(), 1);
+    assert_eq!(after_probe.clis[0].harness, "codex");
+    assert_eq!(after_probe.clis[0].login, LoginState::Ok);
+    assert_eq!(after_probe.clis[0].version.as_deref(), Some("0.175.0"));
 }

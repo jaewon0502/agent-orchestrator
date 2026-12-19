@@ -38,8 +38,8 @@ use orch_contract::ids::{Kind, parse_canonical_id};
 use orch_contract::{
     ActionParams, ActionRequest, ActionResponse, ActionResult, ActionStatus, Briefing, CliDetect,
     ConfirmState, DetectReport, DockerDetect, DoctorReport, FolderInfo, FolderKind, JudgeDiversity,
-    LeaseState, Locale, LoginState, MessageKey, MessageRef, OrchestrationView, PersonalSkill,
-    QuotaSource, RoleRouteView, SettingChange, SettingsView, UxEvent,
+    LeaseState, Locale, MessageKey, MessageRef, OrchestrationView, PersonalSkill, RoleRouteView,
+    SettingChange, SettingsView, UxEvent,
 };
 use orch_store::Connection;
 use serde_json::{Map, Value};
@@ -891,26 +891,22 @@ impl Board {
                 MessageKey::ErrorBadRequest,
             );
         }
-        let mut detect = if let Some(probe) = &self.cli_probe {
-            probe(harness)
-        } else {
-            lock(&self.detect)
-                .as_ref()
-                .and_then(|report| report.clis.iter().find(|c| c.harness == harness).cloned())
-                .unwrap_or_else(|| default_cli_detect(harness))
+        let Some(probe) = &self.cli_probe else {
+            return refused(req);
         };
+        let mut detect = probe(harness);
         detect.harness = harness.to_owned();
         if detect.model_tiers.is_some_and(|n| n < 0) {
             detect.model_tiers = None;
         }
-        if let Some(report) = lock(&self.detect).as_mut() {
-            if let Some(slot) = report.clis.iter_mut().find(|c| c.harness == harness) {
-                *slot = detect.clone();
-            } else {
-                report.clis.push(detect.clone());
-            }
-            report.at = now;
+        let mut slot = lock(&self.detect);
+        let report = slot.get_or_insert_with(|| default_detect_report(now));
+        if let Some(existing) = report.clis.iter_mut().find(|c| c.harness == harness) {
+            *existing = detect.clone();
+        } else {
+            report.clis.push(detect.clone());
         }
+        report.at = now;
         ActionResponse {
             request_id: req.request_id.clone(),
             status: ActionStatus::Done,
@@ -1888,21 +1884,6 @@ impl Desk {
 
 fn valid_harness_name(harness: &str) -> bool {
     !harness.trim().is_empty() && !harness.chars().any(char::is_control)
-}
-
-fn default_cli_detect(harness: &str) -> CliDetect {
-    CliDetect {
-        harness: harness.to_owned(),
-        path_display: None,
-        version: None,
-        tested: false,
-        adapter: harness.to_owned(),
-        login: LoginState::Missing,
-        credential: "none".to_owned(),
-        model_tiers: None,
-        quota_source: QuotaSource::None,
-        catalog_source: "none".to_owned(),
-    }
 }
 
 fn default_detect_report(at: f64) -> DetectReport {
