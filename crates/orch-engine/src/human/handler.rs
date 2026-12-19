@@ -39,11 +39,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use orch_contract::ids::{Kind, parse_canonical_id, parse_id};
 use orch_contract::{
-    ActionParams, ActionRequest, ActionResponse, ActionResult, ActionStatus, Banner, Briefing,
-    CliDetect, ConfirmState, DetectReport, DisplayText, DockerDetect, DoctorReport, FolderInfo,
-    FolderKind, JudgeDiversity, LandingStateKind, LandingTarget, LeaseState, Locale, MessageKey,
-    MessageRef, Milestone, OrchestrationView, PersonalSkill, RoleRouteView, RouteOption, RunMode,
-    Scalar, SettingChange, SettingsView, TextOrigin, UxEvent, UxEventBody,
+    ActionError, ActionParams, ActionRequest, ActionResponse, ActionResult, ActionStatus,
+    AnswerChoice, ApprovalMode, AttachmentIn, Banner, BlueprintRef, Briefing, CliDetect,
+    ConfirmState, DetectReport, DisplayText, DockerDetect, DoctorReport, FolderInfo, FolderKind,
+    JudgeDiversity, LandingStateKind, LandingTarget, LeaseState, Locale, MessageKey, MessageRef,
+    Milestone, OrchestrationView, PersonalSkill, PlanPreview, PlaybookKind, RoleRouteView,
+    RouteOption, RunMode, Scalar, SettingChange, SettingsView, TargetRef, TextOrigin, UxEvent,
+    UxEventBody,
 };
 use orch_store::Connection;
 use serde_json::{Map, Value};
@@ -58,6 +60,10 @@ use crate::manager::apply::ApplyFailure;
 use crate::manager::landing::{
     FallbackReason, LandingError, LandingOutcome, LandingRequest, land as run_landing,
 };
+use crate::phase0::blueprint::{
+    BlueprintError, ConfirmBlueprintOutcome, UpdateBlueprintOutcome, confirm_blueprint,
+    load_blueprint, set_playbook,
+};
 use crate::phase0::detect::{
     DetectInputs, build_detect_report, detect_platform, detect_terminal, valid_detect_report,
 };
@@ -65,6 +71,10 @@ use crate::phase0::folder::{FolderGuard, inspect as inspect_folder};
 use crate::phase0::proof::{
     ProofSelector, ProofTextError, load_bundle as load_proof_bundle, load_proof_text,
     parse_artifact_id, valid_id as valid_proof_id,
+};
+use crate::phase0::session::{
+    LaunchMode, SessionError, StartSessionRequest, answer_question, cancel_session,
+    finish_questions, launch_goal, prepare_back_to_blueprint, prepare_retry, start_session,
 };
 use crate::policy::control::{ControlConfig, JUDGED_ROLES, RUBRIC_DIR};
 use crate::policy::schema::Policy;
@@ -986,6 +996,13 @@ impl Board {
             let _ = self.publish(conn, facts, now);
             return Ok(lock(&self.gate).finish(req, response));
         }
+        if matches!(req.params, ActionParams::BlueprintCancel {})
+            && let Err(response) = blueprint_cancel_preflight(conn, req)
+                .map_err(|()| WireError::new(ErrorCode::Internal))?
+        {
+            let _ = self.publish(conn, facts, now);
+            return Ok(lock(&self.gate).finish(req, response));
+        }
         let has_full_stop =
             crate::control::has_full_stop(conn).map_err(|_| WireError::new(ErrorCode::Internal))?;
         let run = if matches!(req.params, ActionParams::Confirm { .. }) || self.runs(&req.params) {
@@ -1012,6 +1029,9 @@ impl Board {
                         ActionParams::Resume { .. } => message(MessageKey::ActionResumeLabel),
                         ActionParams::LandingApply { .. } => {
                             message(MessageKey::ActionLandingApplyLabel)
+                        }
+                        ActionParams::BlueprintCancel {} => {
+                            message(MessageKey::ActionBlueprintCancelLabel)
                         }
                         _ => live
                             .as_ref()
@@ -1048,9 +1068,9 @@ impl Board {
     }
 
     /// Whether this manager runs `params`: control actions (`stop`, `pause`, `resume`,
-    /// `recovery_resume`, `exit_choice`), `landing_apply`, `briefing_mark_read`,
-    /// `skills_confirm`, `skill_set_excluded`, `feedback_submit`, `cli_recheck`, and
-    /// `control_apply` or `settings_*` with a control folder.
+    /// `recovery_resume`, `exit_choice`), Phase 0 Screen 0–3 actions, `landing_apply`,
+    /// `briefing_mark_read`, `skills_confirm`, `skill_set_excluded`, `feedback_submit`,
+    /// `cli_recheck`, and `control_apply` or `settings_*` with a control folder.
     fn runs(&self, params: &ActionParams) -> bool {
         match params {
             ActionParams::Stop { .. }
@@ -1058,6 +1078,19 @@ impl Board {
             | ActionParams::Resume { .. }
             | ActionParams::RecoveryResume { .. }
             | ActionParams::ExitChoice { .. }
+            | ActionParams::Phase0Start { .. }
+            | ActionParams::Phase0Answer { .. }
+            | ActionParams::Phase0QuestionsDone {}
+            | ActionParams::Phase0Cancel {}
+            | ActionParams::BlueprintConfirm {}
+            | ActionParams::BlueprintSetPlaybook { .. }
+            | ActionParams::BlueprintCancel {}
+            | ActionParams::PrepareRetry {}
+            | ActionParams::PrepareBackToBlueprint {}
+            | ActionParams::PrepareCancel {}
+            | ActionParams::LaunchNow {}
+            | ActionParams::LaunchHold {}
+            | ActionParams::LaunchSeedOnly {}
             | ActionParams::LandingApply { .. }
             | ActionParams::BriefingMarkRead { .. }
             | ActionParams::SkillsConfirm { .. }
@@ -1083,6 +1116,9 @@ impl Board {
     ) -> Result<(ActionResponse, Vec<UxEventBody>), ()> {
         if let Some(done) = crate::control::act(conn, req, running, now) {
             return done.map(|r| (r, Vec::new())).map_err(drop);
+        }
+        if let Some(done) = self.phase0_action(conn, req, now) {
+            return done.map(|r| (r, Vec::new()));
         }
         if let ActionParams::LandingApply { goal_id, target } = &req.params {
             return self.landing_apply_action(conn, req, goal_id, *target, now);
@@ -1116,6 +1152,159 @@ impl Board {
             }
         }
         Ok((refused(req), Vec::new()))
+    }
+
+    fn phase0_action(
+        &self,
+        conn: &mut Connection,
+        req: &ActionRequest,
+        now: f64,
+    ) -> Option<Result<ActionResponse, ()>> {
+        match &req.params {
+            ActionParams::Phase0Start {
+                text,
+                attachments,
+                folder_choice,
+                approval_mode,
+            } => Some(self.phase0_start_action(
+                conn,
+                req,
+                text,
+                attachments,
+                folder_choice,
+                *approval_mode,
+                now,
+            )),
+            ActionParams::Phase0Answer {
+                question_id,
+                choice,
+                free_text,
+            } => Some(phase0_answer_action(
+                conn,
+                req,
+                question_id,
+                *choice,
+                free_text.as_deref(),
+                now,
+            )),
+            ActionParams::Phase0QuestionsDone {} => {
+                Some(phase0_questions_done_action(conn, req, now))
+            }
+            ActionParams::Phase0Cancel {} => Some(phase0_cancel_action(
+                conn,
+                req,
+                &["intake", "questioning"],
+                now,
+            )),
+            ActionParams::BlueprintConfirm {} => Some(blueprint_confirm_action(conn, req, now)),
+            ActionParams::BlueprintSetPlaybook { playbook } => {
+                Some(blueprint_set_playbook_action(conn, req, *playbook, now))
+            }
+            ActionParams::BlueprintCancel {} => Some(blueprint_cancel_action(conn, req, now)),
+            ActionParams::PrepareRetry {} => Some(prepare_retry_action(conn, req, now)),
+            ActionParams::PrepareBackToBlueprint {} => {
+                Some(prepare_back_to_blueprint_action(conn, req, now))
+            }
+            ActionParams::PrepareCancel {} => {
+                Some(phase0_cancel_action(conn, req, &["prep_failed"], now))
+            }
+            ActionParams::LaunchNow {} => {
+                Some(phase0_launch_action(conn, req, LaunchMode::Now, now))
+            }
+            ActionParams::LaunchHold {} => {
+                Some(phase0_launch_action(conn, req, LaunchMode::Hold, now))
+            }
+            ActionParams::LaunchSeedOnly {} => {
+                Some(phase0_launch_action(conn, req, LaunchMode::SeedOnly, now))
+            }
+            _ => None,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn phase0_start_action(
+        &self,
+        conn: &mut Connection,
+        req: &ActionRequest,
+        text: &str,
+        attachments: &[AttachmentIn],
+        folder_choice: &str,
+        approval_mode: Option<ApprovalMode>,
+        now: f64,
+    ) -> Result<ActionResponse, ()> {
+        if req.item_id.is_some()
+            || req.expect.item_version.is_some()
+            || req.expect.blueprint.is_some()
+            || req.expect.merge_id.is_some()
+            || !matches!(folder_choice, "here" | "subdir" | "git_init")
+        {
+            return Ok(bad_request_response(req));
+        }
+        if let Some(target) = &req.target
+            && (target.kind != Kind::Repo
+                || parse_canonical_id(&target.id, Some(Kind::Repo)).is_err())
+        {
+            return Ok(bad_request_response(req));
+        }
+        if orch_store::user_version(conn).map_err(drop)? < 4 {
+            return Ok(refused(req));
+        }
+        let repo_id = if let Some(target) = &req.target {
+            target.id.clone()
+        } else {
+            let mut stmt = conn
+                .prepare("SELECT id FROM repos ORDER BY created_at ASC, id ASC LIMIT 1")
+                .map_err(drop)?;
+            let mut rows = stmt.query([]).map_err(drop)?;
+            let Some(row) = rows.next().map_err(drop)? else {
+                return Ok(not_found_response(req));
+            };
+            row.get::<_, String>(0).map_err(drop)?
+        };
+        let Some(repo) = orch_store::work::get_repo(conn, &repo_id).map_err(drop)? else {
+            return Ok(not_found_response(req));
+        };
+        let state_root = self.state_root.clone().or_else(|| {
+            conn.path()
+                .filter(|p| !p.is_empty())
+                .and_then(|p| Path::new(p).parent().map(Path::to_path_buf))
+        });
+        let root_path = match state_root {
+            Some(root) => root,
+            None if attachments.is_empty() => PathBuf::from("."),
+            None => return Err(()),
+        };
+        let folder = inspect_folder(&repo.source_path, &self.folder_guard);
+        match start_session(
+            conn,
+            &root_path,
+            &StartSessionRequest {
+                repo_id: &repo.id,
+                text,
+                attachments,
+                folder,
+                approval_mode: approval_mode.unwrap_or(ApprovalMode::ReviewImportant),
+                has_failing_tests: false,
+                has_metric_repo: false,
+            },
+            now,
+        ) {
+            Ok((session, _selection)) => Ok(ActionResponse {
+                request_id: req.request_id.clone(),
+                status: ActionStatus::Done,
+                receipt: None,
+                error: None,
+                challenge: None,
+                effects: vec![TargetRef {
+                    kind: Kind::Goal,
+                    id: session.goal_id.clone(),
+                }],
+                result: Some(ActionResult::Goal {
+                    goal_id: session.goal_id,
+                }),
+            }),
+            Err(err) => map_session_error(req, err),
+        }
     }
 
     fn landing_preflight_rejection(
@@ -1879,6 +2068,439 @@ impl Sent {
 fn full_stop(req: &ActionRequest) -> bool {
     req.target.is_none()
         && matches!(&req.params, ActionParams::Stop { scope, target: None } if scope == "all")
+}
+
+fn parse_blueprint_args(args: &Map<String, Value>) -> Result<(&str, Option<i64>), WireError> {
+    if args.is_empty() || args.len() > 2 {
+        return Err(WireError::new(ErrorCode::BadRequest));
+    }
+    let mut goal_id: Option<&str> = None;
+    let mut version: Option<i64> = None;
+    for (key, val) in args {
+        match key.as_str() {
+            "goal_id" => {
+                let Some(id) = val.as_str() else {
+                    return Err(WireError::new(ErrorCode::BadRequest));
+                };
+                parse_canonical_id(id, Some(Kind::Goal))
+                    .map_err(|_| WireError::new(ErrorCode::BadRequest))?;
+                goal_id = Some(id);
+            }
+            "version" => {
+                let Some(v) = val.as_i64().filter(|&v| v > 0) else {
+                    return Err(WireError::new(ErrorCode::BadRequest));
+                };
+                version = Some(v);
+            }
+            _ => return Err(WireError::new(ErrorCode::BadRequest)),
+        }
+    }
+    let Some(goal_id) = goal_id else {
+        return Err(WireError::new(ErrorCode::BadRequest));
+    };
+    Ok((goal_id, version))
+}
+
+fn parse_plan_args(args: &Map<String, Value>) -> Result<&str, WireError> {
+    if args.len() != 1 {
+        return Err(WireError::new(ErrorCode::BadRequest));
+    }
+    let Some(Value::String(goal_id)) = args.get("goal_id") else {
+        return Err(WireError::new(ErrorCode::BadRequest));
+    };
+    parse_canonical_id(goal_id, Some(Kind::Goal))
+        .map_err(|_| WireError::new(ErrorCode::BadRequest))?;
+    Ok(goal_id.as_str())
+}
+
+fn bad_request_response(req: &ActionRequest) -> ActionResponse {
+    crate::control::rejected(
+        req.request_id.clone(),
+        ErrorCode::BadRequest.as_str(),
+        MessageKey::ErrorBadRequest,
+    )
+}
+
+fn not_found_response(req: &ActionRequest) -> ActionResponse {
+    crate::control::rejected(
+        req.request_id.clone(),
+        ErrorCode::NotFound.as_str(),
+        MessageKey::ErrorNotFound,
+    )
+}
+
+fn conflict_response(req: &ActionRequest) -> ActionResponse {
+    crate::control::rejected(
+        req.request_id.clone(),
+        ErrorCode::Conflict.as_str(),
+        MessageKey::ErrorConflict,
+    )
+}
+
+fn done_with_goal_effect(req: &ActionRequest, goal_id: String) -> ActionResponse {
+    ActionResponse {
+        request_id: req.request_id.clone(),
+        status: ActionStatus::Done,
+        receipt: None,
+        error: None,
+        challenge: None,
+        effects: vec![TargetRef {
+            kind: Kind::Goal,
+            id: goal_id,
+        }],
+        result: None,
+    }
+}
+
+fn map_session_error(req: &ActionRequest, err: SessionError) -> Result<ActionResponse, ()> {
+    match err {
+        SessionError::Invalid(_) => Ok(bad_request_response(req)),
+        SessionError::FolderRefused => Ok(refused(req)),
+        SessionError::WrongPhase => Ok(crate::control::stale(req.request_id.clone())),
+        SessionError::PlanHasViolations => Ok(conflict_response(req)),
+        SessionError::NotFound => Ok(not_found_response(req)),
+        SessionError::Store(_) | SessionError::Io(_) => Err(()),
+    }
+}
+
+fn map_blueprint_error(req: &ActionRequest, err: BlueprintError) -> Result<ActionResponse, ()> {
+    match err {
+        BlueprintError::Invalid(_) => Ok(bad_request_response(req)),
+        BlueprintError::Store(_) => Err(()),
+    }
+}
+
+fn resolve_phase0_goal(
+    conn: &Connection,
+    req: &ActionRequest,
+    allowed_phases: &[&str],
+    allow_blueprint_expect: bool,
+) -> Result<Result<String, ActionResponse>, ()> {
+    if req.item_id.is_some()
+        || req.expect.item_version.is_some()
+        || req.expect.merge_id.is_some()
+        || (!allow_blueprint_expect && req.expect.blueprint.is_some())
+    {
+        return Ok(Err(bad_request_response(req)));
+    }
+    let target_goal = match &req.target {
+        Some(t) if t.kind == Kind::Goal && parse_canonical_id(&t.id, Some(Kind::Goal)).is_ok() => {
+            Some(t.id.as_str())
+        }
+        Some(_) => return Ok(Err(bad_request_response(req))),
+        None => None,
+    };
+    let expect_goal = match &req.expect.blueprint {
+        Some(bp)
+            if parse_canonical_id(&bp.goal_id, Some(Kind::Goal)).is_ok()
+                && bp.version > 0
+                && !bp.hash.trim().is_empty() =>
+        {
+            Some(bp.goal_id.as_str())
+        }
+        Some(_) => return Ok(Err(bad_request_response(req))),
+        None => None,
+    };
+    if let (Some(a), Some(b)) = (target_goal, expect_goal)
+        && a != b
+    {
+        return Ok(Err(bad_request_response(req)));
+    }
+    if orch_store::user_version(conn).map_err(drop)? < 4 {
+        return Ok(Err(refused(req)));
+    }
+    if let Some(gid) = target_goal {
+        let Some(goal) = orch_store::read::get_goal(conn, gid).map_err(drop)? else {
+            return Ok(Err(not_found_response(req)));
+        };
+        let Some(meta) = orch_store::v4::get_goal_v4_meta(conn, gid).map_err(drop)? else {
+            return Ok(Err(not_found_response(req)));
+        };
+        if orch_store::v4::get_phase0_session(conn, gid)
+            .map_err(drop)?
+            .is_none()
+        {
+            return Ok(Err(not_found_response(req)));
+        }
+        if goal.state != "active" || !allowed_phases.contains(&meta.phase.as_str()) {
+            return Ok(Err(crate::control::stale(req.request_id.clone())));
+        }
+        return Ok(Ok(gid.to_owned()));
+    }
+
+    let mut stmt = conn
+        .prepare(
+            "SELECT g.id, g.phase FROM goals g \
+             JOIN phase0_sessions s ON s.goal_id = g.id \
+             WHERE g.state = 'active' \
+               AND g.phase IN ('intake', 'questioning', 'blueprint', 'preparing', \
+                               'prep_failed', 'planning', 'launching') \
+             ORDER BY g.created_at ASC, g.id ASC",
+        )
+        .map_err(drop)?;
+    let rows = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        .map_err(drop)?;
+    let mut matching = Vec::new();
+    let mut any_active = false;
+    for row in rows {
+        let (gid, phase) = row.map_err(drop)?;
+        any_active = true;
+        if allowed_phases.contains(&phase.as_str()) {
+            matching.push(gid);
+        }
+    }
+    match matching.as_slice() {
+        [only] => {
+            if let Some(eg) = expect_goal
+                && eg != only.as_str()
+            {
+                return Ok(Err(bad_request_response(req)));
+            }
+            Ok(Ok(only.clone()))
+        }
+        [] if any_active => Ok(Err(crate::control::stale(req.request_id.clone()))),
+        [] => {
+            if let Some(eg) = expect_goal
+                && orch_store::v4::get_phase0_session(conn, eg)
+                    .map_err(drop)?
+                    .is_some()
+            {
+                return Ok(Err(crate::control::stale(req.request_id.clone())));
+            }
+            Ok(Err(not_found_response(req)))
+        }
+        _ => Ok(Err(bad_request_response(req))),
+    }
+}
+
+fn blueprint_cancel_preflight(
+    conn: &Connection,
+    req: &ActionRequest,
+) -> Result<Result<String, ActionResponse>, ()> {
+    let goal_id = match resolve_phase0_goal(conn, req, &["blueprint"], true)? {
+        Ok(gid) => gid,
+        Err(resp) => return Ok(Err(resp)),
+    };
+    if let Some(expect_bp) = &req.expect.blueprint {
+        let latest = match load_blueprint(conn, &goal_id, None) {
+            Ok(bp) => bp,
+            Err(err) => return Ok(Err(map_blueprint_error(req, err)?)),
+        };
+        let matches = latest.is_some_and(|bp| {
+            bp.confirmed.is_none() && bp.version == expect_bp.version && bp.hash == expect_bp.hash
+        });
+        if !matches {
+            return Ok(Err(crate::control::stale(req.request_id.clone())));
+        }
+    }
+    Ok(Ok(goal_id))
+}
+
+fn phase0_answer_action(
+    conn: &mut Connection,
+    req: &ActionRequest,
+    question_id: &str,
+    choice: AnswerChoice,
+    free_text: Option<&str>,
+    now: f64,
+) -> Result<ActionResponse, ()> {
+    if choice != AnswerChoice::Free && free_text.is_some() {
+        return Ok(bad_request_response(req));
+    }
+    let goal_id = match resolve_phase0_goal(conn, req, &["questioning"], false)? {
+        Ok(gid) => gid,
+        Err(resp) => return Ok(resp),
+    };
+    match answer_question(conn, &goal_id, question_id, choice, free_text, now) {
+        Ok(_) => Ok(done_with_goal_effect(req, goal_id)),
+        Err(err) => map_session_error(req, err),
+    }
+}
+
+fn phase0_questions_done_action(
+    conn: &mut Connection,
+    req: &ActionRequest,
+    now: f64,
+) -> Result<ActionResponse, ()> {
+    let goal_id = match resolve_phase0_goal(conn, req, &["questioning"], false)? {
+        Ok(gid) => gid,
+        Err(resp) => return Ok(resp),
+    };
+    match finish_questions(conn, &goal_id, now) {
+        Ok(_) => Ok(done_with_goal_effect(req, goal_id)),
+        Err(err) => map_session_error(req, err),
+    }
+}
+
+fn phase0_cancel_action(
+    conn: &mut Connection,
+    req: &ActionRequest,
+    allowed_phases: &[&str],
+    now: f64,
+) -> Result<ActionResponse, ()> {
+    let goal_id = match resolve_phase0_goal(conn, req, allowed_phases, false)? {
+        Ok(gid) => gid,
+        Err(resp) => return Ok(resp),
+    };
+    match cancel_session(conn, &goal_id, now) {
+        Ok(()) => Ok(done_with_goal_effect(req, goal_id)),
+        Err(err) => map_session_error(req, err),
+    }
+}
+
+fn blueprint_confirm_action(
+    conn: &mut Connection,
+    req: &ActionRequest,
+    now: f64,
+) -> Result<ActionResponse, ()> {
+    let goal_id = match resolve_phase0_goal(conn, req, &["blueprint"], true)? {
+        Ok(gid) => gid,
+        Err(resp) => return Ok(resp),
+    };
+    let Some(expect_bp) = &req.expect.blueprint else {
+        return Ok(bad_request_response(req));
+    };
+    match confirm_blueprint(conn, &goal_id, expect_bp, "human", now) {
+        Ok(ConfirmBlueprintOutcome::Confirmed(_)) => Ok(done_with_goal_effect(req, goal_id)),
+        Ok(ConfirmBlueprintOutcome::Stale) => Ok(crate::control::stale(req.request_id.clone())),
+        Ok(ConfirmBlueprintOutcome::NotFound) => Ok(not_found_response(req)),
+        Ok(ConfirmBlueprintOutcome::Violations(violations)) => Ok(ActionResponse {
+            request_id: req.request_id.clone(),
+            status: ActionStatus::Rejected,
+            receipt: None,
+            error: Some(ActionError {
+                code: ErrorCode::BadRequest.as_str().to_owned(),
+                message: message(MessageKey::ErrorBadRequest),
+            }),
+            challenge: None,
+            effects: Vec::new(),
+            result: Some(ActionResult::Violations { violations }),
+        }),
+        Err(err) => map_blueprint_error(req, err),
+    }
+}
+
+fn blueprint_set_playbook_action(
+    conn: &mut Connection,
+    req: &ActionRequest,
+    playbook: PlaybookKind,
+    now: f64,
+) -> Result<ActionResponse, ()> {
+    let goal_id = match resolve_phase0_goal(conn, req, &["blueprint"], true)? {
+        Ok(gid) => gid,
+        Err(resp) => return Ok(resp),
+    };
+    let expect_bp = if let Some(bp) = &req.expect.blueprint {
+        bp.clone()
+    } else {
+        let Some(latest) = (match load_blueprint(conn, &goal_id, None) {
+            Ok(bp) => bp,
+            Err(err) => return map_blueprint_error(req, err),
+        }) else {
+            return Ok(not_found_response(req));
+        };
+        BlueprintRef {
+            goal_id: latest.goal_id,
+            version: latest.version,
+            hash: latest.hash,
+        }
+    };
+    match set_playbook(
+        conn,
+        &goal_id,
+        &expect_bp,
+        playbook,
+        message(MessageKey::PlaybookSignalPersonChose),
+        now,
+    ) {
+        Ok(UpdateBlueprintOutcome::Updated(_)) => Ok(done_with_goal_effect(req, goal_id)),
+        Ok(UpdateBlueprintOutcome::Stale) => Ok(crate::control::stale(req.request_id.clone())),
+        Ok(UpdateBlueprintOutcome::NotFound) => Ok(not_found_response(req)),
+        Err(err) => map_blueprint_error(req, err),
+    }
+}
+
+fn blueprint_cancel_action(
+    conn: &mut Connection,
+    req: &ActionRequest,
+    now: f64,
+) -> Result<ActionResponse, ()> {
+    let goal_id = match blueprint_cancel_preflight(conn, req)? {
+        Ok(gid) => gid,
+        Err(resp) => return Ok(resp),
+    };
+    match cancel_session(conn, &goal_id, now) {
+        Ok(()) => Ok(done_with_goal_effect(req, goal_id)),
+        Err(err) => map_session_error(req, err),
+    }
+}
+
+fn prepare_retry_action(
+    conn: &mut Connection,
+    req: &ActionRequest,
+    now: f64,
+) -> Result<ActionResponse, ()> {
+    let goal_id = match resolve_phase0_goal(conn, req, &["prep_failed"], false)? {
+        Ok(gid) => gid,
+        Err(resp) => return Ok(resp),
+    };
+    match prepare_retry(conn, &goal_id, now) {
+        Ok(_) => Ok(done_with_goal_effect(req, goal_id)),
+        Err(err) => map_session_error(req, err),
+    }
+}
+
+fn prepare_back_to_blueprint_action(
+    conn: &mut Connection,
+    req: &ActionRequest,
+    now: f64,
+) -> Result<ActionResponse, ()> {
+    let goal_id = match resolve_phase0_goal(conn, req, &["prep_failed", "planning"], false)? {
+        Ok(gid) => gid,
+        Err(resp) => return Ok(resp),
+    };
+    match prepare_back_to_blueprint(conn, &goal_id, now) {
+        Ok(_) => Ok(done_with_goal_effect(req, goal_id)),
+        Err(err) => map_session_error(req, err),
+    }
+}
+
+fn phase0_launch_action(
+    conn: &mut Connection,
+    req: &ActionRequest,
+    mode: LaunchMode,
+    now: f64,
+) -> Result<ActionResponse, ()> {
+    let goal_id = match resolve_phase0_goal(conn, req, &["launching"], false)? {
+        Ok(gid) => gid,
+        Err(resp) => return Ok(resp),
+    };
+    match launch_goal(conn, &goal_id, mode, now) {
+        Ok(outcome) => {
+            let mut effects = Vec::with_capacity(1 + outcome.created_card_ids.len());
+            effects.push(TargetRef {
+                kind: Kind::Goal,
+                id: outcome.goal_id,
+            });
+            for card_id in outcome.created_card_ids {
+                effects.push(TargetRef {
+                    kind: Kind::Card,
+                    id: card_id,
+                });
+            }
+            Ok(ActionResponse {
+                request_id: req.request_id.clone(),
+                status: ActionStatus::Done,
+                receipt: None,
+                error: None,
+                challenge: None,
+                effects,
+                result: None,
+            })
+        }
+        Err(err) => map_session_error(req, err),
+    }
 }
 
 fn parse_peek_args(args: &Map<String, Value>) -> Result<(&str, i64), WireError> {
@@ -2748,6 +3370,72 @@ impl Handler for EngineHandler {
                     .raw_log_page(attempt_id, page)
                     .ok_or_else(|| WireError::new(ErrorCode::NotFound))?;
                 serde_json::to_value(page_view).map_err(|_| WireError::new(ErrorCode::Internal))
+            }
+            "blueprint" => {
+                let (goal_id, version) = parse_blueprint_args(args)?;
+                if feed.is_none() {
+                    return Err(WireError::new(ErrorCode::Busy));
+                }
+                let db_path = {
+                    let cache = lock(&self.board.briefings);
+                    cache
+                        .as_ref()
+                        .ok_or_else(|| WireError::new(ErrorCode::Busy))?
+                        .db_path
+                        .clone()
+                };
+                drop(feed);
+                let Some(db_path) = db_path else {
+                    return Err(WireError::new(ErrorCode::NotFound));
+                };
+                let ro = orch_store::open_read_only(&db_path)
+                    .map_err(|_| WireError::new(ErrorCode::Internal))?;
+                let bp = load_blueprint(&ro, goal_id, version)
+                    .map_err(|err| match err {
+                        BlueprintError::Invalid(_) => WireError::new(ErrorCode::BadRequest),
+                        BlueprintError::Store(_) => WireError::new(ErrorCode::Internal),
+                    })?
+                    .ok_or_else(|| WireError::new(ErrorCode::NotFound))?;
+                serde_json::to_value(bp).map_err(|_| WireError::new(ErrorCode::Internal))
+            }
+            "plan" => {
+                let goal_id = parse_plan_args(args)?;
+                if feed.is_none() {
+                    return Err(WireError::new(ErrorCode::Busy));
+                }
+                let db_path = {
+                    let cache = lock(&self.board.briefings);
+                    cache
+                        .as_ref()
+                        .ok_or_else(|| WireError::new(ErrorCode::Busy))?
+                        .db_path
+                        .clone()
+                };
+                drop(feed);
+                let Some(db_path) = db_path else {
+                    return Err(WireError::new(ErrorCode::NotFound));
+                };
+                let ro = orch_store::open_read_only(&db_path)
+                    .map_err(|_| WireError::new(ErrorCode::Internal))?;
+                if orch_store::user_version(&ro).map_err(|_| WireError::new(ErrorCode::Internal))?
+                    < 4
+                {
+                    return Err(WireError::new(ErrorCode::NotFound));
+                }
+                let Some(row) = orch_store::v4::get_phase0_session(&ro, goal_id)
+                    .map_err(|_| WireError::new(ErrorCode::Internal))?
+                else {
+                    return Err(WireError::new(ErrorCode::NotFound));
+                };
+                let Some(plan_val) = row.plan else {
+                    return Err(WireError::new(ErrorCode::NotFound));
+                };
+                let plan: PlanPreview = serde_json::from_value(plan_val)
+                    .map_err(|_| WireError::new(ErrorCode::NotFound))?;
+                if plan.review_rounds < 0 {
+                    return Err(WireError::new(ErrorCode::NotFound));
+                }
+                serde_json::to_value(plan).map_err(|_| WireError::new(ErrorCode::Internal))
             }
             _ => Err(WireError::new(ErrorCode::NotFound)),
         }

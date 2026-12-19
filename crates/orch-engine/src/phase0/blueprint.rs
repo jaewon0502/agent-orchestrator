@@ -450,7 +450,14 @@ pub fn set_playbook(
     next.hash = canonical_blueprint_hash(&next)?;
     next.violations = validate_blueprint(&next);
     let row = blueprint_to_row(&next)?;
-    orch_store::write(conn, |tx| v4::insert_blueprint(tx, &row))?;
+    orch_store::write(conn, |tx| {
+        v4::insert_blueprint(tx, &row)?;
+        tx.execute(
+            "UPDATE goals SET playbook = ?1, updated_at = ?2 WHERE id = ?3",
+            (playbook.as_str(), now, goal_id),
+        )?;
+        Ok(())
+    })?;
     Ok(UpdateBlueprintOutcome::Updated(Box::new(next)))
 }
 
