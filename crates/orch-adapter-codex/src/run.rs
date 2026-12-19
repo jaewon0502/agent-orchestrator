@@ -347,6 +347,10 @@ fn nonblocking(fd: &impl AsFd) -> Result<(), Failure> {
 
 const OBSERVE_EVERY: Duration = Duration::from_millis(200);
 const IDLE_FIRST: Duration = Duration::from_millis(1);
+/// After the leader exits (its group is killed then), how long a descendant that left the
+/// group may keep the pipes open before the output counts as ended: `orch.proc`'s
+/// `POST_EXIT_EOF_WAIT` plus `DRAIN_TIMEOUT`, where the reference reports `pipe_leak`.
+const POST_EXIT_WAIT: Duration = Duration::from_secs(3);
 
 /// With nothing left to poll, back off towards the observation period.
 fn next_idle(idle: Duration) -> Duration {
@@ -628,6 +632,7 @@ fn drive<G>(
     nonblocking(&io.stderr)?;
     let mut last_tick = Instant::now();
     let mut idle = IDLE_FIRST;
+    let mut exited_at = None;
     loop {
         // Checked before every write, the first one included: the observer may have
         // cancelled or used up the deadline, and a stopped run never succeeds.
@@ -637,20 +642,32 @@ fn drive<G>(
         }
         let progress = io.transfer(consume)?;
         worker.reap_if_done()?;
-        if io.closed()
-            && let Some(status) = worker.exit
-        {
-            if status.success() && !io.input.is_empty() {
-                return Err(Failure::Io.into());
+        if let Some(status) = worker.exit {
+            let exited: &mut Instant = exited_at.get_or_insert_with(Instant::now);
+            if !io.closed() && exited.elapsed() >= POST_EXIT_WAIT {
+                // Only an escaped descendant can still hold the pipes: stop reading them.
+                if !io.out_eof {
+                    io.out_eof = true;
+                    consume(&[], true)?;
+                }
+                io.err_eof = true;
             }
-            return Ok((status, std::mem::take(&mut io.diagnostics)));
+            if io.closed() {
+                if status.success() && !io.input.is_empty() {
+                    return Err(Failure::Io.into());
+                }
+                return Ok((status, std::mem::take(&mut io.diagnostics)));
+            }
         }
         // A busy pipe must not postpone configuration checks or late rollout discovery.
         if last_tick.elapsed() >= OBSERVE_EVERY {
             consume(&[], false)?;
             last_tick = Instant::now();
         }
-        let remaining = control.until.saturating_duration_since(Instant::now());
+        let mut remaining = control.until.saturating_duration_since(Instant::now());
+        if let Some(exited) = exited_at {
+            remaining = remaining.min(POST_EXIT_WAIT.saturating_sub(exited.elapsed()));
+        }
         if progress {
             idle = IDLE_FIRST;
         } else {
