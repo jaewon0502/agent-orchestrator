@@ -617,7 +617,7 @@ impl<'a, P: Pool> Resident<'a, P> {
         self.setup = std::mem::take(&mut engine.setup);
         changed |= setup?;
         changed |= engine.promote(None)?;
-        let mut cards = engine.cards()?;
+        let mut cards = engine.cards()?.to_vec();
         cards.sort_by(|a, b| a.created_at.total_cmp(&b.created_at).then(a.id.cmp(&b.id)));
         self.delays.later.retain(|_, deadline| *deadline > now);
         self.sample(now)?;
