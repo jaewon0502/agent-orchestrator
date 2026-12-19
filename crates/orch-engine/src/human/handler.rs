@@ -760,7 +760,8 @@ impl Board {
         let mut live_roles = Vec::new();
         let facts = match &self.control {
             Some(control) => {
-                let (next_facts, next_view, roles) = control.read(conn, written.as_ref(), facts, now);
+                let (next_facts, next_view, roles) =
+                    control.read(conn, written.as_ref(), facts, now);
                 read = next_facts;
                 view = Some(next_view);
                 live_roles = roles;
