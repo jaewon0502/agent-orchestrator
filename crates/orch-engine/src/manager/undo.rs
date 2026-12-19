@@ -209,14 +209,39 @@ enum PrepareResult {
 /// Returns [`UndoError`] on invalid `now`, schema < 4, git errors, or SQLite errors.
 pub fn recover_pending_reverts(
     conn: &mut Connection,
+    repo_id: &str,
     canonical_repo: &Path,
     now: f64,
 ) -> Result<RecoveredReverts, UndoError> {
+    parse_canonical_id(repo_id, Some(Kind::Repo))
+        .map_err(|_| UndoError::Invalid("invalid repo_id"))?;
     if !now.is_finite() {
         return Err(UndoError::Invalid("now must be finite"));
     }
     if orch_store::user_version(conn)? < 4 {
         return Err(UndoError::Invalid("undo requires schema version 4"));
+    }
+    let stored_canonical: Option<String> = {
+        let mut stmt = conn
+            .prepare("SELECT canonical_path FROM repos WHERE id = ?1")
+            .map_err(StoreError::Sqlite)?;
+        let mut rows = stmt.query([repo_id]).map_err(StoreError::Sqlite)?;
+        match rows.next().map_err(StoreError::Sqlite)? {
+            Some(row) => Some(row.get(0).map_err(StoreError::Sqlite)?),
+            None => None,
+        }
+    };
+    let Some(stored_canonical) = stored_canonical else {
+        return Err(UndoError::Invalid("unknown repo_id"));
+    };
+    let expected_path = std::fs::canonicalize(&stored_canonical)
+        .unwrap_or_else(|_| PathBuf::from(&stored_canonical));
+    let actual_path =
+        std::fs::canonicalize(canonical_repo).unwrap_or_else(|_| canonical_repo.to_path_buf());
+    if expected_path != actual_path {
+        return Err(UndoError::Invalid(
+            "canonical_repo does not match repo_id canonical_path",
+        ));
     }
     let main_sha = rev_parse_commit(canonical_repo, "refs/heads/main")
         .ok_or(UndoError::GitFailed("canonical refs/heads/main missing"))?;
@@ -225,12 +250,12 @@ pub fn recover_pending_reverts(
         let mut stmt = conn
             .prepare(
                 "SELECT id, card_id, candidate_sha FROM merges \
-                 WHERE revert_of IS NOT NULL AND status = 'committing' \
+                 WHERE repo_id = ?1 AND revert_of IS NOT NULL AND status = 'committing' \
                  ORDER BY enqueued_at ASC, id ASC",
             )
             .map_err(StoreError::Sqlite)?;
         let rows = stmt
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .query_map([repo_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
             .map_err(StoreError::Sqlite)?;
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(StoreError::Sqlite)?
@@ -353,11 +378,9 @@ pub fn plan_undo_goal(conn: &Connection, goal_id: &str) -> Result<UndoGoalPlan, 
     Ok(UndoGoalPlan::Ready(targets))
 }
 
-/// Execute `undo_last_merge` against `canonical_repo` and update the database durably.
-///
-/// # Errors
-/// Returns [`UndoError`] on invalid inputs, schema < 4, git failure, or SQLite failure.
-pub fn execute_undo_last_merge(
+/// Test-only helper that runs `undo_last_merge` with a no-op deterministic check.
+#[cfg(test)]
+fn execute_undo_last_merge(
     conn: &mut Connection,
     canonical_repo: &Path,
     goal_id: &str,
@@ -474,14 +497,9 @@ where
     })
 }
 
-/// Execute `undo_goal` against `canonical_repo`, optionally fast-forwarding a previously landed
-/// target (`orch/<goal_id>` branch or default branch) in `source_repo` without resetting or
-/// force-updating, and record all revert merges, `human_undo` holds, goal phase reset, and
-/// `reverted` landing row in SQLite.
-///
-/// # Errors
-/// Returns [`UndoError`] on invalid inputs, schema < 4, git failure, or SQLite failure.
-pub fn execute_undo_goal(
+/// Test-only helper that runs `undo_goal` with a no-op deterministic check.
+#[cfg(test)]
+fn execute_undo_goal(
     conn: &mut Connection,
     canonical_repo: &Path,
     source_repo: Option<&Path>,
@@ -1637,7 +1655,7 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        let rec1 = recover_pending_reverts(&mut f1.conn, &f1.canonical, NOW + 1.0).unwrap();
+        let rec1 = recover_pending_reverts(&mut f1.conn, "R1", &f1.canonical, NOW + 1.0).unwrap();
         assert_eq!(rec1.abandoned_merge_ids, vec!["M90"]);
         assert!(rec1.finalized_merge_ids.is_empty());
         // Retry now succeeds cleanly.
@@ -1678,7 +1696,7 @@ mod tests {
         .unwrap();
         assert!(apply_prepared_to_canonical(&f2.canonical, &prepared).unwrap());
 
-        let rec2 = recover_pending_reverts(&mut f2.conn, &f2.canonical, NOW + 1.0).unwrap();
+        let rec2 = recover_pending_reverts(&mut f2.conn, "R1", &f2.canonical, NOW + 1.0).unwrap();
         assert_eq!(rec2.finalized_merge_ids, vec!["M91"]);
         assert!(rec2.abandoned_merge_ids.is_empty());
         let c2 = orch_store::read::get_card(&f2.conn, "C00002")
@@ -1862,6 +1880,137 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM merges", [], |r| r.get(0))
             .unwrap();
         assert_eq!(merge_count, 2);
+
+        // Goal-wide undo check failure also preserves canonical ref and DB.
+        let out_goal = execute_undo_goal_with_check(
+            &mut f.conn,
+            &f.canonical,
+            Some(&f.source),
+            "G3",
+            NOW + 2.0,
+            |_, _| Ok(false),
+        )
+        .unwrap();
+        assert_eq!(out_goal, UndoGoalOutcome::ChecksFailed);
+        assert_eq!(
+            rev_parse_commit(&f.canonical, "refs/heads/main").as_deref(),
+            Some(main_before.as_str())
+        );
+        let merge_count_after: i64 = f
+            .conn
+            .query_row("SELECT COUNT(*) FROM merges", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(merge_count_after, 2);
+    }
+
+    #[test]
+    fn recover_pending_reverts_is_scoped_to_matching_repo_only() {
+        let mut f1 = RepoFixture::new();
+        let f2 = RepoFixture::new();
+
+        // Register a second repo R2 in f1's DB pointing to f2's canonical repo, with a committing
+        // revert whose candidate commit is ALREADY on R2's canonical main (crash after update-ref).
+        let r2_main = rev_parse_commit(&f2.canonical, "refs/heads/main").unwrap();
+        orch_store::write(&mut f1.conn, |tx| {
+            tx.execute(
+                "INSERT INTO repos (id, source_path, canonical_path, default_branch, created_at) \
+                 VALUES ('R2', ?1, ?2, 'main', ?3)",
+                (
+                    f2.source.to_str().unwrap(),
+                    f2.canonical.to_str().unwrap(),
+                    NOW - 100.0,
+                ),
+            )?;
+            orch_store::work::insert_goal(
+                tx,
+                &orch_store::work::NewGoal {
+                    id: "G4",
+                    repo_id: "R2",
+                    prompt: "second repo goal",
+                    state: "done",
+                    milestone: None,
+                    allowed_effects: &[],
+                    created_at: Some(NOW - 90.0),
+                },
+                NOW - 90.0,
+            )?;
+            orch_store::work::insert_lineage(tx, "L20", "R2", &[], &[], NOW - 90.0)?;
+            let spec = serde_json::json!({});
+            orch_store::work::insert_cards(
+                tx,
+                &[orch_store::work::NewCard {
+                    id: "C00010",
+                    goal_id: "G4",
+                    repo_id: "R2",
+                    lineage_id: "L20",
+                    slug: "r2-card",
+                    kind: "code",
+                    spec: &spec,
+                    depends_on: &[],
+                    state: "merged",
+                    acceptance_ref: None,
+                    acceptance_hashes: &[],
+                    hold_reason: None,
+                    hold_kind: None,
+                    created_at: Some(NOW - 80.0),
+                }],
+                NOW - 80.0,
+            )?;
+            tx.execute(
+                "INSERT INTO merges (id, repo_id, card_id, status, candidate_sha, expected_old_sha, \
+                 enqueued_at, updated_at, merged_at) \
+                 VALUES ('M10', 'R2', 'C00010', 'merged', ?1, ?1, ?2, ?2, ?2)",
+                (&r2_main, NOW - 50.0),
+            )?;
+            v4::insert_revert_merge(
+                tx,
+                &v4::NewRevertMerge {
+                    id: "M11",
+                    repo_id: "R2",
+                    goal_id: "G4",
+                    card_id: "C00010",
+                    revert_of: "M10",
+                    status: "committing",
+                    now: NOW - 5.0,
+                },
+            )?;
+            tx.execute(
+                "UPDATE merges SET expected_old_sha = ?1, candidate_sha = ?1 WHERE id = 'M11'",
+                [&r2_main],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        // Mismatched repo_id vs canonical path is rejected.
+        assert!(matches!(
+            recover_pending_reverts(&mut f1.conn, "R1", &f2.canonical, NOW),
+            Err(UndoError::Invalid(_))
+        ));
+
+        // Recovering R1 must NOT touch R2's committing revert M11.
+        let rec_r1 = recover_pending_reverts(&mut f1.conn, "R1", &f1.canonical, NOW + 1.0).unwrap();
+        assert!(rec_r1.finalized_merge_ids.is_empty());
+        assert!(rec_r1.abandoned_merge_ids.is_empty());
+        let status_after_r1: String = f1
+            .conn
+            .query_row("SELECT status FROM merges WHERE id = 'M11'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(status_after_r1, "committing");
+
+        // Recovering R2 finalizes M11 cleanly because r2_main is on R2's canonical main.
+        let rec_r2 = recover_pending_reverts(&mut f1.conn, "R2", &f2.canonical, NOW + 2.0).unwrap();
+        assert_eq!(rec_r2.finalized_merge_ids, vec!["M11"]);
+        assert!(rec_r2.abandoned_merge_ids.is_empty());
+        let status_after_r2: String = f1
+            .conn
+            .query_row("SELECT status FROM merges WHERE id = 'M11'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(status_after_r2, "merged");
     }
 
     #[test]
