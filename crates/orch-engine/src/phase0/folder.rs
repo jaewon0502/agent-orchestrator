@@ -6,16 +6,19 @@
 //! state root or configuration root (including `/` and `$HOME`), a non-directory, an unreadable
 //! directory, or a directory owned by another user is also [`FolderKind::Refused`].
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
+use std::ffi::OsString;
 use std::fs;
 use std::os::unix::fs::MetadataExt as _;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use orch_contract::{FolderInfo, FolderKind};
 
 /// Maximum entries read per directory when scanning for manifests and languages.
 const MAX_SCAN_ENTRIES: usize = 256;
+/// Maximum symlink hops followed while resolving a forbidden root path.
+const MAX_SYMLINK_HOPS: usize = 40;
 
 /// Roots the engine uses to refuse self-overlapping directories and format `path_display`.
 #[derive(Clone, Debug, Default)]
@@ -40,17 +43,23 @@ impl FolderGuard {
         if canon.parent().is_none() {
             return true;
         }
-        if let Some(home) = &self.home
-            && let Ok(canon_home) = canonical_or_existing(home)
-            && canon == canon_home
-        {
-            return true;
+        if let Some(home) = &self.home {
+            match resolve_following_symlinks(home) {
+                Ok(canon_home) if canon == canon_home => return true,
+                Err(_) => return true,
+                Ok(_) => {}
+            }
         }
         for root in &self.forbidden_roots {
-            if let Ok(canon_root) = canonical_or_existing(root)
-                && (canon.starts_with(&canon_root) || canon_root.starts_with(canon))
-            {
-                return true;
+            match resolve_following_symlinks(root) {
+                Ok(canon_root)
+                    if canon.starts_with(&canon_root) || canon_root.starts_with(canon) =>
+                {
+                    return true;
+                }
+                // Fail closed if a forbidden root cannot be safely resolved (e.g. symlink loop).
+                Err(_) => return true,
+                Ok(_) => {}
             }
         }
         false
@@ -58,7 +67,7 @@ impl FolderGuard {
 
     fn display(&self, path: &Path) -> String {
         if let Some(home) = &self.home
-            && let Ok(canon_home) = canonical_or_existing(home)
+            && let Ok(canon_home) = resolve_following_symlinks(home)
             && let Ok(rel) = path.strip_prefix(&canon_home)
         {
             let rel_s = sanitize_display(&rel.to_string_lossy());
@@ -72,31 +81,69 @@ impl FolderGuard {
     }
 }
 
-/// Canonicalize `path` if it exists; otherwise canonicalize the deepest existing ancestor and
-/// rejoin the remaining components so absent roots (like an uncreated config dir) still match.
-fn canonical_or_existing(path: &Path) -> std::io::Result<PathBuf> {
-    if let Ok(c) = path.canonicalize() {
-        return Ok(c);
+/// Resolve symlinks along `path` even when the final target does not exist yet (e.g., a
+/// dangling symlink from a config root into an existing project directory), failing closed on
+/// symlink loops or unreadable link targets.
+fn resolve_following_symlinks(path: &Path) -> std::io::Result<PathBuf> {
+    if !path.is_absolute() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "path must be absolute",
+        ));
     }
-    let mut tail = Vec::new();
-    let mut cur = path;
-    loop {
-        if let Ok(c) = cur.canonicalize() {
-            let mut out = c;
-            for part in tail.into_iter().rev() {
-                out.push(part);
-            }
-            return Ok(out);
+    let mut pending: VecDeque<OsString> = VecDeque::new();
+    for comp in path.components() {
+        match comp {
+            Component::RootDir | Component::CurDir => {}
+            Component::ParentDir => pending.push_back(OsString::from("..")),
+            Component::Normal(p) => pending.push_back(p.to_os_string()),
+            Component::Prefix(_) => {}
         }
-        let Some(name) = cur.file_name() else {
-            return Ok(path.to_path_buf());
-        };
-        tail.push(name.to_os_string());
-        let Some(parent) = cur.parent() else {
-            return Ok(path.to_path_buf());
-        };
-        cur = parent;
     }
+    let mut resolved = PathBuf::from("/");
+    let mut hops = 0usize;
+    while let Some(part) = pending.pop_front() {
+        if part == "." || part.is_empty() {
+            continue;
+        }
+        if part == ".." {
+            resolved.pop();
+            continue;
+        }
+        resolved.push(&part);
+        match fs::symlink_metadata(&resolved) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                hops += 1;
+                if hops > MAX_SYMLINK_HOPS {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "too many symlink levels",
+                    ));
+                }
+                let target = fs::read_link(&resolved)?;
+                resolved.pop();
+                let mut prepend = Vec::new();
+                if target.is_absolute() {
+                    resolved = PathBuf::from("/");
+                }
+                for comp in target.components() {
+                    match comp {
+                        Component::RootDir | Component::CurDir => {}
+                        Component::ParentDir => prepend.push(OsString::from("..")),
+                        Component::Normal(p) => prepend.push(p.to_os_string()),
+                        Component::Prefix(_) => {}
+                    }
+                }
+                for item in prepend.into_iter().rev() {
+                    pending.push_front(item);
+                }
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(resolved)
 }
 
 /// Strip ASCII/Unicode control characters so untrusted path bytes never enter display strings.
@@ -139,6 +186,11 @@ pub fn inspect(raw_path: &str, guard: &FolderGuard) -> FolderInfo {
     if !meta.is_dir() || !owned_by_current_user(&meta) || guard.is_forbidden(&canon) {
         return refused(display);
     }
+    // Check directory readability before invoking git so unreadable repos are refused.
+    let Ok(mut entries) = fs::read_dir(&canon) else {
+        return refused(display);
+    };
+    let has_any = entries.next().is_some();
 
     if let Some(toplevel) = git_toplevel(&canon) {
         let Ok(canon_top) = toplevel.canonicalize() else {
@@ -163,10 +215,6 @@ pub fn inspect(raw_path: &str, guard: &FolderGuard) -> FolderInfo {
         };
     }
 
-    let Ok(mut entries) = fs::read_dir(&canon) else {
-        return refused(display);
-    };
-    let has_any = entries.next().is_some();
     if !has_any {
         return FolderInfo {
             path_display: display,
@@ -195,18 +243,26 @@ fn owned_by_current_user(meta: &fs::Metadata) -> bool {
     meta.uid() == euid
 }
 
-fn git_cmd(dir: &Path, args: &[&str]) -> Option<Vec<u8>> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
+fn build_git_cmd(dir: &Path, args: &[&str]) -> Command {
+    let path_env = std::env::var_os("PATH").unwrap_or_else(|| OsString::from("/usr/bin:/bin"));
+    let mut cmd = Command::new("git");
+    cmd.env_clear()
+        .env("PATH", path_env)
+        .env("LC_ALL", "C")
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
         .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
+        .stderr(Stdio::null());
+    cmd
+}
+
+fn git_cmd(dir: &Path, args: &[&str]) -> Option<Vec<u8>> {
+    let output = build_git_cmd(dir, args).output().ok()?;
     output.status.success().then_some(output.stdout)
 }
 
@@ -230,24 +286,21 @@ fn git_toplevel(dir: &Path) -> Option<PathBuf> {
 fn git_default_branch(dir: &Path) -> Option<String> {
     if let Some(out) = git_cmd(
         dir,
-        &[
-            "symbolic-ref",
-            "--quiet",
-            "--short",
-            "refs/remotes/origin/HEAD",
-        ],
+        &["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"],
     ) {
         let s = String::from_utf8_lossy(&out).trim().to_owned();
-        if let Some(branch) = s.strip_prefix("origin/")
+        if let Some(branch) = s.strip_prefix("refs/remotes/origin/")
             && !branch.is_empty()
         {
             return Some(branch.to_owned());
         }
     }
-    if let Some(out) = git_cmd(dir, &["symbolic-ref", "--quiet", "--short", "HEAD"]) {
+    if let Some(out) = git_cmd(dir, &["symbolic-ref", "--quiet", "HEAD"]) {
         let s = String::from_utf8_lossy(&out).trim().to_owned();
-        if !s.is_empty() {
-            return Some(s);
+        if let Some(branch) = s.strip_prefix("refs/heads/")
+            && !branch.is_empty()
+        {
+            return Some(branch.to_owned());
         }
     }
     for candidate in ["main", "master"] {
@@ -262,7 +315,7 @@ fn git_default_branch(dir: &Path) -> Option<String> {
 fn git_dirty_files(dir: &Path) -> Option<i64> {
     let out = git_cmd(
         dir,
-        &["status", "--porcelain=v1", "-z", "--untracked-files=normal"],
+        &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
     )?;
     let mut count: i64 = 0;
     let mut iter = out.split(|&b| b == 0);
@@ -548,6 +601,102 @@ mod tests {
         run_git(&repo, &["mv", "notes.txt", "renamed.txt"]);
         let renamed = inspect(repo.to_str().unwrap(), &guard);
         assert_eq!(renamed.dirty_files, Some(2));
+
+        // Untracked files inside a new directory are counted individually (--untracked-files=all).
+        fs::create_dir_all(repo.join("src")).unwrap();
+        fs::write(repo.join("src/a.rs"), "fn a() {}\n").unwrap();
+        fs::write(repo.join("src/b.rs"), "fn b() {}\n").unwrap();
+        let with_untracked = inspect(repo.to_str().unwrap(), &guard);
+        assert_eq!(with_untracked.dirty_files, Some(4));
+
+        // A tag with the same name as the branch still yields "master" (not "heads/master").
+        run_git(&repo, &["tag", "master"]);
+        let tagged = inspect(repo.to_str().unwrap(), &guard);
+        assert_eq!(tagged.default_branch.as_deref(), Some("master"));
+    }
+
+    #[test]
+    fn inspect_does_not_modify_git_index_and_isolates_git_env() {
+        let tmp = tempfile::tempdir().unwrap();
+        let guard = guard_in(tmp.path());
+        let repo = tmp.path().join("clean-repo");
+        fs::create_dir_all(&repo).unwrap();
+        run_git(&repo, &["init", "-q", "-b", "main"]);
+        let tracked = repo.join("README.md");
+        fs::write(&tracked, "hello\n").unwrap();
+        run_git(&repo, &["add", "README.md"]);
+        run_git(&repo, &["commit", "-q", "-m", "init"]);
+
+        // Shift tracked file's mtime so git status without GIT_OPTIONAL_LOCKS=0 would refresh index.
+        let file = fs::OpenOptions::new().write(true).open(&tracked).unwrap();
+        let shifted = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        file.set_modified(shifted).unwrap();
+        drop(file);
+
+        let index_path = repo.join(".git/index");
+        let before = fs::read(&index_path).unwrap();
+        let info = inspect(repo.to_str().unwrap(), &guard);
+        let after = fs::read(&index_path).unwrap();
+        assert_eq!(info.kind, FolderKind::Git);
+        assert_eq!(info.dirty_files, Some(0));
+        assert_eq!(
+            before, after,
+            "read-only folder inspect must not rewrite .git/index"
+        );
+
+        // Verify git command clears inherited environment (so GIT_DIR/GIT_WORK_TREE cannot leak).
+        let cmd = build_git_cmd(&repo, &["status"]);
+        let envs: Vec<_> = cmd.get_envs().collect();
+        assert!(
+            envs.iter()
+                .any(|(k, v)| *k == "GIT_OPTIONAL_LOCKS" && *v == Some(std::ffi::OsStr::new("0"))),
+            "{envs:?}"
+        );
+        assert!(
+            !envs
+                .iter()
+                .any(|(k, _)| *k == "GIT_DIR" || *k == "GIT_WORK_TREE"),
+            "{envs:?}"
+        );
+    }
+
+    #[test]
+    fn refuses_parent_of_dangling_symlink_config_root_and_unreadable_git_repo() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let project = tmp.path().join("project");
+        fs::create_dir_all(home.join(".config")).unwrap();
+        fs::create_dir_all(&project).unwrap();
+        // Config root is a symlink pointing to a not-yet-created subdir inside `project`.
+        let config_link = home.join(".config/agent-orchestrator");
+        symlink(project.join("future"), &config_link).unwrap();
+        let guard = FolderGuard::new(
+            home.join(".local/state/agent-orchestrator"),
+            config_link,
+            Some(home),
+        );
+        let info = inspect(project.to_str().unwrap(), &guard);
+        assert_eq!(
+            info.kind,
+            FolderKind::Refused,
+            "parent of dangling symlink config root must be refused: {info:?}"
+        );
+
+        // Unreadable git repository must be refused before running git.
+        let secret_repo = tmp.path().join("secret-repo");
+        fs::create_dir_all(&secret_repo).unwrap();
+        run_git(&secret_repo, &["init", "-q", "-b", "main"]);
+        fs::set_permissions(&secret_repo, fs::Permissions::from_mode(0o000)).unwrap();
+        let still_readable = fs::read_dir(&secret_repo).is_ok();
+        if !still_readable {
+            let info = inspect(secret_repo.to_str().unwrap(), &guard);
+            fs::set_permissions(&secret_repo, fs::Permissions::from_mode(0o700)).unwrap();
+            assert_eq!(info.kind, FolderKind::Refused, "{info:?}");
+        } else {
+            fs::set_permissions(&secret_repo, fs::Permissions::from_mode(0o700)).unwrap();
+        }
     }
 
     #[test]
