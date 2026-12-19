@@ -1,7 +1,7 @@
 //! The engine's health, the counters, the goal rows and the card rows (DESIGN.md §27.3), read
 //! from schema 1 to 3 with read-only queries.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 
 use orch_contract::{
@@ -10,7 +10,7 @@ use orch_contract::{
     HoldKind, LandingTarget, LeaseState, MessageRef, Milestone, OrchestrationView, PlaybookKind,
     PremiseReport, RecoveryBanner, Snapshot, StopState, TextOrigin, VerifyShare,
 };
-use orch_store::read::{self, AttemptRow, CardFilter, LineageRow, StopRow};
+use orch_store::read::{self, AttemptRow, LineageRow, StopRow};
 use orch_store::{Connection, StoreError, notices, v4, work};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -95,8 +95,10 @@ pub fn snapshot(
         && engine_health.state == EngineState::Paused
         && engine_health.paused_reason.as_deref() == Some("lease_lost");
     let has_v4 = orch_store::user_version(conn)? >= 4;
-    let all = read::list_cards(conn, CardFilter::default())?;
-    let cards: Vec<Card<'_>> = all.iter().filter_map(Card::of).collect();
+    // Every card's head, not its spec: counts and the merged window need no more, and only
+    // the cards shown are read whole below.
+    let heads = read::list_card_heads(conn)?;
+    let cards: Vec<Head<'_>> = heads.iter().filter_map(Head::of).collect();
     let goals = read::list_goals(conn, None, None)?;
     let running: HashMap<String, AttemptRow> = read::list_running_attempts(conn)?
         .into_iter()
@@ -105,34 +107,50 @@ pub fn snapshot(
     let snap_briefings = super::briefing::load_snapshot_briefings(conn)?;
     // Every goal this program can read: §27.1 bounds only the cards, and no event removes a goal
     // (§27.6), so a goal a snapshot has stays in every later one.
-    let mut goal_rows = Vec::with_capacity(goals.len());
-    for g in &goals {
-        let Some(state) = GoalState::parse(&g.state) else {
-            continue;
-        };
-        let meta = if has_v4 {
-            v4::get_goal_v4_meta(conn, &g.id)?
-        } else {
-            None
-        };
-        let actual_verify_share = if has_v4 {
-            verify_share_actual(conn, &g.id)?
-        } else {
-            None
-        };
-        let preview_ready = if has_v4 {
-            has_passing_m1_proof(conn, &g.id)?
-        } else {
-            false
-        };
+    let readable: Vec<(&read::GoalRow, GoalState)> = goals
+        .iter()
+        .filter_map(|g| Some((g, GoalState::parse(&g.state)?)))
+        .collect();
+    let mut counts: HashMap<&str, GoalCardCounts> = HashMap::new();
+    for c in &cards {
+        let n = counts.entry(c.head.goal_id.as_str()).or_default();
+        n.total += 1;
+        n.merged += usize::from(c.state == CardState::Merged);
+    }
+    // Schema 4 per-goal facts, one query each for all goals. Each decodes only the rows of
+    // the goals listed, as the per-goal reads did, so a row they never read cannot fail it.
+    let goal_v4 = if has_v4 {
+        let readable_ids: HashSet<&str> = readable.iter().map(|(g, _)| g.id.as_str()).collect();
+        let card_goals: HashMap<&str, &str> = heads
+            .iter()
+            .filter(|h| readable_ids.contains(h.goal_id.as_str()))
+            .map(|h| (h.id.as_str(), h.goal_id.as_str()))
+            .collect();
+        GoalV4Facts {
+            meta: v4::list_goal_v4_meta(conn, |g| readable_ids.contains(g))?,
+            tokens: v4::ledger_tokens_by_group_and_role(conn, |card| {
+                card_goals.get(card).copied()
+            })?,
+            m1_proofs: v4::latest_goal_bundle_counts(conn, "M1", |g| readable_ids.contains(g))?,
+        }
+    } else {
+        GoalV4Facts::default()
+    };
+    let metas: HashMap<&str, &v4::GoalV4Meta> = goal_v4
+        .meta
+        .iter()
+        .map(|m| (m.goal_id.as_str(), m))
+        .collect();
+    let mut goal_rows = Vec::with_capacity(readable.len());
+    for (g, state) in readable {
         goal_rows.push(goal_row(
             g,
             state,
-            meta.as_ref(),
-            actual_verify_share,
-            preview_ready,
+            metas.get(g.id.as_str()).copied(),
+            verify_share_actual(goal_v4.tokens.get(g.id.as_str())),
+            goal_v4.m1_proofs.get(&g.id).is_some_and(passing),
             lease_lost_recovery,
-            &cards,
+            counts.get(g.id.as_str()).copied().unwrap_or_default(),
             facts,
             snap_briefings.latest_goal_briefings.get(&g.id).cloned(),
         ));
@@ -144,16 +162,19 @@ pub fn snapshot(
     let listed: BTreeSet<&str> = goal_rows.iter().map(|g| g.goal_id.as_str()).collect();
     // Filter to readable goals before taking the RECENT_MERGED window so an unreadable goal's
     // merged card never displaces a visible one, then derive every count and row from those.
-    let listed_cards: Vec<&Card<'_>> = cards
+    let listed_cards: Vec<&Head<'_>> = cards
         .iter()
-        .filter(|c| listed.contains(c.row.goal_id.as_str()))
+        .filter(|c| listed.contains(c.head.goal_id.as_str()))
         .collect();
     let merged = recent_merged(&listed_cards);
-    let shown: Vec<&Card<'_>> = listed_cards
+    let shown_ids: Vec<&str> = listed_cards
         .iter()
-        .copied()
-        .filter(|c| !c.done() || merged.contains(c.row.id.as_str()))
+        .filter(|c| !done(c.state) || merged.contains(c.head.id.as_str()))
+        .map(|c| c.head.id.as_str())
         .collect();
+    let shown_rows = read::list_cards_by_id(conn, &shown_ids)?;
+    let shown_cards: Vec<Card<'_>> = shown_rows.iter().filter_map(Card::of).collect();
+    let shown: Vec<&Card<'_>> = shown_cards.iter().collect();
     let shown_ids: BTreeSet<&str> = shown.iter().map(|c| c.row.id.as_str()).collect();
 
     let mut lineages: HashMap<&str, Option<LineageRow>> = HashMap::new();
@@ -201,22 +222,27 @@ pub fn snapshot(
         })
         .collect();
     let mut pending_landings: Vec<todo::PendingLanding<'_>> = Vec::new();
-    if has_v4 {
-        for goal in &goal_rows {
-            if matches!(goal.phase, GoalPhase::Briefing | GoalPhase::SeedOnly) {
-                let last_effective = v4::list_landings(conn, &goal.goal_id)?
-                    .into_iter()
+    let landing_phase: Vec<&GoalRow> = goal_rows
+        .iter()
+        .filter(|g| matches!(g.phase, GoalPhase::Briefing | GoalPhase::SeedOnly))
+        .collect();
+    if has_v4 && !landing_phase.is_empty() {
+        // The landings of these goals only, in one query.
+        let wanted: HashSet<&str> = landing_phase.iter().map(|g| g.goal_id.as_str()).collect();
+        let landings = v4::list_landings_of_goals(conn, |g| wanted.contains(g))?;
+        for goal in landing_phase {
+            let last_effective = landings.get(&goal.goal_id).and_then(|rows| {
+                rows.iter()
                     .rev()
-                    .find(|row| matches!(row.state.as_str(), "landed" | "reverted"));
-                let currently_landed = last_effective
-                    .as_ref()
-                    .is_some_and(|row| row.state == "landed" && row.undo_of_merge_id.is_none());
-                if !currently_landed {
-                    pending_landings.push(todo::PendingLanding {
-                        goal_id: &goal.goal_id,
-                        created_at: goal.updated_at,
-                    });
-                }
+                    .find(|row| matches!(row.state.as_str(), "landed" | "reverted"))
+            });
+            let currently_landed = last_effective
+                .is_some_and(|row| row.state == "landed" && row.undo_of_merge_id.is_none());
+            if !currently_landed {
+                pending_landings.push(todo::PendingLanding {
+                    goal_id: &goal.goal_id,
+                    created_at: goal.updated_at,
+                });
             }
         }
     }
@@ -259,7 +285,7 @@ pub fn snapshot(
             let cards_left = i64::try_from(
                 listed_cards
                     .iter()
-                    .filter(|c| !c.done() && interrupted_set.contains(c.row.goal_id.as_str()))
+                    .filter(|c| !done(c.state) && interrupted_set.contains(c.head.goal_id.as_str()))
                     .count(),
             )
             .unwrap_or(i64::MAX);
@@ -327,10 +353,42 @@ impl<'a> Card<'a> {
             state: text_enum(&row.state)?,
         })
     }
+}
 
-    fn done(&self) -> bool {
-        matches!(self.state, CardState::Merged | CardState::Cancelled)
+/// A [`Card`] before its row is read: the head of a card whose state and kind this program
+/// knows, by the same rule.
+struct Head<'a> {
+    head: &'a read::CardHead,
+    state: CardState,
+}
+
+impl<'a> Head<'a> {
+    fn of(head: &'a read::CardHead) -> Option<Self> {
+        parse_kind(&head.kind)?;
+        Some(Self {
+            head,
+            state: text_enum(&head.state)?,
+        })
     }
+}
+
+fn done(state: CardState) -> bool {
+    matches!(state, CardState::Merged | CardState::Cancelled)
+}
+
+/// How many cards a goal has, and how many of them are merged.
+#[derive(Clone, Copy, Debug, Default)]
+struct GoalCardCounts {
+    total: usize,
+    merged: usize,
+}
+
+/// The schema 4 facts of every goal, each read in one query.
+#[derive(Default)]
+struct GoalV4Facts<'a> {
+    meta: Vec<v4::GoalV4Meta>,
+    tokens: HashMap<&'a str, BTreeMap<Option<String>, i64>>,
+    m1_proofs: HashMap<String, v4::BundleCounts>,
 }
 
 /// A contract enum from the text the store keeps.
@@ -339,19 +397,19 @@ fn text_enum<T: DeserializeOwned>(text: &str) -> Option<T> {
 }
 
 /// The ids of the [`RECENT_MERGED`] cards merged last.
-fn recent_merged<'a>(cards: &[&Card<'a>]) -> BTreeSet<&'a str> {
-    let mut merged: Vec<&Card<'a>> = cards
+fn recent_merged<'a>(cards: &[&Head<'a>]) -> BTreeSet<&'a str> {
+    let mut merged: Vec<&Head<'a>> = cards
         .iter()
         .copied()
         .filter(|c| c.state == CardState::Merged)
         .collect();
     // Later updates first; insertion order breaks ties, the later card first.
     merged.reverse();
-    merged.sort_by(|a, b| b.row.updated_at.total_cmp(&a.row.updated_at));
+    merged.sort_by(|a, b| b.head.updated_at.total_cmp(&a.head.updated_at));
     merged
         .into_iter()
         .take(RECENT_MERGED)
-        .map(|c| c.row.id.as_str())
+        .map(|c| c.head.id.as_str())
         .collect()
 }
 
@@ -426,11 +484,10 @@ fn engine(facts: &EngineFacts, stops: &[StopRow], pause: Option<PauseInfo>) -> E
     }
 }
 
-fn verify_share_actual(conn: &Connection, goal_id: &str) -> Result<Option<f64>, StoreError> {
-    let by_role = v4::ledger_tokens_by_role(conn, goal_id)?;
+fn verify_share_actual(by_role: Option<&BTreeMap<Option<String>, i64>>) -> Option<f64> {
     let mut verify_tokens = 0i64;
     let mut build_tokens = 0i64;
-    for (role, tokens) in by_role {
+    for (role, &tokens) in by_role.into_iter().flatten() {
         if tokens <= 0 {
             continue;
         }
@@ -446,39 +503,16 @@ fn verify_share_actual(conn: &Connection, goal_id: &str) -> Result<Option<f64>, 
     }
     let total = verify_tokens.saturating_add(build_tokens);
     if total <= 0 {
-        return Ok(None);
+        return None;
     }
     #[allow(clippy::cast_precision_loss)]
-    Ok(Some((verify_tokens as f64) / (total as f64)))
+    Some((verify_tokens as f64) / (total as f64))
 }
 
-fn has_passing_m1_proof(conn: &Connection, goal_id: &str) -> Result<bool, StoreError> {
-    let mut latest = conn.prepare(
-        "SELECT id FROM proof_bundles \
-         WHERE goal_id = ?1 AND card_id IS NULL AND milestone = 'M1' \
-         ORDER BY created_at DESC, rowid DESC \
-         LIMIT 1",
-    )?;
-    let mut rows = latest.query([goal_id])?;
-    let Some(row) = rows.next()? else {
-        return Ok(false);
-    };
-    let bundle_id: String = row.get(0)?;
-    let total: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM proof_artifacts WHERE bundle_id = ?1",
-        [&bundle_id],
-        |r| r.get(0),
-    )?;
-    if total <= 0 {
-        return Ok(false);
-    }
-    let failed_required: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM proof_artifacts \
-         WHERE bundle_id = ?1 AND required = 1 AND (status != 'pass' OR flaky != 0)",
-        [&bundle_id],
-        |r| r.get(0),
-    )?;
-    Ok(failed_required == 0)
+/// A goal's latest goal-level M1 bundle has artifacts and every required one passed, not
+/// flaky: its preview is ready.
+fn passing(counts: &v4::BundleCounts) -> bool {
+    counts.artifacts > 0 && counts.failed_required == 0
 }
 
 fn load_card_v4_fields(
@@ -486,18 +520,15 @@ fn load_card_v4_fields(
     card_id: &str,
     running_attempt_id: Option<&str>,
 ) -> Result<CardV4Fields, StoreError> {
+    // Cached statements: this runs once per card shown.
     let (milestone_raw, playbook_raw): (Option<String>, Option<String>) = conn
-        .query_row(
-            "SELECT milestone, playbook FROM cards WHERE id = ?1",
-            [card_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
+        .prepare_cached("SELECT milestone, playbook FROM cards WHERE id = ?1")
+        .and_then(|mut stmt| stmt.query_row([card_id], |r| Ok((r.get(0)?, r.get(1)?))))
         .unwrap_or((None, None));
     let attempt_mode = match running_attempt_id {
         Some(aid) => conn
-            .query_row("SELECT mode FROM attempts WHERE id = ?1", [aid], |r| {
-                r.get::<_, Option<String>>(0)
-            })
+            .prepare_cached("SELECT mode FROM attempts WHERE id = ?1")
+            .and_then(|mut stmt| stmt.query_row([aid], |r| r.get::<_, Option<String>>(0)))
             .ok()
             .flatten()
             .as_deref()
@@ -564,13 +595,10 @@ fn goal_row(
     actual_verify_share: Option<f64>,
     preview_ready: bool,
     lease_lost_recovery: bool,
-    cards: &[Card<'_>],
+    cards: GoalCardCounts,
     facts: &EngineFacts,
     briefing_id: Option<String>,
 ) -> GoalRow {
-    let mine = cards.iter().filter(|c| c.row.goal_id == g.id);
-    let total = mine.clone().count();
-    let merged = mine.filter(|c| c.state == CardState::Merged).count();
     let goal_phase = effective_phase(state, meta.map(|m| m.phase.as_str()));
     let approval_mode = meta
         .and_then(|m| m.approval_mode.as_deref())
@@ -612,8 +640,8 @@ fn goal_row(
             actual: actual_verify_share,
         },
         milestones: Vec::new(),
-        cards_total: i64::try_from(total).unwrap_or(i64::MAX),
-        cards_merged: i64::try_from(merged).unwrap_or(i64::MAX),
+        cards_total: i64::try_from(cards.total).unwrap_or(i64::MAX),
+        cards_merged: i64::try_from(cards.merged).unwrap_or(i64::MAX),
         started_at: g.created_at,
         updated_at: g.updated_at,
         interrupted,
@@ -893,6 +921,10 @@ fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
 fn json_str_len(s: &str) -> usize {
     serde_json::to_string(s).map_or(s.len() + 2, |encoded| encoded.len())
 }
+
+#[cfg(test)]
+#[path = "snapshot_reference.rs"]
+mod reference;
 
 #[cfg(test)]
 mod tests {

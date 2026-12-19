@@ -10,8 +10,10 @@
 //! and their events commit atomically. Rows are returned as plain store structs so
 //! `orch-store` keeps no dependency on `orch-contract`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::hash::Hash;
 
+use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OptionalExtension, Row, ToSql, Transaction, params, params_from_iter};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -214,6 +216,21 @@ pub fn update_goal_v4_meta(
     Ok(n > 0)
 }
 
+fn goal_v4_meta(row: &Row<'_>) -> Result<GoalV4Meta, StoreError> {
+    let id: String = row.get("id")?;
+    let override_raw: Option<String> = row.get("model_override_json")?;
+    Ok(GoalV4Meta {
+        model_override: from_opt_json(override_raw, "goals", "model_override_json", &id)?,
+        phase: row.get("phase")?,
+        approval_mode: row.get("approval_mode")?,
+        metric_scoring: row.get("metric_scoring")?,
+        landing_target: row.get("landing_target")?,
+        form: row.get("form")?,
+        playbook: row.get("playbook")?,
+        goal_id: id,
+    })
+}
+
 /// Read the V4 columns of one `goals` row.
 pub fn get_goal_v4_meta(
     conn: &Connection,
@@ -225,21 +242,40 @@ pub fn get_goal_v4_meta(
                 model_override_json, playbook \
          FROM goals WHERE id = ?",
         &[&goal_id],
-        |row| {
-            let id: String = row.get("id")?;
-            let override_raw: Option<String> = row.get("model_override_json")?;
-            Ok(GoalV4Meta {
-                model_override: from_opt_json(override_raw, "goals", "model_override_json", &id)?,
-                phase: row.get("phase")?,
-                approval_mode: row.get("approval_mode")?,
-                metric_scoring: row.get("metric_scoring")?,
-                landing_target: row.get("landing_target")?,
-                form: row.get("form")?,
-                playbook: row.get("playbook")?,
-                goal_id: id,
-            })
-        },
+        goal_v4_meta,
     )
+}
+
+/// [`get_goal_v4_meta`] of every goal `wanted` takes, in insertion order, in one query. The
+/// row of a goal it does not take is not decoded, so it cannot fail the read; the row of one
+/// it takes fails as [`get_goal_v4_meta`] fails.
+pub fn list_goal_v4_meta(
+    conn: &Connection,
+    wanted: impl Fn(&str) -> bool,
+) -> Result<Vec<GoalV4Meta>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT id, phase, approval_mode, metric_scoring, landing_target, form, \
+                model_override_json, playbook \
+         FROM goals ORDER BY rowid",
+    )?;
+    let mut rows = stmt.query([])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        // `WHERE id = ?` with a text id matches only a text id.
+        if text_str(row.get_ref(0)?).is_some_and(&wanted) {
+            out.push(goal_v4_meta(row)?);
+        }
+    }
+    Ok(out)
+}
+
+/// A value read as SQL compares it with a text argument: text that is valid UTF-8, or no
+/// match.
+fn text_str(value: ValueRef<'_>) -> Option<&str> {
+    match value {
+        ValueRef::Text(t) => std::str::from_utf8(t).ok(),
+        _ => None,
+    }
 }
 
 /// Whether `goal_id` is a legacy schema 3 `needs_cards` goal waiting on a card file.
@@ -519,6 +555,104 @@ pub fn ledger_tokens_by_role(
         |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, i64>(1)?)),
     )?;
     Ok(rows.into_iter().collect())
+}
+
+/// [`ledger_tokens_by_role`] for many groups of cards at once: `(tokens_in + tokens_out)`
+/// summed by `ledger.role_tag` over the attempts of the cards `group_of_card` puts in each
+/// group. A card it puts in none, and an attempt or ledger row that names no attempt or
+/// card, counts nowhere; a group with no ledger row is left out.
+///
+/// Two table scans and a lookup in memory per row, in place of the per-goal join, which
+/// looks up an attempt and a card for every ledger row of every goal. Only the ledger rows
+/// of a group's cards are decoded, and one fails as it fails [`ledger_tokens_by_role`] of
+/// that group: a `role_tag` that is not text, a sum that is not an integer, or one past
+/// `i64`, with that query's own error.
+///
+/// # Errors
+/// A database failure, or a ledger row of a group's card as above.
+pub fn ledger_tokens_by_group_and_role<K: Clone + Eq + Hash>(
+    conn: &Connection,
+    group_of_card: impl Fn(&str) -> Option<K>,
+) -> Result<HashMap<K, BTreeMap<Option<String>, i64>>, StoreError> {
+    // Each attempt points at its group's slot, so a ledger row costs one lookup.
+    let mut slot_of_group: HashMap<K, usize> = HashMap::new();
+    // A group's roles are few: a list searched in order, made a map once all rows are in.
+    type RoleSums = Vec<(Option<String>, i64)>;
+    let mut slots: Vec<(K, RoleSums)> = Vec::new();
+    // `l.attempt_id = a.id` compares two text columns as stored: text matches text with the
+    // same bytes, and a blob a blob.
+    let mut text_attempts: HashMap<Vec<u8>, usize> = HashMap::new();
+    let mut blob_attempts: HashMap<Vec<u8>, usize> = HashMap::new();
+    let mut stmt = conn.prepare("SELECT id, card_id FROM attempts")?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        // Card ids are text: `c.id = a.card_id` matches only text with the same bytes.
+        let Some(group) = text_str(row.get_ref(1)?).and_then(&group_of_card) else {
+            continue;
+        };
+        let attempts = match row.get_ref(0)? {
+            ValueRef::Text(_) => &mut text_attempts,
+            ValueRef::Blob(_) => &mut blob_attempts,
+            _ => continue,
+        };
+        let slot = *slot_of_group.entry(group).or_insert_with_key(|group| {
+            slots.push((group.clone(), Vec::new()));
+            slots.len() - 1
+        });
+        if let ValueRef::Text(id) | ValueRef::Blob(id) = row.get_ref(0)? {
+            attempts.insert(id.to_vec(), slot);
+        }
+    }
+    // Column names and order as the per-goal query's, so a row fails with its error.
+    let mut stmt =
+        conn.prepare("SELECT role_tag, tokens_in + tokens_out AS total, attempt_id FROM ledger")?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let slot = match row.get_ref(2)? {
+            ValueRef::Text(a) => text_attempts.get(a),
+            ValueRef::Blob(a) => blob_attempts.get(a),
+            _ => None,
+        };
+        let Some(&slot) = slot else {
+            continue;
+        };
+        // That query reads its group's `role_tag` as text or NULL; a value that read refuses
+        // is read again by it, for its error.
+        let owned: Option<String>;
+        let role = match row.get_ref(0)?.as_str_or_null() {
+            Ok(role) => role,
+            Err(_) => {
+                owned = row.get(0)?;
+                owned.as_deref()
+            }
+        };
+        // Its integer read of `SUM`: a REAL row makes the sum REAL, which that read refuses
+        // with this same error. Both token columns are NOT NULL.
+        let tokens: i64 = match row.get_ref(1)? {
+            ValueRef::Integer(n) => n,
+            _ => row.get(1)?,
+        };
+        let roles = &mut slots[slot].1;
+        let sum = match roles.iter_mut().find(|(r, _)| r.as_deref() == role) {
+            Some((_, sum)) => sum,
+            None => {
+                roles.push((role.map(str::to_owned), 0));
+                &mut roles.last_mut().expect("just pushed").1
+            }
+        };
+        // `SUM` past `i64` is SQLite's own error.
+        *sum = sum.checked_add(tokens).ok_or_else(|| {
+            StoreError::Sqlite(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
+                Some("integer overflow".to_owned()),
+            ))
+        })?;
+    }
+    Ok(slots
+        .into_iter()
+        .filter(|(_, roles)| !roles.is_empty())
+        .map(|(group, roles)| (group, roles.into_iter().collect()))
+        .collect())
 }
 
 // ------------------------------------------------------------------------------- merges.revert_of
@@ -1406,27 +1540,58 @@ pub fn list_landings(conn: &Connection, goal_id: &str) -> Result<Vec<LandingRow>
         conn,
         "SELECT * FROM landings WHERE goal_id = ? ORDER BY id",
         &[&goal_id],
-        |row| {
-            Ok(LandingRow {
-                id: row.get("id")?,
-                landing_seq: 0,
-                goal_id: row.get("goal_id")?,
-                repo_id: row.get("repo_id")?,
-                target: row.get("target")?,
-                branch: row.get("branch")?,
-                remote: row.get("remote")?,
-                sha: row.get("sha")?,
-                state: row.get("state")?,
-                undo_of_merge_id: row.get("undo_of_merge_id")?,
-                created_at: row.get("created_at")?,
-                updated_at: row.get("updated_at")?,
-            })
-        },
+        landing_row,
     )?;
+    number_landings(&mut rows);
+    Ok(rows)
+}
+
+fn landing_row(row: &Row<'_>) -> Result<LandingRow, StoreError> {
+    Ok(LandingRow {
+        id: row.get("id")?,
+        landing_seq: 0,
+        goal_id: row.get("goal_id")?,
+        repo_id: row.get("repo_id")?,
+        target: row.get("target")?,
+        branch: row.get("branch")?,
+        remote: row.get("remote")?,
+        sha: row.get("sha")?,
+        state: row.get("state")?,
+        undo_of_merge_id: row.get("undo_of_merge_id")?,
+        created_at: row.get("created_at")?,
+        updated_at: row.get("updated_at")?,
+    })
+}
+
+fn number_landings(rows: &mut [LandingRow]) {
     for (idx, row) in rows.iter_mut().enumerate() {
         row.landing_seq = i64::try_from(idx + 1).unwrap_or(i64::MAX);
     }
-    Ok(rows)
+}
+
+/// [`list_landings`] of every goal `wanted` takes, in one query. The rows of a goal it does
+/// not take are not decoded, so they cannot fail the read; those of one it takes fail as
+/// [`list_landings`] fails.
+pub fn list_landings_of_goals(
+    conn: &Connection,
+    wanted: impl Fn(&str) -> bool,
+) -> Result<HashMap<String, Vec<LandingRow>>, StoreError> {
+    let mut stmt = conn.prepare("SELECT * FROM landings ORDER BY id")?;
+    let mut rows = stmt.query([])?;
+    let mut by_goal: HashMap<String, Vec<LandingRow>> = HashMap::new();
+    while let Some(row) = rows.next()? {
+        // `WHERE goal_id = ?` with a text id matches only a text id.
+        let Some(goal_id) = text_str(row.get_ref("goal_id")?).filter(|g| wanted(g)) else {
+            continue;
+        };
+        let goal_id = goal_id.to_owned();
+        let landing = landing_row(row)?;
+        by_goal.entry(goal_id).or_default().push(landing);
+    }
+    for rows in by_goal.values_mut() {
+        number_landings(rows);
+    }
+    Ok(by_goal)
 }
 
 // ------------------------------------------------------------------------------------- briefings
@@ -2238,6 +2403,57 @@ pub fn list_proof_bundles(
         bundle.artifacts = load_bundle_artifacts(conn, &bundle.id)?;
     }
     Ok(bundles)
+}
+
+/// The artifacts of a goal's latest goal-level bundle, counted ([`latest_goal_bundle_counts`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BundleCounts {
+    /// Every artifact of the bundle.
+    pub artifacts: i64,
+    /// Required artifacts that did not pass, or passed flaky.
+    pub failed_required: i64,
+}
+
+/// For every goal `wanted` takes that has a goal-level bundle (`card_id` NULL) at
+/// `milestone`, the artifact counts of the latest one, latest by `(created_at, rowid)`, in
+/// one query. As the per-goal read of the latest bundle's `id`, only that row is decoded,
+/// and only for a goal taken.
+pub fn latest_goal_bundle_counts(
+    conn: &Connection,
+    milestone: &str,
+    wanted: impl Fn(&str) -> bool,
+) -> Result<HashMap<String, BundleCounts>, StoreError> {
+    // `id` first, as the per-goal query reads it, so a row fails with that read's error.
+    let mut stmt = conn.prepare(
+        "SELECT b.id, b.goal_id, \
+                (SELECT COUNT(*) FROM proof_artifacts WHERE bundle_id = b.id), \
+                (SELECT COUNT(*) FROM proof_artifacts \
+                 WHERE bundle_id = b.id AND required = 1 AND (status != 'pass' OR flaky != 0)) \
+         FROM proof_bundles b \
+         WHERE b.card_id IS NULL AND b.milestone = ? \
+         ORDER BY b.goal_id, b.created_at DESC, b.rowid DESC",
+    )?;
+    let mut rows = stmt.query([milestone])?;
+    let mut latest = HashMap::new();
+    while let Some(row) = rows.next()? {
+        // Rows come latest first within a goal: its first row is its latest bundle.
+        // `WHERE goal_id = ?` with a text id matches only a text id.
+        let Some(goal_id) = text_str(row.get_ref(1)?)
+            .filter(|g| wanted(g) && !latest.contains_key(*g))
+            .map(str::to_owned)
+        else {
+            continue;
+        };
+        let _id: String = row.get(0)?;
+        latest.insert(
+            goal_id,
+            BundleCounts {
+                artifacts: row.get(2)?,
+                failed_required: row.get(3)?,
+            },
+        );
+    }
+    Ok(latest)
 }
 
 // ----------------------------------------------------------------------------- kv helpers (P10)

@@ -7,7 +7,7 @@
 //! `orch_contract` types is the engine's and the client's job (`orch-store` does not depend
 //! on `orch-contract`). The order of every list is the reference's.
 
-use rusqlite::types::FromSql;
+use rusqlite::types::{FromSql, ValueRef};
 use rusqlite::{Connection, Row, ToSql, params_from_iter};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -218,6 +218,84 @@ pub fn list_cards(conn: &Connection, filter: CardFilter<'_>) -> Result<Vec<CardR
     }
     sql.push_str(" ORDER BY rowid");
     query(conn, &sql, &args, card)
+}
+
+/// What counting cards and choosing the ones to show need of a `cards` row: [`CardRow`]
+/// without the spec and the acceptance fields, so no JSON is read or parsed.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CardHead {
+    pub id: String,
+    pub goal_id: String,
+    /// `CardKind` text.
+    pub kind: String,
+    /// `CardState` text.
+    pub state: String,
+    pub updated_at: f64,
+}
+
+/// Every card's [`CardHead`], in insertion order as [`list_cards`]. A row whose head does not
+/// decode fails the read with the error [`list_cards`] gives for that row.
+pub fn list_card_heads(conn: &Connection) -> Result<Vec<CardHead>, StoreError> {
+    let mut stmt = conn
+        .prepare("SELECT rowid, id, goal_id, kind, state, updated_at FROM cards ORDER BY rowid")?;
+    let mut rows = stmt.query([])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        let head = (|| {
+            Ok::<_, rusqlite::Error>(CardHead {
+                id: row.get(1)?,
+                goal_id: row.get(2)?,
+                kind: row.get(3)?,
+                state: row.get(4)?,
+                updated_at: row.get(5)?,
+            })
+        })();
+        match head {
+            Ok(head) => out.push(head),
+            Err(e) => {
+                let rowid: i64 = row.get(0)?;
+                query_one(conn, "SELECT * FROM cards WHERE rowid = ?", &[&rowid], card)?;
+                return Err(e.into());
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Every card's id and goal id, where both are valid UTF-8 text, in insertion order. No
+/// other value is decoded, so no row can fail the read: what a join of a card on its text
+/// id, or of its goal on a text id, matches.
+pub fn list_card_goal_ids(conn: &Connection) -> Result<Vec<(String, String)>, StoreError> {
+    let text = |value: ValueRef<'_>| match value {
+        ValueRef::Text(t) => std::str::from_utf8(t).ok().map(str::to_owned),
+        _ => None,
+    };
+    let mut stmt = conn.prepare("SELECT id, goal_id FROM cards ORDER BY rowid")?;
+    let mut rows = stmt.query([])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        if let (Some(id), Some(goal_id)) = (text(row.get_ref(0)?), text(row.get_ref(1)?)) {
+            out.push((id, goal_id));
+        }
+    }
+    Ok(out)
+}
+
+/// The cards with these ids as [`list_cards`] reads them, in insertion order. An id no card
+/// has is left out; one given twice is read once.
+pub fn list_cards_by_id(conn: &Connection, ids: &[&str]) -> Result<Vec<CardRow>, StoreError> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    // One JSON array parameter rather than one placeholder per id, so no count of ids can
+    // reach SQLite's limit on host parameters.
+    let ids = serde_json::to_string(ids).map_err(|_| StoreError::Invalid("card ids"))?;
+    query(
+        conn,
+        "SELECT * FROM cards WHERE id IN (SELECT value FROM json_each(?)) ORDER BY rowid",
+        &[&ids],
+        card,
+    )
 }
 
 /// Card ids `card_id` waits for.
