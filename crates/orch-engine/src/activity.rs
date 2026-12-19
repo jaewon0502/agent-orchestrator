@@ -25,6 +25,12 @@ pub const IDLE_THRESHOLD_S: u64 = 60;
 pub fn classify_tool_use(tool: &ToolUse) -> (ActivityVerb, Option<String>) {
     let name = tool.name.trim().to_ascii_lowercase();
     let str_field = |keys: &[&str]| -> Option<String> {
+        if let Some(s) = tool.input.as_str() {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
         keys.iter().find_map(|k| {
             tool.input
                 .get(*k)
@@ -33,6 +39,34 @@ pub fn classify_tool_use(tool: &ToolUse) -> (ActivityVerb, Option<String>) {
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned)
         })
+    };
+
+    let extract_change_path = |val: &serde_json::Value| -> Option<String> {
+        let from_arr = |arr: &[serde_json::Value]| -> Option<String> {
+            arr.iter().find_map(|entry| match entry {
+                serde_json::Value::String(s) => {
+                    let t = s.trim();
+                    (!t.is_empty()).then(|| t.to_owned())
+                }
+                serde_json::Value::Object(map) => ["path", "file_path", "target_file", "file"]
+                    .iter()
+                    .find_map(|k| {
+                        map.get(*k)
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                    }),
+                _ => None,
+            })
+        };
+        if let Some(arr) = val.as_array() {
+            return from_arr(arr);
+        }
+        if let Some(arr) = val.get("changes").and_then(serde_json::Value::as_array) {
+            return from_arr(arr);
+        }
+        None
     };
 
     if matches!(
@@ -67,14 +101,22 @@ pub fn classify_tool_use(tool: &ToolUse) -> (ActivityVerb, Option<String>) {
             | "multi_replace_file_content"
             | "apply_patch"
             | "notebookedit"
+            | "file_change"
     ) {
-        let obj = str_field(&["file_path", "path", "target_file", "notebook_path"]);
+        let obj = extract_change_path(&tool.input)
+            .or_else(|| str_field(&["file_path", "path", "target_file", "notebook_path"]));
         return (ActivityVerb::Editing, obj);
     }
 
     if matches!(
         name.as_str(),
-        "bash" | "shell" | "run_command" | "exec_command" | "terminal" | "command"
+        "bash"
+            | "shell"
+            | "run_command"
+            | "exec_command"
+            | "command_execution"
+            | "terminal"
+            | "command"
     ) {
         let cmd = str_field(&["command", "cmd", "command_line"]);
         let verb = if cmd.as_deref().is_some_and(looks_like_test_command) {
@@ -621,6 +663,69 @@ mod tests {
         let obj = line.object.as_ref().unwrap();
         assert_eq!(obj.text.chars().count(), 40);
         assert!(obj.truncated);
+    }
+
+    #[test]
+    fn handles_codex_command_execution_string_and_file_change_changes_array() {
+        let mut tracker = ActivityTracker::new();
+        tracker.start_attempt("C00004", "A4", NOW);
+
+        // Codex command_execution with string input "pytest -q" -> Testing + "pytest -q".
+        tracker.record_harness_event(
+            "C00004",
+            "A4",
+            &Event::new(
+                "codex",
+                EventBody::ToolUse(ToolUse {
+                    id: Some("cmd1".into()),
+                    name: "command_execution".into(),
+                    input: json!("pytest -q"),
+                }),
+            ),
+            NOW + 1.0,
+        );
+        let line1 = tracker.snapshot_line("C00004", NOW + 2.0).unwrap();
+        assert_eq!(line1.verb, ActivityVerb::Testing);
+        assert_eq!(line1.object.as_ref().unwrap().text, "pytest -q");
+
+        // Codex command_execution with "echo pytest" + secret -> Running + redacted command.
+        tracker.record_harness_event(
+            "C00004",
+            "A4",
+            &Event::new(
+                "codex",
+                EventBody::ToolUse(ToolUse {
+                    id: Some("cmd2".into()),
+                    name: "command_execution".into(),
+                    input: json!("echo pytest sk-ant-api03-AAAAAAAAAAAAAAAAAAAA"),
+                }),
+            ),
+            NOW + 3.0,
+        );
+        let line2 = tracker.snapshot_line("C00004", NOW + 4.0).unwrap();
+        assert_eq!(line2.verb, ActivityVerb::Running);
+        let text2 = &line2.object.as_ref().unwrap().text;
+        assert!(text2.starts_with("echo pytest "));
+        assert!(!text2.contains("sk-ant-api03-AAAAAAAAAAAAAAAAAAAA"));
+        assert!(text2.chars().count() <= MAX_COMMAND_CHARS);
+
+        // Codex file_change with changes array -> Editing + extracted path.
+        tracker.record_harness_event(
+            "C00004",
+            "A4",
+            &Event::new(
+                "codex",
+                EventBody::ToolUse(ToolUse {
+                    id: Some("fc1".into()),
+                    name: "file_change".into(),
+                    input: json!([{"path": "src/worker/events.rs", "kind": "update"}]),
+                }),
+            ),
+            NOW + 5.0,
+        );
+        let line3 = tracker.snapshot_line("C00004", NOW + 6.0).unwrap();
+        assert_eq!(line3.verb, ActivityVerb::Editing);
+        assert_eq!(line3.object.as_ref().unwrap().text, "src/worker/events.rs");
     }
 
     #[test]
