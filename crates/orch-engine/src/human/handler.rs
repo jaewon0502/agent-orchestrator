@@ -36,9 +36,10 @@ use std::time::{Duration, Instant};
 
 use orch_contract::ids::{Kind, parse_canonical_id};
 use orch_contract::{
-    ActionParams, ActionRequest, ActionResponse, ActionStatus, Briefing, ConfirmState,
-    DoctorReport, JudgeDiversity, LeaseState, MessageKey, MessageRef, PersonalSkill, RoleRouteView,
-    SettingChange, SettingsView, UxEvent,
+    ActionParams, ActionRequest, ActionResponse, ActionResult, ActionStatus, Briefing, CliDetect,
+    ConfirmState, DetectReport, DockerDetect, DoctorReport, FolderInfo, FolderKind, JudgeDiversity,
+    LeaseState, Locale, LoginState, MessageKey, MessageRef, OrchestrationView, PersonalSkill,
+    QuotaSource, RoleRouteView, SettingChange, SettingsView, UxEvent,
 };
 use orch_store::Connection;
 use serde_json::{Map, Value};
@@ -49,6 +50,9 @@ use super::wire::{ErrorCode, WireError};
 use crate::diff::{DiffError, diff_view, valid_relative_path};
 use crate::gitops::{WIP_PREFIX, check_attempt_id};
 use crate::manager::apply::ApplyFailure;
+use crate::phase0::detect::{
+    DetectInputs, build_detect_report, detect_platform, detect_terminal, valid_detect_report,
+};
 use crate::phase0::folder::{FolderGuard, inspect as inspect_folder};
 use crate::policy::control::{ControlConfig, JUDGED_ROLES};
 use crate::policy::schema::Policy;
@@ -60,6 +64,7 @@ use crate::uxview::briefing::{
     DEFAULT_BRIEFINGS_LIMIT, MAX_CACHED_BRIEFINGS, decode_raw_briefing, load_recent_briefings,
 };
 use crate::uxview::doctor::load_last_report as load_doctor_report;
+use crate::uxview::orchestration::build_orchestration_view;
 use crate::uxview::settings::{
     SettingsInputs, op_label as setting_op_label, promote_pending, refusal as setting_refusal,
     setting_change, settings_view, subscription_vendors,
@@ -158,6 +163,9 @@ struct Lease {
     state: Option<LeaseState>,
 }
 
+/// Callback invoked by `ActionParams::CliRecheck` to probe a single CLI harness.
+type CliProbe = Arc<dyn Fn(&str) -> CliDetect + Send + Sync>;
+
 /// The feed the manager publishes and the socket threads read, the screen lease, and the
 /// answers kept by `request_id`.
 pub struct Board {
@@ -192,6 +200,14 @@ pub struct Board {
     /// [`Self::feed`]. `None` before first publish. Lock after `Board::feed` whenever both
     /// are taken.
     skills: Mutex<Option<Vec<PersonalSkill>>>,
+    /// Latest orchestration status view derived from the store and applied control routes,
+    /// refreshed with [`Self::feed`]. Lock after `Board::feed` whenever both are taken.
+    orchestration: Mutex<Option<OrchestrationView>>,
+    /// Cached onboarding detection report served by `ux_query("detect")` and updated by
+    /// `cli_recheck`. Lock after `Board::feed` whenever both are taken.
+    detect: Mutex<Option<DetectReport>>,
+    /// Optional explicit CLI probe invoked on `cli_recheck` actions.
+    cli_probe: Option<CliProbe>,
     /// Forbidden roots and user home used to classify paths for `ux_query("folder")`.
     folder_guard: FolderGuard,
 }
@@ -353,7 +369,7 @@ impl Control {
         conn: &Connection,
         facts: &EngineFacts,
         now: f64,
-    ) -> (EngineFacts, SettingsView) {
+    ) -> (EngineFacts, SettingsView, Vec<RoleRouteView>) {
         let config = crate::manager::apply::applied_config(conn);
         let live = LiveSettings::from_config(config.as_ref());
         let mut read = match &config {
@@ -372,7 +388,8 @@ impl Control {
             now,
         );
         shown.clone_from(&read.pending_apply);
-        (read, live.view())
+        let view = live.view();
+        (read, view, live.roles)
     }
 }
 
@@ -439,6 +456,9 @@ impl Default for Board {
             briefings: Mutex::default(),
             doctor: Mutex::default(),
             skills: Mutex::default(),
+            orchestration: Mutex::default(),
+            detect: Mutex::default(),
+            cli_probe: None,
             folder_guard: FolderGuard {
                 forbidden_roots: Vec::new(),
                 home: std::env::var_os("HOME").map(PathBuf::from),
@@ -493,6 +513,28 @@ impl Board {
         self
     }
 
+    /// Seed the onboarding [`DetectReport`] returned by `ux_query("detect")`.
+    #[must_use]
+    pub fn with_detect(self, report: DetectReport) -> Self {
+        *lock(&self.detect) = Some(report);
+        self
+    }
+
+    /// Replace the cached onboarding [`DetectReport`] returned by `ux_query("detect")`.
+    pub fn set_detect(&self, report: DetectReport) {
+        *lock(&self.detect) = Some(report);
+    }
+
+    /// Attach a CLI probe invoked by `ActionParams::CliRecheck`.
+    #[must_use]
+    pub fn with_cli_probe(
+        mut self,
+        probe: impl Fn(&str) -> CliDetect + Send + Sync + 'static,
+    ) -> Self {
+        self.cli_probe = Some(Arc::new(probe));
+        self
+    }
+
     /// The control folder this board's manager applies, if any.
     #[must_use]
     pub fn control(&self) -> Option<&Path> {
@@ -522,11 +564,13 @@ impl Board {
     ) -> Result<usize, SnapshotError> {
         let read;
         let mut view = None;
+        let mut live_roles = Vec::new();
         let facts = match &self.control {
             Some(control) => {
-                let (next_facts, next_view) = control.read(conn, facts, now);
+                let (next_facts, next_view, roles) = control.read(conn, facts, now);
                 read = next_facts;
                 view = Some(next_view);
+                live_roles = roles;
                 &read
             }
             None => facts,
@@ -534,6 +578,7 @@ impl Board {
         let (recent, max_rowid) = load_recent_briefings(conn)?;
         let doctor = load_doctor_report(conn)?;
         let skills = load_skills_catalog(conn)?;
+        let orchestration = build_orchestration_view(conn, facts, &live_roles)?;
         let db_path = conn.path().filter(|p| !p.is_empty()).map(PathBuf::from);
         let mut feed = lock(&self.feed);
         let sent = match feed.as_mut() {
@@ -554,6 +599,7 @@ impl Board {
         });
         *lock(&self.doctor) = Some(doctor);
         *lock(&self.skills) = Some(skills);
+        *lock(&self.orchestration) = Some(orchestration);
         if sent > 0 {
             *lock(&self.sent) = Instant::now();
         }
@@ -692,7 +738,8 @@ impl Board {
             | ActionParams::Pause { .. }
             | ActionParams::BriefingMarkRead { .. }
             | ActionParams::SkillsConfirm { .. }
-            | ActionParams::SkillSetExcluded { .. } => true,
+            | ActionParams::SkillSetExcluded { .. }
+            | ActionParams::CliRecheck { .. } => true,
             ActionParams::ControlApply { .. }
             | ActionParams::SettingsSet { .. }
             | ActionParams::SettingsSetList { .. }
@@ -721,6 +768,9 @@ impl Board {
         }
         if let ActionParams::SkillSetExcluded { skill_id, excluded } = &req.params {
             return set_skill_excluded_action(conn, req, skill_id, *excluded, now);
+        }
+        if let ActionParams::CliRecheck { harness } = &req.params {
+            return Ok(self.cli_recheck_action(req, harness, now));
         }
         if let Some(dir) = self.control() {
             if let Some(done) = crate::manager::apply::act(conn, dir, req, now) {
@@ -824,6 +874,51 @@ impl Board {
                 ErrorCode::BadRequest.as_str(),
                 MessageKey::ErrorBadRequest,
             )),
+        }
+    }
+
+    fn cli_recheck_action(&self, req: &ActionRequest, harness: &str, now: f64) -> ActionResponse {
+        if !valid_harness_name(harness)
+            || req.target.is_some()
+            || req.item_id.is_some()
+            || req.expect.item_version.is_some()
+            || req.expect.blueprint.is_some()
+            || req.expect.merge_id.is_some()
+        {
+            return crate::control::rejected(
+                req.request_id.clone(),
+                ErrorCode::BadRequest.as_str(),
+                MessageKey::ErrorBadRequest,
+            );
+        }
+        let mut detect = if let Some(probe) = &self.cli_probe {
+            probe(harness)
+        } else {
+            lock(&self.detect)
+                .as_ref()
+                .and_then(|report| report.clis.iter().find(|c| c.harness == harness).cloned())
+                .unwrap_or_else(|| default_cli_detect(harness))
+        };
+        detect.harness = harness.to_owned();
+        if detect.model_tiers.is_some_and(|n| n < 0) {
+            detect.model_tiers = None;
+        }
+        if let Some(report) = lock(&self.detect).as_mut() {
+            if let Some(slot) = report.clis.iter_mut().find(|c| c.harness == harness) {
+                *slot = detect.clone();
+            } else {
+                report.clis.push(detect.clone());
+            }
+            report.at = now;
+        }
+        ActionResponse {
+            request_id: req.request_id.clone(),
+            status: ActionStatus::Done,
+            receipt: None,
+            error: None,
+            challenge: None,
+            effects: Vec::new(),
+            result: Some(ActionResult::CliDetect { detect }),
         }
     }
 
@@ -1588,6 +1683,36 @@ impl Handler for EngineHandler {
                     .ok_or_else(|| WireError::new(ErrorCode::Busy))?;
                 serde_json::to_value(skills).map_err(|_| WireError::new(ErrorCode::Internal))
             }
+            "detect" => {
+                if !args.is_empty() {
+                    return Err(WireError::new(ErrorCode::BadRequest));
+                }
+                let at = feed
+                    .as_ref()
+                    .ok_or_else(|| WireError::new(ErrorCode::Busy))?
+                    .snapshot()
+                    .at;
+                let cached = lock(&self.board.detect).clone();
+                drop(feed);
+                let report = cached.unwrap_or_else(|| default_detect_report(at));
+                if !valid_detect_report(&report) {
+                    return Err(WireError::new(ErrorCode::Internal));
+                }
+                serde_json::to_value(report).map_err(|_| WireError::new(ErrorCode::Internal))
+            }
+            "orchestration" => {
+                if !args.is_empty() {
+                    return Err(WireError::new(ErrorCode::BadRequest));
+                }
+                if feed.is_none() {
+                    return Err(WireError::new(ErrorCode::Busy));
+                }
+                let cached = lock(&self.board.orchestration);
+                let view = cached
+                    .as_ref()
+                    .ok_or_else(|| WireError::new(ErrorCode::Busy))?;
+                serde_json::to_value(view).map_err(|_| WireError::new(ErrorCode::Internal))
+            }
             _ => Err(WireError::new(ErrorCode::NotFound)),
         }
     }
@@ -1759,6 +1884,56 @@ impl Desk {
         let (_, closed) = mpsc::channel();
         drop(std::mem::replace(&mut self.inbox, closed));
     }
+}
+
+fn valid_harness_name(harness: &str) -> bool {
+    !harness.trim().is_empty() && !harness.chars().any(char::is_control)
+}
+
+fn default_cli_detect(harness: &str) -> CliDetect {
+    CliDetect {
+        harness: harness.to_owned(),
+        path_display: None,
+        version: None,
+        tested: false,
+        adapter: harness.to_owned(),
+        login: LoginState::Missing,
+        credential: "none".to_owned(),
+        model_tiers: None,
+        quota_source: QuotaSource::None,
+        catalog_source: "none".to_owned(),
+    }
+}
+
+fn default_detect_report(at: f64) -> DetectReport {
+    let platform = detect_platform();
+    let terminal = detect_terminal(None, None, &platform.os);
+    build_detect_report(DetectInputs {
+        at,
+        clis: Vec::new(),
+        docker: DockerDetect {
+            installed: false,
+            running: false,
+            version: None,
+            memory_gib: None,
+        },
+        git_ok: true,
+        python_ok: true,
+        platform,
+        terminal,
+        folder: FolderInfo {
+            path_display: ".".to_owned(),
+            kind: FolderKind::Empty,
+            default_branch: None,
+            dirty_files: None,
+            manifests: Vec::new(),
+            languages: Vec::new(),
+        },
+        locale: Locale::Ko,
+        loose_secret_accounts: Vec::new(),
+        agent_terminal: false,
+        tested_version_specs: BTreeMap::new(),
+    })
 }
 
 #[cfg(test)]
