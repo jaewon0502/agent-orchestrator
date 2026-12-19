@@ -20,6 +20,7 @@ pub mod manager;
 pub mod mergeq;
 pub mod model;
 pub mod peercheck;
+pub mod phase0;
 pub mod playbooks;
 pub mod policy;
 pub mod problem_codes;
