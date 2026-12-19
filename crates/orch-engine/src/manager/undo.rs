@@ -29,6 +29,7 @@ use orch_store::{Connection, StoreError};
 use serde::{Deserialize, Serialize};
 
 use super::landing;
+use crate::gitops::TRANSPORT_ENV;
 
 const PENDING_GOAL_UNDO_KV_PREFIX: &str = "undo_goal_pending:";
 
@@ -1321,7 +1322,8 @@ fn build_git_cmd(dir: &Path, read_only: bool, args: &[&str]) -> Command {
         .env("LC_ALL", "C")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null");
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .envs(TRANSPORT_ENV.iter().copied());
     if read_only {
         cmd.env("GIT_OPTIONAL_LOCKS", "0");
     }
@@ -2500,5 +2502,26 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn a_canonical_config_cannot_make_a_read_run_a_program() {
+        use crate::gitops::lure::{Lure, bare};
+        let read = [
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "refs/remotes/origin/HEAD^{commit}",
+        ];
+        for lure in Lure::ALL {
+            let l = bare(lure);
+            l.check_site(
+                || {
+                    let head = rev_parse_commit(&l.repo, "refs/remotes/origin/HEAD");
+                    assert_eq!(head, None, "{lure:?}");
+                },
+                || build_git_cmd(&l.repo, true, &read),
+            );
+        }
     }
 }

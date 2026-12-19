@@ -55,7 +55,7 @@ use super::server::{EventSource, Handler, PeerContext};
 use super::wire::{ErrorCode, WireError};
 use crate::diff::{DiffError, diff_view, valid_relative_path};
 use crate::feedback::{SubmitOutcome, submit_feedback};
-use crate::gitops::{WIP_PREFIX, check_attempt_id};
+use crate::gitops::{TRANSPORT_ENV, WIP_PREFIX, check_attempt_id};
 use crate::manager::apply::ApplyFailure;
 use crate::manager::landing::{
     FallbackReason, LandingError, LandingOutcome, LandingRequest, land as run_landing,
@@ -2557,18 +2557,23 @@ fn parse_raw_log_args(args: &Map<String, Value>) -> Result<(&str, i64), WireErro
     Ok((attempt_id.as_str(), page))
 }
 
-fn count_dirty_files(source_repo: &Path) -> i64 {
+/// `git status` of the person's folder. It keeps the manager's environment apart from `GIT_*`,
+/// and with it the person's own git config; only [`TRANSPORT_ENV`] is the manager's.
+fn dirty_files_command(source_repo: &Path) -> std::process::Command {
     let mut cmd = std::process::Command::new("git");
     for (k, _) in std::env::vars_os() {
         if k.to_str().is_some_and(|s| s.starts_with("GIT_")) {
             cmd.env_remove(k);
         }
     }
-    let output = cmd
-        .current_dir(source_repo)
-        .args(["-c", "core.hooksPath=/dev/null", "status", "--porcelain"])
-        .output();
-    match output {
+    cmd.envs(TRANSPORT_ENV.iter().copied());
+    cmd.current_dir(source_repo)
+        .args(["-c", "core.hooksPath=/dev/null", "status", "--porcelain"]);
+    cmd
+}
+
+fn count_dirty_files(source_repo: &Path) -> i64 {
+    match dirty_files_command(source_repo).output() {
         Ok(out) if out.status.success() => {
             let lines = String::from_utf8_lossy(&out.stdout)
                 .lines()
@@ -6884,5 +6889,18 @@ mod tests {
         assert!(kept_briefings(&board).is_empty());
         board.publish(&two.conn(), &facts, 1_000.0).unwrap();
         assert_eq!(kept_briefings(&board), ["B1"]);
+    }
+
+    #[test]
+    fn a_folder_config_cannot_make_the_dirty_count_run_a_program() {
+        use crate::gitops::lure::{Lure, work_tree};
+        for lure in Lure::ALL {
+            let l = work_tree(lure);
+            l.check_site(
+                // The status fails on the missing HEAD commit, which counts as one dirty file.
+                || assert_eq!(count_dirty_files(&l.repo), 1, "{lure:?}"),
+                || dirty_files_command(&l.repo),
+            );
+        }
     }
 }

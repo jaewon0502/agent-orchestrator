@@ -1,6 +1,7 @@
 //! The one way the manager runs git (`Git` in `src/orch/gitops.py`, DESIGN §7.1): fixed
 //! safety `-c` options, `GIT_CONFIG_GLOBAL` set to the manager's own file, no system config,
-//! an environment built from scratch, a working directory of `/`, its own session, a
+//! an environment built from scratch whose [`TRANSPORT_ENV`] leaves local paths as the only
+//! transport and turns lazy fetches off, a working directory of `/`, its own session, a
 //! timeout that kills the whole process group, and never a shell.
 
 use std::collections::HashMap;
@@ -37,8 +38,10 @@ pub const DEFAULT_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
 const VERSION_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Passed as `-c` to every git command (§7.1): no hooks, fsmonitor, attribute or exclude
-/// files from outside, no auto gc or maintenance, no signing, no submodule recursion, and
-/// local paths and bundle files as the only transport.
+/// files from outside, no auto gc or maintenance, no signing, no submodule recursion. The
+/// two `protocol` entries state the transport rule but do not enforce it: git reads a
+/// `protocol.<name>.allow` before `protocol.allow`, and a repository's own config may set
+/// one. [`TRANSPORT_ENV`] enforces it.
 pub const SAFE_CONFIG: &[&str] = &[
     "core.hooksPath=/dev/null",
     "core.fsmonitor=false",
@@ -53,6 +56,24 @@ pub const SAFE_CONFIG: &[&str] = &[
     "protocol.allow=never",
     "protocol.file.allow=always",
 ];
+
+/// Environment entries of every git the manager runs, through [`Git::env`] or spawned by a
+/// caller itself, so that a repository's own config cannot make git run a program to fetch:
+///
+/// - `GIT_ALLOW_PROTOCOL=file`: local paths, `file://` URLs and bundle files (which git checks
+///   as `file`) are the only transport. git puts this list over every `protocol.*` setting, so
+///   a repository's config cannot reach `ext::`, ssh (and its `core.sshCommand`) or the
+///   network.
+/// - `GIT_NO_LAZY_FETCH=1`: a read never fetches a missing object from a promisor remote. Even
+///   over `file` such a fetch runs the remote's `uploadpack`, a program the config names. The
+///   manager's own repositories are never partial clones, and a person's partial clone cannot
+///   reach its real origin under `file` anyway.
+///
+/// git reads `GIT_NO_LAZY_FETCH` from 2.44 on, newer than [`MIN_GIT_VERSION`]. Under an older
+/// git a partial clone whose promisor is a `file` remote with its own `uploadpack` still makes
+/// a read that misses an object run that program.
+pub const TRANSPORT_ENV: &[(&str, &str)] =
+    &[("GIT_ALLOW_PROTOCOL", "file"), ("GIT_NO_LAZY_FETCH", "1")];
 
 /// Why a git command did not give a usable result, besides its exit status.
 #[derive(Clone, Debug, PartialEq)]
@@ -340,7 +361,9 @@ impl Git {
         self.version >= MERGE_BASE_OPTION_VERSION
     }
 
-    /// The environment git runs with: `PATH`, the C locale and git's own switches.
+    /// The environment git runs with: `PATH`, the C locale, git's own switches and
+    /// [`TRANSPORT_ENV`]. A variable in `extra` replaces the fixed one of the same name (an
+    /// empty `GIT_ALLOW_PROTOCOL` refuses every transport, local paths too).
     #[must_use]
     pub fn env(
         &self,
@@ -361,6 +384,11 @@ impl Git {
             ("GIT_NO_REPLACE_OBJECTS".into(), "1".into()),
             ("GIT_PAGER".into(), "cat".into()),
         ];
+        env.extend(
+            TRANSPORT_ENV
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).into())),
+        );
         if let Some(idx) = index_file {
             env.push(("GIT_INDEX_FILE".into(), absolute(idx).into()));
         }
@@ -794,6 +822,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use super::*;
+    use crate::gitops::lure::{Lure, Lured, MISSING, bare};
 
     struct PartialThenError {
         first: Option<Vec<u8>>,
@@ -913,5 +942,241 @@ mod tests {
             ),
             "expected wait_exit and kill once each before reap, got {log:?}"
         );
+    }
+
+    fn manager_git(dir: &Path) -> Git {
+        Git::new(&dir.join("gitconfig"), GitOptions::default()).expect("git")
+    }
+
+    fn init_bare(git: &Git, repo: &Path) {
+        git.run(
+            &[
+                OsStr::new("init"),
+                OsStr::new("--bare"),
+                OsStr::new("-q"),
+                OsStr::new("--template="),
+                repo.as_os_str(),
+            ],
+            &Run::default(),
+        )
+        .expect("init");
+    }
+
+    fn read_origin_head(l: &Lured, env: &[(&str, &str)]) -> GitResult {
+        l.git
+            .run(
+                &["rev-parse", "--verify", "--quiet", "origin/HEAD^{commit}"],
+                &Run {
+                    git_dir: Some(&l.repo),
+                    ok: &[0, 1, 128],
+                    env,
+                    ..Run::default()
+                },
+            )
+            .expect("rev-parse ran")
+    }
+
+    #[test]
+    fn repository_config_cannot_make_a_read_run_a_program() {
+        for lure in Lure::ALL {
+            let l = bare(lure);
+            if !l.checkable() {
+                // git before 2.44 ignores GIT_NO_LAZY_FETCH: this lure stays open there.
+                continue;
+            }
+            let res = read_origin_head(&l, &[]);
+            assert!(!l.marker.exists(), "{lure:?}: the promisor's program ran");
+            assert_ne!(res.returncode, 0, "{lure:?}: the missing commit resolved");
+            assert!(res.stdout.is_empty(), "{lure:?}: {:?}", res.stdout);
+            if lure.needs_another_transport() {
+                // With lazy fetches on, the allowlist alone refuses the transport.
+                let res = read_origin_head(&l, &[("GIT_NO_LAZY_FETCH", "0")]);
+                assert!(!l.marker.exists(), "{lure:?}: the promisor's program ran");
+                assert!(
+                    lure.refused(&res.stderr),
+                    "{lure:?}: no lazy fetch was refused: {}",
+                    String::from_utf8_lossy(&res.stderr)
+                );
+            }
+            // With lazy fetches on and the transport allowed the same read runs the program,
+            // so the environment is what stopped it.
+            let allowed = format!("file:{}", lure.scheme());
+            read_origin_head(
+                &l,
+                &[
+                    ("GIT_NO_LAZY_FETCH", "0"),
+                    ("GIT_ALLOW_PROTOCOL", allowed.as_str()),
+                ],
+            );
+            assert!(
+                l.marker.exists(),
+                "{lure:?}: the read never tried the promisor"
+            );
+        }
+    }
+
+    #[test]
+    fn repository_config_cannot_make_a_stream_run_a_program() {
+        for lure in Lure::ALL {
+            let l = bare(lure);
+            if !l.checkable() {
+                // git before 2.44 ignores GIT_NO_LAZY_FETCH: this lure stays open there.
+                continue;
+            }
+            let answer: Result<String, GitError> = l.git.stream(
+                &["cat-file", "--batch"],
+                &crate::gitops::Stream {
+                    git_dir: Some(&l.repo),
+                    stdin: true,
+                    ..crate::gitops::Stream::default()
+                },
+                None,
+                |pipe| {
+                    let sent = pipe.stdin().and_then(|w| {
+                        writeln!(w, "{MISSING}")?;
+                        w.flush()
+                    });
+                    if let Err(e) = sent {
+                        return Err(pipe.error(b"", &e.to_string()));
+                    }
+                    let mut line = String::new();
+                    if let Err(e) = io::BufRead::read_line(pipe.stdout(), &mut line) {
+                        return Err(pipe.error(b"", &e.to_string()));
+                    }
+                    Ok(line)
+                },
+            );
+            assert!(!l.marker.exists(), "{lure:?}: the promisor's program ran");
+            let answer = answer.expect("cat-file answered");
+            assert_eq!(answer, format!("{MISSING} missing\n"), "{lure:?}");
+        }
+    }
+
+    fn values<'a>(env: &'a [(String, OsString)], key: &str) -> Vec<&'a OsStr> {
+        env.iter()
+            .filter(|(k, _)| k == key)
+            .map(|(_, v)| v.as_os_str())
+            .collect()
+    }
+
+    #[test]
+    fn a_caller_value_replaces_each_transport_entry() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let git = manager_git(dir.path());
+        let env = git.env(None, &[]);
+        assert_eq!(values(&env, "GIT_ALLOW_PROTOCOL"), [OsStr::new("file")]);
+        assert_eq!(values(&env, "GIT_NO_LAZY_FETCH"), [OsStr::new("1")]);
+        // `setup_checks::compare_source` passes an empty list so its reads never fetch.
+        let env = git.env(
+            None,
+            &[("GIT_ALLOW_PROTOCOL", ""), ("GIT_NO_LAZY_FETCH", "0")],
+        );
+        assert_eq!(values(&env, "GIT_ALLOW_PROTOCOL"), [OsStr::new("")]);
+        assert_eq!(values(&env, "GIT_NO_LAZY_FETCH"), [OsStr::new("0")]);
+    }
+
+    #[test]
+    fn local_paths_and_bundles_are_the_transport_left() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().canonicalize().expect("canonical tmp");
+        let git = manager_git(&root);
+        let src = root.join("src.git");
+        init_bare(&git, &src);
+        let at_src = Run {
+            git_dir: Some(&src),
+            ..Run::default()
+        };
+        let line = |res: GitResult| {
+            String::from_utf8(res.stdout)
+                .expect("utf8")
+                .trim()
+                .to_owned()
+        };
+        let tree = line(
+            git.run(
+                &["mktree"],
+                &Run {
+                    input: Some(b"".as_slice()),
+                    ..at_src.clone()
+                },
+            )
+            .expect("mktree"),
+        );
+        let who = CommitIdentity::manager().env(Some(crate::gitops::FIXED_DATE));
+        let who: Vec<(&str, &str)> = who.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let commit = line(
+            git.run(
+                &["commit-tree", "--no-gpg-sign", "-m", "one", tree.as_str()],
+                &Run {
+                    env: &who,
+                    ..at_src.clone()
+                },
+            )
+            .expect("commit-tree"),
+        );
+        git.run(&["update-ref", "refs/heads/main", commit.as_str()], &at_src)
+            .expect("update-ref");
+        let bundle = root.join("main.bundle");
+        git.run(
+            &[
+                OsStr::new("bundle"),
+                OsStr::new("create"),
+                OsStr::new("-q"),
+                bundle.as_os_str(),
+                OsStr::new("main"),
+            ],
+            &at_src,
+        )
+        .expect("bundle");
+        let dst = root.join("dst.git");
+        init_bare(&git, &dst);
+        let fetch = |from: &Path, to: &str, env: &[(&str, &str)]| {
+            let spec = format!("+refs/heads/main:{to}");
+            git.run(
+                &[
+                    OsStr::new("fetch"),
+                    OsStr::new("-q"),
+                    OsStr::new("--no-tags"),
+                    from.as_os_str(),
+                    OsStr::new(&spec),
+                ],
+                &Run {
+                    git_dir: Some(&dst),
+                    ok: &[0, 128],
+                    env,
+                    ..Run::default()
+                },
+            )
+            .expect("fetch ran")
+        };
+        for (from, to) in [(&src, "refs/x/path"), (&bundle, "refs/x/bundle")] {
+            let res = fetch(from, to, &[]);
+            assert_eq!(
+                res.returncode,
+                0,
+                "{to}: {}",
+                String::from_utf8_lossy(&res.stderr)
+            );
+            let got = git
+                .run(
+                    &["rev-parse", "--verify", to],
+                    &Run {
+                        git_dir: Some(&dst),
+                        ..Run::default()
+                    },
+                )
+                .expect("fetched ref");
+            assert_eq!(line(got), commit, "{to}");
+            let none = fetch(from, &format!("{to}-none"), &[("GIT_ALLOW_PROTOCOL", "")]);
+            assert_eq!(
+                none.returncode, 128,
+                "{to}: fetched with no transport allowed"
+            );
+            assert!(
+                String::from_utf8_lossy(&none.stderr).contains("transport 'file' not allowed"),
+                "{to}: {}",
+                String::from_utf8_lossy(&none.stderr)
+            );
+        }
     }
 }
