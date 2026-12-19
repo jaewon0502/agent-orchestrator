@@ -1777,6 +1777,12 @@ pub fn record_quota_observation(
     if !used_frac.is_finite() || !(0.0..=1.0).contains(&used_frac) {
         return Err(StoreError::Invalid("used_frac must be in [0.0, 1.0]"));
     }
+    if !observed_at.is_finite() {
+        return Err(StoreError::Invalid("observed_at must be finite"));
+    }
+    if resets_at.is_some_and(|t| !t.is_finite()) {
+        return Err(StoreError::Invalid("resets_at must be finite"));
+    }
     tx.execute(
         "INSERT INTO quota_observations ( \
             account, window_name, used_frac, resets_at, observed_at, source \

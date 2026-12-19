@@ -43,6 +43,12 @@ pub fn record_observation(
     conn: &mut Connection,
     obs: &LimitObservation,
 ) -> Result<i64, StoreError> {
+    if !obs.observed_at.is_finite() {
+        return Err(StoreError::Invalid("observed_at must be finite"));
+    }
+    if obs.resets_at.is_some_and(|t| !t.is_finite()) {
+        return Err(StoreError::Invalid("resets_at must be finite"));
+    }
     if orch_store::user_version(conn)? < 4 {
         return Err(StoreError::Invalid(
             "quota_observations requires schema version 4",
@@ -468,5 +474,100 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn non_finite_timestamps_are_rejected_without_disturbing_existing_observations_or_dispatch_guard()
+     {
+        let (_dir, mut conn) = v4_db();
+        let spec = AccountSpec {
+            account: "acct-a".into(),
+            vendor: "anthropic".into(),
+            unobserved_source: QuotaSource::Passive,
+            concurrency_cap: None,
+        };
+        record_observation(
+            &mut conn,
+            &LimitObservation {
+                account: "acct-a".into(),
+                window: "weekly".into(),
+                used_frac: 0.95,
+                resets_at: Some(3000.0),
+                observed_at: 1000.0,
+                source: QuotaSource::Passive,
+            },
+        )
+        .unwrap();
+
+        let before = derive_limit_rows(&conn, std::slice::from_ref(&spec), 1001.0).unwrap();
+        assert_eq!(before.len(), 1);
+        assert_eq!(before[0].used_pct, Some(95.0));
+        assert!(!allows_auto_dispatch(&before, "acct-a", 20));
+
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let err = record_observation(
+                &mut conn,
+                &LimitObservation {
+                    account: "acct-a".into(),
+                    window: "weekly".into(),
+                    used_frac: 0.1,
+                    resets_at: Some(3000.0),
+                    observed_at: bad,
+                    source: QuotaSource::Passive,
+                },
+            )
+            .unwrap_err();
+            assert!(matches!(err, StoreError::Invalid(_)), "{err:?}");
+
+            let err = record_observation(
+                &mut conn,
+                &LimitObservation {
+                    account: "acct-a".into(),
+                    window: "weekly".into(),
+                    used_frac: 0.1,
+                    resets_at: Some(bad),
+                    observed_at: 1002.0,
+                    source: QuotaSource::Passive,
+                },
+            )
+            .unwrap_err();
+            assert!(matches!(err, StoreError::Invalid(_)), "{err:?}");
+
+            // Direct store calls also reject non-finite timestamps before retention runs.
+            let store_err = orch_store::write(&mut conn, |tx| {
+                v4::record_quota_observation(
+                    tx,
+                    "acct-a",
+                    "weekly",
+                    0.1,
+                    Some(3000.0),
+                    bad,
+                    "passive",
+                )
+            })
+            .unwrap_err();
+            assert!(matches!(store_err, StoreError::Invalid(_)), "{store_err:?}");
+
+            let store_err = orch_store::write(&mut conn, |tx| {
+                v4::record_quota_observation(
+                    tx,
+                    "acct-a",
+                    "weekly",
+                    0.1,
+                    Some(bad),
+                    1002.0,
+                    "passive",
+                )
+            })
+            .unwrap_err();
+            assert!(matches!(store_err, StoreError::Invalid(_)), "{store_err:?}");
+        }
+
+        // Original 95% observation and 20% human-reserve auto-dispatch block remain intact.
+        let after = derive_limit_rows(&conn, &[spec], 1001.0).unwrap();
+        assert_eq!(after, before);
+        assert_eq!(after[0].knowledge, QuotaKnowledge::Exact);
+        assert_eq!(after[0].used_pct, Some(95.0));
+        assert!(!allows_auto_dispatch(&after, "acct-a", 20));
     }
 }
