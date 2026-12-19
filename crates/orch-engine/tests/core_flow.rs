@@ -424,6 +424,13 @@ fn run_flow(late: bool) {
     assert_eq!(checks.attempts, order);
     assert_eq!(checks.merges, ["B1", "E2E"]);
     assert_eq!(read::get_goal(&conn, "G1").unwrap().unwrap().state, "done");
+    assert_eq!(
+        orch_store::v4::get_goal_v4_meta(&conn, "G1")
+            .unwrap()
+            .unwrap()
+            .phase,
+        "done"
+    );
     let cards = read::list_cards(&conn, read::CardFilter::default()).unwrap();
     assert_eq!(cards.len(), 3);
     for card in &cards {

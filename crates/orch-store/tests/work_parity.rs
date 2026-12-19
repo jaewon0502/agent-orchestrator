@@ -880,7 +880,7 @@ fn compare(ops: &[Value]) -> Vec<Value> {
     let there = dir.path().join("python.db");
 
     let mut conn = orch_store::open(&here).expect("open");
-    orch_store::migrate(&mut conn).expect("migrate");
+    orch_store::migrate_to(&mut conn, 3).expect("migrate to V3 for reference parity");
     let got: Vec<Value> = ops
         .iter()
         .map(|op| {
@@ -1078,7 +1078,7 @@ fn intended_departures_from_the_reference() {
         let dir = tempfile::tempdir().expect("a temp dir");
         let (here, there) = (dir.path().join("rust.db"), dir.path().join("python.db"));
         let mut conn = orch_store::open(&here).expect("open");
-        orch_store::migrate(&mut conn).expect("migrate");
+        orch_store::migrate_to(&mut conn, 3).expect("migrate to V3 for reference parity");
         let got: Vec<Value> = ops
             .iter()
             .map(|op| run(&mut conn, op[0].as_str().expect("a name"), &op[1]))

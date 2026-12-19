@@ -172,7 +172,8 @@ pub(crate) fn read_transaction<T>(
     let mut conn = inspect(orch_store::open_read_only(&db))?;
     inspect(conn.busy_timeout(Duration::from_millis(100)))?;
     let tx = inspect(conn.transaction())?;
-    if inspect(orch_store::user_version(&tx))? != orch_store::SCHEMA_VERSION {
+    let version = inspect(orch_store::user_version(&tx))?;
+    if !(orch_store::MIN_READ_VERSION..=orch_store::SCHEMA_VERSION).contains(&version) {
         return Err(bad());
     }
     let installation = (meta.dev(), meta.ino());

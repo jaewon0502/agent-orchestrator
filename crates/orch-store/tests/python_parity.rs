@@ -67,16 +67,11 @@ fn a_new_database_has_the_reference_schema() {
     let tmp = tempfile::tempdir().unwrap();
     let want = reference("schema", &tmp.path().join("py.db"));
     let mut conn = orch_store::open(tmp.path().join("rs.db")).unwrap();
-    assert_eq!(
-        orch_store::migrate(&mut conn).unwrap(),
-        orch_store::SCHEMA_VERSION
-    );
+    // Frozen Python reference stays at schema 3; pin parity to V3.
+    assert_eq!(orch_store::migrate_to(&mut conn, 3).unwrap(), 3);
     assert_eq!(schema(&conn), want);
     // Migrating again changes nothing.
-    assert_eq!(
-        orch_store::migrate(&mut conn).unwrap(),
-        orch_store::SCHEMA_VERSION
-    );
+    assert_eq!(orch_store::migrate_to(&mut conn, 3).unwrap(), 3);
     assert_eq!(schema(&conn), want);
 }
 
@@ -90,7 +85,7 @@ fn a_schema_2_database_migrates_as_the_reference_migrates_it() {
     {
         let mut conn = orch_store::open(&ours).unwrap();
         assert_eq!(orch_store::user_version(&conn).unwrap(), 2);
-        assert_eq!(orch_store::migrate(&mut conn).unwrap(), 3);
+        assert_eq!(orch_store::migrate_to(&mut conn, 3).unwrap(), 3);
     }
     assert_eq!(reference("migrate", &theirs), json!(3));
     let got = reference("dump", &ours);
@@ -109,7 +104,7 @@ fn the_reference_writes_a_database_made_here() {
     let path = tmp.path().join("rs.db");
     {
         let mut conn = orch_store::open(&path).unwrap();
-        orch_store::migrate(&mut conn).unwrap();
+        orch_store::migrate_to(&mut conn, 3).unwrap();
     }
     assert_eq!(
         reference("write", &path),

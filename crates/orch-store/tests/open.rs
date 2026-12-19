@@ -101,7 +101,7 @@ fn a_newer_schema_is_an_error() {
         orch_store::migrate(&mut conn),
         Err(StoreError::NewerSchema {
             found: 99,
-            supported: 3
+            supported: orch_store::SCHEMA_VERSION
         })
     ));
 }
@@ -140,4 +140,125 @@ fn event_ids_are_e_and_a_positive_number() {
     for bad in ["E0", "E", "C42", "E4a", "e4", "E-1", "E٣"] {
         assert_eq!(read::event_number(bad), None, "{bad}");
     }
+}
+
+#[test]
+fn fresh_migration_creates_schema_4_without_v3_backup() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = tmp.path().join("orch.db");
+    let mut conn = orch_store::open(&p).unwrap();
+    let outcome = orch_store::migrate_with_report(&mut conn).unwrap();
+    assert_eq!(outcome.from, 0);
+    assert_eq!(outcome.to, 4);
+    assert_eq!(outcome.backup, None);
+    assert!(!tmp.path().join("orch.db.v3.bak").exists());
+}
+
+#[test]
+fn v3_upgrade_takes_consistent_private_backup_and_is_idempotent() {
+    let tmp = tempfile::tempdir().unwrap();
+    let canon_dir = tmp.path().canonicalize().unwrap();
+    let p = tmp.path().join("orch.db");
+    let mut conn = orch_store::open(&p).unwrap();
+    assert_eq!(orch_store::migrate_to(&mut conn, 3).unwrap(), 3);
+    // Write WAL rows without checkpointing so VACUUM INTO must capture live WAL state.
+    orch_store::write(&mut conn, |tx| {
+        tx.execute(
+            "INSERT INTO kv(key, value, updated_at) VALUES ('pre_v4', '\"alive\"', 12.0)",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+
+    let outcome = orch_store::migrate_with_report(&mut conn).unwrap();
+    assert_eq!(outcome.from, 3);
+    assert_eq!(outcome.to, 4);
+    let backup = outcome.backup.expect("pre-v4 backup path");
+    assert_eq!(backup, canon_dir.join("orch.db.v3.bak"));
+    assert_eq!(mode(&backup), 0o600);
+
+    // Backup is standalone, passes integrity_check, stays at V3, and contains WAL rows.
+    let bak = orch_store::open_read_only(&backup).unwrap();
+    assert_eq!(orch_store::user_version(&bak).unwrap(), 3);
+    let integrity: String = bak
+        .pragma_query_value(None, "integrity_check", |r| r.get(0))
+        .unwrap();
+    assert_eq!(integrity, "ok");
+    assert_eq!(
+        read::kv_get(&bak, "pre_v4").unwrap(),
+        Some(serde_json::json!("alive"))
+    );
+
+    // Main database is at V4 with the data preserved, and re-migrating makes no second backup.
+    assert_eq!(orch_store::user_version(&conn).unwrap(), 4);
+    assert_eq!(
+        read::kv_get(&conn, "pre_v4").unwrap(),
+        Some(serde_json::json!("alive"))
+    );
+    let again = orch_store::migrate_with_report(&mut conn).unwrap();
+    assert_eq!(again.from, 4);
+    assert_eq!(again.to, 4);
+    assert_eq!(again.backup, None);
+    assert!(!p.with_file_name("orch.db.v3.bak.1").exists());
+}
+
+#[test]
+fn v3_backup_never_overwrites_existing_file_or_symlink() {
+    let tmp = tempfile::tempdir().unwrap();
+    let real = tmp.path().join("real");
+    std::fs::create_dir(&real).unwrap();
+    let canon_real = real.canonicalize().unwrap();
+    let alias = tmp.path().join("via");
+    std::os::unix::fs::symlink(&real, &alias).unwrap();
+
+    let p = alias.join("orch.db");
+    let first_bak = real.join("orch.db.v3.bak");
+    let link_target = real.join("victim");
+    std::fs::write(&link_target, b"keep-me").unwrap();
+    std::os::unix::fs::symlink(&link_target, &first_bak).unwrap();
+
+    let mut conn = orch_store::open(&p).unwrap();
+    assert_eq!(orch_store::migrate_to(&mut conn, 3).unwrap(), 3);
+    let outcome = orch_store::migrate_with_report(&mut conn).unwrap();
+    let backup = outcome.backup.expect("fallback backup path");
+    assert_eq!(backup, canon_real.join("orch.db.v3.bak.1"));
+    assert_eq!(mode(&backup), 0o600);
+    assert_eq!(std::fs::read(&link_target).unwrap(), b"keep-me");
+}
+
+#[test]
+fn v3_upgrade_refuses_when_backup_cannot_be_written() {
+    // Only enforceable when not running as root (root bypasses directory write bits).
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("locked");
+    std::fs::create_dir(&dir).unwrap();
+    let p = dir.join("orch.db");
+    let mut conn = orch_store::open(&p).unwrap();
+    assert_eq!(orch_store::migrate_to(&mut conn, 3).unwrap(), 3);
+    // Force WAL files to exist before locking directory so SQLite can still open them if needed.
+    orch_store::write(&mut conn, |tx| {
+        tx.execute(
+            "INSERT INTO kv(key, value, updated_at) VALUES ('k', '1', 1.0)",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let can_still_create = std::fs::create_dir(dir.join(".probe")).is_ok();
+    if can_still_create {
+        let _ = std::fs::remove_dir(dir.join(".probe"));
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        return;
+    }
+
+    let err = orch_store::migrate_with_report(&mut conn);
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(err.is_err(), "upgrade must fail when backup fails");
+    assert_eq!(
+        orch_store::user_version(&conn).unwrap(),
+        3,
+        "database must stay at version 3 when backup fails"
+    );
 }

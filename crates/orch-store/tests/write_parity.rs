@@ -283,7 +283,7 @@ fn writes_match_the_reference() {
     let there = dir.path().join("python.db");
 
     let mut conn = orch_store::open(&here).expect("open");
-    orch_store::migrate(&mut conn).expect("migrate");
+    orch_store::migrate_to(&mut conn, 3).expect("migrate to V3 for reference parity");
     let got: Vec<Value> = ops
         .iter()
         .map(|op| run(&mut conn, op.as_array().expect("an op")))

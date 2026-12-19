@@ -1,9 +1,9 @@
 //! Integration tests for DB schema 4 (`migrations/V4.sql`) and the α07 `orch_store::v4` DAO.
 //!
-//! Opens a real SQLite database, runs `orch_store::migrate` (V1..V3), applies `V4.sql` in a
-//! transaction with `PRAGMA user_version = 4` (without wiring `V4.sql` into `db::MIGRATIONS`,
-//! which belongs to α01b `c/db-v4-wire`), and exercises every V4 column, table, foreign key,
-//! retention policy, and transaction rollback invariant from `20261216-db-v4.md`.
+//! Opens a real SQLite database, runs `orch_store::migrate` (V1..V4) or upgrades a V3 database
+//! via `orch_store::migrate_to(&mut conn, 3)` followed by `orch_store::migrate(&mut conn)`, and
+//! exercises every V4 column, table, foreign key, retention policy, and transaction rollback
+//! invariant from `20261216-db-v4.md`.
 
 use std::collections::BTreeMap;
 
@@ -15,24 +15,16 @@ use orch_store::v4::{
 use orch_store::{Connection, StoreError};
 use serde_json::json;
 
-const V4_SQL: &str = include_str!("../migrations/V4.sql");
-
 fn open_v4() -> (tempfile::TempDir, Connection) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("orch.db");
     let mut conn = orch_store::open(&path).unwrap();
-    assert_eq!(orch_store::migrate(&mut conn).unwrap(), 3);
-    apply_v4(&mut conn);
+    assert_eq!(orch_store::migrate(&mut conn).unwrap(), 4);
     (dir, conn)
 }
 
 fn apply_v4(conn: &mut Connection) {
-    orch_store::write(conn, |tx| {
-        tx.execute_batch(V4_SQL)?;
-        tx.pragma_update(None, "user_version", 4u32)?;
-        Ok(())
-    })
-    .unwrap();
+    assert_eq!(orch_store::migrate(conn).unwrap(), 4);
     assert_eq!(orch_store::user_version(conn).unwrap(), 4);
 }
 
@@ -89,7 +81,7 @@ fn v3_upgrade_fills_goal_phases_and_v3_card_file_goals() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("upgrade.db");
     let mut conn = orch_store::open(&path).unwrap();
-    assert_eq!(orch_store::migrate(&mut conn).unwrap(), 3);
+    assert_eq!(orch_store::migrate_to(&mut conn, 3).unwrap(), 3);
     seed_repo(&mut conn, "R1", "/tmp/r1");
 
     // Seed schema 3 goals before V4 migration.

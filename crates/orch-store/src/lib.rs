@@ -18,6 +18,9 @@ pub mod v4;
 pub mod work;
 pub mod write;
 
-pub use db::{SCHEMA_VERSION, migrate, open, open_read_only, user_version, write};
+pub use db::{
+    MIN_READ_VERSION, MigrateOutcome, SCHEMA_VERSION, migrate, migrate_to, migrate_with_report,
+    open, open_read_only, user_version, write,
+};
 pub use error::StoreError;
 pub use rusqlite::{Connection, Transaction};
