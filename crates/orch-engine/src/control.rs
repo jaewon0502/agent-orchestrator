@@ -11,13 +11,13 @@
 //! reason as a Korean sentence ("a person stopped it"); here it carries the key
 //! [`HUMAN_STOP_REASON`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::OpenOptions;
 use std::io::{self, Write as _};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
-use orch_contract::ids::Kind;
+use orch_contract::ids::{Kind, parse_canonical_id};
 use orch_contract::{
     ActionError, ActionParams, ActionRequest, ActionResponse, ActionStatus, MessageKey, MessageRef,
 };
@@ -27,8 +27,11 @@ use serde_json::{Map, Value, json};
 
 use crate::events::{self, EmitError, Level};
 
-/// The `kv` key that holds the pause (`{"since": <time>}`).
+/// The `kv` key that holds the pause (`{"since": <time>, "reason": ...}`).
 pub const PAUSE_KV_KEY: &str = "paused";
+
+/// The pause reason recorded when a foreground screen loses its lease (§22.3, §26.6).
+pub const LEASE_LOST_PAUSE_REASON: &str = "lease_lost";
 
 /// The reason a full stop from the human socket records.
 pub const HUMAN_STOP_REASON: &str = "human";
@@ -96,25 +99,283 @@ pub fn paused(conn: &Connection) -> Result<bool, StoreError> {
     Ok(read::kv_get(conn, PAUSE_KV_KEY)?.is_some_and(|v| truthy(&v)))
 }
 
+/// The active pause reason, if paused (`"lease_lost"` when paused due to foreground lease loss,
+/// or `"human"` for a plain pause without an explicit reason field).
+///
+/// # Errors
+/// A database failure or malformed JSON in `kv`.
+pub fn pause_reason(conn: &Connection) -> Result<Option<String>, StoreError> {
+    let Some(val) = read::kv_get(conn, PAUSE_KV_KEY)? else {
+        return Ok(None);
+    };
+    if !truthy(&val) {
+        return Ok(None);
+    }
+    let reason = val
+        .as_object()
+        .and_then(|map| map.get("reason"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(HUMAN_STOP_REASON);
+    Ok(Some(reason.to_owned()))
+}
+
+/// Whether an active full stop (`scope = "all"`) is currently recorded in `stops`.
+///
+/// # Errors
+/// A database failure.
+pub fn has_full_stop(conn: &Connection) -> Result<bool, StoreError> {
+    Ok(read::active_stops(conn)?.iter().any(|s| s.scope == "all"))
+}
+
 /// Pause: when not paused yet, set the key and record a `paused` event. Returns whether
 /// this call paused (the reference answers `{"paused": true}` either way).
 ///
 /// # Errors
 /// A database failure.
 pub fn pause(tx: &Transaction<'_>, now: f64) -> Result<bool, ControlError> {
+    pause_with_reason(tx, None, now)
+}
+
+/// Pause with an optional explicit `reason` (e.g. [`LEASE_LOST_PAUSE_REASON`]).
+///
+/// # Errors
+/// A database failure or non-finite timestamp.
+pub fn pause_with_reason(
+    tx: &Transaction<'_>,
+    reason: Option<&str>,
+    now: f64,
+) -> Result<bool, ControlError> {
+    if !now.is_finite() {
+        return Err(ControlError::BadRequest("now must be finite"));
+    }
     if paused(tx)? {
         return Ok(false);
     }
-    store::kv_set(tx, PAUSE_KV_KEY, &json!({ "since": now }), now)?;
+    let val = match reason {
+        Some(r) if !r.trim().is_empty() => json!({ "since": now, "reason": r }),
+        _ => json!({ "since": now }),
+    };
+    store::kv_set(tx, PAUSE_KV_KEY, &val, now)?;
+    let mut payload = Map::new();
+    if let Some(r) = reason.filter(|r| !r.trim().is_empty()) {
+        payload.insert("reason".to_owned(), Value::String(r.to_owned()));
+    }
+    events::emit(tx, "paused", Level::Info, &BTreeMap::new(), &payload, now)?;
+    Ok(true)
+}
+
+/// Pause new attempts because a foreground screen lost its lease (§22.3, §26.6).
+/// Leaves an existing human pause or full stop untouched.
+///
+/// # Errors
+/// A database failure.
+pub fn pause_for_lease_loss(tx: &Transaction<'_>, now: f64) -> Result<bool, ControlError> {
+    if has_full_stop(tx)? {
+        return Ok(false);
+    }
+    pause_with_reason(tx, Some(LEASE_LOST_PAUSE_REASON), now)
+}
+
+/// What a [`resume`] call cleared.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Resumed {
+    pub cleared_stops: usize,
+    pub cleared_pause: bool,
+}
+
+impl Resumed {
+    #[must_use]
+    pub const fn any(self) -> bool {
+        self.cleared_stops > 0 || self.cleared_pause
+    }
+}
+
+/// Lift an active stop or queue pause (`ActionParams::Resume`, DESIGN.md §26.4, §27.5).
+///
+/// - `scope = "all"`, `target = None`: clears any active full stop (`scope = "all"`) and any
+///   active pause (`kv["paused"]`), while leaving narrower scoped stops (`card`, `vendor`,
+///   `offering`) in place.
+/// - `scope = "card" | "vendor" | "offering"`, `target = Some(t)`: clears matching active stops
+///   only.
+///
+/// # Errors
+/// [`ControlError::BadRequest`] on invalid scope/target combinations or non-finite `now`, or a
+/// database failure.
+pub fn resume(
+    tx: &Transaction<'_>,
+    scope: &str,
+    target: Option<&str>,
+    now: f64,
+) -> Result<Resumed, ControlError> {
+    if !now.is_finite() {
+        return Err(ControlError::BadRequest("now must be finite"));
+    }
+    let parsed_scope =
+        StopScope::parse(scope).ok_or(ControlError::BadRequest("unknown resume scope"))?;
+    match (parsed_scope, target) {
+        (StopScope::All, None) => {
+            let cleared_stops = store::clear_stop(tx, StopScope::All, None, now)?;
+            let cleared_pause = if paused(tx)? {
+                store::kv_set(tx, PAUSE_KV_KEY, &Value::Bool(false), now)?;
+                true
+            } else {
+                false
+            };
+            if cleared_stops > 0 || cleared_pause {
+                let mut payload = Map::new();
+                payload.insert("cleared_stops".to_owned(), json!(cleared_stops));
+                payload.insert("cleared_pause".to_owned(), json!(cleared_pause));
+                events::emit(
+                    tx,
+                    "resumed",
+                    Level::Info,
+                    &subjects_of("all"),
+                    &payload,
+                    now,
+                )?;
+            }
+            Ok(Resumed {
+                cleared_stops,
+                cleared_pause,
+            })
+        }
+        (StopScope::All, Some(_)) => Err(ControlError::BadRequest("a full resume names no target")),
+        (_, None) => Err(ControlError::BadRequest("a scoped resume needs a target")),
+        (StopScope::Vendor, Some(t)) if !STOP_VENDORS.contains(&t) => {
+            Err(ControlError::BadRequest("unknown vendor"))
+        }
+        (other, Some(t)) => {
+            if t.trim().is_empty() {
+                return Err(ControlError::BadRequest("resume target must not be empty"));
+            }
+            let cleared_stops = store::clear_stop(tx, other, Some(t), now)?;
+            if cleared_stops > 0 {
+                let mut payload = Map::new();
+                payload.insert("target".to_owned(), Value::String(t.to_owned()));
+                events::emit(
+                    tx,
+                    "resumed",
+                    Level::Info,
+                    &subjects_of(other.as_str()),
+                    &payload,
+                    now,
+                )?;
+            }
+            Ok(Resumed {
+                cleared_stops,
+                cleared_pause: false,
+            })
+        }
+    }
+}
+
+/// Outcome of [`recovery_resume`] (`ActionParams::RecoveryResume`, DESIGN.md §26.6, §27.5).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RecoveryResumeOutcome {
+    /// Cleared the `lease_lost` pause for the listed goals while leaving any scoped stops intact.
+    Resumed { goal_ids: Vec<String> },
+    /// No `lease_lost` pause is active or a full stop takes precedence (stale recovery banner).
+    Stale,
+}
+
+/// Resume work after a foreground lease-loss pause (`recovery_lease_lost.json`).
+///
+/// Validates that `goal_ids` is non-empty, unique, valid `Kind::Goal` IDs that exist in `goals`
+/// as active goals, that the engine is paused specifically for `lease_lost`, and that no full
+/// stop is active. Clears only `kv["paused"]` so any scoped card/vendor/offering stops stay
+/// intact.
+///
+/// # Errors
+/// [`ControlError::BadRequest`] on invalid `goal_ids` or non-finite `now`,
+/// [`ControlError::NotFound`] if any goal does not exist, or database errors.
+pub fn recovery_resume(
+    tx: &Transaction<'_>,
+    goal_ids: &[String],
+    now: f64,
+) -> Result<RecoveryResumeOutcome, ControlError> {
+    if !now.is_finite() {
+        return Err(ControlError::BadRequest("now must be finite"));
+    }
+    if goal_ids.is_empty() {
+        return Err(ControlError::BadRequest("goal_ids must not be empty"));
+    }
+    let mut seen = HashSet::with_capacity(goal_ids.len());
+    for gid in goal_ids {
+        parse_canonical_id(gid, Some(Kind::Goal))
+            .map_err(|_| ControlError::BadRequest("invalid goal_id"))?;
+        if !seen.insert(gid.as_str()) {
+            return Err(ControlError::BadRequest("duplicate goal_id"));
+        }
+    }
+    for gid in goal_ids {
+        let Some(goal) = read::get_goal(tx, gid)? else {
+            return Err(ControlError::NotFound);
+        };
+        if goal.state != "active" {
+            return Ok(RecoveryResumeOutcome::Stale);
+        }
+    }
+    if has_full_stop(tx)? || pause_reason(tx)?.as_deref() != Some(LEASE_LOST_PAUSE_REASON) {
+        return Ok(RecoveryResumeOutcome::Stale);
+    }
+    store::kv_set(tx, PAUSE_KV_KEY, &Value::Bool(false), now)?;
+    let mut payload = Map::new();
+    payload.insert(
+        "reason".to_owned(),
+        Value::String(LEASE_LOST_PAUSE_REASON.to_owned()),
+    );
+    payload.insert("goal_ids".to_owned(), json!(goal_ids));
     events::emit(
         tx,
-        "paused",
+        "resumed",
         Level::Info,
-        &BTreeMap::new(),
-        &Map::new(),
+        &subjects_of("all"),
+        &payload,
         now,
     )?;
-    Ok(true)
+    Ok(RecoveryResumeOutcome::Resumed {
+        goal_ids: goal_ids.to_vec(),
+    })
+}
+
+/// Effect of applying a foreground `exit_choice` (`ActionParams::ExitChoice`, DESIGN.md §26.7).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExitEffect {
+    /// Keep workers running in background; caller releases the foreground lease.
+    ContinueInBackground,
+    /// Queue paused for human exit; running attempts finish, caller releases the lease.
+    PausedForExit,
+    /// Full stop recorded; caller ends running attempts under a full stop.
+    StoppedAll,
+}
+
+/// Record the database effect of an explicit foreground `exit_choice` (`"background"`, `"pause"`,
+/// or `"stop_all"`, matching `exit_foreground_busy.json`).
+///
+/// # Errors
+/// [`ControlError::BadRequest`] on unknown choice or non-finite `now`, or database errors.
+pub fn apply_exit_choice(
+    tx: &Transaction<'_>,
+    choice: &str,
+    running: i64,
+    now: f64,
+) -> Result<ExitEffect, ControlError> {
+    if !now.is_finite() {
+        return Err(ControlError::BadRequest("now must be finite"));
+    }
+    match choice {
+        "background" => Ok(ExitEffect::ContinueInBackground),
+        "pause" => {
+            let _ = pause_with_reason(tx, Some(HUMAN_STOP_REASON), now)?;
+            Ok(ExitEffect::PausedForExit)
+        }
+        "stop_all" => {
+            let _ = stop(tx, "all", None, running, now)?;
+            Ok(ExitEffect::StoppedAll)
+        }
+        _ => Err(ControlError::BadRequest("unknown exit choice")),
+    }
 }
 
 /// What a recorded stop covers.
@@ -654,5 +915,171 @@ mod tests {
         // O_EXCL refuses an existing name, a dangling link included.
         assert!(!write_stop_file(&link, 1.0).expect("link"));
         assert!(!dir.path().join("elsewhere").exists());
+    }
+
+    fn seed_goal_and_card(conn: &mut Connection) {
+        orch_store::write(conn, |tx| {
+            tx.execute(
+                "INSERT INTO repos (id, source_path, canonical_path, default_branch, created_at) \
+                 VALUES ('R1', '/tmp/src', '/tmp/can', 'main', 1.0)",
+                [],
+            )?;
+            orch_store::work::insert_goal(
+                tx,
+                &orch_store::work::NewGoal {
+                    id: "G1",
+                    repo_id: "R1",
+                    prompt: "test goal",
+                    state: "active",
+                    milestone: None,
+                    allowed_effects: &[],
+                    created_at: Some(1.0),
+                },
+                1.0,
+            )?;
+            orch_store::work::insert_lineage(tx, "L1", "R1", &[], &[], 1.0)?;
+            let spec = json!({});
+            orch_store::work::insert_cards(
+                tx,
+                &[orch_store::work::NewCard {
+                    id: "C00001",
+                    goal_id: "G1",
+                    repo_id: "R1",
+                    lineage_id: "L1",
+                    slug: "card-1",
+                    kind: "build",
+                    spec: &spec,
+                    depends_on: &[],
+                    state: "queued",
+                    acceptance_ref: None,
+                    acceptance_hashes: &[],
+                    hold_reason: None,
+                    hold_kind: None,
+                    created_at: Some(1.0),
+                }],
+                1.0,
+            )
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn resume_clears_full_stop_and_pause_without_disturbing_scoped_stops() {
+        let (_d, mut conn) = db();
+        seed_goal_and_card(&mut conn);
+        orch_store::write(&mut conn, |tx| {
+            let _ = stop(tx, "all", None, 2, 10.0).unwrap();
+            let _ = stop(tx, "card", Some("C00001"), 0, 11.0).unwrap();
+            let _ = pause(tx, 12.0).unwrap();
+            Ok(())
+        })
+        .unwrap();
+        assert!(has_full_stop(&conn).unwrap());
+        assert_eq!(pause_reason(&conn).unwrap().as_deref(), Some("human"));
+
+        // Full resume clears full stop + pause, leaving the card stop active.
+        let r =
+            orch_store::write(&mut conn, |tx| Ok(resume(tx, "all", None, 20.0).unwrap())).unwrap();
+        assert_eq!(
+            r,
+            Resumed {
+                cleared_stops: 1,
+                cleared_pause: true,
+            }
+        );
+        assert!(!has_full_stop(&conn).unwrap());
+        assert!(!paused(&conn).unwrap());
+        assert_eq!(
+            stops(&conn),
+            vec![("card".to_owned(), Some("C00001".to_owned()))]
+        );
+
+        // Scoped resume clears only the card stop.
+        let r2 = orch_store::write(&mut conn, |tx| {
+            Ok(resume(tx, "card", Some("C00001"), 21.0).unwrap())
+        })
+        .unwrap();
+        assert_eq!(
+            r2,
+            Resumed {
+                cleared_stops: 1,
+                cleared_pause: false,
+            }
+        );
+        assert!(stops(&conn).is_empty());
+    }
+
+    #[test]
+    fn recovery_resume_clears_lease_lost_pause_respects_full_stop_and_keeps_card_stop() {
+        let (_d, mut conn) = db();
+        seed_goal_and_card(&mut conn);
+        orch_store::write(&mut conn, |tx| {
+            assert!(pause_for_lease_loss(tx, 10.0).unwrap());
+            let _ = stop(tx, "card", Some("C00001"), 0, 11.0).unwrap();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(pause_reason(&conn).unwrap().as_deref(), Some("lease_lost"));
+
+        // Full stop takes precedence over recovery_resume -> Stale.
+        orch_store::write(&mut conn, |tx| {
+            let _ = stop(tx, "all", None, 1, 12.0).unwrap();
+            let res = recovery_resume(tx, &["G1".to_owned()], 13.0).unwrap();
+            assert_eq!(res, RecoveryResumeOutcome::Stale);
+            let _ = store::clear_stop(tx, StopScope::All, None, 14.0)?;
+            Ok(())
+        })
+        .unwrap();
+
+        // Once full stop is cleared, recovery_resume clears lease_lost pause and keeps C00001 stopped.
+        let out = orch_store::write(&mut conn, |tx| {
+            Ok(recovery_resume(tx, &["G1".to_owned()], 15.0).unwrap())
+        })
+        .unwrap();
+        assert_eq!(
+            out,
+            RecoveryResumeOutcome::Resumed {
+                goal_ids: vec!["G1".to_owned()]
+            }
+        );
+        assert!(!paused(&conn).unwrap());
+        assert_eq!(
+            stops(&conn),
+            vec![("card".to_owned(), Some("C00001".to_owned()))]
+        );
+
+        // Second recovery_resume is Stale.
+        let again = orch_store::write(&mut conn, |tx| {
+            Ok(recovery_resume(tx, &["G1".to_owned()], 16.0).unwrap())
+        })
+        .unwrap();
+        assert_eq!(again, RecoveryResumeOutcome::Stale);
+    }
+
+    #[test]
+    fn apply_exit_choice_handles_background_pause_and_stop_all() {
+        let (_d, mut conn) = db();
+        let bg = orch_store::write(&mut conn, |tx| {
+            Ok(apply_exit_choice(tx, "background", 2, 10.0).unwrap())
+        })
+        .unwrap();
+        assert_eq!(bg, ExitEffect::ContinueInBackground);
+        assert!(!paused(&conn).unwrap());
+        assert!(stops(&conn).is_empty());
+
+        let pz = orch_store::write(&mut conn, |tx| {
+            Ok(apply_exit_choice(tx, "pause", 2, 11.0).unwrap())
+        })
+        .unwrap();
+        assert_eq!(pz, ExitEffect::PausedForExit);
+        assert!(paused(&conn).unwrap());
+        assert!(stops(&conn).is_empty());
+
+        let sa = orch_store::write(&mut conn, |tx| {
+            Ok(apply_exit_choice(tx, "stop_all", 2, 12.0).unwrap())
+        })
+        .unwrap();
+        assert_eq!(sa, ExitEffect::StoppedAll);
+        assert!(has_full_stop(&conn).unwrap());
     }
 }
