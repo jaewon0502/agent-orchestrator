@@ -416,18 +416,32 @@ fn verify_share_actual(conn: &Connection, goal_id: &str) -> Result<Option<f64>, 
 }
 
 fn has_passing_m1_proof(conn: &Connection, goal_id: &str) -> Result<bool, StoreError> {
-    let mut stmt = conn.prepare(
-        "SELECT 1 FROM proof_bundles pb \
-         WHERE pb.goal_id = ?1 AND pb.card_id IS NULL AND pb.milestone = 'M1' \
-           AND NOT EXISTS ( \
-               SELECT 1 FROM proof_artifacts pa \
-               WHERE pa.bundle_id = pb.id AND pa.required = 1 \
-                 AND (pa.status != 'pass' OR pa.flaky != 0) \
-           ) \
+    let mut latest = conn.prepare(
+        "SELECT id FROM proof_bundles \
+         WHERE goal_id = ?1 AND card_id IS NULL AND milestone = 'M1' \
+         ORDER BY created_at DESC, rowid DESC \
          LIMIT 1",
     )?;
-    let mut rows = stmt.query([goal_id])?;
-    Ok(rows.next()?.is_some())
+    let mut rows = latest.query([goal_id])?;
+    let Some(row) = rows.next()? else {
+        return Ok(false);
+    };
+    let bundle_id: String = row.get(0)?;
+    let total: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM proof_artifacts WHERE bundle_id = ?1",
+        [&bundle_id],
+        |r| r.get(0),
+    )?;
+    if total <= 0 {
+        return Ok(false);
+    }
+    let failed_required: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM proof_artifacts \
+         WHERE bundle_id = ?1 AND required = 1 AND (status != 'pass' OR flaky != 0)",
+        [&bundle_id],
+        |r| r.get(0),
+    )?;
+    Ok(failed_required == 0)
 }
 
 fn load_card_v4_fields(
@@ -963,5 +977,148 @@ mod tests {
         assert_eq!(snap_stop.engine.paused_reason.as_deref(), Some("human"));
         assert!(snap_stop.recovery.is_none());
         assert!(!snap_stop.goals[0].interrupted);
+    }
+
+    #[test]
+    fn preview_ready_checks_latest_non_empty_goal_m1_bundle_only() {
+        let now = 1_765_400_500.0;
+        let mut conn = Connection::open_in_memory().unwrap();
+        orch_store::migrate(&mut conn).unwrap();
+        orch_store::write(&mut conn, |tx| {
+            tx.execute(
+                "INSERT INTO repos (id, source_path, canonical_path, default_branch, created_at) \
+                 VALUES ('R1', '/tmp/src', '/tmp/can', 'main', ?1)",
+                [now - 500.0],
+            )?;
+            work::insert_goal(
+                tx,
+                &work::NewGoal {
+                    id: "G1",
+                    repo_id: "R1",
+                    prompt: "cli goal",
+                    state: "active",
+                    milestone: Some("M1"),
+                    allowed_effects: &[],
+                    created_at: Some(now - 400.0),
+                },
+                now - 400.0,
+            )?;
+            // 1. Empty M1 bundle (no artifacts) must NOT mark preview_ready.
+            tx.execute(
+                "INSERT INTO proof_bundles (id, goal_id, card_id, milestone, sha, playbook, \
+                 unexercised_json, created_at) \
+                 VALUES ('PB0', 'G1', NULL, 'M1', '1111111111111111111111111111111111111111', \
+                         'feature', '[]', ?1)",
+                [now - 300.0],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        let facts = EngineFacts::new("run-m1", now - 50.0);
+        let mut versions = TodoVersions::new();
+        let snap0 = snapshot(&conn, &facts, now, &mut versions).unwrap();
+        assert!(!snap0.goals[0].preview_ready, "empty bundle is not ready");
+
+        // 2. Newer bundle with passing required artifact -> preview_ready = true.
+        orch_store::write(&mut conn, |tx| {
+            tx.execute(
+                "INSERT INTO proof_bundles (id, goal_id, card_id, milestone, sha, playbook, \
+                 unexercised_json, created_at) \
+                 VALUES ('PB1', 'G1', NULL, 'M1', '2222222222222222222222222222222222222222', \
+                         'feature', '[]', ?1)",
+                [now - 200.0],
+            )?;
+            tx.execute(
+                "INSERT INTO proof_artifacts (bundle_id, proof_id, kind, title_json, how_json, \
+                 required, status, flaky, sha, created_at) \
+                 VALUES ('PB1', 'p1', 'cli_transcript', '{}', '{}', 1, 'pass', 0, \
+                         '2222222222222222222222222222222222222222', ?1)",
+                [now - 200.0],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let snap1 = snapshot(&conn, &facts, now + 1.0, &mut versions).unwrap();
+        assert!(snap1.goals[0].preview_ready);
+
+        // 3. Even newer bundle with failing required artifact -> preview_ready drops to false.
+        orch_store::write(&mut conn, |tx| {
+            tx.execute(
+                "INSERT INTO proof_bundles (id, goal_id, card_id, milestone, sha, playbook, \
+                 unexercised_json, created_at) \
+                 VALUES ('PB2', 'G1', NULL, 'M1', '3333333333333333333333333333333333333333', \
+                         'feature', '[]', ?1)",
+                [now - 100.0],
+            )?;
+            tx.execute(
+                "INSERT INTO proof_artifacts (bundle_id, proof_id, kind, title_json, how_json, \
+                 required, status, flaky, sha, created_at) \
+                 VALUES ('PB2', 'p1', 'cli_transcript', '{}', '{}', 1, 'fail', 0, \
+                         '3333333333333333333333333333333333333333', ?1)",
+                [now - 100.0],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let snap2 = snapshot(&conn, &facts, now + 2.0, &mut versions).unwrap();
+        assert!(
+            !snap2.goals[0].preview_ready,
+            "newer failing bundle must override earlier pass"
+        );
+
+        // 4. Newer flaky required artifact also keeps preview_ready = false.
+        orch_store::write(&mut conn, |tx| {
+            tx.execute(
+                "INSERT INTO proof_bundles (id, goal_id, card_id, milestone, sha, playbook, \
+                 unexercised_json, created_at) \
+                 VALUES ('PB3', 'G1', NULL, 'M1', '4444444444444444444444444444444444444444', \
+                         'feature', '[]', ?1)",
+                [now - 50.0],
+            )?;
+            tx.execute(
+                "INSERT INTO proof_artifacts (bundle_id, proof_id, kind, title_json, how_json, \
+                 required, status, flaky, sha, created_at) \
+                 VALUES ('PB3', 'p1', 'cli_transcript', '{}', '{}', 1, 'pass', 1, \
+                         '4444444444444444444444444444444444444444', ?1)",
+                [now - 50.0],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let snap3 = snapshot(&conn, &facts, now + 3.0, &mut versions).unwrap();
+        assert!(
+            !snap3.goals[0].preview_ready,
+            "flaky required artifact must not mark preview_ready"
+        );
+
+        // 5. Latest bundle re-passes required (even with optional fail) -> preview_ready = true.
+        orch_store::write(&mut conn, |tx| {
+            tx.execute(
+                "INSERT INTO proof_bundles (id, goal_id, card_id, milestone, sha, playbook, \
+                 unexercised_json, created_at) \
+                 VALUES ('PB4', 'G1', NULL, 'M1', '5555555555555555555555555555555555555555', \
+                         'feature', '[]', ?1)",
+                [now - 10.0],
+            )?;
+            tx.execute(
+                "INSERT INTO proof_artifacts (bundle_id, proof_id, kind, title_json, how_json, \
+                 required, status, flaky, sha, created_at) \
+                 VALUES ('PB4', 'p1', 'cli_transcript', '{}', '{}', 1, 'pass', 0, \
+                         '5555555555555555555555555555555555555555', ?1)",
+                [now - 10.0],
+            )?;
+            tx.execute(
+                "INSERT INTO proof_artifacts (bundle_id, proof_id, kind, title_json, how_json, \
+                 required, status, flaky, sha, created_at) \
+                 VALUES ('PB4', 'p2', 'cli_transcript', '{}', '{}', 0, 'fail', 0, \
+                         '5555555555555555555555555555555555555555', ?1)",
+                [now - 10.0],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let snap4 = snapshot(&conn, &facts, now + 4.0, &mut versions).unwrap();
+        assert!(snap4.goals[0].preview_ready);
     }
 }
