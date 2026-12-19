@@ -1098,18 +1098,23 @@ pub fn launch_goal(
                 lineages_by_zone.insert(zone_key, id.clone());
                 id
             };
-            let deps: Vec<String> = pc
-                .depends_on
-                .iter()
-                .filter_map(|dep| slug_to_card_id.get(dep).cloned())
-                .collect();
-            let spec = serde_json::json!({
-                "title": pc.title.text,
-                "milestone": pc.milestone.as_str(),
-                "zone_id": pc.zone_id,
-                "playbook": pc.playbook.as_str(),
-                "arena": pc.arena,
-            });
+            let mut deps: Vec<String> = Vec::with_capacity(pc.depends_on.len());
+            for dep in &pc.depends_on {
+                if dep == &pc.slug {
+                    return Err(StoreError::Invalid("plan card cannot depend on itself"));
+                }
+                let Some(dep_id) = slug_to_card_id.get(dep) else {
+                    return Err(StoreError::Invalid(
+                        "plan card depends_on references unknown slug",
+                    ));
+                };
+                deps.push(dep_id.clone());
+            }
+            let mut card_spec =
+                crate::model::CardSpec::new(&pc.slug, pc.kind, &pc.title.text, &pc.title.text);
+            card_spec.depends_on = pc.depends_on.clone();
+            card_spec.milestone = Some(pc.milestone.as_str().to_owned());
+            let spec = crate::manager::codec::spec_to_value(&card_spec);
             new_card_storage.push((cid.clone(), lid, pc.slug.clone(), spec, deps));
         }
 
@@ -1638,8 +1643,86 @@ mod tests {
         let deps = read::card_dependencies(&conn, &launched.created_card_ids[1]).unwrap();
         assert_eq!(deps, vec![launched.created_card_ids[0].clone()]);
 
+        // Both launched cards decode cleanly through manager::codec::card_from_row with preserved deps.
+        for cid in &launched.created_card_ids {
+            let row = read::get_card(&conn, cid).unwrap().unwrap();
+            let decoded = crate::manager::codec::card_from_row(&row)
+                .unwrap_or_else(|e| panic!("card {cid} must decode via card_from_row: {e}"));
+            assert_eq!(decoded.id, *cid);
+        }
+        let second_row = read::get_card(&conn, &launched.created_card_ids[1])
+            .unwrap()
+            .unwrap();
+        let second_card = crate::manager::codec::card_from_row(&second_row).unwrap();
+        assert_eq!(second_card.spec.depends_on, vec!["core-cli"]);
+
         // Active Phase 0 sessions list is now empty because goal moved to Running.
         assert!(list_active_sessions(&conn, |_| None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn launch_goal_rejects_unknown_depends_on_slug_before_creating_cards() {
+        let (dir, mut conn) = setup_db();
+        let (started, _) = start_session(
+            &mut conn,
+            dir.path(),
+            &StartSessionRequest {
+                repo_id: "R1",
+                text: "build cli",
+                attachments: &[],
+                folder: sample_folder(FolderKind::Git),
+                approval_mode: ApprovalMode::ReviewImportant,
+                has_failing_tests: false,
+                has_metric_repo: false,
+            },
+            NOW,
+        )
+        .unwrap();
+        let bad_plan = PlanPreview {
+            cards: vec![PlanCard {
+                card_id: None,
+                slug: "cli-tests".into(),
+                title: DisplayText::new("CLI tests", TextOrigin::Model),
+                kind: CardKind::Test,
+                milestone: Milestone::M1,
+                zone_id: Some("z1".into()),
+                depends_on: vec!["nonexistent-slug".into()],
+                playbook: PlaybookKind::Feature,
+                arena: false,
+            }],
+            review_rounds: 1,
+            violations: Vec::new(),
+            m1_eta: sample_eta("m1"),
+            total_eta: sample_eta("total"),
+            limit_safety: LimitSafety::MaySpillApi,
+        };
+        orch_store::write(&mut conn, |tx| {
+            v4::set_goal_phase(tx, &started.goal_id, "planning", NOW + 0.5)
+        })
+        .unwrap();
+        set_plan_preview(
+            &mut conn,
+            &started.goal_id,
+            &bad_plan,
+            None,
+            None,
+            NOW + 1.0,
+        )
+        .unwrap();
+        let err = launch_goal(&mut conn, &started.goal_id, LaunchMode::Now, NOW + 2.0);
+        assert!(err.is_err());
+        let cards = read::list_cards(
+            &conn,
+            read::CardFilter {
+                goal_id: Some(&started.goal_id),
+                ..read::CardFilter::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            cards.is_empty(),
+            "invalid depends_on must create zero cards"
+        );
     }
 
     #[test]
