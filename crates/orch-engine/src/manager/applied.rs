@@ -4,15 +4,19 @@
 //! The snapshot is read as `orch policy apply` checked it, with the policy parser
 //! ([`parse_control`], as the v4 reference's `Manager._load_config` does): a bundle it refuses
 //! gives no routes.
+//!
+//! The resident and the screens read it many times a step, so each row is checked once: an
+//! unchanged row is decoded, hashed and parsed only the first time it is read.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use orch_store::Connection;
 
 use super::engine::{Error, Result};
 use crate::admission::Mode;
 use crate::events;
-use crate::policy::control::parse_control;
+use crate::policy::control::{ControlConfig, parse_control};
 use crate::policy::hosts::HostKind;
 use crate::policy::schema::MemoryMode;
 use crate::policy::snapshot::{Files, bundle_hash};
@@ -56,33 +60,113 @@ pub(super) struct Config {
 #[derive(PartialEq)]
 pub(super) struct Snapshot {
     pub hash: String,
-    pub files: Files,
+    pub files: Arc<Files>,
     pub applied_at: f64,
+}
+
+/// A `policy_snapshots` row checked once, by its stored text and hash.
+struct Checked {
+    hash: String,
+    raw: String,
+    /// The decoded files when they match `hash`; `None` for a row that is refused.
+    files: Option<Arc<Files>>,
+    /// What [`parse_control`] makes of `files`, worked out when first asked for.
+    control: OnceLock<Option<Arc<ControlConfig>>>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Bundles parsed on this thread, which the tests count.
+    static PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl Checked {
+    fn snapshot(&self, applied_at: f64) -> Option<Snapshot> {
+        Some(Snapshot {
+            hash: self.hash.clone(),
+            files: Arc::clone(self.files.as_ref()?),
+            applied_at,
+        })
+    }
+
+    fn control(&self) -> Option<Arc<ControlConfig>> {
+        self.control
+            .get_or_init(|| {
+                let files = self.files.as_ref()?;
+                #[cfg(test)]
+                PARSES.with(|n| n.set(n.get() + 1));
+                parse_control(files).ok().map(Arc::new)
+            })
+            .clone()
+    }
+}
+
+/// The rows checked last, newest first. A row is found again only when its stored text and
+/// hash are both the same to the byte, so any change is checked anew, whichever database
+/// it comes from.
+struct Recent(Mutex<VecDeque<Arc<Checked>>>);
+
+/// The policy in force and those applied just before it.
+const KEPT: usize = 4;
+
+static RECENT: Recent = Recent::new();
+
+impl Recent {
+    const fn new() -> Self {
+        Self(Mutex::new(VecDeque::new()))
+    }
+
+    /// The newest row, and its `applied_at`, which is read anew every time.
+    fn latest(&self, conn: &Connection) -> Option<(Arc<Checked>, f64)> {
+        let (hash, raw, applied_at): (String, String, f64) = conn
+            .query_row(
+                "SELECT hash, files, applied_at FROM policy_snapshots ORDER BY id DESC LIMIT 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .ok()?;
+        Some((self.check(hash, raw), applied_at))
+    }
+
+    fn check(&self, hash: String, raw: String) -> Arc<Checked> {
+        let mut rows = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(seen) = rows.iter().find(|c| c.hash == hash && c.raw == raw) {
+            return Arc::clone(seen);
+        }
+        let files = serde_json::from_str::<Files>(&raw)
+            .ok()
+            .filter(|files| hash == bundle_hash(files))
+            .map(Arc::new);
+        let checked = Arc::new(Checked {
+            hash,
+            raw,
+            files,
+            control: OnceLock::new(),
+        });
+        rows.push_front(Arc::clone(&checked));
+        rows.truncate(KEPT);
+        checked
+    }
 }
 
 // Reading an applied check policy does not depend on worker availability.
 pub(super) fn snapshot_of(conn: &Connection) -> Option<Snapshot> {
-    let (hash, raw, applied_at): (String, String, f64) = conn
-        .query_row(
-            "SELECT hash, files, applied_at FROM policy_snapshots ORDER BY id DESC LIMIT 1",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
-        .ok()?;
-    let files: Files = serde_json::from_str(&raw).ok()?;
-    (hash == bundle_hash(&files)).then_some(Snapshot {
-        hash,
-        files,
-        applied_at,
-    })
+    let (checked, applied_at) = RECENT.latest(conn)?;
+    checked.snapshot(applied_at)
 }
 
-fn applied(conn: &Connection, role: &str) -> Option<Config> {
+/// The parsed bundle of the snapshot [`snapshot_of`] reads; `None` when it gives none.
+pub(super) fn control_of(conn: &Connection) -> Option<Arc<ControlConfig>> {
+    RECENT.latest(conn)?.0.control()
+}
+
+fn applied(conn: &Connection, role: &str, recent: &Recent) -> Option<Config> {
     if !WORKER_ROLES.contains(&role) {
         return None;
     }
-    let snapshot = snapshot_of(conn)?;
-    let config = parse_control(&snapshot.files).ok()?;
+    let (checked, applied_at) = recent.latest(conn)?;
+    let snapshot = checked.snapshot(applied_at)?;
+    let config = checked.control()?;
     // hosts.toml `[hosts.mac] enabled = false` closes Mac admission.
     if config
         .hosts
@@ -120,7 +204,7 @@ fn applied(conn: &Connection, role: &str) -> Option<Config> {
 }
 
 pub(super) fn routes(conn: &Connection, role: &str) -> Result<Config> {
-    applied(conn, role).ok_or(Error::Invalid("applied worker routes unavailable"))
+    applied(conn, role, &RECENT).ok_or(Error::Invalid("applied worker routes unavailable"))
 }
 
 #[cfg(test)]
@@ -388,5 +472,125 @@ mod tests {
             routes(&db, "test").unwrap().workers[0].id,
             "codex.codex_chatgpt.writer.high"
         );
+    }
+
+    fn parses() -> usize {
+        PARSES.with(std::cell::Cell::get)
+    }
+
+    /// Reads of an unchanged row share the files decoded first and parse them once, and give
+    /// what a first read gives.
+    #[test]
+    fn an_unchanged_snapshot_is_decoded_and_parsed_once() {
+        let db = fixture();
+        snapshot(&db, &routes_toml(), "", "");
+        let recent = Recent::new();
+        let before = parses();
+        let first = applied(&db, "test", &recent).unwrap();
+        for role in ["test", "build", "plan", "test"] {
+            let again = applied(&db, role, &recent).unwrap();
+            assert!(Arc::ptr_eq(&again.snapshot.files, &first.snapshot.files));
+        }
+        assert_eq!(parses() - before, 1);
+        let fresh = applied(&db, "test", &Recent::new()).unwrap();
+        assert!(fresh.snapshot == first.snapshot);
+        assert_eq!(
+            (fresh.workers, fresh.verifiers, fresh.all, fresh.mode),
+            (first.workers, first.verifiers, first.all, first.mode)
+        );
+    }
+
+    /// A policy applied anew is read at once; one applied before it and kept is not parsed
+    /// again.
+    #[test]
+    fn a_new_snapshot_is_read_at_once() {
+        let db = fixture();
+        let recent = Recent::new();
+        let before = parses();
+        for (mode, want) in [
+            ("normal", Mode::Normal),
+            ("max", Mode::Max),
+            ("normal", Mode::Normal),
+        ] {
+            snapshot(
+                &db,
+                &routes_toml(),
+                "",
+                &format!("[memory]\nmode = '{mode}'\n"),
+            );
+            assert_eq!(
+                applied(&db, "test", &recent).map(|c| c.mode),
+                Some(want),
+                "{mode}"
+            );
+        }
+        assert_eq!(parses() - before, 2);
+    }
+
+    /// A row whose text or hash changed after it was checked is refused as before, even
+    /// while the intact row is kept, and read again once restored.
+    #[test]
+    fn a_changed_row_is_refused_even_while_the_intact_one_is_kept() {
+        let db = fixture();
+        snapshot(&db, &routes_toml(), "", "");
+        let (hash, raw): (String, String) = db
+            .query_row("SELECT hash, files FROM policy_snapshots", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        let recent = Recent::new();
+        assert!(applied(&db, "test", &recent).is_some());
+        let mut files: Files = serde_json::from_str(&raw).unwrap();
+        files.insert("rubrics/default.md".into(), "y\n".into());
+        let (other_hash, other) = (bundle_hash(&files), serde_json::to_string(&files).unwrap());
+        let set = |hash: &str, files: &str| {
+            db.execute(
+                "UPDATE policy_snapshots SET hash = ?, files = ?",
+                (hash, files),
+            )
+            .unwrap();
+        };
+        // Other files under the kept hash, the kept files under another hash or under the
+        // hash of the other files, and a text that is no bundle.
+        for (h, f) in [
+            (hash.as_str(), other.as_str()),
+            ("bad", raw.as_str()),
+            (other_hash.as_str(), raw.as_str()),
+            (hash.as_str(), "{"),
+        ] {
+            set(h, f);
+            assert!(applied(&db, "test", &recent).is_none(), "{h} {f}");
+            assert!(routes(&db, "test").is_err(), "{h} {f}");
+            assert!(snapshot_of(&db).is_none() && control_of(&db).is_none());
+        }
+        // The other files are a bundle the reader takes under their own hash.
+        set(&other_hash, &other);
+        assert!(applied(&db, "test", &recent).is_some());
+        set(&hash, &raw);
+        assert!(applied(&db, "test", &recent).is_some());
+        assert!(routes(&db, "test").is_ok());
+    }
+
+    /// Only the rows read last are kept, newest first, here and in the rows all connections
+    /// share.
+    #[test]
+    fn the_rows_kept_are_bounded() {
+        let db = fixture();
+        let recent = Recent::new();
+        for n in 0..KEPT + 3 {
+            snapshot(&db, &routes_toml(), "", &format!("# {n}\n"));
+            assert!(applied(&db, "test", &recent).is_some());
+            assert!(routes(&db, "test").is_ok());
+        }
+        let kept: Vec<String> = recent
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|c| c.files.as_ref().unwrap()["policy.toml"].clone())
+            .collect();
+        let newest: Vec<String> = (3..KEPT + 3).rev().map(|n| format!("# {n}\n")).collect();
+        assert_eq!(kept, newest);
+        assert!(RECENT.0.lock().unwrap().len() <= KEPT);
     }
 }
