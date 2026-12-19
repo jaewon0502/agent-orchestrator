@@ -10,6 +10,7 @@ pub mod casefold;
 mod clean;
 pub mod control;
 pub mod criteria;
+pub mod diff;
 pub mod events;
 pub mod gitops;
 mod hex;
