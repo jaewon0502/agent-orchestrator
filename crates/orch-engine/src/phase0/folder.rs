@@ -4,13 +4,21 @@
 //! The resident manager's working directory differs from the caller's, so relative paths are
 //! always classified as [`FolderKind::Refused`]. Any path inside or an ancestor of the orch
 //! state root or configuration root (including `/` and `$HOME`), a non-directory, an unreadable
-//! directory, or a directory owned by another user is also [`FolderKind::Refused`].
+//! directory, or a directory owned by another user is also [`FolderKind::Refused`], and so is a
+//! repository whose git directory lies inside or encloses either root, or reaches into one
+//! through a symlink or a borrowed object store.
+//!
+//! The folder may come from someone else (an unpacked archive with its `.git`), so no git run
+//! here may start a program its repository names: the gitops safety options already stop hooks
+//! and the fsmonitor, the Screen 0 environment stops transports and the fetches of missing
+//! objects, and `git_dirty_files` stops filters.
 
 use std::collections::{BTreeSet, VecDeque};
 use std::ffi::OsString;
 use std::fs;
-use std::os::unix::fs::MetadataExt as _;
+use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
 use std::path::{Component, Path, PathBuf};
+use std::time::Instant;
 
 use orch_contract::{FolderInfo, FolderKind};
 
@@ -63,6 +71,41 @@ impl FolderGuard {
                 Ok(_) => {}
             }
         }
+        self.is_forbidden_by_identity(canon)
+    }
+
+    /// The same checks by `(device, inode)`: a volume that ignores case or Unicode
+    /// normalization gives one directory under many spellings, and a symlink may name any of
+    /// them. `canon` is refused when it or one of its existing ancestors (for a path not there
+    /// yet, the deepest existing one and up) is a forbidden root, or when it is the home
+    /// directory or an ancestor of a forbidden root. A root not there yet has only its name.
+    fn is_forbidden_by_identity(&self, canon: &Path) -> bool {
+        let own = identity(canon);
+        let around: Vec<(u64, u64)> = canon.ancestors().filter_map(identity).collect();
+        if let (Some(own), Some(home)) = (own, self.home.as_deref().and_then(identity))
+            && own == home
+        {
+            return true;
+        }
+        for root in &self.forbidden_roots {
+            let Ok(canon_root) = resolve_following_symlinks(root) else {
+                return true;
+            };
+            let Some(root_id) = identity(&canon_root) else {
+                continue;
+            };
+            if around.contains(&root_id) {
+                return true;
+            }
+            if let Some(own) = own
+                && canon_root
+                    .ancestors()
+                    .filter_map(identity)
+                    .any(|a| a == own)
+            {
+                return true;
+            }
+        }
         false
     }
 
@@ -80,6 +123,12 @@ impl FolderGuard {
         }
         sanitize_display(&path.to_string_lossy())
     }
+}
+
+/// The `(device, inode)` of what `path` names, symlinks followed; `None` when it is not there
+/// or cannot be read.
+fn identity(path: &Path) -> Option<(u64, u64)> {
+    fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
 }
 
 /// Resolve symlinks along `path` even when the final target does not exist yet (e.g., a
@@ -197,13 +246,7 @@ pub fn inspect(raw_path: &str, guard: &FolderGuard) -> FolderInfo {
     let has_any = entries.next().is_some();
 
     if let Some(toplevel) = git_toplevel(&canon) {
-        let Ok(canon_top) = toplevel.canonicalize() else {
-            return refused(display);
-        };
-        let Ok(top_meta) = fs::metadata(&canon_top) else {
-            return refused(display);
-        };
-        if !owned_by_current_user(&top_meta) || guard.is_forbidden(&canon_top) {
+        if !repository_allowed(&canon, &toplevel, guard) {
             return refused(display);
         }
         let default_branch = git_default_branch(&canon);
@@ -250,6 +293,256 @@ pub fn inspect(raw_path: &str, guard: &FolderGuard) -> FolderInfo {
     }
 }
 
+/// Seed's check, right before it fetches from the folder at `path`, that the folder still passes
+/// what [`inspect`] checked of it as a git repository: the person may have changed it since
+/// Screen 0. `false` when `path` is no longer a directory of this user's outside the orch roots
+/// inside a work tree, or the repository fails [`repository_allowed`].
+pub(super) fn repository_still_allowed(path: &Path, guard: &FolderGuard) -> bool {
+    let Ok(canon) = path.canonicalize() else {
+        return false;
+    };
+    let Ok(meta) = fs::metadata(&canon) else {
+        return false;
+    };
+    if !meta.is_dir() || !owned_by_current_user(&meta) || guard.is_forbidden(&canon) {
+        return false;
+    }
+    git_toplevel(&canon).is_some_and(|top| repository_allowed(&canon, &top, guard))
+}
+
+/// Whether the repository git finds from `dir`, whose work tree is `toplevel`, keeps clear of
+/// the orch roots: the work tree (which must be this user's too), the git directory and common
+/// directory, and all [`reaches_no_orch_root`] walks from them. A `.git` file or a linked
+/// worktree's `commondir` can put the repository anywhere, a symlink inside it can send any of
+/// its files anywhere, and Seed reads the repository and landing writes its refs. git already
+/// refuses a repository owned by another user; the guard is ours to apply.
+fn repository_allowed(dir: &Path, toplevel: &Path, guard: &FolderGuard) -> bool {
+    let Ok(canon_top) = toplevel.canonicalize() else {
+        return false;
+    };
+    let Ok(top_meta) = fs::metadata(&canon_top) else {
+        return false;
+    };
+    if !owned_by_current_user(&top_meta) || guard.is_forbidden(&canon_top) {
+        return false;
+    }
+    let Some([git_dir, common_dir]) = git_dirs(dir) else {
+        return false;
+    };
+    let (Ok(git_dir), Ok(common_dir)) = (git_dir.canonicalize(), common_dir.canonicalize()) else {
+        return false;
+    };
+    let deadline = Instant::now() + git::REF.timeout;
+    !guard.is_forbidden(&git_dir)
+        && !guard.is_forbidden(&common_dir)
+        && reaches_no_orch_root(&git_dir, &common_dir, guard, MAX_GIT_DIR_ENTRIES, deadline)
+        && is_partial_clone(dir) == Some(false)
+}
+
+/// Most directory entries [`reaches_no_orch_root`] reads: far more than a git directory holds
+/// (git packs loose objects long before), and a bound on a walk a symlink sends into a large
+/// tree.
+const MAX_GIT_DIR_ENTRIES: usize = 1 << 20;
+/// Most object stores a repository may borrow from through `objects/info/alternates`.
+const MAX_OBJECT_STORES: usize = 64;
+/// Longest `objects/info/alternates` read.
+const MAX_ALTERNATES_BYTES: u64 = 64 * 1024;
+
+/// The git-annex and git-lfs stores, right under a git or common directory. Core git never
+/// reads them, and with every filter off nothing run here does either, but the user's git-lfs
+/// and git-annex, run on the folder elsewhere, write through a symlink there. So the walk
+/// guards them like the rest, last, but leaves their entries out of its cap, which heavy LFS
+/// and annex repositories would pass, unless a path git reads leads into them: a symlink that
+/// names a path inside them is walked and counted as it is found, and one that names a git or
+/// common directory, or a directory around one, makes them count too.
+const UNCOUNTED_STORES: [&str; 2] = ["annex", "lfs"];
+
+/// The socket git's own fsmonitor daemon keeps in the git directory. Screen 0 never talks to
+/// it (the safety options turn the fsmonitor off), and git reads it as no file.
+const FSMONITOR_SOCKET: &str = "fsmonitor--daemon.ipc";
+
+/// Whether nothing git reaches from the canonical `git_dir` and `common_dir`, both already
+/// guarded, lies in an orch root or is a file git cannot read safely.
+///
+/// git follows a symlink anywhere under them, to read and to write: landing's `update-ref`
+/// locks a branch inside a symlinked `refs/heads`, `packed-refs` is rewritten where its symlink
+/// points even when nothing is there yet, a fetch writes loose objects into a symlinked
+/// `objects/ab`. So every symlink is resolved, a dangling one too, and guarded, and a
+/// directory it names is walked in turn. The object store also reads the stores
+/// [`object_stores`] lists, which are guarded and walked alike. A device, FIFO or socket, or a
+/// symlink to one, is refused: git reading one as a ref waits forever or, for `/dev/zero`,
+/// takes bytes until memory runs out. `false` too when a directory cannot be read, or the walk
+/// reads more than `max_entries` entries or runs past `deadline` (a slow or huge tree a symlink
+/// leads into). [`UNCOUNTED_STORES`] count only when a path git reads leads into them.
+fn reaches_no_orch_root(
+    git_dir: &Path,
+    common_dir: &Path,
+    guard: &FolderGuard,
+    max_entries: usize,
+    deadline: Instant,
+) -> bool {
+    let Ok(objects) = common_dir.join("objects").canonicalize() else {
+        return false;
+    };
+    let Some(stores) = object_stores(objects, guard) else {
+        return false;
+    };
+    let roots = [git_dir.to_owned(), common_dir.to_owned()];
+    let mut pending = roots.to_vec();
+    pending.extend(stores);
+    let mut walked = BTreeSet::new();
+    let (mut uncounted, mut in_stores, mut reentered) = (Vec::new(), false, false);
+    let mut entries = 0usize;
+    loop {
+        let Some(dir) = pending.pop() else {
+            if uncounted.is_empty() {
+                break;
+            }
+            // Last, so that `reentered` already tells whether git reaches them.
+            in_stores = true;
+            pending.append(&mut uncounted);
+            continue;
+        };
+        if !walked.insert(dir.clone()) {
+            continue;
+        }
+        let Ok(list) = fs::read_dir(&dir) else {
+            return false;
+        };
+        let at_root = roots.contains(&dir);
+        let counted = !in_stores || reentered;
+        for entry in list {
+            if counted {
+                entries += 1;
+            }
+            if entries > max_entries || Instant::now() >= deadline {
+                return false;
+            }
+            let Ok(entry) = entry else {
+                return false;
+            };
+            let Ok(kind) = entry.file_type() else {
+                return false;
+            };
+            let name = entry.file_name();
+            if kind.is_dir() {
+                if at_root && UNCOUNTED_STORES.iter().any(|n| name == *n) {
+                    uncounted.push(entry.path());
+                } else {
+                    pending.push(entry.path());
+                }
+            } else if kind.is_symlink() {
+                let Ok(real) = resolve_following_symlinks(&entry.path()) else {
+                    return false;
+                };
+                if guard.is_forbidden(&real) {
+                    return false;
+                }
+                match fs::metadata(&real) {
+                    Ok(meta) if is_special(meta.file_type()) => return false,
+                    Ok(meta) if meta.is_dir() => {
+                        reentered |= roots.iter().any(|r| r.starts_with(&real));
+                        pending.push(real);
+                    }
+                    _ => {}
+                }
+            } else if is_special(kind) && !(at_root && kind.is_socket() && name == FSMONITOR_SOCKET)
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// A block or character device, a FIFO or a socket.
+fn is_special(kind: fs::FileType) -> bool {
+    kind.is_block_device() || kind.is_char_device() || kind.is_fifo() || kind.is_socket()
+}
+
+/// The canonical object store `objects` and every store its `objects/info/alternates` names,
+/// relative to it or absolute, and theirs in turn, canonical when they exist. Each entry is
+/// guarded where git would open it: at its real path, as git resolves an entry today (a `..`
+/// after a symlink leaves the symlink's target), and with `.` and `..` taken away by name
+/// first, in case a git version does that; an entry that does not exist yet is guarded too, as
+/// git reads it once it does. git's `GIT_ALTERNATE_OBJECT_DIRECTORIES` never reaches a Screen 0
+/// or Seed git, as gitops clears the environment. `None` when an entry lies in an orch root,
+/// an alternates file is not a regular file or is longer than [`MAX_ALTERNATES_BYTES`], an
+/// entry is quoted (git unquotes it; no store of ours needs that) or climbs past `/` by name,
+/// or there are more than [`MAX_OBJECT_STORES`] stores.
+fn object_stores(objects: PathBuf, guard: &FolderGuard) -> Option<Vec<PathBuf>> {
+    use std::io::Read as _;
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let mut stores = vec![objects];
+    let mut next = 0;
+    while let Some(store) = stores.get(next).cloned() {
+        next += 1;
+        // Non-blocking, so a FIFO in its place cannot hold the open.
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(store.join("info/alternates"));
+        let file = match file {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return None,
+        };
+        if !file.metadata().ok()?.is_file() {
+            return None;
+        }
+        let mut list = Vec::new();
+        file.take(MAX_ALTERNATES_BYTES + 1)
+            .read_to_end(&mut list)
+            .ok()?;
+        if list.len() as u64 > MAX_ALTERNATES_BYTES {
+            return None;
+        }
+        for line in list.split(|&b| b == b'\n') {
+            match line.first() {
+                None | Some(b'#') => continue,
+                Some(b'"') => return None,
+                Some(_) => {}
+            }
+            let entry = store.join(std::ffi::OsStr::from_bytes(line));
+            let by_name = lexically_normal(&entry)?;
+            for path in [entry, by_name] {
+                let real = resolve_following_symlinks(&path).ok()?;
+                if guard.is_forbidden(&real) {
+                    return None;
+                }
+                if real.is_dir() && !stores.contains(&real) {
+                    if stores.len() == MAX_OBJECT_STORES {
+                        return None;
+                    }
+                    stores.push(real);
+                }
+            }
+        }
+    }
+    Some(stores)
+}
+
+/// The absolute `path` with `.` and `..` taken away by name; `None` when a `..` climbs past
+/// `/`.
+fn lexically_normal(path: &Path) -> Option<PathBuf> {
+    let mut out = PathBuf::from("/");
+    for comp in path.components() {
+        match comp {
+            Component::RootDir | Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    return None;
+                }
+            }
+            Component::Normal(p) => out.push(p),
+            Component::Prefix(_) => return None,
+        }
+    }
+    Some(out)
+}
+
 fn owned_by_current_user(meta: &fs::Metadata) -> bool {
     // SAFETY: geteuid is always safe and has no preconditions.
     let euid = unsafe { libc::geteuid() };
@@ -260,15 +553,50 @@ fn owned_by_current_user(meta: &fs::Metadata) -> bool {
 /// `git status` from rewriting its index. `None` when git fails, runs past `limits.timeout` or
 /// prints past `limits.max_stdout` (see [`git::run`]).
 fn git_cmd(dir: &Path, args: &[&str], limits: Limits) -> Option<Vec<u8>> {
-    git::run(
+    git::run(dir, args, screen0_opts(limits, &[]))
+}
+
+/// Screen 0 fetches nothing, so its git may use no transport and fetch no missing object. A
+/// partial clone fetches an object it lacks from its promisor remote (a `rev-parse` of a ref, a
+/// `status` of `HEAD`), and that fetch runs a program the folder's config names: the
+/// `remote.<name>.uploadpack` of a local path, the `core.sshCommand` of an ssh url, the command
+/// of an `ext::` url. Config cannot keep it closed, since git takes the folder's own
+/// `protocol.<scheme>.allow` before the `protocol.allow` gitops gives, but the environment can:
+/// an empty `GIT_ALLOW_PROTOCOL` allows no scheme whatever the config says, and
+/// `GIT_NO_LAZY_FETCH` (git 2.44 and later) stops the fetch itself. Both replace any value the
+/// gitops environment gives.
+const SCREEN0_ENV: &[(&str, &str)] = &[("GIT_ALLOW_PROTOCOL", ""), ("GIT_NO_LAZY_FETCH", "1")];
+
+fn screen0_opts<'a>(limits: Limits, config: &'a [&'a str]) -> Opts<'a> {
+    Opts {
+        limits,
+        read_only: true,
+        config,
+        env: SCREEN0_ENV,
+    }
+}
+
+/// The repository's git directory and common directory, absolute; they differ in a linked
+/// worktree. `None` when git fails or a path is not one line of UTF-8.
+fn git_dirs(dir: &Path) -> Option<[PathBuf; 2]> {
+    let out = git_cmd(
         dir,
-        args,
-        Opts {
-            limits,
-            read_only: true,
-            config: &[],
-        },
-    )
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-dir",
+            "--git-common-dir",
+        ],
+        git::REF,
+    )?;
+    let text = String::from_utf8(out).ok()?;
+    let mut lines = text.strip_suffix('\n')?.split('\n');
+    match (lines.next(), lines.next(), lines.next()) {
+        (Some(git_dir), Some(common), None) if !git_dir.is_empty() && !common.is_empty() => {
+            Some([PathBuf::from(git_dir), PathBuf::from(common)])
+        }
+        _ => None,
+    }
 }
 
 fn git_toplevel(dir: &Path) -> Option<PathBuf> {
@@ -292,12 +620,7 @@ fn git_toplevel(dir: &Path) -> Option<PathBuf> {
 /// (no such ref), `None` when git fails in any other way, runs past its deadline or prints past
 /// its cap.
 fn git_lookup(dir: &Path, args: &[&str]) -> Option<Option<String>> {
-    let opts = Opts {
-        limits: git::REF,
-        read_only: true,
-        config: &[],
-    };
-    match git::outcome(dir, args, opts)? {
+    match git::outcome(dir, args, screen0_opts(git::REF, &[]))? {
         Ok(out) => Some(Some(String::from_utf8_lossy(&out).trim().to_owned())),
         Err(1) => Some(None),
         Err(_) => None,
@@ -333,13 +656,67 @@ fn git_default_branch(dir: &Path) -> Option<String> {
     None
 }
 
-/// Changed and untracked paths of the work tree; `None` (unknown) when `git status` fails,
-/// runs past `limits.timeout` or lists more than `limits.max_stdout` bytes.
-fn git_dirty_files(dir: &Path, limits: Limits) -> Option<i64> {
-    let out = git_cmd(
+/// `git config -z --includes <args>` in `dir` under [`git::REF`], for a `--get-regexp`: its
+/// stdout, empty when it exits 1 (no key matches), `None` when git fails in any other way, runs
+/// past its deadline or prints past its cap. Reading config runs nothing.
+fn config_listing(dir: &Path, args: &[&str]) -> Option<Vec<u8>> {
+    let mut argv = vec!["config", "-z", "--includes"];
+    argv.extend_from_slice(args);
+    match git::outcome(dir, &argv, screen0_opts(git::REF, &[]))? {
+        Ok(out) => Some(out),
+        Err(1) => Some(Vec::new()),
+        Err(_) => None,
+    }
+}
+
+/// Whether git takes the repository at `dir` for a partial clone, includes followed:
+/// `extensions.partialClone` is set, or some `remote.<name>.promisor` is true. A partial clone
+/// fetches each object it lacks from such a remote, through a program its config may name.
+/// The Screen 0 environment stops that, but `GIT_NO_LAZY_FETCH` needs git 2.44, and the
+/// upload-pack of git 2.38 to 2.45.0 fetches lazily within Seed's fetch from the folder, so
+/// such a folder is refused. git looks at nothing else: a `pack-*.promisor` file without that
+/// config fetches nothing. `None` when a listing fails.
+fn is_partial_clone(dir: &Path) -> Option<bool> {
+    let extension = config_listing(dir, &["--get-regexp", r"^extensions\.partialclone$"])?;
+    if !extension.is_empty() {
+        return Some(true);
+    }
+    // `--type=bool` gives each value as `true` or `false`, after `<key>\n`.
+    let promisors = config_listing(
         dir,
-        &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
-        limits,
+        &["--type=bool", "--get-regexp", r"^remote\..*\.promisor$"],
+    )?;
+    Some(
+        promisors
+            .split(|&b| b == 0)
+            .any(|entry| entry.ends_with(b"\ntrue")),
+    )
+}
+
+/// Changed and untracked paths of the work tree; `None` (unknown) when `git status` fails,
+/// runs past `limits.timeout` or lists more than `limits.max_stdout` bytes, or when the filter
+/// drivers cannot be listed or turned off (see [`filter_overrides`]).
+///
+/// `git status` re-reads a tracked file whose stat data changed, and reads it through the
+/// clean or process filter its attributes name. With every driver the folder's config defines
+/// turned off, git fails instead of reading such a file, so the count is either the one a
+/// status running those filters would give, or unknown. `--ignore-submodules=dirty`, which
+/// the repository's `submodule.<name>.ignore` cannot override, keeps git from running a status
+/// inside each populated submodule, with that submodule's own filters: a submodule checked out
+/// at another commit still counts, changes inside one do not.
+fn git_dirty_files(dir: &Path, limits: Limits) -> Option<i64> {
+    let overrides = filter_overrides(dir)?;
+    let config: Vec<&str> = overrides.iter().map(String::as_str).collect();
+    let out = git::run(
+        dir,
+        &[
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--ignore-submodules=dirty",
+        ],
+        screen0_opts(limits, &config),
     )?;
     let mut count: i64 = 0;
     let mut iter = out.split(|&b| b == 0);
@@ -356,6 +733,40 @@ fn git_dirty_files(dir: &Path, limits: Limits) -> Option<i64> {
         }
     }
     Some(count)
+}
+
+/// `-c` options that turn off every filter driver the folder's config defines, includes
+/// followed as `git status` follows them: for each driver `<d>`, `filter.<d>.process=` leaves
+/// it no program (git takes `clean` only while `process` is unset, and an empty one is set),
+/// `filter.<d>.clean=` would too if that changed, and `filter.<d>.required=true` makes git fail
+/// rather than take a file's bytes unfiltered. Reading config runs nothing.
+///
+/// `None` when the listing fails, runs past [`git::REF`], or names a driver that `-c` cannot
+/// carry: one with `=` (git splits `-c` at the first one) or not UTF-8. The driver keeps its
+/// case; only the section and variable names of a key are case-insensitive.
+fn filter_overrides(dir: &Path) -> Option<Vec<String>> {
+    let out = config_listing(dir, &["--name-only", "--get-regexp", r"^filter\."])?;
+    let mut drivers = BTreeSet::new();
+    for key in out.split(|&b| b == 0).filter(|k| !k.is_empty()) {
+        // `filter.<driver>.<variable>`, the driver being everything between the first and the
+        // last dot; `filter.<variable>` names no driver.
+        let rest = std::str::from_utf8(key).ok()?.strip_prefix("filter.")?;
+        let Some((driver, _)) = rest.rsplit_once('.') else {
+            continue;
+        };
+        if driver.contains('=') {
+            return None;
+        }
+        drivers.insert(driver);
+    }
+    Some(
+        drivers
+            .into_iter()
+            .flat_map(|d| {
+                ["clean=", "process=", "required=true"].map(|v| format!("filter.{d}.{v}"))
+            })
+            .collect(),
+    )
 }
 
 fn scan_project(dir: &Path) -> (Vec<String>, Vec<String>) {
@@ -500,6 +911,7 @@ mod tests {
                 limits: git::WHOLE_REPO,
                 read_only: true,
                 config: &["user.name=test", "user.email=test@example.com"],
+                env: &[],
             },
         );
         assert!(out.is_some(), "git {args:?} failed");
@@ -1007,5 +1419,867 @@ mod tests {
             "folder config ran: {:?}",
             fs::read_to_string(&marker)
         );
+    }
+
+    /// A program that appends its arguments to `marker`, then runs `then` (`exec cat` passes a
+    /// filter's input through unchanged, so a git that runs it still answers).
+    fn marker_program(dir: &Path, marker: &Path, then: &str) -> String {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = dir.join("program.sh");
+        fs::write(
+            &path,
+            format!("#!/bin/sh\necho \"$*\" >> '{}'\n{then}\n", marker.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        path.to_str().unwrap().to_owned()
+    }
+
+    /// Moves the mtime of `path` back by `secs`, so its stat data no longer matches the index.
+    fn age(path: &Path, secs: u64) {
+        let file = fs::OpenOptions::new().write(true).open(path).unwrap();
+        file.set_modified(std::time::SystemTime::now() - Duration::from_secs(secs))
+            .unwrap();
+    }
+
+    /// `repo` on `main` with `files` committed and their stat data recorded an hour back, so no
+    /// index entry is racy and `git status` reads no file's content until one changes.
+    fn committed_repo(repo: &Path, files: &[(&str, &str)]) {
+        fs::create_dir_all(repo).unwrap();
+        run_git(repo, &["init", "-q", "-b", "main"]);
+        for (name, body) in files {
+            fs::write(repo.join(name), body).unwrap();
+        }
+        run_git(repo, &["add", "-A"]);
+        run_git(repo, &["commit", "-q", "-m", "init"]);
+        for (name, _) in files {
+            age(&repo.join(name), 3600);
+        }
+        run_git(repo, &["update-index", "-q", "--refresh"]);
+    }
+
+    fn append(path: &Path, text: &[u8]) {
+        use std::io::Write as _;
+
+        let mut file = fs::OpenOptions::new().append(true).open(path).unwrap();
+        file.write_all(text).unwrap();
+    }
+
+    /// The dirty count `inspect` gives for the git repository `repo`, which must not run the
+    /// program that writes `marker`.
+    fn dirty_without_running(repo: &Path, guard: &FolderGuard, marker: &Path) -> Option<i64> {
+        let info = inspect(repo.to_str().unwrap(), guard);
+        assert_eq!(info.kind, FolderKind::Git, "{info:?}");
+        assert!(
+            !marker.exists(),
+            "a program the folder names ran: {:?}",
+            fs::read_to_string(marker)
+        );
+        info.dirty_files
+    }
+
+    /// A repository whose config defines a filter driver and whose attributes give it `a.txt`.
+    struct FilterCase {
+        name: &'static str,
+        /// `.gitattributes` (committed) or `.git/info/attributes`, and its line for `a.txt`.
+        attributes: (&'static str, &'static str),
+        /// Appended to `.git/config`; `{p}` is the program that leaves a marker.
+        config: &'static str,
+        /// `.git/filters.inc`, for config that includes it.
+        include: Option<&'static str>,
+    }
+
+    #[test]
+    fn inspect_never_runs_a_filter_the_folder_config_defines() {
+        const EVIL: &str = "[filter \"evil\"]\n\tclean = {p}\n";
+        let committed = |rule| (".gitattributes", rule);
+        let cases = [
+            FilterCase {
+                name: "clean",
+                attributes: committed("*.txt filter=evil\n"),
+                config: "[filter \"evil\"]\n\tclean = {p} %f\n",
+                include: None,
+            },
+            FilterCase {
+                name: "process",
+                attributes: committed("*.txt filter=evil\n"),
+                config: "[filter \"evil\"]\n\tprocess = {p}\n\trequired = true\n",
+                include: None,
+            },
+            FilterCase {
+                name: "include",
+                attributes: committed("*.txt filter=evil\n"),
+                config: "[include]\n\tpath = filters.inc\n",
+                include: Some(EVIL),
+            },
+            FilterCase {
+                name: "include-if",
+                attributes: committed("*.txt filter=evil\n"),
+                config: "[includeIf \"onbranch:main\"]\n\tpath = filters.inc\n",
+                include: Some(EVIL),
+            },
+            FilterCase {
+                name: "info-attributes",
+                attributes: (".git/info/attributes", "a.txt filter=hidden\n"),
+                config: "[filter \"hidden\"]\n\tclean = {p}\n",
+                include: None,
+            },
+            // Section and variable names are case-insensitive, the driver name is not: `EviL`
+            // and `evil` are two drivers, and the attribute names the first.
+            FilterCase {
+                name: "case",
+                attributes: committed("*.txt filter=EviL\n"),
+                config: "[FILTER \"EviL\"]\n\tCLEAN = {p}\n[filter \"evil\"]\n\tclean = {p}\n",
+                include: None,
+            },
+            FilterCase {
+                name: "dots",
+                attributes: committed("*.txt filter=a.b\n"),
+                config: "[filter \"a.b\"]\n\tclean = {p}\n",
+                include: None,
+            },
+        ];
+        for case in cases {
+            let name = case.name;
+            let tmp = tempfile::tempdir().unwrap();
+            let guard = guard_in(tmp.path());
+            let repo = tmp.path().join("repo");
+            let marker = tmp.path().join("ran.log");
+            let program = marker_program(tmp.path(), &marker, "exec cat");
+            let mut files = vec![("a.txt", "a\n"), ("README.md", "r\n")];
+            let (attributes, rule) = case.attributes;
+            if attributes == ".gitattributes" {
+                files.push(case.attributes);
+            }
+            committed_repo(&repo, &files);
+            if attributes != ".gitattributes" {
+                fs::write(repo.join(attributes), rule).unwrap();
+            }
+            let config = case.config.replace("{p}", &program);
+            append(&repo.join(".git/config"), config.as_bytes());
+            if let Some(include) = case.include {
+                let include = include.replace("{p}", &program);
+                fs::write(repo.join(".git/filters.inc"), include).unwrap();
+            }
+
+            // Nothing to read again: the count of any status.
+            let dirty = dirty_without_running(&repo, &guard, &marker);
+            assert_eq!(dirty, Some(0), "{name}");
+            // A changed file the filter does not cover and a new one it does: git reads
+            // neither through it.
+            fs::write(repo.join("README.md"), "changed\n").unwrap();
+            fs::write(repo.join("new.txt"), "new\n").unwrap();
+            let dirty = dirty_without_running(&repo, &guard, &marker);
+            assert_eq!(dirty, Some(2), "{name}");
+            // A covered file whose stat data changed: only its filter could tell whether its
+            // content did, so the count is unknown.
+            age(&repo.join("a.txt"), 7200);
+            let dirty = dirty_without_running(&repo, &guard, &marker);
+            assert_eq!(dirty, None, "{name}");
+        }
+    }
+
+    #[test]
+    fn inspect_runs_no_status_inside_a_populated_submodule() {
+        let tmp = tempfile::tempdir().unwrap();
+        let guard = guard_in(tmp.path());
+        let marker = tmp.path().join("ran.log");
+        let program = marker_program(tmp.path(), &marker, "exec cat");
+        let source = tmp.path().join("sub-source");
+        committed_repo(
+            &source,
+            &[(".gitattributes", "*.txt filter=evil\n"), ("s.txt", "s\n")],
+        );
+        let repo = tmp.path().join("repo");
+        committed_repo(&repo, &[("top.md", "t\n")]);
+        run_git(
+            &repo,
+            &["submodule", "add", "-q", source.to_str().unwrap(), "sub"],
+        );
+        run_git(&repo, &["commit", "-q", "-m", "add sub"]);
+        let sub = repo.join("sub");
+        // The submodule moves to a commit the superproject does not record.
+        fs::write(sub.join("s.txt"), "s2\n").unwrap();
+        run_git(&sub, &["commit", "-q", "-a", "-m", "s2"]);
+        // Then its own config names a filter for a file whose stat data changed, and the
+        // superproject asks for a full status of it, which `-c diff.ignoreSubmodules` could not
+        // stop.
+        run_git(&sub, &["config", "filter.evil.clean", &program]);
+        run_git(&repo, &["config", "submodule.sub.ignore", "none"]);
+        age(&sub.join("s.txt"), 7200);
+
+        assert_eq!(dirty_without_running(&repo, &guard, &marker), Some(1));
+    }
+
+    #[test]
+    fn dirty_count_is_unknown_when_a_driver_cannot_be_turned_off_or_listed() {
+        let mut padding = Vec::new();
+        // Far more filter keys than the listing may print.
+        for i in 0..3000 {
+            padding.extend(format!("[filter \"pad-{i:04}-xxxxxxxxxxxx\"]\n\tclean = x\n").bytes());
+        }
+        let cases: [(&str, &[u8], &[u8]); 3] = [
+            // `-c filter.x=y.clean=` would set `filter.x`.
+            ("equals", b"x=y", b""),
+            ("not-utf8", b"\xff", b""),
+            ("listing-cap", b"evil", &padding),
+        ];
+        for (case, driver, padding) in cases {
+            let tmp = tempfile::tempdir().unwrap();
+            let guard = guard_in(tmp.path());
+            let repo = tmp.path().join("repo");
+            let marker = tmp.path().join("ran.log");
+            let program = marker_program(tmp.path(), &marker, "exec cat");
+            committed_repo(&repo, &[("a.txt", "a\n")]);
+            fs::write(
+                repo.join(".git/info/attributes"),
+                [b"a.txt filter=", driver, b"\n"].concat(),
+            )
+            .unwrap();
+            let config = [
+                padding,
+                b"[filter \"",
+                driver,
+                b"\"]\n\tclean = ",
+                program.as_bytes(),
+                b"\n",
+            ];
+            append(&repo.join(".git/config"), &config.concat());
+            age(&repo.join("a.txt"), 7200);
+            assert_eq!(
+                dirty_without_running(&repo, &guard, &marker),
+                None,
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
+    fn inspect_never_fetches_a_missing_object_from_the_folder_promisor_remote() {
+        let tmp = tempfile::tempdir().unwrap();
+        let guard = guard_in(tmp.path());
+        let remote = tmp.path().join("promisor.git");
+        run_git(
+            tmp.path(),
+            &["init", "-q", "--bare", remote.to_str().unwrap()],
+        );
+        let remote = remote.to_str().unwrap();
+        let mut ran = Vec::new();
+        // Each transport a fetch from the promisor remote can take runs a program the folder's
+        // config names, the folder's config allowing that transport where gitops does not.
+        for name in ["file", "ext", "ssh"] {
+            let marker = tmp.path().join(format!("{name}.log"));
+            let bin = tmp.path().join(format!("{name}-bin"));
+            fs::create_dir_all(&bin).unwrap();
+            let program = marker_program(&bin, &marker, "exit 1");
+            let ext = format!("ext::{program} %S");
+            let transport: &[(&str, &str)] = match name {
+                "file" => &[
+                    ("remote.evil.url", remote),
+                    ("remote.evil.uploadpack", &program),
+                ],
+                "ext" => &[("protocol.ext.allow", "always"), ("remote.evil.url", &ext)],
+                _ => &[
+                    ("protocol.ssh.allow", "always"),
+                    ("core.sshCommand", &program),
+                    ("remote.evil.url", "ssh://example.invalid/r.git"),
+                ],
+            };
+            let repo = tmp.path().join(name);
+            committed_repo(&repo, &[("a.txt", "a\n")]);
+            let promisor = [
+                ("core.repositoryformatversion", "1"),
+                ("extensions.partialClone", "evil"),
+                ("remote.evil.promisor", "true"),
+            ];
+            for (key, value) in promisor.iter().chain(transport) {
+                run_git(&repo, &["config", key, value]);
+            }
+            // `origin/HEAD` names a commit the repository lacks, so resolving it would fetch it.
+            let remotes = repo.join(".git/refs/remotes/origin");
+            fs::create_dir_all(&remotes).unwrap();
+            fs::write(remotes.join("main"), format!("{}\n", "1".repeat(40))).unwrap();
+            let origin_head = ["refs/remotes/origin/HEAD", "refs/remotes/origin/main"];
+            run_git(&repo, &["symbolic-ref", origin_head[0], origin_head[1]]);
+            // And `HEAD` lost its tree, which `git status` must read.
+            let tree = git::run(
+                &repo,
+                &["rev-parse", "HEAD^{tree}"],
+                screen0_opts(git::REF, &[]),
+            );
+            let tree = String::from_utf8(tree.unwrap()).unwrap();
+            let (dir, file) = tree.trim().split_at(2);
+            fs::remove_file(repo.join(".git/objects").join(dir).join(file)).unwrap();
+
+            // `inspect` refuses a partial clone before any git that could fetch; the lookups
+            // and the status it would run must not fetch either.
+            let info = inspect(repo.to_str().unwrap(), &guard);
+            assert_eq!(info.kind, FolderKind::Refused, "{name}: {info:?}");
+            assert_eq!(git_default_branch(&repo).as_deref(), Some("main"), "{name}");
+            assert_eq!(git_dirty_files(&repo, git::STATUS), None, "{name}");
+            if marker.exists() {
+                ran.push(name);
+            }
+        }
+        assert_eq!(ran, Vec::<&str>::new(), "the promisor program ran");
+    }
+
+    /// `worktree` as a linked worktree of the repository whose git directory is `common`, with
+    /// its own git directory at `own`.
+    fn linked_worktree(worktree: &Path, own: &Path, common: &Path) {
+        fs::create_dir_all(own).unwrap();
+        fs::create_dir_all(worktree).unwrap();
+        fs::write(own.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(own.join("commondir"), format!("{}\n", common.display())).unwrap();
+        let dot_git = worktree.join(".git");
+        fs::write(own.join("gitdir"), format!("{}\n", dot_git.display())).unwrap();
+        fs::write(dot_git, format!("gitdir: {}\n", own.display())).unwrap();
+    }
+
+    #[test]
+    fn refuses_a_folder_whose_git_directory_lies_in_an_orch_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let guard = guard_in(tmp.path());
+        let state = &guard.forbidden_roots[0];
+        // A repository of the manager's own, inside its state root, and one elsewhere.
+        let inner = state.join("repos/inner");
+        let outer = tmp.path().join("outer");
+        committed_repo(&inner, &[("a.txt", "a\n")]);
+        committed_repo(&outer, &[("a.txt", "a\n")]);
+        let (inner_git, outer_git) = (inner.join(".git"), outer.join(".git"));
+
+        // A `.git` file makes a repository the folder's own.
+        let gitfile = |name: &str, target: &Path| {
+            let folder = tmp.path().join(name);
+            fs::create_dir_all(&folder).unwrap();
+            fs::write(
+                folder.join(".git"),
+                format!("gitdir: {}\n", target.display()),
+            )
+            .unwrap();
+            folder
+        };
+        let linked = |name: &str, own: &Path, common: &Path| {
+            let folder = tmp.path().join(name);
+            linked_worktree(&folder, own, common);
+            folder
+        };
+        for (folder, expected) in [
+            (gitfile("file-in", &inner_git), FolderKind::Refused),
+            (gitfile("file-out", &outer_git), FolderKind::Git),
+            // A linked worktree's own git directory and its common one each count.
+            (
+                linked("wt-common-in", &tmp.path().join("own-1"), &inner_git),
+                FolderKind::Refused,
+            ),
+            (
+                linked("wt-own-in", &state.join("own-2"), &outer_git),
+                FolderKind::Refused,
+            ),
+            (
+                linked("wt-out", &tmp.path().join("own-3"), &outer_git),
+                FolderKind::Git,
+            ),
+        ] {
+            let info = inspect(folder.to_str().unwrap(), &guard);
+            assert_eq!(info.kind, expected, "{folder:?}: {info:?}");
+        }
+    }
+
+    #[test]
+    fn refuses_a_folder_whose_git_directory_reaches_an_orch_root_by_a_symlink_or_an_alternate() {
+        let tmp = tempfile::tempdir().unwrap();
+        let guard = guard_in(tmp.path());
+        let state = guard.forbidden_roots[0].clone();
+        let inner = state.join("repos/inner");
+        committed_repo(&inner, &[("i.txt", "i\n")]);
+        let inner_objects = inner.join(".git/objects");
+        // Object stores outside the roots: one plain, one that borrows from the state root.
+        let outside = tmp.path().join("outside");
+        committed_repo(&outside, &[("o.txt", "o\n")]);
+        let outside_objects = outside.join(".git/objects");
+        let chain = tmp.path().join("chain");
+        committed_repo(&chain, &[("c.txt", "c\n")]);
+        let chain_objects = chain.join(".git/objects");
+        fs::write(
+            chain_objects.join("info/alternates"),
+            format!("{}\n", inner_objects.display()),
+        )
+        .unwrap();
+
+        // Moves `<git_dir>/<from>` to `to`, leaving a symlink to it in its place.
+        let relink = |git_dir: &Path, from: &str, to: &Path| {
+            let link = git_dir.join(from);
+            fs::create_dir_all(to.parent().unwrap()).unwrap();
+            fs::rename(&link, to).unwrap();
+            symlink(to, &link).unwrap();
+        };
+        let borrow = |git_dir: &Path, text: &str| {
+            fs::write(git_dir.join("objects/info/alternates"), text).unwrap();
+        };
+        let up_to_tmp = Path::new("../../..").join(inner_objects.strip_prefix(tmp.path()).unwrap());
+        for (name, expected) in [
+            ("refs", FolderKind::Refused),
+            ("refs-heads", FolderKind::Refused),
+            ("packed-refs-dangling", FolderKind::Refused),
+            ("reflog", FolderKind::Refused),
+            ("objects-fanout", FolderKind::Refused),
+            ("index", FolderKind::Refused),
+            ("via-outside-dir", FolderKind::Refused),
+            ("symlink-loop", FolderKind::Refused),
+            ("unreadable-dir", FolderKind::Refused),
+            ("alternate", FolderKind::Refused),
+            ("alternate-relative", FolderKind::Refused),
+            ("alternate-chained", FolderKind::Refused),
+            ("alternate-store-links-on", FolderKind::Refused),
+            ("alternate-real-path", FolderKind::Refused),
+            ("alternate-by-name", FolderKind::Refused),
+            ("alternate-too-many", FolderKind::Refused),
+            ("alternate-missing", FolderKind::Refused),
+            ("alternate-quoted", FolderKind::Refused),
+            ("alternate-above-root", FolderKind::Refused),
+            ("alternate-too-long", FolderKind::Refused),
+            ("dev-zero-ref", FolderKind::Refused),
+            ("fifo-ref", FolderKind::Refused),
+            ("link-to-fifo", FolderKind::Refused),
+            ("socket-ref", FolderKind::Refused),
+            ("lfs-link", FolderKind::Refused),
+            ("annex-link", FolderKind::Refused),
+            ("lfs-fifo", FolderKind::Refused),
+            ("annex-dev-zero", FolderKind::Refused),
+            ("symlink-outside", FolderKind::Git),
+            ("alternate-outside", FolderKind::Git),
+            ("fsmonitor-socket", FolderKind::Git),
+            ("lfs-outside", FolderKind::Git),
+            ("lfs-plain", FolderKind::Git),
+        ] {
+            let repo = tmp.path().join(name);
+            committed_repo(&repo, &[("a.txt", "a\n")]);
+            let git_dir = repo.join(".git");
+            // Where a case parks what it moves: in the state root, or for a control outside.
+            let parked = state.join("parked").join(name);
+            let elsewhere = tmp.path().join("elsewhere").join(name);
+            match name {
+                "refs" => relink(&git_dir, "refs", &parked),
+                "refs-heads" => relink(&git_dir, "refs/heads", &parked),
+                // git writes `packed-refs` where the link points, there or not.
+                "packed-refs-dangling" => symlink(&parked, git_dir.join("packed-refs")).unwrap(),
+                "reflog" => relink(&git_dir, "logs/refs/heads/main", &parked),
+                "objects-fanout" => {
+                    let fanout = fs::read_dir(git_dir.join("objects"))
+                        .unwrap()
+                        .map(|e| e.unwrap().file_name().into_string().unwrap())
+                        .find(|n| n.len() == 2)
+                        .unwrap();
+                    relink(&git_dir, &format!("objects/{fanout}"), &parked);
+                }
+                "index" => relink(&git_dir, "index", &parked),
+                // A link to a directory outside, which links on into the state root.
+                "via-outside-dir" => {
+                    relink(&git_dir, "objects/pack", &elsewhere);
+                    fs::create_dir_all(&parked).unwrap();
+                    symlink(&parked, elsewhere.join("more")).unwrap();
+                }
+                "symlink-loop" => symlink(git_dir.join("loop"), git_dir.join("loop")).unwrap(),
+                "unreadable-dir" => {
+                    use std::os::unix::fs::PermissionsExt;
+                    let tags = git_dir.join("refs/tags");
+                    fs::set_permissions(&tags, fs::Permissions::from_mode(0o000)).unwrap();
+                }
+                "alternate" => borrow(&git_dir, &format!("{}\n", inner_objects.display())),
+                "alternate-relative" => borrow(&git_dir, &format!("{}\n", up_to_tmp.display())),
+                "alternate-chained" => borrow(&git_dir, &format!("{}\n", chain_objects.display())),
+                // A store outside, with a symlink inside it into the state root.
+                "alternate-store-links-on" => {
+                    let store = elsewhere.join("objects");
+                    fs::create_dir_all(&store).unwrap();
+                    fs::create_dir_all(&parked).unwrap();
+                    symlink(&parked, store.join("ab")).unwrap();
+                    borrow(&git_dir, &format!("{}\n", store.display()));
+                }
+                // Through the symlink `hop/../..` is the state root, so the entry names its
+                // repository; by name it names a path outside.
+                "alternate-real-path" => {
+                    fs::create_dir_all(state.join("hop/in")).unwrap();
+                    fs::create_dir_all(&elsewhere).unwrap();
+                    symlink(state.join("hop/in"), elsewhere.join("hop")).unwrap();
+                    let via = elsewhere.join("hop/../../repos/inner/.git/objects");
+                    borrow(&git_dir, &format!("{}\n", via.display()));
+                }
+                // By name `hop/../..` is the temporary root, so the entry names the state
+                // root's repository; through the symlink it names a path outside.
+                "alternate-by-name" => {
+                    let deep = tmp.path().join("deep/er/est");
+                    fs::create_dir_all(&deep).unwrap();
+                    fs::create_dir_all(tmp.path().join("by-name")).unwrap();
+                    symlink(&deep, tmp.path().join("by-name/hop")).unwrap();
+                    let rest = inner_objects.strip_prefix(tmp.path()).unwrap();
+                    let via = tmp.path().join("by-name/hop/../..").join(rest);
+                    borrow(&git_dir, &format!("{}\n", via.display()));
+                }
+                "alternate-too-many" => {
+                    let stores: String = (0..=MAX_OBJECT_STORES)
+                        .map(|i| {
+                            let store = elsewhere.join(i.to_string());
+                            fs::create_dir_all(&store).unwrap();
+                            format!("{}\n", store.display())
+                        })
+                        .collect();
+                    borrow(&git_dir, &stores);
+                }
+                // Not there yet, and git would read it once it is.
+                "alternate-missing" => borrow(&git_dir, &format!("{}\n", parked.display())),
+                "alternate-quoted" => {
+                    borrow(&git_dir, &format!("\"{}\"\n", outside_objects.display()));
+                }
+                // Above `/` names `/` itself to the kernel, so only a climb that git reads
+                // another way tells this from the harmless store it leads to.
+                "alternate-above-root" => {
+                    borrow(&git_dir, &format!("/..{}\n", outside_objects.display()));
+                }
+                "alternate-too-long" => {
+                    let line = format!("{}\n", outside_objects.display());
+                    borrow(&git_dir, &line.repeat(70 * 1024 / line.len()));
+                }
+                // A branch nothing here reads, so a guard that let it through would not stall
+                // the test.
+                "dev-zero-ref" => symlink("/dev/zero", git_dir.join("refs/heads/zero")).unwrap(),
+                "fifo-ref" => git::testing::mkfifo(&git_dir.join("refs/heads/fifo")),
+                "link-to-fifo" => {
+                    fs::create_dir_all(&elsewhere).unwrap();
+                    git::testing::mkfifo(&elsewhere.join("fifo"));
+                    symlink(elsewhere.join("fifo"), git_dir.join("refs/heads/fifo")).unwrap();
+                }
+                "socket-ref" => socket_at(tmp.path(), &git_dir.join("refs/heads/socket")),
+                "fsmonitor-socket" => socket_at(tmp.path(), &git_dir.join(FSMONITOR_SOCKET)),
+                // git never reads the LFS or annex store, but git-lfs and git-annex write
+                // through it.
+                "lfs-link" => {
+                    fs::create_dir_all(git_dir.join("lfs")).unwrap();
+                    fs::create_dir_all(&parked).unwrap();
+                    symlink(&parked, git_dir.join("lfs/objects")).unwrap();
+                }
+                "annex-link" => {
+                    fs::create_dir_all(git_dir.join("annex/objects")).unwrap();
+                    fs::create_dir_all(&parked).unwrap();
+                    symlink(&parked, git_dir.join("annex/objects/ab")).unwrap();
+                }
+                "lfs-fifo" => {
+                    fs::create_dir_all(git_dir.join("lfs/objects/aa")).unwrap();
+                    git::testing::mkfifo(&git_dir.join("lfs/objects/aa/fifo"));
+                }
+                "annex-dev-zero" => {
+                    fs::create_dir_all(git_dir.join("annex/objects")).unwrap();
+                    symlink("/dev/zero", git_dir.join("annex/objects/zero")).unwrap();
+                }
+                "lfs-outside" => {
+                    fs::create_dir_all(git_dir.join("lfs")).unwrap();
+                    fs::create_dir_all(&elsewhere).unwrap();
+                    fs::write(elsewhere.join("object"), "x").unwrap();
+                    symlink(&elsewhere, git_dir.join("lfs/objects")).unwrap();
+                }
+                "lfs-plain" => {
+                    for i in 0..1000 {
+                        let dir = git_dir.join(format!("lfs/objects/{:02x}", i % 256));
+                        fs::create_dir_all(&dir).unwrap();
+                        fs::write(dir.join(i.to_string()), "x").unwrap();
+                    }
+                }
+                "symlink-outside" => relink(&git_dir, "refs/heads", &elsewhere),
+                "alternate-outside" => {
+                    borrow(
+                        &git_dir,
+                        &format!("# borrowed\n\n{}\n", outside_objects.display()),
+                    );
+                }
+                other => panic!("unknown case {other}"),
+            }
+            let info = inspect(repo.to_str().unwrap(), &guard);
+            if name == "unreadable-dir" {
+                use std::os::unix::fs::PermissionsExt;
+                let tags = git_dir.join("refs/tags");
+                fs::set_permissions(&tags, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            assert_eq!(info.kind, expected, "{name}: {info:?}");
+            if expected == FolderKind::Git {
+                assert_eq!(info.default_branch.as_deref(), Some("main"), "{name}");
+                assert_eq!(info.dirty_files, Some(0), "{name}");
+            }
+        }
+    }
+
+    /// A Unix socket at `path`, bound in `short_dir` first, as a socket path has a short limit.
+    fn socket_at(short_dir: &Path, path: &Path) {
+        let bound = short_dir.join("s");
+        drop(std::os::unix::net::UnixListener::bind(&bound).unwrap());
+        fs::rename(&bound, path).unwrap();
+    }
+
+    /// Entries under `dir`, at every depth.
+    fn entries_under(dir: &Path) -> usize {
+        fs::read_dir(dir)
+            .unwrap()
+            .map(|e| {
+                let e = e.unwrap();
+                1 + if e.file_type().unwrap().is_dir() {
+                    entries_under(&e.path())
+                } else {
+                    0
+                }
+            })
+            .sum()
+    }
+
+    #[test]
+    fn the_git_directory_walk_reads_each_entry_once_and_stops_past_its_cap_or_deadline() {
+        let tmp = tempfile::tempdir().unwrap();
+        let guard = guard_in(tmp.path());
+        let repo = tmp.path().join("repo");
+        committed_repo(&repo, &[("a.txt", "a\n")]);
+        let git_dir = repo.join(".git").canonicalize().unwrap();
+        // A big LFS store and an annex one right under the git directory are walked but not
+        // counted; a store name further down is an ordinary directory.
+        for (store, files) in [("lfs/objects", 2000), ("annex/objects", 3), ("refs/lfs", 3)] {
+            for i in 0..files {
+                let dir = git_dir.join(store).join(format!("{:02x}", i % 256));
+                fs::create_dir_all(&dir).unwrap();
+                fs::write(dir.join(i.to_string()), "x").unwrap();
+            }
+        }
+        let stores = entries_under(&git_dir.join("lfs")) + entries_under(&git_dir.join("annex"));
+        // The git and common directory are one here, and the object store lies inside it.
+        let all = entries_under(&git_dir) - stores;
+        let later = Instant::now() + Duration::from_secs(600);
+        let walk = |max, deadline| reaches_no_orch_root(&git_dir, &git_dir, &guard, max, deadline);
+        assert!(walk(all, later));
+        assert!(!walk(all - 1, later));
+        assert!(walk(MAX_GIT_DIR_ENTRIES, later));
+        let past = Instant::now().checked_sub(Duration::from_secs(1)).unwrap();
+        assert!(!walk(MAX_GIT_DIR_ENTRIES, past));
+        // Once a path git reads leads around the git directory, the stores count too: here
+        // the work tree, holding `a.txt` and the git directory, is walked as well.
+        symlink("../..", git_dir.join("refs/back")).unwrap();
+        let reached = entries_under(&repo);
+        assert!(walk(reached, later));
+        assert!(!walk(reached - 1, later));
+    }
+
+    /// git itself stalls on a FIFO in place of an alternates file, until its deadline, so
+    /// `inspect` refuses such a folder before the walk; the walk must not stall on one that
+    /// appears after git ran.
+    #[test]
+    fn object_stores_neither_waits_on_nor_reads_a_fifo_alternates_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let guard = guard_in(tmp.path());
+        let store = tmp.path().join("objects");
+        fs::create_dir_all(store.join("info")).unwrap();
+        git::testing::mkfifo(&store.join("info/alternates"));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (canon, g) = (store.canonicalize().unwrap(), guard.clone());
+        std::thread::spawn(move || tx.send(object_stores(canon, &g)).unwrap());
+        let stores = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("open waited");
+        assert_eq!(stores, None);
+    }
+
+    #[test]
+    fn every_screen0_git_gets_no_transport_and_a_failed_filter_listing_gives_no_count() {
+        for case in [
+            "env",
+            "listing-exits-128",
+            "partial-listing-exits-128",
+            "promisor-listing-exits-128",
+        ] {
+            let fake = tempfile::tempdir().unwrap();
+            assert!(
+                git::testing::run_child_test(
+                    "phase0::folder::tests::child_screen0_git_under_a_fake_git",
+                    fake.path(),
+                    case,
+                ),
+                "{case}: the child test failed"
+            );
+        }
+    }
+
+    /// The test above in a child process whose PATH starts with a fake git.
+    #[test]
+    fn child_screen0_git_under_a_fake_git() {
+        let Some((fake, case)) = git::testing::child_case() else {
+            return;
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let guard = guard_in(tmp.path());
+        let repo = tmp.path().join("proj");
+        committed_repo(&repo, &[("a.txt", "a\n")]);
+        let path = repo.to_str().unwrap();
+        let log = fake.join("env.log");
+        match case.as_str() {
+            "env" => {
+                fs::remove_file(&log).unwrap();
+                let info = inspect(path, &guard);
+                assert_eq!(info.dirty_files, Some(0), "{info:?}");
+                let log = fs::read_to_string(&log).unwrap();
+                // gitops asks each git binary its version once, before any repository.
+                let runs: Vec<&str> = log.lines().filter(|l| !l.ends_with(" version")).collect();
+                for words in ["rev-parse", "symbolic-ref", "config -z", "status"] {
+                    assert!(runs.iter().any(|r| r.contains(words)), "no {words}: {log}");
+                }
+                for run in &runs {
+                    assert!(run.starts_with("allow=[] lazy=[1] "), "{run}");
+                }
+            }
+            "listing-exits-128" => {
+                git::testing::fail_git(&fake, "--name-only --get-regexp", false);
+                let failing = inspect(path, &guard);
+                git::testing::heal_git(&fake);
+                assert_eq!(failing.kind, FolderKind::Git, "{failing:?}");
+                assert_eq!(
+                    failing.default_branch.as_deref(),
+                    Some("main"),
+                    "{failing:?}"
+                );
+                assert_eq!(failing.dirty_files, None, "{failing:?}");
+                assert_eq!(inspect(path, &guard).dirty_files, Some(0));
+            }
+            // A partial clone is refused unless both listings say it is not one.
+            "partial-listing-exits-128" | "promisor-listing-exits-128" => {
+                let words = if case.starts_with("partial") {
+                    "--includes --get-regexp"
+                } else {
+                    "--type=bool --get-regexp"
+                };
+                git::testing::fail_git(&fake, words, false);
+                let failing = inspect(path, &guard);
+                git::testing::heal_git(&fake);
+                assert_eq!(failing.kind, FolderKind::Refused, "{failing:?}");
+                assert_eq!(inspect(path, &guard).kind, FolderKind::Git);
+            }
+            other => panic!("unknown case {other}"),
+        }
+    }
+
+    #[test]
+    fn refuses_a_symlink_to_another_spelling_of_an_orch_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        // Home lies apart from the roots, so only its own check refuses it.
+        let home = tmp.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        let state = tmp.path().join("caf\u{e9}/state");
+        let config = tmp.path().join("caf\u{e9}/config");
+        let guard = FolderGuard::new(state.clone(), config, Some(home));
+        committed_repo(&state.join("repos/inner"), &[("i.txt", "i\n")]);
+        // Other spellings of the state root, and of home, that a volume ignoring case or
+        // Unicode normalization takes for the same names.
+        let spellings = [
+            (
+                "case",
+                tmp.path().join("CAF\u{e9}/STATE"),
+                Some(tmp.path().join("HOME")),
+            ),
+            ("unicode", tmp.path().join("cafe\u{301}/state"), None),
+        ];
+        let mut ran = 0;
+        for (spelling, other, other_home) in spellings {
+            if identity(&other) != identity(&state) {
+                eprintln!("{spelling}: skipped, this volume tells the spellings apart");
+                continue;
+            }
+            ran += 1;
+            assert!(!other.starts_with(&state));
+            let cases = [
+                ("heads", other.join("parked").join(spelling)),
+                ("alternate", other.join("repos/inner/.git/objects")),
+                ("around", other.parent().unwrap().to_owned()),
+            ];
+            for (name, target) in cases.into_iter().chain(other_home.map(|h| ("home", h))) {
+                let repo = tmp.path().join(format!("{spelling}-{name}"));
+                committed_repo(&repo, &[("a.txt", "a\n")]);
+                let git_dir = repo.join(".git");
+                match name {
+                    "heads" => {
+                        let parked = state.join("parked").join(spelling);
+                        fs::create_dir_all(parked.parent().unwrap()).unwrap();
+                        fs::rename(git_dir.join("refs/heads"), &parked).unwrap();
+                        symlink(&target, git_dir.join("refs/heads")).unwrap();
+                    }
+                    "alternate" => fs::write(
+                        git_dir.join("objects/info/alternates"),
+                        format!("{}\n", target.display()),
+                    )
+                    .unwrap(),
+                    _ => symlink(&target, git_dir.join("refs/other")).unwrap(),
+                }
+                let info = inspect(repo.to_str().unwrap(), &guard);
+                assert_eq!(
+                    info.kind,
+                    FolderKind::Refused,
+                    "{spelling} {name}: {info:?}"
+                );
+            }
+        }
+        eprintln!("{ran} of 2 spellings checked");
+    }
+
+    #[test]
+    fn refuses_a_partial_clone_by_its_config() {
+        let tmp = tempfile::tempdir().unwrap();
+        let guard = guard_in(tmp.path());
+        type Config = &'static [(&'static str, &'static str)];
+        let cases: [(&str, Config, FolderKind); 6] = [
+            (
+                "extension",
+                &[
+                    ("core.repositoryformatversion", "1"),
+                    ("extensions.partialClone", "origin"),
+                ],
+                FolderKind::Refused,
+            ),
+            (
+                "promisor",
+                &[("remote.origin.promisor", "true")],
+                FolderKind::Refused,
+            ),
+            (
+                "promisor-yes",
+                &[("remote.a.b.promisor", "yes")],
+                FolderKind::Refused,
+            ),
+            (
+                "included",
+                &[("include.path", "more.config")],
+                FolderKind::Refused,
+            ),
+            (
+                "promisor-false",
+                &[("remote.origin.promisor", "false")],
+                FolderKind::Git,
+            ),
+            // A promisor pack without that config makes git fetch nothing.
+            ("pack-marker", &[], FolderKind::Git),
+        ];
+        for (name, config, expected) in cases {
+            let repo = tmp.path().join(name);
+            committed_repo(&repo, &[("a.txt", "a\n")]);
+            run_git(&repo, &["config", "remote.origin.url", "/nowhere"]);
+            for (key, value) in config {
+                run_git(&repo, &["config", key, value]);
+            }
+            match name {
+                "included" => fs::write(
+                    repo.join(".git/more.config"),
+                    "[remote \"x\"]\n\tpromisor = true\n",
+                )
+                .unwrap(),
+                "pack-marker" => {
+                    fs::write(repo.join(".git/objects/pack/pack-0.promisor"), "").unwrap();
+                }
+                _ => {}
+            }
+            let info = inspect(repo.to_str().unwrap(), &guard);
+            assert_eq!(info.kind, expected, "{name}: {info:?}");
+        }
     }
 }
