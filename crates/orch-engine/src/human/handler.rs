@@ -27,18 +27,23 @@
 //! doing.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::io::Read as _;
+use std::ffi::OsString;
+use std::fs;
+use std::io::{self, Read as _};
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use orch_contract::ids::{Kind, parse_canonical_id};
+use orch_contract::ids::{Kind, parse_canonical_id, parse_id};
 use orch_contract::{
-    ActionParams, ActionRequest, ActionResponse, ActionStatus, Briefing, ConfirmState,
-    DoctorReport, JudgeDiversity, LeaseState, MessageKey, MessageRef, RoleRouteView, SettingChange,
-    SettingsView, UxEvent,
+    ActionParams, ActionRequest, ActionResponse, ActionResult, ActionStatus, Banner, Briefing,
+    CliDetect, ConfirmState, DetectReport, DisplayText, DockerDetect, DoctorReport, FolderInfo,
+    FolderKind, JudgeDiversity, LandingStateKind, LandingTarget, LeaseState, Locale, MessageKey,
+    MessageRef, Milestone, OrchestrationView, PersonalSkill, RoleRouteView, RouteOption, RunMode,
+    Scalar, SettingChange, SettingsView, TextOrigin, UxEvent, UxEventBody,
 };
 use orch_store::Connection;
 use serde_json::{Map, Value};
@@ -47,16 +52,34 @@ use super::confirm::{Admit, Ask, ConfirmGate, request_hash};
 use super::server::{EventSource, Handler, PeerContext};
 use super::wire::{ErrorCode, WireError};
 use crate::diff::{DiffError, diff_view, valid_relative_path};
+use crate::feedback::{SubmitOutcome, submit_feedback};
 use crate::gitops::{WIP_PREFIX, check_attempt_id};
 use crate::manager::apply::ApplyFailure;
+use crate::manager::landing::{
+    FallbackReason, LandingError, LandingOutcome, LandingRequest, land as run_landing,
+};
+use crate::phase0::detect::{
+    DetectInputs, build_detect_report, detect_platform, detect_terminal, valid_detect_report,
+};
 use crate::phase0::folder::{FolderGuard, inspect as inspect_folder};
-use crate::policy::control::{ControlConfig, JUDGED_ROLES};
+use crate::phase0::proof::{
+    ProofSelector, ProofTextError, load_bundle as load_proof_bundle, load_proof_text,
+    parse_artifact_id, valid_id as valid_proof_id,
+};
+use crate::policy::control::{ControlConfig, JUDGED_ROLES, RUBRIC_DIR};
 use crate::policy::schema::Policy;
+use crate::policy::snapshot::ApplyPlan;
 use crate::router::Diversity;
+use crate::skills::{
+    ConfirmOutcome, confirm_skills, list_catalog as load_skills_catalog, set_skill_excluded,
+};
 use crate::uxview::briefing::{
     DEFAULT_BRIEFINGS_LIMIT, MAX_CACHED_BRIEFINGS, decode_raw_briefing, load_recent_briefings,
 };
+use crate::uxview::diagnosis::{load_diagnosis, route_option};
 use crate::uxview::doctor::load_last_report as load_doctor_report;
+use crate::uxview::orchestration::build_orchestration_view;
+use crate::uxview::peek::PeekStore;
 use crate::uxview::settings::{
     SettingsInputs, op_label as setting_op_label, promote_pending, refusal as setting_refusal,
     setting_change, settings_view, subscription_vendors,
@@ -155,6 +178,9 @@ struct Lease {
     state: Option<LeaseState>,
 }
 
+/// Callback invoked by `ActionParams::CliRecheck` to probe a single CLI harness.
+type CliProbe = Arc<dyn Fn(&str) -> CliDetect + Send + Sync>;
+
 /// The feed the manager publishes and the socket threads read, the screen lease, and the
 /// answers kept by `request_id`.
 pub struct Board {
@@ -185,8 +211,30 @@ pub struct Board {
     /// `None` before first publish; `Some(None)` when no valid report is stored.
     /// Lock after `Board::feed` whenever both are taken.
     doctor: Mutex<Option<Option<DoctorReport>>>,
+    /// Validated personal-skill catalog from schema 4 `personal_skills`, refreshed with
+    /// [`Self::feed`]. `None` before first publish. Lock after `Board::feed` whenever both
+    /// are taken.
+    skills: Mutex<Option<Vec<PersonalSkill>>>,
+    /// Latest orchestration status view derived from the store and applied control routes,
+    /// refreshed with [`Self::feed`]. Lock after `Board::feed` whenever both are taken.
+    orchestration: Mutex<Option<OrchestrationView>>,
+    /// Cached onboarding detection report served by `ux_query("detect")` and updated by
+    /// `cli_recheck`. Lock after `Board::feed` whenever both are taken.
+    detect: Mutex<Option<DetectReport>>,
+    /// Optional explicit CLI probe invoked on `cli_recheck` actions.
+    cli_probe: Option<CliProbe>,
+    /// The database's counters when the briefings, the doctor report and the skills were
+    /// last loaded: while they stay, those are what the database holds. Only the manager
+    /// thread takes it.
+    loaded: Mutex<Option<Written>>,
     /// Forbidden roots and user home used to classify paths for `ux_query("folder")`.
     folder_guard: FolderGuard,
+    /// Optional installation state root used to read proof files (`proofs/<goal_id>/...`) for
+    /// `ux_query("proof_text")`. Falls back to `db_path.parent()` when unset.
+    state_root: Option<PathBuf>,
+    /// Bounded in-memory attempt timeline and cleaned raw-log buffer served by
+    /// `ux_query("peek")` and `ux_query("raw_log")`. Never hold `Board::feed` while locking this.
+    peek_store: Arc<Mutex<PeekStore>>,
 }
 
 struct BriefingsCache {
@@ -333,40 +381,216 @@ struct Control {
     shown: Mutex<Option<PendingApply>>,
     /// Lock after `Board::feed` whenever both are taken.
     settings: Mutex<Option<SettingsView>>,
+    /// The last applied bundle and the folder's plan as last read, with what they were read
+    /// from. Only the manager thread takes them.
+    applied: Mutex<Option<Kept<Written, Option<ControlConfig>>>>,
+    planned: Mutex<Option<KeptPlan>>,
 }
 
+/// The folder's plan, `None` when it cannot be read, kept with the database's counters and
+/// the folder's [`Folder`] it was read from.
+type KeptPlan = Kept<(Written, Folder), Option<ApplyPlan>>;
+
 impl Control {
+    /// `f` of the last applied bundle, `None` before any or when it cannot be read. It is
+    /// read again only once the database may have moved.
+    fn with_applied<R>(
+        &self,
+        conn: &Connection,
+        written: Option<&Written>,
+        f: impl FnOnce(Option<&ControlConfig>) -> R,
+    ) -> R {
+        let mut applied = lock(&self.applied);
+        let config = Kept::reuse(&mut applied, written.cloned(), || {
+            #[cfg(test)]
+            tests::LOADS.with(|n| n.set(n.get() + 1));
+            crate::manager::apply::applied_config(conn)
+        });
+        f(config.as_ref())
+    }
+
     /// `facts` with the settings and judge diversity of the last applied bundle (§32.2), or
     /// before any the language of the default `auto`, the plan the folder holds now, and the
     /// matching `SettingsView`. Changes not applied yet show only in the plan. A plan shown
     /// already keeps the time it was first shown; one that cannot be read, or changes nothing,
     /// is no row.
+    ///
+    /// What the database and the folder held when they were last read is used again while
+    /// `written` and [`Folder::of`] say neither moved.
     fn read(
         &self,
         conn: &Connection,
+        written: Option<&Written>,
         facts: &EngineFacts,
         now: f64,
-    ) -> (EngineFacts, SettingsView) {
-        let config = crate::manager::apply::applied_config(conn);
-        let live = LiveSettings::from_config(config.as_ref());
-        let mut read = match &config {
-            Some(c) => {
-                let mut f = facts.clone().with_policy(&c.policy, self.lang.as_deref());
-                f.modes.judge_diversity = live.judge;
-                f
-            }
-            // Nothing applied yet: the defaults, the language as `auto` gives it.
-            None => facts.clone().with_language(self.lang.as_deref()),
-        };
+    ) -> (EngineFacts, SettingsView, Vec<RoleRouteView>) {
+        // Looked at before it is read, so that a change made meanwhile shows next time.
+        let folder = Folder::of(&self.dir);
+        let (live, mut read) = self.with_applied(conn, written, |config| {
+            let live = LiveSettings::from_config(config);
+            let read = match config {
+                Some(c) => {
+                    let mut f = facts.clone().with_policy(&c.policy, self.lang.as_deref());
+                    f.modes.judge_diversity = live.judge;
+                    f
+                }
+                // Nothing applied yet: the defaults, the language as `auto` gives it.
+                None => facts.clone().with_language(self.lang.as_deref()),
+            };
+            (live, read)
+        });
+        let mut planned = lock(&self.planned);
+        let plan = Kept::reuse(&mut planned, written.cloned().zip(folder), || {
+            #[cfg(test)]
+            tests::PLANS.with(|n| n.set(n.get() + 1));
+            crate::manager::apply::plan(conn, &self.dir).ok()
+        });
         let mut shown = lock(&self.shown);
         read.pending_apply = shown.take();
-        read.note_plan(
-            crate::manager::apply::plan(conn, &self.dir).ok().as_ref(),
-            now,
-        );
+        read.note_plan(plan.as_ref(), now);
         shown.clone_from(&read.pending_apply);
-        (read, live.view())
+        let view = live.view();
+        (read, view, live.roles)
     }
+}
+
+/// A value read from the database or the control folder, with what it was read from.
+struct Kept<K, V> {
+    /// `None`: something that cannot be compared, so the value is never used again.
+    from: Option<K>,
+    value: V,
+}
+
+impl<K: PartialEq, V> Kept<K, V> {
+    /// The value `slot` keeps when it was read from `from`, else `read()`, kept from now on.
+    fn reuse(slot: &mut Option<Self>, from: Option<K>, read: impl FnOnce() -> V) -> &V {
+        let same = slot
+            .as_ref()
+            .is_some_and(|kept| from.is_some() && kept.from == from);
+        if !same {
+            *slot = None;
+        }
+        &slot
+            .get_or_insert_with(|| Kept {
+                from,
+                value: read(),
+            })
+            .value
+    }
+}
+
+/// The database's change counters as the feed compares them (`uxview::feed`), on one
+/// connection to one file: while they stay, nothing was written on that connection and no
+/// other one committed.
+#[derive(Clone, Debug, PartialEq)]
+struct Written {
+    path: Option<String>,
+    changes: u64,
+    others: i64,
+}
+
+impl Written {
+    /// `None` when they cannot be read: then everything is read again.
+    fn of(conn: &Connection) -> Option<Self> {
+        Some(Self {
+            path: conn.path().map(str::to_owned),
+            changes: conn.total_changes(),
+            others: conn
+                .query_row("PRAGMA data_version", [], |r| r.get(0))
+                .ok()?,
+        })
+    }
+}
+
+/// How long ago a file must have changed for its time to tell a later change apart: some
+/// file systems keep times only to the tick, the coarsest to two seconds.
+const SETTLED: Duration = Duration::from_secs(2);
+
+/// All a plan of the control folder reads besides the database
+/// ([`crate::policy::snapshot::read_bundle`]): the folder, every entry in it and, when
+/// `rubrics` is a folder, every entry in that, as `lstat` gives them, a missing one as
+/// `None`. A file written over in place moves its size or its time, one put in its place by
+/// a rename its inode, a `chmod` its mode, and any of them its ctime, which a tool that puts
+/// the time back (`touch -r`) cannot set.
+#[derive(Debug, PartialEq)]
+struct Folder(Vec<(PathBuf, Option<Stat>)>);
+
+/// One path as `lstat` gives it.
+#[derive(Debug, PartialEq)]
+struct Stat {
+    dev: u64,
+    ino: u64,
+    mode: u32,
+    uid: u32,
+    size: u64,
+    mtime: (i64, i64),
+    ctime: (i64, i64),
+}
+
+impl Folder {
+    /// `None` when something in it cannot be looked at or changed too recently for its times
+    /// to tell a later change apart ([`SETTLED`]): then the folder is planned again.
+    fn of(dir: &Path) -> Option<Self> {
+        let dir = crate::policy::snapshot::py_path(dir);
+        let mut seen = Vec::new();
+        if look(&dir, &mut seen).ok()? {
+            for name in names(&dir).ok()? {
+                let path = dir.join(&name);
+                if look(&path, &mut seen).ok()? && name == RUBRIC_DIR {
+                    for name in names(&path).ok()? {
+                        look(&path.join(name), &mut seen).ok()?;
+                    }
+                }
+            }
+        }
+        let since = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()?
+            .checked_sub(SETTLED)?;
+        let settled = (
+            i64::try_from(since.as_secs()).ok()?,
+            i64::from(since.subsec_nanos()),
+        );
+        let recent = seen.iter().any(|(_, s)| {
+            s.as_ref()
+                .is_some_and(|s| s.mtime >= settled || s.ctime >= settled)
+        });
+        (!recent).then_some(Self(seen))
+    }
+}
+
+/// Notes `path` as `lstat` gives it, or as missing. Whether it is a folder, not a link to one.
+fn look(path: &Path, seen: &mut Vec<(PathBuf, Option<Stat>)>) -> io::Result<bool> {
+    let m = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            seen.push((path.to_owned(), None));
+            return Ok(false);
+        }
+        Err(e) => return Err(e),
+    };
+    seen.push((
+        path.to_owned(),
+        Some(Stat {
+            dev: m.dev(),
+            ino: m.ino(),
+            mode: m.mode(),
+            uid: m.uid(),
+            size: m.size(),
+            mtime: (m.mtime(), m.mtime_nsec()),
+            ctime: (m.ctime(), m.ctime_nsec()),
+        }),
+    ));
+    Ok(m.is_dir())
+}
+
+/// A folder's entry names, in order.
+fn names(dir: &Path) -> io::Result<Vec<OsString>> {
+    let mut names = fs::read_dir(dir)?
+        .map(|e| e.map(|e| e.file_name()))
+        .collect::<io::Result<Vec<_>>>()?;
+    names.sort();
+    Ok(names)
 }
 
 #[derive(Default)]
@@ -431,10 +655,17 @@ impl Default for Board {
             control: None,
             briefings: Mutex::default(),
             doctor: Mutex::default(),
+            skills: Mutex::default(),
+            orchestration: Mutex::default(),
+            detect: Mutex::default(),
+            cli_probe: None,
+            loaded: Mutex::default(),
             folder_guard: FolderGuard {
                 forbidden_roots: Vec::new(),
                 home: std::env::var_os("HOME").map(PathBuf::from),
             },
+            state_root: None,
+            peek_store: Arc::new(Mutex::new(PeekStore::new())),
         }
     }
 }
@@ -453,7 +684,8 @@ impl Board {
     /// A board whose manager applies the plan of the control folder `dir` on `control_apply`,
     /// and whose feed shows that plan while it changes something (DESIGN.md §27.4), and the
     /// settings of the last applied policy, the language as `lang` (the system's `LANG`)
-    /// gives it for `[ui] locale = "auto"`: every [`Self::publish`] reads both again.
+    /// gives it for `[ui] locale = "auto"`: a [`Self::publish`] reads either again once it may
+    /// have changed.
     #[must_use]
     pub fn reading(dir: PathBuf, lang: Option<String>) -> Self {
         let mut board = Self {
@@ -462,6 +694,8 @@ impl Board {
                 lang,
                 shown: Mutex::default(),
                 settings: Mutex::default(),
+                applied: Mutex::default(),
+                planned: Mutex::default(),
             }),
             ..Self::default()
         };
@@ -485,6 +719,71 @@ impl Board {
         self
     }
 
+    /// Set the installation state root used by `ux_query("proof_text")` to safely read
+    /// `proofs/<goal_id>/...` files, and also register it as a forbidden folder root.
+    #[must_use]
+    pub fn with_state_root(mut self, root: PathBuf) -> Self {
+        if !self.folder_guard.forbidden_roots.contains(&root) {
+            self.folder_guard.forbidden_roots.push(root.clone());
+        }
+        self.state_root = Some(root);
+        self
+    }
+
+    /// Emit live events (such as `Receipt` or `Banner`) onto the feed and wake subscribed
+    /// streams. Returns how many events were accepted by the contract reducer.
+    pub fn emit_events(&self, bodies: Vec<UxEventBody>, now: f64) -> usize {
+        if bodies.is_empty() {
+            return 0;
+        }
+        let mut feed = lock(&self.feed);
+        let sent = feed.as_mut().map_or(0, |f| f.emit(bodies, now));
+        if sent > 0 {
+            *lock(&self.sent) = Instant::now();
+        }
+        drop(feed);
+        if sent > 0 {
+            self.changed.notify_all();
+        }
+        sent
+    }
+
+    /// Seed the onboarding [`DetectReport`] returned by `ux_query("detect")`.
+    #[must_use]
+    pub fn with_detect(self, report: DetectReport) -> Self {
+        *lock(&self.detect) = Some(report);
+        self
+    }
+
+    /// Replace the cached onboarding [`DetectReport`] returned by `ux_query("detect")`.
+    pub fn set_detect(&self, report: DetectReport) {
+        *lock(&self.detect) = Some(report);
+    }
+
+    /// Attach a CLI probe invoked by `ActionParams::CliRecheck`.
+    #[must_use]
+    pub fn with_cli_probe(
+        mut self,
+        probe: impl Fn(&str) -> CliDetect + Send + Sync + 'static,
+    ) -> Self {
+        self.cli_probe = Some(Arc::new(probe));
+        self
+    }
+
+    /// Attach a shared [`PeekStore`] served by `ux_query("peek")` and `ux_query("raw_log")`.
+    #[must_use]
+    pub fn with_peek_store(mut self, store: Arc<Mutex<PeekStore>>) -> Self {
+        self.peek_store = store;
+        self
+    }
+
+    /// Shared handle to this board's [`PeekStore`] so the manager loop can record live attempt
+    /// timelines and raw log output while the socket serves `peek` and `raw_log` queries.
+    #[must_use]
+    pub fn peek_store(&self) -> Arc<Mutex<PeekStore>> {
+        Arc::clone(&self.peek_store)
+    }
+
     /// The control folder this board's manager applies, if any.
     #[must_use]
     pub fn control(&self) -> Option<&Path> {
@@ -504,6 +803,10 @@ impl Board {
     /// the plan the feed shows are the last applied policy's and the one the folder holds
     /// now, not those in `facts`.
     ///
+    /// The database and the folder are read again only once they may have moved: the
+    /// database's change counters, which the feed compares too, and what `lstat` gives for the
+    /// folder's entries. So `conn` is the same connection every time, as for the feed.
+    ///
     /// # Errors
     /// The database could not be read.
     pub fn publish(
@@ -512,20 +815,35 @@ impl Board {
         facts: &EngineFacts,
         now: f64,
     ) -> Result<usize, SnapshotError> {
+        // Taken before anything is read, so that a write made meanwhile shows next time.
+        let written = Written::of(conn);
         let read;
         let mut view = None;
+        let mut live_roles = Vec::new();
         let facts = match &self.control {
             Some(control) => {
-                let (next_facts, next_view) = control.read(conn, facts, now);
+                let (next_facts, next_view, roles) =
+                    control.read(conn, written.as_ref(), facts, now);
                 read = next_facts;
                 view = Some(next_view);
+                live_roles = roles;
                 &read
             }
             None => facts,
         };
-        let (recent, max_rowid) = load_recent_briefings(conn)?;
-        let doctor = load_doctor_report(conn)?;
-        let db_path = conn.path().filter(|p| !p.is_empty()).map(PathBuf::from);
+        let fresh = written.is_none() || *lock(&self.loaded) != written;
+        let loads = if fresh {
+            #[cfg(test)]
+            tests::LOADS.with(|n| n.set(n.get() + 1));
+            Some((
+                load_recent_briefings(conn)?,
+                load_doctor_report(conn)?,
+                load_skills_catalog(conn)?,
+                build_orchestration_view(conn, facts, &live_roles)?,
+            ))
+        } else {
+            None
+        };
         let mut feed = lock(&self.feed);
         let sent = match feed.as_mut() {
             Some(feed) => feed.refresh(conn, facts, now)?,
@@ -538,12 +856,23 @@ impl Board {
         if let (Some(control), Some(next_view)) = (&self.control, view) {
             *lock(&control.settings) = Some(next_view);
         }
-        *lock(&self.briefings) = Some(BriefingsCache {
-            recent,
-            max_rowid,
-            db_path,
-        });
-        *lock(&self.doctor) = Some(doctor);
+        if let Some(((recent, max_rowid), doctor, skills, orchestration)) = loads {
+            *lock(&self.briefings) = Some(BriefingsCache {
+                recent,
+                max_rowid,
+                db_path: conn.path().filter(|p| !p.is_empty()).map(PathBuf::from),
+            });
+            *lock(&self.doctor) = Some(doctor);
+            *lock(&self.skills) = Some(skills);
+            *lock(&self.orchestration) = Some(orchestration);
+            *lock(&self.loaded) = written;
+        } else if let Some(orch) = lock(&self.orchestration).as_mut() {
+            orch.engine_version.clone_from(&facts.engine_version);
+            orch.run_mode = facts.modes.run_mode;
+            if facts.verify_share_target.is_finite() {
+                orch.verify_share.target = facts.verify_share_target.clamp(0.0, 1.0);
+            }
+        }
         if sent > 0 {
             *lock(&self.sent) = Instant::now();
         }
@@ -583,11 +912,11 @@ impl Board {
         }
         // Settings actions and confirmations require a verified applied control snapshot.
         // Do not fall back to default 20% when the latest snapshot fails hash verification.
-        let applied = self
-            .control
-            .as_ref()
-            .and_then(|_| crate::manager::apply::applied_config(conn));
-        let live = applied.as_ref().map(|c| LiveSettings::from_config(Some(c)));
+        let live = self.control.as_ref().and_then(|control| {
+            control.with_applied(conn, Written::of(conn).as_ref(), |config| {
+                config.map(|c| LiveSettings::from_config(Some(c)))
+            })
+        });
         if is_settings_action(&req.params)
             && let Some(control) = &self.control
         {
@@ -625,10 +954,48 @@ impl Board {
                 return Ok(lock(&self.gate).finish(req, response));
             }
         }
+        if matches!(
+            req.params,
+            ActionParams::RecoveryResume { .. } | ActionParams::ExitChoice { .. }
+        ) && facts.modes.run_mode != RunMode::Foreground
+        {
+            let response = crate::control::rejected(
+                req.request_id.clone(),
+                ErrorCode::BadRequest.as_str(),
+                MessageKey::ErrorBadRequest,
+            );
+            let _ = self.publish(conn, facts, now);
+            return Ok(lock(&self.gate).finish(req, response));
+        }
+        if matches!(req.params, ActionParams::Resume { .. })
+            && !crate::control::resume_request_valid(req)
+        {
+            let response = crate::control::rejected(
+                req.request_id.clone(),
+                ErrorCode::BadRequest.as_str(),
+                MessageKey::ErrorBadRequest,
+            );
+            let _ = self.publish(conn, facts, now);
+            return Ok(lock(&self.gate).finish(req, response));
+        }
+        if let ActionParams::LandingApply { goal_id, target } = &req.params
+            && let Some(response) = self
+                .landing_preflight_rejection(conn, req, goal_id, *target)
+                .map_err(|()| WireError::new(ErrorCode::Internal))?
+        {
+            let _ = self.publish(conn, facts, now);
+            return Ok(lock(&self.gate).finish(req, response));
+        }
+        let has_full_stop =
+            crate::control::has_full_stop(conn).map_err(|_| WireError::new(ErrorCode::Internal))?;
         let run = if matches!(req.params, ActionParams::Confirm { .. }) || self.runs(&req.params) {
             let admitted = lock(&self.gate).admit(
                 req,
                 |original| ConfirmState {
+                    lifts_full_stop: matches!(
+                        &original.params,
+                        ActionParams::Resume { scope, .. } if scope == "all"
+                    ) && has_full_stop,
                     setting: match &live {
                         Some(l) => setting_change(&l.inputs(), &original.params),
                         None if is_settings_action(&original.params) => SettingChange::Weakens,
@@ -641,6 +1008,10 @@ impl Board {
                     let op_label = match &req.params {
                         ActionParams::ControlApply { .. } => {
                             message(MessageKey::ActionControlApplyLabel)
+                        }
+                        ActionParams::Resume { .. } => message(MessageKey::ActionResumeLabel),
+                        ActionParams::LandingApply { .. } => {
+                            message(MessageKey::ActionLandingApplyLabel)
                         }
                         _ => live
                             .as_ref()
@@ -660,26 +1031,39 @@ impl Board {
         } else {
             None
         };
-        let response = match run
+        let (response, live_events) = match run
             .as_deref()
             .map(|run| self.run(conn, run, live.as_ref(), running, now))
         {
-            Some(Ok(response)) => response,
+            Some(Ok(out)) => out,
             Some(Err(())) => return Err(WireError::new(ErrorCode::Internal)),
-            None => refused(req),
+            None => (refused(req), Vec::new()),
         };
         // A feed that cannot be read now is brought up to date after the step.
         let _ = self.publish(conn, facts, now);
+        if !live_events.is_empty() {
+            self.emit_events(live_events, now);
+        }
         Ok(lock(&self.gate).finish(req, response))
     }
 
-    /// Whether this manager runs `params`: a stop, a pause, `briefing_mark_read`, and
+    /// Whether this manager runs `params`: control actions (`stop`, `pause`, `resume`,
+    /// `recovery_resume`, `exit_choice`), `landing_apply`, `briefing_mark_read`,
+    /// `skills_confirm`, `skill_set_excluded`, `feedback_submit`, `cli_recheck`, and
     /// `control_apply` or `settings_*` with a control folder.
     fn runs(&self, params: &ActionParams) -> bool {
         match params {
             ActionParams::Stop { .. }
             | ActionParams::Pause { .. }
-            | ActionParams::BriefingMarkRead { .. } => true,
+            | ActionParams::Resume { .. }
+            | ActionParams::RecoveryResume { .. }
+            | ActionParams::ExitChoice { .. }
+            | ActionParams::LandingApply { .. }
+            | ActionParams::BriefingMarkRead { .. }
+            | ActionParams::SkillsConfirm { .. }
+            | ActionParams::SkillSetExcluded { .. }
+            | ActionParams::FeedbackSubmit { .. }
+            | ActionParams::CliRecheck { .. } => true,
             ActionParams::ControlApply { .. }
             | ActionParams::SettingsSet { .. }
             | ActionParams::SettingsSetList { .. }
@@ -696,24 +1080,536 @@ impl Board {
         live: Option<&LiveSettings>,
         running: i64,
         now: f64,
-    ) -> Result<ActionResponse, ()> {
+    ) -> Result<(ActionResponse, Vec<UxEventBody>), ()> {
         if let Some(done) = crate::control::act(conn, req, running, now) {
-            return done.map_err(drop);
+            return done.map(|r| (r, Vec::new())).map_err(drop);
+        }
+        if let ActionParams::LandingApply { goal_id, target } = &req.params {
+            return self.landing_apply_action(conn, req, goal_id, *target, now);
         }
         if let ActionParams::BriefingMarkRead { briefing_id } = &req.params {
-            return mark_briefing_read(conn, req, briefing_id, now);
+            return mark_briefing_read(conn, req, briefing_id, now).map(|r| (r, Vec::new()));
+        }
+        if let ActionParams::SkillsConfirm { skill_ids, sha256s } = &req.params {
+            return self
+                .confirm_skills_action(conn, req, skill_ids, sha256s, now)
+                .map(|r| (r, Vec::new()));
+        }
+        if let ActionParams::SkillSetExcluded { skill_id, excluded } = &req.params {
+            return set_skill_excluded_action(conn, req, skill_id, *excluded, now)
+                .map(|r| (r, Vec::new()));
+        }
+        if let ActionParams::FeedbackSubmit { goal_id, text } = &req.params {
+            return submit_feedback_action(conn, req, goal_id, text, now);
+        }
+        if let ActionParams::CliRecheck { harness } = &req.params {
+            return Ok((self.cli_recheck_action(req, harness, now), Vec::new()));
         }
         if let Some(dir) = self.control() {
             if let Some(done) = crate::manager::apply::act(conn, dir, req, now) {
-                return done.map_err(drop);
+                return done.map(|r| (r, Vec::new())).map_err(drop);
             }
             if let Some(live) = live
                 && let Some(done) = crate::manager::settings::act(conn, dir, req, live.live(), now)
             {
-                return done.map_err(drop);
+                return done.map(|r| (r, Vec::new())).map_err(drop);
             }
         }
-        Ok(refused(req))
+        Ok((refused(req), Vec::new()))
+    }
+
+    fn landing_preflight_rejection(
+        &self,
+        conn: &Connection,
+        req: &ActionRequest,
+        goal_id: &str,
+        target: LandingTarget,
+    ) -> Result<Option<ActionResponse>, ()> {
+        if parse_canonical_id(goal_id, Some(Kind::Goal)).is_err()
+            || req.expect.blueprint.is_some()
+            || req.expect.merge_id.is_some()
+        {
+            return Ok(Some(crate::control::rejected(
+                req.request_id.clone(),
+                ErrorCode::BadRequest.as_str(),
+                MessageKey::ErrorBadRequest,
+            )));
+        }
+        if let Some(t) = &req.target
+            && (t.kind != Kind::Goal || t.id != goal_id)
+        {
+            return Ok(Some(crate::control::rejected(
+                req.request_id.clone(),
+                ErrorCode::BadRequest.as_str(),
+                MessageKey::ErrorBadRequest,
+            )));
+        }
+        let expected_item = format!("landing_pending:{goal_id}");
+        if let Some(item_id) = &req.item_id
+            && item_id != &expected_item
+        {
+            return Ok(Some(crate::control::rejected(
+                req.request_id.clone(),
+                ErrorCode::BadRequest.as_str(),
+                MessageKey::ErrorBadRequest,
+            )));
+        }
+        if !matches!(target, LandingTarget::Branch | LandingTarget::Main) {
+            return Ok(Some(refused(req)));
+        }
+        if let Some(expected_version) = req.expect.item_version {
+            let current_version = lock(&self.feed).as_ref().and_then(|feed| {
+                let todo = &feed.snapshot().todo;
+                todo.fyi
+                    .iter()
+                    .chain(&todo.decide_now)
+                    .find(|item| item.item_id == expected_item)
+                    .map(|item| item.version)
+            });
+            if current_version != Some(expected_version) {
+                return Ok(Some(crate::control::stale(req.request_id.clone())));
+            }
+        }
+        if orch_store::user_version(conn).map_err(drop)? < 4 {
+            return Ok(Some(refused(req)));
+        }
+        if orch_store::read::get_goal(conn, goal_id)
+            .map_err(drop)?
+            .is_none()
+        {
+            return Ok(Some(crate::control::rejected(
+                req.request_id.clone(),
+                ErrorCode::NotFound.as_str(),
+                MessageKey::ErrorNotFound,
+            )));
+        }
+        let phase: Option<String> = conn
+            .query_row("SELECT phase FROM goals WHERE id = ?1", [goal_id], |r| {
+                r.get(0)
+            })
+            .map_err(drop)?;
+        if !matches!(phase.as_deref(), Some("briefing" | "seed_only" | "done")) {
+            return Ok(Some(crate::control::rejected(
+                req.request_id.clone(),
+                ErrorCode::Conflict.as_str(),
+                MessageKey::ErrorConflict,
+            )));
+        }
+        Ok(None)
+    }
+
+    fn landing_apply_action(
+        &self,
+        conn: &mut Connection,
+        req: &ActionRequest,
+        goal_id: &str,
+        target: LandingTarget,
+        now: f64,
+    ) -> Result<(ActionResponse, Vec<UxEventBody>), ()> {
+        if let Some(rejection) = self.landing_preflight_rejection(conn, req, goal_id, target)? {
+            return Ok((rejection, Vec::new()));
+        }
+        let Some(goal) = orch_store::read::get_goal(conn, goal_id).map_err(drop)? else {
+            return Ok((
+                crate::control::rejected(
+                    req.request_id.clone(),
+                    ErrorCode::NotFound.as_str(),
+                    MessageKey::ErrorNotFound,
+                ),
+                Vec::new(),
+            ));
+        };
+        let Some(repo) = orch_store::work::get_repo(conn, &goal.repo_id).map_err(drop)? else {
+            return Ok((
+                crate::control::rejected(
+                    req.request_id.clone(),
+                    ErrorCode::NotFound.as_str(),
+                    MessageKey::ErrorNotFound,
+                ),
+                Vec::new(),
+            ));
+        };
+        let existing_landings = orch_store::v4::list_landings(conn, goal_id).map_err(drop)?;
+        let branch_ref = format!("orch/{goal_id}");
+        let last_landed_branch_sha = existing_landings
+            .iter()
+            .rev()
+            .find(|row| {
+                matches!(row.state.as_str(), "landed" | "reverted")
+                    && row.branch == branch_ref
+                    && row.sha.is_some()
+            })
+            .and_then(|row| row.sha.as_deref());
+        let outcome = run_landing(&LandingRequest {
+            goal_id,
+            canonical_repo: Path::new(&repo.canonical_path),
+            source_repo: Path::new(&repo.source_path),
+            default_branch: &repo.default_branch,
+            target,
+            last_landed_branch_sha,
+        });
+        match outcome {
+            Ok(LandingOutcome::Landed { ref_name, sha, .. }) => {
+                let landing_seq = orch_store::write(conn, |tx| {
+                    orch_store::v4::insert_landing(
+                        tx,
+                        &orch_store::v4::NewLanding {
+                            goal_id,
+                            repo_id: &goal.repo_id,
+                            target: target.as_str(),
+                            branch: &ref_name,
+                            remote: None,
+                            sha: Some(&sha),
+                            state: "landed",
+                            undo_of_merge_id: None,
+                            now,
+                        },
+                    )?;
+                    orch_store::v4::set_goal_phase(tx, goal_id, "landed", now)?;
+                    let count: i64 = tx.query_row(
+                        "SELECT COUNT(*) FROM landings WHERE goal_id = ?1",
+                        [goal_id],
+                        |r| r.get(0),
+                    )?;
+                    Ok(count)
+                })
+                .map_err(drop)?;
+                let banner_msg = match target {
+                    LandingTarget::Main => MessageRef {
+                        key: MessageKey::BriefLandingDoneMain,
+                        args: BTreeMap::new(),
+                        text_args: BTreeMap::from([(
+                            "branch".to_owned(),
+                            DisplayText::new(&ref_name, TextOrigin::Engine),
+                        )]),
+                    },
+                    _ => MessageRef {
+                        key: MessageKey::BriefLandingDoneBranch,
+                        args: BTreeMap::from([("ref".to_owned(), Scalar::Str(ref_name))]),
+                        text_args: BTreeMap::new(),
+                    },
+                };
+                let events = vec![
+                    UxEventBody::Landing {
+                        goal_id: goal_id.to_owned(),
+                        landing_seq,
+                        target,
+                        state: LandingStateKind::Landed,
+                    },
+                    UxEventBody::Banner {
+                        banner: Banner {
+                            banner_id: format!("landing:{goal_id}"),
+                            kind: "landing".to_owned(),
+                            message: banner_msg,
+                            expires_at: None,
+                        },
+                    },
+                ];
+                Ok((crate::control::done(req.request_id.clone()), events))
+            }
+            Ok(LandingOutcome::FellBackToBranch {
+                reason,
+                skipped_default,
+                ref_name,
+                sha,
+                ..
+            }) => {
+                let (failed_seq, landed_seq) = orch_store::write(conn, |tx| {
+                    orch_store::v4::insert_landing(
+                        tx,
+                        &orch_store::v4::NewLanding {
+                            goal_id,
+                            repo_id: &goal.repo_id,
+                            target: LandingTarget::Main.as_str(),
+                            branch: &skipped_default,
+                            remote: None,
+                            sha: None,
+                            state: "failed",
+                            undo_of_merge_id: None,
+                            now,
+                        },
+                    )?;
+                    let failed_seq: i64 = tx.query_row(
+                        "SELECT COUNT(*) FROM landings WHERE goal_id = ?1",
+                        [goal_id],
+                        |r| r.get(0),
+                    )?;
+                    orch_store::v4::insert_landing(
+                        tx,
+                        &orch_store::v4::NewLanding {
+                            goal_id,
+                            repo_id: &goal.repo_id,
+                            target: LandingTarget::Branch.as_str(),
+                            branch: &ref_name,
+                            remote: None,
+                            sha: Some(&sha),
+                            state: "landed",
+                            undo_of_merge_id: None,
+                            now,
+                        },
+                    )?;
+                    orch_store::v4::set_goal_phase(tx, goal_id, "landed", now)?;
+                    let landed_seq: i64 = tx.query_row(
+                        "SELECT COUNT(*) FROM landings WHERE goal_id = ?1",
+                        [goal_id],
+                        |r| r.get(0),
+                    )?;
+                    Ok((failed_seq, landed_seq))
+                })
+                .map_err(drop)?;
+                let banner_msg = match reason {
+                    FallbackReason::DirtyWorktree => {
+                        let dirty_files = count_dirty_files(Path::new(&repo.source_path));
+                        MessageRef {
+                            key: MessageKey::BriefLandingFallbackDirty,
+                            args: BTreeMap::from([
+                                ("dirty_files".to_owned(), Scalar::Int(dirty_files)),
+                                ("fallback".to_owned(), Scalar::Str(ref_name)),
+                            ]),
+                            text_args: BTreeMap::new(),
+                        }
+                    }
+                    FallbackReason::NotFastForward => MessageRef {
+                        key: MessageKey::BriefLandingFallbackNotFf,
+                        args: BTreeMap::from([("fallback".to_owned(), Scalar::Str(ref_name))]),
+                        text_args: BTreeMap::new(),
+                    },
+                };
+                let events = vec![
+                    UxEventBody::Landing {
+                        goal_id: goal_id.to_owned(),
+                        landing_seq: failed_seq,
+                        target: LandingTarget::Main,
+                        state: LandingStateKind::Failed,
+                    },
+                    UxEventBody::Landing {
+                        goal_id: goal_id.to_owned(),
+                        landing_seq: landed_seq,
+                        target: LandingTarget::Branch,
+                        state: LandingStateKind::Landed,
+                    },
+                    UxEventBody::Banner {
+                        banner: Banner {
+                            banner_id: format!("landing:{goal_id}"),
+                            kind: "landing".to_owned(),
+                            message: banner_msg,
+                            expires_at: None,
+                        },
+                    },
+                ];
+                Ok((crate::control::done(req.request_id.clone()), events))
+            }
+            Ok(LandingOutcome::BranchDiverged {
+                ref_name,
+                suggested_ref,
+                ..
+            }) => {
+                let landing_seq = orch_store::write(conn, |tx| {
+                    orch_store::v4::insert_landing(
+                        tx,
+                        &orch_store::v4::NewLanding {
+                            goal_id,
+                            repo_id: &goal.repo_id,
+                            target: LandingTarget::Branch.as_str(),
+                            branch: &ref_name,
+                            remote: None,
+                            sha: None,
+                            state: "failed",
+                            undo_of_merge_id: None,
+                            now,
+                        },
+                    )?;
+                    let count: i64 = tx.query_row(
+                        "SELECT COUNT(*) FROM landings WHERE goal_id = ?1",
+                        [goal_id],
+                        |r| r.get(0),
+                    )?;
+                    Ok(count)
+                })
+                .map_err(drop)?;
+                let events = vec![
+                    UxEventBody::Landing {
+                        goal_id: goal_id.to_owned(),
+                        landing_seq,
+                        target: LandingTarget::Branch,
+                        state: LandingStateKind::Failed,
+                    },
+                    UxEventBody::Banner {
+                        banner: Banner {
+                            banner_id: format!("landing:{goal_id}"),
+                            kind: "landing".to_owned(),
+                            message: MessageRef {
+                                key: MessageKey::BriefLandingBranchMoved,
+                                args: BTreeMap::from([
+                                    ("ref".to_owned(), Scalar::Str(ref_name)),
+                                    ("suggest".to_owned(), Scalar::Str(suggested_ref)),
+                                ]),
+                                text_args: BTreeMap::new(),
+                            },
+                            expires_at: None,
+                        },
+                    },
+                ];
+                Ok((
+                    crate::control::rejected(
+                        req.request_id.clone(),
+                        ErrorCode::Conflict.as_str(),
+                        MessageKey::ErrorConflict,
+                    ),
+                    events,
+                ))
+            }
+            Err(LandingError::UnsupportedTarget) => Ok((refused(req), Vec::new())),
+            Err(LandingError::InvalidGoalId | LandingError::InvalidDefaultBranch) => Ok((
+                crate::control::rejected(
+                    req.request_id.clone(),
+                    ErrorCode::BadRequest.as_str(),
+                    MessageKey::ErrorBadRequest,
+                ),
+                Vec::new(),
+            )),
+            Err(LandingError::InvalidRepository(_) | LandingError::GitFailed(_)) => Ok((
+                crate::control::rejected(
+                    req.request_id.clone(),
+                    ErrorCode::Conflict.as_str(),
+                    MessageKey::ErrorConflict,
+                ),
+                Vec::new(),
+            )),
+        }
+    }
+
+    fn confirm_skills_action(
+        &self,
+        conn: &mut Connection,
+        req: &ActionRequest,
+        skill_ids: &[String],
+        sha256s: &[String],
+        now: f64,
+    ) -> Result<ActionResponse, ()> {
+        if req.expect.blueprint.is_some() || req.expect.merge_id.is_some() {
+            return Ok(crate::control::rejected(
+                req.request_id.clone(),
+                ErrorCode::BadRequest.as_str(),
+                MessageKey::ErrorBadRequest,
+            ));
+        }
+        if let Some(target) = &req.target
+            && (target.kind != Kind::Skill || skill_ids.len() != 1 || skill_ids[0] != target.id)
+        {
+            return Ok(crate::control::rejected(
+                req.request_id.clone(),
+                ErrorCode::BadRequest.as_str(),
+                MessageKey::ErrorBadRequest,
+            ));
+        }
+        match &req.item_id {
+            Some(id) if id != "skills_confirm:scan" => {
+                return Ok(crate::control::rejected(
+                    req.request_id.clone(),
+                    ErrorCode::BadRequest.as_str(),
+                    MessageKey::ErrorBadRequest,
+                ));
+            }
+            None if req.expect.item_version.is_some() => {
+                return Ok(crate::control::rejected(
+                    req.request_id.clone(),
+                    ErrorCode::BadRequest.as_str(),
+                    MessageKey::ErrorBadRequest,
+                ));
+            }
+            _ => {}
+        }
+        if let Some(expected_version) = req.expect.item_version {
+            let current_version = lock(&self.feed).as_ref().and_then(|feed| {
+                feed.snapshot()
+                    .todo
+                    .fyi
+                    .iter()
+                    .find(|item| item.item_id == "skills_confirm:scan")
+                    .map(|item| item.version)
+            });
+            if current_version != Some(expected_version) {
+                return Ok(ActionResponse {
+                    request_id: req.request_id.clone(),
+                    status: ActionStatus::Stale,
+                    receipt: None,
+                    error: None,
+                    challenge: None,
+                    effects: Vec::new(),
+                    result: None,
+                });
+            }
+        }
+        if orch_store::user_version(conn).map_err(drop)? < 4 {
+            return Ok(refused(req));
+        }
+        match confirm_skills(conn, skill_ids, sha256s, now).map_err(drop)? {
+            ConfirmOutcome::Confirmed(_) => Ok(ActionResponse {
+                request_id: req.request_id.clone(),
+                status: ActionStatus::Done,
+                receipt: None,
+                error: None,
+                challenge: None,
+                effects: Vec::new(),
+                result: None,
+            }),
+            ConfirmOutcome::Stale => Ok(ActionResponse {
+                request_id: req.request_id.clone(),
+                status: ActionStatus::Stale,
+                receipt: None,
+                error: None,
+                challenge: None,
+                effects: Vec::new(),
+                result: None,
+            }),
+            ConfirmOutcome::Invalid => Ok(crate::control::rejected(
+                req.request_id.clone(),
+                ErrorCode::BadRequest.as_str(),
+                MessageKey::ErrorBadRequest,
+            )),
+        }
+    }
+
+    fn cli_recheck_action(&self, req: &ActionRequest, harness: &str, now: f64) -> ActionResponse {
+        if !valid_harness_name(harness)
+            || req.target.is_some()
+            || req.item_id.is_some()
+            || req.expect.item_version.is_some()
+            || req.expect.blueprint.is_some()
+            || req.expect.merge_id.is_some()
+        {
+            return crate::control::rejected(
+                req.request_id.clone(),
+                ErrorCode::BadRequest.as_str(),
+                MessageKey::ErrorBadRequest,
+            );
+        }
+        let Some(probe) = &self.cli_probe else {
+            return refused(req);
+        };
+        let mut detect = probe(harness);
+        detect.harness = harness.to_owned();
+        if detect.model_tiers.is_some_and(|n| n < 0) {
+            detect.model_tiers = None;
+        }
+        let mut slot = lock(&self.detect);
+        let report = slot.get_or_insert_with(|| default_detect_report(now));
+        if let Some(existing) = report.clis.iter_mut().find(|c| c.harness == harness) {
+            *existing = detect.clone();
+        } else {
+            report.clis.push(detect.clone());
+        }
+        report.at = now;
+        ActionResponse {
+            request_id: req.request_id.clone(),
+            status: ActionStatus::Done,
+            receipt: None,
+            error: None,
+            challenge: None,
+            effects: Vec::new(),
+            result: Some(ActionResult::CliDetect { detect }),
+        }
     }
 
     /// What a request gets before it does anything (§27.5). The same request gets the answer
@@ -902,7 +1798,16 @@ impl EngineHandler {
         if matches!(req.params, ActionParams::Se4Decide { .. }) {
             return Ok(refused(&req));
         }
-        if full_stop(&req) {
+        let is_foreground_exit_stop = req.target.is_none()
+            && req.item_id.is_none()
+            && req.expect.item_version.is_none()
+            && req.expect.blueprint.is_none()
+            && req.expect.merge_id.is_none()
+            && matches!(&req.params, ActionParams::ExitChoice { choice } if choice == "stop_all")
+            && lock(&self.board.feed)
+                .as_ref()
+                .is_some_and(|feed| feed.snapshot().modes.run_mode == RunMode::Foreground);
+        if full_stop(&req) || is_foreground_exit_stop {
             let id = req.request_id.clone();
             // Running workers and verifiers see the file at once (§31 I3). A file already
             // there is the same request; anything else in its place (a directory, a link)
@@ -974,6 +1879,83 @@ impl Sent {
 fn full_stop(req: &ActionRequest) -> bool {
     req.target.is_none()
         && matches!(&req.params, ActionParams::Stop { scope, target: None } if scope == "all")
+}
+
+fn parse_peek_args(args: &Map<String, Value>) -> Result<(&str, i64), WireError> {
+    if args.is_empty() || args.len() > 2 {
+        return Err(WireError::new(ErrorCode::BadRequest));
+    }
+    let mut attempt_id: Option<&str> = None;
+    let mut since_index: i64 = 0;
+    for (key, value) in args {
+        match key.as_str() {
+            "attempt_id" => {
+                let Value::String(id) = value else {
+                    return Err(WireError::new(ErrorCode::BadRequest));
+                };
+                if parse_id(id, Some(Kind::Attempt)).is_err() {
+                    return Err(WireError::new(ErrorCode::BadRequest));
+                }
+                attempt_id = Some(id.as_str());
+            }
+            "since_index" => {
+                let Some(idx) = value.as_i64() else {
+                    return Err(WireError::new(ErrorCode::BadRequest));
+                };
+                if idx < 0 {
+                    return Err(WireError::new(ErrorCode::BadRequest));
+                }
+                since_index = idx;
+            }
+            _ => return Err(WireError::new(ErrorCode::BadRequest)),
+        }
+    }
+    let Some(attempt_id) = attempt_id else {
+        return Err(WireError::new(ErrorCode::BadRequest));
+    };
+    Ok((attempt_id, since_index))
+}
+
+fn parse_raw_log_args(args: &Map<String, Value>) -> Result<(&str, i64), WireError> {
+    if args.len() != 2 {
+        return Err(WireError::new(ErrorCode::BadRequest));
+    }
+    let Some(Value::String(attempt_id)) = args.get("attempt_id") else {
+        return Err(WireError::new(ErrorCode::BadRequest));
+    };
+    if parse_id(attempt_id, Some(Kind::Attempt)).is_err() {
+        return Err(WireError::new(ErrorCode::BadRequest));
+    }
+    let Some(page) = args.get("page").and_then(Value::as_i64) else {
+        return Err(WireError::new(ErrorCode::BadRequest));
+    };
+    if page < 0 {
+        return Err(WireError::new(ErrorCode::BadRequest));
+    }
+    Ok((attempt_id.as_str(), page))
+}
+
+fn count_dirty_files(source_repo: &Path) -> i64 {
+    let mut cmd = std::process::Command::new("git");
+    for (k, _) in std::env::vars_os() {
+        if k.to_str().is_some_and(|s| s.starts_with("GIT_")) {
+            cmd.env_remove(k);
+        }
+    }
+    let output = cmd
+        .current_dir(source_repo)
+        .args(["-c", "core.hooksPath=/dev/null", "status", "--porcelain"])
+        .output();
+    match output {
+        Ok(out) if out.status.success() => {
+            let lines = String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .filter(|line| !line.is_empty())
+                .count();
+            i64::try_from(lines.max(1)).unwrap_or(i64::MAX)
+        }
+        _ => 1,
+    }
 }
 
 fn parse_folder_path_arg(args: &Map<String, Value>) -> Result<&str, WireError> {
@@ -1286,6 +2268,210 @@ fn mark_briefing_read(
     })
 }
 
+fn submit_feedback_action(
+    conn: &mut Connection,
+    req: &ActionRequest,
+    goal_id: &str,
+    text: &str,
+    now: f64,
+) -> Result<(ActionResponse, Vec<UxEventBody>), ()> {
+    if parse_canonical_id(goal_id, Some(Kind::Goal)).is_err()
+        || req.item_id.is_some()
+        || req.expect.item_version.is_some()
+        || req.expect.blueprint.is_some()
+        || req.expect.merge_id.is_some()
+    {
+        return Ok((
+            crate::control::rejected(
+                req.request_id.clone(),
+                ErrorCode::BadRequest.as_str(),
+                MessageKey::ErrorBadRequest,
+            ),
+            Vec::new(),
+        ));
+    }
+    if let Some(target) = &req.target
+        && (target.kind != Kind::Goal || target.id != goal_id)
+    {
+        return Ok((
+            crate::control::rejected(
+                req.request_id.clone(),
+                ErrorCode::BadRequest.as_str(),
+                MessageKey::ErrorBadRequest,
+            ),
+            Vec::new(),
+        ));
+    }
+    if orch_store::user_version(conn).map_err(drop)? < 4 {
+        return Ok((refused(req), Vec::new()));
+    }
+    match submit_feedback(conn, goal_id, text, now).map_err(drop)? {
+        SubmitOutcome::Accepted(events) => Ok((
+            ActionResponse {
+                request_id: req.request_id.clone(),
+                status: ActionStatus::Done,
+                receipt: Some(events.receipt),
+                error: None,
+                challenge: None,
+                effects: Vec::new(),
+                result: None,
+            },
+            vec![events.receipt_event, events.banner_event],
+        )),
+        SubmitOutcome::InvalidInput => Ok((
+            crate::control::rejected(
+                req.request_id.clone(),
+                ErrorCode::BadRequest.as_str(),
+                MessageKey::ErrorBadRequest,
+            ),
+            Vec::new(),
+        )),
+        SubmitOutcome::GoalNotFound => Ok((
+            crate::control::rejected(
+                req.request_id.clone(),
+                ErrorCode::NotFound.as_str(),
+                MessageKey::ErrorNotFound,
+            ),
+            Vec::new(),
+        )),
+        SubmitOutcome::GoalNotActive => Ok((
+            crate::control::rejected(
+                req.request_id.clone(),
+                ErrorCode::Conflict.as_str(),
+                MessageKey::ErrorConflict,
+            ),
+            Vec::new(),
+        )),
+    }
+}
+
+fn parse_diagnosis_card_arg(args: &Map<String, Value>) -> Result<&str, WireError> {
+    if args.len() != 1 {
+        return Err(WireError::new(ErrorCode::BadRequest));
+    }
+    let Some(Value::String(id)) = args.get("card_id") else {
+        return Err(WireError::new(ErrorCode::BadRequest));
+    };
+    parse_canonical_id(id, Some(Kind::Card)).map_err(|_| WireError::new(ErrorCode::BadRequest))?;
+    Ok(id.as_str())
+}
+
+fn parse_proof_args(args: &Map<String, Value>) -> Result<ProofSelector<'_>, WireError> {
+    if let Some(Value::String(bundle_id)) = args.get("bundle_id") {
+        if args.len() != 1 || !valid_proof_id(bundle_id) {
+            return Err(WireError::new(ErrorCode::BadRequest));
+        }
+        return Ok(ProofSelector::Bundle(bundle_id.as_str()));
+    }
+    if let Some(Value::String(card_id)) = args.get("card_id") {
+        if args.len() != 1 || parse_canonical_id(card_id, Some(Kind::Card)).is_err() {
+            return Err(WireError::new(ErrorCode::BadRequest));
+        }
+        return Ok(ProofSelector::Card(card_id.as_str()));
+    }
+    if let Some(Value::String(goal_id)) = args.get("goal_id") {
+        if parse_canonical_id(goal_id, Some(Kind::Goal)).is_err() {
+            return Err(WireError::new(ErrorCode::BadRequest));
+        }
+        let milestone = match args.get("milestone") {
+            None => {
+                if args.len() != 1 {
+                    return Err(WireError::new(ErrorCode::BadRequest));
+                }
+                None
+            }
+            Some(val) => {
+                if args.len() != 2 {
+                    return Err(WireError::new(ErrorCode::BadRequest));
+                }
+                let m: Milestone = serde_json::from_value(val.clone())
+                    .map_err(|_| WireError::new(ErrorCode::BadRequest))?;
+                Some(m)
+            }
+        };
+        return Ok(ProofSelector::Goal(goal_id.as_str(), milestone));
+    }
+    Err(WireError::new(ErrorCode::BadRequest))
+}
+
+fn parse_proof_text_arg(args: &Map<String, Value>) -> Result<&str, WireError> {
+    if args.len() != 1 {
+        return Err(WireError::new(ErrorCode::BadRequest));
+    }
+    let Some(Value::String(id)) = args.get("artifact_id") else {
+        return Err(WireError::new(ErrorCode::BadRequest));
+    };
+    if parse_artifact_id(id).is_none() {
+        return Err(WireError::new(ErrorCode::BadRequest));
+    }
+    Ok(id.as_str())
+}
+
+fn diagnosis_routes_from_db(conn: &Connection) -> Vec<RouteOption> {
+    let Some(config) = crate::manager::apply::applied_config(conn) else {
+        return Vec::new();
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut routes = Vec::new();
+    for role in ["build", "tests", "fix"] {
+        for offering in config.role(role) {
+            if seen.insert(offering.id.clone()) {
+                routes.push(route_option(&offering.id, &offering.model_vendor));
+            }
+        }
+    }
+    routes
+}
+
+fn set_skill_excluded_action(
+    conn: &mut Connection,
+    req: &ActionRequest,
+    skill_id: &str,
+    excluded: bool,
+    now: f64,
+) -> Result<ActionResponse, ()> {
+    if parse_canonical_id(skill_id, Some(Kind::Skill)).is_err()
+        || req.item_id.is_some()
+        || req.expect.item_version.is_some()
+        || req.expect.blueprint.is_some()
+        || req.expect.merge_id.is_some()
+    {
+        return Ok(crate::control::rejected(
+            req.request_id.clone(),
+            ErrorCode::BadRequest.as_str(),
+            MessageKey::ErrorBadRequest,
+        ));
+    }
+    if let Some(target) = &req.target
+        && (target.kind != Kind::Skill || target.id != skill_id)
+    {
+        return Ok(crate::control::rejected(
+            req.request_id.clone(),
+            ErrorCode::BadRequest.as_str(),
+            MessageKey::ErrorBadRequest,
+        ));
+    }
+    if orch_store::user_version(conn).map_err(drop)? < 4 {
+        return Ok(refused(req));
+    }
+    let Some(_) = set_skill_excluded(conn, skill_id, excluded, now).map_err(drop)? else {
+        return Ok(crate::control::rejected(
+            req.request_id.clone(),
+            ErrorCode::NotFound.as_str(),
+            MessageKey::ErrorNotFound,
+        ));
+    };
+    Ok(ActionResponse {
+        request_id: req.request_id.clone(),
+        status: ActionStatus::Done,
+        receipt: None,
+        error: None,
+        challenge: None,
+        effects: Vec::new(),
+        result: None,
+    })
+}
+
 impl Handler for EngineHandler {
     fn query(
         &self,
@@ -1414,6 +2600,154 @@ impl Handler for EngineHandler {
                 };
                 let view = query_diff(&db_path, selector, path)?;
                 serde_json::to_value(view).map_err(|_| WireError::new(ErrorCode::Internal))
+            }
+            "skills" => {
+                if !args.is_empty() {
+                    return Err(WireError::new(ErrorCode::BadRequest));
+                }
+                if feed.is_none() {
+                    return Err(WireError::new(ErrorCode::Busy));
+                }
+                let cached = lock(&self.board.skills);
+                let skills = cached
+                    .as_ref()
+                    .ok_or_else(|| WireError::new(ErrorCode::Busy))?;
+                serde_json::to_value(skills).map_err(|_| WireError::new(ErrorCode::Internal))
+            }
+            "diagnosis" => {
+                let card_id = parse_diagnosis_card_arg(args)?;
+                if feed.is_none() {
+                    return Err(WireError::new(ErrorCode::Busy));
+                }
+                let db_path = {
+                    let cache = lock(&self.board.briefings);
+                    cache
+                        .as_ref()
+                        .ok_or_else(|| WireError::new(ErrorCode::Busy))?
+                        .db_path
+                        .clone()
+                };
+                drop(feed);
+                let Some(db_path) = db_path else {
+                    return Err(WireError::new(ErrorCode::NotFound));
+                };
+                let ro = orch_store::open_read_only(&db_path)
+                    .map_err(|_| WireError::new(ErrorCode::Internal))?;
+                let diff = query_diff(&db_path, DiffSelector::Card(card_id), None).ok();
+                let routes = diagnosis_routes_from_db(&ro);
+                let report = load_diagnosis(&ro, card_id, diff, routes)
+                    .map_err(|_| WireError::new(ErrorCode::Internal))?
+                    .ok_or_else(|| WireError::new(ErrorCode::NotFound))?;
+                serde_json::to_value(report).map_err(|_| WireError::new(ErrorCode::Internal))
+            }
+            "proof" => {
+                let selector = parse_proof_args(args)?;
+                if feed.is_none() {
+                    return Err(WireError::new(ErrorCode::Busy));
+                }
+                let db_path = {
+                    let cache = lock(&self.board.briefings);
+                    cache
+                        .as_ref()
+                        .ok_or_else(|| WireError::new(ErrorCode::Busy))?
+                        .db_path
+                        .clone()
+                };
+                drop(feed);
+                let Some(db_path) = db_path else {
+                    return Err(WireError::new(ErrorCode::NotFound));
+                };
+                let ro = orch_store::open_read_only(&db_path)
+                    .map_err(|_| WireError::new(ErrorCode::Internal))?;
+                let bundle = load_proof_bundle(&ro, selector)
+                    .map_err(|_| WireError::new(ErrorCode::Internal))?
+                    .ok_or_else(|| WireError::new(ErrorCode::NotFound))?;
+                serde_json::to_value(bundle).map_err(|_| WireError::new(ErrorCode::Internal))
+            }
+            "proof_text" => {
+                let artifact_id = parse_proof_text_arg(args)?;
+                if feed.is_none() {
+                    return Err(WireError::new(ErrorCode::Busy));
+                }
+                let db_path = {
+                    let cache = lock(&self.board.briefings);
+                    cache
+                        .as_ref()
+                        .ok_or_else(|| WireError::new(ErrorCode::Busy))?
+                        .db_path
+                        .clone()
+                };
+                drop(feed);
+                let Some(db_path) = db_path else {
+                    return Err(WireError::new(ErrorCode::NotFound));
+                };
+                let proof_root = self
+                    .board
+                    .state_root
+                    .clone()
+                    .or_else(|| db_path.parent().map(Path::to_path_buf))
+                    .ok_or_else(|| WireError::new(ErrorCode::NotFound))?;
+                let ro = orch_store::open_read_only(&db_path)
+                    .map_err(|_| WireError::new(ErrorCode::Internal))?;
+                let text =
+                    load_proof_text(&ro, &proof_root, artifact_id).map_err(|err| match err {
+                        ProofTextError::NotText => WireError::new(ErrorCode::BadRequest),
+                        ProofTextError::NotFound => WireError::new(ErrorCode::NotFound),
+                        ProofTextError::Store(_) => WireError::new(ErrorCode::Internal),
+                    })?;
+                serde_json::to_value(text).map_err(|_| WireError::new(ErrorCode::Internal))
+            }
+            "detect" => {
+                if !args.is_empty() {
+                    return Err(WireError::new(ErrorCode::BadRequest));
+                }
+                let at = feed
+                    .as_ref()
+                    .ok_or_else(|| WireError::new(ErrorCode::Busy))?
+                    .snapshot()
+                    .at;
+                let cached = lock(&self.board.detect).clone();
+                drop(feed);
+                let report = cached.unwrap_or_else(|| default_detect_report(at));
+                if !valid_detect_report(&report) {
+                    return Err(WireError::new(ErrorCode::Internal));
+                }
+                serde_json::to_value(report).map_err(|_| WireError::new(ErrorCode::Internal))
+            }
+            "orchestration" => {
+                if !args.is_empty() {
+                    return Err(WireError::new(ErrorCode::BadRequest));
+                }
+                if feed.is_none() {
+                    return Err(WireError::new(ErrorCode::Busy));
+                }
+                let cached = lock(&self.board.orchestration);
+                let view = cached
+                    .as_ref()
+                    .ok_or_else(|| WireError::new(ErrorCode::Busy))?;
+                serde_json::to_value(view).map_err(|_| WireError::new(ErrorCode::Internal))
+            }
+            "peek" => {
+                let (attempt_id, since_index) = parse_peek_args(args)?;
+                if feed.is_none() {
+                    return Err(WireError::new(ErrorCode::Busy));
+                }
+                drop(feed);
+                let view = lock(&self.board.peek_store)
+                    .peek_view(attempt_id, since_index)
+                    .ok_or_else(|| WireError::new(ErrorCode::NotFound))?;
+                serde_json::to_value(view).map_err(|_| WireError::new(ErrorCode::Internal))
+            }
+            "raw_log" => {
+                let (attempt_id, page) = parse_raw_log_args(args)?;
+                if feed.is_none() {
+                    return Err(WireError::new(ErrorCode::Busy));
+                }
+                drop(feed);
+                let page_view = lock(&self.board.peek_store)
+                    .raw_log_page(attempt_id, page)
+                    .ok_or_else(|| WireError::new(ErrorCode::NotFound))?;
+                serde_json::to_value(page_view).map_err(|_| WireError::new(ErrorCode::Internal))
             }
             _ => Err(WireError::new(ErrorCode::NotFound)),
         }
@@ -1588,6 +2922,41 @@ impl Desk {
     }
 }
 
+fn valid_harness_name(harness: &str) -> bool {
+    !harness.trim().is_empty() && !harness.chars().any(char::is_control)
+}
+
+fn default_detect_report(at: f64) -> DetectReport {
+    let platform = detect_platform();
+    let terminal = detect_terminal(None, None, &platform.os);
+    build_detect_report(DetectInputs {
+        at,
+        clis: Vec::new(),
+        docker: DockerDetect {
+            installed: false,
+            running: false,
+            version: None,
+            memory_gib: None,
+        },
+        git_ok: true,
+        python_ok: true,
+        platform,
+        terminal,
+        folder: FolderInfo {
+            path_display: ".".to_owned(),
+            kind: FolderKind::Empty,
+            default_branch: None,
+            dirty_files: None,
+            manifests: Vec::new(),
+            languages: Vec::new(),
+        },
+        locale: Locale::Ko,
+        loose_secret_accounts: Vec::new(),
+        agent_terminal: false,
+        tested_version_specs: BTreeMap::new(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::AtomicBool;
@@ -1599,6 +2968,13 @@ mod tests {
     use crate::peercheck::{PeerLevel, PeerVerdict};
 
     const SHORT: Duration = Duration::from_millis(60);
+
+    thread_local! {
+        /// Database loads (briefings, doctor report and skills, or the applied bundle) and
+        /// plans of the control folder that [`Board::publish`] made on this thread.
+        pub(super) static LOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        pub(super) static PLANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
 
     /// The manager's answer, publishing to `board` as the resident does.
     fn answer(
@@ -2005,6 +3381,192 @@ mod tests {
             fs::write(dir.path().join("routes.toml"), "not toml [").unwrap();
             board.publish(&conn, &facts, NOW + 31.0).unwrap();
             assert_eq!(shown(&board), None);
+        }
+
+        fn plans() -> usize {
+            super::PLANS.with(std::cell::Cell::get)
+        }
+
+        /// Puts `path`'s modification time `nanos` past a second long gone, so that only
+        /// what a test changes tells it apart. Its ctime is now, whatever this does.
+        fn age(path: &Path, nanos: u32) {
+            let at = UNIX_EPOCH + Duration::new(1_000_000_000, nanos);
+            fs::File::open(path).unwrap().set_modified(at).unwrap();
+        }
+
+        /// A control folder whose files are the user's alone and whose mtimes are all old.
+        fn aged_folder() -> tempfile::TempDir {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = folder(HOSTS, ROUTES);
+            fs::write(dir.path().join("policy.toml"), "# one\n").unwrap();
+            for name in [
+                "routes.toml",
+                "aliases.toml",
+                "hosts.toml",
+                "policy.toml",
+                "rubrics/default.md",
+            ] {
+                let path = dir.path().join(name);
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+                age(&path, 0);
+            }
+            age(&dir.path().join("rubrics"), 0);
+            age(dir.path(), 0);
+            dir
+        }
+
+        #[test]
+        fn a_publish_plans_the_folder_again_only_once_what_it_reads_may_have_changed() {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = aged_folder();
+            let path = |name: &str| dir.path().join(name);
+            let board = Board::reading(dir.path().to_owned(), Some("en_US.UTF-8".into()));
+            let conn = db();
+            let facts = EngineFacts::new("run-1", NOW);
+            let mut at = NOW;
+            // Publishes once: how many plans that took. The row is the folder's plan now.
+            let mut publish = || {
+                at += 1.0;
+                let before = plans();
+                board.publish(&conn, &facts, at).unwrap();
+                let now = plan(&conn, dir.path()).ok().filter(|p| p.changed);
+                assert_eq!(shown(&board), now.map(|p| p.hash));
+                plans() - before
+            };
+            assert_eq!(publish(), 1);
+            // Every ctime is recent until the window passes.
+            assert_eq!(publish(), 1);
+            std::thread::sleep(SETTLED + Duration::from_millis(200));
+            assert_eq!(publish(), 1);
+            assert_eq!(publish(), 0, "nothing changed: the plan kept");
+
+            // Written over in place, the same size, its time put back exactly: only its ctime
+            // moves, and it is planned again until that settles.
+            let rubric = path("rubrics/default.md");
+            let mtime = fs::metadata(&rubric).unwrap().modified().unwrap();
+            fs::write(&rubric, "y\n").unwrap();
+            fs::File::open(&rubric)
+                .unwrap()
+                .set_modified(mtime)
+                .unwrap();
+            assert_eq!(fs::metadata(&rubric).unwrap().modified().unwrap(), mtime);
+            assert_eq!(publish(), 1);
+            assert_eq!(publish(), 1, "its ctime has not settled");
+
+            // Written over in place, the same size: its time's nanoseconds move.
+            fs::write(path("policy.toml"), "# two\n").unwrap();
+            age(&path("policy.toml"), 1);
+            assert_eq!(publish(), 1);
+            // Another size, the same time.
+            fs::write(path("policy.toml"), "# three\n").unwrap();
+            age(&path("policy.toml"), 1);
+            assert_eq!(publish(), 1);
+            // Put in its place by a rename, the same size, mode and time.
+            fs::write(path("policy.new"), "# four!\n").unwrap();
+            fs::set_permissions(path("policy.new"), fs::Permissions::from_mode(0o600)).unwrap();
+            age(&path("policy.new"), 1);
+            fs::rename(path("policy.new"), path("policy.toml")).unwrap();
+            age(dir.path(), 0);
+            assert_eq!(publish(), 1);
+
+            // A rubric added, then removed, the folder's time put back each time.
+            fs::write(path("rubrics/extra.md"), "z\n").unwrap();
+            fs::set_permissions(path("rubrics/extra.md"), fs::Permissions::from_mode(0o600))
+                .unwrap();
+            age(&path("rubrics/extra.md"), 0);
+            age(&path("rubrics"), 0);
+            assert_eq!(publish(), 1);
+            fs::remove_file(path("rubrics/extra.md")).unwrap();
+            age(&path("rubrics"), 0);
+            assert_eq!(publish(), 1);
+
+            // Writable by its group: refused, no row; and back.
+            fs::set_permissions(path("policy.toml"), fs::Permissions::from_mode(0o620)).unwrap();
+            assert_eq!(publish(), 1);
+            assert_eq!(shown(&board), None);
+            fs::set_permissions(path("policy.toml"), fs::Permissions::from_mode(0o600)).unwrap();
+            assert_eq!(publish(), 1);
+            assert!(shown(&board).is_some());
+
+            // A time too recent to tell a later change apart: planned every time until it
+            // settles, so a change written within the same tick still shows.
+            let recent = std::time::SystemTime::now();
+            fs::File::open(path("policy.toml"))
+                .unwrap()
+                .set_modified(recent)
+                .unwrap();
+            assert_eq!(publish(), 1);
+            fs::write(path("policy.toml"), "# five!\n").unwrap();
+            fs::File::open(path("policy.toml"))
+                .unwrap()
+                .set_modified(recent)
+                .unwrap();
+            assert_eq!(publish(), 1);
+            assert_eq!(publish(), 1);
+        }
+
+        #[test]
+        fn a_kept_plan_keeps_the_time_it_was_first_shown() {
+            let dir = aged_folder();
+            let board = Board::reading(dir.path().to_owned(), Some("en_US.UTF-8".into()));
+            let mut conn = db();
+            let facts = EngineFacts::new("run-1", NOW);
+            let since = |board: &Board| {
+                let control = board.control.as_ref().unwrap();
+                lock(&control.shown).as_ref().map(|p| p.since)
+            };
+            std::thread::sleep(SETTLED + Duration::from_millis(200));
+            board.publish(&conn, &facts, NOW).unwrap();
+            assert_eq!(since(&board), Some(NOW));
+            let kept = plans();
+            board.publish(&conn, &facts, NOW + 30.0).unwrap();
+            assert_eq!(plans(), kept);
+            assert_eq!(since(&board), Some(NOW));
+            // Another plan while one is shown keeps its time, as a row that stays does.
+            let rubric = dir.path().join("rubrics/default.md");
+            fs::write(&rubric, "y\n").unwrap();
+            age(&rubric, 1);
+            board.publish(&conn, &facts, NOW + 40.0).unwrap();
+            assert_eq!(since(&board), Some(NOW));
+            // Applied, it is no row; a change after that starts a time of its own.
+            apply_now(&mut conn, &board, dir.path(), &facts, NOW + 50.0);
+            assert_eq!(since(&board), None);
+            board.publish(&conn, &facts, NOW + 55.0).unwrap();
+            assert_eq!(since(&board), None);
+            fs::write(&rubric, "z\n").unwrap();
+            age(&rubric, 2);
+            board.publish(&conn, &facts, NOW + 60.0).unwrap();
+            assert_eq!(since(&board), Some(NOW + 60.0));
+            board.publish(&conn, &facts, NOW + 70.0).unwrap();
+            assert_eq!(since(&board), Some(NOW + 60.0));
+        }
+
+        #[test]
+        fn an_apply_another_connection_commits_shows_at_the_next_publish() {
+            let f = super::Fixture::new();
+            let dir = aged_folder();
+            fs::write(
+                dir.path().join("policy.toml"),
+                "[quota]\nhuman_reserve_pct = 30\n",
+            )
+            .unwrap();
+            age(&dir.path().join("policy.toml"), 0);
+            let board = Board::reading(dir.path().to_owned(), Some("en_US.UTF-8".into()));
+            let conn = f.conn();
+            let facts = EngineFacts::new("run-1", NOW);
+            board.publish(&conn, &facts, NOW).unwrap();
+            let hash = plan(&conn, dir.path()).unwrap().hash;
+            assert_eq!(shown(&board), Some(hash.clone()));
+            assert_eq!(shown_settings(&board).0, 20);
+            let loads = super::loads();
+            board.publish(&conn, &facts, NOW + 1.0).unwrap();
+            assert_eq!(super::loads(), loads);
+            // `orch policy apply` from another process: only `data_version` moves here.
+            let mut other = f.conn();
+            crate::manager::apply::apply(&mut other, dir.path(), &hash, NOW + 2.0).unwrap();
+            board.publish(&conn, &facts, NOW + 3.0).unwrap();
+            assert_eq!(shown(&board), None);
+            assert_eq!(shown_settings(&board).0, 30);
         }
 
         fn set(
@@ -3074,6 +4636,13 @@ mod tests {
         assert_eq!(snapshot["seq"], 0);
         assert_eq!(
             handler.query("peek", &args, &peer()).unwrap_err().code,
+            ErrorCode::BadRequest
+        );
+        assert_eq!(
+            handler
+                .query("unknown_query", &args, &peer())
+                .unwrap_err()
+                .code,
             ErrorCode::NotFound
         );
     }
@@ -4406,5 +5975,226 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(missing.code, ErrorCode::NotFound);
+    }
+
+    #[test]
+    fn skills_query_and_actions_validate_args_item_version_and_schema_version() {
+        let f = Fixture::new();
+        let (handler, desk) = f.pair();
+
+        // Before first publish, skills query returns Busy.
+        assert_eq!(
+            handler
+                .query("skills", &Map::new(), &peer())
+                .unwrap_err()
+                .code,
+            ErrorCode::Busy
+        );
+
+        let skills_root = f._dir.path().join("skills");
+        let alpha_dir = skills_root.join("alpha");
+        std::fs::create_dir_all(&alpha_dir).unwrap();
+        std::fs::write(
+            alpha_dir.join("SKILL.md"),
+            "---\nname: alpha\ndescription: helper\n---\nFollow repo rules.\n",
+        )
+        .unwrap();
+
+        let mut conn = f.conn();
+        let synced = crate::skills::sync_skills(
+            &mut conn,
+            &[(orch_contract::SkillSource::Claude, skills_root)],
+            100.0,
+        )
+        .unwrap();
+        assert_eq!(synced.len(), 1);
+        let facts = EngineFacts::new("run-1", 100.0);
+        desk.board().publish(&conn, &facts, 100.0).unwrap();
+
+        // Non-empty args are rejected.
+        assert_eq!(
+            handler
+                .query(
+                    "skills",
+                    serde_json::json!({"extra": 1}).as_object().unwrap(),
+                    &peer(),
+                )
+                .unwrap_err()
+                .code,
+            ErrorCode::BadRequest
+        );
+
+        let got: Vec<PersonalSkill> =
+            serde_json::from_value(handler.query("skills", &Map::new(), &peer()).unwrap()).unwrap();
+        assert_eq!(got, synced);
+
+        let empty_expect = || orch_contract::Expect {
+            snapshot_seq: None,
+            item_version: None,
+            blueprint: None,
+            merge_id: None,
+        };
+
+        // Wrong item_id is rejected as bad_request.
+        let bad_item = ActionRequest::new(
+            "req-bad-item",
+            ActionParams::SkillsConfirm {
+                skill_ids: vec![synced[0].skill_id.clone()],
+                sha256s: vec![synced[0].sha256.clone()],
+            },
+            Some("skills_confirm:other".into()),
+            None,
+            empty_expect(),
+        );
+        let r = desk
+            .board()
+            .answer(&mut conn, &facts, &bad_item, 0, 101.0)
+            .unwrap();
+        assert_eq!(r.status, ActionStatus::Rejected);
+        assert_eq!(
+            r.error.as_ref().map(|e| e.code.as_str()),
+            Some("bad_request")
+        );
+
+        // Mismatched item_version returns Stale without confirming.
+        let stale_ver = ActionRequest::new(
+            "req-stale-ver",
+            ActionParams::SkillsConfirm {
+                skill_ids: vec![synced[0].skill_id.clone()],
+                sha256s: vec![synced[0].sha256.clone()],
+            },
+            Some("skills_confirm:scan".into()),
+            None,
+            orch_contract::Expect {
+                item_version: Some(99),
+                ..empty_expect()
+            },
+        );
+        let r = desk
+            .board()
+            .answer(&mut conn, &facts, &stale_ver, 0, 102.0)
+            .unwrap();
+        assert_eq!(r.status, ActionStatus::Stale);
+        assert!(r.error.is_none());
+
+        // Missing skill_id on SkillSetExcluded returns Rejected(not_found).
+        let missing_excl = ActionRequest::new(
+            "req-missing-excl",
+            ActionParams::SkillSetExcluded {
+                skill_id: "K99".into(),
+                excluded: true,
+            },
+            None,
+            Some(orch_contract::TargetRef::new(Kind::Skill, "K99").unwrap()),
+            empty_expect(),
+        );
+        let r = desk
+            .board()
+            .answer(&mut conn, &facts, &missing_excl, 0, 103.0)
+            .unwrap();
+        assert_eq!(r.status, ActionStatus::Rejected);
+        assert_eq!(r.error.as_ref().map(|e| e.code.as_str()), Some("not_found"));
+
+        // Schema 3 DB serves empty catalog and refuses skill actions.
+        let dir_v3 = tempfile::tempdir().unwrap();
+        let mut conn_v3 = orch_store::open(dir_v3.path().join("v3.db")).unwrap();
+        orch_store::migrate_to(&mut conn_v3, 3).unwrap();
+        let (h_v3, d_v3) = Desk::pair(dir_v3.path().join("stop"), || 100.0);
+        let facts_v3 = EngineFacts::new("run-v3", 100.0);
+        d_v3.board().publish(&conn_v3, &facts_v3, 100.0).unwrap();
+        let empty: Vec<PersonalSkill> =
+            serde_json::from_value(h_v3.query("skills", &Map::new(), &peer()).unwrap()).unwrap();
+        assert!(empty.is_empty());
+        let refused_act = ActionRequest::new(
+            "req-v3-excl",
+            ActionParams::SkillSetExcluded {
+                skill_id: "K1".into(),
+                excluded: true,
+            },
+            None,
+            None,
+            empty_expect(),
+        );
+        let r_v3 = d_v3
+            .board()
+            .answer(&mut conn_v3, &facts_v3, &refused_act, 0, 101.0)
+            .unwrap();
+        assert_eq!(r_v3.status, ActionStatus::Rejected);
+        assert_eq!(
+            r_v3.error.as_ref().map(|e| e.code.as_str()),
+            Some("refused")
+        );
+    }
+
+    /// Writes the read `away` briefing `B{n}`, created at `n`.
+    fn insert_briefing(conn: &mut Connection, n: u32) {
+        let id = format!("B{n}");
+        let b = sample_briefing(&id, orch_contract::BriefingScope::Away, None, 1.0, 2.0);
+        orch_store::write(conn, |tx| {
+            orch_store::v4::insert_briefing(
+                tx,
+                &orch_store::v4::BriefingRow {
+                    id,
+                    scope: "away".into(),
+                    goal_id: None,
+                    period_from: 1.0,
+                    period_to: 2.0,
+                    payload: serde_json::to_value(&b).unwrap(),
+                    read_at: Some(3.0),
+                    created_at: f64::from(n),
+                },
+            )
+        })
+        .unwrap();
+    }
+
+    /// The ids of the briefings `board` keeps, newest first.
+    fn kept_briefings(board: &Board) -> Vec<String> {
+        let cache = lock(&board.briefings);
+        let recent = &cache.as_ref().expect("published").recent;
+        recent.iter().map(|b| b.briefing_id.clone()).collect()
+    }
+
+    fn loads() -> usize {
+        LOADS.with(std::cell::Cell::get)
+    }
+
+    #[test]
+    fn a_publish_loads_the_database_again_only_once_it_was_written() {
+        let f = Fixture::new();
+        let board = Board::new();
+        let mut conn = f.conn();
+        let facts = EngineFacts::new("run-1", 1_000.0);
+        insert_briefing(&mut conn, 1);
+        board.publish(&conn, &facts, 1_000.0).unwrap();
+        assert_eq!(kept_briefings(&board), ["B1"]);
+        let loaded = loads();
+        board.publish(&conn, &facts, 1_001.0).unwrap();
+        assert_eq!(loads(), loaded, "nothing written: nothing loaded");
+        // Written on the manager's own connection: `total_changes` moves.
+        insert_briefing(&mut conn, 2);
+        board.publish(&conn, &facts, 1_002.0).unwrap();
+        assert_eq!(kept_briefings(&board), ["B2", "B1"]);
+        // Committed by another connection: `data_version` moves.
+        insert_briefing(&mut f.conn(), 3);
+        board.publish(&conn, &facts, 1_003.0).unwrap();
+        assert_eq!(kept_briefings(&board), ["B3", "B2", "B1"]);
+        let loaded = loads();
+        board.publish(&conn, &facts, 1_004.0).unwrap();
+        assert_eq!(loads(), loaded);
+        assert_eq!(kept_briefings(&board), ["B3", "B2", "B1"]);
+    }
+
+    #[test]
+    fn a_publish_from_another_database_file_loads_that_file() {
+        let (one, two) = (Fixture::new(), Fixture::new());
+        insert_briefing(&mut two.conn(), 1);
+        let board = Board::new();
+        let facts = EngineFacts::new("run-1", 1_000.0);
+        // New connections to two files can count alike: the file tells them apart.
+        board.publish(&one.conn(), &facts, 1_000.0).unwrap();
+        assert!(kept_briefings(&board).is_empty());
+        board.publish(&two.conn(), &facts, 1_000.0).unwrap();
+        assert_eq!(kept_briefings(&board), ["B1"]);
     }
 }

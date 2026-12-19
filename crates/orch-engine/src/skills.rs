@@ -277,46 +277,84 @@ pub fn sync_skills(
     }
     let scanned = scan_roots(roots);
     let root_prefixes: Vec<PathBuf> = roots.iter().map(|(_, p)| p.clone()).collect();
+    struct ExistingSkillRow {
+        id: String,
+        name: String,
+        source_kind: String,
+        sha256: String,
+        confirmed_sha256: Option<String>,
+        state: String,
+        size_bytes: i64,
+        host_only_hint_json: Option<String>,
+        updated_at: f64,
+    }
     orch_store::write(conn, |tx| {
-        let mut by_path: HashMap<String, (String, Option<String>, String)> = HashMap::new();
+        let mut by_path: HashMap<String, ExistingSkillRow> = HashMap::new();
         let mut max_id: u64 = 0;
         {
-            let mut stmt =
-                tx.prepare("SELECT id, path, confirmed_sha256, state FROM personal_skills")?;
+            let mut stmt = tx.prepare(
+                "SELECT id, path, name, source_kind, sha256, confirmed_sha256, state, \
+                 size_bytes, host_only_hint_json, updated_at FROM personal_skills",
+            )?;
             let rows = stmt.query_map([], |row| {
                 Ok((
-                    row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
-                    row.get::<_, Option<String>>(2)?,
-                    row.get::<_, String>(3)?,
+                    ExistingSkillRow {
+                        id: row.get(0)?,
+                        name: row.get(2)?,
+                        source_kind: row.get(3)?,
+                        sha256: row.get(4)?,
+                        confirmed_sha256: row.get(5)?,
+                        state: row.get(6)?,
+                        size_bytes: row.get(7)?,
+                        host_only_hint_json: row.get(8)?,
+                        updated_at: row.get(9)?,
+                    },
                 ))
             })?;
             for item in rows {
-                let (id, path, confirmed_sha256, state) = item?;
-                if let Ok((_, num)) = parse_id(&id, Some(Kind::Skill)) {
+                let (path, existing) = item?;
+                if let Ok((_, num)) = parse_id(&existing.id, Some(Kind::Skill)) {
                     max_id = max_id.max(num);
                 }
-                by_path.insert(path, (id, confirmed_sha256, state));
+                by_path.insert(path, existing);
             }
         }
         let mut active_paths = HashSet::new();
         for item in &scanned {
             active_paths.insert(item.path.as_str());
-            let (id, confirmed_sha256, state) =
-                if let Some((prev_id, prev_confirmed, prev_state)) = by_path.get(&item.path) {
-                    let next_state = if prev_state == SkillState::Disabled.as_str() {
+            let hint_value = item
+                .host_only_hint
+                .as_ref()
+                .map(|m| serde_json::to_value(m).map_err(|_| StoreError::Invalid("invalid hint")))
+                .transpose()?;
+            let hint_json = hint_value
+                .as_ref()
+                .map(|v| serde_json::to_string(v).map_err(|_| StoreError::Invalid("invalid hint")))
+                .transpose()?;
+            let (id, confirmed_sha256, state, updated_at) =
+                if let Some(prev) = by_path.get(&item.path) {
+                    let next_state = if prev.state == SkillState::Disabled.as_str() {
                         SkillState::Disabled
-                    } else if prev_confirmed.as_deref() == Some(item.sha256.as_str()) {
+                    } else if prev.confirmed_sha256.as_deref() == Some(item.sha256.as_str()) {
                         SkillState::Confirmed
-                    } else if prev_confirmed.is_some() {
+                    } else if prev.confirmed_sha256.is_some() {
                         SkillState::Changed
                     } else {
                         SkillState::Pending
                     };
+                    let unchanged = prev.name == item.name
+                        && prev.source_kind == item.source.as_str()
+                        && prev.sha256 == item.sha256
+                        && prev.state == next_state.as_str()
+                        && prev.size_bytes == item.size_bytes
+                        && prev.host_only_hint_json == hint_json
+                        && prev.updated_at.is_finite();
                     (
-                        prev_id.clone(),
-                        prev_confirmed.clone(),
+                        prev.id.clone(),
+                        prev.confirmed_sha256.clone(),
                         next_state.as_str().to_owned(),
+                        if unchanged { prev.updated_at } else { now },
                     )
                 } else {
                     max_id += 1;
@@ -324,13 +362,9 @@ pub fn sync_skills(
                         format!("K{max_id}"),
                         None,
                         SkillState::Pending.as_str().to_owned(),
+                        now,
                     )
                 };
-            let hint_value = item
-                .host_only_hint
-                .as_ref()
-                .map(|m| serde_json::to_value(m).map_err(|_| StoreError::Invalid("invalid hint")))
-                .transpose()?;
             v4::upsert_personal_skill(
                 tx,
                 &v4::PersonalSkillRow {
@@ -343,20 +377,97 @@ pub fn sync_skills(
                     state,
                     size_bytes: item.size_bytes,
                     host_only_hint: hint_value,
-                    updated_at: now,
+                    updated_at,
                 },
             )?;
         }
-        for (path, (id, _, _)) in &by_path {
+        for (path, existing) in &by_path {
             if !active_paths.contains(path.as_str())
                 && root_prefixes.iter().any(|r| Path::new(path).starts_with(r))
             {
-                tx.execute("DELETE FROM personal_skills WHERE id = ?1", [id])?;
+                tx.execute("DELETE FROM personal_skills WHERE id = ?1", [&existing.id])?;
             }
         }
         Ok(())
     })?;
     list_catalog(conn)
+}
+
+/// Summary of pending/changed personal skills awaiting human confirmation (`skills_confirm:scan`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PendingSkillsSummary {
+    pub new_count: i64,
+    pub changed_count: i64,
+    pub created_at: f64,
+}
+
+/// Summarize valid `pending` and `changed` personal skills for the `skills_confirm:scan` FYI
+/// to-do row, using the same row validation as [`list_catalog`]. Returns `Ok(None)` on schema
+/// 1–3 databases or when no valid skill needs confirmation.
+///
+/// # Errors
+/// Propagates SQLite database errors.
+pub fn pending_summary(conn: &Connection) -> Result<Option<PendingSkillsSummary>, StoreError> {
+    if orch_store::user_version(conn)? < 4 {
+        return Ok(None);
+    }
+    let mut stmt = conn.prepare(
+        "SELECT id, source_kind, sha256, state, size_bytes, host_only_hint_json, updated_at \
+         FROM personal_skills ORDER BY id",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,
+            row.get::<_, i64>(4)?,
+            row.get::<_, Option<String>>(5)?,
+            row.get::<_, f64>(6)?,
+        ))
+    })?;
+    let mut seen_ids = HashSet::new();
+    let mut new_count: i64 = 0;
+    let mut changed_count: i64 = 0;
+    let mut earliest: Option<f64> = None;
+    for item in rows {
+        let (id, source_raw, sha256, state_raw, size_bytes, hint_raw, updated_at) = item?;
+        let Ok((_, num)) = parse_id(&id, Some(Kind::Skill)) else {
+            continue;
+        };
+        if !seen_ids.insert(num)
+            || size_bytes < 0
+            || sha256.len() != 64
+            || !sha256.bytes().all(|b| b.is_ascii_hexdigit())
+            || parse_skill_source(&source_raw).is_none()
+        {
+            continue;
+        }
+        let Some(state) = parse_skill_state(&state_raw) else {
+            continue;
+        };
+        if let Some(raw) = hint_raw
+            && serde_json::from_str::<MessageRef>(&raw).is_err()
+        {
+            continue;
+        }
+        match state {
+            SkillState::Pending => new_count += 1,
+            SkillState::Changed => changed_count += 1,
+            _ => continue,
+        }
+        if updated_at.is_finite() {
+            earliest = Some(earliest.map_or(updated_at, |cur| cur.min(updated_at)));
+        }
+    }
+    if new_count == 0 && changed_count == 0 {
+        return Ok(None);
+    }
+    Ok(Some(PendingSkillsSummary {
+        new_count,
+        changed_count,
+        created_at: earliest.unwrap_or(0.0),
+    }))
 }
 
 /// Read the personal-skill catalog for `ux_query("skills", {})`, isolating any corrupted row

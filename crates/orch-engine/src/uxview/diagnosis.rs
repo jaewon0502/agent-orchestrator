@@ -10,11 +10,13 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use orch_contract::ids::{Kind, parse_id};
 use orch_contract::{
     ActionKind, ActionSpec, AttemptBrief, AttemptMode, ChoiceOption, DiffView, DisplayText,
-    FailureDiagnosis, HoldKind, MessageKey, MessageRef, Outcome, ParamSpec, PlainMessageRef,
-    PremiseReport, RouteOption, Scalar, TextOrigin, VerdictValue,
+    FailureDiagnosis, HoldKind, JudgeDiversity, MessageKey, MessageRef, ModelConfidence, ModelInfo,
+    Outcome, ParamSpec, PlainMessageRef, PremiseReport, RouteOption, Scalar, TextOrigin,
+    VerdictValue,
 };
 use orch_store::read::{self, CardFilter};
 use orch_store::{Connection, StoreError};
+use serde_json::Value;
 
 use super::shown;
 use crate::diff::valid_relative_path;
@@ -398,6 +400,388 @@ pub fn blocked_dependents(conn: &Connection, card_id: &str) -> Result<i64, Store
         }
     }
     Ok(i64::try_from(visited.len()).unwrap_or(i64::MAX))
+}
+
+fn parse_json_enum<T: serde::de::DeserializeOwned>(raw: &str) -> Option<T> {
+    serde_json::from_value(Value::String(raw.to_owned())).ok()
+}
+
+struct OfferingMeta {
+    harness: String,
+    model_alias: String,
+    model: String,
+    effort: Option<String>,
+    model_vendor: String,
+}
+
+fn load_offerings_map(conn: &Connection) -> Result<HashMap<String, OfferingMeta>, StoreError> {
+    let mut stmt = conn
+        .prepare("SELECT id, harness, model_alias, model, effort, model_vendor FROM offerings")?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            OfferingMeta {
+                harness: r.get(1)?,
+                model_alias: r.get(2)?,
+                model: r.get(3)?,
+                effort: r.get(4)?,
+                model_vendor: r.get(5)?,
+            },
+        ))
+    })?;
+    let mut map = HashMap::new();
+    for row in rows {
+        let (id, meta) = row?;
+        map.insert(id, meta);
+    }
+    Ok(map)
+}
+
+fn infer_vendor_harness(offering_id: &str, routes: &[RouteOption]) -> (String, String) {
+    let first_seg = offering_id
+        .split(['.', ':', '/', '-'])
+        .next()
+        .filter(|s| !s.is_empty());
+    if let Some(route) = routes.iter().find(|r| r.offering_id == offering_id) {
+        let harness = first_seg.unwrap_or("worker").to_owned();
+        return (route.vendor.clone(), harness);
+    }
+    let lower = offering_id.to_ascii_lowercase();
+    if lower.starts_with("claude") || lower.starts_with("anthropic") {
+        ("anthropic".to_owned(), "claude".to_owned())
+    } else if lower.starts_with("codex") || lower.starts_with("openai") {
+        ("openai".to_owned(), "codex".to_owned())
+    } else if lower.starts_with("gemini") || lower.starts_with("agy") || lower.starts_with("google")
+    {
+        ("google".to_owned(), "gemini".to_owned())
+    } else {
+        let tok = first_seg.unwrap_or("unknown");
+        (tok.to_owned(), tok.to_owned())
+    }
+}
+
+fn model_info_for_attempt(
+    offering_id: &str,
+    offering: Option<&OfferingMeta>,
+    reported: Option<String>,
+    served: Option<String>,
+    routes: &[RouteOption],
+) -> ModelInfo {
+    let (vendor, harness, alias, requested, effort) = if let Some(off) = offering {
+        (
+            off.model_vendor.clone(),
+            off.harness.clone(),
+            (!off.model_alias.trim().is_empty()).then(|| off.model_alias.clone()),
+            (!off.model.trim().is_empty()).then(|| off.model.clone()),
+            off.effort
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+        )
+    } else {
+        let (v, h) = infer_vendor_harness(offering_id, routes);
+        (v, h, None, None, None)
+    };
+    let reported_clean = reported
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let served_vec: Vec<String> = served
+        .into_iter()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let confidence = if !served_vec.is_empty() {
+        ModelConfidence::ServedConfirmed
+    } else if reported_clean.is_some() {
+        ModelConfidence::CliReported
+    } else if requested.is_some() {
+        ModelConfidence::Requested
+    } else {
+        ModelConfidence::Unknown
+    };
+    let mismatch = match requested.as_deref() {
+        Some(req_model) if !served_vec.is_empty() => served_vec.iter().any(|s| s != req_model),
+        _ => false,
+    };
+    ModelInfo {
+        harness,
+        cli_version: None,
+        vendor,
+        alias,
+        requested,
+        reported: reported_clean,
+        served: served_vec,
+        confidence,
+        effort,
+        mismatch,
+    }
+}
+
+fn load_attempt_v4_meta(
+    conn: &Connection,
+    attempt_id: &str,
+    has_v4: bool,
+) -> (AttemptMode, Option<String>, Option<PremiseReport>) {
+    if !has_v4 {
+        return (AttemptMode::Normal, None, None);
+    }
+    let row: Option<(Option<String>, Option<String>, Option<String>)> = conn
+        .query_row(
+            "SELECT mode, reported_model, premise_json FROM attempts WHERE id = ?1",
+            [attempt_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .ok();
+    let Some((mode_raw, reported, premise_raw)) = row else {
+        return (AttemptMode::Normal, None, None);
+    };
+    let mode = mode_raw
+        .as_deref()
+        .and_then(parse_json_enum)
+        .unwrap_or(AttemptMode::Normal);
+    let premise = premise_raw
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<PremiseReport>(raw).ok());
+    (mode, reported, premise)
+}
+
+struct VerdictSummary {
+    verdict: Option<VerdictValue>,
+    verdict_model: Option<ModelInfo>,
+    diversity: Option<JudgeDiversity>,
+    finding_kind: Option<String>,
+    notes: Vec<String>,
+    findings_count: i64,
+}
+
+fn load_latest_verdict(
+    conn: &Connection,
+    attempt_id: &str,
+    offerings: &HashMap<String, OfferingMeta>,
+    routes: &[RouteOption],
+) -> Result<Option<VerdictSummary>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT verifier_offering, served_model, diversity, verdict, findings \
+         FROM verdicts \
+         WHERE attempt_id = ?1 \
+         ORDER BY created_at DESC, rowid DESC \
+         LIMIT 1",
+    )?;
+    let mut rows = stmt.query([attempt_id])?;
+    let Some(row) = rows.next()? else {
+        return Ok(None);
+    };
+    let verifier_offering: String = row.get(0)?;
+    let served_model: Option<String> = row.get(1)?;
+    let diversity_raw: String = row.get(2)?;
+    let verdict_raw: String = row.get(3)?;
+    let findings_raw: String = row.get(4)?;
+
+    let verdict = parse_json_enum::<VerdictValue>(&verdict_raw);
+    let diversity = parse_json_enum::<JudgeDiversity>(&diversity_raw);
+    let verdict_model = Some(model_info_for_attempt(
+        &verifier_offering,
+        offerings.get(&verifier_offering),
+        None,
+        served_model,
+        routes,
+    ));
+
+    let mut notes = Vec::new();
+    let mut finding_kind = None;
+    let mut findings_count = 0i64;
+    if let Ok(Value::Array(items)) = serde_json::from_str::<Value>(&findings_raw) {
+        findings_count = i64::try_from(items.len()).unwrap_or(i64::MAX);
+        for item in items {
+            match item {
+                Value::String(text) => {
+                    if !text.trim().is_empty() {
+                        notes.push(text);
+                    }
+                }
+                Value::Object(map) => {
+                    if finding_kind.is_none() {
+                        finding_kind = ["kind", "category", "code", "rule_id"]
+                            .into_iter()
+                            .find_map(|k| map.get(k).and_then(Value::as_str))
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned);
+                    }
+                    if let Some(note) = ["message", "summary", "detail", "reason"]
+                        .into_iter()
+                        .find_map(|k| map.get(k).and_then(Value::as_str))
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        notes.push(note.to_owned());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    Ok(Some(VerdictSummary {
+        verdict,
+        verdict_model,
+        diversity,
+        finding_kind,
+        notes,
+        findings_count,
+    }))
+}
+
+/// Synthesize a [`FailureDiagnosis`] directly from SQLite for a held card
+/// (`ux_query("diagnosis", {card_id})`). Returns `Ok(None)` when the card does not exist or is
+/// not currently `held`.
+///
+/// # Errors
+/// Propagates SQLite errors.
+pub fn load_diagnosis(
+    conn: &Connection,
+    card_id: &str,
+    diff: Option<DiffView>,
+    routes: Vec<RouteOption>,
+) -> Result<Option<FailureDiagnosis>, StoreError> {
+    let Some(card) = read::get_card(conn, card_id)? else {
+        return Ok(None);
+    };
+    if card.state != "held" {
+        return Ok(None);
+    }
+    let lineage = read::get_lineage(conn, &card.lineage_id)?;
+    let hold_kind = match card.hold_kind.as_deref().and_then(parse_json_enum) {
+        Some(kind) => kind,
+        None if lineage.as_ref().is_some_and(|l| l.held) => HoldKind::Strikes,
+        None => HoldKind::CardProblem,
+    };
+    let strikes = lineage.as_ref().map_or(0, |l| l.strikes);
+    let has_v4 = orch_store::user_version(conn)? >= 4;
+    let offerings = load_offerings_map(conn)?;
+
+    let raw_attempts = read::list_attempts_for_card(conn, card_id)?;
+    let mut attempts = Vec::with_capacity(raw_attempts.len());
+    let mut verdict_finding_kinds = BTreeMap::new();
+    let mut judge_notes = Vec::new();
+    let mut latest_verdict_findings = 0i64;
+    let mut log_tail = Vec::new();
+    let mut premise_report = None;
+    let mut fallback_base_short = None;
+
+    for row in &raw_attempts {
+        if fallback_base_short.is_none() && !row.base_sha.trim().is_empty() {
+            fallback_base_short = Some(row.base_sha.chars().take(7).collect::<String>());
+        }
+        let (mode, reported, premise) = load_attempt_v4_meta(conn, &row.id, has_v4);
+        if let Some(p) = premise
+            && p.card_id == card_id
+        {
+            premise_report = Some(p);
+        }
+        let verdict_info = load_latest_verdict(conn, &row.id, &offerings, &routes)?;
+        if let Some(v) = &verdict_info {
+            if let Some(kind) = &v.finding_kind {
+                verdict_finding_kinds.insert(row.id.clone(), kind.clone());
+            }
+            judge_notes.extend(v.notes.iter().cloned());
+            latest_verdict_findings = v.findings_count;
+        }
+        if let Some(reason) = row
+            .reason
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            log_tail.push(reason.to_owned());
+        }
+        let outcome = row
+            .outcome
+            .as_deref()
+            .and_then(parse_json_enum)
+            .unwrap_or(Outcome::TaskFail);
+        let duration_s = match row.ended_at {
+            Some(end) if end.is_finite() && row.started_at.is_finite() && end >= row.started_at => {
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                {
+                    (end - row.started_at).round() as u64
+                }
+            }
+            _ => 0,
+        };
+        let check_stage = if !matches!(outcome, Outcome::Succeeded | Outcome::NegativeResult) {
+            row.reason
+                .as_deref()
+                .and_then(|r| r.split([':', ' ']).next())
+                .map(str::trim)
+                .filter(|s| {
+                    matches!(
+                        *s,
+                        "acceptance"
+                            | "full_test"
+                            | "lint"
+                            | "typecheck"
+                            | "import_boundary"
+                            | "unused"
+                            | "scope"
+                            | "proof"
+                    )
+                })
+                .map(str::to_owned)
+        } else {
+            None
+        };
+        attempts.push(AttemptBrief {
+            attempt_id: row.id.clone(),
+            route: row.offering_id.clone(),
+            model: model_info_for_attempt(
+                &row.offering_id,
+                offerings.get(&row.offering_id),
+                reported,
+                row.served_model.clone(),
+                &routes,
+            ),
+            outcome,
+            check_stage,
+            failed_tests: Vec::new(),
+            verdict: verdict_info.as_ref().and_then(|v| v.verdict),
+            verdict_model: verdict_info.as_ref().and_then(|v| v.verdict_model.clone()),
+            diversity: verdict_info.as_ref().and_then(|v| v.diversity),
+            started_at: row.started_at,
+            duration_s,
+            mode,
+        });
+    }
+
+    let diff = diff.unwrap_or_else(|| DiffView {
+        base_short: fallback_base_short.unwrap_or_else(|| "none".to_owned()),
+        head_short: "none".to_owned(),
+        files: Vec::new(),
+        truncated: false,
+    });
+    let blocked = blocked_dependents(conn, card_id)?;
+
+    let report = failure_diagnosis(DiagnosisInputs {
+        card_id: card.id,
+        lineage_id: card.lineage_id,
+        lineage_slug: card.slug,
+        hold_kind,
+        strikes,
+        attempts,
+        verdict_finding_kinds,
+        judge_notes,
+        latest_verdict_findings,
+        diff,
+        protected_edits: 0,
+        log_tail,
+        routes,
+        blocked_dependents: blocked,
+        premise_report,
+    });
+    Ok(valid_diagnosis(&report).then_some(report))
 }
 
 /// Validate that `report` satisfies every contract invariant enforced by `orch-tui`
@@ -902,5 +1286,57 @@ mod tests {
         // C00002 (direct) + C00003 (transitive via unfinished C00002); C00004 is merged so C00005 is not blocked.
         assert_eq!(blocked_dependents(&conn, "C00001").unwrap(), 2);
         assert_eq!(blocked_dependents(&conn, "C00999").unwrap(), 0);
+    }
+
+    #[test]
+    fn mismatch_triggers_only_on_confirmed_served_model_not_cli_reported() {
+        let offering = OfferingMeta {
+            harness: "codex".into(),
+            model_alias: "default".into(),
+            model: "model-a".into(),
+            effort: Some("high".into()),
+            model_vendor: "openai".into(),
+        };
+
+        // 1. CLI reported differs from requested, but served_model is NULL -> CliReported, mismatch=false.
+        let rep_only = model_info_for_attempt(
+            "codex.local.default.high",
+            Some(&offering),
+            Some("model-b".into()),
+            None,
+            &[],
+        );
+        assert_eq!(rep_only.requested.as_deref(), Some("model-a"));
+        assert_eq!(rep_only.reported.as_deref(), Some("model-b"));
+        assert!(rep_only.served.is_empty());
+        assert_eq!(rep_only.confidence, ModelConfidence::CliReported);
+        assert!(
+            !rep_only.mismatch,
+            "mismatch must stay false without confirmed served model"
+        );
+
+        // 2. Confirmed served model differs from requested -> ServedConfirmed, mismatch=true.
+        let served_diff = model_info_for_attempt(
+            "codex.local.default.high",
+            Some(&offering),
+            Some("model-b".into()),
+            Some("model-b".into()),
+            &[],
+        );
+        assert_eq!(served_diff.requested.as_deref(), Some("model-a"));
+        assert_eq!(served_diff.served, vec!["model-b"]);
+        assert_eq!(served_diff.confidence, ModelConfidence::ServedConfirmed);
+        assert!(served_diff.mismatch);
+
+        // 3. Confirmed served model matches requested -> ServedConfirmed, mismatch=false.
+        let served_same = model_info_for_attempt(
+            "codex.local.default.high",
+            Some(&offering),
+            Some("model-a".into()),
+            Some("model-a".into()),
+            &[],
+        );
+        assert_eq!(served_same.confidence, ModelConfidence::ServedConfirmed);
+        assert!(!served_same.mismatch);
     }
 }

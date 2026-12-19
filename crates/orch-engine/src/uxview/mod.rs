@@ -13,6 +13,8 @@ pub mod diagnosis;
 mod diff;
 pub mod doctor;
 mod feed;
+pub mod orchestration;
+pub mod peek;
 pub mod settings;
 mod snapshot;
 mod todo;

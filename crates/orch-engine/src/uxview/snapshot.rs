@@ -5,13 +5,13 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 
 use orch_contract::{
-    BriefingScope, CONTRACT_VERSION, CardRow, CardState, CommanderState, CommanderView, Counters,
-    DisplayText, EngineHealth, EngineState, GoalPhase, GoalRow, HoldBrief, HoldKind, LandingTarget,
-    LeaseState, MessageRef, OrchestrationView, PlaybookKind, Snapshot, StopState, TextOrigin,
-    VerifyShare,
+    ArtifactForm, AttemptMode, BriefingScope, CONTRACT_VERSION, CardRow, CardState, CommanderState,
+    CommanderView, Counters, DisplayText, EngineHealth, EngineState, GoalPhase, GoalRow, HoldBrief,
+    HoldKind, LandingTarget, LeaseState, MessageRef, Milestone, OrchestrationView, PlaybookKind,
+    RecoveryBanner, Snapshot, StopState, TextOrigin, VerifyShare,
 };
 use orch_store::read::{self, AttemptRow, CardFilter, LineageRow, StopRow};
-use orch_store::{Connection, StoreError, notices, work};
+use orch_store::{Connection, StoreError, notices, v4, work};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
@@ -87,7 +87,14 @@ pub fn snapshot(
     versions: &mut TodoVersions,
 ) -> Result<Snapshot, SnapshotError> {
     let stops = read::active_stops(conn)?;
-    let paused_since = paused_since(conn, facts)?;
+    let pause_info = pause_info(conn, facts)?;
+    let engine_health = engine(facts, &stops, pause_info);
+    // Project RecoveryBanner and `goal.interrupted` when a foreground lease-loss pause has been
+    // durably recorded in `kv` and is not overridden by a full stop or human pause.
+    let lease_lost_recovery = pause_info.is_some_and(|p| p.lease_lost)
+        && engine_health.state == EngineState::Paused
+        && engine_health.paused_reason.as_deref() == Some("lease_lost");
+    let has_v4 = orch_store::user_version(conn)? >= 4;
     let all = read::list_cards(conn, CardFilter::default())?;
     let cards: Vec<Card<'_>> = all.iter().filter_map(Card::of).collect();
     let goals = read::list_goals(conn, None, None)?;
@@ -98,17 +105,41 @@ pub fn snapshot(
     let snap_briefings = super::briefing::load_snapshot_briefings(conn)?;
     // Every goal this program can read: §27.1 bounds only the cards, and no event removes a goal
     // (§27.6), so a goal a snapshot has stays in every later one.
-    let goal_rows: Vec<GoalRow> = goals
+    let mut goal_rows = Vec::with_capacity(goals.len());
+    for g in &goals {
+        let Some(state) = GoalState::parse(&g.state) else {
+            continue;
+        };
+        let meta = if has_v4 {
+            v4::get_goal_v4_meta(conn, &g.id)?
+        } else {
+            None
+        };
+        let actual_verify_share = if has_v4 {
+            verify_share_actual(conn, &g.id)?
+        } else {
+            None
+        };
+        let preview_ready = if has_v4 {
+            has_passing_m1_proof(conn, &g.id)?
+        } else {
+            false
+        };
+        goal_rows.push(goal_row(
+            g,
+            state,
+            meta.as_ref(),
+            actual_verify_share,
+            preview_ready,
+            lease_lost_recovery,
+            &cards,
+            facts,
+            snap_briefings.latest_goal_briefings.get(&g.id).cloned(),
+        ));
+    }
+    let goal_playbooks: HashMap<&str, PlaybookKind> = goal_rows
         .iter()
-        .filter_map(|g| {
-            Some(goal_row(
-                g,
-                GoalState::parse(&g.state)?,
-                &cards,
-                facts,
-                snap_briefings.latest_goal_briefings.get(&g.id).cloned(),
-            ))
-        })
+        .map(|g| (g.goal_id.as_str(), g.playbook))
         .collect();
     let listed: BTreeSet<&str> = goal_rows.iter().map(|g| g.goal_id.as_str()).collect();
     // Filter to readable goals before taking the RECENT_MERGED window so an unreadable goal's
@@ -119,7 +150,8 @@ pub fn snapshot(
         .collect();
     let merged = recent_merged(&listed_cards);
     let shown: Vec<&Card<'_>> = listed_cards
-        .into_iter()
+        .iter()
+        .copied()
         .filter(|c| !c.done() || merged.contains(c.row.id.as_str()))
         .collect();
     let shown_ids: BTreeSet<&str> = shown.iter().map(|c| c.row.id.as_str()).collect();
@@ -134,15 +166,23 @@ pub fn snapshot(
         }
     }
     let holds = holds(conn, &shown, &lineages)?;
-    let card_rows: Vec<CardRow> = shown
-        .iter()
-        .map(|c| {
-            let lineage = lineages
-                .get(c.row.lineage_id.as_str())
-                .and_then(Option::as_ref);
-            card_row(c, running.get(&c.row.id), lineage, now)
-        })
-        .collect();
+    let mut card_rows = Vec::with_capacity(shown.len());
+    for c in &shown {
+        let lineage = lineages
+            .get(c.row.lineage_id.as_str())
+            .and_then(Option::as_ref);
+        let attempt = running.get(&c.row.id);
+        let goal_pb = goal_playbooks
+            .get(c.row.goal_id.as_str())
+            .copied()
+            .unwrap_or(PlaybookKind::Feature);
+        let v4_card = if has_v4 {
+            load_card_v4_fields(conn, &c.row.id, attempt.map(|a| a.id.as_str()))?
+        } else {
+            CardV4Fields::default()
+        };
+        card_rows.push(card_row(c, attempt, lineage, goal_pb, v4_card, now));
+    }
 
     let notices = notices::list(conn)?;
     let unread_goal_briefings: Vec<todo::UnreadBriefing<'_>> = snap_briefings
@@ -160,14 +200,38 @@ pub fn snapshot(
             })
         })
         .collect();
+    let mut pending_landings: Vec<todo::PendingLanding<'_>> = Vec::new();
+    if has_v4 {
+        for goal in &goal_rows {
+            if matches!(goal.phase, GoalPhase::Briefing | GoalPhase::SeedOnly) {
+                let last_effective = v4::list_landings(conn, &goal.goal_id)?
+                    .into_iter()
+                    .rev()
+                    .find(|row| matches!(row.state.as_str(), "landed" | "reverted"));
+                let currently_landed = last_effective
+                    .as_ref()
+                    .is_some_and(|row| row.state == "landed" && row.undo_of_merge_id.is_none());
+                if !currently_landed {
+                    pending_landings.push(todo::PendingLanding {
+                        goal_id: &goal.goal_id,
+                        created_at: goal.updated_at,
+                    });
+                }
+            }
+        }
+    }
+    let pending_skills = crate::skills::pending_summary(conn)?;
+    let human_paused_since = pause_info.filter(|p| !p.lease_lost).map(|p| p.since);
     let todo = todo::board(&Inputs {
         stops: &stops,
-        paused_since,
+        paused_since: human_paused_since,
         holds,
         notices: &notices,
         cards: &shown_ids,
         pending_apply: facts.pending_apply.as_ref(),
         unread_briefings: unread_goal_briefings,
+        pending_landings,
+        pending_skills,
     });
     let count = |states: &[CardState]| {
         i64::try_from(shown.iter().filter(|c| states.contains(&c.state)).count())
@@ -181,13 +245,40 @@ pub fn snapshot(
         held: count(&[CardState::Held]),
         waiting_human: i64::try_from(todo.decide_now.len()).unwrap_or(i64::MAX),
     };
+    let recovery = if lease_lost_recovery {
+        let interrupted_goals: Vec<String> = goal_rows
+            .iter()
+            .filter(|g| g.interrupted)
+            .map(|g| g.goal_id.clone())
+            .collect();
+        if interrupted_goals.is_empty() {
+            None
+        } else {
+            let interrupted_set: BTreeSet<&str> =
+                interrupted_goals.iter().map(String::as_str).collect();
+            let cards_left = i64::try_from(
+                listed_cards
+                    .iter()
+                    .filter(|c| !c.done() && interrupted_set.contains(c.row.goal_id.as_str()))
+                    .count(),
+            )
+            .unwrap_or(i64::MAX);
+            Some(RecoveryBanner {
+                goal_ids: interrupted_goals,
+                cards_left,
+                cause: "lease_lost".to_owned(),
+            })
+        }
+    } else {
+        None
+    };
     let mut snap = Snapshot {
         contract_version: CONTRACT_VERSION.to_owned(),
         run_id: facts.run_id.clone(),
         seq: facts.seq,
         at: now,
         modes: facts.modes.clone(),
-        engine: engine(facts, &stops, paused_since.is_some()),
+        engine: engine_health,
         orchestration: orchestration(facts),
         counters,
         limits: crate::quota::derive_limit_rows(conn, &facts.quota_accounts, now)?,
@@ -196,7 +287,7 @@ pub fn snapshot(
         cards: card_rows,
         todo,
         phase0: Vec::new(),
-        recovery: None,
+        recovery,
         banners: super::briefing::unread_banners(&snap_briefings.unread),
         unread_briefings: super::briefing::unread_count(&snap_briefings.unread),
     };
@@ -248,26 +339,48 @@ fn recent_merged<'a>(cards: &[&Card<'a>]) -> BTreeSet<&'a str> {
         .collect()
 }
 
-/// Whether the queue is paused and since when. A value from before the pause kept its time
-/// (v4 stored `true`) reads as paused since the manager started.
-fn paused_since(conn: &Connection, facts: &EngineFacts) -> Result<Option<f64>, StoreError> {
+#[derive(Clone, Copy, Debug)]
+struct PauseInfo {
+    since: f64,
+    lease_lost: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct CardV4Fields {
+    milestone: Option<Milestone>,
+    playbook: Option<PlaybookKind>,
+    attempt_mode: Option<AttemptMode>,
+}
+
+/// Whether the queue is paused, since when, and whether it was caused by foreground lease loss.
+fn pause_info(conn: &Connection, facts: &EngineFacts) -> Result<Option<PauseInfo>, StoreError> {
     if !crate::control::paused(conn)? {
         return Ok(None);
     }
-    let since = read::kv_get(conn, PAUSE_KV_KEY)?
+    let val = read::kv_get(conn, PAUSE_KV_KEY)?;
+    let since = val
         .as_ref()
         .and_then(|v| v.get("since"))
         .and_then(Value::as_f64);
-    Ok(Some(since.or(facts.started_at).unwrap_or(0.0)))
+    let lease_lost = val
+        .as_ref()
+        .and_then(|v| v.get("reason"))
+        .and_then(Value::as_str)
+        == Some("lease_lost");
+    Ok(Some(PauseInfo {
+        since: since.or(facts.started_at).unwrap_or(0.0),
+        lease_lost,
+    }))
 }
 
-/// §27.3 `EngineHealth`: a full stop or a queue pause the person set reads as paused for the
-/// person, a lost foreground lease as paused for it (Mock rules D2).
-fn engine(facts: &EngineFacts, stops: &[StopRow], paused: bool) -> EngineHealth {
-    let human = paused || stops.iter().any(|s| s.scope == "all");
+/// §27.3 `EngineHealth`: a full stop or a human queue pause reads as `"human"`, while a
+/// foreground lease loss (either in `kv` or `facts.lease == LeaseState::Lost`) reads as
+/// `"lease_lost"` (Mock rules D2, `recovery_lease_lost.json`).
+fn engine(facts: &EngineFacts, stops: &[StopRow], pause: Option<PauseInfo>) -> EngineHealth {
+    let human = pause.is_some_and(|p| !p.lease_lost) || stops.iter().any(|s| s.scope == "all");
     let reason = if human {
         Some("human")
-    } else if facts.lease == LeaseState::Lost {
+    } else if pause.is_some_and(|p| p.lease_lost) || facts.lease == LeaseState::Lost {
         Some("lease_lost")
     } else {
         None
@@ -297,6 +410,91 @@ fn engine(facts: &EngineFacts, stops: &[StopRow], paused: bool) -> EngineHealth 
     }
 }
 
+fn verify_share_actual(conn: &Connection, goal_id: &str) -> Result<Option<f64>, StoreError> {
+    let by_role = v4::ledger_tokens_by_role(conn, goal_id)?;
+    let mut verify_tokens = 0i64;
+    let mut build_tokens = 0i64;
+    for (role, tokens) in by_role {
+        if tokens <= 0 {
+            continue;
+        }
+        match role.as_deref() {
+            Some("verify" | "proof" | "sweep" | "premise" | "arena") => {
+                verify_tokens = verify_tokens.saturating_add(tokens);
+            }
+            Some("build" | "plan") => {
+                build_tokens = build_tokens.saturating_add(tokens);
+            }
+            _ => {}
+        }
+    }
+    let total = verify_tokens.saturating_add(build_tokens);
+    if total <= 0 {
+        return Ok(None);
+    }
+    #[allow(clippy::cast_precision_loss)]
+    Ok(Some((verify_tokens as f64) / (total as f64)))
+}
+
+fn has_passing_m1_proof(conn: &Connection, goal_id: &str) -> Result<bool, StoreError> {
+    let mut latest = conn.prepare(
+        "SELECT id FROM proof_bundles \
+         WHERE goal_id = ?1 AND card_id IS NULL AND milestone = 'M1' \
+         ORDER BY created_at DESC, rowid DESC \
+         LIMIT 1",
+    )?;
+    let mut rows = latest.query([goal_id])?;
+    let Some(row) = rows.next()? else {
+        return Ok(false);
+    };
+    let bundle_id: String = row.get(0)?;
+    let total: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM proof_artifacts WHERE bundle_id = ?1",
+        [&bundle_id],
+        |r| r.get(0),
+    )?;
+    if total <= 0 {
+        return Ok(false);
+    }
+    let failed_required: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM proof_artifacts \
+         WHERE bundle_id = ?1 AND required = 1 AND (status != 'pass' OR flaky != 0)",
+        [&bundle_id],
+        |r| r.get(0),
+    )?;
+    Ok(failed_required == 0)
+}
+
+fn load_card_v4_fields(
+    conn: &Connection,
+    card_id: &str,
+    running_attempt_id: Option<&str>,
+) -> Result<CardV4Fields, StoreError> {
+    let (milestone_raw, playbook_raw): (Option<String>, Option<String>) = conn
+        .query_row(
+            "SELECT milestone, playbook FROM cards WHERE id = ?1",
+            [card_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap_or((None, None));
+    let attempt_mode = match running_attempt_id {
+        Some(aid) => conn
+            .query_row("SELECT mode FROM attempts WHERE id = ?1", [aid], |r| {
+                r.get::<_, Option<String>>(0)
+            })
+            .ok()
+            .flatten()
+            .as_deref()
+            .and_then(text_enum),
+        None => None,
+    };
+    Ok(CardV4Fields {
+        milestone: milestone_raw.as_deref().and_then(text_enum),
+        playbook: playbook_raw.as_deref().and_then(text_enum),
+        attempt_mode,
+    })
+}
+
 /// Before routes and the ledger are read (α15): no commander, roles or workers, and no
 /// measured verify share.
 fn orchestration(facts: &EngineFacts) -> OrchestrationView {
@@ -321,20 +519,35 @@ fn orchestration(facts: &EngineFacts) -> OrchestrationView {
     }
 }
 
-/// Schema 3 goal states as the v5 phases they stand for: a goal waiting for a card file is
-/// planning.
-fn phase(state: GoalState) -> GoalPhase {
+fn effective_phase(state: GoalState, meta_phase: Option<&str>) -> GoalPhase {
+    let parsed = meta_phase.and_then(text_enum::<GoalPhase>);
     match state {
-        GoalState::NeedsCards => GoalPhase::Planning,
-        GoalState::Active => GoalPhase::Running,
-        GoalState::Done => GoalPhase::Done,
         GoalState::Cancelled => GoalPhase::Cancelled,
+        GoalState::Done => match parsed {
+            Some(
+                p @ (GoalPhase::Briefing
+                | GoalPhase::Landed
+                | GoalPhase::Done
+                | GoalPhase::SeedOnly),
+            ) => p,
+            _ => GoalPhase::Done,
+        },
+        GoalState::NeedsCards => match parsed {
+            Some(GoalPhase::Intake) => GoalPhase::Intake,
+            _ => GoalPhase::Planning,
+        },
+        GoalState::Active => parsed.unwrap_or(GoalPhase::Running),
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn goal_row(
     g: &read::GoalRow,
     state: GoalState,
+    meta: Option<&v4::GoalV4Meta>,
+    actual_verify_share: Option<f64>,
+    preview_ready: bool,
+    lease_lost_recovery: bool,
     cards: &[Card<'_>],
     facts: &EngineFacts,
     briefing_id: Option<String>,
@@ -342,6 +555,27 @@ fn goal_row(
     let mine = cards.iter().filter(|c| c.row.goal_id == g.id);
     let total = mine.clone().count();
     let merged = mine.filter(|c| c.state == CardState::Merged).count();
+    let goal_phase = effective_phase(state, meta.map(|m| m.phase.as_str()));
+    let approval_mode = meta
+        .and_then(|m| m.approval_mode.as_deref())
+        .and_then(text_enum)
+        .unwrap_or(facts.modes.approval_default);
+    let landing_target = meta
+        .and_then(|m| m.landing_target.as_deref())
+        .and_then(text_enum)
+        .unwrap_or(LandingTarget::Branch);
+    let form = meta
+        .and_then(|m| m.form.as_deref())
+        .and_then(text_enum::<ArtifactForm>);
+    let playbook = meta
+        .and_then(|m| m.playbook.as_deref())
+        .and_then(text_enum)
+        .unwrap_or(PlaybookKind::Feature);
+    let interrupted = lease_lost_recovery
+        && matches!(
+            goal_phase,
+            GoalPhase::Preparing | GoalPhase::Launching | GoalPhase::Running
+        );
     GoalRow {
         goal_id: g.id.clone(),
         repo_id: g.repo_id.clone(),
@@ -349,23 +583,25 @@ fn goal_row(
             g.prompt.lines().next().unwrap_or_default(),
             TextOrigin::Human,
         ),
-        phase: phase(state),
-        approval_mode: facts.modes.approval_default,
-        metric_scoring: None,
-        landing_target: LandingTarget::Branch,
-        form: None,
-        playbook: PlaybookKind::Feature,
+        phase: goal_phase,
+        approval_mode,
+        metric_scoring: meta
+            .and_then(|m| m.metric_scoring.as_deref())
+            .and_then(text_enum),
+        landing_target,
+        form,
+        playbook,
         verify_share: VerifyShare {
             target: facts.verify_share_target,
-            actual: None,
+            actual: actual_verify_share,
         },
         milestones: Vec::new(),
         cards_total: i64::try_from(total).unwrap_or(i64::MAX),
         cards_merged: i64::try_from(merged).unwrap_or(i64::MAX),
         started_at: g.created_at,
         updated_at: g.updated_at,
-        interrupted: false,
-        preview_ready: false,
+        interrupted,
+        preview_ready,
         briefing_id,
     }
 }
@@ -436,6 +672,8 @@ fn card_row(
     c: &Card<'_>,
     attempt: Option<&AttemptRow>,
     lineage: Option<&LineageRow>,
+    goal_playbook: PlaybookKind,
+    v4_fields: CardV4Fields,
     now: f64,
 ) -> CardRow {
     let row = c.row;
@@ -457,12 +695,12 @@ fn card_row(
         lineage_name: shown(&row.slug, TextOrigin::Model),
         title: shown(title, TextOrigin::Model),
         kind: parse_kind(&row.kind).expect("Card::of checked the kind"),
-        playbook: PlaybookKind::Feature,
-        milestone: None,
+        playbook: v4_fields.playbook.unwrap_or(goal_playbook),
+        milestone: v4_fields.milestone,
         state: c.state,
         activity: None,
         attempt_id: attempt.map(|a| a.id.clone()),
-        attempt_mode: None,
+        attempt_mode: attempt.and(v4_fields.attempt_mode),
         arena_peer: None,
         one_way: Vec::new(),
         route: attempt.map(|a| a.offering_id.clone()),
@@ -627,5 +865,281 @@ mod tests {
         let max_id = "a".repeat(64);
         let line = wire::ok_line(&max_id, Value::Null).expect("fits");
         assert_eq!(line.len() - "null".len(), WIRE_ENVELOPE_MAX);
+    }
+
+    #[test]
+    fn lease_lost_pause_projects_recovery_banner_interrupted_goals_and_v4_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = orch_store::open(dir.path().join("orch.db")).unwrap();
+        orch_store::migrate(&mut conn).unwrap();
+        let now = 1_765_400_000.0;
+
+        orch_store::write(&mut conn, |tx| {
+            tx.execute(
+                "INSERT INTO repos (id, source_path, canonical_path, default_branch, created_at) \
+                 VALUES ('R1', '/tmp/src', '/tmp/can', 'main', ?1)",
+                [now - 500.0],
+            )?;
+            v4::insert_goal_v4(
+                tx,
+                "G3",
+                "R1",
+                "demo goal",
+                "active",
+                "running",
+                Some("M1"),
+                &[],
+                &v4::GoalV4Update {
+                    approval_mode: Some("auto"),
+                    metric_scoring: None,
+                    landing_target: Some("main"),
+                    form: Some("cli"),
+                    model_override: None,
+                    playbook: Some("prototype"),
+                },
+                now - 400.0,
+            )?;
+            work::insert_lineage(tx, "L1", "R1", &[], &[], now - 300.0)?;
+            let spec = serde_json::json!({"title": "Card 1"});
+            work::insert_cards(
+                tx,
+                &[work::NewCard {
+                    id: "C00001",
+                    goal_id: "G3",
+                    repo_id: "R1",
+                    lineage_id: "L1",
+                    slug: "c1",
+                    kind: "build",
+                    spec: &spec,
+                    depends_on: &[],
+                    state: "ready",
+                    acceptance_ref: None,
+                    acceptance_hashes: &[],
+                    hold_reason: None,
+                    hold_kind: None,
+                    created_at: Some(now - 200.0),
+                }],
+                now - 200.0,
+            )?;
+            tx.execute("UPDATE cards SET milestone = 'M1' WHERE id = 'C00001'", [])?;
+            tx.execute(
+                "INSERT INTO attempts \
+                 (id, card_id, lineage_id, role, offering_id, host_id, base_sha, start_tree, \
+                  started_at, ended_at, outcome) \
+                 VALUES ('A1', 'C00001', 'L1', 'build', 'claude-sonnet', 'local', \
+                         '1111111111111111111111111111111111111111', \
+                         '2222222222222222222222222222222222222222', \
+                         ?1, ?2, 'succeeded')",
+                (now - 150.0, now - 80.0),
+            )?;
+            // Record verify vs build ledger tokens: 700 / (700 + 300) = 0.7.
+            tx.execute(
+                "INSERT INTO ledger (ts, attempt_id, offering_id, tokens_in, tokens_out, role_tag) \
+                 VALUES (?1, 'A1', 'gemini-pro', 400, 300, 'verify')",
+                [now - 100.0],
+            )?;
+            tx.execute(
+                "INSERT INTO ledger (ts, attempt_id, offering_id, tokens_in, tokens_out, role_tag) \
+                 VALUES (?1, 'A1', 'claude-sonnet', 200, 100, 'build')",
+                [now - 90.0],
+            )?;
+            // Persist lease_lost pause in kv.
+            orch_store::write::kv_set(
+                tx,
+                PAUSE_KV_KEY,
+                &serde_json::json!({"paused": true, "since": now - 10.0, "reason": "lease_lost"}),
+                now - 10.0,
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        let mut facts = EngineFacts::new("run-rec", now - 50.0);
+        facts.lease = LeaseState::Held;
+        let mut versions = TodoVersions::new();
+        let snap = snapshot(&conn, &facts, now, &mut versions).unwrap();
+
+        assert_eq!(snap.engine.state, EngineState::Paused);
+        assert_eq!(snap.engine.paused_reason.as_deref(), Some("lease_lost"));
+        assert!(
+            snap.todo
+                .decide_now
+                .iter()
+                .all(|t| t.kind != orch_contract::TodoKind::ResumePause),
+            "lease_lost pause must use RecoveryBanner instead of ResumePause todo row"
+        );
+        let rec = snap.recovery.expect("expected RecoveryBanner");
+        assert_eq!(rec.cause, "lease_lost");
+        assert_eq!(rec.goal_ids, vec!["G3"]);
+        assert_eq!(rec.cards_left, 1);
+
+        let g3 = &snap.goals[0];
+        assert!(g3.interrupted);
+        assert_eq!(g3.playbook, PlaybookKind::Prototype);
+        assert_eq!(g3.approval_mode, orch_contract::ApprovalMode::Auto);
+        assert_eq!(g3.landing_target, LandingTarget::Main);
+        assert_eq!(g3.form, Some(ArtifactForm::Cli));
+        assert!((g3.verify_share.actual.unwrap() - 0.7).abs() < 1e-9);
+
+        let c1 = &snap.cards[0];
+        assert_eq!(c1.milestone, Some(Milestone::M1));
+        assert_eq!(c1.playbook, PlaybookKind::Prototype);
+
+        // Full stop overrides lease_lost pause -> human reason, no RecoveryBanner.
+        orch_store::write(&mut conn, |tx| {
+            tx.execute(
+                "INSERT INTO stops (scope, target, created_at) VALUES ('all', NULL, ?1)",
+                [now + 1.0],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let snap_stop = snapshot(&conn, &facts, now + 1.0, &mut versions).unwrap();
+        assert_eq!(snap_stop.engine.paused_reason.as_deref(), Some("human"));
+        assert!(snap_stop.recovery.is_none());
+        assert!(!snap_stop.goals[0].interrupted);
+    }
+
+    #[test]
+    fn preview_ready_checks_latest_non_empty_goal_m1_bundle_only() {
+        let now = 1_765_400_500.0;
+        let mut conn = Connection::open_in_memory().unwrap();
+        orch_store::migrate(&mut conn).unwrap();
+        orch_store::write(&mut conn, |tx| {
+            tx.execute(
+                "INSERT INTO repos (id, source_path, canonical_path, default_branch, created_at) \
+                 VALUES ('R1', '/tmp/src', '/tmp/can', 'main', ?1)",
+                [now - 500.0],
+            )?;
+            work::insert_goal(
+                tx,
+                &work::NewGoal {
+                    id: "G1",
+                    repo_id: "R1",
+                    prompt: "cli goal",
+                    state: "active",
+                    milestone: Some("M1"),
+                    allowed_effects: &[],
+                    created_at: Some(now - 400.0),
+                },
+                now - 400.0,
+            )?;
+            // 1. Empty M1 bundle (no artifacts) must NOT mark preview_ready.
+            tx.execute(
+                "INSERT INTO proof_bundles (id, goal_id, card_id, milestone, sha, playbook, \
+                 unexercised_json, created_at) \
+                 VALUES ('PB0', 'G1', NULL, 'M1', '1111111111111111111111111111111111111111', \
+                         'feature', '[]', ?1)",
+                [now - 300.0],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        let facts = EngineFacts::new("run-m1", now - 50.0);
+        let mut versions = TodoVersions::new();
+        let snap0 = snapshot(&conn, &facts, now, &mut versions).unwrap();
+        assert!(!snap0.goals[0].preview_ready, "empty bundle is not ready");
+
+        // 2. Newer bundle with passing required artifact -> preview_ready = true.
+        orch_store::write(&mut conn, |tx| {
+            tx.execute(
+                "INSERT INTO proof_bundles (id, goal_id, card_id, milestone, sha, playbook, \
+                 unexercised_json, created_at) \
+                 VALUES ('PB1', 'G1', NULL, 'M1', '2222222222222222222222222222222222222222', \
+                         'feature', '[]', ?1)",
+                [now - 200.0],
+            )?;
+            tx.execute(
+                "INSERT INTO proof_artifacts (bundle_id, proof_id, kind, title_json, how_json, \
+                 required, status, flaky, sha, created_at) \
+                 VALUES ('PB1', 'p1', 'cli_transcript', '{}', '{}', 1, 'pass', 0, \
+                         '2222222222222222222222222222222222222222', ?1)",
+                [now - 200.0],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let snap1 = snapshot(&conn, &facts, now + 1.0, &mut versions).unwrap();
+        assert!(snap1.goals[0].preview_ready);
+
+        // 3. Even newer bundle with failing required artifact -> preview_ready drops to false.
+        orch_store::write(&mut conn, |tx| {
+            tx.execute(
+                "INSERT INTO proof_bundles (id, goal_id, card_id, milestone, sha, playbook, \
+                 unexercised_json, created_at) \
+                 VALUES ('PB2', 'G1', NULL, 'M1', '3333333333333333333333333333333333333333', \
+                         'feature', '[]', ?1)",
+                [now - 100.0],
+            )?;
+            tx.execute(
+                "INSERT INTO proof_artifacts (bundle_id, proof_id, kind, title_json, how_json, \
+                 required, status, flaky, sha, created_at) \
+                 VALUES ('PB2', 'p1', 'cli_transcript', '{}', '{}', 1, 'fail', 0, \
+                         '3333333333333333333333333333333333333333', ?1)",
+                [now - 100.0],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let snap2 = snapshot(&conn, &facts, now + 2.0, &mut versions).unwrap();
+        assert!(
+            !snap2.goals[0].preview_ready,
+            "newer failing bundle must override earlier pass"
+        );
+
+        // 4. Newer flaky required artifact also keeps preview_ready = false.
+        orch_store::write(&mut conn, |tx| {
+            tx.execute(
+                "INSERT INTO proof_bundles (id, goal_id, card_id, milestone, sha, playbook, \
+                 unexercised_json, created_at) \
+                 VALUES ('PB3', 'G1', NULL, 'M1', '4444444444444444444444444444444444444444', \
+                         'feature', '[]', ?1)",
+                [now - 50.0],
+            )?;
+            tx.execute(
+                "INSERT INTO proof_artifacts (bundle_id, proof_id, kind, title_json, how_json, \
+                 required, status, flaky, sha, created_at) \
+                 VALUES ('PB3', 'p1', 'cli_transcript', '{}', '{}', 1, 'pass', 1, \
+                         '4444444444444444444444444444444444444444', ?1)",
+                [now - 50.0],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let snap3 = snapshot(&conn, &facts, now + 3.0, &mut versions).unwrap();
+        assert!(
+            !snap3.goals[0].preview_ready,
+            "flaky required artifact must not mark preview_ready"
+        );
+
+        // 5. Latest bundle re-passes required (even with optional fail) -> preview_ready = true.
+        orch_store::write(&mut conn, |tx| {
+            tx.execute(
+                "INSERT INTO proof_bundles (id, goal_id, card_id, milestone, sha, playbook, \
+                 unexercised_json, created_at) \
+                 VALUES ('PB4', 'G1', NULL, 'M1', '5555555555555555555555555555555555555555', \
+                         'feature', '[]', ?1)",
+                [now - 10.0],
+            )?;
+            tx.execute(
+                "INSERT INTO proof_artifacts (bundle_id, proof_id, kind, title_json, how_json, \
+                 required, status, flaky, sha, created_at) \
+                 VALUES ('PB4', 'p1', 'cli_transcript', '{}', '{}', 1, 'pass', 0, \
+                         '5555555555555555555555555555555555555555', ?1)",
+                [now - 10.0],
+            )?;
+            tx.execute(
+                "INSERT INTO proof_artifacts (bundle_id, proof_id, kind, title_json, how_json, \
+                 required, status, flaky, sha, created_at) \
+                 VALUES ('PB4', 'p2', 'cli_transcript', '{}', '{}', 0, 'fail', 0, \
+                         '5555555555555555555555555555555555555555', ?1)",
+                [now - 10.0],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let snap4 = snapshot(&conn, &facts, now + 4.0, &mut versions).unwrap();
+        assert!(snap4.goals[0].preview_ready);
     }
 }

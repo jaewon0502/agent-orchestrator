@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -11,7 +12,7 @@ use orch_store::{Connection, read, work};
 use super::applied::{self, Config};
 use super::claim::{Claim, StopKind};
 use super::end_mark::EndMark;
-use super::engine::{Engine, Error, Result};
+use super::engine::{CardCache, Engine, Error, Result};
 use super::places::Places;
 use super::ports::{Clock, LiveJudge, Pump, WorkResult, WorkerFailure};
 use super::runtime::{self, PhaseContext, ReviewMode, Turn};
@@ -110,6 +111,19 @@ struct Baseline {
     full: DoneCriterion,
 }
 
+/// What the preflight's [`Resident::ready`] found, and whether it ran the repository's own
+/// code to find it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Readiness {
+    /// Ready without running the repository's code: there is no full test, or a usable
+    /// baseline of this main tree, interpreter and policy is already known.
+    Known,
+    /// The full test just ran on main as a usable baseline.
+    Ran,
+    /// The full test just ran on main and is no usable baseline, or main moved meanwhile.
+    Unusable,
+}
+
 // Persist the human request before recovery or completion processing. Keep
 // the file visible to already issued claims until the final handoff has ended.
 fn record_stop(paths: &StatePaths, conn: &mut Connection, now: f64) -> Result<bool> {
@@ -146,6 +160,9 @@ pub struct Resident<'a, P> {
     delays: runtime::Delays,
     /// Hourly board checks and source comparisons (core.py `_setup_tick`).
     setup: super::setup::Setup,
+    /// The last card read, lent to every step engine. They all use `conn`, the one
+    /// connection this resident keeps for its whole life, and `repo`.
+    cards: CardCache,
     baseline: Option<Baseline>,
     baseline_retry: Option<f64>,
     binding_retry: BTreeMap<String, f64>,
@@ -360,6 +377,7 @@ impl<'a, P: Pool> Resident<'a, P> {
             places: Places::new(measure, Mode::Max),
             delays: runtime::Delays::default(),
             setup: super::setup::Setup::for_state(paths),
+            cards: CardCache::default(),
             baseline: None,
             baseline_retry: None,
             binding_retry: BTreeMap::new(),
@@ -597,6 +615,7 @@ impl<'a, P: Pool> Resident<'a, P> {
             &self.git,
             &self.worktrees,
             None,
+            &self.cards,
             self.clock,
         );
         engine.refresh_routes()?;
@@ -617,8 +636,7 @@ impl<'a, P: Pool> Resident<'a, P> {
         self.setup = std::mem::take(&mut engine.setup);
         changed |= setup?;
         changed |= engine.promote(None)?;
-        let mut cards = engine.cards()?;
-        cards.sort_by(|a, b| a.created_at.total_cmp(&b.created_at).then(a.id.cmp(&b.id)));
+        let cards = by_creation(engine.cards()?);
         self.delays.later.retain(|_, deadline| *deadline > now);
         self.sample(now)?;
         // Local pytest and blind reviews are synchronous. Prioritize draining
@@ -818,6 +836,7 @@ impl<'a, P: Pool> Resident<'a, P> {
             &self.git,
             &self.worktrees,
             Some(&running.config),
+            &self.cards,
             self.clock,
         )
         .finish_claim(&running.claim, result)
@@ -900,7 +919,7 @@ impl<'a, P: Pool> Resident<'a, P> {
                 .is_none_or(|r| r.not_before <= self.clock.now()))
     }
 
-    fn ready(&mut self, config: &Config) -> Result<bool> {
+    fn ready(&mut self, config: &Config) -> Result<Readiness> {
         // People are answered during the preflight and the baseline run. Workers may be
         // running: a stop answered now reaches them at the next step.
         let mut answering = self.humans.as_ref().map(|h| Answering {
@@ -916,7 +935,7 @@ impl<'a, P: Pool> Resident<'a, P> {
             || runtime::runner(paths, python),
         )?;
         let Some(full) = runtime::full_test(&self.conn, &self.repo)? else {
-            return Ok(true);
+            return Ok(Readiness::Known);
         };
         let input = Baseline {
             tree: self.git.tree_of(crate::mergeq::MAIN_REF)?,
@@ -925,7 +944,7 @@ impl<'a, P: Pool> Resident<'a, P> {
             full,
         };
         if self.baseline.as_ref() == Some(&input) {
-            return Ok(true);
+            return Ok(Readiness::Known);
         }
         let git = &self.git;
         let usable = super::ports::aside(
@@ -938,10 +957,10 @@ impl<'a, P: Pool> Resident<'a, P> {
             },
         );
         if !usable || self.git.tree_of(crate::mergeq::MAIN_REF)? != input.tree {
-            return Ok(false);
+            return Ok(Readiness::Unusable);
         }
         self.baseline = Some(input);
-        Ok(true)
+        Ok(Readiness::Ran)
     }
 
     fn dispatch(&mut self, cards: &[Card]) -> Result<bool> {
@@ -977,20 +996,49 @@ impl<'a, P: Pool> Resident<'a, P> {
             }
             if !checked {
                 runtime::validate_environment(&self.conn, &self.git, card, &config)?;
-                if !self.ready(&config)? {
+                let readiness = self.ready(&config)?;
+                // Applied while the preflight or the baseline ran: nothing starts with the
+                // policy read before, and the next step checks again with the new one.
+                let current = runtime::policy_current(&self.conn, &config.snapshot);
+                // A baseline that just ran was the repository's own code, which may have
+                // changed the repository since the check above. Check it again whether or not
+                // a card may start, so that the step fails before more work runs on it. Under
+                // a policy applied meanwhile the next step's preflight checks instead.
+                if readiness != Readiness::Known && current {
+                    runtime::validate_environment(&self.conn, &self.git, card, &config)?;
+                }
+                if readiness == Readiness::Unusable {
                     self.baseline_retry = Some(self.clock.now() + 30.0);
                     return Ok(false);
                 }
                 self.baseline_retry = None;
                 checked = true;
-                // Applied while the preflight or the baseline ran: nothing starts with the
-                // policy read before, and the next step checks again with the new one.
-                if !runtime::policy_current(&self.conn, &config.snapshot) {
+                if !current {
                     return Ok(false);
                 }
             }
-            runtime::validate_environment(&self.conn, &self.git, card, &config)?;
+            // The policy's memory mode reaches the shed controller even while this card
+            // waits: the next step's measurement uses it.
             self.places.set_mode(config.mode);
+            // Only a card that its claim would take to admission pays for the integrity
+            // check and the measurement, which otherwise took most of a step whose Ready
+            // cards wait on a busy lineage. The claim asks the same questions again after
+            // them, so a card that starts is checked after the decision that it may, and
+            // as close to its launch as before.
+            let may_start = step_engine(
+                &mut self.conn,
+                &self.repo,
+                &self.git,
+                &self.worktrees,
+                Some(&config),
+                &self.cards,
+                self.clock,
+            )
+            .may_claim(&self.git, &card.id)?;
+            if !may_start {
+                continue;
+            }
+            runtime::validate_environment(&self.conn, &self.git, card, &config)?;
             self.sample(self.clock.now())?;
             let mut engine = step_engine(
                 &mut self.conn,
@@ -998,6 +1046,7 @@ impl<'a, P: Pool> Resident<'a, P> {
                 &self.git,
                 &self.worktrees,
                 Some(&config),
+                &self.cards,
                 self.clock,
             );
             engine.admission = Some(&mut self.places);
@@ -1076,6 +1125,18 @@ impl<'a, P: Pool> Resident<'a, P> {
     }
 }
 
+/// The cards by creation, then id. They are read in insertion order, which nearly always is
+/// this one, so only a read out of this order is copied.
+fn by_creation(cards: Arc<[Card]>) -> Arc<[Card]> {
+    let order = |a: &Card, b: &Card| a.created_at.total_cmp(&b.created_at).then(a.id.cmp(&b.id));
+    if cards.is_sorted_by(|a, b| order(a, b).is_le()) {
+        return cards;
+    }
+    let mut sorted = cards.to_vec();
+    sorted.sort_by(order);
+    sorted.into()
+}
+
 /// A tick failure that concerns one card's git work, which the next tick retries or has
 /// already held, rather than the manager's own state.
 fn recoverable(error: &Error) -> bool {
@@ -1087,13 +1148,15 @@ fn recoverable(error: &Error) -> bool {
 
 /// The engine for one resident step. It never runs a worker itself: workers are
 /// claimed and finished here, and each keeps its work under `worktrees`. With a
-/// policy snapshot it uses that snapshot's worker and verifier routes.
+/// policy snapshot it uses that snapshot's worker and verifier routes. It reads the
+/// cards again only if something was written since `cards` was filled.
 fn step_engine<'a>(
     conn: &'a mut Connection,
     repo: &'a str,
     git: &'a Canonical,
     worktrees: &'a Path,
     config: Option<&'a Config>,
+    cards: &CardCache,
     clock: &'a dyn Clock,
 ) -> Engine<'a> {
     let (workers, verifiers) = config.map_or((&[][..], &[][..]), |c| {
@@ -1102,5 +1165,538 @@ fn step_engine<'a>(
     let mut engine =
         Engine::for_phase(conn, repo, git, workers, None, clock).with_verifiers(verifiers);
     engine.worktrees = Some(worktrees);
+    engine.read_cards = Rc::clone(cards);
     engine
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::convert::Infallible;
+    use std::fs;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+    use orch_store::write::kv_set;
+
+    use super::*;
+    use crate::gitops::{Git, GitOptions, Run};
+    use crate::manager::engine::CARD_READS;
+    use crate::manager::ports::{Judge, Review, Verdict};
+    use crate::manager::runtime::ENVIRONMENT_CHECKS;
+    use crate::manager::{apply, local};
+    use crate::mergeq::MAIN_REF;
+
+    type Test<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+    struct At;
+    impl Clock for At {
+        fn now(&self) -> f64 {
+            2.0
+        }
+    }
+
+    /// No card ever starts or is reviewed, so nothing is bound, started or judged.
+    #[derive(Default)]
+    struct Nothing {
+        sampled: Cell<usize>,
+    }
+
+    impl Pool for Nothing {
+        type Bound = Infallible;
+
+        fn bind(
+            &mut self,
+            _: &str,
+            _: &Offering,
+        ) -> std::result::Result<Option<Infallible>, WorkerFailure> {
+            Ok(None)
+        }
+
+        fn start(
+            &mut self,
+            bound: Infallible,
+            _: Arc<Claim>,
+        ) -> std::result::Result<(), WorkerFailure> {
+            match bound {}
+        }
+
+        fn try_join(&mut self) -> Option<Completion> {
+            None
+        }
+
+        fn measurements(&self) -> Vec<(String, i64)> {
+            self.sampled.set(self.sampled.get() + 1);
+            Vec::new()
+        }
+    }
+
+    impl Judge for Nothing {
+        fn judge(&mut self, _: Review<'_>) -> Verdict {
+            unreachable!("no card waits for a verdict")
+        }
+    }
+
+    /// Every route has a seat, and a started worker runs until the test ends.
+    #[derive(Default)]
+    struct Seats {
+        binds: usize,
+        /// The environment checks of the step so far at each bind.
+        checked_at_bind: Vec<usize>,
+        started: Vec<String>,
+        sampled: Cell<usize>,
+    }
+
+    impl Pool for Seats {
+        type Bound = ();
+
+        fn bind(
+            &mut self,
+            _: &str,
+            _: &Offering,
+        ) -> std::result::Result<Option<()>, WorkerFailure> {
+            self.binds += 1;
+            self.checked_at_bind
+                .push(ENVIRONMENT_CHECKS.with(std::cell::Cell::get));
+            Ok(Some(()))
+        }
+
+        fn start(&mut self, (): (), claim: Arc<Claim>) -> std::result::Result<(), WorkerFailure> {
+            self.started.push(claim.work().card.id.clone());
+            Ok(())
+        }
+
+        fn try_join(&mut self) -> Option<Completion> {
+            None
+        }
+
+        fn measurements(&self) -> Vec<(String, i64)> {
+            self.sampled.set(self.sampled.get() + 1);
+            Vec::new()
+        }
+    }
+
+    /// A Mac with room for another worker, measured now.
+    fn roomy() -> Option<MacPoint> {
+        Some(MacPoint {
+            ts: At.now(),
+            h: 64 << 30,
+            pressure: "normal".into(),
+            disk_free: Some(120 << 30),
+            ..MacPoint::default()
+        })
+    }
+
+    /// A registered repo with one merged card in a done goal, in a file database so that
+    /// another connection's commits show.
+    fn registered(root: &Path) -> Test<StatePaths> {
+        let paths = StatePaths::new(root.canonicalize()?);
+        fs::set_permissions(&paths.root, fs::Permissions::from_mode(0o700))?;
+        for name in ["repos", "worktrees", "repos/R1.git"] {
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(paths.root.join(name))?;
+        }
+        let path = paths.root.join("repos/R1.git");
+        let path_text = path.to_str().ok_or("non-UTF-8 path")?;
+        let git = Git::new(&paths.root.join("gitconfig"), GitOptions::default())?;
+        git.run(&["init", "--bare", "-q", path_text], &Run::default())?;
+        let baseline = Canonical::new(git, &path).integrity_baseline()?;
+        let mut db = orch_store::open(paths.db())?;
+        orch_store::migrate(&mut db)?;
+        orch_store::write(&mut db, |tx| {
+            tx.execute(
+                "INSERT INTO repos (id, source_path, canonical_path, default_branch, created_at)
+                    VALUES ('R1', 'src', ?1, 'main', 1)",
+                [path_text],
+            )?;
+            tx.execute_batch(
+                "INSERT INTO goals (id, repo_id, prompt, state, allowed_effects, created_at, updated_at)
+                    VALUES ('G1', 'R1', 'goal', 'done', '[]', 1, 1);
+                INSERT INTO lineages (id, repo_id, owns_paths, test_ids, created_at, updated_at)
+                    VALUES ('L1', 'R1', '[]', '[]', 1, 1);",
+            )?;
+            kv_set(tx, "repo:R1:integrity", &baseline, 1.0)
+        })?;
+        card(&mut db, "C00001", "merged", 1.0)?;
+        Ok(paths)
+    }
+
+    fn apply_policy(db: &mut Connection, hosts: &str) -> Test {
+        let policy = apply::tests::folder(hosts, apply::tests::ROUTES);
+        let plan = apply::plan(db, policy.path())?;
+        apply::apply(db, policy.path(), &plan.hash, 1.0)?;
+        Ok(())
+    }
+
+    /// [`registered`] with an empty commit on main, the test routes applied, the goal active
+    /// and one ready card, C00002, that may start. The integrity baseline is taken again
+    /// with main in place.
+    fn startable(root: &Path) -> Test<(StatePaths, Connection)> {
+        let paths = registered(root)?;
+        let mut db = orch_store::open(paths.db())?;
+        let git = runtime::registered(&paths, &db, "R1")?;
+        let empty = git.write_tree(&BTreeMap::new())?;
+        git.set_ref(MAIN_REF, &git.commit_for_tree(&empty, None)?)?;
+        let baseline = git.integrity_baseline()?;
+        apply_policy(&mut db, "[hosts.mac]\nkind = 'mac'\n")?;
+        orch_store::write(&mut db, |tx| {
+            tx.execute("UPDATE goals SET state = 'active'", [])?;
+            kv_set(tx, "repo:R1:integrity", &baseline, 1.0)
+        })?;
+        card(&mut db, "C00002", "ready", 2.0)?;
+        Ok((paths, db))
+    }
+
+    /// Make main one commit of one file.
+    fn commit_main(git: &Canonical, path: &str, text: &str) -> Test {
+        let write = |args: &[&str], data: &[u8]| -> Test<String> {
+            let out = git.run(
+                args,
+                Run {
+                    input: Some(data),
+                    ..Run::default()
+                },
+            )?;
+            Ok(String::from_utf8(out.stdout)?.trim().to_owned())
+        };
+        let blob = write(&["hash-object", "-w", "--stdin"], text.as_bytes())?;
+        let tree = write(
+            &["mktree"],
+            format!("100644 blob {blob}\t{path}\n").as_bytes(),
+        )?;
+        git.set_ref(MAIN_REF, &git.commit_for_tree(&tree, None)?)?;
+        Ok(())
+    }
+
+    fn card(conn: &mut Connection, id: &str, state: &str, created_at: f64) -> Test {
+        orch_store::write(conn, |tx| {
+            tx.execute(
+                "INSERT INTO cards
+                    (id, goal_id, repo_id, lineage_id, slug, kind, spec, state, created_at, updated_at)
+                 VALUES (?1, 'G1', 'R1', 'L1', ?1, 'chore',
+                         json_object('slug', ?1, 'kind', 'chore', 'title', 'T',
+                                     'instructions', 'Edit t.txt'),
+                         ?2, ?3, ?3)",
+                (id, state, created_at),
+            )?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    /// The cards the resident's engines share, as the last step left them.
+    fn shared(resident: &Resident<'_, Nothing>) -> Arc<[Card]> {
+        let cards = resident.cards.borrow();
+        Arc::clone(&cards.as_ref().expect("a step reads the cards").1)
+    }
+
+    fn ids(cards: &[Card]) -> Vec<&str> {
+        cards.iter().map(|c| c.id.as_str()).collect()
+    }
+
+    /// Card reads on this thread since the last call.
+    fn reads() -> usize {
+        CARD_READS.with(|n| n.replace(0))
+    }
+
+    /// Environment checks on this thread since the last call.
+    fn checks() -> usize {
+        ENVIRONMENT_CHECKS.with(|n| n.replace(0))
+    }
+
+    #[test]
+    fn steps_read_the_cards_again_only_after_a_write() -> Test {
+        let tmp = tempfile::tempdir()?;
+        let paths = registered(tmp.path())?;
+        let python = paths.root.join("python");
+        let mut measure = || None;
+        let mut resident =
+            Resident::open(&paths, "R1", &python, Nothing::default(), &mut measure, &At)?;
+        let mut judge = Nothing::default();
+        assert_eq!(resident.step(&mut judge)?, Step::Idle);
+        let first = shared(&resident);
+        assert_eq!(ids(&first), ["C00001"]);
+        reads();
+        assert_eq!(resident.step(&mut judge)?, Step::Idle);
+        assert_eq!(reads(), 0);
+        assert!(Arc::ptr_eq(&first, &shared(&resident)));
+
+        card(&mut resident.conn, "C00002", "merged", 1.0)?;
+        assert_eq!(resident.step(&mut judge)?, Step::Idle);
+        let second = shared(&resident);
+        assert_eq!(ids(&second), ["C00001", "C00002"]);
+        assert_eq!(resident.step(&mut judge)?, Step::Idle);
+        assert!(Arc::ptr_eq(&second, &shared(&resident)));
+        assert!(Arc::ptr_eq(&second, &by_creation(Arc::clone(&second))));
+
+        // Committed by another program, and created before the others.
+        card(&mut orch_store::open(paths.db())?, "C00003", "merged", 0.5)?;
+        assert_eq!(resident.step(&mut judge)?, Step::Idle);
+        let third = shared(&resident);
+        assert_eq!(ids(&third), ["C00001", "C00002", "C00003"]);
+        assert_eq!(ids(&by_creation(third)), ["C00003", "C00001", "C00002"]);
+        Ok(())
+    }
+
+    #[test]
+    fn ready_cards_that_cannot_start_are_neither_read_again_nor_checked() -> Test {
+        let Some(python) = local::test_python::python() else {
+            return Ok(());
+        };
+        let tmp = tempfile::tempdir()?;
+        let paths = registered(tmp.path())?;
+        let mut db = orch_store::open(paths.db())?;
+        apply_policy(&mut db, "[hosts.mac]\nkind = 'mac'\n")?;
+        // A card of their lineage runs, so none of the ready ones may start.
+        orch_store::write(&mut db, |tx| {
+            tx.execute_batch(
+                "UPDATE goals SET state = 'active'; UPDATE cards SET state = 'running';",
+            )?;
+            Ok(())
+        })?;
+        for id in ["C00002", "C00003", "C00004"] {
+            card(&mut db, id, "ready", 1.0)?;
+        }
+        let mut measure = || None;
+        let mut resident =
+            Resident::open(&paths, "R1", &python, Nothing::default(), &mut measure, &At)?;
+        let mut judge = Nothing::default();
+        assert_eq!(resident.step(&mut judge)?, Step::Idle);
+        reads();
+        checks();
+        resident.pool.sampled.set(0);
+        assert_eq!(resident.step(&mut judge)?, Step::Idle);
+        // The step's own measurement, and none for a card that cannot start.
+        assert_eq!(resident.pool.sampled.get(), 1);
+        // The preflight before the first ready card checks once a step; no card is checked
+        // for a start it cannot make.
+        assert_eq!(checks(), 1);
+        // Each ready card's engine asks with the step's card read.
+        assert_eq!(reads(), 0);
+        Ok(())
+    }
+
+    /// A full test of main, which the preflight runs as the baseline.
+    fn with_full_test(db: &mut Connection) -> Test {
+        orch_store::write(db, |tx| {
+            let full = serde_json::json!({"runner": "pytest", "argv": ["pytest", "-q"]});
+            kv_set(tx, "repo:R1:full_test", &full, 1.0)
+        })?;
+        Ok(())
+    }
+
+    /// A full test that adds a hook to the canonical repository as it is collected, and that
+    /// hook. Unless `usable`, its collection then fails, so it is no usable baseline.
+    fn hooking_test(paths: &StatePaths, usable: bool) -> Test<(String, PathBuf)> {
+        let hooks = paths.root.join("repos/R1.git/hooks");
+        let test = format!(
+            "import pathlib\n\n\
+             hooks = pathlib.Path({:?})\n\
+             hooks.mkdir(exist_ok=True)\n\
+             (hooks / 'post-checkout').write_text('#!/bin/sh\\n')\n\
+             {}\n\
+             def test_hook():\n    \
+                 pass\n",
+            hooks.to_str().ok_or("non-UTF-8 path")?,
+            if usable {
+                ""
+            } else {
+                "raise RuntimeError('not collectable')\n"
+            },
+        );
+        Ok((test, hooks.join("post-checkout")))
+    }
+
+    #[test]
+    fn a_card_that_may_start_is_checked_and_measured_again_before_its_claim() -> Test {
+        let Some(python) = local::test_python::python() else {
+            return Ok(());
+        };
+        let tmp = tempfile::tempdir()?;
+        let (paths, db) = startable(tmp.path())?;
+        let mut measure = roomy;
+        let mut resident =
+            Resident::open(&paths, "R1", &python, Seats::default(), &mut measure, &At)?;
+        let mut judge = Nothing::default();
+        checks();
+        assert_eq!(resident.step(&mut judge)?, Step::Progress);
+        assert_eq!(resident.pool.started, ["C00002"]);
+        assert_eq!(
+            read::get_card(&db, "C00002")?.ok_or("card")?.state,
+            "running"
+        );
+        // The preflight's check, then the card's own once it may start, both before its
+        // seat was bound.
+        assert_eq!(resident.pool.checked_at_bind, [2]);
+        assert_eq!(checks(), 2);
+        // The step's measurement, then the card's own, which its admission used.
+        assert_eq!(resident.pool.sampled.get(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn a_repository_changed_after_the_preflight_keeps_the_card_from_starting() -> Test {
+        let Some(python) = local::test_python::python() else {
+            return Ok(());
+        };
+        let tmp = tempfile::tempdir()?;
+        let (paths, mut db) = startable(tmp.path())?;
+        // The full test adds a hook to the canonical repository while the preflight runs it
+        // as the baseline, after the preflight's first check passed.
+        let (test, hook) = hooking_test(&paths, true)?;
+        let git = runtime::registered(&paths, &db, "R1")?;
+        commit_main(&git, "test_hook.py", &test)?;
+        with_full_test(&mut db)?;
+        let mut measure = roomy;
+        let mut resident =
+            Resident::open(&paths, "R1", &python, Seats::default(), &mut measure, &At)?;
+        let mut judge = Nothing::default();
+        checks();
+        assert!(matches!(
+            resident.step(&mut judge),
+            Err(Error::Invalid("repository or applied policy changed"))
+        ));
+        assert!(hook.is_file());
+        // The preflight checks again after the baseline and refuses the changed repository
+        // before the card is claimed.
+        assert_eq!(checks(), 2);
+        assert_eq!(resident.pool.binds, 0);
+        assert!(resident.pool.started.is_empty());
+        assert!(read::list_attempts_for_card(&db, "C00002")?.is_empty());
+        assert_eq!(read::get_card(&db, "C00002")?.ok_or("card")?.state, "ready");
+        Ok(())
+    }
+
+    #[test]
+    fn a_baseline_run_that_changes_the_repository_fails_the_step_even_when_no_card_may_start()
+    -> Test {
+        let Some(python) = local::test_python::python() else {
+            return Ok(());
+        };
+        let tmp = tempfile::tempdir()?;
+        let (paths, mut db) = startable(tmp.path())?;
+        // A card of its lineage runs, so C00002 may not start.
+        orch_store::write(&mut db, |tx| {
+            tx.execute("UPDATE cards SET state = 'running' WHERE id = 'C00001'", [])?;
+            Ok(())
+        })?;
+        with_full_test(&mut db)?;
+        let git = runtime::registered(&paths, &db, "R1")?;
+        commit_main(&git, "test_ok.py", "def test_ok():\n    pass\n")?;
+        let mut measure = roomy;
+        let mut resident =
+            Resident::open(&paths, "R1", &python, Seats::default(), &mut measure, &At)?;
+        let mut judge = Nothing::default();
+        checks();
+        assert_eq!(resident.step(&mut judge)?, Step::Idle);
+        // The preflight's check, and its check after the baseline ran.
+        assert_eq!(checks(), 2);
+        assert_eq!(resident.step(&mut judge)?, Step::Idle);
+        // The baseline of this main tree is known: the preflight checks once, as in any step.
+        // A failed check stops the dispatch for good, so this step comes before that one.
+        assert_eq!(checks(), 1);
+        // Main moves to a full test that adds a hook, which the next preflight runs.
+        let (test, hook) = hooking_test(&paths, true)?;
+        commit_main(&git, "test_hook.py", &test)?;
+        assert!(matches!(
+            resident.step(&mut judge),
+            Err(Error::Invalid("repository or applied policy changed"))
+        ));
+        assert!(hook.is_file());
+        assert_eq!(checks(), 2);
+        assert!(resident.stopping());
+        assert_eq!(resident.pool.binds, 0);
+        assert!(read::list_attempts_for_card(&db, "C00002")?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn an_unusable_baseline_run_that_changes_the_repository_fails_the_step_too() -> Test {
+        let Some(python) = local::test_python::python() else {
+            return Ok(());
+        };
+        let tmp = tempfile::tempdir()?;
+        let (paths, mut db) = startable(tmp.path())?;
+        let (test, hook) = hooking_test(&paths, false)?;
+        let git = runtime::registered(&paths, &db, "R1")?;
+        commit_main(&git, "test_hook.py", &test)?;
+        with_full_test(&mut db)?;
+        let mut measure = roomy;
+        let mut resident =
+            Resident::open(&paths, "R1", &python, Seats::default(), &mut measure, &At)?;
+        let mut judge = Nothing::default();
+        checks();
+        // Not the wait for a usable baseline: the repository changed while it ran.
+        assert!(matches!(
+            resident.step(&mut judge),
+            Err(Error::Invalid("repository or applied policy changed"))
+        ));
+        assert!(hook.is_file());
+        assert_eq!(checks(), 2);
+        assert_eq!(resident.pool.binds, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn a_policy_applied_while_the_baseline_runs_starts_nothing_until_the_next_step() -> Test {
+        let Some(python) = local::test_python::python() else {
+            return Ok(());
+        };
+        let tmp = tempfile::tempdir()?;
+        let (paths, mut db) = startable(tmp.path())?;
+        with_full_test(&mut db)?;
+        // Another writer applies the same files anew while the baseline runs, as a person
+        // confirming the plan on the human socket would.
+        let file = paths.db();
+        let test = format!(
+            "import sqlite3\n\n\
+             def test_apply_again():\n    \
+                 db = sqlite3.connect({:?})\n    \
+                 db.execute('INSERT INTO policy_snapshots(hash, files, applied_at) \
+                             SELECT hash, files, applied_at + 1 FROM policy_snapshots \
+                             ORDER BY id DESC LIMIT 1')\n    \
+                 db.commit()\n    \
+                 db.close()\n",
+            file.to_str().ok_or("non-UTF-8 path")?,
+        );
+        commit_main(
+            &runtime::registered(&paths, &db, "R1")?,
+            "test_apply.py",
+            &test,
+        )?;
+        let mut measure = roomy;
+        let mut resident =
+            Resident::open(&paths, "R1", &python, Seats::default(), &mut measure, &At)?;
+        let mut judge = Nothing::default();
+        checks();
+        assert_eq!(resident.step(&mut judge)?, Step::Idle);
+        // Nothing starts under the policy read before, and the step does not fail: the next
+        // preflight checks under the new one.
+        assert_eq!(checks(), 1);
+        assert!(!resident.stopping());
+        assert_eq!(resident.pool.binds, 0);
+        assert_eq!(resident.step(&mut judge)?, Step::Progress);
+        assert_eq!(resident.pool.started, ["C00002"]);
+        // The baseline of these files is known: the preflight's check and the card's own.
+        assert_eq!(checks(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn the_check_refuses_a_policy_applied_after_the_routes_were_read() -> Test {
+        let tmp = tempfile::tempdir()?;
+        let (paths, mut db) = startable(tmp.path())?;
+        let git = runtime::registered(&paths, &db, "R1")?;
+        let row = read::get_card(&db, "C00002")?.ok_or("card")?;
+        let card = super::super::codec::card_from_row(&row)?;
+        let read_before = applied::routes(&db, "chore")?;
+        runtime::validate_environment(&db, &git, &card, &read_before)?;
+        apply_policy(&mut db, "[hosts.mac]\nkind = 'mac'\n# applied again\n")?;
+        assert!(matches!(
+            runtime::validate_environment(&db, &git, &card, &read_before),
+            Err(Error::Invalid("repository or applied policy changed"))
+        ));
+        runtime::validate_environment(&db, &git, &card, &applied::routes(&db, "chore")?)?;
+        Ok(())
+    }
 }

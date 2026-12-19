@@ -534,6 +534,13 @@ pub(super) fn policy_current(conn: &orch_store::Connection, snapshot: &applied::
     applied::snapshot_of(conn).is_none_or(|s| s == *snapshot)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Calls of [`validate_environment`] on this thread, for tests that count them.
+    pub(super) static ENVIRONMENT_CHECKS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
 // A baseline or a test can run for a long time. Revalidate before dispatch.
 pub(super) fn validate_environment(
     conn: &orch_store::Connection,
@@ -541,6 +548,8 @@ pub(super) fn validate_environment(
     card: &crate::model::Card,
     config: &applied::Config,
 ) -> Result<()> {
+    #[cfg(test)]
+    ENVIRONMENT_CHECKS.with(|n| n.set(n.get() + 1));
     let active = applied::routes(conn, kind_str(card.spec.kind))?;
     let baseline = read::kv_get(conn, &format!("repo:{}:integrity", card.repo_id))?
         .ok_or(Error::Invalid("missing repository integrity baseline"))?;

@@ -11,15 +11,16 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use orch_contract::ids::Kind;
 use orch_contract::{
-    ActionKind, ActionParams, ActionSpec, ConfirmNeed, ConfirmState, ControlApplyRef, DisplayText,
-    Level, MessageKey, MessageRef, PlainMessageRef, Scalar, TargetRef, TextOrigin, TodoBoard,
-    TodoItem, TodoKind, Urgency,
+    ActionKind, ActionParams, ActionSpec, ChoiceOption, ConfirmNeed, ConfirmState, ControlApplyRef,
+    DisplayText, Level, MessageKey, MessageRef, ParamSpec, PlainMessageRef, Scalar, TargetRef,
+    TextOrigin, TodoBoard, TodoItem, TodoKind, Urgency,
 };
 use orch_store::notices::Notice;
 use orch_store::read::{CardRow, StopRow};
 use sha2::{Digest, Sha256};
 
 use super::{PendingApply, shown};
+use crate::skills::PendingSkillsSummary;
 
 /// The versions of the rows a manager run has shown (§27.4 `TodoItem.version`).
 ///
@@ -72,6 +73,12 @@ pub(super) struct UnreadBriefing<'a> {
     pub created_at: f64,
 }
 
+/// A finished goal waiting to be landed into the person's repository (`landing_pending:<goal_id>`).
+pub(super) struct PendingLanding<'a> {
+    pub goal_id: &'a str,
+    pub created_at: f64,
+}
+
 /// What the board is made from.
 pub(super) struct Inputs<'a> {
     pub stops: &'a [StopRow],
@@ -83,6 +90,8 @@ pub(super) struct Inputs<'a> {
     pub cards: &'a BTreeSet<&'a str>,
     pub pending_apply: Option<&'a PendingApply>,
     pub unread_briefings: Vec<UnreadBriefing<'a>>,
+    pub pending_landings: Vec<PendingLanding<'a>>,
+    pub pending_skills: Option<PendingSkillsSummary>,
 }
 
 pub(super) fn board(inputs: &Inputs<'_>) -> TodoBoard {
@@ -147,8 +156,16 @@ pub(super) fn board(inputs: &Inputs<'_>) -> TodoBoard {
             .then_with(|| a.item_id.cmp(&b.item_id))
     });
     let mut fyi_rows: BTreeMap<String, TodoItem> = BTreeMap::new();
+    for landing in &inputs.pending_landings {
+        let item = landing_pending_row(landing);
+        fyi_rows.entry(item.item_id.clone()).or_insert(item);
+    }
     for briefing in &inputs.unread_briefings {
         let item = briefing_unread_row(briefing);
+        fyi_rows.entry(item.item_id.clone()).or_insert(item);
+    }
+    if let Some(skills) = inputs.pending_skills {
+        let item = skills_confirm_row(skills);
         fyi_rows.entry(item.item_id.clone()).or_insert(item);
     }
     let mut fyi: Vec<TodoItem> = fyi_rows.into_values().collect();
@@ -301,6 +318,96 @@ fn notice_row(n: &Notice) -> Option<TodoItem> {
         n.created_at,
         Vec::new(),
     ))
+}
+
+fn skills_confirm_row(summary: PendingSkillsSummary) -> TodoItem {
+    TodoItem {
+        item_id: item_id(TodoKind::SkillsConfirm, "scan"),
+        version: 0,
+        kind: TodoKind::SkillsConfirm,
+        urgency: Urgency::Fyi,
+        level: Level::Info,
+        target: None,
+        title: message(
+            MessageKey::TodoSkillsConfirmTitle,
+            &[
+                ("new", Scalar::Int(summary.new_count)),
+                ("changed", Scalar::Int(summary.changed_count)),
+            ],
+            Vec::new(),
+        ),
+        detail: None,
+        created_at: summary.created_at,
+        actions: vec![
+            ActionSpec {
+                action: None,
+                query: Some("skills".to_owned()),
+                copy: None,
+                key: "enter".to_owned(),
+                label: plain(MessageKey::ViewSkills),
+                human_only: false,
+                needs_confirm: false,
+                destructive: false,
+                params: Vec::new(),
+            },
+            ActionSpec {
+                action: Some(ActionKind::SkillsConfirm),
+                query: None,
+                copy: None,
+                key: "enter".to_owned(),
+                label: plain(MessageKey::ActionSkillsConfirmLabel),
+                human_only: false,
+                needs_confirm: false,
+                destructive: false,
+                params: Vec::new(),
+            },
+        ],
+        premise_report: None,
+        one_way: Vec::new(),
+        package: None,
+        proof: None,
+        control_apply: None,
+    }
+}
+
+fn landing_pending_row(landing: &PendingLanding<'_>) -> TodoItem {
+    let apply = ActionSpec {
+        action: Some(ActionKind::LandingApply),
+        query: None,
+        copy: None,
+        key: "enter".to_owned(),
+        label: plain(MessageKey::ActionLandingApplyLabel),
+        human_only: false,
+        needs_confirm: true,
+        destructive: false,
+        params: vec![ParamSpec {
+            name: "target".to_owned(),
+            r#type: "choice".to_owned(),
+            required: true,
+            max_len: None,
+            choices: vec![
+                ChoiceOption {
+                    value: "branch".to_owned(),
+                    label: plain(MessageKey::ValueLandingBranch),
+                },
+                ChoiceOption {
+                    value: "main".to_owned(),
+                    label: plain(MessageKey::ValueLandingMain),
+                },
+            ],
+        }],
+    };
+    let mut item = row(
+        item_id(TodoKind::LandingPending, landing.goal_id),
+        TodoKind::LandingPending,
+        Level::Info,
+        TargetRef::new(Kind::Goal, landing.goal_id).ok(),
+        message(MessageKey::TodoLandingPendingTitle, &[], Vec::new()),
+        landing.created_at,
+        vec![apply],
+    );
+    item.urgency = Urgency::Fyi;
+    item
 }
 
 fn briefing_unread_row(briefing: &UnreadBriefing<'_>) -> TodoItem {

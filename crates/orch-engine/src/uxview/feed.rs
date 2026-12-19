@@ -15,7 +15,8 @@ use std::collections::VecDeque;
 
 use orch_contract::limits::EXACT_FOR_S;
 use orch_contract::{
-    LimitRow, QuotaKnowledge, Snapshot, UxEvent, UxEventBody, prune_expired_banners, reduce_all,
+    Banner, LimitRow, QuotaKnowledge, Snapshot, UxEvent, UxEventBody, prune_expired_banners,
+    reduce_all,
 };
 use orch_store::{Connection, StoreError};
 
@@ -82,6 +83,9 @@ pub struct Feed {
     seen: Seen,
     quota_deadline: Option<QuotaDeadline>,
     last_checked_at: f64,
+    /// Ephemeral live banners emitted via [`Feed::emit`] (e.g. feedback receipts), kept separate
+    /// from DB-derived banners such as unread briefings so DB updates still clear briefing banners.
+    live_banners: Vec<Banner>,
 }
 
 /// What a refresh compares to skip the database: writes on this connection and on others,
@@ -144,6 +148,7 @@ impl Feed {
             seen,
             quota_deadline,
             last_checked_at: now,
+            live_banners: Vec::new(),
         })
     }
 
@@ -190,6 +195,13 @@ impl Feed {
         let mut facts_seq = facts.clone();
         facts_seq.seq = self.current.seq;
         let mut next = snapshot(conn, &facts_seq, now, &mut self.versions)?;
+        self.live_banners
+            .retain(|b| b.expires_at.is_none_or(|t| t > now));
+        for banner in &self.live_banners {
+            if !next.banners.iter().any(|b| b.banner_id == banner.banner_id) {
+                next.banners.push(banner.clone());
+            }
+        }
         let quota_deadline = next_quota_deadline(conn, facts, &next.limits, now)?;
         let bodies = diff(&self.current, &next);
         let mut seq = self.current.seq;
@@ -224,6 +236,49 @@ impl Feed {
         Ok(sent)
     }
 
+    /// Emit one or more live events (such as `Receipt` or `Banner`) directly onto the feed,
+    /// advancing `seq`, reducing into the current snapshot, and appending to the replay ring.
+    /// Returns how many events were accepted by the contract reducer.
+    pub fn emit(&mut self, bodies: Vec<UxEventBody>, now: f64) -> usize {
+        let mut sent = 0;
+        let at = if now.is_finite() {
+            now.max(self.current.at)
+        } else {
+            self.current.at
+        };
+        for body in bodies {
+            let banner_to_keep = match &body {
+                UxEventBody::Banner { banner } => Some(banner.clone()),
+                _ => None,
+            };
+            let event = UxEvent {
+                run_id: self.current.run_id.clone(),
+                seq: self.current.seq + 1,
+                at,
+                body,
+            };
+            if let Ok(next) = orch_contract::reduce(&self.current, &event) {
+                if let Some(banner) = banner_to_keep {
+                    if let Some(slot) = self
+                        .live_banners
+                        .iter_mut()
+                        .find(|b| b.banner_id == banner.banner_id)
+                    {
+                        *slot = banner;
+                    } else {
+                        self.live_banners.push(banner);
+                    }
+                    self.live_banners
+                        .retain(|b| b.expires_at.is_none_or(|t| t > at));
+                }
+                self.push(event);
+                self.current = next;
+                sent += 1;
+            }
+        }
+        sent
+    }
+
     /// Send a `heartbeat` at `at` (no earlier than the last event): it raises only `seq` and
     /// drops the banners expired by then (§27.6), so a screen that hears nothing else still
     /// hears that the engine is there, and every screen hears the same one.
@@ -237,6 +292,8 @@ impl Feed {
         // A heartbeat always applies; the reducer is the screens' own, so the snapshot
         // stays the one they reach.
         if let Ok(next) = orch_contract::reduce(&self.current, &event) {
+            self.live_banners
+                .retain(|b| b.expires_at.is_none_or(|t| t > event.at));
             self.push(event);
             self.current = next;
         }
