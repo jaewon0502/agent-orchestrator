@@ -9,7 +9,7 @@
 //! `BEGIN IMMEDIATE` transaction, resets lineage holds/strikes on retry, and emits an `"unheld"`
 //! event.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use orch_contract::ids::{Kind, parse_canonical_id};
 use orch_store::write::kv_set;
@@ -263,6 +263,12 @@ pub fn edit_card(
                 "card_json violates CardSpec invariants",
             ));
         }
+        if patch.contains_key("depends_on")
+            && let Err(reason) = sync_and_validate_depends_on(tx, &card, &parsed.depends_on)?
+        {
+            invalid_err = Some(reason);
+            return Err(StoreError::Invalid(reason));
+        }
         let encoded = serde_json::to_string(&merged_val)
             .map_err(|_| StoreError::Invalid("failed to encode spec"))?;
         tx.execute(
@@ -439,6 +445,72 @@ pub fn complete_workspace_fix(
         return Err(err.into());
     }
     res.map_err(Into::into)
+}
+
+fn sync_and_validate_depends_on(
+    tx: &Transaction<'_>,
+    card: &orch_store::read::CardRow,
+    deps: &[String],
+) -> Result<Result<(), &'static str>, StoreError> {
+    let goal_cards = read::list_cards(
+        tx,
+        read::CardFilter {
+            goal_id: Some(&card.goal_id),
+            ..read::CardFilter::default()
+        },
+    )?;
+    let mut slug_to_id: HashMap<&str, &str> = HashMap::with_capacity(goal_cards.len());
+    let mut id_set: HashSet<&str> = HashSet::with_capacity(goal_cards.len());
+    for row in &goal_cards {
+        slug_to_id.insert(row.slug.as_str(), row.id.as_str());
+        id_set.insert(row.id.as_str());
+    }
+
+    let mut resolved: Vec<String> = Vec::with_capacity(deps.len());
+    let mut seen: HashSet<&str> = HashSet::with_capacity(deps.len());
+    for raw in deps {
+        let Some(&dep_id) = slug_to_id
+            .get(raw.as_str())
+            .or_else(|| id_set.get(raw.as_str()))
+        else {
+            return Ok(Err("depends_on references unknown card"));
+        };
+        if dep_id == card.id {
+            return Ok(Err("card cannot depend on itself"));
+        }
+        if seen.insert(dep_id) {
+            resolved.push(dep_id.to_owned());
+        }
+    }
+
+    // Check whether adding `card.id -> dep_id` creates a cycle in the goal's dependency graph.
+    let mut visited: HashSet<String> = HashSet::new();
+    let mut stack: Vec<String> = resolved.clone();
+    while let Some(node) = stack.pop() {
+        if node == card.id {
+            return Ok(Err("depends_on introduces a dependency cycle"));
+        }
+        if !visited.insert(node.clone()) {
+            continue;
+        }
+        for next in read::card_dependencies(tx, &node)? {
+            if next == card.id {
+                return Ok(Err("depends_on introduces a dependency cycle"));
+            }
+            if !visited.contains(&next) {
+                stack.push(next);
+            }
+        }
+    }
+
+    tx.execute("DELETE FROM card_deps WHERE card_id = ?1", [&card.id])?;
+    for dep_id in &resolved {
+        tx.execute(
+            "INSERT INTO card_deps (card_id, depends_on) VALUES (?1, ?2)",
+            (&card.id, dep_id),
+        )?;
+    }
+    Ok(Ok(()))
 }
 
 fn require_actionable_held(
@@ -765,6 +837,122 @@ mod tests {
                 lineage_id: "L1".into(),
                 next_state: "cancelled".into(),
             }
+        );
+    }
+
+    #[test]
+    fn edit_card_validates_and_syncs_depends_on_and_rejects_missing_or_cyclic_deps() {
+        let (_dir, mut conn) = setup_held_db();
+        // Add two sibling cards in G1:
+        // - C00015 ("downstream") depends on C00014 (so making C00014 depend on C00015 is a cycle)
+        // - C00016 ("prereq") has no deps (valid prerequisite for C00014)
+        orch_store::write(&mut conn, |tx| {
+            work::insert_lineage(tx, "L2", "R1", &[], &[], NOW - 90.0)?;
+            let spec_down = crate::manager::codec::spec_to_value(&crate::model::CardSpec::new(
+                "downstream",
+                crate::model::CardKind::Build,
+                "Downstream",
+                "Depends on C00014",
+            ));
+            let spec_pre = crate::manager::codec::spec_to_value(&crate::model::CardSpec::new(
+                "prereq",
+                crate::model::CardKind::Build,
+                "Prereq",
+                "Prerequisite card",
+            ));
+            work::insert_cards(
+                tx,
+                &[
+                    work::NewCard {
+                        id: "C00015",
+                        goal_id: "G1",
+                        repo_id: "R1",
+                        lineage_id: "L2",
+                        slug: "downstream",
+                        kind: "build",
+                        spec: &spec_down,
+                        depends_on: &["C00014".to_owned()],
+                        state: "waiting",
+                        acceptance_ref: None,
+                        acceptance_hashes: &[],
+                        hold_reason: None,
+                        hold_kind: None,
+                        created_at: Some(NOW - 80.0),
+                    },
+                    work::NewCard {
+                        id: "C00016",
+                        goal_id: "G1",
+                        repo_id: "R1",
+                        lineage_id: "L2",
+                        slug: "prereq",
+                        kind: "build",
+                        spec: &spec_pre,
+                        depends_on: &[],
+                        state: "ready",
+                        acceptance_ref: None,
+                        acceptance_hashes: &[],
+                        hold_reason: None,
+                        hold_kind: None,
+                        created_at: Some(NOW - 80.0),
+                    },
+                ],
+                NOW - 80.0,
+            )
+        })
+        .unwrap();
+
+        let original_spec = read::get_card(&conn, "C00014").unwrap().unwrap().spec;
+
+        // 1. Unknown dependency is rejected while preserving hold, spec, lineage, and card_deps.
+        let err_missing = edit_card(
+            &mut conn,
+            "C00014",
+            r#"{"depends_on":["nonexistent"]}"#,
+            NOW,
+        );
+        assert!(matches!(err_missing, Err(HoldActionError::Invalid(_))));
+        let after_missing = read::get_card(&conn, "C00014").unwrap().unwrap();
+        assert_eq!(after_missing.state, "held");
+        assert_eq!(after_missing.spec, original_spec);
+        assert!(read::card_dependencies(&conn, "C00014").unwrap().is_empty());
+
+        // 2. Mutual dependency cycle (C00014 -> C00015 -> C00014) is rejected atomically.
+        let err_cycle = edit_card(&mut conn, "C00014", r#"{"depends_on":["downstream"]}"#, NOW);
+        assert!(matches!(err_cycle, Err(HoldActionError::Invalid(_))));
+        let after_cycle = read::get_card(&conn, "C00014").unwrap().unwrap();
+        assert_eq!(after_cycle.state, "held");
+        assert_eq!(after_cycle.spec, original_spec);
+        assert!(read::card_dependencies(&conn, "C00014").unwrap().is_empty());
+        let lin_l1 = read::list_lineages(&conn, "R1", None)
+            .unwrap()
+            .into_iter()
+            .find(|l| l.id == "L1")
+            .unwrap();
+        assert!(lin_l1.held);
+        assert_eq!(lin_l1.strikes, 3);
+
+        // 3. Valid dependency update updates BOTH spec and card_deps in the same transaction.
+        let ok = edit_card(
+            &mut conn,
+            "C00014",
+            r#"{"depends_on":["prereq"]}"#,
+            NOW + 1.0,
+        )
+        .unwrap();
+        assert_eq!(
+            ok,
+            HoldActionOutcome::Applied {
+                card_id: "C00014".into(),
+                lineage_id: "L1".into(),
+                next_state: "waiting".into(),
+            }
+        );
+        let after_ok = read::get_card(&conn, "C00014").unwrap().unwrap();
+        assert_eq!(after_ok.state, "waiting");
+        assert_eq!(after_ok.spec["depends_on"], json!(["prereq"]));
+        assert_eq!(
+            read::card_dependencies(&conn, "C00014").unwrap(),
+            vec!["C00016".to_owned()]
         );
     }
 }
