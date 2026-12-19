@@ -173,9 +173,10 @@ pub fn validate_blueprint(bp: &Blueprint) -> Vec<Violation> {
         }
     }
 
-    // 6. Guardrail specs must reference known stack-template rule IDs and matching tools/kinds.
+    // 6. Guardrail specs must reference registered rule IDs matching the chosen stack(s), tool, and kind.
+    let selected_stacks = blueprint_stacks(bp);
     for (i, g) in bp.guardrails.iter().enumerate() {
-        if !is_known_guardrail_rule(g) {
+        if !is_known_guardrail_rule(g, &selected_stacks) {
             let mut args = BTreeMap::new();
             args.insert("rule_id".to_owned(), Scalar::Str(g.rule_id.clone()));
             violations.push(Violation {
@@ -658,109 +659,152 @@ fn derive_blueprint_eta(conn: &Connection) -> Result<EtaEstimate, BlueprintError
     })
 }
 
-fn is_ruff_rule_code(code: &str) -> bool {
-    let bytes = code.as_bytes();
-    let prefix_len = bytes.iter().take_while(|b| b.is_ascii_uppercase()).count();
-    let digits_len = bytes.get(prefix_len..).map_or(0, |rest| {
-        rest.iter().take_while(|b| b.is_ascii_digit()).count()
-    });
-    (1..=4).contains(&prefix_len)
-        && (1..=4).contains(&digits_len)
-        && prefix_len + digits_len == bytes.len()
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum GuardrailStack {
+    Python,
+    TypeScript,
+    Rust,
+    Go,
 }
 
-fn is_known_guardrail_rule(g: &GuardrailSpec) -> bool {
+fn blueprint_stacks(bp: &Blueprint) -> HashSet<GuardrailStack> {
+    let mut stacks = HashSet::new();
+    for tc in &bp.contracts.environment.toolchains {
+        match tc.lang.trim().to_ascii_lowercase().as_str() {
+            "python" | "py" => {
+                stacks.insert(GuardrailStack::Python);
+            }
+            "typescript" | "ts" | "javascript" | "js" | "node" | "nodejs" => {
+                stacks.insert(GuardrailStack::TypeScript);
+            }
+            "rust" | "rs" => {
+                stacks.insert(GuardrailStack::Rust);
+            }
+            "go" | "golang" => {
+                stacks.insert(GuardrailStack::Go);
+            }
+            _ => {}
+        }
+    }
+    stacks
+}
+
+fn registered_rule_stack(g: &GuardrailSpec) -> Option<GuardrailStack> {
     let rule = g.rule_id.trim();
     let tool = g.tool.trim();
     if rule.is_empty() || tool.is_empty() || rule != g.rule_id || tool != g.tool {
-        return false;
+        return None;
     }
     match tool {
         "ruff" => {
-            if !matches!(g.kind, GuardrailKind::Lint | GuardrailKind::Unused) {
-                return false;
-            }
-            matches!(
+            let valid = match g.kind {
+                GuardrailKind::Lint => matches!(
+                    rule,
+                    "py.ruff.pyflakes"
+                        | "py.ruff.bugbear"
+                        | "py.ruff.forbid_debug"
+                        | "py.ruff.lint"
+                        | "py.ruff.F401"
+                        | "py.ruff.F841"
+                        | "py.ruff.B006"
+                        | "py.ruff.E501"
+                        | "py.ruff.I001"
+                ),
+                GuardrailKind::Unused => matches!(
+                    rule,
+                    "py.ruff.unused"
+                        | "py.ruff.unused_imports"
+                        | "py.ruff.unused_variables"
+                        | "py.ruff.F401"
+                        | "py.ruff.F841"
+                ),
+                _ => false,
+            };
+            valid.then_some(GuardrailStack::Python)
+        }
+        "mypy" => (g.kind == GuardrailKind::Typecheck
+            && matches!(rule, "py.mypy.strict" | "py.mypy.typecheck"))
+        .then_some(GuardrailStack::Python),
+        "pyright" => (g.kind == GuardrailKind::Typecheck
+            && matches!(rule, "py.pyright.strict" | "py.pyright.typecheck"))
+        .then_some(GuardrailStack::Python),
+        "import-linter" => (g.kind == GuardrailKind::ImportBoundary
+            && matches!(
                 rule,
-                "py.ruff.pyflakes"
-                    | "py.ruff.bugbear"
-                    | "py.ruff.unused_imports"
-                    | "py.ruff.unused_variables"
-                    | "py.ruff.forbid_debug"
-                    | "py.ruff.lint"
-                    | "py.ruff.unused"
-            ) || rule.strip_prefix("py.ruff.").is_some_and(is_ruff_rule_code)
-        }
-        "mypy" => {
-            g.kind == GuardrailKind::Typecheck
-                && matches!(rule, "py.mypy.strict" | "py.mypy.typecheck")
-        }
-        "pyright" => {
-            g.kind == GuardrailKind::Typecheck
-                && matches!(rule, "py.pyright.strict" | "py.pyright.typecheck")
-        }
-        "import-linter" => {
-            g.kind == GuardrailKind::ImportBoundary
-                && matches!(
-                    rule,
-                    "py.import_linter.layers"
-                        | "py.import_linter.boundary"
-                        | "py.import-linter.layers"
-                        | "py.import-linter.boundary"
-                )
-        }
+                "py.import_linter.layers"
+                    | "py.import_linter.boundary"
+                    | "py.import-linter.layers"
+                    | "py.import-linter.boundary"
+            ))
+        .then_some(GuardrailStack::Python),
         "tsc" => {
-            matches!(g.kind, GuardrailKind::Typecheck | GuardrailKind::Unused)
-                && matches!(
+            let valid = match g.kind {
+                GuardrailKind::Typecheck => matches!(
                     rule,
-                    "ts.strict"
-                        | "ts.typecheck"
-                        | "ts.no_unused_locals"
-                        | "ts.no_unused_parameters"
-                        | "ts.no_fallthrough_cases_in_switch"
-                )
+                    "ts.strict" | "ts.typecheck" | "ts.no_fallthrough_cases_in_switch"
+                ),
+                GuardrailKind::Unused => {
+                    matches!(rule, "ts.no_unused_locals" | "ts.no_unused_parameters")
+                }
+                _ => false,
+            };
+            valid.then_some(GuardrailStack::TypeScript)
         }
         "eslint" => {
-            matches!(
-                g.kind,
-                GuardrailKind::Lint | GuardrailKind::ImportBoundary | GuardrailKind::Unused
-            ) && matches!(
-                rule,
-                "ts.eslint.no_explicit_any"
-                    | "ts.eslint.no_floating_promises"
-                    | "ts.eslint.import_boundary"
-                    | "ts.eslint.layers"
-                    | "ts.eslint.lint"
-                    | "js.eslint.lint"
-                    | "js.eslint.import_boundary"
-            )
+            let valid = match g.kind {
+                GuardrailKind::Lint => matches!(
+                    rule,
+                    "ts.eslint.no_explicit_any"
+                        | "ts.eslint.no_floating_promises"
+                        | "ts.eslint.lint"
+                        | "js.eslint.lint"
+                ),
+                GuardrailKind::ImportBoundary => matches!(
+                    rule,
+                    "ts.eslint.import_boundary" | "ts.eslint.layers" | "js.eslint.import_boundary"
+                ),
+                GuardrailKind::Unused => {
+                    matches!(
+                        rule,
+                        "ts.eslint.no_unused_vars" | "js.eslint.no_unused_vars"
+                    )
+                }
+                _ => false,
+            };
+            valid.then_some(GuardrailStack::TypeScript)
         }
-        "knip" => {
-            g.kind == GuardrailKind::Unused && matches!(rule, "ts.knip.unused" | "js.knip.unused")
-        }
+        "knip" => (g.kind == GuardrailKind::Unused
+            && matches!(rule, "ts.knip.unused" | "js.knip.unused"))
+        .then_some(GuardrailStack::TypeScript),
         "clippy" => {
-            matches!(g.kind, GuardrailKind::Lint | GuardrailKind::Unused)
-                && matches!(
+            let valid = match g.kind {
+                GuardrailKind::Lint => matches!(
                     rule,
-                    "rs.clippy.lint"
-                        | "rs.clippy.pedantic"
-                        | "rs.clippy.warnings"
-                        | "rs.clippy.unused"
-                )
+                    "rs.clippy.lint" | "rs.clippy.pedantic" | "rs.clippy.warnings"
+                ),
+                GuardrailKind::Unused => rule == "rs.clippy.unused",
+                _ => false,
+            };
+            valid.then_some(GuardrailStack::Rust)
         }
-        "rustc" | "cargo-check" => {
-            g.kind == GuardrailKind::Typecheck
-                && matches!(rule, "rs.typecheck" | "rs.rustc.typecheck")
-        }
-        "go vet" | "vet" | "golangci-lint" => {
-            g.kind == GuardrailKind::Lint
-                && matches!(
-                    rule,
-                    "go.vet.lint" | "go.golangci.lint" | "go.staticcheck.lint"
-                )
-        }
-        _ => false,
+        "rustc" | "cargo-check" => (g.kind == GuardrailKind::Typecheck
+            && matches!(rule, "rs.typecheck" | "rs.rustc.typecheck"))
+        .then_some(GuardrailStack::Rust),
+        "go vet" | "vet" | "golangci-lint" => (g.kind == GuardrailKind::Lint
+            && matches!(
+                rule,
+                "go.vet.lint" | "go.golangci.lint" | "go.staticcheck.lint"
+            ))
+        .then_some(GuardrailStack::Go),
+        _ => None,
     }
+}
+
+fn is_known_guardrail_rule(g: &GuardrailSpec, selected_stacks: &HashSet<GuardrailStack>) -> bool {
+    let Some(rule_stack) = registered_rule_stack(g) else {
+        return false;
+    };
+    selected_stacks.is_empty() || selected_stacks.contains(&rule_stack)
 }
 
 fn has_glob_meta(s: &str) -> bool {
@@ -1212,7 +1256,79 @@ mod tests {
                 warn_until: None,
             },
         ];
+        // Match toolchains to the guardrails' stacks.
+        bp_ok.contracts.environment.toolchains = vec![
+            orch_contract::Toolchain {
+                lang: "python".into(),
+                version: Some("3.12".into()),
+                manager: "uv".into(),
+            },
+            orch_contract::Toolchain {
+                lang: "typescript".into(),
+                version: Some("5.6".into()),
+                manager: "pnpm".into(),
+            },
+        ];
         assert!(validate_blueprint(&bp_ok).is_empty());
+
+        // Shape-valid but unregistered ruff code (py.ruff.ZZZZ9999) must be rejected and block confirm.
+        let (_dir, mut conn) = setup_db();
+        let mut bp_unreg = bp_ok.clone();
+        bp_unreg.guardrails = vec![orch_contract::GuardrailSpec {
+            rule_id: "py.ruff.ZZZZ9999".into(),
+            kind: GuardrailKind::Lint,
+            tool: "ruff".into(),
+            enabled: true,
+            origin: "seed".into(),
+            config_paths: vec!["pyproject.toml".into()],
+            warn_until: None,
+        }];
+        bp_unreg.hash.clear();
+        let saved_unreg = save_blueprint(&mut conn, &bp_unreg).unwrap();
+        assert!(
+            saved_unreg
+                .violations
+                .iter()
+                .any(|v| v.code == "guardrail_unknown_rule")
+        );
+        let confirm_unreg = confirm_blueprint(
+            &mut conn,
+            &saved_unreg.goal_id,
+            &BlueprintRef {
+                goal_id: saved_unreg.goal_id.clone(),
+                version: saved_unreg.version,
+                hash: saved_unreg.hash.clone(),
+            },
+            "human",
+            NOW + 1.0,
+        )
+        .unwrap();
+        assert!(matches!(
+            confirm_unreg,
+            ConfirmBlueprintOutcome::Violations(_)
+        ));
+
+        // Cross-stack mismatch (Python rule on Rust-only toolchain) is also rejected.
+        let mut bp_mismatch = bp_ok;
+        bp_mismatch.contracts.environment.toolchains = vec![orch_contract::Toolchain {
+            lang: "rust".into(),
+            version: Some("1.85".into()),
+            manager: "cargo".into(),
+        }];
+        bp_mismatch.guardrails = vec![orch_contract::GuardrailSpec {
+            rule_id: "py.ruff.F401".into(),
+            kind: GuardrailKind::Lint,
+            tool: "ruff".into(),
+            enabled: true,
+            origin: "seed".into(),
+            config_paths: vec!["pyproject.toml".into()],
+            warn_until: None,
+        }];
+        assert!(
+            validate_blueprint(&bp_mismatch)
+                .iter()
+                .any(|v| v.code == "guardrail_unknown_rule")
+        );
     }
 
     #[test]
