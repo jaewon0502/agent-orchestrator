@@ -1,8 +1,11 @@
 //! One repo, one writer. Commit the inputs to each external operation before
 //! handing it to a port. A later phase reads the result back from the store.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fmt;
+use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use orch_contract::ids::Kind;
@@ -73,6 +76,19 @@ convert!(CommitError, Commit);
 
 pub(super) type Result<T> = std::result::Result<T, Error>;
 
+/// Writes on this connection and commits by other connections, as the screen feed counts them.
+type Seen = (u64, i64);
+
+/// The repo's cards as last read, and when. The stamp only holds for the connection that
+/// took it, so engines share one only if they use the same connection and repo.
+pub(super) type CardCache = Rc<RefCell<Option<(Seen, Arc<[Card]>)>>>;
+
+#[cfg(test)]
+thread_local! {
+    /// Card reads on this thread, for tests that count them.
+    pub(super) static CARD_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// A synchronous manager for an already registered repository and applied routes.
 /// A tick gives work already in progress priority over new attempts.
 pub struct Engine<'a> {
@@ -102,6 +118,8 @@ pub struct Engine<'a> {
     pub(super) recovered: bool,
     pub(super) git_failures: u32,
     pub(super) probe_after: Option<f64>,
+    /// A resident lends its own so that the read outlives this engine.
+    pub(super) read_cards: CardCache,
 }
 
 impl<'a> Engine<'a> {
@@ -152,6 +170,7 @@ impl<'a> Engine<'a> {
             recovered: false,
             git_failures: 0,
             probe_after: None,
+            read_cards: CardCache::default(),
         }
     }
 
@@ -179,8 +198,24 @@ impl<'a> Engine<'a> {
         self.clock.now()
     }
 
-    pub(super) fn cards(&self) -> Result<Vec<Card>> {
-        read::list_cards(
+    /// All of the repo's cards, merged ones included. Read again only after a write on this
+    /// connection or a commit by another one.
+    pub(super) fn cards(&self) -> Result<Arc<[Card]>> {
+        // Counted before the read: a commit during it only costs another read.
+        let seen = (
+            self.conn.total_changes(),
+            self.conn
+                .query_row("PRAGMA data_version", [], |r| r.get(0))
+                .map_err(StoreError::from)?,
+        );
+        if let Some((at, cards)) = &*self.read_cards.borrow()
+            && *at == seen
+        {
+            return Ok(Arc::clone(cards));
+        }
+        #[cfg(test)]
+        CARD_READS.with(|n| n.set(n.get() + 1));
+        let cards: Arc<[Card]> = read::list_cards(
             self.conn,
             CardFilter {
                 repo_id: Some(self.repo),
@@ -189,7 +224,9 @@ impl<'a> Engine<'a> {
         )?
         .iter()
         .map(|r| Ok(card_from_row(r)?))
-        .collect()
+        .collect::<Result<_>>()?;
+        *self.read_cards.borrow_mut() = Some((seen, Arc::clone(&cards)));
+        Ok(cards)
     }
 
     pub(super) fn stopped(&self, scope: &str, id: &str) -> bool {
@@ -634,4 +671,80 @@ pub(super) fn state(
         json!({"state":to}),
         now,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::*;
+    use crate::gitops::{Git, GitOptions};
+
+    type Test<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+    struct At;
+    impl Clock for At {
+        fn now(&self) -> f64 {
+            2.0
+        }
+    }
+
+    /// A file database: another connection's commits only show up there.
+    fn fixture(root: &Path) -> Test<(Connection, Canonical)> {
+        let git = Git::new(&root.join("gitconfig"), GitOptions::default())?;
+        let git = Canonical::new(git, &root.join("r.git"));
+        let mut db = orch_store::open(root.join("db"))?;
+        orch_store::migrate(&mut db)?;
+        write(&mut db, |tx| {
+            tx.execute_batch(r#"
+                INSERT INTO repos (id, source_path, canonical_path, default_branch, created_at)
+                    VALUES ('R1', 'src', 'r.git', 'main', 1);
+                INSERT INTO goals (id, repo_id, prompt, state, allowed_effects, created_at, updated_at)
+                    VALUES ('G1', 'R1', 'goal', 'active', '[]', 1, 1);
+                INSERT INTO lineages (id, repo_id, owns_paths, test_ids, created_at, updated_at)
+                    VALUES ('L1', 'R1', '[]', '[]', 1, 1);
+                INSERT INTO cards (id, goal_id, repo_id, lineage_id, slug, kind, spec, state, created_at, updated_at)
+                    VALUES ('C00001', 'G1', 'R1', 'L1', 'a', 'chore',
+                            '{"slug":"a","kind":"chore","title":"A","instructions":"Edit a.txt"}',
+                            'merged', 1, 1),
+                           ('C00002', 'G1', 'R1', 'L1', 'b', 'chore',
+                            '{"slug":"b","kind":"chore","title":"B","instructions":"Edit b.txt"}',
+                            'waiting', 1, 1);"#)?;
+            Ok(())
+        })?;
+        Ok((db, git))
+    }
+
+    fn ready(tx: &Transaction<'_>) -> std::result::Result<(), StoreError> {
+        work::set_card_state(tx, "C00002", "ready", None, 2.0).map(drop)
+    }
+
+    #[test]
+    fn cards_are_read_once_until_this_connection_writes() -> Test {
+        let tmp = tempfile::tempdir()?;
+        let (mut db, git) = fixture(tmp.path())?;
+        let engine = Engine::for_phase(&mut db, "R1", &git, &[], None, &At);
+        let first = engine.cards()?;
+        assert_eq!(first.len(), 2);
+        assert!(Arc::ptr_eq(&first, &engine.cards()?));
+        write(engine.conn, ready)?;
+        let after = engine.cards()?;
+        assert!(!Arc::ptr_eq(&first, &after));
+        assert_eq!(after[0].state, CardState::Merged);
+        assert_eq!(after[1].state, CardState::Ready);
+        assert!(Arc::ptr_eq(&after, &engine.cards()?));
+        Ok(())
+    }
+
+    #[test]
+    fn cards_see_a_commit_by_another_connection() -> Test {
+        let tmp = tempfile::tempdir()?;
+        let (mut db, git) = fixture(tmp.path())?;
+        let mut other = orch_store::open(tmp.path().join("db"))?;
+        let engine = Engine::for_phase(&mut db, "R1", &git, &[], None, &At);
+        assert_eq!(engine.cards()?[1].state, CardState::Waiting);
+        write(&mut other, ready)?;
+        assert_eq!(engine.cards()?[1].state, CardState::Ready);
+        Ok(())
+    }
 }

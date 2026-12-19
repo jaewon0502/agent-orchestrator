@@ -118,12 +118,11 @@ impl Engine<'_> {
 
     fn issue_worker(
         &mut self,
-        cards: Vec<Card>,
+        cards: Arc<[Card]>,
         target: Option<&str>,
         expected: Option<&str>,
         mut bind: impl FnMut(&Offering) -> bool,
     ) -> Result<Scheduled> {
-        let cards: Arc<[Card]> = cards.into();
         let mut ready: Vec<_> = cards
             .iter()
             .enumerate()
@@ -133,22 +132,22 @@ impl Engine<'_> {
         for (index, card) in ready {
             if !self.due(&card.id)
                 || cards.iter().any(|c| {
-                    (c.lineage_id == card.lineage_id
+                    // The state first: most cards are merged, and the glob test is not cheap.
+                    matches!(
+                        c.state,
+                        CardState::Running
+                            | CardState::Checking
+                            | CardState::RedCheck
+                            | CardState::Judging
+                            | CardState::Queued
+                            | CardState::Merging
+                    ) && (c.lineage_id == card.lineage_id
                         || c.spec.owns_paths.iter().any(|p| {
                             card.spec
                                 .owns_paths
                                 .iter()
                                 .any(|q| crate::protected::globs_may_overlap(p, q, true))
                         }))
-                        && matches!(
-                            c.state,
-                            CardState::Running
-                                | CardState::Checking
-                                | CardState::RedCheck
-                                | CardState::Judging
-                                | CardState::Queued
-                                | CardState::Merging
-                        )
                 })
             {
                 continue;

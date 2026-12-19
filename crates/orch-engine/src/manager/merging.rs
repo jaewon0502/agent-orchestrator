@@ -796,7 +796,7 @@ impl Engine<'_> {
                 && only_goal.is_none_or(|id| c.goal_id == id)
         }) {
             if c.spec.end_to_end {
-                if enqueue_e2e && mergeq::e2e_gate(c, &cards).is_ok_and(|gate| gate.ready) {
+                if enqueue_e2e && mergeq::e2e_gate(c, cards.iter()).is_ok_and(|gate| gate.ready) {
                     write(self.conn, |tx| {
                         work::enqueue_merge(tx, &c.repo_id, &c.id, None, now)?;
                         state(tx, c, "queued", now)

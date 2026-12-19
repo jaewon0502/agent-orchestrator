@@ -489,7 +489,8 @@ impl HumanServer {
     /// hold the stop for good; the reference bounds its joins too.
     ///
     /// # Errors
-    /// The listener failing (not a peer going away).
+    /// The listener failing (not a peer going away, nor descriptors or memory running out
+    /// for a while).
     pub fn serve(&self) -> io::Result<()> {
         let served = self.accept_until_stopped();
         self.shared.stop.store(true, Ordering::SeqCst);
@@ -504,17 +505,14 @@ impl HumanServer {
             }
             let conn = match self.listener.accept() {
                 Ok((c, _)) => c,
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        io::ErrorKind::WouldBlock
-                            | io::ErrorKind::Interrupted
-                            | io::ErrorKind::ConnectionAborted
-                    ) =>
-                {
-                    continue;
-                }
-                Err(e) => return Err(e),
+                Err(e) => match accept_failure(&e) {
+                    AcceptFailure::Retry => continue,
+                    AcceptFailure::Pause => {
+                        std::thread::sleep(POLL);
+                        continue;
+                    }
+                    AcceptFailure::Fatal => return Err(e),
+                },
             };
             // BSD sockets inherit O_NONBLOCK from the listener; Linux ones do not.
             if conn.set_nonblocking(false).is_err() {
@@ -744,6 +742,32 @@ fn verify_socket(meta: &std::fs::Metadata) -> io::Result<()> {
         return Err(refused("the bound socket is not ours and 0600"));
     }
     Ok(())
+}
+
+/// What the accept loop does after `accept` fails.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AcceptFailure {
+    /// The connection went away or a signal came: accept again at once.
+    Retry,
+    /// Descriptors or kernel memory ran out, which passes as connections and workers end.
+    /// Linux leaves the connection waiting, which keeps the listener readable: wait a poll
+    /// first, or the loop spins.
+    Pause,
+    /// The listener itself failed.
+    Fatal,
+}
+
+fn accept_failure(e: &io::Error) -> AcceptFailure {
+    if matches!(
+        e.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted
+    ) {
+        return AcceptFailure::Retry;
+    }
+    match e.raw_os_error() {
+        Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM) => AcceptFailure::Pause,
+        _ => AcceptFailure::Fatal,
+    }
 }
 
 fn poll_readable(fd: i32, wait: Duration) -> io::Result<bool> {
@@ -2157,6 +2181,119 @@ mod tests {
         // The handler call under way when the stop came has ended, and so has its thread.
         assert_eq!(fake.slow.load(Ordering::SeqCst), 2);
         assert!(server.shared.conns().open.is_empty());
+    }
+
+    #[test]
+    fn accept_failures_are_retried_paused_or_fatal() {
+        let os = io::Error::from_raw_os_error;
+        for kind in [
+            io::ErrorKind::WouldBlock,
+            io::ErrorKind::Interrupted,
+            io::ErrorKind::ConnectionAborted,
+        ] {
+            assert_eq!(
+                accept_failure(&io::Error::from(kind)),
+                AcceptFailure::Retry,
+                "{kind:?}"
+            );
+        }
+        for errno in [libc::EAGAIN, libc::EINTR, libc::ECONNABORTED] {
+            assert_eq!(accept_failure(&os(errno)), AcceptFailure::Retry, "{errno}");
+        }
+        for errno in [libc::EMFILE, libc::ENFILE, libc::ENOBUFS, libc::ENOMEM] {
+            assert_eq!(accept_failure(&os(errno)), AcceptFailure::Pause, "{errno}");
+        }
+        for errno in [libc::EBADF, libc::EINVAL, libc::ENOTSOCK, libc::EFAULT] {
+            assert_eq!(accept_failure(&os(errno)), AcceptFailure::Fatal, "{errno}");
+        }
+    }
+
+    /// Set in the child [`a_server_out_of_descriptors_accepts_again_once_they_are_back`]
+    /// starts.
+    const FD_CHILD: &str = "ORCH_TEST_ACCEPT_FD_CHILD";
+
+    #[test]
+    fn a_server_out_of_descriptors_accepts_again_once_they_are_back() {
+        // The descriptor limit is the process's: lower it only in a child running one test.
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "human::server::tests::child_runs_out_of_descriptors",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(FD_CHILD, "1")
+            .output()
+            .unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        // "1 passed": the child found the test and ran it.
+        assert!(out.status.success() && text.contains("1 passed"), "{text}");
+    }
+
+    /// User and system time this process has used.
+    fn cpu_time() -> Duration {
+        // SAFETY: all zeroes is a valid rusage.
+        let mut u: libc::rusage = unsafe { std::mem::zeroed() };
+        // SAFETY: getrusage writes one valid rusage we own.
+        assert_eq!(unsafe { libc::getrusage(libc::RUSAGE_SELF, &raw mut u) }, 0);
+        let tv = |t: libc::timeval| {
+            Duration::from_secs(u64::try_from(t.tv_sec).unwrap())
+                + Duration::from_micros(u64::try_from(t.tv_usec).unwrap())
+        };
+        tv(u.ru_utime) + tv(u.ru_stime)
+    }
+
+    #[test]
+    fn child_runs_out_of_descriptors() {
+        if std::env::var_os(FD_CHILD).is_none() {
+            return;
+        }
+        let s = Running::start(PeerLevel::Operate, 4);
+        let first = std::fs::File::open("/dev/null").unwrap();
+        // A limit a little above the lowest free descriptor fills the table quickly.
+        let lowest = libc::rlim_t::try_from(first.as_raw_fd()).unwrap();
+        let mut lim = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: getrlimit writes one valid rlimit we own.
+        assert_eq!(
+            unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut lim) },
+            0
+        );
+        lim.rlim_cur = lim.rlim_cur.min(lowest + 32);
+        // SAFETY: setrlimit reads one valid rlimit; the lower limit is this child's alone.
+        assert_eq!(
+            unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const lim) },
+            0
+        );
+        let mut held = vec![first];
+        loop {
+            match std::fs::File::open("/dev/null") {
+                Ok(f) => held.push(f),
+                Err(e) => {
+                    assert_eq!(e.raw_os_error(), Some(libc::EMFILE), "{e}");
+                    break;
+                }
+            }
+        }
+        // One descriptor for a client and none left for the server to accept it with.
+        held.pop();
+        let _waiting = UnixStream::connect(&s.path).unwrap();
+        let before = cpu_time();
+        std::thread::sleep(POLL * 3);
+        // The waiting connection may keep the listener readable: the server must not spin.
+        let spent = cpu_time() - before;
+        assert!(spent < POLL, "{spent:?} of CPU while out of descriptors");
+        drop(held);
+        let (mut c, mut r) = s.connect();
+        let v = ask(&mut c, &mut r, r#"{"v":1,"id":"h","op":"ux_hello"}"#);
+        assert_eq!(v["result"]["level"], "operate");
+        s.stop();
     }
 
     #[test]
