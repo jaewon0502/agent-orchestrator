@@ -9,6 +9,7 @@
 //! from schema 4 (α14, α15) and keep the projection in memory (α08b).
 
 mod diff;
+pub mod doctor;
 mod feed;
 pub mod settings;
 mod snapshot;
