@@ -504,10 +504,7 @@ fn model_info_for_attempt(
     };
     let mismatch = match requested.as_deref() {
         Some(req_model) if !served_vec.is_empty() => served_vec.iter().any(|s| s != req_model),
-        Some(req_model) => reported_clean
-            .as_deref()
-            .is_some_and(|rep| rep != req_model),
-        None => false,
+        _ => false,
     };
     ModelInfo {
         harness,
@@ -1289,5 +1286,57 @@ mod tests {
         // C00002 (direct) + C00003 (transitive via unfinished C00002); C00004 is merged so C00005 is not blocked.
         assert_eq!(blocked_dependents(&conn, "C00001").unwrap(), 2);
         assert_eq!(blocked_dependents(&conn, "C00999").unwrap(), 0);
+    }
+
+    #[test]
+    fn mismatch_triggers_only_on_confirmed_served_model_not_cli_reported() {
+        let offering = OfferingMeta {
+            harness: "codex".into(),
+            model_alias: "default".into(),
+            model: "model-a".into(),
+            effort: Some("high".into()),
+            model_vendor: "openai".into(),
+        };
+
+        // 1. CLI reported differs from requested, but served_model is NULL -> CliReported, mismatch=false.
+        let rep_only = model_info_for_attempt(
+            "codex.local.default.high",
+            Some(&offering),
+            Some("model-b".into()),
+            None,
+            &[],
+        );
+        assert_eq!(rep_only.requested.as_deref(), Some("model-a"));
+        assert_eq!(rep_only.reported.as_deref(), Some("model-b"));
+        assert!(rep_only.served.is_empty());
+        assert_eq!(rep_only.confidence, ModelConfidence::CliReported);
+        assert!(
+            !rep_only.mismatch,
+            "mismatch must stay false without confirmed served model"
+        );
+
+        // 2. Confirmed served model differs from requested -> ServedConfirmed, mismatch=true.
+        let served_diff = model_info_for_attempt(
+            "codex.local.default.high",
+            Some(&offering),
+            Some("model-b".into()),
+            Some("model-b".into()),
+            &[],
+        );
+        assert_eq!(served_diff.requested.as_deref(), Some("model-a"));
+        assert_eq!(served_diff.served, vec!["model-b"]);
+        assert_eq!(served_diff.confidence, ModelConfidence::ServedConfirmed);
+        assert!(served_diff.mismatch);
+
+        // 3. Confirmed served model matches requested -> ServedConfirmed, mismatch=false.
+        let served_same = model_info_for_attempt(
+            "codex.local.default.high",
+            Some(&offering),
+            Some("model-a".into()),
+            Some("model-a".into()),
+            &[],
+        );
+        assert_eq!(served_same.confidence, ModelConfidence::ServedConfirmed);
+        assert!(!served_same.mismatch);
     }
 }
