@@ -928,6 +928,34 @@ fn successful_worker_drains_verbose_logs_and_cleans_up_descendants() {
     }
 }
 
+/// DESIGN.md §7.3 and `orch.proc` (`POST_EXIT_EOF_WAIT`, `pipe_leak`): once the leader has
+/// exited and its group is gone, a descendant that left the group and still holds the
+/// pipes must not turn a finished turn into a timeout or keep the login seat.
+#[test]
+fn an_escaped_descendant_holding_the_pipes_does_not_time_out_a_finished_turn() {
+    let f = warmed();
+    let start = Instant::now();
+    let result = f.spec().run("escaped", TIME);
+    let elapsed = start.elapsed();
+    let escaped: i32 = fs::read_to_string(f.login.join("escaped"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    let escaped = Pid::from_raw(escaped).unwrap();
+    let alive = test_kill_process(escaped).is_ok();
+    let _ = rustix::process::kill_process(escaped, rustix::process::Signal::KILL);
+    assert!(
+        alive,
+        "the escaped child must outlive the run for this test"
+    );
+    assert_eq!(
+        result.map(|r| r.text).ok().as_deref(),
+        Some("완료 · UsageLimitReached")
+    );
+    assert!(elapsed < TIME, "{elapsed:?}");
+    File::open(&f.login).unwrap().try_lock().unwrap();
+}
+
 #[test]
 fn timeout_releases_the_login_seat() {
     let f = Fixture::new();

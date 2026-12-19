@@ -337,6 +337,15 @@ fn main() {
             .spawn()
             .unwrap();
     }
+    if mode == "escaped" {
+        // Leaves the worker's process group with both pipes: a group kill cannot reach it.
+        let child = std::process::Command::new(env::current_exe().unwrap())
+            .arg("--linger")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        fs::write(home.join("escaped"), child.id().to_string()).unwrap();
+    }
     if mode == "verbose" {
         eprintln!("{}", "warning\n".repeat(32_768));
     }
