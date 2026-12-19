@@ -116,11 +116,44 @@ impl LiveEngine {
         run_git(&work_repo, &["commit", "-q", "-m", "card3-wip"]);
         let c3_wip = run_git(&work_repo, &["rev-parse", "HEAD"]);
 
+        // Card 4 committing candidate (no WIP ref): create src/committing.rs on top of c2.
+        run_git(&work_repo, &["checkout", "-q", &c2]);
+        fs::write(
+            work_repo.join("src/committing.rs"),
+            "pub fn landing_now() {}\n",
+        )
+        .unwrap();
+        run_git(&work_repo, &["add", "."]);
+        run_git(&work_repo, &["commit", "-q", "-m", "card4-committing"]);
+        let c4_cand = run_git(&work_repo, &["rev-parse", "HEAD"]);
+
+        // Card 5 requeued merge (stale candidate) + newer WIP ref (refs/orch/wip/A00005).
+        run_git(&work_repo, &["checkout", "-q", &c2]);
+        fs::write(work_repo.join("src/stale_queued.rs"), "pub fn old() {}\n").unwrap();
+        run_git(&work_repo, &["add", "."]);
+        run_git(&work_repo, &["commit", "-q", "-m", "card5-stale-queued"]);
+        let c5_stale = run_git(&work_repo, &["rev-parse", "HEAD"]);
+
+        run_git(&work_repo, &["checkout", "-q", &c2]);
+        fs::write(work_repo.join("src/fresh_wip.rs"), "pub fn fresh() {}\n").unwrap();
+        run_git(&work_repo, &["add", "."]);
+        run_git(&work_repo, &["commit", "-q", "-m", "card5-fresh-wip"]);
+        let c5_wip = run_git(&work_repo, &["rev-parse", "HEAD"]);
+
+        // Restore main to c2 and keep all commits reachable in the bare canonical clone.
+        run_git(&work_repo, &["checkout", "-q", "main"]);
+        run_git(&work_repo, &["reset", "--hard", "-q", &c2]);
+        run_git(&work_repo, &["update-ref", "refs/test/c3-wip", &c3_wip]);
+        run_git(&work_repo, &["update-ref", "refs/test/c4-cand", &c4_cand]);
+        run_git(&work_repo, &["update-ref", "refs/test/c5-stale", &c5_stale]);
+        run_git(&work_repo, &["update-ref", "refs/test/c5-wip", &c5_wip]);
+
         run_git(
             &root,
             &[
                 "clone",
                 "--bare",
+                "--mirror",
                 "-q",
                 work_repo.to_str().unwrap(),
                 canonical.to_str().unwrap(),
@@ -129,6 +162,10 @@ impl LiveEngine {
         run_git(
             &canonical,
             &["update-ref", &format!("{WIP_PREFIX}A00001"), &c3_wip],
+        );
+        run_git(
+            &canonical,
+            &["update-ref", &format!("{WIP_PREFIX}A00005"), &c5_wip],
         );
 
         let db_path = root.join("orch.db");
@@ -161,7 +198,7 @@ impl LiveEngine {
                 },
                 NOW - 400.0,
             )?;
-            for lid in ["L1", "L2", "L3"] {
+            for lid in ["L1", "L2", "L3", "L4", "L5"] {
                 orch_store::work::insert_lineage(tx, lid, "R1", &[], &[], NOW - 400.0)?;
             }
             let spec = serde_json::json!({});
@@ -214,6 +251,38 @@ impl LiveEngine {
                     hold_kind: Some("strikes"),
                     created_at: Some(NOW - 100.0),
                 },
+                orch_store::work::NewCard {
+                    id: "C00004",
+                    goal_id: "G1",
+                    repo_id: "R1",
+                    lineage_id: "L4",
+                    slug: "committing-card",
+                    kind: "build",
+                    spec: &spec,
+                    depends_on: &[],
+                    state: "merging",
+                    acceptance_ref: None,
+                    acceptance_hashes: &[],
+                    hold_reason: None,
+                    hold_kind: None,
+                    created_at: Some(NOW - 90.0),
+                },
+                orch_store::work::NewCard {
+                    id: "C00005",
+                    goal_id: "G1",
+                    repo_id: "R1",
+                    lineage_id: "L5",
+                    slug: "requeued-card",
+                    kind: "build",
+                    spec: &spec,
+                    depends_on: &[],
+                    state: "queued",
+                    acceptance_ref: None,
+                    acceptance_hashes: &[],
+                    hold_reason: None,
+                    hold_kind: None,
+                    created_at: Some(NOW - 80.0),
+                },
             ];
             orch_store::work::insert_cards(tx, &cards, NOW - 300.0)?;
             tx.execute(
@@ -229,10 +298,28 @@ impl LiveEngine {
                 (&c2, &c1, NOW - 150.0),
             )?;
             tx.execute(
+                "INSERT INTO merges (id, repo_id, card_id, status, candidate_sha, expected_old_sha, \
+                 enqueued_at, updated_at, merged_at) \
+                 VALUES ('M4', 'R1', 'C00004', 'committing', ?1, ?2, ?3, ?3, NULL)",
+                (&c4_cand, &c2, NOW - 60.0),
+            )?;
+            tx.execute(
+                "INSERT INTO merges (id, repo_id, card_id, status, candidate_sha, expected_old_sha, \
+                 enqueued_at, updated_at, merged_at) \
+                 VALUES ('M5', 'R1', 'C00005', 'queued', ?1, ?2, ?3, ?3, NULL)",
+                (&c5_stale, &c2, NOW - 55.0),
+            )?;
+            tx.execute(
                 "INSERT INTO attempts (id, card_id, lineage_id, role, offering_id, host_id, \
                  base_sha, start_tree, started_at, outcome) \
                  VALUES ('A00001', 'C00003', 'L3', 'build', 'offering-a', 'host-1', ?1, '', ?2, 'task_fail')",
                 (&c2, NOW - 50.0),
+            )?;
+            tx.execute(
+                "INSERT INTO attempts (id, card_id, lineage_id, role, offering_id, host_id, \
+                 base_sha, start_tree, started_at, outcome) \
+                 VALUES ('A00005', 'C00005', 'L5', 'build', 'offering-a', 'host-1', ?1, '', ?2, 'succeeded')",
+                (&c2, NOW - 40.0),
             )?;
             Ok(())
         })
@@ -345,7 +432,19 @@ fn diff_queries_for_goal_card_rename_filter_and_wip_couple_over_real_socket() {
     assert_eq!(card3.files[0].path, "src/wip.rs");
     assert_eq!(card3.files[0].status, "added");
 
-    // 5. Missing goal returns UnknownQuery without disconnecting the live link.
+    // 5. Card with an active `committing` merge candidate and no WIP ref returns the committing diff.
+    let card4 = link.diff(DiffTarget::Card("C00004"), None).unwrap();
+    assert_eq!(card4.files.len(), 1);
+    assert_eq!(card4.files[0].path, "src/committing.rs");
+    assert_eq!(card4.files[0].status, "added");
+
+    // 6. Requeued card (`status = 'queued'` preserving stale candidate SHAs) prefers the newer WIP ref.
+    let card5 = link.diff(DiffTarget::Card("C00005"), None).unwrap();
+    assert_eq!(card5.files.len(), 1);
+    assert_eq!(card5.files[0].path, "src/fresh_wip.rs");
+    assert_eq!(card5.files[0].status, "added");
+
+    // 7. Missing goal returns UnknownQuery without disconnecting the live link.
     assert_eq!(
         link.diff(DiffTarget::Goal("G999"), None),
         Err(LinkError::UnknownQuery)

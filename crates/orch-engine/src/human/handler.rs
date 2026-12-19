@@ -1135,7 +1135,7 @@ fn query_diff(
                         "SELECT expected_old_sha, candidate_sha \
                          FROM merges \
                          WHERE card_id = ?1 \
-                           AND status IN ('merged', 'queued', 'merging') \
+                           AND status IN ('merged', 'committing') \
                            AND expected_old_sha IS NOT NULL AND expected_old_sha != '' \
                            AND candidate_sha IS NOT NULL AND candidate_sha != '' \
                          ORDER BY CASE WHEN status = 'merged' THEN 0 ELSE 1 END ASC, \
