@@ -217,8 +217,17 @@ pub fn load_snapshot_briefings(conn: &Connection) -> Result<SnapshotBriefings, S
             });
         }
     }
-    let mut latest_goal_briefings = BTreeMap::new();
+    let mut latest_goal_briefings: BTreeMap<String, String> = BTreeMap::new();
     for raw in v4::list_raw_goal_done_briefings(conn)? {
+        // A valid row's payload names the goal its row does, so once a goal has its latest
+        // valid briefing, its older rows cannot change the map: they are not decoded.
+        if raw
+            .goal_id
+            .as_ref()
+            .is_some_and(|goal_id| latest_goal_briefings.contains_key(goal_id))
+        {
+            continue;
+        }
         if let Some(briefing) = decode_raw_briefing(&raw)
             && let Some(goal_id) = briefing.goal_id
         {
