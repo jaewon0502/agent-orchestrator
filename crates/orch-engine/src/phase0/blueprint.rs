@@ -6,8 +6,9 @@ use std::collections::{BTreeMap, HashSet};
 use orch_contract::ids::{Kind, parse_canonical_id};
 use orch_contract::{
     ApprovalMode, ArenaSpec, ArtifactForm, Blueprint, BlueprintRef, Check, CommonContracts,
-    ConfirmInfo, DisplayText, EtaEstimate, FieldOrigin, FreeDesign, GuardrailSpec, MessageKey,
-    MessageRef, ModelInfo, PlaybookKind, SkeletonEntry, StateEdge, TextOrigin, Violation,
+    ConfirmInfo, DisplayText, EstimateTier, EtaEstimate, FreeDesign, GuardrailKind, GuardrailSpec,
+    MessageKey, MessageRef, ModelInfo, PlaybookKind, Scalar, SkeletonEntry, StateEdge, TextOrigin,
+    Violation,
 };
 use orch_store::v4::{self, BlueprintRow};
 use orch_store::{Connection, StoreError};
@@ -56,7 +57,6 @@ struct QualityPayload {
     layers: Vec<String>,
     states: Vec<String>,
     transitions: Vec<StateEdge>,
-    eta: EtaEstimate,
 }
 
 fn plain_violation(field_path: impl Into<String>, code: &str, key: MessageKey) -> Violation {
@@ -173,14 +173,20 @@ pub fn validate_blueprint(bp: &Blueprint) -> Vec<Violation> {
         }
     }
 
-    // 6. Guardrail specs require non-empty rule_id and tool.
+    // 6. Guardrail specs must reference known stack-template rule IDs and matching tools/kinds.
     for (i, g) in bp.guardrails.iter().enumerate() {
-        if g.rule_id.trim().is_empty() || g.tool.trim().is_empty() {
-            violations.push(plain_violation(
-                format!("guardrails[{i}].rule_id"),
-                "guardrail_unknown_rule",
-                MessageKey::ViolationGuardrailUnknownRule,
-            ));
+        if !is_known_guardrail_rule(g) {
+            let mut args = BTreeMap::new();
+            args.insert("rule_id".to_owned(), Scalar::Str(g.rule_id.clone()));
+            violations.push(Violation {
+                field_path: format!("guardrails[{i}].rule_id"),
+                code: "guardrail_unknown_rule".to_owned(),
+                message: MessageRef {
+                    key: MessageKey::ViolationGuardrailUnknownRule,
+                    args,
+                    text_args: BTreeMap::new(),
+                },
+            });
         }
     }
 
@@ -215,54 +221,38 @@ pub fn validate_blueprint(bp: &Blueprint) -> Vec<Violation> {
     violations
 }
 
-/// Compute a deterministic canonical `sha256:<hex>` hash over the semantic content of `bp`
-/// (excluding `hash`, `confirmed`, `violations`, and `created_at`).
+/// Compute a deterministic canonical `sha256:<hex>` hash over the 10 designated semantic fields
+/// of `bp` per DESIGN.md §27.7 (`contracts`, `skeleton`, `approval_mode`, `form`, `playbook`,
+/// `arena`, `guardrails`, `layers`, `states`, `transitions`), excluding free-form `summary`,
+/// `playbook_reason`, `playbook_auto`, metadata, and derived fields.
 ///
 /// # Errors
 /// Returns [`BlueprintError::Invalid`] if the blueprint cannot be serialized to JSON.
 pub fn canonical_blueprint_hash(bp: &Blueprint) -> Result<String, BlueprintError> {
     #[derive(Serialize)]
     struct HashInput<'a> {
-        goal_id: &'a str,
-        version: i64,
-        form: ArtifactForm,
-        form_label: &'a Option<DisplayText>,
-        summary: &'a FreeDesign,
         contracts: &'a CommonContracts,
         skeleton: &'a [SkeletonEntry],
         approval_mode: ApprovalMode,
+        form: ArtifactForm,
         playbook: PlaybookKind,
-        playbook_reason: &'a MessageRef,
-        playbook_auto: bool,
         arena: &'a Option<ArenaSpec>,
         guardrails: &'a [GuardrailSpec],
         layers: &'a [String],
         states: &'a [String],
         transitions: &'a [StateEdge],
-        origin: TextOrigin,
-        field_origins: &'a BTreeMap<String, FieldOrigin>,
-        applied_skills: &'a [String],
     }
     let bytes = serde_json::to_vec(&HashInput {
-        goal_id: &bp.goal_id,
-        version: bp.version,
-        form: bp.form,
-        form_label: &bp.form_label,
-        summary: &bp.summary,
         contracts: &bp.contracts,
         skeleton: &bp.skeleton,
         approval_mode: bp.approval_mode,
+        form: bp.form,
         playbook: bp.playbook,
-        playbook_reason: &bp.playbook_reason,
-        playbook_auto: bp.playbook_auto,
         arena: &bp.arena,
         guardrails: &bp.guardrails,
         layers: &bp.layers,
         states: &bp.states,
         transitions: &bp.transitions,
-        origin: bp.origin,
-        field_origins: &bp.field_origins,
-        applied_skills: &bp.applied_skills,
     })
     .map_err(|_| BlueprintError::Invalid("failed to serialize blueprint for hashing"))?;
     Ok(format!("sha256:{}", hex::sha256(&bytes)))
@@ -306,11 +296,17 @@ pub fn save_blueprint(conn: &mut Connection, bp: &Blueprint) -> Result<Blueprint
             "cannot save a confirmed blueprint with active violations",
         ));
     }
+    let computed_hash = canonical_blueprint_hash(&stored)?;
     if stored.hash.trim().is_empty() {
-        stored.hash = canonical_blueprint_hash(&stored)?;
+        stored.hash = computed_hash;
+    } else if stored.hash != computed_hash {
+        return Err(BlueprintError::Invalid(
+            "blueprint hash does not match canonical content",
+        ));
     }
     let row = blueprint_to_row(&stored)?;
     orch_store::write(conn, |tx| v4::insert_blueprint(tx, &row))?;
+    stored.eta = derive_blueprint_eta(conn)?;
     Ok(stored)
 }
 
@@ -343,7 +339,8 @@ pub fn load_blueprint(
     let Some(row) = row else {
         return Ok(None);
     };
-    let Some(bp) = row_to_blueprint(&row) else {
+    let eta = derive_blueprint_eta(conn)?;
+    let Some(bp) = row_to_blueprint(&row, eta) else {
         return Ok(None);
     };
     Ok(valid_blueprint(&bp).then_some(bp))
@@ -466,7 +463,6 @@ fn blueprint_to_row(bp: &Blueprint) -> Result<BlueprintRow, BlueprintError> {
         layers: bp.layers.clone(),
         states: bp.states.clone(),
         transitions: bp.transitions.clone(),
-        eta: bp.eta.clone(),
     };
     let skeleton: Vec<Value> = bp
         .skeleton
@@ -532,7 +528,7 @@ fn blueprint_to_row(bp: &Blueprint) -> Result<BlueprintRow, BlueprintError> {
     })
 }
 
-fn row_to_blueprint(row: &BlueprintRow) -> Option<Blueprint> {
+fn row_to_blueprint(row: &BlueprintRow, eta: EtaEstimate) -> Option<Blueprint> {
     let form: ArtifactForm = serde_json::from_value(Value::String(row.form.clone())).ok()?;
     let form_label: Option<DisplayText> = row
         .form_label
@@ -604,42 +600,292 @@ fn row_to_blueprint(row: &BlueprintRow) -> Option<Blueprint> {
         confirmed,
         violations,
         field_origins,
-        eta: quality.eta,
+        eta,
         applied_skills,
     })
 }
 
-fn normalize_zone_prefix(raw: &str) -> Option<String> {
+fn derive_blueprint_eta(conn: &Connection) -> Result<EtaEstimate, BlueprintError> {
+    let stats = v4::list_duration_stats(conn, "blueprint", None, None)?;
+    let mut durations: Vec<f64> = stats
+        .into_iter()
+        .map(|s| s.duration_s)
+        .filter(|d| d.is_finite() && *d >= 0.0)
+        .collect();
+    if durations.is_empty() {
+        return Ok(EtaEstimate {
+            stage: "blueprint".to_owned(),
+            elapsed_s: 0,
+            min_s: None,
+            max_s: None,
+            tier: Some(EstimateTier::Medium),
+            provisional: true,
+            overrun_reason: None,
+            from_history: false,
+        });
+    }
+    durations.sort_by(f64::total_cmp);
+    let n = durations.len();
+    let median = durations[n / 2];
+    let (min_f, max_f) = if n == 1 {
+        ((durations[0] * 0.8).floor(), (durations[0] * 1.2).ceil())
+    } else {
+        (
+            durations[n / 4].floor(),
+            durations[(3 * (n - 1)) / 4].ceil(),
+        )
+    };
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let min_s = min_f.max(0.0) as u64;
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let max_s = (max_f.max(0.0) as u64).max(min_s);
+    let tier = if median < 1200.0 {
+        EstimateTier::Short
+    } else if median <= 2400.0 {
+        EstimateTier::Medium
+    } else {
+        EstimateTier::Long
+    };
+    Ok(EtaEstimate {
+        stage: "blueprint".to_owned(),
+        elapsed_s: 0,
+        min_s: Some(min_s),
+        max_s: Some(max_s),
+        tier: Some(tier),
+        provisional: true,
+        overrun_reason: None,
+        from_history: true,
+    })
+}
+
+fn is_ruff_rule_code(code: &str) -> bool {
+    let bytes = code.as_bytes();
+    let prefix_len = bytes.iter().take_while(|b| b.is_ascii_uppercase()).count();
+    let digits_len = bytes.get(prefix_len..).map_or(0, |rest| {
+        rest.iter().take_while(|b| b.is_ascii_digit()).count()
+    });
+    (1..=4).contains(&prefix_len)
+        && (1..=4).contains(&digits_len)
+        && prefix_len + digits_len == bytes.len()
+}
+
+fn is_known_guardrail_rule(g: &GuardrailSpec) -> bool {
+    let rule = g.rule_id.trim();
+    let tool = g.tool.trim();
+    if rule.is_empty() || tool.is_empty() || rule != g.rule_id || tool != g.tool {
+        return false;
+    }
+    match tool {
+        "ruff" => {
+            if !matches!(g.kind, GuardrailKind::Lint | GuardrailKind::Unused) {
+                return false;
+            }
+            matches!(
+                rule,
+                "py.ruff.pyflakes"
+                    | "py.ruff.bugbear"
+                    | "py.ruff.unused_imports"
+                    | "py.ruff.unused_variables"
+                    | "py.ruff.forbid_debug"
+                    | "py.ruff.lint"
+                    | "py.ruff.unused"
+            ) || rule.strip_prefix("py.ruff.").is_some_and(is_ruff_rule_code)
+        }
+        "mypy" => {
+            g.kind == GuardrailKind::Typecheck
+                && matches!(rule, "py.mypy.strict" | "py.mypy.typecheck")
+        }
+        "pyright" => {
+            g.kind == GuardrailKind::Typecheck
+                && matches!(rule, "py.pyright.strict" | "py.pyright.typecheck")
+        }
+        "import-linter" => {
+            g.kind == GuardrailKind::ImportBoundary
+                && matches!(
+                    rule,
+                    "py.import_linter.layers"
+                        | "py.import_linter.boundary"
+                        | "py.import-linter.layers"
+                        | "py.import-linter.boundary"
+                )
+        }
+        "tsc" => {
+            matches!(g.kind, GuardrailKind::Typecheck | GuardrailKind::Unused)
+                && matches!(
+                    rule,
+                    "ts.strict"
+                        | "ts.typecheck"
+                        | "ts.no_unused_locals"
+                        | "ts.no_unused_parameters"
+                        | "ts.no_fallthrough_cases_in_switch"
+                )
+        }
+        "eslint" => {
+            matches!(
+                g.kind,
+                GuardrailKind::Lint | GuardrailKind::ImportBoundary | GuardrailKind::Unused
+            ) && matches!(
+                rule,
+                "ts.eslint.no_explicit_any"
+                    | "ts.eslint.no_floating_promises"
+                    | "ts.eslint.import_boundary"
+                    | "ts.eslint.layers"
+                    | "ts.eslint.lint"
+                    | "js.eslint.lint"
+                    | "js.eslint.import_boundary"
+            )
+        }
+        "knip" => {
+            g.kind == GuardrailKind::Unused && matches!(rule, "ts.knip.unused" | "js.knip.unused")
+        }
+        "clippy" => {
+            matches!(g.kind, GuardrailKind::Lint | GuardrailKind::Unused)
+                && matches!(
+                    rule,
+                    "rs.clippy.lint"
+                        | "rs.clippy.pedantic"
+                        | "rs.clippy.warnings"
+                        | "rs.clippy.unused"
+                )
+        }
+        "rustc" | "cargo-check" => {
+            g.kind == GuardrailKind::Typecheck
+                && matches!(rule, "rs.typecheck" | "rs.rustc.typecheck")
+        }
+        "go vet" | "vet" | "golangci-lint" => {
+            g.kind == GuardrailKind::Lint
+                && matches!(
+                    rule,
+                    "go.vet.lint" | "go.golangci.lint" | "go.staticcheck.lint"
+                )
+        }
+        _ => false,
+    }
+}
+
+fn has_glob_meta(s: &str) -> bool {
+    s.contains('*') || s.contains('?')
+}
+
+fn normalize_zone_segments(raw: &str) -> Option<(Vec<String>, bool)> {
     let mut s = raw.trim().replace('\\', "/");
     while let Some(rest) = s.strip_prefix("./") {
         s = rest.to_owned();
     }
-    loop {
-        if let Some(rest) = s.strip_suffix("/**") {
-            s = rest.to_owned();
-        } else if let Some(rest) = s.strip_suffix("/*") {
-            s = rest.to_owned();
-        } else if let Some(rest) = s.strip_suffix('/') {
-            s = rest.to_owned();
-        } else {
-            break;
+    let trailing_slash = s.ends_with('/');
+    let segs: Vec<String> = s
+        .split('/')
+        .filter(|seg| !seg.is_empty() && *seg != ".")
+        .map(str::to_owned)
+        .collect();
+    if segs.is_empty() {
+        return None;
+    }
+    Some((segs, trailing_slash))
+}
+
+fn segment_globs_overlap(a: &str, b: &str) -> bool {
+    let ac: Vec<char> = a.chars().collect();
+    let bc: Vec<char> = b.chars().collect();
+    let (m, n) = (ac.len(), bc.len());
+    let mut dp = vec![vec![false; n + 1]; m + 1];
+    dp[m][n] = true;
+    for i in (0..=m).rev() {
+        for j in (0..=n).rev() {
+            if i == m && j == n {
+                continue;
+            }
+            let mut ok = false;
+            if i < m && ac[i] == '*' {
+                // '*' in `a` matches 0 chars or consumes 1 char from `b`.
+                ok |= dp[i + 1][j];
+                if j < n {
+                    ok |= dp[i][j + 1];
+                }
+            }
+            if j < n && bc[j] == '*' {
+                // '*' in `b` matches 0 chars or consumes 1 char from `a`.
+                ok |= dp[i][j + 1];
+                if i < m {
+                    ok |= dp[i + 1][j];
+                }
+            }
+            if i < m
+                && j < n
+                && ac[i] != '*'
+                && bc[j] != '*'
+                && (ac[i] == '?' || bc[j] == '?' || ac[i] == bc[j])
+            {
+                ok |= dp[i + 1][j + 1];
+            }
+            dp[i][j] = ok;
         }
     }
-    let trimmed = s.trim();
-    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    dp[0][0]
+}
+
+fn segment_slices_overlap(a: &[String], b: &[String]) -> bool {
+    let (m, n) = (a.len(), b.len());
+    let mut dp = vec![vec![false; n + 1]; m + 1];
+    dp[m][n] = true;
+    for i in (0..=m).rev() {
+        for j in (0..=n).rev() {
+            if i == m && j == n {
+                continue;
+            }
+            let mut ok = false;
+            if i < m && a[i] == "**" {
+                ok |= dp[i + 1][j];
+                if j < n {
+                    ok |= dp[i][j + 1];
+                }
+            }
+            if j < n && b[j] == "**" {
+                ok |= dp[i][j + 1];
+                if i < m {
+                    ok |= dp[i + 1][j];
+                }
+            }
+            if i < m && j < n && a[i] != "**" && b[j] != "**" && segment_globs_overlap(&a[i], &b[j])
+            {
+                ok |= dp[i + 1][j + 1];
+            }
+            dp[i][j] = ok;
+        }
+    }
+    dp[0][0]
 }
 
 fn paths_overlap(a: &str, b: &str) -> bool {
-    let (Some(na), Some(nb)) = (normalize_zone_prefix(a), normalize_zone_prefix(b)) else {
+    let (Some((mut sa, slash_a)), Some((mut sb, slash_b))) =
+        (normalize_zone_segments(a), normalize_zone_segments(b))
+    else {
         return false;
     };
-    na == nb
-        || na
-            .strip_prefix(&nb)
-            .is_some_and(|rest| rest.starts_with('/'))
-        || nb
-            .strip_prefix(&na)
-            .is_some_and(|rest| rest.starts_with('/'))
+    if slash_a && sa.last().map(String::as_str) != Some("**") {
+        sa.push("**".to_owned());
+    }
+    if slash_b && sb.last().map(String::as_str) != Some("**") {
+        sb.push("**".to_owned());
+    }
+    if segment_slices_overlap(&sa, &sb) {
+        return true;
+    }
+    if !sa.iter().any(|seg| has_glob_meta(seg)) {
+        let mut sa_dir = sa.clone();
+        sa_dir.push("**".to_owned());
+        if segment_slices_overlap(&sa_dir, &sb) {
+            return true;
+        }
+    }
+    if !sb.iter().any(|seg| has_glob_meta(seg)) {
+        let mut sb_dir = sb.clone();
+        sb_dir.push("**".to_owned());
+        if segment_slices_overlap(&sa, &sb_dir) {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -840,5 +1086,229 @@ mod tests {
         )
         .unwrap();
         assert_eq!(stale, ConfirmBlueprintOutcome::Stale);
+    }
+
+    #[test]
+    fn glob_zone_overlap_and_unknown_guardrail_rule_block_confirm() {
+        let (_dir, mut conn) = setup_db();
+
+        // Non-overlapping globs should pass cleanly.
+        assert!(!paths_overlap("src/*.rs", "src/*.ts"));
+        assert!(!paths_overlap("src/*.rs", "src/sub/lib.rs"));
+        assert!(paths_overlap("src/*.rs", "src/lib.rs"));
+        assert!(paths_overlap("src/**/*.rs", "src/a/b/lib.rs"));
+
+        // 1. Overlapping glob zones (`src/*.rs` vs `src/lib.rs`) emit zones_overlap & block confirm.
+        let mut bp_overlap =
+            scenario_blueprint(include_str!("../../../orch-mock/scenarios/s1_web.json"));
+        bp_overlap.contracts.work.zones = vec![
+            WorkZone {
+                zone_id: "z1".into(),
+                name: DisplayText::new("Rust root", TextOrigin::Model),
+                owns_paths: vec!["src/*.rs".into()],
+            },
+            WorkZone {
+                zone_id: "z2".into(),
+                name: DisplayText::new("Lib file", TextOrigin::Model),
+                owns_paths: vec!["src/lib.rs".into()],
+            },
+        ];
+        bp_overlap.hash.clear();
+        let saved_overlap = save_blueprint(&mut conn, &bp_overlap).unwrap();
+        assert!(
+            saved_overlap
+                .violations
+                .iter()
+                .any(|v| v.code == "zones_overlap"),
+            "violations={:?}",
+            saved_overlap.violations
+        );
+        let confirm_overlap = confirm_blueprint(
+            &mut conn,
+            "G1",
+            &BlueprintRef {
+                goal_id: "G1".into(),
+                version: saved_overlap.version,
+                hash: saved_overlap.hash.clone(),
+            },
+            "human",
+            NOW + 1.0,
+        )
+        .unwrap();
+        assert!(
+            matches!(confirm_overlap, ConfirmBlueprintOutcome::Violations(v) if v.iter().any(|x| x.code == "zones_overlap"))
+        );
+
+        // 2. Unknown enabled lint guardrail rule_id="not_a_rule", tool="ruff" emits
+        //    guardrail_unknown_rule & blocks confirm.
+        let mut bp_guard =
+            scenario_blueprint(include_str!("../../../orch-mock/scenarios/s1_web.json"));
+        bp_guard.version = 2;
+        bp_guard.guardrails.push(GuardrailSpec {
+            rule_id: "not_a_rule".into(),
+            kind: GuardrailKind::Lint,
+            tool: "ruff".into(),
+            enabled: true,
+            origin: "seed".into(),
+            config_paths: vec!["pyproject.toml".into()],
+            warn_until: None,
+        });
+        bp_guard.hash.clear();
+        let saved_guard = save_blueprint(&mut conn, &bp_guard).unwrap();
+        let unknown_v = saved_guard
+            .violations
+            .iter()
+            .find(|v| v.code == "guardrail_unknown_rule")
+            .expect("expected guardrail_unknown_rule violation");
+        assert_eq!(
+            unknown_v.message.args.get("rule_id"),
+            Some(&Scalar::Str("not_a_rule".into()))
+        );
+        let confirm_guard = confirm_blueprint(
+            &mut conn,
+            "G1",
+            &BlueprintRef {
+                goal_id: "G1".into(),
+                version: saved_guard.version,
+                hash: saved_guard.hash.clone(),
+            },
+            "human",
+            NOW + 2.0,
+        )
+        .unwrap();
+        assert!(
+            matches!(confirm_guard, ConfirmBlueprintOutcome::Violations(v) if v.iter().any(|x| x.code == "guardrail_unknown_rule"))
+        );
+
+        // Known stack guardrail rules pass validation.
+        let mut bp_ok =
+            scenario_blueprint(include_str!("../../../orch-mock/scenarios/s1_web.json"));
+        bp_ok.guardrails = vec![
+            GuardrailSpec {
+                rule_id: "py.ruff.F401".into(),
+                kind: GuardrailKind::Unused,
+                tool: "ruff".into(),
+                enabled: true,
+                origin: "detected".into(),
+                config_paths: vec!["pyproject.toml".into()],
+                warn_until: None,
+            },
+            GuardrailSpec {
+                rule_id: "py.ruff.bugbear".into(),
+                kind: GuardrailKind::Lint,
+                tool: "ruff".into(),
+                enabled: true,
+                origin: "seed".into(),
+                config_paths: vec!["pyproject.toml".into()],
+                warn_until: None,
+            },
+            GuardrailSpec {
+                rule_id: "ts.strict".into(),
+                kind: GuardrailKind::Typecheck,
+                tool: "tsc".into(),
+                enabled: true,
+                origin: "seed".into(),
+                config_paths: vec!["tsconfig.json".into()],
+                warn_until: None,
+            },
+        ];
+        assert!(validate_blueprint(&bp_ok).is_empty());
+    }
+
+    #[test]
+    fn canonical_hash_uses_exact_ten_fields_and_save_rejects_mismatched_hash() {
+        let (_dir, mut conn) = setup_db();
+        let bp = scenario_blueprint(include_str!("../../../orch-mock/scenarios/s1_web.json"));
+        let base_hash = canonical_blueprint_hash(&bp).unwrap();
+
+        // Changing summary, playbook_reason, playbook_auto, applied_skills, or field_origins must
+        // NOT alter Blueprint.hash (DESIGN.md §27.7).
+        let mut non_hashed = bp.clone();
+        non_hashed.playbook_auto = !bp.playbook_auto;
+        non_hashed.playbook_reason = MessageRef {
+            key: MessageKey::PlaybookFeature,
+            args: BTreeMap::new(),
+            text_args: BTreeMap::new(),
+        };
+        non_hashed.summary.headline =
+            DisplayText::new("Completely different summary", TextOrigin::Human);
+        non_hashed.applied_skills.push("extra-skill".into());
+        non_hashed.field_origins.clear();
+        assert_eq!(canonical_blueprint_hash(&non_hashed).unwrap(), base_hash);
+
+        // Changing one of the 10 designated fields MUST change Blueprint.hash.
+        let mut semantic = bp.clone();
+        semantic.layers.push("domain".into());
+        assert_ne!(canonical_blueprint_hash(&semantic).unwrap(), base_hash);
+
+        // save_blueprint must reject a non-empty hash that mismatches canonical content.
+        let mut bad_hash = bp.clone();
+        bad_hash.hash = "sha256:not-the-real-hash".into();
+        let err = save_blueprint(&mut conn, &bad_hash).unwrap_err();
+        assert!(matches!(err, BlueprintError::Invalid(_)));
+
+        // save_blueprint accepts the exact canonical hash.
+        let mut exact_hash = bp;
+        exact_hash.hash = base_hash.clone();
+        let saved = save_blueprint(&mut conn, &exact_hash).unwrap();
+        assert_eq!(saved.hash, base_hash);
+    }
+
+    #[test]
+    fn quality_json_omits_eta_and_load_derives_eta_from_duration_stats() {
+        let (_dir, mut conn) = setup_db();
+        let mut bp = scenario_blueprint(include_str!("../../../orch-mock/scenarios/s1_web.json"));
+        bp.hash.clear();
+        let saved = save_blueprint(&mut conn, &bp).unwrap();
+
+        // Verify stored quality_json has no "eta" key (DESIGN.md line 4550).
+        let raw_row = v4::latest_blueprint(&conn, "G1").unwrap().unwrap();
+        assert!(
+            raw_row.quality.get("eta").is_none(),
+            "quality_json must not store eta: {}",
+            raw_row.quality
+        );
+
+        // Insert a version 2 row directly with a quality_json object containing no "eta" key,
+        // then verify load_blueprint and confirm_blueprint both succeed.
+        let mut raw_v2 = raw_row;
+        raw_v2.version = 2;
+        assert!(raw_v2.quality.get("eta").is_none());
+        orch_store::write(&mut conn, |tx| v4::insert_blueprint(tx, &raw_v2)).unwrap();
+
+        let loaded_v2 = load_blueprint(&conn, "G1", Some(2)).unwrap().unwrap();
+        assert_eq!(loaded_v2.version, 2);
+        assert!(!loaded_v2.eta.from_history);
+        assert_eq!(loaded_v2.eta.tier, Some(EstimateTier::Medium));
+        assert!(loaded_v2.eta.provisional);
+
+        // Populate duration_stats and verify load_blueprint derives eta from history.
+        orch_store::write(&mut conn, |tx| {
+            v4::record_duration_stat(tx, "blueprint", None, None, 600.0, NOW - 30.0)?;
+            v4::record_duration_stat(tx, "blueprint", None, None, 900.0, NOW - 20.0)?;
+            v4::record_duration_stat(tx, "blueprint", None, None, 1000.0, NOW - 10.0)?;
+            Ok(())
+        })
+        .unwrap();
+        let loaded_with_hist = load_blueprint(&conn, "G1", Some(2)).unwrap().unwrap();
+        assert!(loaded_with_hist.eta.from_history);
+        assert_eq!(loaded_with_hist.eta.tier, Some(EstimateTier::Short));
+        assert!(loaded_with_hist.eta.min_s.is_some());
+        assert!(loaded_with_hist.eta.max_s.is_some());
+        assert!(loaded_with_hist.eta.min_s <= loaded_with_hist.eta.max_s);
+
+        let confirmed = confirm_blueprint(
+            &mut conn,
+            "G1",
+            &BlueprintRef {
+                goal_id: "G1".into(),
+                version: 2,
+                hash: saved.hash,
+            },
+            "human",
+            NOW + 5.0,
+        )
+        .unwrap();
+        assert!(matches!(confirmed, ConfirmBlueprintOutcome::Confirmed(_)));
     }
 }
