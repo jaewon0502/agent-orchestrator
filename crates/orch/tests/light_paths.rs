@@ -506,3 +506,33 @@ fn without_a_manager_the_summary_says_it_read_the_store() {
         .collect();
     assert_eq!(after, before);
 }
+
+#[test]
+fn status_reads_a_version_3_database_without_modifying_it_and_refuses_v2_or_newer() {
+    let root = Root::new();
+    let db_path = root.0.join("orch.db");
+    let mut conn = orch_store::open(&db_path).unwrap();
+    assert_eq!(orch_store::migrate_to(&mut conn, 3).unwrap(), 3);
+    conn.execute_batch("INSERT INTO kv(key, value, updated_at) VALUES ('paused', 'true', 1);")
+        .unwrap();
+    drop(conn);
+
+    let json = root.command(&["status", "--json"]).output().unwrap();
+    assert_eq!(json.status.code(), Some(3));
+    let doc: Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(doc["engine"]["paused_reason"], "human");
+    // Read-only status leaves the V3 database untouched and writes no backup.
+    let ro = orch_store::open_read_only(&db_path).unwrap();
+    assert_eq!(orch_store::user_version(&ro).unwrap(), 3);
+    assert!(!root.0.join("orch.db.v3.bak").exists());
+    drop(ro);
+
+    // Schema 2 and schema > SCHEMA_VERSION are still rejected.
+    for bad_version in [2u32, orch_store::SCHEMA_VERSION + 1] {
+        let rw = orch_store::open(&db_path).unwrap();
+        rw.pragma_update(None, "user_version", bad_version).unwrap();
+        drop(rw);
+        let out = root.command(&["status", "--json"]).output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "version {bad_version}");
+    }
+}

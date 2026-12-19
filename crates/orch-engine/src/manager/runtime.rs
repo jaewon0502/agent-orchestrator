@@ -225,9 +225,27 @@ pub(super) fn lock_state(paths: &StatePaths) -> Result<(ManagerLock, orch_store:
     }
     let lock = ManagerLock::acquire(&paths.manager_lock(), std::process::id())
         .map_err(|_| Error::Invalid("manager lock unavailable"))?;
-    let conn = orch_store::open(paths.db())?;
-    if orch_store::user_version(&conn)? != orch_store::SCHEMA_VERSION {
+    let mut conn = orch_store::open(paths.db())?;
+    let version = orch_store::user_version(&conn)?;
+    if version == 0 || version > orch_store::SCHEMA_VERSION {
         return Err(Error::Invalid("manager schema mismatch"));
+    }
+    if version < orch_store::SCHEMA_VERSION {
+        let outcome = orch_store::migrate_with_report(&mut conn)?;
+        if outcome.from < 4 && outcome.to >= 4 {
+            match &outcome.backup {
+                Some(backup) => eprintln!(
+                    "orch: upgraded database schema from {} to {} (backup: {}); older Python P1a managers can no longer open this database",
+                    outcome.from,
+                    outcome.to,
+                    backup.display()
+                ),
+                None => eprintln!(
+                    "orch: upgraded database schema from {} to {}; older Python P1a managers can no longer open this database",
+                    outcome.from, outcome.to
+                ),
+            }
+        }
     }
     Ok((lock, conn))
 }

@@ -712,3 +712,95 @@ fn an_answer_slower_than_two_seconds_still_reaches_the_client() {
     serving.join().unwrap().unwrap();
     assert!(!install.socket().exists());
 }
+
+#[test]
+fn a_resident_manager_backs_up_and_upgrades_a_version_3_database_once() {
+    let install = Install::new();
+    // Recreate orch.db at schema 3 (P1a) with R1 registered.
+    let db_path = install.0.join("orch.db");
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = fs::remove_file(format!("{}{suffix}", db_path.display()));
+    }
+    let repo = install.0.join("repos/R1.git");
+    let git = Git::new(&install.0.join("gitconfig"), GitOptions::default()).unwrap();
+    let baseline = Canonical::new(git, &repo).integrity_baseline().unwrap();
+    let mut conn = orch_store::open(&db_path).unwrap();
+    assert_eq!(orch_store::migrate_to(&mut conn, 3).unwrap(), 3);
+    orch_store::write(&mut conn, |tx| {
+        work::insert_repo(
+            tx,
+            &work::RepoRow {
+                id: "R1".into(),
+                source_path: "source".into(),
+                canonical_path: repo.to_str().unwrap().into(),
+                default_branch: "main".into(),
+                remote_url: None,
+                public: None,
+            },
+            1.0,
+        )?;
+        kv_set(tx, "repo:R1:integrity", &baseline, 1.0)
+    })
+    .unwrap();
+    drop(conn);
+
+    // First start: manager backs up V3 -> orch.db.v3.bak, upgrades orch.db to V4, warns once.
+    let mut manager = install.manager();
+    let json = install.detached(&[ORCH, "status", "--json"], false);
+    assert_eq!(json.code, 0, "{json:?}");
+    assert_eq!(json.json()["engine"]["state"], "running", "{json:?}");
+
+    let backup = install.0.join("orch.db.v3.bak");
+    assert!(backup.is_file(), "V3 backup must be created before upgrade");
+    assert_eq!(
+        fs::metadata(&backup).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let bak_conn = orch_store::open_read_only(&backup).unwrap();
+    assert_eq!(orch_store::user_version(&bak_conn).unwrap(), 3);
+    assert!(work::get_repo(&bak_conn, "R1").unwrap().is_some());
+    drop(bak_conn);
+
+    let live_conn = orch_store::open_read_only(&db_path).unwrap();
+    assert_eq!(
+        orch_store::user_version(&live_conn).unwrap(),
+        orch_store::SCHEMA_VERSION
+    );
+    drop(live_conn);
+
+    let stopped = install.detached(&[ORCH, "stop"], true);
+    assert_eq!(stopped.code, 0, "{stopped:?}");
+    assert!(manager.ended().success());
+    let first_err = std::io::read_to_string(manager.0.stderr.take().unwrap()).unwrap();
+    assert!(
+        first_err.contains("upgraded database schema from 3 to 4"),
+        "expected upgrade warning in stderr: {first_err:?}"
+    );
+    assert!(
+        first_err.contains("orch.db.v3.bak"),
+        "expected backup path in stderr: {first_err:?}"
+    );
+
+    // Clear the recorded stop so a second resident start stays running, and verify
+    // an already-V4 database creates no second backup and prints no upgrade warning.
+    let mut clear_conn = orch_store::open(&db_path).unwrap();
+    orch_store::write(&mut clear_conn, |tx| {
+        tx.execute("DELETE FROM stops", [])?;
+        Ok(())
+    })
+    .unwrap();
+    drop(clear_conn);
+
+    let mut second = install.manager();
+    let json = install.detached(&[ORCH, "status", "--json"], false);
+    assert_eq!(json.code, 0, "{json:?}");
+    let stopped = install.detached(&[ORCH, "stop"], true);
+    assert_eq!(stopped.code, 0, "{stopped:?}");
+    assert!(second.ended().success());
+    let second_err = std::io::read_to_string(second.0.stderr.take().unwrap()).unwrap();
+    assert!(
+        !second_err.contains("upgraded database schema"),
+        "unexpected second upgrade warning: {second_err:?}"
+    );
+    assert!(!install.0.join("orch.db.v3.bak.1").exists());
+}
