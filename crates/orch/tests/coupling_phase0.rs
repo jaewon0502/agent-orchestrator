@@ -512,9 +512,9 @@ fn phase0_end_to_end_screen0_through_launch_now() {
         panic!("expected ActionResult::Goal, got {:?}", start_resp.result);
     };
     poll_until(&mut link, |s| {
-        s.phase0
-            .iter()
-            .any(|p| p.goal_id == goal_id && p.phase == GoalPhase::Intake)
+        s.phase0.iter().any(|p| {
+            p.goal_id == goal_id && p.phase == GoalPhase::Intake && p.attachments.len() == 1
+        })
     });
     let snap = link.snapshot().unwrap();
     assert_eq!(snap.phase0.len(), 1);
@@ -542,9 +542,9 @@ fn phase0_end_to_end_screen0_through_launch_now() {
         .unwrap();
     rx.recv().unwrap();
     poll_until(&mut link, |s| {
-        s.phase0
-            .iter()
-            .any(|p| p.goal_id == goal_id && p.phase == GoalPhase::Questioning)
+        s.phase0.iter().any(|p| {
+            p.goal_id == goal_id && p.phase == GoalPhase::Questioning && p.questions.len() == 2
+        })
     });
 
     let ans_resp = link
@@ -567,9 +567,12 @@ fn phase0_end_to_end_screen0_through_launch_now() {
         .unwrap();
     assert_eq!(done_resp.status, ActionStatus::Done);
     poll_until(&mut link, |s| {
-        s.phase0
-            .iter()
-            .any(|p| p.goal_id == goal_id && p.phase == GoalPhase::Blueprint)
+        s.phase0.iter().any(|p| {
+            p.goal_id == goal_id
+                && p.phase == GoalPhase::Blueprint
+                && p.questions.len() == 2
+                && p.questions[1].answer.is_some()
+        })
     });
     let s = &link.snapshot().unwrap().phase0[0];
     assert_eq!(
@@ -588,9 +591,11 @@ fn phase0_end_to_end_screen0_through_launch_now() {
         .unwrap();
     let v1 = rx.recv().unwrap();
     poll_until(&mut link, |s| {
-        s.phase0
-            .iter()
-            .any(|p| p.goal_id == goal_id && p.blueprint.as_ref().is_some_and(|b| b.version == 1))
+        s.phase0.iter().any(|p| {
+            p.goal_id == goal_id
+                && p.phase == GoalPhase::Blueprint
+                && p.blueprint.as_ref().is_some_and(|b| b.version == 1)
+        })
     });
 
     let queried_latest = link.blueprint(&goal_id, None).unwrap();
@@ -609,9 +614,14 @@ fn phase0_end_to_end_screen0_through_launch_now() {
         .unwrap();
     assert_eq!(pb_resp.status, ActionStatus::Done);
     poll_until(&mut link, |s| {
-        s.phase0
+        s.phase0.iter().any(|p| {
+            p.goal_id == goal_id
+                && p.phase == GoalPhase::Blueprint
+                && p.blueprint.as_ref().is_some_and(|b| b.version == 2)
+        }) && s
+            .goals
             .iter()
-            .any(|p| p.goal_id == goal_id && p.blueprint.as_ref().is_some_and(|b| b.version == 2))
+            .any(|g| g.goal_id == goal_id && g.playbook == PlaybookKind::Prototype)
     });
     let v2 = link.blueprint(&goal_id, None).unwrap();
     assert_eq!(v2.version, 2);
@@ -747,9 +757,11 @@ fn blueprint_confirm_stale_and_violations_and_blueprint_cancel_modal() {
     let v1 = rx.recv().unwrap();
     assert!(!v1.violations.is_empty());
     poll_until(&mut link, |s| {
-        s.phase0
-            .iter()
-            .any(|p| p.goal_id == goal_id && p.blueprint.as_ref().is_some_and(|b| b.version == 1))
+        s.phase0.iter().any(|p| {
+            p.goal_id == goal_id
+                && p.phase == GoalPhase::Blueprint
+                && p.blueprint.as_ref().is_some_and(|b| b.version == 1)
+        })
     });
 
     // Directly test stale hash, violation payload, and stale cancel CAS via raw SocketClient.
@@ -907,9 +919,11 @@ fn prepare_back_to_blueprint_and_launch_hold_and_seed_only() {
         .unwrap();
     let bp1 = rx.recv().unwrap();
     poll_until(&mut link, |s| {
-        s.phase0
-            .iter()
-            .any(|p| p.goal_id == g1 && p.blueprint.as_ref().is_some_and(|b| b.version == 1))
+        s.phase0.iter().any(|p| {
+            p.goal_id == g1
+                && p.phase == GoalPhase::Blueprint
+                && p.blueprint.as_ref().is_some_and(|b| b.version == 1)
+        })
     });
     link.confirm_blueprint(
         "g1-confirm".into(),
@@ -954,9 +968,11 @@ fn prepare_back_to_blueprint_and_launch_hold_and_seed_only() {
         .unwrap();
     let bp2 = rx.recv().unwrap();
     poll_until(&mut link, |s| {
-        s.phase0
-            .iter()
-            .any(|p| p.goal_id == g1 && p.blueprint.as_ref().is_some_and(|b| b.version == 2))
+        s.phase0.iter().any(|p| {
+            p.goal_id == g1
+                && p.phase == GoalPhase::Blueprint
+                && p.blueprint.as_ref().is_some_and(|b| b.version == 2)
+        })
     });
     link.confirm_blueprint(
         "g1-confirm-2".into(),
@@ -1026,9 +1042,11 @@ fn prepare_back_to_blueprint_and_launch_hold_and_seed_only() {
         .unwrap();
     let bp_g2 = rx.recv().unwrap();
     poll_until(&mut link, |s| {
-        s.phase0
-            .iter()
-            .any(|p| p.goal_id == g2 && p.blueprint.as_ref().is_some_and(|b| b.version == 1))
+        s.phase0.iter().any(|p| {
+            p.goal_id == g2
+                && p.phase == GoalPhase::Blueprint
+                && p.blueprint.as_ref().is_some_and(|b| b.version == 1)
+        })
     });
     link.confirm_blueprint(
         "g2-confirm".into(),
