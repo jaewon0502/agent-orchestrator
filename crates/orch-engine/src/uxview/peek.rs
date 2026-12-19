@@ -28,6 +28,9 @@ pub const MAX_TRACKED_ATTEMPTS: usize = 64;
 pub const MAX_ENTRY_SUMMARY_CHARS: usize = 240;
 /// Character cap for a single `RawLogPage` line.
 pub const MAX_RAW_LINE_CHARS: usize = 512;
+/// Maximum buffered UTF-8 bytes for an incomplete raw line before emitting a safe overflow marker
+/// instead of publishing an unredacted fragment.
+pub const MAX_RAW_PENDING_BYTES: usize = 16 * 1024;
 
 /// Bounded in-memory timeline and cleaned raw-log buffer for active and recent attempts.
 #[derive(Debug)]
@@ -45,6 +48,9 @@ struct AttemptTrace {
     next_index: i64,
     tool_names: HashMap<String, String>,
     raw_lines: Vec<DisplayText>,
+    raw_pending: String,
+    raw_pending_cr: bool,
+    raw_pending_overflow: bool,
     raw_truncated: bool,
 }
 
@@ -75,12 +81,11 @@ impl PeekStore {
         }
     }
 
-    fn redactor(&self) -> &Redactor {
-        self.redactor.as_deref().unwrap_or(&DEFAULT_REDACTOR)
-    }
-
-    /// Register or update an attempt so subsequent events and raw output can be recorded.
-    /// Returns `false` if `attempt_id` or `card_id` is not a valid manager ID.
+    /// Register an attempt so subsequent events and raw output can be recorded, or update the
+    /// model metadata on an already-registered `(attempt_id, card_id)` pair.
+    ///
+    /// Returns `false` if `attempt_id` or `card_id` is not a valid manager ID, or if `attempt_id`
+    /// is already bound to a different `card_id` (preserving the existing card and its logs).
     pub fn start_attempt(
         &mut self,
         attempt_id: impl Into<String>,
@@ -95,7 +100,9 @@ impl PeekStore {
             return false;
         }
         if let Some(existing) = self.attempts.get_mut(&attempt_id) {
-            existing.card_id = card_id;
+            if existing.card_id != card_id {
+                return false;
+            }
             if model.is_some() {
                 existing.model = model;
             }
@@ -116,6 +123,9 @@ impl PeekStore {
                 next_index: 0,
                 tool_names: HashMap::new(),
                 raw_lines: Vec::new(),
+                raw_pending: String::new(),
+                raw_pending_cr: false,
+                raw_pending_overflow: false,
                 raw_truncated: false,
             },
         );
@@ -262,27 +272,64 @@ impl PeekStore {
         }
     }
 
-    /// Append one or more raw stdout/stderr lines for `attempt_id`, redacting secrets and
-    /// stripping terminal control sequences before capping line length and total line count.
+    /// Append raw stdout/stderr bytes for `attempt_id`, buffering incomplete lines across chunk
+    /// boundaries so secrets split across chunks are redacted on the whole line before publishing.
+    ///
+    /// Complete lines terminated by `\n`, `\r\n`, or `\r` (including CRLF split across chunks) are
+    /// sanitized, redacted, capped, and published immediately; trailing incomplete output stays
+    /// buffered until the next newline or [`Self::finish_attempt`].
     pub fn record_raw_chunk(&mut self, attempt_id: &str, chunk: &str) {
         if chunk.is_empty() || !self.attempts.contains_key(attempt_id) {
             return;
         }
-        let normalized = chunk.replace("\r\n", "\n").replace('\r', "\n");
-        let cleaned = sanitize_and_redact(&normalized, self.redactor());
+        let redactor = self.redactor.clone();
+        let redactor_ref = redactor.as_deref().unwrap_or(&DEFAULT_REDACTOR);
         let Some(trace) = self.attempts.get_mut(attempt_id) else {
             return;
         };
-        for raw_line in cleaned.split('\n') {
-            if trace.raw_lines.len() >= MAX_RAW_LINES {
-                trace.raw_truncated = true;
-                break;
+
+        let mut chars = chunk.chars().peekable();
+        if trace.raw_pending_cr {
+            trace.raw_pending_cr = false;
+            if chars.peek() == Some(&'\n') {
+                let _ = chars.next();
             }
-            trace.raw_lines.push(display_capped(
-                raw_line,
-                TextOrigin::Worker,
-                MAX_RAW_LINE_CHARS,
-            ));
+        }
+        while let Some(c) = chars.next() {
+            match c {
+                '\n' => trace.flush_pending_raw(redactor_ref),
+                '\r' => {
+                    trace.flush_pending_raw(redactor_ref);
+                    if chars.peek() == Some(&'\n') {
+                        let _ = chars.next();
+                    } else if chars.peek().is_none() {
+                        trace.raw_pending_cr = true;
+                    }
+                }
+                ch => {
+                    if !trace.raw_pending_overflow {
+                        if trace.raw_pending.len() + ch.len_utf8() > MAX_RAW_PENDING_BYTES {
+                            trace.raw_pending.clear();
+                            trace.raw_pending_overflow = true;
+                        } else {
+                            trace.raw_pending.push(ch);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Flush any trailing incomplete raw log line when the attempt stream closes.
+    pub fn finish_attempt(&mut self, attempt_id: &str) {
+        let redactor = self.redactor.clone();
+        let redactor_ref = redactor.as_deref().unwrap_or(&DEFAULT_REDACTOR);
+        let Some(trace) = self.attempts.get_mut(attempt_id) else {
+            return;
+        };
+        trace.raw_pending_cr = false;
+        if !trace.raw_pending.is_empty() || trace.raw_pending_overflow {
+            trace.flush_pending_raw(redactor_ref);
         }
     }
 
@@ -372,6 +419,32 @@ impl AttemptTrace {
     fn raw_pages(&self) -> i64 {
         let pages = self.raw_lines.len().div_ceil(RAW_LOG_PAGE_LINES);
         i64::try_from(pages).unwrap_or(i64::MAX)
+    }
+
+    fn flush_pending_raw(&mut self, redactor: &Redactor) {
+        let overflow = self.raw_pending_overflow;
+        let line = std::mem::take(&mut self.raw_pending);
+        self.raw_pending_overflow = false;
+        if self.raw_lines.len() >= MAX_RAW_LINES {
+            self.raw_truncated = true;
+            return;
+        }
+        if overflow {
+            let mut omitted =
+                DisplayText::new("[line omitted: exceeded buffer cap]", TextOrigin::Worker);
+            omitted.truncated = true;
+            self.raw_lines.push(omitted);
+            return;
+        }
+        let cleaned = sanitize_and_redact(&line, redactor);
+        for sub in cleaned.split('\n') {
+            if self.raw_lines.len() >= MAX_RAW_LINES {
+                self.raw_truncated = true;
+                break;
+            }
+            self.raw_lines
+                .push(display_capped(sub, TextOrigin::Worker, MAX_RAW_LINE_CHARS));
+        }
     }
 }
 
@@ -643,10 +716,7 @@ mod tests {
         );
 
         // Append 165 raw log lines -> 3 pages (80 + 80 + 5).
-        let raw_chunk = (0..165)
-            .map(|i| format!("line-{i}"))
-            .collect::<Vec<_>>()
-            .join("\n");
+        let raw_chunk = (0..165).map(|i| format!("line-{i}\n")).collect::<String>();
         store.record_raw_chunk("A31", &raw_chunk);
 
         let batch2 = store.peek_view("A31", batch1.next_index).unwrap();
@@ -703,7 +773,7 @@ mod tests {
         );
         store.record_raw_chunk(
             "A1",
-            &format!("\x1b[31mFAIL\x1b[0m token={api_key} custom={custom_secret}\u{202e}"),
+            &format!("\x1b[31mFAIL\x1b[0m token={api_key} custom={custom_secret}\u{202e}\n"),
         );
 
         let view = store.peek_view("A1", 0).unwrap();
@@ -772,5 +842,58 @@ mod tests {
         let mut bad_log = log.clone();
         bad_log.lines[0] = DisplayText::new("model line", TextOrigin::Model);
         assert!(!valid_raw_log_page(&bad_log));
+    }
+
+    #[test]
+    fn buffers_split_chunks_crlf_trailing_newlines_overflow_and_blocks_card_rebind() {
+        let secret = "split-secret-token-99887766";
+        let redactor = Arc::new(Redactor::new([secret], []).unwrap());
+        let mut store = PeekStore::with_redactor(redactor);
+        assert!(store.start_attempt("A1", "C00001", None));
+
+        // 1. Secret split across two chunks stays hidden until newline, then is redacted whole.
+        store.record_raw_chunk("A1", "prefix=split-secret-");
+        assert!(store.raw_log_page("A1", 0).is_none());
+        store.record_raw_chunk("A1", "token-99887766\r");
+        // Split CRLF: \n in the next chunk must not produce an extra blank line.
+        store.record_raw_chunk("A1", "\nsecond-line");
+        assert_eq!(store.raw_log_page("A1", 0).unwrap().lines.len(), 1);
+        let first = store.raw_log_page("A1", 0).unwrap().lines[0]
+            .text()
+            .to_owned();
+        assert!(!first.contains("split-secret-"));
+        assert!(!first.contains("token-99887766"));
+        assert!(first.contains("prefix="));
+
+        // Stream end flushes the trailing line without a newline.
+        store.finish_attempt("A1");
+        let lines = &store.raw_log_page("A1", 0).unwrap().lines;
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[1].text(), "second-line");
+
+        // 2. Oversized line without newline never leaks an unredacted fragment.
+        let mut big = "x".repeat(MAX_RAW_PENDING_BYTES + 32);
+        big.push_str(secret);
+        big.push('\n');
+        store.record_raw_chunk("A1", &big);
+        let after_big = &store.raw_log_page("A1", 0).unwrap().lines;
+        assert_eq!(after_big.len(), 3);
+        assert!(after_big[2].truncated());
+        assert!(!after_big[2].text().contains(secret));
+
+        // 3. Exact 80-line trailing-newline input occupies exactly 1 page (no extra blank line).
+        assert!(store.start_attempt("A2", "C00002", None));
+        store.record_raw_chunk("A2", &"alpha\n".repeat(RAW_LOG_PAGE_LINES));
+        assert_eq!(store.peek_view("A2", 0).unwrap().raw_pages, 1);
+        let page0 = store.raw_log_page("A2", 0).unwrap();
+        assert_eq!(page0.pages, 1);
+        assert_eq!(page0.lines.len(), RAW_LOG_PAGE_LINES);
+        assert!(store.raw_log_page("A2", 1).is_none());
+
+        // 4. Attempting to rebind A1 to a different card C00002 is rejected and preserves C00001.
+        assert!(!store.start_attempt("A1", "C00002", None));
+        let view_a1 = store.peek_view("A1", 0).unwrap();
+        assert_eq!(view_a1.card_id, "C00001");
+        assert_eq!(store.raw_log_page("A1", 0).unwrap().lines.len(), 3);
     }
 }
