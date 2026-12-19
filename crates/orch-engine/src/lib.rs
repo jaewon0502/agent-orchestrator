@@ -4,6 +4,7 @@
 //! (docs/RUST_ARCHITECTURE.md §5 rule 5).
 
 pub mod acceptance;
+pub mod activity;
 pub mod admission;
 pub mod cards;
 pub mod casefold;
