@@ -176,7 +176,7 @@ pub fn validate_blueprint(bp: &Blueprint) -> Vec<Violation> {
     // 6. Guardrail specs must reference registered rule IDs matching the chosen stack(s), tool, and kind.
     let selected_stacks = blueprint_stacks(bp);
     for (i, g) in bp.guardrails.iter().enumerate() {
-        if !is_known_guardrail_rule(g, &selected_stacks) {
+        if !is_known_guardrail_rule(g, selected_stacks.as_ref()) {
             let mut args = BTreeMap::new();
             args.insert("rule_id".to_owned(), Scalar::Str(g.rule_id.clone()));
             violations.push(Violation {
@@ -667,7 +667,14 @@ enum GuardrailStack {
     Go,
 }
 
-fn blueprint_stacks(bp: &Blueprint) -> HashSet<GuardrailStack> {
+/// Returns `None` when the blueprint leaves `toolchains` unspecified, or `Some(stacks)`
+/// containing the registered guardrail stacks corresponding to the declared toolchains.
+/// An explicit toolchain with no registered guardrail stack (e.g. `java`) yields `Some(empty)`
+/// so mismatched rules such as `py.ruff.F401` are rejected instead of wildcard-allowed.
+fn blueprint_stacks(bp: &Blueprint) -> Option<HashSet<GuardrailStack>> {
+    if bp.contracts.environment.toolchains.is_empty() {
+        return None;
+    }
     let mut stacks = HashSet::new();
     for tc in &bp.contracts.environment.toolchains {
         match tc.lang.trim().to_ascii_lowercase().as_str() {
@@ -686,7 +693,7 @@ fn blueprint_stacks(bp: &Blueprint) -> HashSet<GuardrailStack> {
             _ => {}
         }
     }
-    stacks
+    Some(stacks)
 }
 
 fn registered_rule_stack(g: &GuardrailSpec) -> Option<GuardrailStack> {
@@ -800,11 +807,14 @@ fn registered_rule_stack(g: &GuardrailSpec) -> Option<GuardrailStack> {
     }
 }
 
-fn is_known_guardrail_rule(g: &GuardrailSpec, selected_stacks: &HashSet<GuardrailStack>) -> bool {
+fn is_known_guardrail_rule(
+    g: &GuardrailSpec,
+    selected_stacks: Option<&HashSet<GuardrailStack>>,
+) -> bool {
     let Some(rule_stack) = registered_rule_stack(g) else {
         return false;
     };
-    selected_stacks.is_empty() || selected_stacks.contains(&rule_stack)
+    selected_stacks.is_none_or(|stacks| stacks.contains(&rule_stack))
 }
 
 fn has_glob_meta(s: &str) -> bool {
@@ -1426,5 +1436,68 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(confirmed, ConfirmBlueprintOutcome::Confirmed(_)));
+    }
+
+    #[test]
+    fn explicit_unregistered_toolchain_rejects_mismatched_guardrail_unlike_empty_toolchains() {
+        let (_dir, mut conn) = setup_db();
+        let py_rule = GuardrailSpec {
+            rule_id: "py.ruff.F401".into(),
+            kind: GuardrailKind::Unused,
+            tool: "ruff".into(),
+            enabled: true,
+            origin: "detected".into(),
+            config_paths: vec!["pyproject.toml".into()],
+            warn_until: None,
+        };
+
+        // 1. Explicit toolchain `java` (no registered guardrail stack) MUST reject `py.ruff.F401`
+        //    with `guardrail_unknown_rule` and block confirm.
+        let mut bp_java =
+            scenario_blueprint(include_str!("../../../orch-mock/scenarios/s1_web.json"));
+        bp_java.contracts.environment.toolchains = vec![orch_contract::Toolchain {
+            lang: "java".into(),
+            version: Some("21".into()),
+            manager: "none".into(),
+        }];
+        bp_java.guardrails = vec![py_rule.clone()];
+        bp_java.hash.clear();
+        let violations_java = validate_blueprint(&bp_java);
+        assert!(
+            violations_java
+                .iter()
+                .any(|v| v.code == "guardrail_unknown_rule"),
+            "java-only toolchain must reject py.ruff.F401, got {violations_java:?}"
+        );
+        let saved_java = save_blueprint(&mut conn, &bp_java).unwrap();
+        let confirm_java = confirm_blueprint(
+            &mut conn,
+            "G1",
+            &BlueprintRef {
+                goal_id: "G1".into(),
+                version: saved_java.version,
+                hash: saved_java.hash.clone(),
+            },
+            "human",
+            NOW + 1.0,
+        )
+        .unwrap();
+        assert!(matches!(
+            confirm_java,
+            ConfirmBlueprintOutcome::Violations(v) if v.iter().any(|x| x.code == "guardrail_unknown_rule")
+        ));
+
+        // 2. Unspecified (`toolchains = []`) still allows a registered rule (`py.ruff.F401`).
+        let mut bp_empty =
+            scenario_blueprint(include_str!("../../../orch-mock/scenarios/s1_web.json"));
+        bp_empty.version = 2;
+        bp_empty.contracts.environment.toolchains.clear();
+        bp_empty.guardrails = vec![py_rule];
+        bp_empty.hash.clear();
+        let violations_empty = validate_blueprint(&bp_empty);
+        assert!(
+            violations_empty.is_empty(),
+            "empty toolchains should accept registered py.ruff.F401, got {violations_empty:?}"
+        );
     }
 }
