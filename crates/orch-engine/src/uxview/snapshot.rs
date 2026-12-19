@@ -95,8 +95,7 @@ pub fn snapshot(
         .into_iter()
         .map(|a| (a.card_id.clone(), a))
         .collect();
-    let briefing_entries = super::briefing::load_briefings(conn)?;
-    let goal_briefings = super::briefing::latest_goal_briefings(&briefing_entries);
+    let snap_briefings = super::briefing::load_snapshot_briefings(conn)?;
     // Every goal this program can read: §27.1 bounds only the cards, and no event removes a goal
     // (§27.6), so a goal a snapshot has stays in every later one.
     let goal_rows: Vec<GoalRow> = goals
@@ -107,7 +106,7 @@ pub fn snapshot(
                 GoalState::parse(&g.state)?,
                 &cards,
                 facts,
-                goal_briefings.get(&g.id).cloned(),
+                snap_briefings.latest_goal_briefings.get(&g.id).cloned(),
             ))
         })
         .collect();
@@ -146,10 +145,11 @@ pub fn snapshot(
         .collect();
 
     let notices = notices::list(conn)?;
-    let unread_goal_briefings: Vec<todo::UnreadBriefing<'_>> = briefing_entries
+    let unread_goal_briefings: Vec<todo::UnreadBriefing<'_>> = snap_briefings
+        .unread
         .iter()
         .filter_map(|entry| {
-            if !entry.unread || entry.briefing.scope != BriefingScope::GoalDone {
+            if entry.briefing.scope != BriefingScope::GoalDone {
                 return None;
             }
             let goal_id = entry.briefing.goal_id.as_deref()?;
@@ -197,8 +197,8 @@ pub fn snapshot(
         todo,
         phase0: Vec::new(),
         recovery: None,
-        banners: super::briefing::unread_banners(&briefing_entries),
-        unread_briefings: super::briefing::unread_count(&briefing_entries),
+        banners: super::briefing::unread_banners(&snap_briefings.unread),
+        unread_briefings: super::briefing::unread_count(&snap_briefings.unread),
     };
     fit_wire_limit(&mut snap)?;
     todo::stamp_board(&mut snap.todo, versions);

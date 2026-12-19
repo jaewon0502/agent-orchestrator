@@ -1552,6 +1552,111 @@ pub fn latest_goal_briefing_id(
     )
 }
 
+/// Raw `briefings` row before JSON parsing so callers can isolate a single malformed
+/// `payload_json` without masking SQLite errors.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RawBriefingRow {
+    pub rowid: i64,
+    pub id: String,
+    pub scope: String,
+    pub goal_id: Option<String>,
+    pub period_from: f64,
+    pub period_to: f64,
+    pub payload_json: String,
+    pub read_at: Option<f64>,
+    pub created_at: f64,
+}
+
+fn raw_briefing_from_row(row: &Row<'_>) -> Result<RawBriefingRow, StoreError> {
+    Ok(RawBriefingRow {
+        rowid: row.get("rowid")?,
+        id: row.get("id")?,
+        scope: row.get("scope")?,
+        goal_id: row.get("goal_id")?,
+        period_from: row.get("period_from")?,
+        period_to: row.get("period_to")?,
+        payload_json: row.get("payload_json")?,
+        read_at: row.get("read_at")?,
+        created_at: row.get("created_at")?,
+    })
+}
+
+/// Read one raw `briefings` row by `id` without parsing `payload_json`.
+pub fn get_raw_briefing(conn: &Connection, id: &str) -> Result<Option<RawBriefingRow>, StoreError> {
+    query_one(
+        conn,
+        "SELECT rowid, * FROM briefings WHERE id = ?",
+        &[&id],
+        raw_briefing_from_row,
+    )
+}
+
+/// Read one raw `briefings` row by `id` with `rowid <= max_rowid`, without parsing
+/// `payload_json`.
+pub fn get_raw_briefing_at_or_before(
+    conn: &Connection,
+    id: &str,
+    max_rowid: i64,
+) -> Result<Option<RawBriefingRow>, StoreError> {
+    query_one(
+        conn,
+        "SELECT rowid, * FROM briefings WHERE id = ? AND rowid <= ?",
+        &[&id, &max_rowid],
+        raw_briefing_from_row,
+    )
+}
+
+/// Greatest `rowid` in `briefings`, or `0` when the table is empty.
+pub fn max_briefing_rowid(conn: &Connection) -> Result<i64, StoreError> {
+    Ok(
+        conn.query_row("SELECT COALESCE(MAX(rowid), 0) FROM briefings", [], |r| {
+            r.get(0)
+        })?,
+    )
+}
+
+/// List all unread raw `briefings` rows newest-first (uses partial index `briefings_unread`).
+pub fn list_raw_unread_briefings(conn: &Connection) -> Result<Vec<RawBriefingRow>, StoreError> {
+    query_all(
+        conn,
+        "SELECT rowid, * FROM briefings WHERE read_at IS NULL \
+         ORDER BY created_at DESC, rowid DESC",
+        &[],
+        raw_briefing_from_row,
+    )
+}
+
+/// List raw `goal_done` rows that name a goal, newest-first.
+pub fn list_raw_goal_done_briefings(conn: &Connection) -> Result<Vec<RawBriefingRow>, StoreError> {
+    query_all(
+        conn,
+        "SELECT rowid, * FROM briefings \
+         WHERE scope = 'goal_done' AND goal_id IS NOT NULL \
+         ORDER BY created_at DESC, rowid DESC",
+        &[],
+        raw_briefing_from_row,
+    )
+}
+
+/// Stream raw `briefings` rows newest-first, invoking `visit` until it returns `false` or all
+/// rows are visited. Row-level JSON decoding stays with the caller while SQLite errors
+/// propagate directly.
+pub fn visit_raw_briefings(
+    conn: &Connection,
+    mut visit: impl FnMut(RawBriefingRow) -> bool,
+) -> Result<(), StoreError> {
+    let mut stmt =
+        conn.prepare("SELECT rowid, * FROM briefings ORDER BY created_at DESC, rowid DESC")?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let raw = raw_briefing_from_row(row)?;
+        if !visit(raw) {
+            break;
+        }
+    }
+    Ok(())
+}
+
 /// Mark a briefing as read.
 pub fn mark_briefing_read(
     tx: &Transaction<'_>,

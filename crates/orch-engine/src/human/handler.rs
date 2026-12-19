@@ -51,7 +51,7 @@ use crate::policy::control::{ControlConfig, JUDGED_ROLES};
 use crate::policy::schema::Policy;
 use crate::router::Diversity;
 use crate::uxview::briefing::{
-    DEFAULT_BRIEFINGS_LIMIT, MAX_CACHED_BRIEFINGS, decode_briefing, load_briefings,
+    DEFAULT_BRIEFINGS_LIMIT, MAX_CACHED_BRIEFINGS, decode_raw_briefing, load_recent_briefings,
 };
 use crate::uxview::settings::{
     SettingsInputs, op_label as setting_op_label, promote_pending, refusal as setting_refusal,
@@ -173,9 +173,16 @@ pub struct Board {
     /// The control folder whose plan `control_apply` and `settings_*` apply (DESIGN.md §23.3,
     /// §27.4). Without one those actions are refused and `settings` is not served.
     control: Option<Control>,
-    /// Validated schema 4 briefings newest-first, refreshed with [`Self::feed`].
+    /// Validated schema 4 briefings newest-first (bounded to [`MAX_CACHED_BRIEFINGS`]),
+    /// plus the published `rowid` watermark and DB path for bounded point-lookup fallback.
     /// Lock after `Board::feed` whenever both are taken.
-    briefings: Mutex<Option<Vec<Briefing>>>,
+    briefings: Mutex<Option<BriefingsCache>>,
+}
+
+struct BriefingsCache {
+    recent: Vec<Briefing>,
+    max_rowid: i64,
+    db_path: Option<PathBuf>,
 }
 
 /// Live policy, routes, subscription vendors and judge diversity derived from the last
@@ -483,10 +490,8 @@ impl Board {
             }
             None => facts,
         };
-        let briefings: Vec<Briefing> = load_briefings(conn)?
-            .into_iter()
-            .map(|entry| entry.briefing)
-            .collect();
+        let (recent, max_rowid) = load_recent_briefings(conn)?;
+        let db_path = conn.path().filter(|p| !p.is_empty()).map(PathBuf::from);
         let mut feed = lock(&self.feed);
         let sent = match feed.as_mut() {
             Some(feed) => feed.refresh(conn, facts, now)?,
@@ -499,7 +504,11 @@ impl Board {
         if let (Some(control), Some(next_view)) = (&self.control, view) {
             *lock(&control.settings) = Some(next_view);
         }
-        *lock(&self.briefings) = Some(briefings);
+        *lock(&self.briefings) = Some(BriefingsCache {
+            recent,
+            max_rowid,
+            db_path,
+        });
         if sent > 0 {
             *lock(&self.sent) = Instant::now();
         }
@@ -997,10 +1006,10 @@ fn mark_briefing_read(
         return Ok(refused(req));
     }
     let found = orch_store::write(conn, |tx| {
-        let Some(row) = orch_store::v4::get_briefing(tx, briefing_id)? else {
+        let Some(row) = orch_store::v4::get_raw_briefing(tx, briefing_id)? else {
             return Ok(false);
         };
-        if decode_briefing(&row).is_none() {
+        if decode_raw_briefing(&row).is_none() {
             return Ok(false);
         }
         let _ = orch_store::v4::mark_briefing_read(tx, briefing_id, now)?;
@@ -1060,13 +1069,38 @@ impl Handler for EngineHandler {
                 if feed.is_none() {
                     return Err(WireError::new(ErrorCode::Busy));
                 }
-                let briefings = lock(&self.board.briefings);
-                let list = briefings
+                let fallback = {
+                    let cache = lock(&self.board.briefings);
+                    let cache = cache
+                        .as_ref()
+                        .ok_or_else(|| WireError::new(ErrorCode::Busy))?;
+                    if let Some(found) = cache.recent.iter().find(|b| b.briefing_id == briefing_id)
+                    {
+                        return serde_json::to_value(found)
+                            .map_err(|_| WireError::new(ErrorCode::Internal));
+                    }
+                    (cache.db_path.clone(), cache.max_rowid)
+                };
+                drop(feed);
+                let (Some(db_path), max_rowid) = fallback else {
+                    return Err(WireError::new(ErrorCode::NotFound));
+                };
+                if max_rowid <= 0 {
+                    return Err(WireError::new(ErrorCode::NotFound));
+                }
+                let ro = orch_store::open_read_only(&db_path)
+                    .map_err(|_| WireError::new(ErrorCode::Internal))?;
+                if orch_store::user_version(&ro).map_err(|_| WireError::new(ErrorCode::Internal))?
+                    < 4
+                {
+                    return Err(WireError::new(ErrorCode::NotFound));
+                }
+                let raw =
+                    orch_store::v4::get_raw_briefing_at_or_before(&ro, briefing_id, max_rowid)
+                        .map_err(|_| WireError::new(ErrorCode::Internal))?;
+                let found = raw
                     .as_ref()
-                    .ok_or_else(|| WireError::new(ErrorCode::Busy))?;
-                let found = list
-                    .iter()
-                    .find(|b| b.briefing_id == briefing_id)
+                    .and_then(decode_raw_briefing)
                     .ok_or_else(|| WireError::new(ErrorCode::NotFound))?;
                 serde_json::to_value(found).map_err(|_| WireError::new(ErrorCode::Internal))
             }
@@ -1075,11 +1109,11 @@ impl Handler for EngineHandler {
                 if feed.is_none() {
                     return Err(WireError::new(ErrorCode::Busy));
                 }
-                let briefings = lock(&self.board.briefings);
-                let list = briefings
+                let cache = lock(&self.board.briefings);
+                let cache = cache
                     .as_ref()
                     .ok_or_else(|| WireError::new(ErrorCode::Busy))?;
-                let page: Vec<&Briefing> = list.iter().take(limit).collect();
+                let page: Vec<&Briefing> = cache.recent.iter().take(limit).collect();
                 serde_json::to_value(page).map_err(|_| WireError::new(ErrorCode::Internal))
             }
             _ => Err(WireError::new(ErrorCode::NotFound)),
@@ -3558,5 +3592,312 @@ mod tests {
         let resp = answer(&mut conn, desk.board(), &mark, 0, 101.0).unwrap();
         assert_eq!(resp.status, ActionStatus::Rejected);
         assert_eq!(resp.error.unwrap().code, "refused");
+    }
+
+    #[test]
+    fn malformed_json_in_one_briefing_row_is_isolated_without_breaking_publish_or_other_rows() {
+        let f = Fixture::new();
+        let (handler, desk) = f.pair();
+        let mut conn = f.conn();
+        seed_goal(&mut conn, "G1", 100.0);
+        let b1 = sample_briefing(
+            "B1",
+            orch_contract::BriefingScope::GoalDone,
+            Some("G1"),
+            100.0,
+            200.0,
+        );
+        let b2 = sample_briefing("B2", orch_contract::BriefingScope::Away, None, 100.0, 210.0);
+        orch_store::write(&mut conn, |tx| {
+            orch_store::v4::insert_briefing(
+                tx,
+                &orch_store::v4::BriefingRow {
+                    id: "B1".into(),
+                    scope: "goal_done".into(),
+                    goal_id: Some("G1".into()),
+                    period_from: 100.0,
+                    period_to: 200.0,
+                    payload: serde_json::to_value(&b1).unwrap(),
+                    read_at: None,
+                    created_at: 200.0,
+                },
+            )?;
+            orch_store::v4::insert_briefing(
+                tx,
+                &orch_store::v4::BriefingRow {
+                    id: "B2".into(),
+                    scope: "away".into(),
+                    goal_id: None,
+                    period_from: 100.0,
+                    period_to: 210.0,
+                    payload: serde_json::to_value(&b2).unwrap(),
+                    read_at: None,
+                    created_at: 210.0,
+                },
+            )?;
+            // Corrupt only B2's payload_json with invalid JSON syntax.
+            tx.execute(
+                "UPDATE briefings SET payload_json = '{' WHERE id = 'B2'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        desk.board()
+            .publish(&conn, &EngineFacts::new("run-1", 220.0), 220.0)
+            .unwrap();
+
+        let snap: orch_contract::Snapshot =
+            serde_json::from_value(handler.query("snapshot", &Map::new(), &peer()).unwrap())
+                .unwrap();
+        assert_eq!(snap.unread_briefings, 1);
+        assert_eq!(snap.goals[0].briefing_id.as_deref(), Some("B1"));
+        assert!(snap.banners.is_empty());
+
+        let got_b1: Briefing = serde_json::from_value(
+            handler
+                .query(
+                    "briefing",
+                    serde_json::json!({"briefing_id": "B1"})
+                        .as_object()
+                        .unwrap(),
+                    &peer(),
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(got_b1, b1);
+
+        assert_eq!(
+            handler
+                .query(
+                    "briefing",
+                    serde_json::json!({"briefing_id": "B2"})
+                        .as_object()
+                        .unwrap(),
+                    &peer()
+                )
+                .unwrap_err()
+                .code,
+            ErrorCode::NotFound
+        );
+
+        let mut mark_b2 = request(
+            ActionKind::BriefingMarkRead,
+            ActionParams::BriefingMarkRead {
+                briefing_id: "B2".into(),
+            },
+        );
+        mark_b2.request_id = "r-corrupt-json".into();
+        let resp = answer(&mut conn, desk.board(), &mark_b2, 0, 221.0).unwrap();
+        assert_eq!(resp.status, ActionStatus::Rejected);
+        assert_eq!(resp.error.unwrap().code, "not_found");
+    }
+
+    #[test]
+    fn older_briefing_past_list_cache_limit_keeps_unread_count_goal_link_and_point_lookup() {
+        let f = Fixture::new();
+        let (handler, desk) = f.pair();
+        let mut conn = f.conn();
+        seed_goal(&mut conn, "G1", 100.0);
+
+        let b1 = sample_briefing(
+            "B1",
+            orch_contract::BriefingScope::GoalDone,
+            Some("G1"),
+            100.0,
+            200.0,
+        );
+        orch_store::write(&mut conn, |tx| {
+            orch_store::v4::insert_briefing(
+                tx,
+                &orch_store::v4::BriefingRow {
+                    id: "B1".into(),
+                    scope: "goal_done".into(),
+                    goal_id: Some("G1".into()),
+                    period_from: 100.0,
+                    period_to: 200.0,
+                    payload: serde_json::to_value(&b1).unwrap(),
+                    read_at: None,
+                    created_at: 200.0,
+                },
+            )?;
+            for i in 2..=513u64 {
+                let id = format!("B{i}");
+                let ts = 200.0 + i as f64;
+                let item =
+                    sample_briefing(&id, orch_contract::BriefingScope::Away, None, 100.0, ts);
+                orch_store::v4::insert_briefing(
+                    tx,
+                    &orch_store::v4::BriefingRow {
+                        id,
+                        scope: "away".into(),
+                        goal_id: None,
+                        period_from: 100.0,
+                        period_to: ts,
+                        payload: serde_json::to_value(&item).unwrap(),
+                        read_at: Some(ts + 1.0),
+                        created_at: ts,
+                    },
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+        desk.board()
+            .publish(&conn, &EngineFacts::new("run-1", 1000.0), 1000.0)
+            .unwrap();
+
+        // List cache remains bounded at 512 (B513 down to B2).
+        let list: Vec<Briefing> = serde_json::from_value(
+            handler
+                .query(
+                    "briefings",
+                    serde_json::json!({"limit": 600}).as_object().unwrap(),
+                    &peer(),
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(list.len(), MAX_CACHED_BRIEFINGS);
+        assert_eq!(list.first().unwrap().briefing_id, "B513");
+        assert_eq!(list.last().unwrap().briefing_id, "B2");
+
+        // Snapshot still reports unread B1, its fyi row, and G1's goal_done briefing link.
+        let snap: orch_contract::Snapshot =
+            serde_json::from_value(handler.query("snapshot", &Map::new(), &peer()).unwrap())
+                .unwrap();
+        assert_eq!(snap.unread_briefings, 1);
+        assert_eq!(snap.goals[0].briefing_id.as_deref(), Some("B1"));
+        assert_eq!(snap.todo.fyi.len(), 1);
+        assert_eq!(snap.todo.fyi[0].item_id, "briefing_unread:B1");
+
+        // Point lookup finds B1 even though it sits outside the 512-row list cache.
+        let got_b1: Briefing = serde_json::from_value(
+            handler
+                .query(
+                    "briefing",
+                    serde_json::json!({"briefing_id": "B1"})
+                        .as_object()
+                        .unwrap(),
+                    &peer(),
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(got_b1, b1);
+
+        // Marking B1 read succeeds and updates the snapshot unread count to 0.
+        let mut mark_b1 = request(
+            ActionKind::BriefingMarkRead,
+            ActionParams::BriefingMarkRead {
+                briefing_id: "B1".into(),
+            },
+        );
+        mark_b1.request_id = "r-old-b1".into();
+        let resp = answer(&mut conn, desk.board(), &mark_b1, 0, 1001.0).unwrap();
+        assert_eq!(resp.status, ActionStatus::Done);
+        let snap: orch_contract::Snapshot =
+            serde_json::from_value(handler.query("snapshot", &Map::new(), &peer()).unwrap())
+                .unwrap();
+        assert_eq!(snap.unread_briefings, 0);
+        assert!(snap.todo.fyi.is_empty());
+        assert_eq!(snap.goals[0].briefing_id.as_deref(), Some("B1"));
+    }
+
+    #[test]
+    fn away_and_morning_briefings_with_goal_id_are_rejected_even_when_columns_and_payload_match() {
+        let f = Fixture::new();
+        let (handler, desk) = f.pair();
+        let mut conn = f.conn();
+        seed_goal(&mut conn, "G1", 100.0);
+
+        let bad_away = sample_briefing(
+            "B1",
+            orch_contract::BriefingScope::Away,
+            Some("G1"),
+            100.0,
+            200.0,
+        );
+        let bad_morning = sample_briefing(
+            "B2",
+            orch_contract::BriefingScope::Morning,
+            Some("G1"),
+            100.0,
+            210.0,
+        );
+        orch_store::write(&mut conn, |tx| {
+            orch_store::v4::insert_briefing(
+                tx,
+                &orch_store::v4::BriefingRow {
+                    id: "B1".into(),
+                    scope: "away".into(),
+                    goal_id: Some("G1".into()),
+                    period_from: 100.0,
+                    period_to: 200.0,
+                    payload: serde_json::to_value(&bad_away).unwrap(),
+                    read_at: None,
+                    created_at: 200.0,
+                },
+            )?;
+            orch_store::v4::insert_briefing(
+                tx,
+                &orch_store::v4::BriefingRow {
+                    id: "B2".into(),
+                    scope: "morning".into(),
+                    goal_id: Some("G1".into()),
+                    period_from: 100.0,
+                    period_to: 210.0,
+                    payload: serde_json::to_value(&bad_morning).unwrap(),
+                    read_at: None,
+                    created_at: 210.0,
+                },
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        desk.board()
+            .publish(&conn, &EngineFacts::new("run-1", 220.0), 220.0)
+            .unwrap();
+
+        let snap: orch_contract::Snapshot =
+            serde_json::from_value(handler.query("snapshot", &Map::new(), &peer()).unwrap())
+                .unwrap();
+        assert_eq!(snap.unread_briefings, 0);
+        assert!(snap.banners.is_empty());
+        assert!(snap.todo.fyi.is_empty());
+        assert_eq!(snap.goals[0].briefing_id, None);
+
+        let list: Vec<Briefing> =
+            serde_json::from_value(handler.query("briefings", &Map::new(), &peer()).unwrap())
+                .unwrap();
+        assert!(list.is_empty());
+
+        for id in ["B1", "B2"] {
+            assert_eq!(
+                handler
+                    .query(
+                        "briefing",
+                        serde_json::json!({"briefing_id": id}).as_object().unwrap(),
+                        &peer()
+                    )
+                    .unwrap_err()
+                    .code,
+                ErrorCode::NotFound
+            );
+            let mut mark = request(
+                ActionKind::BriefingMarkRead,
+                ActionParams::BriefingMarkRead {
+                    briefing_id: id.into(),
+                },
+            );
+            mark.request_id = format!("r-bad-{id}");
+            let resp = answer(&mut conn, desk.board(), &mark, 0, 221.0).unwrap();
+            assert_eq!(resp.status, ActionStatus::Rejected);
+            assert_eq!(resp.error.unwrap().code, "not_found");
+        }
     }
 }

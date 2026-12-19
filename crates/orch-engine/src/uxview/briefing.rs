@@ -3,8 +3,9 @@
 //!
 //! Every briefing exposed on the wire (`Snapshot.unread_briefings`, `GoalRow.briefing_id`,
 //! `todo.fyi` `briefing_unread:<id>`, `morning`/`away` banners, and `ux_query("briefing" |
-//! "briefings")`) passes through [`decode_briefing`] so the snapshot, to-do board, banners,
-//! and query cache stay consistent and never emit a record that violates the contract.
+//! "briefings")`) passes through [`decode_raw_briefing`] so row-level JSON or contract
+//! corruption is isolated without masking SQLite errors, and snapshot totals / goal links
+//! remain accurate even when more than [`MAX_CACHED_BRIEFINGS`] rows exist.
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -15,19 +16,25 @@ use orch_contract::{
 };
 use orch_store::{Connection, StoreError, v4};
 
-/// Upper bound on briefings cached in memory and served by `ux_query("briefings")`.
+/// Upper bound on briefings kept in the in-memory `ux_query("briefings")` list cache.
 pub const MAX_CACHED_BRIEFINGS: usize = 512;
 
 /// Default page size when `ux_query("briefings")` omits `limit`.
 pub const DEFAULT_BRIEFINGS_LIMIT: usize = 20;
 
-/// One validated briefing row from `briefings`, preserving read state and timestamp for
-/// snapshot projection.
+/// One validated unread briefing row, preserving creation time for `todo.fyi`.
 #[derive(Clone, Debug, PartialEq)]
-pub struct BriefingEntry {
+pub struct UnreadBriefingEntry {
     pub briefing: Briefing,
-    pub unread: bool,
     pub created_at: f64,
+}
+
+/// Full briefing data needed to build one [`orch_contract::Snapshot`], independent of the
+/// [`MAX_CACHED_BRIEFINGS`] list-cache cap.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SnapshotBriefings {
+    pub unread: Vec<UnreadBriefingEntry>,
+    pub latest_goal_briefings: BTreeMap<String, String>,
 }
 
 fn valid_id(id: &str) -> bool {
@@ -74,17 +81,19 @@ fn valid_proof_bundle(bundle: &ProofBundle) -> bool {
         })
 }
 
-/// Decode and validate a stored `briefings` row against both the contract invariants and
-/// the row's indexed metadata columns (`id`, `scope`, `goal_id`).
-#[must_use]
-pub fn decode_briefing(row: &v4::BriefingRow) -> Option<Briefing> {
-    parse_canonical_id(&row.id, Some(Kind::Briefing)).ok()?;
-    let briefing: Briefing = serde_json::from_value(row.payload.clone()).ok()?;
-    if briefing.briefing_id != row.id
-        || briefing.scope.as_str() != row.scope
-        || briefing.goal_id != row.goal_id
-        || briefing.period_from != row.period_from
-        || briefing.period_to != row.period_to
+fn validate_briefing_fields(
+    briefing: Briefing,
+    id: &str,
+    scope: &str,
+    goal_id: Option<&str>,
+    period_from: f64,
+    period_to: f64,
+) -> Option<Briefing> {
+    if briefing.briefing_id != id
+        || briefing.scope.as_str() != scope
+        || briefing.goal_id.as_deref() != goal_id
+        || briefing.period_from != period_from
+        || briefing.period_to != period_to
     {
         return None;
     }
@@ -94,17 +103,23 @@ pub fn decode_briefing(row: &v4::BriefingRow) -> Option<Briefing> {
     {
         return None;
     }
+    // DESIGN.md schema: `away` and `morning` briefings have NULL `goal_id`.
+    if matches!(briefing.scope, BriefingScope::Away | BriefingScope::Morning)
+        && briefing.goal_id.is_some()
+    {
+        return None;
+    }
     if briefing
         .goal_id
         .as_deref()
-        .is_some_and(|id| parse_canonical_id(id, Some(Kind::Goal)).is_err())
+        .is_some_and(|gid| parse_canonical_id(gid, Some(Kind::Goal)).is_err())
     {
         return None;
     }
     if briefing
         .undo_merge_id
         .as_deref()
-        .is_some_and(|id| parse_canonical_id(id, Some(Kind::Merge)).is_err())
+        .is_some_and(|mid| parse_canonical_id(mid, Some(Kind::Merge)).is_err())
     {
         return None;
     }
@@ -127,60 +142,104 @@ pub fn decode_briefing(row: &v4::BriefingRow) -> Option<Briefing> {
     Some(briefing)
 }
 
-/// Load valid briefings newest-first (`created_at DESC, id DESC`) from a schema 4 database.
-/// Returns an empty list on schema 1–3 databases so legacy readers keep working unchanged.
+/// Decode and validate a raw `briefings` row, isolating malformed JSON syntax or contract
+/// mismatches per row.
+#[must_use]
+pub fn decode_raw_briefing(row: &v4::RawBriefingRow) -> Option<Briefing> {
+    parse_canonical_id(&row.id, Some(Kind::Briefing)).ok()?;
+    let briefing: Briefing = serde_json::from_str(&row.payload_json).ok()?;
+    validate_briefing_fields(
+        briefing,
+        &row.id,
+        &row.scope,
+        row.goal_id.as_deref(),
+        row.period_from,
+        row.period_to,
+    )
+}
+
+/// Decode and validate a parsed [`v4::BriefingRow`].
+#[must_use]
+pub fn decode_briefing(row: &v4::BriefingRow) -> Option<Briefing> {
+    parse_canonical_id(&row.id, Some(Kind::Briefing)).ok()?;
+    let briefing: Briefing = serde_json::from_value(row.payload.clone()).ok()?;
+    validate_briefing_fields(
+        briefing,
+        &row.id,
+        &row.scope,
+        row.goal_id.as_deref(),
+        row.period_from,
+        row.period_to,
+    )
+}
+
+/// Load up to [`MAX_CACHED_BRIEFINGS`] valid recent briefings newest-first from schema 4,
+/// skipping corrupt rows without failing the query, together with the highest published
+/// `rowid` for bounded read-only point-lookup fallback.
 ///
 /// # Errors
-/// A database failure or malformed JSON text in `briefings.payload_json`.
-pub fn load_briefings(conn: &Connection) -> Result<Vec<BriefingEntry>, StoreError> {
+/// Propagates SQLite database errors.
+pub fn load_recent_briefings(conn: &Connection) -> Result<(Vec<Briefing>, i64), StoreError> {
     if orch_store::user_version(conn)? < 4 {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), 0));
     }
-    let rows = v4::list_briefings(conn, MAX_CACHED_BRIEFINGS)?;
-    let mut entries = Vec::with_capacity(rows.len());
-    for row in rows {
-        let unread = row.read_at.is_none();
-        let created_at = row.created_at;
-        if let Some(briefing) = decode_briefing(&row) {
-            entries.push(BriefingEntry {
+    let max_rowid = v4::max_briefing_rowid(conn)?;
+    let mut recent = Vec::new();
+    v4::visit_raw_briefings(conn, |raw| {
+        if let Some(briefing) = decode_raw_briefing(&raw) {
+            recent.push(briefing);
+        }
+        recent.len() < MAX_CACHED_BRIEFINGS
+    })?;
+    Ok((recent, max_rowid))
+}
+
+/// Load all unread valid briefings and the latest valid `goal_done` briefing id per goal
+/// from schema 4, independent of [`MAX_CACHED_BRIEFINGS`].
+///
+/// # Errors
+/// Propagates SQLite database errors.
+pub fn load_snapshot_briefings(conn: &Connection) -> Result<SnapshotBriefings, StoreError> {
+    if orch_store::user_version(conn)? < 4 {
+        return Ok(SnapshotBriefings::default());
+    }
+    let mut unread = Vec::new();
+    for raw in v4::list_raw_unread_briefings(conn)? {
+        let created_at = raw.created_at;
+        if let Some(briefing) = decode_raw_briefing(&raw) {
+            unread.push(UnreadBriefingEntry {
                 briefing,
-                unread,
                 created_at,
             });
         }
     }
-    Ok(entries)
-}
-
-/// Number of unread briefings among `entries`.
-#[must_use]
-pub fn unread_count(entries: &[BriefingEntry]) -> i64 {
-    i64::try_from(entries.iter().filter(|e| e.unread).count()).unwrap_or(i64::MAX)
-}
-
-/// Map each goal id to its latest `goal_done` briefing id (`entries` is newest-first).
-#[must_use]
-pub fn latest_goal_briefings(entries: &[BriefingEntry]) -> BTreeMap<String, String> {
-    let mut out = BTreeMap::new();
-    for entry in entries {
-        if entry.briefing.scope == BriefingScope::GoalDone
-            && let Some(goal_id) = &entry.briefing.goal_id
+    let mut latest_goal_briefings = BTreeMap::new();
+    for raw in v4::list_raw_goal_done_briefings(conn)? {
+        if let Some(briefing) = decode_raw_briefing(&raw)
+            && let Some(goal_id) = briefing.goal_id
         {
-            out.entry(goal_id.clone())
-                .or_insert_with(|| entry.briefing.briefing_id.clone());
+            latest_goal_briefings
+                .entry(goal_id)
+                .or_insert(briefing.briefing_id);
         }
     }
-    out
+    Ok(SnapshotBriefings {
+        unread,
+        latest_goal_briefings,
+    })
+}
+
+/// Number of unread valid briefings.
+#[must_use]
+pub fn unread_count(unread: &[UnreadBriefingEntry]) -> i64 {
+    i64::try_from(unread.len()).unwrap_or(i64::MAX)
 }
 
 /// Active `morning` / `away` banners for unread briefings, newest-first.
 #[must_use]
-pub fn unread_banners(entries: &[BriefingEntry]) -> Vec<Banner> {
+pub fn unread_banners(unread: &[UnreadBriefingEntry]) -> Vec<Banner> {
     let mut banners = Vec::new();
-    for entry in entries {
-        if !entry.unread {
-            continue;
-        }
+    for entry in unread {
         let (kind, key) = match entry.briefing.scope {
             BriefingScope::Morning => ("morning", MessageKey::BriefBannerMorning),
             BriefingScope::Away => ("away", MessageKey::BriefBannerAway),
