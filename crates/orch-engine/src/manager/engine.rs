@@ -4,6 +4,7 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fmt;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -78,6 +79,16 @@ pub(super) type Result<T> = std::result::Result<T, Error>;
 /// Writes on this connection and commits by other connections, as the screen feed counts them.
 type Seen = (u64, i64);
 
+/// The repo's cards as last read, and when. The stamp only holds for the connection that
+/// took it, so engines share one only if they use the same connection and repo.
+pub(super) type CardCache = Rc<RefCell<Option<(Seen, Arc<[Card]>)>>>;
+
+#[cfg(test)]
+thread_local! {
+    /// Card reads on this thread, for tests that count them.
+    pub(super) static CARD_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// A synchronous manager for an already registered repository and applied routes.
 /// A tick gives work already in progress priority over new attempts.
 pub struct Engine<'a> {
@@ -107,8 +118,8 @@ pub struct Engine<'a> {
     pub(super) recovered: bool,
     pub(super) git_failures: u32,
     pub(super) probe_after: Option<f64>,
-    /// The repo's cards as last read, and when.
-    read_cards: RefCell<Option<(Seen, Arc<[Card]>)>>,
+    /// A resident lends its own so that the read outlives this engine.
+    pub(super) read_cards: CardCache,
 }
 
 impl<'a> Engine<'a> {
@@ -159,7 +170,7 @@ impl<'a> Engine<'a> {
             recovered: false,
             git_failures: 0,
             probe_after: None,
-            read_cards: RefCell::new(None),
+            read_cards: CardCache::default(),
         }
     }
 
@@ -202,6 +213,8 @@ impl<'a> Engine<'a> {
         {
             return Ok(Arc::clone(cards));
         }
+        #[cfg(test)]
+        CARD_READS.with(|n| n.set(n.get() + 1));
         let cards: Arc<[Card]> = read::list_cards(
             self.conn,
             CardFilter {
