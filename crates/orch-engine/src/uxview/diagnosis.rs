@@ -415,9 +415,8 @@ struct OfferingMeta {
 }
 
 fn load_offerings_map(conn: &Connection) -> Result<HashMap<String, OfferingMeta>, StoreError> {
-    let mut stmt = conn.prepare(
-        "SELECT id, harness, model_alias, model, effort, model_vendor FROM offerings",
-    )?;
+    let mut stmt = conn
+        .prepare("SELECT id, harness, model_alias, model, effort, model_vendor FROM offerings")?;
     let rows = stmt.query_map([], |r| {
         Ok((
             r.get::<_, String>(0)?,
@@ -505,7 +504,9 @@ fn model_info_for_attempt(
     };
     let mismatch = match requested.as_deref() {
         Some(req_model) if !served_vec.is_empty() => served_vec.iter().any(|s| s != req_model),
-        Some(req_model) => reported_clean.as_deref().is_some_and(|rep| rep != req_model),
+        Some(req_model) => reported_clean
+            .as_deref()
+            .is_some_and(|rep| rep != req_model),
         None => false,
     };
     ModelInfo {
