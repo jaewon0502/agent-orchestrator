@@ -139,6 +139,11 @@ pub fn pause(tx: &Transaction<'_>, now: f64) -> Result<bool, ControlError> {
 
 /// Pause with an optional explicit `reason` (e.g. [`LEASE_LOST_PAUSE_REASON`]).
 ///
+/// An explicit human pause upgrades an existing `lease_lost` pause to a human pause so later
+/// `recovery_resume` cannot automatically lift a pause the person explicitly chose (§26.6).
+/// Repeating the same pause class or downgrading a human pause to `lease_lost` is a no-op with
+/// no duplicate event.
+///
 /// # Errors
 /// A database failure or non-finite timestamp.
 pub fn pause_with_reason(
@@ -149,16 +154,20 @@ pub fn pause_with_reason(
     if !now.is_finite() {
         return Err(ControlError::BadRequest("now must be finite"));
     }
-    if paused(tx)? {
+    let normalized = reason.filter(|r| !r.trim().is_empty());
+    let requested_lease_loss = normalized == Some(LEASE_LOST_PAUSE_REASON);
+    if let Some(existing) = pause_reason(tx)?
+        && (existing != LEASE_LOST_PAUSE_REASON || requested_lease_loss)
+    {
         return Ok(false);
     }
-    let val = match reason {
-        Some(r) if !r.trim().is_empty() => json!({ "since": now, "reason": r }),
-        _ => json!({ "since": now }),
+    let val = match normalized {
+        Some(r) => json!({ "since": now, "reason": r }),
+        None => json!({ "since": now }),
     };
     store::kv_set(tx, PAUSE_KV_KEY, &val, now)?;
     let mut payload = Map::new();
-    if let Some(r) = reason.filter(|r| !r.trim().is_empty()) {
+    if let Some(r) = normalized {
         payload.insert("reason".to_owned(), Value::String(r.to_owned()));
     }
     events::emit(tx, "paused", Level::Info, &BTreeMap::new(), &payload, now)?;
@@ -1081,5 +1090,72 @@ mod tests {
         .unwrap();
         assert_eq!(sa, ExitEffect::StoppedAll);
         assert!(has_full_stop(&conn).unwrap());
+    }
+
+    #[test]
+    fn explicit_human_pause_upgrades_lease_lost_blocks_recovery_resume_and_deduplicates_events() {
+        // Case 1: lease_lost -> apply_exit_choice("pause") upgrades reason to human and blocks recovery_resume.
+        let (_d1, mut c1) = db();
+        seed_goal_and_card(&mut c1);
+        orch_store::write(&mut c1, |tx| {
+            assert!(pause_for_lease_loss(tx, 10.0).unwrap());
+            // Repeating lease_lost does not emit a duplicate event.
+            assert!(!pause_for_lease_loss(tx, 10.5).unwrap());
+            assert_eq!(
+                apply_exit_choice(tx, "pause", 0, 11.0).unwrap(),
+                ExitEffect::PausedForExit
+            );
+            // Repeating exit pause does not emit a duplicate event.
+            assert_eq!(
+                apply_exit_choice(tx, "pause", 0, 11.5).unwrap(),
+                ExitEffect::PausedForExit
+            );
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(pause_reason(&c1).unwrap().as_deref(), Some("human"));
+        assert_eq!(events(&c1).len(), 2);
+        let stale = orch_store::write(&mut c1, |tx| {
+            Ok(recovery_resume(tx, &["G1".to_owned()], 12.0).unwrap())
+        })
+        .unwrap();
+        assert_eq!(stale, RecoveryResumeOutcome::Stale);
+        assert!(paused(&c1).unwrap());
+
+        // Case 2: lease_lost -> plain pause(tx, ...) upgrades reason to human and blocks recovery_resume.
+        let (_d2, mut c2) = db();
+        seed_goal_and_card(&mut c2);
+        orch_store::write(&mut c2, |tx| {
+            assert!(pause_for_lease_loss(tx, 10.0).unwrap());
+            assert!(pause(tx, 11.0).unwrap());
+            assert!(!pause(tx, 11.5).unwrap());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(pause_reason(&c2).unwrap().as_deref(), Some("human"));
+        assert_eq!(events(&c2).len(), 2);
+        let stale2 = orch_store::write(&mut c2, |tx| {
+            Ok(recovery_resume(tx, &["G1".to_owned()], 12.0).unwrap())
+        })
+        .unwrap();
+        assert_eq!(stale2, RecoveryResumeOutcome::Stale);
+        assert!(paused(&c2).unwrap());
+
+        // Case 3: reverse order (human pause -> pause_for_lease_loss) keeps human reason with no duplicate event.
+        let (_d3, mut c3) = db();
+        seed_goal_and_card(&mut c3);
+        orch_store::write(&mut c3, |tx| {
+            assert!(pause(tx, 10.0).unwrap());
+            assert!(!pause_for_lease_loss(tx, 11.0).unwrap());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(pause_reason(&c3).unwrap().as_deref(), Some("human"));
+        assert_eq!(events(&c3).len(), 1);
+        let stale3 = orch_store::write(&mut c3, |tx| {
+            Ok(recovery_resume(tx, &["G1".to_owned()], 12.0).unwrap())
+        })
+        .unwrap();
+        assert_eq!(stale3, RecoveryResumeOutcome::Stale);
     }
 }
