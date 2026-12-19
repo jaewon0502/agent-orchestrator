@@ -5,7 +5,7 @@
 //! terminal entries are never overwritten, and stored text is stripped of control characters
 //! and secret-redacted defensively.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use orch_contract::ids::{Kind, parse_canonical_id, parse_id};
 use orch_contract::{Banner, MessageKey, MessageRef, Receipt, Scalar, UxEventBody};
@@ -114,7 +114,7 @@ pub fn submit_feedback(
         let Some(goal) = read::get_goal(tx, goal_id)? else {
             return Ok(SubmitOutcome::GoalNotFound);
         };
-        if matches!(goal.state.as_str(), "done" | "cancelled") {
+        if goal.state != "active" {
             return Ok(SubmitOutcome::GoalNotActive);
         }
         let next_id = next_feedback_id(tx)?;
@@ -154,11 +154,11 @@ pub fn apply_feedback(
     if orch_store::user_version(conn)? < 4 {
         return Err(StoreError::Invalid("feedbacks requires schema version 4"));
     }
+    let mut seen_cards = HashSet::with_capacity(affected_cards.len() + kept_cards.len());
     if parse_canonical_id(feedback_id, Some(Kind::Feedback)).is_err()
-        || affected_cards
-            .iter()
-            .chain(kept_cards.iter())
-            .any(|id| parse_canonical_id(id, Some(Kind::Card)).is_err())
+        || affected_cards.iter().chain(kept_cards.iter()).any(|id| {
+            parse_canonical_id(id, Some(Kind::Card)).is_err() || !seen_cards.insert(id.as_str())
+        })
     {
         return Ok(TransitionOutcome::InvalidInput);
     }
@@ -169,6 +169,14 @@ pub fn apply_feedback(
         };
         if state != FeedbackState::Received.as_str() {
             return Ok(TransitionOutcome::AlreadyTerminal);
+        }
+        for card_id in affected_cards.iter().chain(kept_cards.iter()) {
+            let Some(card) = read::get_card(tx, card_id)? else {
+                return Ok(TransitionOutcome::InvalidInput);
+            };
+            if card.goal_id != goal_id {
+                return Ok(TransitionOutcome::InvalidInput);
+            }
         }
         let updated = v4::apply_feedback(
             tx,
@@ -458,17 +466,17 @@ mod tests {
 
     use super::*;
 
-    fn seed_goal(conn: &mut Connection, state: &str) {
+    fn seed_goal_with_id(conn: &mut Connection, goal_id: &str, state: &str) {
         orch_store::write(conn, |tx| {
             tx.execute(
-                "INSERT INTO repos (id, source_path, canonical_path, default_branch, created_at) \
+                "INSERT OR IGNORE INTO repos (id, source_path, canonical_path, default_branch, created_at) \
                  VALUES ('R1', '/tmp/r', '/tmp/r', 'main', 100.0)",
                 [],
             )?;
             orch_store::work::insert_goal(
                 tx,
                 &orch_store::work::NewGoal {
-                    id: "G1",
+                    id: goal_id,
                     repo_id: "R1",
                     prompt: "demo",
                     state,
@@ -476,6 +484,39 @@ mod tests {
                     allowed_effects: &[],
                     created_at: Some(100.0),
                 },
+                100.0,
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    fn seed_goal(conn: &mut Connection, state: &str) {
+        seed_goal_with_id(conn, "G1", state);
+    }
+
+    fn seed_card(conn: &mut Connection, card_id: &str, goal_id: &str, lineage_id: &str) {
+        orch_store::write(conn, |tx| {
+            orch_store::work::insert_lineage(tx, lineage_id, "R1", &[], &[], 100.0)?;
+            let spec = serde_json::json!({});
+            orch_store::work::insert_cards(
+                tx,
+                &[orch_store::work::NewCard {
+                    id: card_id,
+                    goal_id,
+                    repo_id: "R1",
+                    lineage_id,
+                    slug: card_id,
+                    kind: "build",
+                    spec: &spec,
+                    depends_on: &[],
+                    state: "ready",
+                    acceptance_ref: None,
+                    acceptance_hashes: &[],
+                    hold_reason: None,
+                    hold_kind: None,
+                    created_at: Some(100.0),
+                }],
                 100.0,
             )?;
             Ok(())
@@ -542,6 +583,8 @@ mod tests {
         let mut conn = orch_store::open(tmp.path().join("orch.db")).unwrap();
         orch_store::migrate(&mut conn).unwrap();
         seed_goal(&mut conn, "active");
+        seed_card(&mut conn, "C00002", "G1", "L2");
+        seed_card(&mut conn, "C00003", "G1", "L3");
 
         let token = format!("ghp_{}", "a1B2".repeat(9));
         let SubmitOutcome::Accepted(ev1) = submit_feedback(
@@ -590,6 +633,88 @@ mod tests {
             panic!("expected archived");
         };
         assert_eq!(archived.state, FeedbackState::Archived);
+    }
+
+    #[test]
+    fn submit_rejects_needs_cards_without_storing_and_apply_validates_cards_and_overlap() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut conn = orch_store::open(tmp.path().join("orch.db")).unwrap();
+        orch_store::migrate(&mut conn).unwrap();
+        seed_goal_with_id(&mut conn, "G1", "needs_cards");
+        seed_goal_with_id(&mut conn, "G2", "active");
+        seed_card(&mut conn, "C00010", "G1", "L10");
+        seed_card(&mut conn, "C00011", "G1", "L11");
+        seed_card(&mut conn, "C00020", "G2", "L20");
+
+        // Submitting to `needs_cards` is rejected with GoalNotActive and persists nothing.
+        assert_eq!(
+            submit_feedback(&mut conn, "G1", "too early", 100.0).unwrap(),
+            SubmitOutcome::GoalNotActive
+        );
+        assert!(list_goal_feedbacks(&conn, "G1").unwrap().is_empty());
+
+        // Once G1 becomes active, the first accepted receipt is F1.
+        orch_store::write(&mut conn, |tx| {
+            tx.execute("UPDATE goals SET state = 'active' WHERE id = 'G1'", [])?;
+            Ok(())
+        })
+        .unwrap();
+        let SubmitOutcome::Accepted(ev) =
+            submit_feedback(&mut conn, "G1", "adjust layout", 110.0).unwrap()
+        else {
+            panic!("expected accepted");
+        };
+        assert_eq!(ev.receipt_id, "F1");
+
+        // Missing card, cross-goal card, duplicate card, and affected/kept overlap all fail
+        // without changing F1 from `received`.
+        assert_eq!(
+            apply_feedback(&mut conn, "F1", &["C00999".to_owned()], &[], 120.0).unwrap(),
+            TransitionOutcome::InvalidInput
+        );
+        assert_eq!(
+            apply_feedback(&mut conn, "F1", &["C00020".to_owned()], &[], 120.0).unwrap(),
+            TransitionOutcome::InvalidInput
+        );
+        assert_eq!(
+            apply_feedback(
+                &mut conn,
+                "F1",
+                &["C00010".to_owned()],
+                &["C00010".to_owned()],
+                120.0,
+            )
+            .unwrap(),
+            TransitionOutcome::InvalidInput
+        );
+        assert_eq!(
+            apply_feedback(
+                &mut conn,
+                "F1",
+                &["C00010".to_owned(), "C00010".to_owned()],
+                &[],
+                120.0,
+            )
+            .unwrap(),
+            TransitionOutcome::InvalidInput
+        );
+
+        let still_received = list_goal_feedbacks(&conn, "G1").unwrap();
+        assert_eq!(still_received.len(), 1);
+        assert_eq!(still_received[0].state, FeedbackState::Received.as_str());
+
+        // Retrying with disjoint valid cards belonging to G1 succeeds.
+        let TransitionOutcome::Updated(applied) = apply_feedback(
+            &mut conn,
+            "F1",
+            &["C00010".to_owned()],
+            &["C00011".to_owned()],
+            130.0,
+        )
+        .unwrap() else {
+            panic!("expected updated");
+        };
+        assert_eq!(applied.state, FeedbackState::Applied);
     }
 
     #[test]
