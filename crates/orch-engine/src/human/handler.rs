@@ -37,8 +37,8 @@ use std::time::{Duration, Instant};
 use orch_contract::ids::{Kind, parse_canonical_id};
 use orch_contract::{
     ActionParams, ActionRequest, ActionResponse, ActionStatus, Briefing, ConfirmState,
-    DoctorReport, JudgeDiversity, LeaseState, MessageKey, MessageRef, PersonalSkill, RoleRouteView,
-    SettingChange, SettingsView, UxEvent,
+    DoctorReport, JudgeDiversity, LeaseState, MessageKey, MessageRef, Milestone, PersonalSkill,
+    RoleRouteView, RouteOption, SettingChange, SettingsView, UxEvent, UxEventBody,
 };
 use orch_store::Connection;
 use serde_json::{Map, Value};
@@ -47,9 +47,14 @@ use super::confirm::{Admit, Ask, ConfirmGate, request_hash};
 use super::server::{EventSource, Handler, PeerContext};
 use super::wire::{ErrorCode, WireError};
 use crate::diff::{DiffError, diff_view, valid_relative_path};
+use crate::feedback::{SubmitOutcome, submit_feedback};
 use crate::gitops::{WIP_PREFIX, check_attempt_id};
 use crate::manager::apply::ApplyFailure;
 use crate::phase0::folder::{FolderGuard, inspect as inspect_folder};
+use crate::phase0::proof::{
+    ProofSelector, ProofTextError, load_bundle as load_proof_bundle, load_proof_text,
+    parse_artifact_id, valid_id as valid_proof_id,
+};
 use crate::policy::control::{ControlConfig, JUDGED_ROLES};
 use crate::policy::schema::Policy;
 use crate::router::Diversity;
@@ -59,6 +64,7 @@ use crate::skills::{
 use crate::uxview::briefing::{
     DEFAULT_BRIEFINGS_LIMIT, MAX_CACHED_BRIEFINGS, decode_raw_briefing, load_recent_briefings,
 };
+use crate::uxview::diagnosis::{load_diagnosis, route_option};
 use crate::uxview::doctor::load_last_report as load_doctor_report;
 use crate::uxview::settings::{
     SettingsInputs, op_label as setting_op_label, promote_pending, refusal as setting_refusal,
@@ -194,6 +200,9 @@ pub struct Board {
     skills: Mutex<Option<Vec<PersonalSkill>>>,
     /// Forbidden roots and user home used to classify paths for `ux_query("folder")`.
     folder_guard: FolderGuard,
+    /// Optional installation state root used to read proof files (`proofs/<goal_id>/...`) for
+    /// `ux_query("proof_text")`. Falls back to `db_path.parent()` when unset.
+    state_root: Option<PathBuf>,
 }
 
 struct BriefingsCache {
@@ -443,6 +452,7 @@ impl Default for Board {
                 forbidden_roots: Vec::new(),
                 home: std::env::var_os("HOME").map(PathBuf::from),
             },
+            state_root: None,
         }
     }
 }
@@ -491,6 +501,35 @@ impl Board {
             self.folder_guard.forbidden_roots.push(root);
         }
         self
+    }
+
+    /// Set the installation state root used by `ux_query("proof_text")` to safely read
+    /// `proofs/<goal_id>/...` files, and also register it as a forbidden folder root.
+    #[must_use]
+    pub fn with_state_root(mut self, root: PathBuf) -> Self {
+        if !self.folder_guard.forbidden_roots.contains(&root) {
+            self.folder_guard.forbidden_roots.push(root.clone());
+        }
+        self.state_root = Some(root);
+        self
+    }
+
+    /// Emit live events (such as `Receipt` or `Banner`) onto the feed and wake subscribed
+    /// streams. Returns how many events were accepted by the contract reducer.
+    pub fn emit_events(&self, bodies: Vec<UxEventBody>, now: f64) -> usize {
+        if bodies.is_empty() {
+            return 0;
+        }
+        let mut feed = lock(&self.feed);
+        let sent = feed.as_mut().map_or(0, |f| f.emit(bodies, now));
+        if sent > 0 {
+            *lock(&self.sent) = Instant::now();
+        }
+        drop(feed);
+        if sent > 0 {
+            self.changed.notify_all();
+        }
+        sent
     }
 
     /// The control folder this board's manager applies, if any.
@@ -670,29 +709,33 @@ impl Board {
         } else {
             None
         };
-        let response = match run
+        let (response, live_events) = match run
             .as_deref()
             .map(|run| self.run(conn, run, live.as_ref(), running, now))
         {
-            Some(Ok(response)) => response,
+            Some(Ok(out)) => out,
             Some(Err(())) => return Err(WireError::new(ErrorCode::Internal)),
-            None => refused(req),
+            None => (refused(req), Vec::new()),
         };
         // A feed that cannot be read now is brought up to date after the step.
         let _ = self.publish(conn, facts, now);
+        if !live_events.is_empty() {
+            self.emit_events(live_events, now);
+        }
         Ok(lock(&self.gate).finish(req, response))
     }
 
     /// Whether this manager runs `params`: a stop, a pause, `briefing_mark_read`,
-    /// `skills_confirm`, `skill_set_excluded`, and `control_apply` or `settings_*` with a
-    /// control folder.
+    /// `skills_confirm`, `skill_set_excluded`, `feedback_submit`, and `control_apply` or
+    /// `settings_*` with a control folder.
     fn runs(&self, params: &ActionParams) -> bool {
         match params {
             ActionParams::Stop { .. }
             | ActionParams::Pause { .. }
             | ActionParams::BriefingMarkRead { .. }
             | ActionParams::SkillsConfirm { .. }
-            | ActionParams::SkillSetExcluded { .. } => true,
+            | ActionParams::SkillSetExcluded { .. }
+            | ActionParams::FeedbackSubmit { .. } => true,
             ActionParams::ControlApply { .. }
             | ActionParams::SettingsSet { .. }
             | ActionParams::SettingsSetList { .. }
@@ -709,30 +752,36 @@ impl Board {
         live: Option<&LiveSettings>,
         running: i64,
         now: f64,
-    ) -> Result<ActionResponse, ()> {
+    ) -> Result<(ActionResponse, Vec<UxEventBody>), ()> {
         if let Some(done) = crate::control::act(conn, req, running, now) {
-            return done.map_err(drop);
+            return done.map(|r| (r, Vec::new())).map_err(drop);
         }
         if let ActionParams::BriefingMarkRead { briefing_id } = &req.params {
-            return mark_briefing_read(conn, req, briefing_id, now);
+            return mark_briefing_read(conn, req, briefing_id, now).map(|r| (r, Vec::new()));
         }
         if let ActionParams::SkillsConfirm { skill_ids, sha256s } = &req.params {
-            return self.confirm_skills_action(conn, req, skill_ids, sha256s, now);
+            return self
+                .confirm_skills_action(conn, req, skill_ids, sha256s, now)
+                .map(|r| (r, Vec::new()));
         }
         if let ActionParams::SkillSetExcluded { skill_id, excluded } = &req.params {
-            return set_skill_excluded_action(conn, req, skill_id, *excluded, now);
+            return set_skill_excluded_action(conn, req, skill_id, *excluded, now)
+                .map(|r| (r, Vec::new()));
+        }
+        if let ActionParams::FeedbackSubmit { goal_id, text } = &req.params {
+            return submit_feedback_action(conn, req, goal_id, text, now);
         }
         if let Some(dir) = self.control() {
             if let Some(done) = crate::manager::apply::act(conn, dir, req, now) {
-                return done.map_err(drop);
+                return done.map(|r| (r, Vec::new())).map_err(drop);
             }
             if let Some(live) = live
                 && let Some(done) = crate::manager::settings::act(conn, dir, req, live.live(), now)
             {
-                return done.map_err(drop);
+                return done.map(|r| (r, Vec::new())).map_err(drop);
             }
         }
-        Ok(refused(req))
+        Ok((refused(req), Vec::new()))
     }
 
     fn confirm_skills_action(
@@ -1397,6 +1446,161 @@ fn mark_briefing_read(
     })
 }
 
+fn submit_feedback_action(
+    conn: &mut Connection,
+    req: &ActionRequest,
+    goal_id: &str,
+    text: &str,
+    now: f64,
+) -> Result<(ActionResponse, Vec<UxEventBody>), ()> {
+    if parse_canonical_id(goal_id, Some(Kind::Goal)).is_err()
+        || req.item_id.is_some()
+        || req.expect.item_version.is_some()
+        || req.expect.blueprint.is_some()
+        || req.expect.merge_id.is_some()
+    {
+        return Ok((
+            crate::control::rejected(
+                req.request_id.clone(),
+                ErrorCode::BadRequest.as_str(),
+                MessageKey::ErrorBadRequest,
+            ),
+            Vec::new(),
+        ));
+    }
+    if let Some(target) = &req.target
+        && (target.kind != Kind::Goal || target.id != goal_id)
+    {
+        return Ok((
+            crate::control::rejected(
+                req.request_id.clone(),
+                ErrorCode::BadRequest.as_str(),
+                MessageKey::ErrorBadRequest,
+            ),
+            Vec::new(),
+        ));
+    }
+    if orch_store::user_version(conn).map_err(drop)? < 4 {
+        return Ok((refused(req), Vec::new()));
+    }
+    match submit_feedback(conn, goal_id, text, now).map_err(drop)? {
+        SubmitOutcome::Accepted(events) => Ok((
+            ActionResponse {
+                request_id: req.request_id.clone(),
+                status: ActionStatus::Done,
+                receipt: Some(events.receipt),
+                error: None,
+                challenge: None,
+                effects: Vec::new(),
+                result: None,
+            },
+            vec![events.receipt_event, events.banner_event],
+        )),
+        SubmitOutcome::InvalidInput => Ok((
+            crate::control::rejected(
+                req.request_id.clone(),
+                ErrorCode::BadRequest.as_str(),
+                MessageKey::ErrorBadRequest,
+            ),
+            Vec::new(),
+        )),
+        SubmitOutcome::GoalNotFound => Ok((
+            crate::control::rejected(
+                req.request_id.clone(),
+                ErrorCode::NotFound.as_str(),
+                MessageKey::ErrorNotFound,
+            ),
+            Vec::new(),
+        )),
+        SubmitOutcome::GoalNotActive => Ok((
+            crate::control::rejected(
+                req.request_id.clone(),
+                ErrorCode::Conflict.as_str(),
+                MessageKey::ErrorConflict,
+            ),
+            Vec::new(),
+        )),
+    }
+}
+
+fn parse_diagnosis_card_arg(args: &Map<String, Value>) -> Result<&str, WireError> {
+    if args.len() != 1 {
+        return Err(WireError::new(ErrorCode::BadRequest));
+    }
+    let Some(Value::String(id)) = args.get("card_id") else {
+        return Err(WireError::new(ErrorCode::BadRequest));
+    };
+    parse_canonical_id(id, Some(Kind::Card)).map_err(|_| WireError::new(ErrorCode::BadRequest))?;
+    Ok(id.as_str())
+}
+
+fn parse_proof_args(args: &Map<String, Value>) -> Result<ProofSelector<'_>, WireError> {
+    if let Some(Value::String(bundle_id)) = args.get("bundle_id") {
+        if args.len() != 1 || !valid_proof_id(bundle_id) {
+            return Err(WireError::new(ErrorCode::BadRequest));
+        }
+        return Ok(ProofSelector::Bundle(bundle_id.as_str()));
+    }
+    if let Some(Value::String(card_id)) = args.get("card_id") {
+        if args.len() != 1 || parse_canonical_id(card_id, Some(Kind::Card)).is_err() {
+            return Err(WireError::new(ErrorCode::BadRequest));
+        }
+        return Ok(ProofSelector::Card(card_id.as_str()));
+    }
+    if let Some(Value::String(goal_id)) = args.get("goal_id") {
+        if parse_canonical_id(goal_id, Some(Kind::Goal)).is_err() {
+            return Err(WireError::new(ErrorCode::BadRequest));
+        }
+        let milestone = match args.get("milestone") {
+            None => {
+                if args.len() != 1 {
+                    return Err(WireError::new(ErrorCode::BadRequest));
+                }
+                None
+            }
+            Some(val) => {
+                if args.len() != 2 {
+                    return Err(WireError::new(ErrorCode::BadRequest));
+                }
+                let m: Milestone = serde_json::from_value(val.clone())
+                    .map_err(|_| WireError::new(ErrorCode::BadRequest))?;
+                Some(m)
+            }
+        };
+        return Ok(ProofSelector::Goal(goal_id.as_str(), milestone));
+    }
+    Err(WireError::new(ErrorCode::BadRequest))
+}
+
+fn parse_proof_text_arg(args: &Map<String, Value>) -> Result<&str, WireError> {
+    if args.len() != 1 {
+        return Err(WireError::new(ErrorCode::BadRequest));
+    }
+    let Some(Value::String(id)) = args.get("artifact_id") else {
+        return Err(WireError::new(ErrorCode::BadRequest));
+    };
+    if parse_artifact_id(id).is_none() {
+        return Err(WireError::new(ErrorCode::BadRequest));
+    }
+    Ok(id.as_str())
+}
+
+fn diagnosis_routes_from_db(conn: &Connection) -> Vec<RouteOption> {
+    let Some(config) = crate::manager::apply::applied_config(conn) else {
+        return Vec::new();
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut routes = Vec::new();
+    for role in ["build", "tests", "fix"] {
+        for offering in config.role(role) {
+            if seen.insert(offering.id.clone()) {
+                routes.push(route_option(&offering.id, &offering.model_vendor));
+            }
+        }
+    }
+    routes
+}
+
 fn set_skill_excluded_action(
     conn: &mut Connection,
     req: &ActionRequest,
@@ -1587,6 +1791,89 @@ impl Handler for EngineHandler {
                     .as_ref()
                     .ok_or_else(|| WireError::new(ErrorCode::Busy))?;
                 serde_json::to_value(skills).map_err(|_| WireError::new(ErrorCode::Internal))
+            }
+            "diagnosis" => {
+                let card_id = parse_diagnosis_card_arg(args)?;
+                if feed.is_none() {
+                    return Err(WireError::new(ErrorCode::Busy));
+                }
+                let db_path = {
+                    let cache = lock(&self.board.briefings);
+                    cache
+                        .as_ref()
+                        .ok_or_else(|| WireError::new(ErrorCode::Busy))?
+                        .db_path
+                        .clone()
+                };
+                drop(feed);
+                let Some(db_path) = db_path else {
+                    return Err(WireError::new(ErrorCode::NotFound));
+                };
+                let ro = orch_store::open_read_only(&db_path)
+                    .map_err(|_| WireError::new(ErrorCode::Internal))?;
+                let diff = query_diff(&db_path, DiffSelector::Card(card_id), None).ok();
+                let routes = diagnosis_routes_from_db(&ro);
+                let report = load_diagnosis(&ro, card_id, diff, routes)
+                    .map_err(|_| WireError::new(ErrorCode::Internal))?
+                    .ok_or_else(|| WireError::new(ErrorCode::NotFound))?;
+                serde_json::to_value(report).map_err(|_| WireError::new(ErrorCode::Internal))
+            }
+            "proof" => {
+                let selector = parse_proof_args(args)?;
+                if feed.is_none() {
+                    return Err(WireError::new(ErrorCode::Busy));
+                }
+                let db_path = {
+                    let cache = lock(&self.board.briefings);
+                    cache
+                        .as_ref()
+                        .ok_or_else(|| WireError::new(ErrorCode::Busy))?
+                        .db_path
+                        .clone()
+                };
+                drop(feed);
+                let Some(db_path) = db_path else {
+                    return Err(WireError::new(ErrorCode::NotFound));
+                };
+                let ro = orch_store::open_read_only(&db_path)
+                    .map_err(|_| WireError::new(ErrorCode::Internal))?;
+                let bundle = load_proof_bundle(&ro, selector)
+                    .map_err(|_| WireError::new(ErrorCode::Internal))?
+                    .ok_or_else(|| WireError::new(ErrorCode::NotFound))?;
+                serde_json::to_value(bundle).map_err(|_| WireError::new(ErrorCode::Internal))
+            }
+            "proof_text" => {
+                let artifact_id = parse_proof_text_arg(args)?;
+                if feed.is_none() {
+                    return Err(WireError::new(ErrorCode::Busy));
+                }
+                let db_path = {
+                    let cache = lock(&self.board.briefings);
+                    cache
+                        .as_ref()
+                        .ok_or_else(|| WireError::new(ErrorCode::Busy))?
+                        .db_path
+                        .clone()
+                };
+                drop(feed);
+                let Some(db_path) = db_path else {
+                    return Err(WireError::new(ErrorCode::NotFound));
+                };
+                let proof_root = self
+                    .board
+                    .state_root
+                    .clone()
+                    .or_else(|| db_path.parent().map(Path::to_path_buf))
+                    .ok_or_else(|| WireError::new(ErrorCode::NotFound))?;
+                let ro = orch_store::open_read_only(&db_path)
+                    .map_err(|_| WireError::new(ErrorCode::Internal))?;
+                let text =
+                    load_proof_text(&ro, &proof_root, artifact_id).map_err(|err| match err {
+                        ProofTextError::NotText => WireError::new(ErrorCode::BadRequest),
+                        ProofTextError::NotFound => WireError::new(ErrorCode::NotFound),
+                        ProofTextError::Store(_) => WireError::new(ErrorCode::Internal),
+                    })?;
+                serde_json::to_value(text).map_err(|_| WireError::new(ErrorCode::Internal))
             }
             _ => Err(WireError::new(ErrorCode::NotFound)),
         }

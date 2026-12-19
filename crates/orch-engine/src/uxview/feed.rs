@@ -190,6 +190,7 @@ impl Feed {
         let mut facts_seq = facts.clone();
         facts_seq.seq = self.current.seq;
         let mut next = snapshot(conn, &facts_seq, now, &mut self.versions)?;
+        next.banners = self.current.banners.clone();
         let quota_deadline = next_quota_deadline(conn, facts, &next.limits, now)?;
         let bodies = diff(&self.current, &next);
         let mut seq = self.current.seq;
@@ -222,6 +223,32 @@ impl Feed {
         }
         self.current = next;
         Ok(sent)
+    }
+
+    /// Emit one or more live events (such as `Receipt` or `Banner`) directly onto the feed,
+    /// advancing `seq`, reducing into the current snapshot, and appending to the replay ring.
+    /// Returns how many events were accepted by the contract reducer.
+    pub fn emit(&mut self, bodies: Vec<UxEventBody>, now: f64) -> usize {
+        let mut sent = 0;
+        let at = if now.is_finite() {
+            now.max(self.current.at)
+        } else {
+            self.current.at
+        };
+        for body in bodies {
+            let event = UxEvent {
+                run_id: self.current.run_id.clone(),
+                seq: self.current.seq + 1,
+                at,
+                body,
+            };
+            if let Ok(next) = orch_contract::reduce(&self.current, &event) {
+                self.push(event);
+                self.current = next;
+                sent += 1;
+            }
+        }
+        sent
     }
 
     /// Send a `heartbeat` at `at` (no earlier than the last event): it raises only `seq` and
