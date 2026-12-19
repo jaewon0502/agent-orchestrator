@@ -3,13 +3,13 @@
 //!
 //! No model calls run here: every file written to the Seed commit is derived deterministically
 //! from the confirmed [`Blueprint`] (`skeleton`, `contracts`, `form`, `guardrails`). Object
-//! transfers between `source_repo` and `canonical_repo` strictly use `git fetch --no-tags` with
-//! `-c core.hooksPath=/dev/null` (never `--shared`, alternates, or `git worktree`).
+//! transfers between `source_repo` and `canonical_repo` strictly use `git fetch --no-tags` under
+//! the gitops safety options, `-c core.hooksPath=/dev/null` among them (never `--shared`,
+//! alternates, or `git worktree`). Every git here runs through [`super::git::run`], with a
+//! deadline and a stdout cap.
 
-use std::ffi::OsString;
 use std::fs;
 use std::path::Path;
-use std::process::{Command, Stdio};
 
 use orch_contract::{
     ArtifactForm, Blueprint, DisplayText, FolderKind, PrepareProgress, PrepareStep, SkeletonKind,
@@ -18,10 +18,13 @@ use orch_contract::{
 use orch_store::v4::{self, RepoProfileRow};
 use orch_store::{Connection, StoreError};
 
+use super::git::{self, Limits, Opts, PLUMBING, WHOLE_REPO};
 use crate::diff::valid_relative_path;
 use crate::hex;
 
 const ZERO_OID: &str = "0000000000000000000000000000000000000000";
+/// Author and committer of the Seed commit, as `-c` options.
+const SEED_IDENTITY: &[&str] = &["user.name=orch", "user.email=orch@local"];
 
 /// Inputs for Screen 2 deterministic repository seeding.
 #[derive(Clone, Copy, Debug)]
@@ -121,10 +124,17 @@ where
     if !req.canonical_repo.exists() {
         fs::create_dir_all(req.canonical_repo)?;
     }
-    if run_git(req.canonical_repo, false, &["rev-parse", "--git-dir"]).is_none()
+    if run_git(
+        req.canonical_repo,
+        false,
+        PLUMBING,
+        &["rev-parse", "--git-dir"],
+    )
+    .is_none()
         && run_git(
             req.canonical_repo,
             false,
+            PLUMBING,
             &["init", "--bare", "-q", "-b", "main"],
         )
         .is_none()
@@ -140,6 +150,7 @@ where
         if run_git(
             req.canonical_repo,
             false,
+            WHOLE_REPO,
             &["fetch", "--no-tags", "-q", "--", source_str, &src_ref],
         )
         .is_none()
@@ -155,6 +166,7 @@ where
                 if run_git(
                     req.canonical_repo,
                     false,
+                    PLUMBING,
                     &[
                         "update-ref",
                         "--no-deref",
@@ -178,6 +190,7 @@ where
                     if run_git(
                         req.canonical_repo,
                         false,
+                        PLUMBING,
                         &[
                             "update-ref",
                             "--no-deref",
@@ -209,7 +222,7 @@ where
     let tmp = tempfile::tempdir()?;
     let scratch = tmp.path().join("seed");
     fs::create_dir_all(&scratch)?;
-    if run_git(&scratch, false, &["init", "-q", "-b", "main"]).is_none() {
+    if run_git(&scratch, false, PLUMBING, &["init", "-q", "-b", "main"]).is_none() {
         return Err(SeedError::GitFailed("git init scratch failed"));
     }
     if initial_main.is_some() {
@@ -220,6 +233,7 @@ where
         if run_git(
             &scratch,
             false,
+            WHOLE_REPO,
             &[
                 "fetch",
                 "--no-tags",
@@ -233,6 +247,7 @@ where
             || run_git(
                 &scratch,
                 false,
+                WHOLE_REPO,
                 &["checkout", "-q", "-B", "main", "FETCH_HEAD"],
             )
             .is_none()
@@ -244,14 +259,13 @@ where
     }
 
     materialize_seed_tree(&scratch, req)?;
-    if run_git(&scratch, false, &["add", "-A"]).is_none() {
+    if run_git(&scratch, false, WHOLE_REPO, &["add", "-A"]).is_none() {
         return Err(SeedError::GitFailed("git add seed files failed"));
     }
-    let has_staged = run_git(&scratch, true, &["diff", "--cached", "--quiet"]).is_none();
+    let has_staged = run_git(&scratch, true, PLUMBING, &["diff", "--cached", "--quiet"]).is_none();
     let candidate_seed_sha = if has_staged || initial_main.is_none() {
-        let commit_ok = build_git_cmd(
+        let commit_ok = git::run(
             &scratch,
-            false,
             &[
                 "commit",
                 "-q",
@@ -259,14 +273,13 @@ where
                 "-m",
                 "orch: seed repository",
             ],
+            Opts {
+                limits: WHOLE_REPO,
+                read_only: false,
+                config: SEED_IDENTITY,
+            },
         )
-        .env("GIT_AUTHOR_NAME", "orch")
-        .env("GIT_AUTHOR_EMAIL", "orch@local")
-        .env("GIT_COMMITTER_NAME", "orch")
-        .env("GIT_COMMITTER_EMAIL", "orch@local")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
+        .is_some();
         if !commit_ok {
             return Err(SeedError::GitFailed("git commit seed tree failed"));
         }
@@ -292,6 +305,7 @@ where
     if run_git(
         tmp.path(),
         false,
+        WHOLE_REPO,
         &[
             "clone",
             "-q",
@@ -326,6 +340,7 @@ where
         if run_git(
             req.canonical_repo,
             false,
+            WHOLE_REPO,
             &["fetch", "--no-tags", "-q", "--", scratch_str, "HEAD"],
         )
         .is_none()
@@ -338,6 +353,7 @@ where
         if run_git(
             req.canonical_repo,
             false,
+            PLUMBING,
             &[
                 "update-ref",
                 "--no-deref",
@@ -368,10 +384,17 @@ where
                 .canonical_repo
                 .to_str()
                 .ok_or(SeedError::Invalid("canonical_repo path is not valid UTF-8"))?;
-            if run_git(req.source_repo, false, &["init", "-q", "-b", "main"]).is_none()
+            if run_git(
+                req.source_repo,
+                false,
+                PLUMBING,
+                &["init", "-q", "-b", "main"],
+            )
+            .is_none()
                 || run_git(
                     req.source_repo,
                     false,
+                    WHOLE_REPO,
                     &[
                         "fetch",
                         "--no-tags",
@@ -385,6 +408,7 @@ where
                 || run_git(
                     req.source_repo,
                     false,
+                    WHOLE_REPO,
                     &["checkout", "-q", "-B", "main", "FETCH_HEAD"],
                 )
                 .is_none()
@@ -577,7 +601,12 @@ fn build_repo_profile_row(req: &SeedRequest<'_>, now: f64) -> Result<RepoProfile
 
 fn rev_parse_commit(dir: &Path, rev: &str) -> Option<String> {
     let target = format!("{rev}^{{commit}}");
-    let out = run_git(dir, true, &["rev-parse", "--verify", "--quiet", &target])?;
+    let out = run_git(
+        dir,
+        true,
+        PLUMBING,
+        &["rev-parse", "--verify", "--quiet", &target],
+    )?;
     let sha = String::from_utf8(out).ok()?.trim().to_owned();
     (sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit())).then_some(sha)
 }
@@ -586,35 +615,24 @@ fn is_ancestor(dir: &Path, ancestor: &str, descendant: &str) -> bool {
     run_git(
         dir,
         true,
+        PLUMBING,
         &["merge-base", "--is-ancestor", ancestor, descendant],
     )
     .is_some()
 }
 
-fn build_git_cmd(dir: &Path, read_only: bool, args: &[&str]) -> Command {
-    let path_env = std::env::var_os("PATH").unwrap_or_else(|| OsString::from("/usr/bin:/bin"));
-    let mut cmd = Command::new("git");
-    cmd.env_clear()
-        .env("PATH", path_env)
-        .env("LC_ALL", "C")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null");
-    if read_only {
-        cmd.env("GIT_OPTIONAL_LOCKS", "0");
-    }
-    cmd.arg("-C")
-        .arg(dir)
-        .args(["-c", "core.hooksPath=/dev/null"])
-        .args(args)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null());
-    cmd
-}
-
-fn run_git(dir: &Path, read_only: bool, args: &[&str]) -> Option<Vec<u8>> {
-    let out = build_git_cmd(dir, read_only, args).output().ok()?;
-    out.status.success().then_some(out.stdout)
+/// `git -C <dir> <args>` under `limits` ([`PLUMBING`] or [`WHOLE_REPO`]); `read_only` adds
+/// `--no-optional-locks`. `None` when git fails, runs past its deadline or prints past its cap.
+fn run_git(dir: &Path, read_only: bool, limits: Limits, args: &[&str]) -> Option<Vec<u8>> {
+    git::run(
+        dir,
+        args,
+        Opts {
+            limits,
+            read_only,
+            config: &[],
+        },
+    )
 }
 
 #[cfg(test)]
@@ -704,6 +722,19 @@ mod tests {
             rev_parse_commit(&canonical, "refs/heads/main").as_deref(),
             Some(out.seed_sha.as_str())
         );
+        let who = run_git(
+            &canonical,
+            true,
+            PLUMBING,
+            &[
+                "log",
+                "-1",
+                "--format=%an <%ae>|%cn <%ce>",
+                "refs/heads/main",
+            ],
+        )
+        .unwrap();
+        assert_eq!(who, b"orch <orch@local>|orch <orch@local>\n");
         assert_eq!(
             rev_parse_commit(&source, "refs/heads/main").as_deref(),
             Some(out.seed_sha.as_str())
@@ -773,20 +804,15 @@ mod tests {
         fs::create_dir_all(&source).unwrap();
 
         // Initialize a real Git source repo with one tracked file.
-        assert!(run_git(&source, false, &["init", "-q", "-b", "main"]).is_some());
+        assert!(run_git(&source, false, PLUMBING, &["init", "-q", "-b", "main"]).is_some());
         fs::write(source.join("app.txt"), "original-content\n").unwrap();
-        assert!(run_git(&source, false, &["add", "."]).is_some());
-        assert!(
-            build_git_cmd(&source, false, &["commit", "-q", "-m", "init"])
-                .env("GIT_AUTHOR_NAME", "dev")
-                .env("GIT_AUTHOR_EMAIL", "dev@local")
-                .env("GIT_COMMITTER_NAME", "dev")
-                .env("GIT_COMMITTER_EMAIL", "dev@local")
-                .output()
-                .unwrap()
-                .status
-                .success()
-        );
+        assert!(run_git(&source, false, WHOLE_REPO, &["add", "."]).is_some());
+        let dev = Opts {
+            limits: WHOLE_REPO,
+            read_only: false,
+            config: &["user.name=dev", "user.email=dev@local"],
+        };
+        assert!(git::run(&source, &["commit", "-q", "-m", "init"], dev).is_some());
 
         let (_db_dir, mut conn) = setup_db(&source, &canonical);
         let bp = scenario_blueprint();
@@ -814,6 +840,7 @@ mod tests {
             run_git(
                 &canonical,
                 true,
+                PLUMBING,
                 &["ls-tree", "-r", "--name-only", "refs/heads/main"],
             )
             .unwrap(),
@@ -824,7 +851,13 @@ mod tests {
             "baseline report.tmp leaked into canonical: {tree_files}"
         );
         let app_blob = String::from_utf8(
-            run_git(&canonical, true, &["show", "refs/heads/main:app.txt"]).unwrap(),
+            run_git(
+                &canonical,
+                true,
+                PLUMBING,
+                &["show", "refs/heads/main:app.txt"],
+            )
+            .unwrap(),
         )
         .unwrap();
         assert_eq!(app_blob, "original-content\n");
@@ -836,5 +869,53 @@ mod tests {
             rev_parse_commit(&canonical, "refs/heads/main").as_deref(),
             Some(out1.seed_sha.as_str())
         );
+    }
+
+    #[test]
+    fn a_fetch_that_never_ends_gives_up_at_its_deadline_and_leaves_no_git_running() {
+        use std::time::{Duration, Instant};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("src");
+        let canonical = tmp.path().join("canonical.git");
+        fs::create_dir_all(&source).unwrap();
+        fs::create_dir_all(&canonical).unwrap();
+        assert!(run_git(&source, false, PLUMBING, &["init", "-q", "-b", "main"]).is_some());
+        fs::write(source.join("app.txt"), "x\n").unwrap();
+        assert!(run_git(&source, false, WHOLE_REPO, &["add", "."]).is_some());
+        let dev = Opts {
+            limits: WHOLE_REPO,
+            read_only: false,
+            config: &["user.name=dev", "user.email=dev@local"],
+        };
+        assert!(git::run(&source, &["commit", "-q", "-m", "init"], dev).is_some());
+        assert!(run_git(&canonical, false, PLUMBING, &["init", "--bare", "-q"]).is_some());
+
+        // A FIFO as the source's HEAD: the upload-pack the fetch starts blocks opening it.
+        let head = source.join(".git/HEAD");
+        fs::remove_file(&head).unwrap();
+        git::testing::mkfifo(&head);
+        let _release = git::testing::release_fifo_after(&head, Duration::from_secs(20));
+        let limits = Limits {
+            timeout: Duration::from_secs(1),
+            ..WHOLE_REPO
+        };
+        let fetch = [
+            "fetch",
+            "--no-tags",
+            "-q",
+            "--",
+            source.to_str().unwrap(),
+            "refs/heads/main",
+        ];
+        let started = Instant::now();
+        assert_eq!(run_git(&canonical, false, limits, &fetch), None);
+        let took = started.elapsed();
+        assert!(
+            took >= limits.timeout && took < limits.timeout + Duration::from_secs(8),
+            "returned after {took:?}"
+        );
+        // Neither the fetch nor the upload-pack it started is left.
+        assert_eq!(git::testing::running_with(tmp.path()), Vec::<String>::new());
     }
 }

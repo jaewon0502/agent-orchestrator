@@ -4,6 +4,7 @@
 pub mod blueprint;
 pub mod detect;
 pub mod folder;
+mod git;
 pub mod proof;
 pub mod seed;
 pub mod session;
