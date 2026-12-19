@@ -107,7 +107,7 @@ pub fn retry_with_hint(
         return Err(HoldActionError::Invalid("hint must be 1..=2000 chars"));
     }
     let mut emit_err: Option<EmitError> = None;
-    let outcome = orch_store::write(conn, |tx| {
+    let res = orch_store::write(conn, |tx| {
         let Some(card) = require_actionable_held(tx, card_id)? else {
             return missing_or_stale(tx, card_id);
         };
@@ -123,11 +123,11 @@ pub fn retry_with_hint(
             lineage_id: card.lineage_id,
             next_state,
         })
-    })?;
+    });
     if let Some(err) = emit_err {
         return Err(err.into());
     }
-    Ok(outcome)
+    res.map_err(Into::into)
 }
 
 /// Release a held card pinned to an alternative route (`ActionParams::HoldRetryRoute`).
@@ -148,7 +148,7 @@ pub fn retry_with_route(
     }
     let is_v4 = orch_store::user_version(conn)? >= 4;
     let mut emit_err: Option<EmitError> = None;
-    let outcome = orch_store::write(conn, |tx| {
+    let res = orch_store::write(conn, |tx| {
         let Some(card) = require_actionable_held(tx, card_id)? else {
             return missing_or_stale(tx, card_id);
         };
@@ -177,11 +177,11 @@ pub fn retry_with_route(
             lineage_id: card.lineage_id,
             next_state,
         })
-    })?;
+    });
     if let Some(err) = emit_err {
         return Err(err.into());
     }
-    Ok(outcome)
+    res.map_err(Into::into)
 }
 
 /// Update a held card's JSON specification and release it for retry (`ActionParams::HoldEditCard`).
@@ -217,18 +217,21 @@ pub fn edit_card(
         return Err(HoldActionError::Invalid("card_json id mismatch"));
     }
     let mut emit_err: Option<EmitError> = None;
-    let outcome = orch_store::write(conn, |tx| {
+    let mut invalid_err: Option<&'static str> = None;
+    let res = orch_store::write(conn, |tx| {
         let Some(card) = require_actionable_held(tx, card_id)? else {
             return missing_or_stale(tx, card_id);
         };
         if let Some(gid) = patch.get("goal_id")
             && gid.as_str() != Some(card.goal_id.as_str())
         {
+            invalid_err = Some("card_json goal_id mismatch");
             return Err(StoreError::Invalid("card_json goal_id mismatch"));
         }
         if let Some(lid) = patch.get("lineage_id")
             && lid.as_str() != Some(card.lineage_id.as_str())
         {
+            invalid_err = Some("card_json lineage_id mismatch");
             return Err(StoreError::Invalid("card_json lineage_id mismatch"));
         }
         let mut merged = match &card.spec {
@@ -241,7 +244,26 @@ pub fn edit_card(
             }
             merged.insert(k.clone(), v.clone());
         }
-        let encoded = serde_json::to_string(&Value::Object(merged))
+        let merged_val = Value::Object(merged);
+        let parsed = match crate::manager::codec::spec_from_value(&merged_val) {
+            Ok(spec) => spec,
+            Err(_) => {
+                invalid_err = Some("card_json produces invalid CardSpec");
+                return Err(StoreError::Invalid("card_json produces invalid CardSpec"));
+            }
+        };
+        if parsed.title.trim().is_empty()
+            || parsed.instructions.trim().is_empty()
+            || parsed.timeout_min <= 0
+            || parsed.slug != card.slug
+            || crate::model::kind_str(parsed.kind) != card.kind
+        {
+            invalid_err = Some("card_json violates CardSpec invariants");
+            return Err(StoreError::Invalid(
+                "card_json violates CardSpec invariants",
+            ));
+        }
+        let encoded = serde_json::to_string(&merged_val)
             .map_err(|_| StoreError::Invalid("failed to encode spec"))?;
         tx.execute(
             "UPDATE cards SET spec = ?1, updated_at = ?2 WHERE id = ?3",
@@ -253,11 +275,14 @@ pub fn edit_card(
             lineage_id: card.lineage_id,
             next_state,
         })
-    })?;
+    });
+    if let Some(msg) = invalid_err {
+        return Err(HoldActionError::Invalid(msg));
+    }
     if let Some(err) = emit_err {
         return Err(err.into());
     }
-    Ok(outcome)
+    res.map_err(Into::into)
 }
 
 /// Accept a premise-review replan for a held card (`ActionParams::HoldAcceptReplan`), cancelling
@@ -277,24 +302,24 @@ pub fn accept_replan(
         return Err(HoldActionError::Invalid("now must be finite"));
     }
     let mut emit_err: Option<EmitError> = None;
-    let outcome = orch_store::write(conn, |tx| {
+    let res = orch_store::write(conn, |tx| {
         let Some(card) = require_actionable_held(tx, card_id)? else {
             return missing_or_stale(tx, card_id);
         };
         kv_set(tx, &replan_kv_key(card_id), &json!({ "at": now }), now)?;
         let _ = work::unhold_card(tx, card_id, Some("cancelled"), now)?;
         release_lineage_if_clear(tx, &card.lineage_id, now)?;
-        emit_unheld(tx, &card, "accept_replan", json!({}), now, &mut emit_err);
+        emit_unheld(tx, &card, "accept_replan", json!({}), now, &mut emit_err)?;
         Ok(HoldActionOutcome::Applied {
             card_id: card.id,
             lineage_id: card.lineage_id,
             next_state: "cancelled".to_owned(),
         })
-    })?;
+    });
     if let Some(err) = emit_err {
         return Err(err.into());
     }
-    Ok(outcome)
+    res.map_err(Into::into)
 }
 
 /// Skip a held card (`ActionParams::HoldSkipCard`), moving it to `"cancelled"` and unholding its
@@ -314,23 +339,23 @@ pub fn skip_card(
         return Err(HoldActionError::Invalid("now must be finite"));
     }
     let mut emit_err: Option<EmitError> = None;
-    let outcome = orch_store::write(conn, |tx| {
+    let res = orch_store::write(conn, |tx| {
         let Some(card) = require_actionable_held(tx, card_id)? else {
             return missing_or_stale(tx, card_id);
         };
         let _ = work::unhold_card(tx, card_id, Some("cancelled"), now)?;
         release_lineage_if_clear(tx, &card.lineage_id, now)?;
-        emit_unheld(tx, &card, "skip_card", json!({}), now, &mut emit_err);
+        emit_unheld(tx, &card, "skip_card", json!({}), now, &mut emit_err)?;
         Ok(HoldActionOutcome::Applied {
             card_id: card.id,
             lineage_id: card.lineage_id,
             next_state: "cancelled".to_owned(),
         })
-    })?;
+    });
     if let Some(err) = emit_err {
         return Err(err.into());
     }
-    Ok(outcome)
+    res.map_err(Into::into)
 }
 
 /// Record that the human opened a repair workspace for a held card (`ActionParams::HoldOpenWorkspace`).
@@ -389,7 +414,7 @@ pub fn complete_workspace_fix(
         return Err(HoldActionError::Invalid("now must be finite"));
     }
     let mut emit_err: Option<EmitError> = None;
-    let outcome = orch_store::write(conn, |tx| {
+    let res = orch_store::write(conn, |tx| {
         let Some(card) = require_actionable_held(tx, card_id)? else {
             return missing_or_stale(tx, card_id);
         };
@@ -409,11 +434,11 @@ pub fn complete_workspace_fix(
             lineage_id: card.lineage_id,
             next_state,
         })
-    })?;
+    });
     if let Some(err) = emit_err {
         return Err(err.into());
     }
-    Ok(outcome)
+    res.map_err(Into::into)
 }
 
 fn require_actionable_held(
@@ -452,7 +477,7 @@ fn release_for_retry(
     let _ = work::unhold_card(tx, &card.id, None, now)?;
     work::unhold_lineage(tx, &card.lineage_id, now)?;
     work::reset_strikes(tx, &card.lineage_id, now)?;
-    emit_unheld(tx, card, action, extra, now, emit_err);
+    emit_unheld(tx, card, action, extra, now, emit_err)?;
     Ok(next_state.to_owned())
 }
 
@@ -480,7 +505,7 @@ fn emit_unheld(
     extra: Value,
     now: f64,
     emit_err: &mut Option<EmitError>,
-) {
+) -> Result<(), StoreError> {
     let mut subjects = BTreeMap::new();
     subjects.insert("card".to_owned(), card.id.clone());
     subjects.insert("lineage".to_owned(), card.lineage_id.clone());
@@ -491,7 +516,9 @@ fn emit_unheld(
     payload.insert("action".to_owned(), Value::String(action.to_owned()));
     if let Err(err) = events::emit(tx, "unheld", Level::Info, &subjects, &payload, now) {
         *emit_err = Some(err);
+        return Err(StoreError::Invalid("failed to emit unheld event"));
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -531,10 +558,12 @@ mod tests {
             work::insert_lineage(tx, "L1", "R1", &[], &[], NOW - 100.0)?;
             work::hold_lineage(tx, "L1", "strikes", NOW - 10.0)?;
             tx.execute("UPDATE lineages SET strikes = 3 WHERE id = 'L1'", [])?;
-            let spec = json!({
-                "title": "Fix 401 login",
-                "prompt": "Return 401 on missing user."
-            });
+            let spec = crate::manager::codec::spec_to_value(&crate::model::CardSpec::new(
+                "fix-401",
+                crate::model::CardKind::Build,
+                "Fix 401 login",
+                "Return 401 on missing user.",
+            ));
             work::insert_cards(
                 tx,
                 &[work::NewCard {
@@ -616,13 +645,26 @@ mod tests {
     }
 
     #[test]
-    fn edit_card_merges_spec_and_unholds_while_rejecting_mismatched_id() {
+    fn edit_card_merges_spec_and_unholds_while_rejecting_mismatched_id_and_invalid_spec() {
         let (_dir, mut conn) = setup_held_db();
         assert!(edit_card(&mut conn, "C00014", r#"{"id":"C00099"}"#, NOW).is_err());
+
+        // Invalid CardSpec field type (owns_paths: 42) must fail and preserve hold + spec.
+        assert!(matches!(
+            edit_card(&mut conn, "C00014", r#"{"owns_paths":42}"#, NOW),
+            Err(HoldActionError::Invalid(_))
+        ));
+        let still_held = read::get_card(&conn, "C00014").unwrap().unwrap();
+        assert_eq!(still_held.state, "held");
+        assert_eq!(
+            still_held.spec["instructions"],
+            "Return 401 on missing user."
+        );
+
         let out = edit_card(
             &mut conn,
             "C00014",
-            r#"{"prompt":"Handle unknown user as 401."}"#,
+            r#"{"instructions":"Handle unknown user as 401.","owns_paths":["src/auth.rs"]}"#,
             NOW + 1.0,
         )
         .unwrap();
@@ -636,7 +678,38 @@ mod tests {
         );
         let card = read::get_card(&conn, "C00014").unwrap().unwrap();
         assert_eq!(card.spec["title"], "Fix 401 login");
-        assert_eq!(card.spec["prompt"], "Handle unknown user as 401.");
+        assert_eq!(card.spec["instructions"], "Handle unknown user as 401.");
+        assert_eq!(card.spec["owns_paths"], json!(["src/auth.rs"]));
+    }
+
+    #[test]
+    fn emit_failure_rolls_back_card_lineage_and_hint_atomically() {
+        let (_dir, mut conn) = setup_held_db();
+        conn.execute(
+            "CREATE TRIGGER fail_unheld_emit BEFORE INSERT ON events \
+             WHEN NEW.kind = 'unheld' \
+             BEGIN SELECT RAISE(ABORT, 'injected emit failure'); END",
+            [],
+        )
+        .unwrap();
+
+        let err = retry_with_hint(&mut conn, "C00014", "Try null check", NOW);
+        assert!(err.is_err());
+
+        // Card, lineage, strikes, and hint kv must all be rolled back untouched.
+        let card = read::get_card(&conn, "C00014").unwrap().unwrap();
+        assert_eq!(card.state, "held");
+        let lin = read::list_lineages(&conn, "R1", None)
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert!(lin.held);
+        assert_eq!(lin.strikes, 3);
+        assert!(
+            read::kv_get(&conn, &hint_kv_key("C00014"))
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
