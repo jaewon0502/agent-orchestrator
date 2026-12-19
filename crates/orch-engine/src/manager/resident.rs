@@ -27,6 +27,7 @@ use crate::peercheck::HumanCheck;
 use crate::router::Offering;
 use crate::state::{ManagerLock, StatePaths, epoch_now, write_heartbeat};
 use crate::uxview::EngineFacts;
+use crate::uxview::peek::PeekStore;
 
 /// Identifiers are copied from the issued claim by the supervisor.
 #[must_use]
@@ -284,6 +285,28 @@ impl Pump for Answering<'_> {
     }
 }
 
+/// Record a durable lease-loss pause when a foreground screen transitions into `LeaseState::Lost`
+/// (DESIGN.md §27.6). Returns `true` when the transition triggered a write.
+fn pause_on_foreground_lease_loss(
+    conn: &mut Connection,
+    prev: orch_contract::LeaseState,
+    next: orch_contract::LeaseState,
+    run_mode: orch_contract::RunMode,
+    now: f64,
+) -> Result<bool> {
+    if prev != orch_contract::LeaseState::Lost
+        && next == orch_contract::LeaseState::Lost
+        && run_mode == orch_contract::RunMode::Foreground
+    {
+        orch_store::write(conn, |tx| {
+            crate::control::pause_for_lease_loss(tx, now)
+                .map_err(|_| orch_store::StoreError::Invalid("cannot record lease-loss pause"))
+        })?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 /// Answer one action on the manager thread ([`crate::human::handler::Board::answer`]): the
 /// feed shows what
 /// it did before the answer goes out.
@@ -356,6 +379,20 @@ impl<'a, P: Pool> Resident<'a, P> {
             if present {
                 left.push((card, attempt.id));
             }
+        }
+        if orch_store::user_version(&conn)? >= 4 {
+            // Reconcile pending undo reverts BEFORE `engine.recover()` so `settle_committing`
+            // never mistakes a `revert_of` committing row for an ordinary card merge.
+            let _ = crate::manager::undo::recover_pending_reverts(
+                &mut conn,
+                repo,
+                &git.path,
+                clock.now(),
+            )
+            .map_err(|err| match err {
+                crate::manager::undo::UndoError::Store(e) => Error::Store(e),
+                _ => Error::Invalid("cannot recover pending undo reverts"),
+            })?;
         }
         let mut engine = Engine::for_phase(&mut conn, repo, &git, &[], None, clock);
         // No worker is left in these directories: keep them for inspection and sweep them
@@ -438,8 +475,30 @@ impl<'a, P: Pool> Resident<'a, P> {
         self.serve(opts, Board::reading(control, lang))
     }
 
+    /// [`Self::serve_humans`] with an explicitly configured [`Board`] (e.g., `with_detect`,
+    /// `with_cli_probe`, `with_peek_store`, or `Board::reading`).
+    ///
+    /// # Errors
+    /// As [`Self::serve_humans`].
+    pub fn serve_humans_with_board(&mut self, opts: ServerOptions, board: Board) -> Result<()> {
+        self.serve(opts, board)
+    }
+
+    /// Return the live [`PeekStore`] attached to the human socket board, if serving.
+    #[must_use]
+    pub fn peek_store(&self) -> Option<Arc<Mutex<PeekStore>>> {
+        self.humans.as_ref().map(|h| h.desk.board().peek_store())
+    }
+
+    /// Override the run mode reported on `EngineFacts` when no control folder policy is active.
+    pub fn set_run_mode(&mut self, mode: orch_contract::RunMode) {
+        if let Some(humans) = self.humans.as_mut() {
+            humans.facts.modes.run_mode = mode;
+        }
+    }
+
     fn serve(&mut self, opts: ServerOptions, board: Board) -> Result<()> {
-        let board = board.with_forbidden_root(self.paths.root.clone());
+        let board = board.with_state_root(self.paths.root.clone());
         let now = self.clock.now();
         let (handler, desk) = Desk::pair_with(self.paths.stop_request(), epoch_now, board);
         let facts = EngineFacts::new(format!("run-{}-{now:.0}", std::process::id()), now);
@@ -465,26 +524,37 @@ impl<'a, P: Pool> Resident<'a, P> {
     /// Wait up to `wait` before the next step, answering every action that arrives
     /// meanwhile. Without a human socket this only sleeps.
     pub fn wait(&mut self, wait: Duration) {
-        let Some(humans) = self.humans.as_ref() else {
+        if self.humans.is_none() {
             std::thread::sleep(wait);
             return;
-        };
+        }
         let deadline = Instant::now() + wait;
         let running = self.running.len() as i64;
         loop {
+            self.sync_lease();
             let left = deadline.saturating_duration_since(Instant::now());
-            let Some(ticket) = humans.desk.next(left) else {
+            let ticket = {
+                let Some(humans) = self.humans.as_ref() else {
+                    return;
+                };
+                humans.desk.next(left)
+            };
+            let Some(ticket) = ticket else {
+                self.sync_lease();
                 return;
             };
+            self.sync_lease();
             let now = self.clock.now();
-            reply(
-                &humans.desk,
-                &humans.facts,
-                &mut self.conn,
-                ticket,
-                running,
-                now,
-            );
+            if let Some(humans) = self.humans.as_ref() {
+                reply(
+                    &humans.desk,
+                    &humans.facts,
+                    &mut self.conn,
+                    ticket,
+                    running,
+                    now,
+                );
+            }
             if left.is_zero() {
                 return;
             }
@@ -493,30 +563,62 @@ impl<'a, P: Pool> Resident<'a, P> {
 
     /// Answer the actions already waiting, before a step reads the database.
     fn answer_waiting(&mut self) {
-        let Some(humans) = self.humans.as_ref() else {
+        if self.humans.is_none() {
+            return;
+        }
+        self.sync_lease();
+        let running = self.running.len() as i64;
+        loop {
+            let ticket = {
+                let Some(humans) = self.humans.as_ref() else {
+                    return;
+                };
+                humans.desk.next(Duration::ZERO)
+            };
+            let Some(ticket) = ticket else {
+                break;
+            };
+            self.sync_lease();
+            let now = self.clock.now();
+            if let Some(humans) = self.humans.as_ref() {
+                reply(
+                    &humans.desk,
+                    &humans.facts,
+                    &mut self.conn,
+                    ticket,
+                    running,
+                    now,
+                );
+            }
+        }
+    }
+
+    /// Observe foreground screen-lease expiry (`LeaseState::Lost` transition) and durably pause
+    /// the queue for recovery (`RecoveryBanner`) before dispatching more work (DESIGN.md §27.6).
+    fn sync_lease(&mut self) {
+        let Some(humans) = self.humans.as_mut() else {
             return;
         };
-        let running = self.running.len() as i64;
-        while let Some(ticket) = humans.desk.next(Duration::ZERO) {
-            let now = self.clock.now();
-            reply(
-                &humans.desk,
-                &humans.facts,
-                &mut self.conn,
-                ticket,
-                running,
-                now,
-            );
-        }
+        let prev = humans.facts.lease;
+        let next = humans.desk.board().lease_state();
+        humans.facts.lease = next;
+        let run_mode = if humans.desk.board().control().is_some() {
+            crate::manager::apply::applied_config(&self.conn)
+                .map_or(humans.facts.modes.run_mode, |c| c.policy.run.mode)
+        } else {
+            humans.facts.modes.run_mode
+        };
+        let _ =
+            pause_on_foreground_lease_loss(&mut self.conn, prev, next, run_mode, self.clock.now());
     }
 
     /// Bring the screens' feed up to date after a step. A recorded stop or pause already
     /// shows as `paused` (`EngineFacts::state`).
     fn publish(&mut self) {
+        self.sync_lease();
         let Some(humans) = self.humans.as_mut() else {
             return;
         };
-        humans.facts.lease = humans.desk.board().lease_state();
         // A feed that cannot be read now is brought up to date after the next step.
         let _ = humans
             .desk
@@ -607,6 +709,23 @@ impl<'a, P: Pool> Resident<'a, P> {
             } else {
                 Step::Draining
             });
+        }
+        if orch_store::user_version(&self.conn)? >= 4
+            && !work::get_committing(&self.conn, Some(&self.repo))?.is_empty()
+        {
+            let recovered = crate::manager::undo::recover_pending_reverts(
+                &mut self.conn,
+                &self.repo,
+                &self.git.path,
+                now,
+            )
+            .map_err(|err| match err {
+                crate::manager::undo::UndoError::Store(e) => Error::Store(e),
+                _ => Error::Invalid("cannot recover pending undo reverts"),
+            })?;
+            changed |= !recovered.finalized_merge_ids.is_empty()
+                || !recovered.abandoned_merge_ids.is_empty()
+                || !recovered.synced_landing_goals.is_empty();
         }
         let paused = crate::control::paused(&self.conn)?;
         let mut engine = step_engine(
@@ -814,6 +933,15 @@ impl<'a, P: Pool> Resident<'a, P> {
                 continue;
             };
             self.places.gate.record_ended(&done.attempt_id);
+            if let Some(humans) = &self.humans {
+                humans
+                    .desk
+                    .board()
+                    .peek_store()
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .finish_attempt(&done.attempt_id);
+            }
             let job = running.claim.work();
             if job.card.id != done.card_id || job.offering.id != done.offering_id {
                 first_error.get_or_insert(Error::Invalid("worker completion identity mismatch"));
@@ -1103,6 +1231,15 @@ impl<'a, P: Pool> Resident<'a, P> {
             let seat = bound.ok_or(Error::Invalid("claim has no worker binding"))?;
             match self.pool.start(seat, Arc::clone(&running.claim)) {
                 Ok(()) => {
+                    if let Some(humans) = &self.humans {
+                        humans
+                            .desk
+                            .board()
+                            .peek_store()
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .start_attempt(&id, &card.id, None);
+                    }
                     self.running.insert(id, running);
                 }
                 Err(WorkerFailure::Transient) if runtime::pending_stop(&self.paths) => {
@@ -1697,6 +1834,148 @@ mod tests {
             Err(Error::Invalid("repository or applied policy changed"))
         ));
         runtime::validate_environment(&db, &git, &card, &applied::routes(&db, "chore")?)?;
+        Ok(())
+    }
+
+    #[test]
+    fn open_recovers_pending_undo_revert_before_ordinary_merge_recovery() -> Test {
+        let tmp = tempfile::tempdir()?;
+        let (paths, mut db) = startable(tmp.path())?;
+        let git = runtime::registered(&paths, &db, "R1")?;
+        let base_sha = git.rev_parse("refs/heads/main")?;
+        commit_main(&git, "undo_target.txt", "before revert\n")?;
+        let c1_sha = git.rev_parse("refs/heads/main")?;
+        commit_main(&git, "undo_target.txt", "")?;
+        let revert_sha = git.rev_parse("refs/heads/main")?;
+
+        // Seed M1 (merged) and M2 (committing revert_of = M1) already present on canonical main.
+        orch_store::write(&mut db, |tx| {
+            tx.execute(
+                "UPDATE cards SET state = 'merged', updated_at = 95.0 WHERE id = 'C00001'",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO merges \
+                 (id, card_id, repo_id, candidate_sha, expected_old_sha, status, \
+                  enqueued_at, updated_at, merged_at) \
+                 VALUES ('M1', 'C00001', 'R1', ?1, ?2, 'merged', 90.0, 95.0, 95.0)",
+                (&c1_sha, &base_sha),
+            )?;
+            tx.execute(
+                "INSERT INTO merges \
+                 (id, card_id, repo_id, candidate_sha, expected_old_sha, status, \
+                  enqueued_at, updated_at, revert_of) \
+                 VALUES ('M2', 'C00001', 'R1', ?1, ?2, 'committing', 96.0, 96.0, 'M1')",
+                (&revert_sha, &c1_sha),
+            )?;
+            Ok(())
+        })?;
+
+        let python = PathBuf::from("/usr/bin/python3");
+        let mut measure = roomy;
+        let _resident = Resident::open(&paths, "R1", &python, Seats::default(), &mut measure, &At)?;
+
+        // M2 must be finalized by undo recovery (card held with hold_kind = human_undo), NOT
+        // mistakenly settled as a normal card merge by engine.recover().
+        let m2_status: String =
+            db.query_row("SELECT status FROM merges WHERE id = 'M2'", [], |r| {
+                r.get(0)
+            })?;
+        assert_eq!(m2_status, "merged");
+        let card = read::get_card(&db, "C00001")?.ok_or("card C00001")?;
+        assert_eq!(card.state, "held");
+        assert_eq!(card.hold_kind.as_deref(), Some("human_undo"));
+        Ok(())
+    }
+
+    #[test]
+    fn foreground_lease_loss_transition_pauses_and_skips_unattended_mode() -> Test {
+        let tmp = tempfile::tempdir()?;
+        let (_paths, mut db) = startable(tmp.path())?;
+        orch_store::write(&mut db, |tx| {
+            orch_store::v4::set_goal_phase(tx, "G1", "running", 90.0)
+        })?;
+
+        // Unattended mode ignores lease loss.
+        assert!(!pause_on_foreground_lease_loss(
+            &mut db,
+            orch_contract::LeaseState::Held,
+            orch_contract::LeaseState::Lost,
+            orch_contract::RunMode::Unattended,
+            100.0,
+        )?);
+        assert!(!crate::control::paused(&db)?);
+
+        // Foreground transition into Lost durably pauses and surfaces RecoveryBanner.
+        assert!(pause_on_foreground_lease_loss(
+            &mut db,
+            orch_contract::LeaseState::Held,
+            orch_contract::LeaseState::Lost,
+            orch_contract::RunMode::Foreground,
+            101.0,
+        )?);
+        assert!(crate::control::paused(&db)?);
+        let mut facts = EngineFacts::new("run-lease", 90.0);
+        facts.lease = orch_contract::LeaseState::Lost;
+        let snap =
+            crate::uxview::snapshot(&db, &facts, 102.0, &mut crate::uxview::TodoVersions::new())
+                .map_err(|_| Error::Invalid("snapshot"))?;
+        assert_eq!(snap.engine.state, orch_contract::EngineState::Paused);
+        assert_eq!(snap.engine.paused_reason.as_deref(), Some("lease_lost"));
+        assert!(snap.recovery.is_some());
+
+        // Subsequent Lost -> Lost ticks do NOT re-pause after recovery_resume clears the pause.
+        orch_store::write(&mut db, |tx| {
+            crate::control::recovery_resume(tx, &["G1".to_owned()], 103.0)
+                .map(|_| ())
+                .map_err(|_| orch_store::StoreError::Invalid("recovery_resume"))
+        })?;
+        assert!(!crate::control::paused(&db)?);
+        assert!(!pause_on_foreground_lease_loss(
+            &mut db,
+            orch_contract::LeaseState::Lost,
+            orch_contract::LeaseState::Lost,
+            orch_contract::RunMode::Foreground,
+            104.0,
+        )?);
+        assert!(!crate::control::paused(&db)?);
+        Ok(())
+    }
+
+    #[test]
+    fn serve_humans_wires_state_root_and_peek_store() -> Test {
+        let tmp = tempfile::tempdir()?;
+        let (paths, _db) = startable(tmp.path())?;
+        let python = PathBuf::from("/usr/bin/python3");
+        let mut measure = roomy;
+        let mut resident =
+            Resident::open(&paths, "R1", &python, Seats::default(), &mut measure, &At)?;
+        let opts = ServerOptions::new(Arc::new(|_| {
+            crate::human::server::PeerContext::new(
+                None,
+                crate::peercheck::PeerVerdict {
+                    level: crate::peercheck::PeerLevel::Operate,
+                    reasons: Vec::new(),
+                    agent: None,
+                },
+            )
+        }));
+        resident.serve_humans(opts)?;
+        let peek = resident.peek_store().ok_or("peek_store missing")?;
+        {
+            let mut guard = peek.lock().unwrap();
+            assert!(guard.start_attempt("A00001", "C00001", None));
+            guard.record_raw_chunk("A00001", "hello from resident worker\n");
+        }
+        assert!(
+            peek.lock()
+                .unwrap()
+                .raw_log_page("A00001", 0)
+                .is_some_and(|p| p
+                    .lines
+                    .iter()
+                    .any(|l| l.text.contains("hello from resident worker")))
+        );
         Ok(())
     }
 }

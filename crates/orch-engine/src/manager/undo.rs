@@ -270,9 +270,6 @@ pub fn recover_pending_reverts(
             "canonical_repo does not match repo_id canonical_path",
         ));
     }
-    let main_sha = rev_parse_commit(canonical_repo, "refs/heads/main")
-        .ok_or(UndoError::GitFailed("canonical refs/heads/main missing"))?;
-
     let pending: Vec<(String, String, Option<String>)> = {
         let mut stmt = conn
             .prepare(
@@ -311,6 +308,8 @@ pub fn recover_pending_reverts(
     if pending.is_empty() && pending_goal_undos.is_empty() {
         return Ok(RecoveredReverts::default());
     }
+    let main_sha = rev_parse_commit(canonical_repo, "refs/heads/main")
+        .ok_or(UndoError::GitFailed("canonical refs/heads/main missing"))?;
 
     let mut to_finalize = Vec::new();
     let mut to_abandon = Vec::new();
