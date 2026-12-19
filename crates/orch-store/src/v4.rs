@@ -1515,6 +1515,43 @@ pub fn list_goal_briefings(
     )
 }
 
+/// List recent briefings newest-first (`created_at DESC, rowid DESC`), up to `limit` rows.
+pub fn list_briefings(conn: &Connection, limit: usize) -> Result<Vec<BriefingRow>, StoreError> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let lim = i64::try_from(limit).unwrap_or(i64::MAX);
+    query_all(
+        conn,
+        "SELECT * FROM briefings ORDER BY created_at DESC, rowid DESC LIMIT ?",
+        &[&lim],
+        briefing_from_row,
+    )
+}
+
+/// Count unread briefings (`read_at IS NULL`).
+pub fn count_unread_briefings(conn: &Connection) -> Result<i64, StoreError> {
+    Ok(conn.query_row(
+        "SELECT COUNT(*) FROM briefings WHERE read_at IS NULL",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
+/// Latest `goal_done` briefing id for `goal_id`, if any.
+pub fn latest_goal_briefing_id(
+    conn: &Connection,
+    goal_id: &str,
+) -> Result<Option<String>, StoreError> {
+    query_one(
+        conn,
+        "SELECT id FROM briefings WHERE goal_id = ? AND scope = 'goal_done' \
+         ORDER BY created_at DESC, rowid DESC LIMIT 1",
+        &[&goal_id],
+        |r| Ok(r.get(0)?),
+    )
+}
+
 /// Mark a briefing as read.
 pub fn mark_briefing_read(
     tx: &Transaction<'_>,

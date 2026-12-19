@@ -8,6 +8,7 @@
 //! orchestration view, no milestones and the `feature` playbook. Later 2-alpha items fill them
 //! from schema 4 (α14, α15) and keep the projection in memory (α08b).
 
+pub mod briefing;
 mod diff;
 pub mod doctor;
 mod feed;
