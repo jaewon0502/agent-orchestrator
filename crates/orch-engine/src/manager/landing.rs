@@ -152,10 +152,15 @@ fn land_branch(
 ) -> Result<LandingOutcome, LandingError> {
     let ref_name = format!("orch/{goal_id}");
     let full_ref = format!("refs/heads/{ref_name}");
+    if is_symbolic_ref(source, &full_ref) {
+        return Err(LandingError::InvalidRepository(
+            "target ref is a symbolic ref",
+        ));
+    }
     let existing = resolve_ref_commit(source, &full_ref);
 
     // Never rewrite `orch/<goal_id>` while it is checked out in this or any linked worktree.
-    if !checked_out_worktrees_for(source, &full_ref).is_empty() {
+    if !checked_out_worktrees_for(source, &full_ref)?.is_empty() {
         let suggested_ref = next_available_branch(source, &ref_name);
         return Ok(LandingOutcome::BranchDiverged {
             ref_name,
@@ -187,9 +192,14 @@ fn land_branch(
     run_git(
         source,
         false,
-        &["update-ref", "--", &full_ref, sha, &old_oid],
+        &["update-ref", "--no-deref", "--", &full_ref, sha, &old_oid],
     )
     .ok_or(LandingError::GitFailed("branch update-ref failed"))?;
+    if resolve_ref_commit(source, &full_ref).as_deref() != Some(sha) {
+        return Err(LandingError::GitFailed(
+            "branch ref did not advance to expected commit",
+        ));
+    }
 
     match fallback_from_main {
         Some((reason, skipped_default)) => Ok(LandingOutcome::FellBackToBranch {
@@ -215,7 +225,12 @@ fn land_main(
     last_landed_branch_sha: Option<&str>,
 ) -> Result<LandingOutcome, LandingError> {
     let full_ref = format!("refs/heads/{default_branch}");
-    let checked_out_in = checked_out_worktrees_for(source, &full_ref);
+    if is_symbolic_ref(source, &full_ref) {
+        return Err(LandingError::InvalidRepository(
+            "target ref is a symbolic ref",
+        ));
+    }
+    let checked_out_in = checked_out_worktrees_for(source, &full_ref)?;
     // If the default branch is checked out in another linked worktree, do not move its ref
     // out from under that worktree; fall back to branch landing instead.
     if checked_out_in.iter().any(|p| p != source) {
@@ -253,11 +268,31 @@ fn land_main(
             );
         }
         let commits = count_commits(source, existing.as_deref(), sha);
-        if run_git(source, false, &["merge", "--ff-only", "--", sha]).is_none() {
-            let reason = if worktree_is_dirty(source).unwrap_or(false) {
-                FallbackReason::DirtyWorktree
-            } else {
+        let clear_merge_opts = format!("branch.{default_branch}.mergeOptions=");
+        let merged = run_git(
+            source,
+            false,
+            &[
+                "-c",
+                "merge.ff=only",
+                "-c",
+                &clear_merge_opts,
+                "merge",
+                "--ff-only",
+                "--no-squash",
+                "--no-overwrite-ignore",
+                "--",
+                sha,
+            ],
+        );
+        if merged.is_none() {
+            let reason = if existing
+                .as_deref()
+                .is_some_and(|cur| !is_ancestor(source, cur, sha))
+            {
                 FallbackReason::NotFastForward
+            } else {
+                FallbackReason::DirtyWorktree
             };
             return land_branch(
                 source,
@@ -266,6 +301,11 @@ fn land_main(
                 last_landed_branch_sha,
                 Some((reason, default_branch)),
             );
+        }
+        if resolve_ref_commit(source, &full_ref).as_deref() != Some(sha) {
+            return Err(LandingError::GitFailed(
+                "default branch did not advance to expected commit",
+            ));
         }
         return Ok(LandingOutcome::Landed {
             ref_name: default_branch.to_owned(),
@@ -294,7 +334,7 @@ fn land_main(
     if run_git(
         source,
         false,
-        &["update-ref", "--", &full_ref, sha, &old_oid],
+        &["update-ref", "--no-deref", "--", &full_ref, sha, &old_oid],
     )
     .is_none()
     {
@@ -305,6 +345,11 @@ fn land_main(
             last_landed_branch_sha,
             Some((FallbackReason::NotFastForward, default_branch)),
         );
+    }
+    if resolve_ref_commit(source, &full_ref).as_deref() != Some(sha) {
+        return Err(LandingError::GitFailed(
+            "default branch did not advance to expected commit",
+        ));
     }
 
     Ok(LandingOutcome::Landed {
@@ -345,11 +390,10 @@ fn validate_branch_name(source: &Path, branch: &str) -> Result<(), LandingError>
 }
 
 /// Return canonicalized paths of all worktrees (main or linked) that currently have `full_ref`
-/// checked out.
-fn checked_out_worktrees_for(dir: &Path, full_ref: &str) -> Vec<PathBuf> {
-    let Some(out) = run_git(dir, true, &["worktree", "list", "--porcelain"]) else {
-        return Vec::new();
-    };
+/// checked out. Fails closed if `git worktree list` cannot be read.
+fn checked_out_worktrees_for(dir: &Path, full_ref: &str) -> Result<Vec<PathBuf>, LandingError> {
+    let out = run_git(dir, true, &["worktree", "list", "--porcelain"])
+        .ok_or(LandingError::GitFailed("worktree list failed"))?;
     let text = String::from_utf8_lossy(&out);
     let mut matched = Vec::new();
     let mut current_wt: Option<PathBuf> = None;
@@ -367,7 +411,11 @@ fn checked_out_worktrees_for(dir: &Path, full_ref: &str) -> Vec<PathBuf> {
             current_wt = None;
         }
     }
-    matched
+    Ok(matched)
+}
+
+fn is_symbolic_ref(dir: &Path, full_ref: &str) -> bool {
+    run_git(dir, true, &["symbolic-ref", "--quiet", "--", full_ref]).is_some()
 }
 
 fn build_git_cmd(dir: &Path, read_only: bool, args: &[&str]) -> Command {
@@ -864,5 +912,177 @@ mod tests {
             resolve_ref_commit(&repos2.source, "refs/heads/main").as_deref(),
             Some(base.as_str())
         );
+    }
+
+    #[test]
+    fn main_landing_protects_ignored_file_and_falls_back_to_branch() {
+        let repos = Repos::new("main");
+        // Put local.txt in .gitignore in both source and canonical.
+        fs::write(repos.source.join(".gitignore"), "local.txt\n").unwrap();
+        git(&repos.source, &["add", ".gitignore"]);
+        git(&repos.source, &["commit", "-q", "-m", "add gitignore"]);
+        let base = git(&repos.source, &["rev-parse", "HEAD"]);
+        git(
+            &repos.canonical,
+            &[
+                "fetch",
+                "--no-tags",
+                repos.source.to_str().unwrap(),
+                &format!("{base}:refs/heads/main"),
+            ],
+        );
+
+        // Canonical tracks local.txt with "incoming" (force-added).
+        let scratch = tempfile::tempdir().unwrap();
+        let work = scratch.path().join("w");
+        fs::create_dir_all(&work).unwrap();
+        git(&work, &["init", "-q", "-b", "scratch"]);
+        git(
+            &work,
+            &[
+                "fetch",
+                "--no-tags",
+                repos.canonical.to_str().unwrap(),
+                "refs/heads/main",
+            ],
+        );
+        git(&work, &["checkout", "-q", "-B", "main", "FETCH_HEAD"]);
+        fs::write(work.join("local.txt"), "incoming\n").unwrap();
+        git(&work, &["add", "-f", "local.txt"]);
+        git(&work, &["commit", "-q", "-m", "track local.txt"]);
+        let incoming_sha = git(&work, &["rev-parse", "HEAD"]);
+        git(
+            &repos.canonical,
+            &[
+                "fetch",
+                "--no-tags",
+                work.to_str().unwrap(),
+                "refs/heads/main:refs/heads/main",
+            ],
+        );
+
+        // Person has an ignored local.txt with "original" (git status is clean!).
+        fs::write(repos.source.join("local.txt"), "original\n").unwrap();
+        assert!(!worktree_is_dirty(&repos.source).unwrap());
+
+        let out = land(&LandingRequest {
+            goal_id: "G8",
+            canonical_repo: &repos.canonical,
+            source_repo: &repos.source,
+            default_branch: "main",
+            target: LandingTarget::Main,
+            last_landed_branch_sha: None,
+        })
+        .unwrap();
+        assert_eq!(
+            out,
+            LandingOutcome::FellBackToBranch {
+                reason: FallbackReason::DirtyWorktree,
+                skipped_default: "main".into(),
+                ref_name: "orch/G8".into(),
+                sha: incoming_sha,
+                commits: 3,
+            }
+        );
+        assert_eq!(
+            fs::read_to_string(repos.source.join("local.txt")).unwrap(),
+            "original\n"
+        );
+        assert_eq!(
+            resolve_ref_commit(&repos.source, "refs/heads/main").as_deref(),
+            Some(base.as_str())
+        );
+        assert!(!worktree_is_dirty(&repos.source).unwrap());
+    }
+
+    #[test]
+    fn main_landing_overrides_branch_merge_options_squash_and_advances_head() {
+        let repos = Repos::new("main");
+        git(
+            &repos.source,
+            &["config", "branch.main.mergeOptions", "--squash"],
+        );
+        let sha = repos.add_canonical_commit("app.txt", "v2\n", "ship");
+
+        let out = land(&LandingRequest {
+            goal_id: "G9",
+            canonical_repo: &repos.canonical,
+            source_repo: &repos.source,
+            default_branch: "main",
+            target: LandingTarget::Main,
+            last_landed_branch_sha: None,
+        })
+        .unwrap();
+        assert_eq!(
+            out,
+            LandingOutcome::Landed {
+                ref_name: "main".into(),
+                sha: sha.clone(),
+                commits: 1,
+            }
+        );
+        assert_eq!(git(&repos.source, &["rev-parse", "HEAD"]), sha);
+        assert_eq!(
+            resolve_ref_commit(&repos.source, "refs/heads/main").as_deref(),
+            Some(sha.as_str())
+        );
+        assert!(!worktree_is_dirty(&repos.source).unwrap());
+    }
+
+    #[test]
+    fn refuses_symbolic_ref_targets_without_moving_main_or_index() {
+        let repos = Repos::new("main");
+        let base = resolve_ref_commit(&repos.source, "refs/heads/main").unwrap();
+        let _sha = repos.add_canonical_commit("app.txt", "v2\n", "ship");
+
+        // Symbolic ref refs/heads/orch/G10 -> refs/heads/main must be refused before updating.
+        git(
+            &repos.source,
+            &["symbolic-ref", "refs/heads/orch/G10", "refs/heads/main"],
+        );
+        let err = land(&LandingRequest {
+            goal_id: "G10",
+            canonical_repo: &repos.canonical,
+            source_repo: &repos.source,
+            default_branch: "main",
+            target: LandingTarget::Branch,
+            last_landed_branch_sha: Some(&base),
+        })
+        .unwrap_err();
+        assert_eq!(
+            err,
+            LandingError::InvalidRepository("target ref is a symbolic ref")
+        );
+        assert_eq!(
+            resolve_ref_commit(&repos.source, "refs/heads/main").as_deref(),
+            Some(base.as_str())
+        );
+        assert!(is_symbolic_ref(&repos.source, "refs/heads/orch/G10"));
+        assert!(!worktree_is_dirty(&repos.source).unwrap());
+
+        // Symbolic ref passed as default_branch for Main landing must also be refused.
+        git(
+            &repos.source,
+            &["symbolic-ref", "refs/heads/main-alias", "refs/heads/main"],
+        );
+        let err_main = land(&LandingRequest {
+            goal_id: "G11",
+            canonical_repo: &repos.canonical,
+            source_repo: &repos.source,
+            default_branch: "main-alias",
+            target: LandingTarget::Main,
+            last_landed_branch_sha: None,
+        })
+        .unwrap_err();
+        assert_eq!(
+            err_main,
+            LandingError::InvalidRepository("target ref is a symbolic ref")
+        );
+        assert_eq!(
+            resolve_ref_commit(&repos.source, "refs/heads/main").as_deref(),
+            Some(base.as_str())
+        );
+        assert!(is_symbolic_ref(&repos.source, "refs/heads/main-alias"));
+        assert!(!worktree_is_dirty(&repos.source).unwrap());
     }
 }
