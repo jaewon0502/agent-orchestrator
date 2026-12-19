@@ -66,8 +66,11 @@ fn is_available(cli: &CliDetect) -> bool {
 
 fn has_usable_route(cli: &CliDetect) -> bool {
     is_available(cli)
-        && matches!(cli.login, LoginState::Ok | LoginState::NotNeeded)
-        && cli.credential != "missing"
+        && match cli.login {
+            LoginState::Ok | LoginState::NotNeeded => cli.credential != "missing",
+            LoginState::Unknown => matches!(cli.credential.as_str(), "ok" | "expiring"),
+            _ => false,
+        }
 }
 
 /// Derive ordered [`DoctorFinding`] rows from probe outputs, following [`DOCTOR_CHECKS`] order.
@@ -334,6 +337,30 @@ mod tests {
                 ("credential_expiring", Some("codex")),
                 ("cli_untested", Some("claude")),
             ]
+        );
+    }
+
+    #[test]
+    fn unknown_login_with_valid_or_expiring_credential_is_not_blocked_as_no_route() {
+        let ok_unknown = vec![cli("claude", "available", LoginState::Unknown, "ok")];
+        let found = findings(&ok_unknown, &docker(true, true), true, &[]);
+        assert!(found.is_empty(), "{found:?}");
+        assert!(blockers(&found).is_empty());
+
+        let expiring_unknown = vec![cli("claude", "available", LoginState::Unknown, "expiring")];
+        let found = findings(&expiring_unknown, &docker(true, true), true, &[]);
+        let codes: Vec<&str> = found.iter().map(|f| f.code.as_str()).collect();
+        assert_eq!(codes, vec!["credential_expiring"]);
+        assert!(blockers(&found).is_empty());
+
+        let missing = vec![cli("claude", "available", LoginState::Missing, "missing")];
+        let found = findings(&missing, &docker(true, true), true, &[]);
+        assert_eq!(
+            blockers(&found)
+                .iter()
+                .map(|b| b.code.as_str())
+                .collect::<Vec<_>>(),
+            vec!["no_route"]
         );
     }
 }
