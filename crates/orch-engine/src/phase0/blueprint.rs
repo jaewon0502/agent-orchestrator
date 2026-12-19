@@ -1,0 +1,844 @@
+//! Phase 0 blueprint validation, canonical hashing, schema 4 persistence, CAS confirmation,
+//! and playbook updates (DESIGN.md §25.2, §27.5, §27.7).
+
+use std::collections::{BTreeMap, HashSet};
+
+use orch_contract::ids::{Kind, parse_canonical_id};
+use orch_contract::{
+    ApprovalMode, ArenaSpec, ArtifactForm, Blueprint, BlueprintRef, Check, CommonContracts,
+    ConfirmInfo, DisplayText, EtaEstimate, FieldOrigin, FreeDesign, GuardrailSpec, MessageKey,
+    MessageRef, ModelInfo, PlaybookKind, SkeletonEntry, StateEdge, TextOrigin, Violation,
+};
+use orch_store::v4::{self, BlueprintRow};
+use orch_store::{Connection, StoreError};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::{hex, playbooks};
+
+/// Errors raised when validating, storing, or mutating a Phase 0 blueprint.
+#[derive(Debug)]
+pub enum BlueprintError {
+    Invalid(&'static str),
+    Store(StoreError),
+}
+
+impl From<StoreError> for BlueprintError {
+    fn from(err: StoreError) -> Self {
+        Self::Store(err)
+    }
+}
+
+/// Outcome of confirming a blueprint with `expect.blueprint` CAS (`ActionParams::BlueprintConfirm`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum ConfirmBlueprintOutcome {
+    Confirmed(Box<Blueprint>),
+    Stale,
+    Violations(Vec<Violation>),
+    NotFound,
+}
+
+/// Outcome of updating a blueprint (e.g., `ActionParams::BlueprintSetPlaybook`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum UpdateBlueprintOutcome {
+    Updated(Box<Blueprint>),
+    Stale,
+    NotFound,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct QualityPayload {
+    playbook: PlaybookKind,
+    playbook_reason: MessageRef,
+    playbook_auto: bool,
+    arena: Option<ArenaSpec>,
+    guardrails: Vec<GuardrailSpec>,
+    layers: Vec<String>,
+    states: Vec<String>,
+    transitions: Vec<StateEdge>,
+    eta: EtaEstimate,
+}
+
+fn plain_violation(field_path: impl Into<String>, code: &str, key: MessageKey) -> Violation {
+    Violation {
+        field_path: field_path.into(),
+        code: code.to_owned(),
+        message: MessageRef {
+            key,
+            args: BTreeMap::new(),
+            text_args: BTreeMap::new(),
+        },
+    }
+}
+
+/// Validate engine-owned structural and playbook invariants for a [`Blueprint`]
+/// (DESIGN.md §25.2, §27.7, `s1_violations.json`).
+#[must_use]
+pub fn validate_blueprint(bp: &Blueprint) -> Vec<Violation> {
+    let mut violations = Vec::new();
+
+    // 1. Overlapping work zones (`contracts.work.zones[i].owns_paths`).
+    let zones = &bp.contracts.work.zones;
+    let mut flagged_zones = HashSet::new();
+    for i in 0..zones.len() {
+        for j in (i + 1)..zones.len() {
+            let overlaps = zones[i]
+                .owns_paths
+                .iter()
+                .any(|p1| zones[j].owns_paths.iter().any(|p2| paths_overlap(p1, p2)));
+            if overlaps && flagged_zones.insert(i) {
+                violations.push(plain_violation(
+                    format!("contracts.work.zones[{i}].owns_paths"),
+                    "zones_overlap",
+                    MessageKey::ViolationZonesOverlap,
+                ));
+            }
+        }
+    }
+
+    // 2. Bugfix playbook requires at least one concrete reproduction check.
+    if bp.playbook == PlaybookKind::Bugfix {
+        let has_repro_check = bp
+            .contracts
+            .verification
+            .checks
+            .iter()
+            .any(|c| !matches!(c, Check::GuardrailCheck(_)));
+        if !has_repro_check {
+            violations.push(plain_violation(
+                "contracts.verification.checks",
+                "bugfix_needs_repro",
+                MessageKey::ViolationBugfixNeedsRepro,
+            ));
+        }
+    }
+
+    // 3. Hillclimb playbook requires at least one metric check.
+    if bp.playbook == PlaybookKind::Hillclimb {
+        let has_metric = bp
+            .contracts
+            .verification
+            .checks
+            .iter()
+            .any(|c| matches!(c, Check::MetricCheck(_)));
+        if !has_metric {
+            violations.push(plain_violation(
+                "contracts.verification.checks",
+                "hillclimb_needs_metric",
+                MessageKey::ViolationHillclimbNeedsMetric,
+            ));
+        }
+    }
+
+    // 4. Arena rules: only allowed on Prototype, exactly 2 distinct non-empty options, 3..=6 criteria.
+    if let Some(arena) = &bp.arena {
+        let allows_arena = playbooks::template(bp.playbook).is_some_and(|t| t.arena);
+        if !allows_arena {
+            violations.push(plain_violation(
+                "arena",
+                "arena_not_prototype",
+                MessageKey::ViolationArenaNotPrototype,
+            ));
+        }
+        let opt_a = arena.options.0.text().trim();
+        let opt_b = arena.options.1.text().trim();
+        if opt_a.is_empty() || opt_b.is_empty() || opt_a == opt_b {
+            violations.push(plain_violation(
+                "arena.options",
+                "arena_options",
+                MessageKey::ViolationArenaOptions,
+            ));
+        }
+        if !(3..=6).contains(&arena.criteria.len())
+            || arena.criteria.iter().any(|c| c.text().trim().is_empty())
+        {
+            violations.push(plain_violation(
+                "arena.criteria",
+                "arena_criteria",
+                MessageKey::ViolationArenaCriteria,
+            ));
+        }
+    }
+
+    // 5. Milestone roles must match the active playbook template.
+    if let Some(tmpl) = playbooks::template(bp.playbook) {
+        for (i, m) in bp.contracts.work.milestones.iter().enumerate() {
+            if tmpl.role(m.milestone) != Some(m.role) {
+                violations.push(plain_violation(
+                    format!("contracts.work.milestones[{i}].role"),
+                    "milestone_role",
+                    MessageKey::ViolationMilestoneRole,
+                ));
+            }
+        }
+    }
+
+    // 6. Guardrail specs require non-empty rule_id and tool.
+    for (i, g) in bp.guardrails.iter().enumerate() {
+        if g.rule_id.trim().is_empty() || g.tool.trim().is_empty() {
+            violations.push(plain_violation(
+                format!("guardrails[{i}].rule_id"),
+                "guardrail_unknown_rule",
+                MessageKey::ViolationGuardrailUnknownRule,
+            ));
+        }
+    }
+
+    // 7. State names must be unique, non-empty, and free of control characters; transitions must
+    //    reference declared states.
+    let mut declared_states = HashSet::new();
+    for (i, s) in bp.states.iter().enumerate() {
+        let valid_name = !s.trim().is_empty()
+            && s.trim() == s
+            && !s.chars().any(char::is_control)
+            && declared_states.insert(s.as_str());
+        if !valid_name {
+            violations.push(plain_violation(
+                format!("states[{i}]"),
+                "state_name",
+                MessageKey::ViolationStateName,
+            ));
+        }
+    }
+    for (i, edge) in bp.transitions.iter().enumerate() {
+        if !declared_states.contains(edge.src.as_str())
+            || !declared_states.contains(edge.dst.as_str())
+        {
+            violations.push(plain_violation(
+                format!("transitions[{i}]"),
+                "transition_unknown_state",
+                MessageKey::ViolationTransitionUnknownState,
+            ));
+        }
+    }
+
+    violations
+}
+
+/// Compute a deterministic canonical `sha256:<hex>` hash over the semantic content of `bp`
+/// (excluding `hash`, `confirmed`, `violations`, and `created_at`).
+///
+/// # Errors
+/// Returns [`BlueprintError::Invalid`] if the blueprint cannot be serialized to JSON.
+pub fn canonical_blueprint_hash(bp: &Blueprint) -> Result<String, BlueprintError> {
+    #[derive(Serialize)]
+    struct HashInput<'a> {
+        goal_id: &'a str,
+        version: i64,
+        form: ArtifactForm,
+        form_label: &'a Option<DisplayText>,
+        summary: &'a FreeDesign,
+        contracts: &'a CommonContracts,
+        skeleton: &'a [SkeletonEntry],
+        approval_mode: ApprovalMode,
+        playbook: PlaybookKind,
+        playbook_reason: &'a MessageRef,
+        playbook_auto: bool,
+        arena: &'a Option<ArenaSpec>,
+        guardrails: &'a [GuardrailSpec],
+        layers: &'a [String],
+        states: &'a [String],
+        transitions: &'a [StateEdge],
+        origin: TextOrigin,
+        field_origins: &'a BTreeMap<String, FieldOrigin>,
+        applied_skills: &'a [String],
+    }
+    let bytes = serde_json::to_vec(&HashInput {
+        goal_id: &bp.goal_id,
+        version: bp.version,
+        form: bp.form,
+        form_label: &bp.form_label,
+        summary: &bp.summary,
+        contracts: &bp.contracts,
+        skeleton: &bp.skeleton,
+        approval_mode: bp.approval_mode,
+        playbook: bp.playbook,
+        playbook_reason: &bp.playbook_reason,
+        playbook_auto: bp.playbook_auto,
+        arena: &bp.arena,
+        guardrails: &bp.guardrails,
+        layers: &bp.layers,
+        states: &bp.states,
+        transitions: &bp.transitions,
+        origin: bp.origin,
+        field_origins: &bp.field_origins,
+        applied_skills: &bp.applied_skills,
+    })
+    .map_err(|_| BlueprintError::Invalid("failed to serialize blueprint for hashing"))?;
+    Ok(format!("sha256:{}", hex::sha256(&bytes)))
+}
+
+/// Validate a [`Blueprint`] against contract invariants checked by `orch-tui::link::planning`.
+#[must_use]
+pub fn valid_blueprint(bp: &Blueprint) -> bool {
+    parse_canonical_id(&bp.goal_id, Some(Kind::Goal)).is_ok()
+        && bp.version > 0
+        && !bp.hash.trim().is_empty()
+        && bp.created_at.is_finite()
+        && (bp.confirmed.is_none() || bp.violations.is_empty())
+}
+
+/// Store a new [`Blueprint`] version into schema 4 `blueprints`, recomputing engine violations
+/// and computing [`canonical_blueprint_hash`] when `bp.hash` is empty.
+///
+/// # Errors
+/// Returns [`BlueprintError`] on invalid inputs, schema < 4, confirmed blueprint with violations,
+/// or SQLite errors.
+pub fn save_blueprint(conn: &mut Connection, bp: &Blueprint) -> Result<Blueprint, BlueprintError> {
+    parse_canonical_id(&bp.goal_id, Some(Kind::Goal))
+        .map_err(|_| BlueprintError::Invalid("invalid goal_id"))?;
+    if bp.version < 1 {
+        return Err(BlueprintError::Invalid("blueprint version must be >= 1"));
+    }
+    if !bp.created_at.is_finite() {
+        return Err(BlueprintError::Invalid("created_at must be finite"));
+    }
+    if orch_store::user_version(conn)? < 4 {
+        return Err(BlueprintError::Invalid(
+            "blueprints require schema version 4",
+        ));
+    }
+
+    let mut stored = bp.clone();
+    stored.violations = validate_blueprint(&stored);
+    if stored.confirmed.is_some() && !stored.violations.is_empty() {
+        return Err(BlueprintError::Invalid(
+            "cannot save a confirmed blueprint with active violations",
+        ));
+    }
+    if stored.hash.trim().is_empty() {
+        stored.hash = canonical_blueprint_hash(&stored)?;
+    }
+    let row = blueprint_to_row(&stored)?;
+    orch_store::write(conn, |tx| v4::insert_blueprint(tx, &row))?;
+    Ok(stored)
+}
+
+/// Load a [`Blueprint`] for `ux_query("blueprint", {goal_id, version?})`.
+///
+/// Returns `Ok(None)` on schema < 4, missing row, or invalid `version <= 0`.
+///
+/// # Errors
+/// Returns [`BlueprintError::Invalid`] on malformed `goal_id`, or [`BlueprintError::Store`] on
+/// SQLite errors.
+pub fn load_blueprint(
+    conn: &Connection,
+    goal_id: &str,
+    version: Option<i64>,
+) -> Result<Option<Blueprint>, BlueprintError> {
+    parse_canonical_id(goal_id, Some(Kind::Goal))
+        .map_err(|_| BlueprintError::Invalid("invalid goal_id"))?;
+    if let Some(v) = version
+        && v <= 0
+    {
+        return Err(BlueprintError::Invalid("blueprint version must be >= 1"));
+    }
+    if orch_store::user_version(conn)? < 4 {
+        return Ok(None);
+    }
+    let row = match version {
+        Some(v) => v4::get_blueprint(conn, goal_id, v)?,
+        None => v4::latest_blueprint(conn, goal_id)?,
+    };
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let Some(bp) = row_to_blueprint(&row) else {
+        return Ok(None);
+    };
+    Ok(valid_blueprint(&bp).then_some(bp))
+}
+
+/// Confirm the latest blueprint version for `goal_id` after verifying `expect.blueprint` CAS and
+/// zero engine violations, transitioning the goal phase to `"preparing"`.
+///
+/// # Errors
+/// Returns [`BlueprintError`] on invalid inputs, schema < 4, or SQLite errors.
+pub fn confirm_blueprint(
+    conn: &mut Connection,
+    goal_id: &str,
+    expect: &BlueprintRef,
+    confirmed_by: &str,
+    now: f64,
+) -> Result<ConfirmBlueprintOutcome, BlueprintError> {
+    parse_canonical_id(goal_id, Some(Kind::Goal))
+        .map_err(|_| BlueprintError::Invalid("invalid goal_id"))?;
+    if expect.goal_id != goal_id {
+        return Err(BlueprintError::Invalid("blueprint expect goal_id mismatch"));
+    }
+    if confirmed_by.trim().is_empty() || !now.is_finite() {
+        return Err(BlueprintError::Invalid("invalid confirmation metadata"));
+    }
+    if orch_store::user_version(conn)? < 4 {
+        return Err(BlueprintError::Invalid(
+            "blueprints require schema version 4",
+        ));
+    }
+    let Some(mut latest) = load_blueprint(conn, goal_id, None)? else {
+        return Ok(ConfirmBlueprintOutcome::NotFound);
+    };
+    if latest.version != expect.version || latest.hash != expect.hash {
+        return Ok(ConfirmBlueprintOutcome::Stale);
+    }
+    let violations = validate_blueprint(&latest);
+    if !violations.is_empty() {
+        return Ok(ConfirmBlueprintOutcome::Violations(violations));
+    }
+    if latest.confirmed.is_none() {
+        orch_store::write(conn, |tx| {
+            let _ = v4::confirm_blueprint(tx, goal_id, latest.version, confirmed_by, now)?;
+            v4::set_goal_phase(tx, goal_id, "preparing", now)?;
+            Ok(())
+        })?;
+        latest.confirmed = Some(ConfirmInfo {
+            at: now,
+            by: confirmed_by.to_owned(),
+        });
+    }
+    latest.violations.clear();
+    Ok(ConfirmBlueprintOutcome::Confirmed(Box::new(latest)))
+}
+
+/// Change the active playbook on the latest unconfirmed blueprint (`ActionParams::BlueprintSetPlaybook`),
+/// storing `version + 1` with aligned milestone roles, recomputed hash, and fresh violations.
+///
+/// # Errors
+/// Returns [`BlueprintError`] on invalid inputs, schema < 4, or SQLite errors.
+pub fn set_playbook(
+    conn: &mut Connection,
+    goal_id: &str,
+    expect: &BlueprintRef,
+    playbook: PlaybookKind,
+    reason: MessageRef,
+    now: f64,
+) -> Result<UpdateBlueprintOutcome, BlueprintError> {
+    parse_canonical_id(goal_id, Some(Kind::Goal))
+        .map_err(|_| BlueprintError::Invalid("invalid goal_id"))?;
+    if expect.goal_id != goal_id {
+        return Err(BlueprintError::Invalid("blueprint expect goal_id mismatch"));
+    }
+    if !now.is_finite() {
+        return Err(BlueprintError::Invalid("now must be finite"));
+    }
+    if orch_store::user_version(conn)? < 4 {
+        return Err(BlueprintError::Invalid(
+            "blueprints require schema version 4",
+        ));
+    }
+    let Some(latest) = load_blueprint(conn, goal_id, None)? else {
+        return Ok(UpdateBlueprintOutcome::NotFound);
+    };
+    if latest.confirmed.is_some() || latest.version != expect.version || latest.hash != expect.hash
+    {
+        return Ok(UpdateBlueprintOutcome::Stale);
+    }
+    let mut next = latest;
+    next.version += 1;
+    next.playbook = playbook;
+    next.playbook_reason = reason;
+    next.playbook_auto = false;
+    next.created_at = now;
+    next.confirmed = None;
+    if let Some(tmpl) = playbooks::template(playbook) {
+        if !tmpl.arena {
+            next.arena = None;
+        }
+        for m in &mut next.contracts.work.milestones {
+            if let Some(role) = tmpl.role(m.milestone) {
+                m.role = role;
+            }
+        }
+    }
+    next.hash = canonical_blueprint_hash(&next)?;
+    next.violations = validate_blueprint(&next);
+    let row = blueprint_to_row(&next)?;
+    orch_store::write(conn, |tx| v4::insert_blueprint(tx, &row))?;
+    Ok(UpdateBlueprintOutcome::Updated(Box::new(next)))
+}
+
+fn blueprint_to_row(bp: &Blueprint) -> Result<BlueprintRow, BlueprintError> {
+    let quality = QualityPayload {
+        playbook: bp.playbook,
+        playbook_reason: bp.playbook_reason.clone(),
+        playbook_auto: bp.playbook_auto,
+        arena: bp.arena.clone(),
+        guardrails: bp.guardrails.clone(),
+        layers: bp.layers.clone(),
+        states: bp.states.clone(),
+        transitions: bp.transitions.clone(),
+        eta: bp.eta.clone(),
+    };
+    let skeleton: Vec<Value> = bp
+        .skeleton
+        .iter()
+        .map(serde_json::to_value)
+        .collect::<Result<_, _>>()
+        .map_err(|_| BlueprintError::Invalid("invalid skeleton"))?;
+    let mut field_origins = BTreeMap::new();
+    for (k, v) in &bp.field_origins {
+        field_origins.insert(
+            k.clone(),
+            serde_json::to_value(v)
+                .map_err(|_| BlueprintError::Invalid("invalid field_origins"))?,
+        );
+    }
+    let violations: Vec<Value> = bp
+        .violations
+        .iter()
+        .map(serde_json::to_value)
+        .collect::<Result<_, _>>()
+        .map_err(|_| BlueprintError::Invalid("invalid violations"))?;
+    let applied_skills: Vec<Value> = bp
+        .applied_skills
+        .iter()
+        .map(|s| Value::String(s.clone()))
+        .collect();
+    let origin = serde_json::to_value(bp.origin)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .ok_or(BlueprintError::Invalid("invalid origin"))?;
+    Ok(BlueprintRow {
+        goal_id: bp.goal_id.clone(),
+        version: bp.version,
+        hash: bp.hash.clone(),
+        form: bp.form.as_str().to_owned(),
+        form_label: bp
+            .form_label
+            .as_ref()
+            .map(serde_json::to_value)
+            .transpose()
+            .map_err(|_| BlueprintError::Invalid("invalid form_label"))?,
+        approval_mode: bp.approval_mode.as_str().to_owned(),
+        summary: serde_json::to_value(&bp.summary)
+            .map_err(|_| BlueprintError::Invalid("invalid summary"))?,
+        contracts: serde_json::to_value(&bp.contracts)
+            .map_err(|_| BlueprintError::Invalid("invalid contracts"))?,
+        skeleton,
+        field_origins,
+        quality: serde_json::to_value(&quality)
+            .map_err(|_| BlueprintError::Invalid("invalid quality payload"))?,
+        violations,
+        applied_skills,
+        origin,
+        made_by: bp
+            .made_by
+            .as_ref()
+            .map(serde_json::to_value)
+            .transpose()
+            .map_err(|_| BlueprintError::Invalid("invalid made_by"))?,
+        confirmed_at: bp.confirmed.as_ref().map(|c| c.at),
+        confirmed_by: bp.confirmed.as_ref().map(|c| c.by.clone()),
+        created_at: bp.created_at,
+    })
+}
+
+fn row_to_blueprint(row: &BlueprintRow) -> Option<Blueprint> {
+    let form: ArtifactForm = serde_json::from_value(Value::String(row.form.clone())).ok()?;
+    let form_label: Option<DisplayText> = row
+        .form_label
+        .as_ref()
+        .map(|v| serde_json::from_value(v.clone()))
+        .transpose()
+        .ok()?;
+    let approval_mode: ApprovalMode =
+        serde_json::from_value(Value::String(row.approval_mode.clone())).ok()?;
+    let summary: FreeDesign = serde_json::from_value(row.summary.clone()).ok()?;
+    let contracts: CommonContracts = serde_json::from_value(row.contracts.clone()).ok()?;
+    let skeleton: Vec<SkeletonEntry> = row
+        .skeleton
+        .iter()
+        .map(|v| serde_json::from_value(v.clone()))
+        .collect::<Result<_, _>>()
+        .ok()?;
+    let mut field_origins = BTreeMap::new();
+    for (k, v) in &row.field_origins {
+        field_origins.insert(k.clone(), serde_json::from_value(v.clone()).ok()?);
+    }
+    let quality: QualityPayload = serde_json::from_value(row.quality.clone()).ok()?;
+    let violations: Vec<Violation> = row
+        .violations
+        .iter()
+        .map(|v| serde_json::from_value(v.clone()))
+        .collect::<Result<_, _>>()
+        .ok()?;
+    let applied_skills: Vec<String> = row
+        .applied_skills
+        .iter()
+        .map(|v| v.as_str().map(str::to_owned))
+        .collect::<Option<_>>()?;
+    let origin: TextOrigin = serde_json::from_value(Value::String(row.origin.clone())).ok()?;
+    let made_by: Option<ModelInfo> = row
+        .made_by
+        .as_ref()
+        .map(|v| serde_json::from_value(v.clone()))
+        .transpose()
+        .ok()?;
+    let confirmed = match (row.confirmed_at, &row.confirmed_by) {
+        (Some(at), Some(by)) if at.is_finite() && !by.trim().is_empty() => {
+            Some(ConfirmInfo { at, by: by.clone() })
+        }
+        (None, None) => None,
+        _ => return None,
+    };
+    Some(Blueprint {
+        goal_id: row.goal_id.clone(),
+        version: row.version,
+        hash: row.hash.clone(),
+        form,
+        form_label,
+        summary,
+        contracts,
+        skeleton,
+        approval_mode,
+        playbook: quality.playbook,
+        playbook_reason: quality.playbook_reason,
+        playbook_auto: quality.playbook_auto,
+        arena: quality.arena,
+        guardrails: quality.guardrails,
+        layers: quality.layers,
+        states: quality.states,
+        transitions: quality.transitions,
+        origin,
+        made_by,
+        created_at: row.created_at,
+        confirmed,
+        violations,
+        field_origins,
+        eta: quality.eta,
+        applied_skills,
+    })
+}
+
+fn normalize_zone_prefix(raw: &str) -> Option<String> {
+    let mut s = raw.trim().replace('\\', "/");
+    while let Some(rest) = s.strip_prefix("./") {
+        s = rest.to_owned();
+    }
+    loop {
+        if let Some(rest) = s.strip_suffix("/**") {
+            s = rest.to_owned();
+        } else if let Some(rest) = s.strip_suffix("/*") {
+            s = rest.to_owned();
+        } else if let Some(rest) = s.strip_suffix('/') {
+            s = rest.to_owned();
+        } else {
+            break;
+        }
+    }
+    let trimmed = s.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+fn paths_overlap(a: &str, b: &str) -> bool {
+    let (Some(na), Some(nb)) = (normalize_zone_prefix(a), normalize_zone_prefix(b)) else {
+        return false;
+    };
+    na == nb
+        || na
+            .strip_prefix(&nb)
+            .is_some_and(|rest| rest.starts_with('/'))
+        || nb
+            .strip_prefix(&na)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use orch_contract::WorkZone;
+
+    const NOW: f64 = 1_765_400_000.0;
+
+    fn scenario_blueprint(raw_json: &str) -> Blueprint {
+        let parsed: Value = serde_json::from_str(raw_json).unwrap();
+        for item in parsed["script"].as_array().unwrap() {
+            if let Some(bp_val) = item["event"]["session"].get("blueprint")
+                && !bp_val.is_null()
+            {
+                return serde_json::from_value(bp_val.clone()).unwrap();
+            }
+        }
+        panic!("scenario contained no blueprint");
+    }
+
+    fn setup_db() -> (tempfile::TempDir, Connection) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = orch_store::open(dir.path().join("orch.db")).unwrap();
+        orch_store::migrate(&mut conn).unwrap();
+        orch_store::write(&mut conn, |tx| {
+            tx.execute(
+                "INSERT INTO repos (id, source_path, canonical_path, default_branch, created_at) \
+                 VALUES ('R1', '/tmp/src', '/tmp/can', 'main', ?1)",
+                [NOW - 100.0],
+            )?;
+            orch_store::work::insert_goal(
+                tx,
+                &orch_store::work::NewGoal {
+                    id: "G1",
+                    repo_id: "R1",
+                    prompt: "demo goal",
+                    state: "active",
+                    milestone: None,
+                    allowed_effects: &[],
+                    created_at: Some(NOW - 50.0),
+                },
+                NOW - 50.0,
+            )?;
+            v4::set_goal_phase(tx, "G1", "blueprint", NOW - 50.0)
+        })
+        .unwrap();
+        (dir, conn)
+    }
+
+    #[test]
+    fn roundtrip_save_load_stale_confirm_and_confirm_on_s1_web_scenario() {
+        let (_dir, mut conn) = setup_db();
+        let mut bp = scenario_blueprint(include_str!("../../../orch-mock/scenarios/s1_web.json"));
+        bp.hash.clear();
+        assert!(validate_blueprint(&bp).is_empty());
+
+        let saved = save_blueprint(&mut conn, &bp).unwrap();
+        assert!(saved.hash.starts_with("sha256:"));
+        assert!(valid_blueprint(&saved));
+
+        let loaded = load_blueprint(&conn, "G1", None).unwrap().unwrap();
+        assert_eq!(loaded, saved);
+        let by_ver = load_blueprint(&conn, "G1", Some(1)).unwrap().unwrap();
+        assert_eq!(by_ver, saved);
+
+        // Wrong hash -> Stale.
+        let stale = confirm_blueprint(
+            &mut conn,
+            "G1",
+            &BlueprintRef {
+                goal_id: "G1".into(),
+                version: 1,
+                hash: "sha256:wrong".into(),
+            },
+            "human",
+            NOW + 1.0,
+        )
+        .unwrap();
+        assert_eq!(stale, ConfirmBlueprintOutcome::Stale);
+
+        // Matching version + hash -> Confirmed + phase moved to preparing.
+        let ok = confirm_blueprint(
+            &mut conn,
+            "G1",
+            &BlueprintRef {
+                goal_id: "G1".into(),
+                version: saved.version,
+                hash: saved.hash.clone(),
+            },
+            "human",
+            NOW + 2.0,
+        )
+        .unwrap();
+        let ConfirmBlueprintOutcome::Confirmed(confirmed) = ok else {
+            panic!("expected Confirmed, got {ok:?}");
+        };
+        assert!(confirmed.confirmed.is_some());
+        let meta = v4::get_goal_v4_meta(&conn, "G1").unwrap().unwrap();
+        assert_eq!(meta.phase, "preparing");
+    }
+
+    #[test]
+    fn detects_zone_overlap_bugfix_repro_arena_and_state_violations_and_blocks_confirm() {
+        let (_dir, mut conn) = setup_db();
+        let mut bp = scenario_blueprint(include_str!("../../../orch-mock/scenarios/s1_web.json"));
+        bp.playbook = PlaybookKind::Bugfix;
+        bp.contracts.verification.checks.clear();
+        bp.contracts.work.zones = vec![
+            WorkZone {
+                zone_id: "z1".into(),
+                name: DisplayText::new("API", TextOrigin::Model),
+                owns_paths: vec!["src/api/**".into()],
+            },
+            WorkZone {
+                zone_id: "z2".into(),
+                name: DisplayText::new("Places", TextOrigin::Model),
+                owns_paths: vec!["src/api/places.rs".into()],
+            },
+        ];
+        bp.states = vec!["idle".into(), "idle".into()];
+        bp.transitions = vec![StateEdge {
+            src: "idle".into(),
+            dst: "missing".into(),
+            required: true,
+        }];
+        bp.hash.clear();
+
+        let saved = save_blueprint(&mut conn, &bp).unwrap();
+        let codes: Vec<&str> = saved.violations.iter().map(|v| v.code.as_str()).collect();
+        assert!(codes.contains(&"zones_overlap"), "codes={codes:?}");
+        assert!(codes.contains(&"bugfix_needs_repro"), "codes={codes:?}");
+        assert!(codes.contains(&"state_name"), "codes={codes:?}");
+        assert!(
+            codes.contains(&"transition_unknown_state"),
+            "codes={codes:?}"
+        );
+
+        let res = confirm_blueprint(
+            &mut conn,
+            "G1",
+            &BlueprintRef {
+                goal_id: "G1".into(),
+                version: saved.version,
+                hash: saved.hash.clone(),
+            },
+            "human",
+            NOW + 1.0,
+        )
+        .unwrap();
+        assert!(matches!(res, ConfirmBlueprintOutcome::Violations(v) if !v.is_empty()));
+    }
+
+    #[test]
+    fn set_playbook_bumps_version_aligns_milestones_and_clears_disallowed_arena() {
+        let (_dir, mut conn) = setup_db();
+        let mut bp = scenario_blueprint(include_str!("../../../orch-mock/scenarios/s1_web.json"));
+        bp.hash.clear();
+        let saved = save_blueprint(&mut conn, &bp).unwrap();
+
+        let updated = set_playbook(
+            &mut conn,
+            "G1",
+            &BlueprintRef {
+                goal_id: "G1".into(),
+                version: saved.version,
+                hash: saved.hash.clone(),
+            },
+            PlaybookKind::Feature,
+            MessageRef {
+                key: MessageKey::PlaybookFeature,
+                args: BTreeMap::new(),
+                text_args: BTreeMap::new(),
+            },
+            NOW + 5.0,
+        )
+        .unwrap();
+        let UpdateBlueprintOutcome::Updated(v2) = updated else {
+            panic!("expected Updated, got {updated:?}");
+        };
+        assert_eq!(v2.version, 2);
+        assert_eq!(v2.playbook, PlaybookKind::Feature);
+        assert!(!v2.playbook_auto);
+        assert!(v2.arena.is_none());
+        assert_ne!(v2.hash, saved.hash);
+
+        // Old version 1 confirm is now Stale.
+        let stale = confirm_blueprint(
+            &mut conn,
+            "G1",
+            &BlueprintRef {
+                goal_id: "G1".into(),
+                version: 1,
+                hash: saved.hash,
+            },
+            "human",
+            NOW + 6.0,
+        )
+        .unwrap();
+        assert_eq!(stale, ConfirmBlueprintOutcome::Stale);
+    }
+}
