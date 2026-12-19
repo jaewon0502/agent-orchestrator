@@ -12,11 +12,26 @@ use std::thread;
 use std::time::Duration;
 
 use super::runner::{
-    Git, GitError, GitNote, absolute, kill_group, new_session, returncode, wait_exited,
+    Git, GitError, GitNote, STDERR_TAIL_CHARS, absolute, kill_group, new_session, returncode,
+    wait_exited,
 };
 
 /// How much of stderr a successful stream hands to `stderr_sink` (warnings).
 const SINK_BYTES: u64 = 1 << 20;
+
+/// Bytes of stderr a failed stream reads back, from the end: enough that its [`GitError`] keeps
+/// the same last [`STDERR_TAIL_CHARS`] characters as from the whole file, however large.
+///
+/// Lossy UTF-8 decoding splits bytes into tokens (a character, or one replacement for an
+/// invalid run) whose bytes after the first are all continuation bytes (`0x80..=0xBF`), and
+/// it picks each token from the bytes at and after its start only. A cut falls inside at most
+/// one token of the whole file's decoding, which ends at most three bytes later; decoding from
+/// the cut turns each continuation byte before that end into one replacement and from there
+/// on decodes exactly as the whole file does. So at least `4 * STDERR_TAIL_CHARS - 3` of these
+/// bytes decode as in the whole file, and as a character takes at most four bytes they hold at
+/// least [`STDERR_TAIL_CHARS`] characters. One byte fewer is not enough: cut one byte into a
+/// four-byte character, it leaves `STDERR_TAIL_CHARS - 1` of them.
+const ERR_TAIL_BYTES: u64 = 4 * STDERR_TAIL_CHARS as u64;
 
 /// Options of one [`Git::stream`].
 #[derive(Clone, Debug, Default)]
@@ -199,7 +214,7 @@ impl Git {
             return Err(E::from(GitError::new(
                 argv,
                 rc,
-                &read_all(&mut err_file),
+                &read_tail(&mut err_file),
                 None,
             )));
         }
@@ -211,10 +226,138 @@ impl Git {
     }
 }
 
-fn read_all(f: &mut File) -> Vec<u8> {
+/// The last [`ERR_TAIL_BYTES`] bytes of `f`, all of it when shorter.
+fn read_tail(f: &mut File) -> Vec<u8> {
     let mut buf = Vec::new();
-    if f.seek(SeekFrom::Start(0)).is_ok() {
-        let _ = f.read_to_end(&mut buf);
+    let from = f
+        .seek(SeekFrom::End(0))
+        .map(|len| len.saturating_sub(ERR_TAIL_BYTES));
+    if let Ok(from) = from
+        && f.seek(SeekFrom::Start(from)).is_ok()
+    {
+        let _ = f.by_ref().take(ERR_TAIL_BYTES).read_to_end(&mut buf);
     }
     buf
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::io::Write as _;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use super::super::runner::GitOptions;
+    use super::*;
+
+    fn kept(stderr: &[u8]) -> String {
+        GitError::new(Vec::new(), 1, stderr, None).stderr_tail
+    }
+
+    /// Several MiB of numbered lines of one-, two-, three- and four-byte characters.
+    fn lines(bytes: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut i = 0u64;
+        while out.len() < bytes {
+            out.extend_from_slice(format!("warning {i}: x\u{e9}\u{4e2d}\u{1f600}\n").as_bytes());
+            i += 1;
+        }
+        out
+    }
+
+    fn cases() -> Vec<Vec<u8>> {
+        let k = usize::try_from(ERR_TAIL_BYTES).unwrap();
+        let mut cases = vec![Vec::new(), b"  fatal: short\n\n".to_vec(), lines(3 << 20)];
+        let mut tail = lines(3 << 20);
+        tail.extend_from_slice("fatal: \u{1f600}".as_bytes());
+        cases.push(tail);
+        // Every width of character with the cut at every byte of it, around and far past K.
+        for unit in ["x", "\u{e9}", "\u{4e2d}", "\u{1f600}"] {
+            for shift in 0..4 {
+                for total in [k - 1, k, k + 1, k + 4, 1 << 20] {
+                    let mut b = "y".repeat(shift).into_bytes();
+                    while b.len() < total {
+                        b.extend_from_slice(unit.as_bytes());
+                    }
+                    cases.push(b.clone());
+                    b.truncate(b.len() - 1);
+                    cases.push(b.clone());
+                    b.extend_from_slice(b" \n");
+                    cases.push(b);
+                }
+            }
+        }
+        // Invalid bytes: runs of continuation bytes after a lead byte, and noise.
+        let mut run = "\u{1f600}".as_bytes().to_vec();
+        run.extend(std::iter::repeat_n(0x80, k + 7));
+        cases.push(run);
+        let mut x = 0x2545_f491_4f6c_dd1d_u64;
+        let noise: Vec<u8> = (0..3 << 20)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x.to_le_bytes()[0]
+            })
+            .collect();
+        cases.push(noise);
+        cases
+    }
+
+    #[test]
+    fn the_stderr_tail_read_from_the_end_is_the_tail_of_the_whole_file() {
+        for (i, case) in cases().iter().enumerate() {
+            let mut f = tempfile::tempfile().unwrap();
+            f.write_all(case).unwrap();
+            let got = read_tail(&mut f);
+            assert!(
+                got.len() as u64 <= ERR_TAIL_BYTES,
+                "case {i}: read {}",
+                got.len()
+            );
+            assert_eq!(kept(&got), kept(case), "case {i} of {} bytes", case.len());
+        }
+        // The bound is tight: one byte fewer, cut one byte into a four-byte character, differs.
+        let k = usize::try_from(ERR_TAIL_BYTES).unwrap();
+        let emoji = "\u{1f600}".repeat(STDERR_TAIL_CHARS + 8).into_bytes();
+        assert_ne!(kept(&emoji[emoji.len() - (k - 1)..]), kept(&emoji));
+    }
+
+    #[test]
+    fn a_git_that_fails_after_mibs_of_stderr_keeps_the_tail_of_all_of_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut stderr = lines(4 << 20);
+        stderr.extend_from_slice("fatal: \u{4e2d}\u{1f600} end".as_bytes());
+        let file = tmp.path().join("stderr");
+        fs::write(&file, &stderr).unwrap();
+        let fake = tmp.path().join("git");
+        fs::write(
+            &fake,
+            format!(
+                "#!/bin/sh\nfor a in \"$@\"; do last=$a; done\n\
+                 if [ \"$last\" = version ]; then echo 'git version 2.45.0'; exit 0; fi\n\
+                 cat '{}' >&2\nexit 3\n",
+                file.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+        let opts = GitOptions {
+            binary: Some(fake),
+            ..GitOptions::default()
+        };
+        let git = Git::new(&tmp.path().join("gitconfig"), opts).unwrap();
+        let err = git
+            .stream(&["status"], &Stream::default(), None, |pipe| {
+                io::copy(pipe.stdout(), &mut io::sink())
+                    .map_err(|e| pipe.error(b"", &e.to_string()))
+            })
+            .expect_err("git exited 3");
+        assert_eq!(err.returncode, 3);
+        assert!(
+            err.stderr_tail.ends_with("fatal: \u{4e2d}\u{1f600} end"),
+            "{}",
+            err.stderr_tail
+        );
+        assert_eq!(err.stderr_tail, kept(&stderr));
+    }
 }

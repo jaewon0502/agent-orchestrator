@@ -11,9 +11,10 @@ use std::ffi::OsString;
 use std::fs;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
 
 use orch_contract::{FolderInfo, FolderKind};
+
+use super::git::{self, Limits, Opts};
 
 /// Maximum entries read per directory when scanning for manifests and languages.
 const MAX_SCAN_ENTRIES: usize = 256;
@@ -206,7 +207,7 @@ pub fn inspect(raw_path: &str, guard: &FolderGuard) -> FolderInfo {
             return refused(display);
         }
         let default_branch = git_default_branch(&canon);
-        let dirty_files = git_dirty_files(&canon);
+        let dirty_files = git_dirty_files(&canon, git::STATUS);
         let (manifests, languages) = scan_project(&canon);
         return FolderInfo {
             path_display: display,
@@ -255,35 +256,27 @@ fn owned_by_current_user(meta: &fs::Metadata) -> bool {
     meta.uid() == euid
 }
 
-fn build_git_cmd(dir: &Path, args: &[&str]) -> Command {
-    let path_env = std::env::var_os("PATH").unwrap_or_else(|| OsString::from("/usr/bin:/bin"));
-    let mut cmd = Command::new("git");
-    cmd.env_clear()
-        .env("PATH", path_env)
-        .env("LC_ALL", "C")
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null());
-    cmd
-}
-
-fn git_cmd(dir: &Path, args: &[&str]) -> Option<Vec<u8>> {
-    let output = build_git_cmd(dir, args).output().ok()?;
-    output.status.success().then_some(output.stdout)
+/// Every Screen 0 git command only reads the person's folder: `--no-optional-locks` keeps
+/// `git status` from rewriting its index. `None` when git fails, runs past `limits.timeout` or
+/// prints past `limits.max_stdout` (see [`git::run`]).
+fn git_cmd(dir: &Path, args: &[&str], limits: Limits) -> Option<Vec<u8>> {
+    git::run(
+        dir,
+        args,
+        Opts {
+            limits,
+            read_only: true,
+            config: &[],
+        },
+    )
 }
 
 fn git_toplevel(dir: &Path) -> Option<PathBuf> {
-    let inside = git_cmd(dir, &["rev-parse", "--is-inside-work-tree"])?;
+    let inside = git_cmd(dir, &["rev-parse", "--is-inside-work-tree"], git::REF)?;
     if String::from_utf8_lossy(&inside).trim() != "true" {
         return None;
     }
-    let out = git_cmd(dir, &["rev-parse", "--show-toplevel"])?;
+    let out = git_cmd(dir, &["rev-parse", "--show-toplevel"], git::REF)?;
     let trimmed = String::from_utf8(out)
         .ok()?
         .trim_end_matches(['\r', '\n'])
@@ -295,49 +288,58 @@ fn git_toplevel(dir: &Path) -> Option<PathBuf> {
     }
 }
 
+/// A `--quiet` ref lookup: `Some(Some(stdout))` when git exits 0, `Some(None)` when it exits 1
+/// (no such ref), `None` when git fails in any other way, runs past its deadline or prints past
+/// its cap.
+fn git_lookup(dir: &Path, args: &[&str]) -> Option<Option<String>> {
+    let opts = Opts {
+        limits: git::REF,
+        read_only: true,
+        config: &[],
+    };
+    match git::outcome(dir, args, opts)? {
+        Ok(out) => Some(Some(String::from_utf8_lossy(&out).trim().to_owned())),
+        Err(1) => Some(None),
+        Err(_) => None,
+    }
+}
+
+/// What `origin/HEAD` names when it points at a commit, else the branch `HEAD` is on, else
+/// `main` or `master`. A ref git says is not there moves on to the next; a lookup that fails
+/// leaves the branch unknown (`None`), since moving on would name a lower-ranked branch.
 fn git_default_branch(dir: &Path) -> Option<String> {
-    if let Some(out) = git_cmd(
-        dir,
-        &["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"],
-    ) {
-        let full = String::from_utf8_lossy(&out).trim().to_owned();
-        if let Some(branch) = full.strip_prefix("refs/remotes/origin/")
-            && !branch.is_empty()
-            && git_cmd(
-                dir,
-                &[
-                    "rev-parse",
-                    "--verify",
-                    "--quiet",
-                    &format!("{full}^{{commit}}"),
-                ],
-            )
-            .is_some()
-        {
+    let origin_head = ["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"];
+    if let Some(full) = git_lookup(dir, &origin_head)?
+        && let Some(branch) = full.strip_prefix("refs/remotes/origin/")
+        && !branch.is_empty()
+    {
+        let commit = format!("{full}^{{commit}}");
+        if git_lookup(dir, &["rev-parse", "--verify", "--quiet", &commit])?.is_some() {
             return Some(branch.to_owned());
         }
     }
-    if let Some(out) = git_cmd(dir, &["symbolic-ref", "--quiet", "HEAD"]) {
-        let s = String::from_utf8_lossy(&out).trim().to_owned();
-        if let Some(branch) = s.strip_prefix("refs/heads/")
-            && !branch.is_empty()
-        {
-            return Some(branch.to_owned());
-        }
+    if let Some(head) = git_lookup(dir, &["symbolic-ref", "--quiet", "HEAD"])?
+        && let Some(branch) = head.strip_prefix("refs/heads/")
+        && !branch.is_empty()
+    {
+        return Some(branch.to_owned());
     }
     for candidate in ["main", "master"] {
         let full = format!("refs/heads/{candidate}");
-        if git_cmd(dir, &["show-ref", "--verify", "--quiet", &full]).is_some() {
+        if git_lookup(dir, &["show-ref", "--verify", "--quiet", &full])?.is_some() {
             return Some(candidate.to_owned());
         }
     }
     None
 }
 
-fn git_dirty_files(dir: &Path) -> Option<i64> {
+/// Changed and untracked paths of the work tree; `None` (unknown) when `git status` fails,
+/// runs past `limits.timeout` or lists more than `limits.max_stdout` bytes.
+fn git_dirty_files(dir: &Path, limits: Limits) -> Option<i64> {
     let out = git_cmd(
         dir,
         &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+        limits,
     )?;
     let mut count: i64 = 0;
     let mut iter = out.split(|&b| b == 0);
@@ -487,17 +489,20 @@ fn scan_extensions(dir: &Path, languages: &mut BTreeSet<String>) {
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
+    use std::process::Command;
+    use std::time::{Duration, Instant};
 
     fn run_git(dir: &Path, args: &[&str]) {
-        let status = build_git_cmd(dir, args)
-            .env("GIT_AUTHOR_NAME", "test")
-            .env("GIT_AUTHOR_EMAIL", "test@example.com")
-            .env("GIT_COMMITTER_NAME", "test")
-            .env("GIT_COMMITTER_EMAIL", "test@example.com")
-            .stdout(Stdio::null())
-            .status()
-            .unwrap();
-        assert!(status.success(), "git {args:?} failed");
+        let out = git::run(
+            dir,
+            args,
+            Opts {
+                limits: git::WHOLE_REPO,
+                read_only: true,
+                config: &["user.name=test", "user.email=test@example.com"],
+            },
+        );
+        assert!(out.is_some(), "git {args:?} failed");
     }
 
     fn guard_in(root: &Path) -> FolderGuard {
@@ -795,6 +800,77 @@ mod tests {
     }
 
     #[test]
+    fn a_ref_lookup_that_fails_leaves_the_default_branch_unknown_not_the_next_guess() {
+        for case in [
+            "origin-head-exits-128",
+            "origin-head-never-exits",
+            "show-ref-main-exits-128",
+        ] {
+            let fake = tempfile::tempdir().unwrap();
+            assert!(
+                git::testing::run_child_test(
+                    "phase0::folder::tests::child_default_branch_under_a_failing_git",
+                    fake.path(),
+                    case,
+                ),
+                "{case}: the child test failed"
+            );
+        }
+    }
+
+    /// The test above in a child process whose PATH starts with a fake git.
+    #[test]
+    fn child_default_branch_under_a_failing_git() {
+        let Some((fake, case)) = git::testing::child_case() else {
+            return;
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let guard = guard_in(tmp.path());
+        let repo = tmp.path().join("proj");
+        fs::create_dir_all(&repo).unwrap();
+        run_git(&repo, &["init", "-q", "-b", "main"]);
+        fs::write(repo.join("a.txt"), "a\n").unwrap();
+        run_git(&repo, &["add", "a.txt"]);
+        run_git(&repo, &["commit", "-q", "-m", "init"]);
+        run_git(&repo, &["branch", "master"]);
+        let words = match case.as_str() {
+            // origin/HEAD names main while HEAD is on another branch.
+            "origin-head-exits-128" | "origin-head-never-exits" => {
+                run_git(&repo, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+                let origin_head = ["refs/remotes/origin/HEAD", "refs/remotes/origin/main"];
+                run_git(&repo, &["symbolic-ref", origin_head[0], origin_head[1]]);
+                run_git(&repo, &["checkout", "-q", "-b", "feature"]);
+                "symbolic-ref --quiet refs/remotes/origin/HEAD"
+            }
+            // A detached HEAD with both main and master.
+            "show-ref-main-exits-128" => {
+                run_git(&repo, &["checkout", "-q", "--detach"]);
+                "show-ref --verify --quiet refs/heads/main"
+            }
+            other => panic!("unknown case {other}"),
+        };
+        let path = repo.to_str().unwrap();
+        let healthy = inspect(path, &guard);
+        assert_eq!(healthy.default_branch.as_deref(), Some("main"), "{case}");
+
+        let hang = case.ends_with("never-exits");
+        git::testing::fail_git(&fake, words, hang);
+        let deadline = Duration::from_secs(2);
+        let cap = hang.then(|| git::testing::cap_deadlines(deadline));
+        let started = Instant::now();
+        let failing = inspect(path, &guard);
+        let took = started.elapsed();
+        drop(cap);
+        git::testing::heal_git(&fake);
+        if hang {
+            assert!(took >= deadline, "{case}: returned after {took:?}");
+        }
+        assert_eq!(failing.kind, FolderKind::Git, "{case}: {failing:?}");
+        assert_eq!(failing.default_branch, None, "{case}: {failing:?}");
+        assert_eq!(inspect(path, &guard), healthy, "{case}");
+    }
+
+    #[test]
     fn refuses_parent_of_dangling_symlink_config_root_and_unreadable_git_repo() {
         use std::os::unix::fs::PermissionsExt;
 
@@ -844,5 +920,92 @@ mod tests {
         assert_eq!(info.kind, FolderKind::Plain);
         assert!(info.manifests.is_empty());
         assert_eq!(info.languages, vec!["python"]);
+    }
+
+    #[test]
+    fn dirty_count_is_unknown_when_status_prints_past_its_cap_or_never_exits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        run_git(&repo, &["init", "-q", "-b", "main"]);
+        for i in 0..20 {
+            fs::write(repo.join(format!("u{i:02}.txt")), "x\n").unwrap();
+        }
+        // Twenty `?? uNN.txt\0` records of 11 bytes: exactly 220 bytes fit, 219 do not.
+        assert_eq!(git_dirty_files(&repo, git::STATUS), Some(20));
+        let cap = |max_stdout| Limits {
+            max_stdout,
+            ..git::STATUS
+        };
+        assert_eq!(git_dirty_files(&repo, cap(220)), Some(20));
+        assert_eq!(git_dirty_files(&repo, cap(219)), None);
+
+        // A FIFO named .gitignore: git status blocks opening it, as no writer ever comes.
+        let fifo = repo.join(".gitignore");
+        git::testing::mkfifo(&fifo);
+        let _release = git::testing::release_fifo_after(&fifo, Duration::from_secs(20));
+        let limits = Limits {
+            timeout: Duration::from_secs(1),
+            ..git::STATUS
+        };
+        let started = Instant::now();
+        assert_eq!(git_dirty_files(&repo, limits), None);
+        let took = started.elapsed();
+        assert!(
+            took >= limits.timeout && took < limits.timeout + Duration::from_secs(8),
+            "returned after {took:?}"
+        );
+        assert_eq!(git::testing::running_with(tmp.path()), Vec::<String>::new());
+    }
+
+    #[test]
+    fn inspect_never_runs_the_fsmonitor_or_hooks_the_folder_config_names() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let guard = guard_in(tmp.path());
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        run_git(&repo, &["init", "-q", "-b", "main"]);
+        fs::write(repo.join("a.txt"), "a\n").unwrap();
+        run_git(&repo, &["add", "a.txt"]);
+        run_git(&repo, &["commit", "-q", "-m", "init"]);
+
+        let marker = tmp.path().join("ran.log");
+        let program = tmp.path().join("program.sh");
+        fs::write(
+            &program,
+            format!("#!/bin/sh\necho \"$0\" >> '{}'\nexit 1\n", marker.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+        let hooks = tmp.path().join("hooks");
+        fs::create_dir_all(&hooks).unwrap();
+        for hook in ["post-index-change", "reference-transaction"] {
+            symlink(&program, hooks.join(hook)).unwrap();
+        }
+        let program = program.to_str().unwrap();
+        run_git(&repo, &["config", "core.fsmonitor", program]);
+        run_git(
+            &repo,
+            &["config", "core.hooksPath", hooks.to_str().unwrap()],
+        );
+        // A stale mtime makes git status refresh the index, which asks the fsmonitor.
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .open(repo.join("a.txt"))
+            .unwrap();
+        file.set_modified(std::time::SystemTime::now() - Duration::from_secs(3600))
+            .unwrap();
+        drop(file);
+
+        let info = inspect(repo.to_str().unwrap(), &guard);
+        assert_eq!(info.kind, FolderKind::Git, "{info:?}");
+        assert_eq!(info.dirty_files, Some(0));
+        assert!(
+            !marker.exists(),
+            "folder config ran: {:?}",
+            fs::read_to_string(&marker)
+        );
     }
 }
