@@ -5,12 +5,14 @@
 //! (severity high → warn → info, then check table order, then `clis` order) and whose
 //! high-severity actionable findings map 1:1 to onboarding [`Blocker`] rows.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
+use orch_contract::ids::{Kind, parse_id};
 use orch_contract::{
     Blocker, CliDetect, DOCTOR_CHECKS, DockerDetect, DoctorFinding, DoctorReport, Level, LimitRow,
     LoginState, MessageKey, MessageRef, PersonalSkill, Scalar,
 };
+use orch_store::{Connection, StoreError, v4};
 
 use crate::gitops::{MIN_GIT_VERSION, fmt_version};
 
@@ -247,6 +249,153 @@ pub fn blockers(findings: &[DoctorFinding]) -> Vec<Blocker> {
             })
         })
         .collect()
+}
+
+fn valid_cli(cli: &CliDetect) -> bool {
+    !cli.harness.trim().is_empty()
+        && !cli.harness.chars().any(char::is_control)
+        && cli.model_tiers.is_none_or(|n| n >= 0)
+}
+
+fn valid_skills(skills: &[PersonalSkill]) -> bool {
+    let mut seen = HashSet::new();
+    skills.iter().all(|s| {
+        parse_id(&s.skill_id, Some(Kind::Skill)).is_ok_and(|(_, n)| seen.insert(n))
+            && s.size_bytes >= 0
+            && s.sha256.len() == 64
+            && s.sha256.bytes().all(|b| b.is_ascii_hexdigit())
+    })
+}
+
+fn valid_findings(report: &DoctorReport) -> bool {
+    let mut previous = None;
+    let mut seen = BTreeSet::new();
+    for finding in &report.findings {
+        let code = finding.code.as_str();
+        let Some((index, check)) = DOCTOR_CHECKS
+            .iter()
+            .enumerate()
+            .find(|(_, c)| c.code == code)
+        else {
+            return false;
+        };
+        let message = &finding.message;
+        if finding.level != check.level
+            || finding.fix.is_some() != check.has_fix
+            || message.key.as_str().strip_prefix("onboard.check.") != Some(code)
+            || !message.text_args.is_empty()
+            || !message
+                .args
+                .keys()
+                .map(String::as_str)
+                .eq(message.key.args().iter().copied())
+            || finding.fix.as_ref().is_some_and(|fix| {
+                fix.key.as_str().strip_prefix("onboard.fix.") != Some(code)
+                    || fix.args != message.args
+                    || !fix.text_args.is_empty()
+            })
+        {
+            return false;
+        }
+        let cli_index = match (&finding.subject, message.args.get("harness")) {
+            (None, None) => None,
+            (Some(id), Some(Scalar::Str(harness))) if id == harness => {
+                let Some((i, cli)) = report
+                    .clis
+                    .iter()
+                    .enumerate()
+                    .find(|(_, cli)| &cli.harness == id)
+                else {
+                    return false;
+                };
+                if let Some(version) = message.args.get("version")
+                    && !matches!(version, Scalar::Str(v) if cli.version.as_ref() == Some(v))
+                {
+                    return false;
+                }
+                Some(i)
+            }
+            _ => return false,
+        };
+        let account = match message.args.get("account") {
+            Some(Scalar::Str(id)) if !id.trim().is_empty() => Some(id),
+            Some(_) => return false,
+            None => None,
+        };
+        let order = (index, cli_index);
+        if previous.is_some_and(|last| last > order) || !seen.insert((order, account)) {
+            return false;
+        }
+        previous = Some(order);
+    }
+    report.git_ok != report.findings.iter().any(|f| f.code == "git_missing")
+}
+
+/// Validate that `report` satisfies every contract invariant checked by the TUI
+/// (`orch-tui/src/link/doctor.rs`).
+#[must_use]
+pub fn valid_report(report: &DoctorReport) -> bool {
+    report.at.is_finite()
+        && report.clis.iter().all(valid_cli)
+        && report
+            .docker
+            .memory_gib
+            .is_none_or(|n| n.is_finite() && n >= 0.0)
+        && valid_skills(&report.skills)
+        && valid_findings(report)
+}
+
+/// Load the last persisted [`DoctorReport`] from `kv` (`doctor:last_report`) on schema 4.
+///
+/// Returns `Ok(None)` on schema 1–3 databases, when no report has been stored yet, or when
+/// the stored JSON payload is malformed or fails [`valid_report`] (isolating single-key JSON
+/// corruption while propagating SQLite errors).
+///
+/// # Errors
+/// Propagates SQLite database errors.
+pub fn load_last_report(conn: &Connection) -> Result<Option<DoctorReport>, StoreError> {
+    if orch_store::user_version(conn)? < 4 {
+        return Ok(None);
+    }
+    let mut stmt = conn.prepare("SELECT value FROM kv WHERE key = ?1")?;
+    let mut rows = stmt.query([v4::KV_DOCTOR_LAST_REPORT])?;
+    let Some(row) = rows.next()? else {
+        return Ok(None);
+    };
+    let raw: String = row.get(0)?;
+    let Ok(report) = serde_json::from_str::<DoctorReport>(&raw) else {
+        return Ok(None);
+    };
+    Ok(valid_report(&report).then_some(report))
+}
+
+/// Validate and persist `report` into `kv` (`doctor:last_report`) on schema 4.
+///
+/// # Errors
+/// Returns [`StoreError::Invalid`] if `now` is non-finite, `report` fails [`valid_report`],
+/// or the database is below schema 4; propagates SQLite errors.
+pub fn save_last_report(
+    conn: &mut Connection,
+    report: &DoctorReport,
+    now: f64,
+) -> Result<(), StoreError> {
+    if !now.is_finite() {
+        return Err(StoreError::Invalid(
+            "doctor report timestamp must be finite",
+        ));
+    }
+    if !valid_report(report) {
+        return Err(StoreError::Invalid(
+            "doctor report failed contract validation",
+        ));
+    }
+    if orch_store::user_version(conn)? < 4 {
+        return Err(StoreError::Invalid(
+            "doctor:last_report requires schema version 4",
+        ));
+    }
+    let value = serde_json::to_value(report).map_err(|_| StoreError::Invalid("bad doctor json"))?;
+    orch_store::write(conn, |tx| v4::set_doctor_last_report(tx, &value, now))
 }
 
 #[cfg(test)]

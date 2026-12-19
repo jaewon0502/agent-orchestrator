@@ -37,8 +37,8 @@ use std::time::{Duration, Instant};
 use orch_contract::ids::{Kind, parse_canonical_id};
 use orch_contract::{
     ActionParams, ActionRequest, ActionResponse, ActionStatus, Briefing, ConfirmState,
-    JudgeDiversity, LeaseState, MessageKey, MessageRef, RoleRouteView, SettingChange, SettingsView,
-    UxEvent,
+    DoctorReport, JudgeDiversity, LeaseState, MessageKey, MessageRef, RoleRouteView, SettingChange,
+    SettingsView, UxEvent,
 };
 use orch_store::Connection;
 use serde_json::{Map, Value};
@@ -47,12 +47,14 @@ use super::confirm::{Admit, Ask, ConfirmGate, request_hash};
 use super::server::{EventSource, Handler, PeerContext};
 use super::wire::{ErrorCode, WireError};
 use crate::manager::apply::ApplyFailure;
+use crate::phase0::folder::{FolderGuard, inspect as inspect_folder};
 use crate::policy::control::{ControlConfig, JUDGED_ROLES};
 use crate::policy::schema::Policy;
 use crate::router::Diversity;
 use crate::uxview::briefing::{
     DEFAULT_BRIEFINGS_LIMIT, MAX_CACHED_BRIEFINGS, decode_raw_briefing, load_recent_briefings,
 };
+use crate::uxview::doctor::load_last_report as load_doctor_report;
 use crate::uxview::settings::{
     SettingsInputs, op_label as setting_op_label, promote_pending, refusal as setting_refusal,
     setting_change, settings_view, subscription_vendors,
@@ -177,6 +179,12 @@ pub struct Board {
     /// plus the published `rowid` watermark and DB path for bounded point-lookup fallback.
     /// Lock after `Board::feed` whenever both are taken.
     briefings: Mutex<Option<BriefingsCache>>,
+    /// Latest validated `doctor:last_report` from schema 4 `kv`, refreshed with [`Self::feed`].
+    /// `None` before first publish; `Some(None)` when no valid report is stored.
+    /// Lock after `Board::feed` whenever both are taken.
+    doctor: Mutex<Option<Option<DoctorReport>>>,
+    /// Forbidden roots and user home used to classify paths for `ux_query("folder")`.
+    folder_guard: FolderGuard,
 }
 
 struct BriefingsCache {
@@ -420,6 +428,11 @@ impl Default for Board {
             stop_file: Mutex::new(()),
             control: None,
             briefings: Mutex::default(),
+            doctor: Mutex::default(),
+            folder_guard: FolderGuard {
+                forbidden_roots: Vec::new(),
+                home: std::env::var_os("HOME").map(PathBuf::from),
+            },
         }
     }
 }
@@ -441,15 +454,33 @@ impl Board {
     /// gives it for `[ui] locale = "auto"`: every [`Self::publish`] reads both again.
     #[must_use]
     pub fn reading(dir: PathBuf, lang: Option<String>) -> Self {
-        Self {
+        let mut board = Self {
             control: Some(Control {
-                dir,
+                dir: dir.clone(),
                 lang,
                 shown: Mutex::default(),
                 settings: Mutex::default(),
             }),
             ..Self::default()
+        };
+        board.folder_guard.forbidden_roots.push(dir);
+        board
+    }
+
+    /// Replace the [`FolderGuard`] used by `ux_query("folder")`.
+    #[must_use]
+    pub fn with_folder_guard(mut self, guard: FolderGuard) -> Self {
+        self.folder_guard = guard;
+        self
+    }
+
+    /// Add one forbidden root (such as the installation's state root) to `ux_query("folder")`.
+    #[must_use]
+    pub fn with_forbidden_root(mut self, root: PathBuf) -> Self {
+        if !self.folder_guard.forbidden_roots.contains(&root) {
+            self.folder_guard.forbidden_roots.push(root);
         }
+        self
     }
 
     /// The control folder this board's manager applies, if any.
@@ -491,6 +522,7 @@ impl Board {
             None => facts,
         };
         let (recent, max_rowid) = load_recent_briefings(conn)?;
+        let doctor = load_doctor_report(conn)?;
         let db_path = conn.path().filter(|p| !p.is_empty()).map(PathBuf::from);
         let mut feed = lock(&self.feed);
         let sent = match feed.as_mut() {
@@ -509,6 +541,7 @@ impl Board {
             max_rowid,
             db_path,
         });
+        *lock(&self.doctor) = Some(doctor);
         if sent > 0 {
             *lock(&self.sent) = Instant::now();
         }
@@ -941,6 +974,19 @@ fn full_stop(req: &ActionRequest) -> bool {
         && matches!(&req.params, ActionParams::Stop { scope, target: None } if scope == "all")
 }
 
+fn parse_folder_path_arg(args: &Map<String, Value>) -> Result<&str, WireError> {
+    if args.len() != 1 {
+        return Err(WireError::new(ErrorCode::BadRequest));
+    }
+    let Some(Value::String(path)) = args.get("path") else {
+        return Err(WireError::new(ErrorCode::BadRequest));
+    };
+    if path.trim().is_empty() || path.contains('\0') {
+        return Err(WireError::new(ErrorCode::BadRequest));
+    }
+    Ok(path.as_str())
+}
+
 fn parse_briefing_id_arg(args: &Map<String, Value>) -> Result<&str, WireError> {
     if args.len() != 1 {
         return Err(WireError::new(ErrorCode::BadRequest));
@@ -1115,6 +1161,32 @@ impl Handler for EngineHandler {
                     .ok_or_else(|| WireError::new(ErrorCode::Busy))?;
                 let page: Vec<&Briefing> = cache.recent.iter().take(limit).collect();
                 serde_json::to_value(page).map_err(|_| WireError::new(ErrorCode::Internal))
+            }
+            "folder" => {
+                let path = parse_folder_path_arg(args)?;
+                if feed.is_none() {
+                    return Err(WireError::new(ErrorCode::Busy));
+                }
+                // Release `feed` before filesystem and git inspection.
+                drop(feed);
+                let info = inspect_folder(path, &self.board.folder_guard);
+                serde_json::to_value(info).map_err(|_| WireError::new(ErrorCode::Internal))
+            }
+            "doctor" => {
+                if !args.is_empty() {
+                    return Err(WireError::new(ErrorCode::BadRequest));
+                }
+                if feed.is_none() {
+                    return Err(WireError::new(ErrorCode::Busy));
+                }
+                let cached = lock(&self.board.doctor);
+                let slot = cached
+                    .as_ref()
+                    .ok_or_else(|| WireError::new(ErrorCode::Busy))?;
+                let report = slot
+                    .as_ref()
+                    .ok_or_else(|| WireError::new(ErrorCode::NotFound))?;
+                serde_json::to_value(report).map_err(|_| WireError::new(ErrorCode::Internal))
             }
             _ => Err(WireError::new(ErrorCode::NotFound)),
         }
@@ -3899,5 +3971,181 @@ mod tests {
             assert_eq!(resp.status, ActionStatus::Rejected);
             assert_eq!(resp.error.unwrap().code, "not_found");
         }
+    }
+
+    #[test]
+    fn folder_and_doctor_queries_validate_args_and_isolate_corrupt_doctor_kv() {
+        let f = Fixture::new();
+        let (handler, desk) = f.pair();
+
+        // Valid queries before first publish return Busy; bad args fail fast with BadRequest.
+        assert_eq!(
+            handler
+                .query(
+                    "folder",
+                    serde_json::json!({"path": "/tmp"}).as_object().unwrap(),
+                    &peer()
+                )
+                .unwrap_err()
+                .code,
+            ErrorCode::Busy
+        );
+        assert_eq!(
+            handler
+                .query("doctor", &Map::new(), &peer())
+                .unwrap_err()
+                .code,
+            ErrorCode::Busy
+        );
+        for bad in [
+            serde_json::json!({}),
+            serde_json::json!({"path": ""}),
+            serde_json::json!({"path": "   "}),
+            serde_json::json!({"path": "/tmp\0x"}),
+            serde_json::json!({"path": 123}),
+            serde_json::json!({"path": "/tmp", "extra": true}),
+        ] {
+            assert_eq!(
+                handler
+                    .query("folder", bad.as_object().unwrap(), &peer())
+                    .unwrap_err()
+                    .code,
+                ErrorCode::BadRequest,
+                "bad folder args: {bad}"
+            );
+        }
+        assert_eq!(
+            handler
+                .query(
+                    "doctor",
+                    serde_json::json!({"extra": 1}).as_object().unwrap(),
+                    &peer()
+                )
+                .unwrap_err()
+                .code,
+            ErrorCode::BadRequest
+        );
+
+        let mut conn = f.conn();
+        // Malformed JSON syntax in kv doctor:last_report must not break publish or snapshot.
+        orch_store::write(&mut conn, |tx| {
+            tx.execute(
+                "INSERT INTO kv (key, value, updated_at) VALUES (?1, '{', 100.0)",
+                [orch_store::v4::KV_DOCTOR_LAST_REPORT],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        desk.board()
+            .publish(&conn, &EngineFacts::new("run-1", 100.0), 100.0)
+            .unwrap();
+        assert!(handler.query("snapshot", &Map::new(), &peer()).is_ok());
+        assert_eq!(
+            handler
+                .query("doctor", &Map::new(), &peer())
+                .unwrap_err()
+                .code,
+            ErrorCode::NotFound
+        );
+
+        // Contract-invalid DoctorReport (git_ok = true with git_missing finding) is rejected on
+        // save AND ignored if manually injected into kv.
+        let mut invalid =
+            crate::uxview::doctor::doctor_report(crate::uxview::doctor::DoctorInputs {
+                at: 100.0,
+                clis: Vec::new(),
+                docker: orch_contract::DockerDetect {
+                    installed: false,
+                    running: false,
+                    version: None,
+                    memory_gib: None,
+                },
+                git_ok: false,
+                loose_secret_accounts: Vec::new(),
+                limits: Vec::new(),
+                skills: Vec::new(),
+                idle_rules: Vec::new(),
+            });
+        invalid.git_ok = true;
+        assert!(crate::uxview::doctor::save_last_report(&mut conn, &invalid, 101.0).is_err());
+        orch_store::write(&mut conn, |tx| {
+            let val = serde_json::to_value(&invalid).unwrap();
+            orch_store::v4::set_doctor_last_report(tx, &val, 101.0)
+        })
+        .unwrap();
+        desk.board()
+            .publish(&conn, &EngineFacts::new("run-1", 102.0), 102.0)
+            .unwrap();
+        assert_eq!(
+            handler
+                .query("doctor", &Map::new(), &peer())
+                .unwrap_err()
+                .code,
+            ErrorCode::NotFound
+        );
+
+        // Valid report fails on non-finite save timestamp, succeeds on finite timestamp.
+        invalid.git_ok = false;
+        assert!(crate::uxview::doctor::save_last_report(&mut conn, &invalid, f64::NAN).is_err());
+        assert!(
+            crate::uxview::doctor::save_last_report(&mut conn, &invalid, f64::INFINITY).is_err()
+        );
+        crate::uxview::doctor::save_last_report(&mut conn, &invalid, 103.0).unwrap();
+        desk.board()
+            .publish(&conn, &EngineFacts::new("run-1", 104.0), 104.0)
+            .unwrap();
+        let got: DoctorReport =
+            serde_json::from_value(handler.query("doctor", &Map::new(), &peer()).unwrap()).unwrap();
+        assert_eq!(got, invalid);
+
+        // Relative path is classified as Refused (matches phase0::folder::inspect).
+        let rel: orch_contract::FolderInfo = serde_json::from_value(
+            handler
+                .query(
+                    "folder",
+                    serde_json::json!({"path": "relative/path"})
+                        .as_object()
+                        .unwrap(),
+                    &peer(),
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(rel.kind, orch_contract::FolderKind::Refused);
+    }
+
+    #[test]
+    fn schema_3_database_serves_doctor_as_not_found_and_refuses_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("v3.db");
+        let mut conn = orch_store::open(&db).unwrap();
+        orch_store::migrate_to(&mut conn, 3).unwrap();
+        let (handler, desk) = Desk::pair(dir.path().join("stop"), || 100.0);
+        desk.board()
+            .publish(&conn, &EngineFacts::new("run-v3", 100.0), 100.0)
+            .unwrap();
+        assert_eq!(
+            handler
+                .query("doctor", &Map::new(), &peer())
+                .unwrap_err()
+                .code,
+            ErrorCode::NotFound
+        );
+        let report = crate::uxview::doctor::doctor_report(crate::uxview::doctor::DoctorInputs {
+            at: 100.0,
+            clis: Vec::new(),
+            docker: orch_contract::DockerDetect {
+                installed: false,
+                running: false,
+                version: None,
+                memory_gib: None,
+            },
+            git_ok: true,
+            loose_secret_accounts: Vec::new(),
+            limits: Vec::new(),
+            skills: Vec::new(),
+            idle_rules: Vec::new(),
+        });
+        assert!(crate::uxview::doctor::save_last_report(&mut conn, &report, 100.0).is_err());
     }
 }

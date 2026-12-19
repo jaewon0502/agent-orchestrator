@@ -421,6 +421,7 @@ impl<'a, P: Pool> Resident<'a, P> {
     }
 
     fn serve(&mut self, opts: ServerOptions, board: Board) -> Result<()> {
+        let board = board.with_forbidden_root(self.paths.root.clone());
         let now = self.clock.now();
         let (handler, desk) = Desk::pair_with(self.paths.stop_request(), epoch_now, board);
         let facts = EngineFacts::new(format!("run-{}-{now:.0}", std::process::id()), now);
