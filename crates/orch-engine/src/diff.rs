@@ -137,8 +137,9 @@ pub fn diff_view_with_limits(
     let base_rev = resolve_commit(repo, base)?;
     let head_rev = resolve_commit(repo, head)?;
 
-    let mut name_status_args = vec![
-        "--literal-pathspecs",
+    // Always run rename detection (-M) over the full commit pair before filtering to `path`
+    // so a single-path query preserves rename status, stats, and `old_path` for blob hunks.
+    let name_status_args = [
         "diff",
         "--no-ext-diff",
         "--no-textconv",
@@ -149,8 +150,7 @@ pub fn diff_view_with_limits(
         &base_rev.full,
         &head_rev.full,
     ];
-    let mut numstat_args = vec![
-        "--literal-pathspecs",
+    let numstat_args = [
         "diff",
         "--no-ext-diff",
         "--no-textconv",
@@ -161,12 +161,6 @@ pub fn diff_view_with_limits(
         &base_rev.full,
         &head_rev.full,
     ];
-    if let Some(filter) = path {
-        name_status_args.push("--");
-        name_status_args.push(filter);
-        numstat_args.push("--");
-        numstat_args.push(filter);
-    }
 
     let name_status_raw = run_git_bytes(repo, "diff --name-status", &name_status_args)?;
     let numstat_raw = run_git_bytes(repo, "diff --numstat", &numstat_args)?;
@@ -174,7 +168,7 @@ pub fn diff_view_with_limits(
     let (parsed_status, status_skipped) = parse_name_status(&name_status_raw);
     let stats_map = parse_numstat(&numstat_raw);
 
-    let mut view_truncated = status_skipped;
+    let mut view_truncated = path.is_none() && status_skipped;
     let mut seen = HashSet::new();
     let mut selected = Vec::new();
     for entry in parsed_status {
@@ -676,13 +670,22 @@ mod tests {
         let repo = dir.path();
         fs::create_dir_all(repo.join("src")).unwrap();
         fs::write(repo.join("src/app.rs"), "fn main() {\n    let x = 1;\n}\n").unwrap();
-        fs::write(repo.join("src/old.rs"), "pub fn helper() -> i32 { 1 }\n").unwrap();
+        fs::write(
+            repo.join("src/old.rs"),
+            "pub fn helper() -> i32 {\n    let a = 1;\n    let b = 2;\n    a + b\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.join("src/pure_old.rs"),
+            "pub const VERSION: u32 = 1;\n",
+        )
+        .unwrap();
         fs::write(repo.join("src/drop.txt"), "remove me\n").unwrap();
         git(repo, &["add", "."]);
         git(repo, &["commit", "-m", "base"]);
         let base = git(repo, &["rev-parse", "HEAD"]);
 
-        // Modify, rename with edit, delete, add binary, and add a glob-metacharacter path.
+        // Modify, rename with edit, pure rename, delete, add binary, and add a glob-metacharacter path.
         fs::write(
             repo.join("src/app.rs"),
             "fn main() {\n    let x = 2;\n    let y: Vec<i32> = vec![x];\n}\n",
@@ -691,9 +694,10 @@ mod tests {
         fs::remove_file(repo.join("src/old.rs")).unwrap();
         fs::write(
             repo.join("src/moved.rs"),
-            "pub fn helper() -> i32 { 1 }\npub fn extra() -> i32 { 2 }\n",
+            "pub fn helper() -> i32 {\n    let a = 1;\n    let b = 2;\n    a + b\n}\npub fn extra() -> i32 { 2 }\n",
         )
         .unwrap();
+        fs::rename(repo.join("src/pure_old.rs"), repo.join("src/pure_moved.rs")).unwrap();
         fs::remove_file(repo.join("src/drop.txt")).unwrap();
         fs::write(repo.join("src/img.bin"), [0u8, 1, 2, 0, 255, 128]).unwrap();
         fs::write(repo.join("src/a[1]*.txt"), "literal path\n").unwrap();
@@ -721,6 +725,21 @@ mod tests {
         assert_eq!((moved.added, moved.removed), (1, 0));
         assert!(moved.hunks.text.contains("+pub fn extra()"));
 
+        let pure_moved = by_path["src/pure_moved.rs"];
+        assert_eq!(pure_moved.status, "renamed");
+        assert_eq!((pure_moved.added, pure_moved.removed), (0, 0));
+        assert!(pure_moved.hunks.text.is_empty());
+
+        // Single-path queries for renamed files (both pure rename and rename+edit) must
+        // match the full diff entry in status, added, removed, and hunks.
+        let single_moved = diff_view(repo, &base, &head, Some("src/moved.rs")).unwrap();
+        assert_eq!(single_moved.files, vec![moved.clone()]);
+        assert!(!single_moved.truncated);
+
+        let single_pure = diff_view(repo, &base, &head, Some("src/pure_moved.rs")).unwrap();
+        assert_eq!(single_pure.files, vec![pure_moved.clone()]);
+        assert!(!single_pure.truncated);
+
         let dropped = by_path["src/drop.txt"];
         assert_eq!(dropped.status, "deleted");
         assert_eq!((dropped.added, dropped.removed), (0, 1));
@@ -740,7 +759,7 @@ mod tests {
 
         // diff_stats matches total counts.
         let stats = diff_stats(repo, &base, &head).unwrap();
-        assert_eq!(stats.files_changed, 5);
+        assert_eq!(stats.files_changed, 6);
         assert_eq!(stats.added, 4);
         assert_eq!(stats.removed, 2);
     }
