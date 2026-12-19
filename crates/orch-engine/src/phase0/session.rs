@@ -1068,6 +1068,7 @@ pub fn launch_goal(
         if !plan.violations.is_empty() {
             return Err(StoreError::Invalid("plan_violations"));
         }
+        validate_plan_dependencies(&plan.cards)?;
 
         let mut slug_to_card_id: HashMap<String, String> = HashMap::new();
         let mut issued_cards = Vec::with_capacity(plan.cards.len());
@@ -1324,6 +1325,55 @@ fn map_store_err(err: StoreError) -> SessionError {
         StoreError::Invalid("missing_plan") => SessionError::Invalid("missing plan preview"),
         other => SessionError::Store(other),
     }
+}
+
+fn validate_plan_dependencies(cards: &[orch_contract::PlanCard]) -> Result<(), StoreError> {
+    let mut slug_to_idx: HashMap<&str, usize> = HashMap::with_capacity(cards.len());
+    for (idx, card) in cards.iter().enumerate() {
+        if slug_to_idx.insert(card.slug.as_str(), idx).is_some() {
+            return Err(StoreError::Invalid("duplicate plan card slug"));
+        }
+    }
+    let mut deps_of: Vec<Vec<usize>> = Vec::with_capacity(cards.len());
+    for card in cards {
+        let mut edges = Vec::with_capacity(card.depends_on.len());
+        for dep in &card.depends_on {
+            if dep == &card.slug {
+                return Err(StoreError::Invalid("plan card cannot depend on itself"));
+            }
+            let Some(&dep_idx) = slug_to_idx.get(dep.as_str()) else {
+                return Err(StoreError::Invalid(
+                    "plan card depends_on references unknown slug",
+                ));
+            };
+            edges.push(dep_idx);
+        }
+        deps_of.push(edges);
+    }
+
+    // 3-color DFS cycle check (DESIGN.md §3.2): 0 = unvisited, 1 = visiting, 2 = visited.
+    fn visit(node: usize, deps_of: &[Vec<usize>], state: &mut [u8]) -> Result<(), StoreError> {
+        state[node] = 1;
+        for &next in &deps_of[node] {
+            match state[next] {
+                0 => visit(next, deps_of, state)?,
+                1 => {
+                    return Err(StoreError::Invalid("plan card depends_on contains a cycle"));
+                }
+                _ => {}
+            }
+        }
+        state[node] = 2;
+        Ok(())
+    }
+
+    let mut state = vec![0u8; cards.len()];
+    for idx in 0..cards.len() {
+        if state[idx] == 0 {
+            visit(idx, &deps_of, &mut state)?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1723,6 +1773,139 @@ mod tests {
             cards.is_empty(),
             "invalid depends_on must create zero cards"
         );
+    }
+
+    #[test]
+    fn launch_goal_rejects_dependency_cycles_and_accepts_later_prerequisites() {
+        let (dir, mut conn) = setup_db();
+        let (started, _) = start_session(
+            &mut conn,
+            dir.path(),
+            &StartSessionRequest {
+                repo_id: "R1",
+                text: "build cli",
+                attachments: &[],
+                folder: sample_folder(FolderKind::Git),
+                approval_mode: ApprovalMode::ReviewImportant,
+                has_failing_tests: false,
+                has_metric_repo: false,
+            },
+            NOW,
+        )
+        .unwrap();
+        orch_store::write(&mut conn, |tx| {
+            v4::set_goal_phase(tx, &started.goal_id, "planning", NOW + 0.5)
+        })
+        .unwrap();
+
+        // 1. Two-card mutual dependency cycle (cli-tests -> other -> cli-tests) must fail
+        // with 0 issued cards and preserve goal phase = launching.
+        let cyclic_plan = PlanPreview {
+            cards: vec![
+                PlanCard {
+                    card_id: None,
+                    slug: "cli-tests".into(),
+                    title: DisplayText::new("CLI tests", TextOrigin::Model),
+                    kind: CardKind::Test,
+                    milestone: Milestone::M1,
+                    zone_id: Some("z1".into()),
+                    depends_on: vec!["other".into()],
+                    playbook: PlaybookKind::Feature,
+                    arena: false,
+                },
+                PlanCard {
+                    card_id: None,
+                    slug: "other".into(),
+                    title: DisplayText::new("Other", TextOrigin::Model),
+                    kind: CardKind::Build,
+                    milestone: Milestone::M1,
+                    zone_id: Some("z1".into()),
+                    depends_on: vec!["cli-tests".into()],
+                    playbook: PlaybookKind::Feature,
+                    arena: false,
+                },
+            ],
+            review_rounds: 1,
+            violations: Vec::new(),
+            m1_eta: sample_eta("m1"),
+            total_eta: sample_eta("total"),
+            limit_safety: LimitSafety::MaySpillApi,
+        };
+        set_plan_preview(
+            &mut conn,
+            &started.goal_id,
+            &cyclic_plan,
+            None,
+            None,
+            NOW + 1.0,
+        )
+        .unwrap();
+        assert!(launch_goal(&mut conn, &started.goal_id, LaunchMode::Now, NOW + 2.0).is_err());
+        let cards_after_cycle = read::list_cards(
+            &conn,
+            read::CardFilter {
+                goal_id: Some(&started.goal_id),
+                ..read::CardFilter::default()
+            },
+        )
+        .unwrap();
+        assert!(cards_after_cycle.is_empty(), "cycle must issue zero cards");
+        let phase_after_cycle: String = conn
+            .query_row(
+                "SELECT phase FROM goals WHERE id = ?1",
+                [&started.goal_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(phase_after_cycle, "launching");
+
+        // 2. Valid acyclic plan where prerequisite appears LATER in plan.cards launches cleanly.
+        let reverse_order_plan = PlanPreview {
+            cards: vec![
+                PlanCard {
+                    card_id: None,
+                    slug: "cli-tests".into(),
+                    title: DisplayText::new("CLI tests", TextOrigin::Model),
+                    kind: CardKind::Test,
+                    milestone: Milestone::M1,
+                    zone_id: Some("z1".into()),
+                    depends_on: vec!["core-cli".into()],
+                    playbook: PlaybookKind::Feature,
+                    arena: false,
+                },
+                PlanCard {
+                    card_id: None,
+                    slug: "core-cli".into(),
+                    title: DisplayText::new("Core CLI", TextOrigin::Model),
+                    kind: CardKind::Build,
+                    milestone: Milestone::M1,
+                    zone_id: Some("z1".into()),
+                    depends_on: Vec::new(),
+                    playbook: PlaybookKind::Feature,
+                    arena: false,
+                },
+            ],
+            review_rounds: 1,
+            violations: Vec::new(),
+            m1_eta: sample_eta("m1"),
+            total_eta: sample_eta("total"),
+            limit_safety: LimitSafety::MaySpillApi,
+        };
+        set_plan_preview(
+            &mut conn,
+            &started.goal_id,
+            &reverse_order_plan,
+            None,
+            None,
+            NOW + 3.0,
+        )
+        .unwrap();
+        let launched =
+            launch_goal(&mut conn, &started.goal_id, LaunchMode::Now, NOW + 4.0).unwrap();
+        assert_eq!(launched.phase, GoalPhase::Running);
+        assert_eq!(launched.created_card_ids.len(), 2);
+        let test_deps = read::card_dependencies(&conn, &launched.created_card_ids[0]).unwrap();
+        assert_eq!(test_deps, vec![launched.created_card_ids[1].clone()]);
     }
 
     #[test]
