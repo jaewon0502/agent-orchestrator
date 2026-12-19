@@ -1,18 +1,24 @@
-//! Reversible goal and single-merge undo on canonical `main` (DESIGN.md §25.6, §27.5, §27.14,
-//! U32).
+//! Reversible goal and single-merge undo on canonical `main` (DESIGN.md §25.0, §25.6, §27.5,
+//! §27.14, U32, U58).
 //!
 //! - `undo_last_merge` reverts the single newest landed ordinary merge of a goal (matching
 //!   `expect.merge_id`), places only that card in `held` with `hold_kind = "human_undo"` and
 //!   zero strikes, and rejects a second undo of the same merge as `Stale`.
-//! - `undo_goal` reverts all un-reverted landed ordinary merges of a goal in reverse merge order
-//!   on canonical `main`, holds all reverted cards as `human_undo` with zero strikes, moves the
-//!   goal back to `running`, and fast-forwards any previously landed `orch/<goal_id>` branch with
-//!   the same revert commits (never resetting or force-updating) while recording a new `reverted`
-//!   row in `landings`.
+//! - `undo_goal` is only allowed for goals with `state == "done"` and `phase IN ("briefing",
+//!   "landed")` (U58 / §25.0). It reverts all un-reverted landed ordinary merges of the goal in
+//!   reverse merge order on canonical `main`, holds all reverted cards as `human_undo` with zero
+//!   strikes, moves the goal back to `active`/`running`, and fast-forwards any previously landed
+//!   target (`orch/<goal_id>` branch or default branch) with the same revert commits (never
+//!   resetting or force-updating) while recording a new `reverted` row in `landings`.
+//! - Write-ahead durability (§25.6): revert commits are prepared and checked in an isolated
+//!   scratch tree, durable `status = 'committing'` merge rows carrying `(expected_old_sha,
+//!   candidate_sha)` are committed to SQLite BEFORE updating canonical `refs/heads/main`, and
+//!   `recover_pending_reverts` reconciles any interrupted `committing` row against canonical
+//!   `main` on restart without producing duplicate reverts.
 
 use std::collections::HashSet;
 use std::ffi::OsString;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use orch_contract::ids::{Kind, parse_canonical_id};
@@ -20,6 +26,8 @@ use orch_store::v4::{self, NewLanding, NewRevertMerge};
 use orch_store::work::issue_id;
 use orch_store::write::IdKind;
 use orch_store::{Connection, StoreError};
+
+use super::landing;
 
 /// One landed ordinary merge eligible to be reverted.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -29,6 +37,38 @@ pub struct UndoTarget {
     pub goal_id: String,
     pub card_id: String,
     pub commit_sha: String,
+}
+
+/// Scope of deterministic checks to run on a prepared revert tree (DESIGN.md §25.6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RevertCheckScope {
+    /// Reverting restored the exact tree from before the reverted merge(s).
+    TreeUnchanged,
+    /// Subsequent merges changed the tree, so full deterministic checks apply.
+    TreeChanged,
+}
+
+/// Why a landed source branch/target cannot be safely updated during `undo_goal`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LandingBlockReason {
+    SourceRepoMissing,
+    InvalidRepository,
+    SymbolicRef,
+    BranchCheckedOut,
+    DirtyWorktree,
+    BranchMissing,
+    BranchDiverged,
+    NotFastForward,
+    GitFailed,
+}
+
+/// Summary of pending `committing` revert rows reconciled on restart.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RecoveredReverts {
+    /// Revert merge IDs already present on canonical `main`, finalized to `merged`.
+    pub finalized_merge_ids: Vec<String>,
+    /// Revert merge IDs absent from canonical `main`, marked `failed`.
+    pub abandoned_merge_ids: Vec<String>,
 }
 
 /// Result of planning `undo_last_merge` before asking for confirmation.
@@ -57,6 +97,7 @@ pub enum UndoLastOutcome {
         new_main_sha: String,
     },
     Stale,
+    ChecksFailed,
     Conflict {
         merge_id: String,
         card_id: String,
@@ -75,6 +116,24 @@ pub enum UndoGoalOutcome {
         reverted_branch: Option<String>,
     },
     Stale,
+    ChecksFailed,
+    /// Pre-check blocked updating the previously landed target before mutating canonical `main` or
+    /// the database; the goal remains untouched and retryable once cleared.
+    LandingBlocked {
+        branch: String,
+        reason: LandingBlockReason,
+    },
+    /// Canonical `main` and DB revert rows committed, but fast-forwarding the landed source target
+    /// failed mid-flight; no `reverted` landing row was recorded so syncing can be retried.
+    LandingSyncFailed {
+        revert_merge_ids: Vec<String>,
+        undone_merge_ids: Vec<String>,
+        held_card_ids: Vec<String>,
+        old_main_sha: String,
+        new_main_sha: String,
+        branch: String,
+        reason: LandingBlockReason,
+    },
     Conflict {
         merge_id: Option<String>,
         card_id: Option<String>,
@@ -100,6 +159,129 @@ impl From<std::io::Error> for UndoError {
     fn from(err: std::io::Error) -> Self {
         Self::Io(err)
     }
+}
+
+#[derive(Clone, Debug)]
+struct ActiveLanding {
+    target: String,
+    branch: String,
+    sha: Option<String>,
+}
+
+struct PreparedSourceLanding {
+    source_canon: PathBuf,
+    target: String,
+    branch: String,
+    full_ref: String,
+    old_sha: String,
+    checked_out_main: bool,
+}
+
+struct RevertStep {
+    old_sha: String,
+    new_sha: String,
+}
+
+struct PreparedRevert {
+    _tmp: tempfile::TempDir,
+    scratch: PathBuf,
+    initial_main: String,
+    final_main: String,
+    steps: Vec<RevertStep>,
+    check_scope: RevertCheckScope,
+}
+
+enum PrepareResult {
+    Ready(PreparedRevert),
+    Conflict { merge_id: String, card_id: String },
+    CasMismatch,
+}
+
+/// Reconcile any `status = 'committing'` revert rows left by an interrupted process or DB write
+/// error against canonical `refs/heads/main`.
+///
+/// - If a `committing` revert's `candidate_sha` is already reachable from canonical `main`,
+///   finalize it to `status = 'merged'` and hold its card as `human_undo` without creating any
+///   duplicate revert commit.
+/// - Otherwise, mark the `committing` row `status = 'failed'` so undo can be cleanly retried.
+///
+/// # Errors
+/// Returns [`UndoError`] on invalid `now`, schema < 4, git errors, or SQLite errors.
+pub fn recover_pending_reverts(
+    conn: &mut Connection,
+    canonical_repo: &Path,
+    now: f64,
+) -> Result<RecoveredReverts, UndoError> {
+    if !now.is_finite() {
+        return Err(UndoError::Invalid("now must be finite"));
+    }
+    if orch_store::user_version(conn)? < 4 {
+        return Err(UndoError::Invalid("undo requires schema version 4"));
+    }
+    let main_sha = rev_parse_commit(canonical_repo, "refs/heads/main")
+        .ok_or(UndoError::GitFailed("canonical refs/heads/main missing"))?;
+
+    let pending: Vec<(String, String, Option<String>)> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, card_id, candidate_sha FROM merges \
+                 WHERE revert_of IS NOT NULL AND status = 'committing' \
+                 ORDER BY enqueued_at ASC, id ASC",
+            )
+            .map_err(StoreError::Sqlite)?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .map_err(StoreError::Sqlite)?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::Sqlite)?
+    };
+    if pending.is_empty() {
+        return Ok(RecoveredReverts::default());
+    }
+
+    let mut to_finalize = Vec::new();
+    let mut to_abandon = Vec::new();
+    for (merge_id, card_id, candidate_sha) in pending {
+        let on_main = candidate_sha
+            .as_deref()
+            .filter(|sha| is_hex_sha(sha))
+            .is_some_and(|sha| landing::is_ancestor(canonical_repo, sha, &main_sha));
+        if on_main {
+            to_finalize.push((merge_id, card_id));
+        } else {
+            to_abandon.push(merge_id);
+        }
+    }
+
+    let mut recovered = RecoveredReverts::default();
+    orch_store::write(conn, |tx| {
+        for (merge_id, card_id) in &to_finalize {
+            tx.execute(
+                "UPDATE merges SET status = 'merged', merged_at = ?1, updated_at = ?1 \
+                 WHERE id = ?2 AND status = 'committing'",
+                (now, merge_id),
+            )?;
+            tx.execute(
+                "UPDATE cards \
+                 SET state = 'held', hold_kind = 'human_undo', hold_reason = 'human_undo', \
+                     hold_fingerprint = NULL, hold_facts = NULL, updated_at = ?1 \
+                 WHERE id = ?2",
+                (now, card_id),
+            )?;
+            recovered.finalized_merge_ids.push(merge_id.clone());
+        }
+        for merge_id in &to_abandon {
+            tx.execute(
+                "UPDATE merges SET status = 'failed', updated_at = ?1 \
+                 WHERE id = ?2 AND status = 'committing'",
+                (now, merge_id),
+            )?;
+            recovered.abandoned_merge_ids.push(merge_id.clone());
+        }
+        Ok(())
+    })?;
+
+    Ok(recovered)
 }
 
 /// Plan `undo_last_merge` for `goal_id` expecting `expected_merge_id` to be the newest landed
@@ -136,6 +318,9 @@ pub fn plan_undo_last_merge(
 /// Plan `undo_goal` for `goal_id`, returning all un-reverted landed ordinary merges in reverse
 /// merge order.
 ///
+/// Per DESIGN.md §25.0 and U58, only goals with `state == "done"` and `phase IN ("briefing",
+/// "landed")` are eligible for goal-wide undo; all other goals return [`UndoGoalPlan::Stale`].
+///
 /// # Errors
 /// Returns [`UndoError::Invalid`] on malformed ID or schema < 4, or [`UndoError::Store`] on
 /// SQLite errors.
@@ -144,6 +329,9 @@ pub fn plan_undo_goal(conn: &Connection, goal_id: &str) -> Result<UndoGoalPlan, 
         .map_err(|_| UndoError::Invalid("invalid goal_id"))?;
     if orch_store::user_version(conn)? < 4 {
         return Err(UndoError::Invalid("undo requires schema version 4"));
+    }
+    if !goal_allows_undo_goal(conn, goal_id)? {
+        return Ok(UndoGoalPlan::Stale);
     }
     if has_open_revert_for_goal(conn, goal_id)? {
         return Ok(UndoGoalPlan::Conflict);
@@ -165,7 +353,7 @@ pub fn plan_undo_goal(conn: &Connection, goal_id: &str) -> Result<UndoGoalPlan, 
     Ok(UndoGoalPlan::Ready(targets))
 }
 
-/// Execute `undo_last_merge` against `canonical_repo` and update the database atomically.
+/// Execute `undo_last_merge` against `canonical_repo` and update the database durably.
 ///
 /// # Errors
 /// Returns [`UndoError`] on invalid inputs, schema < 4, git failure, or SQLite failure.
@@ -176,6 +364,33 @@ pub fn execute_undo_last_merge(
     expected_merge_id: &str,
     now: f64,
 ) -> Result<UndoLastOutcome, UndoError> {
+    execute_undo_last_merge_with_check(
+        conn,
+        canonical_repo,
+        goal_id,
+        expected_merge_id,
+        now,
+        |_, _| Ok(true),
+    )
+}
+
+/// Execute `undo_last_merge` with a deterministic check callback invoked on the prepared scratch
+/// worktree before any database write or canonical `refs/heads/main` mutation (DESIGN.md §25.6).
+///
+/// # Errors
+/// Returns [`UndoError`] on invalid inputs, schema < 4, git failure, check error, or SQLite
+/// failure.
+pub fn execute_undo_last_merge_with_check<F>(
+    conn: &mut Connection,
+    canonical_repo: &Path,
+    goal_id: &str,
+    expected_merge_id: &str,
+    now: f64,
+    mut deterministic_check: F,
+) -> Result<UndoLastOutcome, UndoError>
+where
+    F: FnMut(&Path, RevertCheckScope) -> Result<bool, UndoError>,
+{
     if !now.is_finite() {
         return Err(UndoError::Invalid("now must be finite"));
     }
@@ -184,15 +399,20 @@ pub fn execute_undo_last_merge(
         UndoLastPlan::Stale => return Ok(UndoLastOutcome::Stale),
     };
 
-    let reverted = match revert_commits_on_canonical(canonical_repo, std::slice::from_ref(&target))?
-    {
-        CanonicalRevert::Applied(applied) => applied,
-        CanonicalRevert::Conflict { merge_id, card_id } => {
+    let prepared = match prepare_revert_commits(canonical_repo, std::slice::from_ref(&target))? {
+        PrepareResult::Ready(p) => p,
+        PrepareResult::Conflict { merge_id, card_id } => {
             return Ok(UndoLastOutcome::Conflict { merge_id, card_id });
         }
-        CanonicalRevert::CasMismatch => return Ok(UndoLastOutcome::Stale),
+        PrepareResult::CasMismatch => return Ok(UndoLastOutcome::Stale),
     };
-    let step = &reverted.steps[0];
+
+    if !deterministic_check(&prepared.scratch, prepared.check_scope)? {
+        return Ok(UndoLastOutcome::ChecksFailed);
+    }
+
+    // Write-ahead durable `committing` record BEFORE mutating canonical refs/heads/main.
+    let step = &prepared.steps[0];
     let revert_merge_id = orch_store::write(conn, |tx| {
         let rev_id = next_revert_merge_id(tx)?;
         v4::insert_revert_merge(
@@ -208,11 +428,32 @@ pub fn execute_undo_last_merge(
             },
         )?;
         tx.execute(
-            "UPDATE merges \
-             SET status = 'merged', expected_old_sha = ?1, candidate_sha = ?2, \
-                 merged_at = ?3, updated_at = ?3 \
+            "UPDATE merges SET expected_old_sha = ?1, candidate_sha = ?2, updated_at = ?3 \
              WHERE id = ?4",
             (&step.old_sha, &step.new_sha, now, &rev_id),
+        )?;
+        Ok(rev_id)
+    })?;
+
+    // Apply prepared revert commit to canonical refs/heads/main via atomic CAS.
+    match apply_prepared_to_canonical(canonical_repo, &prepared) {
+        Ok(true) => {}
+        Ok(false) => {
+            mark_reverts_failed(conn, std::slice::from_ref(&revert_merge_id), now)?;
+            return Ok(UndoLastOutcome::Stale);
+        }
+        Err(err) => {
+            let _ = mark_reverts_failed(conn, std::slice::from_ref(&revert_merge_id), now);
+            return Err(err);
+        }
+    }
+
+    // Finalize durable `merged` state and `human_undo` hold.
+    orch_store::write(conn, |tx| {
+        tx.execute(
+            "UPDATE merges SET status = 'merged', merged_at = ?1, updated_at = ?1 \
+             WHERE id = ?2",
+            (now, &revert_merge_id),
         )?;
         tx.execute(
             "UPDATE cards \
@@ -221,21 +462,22 @@ pub fn execute_undo_last_merge(
              WHERE id = ?2",
             (now, &target.card_id),
         )?;
-        Ok(rev_id)
+        Ok(())
     })?;
 
     Ok(UndoLastOutcome::Undone {
         revert_merge_id,
         undone_merge_id: target.merge_id,
         card_id: target.card_id,
-        old_main_sha: reverted.initial_main,
-        new_main_sha: reverted.final_main,
+        old_main_sha: prepared.initial_main,
+        new_main_sha: prepared.final_main,
     })
 }
 
 /// Execute `undo_goal` against `canonical_repo`, optionally fast-forwarding a previously landed
-/// `orch/<goal_id>` branch in `source_repo` without resetting or force-updating, and record all
-/// revert merges, `human_undo` holds, goal phase reset, and `reverted` landing row in SQLite.
+/// target (`orch/<goal_id>` branch or default branch) in `source_repo` without resetting or
+/// force-updating, and record all revert merges, `human_undo` holds, goal phase reset, and
+/// `reverted` landing row in SQLite.
 ///
 /// # Errors
 /// Returns [`UndoError`] on invalid inputs, schema < 4, git failure, or SQLite failure.
@@ -246,6 +488,28 @@ pub fn execute_undo_goal(
     goal_id: &str,
     now: f64,
 ) -> Result<UndoGoalOutcome, UndoError> {
+    execute_undo_goal_with_check(conn, canonical_repo, source_repo, goal_id, now, |_, _| {
+        Ok(true)
+    })
+}
+
+/// Execute `undo_goal` with a deterministic check callback invoked on the prepared scratch worktree
+/// before any database write or canonical `refs/heads/main` mutation (DESIGN.md §25.6).
+///
+/// # Errors
+/// Returns [`UndoError`] on invalid inputs, schema < 4, git failure, check error, or SQLite
+/// failure.
+pub fn execute_undo_goal_with_check<F>(
+    conn: &mut Connection,
+    canonical_repo: &Path,
+    source_repo: Option<&Path>,
+    goal_id: &str,
+    now: f64,
+    mut deterministic_check: F,
+) -> Result<UndoGoalOutcome, UndoError>
+where
+    F: FnMut(&Path, RevertCheckScope) -> Result<bool, UndoError>,
+{
     if !now.is_finite() {
         return Err(UndoError::Invalid("now must be finite"));
     }
@@ -260,36 +524,42 @@ pub fn execute_undo_goal(
         }
     };
 
-    let reverted = match revert_commits_on_canonical(canonical_repo, &targets)? {
-        CanonicalRevert::Applied(applied) => applied,
-        CanonicalRevert::Conflict { merge_id, card_id } => {
+    // Pre-check any active landed target BEFORE touching canonical main or SQLite so blocked
+    // checkouts (e.g. `git switch orch/G3`), symbolic refs, or diverged branches never leave
+    // canonical and source out of sync or turn retries into Stale.
+    let active_landing = active_landing_for_goal(conn, goal_id)?;
+    let prepared_landing = match active_landing {
+        Some(landed) => match precheck_landed_target(canonical_repo, source_repo, &landed) {
+            Ok(prep) => Some(prep),
+            Err(reason) => {
+                return Ok(UndoGoalOutcome::LandingBlocked {
+                    branch: landed.branch,
+                    reason,
+                });
+            }
+        },
+        None => None,
+    };
+
+    let prepared = match prepare_revert_commits(canonical_repo, &targets)? {
+        PrepareResult::Ready(p) => p,
+        PrepareResult::Conflict { merge_id, card_id } => {
             return Ok(UndoGoalOutcome::Conflict {
                 merge_id: Some(merge_id),
                 card_id: Some(card_id),
             });
         }
-        CanonicalRevert::CasMismatch => return Ok(UndoGoalOutcome::Stale),
+        PrepareResult::CasMismatch => return Ok(UndoGoalOutcome::Stale),
     };
 
-    let landed_branch = active_landed_branch(conn, goal_id)?;
-    let reverted_branch = match (source_repo, landed_branch.as_deref()) {
-        (Some(src), Some(branch)) => {
-            if fast_forward_landed_branch(src, canonical_repo, branch, &reverted.final_main) {
-                Some(branch.to_owned())
-            } else {
-                None
-            }
-        }
-        _ => None,
-    };
+    if !deterministic_check(&prepared.scratch, prepared.check_scope)? {
+        return Ok(UndoGoalOutcome::ChecksFailed);
+    }
 
-    let first_undone_merge = targets[0].merge_id.clone();
-    let repo_id = targets[0].repo_id.clone();
-    let (revert_merge_ids, held_card_ids) = orch_store::write(conn, |tx| {
+    // Write-ahead durable `committing` revert rows BEFORE mutating canonical refs/heads/main.
+    let revert_merge_ids = orch_store::write(conn, |tx| {
         let mut rev_ids = Vec::with_capacity(targets.len());
-        let mut held_seen = HashSet::new();
-        let mut held_cards = Vec::new();
-        for (target, step) in targets.iter().zip(&reverted.steps) {
+        for (target, step) in targets.iter().zip(&prepared.steps) {
             let rev_id = next_revert_merge_id(tx)?;
             v4::insert_revert_merge(
                 tx,
@@ -304,11 +574,51 @@ pub fn execute_undo_goal(
                 },
             )?;
             tx.execute(
-                "UPDATE merges \
-                 SET status = 'merged', expected_old_sha = ?1, candidate_sha = ?2, \
-                     merged_at = ?3, updated_at = ?3 \
+                "UPDATE merges SET expected_old_sha = ?1, candidate_sha = ?2, updated_at = ?3 \
                  WHERE id = ?4",
                 (&step.old_sha, &step.new_sha, now, &rev_id),
+            )?;
+            rev_ids.push(rev_id);
+        }
+        Ok(rev_ids)
+    })?;
+
+    // Apply prepared revert commit chain to canonical refs/heads/main via atomic CAS.
+    match apply_prepared_to_canonical(canonical_repo, &prepared) {
+        Ok(true) => {}
+        Ok(false) => {
+            mark_reverts_failed(conn, &revert_merge_ids, now)?;
+            return Ok(UndoGoalOutcome::Stale);
+        }
+        Err(err) => {
+            let _ = mark_reverts_failed(conn, &revert_merge_ids, now);
+            return Err(err);
+        }
+    }
+
+    // Fast-forward the same previously landed target in `source_repo`, if any.
+    let landing_sync = match &prepared_landing {
+        Some(prep) => {
+            match apply_landed_target_revert(prep, canonical_repo, &prepared.final_main) {
+                Ok(()) => Ok(Some((prep.target.clone(), prep.branch.clone()))),
+                Err(reason) => Err((prep.branch.clone(), reason)),
+            }
+        }
+        None => Ok(None),
+    };
+
+    let first_undone_merge = targets[0].merge_id.clone();
+    let repo_id = targets[0].repo_id.clone();
+    let recorded_landing = landing_sync.as_ref().ok().and_then(|opt| opt.as_ref());
+
+    let held_card_ids = orch_store::write(conn, |tx| {
+        let mut held_seen = HashSet::new();
+        let mut held_cards = Vec::new();
+        for (target, rev_id) in targets.iter().zip(&revert_merge_ids) {
+            tx.execute(
+                "UPDATE merges SET status = 'merged', merged_at = ?1, updated_at = ?1 \
+                 WHERE id = ?2",
+                (now, rev_id),
             )?;
             if held_seen.insert(target.card_id.clone()) {
                 tx.execute(
@@ -320,40 +630,83 @@ pub fn execute_undo_goal(
                 )?;
                 held_cards.push(target.card_id.clone());
             }
-            rev_ids.push(rev_id);
         }
         tx.execute(
             "UPDATE goals SET state = 'active', updated_at = ?1 WHERE id = ?2 AND state = 'done'",
             (now, goal_id),
         )?;
         v4::set_goal_phase(tx, goal_id, "running", now)?;
-        if let Some(branch) = &reverted_branch {
+        if let Some((target, branch)) = recorded_landing {
             v4::insert_landing(
                 tx,
                 &NewLanding {
                     goal_id,
                     repo_id: &repo_id,
-                    target: "branch",
+                    target,
                     branch,
                     remote: None,
-                    sha: Some(&reverted.final_main),
+                    sha: Some(&prepared.final_main),
                     state: "reverted",
                     undo_of_merge_id: Some(&first_undone_merge),
                     now,
                 },
             )?;
         }
-        Ok((rev_ids, held_cards))
+        Ok(held_cards)
     })?;
 
-    Ok(UndoGoalOutcome::Undone {
-        revert_merge_ids,
-        undone_merge_ids: targets.into_iter().map(|t| t.merge_id).collect(),
-        held_card_ids,
-        old_main_sha: reverted.initial_main,
-        new_main_sha: reverted.final_main,
-        reverted_branch,
-    })
+    let undone_merge_ids: Vec<String> = targets.into_iter().map(|t| t.merge_id).collect();
+    match landing_sync {
+        Ok(reverted) => Ok(UndoGoalOutcome::Undone {
+            revert_merge_ids,
+            undone_merge_ids,
+            held_card_ids,
+            old_main_sha: prepared.initial_main,
+            new_main_sha: prepared.final_main,
+            reverted_branch: reverted.map(|(_, branch)| branch),
+        }),
+        Err((branch, reason)) => Ok(UndoGoalOutcome::LandingSyncFailed {
+            revert_merge_ids,
+            undone_merge_ids,
+            held_card_ids,
+            old_main_sha: prepared.initial_main,
+            new_main_sha: prepared.final_main,
+            branch,
+            reason,
+        }),
+    }
+}
+
+fn mark_reverts_failed(
+    conn: &mut Connection,
+    merge_ids: &[String],
+    now: f64,
+) -> Result<(), UndoError> {
+    if merge_ids.is_empty() {
+        return Ok(());
+    }
+    orch_store::write(conn, |tx| {
+        for merge_id in merge_ids {
+            tx.execute(
+                "UPDATE merges SET status = 'failed', updated_at = ?1 \
+                 WHERE id = ?2 AND status = 'committing'",
+                (now, merge_id),
+            )?;
+        }
+        Ok(())
+    })?;
+    Ok(())
+}
+
+fn goal_allows_undo_goal(conn: &Connection, goal_id: &str) -> Result<bool, StoreError> {
+    let mut stmt = conn.prepare("SELECT state, phase FROM goals WHERE id = ?1")?;
+    let mut rows = stmt.query([goal_id])?;
+    let Some(row) = rows.next()? else {
+        return Ok(false);
+    };
+    let state: String = row.get(0)?;
+    let phase: String = row.get(1)?;
+    Ok(state == "done" && matches!(phase.as_str(), "briefing" | "landed"))
 }
 
 fn next_revert_merge_id(tx: &orch_store::Transaction<'_>) -> Result<String, StoreError> {
@@ -433,39 +786,183 @@ fn load_merge_target(
     }))
 }
 
-fn active_landed_branch(conn: &Connection, goal_id: &str) -> Result<Option<String>, StoreError> {
+fn active_landing_for_goal(
+    conn: &Connection,
+    goal_id: &str,
+) -> Result<Option<ActiveLanding>, StoreError> {
     let landings = v4::list_landings(conn, goal_id)?;
-    let Some(last) = landings
-        .iter()
-        .rev()
-        .find(|row| row.target == "branch" && matches!(row.state.as_str(), "landed" | "reverted"))
-    else {
+    let Some(last) = landings.iter().rev().find(|row| {
+        matches!(row.target.as_str(), "branch" | "main")
+            && matches!(row.state.as_str(), "landed" | "reverted")
+    }) else {
         return Ok(None);
     };
-    Ok((last.state == "landed").then(|| last.branch.clone()))
+    Ok((last.state == "landed").then(|| ActiveLanding {
+        target: last.target.clone(),
+        branch: last.branch.clone(),
+        sha: last.sha.clone(),
+    }))
 }
 
-struct RevertStep {
-    old_sha: String,
-    new_sha: String,
+fn precheck_landed_target(
+    canonical_repo: &Path,
+    source_repo: Option<&Path>,
+    landed: &ActiveLanding,
+) -> Result<PreparedSourceLanding, LandingBlockReason> {
+    let Some(source_path) = source_repo else {
+        return Err(LandingBlockReason::SourceRepoMissing);
+    };
+    let source_canon = landing::validate_owned_dir(source_path)
+        .map_err(|_| LandingBlockReason::InvalidRepository)?;
+    let canonical_canon = landing::validate_owned_dir(canonical_repo)
+        .map_err(|_| LandingBlockReason::InvalidRepository)?;
+    if source_canon == canonical_canon || !landing::is_work_tree(&source_canon) {
+        return Err(LandingBlockReason::InvalidRepository);
+    }
+    landing::validate_branch_name(&source_canon, &landed.branch)
+        .map_err(|_| LandingBlockReason::InvalidRepository)?;
+
+    let full_ref = format!("refs/heads/{}", landed.branch);
+    if landing::is_symbolic_ref(&source_canon, &full_ref) {
+        return Err(LandingBlockReason::SymbolicRef);
+    }
+
+    let Some(current_sha) = landing::resolve_ref_commit(&source_canon, &full_ref) else {
+        return Err(LandingBlockReason::BranchMissing);
+    };
+    if let Some(expected_sha) = landed.sha.as_deref()
+        && current_sha != expected_sha
+    {
+        return Err(LandingBlockReason::BranchDiverged);
+    }
+
+    let checked_out_in = landing::checked_out_worktrees_for(&source_canon, &full_ref)
+        .map_err(|_| LandingBlockReason::GitFailed)?;
+    let checked_out_main = if landed.target == "main" {
+        if checked_out_in.iter().any(|p| p != &source_canon) {
+            return Err(LandingBlockReason::BranchCheckedOut);
+        }
+        let is_head = landing::symbolic_head(&source_canon).as_deref() == Some(full_ref.as_str());
+        if is_head
+            && landing::worktree_is_dirty(&source_canon)
+                .map_err(|_| LandingBlockReason::GitFailed)?
+        {
+            return Err(LandingBlockReason::DirtyWorktree);
+        }
+        is_head
+    } else {
+        if !checked_out_in.is_empty() {
+            return Err(LandingBlockReason::BranchCheckedOut);
+        }
+        false
+    };
+
+    Ok(PreparedSourceLanding {
+        source_canon,
+        target: landed.target.clone(),
+        branch: landed.branch.clone(),
+        full_ref,
+        old_sha: current_sha,
+        checked_out_main,
+    })
 }
 
-struct AppliedRevert {
-    initial_main: String,
-    final_main: String,
-    steps: Vec<RevertStep>,
+fn apply_landed_target_revert(
+    prep: &PreparedSourceLanding,
+    canonical_repo: &Path,
+    expected_new_sha: &str,
+) -> Result<(), LandingBlockReason> {
+    // Re-check symbolic ref and checkout guards right before updating in case a race occurred.
+    if landing::is_symbolic_ref(&prep.source_canon, &prep.full_ref) {
+        return Err(LandingBlockReason::SymbolicRef);
+    }
+    let checked_out_in = landing::checked_out_worktrees_for(&prep.source_canon, &prep.full_ref)
+        .map_err(|_| LandingBlockReason::GitFailed)?;
+    if prep.target == "branch" && !checked_out_in.is_empty() {
+        return Err(LandingBlockReason::BranchCheckedOut);
+    }
+    if prep.target == "main" && checked_out_in.iter().any(|p| p != &prep.source_canon) {
+        return Err(LandingBlockReason::BranchCheckedOut);
+    }
+    let Some(current_sha) = landing::resolve_ref_commit(&prep.source_canon, &prep.full_ref) else {
+        return Err(LandingBlockReason::BranchMissing);
+    };
+    if current_sha != prep.old_sha {
+        return Err(LandingBlockReason::BranchDiverged);
+    }
+
+    let Some(canonical_str) = canonical_repo.to_str() else {
+        return Err(LandingBlockReason::InvalidRepository);
+    };
+    if landing::run_git(
+        &prep.source_canon,
+        false,
+        &["fetch", "--no-tags", "--", canonical_str, "refs/heads/main"],
+    )
+    .is_none()
+    {
+        return Err(LandingBlockReason::GitFailed);
+    }
+    if !landing::is_ancestor(&prep.source_canon, &prep.old_sha, expected_new_sha) {
+        return Err(LandingBlockReason::NotFastForward);
+    }
+
+    if prep.checked_out_main {
+        if landing::worktree_is_dirty(&prep.source_canon)
+            .map_err(|_| LandingBlockReason::GitFailed)?
+        {
+            return Err(LandingBlockReason::DirtyWorktree);
+        }
+        let clear_merge_opts = format!("branch.{}.mergeOptions=", prep.branch);
+        if landing::run_git(
+            &prep.source_canon,
+            false,
+            &[
+                "-c",
+                "merge.ff=only",
+                "-c",
+                &clear_merge_opts,
+                "merge",
+                "--ff-only",
+                "--no-squash",
+                "--no-overwrite-ignore",
+                "--",
+                expected_new_sha,
+            ],
+        )
+        .is_none()
+        {
+            return Err(LandingBlockReason::NotFastForward);
+        }
+    } else if landing::run_git(
+        &prep.source_canon,
+        false,
+        &[
+            "update-ref",
+            "--no-deref",
+            "--",
+            &prep.full_ref,
+            expected_new_sha,
+            &prep.old_sha,
+        ],
+    )
+    .is_none()
+    {
+        return Err(LandingBlockReason::BranchDiverged);
+    }
+
+    if landing::resolve_ref_commit(&prep.source_canon, &prep.full_ref).as_deref()
+        != Some(expected_new_sha)
+    {
+        return Err(LandingBlockReason::GitFailed);
+    }
+    Ok(())
 }
 
-enum CanonicalRevert {
-    Applied(AppliedRevert),
-    Conflict { merge_id: String, card_id: String },
-    CasMismatch,
-}
-
-fn revert_commits_on_canonical(
+fn prepare_revert_commits(
     canonical_repo: &Path,
     targets: &[UndoTarget],
-) -> Result<CanonicalRevert, UndoError> {
+) -> Result<PrepareResult, UndoError> {
     let initial_main = rev_parse_commit(canonical_repo, "refs/heads/main")
         .ok_or(UndoError::GitFailed("canonical refs/heads/main missing"))?;
 
@@ -501,8 +998,12 @@ fn revert_commits_on_canonical(
     let mut cur_sha =
         rev_parse_commit(&scratch, "HEAD").ok_or(UndoError::GitFailed("scratch HEAD missing"))?;
     if cur_sha != initial_main {
-        return Ok(CanonicalRevert::CasMismatch);
+        return Ok(PrepareResult::CasMismatch);
     }
+
+    let oldest_target_parent_tree = targets
+        .last()
+        .and_then(|oldest| rev_parse_tree(&scratch, &format!("{}^", oldest.commit_sha)));
 
     let mut steps = Vec::with_capacity(targets.len());
     for target in targets {
@@ -519,7 +1020,7 @@ fn revert_commits_on_canonical(
         .map(|o| o.status.success())
         .unwrap_or(false);
         if !ok {
-            return Ok(CanonicalRevert::Conflict {
+            return Ok(PrepareResult::Conflict {
                 merge_id: target.merge_id.clone(),
                 card_id: target.card_id.clone(),
             });
@@ -533,7 +1034,28 @@ fn revert_commits_on_canonical(
         cur_sha = next_sha;
     }
 
-    let scratch_str = scratch
+    let final_tree = rev_parse_tree(&scratch, "HEAD");
+    let check_scope = match (oldest_target_parent_tree, final_tree) {
+        (Some(before), Some(after)) if before == after => RevertCheckScope::TreeUnchanged,
+        _ => RevertCheckScope::TreeChanged,
+    };
+
+    Ok(PrepareResult::Ready(PreparedRevert {
+        _tmp: tmp,
+        scratch,
+        initial_main,
+        final_main: cur_sha,
+        steps,
+        check_scope,
+    }))
+}
+
+fn apply_prepared_to_canonical(
+    canonical_repo: &Path,
+    prepared: &PreparedRevert,
+) -> Result<bool, UndoError> {
+    let scratch_str = prepared
+        .scratch
         .to_str()
         .ok_or(UndoError::Invalid("scratch path is not valid UTF-8"))?;
     if run_git(
@@ -547,80 +1069,28 @@ fn revert_commits_on_canonical(
     }
 
     // Atomic CAS on refs/heads/main so concurrent merges are never overwritten.
-    if run_git(
+    Ok(run_git(
         canonical_repo,
         false,
-        &["update-ref", "refs/heads/main", &cur_sha, &initial_main],
+        &[
+            "update-ref",
+            "refs/heads/main",
+            &prepared.final_main,
+            &prepared.initial_main,
+        ],
     )
-    .is_none()
-    {
-        return Ok(CanonicalRevert::CasMismatch);
-    }
-
-    Ok(CanonicalRevert::Applied(AppliedRevert {
-        initial_main,
-        final_main: cur_sha,
-        steps,
-    }))
-}
-
-fn fast_forward_landed_branch(
-    source_repo: &Path,
-    canonical_repo: &Path,
-    branch: &str,
-    expected_new_sha: &str,
-) -> bool {
-    let full_ref = format!("refs/heads/{branch}");
-    // Never touch a branch currently checked out in the source repository or any worktree.
-    if is_branch_checked_out(source_repo, &full_ref) {
-        return false;
-    }
-    let Some(old_sha) = rev_parse_commit(source_repo, &full_ref) else {
-        return false;
-    };
-    let Some(canonical_str) = canonical_repo.to_str() else {
-        return false;
-    };
-    if run_git(
-        source_repo,
-        false,
-        &["fetch", "--no-tags", "-q", canonical_str, "refs/heads/main"],
-    )
-    .is_none()
-    {
-        return false;
-    }
-    if !is_ancestor(source_repo, &old_sha, expected_new_sha) {
-        return false;
-    }
-    run_git(
-        source_repo,
-        false,
-        &["update-ref", &full_ref, expected_new_sha, &old_sha],
-    )
-    .is_some()
-}
-
-fn is_branch_checked_out(dir: &Path, full_ref: &str) -> bool {
-    let Some(out) = run_git(dir, true, &["worktree", "list", "--porcelain"]) else {
-        return true;
-    };
-    let text = String::from_utf8_lossy(&out);
-    text.lines()
-        .any(|line| line.strip_prefix("branch ") == Some(full_ref))
-}
-
-fn is_ancestor(dir: &Path, ancestor: &str, descendant: &str) -> bool {
-    run_git(
-        dir,
-        true,
-        &["merge-base", "--is-ancestor", ancestor, descendant],
-    )
-    .is_some()
+    .is_some())
 }
 
 fn rev_parse_commit(dir: &Path, rev: &str) -> Option<String> {
     let target = format!("{rev}^{{commit}}");
+    let out = run_git(dir, true, &["rev-parse", "--verify", "--quiet", &target])?;
+    let sha = String::from_utf8(out).ok()?.trim().to_owned();
+    is_hex_sha(&sha).then_some(sha)
+}
+
+fn rev_parse_tree(dir: &Path, rev: &str) -> Option<String> {
+    let target = format!("{rev}^{{tree}}");
     let out = run_git(dir, true, &["rev-parse", "--verify", "--quiet", &target])?;
     let sha = String::from_utf8(out).ok()?.trim().to_owned();
     is_hex_sha(&sha).then_some(sha)
@@ -828,6 +1298,41 @@ mod tests {
                 c2_sha: c2,
             }
         }
+
+        fn land_to_branch(&mut self) -> String {
+            let landed = land(&LandingRequest {
+                goal_id: "G3",
+                canonical_repo: &self.canonical,
+                source_repo: &self.source,
+                default_branch: "main",
+                target: LandingTarget::Branch,
+                last_landed_branch_sha: None,
+            })
+            .unwrap();
+            let LandingOutcome::Landed { ref_name, sha, .. } = landed else {
+                panic!("expected branch landing, got {landed:?}");
+            };
+            assert_eq!(ref_name, "orch/G3");
+            orch_store::write(&mut self.conn, |tx| {
+                v4::insert_landing(
+                    tx,
+                    &NewLanding {
+                        goal_id: "G3",
+                        repo_id: "R1",
+                        target: "branch",
+                        branch: "orch/G3",
+                        remote: None,
+                        sha: Some(&sha),
+                        state: "landed",
+                        undo_of_merge_id: None,
+                        now: NOW - 5.0,
+                    },
+                )?;
+                v4::set_goal_phase(tx, "G3", "landed", NOW - 5.0)
+            })
+            .unwrap();
+            sha
+        }
     }
 
     #[test]
@@ -841,8 +1346,20 @@ mod tests {
         );
 
         // Correct expected_merge_id reverts M2 cleanly on canonical main.
-        let out =
-            execute_undo_last_merge(&mut f.conn, &f.canonical, "G3", "M2", NOW + 1.0).unwrap();
+        let mut observed_scope = None;
+        let out = execute_undo_last_merge_with_check(
+            &mut f.conn,
+            &f.canonical,
+            "G3",
+            "M2",
+            NOW + 1.0,
+            |_, scope| {
+                observed_scope = Some(scope);
+                Ok(true)
+            },
+        )
+        .unwrap();
+        assert_eq!(observed_scope, Some(RevertCheckScope::TreeUnchanged));
         let UndoLastOutcome::Undone {
             revert_merge_id,
             undone_merge_id,
@@ -919,40 +1436,8 @@ mod tests {
     #[test]
     fn undo_goal_reverts_all_merges_fast_forwards_landed_branch_and_resets_goal_phase() {
         let mut f = RepoFixture::new();
-
-        // Land G3 on orch/G3 first and record the landing row.
-        let landed = land(&LandingRequest {
-            goal_id: "G3",
-            canonical_repo: &f.canonical,
-            source_repo: &f.source,
-            default_branch: "main",
-            target: LandingTarget::Branch,
-            last_landed_branch_sha: None,
-        })
-        .unwrap();
-        let LandingOutcome::Landed { ref_name, sha, .. } = landed else {
-            panic!("expected branch landing, got {landed:?}");
-        };
-        assert_eq!(ref_name, "orch/G3");
+        let sha = f.land_to_branch();
         assert_eq!(sha, f.c2_sha);
-        orch_store::write(&mut f.conn, |tx| {
-            v4::insert_landing(
-                tx,
-                &NewLanding {
-                    goal_id: "G3",
-                    repo_id: "R1",
-                    target: "branch",
-                    branch: "orch/G3",
-                    remote: None,
-                    sha: Some(&sha),
-                    state: "landed",
-                    undo_of_merge_id: None,
-                    now: NOW - 5.0,
-                },
-            )?;
-            v4::set_goal_phase(tx, "G3", "landed", NOW - 5.0)
-        })
-        .unwrap();
 
         let out =
             execute_undo_goal(&mut f.conn, &f.canonical, Some(&f.source), "G3", NOW + 5.0).unwrap();
@@ -994,8 +1479,8 @@ mod tests {
             Some(new_main_sha.as_str())
         );
         // Fast-forward preserved the original landed commit in orch/G3 history (no reset).
-        assert!(is_ancestor(&f.source, &f.c2_sha, &new_main_sha));
-        assert!(is_ancestor(&f.source, &f.c1_sha, &new_main_sha));
+        assert!(landing::is_ancestor(&f.source, &f.c2_sha, &new_main_sha));
+        assert!(landing::is_ancestor(&f.source, &f.c1_sha, &new_main_sha));
 
         // Goal phase moved back to running and state back to active.
         let goal = orch_store::read::get_goal(&f.conn, "G3").unwrap().unwrap();
@@ -1008,6 +1493,7 @@ mod tests {
         assert_eq!(landings.len(), 2);
         assert_eq!(landings[0].state, "landed");
         assert_eq!(landings[1].state, "reverted");
+        assert_eq!(landings[1].target, "branch");
         assert_eq!(landings[1].branch, "orch/G3");
         assert_eq!(landings[1].sha.as_deref(), Some(new_main_sha.as_str()));
         assert_eq!(landings[1].undo_of_merge_id.as_deref(), Some("M2"));
@@ -1017,6 +1503,365 @@ mod tests {
             execute_undo_goal(&mut f.conn, &f.canonical, Some(&f.source), "G3", NOW + 6.0).unwrap(),
             UndoGoalOutcome::Stale
         );
+    }
+
+    #[test]
+    fn undo_goal_fast_forwards_default_main_target_and_blocks_dirty_worktree() {
+        let mut f = RepoFixture::new();
+        let landed = land(&LandingRequest {
+            goal_id: "G3",
+            canonical_repo: &f.canonical,
+            source_repo: &f.source,
+            default_branch: "main",
+            target: LandingTarget::Main,
+            last_landed_branch_sha: None,
+        })
+        .unwrap();
+        let LandingOutcome::Landed { ref_name, sha, .. } = landed else {
+            panic!("expected main landing, got {landed:?}");
+        };
+        assert_eq!(ref_name, "main");
+        assert_eq!(sha, f.c2_sha);
+        orch_store::write(&mut f.conn, |tx| {
+            v4::insert_landing(
+                tx,
+                &NewLanding {
+                    goal_id: "G3",
+                    repo_id: "R1",
+                    target: "main",
+                    branch: "main",
+                    remote: None,
+                    sha: Some(&sha),
+                    state: "landed",
+                    undo_of_merge_id: None,
+                    now: NOW - 5.0,
+                },
+            )?;
+            v4::set_goal_phase(tx, "G3", "landed", NOW - 5.0)
+        })
+        .unwrap();
+
+        // Dirty checked-out main blocks undo_goal before mutating canonical/DB.
+        let main_before = rev_parse_commit(&f.canonical, "refs/heads/main").unwrap();
+        fs::write(f.source.join("dirty.txt"), "untracked\n").unwrap();
+        let blocked =
+            execute_undo_goal(&mut f.conn, &f.canonical, Some(&f.source), "G3", NOW + 1.0).unwrap();
+        assert_eq!(
+            blocked,
+            UndoGoalOutcome::LandingBlocked {
+                branch: "main".to_owned(),
+                reason: LandingBlockReason::DirtyWorktree,
+            }
+        );
+        assert_eq!(
+            rev_parse_commit(&f.canonical, "refs/heads/main").as_deref(),
+            Some(main_before.as_str())
+        );
+
+        // Clean worktree succeeds and fast-forwards checked-out main with the revert commits.
+        fs::remove_file(f.source.join("dirty.txt")).unwrap();
+        let ok =
+            execute_undo_goal(&mut f.conn, &f.canonical, Some(&f.source), "G3", NOW + 2.0).unwrap();
+        let UndoGoalOutcome::Undone {
+            new_main_sha,
+            reverted_branch,
+            ..
+        } = ok
+        else {
+            panic!("expected Undone, got {ok:?}");
+        };
+        assert_eq!(reverted_branch.as_deref(), Some("main"));
+        assert_eq!(
+            rev_parse_commit(&f.source, "refs/heads/main").as_deref(),
+            Some(new_main_sha.as_str())
+        );
+        assert!(!f.source.join("feature_a.txt").exists());
+        assert!(!f.source.join("feature_b.txt").exists());
+        let landings = v4::list_landings(&f.conn, "G3").unwrap();
+        assert_eq!(landings.len(), 2);
+        assert_eq!(landings[1].target, "main");
+        assert_eq!(landings[1].branch, "main");
+        assert_eq!(landings[1].state, "reverted");
+    }
+
+    #[test]
+    fn db_query_only_failure_leaves_canonical_main_and_merges_untouched() {
+        let mut f = RepoFixture::new();
+        let main_before = rev_parse_commit(&f.canonical, "refs/heads/main").unwrap();
+        f.conn.execute_batch("PRAGMA query_only = ON;").unwrap();
+
+        let err =
+            execute_undo_last_merge(&mut f.conn, &f.canonical, "G3", "M2", NOW + 1.0).unwrap_err();
+        assert!(matches!(err, UndoError::Store(_)));
+
+        // Canonical main must NOT have moved when SQLite refused writes.
+        assert_eq!(
+            rev_parse_commit(&f.canonical, "refs/heads/main").as_deref(),
+            Some(main_before.as_str())
+        );
+        let merge_count: i64 = f
+            .conn
+            .query_row("SELECT COUNT(*) FROM merges", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(merge_count, 2);
+
+        // Once writable again, undo succeeds cleanly without duplicate reverts.
+        f.conn.execute_batch("PRAGMA query_only = OFF;").unwrap();
+        let ok = execute_undo_last_merge(&mut f.conn, &f.canonical, "G3", "M2", NOW + 2.0).unwrap();
+        assert!(matches!(ok, UndoLastOutcome::Undone { .. }));
+    }
+
+    #[test]
+    fn recover_pending_reverts_reconciles_crash_before_and_after_update_ref() {
+        // Case 1: crash AFTER writing `committing` row, BEFORE canonical update-ref -> abandon.
+        let mut f1 = RepoFixture::new();
+        let main_before = rev_parse_commit(&f1.canonical, "refs/heads/main").unwrap();
+        let fake_sha = "1111111111111111111111111111111111111111";
+        orch_store::write(&mut f1.conn, |tx| {
+            v4::insert_revert_merge(
+                tx,
+                &NewRevertMerge {
+                    id: "M90",
+                    repo_id: "R1",
+                    goal_id: "G3",
+                    card_id: "C00002",
+                    status: "committing",
+                    revert_of: "M2",
+                    now: NOW,
+                },
+            )?;
+            tx.execute(
+                "UPDATE merges SET expected_old_sha = ?1, candidate_sha = ?2 WHERE id = 'M90'",
+                (&main_before, fake_sha),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let rec1 = recover_pending_reverts(&mut f1.conn, &f1.canonical, NOW + 1.0).unwrap();
+        assert_eq!(rec1.abandoned_merge_ids, vec!["M90"]);
+        assert!(rec1.finalized_merge_ids.is_empty());
+        // Retry now succeeds cleanly.
+        let retry =
+            execute_undo_last_merge(&mut f1.conn, &f1.canonical, "G3", "M2", NOW + 2.0).unwrap();
+        assert!(matches!(retry, UndoLastOutcome::Undone { .. }));
+
+        // Case 2: crash AFTER canonical update-ref, BEFORE finalizing `committing` -> finalize
+        // without creating a duplicate revert commit.
+        let mut f2 = RepoFixture::new();
+        let target = match plan_undo_last_merge(&f2.conn, "G3", "M2").unwrap() {
+            UndoLastPlan::Ready(t) => t,
+            other => panic!("expected Ready, got {other:?}"),
+        };
+        let prepared = match prepare_revert_commits(&f2.canonical, &[target]).unwrap() {
+            PrepareResult::Ready(p) => p,
+            _ => panic!("expected prepared revert"),
+        };
+        orch_store::write(&mut f2.conn, |tx| {
+            v4::insert_revert_merge(
+                tx,
+                &NewRevertMerge {
+                    id: "M91",
+                    repo_id: "R1",
+                    goal_id: "G3",
+                    card_id: "C00002",
+                    status: "committing",
+                    revert_of: "M2",
+                    now: NOW,
+                },
+            )?;
+            tx.execute(
+                "UPDATE merges SET expected_old_sha = ?1, candidate_sha = ?2 WHERE id = 'M91'",
+                (&prepared.steps[0].old_sha, &prepared.steps[0].new_sha),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        assert!(apply_prepared_to_canonical(&f2.canonical, &prepared).unwrap());
+
+        let rec2 = recover_pending_reverts(&mut f2.conn, &f2.canonical, NOW + 1.0).unwrap();
+        assert_eq!(rec2.finalized_merge_ids, vec!["M91"]);
+        assert!(rec2.abandoned_merge_ids.is_empty());
+        let c2 = orch_store::read::get_card(&f2.conn, "C00002")
+            .unwrap()
+            .unwrap();
+        assert_eq!(c2.state, "held");
+        assert_eq!(c2.hold_kind.as_deref(), Some("human_undo"));
+        // Subsequent undo_last_merge(M2) is Stale -> zero duplicate revert commits!
+        assert_eq!(
+            execute_undo_last_merge(&mut f2.conn, &f2.canonical, "G3", "M2", NOW + 2.0).unwrap(),
+            UndoLastOutcome::Stale
+        );
+    }
+
+    #[test]
+    fn checked_out_landed_branch_blocks_before_mutation_and_succeeds_after_switch_back() {
+        let mut f = RepoFixture::new();
+        let landed_sha = f.land_to_branch();
+        let main_before = rev_parse_commit(&f.canonical, "refs/heads/main").unwrap();
+
+        // User switches to `orch/G3` in source repo.
+        git_ok(&f.source, &["switch", "-q", "orch/G3"]);
+
+        let blocked =
+            execute_undo_goal(&mut f.conn, &f.canonical, Some(&f.source), "G3", NOW + 5.0).unwrap();
+        assert_eq!(
+            blocked,
+            UndoGoalOutcome::LandingBlocked {
+                branch: "orch/G3".to_owned(),
+                reason: LandingBlockReason::BranchCheckedOut,
+            }
+        );
+
+        // Neither canonical main, source orch/G3, nor DB changed.
+        assert_eq!(
+            rev_parse_commit(&f.canonical, "refs/heads/main").as_deref(),
+            Some(main_before.as_str())
+        );
+        assert_eq!(
+            rev_parse_commit(&f.source, "refs/heads/orch/G3").as_deref(),
+            Some(landed_sha.as_str())
+        );
+        let goal = orch_store::read::get_goal(&f.conn, "G3").unwrap().unwrap();
+        assert_eq!(goal.state, "done");
+        assert_eq!(v4::list_landings(&f.conn, "G3").unwrap().len(), 1);
+
+        // Switching back to main makes retry succeed cleanly.
+        git_ok(&f.source, &["switch", "-q", "main"]);
+        let retried =
+            execute_undo_goal(&mut f.conn, &f.canonical, Some(&f.source), "G3", NOW + 6.0).unwrap();
+        let UndoGoalOutcome::Undone {
+            reverted_branch,
+            new_main_sha,
+            ..
+        } = retried
+        else {
+            panic!("expected Undone on retry, got {retried:?}");
+        };
+        assert_eq!(reverted_branch.as_deref(), Some("orch/G3"));
+        assert_eq!(
+            rev_parse_commit(&f.source, "refs/heads/orch/G3").as_deref(),
+            Some(new_main_sha.as_str())
+        );
+    }
+
+    #[test]
+    fn symbolic_ref_and_diverged_landed_branch_are_blocked_without_mutation() {
+        // 1. Diverged landed branch (user committed on orch/G3 after landing).
+        let mut f1 = RepoFixture::new();
+        f1.land_to_branch();
+        let main_before = rev_parse_commit(&f1.canonical, "refs/heads/main").unwrap();
+        git_ok(&f1.source, &["switch", "-q", "orch/G3"]);
+        fs::write(f1.source.join("human.txt"), "extra\n").unwrap();
+        git_ok(&f1.source, &["add", "."]);
+        git_ok(&f1.source, &["commit", "-q", "-m", "human commit"]);
+        git_ok(&f1.source, &["switch", "-q", "main"]);
+        let out = execute_undo_goal(
+            &mut f1.conn,
+            &f1.canonical,
+            Some(&f1.source),
+            "G3",
+            NOW + 5.0,
+        )
+        .unwrap();
+        assert_eq!(
+            out,
+            UndoGoalOutcome::LandingBlocked {
+                branch: "orch/G3".to_owned(),
+                reason: LandingBlockReason::BranchDiverged,
+            }
+        );
+        assert_eq!(
+            rev_parse_commit(&f1.canonical, "refs/heads/main").as_deref(),
+            Some(main_before.as_str())
+        );
+
+        // 2. Symbolic ref at refs/heads/orch/G3 is blocked.
+        let mut f2 = RepoFixture::new();
+        f2.land_to_branch();
+        git_ok(
+            &f2.source,
+            &["symbolic-ref", "refs/heads/orch/G3", "refs/heads/main"],
+        );
+        let out2 = execute_undo_goal(
+            &mut f2.conn,
+            &f2.canonical,
+            Some(&f2.source),
+            "G3",
+            NOW + 5.0,
+        )
+        .unwrap();
+        assert_eq!(
+            out2,
+            UndoGoalOutcome::LandingBlocked {
+                branch: "orch/G3".to_owned(),
+                reason: LandingBlockReason::SymbolicRef,
+            }
+        );
+    }
+
+    #[test]
+    fn undo_goal_rejects_active_running_goal_without_mutating_refs_or_db() {
+        let mut f = RepoFixture::new();
+        let landed_sha = f.land_to_branch();
+        let main_before = rev_parse_commit(&f.canonical, "refs/heads/main").unwrap();
+
+        // Transition G3 to active/running (disallowed by DESIGN.md §25.0 / U58).
+        orch_store::write(&mut f.conn, |tx| {
+            tx.execute(
+                "UPDATE goals SET state = 'active', updated_at = ?1 WHERE id = 'G3'",
+                [NOW],
+            )?;
+            v4::set_goal_phase(tx, "G3", "running", NOW)
+        })
+        .unwrap();
+
+        assert_eq!(plan_undo_goal(&f.conn, "G3").unwrap(), UndoGoalPlan::Stale);
+        assert_eq!(
+            execute_undo_goal(&mut f.conn, &f.canonical, Some(&f.source), "G3", NOW + 1.0).unwrap(),
+            UndoGoalOutcome::Stale
+        );
+
+        // Canonical main, source orch/G3, merges, and landings remain untouched.
+        assert_eq!(
+            rev_parse_commit(&f.canonical, "refs/heads/main").as_deref(),
+            Some(main_before.as_str())
+        );
+        assert_eq!(
+            rev_parse_commit(&f.source, "refs/heads/orch/G3").as_deref(),
+            Some(landed_sha.as_str())
+        );
+        let merge_count: i64 = f
+            .conn
+            .query_row("SELECT COUNT(*) FROM merges", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(merge_count, 2);
+        assert_eq!(v4::list_landings(&f.conn, "G3").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn deterministic_check_failure_blocks_undo_without_mutating_canonical_or_db() {
+        let mut f = RepoFixture::new();
+        let main_before = rev_parse_commit(&f.canonical, "refs/heads/main").unwrap();
+
+        let out = execute_undo_last_merge_with_check(
+            &mut f.conn,
+            &f.canonical,
+            "G3",
+            "M2",
+            NOW + 1.0,
+            |_, _| Ok(false),
+        )
+        .unwrap();
+        assert_eq!(out, UndoLastOutcome::ChecksFailed);
+        assert_eq!(
+            rev_parse_commit(&f.canonical, "refs/heads/main").as_deref(),
+            Some(main_before.as_str())
+        );
+        let merge_count: i64 = f
+            .conn
+            .query_row("SELECT COUNT(*) FROM merges", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(merge_count, 2);
     }
 
     #[test]
