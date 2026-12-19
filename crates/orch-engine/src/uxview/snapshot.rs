@@ -272,6 +272,22 @@ pub fn snapshot(
     } else {
         None
     };
+    let phase0 = if has_v4 {
+        match crate::phase0::session::list_active_sessions(conn, |goal_id| {
+            crate::phase0::blueprint::load_blueprint(conn, goal_id, None)
+                .ok()
+                .flatten()
+        }) {
+            Ok(sessions) => sessions
+                .into_iter()
+                .filter(|s| listed.contains(s.goal_id.as_str()))
+                .collect(),
+            Err(crate::phase0::session::SessionError::Store(e)) => return Err(e.into()),
+            Err(_) => Vec::new(),
+        }
+    } else {
+        Vec::new()
+    };
     let mut snap = Snapshot {
         contract_version: CONTRACT_VERSION.to_owned(),
         run_id: facts.run_id.clone(),
@@ -286,7 +302,7 @@ pub fn snapshot(
         goals: goal_rows,
         cards: card_rows,
         todo,
-        phase0: Vec::new(),
+        phase0,
         recovery,
         banners: super::briefing::unread_banners(&snap_briefings.unread),
         unread_briefings: super::briefing::unread_count(&snap_briefings.unread),
