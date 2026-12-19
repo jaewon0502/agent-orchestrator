@@ -218,9 +218,12 @@ pub fn inspect(raw_path: &str, guard: &FolderGuard) -> FolderInfo {
         };
     }
 
-    // Refuse broken git metadata (e.g. a `.git` file pointing to a missing worktree) so
-    // Screen 0 never offers `git init` over an unreadable or broken checkout.
-    if canon.join(".git").symlink_metadata().is_ok() {
+    // Refuse broken git metadata at or above `canon` (e.g. a `.git` file pointing to a missing
+    // worktree) so Screen 0 never offers `git init` or `here` inside a broken checkout.
+    if canon
+        .ancestors()
+        .any(|ancestor| ancestor.join(".git").symlink_metadata().is_ok())
+    {
         return refused(display);
     }
 
@@ -644,13 +647,41 @@ mod tests {
         let dangling_remote = inspect(repo.to_str().unwrap(), &guard);
         assert_eq!(dangling_remote.default_branch.as_deref(), Some("master"));
 
-        // Broken `.git` file pointing to a missing worktree is Refused (never Plain).
+        // Subdirectory of a healthy git repository is classified as Git.
+        let healthy_sub = inspect(repo.join("src").to_str().unwrap(), &guard);
+        assert_eq!(healthy_sub.kind, FolderKind::Git, "{healthy_sub:?}");
+        assert_eq!(healthy_sub.default_branch.as_deref(), Some("master"));
+
+        // Broken `.git` file pointing to a missing worktree is Refused at root and in subdirs.
         let broken = tmp.path().join("broken-wt");
-        fs::create_dir_all(&broken).unwrap();
+        fs::create_dir_all(broken.join("src")).unwrap();
+        fs::create_dir_all(broken.join("empty")).unwrap();
         fs::write(broken.join(".git"), "gitdir: ../nonexistent-worktree\n").unwrap();
         fs::write(broken.join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
-        let broken_info = inspect(broken.to_str().unwrap(), &guard);
-        assert_eq!(broken_info.kind, FolderKind::Refused, "{broken_info:?}");
+        fs::write(broken.join("src/a.rs"), "fn a() {}\n").unwrap();
+        for path in [broken.clone(), broken.join("src"), broken.join("empty")] {
+            let broken_info = inspect(path.to_str().unwrap(), &guard);
+            assert_eq!(
+                broken_info.kind,
+                FolderKind::Refused,
+                "path {path:?} -> {broken_info:?}"
+            );
+        }
+
+        // Plain and empty folders outside the broken checkout keep their normal classification.
+        let outside_plain = tmp.path().join("outside-plain");
+        let outside_empty = tmp.path().join("outside-empty");
+        fs::create_dir_all(&outside_plain).unwrap();
+        fs::create_dir_all(&outside_empty).unwrap();
+        fs::write(outside_plain.join("notes.txt"), "ok\n").unwrap();
+        assert_eq!(
+            inspect(outside_plain.to_str().unwrap(), &guard).kind,
+            FolderKind::Plain
+        );
+        assert_eq!(
+            inspect(outside_empty.to_str().unwrap(), &guard).kind,
+            FolderKind::Empty
+        );
     }
 
     #[test]
