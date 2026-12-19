@@ -856,13 +856,13 @@ fn package_requests_feedbacks_landings_briefings_and_skills() {
         .unwrap()
     );
 
-    // Briefings + partial index unread query.
+    // Briefings + partial index unread query + newest-first listing + latest goal_done lookup.
     orch_store::write(&mut conn, |tx| {
         v4::insert_briefing(
             tx,
             &BriefingRow {
                 id: "B1".into(),
-                scope: "goal".into(),
+                scope: "goal_done".into(),
                 goal_id: Some("G1".into()),
                 period_from: 100.0,
                 period_to: 150.0,
@@ -884,14 +884,50 @@ fn package_requests_feedbacks_landings_briefings_and_skills() {
                 created_at: 160.0,
             },
         )?;
+        // Same timestamp as B2: rowid tie-breaker puts B10 ahead of B2 (not lexicographical).
+        v4::insert_briefing(
+            tx,
+            &BriefingRow {
+                id: "B10".into(),
+                scope: "goal_done".into(),
+                goal_id: Some("G1".into()),
+                period_from: 100.0,
+                period_to: 160.0,
+                payload: json!({"summary": "latest"}),
+                read_at: None,
+                created_at: 160.0,
+            },
+        )?;
         Ok(())
     })
     .unwrap();
-    assert_eq!(v4::list_unread_briefings(&conn).unwrap().len(), 2);
+    assert_eq!(v4::count_unread_briefings(&conn).unwrap(), 3);
+    assert_eq!(v4::list_unread_briefings(&conn).unwrap().len(), 3);
+    assert!(v4::list_briefings(&conn, 0).unwrap().is_empty());
+    let listed: Vec<String> = v4::list_briefings(&conn, 2)
+        .unwrap()
+        .into_iter()
+        .map(|b| b.id)
+        .collect();
+    assert_eq!(listed, vec!["B10", "B2"]);
+    let all_listed: Vec<String> = v4::list_briefings(&conn, 10)
+        .unwrap()
+        .into_iter()
+        .map(|b| b.id)
+        .collect();
+    assert_eq!(all_listed, vec!["B10", "B2", "B1"]);
+    assert_eq!(
+        v4::latest_goal_briefing_id(&conn, "G1").unwrap().as_deref(),
+        Some("B10")
+    );
     orch_store::write(&mut conn, |tx| v4::mark_briefing_read(tx, "B1", 165.0)).unwrap();
-    let unread = v4::list_unread_briefings(&conn).unwrap();
-    assert_eq!(unread.len(), 1);
-    assert_eq!(unread[0].id, "B2");
+    assert_eq!(v4::count_unread_briefings(&conn).unwrap(), 2);
+    let unread: Vec<String> = v4::list_unread_briefings(&conn)
+        .unwrap()
+        .into_iter()
+        .map(|b| b.id)
+        .collect();
+    assert_eq!(unread, vec!["B10", "B2"]);
 
     // Personal skills: unique path, rescanning with new sha256 invalidates confirmation.
     let mut skill = PersonalSkillRow {

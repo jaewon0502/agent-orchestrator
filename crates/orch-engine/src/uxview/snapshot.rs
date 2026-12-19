@@ -5,9 +5,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 
 use orch_contract::{
-    CONTRACT_VERSION, CardRow, CardState, CommanderState, CommanderView, Counters, DisplayText,
-    EngineHealth, EngineState, GoalPhase, GoalRow, HoldBrief, HoldKind, LandingTarget, LeaseState,
-    MessageRef, OrchestrationView, PlaybookKind, Snapshot, StopState, TextOrigin, VerifyShare,
+    BriefingScope, CONTRACT_VERSION, CardRow, CardState, CommanderState, CommanderView, Counters,
+    DisplayText, EngineHealth, EngineState, GoalPhase, GoalRow, HoldBrief, HoldKind, LandingTarget,
+    LeaseState, MessageRef, OrchestrationView, PlaybookKind, Snapshot, StopState, TextOrigin,
+    VerifyShare,
 };
 use orch_store::read::{self, AttemptRow, CardFilter, LineageRow, StopRow};
 use orch_store::{Connection, StoreError, notices, work};
@@ -94,11 +95,20 @@ pub fn snapshot(
         .into_iter()
         .map(|a| (a.card_id.clone(), a))
         .collect();
+    let snap_briefings = super::briefing::load_snapshot_briefings(conn)?;
     // Every goal this program can read: §27.1 bounds only the cards, and no event removes a goal
     // (§27.6), so a goal a snapshot has stays in every later one.
     let goal_rows: Vec<GoalRow> = goals
         .iter()
-        .filter_map(|g| Some(goal_row(g, GoalState::parse(&g.state)?, &cards, facts)))
+        .filter_map(|g| {
+            Some(goal_row(
+                g,
+                GoalState::parse(&g.state)?,
+                &cards,
+                facts,
+                snap_briefings.latest_goal_briefings.get(&g.id).cloned(),
+            ))
+        })
         .collect();
     let listed: BTreeSet<&str> = goal_rows.iter().map(|g| g.goal_id.as_str()).collect();
     // Filter to readable goals before taking the RECENT_MERGED window so an unreadable goal's
@@ -135,6 +145,21 @@ pub fn snapshot(
         .collect();
 
     let notices = notices::list(conn)?;
+    let unread_goal_briefings: Vec<todo::UnreadBriefing<'_>> = snap_briefings
+        .unread
+        .iter()
+        .filter_map(|entry| {
+            if entry.briefing.scope != BriefingScope::GoalDone {
+                return None;
+            }
+            let goal_id = entry.briefing.goal_id.as_deref()?;
+            listed.contains(goal_id).then_some(todo::UnreadBriefing {
+                briefing_id: &entry.briefing.briefing_id,
+                goal_id,
+                created_at: entry.created_at,
+            })
+        })
+        .collect();
     let todo = todo::board(&Inputs {
         stops: &stops,
         paused_since,
@@ -142,6 +167,7 @@ pub fn snapshot(
         notices: &notices,
         cards: &shown_ids,
         pending_apply: facts.pending_apply.as_ref(),
+        unread_briefings: unread_goal_briefings,
     });
     let count = |states: &[CardState]| {
         i64::try_from(shown.iter().filter(|c| states.contains(&c.state)).count())
@@ -171,8 +197,8 @@ pub fn snapshot(
         todo,
         phase0: Vec::new(),
         recovery: None,
-        banners: Vec::new(),
-        unread_briefings: 0,
+        banners: super::briefing::unread_banners(&snap_briefings.unread),
+        unread_briefings: super::briefing::unread_count(&snap_briefings.unread),
     };
     fit_wire_limit(&mut snap)?;
     todo::stamp_board(&mut snap.todo, versions);
@@ -311,6 +337,7 @@ fn goal_row(
     state: GoalState,
     cards: &[Card<'_>],
     facts: &EngineFacts,
+    briefing_id: Option<String>,
 ) -> GoalRow {
     let mine = cards.iter().filter(|c| c.row.goal_id == g.id);
     let total = mine.clone().count();
@@ -339,7 +366,7 @@ fn goal_row(
         updated_at: g.updated_at,
         interrupted: false,
         preview_ready: false,
-        briefing_id: None,
+        briefing_id,
     }
 }
 

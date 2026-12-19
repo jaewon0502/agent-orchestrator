@@ -65,6 +65,13 @@ pub(super) struct HoldRow<'a> {
     pub strikes: i64,
 }
 
+/// An unread completion briefing that gets an `fyi` row (`briefing_unread:<id>`).
+pub(super) struct UnreadBriefing<'a> {
+    pub briefing_id: &'a str,
+    pub goal_id: &'a str,
+    pub created_at: f64,
+}
+
 /// What the board is made from.
 pub(super) struct Inputs<'a> {
     pub stops: &'a [StopRow],
@@ -75,6 +82,7 @@ pub(super) struct Inputs<'a> {
     /// The ids of the cards in the snapshot: a row names only those.
     pub cards: &'a BTreeSet<&'a str>,
     pub pending_apply: Option<&'a PendingApply>,
+    pub unread_briefings: Vec<UnreadBriefing<'a>>,
 }
 
 pub(super) fn board(inputs: &Inputs<'_>) -> TodoBoard {
@@ -138,10 +146,19 @@ pub(super) fn board(inputs: &Inputs<'_>) -> TodoBoard {
             .then(a.created_at.total_cmp(&b.created_at))
             .then_with(|| a.item_id.cmp(&b.item_id))
     });
-    TodoBoard {
-        decide_now,
-        fyi: Vec::new(),
+    let mut fyi_rows: BTreeMap<String, TodoItem> = BTreeMap::new();
+    for briefing in &inputs.unread_briefings {
+        let item = briefing_unread_row(briefing);
+        fyi_rows.entry(item.item_id.clone()).or_insert(item);
     }
+    let mut fyi: Vec<TodoItem> = fyi_rows.into_values().collect();
+    fyi.sort_by(|a, b| {
+        Reverse(rank(a.level))
+            .cmp(&Reverse(rank(b.level)))
+            .then(a.created_at.total_cmp(&b.created_at))
+            .then_with(|| a.item_id.cmp(&b.item_id))
+    });
+    TodoBoard { decide_now, fyi }
 }
 
 fn rank(level: Level) -> u8 {
@@ -284,6 +301,35 @@ fn notice_row(n: &Notice) -> Option<TodoItem> {
         n.created_at,
         Vec::new(),
     ))
+}
+
+fn briefing_unread_row(briefing: &UnreadBriefing<'_>) -> TodoItem {
+    let open = ActionSpec {
+        action: None,
+        query: Some("briefing".to_owned()),
+        copy: None,
+        key: "enter".to_owned(),
+        label: plain(MessageKey::ViewBriefing),
+        human_only: false,
+        needs_confirm: false,
+        destructive: false,
+        params: Vec::new(),
+    };
+    let mut item = row(
+        item_id(TodoKind::BriefingUnread, briefing.briefing_id),
+        TodoKind::BriefingUnread,
+        Level::Info,
+        TargetRef::new(Kind::Briefing, briefing.briefing_id).ok(),
+        message(
+            MessageKey::TodoBriefingUnreadTitle,
+            &[("goal_id", Scalar::Str(briefing.goal_id.to_owned()))],
+            Vec::new(),
+        ),
+        briefing.created_at,
+        vec![open],
+    );
+    item.urgency = Urgency::Fyi;
+    item
 }
 
 fn row(
