@@ -1047,10 +1047,7 @@ fn repo_scoped_undo_last_merge_blocks_fallthrough_across_goals_until_new_merge()
 #[test]
 fn hold_diagnosis_and_all_seven_recovery_actions_over_real_unix_socket() {
     let eng = LiveEngine::start("holds", |conn, root| {
-        let src = root.join("src");
-        let can = root.join("can.git");
-        fs::create_dir_all(&src).unwrap();
-        fs::create_dir_all(&can).unwrap();
+        let (src, can, base_sha, c1_sha, _) = setup_undo_repos(root);
         let sample_eta = EtaEstimate {
             stage: "replan".to_owned(),
             elapsed_s: 0,
@@ -1145,7 +1142,7 @@ fn hold_diagnosis_and_all_seven_recovery_actions_over_real_unix_socket() {
                     "kind": "build",
                     "title": format!("Held card {i}"),
                     "instructions": "Fix it",
-                    "owns_paths": [format!("src/c{i}.rs")]
+                    "owns_paths": [format!("src/c{i}.rs"), "a.txt"]
                 });
                 orch_store::work::insert_cards(
                     tx,
@@ -1168,6 +1165,16 @@ fn hold_diagnosis_and_all_seven_recovery_actions_over_real_unix_socket() {
                     NOW - 50.0,
                 )?;
             }
+            let base_tree = run_git(&can, &["rev-parse", &format!("{base_sha}^{{tree}}")]);
+            let c1_tree = run_git(&can, &["rev-parse", &format!("{c1_sha}^{{tree}}")]);
+            tx.execute(
+                "INSERT INTO attempts \
+                 (id, card_id, lineage_id, role, offering_id, host_id, base_sha, start_tree, \
+                  started_at, ended_at, outcome, result_tree) \
+                 VALUES ('A00004', 'C00004', 'L4', 'worker', 'offering-b', 'local', ?1, ?2, \
+                         ?3, ?4, 'failed', ?5)",
+                (&base_sha, &base_tree, NOW - 60.0, NOW - 55.0, &c1_tree),
+            )?;
             tx.execute(
                 "INSERT INTO attempts \
                  (id, card_id, lineage_id, role, offering_id, host_id, base_sha, start_tree, \
@@ -1301,7 +1308,8 @@ fn hold_diagnosis_and_all_seven_recovery_actions_over_real_unix_socket() {
         "Updated instructions"
     );
 
-    // 4. HoldOpenWorkspace (no modal, returns WorkspacePath 0700 dir) + HoldWorkspaceDone (human_only modal).
+    // 4. HoldOpenWorkspace (materializes last attempt tree into <state_root>/human/<card_id>, 0700)
+    //    + HoldWorkspaceDone (records offering="human" attempt + runs deterministic checks).
     let item4 = find_unhold(link.snapshot().unwrap(), "C00004");
     let diag4 = link.diagnosis(&item4).unwrap();
     let ws_resp = link
@@ -1317,10 +1325,15 @@ fn hold_diagnosis_and_all_seven_recovery_actions_over_real_unix_socket() {
     let Some(ActionResult::WorkspacePath { path: ws_path }) = ws_resp.result else {
         panic!("expected WorkspacePath, got {:?}", ws_resp.result);
     };
-    assert!(Path::new(&ws_path).starts_with(&eng.state_root));
+    assert_eq!(Path::new(&ws_path), eng.state_root.join("human/C00004"));
     assert_eq!(
         fs::metadata(&ws_path).unwrap().permissions().mode() & 0o777,
         0o700
+    );
+    // Last attempt's `result_tree` (`c1_tree`) must be materialized on disk.
+    assert_eq!(
+        fs::read_to_string(Path::new(&ws_path).join("a.txt")).unwrap(),
+        "feature a\n"
     );
     assert!(
         orch_store::read::kv_get(&ro, &workspace_kv_key("C00004"))
@@ -1328,10 +1341,63 @@ fn hold_diagnosis_and_all_seven_recovery_actions_over_real_unix_socket() {
             .is_some()
     );
 
+    // 4a. Modifying a protected file (`pyproject.toml`) must be rejected by nonexec deterministic
+    //     checks, recording a failed `offering_id = "human"` attempt while keeping C00004 held.
+    fs::write(
+        Path::new(&ws_path).join("pyproject.toml"),
+        "[project]\nname = \"tampered\"\n",
+    )
+    .unwrap();
+    let m4_bad = link
+        .act_on_diagnosis(
+            "h-ws-done-bad".into(),
+            &diag4,
+            ActionParams::HoldWorkspaceDone {
+                card_id: "C00004".into(),
+            },
+        )
+        .unwrap();
+    assert_eq!(m4_bad.status, ActionStatus::NeedsConfirm);
+    let ch4_bad = m4_bad.challenge.unwrap();
+    assert!(ch4_bad.human_only);
+    assert_eq!(
+        ch4_bad.op_label.key,
+        MessageKey::ActionHoldWorkspaceDoneLabel
+    );
+    let bad_resp = link
+        .confirm(&ch4_bad.challenge_id, "h-ws-done-bad-ok".into(), NOW + 4.5)
+        .unwrap();
+    assert_eq!(bad_resp.status, ActionStatus::Rejected);
+    assert_eq!(bad_resp.error.unwrap().code, "conflict");
+    assert_eq!(
+        orch_store::read::get_card(&ro, "C00004")
+            .unwrap()
+            .unwrap()
+            .state,
+        "held"
+    );
+    let attempts_after_bad = orch_store::read::list_attempts_for_card(&ro, "C00004").unwrap();
+    let failed_human = attempts_after_bad.last().unwrap();
+    assert_eq!(failed_human.offering_id, "human");
+    assert_eq!(failed_human.outcome.as_deref(), Some("failed"));
+    assert!(
+        failed_human
+            .reason
+            .as_deref()
+            .is_some_and(|r| !r.is_empty())
+    );
+
+    // 4b. Removing the protected file and saving a valid human edit passes deterministic checks,
+    //     records an `offering_id = "human"` attempt with the edited `result_tree`, and moves
+    //     C00004 to `checking`.
+    fs::remove_file(Path::new(&ws_path).join("pyproject.toml")).unwrap();
+    fs::write(Path::new(&ws_path).join("a.txt"), "human fixed a\n").unwrap();
+    let item4_retry = find_unhold(link.snapshot().unwrap(), "C00004");
+    let diag4_retry = link.diagnosis(&item4_retry).unwrap();
     let m4 = link
         .act_on_diagnosis(
             "h-ws-done".into(),
-            &diag4,
+            &diag4_retry,
             ActionParams::HoldWorkspaceDone {
                 card_id: "C00004".into(),
             },
@@ -1350,8 +1416,18 @@ fn hold_diagnosis_and_all_seven_recovery_actions_over_real_unix_socket() {
     poll_until(&mut link, |s| {
         s.cards
             .iter()
-            .any(|c| c.card_id == "C00004" && c.state == CardState::Waiting)
+            .any(|c| c.card_id == "C00004" && c.state == CardState::Checking)
     });
+    let attempts_after_ok = orch_store::read::list_attempts_for_card(&ro, "C00004").unwrap();
+    let ok_human = attempts_after_ok.last().unwrap();
+    assert_eq!(ok_human.offering_id, "human");
+    assert_eq!(ok_human.outcome.as_deref(), Some("ok"));
+    let collected_tree = ok_human.result_tree.as_deref().expect("human result_tree");
+    let can_repo = eng.root.join("can.git");
+    assert_eq!(
+        run_git(&can_repo, &["show", &format!("{collected_tree}:a.txt")]),
+        "human fixed a"
+    );
 
     // 5. HoldSkipCard via Diagnosis (Enter modal, human_only = false).
     let item5 = find_unhold(link.snapshot().unwrap(), "C00005");
@@ -1443,4 +1519,341 @@ fn hold_diagnosis_and_all_seven_recovery_actions_over_real_unix_socket() {
         .unwrap();
     assert!(!l6.held);
     assert_eq!(l6.strikes, 3);
+}
+
+#[test]
+fn plain_board_runs_configured_repo_profile_undo_checks_without_custom_hook() {
+    let can_holder = Arc::new(Mutex::new(PathBuf::new()));
+    let can_ref = Arc::clone(&can_holder);
+    let c2_holder = Arc::new(Mutex::new(String::new()));
+    let c2_ref = Arc::clone(&c2_holder);
+
+    // Plain `Board::new()` (no `with_undo_check` override — same production path as `Resident::serve`).
+    let eng = LiveEngine::start("plain-undo-check", move |conn, root| {
+        let (src, can, base_sha, c1_sha, c2_sha) = setup_undo_repos(root);
+        *can_ref.lock().unwrap() = can.clone();
+        *c2_ref.lock().unwrap() = c2_sha.clone();
+        orch_store::write(conn, |tx| {
+            tx.execute(
+                "INSERT INTO repos (id, source_path, canonical_path, default_branch, created_at) \
+                 VALUES ('R1', ?1, ?2, 'main', ?3)",
+                (src.to_str().unwrap(), can.to_str().unwrap(), NOW - 100.0),
+            )?;
+            for (gid, lid, cid, mid, old_sha, new_sha, ts) in [
+                ("G1", "L1", "C00001", "M1", &base_sha, &c1_sha, NOW - 50.0),
+                ("G2", "L2", "C00002", "M2", &c1_sha, &c2_sha, NOW - 40.0),
+            ] {
+                orch_store::work::insert_goal(
+                    tx,
+                    &orch_store::work::NewGoal {
+                        id: gid,
+                        repo_id: "R1",
+                        prompt: "undo check test",
+                        state: "done",
+                        milestone: Some("M1"),
+                        allowed_effects: &[],
+                        created_at: Some(ts - 10.0),
+                    },
+                    ts - 10.0,
+                )?;
+                orch_store::v4::set_goal_phase(tx, gid, "briefing", ts)?;
+                orch_store::work::insert_lineage(tx, lid, "R1", &[], &[], ts - 10.0)?;
+                let spec = json!({
+                    "slug": cid,
+                    "kind": "chore",
+                    "title": cid,
+                    "instructions": "Work",
+                    "owns_paths": ["a.txt", "b.txt"]
+                });
+                orch_store::work::insert_cards(
+                    tx,
+                    &[orch_store::work::NewCard {
+                        id: cid,
+                        goal_id: gid,
+                        repo_id: "R1",
+                        lineage_id: lid,
+                        slug: cid,
+                        kind: "chore",
+                        spec: &spec,
+                        depends_on: &[],
+                        state: "merged",
+                        acceptance_ref: None,
+                        acceptance_hashes: &[],
+                        hold_reason: None,
+                        hold_kind: None,
+                        created_at: Some(ts - 5.0),
+                    }],
+                    ts,
+                )?;
+                tx.execute(
+                    "INSERT INTO merges \
+                     (id, card_id, repo_id, candidate_sha, expected_old_sha, status, \
+                      enqueued_at, updated_at, merged_at) \
+                     VALUES (?1, ?2, 'R1', ?3, ?4, 'merged', ?5, ?5, ?5)",
+                    (mid, cid, new_sha, old_sha, ts),
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    });
+
+    let can = can_holder.lock().unwrap().clone();
+    let c2_sha = c2_holder.lock().unwrap().clone();
+    let mut link = eng.connect();
+
+    // 1. Without `repo_profiles` verification or `full_test`, plain Board fails closed (`refused`).
+    let refused_resp = link
+        .act(&ActionRequest {
+            request_id: "plain-undo-refused".to_owned(),
+            action: ActionKind::UndoLastMerge,
+            item_id: None,
+            target: Some(TargetRef {
+                kind: Kind::Goal,
+                id: "G2".to_owned(),
+            }),
+            params: ActionParams::UndoLastMerge {
+                goal_id: Some("G2".to_owned()),
+                repo_id: None,
+            },
+            expect: Expect {
+                snapshot_seq: None,
+                item_version: None,
+                blueprint: None,
+                merge_id: Some("M2".to_owned()),
+            },
+        })
+        .unwrap();
+    assert_eq!(refused_resp.status, ActionStatus::Rejected);
+    assert_eq!(refused_resp.error.unwrap().code, "refused");
+    assert_eq!(run_git(&can, &["rev-parse", "refs/heads/main"]), c2_sha);
+
+    let set_verification = |smoke_cmd: &str, full_cmd: &str| {
+        let mut rw = orch_store::open(&eng.db_path).unwrap();
+        let verification = json!({
+            "spec_version": 1,
+            "checks": [
+                {
+                    "kind": "smoke_cli",
+                    "check_id": "smoke_revert",
+                    "command": {
+                        "argv": ["/bin/sh", "-c", smoke_cmd],
+                        "cwd": ".",
+                        "env": [],
+                        "timeout_s": 30,
+                        "display": "smoke"
+                    },
+                    "stdin": null,
+                    "expect_exit": 0,
+                    "stdout_contains": [],
+                    "stdout_json_keys": []
+                },
+                {
+                    "kind": "junit",
+                    "check_id": "full_revert",
+                    "runner": "custom",
+                    "argv": ["/bin/sh", "-c", full_cmd],
+                    "expect": { "tests_min": 0, "failed": 0, "skipped": 0 },
+                    "scope": "full"
+                }
+            ],
+            "seed_check": "smoke_revert",
+            "full_test": ["full_revert"],
+            "m1_checks": ["smoke_revert"],
+            "network": "none",
+            "gpu": "none",
+            "metric_scoring": "local",
+            "proofs": [],
+            "red_on_base": {},
+            "feature_map_checks": { "areas": [] },
+            "ratchet": null,
+            "hash": "sha256:test"
+        });
+        orch_store::write(&mut rw, |tx| {
+            orch_store::v4::upsert_repo_profile(
+                tx,
+                &orch_store::v4::RepoProfileRow {
+                    repo_id: "R1".to_owned(),
+                    profile_version: 1,
+                    source_kind: "local_git".to_owned(),
+                    default_branch: "main".to_owned(),
+                    remote: None,
+                    form: "cli".to_owned(),
+                    languages: vec!["rust".to_owned()],
+                    manifests: vec![],
+                    verification,
+                    env: json!({}),
+                    guardrail_tools: vec![],
+                    guardrail_gaps: vec![],
+                    protected_extra: vec![],
+                    landing_default: "branch".to_owned(),
+                    hash: "sha256:profile".to_owned(),
+                    confirmed_at: NOW,
+                },
+            )
+        })
+        .unwrap();
+    };
+
+    // 2. Failing deterministic check in `repo_profiles.verification` aborts undo cleanly (`conflict`).
+    set_verification("test -f missing_file.txt", "true");
+    let m_fail = link
+        .act(&ActionRequest {
+            request_id: "plain-undo-fail".to_owned(),
+            action: ActionKind::UndoLastMerge,
+            item_id: None,
+            target: Some(TargetRef {
+                kind: Kind::Goal,
+                id: "G2".to_owned(),
+            }),
+            params: ActionParams::UndoLastMerge {
+                goal_id: Some("G2".to_owned()),
+                repo_id: None,
+            },
+            expect: Expect {
+                snapshot_seq: None,
+                item_version: None,
+                blueprint: None,
+                merge_id: Some("M2".to_owned()),
+            },
+        })
+        .unwrap();
+    assert_eq!(m_fail.status, ActionStatus::NeedsConfirm);
+    let fail_resp = link
+        .confirm(
+            &m_fail.challenge.unwrap().challenge_id,
+            "plain-undo-fail-ok".into(),
+            NOW + 1.0,
+        )
+        .unwrap();
+    assert_eq!(fail_resp.status, ActionStatus::Rejected);
+    assert_eq!(fail_resp.error.unwrap().code, "conflict");
+    assert_eq!(run_git(&can, &["rev-parse", "refs/heads/main"]), c2_sha);
+
+    // 3. Passing smoke check + failing full-only check succeeds on `TreeUnchanged` (`UndoLastMerge`
+    //    on latest merge M2 skips the `Full`-only check and commits the revert).
+    set_verification(
+        "test -f a.txt && test ! -f b.txt",
+        "test -f only_when_tree_changed.txt",
+    );
+    let m_ok = link
+        .act(&ActionRequest {
+            request_id: "plain-undo-ok".to_owned(),
+            action: ActionKind::UndoLastMerge,
+            item_id: None,
+            target: Some(TargetRef {
+                kind: Kind::Goal,
+                id: "G2".to_owned(),
+            }),
+            params: ActionParams::UndoLastMerge {
+                goal_id: Some("G2".to_owned()),
+                repo_id: None,
+            },
+            expect: Expect {
+                snapshot_seq: None,
+                item_version: None,
+                blueprint: None,
+                merge_id: Some("M2".to_owned()),
+            },
+        })
+        .unwrap();
+    assert_eq!(m_ok.status, ActionStatus::NeedsConfirm);
+    let ok_resp = link
+        .confirm(
+            &m_ok.challenge.unwrap().challenge_id,
+            "plain-undo-ok-confirm".into(),
+            NOW + 2.0,
+        )
+        .unwrap();
+    assert_eq!(ok_resp.status, ActionStatus::Done);
+    let after_m2_undo = run_git(&can, &["rev-parse", "refs/heads/main"]);
+    assert_ne!(after_m2_undo, c2_sha);
+
+    // 4. Push an unrelated commit `c.txt` onto canonical `main` so undoing G1/M1 runs under
+    //    `RevertCheckScope::TreeChanged` (must execute the `Full` check too!).
+    let work3 = eng.root.join("work3");
+    run_git(
+        &eng.root,
+        &["clone", can.to_str().unwrap(), work3.to_str().unwrap()],
+    );
+    run_git(&work3, &["config", "user.name", "Worker"]);
+    run_git(&work3, &["config", "user.email", "worker@example.com"]);
+    fs::write(work3.join("c.txt"), "feature c\n").unwrap();
+    run_git(&work3, &["add", "c.txt"]);
+    run_git(&work3, &["commit", "-m", "later commit c"]);
+    run_git(&work3, &["push", "origin", "main"]);
+    let c3_sha = run_git(&can, &["rev-parse", "refs/heads/main"]);
+
+    // 4a. Because `full_revert` checks `only_when_tree_changed.txt`, `TreeChanged` fails (`conflict`).
+    set_verification("test ! -f a.txt", "test -f only_when_tree_changed.txt");
+    let m_g1_fail = link
+        .act(&ActionRequest {
+            request_id: "plain-undo-g1-fail".to_owned(),
+            action: ActionKind::UndoGoal,
+            item_id: None,
+            target: Some(TargetRef {
+                kind: Kind::Goal,
+                id: "G1".to_owned(),
+            }),
+            params: ActionParams::UndoGoal {
+                goal_id: "G1".to_owned(),
+            },
+            expect: Expect {
+                snapshot_seq: None,
+                item_version: None,
+                blueprint: None,
+                merge_id: None,
+            },
+        })
+        .unwrap();
+    assert_eq!(m_g1_fail.status, ActionStatus::NeedsConfirm);
+    let g1_fail_resp = link
+        .confirm(
+            &m_g1_fail.challenge.unwrap().challenge_id,
+            "plain-undo-g1-fail-ok".into(),
+            NOW + 3.0,
+        )
+        .unwrap();
+    assert_eq!(g1_fail_resp.status, ActionStatus::Rejected);
+    assert_eq!(g1_fail_resp.error.unwrap().code, "conflict");
+    assert_eq!(run_git(&can, &["rev-parse", "refs/heads/main"]), c3_sha);
+
+    // 4b. When `full_revert` passes on the reverted tree (`c.txt` present, `a.txt` removed),
+    //     `UndoGoal` commits cleanly (`Done`).
+    set_verification("test ! -f a.txt", "test -f c.txt && test ! -f a.txt");
+    let m_g1_ok = link
+        .act(&ActionRequest {
+            request_id: "plain-undo-g1-ok".to_owned(),
+            action: ActionKind::UndoGoal,
+            item_id: None,
+            target: Some(TargetRef {
+                kind: Kind::Goal,
+                id: "G1".to_owned(),
+            }),
+            params: ActionParams::UndoGoal {
+                goal_id: "G1".to_owned(),
+            },
+            expect: Expect {
+                snapshot_seq: None,
+                item_version: None,
+                blueprint: None,
+                merge_id: None,
+            },
+        })
+        .unwrap();
+    assert_eq!(m_g1_ok.status, ActionStatus::NeedsConfirm);
+    let g1_ok_resp = link
+        .confirm(
+            &m_g1_ok.challenge.unwrap().challenge_id,
+            "plain-undo-g1-ok-confirm".into(),
+            NOW + 4.0,
+        )
+        .unwrap();
+    assert_eq!(g1_ok_resp.status, ActionStatus::Done);
+    let final_sha = run_git(&can, &["rev-parse", "refs/heads/main"]);
+    assert_ne!(final_sha, c3_sha);
+    assert_eq!(
+        run_git(&can, &["show", &format!("{final_sha}:c.txt")]),
+        "feature c"
+    );
 }

@@ -247,7 +247,7 @@ fn reference_snapshot(
             );
         }
     }
-    let holds = holds(conn, &shown, &lineages)?;
+    let holds = holds(conn, &shown, &lineages, has_v4)?;
     let mut card_rows = Vec::with_capacity(shown.len());
     for c in &shown {
         let lineage = lineages

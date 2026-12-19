@@ -39,6 +39,13 @@ pub enum HoldActionOutcome {
         card_id: String,
         workspace_path: String,
     },
+    /// Human workspace submission failed deterministic checks; a failed `offering = "human"`
+    /// attempt was recorded and the card stays `held`.
+    CheckFailed {
+        card_id: String,
+        attempt_id: String,
+        failures: Vec<String>,
+    },
     /// Card is no longer in an actionable `held` state (or no open workspace exists for
     /// `hold_workspace_done`).
     Stale,
@@ -446,6 +453,25 @@ pub fn record_workspace_opened(
     workspace_path: &str,
     now: f64,
 ) -> Result<HoldActionOutcome, HoldActionError> {
+    record_workspace_opened_with_tree(conn, card_id, workspace_path, None, None, None, now)
+}
+
+/// Record a human repair workspace (`ActionParams::HoldOpenWorkspace`) together with the
+/// materialized attempt tree metadata (`base_sha`, `start_tree`, `source_tree`) so
+/// `hold_workspace_done` can collect the edited tree into a `human` attempt (DESIGN.md:2618).
+///
+/// # Errors
+/// Returns [`HoldActionError::Invalid`] on malformed `card_id`, empty/relative `workspace_path`,
+/// or non-finite `now`, or propagates SQLite errors.
+pub fn record_workspace_opened_with_tree(
+    conn: &mut Connection,
+    card_id: &str,
+    workspace_path: &str,
+    base_sha: Option<&str>,
+    start_tree: Option<&str>,
+    source_tree: Option<&str>,
+    now: f64,
+) -> Result<HoldActionOutcome, HoldActionError> {
     parse_canonical_id(card_id, Some(Kind::Card))
         .map_err(|_| HoldActionError::Invalid("invalid card_id"))?;
     if !now.is_finite()
@@ -459,10 +485,23 @@ pub fn record_workspace_opened(
         let Some(card) = require_actionable_held(tx, card_id)? else {
             return missing_or_stale(tx, card_id);
         };
+        let mut payload = Map::new();
+        payload.insert("path".to_owned(), json!(workspace_path));
+        payload.insert("opened_at".to_owned(), json!(now));
+        payload.insert("completed_at".to_owned(), Value::Null);
+        if let Some(sha) = base_sha {
+            payload.insert("base_sha".to_owned(), json!(sha));
+        }
+        if let Some(tree) = start_tree {
+            payload.insert("start_tree".to_owned(), json!(tree));
+        }
+        if let Some(tree) = source_tree {
+            payload.insert("source_tree".to_owned(), json!(tree));
+        }
         kv_set(
             tx,
             &workspace_kv_key(&card.id),
-            &json!({ "path": workspace_path, "opened_at": now, "completed_at": null }),
+            &Value::Object(payload),
             now,
         )?;
         Ok(HoldActionOutcome::WorkspaceOpened {
@@ -471,6 +510,137 @@ pub fn record_workspace_opened(
         })
     })
     .map_err(Into::into)
+}
+
+/// Record a collected human workspace tree as an `offering_id = "human"` worker attempt
+/// (DESIGN.md:2618).
+///
+/// - When `check_failures` is non-empty, records the attempt with `outcome = "failed"` and keeps
+///   the card `held` (workspace remains open so the human can fix and resubmit).
+/// - When `check_failures` is empty, records the attempt with `outcome = "ok"`, marks the
+///   workspace complete, transitions the card `held -> checking` so deterministic checks and
+///   judging run on the collected tree, and emits an `"unheld"` event.
+///
+/// # Errors
+/// Returns [`HoldActionError::Invalid`] on invalid arguments or propagates SQLite/event errors.
+pub fn complete_workspace_fix_with_tree(
+    conn: &mut Connection,
+    card_id: &str,
+    result_tree: &str,
+    check_failures: &[String],
+    now: f64,
+) -> Result<HoldActionOutcome, HoldActionError> {
+    parse_canonical_id(card_id, Some(Kind::Card))
+        .map_err(|_| HoldActionError::Invalid("invalid card_id"))?;
+    if !now.is_finite() || result_tree.trim().is_empty() {
+        return Err(HoldActionError::Invalid("invalid workspace result"));
+    }
+    let mut emit_err: Option<EmitError> = None;
+    let res = orch_store::write(conn, |tx| {
+        let Some(card) = require_actionable_held(tx, card_id)? else {
+            return missing_or_stale(tx, card_id);
+        };
+        let key = workspace_kv_key(card_id);
+        let Some(Value::Object(mut ws)) = read::kv_get(tx, &key)? else {
+            return Ok(HoldActionOutcome::Stale);
+        };
+        if ws.get("completed_at").is_some_and(|v| !v.is_null()) {
+            return Ok(HoldActionOutcome::Stale);
+        }
+        let Some(base_sha) = ws
+            .get("base_sha")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+        else {
+            return Ok(HoldActionOutcome::Stale);
+        };
+        let Some(start_tree) = ws
+            .get("start_tree")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+        else {
+            return Ok(HoldActionOutcome::Stale);
+        };
+        let opened_at = ws.get("opened_at").and_then(Value::as_f64).unwrap_or(now);
+        let attempt_id = work::issue_id(tx, IdKind::Attempt)?;
+        if !check_failures.is_empty() {
+            let reason = check_failures.join(",");
+            tx.execute(
+                "INSERT INTO attempts \
+                 (id, card_id, lineage_id, role, offering_id, host_id, base_sha, start_tree, \
+                  started_at, ended_at, outcome, reason, result_tree, counts_as_failure) \
+                 VALUES (?1, ?2, ?3, 'worker', 'human', 'human', ?4, ?5, ?6, ?7, 'failed', ?8, \
+                  ?9, 0)",
+                (
+                    &attempt_id,
+                    &card.id,
+                    &card.lineage_id,
+                    &base_sha,
+                    &start_tree,
+                    opened_at,
+                    now,
+                    &reason,
+                    result_tree,
+                ),
+            )?;
+            return Ok(HoldActionOutcome::CheckFailed {
+                card_id: card.id,
+                attempt_id,
+                failures: check_failures.to_vec(),
+            });
+        }
+
+        tx.execute(
+            "INSERT INTO attempts \
+             (id, card_id, lineage_id, role, offering_id, host_id, base_sha, start_tree, \
+              started_at, ended_at, outcome, result_tree, counts_as_failure) \
+             VALUES (?1, ?2, ?3, 'worker', 'human', 'human', ?4, ?5, ?6, ?7, 'ok', ?8, 0)",
+            (
+                &attempt_id,
+                &card.id,
+                &card.lineage_id,
+                &base_sha,
+                &start_tree,
+                opened_at,
+                now,
+                result_tree,
+            ),
+        )?;
+        ws.insert("completed_at".to_owned(), json!(now));
+        ws.insert("attempt_id".to_owned(), json!(&attempt_id));
+        ws.insert("result_tree".to_owned(), json!(result_tree));
+        kv_set(tx, &key, &Value::Object(ws), now)?;
+
+        tx.execute(
+            "UPDATE cards SET state = 'checking', hold_kind = NULL, hold_reason = NULL, \
+             updated_at = ?1 WHERE id = ?2 AND state = 'held'",
+            (now, &card.id),
+        )?;
+        tx.execute("DELETE FROM card_retry WHERE card_id = ?1", [&card.id])?;
+        release_lineage_if_clear(tx, &card.lineage_id, now)?;
+        emit_unheld(
+            tx,
+            &card,
+            "workspace_done",
+            json!({
+                "offering_id": "human",
+                "attempt_id": attempt_id,
+                "result_tree": result_tree,
+                "next_state": "checking",
+            }),
+            now,
+            &mut emit_err,
+        )?;
+        Ok(HoldActionOutcome::Applied {
+            card_id: card.id,
+            lineage_id: card.lineage_id,
+            next_state: "checking".to_owned(),
+        })
+    });
+    if let Some(err) = emit_err {
+        return Err(err.into());
+    }
+    res.map_err(Into::into)
 }
 
 /// Mark a human repair workspace done (`ActionParams::HoldWorkspaceDone`) and release the held

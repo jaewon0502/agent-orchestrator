@@ -3,7 +3,7 @@
 mod added;
 mod applied;
 pub mod apply;
-mod attempt;
+pub(crate) mod attempt;
 mod backpressure;
 mod baseline;
 pub mod blind;

@@ -30,7 +30,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Read as _};
-use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
+use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
@@ -55,11 +55,11 @@ use super::server::{EventSource, Handler, PeerContext};
 use super::wire::{ErrorCode, WireError};
 use crate::diff::{DiffError, diff_view, valid_relative_path};
 use crate::feedback::{SubmitOutcome, submit_feedback};
-use crate::gitops::{WIP_PREFIX, check_attempt_id};
+use crate::gitops::{Canonical, CollectOpts, Git, GitOptions, WIP_PREFIX, check_attempt_id};
 use crate::hold_actions::{
     HoldActionError, HoldActionOutcome, MAX_CARD_JSON_BYTES, MAX_HINT_CHARS, accept_replan,
-    complete_workspace_fix, edit_card, record_workspace_opened, retry_with_hint, retry_with_route,
-    skip_card, workspace_kv_key,
+    complete_workspace_fix_with_tree, edit_card, record_workspace_opened_with_tree,
+    retry_with_hint, retry_with_route, skip_card, workspace_kv_key,
 };
 use crate::manager::apply::ApplyFailure;
 use crate::manager::landing::{
@@ -67,8 +67,8 @@ use crate::manager::landing::{
 };
 use crate::manager::undo::{
     RevertCheckScope, UndoError, UndoGoalOutcome, UndoGoalPlan, UndoLastOutcome, UndoLastPlan,
-    execute_undo_goal_with_check, execute_undo_last_merge_with_check, plan_undo_goal,
-    plan_undo_last_merge,
+    execute_undo_goal_with_check, execute_undo_last_merge_with_check, load_configured_undo_checks,
+    plan_undo_goal, plan_undo_last_merge,
 };
 use crate::phase0::blueprint::{
     BlueprintError, ConfirmBlueprintOutcome, UpdateBlueprintOutcome, confirm_blueprint,
@@ -1749,12 +1749,18 @@ impl Board {
         }
     }
 
-    fn run_undo_check(&self, wt: &Path, scope: RevertCheckScope) -> Result<bool, UndoError> {
-        match &self.undo_check {
-            Some(hook) => hook(wt, scope),
-            // Fail closed (DESIGN.md §25.6 U32): never skip deterministic checks when no
-            // check runner has been configured on the Board.
-            None => Ok(false),
+    fn resolve_undo_repo_id(conn: &Connection, req: &ActionRequest) -> Result<Option<String>, ()> {
+        match &req.params {
+            ActionParams::UndoLastMerge {
+                goal_id: Some(gid), ..
+            }
+            | ActionParams::UndoGoal { goal_id: gid } => Ok(orch_store::read::get_goal(conn, gid)
+                .map_err(drop)?
+                .map(|g| g.repo_id)),
+            ActionParams::UndoLastMerge {
+                repo_id: Some(rid), ..
+            } => Ok(Some(rid.clone())),
+            _ => Ok(None),
         }
     }
 
@@ -1767,7 +1773,15 @@ impl Board {
             return Ok(Some(rejection));
         }
         if self.undo_check.is_none() {
-            return Ok(Some(refused(req)));
+            let Some(repo_id) = Self::resolve_undo_repo_id(conn, req)? else {
+                return Ok(Some(refused(req)));
+            };
+            if load_configured_undo_checks(conn, &repo_id)
+                .map_err(drop)?
+                .is_none()
+            {
+                return Ok(Some(refused(req)));
+            }
         }
         Ok(None)
     }
@@ -1793,9 +1807,6 @@ impl Board {
         req: &ActionRequest,
         now: f64,
     ) -> Result<(ActionResponse, Vec<UxEventBody>), ()> {
-        if self.undo_check.is_none() {
-            return Ok((refused(req), Vec::new()));
-        }
         let (goal_id, expected_merge_id) = match resolve_undo_last_merge_target(conn, req)? {
             Ok(target) => target,
             Err(resp) => return Ok((resp, Vec::new())),
@@ -1806,13 +1817,25 @@ impl Board {
         let Some(repo) = orch_store::work::get_repo(conn, &goal.repo_id).map_err(drop)? else {
             return Ok((not_found_response(req), Vec::new()));
         };
+        let configured = if self.undo_check.is_none() {
+            match load_configured_undo_checks(conn, &goal.repo_id).map_err(drop)? {
+                Some(cfg) => Some(cfg),
+                None => return Ok((refused(req), Vec::new())),
+            }
+        } else {
+            None
+        };
         match execute_undo_last_merge_with_check(
             conn,
             Path::new(&repo.canonical_path),
             &goal_id,
             &expected_merge_id,
             now,
-            |wt, scope| self.run_undo_check(wt, scope),
+            |wt, scope| match (&self.undo_check, &configured) {
+                (Some(hook), _) => hook(wt, scope),
+                (None, Some(cfg)) => cfg.run(wt, scope),
+                (None, None) => Ok(false),
+            },
         ) {
             Ok(UndoLastOutcome::Undone {
                 revert_merge_id,
@@ -1891,13 +1914,25 @@ impl Board {
         let Some(repo) = orch_store::work::get_repo(conn, &goal.repo_id).map_err(drop)? else {
             return Ok((not_found_response(req), Vec::new()));
         };
+        let configured = if self.undo_check.is_none() {
+            match load_configured_undo_checks(conn, &goal.repo_id).map_err(drop)? {
+                Some(cfg) => Some(cfg),
+                None => return Ok((refused(req), Vec::new())),
+            }
+        } else {
+            None
+        };
         match execute_undo_goal_with_check(
             conn,
             Path::new(&repo.canonical_path),
             Some(Path::new(&repo.source_path)),
             goal_id,
             now,
-            |wt, scope| self.run_undo_check(wt, scope),
+            |wt, scope| match (&self.undo_check, &configured) {
+                (Some(hook), _) => hook(wt, scope),
+                (None, Some(cfg)) => cfg.run(wt, scope),
+                (None, None) => Ok(false),
+            },
         ) {
             Ok(UndoGoalOutcome::Undone {
                 revert_merge_ids,
@@ -2117,35 +2152,10 @@ impl Board {
             ActionParams::HoldAcceptReplan { card_id } => accept_replan(conn, card_id, now),
             ActionParams::HoldSkipCard { card_id } => skip_card(conn, card_id, now),
             ActionParams::HoldOpenWorkspace { card_id } => {
-                let base = self.state_root.clone().or_else(|| {
-                    conn.path()
-                        .filter(|p| !p.is_empty())
-                        .and_then(|p| Path::new(p).parent().map(Path::to_path_buf))
-                });
-                let Some(root) = base else {
-                    return Err(());
-                };
-                let abs_root = if root.is_absolute() {
-                    root
-                } else {
-                    std::env::current_dir().map_err(drop)?.join(root)
-                };
-                let ws_dir = abs_root.join("workspaces").join(format!("human-{card_id}"));
-                if ws_dir.exists() {
-                    let meta = fs::symlink_metadata(&ws_dir).map_err(drop)?;
-                    if meta.file_type().is_symlink() || !meta.is_dir() {
-                        return Err(());
-                    }
-                } else {
-                    let mut builder = fs::DirBuilder::new();
-                    builder.recursive(true).mode(0o700);
-                    builder.create(&ws_dir).map_err(drop)?;
-                }
-                let ws_str = ws_dir.to_str().ok_or(())?;
-                record_workspace_opened(conn, card_id, ws_str, now)
+                self.open_human_workspace(conn, card_id, now)?
             }
             ActionParams::HoldWorkspaceDone { card_id } => {
-                complete_workspace_fix(conn, card_id, now)
+                self.finish_human_workspace(conn, card_id, now)?
             }
             _ => return Ok(refused(req)),
         };
@@ -2179,11 +2189,213 @@ impl Board {
                     path: workspace_path,
                 }),
             }),
+            Ok(HoldActionOutcome::CheckFailed { .. }) => Ok(conflict_response(req)),
             Ok(HoldActionOutcome::Stale) => Ok(crate::control::stale(req.request_id.clone())),
             Ok(HoldActionOutcome::NotFound) => Ok(not_found_response(req)),
             Err(HoldActionError::Invalid(_)) => Ok(bad_request_response(req)),
             Err(HoldActionError::Store(_) | HoldActionError::Emit(_)) => Err(()),
         }
+    }
+
+    fn resolve_abs_state_root(&self, conn: &Connection) -> Result<PathBuf, ()> {
+        let base = self.state_root.clone().or_else(|| {
+            conn.path()
+                .filter(|p| !p.is_empty())
+                .and_then(|p| Path::new(p).parent().map(Path::to_path_buf))
+        });
+        let Some(root) = base else {
+            return Err(());
+        };
+        if root.is_absolute() {
+            Ok(root)
+        } else {
+            Ok(std::env::current_dir().map_err(drop)?.join(root))
+        }
+    }
+
+    fn open_human_workspace(
+        &self,
+        conn: &mut Connection,
+        card_id: &str,
+        now: f64,
+    ) -> Result<Result<HoldActionOutcome, HoldActionError>, ()> {
+        let Some(card) = orch_store::read::get_card(conn, card_id).map_err(drop)? else {
+            return Ok(Ok(HoldActionOutcome::NotFound));
+        };
+        if card.state != "held" || card.hold_kind.as_deref() == Some("one_way") {
+            return Ok(Ok(HoldActionOutcome::Stale));
+        }
+        let Some(repo) = orch_store::work::get_repo(conn, &card.repo_id).map_err(drop)? else {
+            return Ok(Ok(HoldActionOutcome::NotFound));
+        };
+        let abs_root = self.resolve_abs_state_root(conn)?;
+        let git = Git::new(&abs_root.join("gitconfig"), GitOptions::default()).map_err(drop)?;
+        let canonical = Canonical::new(git, Path::new(&repo.canonical_path));
+        let (base_sha, start_tree, source_tree) =
+            match orch_store::read::list_attempts_for_card(conn, card_id)
+                .map_err(drop)?
+                .pop()
+            {
+                Some(attempt) => {
+                    let source = attempt
+                        .result_tree
+                        .filter(|t| !t.trim().is_empty())
+                        .unwrap_or_else(|| attempt.start_tree.clone());
+                    (attempt.base_sha, attempt.start_tree, source)
+                }
+                None => {
+                    let main_sha = canonical.rev_parse("refs/heads/main").map_err(drop)?;
+                    let main_tree = canonical.tree_of(&main_sha).map_err(drop)?;
+                    (main_sha, main_tree.clone(), main_tree)
+                }
+            };
+
+        let human_root = abs_root.join("human");
+        if human_root.exists() {
+            let meta = fs::symlink_metadata(&human_root).map_err(drop)?;
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(());
+            }
+        } else {
+            let mut builder = fs::DirBuilder::new();
+            builder.recursive(true).mode(0o700);
+            builder.create(&human_root).map_err(drop)?;
+        }
+        let ws_dir = human_root.join(card_id);
+        if let Ok(meta) = fs::symlink_metadata(&ws_dir) {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(());
+            }
+            fs::remove_dir_all(&ws_dir).map_err(drop)?;
+        }
+        let branch = format!("human-{card_id}");
+        canonical
+            .materialize(&source_tree, &ws_dir, &branch, None)
+            .map_err(drop)?;
+        fs::set_permissions(&ws_dir, fs::Permissions::from_mode(0o700)).map_err(drop)?;
+        let ws_str = ws_dir.to_str().ok_or(())?;
+        Ok(record_workspace_opened_with_tree(
+            conn,
+            card_id,
+            ws_str,
+            Some(&base_sha),
+            Some(&start_tree),
+            Some(&source_tree),
+            now,
+        ))
+    }
+
+    fn finish_human_workspace(
+        &self,
+        conn: &mut Connection,
+        card_id: &str,
+        now: f64,
+    ) -> Result<Result<HoldActionOutcome, HoldActionError>, ()> {
+        let Some(card) = orch_store::read::get_card(conn, card_id).map_err(drop)? else {
+            return Ok(Ok(HoldActionOutcome::NotFound));
+        };
+        if card.state != "held" || card.hold_kind.as_deref() == Some("one_way") {
+            return Ok(Ok(HoldActionOutcome::Stale));
+        }
+        let Some(Value::Object(ws)) =
+            orch_store::read::kv_get(conn, &workspace_kv_key(card_id)).map_err(drop)?
+        else {
+            return Ok(Ok(HoldActionOutcome::Stale));
+        };
+        if ws.get("completed_at").is_some_and(|v| !v.is_null()) {
+            return Ok(Ok(HoldActionOutcome::Stale));
+        }
+        let Some(ws_path) = ws.get("path").and_then(Value::as_str) else {
+            return Ok(Ok(HoldActionOutcome::Stale));
+        };
+        let Some(start_tree) = ws.get("start_tree").and_then(Value::as_str) else {
+            return Ok(Ok(HoldActionOutcome::Stale));
+        };
+        let abs_root = self.resolve_abs_state_root(conn)?;
+        let ws_dir = PathBuf::from(ws_path);
+        let human_root = fs::canonicalize(abs_root.join("human")).map_err(drop)?;
+        let ws_meta = fs::symlink_metadata(&ws_dir).map_err(drop)?;
+        if ws_meta.file_type().is_symlink() || !ws_meta.is_dir() {
+            return Err(());
+        }
+        let ws_canon = fs::canonicalize(&ws_dir).map_err(drop)?;
+        if !ws_canon.starts_with(&human_root) {
+            return Err(());
+        }
+        let Some(repo) = orch_store::work::get_repo(conn, &card.repo_id).map_err(drop)? else {
+            return Ok(Ok(HoldActionOutcome::NotFound));
+        };
+        let git = Git::new(&abs_root.join("gitconfig"), GitOptions::default()).map_err(drop)?;
+        let canonical = Canonical::new(git, Path::new(&repo.canonical_path));
+        let result_tree = canonical
+            .collect_tree(
+                &ws_canon,
+                &CollectOpts {
+                    base_tree: Some(start_tree),
+                    ..CollectOpts::default()
+                },
+            )
+            .map_err(drop)?;
+
+        let card_obj = crate::manager::codec::card_from_row(&card).map_err(drop)?;
+        let goal_card_rows = orch_store::read::list_cards(
+            conn,
+            orch_store::read::CardFilter {
+                goal_id: Some(&card.goal_id),
+                ..orch_store::read::CardFilter::default()
+            },
+        )
+        .map_err(drop)?;
+        let mut goal_cards = Vec::with_capacity(goal_card_rows.len());
+        for row in &goal_card_rows {
+            if let Ok(parsed) = crate::manager::codec::card_from_row(row) {
+                goal_cards.push(parsed);
+            }
+        }
+        let (acceptance_paths, test_ids) =
+            crate::manager::attempt::goal_inputs(&card_obj, &goal_cards);
+        let full_test: Option<crate::model::DoneCriterion> =
+            orch_store::read::kv_get(conn, &format!("repo:{}:full_test", card.repo_id))
+                .map_err(drop)?
+                .and_then(|v| crate::manager::codec::criterion(&v).ok());
+        let inspection = crate::manager::checker::inspect(
+            &canonical,
+            &card_obj.spec,
+            start_tree,
+            &result_tree,
+            &acceptance_paths,
+            &test_ids,
+            full_test.as_ref(),
+            None,
+        )
+        .map_err(drop)?;
+        let mut failures: Vec<String> =
+            inspection.failures.into_iter().map(str::to_owned).collect();
+        if !inspection.complete {
+            failures.push("incomplete_inspection".to_owned());
+        }
+        if failures.is_empty()
+            && let Some(configured) =
+                load_configured_undo_checks(conn, &card.repo_id).map_err(drop)?
+        {
+            let scratch = tempfile::tempdir().map_err(drop)?;
+            canonical
+                .write_files(&result_tree, scratch.path())
+                .map_err(drop)?;
+            if !configured
+                .run(scratch.path(), RevertCheckScope::TreeChanged)
+                .map_err(drop)?
+            {
+                failures.push("verification_failed".to_owned());
+            }
+        }
+        Ok(complete_workspace_fix_with_tree(
+            conn,
+            card_id,
+            &result_tree,
+            &failures,
+            now,
+        ))
     }
 
     fn confirm_skills_action(

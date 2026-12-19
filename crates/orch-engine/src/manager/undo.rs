@@ -18,14 +18,17 @@
 
 use std::collections::HashSet;
 use std::ffi::OsString;
-use std::path::{Path, PathBuf};
+use std::io::Write;
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use orch_contract::ids::{Kind, parse_canonical_id};
+use orch_contract::{Check, CheckScope, CommandSpec, VerificationSpec};
 use orch_store::v4::{self, NewLanding, NewRevertMerge};
 use orch_store::work::issue_id;
 use orch_store::write::{IdKind, kv_set};
-use orch_store::{Connection, StoreError};
+use orch_store::{Connection, StoreError, read};
 use serde::{Deserialize, Serialize};
 
 use super::landing;
@@ -67,6 +70,263 @@ pub enum RevertCheckScope {
     TreeUnchanged,
     /// Subsequent merges changed the tree, so full deterministic checks apply.
     TreeChanged,
+}
+
+#[derive(Clone, Debug)]
+struct UndoCheckCmd {
+    is_full_only: bool,
+    command: CommandSpec,
+    stdin: Option<String>,
+    expect_exit: i64,
+    stdout_contains: Vec<String>,
+}
+
+/// Configured deterministic verification commands loaded from `repo_profiles.verification`
+/// (DESIGN.md §27.8) or `kv("repo:<id>:full_test")` for verifying revert / human-fix trees.
+#[derive(Clone, Debug)]
+pub struct ConfiguredUndoChecks {
+    checks: Vec<UndoCheckCmd>,
+}
+
+impl ConfiguredUndoChecks {
+    /// Run the deterministic checks matching `scope` inside `worktree`.
+    ///
+    /// - `TreeUnchanged`: runs non-`Full` deterministic checks (falling back to all checks if
+    ///   every configured check is marked `Full`, so at least one check always executes).
+    /// - `TreeChanged`: runs every configured deterministic check (including `Full`).
+    ///
+    /// # Errors
+    /// Returns [`UndoError`] only on I/O or invalid configuration; command failures or timeouts
+    /// return `Ok(false)`.
+    pub fn run(&self, worktree: &Path, scope: RevertCheckScope) -> Result<bool, UndoError> {
+        let selected: Vec<&UndoCheckCmd> = match scope {
+            RevertCheckScope::TreeChanged => self.checks.iter().collect(),
+            RevertCheckScope::TreeUnchanged => {
+                let fast: Vec<&UndoCheckCmd> =
+                    self.checks.iter().filter(|c| !c.is_full_only).collect();
+                if fast.is_empty() {
+                    self.checks.iter().collect()
+                } else {
+                    fast
+                }
+            }
+        };
+        if selected.is_empty() {
+            return Ok(false);
+        }
+        for cmd in selected {
+            if !run_undo_check_command(worktree, cmd)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
+/// Load the repository's configured deterministic checks for undo / human-workspace verification.
+///
+/// Returns `Ok(None)` when neither `repo_profiles.verification` nor `kv("repo:<id>:full_test")`
+/// defines an executable deterministic check command so callers can fail closed (DESIGN.md §25.6).
+///
+/// # Errors
+/// Returns [`UndoError`] on invalid `repo_id` or SQLite errors.
+pub fn load_configured_undo_checks(
+    conn: &Connection,
+    repo_id: &str,
+) -> Result<Option<ConfiguredUndoChecks>, UndoError> {
+    parse_canonical_id(repo_id, Some(Kind::Repo))
+        .map_err(|_| UndoError::Invalid("invalid repo_id"))?;
+    let mut cmds = Vec::new();
+    if orch_store::user_version(conn)? >= 4
+        && let Some(profile) = v4::get_repo_profile(conn, repo_id)?
+        && let Ok(spec) = serde_json::from_value::<VerificationSpec>(profile.verification)
+    {
+        let full_ids: HashSet<&str> = spec.full_test.iter().map(String::as_str).collect();
+        for check in spec.checks {
+            match check {
+                Check::JUnitCheck(j) if !j.argv.is_empty() => {
+                    let is_full_only =
+                        j.scope == CheckScope::Full || full_ids.contains(j.check_id.as_str());
+                    cmds.push(UndoCheckCmd {
+                        is_full_only,
+                        command: CommandSpec {
+                            argv: j.argv,
+                            cwd: ".".to_owned(),
+                            env: Vec::new(),
+                            timeout_s: 300,
+                            display: j.check_id,
+                        },
+                        stdin: None,
+                        expect_exit: 0,
+                        stdout_contains: Vec::new(),
+                    });
+                }
+                Check::SmokeCliCheck(s) if !s.command.argv.is_empty() => {
+                    let is_full_only = full_ids.contains(s.check_id.as_str());
+                    cmds.push(UndoCheckCmd {
+                        is_full_only,
+                        command: s.command,
+                        stdin: s.stdin,
+                        expect_exit: s.expect_exit,
+                        stdout_contains: s.stdout_contains,
+                    });
+                }
+                Check::GuardrailCheck(g) if !g.command.argv.is_empty() => {
+                    let is_full_only = full_ids.contains(g.check_id.as_str());
+                    cmds.push(UndoCheckCmd {
+                        is_full_only,
+                        command: g.command,
+                        stdin: None,
+                        expect_exit: 0,
+                        stdout_contains: Vec::new(),
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+    if cmds.is_empty()
+        && let Some(val) = read::kv_get(conn, &format!("repo:{repo_id}:full_test"))?
+        && let Ok(criterion) = super::codec::criterion(&val)
+        && !criterion.argv.is_empty()
+    {
+        cmds.push(UndoCheckCmd {
+            is_full_only: false,
+            command: CommandSpec {
+                argv: criterion.argv,
+                cwd: ".".to_owned(),
+                env: Vec::new(),
+                timeout_s: 300,
+                display: "full_test".to_owned(),
+            },
+            stdin: None,
+            expect_exit: 0,
+            stdout_contains: Vec::new(),
+        });
+    }
+    if cmds.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(ConfiguredUndoChecks { checks: cmds }))
+    }
+}
+
+fn safe_worktree_subdir(worktree: &Path, cwd: &str) -> Option<PathBuf> {
+    let trimmed = cwd.trim();
+    if trimmed.is_empty() || trimmed == "." {
+        return Some(worktree.to_path_buf());
+    }
+    let rel = Path::new(trimmed);
+    if rel.is_absolute() {
+        return None;
+    }
+    let mut out = worktree.to_path_buf();
+    for comp in rel.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(seg) => out.push(seg),
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    let wt_canon = std::fs::canonicalize(worktree).ok()?;
+    let out_canon = std::fs::canonicalize(&out).ok()?;
+    if out_canon.starts_with(&wt_canon) && out_canon.is_dir() {
+        Some(out_canon)
+    } else {
+        None
+    }
+}
+
+fn run_undo_check_command(worktree: &Path, cmd: &UndoCheckCmd) -> Result<bool, UndoError> {
+    let Some((prog, args)) = cmd.command.argv.split_first() else {
+        return Ok(false);
+    };
+    if prog.trim().is_empty() {
+        return Ok(false);
+    }
+    let Some(dir) = safe_worktree_subdir(worktree, &cmd.command.cwd) else {
+        return Ok(false);
+    };
+    let mut process = Command::new(prog);
+    process
+        .args(args)
+        .current_dir(&dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if cmd.stdin.is_some() {
+        process.stdin(Stdio::piped());
+    } else {
+        process.stdin(Stdio::null());
+    }
+    for env in &cmd.command.env {
+        process.env(&env.name, &env.value);
+    }
+    let Ok(mut child) = process.spawn() else {
+        return Ok(false);
+    };
+    if let Some(input) = &cmd.stdin
+        && let Some(mut stdin) = child.stdin.take()
+    {
+        let _ = stdin.write_all(input.as_bytes());
+    }
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let out_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = stdout_pipe.take() {
+            let _ = std::io::Read::read_to_end(&mut r, &mut buf);
+        }
+        buf
+    });
+    let err_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = stderr_pipe.take() {
+            let _ = std::io::Read::read_to_end(&mut r, &mut buf);
+        }
+        buf
+    });
+    let timeout = Duration::from_secs(cmd.command.timeout_s.clamp(1, 300));
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    let stdout_bytes = out_thread.join().unwrap_or_default();
+    let _ = err_thread.join();
+    let Some(status) = status else {
+        return Ok(false);
+    };
+    let Some(code) = status.code() else {
+        return Ok(false);
+    };
+    if i64::from(code) != cmd.expect_exit {
+        return Ok(false);
+    }
+    if !cmd.stdout_contains.is_empty() {
+        let stdout_text = String::from_utf8_lossy(&stdout_bytes);
+        if cmd
+            .stdout_contains
+            .iter()
+            .any(|needle| !stdout_text.contains(needle.as_str()))
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Why a landed source branch/target cannot be safely updated during `undo_goal`.
