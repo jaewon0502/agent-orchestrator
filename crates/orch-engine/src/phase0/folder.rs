@@ -288,41 +288,45 @@ fn git_toplevel(dir: &Path) -> Option<PathBuf> {
     }
 }
 
+/// A `--quiet` ref lookup: `Some(Some(stdout))` when git exits 0, `Some(None)` when it exits 1
+/// (no such ref), `None` when git fails in any other way, runs past its deadline or prints past
+/// its cap.
+fn git_lookup(dir: &Path, args: &[&str]) -> Option<Option<String>> {
+    let opts = Opts {
+        limits: git::REF,
+        read_only: true,
+        config: &[],
+    };
+    match git::outcome(dir, args, opts)? {
+        Ok(out) => Some(Some(String::from_utf8_lossy(&out).trim().to_owned())),
+        Err(1) => Some(None),
+        Err(_) => None,
+    }
+}
+
+/// What `origin/HEAD` names when it points at a commit, else the branch `HEAD` is on, else
+/// `main` or `master`. A ref git says is not there moves on to the next; a lookup that fails
+/// leaves the branch unknown (`None`), since moving on would name a lower-ranked branch.
 fn git_default_branch(dir: &Path) -> Option<String> {
-    if let Some(out) = git_cmd(
-        dir,
-        &["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"],
-        git::REF,
-    ) {
-        let full = String::from_utf8_lossy(&out).trim().to_owned();
-        if let Some(branch) = full.strip_prefix("refs/remotes/origin/")
-            && !branch.is_empty()
-            && git_cmd(
-                dir,
-                &[
-                    "rev-parse",
-                    "--verify",
-                    "--quiet",
-                    &format!("{full}^{{commit}}"),
-                ],
-                git::REF,
-            )
-            .is_some()
-        {
+    let origin_head = ["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"];
+    if let Some(full) = git_lookup(dir, &origin_head)?
+        && let Some(branch) = full.strip_prefix("refs/remotes/origin/")
+        && !branch.is_empty()
+    {
+        let commit = format!("{full}^{{commit}}");
+        if git_lookup(dir, &["rev-parse", "--verify", "--quiet", &commit])?.is_some() {
             return Some(branch.to_owned());
         }
     }
-    if let Some(out) = git_cmd(dir, &["symbolic-ref", "--quiet", "HEAD"], git::REF) {
-        let s = String::from_utf8_lossy(&out).trim().to_owned();
-        if let Some(branch) = s.strip_prefix("refs/heads/")
-            && !branch.is_empty()
-        {
-            return Some(branch.to_owned());
-        }
+    if let Some(head) = git_lookup(dir, &["symbolic-ref", "--quiet", "HEAD"])?
+        && let Some(branch) = head.strip_prefix("refs/heads/")
+        && !branch.is_empty()
+    {
+        return Some(branch.to_owned());
     }
     for candidate in ["main", "master"] {
         let full = format!("refs/heads/{candidate}");
-        if git_cmd(dir, &["show-ref", "--verify", "--quiet", &full], git::REF).is_some() {
+        if git_lookup(dir, &["show-ref", "--verify", "--quiet", &full])?.is_some() {
             return Some(candidate.to_owned());
         }
     }
@@ -793,6 +797,77 @@ mod tests {
             "inherited GIT_DIR/GIT_WORK_TREE must not override target repo branch: {info:?}"
         );
         assert_eq!(info.dirty_files, Some(0));
+    }
+
+    #[test]
+    fn a_ref_lookup_that_fails_leaves_the_default_branch_unknown_not_the_next_guess() {
+        for case in [
+            "origin-head-exits-128",
+            "origin-head-never-exits",
+            "show-ref-main-exits-128",
+        ] {
+            let fake = tempfile::tempdir().unwrap();
+            assert!(
+                git::testing::run_child_test(
+                    "phase0::folder::tests::child_default_branch_under_a_failing_git",
+                    fake.path(),
+                    case,
+                ),
+                "{case}: the child test failed"
+            );
+        }
+    }
+
+    /// The test above in a child process whose PATH starts with a fake git.
+    #[test]
+    fn child_default_branch_under_a_failing_git() {
+        let Some((fake, case)) = git::testing::child_case() else {
+            return;
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let guard = guard_in(tmp.path());
+        let repo = tmp.path().join("proj");
+        fs::create_dir_all(&repo).unwrap();
+        run_git(&repo, &["init", "-q", "-b", "main"]);
+        fs::write(repo.join("a.txt"), "a\n").unwrap();
+        run_git(&repo, &["add", "a.txt"]);
+        run_git(&repo, &["commit", "-q", "-m", "init"]);
+        run_git(&repo, &["branch", "master"]);
+        let words = match case.as_str() {
+            // origin/HEAD names main while HEAD is on another branch.
+            "origin-head-exits-128" | "origin-head-never-exits" => {
+                run_git(&repo, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+                let origin_head = ["refs/remotes/origin/HEAD", "refs/remotes/origin/main"];
+                run_git(&repo, &["symbolic-ref", origin_head[0], origin_head[1]]);
+                run_git(&repo, &["checkout", "-q", "-b", "feature"]);
+                "symbolic-ref --quiet refs/remotes/origin/HEAD"
+            }
+            // A detached HEAD with both main and master.
+            "show-ref-main-exits-128" => {
+                run_git(&repo, &["checkout", "-q", "--detach"]);
+                "show-ref --verify --quiet refs/heads/main"
+            }
+            other => panic!("unknown case {other}"),
+        };
+        let path = repo.to_str().unwrap();
+        let healthy = inspect(path, &guard);
+        assert_eq!(healthy.default_branch.as_deref(), Some("main"), "{case}");
+
+        let hang = case.ends_with("never-exits");
+        git::testing::fail_git(&fake, words, hang);
+        let deadline = Duration::from_secs(2);
+        let cap = hang.then(|| git::testing::cap_deadlines(deadline));
+        let started = Instant::now();
+        let failing = inspect(path, &guard);
+        let took = started.elapsed();
+        drop(cap);
+        git::testing::heal_git(&fake);
+        if hang {
+            assert!(took >= deadline, "{case}: returned after {took:?}");
+        }
+        assert_eq!(failing.kind, FolderKind::Git, "{case}: {failing:?}");
+        assert_eq!(failing.default_branch, None, "{case}: {failing:?}");
+        assert_eq!(inspect(path, &guard), healthy, "{case}");
     }
 
     #[test]

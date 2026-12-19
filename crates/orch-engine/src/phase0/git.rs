@@ -10,9 +10,12 @@
 //! the stream's unnamed file, never a pipe, so it cannot fill and stall git; it is read back
 //! only after a non-zero exit, into an error this module drops.
 //!
-//! A command that cannot start, exits non-zero, runs past its deadline or prints past its cap
-//! gives `None`, which every call site already treats as a failed git. One limit stays: a git
-//! the kernel cannot kill (stuck in uninterruptible I/O) holds the call until it does exit.
+//! [`run`] gives `None` when a command cannot start, exits non-zero, runs past its deadline or
+//! prints past its cap. A command whose non-zero exit means something (`merge-base
+//! --is-ancestor`, `diff --quiet`, a `--quiet` ref lookup) goes through [`outcome`] or
+//! [`exit_code`] instead, which keep git's own exit code apart from a git that failed to run.
+//! One limit stays: a git the kernel cannot kill (stuck in uninterruptible I/O) holds the call
+//! until it does exit.
 
 use std::ffi::OsString;
 use std::io::Read as _;
@@ -83,11 +86,48 @@ pub(super) struct Opts<'a> {
 /// found or started, is older than gitops accepts, exits non-zero, runs past its deadline or
 /// prints past its cap.
 pub(super) fn run(dir: &Path, args: &[&str], opts: Opts<'_>) -> Option<Vec<u8>> {
+    outcome(dir, args, opts)?.ok()
+}
+
+/// `git -C <dir> <args>` under `opts`, when git ran to its own end: `Ok(stdout)` after exit 0,
+/// `Err(code)` after a non-zero exit. `None` when git did not: it could not be found or started,
+/// was killed at its deadline or its stdout cap, or died of a signal.
+pub(super) fn outcome(dir: &Path, args: &[&str], opts: Opts<'_>) -> Option<Result<Vec<u8>, i32>> {
     // Git::stream runs git from `/`, so a relative `dir` is taken from the manager's working
     // directory here, as the inherited working directory used to give it.
     let dir = std::path::absolute(dir).ok()?;
     let git = Git::new(Path::new("/dev/null"), GitOptions::default()).ok()?;
-    stdout_of(&git, &dir, args, opts).ok()
+    own_end(stdout_of(&git, &dir, args, opts))
+}
+
+/// [`stdout_of`]'s result when git ran to its own end. Git::stream notes every failure of its
+/// own (deadline, stdout cap, spawn, read); a non-zero exit of git's carries no note, and death
+/// by a signal gives a negative code.
+fn own_end(res: Result<Vec<u8>, GitError>) -> Option<Result<Vec<u8>, i32>> {
+    match res {
+        Ok(out) => Some(Ok(out)),
+        Err(e) if e.note.is_none() && e.returncode > 0 => Some(Err(e.returncode)),
+        Err(_) => None,
+    }
+}
+
+/// The exit code of `git -C <dir> <args>` when git ran to its own end (0 included); `None` as
+/// for [`outcome`].
+pub(super) fn exit_code(dir: &Path, args: &[&str], opts: Opts<'_>) -> Option<i32> {
+    outcome(dir, args, opts).map(|res| res.err().unwrap_or(0))
+}
+
+#[cfg(not(test))]
+fn deadline(limits: Limits) -> Duration {
+    limits.timeout
+}
+
+/// A test may cap the deadlines of the git commands its thread runs ([`testing::cap_deadlines`]).
+#[cfg(test)]
+fn deadline(limits: Limits) -> Duration {
+    testing::DEADLINE_CAP
+        .with(std::cell::Cell::get)
+        .map_or(limits.timeout, |cap| limits.timeout.min(cap))
 }
 
 fn stdout_of(git: &Git, dir: &Path, args: &[&str], opts: Opts<'_>) -> Result<Vec<u8>, GitError> {
@@ -100,7 +140,7 @@ fn stdout_of(git: &Git, dir: &Path, args: &[&str], opts: Opts<'_>) -> Result<Vec
     git.stream(
         &argv,
         &Stream {
-            timeout: Some(opts.limits.timeout),
+            timeout: Some(deadline(opts.limits)),
             config: opts.config,
             ..Stream::default()
         },
@@ -120,16 +160,120 @@ fn stdout_of(git: &Git, dir: &Path, args: &[&str], opts: Opts<'_>) -> Result<Vec
     )
 }
 
-/// What the Phase 0 tests use to make a real git hang and to look for processes left behind.
+/// What the Phase 0 tests use to make git hang or fail, to shorten its deadlines and to look
+/// for processes left behind.
 #[cfg(test)]
 pub(super) mod testing {
+    use std::cell::Cell;
+    use std::ffi::OsString;
     use std::os::unix::ffi::OsStrExt as _;
-    use std::os::unix::fs::OpenOptionsExt as _;
+    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
     use std::path::{Path, PathBuf};
     use std::process::Command;
     use std::sync::mpsc;
     use std::thread;
     use std::time::{Duration, Instant};
+
+    thread_local! {
+        pub(super) static DEADLINE_CAP: Cell<Option<Duration>> = const { Cell::new(None) };
+    }
+
+    /// Until dropped, no git command this thread runs gets a deadline past `cap`.
+    pub(in crate::phase0) struct DeadlineCap(());
+
+    impl Drop for DeadlineCap {
+        fn drop(&mut self) {
+            DEADLINE_CAP.with(|c| c.set(None));
+        }
+    }
+
+    pub(in crate::phase0) fn cap_deadlines(cap: Duration) -> DeadlineCap {
+        DEADLINE_CAP.with(|c| c.set(Some(cap)));
+        DeadlineCap(())
+    }
+
+    /// Writes `<dir>/bin/git`, a git that runs the real one (the first on this process's PATH)
+    /// for every command, except while `<dir>/fault` exists: a command whose arguments contain
+    /// the words in that file then exits 128, or never exits while `<dir>/hang` exists too.
+    /// Returns a PATH with the fake first, for a child process only.
+    fn fake_git_on_path(dir: &Path) -> OsString {
+        let path = std::env::var_os("PATH").unwrap();
+        let real = std::env::split_paths(&path)
+            .map(|d| d.join("git"))
+            .find(|g| {
+                g.metadata()
+                    .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+            })
+            .expect("a git on PATH");
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let (fault, hang) = (dir.join("fault"), dir.join("hang"));
+        std::fs::write(
+            bin.join("git"),
+            format!(
+                "#!/bin/sh\n\
+                 if [ -f '{fault}' ]; then\n\
+                 \x20 words=$(/bin/cat '{fault}')\n\
+                 \x20 case \" $* \" in *\" $words \"*)\n\
+                 \x20   if [ -f '{hang}' ]; then exec /bin/sleep 30; fi\n\
+                 \x20   exit 128 ;;\n\
+                 \x20 esac\n\
+                 fi\n\
+                 exec '{real}' \"$@\"\n",
+                fault = fault.display(),
+                hang = hang.display(),
+                real = real.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(bin.join("git"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut dirs = vec![bin];
+        dirs.extend(std::env::split_paths(&path));
+        std::env::join_paths(dirs).unwrap()
+    }
+
+    /// Runs the test `name` of this binary alone in a child process whose PATH starts with the
+    /// fake git of [`fake_git_on_path`] in `dir`, telling it `case` ([`child_case`]); true when
+    /// it passed. Only the child sees the fake.
+    pub(in crate::phase0) fn run_child_test(name: &str, dir: &Path, case: &str) -> bool {
+        Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture"])
+            .env("PATH", fake_git_on_path(dir))
+            .env("ORCH_TEST_FAKE_GIT_DIR", dir)
+            .env("ORCH_TEST_FAKE_GIT_CASE", case)
+            .status()
+            .unwrap()
+            .success()
+    }
+
+    /// In a test [`run_child_test`] started: the fake git's directory and the case; `None` in
+    /// an ordinary test run.
+    pub(in crate::phase0) fn child_case() -> Option<(PathBuf, String)> {
+        let dir = std::env::var_os("ORCH_TEST_FAKE_GIT_DIR")?;
+        Some((
+            PathBuf::from(dir),
+            std::env::var("ORCH_TEST_FAKE_GIT_CASE").ok()?,
+        ))
+    }
+
+    /// From now on the fake git in `dir` fails every command whose arguments contain `words`:
+    /// it exits 128, or never exits when `hang`.
+    pub(in crate::phase0) fn fail_git(dir: &Path, words: &str, hang: bool) {
+        if hang {
+            std::fs::write(dir.join("hang"), "").unwrap();
+        }
+        std::fs::write(dir.join("fault"), words).unwrap();
+    }
+
+    /// The fake git in `dir` runs the real one for every command again.
+    pub(in crate::phase0) fn heal_git(dir: &Path) {
+        for name in ["fault", "hang"] {
+            match std::fs::remove_file(dir.join(name)) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => panic!("{name}: {e}"),
+                _ => {}
+            }
+        }
+    }
 
     pub(in crate::phase0) fn mkfifo(path: &Path) {
         let c = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
@@ -315,6 +459,73 @@ mod tests {
         );
         assert!(started.elapsed() < limits.timeout);
         assert_eq!(testing::running_with(tmp.path()), Vec::<String>::new());
+    }
+
+    #[test]
+    fn exit_codes_are_git_own_and_a_killed_capped_or_unstarted_git_has_none() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fake = |name: &str, body: &str| {
+            let dir = tmp.path().join(name);
+            fs::create_dir_all(&dir).unwrap();
+            fake_git(&dir, body)
+        };
+        let limits = Limits {
+            timeout: Duration::from_secs(30),
+            max_stdout: 4,
+        };
+        let end = |git: &Git, limits: Limits| {
+            own_end(stdout_of(git, tmp.path(), &["diff"], opts(limits)))
+        };
+        let code = tmp.path().join("code");
+        let exits = fake("exits", &format!("exit $(/bin/cat '{}')", code.display()));
+        for (c, want) in [
+            ("0", Some(Ok(Vec::new()))),
+            ("1", Some(Err(1))),
+            ("128", Some(Err(128))),
+        ] {
+            fs::write(&code, c).unwrap();
+            assert_eq!(end(&exits, limits), want, "exit {c}");
+        }
+
+        let capped = fake("capped", "echo 12345; exit 1");
+        assert_eq!(end(&capped, limits), None, "a git killed at its cap");
+        let signalled = fake("signalled", "kill -9 $$");
+        assert_eq!(end(&signalled, limits), None, "a git dead of a signal");
+        let hung = fake("hung", "exec /bin/sleep 30");
+        let short = Limits {
+            timeout: Duration::from_millis(300),
+            ..limits
+        };
+        assert_eq!(end(&hung, short), None, "a git killed at its deadline");
+        let unstarted = fake("unstarted", "exit 0");
+        fs::remove_file(tmp.path().join("unstarted/git")).unwrap();
+        assert_eq!(end(&unstarted, limits), None, "a git that cannot start");
+
+        // The real git: `diff --cached --quiet` exits 1 for staged changes, and a `--quiet`
+        // lookup of a missing ref exits 1.
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let write = Opts {
+            limits: PLUMBING,
+            read_only: false,
+            config: &[],
+        };
+        assert!(run(&repo, &["init", "-q", "-b", "main"], write).is_some());
+        let quiet = ["diff", "--cached", "--quiet"];
+        assert_eq!(exit_code(&repo, &quiet, opts(PLUMBING)), Some(0));
+        fs::write(repo.join("a.txt"), "a\n").unwrap();
+        assert!(run(&repo, &["add", "a.txt"], write).is_some());
+        assert_eq!(exit_code(&repo, &quiet, opts(PLUMBING)), Some(1));
+        let head = ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"];
+        assert_eq!(outcome(&repo, &head, opts(PLUMBING)), Some(Err(1)));
+        assert_eq!(run(&repo, &head, opts(PLUMBING)), None);
+
+        // A thread's deadline cap shortens its deadlines until it is dropped.
+        {
+            let _cap = testing::cap_deadlines(Duration::from_millis(50));
+            assert_eq!(deadline(PLUMBING), Duration::from_millis(50));
+        }
+        assert_eq!(deadline(PLUMBING), PLUMBING.timeout);
     }
 
     #[test]
