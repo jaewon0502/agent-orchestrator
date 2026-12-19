@@ -804,3 +804,70 @@ fn a_resident_manager_backs_up_and_upgrades_a_version_3_database_once() {
     );
     assert!(!install.0.join("orch.db.v3.bak.1").exists());
 }
+
+#[test]
+fn a_resident_manager_refuses_to_upgrade_a_v3_database_with_needs_cards_goals() {
+    let install = Install::new();
+    let db_path = install.0.join("orch.db");
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = fs::remove_file(format!("{}{suffix}", db_path.display()));
+    }
+    let repo = install.0.join("repos/R1.git");
+    let git = Git::new(&install.0.join("gitconfig"), GitOptions::default()).unwrap();
+    let baseline = Canonical::new(git, &repo).integrity_baseline().unwrap();
+    let mut conn = orch_store::open(&db_path).unwrap();
+    assert_eq!(orch_store::migrate_to(&mut conn, 3).unwrap(), 3);
+    orch_store::write(&mut conn, |tx| {
+        work::insert_repo(
+            tx,
+            &work::RepoRow {
+                id: "R1".into(),
+                source_path: "source".into(),
+                canonical_path: repo.to_str().unwrap().into(),
+                default_branch: "main".into(),
+                remote_url: None,
+                public: None,
+            },
+            1.0,
+        )?;
+        work::insert_goal(
+            tx,
+            &work::NewGoal {
+                id: "G1",
+                repo_id: "R1",
+                prompt: "pending cards",
+                state: "needs_cards",
+                milestone: None,
+                allowed_effects: &[],
+                created_at: Some(1.0),
+            },
+            1.0,
+        )?;
+        kv_set(tx, "repo:R1:integrity", &baseline, 1.0)
+    })
+    .unwrap();
+    drop(conn);
+
+    // Resident manager refuses startup, leaves DB at V3, creates no backup, and offline status still reads it.
+    let mut manager = Manager(install.resident().spawn().unwrap());
+    assert!(!manager.ended().success());
+    let err = std::io::read_to_string(manager.0.stderr.take().unwrap()).unwrap();
+    assert!(
+        err.contains("needs_cards"),
+        "expected needs_cards refusal in stderr: {err:?}"
+    );
+    assert!(!install.socket().exists());
+    assert!(!install.0.join("orch.db.v3.bak").exists());
+
+    let ro = orch_store::open_read_only(&db_path).unwrap();
+    assert_eq!(orch_store::user_version(&ro).unwrap(), 3);
+    drop(ro);
+
+    let offline = install.detached(&[ORCH, "status", "--json"], false);
+    assert_eq!(offline.code, 3, "{offline:?}");
+    assert_eq!(
+        offline.json()["goals"].as_array().map(Vec::len),
+        Some(1),
+        "{offline:?}"
+    );
+}

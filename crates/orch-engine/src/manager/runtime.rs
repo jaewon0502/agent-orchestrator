@@ -215,6 +215,15 @@ fn open_phase(
 }
 
 pub(super) fn lock_state(paths: &StatePaths) -> Result<(ManagerLock, orch_store::Connection)> {
+    lock_state_with(paths, orch_store::migrate_with_report)
+}
+
+fn lock_state_with(
+    paths: &StatePaths,
+    migrate: impl FnOnce(
+        &mut orch_store::Connection,
+    ) -> std::result::Result<orch_store::MigrateOutcome, orch_store::StoreError>,
+) -> Result<(ManagerLock, orch_store::Connection)> {
     let root = &paths.root;
     if !root.is_absolute()
         || !owned(root, true)
@@ -231,7 +240,23 @@ pub(super) fn lock_state(paths: &StatePaths) -> Result<(ManagerLock, orch_store:
         return Err(Error::Invalid("manager schema mismatch"));
     }
     if version < orch_store::SCHEMA_VERSION {
-        let outcome = orch_store::migrate_with_report(&mut conn)?;
+        // DESIGN.md §32.1 / 20261216-db-v4.md #15: do not auto-upgrade a V3 database while
+        // goals are still waiting for legacy card-file submission.
+        if version < 4 {
+            let has_needs_cards: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM goals WHERE state = 'needs_cards')",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(orch_store::StoreError::from)?;
+            if has_needs_cards {
+                return Err(Error::Invalid(
+                    "cannot upgrade v3 database with pending needs_cards goals",
+                ));
+            }
+        }
+        let outcome = migrate(&mut conn)?;
         if outcome.from < 4 && outcome.to >= 4 {
             match &outcome.backup {
                 Some(backup) => eprintln!(
@@ -1533,5 +1558,37 @@ mod tests {
             std::slice::from_ref(&worktree),
             after.live
         ));
+    }
+
+    #[test]
+    fn lock_state_refuses_startup_and_keeps_v3_on_backup_sync_eio() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        let wt = root.join("worktrees");
+        fs::create_dir(&wt).unwrap();
+        fs::set_permissions(&wt, fs::Permissions::from_mode(0o700)).unwrap();
+        let paths = StatePaths::new(root.clone());
+        {
+            let mut conn = orch_store::open(paths.db()).unwrap();
+            assert_eq!(orch_store::migrate_to(&mut conn, 3).unwrap(), 3);
+        }
+
+        let err = super::lock_state_with(&paths, |conn| {
+            orch_store::db::migrate_with_report_and_sync(conn, |_| {
+                Err(std::io::Error::from_raw_os_error(libc::EIO))
+            })
+        })
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            super::Error::Store(orch_store::StoreError::Io(_))
+        ));
+        let ro = orch_store::open_read_only(paths.db()).unwrap();
+        assert_eq!(orch_store::user_version(&ro).unwrap(), 3);
+        assert!(!root.join("orch.db.v3.bak").exists());
     }
 }

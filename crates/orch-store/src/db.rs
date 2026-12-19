@@ -167,6 +167,28 @@ fn migrate_to_with_report(
     conn: &mut Connection,
     target: u32,
 ) -> Result<MigrateOutcome, StoreError> {
+    migrate_to_with_sync(conn, target, sync_parent_dir)
+}
+
+fn sync_parent_dir(parent: &Path) -> io::Result<()> {
+    File::open(parent)?.sync_all()
+}
+
+/// Internal hook allowing tests to inject a parent-directory sync failure (`EIO`) during
+/// pre-V4 backup commit without modifying production behavior.
+#[doc(hidden)]
+pub fn migrate_with_report_and_sync(
+    conn: &mut Connection,
+    sync_parent: impl FnOnce(&Path) -> io::Result<()>,
+) -> Result<MigrateOutcome, StoreError> {
+    migrate_to_with_sync(conn, SCHEMA_VERSION, sync_parent)
+}
+
+fn migrate_to_with_sync(
+    conn: &mut Connection,
+    target: u32,
+    sync_parent: impl FnOnce(&Path) -> io::Result<()>,
+) -> Result<MigrateOutcome, StoreError> {
     if target > SCHEMA_VERSION {
         return Err(StoreError::Invalid(
             "target schema exceeds supported version",
@@ -188,7 +210,7 @@ fn migrate_to_with_report(
     }
     let backup = if current > 0 && current < 4 && target >= 4 {
         match main_db_path(conn)? {
-            Some(db_path) => Some(backup_before_v4(conn, &db_path)?),
+            Some(db_path) => Some(backup_before_v4(conn, &db_path, sync_parent)?),
             None => None,
         }
     } else {
@@ -244,7 +266,11 @@ impl Drop for StagingDir {
 /// frames are merged into one self-contained file and the backup is never group/world-readable,
 /// then atomically links it to `<name>.v3.bak` (or `.v3.bak.<n>`) without following symlinks
 /// or overwriting an existing file.
-fn backup_before_v4(conn: &Connection, db_path: &Path) -> Result<PathBuf, StoreError> {
+fn backup_before_v4(
+    conn: &Connection,
+    db_path: &Path,
+    sync_parent: impl FnOnce(&Path) -> io::Result<()>,
+) -> Result<PathBuf, StoreError> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let parent = db_path
         .parent()
@@ -309,8 +335,9 @@ fn backup_before_v4(conn: &Connection, db_path: &Path) -> Result<PathBuf, StoreE
         )
     })?;
     fs::remove_file(&staged)?;
-    if let Ok(dir) = File::open(parent) {
-        let _ = dir.sync_all();
+    if let Err(e) = sync_parent(parent) {
+        let _ = fs::remove_file(&dest);
+        return Err(e.into());
     }
     Ok(dest)
 }
@@ -335,5 +362,23 @@ mod tests {
         symlink(&db, &link).unwrap();
         assert!(matches!(open_read_only(&link), Err(StoreError::Missing(_))));
         assert!(open_read_only(&db).is_ok());
+    }
+
+    #[test]
+    fn parent_dir_sync_eio_refuses_v4_upgrade_and_preserves_v3() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("orch.db");
+        let mut conn = open(&db).unwrap();
+        assert_eq!(migrate_to(&mut conn, 3).unwrap(), 3);
+        let err = migrate_to_with_sync(&mut conn, 4, |_| {
+            Err(io::Error::from_raw_os_error(libc::EIO))
+        })
+        .unwrap_err();
+        assert!(
+            matches!(err, StoreError::Io(ref e) if e.raw_os_error() == Some(libc::EIO)),
+            "expected EIO error, got {err:?}"
+        );
+        assert_eq!(user_version(&conn).unwrap(), 3);
+        assert!(!dir.path().join("orch.db.v3.bak").exists());
     }
 }

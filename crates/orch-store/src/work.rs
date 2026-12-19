@@ -139,23 +139,50 @@ pub struct NewGoal<'a> {
     pub created_at: Option<f64>,
 }
 
+fn phase_for_state(state: &str) -> &'static str {
+    match state {
+        "needs_cards" => "intake",
+        "done" => "done",
+        "cancelled" => "cancelled",
+        _ => "running",
+    }
+}
+
 /// # Errors
 /// A database failure.
 pub fn insert_goal(tx: &Transaction<'_>, g: &NewGoal<'_>, now: f64) -> Result<(), StoreError> {
-    tx.execute(
-        "INSERT INTO goals(id, repo_id, prompt, state, milestone, allowed_effects, created_at, \
-         updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-        params![
-            g.id,
-            g.repo_id,
-            g.prompt,
-            g.state,
-            g.milestone,
-            texts(g.allowed_effects),
-            or_now(g.created_at, now),
-            now
-        ],
-    )?;
+    if crate::db::user_version(tx)? >= 4 {
+        tx.execute(
+            "INSERT INTO goals(id, repo_id, prompt, state, phase, milestone, allowed_effects, \
+             created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            params![
+                g.id,
+                g.repo_id,
+                g.prompt,
+                g.state,
+                phase_for_state(g.state),
+                g.milestone,
+                texts(g.allowed_effects),
+                or_now(g.created_at, now),
+                now
+            ],
+        )?;
+    } else {
+        tx.execute(
+            "INSERT INTO goals(id, repo_id, prompt, state, milestone, allowed_effects, created_at, \
+             updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            params![
+                g.id,
+                g.repo_id,
+                g.prompt,
+                g.state,
+                g.milestone,
+                texts(g.allowed_effects),
+                or_now(g.created_at, now),
+                now
+            ],
+        )?;
+    }
     Ok(())
 }
 
@@ -174,10 +201,17 @@ pub fn set_goal_state(
     state: &str,
     now: f64,
 ) -> Result<(), StoreError> {
-    let n = tx.execute(
-        "UPDATE goals SET state = ?, updated_at = ? WHERE id = ?",
-        params![state, now, goal_id],
-    )?;
+    let n = if crate::db::user_version(tx)? >= 4 {
+        tx.execute(
+            "UPDATE goals SET state = ?, phase = ?, updated_at = ? WHERE id = ?",
+            params![state, phase_for_state(state), now, goal_id],
+        )?
+    } else {
+        tx.execute(
+            "UPDATE goals SET state = ?, updated_at = ? WHERE id = ?",
+            params![state, now, goal_id],
+        )?
+    };
     require(n, "goal", goal_id)
 }
 

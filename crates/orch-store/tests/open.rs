@@ -157,6 +157,7 @@ fn fresh_migration_creates_schema_4_without_v3_backup() {
 #[test]
 fn v3_upgrade_takes_consistent_private_backup_and_is_idempotent() {
     let tmp = tempfile::tempdir().unwrap();
+    let canon_dir = tmp.path().canonicalize().unwrap();
     let p = tmp.path().join("orch.db");
     let mut conn = orch_store::open(&p).unwrap();
     assert_eq!(orch_store::migrate_to(&mut conn, 3).unwrap(), 3);
@@ -174,7 +175,7 @@ fn v3_upgrade_takes_consistent_private_backup_and_is_idempotent() {
     assert_eq!(outcome.from, 3);
     assert_eq!(outcome.to, 4);
     let backup = outcome.backup.expect("pre-v4 backup path");
-    assert_eq!(backup, p.with_file_name("orch.db.v3.bak"));
+    assert_eq!(backup, canon_dir.join("orch.db.v3.bak"));
     assert_eq!(mode(&backup), 0o600);
 
     // Backup is standalone, passes integrity_check, stays at V3, and contains WAL rows.
@@ -205,9 +206,15 @@ fn v3_upgrade_takes_consistent_private_backup_and_is_idempotent() {
 #[test]
 fn v3_backup_never_overwrites_existing_file_or_symlink() {
     let tmp = tempfile::tempdir().unwrap();
-    let p = tmp.path().join("orch.db");
-    let first_bak = tmp.path().join("orch.db.v3.bak");
-    let link_target = tmp.path().join("victim");
+    let real = tmp.path().join("real");
+    std::fs::create_dir(&real).unwrap();
+    let canon_real = real.canonicalize().unwrap();
+    let alias = tmp.path().join("via");
+    std::os::unix::fs::symlink(&real, &alias).unwrap();
+
+    let p = alias.join("orch.db");
+    let first_bak = real.join("orch.db.v3.bak");
+    let link_target = real.join("victim");
     std::fs::write(&link_target, b"keep-me").unwrap();
     std::os::unix::fs::symlink(&link_target, &first_bak).unwrap();
 
@@ -215,7 +222,7 @@ fn v3_backup_never_overwrites_existing_file_or_symlink() {
     assert_eq!(orch_store::migrate_to(&mut conn, 3).unwrap(), 3);
     let outcome = orch_store::migrate_with_report(&mut conn).unwrap();
     let backup = outcome.backup.expect("fallback backup path");
-    assert_eq!(backup, p.with_file_name("orch.db.v3.bak.1"));
+    assert_eq!(backup, canon_real.join("orch.db.v3.bak.1"));
     assert_eq!(mode(&backup), 0o600);
     assert_eq!(std::fs::read(&link_target).unwrap(), b"keep-me");
 }
