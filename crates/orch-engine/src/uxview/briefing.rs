@@ -913,34 +913,37 @@ mod tests {
             text_args: BTreeMap::new(),
         })
         .unwrap();
-        let insert_bundle = |conn: &mut Connection,
-                             id: &str,
-                             at: f64,
-                             req: i64,
-                             status: &str,
-                             flaky: i64| {
+        fn insert_bundle(
+            conn: &mut Connection,
+            id: &str,
+            msg_json: &str,
+            at: f64,
+            req: i64,
+            status: &str,
+            flaky: i64,
+        ) {
             orch_store::write(conn, |tx| {
                 tx.execute(
                     "INSERT INTO proof_bundles (id, goal_id, card_id, milestone, sha, playbook, \
-                         unexercised_json, created_at) \
-                         VALUES (?1, 'G3', NULL, 'M1', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', \
-                                 'feature', '[]', ?2)",
+                     unexercised_json, created_at) \
+                     VALUES (?1, 'G3', NULL, 'M1', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', \
+                             'feature', '[]', ?2)",
                     (id, at),
                 )?;
                 tx.execute(
                     "INSERT INTO proof_artifacts (bundle_id, proof_id, kind, title_json, how_json, \
-                         required, status, flaky, sha, created_at) \
-                         VALUES (?1, 'p1', 'cli_transcript', ?2, ?2, \
-                                 ?3, ?4, ?5, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', ?6)",
-                    (id, &msg_json, req, status, flaky, at),
+                     required, status, flaky, sha, created_at) \
+                     VALUES (?1, 'p1', 'cli_transcript', ?2, ?2, \
+                             ?3, ?4, ?5, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', ?6)",
+                    (id, msg_json, req, status, flaky, at),
                 )?;
                 Ok(())
             })
             .unwrap();
-        };
+        }
 
         // 1. Required artifact failed -> blocks M1Preview in away briefing AND blocks goal_done.
-        insert_bundle(&mut conn, "PB1", NOW - 20.0, 1, "fail", 0);
+        insert_bundle(&mut conn, "PB1", &msg_json, NOW - 20.0, 1, "fail", 0);
         assert!(
             generate_goal_done_briefing(&mut conn, "G3", 0.7, NOW)
                 .unwrap()
@@ -957,7 +960,7 @@ mod tests {
         );
 
         // 2. Required artifact flaky -> also blocks M1Preview and goal_done.
-        insert_bundle(&mut conn, "PB2", NOW - 10.0, 1, "pass", 1);
+        insert_bundle(&mut conn, "PB2", &msg_json, NOW - 10.0, 1, "pass", 1);
         assert!(
             generate_goal_done_briefing(&mut conn, "G3", 0.7, NOW + 1.0)
                 .unwrap()
@@ -970,7 +973,7 @@ mod tests {
         );
 
         // 3. Passing required + failing optional -> allowed for both M1Preview and goal_done.
-        insert_bundle(&mut conn, "PB3", NOW + 2.0, 1, "pass", 0);
+        insert_bundle(&mut conn, "PB3", &msg_json, NOW + 2.0, 1, "pass", 0);
         orch_store::write(&mut conn, |tx| {
             tx.execute(
                 "INSERT INTO proof_artifacts (bundle_id, proof_id, kind, title_json, how_json, \
