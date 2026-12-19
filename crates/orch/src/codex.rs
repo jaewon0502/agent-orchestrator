@@ -374,6 +374,7 @@ fn refused(err: RunFailure) -> Failure {
 fn classify(err: RunFailure) -> Failure {
     Failure::Infra(match err.reason {
         Refusal::LoginRequired | Refusal::InvalidHome => LoginRequired,
+        Refusal::ModelUnavailable => WorkerFailure::ModelUnavailable,
         Refusal::HomeBusy | Refusal::Io | Refusal::Transient => Transient,
         Refusal::InvalidLaunch
         | Refusal::Drift
@@ -796,6 +797,11 @@ mod tests {
         assert!(matches!(
             classify(Refusal::TaskFailed.into()),
             Failure::Task
+        ));
+        // DESIGN.md §5: an unavailable model blocks the offering, not the task.
+        assert!(matches!(
+            classify(Refusal::ModelUnavailable.into()),
+            Failure::Infra(WorkerFailure::ModelUnavailable)
         ));
     }
 

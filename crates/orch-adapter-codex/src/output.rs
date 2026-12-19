@@ -169,6 +169,7 @@ pub(crate) fn failure(kind: ErrorKind) -> Failure {
     match kind {
         ErrorKind::Billing | ErrorKind::Quota => Failure::LimitReached,
         ErrorKind::Auth => Failure::LoginRequired,
+        ErrorKind::ModelNotFound => Failure::ModelUnavailable,
         ErrorKind::RateLimit | ErrorKind::Overloaded | ErrorKind::Network | ErrorKind::Server => {
             Failure::Transient
         }
@@ -438,7 +439,7 @@ mod tests {
                 r#"{"type":"turn.failed","error":{"status":429}}"#,
                 Failure::Transient,
             ),
-            (model, quota, Failure::TaskFailed),
+            (model, quota, Failure::ModelUnavailable),
             (auth, quota, Failure::LoginRequired),
             (generic, "", Failure::TaskFailed),
             (generic, r#"{"type":"turn.completed"}"#, Failure::TaskFailed),
@@ -490,7 +491,7 @@ mod tests {
             ),
             (auth, false, quota, Failure::LoginRequired),
             (retry, false, quota, Failure::Transient),
-            (model, false, quota, Failure::TaskFailed),
+            (model, false, quota, Failure::ModelUnavailable),
         ] {
             let mut turn = Turn::default();
             turn.feed(format!("{BEGIN}{generic}\n{last}").as_bytes(), true)
@@ -532,9 +533,10 @@ mod tests {
             (r#"{"status":503}"#, Failure::Transient),
             (r#"{"http_status":502}"#, Failure::Transient),
             (r#"{"status":401}"#, Failure::LoginRequired),
+            // DESIGN.md §5 model_unavailable: not a task failure.
             (
                 r#"{"code":"model_not_found","message":"unauthorized"}"#,
-                Failure::TaskFailed,
+                Failure::ModelUnavailable,
             ),
             (
                 r#"{"code":"invalid_request_error","message":"stream disconnected"}"#,
