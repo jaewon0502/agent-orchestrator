@@ -5,3 +5,4 @@ pub mod detect;
 pub mod folder;
 pub mod proof;
 pub mod seed;
+pub mod session;
