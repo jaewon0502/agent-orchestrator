@@ -1235,7 +1235,9 @@ impl Board {
             .iter()
             .rev()
             .find(|row| {
-                row.state == "landed" && row.undo_of_merge_id.is_none() && row.branch == branch_ref
+                matches!(row.state.as_str(), "landed" | "reverted")
+                    && row.branch == branch_ref
+                    && row.sha.is_some()
             })
             .and_then(|row| row.sha.as_deref());
         let outcome = run_landing(&LandingRequest {

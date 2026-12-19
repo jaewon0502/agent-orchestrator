@@ -553,6 +553,170 @@ fn landing_apply_branch_and_dirty_main_fallback_over_real_unix_socket() {
 }
 
 #[test]
+fn landing_pending_reappears_and_relands_safely_after_reverted_landing() {
+    let repo_holder = Arc::new(Mutex::new((PathBuf::new(), String::new())));
+    let holder_setup = Arc::clone(&repo_holder);
+
+    let engine = LiveEngine::start("reland", RunMode::Unattended, move |conn, root| {
+        let (src, can, canonical_sha) = setup_source_and_canonical_repos(root);
+        let initial_sha = run_git(&src, &["rev-parse", "refs/heads/main"]);
+        // Simulate an earlier landing (`orch/G3` at `canonical_sha`) followed by a full goal undo
+        // that moved `orch/G3` to `initial_sha` and appended a `reverted` landing row, after which
+        // the goal completed again into `done/briefing`.
+        run_git(&src, &["update-ref", "refs/heads/orch/G3", &initial_sha]);
+        *holder_setup.lock().unwrap() = (src.clone(), canonical_sha.clone());
+
+        orch_store::write(conn, |tx| {
+            tx.execute(
+                "INSERT INTO repos (id, source_path, canonical_path, default_branch, created_at) \
+                 VALUES ('R1', ?1, ?2, 'main', ?3)",
+                (src.to_str().unwrap(), can.to_str().unwrap(), NOW - 500.0),
+            )?;
+            orch_store::work::insert_goal(
+                tx,
+                &orch_store::work::NewGoal {
+                    id: "G3",
+                    repo_id: "R1",
+                    prompt: "reland after undo",
+                    state: "done",
+                    milestone: Some("M1"),
+                    allowed_effects: &[],
+                    created_at: Some(NOW - 400.0),
+                },
+                NOW - 400.0,
+            )?;
+            orch_store::v4::set_goal_phase(tx, "G3", "briefing", NOW - 100.0)?;
+            orch_store::work::insert_lineage(tx, "L3", "R1", &[], &[], NOW - 400.0)?;
+            let spec = json!({"title": "Merged card"});
+            orch_store::work::insert_cards(
+                tx,
+                &[orch_store::work::NewCard {
+                    id: "C00003",
+                    goal_id: "G3",
+                    repo_id: "R1",
+                    lineage_id: "L3",
+                    slug: "merged-card",
+                    kind: "build",
+                    spec: &spec,
+                    depends_on: &[],
+                    state: "merged",
+                    acceptance_ref: None,
+                    acceptance_hashes: &[],
+                    hold_reason: None,
+                    hold_kind: None,
+                    created_at: Some(NOW - 350.0),
+                }],
+                NOW - 350.0,
+            )?;
+            tx.execute(
+                "INSERT INTO merges (id, repo_id, card_id, status, enqueued_at, updated_at) \
+                 VALUES ('M1', 'R1', 'C00003', 'merged', ?1, ?1)",
+                [NOW - 320.0],
+            )?;
+            // History: [landed(old_sha), reverted(initial_sha)] — orch/G3 is currently at initial_sha.
+            orch_store::v4::insert_landing(
+                tx,
+                &orch_store::v4::NewLanding {
+                    goal_id: "G3",
+                    repo_id: "R1",
+                    target: "branch",
+                    branch: "orch/G3",
+                    remote: None,
+                    sha: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+                    state: "landed",
+                    undo_of_merge_id: None,
+                    now: NOW - 300.0,
+                },
+            )?;
+            orch_store::v4::insert_landing(
+                tx,
+                &orch_store::v4::NewLanding {
+                    goal_id: "G3",
+                    repo_id: "R1",
+                    target: "branch",
+                    branch: "orch/G3",
+                    remote: None,
+                    sha: Some(&initial_sha),
+                    state: "reverted",
+                    undo_of_merge_id: Some("M1"),
+                    now: NOW - 200.0,
+                },
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    });
+
+    let (src_repo, canonical_sha) = repo_holder.lock().unwrap().clone();
+    let mut screen = engine.connect();
+
+    // Before re-landing, landing_pending:G3 MUST appear exactly once despite prior landed row.
+    let g3_pending: Vec<_> = screen
+        .snapshot()
+        .unwrap()
+        .todo
+        .fyi
+        .iter()
+        .filter(|i| i.item_id == "landing_pending:G3" && i.kind == TodoKind::LandingPending)
+        .collect();
+    assert_eq!(
+        g3_pending.len(),
+        1,
+        "expected landing_pending:G3 after [landed, reverted] history"
+    );
+    let item_version = g3_pending[0].version;
+
+    let req = ActionRequest {
+        request_id: "reland-g3".into(),
+        action: orch_contract::ActionKind::LandingApply,
+        item_id: Some("landing_pending:G3".into()),
+        target: Some(TargetRef::new(Kind::Goal, "G3").unwrap()),
+        params: ActionParams::LandingApply {
+            goal_id: "G3".into(),
+            target: LandingTarget::Branch,
+        },
+        expect: Expect {
+            snapshot_seq: Some(screen.snapshot().unwrap().seq),
+            item_version: Some(item_version),
+            blueprint: None,
+            merge_id: None,
+        },
+    };
+    let resp = screen.act(&req).unwrap();
+    assert_eq!(resp.status, ActionStatus::NeedsConfirm);
+    let challenge = resp.challenge.expect("expected confirm challenge for G3");
+    let done = screen
+        .confirm(
+            &challenge.challenge_id,
+            "reland-g3-confirm".into(),
+            NOW + 5.0,
+        )
+        .unwrap();
+    assert_eq!(
+        done.status,
+        ActionStatus::Done,
+        "re-landing after revert should CAS against the reverted branch SHA and succeed"
+    );
+    assert_eq!(
+        run_git(&src_repo, &["rev-parse", "refs/heads/orch/G3"]),
+        canonical_sha
+    );
+
+    // After re-landing, landing_pending:G3 count drops from 1 to 0.
+    poll_until(&mut screen, |s| {
+        s.goals
+            .iter()
+            .any(|g| g.goal_id == "G3" && g.phase == GoalPhase::Landed)
+            && s.todo
+                .fyi
+                .iter()
+                .filter(|i| i.item_id == "landing_pending:G3")
+                .count()
+                == 0
+    });
+}
+
+#[test]
 fn control_resume_recovery_resume_and_exit_choice_over_real_unix_socket() {
     let engine = LiveEngine::start("ctrl", RunMode::Foreground, |conn, _| {
         orch_store::write(conn, |tx| {

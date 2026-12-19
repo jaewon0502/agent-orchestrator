@@ -204,10 +204,14 @@ pub fn snapshot(
     if has_v4 {
         for goal in &goal_rows {
             if matches!(goal.phase, GoalPhase::Briefing | GoalPhase::SeedOnly) {
-                let already_landed = v4::list_landings(conn, &goal.goal_id)?
-                    .iter()
-                    .any(|row| row.state == "landed" && row.undo_of_merge_id.is_none());
-                if !already_landed {
+                let last_effective = v4::list_landings(conn, &goal.goal_id)?
+                    .into_iter()
+                    .rev()
+                    .find(|row| matches!(row.state.as_str(), "landed" | "reverted"));
+                let currently_landed = last_effective
+                    .as_ref()
+                    .is_some_and(|row| row.state == "landed" && row.undo_of_merge_id.is_none());
+                if !currently_landed {
                     pending_landings.push(todo::PendingLanding {
                         goal_id: &goal.goal_id,
                         created_at: goal.updated_at,
