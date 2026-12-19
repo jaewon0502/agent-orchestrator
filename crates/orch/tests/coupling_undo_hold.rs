@@ -1335,6 +1335,28 @@ fn hold_diagnosis_and_all_seven_recovery_actions_over_real_unix_socket() {
         fs::read_to_string(Path::new(&ws_path).join("a.txt")).unwrap(),
         "feature a\n"
     );
+    // Re-opening an already-open workspace must preserve unsaved human edits (no confirmation modal).
+    fs::write(Path::new(&ws_path).join("a.txt"), "unsaved human draft\n").unwrap();
+    let ws_resp_again = link
+        .act_on_diagnosis(
+            "h-open-ws-again".into(),
+            &diag4,
+            ActionParams::HoldOpenWorkspace {
+                card_id: "C00004".into(),
+            },
+        )
+        .unwrap();
+    assert_eq!(ws_resp_again.status, ActionStatus::Done);
+    assert_eq!(
+        ws_resp_again.result,
+        Some(ActionResult::WorkspacePath {
+            path: ws_path.clone()
+        })
+    );
+    assert_eq!(
+        fs::read_to_string(Path::new(&ws_path).join("a.txt")).unwrap(),
+        "unsaved human draft\n"
+    );
     assert!(
         orch_store::read::kv_get(&ro, &workspace_kv_key("C00004"))
             .unwrap()
@@ -1628,7 +1650,7 @@ fn plain_board_runs_configured_repo_profile_undo_checks_without_custom_hook() {
     assert_eq!(refused_resp.error.unwrap().code, "refused");
     assert_eq!(run_git(&can, &["rev-parse", "refs/heads/main"]), c2_sha);
 
-    let set_verification = |smoke_cmd: &str, full_cmd: &str| {
+    let set_verification = |smoke_cmd: &str, full_cmd: &str, timeout_s: u64| {
         let mut rw = orch_store::open(&eng.db_path).unwrap();
         let verification = json!({
             "spec_version": 1,
@@ -1640,7 +1662,7 @@ fn plain_board_runs_configured_repo_profile_undo_checks_without_custom_hook() {
                         "argv": ["/bin/sh", "-c", smoke_cmd],
                         "cwd": ".",
                         "env": [],
-                        "timeout_s": 30,
+                        "timeout_s": timeout_s,
                         "display": "smoke"
                     },
                     "stdin": null,
@@ -1696,7 +1718,7 @@ fn plain_board_runs_configured_repo_profile_undo_checks_without_custom_hook() {
     };
 
     // 2. Failing deterministic check in `repo_profiles.verification` aborts undo cleanly (`conflict`).
-    set_verification("test -f missing_file.txt", "true");
+    set_verification("test -f missing_file.txt", "true", 30);
     let m_fail = link
         .act(&ActionRequest {
             request_id: "plain-undo-fail".to_owned(),
@@ -1730,11 +1752,54 @@ fn plain_board_runs_configured_repo_profile_undo_checks_without_custom_hook() {
     assert_eq!(fail_resp.error.unwrap().code, "conflict");
     assert_eq!(run_git(&can, &["rev-parse", "refs/heads/main"]), c2_sha);
 
+    // 2b. Timed-out check with a grandchild holding stdout open must kill the process group and
+    //     return `conflict` promptly without stalling the manager socket thread.
+    set_verification("sleep 600 & exec sleep 600", "true", 1);
+    let m_timeout = link
+        .act(&ActionRequest {
+            request_id: "plain-undo-timeout".to_owned(),
+            action: ActionKind::UndoLastMerge,
+            item_id: None,
+            target: Some(TargetRef {
+                kind: Kind::Goal,
+                id: "G2".to_owned(),
+            }),
+            params: ActionParams::UndoLastMerge {
+                goal_id: Some("G2".to_owned()),
+                repo_id: None,
+            },
+            expect: Expect {
+                snapshot_seq: None,
+                item_version: None,
+                blueprint: None,
+                merge_id: Some("M2".to_owned()),
+            },
+        })
+        .unwrap();
+    assert_eq!(m_timeout.status, ActionStatus::NeedsConfirm);
+    let t0 = Instant::now();
+    let timeout_resp = link
+        .confirm(
+            &m_timeout.challenge.unwrap().challenge_id,
+            "plain-undo-timeout-ok".into(),
+            NOW + 1.5,
+        )
+        .unwrap();
+    assert_eq!(timeout_resp.status, ActionStatus::Rejected);
+    assert_eq!(timeout_resp.error.unwrap().code, "conflict");
+    assert!(
+        t0.elapsed() < Duration::from_secs(6),
+        "grandchild timeout stalled socket for {:?}",
+        t0.elapsed()
+    );
+    assert_eq!(run_git(&can, &["rev-parse", "refs/heads/main"]), c2_sha);
+
     // 3. Passing smoke check + failing full-only check succeeds on `TreeUnchanged` (`UndoLastMerge`
     //    on latest merge M2 skips the `Full`-only check and commits the revert).
     set_verification(
         "test -f a.txt && test ! -f b.txt",
         "test -f only_when_tree_changed.txt",
+        30,
     );
     let m_ok = link
         .act(&ActionRequest {
@@ -1785,7 +1850,7 @@ fn plain_board_runs_configured_repo_profile_undo_checks_without_custom_hook() {
     let c3_sha = run_git(&can, &["rev-parse", "refs/heads/main"]);
 
     // 4a. Because `full_revert` checks `only_when_tree_changed.txt`, `TreeChanged` fails (`conflict`).
-    set_verification("test ! -f a.txt", "test -f only_when_tree_changed.txt");
+    set_verification("test ! -f a.txt", "test -f only_when_tree_changed.txt", 30);
     let m_g1_fail = link
         .act(&ActionRequest {
             request_id: "plain-undo-g1-fail".to_owned(),
@@ -1820,7 +1885,7 @@ fn plain_board_runs_configured_repo_profile_undo_checks_without_custom_hook() {
 
     // 4b. When `full_revert` passes on the reverted tree (`c.txt` present, `a.txt` removed),
     //     `UndoGoal` commits cleanly (`Done`).
-    set_verification("test ! -f a.txt", "test -f c.txt && test ! -f a.txt");
+    set_verification("test ! -f a.txt", "test -f c.txt && test ! -f a.txt", 30);
     let m_g1_ok = link
         .act(&ActionRequest {
             request_id: "plain-undo-g1-ok".to_owned(),

@@ -2262,6 +2262,27 @@ impl Board {
             builder.create(&human_root).map_err(drop)?;
         }
         let ws_dir = human_root.join(card_id);
+        let ws_str = ws_dir.to_str().ok_or(())?;
+        // Reuse an already-open, incomplete human repair workspace so pressing `4` a second time
+        // (which has no confirmation modal) never wipes unsaved edits.
+        if let Some(Value::Object(existing)) =
+            orch_store::read::kv_get(conn, &workspace_kv_key(card_id)).map_err(drop)?
+            && existing.get("completed_at").is_none_or(Value::is_null)
+            && existing
+                .get("path")
+                .and_then(Value::as_str)
+                .is_some_and(|p| p == ws_str)
+            && existing.get("base_sha").and_then(Value::as_str).is_some()
+            && existing.get("start_tree").and_then(Value::as_str).is_some()
+            && let Ok(meta) = fs::symlink_metadata(&ws_dir)
+            && !meta.file_type().is_symlink()
+            && meta.is_dir()
+        {
+            return Ok(Ok(HoldActionOutcome::WorkspaceOpened {
+                card_id: card_id.to_owned(),
+                workspace_path: ws_str.to_owned(),
+            }));
+        }
         if let Ok(meta) = fs::symlink_metadata(&ws_dir) {
             if meta.file_type().is_symlink() || !meta.is_dir() {
                 return Err(());
@@ -2273,7 +2294,6 @@ impl Board {
             .materialize(&source_tree, &ws_dir, &branch, None)
             .map_err(drop)?;
         fs::set_permissions(&ws_dir, fs::Permissions::from_mode(0o700)).map_err(drop)?;
-        let ws_str = ws_dir.to_str().ok_or(())?;
         Ok(record_workspace_opened_with_tree(
             conn,
             card_id,

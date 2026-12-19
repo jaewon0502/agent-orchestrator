@@ -18,9 +18,12 @@
 
 use std::collections::HashSet;
 use std::ffi::OsString;
-use std::io::Write;
+use std::io::{Read, Write};
+#[cfg(unix)]
+use std::os::unix::process::CommandExt as _;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use orch_contract::ids::{Kind, parse_canonical_id};
@@ -237,20 +240,69 @@ fn safe_worktree_subdir(worktree: &Path, cwd: &str) -> Option<PathBuf> {
     }
 }
 
+const MAX_UNDO_CHECK_CAPTURE_BYTES: usize = 256 * 1024;
+
+#[cfg(unix)]
+fn new_check_session(cmd: &mut Command) {
+    // SAFETY: `setsid` is async-signal-safe and touches no parent memory.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
+#[cfg(unix)]
+fn kill_check_group(pid: u32) {
+    if let Ok(pgid) = libc::pid_t::try_from(pid) {
+        // SAFETY: `cmd` was spawned in its own session via `setsid`, so `pgid == pid`.
+        unsafe {
+            libc::killpg(pgid, libc::SIGKILL);
+        }
+    }
+}
+
+fn read_bounded_into(pipe: Option<impl Read>, limit: usize, out: &Mutex<Vec<u8>>) {
+    let Some(mut reader) = pipe else {
+        return;
+    };
+    let mut chunk = [0u8; 4096];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if let Ok(mut guard) = out.lock()
+                    && guard.len() < limit
+                {
+                    let keep = (limit - guard.len()).min(n);
+                    guard.extend_from_slice(&chunk[..keep]);
+                }
+            }
+        }
+    }
+}
+
 fn run_undo_check_command(worktree: &Path, cmd: &UndoCheckCmd) -> Result<bool, UndoError> {
     let Some((prog, args)) = cmd.command.argv.split_first() else {
         return Ok(false);
     };
-    if prog.trim().is_empty() {
+    if prog.trim().is_empty() || cmd.command.argv.iter().any(|a| a.contains('\0')) {
         return Ok(false);
     }
     let Some(dir) = safe_worktree_subdir(worktree, &cmd.command.cwd) else {
         return Ok(false);
     };
+    let path_env = std::env::var_os("PATH").unwrap_or_else(|| OsString::from("/usr/bin:/bin"));
     let mut process = Command::new(prog);
     process
         .args(args)
         .current_dir(&dir)
+        .env_clear()
+        .env("PATH", path_env)
+        .env("LC_ALL", "C")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     if cmd.stdin.is_some() {
@@ -259,39 +311,63 @@ fn run_undo_check_command(worktree: &Path, cmd: &UndoCheckCmd) -> Result<bool, U
         process.stdin(Stdio::null());
     }
     for env in &cmd.command.env {
-        process.env(&env.name, &env.value);
+        if !env.name.is_empty()
+            && !env.name.contains('=')
+            && !env.name.contains('\0')
+            && !env.value.contains('\0')
+        {
+            process.env(&env.name, &env.value);
+        }
     }
+    #[cfg(unix)]
+    new_check_session(&mut process);
+
     let Ok(mut child) = process.spawn() else {
         return Ok(false);
     };
-    if let Some(input) = &cmd.stdin
+    let child_pid = child.id();
+    if let Some(input) = cmd.stdin.clone()
         && let Some(mut stdin) = child.stdin.take()
     {
-        let _ = stdin.write_all(input.as_bytes());
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(input.as_bytes());
+        });
+    } else {
+        drop(child.stdin.take());
     }
-    let mut stdout_pipe = child.stdout.take();
-    let mut stderr_pipe = child.stderr.take();
-    let out_thread = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut r) = stdout_pipe.take() {
-            let _ = std::io::Read::read_to_end(&mut r, &mut buf);
-        }
-        buf
-    });
-    let err_thread = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut r) = stderr_pipe.take() {
-            let _ = std::io::Read::read_to_end(&mut r, &mut buf);
-        }
-        buf
-    });
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_buf = Arc::new(Mutex::new(Vec::new()));
+    let stderr_buf = Arc::new(Mutex::new(Vec::new()));
+    let (out_done_tx, out_done_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let (err_done_tx, err_done_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    {
+        let buf = Arc::clone(&stdout_buf);
+        std::thread::spawn(move || {
+            read_bounded_into(stdout_pipe, MAX_UNDO_CHECK_CAPTURE_BYTES, &buf);
+            let _ = out_done_tx.send(());
+        });
+    }
+    {
+        let buf = Arc::clone(&stderr_buf);
+        std::thread::spawn(move || {
+            read_bounded_into(stderr_pipe, MAX_UNDO_CHECK_CAPTURE_BYTES, &buf);
+            let _ = err_done_tx.send(());
+        });
+    }
+
     let timeout = Duration::from_secs(cmd.command.timeout_s.clamp(1, 300));
     let deadline = Instant::now() + timeout;
+    let mut timed_out = false;
     let status = loop {
         match child.try_wait() {
             Ok(Some(st)) => break Some(st),
             Ok(None) => {
                 if Instant::now() >= deadline {
+                    timed_out = true;
+                    #[cfg(unix)]
+                    kill_check_group(child_pid);
                     let _ = child.kill();
                     let _ = child.wait();
                     break None;
@@ -299,14 +375,36 @@ fn run_undo_check_command(worktree: &Path, cmd: &UndoCheckCmd) -> Result<bool, U
                 std::thread::sleep(Duration::from_millis(10));
             }
             Err(_) => {
+                timed_out = true;
+                #[cfg(unix)]
+                kill_check_group(child_pid);
                 let _ = child.kill();
                 let _ = child.wait();
                 break None;
             }
         }
     };
-    let stdout_bytes = out_thread.join().unwrap_or_default();
-    let _ = err_thread.join();
+
+    if !timed_out {
+        let grace_deadline = (Instant::now() + Duration::from_millis(200)).min(deadline);
+        let out_closed = out_done_rx
+            .recv_timeout(grace_deadline.saturating_duration_since(Instant::now()))
+            .is_ok();
+        let err_closed = err_done_rx
+            .recv_timeout(grace_deadline.saturating_duration_since(Instant::now()))
+            .is_ok();
+        if !out_closed || !err_closed {
+            // Reap any lingering descendants holding stdout/stderr pipes open.
+            #[cfg(unix)]
+            kill_check_group(child_pid);
+            let _ = out_done_rx.recv_timeout(Duration::from_millis(200));
+            let _ = err_done_rx.recv_timeout(Duration::from_millis(200));
+        }
+    } else {
+        let _ = out_done_rx.recv_timeout(Duration::from_millis(200));
+        let _ = err_done_rx.recv_timeout(Duration::from_millis(200));
+    }
+
     let Some(status) = status else {
         return Ok(false);
     };
@@ -317,6 +415,7 @@ fn run_undo_check_command(worktree: &Path, cmd: &UndoCheckCmd) -> Result<bool, U
         return Ok(false);
     }
     if !cmd.stdout_contains.is_empty() {
+        let stdout_bytes = stdout_buf.lock().map(|g| g.clone()).unwrap_or_default();
         let stdout_text = String::from_utf8_lossy(&stdout_bytes);
         if cmd
             .stdout_contains
@@ -2760,5 +2859,92 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn configured_undo_check_kills_grandchild_process_group_on_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("grandchild.pid");
+        let cmd = UndoCheckCmd {
+            is_full_only: false,
+            command: CommandSpec {
+                argv: vec![
+                    "/bin/sh".to_owned(),
+                    "-c".to_owned(),
+                    "sleep 600 & echo $! > grandchild.pid; exec sleep 600".to_owned(),
+                ],
+                cwd: ".".to_owned(),
+                env: Vec::new(),
+                timeout_s: 1,
+                display: "hang".to_owned(),
+            },
+            stdin: None,
+            expect_exit: 0,
+            stdout_contains: Vec::new(),
+        };
+        let started = Instant::now();
+        let passed = run_undo_check_command(dir.path(), &cmd).unwrap();
+        assert!(!passed);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "timed-out check hung for {:?}",
+            started.elapsed()
+        );
+        let raw_pid = fs::read_to_string(&pid_file).unwrap();
+        let gpid: libc::pid_t = raw_pid.trim().parse().unwrap();
+        // Wait briefly for kernel process teardown, then confirm grandchild is gone.
+        let mut alive = true;
+        for _ in 0..20 {
+            // SAFETY: signal 0 checks process existence without delivering a signal.
+            let rc = unsafe { libc::kill(gpid, 0) };
+            if rc == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                alive = false;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(!alive, "grandchild pid {gpid} survived check timeout");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn configured_undo_check_clears_parent_env_and_filters_invalid_env_names() {
+        let dir = tempfile::tempdir().unwrap();
+        // Set a unique marker in the manager process env; `run_undo_check_command` must NOT
+        // leak it (nor `HOME`) into the child, while still passing valid spec env vars.
+        // SAFETY: test-local unique key inspected only by this test's spawned child.
+        unsafe {
+            std::env::set_var("ORCH_UNDO_CHECK_SECRET_MARKER", "must-not-leak");
+        }
+        let cmd = UndoCheckCmd {
+            is_full_only: false,
+            command: CommandSpec {
+                argv: vec![
+                    "/bin/sh".to_owned(),
+                    "-c".to_owned(),
+                    "test -z \"$ORCH_UNDO_CHECK_SECRET_MARKER\" && test -z \"$HOME\" && \
+                     test \"$ALLOWED_VAR\" = \"ok\" && test \"$LC_ALL\" = \"C\""
+                        .to_owned(),
+                ],
+                cwd: ".".to_owned(),
+                env: vec![
+                    orch_contract::EnvVar {
+                        name: "ALLOWED_VAR".to_owned(),
+                        value: "ok".to_owned(),
+                    },
+                    orch_contract::EnvVar {
+                        name: "BAD=NAME".to_owned(),
+                        value: "ignored".to_owned(),
+                    },
+                ],
+                timeout_s: 5,
+                display: "env-check".to_owned(),
+            },
+            stdin: None,
+            expect_exit: 0,
+            stdout_contains: Vec::new(),
+        };
+        assert!(run_undo_check_command(dir.path(), &cmd).unwrap());
     }
 }
