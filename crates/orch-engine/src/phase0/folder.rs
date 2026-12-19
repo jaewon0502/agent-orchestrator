@@ -346,8 +346,10 @@ fn git_dirty_files(dir: &Path) -> Option<i64> {
             continue;
         }
         count += 1;
-        // Rename/copy porcelain v1 -z entries emit a second NUL-terminated original path.
-        if entry.len() >= 2 && matches!(entry[0], b'R' | b'C') {
+        // Rename/copy porcelain v1 -z entries emit a second NUL-terminated original path
+        // when either the index (X) or worktree (Y) status column is R or C.
+        if entry.len() >= 2 && (matches!(entry[0], b'R' | b'C') || matches!(entry[1], b'R' | b'C'))
+        {
             let _ = iter.next();
         }
     }
@@ -682,6 +684,33 @@ mod tests {
             inspect(outside_empty.to_str().unwrap(), &guard).kind,
             FolderKind::Empty
         );
+    }
+
+    #[test]
+    fn counts_staged_and_intent_to_add_renames_as_single_dirty_entries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let guard = guard_in(tmp.path());
+        let repo = tmp.path().join("rename-repo");
+        fs::create_dir_all(&repo).unwrap();
+        run_git(&repo, &["init", "-q", "-b", "main"]);
+        let body = "alpha\nbeta\ngamma\ndelta\n";
+        fs::write(repo.join("old.txt"), body).unwrap();
+        run_git(&repo, &["add", "old.txt"]);
+        run_git(&repo, &["commit", "-q", "-m", "add old"]);
+
+        // Worktree rename with `git add -N` produces ` R new.txt\0old.txt\0` (Y == 'R').
+        fs::rename(repo.join("old.txt"), repo.join("new.txt")).unwrap();
+        run_git(&repo, &["add", "-N", "new.txt"]);
+        assert_eq!(inspect(repo.to_str().unwrap(), &guard).dirty_files, Some(1));
+
+        // Adding a separate untracked file brings dirty count to 2.
+        fs::write(repo.join("extra.txt"), "extra\n").unwrap();
+        assert_eq!(inspect(repo.to_str().unwrap(), &guard).dirty_files, Some(2));
+        fs::remove_file(repo.join("extra.txt")).unwrap();
+
+        // Staged rename (`R  new.txt\0old.txt\0`, X == 'R') also counts as 1.
+        run_git(&repo, &["add", "-A"]);
+        assert_eq!(inspect(repo.to_str().unwrap(), &guard).dirty_files, Some(1));
     }
 
     #[test]
