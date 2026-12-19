@@ -27,6 +27,7 @@ use orch_contract::{
 
 use crate::policy::schema::{LocaleSetting, Policy};
 use crate::policy::snapshot::ApplyPlan;
+use crate::quota::AccountSpec;
 
 /// The verify-share target until settings are read (`[quality] verify_share_target`, §32.2).
 pub const DEFAULT_VERIFY_SHARE_TARGET: f64 = 0.7;
@@ -50,6 +51,9 @@ pub struct EngineFacts {
     /// Control files that differ from the applied snapshot and could be applied: the
     /// `control_apply` row (§27.4). `None` when they match, or cannot be applied as they are.
     pub pending_apply: Option<PendingApply>,
+    /// Configured quota accounts projected into `Snapshot.limits` from schema 4
+    /// `quota_observations` (DESIGN.md §27.3, U44).
+    pub quota_accounts: Vec<AccountSpec>,
 }
 
 /// A plan of the control folder that differs from what was applied (§27.4 `control_apply`).
@@ -80,7 +84,15 @@ impl EngineFacts {
             engine_version: env!("CARGO_PKG_VERSION").to_owned(),
             verify_share_target: DEFAULT_VERIFY_SHARE_TARGET,
             pending_apply: None,
+            quota_accounts: Vec::new(),
         }
+    }
+
+    /// Configure the quota accounts projected into `Snapshot.limits`.
+    #[must_use]
+    pub fn with_quota_accounts(mut self, accounts: Vec<AccountSpec>) -> Self {
+        self.quota_accounts = accounts;
+        self
     }
 
     /// The control folder's plan as the manager read it at `now`: a plan that changes

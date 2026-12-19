@@ -13,7 +13,10 @@
 
 use std::collections::VecDeque;
 
-use orch_contract::{Snapshot, UxEvent, UxEventBody, prune_expired_banners, reduce_all};
+use orch_contract::limits::EXACT_FOR_S;
+use orch_contract::{
+    LimitRow, QuotaKnowledge, Snapshot, UxEvent, UxEventBody, prune_expired_banners, reduce_all,
+};
 use orch_store::{Connection, StoreError};
 
 use super::diff::{Unsent, diff};
@@ -34,6 +37,42 @@ pub enum Catchup {
     Resync(Box<UxEvent>),
 }
 
+/// Earliest time at which a quota row can change without any database write (an `Exact`
+/// window aging past [`EXACT_FOR_S`], a window passing `resets_at`, or a future-dated
+/// observation becoming active).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct QuotaDeadline {
+    at: f64,
+    /// `true` when the transition occurs strictly after `at` (`now > at`, e.g. `Exact` expiry);
+    /// `false` when it occurs at or after `at` (`now >= at`, e.g. `resets_at`).
+    strict: bool,
+}
+
+impl QuotaDeadline {
+    fn due(self, now: f64) -> bool {
+        if !now.is_finite() {
+            return false;
+        }
+        if self.strict {
+            now > self.at
+        } else {
+            now >= self.at
+        }
+    }
+
+    fn earlier(a: Self, b: Self) -> Self {
+        if a.at < b.at {
+            a
+        } else if b.at < a.at {
+            b
+        } else if !a.strict {
+            a
+        } else {
+            b
+        }
+    }
+}
+
 /// One manager run's snapshot and the events sent since it started.
 #[derive(Debug)]
 pub struct Feed {
@@ -41,6 +80,8 @@ pub struct Feed {
     versions: TodoVersions,
     ring: VecDeque<UxEvent>,
     seen: Seen,
+    quota_deadline: Option<QuotaDeadline>,
+    last_checked_at: f64,
 }
 
 /// What a refresh compares to skip the database: writes on this connection and on others,
@@ -95,12 +136,28 @@ impl Feed {
         let seen = Seen::of(conn, facts, now)?;
         let mut current = build(conn, &first, now, &mut versions)?;
         prune_expired_banners(&mut current, now);
+        let quota_deadline = next_quota_deadline(conn, facts, &current.limits, now)?;
         Ok(Self {
             current,
             versions,
             ring: VecDeque::new(),
             seen,
+            quota_deadline,
+            last_checked_at: now,
         })
+    }
+
+    fn quota_due(&self, facts: &EngineFacts, now: f64) -> bool {
+        if facts.quota_accounts.is_empty() {
+            return false;
+        }
+        if !now.is_finite() {
+            return self.last_checked_at.is_finite();
+        }
+        if self.last_checked_at.is_finite() && now < self.last_checked_at {
+            return true;
+        }
+        self.quota_deadline.is_some_and(|d| d.due(now))
     }
 
     /// The snapshot after the last event sent.
@@ -127,12 +184,13 @@ impl Feed {
         now: f64,
     ) -> Result<usize, SnapshotError> {
         let seen = Seen::of(conn, facts, now)?;
-        if seen == self.seen {
+        if seen == self.seen && !self.quota_due(facts, now) {
             return Ok(0);
         }
-        let mut facts = facts.clone();
-        facts.seq = self.current.seq;
-        let mut next = snapshot(conn, &facts, now, &mut self.versions)?;
+        let mut facts_seq = facts.clone();
+        facts_seq.seq = self.current.seq;
+        let mut next = snapshot(conn, &facts_seq, now, &mut self.versions)?;
+        let quota_deadline = next_quota_deadline(conn, facts, &next.limits, now)?;
         let bodies = diff(&self.current, &next);
         let mut seq = self.current.seq;
         let mut stamp = |body| {
@@ -149,6 +207,8 @@ impl Feed {
             Err(Unsent(reason)) => vec![stamp(resync(reason))],
         };
         self.seen = seen;
+        self.quota_deadline = quota_deadline;
+        self.last_checked_at = now;
         if events.is_empty() {
             return Ok(0);
         }
@@ -217,6 +277,66 @@ impl Feed {
             body: resync(reason),
         })
     }
+}
+
+/// Compute the earliest time after `now` at which `Snapshot.limits` can change without a
+/// database write.
+fn next_quota_deadline(
+    conn: &Connection,
+    facts: &EngineFacts,
+    limits: &[LimitRow],
+    now: f64,
+) -> Result<Option<QuotaDeadline>, StoreError> {
+    if facts.quota_accounts.is_empty() || !now.is_finite() {
+        return Ok(None);
+    }
+    let mut best: Option<QuotaDeadline> = None;
+    let mut consider = |candidate: QuotaDeadline| {
+        if !candidate.at.is_finite() {
+            return;
+        }
+        best = Some(match best {
+            None => candidate,
+            Some(prev) => QuotaDeadline::earlier(prev, candidate),
+        });
+    };
+    for row in limits {
+        if row.knowledge == QuotaKnowledge::Exact
+            && let Some(obs_at) = row.observed_at
+            && obs_at.is_finite()
+        {
+            consider(QuotaDeadline {
+                at: obs_at + EXACT_FOR_S,
+                strict: true,
+            });
+        }
+        if matches!(
+            row.knowledge,
+            QuotaKnowledge::Exact | QuotaKnowledge::LowerBound
+        ) && let Some(resets_at) = row.resets_at
+            && resets_at.is_finite()
+            && resets_at > now
+        {
+            consider(QuotaDeadline {
+                at: resets_at,
+                strict: false,
+            });
+        }
+    }
+    if orch_store::user_version(conn)? >= 4 {
+        let next_obs: Option<f64> = conn.query_row(
+            "SELECT MIN(observed_at) FROM quota_observations WHERE observed_at > ?1",
+            [now],
+            |r| r.get(0),
+        )?;
+        if let Some(obs_at) = next_obs.filter(|t| t.is_finite()) {
+            consider(QuotaDeadline {
+                at: obs_at,
+                strict: false,
+            });
+        }
+    }
+    Ok(best)
 }
 
 /// The diff checked with the reducer the screens use (§27.6): if `events` do not take

@@ -46,9 +46,24 @@ pub(super) fn diff(prev: &Snapshot, next: &Snapshot) -> Result<Vec<UxEventBody>,
         });
     }
     if prev.limits != next.limits {
-        out.push(UxEventBody::Limits {
-            limits: next.limits.clone(),
-        });
+        let mut seen_keys = HashSet::with_capacity(prev.limits.len());
+        let unique_same_keys = prev.limits.len() == next.limits.len()
+            && prev.limits.iter().zip(&next.limits).all(|(a, b)| {
+                a.account == b.account
+                    && a.window == b.window
+                    && seen_keys.insert((a.account.as_str(), a.window.as_deref()))
+            });
+        if unique_same_keys {
+            for (old, new) in prev.limits.iter().zip(&next.limits) {
+                if old != new {
+                    out.push(UxEventBody::LimitUpsert { limit: new.clone() });
+                }
+            }
+        } else {
+            out.push(UxEventBody::Limits {
+                limits: next.limits.clone(),
+            });
+        }
     }
     goals(&prev.goals, &next.goals, &mut out)?;
     sync(
