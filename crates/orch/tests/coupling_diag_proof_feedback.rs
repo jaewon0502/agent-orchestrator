@@ -160,7 +160,16 @@ impl LiveEngine {
                 NOW - 300.0,
             )?;
 
-            // Two consecutive lint failures on claude-sonnet -> triggers same_gate_notice.
+            // Register a realistic dotted offering (`codex.local.default.high` requesting `model-a`)
+            // and record attempts served by `model-b` so diagnosis exposes real model mismatch.
+            tx.execute(
+                "INSERT INTO offerings \
+                 (id, harness, route, model_alias, model, effort, model_vendor, limit_owner, updated_at) \
+                 VALUES ('codex.local.default.high', 'codex', 'local', 'default', 'model-a', \
+                         'high', 'openai', 'openai-1', ?1)",
+                [NOW - 200.0],
+            )?;
+            // Two consecutive lint failures -> triggers same_gate_notice + mismatch.
             for (aid, started, ended) in [
                 ("A1", NOW - 120.0, NOW - 100.0),
                 ("A2", NOW - 80.0, NOW - 60.0),
@@ -169,10 +178,10 @@ impl LiveEngine {
                     "INSERT INTO attempts \
                      (id, card_id, lineage_id, role, offering_id, host_id, base_sha, start_tree, \
                       started_at, ended_at, outcome, reason, counts_as_failure, served_model) \
-                     VALUES (?1, 'C00001', 'L1', 'build', 'claude-sonnet', 'local', \
+                     VALUES (?1, 'C00001', 'L1', 'build', 'codex.local.default.high', 'local', \
                              '1111111111111111111111111111111111111111', \
                              '2222222222222222222222222222222222222222', \
-                             ?2, ?3, 'task_fail', 'lint: unused import', 1, 'claude-sonnet-4-5')",
+                             ?2, ?3, 'task_fail', 'lint: unused import', 1, 'model-b')",
                     (aid, started, ended),
                 )?;
             }
@@ -373,6 +382,21 @@ fn real_socket_diagnosis_proof_and_feedback_end_to_end() {
     assert_eq!(report.strikes, 3);
     assert_eq!(report.blocked_dependents, 1);
     assert_eq!(report.attempts.len(), 2);
+    let m0 = &report.attempts[0].model;
+    assert_eq!(m0.harness, "codex");
+    assert_eq!(m0.vendor, "openai");
+    assert_eq!(m0.alias.as_deref(), Some("default"));
+    assert_eq!(m0.requested.as_deref(), Some("model-a"));
+    assert_eq!(m0.served, vec!["model-b"]);
+    assert_eq!(m0.effort.as_deref(), Some("high"));
+    assert!(
+        m0.mismatch,
+        "requested model-a vs served model-b must set mismatch=true"
+    );
+    // Verdict offering `gemini-pro` is not in `offerings`, so requested must stay None (never route ID).
+    let vm = report.attempts[1].verdict_model.as_ref().unwrap();
+    assert_eq!(vm.requested, None);
+    assert!(!vm.mismatch);
     assert!(
         report.same_gate.is_some(),
         "expected repeated-gate notice for two consecutive lint failures"

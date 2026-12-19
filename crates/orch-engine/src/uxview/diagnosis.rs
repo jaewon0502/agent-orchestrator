@@ -406,14 +406,45 @@ fn parse_json_enum<T: serde::de::DeserializeOwned>(raw: &str) -> Option<T> {
     serde_json::from_value(Value::String(raw.to_owned())).ok()
 }
 
+struct OfferingMeta {
+    harness: String,
+    model_alias: String,
+    model: String,
+    effort: Option<String>,
+    model_vendor: String,
+}
+
+fn load_offerings_map(conn: &Connection) -> Result<HashMap<String, OfferingMeta>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT id, harness, model_alias, model, effort, model_vendor FROM offerings",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            OfferingMeta {
+                harness: r.get(1)?,
+                model_alias: r.get(2)?,
+                model: r.get(3)?,
+                effort: r.get(4)?,
+                model_vendor: r.get(5)?,
+            },
+        ))
+    })?;
+    let mut map = HashMap::new();
+    for row in rows {
+        let (id, meta) = row?;
+        map.insert(id, meta);
+    }
+    Ok(map)
+}
+
 fn infer_vendor_harness(offering_id: &str, routes: &[RouteOption]) -> (String, String) {
+    let first_seg = offering_id
+        .split(['.', ':', '/', '-'])
+        .next()
+        .filter(|s| !s.is_empty());
     if let Some(route) = routes.iter().find(|r| r.offering_id == offering_id) {
-        let harness = offering_id
-            .split([':', '/', '-'])
-            .next()
-            .filter(|s| !s.is_empty())
-            .unwrap_or("worker")
-            .to_owned();
+        let harness = first_seg.unwrap_or("worker").to_owned();
         return (route.vendor.clone(), harness);
     }
     let lower = offering_id.to_ascii_lowercase();
@@ -425,44 +456,69 @@ fn infer_vendor_harness(offering_id: &str, routes: &[RouteOption]) -> (String, S
     {
         ("google".to_owned(), "gemini".to_owned())
     } else {
-        let tok = offering_id
-            .split([':', '/', '-'])
-            .next()
-            .filter(|s| !s.is_empty())
-            .unwrap_or("unknown");
+        let tok = first_seg.unwrap_or("unknown");
         (tok.to_owned(), tok.to_owned())
     }
 }
 
 fn model_info_for_attempt(
     offering_id: &str,
+    offering: Option<&OfferingMeta>,
     reported: Option<String>,
     served: Option<String>,
     routes: &[RouteOption],
 ) -> ModelInfo {
-    let (vendor, harness) = infer_vendor_harness(offering_id, routes);
+    let (vendor, harness, alias, requested, effort) = if let Some(off) = offering {
+        (
+            off.model_vendor.clone(),
+            off.harness.clone(),
+            (!off.model_alias.trim().is_empty()).then(|| off.model_alias.clone()),
+            (!off.model.trim().is_empty()).then(|| off.model.clone()),
+            off.effort
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+        )
+    } else {
+        let (v, h) = infer_vendor_harness(offering_id, routes);
+        (v, h, None, None, None)
+    };
+    let reported_clean = reported
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
     let served_vec: Vec<String> = served
         .into_iter()
-        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
         .collect();
     let confidence = if !served_vec.is_empty() {
         ModelConfidence::ServedConfirmed
-    } else if reported.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+    } else if reported_clean.is_some() {
         ModelConfidence::CliReported
-    } else {
+    } else if requested.is_some() {
         ModelConfidence::Requested
+    } else {
+        ModelConfidence::Unknown
+    };
+    let mismatch = match requested.as_deref() {
+        Some(req_model) if !served_vec.is_empty() => served_vec.iter().any(|s| s != req_model),
+        Some(req_model) => reported_clean.as_deref().is_some_and(|rep| rep != req_model),
+        None => false,
     };
     ModelInfo {
         harness,
         cli_version: None,
         vendor,
-        alias: None,
-        requested: Some(offering_id.to_owned()),
-        reported,
+        alias,
+        requested,
+        reported: reported_clean,
         served: served_vec,
         confidence,
-        effort: None,
-        mismatch: false,
+        effort,
+        mismatch,
     }
 }
 
@@ -506,6 +562,7 @@ struct VerdictSummary {
 fn load_latest_verdict(
     conn: &Connection,
     attempt_id: &str,
+    offerings: &HashMap<String, OfferingMeta>,
     routes: &[RouteOption],
 ) -> Result<Option<VerdictSummary>, StoreError> {
     let mut stmt = conn.prepare(
@@ -529,6 +586,7 @@ fn load_latest_verdict(
     let diversity = parse_json_enum::<JudgeDiversity>(&diversity_raw);
     let verdict_model = Some(model_info_for_attempt(
         &verifier_offering,
+        offerings.get(&verifier_offering),
         None,
         served_model,
         routes,
@@ -605,6 +663,7 @@ pub fn load_diagnosis(
     };
     let strikes = lineage.as_ref().map_or(0, |l| l.strikes);
     let has_v4 = orch_store::user_version(conn)? >= 4;
+    let offerings = load_offerings_map(conn)?;
 
     let raw_attempts = read::list_attempts_for_card(conn, card_id)?;
     let mut attempts = Vec::with_capacity(raw_attempts.len());
@@ -625,7 +684,7 @@ pub fn load_diagnosis(
         {
             premise_report = Some(p);
         }
-        let verdict_info = load_latest_verdict(conn, &row.id, &routes)?;
+        let verdict_info = load_latest_verdict(conn, &row.id, &offerings, &routes)?;
         if let Some(v) = &verdict_info {
             if let Some(kind) = &v.finding_kind {
                 verdict_finding_kinds.insert(row.id.clone(), kind.clone());
@@ -682,6 +741,7 @@ pub fn load_diagnosis(
             route: row.offering_id.clone(),
             model: model_info_for_attempt(
                 &row.offering_id,
+                offerings.get(&row.offering_id),
                 reported,
                 row.served_model.clone(),
                 &routes,
