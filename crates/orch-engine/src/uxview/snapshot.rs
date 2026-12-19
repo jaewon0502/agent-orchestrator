@@ -190,7 +190,7 @@ pub fn snapshot(
         engine: engine(facts, &stops, paused_since.is_some()),
         orchestration: orchestration(facts),
         counters,
-        limits: Vec::new(),
+        limits: crate::quota::derive_limit_rows(conn, &facts.quota_accounts, now)?,
         places: Vec::new(),
         goals: goal_rows,
         cards: card_rows,
