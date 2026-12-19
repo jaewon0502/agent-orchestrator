@@ -28,6 +28,9 @@ pub struct DiagnosisInputs {
     pub hold_kind: HoldKind,
     pub strikes: i64,
     pub attempts: Vec<AttemptBrief>,
+    /// Primary judge finding category per `attempt_id` (e.g., `"missing_error_handling"`),
+    /// used by `detect_same_gate` (U54) because `AttemptBrief` does not carry finding categories.
+    pub verdict_finding_kinds: BTreeMap<String, String>,
     pub judge_notes: Vec<String>,
     /// Number of judge findings recorded on the latest judged attempt, if known.
     pub latest_verdict_findings: i64,
@@ -87,8 +90,15 @@ pub fn recommend_route(
 /// Trailing [`AttemptMode::PremiseReview`] attempts are ignored so a premise review triggered by
 /// two identical gate failures still surfaces the repeated-gate notice. Non-failing attempts
 /// (`Succeeded` / `NegativeResult`, e.g., an uncounted `blocked` report) break a failure streak.
+///
+/// For judge `FAIL` streaks, `verdict_finding_kinds` supplies each `attempt_id`'s primary finding
+/// category; consecutive `FAIL` attempts only count as the same gate when both carry the exact
+/// same non-empty category (never assumed when evidence is absent or differs).
 #[must_use]
-pub fn detect_same_gate(attempts: &[AttemptBrief]) -> Option<MessageRef> {
+pub fn detect_same_gate(
+    attempts: &[AttemptBrief],
+    verdict_finding_kinds: &BTreeMap<String, String>,
+) -> Option<MessageRef> {
     let worker_attempts: Vec<&AttemptBrief> = attempts
         .iter()
         .filter(|a| a.mode != AttemptMode::PremiseReview)
@@ -147,18 +157,27 @@ pub fn detect_same_gate(attempts: &[AttemptBrief]) -> Option<MessageRef> {
             };
         }
     }
-    if last.verdict == Some(VerdictValue::Fail) {
+    if last.verdict == Some(VerdictValue::Fail)
+        && let Some(kind) = verdict_finding_kinds
+            .get(&last.attempt_id)
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+    {
         let times = worker_attempts
             .iter()
             .rev()
-            .take_while(|a| a.verdict == Some(VerdictValue::Fail))
+            .take_while(|a| {
+                !matches!(a.outcome, Outcome::Succeeded | Outcome::NegativeResult)
+                    && a.verdict == Some(VerdictValue::Fail)
+                    && verdict_finding_kinds.get(&a.attempt_id).map(|s| s.trim()) == Some(kind)
+            })
             .count();
         if times >= 2 {
             let times_i64 = i64::try_from(times).unwrap_or(i64::MAX);
             return Some(msg(
                 MessageKey::DiagnosisSameGateVerdict,
                 &[
-                    ("finding", Scalar::Str("fail".to_owned())),
+                    ("finding", Scalar::Str(kind.to_owned())),
                     ("times", Scalar::Int(times_i64)),
                 ],
                 Vec::new(),
@@ -321,7 +340,7 @@ pub fn failure_diagnosis(inputs: DiagnosisInputs) -> FailureDiagnosis {
         .map(|line| shown(line, TextOrigin::Worker))
         .collect();
     let (recommended_route, recommended_reason) = recommend_route(&inputs.routes, &inputs.attempts);
-    let same_gate = detect_same_gate(&inputs.attempts);
+    let same_gate = detect_same_gate(&inputs.attempts, &inputs.verdict_finding_kinds);
     let actions = diagnosis_actions(&inputs.routes, inputs.premise_report.as_ref());
 
     FailureDiagnosis {
@@ -629,6 +648,7 @@ mod tests {
             hold_kind: expected.hold_kind,
             strikes: expected.strikes,
             attempts: expected.attempts.clone(),
+            verdict_finding_kinds: BTreeMap::new(),
             judge_notes: expected
                 .judge_notes
                 .iter()
@@ -660,15 +680,49 @@ mod tests {
             serde_json::from_value(doc["queries"]["diagnosis"].clone()).unwrap();
 
         // Two trailing full_test failures trigger DiagnosisSameGateFullTest (times = 2).
-        let last = expected.attempts.last().unwrap().clone();
-        let repeated_test = detect_same_gate(&[last.clone(), last]).unwrap();
+        let mut last1 = expected.attempts.last().unwrap().clone();
+        last1.attempt_id = "A00041".to_owned();
+        let mut last2 = last1.clone();
+        last2.attempt_id = "A00042".to_owned();
+        let empty = BTreeMap::new();
+        let repeated_test = detect_same_gate(&[last1, last2], &empty).unwrap();
         assert_eq!(repeated_test.key, MessageKey::DiagnosisSameGateFullTest);
         assert_eq!(repeated_test.args.get("times"), Some(&Scalar::Int(2)));
 
-        // Two trailing verifier_fail attempts trigger DiagnosisSameGateVerdict (times = 2).
-        let judged = expected.attempts[1].clone();
-        let repeated_verdict = detect_same_gate(&[judged.clone(), judged]).unwrap();
+        // Consecutive judge FAIL attempts distinguish same finding category, different
+        // categories, and missing category evidence across distinct attempts.
+        let mut judged1 = expected.attempts[1].clone();
+        judged1.attempt_id = "A00051".to_owned();
+        let mut judged2 = judged1.clone();
+        judged2.attempt_id = "A00052".to_owned();
+
+        // Missing finding-category evidence -> never assumes same gate.
+        assert_eq!(
+            detect_same_gate(&[judged1.clone(), judged2.clone()], &empty),
+            None
+        );
+
+        // Different finding categories -> not the same gate.
+        let diff_kinds = BTreeMap::from([
+            ("A00051".to_owned(), "null_user_500".to_owned()),
+            ("A00052".to_owned(), "csrf_missing".to_owned()),
+        ]);
+        assert_eq!(
+            detect_same_gate(&[judged1.clone(), judged2.clone()], &diff_kinds),
+            None
+        );
+
+        // Identical finding category -> DiagnosisSameGateVerdict with that exact category.
+        let same_kinds = BTreeMap::from([
+            ("A00051".to_owned(), "null_user_500".to_owned()),
+            ("A00052".to_owned(), "null_user_500".to_owned()),
+        ]);
+        let repeated_verdict = detect_same_gate(&[judged1, judged2], &same_kinds).unwrap();
         assert_eq!(repeated_verdict.key, MessageKey::DiagnosisSameGateVerdict);
+        assert_eq!(
+            repeated_verdict.args.get("finding"),
+            Some(&Scalar::Str("null_user_500".to_owned()))
+        );
         assert_eq!(repeated_verdict.args.get("times"), Some(&Scalar::Int(2)));
 
         // When all candidate vendors have been tried, recommend_route returns (None, None).
@@ -693,6 +747,7 @@ mod tests {
             hold_kind: expected.hold_kind,
             strikes: expected.strikes,
             attempts: expected.attempts.clone(),
+            verdict_finding_kinds: BTreeMap::new(),
             judge_notes: expected
                 .judge_notes
                 .iter()
@@ -730,6 +785,7 @@ mod tests {
             hold_kind: expected.hold_kind,
             strikes: expected.strikes,
             attempts: expected.attempts.clone(),
+            verdict_finding_kinds: BTreeMap::new(),
             judge_notes: expected
                 .judge_notes
                 .iter()
