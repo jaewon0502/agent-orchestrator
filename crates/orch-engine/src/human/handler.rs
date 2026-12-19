@@ -30,7 +30,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Read as _};
-use std::os::unix::fs::MetadataExt as _;
+use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
@@ -56,9 +56,19 @@ use super::wire::{ErrorCode, WireError};
 use crate::diff::{DiffError, diff_view, valid_relative_path};
 use crate::feedback::{SubmitOutcome, submit_feedback};
 use crate::gitops::{WIP_PREFIX, check_attempt_id};
+use crate::hold_actions::{
+    HoldActionError, HoldActionOutcome, MAX_CARD_JSON_BYTES, MAX_HINT_CHARS, accept_replan,
+    complete_workspace_fix, edit_card, record_workspace_opened, retry_with_hint, retry_with_route,
+    skip_card, workspace_kv_key,
+};
 use crate::manager::apply::ApplyFailure;
 use crate::manager::landing::{
     FallbackReason, LandingError, LandingOutcome, LandingRequest, land as run_landing,
+};
+use crate::manager::undo::{
+    RevertCheckScope, UndoError, UndoGoalOutcome, UndoGoalPlan, UndoLastOutcome, UndoLastPlan,
+    execute_undo_goal_with_check, execute_undo_last_merge_with_check, plan_undo_goal,
+    plan_undo_last_merge,
 };
 use crate::phase0::blueprint::{
     BlueprintError, ConfirmBlueprintOutcome, UpdateBlueprintOutcome, confirm_blueprint,
@@ -191,6 +201,9 @@ struct Lease {
 /// Callback invoked by `ActionParams::CliRecheck` to probe a single CLI harness.
 type CliProbe = Arc<dyn Fn(&str) -> CliDetect + Send + Sync>;
 
+/// Callback invoked by `undo_last_merge` / `undo_goal` to run deterministic checks on a revert tree.
+type UndoCheck = Arc<dyn Fn(&Path, RevertCheckScope) -> Result<bool, UndoError> + Send + Sync>;
+
 /// The feed the manager publishes and the socket threads read, the screen lease, and the
 /// answers kept by `request_id`.
 pub struct Board {
@@ -233,6 +246,8 @@ pub struct Board {
     detect: Mutex<Option<DetectReport>>,
     /// Optional explicit CLI probe invoked on `cli_recheck` actions.
     cli_probe: Option<CliProbe>,
+    /// Optional deterministic check hook invoked during `undo_last_merge` / `undo_goal`.
+    undo_check: Option<UndoCheck>,
     /// The database's counters when the briefings, the doctor report and the skills were
     /// last loaded: while they stay, those are what the database holds. Only the manager
     /// thread takes it.
@@ -669,6 +684,7 @@ impl Default for Board {
             orchestration: Mutex::default(),
             detect: Mutex::default(),
             cli_probe: None,
+            undo_check: None,
             loaded: Mutex::default(),
             folder_guard: FolderGuard {
                 forbidden_roots: Vec::new(),
@@ -726,6 +742,16 @@ impl Board {
         if !self.folder_guard.forbidden_roots.contains(&root) {
             self.folder_guard.forbidden_roots.push(root);
         }
+        self
+    }
+
+    /// Register an explicit deterministic check hook for `undo_last_merge` / `undo_goal`.
+    #[must_use]
+    pub fn with_undo_check<F>(mut self, check: F) -> Self
+    where
+        F: Fn(&Path, RevertCheckScope) -> Result<bool, UndoError> + Send + Sync + 'static,
+    {
+        self.undo_check = Some(Arc::new(check));
         self
     }
 
@@ -1003,6 +1029,23 @@ impl Board {
             let _ = self.publish(conn, facts, now);
             return Ok(lock(&self.gate).finish(req, response));
         }
+        if matches!(
+            req.params,
+            ActionParams::UndoLastMerge { .. } | ActionParams::UndoGoal { .. }
+        ) && let Some(response) =
+            undo_preflight_rejection(conn, req).map_err(|()| WireError::new(ErrorCode::Internal))?
+        {
+            let _ = self.publish(conn, facts, now);
+            return Ok(lock(&self.gate).finish(req, response));
+        }
+        if is_hold_action(&req.params)
+            && let Some(response) = self
+                .hold_preflight_rejection(conn, req)
+                .map_err(|()| WireError::new(ErrorCode::Internal))?
+        {
+            let _ = self.publish(conn, facts, now);
+            return Ok(lock(&self.gate).finish(req, response));
+        }
         let has_full_stop =
             crate::control::has_full_stop(conn).map_err(|_| WireError::new(ErrorCode::Internal))?;
         let run = if matches!(req.params, ActionParams::Confirm { .. }) || self.runs(&req.params) {
@@ -1032,6 +1075,28 @@ impl Board {
                         }
                         ActionParams::BlueprintCancel {} => {
                             message(MessageKey::ActionBlueprintCancelLabel)
+                        }
+                        ActionParams::UndoLastMerge { .. } => {
+                            message(MessageKey::ActionUndoLastMergeLabel)
+                        }
+                        ActionParams::UndoGoal { .. } => message(MessageKey::ActionUndoGoalLabel),
+                        ActionParams::HoldRetryHint { .. } => {
+                            message(MessageKey::ActionHoldRetryHintLabel)
+                        }
+                        ActionParams::HoldRetryRoute { .. } => {
+                            message(MessageKey::ActionHoldRetryRouteLabel)
+                        }
+                        ActionParams::HoldEditCard { .. } => {
+                            message(MessageKey::ActionHoldEditCardLabel)
+                        }
+                        ActionParams::HoldAcceptReplan { .. } => {
+                            message(MessageKey::ActionHoldAcceptReplanLabel)
+                        }
+                        ActionParams::HoldSkipCard { .. } => {
+                            message(MessageKey::ActionHoldSkipCardLabel)
+                        }
+                        ActionParams::HoldWorkspaceDone { .. } => {
+                            message(MessageKey::ActionHoldWorkspaceDoneLabel)
                         }
                         _ => live
                             .as_ref()
@@ -1092,6 +1157,15 @@ impl Board {
             | ActionParams::LaunchHold {}
             | ActionParams::LaunchSeedOnly {}
             | ActionParams::LandingApply { .. }
+            | ActionParams::UndoLastMerge { .. }
+            | ActionParams::UndoGoal { .. }
+            | ActionParams::HoldRetryHint { .. }
+            | ActionParams::HoldRetryRoute { .. }
+            | ActionParams::HoldEditCard { .. }
+            | ActionParams::HoldAcceptReplan { .. }
+            | ActionParams::HoldSkipCard { .. }
+            | ActionParams::HoldOpenWorkspace { .. }
+            | ActionParams::HoldWorkspaceDone { .. }
             | ActionParams::BriefingMarkRead { .. }
             | ActionParams::SkillsConfirm { .. }
             | ActionParams::SkillSetExcluded { .. }
@@ -1122,6 +1196,12 @@ impl Board {
         }
         if let ActionParams::LandingApply { goal_id, target } = &req.params {
             return self.landing_apply_action(conn, req, goal_id, *target, now);
+        }
+        if let Some(done) = self.undo_action(conn, req, now) {
+            return done;
+        }
+        if let Some(done) = self.hold_action(conn, req, now) {
+            return done.map(|r| (r, Vec::new()));
         }
         if let ActionParams::BriefingMarkRead { briefing_id } = &req.params {
             return mark_briefing_read(conn, req, briefing_id, now).map(|r| (r, Vec::new()));
@@ -1668,6 +1748,424 @@ impl Board {
         }
     }
 
+    fn run_undo_check(&self, wt: &Path, scope: RevertCheckScope) -> Result<bool, UndoError> {
+        match &self.undo_check {
+            Some(hook) => hook(wt, scope),
+            None => Ok(true),
+        }
+    }
+
+    fn undo_action(
+        &self,
+        conn: &mut Connection,
+        req: &ActionRequest,
+        now: f64,
+    ) -> Option<Result<(ActionResponse, Vec<UxEventBody>), ()>> {
+        match &req.params {
+            ActionParams::UndoLastMerge { .. } => Some(self.undo_last_merge_action(conn, req, now)),
+            ActionParams::UndoGoal { goal_id } => {
+                Some(self.undo_goal_action(conn, req, goal_id, now))
+            }
+            _ => None,
+        }
+    }
+
+    fn undo_last_merge_action(
+        &self,
+        conn: &mut Connection,
+        req: &ActionRequest,
+        now: f64,
+    ) -> Result<(ActionResponse, Vec<UxEventBody>), ()> {
+        let (goal_id, expected_merge_id) = match resolve_undo_last_merge_target(conn, req)? {
+            Ok(target) => target,
+            Err(resp) => return Ok((resp, Vec::new())),
+        };
+        let Some(goal) = orch_store::read::get_goal(conn, &goal_id).map_err(drop)? else {
+            return Ok((not_found_response(req), Vec::new()));
+        };
+        let Some(repo) = orch_store::work::get_repo(conn, &goal.repo_id).map_err(drop)? else {
+            return Ok((not_found_response(req), Vec::new()));
+        };
+        match execute_undo_last_merge_with_check(
+            conn,
+            Path::new(&repo.canonical_path),
+            &goal_id,
+            &expected_merge_id,
+            now,
+            |wt, scope| self.run_undo_check(wt, scope),
+        ) {
+            Ok(UndoLastOutcome::Undone {
+                revert_merge_id,
+                card_id,
+                ..
+            }) => {
+                let events = vec![UxEventBody::Undo {
+                    goal_id: goal_id.clone(),
+                    merge_id: revert_merge_id.clone(),
+                    state: "done".to_owned(),
+                }];
+                Ok((
+                    ActionResponse {
+                        request_id: req.request_id.clone(),
+                        status: ActionStatus::Done,
+                        receipt: None,
+                        error: None,
+                        challenge: None,
+                        effects: vec![
+                            TargetRef {
+                                kind: Kind::Goal,
+                                id: goal_id,
+                            },
+                            TargetRef {
+                                kind: Kind::Card,
+                                id: card_id,
+                            },
+                            TargetRef {
+                                kind: Kind::Merge,
+                                id: revert_merge_id,
+                            },
+                        ],
+                        result: None,
+                    },
+                    events,
+                ))
+            }
+            Ok(UndoLastOutcome::Stale) => {
+                Ok((crate::control::stale(req.request_id.clone()), Vec::new()))
+            }
+            Ok(UndoLastOutcome::ChecksFailed) => Ok((
+                conflict_response(req),
+                vec![UxEventBody::Undo {
+                    goal_id,
+                    merge_id: expected_merge_id,
+                    state: "failed".to_owned(),
+                }],
+            )),
+            Ok(UndoLastOutcome::Conflict { merge_id, .. }) => Ok((
+                conflict_response(req),
+                vec![UxEventBody::Undo {
+                    goal_id,
+                    merge_id,
+                    state: "conflict".to_owned(),
+                }],
+            )),
+            Err(UndoError::Invalid(_)) => Ok((bad_request_response(req), Vec::new())),
+            Err(UndoError::GitFailed(_)) => Ok((conflict_response(req), Vec::new())),
+            Err(UndoError::Store(_) | UndoError::Io(_)) => Err(()),
+        }
+    }
+
+    fn undo_goal_action(
+        &self,
+        conn: &mut Connection,
+        req: &ActionRequest,
+        goal_id: &str,
+        now: f64,
+    ) -> Result<(ActionResponse, Vec<UxEventBody>), ()> {
+        if let Some(rejection) = undo_preflight_rejection(conn, req)? {
+            return Ok((rejection, Vec::new()));
+        }
+        let Some(goal) = orch_store::read::get_goal(conn, goal_id).map_err(drop)? else {
+            return Ok((not_found_response(req), Vec::new()));
+        };
+        let Some(repo) = orch_store::work::get_repo(conn, &goal.repo_id).map_err(drop)? else {
+            return Ok((not_found_response(req), Vec::new()));
+        };
+        match execute_undo_goal_with_check(
+            conn,
+            Path::new(&repo.canonical_path),
+            Some(Path::new(&repo.source_path)),
+            goal_id,
+            now,
+            |wt, scope| self.run_undo_check(wt, scope),
+        ) {
+            Ok(UndoGoalOutcome::Undone {
+                revert_merge_ids,
+                held_card_ids,
+                ..
+            }) => {
+                let mut effects =
+                    Vec::with_capacity(1 + held_card_ids.len() + revert_merge_ids.len());
+                effects.push(TargetRef {
+                    kind: Kind::Goal,
+                    id: goal_id.to_owned(),
+                });
+                for cid in held_card_ids {
+                    effects.push(TargetRef {
+                        kind: Kind::Card,
+                        id: cid,
+                    });
+                }
+                let mut events = Vec::new();
+                if let Some(last_revert) = revert_merge_ids.last() {
+                    events.push(UxEventBody::Undo {
+                        goal_id: goal_id.to_owned(),
+                        merge_id: last_revert.clone(),
+                        state: "done".to_owned(),
+                    });
+                }
+                for mid in revert_merge_ids {
+                    effects.push(TargetRef {
+                        kind: Kind::Merge,
+                        id: mid,
+                    });
+                }
+                Ok((
+                    ActionResponse {
+                        request_id: req.request_id.clone(),
+                        status: ActionStatus::Done,
+                        receipt: None,
+                        error: None,
+                        challenge: None,
+                        effects,
+                        result: None,
+                    },
+                    events,
+                ))
+            }
+            Ok(UndoGoalOutcome::Stale) => {
+                Ok((crate::control::stale(req.request_id.clone()), Vec::new()))
+            }
+            Ok(
+                UndoGoalOutcome::ChecksFailed
+                | UndoGoalOutcome::Conflict { .. }
+                | UndoGoalOutcome::LandingBlocked { .. }
+                | UndoGoalOutcome::LandingSyncFailed { .. },
+            ) => Ok((conflict_response(req), Vec::new())),
+            Err(UndoError::Invalid(_)) => Ok((bad_request_response(req), Vec::new())),
+            Err(UndoError::GitFailed(_)) => Ok((conflict_response(req), Vec::new())),
+            Err(UndoError::Store(_) | UndoError::Io(_)) => Err(()),
+        }
+    }
+
+    fn hold_preflight_rejection(
+        &self,
+        conn: &Connection,
+        req: &ActionRequest,
+    ) -> Result<Option<ActionResponse>, ()> {
+        let Some(card_id) = hold_card_id(&req.params) else {
+            return Ok(None);
+        };
+        if parse_canonical_id(card_id, Some(Kind::Card)).is_err()
+            || req.expect.blueprint.is_some()
+            || req.expect.merge_id.is_some()
+        {
+            return Ok(Some(bad_request_response(req)));
+        }
+        if let Some(target) = &req.target
+            && (target.kind != Kind::Card || target.id != card_id)
+        {
+            return Ok(Some(bad_request_response(req)));
+        }
+        let expected_item = format!("unhold:{card_id}");
+        match &req.item_id {
+            Some(id) if id != &expected_item => return Ok(Some(bad_request_response(req))),
+            None if req.expect.item_version.is_some() => {
+                return Ok(Some(bad_request_response(req)));
+            }
+            _ => {}
+        }
+        match &req.params {
+            ActionParams::HoldRetryHint { hint, .. }
+                if hint.trim().is_empty() || hint.chars().count() > MAX_HINT_CHARS =>
+            {
+                return Ok(Some(bad_request_response(req)));
+            }
+            ActionParams::HoldRetryRoute { offering_id, .. } if offering_id.trim().is_empty() => {
+                return Ok(Some(bad_request_response(req)));
+            }
+            ActionParams::HoldEditCard { card_json, .. }
+                if card_json.len() > MAX_CARD_JSON_BYTES
+                    || !serde_json::from_str::<Value>(card_json).is_ok_and(|v| v.is_object()) =>
+            {
+                return Ok(Some(bad_request_response(req)));
+            }
+            _ => {}
+        }
+        if let Some(expected_version) = req.expect.item_version {
+            let current_version = lock(&self.feed).as_ref().and_then(|feed| {
+                let todo = &feed.snapshot().todo;
+                todo.decide_now
+                    .iter()
+                    .chain(&todo.fyi)
+                    .find(|item| item.item_id == expected_item)
+                    .map(|item| item.version)
+            });
+            if current_version != Some(expected_version) {
+                return Ok(Some(crate::control::stale(req.request_id.clone())));
+            }
+        }
+        let Some(card) = orch_store::read::get_card(conn, card_id).map_err(drop)? else {
+            return Ok(Some(not_found_response(req)));
+        };
+        if card.state != "held" {
+            return Ok(Some(crate::control::stale(req.request_id.clone())));
+        }
+        if card.hold_kind.as_deref() == Some("one_way") {
+            return Ok(Some(refused(req)));
+        }
+        match &req.params {
+            ActionParams::HoldRetryRoute { offering_id, .. } => {
+                let row: Option<(String, i64, i64)> = conn
+                    .query_row(
+                        "SELECT model_vendor, in_config, disabled FROM offerings WHERE id = ?1",
+                        [offering_id],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .ok();
+                let Some((vendor, in_config, disabled)) = row else {
+                    return Ok(Some(bad_request_response(req)));
+                };
+                if in_config == 0 || disabled != 0 {
+                    return Ok(Some(bad_request_response(req)));
+                }
+                let stops = orch_store::read::active_stops(conn).map_err(drop)?;
+                let stopped = stops.iter().any(|s| {
+                    (s.scope == "offering" && s.target.as_deref() == Some(offering_id))
+                        || (s.scope == "vendor" && s.target.as_deref() == Some(vendor.as_str()))
+                });
+                if stopped {
+                    return Ok(Some(bad_request_response(req)));
+                }
+            }
+            ActionParams::HoldAcceptReplan { .. } => {
+                if orch_store::user_version(conn).map_err(drop)? < 4 {
+                    return Ok(Some(bad_request_response(req)));
+                }
+                let raw: Option<String> = conn
+                    .query_row(
+                        "SELECT premise_json FROM attempts \
+                         WHERE card_id = ?1 AND premise_json IS NOT NULL \
+                         ORDER BY started_at DESC, rowid DESC LIMIT 1",
+                        [card_id],
+                        |r| r.get(0),
+                    )
+                    .ok()
+                    .flatten();
+                let has_replan = raw
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str::<orch_contract::PremiseReport>(s).ok())
+                    .is_some_and(|p| p.card_id == card_id && p.replan.is_some());
+                if !has_replan {
+                    return Ok(Some(bad_request_response(req)));
+                }
+            }
+            ActionParams::HoldWorkspaceDone { .. }
+                if orch_store::read::kv_get(conn, &workspace_kv_key(card_id))
+                    .map_err(drop)?
+                    .is_none() =>
+            {
+                return Ok(Some(crate::control::stale(req.request_id.clone())));
+            }
+            _ => {}
+        }
+        Ok(None)
+    }
+
+    fn hold_action(
+        &self,
+        conn: &mut Connection,
+        req: &ActionRequest,
+        now: f64,
+    ) -> Option<Result<ActionResponse, ()>> {
+        if !is_hold_action(&req.params) {
+            return None;
+        }
+        Some(self.execute_hold_action(conn, req, now))
+    }
+
+    fn execute_hold_action(
+        &self,
+        conn: &mut Connection,
+        req: &ActionRequest,
+        now: f64,
+    ) -> Result<ActionResponse, ()> {
+        if let Some(rejection) = self.hold_preflight_rejection(conn, req)? {
+            return Ok(rejection);
+        }
+        let outcome = match &req.params {
+            ActionParams::HoldRetryHint { card_id, hint } => {
+                retry_with_hint(conn, card_id, hint, now)
+            }
+            ActionParams::HoldRetryRoute {
+                card_id,
+                offering_id,
+            } => retry_with_route(conn, card_id, offering_id, now),
+            ActionParams::HoldEditCard { card_id, card_json } => {
+                edit_card(conn, card_id, card_json, now)
+            }
+            ActionParams::HoldAcceptReplan { card_id } => accept_replan(conn, card_id, now),
+            ActionParams::HoldSkipCard { card_id } => skip_card(conn, card_id, now),
+            ActionParams::HoldOpenWorkspace { card_id } => {
+                let base = self.state_root.clone().or_else(|| {
+                    conn.path()
+                        .filter(|p| !p.is_empty())
+                        .and_then(|p| Path::new(p).parent().map(Path::to_path_buf))
+                });
+                let Some(root) = base else {
+                    return Err(());
+                };
+                let abs_root = if root.is_absolute() {
+                    root
+                } else {
+                    std::env::current_dir().map_err(drop)?.join(root)
+                };
+                let ws_dir = abs_root.join("workspaces").join(format!("human-{card_id}"));
+                if ws_dir.exists() {
+                    let meta = fs::symlink_metadata(&ws_dir).map_err(drop)?;
+                    if meta.file_type().is_symlink() || !meta.is_dir() {
+                        return Err(());
+                    }
+                } else {
+                    let mut builder = fs::DirBuilder::new();
+                    builder.recursive(true).mode(0o700);
+                    builder.create(&ws_dir).map_err(drop)?;
+                }
+                let ws_str = ws_dir.to_str().ok_or(())?;
+                record_workspace_opened(conn, card_id, ws_str, now)
+            }
+            ActionParams::HoldWorkspaceDone { card_id } => {
+                complete_workspace_fix(conn, card_id, now)
+            }
+            _ => return Ok(refused(req)),
+        };
+        match outcome {
+            Ok(HoldActionOutcome::Applied { card_id, .. }) => Ok(ActionResponse {
+                request_id: req.request_id.clone(),
+                status: ActionStatus::Done,
+                receipt: None,
+                error: None,
+                challenge: None,
+                effects: vec![TargetRef {
+                    kind: Kind::Card,
+                    id: card_id,
+                }],
+                result: None,
+            }),
+            Ok(HoldActionOutcome::WorkspaceOpened {
+                card_id,
+                workspace_path,
+            }) => Ok(ActionResponse {
+                request_id: req.request_id.clone(),
+                status: ActionStatus::Done,
+                receipt: None,
+                error: None,
+                challenge: None,
+                effects: vec![TargetRef {
+                    kind: Kind::Card,
+                    id: card_id,
+                }],
+                result: Some(ActionResult::WorkspacePath {
+                    path: workspace_path,
+                }),
+            }),
+            Ok(HoldActionOutcome::Stale) => Ok(crate::control::stale(req.request_id.clone())),
+            Ok(HoldActionOutcome::NotFound) => Ok(not_found_response(req)),
+            Err(HoldActionError::Invalid(_)) => Ok(bad_request_response(req)),
+            Err(HoldActionError::Store(_) | HoldActionError::Emit(_)) => Err(()),
+        }
+    }
+
     fn confirm_skills_action(
         &self,
         conn: &mut Connection,
@@ -2068,6 +2566,163 @@ impl Sent {
 fn full_stop(req: &ActionRequest) -> bool {
     req.target.is_none()
         && matches!(&req.params, ActionParams::Stop { scope, target: None } if scope == "all")
+}
+
+fn is_hold_action(params: &ActionParams) -> bool {
+    matches!(
+        params,
+        ActionParams::HoldRetryHint { .. }
+            | ActionParams::HoldRetryRoute { .. }
+            | ActionParams::HoldEditCard { .. }
+            | ActionParams::HoldAcceptReplan { .. }
+            | ActionParams::HoldSkipCard { .. }
+            | ActionParams::HoldOpenWorkspace { .. }
+            | ActionParams::HoldWorkspaceDone { .. }
+    )
+}
+
+fn hold_card_id(params: &ActionParams) -> Option<&str> {
+    match params {
+        ActionParams::HoldRetryHint { card_id, .. }
+        | ActionParams::HoldRetryRoute { card_id, .. }
+        | ActionParams::HoldEditCard { card_id, .. }
+        | ActionParams::HoldAcceptReplan { card_id }
+        | ActionParams::HoldSkipCard { card_id }
+        | ActionParams::HoldOpenWorkspace { card_id }
+        | ActionParams::HoldWorkspaceDone { card_id } => Some(card_id.as_str()),
+        _ => None,
+    }
+}
+
+fn resolve_undo_last_merge_target(
+    conn: &Connection,
+    req: &ActionRequest,
+) -> Result<Result<(String, String), ActionResponse>, ()> {
+    let ActionParams::UndoLastMerge { goal_id, repo_id } = &req.params else {
+        return Ok(Err(bad_request_response(req)));
+    };
+    if req.item_id.is_some() || req.expect.item_version.is_some() || req.expect.blueprint.is_some()
+    {
+        return Ok(Err(bad_request_response(req)));
+    }
+    let Some(expected_merge_id) = req.expect.merge_id.as_deref() else {
+        return Ok(Err(bad_request_response(req)));
+    };
+    if parse_canonical_id(expected_merge_id, Some(Kind::Merge)).is_err() {
+        return Ok(Err(bad_request_response(req)));
+    }
+    let expected_target = match (goal_id.as_deref(), repo_id.as_deref()) {
+        (Some(gid), None) if parse_canonical_id(gid, Some(Kind::Goal)).is_ok() => (Kind::Goal, gid),
+        (None, Some(rid)) if parse_canonical_id(rid, Some(Kind::Repo)).is_ok() => (Kind::Repo, rid),
+        _ => return Ok(Err(bad_request_response(req))),
+    };
+    if let Some(target) = &req.target
+        && (target.kind != expected_target.0 || target.id != expected_target.1)
+    {
+        return Ok(Err(bad_request_response(req)));
+    }
+    if orch_store::user_version(conn).map_err(drop)? < 4 {
+        return Ok(Err(refused(req)));
+    }
+    let resolved_goal_id = match expected_target {
+        (Kind::Goal, gid) => {
+            if orch_store::read::get_goal(conn, gid)
+                .map_err(drop)?
+                .is_none()
+            {
+                return Ok(Err(not_found_response(req)));
+            }
+            gid.to_owned()
+        }
+        (Kind::Repo, rid) => {
+            if orch_store::work::get_repo(conn, rid)
+                .map_err(drop)?
+                .is_none()
+            {
+                return Ok(Err(not_found_response(req)));
+            }
+            let latest: Option<(String, String)> = {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT m.id, c.goal_id FROM merges m \
+                         JOIN cards c ON c.id = m.card_id \
+                         WHERE c.repo_id = ?1 \
+                           AND m.status = 'merged' \
+                           AND m.revert_of IS NULL \
+                           AND m.id NOT IN ( \
+                               SELECT revert_of FROM merges \
+                               WHERE revert_of IS NOT NULL AND status = 'merged' \
+                           ) \
+                         ORDER BY COALESCE(m.merged_at, m.updated_at) DESC, m.rowid DESC \
+                         LIMIT 1",
+                    )
+                    .map_err(drop)?;
+                let mut rows = stmt.query([rid]).map_err(drop)?;
+                match rows.next().map_err(drop)? {
+                    Some(row) => Some((
+                        row.get::<_, String>(0).map_err(drop)?,
+                        row.get::<_, String>(1).map_err(drop)?,
+                    )),
+                    None => None,
+                }
+            };
+            match latest {
+                Some((latest_mid, gid)) if latest_mid == expected_merge_id => gid,
+                _ => return Ok(Err(crate::control::stale(req.request_id.clone()))),
+            }
+        }
+        _ => return Ok(Err(bad_request_response(req))),
+    };
+    match plan_undo_last_merge(conn, &resolved_goal_id, expected_merge_id) {
+        Ok(UndoLastPlan::Ready(_)) => Ok(Ok((resolved_goal_id, expected_merge_id.to_owned()))),
+        Ok(UndoLastPlan::Stale) => Ok(Err(crate::control::stale(req.request_id.clone()))),
+        Err(UndoError::Invalid(_)) => Ok(Err(bad_request_response(req))),
+        Err(_) => Err(()),
+    }
+}
+
+fn undo_preflight_rejection(
+    conn: &Connection,
+    req: &ActionRequest,
+) -> Result<Option<ActionResponse>, ()> {
+    match &req.params {
+        ActionParams::UndoLastMerge { .. } => match resolve_undo_last_merge_target(conn, req)? {
+            Ok(_) => Ok(None),
+            Err(resp) => Ok(Some(resp)),
+        },
+        ActionParams::UndoGoal { goal_id } => {
+            if parse_canonical_id(goal_id, Some(Kind::Goal)).is_err()
+                || req.item_id.is_some()
+                || req.expect.item_version.is_some()
+                || req.expect.blueprint.is_some()
+                || req.expect.merge_id.is_some()
+            {
+                return Ok(Some(bad_request_response(req)));
+            }
+            if let Some(target) = &req.target
+                && (target.kind != Kind::Goal || target.id != *goal_id)
+            {
+                return Ok(Some(bad_request_response(req)));
+            }
+            if orch_store::user_version(conn).map_err(drop)? < 4 {
+                return Ok(Some(refused(req)));
+            }
+            if orch_store::read::get_goal(conn, goal_id)
+                .map_err(drop)?
+                .is_none()
+            {
+                return Ok(Some(not_found_response(req)));
+            }
+            match plan_undo_goal(conn, goal_id) {
+                Ok(UndoGoalPlan::Ready(_)) => Ok(None),
+                Ok(UndoGoalPlan::Stale) => Ok(Some(crate::control::stale(req.request_id.clone()))),
+                Ok(UndoGoalPlan::Conflict) => Ok(Some(conflict_response(req))),
+                Err(UndoError::Invalid(_)) => Ok(Some(bad_request_response(req))),
+                Err(_) => Err(()),
+            }
+        }
+        _ => Ok(None),
+    }
 }
 
 fn parse_blueprint_args(args: &Map<String, Value>) -> Result<(&str, Option<i64>), WireError> {
@@ -3030,19 +3685,42 @@ fn parse_proof_text_arg(args: &Map<String, Value>) -> Result<&str, WireError> {
 }
 
 fn diagnosis_routes_from_db(conn: &Connection) -> Vec<RouteOption> {
-    let Some(config) = crate::manager::apply::applied_config(conn) else {
-        return Vec::new();
+    let stops = orch_store::read::active_stops(conn).unwrap_or_default();
+    let is_stopped = |id: &str, vendor: &str| {
+        stops.iter().any(|s| {
+            (s.scope == "offering" && s.target.as_deref() == Some(id))
+                || (s.scope == "vendor" && s.target.as_deref() == Some(vendor))
+        })
     };
-    let mut seen = std::collections::HashSet::new();
-    let mut routes = Vec::new();
-    for role in ["build", "tests", "fix"] {
-        for offering in config.role(role) {
-            if seen.insert(offering.id.clone()) {
-                routes.push(route_option(&offering.id, &offering.model_vendor));
+    if let Some(config) = crate::manager::apply::applied_config(conn) {
+        let mut seen = std::collections::HashSet::new();
+        let mut routes = Vec::new();
+        for role in ["build", "tests", "fix"] {
+            for offering in config.role(role) {
+                if !is_stopped(&offering.id, &offering.model_vendor)
+                    && seen.insert(offering.id.clone())
+                {
+                    routes.push(route_option(&offering.id, &offering.model_vendor));
+                }
             }
         }
+        return routes;
     }
-    routes
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT id, model_vendor FROM offerings \
+         WHERE in_config = 1 AND disabled = 0 \
+         ORDER BY id ASC",
+    ) else {
+        return Vec::new();
+    };
+    let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+    else {
+        return Vec::new();
+    };
+    rows.flatten()
+        .filter(|(id, vendor)| !is_stopped(id, vendor))
+        .map(|(id, vendor)| route_option(&id, &vendor))
+        .collect()
 }
 
 fn set_skill_excluded_action(
