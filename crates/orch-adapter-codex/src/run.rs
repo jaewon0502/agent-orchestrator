@@ -57,8 +57,10 @@ impl Cancel {
 /// whole process group, then SIGKILL. Output is drained throughout so a full pipe never
 /// blocks the shutdown. The grace periods run after the deadline, so a stopped run
 /// returns within `timeout + interrupt_grace + term_grace` plus reaping. A zero grace
-/// skips that signal. Failures the adapter detects itself (drift, malformed or oversized
-/// output, I/O) kill the group at once (§7.2), and so does a stopped login probe.
+/// skips that signal. A failure the adapter detects itself (drift, malformed or oversized
+/// output, I/O) stops the worker at once (§7.2): no SIGINT, but the group still gets
+/// SIGTERM and `term_grace` before SIGKILL, as every runner does (§7.3, owner decision
+/// 2026-12-14). A stopped login probe is killed at once.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Stop {
     pub interrupt_grace: Duration,
@@ -351,6 +353,7 @@ fn next_idle(idle: Duration) -> Duration {
     (idle * 2).min(OBSERVE_EVERY)
 }
 
+#[derive(Clone, Copy)]
 enum StderrPolicy {
     /// Login evidence must be complete on both streams to rule out conflicting routes.
     Complete,
@@ -583,6 +586,43 @@ fn pump<G>(
         diagnostics: Vec::new(),
         buf: Box::new([0; 32 * 1024]),
     };
+    match drive(&mut worker, &mut io, &control, &mut consume) {
+        Ok(done) => Ok(done),
+        Err(Halt::Stopped) => {
+            worker.stop(&mut io, control.stop);
+            Err(Failure::Timeout)
+        }
+        Err(Halt::Failed(reason)) => {
+            let immediate = Stop {
+                interrupt_grace: Duration::ZERO,
+                term_grace: control.stop.term_grace,
+            };
+            worker.stop(&mut io, immediate);
+            Err(reason)
+        }
+    }
+}
+
+/// Why `drive` returned before the worker finished on its own.
+enum Halt {
+    /// Deadline or cancellation: the caller's full stop sequence.
+    Stopped,
+    /// A failure the adapter detected: stopped at once, without SIGINT.
+    Failed(Failure),
+}
+
+impl From<Failure> for Halt {
+    fn from(reason: Failure) -> Self {
+        Self::Failed(reason)
+    }
+}
+
+fn drive<G>(
+    worker: &mut Worker<G>,
+    io: &mut Streams<'_>,
+    control: &Control<'_>,
+    consume: &mut impl FnMut(&[u8], bool) -> Result<(), Failure>,
+) -> Result<(ExitStatus, Vec<u8>), Halt> {
     nonblocking(io.stdin.as_ref().ok_or(Failure::Io)?)?;
     nonblocking(&io.stdout)?;
     nonblocking(&io.stderr)?;
@@ -593,16 +633,15 @@ fn pump<G>(
         // cancelled or used up the deadline, and a stopped run never succeeds.
         let remaining = control.until.saturating_duration_since(Instant::now());
         if remaining.is_zero() || control.cancel.is_cancelled() {
-            worker.stop(&mut io, control.stop);
-            return Err(Failure::Timeout);
+            return Err(Halt::Stopped);
         }
-        let progress = io.transfer(&mut consume)?;
+        let progress = io.transfer(consume)?;
         worker.reap_if_done()?;
         if io.closed()
             && let Some(status) = worker.exit
         {
             if status.success() && !io.input.is_empty() {
-                return Err(Failure::Io);
+                return Err(Failure::Io.into());
             }
             return Ok((status, std::mem::take(&mut io.diagnostics)));
         }

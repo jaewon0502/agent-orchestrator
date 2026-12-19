@@ -27,8 +27,9 @@ extern "C" fn on_terminate(_: i32) {
 }
 
 /// Record each stop signal in the login home. `graceful` ends its turn on SIGINT;
-/// `stubborn` keeps running (with a lingering child) until SIGKILL.
-fn wait_for_signals(home: &Path, stubborn: bool) {
+/// `stubborn` keeps running (with a lingering child) until SIGKILL. With `drift` the
+/// managed settings change only once both handlers are in place.
+fn wait_for_signals(home: &Path, stubborn: bool, drift: bool) {
     let interrupt: extern "C" fn(i32) = on_interrupt;
     let terminate: extern "C" fn(i32) = on_terminate;
     unsafe {
@@ -44,6 +45,9 @@ fn wait_for_signals(home: &Path, stubborn: bool) {
             .spawn()
             .unwrap();
         fs::write(home.join("grandchild"), child.id().to_string()).unwrap();
+    }
+    if drift {
+        fs::write(home.join("config.toml"), "# changed").unwrap();
     }
     let start = Instant::now();
     let (mut interrupted, mut terminated) = (false, false);
@@ -296,8 +300,8 @@ fn main() {
     if mode == "timeout" {
         std::thread::sleep(std::time::Duration::from_secs(30));
     }
-    if mode == "graceful" || mode == "stubborn" {
-        wait_for_signals(&home, mode == "stubborn");
+    if matches!(mode.as_str(), "graceful" | "stubborn" | "drift-stubborn") {
+        wait_for_signals(&home, mode != "graceful", mode == "drift-stubborn");
         return;
     }
     if mode == "auth" {
