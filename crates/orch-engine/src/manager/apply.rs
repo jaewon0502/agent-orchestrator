@@ -88,14 +88,19 @@ impl From<StoreError> for ApplyFailure {
     }
 }
 
+/// The last applied control bundle, which the screens and settings actions read (§23.3, §32.2):
+/// `None` before the first apply, or when that snapshot cannot be read.
+#[must_use]
+pub fn applied_config(conn: &Connection) -> Option<crate::policy::control::ControlConfig> {
+    let snapshot = super::applied::snapshot_of(conn)?;
+    crate::policy::control::parse_control(&snapshot.files).ok()
+}
+
 /// The `policy.toml` settings of the last applied snapshot, which the screens show (§32.2):
 /// `None` before the first apply, or when that snapshot cannot be read.
 #[must_use]
 pub fn applied_policy(conn: &Connection) -> Option<schema::Policy> {
-    let snapshot = super::applied::snapshot_of(conn)?;
-    crate::policy::control::parse_control(&snapshot.files)
-        .ok()
-        .map(|c| c.policy)
+    applied_config(conn).map(|c| c.policy)
 }
 
 /// The plan for the control folder `dir` against the last applied snapshot

@@ -35,8 +35,8 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use orch_contract::{
-    ActionParams, ActionRequest, ActionResponse, ActionStatus, ConfirmState, LeaseState,
-    MessageKey, MessageRef, UxEvent,
+    ActionParams, ActionRequest, ActionResponse, ActionStatus, ConfirmState, JudgeDiversity,
+    LeaseState, MessageKey, MessageRef, RoleRouteView, SettingChange, SettingsView, UxEvent,
 };
 use orch_store::Connection;
 use serde_json::{Map, Value};
@@ -44,6 +44,14 @@ use serde_json::{Map, Value};
 use super::confirm::{Admit, Ask, ConfirmGate, request_hash};
 use super::server::{EventSource, Handler, PeerContext};
 use super::wire::{ErrorCode, WireError};
+use crate::manager::apply::ApplyFailure;
+use crate::policy::control::{ControlConfig, JUDGED_ROLES};
+use crate::policy::schema::Policy;
+use crate::router::Diversity;
+use crate::uxview::settings::{
+    SettingsInputs, op_label as setting_op_label, promote_pending, refusal as setting_refusal,
+    setting_change, settings_view, subscription_vendors,
+};
 use crate::uxview::{Catchup, EngineFacts, Feed, HEARTBEAT_S, PendingApply, SnapshotError};
 
 /// How long an action waits for the manager thread (the reference's `HUMAN_TIMEOUT_S`).
@@ -157,27 +165,152 @@ pub struct Board {
     /// Held while a full stop leaves its file and hands its ticket on, and while the
     /// manager reads that file ([`Self::stop_file`]).
     stop_file: Mutex<()>,
-    /// The control folder whose plan `control_apply` applies (DESIGN.md §27.4). Without one
-    /// `control_apply` is refused.
+    /// The control folder whose plan `control_apply` and `settings_*` apply (DESIGN.md §23.3,
+    /// §27.4). Without one those actions are refused and `settings` is not served.
     control: Option<Control>,
 }
 
-/// A control folder, the system's `LANG` and the plan the screens were last shown from the
-/// folder.
+/// Live policy, routes, subscription vendors and judge diversity derived from the last
+/// applied control bundle (§23.3, §26.1, §32.2).
+struct LiveSettings {
+    policy: Policy,
+    roles: Vec<RoleRouteView>,
+    vendors: Vec<String>,
+    judge: JudgeDiversity,
+}
+
+impl LiveSettings {
+    fn from_config(config: Option<&ControlConfig>) -> Self {
+        let Some(config) = config else {
+            let mut policy = Policy::default();
+            policy.quota.human_reserve_pct = crate::uxview::default_modes().human_reserve_pct;
+            return Self {
+                policy,
+                roles: Vec::new(),
+                vendors: Vec::new(),
+                judge: JudgeDiversity::None,
+            };
+        };
+        let roles = config
+            .routes
+            .iter()
+            .map(|(role, items)| {
+                let order: Vec<String> = items.iter().map(|o| o.id.clone()).collect();
+                RoleRouteView {
+                    role: (*role).to_owned(),
+                    active: order.clone(),
+                    order,
+                    models: Vec::new(),
+                    skipped: Vec::new(),
+                    running_attempts: 0,
+                }
+            })
+            .collect();
+        let vendors = subscription_vendors(&config.offerings());
+        let judge = judge_diversity(config);
+        Self {
+            policy: config.policy.clone(),
+            roles,
+            vendors,
+            judge,
+        }
+    }
+
+    fn inputs(&self) -> SettingsInputs<'_> {
+        SettingsInputs {
+            policy: &self.policy,
+            roles: &self.roles,
+            vendors: &self.vendors,
+        }
+    }
+
+    fn live(&self) -> crate::manager::settings::Live<'_> {
+        crate::manager::settings::Live {
+            judge: self.judge,
+            roles: &self.roles,
+            vendors: &self.vendors,
+        }
+    }
+
+    fn view(&self) -> SettingsView {
+        settings_view(&self.inputs(), Vec::new(), promote_pending())
+    }
+}
+
+/// The least best-case judge diversity over every judged worker offering (§8.4, §23.1).
+fn judge_diversity(config: &ControlConfig) -> JudgeDiversity {
+    let verifiers = config.role("verify");
+    if verifiers.is_empty() {
+        return JudgeDiversity::None;
+    }
+    let mut best: Option<Diversity> = None;
+    for role in JUDGED_ROLES {
+        for worker in config.role(role) {
+            let Some(for_worker) = verifiers
+                .iter()
+                .map(|v| {
+                    crate::router::diversity(
+                        (&worker.model_vendor, &worker.model),
+                        (&v.model_vendor, &v.model),
+                    )
+                })
+                .max()
+            else {
+                return JudgeDiversity::None;
+            };
+            best = Some(match best {
+                Some(prev) => prev.min(for_worker),
+                None => for_worker,
+            });
+        }
+    }
+    match best {
+        None => JudgeDiversity::None,
+        Some(Diversity::CrossVendor) => JudgeDiversity::CrossVendor,
+        Some(Diversity::SameVendorDiffModel) => JudgeDiversity::SameVendorDiffModel,
+        Some(Diversity::SameModelFresh) => JudgeDiversity::SingleModel,
+    }
+}
+
+fn is_settings_action(params: &ActionParams) -> bool {
+    matches!(
+        params,
+        ActionParams::SettingsSet { .. }
+            | ActionParams::SettingsSetList { .. }
+            | ActionParams::SettingsPin { .. }
+    )
+}
+
+/// A control folder, the system's `LANG`, the plan the screens were last shown from the
+/// folder, and the latest published `settings` view.
 struct Control {
     dir: PathBuf,
     lang: Option<String>,
     shown: Mutex<Option<PendingApply>>,
+    /// Lock after `Board::feed` whenever both are taken.
+    settings: Mutex<Option<SettingsView>>,
 }
 
 impl Control {
-    /// `facts` with the settings of the last applied policy (§32.2), or before any the
-    /// language of the default `auto`, and the plan the folder holds now in place of theirs. Changes not applied yet show only in the plan. A plan
-    /// shown already keeps the time it was first shown; one that cannot be read, or changes
-    /// nothing, is no row.
-    fn read(&self, conn: &Connection, facts: &EngineFacts, now: f64) -> EngineFacts {
-        let mut read = match crate::manager::apply::applied_policy(conn) {
-            Some(policy) => facts.clone().with_policy(&policy, self.lang.as_deref()),
+    /// `facts` with the settings and judge diversity of the last applied bundle (§32.2), or
+    /// before any the language of the default `auto`, the plan the folder holds now, and the
+    /// matching `SettingsView`. Changes not applied yet show only in the plan. A plan shown
+    /// already keeps the time it was first shown; one that cannot be read, or changes nothing,
+    /// is no row.
+    fn read(
+        &self,
+        conn: &Connection,
+        facts: &EngineFacts,
+        now: f64,
+    ) -> (EngineFacts, SettingsView) {
+        let config = crate::manager::apply::applied_config(conn);
+        let live = LiveSettings::from_config(config.as_ref());
+        let mut read = match &config {
+            Some(c) => {
+                let mut f = facts.clone().with_policy(&c.policy, self.lang.as_deref());
+                f.modes.judge_diversity = live.judge;
+                f
+            }
             // Nothing applied yet: the defaults, the language as `auto` gives it.
             None => facts.clone().with_language(self.lang.as_deref()),
         };
@@ -188,7 +321,7 @@ impl Control {
             now,
         );
         shown.clone_from(&read.pending_apply);
-        read
+        (read, live.view())
     }
 }
 
@@ -278,6 +411,7 @@ impl Board {
                 dir,
                 lang,
                 shown: Mutex::default(),
+                settings: Mutex::default(),
             }),
             ..Self::default()
         }
@@ -311,9 +445,12 @@ impl Board {
         now: f64,
     ) -> Result<usize, SnapshotError> {
         let read;
+        let mut view = None;
         let facts = match &self.control {
             Some(control) => {
-                read = control.read(conn, facts, now);
+                let (next_facts, next_view) = control.read(conn, facts, now);
+                read = next_facts;
+                view = Some(next_view);
                 &read
             }
             None => facts,
@@ -327,6 +464,9 @@ impl Board {
                 0
             }
         };
+        if let (Some(control), Some(next_view)) = (&self.control, view) {
+            *lock(&control.settings) = Some(next_view);
+        }
         if sent > 0 {
             *lock(&self.sent) = Instant::now();
         }
@@ -339,13 +479,15 @@ impl Board {
 
     /// The manager's answer to one action, on the manager thread: stop and pause as
     /// [`crate::control::act`] records them, `control_apply` as
-    /// [`crate::manager::apply::act`] applies the control folder's plan (§27.4), anything
+    /// [`crate::manager::apply::act`] applies the control folder's plan (§27.4),
+    /// `settings_set` / `settings_set_list` / `settings_pin` as
+    /// [`crate::manager::settings::act`] edits and applies `policy.toml` (§23.3), anything
     /// else refused until its port lands. An action whose row of §27.5's table asks for a
     /// modal is not run: the gate answers `needs_confirm` with a challenge and keeps it, and
-    /// `confirm` runs it (`super::confirm`). The feed is brought up to date before the answer
-    /// is kept by `request_id` (§27.5) and returned, so whoever gets it, its asker or a copy
-    /// of the request, sees what it did: an applied plan has left its row. A request kept
-    /// already gets its answer without running again.
+    /// `confirm` runs it (`super::confirm`). The feed and cached `settings` view are brought
+    /// up to date before the answer is kept by `request_id` (§27.5) and returned, so whoever
+    /// gets it, its asker or a copy of the request, sees what it did: an applied plan has left
+    /// its row. A request kept already gets its answer without running again.
     ///
     /// # Errors
     /// A database failure, or a control folder that cannot be read, answered `internal` and
@@ -359,16 +501,68 @@ impl Board {
         running: i64,
         now: f64,
     ) -> Result<ActionResponse, WireError> {
+        if let Some(kept) = lock(&self.gate).answered(req) {
+            return Ok(kept);
+        }
+        let live = self.control.as_ref().map(|_| {
+            LiveSettings::from_config(crate::manager::apply::applied_config(conn).as_ref())
+        });
+        if is_settings_action(&req.params)
+            && let (Some(control), Some(live)) = (&self.control, &live)
+        {
+            match crate::manager::apply::plan(conn, &control.dir) {
+                Ok(p) if !p.changed => {}
+                Ok(_) => {
+                    let response = crate::control::rejected(
+                        req.request_id.clone(),
+                        "conflict",
+                        MessageKey::ErrorConflict,
+                    );
+                    let _ = self.publish(conn, facts, now);
+                    return Ok(lock(&self.gate).finish(req, response));
+                }
+                Err(ApplyFailure::Refused(_)) => {
+                    let response = crate::control::rejected(
+                        req.request_id.clone(),
+                        "bad_request",
+                        MessageKey::ErrorBadRequest,
+                    );
+                    let _ = self.publish(conn, facts, now);
+                    return Ok(lock(&self.gate).finish(req, response));
+                }
+                Err(_) => return Err(WireError::new(ErrorCode::Internal)),
+            }
+            if let Some(down) = setting_refusal(&live.inputs(), live.judge, req) {
+                let response =
+                    crate::control::rejected(req.request_id.clone(), down.code(), down.message());
+                let _ = self.publish(conn, facts, now);
+                return Ok(lock(&self.gate).finish(req, response));
+            }
+        }
         let run = if matches!(req.params, ActionParams::Confirm { .. }) || self.runs(&req.params) {
-            // Of the actions this manager runs, only `control_apply` asks for a modal; the
-            // others need none whatever the state, so the default state is theirs.
             let admitted = lock(&self.gate).admit(
                 req,
-                |_| ConfirmState::default(),
+                |original| ConfirmState {
+                    setting: live.as_ref().map_or(SettingChange::Neutral, |l| {
+                        setting_change(&l.inputs(), &original.params)
+                    }),
+                    ..ConfirmState::default()
+                },
                 now,
-                || Ask {
-                    challenge_id: fresh_challenge_id(),
-                    op_label: message(MessageKey::ActionControlApplyLabel),
+                || {
+                    let op_label = match &req.params {
+                        ActionParams::ControlApply { .. } => {
+                            message(MessageKey::ActionControlApplyLabel)
+                        }
+                        _ => live
+                            .as_ref()
+                            .and_then(|l| setting_op_label(&l.inputs(), &req.params))
+                            .unwrap_or_else(|| message(MessageKey::ActionSettingsSetLabel)),
+                    };
+                    Ask {
+                        challenge_id: fresh_challenge_id(),
+                        op_label,
+                    }
                 },
             );
             match admitted {
@@ -376,12 +570,12 @@ impl Board {
                 Admit::Run(run) => Some(run),
             }
         } else {
-            if let Some(kept) = lock(&self.gate).answered(req) {
-                return Ok(kept);
-            }
             None
         };
-        let response = match run.as_deref().map(|run| self.run(conn, run, running, now)) {
+        let response = match run
+            .as_deref()
+            .map(|run| self.run(conn, run, live.as_ref(), running, now))
+        {
             Some(Ok(response)) => response,
             Some(Err(())) => return Err(WireError::new(ErrorCode::Internal)),
             None => refused(req),
@@ -391,12 +585,15 @@ impl Board {
         Ok(lock(&self.gate).finish(req, response))
     }
 
-    /// Whether this manager runs `params`: a stop or a pause, and `control_apply` with a
-    /// control folder.
+    /// Whether this manager runs `params`: a stop or a pause, and `control_apply` or
+    /// `settings_*` with a control folder.
     fn runs(&self, params: &ActionParams) -> bool {
         match params {
             ActionParams::Stop { .. } | ActionParams::Pause { .. } => true,
-            ActionParams::ControlApply { .. } => self.control.is_some(),
+            ActionParams::ControlApply { .. }
+            | ActionParams::SettingsSet { .. }
+            | ActionParams::SettingsSetList { .. }
+            | ActionParams::SettingsPin { .. } => self.control.is_some(),
             _ => false,
         }
     }
@@ -406,19 +603,24 @@ impl Board {
         &self,
         conn: &mut Connection,
         req: &ActionRequest,
+        live: Option<&LiveSettings>,
         running: i64,
         now: f64,
     ) -> Result<ActionResponse, ()> {
         if let Some(done) = crate::control::act(conn, req, running, now) {
             return done.map_err(drop);
         }
-        match self
-            .control()
-            .map(|dir| crate::manager::apply::act(conn, dir, req, now))
-        {
-            Some(Some(done)) => done.map_err(drop),
-            _ => Ok(refused(req)),
+        if let Some(dir) = self.control() {
+            if let Some(done) = crate::manager::apply::act(conn, dir, req, now) {
+                return done.map_err(drop);
+            }
+            if let Some(live) = live
+                && let Some(done) = crate::manager::settings::act(conn, dir, req, live.live(), now)
+            {
+                return done.map_err(drop);
+            }
         }
+        Ok(refused(req))
     }
 
     /// What a request gets before it does anything (§27.5). The same request gets the answer
@@ -688,15 +890,31 @@ impl Handler for EngineHandler {
         _args: &Map<String, Value>,
         _peer: &PeerContext,
     ) -> Result<Value, WireError> {
-        if name != "snapshot" {
-            return Err(WireError::new(ErrorCode::NotFound));
-        }
         let feed = lock(&self.board.feed);
-        let snapshot = feed
-            .as_ref()
-            .ok_or_else(|| WireError::new(ErrorCode::Busy))?
-            .snapshot();
-        serde_json::to_value(snapshot).map_err(|_| WireError::new(ErrorCode::Internal))
+        match name {
+            "snapshot" => {
+                let snapshot = feed
+                    .as_ref()
+                    .ok_or_else(|| WireError::new(ErrorCode::Busy))?
+                    .snapshot();
+                serde_json::to_value(snapshot).map_err(|_| WireError::new(ErrorCode::Internal))
+            }
+            "settings" => {
+                if feed.is_none() {
+                    return Err(WireError::new(ErrorCode::Busy));
+                }
+                let control = self
+                    .board
+                    .control
+                    .as_ref()
+                    .ok_or_else(|| WireError::new(ErrorCode::NotFound))?;
+                let view = lock(&control.settings)
+                    .clone()
+                    .ok_or_else(|| WireError::new(ErrorCode::Busy))?;
+                serde_json::to_value(view).map_err(|_| WireError::new(ErrorCode::Internal))
+            }
+            _ => Err(WireError::new(ErrorCode::NotFound)),
+        }
     }
 
     fn act(&self, req: ActionRequest, _peer: &PeerContext) -> Result<ActionResponse, WireError> {
@@ -1285,6 +1503,661 @@ mod tests {
             fs::write(dir.path().join("routes.toml"), "not toml [").unwrap();
             board.publish(&conn, &facts, NOW + 31.0).unwrap();
             assert_eq!(shown(&board), None);
+        }
+
+        fn set(
+            id: &str,
+            key: orch_contract::SettingKey,
+            value: orch_contract::Scalar,
+        ) -> ActionRequest {
+            act(id, ActionParams::SettingsSet { key, value })
+        }
+
+        fn apply_now(
+            conn: &mut Connection,
+            board: &Board,
+            dir: &Path,
+            facts: &EngineFacts,
+            t: f64,
+        ) {
+            board.publish(conn, facts, t).unwrap();
+            let hash = plan(conn, dir).unwrap().hash;
+            let asked = board
+                .answer(conn, facts, &apply(&format!("a-{t}"), &hash), 0, t)
+                .unwrap();
+            let ch = asked.challenge.expect("apply challenge").challenge_id;
+            let done = board
+                .answer(conn, facts, &confirm(&format!("c-{t}"), &ch), 0, t + 0.1)
+                .unwrap();
+            assert_eq!(done.status, ActionStatus::Done, "{done:?}");
+        }
+
+        fn query_settings(handler: &EngineHandler) -> SettingsView {
+            let v = handler
+                .query("settings", &Map::new(), &super::peer())
+                .unwrap();
+            serde_json::from_value(v).unwrap()
+        }
+
+        fn row(view: &SettingsView, key: orch_contract::SettingKey) -> orch_contract::SettingRow {
+            view.rows
+                .iter()
+                .find(|r| r.key == key)
+                .cloned()
+                .unwrap_or_else(|| panic!("missing row {key:?}"))
+        }
+
+        fn snapshot_count(conn: &Connection) -> i64 {
+            conn.query_row("SELECT COUNT(*) FROM policy_snapshots", [], |r| r.get(0))
+                .unwrap()
+        }
+
+        #[test]
+        fn settings_query_tracks_publish_and_applied_changes() {
+            let f = super::Fixture::new();
+            let (plain, plain_desk) = f.pair();
+            let facts = EngineFacts::new("run-1", NOW);
+            // Before publish: busy. After publish without control folder: not_found.
+            assert_eq!(
+                plain
+                    .query("settings", &Map::new(), &super::peer())
+                    .unwrap_err()
+                    .code,
+                ErrorCode::Busy
+            );
+            plain_desk.board().publish(&f.conn(), &facts, NOW).unwrap();
+            assert_eq!(
+                plain
+                    .query("settings", &Map::new(), &super::peer())
+                    .unwrap_err()
+                    .code,
+                ErrorCode::NotFound
+            );
+
+            let dir = folder(HOSTS, ROUTES);
+            let board = Board::reading(dir.path().to_owned(), Some("ko_KR.UTF-8".into()));
+            let (handler, desk) = Desk::pair_with(f.stop_file.clone(), || NOW, board);
+            assert_eq!(
+                handler
+                    .query("settings", &Map::new(), &super::peer())
+                    .unwrap_err()
+                    .code,
+                ErrorCode::Busy
+            );
+            let mut conn = db();
+            desk.board().publish(&conn, &facts, NOW).unwrap();
+            let before = query_settings(&handler);
+            assert_eq!(
+                row(&before, orch_contract::SettingKey::HumanReservePct).value,
+                orch_contract::Scalar::Int(20)
+            );
+            assert!(
+                row(&before, orch_contract::SettingKey::QuotaSaveOrder)
+                    .options
+                    .is_empty()
+            );
+
+            apply_now(&mut conn, desk.board(), dir.path(), &facts, NOW + 1.0);
+            let applied = query_settings(&handler);
+            assert_eq!(
+                row(&applied, orch_contract::SettingKey::QuotaSaveOrder)
+                    .options
+                    .iter()
+                    .map(|o| o.value.clone())
+                    .collect::<Vec<_>>(),
+                vec![
+                    orch_contract::Scalar::Str("anthropic".into()),
+                    orch_contract::Scalar::Str("google".into()),
+                    orch_contract::Scalar::Str("openai".into()),
+                ]
+            );
+            let snap = lock(&desk.board().feed)
+                .as_ref()
+                .unwrap()
+                .snapshot()
+                .clone();
+            assert_eq!(snap.modes.judge_diversity, JudgeDiversity::CrossVendor);
+        }
+
+        #[test]
+        fn settings_set_weakens_with_human_only_and_strengthens_with_enter() {
+            let f = super::Fixture::new();
+            let dir = folder(HOSTS, ROUTES);
+            fs::write(
+                dir.path().join("policy.toml"),
+                "[quota]\nhuman_reserve_pct = 20\n",
+            )
+            .unwrap();
+            let board = Board::reading(dir.path().to_owned(), Some("ko_KR.UTF-8".into()));
+            let (handler, desk) = Desk::pair_with(f.stop_file.clone(), || NOW, board);
+            let mut conn = db();
+            let facts = EngineFacts::new("run-1", NOW);
+            apply_now(&mut conn, desk.board(), dir.path(), &facts, NOW);
+
+            // Weakening: approval.default = "auto" requires human_only and specific op_label.
+            let weaken_auto = set(
+                "s-1",
+                orch_contract::SettingKey::ApprovalDefault,
+                orch_contract::Scalar::Str("auto".into()),
+            );
+            let asked = desk
+                .board()
+                .answer(&mut conn, &facts, &weaken_auto, 0, NOW + 1.0)
+                .unwrap();
+            assert_eq!(asked.status, ActionStatus::NeedsConfirm, "{asked:?}");
+            let ch = asked.challenge.expect("challenge");
+            assert!(ch.human_only);
+            assert_eq!(
+                ch.op_label.key,
+                MessageKey::ConfirmSettingApprovalDefaultAuto
+            );
+            assert_eq!(
+                lock(&desk.board().feed)
+                    .as_ref()
+                    .unwrap()
+                    .snapshot()
+                    .modes
+                    .approval_default,
+                orch_contract::ApprovalMode::ReviewImportant
+            );
+            let done = desk
+                .board()
+                .answer(
+                    &mut conn,
+                    &facts,
+                    &confirm("s-1c", &ch.challenge_id),
+                    0,
+                    NOW + 2.0,
+                )
+                .unwrap();
+            assert_eq!(done.status, ActionStatus::Done, "{done:?}");
+            assert_eq!(
+                lock(&desk.board().feed)
+                    .as_ref()
+                    .unwrap()
+                    .snapshot()
+                    .modes
+                    .approval_default,
+                orch_contract::ApprovalMode::Auto
+            );
+            assert_eq!(
+                row(
+                    &query_settings(&handler),
+                    orch_contract::SettingKey::ApprovalDefault
+                )
+                .value,
+                orch_contract::Scalar::Str("auto".into())
+            );
+            assert_eq!(shown(desk.board()), None);
+
+            // Weakening numeric: human_reserve_pct 20 -> 10 carries {value: 10}.
+            let lower = set(
+                "s-2",
+                orch_contract::SettingKey::HumanReservePct,
+                orch_contract::Scalar::Int(10),
+            );
+            let asked = desk
+                .board()
+                .answer(&mut conn, &facts, &lower, 0, NOW + 3.0)
+                .unwrap();
+            let ch = asked.challenge.expect("challenge");
+            assert!(ch.human_only);
+            assert_eq!(
+                ch.op_label.key,
+                MessageKey::ConfirmSettingQuotaHumanReservePctLower
+            );
+            assert_eq!(
+                ch.op_label.args.get("value"),
+                Some(&orch_contract::Scalar::Int(10))
+            );
+            let done = desk
+                .board()
+                .answer(
+                    &mut conn,
+                    &facts,
+                    &confirm("s-2c", &ch.challenge_id),
+                    0,
+                    NOW + 4.0,
+                )
+                .unwrap();
+            assert_eq!(done.status, ActionStatus::Done, "{done:?}");
+            assert_eq!(
+                lock(&desk.board().feed)
+                    .as_ref()
+                    .unwrap()
+                    .snapshot()
+                    .modes
+                    .human_reserve_pct,
+                10
+            );
+
+            // Strengthening: human_reserve_pct 10 -> 30 requires Enter (not human_only).
+            let raise = set(
+                "s-3",
+                orch_contract::SettingKey::HumanReservePct,
+                orch_contract::Scalar::Int(30),
+            );
+            let asked = desk
+                .board()
+                .answer(&mut conn, &facts, &raise, 0, NOW + 5.0)
+                .unwrap();
+            let ch = asked.challenge.expect("challenge");
+            assert!(!ch.human_only);
+            assert_eq!(ch.op_label.key, MessageKey::SettingQuotaHumanReservePct);
+            let done = desk
+                .board()
+                .answer(
+                    &mut conn,
+                    &facts,
+                    &confirm("s-3c", &ch.challenge_id),
+                    0,
+                    NOW + 6.0,
+                )
+                .unwrap();
+            assert_eq!(done.status, ActionStatus::Done, "{done:?}");
+            assert_eq!(
+                lock(&desk.board().feed)
+                    .as_ref()
+                    .unwrap()
+                    .snapshot()
+                    .modes
+                    .human_reserve_pct,
+                30
+            );
+            assert!(
+                fs::read_to_string(dir.path().join("policy.toml"))
+                    .unwrap()
+                    .contains("human_reserve_pct = 30")
+            );
+        }
+
+        #[test]
+        fn settings_refuses_disallowed_and_dirty_requests_before_any_modal() {
+            // Same vendor, different models: passes apply_problems (DN-24) with SameVendorDiffModel.
+            let same_vendor_routes = "\
+[roles.plan]\nofferings = [{ harness = 'claude', route = 'claude_plan', model = 'critic', effort = 'max' }]\n\
+[roles.test]\nofferings = [{ harness = 'claude', route = 'claude_plan', model = 'critic', effort = 'max' }]\n\
+[roles.build]\nofferings = [{ harness = 'claude', route = 'claude_plan', model = 'critic', effort = 'max' }]\n\
+[roles.verify]\nofferings = [{ harness = 'claude', route = 'claude_plan', model = 'second', effort = 'max' }]\n\
+[roles.chore]\nofferings = [{ harness = 'claude', route = 'claude_plan', model = 'critic', effort = 'max' }]\n";
+            let dir = folder(HOSTS, same_vendor_routes);
+            fs::write(
+                dir.path().join("aliases.toml"),
+                "[harness.claude.critic]\nmodel = 'critic-model'\nvendor = 'anthropic'\n\
+                 [harness.claude.second]\nmodel = 'second-model'\nvendor = 'anthropic'\n",
+            )
+            .unwrap();
+            let board = Board::reading(dir.path().to_owned(), Some("ko_KR.UTF-8".into()));
+            let mut conn = db();
+            let facts = EngineFacts::new("run-1", NOW);
+
+            // Before first apply: valid request gets conflict (not a modal).
+            let pre_apply = board
+                .answer(
+                    &mut conn,
+                    &facts,
+                    &set(
+                        "d-0",
+                        orch_contract::SettingKey::HumanReservePct,
+                        orch_contract::Scalar::Int(30),
+                    ),
+                    0,
+                    NOW,
+                )
+                .unwrap();
+            assert_eq!(code(&pre_apply), Some("conflict"), "{pre_apply:?}");
+            assert!(pre_apply.challenge.is_none());
+
+            apply_now(&mut conn, &board, dir.path(), &facts, NOW + 1.0);
+            assert_eq!(
+                lock(&board.feed)
+                    .as_ref()
+                    .unwrap()
+                    .snapshot()
+                    .modes
+                    .judge_diversity,
+                JudgeDiversity::SameVendorDiffModel
+            );
+
+            // run.mode = unattended is refused pre-modal.
+            let unattended = board
+                .answer(
+                    &mut conn,
+                    &facts,
+                    &set(
+                        "d-1",
+                        orch_contract::SettingKey::RunMode,
+                        orch_contract::Scalar::Str("unattended".into()),
+                    ),
+                    0,
+                    NOW + 2.0,
+                )
+                .unwrap();
+            assert_eq!(code(&unattended), Some("refused"), "{unattended:?}");
+            assert!(unattended.challenge.is_none());
+
+            // landing.default = main with SameVendorDiffModel asks for a human-only modal.
+            let main_land = board
+                .answer(
+                    &mut conn,
+                    &facts,
+                    &set(
+                        "d-2",
+                        orch_contract::SettingKey::LandingDefault,
+                        orch_contract::Scalar::Str("main".into()),
+                    ),
+                    0,
+                    NOW + 3.0,
+                )
+                .unwrap();
+            assert_eq!(
+                main_land.status,
+                ActionStatus::NeedsConfirm,
+                "{main_land:?}"
+            );
+            assert!(main_land.challenge.as_ref().is_some_and(|c| c.human_only));
+
+            // Disconnected vendor in save_order and unknown offering in pin are bad_request.
+            let bad_vendor = board
+                .answer(
+                    &mut conn,
+                    &facts,
+                    &act(
+                        "d-2b",
+                        ActionParams::SettingsSetList {
+                            key: orch_contract::SettingKey::QuotaSaveOrder,
+                            values: vec!["openai".into()],
+                        },
+                    ),
+                    0,
+                    NOW + 3.5,
+                )
+                .unwrap();
+            assert_eq!(code(&bad_vendor), Some("bad_request"), "{bad_vendor:?}");
+            assert!(bad_vendor.challenge.is_none());
+
+            // Unoffered value is bad_request pre-modal.
+            let bad = board
+                .answer(
+                    &mut conn,
+                    &facts,
+                    &set(
+                        "d-3",
+                        orch_contract::SettingKey::HumanReservePct,
+                        orch_contract::Scalar::Int(25),
+                    ),
+                    0,
+                    NOW + 4.0,
+                )
+                .unwrap();
+            assert_eq!(code(&bad), Some("bad_request"), "{bad:?}");
+            assert!(bad.challenge.is_none());
+
+            // Dirty control folder on disk gets conflict pre-modal and publishes the plan row.
+            fs::write(
+                dir.path().join("policy.toml"),
+                "[quota]\nhuman_reserve_pct = 50\n",
+            )
+            .unwrap();
+            let dirty = board
+                .answer(
+                    &mut conn,
+                    &facts,
+                    &set(
+                        "d-4",
+                        orch_contract::SettingKey::HumanReservePct,
+                        orch_contract::Scalar::Int(30),
+                    ),
+                    0,
+                    NOW + 5.0,
+                )
+                .unwrap();
+            assert_eq!(code(&dirty), Some("conflict"), "{dirty:?}");
+            assert!(dirty.challenge.is_none());
+            assert!(shown(&board).is_some());
+        }
+
+        #[test]
+        fn settings_list_and_pin_apply_after_confirmation() {
+            let f = super::Fixture::new();
+            let dir = folder(HOSTS, ROUTES);
+            let board = Board::reading(dir.path().to_owned(), Some("ko_KR.UTF-8".into()));
+            let (handler, desk) = Desk::pair_with(f.stop_file.clone(), || NOW, board);
+            let mut conn = db();
+            let facts = EngineFacts::new("run-1", NOW);
+            apply_now(&mut conn, desk.board(), dir.path(), &facts, NOW);
+
+            let list_req = act(
+                "l-1",
+                ActionParams::SettingsSetList {
+                    key: orch_contract::SettingKey::QuotaSaveOrder,
+                    values: vec!["google".into(), "anthropic".into()],
+                },
+            );
+            let asked = desk
+                .board()
+                .answer(&mut conn, &facts, &list_req, 0, NOW + 1.0)
+                .unwrap();
+            let ch = asked.challenge.expect("list challenge");
+            assert!(!ch.human_only);
+            assert_eq!(ch.op_label.key, MessageKey::SettingQuotaSaveOrder);
+            let done = desk
+                .board()
+                .answer(
+                    &mut conn,
+                    &facts,
+                    &confirm("l-1c", &ch.challenge_id),
+                    0,
+                    NOW + 2.0,
+                )
+                .unwrap();
+            assert_eq!(done.status, ActionStatus::Done, "{done:?}");
+            assert_eq!(
+                row(
+                    &query_settings(&handler),
+                    orch_contract::SettingKey::QuotaSaveOrder
+                )
+                .list,
+                vec!["google".to_owned(), "anthropic".to_owned()]
+            );
+
+            let pin_req = act(
+                "p-1",
+                ActionParams::SettingsPin {
+                    role: "verify".into(),
+                    offering_id: Some("agy.google_plan.other.none".into()),
+                },
+            );
+            let asked = desk
+                .board()
+                .answer(&mut conn, &facts, &pin_req, 0, NOW + 3.0)
+                .unwrap();
+            let ch = asked.challenge.expect("pin challenge");
+            assert!(!ch.human_only);
+            assert_eq!(ch.op_label.key, MessageKey::SettingParserPins);
+            let done = desk
+                .board()
+                .answer(
+                    &mut conn,
+                    &facts,
+                    &confirm("p-1c", &ch.challenge_id),
+                    0,
+                    NOW + 4.0,
+                )
+                .unwrap();
+            assert_eq!(done.status, ActionStatus::Done, "{done:?}");
+            assert_eq!(
+                row(
+                    &query_settings(&handler),
+                    orch_contract::SettingKey::ParserPins
+                )
+                .map
+                .get("verify")
+                .map(String::as_str),
+                Some("agy.google_plan.other.none")
+            );
+
+            // Clearing the pin returns the role to automatic choice.
+            let unpin_req = act(
+                "p-2",
+                ActionParams::SettingsPin {
+                    role: "verify".into(),
+                    offering_id: None,
+                },
+            );
+            let asked = desk
+                .board()
+                .answer(&mut conn, &facts, &unpin_req, 0, NOW + 5.0)
+                .unwrap();
+            let ch = asked.challenge.expect("unpin challenge");
+            assert!(!ch.human_only);
+            assert_eq!(ch.op_label.key, MessageKey::SettingParserPins);
+            let done = desk
+                .board()
+                .answer(
+                    &mut conn,
+                    &facts,
+                    &confirm("p-2c", &ch.challenge_id),
+                    0,
+                    NOW + 6.0,
+                )
+                .unwrap();
+            assert_eq!(done.status, ActionStatus::Done, "{done:?}");
+            assert!(
+                !row(
+                    &query_settings(&handler),
+                    orch_contract::SettingKey::ParserPins
+                )
+                .map
+                .contains_key("verify")
+            );
+        }
+
+        #[test]
+        fn a_policy_change_before_confirm_escalates_conflicts_or_keeps_unchanged() {
+            let dir = folder(HOSTS, ROUTES);
+            fs::write(
+                dir.path().join("policy.toml"),
+                "[quota]\nhuman_reserve_pct = 10\n",
+            )
+            .unwrap();
+            let board = Board::reading(dir.path().to_owned(), Some("ko_KR.UTF-8".into()));
+            let mut conn = db();
+            let facts = EngineFacts::new("run-1", NOW);
+            apply_now(&mut conn, &board, dir.path(), &facts, NOW);
+
+            // 10 -> 20 is strengthen (Enter, not human_only).
+            let asked = board
+                .answer(
+                    &mut conn,
+                    &facts,
+                    &set(
+                        "e-1",
+                        orch_contract::SettingKey::HumanReservePct,
+                        orch_contract::Scalar::Int(20),
+                    ),
+                    0,
+                    NOW + 1.0,
+                )
+                .unwrap();
+            let ch = asked.challenge.expect("enter challenge");
+            assert!(!ch.human_only);
+
+            // While the Enter challenge is open, control_apply raises reserve to 30.
+            fs::write(
+                dir.path().join("policy.toml"),
+                "[quota]\nhuman_reserve_pct = 30\n",
+            )
+            .unwrap();
+            apply_now(&mut conn, &board, dir.path(), &facts, NOW + 2.0);
+
+            // Confirming 20 now weakens 30 -> 20 (HumanOnly > Enter): gate answers stale.
+            let stale = board
+                .answer(
+                    &mut conn,
+                    &facts,
+                    &confirm("e-1c", &ch.challenge_id),
+                    0,
+                    NOW + 3.0,
+                )
+                .unwrap();
+            assert_eq!(stale.status, ActionStatus::Stale, "{stale:?}");
+            assert_eq!(
+                lock(&board.feed)
+                    .as_ref()
+                    .unwrap()
+                    .snapshot()
+                    .modes
+                    .human_reserve_pct,
+                30
+            );
+
+            // Re-selecting the already-applied value (30) succeeds without rewriting or snapshotting.
+            let snaps_before = snapshot_count(&conn);
+            let text_before = fs::read_to_string(dir.path().join("policy.toml")).unwrap();
+            let same = board
+                .answer(
+                    &mut conn,
+                    &facts,
+                    &set(
+                        "e-2",
+                        orch_contract::SettingKey::HumanReservePct,
+                        orch_contract::Scalar::Int(30),
+                    ),
+                    0,
+                    NOW + 4.0,
+                )
+                .unwrap();
+            let ch2 = same.challenge.expect("neutral challenge");
+            assert!(!ch2.human_only);
+            let done = board
+                .answer(
+                    &mut conn,
+                    &facts,
+                    &confirm("e-2c", &ch2.challenge_id),
+                    0,
+                    NOW + 5.0,
+                )
+                .unwrap();
+            assert_eq!(done.status, ActionStatus::Done, "{done:?}");
+            assert_eq!(snapshot_count(&conn), snaps_before);
+            assert_eq!(
+                fs::read_to_string(dir.path().join("policy.toml")).unwrap(),
+                text_before
+            );
+
+            // Editing policy.toml on disk after modal opens causes conflict on confirm without clobbering.
+            let ask3 = board
+                .answer(
+                    &mut conn,
+                    &facts,
+                    &set(
+                        "e-3",
+                        orch_contract::SettingKey::HumanReservePct,
+                        orch_contract::Scalar::Int(50),
+                    ),
+                    0,
+                    NOW + 6.0,
+                )
+                .unwrap();
+            let ch3 = ask3.challenge.expect("challenge");
+            let external = "[quota]\nhuman_reserve_pct = 40\n";
+            fs::write(dir.path().join("policy.toml"), external).unwrap();
+            let conflicted = board
+                .answer(
+                    &mut conn,
+                    &facts,
+                    &confirm("e-3c", &ch3.challenge_id),
+                    0,
+                    NOW + 7.0,
+                )
+                .unwrap();
+            assert_eq!(code(&conflicted), Some("conflict"), "{conflicted:?}");
+            assert_eq!(
+                fs::read_to_string(dir.path().join("policy.toml")).unwrap(),
+                external
+            );
+            assert!(shown(&board).is_some());
         }
     }
 
