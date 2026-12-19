@@ -1120,3 +1120,198 @@ fn prepare_back_to_blueprint_and_launch_hold_and_seed_only() {
             .any(|g| g.goal_id == g3 && g.phase == GoalPhase::Cancelled)
     });
 }
+
+#[test]
+fn stale_phase_and_ambiguous_target_follow_section_27_5_rules() {
+    let eng = LiveEngine::start("s275");
+    let mut link = eng.connect();
+
+    // Create g1 and advance Questioning -> Blueprint.
+    let r1 = link
+        .act(&plain_req(
+            "s275-g1-start",
+            ActionParams::Phase0Start {
+                text: "Goal one".to_owned(),
+                attachments: Vec::new(),
+                folder_choice: "here".to_owned(),
+                approval_mode: None,
+            },
+        ))
+        .unwrap();
+    let Some(ActionResult::Goal { goal_id: g1 }) = r1.result else {
+        panic!("expected g1");
+    };
+    let (tx, rx) = mpsc::channel();
+    eng.mgmt
+        .send(MgmtCmd::SetQuestions(g1.clone(), sample_questions(), tx))
+        .unwrap();
+    rx.recv().unwrap();
+    poll_until(&mut link, |s| {
+        s.phase0
+            .iter()
+            .any(|p| p.goal_id == g1 && p.phase == GoalPhase::Questioning && p.questions.len() == 2)
+    });
+
+    let done1 = link
+        .act(&plain_req(
+            "s275-qdone-1",
+            ActionParams::Phase0QuestionsDone {},
+        ))
+        .unwrap();
+    assert_eq!(done1.status, ActionStatus::Done);
+    poll_until(&mut link, |s| {
+        s.phase0.iter().any(|p| {
+            p.goal_id == g1
+                && p.phase == GoalPhase::Blueprint
+                && p.questions.len() == 2
+                && p.questions[1].answer.is_some()
+        })
+    });
+    let seq_before_stale = link.snapshot().unwrap().seq;
+
+    // 1. Re-sending Phase0QuestionsDone with explicit target after leaving Questioning must
+    //    return STALE and leave phase & feed untouched.
+    let mut raw = SocketClient::new(eng.sock.clone());
+    raw.hello().unwrap();
+    let stale_qdone = raw
+        .act(&ActionRequest {
+            request_id: "s275-qdone-2".to_owned(),
+            action: ActionKind::Phase0QuestionsDone,
+            item_id: None,
+            target: Some(TargetRef {
+                kind: Kind::Goal,
+                id: g1.clone(),
+            }),
+            params: ActionParams::Phase0QuestionsDone {},
+            expect: Expect {
+                snapshot_seq: None,
+                item_version: None,
+                blueprint: None,
+                merge_id: None,
+            },
+        })
+        .unwrap();
+    assert_eq!(stale_qdone.status, ActionStatus::Stale);
+    let _ = link.poll().unwrap();
+    assert_eq!(link.snapshot().unwrap().seq, seq_before_stale);
+    assert_eq!(
+        link.snapshot()
+            .unwrap()
+            .phase0
+            .iter()
+            .find(|p| p.goal_id == g1)
+            .unwrap()
+            .phase,
+        GoalPhase::Blueprint
+    );
+
+    // Save v1 blueprint for g1 and create a second active Blueprint goal g2.
+    let (tx, rx) = mpsc::channel();
+    eng.mgmt
+        .send(MgmtCmd::SaveBlueprint(
+            Box::new(scenario_blueprint(&g1, 1, false)),
+            tx,
+        ))
+        .unwrap();
+    let bp1 = rx.recv().unwrap();
+
+    let r2 = link
+        .act(&plain_req(
+            "s275-g2-start",
+            ActionParams::Phase0Start {
+                text: "Goal two".to_owned(),
+                attachments: Vec::new(),
+                folder_choice: "here".to_owned(),
+                approval_mode: None,
+            },
+        ))
+        .unwrap();
+    let Some(ActionResult::Goal { goal_id: g2 }) = r2.result else {
+        panic!("expected g2");
+    };
+    let (tx, rx) = mpsc::channel();
+    eng.mgmt
+        .send(MgmtCmd::SetQuestions(g2.clone(), Vec::new(), tx))
+        .unwrap();
+    rx.recv().unwrap();
+    let (tx, rx) = mpsc::channel();
+    eng.mgmt
+        .send(MgmtCmd::SaveBlueprint(
+            Box::new(scenario_blueprint(&g2, 1, false)),
+            tx,
+        ))
+        .unwrap();
+    let _bp2 = rx.recv().unwrap();
+    poll_until(&mut link, |s| {
+        s.phase0.iter().any(|p| {
+            p.goal_id == g1
+                && p.phase == GoalPhase::Blueprint
+                && p.blueprint.as_ref().is_some_and(|b| b.version == 1)
+        }) && s.phase0.iter().any(|p| {
+            p.goal_id == g2
+                && p.phase == GoalPhase::Blueprint
+                && p.blueprint.as_ref().is_some_and(|b| b.version == 1)
+        })
+    });
+
+    // 2. With two active Blueprint goals, omitting target must be REJECTED/bad_request even
+    //    when expect.blueprint names g1; both goals stay unconfirmed in Blueprint.
+    let ambiguous_confirm = raw
+        .act(&ActionRequest {
+            request_id: "s275-confirm-ambig".to_owned(),
+            action: ActionKind::BlueprintConfirm,
+            item_id: None,
+            target: None,
+            params: ActionParams::BlueprintConfirm {},
+            expect: Expect {
+                snapshot_seq: None,
+                item_version: None,
+                blueprint: Some(BlueprintRef {
+                    goal_id: g1.clone(),
+                    version: bp1.version,
+                    hash: bp1.hash.clone(),
+                }),
+                merge_id: None,
+            },
+        })
+        .unwrap();
+    assert_eq!(ambiguous_confirm.status, ActionStatus::Rejected);
+    assert_eq!(
+        ambiguous_confirm.error.as_ref().map(|e| e.code.as_str()),
+        Some("bad_request")
+    );
+    let _ = link.poll().unwrap();
+    for gid in [&g1, &g2] {
+        let sess = link
+            .snapshot()
+            .unwrap()
+            .phase0
+            .iter()
+            .find(|p| p.goal_id == *gid)
+            .cloned()
+            .unwrap();
+        assert_eq!(sess.phase, GoalPhase::Blueprint);
+        assert!(sess.blueprint.unwrap().confirmed.is_none());
+    }
+
+    // 3. Explicit target confirms g1 cleanly while g2 remains in Blueprint.
+    let explicit_confirm = link
+        .confirm_blueprint(
+            "s275-confirm-g1".into(),
+            &BlueprintRef {
+                goal_id: g1.clone(),
+                version: bp1.version,
+                hash: bp1.hash.clone(),
+            },
+        )
+        .unwrap();
+    assert_eq!(explicit_confirm.status, ActionStatus::Done);
+    poll_until(&mut link, |s| {
+        s.phase0
+            .iter()
+            .any(|p| p.goal_id == g1 && p.phase == GoalPhase::Preparing)
+            && s.phase0
+                .iter()
+                .any(|p| p.goal_id == g2 && p.phase == GoalPhase::Blueprint)
+    });
+}

@@ -2156,7 +2156,8 @@ fn map_session_error(req: &ActionRequest, err: SessionError) -> Result<ActionRes
     match err {
         SessionError::Invalid(_) => Ok(bad_request_response(req)),
         SessionError::FolderRefused => Ok(refused(req)),
-        SessionError::WrongPhase | SessionError::PlanHasViolations => Ok(conflict_response(req)),
+        SessionError::WrongPhase => Ok(crate::control::stale(req.request_id.clone())),
+        SessionError::PlanHasViolations => Ok(conflict_response(req)),
         SessionError::NotFound => Ok(not_found_response(req)),
         SessionError::Store(_) | SessionError::Io(_) => Err(()),
     }
@@ -2208,7 +2209,7 @@ fn resolve_phase0_goal(
     if orch_store::user_version(conn).map_err(drop)? < 4 {
         return Ok(Err(refused(req)));
     }
-    if let Some(gid) = target_goal.or(expect_goal) {
+    if let Some(gid) = target_goal {
         let Some(goal) = orch_store::read::get_goal(conn, gid).map_err(drop)? else {
             return Ok(Err(not_found_response(req)));
         };
@@ -2222,7 +2223,7 @@ fn resolve_phase0_goal(
             return Ok(Err(not_found_response(req)));
         }
         if goal.state != "active" || !allowed_phases.contains(&meta.phase.as_str()) {
-            return Ok(Err(conflict_response(req)));
+            return Ok(Err(crate::control::stale(req.request_id.clone())));
         }
         return Ok(Ok(gid.to_owned()));
     }
@@ -2250,9 +2251,25 @@ fn resolve_phase0_goal(
         }
     }
     match matching.as_slice() {
-        [only] => Ok(Ok(only.clone())),
-        [] if any_active => Ok(Err(conflict_response(req))),
-        [] => Ok(Err(not_found_response(req))),
+        [only] => {
+            if let Some(eg) = expect_goal
+                && eg != only.as_str()
+            {
+                return Ok(Err(bad_request_response(req)));
+            }
+            Ok(Ok(only.clone()))
+        }
+        [] if any_active => Ok(Err(crate::control::stale(req.request_id.clone()))),
+        [] => {
+            if let Some(eg) = expect_goal
+                && orch_store::v4::get_phase0_session(conn, eg)
+                    .map_err(drop)?
+                    .is_some()
+            {
+                return Ok(Err(crate::control::stale(req.request_id.clone())));
+            }
+            Ok(Err(not_found_response(req)))
+        }
         _ => Ok(Err(bad_request_response(req))),
     }
 }
