@@ -32,6 +32,7 @@ pub mod quota;
 pub mod redact;
 pub mod router;
 pub mod sizing;
+pub mod skills;
 pub mod state;
 pub mod testfiles;
 pub mod uxview;
