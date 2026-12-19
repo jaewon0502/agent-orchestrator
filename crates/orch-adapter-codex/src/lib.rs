@@ -21,6 +21,9 @@ pub enum Failure {
     InvalidHome,
     HomeBusy,
     LoginRequired,
+    /// The CLI reported the requested model as not found (DESIGN.md §5 model_unavailable):
+    /// the offering is blocked, the task is not charged.
+    ModelUnavailable,
     Drift,
     MalformedOutput,
     OutputTooLarge,
