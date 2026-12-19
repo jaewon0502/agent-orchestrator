@@ -37,8 +37,8 @@ use std::time::{Duration, Instant};
 use orch_contract::ids::{Kind, parse_canonical_id};
 use orch_contract::{
     ActionParams, ActionRequest, ActionResponse, ActionStatus, Briefing, ConfirmState,
-    DoctorReport, JudgeDiversity, LeaseState, MessageKey, MessageRef, RoleRouteView, SettingChange,
-    SettingsView, UxEvent,
+    DoctorReport, JudgeDiversity, LeaseState, MessageKey, MessageRef, PersonalSkill, RoleRouteView,
+    SettingChange, SettingsView, UxEvent,
 };
 use orch_store::Connection;
 use serde_json::{Map, Value};
@@ -53,6 +53,9 @@ use crate::phase0::folder::{FolderGuard, inspect as inspect_folder};
 use crate::policy::control::{ControlConfig, JUDGED_ROLES};
 use crate::policy::schema::Policy;
 use crate::router::Diversity;
+use crate::skills::{
+    ConfirmOutcome, confirm_skills, list_catalog as load_skills_catalog, set_skill_excluded,
+};
 use crate::uxview::briefing::{
     DEFAULT_BRIEFINGS_LIMIT, MAX_CACHED_BRIEFINGS, decode_raw_briefing, load_recent_briefings,
 };
@@ -185,6 +188,10 @@ pub struct Board {
     /// `None` before first publish; `Some(None)` when no valid report is stored.
     /// Lock after `Board::feed` whenever both are taken.
     doctor: Mutex<Option<Option<DoctorReport>>>,
+    /// Validated personal-skill catalog from schema 4 `personal_skills`, refreshed with
+    /// [`Self::feed`]. `None` before first publish. Lock after `Board::feed` whenever both
+    /// are taken.
+    skills: Mutex<Option<Vec<PersonalSkill>>>,
     /// Forbidden roots and user home used to classify paths for `ux_query("folder")`.
     folder_guard: FolderGuard,
 }
@@ -431,6 +438,7 @@ impl Default for Board {
             control: None,
             briefings: Mutex::default(),
             doctor: Mutex::default(),
+            skills: Mutex::default(),
             folder_guard: FolderGuard {
                 forbidden_roots: Vec::new(),
                 home: std::env::var_os("HOME").map(PathBuf::from),
@@ -525,6 +533,7 @@ impl Board {
         };
         let (recent, max_rowid) = load_recent_briefings(conn)?;
         let doctor = load_doctor_report(conn)?;
+        let skills = load_skills_catalog(conn)?;
         let db_path = conn.path().filter(|p| !p.is_empty()).map(PathBuf::from);
         let mut feed = lock(&self.feed);
         let sent = match feed.as_mut() {
@@ -544,6 +553,7 @@ impl Board {
             db_path,
         });
         *lock(&self.doctor) = Some(doctor);
+        *lock(&self.skills) = Some(skills);
         if sent > 0 {
             *lock(&self.sent) = Instant::now();
         }
@@ -673,13 +683,16 @@ impl Board {
         Ok(lock(&self.gate).finish(req, response))
     }
 
-    /// Whether this manager runs `params`: a stop, a pause, `briefing_mark_read`, and
-    /// `control_apply` or `settings_*` with a control folder.
+    /// Whether this manager runs `params`: a stop, a pause, `briefing_mark_read`,
+    /// `skills_confirm`, `skill_set_excluded`, and `control_apply` or `settings_*` with a
+    /// control folder.
     fn runs(&self, params: &ActionParams) -> bool {
         match params {
             ActionParams::Stop { .. }
             | ActionParams::Pause { .. }
-            | ActionParams::BriefingMarkRead { .. } => true,
+            | ActionParams::BriefingMarkRead { .. }
+            | ActionParams::SkillsConfirm { .. }
+            | ActionParams::SkillSetExcluded { .. } => true,
             ActionParams::ControlApply { .. }
             | ActionParams::SettingsSet { .. }
             | ActionParams::SettingsSetList { .. }
@@ -703,6 +716,12 @@ impl Board {
         if let ActionParams::BriefingMarkRead { briefing_id } = &req.params {
             return mark_briefing_read(conn, req, briefing_id, now);
         }
+        if let ActionParams::SkillsConfirm { skill_ids, sha256s } = &req.params {
+            return self.confirm_skills_action(conn, req, skill_ids, sha256s, now);
+        }
+        if let ActionParams::SkillSetExcluded { skill_id, excluded } = &req.params {
+            return set_skill_excluded_action(conn, req, skill_id, *excluded, now);
+        }
         if let Some(dir) = self.control() {
             if let Some(done) = crate::manager::apply::act(conn, dir, req, now) {
                 return done.map_err(drop);
@@ -714,6 +733,98 @@ impl Board {
             }
         }
         Ok(refused(req))
+    }
+
+    fn confirm_skills_action(
+        &self,
+        conn: &mut Connection,
+        req: &ActionRequest,
+        skill_ids: &[String],
+        sha256s: &[String],
+        now: f64,
+    ) -> Result<ActionResponse, ()> {
+        if req.expect.blueprint.is_some() || req.expect.merge_id.is_some() {
+            return Ok(crate::control::rejected(
+                req.request_id.clone(),
+                ErrorCode::BadRequest.as_str(),
+                MessageKey::ErrorBadRequest,
+            ));
+        }
+        if let Some(target) = &req.target
+            && (target.kind != Kind::Skill || skill_ids.len() != 1 || skill_ids[0] != target.id)
+        {
+            return Ok(crate::control::rejected(
+                req.request_id.clone(),
+                ErrorCode::BadRequest.as_str(),
+                MessageKey::ErrorBadRequest,
+            ));
+        }
+        match &req.item_id {
+            Some(id) if id != "skills_confirm:scan" => {
+                return Ok(crate::control::rejected(
+                    req.request_id.clone(),
+                    ErrorCode::BadRequest.as_str(),
+                    MessageKey::ErrorBadRequest,
+                ));
+            }
+            None if req.expect.item_version.is_some() => {
+                return Ok(crate::control::rejected(
+                    req.request_id.clone(),
+                    ErrorCode::BadRequest.as_str(),
+                    MessageKey::ErrorBadRequest,
+                ));
+            }
+            _ => {}
+        }
+        if let Some(expected_version) = req.expect.item_version {
+            let current_version = lock(&self.feed).as_ref().and_then(|feed| {
+                feed.snapshot()
+                    .todo
+                    .fyi
+                    .iter()
+                    .find(|item| item.item_id == "skills_confirm:scan")
+                    .map(|item| item.version)
+            });
+            if current_version != Some(expected_version) {
+                return Ok(ActionResponse {
+                    request_id: req.request_id.clone(),
+                    status: ActionStatus::Stale,
+                    receipt: None,
+                    error: None,
+                    challenge: None,
+                    effects: Vec::new(),
+                    result: None,
+                });
+            }
+        }
+        if orch_store::user_version(conn).map_err(drop)? < 4 {
+            return Ok(refused(req));
+        }
+        match confirm_skills(conn, skill_ids, sha256s, now).map_err(drop)? {
+            ConfirmOutcome::Confirmed(_) => Ok(ActionResponse {
+                request_id: req.request_id.clone(),
+                status: ActionStatus::Done,
+                receipt: None,
+                error: None,
+                challenge: None,
+                effects: Vec::new(),
+                result: None,
+            }),
+            ConfirmOutcome::Stale => Ok(ActionResponse {
+                request_id: req.request_id.clone(),
+                status: ActionStatus::Stale,
+                receipt: None,
+                error: None,
+                challenge: None,
+                effects: Vec::new(),
+                result: None,
+            }),
+            ConfirmOutcome::Invalid => Ok(crate::control::rejected(
+                req.request_id.clone(),
+                ErrorCode::BadRequest.as_str(),
+                MessageKey::ErrorBadRequest,
+            )),
+        }
     }
 
     /// What a request gets before it does anything (§27.5). The same request gets the answer
@@ -1286,6 +1397,55 @@ fn mark_briefing_read(
     })
 }
 
+fn set_skill_excluded_action(
+    conn: &mut Connection,
+    req: &ActionRequest,
+    skill_id: &str,
+    excluded: bool,
+    now: f64,
+) -> Result<ActionResponse, ()> {
+    if parse_canonical_id(skill_id, Some(Kind::Skill)).is_err()
+        || req.item_id.is_some()
+        || req.expect.item_version.is_some()
+        || req.expect.blueprint.is_some()
+        || req.expect.merge_id.is_some()
+    {
+        return Ok(crate::control::rejected(
+            req.request_id.clone(),
+            ErrorCode::BadRequest.as_str(),
+            MessageKey::ErrorBadRequest,
+        ));
+    }
+    if let Some(target) = &req.target
+        && (target.kind != Kind::Skill || target.id != skill_id)
+    {
+        return Ok(crate::control::rejected(
+            req.request_id.clone(),
+            ErrorCode::BadRequest.as_str(),
+            MessageKey::ErrorBadRequest,
+        ));
+    }
+    if orch_store::user_version(conn).map_err(drop)? < 4 {
+        return Ok(refused(req));
+    }
+    let Some(_) = set_skill_excluded(conn, skill_id, excluded, now).map_err(drop)? else {
+        return Ok(crate::control::rejected(
+            req.request_id.clone(),
+            ErrorCode::NotFound.as_str(),
+            MessageKey::ErrorNotFound,
+        ));
+    };
+    Ok(ActionResponse {
+        request_id: req.request_id.clone(),
+        status: ActionStatus::Done,
+        receipt: None,
+        error: None,
+        challenge: None,
+        effects: Vec::new(),
+        result: None,
+    })
+}
+
 impl Handler for EngineHandler {
     fn query(
         &self,
@@ -1414,6 +1574,19 @@ impl Handler for EngineHandler {
                 };
                 let view = query_diff(&db_path, selector, path)?;
                 serde_json::to_value(view).map_err(|_| WireError::new(ErrorCode::Internal))
+            }
+            "skills" => {
+                if !args.is_empty() {
+                    return Err(WireError::new(ErrorCode::BadRequest));
+                }
+                if feed.is_none() {
+                    return Err(WireError::new(ErrorCode::Busy));
+                }
+                let cached = lock(&self.board.skills);
+                let skills = cached
+                    .as_ref()
+                    .ok_or_else(|| WireError::new(ErrorCode::Busy))?;
+                serde_json::to_value(skills).map_err(|_| WireError::new(ErrorCode::Internal))
             }
             _ => Err(WireError::new(ErrorCode::NotFound)),
         }
@@ -4406,5 +4579,154 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(missing.code, ErrorCode::NotFound);
+    }
+
+    #[test]
+    fn skills_query_and_actions_validate_args_item_version_and_schema_version() {
+        let f = Fixture::new();
+        let (handler, desk) = f.pair();
+
+        // Before first publish, skills query returns Busy.
+        assert_eq!(
+            handler
+                .query("skills", &Map::new(), &peer())
+                .unwrap_err()
+                .code,
+            ErrorCode::Busy
+        );
+
+        let skills_root = f._dir.path().join("skills");
+        let alpha_dir = skills_root.join("alpha");
+        std::fs::create_dir_all(&alpha_dir).unwrap();
+        std::fs::write(
+            alpha_dir.join("SKILL.md"),
+            "---\nname: alpha\ndescription: helper\n---\nFollow repo rules.\n",
+        )
+        .unwrap();
+
+        let mut conn = f.conn();
+        let synced = crate::skills::sync_skills(
+            &mut conn,
+            &[(orch_contract::SkillSource::Claude, skills_root)],
+            100.0,
+        )
+        .unwrap();
+        assert_eq!(synced.len(), 1);
+        let facts = EngineFacts::new("run-1", 100.0);
+        desk.board().publish(&conn, &facts, 100.0).unwrap();
+
+        // Non-empty args are rejected.
+        assert_eq!(
+            handler
+                .query(
+                    "skills",
+                    serde_json::json!({"extra": 1}).as_object().unwrap(),
+                    &peer(),
+                )
+                .unwrap_err()
+                .code,
+            ErrorCode::BadRequest
+        );
+
+        let got: Vec<PersonalSkill> =
+            serde_json::from_value(handler.query("skills", &Map::new(), &peer()).unwrap()).unwrap();
+        assert_eq!(got, synced);
+
+        let empty_expect = || orch_contract::Expect {
+            snapshot_seq: None,
+            item_version: None,
+            blueprint: None,
+            merge_id: None,
+        };
+
+        // Wrong item_id is rejected as bad_request.
+        let bad_item = ActionRequest::new(
+            "req-bad-item",
+            ActionParams::SkillsConfirm {
+                skill_ids: vec![synced[0].skill_id.clone()],
+                sha256s: vec![synced[0].sha256.clone()],
+            },
+            Some("skills_confirm:other".into()),
+            None,
+            empty_expect(),
+        );
+        let r = desk
+            .board()
+            .answer(&mut conn, &facts, &bad_item, 0, 101.0)
+            .unwrap();
+        assert_eq!(r.status, ActionStatus::Rejected);
+        assert_eq!(
+            r.error.as_ref().map(|e| e.code.as_str()),
+            Some("bad_request")
+        );
+
+        // Mismatched item_version returns Stale without confirming.
+        let stale_ver = ActionRequest::new(
+            "req-stale-ver",
+            ActionParams::SkillsConfirm {
+                skill_ids: vec![synced[0].skill_id.clone()],
+                sha256s: vec![synced[0].sha256.clone()],
+            },
+            Some("skills_confirm:scan".into()),
+            None,
+            orch_contract::Expect {
+                item_version: Some(99),
+                ..empty_expect()
+            },
+        );
+        let r = desk
+            .board()
+            .answer(&mut conn, &facts, &stale_ver, 0, 102.0)
+            .unwrap();
+        assert_eq!(r.status, ActionStatus::Stale);
+        assert!(r.error.is_none());
+
+        // Missing skill_id on SkillSetExcluded returns Rejected(not_found).
+        let missing_excl = ActionRequest::new(
+            "req-missing-excl",
+            ActionParams::SkillSetExcluded {
+                skill_id: "K99".into(),
+                excluded: true,
+            },
+            None,
+            Some(orch_contract::TargetRef::new(Kind::Skill, "K99").unwrap()),
+            empty_expect(),
+        );
+        let r = desk
+            .board()
+            .answer(&mut conn, &facts, &missing_excl, 0, 103.0)
+            .unwrap();
+        assert_eq!(r.status, ActionStatus::Rejected);
+        assert_eq!(r.error.as_ref().map(|e| e.code.as_str()), Some("not_found"));
+
+        // Schema 3 DB serves empty catalog and refuses skill actions.
+        let dir_v3 = tempfile::tempdir().unwrap();
+        let mut conn_v3 = orch_store::open(dir_v3.path().join("v3.db")).unwrap();
+        orch_store::migrate_to(&mut conn_v3, 3).unwrap();
+        let (h_v3, d_v3) = Desk::pair(dir_v3.path().join("stop"), || 100.0);
+        let facts_v3 = EngineFacts::new("run-v3", 100.0);
+        d_v3.board().publish(&conn_v3, &facts_v3, 100.0).unwrap();
+        let empty: Vec<PersonalSkill> =
+            serde_json::from_value(h_v3.query("skills", &Map::new(), &peer()).unwrap()).unwrap();
+        assert!(empty.is_empty());
+        let refused_act = ActionRequest::new(
+            "req-v3-excl",
+            ActionParams::SkillSetExcluded {
+                skill_id: "K1".into(),
+                excluded: true,
+            },
+            None,
+            None,
+            empty_expect(),
+        );
+        let r_v3 = d_v3
+            .board()
+            .answer(&mut conn_v3, &facts_v3, &refused_act, 0, 101.0)
+            .unwrap();
+        assert_eq!(r_v3.status, ActionStatus::Rejected);
+        assert_eq!(
+            r_v3.error.as_ref().map(|e| e.code.as_str()),
+            Some("refused")
+        );
     }
 }
