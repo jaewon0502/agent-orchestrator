@@ -2,9 +2,11 @@
 //! diff(prev, next)) == next`. Rows keep their order: a row the next snapshot has in another
 //! place, or a new row before an old one, is removed and sent again from that place on.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
-use orch_contract::{GoalRow, Snapshot, TodoItem, UxEventBody};
+use orch_contract::{
+    GoalPhase, GoalRow, Phase0Session, Snapshot, TodoItem, UxEventBody, is_phase0,
+};
 
 /// What no event can carry: the screen needs a new snapshot (`resync_required`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -22,9 +24,6 @@ pub(super) fn diff(prev: &Snapshot, next: &Snapshot) -> Result<Vec<UxEventBody>,
     }
     if prev.recovery != next.recovery {
         return Err(Unsent("recovery"));
-    }
-    if prev.phase0 != next.phase0 {
-        return Err(Unsent("phase0"));
     }
     if prev.banners != next.banners || prev.unread_briefings != next.unread_briefings {
         return Err(Unsent("banners"));
@@ -66,6 +65,13 @@ pub(super) fn diff(prev: &Snapshot, next: &Snapshot) -> Result<Vec<UxEventBody>,
         }
     }
     goals(&prev.goals, &next.goals, &mut out)?;
+    phase0_sessions(
+        &prev.goals,
+        &next.goals,
+        &prev.phase0,
+        &next.phase0,
+        &mut out,
+    )?;
     sync(
         &prev.cards,
         &next.cards,
@@ -144,6 +150,58 @@ fn goals(prev: &[GoalRow], next: &[GoalRow], out: &mut Vec<UxEventBody>) -> Resu
     }
     for new in &next[prev.len()..] {
         out.push(UxEventBody::GoalUpsert { goal: new.clone() });
+    }
+    Ok(())
+}
+
+/// Apply the exact `phase0` mutations that `goals()`'s `GoalPhase` events already perform in the
+/// contract reducer, then emit `Phase0Update` for any modified or appended sessions. Falls back
+/// to `Unsent("phase0")` if a session disappeared without a phase exit or reordered.
+fn phase0_sessions(
+    prev_goals: &[GoalRow],
+    next_goals: &[GoalRow],
+    prev_sessions: &[Phase0Session],
+    next_sessions: &[Phase0Session],
+    out: &mut Vec<UxEventBody>,
+) -> Result<(), Unsent> {
+    if prev_sessions == next_sessions {
+        return Ok(());
+    }
+    let phase_moves: HashMap<&str, GoalPhase> = prev_goals
+        .iter()
+        .zip(next_goals)
+        .filter(|(old, new)| old.goal_id == new.goal_id && old.phase != new.phase)
+        .map(|(_, new)| (new.goal_id.as_str(), new.phase))
+        .collect();
+    let mut after_goals = Vec::with_capacity(prev_sessions.len());
+    for s in prev_sessions {
+        if let Some(&moved) = phase_moves.get(s.goal_id.as_str()) {
+            if is_phase0(moved) {
+                let mut updated = s.clone();
+                updated.phase = moved;
+                after_goals.push(updated);
+            }
+        } else {
+            after_goals.push(s.clone());
+        }
+    }
+    if next_sessions.len() < after_goals.len() {
+        return Err(Unsent("phase0"));
+    }
+    for (old, new) in after_goals.iter().zip(next_sessions) {
+        if old.goal_id != new.goal_id {
+            return Err(Unsent("phase0"));
+        }
+        if old != new {
+            out.push(UxEventBody::Phase0Update {
+                session: new.clone(),
+            });
+        }
+    }
+    for new in &next_sessions[after_goals.len()..] {
+        out.push(UxEventBody::Phase0Update {
+            session: new.clone(),
+        });
     }
     Ok(())
 }
