@@ -15,7 +15,8 @@ use std::collections::VecDeque;
 
 use orch_contract::limits::EXACT_FOR_S;
 use orch_contract::{
-    LimitRow, QuotaKnowledge, Snapshot, UxEvent, UxEventBody, prune_expired_banners, reduce_all,
+    Banner, LimitRow, QuotaKnowledge, Snapshot, UxEvent, UxEventBody, prune_expired_banners,
+    reduce_all,
 };
 use orch_store::{Connection, StoreError};
 
@@ -82,6 +83,9 @@ pub struct Feed {
     seen: Seen,
     quota_deadline: Option<QuotaDeadline>,
     last_checked_at: f64,
+    /// Ephemeral live banners emitted via [`Feed::emit`] (e.g. feedback receipts), kept separate
+    /// from DB-derived banners such as unread briefings so DB updates still clear briefing banners.
+    live_banners: Vec<Banner>,
 }
 
 /// What a refresh compares to skip the database: writes on this connection and on others,
@@ -144,6 +148,7 @@ impl Feed {
             seen,
             quota_deadline,
             last_checked_at: now,
+            live_banners: Vec::new(),
         })
     }
 
@@ -190,7 +195,13 @@ impl Feed {
         let mut facts_seq = facts.clone();
         facts_seq.seq = self.current.seq;
         let mut next = snapshot(conn, &facts_seq, now, &mut self.versions)?;
-        next.banners = self.current.banners.clone();
+        self.live_banners
+            .retain(|b| b.expires_at.is_none_or(|t| t > now));
+        for banner in &self.live_banners {
+            if !next.banners.iter().any(|b| b.banner_id == banner.banner_id) {
+                next.banners.push(banner.clone());
+            }
+        }
         let quota_deadline = next_quota_deadline(conn, facts, &next.limits, now)?;
         let bodies = diff(&self.current, &next);
         let mut seq = self.current.seq;
@@ -236,6 +247,10 @@ impl Feed {
             self.current.at
         };
         for body in bodies {
+            let banner_to_keep = match &body {
+                UxEventBody::Banner { banner } => Some(banner.clone()),
+                _ => None,
+            };
             let event = UxEvent {
                 run_id: self.current.run_id.clone(),
                 seq: self.current.seq + 1,
@@ -243,6 +258,19 @@ impl Feed {
                 body,
             };
             if let Ok(next) = orch_contract::reduce(&self.current, &event) {
+                if let Some(banner) = banner_to_keep {
+                    if let Some(slot) = self
+                        .live_banners
+                        .iter_mut()
+                        .find(|b| b.banner_id == banner.banner_id)
+                    {
+                        *slot = banner;
+                    } else {
+                        self.live_banners.push(banner);
+                    }
+                    self.live_banners
+                        .retain(|b| b.expires_at.is_none_or(|t| t > at));
+                }
                 self.push(event);
                 self.current = next;
                 sent += 1;
@@ -264,6 +292,8 @@ impl Feed {
         // A heartbeat always applies; the reducer is the screens' own, so the snapshot
         // stays the one they reach.
         if let Ok(next) = orch_contract::reduce(&self.current, &event) {
+            self.live_banners
+                .retain(|b| b.expires_at.is_none_or(|t| t > event.at));
             self.push(event);
             self.current = next;
         }
