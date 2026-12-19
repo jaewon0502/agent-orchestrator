@@ -1067,6 +1067,43 @@ fn a_stubborn_worker_is_escalated_to_group_sigterm_then_sigkill() {
     assert_eq!(f.spec().check_login(TIME), Ok(()));
 }
 
+/// DESIGN.md §7.3 and the 2026-12-14 owner decision (docs/DECISIONS_2026-12-09.md 6.3):
+/// a stop the adapter decides on by itself skips SIGINT, but the group still gets SIGTERM
+/// and the term grace before SIGKILL, as `orch.proc.terminate(sigint_grace=0)` does.
+#[test]
+fn a_detected_drift_terminates_the_group_before_killing_it() {
+    let f = warmed();
+    let released = Cell::new(false);
+    let stop = Stop {
+        // Never waited for: a detected failure does not interrupt first.
+        interrupt_grace: Duration::from_secs(30),
+        term_grace: Duration::from_millis(300),
+    };
+    let start = Instant::now();
+    let result = f.spec().run_controlled(
+        "drift-stubborn",
+        TIME,
+        &Cancel::new(),
+        stop,
+        observe(&f, &released),
+    );
+    let elapsed = start.elapsed();
+    assert_eq!(result.err().map(|e| e.reason), Some(Failure::Drift));
+    assert!(f.login.join("armed").exists());
+    assert!(!f.login.join("interrupted").exists());
+    assert!(f.login.join("terminated").exists());
+    // The fake ignores SIGTERM for 30 s: only SIGKILL after the term grace ends it.
+    assert!(elapsed >= stop.term_grace, "{elapsed:?}");
+    assert!(elapsed < Duration::from_secs(10), "{elapsed:?}");
+    let grandchild: i32 = fs::read_to_string(f.login.join("grandchild"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(gone(Pid::from_raw(grandchild).unwrap()));
+    assert!(released.get());
+    File::open(&f.login).unwrap().try_lock().unwrap();
+}
+
 #[test]
 fn cancellation_stops_the_worker_like_a_timeout_and_frees_the_seat() {
     check_running_cancellation(false);
