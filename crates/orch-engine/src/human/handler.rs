@@ -237,15 +237,34 @@ impl LiveSettings {
     }
 }
 
-/// The least best-case judge diversity over every judged worker offering (§8.4, §23.1).
+/// The offerings that can actually run for `role`, accounting for `[parser.pins]`.
+/// When `role` is pinned, only the matching offering is selectable.
+fn effective_role_offerings<'a>(
+    config: &'a ControlConfig,
+    role: &str,
+) -> Vec<&'a crate::router::Offering> {
+    let all = config.role(role);
+    match config.policy.parser.pins.get(role) {
+        Some(pin_id) => all.iter().filter(|o| o.id == *pin_id).collect(),
+        None => all.iter().collect(),
+    }
+}
+
+/// The least best-case judge diversity over every judged worker offering (§8.4, §23.1),
+/// respecting `[parser.pins]` on both judged worker roles and `verify`.
 fn judge_diversity(config: &ControlConfig) -> JudgeDiversity {
-    let verifiers = config.role("verify");
+    let verifiers = effective_role_offerings(config, "verify");
     if verifiers.is_empty() {
         return JudgeDiversity::None;
     }
     let mut best: Option<Diversity> = None;
     for role in JUDGED_ROLES {
-        for worker in config.role(role) {
+        let configured = config.role(role);
+        let workers = effective_role_offerings(config, role);
+        if !configured.is_empty() && workers.is_empty() {
+            return JudgeDiversity::None;
+        }
+        for worker in workers {
             let Some(for_worker) = verifiers
                 .iter()
                 .map(|v| {
@@ -504,11 +523,15 @@ impl Board {
         if let Some(kept) = lock(&self.gate).answered(req) {
             return Ok(kept);
         }
-        let live = self.control.as_ref().map(|_| {
-            LiveSettings::from_config(crate::manager::apply::applied_config(conn).as_ref())
-        });
+        // Settings actions and confirmations require a verified applied control snapshot.
+        // Do not fall back to default 20% when the latest snapshot fails hash verification.
+        let applied = self
+            .control
+            .as_ref()
+            .and_then(|_| crate::manager::apply::applied_config(conn));
+        let live = applied.as_ref().map(|c| LiveSettings::from_config(Some(c)));
         if is_settings_action(&req.params)
-            && let (Some(control), Some(live)) = (&self.control, &live)
+            && let Some(control) = &self.control
         {
             match crate::manager::apply::plan(conn, &control.dir) {
                 Ok(p) if !p.changed => {}
@@ -532,6 +555,11 @@ impl Board {
                 }
                 Err(_) => return Err(WireError::new(ErrorCode::Internal)),
             }
+            let Some(live) = &live else {
+                let response = refused(req);
+                let _ = self.publish(conn, facts, now);
+                return Ok(lock(&self.gate).finish(req, response));
+            };
             if let Some(down) = setting_refusal(&live.inputs(), live.judge, req) {
                 let response =
                     crate::control::rejected(req.request_id.clone(), down.code(), down.message());
@@ -543,9 +571,11 @@ impl Board {
             let admitted = lock(&self.gate).admit(
                 req,
                 |original| ConfirmState {
-                    setting: live.as_ref().map_or(SettingChange::Neutral, |l| {
-                        setting_change(&l.inputs(), &original.params)
-                    }),
+                    setting: match &live {
+                        Some(l) => setting_change(&l.inputs(), &original.params),
+                        None if is_settings_action(&original.params) => SettingChange::Weakens,
+                        None => SettingChange::Neutral,
+                    },
                     ..ConfirmState::default()
                 },
                 now,
@@ -2031,6 +2061,108 @@ mod tests {
                 .map
                 .contains_key("verify")
             );
+
+            // Pinning verify to the same offering as build/chore drops diversity to SingleModel
+            // and refuses landing.default = "main" before any modal, while keeping all pin options.
+            let pin_same = act(
+                "p-3",
+                ActionParams::SettingsPin {
+                    role: "verify".into(),
+                    offering_id: Some("claude.claude_plan.critic.max".into()),
+                },
+            );
+            let asked = desk
+                .board()
+                .answer(&mut conn, &facts, &pin_same, 0, NOW + 7.0)
+                .unwrap();
+            let ch = asked.challenge.expect("pin same challenge");
+            let done = desk
+                .board()
+                .answer(
+                    &mut conn,
+                    &facts,
+                    &confirm("p-3c", &ch.challenge_id),
+                    0,
+                    NOW + 8.0,
+                )
+                .unwrap();
+            assert_eq!(done.status, ActionStatus::Done, "{done:?}");
+            assert_eq!(
+                lock(&desk.board().feed)
+                    .as_ref()
+                    .unwrap()
+                    .snapshot()
+                    .modes
+                    .judge_diversity,
+                JudgeDiversity::SingleModel
+            );
+            let pin_options: Vec<_> = row(
+                &query_settings(&handler),
+                orch_contract::SettingKey::ParserPins,
+            )
+            .options
+            .into_iter()
+            .filter(|o| o.entry.as_deref() == Some("verify"))
+            .map(|o| o.value)
+            .collect();
+            assert_eq!(
+                pin_options,
+                vec![
+                    orch_contract::Scalar::Null,
+                    orch_contract::Scalar::Str("claude.claude_plan.critic.max".into()),
+                    orch_contract::Scalar::Str("agy.google_plan.other.none".into()),
+                ]
+            );
+            let main_refused = desk
+                .board()
+                .answer(
+                    &mut conn,
+                    &facts,
+                    &set(
+                        "p-4",
+                        orch_contract::SettingKey::LandingDefault,
+                        orch_contract::Scalar::Str("main".into()),
+                    ),
+                    0,
+                    NOW + 9.0,
+                )
+                .unwrap();
+            assert_eq!(code(&main_refused), Some("refused"), "{main_refused:?}");
+            assert!(main_refused.challenge.is_none());
+
+            // Unpinning verify restores CrossVendor diversity.
+            let unpin_again = act(
+                "p-5",
+                ActionParams::SettingsPin {
+                    role: "verify".into(),
+                    offering_id: None,
+                },
+            );
+            let asked = desk
+                .board()
+                .answer(&mut conn, &facts, &unpin_again, 0, NOW + 10.0)
+                .unwrap();
+            let ch = asked.challenge.expect("unpin restore challenge");
+            let done = desk
+                .board()
+                .answer(
+                    &mut conn,
+                    &facts,
+                    &confirm("p-5c", &ch.challenge_id),
+                    0,
+                    NOW + 11.0,
+                )
+                .unwrap();
+            assert_eq!(done.status, ActionStatus::Done, "{done:?}");
+            assert_eq!(
+                lock(&desk.board().feed)
+                    .as_ref()
+                    .unwrap()
+                    .snapshot()
+                    .modes
+                    .judge_diversity,
+                JudgeDiversity::CrossVendor
+            );
         }
 
         #[test]
@@ -2158,6 +2290,109 @@ mod tests {
                 external
             );
             assert!(shown(&board).is_some());
+
+            // Corrupting the latest snapshot hash after an Enter modal opens must never fall back
+            // to the default 20% reserve: Enter confirm (stale), human_only confirm (refused), and
+            // fresh settings_set (refused) all preserve policy.toml and policy_snapshots.
+            fs::write(
+                dir.path().join("policy.toml"),
+                "[quota]\nhuman_reserve_pct = 10\n",
+            )
+            .unwrap();
+            apply_now(&mut conn, &board, dir.path(), &facts, NOW + 8.0);
+            let enter_asked = board
+                .answer(
+                    &mut conn,
+                    &facts,
+                    &set(
+                        "e-corrupt-enter",
+                        orch_contract::SettingKey::HumanReservePct,
+                        orch_contract::Scalar::Int(20),
+                    ),
+                    0,
+                    NOW + 9.0,
+                )
+                .unwrap();
+            let enter_ch = enter_asked.challenge.expect("enter challenge");
+            assert!(!enter_ch.human_only);
+            let human_asked = board
+                .answer(
+                    &mut conn,
+                    &facts,
+                    &set(
+                        "e-corrupt-human",
+                        orch_contract::SettingKey::HumanReservePct,
+                        orch_contract::Scalar::Int(0),
+                    ),
+                    0,
+                    NOW + 9.5,
+                )
+                .unwrap();
+            let human_ch = human_asked.challenge.expect("human challenge");
+            assert!(human_ch.human_only);
+
+            fs::write(
+                dir.path().join("policy.toml"),
+                "[quota]\nhuman_reserve_pct = 30\n",
+            )
+            .unwrap();
+            apply_now(&mut conn, &board, dir.path(), &facts, NOW + 10.0);
+            let count_before = snapshot_count(&conn);
+            conn.execute(
+                "UPDATE policy_snapshots SET hash = 'corrupted-hash' \
+                 WHERE id = (SELECT MAX(id) FROM policy_snapshots)",
+                [],
+            )
+            .unwrap();
+
+            let enter_confirm = board
+                .answer(
+                    &mut conn,
+                    &facts,
+                    &confirm("e-corrupt-enter-c", &enter_ch.challenge_id),
+                    0,
+                    NOW + 11.0,
+                )
+                .unwrap();
+            assert_eq!(
+                enter_confirm.status,
+                ActionStatus::Stale,
+                "{enter_confirm:?}"
+            );
+
+            let human_confirm = board
+                .answer(
+                    &mut conn,
+                    &facts,
+                    &confirm("e-corrupt-human-c", &human_ch.challenge_id),
+                    0,
+                    NOW + 11.5,
+                )
+                .unwrap();
+            assert_eq!(code(&human_confirm), Some("refused"), "{human_confirm:?}");
+
+            let fresh = board
+                .answer(
+                    &mut conn,
+                    &facts,
+                    &set(
+                        "e-corrupt-fresh",
+                        orch_contract::SettingKey::HumanReservePct,
+                        orch_contract::Scalar::Int(20),
+                    ),
+                    0,
+                    NOW + 12.0,
+                )
+                .unwrap();
+            assert_eq!(code(&fresh), Some("refused"), "{fresh:?}");
+            assert!(fresh.challenge.is_none());
+
+            assert_eq!(snapshot_count(&conn), count_before);
+            assert!(
+                fs::read_to_string(dir.path().join("policy.toml"))
+                    .unwrap()
+                    .contains("human_reserve_pct = 30")
+            );
         }
     }
 

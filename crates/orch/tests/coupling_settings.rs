@@ -417,6 +417,60 @@ fn refused_list_pin_and_conflict_flow_over_real_socket() {
             .contains_key("verify")
     );
 
+    // Pinning verify to claude.claude_plan.critic.max drops judge_diversity to SingleModel,
+    // refuses landing.default = "main" pre-modal, and unpinning restores CrossVendor.
+    let asked = link
+        .act(&change(
+            "pin-verify-same",
+            ActionParams::SettingsPin {
+                role: "verify".into(),
+                offering_id: Some("claude.claude_plan.critic.max".into()),
+            },
+        ))
+        .unwrap();
+    let ch = asked.challenge.unwrap();
+    let done = link
+        .confirm(&ch.challenge_id, "c-pin-same".into(), NOW)
+        .unwrap();
+    assert_eq!(done.status, ActionStatus::Done, "{done:?}");
+    poll_until(&mut link, |l| {
+        l.snapshot().unwrap().modes.judge_diversity == JudgeDiversity::SingleModel
+    });
+    let main_refused = link
+        .act(&change(
+            "land-main-single",
+            ActionParams::SettingsSet {
+                key: SettingKey::LandingDefault,
+                value: Scalar::Str("main".into()),
+            },
+        ))
+        .unwrap();
+    assert_eq!(
+        main_refused.status,
+        ActionStatus::Rejected,
+        "{main_refused:?}"
+    );
+    assert_eq!(main_refused.error.unwrap().code, "refused");
+    assert!(link.challenge().is_none());
+
+    let asked = link
+        .act(&change(
+            "unpin-verify-restore",
+            ActionParams::SettingsPin {
+                role: "verify".into(),
+                offering_id: None,
+            },
+        ))
+        .unwrap();
+    let ch = asked.challenge.unwrap();
+    let done = link
+        .confirm(&ch.challenge_id, "c-unpin-restore".into(), NOW)
+        .unwrap();
+    assert_eq!(done.status, ActionStatus::Done, "{done:?}");
+    poll_until(&mut link, |l| {
+        l.snapshot().unwrap().modes.judge_diversity == JudgeDiversity::CrossVendor
+    });
+
     // Dirty policy.toml between modal and confirm: conflict, disk preserved, plan row published.
     let asked = link
         .act(&change(
