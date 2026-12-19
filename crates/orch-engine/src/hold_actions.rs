@@ -12,7 +12,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use orch_contract::ids::{Kind, parse_canonical_id};
-use orch_store::write::kv_set;
+use orch_contract::{PlanPreview, PremiseReport};
+use orch_store::write::{IdKind, kv_set};
 use orch_store::{Connection, StoreError, Transaction, read, v4, work};
 use serde_json::{Map, Value, json};
 
@@ -147,13 +148,37 @@ pub fn retry_with_route(
         return Err(HoldActionError::Invalid("invalid offering_id or timestamp"));
     }
     let is_v4 = orch_store::user_version(conn)? >= 4;
+    let mut invalid_err: Option<&'static str> = None;
     let mut emit_err: Option<EmitError> = None;
     let res = orch_store::write(conn, |tx| {
         let Some(card) = require_actionable_held(tx, card_id)? else {
             return missing_or_stale(tx, card_id);
         };
-        if !read::offering_exists(tx, offering_id)? {
+        let offering_row: Option<(String, i64, i64)> = {
+            let mut stmt = tx
+                .prepare("SELECT model_vendor, in_config, disabled FROM offerings WHERE id = ?1")?;
+            let mut rows = stmt.query([offering_id])?;
+            match rows.next()? {
+                Some(r) => Some((r.get(0)?, r.get(1)?, r.get(2)?)),
+                None => None,
+            }
+        };
+        let Some((model_vendor, in_config, disabled)) = offering_row else {
             return Ok(HoldActionOutcome::NotFound);
+        };
+        if in_config == 0 || disabled != 0 {
+            invalid_err = Some("offering is disabled or not in config");
+            return Err(StoreError::Invalid("offering is disabled or not in config"));
+        }
+        let stops = read::active_stops(tx)?;
+        if stops.iter().any(|s| {
+            (s.scope == "offering" && s.target.as_deref() == Some(offering_id))
+                || (s.scope == "vendor" && s.target.as_deref() == Some(model_vendor.as_str()))
+        }) {
+            invalid_err = Some("offering or vendor is stopped by policy");
+            return Err(StoreError::Invalid(
+                "offering or vendor is stopped by policy",
+            ));
         }
         if is_v4 {
             let _ = v4::set_card_pinned_offering(tx, card_id, Some(offering_id), now)?;
@@ -178,6 +203,9 @@ pub fn retry_with_route(
             next_state,
         })
     });
+    if let Some(msg) = invalid_err {
+        return Err(HoldActionError::Invalid(msg));
+    }
     if let Some(err) = emit_err {
         return Err(err.into());
     }
@@ -291,12 +319,17 @@ pub fn edit_card(
     res.map_err(Into::into)
 }
 
-/// Accept a premise-review replan for a held card (`ActionParams::HoldAcceptReplan`), cancelling
-/// the superseded held card, unholding its lineage, and recording the replan marker in `kv`.
+/// Accept a premise-review replan for a held card (`ActionParams::HoldAcceptReplan`,
+/// DESIGN.md §25.5 U54, §26.4).
+///
+/// Requires a valid stored [`PremiseReport`] with a non-empty, violation-free, acyclic
+/// [`PlanPreview`] on the held card's latest premise-review attempt. In one transaction, cancels
+/// the superseded held card, materializes the validated replacement cards with resolved
+/// `card_deps`, preserves the original lineage's recorded strike count, and emits `"unheld"`.
 ///
 /// # Errors
-/// Returns [`HoldActionError::Invalid`] on malformed `card_id` or non-finite `now`, or propagates
-/// SQLite/event errors.
+/// Returns [`HoldActionError::Invalid`] on malformed `card_id`, non-finite `now`, schema < 4, or
+/// missing/invalid replan proposal, or propagates SQLite/event errors.
 pub fn accept_replan(
     conn: &mut Connection,
     card_id: &str,
@@ -307,21 +340,58 @@ pub fn accept_replan(
     if !now.is_finite() {
         return Err(HoldActionError::Invalid("now must be finite"));
     }
+    let has_v4 = orch_store::user_version(conn)? >= 4;
+    if !has_v4 {
+        return Err(HoldActionError::Invalid(
+            "accept_replan requires schema version 4",
+        ));
+    }
+    let mut invalid_err: Option<&'static str> = None;
     let mut emit_err: Option<EmitError> = None;
     let res = orch_store::write(conn, |tx| {
         let Some(card) = require_actionable_held(tx, card_id)? else {
             return missing_or_stale(tx, card_id);
         };
-        kv_set(tx, &replan_kv_key(card_id), &json!({ "at": now }), now)?;
+        let plan = match load_valid_premise_replan(tx, &card)? {
+            Ok(plan) => plan,
+            Err(reason) => {
+                invalid_err = Some(reason);
+                return Err(StoreError::Invalid(reason));
+            }
+        };
+        let created_ids = match materialize_replan_cards(tx, &card, &plan, now)? {
+            Ok(ids) => ids,
+            Err(reason) => {
+                invalid_err = Some(reason);
+                return Err(StoreError::Invalid(reason));
+            }
+        };
+        kv_set(
+            tx,
+            &replan_kv_key(card_id),
+            &json!({ "at": now, "replacement_card_ids": created_ids }),
+            now,
+        )?;
         let _ = work::unhold_card(tx, card_id, Some("cancelled"), now)?;
-        release_lineage_if_clear(tx, &card.lineage_id, now)?;
-        emit_unheld(tx, &card, "accept_replan", json!({}), now, &mut emit_err)?;
+        // §25.5 U54: preserve the original lineage's strike history when accepting a replan.
+        clear_lineage_hold_preserving_strikes(tx, &card.lineage_id, now)?;
+        emit_unheld(
+            tx,
+            &card,
+            "accept_replan",
+            json!({ "replacement_card_ids": created_ids }),
+            now,
+            &mut emit_err,
+        )?;
         Ok(HoldActionOutcome::Applied {
             card_id: card.id,
             lineage_id: card.lineage_id,
             next_state: "cancelled".to_owned(),
         })
     });
+    if let Some(msg) = invalid_err {
+        return Err(HoldActionError::Invalid(msg));
+    }
     if let Some(err) = emit_err {
         return Err(err.into());
     }
@@ -549,8 +619,285 @@ fn release_for_retry(
     let _ = work::unhold_card(tx, &card.id, None, now)?;
     work::unhold_lineage(tx, &card.lineage_id, now)?;
     work::reset_strikes(tx, &card.lineage_id, now)?;
+    // Match `manager/holds.rs` explicit unhold semantics so stale retry backoff, blocked vendors,
+    // and infra streaks do not silently prevent the human-requested retry or route choice.
+    kv_set(
+        tx,
+        &format!("card:{}:infra_streak", card.id),
+        &json!(0),
+        now,
+    )?;
+    work::save_card_retry(tx, &card.id, &work::CardRetry::default(), now)?;
+    if read::kv_get(tx, &format!("card:{}:hold_lineages", card.id))?.is_some() {
+        kv_set(
+            tx,
+            &format!("card:{}:hold_lineages", card.id),
+            &Value::Null,
+            now,
+        )?;
+    }
     emit_unheld(tx, card, action, extra, now, emit_err)?;
     Ok(next_state.to_owned())
+}
+
+fn clear_lineage_hold_preserving_strikes(
+    tx: &Transaction<'_>,
+    lineage_id: &str,
+    now: f64,
+) -> Result<(), StoreError> {
+    let remaining_held: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM cards WHERE lineage_id = ?1 AND state = 'held'",
+        [lineage_id],
+        |r| r.get(0),
+    )?;
+    if remaining_held == 0 {
+        tx.execute(
+            "UPDATE lineages SET held = 0, hold_reason = NULL, updated_at = ?1 WHERE id = ?2",
+            (now, lineage_id),
+        )?;
+    }
+    Ok(())
+}
+
+fn load_valid_premise_replan(
+    tx: &Transaction<'_>,
+    card: &orch_store::read::CardRow,
+) -> Result<Result<PlanPreview, &'static str>, StoreError> {
+    let raw: Option<String> = {
+        let mut stmt = tx.prepare(
+            "SELECT premise_json FROM attempts \
+             WHERE card_id = ?1 AND premise_json IS NOT NULL \
+             ORDER BY started_at DESC, id DESC LIMIT 1",
+        )?;
+        let mut rows = stmt.query([&card.id])?;
+        match rows.next()? {
+            Some(row) => row.get(0)?,
+            None => None,
+        }
+    };
+    let Some(raw) = raw else {
+        return Ok(Err("no premise replan available for card"));
+    };
+    let Ok(report) = serde_json::from_str::<PremiseReport>(&raw) else {
+        return Ok(Err("corrupt premise_json on attempt"));
+    };
+    if report.card_id != card.id {
+        return Ok(Err("premise report card_id mismatch"));
+    }
+    let Some(plan) = report.replan else {
+        return Ok(Err("premise report contains no replan"));
+    };
+    if !plan.violations.is_empty() {
+        return Ok(Err("premise replan has unresolved violations"));
+    }
+    if plan.cards.is_empty() {
+        return Ok(Err("premise replan contains no replacement cards"));
+    }
+    Ok(Ok(plan))
+}
+
+fn next_unique_card_id(tx: &Transaction<'_>) -> Result<String, StoreError> {
+    loop {
+        let cid = work::issue_id(tx, IdKind::Card)?;
+        let exists = tx
+            .prepare("SELECT 1 FROM cards WHERE id = ?1 LIMIT 1")?
+            .query([&cid])?
+            .next()?
+            .is_some();
+        if !exists {
+            return Ok(cid);
+        }
+    }
+}
+
+fn next_unique_lineage_id(tx: &Transaction<'_>) -> Result<String, StoreError> {
+    loop {
+        let lid = work::issue_id(tx, IdKind::Lineage)?;
+        let exists = tx
+            .prepare("SELECT 1 FROM lineages WHERE id = ?1 LIMIT 1")?
+            .query([&lid])?
+            .next()?
+            .is_some();
+        if !exists {
+            return Ok(lid);
+        }
+    }
+}
+
+fn materialize_replan_cards(
+    tx: &Transaction<'_>,
+    replaced: &orch_store::read::CardRow,
+    plan: &PlanPreview,
+    now: f64,
+) -> Result<Result<Vec<String>, &'static str>, StoreError> {
+    let existing_cards = read::list_cards(
+        tx,
+        read::CardFilter {
+            goal_id: Some(&replaced.goal_id),
+            ..read::CardFilter::default()
+        },
+    )?;
+    let mut existing_slug_to_id: HashMap<&str, &str> = HashMap::new();
+    let mut existing_id_set: HashSet<&str> = HashSet::new();
+    for row in &existing_cards {
+        if row.id == replaced.id || row.state == "cancelled" {
+            continue;
+        }
+        existing_slug_to_id.insert(row.slug.as_str(), row.id.as_str());
+        existing_id_set.insert(row.id.as_str());
+    }
+
+    let mut new_slug_to_idx: HashMap<&str, usize> = HashMap::with_capacity(plan.cards.len());
+    for (idx, pc) in plan.cards.iter().enumerate() {
+        if pc.slug.trim().is_empty() || pc.title.text.trim().is_empty() {
+            return Ok(Err("replacement card requires non-empty slug and title"));
+        }
+        if existing_slug_to_id.contains_key(pc.slug.as_str()) {
+            return Ok(Err("replacement card slug collides with existing card"));
+        }
+        if new_slug_to_idx.insert(pc.slug.as_str(), idx).is_some() {
+            return Ok(Err("duplicate replacement card slug"));
+        }
+    }
+
+    // Validate replacement dependency references and check for cycles among replacement cards.
+    let mut internal_edges: Vec<Vec<usize>> = Vec::with_capacity(plan.cards.len());
+    for pc in &plan.cards {
+        let mut edges = Vec::new();
+        for dep in &pc.depends_on {
+            if dep == &pc.slug {
+                return Ok(Err("replacement card cannot depend on itself"));
+            }
+            if let Some(&dep_idx) = new_slug_to_idx.get(dep.as_str()) {
+                edges.push(dep_idx);
+            } else if existing_slug_to_id.contains_key(dep.as_str())
+                || existing_id_set.contains(dep.as_str())
+            {
+                // Valid prerequisite among existing non-cancelled cards in this goal.
+            } else {
+                return Ok(Err("replacement card depends_on references unknown card"));
+            }
+        }
+        internal_edges.push(edges);
+    }
+    fn visit(node: usize, edges: &[Vec<usize>], state: &mut [u8]) -> Result<(), &'static str> {
+        state[node] = 1;
+        for &next in &edges[node] {
+            match state[next] {
+                0 => visit(next, edges, state)?,
+                1 => return Err("replacement cards contain a dependency cycle"),
+                _ => {}
+            }
+        }
+        state[node] = 2;
+        Ok(())
+    }
+    let mut visit_state = vec![0u8; plan.cards.len()];
+    for idx in 0..plan.cards.len() {
+        if visit_state[idx] == 0
+            && let Err(reason) = visit(idx, &internal_edges, &mut visit_state)
+        {
+            return Ok(Err(reason));
+        }
+    }
+
+    let mut issued_ids = Vec::with_capacity(plan.cards.len());
+    let mut new_slug_to_id: HashMap<&str, String> = HashMap::with_capacity(plan.cards.len());
+    for pc in &plan.cards {
+        let cid = next_unique_card_id(tx)?;
+        new_slug_to_id.insert(pc.slug.as_str(), cid.clone());
+        issued_ids.push(cid);
+    }
+
+    struct ReplanCardRow {
+        id: String,
+        lineage_id: String,
+        slug: String,
+        spec: Value,
+        deps: Vec<String>,
+        state: &'static str,
+    }
+
+    let mut lineages_by_zone: HashMap<String, String> = HashMap::new();
+    let mut card_storage: Vec<ReplanCardRow> = Vec::with_capacity(plan.cards.len());
+    for (pc, cid) in plan.cards.iter().zip(&issued_ids) {
+        let zone_key = pc
+            .zone_id
+            .clone()
+            .unwrap_or_else(|| format!("slug:{}", pc.slug));
+        let lid = if let Some(existing) = lineages_by_zone.get(&zone_key) {
+            existing.clone()
+        } else {
+            let id = next_unique_lineage_id(tx)?;
+            work::insert_lineage(tx, &id, &replaced.repo_id, &[], &[], now)?;
+            lineages_by_zone.insert(zone_key, id.clone());
+            id
+        };
+        let mut deps = Vec::with_capacity(pc.depends_on.len());
+        let mut seen_deps = HashSet::new();
+        for dep in &pc.depends_on {
+            let dep_id = new_slug_to_id
+                .get(dep.as_str())
+                .map(String::as_str)
+                .or_else(|| existing_slug_to_id.get(dep.as_str()).copied())
+                .or_else(|| existing_id_set.get(dep.as_str()).copied())
+                .expect("validated above");
+            if seen_deps.insert(dep_id) {
+                deps.push(dep_id.to_owned());
+            }
+        }
+        let mut card_spec =
+            crate::model::CardSpec::new(&pc.slug, pc.kind, &pc.title.text, &pc.title.text);
+        card_spec.depends_on = pc.depends_on.clone();
+        card_spec.milestone = Some(pc.milestone.as_str().to_owned());
+        let spec = crate::manager::codec::spec_to_value(&card_spec);
+        let initial_state = if deps.is_empty() { "ready" } else { "waiting" };
+        card_storage.push(ReplanCardRow {
+            id: cid.clone(),
+            lineage_id: lid,
+            slug: pc.slug.clone(),
+            spec,
+            deps,
+            state: initial_state,
+        });
+    }
+
+    let new_cards: Vec<work::NewCard<'_>> = plan
+        .cards
+        .iter()
+        .zip(&card_storage)
+        .map(|(pc, row)| work::NewCard {
+            id: &row.id,
+            goal_id: &replaced.goal_id,
+            repo_id: &replaced.repo_id,
+            lineage_id: &row.lineage_id,
+            slug: &row.slug,
+            kind: crate::model::kind_str(pc.kind),
+            spec: &row.spec,
+            depends_on: &row.deps,
+            state: row.state,
+            acceptance_ref: None,
+            acceptance_hashes: &[],
+            hold_reason: None,
+            hold_kind: None,
+            created_at: Some(now),
+        })
+        .collect();
+    work::insert_cards(tx, &new_cards, now)?;
+    for (pc, cid) in plan.cards.iter().zip(&issued_ids) {
+        tx.execute(
+            "UPDATE cards SET milestone = ?1, zone_id = ?2, playbook = ?3, arena = ?4 \
+             WHERE id = ?5",
+            (
+                pc.milestone.as_str(),
+                pc.zone_id.as_deref(),
+                pc.playbook.as_str(),
+                i64::from(pc.arena),
+                cid,
+            ),
+        )?;
+    }
+    Ok(Ok(issued_ids))
 }
 
 fn release_lineage_if_clear(
@@ -812,8 +1159,105 @@ mod tests {
             }
         );
 
-        // 2. Accept replan cancels card, records marker, and unholds lineage.
+        // 2. Accept replan rejects when no PremiseReport replan exists, preserving card & strikes.
         let (_d2, mut c2) = setup_held_db();
+        assert!(matches!(
+            accept_replan(&mut c2, "C00014", NOW),
+            Err(HoldActionError::Invalid(_))
+        ));
+        assert_eq!(
+            read::get_card(&c2, "C00014").unwrap().unwrap().state,
+            "held"
+        );
+        let l1_unchanged = read::list_lineages(&c2, "R1", None)
+            .unwrap()
+            .into_iter()
+            .find(|l| l.id == "L1")
+            .unwrap();
+        assert!(l1_unchanged.held);
+        assert_eq!(l1_unchanged.strikes, 3);
+
+        // Attach a validated 2-card premise replan to an attempt on C00014 and accept it.
+        let sample_eta = orch_contract::EtaEstimate {
+            stage: "replan".into(),
+            elapsed_s: 0,
+            min_s: Some(60),
+            max_s: Some(120),
+            tier: Some(orch_contract::EstimateTier::Short),
+            provisional: true,
+            overrun_reason: None,
+            from_history: false,
+        };
+        let premise_report = PremiseReport {
+            card_id: "C00014".into(),
+            attempt_id: "A00001".into(),
+            premise: orch_contract::DisplayText::new(
+                "Auth middleware expects 401 contract",
+                orch_contract::TextOrigin::Model,
+            ),
+            evidence: orch_contract::DisplayText::new(
+                "Two consecutive failures on missing 401 handler",
+                orch_contract::TextOrigin::Model,
+            ),
+            proposal: orch_contract::DisplayText::new(
+                "Split into auth contract card and verification test card",
+                orch_contract::TextOrigin::Model,
+            ),
+            reviewer: None,
+            replan: Some(PlanPreview {
+                cards: vec![
+                    orch_contract::PlanCard {
+                        card_id: None,
+                        slug: "auth-contract".into(),
+                        title: orch_contract::DisplayText::new(
+                            "Define 401 contract",
+                            orch_contract::TextOrigin::Model,
+                        ),
+                        kind: crate::model::CardKind::Build,
+                        milestone: orch_contract::Milestone::M1,
+                        zone_id: Some("z-auth".into()),
+                        depends_on: Vec::new(),
+                        playbook: orch_contract::PlaybookKind::Feature,
+                        arena: false,
+                    },
+                    orch_contract::PlanCard {
+                        card_id: None,
+                        slug: "auth-tests".into(),
+                        title: orch_contract::DisplayText::new(
+                            "Verify 401 tests",
+                            orch_contract::TextOrigin::Model,
+                        ),
+                        kind: crate::model::CardKind::Test,
+                        milestone: orch_contract::Milestone::M1,
+                        zone_id: Some("z-auth".into()),
+                        depends_on: vec!["auth-contract".into()],
+                        playbook: orch_contract::PlaybookKind::Feature,
+                        arena: false,
+                    },
+                ],
+                review_rounds: 1,
+                violations: Vec::new(),
+                m1_eta: sample_eta.clone(),
+                total_eta: sample_eta,
+                limit_safety: orch_contract::LimitSafety::MaySpillApi,
+            }),
+            weakens_acceptance: false,
+        };
+        let premise_json = serde_json::to_string(&premise_report).unwrap();
+        orch_store::write(&mut c2, |tx| {
+            tx.execute(
+                "INSERT INTO attempts \
+                 (id, card_id, lineage_id, role, offering_id, host_id, base_sha, start_tree, \
+                  started_at, mode, premise_json) \
+                 VALUES ('A00001', 'C00014', 'L1', 'build', 'offering-b', 'local', \
+                         '1111111111111111111111111111111111111111', \
+                         '2222222222222222222222222222222222222222', ?1, 'premise_review', ?2)",
+                (NOW - 5.0, &premise_json),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
         assert_eq!(
             accept_replan(&mut c2, "C00014", NOW).unwrap(),
             HoldActionOutcome::Applied {
@@ -827,6 +1271,51 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+        // Original card is cancelled, original lineage preserves strikes = 3, and 2 replacement
+        // cards exist with valid CardSpec + wired card_deps.
+        assert_eq!(
+            read::get_card(&c2, "C00014").unwrap().unwrap().state,
+            "cancelled"
+        );
+        let l1_after = read::list_lineages(&c2, "R1", None)
+            .unwrap()
+            .into_iter()
+            .find(|l| l.id == "L1")
+            .unwrap();
+        assert!(!l1_after.held);
+        assert_eq!(
+            l1_after.strikes, 3,
+            "accept_replan must preserve original lineage strike history"
+        );
+        let active_cards: Vec<_> = read::list_cards(
+            &c2,
+            read::CardFilter {
+                goal_id: Some("G1"),
+                ..read::CardFilter::default()
+            },
+        )
+        .unwrap()
+        .into_iter()
+        .filter(|c| c.state != "cancelled")
+        .collect();
+        assert_eq!(active_cards.len(), 2);
+        let first = active_cards
+            .iter()
+            .find(|c| c.slug == "auth-contract")
+            .expect("missing replacement card auth-contract");
+        let second = active_cards
+            .iter()
+            .find(|c| c.slug == "auth-tests")
+            .expect("missing replacement card auth-tests");
+        assert_eq!(first.state, "ready");
+        assert_eq!(second.state, "waiting");
+        assert_eq!(
+            read::card_dependencies(&c2, &second.id).unwrap(),
+            vec![first.id.clone()]
+        );
+        for row in &active_cards {
+            crate::manager::codec::card_from_row(row).expect("replacement card must decode");
+        }
 
         // 3. Skip card cancels card and refuses one_way holds.
         let (_d3, mut c3) = setup_held_db();
@@ -954,5 +1443,159 @@ mod tests {
             read::card_dependencies(&conn, "C00014").unwrap(),
             vec!["C00016".to_owned()]
         );
+    }
+
+    #[test]
+    fn retry_with_route_clears_retry_backoff_and_rejects_disabled_or_stopped_routes() {
+        let (_dir, mut conn) = setup_held_db();
+        // Seed a disabled offering and a stale CardRetry blocking `google` for 1 hour.
+        let mut blocked_vendors = std::collections::BTreeSet::new();
+        blocked_vendors.insert("google".to_owned());
+        let mut avoid = std::collections::BTreeSet::new();
+        avoid.insert("offering-b".to_owned());
+        orch_store::write(&mut conn, |tx| {
+            tx.execute(
+                "INSERT INTO offerings(id, harness, route, model_alias, model, model_vendor, \
+                 limit_owner, in_config, disabled, updated_at) \
+                 VALUES ('offering-disabled', 'agy', 'r', 'a', 'm', 'google', 'o', 1, 1, ?1)",
+                [NOW - 50.0],
+            )?;
+            work::save_card_retry(
+                tx,
+                "C00014",
+                &work::CardRetry {
+                    not_before: NOW + 3_600.0,
+                    blocked_vendors,
+                    avoid,
+                    ..work::CardRetry::default()
+                },
+                NOW - 10.0,
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        // 1. Disabled offering is rejected while preserving hold and CardRetry.
+        assert!(matches!(
+            retry_with_route(&mut conn, "C00014", "offering-disabled", NOW),
+            Err(HoldActionError::Invalid(_))
+        ));
+        assert_eq!(
+            read::get_card(&conn, "C00014").unwrap().unwrap().state,
+            "held"
+        );
+        let retry_still = work::get_card_retry(&conn, "C00014").unwrap().unwrap();
+        assert!(retry_still.not_before > NOW);
+        assert!(retry_still.blocked_vendors.contains("google"));
+
+        // 2. Vendor-stopped offering is rejected while preserving hold.
+        orch_store::write(&mut conn, |tx| {
+            orch_store::write::add_stop(
+                tx,
+                orch_store::write::StopScope::Vendor,
+                Some("google"),
+                NOW - 5.0,
+            )
+            .map(|_| ())
+        })
+        .unwrap();
+        assert!(matches!(
+            retry_with_route(&mut conn, "C00014", "offering-b", NOW),
+            Err(HoldActionError::Invalid(_))
+        ));
+        assert_eq!(
+            read::get_card(&conn, "C00014").unwrap().unwrap().state,
+            "held"
+        );
+
+        // 3. Once vendor stop is cleared, retry_with_route succeeds AND clears CardRetry so
+        //    `offering-b` (`google`) is immediately eligible for scheduler dispatch.
+        orch_store::write(&mut conn, |tx| {
+            orch_store::write::clear_stop(
+                tx,
+                orch_store::write::StopScope::Vendor,
+                Some("google"),
+                NOW,
+            )
+            .map(|_| ())
+        })
+        .unwrap();
+        let out = retry_with_route(&mut conn, "C00014", "offering-b", NOW + 1.0).unwrap();
+        assert_eq!(
+            out,
+            HoldActionOutcome::Applied {
+                card_id: "C00014".into(),
+                lineage_id: "L1".into(),
+                next_state: "waiting".into(),
+            }
+        );
+        let retry_after = work::get_card_retry(&conn, "C00014")
+            .unwrap()
+            .unwrap_or_default();
+        assert!(
+            retry_after.not_before <= NOW + 1.0,
+            "stale not_before backoff must be cleared on explicit retry"
+        );
+        assert!(
+            !retry_after.blocked_vendors.iter().any(|v| v == "google"),
+            "stale blocked_vendors must be cleared on explicit route retry"
+        );
+        assert!(retry_after.avoid.is_empty());
+
+        // 4. Verify the real scheduler (`Engine::route`) actually selects pinned `offering-b`
+        //    over an alternative higher-priority offering once the card enters `ready`.
+        orch_store::write(&mut conn, |tx| {
+            tx.execute("UPDATE cards SET state = 'ready' WHERE id = 'C00014'", [])?;
+            Ok(())
+        })
+        .unwrap();
+        let can_dir = _dir.path().join("can.git");
+        let git_runner = crate::gitops::Git::new(
+            &_dir.path().join("gitconfig"),
+            crate::gitops::GitOptions::default(),
+        )
+        .unwrap();
+        let git = crate::gitops::Canonical::new(git_runner, &can_dir);
+        let offering_a = crate::router::Offering {
+            id: "offering-a".into(),
+            harness: "claude".into(),
+            route: "sub".into(),
+            model_alias: "sonnet".into(),
+            model: "claude-sonnet".into(),
+            effort: None,
+            model_vendor: "anthropic".into(),
+            limit_owner: "acct-a".into(),
+        };
+        let offering_b = crate::router::Offering {
+            id: "offering-b".into(),
+            harness: "agy".into(),
+            route: "sub".into(),
+            model_alias: "gemini".into(),
+            model: "gemini-pro".into(),
+            effort: None,
+            model_vendor: "google".into(),
+            limit_owner: "acct-b".into(),
+        };
+        let offerings = vec![offering_a.clone(), offering_b.clone()];
+        let verifiers = vec![offering_a];
+        let card_row = read::get_card(&conn, "C00014").unwrap().unwrap();
+        let card = crate::manager::codec::card_from_row(&card_row).unwrap();
+        let cards = vec![card.clone()];
+        let clock = FixedClock(NOW + 2.0);
+        let engine = crate::manager::Engine::for_phase_test(
+            &mut conn, "R1", &git, &offerings, &verifiers, &clock,
+        );
+        let picked = engine
+            .planned_route_for_test(&cards, &card)
+            .unwrap()
+            .expect("pinned offering-b must be dispatchable after retry_with_route");
+        assert_eq!(picked.0.id, "offering-b");
+    }
+
+    struct FixedClock(f64);
+    impl crate::manager::ports::Clock for FixedClock {
+        fn now(&self) -> f64 {
+            self.0
+        }
     }
 }

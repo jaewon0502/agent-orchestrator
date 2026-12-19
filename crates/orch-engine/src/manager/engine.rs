@@ -181,6 +181,18 @@ impl<'a> Engine<'a> {
         self
     }
 
+    #[cfg(test)]
+    pub(crate) fn for_phase_test(
+        conn: &'a mut Connection,
+        repo: &'a str,
+        git: &'a Canonical,
+        offerings: &'a [Offering],
+        verifiers: &'a [Offering],
+        clock: &'a dyn Clock,
+    ) -> Self {
+        Self::for_phase(conn, repo, git, offerings, None, clock).with_verifiers(verifiers)
+    }
+
     /// Supply all distinct offerings in the validated active configuration so harness-wide
     /// disables (`harness_drift`) reach offerings configured only in other roles.
     #[must_use]
