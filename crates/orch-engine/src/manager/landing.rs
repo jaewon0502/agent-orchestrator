@@ -359,7 +359,7 @@ fn land_main(
     })
 }
 
-fn validate_owned_dir(path: &Path) -> Result<PathBuf, LandingError> {
+pub(super) fn validate_owned_dir(path: &Path) -> Result<PathBuf, LandingError> {
     if !path.is_absolute() {
         return Err(LandingError::InvalidRepository(
             "repository path must be absolute",
@@ -380,7 +380,7 @@ fn validate_owned_dir(path: &Path) -> Result<PathBuf, LandingError> {
     Ok(canon)
 }
 
-fn validate_branch_name(source: &Path, branch: &str) -> Result<(), LandingError> {
+pub(super) fn validate_branch_name(source: &Path, branch: &str) -> Result<(), LandingError> {
     if branch.is_empty() || branch == "HEAD" || branch.starts_with('-') || branch.contains('\0') {
         return Err(LandingError::InvalidDefaultBranch);
     }
@@ -391,7 +391,10 @@ fn validate_branch_name(source: &Path, branch: &str) -> Result<(), LandingError>
 
 /// Return canonicalized paths of all worktrees (main or linked) that currently have `full_ref`
 /// checked out. Fails closed if `git worktree list` cannot be read.
-fn checked_out_worktrees_for(dir: &Path, full_ref: &str) -> Result<Vec<PathBuf>, LandingError> {
+pub(super) fn checked_out_worktrees_for(
+    dir: &Path,
+    full_ref: &str,
+) -> Result<Vec<PathBuf>, LandingError> {
     let out = run_git(dir, true, &["worktree", "list", "--porcelain"])
         .ok_or(LandingError::GitFailed("worktree list failed"))?;
     let text = String::from_utf8_lossy(&out);
@@ -414,7 +417,7 @@ fn checked_out_worktrees_for(dir: &Path, full_ref: &str) -> Result<Vec<PathBuf>,
     Ok(matched)
 }
 
-fn is_symbolic_ref(dir: &Path, full_ref: &str) -> bool {
+pub(super) fn is_symbolic_ref(dir: &Path, full_ref: &str) -> bool {
     run_git(dir, true, &["symbolic-ref", "--quiet", "--", full_ref]).is_some()
 }
 
@@ -439,12 +442,12 @@ fn build_git_cmd(dir: &Path, read_only: bool, args: &[&str]) -> Command {
     cmd
 }
 
-fn run_git(dir: &Path, read_only: bool, args: &[&str]) -> Option<Vec<u8>> {
+pub(super) fn run_git(dir: &Path, read_only: bool, args: &[&str]) -> Option<Vec<u8>> {
     let out = build_git_cmd(dir, read_only, args).output().ok()?;
     out.status.success().then_some(out.stdout)
 }
 
-fn is_work_tree(dir: &Path) -> bool {
+pub(super) fn is_work_tree(dir: &Path) -> bool {
     run_git(dir, true, &["rev-parse", "--is-inside-work-tree"])
         .is_some_and(|out| String::from_utf8_lossy(&out).trim() == "true")
 }
@@ -456,17 +459,17 @@ fn rev_parse_commit(dir: &Path, rev: &str) -> Option<String> {
     (sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit())).then_some(sha)
 }
 
-fn resolve_ref_commit(dir: &Path, full_ref: &str) -> Option<String> {
+pub(super) fn resolve_ref_commit(dir: &Path, full_ref: &str) -> Option<String> {
     rev_parse_commit(dir, full_ref)
 }
 
-fn symbolic_head(dir: &Path) -> Option<String> {
+pub(super) fn symbolic_head(dir: &Path) -> Option<String> {
     let out = run_git(dir, true, &["symbolic-ref", "--quiet", "HEAD"])?;
     let s = String::from_utf8(out).ok()?.trim().to_owned();
     (!s.is_empty()).then_some(s)
 }
 
-fn worktree_is_dirty(dir: &Path) -> Result<bool, LandingError> {
+pub(super) fn worktree_is_dirty(dir: &Path) -> Result<bool, LandingError> {
     let out = run_git(
         dir,
         true,
@@ -476,7 +479,7 @@ fn worktree_is_dirty(dir: &Path) -> Result<bool, LandingError> {
     Ok(!out.is_empty())
 }
 
-fn is_ancestor(dir: &Path, ancestor: &str, descendant: &str) -> bool {
+pub(super) fn is_ancestor(dir: &Path, ancestor: &str, descendant: &str) -> bool {
     run_git(
         dir,
         true,
