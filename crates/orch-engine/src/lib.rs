@@ -27,6 +27,7 @@ pub mod problem_codes;
 pub mod protected;
 mod pyjson;
 mod pystr;
+pub mod quota;
 pub mod redact;
 pub mod router;
 pub mod sizing;
