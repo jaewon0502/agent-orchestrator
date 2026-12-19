@@ -1,5 +1,8 @@
 //! One local admission point (measure/mac.py, sample_mac with ps disabled).
 //! Rates need a previous point. Process and VM measurements need a ps view.
+//! The point is read from the kernel without starting a process (PORTING.md O2): `reading` gives
+//! the point `parse` got from the text `vm_stat` and `sysctl` print, and `parse` stays as the
+//! reference the tests compare it with.
 
 use crate::admission::MacPoint;
 
@@ -18,85 +21,59 @@ pub fn local() -> Option<MacPoint> {
 
 #[cfg(target_os = "macos")]
 mod host {
-    use std::io::{ErrorKind, Read};
-    use std::os::fd::AsRawFd;
-    use std::process::{Command, Stdio};
-    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+    use std::ffi::CStr;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
-    use super::{MacPoint, parse};
-
-    const KEYS: &[&str] = &[
-        "hw.memsize",
-        "hw.pagesize",
-        "hw.ncpu",
-        "kern.memorystatus_vm_pressure_level",
-        "vm.swapusage",
-        "kern.maxprocperuid",
-        "vm.compressor.segment.total",
-        "vm.compressor.segment.limit",
-        "vm.loadavg",
-    ];
-
-    fn run(exe: &str, args: &[&str], allow_partial: bool) -> Option<String> {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let mut child = Command::new(exe)
-            .args(args)
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
-            .env("LC_ALL", "C")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .ok()?;
-        let mut stdout = child.stdout.take().expect("piped stdout");
-        let mut bytes = Vec::new();
-        let mut block = [0; 4096];
-        // SAFETY: stdout owns this read end of a new pipe. Nonblocking reads
-        // keep the deadline in effect even if a command never closes stdout.
-        if unsafe { libc::fcntl(stdout.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) } != -1 {
-            while Instant::now() < deadline {
-                match stdout.read(&mut block) {
-                    Ok(0) => match child.try_wait() {
-                        Ok(Some(status)) => {
-                            let out = String::from_utf8(bytes).ok()?;
-                            return (status.success() || (allow_partial && !out.trim().is_empty()))
-                                .then_some(out);
-                        }
-                        Ok(None) => {}
-                        Err(_) => break,
-                    },
-                    Ok(n) if bytes.len() + n <= 64 * 1024 => {
-                        bytes.extend_from_slice(&block[..n]);
-                        continue;
-                    }
-                    Err(e)
-                        if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
-                    _ => break,
-                }
-                std::thread::sleep(Duration::from_millis(5));
-            }
-        }
-        let _ = child.kill();
-        let _ = child.wait();
-        None
-    }
+    use super::MacPoint;
+    use super::reading::{self, Reading};
 
     fn disk_free() -> Option<i64> {
         [c"/System/Volumes/Data", c"/"]
             .into_iter()
             .find_map(|path| {
-                let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
-                // SAFETY: path is NUL terminated and stat is writable. Only success
-                // initializes the output. Use available blocks as shutil.disk_usage does.
-                let stat = unsafe {
-                    if libc::statvfs(path.as_ptr(), stat.as_mut_ptr()) != 0 {
-                        return None;
-                    }
-                    stat.assume_init()
-                };
+                // Use available blocks as shutil.disk_usage does.
+                let stat = sys::statvfs(path)?;
                 i64::try_from(u128::from(stat.f_bavail) * u128::from(stat.f_frsize)).ok()
             })
+    }
+
+    /// What `vm_stat` and `sysctl <keys>` would print now, read without starting either.
+    pub(super) fn read() -> Option<Reading> {
+        // vm_stat fails when host_statistics64 does.
+        let vm = sys::vm_statistics()?;
+        // sysctl(8) prints Q and I values signed and IU values unsigned, and nothing for a name
+        // it cannot read. The parser takes only digits.
+        let quad = |name: &CStr| sys::sysctl::<i64>(name).ok().flatten().filter(|&n| n >= 0);
+        let int = |name: &CStr| {
+            sys::sysctl::<i32>(name)
+                .ok()
+                .flatten()
+                .filter(|&n| n >= 0)
+                .map(i64::from)
+        };
+        let uint = |name: &CStr| sys::sysctl::<u32>(name).ok().flatten().map(i64::from);
+        // A struct of another size prints as text the parser rejects, which fails the point.
+        let swap = sys::sysctl::<libc::xsw_usage>(c"vm.swapusage").ok()?;
+        let load = sys::sysctl::<sys::Loadavg>(c"vm.loadavg").ok()?;
+        Some(Reading {
+            page: sys::page_size(),
+            // vm_stat prints "Pages free" as free_count - speculative_count in natural_t.
+            free: vm.free_count.wrapping_sub(vm.speculative_count),
+            speculative: vm.speculative_count,
+            inactive: vm.inactive_count,
+            file_backed: vm.external_page_count,
+            purgeable: vm.purgeable_count,
+            wired: vm.wire_count,
+            occupied: vm.compressor_page_count,
+            memsize: quad(c"hw.memsize"),
+            pressure: int(c"kern.memorystatus_vm_pressure_level"),
+            ncpu: int(c"hw.ncpu"),
+            proc_limit: int(c"kern.maxprocperuid"),
+            segments: uint(c"vm.compressor.segment.total"),
+            segment_limit: uint(c"vm.compressor.segment.limit"),
+            swap: swap.map(|s| (s.xsu_total, s.xsu_used)),
+            load: load.map(|l| (l.ldavg[0], l.fscale)),
+        })
     }
 
     pub(super) fn sample() -> Option<MacPoint> {
@@ -104,14 +81,228 @@ mod host {
             .duration_since(UNIX_EPOCH)
             .ok()?
             .as_secs_f64();
-        let vm = run("/usr/bin/vm_stat", &[], false)?;
-        // sysctl may return nonzero for one unknown oid and print all the rest.
-        let sc = run("/usr/sbin/sysctl", KEYS, true)?;
-        parse::point(ts, &vm, &sc, disk_free())
+        reading::point(ts, &read()?, disk_free())
+    }
+
+    /// Every unsafe call of the sampler, each behind a function that returns plain data.
+    mod sys {
+        use std::ffi::CStr;
+        use std::mem::MaybeUninit;
+
+        unsafe extern "C" {
+            /// <mach/vm_page_size.h>: the kernel page size, which vm_stat prints and the page
+            /// counts are in. vm_page_size can differ (4096 in an x86_64 process under Rosetta).
+            static vm_kernel_page_size: libc::vm_size_t;
+            /// <mach/mach_port.h>, not in libc. ipc_space_t and mach_port_name_t are both
+            /// mach_port_t in user space.
+            fn mach_port_deallocate(
+                task: libc::mach_port_t,
+                name: libc::mach_port_t,
+            ) -> libc::kern_return_t;
+        }
+
+        /// <sys/sysctl.h> `struct loadavg`, the value of vm.loadavg. Not in libc.
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        pub(super) struct Loadavg {
+            /// fixpt_t (u_int32_t), in units of fscale.
+            pub(super) ldavg: [u32; 3],
+            pub(super) fscale: libc::c_long,
+        }
+
+        /// A value for which any bytes of its size are valid.
+        ///
+        /// # Safety
+        ///
+        /// Implement only for integers and `repr(C)` structs of integers.
+        pub(super) unsafe trait Plain: Copy {}
+        // SAFETY: integers, and repr(C) structs of integers (boolean_t is an int).
+        unsafe impl Plain for i32 {}
+        // SAFETY: as above.
+        unsafe impl Plain for u32 {}
+        // SAFETY: as above.
+        unsafe impl Plain for i64 {}
+        // SAFETY: as above.
+        unsafe impl Plain for libc::xsw_usage {}
+        // SAFETY: as above.
+        unsafe impl Plain for Loadavg {}
+
+        /// The value has another size than asked for: sysctl(8) prints text the parser rejects.
+        pub(super) struct Malformed;
+
+        /// One sysctl by name. `Ok(None)` when sysctl(8) would print nothing for it (an unknown
+        /// name or another error).
+        pub(super) fn sysctl<T: Plain>(name: &CStr) -> Result<Option<T>, Malformed> {
+            let mut value = MaybeUninit::<T>::uninit();
+            let mut len = size_of::<T>();
+            // SAFETY: name is NUL terminated and value has room for len bytes. newp is null, so
+            // nothing is set.
+            let rc = unsafe {
+                libc::sysctlbyname(
+                    name.as_ptr(),
+                    value.as_mut_ptr().cast(),
+                    &mut len,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            if rc != 0 {
+                // ENOMEM: the value is larger than T.
+                return match std::io::Error::last_os_error().raw_os_error() {
+                    Some(libc::ENOMEM) => Err(Malformed),
+                    _ => Ok(None),
+                };
+            }
+            if len != size_of::<T>() {
+                return Err(Malformed);
+            }
+            // SAFETY: the kernel wrote all size_of::<T>() bytes, and any bytes are a valid T.
+            Ok(Some(unsafe { value.assume_init() }))
+        }
+
+        /// The kernel page counters vm_stat prints. The kernel rate-limits this call for
+        /// processes that are not platform binaries (xnu `rate_limit_host_statistics`): after
+        /// 2 to 10 calls a second, counted across all such processes, it returns the last
+        /// result, which can be up to a second old. vm_stat is a platform binary and always
+        /// reads fresh counters. The manager measures at most once per `MAC_PERIOD_S` (2 s,
+        /// `Places::sample`) while its samples succeed, so its own calls never reach the limit;
+        /// only other processes polling can make it read a cached answer, and that is at most a
+        /// second old, inside the 2 s period admission already accepts.
+        // libc deprecates its Mach calls in favour of the mach2 crate, which is not a dependency.
+        #[allow(deprecated)]
+        pub(super) fn vm_statistics() -> Option<libc::vm_statistics64> {
+            let mut stat = MaybeUninit::<libc::vm_statistics64>::zeroed();
+            let mut count = libc::HOST_VM_INFO64_COUNT;
+            // SAFETY: count is the size of stat in integer_t, so the kernel writes only inside
+            // it. All zero is a valid vm_statistics64, so fields the kernel leaves are zero (as
+            // in vm_stat). The send right mach_host_self adds is released after use.
+            unsafe {
+                let host = libc::mach_host_self();
+                let kr = libc::host_statistics64(
+                    host,
+                    libc::HOST_VM_INFO64,
+                    stat.as_mut_ptr().cast(),
+                    &mut count,
+                );
+                mach_port_deallocate(libc::mach_task_self(), host);
+                (kr == libc::KERN_SUCCESS).then(|| stat.assume_init())
+            }
+        }
+
+        pub(super) fn page_size() -> usize {
+            // SAFETY: libsystem_kernel sets this integer before main and never changes it.
+            unsafe { vm_kernel_page_size }
+        }
+
+        pub(super) fn statvfs(path: &CStr) -> Option<libc::statvfs> {
+            let mut stat = MaybeUninit::<libc::statvfs>::uninit();
+            // SAFETY: path is NUL terminated and stat is writable. Only success initializes the
+            // output.
+            unsafe {
+                (libc::statvfs(path.as_ptr(), stat.as_mut_ptr()) == 0).then(|| stat.assume_init())
+            }
+        }
     }
 }
 
+/// The values behind one point as the kernel holds them, before `vm_stat` and `sysctl` print
+/// them. `point` gives what `parse::point` gets from that text.
 #[cfg(any(test, target_os = "macos"))]
+mod reading {
+    use super::MacPoint;
+
+    #[derive(Clone, Copy, Debug, Default, PartialEq)]
+    pub(super) struct Reading {
+        /// The page size in vm_stat's header.
+        pub(super) page: usize,
+        /// vm_stat's "Pages free", "Pages speculative", "Pages inactive", "File-backed pages",
+        /// "Pages purgeable", "Pages wired down" and "Pages occupied by compressor".
+        pub(super) free: u32,
+        pub(super) speculative: u32,
+        pub(super) inactive: u32,
+        pub(super) file_backed: u32,
+        pub(super) purgeable: u32,
+        pub(super) wired: u32,
+        pub(super) occupied: u32,
+        /// hw.memsize, kern.memorystatus_vm_pressure_level, hw.ncpu, kern.maxprocperuid,
+        /// vm.compressor.segment.total and vm.compressor.segment.limit. None when sysctl prints
+        /// nothing or something other than digits.
+        pub(super) memsize: Option<i64>,
+        pub(super) pressure: Option<i64>,
+        pub(super) ncpu: Option<i64>,
+        pub(super) proc_limit: Option<i64>,
+        pub(super) segments: Option<i64>,
+        pub(super) segment_limit: Option<i64>,
+        /// vm.swapusage xsu_total and xsu_used, in bytes.
+        pub(super) swap: Option<(u64, u64)>,
+        /// vm.loadavg ldavg[0] and fscale.
+        pub(super) load: Option<(u32, i64)>,
+    }
+
+    fn headroom(r: &Reading, total: i64) -> Option<i64> {
+        let page = i64::try_from(r.page).ok().filter(|&n| n > 0)?;
+        let bytes = |pages: u32| i64::from(pages).checked_mul(page);
+        let compressor = ((total - bytes(r.wired)?) / 2).checked_sub(bytes(r.occupied)?)?;
+        let reclaimable = bytes(r.free)?
+            .checked_add(bytes(r.speculative)?)?
+            .checked_add(bytes(r.purgeable)?)?
+            .checked_add(bytes(r.inactive)?.min(bytes(r.file_backed)?))?;
+        Some(compressor.min(reclaimable))
+    }
+
+    /// `x` as `%.2f` prints it and `str::parse` reads it back. Rust's `{:.2}` rounds the exact
+    /// value half to even, as printf does. sysctl(8) prints swap sizes and load averages so.
+    fn printed(x: f64) -> Option<f64> {
+        format!("{x:.2}").parse().ok()
+    }
+
+    /// sysctl(8) prints a swap size in MiB (`%.2fM`). The parser reads it back in bytes.
+    fn swap_bytes(bytes: u64) -> Option<i64> {
+        let value = printed(bytes as f64 / (1024.0 * 1024.0))? * 1024_f64.powi(2);
+        (value < i64::MAX as f64).then_some(value as i64)
+    }
+
+    pub(super) fn point(ts: f64, r: &Reading, disk_free: Option<i64>) -> Option<MacPoint> {
+        let pressure = match r.pressure {
+            Some(1) => "normal",
+            Some(2) => "warn",
+            Some(4) => "critical",
+            _ => "unknown",
+        };
+        let compressor_ratio = r
+            .segments
+            .zip(r.segment_limit)
+            .filter(|&(_, limit)| limit > 0)
+            .map(|(n, limit)| n as f64 / limit as f64);
+        Some(MacPoint {
+            ts,
+            h: headroom(r, r.memsize?)?,
+            pressure: pressure.into(),
+            swap_used: match r.swap {
+                Some((total, used)) => {
+                    swap_bytes(total)?;
+                    Some(swap_bytes(used)?)
+                }
+                None => None,
+            },
+            compressor_ratio,
+            disk_free,
+            // sysctl(8) prints ldavg[0] / fscale.
+            load1: match r.load {
+                Some((avg, fscale)) => {
+                    Some(printed(f64::from(avg) / fscale as f64).filter(|x| x.is_finite())?)
+                }
+                None => None,
+            },
+            ncpu: r.ncpu,
+            proc_limit: r.proc_limit,
+            ..Default::default()
+        })
+    }
+}
+
+/// The text path the sampler used before it read the kernel directly. Tests compare with it.
+#[cfg(test)]
 mod parse {
     use std::collections::HashMap;
     use std::sync::LazyLock;
@@ -235,6 +426,7 @@ mod parse {
 
 #[cfg(test)]
 mod tests {
+    use super::reading::{self, Reading};
     use super::{MacPoint, parse::point};
 
     // The same synthetic input as tests/test_measure_mac.py. Never inspect a live host.
@@ -291,9 +483,403 @@ mod tests {
         }
     }
 
+    #[test]
+    fn direct_reading_gives_the_parsed_point_of_recorded_outputs() {
+        // The kernel values behind VM and SC. vm_stat prints free_count - speculative_count.
+        let warn = Reading {
+            page: 16384,
+            free: 8000,
+            speculative: 20_000,
+            inactive: 250_000,
+            file_backed: 200_000,
+            purgeable: 100,
+            wired: 500_000,
+            occupied: 900_000,
+            memsize: Some(32 << 30),
+            pressure: Some(2),
+            ncpu: Some(10),
+            proc_limit: Some(4000),
+            segments: Some(400_000),
+            segment_limit: Some(800_000),
+            swap: Some((8192 << 20, 6144 << 20)),
+            load: Some((6 << 11, 1 << 11)),
+        };
+        let disk = Some(101 << 30);
+        assert_eq!(
+            reading::point(1234.5, &warn, disk),
+            point(1234.5, VM, SC, disk)
+        );
+        let intel = Reading {
+            page: 4096,
+            free: 10_000,
+            speculative: 2000,
+            inactive: 400_000,
+            file_backed: 250_000,
+            purgeable: 1000,
+            wired: 300_000,
+            occupied: 300_000,
+            memsize: Some(32 << 30),
+            segment_limit: Some(0),
+            ..Default::default()
+        };
+        let sc = "hw.memsize: 34359738368\nsysctl: unknown oid\nvm.compressor.segment.limit: 0\n";
+        assert_eq!(reading::point(7., &intel, None), point(7., INTEL, sc, None));
+        for broken in [
+            Reading {
+                memsize: None,
+                ..warn
+            },
+            Reading { page: 0, ..warn },
+        ] {
+            assert_eq!(reading::point(1., &broken, None), None);
+        }
+    }
+
+    #[test]
+    fn swap_and_load_round_half_to_even_as_sysctl_prints_them() {
+        // printf("%.2f") prints 0.125, 0.375, 0.625 and 1.125 as 0.12, 0.38, 0.62 and 1.12.
+        let base = Reading {
+            page: 16384,
+            memsize: Some(16 << 30),
+            ..Default::default()
+        };
+        for (fixed, bytes, want) in [
+            (256, 1 << 17, 0.12),
+            (768, 3 << 17, 0.38),
+            (1280, 5 << 17, 0.62),
+            (2304, 9 << 17, 1.12),
+        ] {
+            let r = Reading {
+                swap: Some((1 << 30, bytes)),
+                load: Some((fixed, 2048)),
+                ..base
+            };
+            let p = reading::point(0., &r, None).unwrap();
+            assert_eq!(p.load1, Some(want));
+            assert_eq!(p.swap_used, Some((want * 1024. * 1024.) as i64));
+        }
+    }
+
+    /// The text vm_stat and sysctl print for `r` (system_cmds-1071: `%-35s %16llu.`, `%.2f`).
+    fn printed_by_tools(r: &Reading) -> (String, String) {
+        let mut vm = format!(
+            "Mach Virtual Memory Statistics: (page size of {} bytes)\n",
+            r.page
+        );
+        let counts = [
+            ("Pages free:", r.free),
+            ("Pages active:", 1),
+            ("Pages inactive:", r.inactive),
+            ("Pages speculative:", r.speculative),
+            ("Pages throttled:", 0),
+            ("Pages wired down:", r.wired),
+            ("Pages purgeable:", r.purgeable),
+            ("\"Translation faults\":", 2),
+            ("Pages copy-on-write:", 3),
+            ("Pages zero filled:", 4),
+            ("Pages reactivated:", 5),
+            ("Pages purged:", 6),
+            ("File-backed pages:", r.file_backed),
+            ("Anonymous pages:", 7),
+            ("Pages stored in compressor:", 8),
+            ("Pages occupied by compressor:", r.occupied),
+            ("Decompressions:", 9),
+            ("Compressions:", 10),
+            ("Pageins:", 11),
+            ("Pageouts:", 12),
+            ("Swapins:", 13),
+            ("Swapouts:", 14),
+        ];
+        for (label, n) in counts {
+            vm += &format!("{label:<35} {n:>16}.\n");
+        }
+        let mut sc = String::new();
+        for (key, n) in [
+            ("hw.memsize", r.memsize),
+            ("hw.ncpu", r.ncpu),
+            ("kern.memorystatus_vm_pressure_level", r.pressure),
+            ("kern.maxprocperuid", r.proc_limit),
+            ("vm.compressor.segment.total", r.segments),
+            ("vm.compressor.segment.limit", r.segment_limit),
+        ] {
+            // An unknown name goes to stderr, which the text path did not read.
+            if let Some(n) = n {
+                sc += &format!("{key}: {n}\n");
+            }
+        }
+        if let Some((total, used)) = r.swap {
+            let mib = |bytes: u64| bytes as f64 / (1024.0 * 1024.0);
+            sc += &format!(
+                "vm.swapusage: total = {:.2}M  used = {:.2}M  free = {:.2}M  (encrypted)\n",
+                mib(total),
+                mib(used),
+                mib(total.saturating_sub(used))
+            );
+        }
+        if let Some((avg, fscale)) = r.load {
+            let x = f64::from(avg) / fscale as f64;
+            sc += &format!("vm.loadavg: {{ {x:.2} {x:.2} {x:.2} }}\n");
+        }
+        (vm, sc)
+    }
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+
+        /// Mostly what a Mac holds, sometimes any count.
+        fn pages(&mut self) -> u32 {
+            let n = self.next();
+            (if n.is_multiple_of(8) { n } else { n >> 44 }) as u32
+        }
+
+        /// One in ten absent.
+        fn some<T>(&mut self, value: impl FnOnce(&mut Self) -> T) -> Option<T> {
+            if self.below(10) == 0 {
+                None
+            } else {
+                Some(value(self))
+            }
+        }
+    }
+
+    #[test]
+    fn direct_reading_gives_the_parsed_point_of_what_the_tools_print() {
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        for _ in 0..4000 {
+            let page = [0, 4096, 4096, 16384, 16384, 16384][rng.below(6) as usize];
+            let swap_total = match rng.below(16) {
+                0 => rng.next(),
+                _ => rng.next() >> 28,
+            };
+            let swap_used = match rng.below(2) {
+                0 => rng.below(swap_total / 16384 + 1) * 16384,
+                _ => rng.below(swap_total.saturating_add(1)),
+            };
+            let r = Reading {
+                page,
+                free: rng.pages(),
+                speculative: rng.pages(),
+                inactive: rng.pages(),
+                file_backed: rng.pages(),
+                purgeable: rng.pages(),
+                wired: rng.pages(),
+                occupied: rng.pages(),
+                memsize: rng.some(|r| (r.next() >> 26) as i64),
+                pressure: rng.some(|r| r.below(6) as i64),
+                ncpu: rng.some(|r| r.below(64) as i64),
+                proc_limit: rng.some(|r| r.below(10_000) as i64),
+                segments: rng.some(|r| r.below(1 << 20) as i64),
+                segment_limit: rng.some(|r| [0, r.below(1 << 20) as i64][r.below(2) as usize]),
+                swap: rng.some(|_| (swap_total, swap_used)),
+                load: rng.some(|r| {
+                    let fscale = [2048, 2048, 1000, 0][r.below(4) as usize];
+                    (r.below(1 << 20) as u32, fscale)
+                }),
+            };
+            let (vm, sc) = printed_by_tools(&r);
+            let disk = rng.some(|r| (r.next() >> 1) as i64);
+            assert_eq!(
+                reading::point(5., &r, disk),
+                point(5., &vm, &sc, disk),
+                "{r:?}\n{vm}{sc}"
+            );
+        }
+    }
+
     #[cfg(not(target_os = "macos"))]
     #[test]
     fn unsupported_hosts_provide_no_local_point() {
         assert_eq!(super::local(), None);
+    }
+
+    /// Unlike the tests above, these read the live host: they compare the direct reading with the
+    /// tools it replaced, and check that a sample starts no process.
+    #[cfg(target_os = "macos")]
+    mod live {
+        use std::process::Command;
+        use std::time::Duration;
+
+        use super::super::reading::{self, Reading};
+        use super::super::{host, local, parse};
+
+        /// What the text path asked sysctl for.
+        const KEYS: &[&str] = &[
+            "hw.memsize",
+            "hw.pagesize",
+            "hw.ncpu",
+            "kern.memorystatus_vm_pressure_level",
+            "vm.swapusage",
+            "kern.maxprocperuid",
+            "vm.compressor.segment.total",
+            "vm.compressor.segment.limit",
+            "vm.loadavg",
+        ];
+        /// Pages a count may move while vm_stat starts, reads and exits between two direct reads
+        /// (at most 292 in 8 runs on a 16 GiB Mac under memory pressure).
+        const PAGES: i64 = 512;
+        /// Compressor segments that may be filled or freed meanwhile.
+        const SEGMENTS: i64 = 256;
+        /// Longer than the kernel's host_statistics rate-limit window (one second).
+        const WINDOW: Duration = Duration::from_millis(1100);
+
+        /// A vm_stat label and the same count in the direct reading.
+        type Count = (&'static str, fn(&Reading) -> u32);
+
+        fn printed(exe: &str, args: &[&str]) -> String {
+            let out = Command::new(exe)
+                .args(args)
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+                .env("LC_ALL", "C")
+                .output()
+                .unwrap();
+            String::from_utf8(out.stdout).unwrap()
+        }
+
+        fn sysctl_number(sc: &str, key: &str) -> Option<i64> {
+            sc.lines()
+                .find_map(|line| line.strip_prefix(key)?.strip_prefix(": "))
+                .and_then(|value| value.parse().ok())
+        }
+
+        fn vm_stat_number(vm: &str, label: &str) -> i64 {
+            vm.lines()
+                .find_map(|line| line.strip_prefix(label))
+                .and_then(|value| value.trim().strip_suffix('.')?.parse().ok())
+                .unwrap_or_else(|| panic!("no {label} in {vm}"))
+        }
+
+        fn outside(what: &str, text: i64, [before, after]: [i64; 2], slack: i64) -> Option<String> {
+            (text < before.min(after) - slack || text > before.max(after) + slack)
+                .then(|| format!("{what} {text}: direct {before} then {after}, slack {slack}"))
+        }
+
+        #[test]
+        fn direct_reading_agrees_with_vm_stat_and_sysctl() {
+            let counts: [Count; 7] = [
+                ("Pages free:", |r| r.free),
+                ("Pages speculative:", |r| r.speculative),
+                ("Pages inactive:", |r| r.inactive),
+                ("File-backed pages:", |r| r.file_backed),
+                ("Pages purgeable:", |r| r.purgeable),
+                ("Pages wired down:", |r| r.wired),
+                ("Pages occupied by compressor:", |r| r.occupied),
+            ];
+            let mut off = Vec::new();
+            let mut compared = false;
+            // Moving values may jump while the tools run; a wrong mapping fails every try.
+            for _ in 0..5 {
+                // Start a new window so the direct reads get fresh counters, not the kernel's
+                // cached copy (see sys::vm_statistics). Equal counts mean the cache answered.
+                std::thread::sleep(WINDOW);
+                let before = host::read().expect("direct reading");
+                let vm = printed("/usr/bin/vm_stat", &[]);
+                let sc = printed("/usr/sbin/sysctl", KEYS);
+                let after = host::read().expect("direct reading");
+                let page = vm
+                    .split_once("page size of ")
+                    .and_then(|(_, rest)| rest.split_once(" bytes")?.0.parse().ok());
+                for r in [&before, &after] {
+                    assert_eq!(Some(r.page), page, "{vm}");
+                    for (key, value) in [
+                        ("hw.memsize", r.memsize),
+                        ("hw.ncpu", r.ncpu),
+                        ("kern.maxprocperuid", r.proc_limit),
+                        ("vm.compressor.segment.limit", r.segment_limit),
+                    ] {
+                        assert_eq!(value, sysctl_number(&sc, key), "{key} in {sc}");
+                    }
+                }
+                if counts
+                    .iter()
+                    .all(|(_, count)| count(&before) == count(&after))
+                {
+                    continue;
+                }
+                compared = true;
+                off.clear();
+                for (label, count) in counts {
+                    let direct = [count(&before), count(&after)].map(i64::from);
+                    off.extend(outside(label, vm_stat_number(&vm, label), direct, PAGES));
+                }
+                off.extend(outside(
+                    "vm.compressor.segment.total",
+                    sysctl_number(&sc, "vm.compressor.segment.total").unwrap(),
+                    [&before, &after].map(|r| r.segments.unwrap()),
+                    SEGMENTS,
+                ));
+                let text = parse::point(0., &vm, &sc, None).expect("parsed point");
+                let [b, a] = [&before, &after].map(|r| reading::point(0., r, None).unwrap());
+                let page = i64::try_from(before.page).unwrap();
+                off.extend(outside("h", text.h, [b.h, a.h], PAGES * page));
+                let swap = [b.swap_used.unwrap(), a.swap_used.unwrap()];
+                off.extend(outside("swap_used", text.swap_used.unwrap(), swap, 0));
+                // The load average changes every 5 seconds and pressure rarely: one read sees it.
+                if text.load1 != b.load1 && text.load1 != a.load1 {
+                    off.push(format!(
+                        "load1 {:?}: direct {:?} then {:?}",
+                        text.load1, b.load1, a.load1
+                    ));
+                }
+                if text.pressure != b.pressure && text.pressure != a.pressure {
+                    off.push(format!(
+                        "pressure {}: direct {} then {}",
+                        text.pressure, b.pressure, a.pressure
+                    ));
+                }
+                if off.is_empty() {
+                    return;
+                }
+            }
+            if !compared {
+                // Another process polls host_statistics64 (a monitoring agent, say): the
+                // environment, not the mapping. The static values were still checked.
+                eprintln!("the kernel cache answered every try: moving values not compared");
+                return;
+            }
+            panic!(
+                "direct reading disagrees with vm_stat and sysctl:\n{}",
+                off.join("\n")
+            );
+        }
+
+        /// Rerun in a child that may not create processes (`ulimit -u 0`, then exec): if a sample
+        /// started one, it would fail there and the sample would be None.
+        #[test]
+        fn a_sample_starts_no_process() {
+            const CHILD: &str = "ORCH_SAMPLE_NO_PROCESSES";
+            if std::env::var_os(CHILD).is_some() {
+                let err = Command::new("/usr/bin/true").status().unwrap_err();
+                assert_eq!(err.raw_os_error(), Some(libc::EAGAIN), "{err}");
+                assert!(local().is_some());
+                return;
+            }
+            let test = module_path!().split_once("::").unwrap().1;
+            let out = Command::new("/bin/sh")
+                .args(["-c", r#"ulimit -S -u 0 && exec "$@""#, "sh"])
+                .arg(std::env::current_exe().unwrap())
+                .args(["--exact", &format!("{test}::a_sample_starts_no_process")])
+                .args(["--nocapture", "--test-threads=1"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && stdout.contains("test result: ok. 1 passed"),
+                "{stdout}{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
     }
 }
