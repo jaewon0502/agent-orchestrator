@@ -1,0 +1,897 @@
+//! Safe, bounded git diff views and diff statistics for `ux_query("diff")` and
+//! `FailureDiagnosis.diff` (DESIGN.md §27.10).
+//!
+//! Every git invocation runs in an isolated environment (`env_clear()`,
+//! `GIT_OPTIONAL_LOCKS=0`, `GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null`,
+//! `-c core.hooksPath=/dev/null`, `--no-ext-diff`, `--no-textconv`, `--literal-pathspecs`)
+//! so untrusted repository config, `.gitattributes` textconv drivers, magic pathspecs, or
+//! polluted parent `GIT_*` variables can neither execute commands nor widen a path filter.
+//! Hunk output is stripped of ANSI/control sequences, redacted for secrets, tagged
+//! `TextOrigin::Worker` (`tainted = true`), and capped per-file and overall so the response
+//! stays well inside the human-socket wire limit.
+
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::io::{self, Read};
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+use orch_contract::{DiffFile, DiffView, DisplayText, TextOrigin};
+
+use crate::clean::strip_controls;
+use crate::redact::redact;
+
+/// Maximum files included in a [`DiffView`].
+pub const MAX_FILES: usize = 64;
+/// Maximum UTF-8 bytes kept in one [`DiffFile::hunks`].
+pub const MAX_FILE_HUNK_BYTES: usize = 16 * 1024;
+/// Maximum UTF-8 bytes kept across all [`DiffFile::hunks`] in one [`DiffView`].
+pub const MAX_TOTAL_HUNK_BYTES: usize = 128 * 1024;
+/// Extra raw header slack read from `git diff` before truncating one file's stream.
+const RAW_HEADER_SLACK: usize = 16 * 1024;
+/// Maximum bytes read from `git` stderr for diagnostics.
+const MAX_STDERR_BYTES: usize = 4 * 1024;
+
+/// Size budgets applied while building a [`DiffView`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DiffLimits {
+    pub max_files: usize,
+    pub max_file_hunk_bytes: usize,
+    pub max_total_hunk_bytes: usize,
+}
+
+impl Default for DiffLimits {
+    fn default() -> Self {
+        Self {
+            max_files: MAX_FILES,
+            max_file_hunk_bytes: MAX_FILE_HUNK_BYTES,
+            max_total_hunk_bytes: MAX_TOTAL_HUNK_BYTES,
+        }
+    }
+}
+
+/// Summary counts for a diff range or working tree.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DiffStat {
+    pub files_changed: usize,
+    pub added: i64,
+    pub removed: i64,
+}
+
+/// Why a diff could not be produced.
+#[derive(Debug)]
+pub enum DiffError {
+    InvalidPath,
+    InvalidRevision(&'static str),
+    GitFailed { op: &'static str, detail: String },
+    Io(io::Error),
+}
+
+impl fmt::Display for DiffError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidPath => f.write_str("invalid relative path filter"),
+            Self::InvalidRevision(msg) => f.write_str(msg),
+            Self::GitFailed { op, detail } => write!(f, "git {op} failed: {detail}"),
+            Self::Io(err) => err.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for DiffError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<io::Error> for DiffError {
+    fn from(err: io::Error) -> Self {
+        Self::Io(err)
+    }
+}
+
+/// Repo-relative POSIX path validation matching `orch-tui` (`link::valid_relative_path`):
+/// no control characters, no empty segments (rejecting leading/trailing `/` or `//`), and no
+/// `.` or `..` traversal segments.
+#[must_use]
+pub fn valid_relative_path(path: &str) -> bool {
+    !path.chars().any(char::is_control)
+        && path.split('/').all(|part| !matches!(part, "" | "." | ".."))
+}
+
+/// Build a [`DiffView`] between commits `base` and `head` inside `repo`, optionally restricted
+/// to one exact repo-relative file `path`, using the default size budgets.
+///
+/// # Errors
+/// Returns [`DiffError`] when `path` is invalid, `base` or `head` does not resolve to a
+/// commit in `repo`, or git fails.
+pub fn diff_view(
+    repo: &Path,
+    base: &str,
+    head: &str,
+    path: Option<&str>,
+) -> Result<DiffView, DiffError> {
+    diff_view_with_limits(repo, base, head, path, DiffLimits::default())
+}
+
+/// Like [`diff_view`], with explicit size budgets.
+///
+/// # Errors
+/// Returns [`DiffError`] when `path` is invalid, `base` or `head` does not resolve to a
+/// commit in `repo`, or git fails.
+pub fn diff_view_with_limits(
+    repo: &Path,
+    base: &str,
+    head: &str,
+    path: Option<&str>,
+    limits: DiffLimits,
+) -> Result<DiffView, DiffError> {
+    if let Some(filter) = path
+        && !valid_relative_path(filter)
+    {
+        return Err(DiffError::InvalidPath);
+    }
+    let base_rev = resolve_commit(repo, base)?;
+    let head_rev = resolve_commit(repo, head)?;
+
+    // Always run rename detection (-M) over the full commit pair before filtering to `path`
+    // so a single-path query preserves rename status, stats, and `old_path` for blob hunks.
+    let name_status_args = [
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-color",
+        "-M",
+        "--name-status",
+        "-z",
+        &base_rev.full,
+        &head_rev.full,
+    ];
+    let numstat_args = [
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-color",
+        "-M",
+        "--numstat",
+        "-z",
+        &base_rev.full,
+        &head_rev.full,
+    ];
+
+    let name_status_raw = run_git_bytes(repo, "diff --name-status", &name_status_args)?;
+    let numstat_raw = run_git_bytes(repo, "diff --numstat", &numstat_args)?;
+
+    let (parsed_status, status_skipped) = parse_name_status(&name_status_raw);
+    let stats_map = parse_numstat(&numstat_raw);
+
+    let mut view_truncated = path.is_none() && status_skipped;
+    let mut seen = HashSet::new();
+    let mut selected = Vec::new();
+    for entry in parsed_status {
+        if let Some(filter) = path
+            && entry.path != filter
+        {
+            continue;
+        }
+        if !seen.insert(entry.path.clone()) {
+            continue;
+        }
+        if selected.len() >= limits.max_files {
+            view_truncated = true;
+            break;
+        }
+        selected.push(entry);
+    }
+
+    let mut remaining_total = limits.max_total_hunk_bytes;
+    let mut files = Vec::with_capacity(selected.len());
+    for entry in selected {
+        let stat = stats_map.get(&entry.path).copied().unwrap_or(NumStatEntry {
+            added: 0,
+            removed: 0,
+            binary: false,
+        });
+        let (hunks, file_truncated) =
+            if stat.binary || (stat.added == 0 && stat.removed == 0 && entry.old_path.is_some()) {
+                (DisplayText::new("", TextOrigin::Worker), false)
+            } else if remaining_total == 0 {
+                view_truncated = true;
+                let mut empty = DisplayText::new("", TextOrigin::Worker);
+                empty.truncated = true;
+                (empty, true)
+            } else {
+                let cap = limits.max_file_hunk_bytes.min(remaining_total);
+                let (raw_bytes, raw_truncated) = fetch_file_diff(
+                    repo,
+                    &base_rev.full,
+                    &head_rev.full,
+                    entry.old_path.as_deref(),
+                    &entry.path,
+                    cap.saturating_add(RAW_HEADER_SLACK),
+                )?;
+                let raw_text = String::from_utf8_lossy(&raw_bytes);
+                let hunk_slice = extract_hunks(&raw_text);
+                let normalized = hunk_slice.replace("\r\n", "\n").replace('\r', "\n");
+                let cleaned = redact(&strip_controls(&normalized));
+                let (text, cut) = truncate_utf8(&cleaned, cap);
+                let truncated = cut || raw_truncated;
+                if truncated {
+                    view_truncated = true;
+                }
+                remaining_total = remaining_total.saturating_sub(text.len());
+                let mut dt = DisplayText::new(text, TextOrigin::Worker);
+                dt.truncated = truncated;
+                (dt, truncated)
+            };
+        files.push(DiffFile {
+            path: entry.path,
+            status: entry.status.to_owned(),
+            added: stat.added,
+            removed: stat.removed,
+            hunks,
+            truncated: file_truncated,
+        });
+    }
+
+    Ok(DiffView {
+        base_short: base_rev.short,
+        head_short: head_rev.short,
+        files,
+        truncated: view_truncated,
+    })
+}
+
+/// Summary diff statistics between commits `base` and `head`.
+///
+/// # Errors
+/// Returns [`DiffError`] if `base` or `head` cannot be resolved or git fails.
+pub fn diff_stats(repo: &Path, base: &str, head: &str) -> Result<DiffStat, DiffError> {
+    let base_rev = resolve_commit(repo, base)?;
+    let head_rev = resolve_commit(repo, head)?;
+    let raw = run_git_bytes(
+        repo,
+        "diff --numstat",
+        &[
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "-M",
+            "--numstat",
+            "-z",
+            &base_rev.full,
+            &head_rev.full,
+        ],
+    )?;
+    Ok(summarize_numstat(&raw))
+}
+
+/// Summary diff statistics between commit `base` and the current working tree in `repo`.
+///
+/// # Errors
+/// Returns [`DiffError`] if `base` cannot be resolved or git fails.
+pub fn worktree_diff_stats(repo: &Path, base: &str) -> Result<DiffStat, DiffError> {
+    let base_rev = resolve_commit(repo, base)?;
+    let raw = run_git_bytes(
+        repo,
+        "diff --numstat",
+        &[
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "-M",
+            "--numstat",
+            "-z",
+            &base_rev.full,
+        ],
+    )?;
+    Ok(summarize_numstat(&raw))
+}
+
+struct ResolvedCommit {
+    full: String,
+    short: String,
+}
+
+fn resolve_commit(repo: &Path, rev: &str) -> Result<ResolvedCommit, DiffError> {
+    if rev.is_empty() || rev.chars().any(char::is_control) {
+        return Err(DiffError::InvalidRevision(
+            "revision must be non-empty and contain no control characters",
+        ));
+    }
+    let commit_spec = format!("{rev}^{{commit}}");
+    let full_raw = run_git_bytes(
+        repo,
+        "rev-parse",
+        &["rev-parse", "--verify", "--end-of-options", &commit_spec],
+    )
+    .map_err(|_| DiffError::InvalidRevision("revision does not name a commit"))?;
+    let full = String::from_utf8(full_raw)
+        .map_err(|_| DiffError::InvalidRevision("non-utf8 commit oid"))?
+        .trim()
+        .to_owned();
+    if full.len() < 7 || !full.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(DiffError::InvalidRevision("invalid commit oid"));
+    }
+    let short_raw = run_git_bytes(
+        repo,
+        "rev-parse --short",
+        &[
+            "rev-parse",
+            "--short=7",
+            "--verify",
+            "--end-of-options",
+            &full,
+        ],
+    )?;
+    let short = String::from_utf8(short_raw)
+        .map_err(|_| DiffError::InvalidRevision("non-utf8 short commit oid"))?
+        .trim()
+        .to_owned();
+    if short.is_empty() {
+        return Err(DiffError::InvalidRevision("empty short commit oid"));
+    }
+    Ok(ResolvedCommit { full, short })
+}
+
+struct NameStatusEntry {
+    status: &'static str,
+    old_path: Option<String>,
+    path: String,
+}
+
+#[derive(Clone, Copy)]
+struct NumStatEntry {
+    added: i64,
+    removed: i64,
+    binary: bool,
+}
+
+fn map_status(raw: &str) -> &'static str {
+    match raw.as_bytes().first().copied() {
+        Some(b'A') => "added",
+        Some(b'D') => "deleted",
+        Some(b'R') => "renamed",
+        Some(b'C') => "copied",
+        _ => "modified",
+    }
+}
+
+fn parse_name_status(raw: &[u8]) -> (Vec<NameStatusEntry>, bool) {
+    let mut out = Vec::new();
+    let mut skipped = false;
+    let mut tokens = raw.split(|&b| b == 0);
+    while let Some(status_bytes) = tokens.next() {
+        if status_bytes.is_empty() {
+            break;
+        }
+        let Ok(status_str) = std::str::from_utf8(status_bytes) else {
+            skipped = true;
+            break;
+        };
+        let is_pair = matches!(status_str.as_bytes().first(), Some(b'R' | b'C'));
+        let status = map_status(status_str);
+        if is_pair {
+            let (Some(old_b), Some(new_b)) = (tokens.next(), tokens.next()) else {
+                skipped = true;
+                break;
+            };
+            let (Ok(old_s), Ok(new_s)) = (std::str::from_utf8(old_b), std::str::from_utf8(new_b))
+            else {
+                skipped = true;
+                continue;
+            };
+            if !valid_relative_path(old_s) || !valid_relative_path(new_s) {
+                skipped = true;
+                continue;
+            }
+            out.push(NameStatusEntry {
+                status,
+                old_path: Some(old_s.to_owned()),
+                path: new_s.to_owned(),
+            });
+        } else {
+            let Some(path_b) = tokens.next() else {
+                skipped = true;
+                break;
+            };
+            let Ok(path_s) = std::str::from_utf8(path_b) else {
+                skipped = true;
+                continue;
+            };
+            if !valid_relative_path(path_s) {
+                skipped = true;
+                continue;
+            }
+            out.push(NameStatusEntry {
+                status,
+                old_path: None,
+                path: path_s.to_owned(),
+            });
+        }
+    }
+    (out, skipped)
+}
+
+fn parse_numstat(raw: &[u8]) -> HashMap<String, NumStatEntry> {
+    let mut map = HashMap::new();
+    let mut tokens = raw.split(|&b| b == 0);
+    while let Some(rec) = tokens.next() {
+        if rec.is_empty() {
+            break;
+        }
+        let mut parts = rec.splitn(3, |&b| b == b'\t');
+        let (Some(add_b), Some(del_b), Some(path_b)) = (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        let (Ok(add_s), Ok(del_s)) = (std::str::from_utf8(add_b), std::str::from_utf8(del_b))
+        else {
+            continue;
+        };
+        let entry = if add_s == "-" && del_s == "-" {
+            NumStatEntry {
+                added: 0,
+                removed: 0,
+                binary: true,
+            }
+        } else {
+            let added = add_s.parse::<i64>().unwrap_or(0).max(0);
+            let removed = del_s.parse::<i64>().unwrap_or(0).max(0);
+            NumStatEntry {
+                added,
+                removed,
+                binary: false,
+            }
+        };
+        let dest_bytes = if path_b.is_empty() {
+            // Rename/copy record: `<add>\t<del>\t\0<old>\0<new>\0`.
+            let _old = tokens.next();
+            match tokens.next() {
+                Some(new_b) => new_b,
+                None => break,
+            }
+        } else {
+            path_b
+        };
+        if let Ok(dest) = std::str::from_utf8(dest_bytes) {
+            map.insert(dest.to_owned(), entry);
+        }
+    }
+    map
+}
+
+fn summarize_numstat(raw: &[u8]) -> DiffStat {
+    let map = parse_numstat(raw);
+    let mut stat = DiffStat {
+        files_changed: map.len(),
+        added: 0,
+        removed: 0,
+    };
+    for entry in map.values() {
+        stat.added = stat.added.saturating_add(entry.added);
+        stat.removed = stat.removed.saturating_add(entry.removed);
+    }
+    stat
+}
+
+fn extract_hunks(raw_diff: &str) -> &str {
+    for (idx, line) in line_starts(raw_diff) {
+        if line.starts_with("@@ ") {
+            return &raw_diff[idx..];
+        }
+    }
+    ""
+}
+
+fn line_starts(s: &str) -> impl Iterator<Item = (usize, &str)> {
+    let mut offset = 0usize;
+    s.split_inclusive('\n').map(move |line| {
+        let start = offset;
+        offset += line.len();
+        (start, line)
+    })
+}
+
+fn truncate_utf8(text: &str, max_bytes: usize) -> (&str, bool) {
+    if text.len() <= max_bytes {
+        return (text, false);
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    (&text[..end], true)
+}
+
+fn git_cmd(repo: &Path) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.env_clear();
+    for key in ["PATH", "HOME", "TMPDIR", "USER", "LOGNAME"] {
+        if let Ok(val) = std::env::var(key) {
+            cmd.env(key, val);
+        }
+    }
+    cmd.env("LC_ALL", "C")
+        .env("LANG", "C")
+        .env("TZ", "UTC")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null");
+    cmd.arg("-C").arg(repo).args([
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "diff.external=",
+        "-c",
+        "diff.mnemonicPrefix=false",
+        "-c",
+        "diff.noprefix=false",
+        "-c",
+        "core.quotepath=false",
+    ]);
+    cmd
+}
+
+fn run_git_bytes(repo: &Path, op: &'static str, args: &[&str]) -> Result<Vec<u8>, DiffError> {
+    let out = git_cmd(repo).args(args).output()?;
+    if !out.status.success() {
+        let detail = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        return Err(DiffError::GitFailed { op, detail });
+    }
+    Ok(out.stdout)
+}
+
+fn fetch_file_diff(
+    repo: &Path,
+    base_sha: &str,
+    head_sha: &str,
+    old_path: Option<&str>,
+    path: &str,
+    max_raw_bytes: usize,
+) -> Result<(Vec<u8>, bool), DiffError> {
+    let mut cmd = git_cmd(repo);
+    if let Some(old) = old_path {
+        // Blob-to-blob diff avoids ambiguity if `old` was replaced by a new file in `head`.
+        let old_spec = format!("{base_sha}:{old}");
+        let new_spec = format!("{head_sha}:{path}");
+        cmd.args([
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "--unified=3",
+            &old_spec,
+            &new_spec,
+        ]);
+    } else {
+        cmd.args([
+            "--literal-pathspecs",
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "--no-renames",
+            "--unified=3",
+            base_sha,
+            head_sha,
+            "--",
+            path,
+        ]);
+    }
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut stdout = child.stdout.take().expect("piped stdout");
+    let mut stderr = child.stderr.take().expect("piped stderr");
+
+    let (buf, truncated, err_bytes) = std::thread::scope(|s| {
+        let stderr_reader = s.spawn(move || {
+            let mut err = Vec::new();
+            let _ = (&mut stderr)
+                .take(MAX_STDERR_BYTES as u64)
+                .read_to_end(&mut err);
+            err
+        });
+        let mut buf = Vec::new();
+        let limit = u64::try_from(max_raw_bytes.saturating_add(1)).unwrap_or(u64::MAX);
+        let read_res = (&mut stdout).take(limit).read_to_end(&mut buf);
+        drop(stdout);
+        let truncated = buf.len() > max_raw_bytes;
+        if truncated {
+            buf.truncate(max_raw_bytes);
+            let _ = child.kill();
+        }
+        let status = child.wait();
+        let err_bytes = stderr_reader.join().unwrap_or_default();
+        (
+            read_res.and_then(|_| status.map(|st| (buf, st))),
+            truncated,
+            err_bytes,
+        )
+    });
+
+    let (buf, status) = buf?;
+    if !truncated && !status.success() {
+        let detail = String::from_utf8_lossy(&err_bytes).trim().to_owned();
+        return Err(DiffError::GitFailed {
+            op: "diff (file)",
+            detail,
+        });
+    }
+    Ok((buf, truncated))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+
+    fn git(repo: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .env("GIT_AUTHOR_NAME", "test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    }
+
+    fn init_repo() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        git(dir.path(), &["init", "-b", "main"]);
+        git(dir.path(), &["config", "user.name", "test"]);
+        git(dir.path(), &["config", "user.email", "test@example.com"]);
+        dir
+    }
+
+    #[test]
+    fn diff_view_covers_added_modified_deleted_renamed_binary_and_literal_paths() {
+        let dir = init_repo();
+        let repo = dir.path();
+        fs::create_dir_all(repo.join("src")).unwrap();
+        fs::write(repo.join("src/app.rs"), "fn main() {\n    let x = 1;\n}\n").unwrap();
+        fs::write(
+            repo.join("src/old.rs"),
+            "pub fn helper() -> i32 {\n    let a = 1;\n    let b = 2;\n    a + b\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.join("src/pure_old.rs"),
+            "pub const VERSION: u32 = 1;\n",
+        )
+        .unwrap();
+        fs::write(repo.join("src/drop.txt"), "remove me\n").unwrap();
+        git(repo, &["add", "."]);
+        git(repo, &["commit", "-m", "base"]);
+        let base = git(repo, &["rev-parse", "HEAD"]);
+
+        // Modify, rename with edit, pure rename, delete, add binary, and add a glob-metacharacter path.
+        fs::write(
+            repo.join("src/app.rs"),
+            "fn main() {\n    let x = 2;\n    let y: Vec<i32> = vec![x];\n}\n",
+        )
+        .unwrap();
+        fs::remove_file(repo.join("src/old.rs")).unwrap();
+        fs::write(
+            repo.join("src/moved.rs"),
+            "pub fn helper() -> i32 {\n    let a = 1;\n    let b = 2;\n    a + b\n}\npub fn extra() -> i32 { 2 }\n",
+        )
+        .unwrap();
+        fs::rename(repo.join("src/pure_old.rs"), repo.join("src/pure_moved.rs")).unwrap();
+        fs::remove_file(repo.join("src/drop.txt")).unwrap();
+        fs::write(repo.join("src/img.bin"), [0u8, 1, 2, 0, 255, 128]).unwrap();
+        fs::write(repo.join("src/a[1]*.txt"), "literal path\n").unwrap();
+        git(repo, &["add", "-A"]);
+        git(repo, &["commit", "-m", "head"]);
+        let head = git(repo, &["rev-parse", "HEAD"]);
+
+        let view = diff_view(repo, &base, &head, None).unwrap();
+        assert_eq!(view.base_short, &base[..7]);
+        assert_eq!(view.head_short, &head[..7]);
+        assert!(!view.truncated);
+
+        let by_path: HashMap<&str, &DiffFile> =
+            view.files.iter().map(|f| (f.path.as_str(), f)).collect();
+        let app = by_path["src/app.rs"];
+        assert_eq!(app.status, "modified");
+        assert_eq!((app.added, app.removed), (2, 1));
+        assert_eq!(app.hunks.origin, TextOrigin::Worker);
+        assert!(app.hunks.tainted);
+        assert!(app.hunks.text.starts_with("@@ "));
+        assert!(app.hunks.text.contains("Vec<i32>"));
+
+        let moved = by_path["src/moved.rs"];
+        assert_eq!(moved.status, "renamed");
+        assert_eq!((moved.added, moved.removed), (1, 0));
+        assert!(moved.hunks.text.contains("+pub fn extra()"));
+
+        let pure_moved = by_path["src/pure_moved.rs"];
+        assert_eq!(pure_moved.status, "renamed");
+        assert_eq!((pure_moved.added, pure_moved.removed), (0, 0));
+        assert!(pure_moved.hunks.text.is_empty());
+
+        // Single-path queries for renamed files (both pure rename and rename+edit) must
+        // match the full diff entry in status, added, removed, and hunks.
+        let single_moved = diff_view(repo, &base, &head, Some("src/moved.rs")).unwrap();
+        assert_eq!(single_moved.files, vec![moved.clone()]);
+        assert!(!single_moved.truncated);
+
+        let single_pure = diff_view(repo, &base, &head, Some("src/pure_moved.rs")).unwrap();
+        assert_eq!(single_pure.files, vec![pure_moved.clone()]);
+        assert!(!single_pure.truncated);
+
+        let dropped = by_path["src/drop.txt"];
+        assert_eq!(dropped.status, "deleted");
+        assert_eq!((dropped.added, dropped.removed), (0, 1));
+
+        let bin = by_path["src/img.bin"];
+        assert_eq!(bin.status, "added");
+        assert_eq!((bin.added, bin.removed), (0, 0));
+        assert!(bin.hunks.text.is_empty());
+
+        // Literal path filter matches only the exact file, never expanding globs or directories.
+        let filtered = diff_view(repo, &base, &head, Some("src/a[1]*.txt")).unwrap();
+        assert_eq!(filtered.files.len(), 1);
+        assert_eq!(filtered.files[0].path, "src/a[1]*.txt");
+
+        let dir_only = diff_view(repo, &base, &head, Some("src")).unwrap();
+        assert!(dir_only.files.is_empty());
+
+        // diff_stats matches total counts.
+        let stats = diff_stats(repo, &base, &head).unwrap();
+        assert_eq!(stats.files_changed, 6);
+        assert_eq!(stats.added, 4);
+        assert_eq!(stats.removed, 2);
+    }
+
+    #[test]
+    fn diff_view_redacts_secrets_strips_ansi_ignores_ext_diff_and_truncates() {
+        let dir = init_repo();
+        let repo = dir.path();
+        fs::write(repo.join(".gitattributes"), "*.txt diff=evil\n").unwrap();
+        fs::write(repo.join("a.txt"), "init\n").unwrap();
+        fs::write(repo.join("b.txt"), "init\n").unwrap();
+        git(repo, &["add", "."]);
+        git(repo, &["commit", "-m", "base"]);
+        let base = git(repo, &["rev-parse", "HEAD"]);
+
+        // Configure hostile external diff and textconv in repo config + .gitattributes: must be ignored.
+        let sentinel = repo.join("ext-diff-ran");
+        let textconv_sentinel = repo.join("textconv-ran");
+        git(
+            repo,
+            &[
+                "config",
+                "diff.external",
+                &format!("touch {}", sentinel.display()),
+            ],
+        );
+        git(
+            repo,
+            &[
+                "config",
+                "diff.evil.textconv",
+                &format!("touch {} && cat", textconv_sentinel.display()),
+            ],
+        );
+
+        let fake_secret = format!("sk-ant-api03-{}", "A".repeat(40));
+        fs::write(
+            repo.join("a.txt"),
+            format!(
+                "\x1b[31mred\x1b[0m\ntoken={fake_secret}\n{}\n",
+                "x".repeat(500)
+            ),
+        )
+        .unwrap();
+        fs::write(repo.join("b.txt"), format!("{}\n", "y".repeat(500))).unwrap();
+        git(repo, &["add", "."]);
+        git(repo, &["commit", "-m", "head"]);
+        let head = git(repo, &["rev-parse", "HEAD"]);
+
+        let view = diff_view_with_limits(
+            repo,
+            &base,
+            &head,
+            None,
+            DiffLimits {
+                max_files: 10,
+                max_file_hunk_bytes: 200,
+                max_total_hunk_bytes: 250,
+            },
+        )
+        .unwrap();
+        assert!(!sentinel.exists(), "diff.external must never execute");
+        assert!(
+            !textconv_sentinel.exists(),
+            "diff.<driver>.textconv must never execute"
+        );
+        assert!(view.truncated);
+        assert_eq!(view.files.len(), 2);
+        assert!(!view.files[0].hunks.text.contains(&fake_secret));
+        assert!(!view.files[0].hunks.text.contains('\x1b'));
+        assert!(view.files[0].hunks.text.len() <= 200);
+        assert!(view.files[0].truncated);
+        assert!(view.files[0].hunks.truncated);
+        assert!(view.files[1].hunks.text.len() <= 50);
+        assert!(view.files[1].truncated);
+
+        // Max files limit truncates cleanly.
+        let capped = diff_view_with_limits(
+            repo,
+            &base,
+            &head,
+            None,
+            DiffLimits {
+                max_files: 1,
+                ..DiffLimits::default()
+            },
+        )
+        .unwrap();
+        assert!(capped.truncated);
+        assert_eq!(capped.files.len(), 1);
+    }
+
+    #[test]
+    fn diff_view_rejects_bad_paths_and_revisions_and_tracks_worktree_stats() {
+        let dir = init_repo();
+        let repo = dir.path();
+        fs::write(repo.join("f.txt"), "one\ntwo\n").unwrap();
+        git(repo, &["add", "."]);
+        git(repo, &["commit", "-m", "base"]);
+        let base = git(repo, &["rev-parse", "HEAD"]);
+
+        for bad in [
+            "",
+            "/abs",
+            "../escape",
+            "a/../b",
+            "a/./b",
+            "a//b",
+            "a\nb",
+            "a\0b",
+        ] {
+            assert!(matches!(
+                diff_view(repo, &base, &base, Some(bad)),
+                Err(DiffError::InvalidPath)
+            ));
+        }
+        for bad_rev in ["", "--output=/tmp/evil", "deadbeefdeadbeef", "HEAD\n"] {
+            assert!(matches!(
+                diff_view(repo, bad_rev, &base, None),
+                Err(DiffError::InvalidRevision(_))
+            ));
+        }
+
+        fs::write(repo.join("f.txt"), "one\nchanged\nthree\n").unwrap();
+        let wt = worktree_diff_stats(repo, &base).unwrap();
+        assert_eq!(
+            wt,
+            DiffStat {
+                files_changed: 1,
+                added: 2,
+                removed: 1,
+            }
+        );
+    }
+}
