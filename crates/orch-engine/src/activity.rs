@@ -11,10 +11,13 @@ use orch_harness::{Event, EventBody, RateStatus, ToolUse};
 
 use crate::redact::redact;
 
-/// Maximum UTF-8 bytes kept in [`ActivityLine::object`].
+/// Maximum UTF-8 bytes kept in non-command [`ActivityLine::object`] values (e.g. file paths).
 pub const MAX_OBJECT_BYTES: usize = 160;
-/// Seconds without a worker event before a worker verb transitions to [`ActivityVerb::Idle`].
-pub const IDLE_THRESHOLD_S: u64 = 30;
+/// Maximum Unicode scalar values kept in shell command [`ActivityLine::object`] values (DESIGN.md §26.2).
+pub const MAX_COMMAND_CHARS: usize = 40;
+/// Seconds without a worker event before a worker verb transitions to [`ActivityVerb::Idle`]
+/// (strictly greater than 60 s per DESIGN.md §26.2).
+pub const IDLE_THRESHOLD_S: u64 = 60;
 
 /// Classify a normalized tool invocation from any supported CLI harness (`claude`, `agy`, `codex`)
 /// into a contract [`ActivityVerb`] and optional raw object string (path, pattern, or command).
@@ -89,19 +92,162 @@ pub fn classify_tool_use(tool: &ToolUse) -> (ActivityVerb, Option<String>) {
 }
 
 fn looks_like_test_command(cmd: &str) -> bool {
-    let lower = cmd.to_ascii_lowercase();
-    lower.contains("pytest")
-        || lower.contains("cargo test")
-        || lower.contains("cargo nextest")
-        || lower.contains("vitest")
-        || lower.contains("jest")
-        || lower.contains("npm test")
-        || lower.contains("npm run test")
-        || lower.contains("pnpm test")
-        || lower.contains("yarn test")
-        || lower.contains("go test")
-        || lower.contains("unittest")
-        || lower.contains("playwright test")
+    let clean = strip_terminal_controls(cmd);
+    let Some(first_line) = clean.lines().map(str::trim).find(|l| !l.is_empty()) else {
+        return false;
+    };
+    split_shell_segments(first_line)
+        .into_iter()
+        .any(|segment| segment_matches_test_runner(&segment))
+}
+
+fn split_shell_segments(line: &str) -> Vec<String> {
+    let mut segments = Vec::new();
+    let mut cur = String::new();
+    let mut chars = line.chars().peekable();
+    let mut quote: Option<char> = None;
+    while let Some(ch) = chars.next() {
+        if let Some(q) = quote {
+            if ch == '\\' && q == '"' {
+                cur.push(ch);
+                if let Some(next) = chars.next() {
+                    cur.push(next);
+                }
+            } else {
+                if ch == q {
+                    quote = None;
+                }
+                cur.push(ch);
+            }
+            continue;
+        }
+        match ch {
+            '\'' | '"' => {
+                quote = Some(ch);
+                cur.push(ch);
+            }
+            ';' => {
+                if !cur.trim().is_empty() {
+                    segments.push(std::mem::take(&mut cur));
+                }
+            }
+            '&' if chars.peek() == Some(&'&') => {
+                chars.next();
+                if !cur.trim().is_empty() {
+                    segments.push(std::mem::take(&mut cur));
+                }
+            }
+            '|' => {
+                if chars.peek() == Some(&'|') {
+                    chars.next();
+                }
+                if !cur.trim().is_empty() {
+                    segments.push(std::mem::take(&mut cur));
+                }
+            }
+            _ => cur.push(ch),
+        }
+    }
+    if !cur.trim().is_empty() {
+        segments.push(cur);
+    }
+    segments
+}
+
+fn tokenize_argv(segment: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut chars = segment.chars().peekable();
+    let mut quote: Option<char> = None;
+    while let Some(ch) = chars.next() {
+        if let Some(q) = quote {
+            if ch == '\\' && q == '"' {
+                if let Some(next) = chars.next() {
+                    cur.push(next);
+                }
+            } else if ch == q {
+                quote = None;
+            } else {
+                cur.push(ch);
+            }
+            continue;
+        }
+        match ch {
+            '\'' | '"' => quote = Some(ch),
+            c if c.is_whitespace() => {
+                if !cur.is_empty() {
+                    tokens.push(std::mem::take(&mut cur));
+                }
+            }
+            _ => cur.push(ch),
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    tokens
+}
+
+fn is_env_assignment(token: &str) -> bool {
+    let Some((key, _)) = token.split_once('=') else {
+        return false;
+    };
+    !key.is_empty()
+        && key.chars().enumerate().all(|(i, c)| {
+            c == '_' || (i == 0 && c.is_ascii_alphabetic()) || (i > 0 && c.is_ascii_alphanumeric())
+        })
+}
+
+fn segment_matches_test_runner(segment: &str) -> bool {
+    let tokens = tokenize_argv(segment);
+    let mut idx = 0;
+    while idx < tokens.len() {
+        let tok = &tokens[idx];
+        if is_env_assignment(tok) || tok == "env" {
+            idx += 1;
+            continue;
+        }
+        break;
+    }
+    let rest = &tokens[idx..];
+    if rest.is_empty() {
+        return false;
+    }
+    let bin = rest[0]
+        .rsplit('/')
+        .next()
+        .unwrap_or(rest[0].as_str())
+        .to_ascii_lowercase();
+    let mut normalized: Vec<String> = Vec::with_capacity(rest.len());
+    normalized.push(bin);
+    for arg in &rest[1..] {
+        normalized.push(arg.to_ascii_lowercase());
+    }
+    let refs: Vec<&str> = normalized.iter().map(String::as_str).collect();
+
+    for (_, prefixes) in crate::cards::RUNNER_PREFIXES {
+        for prefix in *prefixes {
+            if refs.len() >= prefix.len() && &refs[..prefix.len()] == *prefix {
+                return true;
+            }
+        }
+    }
+
+    const EXTRA_PREFIXES: &[&[&str]] = &[
+        &["cargo", "test"],
+        &["python", "-m", "unittest"],
+        &["python3", "-m", "unittest"],
+        &["npm", "test"],
+        &["npm", "run", "test"],
+        &["pnpm", "test"],
+        &["pnpm", "run", "test"],
+        &["yarn", "test"],
+        &["playwright", "test"],
+        &["npx", "playwright", "test"],
+    ];
+    EXTRA_PREFIXES
+        .iter()
+        .any(|prefix| refs.len() >= prefix.len() && &refs[..prefix.len()] == *prefix)
 }
 
 /// Strip terminal control/escape sequences, redact secrets, keep the first non-empty line, and
@@ -125,6 +271,27 @@ pub fn sanitize_object(raw: &str) -> Option<DisplayText> {
     } else {
         false
     };
+    Some(DisplayText {
+        text,
+        origin: TextOrigin::Worker,
+        tainted: true,
+        truncated,
+    })
+}
+
+/// Strip terminal control/escape sequences, redact secrets, keep the first non-empty line, and
+/// cap to the first [`MAX_COMMAND_CHARS`] characters (DESIGN.md §26.2).
+#[must_use]
+pub fn sanitize_command(raw: &str) -> Option<DisplayText> {
+    let stripped = strip_terminal_controls(raw);
+    let redacted = redact(&stripped);
+    let first_line = redacted
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())?;
+    let mut chars = first_line.chars();
+    let text: String = chars.by_ref().take(MAX_COMMAND_CHARS).collect();
+    let truncated = chars.next().is_some();
     Some(DisplayText {
         text,
         origin: TextOrigin::Worker,
@@ -214,7 +381,13 @@ impl ActivityTracker {
             EventBody::ToolUse(tool) => {
                 let (verb, raw_obj) = classify_tool_use(tool);
                 entry.verb = verb;
-                entry.object = raw_obj.as_deref().and_then(sanitize_object);
+                entry.object = raw_obj.as_deref().and_then(|raw| {
+                    if matches!(verb, ActivityVerb::Testing | ActivityVerb::Running) {
+                        sanitize_command(raw)
+                    } else {
+                        sanitize_object(raw)
+                    }
+                });
                 entry.stage = None;
                 entry.tool_calls = entry.tool_calls.saturating_add(1);
             }
@@ -291,7 +464,7 @@ impl ActivityTracker {
                 | ActivityVerb::Running
                 | ActivityVerb::Thinking
         );
-        let verb = if is_worker_verb && idle_s >= IDLE_THRESHOLD_S {
+        let verb = if is_worker_verb && idle_s > IDLE_THRESHOLD_S {
             ActivityVerb::Idle
         } else {
             entry.verb
@@ -358,9 +531,9 @@ mod tests {
         assert_eq!(line2.verb, ActivityVerb::Testing);
         assert_eq!(line2.tool_calls, 2);
         let obj = &line2.object.as_ref().unwrap().text;
-        assert!(obj.contains("cargo test"));
+        assert!(obj.chars().count() <= MAX_COMMAND_CHARS);
         assert!(!obj.contains("sk-ant-api03-AAAAAAAAAAAAAAAAAAAA"));
-        assert!(!obj.contains("\x1b"));
+        assert!(!obj.contains('\x1b'));
 
         // Mismatched attempt_id is ignored.
         tracker.record_harness_event(
@@ -374,13 +547,80 @@ mod tests {
             ActivityVerb::Testing
         );
 
-        // After IDLE_THRESHOLD_S without events, worker verb surfaces as Idle.
-        let idle = tracker
-            .snapshot_line("C00001", NOW + 5.0 + (IDLE_THRESHOLD_S as f64) + 2.0)
-            .unwrap();
-        assert_eq!(idle.verb, ActivityVerb::Idle);
-        assert_eq!(idle.idle_s, IDLE_THRESHOLD_S + 2);
-        assert_eq!(idle.tool_calls, 2);
+        // Idle boundary per §26.2: strictly greater than 60s (30s and 60s stay Testing; 61s is Idle).
+        let at_30 = tracker.snapshot_line("C00001", NOW + 5.0 + 30.0).unwrap();
+        assert_eq!(at_30.verb, ActivityVerb::Testing);
+        assert_eq!(at_30.idle_s, 30);
+
+        let at_60 = tracker.snapshot_line("C00001", NOW + 5.0 + 60.0).unwrap();
+        assert_eq!(at_60.verb, ActivityVerb::Testing);
+        assert_eq!(at_60.idle_s, 60);
+
+        let at_61 = tracker.snapshot_line("C00001", NOW + 5.0 + 61.0).unwrap();
+        assert_eq!(at_61.verb, ActivityVerb::Idle);
+        assert_eq!(at_61.idle_s, 61);
+        assert_eq!(at_61.tool_calls, 2);
+    }
+
+    #[test]
+    fn distinguishes_runner_prefix_and_caps_command_display_to_40_chars() {
+        let mut tracker = ActivityTracker::new();
+        tracker.start_attempt("C00003", "A3", NOW);
+
+        // Non-runner commands mentioning "pytest" stay Running, not Testing.
+        for cmd in ["echo pytest", "cat pytest.ini", "rg pytest src/"] {
+            let (verb, _) = classify_tool_use(&ToolUse {
+                id: None,
+                name: "Bash".into(),
+                input: json!({"command": cmd}),
+            });
+            assert_eq!(
+                verb,
+                ActivityVerb::Running,
+                "command {cmd:?} must be Running"
+            );
+        }
+
+        // Actual runner prefixes (including env prefix and chained cd) classify as Testing.
+        for cmd in [
+            "pytest -q tests/test_api.py",
+            "python3 -m pytest -q",
+            "cd sub && cargo nextest run",
+            "API=sk-ant-api03-AAAAAAAAAAAAAAAAAAAA cargo test -q",
+        ] {
+            let (verb, _) = classify_tool_use(&ToolUse {
+                id: None,
+                name: "Bash".into(),
+                input: json!({"command": cmd}),
+            });
+            assert_eq!(
+                verb,
+                ActivityVerb::Testing,
+                "command {cmd:?} must be Testing"
+            );
+        }
+
+        // Command display is redacted first, then truncated to 40 chars.
+        let long_cmd =
+            "pytest tests/very_long_directory_name/test_something_extremely_verbose.py -k foo";
+        tracker.record_harness_event(
+            "C00003",
+            "A3",
+            &Event::new(
+                "claude",
+                EventBody::ToolUse(ToolUse {
+                    id: Some("t3".into()),
+                    name: "Bash".into(),
+                    input: json!({"command": long_cmd}),
+                }),
+            ),
+            NOW + 1.0,
+        );
+        let line = tracker.snapshot_line("C00003", NOW + 2.0).unwrap();
+        assert_eq!(line.verb, ActivityVerb::Testing);
+        let obj = line.object.as_ref().unwrap();
+        assert_eq!(obj.text.chars().count(), 40);
+        assert!(obj.truncated);
     }
 
     #[test]
