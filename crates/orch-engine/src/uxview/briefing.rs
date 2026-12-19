@@ -354,6 +354,9 @@ pub fn generate_goal_done_briefing(
     let checks_passed = count_passed_checks_for_goal(conn, goal_id)?;
     let proof =
         load_bundle(conn, ProofSelector::Goal(goal_id, None))?.filter(|b| b.card_id.is_none());
+    if proof.as_ref().is_some_and(bundle_has_required_failure) {
+        return Ok(None);
+    }
     let landing = derive_landing_state(conn, goal_id)?;
     let verify_share = compute_verify_share(conn, Some(goal_id), verify_share_target)?;
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -500,6 +503,8 @@ pub fn generate_away_briefing(
             && m1.created_at >= since_at
             && m1.created_at <= now
             && m1.card_id.is_none()
+            && !m1.artifacts.is_empty()
+            && !bundle_has_required_failure(&m1)
             && let Ok(target) = TargetRef::new(Kind::Goal, &goal.id)
         {
             items.push(BriefItem {
@@ -660,21 +665,32 @@ fn compute_verify_share(
         }
     };
     let mut verify_tokens: i64 = 0;
-    let mut total_tokens: i64 = 0;
+    let mut build_tokens: i64 = 0;
     for (role_tag, tokens) in totals {
-        if tokens > 0 {
-            total_tokens = total_tokens.saturating_add(tokens);
-            if matches!(
-                role_tag.as_deref(),
-                Some("test" | "verify" | "judge" | "proof")
-            ) {
+        if tokens <= 0 {
+            continue;
+        }
+        match role_tag.as_deref() {
+            Some("verify" | "proof" | "sweep" | "premise" | "arena") => {
                 verify_tokens = verify_tokens.saturating_add(tokens);
             }
+            Some("build" | "plan") => {
+                build_tokens = build_tokens.saturating_add(tokens);
+            }
+            _ => {}
         }
     }
+    let total_tokens = verify_tokens.saturating_add(build_tokens);
     #[allow(clippy::cast_precision_loss)]
     let actual = (total_tokens > 0).then(|| (verify_tokens as f64) / (total_tokens as f64));
     Ok(VerifyShare { target, actual })
+}
+
+fn bundle_has_required_failure(bundle: &ProofBundle) -> bool {
+    bundle
+        .artifacts
+        .iter()
+        .any(|a| a.required && (a.status != "pass" || a.flaky))
 }
 
 fn plain_label(key: MessageKey) -> PlainMessageRef {
@@ -886,5 +902,152 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn required_proof_failure_blocks_m1_preview_and_goal_done_while_optional_fail_passes() {
+        let (_dir, mut conn) = setup_db();
+        let msg_json = serde_json::to_string(&MessageRef {
+            key: MessageKey::BriefItemM1Preview,
+            args: BTreeMap::new(),
+            text_args: BTreeMap::new(),
+        })
+        .unwrap();
+        let insert_bundle = |conn: &mut Connection,
+                             id: &str,
+                             at: f64,
+                             req: i64,
+                             status: &str,
+                             flaky: i64| {
+            orch_store::write(conn, |tx| {
+                tx.execute(
+                    "INSERT INTO proof_bundles (id, goal_id, card_id, milestone, sha, playbook, \
+                         unexercised_json, created_at) \
+                         VALUES (?1, 'G3', NULL, 'M1', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', \
+                                 'feature', '[]', ?2)",
+                    (id, at),
+                )?;
+                tx.execute(
+                    "INSERT INTO proof_artifacts (bundle_id, proof_id, kind, title_json, how_json, \
+                         required, status, flaky, sha, created_at) \
+                         VALUES (?1, 'p1', 'cli_transcript', ?2, ?2, \
+                                 ?3, ?4, ?5, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', ?6)",
+                    (id, &msg_json, req, status, flaky, at),
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        };
+
+        // 1. Required artifact failed -> blocks M1Preview in away briefing AND blocks goal_done.
+        insert_bundle(&mut conn, "PB1", NOW - 20.0, 1, "fail", 0);
+        assert!(
+            generate_goal_done_briefing(&mut conn, "G3", 0.7, NOW)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            v4::get_goal_v4_meta(&conn, "G3").unwrap().unwrap().phase,
+            "running"
+        );
+        let away_fail = generate_away_briefing(&mut conn, NOW - 30.0, 0.7, NOW).unwrap();
+        assert!(
+            away_fail.is_none(),
+            "failed required M1 proof must not emit M1Preview"
+        );
+
+        // 2. Required artifact flaky -> also blocks M1Preview and goal_done.
+        insert_bundle(&mut conn, "PB2", NOW - 10.0, 1, "pass", 1);
+        assert!(
+            generate_goal_done_briefing(&mut conn, "G3", 0.7, NOW + 1.0)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            generate_away_briefing(&mut conn, NOW - 15.0, 0.7, NOW + 1.0)
+                .unwrap()
+                .is_none()
+        );
+
+        // 3. Passing required + failing optional -> allowed for both M1Preview and goal_done.
+        insert_bundle(&mut conn, "PB3", NOW + 2.0, 1, "pass", 0);
+        orch_store::write(&mut conn, |tx| {
+            tx.execute(
+                "INSERT INTO proof_artifacts (bundle_id, proof_id, kind, title_json, how_json, \
+                 required, status, flaky, sha, created_at) \
+                 VALUES ('PB3', 'p2', 'cli_transcript', ?1, ?1, \
+                         0, 'fail', 0, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', ?2)",
+                (&msg_json, NOW + 2.0),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let away_ok = generate_away_briefing(&mut conn, NOW + 1.5, 0.7, NOW + 3.0)
+            .unwrap()
+            .expect("optional failure allows M1Preview");
+        assert!(
+            away_ok
+                .items
+                .iter()
+                .any(|it| it.kind == BriefItemKind::Todo(TodoKind::M1Preview))
+        );
+        let done_ok = generate_goal_done_briefing(&mut conn, "G3", 0.7, NOW + 4.0)
+            .unwrap()
+            .expect("optional failure allows goal_done");
+        assert!(done_ok.proof.is_some());
+        assert_eq!(
+            v4::get_goal_v4_meta(&conn, "G3").unwrap().unwrap().phase,
+            "briefing"
+        );
+    }
+
+    #[test]
+    fn verify_share_counts_only_verify_and_build_tags_per_spec() {
+        let (_dir, mut conn) = setup_db();
+        orch_store::write(&mut conn, |tx| {
+            tx.execute(
+                "INSERT INTO attempts (id, card_id, lineage_id, role, offering_id, host_id, \
+                 base_sha, start_tree, started_at, outcome) \
+                 VALUES ('A1', 'C00001', 'L1', 'build', 'claude', 'local', 'a', 'b', ?1, 'succeeded')",
+                [NOW - 80.0],
+            )?;
+            // Only excluded tags -> actual must be None.
+            tx.execute(
+                "INSERT INTO ledger (ts, attempt_id, offering_id, tokens_in, tokens_out, role_tag) \
+                 VALUES (?1, 'A1', 'claude', 500, 0, 'other_misc')",
+                [NOW - 70.0],
+            )?;
+            tx.execute(
+                "INSERT INTO ledger (ts, attempt_id, offering_id, tokens_in, tokens_out, role_tag) \
+                 VALUES (?1, 'A1', 'claude', 200, 0, NULL)",
+                [NOW - 69.0],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        let excluded_only = compute_verify_share(&conn, Some("G3"), 0.7).unwrap();
+        assert_eq!(excluded_only.actual, None);
+
+        // Add sweep=70 + build=30 -> 70 / (70 + 30) = 0.7 (excluded tags ignored from denominator).
+        orch_store::write(&mut conn, |tx| {
+            tx.execute(
+                "INSERT INTO ledger (ts, attempt_id, offering_id, tokens_in, tokens_out, role_tag) \
+                 VALUES (?1, 'A1', 'claude', 50, 20, 'sweep')",
+                [NOW - 60.0],
+            )?;
+            tx.execute(
+                "INSERT INTO ledger (ts, attempt_id, offering_id, tokens_in, tokens_out, role_tag) \
+                 VALUES (?1, 'A1', 'claude', 20, 10, 'build')",
+                [NOW - 59.0],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        let goal_share = compute_verify_share(&conn, Some("G3"), 0.7).unwrap();
+        assert!((goal_share.actual.unwrap() - 0.7).abs() < 1e-9);
+        let global_share = compute_verify_share(&conn, None, 0.7).unwrap();
+        assert!((global_share.actual.unwrap() - 0.7).abs() < 1e-9);
     }
 }
