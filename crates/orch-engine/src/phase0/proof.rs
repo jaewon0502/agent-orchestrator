@@ -11,6 +11,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{Read, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -613,6 +614,7 @@ pub fn m1_preview_ready(conn: &Connection, goal_id: &str) -> Result<bool, StoreE
     Ok(bundle_gate_passed(&bundle))
 }
 
+#[derive(Debug)]
 struct CliExecution {
     exit_code: i64,
     stdout: String,
@@ -707,14 +709,24 @@ fn run_one_cli_step(
 
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
-    let (out_tx, out_rx) = std::sync::mpsc::sync_channel(1);
-    let (err_tx, err_rx) = std::sync::mpsc::sync_channel(1);
-    thread::spawn(move || {
-        let _ = out_tx.send(read_bounded_stream(stdout_pipe, MAX_CLI_CAPTURE_BYTES));
-    });
-    thread::spawn(move || {
-        let _ = err_tx.send(read_bounded_stream(stderr_pipe, MAX_CLI_CAPTURE_BYTES));
-    });
+    let stdout_buf = Arc::new(Mutex::new(Vec::new()));
+    let stderr_buf = Arc::new(Mutex::new(Vec::new()));
+    let (out_done_tx, out_done_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let (err_done_tx, err_done_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    {
+        let buf = Arc::clone(&stdout_buf);
+        thread::spawn(move || {
+            read_bounded_stream_into(stdout_pipe, MAX_CLI_CAPTURE_BYTES, &buf);
+            let _ = out_done_tx.send(());
+        });
+    }
+    {
+        let buf = Arc::clone(&stderr_buf);
+        thread::spawn(move || {
+            read_bounded_stream_into(stderr_pipe, MAX_CLI_CAPTURE_BYTES, &buf);
+            let _ = err_done_tx.send(());
+        });
+    }
 
     let mut timed_out = false;
     let status = loop {
@@ -732,15 +744,11 @@ fn run_one_cli_step(
         }
     };
 
-    let drain_grace = Duration::from_millis(200);
-    let out_wait = deadline
-        .saturating_duration_since(Instant::now())
-        .min(drain_grace);
-    let stdout_bytes = out_rx.recv_timeout(out_wait).unwrap_or_default();
-    let err_wait = deadline
-        .saturating_duration_since(Instant::now())
-        .min(drain_grace);
-    let stderr_bytes = err_rx.recv_timeout(err_wait).unwrap_or_default();
+    let grace_deadline = (Instant::now() + Duration::from_millis(200)).min(deadline);
+    let _ = out_done_rx.recv_timeout(grace_deadline.saturating_duration_since(Instant::now()));
+    let _ = err_done_rx.recv_timeout(grace_deadline.saturating_duration_since(Instant::now()));
+    let stdout_bytes = stdout_buf.lock().map(|g| g.clone()).unwrap_or_default();
+    let stderr_bytes = stderr_buf.lock().map(|g| g.clone()).unwrap_or_default();
     let stdout = String::from_utf8_lossy(&stdout_bytes).into_owned();
     let stderr = String::from_utf8_lossy(&stderr_bytes).into_owned();
     let exit_code = if timed_out {
@@ -764,22 +772,22 @@ fn run_one_cli_step(
     }
 }
 
-fn read_bounded_stream(pipe: Option<impl Read>, limit: usize) -> Vec<u8> {
+fn read_bounded_stream_into(pipe: Option<impl Read>, limit: usize, out: &Mutex<Vec<u8>>) {
     let Some(mut pipe) = pipe else {
-        return Vec::new();
+        return;
     };
-    let mut out = Vec::new();
     let mut buf = [0u8; 4096];
     while let Ok(n) = pipe.read(&mut buf) {
         if n == 0 {
             break;
         }
-        let room = limit.saturating_sub(out.len());
-        if room > 0 {
-            out.extend_from_slice(&buf[..n.min(room)]);
+        if let Ok(mut guard) = out.lock() {
+            let room = limit.saturating_sub(guard.len());
+            if room > 0 {
+                guard.extend_from_slice(&buf[..n.min(room)]);
+            }
         }
     }
-    out
 }
 
 fn resolve_proof_cwd(work_dir: &Path, rel_cwd: &str) -> Option<PathBuf> {
@@ -1724,7 +1732,8 @@ mod tests {
             started.elapsed()
         );
 
-        // 2. Child that spawns a background process inheriting stdout/stderr returns within bounded time.
+        // 2. Child that spawns a background process inheriting stdout/stderr returns within
+        // bounded time AND preserves already-written stdout evidence.
         let cmd_bg = CommandSpec {
             argv: vec![
                 "sh".into(),
@@ -1736,13 +1745,99 @@ mod tests {
             timeout_s: 2,
             display: "bg".into(),
         };
+        let expect_bg = orch_contract::ProofExpect {
+            http: Vec::new(),
+            dom: Vec::new(),
+            exit_code: Some(0),
+            stdout_contains: vec!["bg_ok".into()],
+            metric_check: None,
+            limits: None,
+        };
         let started2 = Instant::now();
-        let exec2 = run_one_cli_step(&work_dir, &cmd_bg, None, &expect);
+        let exec2 = run_one_cli_step(&work_dir, &cmd_bg, None, &expect_bg);
         assert!(!exec2.timed_out);
+        assert!(
+            exec2.passed,
+            "expected inherited-pipe child to pass: {exec2:?}"
+        );
+        assert!(
+            exec2.stdout.contains("bg_ok"),
+            "expected stdout to preserve bg_ok, got {:?}",
+            exec2.stdout
+        );
         assert!(
             started2.elapsed() < Duration::from_secs(4),
             "grandchild pipe leak hung too long: {:?}",
             started2.elapsed()
+        );
+
+        // 3. Full run_cli_proofs preserves FIRST_OUTPUT in stored proof text even when a
+        // background child keeps stdout open past the post-exit drain grace window.
+        let state_root = tmp.path().join("state");
+        let mut conn = Connection::open_in_memory().unwrap();
+        orch_store::migrate(&mut conn).unwrap();
+        seed_goal_and_card(&mut conn);
+        let steps_bg = vec![ProofStep {
+            proof_id: "bg-marker".into(),
+            kind: ProofKind::CliTranscript,
+            path: ProofPath::Success,
+            area: None,
+            command: Some(CommandSpec {
+                argv: vec![
+                    "sh".into(),
+                    "-c".into(),
+                    "echo FIRST_OUTPUT; (sleep 1) & exit 0".into(),
+                ],
+                cwd: ".".into(),
+                env: Vec::new(),
+                timeout_s: 10,
+                display: "echo FIRST_OUTPUT; (sleep 1) & exit 0".into(),
+            }),
+            route: None,
+            ui: Vec::new(),
+            stdin: None,
+            transitions: Vec::new(),
+            expect: orch_contract::ProofExpect {
+                http: Vec::new(),
+                dom: Vec::new(),
+                exit_code: Some(0),
+                stdout_contains: vec!["FIRST_OUTPUT".into()],
+                metric_check: None,
+                limits: None,
+            },
+            required: true,
+        }];
+        let started3 = Instant::now();
+        let outcome = run_cli_proofs(
+            &mut conn,
+            &CliProofRunRequest {
+                bundle_id: "pb-bg-1",
+                goal_id: "G1",
+                card_id: None,
+                milestone: Milestone::M1,
+                sha: "3333333",
+                playbook: PlaybookKind::Feature,
+                state_root: &state_root,
+                work_dir: &work_dir,
+                steps: &steps_bg,
+                now: 300.0,
+            },
+        )
+        .unwrap();
+        assert!(
+            started3.elapsed() < Duration::from_secs(4),
+            "run_cli_proofs hung waiting for background grandchild: {:?}",
+            started3.elapsed()
+        );
+        assert!(outcome.passed, "expected run_cli_proofs to pass");
+        assert_eq!(outcome.bundle.artifacts.len(), 1);
+        assert_eq!(outcome.bundle.artifacts[0].status, "pass");
+        let text =
+            load_proof_text(&conn, &state_root, &outcome.bundle.artifacts[0].artifact_id).unwrap();
+        assert!(
+            text.text.contains("FIRST_OUTPUT"),
+            "saved proof text missing FIRST_OUTPUT: {:?}",
+            text.text
         );
     }
 }
