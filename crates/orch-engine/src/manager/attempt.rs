@@ -82,6 +82,41 @@ impl Engine<'_> {
         card: &str,
         bind: impl FnMut(&Offering) -> bool,
     ) -> Result<Option<Claim>> {
+        let Some((cards, _)) = self.claimable(git, card)? else {
+            return Ok(None);
+        };
+        Ok(match self.issue_worker(cards, Some(card), None, bind)? {
+            Scheduled::Issued(inputs) => Some(Claim {
+                git: Arc::clone(git),
+                inputs,
+                stop: AtomicU8::new(0),
+            }),
+            Scheduled::Idle | Scheduled::Held => None,
+        })
+    }
+
+    /// Whether [`Self::claim_worker`] would take `card` as far as admission now. It asks the
+    /// claim's own questions, in the same code, and stops before the two steps that may
+    /// write: admission, which also needs a fresh measurement, and the attempt's
+    /// preparation, which may hold the card. A resident asks first, so that only a card
+    /// that may start pays for the integrity check and the measurement before its claim;
+    /// the claim then asks again. True promises nothing: admission, a hold or a busy seat
+    /// may still keep the card waiting.
+    pub(super) fn may_claim(&mut self, git: &Arc<Canonical>, card: &str) -> Result<bool> {
+        let Some((cards, index)) = self.claimable(git, card)? else {
+            return Ok(false);
+        };
+        Ok(self.route(&cards, &cards[index])?.is_some())
+    }
+
+    /// The claim's questions about `card` alone: the repository, the stops and the pause,
+    /// the card's state, dependencies and goal, and no attempt of it running. They write
+    /// nothing. The cards and the index of this one, when it may be claimed.
+    fn claimable(
+        &mut self,
+        git: &Arc<Canonical>,
+        card: &str,
+    ) -> Result<Option<(Arc<[Card]>, usize)>> {
         self.check_repo()?;
         if !std::ptr::eq(self.git, git.as_ref()) {
             return Err(Error::Invalid("claim repository mismatch"));
@@ -91,12 +126,13 @@ impl Engine<'_> {
             return Ok(None);
         }
         let cards = self.cards()?;
-        let Some(c) = cards
+        let Some(index) = cards
             .iter()
-            .find(|c| c.id == card && c.state == CardState::Ready)
+            .position(|c| c.id == card && c.state == CardState::Ready)
         else {
             return Ok(None);
         };
+        let c = &cards[index];
         if !rules::deps_ready(c, &cards)
             || !read::get_goal(self.conn, &c.goal_id)?
                 .is_some_and(|g| g.repo_id == self.repo && g.state == "active")
@@ -106,14 +142,7 @@ impl Engine<'_> {
         {
             return Ok(None);
         }
-        Ok(match self.issue_worker(cards, Some(card), None, bind)? {
-            Scheduled::Issued(inputs) => Some(Claim {
-                git: Arc::clone(git),
-                inputs,
-                stop: AtomicU8::new(0),
-            }),
-            Scheduled::Idle | Scheduled::Held => None,
-        })
+        Ok(Some((cards, index)))
     }
 
     fn issue_worker(
@@ -130,64 +159,7 @@ impl Engine<'_> {
             .collect();
         ready.sort_by(|(_, a), (_, b)| a.created_at.total_cmp(&b.created_at).then(a.id.cmp(&b.id)));
         for (index, card) in ready {
-            if !self.due(&card.id)
-                || cards.iter().any(|c| {
-                    // The state first: most cards are merged, and the glob test is not cheap.
-                    matches!(
-                        c.state,
-                        CardState::Running
-                            | CardState::Checking
-                            | CardState::RedCheck
-                            | CardState::Judging
-                            | CardState::Queued
-                            | CardState::Merging
-                    ) && (c.lineage_id == card.lineage_id
-                        || c.spec.owns_paths.iter().any(|p| {
-                            card.spec
-                                .owns_paths
-                                .iter()
-                                .any(|q| crate::protected::globs_may_overlap(p, q, true))
-                        }))
-                })
-            {
-                continue;
-            }
-            let Some(lin) = read::get_lineage(self.conn, &card.lineage_id)? else {
-                continue;
-            };
-            if lin.held {
-                continue;
-            }
-            let retry = work::get_card_retry(self.conn, &card.id)?.unwrap_or_default();
-            if retry.not_before > self.now() {
-                continue;
-            }
-            let mut routes: Vec<_> = self
-                .offerings
-                .iter()
-                .filter(|o| {
-                    self.available(o)
-                        && !retry.blocked_vendors.contains(&o.model_vendor)
-                        && (card.spec.kind != CardKind::Build
-                            || self.verifiers.iter().any(|v| {
-                                self.available(v) && !router::same_model(&o.model, &v.model)
-                            }))
-                })
-                .cloned()
-                .collect();
-            if card.spec.kind == CardKind::Build
-                && let Some(a) = &card.spec.acceptance
-                && let Some(author) = last_success(self.conn, &a.card)?
-                && routes.iter().any(|o| o.id != author.offering_id)
-            {
-                routes.retain(|o| o.id != author.offering_id);
-            }
-            // When both preferences cannot hold, avoid the test author first.
-            if routes.iter().any(|o| !retry.avoid.contains(&o.id)) {
-                routes.retain(|o| !retry.avoid.contains(&o.id));
-            }
-            let ladder = router::effort_ladder(&routes, card.spec.size_planned);
-            let Some((o, effort)) = router::ladder_step(&ladder, lin.strikes as usize) else {
+            let Some((o, effort)) = self.route(&cards, card)? else {
                 continue;
             };
             // The requested id is an assertion about the normal scheduler's
@@ -199,12 +171,77 @@ impl Engine<'_> {
             if !self.may_start_worker(peak)? {
                 break;
             }
-            match self.attempt(index, &cards, o, effort.as_deref(), &mut bind)? {
+            match self.attempt(index, &cards, &o, effort.as_deref(), &mut bind)? {
                 Scheduled::Idle => continue,
                 issued => return Ok(issued),
             }
         }
         Ok(Scheduled::Idle)
+    }
+
+    /// The route and effort the scheduler gives the Ready `card` now, or None while it
+    /// waits: on a retry delay or a stop of it, behind a busy card of its lineage or of
+    /// overlapping paths, on a held lineage, or for want of an available route. It writes
+    /// nothing, so [`Self::may_claim`] can ask it too.
+    fn route(&self, cards: &[Card], card: &Card) -> Result<Option<(Offering, Option<String>)>> {
+        if !self.due(&card.id)
+            || cards.iter().any(|c| {
+                // The state first: most cards are merged, and the glob test is not cheap.
+                matches!(
+                    c.state,
+                    CardState::Running
+                        | CardState::Checking
+                        | CardState::RedCheck
+                        | CardState::Judging
+                        | CardState::Queued
+                        | CardState::Merging
+                ) && (c.lineage_id == card.lineage_id
+                    || c.spec.owns_paths.iter().any(|p| {
+                        card.spec
+                            .owns_paths
+                            .iter()
+                            .any(|q| crate::protected::globs_may_overlap(p, q, true))
+                    }))
+            })
+        {
+            return Ok(None);
+        }
+        let Some(lin) = read::get_lineage(self.conn, &card.lineage_id)? else {
+            return Ok(None);
+        };
+        if lin.held {
+            return Ok(None);
+        }
+        let retry = work::get_card_retry(self.conn, &card.id)?.unwrap_or_default();
+        if retry.not_before > self.now() {
+            return Ok(None);
+        }
+        let mut routes: Vec<_> =
+            self.offerings
+                .iter()
+                .filter(|o| {
+                    self.available(o)
+                        && !retry.blocked_vendors.contains(&o.model_vendor)
+                        && (card.spec.kind != CardKind::Build
+                            || self.verifiers.iter().any(|v| {
+                                self.available(v) && !router::same_model(&o.model, &v.model)
+                            }))
+                })
+                .cloned()
+                .collect();
+        if card.spec.kind == CardKind::Build
+            && let Some(a) = &card.spec.acceptance
+            && let Some(author) = last_success(self.conn, &a.card)?
+            && routes.iter().any(|o| o.id != author.offering_id)
+        {
+            routes.retain(|o| o.id != author.offering_id);
+        }
+        // When both preferences cannot hold, avoid the test author first.
+        if routes.iter().any(|o| !retry.avoid.contains(&o.id)) {
+            routes.retain(|o| !retry.avoid.contains(&o.id));
+        }
+        let ladder = router::effort_ladder(&routes, card.spec.size_planned);
+        Ok(router::ladder_step(&ladder, lin.strikes as usize).cloned())
     }
 
     fn attempt(
