@@ -46,6 +46,8 @@ use serde_json::{Map, Value};
 use super::confirm::{Admit, Ask, ConfirmGate, request_hash};
 use super::server::{EventSource, Handler, PeerContext};
 use super::wire::{ErrorCode, WireError};
+use crate::diff::{DiffError, diff_view, valid_relative_path};
+use crate::gitops::{WIP_PREFIX, check_attempt_id};
 use crate::manager::apply::ApplyFailure;
 use crate::phase0::folder::{FolderGuard, inspect as inspect_folder};
 use crate::policy::control::{ControlConfig, JUDGED_ROLES};
@@ -987,6 +989,210 @@ fn parse_folder_path_arg(args: &Map<String, Value>) -> Result<&str, WireError> {
     Ok(path.as_str())
 }
 
+#[derive(Clone, Copy, Debug)]
+enum DiffSelector<'a> {
+    Goal(&'a str),
+    Card(&'a str),
+}
+
+fn parse_diff_args(
+    args: &Map<String, Value>,
+) -> Result<(DiffSelector<'_>, Option<&str>), WireError> {
+    let mut goal_id: Option<&str> = None;
+    let mut card_id: Option<&str> = None;
+    let mut path: Option<&str> = None;
+    for (key, val) in args {
+        match key.as_str() {
+            "goal_id" => {
+                let Some(id) = val.as_str() else {
+                    return Err(WireError::new(ErrorCode::BadRequest));
+                };
+                parse_canonical_id(id, Some(Kind::Goal))
+                    .map_err(|_| WireError::new(ErrorCode::BadRequest))?;
+                goal_id = Some(id);
+            }
+            "card_id" => {
+                let Some(id) = val.as_str() else {
+                    return Err(WireError::new(ErrorCode::BadRequest));
+                };
+                parse_canonical_id(id, Some(Kind::Card))
+                    .map_err(|_| WireError::new(ErrorCode::BadRequest))?;
+                card_id = Some(id);
+            }
+            "path" => {
+                let Some(p) = val.as_str() else {
+                    return Err(WireError::new(ErrorCode::BadRequest));
+                };
+                if !valid_relative_path(p) {
+                    return Err(WireError::new(ErrorCode::BadRequest));
+                }
+                path = Some(p);
+            }
+            _ => return Err(WireError::new(ErrorCode::BadRequest)),
+        }
+    }
+    let selector = match (goal_id, card_id) {
+        (Some(id), None) => DiffSelector::Goal(id),
+        (None, Some(id)) => DiffSelector::Card(id),
+        _ => return Err(WireError::new(ErrorCode::BadRequest)),
+    };
+    Ok((selector, path))
+}
+
+fn repo_canonical_path(conn: &Connection, repo_id: &str) -> Result<Option<PathBuf>, WireError> {
+    let mut stmt = conn
+        .prepare("SELECT canonical_path FROM repos WHERE id = ?1")
+        .map_err(|_| WireError::new(ErrorCode::Internal))?;
+    let mut rows = stmt
+        .query([repo_id])
+        .map_err(|_| WireError::new(ErrorCode::Internal))?;
+    let Some(row) = rows
+        .next()
+        .map_err(|_| WireError::new(ErrorCode::Internal))?
+    else {
+        return Ok(None);
+    };
+    let path: String = row
+        .get(0)
+        .map_err(|_| WireError::new(ErrorCode::Internal))?;
+    if path.trim().is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(PathBuf::from(path)))
+}
+
+fn map_diff_error(err: DiffError) -> WireError {
+    match err {
+        DiffError::InvalidPath => WireError::new(ErrorCode::BadRequest),
+        DiffError::InvalidRevision(_) => WireError::new(ErrorCode::NotFound),
+        DiffError::Io(io_err) if io_err.kind() == std::io::ErrorKind::NotFound => {
+            WireError::new(ErrorCode::NotFound)
+        }
+        DiffError::GitFailed { .. } | DiffError::Io(_) => WireError::new(ErrorCode::Internal),
+    }
+}
+
+fn query_diff(
+    db_path: &Path,
+    selector: DiffSelector<'_>,
+    path: Option<&str>,
+) -> Result<orch_contract::DiffView, WireError> {
+    let ro =
+        orch_store::open_read_only(db_path).map_err(|_| WireError::new(ErrorCode::Internal))?;
+    match selector {
+        DiffSelector::Goal(goal_id) => {
+            let goal = orch_store::read::get_goal(&ro, goal_id)
+                .map_err(|_| WireError::new(ErrorCode::Internal))?
+                .ok_or_else(|| WireError::new(ErrorCode::NotFound))?;
+            let repo_path = repo_canonical_path(&ro, &goal.repo_id)?
+                .ok_or_else(|| WireError::new(ErrorCode::NotFound))?;
+            if !repo_path.exists() {
+                return Err(WireError::new(ErrorCode::NotFound));
+            }
+            let mut stmt = ro
+                .prepare(
+                    "SELECT m.expected_old_sha, m.candidate_sha \
+                     FROM merges m \
+                     JOIN cards c ON c.id = m.card_id \
+                     WHERE c.goal_id = ?1 \
+                       AND m.status = 'merged' \
+                       AND m.expected_old_sha IS NOT NULL AND m.expected_old_sha != '' \
+                       AND m.candidate_sha IS NOT NULL AND m.candidate_sha != '' \
+                     ORDER BY COALESCE(m.merged_at, m.updated_at) ASC, m.rowid ASC",
+                )
+                .map_err(|_| WireError::new(ErrorCode::Internal))?;
+            let rows = stmt
+                .query_map([goal_id], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .map_err(|_| WireError::new(ErrorCode::Internal))?;
+            let mut first_base: Option<String> = None;
+            let mut last_head: Option<String> = None;
+            for item in rows {
+                let (base, head) = item.map_err(|_| WireError::new(ErrorCode::Internal))?;
+                if first_base.is_none() {
+                    first_base = Some(base);
+                }
+                last_head = Some(head);
+            }
+            let (Some(base), Some(head)) = (first_base, last_head) else {
+                return Err(WireError::new(ErrorCode::NotFound));
+            };
+            diff_view(&repo_path, &base, &head, path).map_err(map_diff_error)
+        }
+        DiffSelector::Card(card_id) => {
+            let card = orch_store::read::get_card(&ro, card_id)
+                .map_err(|_| WireError::new(ErrorCode::Internal))?
+                .ok_or_else(|| WireError::new(ErrorCode::NotFound))?;
+            let repo_path = repo_canonical_path(&ro, &card.repo_id)?
+                .ok_or_else(|| WireError::new(ErrorCode::NotFound))?;
+            if !repo_path.exists() {
+                return Err(WireError::new(ErrorCode::NotFound));
+            }
+            let merge_pair: Option<(String, String)> = {
+                let mut stmt = ro
+                    .prepare(
+                        "SELECT expected_old_sha, candidate_sha \
+                         FROM merges \
+                         WHERE card_id = ?1 \
+                           AND status IN ('merged', 'committing') \
+                           AND expected_old_sha IS NOT NULL AND expected_old_sha != '' \
+                           AND candidate_sha IS NOT NULL AND candidate_sha != '' \
+                         ORDER BY CASE WHEN status = 'merged' THEN 0 ELSE 1 END ASC, \
+                                  COALESCE(merged_at, updated_at) DESC, \
+                                  rowid DESC \
+                         LIMIT 1",
+                    )
+                    .map_err(|_| WireError::new(ErrorCode::Internal))?;
+                let mut rows = stmt
+                    .query([card_id])
+                    .map_err(|_| WireError::new(ErrorCode::Internal))?;
+                match rows
+                    .next()
+                    .map_err(|_| WireError::new(ErrorCode::Internal))?
+                {
+                    Some(row) => Some((
+                        row.get::<_, String>(0)
+                            .map_err(|_| WireError::new(ErrorCode::Internal))?,
+                        row.get::<_, String>(1)
+                            .map_err(|_| WireError::new(ErrorCode::Internal))?,
+                    )),
+                    None => None,
+                }
+            };
+            if let Some((base, head)) = merge_pair {
+                return diff_view(&repo_path, &base, &head, path).map_err(map_diff_error);
+            }
+            let mut stmt = ro
+                .prepare(
+                    "SELECT id, base_sha FROM attempts \
+                     WHERE card_id = ?1 AND base_sha != '' \
+                     ORDER BY started_at DESC, rowid DESC",
+                )
+                .map_err(|_| WireError::new(ErrorCode::Internal))?;
+            let attempts = stmt
+                .query_map([card_id], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .map_err(|_| WireError::new(ErrorCode::Internal))?;
+            for item in attempts {
+                let (attempt_id, base_sha) =
+                    item.map_err(|_| WireError::new(ErrorCode::Internal))?;
+                let Ok(checked) = check_attempt_id(&attempt_id) else {
+                    continue;
+                };
+                let wip_ref = format!("{WIP_PREFIX}{checked}");
+                match diff_view(&repo_path, &base_sha, &wip_ref, path) {
+                    Ok(view) => return Ok(view),
+                    Err(DiffError::InvalidRevision(_)) => continue,
+                    Err(err) => return Err(map_diff_error(err)),
+                }
+            }
+            Err(WireError::new(ErrorCode::NotFound))
+        }
+    }
+}
+
 fn parse_briefing_id_arg(args: &Map<String, Value>) -> Result<&str, WireError> {
     if args.len() != 1 {
         return Err(WireError::new(ErrorCode::BadRequest));
@@ -1187,6 +1393,27 @@ impl Handler for EngineHandler {
                     .as_ref()
                     .ok_or_else(|| WireError::new(ErrorCode::NotFound))?;
                 serde_json::to_value(report).map_err(|_| WireError::new(ErrorCode::Internal))
+            }
+            "diff" => {
+                let (selector, path) = parse_diff_args(args)?;
+                if feed.is_none() {
+                    return Err(WireError::new(ErrorCode::Busy));
+                }
+                let db_path = {
+                    let cache = lock(&self.board.briefings);
+                    cache
+                        .as_ref()
+                        .ok_or_else(|| WireError::new(ErrorCode::Busy))?
+                        .db_path
+                        .clone()
+                };
+                // Release `feed` before read-only SQLite access and git diff execution.
+                drop(feed);
+                let Some(db_path) = db_path else {
+                    return Err(WireError::new(ErrorCode::NotFound));
+                };
+                let view = query_diff(&db_path, selector, path)?;
+                serde_json::to_value(view).map_err(|_| WireError::new(ErrorCode::Internal))
             }
             _ => Err(WireError::new(ErrorCode::NotFound)),
         }
@@ -4147,5 +4374,37 @@ mod tests {
             idle_rules: Vec::new(),
         });
         assert!(crate::uxview::doctor::save_last_report(&mut conn, &report, 100.0).is_err());
+    }
+
+    #[test]
+    fn diff_query_rejects_malformed_ambiguous_and_traversal_arguments() {
+        let f = Fixture::new();
+        let (handler, desk) = f.pair();
+        let conn = f.conn();
+        desk.board()
+            .publish(&conn, &EngineFacts::new("run-1", 100.0), 100.0)
+            .unwrap();
+
+        for bad in [
+            serde_json::json!({}),
+            serde_json::json!({"goal_id": "G1", "card_id": "C00001"}),
+            serde_json::json!({"goal_id": "bad"}),
+            serde_json::json!({"goal_id": "G1", "path": "../escape.rs"}),
+            serde_json::json!({"goal_id": "G1", "extra": 1}),
+            serde_json::json!({"card_id": "C00001", "path": 123}),
+        ] {
+            let err = handler
+                .query("diff", bad.as_object().unwrap(), &peer())
+                .unwrap_err();
+            assert_eq!(err.code, ErrorCode::BadRequest, "args={bad}");
+        }
+        let missing = handler
+            .query(
+                "diff",
+                serde_json::json!({"goal_id": "G1"}).as_object().unwrap(),
+                &peer(),
+            )
+            .unwrap_err();
+        assert_eq!(missing.code, ErrorCode::NotFound);
     }
 }
