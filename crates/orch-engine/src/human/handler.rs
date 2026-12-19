@@ -1032,8 +1032,9 @@ impl Board {
         if matches!(
             req.params,
             ActionParams::UndoLastMerge { .. } | ActionParams::UndoGoal { .. }
-        ) && let Some(response) =
-            undo_preflight_rejection(conn, req).map_err(|()| WireError::new(ErrorCode::Internal))?
+        ) && let Some(response) = self
+            .undo_preflight_rejection(conn, req)
+            .map_err(|()| WireError::new(ErrorCode::Internal))?
         {
             let _ = self.publish(conn, facts, now);
             return Ok(lock(&self.gate).finish(req, response));
@@ -1751,8 +1752,24 @@ impl Board {
     fn run_undo_check(&self, wt: &Path, scope: RevertCheckScope) -> Result<bool, UndoError> {
         match &self.undo_check {
             Some(hook) => hook(wt, scope),
-            None => Ok(true),
+            // Fail closed (DESIGN.md §25.6 U32): never skip deterministic checks when no
+            // check runner has been configured on the Board.
+            None => Ok(false),
         }
+    }
+
+    fn undo_preflight_rejection(
+        &self,
+        conn: &Connection,
+        req: &ActionRequest,
+    ) -> Result<Option<ActionResponse>, ()> {
+        if let Some(rejection) = undo_preflight_rejection(conn, req)? {
+            return Ok(Some(rejection));
+        }
+        if self.undo_check.is_none() {
+            return Ok(Some(refused(req)));
+        }
+        Ok(None)
     }
 
     fn undo_action(
@@ -1776,6 +1793,9 @@ impl Board {
         req: &ActionRequest,
         now: f64,
     ) -> Result<(ActionResponse, Vec<UxEventBody>), ()> {
+        if self.undo_check.is_none() {
+            return Ok((refused(req), Vec::new()));
+        }
         let (goal_id, expected_merge_id) = match resolve_undo_last_merge_target(conn, req)? {
             Ok(target) => target,
             Err(resp) => return Ok((resp, Vec::new())),
@@ -1862,7 +1882,7 @@ impl Board {
         goal_id: &str,
         now: f64,
     ) -> Result<(ActionResponse, Vec<UxEventBody>), ()> {
-        if let Some(rejection) = undo_preflight_rejection(conn, req)? {
+        if let Some(rejection) = self.undo_preflight_rejection(conn, req)? {
             return Ok((rejection, Vec::new()));
         }
         let Some(goal) = orch_store::read::get_goal(conn, goal_id).map_err(drop)? else {
@@ -2641,18 +2661,22 @@ fn resolve_undo_last_merge_target(
             {
                 return Ok(Err(not_found_response(req)));
             }
-            let latest: Option<(String, String)> = {
+            // DESIGN.md §25.6 U32: home `u` allows undoing only the single latest ordinary merge
+            // on the repository once until a newer merge lands; never fall back to an earlier
+            // goal's merge after the latest merge was already reverted.
+            let latest: Option<(String, String, i64)> = {
                 let mut stmt = conn
                     .prepare(
-                        "SELECT m.id, c.goal_id FROM merges m \
+                        "SELECT m.id, c.goal_id, \
+                                EXISTS( \
+                                    SELECT 1 FROM merges r \
+                                    WHERE r.revert_of = m.id AND r.status = 'merged' \
+                                ) AS already_reverted \
+                         FROM merges m \
                          JOIN cards c ON c.id = m.card_id \
                          WHERE c.repo_id = ?1 \
                            AND m.status = 'merged' \
                            AND m.revert_of IS NULL \
-                           AND m.id NOT IN ( \
-                               SELECT revert_of FROM merges \
-                               WHERE revert_of IS NOT NULL AND status = 'merged' \
-                           ) \
                          ORDER BY COALESCE(m.merged_at, m.updated_at) DESC, m.rowid DESC \
                          LIMIT 1",
                     )
@@ -2662,12 +2686,13 @@ fn resolve_undo_last_merge_target(
                     Some(row) => Some((
                         row.get::<_, String>(0).map_err(drop)?,
                         row.get::<_, String>(1).map_err(drop)?,
+                        row.get::<_, i64>(2).map_err(drop)?,
                     )),
                     None => None,
                 }
             };
             match latest {
-                Some((latest_mid, gid)) if latest_mid == expected_merge_id => gid,
+                Some((latest_mid, gid, 0)) if latest_mid == expected_merge_id => gid,
                 _ => return Ok(Err(crate::control::stale(req.request_id.clone()))),
             }
         }

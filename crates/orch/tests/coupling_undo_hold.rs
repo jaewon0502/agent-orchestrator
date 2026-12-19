@@ -17,7 +17,7 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -31,6 +31,7 @@ use orch_contract::{
 use orch_engine::hold_actions::{hint_kv_key, workspace_kv_key};
 use orch_engine::human::handler::{Board, Desk};
 use orch_engine::human::server::{HumanServer, PeerContext, ServerOptions, Stopper};
+use orch_engine::manager::undo::RevertCheckScope;
 use orch_engine::peercheck::{PeerLevel, PeerVerdict};
 use orch_engine::uxview::EngineFacts;
 use orch_tui::link::{EngineLink, LinkAccess, Sync};
@@ -133,6 +134,14 @@ struct LiveEngine {
 
 impl LiveEngine {
     fn start(tag: &str, seed: impl FnOnce(&mut orch_store::Connection, &Path)) -> Self {
+        Self::start_with_board(tag, seed, |board| board)
+    }
+
+    fn start_with_board(
+        tag: &str,
+        seed: impl FnOnce(&mut orch_store::Connection, &Path),
+        configure: impl FnOnce(Board) -> Board,
+    ) -> Self {
         let root = short_tmp(tag);
         let state_root = root.join("state");
         private_dir(&state_root);
@@ -144,7 +153,7 @@ impl LiveEngine {
         orch_store::migrate(&mut conn).unwrap();
         seed(&mut conn, &root);
 
-        let board = Board::new().with_state_root(state_root.clone());
+        let board = configure(Board::new().with_state_root(state_root.clone()));
         let facts = EngineFacts::new("run-uh", NOW);
         board.publish(&conn, &facts, NOW).unwrap();
         let (handler, desk) = Desk::pair_with(stop_file, || NOW + 1.0, board);
@@ -232,90 +241,108 @@ fn poll_until(link: &mut Screen, mut pred: impl FnMut(&orch_contract::Snapshot) 
 
 #[test]
 fn undo_last_merge_and_undo_goal_over_real_unix_socket() {
+    let allow_check = Arc::new(AtomicBool::new(false));
+    let seen_scopes: Arc<Mutex<Vec<RevertCheckScope>>> = Arc::new(Mutex::new(Vec::new()));
+    let allow_hook = Arc::clone(&allow_check);
+    let scopes_hook = Arc::clone(&seen_scopes);
+
     let (tx_paths, rx_paths) = mpsc::channel();
-    let eng = LiveEngine::start("undo", |conn, root| {
-        let (src, can, base_sha, c1_sha, c2_sha) = setup_undo_repos(root);
-        orch_store::write(conn, |tx| {
-            tx.execute(
-                "INSERT INTO repos (id, source_path, canonical_path, default_branch, created_at) \
-                 VALUES ('R1', ?1, ?2, 'main', ?3)",
-                (src.to_str().unwrap(), can.to_str().unwrap(), NOW - 100.0),
-            )?;
-            orch_store::work::insert_goal(
-                tx,
-                &orch_store::work::NewGoal {
-                    id: "G1",
-                    repo_id: "R1",
-                    prompt: "undo coupling test",
-                    state: "active",
-                    milestone: Some("M1"),
-                    allowed_effects: &[],
-                    created_at: Some(NOW - 90.0),
-                },
-                NOW - 90.0,
-            )?;
-            orch_store::v4::set_goal_phase(tx, "G1", "running", NOW - 90.0)?;
-            orch_store::work::insert_lineage(tx, "L1", "R1", &[], &[], NOW - 90.0)?;
-            let spec1 = json!({"slug":"card-a","kind":"build","title":"Card A","instructions":"A"});
-            let spec2 = json!({"slug":"card-b","kind":"build","title":"Card B","instructions":"B"});
-            orch_store::work::insert_cards(
-                tx,
-                &[
-                    orch_store::work::NewCard {
-                        id: "C00001",
-                        goal_id: "G1",
+    let eng = LiveEngine::start_with_board(
+        "undo",
+        |conn, root| {
+            let (src, can, base_sha, c1_sha, c2_sha) = setup_undo_repos(root);
+            orch_store::write(conn, |tx| {
+                tx.execute(
+                    "INSERT INTO repos (id, source_path, canonical_path, default_branch, created_at) \
+                     VALUES ('R1', ?1, ?2, 'main', ?3)",
+                    (src.to_str().unwrap(), can.to_str().unwrap(), NOW - 100.0),
+                )?;
+                orch_store::work::insert_goal(
+                    tx,
+                    &orch_store::work::NewGoal {
+                        id: "G1",
                         repo_id: "R1",
-                        lineage_id: "L1",
-                        slug: "card-a",
-                        kind: "build",
-                        spec: &spec1,
-                        depends_on: &[],
-                        state: "merged",
-                        acceptance_ref: None,
-                        acceptance_hashes: &[],
-                        hold_reason: None,
-                        hold_kind: None,
-                        created_at: Some(NOW - 80.0),
+                        prompt: "undo coupling test",
+                        state: "active",
+                        milestone: Some("M1"),
+                        allowed_effects: &[],
+                        created_at: Some(NOW - 90.0),
                     },
-                    orch_store::work::NewCard {
-                        id: "C00002",
-                        goal_id: "G1",
-                        repo_id: "R1",
-                        lineage_id: "L1",
-                        slug: "card-b",
-                        kind: "build",
-                        spec: &spec2,
-                        depends_on: &[],
-                        state: "merged",
-                        acceptance_ref: None,
-                        acceptance_hashes: &[],
-                        hold_reason: None,
-                        hold_kind: None,
-                        created_at: Some(NOW - 70.0),
-                    },
-                ],
-                NOW - 70.0,
-            )?;
-            tx.execute(
-                "INSERT INTO merges \
-                 (id, card_id, repo_id, candidate_sha, expected_old_sha, status, \
-                  enqueued_at, updated_at, merged_at) \
-                 VALUES ('M1', 'C00001', 'R1', ?1, ?2, 'merged', ?3, ?3, ?3)",
-                (&c1_sha, &base_sha, NOW - 60.0),
-            )?;
-            tx.execute(
-                "INSERT INTO merges \
-                 (id, card_id, repo_id, candidate_sha, expected_old_sha, status, \
-                  enqueued_at, updated_at, merged_at) \
-                 VALUES ('M2', 'C00002', 'R1', ?1, ?2, 'merged', ?3, ?3, ?3)",
-                (&c2_sha, &c1_sha, NOW - 50.0),
-            )?;
-            Ok(())
-        })
-        .unwrap();
-        tx_paths.send((src, can, c1_sha)).unwrap();
-    });
-    let (src, can, _c1_sha) = rx_paths.recv().unwrap();
+                    NOW - 90.0,
+                )?;
+                orch_store::v4::set_goal_phase(tx, "G1", "running", NOW - 90.0)?;
+                orch_store::work::insert_lineage(tx, "L1", "R1", &[], &[], NOW - 90.0)?;
+                let spec1 =
+                    json!({"slug":"card-a","kind":"build","title":"Card A","instructions":"A"});
+                let spec2 =
+                    json!({"slug":"card-b","kind":"build","title":"Card B","instructions":"B"});
+                orch_store::work::insert_cards(
+                    tx,
+                    &[
+                        orch_store::work::NewCard {
+                            id: "C00001",
+                            goal_id: "G1",
+                            repo_id: "R1",
+                            lineage_id: "L1",
+                            slug: "card-a",
+                            kind: "build",
+                            spec: &spec1,
+                            depends_on: &[],
+                            state: "merged",
+                            acceptance_ref: None,
+                            acceptance_hashes: &[],
+                            hold_reason: None,
+                            hold_kind: None,
+                            created_at: Some(NOW - 80.0),
+                        },
+                        orch_store::work::NewCard {
+                            id: "C00002",
+                            goal_id: "G1",
+                            repo_id: "R1",
+                            lineage_id: "L1",
+                            slug: "card-b",
+                            kind: "build",
+                            spec: &spec2,
+                            depends_on: &[],
+                            state: "merged",
+                            acceptance_ref: None,
+                            acceptance_hashes: &[],
+                            hold_reason: None,
+                            hold_kind: None,
+                            created_at: Some(NOW - 70.0),
+                        },
+                    ],
+                    NOW - 70.0,
+                )?;
+                tx.execute(
+                    "INSERT INTO merges \
+                     (id, card_id, repo_id, candidate_sha, expected_old_sha, status, \
+                      enqueued_at, updated_at, merged_at) \
+                     VALUES ('M1', 'C00001', 'R1', ?1, ?2, 'merged', ?3, ?3, ?3)",
+                    (&c1_sha, &base_sha, NOW - 60.0),
+                )?;
+                tx.execute(
+                    "INSERT INTO merges \
+                     (id, card_id, repo_id, candidate_sha, expected_old_sha, status, \
+                      enqueued_at, updated_at, merged_at) \
+                     VALUES ('M2', 'C00002', 'R1', ?1, ?2, 'merged', ?3, ?3, ?3)",
+                    (&c2_sha, &c1_sha, NOW - 50.0),
+                )?;
+                Ok(())
+            })
+            .unwrap();
+            tx_paths
+                .send((root.to_path_buf(), src, can, c2_sha))
+                .unwrap();
+        },
+        move |board| {
+            board.with_undo_check(move |_wt, scope| {
+                scopes_hook.lock().unwrap().push(scope);
+                Ok(allow_hook.load(Ordering::Relaxed))
+            })
+        },
+    );
+    let (root, src, can, initial_head) = rx_paths.recv().unwrap();
     let mut link = eng.connect();
 
     // 1. Stale merge_id (M1 instead of latest M2) is rejected with Stale BEFORE any modal.
@@ -340,7 +367,56 @@ fn undo_last_merge_and_undo_goal_over_real_unix_socket() {
     };
     assert_eq!(link.act(&stale_req).unwrap().status, ActionStatus::Stale);
 
-    // 2. Valid UndoLastMerge on M2 opens Enter modal, then reverts C00002 & holds it.
+    // 2a. Failing deterministic check (false) rejects UndoLastMerge and preserves canonical ref & DB.
+    let undo_last_fail_req = ActionRequest {
+        request_id: "undo-m2-fail".to_owned(),
+        action: ActionKind::UndoLastMerge,
+        item_id: None,
+        target: Some(TargetRef {
+            kind: Kind::Goal,
+            id: "G1".to_owned(),
+        }),
+        params: ActionParams::UndoLastMerge {
+            goal_id: Some("G1".to_owned()),
+            repo_id: None,
+        },
+        expect: Expect {
+            snapshot_seq: None,
+            item_version: None,
+            blueprint: None,
+            merge_id: Some("M2".to_owned()),
+        },
+    };
+    let fail_modal = link.act(&undo_last_fail_req).unwrap();
+    assert_eq!(fail_modal.status, ActionStatus::NeedsConfirm);
+    let fail_ch = fail_modal.challenge.expect("undo_last_merge challenge");
+    let fail_resp = link
+        .confirm(
+            &fail_ch.challenge_id,
+            "undo-m2-fail-confirm".into(),
+            NOW + 3.0,
+        )
+        .unwrap();
+    assert_eq!(fail_resp.status, ActionStatus::Rejected);
+    assert_eq!(
+        run_git(&can, &["rev-parse", "refs/heads/main"]),
+        initial_head
+    );
+    let ro = orch_store::open_read_only(&eng.db_path).unwrap();
+    assert_eq!(
+        orch_store::read::get_card(&ro, "C00002")
+            .unwrap()
+            .unwrap()
+            .state,
+        "merged"
+    );
+    assert_eq!(
+        *seen_scopes.lock().unwrap(),
+        vec![RevertCheckScope::TreeUnchanged]
+    );
+
+    // 2b. Passing deterministic check succeeds on UndoLastMerge (M2) and holds C00002.
+    allow_check.store(true, Ordering::Relaxed);
     let undo_last_req = ActionRequest {
         request_id: "undo-m2".to_owned(),
         action: ActionKind::UndoLastMerge,
@@ -371,6 +447,13 @@ fn undo_last_merge_and_undo_goal_over_real_unix_socket() {
         .confirm(&ch.challenge_id, "undo-m2-confirm".into(), NOW + 5.0)
         .unwrap();
     assert_eq!(done.status, ActionStatus::Done);
+    assert_eq!(
+        *seen_scopes.lock().unwrap(),
+        vec![
+            RevertCheckScope::TreeUnchanged,
+            RevertCheckScope::TreeUnchanged
+        ]
+    );
     poll_until(&mut link, |s| {
         s.cards
             .iter()
@@ -385,8 +468,24 @@ fn undo_last_merge_and_undo_goal_over_real_unix_socket() {
     assert!(!files_after_m2.lines().any(|l| l == "b.txt"));
     assert!(files_after_m2.lines().any(|l| l == "a.txt"));
 
-    // 3. Move G1 to Briefing, land to orch/G1 via LandingApply, then UndoGoal reverts M1 +
-    //    syncs orch/G1 in source repo + restores G1 to active/running.
+    // 3. Advance canonical main with an unrelated commit (`other.txt`) so UndoGoal reverts M1
+    //    into a changed tree (`RevertCheckScope::TreeChanged`), move G1 to Briefing, land to
+    //    orch/G1 via LandingApply, then verify UndoGoal fails closed when check returns false
+    //    and succeeds once check returns true.
+    {
+        let work_extra = root.join("work_extra");
+        run_git(
+            &root,
+            &["clone", can.to_str().unwrap(), work_extra.to_str().unwrap()],
+        );
+        run_git(&work_extra, &["config", "user.name", "Worker"]);
+        run_git(&work_extra, &["config", "user.email", "worker@example.com"]);
+        fs::write(work_extra.join("other.txt"), "unrelated change\n").unwrap();
+        run_git(&work_extra, &["add", "other.txt"]);
+        run_git(&work_extra, &["commit", "-m", "unrelated commit"]);
+        run_git(&work_extra, &["push", "origin", "main"]);
+        let _ = fs::remove_dir_all(&work_extra);
+    }
     {
         let mut conn = orch_store::open(&eng.db_path).unwrap();
         orch_store::write(&mut conn, |tx| {
@@ -398,7 +497,6 @@ fn undo_last_merge_and_undo_goal_over_real_unix_socket() {
         })
         .unwrap();
     }
-    // Trigger a publish via a harmless action or direct landing on raw socket; wait for briefing.
     let mut raw = SocketClient::new(eng.sock.clone());
     raw.hello().unwrap();
     let land_modal = raw
@@ -447,7 +545,59 @@ fn undo_last_merge_and_undo_goal_over_real_unix_socket() {
             .iter()
             .any(|g| g.goal_id == "G1" && g.phase == GoalPhase::Landed)
     });
+    let head_before_undo_goal = run_git(&can, &["rev-parse", "refs/heads/main"]);
+    let branch_before_undo_goal = run_git(&src, &["rev-parse", "refs/heads/orch/G1"]);
 
+    // 3a. Failing check blocks UndoGoal without mutating canonical main, orch/G1, or DB.
+    allow_check.store(false, Ordering::Relaxed);
+    let ug_fail_modal = link
+        .act(&ActionRequest {
+            request_id: "undo-g1-fail".to_owned(),
+            action: ActionKind::UndoGoal,
+            item_id: None,
+            target: Some(TargetRef {
+                kind: Kind::Goal,
+                id: "G1".to_owned(),
+            }),
+            params: ActionParams::UndoGoal {
+                goal_id: "G1".to_owned(),
+            },
+            expect: Expect {
+                snapshot_seq: None,
+                item_version: None,
+                blueprint: None,
+                merge_id: None,
+            },
+        })
+        .unwrap();
+    assert_eq!(ug_fail_modal.status, ActionStatus::NeedsConfirm);
+    let ug_fail_ch = ug_fail_modal.challenge.unwrap();
+    let ug_fail_resp = link
+        .confirm(
+            &ug_fail_ch.challenge_id,
+            "undo-g1-fail-confirm".into(),
+            NOW + 13.0,
+        )
+        .unwrap();
+    assert_eq!(ug_fail_resp.status, ActionStatus::Rejected);
+    assert_eq!(
+        run_git(&can, &["rev-parse", "refs/heads/main"]),
+        head_before_undo_goal
+    );
+    assert_eq!(
+        run_git(&src, &["rev-parse", "refs/heads/orch/G1"]),
+        branch_before_undo_goal
+    );
+    assert_eq!(
+        orch_store::v4::get_goal_v4_meta(&ro, "G1")
+            .unwrap()
+            .unwrap()
+            .phase,
+        "landed"
+    );
+
+    // 3b. Passing check succeeds on UndoGoal, reverting M1 + syncing orch/G1 + restoring G1.
+    allow_check.store(true, Ordering::Relaxed);
     let undo_goal_req = ActionRequest {
         request_id: "undo-g1".to_owned(),
         action: ActionKind::UndoGoal,
@@ -477,6 +627,16 @@ fn undo_last_merge_and_undo_goal_over_real_unix_socket() {
         .confirm(&ug_ch.challenge_id, "undo-g1-confirm".into(), NOW + 15.0)
         .unwrap();
     assert_eq!(ug_done.status, ActionStatus::Done);
+    // M2's revert commit sits on top of M1, so UndoGoal reverts M1 from a changed tree.
+    assert_eq!(
+        *seen_scopes.lock().unwrap(),
+        vec![
+            RevertCheckScope::TreeUnchanged,
+            RevertCheckScope::TreeUnchanged,
+            RevertCheckScope::TreeChanged,
+            RevertCheckScope::TreeChanged,
+        ]
+    );
 
     poll_until(&mut link, |s| {
         s.goals
@@ -492,6 +652,396 @@ fn undo_last_merge_and_undo_goal_over_real_unix_socket() {
     assert_eq!(src_branch, can_head);
     let files_after_goal = run_git(&can, &["ls-tree", "--name-only", "refs/heads/main"]);
     assert!(!files_after_goal.lines().any(|l| l == "a.txt"));
+}
+
+#[test]
+fn undo_without_check_hook_refuses_both_actions_and_preserves_refs_and_db() {
+    let (tx_paths, rx_paths) = mpsc::channel();
+    let eng = LiveEngine::start("undo-nohook", |conn, root| {
+        let (src, can, base_sha, c1_sha, _c2_sha) = setup_undo_repos(root);
+        // Reset canonical main to c1_sha so M1 is the single latest merge.
+        run_git(&can, &["update-ref", "refs/heads/main", &c1_sha]);
+        orch_store::write(conn, |tx| {
+            tx.execute(
+                "INSERT INTO repos (id, source_path, canonical_path, default_branch, created_at) \
+                 VALUES ('R1', ?1, ?2, 'main', ?3)",
+                (src.to_str().unwrap(), can.to_str().unwrap(), NOW - 100.0),
+            )?;
+            orch_store::work::insert_goal(
+                tx,
+                &orch_store::work::NewGoal {
+                    id: "G1",
+                    repo_id: "R1",
+                    prompt: "no-hook undo test",
+                    state: "done",
+                    milestone: Some("M1"),
+                    allowed_effects: &[],
+                    created_at: Some(NOW - 90.0),
+                },
+                NOW - 90.0,
+            )?;
+            orch_store::v4::set_goal_phase(tx, "G1", "briefing", NOW - 90.0)?;
+            orch_store::work::insert_lineage(tx, "L1", "R1", &[], &[], NOW - 90.0)?;
+            let spec1 = json!({"slug":"card-a","kind":"build","title":"Card A","instructions":"A"});
+            orch_store::work::insert_cards(
+                tx,
+                &[orch_store::work::NewCard {
+                    id: "C00001",
+                    goal_id: "G1",
+                    repo_id: "R1",
+                    lineage_id: "L1",
+                    slug: "card-a",
+                    kind: "build",
+                    spec: &spec1,
+                    depends_on: &[],
+                    state: "merged",
+                    acceptance_ref: None,
+                    acceptance_hashes: &[],
+                    hold_reason: None,
+                    hold_kind: None,
+                    created_at: Some(NOW - 80.0),
+                }],
+                NOW - 80.0,
+            )?;
+            tx.execute(
+                "INSERT INTO merges \
+                 (id, card_id, repo_id, candidate_sha, expected_old_sha, status, \
+                  enqueued_at, updated_at, merged_at) \
+                 VALUES ('M1', 'C00001', 'R1', ?1, ?2, 'merged', ?3, ?3, ?3)",
+                (&c1_sha, &base_sha, NOW - 60.0),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        tx_paths.send((can, c1_sha)).unwrap();
+    });
+    let (can, head_sha) = rx_paths.recv().unwrap();
+    let mut link = eng.connect();
+
+    let ulm_resp = link
+        .act(&ActionRequest {
+            request_id: "nohook-ulm".to_owned(),
+            action: ActionKind::UndoLastMerge,
+            item_id: None,
+            target: Some(TargetRef {
+                kind: Kind::Goal,
+                id: "G1".to_owned(),
+            }),
+            params: ActionParams::UndoLastMerge {
+                goal_id: Some("G1".to_owned()),
+                repo_id: None,
+            },
+            expect: Expect {
+                snapshot_seq: None,
+                item_version: None,
+                blueprint: None,
+                merge_id: Some("M1".to_owned()),
+            },
+        })
+        .unwrap();
+    assert_eq!(ulm_resp.status, ActionStatus::Rejected);
+    assert_eq!(
+        ulm_resp.error.as_ref().map(|e| e.code.as_str()),
+        Some("refused")
+    );
+
+    let ug_resp = link
+        .act(&ActionRequest {
+            request_id: "nohook-ug".to_owned(),
+            action: ActionKind::UndoGoal,
+            item_id: None,
+            target: Some(TargetRef {
+                kind: Kind::Goal,
+                id: "G1".to_owned(),
+            }),
+            params: ActionParams::UndoGoal {
+                goal_id: "G1".to_owned(),
+            },
+            expect: Expect {
+                snapshot_seq: None,
+                item_version: None,
+                blueprint: None,
+                merge_id: None,
+            },
+        })
+        .unwrap();
+    assert_eq!(ug_resp.status, ActionStatus::Rejected);
+    assert_eq!(
+        ug_resp.error.as_ref().map(|e| e.code.as_str()),
+        Some("refused")
+    );
+
+    assert_eq!(run_git(&can, &["rev-parse", "refs/heads/main"]), head_sha);
+    let ro = orch_store::open_read_only(&eng.db_path).unwrap();
+    assert_eq!(
+        orch_store::read::get_card(&ro, "C00001")
+            .unwrap()
+            .unwrap()
+            .state,
+        "merged"
+    );
+    assert_eq!(
+        orch_store::v4::get_goal_v4_meta(&ro, "G1")
+            .unwrap()
+            .unwrap()
+            .phase,
+        "briefing"
+    );
+}
+
+#[test]
+fn repo_scoped_undo_last_merge_blocks_fallthrough_across_goals_until_new_merge() {
+    let (tx_paths, rx_paths) = mpsc::channel();
+    let eng = LiveEngine::start_with_board(
+        "undo-repo",
+        |conn, root| {
+            let (src, can, base_sha, c1_sha, c2_sha) = setup_undo_repos(root);
+            orch_store::write(conn, |tx| {
+                tx.execute(
+                    "INSERT INTO repos (id, source_path, canonical_path, default_branch, created_at) \
+                     VALUES ('R1', ?1, ?2, 'main', ?3)",
+                    (src.to_str().unwrap(), can.to_str().unwrap(), NOW - 100.0),
+                )?;
+                for (gid, ts) in [("G1", NOW - 95.0), ("G2", NOW - 90.0)] {
+                    orch_store::work::insert_goal(
+                        tx,
+                        &orch_store::work::NewGoal {
+                            id: gid,
+                            repo_id: "R1",
+                            prompt: "repo undo goal",
+                            state: "active",
+                            milestone: Some("M1"),
+                            allowed_effects: &[],
+                            created_at: Some(ts),
+                        },
+                        ts,
+                    )?;
+                    orch_store::v4::set_goal_phase(tx, gid, "running", ts)?;
+                }
+                orch_store::work::insert_lineage(tx, "L1", "R1", &[], &[], NOW - 90.0)?;
+                orch_store::work::insert_lineage(tx, "L2", "R1", &[], &[], NOW - 85.0)?;
+                let spec1 =
+                    json!({"slug":"g1-card","kind":"build","title":"G1 Card","instructions":"A"});
+                let spec2 =
+                    json!({"slug":"g2-card","kind":"build","title":"G2 Card","instructions":"B"});
+                orch_store::work::insert_cards(
+                    tx,
+                    &[
+                        orch_store::work::NewCard {
+                            id: "C00001",
+                            goal_id: "G1",
+                            repo_id: "R1",
+                            lineage_id: "L1",
+                            slug: "g1-card",
+                            kind: "build",
+                            spec: &spec1,
+                            depends_on: &[],
+                            state: "merged",
+                            acceptance_ref: None,
+                            acceptance_hashes: &[],
+                            hold_reason: None,
+                            hold_kind: None,
+                            created_at: Some(NOW - 80.0),
+                        },
+                        orch_store::work::NewCard {
+                            id: "C00002",
+                            goal_id: "G2",
+                            repo_id: "R1",
+                            lineage_id: "L2",
+                            slug: "g2-card",
+                            kind: "build",
+                            spec: &spec2,
+                            depends_on: &[],
+                            state: "merged",
+                            acceptance_ref: None,
+                            acceptance_hashes: &[],
+                            hold_reason: None,
+                            hold_kind: None,
+                            created_at: Some(NOW - 70.0),
+                        },
+                    ],
+                    NOW - 70.0,
+                )?;
+                tx.execute(
+                    "INSERT INTO merges \
+                     (id, card_id, repo_id, candidate_sha, expected_old_sha, status, \
+                      enqueued_at, updated_at, merged_at) \
+                     VALUES ('M1', 'C00001', 'R1', ?1, ?2, 'merged', ?3, ?3, ?3)",
+                    (&c1_sha, &base_sha, NOW - 60.0),
+                )?;
+                tx.execute(
+                    "INSERT INTO merges \
+                     (id, card_id, repo_id, candidate_sha, expected_old_sha, status, \
+                      enqueued_at, updated_at, merged_at) \
+                     VALUES ('M2', 'C00002', 'R1', ?1, ?2, 'merged', ?3, ?3, ?3)",
+                    (&c2_sha, &c1_sha, NOW - 50.0),
+                )?;
+                Ok(())
+            })
+            .unwrap();
+            tx_paths.send((root.to_path_buf(), can)).unwrap();
+        },
+        |board| board.with_undo_check(|_wt, _scope| Ok(true)),
+    );
+    let (root, can) = rx_paths.recv().unwrap();
+    let mut link = eng.connect();
+
+    // 1. Repo-scoped undo of latest merge M2 (on G2) succeeds.
+    let m2_modal = link
+        .act(&ActionRequest {
+            request_id: "repo-undo-m2".to_owned(),
+            action: ActionKind::UndoLastMerge,
+            item_id: None,
+            target: Some(TargetRef {
+                kind: Kind::Repo,
+                id: "R1".to_owned(),
+            }),
+            params: ActionParams::UndoLastMerge {
+                goal_id: None,
+                repo_id: Some("R1".to_owned()),
+            },
+            expect: Expect {
+                snapshot_seq: None,
+                item_version: None,
+                blueprint: None,
+                merge_id: Some("M2".to_owned()),
+            },
+        })
+        .unwrap();
+    assert_eq!(m2_modal.status, ActionStatus::NeedsConfirm);
+    let ch = m2_modal.challenge.unwrap();
+    assert_eq!(
+        link.confirm(&ch.challenge_id, "repo-undo-m2-ok".into(), NOW + 2.0)
+            .unwrap()
+            .status,
+        ActionStatus::Done
+    );
+    poll_until(&mut link, |s| {
+        s.cards
+            .iter()
+            .any(|c| c.card_id == "C00002" && c.state == CardState::Held)
+    });
+
+    // 2. Calling repo-scoped undo again with G1's older M1 (or already-reverted M2) MUST be STALE
+    //    until a newer merge lands on R1.
+    for (req_id, mid) in [("repo-undo-m1-blocked", "M1"), ("repo-undo-m2-again", "M2")] {
+        let resp = link
+            .act(&ActionRequest {
+                request_id: req_id.to_owned(),
+                action: ActionKind::UndoLastMerge,
+                item_id: None,
+                target: Some(TargetRef {
+                    kind: Kind::Repo,
+                    id: "R1".to_owned(),
+                }),
+                params: ActionParams::UndoLastMerge {
+                    goal_id: None,
+                    repo_id: Some("R1".to_owned()),
+                },
+                expect: Expect {
+                    snapshot_seq: None,
+                    item_version: None,
+                    blueprint: None,
+                    merge_id: Some(mid.to_owned()),
+                },
+            })
+            .unwrap();
+        assert_eq!(resp.status, ActionStatus::Stale, "expected Stale for {mid}");
+    }
+    let ro = orch_store::open_read_only(&eng.db_path).unwrap();
+    assert_eq!(
+        orch_store::read::get_card(&ro, "C00001")
+            .unwrap()
+            .unwrap()
+            .state,
+        "merged"
+    );
+
+    // 3. Land a brand-new merge M4 (C00003 on G2) on canonical main; repo-scoped undo is now
+    //    unlocked for M4.
+    let work2 = root.join("work2");
+    let before_m4 = run_git(&can, &["rev-parse", "refs/heads/main"]);
+    run_git(
+        &root,
+        &["clone", can.to_str().unwrap(), work2.to_str().unwrap()],
+    );
+    run_git(&work2, &["config", "user.name", "Worker"]);
+    run_git(&work2, &["config", "user.email", "worker@example.com"]);
+    fs::write(work2.join("c.txt"), "feature c\n").unwrap();
+    run_git(&work2, &["add", "c.txt"]);
+    run_git(&work2, &["commit", "-m", "card 3"]);
+    let c3_sha = run_git(&work2, &["rev-parse", "HEAD"]);
+    run_git(&work2, &["push", "origin", "main"]);
+    let _ = fs::remove_dir_all(&work2);
+    {
+        let mut conn = orch_store::open(&eng.db_path).unwrap();
+        orch_store::write(&mut conn, |tx| {
+            let spec3 =
+                json!({"slug":"g2-card-2","kind":"build","title":"G2 Card 2","instructions":"C"});
+            orch_store::work::insert_cards(
+                tx,
+                &[orch_store::work::NewCard {
+                    id: "C00003",
+                    goal_id: "G2",
+                    repo_id: "R1",
+                    lineage_id: "L2",
+                    slug: "g2-card-2",
+                    kind: "build",
+                    spec: &spec3,
+                    depends_on: &[],
+                    state: "merged",
+                    acceptance_ref: None,
+                    acceptance_hashes: &[],
+                    hold_reason: None,
+                    hold_kind: None,
+                    created_at: Some(NOW + 20.0),
+                }],
+                NOW + 20.0,
+            )?;
+            tx.execute(
+                "INSERT INTO merges \
+                 (id, card_id, repo_id, candidate_sha, expected_old_sha, status, \
+                  enqueued_at, updated_at, merged_at) \
+                 VALUES ('M4', 'C00003', 'R1', ?1, ?2, 'merged', ?3, ?3, ?3)",
+                (&c3_sha, &before_m4, NOW + 25.0),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    let m4_modal = link
+        .act(&ActionRequest {
+            request_id: "repo-undo-m4".to_owned(),
+            action: ActionKind::UndoLastMerge,
+            item_id: None,
+            target: Some(TargetRef {
+                kind: Kind::Repo,
+                id: "R1".to_owned(),
+            }),
+            params: ActionParams::UndoLastMerge {
+                goal_id: None,
+                repo_id: Some("R1".to_owned()),
+            },
+            expect: Expect {
+                snapshot_seq: None,
+                item_version: None,
+                blueprint: None,
+                merge_id: Some("M4".to_owned()),
+            },
+        })
+        .unwrap();
+    assert_eq!(m4_modal.status, ActionStatus::NeedsConfirm);
+    let ch4 = m4_modal.challenge.unwrap();
+    assert_eq!(
+        link.confirm(&ch4.challenge_id, "repo-undo-m4-ok".into(), NOW + 30.0)
+            .unwrap()
+            .status,
+        ActionStatus::Done
+    );
+    let files_after_m4 = run_git(&can, &["ls-tree", "--name-only", "refs/heads/main"]);
+    assert!(!files_after_m4.lines().any(|l| l == "c.txt"));
+    assert!(files_after_m4.lines().any(|l| l == "a.txt"));
 }
 
 #[test]
