@@ -1,0 +1,733 @@
+//! Coupling point 2 (PORTING.md S5b): the real TUI protocol driver
+//! (`orch_tui::link::EngineLink<SocketClient>`) talks to the real Rust engine
+//! (`HumanServer` + `EngineHandler` + `Board`) over a Unix domain socket for:
+//! - `ux_query("peek")` + incremental `poll_peek` + redacted `ux_query("raw_log")`,
+//! - `ActionParams::LandingApply` (confirm gate Enter modal, `orch/<goal_id>` branch landing,
+//!   dirty-worktree `main` -> branch fallback, `landing_pending` removal, live `Landing` + `Banner`),
+//! - `ActionParams::Resume` (`human_only` when lifting full stop vs immediate when lifting pause),
+//! - `ActionParams::RecoveryResume` (`RecoveryBanner` -> `resume_interrupted`),
+//! - `ActionParams::ExitChoice` (`Pause` and `StopAll` in foreground mode).
+#![cfg(unix)]
+
+use std::fs;
+use std::hash::{BuildHasher, RandomState};
+use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use orch_client::{SocketAccess, SocketClient};
+use orch_contract::{
+    ActionParams, ActionRequest, ActionStatus, EngineState, Expect, GoalPhase, LandingTarget,
+    LeaseState, MessageKey, RunMode, TargetRef, TextOrigin, TodoKind, ids::Kind,
+};
+use orch_engine::human::handler::{Board, Desk};
+use orch_engine::human::server::{HumanServer, PeerContext, ServerOptions, Stopper};
+use orch_engine::peercheck::{PeerLevel, PeerVerdict};
+use orch_engine::uxview::EngineFacts;
+use orch_engine::uxview::peek::{
+    PeekStore,
+    harness_event::{EventBody, ToolUse},
+};
+use orch_tui::link::{EngineLink, ExitChoice, LinkAccess, Sync};
+use serde_json::json;
+
+const NOW: f64 = 1_765_400_000.0;
+
+type Screen = EngineLink<SocketClient>;
+
+fn private_dir(path: &Path) {
+    fs::DirBuilder::new().mode(0o700).create(path).unwrap();
+}
+
+fn short_tmp(tag: &str) -> PathBuf {
+    let n = RandomState::new().hash_one((std::process::id(), tag, Instant::now()));
+    let dir = std::env::temp_dir().join(format!("orch-plc-{tag}-{:08x}", n as u32));
+    private_dir(&dir);
+    dir
+}
+
+fn run_git(dir: &Path, args: &[&str]) -> String {
+    let mut cmd = Command::new("git");
+    for (k, _) in std::env::vars_os() {
+        if k.to_str().is_some_and(|s| s.starts_with("GIT_")) {
+            cmd.env_remove(k);
+        }
+    }
+    let out = cmd
+        .current_dir(dir)
+        .args(["-c", "core.hooksPath=/dev/null"])
+        .args(args)
+        .output()
+        .expect("git command failed to spawn");
+    assert!(
+        out.status.success(),
+        "git {args:?} failed in {}: {}",
+        dir.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+/// Create a person's source git repo (`src`, branch `main`) and a canonical bare repo (`can`)
+/// that has one extra merged commit on `refs/heads/main`.
+fn setup_source_and_canonical_repos(root: &Path) -> (PathBuf, PathBuf, String) {
+    let src = root.join("src");
+    let can = root.join("can.git");
+    let work = root.join("work");
+    fs::create_dir_all(&src).unwrap();
+
+    run_git(&src, &["init", "-b", "main"]);
+    run_git(&src, &["config", "user.name", "Tester"]);
+    run_git(&src, &["config", "user.email", "tester@example.com"]);
+    fs::write(src.join("README.md"), "base\n").unwrap();
+    run_git(&src, &["add", "README.md"]);
+    run_git(&src, &["commit", "-m", "initial"]);
+
+    run_git(
+        root,
+        &[
+            "clone",
+            "--bare",
+            src.to_str().unwrap(),
+            can.to_str().unwrap(),
+        ],
+    );
+    run_git(
+        root,
+        &["clone", can.to_str().unwrap(), work.to_str().unwrap()],
+    );
+    run_git(&work, &["config", "user.name", "Orch"]);
+    run_git(&work, &["config", "user.email", "orch@example.com"]);
+    fs::write(work.join("feature.txt"), "landed feature\n").unwrap();
+    run_git(&work, &["add", "feature.txt"]);
+    run_git(&work, &["commit", "-m", "goal work"]);
+    run_git(&work, &["push", "origin", "HEAD:refs/heads/main"]);
+
+    let canonical_sha = run_git(&can, &["rev-parse", "refs/heads/main"]);
+    (src, can, canonical_sha)
+}
+
+enum MgmtCmd {
+    PauseForLeaseLoss(mpsc::SyncSender<()>),
+    Publish(mpsc::SyncSender<()>),
+}
+
+struct LiveEngine {
+    root: PathBuf,
+    socket: PathBuf,
+    stop_file: PathBuf,
+    peek_store: Arc<Mutex<PeekStore>>,
+    mgmt_tx: mpsc::Sender<MgmtCmd>,
+    stop: Arc<AtomicBool>,
+    stopper: Stopper,
+    server: Option<thread::JoinHandle<std::io::Result<()>>>,
+    manager: Option<thread::JoinHandle<()>>,
+}
+
+impl LiveEngine {
+    fn start(
+        tag: &str,
+        run_mode: RunMode,
+        seed_db: impl FnOnce(&mut orch_store::Connection, &Path) + Send + 'static,
+    ) -> Self {
+        let root = short_tmp(tag);
+        let db_path = root.join("orch.db");
+        let socket = root.join("engine.sock");
+        let stop_file = root.join("stop-request");
+
+        let mut conn = orch_store::open(&db_path).unwrap();
+        orch_store::migrate(&mut conn).unwrap();
+        seed_db(&mut conn, &root);
+
+        let board = Board::new().with_state_root(root.clone());
+        let peek_store = board.peek_store();
+        let (handler, desk) = Desk::pair_with(stop_file.clone(), || NOW, board);
+
+        let mut facts = EngineFacts::new("run-plc-1", NOW - 10.0);
+        facts.modes.run_mode = run_mode;
+        if run_mode == RunMode::Foreground {
+            facts.lease = LeaseState::Held;
+        }
+        desk.board().publish(&conn, &facts, NOW).unwrap();
+
+        let opts = ServerOptions::new(Arc::new(|_: &UnixStream| {
+            PeerContext::new(
+                None,
+                PeerVerdict {
+                    level: PeerLevel::Operate,
+                    reasons: Vec::new(),
+                    agent: None,
+                },
+            )
+        }));
+        let server = HumanServer::bind(&socket, Arc::new(handler), opts).unwrap();
+        let stopper = server.stopper();
+        let server_thread = thread::spawn(move || server.serve());
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop);
+        let (mgmt_tx, mgmt_rx) = mpsc::channel::<MgmtCmd>();
+        let manager_thread = thread::spawn(move || {
+            let mut tick_now = NOW;
+            while !stop_flag.load(Ordering::Relaxed) {
+                while let Ok(cmd) = mgmt_rx.try_recv() {
+                    tick_now += 1.0;
+                    match cmd {
+                        MgmtCmd::PauseForLeaseLoss(ack) => {
+                            orch_store::write(&mut conn, |tx| {
+                                orch_engine::control::pause_for_lease_loss(tx, tick_now)
+                                    .map_err(|_| orch_store::StoreError::Invalid("pause failed"))
+                            })
+                            .unwrap();
+                            facts.lease = desk.board().lease_state();
+                            desk.board().publish(&conn, &facts, tick_now).unwrap();
+                            let _ = ack.send(());
+                        }
+                        MgmtCmd::Publish(ack) => {
+                            desk.board().publish(&conn, &facts, tick_now).unwrap();
+                            let _ = ack.send(());
+                        }
+                    }
+                }
+                if let Some(ticket) = desk.next(Duration::from_millis(15)) {
+                    tick_now += 1.0;
+                    ticket.answer(|req| desk.board().answer(&mut conn, &facts, req, 1, tick_now));
+                }
+            }
+        });
+
+        Self {
+            root,
+            socket,
+            stop_file,
+            peek_store,
+            mgmt_tx,
+            stop,
+            stopper,
+            server: Some(server_thread),
+            manager: Some(manager_thread),
+        }
+    }
+
+    fn connect(&self) -> Screen {
+        let client = SocketClient::foreground(self.socket.clone());
+        let mut link = EngineLink::new(client).with_access(|c| match c.access() {
+            Some(SocketAccess::Operate) => LinkAccess::Operate {
+                leased: c.has_lease(),
+            },
+            Some(SocketAccess::StopOnly) => LinkAccess::StopOnly,
+            _ => LinkAccess::ReadOnly,
+        });
+        assert_eq!(link.connect(), Ok(Sync::Snapshot));
+        link
+    }
+
+    fn pause_for_lease_loss(&self) {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.mgmt_tx.send(MgmtCmd::PauseForLeaseLoss(tx)).unwrap();
+        rx.recv().unwrap();
+    }
+
+    fn publish_now(&self) {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.mgmt_tx.send(MgmtCmd::Publish(tx)).unwrap();
+        rx.recv().unwrap();
+    }
+}
+
+impl Drop for LiveEngine {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        self.stopper.stop();
+        if let Some(h) = self.manager.take() {
+            let _ = h.join();
+        }
+        if let Some(h) = self.server.take() {
+            let _ = h.join();
+        }
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn poll_until(link: &mut Screen, mut pred: impl FnMut(&orch_contract::Snapshot) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if let Some(s) = link.snapshot()
+            && pred(s)
+        {
+            return;
+        }
+        let _ = link.poll().unwrap();
+        thread::sleep(Duration::from_millis(15));
+    }
+    panic!("condition not satisfied before timeout");
+}
+
+#[test]
+fn peek_and_raw_log_over_real_unix_socket() {
+    let engine = LiveEngine::start("peek", RunMode::Unattended, |conn, _| {
+        orch_store::write(conn, |tx| {
+            tx.execute(
+                "INSERT INTO repos (id, source_path, canonical_path, default_branch, created_at) \
+                 VALUES ('R1', '/tmp/src', '/tmp/can', 'main', ?1)",
+                [NOW - 500.0],
+            )?;
+            orch_store::work::insert_goal(
+                tx,
+                &orch_store::work::NewGoal {
+                    id: "G1",
+                    repo_id: "R1",
+                    prompt: "peek test",
+                    state: "active",
+                    milestone: Some("M1"),
+                    allowed_effects: &[],
+                    created_at: Some(NOW - 400.0),
+                },
+                NOW - 400.0,
+            )?;
+            orch_store::v4::set_goal_phase(tx, "G1", "running", NOW - 400.0)?;
+            orch_store::work::insert_lineage(tx, "L1", "R1", &[], &[], NOW - 400.0)?;
+            let spec = json!({"title": "Implement parser"});
+            orch_store::work::insert_cards(
+                tx,
+                &[orch_store::work::NewCard {
+                    id: "C00001",
+                    goal_id: "G1",
+                    repo_id: "R1",
+                    lineage_id: "L1",
+                    slug: "parser",
+                    kind: "build",
+                    spec: &spec,
+                    depends_on: &[],
+                    state: "running",
+                    acceptance_ref: None,
+                    acceptance_hashes: &[],
+                    hold_reason: None,
+                    hold_kind: None,
+                    created_at: Some(NOW - 300.0),
+                }],
+                NOW - 300.0,
+            )?;
+            tx.execute(
+                "INSERT INTO attempts \
+                 (id, card_id, lineage_id, role, offering_id, host_id, base_sha, start_tree, started_at) \
+                 VALUES ('A00001', 'C00001', 'L1', 'build', 'claude-sonnet', 'local', \
+                         '1111111111111111111111111111111111111111', \
+                         '2222222222222222222222222222222222222222', ?1)",
+                [NOW - 200.0],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    });
+
+    {
+        let mut store = engine.peek_store.lock().unwrap();
+        assert!(store.start_attempt("A00001", "C00001", None));
+        store.record_body(
+            "A00001",
+            NOW - 10.0,
+            &EventBody::ToolUse(ToolUse {
+                id: Some("t1".into()),
+                name: "Bash".into(),
+                input: json!({"command": "cargo test -q"}),
+            }),
+        );
+        store.record_raw_chunk(
+            "A00001",
+            "starting parser tests\nTOKEN=sk-ant-api03-AAAAAAAAAAAAAAAAAAAA\nall green\n",
+        );
+    }
+
+    let mut screen = engine.connect();
+    let t0 = Instant::now();
+    let mut live = screen.peek("C00001", "A00001", t0).unwrap();
+    assert_eq!(live.view().card_id, "C00001");
+    assert_eq!(live.view().attempt_id, "A00001");
+    assert_eq!(live.view().entries.len(), 1);
+    assert_eq!(live.view().raw_pages, 1);
+
+    // Push a second event and poll after 2s to verify incremental since_index advancing.
+    {
+        let mut store = engine.peek_store.lock().unwrap();
+        store.record_body(
+            "A00001",
+            NOW - 5.0,
+            &EventBody::ToolUse(ToolUse {
+                id: Some("t2".into()),
+                name: "Edit".into(),
+                input: json!({"file_path": "src/lib.rs"}),
+            }),
+        );
+    }
+    assert!(
+        !screen
+            .poll_peek(&mut live, t0 + Duration::from_millis(200))
+            .unwrap()
+    );
+    assert!(
+        screen
+            .poll_peek(&mut live, t0 + Duration::from_secs(2))
+            .unwrap()
+    );
+    assert_eq!(live.view().entries.len(), 2);
+    assert!(live.view().next_index >= 2);
+
+    // Raw log page returns sanitized, redacted worker lines.
+    let page = screen.raw_log(&live, 0).unwrap();
+    assert_eq!(page.page, 0);
+    assert_eq!(page.pages, 1);
+    assert!(page.lines.iter().all(|l| l.origin == TextOrigin::Worker));
+    let joined: String = page
+        .lines
+        .iter()
+        .map(|l| l.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(joined.contains("starting parser tests"));
+    assert!(joined.contains("all green"));
+    assert!(
+        !joined.contains("sk-ant-api03-AAAAAAAAAAAAAAAAAAAA"),
+        "raw_log leaked secret: {joined}"
+    );
+}
+
+#[test]
+fn landing_apply_branch_and_dirty_main_fallback_over_real_unix_socket() {
+    let repo_holder = Arc::new(Mutex::new((PathBuf::new(), PathBuf::new(), String::new())));
+    let holder_setup = Arc::clone(&repo_holder);
+
+    let engine = LiveEngine::start("land", RunMode::Unattended, move |conn, root| {
+        let (src, can, sha) = setup_source_and_canonical_repos(root);
+        *holder_setup.lock().unwrap() = (src.clone(), can.clone(), sha);
+
+        orch_store::write(conn, |tx| {
+            tx.execute(
+                "INSERT INTO repos (id, source_path, canonical_path, default_branch, created_at) \
+                 VALUES ('R1', ?1, ?2, 'main', ?3)",
+                (src.to_str().unwrap(), can.to_str().unwrap(), NOW - 500.0),
+            )?;
+            for (gid, prompt) in [("G1", "first goal"), ("G2", "second goal")] {
+                orch_store::work::insert_goal(
+                    tx,
+                    &orch_store::work::NewGoal {
+                        id: gid,
+                        repo_id: "R1",
+                        prompt,
+                        state: "done",
+                        milestone: Some("M1"),
+                        allowed_effects: &[],
+                        created_at: Some(NOW - 400.0),
+                    },
+                    NOW - 400.0,
+                )?;
+                orch_store::v4::set_goal_phase(tx, gid, "briefing", NOW - 100.0)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    });
+
+    let (src_repo, _can_repo, canonical_sha) = repo_holder.lock().unwrap().clone();
+    let mut screen = engine.connect();
+
+    // Both G1 and G2 surface landing_pending in Snapshot.todo.fyi.
+    let g1_item_version = {
+        let snap = screen.snapshot().unwrap();
+        let item = snap
+            .todo
+            .fyi
+            .iter()
+            .find(|i| i.item_id == "landing_pending:G1" && i.kind == TodoKind::LandingPending)
+            .expect("expected landing_pending:G1 in todo.fyi");
+        item.version
+    };
+
+    // 1. Landing G1 onto orch/G1 branch requires Enter confirm (not human_only).
+    let req_g1 = ActionRequest {
+        request_id: "land-g1".into(),
+        action: orch_contract::ActionKind::LandingApply,
+        item_id: Some("landing_pending:G1".into()),
+        target: Some(TargetRef::new(Kind::Goal, "G1").unwrap()),
+        params: ActionParams::LandingApply {
+            goal_id: "G1".into(),
+            target: LandingTarget::Branch,
+        },
+        expect: Expect {
+            snapshot_seq: Some(screen.snapshot().unwrap().seq),
+            item_version: Some(g1_item_version),
+            blueprint: None,
+            merge_id: None,
+        },
+    };
+    let resp1 = screen.act(&req_g1).unwrap();
+    assert_eq!(resp1.status, ActionStatus::NeedsConfirm);
+    let challenge1 = resp1.challenge.expect("expected confirm challenge");
+    assert!(!challenge1.human_only);
+
+    let done1 = screen
+        .confirm(
+            &challenge1.challenge_id,
+            "land-g1-confirm".into(),
+            NOW + 5.0,
+        )
+        .unwrap();
+    assert_eq!(done1.status, ActionStatus::Done);
+    assert_eq!(
+        run_git(&src_repo, &["rev-parse", "refs/heads/orch/G1"]),
+        canonical_sha
+    );
+
+    poll_until(&mut screen, |s| {
+        s.goals
+            .iter()
+            .any(|g| g.goal_id == "G1" && g.phase == GoalPhase::Landed)
+            && s.todo.fyi.iter().all(|i| i.item_id != "landing_pending:G1")
+            && s.banners.iter().any(|b| {
+                b.banner_id == "landing:G1" && b.message.key == MessageKey::BriefLandingDoneBranch
+            })
+    });
+
+    // 2. Dirty worktree in src_repo forces Main landing on G2 to fall back safely to orch/G2.
+    fs::write(src_repo.join("README.md"), "uncommitted local edit\n").unwrap();
+    let g2_item_version = screen
+        .snapshot()
+        .unwrap()
+        .todo
+        .fyi
+        .iter()
+        .find(|i| i.item_id == "landing_pending:G2")
+        .unwrap()
+        .version;
+    let req_g2 = ActionRequest {
+        request_id: "land-g2".into(),
+        action: orch_contract::ActionKind::LandingApply,
+        item_id: Some("landing_pending:G2".into()),
+        target: Some(TargetRef::new(Kind::Goal, "G2").unwrap()),
+        params: ActionParams::LandingApply {
+            goal_id: "G2".into(),
+            target: LandingTarget::Main,
+        },
+        expect: Expect {
+            snapshot_seq: Some(screen.snapshot().unwrap().seq),
+            item_version: Some(g2_item_version),
+            blueprint: None,
+            merge_id: None,
+        },
+    };
+    let resp2 = screen.act(&req_g2).unwrap();
+    assert_eq!(resp2.status, ActionStatus::NeedsConfirm);
+    let challenge2 = resp2.challenge.expect("expected confirm challenge for G2");
+    let done2 = screen
+        .confirm(
+            &challenge2.challenge_id,
+            "land-g2-confirm".into(),
+            NOW + 10.0,
+        )
+        .unwrap();
+    assert_eq!(done2.status, ActionStatus::Done);
+
+    // Fallback branch landed, person's dirty README.md left completely untouched.
+    assert_eq!(
+        run_git(&src_repo, &["rev-parse", "refs/heads/orch/G2"]),
+        canonical_sha
+    );
+    assert_eq!(
+        fs::read_to_string(src_repo.join("README.md")).unwrap(),
+        "uncommitted local edit\n"
+    );
+    poll_until(&mut screen, |s| {
+        s.goals
+            .iter()
+            .any(|g| g.goal_id == "G2" && g.phase == GoalPhase::Landed)
+            && s.banners.iter().any(|b| {
+                b.banner_id == "landing:G2"
+                    && b.message.key == MessageKey::BriefLandingFallbackDirty
+            })
+    });
+}
+
+#[test]
+fn control_resume_recovery_resume_and_exit_choice_over_real_unix_socket() {
+    let engine = LiveEngine::start("ctrl", RunMode::Foreground, |conn, _| {
+        orch_store::write(conn, |tx| {
+            tx.execute(
+                "INSERT INTO repos (id, source_path, canonical_path, default_branch, created_at) \
+                 VALUES ('R1', '/tmp/src', '/tmp/can', 'main', ?1)",
+                [NOW - 500.0],
+            )?;
+            orch_store::work::insert_goal(
+                tx,
+                &orch_store::work::NewGoal {
+                    id: "G1",
+                    repo_id: "R1",
+                    prompt: "foreground goal",
+                    state: "active",
+                    milestone: Some("M1"),
+                    allowed_effects: &[],
+                    created_at: Some(NOW - 400.0),
+                },
+                NOW - 400.0,
+            )?;
+            orch_store::v4::set_goal_phase(tx, "G1", "running", NOW - 400.0)?;
+            orch_store::work::insert_lineage(tx, "L1", "R1", &[], &[], NOW - 400.0)?;
+            let spec = json!({"title": "Active card"});
+            orch_store::work::insert_cards(
+                tx,
+                &[orch_store::work::NewCard {
+                    id: "C00001",
+                    goal_id: "G1",
+                    repo_id: "R1",
+                    lineage_id: "L1",
+                    slug: "active-card",
+                    kind: "build",
+                    spec: &spec,
+                    depends_on: &[],
+                    state: "running",
+                    acceptance_ref: None,
+                    acceptance_hashes: &[],
+                    hold_reason: None,
+                    hold_kind: None,
+                    created_at: Some(NOW - 300.0),
+                }],
+                NOW - 300.0,
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    });
+
+    let mut screen = engine.connect();
+
+    // 1. Full stop -> Resume requires HumanOnly confirmation, then confirm clears full stop.
+    let stop_resp = screen.stop_all("stop-1".into()).unwrap();
+    assert_eq!(stop_resp.status, ActionStatus::Done);
+    poll_until(&mut screen, |s| {
+        s.engine.stops.iter().any(|st| st.scope == "all")
+            && s.todo
+                .decide_now
+                .iter()
+                .any(|i| i.item_id == "resume_all:all")
+    });
+
+    let resume_all_version = screen
+        .snapshot()
+        .unwrap()
+        .todo
+        .decide_now
+        .iter()
+        .find(|i| i.item_id == "resume_all:all")
+        .unwrap()
+        .version;
+    let resume_all_req = ActionRequest {
+        request_id: "res-full-1".into(),
+        action: orch_contract::ActionKind::Resume,
+        item_id: Some("resume_all:all".into()),
+        target: None,
+        params: ActionParams::Resume {
+            scope: "all".into(),
+            target: None,
+        },
+        expect: Expect {
+            snapshot_seq: Some(screen.snapshot().unwrap().seq),
+            item_version: Some(resume_all_version),
+            blueprint: None,
+            merge_id: None,
+        },
+    };
+    let challenge_resp = screen.act(&resume_all_req).unwrap();
+    assert_eq!(challenge_resp.status, ActionStatus::NeedsConfirm);
+    let challenge_full = challenge_resp
+        .challenge
+        .as_ref()
+        .expect("expected human_only confirm challenge");
+    assert!(
+        challenge_full.human_only,
+        "lifting a full stop must require human_only confirmation"
+    );
+    let confirmed = screen
+        .confirm(
+            &challenge_full.challenge_id,
+            "res-full-confirm".into(),
+            NOW + 5.0,
+        )
+        .unwrap();
+    assert_eq!(confirmed.status, ActionStatus::Done);
+    poll_until(&mut screen, |s| s.engine.stops.is_empty());
+
+    // 2. Plain pause via ExitChoice::Pause -> Resume runs immediately without confirmation!
+    let ex_pause = screen
+        .exit_choice("ex-pause".into(), ExitChoice::Pause)
+        .unwrap();
+    assert_eq!(ex_pause.status, ActionStatus::Done);
+    poll_until(&mut screen, |s| {
+        s.engine.state == EngineState::Paused
+            && s.todo
+                .decide_now
+                .iter()
+                .any(|i| i.item_id == "resume_pause:all")
+    });
+
+    let resume_pause_version = screen
+        .snapshot()
+        .unwrap()
+        .todo
+        .decide_now
+        .iter()
+        .find(|i| i.item_id == "resume_pause:all")
+        .unwrap()
+        .version;
+    let resume_pause_req = ActionRequest {
+        request_id: "res-pause-1".into(),
+        action: orch_contract::ActionKind::Resume,
+        item_id: Some("resume_pause:all".into()),
+        target: None,
+        params: ActionParams::Resume {
+            scope: "all".into(),
+            target: None,
+        },
+        expect: Expect {
+            snapshot_seq: Some(screen.snapshot().unwrap().seq),
+            item_version: Some(resume_pause_version),
+            blueprint: None,
+            merge_id: None,
+        },
+    };
+    let resumed_pause = screen.act(&resume_pause_req).unwrap();
+    assert_eq!(resumed_pause.status, ActionStatus::Done);
+    poll_until(&mut screen, |s| s.engine.state == EngineState::Running);
+
+    // 3. Foreground lease-loss pause -> RecoveryBanner appears -> resume_interrupted clears it!
+    engine.pause_for_lease_loss();
+    poll_until(&mut screen, |s| s.recovery.is_some());
+    let banner = screen.snapshot().unwrap().recovery.clone().unwrap();
+    assert_eq!(banner.cause, "lease_lost");
+    assert_eq!(banner.goal_ids, vec!["G1"]);
+    assert_eq!(banner.cards_left, 1);
+
+    let rec_resp = screen.resume_interrupted("rec-1".into(), &banner).unwrap();
+    assert_eq!(rec_resp.status, ActionStatus::Done);
+    poll_until(&mut screen, |s| {
+        s.recovery.is_none() && s.engine.state == EngineState::Running
+    });
+
+    // 4. Foreground ExitChoice::StopAll records full stop and writes stop-request file.
+    let _ = fs::remove_file(&engine.stop_file);
+    engine.publish_now();
+    let ex_stop = screen
+        .exit_choice("ex-stop".into(), ExitChoice::StopAll)
+        .unwrap();
+    assert_eq!(ex_stop.status, ActionStatus::Done);
+    assert!(
+        engine.stop_file.is_file(),
+        "foreground ExitChoice::StopAll must write stop-request file"
+    );
+    poll_until(&mut screen, |s| {
+        s.engine.stops.iter().any(|st| st.scope == "all")
+    });
+}

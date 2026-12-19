@@ -11,6 +11,7 @@ use std::sync::Arc;
 use orch_contract::ids::{Kind, parse_id};
 use orch_contract::text::strip_terminal_controls;
 use orch_contract::{DisplayText, ModelInfo, PeekEntry, PeekView, RawLogPage, TextOrigin};
+pub use orch_harness::event as harness_event;
 use orch_harness::event::{ErrorKind, Event, EventBody, RateStatus, ToolUse};
 use serde_json::Value;
 

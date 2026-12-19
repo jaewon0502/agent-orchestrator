@@ -200,6 +200,22 @@ pub fn snapshot(
             })
         })
         .collect();
+    let mut pending_landings: Vec<todo::PendingLanding<'_>> = Vec::new();
+    if has_v4 {
+        for goal in &goal_rows {
+            if matches!(goal.phase, GoalPhase::Briefing | GoalPhase::SeedOnly) {
+                let already_landed = v4::list_landings(conn, &goal.goal_id)?
+                    .iter()
+                    .any(|row| row.state == "landed" && row.undo_of_merge_id.is_none());
+                if !already_landed {
+                    pending_landings.push(todo::PendingLanding {
+                        goal_id: &goal.goal_id,
+                        created_at: goal.updated_at,
+                    });
+                }
+            }
+        }
+    }
     let pending_skills = crate::skills::pending_summary(conn)?;
     let human_paused_since = pause_info.filter(|p| !p.lease_lost).map(|p| p.since);
     let todo = todo::board(&Inputs {
@@ -210,6 +226,7 @@ pub fn snapshot(
         cards: &shown_ids,
         pending_apply: facts.pending_apply.as_ref(),
         unread_briefings: unread_goal_briefings,
+        pending_landings,
         pending_skills,
     });
     let count = |states: &[CardState]| {

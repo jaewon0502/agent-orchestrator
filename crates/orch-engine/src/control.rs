@@ -524,9 +524,23 @@ pub(crate) fn done(request_id: String) -> ActionResponse {
     }
 }
 
+/// A `stale` answer (e.g. a recovery banner whose `lease_lost` pause was already cleared or
+/// superseded by a full stop).
+pub(crate) fn stale(request_id: String) -> ActionResponse {
+    ActionResponse {
+        request_id,
+        status: ActionStatus::Stale,
+        receipt: None,
+        error: None,
+        challenge: None,
+        effects: Vec::new(),
+        result: None,
+    }
+}
+
 /// Whether the request's own target agrees with its parameters, as the screen checks it
 /// (`orch-tui` `link::validate::scoped_target`): a full stop, a pause, and a vendor or
-/// offering stop have no target of their own, and a card stop's is that same card.
+/// offering stop/resume have no target of their own, and a card stop/resume's is that same card.
 fn request_target_agrees(req: &ActionRequest) -> bool {
     match (&req.target, &req.params) {
         (None, _) => true,
@@ -535,15 +549,50 @@ fn request_target_agrees(req: &ActionRequest) -> bool {
             ActionParams::Stop {
                 scope,
                 target: Some(id),
+            }
+            | ActionParams::Resume {
+                scope,
+                target: Some(id),
             },
         ) => scope == "card" && t.kind == Kind::Card && t.id == *id,
         (Some(_), _) => false,
     }
 }
 
-/// Answer a `stop` or `pause` action on `conn`, in one `BEGIN IMMEDIATE` transaction.
-/// `None` for any other action. A refused stop is a `rejected` answer (`bad_request` or
-/// `not_found`); a database failure is an error for the socket to answer `internal`.
+/// Whether a `resume` request has a syntactically valid scope, target, and `expect` shape.
+pub(crate) fn resume_request_valid(req: &ActionRequest) -> bool {
+    let ActionParams::Resume { scope, target } = &req.params else {
+        return false;
+    };
+    if !request_target_agrees(req)
+        || req.expect.blueprint.is_some()
+        || req.expect.merge_id.is_some()
+    {
+        return false;
+    }
+    let Some(parsed) = StopScope::parse(scope) else {
+        return false;
+    };
+    match (parsed, target.as_deref()) {
+        (StopScope::All, None) => true,
+        (StopScope::Vendor, Some(v)) => STOP_VENDORS.contains(&v),
+        (StopScope::Card | StopScope::Offering, Some(t)) => !t.trim().is_empty(),
+        _ => false,
+    }
+}
+
+fn session_action_shape_valid(req: &ActionRequest) -> bool {
+    req.item_id.is_none()
+        && req.target.is_none()
+        && req.expect.item_version.is_none()
+        && req.expect.blueprint.is_none()
+        && req.expect.merge_id.is_none()
+}
+
+/// Answer a `stop`, `pause`, `resume`, `recovery_resume`, or `exit_choice` action on `conn`,
+/// in one `BEGIN IMMEDIATE` transaction. `None` for any other action. A refused request is a
+/// `rejected` answer (`bad_request` or `not_found`) or `stale` for an outdated recovery banner;
+/// a database failure is an error for the socket to answer `internal`.
 ///
 /// # Errors
 /// A database failure.
@@ -556,13 +605,14 @@ pub fn act(
     let id = req.request_id.clone();
     if matches!(
         req.params,
-        ActionParams::Pause { .. } | ActionParams::Stop { .. }
+        ActionParams::Pause { .. } | ActionParams::Stop { .. } | ActionParams::Resume { .. }
     ) && !request_target_agrees(req)
     {
         return Some(Ok(rejected(id, "bad_request", MessageKey::ErrorBadRequest)));
     }
-    // A refused stop must leave nothing behind, so the transaction is rolled back on it.
+    // A refused control action must leave nothing behind, so the transaction is rolled back on it.
     let mut refused = None;
+    let mut is_stale = false;
     let outcome = match &req.params {
         // The reference's pause takes no arguments: it pauses the whole queue, which an
         // action writes as scope "all" with no target. Anything narrower is refused rather
@@ -580,9 +630,43 @@ pub fn act(
                 .map(|_| ())
                 .or_else(|e| keep(&mut refused, e))
         }),
+        ActionParams::Resume { scope, target } => {
+            if !resume_request_valid(req) {
+                return Some(Ok(rejected(id, "bad_request", MessageKey::ErrorBadRequest)));
+            }
+            orch_store::write(conn, |tx| {
+                resume(tx, scope, target.as_deref(), now)
+                    .map(|_| ())
+                    .or_else(|e| keep(&mut refused, e))
+            })
+        }
+        ActionParams::RecoveryResume { goal_ids } => {
+            if !session_action_shape_valid(req) {
+                return Some(Ok(rejected(id, "bad_request", MessageKey::ErrorBadRequest)));
+            }
+            orch_store::write(conn, |tx| match recovery_resume(tx, goal_ids, now) {
+                Ok(RecoveryResumeOutcome::Resumed { .. }) => Ok(()),
+                Ok(RecoveryResumeOutcome::Stale) => {
+                    is_stale = true;
+                    Ok(())
+                }
+                Err(e) => keep(&mut refused, e),
+            })
+        }
+        ActionParams::ExitChoice { choice } => {
+            if !session_action_shape_valid(req) {
+                return Some(Ok(rejected(id, "bad_request", MessageKey::ErrorBadRequest)));
+            }
+            orch_store::write(conn, |tx| {
+                apply_exit_choice(tx, choice, running, now)
+                    .map(|_| ())
+                    .or_else(|e| keep(&mut refused, e))
+            })
+        }
         _ => return None,
     };
     Some(match (outcome, refused) {
+        (Ok(()), _) if is_stale => Ok(stale(id)),
         (Ok(()), _) => Ok(done(id)),
         (Err(_), Some(ControlError::NotFound)) => {
             Ok(rejected(id, "not_found", MessageKey::ErrorNotFound))
@@ -899,11 +983,10 @@ mod tests {
     #[test]
     fn other_actions_are_not_handled() {
         let (_d, mut conn) = db();
-        let req = request(ActionParams::Resume {
-            scope: "all".into(),
-            target: None,
+        let req = request(ActionParams::GoalFollowup {
+            goal_id: "G1".into(),
         });
-        assert_eq!(req.action, ActionKind::Resume);
+        assert_eq!(req.action, ActionKind::GoalFollowup);
         assert!(act(&mut conn, &req, 0, 1.0).is_none());
     }
 
