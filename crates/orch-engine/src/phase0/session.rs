@@ -1,0 +1,1672 @@
+//! Phase 0 Screen 0–3 session state machine and playbook auto-selection
+//! (DESIGN.md §25.1–§25.4, §27.7, U12, U53).
+//!
+//! Persists session state durably in schema 4 `goals` and `phase0_sessions`, stores redacted
+//! attachment bodies at `<state_root>/attachments/<goal_id>/<sha256>` with mode `0600`, and
+//! materializes approved `PlanPreview` cards (promoting preview model pins from `pins_json`)
+//! atomically on launch.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::{self, OpenOptions};
+use std::io::Write as _;
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+use std::path::Path;
+
+use orch_contract::ids::{Kind, parse_canonical_id};
+use orch_contract::{
+    Answer, AnswerChoice, ApprovalMode, AttachmentIn, AttachmentRef, Blueprint, CardKind,
+    DisplayText, FailureMenu, FolderInfo, FolderKind, GoalPhase, LimitSafety, MessageKey,
+    MessageRef, Phase0Session, PlanPreview, PlaybookKind, PrepareProgress, Question, StepStatus,
+    TextOrigin,
+};
+use orch_store::v4::{self, GoalV4Update, Phase0SessionRow};
+use orch_store::work::{NewCard, insert_cards, insert_lineage, issue_id};
+use orch_store::write::IdKind;
+use orch_store::{Connection, StoreError, read};
+use serde_json::Value;
+
+use crate::clean::strip_controls;
+use crate::hex;
+use crate::redact::redact;
+
+/// Maximum UTF-8 bytes allowed for the Screen 0 prompt text.
+pub const MAX_INPUT_BYTES: usize = 64 * 1024;
+/// Maximum UTF-8 bytes allowed for a single attachment body (§26.10).
+pub const MAX_ATTACHMENT_BYTES: usize = 256 * 1024;
+/// Maximum attachments accepted on one Phase 0 session.
+pub const MAX_ATTACHMENTS: usize = 8;
+
+/// Auto-selected playbook and the contract reason key derived from input/repo signals (§25.1).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlaybookSelection {
+    pub playbook: PlaybookKind,
+    pub reason: MessageRef,
+}
+
+/// How to launch a goal from Screen 3 (`launching`, §25.4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LaunchMode {
+    /// Materialize cards as `ready` and move goal phase to `running`.
+    Now,
+    /// Materialize cards as `held` (`hold_kind = "human"`) and move goal phase to `running`.
+    Hold,
+    /// Stop after Seed without creating build cards (`state = "done"`, `phase = "seed_only"`).
+    SeedOnly,
+}
+
+/// Outcome of launching a Phase 0 goal from Screen 3.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LaunchOutcome {
+    pub goal_id: String,
+    pub phase: GoalPhase,
+    pub created_card_ids: Vec<String>,
+    pub promoted_pins: usize,
+}
+
+/// Request payload for starting a new Phase 0 session (`ActionParams::Phase0Start`).
+#[derive(Clone, Debug)]
+pub struct StartSessionRequest<'a> {
+    pub repo_id: &'a str,
+    pub text: &'a str,
+    pub attachments: &'a [AttachmentIn],
+    pub folder: FolderInfo,
+    pub approval_mode: ApprovalMode,
+    pub has_failing_tests: bool,
+    pub has_metric_repo: bool,
+}
+
+/// Errors returned by Phase 0 session operations.
+#[derive(Debug)]
+pub enum SessionError {
+    Invalid(&'static str),
+    FolderRefused,
+    WrongPhase,
+    NotFound,
+    PlanHasViolations,
+    Store(StoreError),
+    Io(std::io::Error),
+}
+
+impl From<StoreError> for SessionError {
+    fn from(err: StoreError) -> Self {
+        Self::Store(err)
+    }
+}
+
+impl From<std::io::Error> for SessionError {
+    fn from(err: std::io::Error) -> Self {
+        Self::Io(err)
+    }
+}
+
+fn plain_msg(key: MessageKey) -> MessageRef {
+    MessageRef {
+        key,
+        args: BTreeMap::new(),
+        text_args: BTreeMap::new(),
+    }
+}
+
+fn words_msg(key: MessageKey, matched: &[&str]) -> MessageRef {
+    let mut text_args = BTreeMap::new();
+    text_args.insert(
+        "words".to_owned(),
+        DisplayText::new(matched.join(", "), TextOrigin::Human),
+    );
+    MessageRef {
+        key,
+        args: BTreeMap::new(),
+        text_args,
+    }
+}
+
+fn collect_matches<'a>(haystack_lower: &str, needles: &[(&'a str, &'a str)]) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    for &(needle, display) in needles {
+        if haystack_lower.contains(needle) && !out.contains(&display) {
+            out.push(display);
+        }
+    }
+    out
+}
+
+fn looks_like_stack_trace(text: &str) -> bool {
+    text.contains("Traceback (most recent call last)")
+        || text.contains("panicked at ")
+        || text.contains("thread '") && text.contains("' panicked at")
+        || text.contains("Exception in thread ")
+        || text.contains("NullPointerException")
+        || text.contains("TypeError:")
+        || text.contains("ReferenceError:")
+        || (text.contains("Error:") && text.contains("\n    at "))
+}
+
+/// Choose a playbook from Screen 0 input, attachment text, and folder/repo state (DESIGN.md §25.1,
+/// U53).
+///
+/// Empty folders never select `bugfix` or `gardening` because there is no existing code to repair
+/// or clean up.
+#[must_use]
+pub fn select_playbook(
+    input_text: &str,
+    attachment_texts: &[&str],
+    folder_kind: FolderKind,
+    has_failing_tests: bool,
+    has_metric_repo: bool,
+) -> PlaybookSelection {
+    let mut combined = String::from(input_text);
+    for att in attachment_texts {
+        combined.push('\n');
+        combined.push_str(att);
+    }
+    let lower = combined.to_lowercase();
+    let allow_existing_only = folder_kind != FolderKind::Empty;
+
+    // 1. Bugfix signals (existing repo/folder only).
+    if allow_existing_only {
+        if looks_like_stack_trace(&combined) {
+            return PlaybookSelection {
+                playbook: PlaybookKind::Bugfix,
+                reason: plain_msg(MessageKey::PlaybookSignalStackTrace),
+            };
+        }
+        if has_failing_tests {
+            return PlaybookSelection {
+                playbook: PlaybookKind::Bugfix,
+                reason: plain_msg(MessageKey::PlaybookSignalFailingTest),
+            };
+        }
+        let error_words = collect_matches(
+            &lower,
+            &[
+                ("bugfix", "bugfix"),
+                ("bug", "bug"),
+                ("broken", "broken"),
+                ("crash", "crash"),
+                ("regression", "regression"),
+                ("failing", "failing"),
+                ("error", "error"),
+                ("fix ", "fix"),
+            ],
+        );
+        if !error_words.is_empty() {
+            return PlaybookSelection {
+                playbook: PlaybookKind::Bugfix,
+                reason: words_msg(MessageKey::PlaybookSignalErrorWords, &error_words),
+            };
+        }
+    }
+
+    // 2. Prototype signals (short deadline / hackathon / demo).
+    let hurry_words = collect_matches(
+        &lower,
+        &[
+            ("hackathon", "hackathon"),
+            ("prototype", "prototype"),
+            ("demo", "demo"),
+            ("mvp", "mvp"),
+            ("poc", "poc"),
+            ("quick", "quick"),
+            ("weekend", "weekend"),
+        ],
+    );
+    if !hurry_words.is_empty() {
+        return PlaybookSelection {
+            playbook: PlaybookKind::Prototype,
+            reason: words_msg(MessageKey::PlaybookSignalHurryWords, &hurry_words),
+        };
+    }
+
+    // 3. Hillclimb signals (ML metric repo or score optimization words).
+    if has_metric_repo {
+        return PlaybookSelection {
+            playbook: PlaybookKind::Hillclimb,
+            reason: plain_msg(MessageKey::PlaybookSignalMetricRepo),
+        };
+    }
+    let metric_words = collect_matches(
+        &lower,
+        &[
+            ("accuracy", "accuracy"),
+            ("benchmark", "benchmark"),
+            ("latency", "latency"),
+            ("auc", "auc"),
+            ("rmse", "rmse"),
+            ("f1 score", "f1"),
+            ("improve score", "score"),
+            ("optimize", "optimize"),
+        ],
+    );
+    if !metric_words.is_empty() {
+        return PlaybookSelection {
+            playbook: PlaybookKind::Hillclimb,
+            reason: words_msg(MessageKey::PlaybookSignalMetricWords, &metric_words),
+        };
+    }
+
+    // 4. Gardening signals (existing repo/folder only).
+    if allow_existing_only {
+        let cleanup_words = collect_matches(
+            &lower,
+            &[
+                ("refactor", "refactor"),
+                ("dead code", "dead code"),
+                ("cleanup", "cleanup"),
+                ("clean up", "clean up"),
+                ("tech debt", "tech debt"),
+                ("legacy", "legacy"),
+            ],
+        );
+        if !cleanup_words.is_empty() {
+            return PlaybookSelection {
+                playbook: PlaybookKind::Gardening,
+                reason: words_msg(MessageKey::PlaybookSignalCleanupWords, &cleanup_words),
+            };
+        }
+    }
+
+    PlaybookSelection {
+        playbook: PlaybookKind::Feature,
+        reason: plain_msg(MessageKey::PlaybookSignalNone),
+    }
+}
+
+/// Validate a batch of reverse-questions against DESIGN.md §25.1: unique non-empty IDs,
+/// exactly 3 options numbered `1, 2, 3`, and exactly one `recommended = true` option.
+#[must_use]
+pub fn valid_questions(questions: &[Question]) -> bool {
+    let mut ids = HashSet::new();
+    questions.iter().all(|q| {
+        let id = q.question_id.trim();
+        if id.is_empty() || id != q.question_id || q.prompt.text.trim().is_empty() {
+            return false;
+        }
+        if !ids.insert(id) || q.options.len() != 3 {
+            return false;
+        }
+        let nums_ok = q
+            .options
+            .iter()
+            .enumerate()
+            .all(|(idx, opt)| opt.n == (idx as i64) + 1 && !opt.text.text.trim().is_empty());
+        let rec_count = q.options.iter().filter(|o| o.recommended).count();
+        nums_ok && rec_count == 1
+    })
+}
+
+fn ensure_private_dir(path: &Path) -> Result<(), SessionError> {
+    if path.exists() {
+        let meta = fs::symlink_metadata(path)?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(SessionError::Invalid(
+                "attachment directory is not a regular directory",
+            ));
+        }
+        return Ok(());
+    }
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    builder.mode(0o700);
+    builder.create(path)?;
+    Ok(())
+}
+
+fn write_attachment_file(
+    state_root: &Path,
+    goal_id: &str,
+    name: &str,
+    raw_text: &str,
+) -> Result<AttachmentRef, SessionError> {
+    let clean_name = strip_controls(name).trim().to_owned();
+    if clean_name.is_empty() || clean_name.contains('/') || clean_name.contains('\\') {
+        return Err(SessionError::Invalid("invalid attachment name"));
+    }
+    if raw_text.len() > MAX_ATTACHMENT_BYTES {
+        return Err(SessionError::Invalid("attachment exceeds byte limit"));
+    }
+    let sanitized = redact(&strip_controls(raw_text));
+    let digest = hex::sha256(sanitized.as_bytes());
+
+    let dir = state_root.join("attachments").join(goal_id);
+    ensure_private_dir(&dir)?;
+    let dest = dir.join(&digest);
+    if !dest.exists() {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        opts.mode(0o600);
+        match opts.open(&dest) {
+            Ok(mut file) => {
+                file.write_all(sanitized.as_bytes())?;
+                file.sync_all()?;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(SessionError::Io(err)),
+        }
+    }
+    Ok(AttachmentRef {
+        name: clean_name,
+        bytes: i64::try_from(sanitized.len()).unwrap_or(i64::MAX),
+        sha256: digest,
+    })
+}
+
+fn next_unique_goal_id(tx: &orch_store::Transaction<'_>) -> Result<String, StoreError> {
+    loop {
+        let id = issue_id(tx, IdKind::Goal)?;
+        let exists = tx
+            .prepare("SELECT 1 FROM goals WHERE id = ?1 LIMIT 1")?
+            .query([&id])?
+            .next()?
+            .is_some();
+        if !exists {
+            return Ok(id);
+        }
+    }
+}
+
+fn next_unique_card_id(tx: &orch_store::Transaction<'_>) -> Result<String, StoreError> {
+    loop {
+        let id = issue_id(tx, IdKind::Card)?;
+        let exists = tx
+            .prepare("SELECT 1 FROM cards WHERE id = ?1 LIMIT 1")?
+            .query([&id])?
+            .next()?
+            .is_some();
+        if !exists {
+            return Ok(id);
+        }
+    }
+}
+
+fn next_unique_lineage_id(tx: &orch_store::Transaction<'_>) -> Result<String, StoreError> {
+    loop {
+        let id = issue_id(tx, IdKind::Lineage)?;
+        let exists = tx
+            .prepare("SELECT 1 FROM lineages WHERE id = ?1 LIMIT 1")?
+            .query([&id])?
+            .next()?
+            .is_some();
+        if !exists {
+            return Ok(id);
+        }
+    }
+}
+
+/// Start a new Phase 0 goal session (`ActionParams::Phase0Start`), persisting sanitized
+/// attachments (`0600`) under `state_root`, inserting `goals` + `phase0_sessions` in schema 4,
+/// and returning `(Phase0Session, PlaybookSelection)`.
+///
+/// # Errors
+/// Returns [`SessionError`] on invalid input, refused folder, schema < 4, I/O error, or SQLite
+/// error.
+pub fn start_session(
+    conn: &mut Connection,
+    state_root: &Path,
+    req: &StartSessionRequest<'_>,
+    now: f64,
+) -> Result<(Phase0Session, PlaybookSelection), SessionError> {
+    if !now.is_finite() {
+        return Err(SessionError::Invalid("now must be finite"));
+    }
+    if orch_store::user_version(conn)? < 4 {
+        return Err(SessionError::Invalid(
+            "phase0 sessions require schema version 4",
+        ));
+    }
+    if req.folder.kind == FolderKind::Refused {
+        return Err(SessionError::FolderRefused);
+    }
+    if req.text.trim().is_empty() || req.text.len() > MAX_INPUT_BYTES {
+        return Err(SessionError::Invalid("invalid goal prompt"));
+    }
+    if req.attachments.len() > MAX_ATTACHMENTS {
+        return Err(SessionError::Invalid("too many attachments"));
+    }
+    let clean_prompt = redact(&strip_controls(req.text));
+    if clean_prompt.trim().is_empty() {
+        return Err(SessionError::Invalid("invalid goal prompt"));
+    }
+
+    let att_slices: Vec<&str> = req.attachments.iter().map(|a| a.text.as_str()).collect();
+    let selection = select_playbook(
+        &clean_prompt,
+        &att_slices,
+        req.folder.kind,
+        req.has_failing_tests,
+        req.has_metric_repo,
+    );
+
+    // Reserve goal_id first via DB transaction after validating repo exists, or write attachments
+    // after allocating goal_id. To avoid orphan files if DB fails, allocate goal_id and write
+    // session atomically once attachments are prepared in memory? We need goal_id for the
+    // `<state_root>/attachments/<goal_id>/<sha256>` directory, so insert goal + session inside a
+    // transaction only after writing attachments or issue goal_id cleanly.
+    let goal_id = orch_store::write(conn, |tx| {
+        let repo_exists = tx
+            .prepare("SELECT 1 FROM repos WHERE id = ?1 LIMIT 1")?
+            .query([req.repo_id])?
+            .next()?
+            .is_some();
+        if !repo_exists {
+            return Err(StoreError::Invalid("repo not found"));
+        }
+        next_unique_goal_id(tx)
+    })?;
+
+    let mut stored_attachments = Vec::with_capacity(req.attachments.len());
+    for att in req.attachments {
+        stored_attachments.push(write_attachment_file(
+            state_root, &goal_id, &att.name, &att.text,
+        )?);
+    }
+
+    let att_values: Vec<Value> = stored_attachments
+        .iter()
+        .map(serde_json::to_value)
+        .collect::<Result<_, _>>()
+        .map_err(|_| SessionError::Invalid("failed to serialize attachments"))?;
+    let folder_val = serde_json::to_value(&req.folder)
+        .map_err(|_| SessionError::Invalid("failed to serialize folder"))?;
+
+    orch_store::write(conn, |tx| {
+        v4::insert_goal_v4(
+            tx,
+            &goal_id,
+            req.repo_id,
+            &clean_prompt,
+            "active",
+            "intake",
+            None,
+            &[],
+            &GoalV4Update {
+                approval_mode: Some(req.approval_mode.as_str()),
+                metric_scoring: None,
+                landing_target: None,
+                form: None,
+                model_override: None,
+                playbook: Some(selection.playbook.as_str()),
+            },
+            now,
+        )?;
+        v4::upsert_phase0_session(
+            tx,
+            &Phase0SessionRow {
+                goal_id: goal_id.clone(),
+                questions: Vec::new(),
+                attachments: att_values,
+                folder: folder_val,
+                prepare: None,
+                plan: None,
+                pins: BTreeMap::new(),
+                failure: None,
+                countdown_purpose: None,
+                countdown_deadline: None,
+                updated_at: now,
+            },
+        )
+    })?;
+
+    let session = Phase0Session {
+        goal_id,
+        phase: GoalPhase::Intake,
+        input_text: DisplayText::new(clean_prompt, TextOrigin::Human),
+        attachments: stored_attachments,
+        folder: req.folder.clone(),
+        approval_mode: req.approval_mode,
+        questions: Vec::new(),
+        blueprint: None,
+        prepare: None,
+        plan: None,
+        countdown_deadline: None,
+        failure: None,
+    };
+    Ok((session, selection))
+}
+
+/// Attach generated reverse-questions to an `intake` session, transitioning to `questioning`
+/// (or directly to `blueprint` when `questions` is empty per §25.1).
+///
+/// # Errors
+/// Returns [`SessionError`] on invalid questions, missing session, wrong phase, or SQLite error.
+pub fn set_questions(
+    conn: &mut Connection,
+    goal_id: &str,
+    questions: Vec<Question>,
+    now: f64,
+) -> Result<Phase0Session, SessionError> {
+    parse_canonical_id(goal_id, Some(Kind::Goal))
+        .map_err(|_| SessionError::Invalid("invalid goal_id"))?;
+    if !now.is_finite() || !valid_questions(&questions) {
+        return Err(SessionError::Invalid("invalid questions"));
+    }
+    let next_phase = if questions.is_empty() {
+        "blueprint"
+    } else {
+        "questioning"
+    };
+    let q_values: Vec<Value> = questions
+        .iter()
+        .map(serde_json::to_value)
+        .collect::<Result<_, _>>()
+        .map_err(|_| SessionError::Invalid("failed to serialize questions"))?;
+
+    orch_store::write(conn, |tx| {
+        let Some(meta) = v4::get_goal_v4_meta(tx, goal_id)? else {
+            return Err(StoreError::NotFound {
+                what: "goal",
+                key: goal_id.to_owned(),
+            });
+        };
+        if meta.phase != "intake" {
+            return Err(StoreError::Invalid("wrong_phase"));
+        }
+        let Some(mut row) = v4::get_phase0_session(tx, goal_id)? else {
+            return Err(StoreError::NotFound {
+                what: "phase0_session",
+                key: goal_id.to_owned(),
+            });
+        };
+        row.questions = q_values;
+        row.updated_at = now;
+        v4::upsert_phase0_session(tx, &row)?;
+        v4::set_goal_phase(tx, goal_id, next_phase, now)?;
+        Ok(())
+    })
+    .map_err(map_store_err)?;
+
+    load_session(conn, goal_id, None)?.ok_or(SessionError::NotFound)
+}
+
+/// Record a human answer to one question during `questioning` (`ActionParams::Phase0Answer`).
+///
+/// # Errors
+/// Returns [`SessionError`] on invalid input, wrong phase, unknown `question_id`, or SQLite error.
+pub fn answer_question(
+    conn: &mut Connection,
+    goal_id: &str,
+    question_id: &str,
+    choice: AnswerChoice,
+    free_text: Option<&str>,
+    now: f64,
+) -> Result<Phase0Session, SessionError> {
+    parse_canonical_id(goal_id, Some(Kind::Goal))
+        .map_err(|_| SessionError::Invalid("invalid goal_id"))?;
+    if !now.is_finite() || question_id.trim().is_empty() {
+        return Err(SessionError::Invalid("invalid answer parameters"));
+    }
+    let clean_free = match (choice, free_text) {
+        (AnswerChoice::Free, Some(text)) => {
+            let cleaned = redact(&strip_controls(text));
+            if cleaned.trim().is_empty() {
+                return Err(SessionError::Invalid("free answer requires text"));
+            }
+            Some(DisplayText::new(cleaned, TextOrigin::Human))
+        }
+        (AnswerChoice::Free, None) => {
+            return Err(SessionError::Invalid("free answer requires text"));
+        }
+        (_, _) => None,
+    };
+
+    orch_store::write(conn, |tx| {
+        let Some(meta) = v4::get_goal_v4_meta(tx, goal_id)? else {
+            return Err(StoreError::NotFound {
+                what: "goal",
+                key: goal_id.to_owned(),
+            });
+        };
+        if meta.phase != "questioning" {
+            return Err(StoreError::Invalid("wrong_phase"));
+        }
+        let Some(mut row) = v4::get_phase0_session(tx, goal_id)? else {
+            return Err(StoreError::NotFound {
+                what: "phase0_session",
+                key: goal_id.to_owned(),
+            });
+        };
+        let mut questions: Vec<Question> = row
+            .questions
+            .iter()
+            .map(|v| serde_json::from_value(v.clone()))
+            .collect::<Result<_, _>>()
+            .map_err(|_| StoreError::Invalid("corrupt questions_json"))?;
+        let Some(q) = questions.iter_mut().find(|q| q.question_id == question_id) else {
+            return Err(StoreError::Invalid("unknown_question"));
+        };
+        q.answer = Some(Answer {
+            choice,
+            free_text: clean_free,
+        });
+        row.questions = questions
+            .iter()
+            .map(serde_json::to_value)
+            .collect::<Result<_, _>>()
+            .map_err(|_| StoreError::Invalid("failed to serialize questions"))?;
+        row.updated_at = now;
+        v4::upsert_phase0_session(tx, &row)?;
+        Ok(())
+    })
+    .map_err(map_store_err)?;
+
+    load_session(conn, goal_id, None)?.ok_or(SessionError::NotFound)
+}
+
+/// Complete Screen 0 questioning (`ActionParams::Phase0QuestionsDone`), filling any unanswered
+/// questions with `AnswerChoice::AiDecide` (U12) and transitioning to `blueprint`.
+///
+/// # Errors
+/// Returns [`SessionError`] on missing session, wrong phase, or SQLite error.
+pub fn finish_questions(
+    conn: &mut Connection,
+    goal_id: &str,
+    now: f64,
+) -> Result<Phase0Session, SessionError> {
+    parse_canonical_id(goal_id, Some(Kind::Goal))
+        .map_err(|_| SessionError::Invalid("invalid goal_id"))?;
+    if !now.is_finite() {
+        return Err(SessionError::Invalid("now must be finite"));
+    }
+    orch_store::write(conn, |tx| {
+        let Some(meta) = v4::get_goal_v4_meta(tx, goal_id)? else {
+            return Err(StoreError::NotFound {
+                what: "goal",
+                key: goal_id.to_owned(),
+            });
+        };
+        if meta.phase != "questioning" {
+            return Err(StoreError::Invalid("wrong_phase"));
+        }
+        let Some(mut row) = v4::get_phase0_session(tx, goal_id)? else {
+            return Err(StoreError::NotFound {
+                what: "phase0_session",
+                key: goal_id.to_owned(),
+            });
+        };
+        let mut questions: Vec<Question> = row
+            .questions
+            .iter()
+            .map(|v| serde_json::from_value(v.clone()))
+            .collect::<Result<_, _>>()
+            .map_err(|_| StoreError::Invalid("corrupt questions_json"))?;
+        for q in &mut questions {
+            if q.answer.is_none() {
+                q.answer = Some(Answer {
+                    choice: AnswerChoice::AiDecide,
+                    free_text: None,
+                });
+            }
+        }
+        row.questions = questions
+            .iter()
+            .map(serde_json::to_value)
+            .collect::<Result<_, _>>()
+            .map_err(|_| StoreError::Invalid("failed to serialize questions"))?;
+        row.updated_at = now;
+        v4::upsert_phase0_session(tx, &row)?;
+        v4::set_goal_phase(tx, goal_id, "blueprint", now)?;
+        Ok(())
+    })
+    .map_err(map_store_err)?;
+
+    load_session(conn, goal_id, None)?.ok_or(SessionError::NotFound)
+}
+
+/// Cancel a Phase 0 goal session (`Phase0Cancel`, `BlueprintCancel`, `PrepareCancel`).
+///
+/// # Errors
+/// Returns [`SessionError`] on invalid `goal_id`, non-Phase-0 phase, or SQLite error.
+pub fn cancel_session(conn: &mut Connection, goal_id: &str, now: f64) -> Result<(), SessionError> {
+    parse_canonical_id(goal_id, Some(Kind::Goal))
+        .map_err(|_| SessionError::Invalid("invalid goal_id"))?;
+    if !now.is_finite() {
+        return Err(SessionError::Invalid("now must be finite"));
+    }
+    orch_store::write(conn, |tx| {
+        let Some(meta) = v4::get_goal_v4_meta(tx, goal_id)? else {
+            return Err(StoreError::NotFound {
+                what: "goal",
+                key: goal_id.to_owned(),
+            });
+        };
+        if !matches!(
+            meta.phase.as_str(),
+            "intake"
+                | "questioning"
+                | "blueprint"
+                | "preparing"
+                | "prep_failed"
+                | "planning"
+                | "launching"
+        ) {
+            return Err(StoreError::Invalid("wrong_phase"));
+        }
+        tx.execute(
+            "UPDATE goals SET state = 'cancelled', phase = 'cancelled', updated_at = ?1 \
+             WHERE id = ?2",
+            (now, goal_id),
+        )?;
+        if let Some(mut row) = v4::get_phase0_session(tx, goal_id)? {
+            row.countdown_purpose = None;
+            row.countdown_deadline = None;
+            row.failure = None;
+            row.updated_at = now;
+            v4::upsert_phase0_session(tx, &row)?;
+        }
+        Ok(())
+    })
+    .map_err(map_store_err)?;
+    Ok(())
+}
+
+/// Update Screen 2 preparation progress (`PrepareProgress`) and optional `FailureMenu`, moving
+/// goal phase to `prep_failed` on failure or `planning` once every step is `Ok`/`Skipped`.
+///
+/// # Errors
+/// Returns [`SessionError`] on invalid inputs, wrong phase, or SQLite error.
+pub fn update_prepare(
+    conn: &mut Connection,
+    goal_id: &str,
+    progress: &PrepareProgress,
+    failure: Option<&FailureMenu>,
+    now: f64,
+) -> Result<Phase0Session, SessionError> {
+    parse_canonical_id(goal_id, Some(Kind::Goal))
+        .map_err(|_| SessionError::Invalid("invalid goal_id"))?;
+    if !now.is_finite() {
+        return Err(SessionError::Invalid("now must be finite"));
+    }
+    let any_failed = failure.is_some()
+        || progress
+            .steps
+            .iter()
+            .any(|(_, st)| *st == StepStatus::Failed);
+    let all_done = !progress.steps.is_empty()
+        && progress
+            .steps
+            .iter()
+            .all(|(_, st)| matches!(st, StepStatus::Ok | StepStatus::Skipped));
+    let next_phase = if any_failed {
+        "prep_failed"
+    } else if all_done {
+        "planning"
+    } else {
+        "preparing"
+    };
+    let prep_val = serde_json::to_value(progress)
+        .map_err(|_| SessionError::Invalid("failed to serialize prepare progress"))?;
+    let fail_val = failure
+        .map(serde_json::to_value)
+        .transpose()
+        .map_err(|_| SessionError::Invalid("failed to serialize failure menu"))?;
+
+    orch_store::write(conn, |tx| {
+        let Some(meta) = v4::get_goal_v4_meta(tx, goal_id)? else {
+            return Err(StoreError::NotFound {
+                what: "goal",
+                key: goal_id.to_owned(),
+            });
+        };
+        if !matches!(meta.phase.as_str(), "preparing" | "prep_failed") {
+            return Err(StoreError::Invalid("wrong_phase"));
+        }
+        let Some(mut row) = v4::get_phase0_session(tx, goal_id)? else {
+            return Err(StoreError::NotFound {
+                what: "phase0_session",
+                key: goal_id.to_owned(),
+            });
+        };
+        row.prepare = Some(prep_val);
+        row.failure = fail_val;
+        row.updated_at = now;
+        v4::upsert_phase0_session(tx, &row)?;
+        v4::set_goal_phase(tx, goal_id, next_phase, now)?;
+        Ok(())
+    })
+    .map_err(map_store_err)?;
+
+    load_session(conn, goal_id, None)?.ok_or(SessionError::NotFound)
+}
+
+/// Retry preparation from `prep_failed` (`ActionParams::PrepareRetry`), clearing the failure menu
+/// and resetting failed steps to `Pending`.
+///
+/// # Errors
+/// Returns [`SessionError`] on missing session, wrong phase, or SQLite error.
+pub fn prepare_retry(
+    conn: &mut Connection,
+    goal_id: &str,
+    now: f64,
+) -> Result<Phase0Session, SessionError> {
+    parse_canonical_id(goal_id, Some(Kind::Goal))
+        .map_err(|_| SessionError::Invalid("invalid goal_id"))?;
+    if !now.is_finite() {
+        return Err(SessionError::Invalid("now must be finite"));
+    }
+    orch_store::write(conn, |tx| {
+        let Some(meta) = v4::get_goal_v4_meta(tx, goal_id)? else {
+            return Err(StoreError::NotFound {
+                what: "goal",
+                key: goal_id.to_owned(),
+            });
+        };
+        if meta.phase != "prep_failed" {
+            return Err(StoreError::Invalid("wrong_phase"));
+        }
+        let Some(mut row) = v4::get_phase0_session(tx, goal_id)? else {
+            return Err(StoreError::NotFound {
+                what: "phase0_session",
+                key: goal_id.to_owned(),
+            });
+        };
+        if let Some(prep_val) = &row.prepare
+            && let Ok(mut prep) = serde_json::from_value::<PrepareProgress>(prep_val.clone())
+        {
+            for (_, st) in &mut prep.steps {
+                if *st == StepStatus::Failed {
+                    *st = StepStatus::Pending;
+                }
+            }
+            prep.failed_detail = None;
+            row.prepare = Some(
+                serde_json::to_value(&prep)
+                    .map_err(|_| StoreError::Invalid("failed to serialize prepare"))?,
+            );
+        }
+        row.failure = None;
+        row.updated_at = now;
+        v4::upsert_phase0_session(tx, &row)?;
+        v4::set_goal_phase(tx, goal_id, "preparing", now)?;
+        Ok(())
+    })
+    .map_err(map_store_err)?;
+
+    load_session(conn, goal_id, None)?.ok_or(SessionError::NotFound)
+}
+
+/// Return to Screen 1 (`blueprint`) from `prep_failed` or `planning`
+/// (`ActionParams::PrepareBackToBlueprint`).
+///
+/// # Errors
+/// Returns [`SessionError`] on missing session, wrong phase, or SQLite error.
+pub fn prepare_back_to_blueprint(
+    conn: &mut Connection,
+    goal_id: &str,
+    now: f64,
+) -> Result<Phase0Session, SessionError> {
+    parse_canonical_id(goal_id, Some(Kind::Goal))
+        .map_err(|_| SessionError::Invalid("invalid goal_id"))?;
+    if !now.is_finite() {
+        return Err(SessionError::Invalid("now must be finite"));
+    }
+    orch_store::write(conn, |tx| {
+        let Some(meta) = v4::get_goal_v4_meta(tx, goal_id)? else {
+            return Err(StoreError::NotFound {
+                what: "goal",
+                key: goal_id.to_owned(),
+            });
+        };
+        if !matches!(meta.phase.as_str(), "prep_failed" | "planning") {
+            return Err(StoreError::Invalid("wrong_phase"));
+        }
+        let Some(mut row) = v4::get_phase0_session(tx, goal_id)? else {
+            return Err(StoreError::NotFound {
+                what: "phase0_session",
+                key: goal_id.to_owned(),
+            });
+        };
+        row.prepare = None;
+        row.plan = None;
+        row.failure = None;
+        row.countdown_purpose = None;
+        row.countdown_deadline = None;
+        row.updated_at = now;
+        v4::upsert_phase0_session(tx, &row)?;
+        v4::set_goal_phase(tx, goal_id, "blueprint", now)?;
+        Ok(())
+    })
+    .map_err(map_store_err)?;
+
+    load_session(conn, goal_id, None)?.ok_or(SessionError::NotFound)
+}
+
+/// Store a Screen 3 [`PlanPreview`] (pruning stale preview pins in `pins_json`), automatically
+/// pausing any countdown when `plan.limit_safety == LimitSafety::MaySpillApi` (§27.14), and
+/// advancing `planning -> launching` when `failure.is_none() && plan.violations.is_empty()`.
+///
+/// # Errors
+/// Returns [`SessionError`] on invalid inputs, wrong phase, or SQLite error.
+pub fn set_plan_preview(
+    conn: &mut Connection,
+    goal_id: &str,
+    plan: &PlanPreview,
+    failure: Option<&FailureMenu>,
+    countdown_deadline: Option<f64>,
+    now: f64,
+) -> Result<Phase0Session, SessionError> {
+    parse_canonical_id(goal_id, Some(Kind::Goal))
+        .map_err(|_| SessionError::Invalid("invalid goal_id"))?;
+    if !now.is_finite() || countdown_deadline.is_some_and(|d| !d.is_finite()) {
+        return Err(SessionError::Invalid("timestamps must be finite"));
+    }
+    let effective_deadline = if plan.limit_safety == LimitSafety::MaySpillApi {
+        None
+    } else {
+        countdown_deadline
+    };
+    let next_phase = if failure.is_none() && plan.violations.is_empty() {
+        "launching"
+    } else {
+        "planning"
+    };
+    let plan_val = serde_json::to_value(plan)
+        .map_err(|_| SessionError::Invalid("failed to serialize plan preview"))?;
+    let fail_val = failure
+        .map(serde_json::to_value)
+        .transpose()
+        .map_err(|_| SessionError::Invalid("failed to serialize failure menu"))?;
+    let kept_slugs: Vec<&str> = plan.cards.iter().map(|c| c.slug.as_str()).collect();
+
+    orch_store::write(conn, |tx| {
+        let Some(meta) = v4::get_goal_v4_meta(tx, goal_id)? else {
+            return Err(StoreError::NotFound {
+                what: "goal",
+                key: goal_id.to_owned(),
+            });
+        };
+        if !matches!(meta.phase.as_str(), "planning" | "launching") {
+            return Err(StoreError::Invalid("wrong_phase"));
+        }
+        let Some(mut row) = v4::get_phase0_session(tx, goal_id)? else {
+            return Err(StoreError::NotFound {
+                what: "phase0_session",
+                key: goal_id.to_owned(),
+            });
+        };
+        row.plan = Some(plan_val);
+        row.failure = fail_val;
+        row.countdown_purpose = effective_deadline.map(|_| "launch".to_owned());
+        row.countdown_deadline = effective_deadline;
+        row.updated_at = now;
+        v4::upsert_phase0_session(tx, &row)?;
+        v4::prune_phase0_pins_for_replan(tx, goal_id, &kept_slugs, now)?;
+        v4::set_goal_phase(tx, goal_id, next_phase, now)?;
+        Ok(())
+    })
+    .map_err(map_store_err)?;
+
+    load_session(conn, goal_id, None)?.ok_or(SessionError::NotFound)
+}
+
+/// Launch a goal from Screen 3 (`LaunchNow`, `LaunchHold`, or `LaunchSeedOnly`).
+///
+/// For `LaunchNow` and `LaunchHold`, atomically creates `lineages` and `cards` rows from
+/// `PlanPreview.cards`, promotes preview offering pins via `v4::promote_phase0_pins_to_cards`,
+/// clears the countdown, and moves the goal phase to `running`.
+///
+/// # Errors
+/// Returns [`SessionError`] on wrong phase, plan violations, missing plan, or SQLite error.
+pub fn launch_goal(
+    conn: &mut Connection,
+    goal_id: &str,
+    mode: LaunchMode,
+    now: f64,
+) -> Result<LaunchOutcome, SessionError> {
+    parse_canonical_id(goal_id, Some(Kind::Goal))
+        .map_err(|_| SessionError::Invalid("invalid goal_id"))?;
+    if !now.is_finite() {
+        return Err(SessionError::Invalid("now must be finite"));
+    }
+
+    orch_store::write(conn, |tx| {
+        let Some(goal) = read::get_goal(tx, goal_id)? else {
+            return Err(StoreError::NotFound {
+                what: "goal",
+                key: goal_id.to_owned(),
+            });
+        };
+        let Some(meta) = v4::get_goal_v4_meta(tx, goal_id)? else {
+            return Err(StoreError::NotFound {
+                what: "goal",
+                key: goal_id.to_owned(),
+            });
+        };
+        if meta.phase != "launching" {
+            return Err(StoreError::Invalid("wrong_phase"));
+        }
+        let Some(mut row) = v4::get_phase0_session(tx, goal_id)? else {
+            return Err(StoreError::NotFound {
+                what: "phase0_session",
+                key: goal_id.to_owned(),
+            });
+        };
+        if mode == LaunchMode::SeedOnly {
+            row.countdown_purpose = None;
+            row.countdown_deadline = None;
+            row.updated_at = now;
+            v4::upsert_phase0_session(tx, &row)?;
+            tx.execute(
+                "UPDATE goals SET state = 'done', phase = 'seed_only', updated_at = ?1 \
+                 WHERE id = ?2",
+                (now, goal_id),
+            )?;
+            return Ok(LaunchOutcome {
+                goal_id: goal_id.to_owned(),
+                phase: GoalPhase::SeedOnly,
+                created_card_ids: Vec::new(),
+                promoted_pins: 0,
+            });
+        }
+
+        let Some(plan_val) = &row.plan else {
+            return Err(StoreError::Invalid("missing_plan"));
+        };
+        let plan: PlanPreview = serde_json::from_value(plan_val.clone())
+            .map_err(|_| StoreError::Invalid("corrupt plan_json"))?;
+        if !plan.violations.is_empty() {
+            return Err(StoreError::Invalid("plan_violations"));
+        }
+
+        let mut slug_to_card_id: HashMap<String, String> = HashMap::new();
+        let mut issued_cards = Vec::with_capacity(plan.cards.len());
+        for pc in &plan.cards {
+            let cid = match &pc.card_id {
+                Some(existing) if parse_canonical_id(existing, Some(Kind::Card)).is_ok() => {
+                    existing.clone()
+                }
+                _ => next_unique_card_id(tx)?,
+            };
+            slug_to_card_id.insert(pc.slug.clone(), cid.clone());
+            issued_cards.push(cid);
+        }
+
+        let mut lineages_by_zone: HashMap<String, String> = HashMap::new();
+        let mut new_card_storage: Vec<(String, String, String, Value, Vec<String>)> =
+            Vec::with_capacity(plan.cards.len());
+        for (pc, cid) in plan.cards.iter().zip(&issued_cards) {
+            let zone_key = pc
+                .zone_id
+                .clone()
+                .unwrap_or_else(|| format!("slug:{}", pc.slug));
+            let lid = if let Some(existing) = lineages_by_zone.get(&zone_key) {
+                existing.clone()
+            } else {
+                let id = next_unique_lineage_id(tx)?;
+                insert_lineage(tx, &id, &goal.repo_id, &[], &[], now)?;
+                lineages_by_zone.insert(zone_key, id.clone());
+                id
+            };
+            let deps: Vec<String> = pc
+                .depends_on
+                .iter()
+                .filter_map(|dep| slug_to_card_id.get(dep).cloned())
+                .collect();
+            let spec = serde_json::json!({
+                "title": pc.title.text,
+                "milestone": pc.milestone.as_str(),
+                "zone_id": pc.zone_id,
+                "playbook": pc.playbook.as_str(),
+                "arena": pc.arena,
+            });
+            new_card_storage.push((cid.clone(), lid, pc.slug.clone(), spec, deps));
+        }
+
+        let card_state = if mode == LaunchMode::Hold {
+            "held"
+        } else {
+            "ready"
+        };
+        let (hold_reason, hold_kind) = if mode == LaunchMode::Hold {
+            (Some("launch_hold"), Some("human"))
+        } else {
+            (None, None)
+        };
+        let new_cards: Vec<NewCard<'_>> = plan
+            .cards
+            .iter()
+            .zip(&new_card_storage)
+            .map(|(pc, (cid, lid, slug, spec, deps))| NewCard {
+                id: cid,
+                goal_id,
+                repo_id: &goal.repo_id,
+                lineage_id: lid,
+                slug,
+                kind: card_kind_str(pc.kind),
+                spec,
+                depends_on: deps,
+                state: card_state,
+                acceptance_ref: None,
+                acceptance_hashes: &[],
+                hold_reason,
+                hold_kind,
+                created_at: Some(now),
+            })
+            .collect();
+        insert_cards(tx, &new_cards, now)?;
+        for (pc, cid) in plan.cards.iter().zip(&issued_cards) {
+            tx.execute(
+                "UPDATE cards SET milestone = ?1, zone_id = ?2, playbook = ?3, arena = ?4 \
+                 WHERE id = ?5",
+                (
+                    pc.milestone.as_str(),
+                    pc.zone_id.as_deref(),
+                    pc.playbook.as_str(),
+                    i64::from(pc.arena),
+                    cid,
+                ),
+            )?;
+        }
+
+        let promoted_pins = v4::promote_phase0_pins_to_cards(tx, goal_id, now)?;
+        row.countdown_purpose = None;
+        row.countdown_deadline = None;
+        row.updated_at = now;
+        v4::upsert_phase0_session(tx, &row)?;
+        v4::set_goal_phase(tx, goal_id, "running", now)?;
+
+        Ok(LaunchOutcome {
+            goal_id: goal_id.to_owned(),
+            phase: GoalPhase::Running,
+            created_card_ids: issued_cards,
+            promoted_pins,
+        })
+    })
+    .map_err(map_store_err)
+}
+
+/// Load a [`Phase0Session`] for `goal_id`, attaching an optional pre-loaded `blueprint`.
+///
+/// # Errors
+/// Returns [`SessionError`] on invalid `goal_id` or SQLite error.
+pub fn load_session(
+    conn: &Connection,
+    goal_id: &str,
+    blueprint: Option<Blueprint>,
+) -> Result<Option<Phase0Session>, SessionError> {
+    parse_canonical_id(goal_id, Some(Kind::Goal))
+        .map_err(|_| SessionError::Invalid("invalid goal_id"))?;
+    if orch_store::user_version(conn)? < 4 {
+        return Ok(None);
+    }
+    let Some(goal) = read::get_goal(conn, goal_id)? else {
+        return Ok(None);
+    };
+    let Some(meta) = v4::get_goal_v4_meta(conn, goal_id)? else {
+        return Ok(None);
+    };
+    let Some(row) = v4::get_phase0_session(conn, goal_id)? else {
+        return Ok(None);
+    };
+    Ok(assemble_session(&goal.prompt, &meta, &row, blueprint))
+}
+
+/// List all active Phase 0 sessions (`phase IN ('intake', 'questioning', 'blueprint', 'preparing',
+/// 'prep_failed', 'planning', 'launching')`) for `Snapshot.phase0` projection.
+///
+/// # Errors
+/// Propagates SQLite errors.
+pub fn list_active_sessions(
+    conn: &Connection,
+    mut load_bp: impl FnMut(&str) -> Option<Blueprint>,
+) -> Result<Vec<Phase0Session>, SessionError> {
+    if orch_store::user_version(conn)? < 4 {
+        return Ok(Vec::new());
+    }
+    let goal_ids: Vec<String> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT g.id FROM goals g \
+                 JOIN phase0_sessions s ON s.goal_id = g.id \
+                 WHERE g.state = 'active' \
+                   AND g.phase IN ('intake', 'questioning', 'blueprint', 'preparing', \
+                                   'prep_failed', 'planning', 'launching') \
+                 ORDER BY g.created_at ASC, g.id ASC",
+            )
+            .map_err(StoreError::Sqlite)?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(StoreError::Sqlite)?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::Sqlite)?
+    };
+    let mut out = Vec::with_capacity(goal_ids.len());
+    for gid in goal_ids {
+        let bp = load_bp(&gid);
+        if let Some(session) = load_session(conn, &gid, bp)? {
+            out.push(session);
+        }
+    }
+    Ok(out)
+}
+
+fn assemble_session(
+    prompt: &str,
+    meta: &v4::GoalV4Meta,
+    row: &Phase0SessionRow,
+    blueprint: Option<Blueprint>,
+) -> Option<Phase0Session> {
+    let phase: GoalPhase = serde_json::from_value(Value::String(meta.phase.clone())).ok()?;
+    let approval_mode: ApprovalMode = meta
+        .approval_mode
+        .as_deref()
+        .and_then(|s| serde_json::from_value(Value::String(s.to_owned())).ok())
+        .unwrap_or(ApprovalMode::ReviewImportant);
+    let folder: FolderInfo = serde_json::from_value(row.folder.clone()).ok()?;
+    let attachments: Vec<AttachmentRef> = row
+        .attachments
+        .iter()
+        .map(|v| serde_json::from_value(v.clone()))
+        .collect::<Result<_, _>>()
+        .ok()?;
+    let questions: Vec<Question> = row
+        .questions
+        .iter()
+        .map(|v| serde_json::from_value(v.clone()))
+        .collect::<Result<_, _>>()
+        .ok()?;
+    let prepare: Option<PrepareProgress> = row
+        .prepare
+        .as_ref()
+        .map(|v| serde_json::from_value(v.clone()))
+        .transpose()
+        .ok()?;
+    let plan: Option<PlanPreview> = row
+        .plan
+        .as_ref()
+        .map(|v| serde_json::from_value(v.clone()))
+        .transpose()
+        .ok()?;
+    let failure: Option<FailureMenu> = row
+        .failure
+        .as_ref()
+        .map(|v| serde_json::from_value(v.clone()))
+        .transpose()
+        .ok()?;
+    Some(Phase0Session {
+        goal_id: row.goal_id.clone(),
+        phase,
+        input_text: DisplayText::new(prompt, TextOrigin::Human),
+        attachments,
+        folder,
+        approval_mode,
+        questions,
+        blueprint,
+        prepare,
+        plan,
+        countdown_deadline: row.countdown_deadline,
+        failure,
+    })
+}
+
+fn card_kind_str(kind: CardKind) -> &'static str {
+    match kind {
+        CardKind::Build => "build",
+        CardKind::Test => "test",
+        CardKind::Plan => "plan",
+        CardKind::Chore => "chore",
+        _ => "build",
+    }
+}
+
+fn map_store_err(err: StoreError) -> SessionError {
+    match err {
+        StoreError::NotFound { .. } => SessionError::NotFound,
+        StoreError::Invalid("wrong_phase") => SessionError::WrongPhase,
+        StoreError::Invalid("plan_violations") => SessionError::PlanHasViolations,
+        StoreError::Invalid("unknown_question") => SessionError::Invalid("unknown question_id"),
+        StoreError::Invalid("missing_plan") => SessionError::Invalid("missing plan preview"),
+        other => SessionError::Store(other),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use orch_contract::{
+        CardKind, EstimateTier, EtaEstimate, Milestone, PlanCard, PrepareStep, QuestionOption,
+        QuestionTopic,
+    };
+
+    const NOW: f64 = 1_765_400_000.0;
+
+    fn sample_folder(kind: FolderKind) -> FolderInfo {
+        FolderInfo {
+            path_display: "~/demo".into(),
+            kind,
+            default_branch: (kind == FolderKind::Git).then(|| "main".into()),
+            dirty_files: None,
+            manifests: Vec::new(),
+            languages: Vec::new(),
+        }
+    }
+
+    fn setup_db() -> (tempfile::TempDir, Connection) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = orch_store::open(dir.path().join("orch.db")).unwrap();
+        orch_store::migrate(&mut conn).unwrap();
+        orch_store::write(&mut conn, |tx| {
+            tx.execute(
+                "INSERT INTO repos (id, source_path, canonical_path, default_branch, created_at) \
+                 VALUES ('R1', '/tmp/src', '/tmp/can', 'main', ?1)",
+                [NOW - 100.0],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        (dir, conn)
+    }
+
+    fn sample_question(id: &str) -> Question {
+        Question {
+            question_id: id.into(),
+            topic: QuestionTopic::Scope,
+            prompt: DisplayText::new("Which storage format?", TextOrigin::Model),
+            options: vec![
+                QuestionOption {
+                    n: 1,
+                    text: DisplayText::new("SQLite", TextOrigin::Model),
+                    recommended: true,
+                },
+                QuestionOption {
+                    n: 2,
+                    text: DisplayText::new("JSON file", TextOrigin::Model),
+                    recommended: false,
+                },
+                QuestionOption {
+                    n: 3,
+                    text: DisplayText::new("In-memory", TextOrigin::Model),
+                    recommended: false,
+                },
+            ],
+            answer: None,
+        }
+    }
+
+    fn sample_eta(stage: &str) -> EtaEstimate {
+        EtaEstimate {
+            stage: stage.into(),
+            elapsed_s: 0,
+            min_s: None,
+            max_s: None,
+            tier: Some(EstimateTier::Short),
+            provisional: true,
+            overrun_reason: None,
+            from_history: false,
+        }
+    }
+
+    #[test]
+    fn playbook_auto_selection_respects_signals_and_empty_folder_rule() {
+        // Stack trace on Git repo -> Bugfix.
+        let sel = select_playbook(
+            "fix this crash",
+            &["Traceback (most recent call last):\n  File \"app.py\""],
+            FolderKind::Git,
+            false,
+            false,
+        );
+        assert_eq!(sel.playbook, PlaybookKind::Bugfix);
+        assert_eq!(sel.reason.key, MessageKey::PlaybookSignalStackTrace);
+
+        // Same crash prompt on Empty folder must NOT pick Bugfix (falls back to Feature).
+        let empty_sel = select_playbook(
+            "fix this crash",
+            &["Traceback (most recent call last):\n  File \"app.py\""],
+            FolderKind::Empty,
+            true,
+            false,
+        );
+        assert_eq!(empty_sel.playbook, PlaybookKind::Feature);
+
+        // Hackathon/demo prompt on Empty folder -> Prototype.
+        let proto = select_playbook(
+            "weekend hackathon demo map app",
+            &[],
+            FolderKind::Empty,
+            false,
+            false,
+        );
+        assert_eq!(proto.playbook, PlaybookKind::Prototype);
+        assert_eq!(proto.reason.key, MessageKey::PlaybookSignalHurryWords);
+
+        // Refactor on Git repo -> Gardening; on Empty folder -> Feature.
+        let garden = select_playbook("refactor dead code", &[], FolderKind::Git, false, false);
+        assert_eq!(garden.playbook, PlaybookKind::Gardening);
+        let garden_empty =
+            select_playbook("refactor dead code", &[], FolderKind::Empty, false, false);
+        assert_eq!(garden_empty.playbook, PlaybookKind::Feature);
+
+        // Neutral prompt -> Feature.
+        let feat = select_playbook(
+            "add user profile settings",
+            &[],
+            FolderKind::Git,
+            false,
+            false,
+        );
+        assert_eq!(feat.playbook, PlaybookKind::Feature);
+        assert_eq!(feat.reason.key, MessageKey::PlaybookSignalNone);
+    }
+
+    #[test]
+    fn screen0_to_screen3_session_lifecycle_redacts_attachments_and_promotes_pins_on_launch() {
+        let (dir, mut conn) = setup_db();
+        let req = StartSessionRequest {
+            repo_id: "R1",
+            text: "Build a quick hackathon CLI demo",
+            attachments: &[AttachmentIn {
+                name: "spec.md".into(),
+                text: "API key sk-ant-api03-AAAAAAAAAAAAAAAAAAAA\nCLI spec".into(),
+            }],
+            folder: sample_folder(FolderKind::Empty),
+            approval_mode: ApprovalMode::ReviewImportant,
+            has_failing_tests: false,
+            has_metric_repo: false,
+        };
+        let (started, selection) = start_session(&mut conn, dir.path(), &req, NOW).unwrap();
+        assert_eq!(started.phase, GoalPhase::Intake);
+        assert_eq!(selection.playbook, PlaybookKind::Prototype);
+        assert_eq!(started.attachments.len(), 1);
+
+        // Attachment file exists on disk with secrets redacted and 0600 permissions.
+        let att_path = dir
+            .path()
+            .join("attachments")
+            .join(&started.goal_id)
+            .join(&started.attachments[0].sha256);
+        let stored_body = fs::read_to_string(&att_path).unwrap();
+        assert!(!stored_body.contains("sk-ant-api03-AAAAAAAAAAAAAAAAAAAA"));
+        assert!(stored_body.contains("CLI spec"));
+
+        // Set 2 questions -> phase moves to Questioning.
+        let q_sess = set_questions(
+            &mut conn,
+            &started.goal_id,
+            vec![sample_question("q1"), sample_question("q2")],
+            NOW + 1.0,
+        )
+        .unwrap();
+        assert_eq!(q_sess.phase, GoalPhase::Questioning);
+
+        // Answer only q1, then finish_questions -> q2 auto-filled with AiDecide, phase -> Blueprint.
+        let ans_sess = answer_question(
+            &mut conn,
+            &started.goal_id,
+            "q1",
+            AnswerChoice::Opt1,
+            None,
+            NOW + 2.0,
+        )
+        .unwrap();
+        assert_eq!(
+            ans_sess.questions[0].answer.as_ref().map(|a| a.choice),
+            Some(AnswerChoice::Opt1)
+        );
+        let bp_sess = finish_questions(&mut conn, &started.goal_id, NOW + 3.0).unwrap();
+        assert_eq!(bp_sess.phase, GoalPhase::Blueprint);
+        assert_eq!(
+            bp_sess.questions[1].answer.as_ref().map(|a| a.choice),
+            Some(AnswerChoice::AiDecide)
+        );
+
+        // Move through Preparing -> PrepFailed -> Retry -> Planning.
+        orch_store::write(&mut conn, |tx| {
+            v4::set_goal_phase(tx, &started.goal_id, "preparing", NOW + 4.0)
+        })
+        .unwrap();
+        let failed = update_prepare(
+            &mut conn,
+            &started.goal_id,
+            &PrepareProgress {
+                steps: vec![
+                    (PrepareStep::Canonical, StepStatus::Ok),
+                    (PrepareStep::Environment, StepStatus::Failed),
+                ],
+                failed_detail: None,
+                log_tail: Vec::new(),
+            },
+            None,
+            NOW + 5.0,
+        )
+        .unwrap();
+        assert_eq!(failed.phase, GoalPhase::PrepFailed);
+        let retried = prepare_retry(&mut conn, &started.goal_id, NOW + 6.0).unwrap();
+        assert_eq!(retried.phase, GoalPhase::Preparing);
+        let planning = update_prepare(
+            &mut conn,
+            &started.goal_id,
+            &PrepareProgress {
+                steps: vec![
+                    (PrepareStep::Canonical, StepStatus::Ok),
+                    (PrepareStep::Environment, StepStatus::Ok),
+                ],
+                failed_detail: None,
+                log_tail: Vec::new(),
+            },
+            None,
+            NOW + 7.0,
+        )
+        .unwrap();
+        assert_eq!(planning.phase, GoalPhase::Planning);
+
+        // Pin a preview card offering before set_plan_preview; stale pin gets pruned.
+        orch_store::write(&mut conn, |tx| {
+            v4::set_phase0_pin(
+                tx,
+                &started.goal_id,
+                "core-cli",
+                Some("claude-sonnet"),
+                NOW + 7.5,
+            )?;
+            v4::set_phase0_pin(
+                tx,
+                &started.goal_id,
+                "removed-slug",
+                Some("gemini-pro"),
+                NOW + 7.5,
+            )
+        })
+        .unwrap();
+
+        let plan = PlanPreview {
+            cards: vec![
+                PlanCard {
+                    card_id: None,
+                    slug: "core-cli".into(),
+                    title: DisplayText::new("Core CLI", TextOrigin::Model),
+                    kind: CardKind::Build,
+                    milestone: Milestone::M1,
+                    zone_id: Some("z1".into()),
+                    depends_on: Vec::new(),
+                    playbook: PlaybookKind::Prototype,
+                    arena: false,
+                },
+                PlanCard {
+                    card_id: None,
+                    slug: "cli-tests".into(),
+                    title: DisplayText::new("CLI tests", TextOrigin::Model),
+                    kind: CardKind::Test,
+                    milestone: Milestone::M1,
+                    zone_id: Some("z1".into()),
+                    depends_on: vec!["core-cli".into()],
+                    playbook: PlaybookKind::Prototype,
+                    arena: false,
+                },
+            ],
+            review_rounds: 1,
+            violations: Vec::new(),
+            m1_eta: sample_eta("m1"),
+            total_eta: sample_eta("total"),
+            limit_safety: LimitSafety::MaySpillApi,
+        };
+        // MaySpillApi automatically pauses countdown even when a deadline is passed.
+        let launching = set_plan_preview(
+            &mut conn,
+            &started.goal_id,
+            &plan,
+            None,
+            Some(NOW + 30.0),
+            NOW + 8.0,
+        )
+        .unwrap();
+        assert_eq!(launching.phase, GoalPhase::Launching);
+        assert_eq!(launching.countdown_deadline, None);
+
+        // Active sessions list includes this launching session.
+        let active = list_active_sessions(&conn, |_| None).unwrap();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].goal_id, started.goal_id);
+
+        // LaunchNow materializes cards with resolved depends_on + promoted pinned_offering!
+        let launched =
+            launch_goal(&mut conn, &started.goal_id, LaunchMode::Now, NOW + 9.0).unwrap();
+        assert_eq!(launched.phase, GoalPhase::Running);
+        assert_eq!(launched.created_card_ids.len(), 2);
+        assert_eq!(launched.promoted_pins, 1);
+
+        let pinned: Option<String> = conn
+            .query_row(
+                "SELECT pinned_offering FROM cards WHERE goal_id = ?1 AND slug = 'core-cli'",
+                [&started.goal_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(pinned.as_deref(), Some("claude-sonnet"));
+
+        let deps = read::card_dependencies(&conn, &launched.created_card_ids[1]).unwrap();
+        assert_eq!(deps, vec![launched.created_card_ids[0].clone()]);
+
+        // Active Phase 0 sessions list is now empty because goal moved to Running.
+        assert!(list_active_sessions(&conn, |_| None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn refused_folder_is_rejected_and_cancel_transitions_phase_to_cancelled() {
+        let (dir, mut conn) = setup_db();
+        let bad_req = StartSessionRequest {
+            repo_id: "R1",
+            text: "demo",
+            attachments: &[],
+            folder: sample_folder(FolderKind::Refused),
+            approval_mode: ApprovalMode::ReviewImportant,
+            has_failing_tests: false,
+            has_metric_repo: false,
+        };
+        assert!(matches!(
+            start_session(&mut conn, dir.path(), &bad_req, NOW),
+            Err(SessionError::FolderRefused)
+        ));
+
+        let ok_req = StartSessionRequest {
+            folder: sample_folder(FolderKind::Git),
+            ..bad_req
+        };
+        let (sess, _) = start_session(&mut conn, dir.path(), &ok_req, NOW).unwrap();
+        cancel_session(&mut conn, &sess.goal_id, NOW + 1.0).unwrap();
+        let goal = read::get_goal(&conn, &sess.goal_id).unwrap().unwrap();
+        assert_eq!(goal.state, "cancelled");
+        assert!(list_active_sessions(&conn, |_| None).unwrap().is_empty());
+    }
+}
