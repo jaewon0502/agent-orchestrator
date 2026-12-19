@@ -161,7 +161,7 @@ impl Engine<'_> {
         let queued = work::list_queued_merges(self.conn, self.repo)?;
         let pending = work::get_committing(self.conn, Some(self.repo))?;
         let mut progress = false;
-        for c in &cards {
+        for c in cards.iter() {
             let target = match c.state {
                 // A lock timeout leaves the two-phase intent for settlement.
                 CardState::Merging if pending.iter().any(|r| r.card_id == c.id) => continue,

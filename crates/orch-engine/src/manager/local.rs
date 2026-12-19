@@ -3,10 +3,11 @@
 //! path comes from a worker. The copy is disposable, not an OS sandbox.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::CString;
+use std::ffi::{CString, OsStr};
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
@@ -32,6 +33,52 @@ const TAIL: usize = 8 * 1024;
 type Probe = (Vec<String>, String);
 static PROBES: Mutex<BTreeMap<[u8; 32], Probe>> = Mutex::new(BTreeMap::new());
 const PROBE_CACHE_MAX: usize = 16;
+/// The environment probe's stdout by interpreter path, with the paths that
+/// run reported reading and their marks from just before it started. After a
+/// first run there are none: marks taken afterwards could include a change
+/// that the run did not see.
+#[derive(Clone)]
+struct Seen {
+    paths: Vec<PathBuf>,
+    marks: Option<Vec<Mark>>,
+    stdout: Vec<u8>,
+}
+static SEEN: Mutex<BTreeMap<PathBuf, Seen>> = Mutex::new(BTreeMap::new());
+const SEEN_CACHE_MAX: usize = 8;
+const MAX_SEEN_BYTES: u64 = 1024 * 1024;
+/// `lstat` and, through a symbolic link, `stat`; `None` is a missing path.
+type Stat = Option<(u64, u64, u32, u64, [i64; 4])>;
+type Mark = (Stat, Stat);
+/// Its stdout is evidence. The rest writes, to the file named by argv[1], what
+/// that output was read from: sys.path, the site directories and their .pth
+/// files, loaded module files, each distribution's metadata, and the
+/// executable's directories, where pyvenv.cfg and the base are found.
+const ENVIRONMENT: &str = r#"import sys
+print(*sorted(sys.modules))
+from importlib.metadata import distributions
+print(sorted((d.name, d.version) for d in distributions()))
+try:
+    import os, site
+    seen = {*sys.path, *site.getsitepackages()}
+    for d in [d for d in seen if os.path.isdir(d)]:
+        seen.update(os.path.join(d, n) for n in os.listdir(d) if n.endswith(".pth"))
+    exes = {sys.executable, getattr(sys, "_base_executable", sys.executable)}
+    for exe in exes | {os.path.realpath(e) for e in exes}:
+        up = os.path.dirname(exe)
+        for d in (up, os.path.dirname(up)):
+            seen.update((exe, d, os.path.join(d, "pyvenv.cfg")))
+    for m in list(sys.modules.values()):
+        seen.update(getattr(m, a, None) for a in ("__file__", "__cached__"))
+    seen.discard(None)
+    for d in distributions():
+        p = str(d._path)
+        seen.update((p, os.path.join(p, "METADATA"), os.path.join(p, "PKG-INFO")))
+    with open(sys.argv[1] + ".part", "wb") as f:
+        f.write(b"\0".join(map(os.fsencode, [sys.executable, *sorted(seen)])))
+    os.rename(sys.argv[1] + ".part", sys.argv[1])
+except Exception:
+    pass
+"#;
 const MAX_TREE_BYTES: u64 = 1024 * 1024 * 1024;
 
 #[derive(Clone)]
@@ -273,6 +320,31 @@ fn child_exited(pid: u32) -> io::Result<bool> {
     }
 }
 
+/// What a change to a path or, through a link, its target alters: the inode,
+/// type and mode, size, and both times to the nanosecond. ctime also moves
+/// when a tool restores an old mtime. `None` when the path cannot be read.
+fn mark(path: &Path) -> Option<Mark> {
+    let stat = |meta: io::Result<fs::Metadata>| match meta {
+        Ok(m) => Some(Some((
+            m.dev(),
+            m.ino(),
+            m.mode(),
+            m.size(),
+            [m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec()],
+        ))),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Some(None),
+        // A file where a directory was expected, as inside a zip on sys.path.
+        Err(e) if e.kind() == io::ErrorKind::NotADirectory => Some(None),
+        Err(_) => None,
+    };
+    let link = path.symlink_metadata();
+    let follow = link.as_ref().is_ok_and(|m| m.file_type().is_symlink());
+    Some((
+        stat(link)?,
+        if follow { stat(path.metadata())? } else { None },
+    ))
+}
+
 struct Output {
     exit: i32,
     stdout: Vec<u8>,
@@ -447,24 +519,9 @@ impl Local {
         identity.update(meta.mtime_nsec().to_le_bytes());
         // Modules present before -m cannot be replaced by a file in the copy.
         // Include installed versions in the evidence key, never in diagnostics.
-        let blank = CopyDir::new()?;
-        let mut cmd = blank.command(&self.python)?;
-        cmd.args([
-            "-I",
-            "-B",
-            "-c",
-            concat!(
-                "import sys\nprint(*sorted(sys.modules))\n",
-                "from importlib.metadata import distributions\n",
-                "print(sorted((d.name, d.version) for d in distributions()))"
-            ),
-        ]);
-        let env = self.execute(cmd, PROBE_TIMEOUT, 256 * 1024)?;
-        if env.exit != 0 {
-            return Err(Problem::Infra);
-        }
-        identity.update(&env.stdout);
-        let startup: BTreeSet<_> = std::str::from_utf8(&env.stdout)
+        let env = self.environment()?;
+        identity.update(&env);
+        let startup: BTreeSet<_> = std::str::from_utf8(&env)
             .map_err(|_| Problem::Infra)?
             .lines()
             .next()
@@ -494,6 +551,87 @@ impl Local {
         self.shadows = shadows;
         self.identity = identity;
         Ok(())
+    }
+
+    /// The stdout of the environment probe, without a new run while everything
+    /// the last run of this interpreter read still has the marks it had just
+    /// before that run started.
+    fn environment(&self) -> Result<Vec<u8>, Problem> {
+        let seen = SEEN
+            .lock()
+            .map_err(|_| Problem::Infra)?
+            .get(&self.python)
+            .cloned();
+        let before = seen.as_ref().and_then(|s| self.marks(&s.paths));
+        if let Some(s) = &seen
+            && before.is_some()
+            && s.marks == before
+        {
+            return Ok(s.stdout.clone());
+        }
+        let blank = CopyDir::new()?;
+        let list = blank.work.with_file_name("out").join("paths");
+        let mut cmd = blank.command(&self.python)?;
+        cmd.args(["-I", "-B", "-c", ENVIRONMENT]).arg(&list);
+        #[cfg(test)]
+        tests::count_probe(&self.python);
+        let env = self.execute(cmd, PROBE_TIMEOUT, 256 * 1024)?;
+        if env.exit != 0 {
+            return Err(Problem::Infra);
+        }
+        let paths = self.read_paths(&list);
+        let mut cache = SEEN.lock().map_err(|_| Problem::Infra)?;
+        match paths {
+            Some(paths) => {
+                // Marks taken after this run could postdate a change it missed.
+                let marks = seen.filter(|s| s.paths == paths).and(before);
+                if cache.len() >= SEEN_CACHE_MAX && !cache.contains_key(&self.python) {
+                    cache.clear();
+                }
+                let stdout = env.stdout.clone();
+                let entry = Seen {
+                    paths,
+                    marks,
+                    stdout,
+                };
+                cache.insert(self.python.clone(), entry);
+            }
+            None => {
+                cache.remove(&self.python);
+            }
+        }
+        Ok(env.stdout)
+    }
+
+    /// The paths the environment probe listed. A wrapper may start another
+    /// interpreter on each run, so only a list from this interpreter is kept.
+    fn read_paths(&self, list: &Path) -> Option<Vec<PathBuf>> {
+        let mut data = Vec::new();
+        File::open(list)
+            .ok()?
+            .take(MAX_SEEN_BYTES + 1)
+            .read_to_end(&mut data)
+            .ok()?;
+        if data.len() as u64 > MAX_SEEN_BYTES {
+            return None;
+        }
+        let mut paths = data
+            .split(|b| *b == 0)
+            .map(|p| Path::new(OsStr::from_bytes(p)));
+        if paths.next()? != self.python.as_path() {
+            return None;
+        }
+        paths
+            .map(|p| p.is_absolute().then(|| p.to_owned()))
+            .collect()
+    }
+
+    /// Marks of this interpreter and the paths, or `None` when one cannot be read.
+    fn marks(&self, paths: &[PathBuf]) -> Option<Vec<Mark>> {
+        std::iter::once(self.python.as_path())
+            .chain(paths.iter().map(PathBuf::as_path))
+            .map(mark)
+            .collect()
     }
 
     /// The three pytest runs of the preflight, which take most of its time.
@@ -621,6 +759,7 @@ mod tests {
     use crate::criteria::Expect;
     use crate::gitops::{CollectOpts, Git, GitOptions};
     use std::os::unix::fs::symlink;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     const PASS: &str =
         r#"<testsuite name="pytest"><testcase classname="t" name="a" file="t.py"/></testsuite>"#;
@@ -734,11 +873,216 @@ mod tests {
         assert_eq!(first.identity(), second.identity());
         assert_eq!(first.shadows(), second.shadows());
         eprintln!("preflight cold {cold:?}, warm {warm:?}");
+        // A wrapper may start another interpreter each time, so it is probed every time.
+        Local::new(&wrapper).unwrap();
+        assert_eq!(calls(), 6);
         // A changed interpreter file is measured again in full.
         std::thread::sleep(Duration::from_millis(20));
         install(&wrapper, &script("second"));
         Local::new(&wrapper).unwrap();
-        assert_eq!(calls(), 9);
+        assert_eq!(calls(), 10);
+    }
+
+    static PROBED: Mutex<BTreeMap<PathBuf, usize>> = Mutex::new(BTreeMap::new());
+
+    pub(super) fn count_probe(python: &Path) {
+        *PROBED.lock().unwrap().entry(python.to_owned()).or_default() += 1;
+    }
+
+    fn probes(python: &Path) -> usize {
+        PROBED.lock().unwrap().get(python).copied().unwrap_or(0)
+    }
+
+    fn touch(path: &Path) {
+        assert!(Command::new("touch").arg(path).status().unwrap().success());
+    }
+
+    /// A venv with its own copy of the test interpreter, which a test may
+    /// change, and pytest shared through a .pth file.
+    struct Venv {
+        python: PathBuf,
+        root: PathBuf,
+        site: PathBuf,
+        _dir: tempfile::TempDir,
+        _base: test_python::Python,
+    }
+
+    fn private_venv() -> Option<Venv> {
+        let base = test_python::python()?;
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap().join("venv");
+        let made = Command::new(&*base)
+            .args([
+                "-I",
+                "-B",
+                "-c",
+                concat!(
+                    "import pathlib, pytest, sys, venv\n",
+                    "root = pathlib.Path(sys.argv[1])\n",
+                    "venv.EnvBuilder(with_pip=False, symlinks=False).create(root)\n",
+                    "site = next((root/'lib').glob('python*/site-packages'))\n",
+                    "packages = pathlib.Path(pytest.__file__).resolve().parents[1]\n",
+                    "(site/'ci-packages.pth').write_text(str(packages) + '\\n', encoding='utf-8')\n",
+                    "print(site, end='')\n"
+                ),
+            ])
+            .arg(&root)
+            .output();
+        let site = match made {
+            Ok(out) if out.status.success() => String::from_utf8(out.stdout).unwrap(),
+            other => {
+                eprintln!(
+                    "skipped: cannot make a venv from {}: {other:?}",
+                    base.display()
+                );
+                return None;
+            }
+        };
+        Some(Venv {
+            python: root.join("bin/python3"),
+            root,
+            site: site.into(),
+            _dir: dir,
+            _base: base,
+        })
+    }
+
+    fn metadata(name: &str, version: &str) -> String {
+        format!("Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n")
+    }
+
+    #[test]
+    fn an_unchanged_environment_is_reused_after_one_confirming_probe() {
+        let Some(venv) = private_venv() else { return };
+        let first = Local::new(&venv.python).unwrap();
+        let runs = || probes(first.python());
+        assert_eq!(runs(), 1);
+        // The first list is marked only after its run, so one more run confirms it.
+        Local::new(&venv.python).unwrap();
+        assert_eq!(runs(), 2);
+        for _ in 0..3 {
+            let again = Local::new(&venv.python).unwrap();
+            assert_eq!(again.identity(), first.identity());
+            assert_eq!(again.shadows(), first.shadows());
+        }
+        assert_eq!(runs(), 2);
+        // Outside sys.path, pyvenv.cfg selects the base installation.
+        touch(&venv.root.join("pyvenv.cfg"));
+        assert_eq!(
+            Local::new(&venv.python).unwrap().identity(),
+            first.identity()
+        );
+        assert_eq!(runs(), 3);
+        touch(&venv.python);
+        let touched = Local::new(&venv.python).unwrap();
+        assert_eq!(runs(), 4);
+        assert_ne!(touched.identity(), first.identity());
+        Local::new(&venv.python).unwrap();
+        assert_eq!(runs(), 4);
+    }
+
+    #[test]
+    fn an_installed_or_edited_distribution_is_measured_again() {
+        let Some(venv) = private_venv() else { return };
+        let first = Local::new(&venv.python).unwrap();
+        Local::new(&venv.python).unwrap();
+        let runs = || probes(first.python());
+        assert_eq!(runs(), 2);
+        let info = venv.site.join("fake_pkg-1.0.dist-info");
+        fs::create_dir(&info).unwrap();
+        fs::write(info.join("METADATA"), metadata("fake-pkg", "1.0")).unwrap();
+        let installed = Local::new(&venv.python).unwrap();
+        assert_eq!(runs(), 3);
+        assert_ne!(installed.identity(), first.identity());
+        // The list grew, so one more run confirms it.
+        Local::new(&venv.python).unwrap();
+        Local::new(&venv.python).unwrap();
+        assert_eq!(runs(), 4);
+        // Rewritten in place to the same size, the file changes but no directory does.
+        fs::write(info.join("METADATA"), metadata("fake-pkg", "2.0")).unwrap();
+        let edited = Local::new(&venv.python).unwrap();
+        assert_eq!(runs(), 5);
+        assert_ne!(edited.identity(), installed.identity());
+        // Two changes within one second differ only below the second.
+        let pth = venv.site.join("ci-packages.pth");
+        let into = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .subsec_nanos();
+        std::thread::sleep(Duration::from_nanos(u64::from(1_000_000_000 - into)));
+        touch(&pth);
+        Local::new(&venv.python).unwrap();
+        assert_eq!(runs(), 6);
+        touch(&pth);
+        assert_eq!(
+            Local::new(&venv.python).unwrap().identity(),
+            edited.identity()
+        );
+        assert_eq!(runs(), 7);
+    }
+
+    #[test]
+    fn a_path_entry_that_appears_or_an_edited_startup_module_is_measured_again() {
+        let Some(venv) = private_venv() else { return };
+        // Entries such as pythonXY.zip are often missing, and may appear.
+        let later = venv.root.with_file_name("later");
+        let startup = |extra: &str| format!("import sys\nsys.path.append({later:?})\n{extra}");
+        // Through a link, so only the target's own marks show an edit.
+        let custom = venv.root.with_file_name("custom.py");
+        fs::write(&custom, startup("")).unwrap();
+        symlink(&custom, venv.site.join("sitecustomize.py")).unwrap();
+        let first = Local::new(&venv.python).unwrap();
+        Local::new(&venv.python).unwrap();
+        let runs = || probes(first.python());
+        assert_eq!(runs(), 2);
+        fs::create_dir(&later).unwrap();
+        assert_eq!(
+            Local::new(&venv.python).unwrap().identity(),
+            first.identity()
+        );
+        assert_eq!(runs(), 3);
+        let info = later.join("late_pkg-1.0.dist-info");
+        fs::create_dir(&info).unwrap();
+        fs::write(info.join("METADATA"), metadata("late-pkg", "1.0")).unwrap();
+        let added = Local::new(&venv.python).unwrap();
+        assert_eq!(runs(), 4);
+        assert_ne!(added.identity(), first.identity());
+        Local::new(&venv.python).unwrap();
+        assert_eq!(runs(), 5);
+        // A module run at startup, rewritten in place, can import other modules.
+        fs::write(&custom, startup("import json\n")).unwrap();
+        let edited = Local::new(&venv.python).unwrap();
+        assert_eq!(runs(), 6);
+        assert_ne!(edited.identity(), added.identity());
+    }
+
+    #[test]
+    fn a_change_made_while_the_probe_reads_is_seen_by_the_next_call() {
+        let Some(venv) = private_venv() else { return };
+        // Like an installer that finishes after the first probe has read: once, at its exit.
+        let arm = venv.root.with_file_name("arm");
+        let info = venv.site.join("late_pkg-1.0.dist-info");
+        let hook = format!(
+            concat!(
+                "import atexit, os\n",
+                "def late():\n",
+                "    os.mkdir({info:?})\n",
+                "    with open(os.path.join({info:?}, 'METADATA'), 'w') as f:\n",
+                "        f.write({text:?})\n",
+                "if os.path.exists({arm:?}):\n",
+                "    os.remove({arm:?})\n",
+                "    atexit.register(late)\n"
+            ),
+            info = info,
+            text = metadata("late-pkg", "1.0"),
+            arm = arm,
+        );
+        fs::write(venv.site.join("sitecustomize.py"), hook).unwrap();
+        fs::write(&arm, "").unwrap();
+        let first = Local::new(&venv.python).unwrap();
+        assert!(info.join("METADATA").exists() && !arm.exists());
+        let second = Local::new(&venv.python).unwrap();
+        assert_ne!(second.identity(), first.identity());
     }
 
     #[test]

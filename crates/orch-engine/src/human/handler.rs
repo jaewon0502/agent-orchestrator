@@ -27,17 +27,21 @@
 //! doing.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::io::Read as _;
+use std::ffi::OsString;
+use std::fs;
+use std::io::{self, Read as _};
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use orch_contract::ids::{Kind, parse_canonical_id};
 use orch_contract::{
-    ActionParams, ActionRequest, ActionResponse, ActionStatus, Briefing, ConfirmState,
-    DoctorReport, JudgeDiversity, LeaseState, MessageKey, MessageRef, PersonalSkill, RoleRouteView,
+    ActionParams, ActionRequest, ActionResponse, ActionResult, ActionStatus, Briefing, CliDetect,
+    ConfirmState, DetectReport, DockerDetect, DoctorReport, FolderInfo, FolderKind, JudgeDiversity,
+    LeaseState, Locale, MessageKey, MessageRef, OrchestrationView, PersonalSkill, RoleRouteView,
     SettingChange, SettingsView, UxEvent,
 };
 use orch_store::Connection;
@@ -49,9 +53,13 @@ use super::wire::{ErrorCode, WireError};
 use crate::diff::{DiffError, diff_view, valid_relative_path};
 use crate::gitops::{WIP_PREFIX, check_attempt_id};
 use crate::manager::apply::ApplyFailure;
+use crate::phase0::detect::{
+    DetectInputs, build_detect_report, detect_platform, detect_terminal, valid_detect_report,
+};
 use crate::phase0::folder::{FolderGuard, inspect as inspect_folder};
-use crate::policy::control::{ControlConfig, JUDGED_ROLES};
+use crate::policy::control::{ControlConfig, JUDGED_ROLES, RUBRIC_DIR};
 use crate::policy::schema::Policy;
+use crate::policy::snapshot::ApplyPlan;
 use crate::router::Diversity;
 use crate::skills::{
     ConfirmOutcome, confirm_skills, list_catalog as load_skills_catalog, set_skill_excluded,
@@ -60,6 +68,7 @@ use crate::uxview::briefing::{
     DEFAULT_BRIEFINGS_LIMIT, MAX_CACHED_BRIEFINGS, decode_raw_briefing, load_recent_briefings,
 };
 use crate::uxview::doctor::load_last_report as load_doctor_report;
+use crate::uxview::orchestration::build_orchestration_view;
 use crate::uxview::settings::{
     SettingsInputs, op_label as setting_op_label, promote_pending, refusal as setting_refusal,
     setting_change, settings_view, subscription_vendors,
@@ -158,6 +167,9 @@ struct Lease {
     state: Option<LeaseState>,
 }
 
+/// Callback invoked by `ActionParams::CliRecheck` to probe a single CLI harness.
+type CliProbe = Arc<dyn Fn(&str) -> CliDetect + Send + Sync>;
+
 /// The feed the manager publishes and the socket threads read, the screen lease, and the
 /// answers kept by `request_id`.
 pub struct Board {
@@ -192,6 +204,18 @@ pub struct Board {
     /// [`Self::feed`]. `None` before first publish. Lock after `Board::feed` whenever both
     /// are taken.
     skills: Mutex<Option<Vec<PersonalSkill>>>,
+    /// Latest orchestration status view derived from the store and applied control routes,
+    /// refreshed with [`Self::feed`]. Lock after `Board::feed` whenever both are taken.
+    orchestration: Mutex<Option<OrchestrationView>>,
+    /// Cached onboarding detection report served by `ux_query("detect")` and updated by
+    /// `cli_recheck`. Lock after `Board::feed` whenever both are taken.
+    detect: Mutex<Option<DetectReport>>,
+    /// Optional explicit CLI probe invoked on `cli_recheck` actions.
+    cli_probe: Option<CliProbe>,
+    /// The database's counters when the briefings, the doctor report and the skills were
+    /// last loaded: while they stay, those are what the database holds. Only the manager
+    /// thread takes it.
+    loaded: Mutex<Option<Written>>,
     /// Forbidden roots and user home used to classify paths for `ux_query("folder")`.
     folder_guard: FolderGuard,
 }
@@ -340,40 +364,216 @@ struct Control {
     shown: Mutex<Option<PendingApply>>,
     /// Lock after `Board::feed` whenever both are taken.
     settings: Mutex<Option<SettingsView>>,
+    /// The last applied bundle and the folder's plan as last read, with what they were read
+    /// from. Only the manager thread takes them.
+    applied: Mutex<Option<Kept<Written, Option<ControlConfig>>>>,
+    planned: Mutex<Option<KeptPlan>>,
 }
 
+/// The folder's plan, `None` when it cannot be read, kept with the database's counters and
+/// the folder's [`Folder`] it was read from.
+type KeptPlan = Kept<(Written, Folder), Option<ApplyPlan>>;
+
 impl Control {
+    /// `f` of the last applied bundle, `None` before any or when it cannot be read. It is
+    /// read again only once the database may have moved.
+    fn with_applied<R>(
+        &self,
+        conn: &Connection,
+        written: Option<&Written>,
+        f: impl FnOnce(Option<&ControlConfig>) -> R,
+    ) -> R {
+        let mut applied = lock(&self.applied);
+        let config = Kept::reuse(&mut applied, written.cloned(), || {
+            #[cfg(test)]
+            tests::LOADS.with(|n| n.set(n.get() + 1));
+            crate::manager::apply::applied_config(conn)
+        });
+        f(config.as_ref())
+    }
+
     /// `facts` with the settings and judge diversity of the last applied bundle (§32.2), or
     /// before any the language of the default `auto`, the plan the folder holds now, and the
     /// matching `SettingsView`. Changes not applied yet show only in the plan. A plan shown
     /// already keeps the time it was first shown; one that cannot be read, or changes nothing,
     /// is no row.
+    ///
+    /// What the database and the folder held when they were last read is used again while
+    /// `written` and [`Folder::of`] say neither moved.
     fn read(
         &self,
         conn: &Connection,
+        written: Option<&Written>,
         facts: &EngineFacts,
         now: f64,
-    ) -> (EngineFacts, SettingsView) {
-        let config = crate::manager::apply::applied_config(conn);
-        let live = LiveSettings::from_config(config.as_ref());
-        let mut read = match &config {
-            Some(c) => {
-                let mut f = facts.clone().with_policy(&c.policy, self.lang.as_deref());
-                f.modes.judge_diversity = live.judge;
-                f
-            }
-            // Nothing applied yet: the defaults, the language as `auto` gives it.
-            None => facts.clone().with_language(self.lang.as_deref()),
-        };
+    ) -> (EngineFacts, SettingsView, Vec<RoleRouteView>) {
+        // Looked at before it is read, so that a change made meanwhile shows next time.
+        let folder = Folder::of(&self.dir);
+        let (live, mut read) = self.with_applied(conn, written, |config| {
+            let live = LiveSettings::from_config(config);
+            let read = match config {
+                Some(c) => {
+                    let mut f = facts.clone().with_policy(&c.policy, self.lang.as_deref());
+                    f.modes.judge_diversity = live.judge;
+                    f
+                }
+                // Nothing applied yet: the defaults, the language as `auto` gives it.
+                None => facts.clone().with_language(self.lang.as_deref()),
+            };
+            (live, read)
+        });
+        let mut planned = lock(&self.planned);
+        let plan = Kept::reuse(&mut planned, written.cloned().zip(folder), || {
+            #[cfg(test)]
+            tests::PLANS.with(|n| n.set(n.get() + 1));
+            crate::manager::apply::plan(conn, &self.dir).ok()
+        });
         let mut shown = lock(&self.shown);
         read.pending_apply = shown.take();
-        read.note_plan(
-            crate::manager::apply::plan(conn, &self.dir).ok().as_ref(),
-            now,
-        );
+        read.note_plan(plan.as_ref(), now);
         shown.clone_from(&read.pending_apply);
-        (read, live.view())
+        let view = live.view();
+        (read, view, live.roles)
     }
+}
+
+/// A value read from the database or the control folder, with what it was read from.
+struct Kept<K, V> {
+    /// `None`: something that cannot be compared, so the value is never used again.
+    from: Option<K>,
+    value: V,
+}
+
+impl<K: PartialEq, V> Kept<K, V> {
+    /// The value `slot` keeps when it was read from `from`, else `read()`, kept from now on.
+    fn reuse(slot: &mut Option<Self>, from: Option<K>, read: impl FnOnce() -> V) -> &V {
+        let same = slot
+            .as_ref()
+            .is_some_and(|kept| from.is_some() && kept.from == from);
+        if !same {
+            *slot = None;
+        }
+        &slot
+            .get_or_insert_with(|| Kept {
+                from,
+                value: read(),
+            })
+            .value
+    }
+}
+
+/// The database's change counters as the feed compares them (`uxview::feed`), on one
+/// connection to one file: while they stay, nothing was written on that connection and no
+/// other one committed.
+#[derive(Clone, Debug, PartialEq)]
+struct Written {
+    path: Option<String>,
+    changes: u64,
+    others: i64,
+}
+
+impl Written {
+    /// `None` when they cannot be read: then everything is read again.
+    fn of(conn: &Connection) -> Option<Self> {
+        Some(Self {
+            path: conn.path().map(str::to_owned),
+            changes: conn.total_changes(),
+            others: conn
+                .query_row("PRAGMA data_version", [], |r| r.get(0))
+                .ok()?,
+        })
+    }
+}
+
+/// How long ago a file must have changed for its time to tell a later change apart: some
+/// file systems keep times only to the tick, the coarsest to two seconds.
+const SETTLED: Duration = Duration::from_secs(2);
+
+/// All a plan of the control folder reads besides the database
+/// ([`crate::policy::snapshot::read_bundle`]): the folder, every entry in it and, when
+/// `rubrics` is a folder, every entry in that, as `lstat` gives them, a missing one as
+/// `None`. A file written over in place moves its size or its time, one put in its place by
+/// a rename its inode, a `chmod` its mode, and any of them its ctime, which a tool that puts
+/// the time back (`touch -r`) cannot set.
+#[derive(Debug, PartialEq)]
+struct Folder(Vec<(PathBuf, Option<Stat>)>);
+
+/// One path as `lstat` gives it.
+#[derive(Debug, PartialEq)]
+struct Stat {
+    dev: u64,
+    ino: u64,
+    mode: u32,
+    uid: u32,
+    size: u64,
+    mtime: (i64, i64),
+    ctime: (i64, i64),
+}
+
+impl Folder {
+    /// `None` when something in it cannot be looked at or changed too recently for its times
+    /// to tell a later change apart ([`SETTLED`]): then the folder is planned again.
+    fn of(dir: &Path) -> Option<Self> {
+        let dir = crate::policy::snapshot::py_path(dir);
+        let mut seen = Vec::new();
+        if look(&dir, &mut seen).ok()? {
+            for name in names(&dir).ok()? {
+                let path = dir.join(&name);
+                if look(&path, &mut seen).ok()? && name == RUBRIC_DIR {
+                    for name in names(&path).ok()? {
+                        look(&path.join(name), &mut seen).ok()?;
+                    }
+                }
+            }
+        }
+        let since = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()?
+            .checked_sub(SETTLED)?;
+        let settled = (
+            i64::try_from(since.as_secs()).ok()?,
+            i64::from(since.subsec_nanos()),
+        );
+        let recent = seen.iter().any(|(_, s)| {
+            s.as_ref()
+                .is_some_and(|s| s.mtime >= settled || s.ctime >= settled)
+        });
+        (!recent).then_some(Self(seen))
+    }
+}
+
+/// Notes `path` as `lstat` gives it, or as missing. Whether it is a folder, not a link to one.
+fn look(path: &Path, seen: &mut Vec<(PathBuf, Option<Stat>)>) -> io::Result<bool> {
+    let m = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            seen.push((path.to_owned(), None));
+            return Ok(false);
+        }
+        Err(e) => return Err(e),
+    };
+    seen.push((
+        path.to_owned(),
+        Some(Stat {
+            dev: m.dev(),
+            ino: m.ino(),
+            mode: m.mode(),
+            uid: m.uid(),
+            size: m.size(),
+            mtime: (m.mtime(), m.mtime_nsec()),
+            ctime: (m.ctime(), m.ctime_nsec()),
+        }),
+    ));
+    Ok(m.is_dir())
+}
+
+/// A folder's entry names, in order.
+fn names(dir: &Path) -> io::Result<Vec<OsString>> {
+    let mut names = fs::read_dir(dir)?
+        .map(|e| e.map(|e| e.file_name()))
+        .collect::<io::Result<Vec<_>>>()?;
+    names.sort();
+    Ok(names)
 }
 
 #[derive(Default)]
@@ -439,6 +639,10 @@ impl Default for Board {
             briefings: Mutex::default(),
             doctor: Mutex::default(),
             skills: Mutex::default(),
+            orchestration: Mutex::default(),
+            detect: Mutex::default(),
+            cli_probe: None,
+            loaded: Mutex::default(),
             folder_guard: FolderGuard {
                 forbidden_roots: Vec::new(),
                 home: std::env::var_os("HOME").map(PathBuf::from),
@@ -461,7 +665,8 @@ impl Board {
     /// A board whose manager applies the plan of the control folder `dir` on `control_apply`,
     /// and whose feed shows that plan while it changes something (DESIGN.md §27.4), and the
     /// settings of the last applied policy, the language as `lang` (the system's `LANG`)
-    /// gives it for `[ui] locale = "auto"`: every [`Self::publish`] reads both again.
+    /// gives it for `[ui] locale = "auto"`: a [`Self::publish`] reads either again once it may
+    /// have changed.
     #[must_use]
     pub fn reading(dir: PathBuf, lang: Option<String>) -> Self {
         let mut board = Self {
@@ -470,6 +675,8 @@ impl Board {
                 lang,
                 shown: Mutex::default(),
                 settings: Mutex::default(),
+                applied: Mutex::default(),
+                planned: Mutex::default(),
             }),
             ..Self::default()
         };
@@ -493,6 +700,28 @@ impl Board {
         self
     }
 
+    /// Seed the onboarding [`DetectReport`] returned by `ux_query("detect")`.
+    #[must_use]
+    pub fn with_detect(self, report: DetectReport) -> Self {
+        *lock(&self.detect) = Some(report);
+        self
+    }
+
+    /// Replace the cached onboarding [`DetectReport`] returned by `ux_query("detect")`.
+    pub fn set_detect(&self, report: DetectReport) {
+        *lock(&self.detect) = Some(report);
+    }
+
+    /// Attach a CLI probe invoked by `ActionParams::CliRecheck`.
+    #[must_use]
+    pub fn with_cli_probe(
+        mut self,
+        probe: impl Fn(&str) -> CliDetect + Send + Sync + 'static,
+    ) -> Self {
+        self.cli_probe = Some(Arc::new(probe));
+        self
+    }
+
     /// The control folder this board's manager applies, if any.
     #[must_use]
     pub fn control(&self) -> Option<&Path> {
@@ -512,6 +741,10 @@ impl Board {
     /// the plan the feed shows are the last applied policy's and the one the folder holds
     /// now, not those in `facts`.
     ///
+    /// The database and the folder are read again only once they may have moved: the
+    /// database's change counters, which the feed compares too, and what `lstat` gives for the
+    /// folder's entries. So `conn` is the same connection every time, as for the feed.
+    ///
     /// # Errors
     /// The database could not be read.
     pub fn publish(
@@ -520,21 +753,35 @@ impl Board {
         facts: &EngineFacts,
         now: f64,
     ) -> Result<usize, SnapshotError> {
+        // Taken before anything is read, so that a write made meanwhile shows next time.
+        let written = Written::of(conn);
         let read;
         let mut view = None;
+        let mut live_roles = Vec::new();
         let facts = match &self.control {
             Some(control) => {
-                let (next_facts, next_view) = control.read(conn, facts, now);
+                let (next_facts, next_view, roles) =
+                    control.read(conn, written.as_ref(), facts, now);
                 read = next_facts;
                 view = Some(next_view);
+                live_roles = roles;
                 &read
             }
             None => facts,
         };
-        let (recent, max_rowid) = load_recent_briefings(conn)?;
-        let doctor = load_doctor_report(conn)?;
-        let skills = load_skills_catalog(conn)?;
-        let db_path = conn.path().filter(|p| !p.is_empty()).map(PathBuf::from);
+        let fresh = written.is_none() || *lock(&self.loaded) != written;
+        let loads = if fresh {
+            #[cfg(test)]
+            tests::LOADS.with(|n| n.set(n.get() + 1));
+            Some((
+                load_recent_briefings(conn)?,
+                load_doctor_report(conn)?,
+                load_skills_catalog(conn)?,
+                build_orchestration_view(conn, facts, &live_roles)?,
+            ))
+        } else {
+            None
+        };
         let mut feed = lock(&self.feed);
         let sent = match feed.as_mut() {
             Some(feed) => feed.refresh(conn, facts, now)?,
@@ -547,13 +794,23 @@ impl Board {
         if let (Some(control), Some(next_view)) = (&self.control, view) {
             *lock(&control.settings) = Some(next_view);
         }
-        *lock(&self.briefings) = Some(BriefingsCache {
-            recent,
-            max_rowid,
-            db_path,
-        });
-        *lock(&self.doctor) = Some(doctor);
-        *lock(&self.skills) = Some(skills);
+        if let Some(((recent, max_rowid), doctor, skills, orchestration)) = loads {
+            *lock(&self.briefings) = Some(BriefingsCache {
+                recent,
+                max_rowid,
+                db_path: conn.path().filter(|p| !p.is_empty()).map(PathBuf::from),
+            });
+            *lock(&self.doctor) = Some(doctor);
+            *lock(&self.skills) = Some(skills);
+            *lock(&self.orchestration) = Some(orchestration);
+            *lock(&self.loaded) = written;
+        } else if let Some(orch) = lock(&self.orchestration).as_mut() {
+            orch.engine_version.clone_from(&facts.engine_version);
+            orch.run_mode = facts.modes.run_mode;
+            if facts.verify_share_target.is_finite() {
+                orch.verify_share.target = facts.verify_share_target.clamp(0.0, 1.0);
+            }
+        }
         if sent > 0 {
             *lock(&self.sent) = Instant::now();
         }
@@ -593,11 +850,11 @@ impl Board {
         }
         // Settings actions and confirmations require a verified applied control snapshot.
         // Do not fall back to default 20% when the latest snapshot fails hash verification.
-        let applied = self
-            .control
-            .as_ref()
-            .and_then(|_| crate::manager::apply::applied_config(conn));
-        let live = applied.as_ref().map(|c| LiveSettings::from_config(Some(c)));
+        let live = self.control.as_ref().and_then(|control| {
+            control.with_applied(conn, Written::of(conn).as_ref(), |config| {
+                config.map(|c| LiveSettings::from_config(Some(c)))
+            })
+        });
         if is_settings_action(&req.params)
             && let Some(control) = &self.control
         {
@@ -692,7 +949,8 @@ impl Board {
             | ActionParams::Pause { .. }
             | ActionParams::BriefingMarkRead { .. }
             | ActionParams::SkillsConfirm { .. }
-            | ActionParams::SkillSetExcluded { .. } => true,
+            | ActionParams::SkillSetExcluded { .. }
+            | ActionParams::CliRecheck { .. } => true,
             ActionParams::ControlApply { .. }
             | ActionParams::SettingsSet { .. }
             | ActionParams::SettingsSetList { .. }
@@ -721,6 +979,9 @@ impl Board {
         }
         if let ActionParams::SkillSetExcluded { skill_id, excluded } = &req.params {
             return set_skill_excluded_action(conn, req, skill_id, *excluded, now);
+        }
+        if let ActionParams::CliRecheck { harness } = &req.params {
+            return Ok(self.cli_recheck_action(req, harness, now));
         }
         if let Some(dir) = self.control() {
             if let Some(done) = crate::manager::apply::act(conn, dir, req, now) {
@@ -824,6 +1085,47 @@ impl Board {
                 ErrorCode::BadRequest.as_str(),
                 MessageKey::ErrorBadRequest,
             )),
+        }
+    }
+
+    fn cli_recheck_action(&self, req: &ActionRequest, harness: &str, now: f64) -> ActionResponse {
+        if !valid_harness_name(harness)
+            || req.target.is_some()
+            || req.item_id.is_some()
+            || req.expect.item_version.is_some()
+            || req.expect.blueprint.is_some()
+            || req.expect.merge_id.is_some()
+        {
+            return crate::control::rejected(
+                req.request_id.clone(),
+                ErrorCode::BadRequest.as_str(),
+                MessageKey::ErrorBadRequest,
+            );
+        }
+        let Some(probe) = &self.cli_probe else {
+            return refused(req);
+        };
+        let mut detect = probe(harness);
+        detect.harness = harness.to_owned();
+        if detect.model_tiers.is_some_and(|n| n < 0) {
+            detect.model_tiers = None;
+        }
+        let mut slot = lock(&self.detect);
+        let report = slot.get_or_insert_with(|| default_detect_report(now));
+        if let Some(existing) = report.clis.iter_mut().find(|c| c.harness == harness) {
+            *existing = detect.clone();
+        } else {
+            report.clis.push(detect.clone());
+        }
+        report.at = now;
+        ActionResponse {
+            request_id: req.request_id.clone(),
+            status: ActionStatus::Done,
+            receipt: None,
+            error: None,
+            challenge: None,
+            effects: Vec::new(),
+            result: Some(ActionResult::CliDetect { detect }),
         }
     }
 
@@ -1588,6 +1890,36 @@ impl Handler for EngineHandler {
                     .ok_or_else(|| WireError::new(ErrorCode::Busy))?;
                 serde_json::to_value(skills).map_err(|_| WireError::new(ErrorCode::Internal))
             }
+            "detect" => {
+                if !args.is_empty() {
+                    return Err(WireError::new(ErrorCode::BadRequest));
+                }
+                let at = feed
+                    .as_ref()
+                    .ok_or_else(|| WireError::new(ErrorCode::Busy))?
+                    .snapshot()
+                    .at;
+                let cached = lock(&self.board.detect).clone();
+                drop(feed);
+                let report = cached.unwrap_or_else(|| default_detect_report(at));
+                if !valid_detect_report(&report) {
+                    return Err(WireError::new(ErrorCode::Internal));
+                }
+                serde_json::to_value(report).map_err(|_| WireError::new(ErrorCode::Internal))
+            }
+            "orchestration" => {
+                if !args.is_empty() {
+                    return Err(WireError::new(ErrorCode::BadRequest));
+                }
+                if feed.is_none() {
+                    return Err(WireError::new(ErrorCode::Busy));
+                }
+                let cached = lock(&self.board.orchestration);
+                let view = cached
+                    .as_ref()
+                    .ok_or_else(|| WireError::new(ErrorCode::Busy))?;
+                serde_json::to_value(view).map_err(|_| WireError::new(ErrorCode::Internal))
+            }
             _ => Err(WireError::new(ErrorCode::NotFound)),
         }
     }
@@ -1761,6 +2093,41 @@ impl Desk {
     }
 }
 
+fn valid_harness_name(harness: &str) -> bool {
+    !harness.trim().is_empty() && !harness.chars().any(char::is_control)
+}
+
+fn default_detect_report(at: f64) -> DetectReport {
+    let platform = detect_platform();
+    let terminal = detect_terminal(None, None, &platform.os);
+    build_detect_report(DetectInputs {
+        at,
+        clis: Vec::new(),
+        docker: DockerDetect {
+            installed: false,
+            running: false,
+            version: None,
+            memory_gib: None,
+        },
+        git_ok: true,
+        python_ok: true,
+        platform,
+        terminal,
+        folder: FolderInfo {
+            path_display: ".".to_owned(),
+            kind: FolderKind::Empty,
+            default_branch: None,
+            dirty_files: None,
+            manifests: Vec::new(),
+            languages: Vec::new(),
+        },
+        locale: Locale::Ko,
+        loose_secret_accounts: Vec::new(),
+        agent_terminal: false,
+        tested_version_specs: BTreeMap::new(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::AtomicBool;
@@ -1772,6 +2139,13 @@ mod tests {
     use crate::peercheck::{PeerLevel, PeerVerdict};
 
     const SHORT: Duration = Duration::from_millis(60);
+
+    thread_local! {
+        /// Database loads (briefings, doctor report and skills, or the applied bundle) and
+        /// plans of the control folder that [`Board::publish`] made on this thread.
+        pub(super) static LOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        pub(super) static PLANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
 
     /// The manager's answer, publishing to `board` as the resident does.
     fn answer(
@@ -2178,6 +2552,192 @@ mod tests {
             fs::write(dir.path().join("routes.toml"), "not toml [").unwrap();
             board.publish(&conn, &facts, NOW + 31.0).unwrap();
             assert_eq!(shown(&board), None);
+        }
+
+        fn plans() -> usize {
+            super::PLANS.with(std::cell::Cell::get)
+        }
+
+        /// Puts `path`'s modification time `nanos` past a second long gone, so that only
+        /// what a test changes tells it apart. Its ctime is now, whatever this does.
+        fn age(path: &Path, nanos: u32) {
+            let at = UNIX_EPOCH + Duration::new(1_000_000_000, nanos);
+            fs::File::open(path).unwrap().set_modified(at).unwrap();
+        }
+
+        /// A control folder whose files are the user's alone and whose mtimes are all old.
+        fn aged_folder() -> tempfile::TempDir {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = folder(HOSTS, ROUTES);
+            fs::write(dir.path().join("policy.toml"), "# one\n").unwrap();
+            for name in [
+                "routes.toml",
+                "aliases.toml",
+                "hosts.toml",
+                "policy.toml",
+                "rubrics/default.md",
+            ] {
+                let path = dir.path().join(name);
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+                age(&path, 0);
+            }
+            age(&dir.path().join("rubrics"), 0);
+            age(dir.path(), 0);
+            dir
+        }
+
+        #[test]
+        fn a_publish_plans_the_folder_again_only_once_what_it_reads_may_have_changed() {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = aged_folder();
+            let path = |name: &str| dir.path().join(name);
+            let board = Board::reading(dir.path().to_owned(), Some("en_US.UTF-8".into()));
+            let conn = db();
+            let facts = EngineFacts::new("run-1", NOW);
+            let mut at = NOW;
+            // Publishes once: how many plans that took. The row is the folder's plan now.
+            let mut publish = || {
+                at += 1.0;
+                let before = plans();
+                board.publish(&conn, &facts, at).unwrap();
+                let now = plan(&conn, dir.path()).ok().filter(|p| p.changed);
+                assert_eq!(shown(&board), now.map(|p| p.hash));
+                plans() - before
+            };
+            assert_eq!(publish(), 1);
+            // Every ctime is recent until the window passes.
+            assert_eq!(publish(), 1);
+            std::thread::sleep(SETTLED + Duration::from_millis(200));
+            assert_eq!(publish(), 1);
+            assert_eq!(publish(), 0, "nothing changed: the plan kept");
+
+            // Written over in place, the same size, its time put back exactly: only its ctime
+            // moves, and it is planned again until that settles.
+            let rubric = path("rubrics/default.md");
+            let mtime = fs::metadata(&rubric).unwrap().modified().unwrap();
+            fs::write(&rubric, "y\n").unwrap();
+            fs::File::open(&rubric)
+                .unwrap()
+                .set_modified(mtime)
+                .unwrap();
+            assert_eq!(fs::metadata(&rubric).unwrap().modified().unwrap(), mtime);
+            assert_eq!(publish(), 1);
+            assert_eq!(publish(), 1, "its ctime has not settled");
+
+            // Written over in place, the same size: its time's nanoseconds move.
+            fs::write(path("policy.toml"), "# two\n").unwrap();
+            age(&path("policy.toml"), 1);
+            assert_eq!(publish(), 1);
+            // Another size, the same time.
+            fs::write(path("policy.toml"), "# three\n").unwrap();
+            age(&path("policy.toml"), 1);
+            assert_eq!(publish(), 1);
+            // Put in its place by a rename, the same size, mode and time.
+            fs::write(path("policy.new"), "# four!\n").unwrap();
+            fs::set_permissions(path("policy.new"), fs::Permissions::from_mode(0o600)).unwrap();
+            age(&path("policy.new"), 1);
+            fs::rename(path("policy.new"), path("policy.toml")).unwrap();
+            age(dir.path(), 0);
+            assert_eq!(publish(), 1);
+
+            // A rubric added, then removed, the folder's time put back each time.
+            fs::write(path("rubrics/extra.md"), "z\n").unwrap();
+            fs::set_permissions(path("rubrics/extra.md"), fs::Permissions::from_mode(0o600))
+                .unwrap();
+            age(&path("rubrics/extra.md"), 0);
+            age(&path("rubrics"), 0);
+            assert_eq!(publish(), 1);
+            fs::remove_file(path("rubrics/extra.md")).unwrap();
+            age(&path("rubrics"), 0);
+            assert_eq!(publish(), 1);
+
+            // Writable by its group: refused, no row; and back.
+            fs::set_permissions(path("policy.toml"), fs::Permissions::from_mode(0o620)).unwrap();
+            assert_eq!(publish(), 1);
+            assert_eq!(shown(&board), None);
+            fs::set_permissions(path("policy.toml"), fs::Permissions::from_mode(0o600)).unwrap();
+            assert_eq!(publish(), 1);
+            assert!(shown(&board).is_some());
+
+            // A time too recent to tell a later change apart: planned every time until it
+            // settles, so a change written within the same tick still shows.
+            let recent = std::time::SystemTime::now();
+            fs::File::open(path("policy.toml"))
+                .unwrap()
+                .set_modified(recent)
+                .unwrap();
+            assert_eq!(publish(), 1);
+            fs::write(path("policy.toml"), "# five!\n").unwrap();
+            fs::File::open(path("policy.toml"))
+                .unwrap()
+                .set_modified(recent)
+                .unwrap();
+            assert_eq!(publish(), 1);
+            assert_eq!(publish(), 1);
+        }
+
+        #[test]
+        fn a_kept_plan_keeps_the_time_it_was_first_shown() {
+            let dir = aged_folder();
+            let board = Board::reading(dir.path().to_owned(), Some("en_US.UTF-8".into()));
+            let mut conn = db();
+            let facts = EngineFacts::new("run-1", NOW);
+            let since = |board: &Board| {
+                let control = board.control.as_ref().unwrap();
+                lock(&control.shown).as_ref().map(|p| p.since)
+            };
+            std::thread::sleep(SETTLED + Duration::from_millis(200));
+            board.publish(&conn, &facts, NOW).unwrap();
+            assert_eq!(since(&board), Some(NOW));
+            let kept = plans();
+            board.publish(&conn, &facts, NOW + 30.0).unwrap();
+            assert_eq!(plans(), kept);
+            assert_eq!(since(&board), Some(NOW));
+            // Another plan while one is shown keeps its time, as a row that stays does.
+            let rubric = dir.path().join("rubrics/default.md");
+            fs::write(&rubric, "y\n").unwrap();
+            age(&rubric, 1);
+            board.publish(&conn, &facts, NOW + 40.0).unwrap();
+            assert_eq!(since(&board), Some(NOW));
+            // Applied, it is no row; a change after that starts a time of its own.
+            apply_now(&mut conn, &board, dir.path(), &facts, NOW + 50.0);
+            assert_eq!(since(&board), None);
+            board.publish(&conn, &facts, NOW + 55.0).unwrap();
+            assert_eq!(since(&board), None);
+            fs::write(&rubric, "z\n").unwrap();
+            age(&rubric, 2);
+            board.publish(&conn, &facts, NOW + 60.0).unwrap();
+            assert_eq!(since(&board), Some(NOW + 60.0));
+            board.publish(&conn, &facts, NOW + 70.0).unwrap();
+            assert_eq!(since(&board), Some(NOW + 60.0));
+        }
+
+        #[test]
+        fn an_apply_another_connection_commits_shows_at_the_next_publish() {
+            let f = super::Fixture::new();
+            let dir = aged_folder();
+            fs::write(
+                dir.path().join("policy.toml"),
+                "[quota]\nhuman_reserve_pct = 30\n",
+            )
+            .unwrap();
+            age(&dir.path().join("policy.toml"), 0);
+            let board = Board::reading(dir.path().to_owned(), Some("en_US.UTF-8".into()));
+            let conn = f.conn();
+            let facts = EngineFacts::new("run-1", NOW);
+            board.publish(&conn, &facts, NOW).unwrap();
+            let hash = plan(&conn, dir.path()).unwrap().hash;
+            assert_eq!(shown(&board), Some(hash.clone()));
+            assert_eq!(shown_settings(&board).0, 20);
+            let loads = super::loads();
+            board.publish(&conn, &facts, NOW + 1.0).unwrap();
+            assert_eq!(super::loads(), loads);
+            // `orch policy apply` from another process: only `data_version` moves here.
+            let mut other = f.conn();
+            crate::manager::apply::apply(&mut other, dir.path(), &hash, NOW + 2.0).unwrap();
+            board.publish(&conn, &facts, NOW + 3.0).unwrap();
+            assert_eq!(shown(&board), None);
+            assert_eq!(shown_settings(&board).0, 30);
         }
 
         fn set(
@@ -4728,5 +5288,77 @@ mod tests {
             r_v3.error.as_ref().map(|e| e.code.as_str()),
             Some("refused")
         );
+    }
+
+    /// Writes the read `away` briefing `B{n}`, created at `n`.
+    fn insert_briefing(conn: &mut Connection, n: u32) {
+        let id = format!("B{n}");
+        let b = sample_briefing(&id, orch_contract::BriefingScope::Away, None, 1.0, 2.0);
+        orch_store::write(conn, |tx| {
+            orch_store::v4::insert_briefing(
+                tx,
+                &orch_store::v4::BriefingRow {
+                    id,
+                    scope: "away".into(),
+                    goal_id: None,
+                    period_from: 1.0,
+                    period_to: 2.0,
+                    payload: serde_json::to_value(&b).unwrap(),
+                    read_at: Some(3.0),
+                    created_at: f64::from(n),
+                },
+            )
+        })
+        .unwrap();
+    }
+
+    /// The ids of the briefings `board` keeps, newest first.
+    fn kept_briefings(board: &Board) -> Vec<String> {
+        let cache = lock(&board.briefings);
+        let recent = &cache.as_ref().expect("published").recent;
+        recent.iter().map(|b| b.briefing_id.clone()).collect()
+    }
+
+    fn loads() -> usize {
+        LOADS.with(std::cell::Cell::get)
+    }
+
+    #[test]
+    fn a_publish_loads_the_database_again_only_once_it_was_written() {
+        let f = Fixture::new();
+        let board = Board::new();
+        let mut conn = f.conn();
+        let facts = EngineFacts::new("run-1", 1_000.0);
+        insert_briefing(&mut conn, 1);
+        board.publish(&conn, &facts, 1_000.0).unwrap();
+        assert_eq!(kept_briefings(&board), ["B1"]);
+        let loaded = loads();
+        board.publish(&conn, &facts, 1_001.0).unwrap();
+        assert_eq!(loads(), loaded, "nothing written: nothing loaded");
+        // Written on the manager's own connection: `total_changes` moves.
+        insert_briefing(&mut conn, 2);
+        board.publish(&conn, &facts, 1_002.0).unwrap();
+        assert_eq!(kept_briefings(&board), ["B2", "B1"]);
+        // Committed by another connection: `data_version` moves.
+        insert_briefing(&mut f.conn(), 3);
+        board.publish(&conn, &facts, 1_003.0).unwrap();
+        assert_eq!(kept_briefings(&board), ["B3", "B2", "B1"]);
+        let loaded = loads();
+        board.publish(&conn, &facts, 1_004.0).unwrap();
+        assert_eq!(loads(), loaded);
+        assert_eq!(kept_briefings(&board), ["B3", "B2", "B1"]);
+    }
+
+    #[test]
+    fn a_publish_from_another_database_file_loads_that_file() {
+        let (one, two) = (Fixture::new(), Fixture::new());
+        insert_briefing(&mut two.conn(), 1);
+        let board = Board::new();
+        let facts = EngineFacts::new("run-1", 1_000.0);
+        // New connections to two files can count alike: the file tells them apart.
+        board.publish(&one.conn(), &facts, 1_000.0).unwrap();
+        assert!(kept_briefings(&board).is_empty());
+        board.publish(&two.conn(), &facts, 1_000.0).unwrap();
+        assert_eq!(kept_briefings(&board), ["B1"]);
     }
 }

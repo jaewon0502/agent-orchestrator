@@ -1,0 +1,840 @@
+//! Phase 0 Screen 2 deterministic Seed tree, canonical Seed commit, `RepoProfile` confirmation,
+//! and empty-folder initialization (DESIGN.md §25.3, §30 X13).
+//!
+//! No model calls run here: every file written to the Seed commit is derived deterministically
+//! from the confirmed [`Blueprint`] (`skeleton`, `contracts`, `form`, `guardrails`). Object
+//! transfers between `source_repo` and `canonical_repo` strictly use `git fetch --no-tags` with
+//! `-c core.hooksPath=/dev/null` (never `--shared`, alternates, or `git worktree`).
+
+use std::ffi::OsString;
+use std::fs;
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+use orch_contract::{
+    ArtifactForm, Blueprint, DisplayText, FolderKind, PrepareProgress, PrepareStep, SkeletonKind,
+    StepStatus, TextOrigin,
+};
+use orch_store::v4::{self, RepoProfileRow};
+use orch_store::{Connection, StoreError};
+
+use crate::diff::valid_relative_path;
+use crate::hex;
+
+const ZERO_OID: &str = "0000000000000000000000000000000000000000";
+
+/// Inputs for Screen 2 deterministic repository seeding.
+#[derive(Clone, Copy, Debug)]
+pub struct SeedRequest<'a> {
+    pub repo_id: &'a str,
+    pub source_kind: FolderKind,
+    pub source_repo: &'a Path,
+    pub canonical_repo: &'a Path,
+    pub default_branch: &'a str,
+    pub blueprint: &'a Blueprint,
+    pub languages: &'a [String],
+    pub manifests: &'a [String],
+}
+
+/// Result of running Screen 2 preparation & deterministic Seed commit.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SeedOutcome {
+    pub seed_sha: String,
+    pub profile_hash: String,
+    pub landed_empty_folder: bool,
+    pub progress: PrepareProgress,
+}
+
+/// Errors raised during Screen 2 deterministic seeding.
+#[derive(Debug)]
+pub enum SeedError {
+    Invalid(&'static str),
+    InvalidSkeletonPath(String),
+    BaselineFailed(PrepareProgress),
+    GitFailed(&'static str),
+    Store(StoreError),
+    Io(std::io::Error),
+}
+
+impl From<StoreError> for SeedError {
+    fn from(err: StoreError) -> Self {
+        Self::Store(err)
+    }
+}
+
+impl From<std::io::Error> for SeedError {
+    fn from(err: std::io::Error) -> Self {
+        Self::Io(err)
+    }
+}
+
+fn initial_steps() -> Vec<(PrepareStep, StepStatus)> {
+    PrepareStep::ALL
+        .into_iter()
+        .map(|s| (s, StepStatus::Pending))
+        .collect()
+}
+
+fn set_step(steps: &mut [(PrepareStep, StepStatus)], step: PrepareStep, status: StepStatus) {
+    if let Some((_, st)) = steps.iter_mut().find(|(s, _)| *s == step) {
+        *st = status;
+    }
+}
+
+/// Execute Screen 2 deterministic preparation (DESIGN.md §25.3) with an optional `baseline_check`
+/// hook invoked on the prepared Seed worktree before committing to canonical `main`.
+///
+/// # Errors
+/// Returns [`SeedError`] on invalid inputs/paths, baseline check failure, git failure, I/O error,
+/// or SQLite error.
+pub fn prepare_seed<F>(
+    conn: &mut Connection,
+    req: &SeedRequest<'_>,
+    now: f64,
+    mut baseline_check: F,
+) -> Result<SeedOutcome, SeedError>
+where
+    F: FnMut(&Path) -> Result<bool, SeedError>,
+{
+    if !now.is_finite() {
+        return Err(SeedError::Invalid("now must be finite"));
+    }
+    if orch_store::user_version(conn)? < 4 {
+        return Err(SeedError::Invalid("seed requires schema version 4"));
+    }
+    if req.repo_id.trim().is_empty() || req.default_branch.trim().is_empty() {
+        return Err(SeedError::Invalid("invalid repo_id or default_branch"));
+    }
+    if !matches!(req.source_kind, FolderKind::Empty | FolderKind::Git) {
+        return Err(SeedError::Invalid("source_kind must be empty or git"));
+    }
+    if req.source_repo == req.canonical_repo {
+        return Err(SeedError::Invalid(
+            "source_repo and canonical_repo must differ",
+        ));
+    }
+
+    let mut steps = initial_steps();
+
+    // 1. Canonical bare repository setup.
+    set_step(&mut steps, PrepareStep::Canonical, StepStatus::Running);
+    if !req.canonical_repo.exists() {
+        fs::create_dir_all(req.canonical_repo)?;
+    }
+    if run_git(req.canonical_repo, false, &["rev-parse", "--git-dir"]).is_none()
+        && run_git(
+            req.canonical_repo,
+            false,
+            &["init", "--bare", "-q", "-b", "main"],
+        )
+        .is_none()
+    {
+        return Err(SeedError::GitFailed("git init bare canonical failed"));
+    }
+    if req.source_kind == FolderKind::Git {
+        let source_str = req
+            .source_repo
+            .to_str()
+            .ok_or(SeedError::Invalid("source_repo path is not valid UTF-8"))?;
+        let src_ref = format!("refs/heads/{}", req.default_branch);
+        if run_git(
+            req.canonical_repo,
+            false,
+            &["fetch", "--no-tags", "-q", "--", source_str, &src_ref],
+        )
+        .is_none()
+        {
+            return Err(SeedError::GitFailed(
+                "fetch source default branch into canonical failed",
+            ));
+        }
+        let source_sha = rev_parse_commit(req.canonical_repo, "FETCH_HEAD")
+            .ok_or(SeedError::GitFailed("fetched source commit missing"))?;
+        match rev_parse_commit(req.canonical_repo, "refs/heads/main") {
+            None => {
+                if run_git(
+                    req.canonical_repo,
+                    false,
+                    &[
+                        "update-ref",
+                        "--no-deref",
+                        "refs/heads/main",
+                        &source_sha,
+                        ZERO_OID,
+                    ],
+                )
+                .is_none()
+                {
+                    return Err(SeedError::GitFailed(
+                        "initialize canonical main from source failed",
+                    ));
+                }
+            }
+            Some(existing_main) if existing_main == source_sha => {}
+            Some(existing_main) => {
+                if is_ancestor(req.canonical_repo, &source_sha, &existing_main) {
+                    // Canonical already includes source (e.g. retrying after an earlier Seed commit).
+                } else if is_ancestor(req.canonical_repo, &existing_main, &source_sha) {
+                    if run_git(
+                        req.canonical_repo,
+                        false,
+                        &[
+                            "update-ref",
+                            "--no-deref",
+                            "refs/heads/main",
+                            &source_sha,
+                            &existing_main,
+                        ],
+                    )
+                    .is_none()
+                    {
+                        return Err(SeedError::GitFailed(
+                            "fast-forward canonical main from source failed",
+                        ));
+                    }
+                } else {
+                    return Err(SeedError::GitFailed(
+                        "source default branch diverged from canonical main",
+                    ));
+                }
+            }
+        }
+    }
+    let initial_main = rev_parse_commit(req.canonical_repo, "refs/heads/main");
+    set_step(&mut steps, PrepareStep::Canonical, StepStatus::Ok);
+
+    // 2. Materialize deterministic Seed tree in an isolated scratch repo and freeze the intended
+    //    commit BEFORE running any baseline callback so check side effects can never enter Seed.
+    set_step(&mut steps, PrepareStep::SeedTree, StepStatus::Running);
+    let tmp = tempfile::tempdir()?;
+    let scratch = tmp.path().join("seed");
+    fs::create_dir_all(&scratch)?;
+    if run_git(&scratch, false, &["init", "-q", "-b", "main"]).is_none() {
+        return Err(SeedError::GitFailed("git init scratch failed"));
+    }
+    if initial_main.is_some() {
+        let canonical_str = req
+            .canonical_repo
+            .to_str()
+            .ok_or(SeedError::Invalid("canonical_repo path is not valid UTF-8"))?;
+        if run_git(
+            &scratch,
+            false,
+            &[
+                "fetch",
+                "--no-tags",
+                "-q",
+                "--",
+                canonical_str,
+                "refs/heads/main",
+            ],
+        )
+        .is_none()
+            || run_git(
+                &scratch,
+                false,
+                &["checkout", "-q", "-B", "main", "FETCH_HEAD"],
+            )
+            .is_none()
+        {
+            return Err(SeedError::GitFailed(
+                "checkout canonical main in scratch failed",
+            ));
+        }
+    }
+
+    materialize_seed_tree(&scratch, req)?;
+    if run_git(&scratch, false, &["add", "-A"]).is_none() {
+        return Err(SeedError::GitFailed("git add seed files failed"));
+    }
+    let has_staged = run_git(&scratch, true, &["diff", "--cached", "--quiet"]).is_none();
+    let candidate_seed_sha = if has_staged || initial_main.is_none() {
+        let commit_ok = build_git_cmd(
+            &scratch,
+            false,
+            &[
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "orch: seed repository",
+            ],
+        )
+        .env("GIT_AUTHOR_NAME", "orch")
+        .env("GIT_AUTHOR_EMAIL", "orch@local")
+        .env("GIT_COMMITTER_NAME", "orch")
+        .env("GIT_COMMITTER_EMAIL", "orch@local")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+        if !commit_ok {
+            return Err(SeedError::GitFailed("git commit seed tree failed"));
+        }
+        Some(rev_parse_commit(&scratch, "HEAD").ok_or(SeedError::GitFailed("seed HEAD missing"))?)
+    } else {
+        None
+    };
+    set_step(&mut steps, PrepareStep::SeedTree, StepStatus::Ok);
+
+    // 3. Environment preparation (local deterministic hook; skipped when no install step).
+    set_step(&mut steps, PrepareStep::Environment, StepStatus::Skipped);
+
+    // 4. Baseline deterministic check (e.g. smoke_seed) runs on a separate checkout of the frozen
+    //    Seed commit so report files or accidental edits during checks never leak into canonical.
+    set_step(&mut steps, PrepareStep::Baseline, StepStatus::Running);
+    let check_dir = tmp.path().join("baseline_check");
+    let scratch_str = scratch
+        .to_str()
+        .ok_or(SeedError::Invalid("scratch path is not valid UTF-8"))?;
+    let check_str = check_dir
+        .to_str()
+        .ok_or(SeedError::Invalid("check path is not valid UTF-8"))?;
+    if run_git(
+        tmp.path(),
+        false,
+        &[
+            "clone",
+            "-q",
+            "--no-hardlinks",
+            "--",
+            scratch_str,
+            check_str,
+        ],
+    )
+    .is_none()
+    {
+        return Err(SeedError::GitFailed(
+            "clone frozen seed commit for baseline check failed",
+        ));
+    }
+    if !baseline_check(&check_dir)? {
+        set_step(&mut steps, PrepareStep::Baseline, StepStatus::Failed);
+        return Err(SeedError::BaselineFailed(PrepareProgress {
+            steps,
+            failed_detail: None,
+            log_tail: vec![DisplayText::new(
+                "baseline check failed",
+                TextOrigin::Engine,
+            )],
+        }));
+    }
+    set_step(&mut steps, PrepareStep::Baseline, StepStatus::Ok);
+
+    // 5. CAS-advance canonical refs/heads/main to the frozen Seed commit, then persist RepoProfile.
+    set_step(&mut steps, PrepareStep::SeedCommit, StepStatus::Running);
+    let seed_sha = if let Some(sha) = candidate_seed_sha {
+        if run_git(
+            req.canonical_repo,
+            false,
+            &["fetch", "--no-tags", "-q", "--", scratch_str, "HEAD"],
+        )
+        .is_none()
+        {
+            return Err(SeedError::GitFailed(
+                "fetch seed commit into canonical failed",
+            ));
+        }
+        let expected_old = initial_main.as_deref().unwrap_or(ZERO_OID);
+        if run_git(
+            req.canonical_repo,
+            false,
+            &[
+                "update-ref",
+                "--no-deref",
+                "refs/heads/main",
+                &sha,
+                expected_old,
+            ],
+        )
+        .is_none()
+        {
+            return Err(SeedError::GitFailed("canonical main update-ref failed"));
+        }
+        sha
+    } else {
+        initial_main.ok_or(SeedError::GitFailed("canonical main missing"))?
+    };
+
+    let profile_row = build_repo_profile_row(req, now)?;
+    let profile_hash = profile_row.hash.clone();
+    orch_store::write(conn, |tx| v4::upsert_repo_profile(tx, &profile_row))?;
+    set_step(&mut steps, PrepareStep::SeedCommit, StepStatus::Ok);
+
+    // 6. Land into empty source folder only if it is STILL empty (DESIGN.md §25.3 step 6).
+    let landed_empty_folder = if req.source_kind == FolderKind::Empty {
+        if dir_is_empty(req.source_repo)? {
+            set_step(&mut steps, PrepareStep::FolderLand, StepStatus::Running);
+            let canonical_str = req
+                .canonical_repo
+                .to_str()
+                .ok_or(SeedError::Invalid("canonical_repo path is not valid UTF-8"))?;
+            if run_git(req.source_repo, false, &["init", "-q", "-b", "main"]).is_none()
+                || run_git(
+                    req.source_repo,
+                    false,
+                    &[
+                        "fetch",
+                        "--no-tags",
+                        "-q",
+                        "--",
+                        canonical_str,
+                        "refs/heads/main",
+                    ],
+                )
+                .is_none()
+                || run_git(
+                    req.source_repo,
+                    false,
+                    &["checkout", "-q", "-B", "main", "FETCH_HEAD"],
+                )
+                .is_none()
+            {
+                return Err(SeedError::GitFailed("land seed into empty folder failed"));
+            }
+            set_step(&mut steps, PrepareStep::FolderLand, StepStatus::Ok);
+            true
+        } else {
+            set_step(&mut steps, PrepareStep::FolderLand, StepStatus::Skipped);
+            false
+        }
+    } else {
+        set_step(&mut steps, PrepareStep::FolderLand, StepStatus::Skipped);
+        false
+    };
+
+    Ok(SeedOutcome {
+        seed_sha,
+        profile_hash,
+        landed_empty_folder,
+        progress: PrepareProgress {
+            steps,
+            failed_detail: None,
+            log_tail: Vec::new(),
+        },
+    })
+}
+
+fn dir_is_empty(path: &Path) -> Result<bool, SeedError> {
+    if !path.exists() {
+        fs::create_dir_all(path)?;
+        return Ok(true);
+    }
+    Ok(fs::read_dir(path)?.next().is_none())
+}
+
+fn valid_seed_rel_path(rel: &str) -> bool {
+    valid_relative_path(rel) && !rel.split('/').any(|seg| seg == ".git")
+}
+
+fn stub_comment_line(rel: &str, purpose: &str) -> String {
+    let clean = purpose
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("seed stub");
+    if rel.ends_with(".py")
+        || rel.ends_with(".sh")
+        || rel.ends_with(".toml")
+        || rel.ends_with(".yaml")
+        || rel.ends_with(".yml")
+    {
+        format!("# {clean}\n")
+    } else if rel.ends_with(".html") || rel.ends_with(".md") {
+        format!("<!-- {clean} -->\n")
+    } else {
+        format!("// {clean}\n")
+    }
+}
+
+fn default_gitignore(form: ArtifactForm) -> &'static str {
+    match form {
+        ArtifactForm::WebApp => "node_modules/\ndist/\n.env\n.env.local\n",
+        ArtifactForm::MlPipeline | ArtifactForm::DataAnalysis => {
+            "__pycache__/\n.venv/\n*.pyc\n.pytest_cache/\n.env\n"
+        }
+        _ => "target/\n__pycache__/\n.venv/\nnode_modules/\n.env\n",
+    }
+}
+
+fn materialize_seed_tree(scratch: &Path, req: &SeedRequest<'_>) -> Result<(), SeedError> {
+    // 1. .gitignore (never overwrite an existing repo's .gitignore)
+    let gitignore = scratch.join(".gitignore");
+    if !gitignore.exists() {
+        fs::write(&gitignore, default_gitignore(req.blueprint.form))?;
+    }
+
+    // 2. .orch/profile.toml and .orch/features/README.md (Feature Map skeleton)
+    let orch_dir = scratch.join(".orch");
+    let features_dir = orch_dir.join("features");
+    fs::create_dir_all(&features_dir)?;
+    let profile_toml = orch_dir.join("profile.toml");
+    if !profile_toml.exists() {
+        let content = format!(
+            "profile_version = 1\nform = \"{}\"\ndefault_branch = \"{}\"\nlanding_default = \"{}\"\n",
+            req.blueprint.form.as_str(),
+            req.default_branch,
+            req.blueprint.contracts.work.landing.target.as_str(),
+        );
+        fs::write(&profile_toml, content)?;
+    }
+    let feature_map = features_dir.join("README.md");
+    if !feature_map.exists() {
+        let mut md = String::from("# Feature Map\n\n");
+        for zone in &req.blueprint.contracts.work.zones {
+            md.push_str(&format!("- `{}`: {}\n", zone.zone_id, zone.name.text));
+        }
+        fs::write(&feature_map, md)?;
+    }
+
+    // 3. Skeleton entries (dirs and one-line comment stubs; never overwrite existing files).
+    for entry in &req.blueprint.skeleton {
+        if !valid_seed_rel_path(&entry.path) {
+            return Err(SeedError::InvalidSkeletonPath(entry.path.clone()));
+        }
+        let target = scratch.join(&entry.path);
+        match entry.kind {
+            SkeletonKind::Dir => {
+                fs::create_dir_all(&target)?;
+            }
+            SkeletonKind::File | SkeletonKind::Stub => {
+                if let Some(parent) = target.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                if !target.exists() {
+                    fs::write(&target, stub_comment_line(&entry.path, &entry.purpose.text))?;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    Ok(())
+}
+
+fn build_repo_profile_row(req: &SeedRequest<'_>, now: f64) -> Result<RepoProfileRow, SeedError> {
+    let verification = serde_json::to_value(&req.blueprint.contracts.verification)
+        .map_err(|_| SeedError::Invalid("failed to serialize verification"))?;
+    let env = serde_json::to_value(&req.blueprint.contracts.environment)
+        .map_err(|_| SeedError::Invalid("failed to serialize env"))?;
+    let guardrail_tools: Vec<serde_json::Value> = req
+        .blueprint
+        .guardrails
+        .iter()
+        .map(serde_json::to_value)
+        .collect::<Result<_, _>>()
+        .map_err(|_| SeedError::Invalid("failed to serialize guardrails"))?;
+    let mut protected_extra: Vec<String> = vec![".orch/profile.toml".to_owned()];
+    for g in &req.blueprint.guardrails {
+        for path in &g.config_paths {
+            if !protected_extra.contains(path) {
+                protected_extra.push(path.clone());
+            }
+        }
+    }
+    let hash_input = serde_json::json!({
+        "repo_id": req.repo_id,
+        "source_kind": req.source_kind.as_str(),
+        "default_branch": req.default_branch,
+        "form": req.blueprint.form.as_str(),
+        "languages": req.languages,
+        "manifests": req.manifests,
+        "verification": verification,
+        "env": env,
+        "guardrail_tools": guardrail_tools,
+        "protected_extra": protected_extra,
+        "landing_default": req.blueprint.contracts.work.landing.target.as_str(),
+    });
+    let hash_bytes = serde_json::to_vec(&hash_input)
+        .map_err(|_| SeedError::Invalid("failed to serialize profile hash input"))?;
+    let hash = format!("sha256:{}", hex::sha256(&hash_bytes));
+
+    Ok(RepoProfileRow {
+        repo_id: req.repo_id.to_owned(),
+        profile_version: 1,
+        source_kind: req.source_kind.as_str().to_owned(),
+        default_branch: req.default_branch.to_owned(),
+        remote: None,
+        form: req.blueprint.form.as_str().to_owned(),
+        languages: req.languages.to_vec(),
+        manifests: req.manifests.to_vec(),
+        verification,
+        env,
+        guardrail_tools,
+        guardrail_gaps: Vec::new(),
+        protected_extra,
+        landing_default: req
+            .blueprint
+            .contracts
+            .work
+            .landing
+            .target
+            .as_str()
+            .to_owned(),
+        hash,
+        confirmed_at: now,
+    })
+}
+
+fn rev_parse_commit(dir: &Path, rev: &str) -> Option<String> {
+    let target = format!("{rev}^{{commit}}");
+    let out = run_git(dir, true, &["rev-parse", "--verify", "--quiet", &target])?;
+    let sha = String::from_utf8(out).ok()?.trim().to_owned();
+    (sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit())).then_some(sha)
+}
+
+fn is_ancestor(dir: &Path, ancestor: &str, descendant: &str) -> bool {
+    run_git(
+        dir,
+        true,
+        &["merge-base", "--is-ancestor", ancestor, descendant],
+    )
+    .is_some()
+}
+
+fn build_git_cmd(dir: &Path, read_only: bool, args: &[&str]) -> Command {
+    let path_env = std::env::var_os("PATH").unwrap_or_else(|| OsString::from("/usr/bin:/bin"));
+    let mut cmd = Command::new("git");
+    cmd.env_clear()
+        .env("PATH", path_env)
+        .env("LC_ALL", "C")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null");
+    if read_only {
+        cmd.env("GIT_OPTIONAL_LOCKS", "0");
+    }
+    cmd.arg("-C")
+        .arg(dir)
+        .args(["-c", "core.hooksPath=/dev/null"])
+        .args(args)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null());
+    cmd
+}
+
+fn run_git(dir: &Path, read_only: bool, args: &[&str]) -> Option<Vec<u8>> {
+    let out = build_git_cmd(dir, read_only, args).output().ok()?;
+    out.status.success().then_some(out.stdout)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use orch_contract::SkeletonEntry;
+
+    const NOW: f64 = 1_765_400_000.0;
+
+    fn scenario_blueprint() -> Blueprint {
+        let parsed: serde_json::Value =
+            serde_json::from_str(include_str!("../../../orch-mock/scenarios/s1_web.json")).unwrap();
+        for item in parsed["script"].as_array().unwrap() {
+            if let Some(bp_val) = item["event"]["session"].get("blueprint")
+                && !bp_val.is_null()
+            {
+                return serde_json::from_value(bp_val.clone()).unwrap();
+            }
+        }
+        panic!("no blueprint in s1_web.json");
+    }
+
+    fn setup_db(source: &Path, canonical: &Path) -> (tempfile::TempDir, Connection) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = orch_store::open(dir.path().join("orch.db")).unwrap();
+        orch_store::migrate(&mut conn).unwrap();
+        orch_store::write(&mut conn, |tx| {
+            tx.execute(
+                "INSERT INTO repos (id, source_path, canonical_path, default_branch, created_at) \
+                 VALUES ('R1', ?1, ?2, 'main', ?3)",
+                (
+                    source.to_str().unwrap(),
+                    canonical.to_str().unwrap(),
+                    NOW - 100.0,
+                ),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        (dir, conn)
+    }
+
+    #[test]
+    fn seeds_empty_folder_commits_to_canonical_persists_profile_and_lands_via_fetch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("project");
+        let canonical = tmp.path().join("canonical.git");
+        fs::create_dir_all(&source).unwrap();
+        let (_db_dir, mut conn) = setup_db(&source, &canonical);
+
+        let mut bp = scenario_blueprint();
+        bp.skeleton = vec![
+            SkeletonEntry {
+                path: "src".into(),
+                kind: SkeletonKind::Dir,
+                purpose: DisplayText::new("source root", TextOrigin::Model),
+                layer: None,
+            },
+            SkeletonEntry {
+                path: "src/app.py".into(),
+                kind: SkeletonKind::Stub,
+                purpose: DisplayText::new("CLI entrypoint", TextOrigin::Model),
+                layer: None,
+            },
+        ];
+
+        let req = SeedRequest {
+            repo_id: "R1",
+            source_kind: FolderKind::Empty,
+            source_repo: &source,
+            canonical_repo: &canonical,
+            default_branch: "main",
+            blueprint: &bp,
+            languages: &["python".to_owned()],
+            manifests: &["pyproject.toml".to_owned()],
+        };
+        let out = prepare_seed(&mut conn, &req, NOW, |scratch| {
+            assert!(scratch.join(".orch/profile.toml").exists());
+            assert!(scratch.join(".orch/features/README.md").exists());
+            assert!(scratch.join("src/app.py").exists());
+            Ok(true)
+        })
+        .unwrap();
+
+        assert!(out.landed_empty_folder);
+        assert_eq!(
+            rev_parse_commit(&canonical, "refs/heads/main").as_deref(),
+            Some(out.seed_sha.as_str())
+        );
+        assert_eq!(
+            rev_parse_commit(&source, "refs/heads/main").as_deref(),
+            Some(out.seed_sha.as_str())
+        );
+        // No git alternates / shared object store.
+        assert!(!source.join(".git/objects/info/alternates").exists());
+        assert!(source.join(".orch/profile.toml").exists());
+        assert!(source.join("src/app.py").exists());
+
+        // RepoProfile persisted in schema 4 repo_profiles.
+        let stored = v4::get_repo_profile(&conn, "R1").unwrap().unwrap();
+        assert_eq!(stored.hash, out.profile_hash);
+        assert_eq!(stored.languages, vec!["python"]);
+    }
+
+    #[test]
+    fn baseline_failure_and_traversal_skeleton_leave_canonical_and_db_untouched() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("project");
+        let canonical = tmp.path().join("canonical.git");
+        fs::create_dir_all(&source).unwrap();
+        let (_db_dir, mut conn) = setup_db(&source, &canonical);
+
+        // 1. Traversal skeleton path is rejected.
+        let mut bad_bp = scenario_blueprint();
+        bad_bp.skeleton = vec![SkeletonEntry {
+            path: "../escape.py".into(),
+            kind: SkeletonKind::Stub,
+            purpose: DisplayText::new("bad", TextOrigin::Model),
+            layer: None,
+        }];
+        let bad_req = SeedRequest {
+            repo_id: "R1",
+            source_kind: FolderKind::Empty,
+            source_repo: &source,
+            canonical_repo: &canonical,
+            default_branch: "main",
+            blueprint: &bad_bp,
+            languages: &[],
+            manifests: &[],
+        };
+        assert!(matches!(
+            prepare_seed(&mut conn, &bad_req, NOW, |_| Ok(true)),
+            Err(SeedError::InvalidSkeletonPath(_))
+        ));
+
+        // 2. Failing baseline check aborts before canonical commit or DB write.
+        let ok_bp = scenario_blueprint();
+        let ok_req = SeedRequest {
+            blueprint: &ok_bp,
+            ..bad_req
+        };
+        assert!(matches!(
+            prepare_seed(&mut conn, &ok_req, NOW, |_| Ok(false)),
+            Err(SeedError::BaselineFailed(_))
+        ));
+        assert!(rev_parse_commit(&canonical, "refs/heads/main").is_none());
+        assert!(v4::get_repo_profile(&conn, "R1").unwrap().is_none());
+        assert!(fs::read_dir(&source).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn baseline_side_effects_never_leak_into_canonical_and_git_retry_is_idempotent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("git_src");
+        let canonical = tmp.path().join("canonical.git");
+        fs::create_dir_all(&source).unwrap();
+
+        // Initialize a real Git source repo with one tracked file.
+        assert!(run_git(&source, false, &["init", "-q", "-b", "main"]).is_some());
+        fs::write(source.join("app.txt"), "original-content\n").unwrap();
+        assert!(run_git(&source, false, &["add", "."]).is_some());
+        assert!(
+            build_git_cmd(&source, false, &["commit", "-q", "-m", "init"])
+                .env("GIT_AUTHOR_NAME", "dev")
+                .env("GIT_AUTHOR_EMAIL", "dev@local")
+                .env("GIT_COMMITTER_NAME", "dev")
+                .env("GIT_COMMITTER_EMAIL", "dev@local")
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+
+        let (_db_dir, mut conn) = setup_db(&source, &canonical);
+        let bp = scenario_blueprint();
+        let req = SeedRequest {
+            repo_id: "R1",
+            source_kind: FolderKind::Git,
+            source_repo: &source,
+            canonical_repo: &canonical,
+            default_branch: "main",
+            blueprint: &bp,
+            languages: &["python".to_owned()],
+            manifests: &[],
+        };
+
+        // 1. Baseline check writes report.tmp AND mutates tracked app.txt before returning Ok(true).
+        let out1 = prepare_seed(&mut conn, &req, NOW, |check_dir| {
+            fs::write(check_dir.join("report.tmp"), "ephemeral report\n")?;
+            fs::write(check_dir.join("app.txt"), "mutated-during-check\n")?;
+            Ok(true)
+        })
+        .unwrap();
+
+        // Verify canonical refs/heads/main has neither report.tmp nor the mutated app.txt.
+        let tree_files = String::from_utf8(
+            run_git(
+                &canonical,
+                true,
+                &["ls-tree", "-r", "--name-only", "refs/heads/main"],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            !tree_files.lines().any(|l| l == "report.tmp"),
+            "baseline report.tmp leaked into canonical: {tree_files}"
+        );
+        let app_blob = String::from_utf8(
+            run_git(&canonical, true, &["show", "refs/heads/main:app.txt"]).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(app_blob, "original-content\n");
+
+        // 2. Retrying prepare_seed with the exact same Git source succeeds (preserving Seed commit).
+        let out2 = prepare_seed(&mut conn, &req, NOW + 10.0, |_| Ok(true)).unwrap();
+        assert_eq!(out2.seed_sha, out1.seed_sha);
+        assert_eq!(
+            rev_parse_commit(&canonical, "refs/heads/main").as_deref(),
+            Some(out1.seed_sha.as_str())
+        );
+    }
+}

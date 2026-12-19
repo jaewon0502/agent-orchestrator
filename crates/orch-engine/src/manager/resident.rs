@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -11,7 +12,7 @@ use orch_store::{Connection, read, work};
 use super::applied::{self, Config};
 use super::claim::{Claim, StopKind};
 use super::end_mark::EndMark;
-use super::engine::{Engine, Error, Result};
+use super::engine::{CardCache, Engine, Error, Result};
 use super::places::Places;
 use super::ports::{Clock, LiveJudge, Pump, WorkResult, WorkerFailure};
 use super::runtime::{self, PhaseContext, ReviewMode, Turn};
@@ -146,6 +147,9 @@ pub struct Resident<'a, P> {
     delays: runtime::Delays,
     /// Hourly board checks and source comparisons (core.py `_setup_tick`).
     setup: super::setup::Setup,
+    /// The last card read, lent to every step engine. They all use `conn`, the one
+    /// connection this resident keeps for its whole life, and `repo`.
+    cards: CardCache,
     baseline: Option<Baseline>,
     baseline_retry: Option<f64>,
     binding_retry: BTreeMap<String, f64>,
@@ -360,6 +364,7 @@ impl<'a, P: Pool> Resident<'a, P> {
             places: Places::new(measure, Mode::Max),
             delays: runtime::Delays::default(),
             setup: super::setup::Setup::for_state(paths),
+            cards: CardCache::default(),
             baseline: None,
             baseline_retry: None,
             binding_retry: BTreeMap::new(),
@@ -597,6 +602,7 @@ impl<'a, P: Pool> Resident<'a, P> {
             &self.git,
             &self.worktrees,
             None,
+            &self.cards,
             self.clock,
         );
         engine.refresh_routes()?;
@@ -617,8 +623,7 @@ impl<'a, P: Pool> Resident<'a, P> {
         self.setup = std::mem::take(&mut engine.setup);
         changed |= setup?;
         changed |= engine.promote(None)?;
-        let mut cards = engine.cards()?;
-        cards.sort_by(|a, b| a.created_at.total_cmp(&b.created_at).then(a.id.cmp(&b.id)));
+        let cards = by_creation(engine.cards()?);
         self.delays.later.retain(|_, deadline| *deadline > now);
         self.sample(now)?;
         // Local pytest and blind reviews are synchronous. Prioritize draining
@@ -818,6 +823,7 @@ impl<'a, P: Pool> Resident<'a, P> {
             &self.git,
             &self.worktrees,
             Some(&running.config),
+            &self.cards,
             self.clock,
         )
         .finish_claim(&running.claim, result)
@@ -998,6 +1004,7 @@ impl<'a, P: Pool> Resident<'a, P> {
                 &self.git,
                 &self.worktrees,
                 Some(&config),
+                &self.cards,
                 self.clock,
             );
             engine.admission = Some(&mut self.places);
@@ -1076,6 +1083,18 @@ impl<'a, P: Pool> Resident<'a, P> {
     }
 }
 
+/// The cards by creation, then id. They are read in insertion order, which nearly always is
+/// this one, so only a read out of this order is copied.
+fn by_creation(cards: Arc<[Card]>) -> Arc<[Card]> {
+    let order = |a: &Card, b: &Card| a.created_at.total_cmp(&b.created_at).then(a.id.cmp(&b.id));
+    if cards.is_sorted_by(|a, b| order(a, b).is_le()) {
+        return cards;
+    }
+    let mut sorted = cards.to_vec();
+    sorted.sort_by(order);
+    sorted.into()
+}
+
 /// A tick failure that concerns one card's git work, which the next tick retries or has
 /// already held, rather than the manager's own state.
 fn recoverable(error: &Error) -> bool {
@@ -1087,13 +1106,15 @@ fn recoverable(error: &Error) -> bool {
 
 /// The engine for one resident step. It never runs a worker itself: workers are
 /// claimed and finished here, and each keeps its work under `worktrees`. With a
-/// policy snapshot it uses that snapshot's worker and verifier routes.
+/// policy snapshot it uses that snapshot's worker and verifier routes. It reads the
+/// cards again only if something was written since `cards` was filled.
 fn step_engine<'a>(
     conn: &'a mut Connection,
     repo: &'a str,
     git: &'a Canonical,
     worktrees: &'a Path,
     config: Option<&'a Config>,
+    cards: &CardCache,
     clock: &'a dyn Clock,
 ) -> Engine<'a> {
     let (workers, verifiers) = config.map_or((&[][..], &[][..]), |c| {
@@ -1102,5 +1123,207 @@ fn step_engine<'a>(
     let mut engine =
         Engine::for_phase(conn, repo, git, workers, None, clock).with_verifiers(verifiers);
     engine.worktrees = Some(worktrees);
+    engine.read_cards = Rc::clone(cards);
     engine
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::convert::Infallible;
+    use std::fs;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+    use orch_store::write::kv_set;
+
+    use super::*;
+    use crate::gitops::{Git, GitOptions, Run};
+    use crate::manager::engine::CARD_READS;
+    use crate::manager::ports::{Judge, Review, Verdict};
+    use crate::manager::{apply, local};
+
+    type Test<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+    struct At;
+    impl Clock for At {
+        fn now(&self) -> f64 {
+            2.0
+        }
+    }
+
+    /// No card ever starts or is reviewed, so nothing is bound, started or judged.
+    #[derive(Default)]
+    struct Nothing {
+        sampled: Cell<usize>,
+    }
+
+    impl Pool for Nothing {
+        type Bound = Infallible;
+
+        fn bind(
+            &mut self,
+            _: &str,
+            _: &Offering,
+        ) -> std::result::Result<Option<Infallible>, WorkerFailure> {
+            Ok(None)
+        }
+
+        fn start(
+            &mut self,
+            bound: Infallible,
+            _: Arc<Claim>,
+        ) -> std::result::Result<(), WorkerFailure> {
+            match bound {}
+        }
+
+        fn try_join(&mut self) -> Option<Completion> {
+            None
+        }
+
+        fn measurements(&self) -> Vec<(String, i64)> {
+            self.sampled.set(self.sampled.get() + 1);
+            Vec::new()
+        }
+    }
+
+    impl Judge for Nothing {
+        fn judge(&mut self, _: Review<'_>) -> Verdict {
+            unreachable!("no card waits for a verdict")
+        }
+    }
+
+    /// A registered repo with one merged card in a done goal, in a file database so that
+    /// another connection's commits show.
+    fn registered(root: &Path) -> Test<StatePaths> {
+        let paths = StatePaths::new(root.canonicalize()?);
+        fs::set_permissions(&paths.root, fs::Permissions::from_mode(0o700))?;
+        for name in ["repos", "worktrees", "repos/R1.git"] {
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(paths.root.join(name))?;
+        }
+        let path = paths.root.join("repos/R1.git");
+        let path_text = path.to_str().ok_or("non-UTF-8 path")?;
+        let git = Git::new(&paths.root.join("gitconfig"), GitOptions::default())?;
+        git.run(&["init", "--bare", "-q", path_text], &Run::default())?;
+        let baseline = Canonical::new(git, &path).integrity_baseline()?;
+        let mut db = orch_store::open(paths.db())?;
+        orch_store::migrate(&mut db)?;
+        orch_store::write(&mut db, |tx| {
+            tx.execute(
+                "INSERT INTO repos (id, source_path, canonical_path, default_branch, created_at)
+                    VALUES ('R1', 'src', ?1, 'main', 1)",
+                [path_text],
+            )?;
+            tx.execute_batch(
+                "INSERT INTO goals (id, repo_id, prompt, state, allowed_effects, created_at, updated_at)
+                    VALUES ('G1', 'R1', 'goal', 'done', '[]', 1, 1);
+                INSERT INTO lineages (id, repo_id, owns_paths, test_ids, created_at, updated_at)
+                    VALUES ('L1', 'R1', '[]', '[]', 1, 1);",
+            )?;
+            kv_set(tx, "repo:R1:integrity", &baseline, 1.0)
+        })?;
+        card(&mut db, "C00001", "merged", 1.0)?;
+        Ok(paths)
+    }
+
+    fn card(conn: &mut Connection, id: &str, state: &str, created_at: f64) -> Test {
+        orch_store::write(conn, |tx| {
+            tx.execute(
+                "INSERT INTO cards
+                    (id, goal_id, repo_id, lineage_id, slug, kind, spec, state, created_at, updated_at)
+                 VALUES (?1, 'G1', 'R1', 'L1', ?1, 'chore',
+                         json_object('slug', ?1, 'kind', 'chore', 'title', 'T',
+                                     'instructions', 'Edit t.txt'),
+                         ?2, ?3, ?3)",
+                (id, state, created_at),
+            )?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    /// The cards the resident's engines share, as the last step left them.
+    fn shared(resident: &Resident<'_, Nothing>) -> Arc<[Card]> {
+        let cards = resident.cards.borrow();
+        Arc::clone(&cards.as_ref().expect("a step reads the cards").1)
+    }
+
+    fn ids(cards: &[Card]) -> Vec<&str> {
+        cards.iter().map(|c| c.id.as_str()).collect()
+    }
+
+    /// Card reads on this thread since the last call.
+    fn reads() -> usize {
+        CARD_READS.with(|n| n.replace(0))
+    }
+
+    #[test]
+    fn steps_read_the_cards_again_only_after_a_write() -> Test {
+        let tmp = tempfile::tempdir()?;
+        let paths = registered(tmp.path())?;
+        let python = paths.root.join("python");
+        let mut measure = || None;
+        let mut resident =
+            Resident::open(&paths, "R1", &python, Nothing::default(), &mut measure, &At)?;
+        let mut judge = Nothing::default();
+        assert_eq!(resident.step(&mut judge)?, Step::Idle);
+        let first = shared(&resident);
+        assert_eq!(ids(&first), ["C00001"]);
+        reads();
+        assert_eq!(resident.step(&mut judge)?, Step::Idle);
+        assert_eq!(reads(), 0);
+        assert!(Arc::ptr_eq(&first, &shared(&resident)));
+
+        card(&mut resident.conn, "C00002", "merged", 1.0)?;
+        assert_eq!(resident.step(&mut judge)?, Step::Idle);
+        let second = shared(&resident);
+        assert_eq!(ids(&second), ["C00001", "C00002"]);
+        assert_eq!(resident.step(&mut judge)?, Step::Idle);
+        assert!(Arc::ptr_eq(&second, &shared(&resident)));
+        assert!(Arc::ptr_eq(&second, &by_creation(Arc::clone(&second))));
+
+        // Committed by another program, and created before the others.
+        card(&mut orch_store::open(paths.db())?, "C00003", "merged", 0.5)?;
+        assert_eq!(resident.step(&mut judge)?, Step::Idle);
+        let third = shared(&resident);
+        assert_eq!(ids(&third), ["C00001", "C00002", "C00003"]);
+        assert_eq!(ids(&by_creation(third)), ["C00003", "C00001", "C00002"]);
+        Ok(())
+    }
+
+    #[test]
+    fn ready_cards_that_cannot_start_reuse_the_steps_card_read() -> Test {
+        let Some(python) = local::test_python::python() else {
+            return Ok(());
+        };
+        let tmp = tempfile::tempdir()?;
+        let paths = registered(tmp.path())?;
+        let mut db = orch_store::open(paths.db())?;
+        let policy = apply::tests::folder("[hosts.mac]\nkind = 'mac'\n", apply::tests::ROUTES);
+        let plan = apply::plan(&db, policy.path())?;
+        apply::apply(&mut db, policy.path(), &plan.hash, 1.0)?;
+        // A card of their lineage runs, so none of the ready ones may start.
+        orch_store::write(&mut db, |tx| {
+            tx.execute_batch(
+                "UPDATE goals SET state = 'active'; UPDATE cards SET state = 'running';",
+            )?;
+            Ok(())
+        })?;
+        for id in ["C00002", "C00003", "C00004"] {
+            card(&mut db, id, "ready", 1.0)?;
+        }
+        let mut measure = || None;
+        let mut resident =
+            Resident::open(&paths, "R1", &python, Nothing::default(), &mut measure, &At)?;
+        let mut judge = Nothing::default();
+        assert_eq!(resident.step(&mut judge)?, Step::Idle);
+        reads();
+        resident.pool.sampled.set(0);
+        assert_eq!(resident.step(&mut judge)?, Step::Idle);
+        // Once for the step and once before each ready card's engine, none of which read.
+        assert_eq!(resident.pool.sampled.get(), 4);
+        assert_eq!(reads(), 0);
+        Ok(())
+    }
 }
