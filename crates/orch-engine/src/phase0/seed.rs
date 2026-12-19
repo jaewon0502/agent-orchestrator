@@ -136,11 +136,11 @@ where
             .source_repo
             .to_str()
             .ok_or(SeedError::Invalid("source_repo path is not valid UTF-8"))?;
-        let refspec = format!("refs/heads/{}:refs/heads/main", req.default_branch);
+        let src_ref = format!("refs/heads/{}", req.default_branch);
         if run_git(
             req.canonical_repo,
             false,
-            &["fetch", "--no-tags", "-q", "--", source_str, &refspec],
+            &["fetch", "--no-tags", "-q", "--", source_str, &src_ref],
         )
         .is_none()
         {
@@ -148,11 +148,63 @@ where
                 "fetch source default branch into canonical failed",
             ));
         }
+        let source_sha = rev_parse_commit(req.canonical_repo, "FETCH_HEAD")
+            .ok_or(SeedError::GitFailed("fetched source commit missing"))?;
+        match rev_parse_commit(req.canonical_repo, "refs/heads/main") {
+            None => {
+                if run_git(
+                    req.canonical_repo,
+                    false,
+                    &[
+                        "update-ref",
+                        "--no-deref",
+                        "refs/heads/main",
+                        &source_sha,
+                        ZERO_OID,
+                    ],
+                )
+                .is_none()
+                {
+                    return Err(SeedError::GitFailed(
+                        "initialize canonical main from source failed",
+                    ));
+                }
+            }
+            Some(existing_main) if existing_main == source_sha => {}
+            Some(existing_main) => {
+                if is_ancestor(req.canonical_repo, &source_sha, &existing_main) {
+                    // Canonical already includes source (e.g. retrying after an earlier Seed commit).
+                } else if is_ancestor(req.canonical_repo, &existing_main, &source_sha) {
+                    if run_git(
+                        req.canonical_repo,
+                        false,
+                        &[
+                            "update-ref",
+                            "--no-deref",
+                            "refs/heads/main",
+                            &source_sha,
+                            &existing_main,
+                        ],
+                    )
+                    .is_none()
+                    {
+                        return Err(SeedError::GitFailed(
+                            "fast-forward canonical main from source failed",
+                        ));
+                    }
+                } else {
+                    return Err(SeedError::GitFailed(
+                        "source default branch diverged from canonical main",
+                    ));
+                }
+            }
+        }
     }
     let initial_main = rev_parse_commit(req.canonical_repo, "refs/heads/main");
     set_step(&mut steps, PrepareStep::Canonical, StepStatus::Ok);
 
-    // 2. Materialize deterministic Seed tree in an isolated scratch repo.
+    // 2. Materialize deterministic Seed tree in an isolated scratch repo and freeze the intended
+    //    commit BEFORE running any baseline callback so check side effects can never enter Seed.
     set_step(&mut steps, PrepareStep::SeedTree, StepStatus::Running);
     let tmp = tempfile::tempdir()?;
     let scratch = tmp.path().join("seed");
@@ -192,35 +244,11 @@ where
     }
 
     materialize_seed_tree(&scratch, req)?;
-    set_step(&mut steps, PrepareStep::SeedTree, StepStatus::Ok);
-
-    // 3. Environment preparation (local deterministic hook; skipped when no install step).
-    set_step(&mut steps, PrepareStep::Environment, StepStatus::Skipped);
-
-    // 4. Baseline deterministic check (e.g. smoke_seed).
-    set_step(&mut steps, PrepareStep::Baseline, StepStatus::Running);
-    if !baseline_check(&scratch)? {
-        set_step(&mut steps, PrepareStep::Baseline, StepStatus::Failed);
-        return Err(SeedError::BaselineFailed(PrepareProgress {
-            steps,
-            failed_detail: None,
-            log_tail: vec![DisplayText::new(
-                "baseline check failed",
-                TextOrigin::Engine,
-            )],
-        }));
-    }
-    set_step(&mut steps, PrepareStep::Baseline, StepStatus::Ok);
-
-    // 5. Commit Seed tree and CAS-advance canonical refs/heads/main, then persist RepoProfile.
-    set_step(&mut steps, PrepareStep::SeedCommit, StepStatus::Running);
     if run_git(&scratch, false, &["add", "-A"]).is_none() {
         return Err(SeedError::GitFailed("git add seed files failed"));
     }
     let has_staged = run_git(&scratch, true, &["diff", "--cached", "--quiet"]).is_none();
-    let seed_sha = if let Some(existing) = initial_main.as_deref().filter(|_| !has_staged) {
-        existing.to_owned()
-    } else {
+    let candidate_seed_sha = if has_staged || initial_main.is_none() {
         let commit_ok = build_git_cmd(
             &scratch,
             false,
@@ -242,11 +270,59 @@ where
         if !commit_ok {
             return Err(SeedError::GitFailed("git commit seed tree failed"));
         }
-        let sha =
-            rev_parse_commit(&scratch, "HEAD").ok_or(SeedError::GitFailed("seed HEAD missing"))?;
-        let scratch_str = scratch
-            .to_str()
-            .ok_or(SeedError::Invalid("scratch path is not valid UTF-8"))?;
+        Some(rev_parse_commit(&scratch, "HEAD").ok_or(SeedError::GitFailed("seed HEAD missing"))?)
+    } else {
+        None
+    };
+    set_step(&mut steps, PrepareStep::SeedTree, StepStatus::Ok);
+
+    // 3. Environment preparation (local deterministic hook; skipped when no install step).
+    set_step(&mut steps, PrepareStep::Environment, StepStatus::Skipped);
+
+    // 4. Baseline deterministic check (e.g. smoke_seed) runs on a separate checkout of the frozen
+    //    Seed commit so report files or accidental edits during checks never leak into canonical.
+    set_step(&mut steps, PrepareStep::Baseline, StepStatus::Running);
+    let check_dir = tmp.path().join("baseline_check");
+    let scratch_str = scratch
+        .to_str()
+        .ok_or(SeedError::Invalid("scratch path is not valid UTF-8"))?;
+    let check_str = check_dir
+        .to_str()
+        .ok_or(SeedError::Invalid("check path is not valid UTF-8"))?;
+    if run_git(
+        tmp.path(),
+        false,
+        &[
+            "clone",
+            "-q",
+            "--no-hardlinks",
+            "--",
+            scratch_str,
+            check_str,
+        ],
+    )
+    .is_none()
+    {
+        return Err(SeedError::GitFailed(
+            "clone frozen seed commit for baseline check failed",
+        ));
+    }
+    if !baseline_check(&check_dir)? {
+        set_step(&mut steps, PrepareStep::Baseline, StepStatus::Failed);
+        return Err(SeedError::BaselineFailed(PrepareProgress {
+            steps,
+            failed_detail: None,
+            log_tail: vec![DisplayText::new(
+                "baseline check failed",
+                TextOrigin::Engine,
+            )],
+        }));
+    }
+    set_step(&mut steps, PrepareStep::Baseline, StepStatus::Ok);
+
+    // 5. CAS-advance canonical refs/heads/main to the frozen Seed commit, then persist RepoProfile.
+    set_step(&mut steps, PrepareStep::SeedCommit, StepStatus::Running);
+    let seed_sha = if let Some(sha) = candidate_seed_sha {
         if run_git(
             req.canonical_repo,
             false,
@@ -275,6 +351,8 @@ where
             return Err(SeedError::GitFailed("canonical main update-ref failed"));
         }
         sha
+    } else {
+        initial_main.ok_or(SeedError::GitFailed("canonical main missing"))?
     };
 
     let profile_row = build_repo_profile_row(req, now)?;
@@ -504,6 +582,15 @@ fn rev_parse_commit(dir: &Path, rev: &str) -> Option<String> {
     (sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit())).then_some(sha)
 }
 
+fn is_ancestor(dir: &Path, ancestor: &str, descendant: &str) -> bool {
+    run_git(
+        dir,
+        true,
+        &["merge-base", "--is-ancestor", ancestor, descendant],
+    )
+    .is_some()
+}
+
 fn build_git_cmd(dir: &Path, read_only: bool, args: &[&str]) -> Command {
     let path_env = std::env::var_os("PATH").unwrap_or_else(|| OsString::from("/usr/bin:/bin"));
     let mut cmd = Command::new("git");
@@ -676,5 +763,78 @@ mod tests {
         assert!(rev_parse_commit(&canonical, "refs/heads/main").is_none());
         assert!(v4::get_repo_profile(&conn, "R1").unwrap().is_none());
         assert!(fs::read_dir(&source).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn baseline_side_effects_never_leak_into_canonical_and_git_retry_is_idempotent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("git_src");
+        let canonical = tmp.path().join("canonical.git");
+        fs::create_dir_all(&source).unwrap();
+
+        // Initialize a real Git source repo with one tracked file.
+        assert!(run_git(&source, false, &["init", "-q", "-b", "main"]).is_some());
+        fs::write(source.join("app.txt"), "original-content\n").unwrap();
+        assert!(run_git(&source, false, &["add", "."]).is_some());
+        assert!(
+            build_git_cmd(&source, false, &["commit", "-q", "-m", "init"])
+                .env("GIT_AUTHOR_NAME", "dev")
+                .env("GIT_AUTHOR_EMAIL", "dev@local")
+                .env("GIT_COMMITTER_NAME", "dev")
+                .env("GIT_COMMITTER_EMAIL", "dev@local")
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+
+        let (_db_dir, mut conn) = setup_db(&source, &canonical);
+        let bp = scenario_blueprint();
+        let req = SeedRequest {
+            repo_id: "R1",
+            source_kind: FolderKind::Git,
+            source_repo: &source,
+            canonical_repo: &canonical,
+            default_branch: "main",
+            blueprint: &bp,
+            languages: &["python".to_owned()],
+            manifests: &[],
+        };
+
+        // 1. Baseline check writes report.tmp AND mutates tracked app.txt before returning Ok(true).
+        let out1 = prepare_seed(&mut conn, &req, NOW, |check_dir| {
+            fs::write(check_dir.join("report.tmp"), "ephemeral report\n")?;
+            fs::write(check_dir.join("app.txt"), "mutated-during-check\n")?;
+            Ok(true)
+        })
+        .unwrap();
+
+        // Verify canonical refs/heads/main has neither report.tmp nor the mutated app.txt.
+        let tree_files = String::from_utf8(
+            run_git(
+                &canonical,
+                true,
+                &["ls-tree", "-r", "--name-only", "refs/heads/main"],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            !tree_files.lines().any(|l| l == "report.tmp"),
+            "baseline report.tmp leaked into canonical: {tree_files}"
+        );
+        let app_blob = String::from_utf8(
+            run_git(&canonical, true, &["show", "refs/heads/main:app.txt"]).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(app_blob, "original-content\n");
+
+        // 2. Retrying prepare_seed with the exact same Git source succeeds (preserving Seed commit).
+        let out2 = prepare_seed(&mut conn, &req, NOW + 10.0, |_| Ok(true)).unwrap();
+        assert_eq!(out2.seed_sha, out1.seed_sha);
+        assert_eq!(
+            rev_parse_commit(&canonical, "refs/heads/main").as_deref(),
+            Some(out1.seed_sha.as_str())
+        );
     }
 }
