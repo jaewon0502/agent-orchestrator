@@ -87,8 +87,26 @@ pub fn valid_id(id: &str) -> bool {
     !id.trim().is_empty() && !id.chars().any(char::is_control)
 }
 
+/// Validate that a proof artifact `file` path stays strictly inside `proofs/<goal_id>/...`
+/// relative to the state root (DESIGN.md §27.10, §32.1).
+#[must_use]
+pub fn valid_goal_proof_file(goal_id: &str, file: &str) -> bool {
+    if !valid_relative_path(file) || parse_id(goal_id, Some(Kind::Goal)).is_err() {
+        return false;
+    }
+    let Some(rest) = file.strip_prefix("proofs/") else {
+        return false;
+    };
+    let Some(after_goal) = rest.strip_prefix(goal_id) else {
+        return false;
+    };
+    after_goal
+        .strip_prefix('/')
+        .is_some_and(|leaf| !leaf.is_empty())
+}
+
 /// Validate that `bundle` satisfies every contract invariant enforced by `orch-tui`
-/// (`link::proof::valid_bundle`).
+/// (`link::proof::valid_bundle`) and that any artifact `file` is scoped to `proofs/<goal_id>/...`.
 #[must_use]
 pub fn valid_bundle(bundle: &ProofBundle) -> bool {
     let mut seen = HashSet::new();
@@ -105,7 +123,9 @@ pub fn valid_bundle(bundle: &ProofBundle) -> bool {
                 && seen.insert(&a.artifact_id)
                 && a.sha == bundle.sha
                 && matches!(a.status.as_str(), "pass" | "fail" | "skipped")
-                && a.file.as_deref().is_none_or(valid_relative_path)
+                && a.file
+                    .as_deref()
+                    .is_none_or(|file| valid_goal_proof_file(&bundle.goal_id, file))
                 && a.excerpt.as_ref().is_none_or(|excerpt| {
                     excerpt.origin == TextOrigin::Worker
                         && excerpt.tainted
@@ -316,15 +336,21 @@ pub fn load_bundle(
 
 /// Load the full text of one text-readable proof artifact (`ux_query("proof_text")`).
 ///
-/// Rejects non-text kinds (`Screenshot`, `Metric`, `LimitCheck`) with [`ProofTextError::NotText`].
-/// When the artifact points to a relative `file`, reads only a regular non-symlink file inside
-/// `proof_root` bounded to [`MAX_PROOF_TEXT_BYTES`]; otherwise falls back to its stored `excerpt`.
+/// `state_root` is the engine state directory; each artifact's `file` must use the contract
+/// state-root-relative path `proofs/<goal_id>/...` (§27.10, §32.1) matching its bundle's
+/// `goal_id`. Rejects non-text kinds (`Screenshot`, `Metric`, `LimitCheck`) with
+/// [`ProofTextError::NotText`].
+///
+/// When `file` is present, reads only a regular non-symlink file inside `state_root` bounded to
+/// [`MAX_PROOF_TEXT_BYTES`] (`TextOrigin::Engine` for `StateChart`, `TextOrigin::Worker`
+/// otherwise). When `file` is `None` and the stored worker `excerpt` is returned instead,
+/// `TextOrigin::Worker` (`tainted = true`) is always preserved even for `StateChart`.
 ///
 /// # Errors
 /// Returns [`ProofTextError`] on non-text kind, missing/unsafe file, or SQLite failure.
 pub fn load_proof_text(
     conn: &Connection,
-    proof_root: &Path,
+    state_root: &Path,
     artifact_id: &str,
 ) -> Result<DisplayText, ProofTextError> {
     let Some(row_id) = parse_artifact_id(artifact_id) else {
@@ -343,15 +369,18 @@ pub fn load_proof_text(
     if !is_text_proof_kind(kind) {
         return Err(ProofTextError::NotText);
     }
-    let origin = if kind == ProofKind::StateChart {
-        TextOrigin::Engine
-    } else {
-        TextOrigin::Worker
-    };
 
     if let Some(rel) = row.file {
+        if !valid_goal_proof_file(&row.goal_id, &rel) {
+            return Err(ProofTextError::NotFound);
+        }
+        let origin = if kind == ProofKind::StateChart {
+            TextOrigin::Engine
+        } else {
+            TextOrigin::Worker
+        };
         let Some((raw_bytes, was_truncated)) =
-            read_safe_proof_file(proof_root, &rel, MAX_PROOF_TEXT_BYTES)
+            read_safe_proof_file(state_root, &rel, MAX_PROOF_TEXT_BYTES)
         else {
             return Err(ProofTextError::NotFound);
         };
@@ -366,15 +395,17 @@ pub fn load_proof_text(
     let Some(text) = row.excerpt else {
         return Err(ProofTextError::NotFound);
     };
+    // Stored excerpts are always worker-origin tainted text; never promote an excerpt to Engine.
     Ok(bounded_display_text(
         &text,
-        origin,
+        TextOrigin::Worker,
         MAX_PROOF_TEXT_BYTES,
         false,
     ))
 }
 
 struct ArtifactTextRow {
+    goal_id: String,
     kind: String,
     file: Option<String>,
     excerpt: Option<String>,
@@ -384,15 +415,21 @@ fn load_artifact_text_row(
     conn: &Connection,
     row_id: i64,
 ) -> Result<Option<ArtifactTextRow>, StoreError> {
-    let mut stmt = conn.prepare("SELECT kind, file, excerpt FROM proof_artifacts WHERE id = ?1")?;
+    let mut stmt = conn.prepare(
+        "SELECT b.goal_id, a.kind, a.file, a.excerpt \
+         FROM proof_artifacts a \
+         JOIN proof_bundles b ON b.id = a.bundle_id \
+         WHERE a.id = ?1",
+    )?;
     let mut rows = stmt.query([row_id])?;
     let Some(row) = rows.next()? else {
         return Ok(None);
     };
     Ok(Some(ArtifactTextRow {
-        kind: row.get(0)?,
-        file: row.get(1)?,
-        excerpt: row.get(2)?,
+        goal_id: row.get(0)?,
+        kind: row.get(1)?,
+        file: row.get(2)?,
+        excerpt: row.get(3)?,
     }))
 }
 
@@ -684,7 +721,7 @@ mod tests {
                     sha: "abcdef1234567890".to_owned(),
                     how: plain_msg(MessageKey::ViewProof),
                     command: None,
-                    file: Some("g1/state_chart.txt".to_owned()),
+                    file: Some("proofs/G1/state_chart.txt".to_owned()),
                     excerpt: Some(DisplayText::new("S0 -> S1", TextOrigin::Worker)),
                     metric: None,
                 },
@@ -700,7 +737,7 @@ mod tests {
                     sha: "abcdef1234567890".to_owned(),
                     how: plain_msg(MessageKey::ViewProof),
                     command: None,
-                    file: Some("g1/home.png".to_owned()),
+                    file: Some("proofs/G1/home.png".to_owned()),
                     excerpt: None,
                     metric: None,
                 },
@@ -755,16 +792,18 @@ mod tests {
     }
 
     #[test]
-    fn load_proof_text_enforces_text_kinds_redacts_secrets_and_blocks_symlinks() {
+    fn load_proof_text_enforces_goal_scoped_contract_paths_taint_and_symlinks() {
         let tmp = tempfile::tempdir().unwrap();
-        let proof_root = tmp.path().join("proofs");
-        fs::create_dir_all(proof_root.join("g1")).unwrap();
+        let state_root = tmp.path().join("state");
+        fs::create_dir_all(state_root.join("proofs/G1")).unwrap();
+        fs::create_dir_all(state_root.join("proofs/G2")).unwrap();
         let token = format!("ghp_{}", "a1B2".repeat(9));
         fs::write(
-            proof_root.join("g1/state_chart.txt"),
+            state_root.join("proofs/G1/state_chart.txt"),
             format!("\x1b[32mSTATE\x1b[0m: {token}\n"),
         )
         .unwrap();
+        fs::write(state_root.join("proofs/G2/secret.txt"), "other goal data\n").unwrap();
 
         let mut conn = orch_store::open(tmp.path().join("orch.db")).unwrap();
         orch_store::migrate(&mut conn).unwrap();
@@ -776,8 +815,9 @@ mod tests {
         )
         .unwrap();
 
-        // StateChart reads file with Engine origin, stripped ANSI, and redacted secret.
-        let chart = load_proof_text(&conn, &proof_root, &ids[0]).unwrap();
+        // Contract state-root-relative path (`proofs/G1/state_chart.txt`) loads with Engine
+        // origin, stripped ANSI, and redacted secret.
+        let chart = load_proof_text(&conn, &state_root, &ids[0]).unwrap();
         assert_eq!(chart.origin, TextOrigin::Engine);
         assert!(!chart.tainted);
         assert!(chart.text.contains("STATE:"));
@@ -786,9 +826,42 @@ mod tests {
 
         // Screenshot is rejected as NotText.
         assert!(matches!(
-            load_proof_text(&conn, &proof_root, &ids[1]),
+            load_proof_text(&conn, &state_root, &ids[1]),
             Err(ProofTextError::NotText)
         ));
+
+        // Cross-goal file path (`proofs/G2/...` inside a G1 bundle) is rejected both on store
+        // and on load_proof_text if directly present in SQLite.
+        let mut cross_goal = sample_bundle("pb-cross", None, Milestone::M1, 210.0);
+        cross_goal.artifacts[0].file = Some("proofs/G2/secret.txt".to_owned());
+        assert!(!valid_bundle(&cross_goal));
+        assert!(store_bundle(&mut conn, &cross_goal).is_err());
+
+        let mut injected_id = 0_i64;
+        orch_store::write(&mut conn, |tx| {
+            tx.execute(
+                "INSERT INTO proof_artifacts (bundle_id, kind, title_json, how_json, required, status, flaky, sha, file, created_at) \
+                 VALUES ('pb-1', 'state_chart', '{}', '{}', 1, 'pass', 0, 'abcdef1234567890', 'proofs/G2/secret.txt', 220.0)",
+                [],
+            )?;
+            injected_id = tx.last_insert_rowid();
+            Ok(())
+        })
+        .unwrap();
+        assert!(matches!(
+            load_proof_text(&conn, &state_root, &format_artifact_id(injected_id)),
+            Err(ProofTextError::NotFound)
+        ));
+
+        // StateChart with `file = None` and worker excerpt keeps `TextOrigin::Worker` (`tainted = true`).
+        let mut excerpt_only = sample_bundle("pb-excerpt", None, Milestone::M2, 230.0);
+        excerpt_only.artifacts.truncate(1);
+        excerpt_only.artifacts[0].file = None;
+        let excerpt_ids = store_bundle(&mut conn, &excerpt_only).unwrap();
+        let fallback = load_proof_text(&conn, &state_root, &excerpt_ids[0]).unwrap();
+        assert_eq!(fallback.origin, TextOrigin::Worker);
+        assert!(fallback.tainted);
+        assert_eq!(fallback.text, "S0 -> S1");
 
         // Replacing backing file with a symlink fails closed as NotFound.
         #[cfg(unix)]
@@ -796,10 +869,10 @@ mod tests {
             use std::os::unix::fs::symlink;
             let outside = tmp.path().join("outside.txt");
             fs::write(&outside, "secret outside").unwrap();
-            fs::remove_file(proof_root.join("g1/state_chart.txt")).unwrap();
-            symlink(&outside, proof_root.join("g1/state_chart.txt")).unwrap();
+            fs::remove_file(state_root.join("proofs/G1/state_chart.txt")).unwrap();
+            symlink(&outside, state_root.join("proofs/G1/state_chart.txt")).unwrap();
             assert!(matches!(
-                load_proof_text(&conn, &proof_root, &ids[0]),
+                load_proof_text(&conn, &state_root, &ids[0]),
                 Err(ProofTextError::NotFound)
             ));
         }
