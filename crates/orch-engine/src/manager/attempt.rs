@@ -240,8 +240,27 @@ impl Engine<'_> {
         if routes.iter().any(|o| !retry.avoid.contains(&o.id)) {
             routes.retain(|o| !retry.avoid.contains(&o.id));
         }
+        if orch_store::user_version(self.conn)? >= 4
+            && let Some(pin_id) = orch_store::v4::get_card_v4_fields(self.conn, &card.id)?
+                .and_then(|f| f.pinned_offering)
+        {
+            if routes.iter().any(|o| o.id == pin_id) {
+                routes.retain(|o| o.id == pin_id);
+            } else {
+                return Ok(None);
+            }
+        }
         let ladder = router::effort_ladder(&routes, card.spec.size_planned);
         Ok(router::ladder_step(&ladder, lin.strikes as usize).cloned())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn planned_route_for_test(
+        &self,
+        cards: &[Card],
+        card: &Card,
+    ) -> Result<Option<(Offering, Option<String>)>> {
+        self.route(cards, card)
     }
 
     fn attempt(

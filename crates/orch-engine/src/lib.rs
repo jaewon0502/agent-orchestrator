@@ -16,6 +16,7 @@ pub mod events;
 pub mod feedback;
 pub mod gitops;
 mod hex;
+pub mod hold_actions;
 pub mod human;
 pub mod intake;
 pub mod junit;

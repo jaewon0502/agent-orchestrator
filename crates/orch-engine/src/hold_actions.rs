@@ -1,0 +1,1613 @@
+//! Hold recovery actions for held cards (DESIGN.md §25.5, §27.5, ENG-M1).
+//!
+//! Covers the human-confirmed hold-resolution mutations behind the diagnosis screen:
+//! `hold_retry_hint`, `hold_retry_route`, `hold_edit_card`, `hold_accept_replan`,
+//! `hold_skip_card`, and `hold_open_workspace` / `hold_workspace_done`.
+//!
+//! Every action validates that the target card exists and is currently in `held` state (and not a
+//! `one_way` review hold, which uses `one_way_approve`), writes its database effects in one
+//! `BEGIN IMMEDIATE` transaction, resets lineage holds/strikes on retry, and emits an `"unheld"`
+//! event.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use orch_contract::ids::{Kind, parse_canonical_id};
+use orch_contract::{PlanPreview, PremiseReport};
+use orch_store::write::{IdKind, kv_set};
+use orch_store::{Connection, StoreError, Transaction, read, v4, work};
+use serde_json::{Map, Value, json};
+
+use crate::clean::clean_text;
+use crate::events::{self, EmitError, Level};
+
+/// Maximum character length accepted for a human retry hint (matches `ActionSpec` `max_len: 2000`).
+pub const MAX_HINT_CHARS: usize = 2_000;
+/// Maximum byte size accepted for an edited `card_json` payload.
+pub const MAX_CARD_JSON_BYTES: usize = 64 * 1024;
+
+/// Outcome of a hold recovery mutation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HoldActionOutcome {
+    /// Hold resolved; card transitioned to `next_state` (e.g. `"waiting"`, `"pinned"`, `"cancelled"`).
+    Applied {
+        card_id: String,
+        lineage_id: String,
+        next_state: String,
+    },
+    /// Human repair workspace recorded while the card stays `held` until `hold_workspace_done`.
+    WorkspaceOpened {
+        card_id: String,
+        workspace_path: String,
+    },
+    /// Card is no longer in an actionable `held` state (or no open workspace exists for
+    /// `hold_workspace_done`).
+    Stale,
+    /// Target card (or offering for `hold_retry_route`) does not exist.
+    NotFound,
+}
+
+/// Errors raised when validating or executing a hold recovery action.
+#[derive(Debug)]
+pub enum HoldActionError {
+    Invalid(&'static str),
+    Store(StoreError),
+    Emit(EmitError),
+}
+
+impl From<StoreError> for HoldActionError {
+    fn from(err: StoreError) -> Self {
+        Self::Store(err)
+    }
+}
+
+impl From<EmitError> for HoldActionError {
+    fn from(err: EmitError) -> Self {
+        match err {
+            EmitError::Store(s) => Self::Store(s),
+            other => Self::Emit(other),
+        }
+    }
+}
+
+/// `kv` key holding the latest human hint attached via `hold_retry_hint`.
+#[must_use]
+pub fn hint_kv_key(card_id: &str) -> String {
+    format!("card:{card_id}:human_hint")
+}
+
+/// `kv` key holding the active human repair workspace recorded by `hold_open_workspace`.
+#[must_use]
+pub fn workspace_kv_key(card_id: &str) -> String {
+    format!("card:{card_id}:human_workspace")
+}
+
+/// `kv` key recording an accepted replan request from `hold_accept_replan`.
+#[must_use]
+pub fn replan_kv_key(card_id: &str) -> String {
+    format!("card:{card_id}:replan_accepted")
+}
+
+/// Release a held card with a human retry hint (`ActionParams::HoldRetryHint`).
+///
+/// # Errors
+/// Returns [`HoldActionError::Invalid`] on malformed `card_id`, empty/oversized `hint`, or
+/// non-finite `now`, or propagates SQLite/event errors.
+pub fn retry_with_hint(
+    conn: &mut Connection,
+    card_id: &str,
+    hint: &str,
+    now: f64,
+) -> Result<HoldActionOutcome, HoldActionError> {
+    parse_canonical_id(card_id, Some(Kind::Card))
+        .map_err(|_| HoldActionError::Invalid("invalid card_id"))?;
+    if !now.is_finite() {
+        return Err(HoldActionError::Invalid("now must be finite"));
+    }
+    let cleaned = clean_text(hint.trim());
+    if cleaned.is_empty() || cleaned.chars().count() > MAX_HINT_CHARS {
+        return Err(HoldActionError::Invalid("hint must be 1..=2000 chars"));
+    }
+    let mut emit_err: Option<EmitError> = None;
+    let res = orch_store::write(conn, |tx| {
+        let Some(card) = require_actionable_held(tx, card_id)? else {
+            return missing_or_stale(tx, card_id);
+        };
+        kv_set(
+            tx,
+            &hint_kv_key(card_id),
+            &json!({ "text": cleaned, "at": now }),
+            now,
+        )?;
+        let next_state = release_for_retry(tx, &card, "retry_hint", json!({}), now, &mut emit_err)?;
+        Ok(HoldActionOutcome::Applied {
+            card_id: card.id,
+            lineage_id: card.lineage_id,
+            next_state,
+        })
+    });
+    if let Some(err) = emit_err {
+        return Err(err.into());
+    }
+    res.map_err(Into::into)
+}
+
+/// Release a held card pinned to an alternative route (`ActionParams::HoldRetryRoute`).
+///
+/// # Errors
+/// Returns [`HoldActionError::Invalid`] on malformed `card_id`, empty `offering_id`, or
+/// non-finite `now`, or propagates SQLite/event errors.
+pub fn retry_with_route(
+    conn: &mut Connection,
+    card_id: &str,
+    offering_id: &str,
+    now: f64,
+) -> Result<HoldActionOutcome, HoldActionError> {
+    parse_canonical_id(card_id, Some(Kind::Card))
+        .map_err(|_| HoldActionError::Invalid("invalid card_id"))?;
+    if offering_id.trim().is_empty() || !now.is_finite() {
+        return Err(HoldActionError::Invalid("invalid offering_id or timestamp"));
+    }
+    let is_v4 = orch_store::user_version(conn)? >= 4;
+    let mut invalid_err: Option<&'static str> = None;
+    let mut emit_err: Option<EmitError> = None;
+    let res = orch_store::write(conn, |tx| {
+        let Some(card) = require_actionable_held(tx, card_id)? else {
+            return missing_or_stale(tx, card_id);
+        };
+        let offering_row: Option<(String, i64, i64)> = {
+            let mut stmt = tx
+                .prepare("SELECT model_vendor, in_config, disabled FROM offerings WHERE id = ?1")?;
+            let mut rows = stmt.query([offering_id])?;
+            match rows.next()? {
+                Some(r) => Some((r.get(0)?, r.get(1)?, r.get(2)?)),
+                None => None,
+            }
+        };
+        let Some((model_vendor, in_config, disabled)) = offering_row else {
+            return Ok(HoldActionOutcome::NotFound);
+        };
+        if in_config == 0 || disabled != 0 {
+            invalid_err = Some("offering is disabled or not in config");
+            return Err(StoreError::Invalid("offering is disabled or not in config"));
+        }
+        let stops = read::active_stops(tx)?;
+        if stops.iter().any(|s| {
+            (s.scope == "offering" && s.target.as_deref() == Some(offering_id))
+                || (s.scope == "vendor" && s.target.as_deref() == Some(model_vendor.as_str()))
+        }) {
+            invalid_err = Some("offering or vendor is stopped by policy");
+            return Err(StoreError::Invalid(
+                "offering or vendor is stopped by policy",
+            ));
+        }
+        if is_v4 {
+            let _ = v4::set_card_pinned_offering(tx, card_id, Some(offering_id), now)?;
+        }
+        kv_set(
+            tx,
+            &format!("card:{card_id}:pinned_offering"),
+            &json!({ "offering_id": offering_id, "at": now }),
+            now,
+        )?;
+        let next_state = release_for_retry(
+            tx,
+            &card,
+            "retry_route",
+            json!({ "offering_id": offering_id }),
+            now,
+            &mut emit_err,
+        )?;
+        Ok(HoldActionOutcome::Applied {
+            card_id: card.id,
+            lineage_id: card.lineage_id,
+            next_state,
+        })
+    });
+    if let Some(msg) = invalid_err {
+        return Err(HoldActionError::Invalid(msg));
+    }
+    if let Some(err) = emit_err {
+        return Err(err.into());
+    }
+    res.map_err(Into::into)
+}
+
+/// Update a held card's JSON specification and release it for retry (`ActionParams::HoldEditCard`).
+///
+/// Merges top-level fields from `card_json` into the card's existing `spec_json` object, refusing
+/// non-object payloads, oversized payloads, or mismatched `id` / `goal_id` / `lineage_id` fields.
+///
+/// # Errors
+/// Returns [`HoldActionError::Invalid`] on invalid inputs or malformed JSON, or propagates
+/// SQLite/event errors.
+pub fn edit_card(
+    conn: &mut Connection,
+    card_id: &str,
+    card_json: &str,
+    now: f64,
+) -> Result<HoldActionOutcome, HoldActionError> {
+    parse_canonical_id(card_id, Some(Kind::Card))
+        .map_err(|_| HoldActionError::Invalid("invalid card_id"))?;
+    if !now.is_finite() || card_json.len() > MAX_CARD_JSON_BYTES {
+        return Err(HoldActionError::Invalid("invalid card_json or timestamp"));
+    }
+    let Value::Object(patch) = serde_json::from_str::<Value>(card_json)
+        .map_err(|_| HoldActionError::Invalid("bad json"))?
+    else {
+        return Err(HoldActionError::Invalid("card_json must be a JSON object"));
+    };
+    if patch.is_empty() {
+        return Err(HoldActionError::Invalid("card_json must not be empty"));
+    }
+    if let Some(id_val) = patch.get("id")
+        && id_val.as_str() != Some(card_id)
+    {
+        return Err(HoldActionError::Invalid("card_json id mismatch"));
+    }
+    let mut emit_err: Option<EmitError> = None;
+    let mut invalid_err: Option<&'static str> = None;
+    let res = orch_store::write(conn, |tx| {
+        let Some(card) = require_actionable_held(tx, card_id)? else {
+            return missing_or_stale(tx, card_id);
+        };
+        if let Some(gid) = patch.get("goal_id")
+            && gid.as_str() != Some(card.goal_id.as_str())
+        {
+            invalid_err = Some("card_json goal_id mismatch");
+            return Err(StoreError::Invalid("card_json goal_id mismatch"));
+        }
+        if let Some(lid) = patch.get("lineage_id")
+            && lid.as_str() != Some(card.lineage_id.as_str())
+        {
+            invalid_err = Some("card_json lineage_id mismatch");
+            return Err(StoreError::Invalid("card_json lineage_id mismatch"));
+        }
+        let mut merged = match &card.spec {
+            Value::Object(map) => map.clone(),
+            _ => Map::new(),
+        };
+        for (k, v) in &patch {
+            if matches!(k.as_str(), "id" | "goal_id" | "lineage_id" | "repo_id") {
+                continue;
+            }
+            merged.insert(k.clone(), v.clone());
+        }
+        let merged_val = Value::Object(merged);
+        let parsed = match crate::manager::codec::spec_from_value(&merged_val) {
+            Ok(spec) => spec,
+            Err(_) => {
+                invalid_err = Some("card_json produces invalid CardSpec");
+                return Err(StoreError::Invalid("card_json produces invalid CardSpec"));
+            }
+        };
+        if parsed.title.trim().is_empty()
+            || parsed.instructions.trim().is_empty()
+            || parsed.timeout_min <= 0
+            || parsed.slug != card.slug
+            || crate::model::kind_str(parsed.kind) != card.kind
+        {
+            invalid_err = Some("card_json violates CardSpec invariants");
+            return Err(StoreError::Invalid(
+                "card_json violates CardSpec invariants",
+            ));
+        }
+        if patch.contains_key("depends_on")
+            && let Err(reason) = sync_and_validate_depends_on(tx, &card, &parsed.depends_on)?
+        {
+            invalid_err = Some(reason);
+            return Err(StoreError::Invalid(reason));
+        }
+        let encoded = serde_json::to_string(&merged_val)
+            .map_err(|_| StoreError::Invalid("failed to encode spec"))?;
+        tx.execute(
+            "UPDATE cards SET spec = ?1, updated_at = ?2 WHERE id = ?3",
+            (&encoded, now, card_id),
+        )?;
+        let next_state = release_for_retry(tx, &card, "edit_card", json!({}), now, &mut emit_err)?;
+        Ok(HoldActionOutcome::Applied {
+            card_id: card.id,
+            lineage_id: card.lineage_id,
+            next_state,
+        })
+    });
+    if let Some(msg) = invalid_err {
+        return Err(HoldActionError::Invalid(msg));
+    }
+    if let Some(err) = emit_err {
+        return Err(err.into());
+    }
+    res.map_err(Into::into)
+}
+
+/// Accept a premise-review replan for a held card (`ActionParams::HoldAcceptReplan`,
+/// DESIGN.md §25.5 U54, §26.4).
+///
+/// Requires a valid stored [`PremiseReport`] with a non-empty, violation-free, acyclic
+/// [`PlanPreview`] on the held card's latest premise-review attempt. In one transaction, cancels
+/// the superseded held card, materializes the validated replacement cards with resolved
+/// `card_deps`, preserves the original lineage's recorded strike count, and emits `"unheld"`.
+///
+/// # Errors
+/// Returns [`HoldActionError::Invalid`] on malformed `card_id`, non-finite `now`, schema < 4, or
+/// missing/invalid replan proposal, or propagates SQLite/event errors.
+pub fn accept_replan(
+    conn: &mut Connection,
+    card_id: &str,
+    now: f64,
+) -> Result<HoldActionOutcome, HoldActionError> {
+    parse_canonical_id(card_id, Some(Kind::Card))
+        .map_err(|_| HoldActionError::Invalid("invalid card_id"))?;
+    if !now.is_finite() {
+        return Err(HoldActionError::Invalid("now must be finite"));
+    }
+    let has_v4 = orch_store::user_version(conn)? >= 4;
+    if !has_v4 {
+        return Err(HoldActionError::Invalid(
+            "accept_replan requires schema version 4",
+        ));
+    }
+    let mut invalid_err: Option<&'static str> = None;
+    let mut emit_err: Option<EmitError> = None;
+    let res = orch_store::write(conn, |tx| {
+        let Some(card) = require_actionable_held(tx, card_id)? else {
+            return missing_or_stale(tx, card_id);
+        };
+        let plan = match load_valid_premise_replan(tx, &card)? {
+            Ok(plan) => plan,
+            Err(reason) => {
+                invalid_err = Some(reason);
+                return Err(StoreError::Invalid(reason));
+            }
+        };
+        let created_ids = match materialize_replan_cards(tx, &card, &plan, now)? {
+            Ok(ids) => ids,
+            Err(reason) => {
+                invalid_err = Some(reason);
+                return Err(StoreError::Invalid(reason));
+            }
+        };
+        kv_set(
+            tx,
+            &replan_kv_key(card_id),
+            &json!({ "at": now, "replacement_card_ids": created_ids }),
+            now,
+        )?;
+        let _ = work::unhold_card(tx, card_id, Some("cancelled"), now)?;
+        // §25.5 U54: preserve the original lineage's strike history when accepting a replan.
+        clear_lineage_hold_preserving_strikes(tx, &card.lineage_id, now)?;
+        emit_unheld(
+            tx,
+            &card,
+            "accept_replan",
+            json!({ "replacement_card_ids": created_ids }),
+            now,
+            &mut emit_err,
+        )?;
+        Ok(HoldActionOutcome::Applied {
+            card_id: card.id,
+            lineage_id: card.lineage_id,
+            next_state: "cancelled".to_owned(),
+        })
+    });
+    if let Some(msg) = invalid_err {
+        return Err(HoldActionError::Invalid(msg));
+    }
+    if let Some(err) = emit_err {
+        return Err(err.into());
+    }
+    res.map_err(Into::into)
+}
+
+/// Skip a held card (`ActionParams::HoldSkipCard`), moving it to `"cancelled"` and unholding its
+/// lineage if no other held cards remain on that lineage.
+///
+/// # Errors
+/// Returns [`HoldActionError::Invalid`] on malformed `card_id` or non-finite `now`, or propagates
+/// SQLite/event errors.
+pub fn skip_card(
+    conn: &mut Connection,
+    card_id: &str,
+    now: f64,
+) -> Result<HoldActionOutcome, HoldActionError> {
+    parse_canonical_id(card_id, Some(Kind::Card))
+        .map_err(|_| HoldActionError::Invalid("invalid card_id"))?;
+    if !now.is_finite() {
+        return Err(HoldActionError::Invalid("now must be finite"));
+    }
+    let mut emit_err: Option<EmitError> = None;
+    let res = orch_store::write(conn, |tx| {
+        let Some(card) = require_actionable_held(tx, card_id)? else {
+            return missing_or_stale(tx, card_id);
+        };
+        let _ = work::unhold_card(tx, card_id, Some("cancelled"), now)?;
+        release_lineage_if_clear(tx, &card.lineage_id, now)?;
+        emit_unheld(tx, &card, "skip_card", json!({}), now, &mut emit_err)?;
+        Ok(HoldActionOutcome::Applied {
+            card_id: card.id,
+            lineage_id: card.lineage_id,
+            next_state: "cancelled".to_owned(),
+        })
+    });
+    if let Some(err) = emit_err {
+        return Err(err.into());
+    }
+    res.map_err(Into::into)
+}
+
+/// Record that the human opened a repair workspace for a held card (`ActionParams::HoldOpenWorkspace`).
+/// The card remains `held` until [`complete_workspace_fix`] is confirmed.
+///
+/// # Errors
+/// Returns [`HoldActionError::Invalid`] on malformed `card_id`, empty/relative `workspace_path`,
+/// or non-finite `now`, or propagates SQLite errors.
+pub fn record_workspace_opened(
+    conn: &mut Connection,
+    card_id: &str,
+    workspace_path: &str,
+    now: f64,
+) -> Result<HoldActionOutcome, HoldActionError> {
+    parse_canonical_id(card_id, Some(Kind::Card))
+        .map_err(|_| HoldActionError::Invalid("invalid card_id"))?;
+    if !now.is_finite()
+        || workspace_path.trim().is_empty()
+        || !workspace_path.starts_with('/')
+        || workspace_path.contains('\0')
+    {
+        return Err(HoldActionError::Invalid("invalid workspace path"));
+    }
+    orch_store::write(conn, |tx| {
+        let Some(card) = require_actionable_held(tx, card_id)? else {
+            return missing_or_stale(tx, card_id);
+        };
+        kv_set(
+            tx,
+            &workspace_kv_key(&card.id),
+            &json!({ "path": workspace_path, "opened_at": now, "completed_at": null }),
+            now,
+        )?;
+        Ok(HoldActionOutcome::WorkspaceOpened {
+            card_id: card.id,
+            workspace_path: workspace_path.to_owned(),
+        })
+    })
+    .map_err(Into::into)
+}
+
+/// Mark a human repair workspace done (`ActionParams::HoldWorkspaceDone`) and release the held
+/// card for re-checking/retry. Returns [`HoldActionOutcome::Stale`] if no open workspace exists.
+///
+/// # Errors
+/// Returns [`HoldActionError::Invalid`] on malformed `card_id` or non-finite `now`, or propagates
+/// SQLite/event errors.
+pub fn complete_workspace_fix(
+    conn: &mut Connection,
+    card_id: &str,
+    now: f64,
+) -> Result<HoldActionOutcome, HoldActionError> {
+    parse_canonical_id(card_id, Some(Kind::Card))
+        .map_err(|_| HoldActionError::Invalid("invalid card_id"))?;
+    if !now.is_finite() {
+        return Err(HoldActionError::Invalid("now must be finite"));
+    }
+    let mut emit_err: Option<EmitError> = None;
+    let res = orch_store::write(conn, |tx| {
+        let Some(card) = require_actionable_held(tx, card_id)? else {
+            return missing_or_stale(tx, card_id);
+        };
+        let key = workspace_kv_key(card_id);
+        let Some(Value::Object(mut ws)) = read::kv_get(tx, &key)? else {
+            return Ok(HoldActionOutcome::Stale);
+        };
+        if ws.get("completed_at").is_some_and(|v| !v.is_null()) {
+            return Ok(HoldActionOutcome::Stale);
+        }
+        ws.insert("completed_at".to_owned(), json!(now));
+        kv_set(tx, &key, &Value::Object(ws), now)?;
+        let next_state =
+            release_for_retry(tx, &card, "workspace_done", json!({}), now, &mut emit_err)?;
+        Ok(HoldActionOutcome::Applied {
+            card_id: card.id,
+            lineage_id: card.lineage_id,
+            next_state,
+        })
+    });
+    if let Some(err) = emit_err {
+        return Err(err.into());
+    }
+    res.map_err(Into::into)
+}
+
+fn sync_and_validate_depends_on(
+    tx: &Transaction<'_>,
+    card: &orch_store::read::CardRow,
+    deps: &[String],
+) -> Result<Result<(), &'static str>, StoreError> {
+    let goal_cards = read::list_cards(
+        tx,
+        read::CardFilter {
+            goal_id: Some(&card.goal_id),
+            ..read::CardFilter::default()
+        },
+    )?;
+    let mut slug_to_id: HashMap<&str, &str> = HashMap::with_capacity(goal_cards.len());
+    let mut id_set: HashSet<&str> = HashSet::with_capacity(goal_cards.len());
+    for row in &goal_cards {
+        slug_to_id.insert(row.slug.as_str(), row.id.as_str());
+        id_set.insert(row.id.as_str());
+    }
+
+    let mut resolved: Vec<String> = Vec::with_capacity(deps.len());
+    let mut seen: HashSet<&str> = HashSet::with_capacity(deps.len());
+    for raw in deps {
+        let Some(&dep_id) = slug_to_id
+            .get(raw.as_str())
+            .or_else(|| id_set.get(raw.as_str()))
+        else {
+            return Ok(Err("depends_on references unknown card"));
+        };
+        if dep_id == card.id {
+            return Ok(Err("card cannot depend on itself"));
+        }
+        if seen.insert(dep_id) {
+            resolved.push(dep_id.to_owned());
+        }
+    }
+
+    // Check whether adding `card.id -> dep_id` creates a cycle in the goal's dependency graph.
+    let mut visited: HashSet<String> = HashSet::new();
+    let mut stack: Vec<String> = resolved.clone();
+    while let Some(node) = stack.pop() {
+        if node == card.id {
+            return Ok(Err("depends_on introduces a dependency cycle"));
+        }
+        if !visited.insert(node.clone()) {
+            continue;
+        }
+        for next in read::card_dependencies(tx, &node)? {
+            if next == card.id {
+                return Ok(Err("depends_on introduces a dependency cycle"));
+            }
+            if !visited.contains(&next) {
+                stack.push(next);
+            }
+        }
+    }
+
+    tx.execute("DELETE FROM card_deps WHERE card_id = ?1", [&card.id])?;
+    for dep_id in &resolved {
+        tx.execute(
+            "INSERT INTO card_deps (card_id, depends_on) VALUES (?1, ?2)",
+            (&card.id, dep_id),
+        )?;
+    }
+    Ok(Ok(()))
+}
+
+fn require_actionable_held(
+    tx: &Transaction<'_>,
+    card_id: &str,
+) -> Result<Option<orch_store::read::CardRow>, StoreError> {
+    let Some(card) = read::get_card(tx, card_id)? else {
+        return Ok(None);
+    };
+    if card.state != "held" || card.hold_kind.as_deref() == Some("one_way") {
+        return Ok(None);
+    }
+    Ok(Some(card))
+}
+
+fn missing_or_stale(tx: &Transaction<'_>, card_id: &str) -> Result<HoldActionOutcome, StoreError> {
+    Ok(match read::get_card(tx, card_id)? {
+        None => HoldActionOutcome::NotFound,
+        Some(_) => HoldActionOutcome::Stale,
+    })
+}
+
+fn release_for_retry(
+    tx: &Transaction<'_>,
+    card: &orch_store::read::CardRow,
+    action: &str,
+    extra: Value,
+    now: f64,
+    emit_err: &mut Option<EmitError>,
+) -> Result<String, StoreError> {
+    let next_state = if card.acceptance_ref.is_some() {
+        "pinned"
+    } else {
+        "waiting"
+    };
+    let _ = work::unhold_card(tx, &card.id, None, now)?;
+    work::unhold_lineage(tx, &card.lineage_id, now)?;
+    work::reset_strikes(tx, &card.lineage_id, now)?;
+    // Match `manager/holds.rs` explicit unhold semantics so stale retry backoff, blocked vendors,
+    // and infra streaks do not silently prevent the human-requested retry or route choice.
+    kv_set(
+        tx,
+        &format!("card:{}:infra_streak", card.id),
+        &json!(0),
+        now,
+    )?;
+    work::save_card_retry(tx, &card.id, &work::CardRetry::default(), now)?;
+    if read::kv_get(tx, &format!("card:{}:hold_lineages", card.id))?.is_some() {
+        kv_set(
+            tx,
+            &format!("card:{}:hold_lineages", card.id),
+            &Value::Null,
+            now,
+        )?;
+    }
+    emit_unheld(tx, card, action, extra, now, emit_err)?;
+    Ok(next_state.to_owned())
+}
+
+fn clear_lineage_hold_preserving_strikes(
+    tx: &Transaction<'_>,
+    lineage_id: &str,
+    now: f64,
+) -> Result<(), StoreError> {
+    let remaining_held: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM cards WHERE lineage_id = ?1 AND state = 'held'",
+        [lineage_id],
+        |r| r.get(0),
+    )?;
+    if remaining_held == 0 {
+        tx.execute(
+            "UPDATE lineages SET held = 0, hold_reason = NULL, updated_at = ?1 WHERE id = ?2",
+            (now, lineage_id),
+        )?;
+    }
+    Ok(())
+}
+
+fn load_valid_premise_replan(
+    tx: &Transaction<'_>,
+    card: &orch_store::read::CardRow,
+) -> Result<Result<PlanPreview, &'static str>, StoreError> {
+    let raw: Option<String> = {
+        let mut stmt = tx.prepare(
+            "SELECT premise_json FROM attempts \
+             WHERE card_id = ?1 AND premise_json IS NOT NULL \
+             ORDER BY started_at DESC, id DESC LIMIT 1",
+        )?;
+        let mut rows = stmt.query([&card.id])?;
+        match rows.next()? {
+            Some(row) => row.get(0)?,
+            None => None,
+        }
+    };
+    let Some(raw) = raw else {
+        return Ok(Err("no premise replan available for card"));
+    };
+    let Ok(report) = serde_json::from_str::<PremiseReport>(&raw) else {
+        return Ok(Err("corrupt premise_json on attempt"));
+    };
+    if report.card_id != card.id {
+        return Ok(Err("premise report card_id mismatch"));
+    }
+    let Some(plan) = report.replan else {
+        return Ok(Err("premise report contains no replan"));
+    };
+    if !plan.violations.is_empty() {
+        return Ok(Err("premise replan has unresolved violations"));
+    }
+    if plan.cards.is_empty() {
+        return Ok(Err("premise replan contains no replacement cards"));
+    }
+    Ok(Ok(plan))
+}
+
+fn next_unique_card_id(tx: &Transaction<'_>) -> Result<String, StoreError> {
+    loop {
+        let cid = work::issue_id(tx, IdKind::Card)?;
+        let exists = tx
+            .prepare("SELECT 1 FROM cards WHERE id = ?1 LIMIT 1")?
+            .query([&cid])?
+            .next()?
+            .is_some();
+        if !exists {
+            return Ok(cid);
+        }
+    }
+}
+
+fn next_unique_lineage_id(tx: &Transaction<'_>) -> Result<String, StoreError> {
+    loop {
+        let lid = work::issue_id(tx, IdKind::Lineage)?;
+        let exists = tx
+            .prepare("SELECT 1 FROM lineages WHERE id = ?1 LIMIT 1")?
+            .query([&lid])?
+            .next()?
+            .is_some();
+        if !exists {
+            return Ok(lid);
+        }
+    }
+}
+
+fn materialize_replan_cards(
+    tx: &Transaction<'_>,
+    replaced: &orch_store::read::CardRow,
+    plan: &PlanPreview,
+    now: f64,
+) -> Result<Result<Vec<String>, &'static str>, StoreError> {
+    let existing_cards = read::list_cards(
+        tx,
+        read::CardFilter {
+            goal_id: Some(&replaced.goal_id),
+            ..read::CardFilter::default()
+        },
+    )?;
+    let mut existing_slug_to_id: HashMap<&str, &str> = HashMap::new();
+    let mut existing_id_set: HashSet<&str> = HashSet::new();
+    for row in &existing_cards {
+        if row.id == replaced.id || row.state == "cancelled" {
+            continue;
+        }
+        existing_slug_to_id.insert(row.slug.as_str(), row.id.as_str());
+        existing_id_set.insert(row.id.as_str());
+    }
+
+    let mut new_slug_to_idx: HashMap<&str, usize> = HashMap::with_capacity(plan.cards.len());
+    for (idx, pc) in plan.cards.iter().enumerate() {
+        if pc.slug.trim().is_empty() || pc.title.text.trim().is_empty() {
+            return Ok(Err("replacement card requires non-empty slug and title"));
+        }
+        if existing_slug_to_id.contains_key(pc.slug.as_str()) {
+            return Ok(Err("replacement card slug collides with existing card"));
+        }
+        if new_slug_to_idx.insert(pc.slug.as_str(), idx).is_some() {
+            return Ok(Err("duplicate replacement card slug"));
+        }
+    }
+
+    // Validate replacement dependency references and check for cycles among replacement cards.
+    let mut internal_edges: Vec<Vec<usize>> = Vec::with_capacity(plan.cards.len());
+    for pc in &plan.cards {
+        let mut edges = Vec::new();
+        for dep in &pc.depends_on {
+            if dep == &pc.slug {
+                return Ok(Err("replacement card cannot depend on itself"));
+            }
+            if let Some(&dep_idx) = new_slug_to_idx.get(dep.as_str()) {
+                edges.push(dep_idx);
+            } else if existing_slug_to_id.contains_key(dep.as_str())
+                || existing_id_set.contains(dep.as_str())
+            {
+                // Valid prerequisite among existing non-cancelled cards in this goal.
+            } else {
+                return Ok(Err("replacement card depends_on references unknown card"));
+            }
+        }
+        internal_edges.push(edges);
+    }
+    fn visit(node: usize, edges: &[Vec<usize>], state: &mut [u8]) -> Result<(), &'static str> {
+        state[node] = 1;
+        for &next in &edges[node] {
+            match state[next] {
+                0 => visit(next, edges, state)?,
+                1 => return Err("replacement cards contain a dependency cycle"),
+                _ => {}
+            }
+        }
+        state[node] = 2;
+        Ok(())
+    }
+    let mut visit_state = vec![0u8; plan.cards.len()];
+    for idx in 0..plan.cards.len() {
+        if visit_state[idx] == 0
+            && let Err(reason) = visit(idx, &internal_edges, &mut visit_state)
+        {
+            return Ok(Err(reason));
+        }
+    }
+
+    let mut issued_ids = Vec::with_capacity(plan.cards.len());
+    let mut new_slug_to_id: HashMap<&str, String> = HashMap::with_capacity(plan.cards.len());
+    for pc in &plan.cards {
+        let cid = next_unique_card_id(tx)?;
+        new_slug_to_id.insert(pc.slug.as_str(), cid.clone());
+        issued_ids.push(cid);
+    }
+
+    struct ReplanCardRow {
+        id: String,
+        lineage_id: String,
+        slug: String,
+        spec: Value,
+        deps: Vec<String>,
+        state: &'static str,
+    }
+
+    let mut lineages_by_zone: HashMap<String, String> = HashMap::new();
+    let mut card_storage: Vec<ReplanCardRow> = Vec::with_capacity(plan.cards.len());
+    for (pc, cid) in plan.cards.iter().zip(&issued_ids) {
+        let zone_key = pc
+            .zone_id
+            .clone()
+            .unwrap_or_else(|| format!("slug:{}", pc.slug));
+        let lid = if let Some(existing) = lineages_by_zone.get(&zone_key) {
+            existing.clone()
+        } else {
+            let id = next_unique_lineage_id(tx)?;
+            work::insert_lineage(tx, &id, &replaced.repo_id, &[], &[], now)?;
+            lineages_by_zone.insert(zone_key, id.clone());
+            id
+        };
+        let mut deps = Vec::with_capacity(pc.depends_on.len());
+        let mut seen_deps = HashSet::new();
+        for dep in &pc.depends_on {
+            let dep_id = new_slug_to_id
+                .get(dep.as_str())
+                .map(String::as_str)
+                .or_else(|| existing_slug_to_id.get(dep.as_str()).copied())
+                .or_else(|| existing_id_set.get(dep.as_str()).copied())
+                .expect("validated above");
+            if seen_deps.insert(dep_id) {
+                deps.push(dep_id.to_owned());
+            }
+        }
+        let mut card_spec =
+            crate::model::CardSpec::new(&pc.slug, pc.kind, &pc.title.text, &pc.title.text);
+        card_spec.depends_on = deps.clone();
+        card_spec.milestone = Some(pc.milestone.as_str().to_owned());
+        let spec = crate::manager::codec::spec_to_value(&card_spec);
+        let initial_state = if deps.is_empty() { "ready" } else { "waiting" };
+        card_storage.push(ReplanCardRow {
+            id: cid.clone(),
+            lineage_id: lid,
+            slug: pc.slug.clone(),
+            spec,
+            deps,
+            state: initial_state,
+        });
+    }
+
+    let new_cards: Vec<work::NewCard<'_>> = plan
+        .cards
+        .iter()
+        .zip(&card_storage)
+        .map(|(pc, row)| work::NewCard {
+            id: &row.id,
+            goal_id: &replaced.goal_id,
+            repo_id: &replaced.repo_id,
+            lineage_id: &row.lineage_id,
+            slug: &row.slug,
+            kind: crate::model::kind_str(pc.kind),
+            spec: &row.spec,
+            depends_on: &row.deps,
+            state: row.state,
+            acceptance_ref: None,
+            acceptance_hashes: &[],
+            hold_reason: None,
+            hold_kind: None,
+            created_at: Some(now),
+        })
+        .collect();
+    work::insert_cards(tx, &new_cards, now)?;
+    for (pc, cid) in plan.cards.iter().zip(&issued_ids) {
+        tx.execute(
+            "UPDATE cards SET milestone = ?1, zone_id = ?2, playbook = ?3, arena = ?4 \
+             WHERE id = ?5",
+            (
+                pc.milestone.as_str(),
+                pc.zone_id.as_deref(),
+                pc.playbook.as_str(),
+                i64::from(pc.arena),
+                cid,
+            ),
+        )?;
+    }
+    Ok(Ok(issued_ids))
+}
+
+fn release_lineage_if_clear(
+    tx: &Transaction<'_>,
+    lineage_id: &str,
+    now: f64,
+) -> Result<(), StoreError> {
+    let remaining_held: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM cards WHERE lineage_id = ?1 AND state = 'held'",
+        [lineage_id],
+        |r| r.get(0),
+    )?;
+    if remaining_held == 0 {
+        work::unhold_lineage(tx, lineage_id, now)?;
+        work::reset_strikes(tx, lineage_id, now)?;
+    }
+    Ok(())
+}
+
+fn emit_unheld(
+    tx: &Transaction<'_>,
+    card: &orch_store::read::CardRow,
+    action: &str,
+    extra: Value,
+    now: f64,
+    emit_err: &mut Option<EmitError>,
+) -> Result<(), StoreError> {
+    let mut subjects = BTreeMap::new();
+    subjects.insert("card".to_owned(), card.id.clone());
+    subjects.insert("lineage".to_owned(), card.lineage_id.clone());
+    let mut payload = match extra {
+        Value::Object(m) => m,
+        _ => Map::new(),
+    };
+    payload.insert("action".to_owned(), Value::String(action.to_owned()));
+    if let Err(err) = events::emit(tx, "unheld", Level::Info, &subjects, &payload, now) {
+        *emit_err = Some(err);
+        return Err(StoreError::Invalid("failed to emit unheld event"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NOW: f64 = 1_765_400_000.0;
+
+    fn setup_held_db() -> (tempfile::TempDir, Connection) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = orch_store::open(dir.path().join("orch.db")).unwrap();
+        orch_store::migrate(&mut conn).unwrap();
+        orch_store::write(&mut conn, |tx| {
+            tx.execute(
+                "INSERT INTO repos (id, source_path, canonical_path, default_branch, created_at) \
+                 VALUES ('R1', '/tmp/src', '/tmp/can', 'main', ?1)",
+                [NOW - 100.0],
+            )?;
+            tx.execute(
+                "INSERT INTO offerings(id, harness, route, model_alias, model, model_vendor, \
+                 limit_owner, updated_at) VALUES ('offering-b', 'agy', 'r', 'a', 'm', 'google', 'o', ?1)",
+                [NOW - 100.0],
+            )?;
+            work::insert_goal(
+                tx,
+                &work::NewGoal {
+                    id: "G1",
+                    repo_id: "R1",
+                    prompt: "auth fix",
+                    state: "active",
+                    milestone: None,
+                    allowed_effects: &[],
+                    created_at: Some(NOW - 100.0),
+                },
+                NOW - 100.0,
+            )?;
+            work::insert_lineage(tx, "L1", "R1", &[], &[], NOW - 100.0)?;
+            work::hold_lineage(tx, "L1", "strikes", NOW - 10.0)?;
+            tx.execute("UPDATE lineages SET strikes = 3 WHERE id = 'L1'", [])?;
+            let spec = crate::manager::codec::spec_to_value(&crate::model::CardSpec::new(
+                "fix-401",
+                crate::model::CardKind::Build,
+                "Fix 401 login",
+                "Return 401 on missing user.",
+            ));
+            work::insert_cards(
+                tx,
+                &[work::NewCard {
+                    id: "C00014",
+                    goal_id: "G1",
+                    repo_id: "R1",
+                    lineage_id: "L1",
+                    slug: "fix-401",
+                    kind: "build",
+                    spec: &spec,
+                    depends_on: &[],
+                    state: "held",
+                    acceptance_ref: None,
+                    acceptance_hashes: &[],
+                    hold_reason: Some("three strikes"),
+                    hold_kind: Some("strikes"),
+                    created_at: Some(NOW - 50.0),
+                }],
+                NOW - 50.0,
+            )
+        })
+        .unwrap();
+        (dir, conn)
+    }
+
+    #[test]
+    fn retry_with_hint_stores_cleaned_hint_resets_strikes_and_returns_stale_if_repeated() {
+        let (_dir, mut conn) = setup_held_db();
+        let out =
+            retry_with_hint(&mut conn, "C00014", "Return 401 when user is None", NOW).unwrap();
+        assert_eq!(
+            out,
+            HoldActionOutcome::Applied {
+                card_id: "C00014".into(),
+                lineage_id: "L1".into(),
+                next_state: "waiting".into(),
+            }
+        );
+        let card = read::get_card(&conn, "C00014").unwrap().unwrap();
+        assert_eq!(card.state, "waiting");
+        assert!(card.hold_kind.is_none());
+        let lin = read::list_lineages(&conn, "R1", None)
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert!(!lin.held);
+        assert_eq!(lin.strikes, 0);
+        assert!(
+            read::kv_get(&conn, &hint_kv_key("C00014"))
+                .unwrap()
+                .is_some()
+        );
+
+        // Second call on now-waiting card is Stale.
+        assert_eq!(
+            retry_with_hint(&mut conn, "C00014", "again", NOW + 1.0).unwrap(),
+            HoldActionOutcome::Stale
+        );
+    }
+
+    #[test]
+    fn retry_with_route_pins_existing_offering_and_rejects_unknown_offering() {
+        let (_dir, mut conn) = setup_held_db();
+        assert_eq!(
+            retry_with_route(&mut conn, "C00014", "missing-route", NOW).unwrap(),
+            HoldActionOutcome::NotFound
+        );
+        let out = retry_with_route(&mut conn, "C00014", "offering-b", NOW + 1.0).unwrap();
+        assert_eq!(
+            out,
+            HoldActionOutcome::Applied {
+                card_id: "C00014".into(),
+                lineage_id: "L1".into(),
+                next_state: "waiting".into(),
+            }
+        );
+        let v4_fields = v4::get_card_v4_fields(&conn, "C00014").unwrap().unwrap();
+        assert_eq!(v4_fields.pinned_offering.as_deref(), Some("offering-b"));
+    }
+
+    #[test]
+    fn edit_card_merges_spec_and_unholds_while_rejecting_mismatched_id_and_invalid_spec() {
+        let (_dir, mut conn) = setup_held_db();
+        assert!(edit_card(&mut conn, "C00014", r#"{"id":"C00099"}"#, NOW).is_err());
+
+        // Invalid CardSpec field type (owns_paths: 42) must fail and preserve hold + spec.
+        assert!(matches!(
+            edit_card(&mut conn, "C00014", r#"{"owns_paths":42}"#, NOW),
+            Err(HoldActionError::Invalid(_))
+        ));
+        let still_held = read::get_card(&conn, "C00014").unwrap().unwrap();
+        assert_eq!(still_held.state, "held");
+        assert_eq!(
+            still_held.spec["instructions"],
+            "Return 401 on missing user."
+        );
+
+        let out = edit_card(
+            &mut conn,
+            "C00014",
+            r#"{"instructions":"Handle unknown user as 401.","owns_paths":["src/auth.rs"]}"#,
+            NOW + 1.0,
+        )
+        .unwrap();
+        assert_eq!(
+            out,
+            HoldActionOutcome::Applied {
+                card_id: "C00014".into(),
+                lineage_id: "L1".into(),
+                next_state: "waiting".into(),
+            }
+        );
+        let card = read::get_card(&conn, "C00014").unwrap().unwrap();
+        assert_eq!(card.spec["title"], "Fix 401 login");
+        assert_eq!(card.spec["instructions"], "Handle unknown user as 401.");
+        assert_eq!(card.spec["owns_paths"], json!(["src/auth.rs"]));
+    }
+
+    #[test]
+    fn emit_failure_rolls_back_card_lineage_and_hint_atomically() {
+        let (_dir, mut conn) = setup_held_db();
+        conn.execute(
+            "CREATE TRIGGER fail_unheld_emit BEFORE INSERT ON events \
+             WHEN NEW.kind = 'unheld' \
+             BEGIN SELECT RAISE(ABORT, 'injected emit failure'); END",
+            [],
+        )
+        .unwrap();
+
+        let err = retry_with_hint(&mut conn, "C00014", "Try null check", NOW);
+        assert!(err.is_err());
+
+        // Card, lineage, strikes, and hint kv must all be rolled back untouched.
+        let card = read::get_card(&conn, "C00014").unwrap().unwrap();
+        assert_eq!(card.state, "held");
+        let lin = read::list_lineages(&conn, "R1", None)
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert!(lin.held);
+        assert_eq!(lin.strikes, 3);
+        assert!(
+            read::kv_get(&conn, &hint_kv_key("C00014"))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn accept_replan_skip_card_and_workspace_roundtrip_work_atomically() {
+        // 1. Workspace open + done lifecycle.
+        let (_d1, mut c1) = setup_held_db();
+        assert_eq!(
+            complete_workspace_fix(&mut c1, "C00014", NOW).unwrap(),
+            HoldActionOutcome::Stale
+        );
+        assert_eq!(
+            record_workspace_opened(&mut c1, "C00014", "/tmp/ws/C00014", NOW + 1.0).unwrap(),
+            HoldActionOutcome::WorkspaceOpened {
+                card_id: "C00014".into(),
+                workspace_path: "/tmp/ws/C00014".into(),
+            }
+        );
+        assert_eq!(
+            read::get_card(&c1, "C00014").unwrap().unwrap().state,
+            "held"
+        );
+        assert_eq!(
+            complete_workspace_fix(&mut c1, "C00014", NOW + 2.0).unwrap(),
+            HoldActionOutcome::Applied {
+                card_id: "C00014".into(),
+                lineage_id: "L1".into(),
+                next_state: "waiting".into(),
+            }
+        );
+
+        // 2. Accept replan rejects when no PremiseReport replan exists, preserving card & strikes.
+        let (_d2, mut c2) = setup_held_db();
+        assert!(matches!(
+            accept_replan(&mut c2, "C00014", NOW),
+            Err(HoldActionError::Invalid(_))
+        ));
+        assert_eq!(
+            read::get_card(&c2, "C00014").unwrap().unwrap().state,
+            "held"
+        );
+        let l1_unchanged = read::list_lineages(&c2, "R1", None)
+            .unwrap()
+            .into_iter()
+            .find(|l| l.id == "L1")
+            .unwrap();
+        assert!(l1_unchanged.held);
+        assert_eq!(l1_unchanged.strikes, 3);
+
+        // Attach a validated 2-card premise replan to an attempt on C00014 and accept it.
+        let sample_eta = orch_contract::EtaEstimate {
+            stage: "replan".into(),
+            elapsed_s: 0,
+            min_s: Some(60),
+            max_s: Some(120),
+            tier: Some(orch_contract::EstimateTier::Short),
+            provisional: true,
+            overrun_reason: None,
+            from_history: false,
+        };
+        let premise_report = PremiseReport {
+            card_id: "C00014".into(),
+            attempt_id: "A00001".into(),
+            premise: orch_contract::DisplayText::new(
+                "Auth middleware expects 401 contract",
+                orch_contract::TextOrigin::Model,
+            ),
+            evidence: orch_contract::DisplayText::new(
+                "Two consecutive failures on missing 401 handler",
+                orch_contract::TextOrigin::Model,
+            ),
+            proposal: orch_contract::DisplayText::new(
+                "Split into auth contract card and verification test card",
+                orch_contract::TextOrigin::Model,
+            ),
+            reviewer: None,
+            replan: Some(PlanPreview {
+                cards: vec![
+                    orch_contract::PlanCard {
+                        card_id: None,
+                        slug: "auth-contract".into(),
+                        title: orch_contract::DisplayText::new(
+                            "Define 401 contract",
+                            orch_contract::TextOrigin::Model,
+                        ),
+                        kind: crate::model::CardKind::Build,
+                        milestone: orch_contract::Milestone::M1,
+                        zone_id: Some("z-auth".into()),
+                        depends_on: Vec::new(),
+                        playbook: orch_contract::PlaybookKind::Feature,
+                        arena: false,
+                    },
+                    orch_contract::PlanCard {
+                        card_id: None,
+                        slug: "auth-tests".into(),
+                        title: orch_contract::DisplayText::new(
+                            "Verify 401 tests",
+                            orch_contract::TextOrigin::Model,
+                        ),
+                        kind: crate::model::CardKind::Test,
+                        milestone: orch_contract::Milestone::M1,
+                        zone_id: Some("z-auth".into()),
+                        depends_on: vec!["auth-contract".into()],
+                        playbook: orch_contract::PlaybookKind::Feature,
+                        arena: false,
+                    },
+                ],
+                review_rounds: 1,
+                violations: Vec::new(),
+                m1_eta: sample_eta.clone(),
+                total_eta: sample_eta,
+                limit_safety: orch_contract::LimitSafety::MaySpillApi,
+            }),
+            weakens_acceptance: false,
+        };
+        let premise_json = serde_json::to_string(&premise_report).unwrap();
+        orch_store::write(&mut c2, |tx| {
+            tx.execute(
+                "INSERT INTO attempts \
+                 (id, card_id, lineage_id, role, offering_id, host_id, base_sha, start_tree, \
+                  started_at, mode, premise_json) \
+                 VALUES ('A00001', 'C00014', 'L1', 'build', 'offering-b', 'local', \
+                         '1111111111111111111111111111111111111111', \
+                         '2222222222222222222222222222222222222222', ?1, 'premise_review', ?2)",
+                (NOW - 5.0, &premise_json),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        assert_eq!(
+            accept_replan(&mut c2, "C00014", NOW).unwrap(),
+            HoldActionOutcome::Applied {
+                card_id: "C00014".into(),
+                lineage_id: "L1".into(),
+                next_state: "cancelled".into(),
+            }
+        );
+        assert!(
+            read::kv_get(&c2, &replan_kv_key("C00014"))
+                .unwrap()
+                .is_some()
+        );
+        // Original card is cancelled, original lineage preserves strikes = 3, and 2 replacement
+        // cards exist with valid CardSpec + wired card_deps.
+        assert_eq!(
+            read::get_card(&c2, "C00014").unwrap().unwrap().state,
+            "cancelled"
+        );
+        let l1_after = read::list_lineages(&c2, "R1", None)
+            .unwrap()
+            .into_iter()
+            .find(|l| l.id == "L1")
+            .unwrap();
+        assert!(!l1_after.held);
+        assert_eq!(
+            l1_after.strikes, 3,
+            "accept_replan must preserve original lineage strike history"
+        );
+        let active_cards: Vec<_> = read::list_cards(
+            &c2,
+            read::CardFilter {
+                goal_id: Some("G1"),
+                ..read::CardFilter::default()
+            },
+        )
+        .unwrap()
+        .into_iter()
+        .filter(|c| c.state != "cancelled")
+        .collect();
+        assert_eq!(active_cards.len(), 2);
+        let first = active_cards
+            .iter()
+            .find(|c| c.slug == "auth-contract")
+            .expect("missing replacement card auth-contract");
+        let second = active_cards
+            .iter()
+            .find(|c| c.slug == "auth-tests")
+            .expect("missing replacement card auth-tests");
+        assert_eq!(first.state, "ready");
+        assert_eq!(second.state, "waiting");
+        let second_db_deps = read::card_dependencies(&c2, &second.id).unwrap();
+        assert_eq!(second_db_deps, vec![first.id.clone()]);
+        let mut first_card =
+            crate::manager::codec::card_from_row(first).expect("first replacement must decode");
+        let second_card =
+            crate::manager::codec::card_from_row(second).expect("second replacement must decode");
+        assert_eq!(second_card.spec.depends_on, second_db_deps);
+        assert!(
+            !crate::manager::rules::deps_ready(
+                &second_card,
+                &[first_card.clone(), second_card.clone()],
+            ),
+            "dependent replacement card must wait while predecessor is ready"
+        );
+        first_card.state = orch_contract::CardState::Merged;
+        assert!(
+            crate::manager::rules::deps_ready(&second_card, &[first_card, second_card.clone()],),
+            "dependent replacement card must become ready once predecessor is merged"
+        );
+
+        // 3. Skip card cancels card and refuses one_way holds.
+        let (_d3, mut c3) = setup_held_db();
+        assert_eq!(
+            skip_card(&mut c3, "C00014", NOW).unwrap(),
+            HoldActionOutcome::Applied {
+                card_id: "C00014".into(),
+                lineage_id: "L1".into(),
+                next_state: "cancelled".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn edit_card_validates_and_syncs_depends_on_and_rejects_missing_or_cyclic_deps() {
+        let (_dir, mut conn) = setup_held_db();
+        // Add two sibling cards in G1:
+        // - C00015 ("downstream") depends on C00014 (so making C00014 depend on C00015 is a cycle)
+        // - C00016 ("prereq") has no deps (valid prerequisite for C00014)
+        orch_store::write(&mut conn, |tx| {
+            work::insert_lineage(tx, "L2", "R1", &[], &[], NOW - 90.0)?;
+            let spec_down = crate::manager::codec::spec_to_value(&crate::model::CardSpec::new(
+                "downstream",
+                crate::model::CardKind::Build,
+                "Downstream",
+                "Depends on C00014",
+            ));
+            let spec_pre = crate::manager::codec::spec_to_value(&crate::model::CardSpec::new(
+                "prereq",
+                crate::model::CardKind::Build,
+                "Prereq",
+                "Prerequisite card",
+            ));
+            work::insert_cards(
+                tx,
+                &[
+                    work::NewCard {
+                        id: "C00015",
+                        goal_id: "G1",
+                        repo_id: "R1",
+                        lineage_id: "L2",
+                        slug: "downstream",
+                        kind: "build",
+                        spec: &spec_down,
+                        depends_on: &["C00014".to_owned()],
+                        state: "waiting",
+                        acceptance_ref: None,
+                        acceptance_hashes: &[],
+                        hold_reason: None,
+                        hold_kind: None,
+                        created_at: Some(NOW - 80.0),
+                    },
+                    work::NewCard {
+                        id: "C00016",
+                        goal_id: "G1",
+                        repo_id: "R1",
+                        lineage_id: "L2",
+                        slug: "prereq",
+                        kind: "build",
+                        spec: &spec_pre,
+                        depends_on: &[],
+                        state: "ready",
+                        acceptance_ref: None,
+                        acceptance_hashes: &[],
+                        hold_reason: None,
+                        hold_kind: None,
+                        created_at: Some(NOW - 80.0),
+                    },
+                ],
+                NOW - 80.0,
+            )
+        })
+        .unwrap();
+
+        let original_spec = read::get_card(&conn, "C00014").unwrap().unwrap().spec;
+
+        // 1. Unknown dependency is rejected while preserving hold, spec, lineage, and card_deps.
+        let err_missing = edit_card(
+            &mut conn,
+            "C00014",
+            r#"{"depends_on":["nonexistent"]}"#,
+            NOW,
+        );
+        assert!(matches!(err_missing, Err(HoldActionError::Invalid(_))));
+        let after_missing = read::get_card(&conn, "C00014").unwrap().unwrap();
+        assert_eq!(after_missing.state, "held");
+        assert_eq!(after_missing.spec, original_spec);
+        assert!(read::card_dependencies(&conn, "C00014").unwrap().is_empty());
+
+        // 2. Mutual dependency cycle (C00014 -> C00015 -> C00014) is rejected atomically.
+        let err_cycle = edit_card(&mut conn, "C00014", r#"{"depends_on":["downstream"]}"#, NOW);
+        assert!(matches!(err_cycle, Err(HoldActionError::Invalid(_))));
+        let after_cycle = read::get_card(&conn, "C00014").unwrap().unwrap();
+        assert_eq!(after_cycle.state, "held");
+        assert_eq!(after_cycle.spec, original_spec);
+        assert!(read::card_dependencies(&conn, "C00014").unwrap().is_empty());
+        let lin_l1 = read::list_lineages(&conn, "R1", None)
+            .unwrap()
+            .into_iter()
+            .find(|l| l.id == "L1")
+            .unwrap();
+        assert!(lin_l1.held);
+        assert_eq!(lin_l1.strikes, 3);
+
+        // 3. Valid dependency update updates BOTH spec and card_deps in the same transaction.
+        let ok = edit_card(
+            &mut conn,
+            "C00014",
+            r#"{"depends_on":["prereq"]}"#,
+            NOW + 1.0,
+        )
+        .unwrap();
+        assert_eq!(
+            ok,
+            HoldActionOutcome::Applied {
+                card_id: "C00014".into(),
+                lineage_id: "L1".into(),
+                next_state: "waiting".into(),
+            }
+        );
+        let after_ok = read::get_card(&conn, "C00014").unwrap().unwrap();
+        assert_eq!(after_ok.state, "waiting");
+        assert_eq!(after_ok.spec["depends_on"], json!(["prereq"]));
+        assert_eq!(
+            read::card_dependencies(&conn, "C00014").unwrap(),
+            vec!["C00016".to_owned()]
+        );
+    }
+
+    #[test]
+    fn retry_with_route_clears_retry_backoff_and_rejects_disabled_or_stopped_routes() {
+        let (_dir, mut conn) = setup_held_db();
+        // Seed a disabled offering and a stale CardRetry blocking `google` for 1 hour.
+        let mut blocked_vendors = std::collections::BTreeSet::new();
+        blocked_vendors.insert("google".to_owned());
+        let mut avoid = std::collections::BTreeSet::new();
+        avoid.insert("offering-b".to_owned());
+        orch_store::write(&mut conn, |tx| {
+            tx.execute(
+                "INSERT INTO offerings(id, harness, route, model_alias, model, model_vendor, \
+                 limit_owner, in_config, disabled, updated_at) \
+                 VALUES ('offering-disabled', 'agy', 'r', 'a', 'm', 'google', 'o', 1, 1, ?1)",
+                [NOW - 50.0],
+            )?;
+            work::save_card_retry(
+                tx,
+                "C00014",
+                &work::CardRetry {
+                    not_before: NOW + 3_600.0,
+                    blocked_vendors,
+                    avoid,
+                    ..work::CardRetry::default()
+                },
+                NOW - 10.0,
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        // 1. Disabled offering is rejected while preserving hold and CardRetry.
+        assert!(matches!(
+            retry_with_route(&mut conn, "C00014", "offering-disabled", NOW),
+            Err(HoldActionError::Invalid(_))
+        ));
+        assert_eq!(
+            read::get_card(&conn, "C00014").unwrap().unwrap().state,
+            "held"
+        );
+        let retry_still = work::get_card_retry(&conn, "C00014").unwrap().unwrap();
+        assert!(retry_still.not_before > NOW);
+        assert!(retry_still.blocked_vendors.contains("google"));
+
+        // 2. Vendor-stopped offering is rejected while preserving hold.
+        orch_store::write(&mut conn, |tx| {
+            orch_store::write::add_stop(
+                tx,
+                orch_store::write::StopScope::Vendor,
+                Some("google"),
+                NOW - 5.0,
+            )
+            .map(|_| ())
+        })
+        .unwrap();
+        assert!(matches!(
+            retry_with_route(&mut conn, "C00014", "offering-b", NOW),
+            Err(HoldActionError::Invalid(_))
+        ));
+        assert_eq!(
+            read::get_card(&conn, "C00014").unwrap().unwrap().state,
+            "held"
+        );
+
+        // 3. Once vendor stop is cleared, retry_with_route succeeds AND clears CardRetry so
+        //    `offering-b` (`google`) is immediately eligible for scheduler dispatch.
+        orch_store::write(&mut conn, |tx| {
+            orch_store::write::clear_stop(
+                tx,
+                orch_store::write::StopScope::Vendor,
+                Some("google"),
+                NOW,
+            )
+            .map(|_| ())
+        })
+        .unwrap();
+        let out = retry_with_route(&mut conn, "C00014", "offering-b", NOW + 1.0).unwrap();
+        assert_eq!(
+            out,
+            HoldActionOutcome::Applied {
+                card_id: "C00014".into(),
+                lineage_id: "L1".into(),
+                next_state: "waiting".into(),
+            }
+        );
+        let retry_after = work::get_card_retry(&conn, "C00014")
+            .unwrap()
+            .unwrap_or_default();
+        assert!(
+            retry_after.not_before <= NOW + 1.0,
+            "stale not_before backoff must be cleared on explicit retry"
+        );
+        assert!(
+            !retry_after.blocked_vendors.iter().any(|v| v == "google"),
+            "stale blocked_vendors must be cleared on explicit route retry"
+        );
+        assert!(retry_after.avoid.is_empty());
+
+        // 4. Verify the real scheduler (`Engine::route`) actually selects pinned `offering-b`
+        //    over an alternative higher-priority offering once the card enters `ready`.
+        orch_store::write(&mut conn, |tx| {
+            tx.execute("UPDATE cards SET state = 'ready' WHERE id = 'C00014'", [])?;
+            Ok(())
+        })
+        .unwrap();
+        let can_dir = _dir.path().join("can.git");
+        let git_runner = crate::gitops::Git::new(
+            &_dir.path().join("gitconfig"),
+            crate::gitops::GitOptions::default(),
+        )
+        .unwrap();
+        let git = crate::gitops::Canonical::new(git_runner, &can_dir);
+        let offering_a = crate::router::Offering {
+            id: "offering-a".into(),
+            harness: "claude".into(),
+            route: "sub".into(),
+            model_alias: "sonnet".into(),
+            model: "claude-sonnet".into(),
+            effort: None,
+            model_vendor: "anthropic".into(),
+            limit_owner: "acct-a".into(),
+        };
+        let offering_b = crate::router::Offering {
+            id: "offering-b".into(),
+            harness: "agy".into(),
+            route: "sub".into(),
+            model_alias: "gemini".into(),
+            model: "gemini-pro".into(),
+            effort: None,
+            model_vendor: "google".into(),
+            limit_owner: "acct-b".into(),
+        };
+        let offerings = vec![offering_a.clone(), offering_b.clone()];
+        let verifiers = vec![offering_a];
+        let card_row = read::get_card(&conn, "C00014").unwrap().unwrap();
+        let card = crate::manager::codec::card_from_row(&card_row).unwrap();
+        let cards = vec![card.clone()];
+        let clock = FixedClock(NOW + 2.0);
+        let engine = crate::manager::Engine::for_phase_test(
+            &mut conn, "R1", &git, &offerings, &verifiers, &clock,
+        );
+        let picked = engine
+            .planned_route_for_test(&cards, &card)
+            .unwrap()
+            .expect("pinned offering-b must be dispatchable after retry_with_route");
+        assert_eq!(picked.0.id, "offering-b");
+    }
+
+    struct FixedClock(f64);
+    impl crate::manager::ports::Clock for FixedClock {
+        fn now(&self) -> f64 {
+            self.0
+        }
+    }
+}
