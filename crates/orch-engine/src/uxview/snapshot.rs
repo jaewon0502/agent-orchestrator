@@ -160,6 +160,7 @@ pub fn snapshot(
             })
         })
         .collect();
+    let pending_skills = crate::skills::pending_summary(conn)?;
     let todo = todo::board(&Inputs {
         stops: &stops,
         paused_since,
@@ -168,6 +169,7 @@ pub fn snapshot(
         cards: &shown_ids,
         pending_apply: facts.pending_apply.as_ref(),
         unread_briefings: unread_goal_briefings,
+        pending_skills,
     });
     let count = |states: &[CardState]| {
         i64::try_from(shown.iter().filter(|c| states.contains(&c.state)).count())

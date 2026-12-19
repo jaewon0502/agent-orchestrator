@@ -20,6 +20,7 @@ use orch_store::read::{CardRow, StopRow};
 use sha2::{Digest, Sha256};
 
 use super::{PendingApply, shown};
+use crate::skills::PendingSkillsSummary;
 
 /// The versions of the rows a manager run has shown (§27.4 `TodoItem.version`).
 ///
@@ -83,6 +84,7 @@ pub(super) struct Inputs<'a> {
     pub cards: &'a BTreeSet<&'a str>,
     pub pending_apply: Option<&'a PendingApply>,
     pub unread_briefings: Vec<UnreadBriefing<'a>>,
+    pub pending_skills: Option<PendingSkillsSummary>,
 }
 
 pub(super) fn board(inputs: &Inputs<'_>) -> TodoBoard {
@@ -149,6 +151,10 @@ pub(super) fn board(inputs: &Inputs<'_>) -> TodoBoard {
     let mut fyi_rows: BTreeMap<String, TodoItem> = BTreeMap::new();
     for briefing in &inputs.unread_briefings {
         let item = briefing_unread_row(briefing);
+        fyi_rows.entry(item.item_id.clone()).or_insert(item);
+    }
+    if let Some(skills) = inputs.pending_skills {
+        let item = skills_confirm_row(skills);
         fyi_rows.entry(item.item_id.clone()).or_insert(item);
     }
     let mut fyi: Vec<TodoItem> = fyi_rows.into_values().collect();
@@ -301,6 +307,56 @@ fn notice_row(n: &Notice) -> Option<TodoItem> {
         n.created_at,
         Vec::new(),
     ))
+}
+
+fn skills_confirm_row(summary: PendingSkillsSummary) -> TodoItem {
+    TodoItem {
+        item_id: item_id(TodoKind::SkillsConfirm, "scan"),
+        version: 0,
+        kind: TodoKind::SkillsConfirm,
+        urgency: Urgency::Fyi,
+        level: Level::Info,
+        target: None,
+        title: message(
+            MessageKey::TodoSkillsConfirmTitle,
+            &[
+                ("new", Scalar::Int(summary.new_count)),
+                ("changed", Scalar::Int(summary.changed_count)),
+            ],
+            Vec::new(),
+        ),
+        detail: None,
+        created_at: summary.created_at,
+        actions: vec![
+            ActionSpec {
+                action: None,
+                query: Some("skills".to_owned()),
+                copy: None,
+                key: "enter".to_owned(),
+                label: plain(MessageKey::ViewSkills),
+                human_only: false,
+                needs_confirm: false,
+                destructive: false,
+                params: Vec::new(),
+            },
+            ActionSpec {
+                action: Some(ActionKind::SkillsConfirm),
+                query: None,
+                copy: None,
+                key: "enter".to_owned(),
+                label: plain(MessageKey::ActionSkillsConfirmLabel),
+                human_only: false,
+                needs_confirm: false,
+                destructive: false,
+                params: Vec::new(),
+            },
+        ],
+        premise_report: None,
+        one_way: Vec::new(),
+        package: None,
+        proof: None,
+        control_apply: None,
+    }
 }
 
 fn briefing_unread_row(briefing: &UnreadBriefing<'_>) -> TodoItem {
