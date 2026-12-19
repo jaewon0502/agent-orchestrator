@@ -145,6 +145,11 @@ fn record_stop(paths: &StatePaths, conn: &mut Connection, now: f64) -> Result<bo
     Ok(true)
 }
 
+/// Minimum seconds between retrying a blocked `undo_goal_pending` landing-branch sync on
+/// ordinary ticks so a persistent source-repo block (e.g. checked-out/dirty/diverged branch)
+/// does not spawn git on every step.
+const UNDO_LANDING_RETRY_INTERVAL: f64 = 10.0;
+
 /// A foreground supervisor for one registered repository. The pool is
 /// deliberately dropped first and the installation lock last.
 pub struct Resident<'a, P> {
@@ -172,6 +177,8 @@ pub struct Resident<'a, P> {
     /// While set, dispatch stays blocked and subsequent `sync_lease` calls retry the pause
     /// write before advancing `facts.lease` to `LeaseState::Lost`.
     lease_loss_pause_pending: bool,
+    /// Earliest timestamp to retry a blocked `undo_goal_pending` landing-branch sync on ticks.
+    undo_landing_retry_after: Option<f64>,
     /// The human socket, once [`Resident::serve_humans`] bound it. Stopped before the lock
     /// goes.
     humans: Option<Humans>,
@@ -384,19 +391,20 @@ impl<'a, P: Pool> Resident<'a, P> {
                 left.push((card, attempt.id));
             }
         }
+        let mut undo_landing_retry_after = None;
         if orch_store::user_version(&conn)? >= 4 {
             // Reconcile pending undo reverts BEFORE `engine.recover()` so `settle_committing`
             // never mistakes a `revert_of` committing row for an ordinary card merge.
-            let _ = crate::manager::undo::recover_pending_reverts(
-                &mut conn,
-                repo,
-                &git.path,
-                clock.now(),
-            )
-            .map_err(|err| match err {
-                crate::manager::undo::UndoError::Store(e) => Error::Store(e),
-                _ => Error::Invalid("cannot recover pending undo reverts"),
-            })?;
+            let now = clock.now();
+            let recovered =
+                crate::manager::undo::recover_pending_reverts(&mut conn, repo, &git.path, now)
+                    .map_err(|err| match err {
+                        crate::manager::undo::UndoError::Store(e) => Error::Store(e),
+                        _ => Error::Invalid("cannot recover pending undo reverts"),
+                    })?;
+            if !recovered.blocked_landing_sync_goals.is_empty() {
+                undo_landing_retry_after = Some(now + UNDO_LANDING_RETRY_INTERVAL);
+            }
         }
         let mut engine = Engine::for_phase(&mut conn, repo, &git, &[], None, clock);
         // No worker is left in these directories: keep them for inspection and sweep them
@@ -424,6 +432,7 @@ impl<'a, P: Pool> Resident<'a, P> {
             binding_retry: BTreeMap::new(),
             stopping,
             lease_loss_pause_pending: false,
+            undo_landing_retry_after,
             humans: None,
             pgids: BTreeMap::new(),
             groups: Groups::default(),
@@ -752,7 +761,10 @@ impl<'a, P: Pool> Resident<'a, P> {
                 Step::Draining
             });
         }
-        if orch_store::user_version(&self.conn)? >= 4 {
+        if orch_store::user_version(&self.conn)? >= 4
+            && (!work::get_committing(&self.conn, Some(&self.repo))?.is_empty()
+                || self.undo_landing_retry_after.is_none_or(|at| now >= at))
+        {
             let recovered = crate::manager::undo::recover_pending_reverts(
                 &mut self.conn,
                 &self.repo,
@@ -763,6 +775,11 @@ impl<'a, P: Pool> Resident<'a, P> {
                 crate::manager::undo::UndoError::Store(e) => Error::Store(e),
                 _ => Error::Invalid("cannot recover pending undo reverts"),
             })?;
+            if recovered.blocked_landing_sync_goals.is_empty() {
+                self.undo_landing_retry_after = None;
+            } else {
+                self.undo_landing_retry_after = Some(now + UNDO_LANDING_RETRY_INTERVAL);
+            }
             changed |= !recovered.finalized_merge_ids.is_empty()
                 || !recovered.abandoned_merge_ids.is_empty()
                 || !recovered.synced_landing_goals.is_empty();
@@ -2209,19 +2226,66 @@ mod tests {
         };
         assert_eq!(pending_count(&db)?, 1);
 
-        // Open `Resident` while the lock is STILL held so `Resident::open` cannot sync it yet.
+        // Open `Resident` while the lock is STILL held so `Resident::open` cannot sync it yet,
+        // and sets the initial retry backoff interval.
+        struct StepClock(std::cell::Cell<f64>);
+        impl Clock for StepClock {
+            fn now(&self) -> f64 {
+                self.0.get()
+            }
+        }
+        let clock = StepClock(std::cell::Cell::new(120.0));
         let python = PathBuf::from("/usr/bin/python3");
         let mut measure = roomy;
-        let mut resident =
-            Resident::open(&paths, "R1", &python, Seats::default(), &mut measure, &At)?;
+        let mut resident = Resident::open(
+            &paths,
+            "R1",
+            &python,
+            Seats::default(),
+            &mut measure,
+            &clock,
+        )?;
         assert!(work::get_committing(&resident.conn, Some("R1"))?.is_empty());
         assert_eq!(pending_count(&resident.conn)?, 1);
+        assert_eq!(
+            resident.undo_landing_retry_after,
+            Some(120.0 + UNDO_LANDING_RETRY_INTERVAL)
+        );
 
-        // Release the lock and run one ordinary `Resident::step`: `tick` must retry and finish.
-        std::fs::remove_file(&lock_path)?;
+        // Advance G3 to `briefing` while landing sync is still blocked; repeated ticks (both
+        // inside and past the retry interval) must NOT overwrite `briefing` back to `running`.
+        orch_store::write(&mut resident.conn, |tx| {
+            orch_store::v4::set_goal_phase(tx, "G3", "briefing", 121.0)
+        })?;
+        let goal_phase = |c: &Connection| {
+            c.query_row::<String, _, _>("SELECT phase FROM goals WHERE id = 'G3'", [], |r| r.get(0))
+        };
         let mut judge = Nothing::default();
-        assert_eq!(resident.step(&mut judge)?, Step::Progress);
+        clock.0.set(122.0);
+        assert_eq!(resident.step(&mut judge)?, Step::Idle);
+        assert_eq!(goal_phase(&resident.conn)?, "briefing");
 
+        clock.0.set(131.0);
+        assert_eq!(resident.step(&mut judge)?, Step::Idle);
+        assert_eq!(goal_phase(&resident.conn)?, "briefing");
+        assert_eq!(
+            resident.undo_landing_retry_after,
+            Some(131.0 + UNDO_LANDING_RETRY_INTERVAL)
+        );
+        assert_eq!(pending_count(&resident.conn)?, 1);
+
+        // Release the lock: inside the backoff interval `tick` stays throttled (no git spawn),
+        // then once the interval elapses one ordinary `step` finishes the sync while preserving
+        // G3's `briefing` phase.
+        std::fs::remove_file(&lock_path)?;
+        clock.0.set(135.0);
+        assert_eq!(resident.step(&mut judge)?, Step::Idle);
+        assert_eq!(pending_count(&resident.conn)?, 1);
+
+        clock.0.set(131.0 + UNDO_LANDING_RETRY_INTERVAL);
+        assert_eq!(resident.step(&mut judge)?, Step::Progress);
+        assert_eq!(goal_phase(&resident.conn)?, "briefing");
+        assert_eq!(resident.undo_landing_retry_after, None);
         assert_eq!(pending_count(&resident.conn)?, 0);
         let canonical_main = git.rev_parse("refs/heads/main")?;
         let src_branch_out = std::process::Command::new("git")
