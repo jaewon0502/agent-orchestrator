@@ -19,6 +19,7 @@ use std::process::{Command, Stdio};
 use orch_contract::{DiffFile, DiffView, DisplayText, TextOrigin};
 
 use crate::clean::strip_controls;
+use crate::gitops::TRANSPORT_ENV;
 use crate::redact::redact;
 
 /// Maximum files included in a [`DiffView`].
@@ -523,7 +524,8 @@ fn git_cmd(repo: &Path) -> Command {
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null");
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .envs(TRANSPORT_ENV.iter().copied());
     cmd.arg("-C").arg(repo).args([
         "-c",
         "core.hooksPath=/dev/null",
@@ -893,5 +895,24 @@ mod tests {
                 removed: 1,
             }
         );
+    }
+
+    #[test]
+    fn a_canonical_config_cannot_make_a_read_run_a_program() {
+        use crate::gitops::lure::{Lure, bare};
+        for lure in Lure::ALL {
+            let l = bare(lure);
+            l.check_site(
+                || {
+                    let head = resolve_commit(&l.repo, "refs/remotes/origin/HEAD");
+                    assert!(head.is_err(), "{lure:?}");
+                },
+                || {
+                    let mut cmd = git_cmd(&l.repo);
+                    cmd.args(["rev-parse", "--verify", "refs/remotes/origin/HEAD^{commit}"]);
+                    cmd
+                },
+            );
+        }
     }
 }

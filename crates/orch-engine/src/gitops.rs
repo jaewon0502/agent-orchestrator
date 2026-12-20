@@ -20,6 +20,8 @@ mod blobhash;
 mod canonical;
 mod check;
 mod lock;
+#[cfg(test)]
+pub(crate) mod lure;
 mod runner;
 mod stream;
 mod worktree;
@@ -51,7 +53,8 @@ pub use lock::{
 };
 pub use runner::{
     DEFAULT_PATH, DEFAULT_TIMEOUT, Git, GitError, GitNote, GitOptions, GitResult, GitSetupError,
-    KILL_WAIT, Run, SAFE_CONFIG, SLOW_TIMEOUT, STDERR_TAIL_CHARS, display_args, fmt_g,
+    KILL_WAIT, Run, SAFE_CONFIG, SLOW_TIMEOUT, STDERR_TAIL_CHARS, TRANSPORT_ENV, display_args,
+    fmt_g,
 };
 
 /// The glob is not a repo-relative glob of this dialect.

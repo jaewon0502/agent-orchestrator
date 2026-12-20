@@ -15,6 +15,8 @@ use std::process::{Command, Stdio};
 use orch_contract::LandingTarget;
 use orch_contract::ids::{Kind, format_id, parse_id};
 
+use crate::gitops::TRANSPORT_ENV;
+
 const ZERO_OID: &str = "0000000000000000000000000000000000000000";
 
 /// Why a requested `main` landing fell back to a branch landing (`orch/<goal_id>`).
@@ -429,7 +431,8 @@ fn build_git_cmd(dir: &Path, read_only: bool, args: &[&str]) -> Command {
         .env("LC_ALL", "C")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null");
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .envs(TRANSPORT_ENV.iter().copied());
     if read_only {
         cmd.env("GIT_OPTIONAL_LOCKS", "0");
     }
@@ -1087,5 +1090,27 @@ mod tests {
         );
         assert!(is_symbolic_ref(&repos.source, "refs/heads/main-alias"));
         assert!(!worktree_is_dirty(&repos.source).unwrap());
+    }
+
+    #[test]
+    fn a_source_repo_config_cannot_make_a_read_run_a_program() {
+        use crate::gitops::lure::{Lure, work_tree};
+        let read = [
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "refs/remotes/origin/HEAD^{commit}",
+        ];
+        for lure in Lure::ALL {
+            let l = work_tree(lure);
+            l.check_site(
+                || {
+                    let head = resolve_ref_commit(&l.repo, "refs/remotes/origin/HEAD");
+                    assert_eq!(head, None, "{lure:?}");
+                    assert!(worktree_is_dirty(&l.repo).is_err(), "{lure:?}");
+                },
+                || build_git_cmd(&l.repo, true, &read),
+            );
+        }
     }
 }
