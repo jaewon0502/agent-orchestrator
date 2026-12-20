@@ -1,8 +1,8 @@
 //! Home subscription with an independent emergency stop. Only the transport can renew a lease.
 //! No terminal input or draw call is required to drive this loop (DESIGN.md §27.6).
 use super::{
-    Diagnosis, EngineLink, ExitChoice, FeedbackUpdate, LinkAccess, LinkError, LivePeek, Sync,
-    feedback::FeedbackLog,
+    Diagnosis, EngineLink, ExitChoice, FeedbackUpdate, InputFrame, LinkAccess, LinkError, LivePeek,
+    Sync, feedback::FeedbackLog,
 };
 use crate::state::StreamId;
 use orch_client::{ClientError, EngineClient};
@@ -262,19 +262,26 @@ pub struct ForegroundFrame {
     pub snapshot: Arc<Snapshot>,
     stream: StreamId,
     access: LinkAccess,
+    input: InputFrame,
     challenge: Option<Arc<ConfirmChallenge>>,
     feedback: FeedbackLog,
 }
 
 impl ForegroundFrame {
+    /// Use with `Context::from_frame` for input on this drawing. Holding the
+    /// frame does not keep a previous subscription or permission alive.
+    pub fn input(&self) -> &InputFrame {
+        &self.input
+    }
+
     /// A read-only handshake can still supply a visible snapshot.
     pub fn writable(&self) -> bool {
-        matches!(self.access, LinkAccess::Operate { .. })
+        self.input.writable()
     }
 
     /// The emergency stop can be available even when other controls are disabled.
     pub fn can_stop(&self) -> bool {
-        self.access.permits(ActionKind::Stop)
+        self.input.can_stop()
     }
 
     /// Draw the dialog from this value. A row event can already have invalidated
@@ -304,6 +311,23 @@ pub struct ForegroundWatch {
 }
 
 impl ForegroundWatch {
+    /// Open an existing human socket on the connection task before entering
+    /// the terminal. Only the acknowledged lease on this socket is renewed.
+    #[cfg(unix)]
+    pub fn connect_socket(path: impl Into<std::path::PathBuf>) -> Result<Self, LinkError> {
+        use orch_client::{SocketAccess, SocketClient};
+        let client = SocketClient::foreground(path);
+        let mut link = EngineLink::new(client).with_access(|client| match client.access() {
+            Some(SocketAccess::Operate) => LinkAccess::Operate {
+                leased: client.has_lease(),
+            },
+            Some(SocketAccess::StopOnly) => LinkAccess::StopOnly,
+            _ => LinkAccess::ReadOnly,
+        });
+        link.connect()?;
+        link.watch_foreground(SocketClient::renew_lease)
+    }
+
     /// Wake the subscription task without waiting for a redraw or the next poll.
     /// The receiver reports the engine's answer, not just that the request was queued.
     /// The stop runs next, before every queued request, and is still sent if the handle is
@@ -334,6 +358,24 @@ impl ForegroundWatch {
         }
         let stream = self.latest_frame().map_err(|_| LinkError::Offline)?.stream;
         self.request(|reply| Command::Act(stream, Box::new(request), reply))
+    }
+
+    /// Admit terminal input only against the exact frame used to draw it.
+    /// Row versions and snapshot expectations still belong to the request.
+    pub fn act_from_frame(
+        &self,
+        displayed: &ForegroundFrame,
+        request: ActionRequest,
+    ) -> Result<mpsc::Receiver<Answer>, LinkError> {
+        if dedicated(&request) {
+            return Err(LinkError::InvalidAction);
+        }
+        if !displayed.access.permits(request.action) {
+            return Err(LinkError::ReadOnly);
+        }
+        self.request_from(Some(displayed), |reply| {
+            Command::Act(displayed.stream.clone(), Box::new(request), reply)
+        })
     }
 
     /// `EngineLink::confirm`: the displayed challenge, once, before `now` reaches its expiry.
@@ -405,11 +447,27 @@ impl ForegroundWatch {
         &self,
         command: impl FnOnce(Reply<T>) -> Command,
     ) -> Result<mpsc::Receiver<Result<T, LinkError>>, LinkError> {
+        self.request_from(None, command)
+    }
+
+    fn request_from<T>(
+        &self,
+        displayed: Option<&ForegroundFrame>,
+        command: impl FnOnce(Reply<T>) -> Command,
+    ) -> Result<mpsc::Receiver<Result<T, LinkError>>, LinkError> {
         let (reply, answer) = mpsc::channel();
         let command = command(reply);
         // Serialize admission with publication of a restricted frame and revocation
         // of older queued writes. No engine I/O takes place under either lock.
         let latest = self.latest.lock().map_err(|_| LinkError::Protocol)?;
+        if let Some(shown) = displayed {
+            let current = latest.as_ref().map_err(|_| LinkError::Offline)?;
+            // Publication replaces the Arc even when a reconnect reuses the
+            // sequence number. Accepted stops keep their normal queue policy.
+            if !shown.can_stop() || !Arc::ptr_eq(&shown.snapshot, &current.snapshot) {
+                return Err(LinkError::InvalidAction);
+            }
+        }
         if latest
             .as_ref()
             .is_ok_and(|frame| command.denied(frame.access))
@@ -452,6 +510,7 @@ impl<C: EngineClient + Send + 'static> EngineLink<C> {
             stream: self.state.as_ref().ok_or(LinkError::Offline)?.stream_id(),
             access,
             challenge: self.pending_for(&grant).map(|p| Arc::clone(&p.challenge)),
+            input: self.input_for(access, grant, None),
             feedback: self.feedback.clone(),
         })
     }
@@ -471,6 +530,7 @@ impl<C: EngineClient + Send + 'static> EngineLink<C> {
         };
         same_challenge
             && access == shown.access
+            && shown.input.same_grant(&grant)
             && self.on_stream(&shown.stream)
             && self.snapshot().is_some_and(|s| s.seq == shown.snapshot.seq)
             && Arc::ptr_eq(&self.feedback.0, &shown.feedback.0)
