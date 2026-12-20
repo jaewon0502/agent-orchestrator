@@ -391,3 +391,131 @@ fn diagnosis_checks_test_names_even_in_later_attempts() {
         assert!(link.client_mut().requests().is_empty());
     }
 }
+
+#[test]
+fn a_blocked_card_opens_the_workspace_from_its_diagnosis() {
+    let mut mock = MockEngine::load("hold_blocked").unwrap();
+    mock.play_to_end().unwrap();
+    let mut link = EngineLink::new(mock);
+    link.connect().unwrap();
+    let item = link
+        .snapshot()
+        .unwrap()
+        .todo
+        .decide_now
+        .iter()
+        .find(|i| i.item_id == "unhold:C00012")
+        .unwrap()
+        .clone();
+    let diagnosis = link.diagnosis(&item).unwrap();
+    let reply = link
+        .act_on_diagnosis(
+            "open".into(),
+            &diagnosis,
+            P::HoldOpenWorkspace {
+                card_id: diagnosis.report().card_id.clone(),
+            },
+        )
+        .unwrap();
+    assert_eq!(reply.status, ActionStatus::Done);
+    assert!(
+        matches!(reply.result, Some(orch_contract::ActionResult::WorkspacePath { path })
+        if path == "/work/orch-state/human/C00012")
+    );
+}
+
+#[test]
+fn workspace_reply_requires_a_usable_path_only_on_success() {
+    let workspace = |path: &str| json!({"kind":"workspace_path","path":path});
+    for (status, result, valid) in [
+        ("done", workspace("/work/state/human/C00011"), true),
+        ("done", Value::Null, false),
+        ("done", workspace("relative"), false),
+        ("done", workspace("/work/../other"), false),
+        ("done", workspace("/work/dir\nname"), false),
+        ("rejected", workspace("/work/state/human/C00011"), false),
+        ("stale", Value::Null, true),
+        ("rejected", Value::Null, true),
+    ] {
+        let mut data = scenario();
+        offer(&mut data, "hold_open_workspace", false);
+        data["responses"][0]["response"] = json!({"request_id":"","status":status,"result":result});
+        let (mut link, item) = connected(&data);
+        let reply = link.act(&row_request(
+            &item,
+            P::HoldOpenWorkspace {
+                card_id: CARD.into(),
+            },
+        ));
+        if valid {
+            assert_eq!(reply.unwrap().status.as_str(), status);
+        } else {
+            assert_eq!(reply, Err(LinkError::Protocol), "{status} {result}");
+            assert!(link.snapshot().is_none());
+        }
+        assert_eq!(link.client_mut().requests().len(), 1);
+    }
+}
+
+#[test]
+fn retry_rejects_an_error_in_the_prompt_or_the_confirmation() {
+    for step in [0, 2] {
+        let mut data = scenario();
+        data["responses"][step]["response"]["error"] =
+            json!({"code":"refused","message":{"key":"error.refused"}});
+        let (mut link, item) = connected(&data);
+        let diagnosis = link.diagnosis(&item).unwrap();
+        let reply = link.act_on_diagnosis("retry".into(), &diagnosis, route(CARD, ROUTE));
+        let result = if step == 0 {
+            reply
+        } else {
+            let ch = reply.unwrap().challenge.unwrap();
+            let now = link.snapshot().unwrap().at;
+            link.confirm(&ch.challenge_id, "ok".into(), now)
+        };
+        assert_eq!(result, Err(LinkError::Protocol));
+        assert!(link.challenge().is_none());
+        assert!(link.snapshot().is_none());
+        assert_eq!(
+            link.client_mut().requests().len(),
+            if step == 0 { 1 } else { 2 }
+        );
+    }
+}
+
+#[test]
+fn violations_belong_to_card_edits_but_not_workspace_completion() {
+    for (op, params) in [
+        (
+            "hold_edit_card",
+            P::HoldEditCard {
+                card_id: CARD.into(),
+                card_json: "{}".into(),
+            },
+        ),
+        (
+            "hold_workspace_done",
+            P::HoldWorkspaceDone {
+                card_id: CARD.into(),
+            },
+        ),
+    ] {
+        let mut data = scenario();
+        offer(&mut data, op, true);
+        data["responses"][2]["response"] = json!({"request_id":"","status":"rejected",
+            "result":{"kind":"violations","violations":[]}});
+        let (mut link, item) = connected(&data);
+        let ch = link
+            .act(&row_request(&item, params))
+            .unwrap()
+            .challenge
+            .unwrap();
+        let now = link.snapshot().unwrap().at;
+        let result = link.confirm(&ch.challenge_id, "ok".into(), now);
+        if op == "hold_edit_card" {
+            assert_eq!(result.unwrap().status, ActionStatus::Rejected);
+        } else {
+            assert_eq!(result, Err(LinkError::Protocol));
+        }
+    }
+}
