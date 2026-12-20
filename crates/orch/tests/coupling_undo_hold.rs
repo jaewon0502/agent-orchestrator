@@ -1650,47 +1650,40 @@ fn plain_board_runs_configured_repo_profile_undo_checks_without_custom_hook() {
     assert_eq!(refused_resp.error.unwrap().code, "refused");
     assert_eq!(run_git(&can, &["rev-parse", "refs/heads/main"]), c2_sha);
 
-    let set_verification = |smoke_cmd: &str, full_cmd: &str, timeout_s: u64| {
+    let fake_pytest_dir = eng.root.join("fake-pytest");
+    private_dir(&fake_pytest_dir);
+    let write_fake_pytest = |name: &str, cond_cmd: &str| -> Vec<String> {
+        let script_path = fake_pytest_dir.join(name);
+        let script = format!(
+            "#!/bin/sh\n\
+             out=''\n\
+             for a in \"$@\"; do\n\
+               case \"$a\" in\n\
+                 --junitxml=*) out=\"${{a#--junitxml=}}\" ;;\n\
+               esac\n\
+             done\n\
+             test -n \"$out\" || exit 2\n\
+             if {cond_cmd}; then\n\
+               cat <<'EOF' > \"$out\"\n\
+<testsuite name=\"pytest\" tests=\"1\" errors=\"0\" failures=\"0\" skipped=\"0\"><testcase classname=\"test_undo\" file=\"test_undo.py\" name=\"test_ok\"/></testsuite>\n\
+EOF\n\
+               exit 0\n\
+             else\n\
+               cat <<'EOF' > \"$out\"\n\
+<testsuite name=\"pytest\" tests=\"1\" errors=\"0\" failures=\"1\" skipped=\"0\"><testcase classname=\"test_undo\" file=\"test_undo.py\" name=\"test_ok\"><failure message=\"cond\">cond</failure></testcase></testsuite>\n\
+EOF\n\
+               exit 1\n\
+             fi\n"
+        );
+        fs::write(&script_path, script).unwrap();
+        vec![
+            "/bin/sh".to_owned(),
+            script_path.to_string_lossy().into_owned(),
+        ]
+    };
+
+    let set_verification_json = |verification: serde_json::Value| {
         let mut rw = orch_store::open(&eng.db_path).unwrap();
-        let verification = json!({
-            "spec_version": 1,
-            "checks": [
-                {
-                    "kind": "smoke_cli",
-                    "check_id": "smoke_revert",
-                    "command": {
-                        "argv": ["/bin/sh", "-c", smoke_cmd],
-                        "cwd": ".",
-                        "env": [],
-                        "timeout_s": timeout_s,
-                        "display": "smoke"
-                    },
-                    "stdin": null,
-                    "expect_exit": 0,
-                    "stdout_contains": [],
-                    "stdout_json_keys": []
-                },
-                {
-                    "kind": "junit",
-                    "check_id": "full_revert",
-                    "runner": "custom",
-                    "argv": ["/bin/sh", "-c", full_cmd],
-                    "expect": { "tests_min": 0, "failed": 0, "skipped": 0 },
-                    "scope": "full"
-                }
-            ],
-            "seed_check": "smoke_revert",
-            "full_test": ["full_revert"],
-            "m1_checks": ["smoke_revert"],
-            "network": "none",
-            "gpu": "none",
-            "metric_scoring": "local",
-            "proofs": [],
-            "red_on_base": {},
-            "feature_map_checks": { "areas": [] },
-            "ratchet": null,
-            "hash": "sha256:test"
-        });
         orch_store::write(&mut rw, |tx| {
             orch_store::v4::upsert_repo_profile(
                 tx,
@@ -1717,8 +1710,78 @@ fn plain_board_runs_configured_repo_profile_undo_checks_without_custom_hook() {
         .unwrap();
     };
 
-    // 2. Failing deterministic check in `repo_profiles.verification` aborts undo cleanly (`conflict`).
-    set_verification("test -f missing_file.txt", "true", 30);
+    let set_verification = |smoke_cmd: &str, full_argv: Vec<String>, timeout_s: u64| {
+        set_verification_json(json!({
+            "spec_version": 1,
+            "checks": [
+                {
+                    "kind": "smoke_cli",
+                    "check_id": "smoke_revert",
+                    "command": {
+                        "argv": ["/bin/sh", "-c", smoke_cmd],
+                        "cwd": ".",
+                        "env": [],
+                        "timeout_s": timeout_s,
+                        "display": "smoke"
+                    },
+                    "stdin": null,
+                    "expect_exit": 0,
+                    "stdout_contains": [],
+                    "stdout_json_keys": ["ok"]
+                },
+                {
+                    "kind": "junit",
+                    "check_id": "full_revert",
+                    "runner": "pytest",
+                    "argv": full_argv,
+                    "expect": { "tests_min": 1, "failed": 0, "skipped": 0 },
+                    "scope": "full"
+                }
+            ],
+            "seed_check": "smoke_revert",
+            "full_test": ["full_revert"],
+            "m1_checks": ["smoke_revert"],
+            "network": "none",
+            "gpu": "none",
+            "metric_scoring": "local",
+            "proofs": [],
+            "red_on_base": {},
+            "feature_map_checks": { "areas": [] },
+            "ratchet": null,
+            "hash": "sha256:test"
+        }));
+    };
+
+    let db_undo_snapshot = |goal_id: &str, card_id: &str| -> (String, String, i64) {
+        let ro = orch_store::open_read_only(&eng.db_path).unwrap();
+        let goal_state: String = ro
+            .query_row("SELECT state FROM goals WHERE id = ?1", [goal_id], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let card_state: String = ro
+            .query_row("SELECT state FROM cards WHERE id = ?1", [card_id], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let revert_count: i64 = ro
+            .query_row(
+                "SELECT COUNT(*) FROM merges WHERE revert_of IS NOT NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        (goal_state, card_state, revert_count)
+    };
+
+    // 2. Failing deterministic check in `repo_profiles.verification` aborts undo cleanly (`conflict`),
+    //    leaving canonical `main` and DB rows untouched.
+    let g2_before = db_undo_snapshot("G2", "C00002");
+    set_verification(
+        "test -f missing_file.txt && printf '{\"ok\":true}'",
+        vec!["/usr/bin/true".to_owned()],
+        30,
+    );
     let m_fail = link
         .act(&ActionRequest {
             request_id: "plain-undo-fail".to_owned(),
@@ -1751,10 +1814,52 @@ fn plain_board_runs_configured_repo_profile_undo_checks_without_custom_hook() {
     assert_eq!(fail_resp.status, ActionStatus::Rejected);
     assert_eq!(fail_resp.error.unwrap().code, "conflict");
     assert_eq!(run_git(&can, &["rev-parse", "refs/heads/main"]), c2_sha);
+    assert_eq!(db_undo_snapshot("G2", "C00002"), g2_before);
+
+    // 2a. `smoke_cli` exiting 0 with missing `stdout_json_keys` (`{}`) must also fail closed
+    //     without moving canonical `main` or mutating DB state.
+    set_verification("printf '{}'", vec!["/usr/bin/true".to_owned()], 30);
+    let m_bad_json = link
+        .act(&ActionRequest {
+            request_id: "plain-undo-bad-json".to_owned(),
+            action: ActionKind::UndoLastMerge,
+            item_id: None,
+            target: Some(TargetRef {
+                kind: Kind::Goal,
+                id: "G2".to_owned(),
+            }),
+            params: ActionParams::UndoLastMerge {
+                goal_id: Some("G2".to_owned()),
+                repo_id: None,
+            },
+            expect: Expect {
+                snapshot_seq: None,
+                item_version: None,
+                blueprint: None,
+                merge_id: Some("M2".to_owned()),
+            },
+        })
+        .unwrap();
+    assert_eq!(m_bad_json.status, ActionStatus::NeedsConfirm);
+    let bad_json_resp = link
+        .confirm(
+            &m_bad_json.challenge.unwrap().challenge_id,
+            "plain-undo-bad-json-ok".into(),
+            NOW + 1.2,
+        )
+        .unwrap();
+    assert_eq!(bad_json_resp.status, ActionStatus::Rejected);
+    assert_eq!(bad_json_resp.error.unwrap().code, "conflict");
+    assert_eq!(run_git(&can, &["rev-parse", "refs/heads/main"]), c2_sha);
+    assert_eq!(db_undo_snapshot("G2", "C00002"), g2_before);
 
     // 2b. Timed-out check with a grandchild holding stdout open must kill the process group and
     //     return `conflict` promptly without stalling the manager socket thread.
-    set_verification("sleep 600 & exec sleep 600", "true", 1);
+    set_verification(
+        "sleep 600 & exec sleep 600",
+        vec!["/usr/bin/true".to_owned()],
+        1,
+    );
     let m_timeout = link
         .act(&ActionRequest {
             request_id: "plain-undo-timeout".to_owned(),
@@ -1793,12 +1898,14 @@ fn plain_board_runs_configured_repo_profile_undo_checks_without_custom_hook() {
         t0.elapsed()
     );
     assert_eq!(run_git(&can, &["rev-parse", "refs/heads/main"]), c2_sha);
+    assert_eq!(db_undo_snapshot("G2", "C00002"), g2_before);
 
-    // 3. Passing smoke check + failing full-only check succeeds on `TreeUnchanged` (`UndoLastMerge`
-    //    on latest merge M2 skips the `Full`-only check and commits the revert).
+    // 3. Passing smoke check (including `stdout_json_keys`) + failing full-only check succeeds on
+    //    `TreeUnchanged` (`UndoLastMerge` on latest merge M2 skips the `Full`-only check).
+    let fail_full_pytest = write_fake_pytest("fail_full.sh", "test -f only_when_tree_changed.txt");
     set_verification(
-        "test -f a.txt && test ! -f b.txt",
-        "test -f only_when_tree_changed.txt",
+        "test -f a.txt && test ! -f b.txt && printf '{\"ok\":true}'",
+        fail_full_pytest.clone(),
         30,
     );
     let m_ok = link
@@ -1848,9 +1955,130 @@ fn plain_board_runs_configured_repo_profile_undo_checks_without_custom_hook() {
     run_git(&work3, &["commit", "-m", "later commit c"]);
     run_git(&work3, &["push", "origin", "main"]);
     let c3_sha = run_git(&can, &["rev-parse", "refs/heads/main"]);
+    let g1_before = db_undo_snapshot("G1", "C00001");
 
-    // 4a. Because `full_revert` checks `only_when_tree_changed.txt`, `TreeChanged` fails (`conflict`).
-    set_verification("test ! -f a.txt", "test -f only_when_tree_changed.txt", 30);
+    // 4a. Unsupported `artifact` check in `full_test` fails closed under `TreeChanged` (`conflict`),
+    //     leaving canonical `main` and DB rows unchanged.
+    set_verification_json(json!({
+        "spec_version": 1,
+        "checks": [
+            {
+                "kind": "smoke_cli",
+                "check_id": "smoke_revert",
+                "command": {
+                    "argv": ["/bin/sh", "-c", "test ! -f a.txt && printf '{\"ok\":true}'"],
+                    "cwd": ".",
+                    "env": [],
+                    "timeout_s": 30,
+                    "display": "smoke"
+                },
+                "stdin": null,
+                "expect_exit": 0,
+                "stdout_contains": [],
+                "stdout_json_keys": ["ok"]
+            },
+            {
+                "kind": "artifact",
+                "check_id": "full_revert",
+                "produce": null,
+                "path_glob": "absent.csv",
+                "format": "csv",
+                "columns": [],
+                "rows_min": 1,
+                "size_max_mb": 10
+            }
+        ],
+        "seed_check": "smoke_revert",
+        "full_test": ["full_revert"],
+        "m1_checks": ["smoke_revert"],
+        "network": "none",
+        "gpu": "none",
+        "metric_scoring": "local",
+        "proofs": [],
+        "red_on_base": {},
+        "feature_map_checks": { "areas": [] },
+        "ratchet": null,
+        "hash": "sha256:test"
+    }));
+    let m_g1_art = link
+        .act(&ActionRequest {
+            request_id: "plain-undo-g1-artifact".to_owned(),
+            action: ActionKind::UndoGoal,
+            item_id: None,
+            target: Some(TargetRef {
+                kind: Kind::Goal,
+                id: "G1".to_owned(),
+            }),
+            params: ActionParams::UndoGoal {
+                goal_id: "G1".to_owned(),
+            },
+            expect: Expect {
+                snapshot_seq: None,
+                item_version: None,
+                blueprint: None,
+                merge_id: None,
+            },
+        })
+        .unwrap();
+    assert_eq!(m_g1_art.status, ActionStatus::NeedsConfirm);
+    let g1_art_resp = link
+        .confirm(
+            &m_g1_art.challenge.unwrap().challenge_id,
+            "plain-undo-g1-artifact-ok".into(),
+            NOW + 2.5,
+        )
+        .unwrap();
+    assert_eq!(g1_art_resp.status, ActionStatus::Rejected);
+    assert_eq!(g1_art_resp.error.unwrap().code, "conflict");
+    assert_eq!(run_git(&can, &["rev-parse", "refs/heads/main"]), c3_sha);
+    assert_eq!(db_undo_snapshot("G1", "C00001"), g1_before);
+
+    // 4b. `junit` check exiting 0 without writing any JUnit report (`/usr/bin/true`) fails closed
+    //     under `TreeChanged` (`conflict`), leaving canonical `main` and DB rows unchanged.
+    set_verification(
+        "test ! -f a.txt && printf '{\"ok\":true}'",
+        vec!["/usr/bin/true".to_owned()],
+        30,
+    );
+    let m_g1_nojunit = link
+        .act(&ActionRequest {
+            request_id: "plain-undo-g1-nojunit".to_owned(),
+            action: ActionKind::UndoGoal,
+            item_id: None,
+            target: Some(TargetRef {
+                kind: Kind::Goal,
+                id: "G1".to_owned(),
+            }),
+            params: ActionParams::UndoGoal {
+                goal_id: "G1".to_owned(),
+            },
+            expect: Expect {
+                snapshot_seq: None,
+                item_version: None,
+                blueprint: None,
+                merge_id: None,
+            },
+        })
+        .unwrap();
+    assert_eq!(m_g1_nojunit.status, ActionStatus::NeedsConfirm);
+    let g1_nojunit_resp = link
+        .confirm(
+            &m_g1_nojunit.challenge.unwrap().challenge_id,
+            "plain-undo-g1-nojunit-ok".into(),
+            NOW + 2.8,
+        )
+        .unwrap();
+    assert_eq!(g1_nojunit_resp.status, ActionStatus::Rejected);
+    assert_eq!(g1_nojunit_resp.error.unwrap().code, "conflict");
+    assert_eq!(run_git(&can, &["rev-parse", "refs/heads/main"]), c3_sha);
+    assert_eq!(db_undo_snapshot("G1", "C00001"), g1_before);
+
+    // 4c. Failing `junit` test case (`only_when_tree_changed.txt` missing) fails (`conflict`).
+    set_verification(
+        "test ! -f a.txt && printf '{\"ok\":true}'",
+        fail_full_pytest,
+        30,
+    );
     let m_g1_fail = link
         .act(&ActionRequest {
             request_id: "plain-undo-g1-fail".to_owned(),
@@ -1882,10 +2110,16 @@ fn plain_board_runs_configured_repo_profile_undo_checks_without_custom_hook() {
     assert_eq!(g1_fail_resp.status, ActionStatus::Rejected);
     assert_eq!(g1_fail_resp.error.unwrap().code, "conflict");
     assert_eq!(run_git(&can, &["rev-parse", "refs/heads/main"]), c3_sha);
+    assert_eq!(db_undo_snapshot("G1", "C00001"), g1_before);
 
-    // 4b. When `full_revert` passes on the reverted tree (`c.txt` present, `a.txt` removed),
-    //     `UndoGoal` commits cleanly (`Done`).
-    set_verification("test ! -f a.txt", "test -f c.txt && test ! -f a.txt", 30);
+    // 4d. Passing control: `smoke_cli` (`stdout_json_keys = ["ok"]`) + `junit` producing a valid
+    //     1-test passing XML report on the reverted tree (`c.txt` present, `a.txt` removed) -> `Done`.
+    let pass_full_pytest = write_fake_pytest("pass_full.sh", "test -f c.txt && test ! -f a.txt");
+    set_verification(
+        "test ! -f a.txt && printf '{\"ok\":true}'",
+        pass_full_pytest,
+        30,
+    );
     let m_g1_ok = link
         .act(&ActionRequest {
             request_id: "plain-undo-g1-ok".to_owned(),
