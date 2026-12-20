@@ -145,37 +145,76 @@ pub fn preview_commit_count(req: &LandingRequest<'_>) -> Option<u64> {
     let canonical_head = rev_parse_commit(&canonical, "refs/heads/main")?;
     match base_sha {
         Some(base) => {
-            let merge_base = if rev_parse_commit(&canonical, &base).is_some()
+            if rev_parse_commit(&canonical, &base).is_some()
                 && is_ancestor(&canonical, &base, &canonical_head)
             {
-                Some(base)
+                rev_count(&canonical, &[&canonical_head, "--not", &base])
             } else {
-                // The source branch moved ahead locally (commits not in canonical). Walk the
-                // source branch's ancestors read-only to find the newest commit that is an
-                // ancestor of canonical `refs/heads/main` (exact merge-base on linear canonical
-                // history).
-                let out = run_git(&source, true, &["rev-list", "--max-count=512", &base])?;
-                let list = String::from_utf8(out).ok()?;
-                list.lines()
-                    .skip(1)
-                    .map(str::trim)
-                    .find(|sha| {
-                        sha.len() == 40
-                            && sha.bytes().all(|b| b.is_ascii_hexdigit())
-                            && rev_parse_commit(&canonical, sha).is_some()
-                            && is_ancestor(&canonical, sha, &canonical_head)
-                    })
-                    .map(str::to_owned)
-            }?;
-            let range = format!("{merge_base}..{canonical_head}");
-            run_git(&canonical, true, &["rev-list", "--count", &range])
-                .and_then(|out| String::from_utf8(out).ok())
-                .and_then(|s| s.trim().parse::<u64>().ok())
+                diverged_commit_count(&source, &canonical, &base, &canonical_head)
+            }
         }
-        None => run_git(&canonical, true, &["rev-list", "--count", &canonical_head])
-            .and_then(|out| String::from_utf8(out).ok())
-            .and_then(|s| s.trim().parse::<u64>().ok()),
+        None => rev_count(&canonical, &[&canonical_head]),
     }
+}
+
+/// Most source-only commits [`diverged_commit_count`] looks through before it gives up.
+const DIVERGED_WALK: usize = 512;
+
+fn rev_count(dir: &Path, revs: &[&str]) -> Option<u64> {
+    let args: Vec<&str> = ["rev-list", "--count"]
+        .into_iter()
+        .chain(revs.iter().copied())
+        .collect();
+    run_git(dir, true, &args)
+        .and_then(|out| String::from_utf8(out).ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+}
+
+/// The listed commits of `shas` that exist in `dir`, in one read-only git run.
+fn present_commits(dir: &Path, shas: &[String]) -> Option<Vec<String>> {
+    if shas.is_empty() {
+        return Some(Vec::new());
+    }
+    let args: Vec<&str> = ["rev-list", "--no-walk", "--ignore-missing"]
+        .into_iter()
+        .chain(shas.iter().map(String::as_str))
+        .collect();
+    commit_lines(&run_git(dir, true, &args)?)
+}
+
+fn commit_lines(out: &[u8]) -> Option<Vec<String>> {
+    let text = std::str::from_utf8(out).ok()?;
+    let shas: Vec<String> = text.lines().map(str::trim).map(str::to_owned).collect();
+    shas.iter()
+        .all(|sha| sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then_some(shas)
+}
+
+/// Commits `land` would bring from canonical `head` onto a source `base` that canonical does
+/// not hold (the source moved on by itself). Exact for any history, merges with several
+/// common ancestors included: it excludes every ancestor of `base` that canonical holds.
+/// `None` (fail closed) when there is no common history or the source-only part is longer
+/// than [`DIVERGED_WALK`] commits.
+fn diverged_commit_count(source: &Path, canonical: &Path, base: &str, head: &str) -> Option<u64> {
+    let max = format!("--max-count={DIVERGED_WALK}");
+    let walked = commit_lines(&run_git(source, true, &["rev-list", &max, base])?)?;
+    // The walked ancestors of `base` that canonical holds.
+    let shared = present_commits(canonical, &walked)?;
+    if shared.is_empty() {
+        return None;
+    }
+    // Every source-only commit must be outside canonical, or an ancestor of `base` that
+    // canonical holds was left out of `shared` and would be counted again.
+    let limit = format!("--max-count={}", DIVERGED_WALK + 1);
+    let mut args = vec!["rev-list", limit.as_str(), base, "--not"];
+    args.extend(shared.iter().map(String::as_str));
+    let own = commit_lines(&run_git(source, true, &args)?)?;
+    if own.len() > DIVERGED_WALK || !present_commits(canonical, &own)?.is_empty() {
+        return None;
+    }
+    let mut revs = vec![head, "--not"];
+    revs.extend(shared.iter().map(String::as_str));
+    rev_count(canonical, &revs)
 }
 
 /// Land canonical `refs/heads/main` into the person's source repository according to
@@ -1480,6 +1519,63 @@ mod tests {
         git(&repos.source, &["branch", "-M", "trunk"]);
         assert_eq!(preview_commit_count(&diverged_branch_req), None);
         assert_eq!(preview_commit_count(&main_req), None);
+    }
+
+    #[test]
+    fn preview_commit_count_excludes_every_common_ancestor_of_a_source_merge() {
+        // A, then L and R on top of it. Canonical main is M1 = merge(L, R) plus T; the source
+        // `trunk` merged the same two by itself (M2 = merge(R, L)), which canonical lacks.
+        let repos = Repos::new("trunk");
+        let src = &repos.source;
+        // Fixture setup only: the source's hostile hooks would refuse these merges.
+        let g = |args: &[&str]| {
+            let mut argv = vec!["-c", "core.hooksPath=/dev/null"];
+            argv.extend_from_slice(args);
+            git(src, &argv)
+        };
+        for (branch, file) in [("l", "l.txt"), ("r", "r.txt")] {
+            g(&["checkout", "-q", "-b", branch, "trunk"]);
+            fs::write(src.join(file), "x\n").unwrap();
+            g(&["add", file]);
+            g(&["commit", "-q", "-m", branch]);
+        }
+        g(&["checkout", "-q", "-b", "m1", "l"]);
+        g(&["merge", "-q", "--no-ff", "-m", "m1", "r"]);
+        fs::write(src.join("t.txt"), "t\n").unwrap();
+        g(&["add", "t.txt"]);
+        g(&["commit", "-q", "-m", "t"]);
+        let t = g(&["rev-parse", "HEAD"]);
+        git(
+            &repos.canonical,
+            &[
+                "fetch",
+                "-q",
+                "--no-tags",
+                src.to_str().unwrap(),
+                &format!("+{t}:refs/heads/main"),
+            ],
+        );
+        g(&["checkout", "-q", "-B", "trunk", "r"]);
+        g(&["merge", "-q", "--no-ff", "-m", "m2", "l"]);
+        g(&["branch", "-q", "-D", "l", "r", "m1"]);
+        let m2 = git(src, &["rev-parse", "trunk"]);
+        assert!(rev_parse_commit(&repos.canonical, &m2).is_none());
+        // `git rev-list --count trunk..main` on a repository holding both histories: M1, T.
+        let main_req = LandingRequest {
+            goal_id: "G5",
+            canonical_repo: &repos.canonical,
+            source_repo: &repos.source,
+            default_branch: "trunk",
+            target: LandingTarget::Main,
+            last_landed_branch_sha: None,
+            guard: &repos.guard,
+        };
+        assert_eq!(preview_commit_count(&main_req), Some(2));
+        let branch_req = LandingRequest {
+            target: LandingTarget::Branch,
+            ..main_req
+        };
+        assert_eq!(preview_commit_count(&branch_req), Some(2));
     }
 }
 
