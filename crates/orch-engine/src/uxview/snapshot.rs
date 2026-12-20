@@ -8,7 +8,7 @@ use orch_contract::{
     ArtifactForm, AttemptMode, BriefingScope, CONTRACT_VERSION, CardRow, CardState, CommanderState,
     CommanderView, Counters, DisplayText, EngineHealth, EngineState, GoalPhase, GoalRow, HoldBrief,
     HoldKind, LandingTarget, LeaseState, MessageRef, Milestone, OrchestrationView, PlaybookKind,
-    RecoveryBanner, Snapshot, StopState, TextOrigin, VerifyShare,
+    PremiseReport, RecoveryBanner, Snapshot, StopState, TextOrigin, VerifyShare,
 };
 use orch_store::read::{self, AttemptRow, LineageRow, StopRow};
 use orch_store::{Connection, StoreError, notices, v4, work};
@@ -186,7 +186,7 @@ pub fn snapshot(
             );
         }
     }
-    let holds = holds(conn, &shown, &lineages)?;
+    let holds = holds(conn, &shown, &lineages, has_v4)?;
     let mut card_rows = Vec::with_capacity(shown.len());
     for c in &shown {
         let lineage = lineages
@@ -660,13 +660,29 @@ fn hold_kind(card: &read::CardRow, lineage: Option<&LineageRow>) -> HoldKind {
     }
 }
 
+fn load_latest_replan_premise(conn: &Connection, card_id: &str) -> Option<PremiseReport> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT premise_json FROM attempts \
+             WHERE card_id = ?1 AND premise_json IS NOT NULL \
+             ORDER BY started_at DESC, rowid DESC LIMIT 1",
+            [card_id],
+            |r| r.get(0),
+        )
+        .ok()
+        .flatten();
+    let report = serde_json::from_str::<PremiseReport>(raw.as_deref()?).ok()?;
+    (report.card_id == card_id && report.replan.is_some()).then_some(report)
+}
+
 /// The rows of the holds a person decides on: one per lineage held after three failures, on
 /// the card whose failure was the third (the other cards waited behind it and were held with
-/// it), and one per card held as blocked.
+/// it), and one per card held as blocked or human-undone.
 fn holds<'a>(
     conn: &Connection,
     cards: &[&Card<'a>],
     lineages: &HashMap<&str, Option<LineageRow>>,
+    has_v4: bool,
 ) -> Result<Vec<HoldRow<'a>>, StoreError> {
     let mut struck: BTreeMap<&str, Vec<&'a read::CardRow>> = BTreeMap::new();
     let mut rows = Vec::new();
@@ -676,10 +692,11 @@ fn holds<'a>(
             .and_then(Option::as_ref);
         match hold_kind(c.row, lineage) {
             HoldKind::Strikes => struck.entry(&c.row.lineage_id).or_default().push(c.row),
-            HoldKind::Blocked => rows.push(HoldRow {
+            HoldKind::Blocked | HoldKind::HumanUndo => rows.push(HoldRow {
                 card: c.row,
                 blocked: true,
                 strikes: 0,
+                premise_report: None,
             }),
             _ => {}
         }
@@ -701,10 +718,16 @@ fn holds<'a>(
             .get(lineage_id)
             .and_then(Option::as_ref)
             .map_or(0, |l| l.strikes);
+        let premise_report = if has_v4 {
+            load_latest_replan_premise(conn, &card.id)
+        } else {
+            None
+        };
         rows.push(HoldRow {
             card,
             blocked: false,
             strikes,
+            premise_report,
         });
     }
     Ok(rows)

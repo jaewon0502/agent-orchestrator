@@ -16,20 +16,30 @@
 //!   `recover_pending_reverts` reconciles any interrupted `committing` row against canonical
 //!   `main` on restart without producing duplicate reverts.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::ffi::OsString;
-use std::path::{Path, PathBuf};
+use std::io::{Read, Write};
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt as _;
+#[cfg(unix)]
+use std::os::unix::process::CommandExt as _;
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use orch_contract::ids::{Kind, parse_canonical_id};
+use orch_contract::{Check, CheckScope, CommandSpec, EnvVar, VerificationSpec};
 use orch_store::v4::{self, NewLanding, NewRevertMerge};
 use orch_store::work::issue_id;
 use orch_store::write::{IdKind, kv_set};
-use orch_store::{Connection, StoreError};
+use orch_store::{Connection, StoreError, read};
 use serde::{Deserialize, Serialize};
 
 use super::landing;
+use crate::criteria::{self, DoneCriterion};
 use crate::gitops::TRANSPORT_ENV;
+use crate::junit::{self, MAX_JUNIT_BYTES, PYTEST};
 
 const PENDING_GOAL_UNDO_KV_PREFIX: &str = "undo_goal_pending:";
 
@@ -70,6 +80,629 @@ pub enum RevertCheckScope {
     TreeUnchanged,
     /// Subsequent merges changed the tree, so full deterministic checks apply.
     TreeChanged,
+}
+
+#[derive(Clone, Debug)]
+struct UndoCheckItem {
+    is_full_only: bool,
+    kind: UndoCheckKind,
+}
+
+#[derive(Clone, Debug)]
+enum UndoCheckKind {
+    JUnit {
+        criterion: DoneCriterion,
+        display: String,
+    },
+    SmokeCli {
+        command: CommandSpec,
+        stdin: Option<String>,
+        expect_exit: i64,
+        stdout_contains: Vec<String>,
+        stdout_json_keys: Vec<String>,
+    },
+    Guardrail {
+        command: CommandSpec,
+    },
+    /// Required check kind or malformed specification that cannot be verified locally; always fails
+    /// closed rather than silently passing.
+    Unsupported {
+        #[allow(dead_code)]
+        check_id: String,
+    },
+}
+
+/// Configured deterministic verification commands loaded from `repo_profiles.verification`
+/// (DESIGN.md §27.8) or `kv("repo:<id>:full_test")` for verifying revert / human-fix trees.
+#[derive(Clone, Debug)]
+pub struct ConfiguredUndoChecks {
+    checks: Vec<UndoCheckItem>,
+}
+
+impl ConfiguredUndoChecks {
+    /// Run the deterministic checks matching `scope` inside `worktree`.
+    ///
+    /// - `TreeUnchanged`: runs non-`Full` deterministic checks (falling back to all checks if
+    ///   every configured check is marked `Full`, so at least one check always executes).
+    /// - `TreeChanged`: runs every configured deterministic check (including `Full`).
+    ///
+    /// # Errors
+    /// Returns [`UndoError`] only on I/O or invalid configuration; command failures, unmet check
+    /// assertions, unsupported required check kinds, or timeouts return `Ok(false)`.
+    pub fn run(&self, worktree: &Path, scope: RevertCheckScope) -> Result<bool, UndoError> {
+        let selected: Vec<&UndoCheckItem> = match scope {
+            RevertCheckScope::TreeChanged => self.checks.iter().collect(),
+            RevertCheckScope::TreeUnchanged => {
+                let fast: Vec<&UndoCheckItem> =
+                    self.checks.iter().filter(|c| !c.is_full_only).collect();
+                if fast.is_empty() {
+                    self.checks.iter().collect()
+                } else {
+                    fast
+                }
+            }
+        };
+        if selected.is_empty() {
+            return Ok(false);
+        }
+        for item in selected {
+            if !run_undo_check_item(worktree, item)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
+/// Load the repository's configured deterministic checks for undo / human-workspace verification.
+///
+/// Returns `Ok(None)` when neither `repo_profiles.verification` nor `kv("repo:<id>:full_test")`
+/// defines a deterministic check so callers can fail closed (DESIGN.md §25.6).
+///
+/// # Errors
+/// Returns [`UndoError`] on invalid `repo_id` or SQLite errors.
+pub fn load_configured_undo_checks(
+    conn: &Connection,
+    repo_id: &str,
+) -> Result<Option<ConfiguredUndoChecks>, UndoError> {
+    parse_canonical_id(repo_id, Some(Kind::Repo))
+        .map_err(|_| UndoError::Invalid("invalid repo_id"))?;
+    let mut checks = Vec::new();
+    let mut has_profile_verification = false;
+    if orch_store::user_version(conn)? >= 4
+        && let Some(profile) = v4::get_repo_profile(conn, repo_id)?
+    {
+        has_profile_verification = !profile.verification.is_null();
+        if let Ok(spec) = serde_json::from_value::<VerificationSpec>(profile.verification) {
+            let full_ids: HashSet<&str> = spec.full_test.iter().map(String::as_str).collect();
+            let mut seen_ids: HashSet<String> = HashSet::new();
+            for check in spec.checks {
+                match check {
+                    Check::JUnitCheck(j) => {
+                        seen_ids.insert(j.check_id.clone());
+                        let is_full_only =
+                            j.scope == CheckScope::Full || full_ids.contains(j.check_id.as_str());
+                        let kind = if j.argv.is_empty() {
+                            UndoCheckKind::Unsupported {
+                                check_id: j.check_id,
+                            }
+                        } else {
+                            UndoCheckKind::JUnit {
+                                criterion: DoneCriterion {
+                                    runner: j.runner,
+                                    argv: j.argv,
+                                    expect: j.expect,
+                                },
+                                display: j.check_id,
+                            }
+                        };
+                        checks.push(UndoCheckItem { is_full_only, kind });
+                    }
+                    Check::SmokeCliCheck(s) => {
+                        seen_ids.insert(s.check_id.clone());
+                        let is_full_only = full_ids.contains(s.check_id.as_str());
+                        let kind = if s.command.argv.is_empty() {
+                            UndoCheckKind::Unsupported {
+                                check_id: s.check_id,
+                            }
+                        } else {
+                            UndoCheckKind::SmokeCli {
+                                command: s.command,
+                                stdin: s.stdin,
+                                expect_exit: s.expect_exit,
+                                stdout_contains: s.stdout_contains,
+                                stdout_json_keys: s.stdout_json_keys,
+                            }
+                        };
+                        checks.push(UndoCheckItem { is_full_only, kind });
+                    }
+                    Check::GuardrailCheck(g) => {
+                        seen_ids.insert(g.check_id.clone());
+                        let is_full_only = full_ids.contains(g.check_id.as_str());
+                        let kind = if g.command.argv.is_empty() {
+                            UndoCheckKind::Unsupported {
+                                check_id: g.check_id,
+                            }
+                        } else {
+                            UndoCheckKind::Guardrail { command: g.command }
+                        };
+                        checks.push(UndoCheckItem { is_full_only, kind });
+                    }
+                    Check::ArtifactCheck(a) => {
+                        seen_ids.insert(a.check_id.clone());
+                        let is_full_only = full_ids.contains(a.check_id.as_str());
+                        checks.push(UndoCheckItem {
+                            is_full_only,
+                            kind: UndoCheckKind::Unsupported {
+                                check_id: a.check_id,
+                            },
+                        });
+                    }
+                    Check::SmokeHttpCheck(h) => {
+                        seen_ids.insert(h.check_id.clone());
+                        let is_full_only = full_ids.contains(h.check_id.as_str());
+                        checks.push(UndoCheckItem {
+                            is_full_only,
+                            kind: UndoCheckKind::Unsupported {
+                                check_id: h.check_id,
+                            },
+                        });
+                    }
+                    Check::MetricCheck(m) => {
+                        seen_ids.insert(m.check_id.clone());
+                        let is_full_only = full_ids.contains(m.check_id.as_str());
+                        checks.push(UndoCheckItem {
+                            is_full_only,
+                            kind: UndoCheckKind::Unsupported {
+                                check_id: m.check_id,
+                            },
+                        });
+                    }
+                    _ => {
+                        checks.push(UndoCheckItem {
+                            is_full_only: false,
+                            kind: UndoCheckKind::Unsupported {
+                                check_id: "unknown".to_owned(),
+                            },
+                        });
+                    }
+                }
+            }
+            for id in &spec.full_test {
+                if !id.trim().is_empty() && !seen_ids.contains(id.as_str()) {
+                    checks.push(UndoCheckItem {
+                        is_full_only: true,
+                        kind: UndoCheckKind::Unsupported {
+                            check_id: id.clone(),
+                        },
+                    });
+                }
+            }
+            if !spec.seed_check.trim().is_empty() && !seen_ids.contains(spec.seed_check.as_str()) {
+                checks.push(UndoCheckItem {
+                    is_full_only: false,
+                    kind: UndoCheckKind::Unsupported {
+                        check_id: spec.seed_check,
+                    },
+                });
+            }
+            for id in &spec.m1_checks {
+                if !id.trim().is_empty() && !seen_ids.contains(id.as_str()) {
+                    checks.push(UndoCheckItem {
+                        is_full_only: false,
+                        kind: UndoCheckKind::Unsupported {
+                            check_id: id.clone(),
+                        },
+                    });
+                }
+            }
+        }
+    }
+    if checks.is_empty()
+        && !has_profile_verification
+        && let Some(val) = read::kv_get(conn, &format!("repo:{repo_id}:full_test"))?
+        && let Ok(criterion) = super::codec::criterion(&val)
+        && !criterion.argv.is_empty()
+    {
+        checks.push(UndoCheckItem {
+            is_full_only: false,
+            kind: UndoCheckKind::JUnit {
+                criterion,
+                display: "full_test".to_owned(),
+            },
+        });
+    }
+    if checks.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(ConfiguredUndoChecks { checks }))
+    }
+}
+
+fn safe_worktree_subdir(worktree: &Path, cwd: &str) -> Option<PathBuf> {
+    let trimmed = cwd.trim();
+    if trimmed.is_empty() || trimmed == "." {
+        return Some(worktree.to_path_buf());
+    }
+    let rel = Path::new(trimmed);
+    if rel.is_absolute() {
+        return None;
+    }
+    let mut out = worktree.to_path_buf();
+    for comp in rel.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(seg) => out.push(seg),
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    let wt_canon = std::fs::canonicalize(worktree).ok()?;
+    let out_canon = std::fs::canonicalize(&out).ok()?;
+    if out_canon.starts_with(&wt_canon) && out_canon.is_dir() {
+        Some(out_canon)
+    } else {
+        None
+    }
+}
+
+const MAX_UNDO_CHECK_CAPTURE_BYTES: usize = 256 * 1024;
+
+#[cfg(unix)]
+fn new_check_session(cmd: &mut Command) {
+    // SAFETY: `setsid` is async-signal-safe and touches no parent memory.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
+#[cfg(unix)]
+fn kill_check_group(pid: u32) {
+    if let Ok(pgid) = libc::pid_t::try_from(pid) {
+        // SAFETY: `cmd` was spawned in its own session via `setsid`, so `pgid == pid`.
+        unsafe {
+            libc::killpg(pgid, libc::SIGKILL);
+        }
+    }
+}
+
+#[derive(Default)]
+struct CapturedPipe {
+    head: Vec<u8>,
+    tail: VecDeque<u8>,
+    truncated: bool,
+}
+
+impl CapturedPipe {
+    fn push(&mut self, bytes: &[u8], limit: usize, keep_tail: bool) {
+        if self.head.len() < limit {
+            let keep = (limit - self.head.len()).min(bytes.len());
+            self.head.extend_from_slice(&bytes[..keep]);
+            if keep < bytes.len() {
+                self.truncated = true;
+            }
+        } else if !bytes.is_empty() {
+            self.truncated = true;
+        }
+        if keep_tail && limit > 0 {
+            if bytes.len() >= limit {
+                self.tail.clear();
+                self.tail.extend(&bytes[bytes.len() - limit..]);
+            } else {
+                let overflow = self
+                    .tail
+                    .len()
+                    .saturating_add(bytes.len())
+                    .saturating_sub(limit);
+                if overflow > 0 {
+                    self.tail.drain(..overflow);
+                }
+                self.tail.extend(bytes);
+            }
+        }
+    }
+
+    fn tail_bytes(&self) -> Vec<u8> {
+        let (a, b) = self.tail.as_slices();
+        let mut out = Vec::with_capacity(a.len() + b.len());
+        out.extend_from_slice(a);
+        out.extend_from_slice(b);
+        out
+    }
+}
+
+fn read_bounded_into(
+    pipe: Option<impl Read>,
+    limit: usize,
+    keep_tail: bool,
+    out: &Mutex<CapturedPipe>,
+) {
+    let Some(mut reader) = pipe else {
+        return;
+    };
+    let mut chunk = [0u8; 4096];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if let Ok(mut guard) = out.lock() {
+                    guard.push(&chunk[..n], limit, keep_tail);
+                }
+            }
+        }
+    }
+}
+
+struct UndoCommandOutput {
+    exit_code: i64,
+    stdout: Vec<u8>,
+    stdout_tail: Vec<u8>,
+    stdout_truncated: bool,
+}
+
+fn run_undo_check_command(
+    worktree: &Path,
+    command: &CommandSpec,
+    stdin: Option<&str>,
+) -> Option<UndoCommandOutput> {
+    let (prog, args) = command.argv.split_first()?;
+    if prog.trim().is_empty() || command.argv.iter().any(|a| a.contains('\0')) {
+        return None;
+    }
+    let dir = safe_worktree_subdir(worktree, &command.cwd)?;
+    let path_env = std::env::var_os("PATH").unwrap_or_else(|| OsString::from("/usr/bin:/bin"));
+    let mut process = Command::new(prog);
+    process
+        .args(args)
+        .current_dir(&dir)
+        .env_clear()
+        .env("PATH", path_env)
+        .env("LC_ALL", "C")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if stdin.is_some() {
+        process.stdin(Stdio::piped());
+    } else {
+        process.stdin(Stdio::null());
+    }
+    for env in &command.env {
+        if !env.name.is_empty()
+            && !env.name.contains('=')
+            && !env.name.contains('\0')
+            && !env.value.contains('\0')
+        {
+            process.env(&env.name, &env.value);
+        }
+    }
+    #[cfg(unix)]
+    new_check_session(&mut process);
+
+    let mut child = process.spawn().ok()?;
+    let child_pid = child.id();
+    if let Some(input) = stdin.map(str::to_owned)
+        && let Some(mut child_stdin) = child.stdin.take()
+    {
+        std::thread::spawn(move || {
+            let _ = child_stdin.write_all(input.as_bytes());
+        });
+    } else {
+        drop(child.stdin.take());
+    }
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_buf = Arc::new(Mutex::new(CapturedPipe::default()));
+    let stderr_buf = Arc::new(Mutex::new(CapturedPipe::default()));
+    let (out_done_tx, out_done_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let (err_done_tx, err_done_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    {
+        let buf = Arc::clone(&stdout_buf);
+        std::thread::spawn(move || {
+            read_bounded_into(stdout_pipe, MAX_UNDO_CHECK_CAPTURE_BYTES, true, &buf);
+            let _ = out_done_tx.send(());
+        });
+    }
+    {
+        let buf = Arc::clone(&stderr_buf);
+        std::thread::spawn(move || {
+            read_bounded_into(stderr_pipe, MAX_UNDO_CHECK_CAPTURE_BYTES, false, &buf);
+            let _ = err_done_tx.send(());
+        });
+    }
+
+    let timeout = Duration::from_secs(command.timeout_s.clamp(1, 300));
+    let deadline = Instant::now() + timeout;
+    let mut timed_out = false;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    timed_out = true;
+                    #[cfg(unix)]
+                    kill_check_group(child_pid);
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => {
+                timed_out = true;
+                #[cfg(unix)]
+                kill_check_group(child_pid);
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+
+    if !timed_out {
+        let grace_deadline = (Instant::now() + Duration::from_millis(200)).min(deadline);
+        let out_closed = out_done_rx
+            .recv_timeout(grace_deadline.saturating_duration_since(Instant::now()))
+            .is_ok();
+        let err_closed = err_done_rx
+            .recv_timeout(grace_deadline.saturating_duration_since(Instant::now()))
+            .is_ok();
+        if !out_closed || !err_closed {
+            // Reap any lingering descendants holding stdout/stderr pipes open.
+            #[cfg(unix)]
+            kill_check_group(child_pid);
+            let _ = out_done_rx.recv_timeout(Duration::from_millis(200));
+            let _ = err_done_rx.recv_timeout(Duration::from_millis(200));
+        }
+    } else {
+        let _ = out_done_rx.recv_timeout(Duration::from_millis(200));
+        let _ = err_done_rx.recv_timeout(Duration::from_millis(200));
+    }
+
+    let status = status?;
+    let code = status.code()?;
+    let (stdout, stdout_tail, stdout_truncated) = stdout_buf
+        .lock()
+        .map(|g| (g.head.clone(), g.tail_bytes(), g.truncated))
+        .unwrap_or_default();
+    Some(UndoCommandOutput {
+        exit_code: i64::from(code),
+        stdout,
+        stdout_tail,
+        stdout_truncated,
+    })
+}
+
+fn create_junit_temp_dir() -> std::io::Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("orch-undo-junit-");
+    #[cfg(unix)]
+    builder.permissions(std::fs::Permissions::from_mode(0o700));
+    builder.tempdir()
+}
+
+fn read_junit_report_file(path: &Path) -> Option<Vec<u8>> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_file() || meta.len() > MAX_JUNIT_BYTES as u64 {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let mut data = Vec::new();
+    let cap = (MAX_JUNIT_BYTES as u64).saturating_add(1);
+    file.take(cap).read_to_end(&mut data).ok()?;
+    if data.len() > MAX_JUNIT_BYTES {
+        return None;
+    }
+    Some(data)
+}
+
+fn run_undo_junit_check(worktree: &Path, criterion: &DoneCriterion, display: &str) -> bool {
+    let Ok(junit_dir) = create_junit_temp_dir() else {
+        return false;
+    };
+    let Some(dir_str) = junit_dir.path().to_str() else {
+        return false;
+    };
+    let Some(junit_path) = criteria::random_junit_path(dir_str) else {
+        return false;
+    };
+    let Ok(plan) = criteria::inject_junit(criterion, &junit_path) else {
+        return false;
+    };
+    let command = CommandSpec {
+        argv: plan.argv,
+        cwd: ".".to_owned(),
+        env: plan
+            .env
+            .into_iter()
+            .map(|(name, value)| EnvVar { name, value })
+            .collect(),
+        timeout_s: 300,
+        display: display.to_owned(),
+    };
+    let Some(out) = run_undo_check_command(worktree, &command, None) else {
+        return false;
+    };
+    let Some(bytes) = read_junit_report_file(Path::new(&plan.junit_path)) else {
+        return false;
+    };
+    let Ok(mut report) = junit::parse_junit(&bytes, Some(plan.runner), MAX_JUNIT_BYTES) else {
+        return false;
+    };
+    if plan.runner == PYTEST {
+        let head_text = String::from_utf8_lossy(&out.stdout);
+        if junit::pytest_output_problem(&report, &head_text).is_some() {
+            return false;
+        }
+        let mut deselected = junit::pytest_deselected(&head_text);
+        if out.stdout_truncated {
+            let tail_text = String::from_utf8_lossy(&out.stdout_tail);
+            if junit::pytest_output_problem(&report, &tail_text).is_some() {
+                return false;
+            }
+            deselected = deselected.max(junit::pytest_deselected(&tail_text));
+        }
+        report.deselected = deselected;
+    }
+    criteria::evaluate(criterion, Some(&report), &[], Some(out.exit_code)).passed
+}
+
+fn run_undo_check_item(worktree: &Path, item: &UndoCheckItem) -> Result<bool, UndoError> {
+    match &item.kind {
+        UndoCheckKind::JUnit { criterion, display } => {
+            Ok(run_undo_junit_check(worktree, criterion, display))
+        }
+        UndoCheckKind::SmokeCli {
+            command,
+            stdin,
+            expect_exit,
+            stdout_contains,
+            stdout_json_keys,
+        } => {
+            let Some(out) = run_undo_check_command(worktree, command, stdin.as_deref()) else {
+                return Ok(false);
+            };
+            if out.exit_code != *expect_exit {
+                return Ok(false);
+            }
+            if !stdout_contains.is_empty() {
+                let stdout_text = String::from_utf8_lossy(&out.stdout);
+                if stdout_contains
+                    .iter()
+                    .any(|needle| !stdout_text.contains(needle.as_str()))
+                {
+                    return Ok(false);
+                }
+            }
+            if !stdout_json_keys.is_empty() {
+                if out.stdout_truncated {
+                    return Ok(false);
+                }
+                let Ok(serde_json::Value::Object(map)) =
+                    serde_json::from_slice::<serde_json::Value>(&out.stdout)
+                else {
+                    return Ok(false);
+                };
+                if stdout_json_keys
+                    .iter()
+                    .any(|key| !map.contains_key(key.as_str()))
+                {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        UndoCheckKind::Guardrail { command } => {
+            let Some(out) = run_undo_check_command(worktree, command, None) else {
+                return Ok(false);
+            };
+            Ok(out.exit_code == 0)
+        }
+        UndoCheckKind::Unsupported { .. } => Ok(false),
+    }
 }
 
 /// Why a landed source branch/target cannot be safely updated during `undo_goal`.
@@ -2524,6 +3157,520 @@ mod tests {
                 .filter(|r| r.state == "reverted")
                 .count(),
             1
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn configured_undo_check_kills_grandchild_process_group_on_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("grandchild.pid");
+        let item = UndoCheckItem {
+            is_full_only: false,
+            kind: UndoCheckKind::SmokeCli {
+                command: CommandSpec {
+                    argv: vec![
+                        "/bin/sh".to_owned(),
+                        "-c".to_owned(),
+                        "sleep 600 & echo $! > grandchild.pid; exec sleep 600".to_owned(),
+                    ],
+                    cwd: ".".to_owned(),
+                    env: Vec::new(),
+                    timeout_s: 1,
+                    display: "hang".to_owned(),
+                },
+                stdin: None,
+                expect_exit: 0,
+                stdout_contains: Vec::new(),
+                stdout_json_keys: Vec::new(),
+            },
+        };
+        let started = Instant::now();
+        let passed = run_undo_check_item(dir.path(), &item).unwrap();
+        assert!(!passed);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "timed-out check hung for {:?}",
+            started.elapsed()
+        );
+        let raw_pid = fs::read_to_string(&pid_file).unwrap();
+        let gpid: libc::pid_t = raw_pid.trim().parse().unwrap();
+        // Wait briefly for kernel process teardown, then confirm grandchild is gone.
+        let mut alive = true;
+        for _ in 0..20 {
+            // SAFETY: signal 0 checks process existence without delivering a signal.
+            let rc = unsafe { libc::kill(gpid, 0) };
+            if rc == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                alive = false;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(!alive, "grandchild pid {gpid} survived check timeout");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn configured_undo_check_clears_parent_env_and_filters_invalid_env_names() {
+        let dir = tempfile::tempdir().unwrap();
+        // Set a unique marker in the manager process env; `run_undo_check_command` must NOT
+        // leak it (nor `HOME`) into the child, while still passing valid spec env vars.
+        // SAFETY: test-local unique key inspected only by this test's spawned child.
+        unsafe {
+            std::env::set_var("ORCH_UNDO_CHECK_SECRET_MARKER", "must-not-leak");
+        }
+        let item = UndoCheckItem {
+            is_full_only: false,
+            kind: UndoCheckKind::SmokeCli {
+                command: CommandSpec {
+                    argv: vec![
+                        "/bin/sh".to_owned(),
+                        "-c".to_owned(),
+                        "test -z \"$ORCH_UNDO_CHECK_SECRET_MARKER\" && test -z \"$HOME\" && \
+                         test \"$ALLOWED_VAR\" = \"ok\" && test \"$LC_ALL\" = \"C\""
+                            .to_owned(),
+                    ],
+                    cwd: ".".to_owned(),
+                    env: vec![
+                        orch_contract::EnvVar {
+                            name: "ALLOWED_VAR".to_owned(),
+                            value: "ok".to_owned(),
+                        },
+                        orch_contract::EnvVar {
+                            name: "BAD=NAME".to_owned(),
+                            value: "ignored".to_owned(),
+                        },
+                    ],
+                    timeout_s: 5,
+                    display: "env-check".to_owned(),
+                },
+                stdin: None,
+                expect_exit: 0,
+                stdout_contains: Vec::new(),
+                stdout_json_keys: Vec::new(),
+            },
+        };
+        assert!(run_undo_check_item(dir.path(), &item).unwrap());
+    }
+
+    #[cfg(unix)]
+    fn write_repo_profile_verification(conn: &mut Connection, verification: serde_json::Value) {
+        orch_store::write(conn, |tx| {
+            v4::upsert_repo_profile(
+                tx,
+                &v4::RepoProfileRow {
+                    repo_id: "R1".to_owned(),
+                    profile_version: 1,
+                    source_kind: "local_git".to_owned(),
+                    default_branch: "main".to_owned(),
+                    remote: None,
+                    form: "cli".to_owned(),
+                    languages: vec!["python".to_owned()],
+                    manifests: vec![],
+                    verification,
+                    env: serde_json::json!({}),
+                    guardrail_tools: vec![],
+                    guardrail_gaps: vec![],
+                    protected_extra: vec![],
+                    landing_default: "branch".to_owned(),
+                    hash: "sha256:profile".to_owned(),
+                    confirmed_at: NOW,
+                },
+            )
+        })
+        .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn configured_undo_check_smoke_cli_enforces_stdout_json_keys() {
+        let mut f = RepoFixture::new();
+        let wt = tempfile::tempdir().unwrap();
+        let set_smoke = |conn: &mut Connection, shell_cmd: &str| {
+            write_repo_profile_verification(
+                conn,
+                serde_json::json!({
+                    "spec_version": 1,
+                    "checks": [{
+                        "kind": "smoke_cli",
+                        "check_id": "smoke",
+                        "command": {
+                            "argv": ["/bin/sh", "-c", shell_cmd],
+                            "cwd": ".",
+                            "env": [],
+                            "timeout_s": 5,
+                            "display": "smoke"
+                        },
+                        "stdin": null,
+                        "expect_exit": 0,
+                        "stdout_contains": [],
+                        "stdout_json_keys": ["ok"]
+                    }],
+                    "seed_check": "smoke",
+                    "full_test": [],
+                    "m1_checks": ["smoke"],
+                    "network": "none",
+                    "gpu": "none",
+                    "metric_scoring": "local",
+                    "proofs": [],
+                    "red_on_base": {},
+                    "feature_map_checks": { "areas": [] },
+                    "ratchet": null,
+                    "hash": "sha256:test"
+                }),
+            );
+        };
+
+        // Missing required key in JSON object -> fail.
+        set_smoke(&mut f.conn, "printf '{}'");
+        let checks = load_configured_undo_checks(&f.conn, "R1").unwrap().unwrap();
+        assert!(
+            !checks
+                .run(wt.path(), RevertCheckScope::TreeChanged)
+                .unwrap()
+        );
+
+        // Non-JSON stdout -> fail.
+        set_smoke(&mut f.conn, "printf 'oops'");
+        let checks = load_configured_undo_checks(&f.conn, "R1").unwrap().unwrap();
+        assert!(
+            !checks
+                .run(wt.path(), RevertCheckScope::TreeChanged)
+                .unwrap()
+        );
+
+        // JSON non-object -> fail.
+        set_smoke(&mut f.conn, "printf '[1,2]'");
+        let checks = load_configured_undo_checks(&f.conn, "R1").unwrap().unwrap();
+        assert!(
+            !checks
+                .run(wt.path(), RevertCheckScope::TreeChanged)
+                .unwrap()
+        );
+
+        // Passing control: JSON object containing `"ok"` -> pass.
+        set_smoke(&mut f.conn, "printf '{\"ok\":true}\\n'");
+        let checks = load_configured_undo_checks(&f.conn, "R1").unwrap().unwrap();
+        assert!(
+            checks
+                .run(wt.path(), RevertCheckScope::TreeChanged)
+                .unwrap()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn configured_undo_check_fails_closed_on_unsupported_artifact_check() {
+        let mut f = RepoFixture::new();
+        let wt = tempfile::tempdir().unwrap();
+        write_repo_profile_verification(
+            &mut f.conn,
+            serde_json::json!({
+                "spec_version": 1,
+                "checks": [
+                    {
+                        "kind": "smoke_cli",
+                        "check_id": "smoke",
+                        "command": {
+                            "argv": ["/bin/sh", "-c", "printf '{\"ok\":true}'"],
+                            "cwd": ".",
+                            "env": [],
+                            "timeout_s": 5,
+                            "display": "smoke"
+                        },
+                        "stdin": null,
+                        "expect_exit": 0,
+                        "stdout_contains": [],
+                        "stdout_json_keys": ["ok"]
+                    },
+                    {
+                        "kind": "artifact",
+                        "check_id": "full",
+                        "produce": null,
+                        "path_glob": "absent.csv",
+                        "format": "csv",
+                        "columns": [],
+                        "rows_min": 1,
+                        "size_max_mb": 10
+                    }
+                ],
+                "seed_check": "smoke",
+                "full_test": ["full"],
+                "m1_checks": ["smoke"],
+                "network": "none",
+                "gpu": "none",
+                "metric_scoring": "local",
+                "proofs": [],
+                "red_on_base": {},
+                "feature_map_checks": { "areas": [] },
+                "ratchet": null,
+                "hash": "sha256:test"
+            }),
+        );
+        let checks = load_configured_undo_checks(&f.conn, "R1").unwrap().unwrap();
+        // Fast scope only runs non-full `smoke` (which passes).
+        assert!(
+            checks
+                .run(wt.path(), RevertCheckScope::TreeUnchanged)
+                .unwrap()
+        );
+        // Full scope must NOT silently drop unsupported `artifact` check -> fails closed.
+        assert!(
+            !checks
+                .run(wt.path(), RevertCheckScope::TreeChanged)
+                .unwrap()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn configured_undo_check_junit_requires_valid_report_and_expect() {
+        let mut f = RepoFixture::new();
+        let wt = tempfile::tempdir().unwrap();
+        let scripts_dir = tempfile::tempdir().unwrap();
+        let write_fake_pytest = |name: &str, xml_body: &str| -> String {
+            let path = scripts_dir.path().join(name);
+            let script = format!(
+                "#!/bin/sh\n\
+                 out=''\n\
+                 for a in \"$@\"; do\n\
+                   case \"$a\" in\n\
+                     --junitxml=*) out=\"${{a#--junitxml=}}\" ;;\n\
+                   esac\n\
+                 done\n\
+                 test -n \"$out\" || exit 2\n\
+                 cat <<'EOF' > \"$out\"\n\
+                 {xml_body}\n\
+                 EOF\n\
+                 exit 0\n"
+            );
+            fs::write(&path, script).unwrap();
+            path.to_string_lossy().into_owned()
+        };
+        let set_junit = |conn: &mut Connection, argv: Vec<String>| {
+            write_repo_profile_verification(
+                conn,
+                serde_json::json!({
+                    "spec_version": 1,
+                    "checks": [
+                        {
+                            "kind": "smoke_cli",
+                            "check_id": "smoke",
+                            "command": {
+                                "argv": ["/bin/sh", "-c", "true"],
+                                "cwd": ".",
+                                "env": [],
+                                "timeout_s": 5,
+                                "display": "smoke"
+                            },
+                            "stdin": null,
+                            "expect_exit": 0,
+                            "stdout_contains": [],
+                            "stdout_json_keys": []
+                        },
+                        {
+                            "kind": "junit",
+                            "check_id": "full",
+                            "runner": "pytest",
+                            "argv": argv,
+                            "expect": { "tests_min": 1, "failed": 0, "skipped": 0 },
+                            "scope": "full"
+                        }
+                    ],
+                    "seed_check": "smoke",
+                    "full_test": ["full"],
+                    "m1_checks": ["smoke"],
+                    "network": "none",
+                    "gpu": "none",
+                    "metric_scoring": "local",
+                    "proofs": [],
+                    "red_on_base": {},
+                    "feature_map_checks": { "areas": [] },
+                    "ratchet": null,
+                    "hash": "sha256:test"
+                }),
+            );
+        };
+
+        // 1. Exit 0 without writing any JUnit report -> fail.
+        set_junit(&mut f.conn, vec!["/usr/bin/true".to_owned()]);
+        let checks = load_configured_undo_checks(&f.conn, "R1").unwrap().unwrap();
+        assert!(
+            checks
+                .run(wt.path(), RevertCheckScope::TreeUnchanged)
+                .unwrap()
+        );
+        assert!(
+            !checks
+                .run(wt.path(), RevertCheckScope::TreeChanged)
+                .unwrap()
+        );
+
+        // 2. Empty JUnit report (0 tests < tests_min=1) -> fail.
+        let empty_script = write_fake_pytest(
+            "empty.sh",
+            r#"<testsuite name="pytest" tests="0" errors="0" failures="0" skipped="0"></testsuite>"#,
+        );
+        set_junit(&mut f.conn, vec!["/bin/sh".to_owned(), empty_script]);
+        let checks = load_configured_undo_checks(&f.conn, "R1").unwrap().unwrap();
+        assert!(
+            !checks
+                .run(wt.path(), RevertCheckScope::TreeChanged)
+                .unwrap()
+        );
+
+        // 3. Report with 1 failing test (> failed=0) -> fail.
+        let fail_script = write_fake_pytest(
+            "fail.sh",
+            r#"<testsuite name="pytest" tests="1" errors="0" failures="1" skipped="0"><testcase classname="test_a" file="test_a.py" name="test_bad"><failure message="boom">boom</failure></testcase></testsuite>"#,
+        );
+        set_junit(&mut f.conn, vec!["/bin/sh".to_owned(), fail_script]);
+        let checks = load_configured_undo_checks(&f.conn, "R1").unwrap().unwrap();
+        assert!(
+            !checks
+                .run(wt.path(), RevertCheckScope::TreeChanged)
+                .unwrap()
+        );
+
+        // 4. Passing control: valid JUnit XML with 1 passed test -> pass.
+        let pass_script = write_fake_pytest(
+            "pass.sh",
+            r#"<testsuite name="pytest" tests="1" errors="0" failures="0" skipped="0"><testcase classname="test_a" file="test_a.py" name="test_ok"/></testsuite>"#,
+        );
+        set_junit(&mut f.conn, vec!["/bin/sh".to_owned(), pass_script]);
+        let checks = load_configured_undo_checks(&f.conn, "R1").unwrap().unwrap();
+        assert!(
+            checks
+                .run(wt.path(), RevertCheckScope::TreeChanged)
+                .unwrap()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn configured_undo_check_junit_preserves_long_stdout_tail_and_private_tempdir_mode() {
+        let junit_dir = create_junit_temp_dir().unwrap();
+        let mode = fs::metadata(junit_dir.path()).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "JUnit tempdir must be created with mode 0700");
+
+        let mut f = RepoFixture::new();
+        let wt = tempfile::tempdir().unwrap();
+        let scripts_dir = tempfile::tempdir().unwrap();
+        let write_long_pytest = |name: &str, summary: &str| -> Vec<String> {
+            let path = scripts_dir.path().join(name);
+            let script = format!(
+                "#!/bin/sh\n\
+                 out=''\n\
+                 for a in \"$@\"; do\n\
+                   case \"$a\" in\n\
+                     --junitxml=*) out=\"${{a#--junitxml=}}\" ;;\n\
+                   esac\n\
+                 done\n\
+                 test -n \"$out\" || exit 2\n\
+                 cat <<'EOF' > \"$out\"\n\
+<testsuite name=\"pytest\" tests=\"1\" errors=\"0\" failures=\"0\" skipped=\"0\"><testcase classname=\"test_a\" file=\"test_a.py\" name=\"test_ok\"/></testsuite>\n\
+EOF\n\
+                 awk 'BEGIN {{ for (i = 0; i < 4200; i++) print \"................................................................\" }}'\n\
+                 printf '%s\\n' '{summary}'\n\
+                 exit 0\n"
+            );
+            fs::write(&path, script).unwrap();
+            vec!["/bin/sh".to_owned(), path.to_string_lossy().into_owned()]
+        };
+        let set_junit = |conn: &mut Connection, argv: Vec<String>| {
+            write_repo_profile_verification(
+                conn,
+                serde_json::json!({
+                    "spec_version": 1,
+                    "checks": [{
+                        "kind": "junit",
+                        "check_id": "full",
+                        "runner": "pytest",
+                        "argv": argv,
+                        "expect": { "tests_min": 1, "failed": 0, "skipped": 0 },
+                        "scope": "full"
+                    }],
+                    "seed_check": "full",
+                    "full_test": ["full"],
+                    "m1_checks": [],
+                    "network": "none",
+                    "gpu": "none",
+                    "metric_scoring": "local",
+                    "proofs": [],
+                    "red_on_base": {},
+                    "feature_map_checks": { "areas": [] },
+                    "ratchet": null,
+                    "hash": "sha256:test"
+                }),
+            );
+        };
+
+        // Long output (>256 KiB) followed by `1 passed, 1 deselected` must fail (`skipped = 0`).
+        set_junit(
+            &mut f.conn,
+            write_long_pytest("long_deselected.sh", "1 passed, 1 deselected in 0.10s"),
+        );
+        let checks = load_configured_undo_checks(&f.conn, "R1").unwrap().unwrap();
+        assert!(
+            !checks
+                .run(wt.path(), RevertCheckScope::TreeChanged)
+                .unwrap()
+        );
+
+        // Passing control: same >256 KiB prefix followed by `1 passed` succeeds.
+        set_junit(
+            &mut f.conn,
+            write_long_pytest("long_pass.sh", "1 passed in 0.10s"),
+        );
+        let checks = load_configured_undo_checks(&f.conn, "R1").unwrap().unwrap();
+        assert!(
+            checks
+                .run(wt.path(), RevertCheckScope::TreeChanged)
+                .unwrap()
+        );
+
+        // Separate check: `smoke_cli` with `stdout_json_keys` still rejects truncated >256 KiB JSON.
+        write_repo_profile_verification(
+            &mut f.conn,
+            serde_json::json!({
+                "spec_version": 1,
+                "checks": [{
+                    "kind": "smoke_cli",
+                    "check_id": "smoke",
+                    "command": {
+                        "argv": [
+                            "/bin/sh",
+                            "-c",
+                            "printf '{\"ok\":true,\"pad\":\"'; awk 'BEGIN { for (i = 0; i < 4200; i++) printf \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" }'; printf '\"}\\n'"
+                        ],
+                        "cwd": ".",
+                        "env": [],
+                        "timeout_s": 5,
+                        "display": "smoke"
+                    },
+                    "stdin": null,
+                    "expect_exit": 0,
+                    "stdout_contains": [],
+                    "stdout_json_keys": ["ok"]
+                }],
+                "seed_check": "smoke",
+                "full_test": [],
+                "m1_checks": ["smoke"],
+                "network": "none",
+                "gpu": "none",
+                "metric_scoring": "local",
+                "proofs": [],
+                "red_on_base": {},
+                "feature_map_checks": { "areas": [] },
+                "ratchet": null,
+                "hash": "sha256:test"
+            }),
+        );
+        let checks = load_configured_undo_checks(&f.conn, "R1").unwrap().unwrap();
+        assert!(
+            !checks
+                .run(wt.path(), RevertCheckScope::TreeChanged)
+                .unwrap()
         );
     }
 
