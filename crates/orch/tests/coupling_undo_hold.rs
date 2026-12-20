@@ -1127,6 +1127,50 @@ fn hold_diagnosis_and_all_seven_recovery_actions_over_real_unix_socket() {
                 NOW - 90.0,
             )?;
             orch_store::v4::set_goal_phase(tx, "G1", "running", NOW - 90.0)?;
+            let work_plan = orch_contract::WorkPlan {
+                zones: vec![orch_contract::WorkZone {
+                    zone_id: "z1".to_owned(),
+                    name: DisplayText::new("Core", TextOrigin::Model),
+                    owns_paths: vec!["src/**".to_owned()],
+                }],
+                milestones: Vec::new(),
+                landing: orch_contract::LandingPlan {
+                    target: orch_contract::LandingTarget::Branch,
+                    branch: "orch/G1".to_owned(),
+                    remote: None,
+                    auto_apply: false,
+                    available: vec![orch_contract::LandingTarget::Branch],
+                },
+                limits: orch_contract::LimitPlan {
+                    preset: orch_contract::LimitPreset::Reserve20,
+                    human_reserve_pct: 20,
+                    allow_api_fallback: false,
+                    time_box_min: None,
+                },
+            };
+            orch_store::v4::insert_blueprint(
+                tx,
+                &orch_store::v4::BlueprintRow {
+                    goal_id: "G1".to_owned(),
+                    version: 1,
+                    hash: "sha256:bp-holds-v1".to_owned(),
+                    form: "cli".to_owned(),
+                    form_label: None,
+                    approval_mode: "review_important".to_owned(),
+                    summary: json!({}),
+                    contracts: json!({ "work": serde_json::to_value(&work_plan).unwrap() }),
+                    skeleton: Vec::new(),
+                    field_origins: std::collections::BTreeMap::new(),
+                    quality: json!({}),
+                    violations: Vec::new(),
+                    applied_skills: Vec::new(),
+                    origin: "ai".to_owned(),
+                    made_by: None,
+                    confirmed_at: Some(NOW - 85.0),
+                    confirmed_by: Some("human".to_owned()),
+                    created_at: NOW - 85.0,
+                },
+            )?;
             for i in 1..=6 {
                 let lid = format!("L{i}");
                 let cid = format!("C0000{i}");

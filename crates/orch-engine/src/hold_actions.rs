@@ -971,6 +971,16 @@ fn materialize_replan_cards(
         }
     }
 
+    let zone_owns = match crate::phase0::session::resolve_confirmed_zone_owns(
+        tx,
+        &replaced.goal_id,
+        &plan.cards,
+        false,
+    )? {
+        Ok(map) => map,
+        Err(reason) => return Ok(Err(reason)),
+    };
+
     let mut issued_ids = Vec::with_capacity(plan.cards.len());
     let mut new_slug_to_id: HashMap<&str, String> = HashMap::with_capacity(plan.cards.len());
     for pc in &plan.cards {
@@ -988,18 +998,24 @@ fn materialize_replan_cards(
         state: &'static str,
     }
 
-    let mut lineages_by_zone: HashMap<String, String> = HashMap::new();
+    let mut lineages_by_zone: HashMap<crate::phase0::session::LineageKey, String> = HashMap::new();
     let mut card_storage: Vec<ReplanCardRow> = Vec::with_capacity(plan.cards.len());
     for (pc, cid) in plan.cards.iter().zip(&issued_ids) {
-        let zone_key = pc
-            .zone_id
-            .clone()
-            .unwrap_or_else(|| format!("slug:{}", pc.slug));
+        let (zone_key, owns_paths) = match pc.zone_id.as_deref() {
+            Some(zone_id) => (
+                crate::phase0::session::LineageKey::Zone(zone_id.to_owned()),
+                zone_owns.get(zone_id).cloned().unwrap_or_default(),
+            ),
+            None => (
+                crate::phase0::session::LineageKey::CardSlug(pc.slug.clone()),
+                Vec::new(),
+            ),
+        };
         let lid = if let Some(existing) = lineages_by_zone.get(&zone_key) {
             existing.clone()
         } else {
             let id = next_unique_lineage_id(tx)?;
-            work::insert_lineage(tx, &id, &replaced.repo_id, &[], &[], now)?;
+            work::insert_lineage(tx, &id, &replaced.repo_id, &owns_paths, &[], now)?;
             lineages_by_zone.insert(zone_key, id.clone());
             id
         };
@@ -1019,6 +1035,7 @@ fn materialize_replan_cards(
         let mut card_spec =
             crate::model::CardSpec::new(&pc.slug, pc.kind, &pc.title.text, &pc.title.text);
         card_spec.depends_on = deps.clone();
+        card_spec.owns_paths = owns_paths;
         card_spec.milestone = Some(pc.milestone.as_str().to_owned());
         let spec = crate::manager::codec::spec_to_value(&card_spec);
         let initial_state = if deps.is_empty() { "ready" } else { "waiting" };
@@ -1415,6 +1432,14 @@ mod tests {
         };
         let premise_json = serde_json::to_string(&premise_report).unwrap();
         orch_store::write(&mut c2, |tx| {
+            insert_replan_test_blueprint(
+                tx,
+                "G1",
+                1,
+                "sha256:bp-auth-v1",
+                vec![("z-auth", vec!["src/auth/**"])],
+                Some(NOW - 50.0),
+            )?;
             tx.execute(
                 "INSERT INTO attempts \
                  (id, card_id, lineage_id, role, offering_id, host_id, base_sha, start_tree, \
@@ -1485,6 +1510,11 @@ mod tests {
             crate::manager::codec::card_from_row(first).expect("first replacement must decode");
         let second_card =
             crate::manager::codec::card_from_row(second).expect("second replacement must decode");
+        assert_eq!(first_card.spec.owns_paths, vec!["src/auth/**"]);
+        assert_eq!(second_card.spec.owns_paths, vec!["src/auth/**"]);
+        assert_eq!(first.lineage_id, second.lineage_id);
+        let replan_lineage = read::get_lineage(&c2, &first.lineage_id).unwrap().unwrap();
+        assert_eq!(replan_lineage.owns_paths, vec!["src/auth/**"]);
         assert_eq!(second_card.spec.depends_on, second_db_deps);
         assert!(
             !crate::manager::rules::deps_ready(
@@ -1779,5 +1809,263 @@ mod tests {
         fn now(&self) -> f64 {
             self.0
         }
+    }
+
+    fn insert_replan_test_blueprint(
+        tx: &Transaction<'_>,
+        goal_id: &str,
+        version: i64,
+        hash: &str,
+        zones: Vec<(&str, Vec<&str>)>,
+        confirmed_at: Option<f64>,
+    ) -> Result<(), StoreError> {
+        let work_plan = orch_contract::WorkPlan {
+            zones: zones
+                .into_iter()
+                .map(|(zone_id, paths)| orch_contract::WorkZone {
+                    zone_id: zone_id.to_owned(),
+                    name: orch_contract::DisplayText::new(
+                        zone_id,
+                        orch_contract::TextOrigin::Model,
+                    ),
+                    owns_paths: paths.into_iter().map(str::to_owned).collect(),
+                })
+                .collect(),
+            milestones: Vec::new(),
+            landing: orch_contract::LandingPlan {
+                target: orch_contract::LandingTarget::Branch,
+                branch: format!("orch/{goal_id}"),
+                remote: None,
+                auto_apply: false,
+                available: vec![orch_contract::LandingTarget::Branch],
+            },
+            limits: orch_contract::LimitPlan {
+                preset: orch_contract::LimitPreset::Reserve20,
+                human_reserve_pct: 20,
+                allow_api_fallback: false,
+                time_box_min: None,
+            },
+        };
+        orch_store::v4::insert_blueprint(
+            tx,
+            &orch_store::v4::BlueprintRow {
+                goal_id: goal_id.to_owned(),
+                version,
+                hash: hash.to_owned(),
+                form: "cli".to_owned(),
+                form_label: None,
+                approval_mode: "review_important".to_owned(),
+                summary: json!({}),
+                contracts: json!({ "work": serde_json::to_value(&work_plan).unwrap() }),
+                skeleton: Vec::new(),
+                field_origins: BTreeMap::new(),
+                quality: json!({}),
+                violations: Vec::new(),
+                applied_skills: Vec::new(),
+                origin: "ai".to_owned(),
+                made_by: None,
+                confirmed_at,
+                confirmed_by: confirmed_at.map(|_| "human".to_owned()),
+                created_at: confirmed_at.unwrap_or(NOW - 10.0),
+            },
+        )
+    }
+
+    #[test]
+    fn accept_replan_enforces_confirmed_blueprint_zones_and_lineage_keys() {
+        let sample_eta = orch_contract::EtaEstimate {
+            stage: "replan".into(),
+            elapsed_s: 0,
+            min_s: Some(60),
+            max_s: Some(120),
+            tier: Some(orch_contract::EstimateTier::Short),
+            provisional: true,
+            overrun_reason: None,
+            from_history: false,
+        };
+        let make_report = |cards: Vec<orch_contract::PlanCard>| -> String {
+            serde_json::to_string(&PremiseReport {
+                card_id: "C00014".into(),
+                attempt_id: "A00001".into(),
+                premise: orch_contract::DisplayText::new(
+                    "Split held card",
+                    orch_contract::TextOrigin::Model,
+                ),
+                evidence: orch_contract::DisplayText::new(
+                    "Repeated failure",
+                    orch_contract::TextOrigin::Model,
+                ),
+                proposal: orch_contract::DisplayText::new(
+                    "Replace with scoped cards",
+                    orch_contract::TextOrigin::Model,
+                ),
+                reviewer: None,
+                replan: Some(PlanPreview {
+                    cards,
+                    review_rounds: 1,
+                    violations: Vec::new(),
+                    m1_eta: sample_eta.clone(),
+                    total_eta: sample_eta.clone(),
+                    limit_safety: orch_contract::LimitSafety::Ok,
+                }),
+                weakens_acceptance: false,
+            })
+            .unwrap()
+        };
+        let make_card = |slug: &str, zone_id: Option<&str>| orch_contract::PlanCard {
+            card_id: None,
+            slug: slug.to_owned(),
+            title: orch_contract::DisplayText::new(slug, orch_contract::TextOrigin::Model),
+            kind: crate::model::CardKind::Build,
+            milestone: orch_contract::Milestone::M1,
+            zone_id: zone_id.map(str::to_owned),
+            depends_on: Vec::new(),
+            playbook: orch_contract::PlaybookKind::Feature,
+            arena: false,
+        };
+
+        // 1. Unknown zone_id must reject without cancelling C00014 or creating replacement cards.
+        let (_dir1, mut conn1) = setup_held_db();
+        let unknown_json = make_report(vec![make_card("bad-zone", Some("z9"))]);
+        orch_store::write(&mut conn1, |tx| {
+            insert_replan_test_blueprint(
+                tx,
+                "G1",
+                1,
+                "sha256:bp-replan-known",
+                vec![("z1", vec!["src/**"])],
+                Some(NOW - 50.0),
+            )?;
+            tx.execute(
+                "INSERT INTO attempts \
+                 (id, card_id, lineage_id, role, offering_id, host_id, base_sha, start_tree, \
+                  started_at, mode, premise_json) \
+                 VALUES ('A00001', 'C00014', 'L1', 'build', 'offering-b', 'local', \
+                         '1111111111111111111111111111111111111111', \
+                         '2222222222222222222222222222222222222222', ?1, 'premise_review', ?2)",
+                (NOW - 5.0, &unknown_json),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        assert!(matches!(
+            accept_replan(&mut conn1, "C00014", NOW),
+            Err(HoldActionError::Invalid(_))
+        ));
+        assert_eq!(
+            read::get_card(&conn1, "C00014").unwrap().unwrap().state,
+            "held"
+        );
+        assert_eq!(
+            read::list_cards(
+                &conn1,
+                read::CardFilter {
+                    goal_id: Some("G1"),
+                    ..read::CardFilter::default()
+                },
+            )
+            .unwrap()
+            .len(),
+            1
+        );
+
+        // 2. Confirmed v1 (`z1: src/**`, `slug:free: lib/**`) + later unconfirmed v2 (`z1: docs/**`):
+        //    replacement cards must inherit v1's owns_paths (never v2) and separate
+        //    Zone("slug:free") from unzoned CardSlug("free").
+        let (_dir2, mut conn2) = setup_held_db();
+        let valid_json = make_report(vec![
+            make_card("replan-z1", Some("z1")),
+            make_card("replan-zslug", Some("slug:free")),
+            make_card("free", None),
+        ]);
+        orch_store::write(&mut conn2, |tx| {
+            insert_replan_test_blueprint(
+                tx,
+                "G1",
+                1,
+                "sha256:bp-replan-v1",
+                vec![("z1", vec!["src/**"]), ("slug:free", vec!["lib/**"])],
+                Some(NOW - 50.0),
+            )?;
+            insert_replan_test_blueprint(
+                tx,
+                "G1",
+                2,
+                "sha256:bp-replan-v2-unconfirmed",
+                vec![("z1", vec!["docs/**"]), ("slug:free", vec!["other/**"])],
+                None,
+            )?;
+            tx.execute(
+                "INSERT INTO attempts \
+                 (id, card_id, lineage_id, role, offering_id, host_id, base_sha, start_tree, \
+                  started_at, mode, premise_json) \
+                 VALUES ('A00001', 'C00014', 'L1', 'build', 'offering-b', 'local', \
+                         '1111111111111111111111111111111111111111', \
+                         '2222222222222222222222222222222222222222', ?1, 'premise_review', ?2)",
+                (NOW - 5.0, &valid_json),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        assert!(matches!(
+            accept_replan(&mut conn2, "C00014", NOW).unwrap(),
+            HoldActionOutcome::Applied { .. }
+        ));
+        let active: Vec<_> = read::list_cards(
+            &conn2,
+            read::CardFilter {
+                goal_id: Some("G1"),
+                ..read::CardFilter::default()
+            },
+        )
+        .unwrap()
+        .into_iter()
+        .filter(|c| c.state != "cancelled")
+        .collect();
+        assert_eq!(active.len(), 3);
+        let z1_row = active.iter().find(|c| c.slug == "replan-z1").unwrap();
+        let zslug_row = active.iter().find(|c| c.slug == "replan-zslug").unwrap();
+        let free_row = active.iter().find(|c| c.slug == "free").unwrap();
+
+        assert_eq!(
+            crate::manager::codec::spec_from_value(&z1_row.spec)
+                .unwrap()
+                .owns_paths,
+            vec!["src/**"]
+        );
+        assert_eq!(
+            read::get_lineage(&conn2, &z1_row.lineage_id)
+                .unwrap()
+                .unwrap()
+                .owns_paths,
+            vec!["src/**"]
+        );
+        assert_ne!(zslug_row.lineage_id, free_row.lineage_id);
+        assert_eq!(
+            crate::manager::codec::spec_from_value(&zslug_row.spec)
+                .unwrap()
+                .owns_paths,
+            vec!["lib/**"]
+        );
+        assert_eq!(
+            read::get_lineage(&conn2, &zslug_row.lineage_id)
+                .unwrap()
+                .unwrap()
+                .owns_paths,
+            vec!["lib/**"]
+        );
+        assert!(
+            crate::manager::codec::spec_from_value(&free_row.spec)
+                .unwrap()
+                .owns_paths
+                .is_empty()
+        );
+        assert!(
+            read::get_lineage(&conn2, &free_row.lineage_id)
+                .unwrap()
+                .unwrap()
+                .owns_paths
+                .is_empty()
+        );
     }
 }
