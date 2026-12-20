@@ -1609,6 +1609,132 @@ fn local_admission_delays_the_attempt_and_reports_each_reason_once() {
     assert_eq!(f.worker.steps.len(), 1);
 }
 
+/// One card of a Screen 0 goal through the merge queue to `main`, with a bare source
+/// repository to compare.
+fn finish_the_only_card(f: &mut Fixture, clock: &Manual) {
+    f.conn
+        .execute(
+            "INSERT INTO phase0_sessions (goal_id, folder_json, updated_at) VALUES ('G1', '{}', 0)",
+            [],
+        )
+        .unwrap();
+    let src = f._dir.path().join("source.git");
+    f.git
+        .git
+        .run(
+            &[
+                "clone",
+                "-q",
+                "--bare",
+                "--no-hardlinks",
+                "-b",
+                "main",
+                f.git.path.to_str().unwrap(),
+                src.to_str().unwrap(),
+            ],
+            &Run::default(),
+        )
+        .unwrap();
+    f.conn
+        .execute(
+            "UPDATE repos SET source_path=? WHERE id='R1'",
+            [src.to_str().unwrap()],
+        )
+        .unwrap();
+    f.worker.results.push_back(f.success());
+    f.judge.results.push_back(pass());
+    f.checker.results = [CheckResult::Pass, CheckResult::Pass].into();
+    let mut engine = f.timed(clock);
+    for _ in 0..8 {
+        if !engine
+            .tick()
+            .expect("a failed briefing must not fail the tick")
+        {
+            break;
+        }
+    }
+    assert_eq!(
+        read::get_card(&f.conn, CARD).unwrap().unwrap().state,
+        "merged"
+    );
+    assert_eq!(
+        read::get_goal(&f.conn, "G1").unwrap().unwrap().state,
+        "done"
+    );
+    // The source compare that follows a finished goal ran.
+    assert_eq!(
+        orch_store::notices::get(&f.conn, "result_fetch:R1")
+            .unwrap()
+            .unwrap()
+            .level,
+        "info"
+    );
+}
+
+fn goal_phase(f: &Fixture) -> String {
+    f.conn
+        .query_row("SELECT phase FROM goals WHERE id='G1'", [], |r| r.get(0))
+        .unwrap()
+}
+
+fn briefings(f: &Fixture) -> i64 {
+    f.conn
+        .query_row("SELECT COUNT(*) FROM briefings", [], |r| r.get(0))
+        .unwrap()
+}
+
+#[test]
+fn merging_the_last_card_of_a_running_goal_makes_its_briefing_and_a_crash_left_goal_gets_one_next()
+{
+    let mut f = Fixture::new(false);
+    let clock = Manual(std::cell::Cell::new(100.0));
+    assert_eq!(goal_phase(&f), "running");
+    finish_the_only_card(&mut f, &clock);
+    assert_eq!(goal_phase(&f), "briefing");
+    assert_eq!(briefings(&f), 1);
+    // A crash between the goal's `done` and its briefing leaves it `done` and `running`.
+    f.conn
+        .execute_batch("DELETE FROM briefings; UPDATE goals SET phase='running' WHERE id='G1';")
+        .unwrap();
+    clock.0.set(200.0);
+    assert!(f.timed(&clock).tick().unwrap());
+    assert_eq!(goal_phase(&f), "briefing");
+    assert_eq!(briefings(&f), 1);
+    assert!(!f.timed(&clock).tick().unwrap());
+}
+
+#[test]
+fn a_failed_goal_done_briefing_still_settles_the_goal_and_requests_the_source_compare() {
+    let mut f = Fixture::new(false);
+    // The briefing is made after the goal's `done` commits; make its write fail.
+    f.conn
+        .execute_batch(
+            "CREATE TEMP TRIGGER no_briefing BEFORE INSERT ON briefings
+             BEGIN SELECT RAISE(ABORT, 'briefing write failed'); END;",
+        )
+        .unwrap();
+    let clock = Manual(std::cell::Cell::new(100.0));
+    finish_the_only_card(&mut f, &clock);
+    assert_eq!(briefings(&f), 0);
+    // Still landable, and not retried every tick.
+    assert_eq!(goal_phase(&f), "done");
+    let events = read::list_events(&f.conn, None, None, 100).unwrap();
+    let warned: Vec<_> = events
+        .iter()
+        .filter(|e| e.kind == "goal_state" && e.level == "warn")
+        .collect();
+    assert_eq!(warned.len(), 1, "{events:?}");
+    assert_eq!(warned[0].payload["briefing"], false);
+    assert!(
+        warned[0].payload["reason"]
+            .as_str()
+            .unwrap()
+            .contains("briefing write failed")
+    );
+    clock.0.set(200.0);
+    assert!(!f.timed(&clock).tick().unwrap());
+}
+
 #[test]
 fn setup_warnings_are_advisory_and_only_changed_results_emit_events() {
     use orch_engine::state::StatePaths;

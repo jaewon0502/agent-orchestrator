@@ -46,6 +46,9 @@ pub enum HoldActionOutcome {
         attempt_id: String,
         failures: Vec<String>,
     },
+    /// Human workspace submission changed nothing (`result_tree == start_tree`). No attempt is
+    /// recorded or issued; the card stays `held` and the workspace stays open for a resubmit.
+    NoChanges { card_id: String },
     /// Card is no longer in an actionable `held` state (or no open workspace exists for
     /// `hold_workspace_done`).
     Stale,
@@ -569,8 +572,8 @@ pub fn complete_workspace_fix_with_tree(
             return Ok(HoldActionOutcome::Stale);
         };
         let opened_at = ws.get("opened_at").and_then(Value::as_f64).unwrap_or(now);
-        let attempt_id = work::issue_id(tx, IdKind::Attempt)?;
         if !check_failures.is_empty() {
+            let attempt_id = work::issue_id(tx, IdKind::Attempt)?;
             let reason = check_failures.join(",");
             tx.execute(
                 "INSERT INTO attempts \
@@ -599,12 +602,9 @@ pub fn complete_workspace_fix_with_tree(
         }
 
         if result_tree == start_tree {
-            return Ok(HoldActionOutcome::CheckFailed {
-                card_id: card.id,
-                attempt_id,
-                failures: vec!["no_changes".to_owned()],
-            });
+            return Ok(HoldActionOutcome::NoChanges { card_id: card.id });
         }
+        let attempt_id = work::issue_id(tx, IdKind::Attempt)?;
 
         tx.execute(
             "INSERT INTO attempts \
@@ -1346,6 +1346,44 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn an_unchanged_workspace_submission_records_no_attempt_and_keeps_the_workspace_open() {
+        let (_d, mut conn) = setup_held_db();
+        let start = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+        record_workspace_opened_with_tree(
+            &mut conn,
+            "C00014",
+            "/tmp/ws/C00014",
+            Some("1111111111111111111111111111111111111111"),
+            Some(start),
+            None,
+            NOW,
+        )
+        .unwrap();
+        let attempts = |conn: &Connection| -> i64 {
+            conn.query_row("SELECT COUNT(*) FROM attempts", [], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(
+            complete_workspace_fix_with_tree(&mut conn, "C00014", start, &[], NOW + 1.0).unwrap(),
+            HoldActionOutcome::NoChanges {
+                card_id: "C00014".into()
+            }
+        );
+        assert_eq!(attempts(&conn), 0);
+        assert_eq!(
+            read::get_card(&conn, "C00014").unwrap().unwrap().state,
+            "held"
+        );
+        // The workspace is still open, so a real change can be submitted afterwards.
+        let changed = "2222222222222222222222222222222222222222";
+        assert!(matches!(
+            complete_workspace_fix_with_tree(&mut conn, "C00014", changed, &[], NOW + 2.0).unwrap(),
+            HoldActionOutcome::Applied { .. }
+        ));
+        assert_eq!(attempts(&conn), 1);
     }
 
     #[test]
