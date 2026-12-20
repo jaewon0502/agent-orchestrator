@@ -5,14 +5,15 @@
 # author cannot approve their own PR, so the approval always comes from the other team.
 # Set settings.codeowners_mode = "other" once a team has two or more members.
 
-# lane a2: engine and docs: Rust engine, store, merge queue, claude/agy adapters, Mock scenarios, coupling tests; Python manager; real runs, measurement, perf, P1c, DESIGN (Team A)
+# lane a2: Python manager, real runs, measurement, perf, P1c, DESIGN and default ownership (Team A)
 * @jaewon0502 @h2g0219-ops
-/crates/orch-engine/** @jaewon0502 @h2g0219-ops
-/crates/orch-store/** @jaewon0502 @h2g0219-ops
-/crates/orch-mergeq/** @jaewon0502 @h2g0219-ops
-/crates/orch-mergeq-model/** @jaewon0502 @h2g0219-ops
-/crates/orch-adapter-claude/** @jaewon0502 @h2g0219-ops
-/crates/orch-adapter-agy/** @jaewon0502 @h2g0219-ops
+# lane b4: Rust engine, store except migrations, merge queue and model, Claude/agy adapters, Mock scenarios and coupling tests (Team B)
+/crates/orch-engine/** @h2g0219-ops @jaewon0502
+/crates/orch-store/** @h2g0219-ops @jaewon0502
+/crates/orch-mergeq/** @h2g0219-ops @jaewon0502
+/crates/orch-mergeq-model/** @h2g0219-ops @jaewon0502
+/crates/orch-adapter-claude/** @h2g0219-ops @jaewon0502
+/crates/orch-adapter-agy/** @h2g0219-ops @jaewon0502
 # lane a1: commander core (Python reference; the Rust commander comes with P1b): validation, budget, ledger, session runtime, human ops server side, check records (Team A)
 /src/orch/commander/** @jaewon0502 @h2g0219-ops
 /src/orch/manager/commander*.py @jaewon0502 @h2g0219-ops
@@ -146,10 +147,10 @@
 /crates/orch-contract/** @jaewon0502 @h2g0219-ops
 /crates/orch-harness/** @jaewon0502 @h2g0219-ops
 /crates/orch-store/migrations/** @jaewon0502 @h2g0219-ops
-# lane a2: engine and docs: Rust engine, store, merge queue, claude/agy adapters, Mock scenarios, coupling tests; Python manager; real runs, measurement, perf, P1c, DESIGN (Team A)
-/crates/orch-mock/scenarios/** @jaewon0502 @h2g0219-ops
-/crates/orch/tests/coupling*.rs @jaewon0502 @h2g0219-ops
-/crates/orch/tests/coupling/** @jaewon0502 @h2g0219-ops
+# lane b4: Rust engine, store except migrations, merge queue and model, Claude/agy adapters, Mock scenarios and coupling tests (Team B)
+/crates/orch-mock/scenarios/** @h2g0219-ops @jaewon0502
+/crates/orch/tests/coupling*.rs @h2g0219-ops @jaewon0502
+/crates/orch/tests/coupling/** @h2g0219-ops @jaewon0502
 # docs owned by section (see [[doc]] in lanes.toml)
 /DESIGN.md @jaewon0502 @h2g0219-ops
 /USAGE.md @jaewon0502 @h2g0219-ops

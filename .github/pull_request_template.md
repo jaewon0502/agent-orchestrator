@@ -14,7 +14,7 @@ tests that cover the change. Otherwise "none". -->
 
 ## Mock and snapshots
 
-<!-- Mock scenarios this PR changes because engine behaviour changed (Team A), the coupling
+<!-- Mock scenarios this PR changes because engine behaviour changed (b4), the coupling
 tests that cover them, and the screen snapshots that change as a result (Team B accepts them
 on this branch). Python reference only: READY ids added. Otherwise "none". -->
 
