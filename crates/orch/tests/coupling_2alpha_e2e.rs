@@ -112,8 +112,15 @@ fn private_dir(path: &Path) {
 }
 
 fn short_tmp(tag: &str) -> PathBuf {
+    // Use `/tmp` on Unix so `StatePaths::human_socket()` (`.../sockets/human/orch.sock`) stays
+    // well below macOS's 104-byte `sun_path` limit even when `$TMPDIR` is deep under `/var/folders`.
+    let base = if Path::new("/tmp").is_dir() {
+        PathBuf::from("/tmp")
+    } else {
+        std::env::temp_dir()
+    };
     let n = RandomState::new().hash_one((std::process::id(), tag, Instant::now()));
-    let dir = std::env::temp_dir().join(format!("orch-e2e-{tag}-{:08x}", n as u32));
+    let dir = base.join(format!("oe-{tag}-{:08x}", n as u32));
     private_dir(&dir);
     dir.canonicalize().unwrap()
 }
