@@ -2,20 +2,29 @@
 //! (DESIGN.md §25.6, α25).
 //!
 //! Objects move only through `git fetch --no-tags` executed in the source repository: never
-//! `--shared`, alternates, or `git worktree`. Every git command in the source repository clears
-//! inherited `GIT_*` environment variables and forces `-c core.hooksPath=/dev/null` so repository
-//! hooks never run during landing.
+//! `--shared`, alternates, or `git worktree`.
+//!
+//! The source is the person's folder, which may come from someone else, so no git landing runs
+//! in it may start a program its repository names or write into an orch root. Before anything
+//! else landing checks the source again as Screen 0 did ([`folder::repository_still_allowed`]),
+//! and every git goes through [`Git::run`] as the manager's own do: the safety options of
+//! [`crate::gitops::SAFE_CONFIG`] (no hooks, no fsmonitor, no submodule recursion), the hooks
+//! the source's config names turned off by name, neither system nor global config, an
+//! environment built from scratch with [`crate::gitops::TRANSPORT_ENV`], and a deadline. The
+//! dirty check is the Screen 0 count, which turns off the filters the folder's config defines,
+//! and a source that defines any is never merged into: its filters would run as the work tree
+//! is updated.
 
 use std::ffi::OsString;
 use std::fs;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 
 use orch_contract::LandingTarget;
 use orch_contract::ids::{Kind, format_id, parse_id};
 
-use crate::gitops::TRANSPORT_ENV;
+use crate::gitops::{Git, GitOptions, Run, SLOW_TIMEOUT};
+use crate::phase0::folder::{self, FolderGuard};
 
 const ZERO_OID: &str = "0000000000000000000000000000000000000000";
 
@@ -87,14 +96,17 @@ pub struct LandingRequest<'a> {
     pub target: LandingTarget,
     /// Commit SHA orch last landed onto `refs/heads/orch/<goal_id>`, if any, for CAS updates.
     pub last_landed_branch_sha: Option<&'a str>,
+    /// The Screen 0 guard (orch roots and home) the source must still pass.
+    pub guard: &'a FolderGuard,
 }
 
 /// Land canonical `refs/heads/main` into the person's source repository according to
 /// `DESIGN.md` §25.6.
 ///
 /// # Errors
-/// Returns [`LandingError`] if inputs are invalid, either repository is missing/unowned,
-/// `target` is not locally supported (`LandingTarget::Pr`), or git cannot fetch/update refs.
+/// Returns [`LandingError`] if inputs are invalid, either repository is missing/unowned, the
+/// source no longer passes the Screen 0 repository checks, `target` is not locally supported
+/// (`LandingTarget::Pr`), or git cannot fetch/update refs.
 pub fn land(req: &LandingRequest<'_>) -> Result<LandingOutcome, LandingError> {
     let (_, num) =
         parse_id(req.goal_id, Some(Kind::Goal)).map_err(|_| LandingError::InvalidGoalId)?;
@@ -108,6 +120,15 @@ pub fn land(req: &LandingRequest<'_>) -> Result<LandingOutcome, LandingError> {
     if source == canonical {
         return Err(LandingError::InvalidRepository(
             "source and canonical repositories match",
+        ));
+    }
+    // The person may have changed the folder since Screen 0: its git directory may now reach an
+    // orch root through a symlink, where the fetch, update-ref and merge below would write, or it
+    // may have turned into a partial clone, which fetches the objects it lacks through a program
+    // its config names.
+    if !folder::repository_still_allowed(&source, req.guard) {
+        return Err(LandingError::InvalidRepository(
+            "source no longer passes the Screen 0 repository checks",
         ));
     }
     if !is_work_tree(&source) {
@@ -269,8 +290,24 @@ fn land_main(
                 Some((FallbackReason::NotFastForward, default_branch)),
             );
         }
+        // Updating the work tree writes each changed file through the smudge or process filter
+        // the source's config gives it, a program the folder names. Such a filter may be the
+        // person's own, but the folder may come from someone else, so a source whose config
+        // defines any filter driver, or whose drivers cannot be listed, keeps its work tree as
+        // it is and gets a branch, as a dirty one does.
+        if folder::defines_filter_driver(source) != Some(false) {
+            return land_branch(
+                source,
+                goal_id,
+                sha,
+                last_landed_branch_sha,
+                Some((FallbackReason::DirtyWorktree, default_branch)),
+            );
+        }
         let commits = count_commits(source, existing.as_deref(), sha);
         let clear_merge_opts = format!("branch.{default_branch}.mergeOptions=");
+        // `--no-verify-signatures`: the folder's `merge.verifySignatures` would check a signed
+        // commit with the `gpg.program` its config names.
         let merged = run_git(
             source,
             false,
@@ -283,6 +320,7 @@ fn land_main(
                 "--ff-only",
                 "--no-squash",
                 "--no-overwrite-ignore",
+                "--no-verify-signatures",
                 "--",
                 sha,
             ],
@@ -423,31 +461,71 @@ pub(super) fn is_symbolic_ref(dir: &Path, full_ref: &str) -> bool {
     run_git(dir, true, &["symbolic-ref", "--quiet", "--", full_ref]).is_some()
 }
 
-fn build_git_cmd(dir: &Path, read_only: bool, args: &[&str]) -> Command {
-    let path_env = std::env::var_os("PATH").unwrap_or_else(|| OsString::from("/usr/bin:/bin"));
-    let mut cmd = Command::new("git");
-    cmd.env_clear()
-        .env("PATH", path_env)
-        .env("LC_ALL", "C")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .envs(TRANSPORT_ENV.iter().copied());
-    if read_only {
-        cmd.env("GIT_OPTIONAL_LOCKS", "0");
-    }
-    cmd.arg("-C")
-        .arg(dir)
-        .args(["-c", "core.hooksPath=/dev/null"])
-        .args(args)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null());
-    cmd
+/// `-c` options of every landing git, after [`crate::gitops::SAFE_CONFIG`]. A fetch into a
+/// repository that borrows objects (`objects/info/alternates`) lists the lender's refs with the
+/// `core.alternateRefsCommand` the folder's config names; an empty one names no program, so git
+/// starts none and takes no refs from the lender.
+const SOURCE_CONFIG: &[&str] = &["core.alternateRefsCommand="];
+
+/// `git -C <dir> <args>` as every landing git runs, in the source or the canonical repository:
+/// through [`Git::run`] with [`SOURCE_CONFIG`] and `-c` options that turn off every hook the
+/// repository's config names ([`folder::hook_overrides`], listed again for each command), from
+/// `/` and in its own session, its process group killed past [`SLOW_TIMEOUT`]. The runner's
+/// [`crate::gitops::TRANSPORT_ENV`] keeps the fetch from canonical, a local path, on the `file`
+/// transport whatever the folder's config says (its own `protocol.<scheme>.allow` beats
+/// `protocol.allow=never`, and its `url.<base>.insteadOf` can turn the canonical path into an
+/// `ext::` url), and keeps git from fetching an object it lacks from a promisor remote.
+/// `read_only` adds `--no-optional-locks`, so a read never rewrites the index. Its stdout when
+/// it exits 0; `None` when the hooks cannot be listed or turned off, or git cannot be found or
+/// started, is older than gitops accepts, exits non-zero or runs past its deadline.
+pub(super) fn run_git(dir: &Path, read_only: bool, args: &[&str]) -> Option<Vec<u8>> {
+    let (git, argv, config) = landing_git(dir, read_only, args)?;
+    let config: Vec<&str> = config.iter().map(String::as_str).collect();
+    let run = Run {
+        config: &config,
+        ..Run::default()
+    };
+    git.run(&argv, &run).ok().map(|res| res.stdout)
 }
 
-pub(super) fn run_git(dir: &Path, read_only: bool, args: &[&str]) -> Option<Vec<u8>> {
-    let out = build_git_cmd(dir, read_only, args).output().ok()?;
-    out.status.success().then_some(out.stdout)
+/// The runner, the arguments after the safety options and the `-c` options of [`run_git`].
+fn landing_git(
+    dir: &Path,
+    read_only: bool,
+    args: &[&str],
+) -> Option<(Git, Vec<OsString>, Vec<String>)> {
+    let dir = std::path::absolute(dir).ok()?;
+    let config: Vec<String> = SOURCE_CONFIG
+        .iter()
+        .map(|kv| (*kv).to_owned())
+        .chain(folder::hook_overrides(&dir)?)
+        .collect();
+    let opts = GitOptions {
+        timeout: SLOW_TIMEOUT,
+        ..GitOptions::default()
+    };
+    let git = Git::new(Path::new("/dev/null"), opts).ok()?;
+    let mut argv = vec![OsString::from("-C"), dir.into_os_string()];
+    if read_only {
+        argv.push("--no-optional-locks".into());
+    }
+    argv.extend(args.iter().map(OsString::from));
+    Some((git, argv, config))
+}
+
+/// The git [`run_git`] runs, as a [`std::process::Command`] with the same arguments and
+/// environment, so a test can take that environment apart.
+#[cfg(test)]
+fn run_git_command(dir: &Path, read_only: bool, args: &[&str]) -> std::process::Command {
+    let (git, argv, config) = landing_git(dir, read_only, args).expect("landing git");
+    let config: Vec<&str> = config.iter().map(String::as_str).collect();
+    let argv = git.argv(&argv, None, None, &config);
+    let mut cmd = std::process::Command::new(&argv[0]);
+    cmd.args(&argv[1..])
+        .env_clear()
+        .envs(git.env(None, &[]))
+        .current_dir("/");
+    cmd
 }
 
 pub(super) fn is_work_tree(dir: &Path) -> bool {
@@ -472,14 +550,12 @@ pub(super) fn symbolic_head(dir: &Path) -> Option<String> {
     (!s.is_empty()).then_some(s)
 }
 
+/// Whether the work tree at `dir` has changes a merge into it could overwrite, by the Screen 0
+/// count ([`folder::dirty_files`]), which runs none of the filters, fsmonitor or submodule
+/// statuses the folder names. An unknown count is dirty, so landing leaves the work tree alone
+/// and lands a branch. Never `Err`; the `Result` stays for its callers.
 pub(super) fn worktree_is_dirty(dir: &Path) -> Result<bool, LandingError> {
-    let out = run_git(
-        dir,
-        true,
-        &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
-    )
-    .ok_or(LandingError::GitFailed("git status failed"))?;
-    Ok(!out.is_empty())
+    Ok(folder::dirty_files(dir).is_none_or(|n| n > 0))
 }
 
 pub(super) fn is_ancestor(dir: &Path, ancestor: &str, descendant: &str) -> bool {
@@ -515,26 +591,17 @@ fn next_available_branch(dir: &Path, base: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::lures::{Folder, Lure, git};
     use super::*;
     use std::os::unix::fs::PermissionsExt;
-
-    fn git(dir: &Path, args: &[&str]) -> String {
-        let out = build_git_cmd(dir, false, args)
-            .env("GIT_AUTHOR_NAME", "test")
-            .env("GIT_AUTHOR_EMAIL", "test@example.com")
-            .env("GIT_COMMITTER_NAME", "test")
-            .env("GIT_COMMITTER_EMAIL", "test@example.com")
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "git {args:?} failed");
-        String::from_utf8(out.stdout).unwrap().trim().to_owned()
-    }
 
     struct Repos {
         _tmp: tempfile::TempDir,
         source: PathBuf,
         canonical: PathBuf,
         hook_marker: PathBuf,
+        /// Orch roots and a home elsewhere: an ordinary source passes it.
+        guard: FolderGuard,
     }
 
     impl Repos {
@@ -544,8 +611,15 @@ mod tests {
             let source = root.join("source");
             let canonical = root.join("canonical.git");
             let hook_marker = root.join("hook-ran");
+            let home = root.join("home");
             fs::create_dir_all(&source).unwrap();
             fs::create_dir_all(&canonical).unwrap();
+            fs::create_dir_all(&home).unwrap();
+            let guard = FolderGuard::new(
+                home.join(".local/state/agent-orchestrator"),
+                home.join(".config/agent-orchestrator"),
+                Some(home),
+            );
 
             git(&source, &["init", "-q", "-b", default_branch]);
             fs::write(source.join("app.txt"), "v1\n").unwrap();
@@ -583,6 +657,7 @@ mod tests {
                 source,
                 canonical,
                 hook_marker,
+                guard,
             }
         }
 
@@ -632,6 +707,7 @@ mod tests {
             default_branch: "main",
             target: LandingTarget::Branch,
             last_landed_branch_sha: None,
+            guard: &repos.guard,
         })
         .unwrap();
         assert_eq!(
@@ -657,6 +733,7 @@ mod tests {
             default_branch: "main",
             target: LandingTarget::Branch,
             last_landed_branch_sha: Some(&sha1),
+            guard: &repos.guard,
         })
         .unwrap();
         assert_eq!(
@@ -684,6 +761,7 @@ mod tests {
             default_branch: "main",
             target: LandingTarget::Branch,
             last_landed_branch_sha: Some(&sha2),
+            guard: &repos.guard,
         })
         .unwrap();
         assert_eq!(
@@ -715,6 +793,7 @@ mod tests {
             default_branch: "master",
             target: LandingTarget::Main,
             last_landed_branch_sha: None,
+            guard: &repos.guard,
         })
         .unwrap();
         assert_eq!(
@@ -751,6 +830,7 @@ mod tests {
             default_branch: "master",
             target: LandingTarget::Main,
             last_landed_branch_sha: None,
+            guard: &repos.guard,
         })
         .unwrap();
         assert_eq!(
@@ -788,6 +868,7 @@ mod tests {
             default_branch: "main",
             target: LandingTarget::Main,
             last_landed_branch_sha: None,
+            guard: &repos2.guard,
         })
         .unwrap();
         assert_eq!(
@@ -821,6 +902,7 @@ mod tests {
             default_branch: "master",
             target: LandingTarget::Main,
             last_landed_branch_sha: None,
+            guard: &repos.guard,
         })
         .unwrap();
         assert_eq!(
@@ -858,6 +940,7 @@ mod tests {
             default_branch: "main",
             target: LandingTarget::Branch,
             last_landed_branch_sha: None,
+            guard: &repos.guard,
         })
         .unwrap();
         assert!(matches!(first, LandingOutcome::Landed { .. }));
@@ -870,6 +953,7 @@ mod tests {
             default_branch: "main",
             target: LandingTarget::Branch,
             last_landed_branch_sha: Some(&sha1),
+            guard: &repos.guard,
         })
         .unwrap();
         assert_eq!(
@@ -902,6 +986,7 @@ mod tests {
             default_branch: "main",
             target: LandingTarget::Main,
             last_landed_branch_sha: None,
+            guard: &repos2.guard,
         })
         .unwrap();
         assert_eq!(
@@ -978,6 +1063,7 @@ mod tests {
             default_branch: "main",
             target: LandingTarget::Main,
             last_landed_branch_sha: None,
+            guard: &repos.guard,
         })
         .unwrap();
         assert_eq!(
@@ -1017,6 +1103,7 @@ mod tests {
             default_branch: "main",
             target: LandingTarget::Main,
             last_landed_branch_sha: None,
+            guard: &repos.guard,
         })
         .unwrap();
         assert_eq!(
@@ -1053,6 +1140,7 @@ mod tests {
             default_branch: "main",
             target: LandingTarget::Branch,
             last_landed_branch_sha: Some(&base),
+            guard: &repos.guard,
         })
         .unwrap_err();
         assert_eq!(
@@ -1078,6 +1166,7 @@ mod tests {
             default_branch: "main-alias",
             target: LandingTarget::Main,
             last_landed_branch_sha: None,
+            guard: &repos.guard,
         })
         .unwrap_err();
         assert_eq!(
@@ -1107,10 +1196,709 @@ mod tests {
                 || {
                     let head = resolve_ref_commit(&l.repo, "refs/remotes/origin/HEAD");
                     assert_eq!(head, None, "{lure:?}");
-                    assert!(worktree_is_dirty(&l.repo).is_err(), "{lure:?}");
+                    // The count fails on the missing HEAD commit: unknown, so dirty.
+                    assert_eq!(worktree_is_dirty(&l.repo), Ok(true), "{lure:?}");
                 },
-                || build_git_cmd(&l.repo, true, &read),
+                || run_git_command(&l.repo, true, &read),
             );
+        }
+    }
+
+    /// How a landing of a lured folder ended.
+    #[derive(Debug, PartialEq, Eq)]
+    enum Ends {
+        Landed(String),
+        FellBack(String),
+        Refused,
+        FetchFailed,
+        Other(String),
+    }
+
+    fn land_lured(folder: &Folder, target: LandingTarget) -> Ends {
+        let out = land(&LandingRequest {
+            goal_id: "G1",
+            canonical_repo: &folder.canonical,
+            source_repo: &folder.source,
+            default_branch: "main",
+            target,
+            last_landed_branch_sha: None,
+            guard: &folder.guard,
+        });
+        match out {
+            Ok(LandingOutcome::Landed { ref_name, .. }) => Ends::Landed(ref_name),
+            Ok(LandingOutcome::FellBackToBranch {
+                reason: FallbackReason::DirtyWorktree,
+                ref_name,
+                ..
+            }) => Ends::FellBack(ref_name),
+            Err(LandingError::InvalidRepository(
+                "source no longer passes the Screen 0 repository checks",
+            )) => Ends::Refused,
+            Err(LandingError::GitFailed("fetch from canonical failed")) => Ends::FetchFailed,
+            other => Ends::Other(format!("{other:?}")),
+        }
+    }
+
+    /// For a lured folder: whether its stale work tree counts as dirty, and how a branch and a
+    /// main landing end.
+    fn expected(lure: Lure) -> (bool, Ends, Ends) {
+        let branch = || Ends::Landed("orch/G1".to_owned());
+        match lure {
+            Lure::Fsmonitor | Lure::Submodule | Lure::AlternateRefs | Lure::SignedTip => {
+                (false, branch(), Ends::Landed("main".to_owned()))
+            }
+            // Only the filter could tell whether `a.txt` changed, and the merge would run it.
+            Lure::Clean | Lure::Process | Lure::Smudge | Lure::Include => {
+                (true, branch(), Ends::FellBack("orch/G1".to_owned()))
+            }
+            Lure::HookReferenceTransaction
+            | Lure::HookPostMerge
+            | Lure::HookPostCheckout
+            | Lure::HookPostIndexChange
+            | Lure::HookInclude => (false, branch(), Ends::Landed("main".to_owned())),
+            // Its hooks cannot be turned off, so no git runs in it: the count is unknown.
+            Lure::LfsSymlink | Lure::PartialClone | Lure::HookBadName | Lure::HookFlood => {
+                (true, Ends::Refused, Ends::Refused)
+            }
+            Lure::FetchHeadSymlink | Lure::FetchHeadHardlink | Lure::ReflogHardlink => {
+                (false, Ends::Refused, Ends::Refused)
+            }
+            Lure::ExtTransport => (false, Ends::FetchFailed, Ends::FetchFailed),
+        }
+    }
+
+    #[test]
+    fn lured_dirty_check_runs_nothing_and_takes_an_unknown_count_for_dirty() {
+        let mut wrong = Vec::new();
+        for lure in lures::ALL {
+            let folder = Folder::new(lure);
+            folder.stale();
+            let dirty = worktree_is_dirty(&folder.source);
+            wrong.extend(folder.trespasses("dirty check"));
+            if dirty != Ok(expected(lure).0) {
+                wrong.push(format!("{lure:?} dirty check: {dirty:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
+    fn lured_branch_landing_runs_nothing_and_writes_into_no_orch_root() {
+        let mut wrong = Vec::new();
+        for lure in lures::ALL {
+            let folder = Folder::new(lure);
+            let ends = land_lured(&folder, LandingTarget::Branch);
+            wrong.extend(folder.trespasses("branch landing"));
+            if ends != expected(lure).1 {
+                wrong.push(format!("{lure:?} branch landing: {ends:?}"));
+            } else if let Ends::Landed(branch) = ends {
+                let canonical_main = lures::rev(&folder.canonical, "refs/heads/main");
+                let landed = lures::rev(&folder.source, &format!("refs/heads/{branch}"));
+                if landed != canonical_main {
+                    wrong.push(format!("{lure:?} branch landing: {branch} at {landed:?}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
+    fn lured_main_landing_runs_nothing_and_writes_into_no_orch_root() {
+        let mut wrong = Vec::new();
+        for lure in lures::ALL {
+            let folder = Folder::new(lure);
+            let before = lures::rev(&folder.source, "refs/heads/main");
+            let ends = land_lured(&folder, LandingTarget::Main);
+            wrong.extend(folder.trespasses("main landing"));
+            if ends != expected(lure).2 {
+                wrong.push(format!("{lure:?} main landing: {ends:?}"));
+                continue;
+            }
+            let main = lures::rev(&folder.source, "refs/heads/main");
+            let a = fs::read_to_string(folder.source.join("a.txt")).ok();
+            let want = if ends != Ends::Landed("main".to_owned()) {
+                // The checked-out branch and its work tree stay as they were.
+                (before, "a\n")
+            } else if lure == Lure::Submodule {
+                (lures::rev(&folder.canonical, "refs/heads/main"), "a\n")
+            } else {
+                (lures::rev(&folder.canonical, "refs/heads/main"), "a2\n")
+            };
+            if (&main, a.as_deref()) != (&want.0, Some(want.1)) {
+                wrong.push(format!("{lure:?} main landing: main {main:?}, a.txt {a:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
+    fn lured_partial_clone_git_fetches_no_missing_object() {
+        // Landing refuses a partial clone first; its git would not fetch either.
+        let folder = Folder::new(Lure::PartialClone);
+        assert_eq!(run_git(&folder.source, true, &["ls-tree", "HEAD"]), None);
+        assert_eq!(folder.trespasses("ls-tree"), Vec::<String>::new());
+    }
+}
+
+/// Person's folders whose repository names programs ("lures"), for the tests of the git that
+/// landing and the dirty count run in them. Every program a lure names appends a line to the
+/// folder's marker if it ever runs, and the orch roots must not change.
+#[cfg(test)]
+pub(crate) mod lures {
+    use std::fs;
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, SystemTime};
+
+    use crate::gitops::{Git, GitOptions, Run};
+    use crate::phase0::folder::FolderGuard;
+
+    /// `git -C <dir> <args>` with a commit identity, as a test sets repositories up; its
+    /// stdout, trimmed. Panics with git's stderr when it fails.
+    pub(crate) fn git(dir: &Path, args: &[&str]) -> String {
+        let git = Git::new(Path::new("/dev/null"), GitOptions::default()).unwrap();
+        let mut argv = vec![
+            "-C",
+            dir.to_str().unwrap(),
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@example.com",
+        ];
+        argv.extend_from_slice(args);
+        let res = git
+            .run(&argv, &Run::default())
+            .unwrap_or_else(|e| panic!("{e}"));
+        String::from_utf8(res.stdout).unwrap().trim().to_owned()
+    }
+
+    /// The commit `rev` names in `dir`, read as a test reads it, with a git that runs in every
+    /// lured folder; `None` when there is none.
+    pub(crate) fn rev(dir: &Path, rev: &str) -> Option<String> {
+        let git = Git::new(Path::new("/dev/null"), GitOptions::default()).unwrap();
+        let commit = format!("{rev}^{{commit}}");
+        let argv = [
+            "-C",
+            dir.to_str().unwrap(),
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &commit,
+        ];
+        let res = git.run(&argv, &Run::default()).ok()?;
+        Some(String::from_utf8(res.stdout).unwrap().trim().to_owned())
+    }
+
+    /// What the source's repository names.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum Lure {
+        /// `core.fsmonitor`, with `a.txt`'s stat data stale.
+        Fsmonitor,
+        /// A clean filter that `.gitattributes` gives `*.txt`.
+        Clean,
+        /// A process filter (`required`).
+        Process,
+        /// A smudge filter.
+        Smudge,
+        /// A clean and smudge filter in a file `include.path` names.
+        Include,
+        /// A populated submodule whose own config names a clean and smudge filter and the
+        /// upload-pack of its remote. The superproject's config asks for submodule recursion and
+        /// the canonical commit moves the submodule to a commit it holds.
+        Submodule,
+        /// A clean and smudge filter that writes into `.git/lfs/objects`, as git-lfs does, a
+        /// symlink into the state root.
+        LfsSymlink,
+        /// A partial clone that lacks `HEAD`'s tree, whose promisor remote's upload-pack is the
+        /// program.
+        PartialClone,
+        /// `.git/FETCH_HEAD`, a symlink into the state root.
+        FetchHeadSymlink,
+        /// An `insteadOf` that turns the canonical path into an `ext::` url of the program, a
+        /// transport the folder's config allows.
+        ExtTransport,
+        /// Objects borrowed from another repository, whose refs `core.alternateRefsCommand`
+        /// lists.
+        AlternateRefs,
+        /// `merge.verifySignatures` with the program as `gpg.program`; the canonical commit is
+        /// signed.
+        SignedTip,
+        /// A config hook (`hook.<name>.command`) on `reference-transaction`, which every ref
+        /// update and fetch runs.
+        HookReferenceTransaction,
+        /// A config hook on `post-merge`.
+        HookPostMerge,
+        /// A config hook on `post-checkout`.
+        HookPostCheckout,
+        /// A config hook on `post-index-change`, which every index write runs.
+        HookPostIndexChange,
+        /// A config hook on `reference-transaction` and `post-merge`, in a file `include.path`
+        /// names.
+        HookInclude,
+        /// A config hook on `reference-transaction` whose name has a `=`, which no `-c` option
+        /// can carry.
+        HookBadName,
+        /// A config hook on `reference-transaction` among more hook names than a Screen 0
+        /// listing may print.
+        HookFlood,
+        /// `.git/FETCH_HEAD`, a hardlink of a file in the state root.
+        FetchHeadHardlink,
+        /// `.git/logs/refs/heads/main`, a hardlink of a file in the state root.
+        ReflogHardlink,
+    }
+
+    pub(crate) const ALL: [Lure; 21] = [
+        Lure::Fsmonitor,
+        Lure::Clean,
+        Lure::Process,
+        Lure::Smudge,
+        Lure::Include,
+        Lure::Submodule,
+        Lure::LfsSymlink,
+        Lure::PartialClone,
+        Lure::FetchHeadSymlink,
+        Lure::ExtTransport,
+        Lure::AlternateRefs,
+        Lure::SignedTip,
+        Lure::HookReferenceTransaction,
+        Lure::HookPostMerge,
+        Lure::HookPostCheckout,
+        Lure::HookPostIndexChange,
+        Lure::HookInclude,
+        Lure::HookBadName,
+        Lure::HookFlood,
+        Lure::FetchHeadHardlink,
+        Lure::ReflogHardlink,
+    ];
+
+    impl Lure {
+        fn filters_txt(self) -> bool {
+            matches!(
+                self,
+                Self::Clean | Self::Process | Self::Smudge | Self::Include | Self::LfsSymlink
+            )
+        }
+    }
+
+    /// A source on `main` with a lure, and a canonical repository in the state root whose `main`
+    /// is one commit ahead of it (changing `a.txt`, or the submodule), or, made by
+    /// [`Folder::landed`], whose `main` the source's `main` already is. The work tree is clean,
+    /// and its stat data match the index.
+    pub(crate) struct Folder {
+        _tmp: tempfile::TempDir,
+        pub(crate) source: PathBuf,
+        pub(crate) canonical: PathBuf,
+        pub(crate) guard: FolderGuard,
+        lure: Lure,
+        marker: PathBuf,
+        roots: Vec<PathBuf>,
+        roots_before: Vec<String>,
+    }
+
+    /// `<dir>/<name>.sh`: appends its arguments to `marker`, then runs `then`.
+    fn program(dir: &Path, name: &str, marker: &Path, then: &str) -> String {
+        let path = dir.join(format!("{name}.sh"));
+        fs::write(
+            &path,
+            format!(
+                "#!/bin/sh\necho \"$0 $*\" >> '{}'\n{then}\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        path.to_str().unwrap().to_owned()
+    }
+
+    /// Appends `text` to the file at `path`.
+    fn append(path: &Path, text: &str) {
+        use std::io::Write as _;
+
+        let mut file = fs::OpenOptions::new().append(true).open(path).unwrap();
+        file.write_all(text.as_bytes()).unwrap();
+    }
+
+    /// Moves the mtime of `path` back by `secs`.
+    fn age(path: &Path, secs: u64) {
+        let file = fs::OpenOptions::new().write(true).open(path).unwrap();
+        file.set_modified(SystemTime::now() - Duration::from_secs(secs))
+            .unwrap();
+    }
+
+    /// `repo` on `main` with `files` committed and their stat data recorded an hour back, so
+    /// that no index entry is racy and `git status` reads no file until its stat data change.
+    fn committed(repo: &Path, files: &[(&str, &str)]) {
+        fs::create_dir_all(repo).unwrap();
+        git(repo, &["init", "-q", "-b", "main"]);
+        for (name, body) in files {
+            fs::write(repo.join(name), body).unwrap();
+        }
+        git(repo, &["add", "-A"]);
+        git(repo, &["commit", "-q", "-m", "init"]);
+        for (name, _) in files {
+            age(&repo.join(name), 3600);
+        }
+        git(repo, &["update-index", "-q", "--refresh"]);
+    }
+
+    /// Every path under `roots`, symlinks not followed, with its size and mtime.
+    pub(crate) fn listing(roots: &[PathBuf]) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut pending = roots.to_vec();
+        while let Some(dir) = pending.pop() {
+            for entry in fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                let meta = fs::symlink_metadata(&path).unwrap();
+                out.push(format!(
+                    "{} {} {}.{}",
+                    path.display(),
+                    meta.len(),
+                    meta.mtime(),
+                    meta.mtime_nsec()
+                ));
+                if meta.is_dir() {
+                    pending.push(path);
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    impl Folder {
+        pub(crate) fn new(lure: Lure) -> Self {
+            Self::build(lure, false)
+        }
+
+        /// A folder whose `main` an earlier main landing moved to the canonical commit, before
+        /// the person set the lure.
+        pub(crate) fn landed(lure: Lure) -> Self {
+            Self::build(lure, true)
+        }
+
+        fn build(lure: Lure, landed: bool) -> Self {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path().canonicalize().unwrap();
+            let home = root.join("home");
+            let state = home.join(".local/state/agent-orchestrator");
+            let config = home.join(".config/agent-orchestrator");
+            fs::create_dir_all(&state).unwrap();
+            fs::create_dir_all(&config).unwrap();
+            let bin = root.join("bin");
+            fs::create_dir_all(&bin).unwrap();
+            let marker = root.join("ran.log");
+            let failing = program(&bin, "lure", &marker, "exit 1");
+            // A filter that passes its input through, so a git that runs it still answers.
+            let filter = program(&bin, "filter", &marker, "exec cat");
+            // A hook that lets git go on.
+            let hook = program(&bin, "hook", &marker, "exit 0");
+            let source = root.join("src");
+            let canonical = state.join("repos/R1/canonical.git");
+
+            let mut files = vec![("a.txt", "a\n"), ("README.md", "r\n")];
+            if lure.filters_txt() {
+                files.push((".gitattributes", "*.txt filter=lure\n"));
+            }
+            committed(&source, &files);
+            let sub = source.join("sub");
+            let mut moved_sub = None;
+            if lure == Lure::Submodule {
+                let upstream = root.join("sub-upstream");
+                committed(
+                    &upstream,
+                    &[(".gitattributes", "*.txt filter=lure\n"), ("s.txt", "s1\n")],
+                );
+                let upstream_arg = upstream.to_str().unwrap();
+                git(&source, &["submodule", "add", "-q", upstream_arg, "sub"]);
+                git(&source, &["commit", "-q", "-m", "add sub"]);
+                // A second commit upstream, which the submodule fetches but does not check out.
+                fs::write(upstream.join("s.txt"), "s2\n").unwrap();
+                git(&upstream, &["commit", "-q", "-a", "-m", "s2"]);
+                git(&sub, &["fetch", "-q", "origin"]);
+                moved_sub = Some(git(&upstream, &["rev-parse", "HEAD"]));
+            }
+
+            fs::create_dir_all(&canonical).unwrap();
+            git(&canonical, &["init", "-q", "--bare", "-b", "main"]);
+            let source_arg = source.to_str().unwrap();
+            git(
+                &canonical,
+                &["fetch", "-q", source_arg, "main:refs/heads/main"],
+            );
+            // The canonical commit, made in a scratch clone.
+            let work = root.join("work");
+            fs::create_dir_all(&work).unwrap();
+            git(&work, &["init", "-q", "-b", "main"]);
+            git(&work, &["fetch", "-q", canonical.to_str().unwrap(), "main"]);
+            git(&work, &["checkout", "-q", "-B", "main", "FETCH_HEAD"]);
+            match &moved_sub {
+                Some(commit) => {
+                    let info = format!("160000,{commit},sub");
+                    git(&work, &["update-index", "--cacheinfo", &info]);
+                }
+                None => {
+                    fs::write(work.join("a.txt"), "a2\n").unwrap();
+                    git(&work, &["add", "a.txt"]);
+                }
+            }
+            if lure == Lure::SignedTip {
+                let signer = bin.join("signer.sh");
+                fs::write(
+                    &signer,
+                    "#!/bin/sh\ncat > /dev/null\n\
+                     printf '\\n[GNUPG:] SIG_CREATED D 1 8 00 1700000000 X\\n' >&2\n\
+                     printf -- '-----BEGIN PGP SIGNATURE-----\\n\\nZmFrZQ==\\n\
+                     -----END PGP SIGNATURE-----\\n'\n",
+                )
+                .unwrap();
+                fs::set_permissions(&signer, fs::Permissions::from_mode(0o755)).unwrap();
+                let gpg = format!("gpg.program={}", signer.display());
+                git(&work, &["-c", &gpg, "commit", "-q", "-S", "-m", "signed"]);
+            } else {
+                git(&work, &["commit", "-q", "-m", "canonical"]);
+            }
+            git(
+                &canonical,
+                &[
+                    "fetch",
+                    "-q",
+                    work.to_str().unwrap(),
+                    "main:refs/heads/main",
+                ],
+            );
+            let dot_git = source.join(".git");
+            if landed {
+                git(
+                    &source,
+                    &["fetch", "-q", canonical.to_str().unwrap(), "main"],
+                );
+                git(&source, &["merge", "-q", "--ff-only", "FETCH_HEAD"]);
+                fs::remove_file(dot_git.join("FETCH_HEAD")).unwrap();
+                if let Some(commit) = &moved_sub {
+                    git(&sub, &["checkout", "-q", commit]);
+                    age(&sub.join("s.txt"), 3600);
+                    git(&sub, &["update-index", "-q", "--refresh"]);
+                }
+                age(&source.join("a.txt"), 3600);
+                git(&source, &["update-index", "-q", "--refresh"]);
+            }
+
+            let set = |dir: &Path, pairs: &[(&str, &str)]| {
+                for (key, value) in pairs {
+                    git(dir, &["config", key, value]);
+                }
+            };
+            match lure {
+                Lure::Fsmonitor => {
+                    set(&source, &[("core.fsmonitor", &failing)]);
+                    age(&source.join("a.txt"), 7200);
+                }
+                Lure::Clean => set(&source, &[("filter.lure.clean", &filter)]),
+                Lure::Process => set(
+                    &source,
+                    &[
+                        ("filter.lure.process", &filter),
+                        ("filter.lure.required", "true"),
+                    ],
+                ),
+                Lure::Smudge => set(&source, &[("filter.lure.smudge", &filter)]),
+                Lure::Include => {
+                    fs::write(
+                        dot_git.join("lure.inc"),
+                        format!("[filter \"lure\"]\n\tclean = {filter}\n\tsmudge = {filter}\n"),
+                    )
+                    .unwrap();
+                    set(&source, &[("include.path", "lure.inc")]);
+                }
+                Lure::Submodule => {
+                    set(
+                        &sub,
+                        &[
+                            ("filter.lure.clean", &filter),
+                            ("filter.lure.smudge", &filter),
+                            ("remote.origin.uploadpack", &failing),
+                        ],
+                    );
+                    set(
+                        &source,
+                        &[
+                            ("submodule.sub.ignore", "none"),
+                            ("submodule.recurse", "true"),
+                            ("fetch.recurseSubmodules", "true"),
+                        ],
+                    );
+                }
+                Lure::LfsSymlink => {
+                    let objects = state.join("lfs-objects");
+                    fs::create_dir_all(&objects).unwrap();
+                    fs::create_dir_all(dot_git.join("lfs")).unwrap();
+                    symlink(&objects, dot_git.join("lfs/objects")).unwrap();
+                    let then = format!(
+                        "echo object > '{}'\nexec cat",
+                        dot_git.join("lfs/objects/lure").display()
+                    );
+                    let lfs = program(&bin, "lfs", &marker, &then);
+                    set(
+                        &source,
+                        &[("filter.lure.clean", &lfs), ("filter.lure.smudge", &lfs)],
+                    );
+                }
+                Lure::PartialClone => {
+                    let promisor = root.join("promisor.git");
+                    git(&root, &["init", "-q", "--bare", promisor.to_str().unwrap()]);
+                    set(
+                        &source,
+                        &[
+                            ("core.repositoryformatversion", "1"),
+                            ("extensions.partialClone", "lure"),
+                            ("remote.lure.promisor", "true"),
+                            ("remote.lure.url", promisor.to_str().unwrap()),
+                            ("remote.lure.uploadpack", &failing),
+                        ],
+                    );
+                    let tree = git(&source, &["rev-parse", "HEAD^{tree}"]);
+                    let (dir, file) = tree.split_at(2);
+                    fs::remove_file(dot_git.join("objects").join(dir).join(file)).unwrap();
+                }
+                Lure::FetchHeadSymlink => {
+                    symlink(state.join("FETCH_HEAD"), dot_git.join("FETCH_HEAD")).unwrap();
+                }
+                Lure::ExtTransport => {
+                    let key = format!("url.ext::{failing} %S x.insteadOf");
+                    set(
+                        &source,
+                        &[
+                            (&key, canonical.to_str().unwrap()),
+                            ("protocol.ext.allow", "always"),
+                        ],
+                    );
+                }
+                Lure::AlternateRefs => {
+                    let lender = root.join("lender.git");
+                    git(&root, &["init", "-q", "--bare", lender.to_str().unwrap()]);
+                    let alternates = format!("{}\n", lender.join("objects").display());
+                    fs::write(dot_git.join("objects/info/alternates"), alternates).unwrap();
+                    set(&source, &[("core.alternateRefsCommand", &failing)]);
+                }
+                Lure::SignedTip => set(
+                    &source,
+                    &[
+                        ("merge.verifySignatures", "true"),
+                        ("gpg.program", &failing),
+                    ],
+                ),
+                Lure::HookReferenceTransaction
+                | Lure::HookPostMerge
+                | Lure::HookPostCheckout
+                | Lure::HookPostIndexChange => {
+                    let event = match lure {
+                        Lure::HookReferenceTransaction => "reference-transaction",
+                        Lure::HookPostMerge => "post-merge",
+                        Lure::HookPostCheckout => "post-checkout",
+                        _ => "post-index-change",
+                    };
+                    set(
+                        &source,
+                        &[("hook.lure.command", &hook), ("hook.lure.event", event)],
+                    );
+                }
+                Lure::HookInclude => {
+                    fs::write(
+                        dot_git.join("hooks.inc"),
+                        format!(
+                            "[hook \"lure\"]\n\tcommand = {hook}\n\
+                             \tevent = reference-transaction\n\tevent = post-merge\n"
+                        ),
+                    )
+                    .unwrap();
+                    set(&source, &[("include.path", "hooks.inc")]);
+                }
+                Lure::HookBadName => append(
+                    &dot_git.join("config"),
+                    &format!(
+                        "[hook \"a=b\"]\n\tcommand = {hook}\n\tevent = reference-transaction\n"
+                    ),
+                ),
+                Lure::HookFlood => {
+                    // Past the 64 KiB a Screen 0 config listing may print.
+                    let mut flood = String::new();
+                    for i in 0..1200 {
+                        flood.push_str(&format!(
+                            "[hook \"flood-{i:04}-{}\"]\n\tcommand = true\n",
+                            "x".repeat(48)
+                        ));
+                    }
+                    flood.push_str(&format!(
+                        "[hook \"lure\"]\n\tcommand = {hook}\n\tevent = reference-transaction\n"
+                    ));
+                    fs::write(dot_git.join("flood.inc"), flood).unwrap();
+                    set(&source, &[("include.path", "flood.inc")]);
+                }
+                Lure::FetchHeadHardlink => {
+                    let shared = state.join("fetch-head");
+                    fs::write(&shared, "").unwrap();
+                    fs::hard_link(&shared, dot_git.join("FETCH_HEAD")).unwrap();
+                }
+                Lure::ReflogHardlink => {
+                    let reflog = dot_git.join("logs/refs/heads/main");
+                    let shared = state.join("reflog");
+                    fs::rename(&reflog, &shared).unwrap();
+                    fs::hard_link(&shared, &reflog).unwrap();
+                }
+            }
+            let roots = vec![state, config];
+            let roots_before = listing(&roots);
+            Self {
+                _tmp: tmp,
+                source,
+                canonical,
+                guard: FolderGuard::new(roots[0].clone(), roots[1].clone(), Some(home)),
+                lure,
+                marker,
+                roots,
+                roots_before,
+            }
+        }
+
+        /// Moves the stat data of `a.txt` (and the submodule's `s.txt`) away from the index,
+        /// so that a status reads them again, through the filter their attributes name.
+        pub(crate) fn stale(&self) {
+            age(&self.source.join("a.txt"), 7200);
+            if self.lure == Lure::Submodule {
+                age(&self.source.join("sub/s.txt"), 7200);
+            }
+        }
+
+        /// What `what` did that it must not: run a program the folder names, or change an orch
+        /// root. Empty when it did neither.
+        pub(crate) fn trespasses(&self, what: &str) -> Vec<String> {
+            self.trespasses_but(what, None)
+        }
+
+        /// As [`Folder::trespasses`], for an undo, which reverts the canonical repository: its
+        /// changes there are not the folder's doing.
+        pub(crate) fn trespasses_but_canonical(&self, what: &str) -> Vec<String> {
+            self.trespasses_but(what, Some(&self.canonical))
+        }
+
+        fn trespasses_but(&self, what: &str, allowed: Option<&Path>) -> Vec<String> {
+            let lure = self.lure;
+            let mut out = Vec::new();
+            if let Ok(ran) = fs::read_to_string(&self.marker) {
+                out.push(format!("{lure:?} {what}: ran {}", ran.trim()));
+            }
+            let outside = |lines: &[String]| -> Vec<String> {
+                let allowed = allowed.map(|dir| dir.display().to_string());
+                lines
+                    .iter()
+                    .filter(|line| allowed.as_ref().is_none_or(|dir| !line.starts_with(dir)))
+                    .cloned()
+                    .collect()
+            };
+            if outside(&listing(&self.roots)) != outside(&self.roots_before) {
+                out.push(format!("{lure:?} {what}: changed an orch root"));
+            }
+            out
         }
     }
 }

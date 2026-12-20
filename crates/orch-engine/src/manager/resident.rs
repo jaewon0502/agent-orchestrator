@@ -24,6 +24,7 @@ use crate::human::handler::{Board, Desk, Ticket};
 use crate::human::server::{HumanServer, PeerCheck, ServerOptions, Stopper, live_peer_check};
 use crate::model::{Card, CardKind, CardState, kind_str};
 use crate::peercheck::HumanCheck;
+use crate::phase0::folder::FolderGuard;
 use crate::router::Offering;
 use crate::state::{ManagerLock, StatePaths, epoch_now, write_heartbeat};
 use crate::uxview::EngineFacts;
@@ -150,6 +151,15 @@ fn record_stop(paths: &StatePaths, conn: &mut Connection, now: f64) -> Result<bo
 /// does not spawn git on every step.
 const UNDO_LANDING_RETRY_INTERVAL: f64 = 10.0;
 
+/// The guard of undo recovery before the human socket is bound: the state root, as the human
+/// board's own guard holds it, so recovery runs no git in a source repository inside it.
+fn source_guard(paths: &StatePaths) -> FolderGuard {
+    FolderGuard {
+        forbidden_roots: vec![paths.root.clone()],
+        home: std::env::var_os("HOME").map(PathBuf::from),
+    }
+}
+
 /// A foreground supervisor for one registered repository. The pool is
 /// deliberately dropped first and the installation lock last.
 pub struct Resident<'a, P> {
@@ -179,6 +189,10 @@ pub struct Resident<'a, P> {
     lease_loss_pause_pending: bool,
     /// Earliest timestamp to retry a blocked `undo_goal_pending` landing-branch sync on ticks.
     undo_landing_retry_after: Option<f64>,
+    /// What undo recovery checks the person's source repository against before it runs git
+    /// there, as landing does ([`source_guard`]): the human board's guard once
+    /// [`Resident::serve_humans`] bound the socket.
+    source_guard: FolderGuard,
     /// The human socket, once [`Resident::serve_humans`] bound it. Stopped before the lock
     /// goes.
     humans: Option<Humans>,
@@ -392,16 +406,22 @@ impl<'a, P: Pool> Resident<'a, P> {
             }
         }
         let mut undo_landing_retry_after = None;
+        let source_guard = source_guard(paths);
         if orch_store::user_version(&conn)? >= 4 {
             // Reconcile pending undo reverts BEFORE `engine.recover()` so `settle_committing`
             // never mistakes a `revert_of` committing row for an ordinary card merge.
             let now = clock.now();
-            let recovered =
-                crate::manager::undo::recover_pending_reverts(&mut conn, repo, &git.path, now)
-                    .map_err(|err| match err {
-                        crate::manager::undo::UndoError::Store(e) => Error::Store(e),
-                        _ => Error::Invalid("cannot recover pending undo reverts"),
-                    })?;
+            let recovered = crate::manager::undo::recover_pending_reverts(
+                &mut conn,
+                repo,
+                &git.path,
+                &source_guard,
+                now,
+            )
+            .map_err(|err| match err {
+                crate::manager::undo::UndoError::Store(e) => Error::Store(e),
+                _ => Error::Invalid("cannot recover pending undo reverts"),
+            })?;
             if !recovered.blocked_landing_sync_goals.is_empty() {
                 undo_landing_retry_after = Some(now + UNDO_LANDING_RETRY_INTERVAL);
             }
@@ -433,6 +453,7 @@ impl<'a, P: Pool> Resident<'a, P> {
             stopping,
             lease_loss_pause_pending: false,
             undo_landing_retry_after,
+            source_guard,
             humans: None,
             pgids: BTreeMap::new(),
             groups: Groups::default(),
@@ -513,6 +534,7 @@ impl<'a, P: Pool> Resident<'a, P> {
 
     fn serve(&mut self, opts: ServerOptions, board: Board) -> Result<()> {
         let board = board.with_state_root(self.paths.root.clone());
+        self.source_guard = board.folder_guard().clone();
         let now = self.clock.now();
         let (handler, desk) = Desk::pair_with(self.paths.stop_request(), epoch_now, board);
         let facts = EngineFacts::new(format!("run-{}-{now:.0}", std::process::id()), now);
@@ -769,6 +791,7 @@ impl<'a, P: Pool> Resident<'a, P> {
                 &mut self.conn,
                 &self.repo,
                 &self.git.path,
+                &self.source_guard,
                 now,
             )
             .map_err(|err| match err {
@@ -2124,28 +2147,33 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn tick_retries_pending_goal_undo_landing_sync_when_no_committing_rows_exist() -> Test {
-        let tmp = tempfile::tempdir()?;
-        let (paths, mut db) = startable(tmp.path())?;
-        let git = runtime::registered(&paths, &db, "R1")?;
+    /// The goal undo of a goal G3 landed as branch `orch/G3` in the clone `src` of canonical,
+    /// interrupted before the landing sync: canonical's revert committed, `undo_goal_pending:G3`
+    /// recorded, and the clone's `orch/G3` still at the goal commit (returned with canonical), as
+    /// a lock on it (whose path this returns, still there) blocked the sync. The undo checks the
+    /// clone against `guard`.
+    fn pending_branch_undo(
+        paths: &StatePaths,
+        db: &mut Connection,
+        src: &Path,
+        guard: &FolderGuard,
+    ) -> Test<(Canonical, String, PathBuf)> {
+        let git = runtime::registered(paths, db, "R1")?;
         let base_sha = git.rev_parse("refs/heads/main")?;
         commit_main(&git, "goal_feature.txt", "goal work\n")?;
         let goal_sha = git.rev_parse("refs/heads/main")?;
 
-        // Point `repos.source_path` at an isolated absolute clone under `tmp` (never relative).
-        let src = tmp.path().join("source-repo");
         let clone_out = std::process::Command::new("git")
             .args(["clone", "--quiet"])
             .arg(&git.path)
-            .arg(&src)
+            .arg(src)
             .output()?;
         assert!(
             clone_out.status.success(),
             "git clone failed: {clone_out:?}"
         );
         let branch_out = std::process::Command::new("git")
-            .current_dir(&src)
+            .current_dir(src)
             .args(["branch", "-f", "orch/G3", &goal_sha])
             .output()?;
         assert!(
@@ -2154,7 +2182,7 @@ mod tests {
         );
 
         let src_str = src.to_str().ok_or("non-UTF-8 source path")?;
-        orch_store::write(&mut db, |tx| {
+        orch_store::write(db, |tx| {
             tx.execute(
                 "UPDATE repos SET source_path = ?1 WHERE id = 'R1'",
                 [src_str],
@@ -2201,9 +2229,10 @@ mod tests {
         std::fs::write(&lock_path, "locked\n")?;
 
         let undo_res = crate::manager::undo::execute_undo_goal_with_check(
-            &mut db,
+            db,
             &git.path,
-            Some(&src),
+            Some(src),
+            guard,
             "G3",
             110.0,
             |_, _| Ok(true),
@@ -2216,35 +2245,61 @@ mod tests {
             ),
             "expected LandingSyncFailed, got {undo_res:?}"
         );
-        assert!(work::get_committing(&db, Some("R1"))?.is_empty());
-        let pending_count = |c: &Connection| {
-            c.query_row::<i64, _, _>(
-                "SELECT COUNT(*) FROM kv WHERE key = 'undo_goal_pending:G3'",
-                [],
-                |r| r.get(0),
-            )
-        };
-        assert_eq!(pending_count(&db)?, 1);
+        assert!(work::get_committing(db, Some("R1"))?.is_empty());
+        assert_eq!(pending_count(db)?, 1);
 
-        // Open `Resident` while the lock is STILL held so `Resident::open` cannot sync it yet,
-        // and sets the initial retry backoff interval.
-        struct StepClock(std::cell::Cell<f64>);
-        impl Clock for StepClock {
-            fn now(&self) -> f64 {
-                self.0.get()
-            }
+        Ok((git, goal_sha, lock_path))
+    }
+
+    fn pending_count(c: &Connection) -> Test<i64> {
+        Ok(c.query_row(
+            "SELECT COUNT(*) FROM kv WHERE key = 'undo_goal_pending:G3'",
+            [],
+            |r| r.get(0),
+        )?)
+    }
+
+    struct StepClock(std::cell::Cell<f64>);
+
+    impl Clock for StepClock {
+        fn now(&self) -> f64 {
+            self.0.get()
         }
-        let clock = StepClock(std::cell::Cell::new(120.0));
+    }
+
+    /// The resident of `paths`, opened at `clock`'s time.
+    fn resident_at<'a>(
+        paths: &StatePaths,
+        clock: &'a StepClock,
+        measure: &'a mut dyn FnMut() -> Option<MacPoint>,
+    ) -> Test<Resident<'a, Seats>> {
         let python = PathBuf::from("/usr/bin/python3");
-        let mut measure = roomy;
-        let mut resident = Resident::open(
-            &paths,
+        Ok(Resident::open(
+            paths,
             "R1",
             &python,
             Seats::default(),
-            &mut measure,
-            &clock,
-        )?;
+            measure,
+            clock,
+        )?)
+    }
+
+    #[test]
+    fn tick_retries_pending_goal_undo_landing_sync_when_no_committing_rows_exist() -> Test {
+        let tmp = tempfile::tempdir()?;
+        let (paths, mut db) = startable(tmp.path())?;
+        // Point `repos.source_path` at an isolated absolute clone (never relative), outside the
+        // state root, where the source guard of landing and undo recovery refuses a source.
+        let outside = tempfile::tempdir()?;
+        let src = outside.path().canonicalize()?.join("source-repo");
+        let (git, _, lock_path) =
+            pending_branch_undo(&paths, &mut db, &src, &source_guard(&paths))?;
+
+        // Open `Resident` while the lock is STILL held so `Resident::open` cannot sync it yet,
+        // and sets the initial retry backoff interval.
+        let clock = StepClock(std::cell::Cell::new(120.0));
+        let mut measure = roomy;
+        let mut resident = resident_at(&paths, &clock, &mut measure)?;
         assert!(work::get_committing(&resident.conn, Some("R1"))?.is_empty());
         assert_eq!(pending_count(&resident.conn)?, 1);
         assert_eq!(
@@ -2301,6 +2356,98 @@ mod tests {
             |r| r.get(0),
         )?;
         assert_eq!(reverted_rows, 1);
+        Ok(())
+    }
+
+    /// What a git run in `src` would leave there: every path under it, with its size and mtime.
+    fn source_state(src: &Path) -> Vec<String> {
+        crate::manager::landing::lures::listing(&[src.to_owned()])
+    }
+
+    #[test]
+    fn recovery_runs_no_git_in_a_source_inside_the_state_root() -> Test {
+        let tmp = tempfile::tempdir()?;
+        let (paths, mut db) = startable(tmp.path())?;
+        // Recorded before the clone came to lie inside the state root, or by a manager that
+        // never checked: recovery must still refuse it.
+        let src = paths.root.join("source-repo");
+        let (_, goal_sha, lock_path) =
+            pending_branch_undo(&paths, &mut db, &src, &FolderGuard::default())?;
+        std::fs::remove_file(&lock_path)?;
+        let before = source_state(&src);
+
+        let clock = StepClock(std::cell::Cell::new(120.0));
+        let mut measure = roomy;
+        let mut resident = resident_at(&paths, &clock, &mut measure)?;
+        assert_eq!(pending_count(&resident.conn)?, 1);
+        assert_eq!(
+            resident.undo_landing_retry_after,
+            Some(120.0 + UNDO_LANDING_RETRY_INTERVAL)
+        );
+        let mut judge = Nothing::default();
+        clock.0.set(120.0 + UNDO_LANDING_RETRY_INTERVAL);
+        assert_eq!(resident.step(&mut judge)?, Step::Idle);
+        assert_eq!(pending_count(&resident.conn)?, 1);
+        assert_eq!(
+            resident.undo_landing_retry_after,
+            Some(120.0 + 2.0 * UNDO_LANDING_RETRY_INTERVAL)
+        );
+        let landed: String = resident.conn.query_row(
+            "SELECT state FROM landings WHERE goal_id = 'G3'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(landed, "landed");
+        // No git wrote there: no ref, reflog, index or `FETCH_HEAD` changed.
+        assert_eq!(source_state(&src), before);
+        drop(resident);
+        let branch = std::fs::read_to_string(src.join(".git/refs/heads/orch/G3"))?;
+        assert_eq!(branch.trim(), goal_sha);
+        Ok(())
+    }
+
+    #[test]
+    fn tick_recovery_takes_the_guard_of_the_served_board() -> Test {
+        let tmp = tempfile::tempdir()?;
+        let (paths, mut db) = startable(tmp.path())?;
+        // Outside the state root, but inside a root only the served board forbids.
+        let forbidden = tempfile::tempdir()?;
+        let forbidden = forbidden.path().canonicalize()?;
+        let src = forbidden.join("source-repo");
+        let (_, goal_sha, lock_path) =
+            pending_branch_undo(&paths, &mut db, &src, &source_guard(&paths))?;
+
+        // The lock holds the sync off at open, whose guard allows the clone.
+        let clock = StepClock(std::cell::Cell::new(120.0));
+        let mut measure = roomy;
+        let mut resident = resident_at(&paths, &clock, &mut measure)?;
+        assert_eq!(pending_count(&resident.conn)?, 1);
+        let opts = ServerOptions::new(Arc::new(|_| {
+            crate::human::server::PeerContext::new(
+                None,
+                crate::peercheck::PeerVerdict {
+                    level: crate::peercheck::PeerLevel::Operate,
+                    reasons: Vec::new(),
+                    agent: None,
+                },
+            )
+        }));
+        resident.serve_humans_with_board(opts, Board::new().with_forbidden_root(forbidden))?;
+        std::fs::remove_file(&lock_path)?;
+        let before = source_state(&src);
+
+        let mut judge = Nothing::default();
+        clock.0.set(120.0 + UNDO_LANDING_RETRY_INTERVAL);
+        assert_eq!(resident.step(&mut judge)?, Step::Idle);
+        assert_eq!(pending_count(&resident.conn)?, 1);
+        assert_eq!(
+            resident.undo_landing_retry_after,
+            Some(120.0 + 2.0 * UNDO_LANDING_RETRY_INTERVAL)
+        );
+        assert_eq!(source_state(&src), before);
+        drop(resident);
+        let branch = std::fs::read_to_string(src.join(".git/refs/heads/orch/G3"))?;
+        assert_eq!(branch.trim(), goal_sha);
         Ok(())
     }
 }

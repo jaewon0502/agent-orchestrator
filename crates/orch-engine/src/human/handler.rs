@@ -55,9 +55,7 @@ use super::server::{EventSource, Handler, PeerContext};
 use super::wire::{ErrorCode, WireError};
 use crate::diff::{DiffError, diff_view, valid_relative_path};
 use crate::feedback::{SubmitOutcome, submit_feedback};
-use crate::gitops::{
-    Canonical, CollectOpts, Git, GitOptions, TRANSPORT_ENV, WIP_PREFIX, check_attempt_id,
-};
+use crate::gitops::{Canonical, CollectOpts, Git, GitOptions, WIP_PREFIX, check_attempt_id};
 use crate::hold_actions::{
     HoldActionError, HoldActionOutcome, MAX_CARD_JSON_BYTES, MAX_HINT_CHARS, accept_replan,
     complete_workspace_fix_with_tree, edit_card, record_workspace_opened_with_tree,
@@ -79,7 +77,7 @@ use crate::phase0::blueprint::{
 use crate::phase0::detect::{
     DetectInputs, build_detect_report, detect_platform, detect_terminal, valid_detect_report,
 };
-use crate::phase0::folder::{FolderGuard, inspect as inspect_folder};
+use crate::phase0::folder::{FolderGuard, dirty_files, inspect as inspect_folder};
 use crate::phase0::proof::{
     ProofSelector, ProofTextError, load_bundle as load_proof_bundle, load_proof_text,
     parse_artifact_id, valid_id as valid_proof_id,
@@ -729,6 +727,13 @@ impl Board {
         };
         board.folder_guard.forbidden_roots.push(dir);
         board
+    }
+
+    /// The [`FolderGuard`] of `ux_query("folder")` and of every landing, which undo recovery
+    /// checks a source repository against too.
+    #[must_use]
+    pub(crate) fn folder_guard(&self) -> &FolderGuard {
+        &self.folder_guard
     }
 
     /// Replace the [`FolderGuard`] used by `ux_query("folder")`.
@@ -1526,6 +1531,7 @@ impl Board {
             default_branch: &repo.default_branch,
             target,
             last_landed_branch_sha,
+            guard: &self.folder_guard,
         });
         match outcome {
             Ok(LandingOutcome::Landed { ref_name, sha, .. }) => {
@@ -1935,6 +1941,7 @@ impl Board {
             conn,
             Path::new(&repo.canonical_path),
             Some(Path::new(&repo.source_path)),
+            &self.folder_guard,
             goal_id,
             now,
             |wt, scope| match (&self.undo_check, &configured) {
@@ -3478,32 +3485,14 @@ fn parse_raw_log_args(args: &Map<String, Value>) -> Result<(&str, i64), WireErro
     Ok((attempt_id.as_str(), page))
 }
 
-/// `git status` of the person's folder. It keeps the manager's environment apart from `GIT_*`,
-/// and with it the person's own git config; only [`TRANSPORT_ENV`] is the manager's.
-fn dirty_files_command(source_repo: &Path) -> std::process::Command {
-    let mut cmd = std::process::Command::new("git");
-    for (k, _) in std::env::vars_os() {
-        if k.to_str().is_some_and(|s| s.starts_with("GIT_")) {
-            cmd.env_remove(k);
-        }
-    }
-    cmd.envs(TRANSPORT_ENV.iter().copied());
-    cmd.current_dir(source_repo)
-        .args(["-c", "core.hooksPath=/dev/null", "status", "--porcelain"]);
-    cmd
-}
-
+/// The `dirty_files` of the `brief.landing.fallback_dirty` banner, which tells the person a
+/// landing went to a branch because the source's work tree has uncommitted files: the Screen 0
+/// count ([`dirty_files`]), which runs no program the folder names. Nothing gates on it. It is
+/// at least 1, as the banner says there are such files, and 1 when the count is unknown (git
+/// failed, or only a filter the folder names could tell whether a file changed): that is all the
+/// fallback itself claims, while a larger number would make files up.
 fn count_dirty_files(source_repo: &Path) -> i64 {
-    match dirty_files_command(source_repo).output() {
-        Ok(out) if out.status.success() => {
-            let lines = String::from_utf8_lossy(&out.stdout)
-                .lines()
-                .filter(|line| !line.is_empty())
-                .count();
-            i64::try_from(lines.max(1)).unwrap_or(i64::MAX)
-        }
-        _ => 1,
-    }
+    dirty_files(source_repo).map_or(1, |n| n.max(1))
 }
 
 fn parse_folder_path_arg(args: &Map<String, Value>) -> Result<&str, WireError> {
@@ -7841,10 +7830,64 @@ mod tests {
         for lure in Lure::ALL {
             let l = work_tree(lure);
             l.check_site(
-                // The status fails on the missing HEAD commit, which counts as one dirty file.
+                // The status fails on the missing HEAD commit: an unknown count, said as one.
                 || assert_eq!(count_dirty_files(&l.repo), 1, "{lure:?}"),
-                || dirty_files_command(&l.repo),
+                // The count's git goes through phase0, which hands no `Command` out: this is
+                // the same status through the manager's runner, whose environment phase0's
+                // starts from, to show a status here reaches the promisor once that is gone.
+                || {
+                    let args = [
+                        "-C",
+                        l.repo.to_str().unwrap(),
+                        "--no-optional-locks",
+                        "status",
+                        "--porcelain=v1",
+                    ];
+                    let argv = l.git.argv(&args, None, None, &[]);
+                    let mut cmd = std::process::Command::new(&argv[0]);
+                    cmd.args(&argv[1..])
+                        .env_clear()
+                        .envs(l.git.env(None, &[]))
+                        .current_dir("/");
+                    cmd
+                },
             );
         }
+    }
+
+    #[test]
+    fn lured_dirty_count_runs_nothing_and_says_one_when_unknown() {
+        use crate::manager::landing::lures::{ALL, Folder, Lure};
+
+        let mut wrong = Vec::new();
+        for lure in ALL {
+            let folder = Folder::new(lure);
+            folder.stale();
+            // Two new files: a count that knows them says 2, an unknown one 1.
+            for name in ["n1.md", "n2.md"] {
+                std::fs::write(folder.source.join(name), "n\n").unwrap();
+            }
+            let count = count_dirty_files(&folder.source);
+            wrong.extend(folder.trespasses("dirty count"));
+            let unknown = matches!(
+                lure,
+                Lure::Clean
+                    | Lure::Process
+                    | Lure::Smudge
+                    | Lure::Include
+                    | Lure::LfsSymlink
+                    | Lure::PartialClone
+                    | Lure::HookBadName
+                    | Lure::HookFlood
+            );
+            if count != if unknown { 1 } else { 2 } {
+                wrong.push(format!("{lure:?} dirty count: {count}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        // A clean work tree gives 1 too: the banner says there are uncommitted files.
+        let folder = Folder::new(Lure::Fsmonitor);
+        assert_eq!(count_dirty_files(&folder.source), 1);
+        assert_eq!(folder.trespasses("dirty count"), Vec::<String>::new());
     }
 }
