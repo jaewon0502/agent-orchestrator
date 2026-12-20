@@ -840,6 +840,23 @@ impl Engine<'_> {
                         now,
                     )
                 })?;
+                if orch_store::user_version(self.conn)? >= 4 {
+                    let phase: Option<String> = self
+                        .conn
+                        .query_row("SELECT phase FROM goals WHERE id = ?1", [&goal.id], |r| {
+                            r.get(0)
+                        })
+                        .ok()
+                        .flatten();
+                    if phase.as_deref() == Some("running") {
+                        let _ = crate::uxview::briefing::generate_goal_done_briefing(
+                            self.conn,
+                            &goal.id,
+                            crate::uxview::briefing::DEFAULT_VERIFY_SHARE_TARGET,
+                            now,
+                        )?;
+                    }
+                }
                 self.request_source_compare();
                 changed = true;
             }

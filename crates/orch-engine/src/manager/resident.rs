@@ -666,16 +666,26 @@ impl<'a, P: Pool> Resident<'a, P> {
         } else {
             prev
         };
+        let now = self.clock.now();
         match pause_on_foreground_lease_loss(
             &mut self.conn,
             effective_prev,
             orch_contract::LeaseState::Lost,
             run_mode,
-            self.clock.now(),
+            now,
         ) {
             Ok(wrote) => {
                 self.lease_loss_pause_pending = false;
                 humans.facts.lease = orch_contract::LeaseState::Lost;
+                if wrote && orch_store::user_version(&self.conn).unwrap_or(0) >= 4 {
+                    let since_at = (now - 86_400.0).max(0.0);
+                    let _ = crate::uxview::briefing::generate_away_briefing(
+                        &mut self.conn,
+                        since_at,
+                        crate::uxview::briefing::DEFAULT_VERIFY_SHARE_TARGET,
+                        now,
+                    );
+                }
                 Ok(wrote)
             }
             Err(err) => {

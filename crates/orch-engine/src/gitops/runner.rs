@@ -968,7 +968,10 @@ mod tests {
                 &["rev-parse", "--verify", "--quiet", "origin/HEAD^{commit}"],
                 &Run {
                     git_dir: Some(&l.repo),
-                    ok: &[0, 1, 128],
+                    // On newer git (e.g. 2.56.1), refusing an `ext` lazy fetch can cause the
+                    // parent rev-parse to write to the closed child pipe and exit with SIGPIPE
+                    // (-13 / 141); the test judges refusal by `!l.marker.exists()` and stderr.
+                    ok: &[0, 1, 128, -13, 141],
                     env,
                     ..Run::default()
                 },

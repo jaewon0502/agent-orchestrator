@@ -1237,7 +1237,14 @@ fn full_2alpha_mvp_flow_screen0_to_screen5_proof_landing_undo_hold_settings_doct
         .find(|a| a.offering_id == "human")
         .expect("human attempt");
     assert_eq!(human_attempt.offering_id, "human");
-    assert_eq!(human_attempt.outcome.as_deref(), Some("ok"));
+    assert_eq!(human_attempt.role, "chore");
+    assert_eq!(human_attempt.outcome.as_deref(), Some("succeeded"));
+    assert!(
+        orch_store::work::attempt_end_mark(&ro, &human_attempt.id)
+            .unwrap()
+            .is_some(),
+        "human workspace fix must persist EndMark"
+    );
     let human_tree = human_attempt.result_tree.as_deref().unwrap();
     assert_eq!(
         run_git(

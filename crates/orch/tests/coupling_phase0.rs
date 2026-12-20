@@ -718,12 +718,19 @@ fn phase0_end_to_end_screen0_through_launch_now() {
                 .any(|g| g.goal_id == goal_id && g.phase == GoalPhase::Running)
             && s.cards.len() == 2
     });
+    let launched_cards = &link.snapshot().unwrap().cards;
+    assert_eq!(launched_cards.len(), 2);
     assert!(
-        link.snapshot()
-            .unwrap()
-            .cards
+        launched_cards
             .iter()
-            .all(|c| c.state == CardState::Ready)
+            .any(|c| c.title.text == "Create scaffold" && c.state == CardState::Ready),
+        "root card without dependencies must launch as Ready"
+    );
+    assert!(
+        launched_cards
+            .iter()
+            .any(|c| c.title.text == "Implement command" && c.state == CardState::Waiting),
+        "dependent card must launch as Waiting until prerequisite merges"
     );
 }
 

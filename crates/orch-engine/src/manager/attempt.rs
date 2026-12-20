@@ -321,7 +321,20 @@ impl Engine<'_> {
             .map(super::codec::criterion)
             .transpose()
             .map_err(|_| Error::Invalid("invalid full test criterion"))?;
-        let handoff = read::kv_get(self.conn, &key(c, "handoff"))?.filter(|v| !v.is_null());
+        let mut handoff = read::kv_get(self.conn, &key(c, "handoff"))?.filter(|v| !v.is_null());
+        if let Some(hint_text) = read::kv_get(self.conn, &crate::hold_actions::hint_kv_key(&c.id))?
+            .and_then(|v| v.get("text").and_then(Value::as_str).map(str::to_owned))
+            .filter(|s| !s.trim().is_empty())
+        {
+            match handoff.as_mut() {
+                Some(Value::Object(map)) => {
+                    map.insert("human_hint".to_owned(), Value::String(hint_text));
+                }
+                _ => {
+                    handoff = Some(json!({ "human_hint": hint_text }));
+                }
+            }
+        }
         let e2e_after_build =
             c.spec.end_to_end && self.red_base(c, cards, &base).ok().flatten().is_some();
         if self.interrupted() || !bind(o) || self.interrupted() {

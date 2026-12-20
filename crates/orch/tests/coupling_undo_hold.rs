@@ -1487,7 +1487,14 @@ fn hold_diagnosis_and_all_seven_recovery_actions_over_real_unix_socket() {
     let attempts_after_ok = orch_store::read::list_attempts_for_card(&ro, "C00004").unwrap();
     let ok_human = attempts_after_ok.last().unwrap();
     assert_eq!(ok_human.offering_id, "human");
-    assert_eq!(ok_human.outcome.as_deref(), Some("ok"));
+    assert_eq!(ok_human.role, "build");
+    assert_eq!(ok_human.outcome.as_deref(), Some("succeeded"));
+    assert!(
+        orch_store::work::attempt_end_mark(&ro, &ok_human.id)
+            .unwrap()
+            .is_some(),
+        "human workspace fix attempt must persist an EndMark for Resident/Engine"
+    );
     let collected_tree = ok_human.result_tree.as_deref().expect("human result_tree");
     let can_repo = eng.root.join("can.git");
     assert_eq!(
