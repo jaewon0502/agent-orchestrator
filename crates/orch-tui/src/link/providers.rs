@@ -93,7 +93,7 @@ pub(super) fn valid_confirmation(op: ActionKind, response: &ActionResponse) -> b
         | ActionKind::GoalSetApprovalMode => response.result.is_none(),
         _ => {
             !matches!(response.result, Some(ActionResult::PromoteGuide { .. }))
-                && valid_recovery_reply(op, response)
+                && valid_workflow_reply(op, response)
         }
     }
 }
@@ -162,23 +162,26 @@ pub(super) fn valid_response(r: &ActionRequest, response: &ActionResponse) -> bo
         _ => match response.result {
             Some(ActionResult::SuspendCommand { .. }) => false,
             Some(ActionResult::PromoteGuide { .. }) => matches!(r.params, P::Confirm { .. }),
-            _ => valid_recovery_reply(r.action, response),
+            _ => valid_workflow_reply(r.action, response),
         },
     }
 }
 
 // Apply the same result rules before opening a prompt and after confirming it (§27.5).
 // A workspace path is supplied by the engine. Never resolve it on the screen host.
-fn valid_recovery_reply(op: ActionKind, response: &ActionResponse) -> bool {
+fn valid_workflow_reply(op: ActionKind, response: &ActionResponse) -> bool {
     use ActionKind as A;
     match op {
-        A::UndoGoal
+        A::LaunchNow
+        | A::LaunchHold
+        | A::LaunchSeedOnly
+        | A::UndoGoal
         | A::UndoLastMerge
         | A::HoldRetryHint
         | A::HoldRetryRoute
         | A::HoldSkipCard
         | A::HoldWorkspaceDone => valid_change_reply(response),
-        A::HoldEditCard | A::HoldAcceptReplan => {
+        A::BlueprintConfirm | A::HoldEditCard | A::HoldAcceptReplan => {
             valid_change_reply(response)
                 || (response.status == ActionStatus::Rejected
                     && matches!(response.result, Some(ActionResult::Violations { .. })))

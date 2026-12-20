@@ -299,8 +299,8 @@ fn arena_snapshot() -> Snapshot {
     s
 }
 
-fn arena_link(s: &Snapshot, responses: serde_json::Value) -> Link {
-    let data = json!({"about":"Arena decisions", "snapshot":s, "responses":responses});
+fn scripted_link(s: &Snapshot, responses: serde_json::Value) -> Link {
+    let data = json!({"about":"Scripted actions", "snapshot":s, "responses":responses});
     let mut link = Link::new(MockEngine::from_json(&data.to_string()).unwrap());
     link.connect().unwrap();
     link
@@ -321,7 +321,7 @@ fn arena_decisions_require_the_current_row_goal_and_offered_option() {
         .choices;
     // Even a malformed menu cannot authorize a third option.
     choices[1].value = "2".into();
-    let mut link = arena_link(&s, json!([]));
+    let mut link = scripted_link(&s, json!([]));
     for option in [-1, 1, 2] {
         refused(&mut link, request(&s, pick("G1", option)));
     }
@@ -338,7 +338,7 @@ fn arena_decisions_require_the_current_row_goal_and_offered_option() {
         refused(&mut link, req);
     }
     s.todo.decide_now[0].kind = TodoKind::PlanFailed;
-    let mut link = arena_link(&s, json!([]));
+    let mut link = scripted_link(&s, json!([]));
     for params in [pick("G1", 0), drop_graft("G1")] {
         refused(&mut link, request(&s, params));
     }
@@ -356,11 +356,11 @@ fn arena_decisions_require_confirmation_even_if_the_row_downgrades_it() {
         let req = request(&s, params);
         let op = req.action.as_str();
         let done = json!({"request_id":"", "status":"done"});
-        let mut link = arena_link(&s, json!([{"match":{"action":op},"response":done}]));
+        let mut link = scripted_link(&s, json!([{"match":{"action":op},"response":done}]));
         assert_eq!(link.act(&req), Err(LinkError::Protocol));
         assert!(!link.writable());
 
-        let mut link = arena_link(
+        let mut link = scripted_link(
             &s,
             json!([
                 {"match":{"action":op},"response":{"request_id":"","status":"needs_confirm","challenge":{
@@ -422,4 +422,113 @@ fn a_plan_with_violations_remains_editable_but_cannot_launch() {
     );
     assert_eq!(link.act(&edit).unwrap().status, ActionStatus::Rejected);
     assert_eq!(link.client_mut().requests(), &[edit]);
+}
+
+#[test]
+fn launch_does_not_accept_an_error_or_a_result_from_another_action() {
+    let s = at_prompt("s3_arena").snapshot().unwrap().clone();
+    for params in [P::LaunchNow {}, P::LaunchHold {}, P::LaunchSeedOnly {}] {
+        let req = request(&s, params);
+        for response in [
+            json!({"request_id":"","status":"accepted","error":{"code":"refused","message":{"key":"error.refused"}}}),
+            json!({"request_id":"","status":"done","result":{"kind":"goal","goal_id":"G2"}}),
+            json!({"request_id":"","status":"stale","result":{"kind":"violations","violations":[]}}),
+        ] {
+            let mut link = scripted_link(
+                &s,
+                json!([{"match":{"action":req.action},"response":response}]),
+            );
+            assert_eq!(
+                link.act(&req),
+                Err(LinkError::Protocol),
+                "{:?} {response}",
+                req.action
+            );
+            assert!(!link.writable());
+            assert_eq!(link.client_mut().requests(), std::slice::from_ref(&req));
+        }
+    }
+}
+
+#[test]
+fn launch_confirmation_cannot_turn_an_unrelated_result_into_success() {
+    let s = at_prompt("s3_arena").snapshot().unwrap().clone();
+    let req = request(&s, P::LaunchNow {});
+    let mut link = scripted_link(
+        &s,
+        json!([
+            {"match":{"action":"launch_now"},"response":{"request_id":"","status":"needs_confirm","challenge":{
+                "challenge_id":"launch","op":"launch_now","human_only":false,"expires_at":s.at+120.0,
+                "op_label":{"key":"action.launch_now.label"}
+            }}},
+            {"match":{"action":"confirm","params":{"challenge_id":"launch"}},
+             "response":{"request_id":"","status":"done","result":{"kind":"goal","goal_id":"G2"}}}
+        ]),
+    );
+    assert_eq!(link.act(&req).unwrap().status, ActionStatus::NeedsConfirm);
+    assert_eq!(
+        link.confirm("launch", "yes".into(), s.at + 1.),
+        Err(LinkError::Protocol)
+    );
+    assert!(!link.writable());
+    assert_eq!(link.client_mut().requests().len(), 2);
+}
+
+#[test]
+fn blueprint_violations_are_only_a_rejection() {
+    let s = at_prompt("s1_web").snapshot().unwrap().clone();
+    let bp = s.phase0[0].blueprint.as_ref().unwrap();
+    let displayed = orch_contract::BlueprintRef {
+        goal_id: bp.goal_id.clone(),
+        version: bp.version,
+        hash: bp.hash.clone(),
+    };
+    for status in ["rejected", "done", "accepted"] {
+        let mut link = scripted_link(
+            &s,
+            json!([{"match":{"action":"blueprint_confirm"},
+                "response":{"request_id":"","status":status,"result":{"kind":"violations","violations":[]}}
+            }]),
+        );
+        let reply = link.confirm_blueprint("bp".into(), &displayed);
+        if status == "rejected" {
+            let reply = reply.unwrap();
+            assert_eq!(reply.status, ActionStatus::Rejected);
+            assert!(matches!(
+                reply.result,
+                Some(orch_contract::ActionResult::Violations { .. })
+            ));
+            assert!(link.writable());
+        } else {
+            assert_eq!(reply, Err(LinkError::Protocol));
+            assert!(!link.writable());
+        }
+        assert_eq!(link.client_mut().requests().len(), 1);
+    }
+}
+
+#[test]
+fn launches_preserve_clean_replies_and_never_resubmit_on_stale() {
+    let s = at_prompt("s3_arena").snapshot().unwrap().clone();
+    for params in [P::LaunchNow {}, P::LaunchHold {}, P::LaunchSeedOnly {}] {
+        let req = request(&s, params);
+        for status in [
+            ActionStatus::Done,
+            ActionStatus::Accepted,
+            ActionStatus::Rejected,
+            ActionStatus::Stale,
+        ] {
+            let mut response = json!({"request_id":"","status":status});
+            if matches!(status, ActionStatus::Rejected | ActionStatus::Stale) {
+                response["error"] = json!({"code":"refused","message":{"key":"error.refused"}});
+            }
+            let mut link = scripted_link(
+                &s,
+                json!([{"match":{"action":req.action},"response":response}]),
+            );
+            assert_eq!(link.act(&req).unwrap().status, status);
+            assert!(link.writable());
+            assert_eq!(link.client_mut().requests(), std::slice::from_ref(&req));
+        }
+    }
 }
