@@ -2112,6 +2112,68 @@ EOF\n\
     assert_eq!(run_git(&can, &["rev-parse", "refs/heads/main"]), c3_sha);
     assert_eq!(db_undo_snapshot("G1", "C00001"), g1_before);
 
+    // 4c-2. Long pytest stdout (>256 KiB) ending in `1 passed, 1 deselected` must still fail
+    //       closed (`conflict`) and preserve canonical `main` and DB rows unchanged.
+    let long_deselected_path = fake_pytest_dir.join("long_deselected.sh");
+    fs::write(
+        &long_deselected_path,
+        "#!/bin/sh\n\
+         out=''\n\
+         for a in \"$@\"; do\n\
+           case \"$a\" in\n\
+             --junitxml=*) out=\"${a#--junitxml=}\" ;;\n\
+           esac\n\
+         done\n\
+         test -n \"$out\" || exit 2\n\
+         cat <<'EOF' > \"$out\"\n\
+<testsuite name=\"pytest\" tests=\"1\" errors=\"0\" failures=\"0\" skipped=\"0\"><testcase classname=\"test_undo\" file=\"test_undo.py\" name=\"test_ok\"/></testsuite>\n\
+EOF\n\
+         awk 'BEGIN { for (i = 0; i < 4200; i++) print \"................................................................\" }'\n\
+         printf '1 passed, 1 deselected in 0.10s\\n'\n\
+         exit 0\n",
+    )
+    .unwrap();
+    set_verification(
+        "test ! -f a.txt && printf '{\"ok\":true}'",
+        vec![
+            "/bin/sh".to_owned(),
+            long_deselected_path.to_string_lossy().into_owned(),
+        ],
+        30,
+    );
+    let m_g1_deselected = link
+        .act(&ActionRequest {
+            request_id: "plain-undo-g1-long-deselected".to_owned(),
+            action: ActionKind::UndoGoal,
+            item_id: None,
+            target: Some(TargetRef {
+                kind: Kind::Goal,
+                id: "G1".to_owned(),
+            }),
+            params: ActionParams::UndoGoal {
+                goal_id: "G1".to_owned(),
+            },
+            expect: Expect {
+                snapshot_seq: None,
+                item_version: None,
+                blueprint: None,
+                merge_id: None,
+            },
+        })
+        .unwrap();
+    assert_eq!(m_g1_deselected.status, ActionStatus::NeedsConfirm);
+    let g1_desel_resp = link
+        .confirm(
+            &m_g1_deselected.challenge.unwrap().challenge_id,
+            "plain-undo-g1-long-deselected-ok".into(),
+            NOW + 3.5,
+        )
+        .unwrap();
+    assert_eq!(g1_desel_resp.status, ActionStatus::Rejected);
+    assert_eq!(g1_desel_resp.error.unwrap().code, "conflict");
+    assert_eq!(run_git(&can, &["rev-parse", "refs/heads/main"]), c3_sha);
+    assert_eq!(db_undo_snapshot("G1", "C00001"), g1_before);
+
     // 4d. Passing control: `smoke_cli` (`stdout_json_keys = ["ok"]`) + `junit` producing a valid
     //     1-test passing XML report on the reverted tree (`c.txt` present, `a.txt` removed) -> `Done`.
     let pass_full_pytest = write_fake_pytest("pass_full.sh", "test -f c.txt && test ! -f a.txt");

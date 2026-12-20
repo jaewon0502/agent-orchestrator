@@ -16,9 +16,11 @@
 //!   `recover_pending_reverts` reconciles any interrupted `committing` row against canonical
 //!   `main` on restart without producing duplicate reverts.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::ffi::OsString;
 use std::io::{Read, Write};
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt as _;
 #[cfg(unix)]
 use std::os::unix::process::CommandExt as _;
 use std::path::{Component, Path, PathBuf};
@@ -368,7 +370,57 @@ fn kill_check_group(pid: u32) {
     }
 }
 
-fn read_bounded_into(pipe: Option<impl Read>, limit: usize, out: &Mutex<(Vec<u8>, bool)>) {
+#[derive(Default)]
+struct CapturedPipe {
+    head: Vec<u8>,
+    tail: VecDeque<u8>,
+    truncated: bool,
+}
+
+impl CapturedPipe {
+    fn push(&mut self, bytes: &[u8], limit: usize, keep_tail: bool) {
+        if self.head.len() < limit {
+            let keep = (limit - self.head.len()).min(bytes.len());
+            self.head.extend_from_slice(&bytes[..keep]);
+            if keep < bytes.len() {
+                self.truncated = true;
+            }
+        } else if !bytes.is_empty() {
+            self.truncated = true;
+        }
+        if keep_tail && limit > 0 {
+            if bytes.len() >= limit {
+                self.tail.clear();
+                self.tail.extend(&bytes[bytes.len() - limit..]);
+            } else {
+                let overflow = self
+                    .tail
+                    .len()
+                    .saturating_add(bytes.len())
+                    .saturating_sub(limit);
+                if overflow > 0 {
+                    self.tail.drain(..overflow);
+                }
+                self.tail.extend(bytes);
+            }
+        }
+    }
+
+    fn tail_bytes(&self) -> Vec<u8> {
+        let (a, b) = self.tail.as_slices();
+        let mut out = Vec::with_capacity(a.len() + b.len());
+        out.extend_from_slice(a);
+        out.extend_from_slice(b);
+        out
+    }
+}
+
+fn read_bounded_into(
+    pipe: Option<impl Read>,
+    limit: usize,
+    keep_tail: bool,
+    out: &Mutex<CapturedPipe>,
+) {
     let Some(mut reader) = pipe else {
         return;
     };
@@ -378,15 +430,7 @@ fn read_bounded_into(pipe: Option<impl Read>, limit: usize, out: &Mutex<(Vec<u8>
             Ok(0) | Err(_) => break,
             Ok(n) => {
                 if let Ok(mut guard) = out.lock() {
-                    if guard.0.len() < limit {
-                        let keep = (limit - guard.0.len()).min(n);
-                        guard.0.extend_from_slice(&chunk[..keep]);
-                        if keep < n {
-                            guard.1 = true;
-                        }
-                    } else {
-                        guard.1 = true;
-                    }
+                    guard.push(&chunk[..n], limit, keep_tail);
                 }
             }
         }
@@ -396,6 +440,7 @@ fn read_bounded_into(pipe: Option<impl Read>, limit: usize, out: &Mutex<(Vec<u8>
 struct UndoCommandOutput {
     exit_code: i64,
     stdout: Vec<u8>,
+    stdout_tail: Vec<u8>,
     stdout_truncated: bool,
 }
 
@@ -450,21 +495,21 @@ fn run_undo_check_command(
 
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
-    let stdout_buf = Arc::new(Mutex::new((Vec::new(), false)));
-    let stderr_buf = Arc::new(Mutex::new((Vec::new(), false)));
+    let stdout_buf = Arc::new(Mutex::new(CapturedPipe::default()));
+    let stderr_buf = Arc::new(Mutex::new(CapturedPipe::default()));
     let (out_done_tx, out_done_rx) = std::sync::mpsc::sync_channel::<()>(1);
     let (err_done_tx, err_done_rx) = std::sync::mpsc::sync_channel::<()>(1);
     {
         let buf = Arc::clone(&stdout_buf);
         std::thread::spawn(move || {
-            read_bounded_into(stdout_pipe, MAX_UNDO_CHECK_CAPTURE_BYTES, &buf);
+            read_bounded_into(stdout_pipe, MAX_UNDO_CHECK_CAPTURE_BYTES, true, &buf);
             let _ = out_done_tx.send(());
         });
     }
     {
         let buf = Arc::clone(&stderr_buf);
         std::thread::spawn(move || {
-            read_bounded_into(stderr_pipe, MAX_UNDO_CHECK_CAPTURE_BYTES, &buf);
+            read_bounded_into(stderr_pipe, MAX_UNDO_CHECK_CAPTURE_BYTES, false, &buf);
             let _ = err_done_tx.send(());
         });
     }
@@ -519,15 +564,24 @@ fn run_undo_check_command(
 
     let status = status?;
     let code = status.code()?;
-    let (stdout, stdout_truncated) = stdout_buf
+    let (stdout, stdout_tail, stdout_truncated) = stdout_buf
         .lock()
-        .map(|g| (g.0.clone(), g.1))
+        .map(|g| (g.head.clone(), g.tail_bytes(), g.truncated))
         .unwrap_or_default();
     Some(UndoCommandOutput {
         exit_code: i64::from(code),
         stdout,
+        stdout_tail,
         stdout_truncated,
     })
+}
+
+fn create_junit_temp_dir() -> std::io::Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("orch-undo-junit-");
+    #[cfg(unix)]
+    builder.permissions(std::fs::Permissions::from_mode(0o700));
+    builder.tempdir()
 }
 
 fn read_junit_report_file(path: &Path) -> Option<Vec<u8>> {
@@ -546,10 +600,7 @@ fn read_junit_report_file(path: &Path) -> Option<Vec<u8>> {
 }
 
 fn run_undo_junit_check(worktree: &Path, criterion: &DoneCriterion, display: &str) -> bool {
-    let Ok(junit_dir) = tempfile::Builder::new()
-        .prefix("orch-undo-junit-")
-        .tempdir()
-    else {
+    let Ok(junit_dir) = create_junit_temp_dir() else {
         return false;
     };
     let Some(dir_str) = junit_dir.path().to_str() else {
@@ -582,11 +633,19 @@ fn run_undo_junit_check(worktree: &Path, criterion: &DoneCriterion, display: &st
         return false;
     };
     if plan.runner == PYTEST {
-        let stdout_text = String::from_utf8_lossy(&out.stdout);
-        if junit::pytest_output_problem(&report, &stdout_text).is_some() {
+        let head_text = String::from_utf8_lossy(&out.stdout);
+        if junit::pytest_output_problem(&report, &head_text).is_some() {
             return false;
         }
-        report.deselected = junit::pytest_deselected(&stdout_text);
+        let mut deselected = junit::pytest_deselected(&head_text);
+        if out.stdout_truncated {
+            let tail_text = String::from_utf8_lossy(&out.stdout_tail);
+            if junit::pytest_output_problem(&report, &tail_text).is_some() {
+                return false;
+            }
+            deselected = deselected.max(junit::pytest_deselected(&tail_text));
+        }
+        report.deselected = deselected;
     }
     criteria::evaluate(criterion, Some(&report), &[], Some(out.exit_code)).passed
 }
@@ -3482,6 +3541,134 @@ mod tests {
         let checks = load_configured_undo_checks(&f.conn, "R1").unwrap().unwrap();
         assert!(
             checks
+                .run(wt.path(), RevertCheckScope::TreeChanged)
+                .unwrap()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn configured_undo_check_junit_preserves_long_stdout_tail_and_private_tempdir_mode() {
+        let junit_dir = create_junit_temp_dir().unwrap();
+        let mode = fs::metadata(junit_dir.path()).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "JUnit tempdir must be created with mode 0700");
+
+        let mut f = RepoFixture::new();
+        let wt = tempfile::tempdir().unwrap();
+        let scripts_dir = tempfile::tempdir().unwrap();
+        let write_long_pytest = |name: &str, summary: &str| -> Vec<String> {
+            let path = scripts_dir.path().join(name);
+            let script = format!(
+                "#!/bin/sh\n\
+                 out=''\n\
+                 for a in \"$@\"; do\n\
+                   case \"$a\" in\n\
+                     --junitxml=*) out=\"${{a#--junitxml=}}\" ;;\n\
+                   esac\n\
+                 done\n\
+                 test -n \"$out\" || exit 2\n\
+                 cat <<'EOF' > \"$out\"\n\
+<testsuite name=\"pytest\" tests=\"1\" errors=\"0\" failures=\"0\" skipped=\"0\"><testcase classname=\"test_a\" file=\"test_a.py\" name=\"test_ok\"/></testsuite>\n\
+EOF\n\
+                 awk 'BEGIN {{ for (i = 0; i < 4200; i++) print \"................................................................\" }}'\n\
+                 printf '%s\\n' '{summary}'\n\
+                 exit 0\n"
+            );
+            fs::write(&path, script).unwrap();
+            vec!["/bin/sh".to_owned(), path.to_string_lossy().into_owned()]
+        };
+        let set_junit = |conn: &mut Connection, argv: Vec<String>| {
+            write_repo_profile_verification(
+                conn,
+                serde_json::json!({
+                    "spec_version": 1,
+                    "checks": [{
+                        "kind": "junit",
+                        "check_id": "full",
+                        "runner": "pytest",
+                        "argv": argv,
+                        "expect": { "tests_min": 1, "failed": 0, "skipped": 0 },
+                        "scope": "full"
+                    }],
+                    "seed_check": "full",
+                    "full_test": ["full"],
+                    "m1_checks": [],
+                    "network": "none",
+                    "gpu": "none",
+                    "metric_scoring": "local",
+                    "proofs": [],
+                    "red_on_base": {},
+                    "feature_map_checks": { "areas": [] },
+                    "ratchet": null,
+                    "hash": "sha256:test"
+                }),
+            );
+        };
+
+        // Long output (>256 KiB) followed by `1 passed, 1 deselected` must fail (`skipped = 0`).
+        set_junit(
+            &mut f.conn,
+            write_long_pytest("long_deselected.sh", "1 passed, 1 deselected in 0.10s"),
+        );
+        let checks = load_configured_undo_checks(&f.conn, "R1").unwrap().unwrap();
+        assert!(
+            !checks
+                .run(wt.path(), RevertCheckScope::TreeChanged)
+                .unwrap()
+        );
+
+        // Passing control: same >256 KiB prefix followed by `1 passed` succeeds.
+        set_junit(
+            &mut f.conn,
+            write_long_pytest("long_pass.sh", "1 passed in 0.10s"),
+        );
+        let checks = load_configured_undo_checks(&f.conn, "R1").unwrap().unwrap();
+        assert!(
+            checks
+                .run(wt.path(), RevertCheckScope::TreeChanged)
+                .unwrap()
+        );
+
+        // Separate check: `smoke_cli` with `stdout_json_keys` still rejects truncated >256 KiB JSON.
+        write_repo_profile_verification(
+            &mut f.conn,
+            serde_json::json!({
+                "spec_version": 1,
+                "checks": [{
+                    "kind": "smoke_cli",
+                    "check_id": "smoke",
+                    "command": {
+                        "argv": [
+                            "/bin/sh",
+                            "-c",
+                            "printf '{\"ok\":true,\"pad\":\"'; awk 'BEGIN { for (i = 0; i < 4200; i++) printf \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" }'; printf '\"}\\n'"
+                        ],
+                        "cwd": ".",
+                        "env": [],
+                        "timeout_s": 5,
+                        "display": "smoke"
+                    },
+                    "stdin": null,
+                    "expect_exit": 0,
+                    "stdout_contains": [],
+                    "stdout_json_keys": ["ok"]
+                }],
+                "seed_check": "smoke",
+                "full_test": [],
+                "m1_checks": ["smoke"],
+                "network": "none",
+                "gpu": "none",
+                "metric_scoring": "local",
+                "proofs": [],
+                "red_on_base": {},
+                "feature_map_checks": { "areas": [] },
+                "ratchet": null,
+                "hash": "sha256:test"
+            }),
+        );
+        let checks = load_configured_undo_checks(&f.conn, "R1").unwrap().unwrap();
+        assert!(
+            !checks
                 .run(wt.path(), RevertCheckScope::TreeChanged)
                 .unwrap()
         );
