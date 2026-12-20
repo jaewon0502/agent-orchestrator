@@ -22,8 +22,8 @@ use orch_contract::{
 };
 use orch_store::v4::{self, GoalV4Update, Phase0SessionRow};
 use orch_store::work::{NewCard, insert_cards, insert_lineage, issue_id};
-use orch_store::write::IdKind;
-use orch_store::{Connection, StoreError, read};
+use orch_store::write::{IdKind, kv_set};
+use orch_store::{Connection, StoreError, Transaction, read};
 use serde_json::Value;
 
 use crate::clean::strip_controls;
@@ -924,6 +924,7 @@ pub fn prepare_back_to_blueprint(
         row.countdown_deadline = None;
         row.updated_at = now;
         v4::upsert_phase0_session(tx, &row)?;
+        tx.execute("DELETE FROM kv WHERE key = ?1", [&plan_bp_kv_key(goal_id)])?;
         v4::set_goal_phase(tx, goal_id, "blueprint", now)?;
         Ok(())
     })
@@ -991,6 +992,14 @@ pub fn set_plan_preview(
         row.countdown_deadline = effective_deadline;
         row.updated_at = now;
         v4::upsert_phase0_session(tx, &row)?;
+        let plan_bp_val = match latest_confirmed_blueprint_row(tx, goal_id)? {
+            Some(bp) => serde_json::json!({
+                "version": bp.version,
+                "hash": bp.hash,
+            }),
+            None => Value::Null,
+        };
+        kv_set(tx, &plan_bp_kv_key(goal_id), &plan_bp_val, now)?;
         v4::prune_phase0_pins_for_replan(tx, goal_id, &kept_slugs, now)?;
         v4::set_goal_phase(tx, goal_id, next_phase, now)?;
         Ok(())
@@ -1069,6 +1078,10 @@ pub fn launch_goal(
             return Err(StoreError::Invalid("plan_violations"));
         }
         validate_plan_dependencies(&plan.cards)?;
+        let zone_owns = match resolve_confirmed_zone_owns(tx, goal_id, &plan.cards, true)? {
+            Ok(map) => map,
+            Err(reason) => return Err(StoreError::Invalid(reason)),
+        };
 
         let mut slug_to_card_id: HashMap<String, String> = HashMap::new();
         let mut issued_cards = Vec::with_capacity(plan.cards.len());
@@ -1083,19 +1096,22 @@ pub fn launch_goal(
             issued_cards.push(cid);
         }
 
-        let mut lineages_by_zone: HashMap<String, String> = HashMap::new();
+        let mut lineages_by_zone: HashMap<LineageKey, String> = HashMap::new();
         let mut new_card_storage: Vec<(String, String, String, Value, Vec<String>)> =
             Vec::with_capacity(plan.cards.len());
         for (pc, cid) in plan.cards.iter().zip(&issued_cards) {
-            let zone_key = pc
-                .zone_id
-                .clone()
-                .unwrap_or_else(|| format!("slug:{}", pc.slug));
+            let (zone_key, owns_paths) = match pc.zone_id.as_deref() {
+                Some(zone_id) => (
+                    LineageKey::Zone(zone_id.to_owned()),
+                    zone_owns.get(zone_id).cloned().unwrap_or_default(),
+                ),
+                None => (LineageKey::CardSlug(pc.slug.clone()), Vec::new()),
+            };
             let lid = if let Some(existing) = lineages_by_zone.get(&zone_key) {
                 existing.clone()
             } else {
                 let id = next_unique_lineage_id(tx)?;
-                insert_lineage(tx, &id, &goal.repo_id, &[], &[], now)?;
+                insert_lineage(tx, &id, &goal.repo_id, &owns_paths, &[], now)?;
                 lineages_by_zone.insert(zone_key, id.clone());
                 id
             };
@@ -1114,6 +1130,7 @@ pub fn launch_goal(
             let mut card_spec =
                 crate::model::CardSpec::new(&pc.slug, pc.kind, &pc.title.text, &pc.title.text);
             card_spec.depends_on = pc.depends_on.clone();
+            card_spec.owns_paths = owns_paths;
             card_spec.milestone = Some(pc.milestone.as_str().to_owned());
             let spec = crate::manager::codec::spec_to_value(&card_spec);
             new_card_storage.push((cid.clone(), lid, pc.slug.clone(), spec, deps));
@@ -1323,8 +1340,135 @@ fn map_store_err(err: StoreError) -> SessionError {
         StoreError::Invalid("plan_violations") => SessionError::PlanHasViolations,
         StoreError::Invalid("unknown_question") => SessionError::Invalid("unknown question_id"),
         StoreError::Invalid("missing_plan") => SessionError::Invalid("missing plan preview"),
+        StoreError::Invalid(msg) => SessionError::Invalid(msg),
         other => SessionError::Store(other),
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum LineageKey {
+    Zone(String),
+    CardSlug(String),
+}
+
+pub(crate) fn is_valid_zone_id(zone_id: &str) -> bool {
+    !zone_id.trim().is_empty()
+        && zone_id.trim() == zone_id
+        && !zone_id.chars().any(char::is_control)
+}
+
+fn plan_bp_kv_key(goal_id: &str) -> String {
+    format!("phase0:plan_bp:{goal_id}")
+}
+
+struct ConfirmedBlueprintRow {
+    version: i64,
+    hash: String,
+    contracts_json: String,
+}
+
+fn latest_confirmed_blueprint_row(
+    tx: &Transaction<'_>,
+    goal_id: &str,
+) -> Result<Option<ConfirmedBlueprintRow>, StoreError> {
+    let mut stmt = tx.prepare(
+        "SELECT version, hash, contracts_json FROM blueprints \
+         WHERE goal_id = ?1 \
+           AND confirmed_at IS NOT NULL \
+           AND confirmed_by IS NOT NULL \
+           AND TRIM(confirmed_by) != '' \
+         ORDER BY version DESC LIMIT 1",
+    )?;
+    let mut rows = stmt.query([goal_id])?;
+    match rows.next()? {
+        Some(row) => Ok(Some(ConfirmedBlueprintRow {
+            version: row.get(0)?,
+            hash: row.get(1)?,
+            contracts_json: row.get(2)?,
+        })),
+        None => Ok(None),
+    }
+}
+
+/// Resolve `zone_id -> owns_paths` strictly from the goal's confirmed blueprint, rejecting
+/// unconfirmed-only blueprints, mismatched plan/blueprint refs, duplicate or invalid blueprint
+/// `zone_id`s, and unknown or invalid `PlanCard.zone_id`s while preserving normal zoneless cards.
+pub(crate) fn resolve_confirmed_zone_owns(
+    tx: &Transaction<'_>,
+    goal_id: &str,
+    plan_cards: &[orch_contract::PlanCard],
+    require_plan_bp_match: bool,
+) -> Result<Result<HashMap<String, Vec<String>>, &'static str>, StoreError> {
+    let confirmed = latest_confirmed_blueprint_row(tx, goal_id)?;
+
+    if require_plan_bp_match && let Some(recorded) = read::kv_get(tx, &plan_bp_kv_key(goal_id))? {
+        match recorded {
+            Value::Null => {
+                if confirmed.is_some() {
+                    return Ok(Err(
+                        "plan preview does not match the latest confirmed blueprint",
+                    ));
+                }
+            }
+            Value::Object(map) => {
+                let Some(expected_version) = map.get("version").and_then(Value::as_i64) else {
+                    return Ok(Err("corrupt plan blueprint reference"));
+                };
+                let Some(expected_hash) = map.get("hash").and_then(Value::as_str) else {
+                    return Ok(Err("corrupt plan blueprint reference"));
+                };
+                let Some(bp) = confirmed.as_ref() else {
+                    return Ok(Err("plan preview references missing confirmed blueprint"));
+                };
+                if bp.version != expected_version || bp.hash != expected_hash {
+                    return Ok(Err(
+                        "plan preview does not match the latest confirmed blueprint",
+                    ));
+                }
+            }
+            _ => {
+                return Ok(Err("corrupt plan blueprint reference"));
+            }
+        }
+    }
+
+    let has_zoned_cards = plan_cards.iter().any(|pc| pc.zone_id.is_some());
+
+    let mut zone_owns: HashMap<String, Vec<String>> = HashMap::new();
+    if let Some(bp) = confirmed {
+        let Ok(contracts) = serde_json::from_str::<Value>(&bp.contracts_json) else {
+            return Ok(Err("corrupt confirmed blueprint contracts_json"));
+        };
+        let Some(work_val) = contracts.get("work") else {
+            return Ok(Err("confirmed blueprint missing contracts.work"));
+        };
+        let Ok(work) = serde_json::from_value::<orch_contract::WorkPlan>(work_val.clone()) else {
+            return Ok(Err("corrupt confirmed blueprint contracts.work"));
+        };
+        for zone in work.zones {
+            if !is_valid_zone_id(&zone.zone_id) {
+                return Ok(Err("confirmed blueprint contains invalid zone_id"));
+            }
+            if zone_owns.insert(zone.zone_id, zone.owns_paths).is_some() {
+                return Ok(Err("confirmed blueprint contains duplicate zone_id"));
+            }
+        }
+    } else if has_zoned_cards {
+        return Ok(Err("confirmed blueprint required for zoned plan cards"));
+    }
+
+    for pc in plan_cards {
+        if let Some(zone_id) = pc.zone_id.as_deref() {
+            if !is_valid_zone_id(zone_id) {
+                return Ok(Err("plan card has invalid zone_id"));
+            }
+            if !zone_owns.contains_key(zone_id) {
+                return Ok(Err("plan card references unknown zone_id"));
+            }
+        }
+    }
+
+    Ok(Ok(zone_owns))
 }
 
 fn validate_plan_dependencies(cards: &[orch_contract::PlanCard]) -> Result<(), StoreError> {
@@ -1568,6 +1712,14 @@ mod tests {
 
         // Move through Preparing -> PrepFailed -> Retry -> Planning.
         orch_store::write(&mut conn, |tx| {
+            insert_test_blueprint(
+                tx,
+                &started.goal_id,
+                1,
+                "sha256:bp-lifecycle-v1",
+                vec![("z1", vec!["src/**"])],
+                Some(NOW + 3.5),
+            )?;
             v4::set_goal_phase(tx, &started.goal_id, "preparing", NOW + 4.0)
         })
         .unwrap();
@@ -1747,6 +1899,14 @@ mod tests {
             limit_safety: LimitSafety::MaySpillApi,
         };
         orch_store::write(&mut conn, |tx| {
+            insert_test_blueprint(
+                tx,
+                &started.goal_id,
+                1,
+                "sha256:bp-deps-v1",
+                vec![("z1", vec!["src/**"])],
+                Some(NOW + 0.25),
+            )?;
             v4::set_goal_phase(tx, &started.goal_id, "planning", NOW + 0.5)
         })
         .unwrap();
@@ -1794,6 +1954,14 @@ mod tests {
         )
         .unwrap();
         orch_store::write(&mut conn, |tx| {
+            insert_test_blueprint(
+                tx,
+                &started.goal_id,
+                1,
+                "sha256:bp-cycle-v1",
+                vec![("z1", vec!["src/**"])],
+                Some(NOW + 0.25),
+            )?;
             v4::set_goal_phase(tx, &started.goal_id, "planning", NOW + 0.5)
         })
         .unwrap();
@@ -1934,5 +2102,585 @@ mod tests {
         let goal = read::get_goal(&conn, &sess.goal_id).unwrap().unwrap();
         assert_eq!(goal.state, "cancelled");
         assert!(list_active_sessions(&conn, |_| None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn launch_goal_propagates_blueprint_zone_owns_paths_to_lineage_and_card_spec() {
+        let (dir, mut conn) = setup_db();
+        let req = StartSessionRequest {
+            repo_id: "R1",
+            text: "Build hello module",
+            attachments: &[],
+            folder: sample_folder(FolderKind::Git),
+            approval_mode: ApprovalMode::ReviewImportant,
+            has_failing_tests: false,
+            has_metric_repo: false,
+        };
+        let (started, _) = start_session(&mut conn, dir.path(), &req, NOW).unwrap();
+        orch_store::write(&mut conn, |tx| {
+            let work_plan = orch_contract::WorkPlan {
+                zones: vec![orch_contract::WorkZone {
+                    zone_id: "z1".to_owned(),
+                    name: DisplayText::new("Core", TextOrigin::Model),
+                    owns_paths: vec!["src/**".to_owned(), "README.md".to_owned()],
+                }],
+                milestones: Vec::new(),
+                landing: orch_contract::LandingPlan {
+                    target: orch_contract::LandingTarget::Branch,
+                    branch: "orch/G1".to_owned(),
+                    remote: None,
+                    auto_apply: false,
+                    available: vec![orch_contract::LandingTarget::Branch],
+                },
+                limits: orch_contract::LimitPlan {
+                    preset: orch_contract::LimitPreset::Reserve20,
+                    human_reserve_pct: 20,
+                    allow_api_fallback: false,
+                    time_box_min: None,
+                },
+            };
+            let contracts = serde_json::json!({
+                "work": serde_json::to_value(&work_plan).unwrap()
+            });
+            v4::insert_blueprint(
+                tx,
+                &v4::BlueprintRow {
+                    goal_id: started.goal_id.clone(),
+                    version: 1,
+                    hash: "sha256:bp-test".to_owned(),
+                    form: "cli".to_owned(),
+                    form_label: None,
+                    approval_mode: "review_important".to_owned(),
+                    summary: serde_json::json!({}),
+                    contracts,
+                    skeleton: Vec::new(),
+                    field_origins: BTreeMap::new(),
+                    quality: serde_json::json!({}),
+                    violations: Vec::new(),
+                    applied_skills: Vec::new(),
+                    origin: "ai".to_owned(),
+                    made_by: None,
+                    confirmed_at: Some(NOW + 0.5),
+                    confirmed_by: Some("human".to_owned()),
+                    created_at: NOW + 0.5,
+                },
+            )?;
+            v4::set_goal_phase(tx, &started.goal_id, "planning", NOW + 1.0)
+        })
+        .unwrap();
+
+        let plan = PlanPreview {
+            cards: vec![
+                PlanCard {
+                    card_id: None,
+                    slug: "zoned".into(),
+                    title: DisplayText::new("Zoned card", TextOrigin::Model),
+                    kind: CardKind::Chore,
+                    milestone: Milestone::M1,
+                    zone_id: Some("z1".into()),
+                    depends_on: Vec::new(),
+                    playbook: PlaybookKind::Feature,
+                    arena: false,
+                },
+                PlanCard {
+                    card_id: None,
+                    slug: "unzoned".into(),
+                    title: DisplayText::new("Unzoned card", TextOrigin::Model),
+                    kind: CardKind::Chore,
+                    milestone: Milestone::M1,
+                    zone_id: None,
+                    depends_on: Vec::new(),
+                    playbook: PlaybookKind::Feature,
+                    arena: false,
+                },
+            ],
+            review_rounds: 1,
+            violations: Vec::new(),
+            m1_eta: sample_eta("m1"),
+            total_eta: sample_eta("total"),
+            limit_safety: LimitSafety::Ok,
+        };
+        set_plan_preview(&mut conn, &started.goal_id, &plan, None, None, NOW + 2.0).unwrap();
+        let launched =
+            launch_goal(&mut conn, &started.goal_id, LaunchMode::Now, NOW + 3.0).unwrap();
+        assert_eq!(launched.created_card_ids.len(), 2);
+
+        let zoned_card = read::get_card(&conn, &launched.created_card_ids[0])
+            .unwrap()
+            .unwrap();
+        let zoned_spec = crate::manager::codec::spec_from_value(&zoned_card.spec).unwrap();
+        assert_eq!(zoned_spec.owns_paths, vec!["src/**", "README.md"]);
+        let zoned_lineage = read::get_lineage(&conn, &zoned_card.lineage_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(zoned_lineage.owns_paths, vec!["src/**", "README.md"]);
+
+        let unzoned_card = read::get_card(&conn, &launched.created_card_ids[1])
+            .unwrap()
+            .unwrap();
+        let unzoned_spec = crate::manager::codec::spec_from_value(&unzoned_card.spec).unwrap();
+        assert!(unzoned_spec.owns_paths.is_empty());
+        let unzoned_lineage = read::get_lineage(&conn, &unzoned_card.lineage_id)
+            .unwrap()
+            .unwrap();
+        assert!(unzoned_lineage.owns_paths.is_empty());
+    }
+
+    fn insert_test_blueprint(
+        tx: &Transaction<'_>,
+        goal_id: &str,
+        version: i64,
+        hash: &str,
+        zones: Vec<(&str, Vec<&str>)>,
+        confirmed_at: Option<f64>,
+    ) -> Result<(), StoreError> {
+        let work_plan = orch_contract::WorkPlan {
+            zones: zones
+                .into_iter()
+                .map(|(zone_id, paths)| orch_contract::WorkZone {
+                    zone_id: zone_id.to_owned(),
+                    name: DisplayText::new(zone_id, TextOrigin::Model),
+                    owns_paths: paths.into_iter().map(str::to_owned).collect(),
+                })
+                .collect(),
+            milestones: Vec::new(),
+            landing: orch_contract::LandingPlan {
+                target: orch_contract::LandingTarget::Branch,
+                branch: format!("orch/{goal_id}"),
+                remote: None,
+                auto_apply: false,
+                available: vec![orch_contract::LandingTarget::Branch],
+            },
+            limits: orch_contract::LimitPlan {
+                preset: orch_contract::LimitPreset::Reserve20,
+                human_reserve_pct: 20,
+                allow_api_fallback: false,
+                time_box_min: None,
+            },
+        };
+        let contracts = serde_json::json!({
+            "work": serde_json::to_value(&work_plan).unwrap()
+        });
+        v4::insert_blueprint(
+            tx,
+            &v4::BlueprintRow {
+                goal_id: goal_id.to_owned(),
+                version,
+                hash: hash.to_owned(),
+                form: "cli".to_owned(),
+                form_label: None,
+                approval_mode: "review_important".to_owned(),
+                summary: serde_json::json!({}),
+                contracts,
+                skeleton: Vec::new(),
+                field_origins: BTreeMap::new(),
+                quality: serde_json::json!({}),
+                violations: Vec::new(),
+                applied_skills: Vec::new(),
+                origin: "ai".to_owned(),
+                made_by: None,
+                confirmed_at,
+                confirmed_by: confirmed_at.map(|_| "human".to_owned()),
+                created_at: confirmed_at.unwrap_or(NOW + 0.5),
+            },
+        )
+    }
+
+    fn sample_single_card_plan(slug: &str, zone_id: Option<&str>) -> PlanPreview {
+        PlanPreview {
+            cards: vec![PlanCard {
+                card_id: None,
+                slug: slug.to_owned(),
+                title: DisplayText::new(slug, TextOrigin::Model),
+                kind: CardKind::Chore,
+                milestone: Milestone::M1,
+                zone_id: zone_id.map(str::to_owned),
+                depends_on: Vec::new(),
+                playbook: PlaybookKind::Feature,
+                arena: false,
+            }],
+            review_rounds: 1,
+            violations: Vec::new(),
+            m1_eta: sample_eta("m1"),
+            total_eta: sample_eta("total"),
+            limit_safety: LimitSafety::Ok,
+        }
+    }
+
+    #[test]
+    fn launch_goal_uses_confirmed_blueprint_ignoring_later_unconfirmed_version() {
+        let (dir, mut conn) = setup_db();
+        let (started, _) = start_session(
+            &mut conn,
+            dir.path(),
+            &StartSessionRequest {
+                repo_id: "R1",
+                text: "Confirmed blueprint precedence",
+                attachments: &[],
+                folder: sample_folder(FolderKind::Git),
+                approval_mode: ApprovalMode::ReviewImportant,
+                has_failing_tests: false,
+                has_metric_repo: false,
+            },
+            NOW,
+        )
+        .unwrap();
+        orch_store::write(&mut conn, |tx| {
+            insert_test_blueprint(
+                tx,
+                &started.goal_id,
+                1,
+                "sha256:bp-v1",
+                vec![("z1", vec!["src/**"])],
+                Some(NOW + 0.5),
+            )?;
+            v4::set_goal_phase(tx, &started.goal_id, "planning", NOW + 1.0)
+        })
+        .unwrap();
+
+        let plan = sample_single_card_plan("core", Some("z1"));
+        set_plan_preview(&mut conn, &started.goal_id, &plan, None, None, NOW + 2.0).unwrap();
+
+        // Save an UNCONFIRMED v2 changing z1 to docs/**; launch_goal must still apply v1's src/**.
+        orch_store::write(&mut conn, |tx| {
+            insert_test_blueprint(
+                tx,
+                &started.goal_id,
+                2,
+                "sha256:bp-v2-unconfirmed",
+                vec![("z1", vec!["docs/**"])],
+                None,
+            )
+        })
+        .unwrap();
+
+        let launched =
+            launch_goal(&mut conn, &started.goal_id, LaunchMode::Now, NOW + 3.0).unwrap();
+        assert_eq!(launched.created_card_ids.len(), 1);
+        let card = read::get_card(&conn, &launched.created_card_ids[0])
+            .unwrap()
+            .unwrap();
+        let spec = crate::manager::codec::spec_from_value(&card.spec).unwrap();
+        assert_eq!(spec.owns_paths, vec!["src/**"]);
+        let lineage = read::get_lineage(&conn, &card.lineage_id).unwrap().unwrap();
+        assert_eq!(lineage.owns_paths, vec!["src/**"]);
+    }
+
+    #[test]
+    fn launch_goal_rejects_unconfirmed_only_or_superseded_confirmed_blueprint() {
+        let (dir, mut conn) = setup_db();
+        let (g_unconf, _) = start_session(
+            &mut conn,
+            dir.path(),
+            &StartSessionRequest {
+                repo_id: "R1",
+                text: "Unconfirmed only",
+                attachments: &[],
+                folder: sample_folder(FolderKind::Git),
+                approval_mode: ApprovalMode::ReviewImportant,
+                has_failing_tests: false,
+                has_metric_repo: false,
+            },
+            NOW,
+        )
+        .unwrap();
+        orch_store::write(&mut conn, |tx| {
+            insert_test_blueprint(
+                tx,
+                &g_unconf.goal_id,
+                1,
+                "sha256:bp-unconf-only",
+                vec![("z1", vec!["src/**"])],
+                None,
+            )?;
+            v4::set_goal_phase(tx, &g_unconf.goal_id, "planning", NOW + 1.0)
+        })
+        .unwrap();
+        set_plan_preview(
+            &mut conn,
+            &g_unconf.goal_id,
+            &sample_single_card_plan("core", Some("z1")),
+            None,
+            None,
+            NOW + 2.0,
+        )
+        .unwrap();
+        assert!(launch_goal(&mut conn, &g_unconf.goal_id, LaunchMode::Now, NOW + 3.0).is_err());
+        assert!(
+            read::list_cards(
+                &conn,
+                read::CardFilter {
+                    goal_id: Some(&g_unconf.goal_id),
+                    ..read::CardFilter::default()
+                },
+            )
+            .unwrap()
+            .is_empty()
+        );
+
+        // Superseding confirmed v2 after set_plan_preview must also abort launch with 0 cards.
+        let (g_sup, _) = start_session(
+            &mut conn,
+            dir.path(),
+            &StartSessionRequest {
+                repo_id: "R1",
+                text: "Superseded blueprint",
+                attachments: &[],
+                folder: sample_folder(FolderKind::Git),
+                approval_mode: ApprovalMode::ReviewImportant,
+                has_failing_tests: false,
+                has_metric_repo: false,
+            },
+            NOW + 10.0,
+        )
+        .unwrap();
+        orch_store::write(&mut conn, |tx| {
+            insert_test_blueprint(
+                tx,
+                &g_sup.goal_id,
+                1,
+                "sha256:bp-sup-v1",
+                vec![("z1", vec!["src/**"])],
+                Some(NOW + 10.5),
+            )?;
+            v4::set_goal_phase(tx, &g_sup.goal_id, "planning", NOW + 11.0)
+        })
+        .unwrap();
+        set_plan_preview(
+            &mut conn,
+            &g_sup.goal_id,
+            &sample_single_card_plan("core", Some("z1")),
+            None,
+            None,
+            NOW + 12.0,
+        )
+        .unwrap();
+        orch_store::write(&mut conn, |tx| {
+            insert_test_blueprint(
+                tx,
+                &g_sup.goal_id,
+                2,
+                "sha256:bp-sup-v2",
+                vec![("z1", vec!["docs/**"])],
+                Some(NOW + 12.5),
+            )
+        })
+        .unwrap();
+        assert!(launch_goal(&mut conn, &g_sup.goal_id, LaunchMode::Now, NOW + 13.0).is_err());
+        assert!(
+            read::list_cards(
+                &conn,
+                read::CardFilter {
+                    goal_id: Some(&g_sup.goal_id),
+                    ..read::CardFilter::default()
+                },
+            )
+            .unwrap()
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn launch_goal_rejects_duplicate_and_unknown_zone_ids_before_creating_cards() {
+        let (dir, mut conn) = setup_db();
+
+        // 1. Stored confirmed blueprint with duplicate `z1` must abort with 0 cards.
+        let (g_dup, _) = start_session(
+            &mut conn,
+            dir.path(),
+            &StartSessionRequest {
+                repo_id: "R1",
+                text: "Duplicate zone",
+                attachments: &[],
+                folder: sample_folder(FolderKind::Git),
+                approval_mode: ApprovalMode::ReviewImportant,
+                has_failing_tests: false,
+                has_metric_repo: false,
+            },
+            NOW,
+        )
+        .unwrap();
+        orch_store::write(&mut conn, |tx| {
+            insert_test_blueprint(
+                tx,
+                &g_dup.goal_id,
+                1,
+                "sha256:bp-dup-z1",
+                vec![("z1", vec!["src/**"]), ("z1", vec!["docs/**"])],
+                Some(NOW + 0.5),
+            )?;
+            v4::set_goal_phase(tx, &g_dup.goal_id, "planning", NOW + 1.0)
+        })
+        .unwrap();
+        set_plan_preview(
+            &mut conn,
+            &g_dup.goal_id,
+            &sample_single_card_plan("core", Some("z1")),
+            None,
+            None,
+            NOW + 2.0,
+        )
+        .unwrap();
+        assert!(launch_goal(&mut conn, &g_dup.goal_id, LaunchMode::Now, NOW + 3.0).is_err());
+        assert!(
+            read::list_cards(
+                &conn,
+                read::CardFilter {
+                    goal_id: Some(&g_dup.goal_id),
+                    ..read::CardFilter::default()
+                },
+            )
+            .unwrap()
+            .is_empty()
+        );
+
+        // 2. Plan card referencing unknown zone `z9` must abort with 0 cards.
+        let (g_unk, _) = start_session(
+            &mut conn,
+            dir.path(),
+            &StartSessionRequest {
+                repo_id: "R1",
+                text: "Unknown zone",
+                attachments: &[],
+                folder: sample_folder(FolderKind::Git),
+                approval_mode: ApprovalMode::ReviewImportant,
+                has_failing_tests: false,
+                has_metric_repo: false,
+            },
+            NOW + 10.0,
+        )
+        .unwrap();
+        orch_store::write(&mut conn, |tx| {
+            insert_test_blueprint(
+                tx,
+                &g_unk.goal_id,
+                1,
+                "sha256:bp-known-z1",
+                vec![("z1", vec!["src/**"])],
+                Some(NOW + 10.5),
+            )?;
+            v4::set_goal_phase(tx, &g_unk.goal_id, "planning", NOW + 11.0)
+        })
+        .unwrap();
+        set_plan_preview(
+            &mut conn,
+            &g_unk.goal_id,
+            &sample_single_card_plan("core", Some("z9")),
+            None,
+            None,
+            NOW + 12.0,
+        )
+        .unwrap();
+        assert!(launch_goal(&mut conn, &g_unk.goal_id, LaunchMode::Now, NOW + 13.0).is_err());
+        assert!(
+            read::list_cards(
+                &conn,
+                read::CardFilter {
+                    goal_id: Some(&g_unk.goal_id),
+                    ..read::CardFilter::default()
+                },
+            )
+            .unwrap()
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn launch_goal_separates_zone_named_slug_prefix_from_zoneless_card_slug() {
+        let (dir, mut conn) = setup_db();
+        let (started, _) = start_session(
+            &mut conn,
+            dir.path(),
+            &StartSessionRequest {
+                repo_id: "R1",
+                text: "Lineage key collision test",
+                attachments: &[],
+                folder: sample_folder(FolderKind::Git),
+                approval_mode: ApprovalMode::ReviewImportant,
+                has_failing_tests: false,
+                has_metric_repo: false,
+            },
+            NOW,
+        )
+        .unwrap();
+        orch_store::write(&mut conn, |tx| {
+            insert_test_blueprint(
+                tx,
+                &started.goal_id,
+                1,
+                "sha256:bp-slug-prefix",
+                vec![("slug:free", vec!["src/**"])],
+                Some(NOW + 0.5),
+            )?;
+            v4::set_goal_phase(tx, &started.goal_id, "planning", NOW + 1.0)
+        })
+        .unwrap();
+
+        let plan = PlanPreview {
+            cards: vec![
+                PlanCard {
+                    card_id: None,
+                    slug: "zoned".into(),
+                    title: DisplayText::new("Zoned", TextOrigin::Model),
+                    kind: CardKind::Chore,
+                    milestone: Milestone::M1,
+                    zone_id: Some("slug:free".into()),
+                    depends_on: Vec::new(),
+                    playbook: PlaybookKind::Feature,
+                    arena: false,
+                },
+                PlanCard {
+                    card_id: None,
+                    slug: "free".into(),
+                    title: DisplayText::new("Free", TextOrigin::Model),
+                    kind: CardKind::Chore,
+                    milestone: Milestone::M1,
+                    zone_id: None,
+                    depends_on: Vec::new(),
+                    playbook: PlaybookKind::Feature,
+                    arena: false,
+                },
+            ],
+            review_rounds: 1,
+            violations: Vec::new(),
+            m1_eta: sample_eta("m1"),
+            total_eta: sample_eta("total"),
+            limit_safety: LimitSafety::Ok,
+        };
+        set_plan_preview(&mut conn, &started.goal_id, &plan, None, None, NOW + 2.0).unwrap();
+        let launched =
+            launch_goal(&mut conn, &started.goal_id, LaunchMode::Now, NOW + 3.0).unwrap();
+        assert_eq!(launched.created_card_ids.len(), 2);
+
+        let zoned_card = read::get_card(&conn, &launched.created_card_ids[0])
+            .unwrap()
+            .unwrap();
+        let free_card = read::get_card(&conn, &launched.created_card_ids[1])
+            .unwrap()
+            .unwrap();
+        assert_ne!(
+            zoned_card.lineage_id, free_card.lineage_id,
+            "zone_id 'slug:free' and unzoned slug 'free' must not share a lineage"
+        );
+        let zoned_lineage = read::get_lineage(&conn, &zoned_card.lineage_id)
+            .unwrap()
+            .unwrap();
+        let free_lineage = read::get_lineage(&conn, &free_card.lineage_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(zoned_lineage.owns_paths, vec!["src/**"]);
+        assert!(free_lineage.owns_paths.is_empty());
+        assert_eq!(
+            crate::manager::codec::spec_from_value(&zoned_card.spec)
+                .unwrap()
+                .owns_paths,
+            vec!["src/**"]
+        );
+        assert!(
+            crate::manager::codec::spec_from_value(&free_card.spec)
+                .unwrap()
+                .owns_paths
+                .is_empty()
+        );
     }
 }

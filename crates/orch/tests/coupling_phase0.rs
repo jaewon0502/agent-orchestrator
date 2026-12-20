@@ -189,6 +189,12 @@ fn scenario_blueprint(goal_id: &str, version: i64, overlapping_zones: bool) -> B
                 owns_paths: vec!["src/lib.rs".to_owned()],
             },
         ];
+    } else {
+        bp.contracts.work.zones = vec![WorkZone {
+            zone_id: "z1".to_owned(),
+            name: dt("Core"),
+            owns_paths: vec!["src/**".to_owned()],
+        }];
     }
     bp.hash = canonical_blueprint_hash(&bp).unwrap();
     bp

@@ -77,8 +77,31 @@ fn plain_violation(field_path: impl Into<String>, code: &str, key: MessageKey) -
 pub fn validate_blueprint(bp: &Blueprint) -> Vec<Violation> {
     let mut violations = Vec::new();
 
-    // 1. Overlapping work zones (`contracts.work.zones[i].owns_paths`).
+    // 1. Work zones: valid unique `zone_id` and non-overlapping `owns_paths`.
     let zones = &bp.contracts.work.zones;
+    let mut seen_zone_ids = HashSet::new();
+    for (i, z) in zones.iter().enumerate() {
+        let valid_id = crate::phase0::session::is_valid_zone_id(&z.zone_id);
+        if !valid_id {
+            let mut args = BTreeMap::new();
+            args.insert("code".to_owned(), Scalar::Str("invalid_zone_id".to_owned()));
+            violations.push(Violation {
+                field_path: format!("contracts.work.zones[{i}].zone_id"),
+                code: "invalid_zone_id".to_owned(),
+                message: MessageRef {
+                    key: MessageKey::ViolationIntake,
+                    args,
+                    text_args: BTreeMap::new(),
+                },
+            });
+        } else if !seen_zone_ids.insert(z.zone_id.as_str()) {
+            violations.push(plain_violation(
+                format!("contracts.work.zones[{i}].zone_id"),
+                "duplicate_zone_id",
+                MessageKey::ViolationZonesOverlap,
+            ));
+        }
+    }
     let mut flagged_zones = HashSet::new();
     for i in 0..zones.len() {
         for j in (i + 1)..zones.len() {
@@ -1506,5 +1529,90 @@ mod tests {
             violations_empty.is_empty(),
             "empty toolchains should accept registered py.ruff.F401, got {violations_empty:?}"
         );
+    }
+
+    #[test]
+    fn duplicate_or_blank_zone_ids_produce_violations_and_block_confirm() {
+        let (_dir, mut conn) = setup_db();
+
+        // 1. Duplicate `zone_id` with non-overlapping paths must still violate and block confirm.
+        let mut bp_dup =
+            scenario_blueprint(include_str!("../../../orch-mock/scenarios/s1_web.json"));
+        bp_dup.contracts.work.zones = vec![
+            orch_contract::WorkZone {
+                zone_id: "z1".into(),
+                name: DisplayText::new("Source", TextOrigin::Model),
+                owns_paths: vec!["src/**".into()],
+            },
+            orch_contract::WorkZone {
+                zone_id: "z1".into(),
+                name: DisplayText::new("Docs", TextOrigin::Model),
+                owns_paths: vec!["docs/**".into()],
+            },
+        ];
+        bp_dup.hash.clear();
+        let saved_dup = save_blueprint(&mut conn, &bp_dup).unwrap();
+        assert!(
+            saved_dup
+                .violations
+                .iter()
+                .any(|v| v.code == "duplicate_zone_id"
+                    && v.field_path == "contracts.work.zones[1].zone_id"),
+            "duplicate zone_id must be flagged, got {:?}",
+            saved_dup.violations
+        );
+        let confirmed_dup = confirm_blueprint(
+            &mut conn,
+            "G1",
+            &BlueprintRef {
+                goal_id: "G1".into(),
+                version: saved_dup.version,
+                hash: saved_dup.hash.clone(),
+            },
+            "human",
+            NOW + 1.0,
+        )
+        .unwrap();
+        assert!(matches!(
+            confirmed_dup,
+            ConfirmBlueprintOutcome::Violations(v) if v.iter().any(|x| x.code == "duplicate_zone_id")
+        ));
+
+        // 2. Blank `zone_id` must also violate and block confirm.
+        let mut bp_blank =
+            scenario_blueprint(include_str!("../../../orch-mock/scenarios/s1_web.json"));
+        bp_blank.version = 2;
+        bp_blank.contracts.work.zones = vec![orch_contract::WorkZone {
+            zone_id: "   ".into(),
+            name: DisplayText::new("Blank", TextOrigin::Model),
+            owns_paths: vec!["src/**".into()],
+        }];
+        bp_blank.hash.clear();
+        let saved_blank = save_blueprint(&mut conn, &bp_blank).unwrap();
+        assert!(
+            saved_blank
+                .violations
+                .iter()
+                .any(|v| v.code == "invalid_zone_id"
+                    && v.field_path == "contracts.work.zones[0].zone_id"),
+            "blank zone_id must be flagged, got {:?}",
+            saved_blank.violations
+        );
+        let confirmed_blank = confirm_blueprint(
+            &mut conn,
+            "G1",
+            &BlueprintRef {
+                goal_id: "G1".into(),
+                version: saved_blank.version,
+                hash: saved_blank.hash.clone(),
+            },
+            "human",
+            NOW + 2.0,
+        )
+        .unwrap();
+        assert!(matches!(
+            confirmed_blank,
+            ConfirmBlueprintOutcome::Violations(v) if v.iter().any(|x| x.code == "invalid_zone_id")
+        ));
     }
 }
