@@ -1083,6 +1083,25 @@ pub fn launch_goal(
             issued_cards.push(cid);
         }
 
+        let zone_owns: HashMap<String, Vec<String>> =
+            if let Some(bp_row) = v4::latest_blueprint(tx, goal_id)? {
+                bp_row
+                    .contracts
+                    .get("work")
+                    .and_then(|work| {
+                        serde_json::from_value::<orch_contract::WorkPlan>(work.clone()).ok()
+                    })
+                    .map(|work| {
+                        work.zones
+                            .into_iter()
+                            .map(|z| (z.zone_id, z.owns_paths))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            } else {
+                HashMap::new()
+            };
+
         let mut lineages_by_zone: HashMap<String, String> = HashMap::new();
         let mut new_card_storage: Vec<(String, String, String, Value, Vec<String>)> =
             Vec::with_capacity(plan.cards.len());
@@ -1091,11 +1110,17 @@ pub fn launch_goal(
                 .zone_id
                 .clone()
                 .unwrap_or_else(|| format!("slug:{}", pc.slug));
+            let owns_paths = pc
+                .zone_id
+                .as_deref()
+                .and_then(|z| zone_owns.get(z))
+                .cloned()
+                .unwrap_or_default();
             let lid = if let Some(existing) = lineages_by_zone.get(&zone_key) {
                 existing.clone()
             } else {
                 let id = next_unique_lineage_id(tx)?;
-                insert_lineage(tx, &id, &goal.repo_id, &[], &[], now)?;
+                insert_lineage(tx, &id, &goal.repo_id, &owns_paths, &[], now)?;
                 lineages_by_zone.insert(zone_key, id.clone());
                 id
             };
@@ -1114,6 +1139,7 @@ pub fn launch_goal(
             let mut card_spec =
                 crate::model::CardSpec::new(&pc.slug, pc.kind, &pc.title.text, &pc.title.text);
             card_spec.depends_on = pc.depends_on.clone();
+            card_spec.owns_paths = owns_paths;
             card_spec.milestone = Some(pc.milestone.as_str().to_owned());
             let spec = crate::manager::codec::spec_to_value(&card_spec);
             new_card_storage.push((cid.clone(), lid, pc.slug.clone(), spec, deps));
@@ -1934,5 +1960,127 @@ mod tests {
         let goal = read::get_goal(&conn, &sess.goal_id).unwrap().unwrap();
         assert_eq!(goal.state, "cancelled");
         assert!(list_active_sessions(&conn, |_| None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn launch_goal_propagates_blueprint_zone_owns_paths_to_lineage_and_card_spec() {
+        let (dir, mut conn) = setup_db();
+        let req = StartSessionRequest {
+            repo_id: "R1",
+            text: "Build hello module",
+            attachments: &[],
+            folder: sample_folder(FolderKind::Git),
+            approval_mode: ApprovalMode::ReviewImportant,
+            has_failing_tests: false,
+            has_metric_repo: false,
+        };
+        let (started, _) = start_session(&mut conn, dir.path(), &req, NOW).unwrap();
+        orch_store::write(&mut conn, |tx| {
+            let work_plan = orch_contract::WorkPlan {
+                zones: vec![orch_contract::WorkZone {
+                    zone_id: "z1".to_owned(),
+                    name: DisplayText::new("Core", TextOrigin::Model),
+                    owns_paths: vec!["src/**".to_owned(), "README.md".to_owned()],
+                }],
+                milestones: Vec::new(),
+                landing: orch_contract::LandingPlan {
+                    target: orch_contract::LandingTarget::Branch,
+                    branch: "orch/G1".to_owned(),
+                    remote: None,
+                    auto_apply: false,
+                    available: vec![orch_contract::LandingTarget::Branch],
+                },
+                limits: orch_contract::LimitPlan {
+                    preset: orch_contract::LimitPreset::Reserve20,
+                    human_reserve_pct: 20,
+                    allow_api_fallback: false,
+                    time_box_min: None,
+                },
+            };
+            let contracts = serde_json::json!({
+                "work": serde_json::to_value(&work_plan).unwrap()
+            });
+            v4::insert_blueprint(
+                tx,
+                &v4::BlueprintRow {
+                    goal_id: started.goal_id.clone(),
+                    version: 1,
+                    hash: "sha256:bp-test".to_owned(),
+                    form: "cli".to_owned(),
+                    form_label: None,
+                    approval_mode: "review_important".to_owned(),
+                    summary: serde_json::json!({}),
+                    contracts,
+                    skeleton: Vec::new(),
+                    field_origins: BTreeMap::new(),
+                    quality: serde_json::json!({}),
+                    violations: Vec::new(),
+                    applied_skills: Vec::new(),
+                    origin: "ai".to_owned(),
+                    made_by: None,
+                    confirmed_at: Some(NOW + 0.5),
+                    confirmed_by: Some("human".to_owned()),
+                    created_at: NOW + 0.5,
+                },
+            )?;
+            v4::set_goal_phase(tx, &started.goal_id, "planning", NOW + 1.0)
+        })
+        .unwrap();
+
+        let plan = PlanPreview {
+            cards: vec![
+                PlanCard {
+                    card_id: None,
+                    slug: "zoned".into(),
+                    title: DisplayText::new("Zoned card", TextOrigin::Model),
+                    kind: CardKind::Chore,
+                    milestone: Milestone::M1,
+                    zone_id: Some("z1".into()),
+                    depends_on: Vec::new(),
+                    playbook: PlaybookKind::Feature,
+                    arena: false,
+                },
+                PlanCard {
+                    card_id: None,
+                    slug: "unzoned".into(),
+                    title: DisplayText::new("Unzoned card", TextOrigin::Model),
+                    kind: CardKind::Chore,
+                    milestone: Milestone::M1,
+                    zone_id: None,
+                    depends_on: Vec::new(),
+                    playbook: PlaybookKind::Feature,
+                    arena: false,
+                },
+            ],
+            review_rounds: 1,
+            violations: Vec::new(),
+            m1_eta: sample_eta("m1"),
+            total_eta: sample_eta("total"),
+            limit_safety: LimitSafety::Ok,
+        };
+        set_plan_preview(&mut conn, &started.goal_id, &plan, None, None, NOW + 2.0).unwrap();
+        let launched =
+            launch_goal(&mut conn, &started.goal_id, LaunchMode::Now, NOW + 3.0).unwrap();
+        assert_eq!(launched.created_card_ids.len(), 2);
+
+        let zoned_card = read::get_card(&conn, &launched.created_card_ids[0])
+            .unwrap()
+            .unwrap();
+        let zoned_spec = crate::manager::codec::spec_from_value(&zoned_card.spec).unwrap();
+        assert_eq!(zoned_spec.owns_paths, vec!["src/**", "README.md"]);
+        let zoned_lineage = read::get_lineage(&conn, &zoned_card.lineage_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(zoned_lineage.owns_paths, vec!["src/**", "README.md"]);
+
+        let unzoned_card = read::get_card(&conn, &launched.created_card_ids[1])
+            .unwrap()
+            .unwrap();
+        let unzoned_spec = crate::manager::codec::spec_from_value(&unzoned_card.spec).unwrap();
+        assert!(unzoned_spec.owns_paths.is_empty());
+        let unzoned_lineage = read::get_lineage(&conn, &unzoned_card.lineage_id)
+            .unwrap()
+            .unwrap();
+        assert!(unzoned_lineage.owns_paths.is_empty());
     }
 }
