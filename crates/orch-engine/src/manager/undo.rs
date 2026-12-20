@@ -35,6 +35,7 @@ use orch_store::{Connection, StoreError, read};
 use serde::{Deserialize, Serialize};
 
 use super::landing;
+use crate::gitops::TRANSPORT_ENV;
 
 const PENDING_GOAL_UNDO_KV_PREFIX: &str = "undo_goal_pending:";
 
@@ -50,6 +51,8 @@ struct PendingGoalUndo {
     landing_source_repo: Option<String>,
     #[serde(default)]
     landing_old_sha: Option<String>,
+    #[serde(default)]
+    goal_restored: bool,
 }
 
 fn pending_goal_undo_key(goal_id: &str) -> String {
@@ -629,9 +632,6 @@ pub fn recover_pending_reverts(
             "canonical_repo does not match repo_id canonical_path",
         ));
     }
-    let main_sha = rev_parse_commit(canonical_repo, "refs/heads/main")
-        .ok_or(UndoError::GitFailed("canonical refs/heads/main missing"))?;
-
     let pending: Vec<(String, String, Option<String>)> = {
         let mut stmt = conn
             .prepare(
@@ -670,6 +670,8 @@ pub fn recover_pending_reverts(
     if pending.is_empty() && pending_goal_undos.is_empty() {
         return Ok(RecoveredReverts::default());
     }
+    let main_sha = rev_parse_commit(canonical_repo, "refs/heads/main")
+        .ok_or(UndoError::GitFailed("canonical refs/heads/main missing"))?;
 
     let mut to_finalize = Vec::new();
     let mut to_abandon = Vec::new();
@@ -765,12 +767,18 @@ pub fn recover_pending_reverts(
             recovered.abandoned_merge_ids.push(merge_id.clone());
         }
         for (key, intent, landing_state) in &goal_undos_to_finalize {
-            tx.execute(
-                "UPDATE goals SET state = 'active', updated_at = ?1 \
-                 WHERE id = ?2 AND state = 'done'",
-                (now, &intent.goal_id),
-            )?;
-            v4::set_goal_phase(tx, &intent.goal_id, "running", now)?;
+            if !intent.goal_restored {
+                tx.execute(
+                    "UPDATE goals SET state = 'active', updated_at = ?1 \
+                     WHERE id = ?2 AND state = 'done'",
+                    (now, &intent.goal_id),
+                )?;
+                tx.execute(
+                    "UPDATE goals SET phase = 'running', updated_at = ?1 \
+                     WHERE id = ?2 AND phase IN ('briefing', 'landed')",
+                    (now, &intent.goal_id),
+                )?;
+            }
             match landing_state {
                 LandingRecovery::Synced => {
                     if let (Some(target), Some(branch)) = (
@@ -815,8 +823,17 @@ pub fn recover_pending_reverts(
                     tx.execute("DELETE FROM kv WHERE key = ?1", [key])?;
                 }
                 LandingRecovery::Blocked(reason) => {
-                    // Keep the pending intent in `kv` so a later recovery pass can retry once the
-                    // source repository lock/checkout/divergence is resolved.
+                    // Mark the goal as restored once so subsequent landing-sync retries never
+                    // overwrite a later goal phase (e.g. `briefing`) while waiting for the block
+                    // to clear.
+                    if !intent.goal_restored {
+                        let mut updated = intent.clone();
+                        updated.goal_restored = true;
+                        let val = serde_json::to_value(&updated).map_err(|_| {
+                            StoreError::Invalid("failed to encode pending goal undo")
+                        })?;
+                        kv_set(tx, key, &val, now)?;
+                    }
                     recovered
                         .blocked_landing_sync_goals
                         .push((intent.goal_id.clone(), *reason));
@@ -1112,6 +1129,7 @@ where
             .as_ref()
             .and_then(|p| p.source_canon.to_str().map(str::to_owned)),
         landing_old_sha: prepared_landing.as_ref().map(|p| p.old_sha.clone()),
+        goal_restored: false,
     };
     let pending_intent_val = serde_json::to_value(&pending_intent)
         .map_err(|_| UndoError::Invalid("failed to encode pending goal undo"))?;
@@ -1215,6 +1233,12 @@ where
         }
         if landing_sync.is_ok() {
             tx.execute("DELETE FROM kv WHERE key = ?1", [&pending_intent_key])?;
+        } else {
+            let mut restored = pending_intent.clone();
+            restored.goal_restored = true;
+            let val = serde_json::to_value(&restored)
+                .map_err(|_| StoreError::Invalid("failed to encode pending goal undo"))?;
+            kv_set(tx, &pending_intent_key, &val, now)?;
         }
         Ok(held_cards)
     })?;
@@ -1680,7 +1704,8 @@ fn build_git_cmd(dir: &Path, read_only: bool, args: &[&str]) -> Command {
         .env("LC_ALL", "C")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null");
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .envs(TRANSPORT_ENV.iter().copied());
     if read_only {
         cmd.env("GIT_OPTIONAL_LOCKS", "0");
     }
@@ -2946,5 +2971,26 @@ mod tests {
             stdout_contains: Vec::new(),
         };
         assert!(run_undo_check_command(dir.path(), &cmd).unwrap());
+    }
+
+    #[test]
+    fn a_canonical_config_cannot_make_a_read_run_a_program() {
+        use crate::gitops::lure::{Lure, bare};
+        let read = [
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "refs/remotes/origin/HEAD^{commit}",
+        ];
+        for lure in Lure::ALL {
+            let l = bare(lure);
+            l.check_site(
+                || {
+                    let head = rev_parse_commit(&l.repo, "refs/remotes/origin/HEAD");
+                    assert_eq!(head, None, "{lure:?}");
+                },
+                || build_git_cmd(&l.repo, true, &read),
+            );
+        }
     }
 }
