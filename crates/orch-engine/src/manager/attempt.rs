@@ -1060,7 +1060,7 @@ impl Engine<'_> {
     }
 }
 
-pub(super) fn goal_inputs(c: &Card, cards: &[Card]) -> (Vec<String>, Vec<String>) {
+pub(crate) fn goal_inputs(c: &Card, cards: &[Card]) -> (Vec<String>, Vec<String>) {
     let goal: Vec<_> = cards
         .iter()
         .filter(|other| other.goal_id == c.goal_id)

@@ -12,8 +12,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use orch_contract::ids::Kind;
 use orch_contract::{
     ActionKind, ActionParams, ActionSpec, ChoiceOption, ConfirmNeed, ConfirmState, ControlApplyRef,
-    DisplayText, Level, MessageKey, MessageRef, ParamSpec, PlainMessageRef, Scalar, TargetRef,
-    TextOrigin, TodoBoard, TodoItem, TodoKind, Urgency,
+    DisplayText, Level, MessageKey, MessageRef, ParamSpec, PlainMessageRef, PremiseReport, Scalar,
+    TargetRef, TextOrigin, TodoBoard, TodoItem, TodoKind, Urgency,
 };
 use orch_store::notices::Notice;
 use orch_store::read::{CardRow, StopRow};
@@ -64,6 +64,7 @@ pub(super) struct HoldRow<'a> {
     pub card: &'a CardRow,
     pub blocked: bool,
     pub strikes: i64,
+    pub premise_report: Option<PremiseReport>,
 }
 
 /// An unread completion briefing that gets an `fyi` row (`briefing_unread:<id>`).
@@ -257,15 +258,35 @@ fn unhold_row(hold: &HoldRow<'_>) -> TodoItem {
         destructive: false,
         params: Vec::new(),
     };
-    row(
+    let mut actions = vec![diagnosis];
+    if hold
+        .premise_report
+        .as_ref()
+        .is_some_and(|p| p.replan.is_some())
+    {
+        actions.push(ActionSpec {
+            action: Some(ActionKind::HoldAcceptReplan),
+            query: None,
+            copy: None,
+            key: "r".to_owned(),
+            label: plain(MessageKey::ActionHoldAcceptReplanLabel),
+            human_only: true,
+            needs_confirm: true,
+            destructive: false,
+            params: Vec::new(),
+        });
+    }
+    let mut item = row(
         item_id(TodoKind::Unhold, &card.id),
         TodoKind::Unhold,
         Level::High,
         TargetRef::new(Kind::Card, &card.id).ok(),
         message(key, &args, vec![("lineage", lineage)]),
         card.updated_at,
-        vec![diagnosis],
-    )
+        actions,
+    );
+    item.premise_report = hold.premise_report.clone();
+    item
 }
 
 /// Control files waiting to be applied (§27.4 `control_apply`): the row shows the plan's
