@@ -4,9 +4,13 @@
 
 이 문서는 설계서가 아니다. 엔진이 "무엇을 하는가"는 [DESIGN.md](../../DESIGN.md)가 정하고, 이 문서는 그 동작을 바꾸지 않는다. 엔진 내부 구조는 구현하면서 정한다는 결정([DECISIONS_2026-12-09.md](../../docs/DECISIONS_2026-12-09.md) 1절 7번)대로, 여기 적은 구조는 크레이트 담당의 작업 계획이고 코드가 들어오면 코드가 정본이다. 조각이 `main`에 들어갈 때마다 이 문서의 해당 부분을 고치거나 지운다.
 
-기준: `main` adc8b86(#39 병합 뒤), 2026-12-11.
+기준: `main` ef8d907(#303·#304·#305 병합 뒤), 2026-12-20. (1절 원문 표는 초기 기준 `main` adc8b86에서의 Python 참조 규모 기록으로 남기고, 현재 완료 현황을 아래에 덧붙인다.)
 
 ## 1. 지금 위치
+
+**2026-12-20 기준 완료 현황 (`main` `ef8d907`):** S0a~S5a(P1a 핵심 루프·어댑터·로컬 검사·병합 큐·소켓 서버/클라이언트)와 S5b 2-alpha의 모듈·핸들러·결합 지점 2 E2E 게이트(`#303`, `crates/orch/tests/coupling_2alpha_e2e.rs`)가 모두 `main`에 병합되었다. 다만 실제 TUI 단독 기동까지 남은 자동화 경계(Phase 0 역질문·설계안·준비·계획의 R0 모델/상주 루프 자동 진행, M1/M3 CLI 증거 자동 실행, `Resident`의 `PeekStore`/detect/doctor/quota 실시간 배선, `crates/orch/src/main.rs`의 `orch` 대화형 진입점, 일부 `Confirm*` 문구 및 `GoalFollowup`/`ProofOpen` 등 잔여 액션)는 `#94` 이관 전후 범위를 팀 A·B 합의로 확정해 이어간다. 공식 Mock 시나리오는 현재 **77개**다.
+
+*(아래 표는 이식 시작 시점 `main` adc8b86의 Python 참조 규모 기록이다.)*
 
 이미 Rust인 것은 계약(`orch-contract`: §27 타입, `reduce`, `derive_limit_row`, `orch status --json` 스키마), 병합 큐의 2단계 커밋·복구 상태 기계와 그 모델(`orch-mergeq`, `orch-mergeq-model`, Python 비교 시험 포함), 동기식 `EngineClient` trait(`orch-client`), Mock 엔진과 시나리오(`orch-mock`), 의존 방향 검사(`xtask check-deps`)다. `orch-engine`, `orch-store`, `orch-harness`, 두 어댑터, `orch` 실행 파일, `orch-client` 소켓 구현은 아직 비어 있다.
 
