@@ -204,3 +204,40 @@ fn replacing_the_completion_briefing_retires_its_open_undo_confirmation() {
         assert_eq!(link.client_mut().requests().len(), 1);
     }
 }
+
+#[test]
+fn undo_never_accepts_another_actions_result_or_a_success_with_an_error() {
+    for (step, field, value) in [
+        (0, "result", json!({"kind":"goal","goal_id":"G3"})),
+        (
+            1,
+            "result",
+            json!({"kind":"workspace_path","path":"/tmp/work"}),
+        ),
+        (
+            1,
+            "error",
+            json!({"code":"refused","message":{"key":"error.refused"}}),
+        ),
+    ] {
+        let mut data = undo_scenario();
+        data["responses"][step]["response"][field] = value;
+        let mut link = EngineLink::new(MockEngine::from_json(&data.to_string()).unwrap());
+        link.connect().unwrap();
+        link.client_mut().play_to_end().unwrap();
+        link.poll().unwrap();
+        let briefing = link.briefing("B7").unwrap();
+        let reply = link.request_undo_last_merge("undo".into(), &briefing);
+        let result = if step == 0 {
+            reply
+        } else {
+            let ch = reply.unwrap().challenge.unwrap();
+            let now = link.snapshot().unwrap().at;
+            link.confirm(&ch.challenge_id, "ok".into(), now)
+        };
+        assert_eq!(result, Err(LinkError::Protocol));
+        assert!(link.snapshot().is_none());
+        assert!(link.challenge().is_none());
+        assert_eq!(link.client_mut().requests().len(), step + 1);
+    }
+}
