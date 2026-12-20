@@ -747,6 +747,27 @@ fn terminal_focus_loss_cancels_drag_and_interrupt_sequences() {
 }
 
 #[test]
+fn a_delayed_explicit_repeat_cannot_approve_a_new_challenge() {
+    let mut s = Session::new();
+    assert_eq!(s.send(key(Enter)), Intent::Activate(Focus::Todo));
+    s.ui.open(Modal::Confirmation);
+    // A long initial repeat delay passes the 750 ms burst window. When the terminal
+    // reports the key kind, the held Enter still cannot approve the challenge it opened.
+    s.now += Duration::from_millis(900);
+    for kind in [KeyEventKind::Repeat, KeyEventKind::Release] {
+        assert_eq!(
+            s.send(Event::Key(KeyEvent::new_with_kind(Enter, M::NONE, kind))),
+            Intent::None
+        );
+    }
+    assert_eq!(s.ui.modal(), Some(Modal::Confirmation));
+    assert_eq!(
+        s.send(key(Enter)),
+        Intent::DialogKey(Modal::Confirmation, Enter)
+    );
+}
+
+#[test]
 fn a_held_enter_cannot_open_and_approve_a_challenge_in_one_burst() {
     let mut s = Session::new();
     assert_eq!(s.send(key(Enter)), Intent::Activate(Focus::Todo));

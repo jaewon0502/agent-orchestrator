@@ -522,8 +522,7 @@ fn confirmation_follows_the_item_version_not_the_heartbeat_counter() {
     }
 }
 
-#[test]
-fn dismiss_requires_the_exact_informational_row_even_for_raw_requests() {
+fn dismissable_fyi() -> (Snapshot, TodoItem) {
     let mut snapshot = connected().snapshot().unwrap().clone();
     let mut row = snapshot.todo.decide_now.pop().unwrap();
     row.kind = TodoKind::BriefingUnread;
@@ -533,6 +532,12 @@ fn dismiss_requires_the_exact_informational_row_even_for_raw_requests() {
     row.actions[0].human_only = false;
     row.actions[0].needs_confirm = false;
     snapshot.todo.fyi = vec![row.clone()];
+    (snapshot, row)
+}
+
+#[test]
+fn dismiss_requires_the_exact_informational_row_even_for_raw_requests() {
+    let (snapshot, row) = dismissable_fyi();
     let make = |s: &Snapshot| {
         let data = json!({"about":"Dismiss an FYI", "snapshot":s,
             "responses":[{"match":{"action":"todo_dismiss","item_id":row.item_id},
@@ -587,6 +592,30 @@ fn dismiss_requires_the_exact_informational_row_even_for_raw_requests() {
         assert_eq!(link.act(&req), Err(LinkError::InvalidAction));
         assert!(link.client_mut().requests().is_empty());
     }
+}
+
+#[test]
+fn a_refused_dismissal_keeps_the_notification_without_resending() {
+    let (snapshot, row) = dismissable_fyi();
+    // No scripted answer matches, so the Mock refuses like the engine's `refused(req)`.
+    let data = json!({"about":"Refuse dismissal", "snapshot":snapshot, "responses":[]});
+    let mut link = EngineLink::new(MockEngine::from_json(&data.to_string()).unwrap());
+    link.connect().unwrap();
+    let reply = link.dismiss_fyi("refused".into(), &row).unwrap();
+    assert_eq!(reply.status, ActionStatus::Rejected);
+    assert_eq!(link.poll(), Ok(Sync::Events(0)));
+    assert_eq!(
+        link.snapshot().unwrap().todo.fyi,
+        std::slice::from_ref(&row)
+    );
+    assert!(link.writable() && link.challenge().is_none());
+    assert_eq!(link.client_mut().requests().len(), 1);
+    // The row is not consumed locally: only an explicit second dismissal is sent.
+    assert_eq!(
+        link.dismiss_fyi("again".into(), &row).unwrap().status,
+        ActionStatus::Rejected
+    );
+    assert_eq!(link.client_mut().requests().len(), 2);
 }
 
 #[test]
