@@ -75,13 +75,17 @@ fn run_git(dir: &Path, args: &[&str]) -> String {
 
 /// Create a person's source git repo (`src`, branch `main`) and a canonical bare repo (`can`)
 /// that has one extra merged commit on `refs/heads/main`.
-fn setup_source_and_canonical_repos(root: &Path) -> (PathBuf, PathBuf, String) {
+fn setup_source_and_canonical_repos_with_branch(
+    root: &Path,
+    default_branch: &str,
+    extra_commits: usize,
+) -> (PathBuf, PathBuf, String) {
     let src = root.join("src");
     let can = root.join("can.git");
     let work = root.join("work");
     fs::create_dir_all(&src).unwrap();
 
-    run_git(&src, &["init", "-b", "main"]);
+    run_git(&src, &["init", "-b", default_branch]);
     run_git(&src, &["config", "user.name", "Tester"]);
     run_git(&src, &["config", "user.email", "tester@example.com"]);
     fs::write(src.join("README.md"), "base\n").unwrap();
@@ -97,19 +101,31 @@ fn setup_source_and_canonical_repos(root: &Path) -> (PathBuf, PathBuf, String) {
             can.to_str().unwrap(),
         ],
     );
+    if default_branch != "main" {
+        let base_sha = run_git(&src, &["rev-parse", "HEAD"]);
+        run_git(&can, &["update-ref", "refs/heads/main", &base_sha]);
+    }
     run_git(
         root,
         &["clone", can.to_str().unwrap(), work.to_str().unwrap()],
     );
+    run_git(&work, &["checkout", "-B", "main", "origin/main"]);
     run_git(&work, &["config", "user.name", "Orch"]);
     run_git(&work, &["config", "user.email", "orch@example.com"]);
-    fs::write(work.join("feature.txt"), "landed feature\n").unwrap();
-    run_git(&work, &["add", "feature.txt"]);
-    run_git(&work, &["commit", "-m", "goal work"]);
+    for i in 1..=extra_commits {
+        let fname = format!("feature_{i}.txt");
+        fs::write(work.join(&fname), format!("landed feature {i}\n")).unwrap();
+        run_git(&work, &["add", &fname]);
+        run_git(&work, &["commit", "-m", &format!("goal work {i}")]);
+    }
     run_git(&work, &["push", "origin", "HEAD:refs/heads/main"]);
 
     let canonical_sha = run_git(&can, &["rev-parse", "refs/heads/main"]);
     (src, can, canonical_sha)
+}
+
+fn setup_source_and_canonical_repos(root: &Path) -> (PathBuf, PathBuf, String) {
+    setup_source_and_canonical_repos_with_branch(root, "main", 1)
 }
 
 enum MgmtCmd {
@@ -475,6 +491,17 @@ fn landing_apply_branch_and_dirty_main_fallback_over_real_unix_socket() {
     assert_eq!(resp1.status, ActionStatus::NeedsConfirm);
     let challenge1 = resp1.challenge.expect("expected confirm challenge");
     assert!(!challenge1.human_only);
+    assert_eq!(challenge1.op, orch_contract::ActionKind::LandingApply);
+    assert_eq!(challenge1.op_label.key, MessageKey::ConfirmLandingBranch);
+    assert_eq!(
+        challenge1.op_label.args.get("ref"),
+        Some(&orch_contract::Scalar::Str("orch/G1".into()))
+    );
+    assert_eq!(
+        challenge1.op_label.args.get("commits"),
+        Some(&orch_contract::Scalar::Int(1))
+    );
+    assert!(challenge1.op_label.text_args.is_empty());
 
     let done1 = screen
         .confirm(
@@ -529,6 +556,17 @@ fn landing_apply_branch_and_dirty_main_fallback_over_real_unix_socket() {
     let resp2 = screen.act(&req_g2).unwrap();
     assert_eq!(resp2.status, ActionStatus::NeedsConfirm);
     let challenge2 = resp2.challenge.expect("expected confirm challenge for G2");
+    assert!(!challenge2.human_only);
+    assert_eq!(challenge2.op, orch_contract::ActionKind::LandingApply);
+    assert_eq!(challenge2.op_label.key, MessageKey::ConfirmLandingMain);
+    assert_eq!(
+        challenge2.op_label.args.get("commits"),
+        Some(&orch_contract::Scalar::Int(1))
+    );
+    assert_eq!(
+        challenge2.op_label.text_args.get("branch"),
+        Some(&orch_contract::DisplayText::new("main", TextOrigin::Human))
+    );
     let done2 = screen
         .confirm(
             &challenge2.challenge_id,
@@ -900,4 +938,158 @@ fn control_resume_recovery_resume_and_exit_choice_over_real_unix_socket() {
     poll_until(&mut screen, |s| {
         s.engine.stops.iter().any(|st| st.scope == "all")
     });
+}
+
+#[test]
+fn landing_confirm_reports_non_main_default_branch_and_commit_count_over_real_unix_socket() {
+    let repo_holder = Arc::new(Mutex::new((PathBuf::new(), PathBuf::new(), String::new())));
+    let holder_setup = Arc::clone(&repo_holder);
+
+    let engine = LiveEngine::start("land-trunk", RunMode::Unattended, move |conn, repos| {
+        let (src, can, sha) = setup_source_and_canonical_repos_with_branch(repos, "trunk", 2);
+        *holder_setup.lock().unwrap() = (src.clone(), can.clone(), sha);
+
+        orch_store::write(conn, |tx| {
+            tx.execute(
+                "INSERT INTO repos (id, source_path, canonical_path, default_branch, created_at) \
+                 VALUES ('R1', ?1, ?2, 'trunk', ?3)",
+                (src.to_str().unwrap(), can.to_str().unwrap(), NOW - 500.0),
+            )?;
+            for (gid, prompt) in [("G1", "branch goal"), ("G2", "trunk goal")] {
+                orch_store::work::insert_goal(
+                    tx,
+                    &orch_store::work::NewGoal {
+                        id: gid,
+                        repo_id: "R1",
+                        prompt,
+                        state: "done",
+                        milestone: Some("M1"),
+                        allowed_effects: &[],
+                        created_at: Some(NOW - 400.0),
+                    },
+                    NOW - 400.0,
+                )?;
+                orch_store::v4::set_goal_phase(tx, gid, "briefing", NOW - 100.0)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    });
+
+    let (src_repo, _can_repo, canonical_sha) = repo_holder.lock().unwrap().clone();
+    let mut screen = engine.connect();
+
+    // 1. Branch landing modal carries `ConfirmLandingBranch` with `ref = orch/G1` and `commits = 2`.
+    let g1_item_version = screen
+        .snapshot()
+        .unwrap()
+        .todo
+        .fyi
+        .iter()
+        .find(|i| i.item_id == "landing_pending:G1")
+        .unwrap()
+        .version;
+    let req_branch = ActionRequest {
+        request_id: "land-trunk-g1".into(),
+        action: orch_contract::ActionKind::LandingApply,
+        item_id: Some("landing_pending:G1".into()),
+        target: Some(TargetRef::new(Kind::Goal, "G1").unwrap()),
+        params: ActionParams::LandingApply {
+            goal_id: "G1".into(),
+            target: LandingTarget::Branch,
+        },
+        expect: Expect {
+            snapshot_seq: Some(screen.snapshot().unwrap().seq),
+            item_version: Some(g1_item_version),
+            blueprint: None,
+            merge_id: None,
+        },
+    };
+    let resp_branch = screen.act(&req_branch).unwrap();
+    assert_eq!(resp_branch.status, ActionStatus::NeedsConfirm);
+    let ch_branch = resp_branch.challenge.expect("expected branch challenge");
+    assert!(!ch_branch.human_only);
+    assert_eq!(ch_branch.op_label.key, MessageKey::ConfirmLandingBranch);
+    assert_eq!(
+        ch_branch.op_label.args.get("ref"),
+        Some(&orch_contract::Scalar::Str("orch/G1".into()))
+    );
+    assert_eq!(
+        ch_branch.op_label.args.get("commits"),
+        Some(&orch_contract::Scalar::Int(2))
+    );
+    assert!(ch_branch.op_label.text_args.is_empty());
+    assert_eq!(
+        screen
+            .confirm(
+                &ch_branch.challenge_id,
+                "land-trunk-g1-confirm".into(),
+                NOW + 5.0,
+            )
+            .unwrap()
+            .status,
+        ActionStatus::Done
+    );
+    assert_eq!(
+        run_git(&src_repo, &["rev-parse", "refs/heads/orch/G1"]),
+        canonical_sha
+    );
+
+    // 2. Default-branch landing modal carries `ConfirmLandingMain` with real default branch
+    //    `trunk` as `TextOrigin::Human` and `commits = 2`, then fast-forwards `trunk`.
+    let g2_item_version = screen
+        .snapshot()
+        .unwrap()
+        .todo
+        .fyi
+        .iter()
+        .find(|i| i.item_id == "landing_pending:G2")
+        .unwrap()
+        .version;
+    let req_main = ActionRequest {
+        request_id: "land-trunk-g2".into(),
+        action: orch_contract::ActionKind::LandingApply,
+        item_id: Some("landing_pending:G2".into()),
+        target: Some(TargetRef::new(Kind::Goal, "G2").unwrap()),
+        params: ActionParams::LandingApply {
+            goal_id: "G2".into(),
+            target: LandingTarget::Main,
+        },
+        expect: Expect {
+            snapshot_seq: Some(screen.snapshot().unwrap().seq),
+            item_version: Some(g2_item_version),
+            blueprint: None,
+            merge_id: None,
+        },
+    };
+    let resp_main = screen.act(&req_main).unwrap();
+    assert_eq!(resp_main.status, ActionStatus::NeedsConfirm);
+    let ch_main = resp_main
+        .challenge
+        .expect("expected default-branch challenge");
+    assert!(!ch_main.human_only);
+    assert_eq!(ch_main.op_label.key, MessageKey::ConfirmLandingMain);
+    assert_eq!(
+        ch_main.op_label.args.get("commits"),
+        Some(&orch_contract::Scalar::Int(2))
+    );
+    assert_eq!(
+        ch_main.op_label.text_args.get("branch"),
+        Some(&orch_contract::DisplayText::new("trunk", TextOrigin::Human))
+    );
+    assert_eq!(
+        screen
+            .confirm(
+                &ch_main.challenge_id,
+                "land-trunk-g2-confirm".into(),
+                NOW + 10.0,
+            )
+            .unwrap()
+            .status,
+        ActionStatus::Done
+    );
+    assert_eq!(
+        run_git(&src_repo, &["rev-parse", "refs/heads/trunk"]),
+        canonical_sha
+    );
 }

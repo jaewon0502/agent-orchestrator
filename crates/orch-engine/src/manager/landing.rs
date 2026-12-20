@@ -100,6 +100,63 @@ pub struct LandingRequest<'a> {
     pub guard: &'a FolderGuard,
 }
 
+/// Read-only preview of how many commits will land for `req` without mutating either repository.
+///
+/// Counts commits reachable from canonical `refs/heads/main` since:
+/// - for [`LandingTarget::Branch`]: existing `refs/heads/orch/<goal_id>` when it matches
+///   `req.last_landed_branch_sha`, otherwise `refs/heads/<default_branch>` in `source`,
+/// - for [`LandingTarget::Main`]: `refs/heads/<default_branch>` in `source`.
+///
+/// Returns `None` if either repository fails safety validation, canonical `refs/heads/main` is
+/// missing, or the source baseline commit is not present in canonical.
+#[must_use]
+pub fn preview_commit_count(req: &LandingRequest<'_>) -> Option<u64> {
+    let (_, num) = parse_id(req.goal_id, Some(Kind::Goal)).ok()?;
+    let goal_id = format_id(Kind::Goal, num)?;
+    if !matches!(req.target, LandingTarget::Branch | LandingTarget::Main) {
+        return None;
+    }
+
+    let source = validate_owned_dir(req.source_repo).ok()?;
+    let canonical = validate_owned_dir(req.canonical_repo).ok()?;
+    if source == canonical {
+        return None;
+    }
+    if !folder::repository_still_allowed(&source, req.guard) || !is_work_tree(&source) {
+        return None;
+    }
+    validate_branch_name(&source, req.default_branch).ok()?;
+
+    let default_ref = format!("refs/heads/{}", req.default_branch);
+    let base_sha = match req.target {
+        LandingTarget::Branch => {
+            let branch_ref = format!("refs/heads/orch/{goal_id}");
+            match resolve_ref_commit(&source, &branch_ref) {
+                Some(current) if req.last_landed_branch_sha == Some(current.as_str()) => {
+                    Some(current)
+                }
+                _ => resolve_ref_commit(&source, &default_ref),
+            }
+        }
+        LandingTarget::Main => resolve_ref_commit(&source, &default_ref),
+        _ => return None,
+    };
+
+    let canonical_head = rev_parse_commit(&canonical, "refs/heads/main")?;
+    match base_sha {
+        Some(base) => {
+            rev_parse_commit(&canonical, &base)?;
+            let range = format!("{base}..{canonical_head}");
+            run_git(&canonical, true, &["rev-list", "--count", &range])
+                .and_then(|out| String::from_utf8(out).ok())
+                .and_then(|s| s.trim().parse::<u64>().ok())
+        }
+        None => run_git(&canonical, true, &["rev-list", "--count", &canonical_head])
+            .and_then(|out| String::from_utf8(out).ok())
+            .and_then(|s| s.trim().parse::<u64>().ok()),
+    }
+}
+
 /// Land canonical `refs/heads/main` into the person's source repository according to
 /// `DESIGN.md` §25.6.
 ///
@@ -1337,6 +1394,48 @@ mod tests {
         let folder = Folder::new(Lure::PartialClone);
         assert_eq!(run_git(&folder.source, true, &["ls-tree", "HEAD"]), None);
         assert_eq!(folder.trespasses("ls-tree"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn preview_commit_count_tracks_branch_default_and_reland_without_mutating_source() {
+        let repos = Repos::new("trunk");
+        let sha1 = repos.add_canonical_commit("a.txt", "1\n", "first");
+        let _sha2 = repos.add_canonical_commit("b.txt", "2\n", "second");
+
+        // Before landing, both Branch and Main targets report 2 commits ahead of `trunk`.
+        let branch_req = LandingRequest {
+            goal_id: "G3",
+            canonical_repo: &repos.canonical,
+            source_repo: &repos.source,
+            default_branch: "trunk",
+            target: LandingTarget::Branch,
+            last_landed_branch_sha: None,
+            guard: &repos.guard,
+        };
+        assert_eq!(preview_commit_count(&branch_req), Some(2));
+        let main_req = LandingRequest {
+            target: LandingTarget::Main,
+            ..branch_req
+        };
+        assert_eq!(preview_commit_count(&main_req), Some(2));
+        // Preview never creates refs or runs hooks in the source repository.
+        assert!(resolve_ref_commit(&repos.source, "refs/heads/orch/G3").is_none());
+        assert!(!repos.hook_marker.exists());
+
+        // Land onto `orch/G3`, then add 1 more commit in canonical: incremental preview reports 1.
+        let landed = land(&branch_req).unwrap();
+        let landed_sha = match landed {
+            LandingOutcome::Landed { sha, .. } => sha,
+            other => panic!("expected Landed, got {other:?}"),
+        };
+        assert_ne!(landed_sha, sha1);
+        let _sha3 = repos.add_canonical_commit("c.txt", "3\n", "third");
+        let reland_req = LandingRequest {
+            last_landed_branch_sha: Some(&landed_sha),
+            ..branch_req
+        };
+        assert_eq!(preview_commit_count(&reland_req), Some(1));
+        assert_eq!(preview_commit_count(&main_req), Some(3));
     }
 }
 

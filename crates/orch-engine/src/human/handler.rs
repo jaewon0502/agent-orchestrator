@@ -64,6 +64,7 @@ use crate::hold_actions::{
 use crate::manager::apply::ApplyFailure;
 use crate::manager::landing::{
     FallbackReason, LandingError, LandingOutcome, LandingRequest, land as run_landing,
+    preview_commit_count as preview_landing_commit_count,
 };
 use crate::manager::undo::{
     RevertCheckScope, UndoError, UndoGoalOutcome, UndoGoalPlan, UndoLastOutcome, UndoLastPlan,
@@ -1063,6 +1064,14 @@ impl Board {
         }
         let has_full_stop =
             crate::control::has_full_stop(conn).map_err(|_| WireError::new(ErrorCode::Internal))?;
+        let landing_op_label = if let ActionParams::LandingApply { goal_id, target } = &req.params {
+            Some(
+                self.landing_confirm_label(conn, goal_id, *target)
+                    .map_err(|()| WireError::new(ErrorCode::Internal))?,
+            )
+        } else {
+            None
+        };
         let run = if matches!(req.params, ActionParams::Confirm { .. }) || self.runs(&req.params) {
             let admitted = lock(&self.gate).admit(
                 req,
@@ -1085,9 +1094,9 @@ impl Board {
                             message(MessageKey::ActionControlApplyLabel)
                         }
                         ActionParams::Resume { .. } => message(MessageKey::ActionResumeLabel),
-                        ActionParams::LandingApply { .. } => {
-                            message(MessageKey::ActionLandingApplyLabel)
-                        }
+                        ActionParams::LandingApply { .. } => landing_op_label
+                            .clone()
+                            .unwrap_or_else(|| message(MessageKey::ActionLandingApplyLabel)),
                         ActionParams::BlueprintCancel {} => {
                             message(MessageKey::ActionBlueprintCancelLabel)
                         }
@@ -1457,14 +1466,25 @@ impl Board {
         if orch_store::user_version(conn).map_err(drop)? < 4 {
             return Ok(Some(refused(req)));
         }
-        if orch_store::read::get_goal(conn, goal_id)
-            .map_err(drop)?
-            .is_none()
-        {
+        let Some(goal) = orch_store::read::get_goal(conn, goal_id).map_err(drop)? else {
             return Ok(Some(crate::control::rejected(
                 req.request_id.clone(),
                 ErrorCode::NotFound.as_str(),
                 MessageKey::ErrorNotFound,
+            )));
+        };
+        let Some(repo) = orch_store::work::get_repo(conn, &goal.repo_id).map_err(drop)? else {
+            return Ok(Some(crate::control::rejected(
+                req.request_id.clone(),
+                ErrorCode::NotFound.as_str(),
+                MessageKey::ErrorNotFound,
+            )));
+        };
+        if target == LandingTarget::Main && repo.default_branch.trim().is_empty() {
+            return Ok(Some(crate::control::rejected(
+                req.request_id.clone(),
+                ErrorCode::BadRequest.as_str(),
+                MessageKey::ErrorBadRequest,
             )));
         }
         let phase: Option<String> = conn
@@ -1480,6 +1500,74 @@ impl Board {
             )));
         }
         Ok(None)
+    }
+
+    fn landing_confirm_label(
+        &self,
+        conn: &Connection,
+        goal_id: &str,
+        target: LandingTarget,
+    ) -> Result<MessageRef, ()> {
+        let goal = orch_store::read::get_goal(conn, goal_id)
+            .map_err(drop)?
+            .ok_or(())?;
+        let repo = orch_store::work::get_repo(conn, &goal.repo_id)
+            .map_err(drop)?
+            .ok_or(())?;
+        let existing_landings = orch_store::v4::list_landings(conn, goal_id).map_err(drop)?;
+        let branch_ref = format!("orch/{goal_id}");
+        let last_landed_branch_sha = existing_landings
+            .iter()
+            .rev()
+            .find(|row| {
+                matches!(row.state.as_str(), "landed" | "reverted")
+                    && row.branch == branch_ref
+                    && row.sha.is_some()
+            })
+            .and_then(|row| row.sha.as_deref());
+        let commits = preview_landing_commit_count(&LandingRequest {
+            goal_id,
+            canonical_repo: Path::new(&repo.canonical_path),
+            source_repo: Path::new(&repo.source_path),
+            default_branch: &repo.default_branch,
+            target,
+            last_landed_branch_sha,
+            guard: &self.folder_guard,
+        })
+        .map(|n| i64::try_from(n).unwrap_or(i64::MAX));
+        let commits = match commits {
+            Some(n) => n,
+            None => {
+                let merges =
+                    orch_store::v4::list_landed_merges_for_undo(conn, goal_id).map_err(drop)?;
+                i64::try_from(merges.len()).unwrap_or(i64::MAX)
+            }
+        };
+        let mut args = BTreeMap::new();
+        args.insert("commits".to_owned(), Scalar::Int(commits));
+        match target {
+            LandingTarget::Branch => {
+                args.insert("ref".to_owned(), Scalar::Str(branch_ref));
+                Ok(MessageRef {
+                    key: MessageKey::ConfirmLandingBranch,
+                    args,
+                    text_args: BTreeMap::new(),
+                })
+            }
+            LandingTarget::Main => {
+                let mut text_args = BTreeMap::new();
+                text_args.insert(
+                    "branch".to_owned(),
+                    DisplayText::new(repo.default_branch, TextOrigin::Human),
+                );
+                Ok(MessageRef {
+                    key: MessageKey::ConfirmLandingMain,
+                    args,
+                    text_args,
+                })
+            }
+            _ => Err(()),
+        }
     }
 
     fn landing_apply_action(
