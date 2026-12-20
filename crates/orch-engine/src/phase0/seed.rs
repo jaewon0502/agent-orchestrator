@@ -18,6 +18,7 @@ use orch_contract::{
 use orch_store::v4::{self, RepoProfileRow};
 use orch_store::{Connection, StoreError};
 
+use super::folder::{self, FolderGuard};
 use super::git::{self, Limits, Opts, PLUMBING, WHOLE_REPO};
 use crate::diff::valid_relative_path;
 use crate::hex;
@@ -37,6 +38,10 @@ pub struct SeedRequest<'a> {
     pub blueprint: &'a Blueprint,
     pub languages: &'a [String],
     pub manifests: &'a [String],
+    /// The guard Screen 0 inspected the folder with. Right before Seed fetches from a Git
+    /// source it applies the folder's repository checks again, since the folder may have
+    /// changed since.
+    pub guard: &'a FolderGuard,
 }
 
 /// Result of running Screen 2 preparation & deterministic Seed commit.
@@ -146,6 +151,11 @@ where
             .source_repo
             .to_str()
             .ok_or(SeedError::Invalid("source_repo path is not valid UTF-8"))?;
+        if !folder::repository_still_allowed(req.source_repo, req.guard) {
+            return Err(SeedError::Invalid(
+                "source_repo no longer passes the Screen 0 repository checks",
+            ));
+        }
         let src_ref = format!("refs/heads/{}", req.default_branch);
         if run_git(
             req.canonical_repo,
@@ -283,6 +293,7 @@ where
                 limits: WHOLE_REPO,
                 read_only: false,
                 config: SEED_IDENTITY,
+                env: &[],
             },
         )
         .is_some();
@@ -640,6 +651,7 @@ fn git_exit_code(dir: &Path, limits: Limits, args: &[&str]) -> Option<i32> {
             limits,
             read_only: true,
             config: &[],
+            env: &[],
         },
     )
 }
@@ -654,6 +666,7 @@ fn run_git(dir: &Path, read_only: bool, limits: Limits, args: &[&str]) -> Option
             limits,
             read_only,
             config: &[],
+            env: &[],
         },
     )
 }
@@ -662,6 +675,12 @@ fn run_git(dir: &Path, read_only: bool, limits: Limits, args: &[&str]) -> Option
 mod tests {
     use super::*;
     use orch_contract::SkeletonEntry;
+
+    /// A guard with no orch roots, for tests about something else.
+    static OPEN_GUARD: FolderGuard = FolderGuard {
+        forbidden_roots: Vec::new(),
+        home: None,
+    };
 
     const NOW: f64 = 1_765_400_000.0;
 
@@ -709,6 +728,7 @@ mod tests {
             limits: WHOLE_REPO,
             read_only: false,
             config: &["user.name=dev", "user.email=dev@local"],
+            env: &[],
         };
         assert!(git::run(&source, &["commit", "-q", "-m", "init"], dev).is_some());
         source
@@ -728,7 +748,61 @@ mod tests {
             blueprint,
             languages: &[],
             manifests: &[],
+            guard: &OPEN_GUARD,
         }
+    }
+
+    #[test]
+    fn seed_fetches_nothing_from_a_folder_that_reached_an_orch_root_or_went_partial_after_screen_0()
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let state = home.join(".local/state/agent-orchestrator");
+        fs::create_dir_all(&state).unwrap();
+        let guard = FolderGuard::new(
+            state.clone(),
+            home.join(".config/agent-orchestrator"),
+            Some(home.clone()),
+        );
+        let source = git_source(tmp.path());
+        let canonical = tmp.path().join("canonical.git");
+        let (_db_dir, mut conn) = setup_db(&source, &canonical);
+        let bp = scenario_blueprint();
+        let req = SeedRequest {
+            guard: &guard,
+            ..git_request(&source, &canonical, &bp)
+        };
+        let path = source.to_str().unwrap();
+        assert_eq!(folder::inspect(path, &guard).kind, FolderKind::Git);
+
+        // After Screen 0 the folder's branches move into the state root, behind a symlink.
+        let (heads, moved) = (source.join(".git/refs/heads"), state.join("heads"));
+        fs::rename(&heads, &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, &heads).unwrap();
+        assert!(matches!(
+            prepare_seed(&mut conn, &req, NOW, |_| Ok(true)),
+            Err(SeedError::Invalid(_))
+        ));
+        assert!(rev_parse_commit(&canonical, "refs/heads/main").is_none());
+        assert!(v4::get_repo_profile(&conn, "R1").unwrap().is_none());
+
+        fs::remove_file(&heads).unwrap();
+        fs::rename(&moved, &heads).unwrap();
+        // Nor from one that became a partial clone.
+        let promisor = ["config", "remote.origin.promisor", "true"];
+        assert!(run_git(&source, false, PLUMBING, &promisor).is_some());
+        assert!(matches!(
+            prepare_seed(&mut conn, &req, NOW, |_| Ok(true)),
+            Err(SeedError::Invalid(_))
+        ));
+        assert!(rev_parse_commit(&canonical, "refs/heads/main").is_none());
+        let unset = ["config", "--unset", "remote.origin.promisor"];
+        assert!(run_git(&source, false, PLUMBING, &unset).is_some());
+        let out = prepare_seed(&mut conn, &req, NOW, |_| Ok(true)).unwrap();
+        assert_eq!(
+            rev_parse_commit(&canonical, "refs/heads/main").as_deref(),
+            Some(out.seed_sha.as_str())
+        );
     }
 
     #[test]
@@ -764,6 +838,7 @@ mod tests {
             blueprint: &bp,
             languages: &["python".to_owned()],
             manifests: &["pyproject.toml".to_owned()],
+            guard: &OPEN_GUARD,
         };
         let out = prepare_seed(&mut conn, &req, NOW, |scratch| {
             assert!(scratch.join(".orch/profile.toml").exists());
@@ -831,6 +906,7 @@ mod tests {
             blueprint: &bad_bp,
             languages: &[],
             manifests: &[],
+            guard: &OPEN_GUARD,
         };
         assert!(matches!(
             prepare_seed(&mut conn, &bad_req, NOW, |_| Ok(true)),
@@ -867,6 +943,7 @@ mod tests {
             limits: WHOLE_REPO,
             read_only: false,
             config: &["user.name=dev", "user.email=dev@local"],
+            env: &[],
         };
         assert!(git::run(&source, &["commit", "-q", "-m", "init"], dev).is_some());
 
@@ -881,6 +958,7 @@ mod tests {
             blueprint: &bp,
             languages: &["python".to_owned()],
             manifests: &[],
+            guard: &OPEN_GUARD,
         };
 
         // 1. Baseline check writes report.tmp AND mutates tracked app.txt before returning Ok(true).
@@ -943,6 +1021,7 @@ mod tests {
             limits: WHOLE_REPO,
             read_only: false,
             config: &["user.name=dev", "user.email=dev@local"],
+            env: &[],
         };
         assert!(git::run(&source, &["commit", "-q", "-m", "init"], dev).is_some());
         assert!(run_git(&canonical, false, PLUMBING, &["init", "--bare", "-q"]).is_some());

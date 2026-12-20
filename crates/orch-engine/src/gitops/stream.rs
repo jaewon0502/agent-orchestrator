@@ -47,6 +47,8 @@ pub struct Stream<'a> {
     pub partial: bool,
     /// More `-c` options, after the safety ones.
     pub config: &'a [&'a str],
+    /// More environment variables, over [`Git::env`]'s own: one of the same name replaces it.
+    pub env: &'a [(&'a str, &'a str)],
 }
 
 /// The pipes of a running git, handed to the body of [`Git::stream`].
@@ -136,7 +138,7 @@ impl Git {
         .map_err(|e| E::from(spawn_err(&e)))?;
         let err_out = err_file.try_clone().map_err(|e| E::from(spawn_err(&e)))?;
 
-        let env = self.env(opts.index_file, &[]);
+        let env = self.env(opts.index_file, opts.env);
         let mut cmd = Command::new(&argv[0]);
         cmd.args(&argv[1..])
             .env_clear()
@@ -359,5 +361,56 @@ mod tests {
             err.stderr_tail
         );
         assert_eq!(err.stderr_tail, kept(&stderr));
+    }
+
+    #[test]
+    fn stream_env_replaces_a_runner_variable_and_adds_its_own() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fake = tmp.path().join("git");
+        fs::write(
+            &fake,
+            "#!/bin/sh\nfor a in \"$@\"; do last=$a; done\n\
+             if [ \"$last\" = version ]; then echo 'git version 2.45.0'; exit 0; fi\n\
+             printf '%s|%s|%s|%s' \"$GIT_PAGER\" \"${GIT_ALLOW_PROTOCOL-unset}\" \
+             \"${ORCH_STREAM_ONLY-unset}\" \"$LC_ALL\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+        let opts = GitOptions {
+            binary: Some(fake),
+            ..GitOptions::default()
+        };
+        let git = Git::new(&tmp.path().join("gitconfig"), opts).unwrap();
+        let env_of = |env: &[(&str, &str)]| {
+            let opts = Stream {
+                env,
+                ..Stream::default()
+            };
+            git.stream(&["status"], &opts, None, |pipe| {
+                let mut out = String::new();
+                pipe.stdout()
+                    .read_to_string(&mut out)
+                    .map_err(|e| pipe.error(b"", &e.to_string()))?;
+                Ok::<_, GitError>(out)
+            })
+            .unwrap()
+        };
+        // Whatever the runner sets for GIT_ALLOW_PROTOCOL (nothing, or an allowlist), a
+        // caller's empty value must replace it, as Screen 0 relies on.
+        let base_allow = git
+            .env(None, &[])
+            .into_iter()
+            .find(|(k, _)| k == "GIT_ALLOW_PROTOCOL")
+            .map_or_else(
+                || "unset".to_owned(),
+                |(_, v)| v.to_string_lossy().into_owned(),
+            );
+        assert_eq!(env_of(&[]), format!("cat|{base_allow}|unset|C"));
+        let env = [
+            ("GIT_PAGER", "less"),
+            ("GIT_ALLOW_PROTOCOL", ""),
+            ("ORCH_STREAM_ONLY", "1"),
+        ];
+        assert_eq!(env_of(&env), "less||1|C");
     }
 }

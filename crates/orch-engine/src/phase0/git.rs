@@ -39,9 +39,10 @@ pub(super) struct Limits {
 /// nothing at all (`-q`, `--quiet`, `add`): far above `PATH_MAX` and any 40- or 64-digit id.
 pub(super) const SMALL_STDOUT: usize = 64 * 1024;
 
-/// Screen 0 ref and path queries on the person's folder (`rev-parse`, `symbolic-ref`,
-/// `show-ref`). They read a few files under `.git`, so ten seconds runs out only on a folder git
-/// cannot read (a hung network mount), and the folder query must not wait longer than that.
+/// Screen 0 ref, path and config queries on the person's folder (`rev-parse`, `symbolic-ref`,
+/// `show-ref`, `config`). They read a few files under `.git`, so ten seconds runs out only on a
+/// folder git cannot read (a hung network mount), and the folder query must not wait longer
+/// than that.
 pub(super) const REF: Limits = Limits {
     timeout: Duration::from_secs(10),
     max_stdout: SMALL_STDOUT,
@@ -80,6 +81,8 @@ pub(super) struct Opts<'a> {
     pub read_only: bool,
     /// More `-c` options, after the safety ones (a commit identity).
     pub config: &'a [&'a str],
+    /// More environment variables, over the gitops ones: one of the same name replaces it.
+    pub env: &'a [(&'a str, &'a str)],
 }
 
 /// `git -C <dir> <args>` under `opts`: its stdout when it exits 0, `None` when git cannot be
@@ -142,6 +145,7 @@ fn stdout_of(git: &Git, dir: &Path, args: &[&str], opts: Opts<'_>) -> Result<Vec
         &Stream {
             timeout: Some(deadline(opts.limits)),
             config: opts.config,
+            env: opts.env,
             ..Stream::default()
         },
         None,
@@ -195,6 +199,8 @@ pub(super) mod testing {
     /// Writes `<dir>/bin/git`, a git that runs the real one (the first on this process's PATH)
     /// for every command, except while `<dir>/fault` exists: a command whose arguments contain
     /// the words in that file then exits 128, or never exits while `<dir>/hang` exists too.
+    /// Every command first appends a line to `<dir>/env.log`: `allow=[<GIT_ALLOW_PROTOCOL>]
+    /// lazy=[<GIT_NO_LAZY_FETCH>] <arguments>`, `unset` for a variable it did not get.
     /// Returns a PATH with the fake first, for a child process only.
     fn fake_git_on_path(dir: &Path) -> OsString {
         let path = std::env::var_os("PATH").unwrap();
@@ -212,6 +218,8 @@ pub(super) mod testing {
             bin.join("git"),
             format!(
                 "#!/bin/sh\n\
+                 printf 'allow=[%s] lazy=[%s] %s\\n' \"${{GIT_ALLOW_PROTOCOL-unset}}\" \
+                 \"${{GIT_NO_LAZY_FETCH-unset}}\" \"$*\" >> '{log}'\n\
                  if [ -f '{fault}' ]; then\n\
                  \x20 words=$(/bin/cat '{fault}')\n\
                  \x20 case \" $* \" in *\" $words \"*)\n\
@@ -220,6 +228,7 @@ pub(super) mod testing {
                  \x20 esac\n\
                  fi\n\
                  exec '{real}' \"$@\"\n",
+                log = dir.join("env.log").display(),
                 fault = fault.display(),
                 hang = hang.display(),
                 real = real.display(),
@@ -363,6 +372,7 @@ mod tests {
             limits,
             read_only: true,
             config: &[],
+            env: &[],
         }
     }
 
@@ -509,6 +519,7 @@ mod tests {
             limits: PLUMBING,
             read_only: false,
             config: &[],
+            env: &[],
         };
         assert!(run(&repo, &["init", "-q", "-b", "main"], write).is_some());
         let quiet = ["diff", "--cached", "--quiet"];
@@ -537,6 +548,7 @@ mod tests {
             limits: PLUMBING,
             read_only: false,
             config: &[],
+            env: &[],
         };
         assert!(run(&repo, &["init", "-q", "-b", "main"], write).is_some());
         let top = run(&repo, &["rev-parse", "--show-toplevel"], opts(REF)).unwrap();
