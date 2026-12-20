@@ -90,7 +90,7 @@ pub(super) fn valid_confirmation(op: ActionKind, response: &ActionResponse) -> b
         ActionKind::SettingsPromote
         | ActionKind::OfferingEnable
         | ActionKind::OfferingDisable
-        | ActionKind::GoalSetApprovalMode => response.result.is_none(),
+        | ActionKind::GoalSetApprovalMode => valid_change_reply(response),
         _ => {
             !matches!(response.result, Some(ActionResult::PromoteGuide { .. }))
                 && valid_workflow_reply(op, response)
@@ -156,7 +156,7 @@ pub(super) fn valid_response(r: &ActionRequest, response: &ActionResponse) -> bo
         P::SettingsPromote { .. }
         | P::OfferingEnable { .. }
         | P::OfferingDisable { .. }
-        | P::GoalSetApprovalMode { .. } => response.result.is_none(),
+        | P::GoalSetApprovalMode { .. } => valid_change_reply(response),
         // Only a direct login can return a command. Promotion guides are checked above
         // against the operation that opened the modal.
         _ => match response.result {
@@ -196,7 +196,7 @@ fn valid_workflow_reply(op: ActionKind, response: &ActionResponse) -> bool {
     }
 }
 
-// Settings, skill and feedback changes have no result payload, including after confirmation.
+// Changes without a result payload use the same checks before and after confirmation.
 // An error can accompany a refusal or stale state, never a prompt or success.
 fn valid_change_reply(response: &ActionResponse) -> bool {
     response.result.is_none()

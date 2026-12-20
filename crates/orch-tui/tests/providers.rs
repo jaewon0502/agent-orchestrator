@@ -363,26 +363,95 @@ fn promotion_requires_a_separate_human_confirmation_but_no_fixed_label() {
     ));
 }
 
-#[test]
-fn confirmation_results_are_bound_to_the_original_action() {
+fn confirmation_link(
+    req: &ActionRequest,
+    prompt_error: Value,
+    mut reply: Value,
+) -> EngineLink<MockEngine> {
     let mut snapshot = MockEngine::load("s5_web").unwrap().scenario_start();
     snapshot.limits.clear();
+    reply["request_id"] = json!("");
+    let data = json!({"about":"Bound confirmations", "snapshot":snapshot,"responses":[
+        {"match":{"action":req.action},"response":{
+            "request_id":"","status":"needs_confirm","error":prompt_error,"challenge":{
+                "challenge_id":"apply","op":req.action,"expires_at":snapshot.at+60.0,
+                "human_only":req.action.always_human_only(),
+                "op_label":{"key":format!("action.{}.label",req.action.as_str())}
+            }
+        }},
+        {"match":{"action":"confirm","params":{"challenge_id":"apply"}},"response":reply}
+    ]});
+    connected(MockEngine::from_json(&data.to_string()).unwrap())
+}
+
+fn confirmed_changes() -> [P; 4] {
+    [
+        P::GoalSetApprovalMode {
+            goal_id: "G3".into(),
+            mode: ApprovalMode::Auto,
+        },
+        P::OfferingEnable {
+            offering_id: "claude-a".into(),
+        },
+        P::OfferingDisable {
+            offering_id: "claude-a".into(),
+        },
+        P::SettingsPromote {
+            step: PromoteStep::Daemon,
+        },
+    ]
+}
+
+#[test]
+fn an_error_cannot_open_a_confirmation_prompt() {
+    for params in confirmed_changes() {
+        let req = request(params);
+        let error = json!({"code":"refused","message":{"key":"error.refused"}});
+        let mut link = confirmation_link(&req, error, json!({"status":"rejected"}));
+        assert_eq!(link.act(&req), Err(LinkError::Protocol), "{:?}", req.action);
+        assert!(link.snapshot().is_none() && link.challenge().is_none());
+        assert_eq!(link.client_mut().requests().len(), 1);
+    }
+}
+
+#[test]
+fn confirmed_changes_allow_errors_only_on_refusal_or_stale_state() {
+    for params in confirmed_changes() {
+        let req = request(params);
+        for status in ["rejected", "stale", "accepted", "done"] {
+            let reply = json!({"status":status,"error":{"code":"refused","message":{"key":"error.refused"}}});
+            let mut link = confirmation_link(&req, Value::Null, reply);
+            let now = link.snapshot().unwrap().at;
+            assert_eq!(link.act(&req).unwrap().status, ActionStatus::NeedsConfirm);
+            let result = link.confirm("apply", "ack".into(), now);
+            match status {
+                "rejected" => assert_eq!(result.unwrap().status, ActionStatus::Rejected),
+                "stale" => assert_eq!(result.unwrap().status, ActionStatus::Stale),
+                _ => {
+                    assert_eq!(
+                        result,
+                        Err(LinkError::Protocol),
+                        "{:?} {status}",
+                        req.action
+                    );
+                    assert!(link.snapshot().is_none());
+                }
+            }
+            assert!(link.challenge().is_none());
+            assert_eq!(link.client_mut().requests().len(), 2);
+        }
+    }
+}
+
+#[test]
+fn confirmation_results_are_bound_to_the_original_action() {
     let confirm = |params: P, status: &str, result: Value| {
         let req = request(params);
-        let data = json!({"about":"Bound confirmations", "snapshot":snapshot,"responses":[
-            {"match":{"action":req.action},"response":{
-                "request_id":"","status":"needs_confirm","challenge":{
-                    "challenge_id":"apply","op":req.action,"expires_at":snapshot.at+60.0,
-                    "human_only":req.action.always_human_only(),
-                    "op_label":{"key":format!("action.{}.label",req.action.as_str())}
-                }
-            }},
-            {"match":{"action":"confirm","params":{"challenge_id":"apply"}},
-                "response":{"request_id":"","status":status,"result":result}}
-        ]});
-        let mut link = connected(MockEngine::from_json(&data.to_string()).unwrap());
+        let mut link =
+            confirmation_link(&req, Value::Null, json!({"status":status,"result":result}));
+        let now = link.snapshot().unwrap().at;
         assert_eq!(link.act(&req).unwrap().status, ActionStatus::NeedsConfirm);
-        let reply = link.confirm("apply", "ack".into(), snapshot.at);
+        let reply = link.confirm("apply", "ack".into(), now);
         assert!(link.challenge().is_none());
         assert_eq!(link.snapshot().is_none(), reply.is_err());
         reply
@@ -403,18 +472,7 @@ fn confirmation_results_are_bound_to_the_original_action() {
         confirm(promote, "rejected", Value::Null).unwrap().status,
         ActionStatus::Rejected
     );
-    for params in [
-        P::OfferingEnable {
-            offering_id: "claude-a".into(),
-        },
-        P::OfferingDisable {
-            offering_id: "claude-a".into(),
-        },
-        P::GoalSetApprovalMode {
-            goal_id: "G3".into(),
-            mode: ApprovalMode::Auto,
-        },
-    ] {
+    for params in confirmed_changes() {
         assert_eq!(
             confirm(
                 params.clone(),
@@ -424,9 +482,18 @@ fn confirmation_results_are_bound_to_the_original_action() {
             Err(LinkError::Protocol)
         );
         assert_eq!(
-            confirm(params, "done", Value::Null).unwrap().status,
-            ActionStatus::Done
+            confirm(params.clone(), "accepted", Value::Null)
+                .unwrap()
+                .status,
+            ActionStatus::Accepted
         );
+        // A completed promotion returns the guide covered above.
+        if !matches!(params, P::SettingsPromote { .. }) {
+            assert_eq!(
+                confirm(params, "done", Value::Null).unwrap().status,
+                ActionStatus::Done
+            );
+        }
     }
 }
 
