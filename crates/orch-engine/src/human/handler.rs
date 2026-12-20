@@ -1065,10 +1065,21 @@ impl Board {
         let has_full_stop =
             crate::control::has_full_stop(conn).map_err(|_| WireError::new(ErrorCode::Internal))?;
         let landing_op_label = if let ActionParams::LandingApply { goal_id, target } = &req.params {
-            Some(
-                self.landing_confirm_label(conn, goal_id, *target)
-                    .map_err(|()| WireError::new(ErrorCode::Internal))?,
-            )
+            match self
+                .landing_confirm_label(conn, goal_id, *target)
+                .map_err(|()| WireError::new(ErrorCode::Internal))?
+            {
+                Some(label) => Some(label),
+                None => {
+                    let response = crate::control::rejected(
+                        req.request_id.clone(),
+                        ErrorCode::Conflict.as_str(),
+                        MessageKey::ErrorConflict,
+                    );
+                    let _ = self.publish(conn, facts, now);
+                    return Ok(lock(&self.gate).finish(req, response));
+                }
+            }
         } else {
             None
         };
@@ -1507,7 +1518,7 @@ impl Board {
         conn: &Connection,
         goal_id: &str,
         target: LandingTarget,
-    ) -> Result<MessageRef, ()> {
+    ) -> Result<Option<MessageRef>, ()> {
         let goal = orch_store::read::get_goal(conn, goal_id)
             .map_err(drop)?
             .ok_or(())?;
@@ -1525,7 +1536,7 @@ impl Board {
                     && row.sha.is_some()
             })
             .and_then(|row| row.sha.as_deref());
-        let commits = preview_landing_commit_count(&LandingRequest {
+        let Some(commits) = preview_landing_commit_count(&LandingRequest {
             goal_id,
             canonical_repo: Path::new(&repo.canonical_path),
             source_repo: Path::new(&repo.source_path),
@@ -1534,25 +1545,19 @@ impl Board {
             last_landed_branch_sha,
             guard: &self.folder_guard,
         })
-        .map(|n| i64::try_from(n).unwrap_or(i64::MAX));
-        let commits = match commits {
-            Some(n) => n,
-            None => {
-                let merges =
-                    orch_store::v4::list_landed_merges_for_undo(conn, goal_id).map_err(drop)?;
-                i64::try_from(merges.len()).unwrap_or(i64::MAX)
-            }
+        .map(|n| i64::try_from(n).unwrap_or(i64::MAX)) else {
+            return Ok(None);
         };
         let mut args = BTreeMap::new();
         args.insert("commits".to_owned(), Scalar::Int(commits));
         match target {
             LandingTarget::Branch => {
                 args.insert("ref".to_owned(), Scalar::Str(branch_ref));
-                Ok(MessageRef {
+                Ok(Some(MessageRef {
                     key: MessageKey::ConfirmLandingBranch,
                     args,
                     text_args: BTreeMap::new(),
-                })
+                }))
             }
             LandingTarget::Main => {
                 let mut text_args = BTreeMap::new();
@@ -1560,11 +1565,11 @@ impl Board {
                     "branch".to_owned(),
                     DisplayText::new(repo.default_branch, TextOrigin::Human),
                 );
-                Ok(MessageRef {
+                Ok(Some(MessageRef {
                     key: MessageKey::ConfirmLandingMain,
                     args,
                     text_args,
-                })
+                }))
             }
             _ => Err(()),
         }

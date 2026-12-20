@@ -1093,3 +1093,200 @@ fn landing_confirm_reports_non_main_default_branch_and_commit_count_over_real_un
         canonical_sha
     );
 }
+
+#[test]
+fn landing_confirm_handles_local_source_commits_and_rejects_unrelated_history() {
+    let repo_holder = Arc::new(Mutex::new((PathBuf::new(), PathBuf::new(), String::new())));
+    let holder_setup = Arc::clone(&repo_holder);
+
+    let engine = LiveEngine::start("land-div", RunMode::Unattended, move |conn, repos| {
+        let (src, can, sha) = setup_source_and_canonical_repos_with_branch(repos, "trunk", 2);
+        // Add a local commit ONLY on source `trunk` so its tip is not in canonical.
+        run_git(
+            &src,
+            &["commit", "--allow-empty", "-m", "local trunk commit"],
+        );
+        *holder_setup.lock().unwrap() = (src.clone(), can.clone(), sha);
+
+        orch_store::write(conn, |tx| {
+            tx.execute(
+                "INSERT INTO repos (id, source_path, canonical_path, default_branch, created_at) \
+                 VALUES ('R1', ?1, ?2, 'trunk', ?3)",
+                (src.to_str().unwrap(), can.to_str().unwrap(), NOW - 500.0),
+            )?;
+            for (gid, prompt) in [
+                ("G1", "diverged branch"),
+                ("G2", "diverged main"),
+                ("G3", "orphan"),
+            ] {
+                orch_store::work::insert_goal(
+                    tx,
+                    &orch_store::work::NewGoal {
+                        id: gid,
+                        repo_id: "R1",
+                        prompt,
+                        state: "done",
+                        milestone: Some("M1"),
+                        allowed_effects: &[],
+                        created_at: Some(NOW - 400.0),
+                    },
+                    NOW - 400.0,
+                )?;
+                orch_store::v4::set_goal_phase(tx, gid, "briefing", NOW - 100.0)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    });
+
+    let (src_repo, _can_repo, canonical_sha) = repo_holder.lock().unwrap().clone();
+    let local_trunk_sha = run_git(&src_repo, &["rev-parse", "refs/heads/trunk"]);
+    let mut screen = engine.connect();
+
+    // 1. Even with a local commit on `trunk` and zero DB merge rows, `orch/G1` modal must report
+    //    the exact 2 canonical commits ahead of the common ancestor (not 0).
+    let g1_ver = screen
+        .snapshot()
+        .unwrap()
+        .todo
+        .fyi
+        .iter()
+        .find(|i| i.item_id == "landing_pending:G1")
+        .unwrap()
+        .version;
+    let resp1 = screen
+        .act(&ActionRequest {
+            request_id: "land-div-g1".into(),
+            action: orch_contract::ActionKind::LandingApply,
+            item_id: Some("landing_pending:G1".into()),
+            target: Some(TargetRef::new(Kind::Goal, "G1").unwrap()),
+            params: ActionParams::LandingApply {
+                goal_id: "G1".into(),
+                target: LandingTarget::Branch,
+            },
+            expect: Expect {
+                snapshot_seq: Some(screen.snapshot().unwrap().seq),
+                item_version: Some(g1_ver),
+                blueprint: None,
+                merge_id: None,
+            },
+        })
+        .unwrap();
+    assert_eq!(resp1.status, ActionStatus::NeedsConfirm);
+    let ch1 = resp1.challenge.expect("expected branch challenge");
+    assert_eq!(ch1.op_label.key, MessageKey::ConfirmLandingBranch);
+    assert_eq!(
+        ch1.op_label.args.get("ref"),
+        Some(&orch_contract::Scalar::Str("orch/G1".into()))
+    );
+    assert_eq!(
+        ch1.op_label.args.get("commits"),
+        Some(&orch_contract::Scalar::Int(2))
+    );
+    assert_eq!(
+        screen
+            .confirm(&ch1.challenge_id, "land-div-g1-ok".into(), NOW + 5.0)
+            .unwrap()
+            .status,
+        ActionStatus::Done
+    );
+    assert_eq!(
+        run_git(&src_repo, &["rev-parse", "refs/heads/orch/G1"]),
+        canonical_sha
+    );
+    assert_eq!(
+        run_git(&src_repo, &["rev-parse", "refs/heads/trunk"]),
+        local_trunk_sha
+    );
+
+    // 2. Main target on diverged `trunk` also shows exact 2 commits + `trunk` (Human), then
+    //    safely falls back to `orch/G2` without touching local `trunk`.
+    let g2_ver = screen
+        .snapshot()
+        .unwrap()
+        .todo
+        .fyi
+        .iter()
+        .find(|i| i.item_id == "landing_pending:G2")
+        .unwrap()
+        .version;
+    let resp2 = screen
+        .act(&ActionRequest {
+            request_id: "land-div-g2".into(),
+            action: orch_contract::ActionKind::LandingApply,
+            item_id: Some("landing_pending:G2".into()),
+            target: Some(TargetRef::new(Kind::Goal, "G2").unwrap()),
+            params: ActionParams::LandingApply {
+                goal_id: "G2".into(),
+                target: LandingTarget::Main,
+            },
+            expect: Expect {
+                snapshot_seq: Some(screen.snapshot().unwrap().seq),
+                item_version: Some(g2_ver),
+                blueprint: None,
+                merge_id: None,
+            },
+        })
+        .unwrap();
+    assert_eq!(resp2.status, ActionStatus::NeedsConfirm);
+    let ch2 = resp2.challenge.expect("expected main challenge");
+    assert_eq!(ch2.op_label.key, MessageKey::ConfirmLandingMain);
+    assert_eq!(
+        ch2.op_label.args.get("commits"),
+        Some(&orch_contract::Scalar::Int(2))
+    );
+    assert_eq!(
+        ch2.op_label.text_args.get("branch"),
+        Some(&orch_contract::DisplayText::new("trunk", TextOrigin::Human))
+    );
+    assert_eq!(
+        screen
+            .confirm(&ch2.challenge_id, "land-div-g2-ok".into(), NOW + 10.0)
+            .unwrap()
+            .status,
+        ActionStatus::Done
+    );
+    assert_eq!(
+        run_git(&src_repo, &["rev-parse", "refs/heads/orch/G2"]),
+        canonical_sha
+    );
+    assert_eq!(
+        run_git(&src_repo, &["rev-parse", "refs/heads/trunk"]),
+        local_trunk_sha
+    );
+
+    // 3. When source `trunk` has completely unrelated history (exact count cannot be computed),
+    //    refuse before emitting a NeedsConfirm modal with a guessed count.
+    run_git(&src_repo, &["checkout", "--orphan", "orphan-tmp"]);
+    run_git(&src_repo, &["commit", "--allow-empty", "-m", "unrelated"]);
+    run_git(&src_repo, &["branch", "-M", "trunk"]);
+    let g3_ver = screen
+        .snapshot()
+        .unwrap()
+        .todo
+        .fyi
+        .iter()
+        .find(|i| i.item_id == "landing_pending:G3")
+        .unwrap()
+        .version;
+    let resp3 = screen
+        .act(&ActionRequest {
+            request_id: "land-div-g3".into(),
+            action: orch_contract::ActionKind::LandingApply,
+            item_id: Some("landing_pending:G3".into()),
+            target: Some(TargetRef::new(Kind::Goal, "G3").unwrap()),
+            params: ActionParams::LandingApply {
+                goal_id: "G3".into(),
+                target: LandingTarget::Branch,
+            },
+            expect: Expect {
+                snapshot_seq: Some(screen.snapshot().unwrap().seq),
+                item_version: Some(g3_ver),
+                blueprint: None,
+                merge_id: None,
+            },
+        })
+        .unwrap();
+    assert_eq!(resp3.status, ActionStatus::Rejected);
+    assert!(resp3.challenge.is_none());
+}

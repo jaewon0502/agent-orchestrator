@@ -145,8 +145,29 @@ pub fn preview_commit_count(req: &LandingRequest<'_>) -> Option<u64> {
     let canonical_head = rev_parse_commit(&canonical, "refs/heads/main")?;
     match base_sha {
         Some(base) => {
-            rev_parse_commit(&canonical, &base)?;
-            let range = format!("{base}..{canonical_head}");
+            let merge_base = if rev_parse_commit(&canonical, &base).is_some()
+                && is_ancestor(&canonical, &base, &canonical_head)
+            {
+                Some(base)
+            } else {
+                // The source branch moved ahead locally (commits not in canonical). Walk the
+                // source branch's ancestors read-only to find the newest commit that is an
+                // ancestor of canonical `refs/heads/main` (exact merge-base on linear canonical
+                // history).
+                let out = run_git(&source, true, &["rev-list", "--max-count=512", &base])?;
+                let list = String::from_utf8(out).ok()?;
+                list.lines()
+                    .skip(1)
+                    .map(str::trim)
+                    .find(|sha| {
+                        sha.len() == 40
+                            && sha.bytes().all(|b| b.is_ascii_hexdigit())
+                            && rev_parse_commit(&canonical, sha).is_some()
+                            && is_ancestor(&canonical, sha, &canonical_head)
+                    })
+                    .map(str::to_owned)
+            }?;
+            let range = format!("{merge_base}..{canonical_head}");
             run_git(&canonical, true, &["rev-list", "--count", &range])
                 .and_then(|out| String::from_utf8(out).ok())
                 .and_then(|s| s.trim().parse::<u64>().ok())
@@ -1436,6 +1457,29 @@ mod tests {
         };
         assert_eq!(preview_commit_count(&reland_req), Some(1));
         assert_eq!(preview_commit_count(&main_req), Some(3));
+
+        // Add a local commit ONLY on source `trunk` (not in canonical): preview must still find
+        // the exact common ancestor and report 3 commits for a fresh goal branch and for `trunk`.
+        git(
+            &repos.source,
+            &["commit", "-q", "--allow-empty", "-m", "local trunk work"],
+        );
+        let diverged_branch_req = LandingRequest {
+            goal_id: "G4",
+            ..branch_req
+        };
+        assert_eq!(preview_commit_count(&diverged_branch_req), Some(3));
+        assert_eq!(preview_commit_count(&main_req), Some(3));
+
+        // Completely unrelated orphan history on source `trunk` has no common ancestor: fail closed.
+        git(&repos.source, &["checkout", "-q", "--orphan", "orphan-tmp"]);
+        git(
+            &repos.source,
+            &["commit", "-q", "--allow-empty", "-m", "unrelated root"],
+        );
+        git(&repos.source, &["branch", "-M", "trunk"]);
+        assert_eq!(preview_commit_count(&diverged_branch_req), None);
+        assert_eq!(preview_commit_count(&main_req), None);
     }
 }
 
