@@ -586,6 +586,10 @@ class Git:
             "GIT_TERMINAL_PROMPT": "0",
             "GIT_NO_REPLACE_OBJECTS": "1",
             "GIT_PAGER": "cat",
+            # Overrides protocol.<name>.allow in a repository's own config, unlike SAFE_CONFIG,
+            # and no read fetches lazily (that runs a file promisor's uploadpack; git >= 2.44).
+            "GIT_ALLOW_PROTOCOL": "file",
+            "GIT_NO_LAZY_FETCH": "1",
         }
         if index_file is not None:
             env["GIT_INDEX_FILE"] = str(Path(index_file).absolute())
