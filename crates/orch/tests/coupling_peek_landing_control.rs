@@ -119,6 +119,9 @@ enum MgmtCmd {
 
 struct LiveEngine {
     root: PathBuf,
+    /// Where `seed_db` puts the person's repositories: a sibling of the state root, as the guard
+    /// landing re-checks refuses a source inside it.
+    repos: PathBuf,
     socket: PathBuf,
     stop_file: PathBuf,
     peek_store: Arc<Mutex<PeekStore>>,
@@ -136,13 +139,14 @@ impl LiveEngine {
         seed_db: impl FnOnce(&mut orch_store::Connection, &Path) + Send + 'static,
     ) -> Self {
         let root = short_tmp(tag);
+        let repos = short_tmp(&format!("{tag}-repos"));
         let db_path = root.join("orch.db");
         let socket = root.join("engine.sock");
         let stop_file = root.join("stop-request");
 
         let mut conn = orch_store::open(&db_path).unwrap();
         orch_store::migrate(&mut conn).unwrap();
-        seed_db(&mut conn, &root);
+        seed_db(&mut conn, &repos);
 
         let board = Board::new().with_state_root(root.clone());
         let peek_store = board.peek_store();
@@ -203,6 +207,7 @@ impl LiveEngine {
 
         Self {
             root,
+            repos,
             socket,
             stop_file,
             peek_store,
@@ -251,6 +256,7 @@ impl Drop for LiveEngine {
             let _ = h.join();
         }
         let _ = fs::remove_dir_all(&self.root);
+        let _ = fs::remove_dir_all(&self.repos);
     }
 }
 
@@ -402,8 +408,8 @@ fn landing_apply_branch_and_dirty_main_fallback_over_real_unix_socket() {
     let repo_holder = Arc::new(Mutex::new((PathBuf::new(), PathBuf::new(), String::new())));
     let holder_setup = Arc::clone(&repo_holder);
 
-    let engine = LiveEngine::start("land", RunMode::Unattended, move |conn, root| {
-        let (src, can, sha) = setup_source_and_canonical_repos(root);
+    let engine = LiveEngine::start("land", RunMode::Unattended, move |conn, repos| {
+        let (src, can, sha) = setup_source_and_canonical_repos(repos);
         *holder_setup.lock().unwrap() = (src.clone(), can.clone(), sha);
 
         orch_store::write(conn, |tx| {
@@ -557,8 +563,8 @@ fn landing_pending_reappears_and_relands_safely_after_reverted_landing() {
     let repo_holder = Arc::new(Mutex::new((PathBuf::new(), String::new())));
     let holder_setup = Arc::clone(&repo_holder);
 
-    let engine = LiveEngine::start("reland", RunMode::Unattended, move |conn, root| {
-        let (src, can, canonical_sha) = setup_source_and_canonical_repos(root);
+    let engine = LiveEngine::start("reland", RunMode::Unattended, move |conn, repos| {
+        let (src, can, canonical_sha) = setup_source_and_canonical_repos(repos);
         let initial_sha = run_git(&src, &["rev-parse", "refs/heads/main"]);
         // Simulate an earlier landing (`orch/G3` at `canonical_sha`) followed by a full goal undo
         // that moved `orch/G3` to `initial_sha` and appended a `reverted` landing row, after which

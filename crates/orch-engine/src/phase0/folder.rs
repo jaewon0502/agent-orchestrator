@@ -293,11 +293,12 @@ pub fn inspect(raw_path: &str, guard: &FolderGuard) -> FolderInfo {
     }
 }
 
-/// Seed's check, right before it fetches from the folder at `path`, that the folder still passes
-/// what [`inspect`] checked of it as a git repository: the person may have changed it since
-/// Screen 0. `false` when `path` is no longer a directory of this user's outside the orch roots
-/// inside a work tree, or the repository fails [`repository_allowed`].
-pub(super) fn repository_still_allowed(path: &Path, guard: &FolderGuard) -> bool {
+/// The check Seed makes right before it fetches from the folder at `path`, and landing right
+/// before it runs any git in it, that the folder still passes what [`inspect`] checked of it as
+/// a git repository: the person may have changed it since Screen 0. `false` when `path` is no
+/// longer a directory of this user's outside the orch roots inside a work tree, or the
+/// repository fails [`repository_allowed`].
+pub(crate) fn repository_still_allowed(path: &Path, guard: &FolderGuard) -> bool {
     let Ok(canon) = path.canonicalize() else {
         return false;
     };
@@ -314,8 +315,11 @@ pub(super) fn repository_still_allowed(path: &Path, guard: &FolderGuard) -> bool
 /// the orch roots: the work tree (which must be this user's too), the git directory and common
 /// directory, and all [`reaches_no_orch_root`] walks from them. A `.git` file or a linked
 /// worktree's `commondir` can put the repository anywhere, a symlink inside it can send any of
-/// its files anywhere, and Seed reads the repository and landing writes its refs. git already
-/// refuses a repository owned by another user; the guard is ours to apply.
+/// its files anywhere, a hardlink can share a file git writes in place with one anywhere
+/// ([`writes_in_place_stay_in_place`]), and Seed reads the repository and landing writes its
+/// refs. git already refuses a repository owned by another user; the guard is ours to apply.
+/// Every Screen 0 git here turns off the hooks the folder's config names, and fails when it
+/// cannot ([`hook_overrides`]), so such a repository is refused too.
 fn repository_allowed(dir: &Path, toplevel: &Path, guard: &FolderGuard) -> bool {
     let Ok(canon_top) = toplevel.canonicalize() else {
         return false;
@@ -336,7 +340,68 @@ fn repository_allowed(dir: &Path, toplevel: &Path, guard: &FolderGuard) -> bool 
     !guard.is_forbidden(&git_dir)
         && !guard.is_forbidden(&common_dir)
         && reaches_no_orch_root(&git_dir, &common_dir, guard, MAX_GIT_DIR_ENTRIES, deadline)
+        && writes_in_place_stay_in_place(&git_dir, &common_dir, MAX_GIT_DIR_ENTRIES, deadline)
         && is_partial_clone(dir) == Some(false)
+}
+
+/// Whether the files git writes in place, not through a lock file it renames over them, are
+/// the repository's alone: `FETCH_HEAD`, which a fetch rewrites, and the reflogs under `logs/`,
+/// which every ref update appends to, in the canonical `git_dir` and `common_dir`. One with
+/// more than one link, symlinks followed, is a hardlink of a file elsewhere, maybe in an orch
+/// root, which would take those writes. `false` too when a `logs` directory cannot be read, or
+/// the walk reads more than `max_entries` entries or runs past `deadline`. A dangling symlink
+/// is left to [`reaches_no_orch_root`], which guards where it points. Hardlinks elsewhere are
+/// fine: `git clone --local` links the object files, which git never writes again.
+fn writes_in_place_stay_in_place(
+    git_dir: &Path,
+    common_dir: &Path,
+    max_entries: usize,
+    deadline: Instant,
+) -> bool {
+    let mut pending = Vec::new();
+    for dir in [git_dir, common_dir] {
+        match fs::metadata(dir.join("FETCH_HEAD")) {
+            Ok(meta) if meta.is_file() && meta.nlink() > 1 => return false,
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return false,
+        }
+        match dir.join("logs").canonicalize() {
+            Ok(logs) => pending.push(logs),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return false,
+        }
+    }
+    let mut walked = BTreeSet::new();
+    let mut entries = 0usize;
+    while let Some(dir) = pending.pop() {
+        if !walked.insert(dir.clone()) {
+            continue;
+        }
+        let Ok(list) = fs::read_dir(&dir) else {
+            return false;
+        };
+        for entry in list {
+            entries += 1;
+            if entries > max_entries || Instant::now() >= deadline {
+                return false;
+            }
+            let Ok(entry) = entry else {
+                return false;
+            };
+            match fs::metadata(entry.path()) {
+                Ok(meta) if meta.is_dir() => match entry.path().canonicalize() {
+                    Ok(real) => pending.push(real),
+                    Err(_) => return false,
+                },
+                Ok(meta) if meta.is_file() && meta.nlink() > 1 => return false,
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return false,
+            }
+        }
+    }
+    true
 }
 
 /// Most directory entries [`reaches_no_orch_root`] reads: far more than a git directory holds
@@ -551,9 +616,23 @@ fn owned_by_current_user(meta: &fs::Metadata) -> bool {
 
 /// Every Screen 0 git command only reads the person's folder: `--no-optional-locks` keeps
 /// `git status` from rewriting its index. `None` when git fails, runs past `limits.timeout` or
-/// prints past `limits.max_stdout` (see [`git::run`]).
+/// prints past `limits.max_stdout` (see [`git::run`]), or the hooks cannot be turned off.
 fn git_cmd(dir: &Path, args: &[&str], limits: Limits) -> Option<Vec<u8>> {
-    git::run(dir, args, screen0_opts(limits, &[]))
+    screen0_outcome(dir, args, limits, &[])?.ok()
+}
+
+/// A Screen 0 git command in the folder at `dir` ([`git::outcome`]), with every hook its
+/// config names turned off ([`hook_overrides`]) and `config` after that. `None` as for
+/// [`git::outcome`], and when the hooks cannot be listed or turned off.
+fn screen0_outcome(
+    dir: &Path,
+    args: &[&str],
+    limits: Limits,
+    config: &[String],
+) -> Option<Result<Vec<u8>, i32>> {
+    let hooks = hook_overrides(dir)?;
+    let config: Vec<&str> = hooks.iter().chain(config).map(String::as_str).collect();
+    git::outcome(dir, args, screen0_opts(limits, &config))
 }
 
 /// Screen 0 fetches nothing, so its git may use no transport and fetch no missing object. A
@@ -620,7 +699,7 @@ fn git_toplevel(dir: &Path) -> Option<PathBuf> {
 /// (no such ref), `None` when git fails in any other way, runs past its deadline or prints past
 /// its cap.
 fn git_lookup(dir: &Path, args: &[&str]) -> Option<Option<String>> {
-    match git::outcome(dir, args, screen0_opts(git::REF, &[]))? {
+    match screen0_outcome(dir, args, git::REF, &[])? {
         Ok(out) => Some(Some(String::from_utf8_lossy(&out).trim().to_owned())),
         Err(1) => Some(None),
         Err(_) => None,
@@ -658,7 +737,7 @@ fn git_default_branch(dir: &Path) -> Option<String> {
 
 /// `git config -z --includes <args>` in `dir` under [`git::REF`], for a `--get-regexp`: its
 /// stdout, empty when it exits 1 (no key matches), `None` when git fails in any other way, runs
-/// past its deadline or prints past its cap. Reading config runs nothing.
+/// past its deadline or prints past its cap. Reading config runs nothing, no hook either.
 fn config_listing(dir: &Path, args: &[&str]) -> Option<Vec<u8>> {
     let mut argv = vec!["config", "-z", "--includes"];
     argv.extend_from_slice(args);
@@ -693,6 +772,20 @@ fn is_partial_clone(dir: &Path) -> Option<bool> {
     )
 }
 
+/// The Screen 0 dirty count of the work tree at `dir` ([`git_dirty_files`] under
+/// [`git::STATUS`]), for everyone who counts the person's changes: it runs no program the
+/// folder names and writes nothing. `None` when unknown.
+pub(crate) fn dirty_files(dir: &Path) -> Option<i64> {
+    git_dirty_files(dir, git::STATUS)
+}
+
+/// Whether the config of the repository at `dir`, includes followed, defines any filter driver,
+/// whose smudge or process program a checkout would run; `None` when the drivers cannot be
+/// listed or named (see [`filter_overrides`]).
+pub(crate) fn defines_filter_driver(dir: &Path) -> Option<bool> {
+    filter_overrides(dir).map(|overrides| !overrides.is_empty())
+}
+
 /// Changed and untracked paths of the work tree; `None` (unknown) when `git status` fails,
 /// runs past `limits.timeout` or lists more than `limits.max_stdout` bytes, or when the filter
 /// drivers cannot be listed or turned off (see [`filter_overrides`]).
@@ -706,8 +799,7 @@ fn is_partial_clone(dir: &Path) -> Option<bool> {
 /// at another commit still counts, changes inside one do not.
 fn git_dirty_files(dir: &Path, limits: Limits) -> Option<i64> {
     let overrides = filter_overrides(dir)?;
-    let config: Vec<&str> = overrides.iter().map(String::as_str).collect();
-    let out = git::run(
+    let out = screen0_outcome(
         dir,
         &[
             "status",
@@ -716,8 +808,10 @@ fn git_dirty_files(dir: &Path, limits: Limits) -> Option<i64> {
             "--untracked-files=all",
             "--ignore-submodules=dirty",
         ],
-        screen0_opts(limits, &config),
-    )?;
+        limits,
+        &overrides,
+    )?
+    .ok()?;
     let mut count: i64 = 0;
     let mut iter = out.split(|&b| b == 0);
     while let Some(entry) = iter.next() {
@@ -741,32 +835,63 @@ fn git_dirty_files(dir: &Path, limits: Limits) -> Option<i64> {
 /// `filter.<d>.clean=` would too if that changed, and `filter.<d>.required=true` makes git fail
 /// rather than take a file's bytes unfiltered. Reading config runs nothing.
 ///
-/// `None` when the listing fails, runs past [`git::REF`], or names a driver that `-c` cannot
-/// carry: one with `=` (git splits `-c` at the first one) or not UTF-8. The driver keeps its
-/// case; only the section and variable names of a key are case-insensitive.
+/// `None` when the listing fails, runs past [`git::REF`] or prints past its cap, or names a
+/// driver that `-c` cannot carry (see [`subsections`]).
 fn filter_overrides(dir: &Path) -> Option<Vec<String>> {
     let out = config_listing(dir, &["--name-only", "--get-regexp", r"^filter\."])?;
-    let mut drivers = BTreeSet::new();
-    for key in out.split(|&b| b == 0).filter(|k| !k.is_empty()) {
-        // `filter.<driver>.<variable>`, the driver being everything between the first and the
-        // last dot; `filter.<variable>` names no driver.
-        let rest = std::str::from_utf8(key).ok()?.strip_prefix("filter.")?;
-        let Some((driver, _)) = rest.rsplit_once('.') else {
-            continue;
-        };
-        if driver.contains('=') {
-            return None;
-        }
-        drivers.insert(driver);
-    }
     Some(
-        drivers
+        subsections(&out, "filter")?
             .into_iter()
             .flat_map(|d| {
                 ["clean=", "process=", "required=true"].map(|v| format!("filter.{d}.{v}"))
             })
             .collect(),
     )
+}
+
+/// `-c` options that turn off every hook the folder's config names, includes followed: for
+/// each `hook.<name>.*` key, `hook.<name>.enabled=false`. Recent git (seen on 2.54 and 2.56)
+/// runs the `hook.<name>.command` of each hook on every `hook.<name>.event`
+/// (`reference-transaction` on each ref update, `post-merge`, `post-checkout`,
+/// `post-index-change`), besides the scripts in `core.hooksPath`, which the safety options
+/// point at `/dev/null` and which covers none of them; not every such git reads an event-wide
+/// `hook.<event>.enabled` (2.54 does not). A git without config hooks reads no `hook.*` key,
+/// so the options change nothing there. Reading config runs nothing.
+///
+/// `None` when the listing fails, runs past [`git::REF`] or prints past its cap, or names a
+/// hook that `-c` cannot carry (see [`subsections`]): every git that runs in the folder then
+/// fails, a check refuses it and a count is unknown.
+pub(crate) fn hook_overrides(dir: &Path) -> Option<Vec<String>> {
+    let out = config_listing(dir, &["--name-only", "--get-regexp", r"^hook\."])?;
+    Some(
+        subsections(&out, "hook")?
+            .into_iter()
+            .map(|name| format!("hook.{name}.enabled=false"))
+            .collect(),
+    )
+}
+
+/// The subsections of `section` that a `--name-only -z` listing of `<section>.*` keys names:
+/// in `<section>.<name>.<variable>`, everything between the first and the last dot, its case
+/// kept, as only the section and variable names of a key are case-insensitive;
+/// `<section>.<variable>` names none. `None` when a name cannot go into a `-c` option: one
+/// with `=` (git splits `-c` at the first one) or not UTF-8.
+fn subsections<'a>(listing: &'a [u8], section: &str) -> Option<BTreeSet<&'a str>> {
+    let mut names = BTreeSet::new();
+    for key in listing.split(|&b| b == 0).filter(|k| !k.is_empty()) {
+        let rest = std::str::from_utf8(key)
+            .ok()?
+            .strip_prefix(section)?
+            .strip_prefix('.')?;
+        let Some((name, _)) = rest.rsplit_once('.') else {
+            continue;
+        };
+        if name.contains('=') {
+            return None;
+        }
+        names.insert(name);
+    }
+    Some(names)
 }
 
 fn scan_project(dir: &Path) -> (Vec<String>, Vec<String>) {
@@ -2089,6 +2214,7 @@ mod tests {
         for case in [
             "env",
             "listing-exits-128",
+            "hook-listing-exits-128",
             "partial-listing-exits-128",
             "promisor-listing-exits-128",
         ] {
@@ -2132,7 +2258,7 @@ mod tests {
                 }
             }
             "listing-exits-128" => {
-                git::testing::fail_git(&fake, "--name-only --get-regexp", false);
+                git::testing::fail_git(&fake, "--get-regexp ^filter\\.", false);
                 let failing = inspect(path, &guard);
                 git::testing::heal_git(&fake);
                 assert_eq!(failing.kind, FolderKind::Git, "{failing:?}");
@@ -2143,6 +2269,14 @@ mod tests {
                 );
                 assert_eq!(failing.dirty_files, None, "{failing:?}");
                 assert_eq!(inspect(path, &guard).dirty_files, Some(0));
+            }
+            // No Screen 0 git runs while the hooks cannot be listed, so the folder is refused.
+            "hook-listing-exits-128" => {
+                git::testing::fail_git(&fake, "--get-regexp ^hook\\.", false);
+                let failing = inspect(path, &guard);
+                git::testing::heal_git(&fake);
+                assert_eq!(failing.kind, FolderKind::Refused, "{failing:?}");
+                assert_eq!(inspect(path, &guard).kind, FolderKind::Git);
             }
             // A partial clone is refused unless both listings say it is not one.
             "partial-listing-exits-128" | "promisor-listing-exits-128" => {
@@ -2221,6 +2355,55 @@ mod tests {
             }
         }
         eprintln!("{ran} of 2 spellings checked");
+    }
+
+    #[test]
+    fn refuses_a_hardlinked_fetch_head_or_reflog_but_not_hardlinked_objects() {
+        let tmp = tempfile::tempdir().unwrap();
+        let guard = guard_in(tmp.path());
+        let origin = tmp.path().join("origin");
+        committed_repo(&origin, &[("a.txt", "a\n")]);
+        let clone = tmp.path().join("clone");
+        let (origin_arg, clone_arg) = (origin.to_str().unwrap(), clone.to_str().unwrap());
+        run_git(
+            tmp.path(),
+            &["clone", "-q", "--local", origin_arg, clone_arg],
+        );
+        let objects = clone.join(".git/objects");
+        let linked = fs::read_dir(&objects)
+            .unwrap()
+            .filter_map(|dir| fs::read_dir(dir.unwrap().path()).ok())
+            .flatten()
+            .any(|object| object.unwrap().metadata().unwrap().nlink() > 1);
+        assert!(linked, "git clone --local made no hardlinked object");
+        let allowed = |repo: &Path| {
+            repository_still_allowed(repo, &guard)
+                && inspect(repo.to_str().unwrap(), &guard).kind == FolderKind::Git
+        };
+        assert!(allowed(&clone));
+        assert!(allowed(&origin));
+
+        let elsewhere = tmp.path().join("elsewhere");
+        fs::write(&elsewhere, "").unwrap();
+        let fetch_head = clone.join(".git/FETCH_HEAD");
+        fs::hard_link(&elsewhere, &fetch_head).unwrap();
+        assert!(!allowed(&clone));
+        // A symlink to such a file shares it as well.
+        fs::remove_file(&fetch_head).unwrap();
+        symlink(&elsewhere, &fetch_head).unwrap();
+        let other = tmp.path().join("other");
+        fs::hard_link(&elsewhere, &other).unwrap();
+        assert!(!allowed(&clone));
+        fs::remove_file(&fetch_head).unwrap();
+        fs::remove_file(&other).unwrap();
+        assert!(allowed(&clone));
+
+        let reflog = clone.join(".git/logs/refs/heads/main");
+        fs::remove_file(&elsewhere).unwrap();
+        fs::hard_link(&reflog, &elsewhere).unwrap();
+        assert!(!allowed(&clone));
+        fs::remove_file(&elsewhere).unwrap();
+        assert!(allowed(&clone));
     }
 
     #[test]
