@@ -780,6 +780,13 @@ impl Board {
         self
     }
 
+    /// Override the screen-lease renewal TTL (defaults to [`LEASE_TTL`]).
+    #[must_use]
+    pub fn with_lease_ttl(mut self, ttl: Duration) -> Self {
+        self.ttl = ttl;
+        self
+    }
+
     /// Attach a shared [`PeekStore`] served by `ux_query("peek")` and `ux_query("raw_log")`.
     #[must_use]
     pub fn with_peek_store(mut self, store: Arc<Mutex<PeekStore>>) -> Self {
