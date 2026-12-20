@@ -371,7 +371,8 @@ mod tests {
             &fake,
             "#!/bin/sh\nfor a in \"$@\"; do last=$a; done\n\
              if [ \"$last\" = version ]; then echo 'git version 2.45.0'; exit 0; fi\n\
-             printf '%s|%s|%s' \"$GIT_PAGER\" \"${GIT_ALLOW_PROTOCOL-unset}\" \"$LC_ALL\"\n",
+             printf '%s|%s|%s|%s' \"$GIT_PAGER\" \"${GIT_ALLOW_PROTOCOL-unset}\" \
+             \"${ORCH_STREAM_ONLY-unset}\" \"$LC_ALL\"\n",
         )
         .unwrap();
         fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
@@ -394,8 +395,22 @@ mod tests {
             })
             .unwrap()
         };
-        assert_eq!(env_of(&[]), "cat|unset|C");
-        let env = [("GIT_PAGER", "less"), ("GIT_ALLOW_PROTOCOL", "")];
-        assert_eq!(env_of(&env), "less||C");
+        // Whatever the runner sets for GIT_ALLOW_PROTOCOL (nothing, or an allowlist), a
+        // caller's empty value must replace it, as Screen 0 relies on.
+        let base_allow = git
+            .env(None, &[])
+            .into_iter()
+            .find(|(k, _)| k == "GIT_ALLOW_PROTOCOL")
+            .map_or_else(
+                || "unset".to_owned(),
+                |(_, v)| v.to_string_lossy().into_owned(),
+            );
+        assert_eq!(env_of(&[]), format!("cat|{base_allow}|unset|C"));
+        let env = [
+            ("GIT_PAGER", "less"),
+            ("GIT_ALLOW_PROTOCOL", ""),
+            ("ORCH_STREAM_ONLY", "1"),
+        ];
+        assert_eq!(env_of(&env), "less||1|C");
     }
 }
