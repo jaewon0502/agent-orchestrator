@@ -963,15 +963,22 @@ mod tests {
     }
 
     fn read_origin_head(l: &Lured, env: &[(&str, &str)]) -> GitResult {
+        // With lazy fetches turned back on, rev-parse writes the missing id to the
+        // `git fetch` it starts. When that fetch exits before reading it (a refused
+        // transport, the promisor's program), rev-parse can die of SIGPIPE instead of
+        // exiting 128. With them off, as every manager read runs, no fetch starts.
+        let lazy = env.contains(&("GIT_NO_LAZY_FETCH", "0"));
+        let ok: &[i32] = if lazy {
+            &[0, 1, 128, -libc::SIGPIPE]
+        } else {
+            &[0, 1, 128]
+        };
         l.git
             .run(
                 &["rev-parse", "--verify", "--quiet", "origin/HEAD^{commit}"],
                 &Run {
                     git_dir: Some(&l.repo),
-                    // On newer git (e.g. 2.56.1), refusing an `ext` lazy fetch can cause the
-                    // parent rev-parse to write to the closed child pipe and exit with SIGPIPE
-                    // (-13 / 141); the test judges refusal by `!l.marker.exists()` and stderr.
-                    ok: &[0, 1, 128, -13, 141],
+                    ok,
                     env,
                     ..Run::default()
                 },
