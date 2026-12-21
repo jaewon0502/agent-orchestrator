@@ -931,7 +931,11 @@ fn prepare(conn: &mut Connection, cx: &Context<'_>, goal: &Goal, now: f64) -> Re
     let repo = work::get_repo(conn, cx.repo)?.ok_or(Error::Invalid("unknown repository"))?;
     let request = SeedRequest {
         repo_id: cx.repo,
-        source_kind: s.folder.kind,
+        // A plain folder became a repository when the person chose `git_init` (§25.1).
+        source_kind: match s.folder.kind {
+            orch_contract::FolderKind::Plain => orch_contract::FolderKind::Git,
+            kind => kind,
+        },
         source_repo: Path::new(&repo.source_path),
         canonical_repo: Path::new(&repo.canonical_path),
         default_branch: &repo.default_branch,

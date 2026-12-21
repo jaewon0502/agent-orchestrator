@@ -66,6 +66,7 @@ use orch_engine::human::server::{HumanServer, PeerContext, ServerOptions, Stoppe
 use orch_engine::manager::Engine;
 use orch_engine::manager::apply;
 use orch_engine::manager::claim::Claim;
+use orch_engine::manager::live::Output;
 use orch_engine::manager::ports::{
     Check as EngineCheck, CheckResult, Checker, Clock, Judge, LiveJudge, Ports, Review, Verdict,
     Work, WorkResult, Worker, WorkerFailure,
@@ -86,6 +87,7 @@ use orch_engine::state::StatePaths;
 use orch_engine::uxview::EngineFacts;
 use orch_engine::uxview::doctor::{DoctorInputs, doctor_report, save_last_report};
 use orch_engine::uxview::peek::PeekStore;
+use orch_engine::uxview::peek::harness_event::{Event, EventBody};
 use orch_store::write::kv_set;
 use orch_tui::link::{EngineLink, LinkAccess, LinkError, ProofTarget, Sync};
 use serde_json::Value;
@@ -1301,6 +1303,25 @@ fn full_2alpha_mvp_flow_screen0_to_screen5_proof_landing_undo_hold_settings_doct
 #[derive(Default)]
 struct RecordingPool {
     started: Arc<Mutex<Vec<String>>>,
+    printed: Vec<(String, Output)>,
+}
+
+/// What a worker printed: a tool call and its account's use of one limit.
+fn worker_output() -> Output {
+    let body = |v| Event::new("claude", serde_json::from_value::<EventBody>(v).unwrap());
+    Output {
+        at: NOW + 1.0,
+        line: "raw worker line".into(),
+        events: vec![
+            body(serde_json::json!({
+                "event": "tool_use", "name": "Read", "input": {"file_path": "t.txt"},
+            })),
+            body(serde_json::json!({
+                "event": "rate_limit", "status": "allowed", "window": "five_hour",
+                "utilization": 0.4, "resets_at": NOW + 900.0,
+            })),
+        ],
+    }
 }
 
 impl Pool for RecordingPool {
@@ -1315,11 +1336,17 @@ impl Pool for RecordingPool {
             .lock()
             .unwrap()
             .push(claim.work().card.id.clone());
+        self.printed
+            .push((claim.work().attempt_id.to_owned(), worker_output()));
         Ok(())
     }
 
     fn try_join(&mut self) -> Option<Completion> {
         None
+    }
+
+    fn heard(&mut self) -> Vec<(String, Output)> {
+        std::mem::take(&mut self.printed)
     }
 }
 
@@ -1426,6 +1453,7 @@ fn resident_foreground_lease_loss_auto_pauses_and_recovery_resume_restores_dispa
     let started = Arc::new(Mutex::new(Vec::new()));
     let pool = RecordingPool {
         started: Arc::clone(&started),
+        printed: Vec::new(),
     };
     let sock = paths.human_socket();
     let stop_flag = Arc::new(AtomicBool::new(false));
@@ -1544,6 +1572,37 @@ fn resident_foreground_lease_loss_auto_pauses_and_recovery_resume_restores_dispa
     }
     let dispatched: BTreeSet<String> = started.lock().unwrap().iter().cloned().collect();
     assert!(dispatched.contains("C00001"));
+
+    // 4. What the worker prints reaches the screen: its activity, the limit it reports and the
+    //    timeline and raw log of its attempt.
+    let shown_deadline = Instant::now() + Duration::from_secs(5);
+    let attempt = loop {
+        let _ = link3.poll().unwrap();
+        let _ = link3.client_mut().renew_lease();
+        if let Some(s) = link3.snapshot()
+            && let Some(card) = s.cards.iter().find(|c| c.card_id == "C00001")
+            && let Some(line) = &card.activity
+            && line.object.as_ref().is_some_and(|o| o.text == "t.txt")
+            && s.limits
+                .iter()
+                .any(|l| l.account == "anthropic:subscription" && l.used_pct == Some(40.0))
+        {
+            assert_eq!(line.tool_calls, 1);
+            break card.attempt_id.clone().unwrap();
+        }
+        assert!(
+            Instant::now() < shown_deadline,
+            "the worker's output is not on the screen; latest={:?}",
+            link3.snapshot()
+        );
+        thread::sleep(Duration::from_millis(15));
+    };
+    let peek = link3.peek("C00001", &attempt, Instant::now()).unwrap();
+    assert_eq!(peek.view().entries.len(), 2);
+    assert_eq!(
+        link3.raw_log(&peek, 0).unwrap().lines[0].text,
+        "raw worker line"
+    );
 
     stop_flag.store(true, Ordering::Relaxed);
     ready_tx.join().unwrap();

@@ -33,6 +33,7 @@ type Enter = Box<dyn Fn(u32) -> Option<Box<dyn Send>> + Send>;
 /// Tells the supervisor, once, that the turn's init event passed the adapter's
 /// init check: the §17.3 "stable" signal (schedule._on_attempt_init).
 type Initialized = Box<dyn Fn() + Send>;
+type Heard = Box<dyn Fn(super::live::Output) + Send>;
 
 const PROBE_BUDGET: Duration = Duration::from_secs(30);
 const USAGE: &[&str] = &["usage", "--output-format", "json"];
@@ -107,6 +108,7 @@ pub struct Subscription<A, G> {
     observe: Observer<G>,
     enter: Option<Enter>,
     initialized: Option<Initialized>,
+    output: Option<Heard>,
     google: Option<Reservation>,
     consumed: bool,
 }
@@ -230,9 +232,22 @@ impl<A: WorkerAdapter, G> Subscription<A, G> {
             observe,
             enter: None,
             initialized: None,
+            output: None,
             google,
             consumed: false,
         }))
+    }
+
+    /// Whether a reserved Google seat is logged in, by the check each turn starts with. No
+    /// model is called. The operating system's Claude login has no such check: always `Ok`.
+    ///
+    /// # Errors
+    /// `LoginRequired` when no seat is logged in; `LimitReached` is a login without quota.
+    pub fn check_login(mut self) -> Result<()> {
+        match self.google.as_mut() {
+            Some(reserved) => self.session.authenticate(reserved, PROBE_BUDGET),
+            None => Ok(()),
+        }
     }
 
     /// Call `enter` with each turn's leader right after it spawns. Its guard
@@ -246,6 +261,13 @@ impl<A: WorkerAdapter, G> Subscription<A, G> {
     ) -> Self {
         self.enter = Some(Box::new(enter));
         self.initialized = Some(Box::new(initialized));
+        self
+    }
+
+    /// Hear each line of the turn once its own checks took it, on the turn's thread.
+    #[must_use]
+    pub fn with_output(mut self, heard: impl Fn(super::live::Output) + Send + 'static) -> Self {
+        self.output = Some(Box::new(heard));
         self
     }
 
@@ -313,6 +335,10 @@ impl<A: WorkerAdapter, G> Subscription<A, G> {
                 },
                 |line| {
                     stream.line(&run.adapter, &launch, line, &run.live)?;
+                    if let Some(heard) = &self.output {
+                        let events = run.adapter.parse_stdout_line(line);
+                        heard(super::live::Output::now(line, events));
+                    }
                     // Only an init that passed its check sets this (a failed
                     // or second one fails the turn); `seen` reports it once.
                     if stream.initialized

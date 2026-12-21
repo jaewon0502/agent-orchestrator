@@ -478,6 +478,24 @@ pub fn open_draft(
     })?)
 }
 
+/// The text of a new goal as it is kept, when `phase0_start` may take it with `attachments`.
+///
+/// # Errors
+/// [`SessionError::Invalid`] for an empty or oversized text or too many attachments.
+pub fn start_prompt(text: &str, attachments: &[AttachmentIn]) -> Result<String, SessionError> {
+    if text.trim().is_empty() || text.len() > MAX_INPUT_BYTES {
+        return Err(SessionError::Invalid("invalid goal prompt"));
+    }
+    if attachments.len() > MAX_ATTACHMENTS {
+        return Err(SessionError::Invalid("too many attachments"));
+    }
+    let clean_prompt = redact(&strip_controls(text));
+    if clean_prompt.trim().is_empty() {
+        return Err(SessionError::Invalid("invalid goal prompt"));
+    }
+    Ok(clean_prompt)
+}
+
 /// Start a new Phase 0 goal session (`ActionParams::Phase0Start`), persisting sanitized
 /// attachments (`0600`) under `state_root`, inserting `goals` + `phase0_sessions` in schema 4,
 /// and returning `(Phase0Session, PlaybookSelection)`.
@@ -502,16 +520,7 @@ pub fn start_session(
     if req.folder.kind == FolderKind::Refused {
         return Err(SessionError::FolderRefused);
     }
-    if req.text.trim().is_empty() || req.text.len() > MAX_INPUT_BYTES {
-        return Err(SessionError::Invalid("invalid goal prompt"));
-    }
-    if req.attachments.len() > MAX_ATTACHMENTS {
-        return Err(SessionError::Invalid("too many attachments"));
-    }
-    let clean_prompt = redact(&strip_controls(req.text));
-    if clean_prompt.trim().is_empty() {
-        return Err(SessionError::Invalid("invalid goal prompt"));
-    }
+    let clean_prompt = start_prompt(req.text, req.attachments)?;
 
     let att_slices: Vec<&str> = req.attachments.iter().map(|a| a.text.as_str()).collect();
     let selection = select_playbook(

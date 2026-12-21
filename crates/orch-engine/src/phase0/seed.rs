@@ -25,7 +25,7 @@ use crate::hex;
 
 const ZERO_OID: &str = "0000000000000000000000000000000000000000";
 /// Author and committer of the Seed commit, as `-c` options.
-const SEED_IDENTITY: &[&str] = &["user.name=orch", "user.email=orch@local"];
+pub(super) const SEED_IDENTITY: &[&str] = &["user.name=orch", "user.email=orch@local"];
 
 /// Inputs for Screen 2 deterministic repository seeding.
 #[derive(Clone, Copy, Debug)]

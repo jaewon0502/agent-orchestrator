@@ -13,6 +13,7 @@ use super::applied::{self, Config};
 use super::claim::{Claim, StopKind};
 use super::end_mark::EndMark;
 use super::engine::{CardCache, Engine, Error, Result};
+use super::live::{Live, Output};
 use super::places::Places;
 use super::planning::{self, Planner, Planning};
 use super::ports::{Clock, LiveJudge, Pump, WorkResult, WorkerFailure};
@@ -81,6 +82,12 @@ pub trait Pool {
     /// §17.3 "stable" signal. Until a new worker is stable for 30 s (or 2 minutes
     /// passed), the next admission waits.
     fn initialized(&mut self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// What the CLIs printed since the last call, by attempt and in order. A completion
+    /// [`Self::try_join`] gave has all of its output here at the next call.
+    fn heard(&mut self) -> Vec<(String, Output)> {
         Vec::new()
     }
 
@@ -205,6 +212,7 @@ pub struct Resident<'a, P> {
     /// joined before the lock goes.
     planning: Planning,
     proofs: Proofs,
+    live: Live,
     _lock: ManagerLock,
 }
 
@@ -465,6 +473,7 @@ impl<'a, P: Pool> Resident<'a, P> {
             groups: Groups::default(),
             planning: Planning::default(),
             proofs: Proofs::default(),
+            live: Live::default(),
             _lock: lock,
         })
     }
@@ -535,6 +544,15 @@ impl<'a, P: Pool> Resident<'a, P> {
         self.serve(opts, board)
     }
 
+    /// Keep `report` as the last one of `orch doctor` (§22.4), which the settings show.
+    ///
+    /// # Errors
+    /// A report outside the contract, or a database failure.
+    pub fn record_doctor(&mut self, report: &orch_contract::DoctorReport) -> Result<()> {
+        let now = self.clock.now();
+        crate::uxview::doctor::save_last_report(&mut self.conn, report, now).map_err(Error::Store)
+    }
+
     /// Return the live [`PeekStore`] attached to the human socket board, if serving.
     #[must_use]
     pub fn peek_store(&self) -> Option<Arc<Mutex<PeekStore>>> {
@@ -549,7 +567,9 @@ impl<'a, P: Pool> Resident<'a, P> {
     }
 
     fn serve(&mut self, opts: ServerOptions, board: Board) -> Result<()> {
-        let board = board.with_state_root(self.paths.root.clone());
+        let board = board
+            .with_state_root(self.paths.root.clone())
+            .with_repo(&self.repo);
         self.source_guard = board.folder_guard().clone();
         let now = self.clock.now();
         let (handler, desk) = Desk::pair_with(self.paths.stop_request(), epoch_now, board);
@@ -704,8 +724,13 @@ impl<'a, P: Pool> Resident<'a, P> {
         };
         let prev = humans.facts.lease;
         let run_mode = if humans.desk.board().control().is_some() {
-            crate::manager::apply::applied_config(&self.conn)
-                .map_or(humans.facts.modes.run_mode, |c| c.policy.run.mode)
+            crate::manager::apply::applied_config(&self.conn).map_or(
+                humans.facts.modes.run_mode,
+                |c| {
+                    humans.facts.quota_accounts = super::live::accounts(&c);
+                    c.policy.run.mode
+                },
+            )
         } else {
             humans.facts.modes.run_mode
         };
@@ -836,6 +861,7 @@ impl<'a, P: Pool> Resident<'a, P> {
             self.mark_full_stop();
         }
         self.stop_scoped()?;
+        self.hear(now);
         let (mut changed, collect_stopped) = self.collect()?;
         self.record_groups()?;
         self.share_groups();
@@ -952,6 +978,45 @@ impl<'a, P: Pool> Resident<'a, P> {
             self.share_groups();
         }
         Ok(if changed { Step::Progress } else { Step::Idle })
+    }
+
+    /// Pass on what the workers printed: their timeline, their activity and the limits they
+    /// report. None of it is needed to go on, so a failure here never stops a step.
+    fn hear(&mut self, now: f64) {
+        let outputs = self.pool.heard();
+        let Some(humans) = &self.humans else {
+            return;
+        };
+        let board = humans.desk.board();
+        let peek = board.peek_store();
+        for (id, output) in outputs {
+            let Some(work) = self.running.get(&id).map(|r| r.claim.work()) else {
+                continue;
+            };
+            {
+                let mut peek = peek.lock().unwrap_or_else(PoisonError::into_inner);
+                for event in &output.events {
+                    peek.record_event(&id, output.at, event);
+                }
+                if !output.line.is_empty() {
+                    peek.record_raw_chunk(&id, &output.line);
+                    peek.record_raw_chunk(&id, "\n");
+                }
+            }
+            self.live.heard(&work.card.id, &id, &output);
+            for seen in self.live.limits(&work.offering.limit_owner, &output) {
+                let _ = crate::quota::record_observation(&mut self.conn, &seen);
+            }
+        }
+        let running: Vec<_> = self
+            .running
+            .iter()
+            .map(|(id, r)| (r.claim.work(), id))
+            .collect();
+        let pairs = running
+            .iter()
+            .map(|(w, id)| (w.card.id.as_str(), id.as_str()));
+        board.emit_events(self.live.changes(pairs, now), now);
     }
 
     fn record_groups(&mut self) -> Result<()> {
@@ -1095,11 +1160,14 @@ impl<'a, P: Pool> Resident<'a, P> {
                     }
                 }
             }
+            // Its last lines, before the screens' timeline of it closes.
+            self.hear(self.clock.now());
             // A completed earlier generation cannot consume a current claim.
             let Some(running) = self.running.remove(&done.attempt_id) else {
                 continue;
             };
             self.places.gate.record_ended(&done.attempt_id);
+            self.live.finish(&done.card_id);
             if let Some(humans) = &self.humans {
                 humans
                     .desk
@@ -1406,6 +1474,7 @@ impl<'a, P: Pool> Resident<'a, P> {
                             .lock()
                             .unwrap_or_else(PoisonError::into_inner)
                             .start_attempt(&id, &card.id, None);
+                        self.live.start(&card.id, &id, self.clock.now());
                     }
                     self.running.insert(id, running);
                 }

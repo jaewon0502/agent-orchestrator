@@ -1621,6 +1621,44 @@ impl Canonical {
 }
 
 impl Git {
+    /// Makes an empty bare canonical repository at `canon` (an absolute path not there yet)
+    /// whose HEAD names `branch`: no template, mode 0700, reflogs on.
+    ///
+    /// # Errors
+    /// A missing parent directory, something at `canon`, or git failed.
+    pub fn init_canonical(&self, canon: &Path, branch: &str) -> Result<()> {
+        check_ref(&format!("refs/heads/{branch}"))?;
+        if canon.symlink_metadata().is_ok() {
+            return Err(io::Error::from(io::ErrorKind::AlreadyExists).into());
+        }
+        let parent = canon.parent().unwrap_or(Path::new("/")).to_path_buf();
+        if !parent.is_dir() {
+            return Err(Invalid::ParentMissing(parent).into());
+        }
+        let initial = format!("--initial-branch={branch}");
+        self.run(
+            &[
+                OsStr::new("init"),
+                OsStr::new("-q"),
+                OsStr::new("--bare"),
+                OsStr::new("--template="),
+                OsStr::new(&initial),
+                canon.as_os_str(),
+            ],
+            &Run::default(),
+        )?;
+        fs::set_permissions(canon, fs::Permissions::from_mode(0o700))?;
+        // Reflogs for refs/heads and refs/remotes, to recover main (§2.1).
+        self.run(
+            &["config", "core.logAllRefUpdates", "true"],
+            &Run {
+                git_dir: Some(canon),
+                ..Run::default()
+            },
+        )?;
+        Ok(())
+    }
+
     /// Creates the manager's bare canonical repository once (§2.1).
     ///
     /// Not `clone --mirror`: a mirror's fetch rule would overwrite the local branch with the
@@ -1662,31 +1700,7 @@ impl Git {
                 .into());
             }
         } else {
-            let parent = canon.parent().unwrap_or(Path::new("/")).to_path_buf();
-            if !parent.is_dir() {
-                return Err(Invalid::ParentMissing(parent).into());
-            }
-            let initial = format!("--initial-branch={branch}");
-            self.run(
-                &[
-                    OsStr::new("init"),
-                    OsStr::new("-q"),
-                    OsStr::new("--bare"),
-                    OsStr::new("--template="),
-                    OsStr::new(&initial),
-                    canon.as_os_str(),
-                ],
-                &Run::default(),
-            )?;
-            fs::set_permissions(&canon, fs::Permissions::from_mode(0o700))?;
-            // Reflogs for refs/heads and refs/remotes, to recover main (§2.1).
-            self.run(
-                &["config", "core.logAllRefUpdates", "true"],
-                &Run {
-                    git_dir: Some(&canon),
-                    ..Run::default()
-                },
-            )?;
+            self.init_canonical(&canon, branch)?;
         }
         let repo = Canonical::new(self.clone(), &canon);
         if repo.ref_value(&head)?.is_none() {

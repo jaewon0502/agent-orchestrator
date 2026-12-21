@@ -772,6 +772,70 @@ fn is_partial_clone(dir: &Path) -> Option<bool> {
     )
 }
 
+/// The top of the work tree `dir` is in, for a folder [`inspect`] called a Git repository.
+pub(crate) fn toplevel(dir: &Path) -> Option<PathBuf> {
+    git_toplevel(dir)?.canonicalize().ok()
+}
+
+/// Whether the repository at `dir` has a commit on its branch `branch`.
+pub(crate) fn has_branch(dir: &Path, branch: &str) -> bool {
+    let commit = format!("refs/heads/{branch}^{{commit}}");
+    let args = ["rev-parse", "--verify", "--quiet", &commit];
+    git_lookup(dir, &args).flatten().is_some()
+}
+
+/// Make the plain folder `dir` a repository whose one commit on `main` holds its files (§25.1
+/// `git_init`). `false` when git failed: the folder is then as it was.
+pub(crate) fn make_repository(dir: &Path) -> bool {
+    let dot_git = dir.join(".git");
+    if dot_git.symlink_metadata().is_ok() {
+        return false;
+    }
+    let opts = |limits, config| Opts {
+        limits,
+        read_only: false,
+        config,
+        env: SCREEN0_ENV,
+    };
+    let steps: [(&[&str], Opts<'_>); 3] = [
+        (
+            &["init", "-q", "--template=", "-b", "main"],
+            opts(git::PLUMBING, &[]),
+        ),
+        (&["add", "-A"], opts(git::WHOLE_REPO, &[])),
+        (
+            &["commit", "-q", "--allow-empty", "-m", "Start"],
+            opts(git::WHOLE_REPO, super::seed::SEED_IDENTITY),
+        ),
+    ];
+    let made = steps
+        .into_iter()
+        .all(|(args, opts)| git::run(dir, args, opts).is_some());
+    if !made {
+        let _ = fs::remove_dir_all(&dot_git);
+    }
+    made
+}
+
+/// Make a new empty folder in the plain folder `dir` for the project (§25.1 `subdir`).
+///
+/// # Errors
+/// It cannot be made, or every name is taken.
+pub(crate) fn make_subfolder(dir: &Path) -> std::io::Result<PathBuf> {
+    for n in 1..100 {
+        let name = match n {
+            1 => "orch-project".to_owned(),
+            n => format!("orch-project-{n}"),
+        };
+        match fs::create_dir(dir.join(&name)) {
+            Ok(()) => return Ok(dir.join(name)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::ErrorKind::AlreadyExists.into())
+}
+
 /// The Screen 0 dirty count of the work tree at `dir` ([`git_dirty_files`] under
 /// [`git::STATUS`]), for everyone who counts the person's changes: it runs no program the
 /// folder names and writes nothing. `None` when unknown.

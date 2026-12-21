@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use orch_contract::{
     ActionParams, ActionRequest, ActionResponse, ActionResult, ActionStatus, DisplayText, Expect,
     GoalPhase, MessageKey, MessageRef, Milestone, PlaybookKind, ProofArtifact, ProofBundle,
-    ProofKind, RunMode, Snapshot, TextOrigin,
+    ProofKind, RunMode, Snapshot, TargetRef, TextOrigin, ids::Kind,
 };
 use orch_engine::human::handler::Board;
 use orch_engine::phase0::proof::store_bundle;
@@ -63,11 +63,21 @@ impl Db {
     }
 
     fn act(&mut self, id: &str, params: ActionParams, version: Option<i64>) -> ActionResponse {
+        self.act_on(id, params, version, None)
+    }
+
+    fn act_on(
+        &mut self,
+        id: &str,
+        params: ActionParams,
+        version: Option<i64>,
+        target: Option<TargetRef>,
+    ) -> ActionResponse {
         let req = ActionRequest {
             request_id: id.into(),
             action: params.action(),
             item_id: None,
-            target: None,
+            target,
             params,
             expect: Expect {
                 snapshot_seq: None,
@@ -97,12 +107,26 @@ fn followup(goal: &str) -> ActionParams {
 }
 
 fn start(text: &str) -> ActionParams {
+    start_in(text, "here")
+}
+
+fn start_in(text: &str, folder_choice: &str) -> ActionParams {
     ActionParams::Phase0Start {
         text: text.into(),
         attachments: Vec::new(),
-        folder_choice: "here".into(),
+        folder_choice: folder_choice.into(),
         approval_mode: None,
     }
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .unwrap();
+    String::from_utf8(out.stdout).unwrap().trim().to_owned()
 }
 
 fn goal_of(r: &ActionResponse) -> String {
@@ -315,4 +339,63 @@ fn exit_choice_follows_the_run_mode_of_the_facts_without_a_policy() {
     assert_eq!(code(&db.act("e-1", pause(), None)), "bad_request");
     db.facts.modes.run_mode = RunMode::Foreground;
     assert_eq!(db.act("e-2", pause(), None).status, ActionStatus::Done);
+}
+
+#[test]
+fn a_plain_folder_starts_only_after_the_chosen_step_was_done() {
+    // `git_init`: the folder's files are the first commit of its new `main`.
+    let mut db = Db::new("done");
+    let source = db.dir.path().join("source");
+    fs::write(source.join("notes.txt"), "keep\n").unwrap();
+    for (id, text, choice) in [("p-1", "add search", "here"), ("p-2", "  ", "git_init")] {
+        let r = db.act(id, start_in(text, choice), None);
+        assert_ne!(r.status, ActionStatus::Done, "{choice}");
+        assert!(!source.join(".git").exists());
+    }
+    let r = db.act("p-3", start_in("add search", "git_init"), None);
+    assert_eq!(r.status, ActionStatus::Done, "{r:?}");
+    assert_eq!(git(&source, &["ls-files"]), "notes.txt");
+    assert_eq!(git(&source, &["rev-list", "--count", "main"]), "1");
+    assert_eq!(git(&source, &["status", "--porcelain"]), "");
+
+    // `subdir`: a new empty folder is the project, and the files around it stay as they are.
+    let mut db = Db::new("done");
+    let source = db.dir.path().join("source");
+    fs::write(source.join("notes.txt"), "keep\n").unwrap();
+    fs::create_dir(source.join("orch-project")).unwrap();
+    let r = db.act("p-4", start_in("add search", "subdir"), None);
+    assert_eq!(r.status, ActionStatus::Done, "{r:?}");
+    let made = source.join("orch-project-2");
+    assert!(made.is_dir() && !source.join(".git").exists());
+    let repo = orch_store::work::get_repo(&db.conn, "R1").unwrap().unwrap();
+    assert_eq!(Path::new(&repo.source_path), made);
+    let snap = db.snapshot();
+    assert_eq!(snap.phase0[0].folder.kind, orch_contract::FolderKind::Empty);
+}
+
+#[test]
+fn a_start_without_a_target_is_for_the_repository_the_manager_serves() {
+    let mut db = Db::new("done");
+    let other = db.dir.path().join("other");
+    fs::create_dir(&other).unwrap();
+    orch_store::write(&mut db.conn, |tx| {
+        tx.execute(
+            "INSERT INTO repos (id, source_path, canonical_path, default_branch, created_at) \
+             VALUES ('R2', ?1, '/can2', 'main', ?2)",
+            (other.to_str().unwrap(), NOW - 50.0),
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    db.board = Board::new()
+        .with_state_root(db.dir.path().join("state"))
+        .with_repo("R2");
+    let goal = goal_of(&db.act("r-1", start("add search"), None));
+    let row = orch_store::read::get_goal(&db.conn, &goal)
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.repo_id, "R2");
+    let elsewhere = TargetRef::new(Kind::Repo, "R1").unwrap();
+    let reply = db.act_on("r-2", start("add search"), None, Some(elsewhere));
+    assert_eq!(reply.status, ActionStatus::Rejected);
 }

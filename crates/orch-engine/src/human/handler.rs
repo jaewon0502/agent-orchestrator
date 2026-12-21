@@ -78,7 +78,10 @@ use crate::phase0::blueprint::{
 use crate::phase0::detect::{
     DetectInputs, build_detect_report, detect_platform, detect_terminal, valid_detect_report,
 };
-use crate::phase0::folder::{FolderGuard, dirty_files, inspect as inspect_folder};
+use crate::phase0::folder::{
+    FolderGuard, dirty_files, has_branch, inspect as inspect_folder, make_repository,
+    make_subfolder,
+};
 use crate::phase0::proof::{
     ProofSelector, ProofTextError, load_bundle as load_proof_bundle, load_proof_text,
     parse_artifact_id, proof_picture, valid_id as valid_proof_id,
@@ -86,7 +89,7 @@ use crate::phase0::proof::{
 use crate::phase0::session::{
     LaunchMode, SessionError, StartSessionRequest, answer_question, cancel_session,
     finish_questions, launch_goal, open_draft, prepare_back_to_blueprint, prepare_retry,
-    start_session,
+    start_prompt, start_session,
 };
 use crate::phase0::{drive, gate};
 use crate::policy::control::{ControlConfig, JUDGED_ROLES, RUBRIC_DIR};
@@ -260,6 +263,8 @@ pub struct Board {
     /// Optional installation state root used to read proof files (`proofs/<goal_id>/...`) for
     /// `ux_query("proof_text")`. Falls back to `db_path.parent()` when unset.
     state_root: Option<PathBuf>,
+    /// The repository the manager serves: where `phase0_start` without a target starts.
+    repo: Option<String>,
     /// Bounded in-memory attempt timeline and cleaned raw-log buffer served by
     /// `ux_query("peek")` and `ux_query("raw_log")`. Never hold `Board::feed` while locking this.
     peek_store: Arc<Mutex<PeekStore>>,
@@ -694,6 +699,7 @@ impl Default for Board {
                 home: std::env::var_os("HOME").map(PathBuf::from),
             },
             state_root: None,
+            repo: None,
             peek_store: Arc::new(Mutex::new(PeekStore::new())),
         }
     }
@@ -773,6 +779,13 @@ impl Board {
             self.folder_guard.forbidden_roots.push(root.clone());
         }
         self.state_root = Some(root);
+        self
+    }
+
+    /// Set the repository a `phase0_start` without a target starts in.
+    #[must_use]
+    pub fn with_repo(mut self, repo: &str) -> Self {
+        self.repo = Some(repo.to_owned());
         self
     }
 
@@ -1458,7 +1471,17 @@ impl Board {
             return Ok(refused(req));
         }
         let repo_id = if let Some(target) = &req.target {
+            // One manager works on one repository: a goal elsewhere would never move.
+            if self
+                .repo
+                .as_ref()
+                .is_some_and(|served| *served != target.id)
+            {
+                return Ok(refused(req));
+            }
             target.id.clone()
+        } else if let Some(repo) = &self.repo {
+            repo.clone()
         } else {
             let mut stmt = conn
                 .prepare("SELECT id FROM repos ORDER BY created_at ASC, id ASC LIMIT 1")
@@ -1482,7 +1505,39 @@ impl Board {
             None if attachments.is_empty() => PathBuf::from("."),
             None => return Err(()),
         };
-        let folder = inspect_folder(&repo.source_path, &self.folder_guard);
+        let mut folder = inspect_folder(&repo.source_path, &self.folder_guard);
+        // Checked first: a start that is refused changes nothing in the person's folder.
+        if let Err(err) = start_prompt(text, attachments) {
+            return map_session_error(req, err);
+        }
+        match (folder.kind, folder_choice) {
+            (FolderKind::Plain, "git_init") => {
+                if !make_repository(Path::new(&repo.source_path)) {
+                    return Ok(refused(req));
+                }
+            }
+            (FolderKind::Plain, "subdir") => {
+                // The canonical `main` of a repository that has one came from this folder.
+                if has_branch(Path::new(&repo.canonical_path), "main") {
+                    return Ok(refused(req));
+                }
+                let Ok(made) = make_subfolder(Path::new(&repo.source_path)) else {
+                    return Ok(refused(req));
+                };
+                let path = made.to_str().ok_or(())?;
+                orch_store::write(conn, |tx| {
+                    tx.execute(
+                        "UPDATE repos SET source_path = ?1 WHERE id = ?2",
+                        (path, &repo.id),
+                    )?;
+                    Ok(())
+                })
+                .map_err(drop)?;
+                folder = inspect_folder(path, &self.folder_guard);
+            }
+            (FolderKind::Plain, _) => return Ok(bad_request_response(req)),
+            _ => {}
+        }
         match start_session(
             conn,
             &root_path,

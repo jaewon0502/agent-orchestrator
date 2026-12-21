@@ -1,15 +1,21 @@
-//! Read an existing manager-owned CLI copy (cliver.py, §4.7). No discovery,
-//! probes, fallback to PATH, or changes to the manager's pin state.
+//! Manager-owned CLI copies (cliver.py, §4.7). [`resolve`] reads the current one: no
+//! discovery, probes, fallback to PATH, or changes to the pin state. [`pin`] makes the
+//! first one, of a version this build was tested with.
 
 use std::ffi::CString;
 use std::fs::{File, Metadata};
-use std::io::{self, Read};
+use std::io::{self, Read, Write as _};
 use std::os::fd::{AsRawFd, FromRawFd};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{
+    DirBuilderExt as _, MetadataExt, OpenOptionsExt as _, PermissionsExt as _,
+};
+use std::os::unix::process::CommandExt as _;
 use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use orch_harness::{WorkerAdapter, version};
-use serde_json::Value;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use super::ports::WorkerFailure::{self, Drift, Transient};
@@ -148,10 +154,230 @@ fn current(paths: &StatePaths, harness: &str, tested: &str) -> Result<PathBuf, W
     Ok(expected)
 }
 
+/// Why [`pin`] made no copy.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NoPin {
+    /// The CLI does not run, or prints no version.
+    Unusable,
+    /// Neither it nor an older build beside it is a version this build was tested with; the
+    /// installed version.
+    Untested(String),
+    /// Its files cannot be read, or the copy cannot be written.
+    Io,
+}
+
+/// How long a CLI may take to print its version.
+const VERSION_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The `X.Y.Z` that `exe --version` prints, with `env` set. `None` when it does not start,
+/// fails or takes too long.
+#[must_use]
+pub fn version_of(exe: &Path, env: &[(&str, &str)]) -> Option<String> {
+    let mut child = Command::new(exe)
+        .arg("--version")
+        .envs(env.iter().copied())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + VERSION_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+            _ => {
+                if let Ok(group) = i32::try_from(child.id()) {
+                    // SAFETY: the child leads this group and was not reaped, so the id is its.
+                    unsafe { libc::killpg(group, libc::SIGKILL) };
+                }
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+    // A process it left behind may hold the pipe open: read what is there and no more.
+    let stdout = child.stdout.take()?;
+    // SAFETY: the descriptor is open and owned by `stdout` through both calls.
+    unsafe {
+        let flags = libc::fcntl(stdout.as_raw_fd(), libc::F_GETFL);
+        libc::fcntl(stdout.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK);
+    }
+    let mut bytes = Vec::new();
+    let _ = stdout.take(4096).read_to_end(&mut bytes);
+    let version = version::parse_version(&String::from_utf8_lossy(&bytes))?;
+    status.success().then(|| version::version_text(version))
+}
+
+/// Pin a copy of the CLI `found` (as PATH names it) when the manager has no usable one, and
+/// give the pinned version. Claude Code updates itself and keeps older builds beside the new
+/// one: the newest tested one of those is taken when the installed one is not tested.
+///
+/// # Errors
+/// See [`NoPin`]; the pin state is then as it was.
+pub fn pin(
+    paths: &StatePaths,
+    adapter: &impl WorkerAdapter,
+    found: &Path,
+) -> Result<String, NoPin> {
+    let cap = adapter.capability();
+    pin_tested(
+        paths,
+        cap.harness,
+        cap.tested_versions,
+        cap.autoupdate_env,
+        found,
+    )
+}
+
+fn pin_tested(
+    paths: &StatePaths,
+    harness: &str,
+    tested: &str,
+    env: &[(&str, &str)],
+    found: &Path,
+) -> Result<String, NoPin> {
+    let dir = paths.root.join("cli").join(harness);
+    let state_path = dir.join("state.json");
+    if let Ok(exe) = current(paths, harness, tested) {
+        let version = exe.parent().and_then(Path::file_name);
+        return Ok(version.ok_or(NoPin::Io)?.to_string_lossy().into_owned());
+    }
+    let installed = version_of(found, env).ok_or(NoPin::Unusable)?;
+    let real = found.canonicalize().map_err(|_| NoPin::Io)?;
+    let is_tested = |v: &str| {
+        version::version_in_range(version::parse_version(v), tested).is_ok_and(|inside| inside)
+    };
+    let (version, source) = if is_tested(&installed) {
+        (installed, real)
+    } else {
+        older_builds(&real)
+            .into_iter()
+            .find(|(v, _)| is_tested(v))
+            .ok_or(NoPin::Untested(installed))?
+    };
+    let name = found
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| valid_name(n) && valid_name(harness))
+        .ok_or(NoPin::Unusable)?;
+    make_private(&dir)?;
+    // A state this version cannot read, such as one another tool is writing, stays as it is.
+    let mut state = match std::fs::read(&state_path) {
+        Ok(bytes) => serde_json::from_slice::<Value>(&bytes)
+            .ok()
+            .filter(|s| s["v"] == 1 && s["harness"] == harness && s["versions"].is_object())
+            .ok_or(NoPin::Io)?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            json!({"v": 1, "harness": harness, "current": null, "previous": null, "versions": {}})
+        }
+        Err(_) => return Err(NoPin::Io),
+    };
+    let known = &state["versions"][&version];
+    if !known["rejected"].is_null() || !known["stopped"].is_null() {
+        return Err(NoPin::Untested(version));
+    }
+    let stage = tempfile::Builder::new()
+        .prefix(".stage-")
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in(&dir)
+        .map_err(|_| NoPin::Io)?;
+    let staged = stage.path().join(name);
+    let sha256 = copy_exe(&source, &staged).map_err(|_| NoPin::Io)?;
+    // The copy itself must run: a script that needs the files around it does not.
+    if version_of(&staged, env).as_deref() != Some(version.as_str()) {
+        return Err(NoPin::Unusable);
+    }
+    let version_dir = dir.join(&version);
+    make_private(&version_dir)?;
+    let exe = version_dir.join(name);
+    std::fs::rename(&staged, &exe).map_err(|_| NoPin::Io)?;
+    let meta = exe.metadata().map_err(|_| NoPin::Io)?;
+    state["previous"] = Value::Null;
+    state["current"] = json!(version);
+    state["versions"][&version] = json!({
+        "mode": "copy",
+        "exe": exe.to_str().ok_or(NoPin::Io)?,
+        "source_path": source.to_str(),
+        "size": meta.len(),
+        "mtime_ns": mtime_ns(&meta).ok_or(NoPin::Io)?,
+        "sha256": sha256,
+        "how": "code_range",
+        "rejected": null,
+        "stopped": null,
+        "attempts": 0,
+    });
+    let mut file = tempfile::NamedTempFile::new_in(&dir).map_err(|_| NoPin::Io)?;
+    file.write_all(format!("{state:#}\n").as_bytes())
+        .and_then(|()| file.as_file().sync_all())
+        .map_err(|_| NoPin::Io)?;
+    file.persist(&state_path).map_err(|_| NoPin::Io)?;
+    current(paths, harness, tested).map_err(|_| NoPin::Io)?;
+    Ok(version)
+}
+
+/// The builds beside `real` when its installer names each file after its version, newest first.
+fn older_builds(real: &Path) -> Vec<(String, PathBuf)> {
+    let named = |path: &Path| {
+        let name = path.file_name()?.to_str()?;
+        let version = version::parse_version(name)?;
+        (version::version_text(version) == name).then_some(version)
+    };
+    let (Some(_), Some(dir)) = (named(real), real.parent()) else {
+        return Vec::new();
+    };
+    let mut builds: Vec<_> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.ok().map(|e| e.path()))
+        .filter(|path| path != real && path.is_file())
+        .filter_map(|path| Some((named(&path)?, path)))
+        .collect();
+    builds.sort_by_key(|b| std::cmp::Reverse(b.0));
+    builds
+        .into_iter()
+        .map(|(v, path)| (version::version_text(v), path))
+        .collect()
+}
+
+fn make_private(dir: &Path) -> Result<(), NoPin> {
+    match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            open_at(None, dir.to_str().ok_or(NoPin::Io)?, true)
+                .map(drop)
+                .map_err(|_| NoPin::Io)
+        }
+        Err(_) => Err(NoPin::Io),
+    }
+}
+
+/// Copy `source` to the new file `dest` (0700) and give the copy's `sha256:<hex>`.
+fn copy_exe(source: &Path, dest: &Path) -> io::Result<String> {
+    let mut from = File::open(source)?;
+    let mut to = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o700)
+        .open(dest)?;
+    let mut hash = Sha256::new();
+    let mut block = vec![0; 1024 * 1024];
+    loop {
+        let n = from.read(&mut block)?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&block[..n]);
+        to.write_all(&block[..n])?;
+    }
+    to.sync_all()?;
+    Ok(format!("sha256:{}", crate::hex::encode(&hash.finalize())))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
     use std::fs;
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
 
@@ -302,5 +528,80 @@ mod tests {
         }
         fs::hard_link(&pin.exe, pin.root.path().join("other")).unwrap();
         assert_eq!(pin.read(TESTED), Err(Drift));
+    }
+
+    /// A CLI that prints `version`, at `path`.
+    fn cli(path: &Path, version: &str) {
+        fs::write(path, format!("#!/bin/sh\necho '{version} (fake)'\n")).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn the_first_pin_is_a_tested_copy_that_stays() {
+        let root = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let base = root.path().canonicalize().unwrap();
+        let paths = StatePaths::new(&base);
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(base.join("cli"))
+            .unwrap();
+        let builds = base.join("versions");
+        fs::create_dir(&builds).unwrap();
+        let found = base.join("fake");
+        let pin = |tested| pin_tested(&paths, "fake", tested, &[], &found);
+
+        // The installed build is newer than the tested ones; the newest tested one is taken.
+        for v in ["1.2.1", "1.2.3", "1.4.0"] {
+            cli(&builds.join(v), v);
+        }
+        symlink(builds.join("1.4.0"), &found).unwrap();
+        assert_eq!(pin("==9.0.0"), Err(NoPin::Untested("1.4.0".into())));
+        assert_eq!(pin(TESTED), Ok("1.2.3".into()));
+        let exe = current(&paths, "fake", TESTED).unwrap();
+        assert_eq!(exe, base.join("cli/fake/1.2.3/fake"));
+
+        // An update of the installed CLI changes nothing about the copy.
+        fs::remove_dir_all(&builds).unwrap();
+        assert_eq!(pin(TESTED), Ok("1.2.3".into()));
+
+        // A damaged copy is made again; a version once rejected is not.
+        fs::remove_file(&found).unwrap();
+        cli(&found, "1.2.3");
+        fs::write(&exe, "#!/bin/sh\n").unwrap();
+        assert_eq!(pin(TESTED), Ok("1.2.3".into()));
+        let state = base.join("cli/fake/state.json");
+        let mut value: Value = serde_json::from_slice(&fs::read(&state).unwrap()).unwrap();
+        value["versions"]["1.2.3"]["rejected"] = json!("drift");
+        fs::write(&state, value.to_string()).unwrap();
+        assert_eq!(pin(TESTED), Err(NoPin::Untested("1.2.3".into())));
+    }
+
+    #[test]
+    fn a_cli_whose_copy_does_not_run_is_not_pinned() {
+        let root = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let base = root.path().canonicalize().unwrap();
+        let paths = StatePaths::new(&base);
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(base.join("cli"))
+            .unwrap();
+        let found = base.join("fake");
+        cli(&base.join("inner"), "1.2.3");
+        // It needs the file beside it.
+        fs::write(&found, "#!/bin/sh\nexec \"$(dirname \"$0\")/inner\"\n").unwrap();
+        fs::set_permissions(&found, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(version_of(&found, &[]).as_deref(), Some("1.2.3"));
+        assert_eq!(
+            pin_tested(&paths, "fake", TESTED, &[], &found),
+            Err(NoPin::Unusable)
+        );
+        assert!(!base.join("cli/fake/state.json").exists());
+        assert_eq!(version_of(&base.join("missing"), &[]), None);
     }
 }
