@@ -94,6 +94,9 @@ pub fn snapshot(
     let lease_lost_recovery = pause_info.is_some_and(|p| p.lease_lost)
         && engine_health.state == EngineState::Paused
         && engine_health.paused_reason.as_deref() == Some("lease_lost");
+    // A new manager goes on by itself with what the last one left (§26.6 U34); a stop or a
+    // pause has its own rows.
+    let resumed = engine_health.state == EngineState::Running;
     let has_v4 = orch_store::user_version(conn)? >= 4;
     // Every card's head, not its spec: counts and the merged window need no more, and only
     // the cards shown are read whole below.
@@ -149,7 +152,7 @@ pub fn snapshot(
             metas.get(g.id.as_str()).copied(),
             verify_share_actual(goal_v4.tokens.get(g.id.as_str())),
             goal_v4.m1_proofs.get(&g.id).is_some_and(passing),
-            lease_lost_recovery,
+            lease_lost_recovery || (resumed && facts.restarted_goals.contains(&g.id)),
             counts.get(g.id.as_str()).copied().unwrap_or_default(),
             facts,
             snap_briefings.latest_goal_briefings.get(&g.id).cloned(),
@@ -290,7 +293,7 @@ pub fn snapshot(
         held: count(&[CardState::Held]),
         waiting_human: i64::try_from(todo.decide_now.len()).unwrap_or(i64::MAX),
     };
-    let recovery = if lease_lost_recovery {
+    let recovery = if lease_lost_recovery || resumed {
         let interrupted_goals: Vec<String> = goal_rows
             .iter()
             .filter(|g| g.interrupted)
@@ -311,7 +314,7 @@ pub fn snapshot(
             Some(RecoveryBanner {
                 goal_ids: interrupted_goals,
                 cards_left,
-                cause: "lease_lost".to_owned(),
+                cause: if resumed { "restart" } else { "lease_lost" }.to_owned(),
             })
         }
     } else {
@@ -597,7 +600,7 @@ fn goal_row(
     meta: Option<&v4::GoalV4Meta>,
     actual_verify_share: Option<f64>,
     preview_ready: bool,
-    lease_lost_recovery: bool,
+    left_under_way: bool,
     cards: GoalCardCounts,
     facts: &EngineFacts,
     briefing_id: Option<String>,
@@ -618,7 +621,7 @@ fn goal_row(
         .and_then(|m| m.playbook.as_deref())
         .and_then(text_enum)
         .unwrap_or(PlaybookKind::Feature);
-    let interrupted = lease_lost_recovery
+    let interrupted = left_under_way
         && matches!(
             goal_phase,
             GoalPhase::Preparing | GoalPhase::Launching | GoalPhase::Running

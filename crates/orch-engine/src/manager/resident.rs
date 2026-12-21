@@ -553,7 +553,10 @@ impl<'a, P: Pool> Resident<'a, P> {
         self.source_guard = board.folder_guard().clone();
         let now = self.clock.now();
         let (handler, desk) = Desk::pair_with(self.paths.stop_request(), epoch_now, board);
-        let facts = EngineFacts::new(format!("run-{}-{now:.0}", std::process::id()), now);
+        let mut facts = EngineFacts::new(format!("run-{}-{now:.0}", std::process::id()), now);
+        if !held_back(&self.conn) {
+            facts.restarted_goals = under_way(&self.conn, &self.repo)?;
+        }
         desk.board()
             .publish(&self.conn, &facts, now)
             .map_err(|_| Error::Invalid("cannot read the human feed"))?;
@@ -736,6 +739,7 @@ impl<'a, P: Pool> Resident<'a, P> {
             Ok(wrote) => {
                 self.lease_loss_pause_pending = false;
                 humans.facts.lease = orch_contract::LeaseState::Lost;
+                humans.facts.restarted_goals.clear();
                 if wrote && orch_store::user_version(&self.conn).unwrap_or(0) >= 4 {
                     let since_at = (now - 86_400.0).max(0.0);
                     let _ = crate::uxview::briefing::generate_away_briefing(
@@ -761,6 +765,10 @@ impl<'a, P: Pool> Resident<'a, P> {
         let Some(humans) = self.humans.as_mut() else {
             return;
         };
+        // A person's own resume is no news about a restart.
+        if !humans.facts.restarted_goals.is_empty() && held_back(&self.conn) {
+            humans.facts.restarted_goals.clear();
+        }
         // A feed that cannot be read now is brought up to date after the next step.
         let _ = humans
             .desk
@@ -1433,6 +1441,28 @@ fn by_creation(cards: Arc<[Card]>) -> Arc<[Card]> {
     sorted.into()
 }
 
+/// Whether a stop or a pause keeps the manager from going on by itself.
+fn held_back(conn: &Connection) -> bool {
+    crate::control::paused(conn).unwrap_or(true)
+        || read::active_stops(conn).map_or(true, |stops| stops.iter().any(|s| s.scope == "all"))
+}
+
+/// The goals of `repo` that an earlier manager left between launch and their last merge.
+fn under_way(
+    conn: &Connection,
+    repo: &str,
+) -> std::result::Result<BTreeSet<String>, orch_store::StoreError> {
+    if orch_store::user_version(conn)? < 4 {
+        return Ok(BTreeSet::new());
+    }
+    let mut stmt = conn.prepare(
+        "SELECT id FROM goals WHERE repo_id = ?1 AND state = 'active' \
+         AND phase IN ('preparing', 'launching', 'running')",
+    )?;
+    let ids = stmt.query_map([repo], |r| r.get(0))?;
+    Ok(ids.collect::<std::result::Result<_, _>>()?)
+}
+
 /// A tick failure that concerns one card's git work, which the next tick retries or has
 /// already held, rather than the manager's own state.
 fn recoverable(error: &Error) -> bool {
@@ -2098,6 +2128,59 @@ pub(super) mod tests {
             104.0,
         )?);
         assert!(!crate::control::paused(&db)?);
+        Ok(())
+    }
+
+    /// U34: a goal the last manager left goes on by itself, and the screen says so. A pause
+    /// of a person is no restart to report.
+    #[test]
+    fn a_restart_names_the_goals_it_goes_on_with() -> Test {
+        let tmp = tempfile::tempdir()?;
+        let (paths, mut db) = startable(tmp.path())?;
+        orch_store::write(&mut db, |tx| {
+            orch_store::v4::set_goal_phase(tx, "G1", "running", 90.0)
+        })?;
+        let mut measure = roomy;
+        let mut resident = Resident::open(
+            &paths,
+            "R1",
+            Path::new("/usr/bin/python3"),
+            Seats::default(),
+            &mut measure,
+            &At,
+        )?;
+        resident.serve_humans(ServerOptions::new(Arc::new(|_| {
+            crate::human::server::PeerContext::new(
+                None,
+                crate::peercheck::PeerVerdict {
+                    level: crate::peercheck::PeerLevel::Operate,
+                    reasons: Vec::new(),
+                    agent: None,
+                },
+            )
+        })))?;
+        let facts = resident.humans.as_ref().ok_or("no screens")?.facts.clone();
+        let shown =
+            |db: &Connection| crate::uxview::snapshot(db, &facts, 100.0, &mut Default::default());
+        let snap = shown(&db)?;
+        let banner = snap.recovery.ok_or("no banner")?;
+        assert_eq!(
+            (banner.cause.as_str(), banner.goal_ids),
+            ("restart", vec!["G1".to_owned()])
+        );
+        assert!(
+            snap.goals
+                .iter()
+                .all(|g| g.interrupted == (g.goal_id == "G1"))
+        );
+        orch_store::write(&mut db, |tx| {
+            orch_store::write::kv_set(tx, "paused", &serde_json::json!({"since": 95.0}), 95.0)
+        })?;
+        assert_eq!(shown(&db)?.recovery, None);
+        // Once the person resumes, the restart is old news.
+        resident.publish();
+        let facts = &resident.humans.as_ref().ok_or("no screens")?.facts;
+        assert!(facts.restarted_goals.is_empty());
         Ok(())
     }
 
