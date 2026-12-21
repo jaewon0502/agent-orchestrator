@@ -8,7 +8,7 @@ use crate::state::StreamId;
 use orch_client::{ClientError, EngineClient};
 use orch_contract::{
     ActionKind, ActionParams, ActionRequest, ActionResponse, ActionStatus, ConfirmChallenge,
-    EngineState, LeaseState, RunMode, Snapshot, TodoItem,
+    EngineState, RunMode, Snapshot, TodoItem,
 };
 use serde_json::Value;
 use std::collections::VecDeque;
@@ -679,11 +679,14 @@ impl Lease {
         }
     }
 
+    // Renew the lease this connection acknowledged (§22.3, §27.6), never the
+    // snapshot's: that one describes any terminal and predates the acknowledgement
+    // until the feed reports it. The engine answers a renewal it does not owe with
+    // an error, which ends this connection.
     fn held<C: EngineClient>(link: &EngineLink<C>) -> bool {
         matches!(link.access(), LinkAccess::Operate { leased: true })
             && link.snapshot().is_some_and(|s| {
                 s.modes.run_mode == RunMode::Foreground
-                    && s.engine.lease == LeaseState::Held
                     // A full stop suspends work, not the connection awaiting
                     // human approval to resume it (§19.4, §27.6).
                     && s.engine.state != EngineState::Offline
@@ -728,6 +731,7 @@ impl Lease {
 mod tests {
     use super::*;
     use crate::state::ScreenState;
+    use orch_contract::LeaseState;
     use orch_mock::MockEngine;
     use std::cell::Cell;
     use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -1270,15 +1274,51 @@ mod tests {
     }
 
     #[test]
-    fn no_renewal_on_release_unattended_mode_or_incompatible_version() {
-        for condition in ["released", "lost", "unattended", "wrong-version", "offline"] {
+    fn the_lease_this_connection_holds_is_renewed_before_the_feed_shows_it() {
+        // The first snapshot is read before the subscription takes the lease, and a long
+        // engine step can delay the event that reports it.
+        for shown in [LeaseState::NotUsed, LeaseState::Released, LeaseState::Lost] {
+            let mut link = connected();
+            let mut s = link.snapshot().unwrap().clone();
+            s.engine.lease = shown;
+            link.state = Some(ScreenState::new(s));
+            let start = Tick::now();
+            let mut lease = Lease::new(&link, start);
+            assert!(lease.held);
+            let calls = Cell::new(0u32);
+            assert_eq!(
+                lease.step(
+                    &mut link,
+                    &mut |_| {
+                        calls.set(calls.get() + 1);
+                        Ok(())
+                    },
+                    || start.after(PERIOD)
+                ),
+                Ok(Sync::Events(0))
+            );
+            assert_eq!(calls.get(), 1);
+            // A renewal the engine does not owe ends the connection instead of keeping it.
+            assert_eq!(
+                lease.step(
+                    &mut link,
+                    &mut |_| Err(ClientError::Protocol("conflict".into())),
+                    || start.after(PERIOD * 2)
+                ),
+                Err(LinkError::Protocol)
+            );
+            assert!(link.snapshot().is_none());
+        }
+    }
+
+    #[test]
+    fn no_renewal_in_unattended_mode_offline_or_incompatible_version() {
+        for condition in ["unattended", "wrong-version", "offline"] {
             let mut link = connected();
             let start = Tick::now();
             let mut lease = Lease::new(&link, start);
             let mut s = link.snapshot().unwrap().clone();
             match condition {
-                "released" => s.engine.lease = LeaseState::Released,
-                "lost" => s.engine.lease = LeaseState::Lost,
                 "unattended" => s.modes.run_mode = RunMode::Unattended,
                 "wrong-version" => link.compatible = false,
                 _ => s.engine.state = EngineState::Offline,
@@ -1339,11 +1379,11 @@ mod tests {
         let start = Tick::now();
         let mut lease = Lease::new(&link, start);
         let held = link.snapshot().unwrap().clone();
-        let mut released = held.clone();
-        released.engine.lease = LeaseState::Released;
-        link.state = Some(ScreenState::new(released));
+        let mut unattended = held.clone();
+        unattended.modes.run_mode = RunMode::Unattended;
+        link.state = Some(ScreenState::new(unattended));
         lease
-            .step(&mut link, &mut |_| panic!("released"), || {
+            .step(&mut link, &mut |_| panic!("unattended"), || {
                 start.after(PERIOD)
             })
             .unwrap();
