@@ -1,10 +1,11 @@
 //! Manager-owned CLI copies (cliver.py, §4.7). [`resolve`] reads the current one: no
 //! discovery, probes, fallback to PATH, or changes to the pin state. [`pin`] makes the
-//! first one, of a version this build was tested with.
+//! first one, of a version this build was tested with or of a newer one that takes the flags the
+//! adapter needs.
 
 use std::ffi::CString;
 use std::fs::{File, Metadata};
-use std::io::{self, Read, Write as _};
+use std::io::{self, Read, Seek as _, Write as _};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::{
     DirBuilderExt as _, MetadataExt, OpenOptionsExt as _, PermissionsExt as _,
@@ -159,8 +160,8 @@ fn current(paths: &StatePaths, harness: &str, tested: &str) -> Result<PathBuf, W
 pub enum NoPin {
     /// The CLI does not run, or prints no version.
     Unusable,
-    /// Neither it nor an older build beside it is a version this build was tested with; the
-    /// installed version.
+    /// The installed version, when it cannot be taken: it is older than the tested ones, lacks
+    /// a flag orch needs, or was rejected before.
     Untested(String),
     /// Its files cannot be read, or the copy cannot be written.
     Io,
@@ -177,12 +178,41 @@ pub fn version_of(exe: &Path, env: &[(&str, &str)]) -> Option<String> {
 }
 
 fn version_within(exe: &Path, env: &[(&str, &str)], limit: Duration) -> Option<String> {
+    let version = version::parse_version(&printed(exe, "--version", env, limit)?)?;
+    Some(version::version_text(version))
+}
+
+/// Whether the option column of `exe --help` lists every one of `flags`.
+fn takes_flags(exe: &Path, flags: &[&str], env: &[(&str, &str)]) -> bool {
+    let help = printed(exe, "--help", env, VERSION_TIMEOUT).unwrap_or_default();
+    // A flag that a description only mentions is not one the CLI takes: an option's line
+    // starts with a dash, and its description comes after a gap.
+    let listed: Vec<&str> = help
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with('-'))
+        .flat_map(|line| {
+            line.split("  ")
+                .next()
+                .unwrap_or_default()
+                .split([',', ' ', '=', '['])
+        })
+        .collect();
+    flags.iter().all(|flag| listed.contains(flag))
+}
+
+/// What the free command `exe arg` prints on either stream (agy's help goes to stderr).
+/// `None` when it does not start, fails or takes too long.
+fn printed(exe: &Path, arg: &str, env: &[(&str, &str)], limit: Duration) -> Option<String> {
+    // A file, not a pipe: a long answer never blocks the CLI, and a process it leaves behind
+    // holds nothing open that is waited for.
+    let mut out = tempfile::tempfile().ok()?;
     let mut child = Command::new(exe)
-        .arg("--version")
+        .arg(arg)
         .envs(env.iter().copied())
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stdout(out.try_clone().ok()?)
+        .stderr(out.try_clone().ok()?)
         .process_group(0)
         .spawn()
         .ok()?;
@@ -201,17 +231,12 @@ fn version_within(exe: &Path, env: &[(&str, &str)], limit: Duration) -> Option<S
             }
         }
     };
-    // A process it left behind may hold the pipe open: read what is there and no more.
-    let stdout = child.stdout.take()?;
-    // SAFETY: the descriptor is open and owned by `stdout` through both calls.
-    unsafe {
-        let flags = libc::fcntl(stdout.as_raw_fd(), libc::F_GETFL);
-        libc::fcntl(stdout.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK);
-    }
     let mut bytes = Vec::new();
-    let _ = stdout.take(4096).read_to_end(&mut bytes);
-    let version = version::parse_version(&String::from_utf8_lossy(&bytes))?;
-    status.success().then(|| version::version_text(version))
+    out.rewind().ok()?;
+    out.take(MAX_STATE_BYTES).read_to_end(&mut bytes).ok()?;
+    status
+        .success()
+        .then(|| String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// What the first screen and `orch doctor` say of one adapter's CLI (§23.1).
@@ -268,7 +293,9 @@ fn look(
 
 /// Pin a copy of the CLI `found` (as PATH names it) when the manager has no usable one, and
 /// give the pinned version. Claude Code updates itself and keeps older builds beside the new
-/// one: the newest tested one of those is taken when the installed one is not tested.
+/// one: the newest tested one of those is taken when the installed one is not tested. Without
+/// one, an installed version above the tested range is taken when its `--help` lists every
+/// flag the adapter needs (§4.7, owner decision 2026-12-08).
 ///
 /// # Errors
 /// See [`NoPin`]; the pin state is then as it was.
@@ -282,6 +309,7 @@ pub fn pin(
         paths,
         cap.harness,
         cap.tested_versions,
+        cap.required_flags,
         cap.autoupdate_env,
         found,
     )
@@ -291,6 +319,7 @@ fn pin_tested(
     paths: &StatePaths,
     harness: &str,
     tested: &str,
+    flags: &[&str],
     env: &[(&str, &str)],
     found: &Path,
 ) -> Result<String, NoPin> {
@@ -305,13 +334,15 @@ fn pin_tested(
     let is_tested = |v: &str| {
         version::version_in_range(version::parse_version(v), tested).is_ok_and(|inside| inside)
     };
-    let (version, source) = if is_tested(&installed) {
-        (installed, real)
+    let older = || older_builds(&real).into_iter().find(|(v, _)| is_tested(v));
+    let (version, source, how) = if is_tested(&installed) {
+        (installed, real, "code_range")
+    } else if let Some((version, build)) = older() {
+        (version, build, "code_range")
+    } else if above(&installed, tested) {
+        (installed, real, "auto_free_check")
     } else {
-        older_builds(&real)
-            .into_iter()
-            .find(|(v, _)| is_tested(v))
-            .ok_or(NoPin::Untested(installed))?
+        return Err(NoPin::Untested(installed));
     };
     let name = found
         .file_name()
@@ -345,6 +376,10 @@ fn pin_tested(
     if version_of(&staged, env).as_deref() != Some(version.as_str()) {
         return Err(NoPin::Unusable);
     }
+    // The bytes that are kept are the ones checked.
+    if how == "auto_free_check" && !takes_flags(&staged, flags, env) {
+        return Err(NoPin::Untested(version));
+    }
     let version_dir = dir.join(&version);
     make_private(&version_dir)?;
     let exe = version_dir.join(name);
@@ -359,7 +394,8 @@ fn pin_tested(
         "size": meta.len(),
         "mtime_ns": mtime_ns(&meta).ok_or(NoPin::Io)?,
         "sha256": sha256,
-        "how": "code_range",
+        "how": how,
+        "promoted_at": utc_now().ok_or(NoPin::Io)?,
         "rejected": null,
         "stopped": null,
         "attempts": 0,
@@ -371,6 +407,38 @@ fn pin_tested(
     file.persist(&state_path).map_err(|_| NoPin::Io)?;
     current(paths, harness, tested).map_err(|_| NoPin::Io)?;
     Ok(version)
+}
+
+/// The time now as the reference records it, `2026-12-22T09:00:00Z`.
+fn utc_now() -> Option<String> {
+    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    let seconds = libc::time_t::try_from(since.ok()?.as_secs()).ok()?;
+    // SAFETY: `tm` is plain data, and both pointers are valid for the call.
+    let tm = unsafe {
+        let mut tm: libc::tm = std::mem::zeroed();
+        (!libc::gmtime_r(&seconds, &mut tm).is_null()).then_some(tm)
+    }?;
+    Some(format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+        tm.tm_year + 1900,
+        tm.tm_mon + 1,
+        tm.tm_mday,
+        tm.tm_hour,
+        tm.tm_min,
+        tm.tm_sec
+    ))
+}
+
+/// Whether `v` is newer than every version `tested` holds.
+fn above(v: &str, tested: &str) -> bool {
+    // At or past every bound: outside the range, that is past its upper end.
+    let newer = |clause: &str| {
+        let clause = clause.trim();
+        let bound = clause.trim_start_matches(['<', '>', '=']);
+        let at_least = format!(">={bound}");
+        version::version_in_range(version::parse_version(v), &at_least) == Ok(true)
+    };
+    version::parse_version(v).is_some() && tested.split(',').all(newer)
 }
 
 /// The builds beside `real` when its installer names each file after its version, newest first.
@@ -607,7 +675,7 @@ mod tests {
         let builds = base.join("versions");
         fs::create_dir(&builds).unwrap();
         let found = base.join("fake");
-        let pin = |tested| pin_tested(&paths, "fake", tested, &[], &found);
+        let pin = |tested| pin_tested(&paths, "fake", tested, &["--needed"], &[], &found);
 
         // The installed build is newer than the tested ones; the newest tested one is taken.
         for v in ["1.2.1", "1.2.3", "1.4.0"] {
@@ -636,6 +704,52 @@ mod tests {
     }
 
     #[test]
+    fn a_newer_cli_is_pinned_when_its_help_lists_the_needed_flags() {
+        let root = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let base = root.path().canonicalize().unwrap();
+        let paths = StatePaths::new(&base);
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(base.join("cli"))
+            .unwrap();
+        let found = base.join("fake");
+        let install = |version: &str, help: &str| {
+            let script = format!(
+                "#!/bin/sh\nif [ \"$1\" = --help ]; then\ncat >&2 <<'E'\n{help}\nE\nelse echo {version}; fi\n"
+            );
+            fs::write(&found, script).unwrap();
+            fs::set_permissions(&found, fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let pin = || pin_tested(&paths, "fake", TESTED, &["-p", "--model"], &[], &found);
+        let state = base.join("cli/fake/state.json");
+
+        let help = "Usage: fake\n  -p, --print      Print\n  --model <name>   A model";
+        // A flag that is gone, one only a description names, and an older version.
+        for (version, help) in [
+            ("1.4.0", "  -p, --print      Print"),
+            ("1.4.0", "  -p, --print      Print\n  --other  See --model"),
+            ("1.1.0", help),
+        ] {
+            install(version, help);
+            assert_eq!(pin(), Err(NoPin::Untested(version.into())));
+            assert!(!state.exists());
+        }
+        install("1.4.0", help);
+        assert_eq!(pin(), Ok("1.4.0".into()));
+        assert_eq!(
+            current(&paths, "fake", TESTED).unwrap(),
+            base.join("cli/fake/1.4.0/fake")
+        );
+        let value: Value = serde_json::from_slice(&fs::read(&state).unwrap()).unwrap();
+        let entry = &value["versions"]["1.4.0"];
+        assert_eq!(entry["how"], "auto_free_check");
+        assert_eq!(entry["promoted_at"].as_str().unwrap().len(), 20);
+    }
+
+    #[test]
     fn a_cli_whose_copy_does_not_run_is_not_pinned() {
         let root = tempfile::Builder::new()
             .permissions(fs::Permissions::from_mode(0o700))
@@ -654,7 +768,7 @@ mod tests {
         fs::set_permissions(&found, fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(version_of(&found, &[]).as_deref(), Some("1.2.3"));
         assert_eq!(
-            pin_tested(&paths, "fake", TESTED, &[], &found),
+            pin_tested(&paths, "fake", TESTED, &[], &[], &found),
             Err(NoPin::Unusable)
         );
         assert!(!base.join("cli/fake/state.json").exists());
