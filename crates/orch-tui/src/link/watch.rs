@@ -1412,6 +1412,14 @@ mod tests {
         events.recv_timeout(Duration::from_secs(3)).unwrap();
         assert_eq!(watch.latest().unwrap().seq, expected);
         resume.send(()).unwrap();
+        // Only the task holds the renewal and its sender, so the channel disconnects
+        // once the task has ended by itself. Wait for that, never for an unbounded join.
+        let ended = events.recv_timeout(LIMIT);
+        if ended != Err(mpsc::RecvTimeoutError::Disconnected) {
+            // Dropping the handle closes the mailbox and joins: no thread outlives the test.
+            drop(watch);
+            panic!("the watch must end itself after a failed renewal: {ended:?}");
+        }
         watch.task.take().unwrap().join().unwrap();
         assert_eq!(watch.latest().unwrap_err(), LinkError::Offline);
     }
