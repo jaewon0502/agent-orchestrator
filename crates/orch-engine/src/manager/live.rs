@@ -7,7 +7,7 @@ use std::sync::{Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use orch_contract::{ActivityVerb, DisplayText, LimitObservation, QuotaSource, UxEventBody};
-use orch_harness::event::{Event, EventBody};
+use orch_harness::event::{Event, EventBody, RateLimit, RateStatus};
 
 use crate::activity::ActivityTracker;
 use crate::policy::control::ControlConfig;
@@ -41,6 +41,29 @@ impl Output {
             line: line.to_owned(),
             events,
         }
+    }
+
+    /// The limits a CLI told only at the end of its turn: window, used share (0 to 1) and
+    /// reset (epoch seconds).
+    #[must_use]
+    pub fn limits(
+        harness: &str,
+        limits: impl IntoIterator<Item = (String, f64, Option<f64>)>,
+    ) -> Self {
+        let events = limits.into_iter().map(|(window, used, resets_at)| {
+            Event::new(
+                harness,
+                EventBody::RateLimit(RateLimit {
+                    status: RateStatus::Unknown,
+                    window: Some(window),
+                    resets_at,
+                    utilization: Some(used),
+                    overage_enabled: None,
+                    using_overage: None,
+                }),
+            )
+        });
+        Self::now("", events.collect())
     }
 }
 

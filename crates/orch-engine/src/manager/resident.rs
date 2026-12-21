@@ -544,13 +544,19 @@ impl<'a, P: Pool> Resident<'a, P> {
         self.serve(opts, board)
     }
 
-    /// Keep `report` as the last one of `orch doctor` (§22.4), which the settings show.
+    /// Make and keep the report of `orch doctor` (§22.4) for what was `found` on the machine,
+    /// as [`super::install::doctor`] does without a manager.
     ///
     /// # Errors
-    /// A report outside the contract, or a database failure.
-    pub fn record_doctor(&mut self, report: &orch_contract::DoctorReport) -> Result<()> {
+    /// A database failure.
+    pub fn record_doctor(
+        &mut self,
+        found: crate::uxview::doctor::DoctorInputs,
+        home: Option<&Path>,
+    ) -> Result<()> {
         let now = self.clock.now();
-        crate::uxview::doctor::save_last_report(&mut self.conn, report, now).map_err(Error::Store)
+        super::install::record_doctor(&mut self.conn, found, home, now)?;
+        Ok(())
     }
 
     /// Return the live [`PeekStore`] attached to the human socket board, if serving.

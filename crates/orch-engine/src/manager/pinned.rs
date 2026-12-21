@@ -173,6 +173,10 @@ const VERSION_TIMEOUT: Duration = Duration::from_secs(10);
 /// fails or takes too long.
 #[must_use]
 pub fn version_of(exe: &Path, env: &[(&str, &str)]) -> Option<String> {
+    version_within(exe, env, VERSION_TIMEOUT)
+}
+
+fn version_within(exe: &Path, env: &[(&str, &str)], limit: Duration) -> Option<String> {
     let mut child = Command::new(exe)
         .arg("--version")
         .envs(env.iter().copied())
@@ -182,7 +186,7 @@ pub fn version_of(exe: &Path, env: &[(&str, &str)]) -> Option<String> {
         .process_group(0)
         .spawn()
         .ok()?;
-    let deadline = Instant::now() + VERSION_TIMEOUT;
+    let deadline = Instant::now() + limit;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
@@ -208,6 +212,58 @@ pub fn version_of(exe: &Path, env: &[(&str, &str)]) -> Option<String> {
     let _ = stdout.take(4096).read_to_end(&mut bytes);
     let version = version::parse_version(&String::from_utf8_lossy(&bytes))?;
     status.success().then(|| version::version_text(version))
+}
+
+/// What the first screen and `orch doctor` say of one adapter's CLI (§23.1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Installed {
+    /// What the found CLI prints, within the detection's 3 s.
+    pub version: Option<String>,
+    /// The manager has a usable copy: it runs that one, whatever is installed.
+    pub pinned: bool,
+    /// The installed version is one this build was tested with.
+    pub tested: bool,
+}
+
+/// The versions of this adapter's CLI this build was tested with.
+#[must_use]
+pub fn tested_range(adapter: &impl WorkerAdapter) -> &'static str {
+    adapter.capability().tested_versions
+}
+
+/// Look at the CLI `found` of `adapter` and at the manager's copy. Nothing is written.
+#[must_use]
+pub fn installed(
+    paths: &StatePaths,
+    adapter: &impl WorkerAdapter,
+    found: Option<&Path>,
+) -> Installed {
+    let cap = adapter.capability();
+    look(
+        paths,
+        cap.harness,
+        cap.tested_versions,
+        cap.autoupdate_env,
+        found,
+    )
+}
+
+fn look(
+    paths: &StatePaths,
+    harness: &str,
+    tested: &str,
+    env: &[(&str, &str)],
+    found: Option<&Path>,
+) -> Installed {
+    let version = found.and_then(|exe| version_within(exe, env, Duration::from_secs(3)));
+    let in_range = version
+        .as_deref()
+        .is_some_and(|v| version::version_in_range(version::parse_version(v), tested) == Ok(true));
+    Installed {
+        version,
+        pinned: current(paths, harness, tested).is_ok(),
+        tested: in_range,
+    }
 }
 
 /// Pin a copy of the CLI `found` (as PATH names it) when the manager has no usable one, and
@@ -603,5 +659,31 @@ mod tests {
         );
         assert!(!base.join("cli/fake/state.json").exists());
         assert_eq!(version_of(&base.join("missing"), &[]), None);
+    }
+
+    #[test]
+    fn a_look_at_a_cli_tells_its_version_and_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = StatePaths::new(dir.path().join("state"));
+        let exe = dir.path().join("cli");
+        for (prints, version, tested) in [
+            ("1.2.9 (Fake)", Some("1.2.9"), true),
+            ("9.0.0", Some("9.0.0"), false),
+            ("no version", None, false),
+        ] {
+            std::fs::write(&exe, format!("#!/bin/sh\necho '{prints}'\n")).unwrap();
+            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let seen = look(&paths, "fake", TESTED, &[], Some(&exe));
+            assert_eq!(seen.version.as_deref(), version);
+            assert_eq!((seen.tested, seen.pinned), (tested, false));
+        }
+        assert!(!paths.root.exists());
+        // The manager's own copy is what counts when nothing is installed.
+        let pin = Pin::new();
+        let seen = look(&StatePaths::new(pin.root.path()), "fake", TESTED, &[], None);
+        assert_eq!(
+            (seen.version, seen.tested, seen.pinned),
+            (None, false, true)
+        );
     }
 }

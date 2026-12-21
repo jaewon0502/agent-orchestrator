@@ -10,15 +10,19 @@ use std::io;
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 
-use orch_contract::FolderKind;
+use orch_contract::{DoctorReport, FolderKind, PersonalSkill};
 use orch_store::work::{self, RepoRow};
 use orch_store::write::{IdKind, kv_set};
 
-use super::{Error, runtime};
+use super::apply::{self, ApplyFailure};
+use super::{Error, live, runtime};
 use crate::gitops::{Canonical, Git, GitOptions};
 use crate::phase0::folder::{self, FolderGuard};
 use crate::policy::init;
+use crate::router::Offering;
+use crate::skills;
 use crate::state::{StatePaths, root_owned_or_absent};
+use crate::uxview::doctor::{self, DoctorInputs};
 
 const MANAGER_GITCONFIG: &str = "\
 # Written by agent-orchestrator. Workers use this file as GIT_CONFIG_GLOBAL.
@@ -40,6 +44,8 @@ pub enum InstallError {
     NoCommit,
     /// None of the CLIs found can fill the roles.
     NoCli,
+    /// The control files are refused or cannot be read.
+    Control,
     Manager(Error),
 }
 
@@ -292,21 +298,118 @@ pub fn register(
     Ok(id)
 }
 
-/// Keep `report` as the last one of `orch doctor` (§22.4). `false` when a manager is running:
-/// only it writes then, and it makes its own report when it starts.
+/// Apply the control files of `dir` when none were applied before: on the first screen
+/// Enter is the confirmation (§23.1), later changes ask on a screen (§23.3). `false` when an
+/// earlier policy is in force.
+///
+/// # Errors
+/// Control files that are refused or unreadable, a running manager, or a database failure.
+pub fn apply_first(paths: &StatePaths, dir: &Path, now: f64) -> Result<bool> {
+    let (_lock, mut conn) = runtime::lock_state(paths)?;
+    if orch_store::policy::latest_policy_snapshot(&conn)?.is_some() {
+        return Ok(false);
+    }
+    let refused = |e| match e {
+        ApplyFailure::Store(e) => InstallError::Manager(Error::Store(e)),
+        _ => InstallError::Control,
+    };
+    let plan = apply::plan(&conn, dir).map_err(refused)?;
+    apply::apply(&mut conn, dir, &plan.hash, now).map_err(refused)?;
+    Ok(true)
+}
+
+/// Whether the installation's database is from the earlier Python release. The first manager
+/// start upgrades it, and that release cannot open it afterwards: ask the person first.
 ///
 /// # Errors
 /// A database failure.
-pub fn record_doctor(
-    paths: &StatePaths,
-    report: &orch_contract::DoctorReport,
-    now: f64,
-) -> Result<bool> {
-    let Ok((_lock, mut conn)) = runtime::lock_state(paths) else {
+pub fn needs_upgrade(paths: &StatePaths) -> Result<bool> {
+    if !paths.db().exists() {
         return Ok(false);
+    }
+    let conn = orch_store::open_read_only(paths.db())?;
+    let version = orch_store::user_version(&conn)?;
+    Ok((1..4).contains(&version))
+}
+
+/// The person's folder of the repository `id`.
+///
+/// # Errors
+/// A database failure.
+pub fn folder_of(paths: &StatePaths, id: &str) -> Result<Option<PathBuf>> {
+    let conn = orch_store::open_read_only(paths.db())?;
+    Ok(work::get_repo(&conn, id)?.map(|r| PathBuf::from(r.source_path)))
+}
+
+/// The offerings of the policy in force, none before the first apply or without an
+/// installation. It takes no lock.
+///
+/// # Errors
+/// A database failure.
+pub fn offerings(paths: &StatePaths) -> Result<Vec<Offering>> {
+    if !paths.db().exists() {
+        return Ok(Vec::new());
+    }
+    let conn = orch_store::open_read_only(paths.db())?;
+    Ok(apply::applied_config(&conn).map_or_else(Vec::new, |c| c.offerings()))
+}
+
+/// The report of `orch doctor` (§22.4) for what was `found` on the machine, with the limits
+/// seen last and the personal skills under `home`. It is kept for the settings and the
+/// skills are scanned again, unless a manager runs: only it writes then. A check makes no
+/// installation and upgrades none.
+///
+/// # Errors
+/// A database failure.
+pub fn doctor(
+    paths: &StatePaths,
+    found: DoctorInputs,
+    home: Option<&Path>,
+    now: f64,
+) -> Result<DoctorReport> {
+    if !paths.db().exists() {
+        return Ok(doctor::doctor_report(found));
+    }
+    if !needs_upgrade(paths)?
+        && let Ok((_lock, mut conn)) = runtime::lock_state(paths)
+    {
+        return Ok(record_doctor(&mut conn, found, home, now)?);
+    }
+    let conn = orch_store::open_read_only(paths.db())?;
+    let skills = skills::list_catalog(&conn)?;
+    Ok(doctor::doctor_report(with_store(
+        &conn, found, skills, now,
+    )?))
+}
+
+/// [`doctor`] on the manager's own connection.
+pub(super) fn record_doctor(
+    conn: &mut orch_store::Connection,
+    found: DoctorInputs,
+    home: Option<&Path>,
+    now: f64,
+) -> std::result::Result<DoctorReport, orch_store::StoreError> {
+    let skills = match home {
+        Some(home) => skills::sync_skills(conn, &skills::default_skill_roots(home), now)?,
+        None => skills::list_catalog(conn)?,
     };
-    crate::uxview::doctor::save_last_report(&mut conn, report, now)?;
-    Ok(true)
+    let report = doctor::doctor_report(with_store(conn, found, skills, now)?);
+    doctor::save_last_report(conn, &report, now)?;
+    Ok(report)
+}
+
+fn with_store(
+    conn: &orch_store::Connection,
+    found: DoctorInputs,
+    skills: Vec<PersonalSkill>,
+    now: f64,
+) -> std::result::Result<DoctorInputs, orch_store::StoreError> {
+    let accounts = apply::applied_config(conn).map_or_else(Vec::new, |c| live::accounts(&c));
+    Ok(DoctorInputs {
+        limits: crate::quota::derive_limit_rows(conn, &accounts, now)?,
+        skills,
+        ..found
+    })
 }
 
 #[cfg(test)]
@@ -526,21 +629,76 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn a_doctor_report_is_kept_unless_a_manager_runs() -> Test {
-        let place = place()?;
-        prepare(&place.paths, &place.config).unwrap();
-        let report: orch_contract::DoctorReport = serde_json::from_value(serde_json::json!({
+    fn machine() -> DoctorInputs {
+        serde_json::from_value::<DoctorReport>(serde_json::json!({
             "at": 5.0, "clis": [], "git_ok": true, "limits": [], "skills": [],
             "docker": {"installed": false, "running": false, "version": null, "memory_gib": null},
             "idle_rules": [], "findings": [],
-        }))?;
-        assert!(record_doctor(&place.paths, &report, 6.0).unwrap());
-        let conn = orch_store::open_read_only(place.paths.db())?;
-        let kept = crate::uxview::doctor::load_last_report(&conn)?;
-        assert_eq!(kept, Some(report.clone()));
-        let _manager = runtime::lock_state(&place.paths).unwrap();
-        assert!(!record_doctor(&place.paths, &report, 7.0).unwrap());
+        }))
+        .map(|r| DoctorInputs {
+            at: r.at,
+            clis: r.clis,
+            docker: r.docker,
+            git_ok: r.git_ok,
+            loose_secret_accounts: Vec::new(),
+            limits: r.limits,
+            skills: r.skills,
+            idle_rules: r.idle_rules,
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn the_first_control_files_apply_once_and_doctor_shows_their_accounts() -> Test {
+        let p = place()?;
+        prepare(&p.paths, &p.config).unwrap();
+        let dir = p.config.join("control");
+        assert!(offerings(&p.paths).unwrap().is_empty());
+        assert!(matches!(
+            apply_first(&p.paths, &dir, 1.0),
+            Err(InstallError::Control)
+        ));
+        let claude = Found {
+            claude: true,
+            ..Found::default()
+        };
+        write_control(&dir, &claude).unwrap();
+        assert!(apply_first(&p.paths, &dir, 2.0).unwrap());
+        assert!(!offerings(&p.paths).unwrap().is_empty());
+        // A later change is not the first screen's to confirm.
+        fs::write(dir.join("policy.toml"), "[ui]\nlocale = \"en\"\n")?;
+        assert!(!apply_first(&p.paths, &dir, 3.0).unwrap());
+
+        let report = doctor(&p.paths, machine(), None, 6.0).unwrap();
+        let accounts: Vec<_> = report.limits.iter().map(|l| l.account.as_str()).collect();
+        assert_eq!(accounts, ["anthropic:subscription"]);
+        let conn = orch_store::open_read_only(p.paths.db())?;
+        assert_eq!(doctor::load_last_report(&conn)?, Some(report));
+
+        // No check upgrades an older installation, or makes one.
+        let old = StatePaths::new(p.base.join("old"));
+        private_dir(&old.root).unwrap();
+        doctor(&old, machine(), None, 6.0).unwrap();
+        assert!(!old.db().exists());
+        orch_store::migrate_to(&mut orch_store::open(old.db())?, 3)?;
+        assert!(needs_upgrade(&old).unwrap());
+        doctor(&old, machine(), None, 6.0).unwrap();
+        assert!(needs_upgrade(&old).unwrap());
+
+        // A running manager is the only writer: the report is made, not kept.
+        let _manager = runtime::lock_state(&p.paths).unwrap();
+        let shown = doctor(
+            &p.paths,
+            DoctorInputs {
+                at: 7.0,
+                ..machine()
+            },
+            None,
+            7.0,
+        )
+        .unwrap();
+        assert_eq!(shown.at, 7.0);
+        assert_eq!(doctor::load_last_report(&conn)?.map(|r| r.at), Some(5.0));
         Ok(())
     }
 }
