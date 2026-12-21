@@ -334,7 +334,7 @@ pub fn snapshot(
         unread_briefings: super::briefing::unread_count(&snap_briefings.unread),
     };
     fit_wire_limit(&mut snap)?;
-    todo::stamp_board(&mut snap.todo, versions);
+    todo::stamp_board(conn, &mut snap.todo, versions)?;
     Ok(snap)
 }
 

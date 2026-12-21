@@ -17,6 +17,7 @@ use orch_contract::{
 };
 use orch_store::notices::Notice;
 use orch_store::read::{CardRow, StopRow};
+use orch_store::{Connection, StoreError};
 use sha2::{Digest, Sha256};
 
 use super::{PendingApply, shown};
@@ -53,10 +54,27 @@ impl TodoVersions {
     }
 }
 
-pub(super) fn stamp_board(board: &mut TodoBoard, versions: &mut TodoVersions) {
+/// Give every row its version, then leave out the `fyi` rows a person dismissed
+/// (`todo_dismiss`, §27.5) at that version or a later one. A row that changes afterwards has
+/// a higher version and shows again. A new run counts versions from 1, so there a row
+/// dismissed at a higher version stays hidden until its count passes that version.
+pub(super) fn stamp_board(
+    conn: &Connection,
+    board: &mut TodoBoard,
+    versions: &mut TodoVersions,
+) -> Result<(), StoreError> {
     for item in board.decide_now.iter_mut().chain(&mut board.fyi) {
         versions.stamp_in_place(item);
     }
+    let mut kept = Vec::with_capacity(board.fyi.len());
+    for item in board.fyi.drain(..) {
+        let dismissed = orch_store::v4::todo_dismissed_version(conn, &item.item_id)?;
+        if !dismissed.is_some_and(|v| u64::try_from(item.version).is_ok_and(|now| now <= v)) {
+            kept.push(item);
+        }
+    }
+    board.fyi = kept;
+    Ok(())
 }
 
 /// A held card that gets a row, with what its title says.

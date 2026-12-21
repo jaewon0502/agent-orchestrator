@@ -415,6 +415,45 @@ pub fn load_proof_text(
     ))
 }
 
+/// The absolute path of a picture proof for `proof_open` (§27.5): a regular `png` or `jpg`
+/// file reached without a symlink under `<state_root>/proofs/<goal_id>/`. Text proofs go
+/// through [`load_proof_text`], and nothing an OS viewer could run is ever named.
+///
+/// # Errors
+/// [`ProofTextError::NotText`] when the artifact is no such picture (or the id is malformed),
+/// [`ProofTextError::NotFound`] when it or its file is missing, or a SQLite failure.
+pub fn proof_picture(
+    conn: &Connection,
+    state_root: &Path,
+    artifact_id: &str,
+) -> Result<PathBuf, ProofTextError> {
+    let Some(row_id) = parse_artifact_id(artifact_id) else {
+        return Err(ProofTextError::NotText);
+    };
+    if orch_store::user_version(conn)? < 4 {
+        return Err(ProofTextError::NotFound);
+    }
+    let Some(row) = load_artifact_text_row(conn, row_id)? else {
+        return Err(ProofTextError::NotFound);
+    };
+    let picture = |file: &str| {
+        Path::new(file)
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| ["png", "jpg", "jpeg"].contains(&e.to_ascii_lowercase().as_str()))
+    };
+    let file = row.file.ok_or(ProofTextError::NotFound)?;
+    if parse_enum::<ProofKind>(&row.kind) != Some(ProofKind::Screenshot) || !picture(&file) {
+        return Err(ProofTextError::NotText);
+    }
+    if !valid_goal_proof_file(&row.goal_id, &file)
+        || read_safe_proof_file(state_root, &file, 0).is_none()
+    {
+        return Err(ProofTextError::NotFound);
+    }
+    Ok(state_root.join(file))
+}
+
 /// Outcome of running a batch of CLI proof steps (`ProofKind::CliTranscript`) and storing
 /// their [`ProofBundle`] in schema 4 `proof_bundles` / `proof_artifacts`.
 #[derive(Clone, Debug, PartialEq)]
