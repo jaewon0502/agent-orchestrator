@@ -202,6 +202,11 @@ struct Lease {
     holder: Option<(u64, Instant)>,
     next: u64,
     state: Option<LeaseState>,
+    /// The holder's stream ended without an exit choice: another screen may take over at
+    /// once, else the lease is lost when it runs out (§22.3).
+    left: bool,
+    /// A person chose how to leave (`exit_choice`): the end of the stream releases the lease.
+    let_go: bool,
 }
 
 /// Callback invoked by `ActionParams::CliRecheck` to probe a single CLI harness.
@@ -3027,9 +3032,11 @@ impl Board {
     fn take_lease(&self) -> Result<u64, WireError> {
         let mut lease = lock(&self.lease);
         let now = Instant::now();
-        if lease.holder.is_some_and(|(_, until)| until > now) {
+        if !lease.left && lease.holder.is_some_and(|(_, until)| until > now) {
             return Err(WireError::new(ErrorCode::Conflict));
         }
+        lease.left = false;
+        lease.let_go = false;
         lease.next += 1;
         let id = lease.next;
         lease.holder = Some((id, now + self.ttl));
@@ -3056,10 +3063,20 @@ impl Board {
 
     fn release_lease(&self, id: u64) {
         let mut lease = lock(&self.lease);
-        if lease.holder.is_some_and(|(held, _)| held == id) {
+        if !lease.holder.is_some_and(|(held, _)| held == id) {
+            return;
+        }
+        if lease.let_go {
             lease.holder = None;
             lease.state = Some(LeaseState::Released);
+        } else {
+            lease.left = true;
         }
+    }
+
+    /// The person chose how to leave the screen that holds the lease.
+    fn let_go(&self) {
+        lock(&self.lease).let_go = true;
     }
 }
 
@@ -3160,8 +3177,18 @@ impl EngineHandler {
                 None => Err(WireError::new(ErrorCode::Busy)),
             };
         }
-        self.forward(req, self.human_wait)
-            .unwrap_or_else(|| Err(WireError::new(ErrorCode::Busy)))
+        let leaving = matches!(req.params, ActionParams::ExitChoice { .. });
+        let answer = self
+            .forward(req, self.human_wait)
+            .unwrap_or_else(|| Err(WireError::new(ErrorCode::Busy)));
+        if leaving
+            && answer
+                .as_ref()
+                .is_ok_and(|a| a.status == ActionStatus::Done)
+        {
+            self.board.let_go();
+        }
+        answer
     }
 }
 
@@ -7334,7 +7361,17 @@ mod tests {
         let mut watching = handler.subscribe(None, false, &peer()).unwrap();
         assert!(!watching.renew_lease());
         assert!(held.renew_lease());
+        // A closed terminal is no choice to go on in the background: another screen may take
+        // over at once, else the lease is lost.
         drop(held);
+        assert_eq!(board.lease_state(), LeaseState::Held);
+        let next = handler.subscribe(None, true, &peer()).unwrap();
+        drop(next);
+        std::thread::sleep(SHORT * 2);
+        assert_eq!(board.lease_state(), LeaseState::Lost);
+        let leaving = handler.subscribe(None, true, &peer()).unwrap();
+        board.let_go();
+        drop(leaving);
         assert_eq!(board.lease_state(), LeaseState::Released);
         let mut lapsing = handler.subscribe(None, true, &peer()).unwrap();
         std::thread::sleep(SHORT * 2);

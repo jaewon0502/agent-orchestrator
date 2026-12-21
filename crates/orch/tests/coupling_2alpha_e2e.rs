@@ -26,7 +26,7 @@
 //!    - Control settings (`settings`, `settings_set`) & `doctor` query.
 //!
 //! 2. `resident_foreground_lease_loss_auto_pauses_and_recovery_resume_restores_dispatch`:
-//!    - Real `Resident::open` + `serve_humans_with_board(Board::reading(...).with_lease_ttl(80ms))`
+//!    - Real `Resident::open` + `serve_humans_with_board(Board::reading(...).with_lease_ttl(2s))`
 //!      + `set_run_mode(RunMode::Foreground)`
 //!    - Real `EngineLink<SocketClient>` takes a foreground screen lease and drops; lease expires
 //!      to `LeaseState::Lost` -> `Resident::step` durably pauses (`paused_reason = "lease_lost"`),
@@ -1480,7 +1480,7 @@ fn resident_foreground_lease_loss_auto_pauses_and_recovery_resume_restores_dispa
             let mut resident =
                 Resident::open(&paths_mgr, "R1", &python, pool, &mut measure, &clock).unwrap();
             let board = Board::reading(ctrl_mgr, Some("en_US.UTF-8".to_owned()))
-                .with_lease_ttl(Duration::from_millis(250));
+                .with_lease_ttl(Duration::from_secs(2));
             resident
                 .serve_humans_with_board(allow_all_opts(), board)
                 .unwrap();
@@ -1499,13 +1499,14 @@ fn resident_foreground_lease_loss_auto_pauses_and_recovery_resume_restores_dispa
     };
 
     // 1. First foreground screen connects and holds the real screen lease, then stops renewing
-    //    (simulating a hung/frozen foreground TUI) so the 150ms lease TTL genuinely expires.
+    //    (simulating a hung/frozen foreground TUI) so the lease genuinely expires. The TTL is
+    //    longer than a client takes to connect again, as the real 15 s are.
     let mut link1 = connect_screen(&sock, true);
     assert!(link1.client_mut().has_lease());
 
-    // 2. Wait past the 250ms TTL so the foreground lease genuinely expires (`LeaseState::Lost`),
+    // 2. Wait past the TTL so the foreground lease genuinely expires (`LeaseState::Lost`),
     //    then enable `Resident::step` — Resident must auto-pause and block dispatching C00001.
-    thread::sleep(Duration::from_millis(340));
+    thread::sleep(Duration::from_millis(2100));
     step_gate.store(true, Ordering::Release);
     drop(link1);
 
