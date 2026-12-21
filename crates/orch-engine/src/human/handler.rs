@@ -39,13 +39,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use orch_contract::ids::{Kind, parse_canonical_id, parse_id};
 use orch_contract::{
-    ActionError, ActionParams, ActionRequest, ActionResponse, ActionResult, ActionStatus,
-    AnswerChoice, ApprovalMode, AttachmentIn, Banner, BlueprintRef, Briefing, CliDetect,
-    ConfirmState, DetectReport, DisplayText, DockerDetect, DoctorReport, FolderInfo, FolderKind,
-    JudgeDiversity, LandingStateKind, LandingTarget, LeaseState, Locale, MessageKey, MessageRef,
-    Milestone, OrchestrationView, PersonalSkill, PlanPreview, PlaybookKind, RoleRouteView,
-    RouteOption, RunMode, Scalar, SettingChange, SettingsView, TargetRef, TextOrigin, UxEvent,
-    UxEventBody,
+    ActionParams, ActionRequest, ActionResponse, ActionResult, ActionStatus, AnswerChoice,
+    ApprovalMode, AttachmentIn, Banner, BlueprintRef, Briefing, CliDetect, ConfirmState,
+    DetectReport, DisplayText, DockerDetect, DoctorReport, FolderInfo, FolderKind, JudgeDiversity,
+    LandingStateKind, LandingTarget, LeaseState, Locale, MessageKey, MessageRef, Milestone,
+    OrchestrationView, PersonalSkill, PlanPreview, PlaybookKind, RoleRouteView, RouteOption,
+    RunMode, Scalar, SettingChange, SettingsView, TargetRef, TextOrigin, TodoKind, UxEvent,
+    UxEventBody, Violation,
 };
 use orch_store::Connection;
 use serde_json::{Map, Value};
@@ -78,6 +78,7 @@ use crate::phase0::blueprint::{
 use crate::phase0::detect::{
     DetectInputs, build_detect_report, detect_platform, detect_terminal, valid_detect_report,
 };
+use crate::phase0::drive;
 use crate::phase0::folder::{FolderGuard, dirty_files, inspect as inspect_folder};
 use crate::phase0::proof::{
     ProofSelector, ProofTextError, load_bundle as load_proof_bundle, load_proof_text,
@@ -1164,11 +1165,15 @@ impl Board {
             | ActionParams::Phase0Cancel {}
             | ActionParams::BlueprintConfirm {}
             | ActionParams::BlueprintSetPlaybook { .. }
+            | ActionParams::BlueprintRevise { .. }
             | ActionParams::BlueprintCancel {}
             | ActionParams::PrepareRetry {}
+            | ActionParams::PrepareFixAuto {}
             | ActionParams::PrepareBackToBlueprint {}
             | ActionParams::PrepareCancel {}
             | ActionParams::LaunchNow {}
+            | ActionParams::LaunchRevise { .. }
+            | ActionParams::LaunchReplaceCards { .. }
             | ActionParams::LaunchHold {}
             | ActionParams::LaunchSeedOnly {}
             | ActionParams::LandingApply { .. }
@@ -1267,12 +1272,64 @@ impl Board {
         Ok((refused(req), Vec::new()))
     }
 
+    /// A recovery choice made on its to-do row (§26.4), as the same choice without the row.
+    /// `None` if the request names no row of a recovery menu. The row must be the one on
+    /// screen now, for the goal the request names.
+    fn recovery_row(
+        &self,
+        req: &ActionRequest,
+    ) -> Result<Option<ActionRequest>, Box<ActionResponse>> {
+        if !matches!(
+            req.params,
+            ActionParams::PrepareFixAuto {}
+                | ActionParams::PrepareRetry {}
+                | ActionParams::PrepareBackToBlueprint {}
+                | ActionParams::PrepareCancel {}
+                | ActionParams::LaunchRevise { .. }
+                | ActionParams::LaunchReplaceCards { .. }
+        ) {
+            return Ok(None);
+        }
+        let Some(item_id) = &req.item_id else {
+            return Ok(None);
+        };
+        let of_goal = req.target.as_ref().is_some_and(|t| {
+            t.kind == Kind::Goal
+                && [TodoKind::PrepFailed, TodoKind::PlanFailed]
+                    .iter()
+                    .any(|k| *item_id == format!("{}:{}", k.as_str(), t.id))
+        });
+        if !of_goal {
+            return Err(Box::new(bad_request_response(req)));
+        }
+        if let Some(version) = req.expect.item_version {
+            let current = lock(&self.feed).as_ref().and_then(|feed| {
+                let rows = &feed.snapshot().todo.decide_now;
+                rows.iter()
+                    .find(|i| i.item_id == *item_id)
+                    .map(|i| i.version)
+            });
+            if current != Some(version) {
+                return Err(Box::new(crate::control::stale(req.request_id.clone())));
+            }
+        }
+        let mut plain = req.clone();
+        plain.item_id = None;
+        plain.expect.item_version = None;
+        Ok(Some(plain))
+    }
+
     fn phase0_action(
         &self,
         conn: &mut Connection,
         req: &ActionRequest,
         now: f64,
     ) -> Option<Result<ActionResponse, ()>> {
+        let plain = match self.recovery_row(req) {
+            Ok(plain) => plain,
+            Err(refused) => return Some(Ok(*refused)),
+        };
+        let req = plain.as_ref().unwrap_or(req);
         match &req.params {
             ActionParams::Phase0Start {
                 text,
@@ -1313,7 +1370,25 @@ impl Board {
             ActionParams::BlueprintSetPlaybook { playbook } => {
                 Some(blueprint_set_playbook_action(conn, req, *playbook, now))
             }
+            ActionParams::BlueprintRevise { text } => {
+                Some(blueprint_revise_action(conn, req, text, now))
+            }
             ActionParams::BlueprintCancel {} => Some(blueprint_cancel_action(conn, req, now)),
+            ActionParams::PrepareFixAuto {} => Some(phase0_step_action(
+                conn,
+                req,
+                &["prep_failed"],
+                |conn, goal| drive::fix_preparation(conn, goal, now),
+            )),
+            ActionParams::LaunchRevise { text } => Some(phase0_step_action(
+                conn,
+                req,
+                &["planning", "launching"],
+                |conn, goal| drive::revise_plan(conn, goal, text, now),
+            )),
+            ActionParams::LaunchReplaceCards { cards_json } => {
+                Some(launch_replace_cards_action(conn, req, cards_json, now))
+            }
             ActionParams::PrepareRetry {} => Some(prepare_retry_action(conn, req, now)),
             ActionParams::PrepareBackToBlueprint {} => {
                 Some(prepare_back_to_blueprint_action(conn, req, now))
@@ -3581,19 +3656,70 @@ fn blueprint_confirm_action(
         Ok(ConfirmBlueprintOutcome::Confirmed(_)) => Ok(done_with_goal_effect(req, goal_id)),
         Ok(ConfirmBlueprintOutcome::Stale) => Ok(crate::control::stale(req.request_id.clone())),
         Ok(ConfirmBlueprintOutcome::NotFound) => Ok(not_found_response(req)),
-        Ok(ConfirmBlueprintOutcome::Violations(violations)) => Ok(ActionResponse {
-            request_id: req.request_id.clone(),
-            status: ActionStatus::Rejected,
-            receipt: None,
-            error: Some(ActionError {
-                code: ErrorCode::BadRequest.as_str().to_owned(),
-                message: message(MessageKey::ErrorBadRequest),
-            }),
-            challenge: None,
-            effects: Vec::new(),
-            result: Some(ActionResult::Violations { violations }),
-        }),
+        Ok(ConfirmBlueprintOutcome::Violations(violations)) => {
+            Ok(violations_response(req, violations))
+        }
         Err(err) => map_blueprint_error(req, err),
+    }
+}
+
+/// The person's design or card file breaks a rule of the engine; nothing changed.
+fn violations_response(req: &ActionRequest, violations: Vec<Violation>) -> ActionResponse {
+    ActionResponse {
+        result: Some(ActionResult::Violations { violations }),
+        ..bad_request_response(req)
+    }
+}
+
+fn blueprint_revise_action(
+    conn: &mut Connection,
+    req: &ActionRequest,
+    text: &str,
+    now: f64,
+) -> Result<ActionResponse, ()> {
+    let goal_id = match resolve_phase0_goal(conn, req, &["blueprint"], true)? {
+        Ok(gid) => gid,
+        Err(resp) => return Ok(resp),
+    };
+    let expect = req.expect.blueprint.as_ref();
+    match drive::revise_blueprint(conn, &goal_id, expect, text, now) {
+        Ok(()) => Ok(done_with_goal_effect(req, goal_id)),
+        Err(err) => map_session_error(req, err),
+    }
+}
+
+/// An action of screens 2 and 3 that only sends the goal to another step.
+fn phase0_step_action(
+    conn: &mut Connection,
+    req: &ActionRequest,
+    phases: &[&str],
+    act: impl FnOnce(&mut Connection, &str) -> Result<(), SessionError>,
+) -> Result<ActionResponse, ()> {
+    let goal_id = match resolve_phase0_goal(conn, req, phases, false)? {
+        Ok(gid) => gid,
+        Err(resp) => return Ok(resp),
+    };
+    match act(conn, &goal_id) {
+        Ok(()) => Ok(done_with_goal_effect(req, goal_id)),
+        Err(err) => map_session_error(req, err),
+    }
+}
+
+fn launch_replace_cards_action(
+    conn: &mut Connection,
+    req: &ActionRequest,
+    cards_json: &str,
+    now: f64,
+) -> Result<ActionResponse, ()> {
+    let goal_id = match resolve_phase0_goal(conn, req, &["planning", "launching"], false)? {
+        Ok(gid) => gid,
+        Err(resp) => return Ok(resp),
+    };
+    match crate::manager::planning::replace_cards(conn, &goal_id, cards_json, now) {
+        Ok(violations) if violations.is_empty() => Ok(done_with_goal_effect(req, goal_id)),
+        Ok(violations) => Ok(violations_response(req, violations)),
+        Err(crate::manager::engine::Error::Invalid(_)) => Ok(bad_request_response(req)),
+        Err(_) => Err(()),
     }
 }
 

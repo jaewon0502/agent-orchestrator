@@ -14,6 +14,7 @@ use super::claim::{Claim, StopKind};
 use super::end_mark::EndMark;
 use super::engine::{CardCache, Engine, Error, Result};
 use super::places::Places;
+use super::planning::{self, Planner, Planning};
 use super::ports::{Clock, LiveJudge, Pump, WorkResult, WorkerFailure};
 use super::runtime::{self, PhaseContext, ReviewMode, Turn};
 use super::{backpressure, rules};
@@ -199,6 +200,9 @@ pub struct Resident<'a, P> {
     /// The process group of each running attempt whose worker reported one.
     pgids: BTreeMap<String, i64>,
     groups: Groups,
+    /// Screens 0 to 3, once [`Resident::with_planner`] connected a planner. Its thread is
+    /// joined before the lock goes.
+    planning: Planning,
     _lock: ManagerLock,
 }
 
@@ -457,8 +461,17 @@ impl<'a, P: Pool> Resident<'a, P> {
             humans: None,
             pgids: BTreeMap::new(),
             groups: Groups::default(),
+            planning: Planning::default(),
             _lock: lock,
         })
+    }
+
+    /// Let the manager take new goals through screens 0 to 3 by itself (§25.1-§25.4), with
+    /// `planner` for the model calls.
+    #[must_use]
+    pub fn with_planner(mut self, planner: Box<dyn Planner>) -> Self {
+        self.planning.connect(planner);
+        self
     }
 
     /// The running workers' process groups, kept current after each step.
@@ -629,6 +642,32 @@ impl<'a, P: Pool> Resident<'a, P> {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn planning_busy(&self) -> bool {
+        self.planning.busy()
+    }
+
+    /// Collect the finished planning call and, when `go_on`, take goals in screens 0 to 3 a
+    /// step further.
+    fn plan(&mut self, go_on: bool) -> Result<bool> {
+        let facts = self.humans.as_ref().map(|h| &h.facts);
+        let cx = planning::Context {
+            git: &self.git,
+            paths: &self.paths,
+            repo: &self.repo,
+            python: &self.python,
+            guard: &self.source_guard,
+            clock: self.clock,
+            watched: facts.is_some_and(|f| f.lease == orch_contract::LeaseState::Held),
+            facts,
+        };
+        let mut changed = self.planning.collect(&mut self.conn, &cx)?;
+        if go_on {
+            changed |= self.planning.advance(&mut self.conn, &cx)?;
+        }
+        Ok(changed)
+    }
+
     /// Observe foreground screen-lease expiry (`LeaseState::Lost` transition) and durably pause
     /// the queue for recovery (`RecoveryBanner`) before dispatching more work (DESIGN.md §27.6).
     fn sync_lease(&mut self) -> Result<bool> {
@@ -783,7 +822,9 @@ impl<'a, P: Pool> Resident<'a, P> {
         write_heartbeat(&self.paths.heartbeat(), std::process::id(), now)
             .map_err(|_| Error::Invalid("cannot write manager heartbeat"))?;
         if self.stopping {
-            return Ok(if self.running.is_empty() {
+            self.planning.cancel();
+            self.plan(false)?;
+            return Ok(if self.running.is_empty() && !self.planning.busy() {
                 if stopped {
                     let path = self.paths.stop_request();
                     if path.symlink_metadata().is_ok_and(|m| m.is_file()) {
@@ -823,6 +864,7 @@ impl<'a, P: Pool> Resident<'a, P> {
             changed |= wrote;
         }
         let paused = crate::control::paused(&self.conn)? || self.lease_loss_pause_pending;
+        changed |= self.plan(!paused)?;
         let mut engine = step_engine(
             &mut self.conn,
             &self.repo,
@@ -1402,7 +1444,7 @@ fn step_engine<'a>(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::cell::Cell;
     use std::convert::Infallible;
     use std::fs;
@@ -1418,7 +1460,7 @@ mod tests {
     use crate::manager::{apply, local};
     use crate::mergeq::MAIN_REF;
 
-    type Test<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
+    pub(in crate::manager) type Test<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 
     struct At;
     impl Clock for At {
@@ -1429,7 +1471,7 @@ mod tests {
 
     /// No card ever starts or is reviewed, so nothing is bound, started or judged.
     #[derive(Default)]
-    struct Nothing {
+    pub(in crate::manager) struct Nothing {
         sampled: Cell<usize>,
     }
 
@@ -1520,7 +1562,7 @@ mod tests {
 
     /// A registered repo with one merged card in a done goal, in a file database so that
     /// another connection's commits show.
-    fn registered(root: &Path) -> Test<StatePaths> {
+    pub(in crate::manager) fn registered(root: &Path) -> Test<StatePaths> {
         let paths = StatePaths::new(root.canonicalize()?);
         fs::set_permissions(&paths.root, fs::Permissions::from_mode(0o700))?;
         for name in ["repos", "worktrees", "repos/R1.git"] {
@@ -1553,7 +1595,7 @@ mod tests {
         Ok(paths)
     }
 
-    fn apply_policy(db: &mut Connection, hosts: &str) -> Test {
+    pub(in crate::manager) fn apply_policy(db: &mut Connection, hosts: &str) -> Test {
         let policy = apply::tests::folder(hosts, apply::tests::ROUTES);
         let plan = apply::plan(db, policy.path())?;
         apply::apply(db, policy.path(), &plan.hash, 1.0)?;
@@ -2271,7 +2313,7 @@ mod tests {
         )?)
     }
 
-    struct StepClock(std::cell::Cell<f64>);
+    pub(in crate::manager) struct StepClock(pub(in crate::manager) std::cell::Cell<f64>);
 
     impl Clock for StepClock {
         fn now(&self) -> f64 {

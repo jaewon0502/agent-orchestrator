@@ -248,6 +248,23 @@ pub fn snapshot(
     }
     let pending_skills = crate::skills::pending_summary(conn)?;
     let human_paused_since = pause_info.filter(|p| !p.lease_lost).map(|p| p.since);
+    let phase0 = if has_v4 {
+        match crate::phase0::session::list_active_sessions(conn, |goal_id| {
+            crate::phase0::blueprint::load_blueprint(conn, goal_id, None)
+                .ok()
+                .flatten()
+        }) {
+            Ok(sessions) => sessions
+                .into_iter()
+                .filter(|s| listed.contains(s.goal_id.as_str()))
+                .collect(),
+            Err(crate::phase0::session::SessionError::Store(e)) => return Err(e.into()),
+            Err(_) => Vec::new(),
+        }
+    } else {
+        Vec::new()
+    };
+    let phase0_rows = todo::phase0_rows(conn, &phase0, &goal_rows)?;
     let todo = todo::board(&Inputs {
         stops: &stops,
         paused_since: human_paused_since,
@@ -258,6 +275,7 @@ pub fn snapshot(
         unread_briefings: unread_goal_briefings,
         pending_landings,
         pending_skills,
+        phase0: phase0_rows,
     });
     let count = |states: &[CardState]| {
         i64::try_from(shown.iter().filter(|c| states.contains(&c.state)).count())
@@ -297,22 +315,6 @@ pub fn snapshot(
         }
     } else {
         None
-    };
-    let phase0 = if has_v4 {
-        match crate::phase0::session::list_active_sessions(conn, |goal_id| {
-            crate::phase0::blueprint::load_blueprint(conn, goal_id, None)
-                .ok()
-                .flatten()
-        }) {
-            Ok(sessions) => sessions
-                .into_iter()
-                .filter(|s| listed.contains(s.goal_id.as_str()))
-                .collect(),
-            Err(crate::phase0::session::SessionError::Store(e)) => return Err(e.into()),
-            Err(_) => Vec::new(),
-        }
-    } else {
-        Vec::new()
     };
     let mut snap = Snapshot {
         contract_version: CONTRACT_VERSION.to_owned(),

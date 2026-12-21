@@ -531,7 +531,7 @@ impl<'a> Engine<'a> {
     }
 }
 
-fn insert_batch(
+pub(crate) fn insert_batch(
     tx: &Transaction<'_>,
     result: &IntakeResult,
     repo: &str,

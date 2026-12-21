@@ -493,6 +493,26 @@ fn plain_req(request_id: &str, params: ActionParams) -> ActionRequest {
     }
 }
 
+/// `params` as the person chooses it on the to-do row `item_id`.
+fn row_req(
+    link: &mut Screen,
+    request_id: &str,
+    item_id: &str,
+    params: ActionParams,
+) -> ActionRequest {
+    let mut req = plain_req(request_id, params);
+    poll_until(link, |s| {
+        s.todo.decide_now.iter().any(|i| i.item_id == item_id)
+    });
+    let snap = link.snapshot().unwrap();
+    let rows = &snap.todo.decide_now;
+    let row = rows.iter().find(|i| i.item_id == item_id).unwrap();
+    req.item_id = Some(row.item_id.clone());
+    req.target.clone_from(&row.target);
+    req.expect.item_version = Some(row.version);
+    req
+}
+
 #[test]
 fn phase0_end_to_end_screen0_through_launch_now() {
     let eng = LiveEngine::start("e2e");
@@ -669,9 +689,14 @@ fn phase0_end_to_end_screen0_through_launch_now() {
         })
     });
 
-    let retry_resp = link
-        .act(&plain_req("p0-prep-retry", ActionParams::PrepareRetry {}))
-        .unwrap();
+    let row = format!("prep_failed:{goal_id}");
+    let retry = row_req(
+        &mut link,
+        "p0-prep-retry",
+        &row,
+        ActionParams::PrepareRetry {},
+    );
+    let retry_resp = link.act(&retry).unwrap();
     assert_eq!(retry_resp.status, ActionStatus::Done);
     poll_until(&mut link, |s| {
         s.phase0
@@ -958,12 +983,10 @@ fn prepare_back_to_blueprint_and_launch_hold_and_seed_only() {
             .any(|p| p.goal_id == g1 && p.phase == GoalPhase::PrepFailed && p.failure.is_some())
     });
 
-    let back = link
-        .act(&plain_req(
-            "g1-back",
-            ActionParams::PrepareBackToBlueprint {},
-        ))
-        .unwrap();
+    let row = format!("prep_failed:{g1}");
+    let back = ActionParams::PrepareBackToBlueprint {};
+    let back = row_req(&mut link, "g1-back", &row, back);
+    let back = link.act(&back).unwrap();
     assert_eq!(back.status, ActionStatus::Done);
     poll_until(&mut link, |s| {
         s.phase0
@@ -971,15 +994,7 @@ fn prepare_back_to_blueprint_and_launch_hold_and_seed_only() {
             .any(|p| p.goal_id == g1 && p.phase == GoalPhase::Blueprint)
     });
 
-    // Save v2 so it is unconfirmed, confirm, prepare, plan, then LaunchHold.
-    let (tx, rx) = mpsc::channel();
-    eng.mgmt
-        .send(MgmtCmd::SaveBlueprint(
-            Box::new(scenario_blueprint(&g1, 2, false)),
-            tx,
-        ))
-        .unwrap();
-    let bp2 = rx.recv().unwrap();
+    // The confirmed design is open again as v2: confirm it, prepare, plan, then LaunchHold.
     poll_until(&mut link, |s| {
         s.phase0.iter().any(|p| {
             p.goal_id == g1
@@ -991,8 +1006,8 @@ fn prepare_back_to_blueprint_and_launch_hold_and_seed_only() {
         "g1-confirm-2".into(),
         &BlueprintRef {
             goal_id: g1.clone(),
-            version: bp2.version,
-            hash: bp2.hash.clone(),
+            version: 2,
+            hash: bp1.hash.clone(),
         },
     )
     .unwrap();

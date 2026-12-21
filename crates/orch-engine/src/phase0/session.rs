@@ -21,13 +21,16 @@ use orch_contract::{
     TextOrigin,
 };
 use orch_store::v4::{self, GoalV4Update, Phase0SessionRow};
-use orch_store::work::{NewCard, insert_cards, insert_lineage, issue_id};
+use orch_store::work::{Hold, NewCard, hold_card, insert_cards, insert_lineage, issue_id};
 use orch_store::write::{IdKind, kv_set};
 use orch_store::{Connection, StoreError, Transaction, read};
 use serde_json::Value;
 
+use crate::cards::IntakeError;
 use crate::clean::strip_controls;
 use crate::hex;
+use crate::intake::{self, IntakeInput, LineageInfo};
+use crate::model::{CardSpec, Effect};
 use crate::redact::redact;
 
 /// Maximum UTF-8 bytes allowed for the Screen 0 prompt text.
@@ -447,7 +450,7 @@ pub fn open_draft(
             "active",
             "intake",
             None,
-            &[],
+            &default_effects(),
             &GoalV4Update {
                 approval_mode: Some(ApprovalMode::ReviewImportant.as_str()),
                 playbook: Some(PlaybookKind::Feature.as_str()),
@@ -556,14 +559,15 @@ pub fn start_session(
 
     orch_store::write(conn, |tx| {
         let filled = tx.execute(
-            "UPDATE goals SET prompt = ?1, approval_mode = ?2, playbook = ?3, updated_at = ?4 \
-             WHERE id = ?5",
+            "UPDATE goals SET prompt = ?1, approval_mode = ?2, playbook = ?3, updated_at = ?4, \
+             allowed_effects = ?6 WHERE id = ?5",
             (
                 &clean_prompt,
                 req.approval_mode.as_str(),
                 selection.playbook.as_str(),
                 now,
                 &goal_id,
+                serde_json::json!(default_effects()).to_string(),
             ),
         )?;
         if filled == 0 {
@@ -575,7 +579,7 @@ pub fn start_session(
                 "active",
                 "intake",
                 None,
-                &[],
+                &default_effects(),
                 &GoalV4Update {
                     approval_mode: Some(req.approval_mode.as_str()),
                     metric_scoring: None,
@@ -1021,6 +1025,18 @@ pub fn prepare_back_to_blueprint(
         row.updated_at = now;
         v4::upsert_phase0_session(tx, &row)?;
         tx.execute("DELETE FROM kv WHERE key = ?1", [&plan_bp_kv_key(goal_id)])?;
+        drop_plan_specs(tx, goal_id)?;
+        // A confirmed version never changes again, and only an open one can be confirmed:
+        // the screen gets the same content as the next version.
+        if let Some(mut open) = v4::latest_blueprint(tx, goal_id)?
+            && open.confirmed_at.is_some()
+        {
+            open.version += 1;
+            open.confirmed_at = None;
+            open.confirmed_by = None;
+            open.created_at = now;
+            v4::insert_blueprint(tx, &open)?;
+        }
         v4::set_goal_phase(tx, goal_id, "blueprint", now)?;
         Ok(())
     })
@@ -1043,6 +1059,29 @@ pub fn set_plan_preview(
     countdown_deadline: Option<f64>,
     now: f64,
 ) -> Result<Phase0Session, SessionError> {
+    set_plan_preview_with_specs(conn, goal_id, plan, None, failure, countdown_deadline, now)
+}
+
+/// [`set_plan_preview`] with the full card file the preview was made from (§3.1), kept until
+/// the launch: the preview has no instructions, acceptance tests or done criteria, and cards
+/// made from it alone could not be checked. Without `specs` an older card file is dropped.
+///
+/// # Errors
+/// As [`set_plan_preview`], and when the specs are not the preview's cards.
+pub fn set_plan_preview_with_specs(
+    conn: &mut Connection,
+    goal_id: &str,
+    plan: &PlanPreview,
+    specs: Option<&[CardSpec]>,
+    failure: Option<&FailureMenu>,
+    countdown_deadline: Option<f64>,
+    now: f64,
+) -> Result<Phase0Session, SessionError> {
+    if specs.is_some_and(|s| !same_cards(plan, s)) {
+        return Err(SessionError::Invalid("card file does not match the plan"));
+    }
+    let specs_val =
+        specs.map(|s| Value::Array(s.iter().map(crate::manager::codec::spec_to_value).collect()));
     parse_canonical_id(goal_id, Some(Kind::Goal))
         .map_err(|_| SessionError::Invalid("invalid goal_id"))?;
     if !now.is_finite() || countdown_deadline.is_some_and(|d| !d.is_finite()) {
@@ -1096,6 +1135,10 @@ pub fn set_plan_preview(
             None => Value::Null,
         };
         kv_set(tx, &plan_bp_kv_key(goal_id), &plan_bp_val, now)?;
+        match &specs_val {
+            Some(cards) => kv_set(tx, &plan_cards_kv_key(goal_id), cards, now)?,
+            None => drop_plan_specs(tx, goal_id)?,
+        }
         v4::prune_phase0_pins_for_replan(tx, goal_id, &kept_slugs, now)?;
         v4::set_goal_phase(tx, goal_id, next_phase, now)?;
         Ok(())
@@ -1179,95 +1222,10 @@ pub fn launch_goal(
             Err(reason) => return Err(StoreError::Invalid(reason)),
         };
 
-        let mut slug_to_card_id: HashMap<String, String> = HashMap::new();
-        let mut issued_cards = Vec::with_capacity(plan.cards.len());
-        for pc in &plan.cards {
-            let cid = match &pc.card_id {
-                Some(existing) if parse_canonical_id(existing, Some(Kind::Card)).is_ok() => {
-                    existing.clone()
-                }
-                _ => next_unique_card_id(tx)?,
-            };
-            slug_to_card_id.insert(pc.slug.clone(), cid.clone());
-            issued_cards.push(cid);
-        }
-
-        let mut lineages_by_zone: HashMap<LineageKey, String> = HashMap::new();
-        let mut new_card_storage: Vec<(String, String, String, Value, Vec<String>)> =
-            Vec::with_capacity(plan.cards.len());
-        for (pc, cid) in plan.cards.iter().zip(&issued_cards) {
-            let (zone_key, owns_paths) = match pc.zone_id.as_deref() {
-                Some(zone_id) => (
-                    LineageKey::Zone(zone_id.to_owned()),
-                    zone_owns.get(zone_id).cloned().unwrap_or_default(),
-                ),
-                None => (LineageKey::CardSlug(pc.slug.clone()), Vec::new()),
-            };
-            let lid = if let Some(existing) = lineages_by_zone.get(&zone_key) {
-                existing.clone()
-            } else {
-                let id = next_unique_lineage_id(tx)?;
-                insert_lineage(tx, &id, &goal.repo_id, &owns_paths, &[], now)?;
-                lineages_by_zone.insert(zone_key, id.clone());
-                id
-            };
-            let mut deps: Vec<String> = Vec::with_capacity(pc.depends_on.len());
-            for dep in &pc.depends_on {
-                if dep == &pc.slug {
-                    return Err(StoreError::Invalid("plan card cannot depend on itself"));
-                }
-                let Some(dep_id) = slug_to_card_id.get(dep) else {
-                    return Err(StoreError::Invalid(
-                        "plan card depends_on references unknown slug",
-                    ));
-                };
-                deps.push(dep_id.clone());
-            }
-            let mut card_spec =
-                crate::model::CardSpec::new(&pc.slug, pc.kind, &pc.title.text, &pc.title.text);
-            card_spec.depends_on = deps.clone();
-            card_spec.owns_paths = owns_paths;
-            card_spec.milestone = Some(pc.milestone.as_str().to_owned());
-            let spec = crate::manager::codec::spec_to_value(&card_spec);
-            new_card_storage.push((cid.clone(), lid, pc.slug.clone(), spec, deps));
-        }
-
-        let (hold_reason, hold_kind) = if mode == LaunchMode::Hold {
-            (Some("launch_hold"), Some("human"))
-        } else {
-            (None, None)
+        let issued_cards = match load_plan_specs(tx, goal_id)? {
+            Some(specs) => launch_specs(tx, &goal, &plan, &specs, mode, now)?,
+            None => launch_preview(tx, &goal, &plan, &zone_owns, mode, now)?,
         };
-        let new_cards: Vec<NewCard<'_>> = plan
-            .cards
-            .iter()
-            .zip(&new_card_storage)
-            .map(|(pc, (cid, lid, slug, spec, deps))| {
-                let card_state = if mode == LaunchMode::Hold {
-                    "held"
-                } else if deps.is_empty() {
-                    "ready"
-                } else {
-                    "waiting"
-                };
-                NewCard {
-                    id: cid,
-                    goal_id,
-                    repo_id: &goal.repo_id,
-                    lineage_id: lid,
-                    slug,
-                    kind: card_kind_str(pc.kind),
-                    spec,
-                    depends_on: deps,
-                    state: card_state,
-                    acceptance_ref: None,
-                    acceptance_hashes: &[],
-                    hold_reason,
-                    hold_kind,
-                    created_at: Some(now),
-                }
-            })
-            .collect();
-        insert_cards(tx, &new_cards, now)?;
         for (pc, cid) in plan.cards.iter().zip(&issued_cards) {
             tx.execute(
                 "UPDATE cards SET milestone = ?1, zone_id = ?2, playbook = ?3, arena = ?4 \
@@ -1297,6 +1255,277 @@ pub fn launch_goal(
         })
     })
     .map_err(map_store_err)
+}
+
+/// Cards of a plan stored without its card file: titles for instructions, zone paths, and no
+/// acceptance tests.
+fn launch_preview(
+    tx: &Transaction<'_>,
+    goal: &read::GoalRow,
+    plan: &PlanPreview,
+    zone_owns: &HashMap<String, Vec<String>>,
+    mode: LaunchMode,
+    now: f64,
+) -> Result<Vec<String>, StoreError> {
+    let mut slug_to_card_id: HashMap<String, String> = HashMap::new();
+    let mut issued_cards = Vec::with_capacity(plan.cards.len());
+    for pc in &plan.cards {
+        let cid = match &pc.card_id {
+            Some(existing) if parse_canonical_id(existing, Some(Kind::Card)).is_ok() => {
+                existing.clone()
+            }
+            _ => next_unique_card_id(tx)?,
+        };
+        slug_to_card_id.insert(pc.slug.clone(), cid.clone());
+        issued_cards.push(cid);
+    }
+
+    let mut lineages_by_zone: HashMap<LineageKey, String> = HashMap::new();
+    let mut new_card_storage: Vec<(String, String, String, Value, Vec<String>)> =
+        Vec::with_capacity(plan.cards.len());
+    for (pc, cid) in plan.cards.iter().zip(&issued_cards) {
+        let (zone_key, owns_paths) = match pc.zone_id.as_deref() {
+            Some(zone_id) => (
+                LineageKey::Zone(zone_id.to_owned()),
+                zone_owns.get(zone_id).cloned().unwrap_or_default(),
+            ),
+            None => (LineageKey::CardSlug(pc.slug.clone()), Vec::new()),
+        };
+        let lid = if let Some(existing) = lineages_by_zone.get(&zone_key) {
+            existing.clone()
+        } else {
+            let id = next_unique_lineage_id(tx)?;
+            insert_lineage(tx, &id, &goal.repo_id, &owns_paths, &[], now)?;
+            lineages_by_zone.insert(zone_key, id.clone());
+            id
+        };
+        let mut deps: Vec<String> = Vec::with_capacity(pc.depends_on.len());
+        for dep in &pc.depends_on {
+            if dep == &pc.slug {
+                return Err(StoreError::Invalid("plan card cannot depend on itself"));
+            }
+            let Some(dep_id) = slug_to_card_id.get(dep) else {
+                return Err(StoreError::Invalid(
+                    "plan card depends_on references unknown slug",
+                ));
+            };
+            deps.push(dep_id.clone());
+        }
+        let mut card_spec =
+            crate::model::CardSpec::new(&pc.slug, pc.kind, &pc.title.text, &pc.title.text);
+        card_spec.depends_on = deps.clone();
+        card_spec.owns_paths = owns_paths;
+        card_spec.milestone = Some(pc.milestone.as_str().to_owned());
+        let spec = crate::manager::codec::spec_to_value(&card_spec);
+        new_card_storage.push((cid.clone(), lid, pc.slug.clone(), spec, deps));
+    }
+
+    let (hold_reason, hold_kind) = if mode == LaunchMode::Hold {
+        (Some("launch_hold"), Some("human"))
+    } else {
+        (None, None)
+    };
+    let new_cards: Vec<NewCard<'_>> = plan
+        .cards
+        .iter()
+        .zip(&new_card_storage)
+        .map(|(pc, (cid, lid, slug, spec, deps))| {
+            let card_state = if mode == LaunchMode::Hold {
+                "held"
+            } else if deps.is_empty() {
+                "ready"
+            } else {
+                "waiting"
+            };
+            NewCard {
+                id: cid,
+                goal_id: &goal.id,
+                repo_id: &goal.repo_id,
+                lineage_id: lid,
+                slug,
+                kind: card_kind_str(pc.kind),
+                spec,
+                depends_on: deps,
+                state: card_state,
+                acceptance_ref: None,
+                acceptance_hashes: &[],
+                hold_reason,
+                hold_kind,
+                created_at: Some(now),
+            }
+        })
+        .collect();
+    insert_cards(tx, &new_cards, now)?;
+    Ok(issued_cards)
+}
+
+/// Cards of a plan stored with its card file. They go through the same intake as `orch add`
+/// (§3.2), once more against the cards and lineages of this moment, so acceptance cards,
+/// lineages and waiting states follow one rule. Any refusal rolls the launch back.
+fn launch_specs(
+    tx: &Transaction<'_>,
+    goal: &read::GoalRow,
+    plan: &PlanPreview,
+    specs: &[CardSpec],
+    mode: LaunchMode,
+    now: f64,
+) -> Result<Vec<String>, StoreError> {
+    if !same_cards(plan, specs) {
+        return Err(StoreError::Invalid("card file does not match the plan"));
+    }
+    let mut failure = None;
+    // The planner checked the paths against the seed tree. The start tree is checked again
+    // before each card runs (DN-14).
+    let result = run_intake(tx, goal, specs, None, now, &mut |kind| {
+        let id = if kind == Kind::Card {
+            next_unique_card_id(tx)
+        } else {
+            next_unique_lineage_id(tx)
+        };
+        id.unwrap_or_else(|err| {
+            failure = Some(err);
+            String::new()
+        })
+    })?;
+    if let Some(err) = failure {
+        return Err(err);
+    }
+    if !result.ok() {
+        return Err(StoreError::Invalid("plan cards refused at intake"));
+    }
+    crate::manager::engine::insert_batch(tx, &result, &goal.repo_id, now)?;
+    let by_slug: HashMap<&str, &str> = result
+        .cards
+        .iter()
+        .map(|a| (a.card.spec.slug.as_str(), a.card.id.as_str()))
+        .collect();
+    let ids: Vec<String> = plan
+        .cards
+        .iter()
+        .map(|pc| by_slug[pc.slug.as_str()].to_owned())
+        .collect();
+    if mode == LaunchMode::Hold {
+        let hold = Hold {
+            kind: Some("human"),
+            ..Hold::default()
+        };
+        // A card that overlaps a held lineage keeps that hold: it must not start either way.
+        for a in result.cards.iter().filter(|a| !a.blocked_by_hold) {
+            hold_card(tx, &a.card.id, "launch_hold", &hold, now)?;
+        }
+    }
+    drop_plan_specs(tx, &goal.id)?;
+    Ok(ids)
+}
+
+/// `specs` against the goal and the cards and lineages stored now (§3.2 items 1-5).
+fn run_intake(
+    conn: &Connection,
+    goal: &read::GoalRow,
+    specs: &[CardSpec],
+    base_paths: Option<&[String]>,
+    now: f64,
+    issue: &mut dyn intake::IssueId,
+) -> Result<intake::IntakeResult, StoreError> {
+    use crate::manager::codec::{card_from_row, goal_from_row};
+
+    let unreadable = |_| StoreError::Invalid("unreadable goal or card");
+    let cards = read::list_cards(
+        conn,
+        read::CardFilter {
+            repo_id: Some(&goal.repo_id),
+            ..read::CardFilter::default()
+        },
+    )?
+    .iter()
+    .map(card_from_row)
+    .collect::<Result<Vec<_>, _>>()
+    .map_err(unreadable)?;
+    let lineages: Vec<_> = read::list_lineages(conn, &goal.repo_id, None)?
+        .into_iter()
+        .map(|l| LineageInfo {
+            id: l.id,
+            owns_paths: l.owns_paths,
+            test_ids: l.test_ids,
+            held: l.held,
+        })
+        .collect();
+    let input = IntakeInput {
+        goal: &goal_from_row(goal).map_err(unreadable)?,
+        existing_cards: &cards,
+        lineages: &lineages,
+        now,
+        base_paths,
+    };
+    Ok(intake::intake(specs, &input, issue))
+}
+
+/// What intake would refuse in `specs` if the goal launched now. Nothing is stored and no id
+/// is issued.
+///
+/// # Errors
+/// Returns [`SessionError`] on a missing goal or SQLite error.
+pub(crate) fn plan_refusals(
+    conn: &Connection,
+    goal_id: &str,
+    specs: &[CardSpec],
+    base_paths: Option<&[String]>,
+    now: f64,
+) -> Result<Vec<IntakeError>, SessionError> {
+    let goal = read::get_goal(conn, goal_id)?.ok_or(SessionError::NotFound)?;
+    // Far above any stored id, so that a trial id names nothing.
+    let mut next = 1_i64 << 60;
+    let result = run_intake(conn, &goal, specs, base_paths, now, &mut |kind| {
+        next += 1;
+        let letter = if kind == Kind::Card { 'C' } else { 'L' };
+        format!("{letter}{next}")
+    })
+    .map_err(map_store_err)?;
+    Ok(result.errors)
+}
+
+/// Whether `specs` are the cards of `plan`: the same slugs, each once, with the same kind and
+/// dependencies.
+fn same_cards(plan: &PlanPreview, specs: &[CardSpec]) -> bool {
+    let by_slug: HashMap<&str, &CardSpec> = specs.iter().map(|s| (s.slug.as_str(), s)).collect();
+    by_slug.len() == specs.len()
+        && plan.cards.len() == specs.len()
+        && plan.cards.iter().all(|pc| {
+            by_slug
+                .get(pc.slug.as_str())
+                .is_some_and(|s| s.kind == pc.kind && s.depends_on == pc.depends_on)
+        })
+}
+
+fn plan_cards_kv_key(goal_id: &str) -> String {
+    format!("phase0:cards:{goal_id}")
+}
+
+pub(super) fn drop_plan_specs(tx: &Transaction<'_>, goal_id: &str) -> Result<(), StoreError> {
+    tx.execute(
+        "DELETE FROM kv WHERE key = ?1",
+        [&plan_cards_kv_key(goal_id)],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn load_plan_specs(
+    conn: &Connection,
+    goal_id: &str,
+) -> Result<Option<Vec<CardSpec>>, StoreError> {
+    let Some(stored) = read::kv_get(conn, &plan_cards_kv_key(goal_id))? else {
+        return Ok(None);
+    };
+    let corrupt = StoreError::Invalid("corrupt plan card file");
+    let Value::Array(cards) = stored else {
+        return Err(corrupt);
+    };
+    cards
+        .iter()
+        .map(crate::manager::codec::spec_from_value)
+        .collect::<Result<Vec<_>, _>>()
+        .map(Some)
+        .map_err(|_| corrupt)
 }
 
 /// Load a [`Phase0Session`] for `goal_id`, attaching an optional pre-loaded `blueprint`.
@@ -1423,6 +1652,15 @@ fn assemble_session(
     })
 }
 
+/// What a goal of Screen 0 allows its cards, as a goal made any other way
+/// ([`crate::model::Goal::new`]). With an empty list intake refuses every card that writes.
+fn default_effects() -> Vec<String> {
+    [Effect::Se0, Effect::Se1]
+        .iter()
+        .map(|e| e.as_str().to_owned())
+        .collect()
+}
+
 fn card_kind_str(kind: CardKind) -> &'static str {
     match kind {
         CardKind::Build => "build",
@@ -1433,7 +1671,7 @@ fn card_kind_str(kind: CardKind) -> &'static str {
     }
 }
 
-fn map_store_err(err: StoreError) -> SessionError {
+pub(super) fn map_store_err(err: StoreError) -> SessionError {
     match err {
         StoreError::NotFound { .. } => SessionError::NotFound,
         StoreError::Invalid("wrong_phase") => SessionError::WrongPhase,
@@ -1457,7 +1695,7 @@ pub(crate) fn is_valid_zone_id(zone_id: &str) -> bool {
         && !zone_id.chars().any(char::is_control)
 }
 
-fn plan_bp_kv_key(goal_id: &str) -> String {
+pub(super) fn plan_bp_kv_key(goal_id: &str) -> String {
     format!("phase0:plan_bp:{goal_id}")
 }
 
@@ -1750,6 +1988,52 @@ mod tests {
     }
 
     #[test]
+    fn a_blueprint_opened_again_after_its_confirmation_can_be_confirmed_again() {
+        let (dir, mut conn) = setup_db();
+        let req = StartSessionRequest {
+            repo_id: "R1",
+            text: "Add a login page",
+            attachments: &[],
+            folder: sample_folder(FolderKind::Git),
+            approval_mode: ApprovalMode::ReviewImportant,
+            has_failing_tests: false,
+            has_metric_repo: false,
+        };
+        let (started, _) = start_session(&mut conn, dir.path(), &req, NOW).unwrap();
+        let goal = started.goal_id;
+        orch_store::write(&mut conn, |tx| {
+            insert_test_blueprint(
+                tx,
+                &goal,
+                1,
+                "sha256:bp-1",
+                vec![("z1", vec!["src/**"])],
+                Some(NOW + 1.0),
+            )?;
+            v4::set_goal_phase(tx, &goal, "prep_failed", NOW + 2.0)
+        })
+        .unwrap();
+
+        let session = prepare_back_to_blueprint(&mut conn, &goal, NOW + 3.0).unwrap();
+        assert_eq!(session.phase, GoalPhase::Blueprint);
+        let open = v4::latest_blueprint(&conn, &goal).unwrap().unwrap();
+        assert_eq!((open.version, open.confirmed_at), (2, None));
+        assert_eq!(open.hash, "sha256:bp-1", "the content is the same");
+        // The version that was confirmed stays as it was.
+        let first = v4::get_blueprint(&conn, &goal, 1).unwrap().unwrap();
+        assert_eq!(first.confirmed_at, Some(NOW + 1.0));
+
+        // Going back again from an open version makes no other.
+        orch_store::write(&mut conn, |tx| {
+            v4::set_goal_phase(tx, &goal, "prep_failed", NOW + 4.0)
+        })
+        .unwrap();
+        prepare_back_to_blueprint(&mut conn, &goal, NOW + 5.0).unwrap();
+        let open = v4::latest_blueprint(&conn, &goal).unwrap().unwrap();
+        assert_eq!(open.version, 2);
+    }
+
+    #[test]
     fn screen0_to_screen3_session_lifecycle_redacts_attachments_and_promotes_pins_on_launch() {
         let (dir, mut conn) = setup_db();
         let req = StartSessionRequest {
@@ -1981,6 +2265,193 @@ mod tests {
 
         // Active Phase 0 sessions list is now empty because goal moved to Running.
         assert!(list_active_sessions(&conn, |_| None).unwrap().is_empty());
+    }
+
+    /// The card file of a small plan: one build card, its test card and the end-to-end card.
+    fn plan_with_specs() -> (PlanPreview, Vec<CardSpec>) {
+        use crate::model::{Acceptance, DoneCriterion, Expect};
+        let criterion = |path: &str| DoneCriterion {
+            runner: "pytest".into(),
+            argv: vec!["python".into(), "-m".into(), "pytest".into(), path.into()],
+            expect: Expect {
+                tests_min: 1,
+                failed: 0,
+                skipped: 0,
+            },
+        };
+        let card = |slug: &str, kind, owns: &str, deps: &[&str], test: &str, accept: &str| {
+            let mut s = CardSpec::new(slug, kind, slug, &format!("Do the work of {slug}."));
+            s.owns_paths = vec![owns.into()];
+            s.depends_on = deps.iter().map(|d| (*d).to_owned()).collect();
+            s.acceptance = Some(Acceptance {
+                card: accept.into(),
+                paths: vec![test.into()],
+                test_ids: vec![format!("{test}::test_it")],
+            });
+            s.done_criteria = vec![criterion(test)];
+            s
+        };
+        let (core_t, e2e_t) = ("tests/test_core.py", "tests/test_e2e.py");
+        let mut e2e = card("e2e", CardKind::Test, e2e_t, &["core"], e2e_t, "e2e");
+        e2e.end_to_end = true;
+        let specs = vec![
+            card(
+                "core-tests",
+                CardKind::Test,
+                core_t,
+                &[],
+                core_t,
+                "core-tests",
+            ),
+            card(
+                "core",
+                CardKind::Build,
+                "src/app/**",
+                &[],
+                core_t,
+                "core-tests",
+            ),
+            e2e,
+        ];
+        let cards = specs
+            .iter()
+            .map(|s| PlanCard {
+                card_id: None,
+                slug: s.slug.clone(),
+                title: DisplayText::new(&s.title, TextOrigin::Model),
+                kind: s.kind,
+                milestone: Milestone::M1,
+                zone_id: Some("z1".into()),
+                depends_on: s.depends_on.clone(),
+                playbook: PlaybookKind::Feature,
+                arena: false,
+            })
+            .collect();
+        let plan = PlanPreview {
+            cards,
+            review_rounds: 1,
+            violations: Vec::new(),
+            m1_eta: sample_eta("m1"),
+            total_eta: sample_eta("total"),
+            limit_safety: LimitSafety::Ok,
+        };
+        (plan, specs)
+    }
+
+    fn planning_goal(dir: &Path, conn: &mut Connection) -> String {
+        let (started, _) = start_session(
+            conn,
+            dir,
+            &StartSessionRequest {
+                repo_id: "R1",
+                text: "build cli",
+                attachments: &[],
+                folder: sample_folder(FolderKind::Git),
+                approval_mode: ApprovalMode::ReviewImportant,
+                has_failing_tests: false,
+                has_metric_repo: false,
+            },
+            NOW,
+        )
+        .unwrap();
+        orch_store::write(conn, |tx| {
+            insert_test_blueprint(
+                tx,
+                &started.goal_id,
+                1,
+                "sha256:bp-specs",
+                vec![("z1", vec!["src/**"])],
+                Some(NOW + 0.25),
+            )?;
+            v4::set_goal_phase(tx, &started.goal_id, "planning", NOW + 0.5)
+        })
+        .unwrap();
+        started.goal_id
+    }
+
+    #[test]
+    fn launch_uses_the_card_file_the_plan_was_made_from() {
+        let (dir, mut conn) = setup_db();
+        let goal = planning_goal(dir.path(), &mut conn);
+        let (plan, specs) = plan_with_specs();
+        set_plan_preview_with_specs(&mut conn, &goal, &plan, Some(&specs), None, None, NOW + 1.0)
+            .unwrap();
+        let out = launch_goal(&mut conn, &goal, LaunchMode::Now, NOW + 2.0).unwrap();
+        let cards: Vec<_> = out
+            .created_card_ids
+            .iter()
+            .map(|id| {
+                let row = read::get_card(&conn, id).unwrap().unwrap();
+                crate::manager::codec::card_from_row(&row).unwrap()
+            })
+            .collect();
+        let slugs: Vec<_> = cards.iter().map(|c| c.spec.slug.as_str()).collect();
+        assert_eq!(slugs, ["core-tests", "core", "e2e"]);
+        let core = &cards[1];
+        assert_eq!(core.spec.instructions, "Do the work of core.");
+        assert_eq!(core.spec.owns_paths, ["src/app/**"]);
+        assert_eq!(core.spec.acceptance.as_ref().unwrap().card, cards[0].id);
+        assert_eq!(cards[0].spec.acceptance.as_ref().unwrap().card, cards[0].id);
+        assert!(cards[2].spec.end_to_end);
+        assert_eq!(cards[2].spec.depends_on, std::slice::from_ref(&core.id));
+        // The build card waits for its tests, although it names no dependency.
+        assert!(!crate::manager::rules::deps_ready(core, &cards));
+        let zone: String = conn
+            .query_row("SELECT zone_id FROM cards WHERE id = ?1", [&core.id], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(zone, "z1");
+        assert!(load_plan_specs(&conn, &goal).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_held_launch_holds_every_card_of_the_card_file() {
+        let (dir, mut conn) = setup_db();
+        let goal = planning_goal(dir.path(), &mut conn);
+        let (plan, specs) = plan_with_specs();
+        set_plan_preview_with_specs(&mut conn, &goal, &plan, Some(&specs), None, None, NOW + 1.0)
+            .unwrap();
+        let out = launch_goal(&mut conn, &goal, LaunchMode::Hold, NOW + 2.0).unwrap();
+        for id in &out.created_card_ids {
+            let row = read::get_card(&conn, id).unwrap().unwrap();
+            assert_eq!(
+                (row.state.as_str(), row.hold_kind.as_deref()),
+                ("held", Some("human"))
+            );
+        }
+    }
+
+    #[test]
+    fn a_card_file_intake_refuses_launches_nothing() {
+        let (dir, mut conn) = setup_db();
+        let goal = planning_goal(dir.path(), &mut conn);
+        let (plan, mut specs) = plan_with_specs();
+        specs[1].acceptance = None;
+        set_plan_preview_with_specs(&mut conn, &goal, &plan, Some(&specs), None, None, NOW + 1.0)
+            .unwrap();
+        assert!(launch_goal(&mut conn, &goal, LaunchMode::Now, NOW + 2.0).is_err());
+        let filter = read::CardFilter {
+            goal_id: Some(&goal),
+            ..read::CardFilter::default()
+        };
+        assert!(read::list_cards(&conn, filter).unwrap().is_empty());
+        let meta = v4::get_goal_v4_meta(&conn, &goal).unwrap().unwrap();
+        assert_eq!(meta.phase, "launching");
+        // Another card file than the preview's is refused before it is stored.
+        specs.pop();
+        assert!(
+            set_plan_preview_with_specs(
+                &mut conn,
+                &goal,
+                &plan,
+                Some(&specs),
+                None,
+                None,
+                NOW + 3.0
+            )
+            .is_err()
+        );
     }
 
     #[test]
