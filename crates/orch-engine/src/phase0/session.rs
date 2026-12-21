@@ -1373,27 +1373,7 @@ fn launch_specs(
     if !same_cards(plan, specs) {
         return Err(StoreError::Invalid("card file does not match the plan"));
     }
-    let mut failure = None;
-    // The planner checked the paths against the seed tree. The start tree is checked again
-    // before each card runs (DN-14).
-    let result = run_intake(tx, goal, specs, None, now, &mut |kind| {
-        let id = if kind == Kind::Card {
-            next_unique_card_id(tx)
-        } else {
-            next_unique_lineage_id(tx)
-        };
-        id.unwrap_or_else(|err| {
-            failure = Some(err);
-            String::new()
-        })
-    })?;
-    if let Some(err) = failure {
-        return Err(err);
-    }
-    if !result.ok() {
-        return Err(StoreError::Invalid("plan cards refused at intake"));
-    }
-    crate::manager::engine::insert_batch(tx, &result, &goal.repo_id, now)?;
+    let result = take_in(tx, goal, specs, now)?;
     let by_slug: HashMap<&str, &str> = result
         .cards
         .iter()
@@ -1416,6 +1396,70 @@ fn launch_specs(
     }
     drop_plan_specs(tx, &goal.id)?;
     Ok(ids)
+}
+
+/// Store `specs` as cards of `goal`, all or none.
+fn take_in(
+    tx: &Transaction<'_>,
+    goal: &read::GoalRow,
+    specs: &[CardSpec],
+    now: f64,
+) -> Result<intake::IntakeResult, StoreError> {
+    let mut failure = None;
+    // The planner checked the paths against the seed tree. The start tree is checked again
+    // before each card runs (DN-14).
+    let result = run_intake(tx, goal, specs, None, now, &mut |kind| {
+        let id = if kind == Kind::Card {
+            next_unique_card_id(tx)
+        } else {
+            next_unique_lineage_id(tx)
+        };
+        id.unwrap_or_else(|err| {
+            failure = Some(err);
+            String::new()
+        })
+    })?;
+    if let Some(err) = failure {
+        return Err(err);
+    }
+    if !result.ok() {
+        return Err(StoreError::Invalid("plan cards refused at intake"));
+    }
+    crate::manager::engine::insert_batch(tx, &result, &goal.repo_id, now)?;
+    Ok(result)
+}
+
+/// Add cards to one milestone of a goal that runs. A goal whose cards were all done is open
+/// again.
+///
+/// # Errors
+/// Returns [`SessionError`] when the goal does not run, or intake refuses a card.
+pub(crate) fn add_cards(
+    conn: &mut Connection,
+    goal_id: &str,
+    specs: &[CardSpec],
+    milestone: orch_contract::Milestone,
+    now: f64,
+) -> Result<(), SessionError> {
+    orch_store::write(conn, |tx| {
+        let meta = v4::get_goal_v4_meta(tx, goal_id)?.filter(|m| m.phase == "running");
+        let Some(meta) = meta else {
+            return Err(StoreError::Invalid("wrong_phase"));
+        };
+        if read::get_goal(tx, goal_id)?.is_some_and(|g| g.state == "done") {
+            orch_store::work::set_goal_state(tx, goal_id, "active", now)?;
+            v4::set_goal_phase(tx, goal_id, "running", now)?;
+        }
+        let goal = read::get_goal(tx, goal_id)?.ok_or(StoreError::Invalid("missing_goal"))?;
+        for added in take_in(tx, &goal, specs, now)?.cards {
+            tx.execute(
+                "UPDATE cards SET milestone = ?1, playbook = ?2 WHERE id = ?3",
+                (milestone.as_str(), &meta.playbook, &added.card.id),
+            )?;
+        }
+        Ok(())
+    })
+    .map_err(map_store_err)
 }
 
 /// `specs` against the goal and the cards and lineages stored now (§3.2 items 1-5).
@@ -1472,7 +1516,13 @@ pub(crate) fn plan_refusals(
     base_paths: Option<&[String]>,
     now: f64,
 ) -> Result<Vec<IntakeError>, SessionError> {
-    let goal = read::get_goal(conn, goal_id)?.ok_or(SessionError::NotFound)?;
+    let mut goal = read::get_goal(conn, goal_id)?.ok_or(SessionError::NotFound)?;
+    // Repair cards open a finished goal again ([`add_cards`]).
+    if goal.state == "done"
+        && v4::get_goal_v4_meta(conn, goal_id)?.is_some_and(|m| m.phase == "running")
+    {
+        "active".clone_into(&mut goal.state);
+    }
     // Far above any stored id, so that a trial id names nothing.
     let mut next = 1_i64 << 60;
     let result = run_intake(conn, &goal, specs, base_paths, now, &mut |kind| {

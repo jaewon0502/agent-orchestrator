@@ -78,7 +78,6 @@ use crate::phase0::blueprint::{
 use crate::phase0::detect::{
     DetectInputs, build_detect_report, detect_platform, detect_terminal, valid_detect_report,
 };
-use crate::phase0::drive;
 use crate::phase0::folder::{FolderGuard, dirty_files, inspect as inspect_folder};
 use crate::phase0::proof::{
     ProofSelector, ProofTextError, load_bundle as load_proof_bundle, load_proof_text,
@@ -89,6 +88,7 @@ use crate::phase0::session::{
     finish_questions, launch_goal, open_draft, prepare_back_to_blueprint, prepare_retry,
     start_session,
 };
+use crate::phase0::{drive, gate};
 use crate::policy::control::{ControlConfig, JUDGED_ROLES, RUBRIC_DIR};
 use crate::policy::schema::Policy;
 use crate::policy::snapshot::ApplyPlan;
@@ -1168,6 +1168,8 @@ impl Board {
             | ActionParams::BlueprintRevise { .. }
             | ActionParams::BlueprintCancel {}
             | ActionParams::PrepareRetry {}
+            | ActionParams::ProofRerun { .. }
+            | ActionParams::ProofFixCard { .. }
             | ActionParams::PrepareFixAuto {}
             | ActionParams::PrepareBackToBlueprint {}
             | ActionParams::PrepareCancel {}
@@ -1287,15 +1289,23 @@ impl Board {
                 | ActionParams::PrepareCancel {}
                 | ActionParams::LaunchRevise { .. }
                 | ActionParams::LaunchReplaceCards { .. }
+                | ActionParams::ProofRerun { .. }
+                | ActionParams::ProofFixCard { .. }
         ) {
             return Ok(None);
         }
         let Some(item_id) = &req.item_id else {
             return Ok(None);
         };
+        let kinds: &[_] = match req.params {
+            ActionParams::ProofRerun { .. } | ActionParams::ProofFixCard { .. } => {
+                &[TodoKind::ProofFailed]
+            }
+            _ => &[TodoKind::PrepFailed, TodoKind::PlanFailed],
+        };
         let of_goal = req.target.as_ref().is_some_and(|t| {
             t.kind == Kind::Goal
-                && [TodoKind::PrepFailed, TodoKind::PlanFailed]
+                && kinds
                     .iter()
                     .any(|k| *item_id == format!("{}:{}", k.as_str(), t.id))
         });
@@ -1395,6 +1405,16 @@ impl Board {
             }
             ActionParams::PrepareCancel {} => {
                 Some(phase0_cancel_action(conn, req, &["prep_failed"], now))
+            }
+            ActionParams::ProofRerun { bundle_id } => {
+                Some(failed_proof_action(conn, req, bundle_id, |tx, bundle| {
+                    gate::request_rerun(tx, bundle, now)
+                }))
+            }
+            ActionParams::ProofFixCard { bundle_id } => {
+                Some(failed_proof_action(conn, req, bundle_id, |tx, bundle| {
+                    gate::request_fix(tx, bundle, now)
+                }))
             }
             ActionParams::LaunchNow {} => {
                 Some(phase0_launch_action(conn, req, LaunchMode::Now, now))
@@ -3703,6 +3723,48 @@ fn phase0_step_action(
         Ok(()) => Ok(done_with_goal_effect(req, goal_id)),
         Err(err) => map_session_error(req, err),
     }
+}
+
+/// A choice on the `proof_failed` row (§27.5), for the bundle the row is about now. The
+/// manager does the work later, so the answer only says that it took the request.
+fn failed_proof_action(
+    conn: &mut Connection,
+    req: &ActionRequest,
+    bundle_id: &str,
+    ask: impl FnOnce(
+        &orch_store::Transaction<'_>,
+        &orch_contract::ProofBundle,
+    ) -> Result<(), orch_store::StoreError>,
+) -> Result<ActionResponse, ()> {
+    if req.expect.item_version.is_some()
+        || req.expect.merge_id.is_some()
+        || req.expect.blueprint.is_some()
+        || !valid_proof_id(bundle_id)
+    {
+        return Ok(bad_request_response(req));
+    }
+    let named = load_proof_bundle(conn, ProofSelector::Bundle(bundle_id)).map_err(drop)?;
+    let Some(named) = named else {
+        return Ok(not_found_response(req));
+    };
+    if req
+        .target
+        .as_ref()
+        .is_some_and(|t| t.kind != Kind::Goal || t.id != named.goal_id)
+    {
+        return Ok(bad_request_response(req));
+    }
+    let meta = orch_store::v4::get_goal_v4_meta(conn, &named.goal_id).map_err(drop)?;
+    let running = meta.is_some_and(|m| m.phase == "running");
+    let failing = gate::failing(conn, &named.goal_id).map_err(drop)?;
+    if !running || failing.is_none_or(|b| b.bundle_id != named.bundle_id) {
+        return Ok(crate::control::stale(req.request_id.clone()));
+    }
+    orch_store::write(conn, |tx| ask(tx, &named)).map_err(drop)?;
+    Ok(ActionResponse {
+        status: ActionStatus::Accepted,
+        ..crate::control::done(req.request_id.clone())
+    })
 }
 
 fn launch_replace_cards_action(

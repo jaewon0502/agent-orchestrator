@@ -880,6 +880,9 @@ impl Engine<'_> {
             .iter()
             .filter(|id| only_goal.is_none_or(|only| only == id.as_str()))
         {
+            if crate::phase0::gate::holds_briefing(self.conn, goal_id)? {
+                continue;
+            }
             match crate::uxview::briefing::generate_goal_done_briefing(
                 self.conn,
                 goal_id,

@@ -30,6 +30,7 @@ pub mod places;
 pub mod planning;
 pub mod ports;
 mod prompt;
+mod proofs;
 pub mod pytest_collect;
 mod python;
 mod readiness;

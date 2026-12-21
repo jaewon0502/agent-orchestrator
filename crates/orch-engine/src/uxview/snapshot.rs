@@ -276,6 +276,7 @@ pub fn snapshot(
         pending_landings,
         pending_skills,
         phase0: phase0_rows,
+        failed_proofs: todo::failed_proofs(conn, &goal_rows)?,
     });
     let count = |states: &[CardState]| {
         i64::try_from(shown.iter().filter(|c| states.contains(&c.state)).count())

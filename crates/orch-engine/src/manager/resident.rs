@@ -16,6 +16,7 @@ use super::engine::{CardCache, Engine, Error, Result};
 use super::places::Places;
 use super::planning::{self, Planner, Planning};
 use super::ports::{Clock, LiveJudge, Pump, WorkResult, WorkerFailure};
+use super::proofs::Proofs;
 use super::runtime::{self, PhaseContext, ReviewMode, Turn};
 use super::{backpressure, rules};
 use crate::admission::{MacPoint, Mode, Reservation, ShedCandidate, pick_victim, prior_peak};
@@ -203,6 +204,7 @@ pub struct Resident<'a, P> {
     /// Screens 0 to 3, once [`Resident::with_planner`] connected a planner. Its thread is
     /// joined before the lock goes.
     planning: Planning,
+    proofs: Proofs,
     _lock: ManagerLock,
 }
 
@@ -462,6 +464,7 @@ impl<'a, P: Pool> Resident<'a, P> {
             pgids: BTreeMap::new(),
             groups: Groups::default(),
             planning: Planning::default(),
+            proofs: Proofs::default(),
             _lock: lock,
         })
     }
@@ -668,6 +671,21 @@ impl<'a, P: Pool> Resident<'a, P> {
         Ok(changed)
     }
 
+    /// Store the finished milestone proofs and, when `go_on`, start the next.
+    fn prove(&mut self, go_on: bool) -> Result<bool> {
+        let mut changed = self.proofs.collect(&mut self.conn, self.clock)?;
+        if go_on {
+            changed |= self.proofs.advance(
+                &mut self.conn,
+                &self.git,
+                &self.paths,
+                &self.repo,
+                self.clock,
+            )?;
+        }
+        Ok(changed)
+    }
+
     /// Observe foreground screen-lease expiry (`LeaseState::Lost` transition) and durably pause
     /// the queue for recovery (`RecoveryBanner`) before dispatching more work (DESIGN.md §27.6).
     fn sync_lease(&mut self) -> Result<bool> {
@@ -823,8 +841,11 @@ impl<'a, P: Pool> Resident<'a, P> {
             .map_err(|_| Error::Invalid("cannot write manager heartbeat"))?;
         if self.stopping {
             self.planning.cancel();
+            self.proofs.cancel();
             self.plan(false)?;
-            return Ok(if self.running.is_empty() && !self.planning.busy() {
+            self.prove(false)?;
+            let idle = !self.planning.busy() && !self.proofs.busy();
+            return Ok(if self.running.is_empty() && idle {
                 if stopped {
                     let path = self.paths.stop_request();
                     if path.symlink_metadata().is_ok_and(|m| m.is_file()) {
@@ -865,6 +886,7 @@ impl<'a, P: Pool> Resident<'a, P> {
         }
         let paused = crate::control::paused(&self.conn)? || self.lease_loss_pause_pending;
         changed |= self.plan(!paused)?;
+        changed |= self.prove(!paused)?;
         let mut engine = step_engine(
             &mut self.conn,
             &self.repo,

@@ -31,6 +31,8 @@ pub(crate) enum Step {
     Questions,
     Blueprint,
     Cards,
+    /// The cards that repair a failed milestone proof; `ask` names its bundle.
+    Fix,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

@@ -13,8 +13,8 @@ use orch_contract::ids::Kind;
 use orch_contract::{
     ActionKind, ActionParams, ActionSpec, ChoiceOption, ConfirmNeed, ConfirmState, ControlApplyRef,
     DisplayText, GoalPhase, GoalRow, Level, MessageKey, MessageRef, ParamSpec, Phase0Session,
-    PlainMessageRef, PremiseReport, Scalar, TargetRef, TextOrigin, TodoBoard, TodoItem, TodoKind,
-    Urgency,
+    PlainMessageRef, PremiseReport, ProofBundle, ProofFailedRef, Scalar, TargetRef, TextOrigin,
+    TodoBoard, TodoItem, TodoKind, Urgency,
 };
 use orch_store::notices::Notice;
 use orch_store::read::{CardRow, StopRow};
@@ -22,7 +22,7 @@ use orch_store::{Connection, StoreError};
 use sha2::{Digest, Sha256};
 
 use super::{PendingApply, shown};
-use crate::phase0::drive;
+use crate::phase0::{drive, gate};
 use crate::skills::PendingSkillsSummary;
 
 /// The versions of the rows a manager run has shown (§27.4 `TodoItem.version`).
@@ -114,6 +114,7 @@ pub(super) struct Inputs<'a> {
     pub pending_landings: Vec<PendingLanding<'a>>,
     pub pending_skills: Option<PendingSkillsSummary>,
     pub phase0: Vec<Phase0Row>,
+    pub failed_proofs: Vec<ProofBundle>,
 }
 
 /// A goal in screens 0 to 3 that a person has to move on.
@@ -177,6 +178,77 @@ pub(super) fn phase0_rows(
         });
     }
     Ok(rows)
+}
+
+/// The failed milestone proofs that hold back a running goal among `goals` (§27.4
+/// `proof_failed`), one a goal.
+pub(super) fn failed_proofs(
+    conn: &Connection,
+    goals: &[GoalRow],
+) -> Result<Vec<ProofBundle>, StoreError> {
+    if orch_store::user_version(conn)? < 4 {
+        return Ok(Vec::new());
+    }
+    goals
+        .iter()
+        .filter(|g| g.phase == GoalPhase::Running)
+        .filter_map(|g| gate::failing(conn, &g.goal_id).transpose())
+        .collect()
+}
+
+fn proof_failed_row(bundle: &ProofBundle) -> TodoItem {
+    let required = || bundle.artifacts.iter().filter(|a| a.required);
+    let count = |n: usize| Scalar::Int(i64::try_from(n).unwrap_or(i64::MAX));
+    let args = [
+        (
+            "failed",
+            count(
+                required()
+                    .filter(|a| a.status == "fail" && !a.flaky)
+                    .count(),
+            ),
+        ),
+        ("flaky", count(required().filter(|a| a.flaky).count())),
+        (
+            "milestone",
+            Scalar::Str(bundle.milestone.as_str().to_owned()),
+        ),
+        (
+            "not_run",
+            count(required().filter(|a| a.status == "skipped").count()),
+        ),
+        ("total", count(bundle.artifacts.len())),
+    ];
+    let act = |kind, label| action(kind, label, ConfirmNeed::None);
+    let rerun = ActionSpec {
+        key: "r".to_owned(),
+        ..act(ActionKind::ProofRerun, MessageKey::ActionProofRerunLabel)
+    };
+    let view = ActionSpec {
+        action: None,
+        query: Some("proof".to_owned()),
+        key: "d".to_owned(),
+        label: plain(MessageKey::ViewProof),
+        ..rerun.clone()
+    };
+    let fix = act(
+        ActionKind::ProofFixCard,
+        MessageKey::ActionProofFixCardLabel,
+    );
+    let mut item = row(
+        item_id(TodoKind::ProofFailed, &bundle.goal_id),
+        TodoKind::ProofFailed,
+        Level::High,
+        TargetRef::new(Kind::Goal, &bundle.goal_id).ok(),
+        message(MessageKey::TodoProofFailedTitle, &args, Vec::new()),
+        bundle.created_at,
+        vec![fix, rerun, view],
+    );
+    item.proof = Some(ProofFailedRef {
+        bundle_id: bundle.bundle_id.clone(),
+        milestone: bundle.milestone,
+    });
+    item
 }
 
 fn phase0_row(waiting: &Phase0Row) -> TodoItem {
@@ -251,6 +323,9 @@ pub(super) fn board(inputs: &Inputs<'_>) -> TodoBoard {
     }
     for waiting in &inputs.phase0 {
         add(phase0_row(waiting));
+    }
+    for bundle in &inputs.failed_proofs {
+        add(proof_failed_row(bundle));
     }
     let mut decide_now: Vec<TodoItem> = rows.into_values().collect();
     // §26.4: the higher level first, then the older.

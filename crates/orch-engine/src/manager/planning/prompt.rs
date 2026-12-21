@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use orch_contract::{Blueprint, Phase0Session};
+use orch_contract::{Blueprint, Phase0Session, ProofBundle};
 use serde_json::json;
 
 use super::super::blind::{section, wrap};
@@ -67,6 +67,13 @@ has false.
 on, and what is out of scope. Never put passwords or keys in them.
 - A slug has lower case letters, digits and hyphens. Dependencies have no cycle. Prefer few cards \
 that each finish something.
+";
+
+const FIX: &str = "
+The cards of this goal are merged, but the commands that prove one milestone failed on the \
+result. Make only the cards that repair it, usually one test card and one build card:
+- The test card shows the failure the way the proof does, and the build card makes it pass.
+- No card is \"end_to_end\": the goal has that card already. This overrides the rule above.
 ";
 
 /// What the repair of an answer or a person's request adds.
@@ -225,5 +232,54 @@ pub(super) fn cards(
     goal(&mut out, session, state_root, &marker);
     blueprint(&mut out, "design", bp, &marker);
     again(&mut out, drive, &marker);
+    out
+}
+
+/// The repair of a milestone whose proofs failed on `main`. The transcripts are what the
+/// product printed, so they are marked like every other text of a worker.
+pub(super) fn fix(
+    session: &Phase0Session,
+    state_root: &Path,
+    bp: &Blueprint,
+    failed: &ProofBundle,
+    slugs: &[String],
+    problems: &[String],
+) -> String {
+    let marker = marker();
+    let mut out = format!("{COMMON}{CARDS}{FIX}");
+    out.push_str(&format!(
+        "- The milestone is {}. These slugs are taken: {}.\n",
+        failed.milestone.as_str(),
+        slugs.join(", ")
+    ));
+    goal(&mut out, session, state_root, &marker);
+    blueprint(&mut out, "design", bp, &marker);
+    for a in &failed.artifacts {
+        if !a.required || (a.status == "pass" && !a.flaky) {
+            continue;
+        }
+        let text = format!(
+            "proof {}: {}{}\n{}",
+            a.proof_id.as_deref().unwrap_or("?"),
+            a.status,
+            if a.flaky {
+                ", with another result on a second run"
+            } else {
+                ""
+            },
+            a.excerpt.as_ref().map_or("", |e| e.text.as_str()),
+        );
+        wrap(
+            &mut out,
+            "failed-proof",
+            &marker,
+            section(&text, ANSWERS_MAX, &marker).lines(),
+        );
+    }
+    let drive = Drive {
+        problems: problems.to_vec(),
+        ..Drive::default()
+    };
+    again(&mut out, &drive, &marker);
     out
 }

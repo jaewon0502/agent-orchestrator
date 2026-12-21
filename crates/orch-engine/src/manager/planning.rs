@@ -18,7 +18,8 @@ use std::time::{Duration, Instant};
 
 use orch_contract::{
     ApprovalMode, Blueprint, BlueprintRef, GoalPhase, LimitSafety, MessageKey, MessageRef,
-    Phase0Session, PlanPreview, PrepareProgress, PrepareStep, Scalar, StepStatus, Violation,
+    Phase0Session, PlanPreview, PrepareProgress, PrepareStep, ProofBundle, Scalar, StepStatus,
+    Violation,
 };
 use orch_store::write::kv_set;
 use orch_store::{Connection, read, v4, work};
@@ -30,13 +31,15 @@ use super::cli::{Failure, Request, Response, Usage, Workspace};
 use super::engine::{Engine, Error, Result};
 use super::ports::{Clock, WorkerFailure};
 use crate::gitops::Canonical;
-use crate::model::CardSpec;
+use crate::model::{CardKind, CardSpec};
 use crate::phase0::blueprint::{
     BlueprintError, ConfirmBlueprintOutcome, confirm_blueprint, load_blueprint, save_blueprint,
     validate_blueprint,
 };
 use crate::phase0::drive::{self, COUNTDOWN_S, Drive, Step};
 use crate::phase0::folder::FolderGuard;
+use crate::phase0::gate;
+use crate::phase0::proof::{ProofSelector, load_bundle};
 use crate::phase0::seed::{SeedError, SeedRequest, initial_steps, prepare_seed, set_step};
 use crate::phase0::session::{self, LaunchMode, SessionError};
 use crate::router::{Offering, same_model};
@@ -269,6 +272,7 @@ impl Planning {
             Step::Questions => take_questions(conn, &goal, &answer, now)?,
             Step::Blueprint => take_blueprint(conn, cx, &goal, &answer, now)?,
             Step::Cards => take_cards(conn, cx, &goal, &answer, now)?,
+            Step::Fix => take_fix(conn, cx, &goal, &answer, now)?,
         }
         Ok(true)
     }
@@ -335,6 +339,15 @@ impl Planning {
                 continue;
             };
             changed |= self.step(conn, cx, &goal, now)?;
+        }
+        for id in gate::running_goals(conn, cx.repo)? {
+            if drive::load(conn, &id, Step::Fix)?.ask.is_none() {
+                continue;
+            }
+            let Some(goal) = load(conn, &id)? else {
+                continue;
+            };
+            changed |= self.call(conn, cx, &goal, Step::Fix, now)?;
         }
         Ok(changed)
     }
@@ -413,6 +426,28 @@ impl Planning {
                     return Ok(false);
                 };
                 (draft::cards_schema(), prompt::cards(s, root, bp, &state))
+            }
+            Step::Fix => {
+                let (Some(bp), Some(failed)) = (&goal.blueprint, failed_bundle(conn, &state)?)
+                else {
+                    // Nothing is left to repair.
+                    forget(conn, &s.goal_id)?;
+                    return Ok(true);
+                };
+                let slugs: Vec<String> = read::list_cards(
+                    conn,
+                    read::CardFilter {
+                        goal_id: Some(&s.goal_id),
+                        ..Default::default()
+                    },
+                )?
+                .into_iter()
+                .map(|c| c.slug)
+                .collect();
+                (
+                    draft::cards_schema(),
+                    prompt::fix(s, root, bp, &failed, &slugs, &state.problems),
+                )
             }
         };
         let Some(offering) = self.route(conn, cx)? else {
@@ -493,11 +528,14 @@ fn current(conn: &Connection, goal_id: &str, step: Step) -> Result<Option<String
         Step::Questions => "intake",
         Step::Blueprint => "blueprint",
         Step::Cards => "planning",
+        Step::Fix => "running",
     };
     let Some(meta) = v4::get_goal_v4_meta(conn, goal_id)?.filter(|m| m.phase == phase) else {
         return Ok(None);
     };
-    if read::get_goal(conn, goal_id)?.is_none_or(|g| g.state != "active") {
+    // The last milestone fails its proofs after the goal's cards are all done.
+    let open = |state: &str| state == "active" || (step == Step::Fix && state == "done");
+    if read::get_goal(conn, goal_id)?.is_none_or(|g| !open(&g.state)) {
         return Ok(None);
     }
     let Some(row) = v4::get_phase0_session(conn, goal_id)? else {
@@ -694,6 +732,72 @@ fn take_cards(
     )
     .map_err(refused)?;
     forget(conn, &s.goal_id)
+}
+
+/// The bundle a [`Step::Fix`] is about.
+fn failed_bundle(conn: &Connection, state: &Drive) -> Result<Option<ProofBundle>> {
+    let Some(id) = &state.ask else {
+        return Ok(None);
+    };
+    Ok(load_bundle(conn, ProofSelector::Bundle(id))?)
+}
+
+/// Add the cards that repair a failed milestone proof to that milestone (§27.5
+/// `proof_fix_card`). After the last refused answer the person gets the row back.
+fn take_fix(
+    conn: &mut Connection,
+    cx: &Context<'_>,
+    goal: &Goal,
+    answer: &str,
+    now: f64,
+) -> Result<()> {
+    let id = &goal.session.goal_id;
+    let state = drive::load(conn, id, Step::Fix)?;
+    let Some(failed) = failed_bundle(conn, &state)? else {
+        return forget(conn, id);
+    };
+    let problems = match draft::cards(answer) {
+        Err(why) => malformed(&why),
+        Ok(Err(errors)) => draft::violations(&errors).iter().map(hint).collect(),
+        Ok(Ok(mut specs)) => {
+            for spec in &mut specs {
+                spec.milestone = Some(failed.milestone.as_str().to_owned());
+                // The goal has its one end-to-end card already.
+                spec.end_to_end = false;
+            }
+            let has = |kind| specs.iter().any(|s| s.kind == kind);
+            if has(CardKind::Test) && has(CardKind::Build) {
+                let violations = plan_violations(conn, Some(cx.git), id, &specs, now)?;
+                // The rules about a whole plan's milestones are not for a repair.
+                let violations: Vec<_> = violations
+                    .iter()
+                    .filter(|v| v.code != "m1_empty")
+                    .map(hint)
+                    .collect();
+                if violations.is_empty() {
+                    session::add_cards(conn, id, &specs, failed.milestone, now).map_err(refused)?;
+                    return forget(conn, id);
+                }
+                violations
+            } else {
+                vec!["a repair needs a test card and a build card".to_owned()]
+            }
+        }
+    };
+    if state.tries + 1 < PLAN_ROUNDS {
+        return note(conn, id, state, problems, now);
+    }
+    orch_store::write(conn, |tx| {
+        super::engine::event(
+            tx,
+            "goal_state",
+            crate::events::Level::Warn,
+            &[("goal", id), ("repo", cx.repo)],
+            json!({"state": "running", "reason": "no usable repair cards"}),
+            now,
+        )
+    })?;
+    forget(conn, id)
 }
 
 fn plan_violation(code: &str) -> Violation {

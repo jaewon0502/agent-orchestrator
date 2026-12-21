@@ -11,6 +11,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{Read, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -507,6 +508,35 @@ pub fn run_cli_proofs(
     conn: &mut Connection,
     req: &CliProofRunRequest<'_>,
 ) -> Result<CliProofRunOutcome, CliProofError> {
+    if orch_store::user_version(conn)? < 4 {
+        return Err(CliProofError::Invalid(
+            "proof bundles require schema version 4",
+        ));
+    }
+
+    if !req.steps.iter().any(|s| s.kind == ProofKind::CliTranscript) {
+        return Err(CliProofError::Invalid("no cli_transcript steps to run"));
+    }
+    let mut bundle = execute_cli_proofs(req, &AtomicBool::new(false))?;
+    let issued_ids = store_bundle(conn, &bundle)?;
+    for (artifact, id) in bundle.artifacts.iter_mut().zip(issued_ids) {
+        artifact.artifact_id = id;
+    }
+    let passed = bundle_gate_passed(&bundle);
+    Ok(CliProofRunOutcome { bundle, passed })
+}
+
+/// The part of [`run_cli_proofs`] that needs no database, for a thread of its own: run the
+/// steps and write their transcripts. The artifacts have no stored id yet. A step this engine
+/// cannot run is in the bundle as not run, which is no pass (§27.8 rule 15). Once `cancel` is
+/// set the commands end, and the bundle says nothing.
+///
+/// # Errors
+/// Returns [`CliProofError`] on invalid inputs or an I/O error.
+pub(crate) fn execute_cli_proofs(
+    req: &CliProofRunRequest<'_>,
+    cancel: &AtomicBool,
+) -> Result<ProofBundle, CliProofError> {
     if !valid_id(req.bundle_id)
         || parse_id(req.goal_id, Some(Kind::Goal)).is_err()
         || req
@@ -517,35 +547,40 @@ pub fn run_cli_proofs(
     {
         return Err(CliProofError::Invalid("invalid CLI proof run metadata"));
     }
-    if orch_store::user_version(conn)? < 4 {
-        return Err(CliProofError::Invalid(
-            "proof bundles require schema version 4",
-        ));
+    if req.steps.is_empty() {
+        return Err(CliProofError::Invalid("no proof steps to run"));
     }
 
-    let cli_steps: Vec<&ProofStep> = req
-        .steps
-        .iter()
-        .filter(|s| s.kind == ProofKind::CliTranscript)
-        .collect();
-    if cli_steps.is_empty() {
-        return Err(CliProofError::Invalid("no cli_transcript steps to run"));
-    }
-
-    let mut artifacts = Vec::with_capacity(cli_steps.len());
+    let mut artifacts = Vec::with_capacity(req.steps.len());
     let mut used_filenames = HashSet::new();
     let run_nonce = next_proof_run_nonce();
-    for (idx, step) in cli_steps.iter().enumerate() {
+    for (idx, step) in req.steps.iter().enumerate() {
         if !valid_id(&step.proof_id) {
             return Err(CliProofError::Invalid("invalid proof_id"));
+        }
+        if step.kind != ProofKind::CliTranscript {
+            artifacts.push(not_run(req, step, idx));
+            continue;
         }
         let Some(cmd) = &step.command else {
             return Err(CliProofError::Invalid(
                 "cli_transcript step missing command",
             ));
         };
-        let run1 = run_one_cli_step(req.work_dir, cmd, step.stdin.as_deref(), &step.expect);
-        let run2 = run_one_cli_step(req.work_dir, cmd, step.stdin.as_deref(), &step.expect);
+        let run1 = run_one_cli_step(
+            req.work_dir,
+            cmd,
+            step.stdin.as_deref(),
+            &step.expect,
+            cancel,
+        );
+        let run2 = run_one_cli_step(
+            req.work_dir,
+            cmd,
+            step.stdin.as_deref(),
+            &step.expect,
+            cancel,
+        );
         let flaky = run1.passed != run2.passed;
         let passed = run1.passed && run2.passed;
         let last = if !run2.passed { &run2 } else { &run1 };
@@ -611,7 +646,7 @@ pub fn run_cli_proofs(
         });
     }
 
-    let mut bundle = ProofBundle {
+    Ok(ProofBundle {
         bundle_id: req.bundle_id.to_owned(),
         goal_id: req.goal_id.to_owned(),
         milestone: req.milestone,
@@ -621,13 +656,43 @@ pub fn run_cli_proofs(
         artifacts,
         unexercised_transitions: Vec::new(),
         created_at: req.now,
+    })
+}
+
+fn not_run(req: &CliProofRunRequest<'_>, step: &ProofStep, idx: usize) -> ProofArtifact {
+    let message = |key, args, text_args| MessageRef {
+        key,
+        args,
+        text_args,
     };
-    let issued_ids = store_bundle(conn, &bundle)?;
-    for (artifact, id) in bundle.artifacts.iter_mut().zip(issued_ids) {
-        artifact.artifact_id = id;
+    let name = bounded_display_text(&step.proof_id, TextOrigin::Model, 240, false);
+    ProofArtifact {
+        artifact_id: format!("pa-tmp-{}", idx + 1),
+        proof_id: Some(step.proof_id.clone()),
+        kind: step.kind,
+        title: message(
+            MessageKey::ProofTitleNotRun,
+            BTreeMap::new(),
+            BTreeMap::from([("step".to_owned(), name)]),
+        ),
+        path: Some(step.path),
+        status: "skipped".to_owned(),
+        required: step.required,
+        flaky: false,
+        sha: req.sha.to_owned(),
+        how: message(
+            MessageKey::ProofHowRerun,
+            BTreeMap::from([
+                ("runs".to_owned(), Scalar::Int(0)),
+                ("sha".to_owned(), Scalar::Str(req.sha.to_owned())),
+            ]),
+            BTreeMap::new(),
+        ),
+        command: None,
+        file: None,
+        excerpt: None,
+        metric: None,
     }
-    let passed = bundle_gate_passed(&bundle);
-    Ok(CliProofRunOutcome { bundle, passed })
 }
 
 /// Whether `bundle` passes its proof gate: at least one artifact exists and every required
@@ -667,6 +732,7 @@ fn run_one_cli_step(
     cmd: &CommandSpec,
     stdin_text: Option<&str>,
     expect: &orch_contract::ProofExpect,
+    cancel: &AtomicBool,
 ) -> CliExecution {
     let Some(program) = cmd.argv.first().filter(|p| !p.trim().is_empty()) else {
         return CliExecution {
@@ -772,7 +838,7 @@ fn run_one_cli_step(
         match child.try_wait() {
             Ok(Some(st)) => break Some(st),
             Ok(None) => {
-                if Instant::now() >= deadline {
+                if Instant::now() >= deadline || cancel.load(Ordering::Relaxed) {
                     timed_out = true;
                     let _ = child.kill();
                     break child.wait().ok();
@@ -844,7 +910,7 @@ fn resolve_proof_cwd(work_dir: &Path, rel_cwd: &str) -> Option<PathBuf> {
 }
 
 fn next_proof_run_nonce() -> u64 {
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::AtomicU64;
     static RUN_SEQ: AtomicU64 = AtomicU64::new(1);
     let seq = RUN_SEQ.fetch_add(1, Ordering::Relaxed);
     let nanos = std::time::SystemTime::now()
@@ -1762,7 +1828,13 @@ mod tests {
             limits: None,
         };
         let started = Instant::now();
-        let exec = run_one_cli_step(&work_dir, &cmd_ignore, Some(&big_stdin), &expect);
+        let exec = run_one_cli_step(
+            &work_dir,
+            &cmd_ignore,
+            Some(&big_stdin),
+            &expect,
+            &AtomicBool::new(false),
+        );
         assert!(exec.timed_out);
         assert!(!exec.passed);
         assert!(
@@ -1793,7 +1865,13 @@ mod tests {
             limits: None,
         };
         let started2 = Instant::now();
-        let exec2 = run_one_cli_step(&work_dir, &cmd_bg, None, &expect_bg);
+        let exec2 = run_one_cli_step(
+            &work_dir,
+            &cmd_bg,
+            None,
+            &expect_bg,
+            &AtomicBool::new(false),
+        );
         assert!(!exec2.timed_out);
         assert!(
             exec2.passed,

@@ -5,8 +5,8 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 
 use orch_contract::{
-    ActionParams, ActionRequest, ActionResult, ActionStatus, AnswerChoice, Expect, FolderInfo,
-    TodoKind,
+    ActionParams, ActionRequest, ActionResponse, ActionResult, ActionStatus, AnswerChoice, Expect,
+    FolderInfo, Milestone, TodoKind,
 };
 
 use super::*;
@@ -595,5 +595,232 @@ fn a_recovery_choice_counts_only_for_the_row_on_screen() -> Test {
     assert_eq!(room.phase(), GoalPhase::Launching);
     let last = script.asked().pop().ok_or("not asked")?;
     assert!(last.contains("Start with M1"));
+    Ok(())
+}
+
+impl Room {
+    /// The goal launched, and the cards of `milestone` (or all) merged at `at`.
+    fn launched(script: &Script) -> Test<Self> {
+        let mut room = Self::new(ApprovalMode::ReviewImportant)?;
+        for answer in [NO_QUESTIONS, &design("Notes"), &cards()] {
+            script.say(answer);
+        }
+        run_until_settled(&room, script);
+        room.confirm();
+        run_until_settled(&room, script);
+        session::launch_goal(&mut room.db, &room.goal, LaunchMode::Now, 10.0)
+            .map_err(|e| format!("{e:?}"))?;
+        Ok(room)
+    }
+
+    fn merge(&mut self, milestone: Option<&str>, at: f64) -> Test {
+        orch_store::write(&mut self.db, |tx| {
+            tx.execute(
+                "INSERT INTO merges (id, repo_id, card_id, status, enqueued_at, updated_at, \
+                     merged_at)
+                 SELECT 'M' || c.id, c.repo_id, c.id, 'merged', ?2, ?2, ?2 FROM cards c \
+                 WHERE c.goal_id = 'G2' AND c.state != 'merged' \
+                   AND (?1 IS NULL OR c.milestone = ?1)",
+                (milestone, at),
+            )?;
+            tx.execute(
+                "UPDATE cards SET state = 'merged' \
+                 WHERE goal_id = 'G2' AND (?1 IS NULL OR milestone = ?1)",
+                [milestone],
+            )?;
+            Ok(())
+        })?;
+        self.clock.0.set(at + 1.0);
+        Ok(())
+    }
+
+    /// The interpreter prints `text`, as the product under proof would.
+    fn python_prints(&self, text: &str) -> Test {
+        fs::write(&self.python, format!("#!/bin/sh\necho {text}\n"))?;
+        Ok(())
+    }
+
+    fn proof(&self, milestone: Milestone) -> Option<ProofBundle> {
+        load_bundle(&self.db, ProofSelector::Goal(&self.goal, Some(milestone))).unwrap()
+    }
+
+    fn decide(&mut self, id: &str, params: ActionParams) -> ActionResponse {
+        let board = Board::new();
+        let facts = EngineFacts::new("run", 1.0);
+        let now = self.clock.now();
+        let req = ActionRequest {
+            request_id: id.into(),
+            action: params.action(),
+            item_id: Some(format!("proof_failed:{}", self.goal)),
+            target: orch_contract::TargetRef::new(orch_contract::ids::Kind::Goal, &self.goal).ok(),
+            params,
+            expect: Expect {
+                snapshot_seq: None,
+                item_version: None,
+                blueprint: None,
+                merge_id: None,
+            },
+        };
+        board.answer(&mut self.db, &facts, &req, 0, now).unwrap()
+    }
+}
+
+/// Drive the proofs, and the planner, without the cards' own work.
+fn prove(room: &mut Room, script: &Script) {
+    let mut proofs = crate::manager::proofs::Proofs::default();
+    let mut planning = Planning::default();
+    planning.connect(Box::new(script.clone()));
+    let git = Arc::new(crate::manager::runtime::registered(&room.paths, &room.db, "R1").unwrap());
+    let guard = FolderGuard::default();
+    let mut idle = 0;
+    while idle < 20 {
+        let cx = Context {
+            git: &git,
+            paths: &room.paths,
+            repo: "R1",
+            python: &room.python,
+            guard: &guard,
+            clock: &room.clock,
+            watched: false,
+            facts: None,
+        };
+        let mut changed = planning.collect(&mut room.db, &cx).unwrap();
+        changed |= planning.advance(&mut room.db, &cx).unwrap();
+        changed |= proofs.collect(&mut room.db, &room.clock).unwrap();
+        changed |= proofs
+            .advance(&mut room.db, &git, &room.paths, "R1", &room.clock)
+            .unwrap();
+        let waits = changed || planning.busy() || proofs.busy();
+        idle = if waits { 0 } else { idle + 1 };
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn a_finished_milestone_is_proved_once_and_shows_its_preview() -> Test {
+    let script = Script::default();
+    let mut room = Room::launched(&script)?;
+    room.python_prints("added a note")?;
+    prove(&mut room, &script);
+    assert_eq!(room.proof(Milestone::M1), None, "its cards are open");
+
+    room.merge(Some("M1"), 20.0)?;
+    prove(&mut room, &script);
+    let bundle = room.proof(Milestone::M1).ok_or("no proof")?;
+    assert_eq!(bundle.artifacts.len(), 1);
+    assert_eq!(bundle.artifacts[0].status, "pass");
+    assert!(crate::phase0::proof::m1_preview_ready(
+        &room.db, &room.goal
+    )?);
+    prove(&mut room, &script);
+    assert_eq!(room.proof(Milestone::M1), Some(bundle), "not run again");
+    assert!(room.rows().is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_failed_proof_waits_for_a_person_who_runs_it_again() -> Test {
+    let script = Script::default();
+    let mut room = Room::launched(&script)?;
+    room.python_prints("nothing")?;
+    room.merge(None, 20.0)?;
+    prove(&mut room, &script);
+    let failed = room.proof(Milestone::M1).ok_or("no proof")?;
+    assert_eq!(room.rows(), [TodoKind::ProofFailed]);
+    assert!(gate::holds_briefing(&room.db, &room.goal)?);
+
+    let of = |bundle_id: &str| ActionParams::ProofRerun {
+        bundle_id: bundle_id.into(),
+    };
+    let unknown = room.decide("r-1", of("G2-M1-9"));
+    assert_eq!(unknown.status, ActionStatus::Rejected);
+    room.python_prints("added")?;
+    let again = room.decide("r-2", of(&failed.bundle_id));
+    assert_eq!(again.status, ActionStatus::Accepted);
+    assert!(room.rows().is_empty(), "it runs again");
+    let twice = room.decide("r-3", of(&failed.bundle_id));
+    assert_eq!(twice.status, ActionStatus::Stale);
+
+    room.clock.0.set(30.0);
+    prove(&mut room, &script);
+    let passed = room.proof(Milestone::M1).ok_or("no proof")?;
+    assert_ne!(passed.bundle_id, failed.bundle_id);
+    assert_eq!(
+        (passed.sha, passed.artifacts[0].status.as_str()),
+        (failed.sha, "pass")
+    );
+    assert!(room.rows().is_empty());
+    assert!(!gate::holds_briefing(&room.db, &room.goal)?);
+    Ok(())
+}
+
+#[test]
+fn a_repair_adds_cards_to_the_failed_milestone_and_opens_a_done_goal() -> Test {
+    let script = Script::default();
+    let mut room = Room::launched(&script)?;
+    room.python_prints("nothing")?;
+    room.merge(None, 20.0)?;
+    orch_store::write(&mut room.db, |tx| {
+        work::set_goal_state(tx, "G2", "done", 21.0)?;
+        v4::set_goal_phase(tx, "G2", "running", 21.0).map(|_| ())
+    })?;
+    prove(&mut room, &script);
+    let failed = room.proof(Milestone::M1).ok_or("no proof")?;
+    let fix = ActionParams::ProofFixCard {
+        bundle_id: failed.bundle_id,
+    };
+    // The first answer reuses a slug of the goal, the second one is good.
+    script.say(&cards());
+    script.say(
+        &json!({"cards": [
+            card("repair-test", "test", "M2", "repair-test", true),
+            card("repair", "build", "M2", "repair-test", false),
+        ]})
+        .to_string(),
+    );
+    assert_eq!(room.decide("r-1", fix).status, ActionStatus::Accepted);
+    prove(&mut room, &script);
+    let asked = script.asked();
+    assert!(asked[asked.len() - 2].contains("nothing"), "the transcript");
+    let added: i64 = room.db.query_row(
+        "SELECT count(*) FROM cards WHERE slug IN ('repair-test', 'repair') \
+             AND milestone = 'M1' AND goal_id = 'G2'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(added, 2);
+    let goal = read::get_goal(&room.db, "G2")?.ok_or("no goal")?;
+    assert_eq!(goal.state, "active");
+    assert_eq!(room.phase(), GoalPhase::Running);
+    assert!(room.rows().is_empty(), "the repair is under way");
+
+    // Once merged, the milestone is proved again.
+    room.python_prints("added")?;
+    room.merge(None, 40.0)?;
+    prove(&mut room, &script);
+    let now = room.proof(Milestone::M1).ok_or("no proof")?;
+    assert_eq!(now.artifacts[0].status, "pass");
+    Ok(())
+}
+
+#[test]
+fn an_unusable_repair_gives_the_row_back() -> Test {
+    let script = Script::default();
+    let mut room = Room::launched(&script)?;
+    room.python_prints("nothing")?;
+    room.merge(Some("M1"), 20.0)?;
+    prove(&mut room, &script);
+    let failed = room.proof(Milestone::M1).ok_or("no proof")?;
+    let before = script.asked().len();
+    for _ in 0..3 {
+        script.say("{}");
+    }
+    let fix = ActionParams::ProofFixCard {
+        bundle_id: failed.bundle_id,
+    };
+    assert_eq!(room.decide("r-1", fix).status, ActionStatus::Accepted);
+    prove(&mut room, &script);
+    assert_eq!(script.asked().len(), before + 3);
+    assert_eq!(room.rows(), [TodoKind::ProofFailed]);
     Ok(())
 }
