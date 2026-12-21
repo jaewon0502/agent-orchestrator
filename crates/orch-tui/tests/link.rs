@@ -318,6 +318,15 @@ impl EngineClient for Faults {
 
     fn act(&mut self, req: &ActionRequest) -> Result<ActionResponse, ClientError> {
         let mut response = self.mock.act(req)?;
+        // The engine handled the request, but its reply never reached the screen.
+        let lost = match self.fault {
+            "lost resume" => req.action == ActionKind::Resume,
+            "lost confirm" => req.action == ActionKind::Confirm,
+            _ => false,
+        };
+        if lost {
+            return Err(ClientError::Offline("reply lost".into()));
+        }
         match self.fault {
             "stale" => {
                 response.status = ActionStatus::Stale;
@@ -457,6 +466,43 @@ fn stale_actions_are_resynced_not_retried_and_mismatched_replies_fail_closed() {
         }
         assert!(link.challenge().is_none());
         assert_eq!(link.client_mut().mock.requests().len(), 1);
+    }
+}
+
+#[test]
+fn a_lost_reply_is_not_resent_and_reconnecting_restores_no_dialog() {
+    for (fault, sent) in [("lost resume", 1), ("lost confirm", 2)] {
+        let mut link = with_fault(fault);
+        let now = link.client_mut().mock.now();
+        let request = resume(link.snapshot().unwrap());
+        // The engine's challenge ID, whether or not the screen ever displayed it.
+        let challenge = if fault == "lost resume" {
+            assert_eq!(link.act(&request), Err(LinkError::Offline));
+            "ch-1".to_owned()
+        } else {
+            let reply = link.act(&request).unwrap();
+            let id = reply.challenge.unwrap().challenge_id;
+            assert_eq!(
+                link.confirm(&id, "enter".into(), now),
+                Err(LinkError::Offline)
+            );
+            id
+        };
+        // The outcome is unknown: the session and its dialog are gone, nothing is retried.
+        assert!(link.snapshot().is_none() && !link.writable() && link.challenge().is_none());
+        assert_eq!(link.client_mut().mock.requests().len(), sent, "{fault}");
+        // A new handshake shows what the engine did instead of repeating the request.
+        assert_eq!(link.connect(), Ok(Sync::Snapshot));
+        let engine = link.client_mut().mock.state().clone();
+        assert_eq!(link.snapshot(), Some(&engine));
+        let resumed = fault == "lost confirm";
+        assert_eq!(engine.todo.decide_now.is_empty(), resumed);
+        assert!(link.writable() && link.challenge().is_none());
+        assert_eq!(
+            link.confirm(&challenge, "again".into(), now),
+            Err(LinkError::NoConfirmation)
+        );
+        assert_eq!(link.client_mut().mock.requests().len(), sent, "{fault}");
     }
 }
 
