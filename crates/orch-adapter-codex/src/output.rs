@@ -692,6 +692,48 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_one_shot_stream_cannot_restart_or_extend_its_turn() {
+        let completed = concat!(
+            r#"{"type":"item.completed","item":{"type":"agent_message","text":"first"}}"#,
+            "\n",
+            r#"{"type":"turn.completed","usage":{"input_tokens":12,"cached_input_tokens":0,"output_tokens":2}}"#,
+            "\n"
+        );
+        for (before, late) in [
+            (
+                "",
+                r#"{"type":"thread.started","thread_id":"019bd247-ad49-7000-a000-000000000002"}"#,
+            ),
+            ("", r#"{"type":"turn.started"}"#),
+            (completed, r#"{"type":"turn.started"}"#),
+            (
+                completed,
+                r#"{"type":"item.completed","item":{"type":"agent_message","text":"late"}}"#,
+            ),
+            (
+                completed,
+                r#"{"type":"item.started","item":{"type":"command_execution","id":"t1","command":"ls"}}"#,
+            ),
+        ] {
+            let mut turn = Turn::default();
+            turn.feed(format!("{BEGIN}{before}").as_bytes(), false)
+                .unwrap();
+            assert_eq!(
+                turn.feed(late.as_bytes(), true),
+                Err(Failure::MalformedOutput),
+                "{before}{late}"
+            );
+            // The rollout follows this ID, and the report returns this text.
+            assert_eq!(
+                turn.thread_id(),
+                Some("019bd247-ad49-7000-a000-000000000001")
+            );
+            let text = (!before.is_empty()).then_some("first");
+            assert_eq!(turn.text.as_deref(), text, "{before}{late}");
+        }
+    }
+
     /// `Turn` (standalone runner) and `CodexAdapter::parse_stdout_line` (engine) read the
     /// same JSONL. On well-ordered streams of known types they must agree on rejection,
     /// final text, usage, terminal failure and completion. Ordering and unknown types are
