@@ -11,6 +11,7 @@ use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as 
 use std::path::{Path, PathBuf};
 
 use orch_contract::{DoctorReport, FolderKind, PersonalSkill};
+use orch_store::read;
 use orch_store::work::{self, RepoRow};
 use orch_store::write::{IdKind, kv_set};
 
@@ -318,6 +319,47 @@ pub fn apply_first(paths: &StatePaths, dir: &Path, now: f64) -> Result<bool> {
     Ok(true)
 }
 
+/// Whether a full stop holds this installation: one on record, or a request no manager has
+/// taken yet. A manager started now would end at once.
+///
+/// # Errors
+/// A database failure.
+pub fn fully_stopped(paths: &StatePaths) -> Result<bool> {
+    if paths.stop_request().symlink_metadata().is_ok() {
+        return Ok(true);
+    }
+    if !paths.db().exists() {
+        return Ok(false);
+    }
+    let conn = orch_store::open_read_only(paths.db())?;
+    if orch_store::user_version(&conn)? == 0 {
+        return Ok(false);
+    }
+    Ok(read::active_stops(&conn)?.iter().any(|s| s.scope == "all"))
+}
+
+/// Lift the full stop while no manager runs. Only a person may (§11.2): the caller has asked.
+///
+/// # Errors
+/// A running manager, a request that is no file of ours, or a database failure.
+pub fn lift_full_stop(paths: &StatePaths, now: f64) -> Result<()> {
+    let (_lock, mut conn) = runtime::lock_state(paths)?;
+    match paths.stop_request().symlink_metadata() {
+        Ok(meta) if meta.is_file() => {
+            fs::remove_file(paths.stop_request()).map_err(|_| InstallError::Root)?;
+        }
+        Ok(_) => return Err(InstallError::Root),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(_) => return Err(InstallError::Root),
+    }
+    orch_store::write(&mut conn, |tx| {
+        crate::control::resume(tx, "all", None, now)
+            .map(|_| ())
+            .map_err(|_| orch_store::StoreError::Invalid("cannot lift the full stop"))
+    })?;
+    Ok(())
+}
+
 /// Whether the installation's database is from the earlier Python release. The first manager
 /// start upgrades it, and that release cannot open it afterwards: ask the person first.
 ///
@@ -458,6 +500,32 @@ mod tests {
     fn rows(paths: &StatePaths) -> usize {
         let conn = orch_store::open_read_only(paths.db()).unwrap();
         work::list_repos(&conn).unwrap().len()
+    }
+
+    /// §11.2: `orch stop` holds the installation until a person lifts it, with a manager that
+    /// recorded it or without one.
+    #[test]
+    fn a_full_stop_holds_until_it_is_lifted() -> Test {
+        let p = place()?;
+        let stopped = || fully_stopped(&p.paths).map_err(|e| format!("{e:?}"));
+        assert!(!stopped()?);
+        prepare(&p.paths, &p.config).map_err(|e| format!("{e:?}"))?;
+        assert!(!stopped()?);
+        fs::write(p.paths.stop_request(), "1")?;
+        assert!(stopped()?);
+        lift_full_stop(&p.paths, 2.0).map_err(|e| format!("{e:?}"))?;
+        assert!(!stopped()?);
+
+        let mut conn = orch_store::open(p.paths.db())?;
+        orch_store::write(&mut conn, |tx| {
+            crate::control::stop(tx, "all", None, 0, 3.0)
+                .map(|_| ())
+                .map_err(|_| orch_store::StoreError::Invalid("stop"))
+        })?;
+        assert!(stopped()?);
+        lift_full_stop(&p.paths, 4.0).map_err(|e| format!("{e:?}"))?;
+        assert!(!stopped()?);
+        Ok(())
     }
 
     #[test]

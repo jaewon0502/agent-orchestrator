@@ -3029,7 +3029,14 @@ impl Board {
         lease.state.unwrap_or(LeaseState::NotUsed)
     }
 
-    fn take_lease(&self) -> Result<u64, WireError> {
+    /// The lease in the feed the screens read.
+    #[cfg(test)]
+    pub(crate) fn shown_lease(&self) -> Option<LeaseState> {
+        let feed = lock(&self.feed);
+        feed.as_ref().map(|f| f.snapshot().engine.lease)
+    }
+
+    pub(crate) fn take_lease(&self) -> Result<u64, WireError> {
         let mut lease = lock(&self.lease);
         let now = Instant::now();
         if !lease.left && lease.holder.is_some_and(|(_, until)| until > now) {

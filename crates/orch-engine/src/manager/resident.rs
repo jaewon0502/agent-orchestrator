@@ -283,6 +283,8 @@ impl Drop for Member {
 
 /// A resident's human socket: the server thread and the manager thread's end of its inbox.
 struct Humans {
+    /// When the socket opened: a screen is expected within a lease's time.
+    since: Instant,
     desk: Desk,
     facts: EngineFacts,
     stopper: Stopper,
@@ -310,6 +312,8 @@ struct Answering<'b> {
     facts: &'b EngineFacts,
     clock: &'b dyn Clock,
     running: i64,
+    /// The lease the feed shows.
+    lease: orch_contract::LeaseState,
 }
 
 impl Pump for Answering<'_> {
@@ -322,6 +326,19 @@ impl Pump for Answering<'_> {
     }
 
     fn serve(&mut self, conn: &mut Connection, wait: Duration) {
+        // A screen renews its lease only once the feed shows it, and this step can take longer
+        // than a lease lasts. The pause for a lost one is recorded after the step.
+        let lease = self.desk.board().lease_state();
+        if lease != self.lease && lease != orch_contract::LeaseState::NotUsed {
+            let facts = EngineFacts {
+                lease,
+                ..self.facts.clone()
+            };
+            let now = self.clock.now();
+            if self.desk.board().publish(conn, &facts, now).is_ok() {
+                self.lease = lease;
+            }
+        }
         if let Some(ticket) = self.desk.next(wait) {
             let now = self.clock.now();
             reply(self.desk, self.facts, conn, ticket, self.running, now);
@@ -600,6 +617,7 @@ impl<'a, P: Pool> Resident<'a, P> {
             .spawn(move || server.serve())
             .map_err(|_| Error::Invalid("cannot start the human socket"))?;
         self.humans = Some(Humans {
+            since: Instant::now(),
             desk,
             facts,
             stopper,
@@ -748,6 +766,14 @@ impl<'a, P: Pool> Resident<'a, P> {
         };
         // The screens show the mode in force and send `exit_choice` by it.
         humans.facts.modes.run_mode = run_mode;
+        // The terminal that started this manager can go before its screen takes the lease.
+        let next = if next == orch_contract::LeaseState::NotUsed
+            && humans.since.elapsed() >= crate::human::handler::LEASE_TTL
+        {
+            orch_contract::LeaseState::Lost
+        } else {
+            next
+        };
         if run_mode != orch_contract::RunMode::Foreground || next == orch_contract::LeaseState::Held
         {
             self.lease_loss_pause_pending = false;
@@ -879,6 +905,10 @@ impl<'a, P: Pool> Resident<'a, P> {
         let result = self.tick(judge);
         if result.as_ref().is_err_and(|e| !recoverable(e)) {
             self.stopping = true;
+        }
+        if matches!(result, Ok(Step::Progress)) {
+            // Checks of finished cards go on while the queue is paused.
+            self.unwatched_since = None;
         }
         // Unknown now is asked again after the next step.
         let _ = self.end_unwatched();
@@ -1283,6 +1313,7 @@ impl<'a, P: Pool> Resident<'a, P> {
                 facts: &h.facts,
                 clock: self.clock,
                 running: 0,
+                lease: h.facts.lease,
             });
             let turn = runtime::advance(
                 PhaseContext {
@@ -1339,6 +1370,7 @@ impl<'a, P: Pool> Resident<'a, P> {
             facts: &h.facts,
             clock: self.clock,
             running: self.running.len() as i64,
+            lease: h.facts.lease,
         });
         let (paths, python) = (&self.paths, &self.python);
         let runner = super::ports::aside(
@@ -2371,6 +2403,33 @@ pub(super) mod tests {
             Ok(())
         })?;
         assert!(ends(&mut resident, Released)?);
+
+        // No screen came at all: the same as a lost one, once a lease's time is over.
+        let humans = resident.humans.as_mut().ok_or("no screens")?;
+        humans.facts.lease = orch_contract::LeaseState::NotUsed;
+        resident.sync_lease()?;
+        assert!(!ends(&mut resident, orch_contract::LeaseState::NotUsed)?);
+        let humans = resident.humans.as_mut().ok_or("no screens")?;
+        humans.since = Instant::now()
+            .checked_sub(crate::human::handler::LEASE_TTL)
+            .ok_or("clock")?;
+        assert!(ends(&mut resident, orch_contract::LeaseState::NotUsed)?);
+
+        // A screen that came during a long step is shown before the step ends, so it renews.
+        let humans = resident.humans.as_ref().ok_or("no screens")?;
+        let board = humans.desk.board();
+        board.take_lease().map_err(|_| "the lease is free")?;
+        let mut answering = Answering {
+            desk: &humans.desk,
+            facts: &humans.facts,
+            clock: &clock,
+            running: 0,
+            lease: humans.facts.lease,
+        };
+        answering.begin(&mut db);
+        assert_eq!(board.shown_lease(), Some(Lost));
+        answering.serve(&mut db, Duration::ZERO);
+        assert_eq!(board.shown_lease(), Some(Held));
 
         // A goal that was under way keeps the pause until the screen resumes it.
         orch_store::write(&mut db, |tx| {
