@@ -1,0 +1,378 @@
+//! `orch` as a person types it (DESIGN.md §22.3, §22.4, §23.1): nothing is made before the
+//! first Enter, then the manager starts in a session of its own and the screen opens, and a
+//! sentence becomes a goal. Every CLI here is a script and every folder is temporary.
+
+use std::fs;
+use std::hash::{BuildHasher, RandomState};
+use std::io::Write as _;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{ChildStdin, Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use orch_engine::state::StatePaths;
+
+const ORCH: &str = env!("CARGO_BIN_EXE_orch");
+const WAIT: Duration = Duration::from_secs(60);
+
+/// The fixed part of a message before its first placeholder, as printed in Korean.
+fn ko(key: &str) -> String {
+    let table: toml::Table = include_str!("../messages/ko.toml").parse().unwrap();
+    let text = table[key].as_str().unwrap();
+    text.split('{').next().unwrap().to_owned()
+}
+
+struct Home(PathBuf);
+
+/// A command at a terminal, with what it wrote so far and a way to type.
+struct Typed {
+    out: PathBuf,
+    keys: Option<ChildStdin>,
+}
+
+impl Typed {
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&fs::read(self.out.with_extension("out")).unwrap_or_default())
+            .into_owned()
+    }
+
+    fn until(&self, what: &str, done: impl Fn(&Self) -> bool) {
+        let deadline = Instant::now() + WAIT;
+        while !done(self) {
+            assert!(Instant::now() < deadline, "no {what} in:\n{}", self.text());
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn shows(&self, text: &str) {
+        self.until(text, |t| t.text().contains(text));
+    }
+
+    fn types(&mut self, keys: &str) {
+        let to = self.keys.as_mut().unwrap();
+        to.write_all(keys.as_bytes()).unwrap();
+    }
+
+    fn ends(mut self) -> (i32, String) {
+        drop(self.keys.take());
+        let rc = self.out.with_extension("rc");
+        self.until("end", |_| rc.exists());
+        let code = fs::read_to_string(rc).unwrap().trim().parse().unwrap();
+        (code, self.text())
+    }
+}
+
+fn script(path: &Path, text: &str) {
+    fs::write(path, text).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// `probe` with the JUnit report the checks ask a pytest for first.
+fn probe_with_report(probe: &str) -> String {
+    let report = r#"for a in "$@"; do case "$a" in --junitxml=*) cat > "${a#--junitxml=}" <<'EOF'
+<testsuite name="pytest" tests="2" errors="0" failures="1" skipped="0">
+  <testcase classname="test_probe" file="test_probe.py" name="test_ready"/>
+  <testcase classname="test_probe" file="test_probe.py" name="test_red"><failure message="red">red</failure></testcase>
+</testsuite>
+EOF
+;; esac; done
+printf"#;
+    probe.replacen("\nprintf", &format!("\n{report}"), 1)
+}
+
+impl Home {
+    fn new() -> Self {
+        let id = RandomState::new().hash_one(());
+        // Under /tmp: a socket path must stay short on macOS.
+        let root = Path::new("/tmp").join(format!("orch-entry-{id:016x}"));
+        let mut dirs = fs::DirBuilder::new();
+        dirs.mode(0o700).recursive(true).create(&root).unwrap();
+        let home = Self(root.canonicalize().unwrap());
+        for dir in ["bin", "ran", "work/.venv/bin"] {
+            dirs.create(home.0.join(dir)).unwrap();
+        }
+        // The machine's own Python may have pytest.
+        for name in ["python3", "python"] {
+            script(&home.0.join("bin").join(name), "#!/bin/sh\nexit 1\n");
+        }
+        home
+    }
+
+    /// A Python of the folder that says it has pytest.
+    fn python(&self) {
+        let probe = "#!/bin/sh\nif [ \"$1\" = \"-I\" ]; then printf 'os sys\\n'; exit 0; fi\nprintf '\\nVERSIONS 3.12.0 8.0.0\\nROOT json re\\nSRC\\n'\nexit 1\n";
+        script(
+            &self.0.join("work/.venv/bin/python"),
+            &probe_with_report(probe),
+        );
+    }
+
+    /// A logged-in Claude Code of a tested version that answers no call.
+    fn claude(&self) {
+        script(
+            &self.0.join("bin/claude"),
+            "#!/bin/sh\ncase \"$1\" in\n--version) echo '2.1.337 (Claude Code)';;\nauth) exit 0;;\n*) exit 1;;\nesac\n",
+        );
+    }
+
+    fn state(&self) -> PathBuf {
+        self.0.join("state")
+    }
+
+    fn command(&self, program: &str) -> Command {
+        let mut cmd = Command::new(program);
+        cmd.env_clear()
+            .env("ORCH_STATE_HOME", self.state())
+            .env("ORCH_CONFIG_HOME", self.0.join("config"))
+            .env("HOME", &self.0)
+            .env(
+                "PATH",
+                format!("{}:/usr/bin:/bin", self.0.join("bin").display()),
+            )
+            .env("SHELL", "/bin/sh")
+            .env("TERM", "xterm-256color")
+            .current_dir(self.0.join("work"))
+            .stdin(Stdio::null());
+        cmd
+    }
+
+    /// `orch` with `args` at a terminal of its own, out of this test's ancestry: the shell that
+    /// starts it exits, so an agent CLI that runs the tests is not above it (§2.1).
+    fn types_in(&self, folder: &str, args: &[&str]) -> Typed {
+        let id = RandomState::new().hash_one(());
+        let out = self.0.join(format!("ran/{id:016x}"));
+        let mut words = vec!["script".to_owned()];
+        if cfg!(target_os = "linux") {
+            let line: Vec<String> = std::iter::once(&ORCH)
+                .chain(args)
+                .map(|w| format!("'{w}'"))
+                .collect();
+            words.extend(["-qec".into(), line.join(" "), "/dev/null".into()]);
+        } else {
+            words.extend(["-q".into(), "/dev/null".into(), ORCH.into()]);
+            words.extend(args.iter().map(|a| (*a).to_owned()));
+        }
+        let mut shell = self.command("/bin/sh");
+        shell.current_dir(self.0.join(folder));
+        // SAFETY: setsid is async-signal-safe and touches no memory of this process.
+        unsafe {
+            shell.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        // A job of a shell without job control reads nothing unless told to.
+        let line = r#"exec 3<&0; ( cat <&3 | "$@" >"$0.out" 2>&1; echo $? >"$0.tmp"; mv "$0.tmp" "$0.rc" ) &"#;
+        let mut shell = shell
+            .arg("-c")
+            .arg(line)
+            .arg(&out)
+            .args(&words)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        // Held open, the terminal has no end of input.
+        let keys = shell.stdin.take().unwrap();
+        assert!(shell.wait().unwrap().success());
+        Typed {
+            out,
+            keys: Some(keys),
+        }
+    }
+
+    fn types(&self, args: &[&str]) -> Typed {
+        self.types_in("work", args)
+    }
+
+    /// Make the work folder a repository with one commit.
+    fn repository(&self) {
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.invalid",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "first",
+            ],
+        ] {
+            assert!(self.command("git").args(args).status().unwrap().success());
+        }
+    }
+
+    /// Wait until `orch status` reads the store: no manager answers.
+    #[track_caller]
+    fn no_manager(&self) {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let out = self.command(ORCH).arg("status").output().unwrap();
+            if out.status.code() == Some(3) {
+                return;
+            }
+            let log = fs::read_to_string(self.state().join("manager.log"));
+            assert!(Instant::now() < deadline, "goes on: {out:?} {log:?}");
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    fn untouched(&self) -> bool {
+        !self.state().exists() && !self.0.join("config").exists()
+    }
+}
+
+impl Drop for Home {
+    fn drop(&mut self) {
+        // A manager this test started stops on the request file, whatever failed before.
+        if self.state().is_dir() {
+            let _ = fs::write(self.state().join("stop-request"), "0");
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while self.state().join("sockets/human/orch.sock").exists() && Instant::now() < deadline
+            {
+                thread::sleep(Duration::from_millis(50));
+            }
+        }
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn nothing_is_made_until_the_machine_is_ready_and_the_person_agrees() {
+    let home = Home::new();
+    // Without a terminal: the status, and no start.
+    let out = home.command(ORCH).output().unwrap();
+    assert_eq!(out.status.code(), Some(4));
+    let out = home.command(ORCH).arg("make a page").output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let out = home.command(ORCH).arg("statsu").output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(home.untouched());
+
+    let (code, text) = home.types(&[]).ends();
+    assert_eq!(code, 1);
+    assert!(text.contains(&ko("open_no_claude")), "{text}");
+    home.claude();
+    let (code, text) = home.types(&["make a page"]).ends();
+    assert_eq!(code, 1);
+    assert!(text.contains(&ko("say_not_ready")), "{text}");
+    // The folder's Python runs only once the person agreed.
+    let mut orch = home.types(&[]);
+    orch.shows("2.1.337");
+    orch.types("\r");
+    orch.shows(&ko("open_no_python"));
+    assert_eq!(orch.ends().0, 1);
+
+    home.python();
+    let mut orch = home.types(&[]);
+    orch.shows("2.1.337");
+    orch.types("q\r");
+    let (code, text) = orch.ends();
+    assert_eq!(code, 1);
+    assert!(text.contains(&ko("open_cancelled")), "{text}");
+    assert!(home.untouched());
+
+    // The check makes no installation either.
+    let out = home.command(ORCH).arg("doctor").output().unwrap();
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("claude 2.1.337"), "{text}");
+    assert!(home.untouched());
+}
+
+#[test]
+fn enter_starts_a_manager_that_outlives_the_screen_and_takes_a_sentence() {
+    let home = Home::new();
+    home.claude();
+    home.python();
+    home.repository();
+    let mut orch = home.types(&[]);
+    orch.shows("2.1.337");
+    orch.types("\r");
+    // The screen is there once it switches to the alternate screen.
+    orch.shows("\u{1b}[?1049h");
+    orch.types("q");
+    let (code, text) = orch.ends();
+    assert_eq!(code, 0, "{text}");
+
+    // The manager answers, without the screen.
+    let (code, text) = home.types(&["status"]).ends();
+    assert_eq!(code, 0, "{text}");
+    let (code, text) = home.types(&["make a page"]).ends();
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains(&ko("say_taken")), "{text}");
+
+    // With a goal under way, leaving asks; `b` lets it go on without a screen.
+    for (key, said) in [("b\r", "leave_background"), ("\r", "leave_paused")] {
+        let mut orch = home.types(&[]);
+        orch.shows("\u{1b}[?1049h");
+        orch.types("q");
+        orch.shows(&ko("leave_ask"));
+        orch.types(key);
+        orch.shows(&ko(said));
+        assert_eq!(orch.ends().0, 0);
+    }
+
+    // Another folder is not taken for the one the manager serves.
+    fs::create_dir(home.0.join("other")).unwrap();
+    for args in [&[][..], &["make a page"]] {
+        let (code, text) = home.types_in("other", args).ends();
+        assert_eq!(code, 1);
+        assert!(text.contains(&ko("open_elsewhere")), "{text}");
+    }
+    let (code, text) = home.types(&["stop"]).ends();
+    assert_eq!(code, 0, "{text}");
+    home.no_manager();
+
+    // A full stop holds until the person lifts it (§11.2).
+    let mut orch = home.types(&[]);
+    orch.shows(&ko("open_stopped"));
+    orch.types("q\r");
+    orch.shows(&ko("open_cancelled"));
+    assert_eq!(orch.ends().0, 1);
+    let mut orch = home.types(&[]);
+    orch.shows(&ko("open_stopped"));
+    orch.types("\r");
+    orch.shows("\u{1b}[?1049h");
+    orch.types("q");
+    orch.shows(&ko("leave_ask"));
+    orch.types("b\r");
+    orch.shows(&ko("leave_background"));
+    assert_eq!(orch.ends().0, 0);
+
+    // A goal that the loss of a screen interrupted goes on with the next manager (§26.6).
+    let paths = StatePaths::new(home.state());
+    let beat = fs::read_to_string(paths.heartbeat()).unwrap();
+    let pid = beat
+        .split(|c: char| !c.is_ascii_digit())
+        .find(|w| !w.is_empty());
+    let pid: libc::pid_t = pid.unwrap().parse().unwrap();
+    // SAFETY: the manager this test started; it wrote its id a moment ago.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+    home.no_manager();
+    let mut db = orch_store::open(paths.db()).unwrap();
+    orch_store::write(&mut db, |tx| {
+        orch_store::v4::set_goal_phase(tx, "G1", "running", 1.0)?;
+        orch_engine::control::pause_for_lease_loss(tx, 1.0)
+            .map(|_| ())
+            .map_err(|_| orch_store::StoreError::Invalid("pause"))
+    })
+    .unwrap();
+    drop(db);
+    let mut orch = home.types(&[]);
+    orch.shows(&ko("open_resumed"));
+    orch.shows("\u{1b}[?1049h");
+    orch.types("q");
+    orch.shows(&ko("leave_ask"));
+    orch.types("s\r");
+    orch.shows("전체 정지");
+    assert_eq!(orch.ends().0, 0);
+    home.no_manager();
+}

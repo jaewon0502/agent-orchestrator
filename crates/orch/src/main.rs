@@ -4,16 +4,23 @@
 use std::process::ExitCode;
 use std::{env, ffi::OsString};
 
+use orch::planner::ManagedPlanner;
+use orch::probe::Probe;
 use orch::verifier::ManagedJudge;
 use orch::workers::{Bindings, ManagedPool};
+use orch_contract::Locale;
+use orch_engine::human::handler::Board;
 use orch_engine::human::server::ServerOptions;
-use orch_engine::manager::ports::LiveJudge;
+use orch_engine::manager::install;
+use orch_engine::manager::ports::{Clock as _, LiveJudge};
 use orch_engine::manager::resident::{Resident, Step};
 use orch_engine::manager::runtime::{self, Turn};
 use orch_engine::manager::{Error, sample};
+use orch_engine::phase0::folder::{FolderGuard, inspect};
 use orch_engine::state::StatePaths;
 use orch_tui::maedeup::terminal;
 
+mod entry;
 mod light;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -51,6 +58,17 @@ fn control_dir() -> Result<PathBuf, Error> {
         ));
     }
     Ok(root.join("control"))
+}
+
+fn place() -> Result<entry::Place, Error> {
+    Ok(entry::Place {
+        paths: state_paths()?,
+        control: control_dir()?,
+        cwd: env::current_dir().map_err(|_| Error::Invalid("working directory unavailable"))?,
+        home: env::var_os("HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute()),
+    })
 }
 
 fn dispatch(
@@ -103,8 +121,18 @@ fn resident(repo: &str, python: &Path) -> Result<(), Error> {
     runtime::install_stop_handlers()?;
     let paths = state_paths()?;
     let control = control_dir()?;
+    let home = env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute());
+    let probe = Probe {
+        paths: paths.clone(),
+        search: env::var_os("PATH").unwrap_or_default(),
+        home: home.clone(),
+    };
+    // Before the lock and the socket: it takes seconds, and no one is answered meanwhile.
+    let machine = probe.look();
     let mut measure = sample::local;
-    let mut manager = Resident::open(
+    let manager = Resident::open(
         &paths,
         repo,
         python,
@@ -112,14 +140,29 @@ fn resident(repo: &str, python: &Path) -> Result<(), Error> {
         &mut measure,
         &runtime::WallClock,
     )?;
+    // Under the manager lock and before anyone is answered.
+    entry::note_serving(&paths, repo);
+    let planner = ManagedPlanner::new(&paths, manager.groups());
+    let mut manager = manager.with_planner(Box::new(planner));
     // A review's CLI is the manager's too: the peer check refuses it (DESIGN.md §2.1).
     let mut judge = ManagedJudge::new(&paths).with_groups(manager.groups());
     // DESIGN.md §22.4: `orch status` and `orch stop` ask this manager first.
     let check = manager.peer_check();
+    let at = runtime::WallClock.now();
+    // The settings show the last report (§23.1). Work goes on without a new one.
+    let _ = manager.record_doctor(entry::inputs(&machine, at), home.as_deref());
     // DESIGN.md §27.4: the screens see the control folder's plan and confirm it here, and
     // §32.2: the settings applied last, `[ui] locale = "auto"` in this process's language.
     let lang = env::var("LANG").ok();
-    manager.serve_humans_with_control(ServerOptions::new(check), control, lang)?;
+    let mut board = Board::reading(control.clone(), lang);
+    if let Ok(Some(folder)) = install::folder_of(&paths, repo) {
+        let config = control.parent().unwrap_or(&control).to_owned();
+        let guard = FolderGuard::new(paths.root.clone(), config, home);
+        let info = inspect(&folder.to_string_lossy(), &guard);
+        board = board.with_detect(probe.detect(machine, info, true, Locale::Ko, false, at));
+    }
+    let board = board.with_cli_probe(move |harness| probe.cli(harness));
+    manager.serve_humans_with_board(ServerOptions::new(check), board)?;
     let mut ticks = Ticks {
         manager: &mut manager,
         judge: &mut judge,
@@ -255,7 +298,13 @@ fn maedeup(args: &[OsString]) -> ExitCode {
 fn main() -> ExitCode {
     let args: Vec<_> = env::args_os().skip(1).collect();
     match args.as_slice() {
-        [] => ExitCode::SUCCESS,
+        [] => match place() {
+            Ok(place) => entry::open(place),
+            Err(error) => {
+                eprintln!("{}", diagnostic(&error));
+                ExitCode::FAILURE
+            }
+        },
         [command, args @ ..] if command == "maedeup" => maedeup(args),
         [opt] if opt == "--help" || opt == "-h" => {
             println!(
@@ -269,6 +318,13 @@ fn main() -> ExitCode {
         [cmd] if cmd == "stop" => light::stop().emit(),
         [cmd] if cmd == "status" => light::status(false).emit(),
         [cmd, opt] if cmd == "status" && opt == "--json" => light::status(true).emit(),
+        [cmd] if cmd == "doctor" => match place() {
+            Ok(place) => entry::doctor(&place).emit(),
+            Err(error) => {
+                eprintln!("{}", diagnostic(&error));
+                ExitCode::FAILURE
+            }
+        },
         [cmd, action, repo, python] if cmd == "__manager" && action == "--resident-local" => {
             let Some(repo) = repo.to_str().filter(|s| !s.is_empty()) else {
                 return ExitCode::from(2);
@@ -334,9 +390,27 @@ fn main() -> ExitCode {
                 }
             }
         }
-        _ => {
+        // The other forms of the commands above are mistakes, not sentences.
+        [cmd, ..]
+            if ["__manager", "status", "stop", "doctor"]
+                .iter()
+                .any(|known| cmd == known) =>
+        {
             eprintln!("Unsupported command or invalid arguments");
             ExitCode::from(2)
+        }
+        words => {
+            let text: Option<Vec<String>> = words
+                .iter()
+                .map(|w| w.to_str().map(str::to_owned))
+                .collect();
+            match (text, place()) {
+                (Some(text), Ok(place)) => entry::sentence(&place, &text).emit(),
+                _ => {
+                    eprintln!("Unsupported command or invalid arguments");
+                    ExitCode::from(2)
+                }
+            }
         }
     }
 }
