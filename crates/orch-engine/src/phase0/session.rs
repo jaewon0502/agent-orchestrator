@@ -395,6 +395,86 @@ fn next_unique_lineage_id(tx: &orch_store::Transaction<'_>) -> Result<String, St
     }
 }
 
+/// The waiting draft of a repository ([`open_draft`]): an `intake` goal without text.
+fn draft_goal(tx: &Connection, repo_id: &str) -> Result<Option<String>, StoreError> {
+    let mut stmt = tx.prepare(
+        "SELECT g.id FROM goals g JOIN phase0_sessions s ON s.goal_id = g.id \
+         WHERE g.repo_id = ?1 AND g.state = 'active' AND g.phase = 'intake' AND g.prompt = '' \
+         ORDER BY g.created_at, g.id LIMIT 1",
+    )?;
+    let mut rows = stmt.query([repo_id])?;
+    rows.next()?
+        .map(|r| r.get(0))
+        .transpose()
+        .map_err(Into::into)
+}
+
+/// Open screen 0 for `repo_id` before the person wrote anything (`goal_followup`, §25.6 `[3]`)
+/// and return its goal. The next [`start_session`] for that repository fills this draft
+/// rather than adding a goal, and asking again returns the draft already open.
+///
+/// # Errors
+/// Returns [`SessionError`] on a refused folder, schema < 4, or SQLite error.
+pub fn open_draft(
+    conn: &mut Connection,
+    repo_id: &str,
+    folder: &FolderInfo,
+    now: f64,
+) -> Result<String, SessionError> {
+    if !now.is_finite() {
+        return Err(SessionError::Invalid("now must be finite"));
+    }
+    if orch_store::user_version(conn)? < 4 {
+        return Err(SessionError::Invalid(
+            "phase0 sessions require schema version 4",
+        ));
+    }
+    if folder.kind == FolderKind::Refused {
+        return Err(SessionError::FolderRefused);
+    }
+    let folder = serde_json::to_value(folder)
+        .map_err(|_| SessionError::Invalid("failed to serialize folder"))?;
+    Ok(orch_store::write(conn, |tx| {
+        if let Some(open) = draft_goal(tx, repo_id)? {
+            return Ok(open);
+        }
+        let goal_id = next_unique_goal_id(tx)?;
+        v4::insert_goal_v4(
+            tx,
+            &goal_id,
+            repo_id,
+            "",
+            "active",
+            "intake",
+            None,
+            &[],
+            &GoalV4Update {
+                approval_mode: Some(ApprovalMode::ReviewImportant.as_str()),
+                playbook: Some(PlaybookKind::Feature.as_str()),
+                ..GoalV4Update::default()
+            },
+            now,
+        )?;
+        v4::upsert_phase0_session(
+            tx,
+            &Phase0SessionRow {
+                goal_id: goal_id.clone(),
+                questions: Vec::new(),
+                attachments: Vec::new(),
+                folder,
+                prepare: None,
+                plan: None,
+                pins: BTreeMap::new(),
+                failure: None,
+                countdown_purpose: None,
+                countdown_deadline: None,
+                updated_at: now,
+            },
+        )?;
+        Ok(goal_id)
+    })?)
+}
+
 /// Start a new Phase 0 goal session (`ActionParams::Phase0Start`), persisting sanitized
 /// attachments (`0600`) under `state_root`, inserting `goals` + `phase0_sessions` in schema 4,
 /// and returning `(Phase0Session, PlaybookSelection)`.
@@ -453,7 +533,10 @@ pub fn start_session(
         if !repo_exists {
             return Err(StoreError::Invalid("repo not found"));
         }
-        next_unique_goal_id(tx)
+        match draft_goal(tx, req.repo_id)? {
+            Some(draft) => Ok(draft),
+            None => next_unique_goal_id(tx),
+        }
     })?;
 
     let mut stored_attachments = Vec::with_capacity(req.attachments.len());
@@ -472,25 +555,38 @@ pub fn start_session(
         .map_err(|_| SessionError::Invalid("failed to serialize folder"))?;
 
     orch_store::write(conn, |tx| {
-        v4::insert_goal_v4(
-            tx,
-            &goal_id,
-            req.repo_id,
-            &clean_prompt,
-            "active",
-            "intake",
-            None,
-            &[],
-            &GoalV4Update {
-                approval_mode: Some(req.approval_mode.as_str()),
-                metric_scoring: None,
-                landing_target: None,
-                form: None,
-                model_override: None,
-                playbook: Some(selection.playbook.as_str()),
-            },
-            now,
+        let filled = tx.execute(
+            "UPDATE goals SET prompt = ?1, approval_mode = ?2, playbook = ?3, updated_at = ?4 \
+             WHERE id = ?5",
+            (
+                &clean_prompt,
+                req.approval_mode.as_str(),
+                selection.playbook.as_str(),
+                now,
+                &goal_id,
+            ),
         )?;
+        if filled == 0 {
+            v4::insert_goal_v4(
+                tx,
+                &goal_id,
+                req.repo_id,
+                &clean_prompt,
+                "active",
+                "intake",
+                None,
+                &[],
+                &GoalV4Update {
+                    approval_mode: Some(req.approval_mode.as_str()),
+                    metric_scoring: None,
+                    landing_target: None,
+                    form: None,
+                    model_override: None,
+                    playbook: Some(selection.playbook.as_str()),
+                },
+                now,
+            )?;
+        }
         v4::upsert_phase0_session(
             tx,
             &Phase0SessionRow {

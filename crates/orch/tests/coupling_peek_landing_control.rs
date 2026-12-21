@@ -858,6 +858,7 @@ fn control_resume_recovery_resume_and_exit_choice_over_real_unix_socket() {
         challenge_full.human_only,
         "lifting a full stop must require human_only confirmation"
     );
+    assert_eq!(challenge_full.op_label.key, MessageKey::ConfirmResumeAll);
     let confirmed = screen
         .confirm(
             &challenge_full.challenge_id,

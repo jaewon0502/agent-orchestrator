@@ -649,6 +649,8 @@ impl<'a, P: Pool> Resident<'a, P> {
         } else {
             humans.facts.modes.run_mode
         };
+        // The screens show the mode in force and send `exit_choice` by it.
+        humans.facts.modes.run_mode = run_mode;
         if run_mode != orch_contract::RunMode::Foreground || next == orch_contract::LeaseState::Held
         {
             self.lease_loss_pause_pending = false;
