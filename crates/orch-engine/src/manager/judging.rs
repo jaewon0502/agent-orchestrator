@@ -347,7 +347,11 @@ impl Engine<'_> {
             };
             let now = self.now();
             write(self.conn, |tx| {
-                work::ledger_append(tx, &row, now).map(|_| ())
+                let ledger_id = work::ledger_append(tx, &row, now)?;
+                if orch_store::user_version(tx)? >= 4 {
+                    let _ = orch_store::v4::set_ledger_role_tag(tx, ledger_id, Some("verify"))?;
+                }
+                Ok(())
             })?;
         }
         if self.local.is_some() {

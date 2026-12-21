@@ -3,6 +3,7 @@
 
 pub mod blueprint;
 pub mod detect;
+pub(crate) mod drive;
 pub mod folder;
 mod git;
 pub mod proof;

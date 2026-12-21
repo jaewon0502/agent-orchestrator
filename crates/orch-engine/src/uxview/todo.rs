@@ -12,14 +12,17 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use orch_contract::ids::Kind;
 use orch_contract::{
     ActionKind, ActionParams, ActionSpec, ChoiceOption, ConfirmNeed, ConfirmState, ControlApplyRef,
-    DisplayText, Level, MessageKey, MessageRef, ParamSpec, PlainMessageRef, PremiseReport, Scalar,
-    TargetRef, TextOrigin, TodoBoard, TodoItem, TodoKind, Urgency,
+    DisplayText, GoalPhase, GoalRow, Level, MessageKey, MessageRef, ParamSpec, Phase0Session,
+    PlainMessageRef, PremiseReport, Scalar, TargetRef, TextOrigin, TodoBoard, TodoItem, TodoKind,
+    Urgency,
 };
 use orch_store::notices::Notice;
 use orch_store::read::{CardRow, StopRow};
+use orch_store::{Connection, StoreError};
 use sha2::{Digest, Sha256};
 
 use super::{PendingApply, shown};
+use crate::phase0::drive;
 use crate::skills::PendingSkillsSummary;
 
 /// The versions of the rows a manager run has shown (§27.4 `TodoItem.version`).
@@ -53,10 +56,27 @@ impl TodoVersions {
     }
 }
 
-pub(super) fn stamp_board(board: &mut TodoBoard, versions: &mut TodoVersions) {
+/// Give every row its version, then leave out the `fyi` rows a person dismissed
+/// (`todo_dismiss`, §27.5) at that version or a later one. A row that changes afterwards has
+/// a higher version and shows again. A new run counts versions from 1, so there a row
+/// dismissed at a higher version stays hidden until its count passes that version.
+pub(super) fn stamp_board(
+    conn: &Connection,
+    board: &mut TodoBoard,
+    versions: &mut TodoVersions,
+) -> Result<(), StoreError> {
     for item in board.decide_now.iter_mut().chain(&mut board.fyi) {
         versions.stamp_in_place(item);
     }
+    let mut kept = Vec::with_capacity(board.fyi.len());
+    for item in board.fyi.drain(..) {
+        let dismissed = orch_store::v4::todo_dismissed_version(conn, &item.item_id)?;
+        if !dismissed.is_some_and(|v| u64::try_from(item.version).is_ok_and(|now| now <= v)) {
+            kept.push(item);
+        }
+    }
+    board.fyi = kept;
+    Ok(())
 }
 
 /// A held card that gets a row, with what its title says.
@@ -93,6 +113,87 @@ pub(super) struct Inputs<'a> {
     pub unread_briefings: Vec<UnreadBriefing<'a>>,
     pub pending_landings: Vec<PendingLanding<'a>>,
     pub pending_skills: Option<PendingSkillsSummary>,
+    pub phase0: Vec<Phase0Row>,
+}
+
+/// A goal in screens 0 to 3 that a person has to move on.
+pub(super) struct Phase0Row {
+    kind: TodoKind,
+    goal_id: String,
+    created_at: f64,
+    actions: Vec<ActionSpec>,
+}
+
+/// The goals among `sessions` that wait for a person (§26.4): questions to answer, a design to
+/// confirm, or a recovery menu to choose from.
+pub(super) fn phase0_rows(
+    conn: &Connection,
+    sessions: &[Phase0Session],
+    goals: &[GoalRow],
+) -> Result<Vec<Phase0Row>, StoreError> {
+    let mut rows = Vec::new();
+    for s in sessions {
+        let menu = || s.failure.as_ref().map(|f| f.actions.clone());
+        let (kind, actions) = match s.phase {
+            GoalPhase::Questioning => (TodoKind::Phase0Waiting, Vec::new()),
+            GoalPhase::Blueprint => {
+                // Auto counts down, and a design being made again is the engine's turn.
+                if s.blueprint.is_none()
+                    || s.countdown_deadline.is_some()
+                    || drive::load(conn, &s.goal_id, drive::Step::Blueprint)?
+                        .ask
+                        .is_some()
+                {
+                    continue;
+                }
+                let open = ActionSpec {
+                    action: None,
+                    query: Some("blueprint".to_owned()),
+                    copy: None,
+                    key: "enter".to_owned(),
+                    label: plain(MessageKey::ViewBlueprint),
+                    human_only: false,
+                    needs_confirm: false,
+                    destructive: false,
+                    params: Vec::new(),
+                };
+                (TodoKind::Phase0Waiting, vec![open])
+            }
+            GoalPhase::PrepFailed => (TodoKind::PrepFailed, menu().unwrap_or_default()),
+            GoalPhase::Planning => match menu() {
+                Some(actions) => (TodoKind::PlanFailed, actions),
+                None => continue,
+            },
+            _ => continue,
+        };
+        let Some(goal) = goals.iter().find(|g| g.goal_id == s.goal_id) else {
+            continue;
+        };
+        rows.push(Phase0Row {
+            kind,
+            goal_id: s.goal_id.clone(),
+            created_at: goal.updated_at,
+            actions,
+        });
+    }
+    Ok(rows)
+}
+
+fn phase0_row(waiting: &Phase0Row) -> TodoItem {
+    let (level, title) = match waiting.kind {
+        TodoKind::PrepFailed => (Level::High, MessageKey::TodoPrepFailedTitle),
+        TodoKind::PlanFailed => (Level::High, MessageKey::TodoPlanFailedTitle),
+        _ => (Level::Info, MessageKey::TodoPhase0WaitingTitle),
+    };
+    row(
+        item_id(waiting.kind, &waiting.goal_id),
+        waiting.kind,
+        level,
+        TargetRef::new(Kind::Goal, &waiting.goal_id).ok(),
+        message(title, &[], Vec::new()),
+        waiting.created_at,
+        waiting.actions.clone(),
+    )
 }
 
 pub(super) fn board(inputs: &Inputs<'_>) -> TodoBoard {
@@ -147,6 +248,9 @@ pub(super) fn board(inputs: &Inputs<'_>) -> TodoBoard {
     }
     if let Some(pending) = inputs.pending_apply {
         add(apply_row(pending));
+    }
+    for waiting in &inputs.phase0 {
+        add(phase0_row(waiting));
     }
     let mut decide_now: Vec<TodoItem> = rows.into_values().collect();
     // §26.4: the higher level first, then the older.
