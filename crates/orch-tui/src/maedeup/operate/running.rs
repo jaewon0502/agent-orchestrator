@@ -392,6 +392,18 @@ fn answers<'a>(v: &View, row: &TodoItem, d: &'a FailureDiagnosis) -> Vec<Answer<
     all
 }
 
+/// The key to show beside a choice of the diagnosis, blank where it would mislead. The engine
+/// may put one key on several choices: beside an answer it stands only if it runs that answer,
+/// and beside a choice this page cannot run only if no other choice has it.
+fn shown_key<'a>(d: &FailureDiagnosis, all: &[Answer], key: &'a str, runs: bool) -> &'a str {
+    let namesakes = if runs {
+        all.iter().filter(|a| a.key == key).count()
+    } else {
+        d.actions.iter().filter(|a| a.key == key).count()
+    };
+    if namesakes == 1 { key } else { " " }
+}
+
 /// The routes the engine accepts, its recommendation first (§25.5 choice 2).
 fn routes<'a>(d: &'a FailureDiagnosis, spec: &ActionSpec) -> Vec<&'a RouteOption> {
     let best = d.recommended_route.as_ref();
@@ -1054,12 +1066,18 @@ fn draw_hold(v: &View, row: &TodoItem, d: &FailureDiagnosis, out: &mut Lines) ->
             } else {
                 (" ", TEXT)
             };
-            let text = format!("{mark} {}  {text}", plain(answer.key));
+            // Enter runs the selected answer, whichever one the engine gave it to.
+            let key = match answer.key {
+                "enter" if n != v.row => " ",
+                key => shown_key(d, &all, key, true),
+            };
+            let text = format!("{mark} {}  {text}", plain(key));
             out.push(Line::from(span(text, color)));
             n += 1;
         }
         if !runs {
-            out.push(choice(l, &spec.key, &spec.label, false));
+            let key = shown_key(d, &all, &spec.key, false);
+            out.push(choice(l, key, &spec.label, false));
         }
     }
     if let Some(ActionResult::WorkspacePath { path }) = v.result {

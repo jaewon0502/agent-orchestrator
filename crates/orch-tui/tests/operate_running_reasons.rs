@@ -6,7 +6,8 @@
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use orch_client::{ClientError, EngineClient};
 use orch_contract::{
-    ActionKind, ActionParams as P, ActionRequest, ActionResponse, Locale, Snapshot, UxEvent,
+    ActionKind, ActionParams as P, ActionRequest, ActionResponse, Locale, MessageKey,
+    PlainMessageRef, Snapshot, UxEvent,
 };
 use orch_mock::{MockEngine, scenario_dir};
 use orch_tui::{
@@ -621,4 +622,178 @@ fn a_confirmation_does_not_outlive_its_connection() {
     r.enter();
     let kinds: Vec<_> = r.sent().iter().map(|q| q.action).collect();
     assert_eq!(kinds, [ActionKind::HoldSkipCard]);
+}
+
+fn wording(key: MessageKey) -> String {
+    let label = PlainMessageRef {
+        key,
+        args: Default::default(),
+    };
+    let parts = orch_tui::i18n::label(Locale::Ko, &label).unwrap();
+    parts
+        .iter()
+        .map(|part| match part {
+            orch_tui::i18n::Part::Literal(text) => *text,
+            other => panic!("{other:?}"),
+        })
+        .collect()
+}
+
+/// The rows of the open diagnosis that name an action of the hold, each with the key it shows.
+fn menu(shown: &str, labels: &[MessageKey]) -> Vec<(MessageKey, Option<char>)> {
+    let mut rows = Vec::new();
+    for line in shown.lines() {
+        for label in labels {
+            let Some((before, _)) = line.split_once(&wording(*label)) else {
+                continue;
+            };
+            let key = before.chars().find(char::is_ascii_digit);
+            rows.push((*label, key));
+        }
+    }
+    rows
+}
+
+#[test]
+fn a_number_stands_beside_the_one_choice_of_a_hold_that_it_runs() {
+    use MessageKey as K;
+    let labels = [
+        K::ActionHoldRetryHintLabel,
+        K::ActionHoldRetryRouteLabel,
+        K::ActionHoldEditCardLabel,
+        K::ActionHoldSkipCardLabel,
+        K::ActionHoldOpenWorkspaceLabel,
+        K::ActionHoldWorkspaceDoneLabel,
+        K::ActionHoldAskAiLabel,
+    ];
+    let mut r = Rig::start(&scenario("hold_blocked"), 16.0);
+    r.size = (200, 80);
+    r.diagnose();
+    let rows = menu(&r.draw(), &labels);
+    // Every choice is still listed, with one row for each route.
+    for label in labels {
+        assert!(rows.iter().any(|(l, _)| *l == label), "no {label:?}");
+    }
+    let mut keys: Vec<char> = rows.iter().filter_map(|(_, key)| *key).collect();
+    let all = keys.len();
+    keys.sort_unstable();
+    keys.dedup();
+    assert_eq!(keys.len(), all, "a number twice: {rows:?}");
+    let key_of = |label: K| rows.iter().find(|(l, _)| *l == label).unwrap().1;
+    // The engine gives `3` to editing too, which this page cannot do: `3` runs the other.
+    assert_eq!(key_of(K::ActionHoldEditCardLabel), None);
+    assert_eq!(key_of(K::ActionHoldSkipCardLabel), Some('3'));
+    // `4` means two choices that both run here, so it picks neither.
+    assert_eq!(key_of(K::ActionHoldOpenWorkspaceLabel), None);
+    assert_eq!(key_of(K::ActionHoldWorkspaceDoneLabel), None);
+    // The page says that editing is not possible here, and how to pick a row with no number.
+    let shown = r.draw();
+    let edit = wording(K::ActionHoldEditCardLabel);
+    let edit = shown.lines().find(|l| l.contains(&edit)).unwrap();
+    assert!(edit.contains(ko(T::Unsupported)), "{edit}");
+    assert!(shown.contains(ko(T::KeysHold)), "{shown}");
+    r.key('4');
+    assert_eq!(r.screen.notice(), Some(T::PickAnswer));
+    assert!(r.sent().is_empty());
+}
+
+#[test]
+fn a_route_keeps_its_number_when_it_is_the_only_one() {
+    for routes in [1, 2] {
+        let mut data = scenario("hold_blocked");
+        let d = &mut data["queries"]["diagnosis"];
+        d["routes"].as_array_mut().unwrap().truncate(routes);
+        d["recommended_route"] = Value::Null;
+        let mut r = Rig::start(&data, 16.0);
+        r.size = (200, 80);
+        r.diagnose();
+        let rows = menu(&r.draw(), &[MessageKey::ActionHoldRetryRouteLabel]);
+        assert_eq!(rows.len(), routes);
+        let shown = rows.iter().all(|(_, key)| *key == Some('2'));
+        assert_eq!(shown, routes == 1, "{rows:?}");
+    }
+}
+
+#[test]
+fn enter_is_named_only_beside_the_choice_it_would_run() {
+    let mut r = Rig::start(&scenario("s4_premise_amendment_weaken"), 601.0);
+    r.size = (200, 80);
+    // Enter on the list accepts the plan at once; `d` opens the diagnosis.
+    r.key('d');
+    r.until_shown(ko(T::Tries));
+    r.settle();
+    let accept = wording(MessageKey::ActionHoldAcceptReplanLabel);
+    let named = |shown: &str| {
+        let line = shown.lines().find(|l| l.contains(&accept)).unwrap();
+        line.split_once(&accept).unwrap().0.contains("enter")
+    };
+    assert!(named(&r.draw()));
+    r.press(KeyCode::Down);
+    r.settle();
+    assert!(!named(&r.draw()));
+    assert!(r.sent().is_empty());
+}
+
+/// The labels of the actions that go out at once when their key is pressed.
+fn runs(r: &Rig) -> Option<MessageKey> {
+    let sent = r.sent();
+    assert!(sent.len() <= 1, "{sent:?}");
+    sent.first().map(|request| match request.params {
+        P::HoldSkipCard { .. } => MessageKey::ActionHoldSkipCardLabel,
+        P::HoldOpenWorkspace { .. } => MessageKey::ActionHoldOpenWorkspaceLabel,
+        P::HoldWorkspaceDone { .. } => MessageKey::ActionHoldWorkspaceDoneLabel,
+        ref other => panic!("{other:?}"),
+    })
+}
+
+#[test]
+fn a_number_runs_its_own_choice_in_any_order_and_with_any_choice_missing() {
+    use MessageKey as K;
+    let labels = [
+        ("hold_edit_card", K::ActionHoldEditCardLabel),
+        ("hold_skip_card", K::ActionHoldSkipCardLabel),
+        ("hold_open_workspace", K::ActionHoldOpenWorkspaceLabel),
+        ("hold_workspace_done", K::ActionHoldWorkspaceDoneLabel),
+    ];
+    let of = |name: &str| labels.iter().find(|(n, _)| *n == name).unwrap().1;
+    let (edit, skip) = ("hold_edit_card", "hold_skip_card");
+    let (open, done) = ("hold_open_workspace", "hold_workspace_done");
+    for sent in [
+        &[edit, skip, open, done][..],
+        &[done, open, skip, edit],
+        &[open, skip, done, edit],
+        &[skip, open],
+        &[edit, done],
+        &[edit],
+        &[done, skip],
+    ] {
+        let mut data = scenario("hold_blocked");
+        let actions = data["queries"]["diagnosis"]["actions"]
+            .as_array_mut()
+            .unwrap();
+        let all = std::mem::take(actions);
+        for name in sent {
+            let found = all.iter().find(|a| a["action"] == *name).unwrap();
+            actions.push(found.clone());
+        }
+        for key in ['3', '4'] {
+            let mut r = Rig::start(&data, 16.0);
+            r.size = (200, 80);
+            r.diagnose();
+            let rows = menu(&r.draw(), &labels.map(|(_, label)| label));
+            let listed: Vec<_> = sent.iter().map(|name| of(name)).collect();
+            assert_eq!(rows.iter().map(|(l, _)| *l).collect::<Vec<_>>(), listed);
+            let numbered: Vec<_> = rows.iter().filter(|(_, k)| *k == Some(key)).collect();
+            assert!(numbered.len() <= 1, "{sent:?}: {rows:?}");
+            r.key(key);
+            r.settle();
+            // Editing alone keeps its number, and says that it cannot run here.
+            let named = numbered.first().map(|(label, _)| *label);
+            assert_eq!(
+                runs(&r),
+                named.filter(|label| *label != of(edit)),
+                "{sent:?} {key}: {rows:?}"
+            );
+        }
+    }
 }
