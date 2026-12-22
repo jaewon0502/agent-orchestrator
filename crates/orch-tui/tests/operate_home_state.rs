@@ -1,0 +1,187 @@
+//! What the operating home says about goals, limits and rows it has no key for, and how it
+//! closes (DESIGN.md §26.7). The rows come from the snapshot, never from a guess.
+#[path = "support/operate.rs"]
+mod rig;
+
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+use orch_contract::{Snapshot, TodoKind};
+use orch_mock::MockEngine;
+use orch_tui::maedeup::Maedeup;
+use ratatui::{Terminal, backend::TestBackend};
+use rig::*;
+use serde_json::{Value, json};
+
+const ONLY_TO_LOOK_AT: &str = "볼 수만 있";
+
+fn text(home: &Maedeup) -> String {
+    let mut terminal = Terminal::new(TestBackend::new(140, 60)).unwrap();
+    let frame = terminal.draw(|f| f.render_widget(home, f.area())).unwrap();
+    // A wide character leaves an empty cell behind it.
+    let cells = frame.buffer.content().iter().map(|c| c.symbol());
+    cells
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join("")
+}
+
+/// The read-only home of a snapshot, and its page of resources and limits.
+fn pages(snapshot: &Value) -> (String, String) {
+    let snapshot: Snapshot = serde_json::from_value(snapshot.clone()).unwrap();
+    let mut home = Maedeup::from_snapshot(Some(&snapshot));
+    let mut show = |key| {
+        let _ = home.key(KeyEvent::new(key, KeyModifiers::NONE));
+        text(&home)
+    };
+    (show(KeyCode::Enter), show(KeyCode::Char('t')))
+}
+
+#[test]
+fn every_goal_shows_its_stage_and_what_holds_it() {
+    let mut data = scenario("s5_web");
+    let goal = data["snapshot"]["goals"][0].clone();
+    let mut goals = Vec::new();
+    for (i, (phase, _)) in STAGES.iter().enumerate() {
+        let mut g = goal.clone();
+        g["goal_id"] = json!(format!("G{}", 100 + i));
+        g["phase"] = json!(phase);
+        g["interrupted"] = json!(*phase == "running");
+        goals.push(g);
+    }
+    data["snapshot"]["goals"] = json!(goals);
+    data["snapshot"]["todo"] = json!({"decide_now": [], "fyi": []});
+    data["snapshot"]["cards"] = json!([]);
+    data["snapshot"]["phase0"] = json!([]);
+    let (_, all) = pages(&data["snapshot"]);
+    for (i, (phase, word)) in STAGES.iter().enumerate() {
+        let at = all
+            .find(&format!("G{}", 100 + i))
+            .unwrap_or_else(|| panic!("{phase} is missing"));
+        let row = &all[at..];
+        let end = row[4..].find("G1").map_or(row.len(), |n| n + 4);
+        assert!(row[..end].contains(word), "{phase}: {}", &row[..end]);
+        assert_eq!(row[..end].contains("중단됨"), *phase == "running");
+        assert!(!row[..end].contains("반영대기"));
+    }
+}
+
+const STAGES: [(&str, &str); 13] = [
+    ("intake", "준비"),
+    ("questioning", "질문중"),
+    ("blueprint", "설계안"),
+    ("preparing", "환경준비"),
+    ("prep_failed", "준비실패"),
+    ("planning", "계획중"),
+    ("launching", "시작전"),
+    ("running", "실행중"),
+    ("briefing", "완료브리핑"),
+    ("landed", "반영됨"),
+    ("done", "완료"),
+    ("seed_only", "기반만완료"),
+    ("cancelled", "취소됨"),
+];
+
+#[test]
+fn a_goal_that_waits_to_land_says_so() {
+    let mut mock = MockEngine::load("s5_landing_branch").unwrap();
+    for _ in 0..200 {
+        let snapshot = mock.state();
+        let todo = &snapshot.todo;
+        let mut rows = todo.decide_now.iter().chain(&todo.fyi);
+        let waits = rows.any(|i| i.kind == TodoKind::LandingPending);
+        let mut data = serde_json::to_value(snapshot).unwrap();
+        // Another goal, which does not wait.
+        let mut other = data["goals"][0].clone();
+        other["goal_id"] = json!("G900");
+        data["goals"].as_array_mut().unwrap().push(other);
+        let (home, all) = pages(&data);
+        assert_eq!(home.contains("반영대기"), waits);
+        // The row of `todo` itself is on this page too, so look at the goal's line.
+        assert_eq!(all.matches("·반영대기·카드").count(), usize::from(waits));
+        if waits {
+            return;
+        }
+        mock.advance(1.0).unwrap();
+    }
+    panic!("no landing row");
+}
+
+#[test]
+fn a_limit_is_shown_as_it_was_reported_or_as_unknown() {
+    let mut data = scenario("home_running");
+    let at = data["snapshot"]["at"].as_f64().unwrap();
+    let row = |account: &str, used: Value, knowledge: &str, resets: Value, seen: Value| {
+        json!({"account": account, "vendor": "anthropic", "used_pct": used, "window": "5h",
+            "resets_at": resets, "source": "passive", "knowledge": knowledge,
+            "observed_at": seen, "concurrency_cap": null})
+    };
+    data["snapshot"]["limits"] = json!([
+        row(
+            "one",
+            json!(62.4),
+            "exact",
+            json!(at + 7500.0),
+            json!(at - 300.0)
+        ),
+        row(
+            "two",
+            json!(70.0),
+            "lower_bound",
+            json!(at - 1.0),
+            json!(at - 90_000.0)
+        ),
+        row("three", Value::Null, "unknown", Value::Null, Value::Null),
+    ]);
+    let (_, all) = pages(&data["snapshot"]);
+    for shown in [
+        "one5h·사용62%·2시간5분뒤초기화·5분전확인",
+        "two5h·사용70%이상·초기화시각지남·1일1시간전확인",
+        "three5h·사용량모름·초기화시각모름·확인한적없음",
+    ] {
+        assert!(all.contains(shown), "{shown}\n{all}");
+    }
+    data["snapshot"]["limits"] = json!([]);
+    assert!(
+        pages(&data["snapshot"])
+            .1
+            .contains("엔진이알려준한도가없습니다")
+    );
+}
+
+#[test]
+fn a_row_without_a_key_is_not_called_a_decision() {
+    // This branch has no page yet for the rows of a running goal, so none can be answered.
+    let data = scenario("home_running");
+    let count = data["snapshot"]["todo"]["decide_now"].as_array().unwrap();
+    assert!(!count.is_empty());
+    let mut r = Rig::start(&data, 0.0, OPERATE);
+    r.enter();
+    let snapshot = r.mock.lock().unwrap().state().clone();
+    r.screen.home_mut().refresh(Some(&snapshot));
+    let operating = r.draw();
+    assert!(operating.contains(ONLY_TO_LOOK_AT), "{operating}");
+    assert!(!operating.contains("당신 차례") && !operating.contains("기다리고 있어요"));
+    // The read-only home has no keys to judge by and stays as it was.
+    let (reading, _) = pages(&data["snapshot"]);
+    assert!(reading.contains("당신차례") && !reading.contains("볼수만있"));
+}
+
+#[test]
+fn q_closes_the_screen_once_and_sends_nothing() {
+    let quit = |r: &mut Rig| {
+        let key = KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE);
+        r.screen.handle(Event::Key(key), r.now)
+    };
+    let mut r = Rig::load("s0_three_questions", 5.0);
+    assert!(r.screen.open_goal().is_some());
+    assert!(quit(&mut r) && r.none_sent());
+
+    let mut r = Rig::load("home_running", 0.0);
+    r.press(KeyCode::Esc);
+    assert!(quit(&mut r) && r.none_sent());
+
+    // In an input line it is a letter.
+    let mut r = Rig::load("s0_empty_folder", 0.0);
+    r.key('/');
+    assert!(!quit(&mut r) && r.draw().contains('q'));
+}

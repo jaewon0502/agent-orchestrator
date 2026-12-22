@@ -33,6 +33,7 @@ use ratatui::{
 use serde_json::Value;
 use std::{
     cell::{Cell, RefCell},
+    collections::HashSet,
     hash::{BuildHasher, RandomState},
     io,
     path::{Path, PathBuf},
@@ -467,6 +468,33 @@ impl Operate {
         goals.find(|g| g.goal_id == goal).map(|g| g.phase)
     }
 
+    /// The rows of `decide_now` that a page here can answer. Phase 0 answers on its own page.
+    fn choices(&self) -> HashSet<String> {
+        use orch_contract::TodoKind::{Phase0Waiting, PlanFailed, PrepFailed};
+        let Some(s) = self.snapshot().filter(|_| {
+            // Without the right to act every row is only to look at.
+            self.frame.as_ref().is_some_and(ForegroundFrame::writable)
+        }) else {
+            return HashSet::new();
+        };
+        let views: Vec<_> = s
+            .goals
+            .iter()
+            .filter_map(|g| self.view(s, &g.goal_id))
+            .collect();
+        let answered = |item: &orch_contract::TodoItem| {
+            let phase0 = matches!(item.kind, Phase0Waiting | PrepFailed | PlanFailed)
+                && item
+                    .target
+                    .as_ref()
+                    .and_then(|t| find(s, &t.id))
+                    .is_some_and(|session| waits(session).is_some());
+            phase0 || views.iter().any(|(m, view)| (m.answers)(view, item))
+        };
+        let rows = s.todo.decide_now.iter().filter(|item| answered(item));
+        rows.map(|item| item.item_id.clone()).collect()
+    }
+
     /// Every goal with a page, and why it waits for the person if it does.
     fn pages(&self) -> Vec<(String, Option<T>)> {
         let Some(s) = self.snapshot() else {
@@ -507,6 +535,8 @@ impl Operate {
         self.receive(now);
         self.show_picture();
         self.follow(now);
+        let choices = self.choices();
+        self.home.set_choices(Some(choices));
         self.look_up(now);
     }
 
@@ -964,6 +994,10 @@ impl Operate {
         }
         let code = latin;
         if !self.goal_page {
+            // Whoever holds the lease asks what happens to running goals. One question is enough.
+            if code == Char('q') {
+                return true;
+            }
             if matches!(code, Char('g' | '/'))
                 && matches!(self.home.page(), HomePage::Home | HomePage::Welcome)
             {
@@ -1005,10 +1039,7 @@ impl Operate {
                 self.repaint(now);
             }
             Esc => self.leave_page(now),
-            Char('q') => {
-                self.leave_page(now);
-                return self.home.key(KeyEvent::new(Char('q'), KeyModifiers::NONE));
-            }
+            Char('q') => return true,
             Tab | BackTab => self.switch(code == Tab, now),
             _ => {
                 let rows = match (self.session(), self.page()) {

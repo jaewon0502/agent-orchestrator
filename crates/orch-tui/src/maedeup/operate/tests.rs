@@ -478,3 +478,63 @@ fn a_receipt_ends_the_wait_for_its_request() {
         assert_eq!(r.screen.busy(), waits);
     }
 }
+
+static UNHOLDS: Module = Module {
+    answers: |_, item| item.kind == orch_contract::TodoKind::Unhold,
+    ..STAND_IN_BASE
+};
+
+#[test]
+fn the_home_counts_only_the_rows_a_page_can_answer() {
+    let mock = MockEngine::load("home_running").unwrap();
+    let snapshot = mock.state().clone();
+    let rows = &snapshot.todo.decide_now;
+    let holds = rows
+        .iter()
+        .filter(|i| i.kind == orch_contract::TodoKind::Unhold)
+        .count();
+    assert!(0 < holds && holds < rows.len());
+    let mut r = Rig::start(mock, |phase| (phase == Phase::Running).then_some(&UNHOLDS));
+    r.until(|r| r.screen.connected());
+    r.screen.home.refresh(Some(&snapshot));
+    r.press(KeyCode::Esc);
+    assert_eq!(r.screen.choices().len(), holds);
+    let shown = r.draw().replace(' ', "");
+    let others = rows.len() - holds;
+    let head = format!("결정{holds}건·볼수만있음{others}건");
+    assert!(shown.contains(&head), "{shown}");
+    // The page of each row says the same.
+    r.press(KeyCode::Enter);
+    let mut named = 0;
+    for _ in rows {
+        named += usize::from(!r.draw().replace(' ', "").contains("◆볼수만있음"));
+        r.press(KeyCode::Right);
+    }
+    assert_eq!(named, holds);
+
+    // Nothing can be answered while the engine is away.
+    r.engine.lock().unwrap().down = true;
+    r.until(|r| !r.screen.connected());
+    assert!(r.screen.choices().is_empty());
+}
+
+#[test]
+fn a_failed_preparation_is_a_decision_of_its_own_page() {
+    let mut mock = MockEngine::load("s2_local_fail").unwrap();
+    let waiting = |s: &Snapshot| {
+        let kind = orch_contract::TodoKind::PrepFailed;
+        let mut rows = s.todo.decide_now.iter().filter(|i| i.kind == kind);
+        rows.next().map(|i| i.item_id.clone())
+    };
+    for _ in 0..600 {
+        if waiting(mock.state()).is_some() {
+            break;
+        }
+        mock.advance(1.0).unwrap();
+    }
+    let row = waiting(mock.state());
+    let mut r = Rig::start(mock, |_| None);
+    r.until(|r| r.screen.connected());
+    assert_eq!(r.screen.choices().into_iter().next(), row);
+    assert!(row.is_some());
+}
