@@ -155,6 +155,44 @@ fn save_config(home: &Path, original: Option<&str>, prefs: Preferences) -> io::R
     result
 }
 
+/// The saved display preferences, as they were when a screen opened.
+pub(super) struct Saved {
+    home: Option<PathBuf>,
+    original: Option<String>,
+    pub(super) initial: Preferences,
+}
+
+impl Saved {
+    pub(super) fn load(no_save: bool) -> io::Result<Self> {
+        let home = (!no_save).then(config_home).transpose()?;
+        let original = if let Some(home) = &home {
+            read_config(&config_path(home, false)?)?
+        } else {
+            None
+        };
+        let initial = original
+            .as_deref()
+            .map(Preferences::from_json)
+            .transpose()
+            .map_err(|e| io::Error::other(format!("{e} --no-save로 임시 실행할 수 있습니다.")))?
+            .unwrap_or_default();
+        Ok(Self {
+            home,
+            original,
+            initial,
+        })
+    }
+
+    pub(super) fn store(&self, prefs: Preferences) -> io::Result<()> {
+        match &self.home {
+            Some(home) if prefs != self.initial => {
+                save_config(home, self.original.as_deref(), prefs)
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
 pub fn run(
     mut ui: Maedeup,
     agents: &LocalAgents,
@@ -181,18 +219,8 @@ pub fn run(
             "터미널에서 실행하거나 --dump 100x30을 사용하세요.",
         ));
     }
-    let home = (!no_save).then(config_home).transpose()?;
-    let original = if let Some(home) = &home {
-        read_config(&config_path(home, false)?)?
-    } else {
-        None
-    };
-    let initial = original
-        .as_deref()
-        .map(Preferences::from_json)
-        .transpose()
-        .map_err(|e| io::Error::other(format!("{e} --no-save로 임시 실행할 수 있습니다.")))?
-        .unwrap_or_default();
+    let saved = Saved::load(no_save)?;
+    let initial = saved.initial;
     ui.set_preferences(Preferences {
         animate: initial.animate && !still,
         ..initial
@@ -269,12 +297,7 @@ pub fn run(
     if temporary_still {
         prefs.animate = initial.animate;
     }
-    if let Some(home) = home
-        && prefs != initial
-    {
-        save_config(&home, original.as_deref(), prefs)?;
-    }
-    Ok(())
+    saved.store(prefs)
 }
 
 #[cfg(all(test, unix))]
