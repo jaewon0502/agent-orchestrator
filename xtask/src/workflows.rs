@@ -20,6 +20,9 @@
 //!   members it builds. It also keeps the workspace-wide clippy and test steps, the only ones
 //!   that compile the contract tests and xtask tests that need that feature. None of these
 //!   steps has an `if:` or a `continue-on-error:`, and neither has the lint or test job.
+//! - ci.yml's test job runs the Python suite (`scripts/test_parallel.py`). The only `if:` that
+//!   step may have reads the output of the `python` step before it, which runs
+//!   `xtask python-suite` with no `if:` and no `continue-on-error:` (xtask/src/python_suite.rs).
 //! - Every `pip install` installs `.github/requirements-ci.txt` by hash, binary wheels only
 //!   (`--require-hashes --only-binary :all: -r .github/requirements-ci.txt`), and that file is
 //!   current: every pin of `.github/requirements-ci.in` is in it at the same version, every
@@ -141,6 +144,13 @@ const CI_COMMANDS: [(&str, &str, &str); 3] = [
     ),
 ];
 
+/// The step of the test job that runs the frozen Python suite.
+const PYTHON_SUITE: &str = "python scripts/test_parallel.py --pytest \"python -m pytest\"";
+/// The only condition under which that step may be skipped, and the step that sets it.
+const PYTHON_IF: &str = "steps.python.outputs.skip != 'true'";
+const PYTHON_DECIDE: &str =
+    "cargo run --quiet --locked -p xtask -- python-suite >> \"$GITHUB_OUTPUT\"";
+
 /// Every problem in `files` (`(file name, text)`), as `<file>[ line N]: <what and why>`.
 pub fn check(files: &[(String, String)]) -> Vec<String> {
     let mut out = Vec::new();
@@ -232,6 +242,7 @@ fn check_ci(doc: &Node, out: &mut Vec<String>) {
             Some(_) => {}
         }
     }
+    check_python_suite(doc, out);
     let jobs = doc.get("jobs");
     for job_id in CI_JOBS {
         let job = jobs.and_then(|j| j.get(job_id));
@@ -249,6 +260,53 @@ fn check_ci(doc: &Node, out: &mut Vec<String>) {
                 node.line()
             ));
         }
+    }
+}
+
+/// The Python suite runs in the test job, and is skipped only on `xtask python-suite`'s word.
+fn check_python_suite(doc: &Node, out: &mut Vec<String>) {
+    let steps = doc
+        .get("jobs")
+        .and_then(|j| j.get("test"))
+        .and_then(|j| j.get("steps"))
+        .map(Node::items)
+        .unwrap_or_default();
+    let is = |step: &Node, command: &str| {
+        step.get("run").and_then(Node::text).map(str::trim) == Some(command)
+    };
+    let Some(at) = steps.iter().position(|s| is(s, PYTHON_SUITE)) else {
+        out.push(format!(
+            "{CI}: the test job must have a step that runs `{PYTHON_SUITE}` and nothing else"
+        ));
+        return;
+    };
+    let suite = steps[at];
+    if suite.get("continue-on-error").is_some() {
+        out.push(format!(
+            "{CI} line {}: no `continue-on-error:` on the Python suite step",
+            suite.line()
+        ));
+    }
+    let Some(condition) = suite.get("if") else {
+        return;
+    };
+    if condition.text() != Some(PYTHON_IF) {
+        out.push(format!(
+            "{CI} line {}: the Python suite step may only have `if: {PYTHON_IF}`",
+            condition.line()
+        ));
+    }
+    let decides = steps[..at].iter().any(|s| {
+        s.get("id").and_then(Node::text) == Some("python")
+            && is(s, PYTHON_DECIDE)
+            && s.get("if").is_none()
+            && s.get("continue-on-error").is_none()
+    });
+    if !decides {
+        out.push(format!(
+            "{CI}: before the Python suite, the test job needs a step `id: python` that runs \
+             `{PYTHON_DECIDE}`, without `if:` or `continue-on-error:`"
+        ));
     }
 }
 
@@ -1107,6 +1165,10 @@ jobs:
       - run: |
           cargo --version
           cargo test   --workspace --locked
+      - id: python
+        run: cargo run --quiet --locked -p xtask -- python-suite >> "$GITHUB_OUTPUT"
+      - if: steps.python.outputs.skip != 'true'
+        run: python scripts/test_parallel.py --pytest "python -m pytest"
   stacked:
     if: github.event_name == 'pull_request' && github.base_ref != 'main'
     name: lane-guard (stacked, advisory)
@@ -1376,7 +1438,7 @@ jobs:
         assert_caught(
             GUARD_OK,
             &impostor,
-            "ci.yml line 30: job 'stacked' would post a check named 'lane-guard'",
+            "ci.yml line 34: job 'stacked' would post a check named 'lane-guard'",
         );
         let by_id = CI_OK.replace("  lint:\n    name: lint\n", "  lane-guard:\n");
         assert_caught(
@@ -1480,6 +1542,63 @@ jobs:
             &job_continue,
             "the required test job must not have `continue-on-error:`",
         );
+    }
+
+    #[test]
+    fn the_python_suite_is_skipped_only_on_the_word_of_xtask() {
+        let always = CI_OK.replace(
+            "      - if: steps.python.outputs.skip != 'true'\n        run:",
+            "      - run:",
+        );
+        assert_ne!(always, CI_OK);
+        assert_eq!(problems(GUARD_OK, &always), Vec::<String>::new());
+        for (from, to, needle) in [
+            (
+                "scripts/test_parallel.py",
+                "scripts/other.py",
+                "must have a step that runs",
+            ),
+            (
+                "\"python -m pytest\"\n",
+                "\"python -m pytest\" tests/e2e\n",
+                "must have a step that runs",
+            ),
+            ("skip != 'true'", "skip == 'false'", "may only have `if:"),
+            (
+                "steps.python.outputs.skip != 'true'",
+                "github.event_name == 'push'",
+                "may only have `if:",
+            ),
+            (
+                "      - id: python\n",
+                "      - id: other\n",
+                "needs a step `id: python`",
+            ),
+            (
+                "      - id: python\n",
+                "      - id: python\n        if: always()\n",
+                "needs a step `id: python`",
+            ),
+            (
+                "      - id: python\n",
+                "      - id: python\n        continue-on-error: true\n",
+                "needs a step `id: python`",
+            ),
+            (
+                "-- python-suite >>",
+                "-- python-suite; echo skip=true >>",
+                "needs a step `id: python`",
+            ),
+            (
+                "      - if: steps.python.outputs.skip != 'true'\n",
+                "      - if: steps.python.outputs.skip != 'true'\n        continue-on-error: true\n",
+                "no `continue-on-error:` on the Python suite step",
+            ),
+        ] {
+            let broken = CI_OK.replace(from, to);
+            assert_ne!(broken, CI_OK, "{to}");
+            assert_caught(GUARD_OK, &broken, needle);
+        }
     }
 
     #[test]
