@@ -1,0 +1,318 @@
+//! `goal_followup`, `proof_open` and `todo_dismiss` (DESIGN.md §27.5), and the run mode that
+//! `recovery_resume` and `exit_choice` need, through [`Board::answer`].
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use orch_contract::{
+    ActionParams, ActionRequest, ActionResponse, ActionResult, ActionStatus, DisplayText, Expect,
+    GoalPhase, MessageKey, MessageRef, Milestone, PlaybookKind, ProofArtifact, ProofBundle,
+    ProofKind, RunMode, Snapshot, TextOrigin,
+};
+use orch_engine::human::handler::Board;
+use orch_engine::phase0::proof::store_bundle;
+use orch_engine::uxview::{self, EngineFacts, TodoVersions};
+use orch_store::Connection;
+
+const NOW: f64 = 1_765_400_000.0;
+
+struct Db {
+    dir: tempfile::TempDir,
+    conn: Connection,
+    board: Board,
+    facts: EngineFacts,
+}
+
+impl Db {
+    /// Repository R1 with one goal G1 in `phase`.
+    fn new(phase: &str) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = orch_store::open(dir.path().join("orch.db")).unwrap();
+        orch_store::migrate(&mut conn).unwrap();
+        let source = dir.path().join("source");
+        fs::create_dir(&source).unwrap();
+        orch_store::write(&mut conn, |tx| {
+            tx.execute(
+                "INSERT INTO repos (id, source_path, canonical_path, default_branch, created_at) \
+                 VALUES ('R1', ?1, '/can', 'main', ?2)",
+                (source.to_str().unwrap(), NOW - 100.0),
+            )?;
+            orch_store::v4::insert_goal_v4(
+                tx,
+                "G1",
+                "R1",
+                "first goal",
+                if phase == "running" { "active" } else { "done" },
+                phase,
+                None,
+                &[],
+                &orch_store::v4::GoalV4Update::default(),
+                NOW - 90.0,
+            )
+        })
+        .unwrap();
+        let state = dir.path().join("state");
+        fs::create_dir(&state).unwrap();
+        let board = Board::new().with_state_root(state);
+        Self {
+            dir,
+            conn,
+            board,
+            facts: EngineFacts::new("run-1", NOW),
+        }
+    }
+
+    fn act(&mut self, id: &str, params: ActionParams, version: Option<i64>) -> ActionResponse {
+        let req = ActionRequest {
+            request_id: id.into(),
+            action: params.action(),
+            item_id: None,
+            target: None,
+            params,
+            expect: Expect {
+                snapshot_seq: None,
+                item_version: version,
+                blueprint: None,
+                merge_id: None,
+            },
+        };
+        self.board
+            .answer(&mut self.conn, &self.facts, &req, 0, NOW)
+            .unwrap()
+    }
+
+    fn snapshot(&self) -> Snapshot {
+        uxview::snapshot(&self.conn, &self.facts, NOW, &mut TodoVersions::new()).unwrap()
+    }
+}
+
+fn code(r: &ActionResponse) -> &str {
+    r.error.as_ref().map_or("", |e| e.code.as_str())
+}
+
+fn followup(goal: &str) -> ActionParams {
+    ActionParams::GoalFollowup {
+        goal_id: goal.into(),
+    }
+}
+
+fn start(text: &str) -> ActionParams {
+    ActionParams::Phase0Start {
+        text: text.into(),
+        attachments: Vec::new(),
+        folder_choice: "here".into(),
+        approval_mode: None,
+    }
+}
+
+fn goal_of(r: &ActionResponse) -> String {
+    match &r.result {
+        Some(ActionResult::Goal { goal_id }) => goal_id.clone(),
+        other => panic!("no goal: {other:?}"),
+    }
+}
+
+#[test]
+fn a_followup_opens_one_draft_that_the_next_start_fills() {
+    let mut db = Db::new("landed");
+    let first = db.act("f-1", followup("G1"), None);
+    assert_eq!(first.status, ActionStatus::Done, "{first:?}");
+    let draft = goal_of(&first);
+    assert_ne!(draft, "G1");
+    let snap = db.snapshot();
+    let goal = snap.goals.iter().find(|g| g.goal_id == draft).unwrap();
+    assert_eq!(
+        (goal.phase, goal.title.text.as_str()),
+        (GoalPhase::Intake, "")
+    );
+    assert_eq!(snap.phase0.len(), 1);
+    // A second press opens the same draft, not another goal.
+    assert_eq!(goal_of(&db.act("f-2", followup("G1"), None)), draft);
+
+    let started = db.act("s-1", start("add a login page"), None);
+    assert_eq!(goal_of(&started), draft);
+    let snap = db.snapshot();
+    assert_eq!(snap.goals.len(), 2);
+    assert_eq!(snap.phase0[0].input_text.text, "add a login page");
+    // The draft is filled: another start is a goal of its own.
+    assert_ne!(goal_of(&db.act("s-2", start("another"), None)), draft);
+}
+
+#[test]
+fn a_followup_needs_a_finished_goal() {
+    let mut db = Db::new("running");
+    assert_eq!(
+        db.act("f-1", followup("G1"), None).status,
+        ActionStatus::Stale
+    );
+    assert_eq!(code(&db.act("f-2", followup("G9"), None)), "not_found");
+    assert_eq!(code(&db.act("f-3", followup("x"), None)), "bad_request");
+    assert_eq!(db.snapshot().goals.len(), 1);
+}
+
+fn plain(key: MessageKey) -> MessageRef {
+    MessageRef {
+        key,
+        args: Default::default(),
+        text_args: Default::default(),
+    }
+}
+
+fn artifact(kind: ProofKind, file: &str) -> ProofArtifact {
+    ProofArtifact {
+        artifact_id: format!("tmp-{file}"),
+        proof_id: None,
+        kind,
+        title: plain(MessageKey::ViewProof),
+        path: None,
+        status: "pass".into(),
+        required: true,
+        flaky: false,
+        sha: "abc".into(),
+        how: plain(MessageKey::ViewProof),
+        command: None,
+        file: Some(file.into()),
+        excerpt: (kind == ProofKind::CliTranscript)
+            .then(|| DisplayText::new("out", TextOrigin::Worker)),
+        metric: None,
+    }
+}
+
+fn stored(db: &mut Db, artifacts: Vec<ProofArtifact>) -> Vec<String> {
+    store_bundle(
+        &mut db.conn,
+        &ProofBundle {
+            bundle_id: "b1".into(),
+            goal_id: "G1".into(),
+            milestone: Milestone::M1,
+            card_id: None,
+            sha: "abc".into(),
+            playbook: PlaybookKind::Feature,
+            artifacts,
+            unexercised_transitions: Vec::new(),
+            created_at: NOW,
+        },
+    )
+    .unwrap()
+}
+
+#[test]
+fn proof_open_names_only_a_picture_inside_the_goals_proofs() {
+    let mut db = Db::new("running");
+    let state = db.dir.path().join("state");
+    let proofs = state.join("proofs/G1");
+    fs::create_dir_all(&proofs).unwrap();
+    for name in ["map.png", "page.svg", "run.txt"] {
+        fs::write(proofs.join(name), "x").unwrap();
+    }
+    let outside: PathBuf = db.dir.path().join("secret.png");
+    fs::write(&outside, "x").unwrap();
+    std::os::unix::fs::symlink(&outside, proofs.join("link.png")).unwrap();
+    let ids = stored(
+        &mut db,
+        vec![
+            artifact(ProofKind::Screenshot, "proofs/G1/map.png"),
+            artifact(ProofKind::Screenshot, "proofs/G1/page.svg"),
+            artifact(ProofKind::CliTranscript, "proofs/G1/run.txt"),
+            artifact(ProofKind::Screenshot, "proofs/G1/link.png"),
+            artifact(ProofKind::Screenshot, "proofs/G1/gone.png"),
+        ],
+    );
+    let open = |db: &mut Db, id: &str| {
+        db.act(
+            &format!("o-{id}"),
+            ActionParams::ProofOpen {
+                artifact_id: id.into(),
+            },
+            None,
+        )
+    };
+    let shown = open(&mut db, &ids[0]);
+    assert_eq!(shown.status, ActionStatus::Done);
+    let Some(ActionResult::ProofFilePath { path }) = &shown.result else {
+        panic!("no path: {shown:?}");
+    };
+    assert_eq!(Path::new(path), proofs.join("map.png"));
+    for (id, want) in [
+        (ids[1].as_str(), "bad_request"),
+        (ids[2].as_str(), "bad_request"),
+        (ids[3].as_str(), "not_found"),
+        (ids[4].as_str(), "not_found"),
+        ("pa-999", "not_found"),
+        ("../x", "bad_request"),
+    ] {
+        let r = open(&mut db, id);
+        assert_eq!((code(&r), r.result.is_none()), (want, true), "{id}");
+    }
+}
+
+fn dismiss(item: &str) -> ActionParams {
+    ActionParams::TodoDismiss {
+        item_id: item.into(),
+    }
+}
+
+#[test]
+fn a_dismissed_fyi_row_shows_again_only_once_it_changes() {
+    let mut db = Db::new("briefing");
+    let row = "landing_pending:G1";
+    db.board.publish(&db.conn, &db.facts, NOW).unwrap();
+    let mut versions = TodoVersions::new();
+    let mut shows = |db: &Db| {
+        uxview::snapshot(&db.conn, &db.facts, NOW, &mut versions)
+            .unwrap()
+            .todo
+            .fyi
+            .iter()
+            .find(|i| i.item_id == row)
+            .map(|i| i.version)
+    };
+    assert_eq!(shows(&db), Some(1));
+    assert_eq!(
+        db.act("d-0", dismiss(row), Some(7)).status,
+        ActionStatus::Stale
+    );
+    assert_eq!(shows(&db), Some(1));
+    assert_eq!(
+        db.act("d-1", dismiss(row), Some(1)).status,
+        ActionStatus::Done
+    );
+    assert_eq!(shows(&db), None);
+    // Hidden from the feed too, so it cannot be dismissed twice.
+    assert_eq!(code(&db.act("d-2", dismiss(row), None)), "not_found");
+    db.conn
+        .execute("UPDATE goals SET updated_at = updated_at + 1", [])
+        .unwrap();
+    assert_eq!(shows(&db), Some(2));
+}
+
+#[test]
+fn a_row_to_decide_cannot_be_dismissed() {
+    let mut db = Db::new("running");
+    let paused = db.act(
+        "p-1",
+        ActionParams::Pause {
+            scope: "all".into(),
+            target: None,
+        },
+        None,
+    );
+    assert_eq!(paused.status, ActionStatus::Done);
+    assert_eq!(
+        code(&db.act("d-1", dismiss("resume_pause:all"), None)),
+        "bad_request"
+    );
+    assert_eq!(db.snapshot().todo.decide_now.len(), 1);
+}
+
+#[test]
+fn exit_choice_follows_the_run_mode_of_the_facts_without_a_policy() {
+    let mut db = Db::new("running");
+    let pause = || ActionParams::ExitChoice {
+        choice: "pause".into(),
+    };
+    db.facts.modes.run_mode = RunMode::Unattended;
+    assert_eq!(code(&db.act("e-1", pause(), None)), "bad_request");
+    db.facts.modes.run_mode = RunMode::Foreground;
+    assert_eq!(db.act("e-2", pause(), None).status, ActionStatus::Done);
+}

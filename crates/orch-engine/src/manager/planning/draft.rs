@@ -1,0 +1,778 @@
+//! What the planning calls answer, and what the engine makes of it (DESIGN.md §25.1, §25.2,
+//! §25.4). The model writes small drafts: words, paths, test names and proof commands. Every
+//! contract value a check relies on (roles, check commands, landing, limits, ids) is filled in
+//! here, so a draft cannot weaken one.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use orch_contract::{
+    ApprovalMode, ArtifactForm, Blueprint, CardKind, Check, CheckScope, CommandSpec,
+    CommonContracts, DisplayText, EnvConfig, EnvPolicy, EnvVar, EstimateTier, EtaEstimate,
+    FeatureArea, FeatureMapChecks, FieldOrigin, FreeDesign, FreeSection, GpuNeed, GpuPolicy,
+    JUnitCheck, JunitExpect, LandingPlan, LandingTarget, LimitPlan, LimitPreset, LimitSafety,
+    MessageKey, MessageRef, MetricScoring, Milestone, MilestonePlan, NetworkNeed, NetworkPolicy,
+    PlanCard, PlanPreview, PlaybookKind, ProofExpect, ProofKind, ProofPath, ProofStep, Question,
+    QuestionOption, QuestionTopic, Scalar, SkeletonEntry, SkeletonKind, SmokeCliCheck, TextOrigin,
+    Toolchain, VerificationSpec, Violation, WorkPlan, WorkZone,
+};
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+
+use crate::cards::{IntakeError, parse_cards};
+use crate::diff::valid_relative_path;
+use crate::junit::PYTEST;
+use crate::model::CardSpec;
+use crate::{playbooks, protected};
+
+/// The check ids the engine gives every blueprint it assembles.
+const SEED_CHECK: &str = "test_tool";
+const FULL_CHECK: &str = "full_test";
+/// Longest text a draft may put into one field shown on a screen.
+const TEXT_MAX: usize = 4_000;
+const PROOF_TIMEOUT_S: u64 = 60;
+
+/// A draft that is not the asked JSON, or says something the contract cannot hold.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Malformed(pub &'static str);
+
+fn read<T: DeserializeOwned>(text: &str) -> Result<T, Malformed> {
+    serde_json::from_str(text).map_err(|_| Malformed("not the asked JSON"))
+}
+
+fn shown(text: &str) -> Result<DisplayText, Malformed> {
+    let text = text.trim();
+    if text.is_empty() || text.chars().count() > TEXT_MAX {
+        return Err(Malformed("a text is empty or too long"));
+    }
+    Ok(DisplayText::new(
+        crate::redact::redact(text),
+        TextOrigin::Model,
+    ))
+}
+
+fn object(properties: Value) -> Value {
+    let required: Vec<_> = properties
+        .as_object()
+        .into_iter()
+        .flat_map(|o| o.keys().cloned())
+        .collect();
+    json!({
+        "type": "object",
+        "properties": properties,
+        "required": required,
+        "additionalProperties": false,
+    })
+}
+
+fn list(items: Value) -> Value {
+    json!({"type": "array", "items": items})
+}
+
+fn text() -> Value {
+    json!({"type": "string"})
+}
+
+fn choice(values: &[&str]) -> Value {
+    json!({"type": "string", "enum": values})
+}
+
+fn optional(mut schema: Value) -> Value {
+    let kind = schema["type"].take();
+    schema["type"] = json!([kind, "null"]);
+    schema
+}
+
+// ------------------------------------------------------------------------------- questions
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct QuestionsDraft {
+    questions: Vec<QuestionDraft>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct QuestionDraft {
+    topic: QuestionTopic,
+    prompt: String,
+    options: Vec<String>,
+}
+
+pub(super) fn questions_schema() -> String {
+    let topics: Vec<_> = QuestionTopic::ALL.iter().map(|t| t.as_str()).collect();
+    object(json!({
+        "questions": list(object(json!({
+            "topic": choice(&topics),
+            "prompt": text(),
+            "options": list(text()),
+        }))),
+    }))
+    .to_string()
+}
+
+/// How many questions screen 0 may ask (§25.1): three, or one when nobody reviews the design.
+pub(super) fn question_limit(mode: ApprovalMode) -> usize {
+    if mode == ApprovalMode::Auto { 1 } else { 3 }
+}
+
+/// Each question has exactly three options and the first is the recommended one.
+pub(super) fn questions(answer: &str, limit: usize) -> Result<Vec<Question>, Malformed> {
+    let draft: QuestionsDraft = read(answer)?;
+    draft
+        .questions
+        .iter()
+        .take(limit)
+        .enumerate()
+        .map(|(i, q)| {
+            if q.options.len() != 3 {
+                return Err(Malformed("a question needs exactly three options"));
+            }
+            Ok(Question {
+                question_id: format!("q{}", i + 1),
+                topic: q.topic,
+                prompt: shown(&q.prompt)?,
+                options: q
+                    .options
+                    .iter()
+                    .zip(1..)
+                    .map(|(option, n)| {
+                        Ok(QuestionOption {
+                            n,
+                            text: shown(option)?,
+                            recommended: n == 1,
+                        })
+                    })
+                    .collect::<Result<_, _>>()?,
+                answer: None,
+            })
+        })
+        .collect()
+}
+
+// ------------------------------------------------------------------------------- blueprint
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BlueprintDraft {
+    form: ArtifactForm,
+    headline: String,
+    sections: Vec<SectionDraft>,
+    zones: Vec<ZoneDraft>,
+    skeleton: Vec<SkeletonDraft>,
+    milestones: Vec<MilestoneDraft>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SectionDraft {
+    title: String,
+    body: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ZoneDraft {
+    id: String,
+    name: String,
+    paths: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SkeletonDraft {
+    path: String,
+    kind: SkeletonKind,
+    purpose: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MilestoneDraft {
+    milestone: Milestone,
+    goal: String,
+    proofs: Vec<ProofDraft>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProofDraft {
+    path: ProofPath,
+    argv: Vec<String>,
+    stdin: Option<String>,
+    exit_code: i64,
+    stdout_contains: Vec<String>,
+}
+
+pub(super) fn blueprint_schema() -> String {
+    let names = |all: &[&'static str]| choice(all);
+    let forms: Vec<_> = ArtifactForm::ALL.iter().map(|f| f.as_str()).collect();
+    let kinds: Vec<_> = SkeletonKind::ALL.iter().map(|k| k.as_str()).collect();
+    let stages: Vec<_> = Milestone::ALL.iter().map(|m| m.as_str()).collect();
+    let paths: Vec<_> = ProofPath::ALL.iter().map(|p| p.as_str()).collect();
+    object(json!({
+        "form": names(&forms),
+        "headline": text(),
+        "sections": list(object(json!({"title": text(), "body": text()}))),
+        "zones": list(object(json!({"id": text(), "name": text(), "paths": list(text())}))),
+        "skeleton": list(object(json!({
+            "path": text(), "kind": names(&kinds), "purpose": text(),
+        }))),
+        "milestones": list(object(json!({
+            "milestone": names(&stages),
+            "goal": text(),
+            "proofs": list(object(json!({
+                "path": names(&paths),
+                "argv": list(text()),
+                "stdin": optional(text()),
+                "exit_code": {"type": "integer"},
+                "stdout_contains": list(text()),
+            }))),
+        }))),
+    }))
+    .to_string()
+}
+
+/// What the engine already knows when it assembles a blueprint.
+pub(super) struct Base<'a> {
+    pub goal_id: &'a str,
+    pub version: i64,
+    pub approval_mode: ApprovalMode,
+    pub playbook: PlaybookKind,
+    pub playbook_reason: MessageRef,
+    pub playbook_auto: bool,
+    /// The interpreter the manager runs checks with.
+    pub python: &'a Path,
+    pub now: f64,
+}
+
+/// The blueprint of one draft. Its violations are left to `save_blueprint`, which shows them
+/// on screen 1.
+pub(super) fn blueprint(answer: &str, base: &Base<'_>) -> Result<Blueprint, Malformed> {
+    let draft: BlueprintDraft = read(answer)?;
+    let python = base
+        .python
+        .to_str()
+        .ok_or(Malformed("the interpreter path is not UTF-8"))?;
+    let template = playbooks::template(base.playbook).ok_or(Malformed("unknown playbook"))?;
+    if draft.zones.is_empty() {
+        return Err(Malformed("a blueprint needs a work zone"));
+    }
+    let zones = draft
+        .zones
+        .iter()
+        .map(|z| {
+            if z.paths.is_empty()
+                || z.paths
+                    .iter()
+                    .any(|p| crate::cards::path_problem(p).is_some())
+            {
+                return Err(Malformed("a zone path is not a repository path"));
+            }
+            Ok(WorkZone {
+                zone_id: z.id.clone(),
+                name: shown(&z.name)?,
+                owns_paths: z.paths.clone(),
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let skeleton = draft
+        .skeleton
+        .iter()
+        .map(|s| {
+            let path = s.path.trim_end_matches('/');
+            // Test settings and rule files are the engine's, not a stub's.
+            if !valid_relative_path(path)
+                || protected::matches_any(path, protected::TEST_CONFIG_GLOBS, true)
+            {
+                return Err(Malformed("a skeleton path is not a repository path"));
+            }
+            Ok(SkeletonEntry {
+                path: path.to_owned(),
+                kind: s.kind,
+                purpose: shown(&s.purpose)?,
+                layer: None,
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let mut proofs = Vec::new();
+    let mut milestones = Vec::new();
+    for stage in Milestone::ALL {
+        let mut found = draft.milestones.iter().filter(|m| m.milestone == stage);
+        let (Some(m), None) = (found.next(), found.next()) else {
+            return Err(Malformed("each milestone is written exactly once"));
+        };
+        let mut ids = Vec::new();
+        for (p, n) in m.proofs.iter().zip(1..) {
+            let id = format!("{}-cli-{n}", stage.as_str().to_ascii_lowercase());
+            proofs.push(proof(p, &id, python)?);
+            ids.push(id);
+        }
+        milestones.push(MilestonePlan {
+            milestone: stage,
+            role: template
+                .role(stage)
+                .ok_or(Malformed("unknown milestone role"))?,
+            goal: shown(&m.goal)?,
+            done_when: vec![FULL_CHECK.to_owned()],
+            proofs: ids,
+            hillclimb: None,
+        });
+    }
+
+    let origins = [
+        ("form", FieldOrigin::AiDecided),
+        ("contracts.work.zones", FieldOrigin::AiDecided),
+        ("contracts.work.landing.target", FieldOrigin::AiAuto),
+        ("contracts.verification.checks", FieldOrigin::AiAuto),
+    ];
+    let mut field_origins: BTreeMap<_, _> = origins
+        .into_iter()
+        .map(|(field, origin)| (field.to_owned(), origin))
+        .collect();
+    if base.playbook_auto {
+        field_origins.insert("playbook".to_owned(), FieldOrigin::AiAuto);
+    }
+    Ok(Blueprint {
+        goal_id: base.goal_id.to_owned(),
+        version: base.version,
+        hash: String::new(),
+        form: draft.form,
+        form_label: None,
+        summary: FreeDesign {
+            headline: shown(&draft.headline)?,
+            sections: draft
+                .sections
+                .iter()
+                .map(|s| {
+                    Ok(FreeSection {
+                        title: shown(&s.title)?,
+                        body: shown(&s.body)?,
+                    })
+                })
+                .collect::<Result<_, _>>()?,
+        },
+        contracts: CommonContracts {
+            verification: verification(&zones, proofs, template, python),
+            environment: environment(base),
+            work: WorkPlan {
+                zones,
+                milestones,
+                landing: LandingPlan {
+                    target: LandingTarget::Branch,
+                    branch: format!("orch/{}", base.goal_id),
+                    remote: None,
+                    auto_apply: false,
+                    available: vec![LandingTarget::Branch],
+                },
+                limits: LimitPlan {
+                    preset: LimitPreset::Reserve20,
+                    human_reserve_pct: 20,
+                    allow_api_fallback: false,
+                    time_box_min: None,
+                },
+            },
+        },
+        skeleton,
+        approval_mode: base.approval_mode,
+        playbook: base.playbook,
+        playbook_reason: base.playbook_reason.clone(),
+        playbook_auto: base.playbook_auto,
+        arena: None,
+        guardrails: Vec::new(),
+        layers: Vec::new(),
+        states: Vec::new(),
+        transitions: Vec::new(),
+        origin: TextOrigin::Model,
+        made_by: None,
+        created_at: base.now,
+        confirmed: None,
+        violations: Vec::new(),
+        field_origins,
+        // `save_blueprint` derives the estimate that is shown.
+        eta: eta("blueprint", None),
+        applied_skills: Vec::new(),
+    })
+}
+
+/// The design shown when no draft could be read: the goal's own words and one zone. A person
+/// changes it or goes on with it (§25.2).
+pub(super) fn plain_blueprint(goal: &str, base: &Base<'_>) -> Result<Blueprint, Malformed> {
+    let line: String = goal
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("goal")
+        .chars()
+        .take(200)
+        .collect();
+    let stages: Vec<Value> = Milestone::ALL
+        .iter()
+        .map(|m| json!({"milestone": m.as_str(), "goal": line, "proofs": []}))
+        .collect();
+    let draft = json!({
+        "form": ArtifactForm::Other.as_str(),
+        "headline": line,
+        "sections": [],
+        "zones": [{"id": "app", "name": "app", "paths": ["src/**"]}],
+        "skeleton": [],
+        "milestones": stages,
+    });
+    blueprint(&draft.to_string(), base)
+}
+
+/// A command the person can see the product work with. The interpreter is the manager's, and
+/// both usual source layouts import, as in the seeded pytest settings.
+fn proof(draft: &ProofDraft, id: &str, python: &str) -> Result<ProofStep, Malformed> {
+    let mut argv = draft.argv.clone();
+    match argv.first().map(String::as_str) {
+        None | Some("") => return Err(Malformed("a proof needs a command")),
+        Some("python" | "python3") => python.clone_into(&mut argv[0]),
+        Some(_) => {}
+    }
+    if draft.stdout_contains.iter().any(|s| s.is_empty()) {
+        return Err(Malformed("an expected output is empty"));
+    }
+    Ok(ProofStep {
+        proof_id: id.to_owned(),
+        kind: ProofKind::CliTranscript,
+        path: draft.path,
+        area: None,
+        command: Some(CommandSpec {
+            argv,
+            cwd: ".".to_owned(),
+            env: vec![EnvVar {
+                name: "PYTHONPATH".to_owned(),
+                value: "src:.".to_owned(),
+            }],
+            timeout_s: PROOF_TIMEOUT_S,
+            display: draft.argv.join(" "),
+        }),
+        route: None,
+        ui: Vec::new(),
+        stdin: draft.stdin.clone(),
+        transitions: Vec::new(),
+        expect: ProofExpect {
+            http: Vec::new(),
+            dom: Vec::new(),
+            exit_code: Some(draft.exit_code),
+            stdout_contains: draft.stdout_contains.clone(),
+            metric_check: None,
+            limits: None,
+        },
+        required: true,
+    })
+}
+
+/// The checks of every assembled blueprint: the test tool runs, and the whole test suite.
+/// Local checks run pytest only (§8.1), so there is nothing here for a draft to choose.
+fn verification(
+    zones: &[WorkZone],
+    proofs: Vec<ProofStep>,
+    template: &playbooks::Template,
+    python: &str,
+) -> VerificationSpec {
+    let command = |args: &[&str]| -> Vec<String> {
+        std::iter::once(python)
+            .chain(args.iter().copied())
+            .map(str::to_owned)
+            .collect()
+    };
+    VerificationSpec {
+        spec_version: 1,
+        checks: vec![
+            Check::SmokeCliCheck(SmokeCliCheck {
+                check_id: SEED_CHECK.to_owned(),
+                command: CommandSpec {
+                    argv: command(&["-m", "pytest", "--version"]),
+                    cwd: ".".to_owned(),
+                    env: Vec::new(),
+                    timeout_s: 60,
+                    display: "pytest --version".to_owned(),
+                },
+                stdin: None,
+                expect_exit: 0,
+                stdout_contains: Vec::new(),
+                stdout_json_keys: Vec::new(),
+            }),
+            Check::JUnitCheck(JUnitCheck {
+                check_id: FULL_CHECK.to_owned(),
+                runner: PYTEST.to_owned(),
+                argv: command(&["-m", "pytest"]),
+                expect: JunitExpect {
+                    tests_min: 1,
+                    failed: 0,
+                    skipped: 0,
+                },
+                scope: CheckScope::Full,
+            }),
+        ],
+        seed_check: SEED_CHECK.to_owned(),
+        full_test: vec![FULL_CHECK.to_owned()],
+        m1_checks: vec![FULL_CHECK.to_owned()],
+        network: NetworkNeed::None,
+        gpu: GpuNeed::None,
+        metric_scoring: MetricScoring::Local,
+        proofs,
+        red_on_base: template
+            .roles
+            .iter()
+            .map(|r| (*r, playbooks::polarity(*r)))
+            .collect(),
+        feature_map_checks: FeatureMapChecks {
+            areas: zones
+                .iter()
+                .map(|z| FeatureArea {
+                    area: z.zone_id.clone(),
+                    paths: z.owns_paths.clone(),
+                })
+                .collect(),
+            format_blocking: true,
+            stale_to_judge: true,
+            max_bytes: 4096,
+        },
+        ratchet: None,
+        hash: "engine-pytest-1".to_owned(),
+    }
+}
+
+fn environment(base: &Base<'_>) -> EnvConfig {
+    EnvConfig {
+        env_id: format!("env-{}", base.goal_id),
+        toolchains: vec![Toolchain {
+            lang: "python".to_owned(),
+            version: None,
+            manager: "system".to_owned(),
+        }],
+        packages: Vec::new(),
+        local_env: None,
+        metric_docker: None,
+        env_policy: EnvPolicy {
+            allow: Vec::new(),
+            deny_patterns: Vec::new(),
+            passthrough: Vec::new(),
+        },
+        network: NetworkPolicy {
+            install_registries: Vec::new(),
+            checks: NetworkNeed::None,
+        },
+        gpu: GpuPolicy {
+            mps: false,
+            cuda: false,
+        },
+        external_api_mocks: Vec::new(),
+        lockfiles: Vec::new(),
+        hash: "engine-python-1".to_owned(),
+    }
+}
+
+// ----------------------------------------------------------------------------------- cards
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CardsDraft {
+    cards: Vec<CardDraft>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CardDraft {
+    slug: String,
+    kind: String,
+    title: String,
+    instructions: String,
+    milestone: String,
+    depends_on: Vec<String>,
+    owns_paths: Vec<String>,
+    tests: Option<TestsDraft>,
+    end_to_end: bool,
+    size: String,
+    context_files: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TestsDraft {
+    card: String,
+    paths: Vec<String>,
+    test_ids: Vec<String>,
+}
+
+pub(super) fn cards_schema() -> String {
+    let stages: Vec<_> = Milestone::ALL.iter().map(|m| m.as_str()).collect();
+    let mut tests = object(json!({
+        "card": text(), "paths": list(text()), "test_ids": list(text()),
+    }));
+    tests = optional(tests);
+    object(json!({
+        "cards": list(object(json!({
+            "slug": text(),
+            "kind": choice(&["build", "test"]),
+            "title": text(),
+            "instructions": text(),
+            "milestone": choice(&stages),
+            "depends_on": list(text()),
+            "owns_paths": list(text()),
+            "tests": tests,
+            "end_to_end": {"type": "boolean"},
+            "size": choice(&["trivial", "small", "standard", "large"]),
+            "context_files": list(text()),
+        }))),
+    }))
+    .to_string()
+}
+
+/// The cards of a draft, through the same reader as a card file a person writes (§3.1). The
+/// engine writes `done_criteria`: pytest on the card's own test files, one passing test for
+/// each named one.
+pub(super) fn cards(answer: &str) -> Result<Result<Vec<CardSpec>, Vec<IntakeError>>, Malformed> {
+    let draft: CardsDraft = read(answer)?;
+    let file: Vec<Value> = draft
+        .cards
+        .iter()
+        .map(|c| {
+            let mut card = json!({
+                "slug": c.slug,
+                "kind": c.kind,
+                "title": c.title,
+                "instructions": c.instructions,
+                "milestone": c.milestone,
+                "depends_on": c.depends_on,
+                "owns_paths": c.owns_paths,
+                "size_planned": c.size,
+                "context_files": c.context_files,
+                "end_to_end": c.end_to_end,
+            });
+            if let Some(t) = &c.tests {
+                let argv: Vec<&str> = ["python", "-m", "pytest"]
+                    .into_iter()
+                    .chain(t.paths.iter().map(String::as_str))
+                    .collect();
+                card["acceptance"] =
+                    json!({"card": t.card, "paths": t.paths, "test_ids": t.test_ids});
+                card["done_criteria"] = json!([{
+                    "runner": PYTEST,
+                    "argv": argv,
+                    "expect": {"tests_min": t.test_ids.len().max(1), "failed": 0, "skipped": 0},
+                }]);
+            }
+            card
+        })
+        .collect();
+    Ok(parse_cards(&json!({"cards": file}).to_string()))
+}
+
+/// Intake refusals as the screen's violations: a code and the card, never a worker's text.
+pub(super) fn violations(errors: &[IntakeError]) -> Vec<Violation> {
+    errors
+        .iter()
+        .map(|e| {
+            let code = e.code.as_str();
+            Violation {
+                field_path: e
+                    .slug
+                    .as_ref()
+                    .map_or_else(|| "cards".to_owned(), |s| format!("cards.{s}")),
+                code: code.to_owned(),
+                message: MessageRef {
+                    key: MessageKey::ViolationIntake,
+                    args: BTreeMap::from([("code".to_owned(), Scalar::Str(code.to_owned()))]),
+                    text_args: BTreeMap::new(),
+                },
+            }
+        })
+        .collect()
+}
+
+pub(super) fn milestone_of(spec: &CardSpec) -> Option<Milestone> {
+    Milestone::ALL
+        .into_iter()
+        .find(|m| spec.milestone.as_deref() == Some(m.as_str()))
+}
+
+/// Screen 3's table for a card file. A card belongs to the zone its paths lie in; a test card
+/// usually lies in none.
+pub(super) fn preview(
+    specs: &[CardSpec],
+    bp: &Blueprint,
+    rounds: i64,
+    violations: Vec<Violation>,
+    limit_safety: LimitSafety,
+) -> PlanPreview {
+    let zone_of = |spec: &CardSpec| {
+        bp.contracts
+            .work
+            .zones
+            .iter()
+            .find(|z| {
+                !spec.owns_paths.is_empty()
+                    && spec.owns_paths.iter().all(|p| {
+                        z.owns_paths
+                            .iter()
+                            .any(|zone| protected::globs_may_overlap(p, zone, true))
+                    })
+            })
+            .map(|z| z.zone_id.clone())
+    };
+    let count = |only_m1: bool| {
+        specs
+            .iter()
+            .filter(|s| !only_m1 || milestone_of(s) == Some(Milestone::M1))
+            .count()
+    };
+    PlanPreview {
+        cards: specs
+            .iter()
+            .map(|s| PlanCard {
+                card_id: None,
+                slug: s.slug.clone(),
+                title: DisplayText::new(crate::redact::redact(&s.title), TextOrigin::Model),
+                kind: s.kind,
+                milestone: milestone_of(s).unwrap_or(Milestone::M3),
+                zone_id: zone_of(s),
+                depends_on: s.depends_on.clone(),
+                playbook: bp.playbook,
+                arena: false,
+            })
+            .collect(),
+        review_rounds: rounds,
+        violations,
+        m1_eta: eta("m1", Some(count(true))),
+        total_eta: eta("total", Some(count(false))),
+        limit_safety,
+    }
+}
+
+/// A first estimate by the number of cards. No time is given before one was measured.
+fn eta(stage: &str, cards: Option<usize>) -> EtaEstimate {
+    EtaEstimate {
+        stage: stage.to_owned(),
+        elapsed_s: 0,
+        min_s: None,
+        max_s: None,
+        tier: cards.map(|n| match n {
+            0..=2 => EstimateTier::Short,
+            3..=8 => EstimateTier::Medium,
+            _ => EstimateTier::Long,
+        }),
+        provisional: true,
+        overrun_reason: None,
+        from_history: false,
+    }
+}
+
+/// What a plan needs beyond intake (§25.4): every card in a milestone, and a first demo.
+pub(super) fn milestone_problem(specs: &[CardSpec]) -> Option<&'static str> {
+    if specs.iter().any(|s| milestone_of(s).is_none()) {
+        return Some("milestone_missing");
+    }
+    if !specs
+        .iter()
+        .any(|s| s.kind != CardKind::Plan && milestone_of(s) == Some(Milestone::M1))
+    {
+        return Some("m1_empty");
+    }
+    None
+}

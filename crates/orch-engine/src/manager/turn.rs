@@ -261,6 +261,7 @@ impl<A: WorkerAdapter, G> Subscription<A, G> {
         &mut self,
         req: Request<'_>,
         role: Role,
+        schema: Option<&str>,
     ) -> std::result::Result<Response, Failure> {
         if std::mem::replace(&mut self.consumed, true) || req.offering != &self.session.offering {
             return Err(Failure::Infra(Drift));
@@ -275,7 +276,7 @@ impl<A: WorkerAdapter, G> Subscription<A, G> {
         let google = lease.as_ref().map(|r| (r.provider, &r.seat));
         let temp = run.scratch().map_err(Failure::Infra)?;
         let launch = run
-            .launch(&req, role, temp.path(), google.map(|(_, s)| s))
+            .launch(&req, role, schema, temp.path(), google.map(|(_, s)| s))
             .map_err(Failure::Infra)?;
         let mut input = run.adapter.encode_user_message(req.prompt);
         if input.is_empty() || input.contains(['\r', '\n']) {
@@ -385,11 +386,19 @@ impl<A: WorkerAdapter, G> Adapter for Subscription<A, G> {
     }
 
     fn invoke(&mut self, req: Request<'_>) -> std::result::Result<Response, Failure> {
-        self.invoke_role(req, Role::R1)
+        self.invoke_role(req, Role::R1, None)
     }
 
     fn invoke_verifier(&mut self, req: Request<'_>) -> std::result::Result<Response, Failure> {
-        self.invoke_role(req, Role::R0)
+        self.invoke_role(req, Role::R0, None)
+    }
+
+    fn invoke_plan(
+        &mut self,
+        req: Request<'_>,
+        schema: &str,
+    ) -> std::result::Result<Response, Failure> {
+        self.invoke_role(req, Role::R0, Some(schema))
     }
 }
 
@@ -444,6 +453,7 @@ impl<A: WorkerAdapter> Session<A> {
         &self,
         req: &Request<'_>,
         role: Role,
+        schema: Option<&str>,
         tmp: &Path,
         seat: Option<&Seat>,
     ) -> Result<Launch> {
@@ -477,7 +487,7 @@ impl<A: WorkerAdapter> Session<A> {
         spec.effort = req.effort.map(str::to_owned);
         spec.stream_input = true;
         spec.write_deny = req.write_deny.to_vec();
-        spec.json_schema = Some(events::schema(role));
+        spec.json_schema = Some(schema.map_or_else(|| events::schema(role), str::to_owned));
         let version = self
             .exe
             .parent()
@@ -645,7 +655,7 @@ impl<A: WorkerAdapter> Session<A> {
             write_deny: &[],
             timeout,
         };
-        let launch = self.launch(&req, Role::R0, temp.path(), Some(seat))?;
+        let launch = self.launch(&req, Role::R0, None, temp.path(), Some(seat))?;
         let mut cmd = self.command(&launch);
         cmd.args(args);
         let mut text = String::new();

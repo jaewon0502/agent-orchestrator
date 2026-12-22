@@ -136,6 +136,14 @@ pub trait Adapter {
     fn invoke_verifier(&mut self, _request: Request<'_>) -> Result<Response, Failure> {
         Err(Failure::Infra(WorkerFailure::Drift))
     }
+
+    /// A planning call (DESIGN.md §25.1, §25.4): read-only as a verifier, answering the JSON
+    /// `schema` instead of a verdict.
+    /// # Errors
+    /// Reject unimplemented roles without starting a worker.
+    fn invoke_plan(&mut self, _request: Request<'_>, _schema: &str) -> Result<Response, Failure> {
+        Err(Failure::Infra(WorkerFailure::Drift))
+    }
 }
 
 pub struct CliWorker<A> {
