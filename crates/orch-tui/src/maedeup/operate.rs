@@ -3,6 +3,7 @@
 //! The home view stays the read-only [`Maedeup`]. Only the goal page sends requests, always for
 //! the exact session and revision that was drawn, and never again after an unclear outcome.
 //! `terminal::watch` remains the read-only entry; [`open`] is the operating one.
+mod attach;
 mod draw;
 mod finish;
 mod intake;
@@ -790,14 +791,14 @@ impl Operate {
         match event {
             Event::Key(key) => self.key(key, now),
             Event::Paste(text) => {
-                self.paste(&text);
+                self.paste(&text, now);
                 false
             }
             _ => false,
         }
     }
 
-    fn paste(&mut self, text: &str) {
+    fn paste(&mut self, text: &str, now: Instant) {
         let choosing = self.compose.as_ref().is_some_and(|c| c.choosing);
         if self.busy() || choosing || self.dialog.is_some() || self.asking() {
             return;
@@ -814,6 +815,9 @@ impl Operate {
             Some(Ok(true)) => self.tell(T::Masked),
             Some(Err(())) => self.tell(T::TooLong),
             _ => {}
+        }
+        if self.find_files(false) {
+            self.repaint(now);
         }
     }
 
@@ -1443,6 +1447,9 @@ impl Operate {
         if key.code == Enter && plain && !newline {
             return self.submit(now);
         }
+        if key.code == Tab && plain && self.compose.is_some() {
+            return self.switch_mode(now);
+        }
         let Some(draft) = self.draft.get_mut() else {
             return;
         };
@@ -1461,6 +1468,9 @@ impl Operate {
         };
         if !fits {
             self.tell(T::TooLong);
+        }
+        if self.find_files(false) {
+            self.repaint(now);
         }
     }
 

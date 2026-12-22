@@ -4,7 +4,9 @@
 mod rig;
 
 use crossterm::event::{Event, KeyCode};
-use orch_contract::{ActionKind, ActionParams, GoalPhase, PlaybookKind};
+use orch_contract::{
+    ActionKind, ActionParams, ApprovalMode, AttachmentIn, GoalPhase, PlaybookKind,
+};
 use orch_tui::i18n::ScreenText as T;
 use rig::*;
 use serde_json::json;
@@ -37,7 +39,7 @@ fn started(r: &Rig) -> Vec<(String, String)> {
             text,
             folder_choice,
             attachments,
-            approval_mode: None,
+            approval_mode: Some(ApprovalMode::ReviewImportant),
         } if attachments.is_empty() => (text.clone(), folder_choice.clone()),
         other => panic!("{other:?}"),
     };
@@ -242,4 +244,142 @@ fn a_new_playbook_makes_a_version_that_needs_its_own_approval() {
     let sent = r.sent();
     assert_eq!(sent[1].action(), ActionKind::BlueprintConfirm);
     assert_eq!(sent[1].expect.blueprint.as_ref().unwrap().version, 2);
+}
+
+/// Files for one test, removed at its end.
+struct Files(std::path::PathBuf);
+
+impl Files {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("orch-b3-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn put(&self, name: &str, body: impl AsRef<[u8]>) -> String {
+        let path = self.0.join(name);
+        std::fs::write(&path, body).unwrap();
+        path.into_os_string().into_string().unwrap()
+    }
+}
+
+impl Drop for Files {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn paste(r: &mut Rig, text: &str) {
+    assert!(!r.screen.handle(Event::Paste(text.into()), r.now));
+    r.settle();
+}
+
+fn attached(r: &Rig) -> Vec<AttachmentIn> {
+    let sent = r.sent();
+    assert_eq!(sent.len(), 1);
+    match &sent[0].params {
+        ActionParams::Phase0Start { attachments, .. } => attachments.clone(),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_named_file_is_listed_and_goes_out_masked() {
+    let files = Files::new("named");
+    let secret = format!("sk-ant-{}", "a1B2".repeat(10));
+    let spec = files.put("요강.md", format!("# 데모\n키 {secret}\n"));
+    let mut r = empty_home("git");
+    write(&mut r, "");
+    paste(&mut r, &format!("{spec}를 보고 {spec} 만들기, 없는.md"));
+    let shown = r.draw();
+    assert!(shown.contains("요강.md") && shown.contains(ko(T::FileMasked)));
+    assert!(!shown.contains(ko(T::NotAttached)));
+    r.enter();
+    r.until("the goal", |r| r.screen.open_goal().is_some());
+    let sent = attached(&r);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].name, "요강.md");
+    assert!(sent[0].text.starts_with("# 데모\n키 ") && !sent[0].text.contains(&secret));
+}
+
+#[test]
+fn a_file_that_changed_after_it_was_listed_is_shown_again_first() {
+    let files = Files::new("changed");
+    let spec = files.put("a.txt", "one");
+    let mut r = empty_home("git");
+    write(&mut r, "");
+    paste(&mut r, &spec);
+    files.put("a.txt", "two!");
+    r.enter();
+    assert_eq!(r.screen.notice(), Some(T::FilesChanged));
+    r.enter();
+    assert!(r.none_sent());
+    r.settle();
+    r.enter();
+    r.until("the goal", |r| r.screen.open_goal().is_some());
+    assert_eq!(attached(&r)[0].text, "two!");
+}
+
+#[test]
+fn what_one_request_cannot_carry_is_not_attached_and_says_so() {
+    let files = Files::new("limits");
+    // Each is within the limit of a file. Together they are over the limit of a request.
+    let half = files.put("half.md", "x".repeat(150 * 1024));
+    let other = files.put("other.md", "y".repeat(150 * 1024));
+    let huge = files.put("huge.md", "z".repeat(256 * 1024 + 1));
+    let binary = files.put("binary.txt", [0xff, 0xfe, 0]);
+    let mut r = empty_home("git");
+    write(&mut r, "");
+    paste(&mut r, &format!("{half} {other} {huge} {binary}"));
+    r.size = (100, 40);
+    let shown = r.draw();
+    assert_eq!(shown.matches(ko(T::FileOverLimit)).count(), 2);
+    assert_eq!(shown.matches(ko(T::FileUnreadable)).count(), 1);
+    r.settle();
+    r.enter();
+    r.until("the goal", |r| r.screen.open_goal().is_some());
+    let sent = attached(&r);
+    assert!(sent.len() == 1 && sent[0].name == "half.md");
+    assert!(serde_json::to_string(&r.sent()[0]).unwrap().len() < 255 * 1024);
+
+    let many: Vec<_> = (0..9).map(|i| files.put(&format!("{i}.md"), "n")).collect();
+    let mut r = empty_home("git");
+    write(&mut r, "");
+    paste(&mut r, &many.join(" "));
+    r.enter();
+    r.until("the goal", |r| r.screen.open_goal().is_some());
+    assert_eq!(attached(&r).len(), 8);
+}
+
+#[test]
+fn the_goal_starts_in_the_mode_on_the_screen() {
+    for (default, tabs, mode) in [
+        ("review_important", 0, ApprovalMode::ReviewImportant),
+        ("review_important", 1, ApprovalMode::Auto),
+        ("auto", 0, ApprovalMode::Auto),
+        ("auto", 1, ApprovalMode::ReviewImportant),
+    ] {
+        let mut data = scenario("s0_plain_folder");
+        data["queries"]["folder"]["kind"] = json!("git");
+        *data
+            .pointer_mut("/snapshot/modes/approval_default")
+            .unwrap() = json!(default);
+        let mut r = Rig::start(&data, 0.0, OPERATE);
+        write(&mut r, "x");
+        for _ in 0..tabs {
+            r.press(KeyCode::Tab);
+            // The new mode has to be on the screen before Enter means it.
+            r.enter();
+            assert!(r.none_sent());
+        }
+        let auto = mode == ApprovalMode::Auto;
+        assert_eq!(r.draw().contains(ko(T::StartAuto)), auto);
+        r.settle();
+        r.enter();
+        r.until("the goal", |r| r.screen.open_goal().is_some());
+        let ActionParams::Phase0Start { approval_mode, .. } = &r.sent()[0].params else {
+            panic!()
+        };
+        assert_eq!(*approval_mode, Some(mode));
+    }
 }

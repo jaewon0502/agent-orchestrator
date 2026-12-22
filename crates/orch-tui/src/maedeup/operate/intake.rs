@@ -4,13 +4,14 @@
 //! the link checks it again when the goal starts.
 use super::{
     Draft, Operate, P, Purpose, T,
+    attach::{self, Attached},
     page::{Found, Look, Request},
 };
 use crate::interaction::editor::Editor;
-use orch_contract::{FolderInfo, FolderKind, PlaybookKind};
+use orch_contract::{ApprovalMode, FolderInfo, FolderKind, PlaybookKind};
 use ratatui::crossterm::event::KeyCode;
 use serde_json::json;
-use std::time::Instant;
+use std::{path::Path, time::Instant};
 
 /// The numbers of the list, in the contract's order.
 pub(super) const PLAYBOOKS: [(PlaybookKind, T); 5] = [
@@ -26,6 +27,10 @@ pub(super) struct Compose {
     path: String,
     /// The sentence is written, and this folder needs a choice before anything is made in it.
     pub choosing: bool,
+    /// Always sent, so that the goal runs the way the screen says.
+    pub mode: ApprovalMode,
+    /// The files the sentence names, as they were read.
+    pub files: Vec<Attached>,
 }
 
 impl Compose {
@@ -44,6 +49,9 @@ impl Operate {
             Some(false) => return self.tell(T::NoRights),
             None => return self.tell(T::Offline),
         }
+        let mode = self
+            .snapshot()
+            .map_or(ApprovalMode::ReviewImportant, |s| s.modes.approval_default);
         let here = std::env::current_dir().ok();
         let Some(path) = here.and_then(|p| p.into_os_string().into_string().ok()) else {
             return self.tell(T::FolderRefused);
@@ -57,6 +65,8 @@ impl Operate {
         self.compose = Some(Compose {
             path,
             choosing: false,
+            mode,
+            files: Vec::new(),
         });
         self.draft.replace(Some(Draft {
             goal: String::new(),
@@ -83,8 +93,44 @@ impl Operate {
         }
     }
 
+    /// The sentence changed. The disk is read only when it names other files than before.
+    pub(super) fn find_files(&mut self, again: bool) -> bool {
+        let (Some(compose), Some(draft)) = (&mut self.compose, self.draft.get_mut()) else {
+            return false;
+        };
+        let text = draft.editor.text();
+        let paths = attach::named(text, Path::new(&compose.path));
+        if !again && attach::same_files(&compose.files, &paths) {
+            return false;
+        }
+        let files = attach::load(text.trim(), paths);
+        let changed = files != compose.files;
+        compose.files = files;
+        changed
+    }
+
+    pub(super) fn switch_mode(&mut self, now: Instant) {
+        if let Some(compose) = &mut self.compose {
+            compose.mode = match compose.mode {
+                ApprovalMode::Auto => ApprovalMode::ReviewImportant,
+                _ => ApprovalMode::Auto,
+            };
+            self.notice = None;
+            self.repaint(now);
+        }
+    }
+
     /// Enter on the written sentence.
     pub(super) fn start_goal(&mut self, now: Instant) {
+        // Only what the screen listed goes out.
+        if self.find_files(true) {
+            self.repaint(now);
+            return self.tell(T::FilesChanged);
+        }
+        let draft = self.draft.get_mut().as_ref();
+        if draft.is_some_and(|d| !attach::sentence_fits(d.editor.text())) {
+            return self.tell(T::TooLong);
+        }
         match self.folder().map(|f| f.kind) {
             Some(FolderKind::Empty | FolderKind::Git) => self.send_goal("here"),
             Some(FolderKind::Plain) => {
@@ -129,11 +175,14 @@ impl Operate {
         else {
             return;
         };
+        let Some(compose) = &self.compose else {
+            return;
+        };
         let params = P::Phase0Start {
             text,
-            attachments: Vec::new(),
+            attachments: compose.files.iter().filter_map(Attached::input).collect(),
             folder_choice: folder_choice.into(),
-            approval_mode: None,
+            approval_mode: Some(compose.mode),
         };
         // The engine serves one repository. It names the goal in its answer.
         let request = Request {

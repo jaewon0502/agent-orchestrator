@@ -1,6 +1,10 @@
 //! Drawing for the operating screen. Every text from outside keeps its source label and loses
 //! its control characters; keys and targets never come from what is drawn here.
-use super::{Operate, Purpose, T, intake::PLAYBOOKS};
+use super::{
+    Operate, Purpose, T,
+    attach::Body,
+    intake::{Compose, PLAYBOOKS},
+};
 use crate::{
     i18n::{self, Part, source_label},
     maedeup::{
@@ -354,6 +358,13 @@ struct Sheet {
     focus: Option<(usize, usize)>,
 }
 
+fn size(bytes: usize) -> String {
+    match bytes {
+        0..1024 => format!("{bytes}B"),
+        _ => format!("{}KB", bytes.div_ceil(1024)),
+    }
+}
+
 fn head(l: Locale, goal: &str, stage: &str, mode: ApprovalMode) -> String {
     let mode = match mode {
         ApprovalMode::Auto => T::ModeAuto.text(l),
@@ -366,7 +377,7 @@ impl Operate {
     fn sheet(&self, l: Locale) -> Option<Sheet> {
         if let Some(compose) = &self.compose {
             self.frame.as_ref()?;
-            return Some(self.compose_sheet(l, compose.choosing));
+            return Some(self.compose_sheet(l, compose));
         }
         if let Some(s) = self.session() {
             return Some(self.phase0_sheet(l, s));
@@ -390,7 +401,7 @@ impl Operate {
         })
     }
 
-    fn compose_sheet(&self, l: Locale, choosing: bool) -> Sheet {
+    fn compose_sheet(&self, l: Locale, compose: &Compose) -> Sheet {
         let mut lines = Vec::new();
         violations(l, &self.refusals, &mut lines);
         let mut say = |text: String, color| lines.push(Line::from(span(text, color)));
@@ -413,7 +424,40 @@ impl Operate {
             None if self.looking() => say(T::Loading.text(l).into(), MUTED),
             None => say(T::LoadFailed.text(l).into(), RED),
         }
-        if choosing {
+        let (mode, color) = match compose.mode {
+            ApprovalMode::Auto => (T::StartAuto, GOLD),
+            _ => (T::ModeReview, TEXT),
+        };
+        say(
+            format!("{}  {}", T::ApprovalMode.text(l), mode.text(l)),
+            color,
+        );
+        for file in &compose.files {
+            let (head, facts, color) = match &file.body {
+                Body::Ready { text, masked } => {
+                    let note = if *masked { T::FileMasked.text(l) } else { "" };
+                    let facts = [size(text.len()), note.to_owned()];
+                    (T::Attached, facts, if *masked { GOLD } else { TEXT })
+                }
+                Body::OverLimit => (
+                    T::NotAttached,
+                    [T::FileOverLimit.text(l).into(), String::new()],
+                    RED,
+                ),
+                Body::Unreadable => (
+                    T::NotAttached,
+                    [T::FileUnreadable.text(l).into(), String::new()],
+                    RED,
+                ),
+            };
+            let mut row = format!("{}  {}", head.text(l), file.name);
+            for fact in facts.iter().filter(|f| !f.is_empty()) {
+                row.push_str(" · ");
+                row.push_str(fact);
+            }
+            say(row, color);
+        }
+        if compose.choosing {
             say(String::new(), TEXT);
             say(T::PickFolder.text(l).into(), WHITE);
             for (key, text) in [
@@ -703,6 +747,8 @@ impl Operate {
             T::KeysDialog
         } else if self.picking || self.compose.as_ref().is_some_and(|c| c.choosing) {
             T::KeysPick
+        } else if self.compose.is_some() {
+            T::KeysGoal
         } else if self.draft.borrow().is_some() {
             T::KeysText
         } else {
