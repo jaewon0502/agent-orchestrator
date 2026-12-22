@@ -4,7 +4,9 @@ use std::io::{self, Read, Write};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
-use crate::manager::ports::WorkerFailure::{self, Drift, SensitiveOutput, Timeout, Transient};
+use crate::manager::ports::WorkerFailure::{
+    self, Drift, OutputCap, SensitiveOutput, Timeout, Transient,
+};
 
 const POLL: Duration = Duration::from_millis(200);
 const MAX_INPUT: usize = 8 << 20;
@@ -231,7 +233,7 @@ impl Lines {
             let line = part.strip_suffix(b"\n");
             let next = line.unwrap_or(part);
             if self.0.len() + next.len() > MAX_LINE {
-                return Err(Drift);
+                return Err(OutputCap);
             }
             self.0.extend_from_slice(next);
             if line.is_some() {
@@ -357,10 +359,10 @@ pub(super) fn run<G>(
             child.stdin.take();
         }
         let n = read(&mut child.stderr, &mut buf)?;
-        remaining = remaining.checked_sub(n).ok_or(Drift)?;
+        remaining = remaining.checked_sub(n).ok_or(OutputCap)?;
         stderr.feed(&buf[..n], &mut on_stderr)?;
         let n = read(&mut child.stdout, &mut buf)?;
-        remaining = remaining.checked_sub(n).ok_or(Drift)?;
+        remaining = remaining.checked_sub(n).ok_or(OutputCap)?;
         lines.feed(&buf[..n], &mut on_line)?;
         if child.stdout.is_none() && !lines.0.is_empty() {
             lines.feed(b"\n", &mut on_line)?;
@@ -683,7 +685,10 @@ time.sleep(60)";
         lines
             .feed(&vec![b'a'; MAX_LINE], |_| panic!("partial line"))
             .unwrap();
-        assert_eq!(lines.feed(b"!\n", |_| panic!("oversized line")), Err(Drift));
+        assert_eq!(
+            lines.feed(b"!\n", |_| panic!("oversized line")),
+            Err(OutputCap)
+        );
         let oversized = run(
             &mut fake("exit 0"),
             &vec![0; MAX_INPUT + 1],
@@ -694,5 +699,45 @@ time.sleep(60)";
             || Ok(()),
         );
         assert!(matches!(oversized, Err((Drift, _))));
+    }
+
+    #[test]
+    fn large_well_formed_output_is_not_cli_drift() {
+        // One well-formed line over MAX_LINE (a large tool result echoed by stream-json),
+        // and many short lines over MAX_OUTPUT in total (a long turn). Both are runaway
+        // turns, not protocol violations, so neither may be classified as harness drift.
+        let mut drift = Vec::new();
+        for (what, script) in [
+            (
+                "one 5 MiB line",
+                r"/usr/bin/head -c 5242880 /dev/zero | /usr/bin/tr '\0' 'a'; printf '\n'",
+            ),
+            (
+                "70 MiB of short lines",
+                r#"/usr/bin/yes '{"type":"assistant"}' | /usr/bin/head -c 73400320"#,
+            ),
+        ] {
+            let mut lines = 0_usize;
+            let outcome = run(
+                &mut fake(script),
+                &[],
+                Duration::from_secs(120),
+                |_| (),
+                |_| {
+                    lines += 1;
+                    Ok(())
+                },
+                |_| Ok(()),
+                || Ok(()),
+            );
+            let failure = outcome.map(|(status, _)| status.code()).map_err(|(e, _)| e);
+            if failure == Err(Drift) {
+                drift.push(format!("{what} (lines seen: {lines})"));
+            }
+        }
+        assert!(
+            drift.is_empty(),
+            "large well-formed output was classified as CLI drift: {drift:?}"
+        );
     }
 }

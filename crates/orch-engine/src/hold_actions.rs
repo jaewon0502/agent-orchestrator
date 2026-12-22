@@ -10,6 +10,8 @@
 //! event.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::Read as _;
+use std::path::Path;
 
 use orch_contract::ids::{Kind, parse_canonical_id};
 use orch_contract::{PlanPreview, PremiseReport};
@@ -24,6 +26,173 @@ use crate::events::{self, EmitError, Level};
 pub const MAX_HINT_CHARS: usize = 2_000;
 /// Maximum byte size accepted for an edited `card_json` payload.
 pub const MAX_CARD_JSON_BYTES: usize = 64 * 1024;
+
+// Offerings turned off and on (§5). Drift is scoped to the CLI version the manager pins; a
+// person turns the others back on.
+
+/// The reason [`crate::manager`] writes on the offerings a CLI drift turns off.
+pub(crate) const DRIFT_REASON: &str = "unexpected CLI behavior";
+const MAX_CLI_STATE: u64 = 1 << 20;
+
+/// Outcome of [`enable_offering`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EnableOutcome {
+    /// It is on, or already was.
+    On,
+    /// Off after a credential leak: turning it on needs the person's identity (§0 H).
+    Leaked,
+    NotFound,
+}
+
+/// Whether a registered credential was seen in `offering`'s output with no enable since. A
+/// later disable for another reason overwrites `disabled_reason`, so the events say it.
+///
+/// # Errors
+/// A database failure.
+pub fn leak_disabled(conn: &Connection, offering: &str) -> Result<bool, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT kind, payload FROM events WHERE kind IN ('offering_enabled', 'leak_detected') \
+         AND json_extract(subject_ids, '$.offering') = ?1 ORDER BY n DESC",
+    )?;
+    let mut rows = stmt.query([offering])?;
+    while let Some(row) = rows.next()? {
+        if row.get::<_, String>(0)? == "offering_enabled" {
+            return Ok(false);
+        }
+        let payload: String = row.get(1)?;
+        if serde_json::from_str::<Value>(&payload).is_ok_and(|p| p["registered"] == true) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn disabled_reason(
+    conn: &Connection,
+    offering: &str,
+) -> Result<Option<Option<String>>, StoreError> {
+    let mut stmt = conn.prepare("SELECT disabled, disabled_reason FROM offerings WHERE id = ?1")?;
+    let mut rows = stmt.query([offering])?;
+    let Some(row) = rows.next()? else {
+        return Ok(None);
+    };
+    Ok(Some(match row.get::<_, i64>(0)? {
+        0 => None,
+        _ => Some(row.get::<_, Option<String>>(1)?.unwrap_or_default()),
+    }))
+}
+
+fn turn_on(tx: &Transaction<'_>, offering: &str, why: &str, now: f64) -> Result<(), StoreError> {
+    tx.execute(
+        "UPDATE offerings SET disabled = 0, disabled_reason = NULL, updated_at = ?2 WHERE id = ?1",
+        (offering, now),
+    )?;
+    let subjects = BTreeMap::from([("offering".to_owned(), offering.to_owned())]);
+    let payload = Map::from_iter([("reason".to_owned(), Value::from(why))]);
+    events::emit(
+        tx,
+        "offering_enabled",
+        Level::Info,
+        &subjects,
+        &payload,
+        now,
+    )
+    .map_err(|e| match e {
+        EmitError::Store(e) => e,
+        _ => StoreError::Invalid("offering event"),
+    })?;
+    Ok(())
+}
+
+/// `offering_enable`: the person turns an offering back on.
+///
+/// # Errors
+/// A database failure.
+pub fn enable_offering(
+    conn: &mut Connection,
+    offering: &str,
+    now: f64,
+) -> Result<EnableOutcome, StoreError> {
+    orch_store::write(conn, |tx| match disabled_reason(tx, offering)? {
+        None => Ok(EnableOutcome::NotFound),
+        Some(None) => Ok(EnableOutcome::On),
+        Some(Some(_)) if leak_disabled(tx, offering)? => Ok(EnableOutcome::Leaked),
+        Some(Some(_)) => {
+            turn_on(tx, offering, "turned on by a person", now)?;
+            Ok(EnableOutcome::On)
+        }
+    })
+}
+
+/// The version of the copy the manager runs for `harness`, as its pin state records it.
+fn pinned_version(state_root: &Path, harness: &str) -> Option<String> {
+    // The harness comes from the offerings table and names one folder.
+    if harness.is_empty()
+        || !harness
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return None;
+    }
+    let path = state_root.join("cli").join(harness).join("state.json");
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(MAX_CLI_STATE)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    let state: Value = serde_json::from_slice(&bytes).ok()?;
+    state["current"]
+        .as_str()
+        .filter(|v| !v.is_empty())
+        .map(str::to_owned)
+}
+
+/// Keep each drift disable to its CLI version (§5): note the pinned version on a new one, and
+/// turn on those noted with a version the manager no longer runs. One off after a leak stays
+/// off. Returns whether any came back.
+pub(crate) fn follow_drift(
+    conn: &mut Connection,
+    state_root: &Path,
+    now: f64,
+) -> Result<bool, StoreError> {
+    let off = {
+        let mut stmt = conn.prepare(
+            "SELECT id, harness, disabled_reason FROM offerings \
+             WHERE disabled = 1 AND disabled_reason LIKE ?1 || '%'",
+        )?;
+        let rows = stmt.query_map([DRIFT_REASON], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+    let mut back = false;
+    for (id, harness, reason) in off {
+        let Some(version) = pinned_version(state_root, &harness) else {
+            continue;
+        };
+        let noted = format!("{DRIFT_REASON} (cli {version})");
+        if reason == DRIFT_REASON {
+            orch_store::write(conn, |tx| {
+                tx.execute(
+                    "UPDATE offerings SET disabled_reason = ?2 WHERE id = ?1",
+                    (&id, &noted),
+                )?;
+                Ok(())
+            })?;
+        } else if reason != noted && !leak_disabled(conn, &id)? {
+            orch_store::write(conn, |tx| {
+                turn_on(tx, &id, "another CLI version is pinned", now)
+            })?;
+            back = true;
+        }
+    }
+    Ok(back)
+}
 
 /// Outcome of a hold recovery mutation.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -383,6 +552,10 @@ pub fn accept_replan(
                 return Err(StoreError::Invalid(reason));
             }
         };
+        if let Err(reason) = rewire_dependents(tx, &card, &created_ids, now)? {
+            invalid_err = Some(reason);
+            return Err(StoreError::Invalid(reason));
+        }
         kv_set(
             tx,
             &replan_kv_key(card_id),
@@ -763,7 +936,7 @@ fn sync_and_validate_depends_on(
         if !visited.insert(node.clone()) {
             continue;
         }
-        for next in read::card_dependencies(tx, &node)? {
+        for next in waits_on(tx, &node)? {
             if next == card.id {
                 return Ok(Err("depends_on introduces a dependency cycle"));
             }
@@ -922,6 +1095,92 @@ fn next_unique_lineage_id(tx: &Transaction<'_>) -> Result<String, StoreError> {
             return Ok(lid);
         }
     }
+}
+
+/// What a card waits for: its `depends_on` and, for a build, its test card, which
+/// `card_deps` does not list.
+fn waits_on(tx: &Transaction<'_>, card: &str) -> Result<Vec<String>, StoreError> {
+    let mut found = read::card_dependencies(tx, card)?;
+    if let Some(card) =
+        read::get_card(tx, card)?.and_then(|row| crate::manager::codec::card_from_row(&row).ok())
+    {
+        found.extend(crate::manager::rules::dependencies(&card).cloned());
+    }
+    Ok(found)
+}
+
+/// Move the cards that waited on a replaced card onto its replacements, all of them: which
+/// one carries the part a dependent needs is not known. A build bound to the replaced card
+/// as its test card is left alone, and held for the person (`Engine::hold_orphans`).
+fn rewire_dependents(
+    tx: &Transaction<'_>,
+    replaced: &orch_store::read::CardRow,
+    replacements: &[String],
+    now: f64,
+) -> Result<Result<(), &'static str>, StoreError> {
+    let mut before_replacements = HashSet::new();
+    let mut stack = replacements.to_vec();
+    while let Some(node) = stack.pop() {
+        for next in waits_on(tx, &node)? {
+            if before_replacements.insert(next.clone()) {
+                stack.push(next);
+            }
+        }
+    }
+    let goal_cards = read::list_cards(
+        tx,
+        read::CardFilter {
+            goal_id: Some(&replaced.goal_id),
+            ..read::CardFilter::default()
+        },
+    )?;
+    for dependent in goal_cards {
+        if matches!(dependent.state.as_str(), "merged" | "cancelled") || dependent.id == replaced.id
+        {
+            continue;
+        }
+        let old = read::card_dependencies(tx, &dependent.id)?;
+        if !old.contains(&replaced.id) {
+            continue;
+        }
+        if before_replacements.contains(&dependent.id) {
+            return Ok(Err(
+                "replacement cards wait on a card that waits on the replaced one",
+            ));
+        }
+        let mut deps: Vec<String> = Vec::with_capacity(old.len() + replacements.len());
+        for dep in old {
+            let moved = if dep == replaced.id {
+                replacements.to_vec()
+            } else {
+                vec![dep]
+            };
+            for id in moved {
+                if !deps.contains(&id) {
+                    deps.push(id);
+                }
+            }
+        }
+        let mut spec = dependent.spec.clone();
+        if let Value::Object(map) = &mut spec {
+            map.insert("depends_on".to_owned(), json!(deps));
+        }
+        let encoded = serde_json::to_string(&spec)
+            .map_err(|_| StoreError::Invalid("failed to encode spec"))?;
+        tx.execute(
+            "UPDATE cards SET spec = ?1, state = CASE WHEN state = 'ready' THEN 'waiting' \
+             ELSE state END, updated_at = ?2 WHERE id = ?3",
+            (&encoded, now, &dependent.id),
+        )?;
+        tx.execute("DELETE FROM card_deps WHERE card_id = ?1", [&dependent.id])?;
+        for dep in &deps {
+            tx.execute(
+                "INSERT INTO card_deps (card_id, depends_on) VALUES (?1, ?2)",
+                (&dependent.id, dep),
+            )?;
+        }
+    }
+    Ok(Ok(()))
 }
 
 fn materialize_replan_cards(
@@ -1225,6 +1484,250 @@ mod tests {
         (dir, conn)
     }
 
+    /// A validated two-card premise replan on the held card C00014. `first_deps` are the
+    /// dependencies of its first replacement card.
+    fn attach_two_card_replan(conn: &mut Connection, first_deps: &[&str]) {
+        let sample_eta = orch_contract::EtaEstimate {
+            stage: "replan".into(),
+            elapsed_s: 0,
+            min_s: Some(60),
+            max_s: Some(120),
+            tier: Some(orch_contract::EstimateTier::Short),
+            provisional: true,
+            overrun_reason: None,
+            from_history: false,
+        };
+        let premise_report = PremiseReport {
+            card_id: "C00014".into(),
+            attempt_id: "A00001".into(),
+            premise: orch_contract::DisplayText::new(
+                "Auth middleware expects 401 contract",
+                orch_contract::TextOrigin::Model,
+            ),
+            evidence: orch_contract::DisplayText::new(
+                "Two consecutive failures on missing 401 handler",
+                orch_contract::TextOrigin::Model,
+            ),
+            proposal: orch_contract::DisplayText::new(
+                "Split into auth contract card and verification test card",
+                orch_contract::TextOrigin::Model,
+            ),
+            reviewer: None,
+            replan: Some(PlanPreview {
+                cards: vec![
+                    orch_contract::PlanCard {
+                        card_id: None,
+                        slug: "auth-contract".into(),
+                        title: orch_contract::DisplayText::new(
+                            "Define 401 contract",
+                            orch_contract::TextOrigin::Model,
+                        ),
+                        kind: crate::model::CardKind::Build,
+                        milestone: orch_contract::Milestone::M1,
+                        zone_id: Some("z-auth".into()),
+                        depends_on: first_deps.iter().map(|d| (*d).to_owned()).collect(),
+                        playbook: orch_contract::PlaybookKind::Feature,
+                        arena: false,
+                    },
+                    orch_contract::PlanCard {
+                        card_id: None,
+                        slug: "auth-tests".into(),
+                        title: orch_contract::DisplayText::new(
+                            "Verify 401 tests",
+                            orch_contract::TextOrigin::Model,
+                        ),
+                        kind: crate::model::CardKind::Test,
+                        milestone: orch_contract::Milestone::M1,
+                        zone_id: Some("z-auth".into()),
+                        depends_on: vec!["auth-contract".into()],
+                        playbook: orch_contract::PlaybookKind::Feature,
+                        arena: false,
+                    },
+                ],
+                review_rounds: 1,
+                violations: Vec::new(),
+                m1_eta: sample_eta.clone(),
+                total_eta: sample_eta,
+                limit_safety: orch_contract::LimitSafety::MaySpillApi,
+            }),
+            weakens_acceptance: false,
+        };
+        let premise_json = serde_json::to_string(&premise_report).unwrap();
+        orch_store::write(conn, |tx| {
+            insert_replan_test_blueprint(
+                tx,
+                "G1",
+                1,
+                "sha256:bp-auth-v1",
+                vec![("z-auth", vec!["src/auth/**"])],
+                Some(NOW - 50.0),
+            )?;
+            tx.execute(
+                "INSERT INTO attempts \
+                 (id, card_id, lineage_id, role, offering_id, host_id, base_sha, start_tree, \
+                  started_at, mode, premise_json) \
+                 VALUES ('A00001', 'C00014', 'L1', 'build', 'offering-b', 'local', \
+                         '1111111111111111111111111111111111111111', \
+                         '2222222222222222222222222222222222222222', ?1, 'premise_review', ?2)",
+                (NOW - 5.0, &premise_json),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// A card of goal G1 that waits on the held card.
+    fn insert_dependent(conn: &mut Connection) {
+        orch_store::write(conn, |tx| {
+            work::insert_lineage(tx, "L9", "R1", &[], &[], NOW - 40.0)?;
+            let mut spec = crate::model::CardSpec::new(
+                "after-401",
+                crate::model::CardKind::Chore,
+                "After the 401 fix",
+                "Document it.",
+            );
+            spec.depends_on = vec!["C00014".into()];
+            let spec = crate::manager::codec::spec_to_value(&spec);
+            let depends_on = ["C00014".to_owned()];
+            work::insert_cards(
+                tx,
+                &[work::NewCard {
+                    id: "C00090",
+                    goal_id: "G1",
+                    repo_id: "R1",
+                    lineage_id: "L9",
+                    slug: "after-401",
+                    kind: "chore",
+                    spec: &spec,
+                    depends_on: &depends_on,
+                    state: "waiting",
+                    acceptance_ref: None,
+                    acceptance_hashes: &[],
+                    hold_reason: None,
+                    hold_kind: None,
+                    created_at: Some(NOW - 40.0),
+                }],
+                NOW - 40.0,
+            )
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn an_accepted_replan_moves_the_dependents_onto_the_replacement_cards() {
+        let (_dir, mut conn) = setup_held_db();
+        insert_dependent(&mut conn);
+        attach_two_card_replan(&mut conn, &[]);
+        accept_replan(&mut conn, "C00014", NOW).unwrap();
+        let cards = read::list_cards(&conn, read::CardFilter::default()).unwrap();
+        let replacements: Vec<String> = ["auth-contract", "auth-tests"]
+            .iter()
+            .map(|slug| cards.iter().find(|c| c.slug == *slug).unwrap().id.clone())
+            .collect();
+        let dependent = read::get_card(&conn, "C00090").unwrap().unwrap();
+        assert_eq!(dependent.state, "waiting");
+        assert_eq!(dependent.spec["depends_on"], json!(replacements));
+        assert_eq!(
+            read::card_dependencies(&conn, "C00090").unwrap(),
+            replacements
+        );
+    }
+
+    /// Rewiring such a dependent would leave the two cards waiting on each other.
+    #[test]
+    fn a_replan_that_waits_on_a_dependent_of_the_replaced_card_is_refused() {
+        let (_dir, mut conn) = setup_held_db();
+        insert_dependent(&mut conn);
+        attach_two_card_replan(&mut conn, &["after-401"]);
+        assert!(matches!(
+            accept_replan(&mut conn, "C00014", NOW),
+            Err(HoldActionError::Invalid(_))
+        ));
+        let card = read::get_card(&conn, "C00014").unwrap().unwrap();
+        assert_eq!(card.state, "held");
+    }
+
+    /// Tests that wait on the held card, and a build that waits for those tests without
+    /// naming them in `depends_on`.
+    fn insert_test_and_build(conn: &mut Connection) {
+        orch_store::write(conn, |tx| {
+            work::insert_lineage(tx, "L8", "R1", &[], &[], NOW - 40.0)?;
+            let mut test = crate::model::CardSpec::new(
+                "old-tests",
+                crate::model::CardKind::Test,
+                "Tests of the old contract",
+                "Write them.",
+            );
+            test.depends_on = vec!["C00014".into()];
+            let mut build = crate::model::CardSpec::new(
+                "old-build",
+                crate::model::CardKind::Build,
+                "Build against those tests",
+                "Make them pass.",
+            );
+            build.acceptance = Some(crate::model::Acceptance {
+                card: "C00090".into(),
+                paths: vec!["tests/**".into()],
+                test_ids: vec!["t".into()],
+            });
+            for (id, slug, kind, spec, depends_on) in [
+                (
+                    "C00090",
+                    "old-tests",
+                    "test",
+                    &test,
+                    vec!["C00014".to_owned()],
+                ),
+                ("C00091", "old-build", "build", &build, Vec::new()),
+            ] {
+                work::insert_cards(
+                    tx,
+                    &[work::NewCard {
+                        id,
+                        goal_id: "G1",
+                        repo_id: "R1",
+                        lineage_id: "L8",
+                        slug,
+                        kind,
+                        spec: &crate::manager::codec::spec_to_value(spec),
+                        depends_on: &depends_on,
+                        state: "waiting",
+                        acceptance_ref: None,
+                        acceptance_hashes: &[],
+                        hold_reason: None,
+                        hold_kind: None,
+                        created_at: Some(NOW - 40.0),
+                    }],
+                    NOW - 40.0,
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// A build waits for its test card without naming it in `depends_on`.
+    #[test]
+    fn a_replan_that_waits_on_a_build_whose_test_waits_on_the_replaced_card_is_refused() {
+        let (_dir, mut conn) = setup_held_db();
+        insert_test_and_build(&mut conn);
+        attach_two_card_replan(&mut conn, &["old-build"]);
+        assert!(matches!(
+            accept_replan(&mut conn, "C00014", NOW),
+            Err(HoldActionError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn edit_card_refuses_a_wait_on_a_build_whose_test_waits_on_it() {
+        let (_dir, mut conn) = setup_held_db();
+        insert_test_and_build(&mut conn);
+        let edited = edit_card(&mut conn, "C00014", r#"{"depends_on":["old-build"]}"#, NOW);
+        assert!(matches!(edited, Err(HoldActionError::Invalid(_))));
+        let card = read::get_card(&conn, "C00014").unwrap().unwrap();
+        assert_eq!(card.state, "held");
+    }
+
     #[test]
     fn retry_with_hint_stores_cleaned_hint_resets_strikes_and_returns_stale_if_repeated() {
         let (_dir, mut conn) = setup_held_db();
@@ -1433,93 +1936,7 @@ mod tests {
         assert_eq!(l1_unchanged.strikes, 3);
 
         // Attach a validated 2-card premise replan to an attempt on C00014 and accept it.
-        let sample_eta = orch_contract::EtaEstimate {
-            stage: "replan".into(),
-            elapsed_s: 0,
-            min_s: Some(60),
-            max_s: Some(120),
-            tier: Some(orch_contract::EstimateTier::Short),
-            provisional: true,
-            overrun_reason: None,
-            from_history: false,
-        };
-        let premise_report = PremiseReport {
-            card_id: "C00014".into(),
-            attempt_id: "A00001".into(),
-            premise: orch_contract::DisplayText::new(
-                "Auth middleware expects 401 contract",
-                orch_contract::TextOrigin::Model,
-            ),
-            evidence: orch_contract::DisplayText::new(
-                "Two consecutive failures on missing 401 handler",
-                orch_contract::TextOrigin::Model,
-            ),
-            proposal: orch_contract::DisplayText::new(
-                "Split into auth contract card and verification test card",
-                orch_contract::TextOrigin::Model,
-            ),
-            reviewer: None,
-            replan: Some(PlanPreview {
-                cards: vec![
-                    orch_contract::PlanCard {
-                        card_id: None,
-                        slug: "auth-contract".into(),
-                        title: orch_contract::DisplayText::new(
-                            "Define 401 contract",
-                            orch_contract::TextOrigin::Model,
-                        ),
-                        kind: crate::model::CardKind::Build,
-                        milestone: orch_contract::Milestone::M1,
-                        zone_id: Some("z-auth".into()),
-                        depends_on: Vec::new(),
-                        playbook: orch_contract::PlaybookKind::Feature,
-                        arena: false,
-                    },
-                    orch_contract::PlanCard {
-                        card_id: None,
-                        slug: "auth-tests".into(),
-                        title: orch_contract::DisplayText::new(
-                            "Verify 401 tests",
-                            orch_contract::TextOrigin::Model,
-                        ),
-                        kind: crate::model::CardKind::Test,
-                        milestone: orch_contract::Milestone::M1,
-                        zone_id: Some("z-auth".into()),
-                        depends_on: vec!["auth-contract".into()],
-                        playbook: orch_contract::PlaybookKind::Feature,
-                        arena: false,
-                    },
-                ],
-                review_rounds: 1,
-                violations: Vec::new(),
-                m1_eta: sample_eta.clone(),
-                total_eta: sample_eta,
-                limit_safety: orch_contract::LimitSafety::MaySpillApi,
-            }),
-            weakens_acceptance: false,
-        };
-        let premise_json = serde_json::to_string(&premise_report).unwrap();
-        orch_store::write(&mut c2, |tx| {
-            insert_replan_test_blueprint(
-                tx,
-                "G1",
-                1,
-                "sha256:bp-auth-v1",
-                vec![("z-auth", vec!["src/auth/**"])],
-                Some(NOW - 50.0),
-            )?;
-            tx.execute(
-                "INSERT INTO attempts \
-                 (id, card_id, lineage_id, role, offering_id, host_id, base_sha, start_tree, \
-                  started_at, mode, premise_json) \
-                 VALUES ('A00001', 'C00014', 'L1', 'build', 'offering-b', 'local', \
-                         '1111111111111111111111111111111111111111', \
-                         '2222222222222222222222222222222222222222', ?1, 'premise_review', ?2)",
-                (NOW - 5.0, &premise_json),
-            )?;
-            Ok(())
-        })
-        .unwrap();
+        attach_two_card_replan(&mut c2, &[]);
 
         assert_eq!(
             accept_replan(&mut c2, "C00014", NOW).unwrap(),
@@ -2146,6 +2563,60 @@ mod tests {
                 .unwrap()
                 .owns_paths
                 .is_empty()
+        );
+    }
+}
+
+#[cfg(test)]
+mod offering_tests {
+    use super::*;
+
+    #[test]
+    fn a_new_cli_version_does_not_turn_on_an_offering_off_after_a_leak() {
+        const LEAKED: &str = "claude.claude_plan.leaked.default";
+        const PLAIN: &str = "claude.claude_plan.plain.default";
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("cli/claude");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("state.json"), r#"{"current":"2.0.0"}"#).unwrap();
+        let mut db = Connection::open_in_memory().unwrap();
+        orch_store::migrate(&mut db).unwrap();
+        orch_store::write(&mut db, |tx| {
+            for id in [LEAKED, PLAIN] {
+                orch_store::routes::disable(
+                    tx,
+                    &orch_store::routes::Offering {
+                        id,
+                        harness: "claude",
+                        route: "claude_plan",
+                        model_alias: id,
+                        model: id,
+                        effort: None,
+                        model_vendor: "anthropic",
+                        limit_owner: "anthropic:subscription",
+                    },
+                    &format!("{DRIFT_REASON} (cli 1.0.0)"),
+                    1.0,
+                )?;
+            }
+            events::emit(
+                tx,
+                "leak_detected",
+                Level::High,
+                &BTreeMap::from([("offering".to_owned(), LEAKED.to_owned())]),
+                &Map::from_iter([("registered".to_owned(), Value::from(true))]),
+                1.0,
+            )
+            .map_err(|_| StoreError::Invalid("leak event"))?;
+            Ok(())
+        })
+        .unwrap();
+        assert!(follow_drift(&mut db, root.path(), 2.0).unwrap());
+        assert_eq!(disabled_reason(&db, PLAIN).unwrap(), Some(None));
+        assert!(matches!(disabled_reason(&db, LEAKED), Ok(Some(Some(_)))));
+        assert_eq!(
+            enable_offering(&mut db, LEAKED, 3.0).unwrap(),
+            EnableOutcome::Leaked
         );
     }
 }

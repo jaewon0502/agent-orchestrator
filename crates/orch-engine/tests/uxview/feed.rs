@@ -3,9 +3,12 @@
 //! + the events after it = the next snapshot"), `seq` rising by one per event.
 
 use orch_contract::{
-    EngineState, GoalPhase, LeaseState, Snapshot, UxEvent, UxEventBody, reduce, reduce_all,
+    ActivityVerb, EngineState, GoalPhase, LeaseState, Snapshot, UxEvent, UxEventBody, reduce,
+    reduce_all,
 };
 use orch_engine::human::wire;
+use orch_engine::manager::codec::spec_to_value;
+use orch_engine::model::{CardKind, CardSpec};
 use orch_engine::uxview::{self, Catchup, EngineFacts, Feed, RING, TodoVersions};
 
 use super::{DAY, Db, NOW, assert_could_send, db, facts, ids};
@@ -329,7 +332,9 @@ fn a_snapshot_could_also_be_built_again_from_the_database() {
     step(&db, &mut feed, NOW + 1.0);
     let mut again = facts();
     again.seq = feed.seq();
-    let built: Snapshot = db.snap(&again, &mut orch_engine::uxview::TodoVersions::new());
+    let built: Snapshot =
+        uxview::explained(&db.conn, &again, NOW, &mut TodoVersions::new()).expect("snapshot");
+    assert_could_send(&built);
     let mut held = feed.snapshot().clone();
     held.at = built.at;
     assert_eq!(held, built, "the feed's snapshot is the database's");
@@ -418,4 +423,32 @@ fn feed_snapshot_stays_sendable_and_matches_direct_snapshot_when_seq_grows_digit
         &direct,
         "feed snapshot after seq digit growth must match direct snapshot byte-for-byte"
     );
+}
+
+#[test]
+fn a_retry_that_came_due_is_sent_without_a_write() {
+    let db = db();
+    db.goal("G00001", "active", "Goal");
+    db.card("C00001", "G00001", "ready", None, 50.0);
+    // A card the engine can read: the reason of one it cannot is that it cannot.
+    let spec = CardSpec::new("C00001", CardKind::Chore, "t", "g");
+    db.conn
+        .execute(
+            "UPDATE cards SET spec = ? WHERE id = 'C00001'",
+            [spec_to_value(&spec).to_string()],
+        )
+        .unwrap();
+    set(
+        &db,
+        &format!(
+            "INSERT INTO card_retry (card_id, not_before, updated_at) VALUES ('C00001', {}, 0)",
+            NOW + 30.0
+        ),
+    );
+    let mut feed = start(&db);
+    let verb = |feed: &Feed| feed.snapshot().cards[0].activity.as_ref().map(|a| a.verb);
+    assert_eq!(verb(&feed), Some(ActivityVerb::Retrying));
+    assert!(step(&db, &mut feed, NOW + 29.0).is_empty());
+    assert!(!step(&db, &mut feed, NOW + 30.0).is_empty());
+    assert_eq!(verb(&feed), None);
 }

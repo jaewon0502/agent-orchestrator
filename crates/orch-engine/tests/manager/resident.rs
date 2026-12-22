@@ -15,6 +15,8 @@ use super::*;
 #[derive(Default)]
 struct Script {
     busy: Cell<bool>,
+    /// The one card no seat takes.
+    busy_card: RefCell<Option<String>>,
     bind_error: Cell<Option<WorkerFailure>>,
     binds: Cell<usize>,
     spawn_error: Cell<Option<WorkerFailure>>,
@@ -42,7 +44,8 @@ impl Pool for &Script {
         if let Some(error) = self.bind_error.take() {
             return Err(error);
         }
-        Ok((!self.busy.get()).then(|| (card.to_owned(), offering.clone())))
+        let refused = self.busy.get() || self.busy_card.borrow().as_deref() == Some(card);
+        Ok((!refused).then(|| (card.to_owned(), offering.clone())))
     }
 
     fn start(&mut self, bound: Self::Bound, claim: Arc<Claim>) -> Result<(), WorkerFailure> {
@@ -3633,4 +3636,981 @@ fn a_person_is_answered_while_the_baseline_runs_and_a_pause_then_holds_the_dispa
     assert!(control::paused(&f.conn).unwrap());
     assert!(pool.starts.borrow().is_empty());
     assert_eq!(pool.binds.get(), 0);
+}
+
+/// A card in review that resume() skips (here: stopped by the person while it
+/// is judging) must not cap the workers at one. With seats and memory free, a second
+/// independent ready card starts next to the first.
+#[test]
+fn a_stopped_card_in_review_does_not_limit_the_workers_to_one() {
+    struct Unavailable(usize);
+    impl orch_engine::manager::ports::LiveJudge for Unavailable {
+        fn try_judge(&mut self, _: Review<'_>, _: &str) -> Result<Verdict, WorkerFailure> {
+            self.0 += 1;
+            Err(WorkerFailure::Transient)
+        }
+    }
+
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let mut f = competing_cards();
+    let clock = Manual(Cell::new(Fixed.now()));
+    let mut measure = || {
+        Some(MacPoint {
+            ts: clock.now(),
+            ..available().unwrap()
+        })
+    };
+    let pool = Script::default();
+    let mut judge = Unavailable(0);
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &clock).unwrap();
+    resident.step(&mut judge).unwrap();
+    assert_eq!(resident.active(), 1);
+    assert_eq!(pool.starts.borrow()[0].work().card.id, CARD);
+    pool.finish(0, pool.run(0, &f, Action::Write));
+    // The card is checked and waits for a verifier that is not reachable yet; meanwhile the
+    // next independent card starts.
+    for i in 0..6 {
+        clock.0.set(Fixed.now() + 1. + i as f64);
+        resident.step(&mut judge).unwrap();
+        if resident.active() == 1 {
+            break;
+        }
+    }
+    assert_eq!(row(&f, CARD).state, "judging");
+    assert_eq!(resident.active(), 1);
+    assert_eq!(pool.starts.borrow()[1].work().card.id, "C00003");
+    let calls = judge.0;
+    assert!(calls >= 1);
+    // The person stops the card under review (`stop --card C00001`).
+    let now = clock.now();
+    orch_store::write(&mut f.conn, |tx| {
+        control::stop(tx, "card", Some(CARD), 1, now)
+            .map(|_| ())
+            .map_err(|_| orch_store::StoreError::Invalid("cannot stop the card"))
+    })
+    .unwrap();
+    // Long after the admission gate allows the next worker and the card's 60 s delay ended.
+    let mut admitted = Vec::new();
+    for i in 0..6 {
+        clock.0.set(Fixed.now() + 2. * MAX_WAIT_S + 10. * i as f64);
+        resident.step(&mut judge).unwrap();
+        admitted.push(resident.active());
+    }
+    assert_eq!(row(&f, CARD).state, "judging");
+    assert_eq!(judge.0, calls, "the stopped card was not judged again");
+    let started: Vec<_> = pool
+        .starts
+        .borrow()
+        .iter()
+        .map(|c| c.work().card.id.clone())
+        .collect();
+    assert!(
+        resident.active() >= 2,
+        "only one worker runs while the stopped card waits in judging: active per step {admitted:?}, started {started:?}"
+    );
+}
+
+/// DESIGN §5: drift blocks one CLI version. When the manager's copy moves to another one,
+/// what that drift turned off runs again; what was off before stays off.
+#[test]
+fn a_drift_disable_lasts_only_as_long_as_the_pinned_cli_version() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = Registered::new();
+    let pin = |version: &str| {
+        let dir = f.paths.root.join("cli/codex");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("state.json"),
+            serde_json::json!({"v": 1, "harness": "codex", "current": version}).to_string(),
+        )
+        .unwrap();
+    };
+    let state = |conn: &Connection| disabled_reason(conn, WRITER);
+    pin("1.0.0");
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+    resident.step(&mut judge).unwrap();
+    pool.finish(0, WorkResult::Infra(WorkerFailure::Drift));
+    for _ in 0..3 {
+        resident.step(&mut judge).unwrap();
+    }
+    let off = state(&f.conn).expect("drift turns the offering off");
+    assert!(off.contains("1.0.0"), "the reason names the version: {off}");
+    assert_eq!(pool.starts.borrow().len(), 1);
+    pin("1.0.1");
+    for _ in 0..3 {
+        resident.step(&mut judge).unwrap();
+    }
+    assert_eq!(state(&f.conn), None);
+    assert_eq!(pool.starts.borrow().len(), 2, "the card runs again");
+}
+
+/// The version is the one that drifted, also when the drift is collected while stopping.
+#[test]
+fn a_drift_collected_while_stopping_keeps_the_version_it_was_seen_with() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = Registered::new();
+    let pin = |version: &str| {
+        let dir = f.paths.root.join("cli/codex");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("state.json"),
+            serde_json::json!({"v": 1, "harness": "codex", "current": version}).to_string(),
+        )
+        .unwrap();
+    };
+    pin("1.0.0");
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+    resident.step(&mut judge).unwrap();
+    assert!(control::write_stop_file(&f.paths.stop_request(), Fixed.now()).unwrap());
+    pool.finish(0, WorkResult::Infra(WorkerFailure::Drift));
+    for _ in 0..3 {
+        if resident.step(&mut judge).unwrap() == Step::Stopped {
+            break;
+        }
+    }
+    drop(resident);
+    pin("1.0.1");
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+    resident.step(&mut judge).unwrap();
+    assert_eq!(disabled_reason(&f.conn, WRITER), None);
+}
+
+/// A skipped card never merges, so the cards that wait on it go to the person.
+#[test]
+fn a_skipped_cards_dependent_is_held_for_a_person() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let mut f = Registered::new();
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+    resident.step(&mut judge).unwrap();
+    assert_eq!(pool.starts.borrow()[0].work().card.id, CARD);
+    pool.finish(0, blocked());
+    resident.step(&mut judge).unwrap();
+    assert_eq!(row(&f, CARD).state, "held");
+    assert_eq!(row(&f, SIBLING).state, "waiting");
+
+    orch_engine::hold_actions::skip_card(&mut f.conn, CARD, Fixed.now()).unwrap();
+    for _ in 0..3 {
+        resident.step(&mut judge).unwrap();
+    }
+
+    let sibling = row(&f, SIBLING);
+    assert_eq!(sibling.state, "held");
+    assert_eq!(sibling.hold_kind.as_deref(), Some("blocked"));
+    let hold = read::card_hold(&f.conn, SIBLING).unwrap().unwrap();
+    assert!(hold.reason.unwrap().contains(CARD));
+    let diagnosis = orch_engine::uxview::diagnosis::load_diagnosis(&f.conn, SIBLING, None, vec![])
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        diagnosis.summary.0.key,
+        orch_contract::MessageKey::DiagnosisBlockedMissingSubtask
+    );
+    // It never ran, so no line may say that failures in a row hold it.
+    assert_eq!(
+        diagnosis.summary.1.key,
+        orch_contract::MessageKey::DiagnosisVerdictNotJudged
+    );
+    // No worker reported anything: the reason names the dependency.
+    assert_eq!(
+        reason(&f, SIBLING, Fixed.now()),
+        format!("card:dependency_skipped {CARD}")
+    );
+}
+
+/// One card in review whose pin can no longer be loaded must not stop the others. Build
+/// SIBLING waits in judging, and the person edits held build C00003 of the same test card so
+/// that the test card's acceptance paths widen: SIBLING's pin then fails to load. Each such
+/// card backs off and is then held, and the independent card C00004 still starts.
+#[test]
+fn a_card_whose_pin_fails_backs_off_alone_and_is_then_held() {
+    struct OnlyTests(usize);
+    impl orch_engine::manager::ports::LiveJudge for OnlyTests {
+        fn try_judge(&mut self, job: Review<'_>, _: &str) -> Result<Verdict, WorkerFailure> {
+            self.0 += 1;
+            if job.card.spec.kind == CardKind::Test {
+                Ok(pass())
+            } else {
+                Err(WorkerFailure::Transient)
+            }
+        }
+    }
+    use super::local_flow::{TEST, pair};
+
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let mut f = pair();
+    orch_store::write(&mut f.conn, |tx| {
+        let mut spec = CardSpec::new("C00003", CardKind::Build, "Extra", "Add extra");
+        spec.size_planned = orch_engine::model::Size::Standard;
+        spec.owns_paths = vec!["extra.py".into()];
+        spec.done_criteria.push(DoneCriterion {
+            runner: "pytest".into(),
+            argv: vec!["pytest".into(), "test_calc.py".into()],
+            expect: Expect {
+                tests_min: 1,
+                failed: 0,
+                skipped: 0,
+            },
+        });
+        spec.acceptance = Some(Acceptance {
+            card: CARD.into(),
+            paths: vec!["test_calc.py".into()],
+            test_ids: vec!["test_calc.py::test_add".into()],
+        });
+        let now = Fixed.now();
+        work::insert_lineage(tx, "L3", "R1", &spec.owns_paths, &[], now)?;
+        work::insert_cards(
+            tx,
+            &[work::NewCard {
+                id: "C00003",
+                goal_id: "G1",
+                repo_id: "R1",
+                lineage_id: "L3",
+                slug: "C00003",
+                kind: kind_str(spec.kind),
+                spec: &spec_to_value(&spec),
+                depends_on: &[],
+                state: "waiting",
+                acceptance_ref: None,
+                acceptance_hashes: &[],
+                hold_reason: None,
+                hold_kind: None,
+                created_at: Some(Fixed.now() + 1.),
+            }],
+            now,
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let clock = Manual(Cell::new(Fixed.now()));
+    let pool = Script::default();
+    let mut judge = OnlyTests(0);
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &clock).unwrap();
+    let tick = |resident: &mut Resident<'_, &Script>, judge: &mut OnlyTests, at: f64| {
+        clock.0.set(at);
+        resident.step(judge)
+    };
+    let mut at = Fixed.now();
+    tick(&mut resident, &mut judge, at).unwrap();
+    assert_eq!(pool.starts.borrow()[0].work().card.id, CARD);
+    pool.finish(
+        0,
+        pool.run(0, &f, Action::Change("test_calc.py", TEST, false)),
+    );
+    for _ in 0..8 {
+        at += 11.;
+        tick(&mut resident, &mut judge, at).unwrap();
+        if pool.starts.borrow().len() == 2 {
+            break;
+        }
+    }
+    assert_eq!(row(&f, CARD).state, "pinned");
+    assert_eq!(pool.starts.borrow()[1].work().card.id, SIBLING);
+    let code = "def add(a, b):\n    return a + b\n";
+    pool.finish(1, pool.run(1, &f, Action::Change("calc.py", code, false)));
+    // SIBLING passes its checks and waits for the verifier; C00003 starts and is blocked.
+    for _ in 0..8 {
+        at += 61.;
+        tick(&mut resident, &mut judge, at).unwrap();
+        if pool.starts.borrow().len() == 3 {
+            break;
+        }
+    }
+    assert_eq!(row(&f, SIBLING).state, "judging");
+    assert_eq!(pool.starts.borrow()[2].work().card.id, "C00003");
+    pool.finish(2, blocked());
+    at += 1.;
+    tick(&mut resident, &mut judge, at).unwrap();
+    assert_eq!(row(&f, "C00003").state, "held");
+    // The person edits the held build's acceptance paths (HoldEditCard).
+    let patch = serde_json::json!({
+        "acceptance": {
+            "card": CARD,
+            "paths": ["test_calc.py", "calc.py"],
+            "test_ids": ["test_calc.py::test_add"],
+        }
+    });
+    let edited =
+        orch_engine::hold_actions::edit_card(&mut f.conn, "C00003", &patch.to_string(), at)
+            .unwrap();
+    assert!(
+        matches!(
+            edited,
+            orch_engine::hold_actions::HoldActionOutcome::Applied { .. }
+        ),
+        "{edited:?}"
+    );
+    orch_store::write(&mut f.conn, |tx| {
+        let mut spec = CardSpec::new("C00004", CardKind::Chore, "Notes", "Write notes");
+        spec.owns_paths = vec!["notes.md".into()];
+        work::insert_lineage(tx, "L4", "R1", &spec.owns_paths, &[], at)?;
+        work::insert_cards(
+            tx,
+            &[work::NewCard {
+                id: "C00004",
+                goal_id: "G1",
+                repo_id: "R1",
+                lineage_id: "L4",
+                slug: "C00004",
+                kind: kind_str(spec.kind),
+                spec: &spec_to_value(&spec),
+                depends_on: &[],
+                state: "waiting",
+                acceptance_ref: None,
+                acceptance_hashes: &[],
+                hold_reason: None,
+                hold_kind: None,
+                created_at: Some(Fixed.now() + 2.),
+            }],
+            at,
+        )
+    })
+    .unwrap();
+    for _ in 0..12 {
+        at += 601.;
+        // The failure is still reported, once per try.
+        let _ = tick(&mut resident, &mut judge, at);
+        // Reviews wait for the running batch, so end the independent card once it starts.
+        if pool.starts.borrow().len() == 4 && resident.active() == 1 {
+            pool.finish(3, blocked());
+        }
+        if row(&f, SIBLING).state == "held" {
+            break;
+        }
+    }
+    assert!(!resident.stopping());
+    let sibling = row(&f, SIBLING);
+    assert_eq!(sibling.state, "held");
+    assert_eq!(sibling.hold_kind.as_deref(), Some("infra"));
+    let hold = read::card_hold(&f.conn, SIBLING).unwrap().unwrap();
+    assert!(hold.reason.unwrap().contains("calc.py"));
+    assert!(
+        pool.starts
+            .borrow()
+            .iter()
+            .any(|s| s.work().card.id == "C00004"),
+        "the broken card blocked dispatch"
+    );
+}
+
+/// A criterion whose runner the engine cannot run (here vitest, put on a held card by the
+/// person's edit) holds the card as a card problem instead of leaving it in `checking`
+/// (DESIGN §8.1).
+#[test]
+fn a_card_whose_runner_cannot_run_is_held_with_the_runner_as_the_reason() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let mut f = Registered::new();
+    let clock = Manual(Cell::new(Fixed.now()));
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &clock).unwrap();
+    resident.step(&mut judge).unwrap();
+    pool.finish(0, blocked());
+    resident.step(&mut judge).unwrap();
+    assert_eq!(row(&f, CARD).state, "held");
+    // The person edits the held card's criterion (HoldEditCard) to the repo's JS runner.
+    let mut edited = chore(CARD);
+    edited.done_criteria.push(DoneCriterion {
+        runner: "vitest".into(),
+        argv: vec![
+            "npx".into(),
+            "vitest".into(),
+            "run".into(),
+            "tests/foo.test.ts".into(),
+        ],
+        expect: Expect {
+            tests_min: 1,
+            failed: 0,
+            skipped: 0,
+        },
+    });
+    let patch = serde_json::json!({
+        "done_criteria": spec_to_value(&edited)["done_criteria"].clone()
+    });
+    let outcome =
+        orch_engine::hold_actions::edit_card(&mut f.conn, CARD, &patch.to_string(), clock.now())
+            .unwrap();
+    assert!(
+        matches!(
+            outcome,
+            orch_engine::hold_actions::HoldActionOutcome::Applied { .. }
+        ),
+        "{outcome:?}"
+    );
+    for i in 0..4 {
+        clock.0.set(Fixed.now() + 1. + i as f64);
+        resident.step(&mut judge).unwrap();
+        if pool.starts.borrow().len() == 2 {
+            break;
+        }
+    }
+    assert_eq!(
+        pool.starts.borrow().len(),
+        2,
+        "the edited card was not retried"
+    );
+    pool.finish(1, pool.run(1, &f, Action::Write));
+    let mut states = Vec::new();
+    for i in 0..8 {
+        // Each unchanged turn waits 10 s before the card is looked at again.
+        clock.0.set(Fixed.now() + 100. + 11. * i as f64);
+        resident.step(&mut judge).unwrap();
+        states.push(row(&f, CARD).state);
+    }
+    let card = row(&f, CARD);
+    assert_eq!(card.state, "held", "states {states:?}");
+    assert_eq!(card.hold_kind.as_deref(), Some("card_problem"));
+    let hold = read::card_hold(&f.conn, CARD).unwrap().unwrap();
+    assert!(hold.reason.unwrap().contains("vitest"));
+}
+
+/// Every unfinished card's reason code, and the check that nothing stands unexplained: with no
+/// worker running, no card may be left waiting for a next step that does not take it.
+fn reasons(f: &Registered) -> std::collections::BTreeMap<String, String> {
+    use orch_engine::manager::stall::{Stall, stalls};
+    assert!(read::list_running_attempts(&f.conn).unwrap().is_empty());
+    let stalls = stalls(&f.conn, Fixed.now()).unwrap();
+    for card in read::list_cards(&f.conn, Default::default()).unwrap() {
+        if matches!(card.state.as_str(), "merged" | "cancelled") {
+            continue;
+        }
+        let why = &stalls[&card.id].why;
+        assert_ne!(
+            *why,
+            Stall::Next,
+            "{} {} has no reason",
+            card.id,
+            card.state
+        );
+    }
+    stalls
+        .into_iter()
+        .map(|(id, stalled)| (id, stalled.why.code()))
+        .collect()
+}
+
+#[test]
+fn every_card_has_a_reason_when_nothing_runs() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let mut f = Registered::new();
+    let pool = Script::default();
+    pool.busy.set(true);
+    let mut judge = Judges::default();
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+    macro_rules! settle {
+        () => {{
+            for _ in 0..3 {
+                resident.step(&mut judge).unwrap();
+            }
+            reasons(&f)
+        }};
+    }
+    let waits = format!("order:dependency {CARD}");
+
+    // No seat takes the card.
+    let found = settle!();
+    assert_eq!(found[CARD], "environment:worker_unavailable");
+    assert_eq!(found[SIBLING], waits);
+
+    // The person pauses the queue, then stops the card.
+    let now = Fixed.now();
+    orch_store::write(&mut f.conn, |tx| {
+        orch_store::write::kv_set(
+            tx,
+            orch_engine::control::PAUSE_KV_KEY,
+            &serde_json::json!(true),
+            now,
+        )
+    })
+    .unwrap();
+    assert_eq!(settle!()[CARD], "person:paused");
+    orch_store::write(&mut f.conn, |tx| {
+        orch_store::write::kv_set(
+            tx,
+            orch_engine::control::PAUSE_KV_KEY,
+            &serde_json::json!(false),
+            now,
+        )
+    })
+    .unwrap();
+
+    // Every route is off.
+    f.conn
+        .execute("UPDATE offerings SET disabled = 1", [])
+        .unwrap();
+    assert_eq!(settle!()[CARD], "environment:no_route");
+
+    // The screens get the same reason.
+    let facts = orch_engine::uxview::EngineFacts::new("R1", 1.0);
+    let snap = orch_engine::uxview::explained(
+        &f.conn,
+        &facts,
+        Fixed.now(),
+        &mut orch_engine::uxview::TodoVersions::new(),
+    )
+    .unwrap();
+    let shown = |id: &str| {
+        let card = snap.cards.iter().find(|c| c.card_id == id).unwrap();
+        let line = card.activity.clone().unwrap();
+        line.object.unwrap().text
+    };
+    assert_eq!(shown(CARD), "environment:no_route");
+    assert_eq!(shown(SIBLING), waits);
+
+    // A held card keeps its class apart from the environment's.
+    f.conn
+        .execute("UPDATE offerings SET disabled = 0", [])
+        .unwrap();
+    pool.busy.set(false);
+    let started = pool.starts.borrow().len();
+    for _ in 0..3 {
+        resident.step(&mut judge).unwrap();
+    }
+    assert_eq!(pool.starts.borrow().len(), started + 1);
+    pool.finish(started, blocked());
+    let found = settle!();
+    assert_eq!(found[CARD], "card:held_blocked");
+    assert_eq!(found[SIBLING], waits);
+}
+
+/// A card that fails only when it is claimed still backs off further each time and is held:
+/// asking whether it may be claimed touches nothing of what failed, so it clears no streak.
+#[test]
+fn a_card_whose_claim_keeps_failing_backs_off_further_and_is_then_held() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = Registered::new();
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    let mut measure = available;
+    let clock = Manual(Cell::new(Fixed.now()));
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &clock).unwrap();
+    // The claim takes the repository's lock, which a directory in its place refuses.
+    let canonical: String = f
+        .conn
+        .query_row(
+            "SELECT canonical_path FROM repos WHERE id = 'R1'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    std::fs::create_dir(orch_engine::gitops::lock_path_for(canonical.as_ref())).unwrap();
+
+    let mut waits = Vec::new();
+    for _ in 0..5 {
+        assert!(resident.step(&mut judge).is_err());
+        let retry = work::get_card_retry(&f.conn, CARD)
+            .unwrap()
+            .unwrap_or_default();
+        waits.push(retry.not_before - clock.0.get());
+        clock.0.set(clock.0.get() + 1000.0);
+    }
+
+    let card = row(&f, CARD);
+    assert_eq!(card.state, "held", "waits: {waits:?}");
+    assert_eq!(card.hold_kind.as_deref(), Some("infra"));
+    assert_eq!(waits[..4], [30.0, 60.0, 120.0, 240.0]);
+    assert!(pool.starts.borrow().is_empty());
+}
+
+fn reason(f: &Registered, id: &str, now: f64) -> String {
+    orch_engine::manager::stall::stalls(&f.conn, now).unwrap()[id]
+        .why
+        .code()
+}
+
+/// A judging card's reason comes from the judge's own choice of verifier, not from whether
+/// any verifier is on.
+#[test]
+fn a_judging_card_without_a_verifier_it_can_use_says_why() {
+    struct Timeout;
+    impl orch_engine::manager::ports::LiveJudge for Timeout {
+        fn try_judge(&mut self, _: Review<'_>, _: &str) -> Result<Verdict, WorkerFailure> {
+            Err(WorkerFailure::Timeout)
+        }
+    }
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = Registered::new();
+    let clock = Manual(Cell::new(Fixed.now()));
+    let pool = Script::default();
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &clock).unwrap();
+    resident.step(&mut Timeout).unwrap();
+    pool.finish(0, pool.run(0, &f, Action::Write));
+    resident.step(&mut Timeout).unwrap();
+    assert_eq!(row(&f, CARD).state, "judging");
+
+    // The one verifier is set aside for a while.
+    let until = Fixed.now() + 900.;
+    let next = orch_engine::manager::stall::next_retry(&f.conn, Fixed.now()).unwrap();
+    assert_eq!(next, Some(until));
+    assert_eq!(
+        reason(&f, CARD, Fixed.now()),
+        format!("environment:retry_at {until:.0}")
+    );
+    // Back again, but the model that built the card is the verifier's own.
+    let attempt = read::list_attempts_for_card(&f.conn, CARD)
+        .unwrap()
+        .pop()
+        .unwrap();
+    f.conn
+        .execute(
+            "UPDATE kv SET value = ? WHERE key = ?",
+            (
+                serde_json::json!({"model_vendor": "anthropic", "model": "other-model"})
+                    .to_string(),
+                format!("attempt:{}:builder", attempt.id),
+            ),
+        )
+        .unwrap();
+    assert_eq!(reason(&f, CARD, until), "environment:no_route");
+}
+
+/// A card that waits on an undone dependency says so while ready or queued, not only while it
+/// waits to be promoted.
+#[test]
+fn a_ready_or_queued_card_names_the_dependency_that_was_undone() {
+    let f = Registered::new();
+    f.conn
+        .execute_batch(&format!(
+            "UPDATE cards SET state='held', hold_kind='human_undo' WHERE id='{CARD}';
+             UPDATE cards SET state='ready' WHERE id='{SIBLING}';"
+        ))
+        .unwrap();
+    let waits = format!("order:dependency {CARD}");
+    assert_eq!(reason(&f, SIBLING, Fixed.now()), waits);
+    f.conn
+        .execute("UPDATE cards SET state='queued' WHERE id = ?", [SIBLING])
+        .unwrap();
+    assert_eq!(reason(&f, SIBLING, Fixed.now()), waits);
+}
+
+/// A verdict refused for want of memory or disk is the card's reason.
+#[test]
+fn a_judge_refused_by_admission_is_the_cards_reason() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = Registered::new();
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    let clock = Manual(Cell::new(Fixed.now()));
+    let full = Cell::new(false);
+    let mut measure = || {
+        Some(MacPoint {
+            ts: clock.now(),
+            pressure: if full.get() { "critical" } else { "normal" }.into(),
+            ..available().unwrap()
+        })
+    };
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &clock).unwrap();
+    resident.step(&mut judge).unwrap();
+    pool.finish(0, pool.run(0, &f, Action::Write));
+    full.set(true);
+    for n in 1..=3 {
+        clock.0.set(Fixed.now() + f64::from(n) * MAC_PERIOD_S);
+        resident.step(&mut judge).unwrap();
+    }
+    assert_eq!(row(&f, CARD).state, "judging");
+    assert_eq!(reason(&f, CARD, clock.now()), "environment:admission");
+    // A worker that started since got its memory: the judge now waits for the worker.
+    f.conn
+        .execute("UPDATE cards SET state='running' WHERE id=?", [SIBLING])
+        .unwrap();
+    assert_eq!(reason(&f, CARD, clock.now()), "order:next_step");
+}
+
+/// What stops every card of the repository is the reason while it lasts, also for a card that
+/// was refused for its own reason before.
+#[test]
+fn a_repository_block_outranks_a_cards_old_note_until_its_checks_pass() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let mut f = Registered::new();
+    let broken = one_file(&f.git, "test_broken.py", b"def test_broken(:\n");
+    f.git
+        .set_ref(MAIN, &f.git.commit_for_tree(&broken, None).unwrap())
+        .unwrap();
+    orch_store::write(&mut f.conn, |tx| {
+        kv_set(
+            tx,
+            "repo:R1:full_test",
+            &json!({"runner":"pytest","argv":["pytest","-q"]}),
+            Fixed.now(),
+        )?;
+        // What an earlier refusal for want of memory leaves behind.
+        kv_set(
+            tx,
+            &format!("card:{CARD}:dispatch_block"),
+            &json!("admission"),
+            Fixed.now(),
+        )
+    })
+    .unwrap();
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    let clock = Manual(Cell::new(Fixed.now()));
+    let mut measure = || {
+        Some(MacPoint {
+            ts: clock.now(),
+            pressure: "critical".into(),
+            ..available().unwrap()
+        })
+    };
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &clock).unwrap();
+    resident.step(&mut judge).unwrap();
+    assert_eq!(
+        reason(&f, CARD, clock.now()),
+        "environment:baseline_unusable"
+    );
+
+    // The checks pass again, and memory is what refuses the card.
+    f.conn
+        .execute("DELETE FROM kv WHERE key='repo:R1:full_test'", [])
+        .unwrap();
+    clock.0.set(Fixed.now() + 30.);
+    resident.step(&mut judge).unwrap();
+    assert!(pool.starts.borrow().is_empty());
+    assert_eq!(reason(&f, CARD, clock.now()), "environment:admission");
+}
+
+/// A full stop ends the baseline run, which then says nothing about main: no reason is left
+/// behind, and nothing waits before the run is tried again.
+#[test]
+fn a_stop_during_the_baseline_leaves_no_block() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let mut f = Registered::new();
+    let mark = f.paths.root.join("baseline-started");
+    let test = format!(
+        "import pathlib, time\n\ndef test_slow():\n    pathlib.Path({:?}).touch()\n    time.sleep(3)\n",
+        mark.to_str().unwrap()
+    );
+    let tree = one_file(&f.git, "test_slow.py", test.as_bytes());
+    f.git
+        .set_ref(MAIN, &f.git.commit_for_tree(&tree, None).unwrap())
+        .unwrap();
+    orch_store::write(&mut f.conn, |tx| {
+        kv_set(
+            tx,
+            "repo:R1:full_test",
+            &json!({"runner":"pytest","argv":["pytest","-q","test_slow.py"]}),
+            Fixed.now(),
+        )
+    })
+    .unwrap();
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+    let stop = f.paths.stop_request();
+    let person = std::thread::spawn({
+        let (mark, stop) = (mark.clone(), stop.clone());
+        move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while !mark.exists() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the baseline never started"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            fs::write(stop, b"").unwrap();
+        }
+    });
+    resident.step(&mut judge).unwrap();
+    person.join().unwrap();
+    assert!(pool.starts.borrow().is_empty());
+    let noted = read::kv_get(&f.conn, "repo:R1:dispatch_block").unwrap();
+    assert_eq!(noted.and_then(|v| v.as_str().map(str::to_owned)), None);
+
+    // Lifted at the same instant: the baseline runs again and the card starts.
+    fs::remove_file(stop).unwrap();
+    resident.step(&mut judge).unwrap();
+    assert_eq!(pool.starts.borrow().len(), 1);
+}
+
+/// The resident gives the merge queue one card at a time and never looks for rows of cards
+/// that left it, so the hold closes the row itself.
+#[test]
+fn a_held_queued_card_leaves_no_merge_row_waiting() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = Registered::new();
+    f.conn
+        .execute_batch(&format!(
+            "UPDATE cards SET state='cancelled' WHERE id='{CARD}';
+             UPDATE cards SET state='queued' WHERE id='{SIBLING}';
+             INSERT INTO merges (id,repo_id,card_id,status,enqueued_at,updated_at)
+                 VALUES ('M00001','R1','{SIBLING}','queued',0,0);"
+        ))
+        .unwrap();
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+    resident.step(&mut judge).unwrap();
+
+    assert_eq!(row(&f, SIBLING).state, "held");
+    let merge = work::get_merge(&f.conn, "M00001").unwrap().unwrap();
+    assert_eq!(merge.status, "failed");
+}
+
+/// The end of a quota block writes nothing, so it is one of the times the reasons change.
+#[test]
+fn a_quota_reset_is_a_time_the_reasons_change() {
+    let f = Registered::new();
+    let until = Fixed.now() + 3600.;
+    f.conn
+        .execute(
+            "INSERT INTO limit_state(limit_owner,window_name,exhausted_until,updated_at) \
+             VALUES ('openai:subscription','',?,0)",
+            [until],
+        )
+        .unwrap();
+    let next = |now| orch_engine::manager::stall::next_retry(&f.conn, now).unwrap();
+    assert_eq!(next(Fixed.now()), Some(until));
+    assert_eq!(next(until), None);
+}
+
+/// A queue stopped because git cannot update main is why every queued card waits.
+#[test]
+fn a_queued_card_says_that_the_merge_queue_is_stopped() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = Registered::new();
+    let clock = Manual(Cell::new(Fixed.now()));
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    judge.results.push_back(pass());
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &clock).unwrap();
+    resident.step(&mut judge).unwrap();
+    pool.finish(0, pool.run(0, &f, Action::Write));
+    let lock = f.git.path.join("refs/heads/main.lock");
+    fs::write(&lock, b"").unwrap();
+    resident.step(&mut judge).unwrap();
+    assert_eq!(row(&f, CARD).state, "queued");
+    resident.step(&mut judge).unwrap();
+    assert_eq!(
+        reason(&f, CARD, clock.now()),
+        "environment:merge_queue_stopped"
+    );
+
+    fs::remove_file(lock).unwrap();
+    clock.0.set(Fixed.now() + 60.);
+    resident.step(&mut judge).unwrap();
+    assert_eq!(row(&f, CARD).state, "merged");
+    resident.step(&mut judge).unwrap();
+    let noted = read::kv_get(&f.conn, "repo:R1:merge_block").unwrap();
+    assert_eq!(noted.and_then(|v| v.as_str().map(str::to_owned)), None);
+}
+
+/// One card's cause is not another's: what kept a card from a seat stays its reason after the
+/// next card has started.
+#[test]
+fn a_card_keeps_its_own_dispatch_reason_when_another_starts() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = competing_cards();
+    let pool = Script::default();
+    pool.busy_card.replace(Some("C00003".into()));
+    let mut judge = Judges::default();
+    let clock = Manual(Cell::new(Fixed.now()));
+    let mut measure = || {
+        Some(MacPoint {
+            ts: clock.now(),
+            ..available().unwrap()
+        })
+    };
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &clock).unwrap();
+    // A second worker starts once the first has had time to settle. The check reads right
+    // after that step: a later step would refuse the card and record its cause again.
+    for n in 0..2 {
+        clock.0.set(Fixed.now() + f64::from(n) * MAX_WAIT_S);
+        resident.step(&mut judge).unwrap();
+    }
+    let started: Vec<_> = pool
+        .starts
+        .borrow()
+        .iter()
+        .map(|c| c.work().card.id.clone())
+        .collect();
+    assert_eq!(started, [CARD, "C00004"]);
+    assert_eq!(
+        reason(&f, "C00003", clock.now()),
+        "environment:worker_unavailable"
+    );
+}
+
+fn write_control(
+    f: &mut Registered,
+    change: impl FnOnce(
+        &orch_store::Transaction<'_>,
+    ) -> Result<bool, orch_engine::control::ControlError>,
+) {
+    let tx = f.conn.transaction().unwrap();
+    change(&tx).unwrap();
+    tx.commit().unwrap();
+}
+
+/// A pause the engine set when the screen's lease ran out is not the person's own.
+#[test]
+fn a_pause_from_a_lost_screen_is_not_the_persons() {
+    let mut f = Registered::new();
+    write_control(&mut f, |tx| {
+        orch_engine::control::pause_for_lease_loss(tx, Fixed.now())
+    });
+    assert_eq!(reason(&f, CARD, Fixed.now()), "environment:lease_lost");
+    write_control(&mut f, |tx| orch_engine::control::pause(tx, Fixed.now()));
+    assert_eq!(reason(&f, CARD, Fixed.now()), "person:paused");
 }

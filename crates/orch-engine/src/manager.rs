@@ -46,6 +46,7 @@ pub mod settings;
 mod setup;
 pub mod setup_checks;
 mod snapshot;
+pub mod stall;
 mod stopped;
 pub mod turn;
 pub mod undo;
