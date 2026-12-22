@@ -204,6 +204,8 @@ pub struct Resident<'a, P> {
     lease_loss_pause_pending: bool,
     /// Since when no screen was there and nothing went on ([`Self::end_unwatched`]).
     unwatched_since: Option<f64>,
+    /// That was long enough to end the manager, unless a person comes back first.
+    unwatched: bool,
     /// Earliest timestamp to retry a blocked `undo_goal_pending` landing-branch sync on ticks.
     undo_landing_retry_after: Option<f64>,
     /// What undo recovery checks the person's source repository against before it runs git
@@ -511,6 +513,7 @@ impl<'a, P: Pool> Resident<'a, P> {
             full_stop,
             lease_loss_pause_pending: false,
             unwatched_since: None,
+            unwatched: false,
             undo_landing_retry_after,
             source_guard,
             humans: None,
@@ -904,11 +907,12 @@ impl<'a, P: Pool> Resident<'a, P> {
             && (crate::control::paused(&self.conn)? || !has_active_goal(&self.conn)?);
         if !quiet {
             self.unwatched_since = None;
+            self.unwatched = false;
             return Ok(());
         }
         let now = self.clock.now();
         let since = *self.unwatched_since.get_or_insert(now);
-        self.ending |= now - since >= UNWATCHED_END;
+        self.unwatched = now - since >= UNWATCHED_END;
         Ok(())
     }
 
@@ -918,15 +922,17 @@ impl<'a, P: Pool> Resident<'a, P> {
     }
 
     /// Whether the manager has stopped admitting work, after a stop request that still
-    /// stands or an error that [`Self::step`] does not recover from.
+    /// stands, a minute without a screen or an error that [`Self::step`] does not recover from.
     #[must_use]
     pub fn stopping(&self) -> bool {
-        self.ending || self.full_stop
+        self.ending || self.full_stop || self.unwatched
     }
 
-    /// Whether a person lifted the full stop this manager was about to end on.
+    /// Whether a person lifted the full stop this manager was about to end on, or came back
+    /// to a manager that nobody had watched.
     fn lifted(&self) -> bool {
         !self.ending
+            && !self.unwatched
             && !runtime::pending_stop(&self.paths)
             && read::active_stops(&self.conn)
                 .is_ok_and(|stops| stops.iter().all(|s| s.scope != "all"))
@@ -943,6 +949,9 @@ impl<'a, P: Pool> Resident<'a, P> {
     /// be drained.
     pub fn step(&mut self, judge: &mut dyn LiveJudge) -> Result<Step> {
         self.answer_waiting();
+        if self.unwatched {
+            let _ = self.end_unwatched();
+        }
         let mut result = self.tick(judge);
         if result.as_ref().is_err_and(|e| !recoverable(e)) {
             self.ending = true;
@@ -957,6 +966,9 @@ impl<'a, P: Pool> Resident<'a, P> {
         // Asked during the step: answered now, before an executable whose manager stopped
         // ends and takes the socket with it.
         self.answer_waiting();
+        if self.unwatched {
+            let _ = self.end_unwatched();
+        }
         // The person who just heard that the stop is lifted keeps the manager.
         if matches!(result, Ok(Step::Stopped)) && self.lifted() {
             self.full_stop = false;
@@ -2430,7 +2442,7 @@ pub(super) mod tests {
             }
             // The next one starts as a new manager would.
             resident.unwatched_since = None;
-            Ok(std::mem::take(&mut resident.ending))
+            Ok(std::mem::take(&mut resident.unwatched))
         };
         // G1 is active and goes on in the background; a lost screen pauses the queue.
         assert!(!ends(&mut resident, Held)?);
@@ -2482,6 +2494,63 @@ pub(super) mod tests {
         assert!(ends(&mut resident, Lost)?);
         resident.sync_lease_state(Held)?;
         assert!(crate::control::paused(&db)?);
+        Ok(())
+    }
+
+    /// The minute is over, but the manager still answers until its next step: a person who
+    /// comes back by then keeps it.
+    #[test]
+    fn a_screen_that_comes_back_before_the_unwatched_end_keeps_the_manager() -> Test {
+        struct Later(Cell<f64>);
+        impl Clock for Later {
+            fn now(&self) -> f64 {
+                self.0.get()
+            }
+        }
+        for back in [false, true] {
+            let tmp = tempfile::tempdir()?;
+            let (paths, db) = startable(tmp.path())?;
+            db.execute("UPDATE goals SET state = 'done'", [])?;
+            let clock = Later(Cell::new(100.0));
+            let python = PathBuf::from("/usr/bin/python3");
+            let mut measure = roomy;
+            let mut resident = Resident::open(
+                &paths,
+                "R1",
+                &python,
+                Seats::default(),
+                &mut measure,
+                &clock,
+            )?;
+            resident.serve_humans(ServerOptions::new(Arc::new(|_| {
+                crate::human::server::PeerContext::new(
+                    None,
+                    crate::peercheck::PeerVerdict {
+                        level: crate::peercheck::PeerLevel::Operate,
+                        reasons: Vec::new(),
+                        agent: None,
+                    },
+                )
+            })))?;
+            // The terminal that started it went before its screen came.
+            resident.humans.as_mut().ok_or("no screens")?.since = Instant::now()
+                .checked_sub(crate::human::handler::LEASE_TTL)
+                .ok_or("clock")?;
+            for wait in [0.0, 61.0] {
+                assert!(!resident.stopping());
+                clock.0.set(clock.0.get() + wait);
+                assert_ne!(resident.step(&mut Nothing::default())?, Step::Stopped);
+            }
+            assert!(resident.stopping());
+            if back {
+                let humans = resident.humans.as_ref().ok_or("no screens")?;
+                let taken = humans.desk.board().take_lease();
+                taken.map_err(|_| "the lease is free")?;
+            }
+            let step = resident.step(&mut Nothing::default())?;
+            assert_eq!(step == Step::Stopped, !back, "{step:?}");
+            assert_eq!(resident.stopping(), !back);
+        }
         Ok(())
     }
 
