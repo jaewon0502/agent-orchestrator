@@ -221,8 +221,8 @@ pub struct Board {
     room: usize,
     landed: Condvar,
     /// Held while a full stop leaves its file and hands its ticket on, and while the
-    /// manager reads that file ([`Self::stop_file`]).
-    stop_file: Mutex<()>,
+    /// manager reads that file ([`Self::stop_file`]). The file's path, once a desk has it.
+    stop_file: Mutex<Option<PathBuf>>,
     /// The control folder whose plan `control_apply` and `settings_*` apply (DESIGN.md §23.3,
     /// §27.4). Without one those actions are refused and `settings` is not served.
     control: Option<Control>,
@@ -676,7 +676,7 @@ impl Default for Board {
             taken: Mutex::default(),
             room: TAKEN_KEPT,
             landed: Condvar::new(),
-            stop_file: Mutex::new(()),
+            stop_file: Mutex::new(None),
             control: None,
             briefings: Mutex::default(),
             doctor: Mutex::default(),
@@ -844,7 +844,7 @@ impl Board {
     /// file and hands its ticket to the manager under the same lock, so a stop recorded
     /// from its file has its ticket waiting already, and the manager answers it before it
     /// ends.
-    pub fn stop_file(&self) -> MutexGuard<'_, ()> {
+    pub fn stop_file(&self) -> MutexGuard<'_, Option<PathBuf>> {
         lock(&self.stop_file)
     }
 
@@ -4516,6 +4516,7 @@ impl Desk {
     #[must_use]
     pub fn pair_with(stop_file: PathBuf, now: fn() -> f64, board: Board) -> (EngineHandler, Self) {
         let (send, inbox) = mpsc::channel();
+        *board.stop_file() = Some(stop_file.clone());
         let board = Arc::new(board);
         (
             EngineHandler::new(Arc::clone(&board), send, stop_file, now),
