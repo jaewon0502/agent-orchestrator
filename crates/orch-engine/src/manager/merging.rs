@@ -875,6 +875,10 @@ impl Engine<'_> {
             return Ok(false);
         }
         let goals = unbriefed_goals(self.conn, self.repo)?;
+        if goals.is_empty() {
+            return Ok(false);
+        }
+        let share_target = super::apply::verify_share_target(self.conn);
         let mut changed = false;
         for goal_id in goals
             .iter()
@@ -886,7 +890,7 @@ impl Engine<'_> {
             match crate::uxview::briefing::generate_goal_done_briefing(
                 self.conn,
                 goal_id,
-                crate::uxview::briefing::DEFAULT_VERIFY_SHARE_TARGET,
+                share_target,
                 now,
             ) {
                 Ok(briefing) => changed |= briefing.is_some(),
