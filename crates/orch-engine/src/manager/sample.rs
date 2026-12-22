@@ -9,6 +9,10 @@ use crate::admission::MacPoint;
 /// Fail closed when the host is unsupported or a required measurement is missing.
 #[must_use]
 pub fn local() -> Option<MacPoint> {
+    #[cfg(debug_assertions)]
+    if let Some(idle) = pretended() {
+        return Some(idle);
+    }
     #[cfg(target_os = "macos")]
     {
         host::sample()
@@ -17,6 +21,21 @@ pub fn local() -> Option<MacPoint> {
     {
         None
     }
+}
+
+/// An idle machine for the tests that run the built `orch`: how busy the real one is, and
+/// whether it is a Mac, must not decide them. A release build has no such switch.
+#[cfg(debug_assertions)]
+fn pretended() -> Option<MacPoint> {
+    std::env::var_os("ORCH_TEST_IDLE_HOST")?;
+    let now = std::time::UNIX_EPOCH.elapsed().ok()?;
+    Some(MacPoint {
+        ts: now.as_secs_f64(),
+        h: 64 << 30,
+        pressure: "normal".to_owned(),
+        disk_free: Some(120 << 30),
+        ..MacPoint::default()
+    })
 }
 
 #[cfg(target_os = "macos")]

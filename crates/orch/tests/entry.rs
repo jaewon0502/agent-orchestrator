@@ -72,6 +72,14 @@ impl Typed<'_> {
         self.until(text, |t| t.text().contains(text));
     }
 
+    /// The screen is there: it switched to the alternate screen and asked where the cursor is,
+    /// which a terminal answers.
+    fn opens(&mut self) {
+        self.shows("\u{1b}[?1049h");
+        self.shows("\u{1b}[6n");
+        self.types("\u{1b}[1;1R");
+    }
+
     fn types(&mut self, keys: &str) {
         let to = self.keys.as_mut().unwrap();
         to.write_all(keys.as_bytes()).unwrap();
@@ -319,8 +327,7 @@ fn enter_starts_a_manager_that_outlives_the_screen_and_takes_a_sentence() {
     let mut orch = home.types(&[]);
     orch.shows("2.1.337");
     orch.types("\r");
-    // The screen is there once it switches to the alternate screen.
-    orch.shows("\u{1b}[?1049h");
+    orch.opens();
     orch.types("q");
     let (code, text) = orch.ends();
     assert_eq!(code, 0, "{text}");
@@ -335,7 +342,7 @@ fn enter_starts_a_manager_that_outlives_the_screen_and_takes_a_sentence() {
     // With a goal under way, leaving asks; `b` lets it go on without a screen.
     for (key, said) in [("b\r", "leave_background"), ("\r", "leave_paused")] {
         let mut orch = home.types(&[]);
-        orch.shows("\u{1b}[?1049h");
+        orch.opens();
         orch.types("q");
         orch.shows(&ko("leave_ask"));
         orch.types(key);
@@ -344,9 +351,9 @@ fn enter_starts_a_manager_that_outlives_the_screen_and_takes_a_sentence() {
     }
     // A screen opened while another held the lease asks too, once that one has let go.
     let mut first = home.types(&[]);
-    first.shows("\u{1b}[?1049h");
+    first.opens();
     let mut second = home.types(&[]);
-    second.shows("\u{1b}[?1049h");
+    second.opens();
     for mut orch in [first, second] {
         orch.types("q");
         orch.shows(&ko("leave_ask"));
@@ -377,7 +384,7 @@ fn enter_starts_a_manager_that_outlives_the_screen_and_takes_a_sentence() {
     let mut orch = home.types(&[]);
     orch.shows(&ko("open_stopped"));
     orch.types("\r");
-    orch.shows("\u{1b}[?1049h");
+    orch.opens();
     orch.types("q");
     orch.shows(&ko("leave_ask"));
     orch.types("b\r");
@@ -405,7 +412,7 @@ fn enter_starts_a_manager_that_outlives_the_screen_and_takes_a_sentence() {
     drop(db);
     let mut orch = home.types(&[]);
     orch.shows(&ko("open_resumed"));
-    orch.shows("\u{1b}[?1049h");
+    orch.opens();
     orch.types("q");
     orch.shows(&ko("leave_ask"));
     orch.types("s\r");

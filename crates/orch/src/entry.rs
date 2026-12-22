@@ -31,7 +31,7 @@ use orch_engine::state::StatePaths;
 use orch_engine::uxview::doctor::DoctorInputs;
 use orch_tui::i18n::{self, Part};
 use orch_tui::link::{EngineLink, ExitChoice, ForegroundWatch, LinkAccess};
-use orch_tui::maedeup::terminal;
+use orch_tui::maedeup::{operate, terminal};
 
 use crate::light::{self, DEFAULT_LOCALE as L, Msg, Reply, line, say, why};
 
@@ -504,21 +504,30 @@ impl Keeper {
     }
 }
 
-/// How many goals of the screen's last picture would go on without it.
+/// How many goals of the screen's last picture would go on without it. None does once a
+/// person stopped or paused everything, and one that is briefed only waits for its landing.
 fn under_way(watch: &ForegroundWatch) -> usize {
     let Ok(snapshot) = watch.latest() else {
         return 0;
     };
-    if snapshot.modes.run_mode != RunMode::Foreground {
+    let engine = &snapshot.engine;
+    let halted = engine.stops.iter().any(|s| s.scope == "all")
+        || engine.paused_reason.as_deref() == Some("human");
+    if snapshot.modes.run_mode != RunMode::Foreground || halted {
         return 0;
     }
-    let ended = |phase| {
+    let waits_or_ended = |phase| {
         matches!(
             phase,
-            GoalPhase::Landed | GoalPhase::Done | GoalPhase::SeedOnly | GoalPhase::Cancelled
+            GoalPhase::Briefing
+                | GoalPhase::Landed
+                | GoalPhase::Done
+                | GoalPhase::SeedOnly
+                | GoalPhase::Cancelled
         )
     };
-    snapshot.goals.iter().filter(|g| !ended(g.phase)).count()
+    let goals = snapshot.goals.iter();
+    goals.filter(|g| !waits_or_ended(g.phase)).count()
 }
 
 /// The exit choice of §26.7. Without one the lease runs out and the manager pauses.
@@ -587,11 +596,11 @@ pub(crate) fn open(place: Place) -> ExitCode {
     let had = first.is_some();
     let keeper = Keeper::new(place.paths.root.clone(), first);
     let socket = human_socket(&place.paths.root);
-    let opened = terminal::watch(
+    // The screen works beside the lease held here, so only this terminal asks how to leave.
+    let opened = operate::open(
         place.paths.root.clone(),
         socket,
         terminal::Options::default(),
-        false,
     );
     match keeper.end() {
         Some(held) => {
