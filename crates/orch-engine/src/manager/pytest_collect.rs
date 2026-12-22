@@ -159,7 +159,7 @@ pub(super) fn is_directory(entries: &BTreeMap<OsString, TreeEntry>, name: &str) 
         .is_some_and(|(p, _)| glob_text(p).starts_with(&prefix))
 }
 
-pub(super) fn path_args(argv: &[String]) -> impl Iterator<Item = &str> {
+pub(crate) fn path_args(argv: &[String]) -> impl Iterator<Item = &str> {
     argv.iter().enumerate().filter_map(|(i, arg)| {
         (!arg.starts_with('-') && (i == 0 || !VALUE_OPTIONS.contains(&argv[i - 1].as_str())))
             .then_some(arg.as_str())
