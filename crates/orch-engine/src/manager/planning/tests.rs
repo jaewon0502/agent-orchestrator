@@ -1,0 +1,909 @@
+use std::collections::VecDeque;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::sync::Mutex;
+
+use orch_contract::{
+    ActionParams, ActionRequest, ActionResponse, ActionResult, ActionStatus, AnswerChoice, Expect,
+    FolderInfo, Milestone, TodoKind,
+};
+
+use super::*;
+use crate::human::handler::Board;
+use crate::manager::resident::tests::{Nothing, StepClock, Test, apply_policy, registered};
+use crate::manager::resident::{Resident, Step as Tick};
+use crate::phase0::session::StartSessionRequest;
+
+const QUESTIONS: &str = r#"{"questions":[{"topic":"scope","prompt":"Where do notes live?","options":["A file","A database","Memory"]}]}"#;
+const NO_QUESTIONS: &str = r#"{"questions":[]}"#;
+
+fn design(headline: &str) -> String {
+    json!({
+        "form": "cli",
+        "headline": headline,
+        "sections": [{"title": "Use", "body": "notes add TEXT"}],
+        "zones": [{"id": "app", "name": "App", "paths": ["src/notes/**"]}],
+        "skeleton": [{"path": "src/notes", "kind": "dir", "purpose": "Code"}],
+        "milestones": [
+            {"milestone": "M1", "goal": "Add a note", "proofs": [{
+                "path": "success", "argv": ["python", "-m", "notes"], "stdin": null,
+                "exit_code": 0, "stdout_contains": ["added"],
+            }]},
+            {"milestone": "M2", "goal": "List notes", "proofs": []},
+            {"milestone": "M3", "goal": "Everything", "proofs": []},
+        ],
+    })
+    .to_string()
+}
+
+fn card(slug: &str, kind: &str, milestone: &str, test: &str, end: bool) -> serde_json::Value {
+    let file = format!("tests/test_{}.py", test.replace('-', "_"));
+    json!({
+        "slug": slug, "kind": kind, "title": slug, "instructions": "Do it",
+        "milestone": milestone,
+        "depends_on": if kind == "build" { vec![test] } else { vec![] },
+        "owns_paths": if kind == "build" { vec![format!("src/notes/{slug}.py")] } else { vec![file.clone()] },
+        "tests": {"card": test, "paths": [file], "test_ids": [format!("{file}::test_it")]},
+        "end_to_end": end, "size": "small", "context_files": [],
+    })
+}
+
+fn cards() -> String {
+    json!({"cards": [
+        card("add-test", "test", "M1", "add-test", false),
+        card("add", "build", "M1", "add-test", false),
+        card("whole-test", "test", "M3", "whole-test", true),
+    ]})
+    .to_string()
+}
+
+/// Gives the answers in turn and keeps what it was asked.
+#[derive(Clone, Default)]
+struct Script {
+    answers: Arc<Mutex<VecDeque<std::result::Result<String, WorkerFailure>>>>,
+    asked: Arc<Mutex<Vec<String>>>,
+    /// Without an answer left: wait until nobody wants one.
+    waits: bool,
+}
+
+impl Script {
+    fn new(answers: &[&str]) -> Self {
+        let script = Self::default();
+        for a in answers {
+            script.say(a);
+        }
+        script
+    }
+
+    fn say(&self, answer: &str) {
+        self.answers.lock().unwrap().push_back(Ok(answer.into()));
+    }
+
+    fn asked(&self) -> Vec<String> {
+        self.asked.lock().unwrap().clone()
+    }
+}
+
+impl Planner for Script {
+    fn plan(&mut self, call: &PlanCall) -> PlanReply {
+        self.asked.lock().unwrap().push(call.prompt.clone());
+        let next = self.answers.lock().unwrap().pop_front();
+        while next.is_none() && self.waits && !call.cancelled() {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        PlanReply {
+            answer: next.unwrap_or(Err(WorkerFailure::Transient)),
+            usage: Some(Usage {
+                input: 10,
+                output: 5,
+                ..Usage::default()
+            }),
+        }
+    }
+}
+
+struct Room {
+    _dir: tempfile::TempDir,
+    paths: StatePaths,
+    python: PathBuf,
+    db: Connection,
+    clock: StepClock,
+    goal: String,
+}
+
+impl Room {
+    /// A registered repository over an empty folder, and one goal just written on screen 0.
+    fn new(mode: ApprovalMode) -> Test<Self> {
+        let dir = tempfile::tempdir()?;
+        let state = dir.path().join("state");
+        let source = dir.path().join("source");
+        fs::create_dir(&state)?;
+        fs::create_dir(&source)?;
+        let paths = registered(&state)?;
+        let python = dir.path().join("python");
+        let mut db = orch_store::open(paths.db())?;
+        apply_policy(&mut db, "[hosts.mac]\nkind = 'mac'\n")?;
+        let source = source.canonicalize()?;
+        db.execute(
+            "UPDATE repos SET source_path = ?1",
+            [source.to_str().ok_or("path")?],
+        )?;
+        let (s, _) = session::start_session(
+            &mut db,
+            &paths.root,
+            &StartSessionRequest {
+                repo_id: "R1",
+                text: "Write a small notes tool",
+                attachments: &[],
+                folder: FolderInfo {
+                    path_display: "~/notes".to_owned(),
+                    kind: orch_contract::FolderKind::Empty,
+                    default_branch: None,
+                    dirty_files: None,
+                    manifests: Vec::new(),
+                    languages: Vec::new(),
+                },
+                approval_mode: mode,
+                has_failing_tests: false,
+                has_metric_repo: false,
+            },
+            1.0,
+        )
+        .map_err(|e| format!("{e:?}"))?;
+        let room = Self {
+            _dir: dir,
+            paths,
+            python,
+            db,
+            clock: StepClock(std::cell::Cell::new(10.0)),
+            goal: s.goal_id,
+        };
+        room.python_exits(0)?;
+        Ok(room)
+    }
+
+    fn python_exits(&self, code: i32) -> Test {
+        fs::write(&self.python, format!("#!/bin/sh\nexit {code}\n"))?;
+        fs::set_permissions(&self.python, fs::Permissions::from_mode(0o755))?;
+        Ok(())
+    }
+
+    fn goal(&self) -> Goal {
+        load(&self.db, &self.goal).unwrap().unwrap()
+    }
+
+    fn phase(&self) -> GoalPhase {
+        self.goal().session.phase
+    }
+
+    fn confirm(&mut self) {
+        let bp = self.goal().blueprint.unwrap();
+        let shown = BlueprintRef {
+            goal_id: bp.goal_id,
+            version: bp.version,
+            hash: bp.hash,
+        };
+        let now = self.clock.now();
+        let done = confirm_blueprint(&mut self.db, &self.goal, &shown, "human", now).unwrap();
+        assert!(matches!(done, ConfirmBlueprintOutcome::Confirmed(_)));
+    }
+
+    fn rows(&self) -> Vec<TodoKind> {
+        let facts = EngineFacts::new("run", 1.0);
+        let snap = crate::uxview::snapshot(
+            &self.db,
+            &facts,
+            self.clock.now(),
+            &mut crate::uxview::TodoVersions::new(),
+        )
+        .unwrap();
+        snap.todo.decide_now.iter().map(|i| i.kind).collect()
+    }
+}
+
+fn open<'a>(
+    room: &'a Room,
+    measure: &'a mut dyn FnMut() -> Option<crate::admission::MacPoint>,
+    script: &Script,
+) -> Resident<'a, Nothing> {
+    Resident::open(
+        &room.paths,
+        "R1",
+        &room.python,
+        Nothing::default(),
+        measure,
+        &room.clock,
+    )
+    .unwrap()
+    .with_planner(Box::new(script.clone()))
+}
+
+/// Step until the goal waits: no call runs and nothing changes any more.
+fn settle(resident: &mut Resident<'_, Nothing>) {
+    let mut idle = 0;
+    for _ in 0..2_000 {
+        let step = resident.step(&mut Nothing::default()).unwrap();
+        idle = if step == Tick::Idle && !resident.planning_busy() {
+            idle + 1
+        } else {
+            0
+        };
+        if idle > 20 {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    panic!("the goal never settled");
+}
+
+fn run_until_settled(room: &Room, script: &Script) {
+    let mut measure = || None;
+    settle(&mut open(room, &mut measure, script));
+}
+
+#[test]
+fn a_goal_goes_from_its_text_to_a_plan_with_a_person_at_each_gate() -> Test {
+    let mut room = Room::new(ApprovalMode::ReviewImportant)?;
+    let script = Script::new(&[QUESTIONS, &design("Notes"), &cards()]);
+    run_until_settled(&room, &script);
+    assert_eq!(room.phase(), GoalPhase::Questioning);
+    assert_eq!(room.rows(), [TodoKind::Phase0Waiting]);
+
+    let (id, now) = (room.goal.clone(), room.clock.now());
+    session::answer_question(&mut room.db, &id, "q1", AnswerChoice::Opt2, None, now)
+        .map_err(|e| format!("{e:?}"))?;
+    if room.phase() == GoalPhase::Questioning {
+        session::finish_questions(&mut room.db, &id, now).map_err(|e| format!("{e:?}"))?;
+    }
+    run_until_settled(&room, &script);
+    let goal = room.goal();
+    let bp = goal.blueprint.ok_or("no design")?;
+    assert_eq!((goal.session.phase, bp.version), (GoalPhase::Blueprint, 1));
+    assert!(bp.violations.is_empty(), "{:?}", bp.violations);
+    assert!(
+        goal.session.countdown_deadline.is_none(),
+        "a person confirms"
+    );
+    assert_eq!(room.rows(), [TodoKind::Phase0Waiting]);
+    assert!(
+        script.asked()[1].contains("A database"),
+        "the answer is used"
+    );
+
+    room.confirm();
+    run_until_settled(&room, &script);
+    let goal = room.goal();
+    assert_eq!(goal.session.phase, GoalPhase::Launching);
+    let plan = goal.session.plan.ok_or("no plan")?;
+    assert_eq!((plan.cards.len(), plan.review_rounds), (3, 1));
+    assert!(
+        goal.session.countdown_deadline.is_none(),
+        "nobody is watching"
+    );
+    // The seed is main, and the repository still passes its integrity check.
+    let git = crate::manager::runtime::registered(&room.paths, &room.db, "R1")?;
+    assert!(main_tree(&git).is_some());
+
+    let (id, now) = (room.goal.clone(), room.clock.now());
+    session::launch_goal(&mut room.db, &id, LaunchMode::Now, now).map_err(|e| format!("{e:?}"))?;
+    assert_eq!(room.phase(), GoalPhase::Running);
+    let calls: i64 = room.db.query_row(
+        "SELECT count(*) FROM ledger WHERE role_tag = 'plan'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(calls, 3);
+    Ok(())
+}
+
+#[test]
+fn auto_confirms_and_launches_only_after_each_countdown() -> Test {
+    let room = Room::new(ApprovalMode::Auto)?;
+    let script = Script::new(&[NO_QUESTIONS, &design("Notes"), &cards()]);
+    let mut measure = || None;
+    let mut resident = open(&room, &mut measure, &script);
+    settle(&mut resident);
+    assert_eq!(room.phase(), GoalPhase::Blueprint);
+    assert_eq!(room.goal().session.countdown_deadline, Some(30.0));
+    assert!(room.rows().is_empty(), "Auto waits for nobody");
+
+    room.clock.0.set(29.0);
+    settle(&mut resident);
+    assert_eq!(room.phase(), GoalPhase::Blueprint);
+
+    room.clock.0.set(30.0);
+    settle(&mut resident);
+    assert_eq!(room.phase(), GoalPhase::Launching);
+    assert_eq!(room.goal().session.countdown_deadline, Some(50.0));
+
+    room.clock.0.set(50.0);
+    // The launch, and then the cards need a real pytest, which this interpreter is not.
+    let _ = resident.step(&mut Nothing::default());
+    assert_eq!(room.phase(), GoalPhase::Running);
+    Ok(())
+}
+
+#[test]
+fn a_pause_starts_no_call_and_launches_nothing() -> Test {
+    let mut room = Room::new(ApprovalMode::Auto)?;
+    let script = Script::new(&[NO_QUESTIONS]);
+    orch_store::write(&mut room.db, |tx| {
+        crate::control::pause(tx, 5.0).map_err(|_| orch_store::StoreError::Invalid("pause"))
+    })?;
+    run_until_settled(&room, &script);
+    assert_eq!(room.phase(), GoalPhase::Intake);
+    assert!(script.asked().is_empty());
+    Ok(())
+}
+
+#[test]
+fn two_unreadable_designs_leave_a_plain_one_that_auto_does_not_confirm() -> Test {
+    let mut room = Room::new(ApprovalMode::Auto)?;
+    let script = Script::new(&[NO_QUESTIONS, "nonsense", "{}"]);
+    run_until_settled(&room, &script);
+    let goal = room.goal();
+    assert_eq!(goal.session.phase, GoalPhase::Blueprint);
+    let bp = goal.blueprint.ok_or("no design")?;
+    assert_eq!(bp.summary.headline.text, "Write a small notes tool");
+    assert!(goal.session.countdown_deadline.is_none());
+    assert_eq!(room.rows(), [TodoKind::Phase0Waiting]);
+    assert_eq!(script.asked().len(), 3, "it stops asking");
+
+    // The person asks for another one, and Auto goes on with that.
+    let (id, now) = (room.goal.clone(), room.clock.now());
+    let shown = BlueprintRef {
+        goal_id: id.clone(),
+        version: 1,
+        hash: bp.hash,
+    };
+    drive::revise_blueprint(&mut room.db, &id, Some(&shown), "Keep notes in JSON", now)
+        .map_err(|e| format!("{e:?}"))?;
+    script.say(&design("Notes in JSON"));
+    run_until_settled(&room, &script);
+    let goal = room.goal();
+    let bp = goal.blueprint.ok_or("no design")?;
+    assert_eq!(
+        (bp.version, bp.summary.headline.text.as_str()),
+        (2, "Notes in JSON")
+    );
+    assert!(goal.session.countdown_deadline.is_some());
+    let last = script.asked().pop().ok_or("not asked")?;
+    assert!(last.contains("Keep notes in JSON"));
+    Ok(())
+}
+
+#[test]
+fn a_plan_refused_three_times_asks_a_person_who_can_have_it_made_again() -> Test {
+    let mut room = Room::new(ApprovalMode::ReviewImportant)?;
+    // Without an end-to-end card and a first milestone.
+    let bad = json!({"cards": [card("add-test", "test", "M2", "add-test", false)]}).to_string();
+    let script = Script::new(&[NO_QUESTIONS, &design("Notes"), &bad, "[]", &bad]);
+    run_until_settled(&room, &script);
+    room.confirm();
+    run_until_settled(&room, &script);
+    let s = room.goal().session;
+    assert_eq!(s.phase, GoalPhase::Planning);
+    assert_eq!(s.failure.as_ref().map(|f| f.menu.as_str()), Some("plan"));
+    let codes: Vec<_> = s.plan.ok_or("no plan")?.violations;
+    assert!(codes.iter().any(|v| v.code == "m1_empty"), "{codes:?}");
+    assert_eq!(room.rows(), [TodoKind::PlanFailed]);
+    assert_eq!(script.asked().len(), 5);
+    assert!(script.asked()[3].contains("m1_empty at cards"));
+
+    let (id, now) = (room.goal.clone(), room.clock.now());
+    drive::revise_plan(&mut room.db, &id, "", now).map_err(|e| format!("{e:?}"))?;
+    script.say(&cards());
+    run_until_settled(&room, &script);
+    assert_eq!(room.phase(), GoalPhase::Launching);
+    assert!(room.rows().is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_card_file_of_the_person_is_checked_before_it_replaces_the_plan() -> Test {
+    let mut room = Room::new(ApprovalMode::ReviewImportant)?;
+    let script = Script::new(&[NO_QUESTIONS, &design("Notes"), &cards()]);
+    run_until_settled(&room, &script);
+    room.confirm();
+    run_until_settled(&room, &script);
+    let before = room.goal().session.plan;
+    let (id, now) = (room.goal.clone(), room.clock.now());
+    let bad = r#"[{"slug":"a","kind":"build","title":"t","instructions":"i"}]"#;
+    assert!(!replace_cards(&mut room.db, &id, bad, now)?.is_empty());
+    assert_eq!(room.goal().session.plan, before);
+
+    let specs = session::load_plan_specs(&room.db, &id)?.ok_or("no cards")?;
+    let mut file: Vec<_> = specs
+        .iter()
+        .map(super::super::codec::spec_to_value)
+        .collect();
+    file[0]["title"] = json!("My own title");
+    let file = serde_json::Value::Array(file).to_string();
+    let left = replace_cards(&mut room.db, &id, &file, now)?;
+    assert!(left.is_empty(), "{left:?}");
+    let s = room.goal().session;
+    assert_eq!(s.phase, GoalPhase::Launching);
+    assert_eq!(s.plan.ok_or("no plan")?.cards[0].title.text, "My own title");
+    Ok(())
+}
+
+#[test]
+fn a_failed_baseline_offers_the_repair_which_makes_a_new_design() -> Test {
+    let mut room = Room::new(ApprovalMode::ReviewImportant)?;
+    let script = Script::new(&[NO_QUESTIONS, &design("Notes")]);
+    run_until_settled(&room, &script);
+    room.python_exits(1)?;
+    room.confirm();
+    run_until_settled(&room, &script);
+    let s = room.goal().session;
+    assert_eq!(s.phase, GoalPhase::PrepFailed);
+    assert_eq!(s.failure.map(|f| f.menu), Some("prepare".to_owned()));
+    assert_eq!(room.rows(), [TodoKind::PrepFailed]);
+
+    let (id, now) = (room.goal.clone(), room.clock.now());
+    drive::fix_preparation(&mut room.db, &id, now).map_err(|e| format!("{e:?}"))?;
+    script.say(&design("Notes, repaired"));
+    run_until_settled(&room, &script);
+    let goal = room.goal();
+    let bp = goal.blueprint.ok_or("no design")?;
+    assert_eq!(goal.session.phase, GoalPhase::Blueprint);
+    assert!(bp.confirmed.is_none(), "the person confirms the change");
+    assert_eq!(bp.summary.headline.text, "Notes, repaired");
+    let last = script.asked().pop().ok_or("not asked")?;
+    assert!(last.contains("\"baseline\""), "{last}");
+    Ok(())
+}
+
+#[test]
+fn a_cancelled_goal_ends_its_call_and_drops_the_answer() -> Test {
+    let mut room = Room::new(ApprovalMode::ReviewImportant)?;
+    let script = Script {
+        waits: true,
+        ..Script::default()
+    };
+    let id = room.goal.clone();
+    let mut other = orch_store::open(room.paths.db())?;
+    {
+        let mut measure = || None;
+        let mut resident = open(&room, &mut measure, &script);
+        resident.step(&mut Nothing::default())?;
+        session::cancel_session(&mut other, &id, 11.0).map_err(|e| format!("{e:?}"))?;
+        settle(&mut resident);
+    }
+    assert_eq!(room.phase(), GoalPhase::Cancelled);
+    assert_eq!(script.asked().len(), 1);
+    room.clock.0.set(500.0);
+    let _ = &mut room;
+    Ok(())
+}
+
+#[test]
+fn a_stop_ends_the_running_call_before_the_manager_ends() -> Test {
+    let room = Room::new(ApprovalMode::ReviewImportant)?;
+    let script = Script {
+        waits: true,
+        ..Script::default()
+    };
+    let mut measure = || None;
+    let mut resident = open(&room, &mut measure, &script);
+    resident.step(&mut Nothing::default())?;
+    resident.request_stop();
+    let mut last = Tick::Draining;
+    for _ in 0..2_000 {
+        last = resident.step(&mut Nothing::default())?;
+        if last == Tick::Stopped {
+            break;
+        }
+        assert_eq!(last, Tick::Draining);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(last, Tick::Stopped);
+    assert_eq!(room.phase(), GoalPhase::Intake);
+    Ok(())
+}
+
+/// A stop pressed and lifted between two steps has ended the call: its route did not fail,
+/// so the goal asks again at once.
+#[test]
+fn a_call_ended_by_a_stop_that_was_lifted_meanwhile_is_no_failure() -> Test {
+    let room = Room::new(ApprovalMode::ReviewImportant)?;
+    let script = Script::default();
+    script
+        .answers
+        .lock()
+        .unwrap()
+        .push_back(Err(WorkerFailure::Timeout));
+    script.say(NO_QUESTIONS);
+    let mut other = orch_store::open(room.paths.db())?;
+    let mut measure = || None;
+    let mut resident = open(&room, &mut measure, &script);
+    resident.step(&mut Nothing::default())?;
+    assert!(resident.planning_busy());
+    orch_store::write(&mut other, |tx| {
+        crate::control::stop(tx, "all", None, 0, 11.0)
+            .map_err(|_| orch_store::StoreError::Invalid("stop"))
+    })?;
+    orch_store::write(&mut other, |tx| {
+        crate::control::resume(tx, "all", None, 11.0)
+            .map_err(|_| orch_store::StoreError::Invalid("resume"))
+    })?;
+    settle(&mut resident);
+    drop(resident);
+    assert_eq!(room.phase(), GoalPhase::Blueprint);
+    Ok(())
+}
+
+#[test]
+fn a_draft_becomes_a_design_and_cards_the_engine_accepts() -> Test {
+    let base = draft::Base {
+        goal_id: "G1",
+        version: 1,
+        approval_mode: ApprovalMode::Auto,
+        playbook: orch_contract::PlaybookKind::Feature,
+        playbook_reason: plan_violation("x").message,
+        playbook_auto: true,
+        python: Path::new("/opt/python"),
+        now: 1.0,
+    };
+    let bp = draft::blueprint(&design("Notes"), &base).map_err(|e| e.0)?;
+    assert_eq!(validate_blueprint(&bp), []);
+    let proof = &bp.contracts.verification.proofs[0];
+    let command = proof.command.as_ref().ok_or("no command")?;
+    assert_eq!(command.argv, ["/opt/python", "-m", "notes"]);
+    assert_eq!(bp.contracts.work.milestones[0].proofs, ["m1-cli-1"]);
+
+    let specs = draft::cards(&cards())
+        .map_err(|e| e.0)?
+        .map_err(|e| format!("{e:?}"))?;
+    assert_eq!(draft::milestone_problem(&specs), None);
+    let criterion = &specs[1].done_criteria[0];
+    assert_eq!(
+        criterion.argv,
+        ["python", "-m", "pytest", "tests/test_add_test.py"]
+    );
+    Ok(())
+}
+
+#[test]
+fn a_recovery_choice_counts_only_for_the_row_on_screen() -> Test {
+    let mut room = Room::new(ApprovalMode::ReviewImportant)?;
+    let bad = json!({"cards": [card("add-test", "test", "M2", "add-test", false)]}).to_string();
+    let script = Script::new(&[NO_QUESTIONS, &design("Notes"), &bad, &bad, &bad]);
+    run_until_settled(&room, &script);
+    room.confirm();
+    run_until_settled(&room, &script);
+
+    let board = Board::new();
+    let facts = EngineFacts::new("run", 1.0);
+    let now = room.clock.now();
+    board.publish(&room.db, &facts, now)?;
+    let row = {
+        let mut versions = crate::uxview::TodoVersions::new();
+        let snap = crate::uxview::snapshot(&room.db, &facts, now, &mut versions)?;
+        snap.todo.decide_now[0].clone()
+    };
+    assert_eq!(row.kind, TodoKind::PlanFailed);
+    let mut sent = 0;
+    let mut act = |params: ActionParams, change: fn(&mut ActionRequest)| {
+        sent += 1;
+        let mut req = ActionRequest {
+            request_id: format!("r-{sent}"),
+            action: params.action(),
+            item_id: Some(row.item_id.clone()),
+            target: row.target.clone(),
+            params,
+            expect: Expect {
+                snapshot_seq: None,
+                item_version: Some(row.version),
+                blueprint: None,
+                merge_id: None,
+            },
+        };
+        change(&mut req);
+        board.answer(&mut room.db, &facts, &req, 0, now).unwrap()
+    };
+    let again = || ActionParams::LaunchRevise {
+        text: "Start with M1".into(),
+    };
+    let old = act(again(), |r| r.expect.item_version = Some(99));
+    assert_eq!(old.status, ActionStatus::Stale);
+    let other = act(again(), |r| r.item_id = Some("plan_failed:G9".into()));
+    assert_eq!(other.status, ActionStatus::Rejected);
+    let file = ActionParams::LaunchReplaceCards {
+        cards_json: r#"[{"slug":"a","kind":"build","title":"t","instructions":"i"}]"#.into(),
+    };
+    let file = act(file, |_| ());
+    assert_eq!(file.status, ActionStatus::Rejected);
+    assert!(matches!(file.result, Some(ActionResult::Violations { .. })));
+    // It is the wrong menu for this one.
+    let repair = act(ActionParams::PrepareFixAuto {}, |_| ());
+    assert_eq!(repair.status, ActionStatus::Stale);
+    assert_eq!(act(again(), |_| ()).status, ActionStatus::Done);
+
+    script.say(&cards());
+    run_until_settled(&room, &script);
+    assert_eq!(room.phase(), GoalPhase::Launching);
+    let last = script.asked().pop().ok_or("not asked")?;
+    assert!(last.contains("Start with M1"));
+    Ok(())
+}
+
+impl Room {
+    /// The goal launched, and the cards of `milestone` (or all) merged at `at`.
+    fn launched(script: &Script) -> Test<Self> {
+        let mut room = Self::new(ApprovalMode::ReviewImportant)?;
+        for answer in [NO_QUESTIONS, &design("Notes"), &cards()] {
+            script.say(answer);
+        }
+        run_until_settled(&room, script);
+        room.confirm();
+        run_until_settled(&room, script);
+        session::launch_goal(&mut room.db, &room.goal, LaunchMode::Now, 10.0)
+            .map_err(|e| format!("{e:?}"))?;
+        Ok(room)
+    }
+
+    fn merge(&mut self, milestone: Option<&str>, at: f64) -> Test {
+        orch_store::write(&mut self.db, |tx| {
+            tx.execute(
+                "INSERT INTO merges (id, repo_id, card_id, status, enqueued_at, updated_at, \
+                     merged_at)
+                 SELECT 'M' || c.id, c.repo_id, c.id, 'merged', ?2, ?2, ?2 FROM cards c \
+                 WHERE c.goal_id = 'G2' AND c.state != 'merged' \
+                   AND (?1 IS NULL OR c.milestone = ?1)",
+                (milestone, at),
+            )?;
+            tx.execute(
+                "UPDATE cards SET state = 'merged' \
+                 WHERE goal_id = 'G2' AND (?1 IS NULL OR milestone = ?1)",
+                [milestone],
+            )?;
+            Ok(())
+        })?;
+        self.clock.0.set(at + 1.0);
+        Ok(())
+    }
+
+    /// The interpreter prints `text`, as the product under proof would.
+    fn python_prints(&self, text: &str) -> Test {
+        fs::write(&self.python, format!("#!/bin/sh\necho {text}\n"))?;
+        Ok(())
+    }
+
+    fn proof(&self, milestone: Milestone) -> Option<ProofBundle> {
+        load_bundle(&self.db, ProofSelector::Goal(&self.goal, Some(milestone))).unwrap()
+    }
+
+    fn decide(&mut self, id: &str, params: ActionParams) -> ActionResponse {
+        let board = Board::new();
+        let facts = EngineFacts::new("run", 1.0);
+        let now = self.clock.now();
+        let req = ActionRequest {
+            request_id: id.into(),
+            action: params.action(),
+            item_id: Some(format!("proof_failed:{}", self.goal)),
+            target: orch_contract::TargetRef::new(orch_contract::ids::Kind::Goal, &self.goal).ok(),
+            params,
+            expect: Expect {
+                snapshot_seq: None,
+                item_version: None,
+                blueprint: None,
+                merge_id: None,
+            },
+        };
+        board.answer(&mut self.db, &facts, &req, 0, now).unwrap()
+    }
+}
+
+/// Drive the proofs, and the planner, without the cards' own work.
+fn prove(room: &mut Room, script: &Script) {
+    let mut proofs = crate::manager::proofs::Proofs::default();
+    let mut planning = Planning::default();
+    planning.connect(Box::new(script.clone()));
+    let git = Arc::new(crate::manager::runtime::registered(&room.paths, &room.db, "R1").unwrap());
+    let guard = FolderGuard::default();
+    let mut idle = 0;
+    while idle < 20 {
+        let cx = Context {
+            git: &git,
+            paths: &room.paths,
+            repo: "R1",
+            python: &room.python,
+            guard: &guard,
+            clock: &room.clock,
+            watched: false,
+            facts: None,
+        };
+        let mut changed = planning.collect(&mut room.db, &cx).unwrap();
+        changed |= planning.advance(&mut room.db, &cx).unwrap();
+        changed |= proofs.collect(&mut room.db, &room.clock).unwrap();
+        changed |= proofs
+            .advance(&mut room.db, &git, &room.paths, "R1", &room.clock)
+            .unwrap();
+        let waits = changed || planning.busy() || proofs.busy();
+        idle = if waits { 0 } else { idle + 1 };
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn a_finished_milestone_is_proved_once_and_shows_its_preview() -> Test {
+    let script = Script::default();
+    let mut room = Room::launched(&script)?;
+    room.python_prints("added a note")?;
+    prove(&mut room, &script);
+    assert_eq!(room.proof(Milestone::M1), None, "its cards are open");
+
+    room.merge(Some("M1"), 20.0)?;
+    prove(&mut room, &script);
+    let bundle = room.proof(Milestone::M1).ok_or("no proof")?;
+    assert_eq!(bundle.artifacts.len(), 1);
+    assert_eq!(bundle.artifacts[0].status, "pass");
+    assert!(crate::phase0::proof::m1_preview_ready(
+        &room.db, &room.goal
+    )?);
+    prove(&mut room, &script);
+    assert_eq!(room.proof(Milestone::M1), Some(bundle), "not run again");
+    assert!(room.rows().is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_failed_proof_waits_for_a_person_who_runs_it_again() -> Test {
+    let script = Script::default();
+    let mut room = Room::launched(&script)?;
+    room.python_prints("nothing")?;
+    room.merge(None, 20.0)?;
+    prove(&mut room, &script);
+    let failed = room.proof(Milestone::M1).ok_or("no proof")?;
+    assert_eq!(room.rows(), [TodoKind::ProofFailed]);
+    assert!(gate::holds_briefing(&room.db, &room.goal)?);
+
+    let of = |bundle_id: &str| ActionParams::ProofRerun {
+        bundle_id: bundle_id.into(),
+    };
+    let unknown = room.decide("r-1", of("G2-M1-9"));
+    assert_eq!(unknown.status, ActionStatus::Rejected);
+    room.python_prints("added")?;
+    let again = room.decide("r-2", of(&failed.bundle_id));
+    assert_eq!(again.status, ActionStatus::Accepted);
+    assert!(room.rows().is_empty(), "it runs again");
+    let twice = room.decide("r-3", of(&failed.bundle_id));
+    assert_eq!(twice.status, ActionStatus::Stale);
+
+    room.clock.0.set(30.0);
+    prove(&mut room, &script);
+    let passed = room.proof(Milestone::M1).ok_or("no proof")?;
+    assert_ne!(passed.bundle_id, failed.bundle_id);
+    assert_eq!(
+        (passed.sha, passed.artifacts[0].status.as_str()),
+        (failed.sha, "pass")
+    );
+    assert!(room.rows().is_empty());
+    assert!(!gate::holds_briefing(&room.db, &room.goal)?);
+    Ok(())
+}
+
+#[test]
+fn a_repair_adds_cards_to_the_failed_milestone_and_opens_a_done_goal() -> Test {
+    let script = Script::default();
+    let mut room = Room::launched(&script)?;
+    room.python_prints("nothing")?;
+    room.merge(None, 20.0)?;
+    orch_store::write(&mut room.db, |tx| {
+        work::set_goal_state(tx, "G2", "done", 21.0)?;
+        v4::set_goal_phase(tx, "G2", "running", 21.0).map(|_| ())
+    })?;
+    prove(&mut room, &script);
+    let failed = room.proof(Milestone::M1).ok_or("no proof")?;
+    let fix = ActionParams::ProofFixCard {
+        bundle_id: failed.bundle_id,
+    };
+    // The first answer reuses a slug of the goal, the second one is good.
+    script.say(&cards());
+    script.say(
+        &json!({"cards": [
+            card("repair-test", "test", "M2", "repair-test", true),
+            card("repair", "build", "M2", "repair-test", false),
+        ]})
+        .to_string(),
+    );
+    assert_eq!(room.decide("r-1", fix).status, ActionStatus::Accepted);
+    prove(&mut room, &script);
+    let asked = script.asked();
+    assert!(asked[asked.len() - 2].contains("nothing"), "the transcript");
+    let added: i64 = room.db.query_row(
+        "SELECT count(*) FROM cards WHERE slug IN ('repair-test', 'repair') \
+             AND milestone = 'M1' AND goal_id = 'G2'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(added, 2);
+    let goal = read::get_goal(&room.db, "G2")?.ok_or("no goal")?;
+    assert_eq!(goal.state, "active");
+    assert_eq!(room.phase(), GoalPhase::Running);
+    assert!(room.rows().is_empty(), "the repair is under way");
+
+    // Once merged, the milestone is proved again.
+    room.python_prints("added")?;
+    room.merge(None, 40.0)?;
+    prove(&mut room, &script);
+    let now = room.proof(Milestone::M1).ok_or("no proof")?;
+    assert_eq!(now.artifacts[0].status, "pass");
+    Ok(())
+}
+
+#[test]
+fn an_unusable_repair_gives_the_row_back() -> Test {
+    let script = Script::default();
+    let mut room = Room::launched(&script)?;
+    room.python_prints("nothing")?;
+    room.merge(Some("M1"), 20.0)?;
+    prove(&mut room, &script);
+    let failed = room.proof(Milestone::M1).ok_or("no proof")?;
+    let before = script.asked().len();
+    for _ in 0..3 {
+        script.say("{}");
+    }
+    let fix = ActionParams::ProofFixCard {
+        bundle_id: failed.bundle_id,
+    };
+    assert_eq!(room.decide("r-1", fix).status, ActionStatus::Accepted);
+    prove(&mut room, &script);
+    assert_eq!(script.asked().len(), before + 3);
+    assert_eq!(room.rows(), [TodoKind::ProofFailed]);
+    Ok(())
+}
+
+/// DESIGN.md §25.5, §27.8: a proof's two runs are the same SHA run twice, so flakiness means
+/// the product, not the first run. A notes tool that keeps its notes in the folder it runs
+/// in, and refuses a note it already has, is correct and must pass.
+#[test]
+fn the_second_run_of_a_proof_does_not_see_what_the_first_one_wrote() -> Test {
+    let script = Script::default();
+    let mut room = Room::launched(&script)?;
+    fs::write(
+        &room.python,
+        "#!/bin/sh\nif [ -e notes.txt ]; then echo 'that note is already there'; exit 1; fi\n\
+         echo note > notes.txt\necho added a note\n",
+    )?;
+    room.merge(Some("M1"), 20.0)?;
+    prove(&mut room, &script);
+    let bundle = room.proof(Milestone::M1).ok_or("no proof")?;
+    let artifact = &bundle.artifacts[0];
+    let excerpt = artifact.excerpt.as_ref().map(|e| e.text.clone());
+    assert_eq!(
+        (artifact.status.as_str(), artifact.flaky),
+        ("pass", false),
+        "{excerpt:?}"
+    );
+    assert!(room.rows().is_empty(), "{:?}", room.rows());
+    assert!(!gate::holds_briefing(&room.db, &room.goal)?);
+    Ok(())
+}
+
+/// Each run has a scratch HOME and TMPDIR of its own, as the local checks do (local.rs), so a
+/// tool that keeps its state under `~` never reads or writes the person's own home.
+#[test]
+fn a_proof_run_has_a_home_of_its_own() -> Test {
+    let script = Script::default();
+    let mut room = Room::launched(&script)?;
+    fs::write(
+        &room.python,
+        "#!/bin/sh\necho added home=${HOME:-unset} tmp=${TMPDIR:-unset}\n",
+    )?;
+    room.merge(Some("M1"), 20.0)?;
+    prove(&mut room, &script);
+    let bundle = room.proof(Milestone::M1).ok_or("no proof")?;
+    let text = bundle.artifacts[0]
+        .excerpt
+        .as_ref()
+        .map(|e| e.text.clone())
+        .unwrap_or_default();
+    assert!(
+        !text.contains("home=unset") && !text.contains("tmp=unset"),
+        "{text}"
+    );
+    Ok(())
+}

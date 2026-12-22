@@ -1,0 +1,624 @@
+//! Why a card of a running goal waits, retries or is on hold, and who acts next, on the Mock
+//! engine (DESIGN.md §25.5, §26.2). A reason that the contract does not give is not guessed, and
+//! a hold that changed never gets the answer meant for the old one.
+//!
+//! The harness is the one of `operate_running.rs`: a virtual clock and a counted wire.
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+use orch_client::{ClientError, EngineClient};
+use orch_contract::{
+    ActionKind, ActionParams as P, ActionRequest, ActionResponse, Locale, Snapshot, UxEvent,
+};
+use orch_mock::{MockEngine, scenario_dir};
+use orch_tui::{
+    i18n::ScreenText as T,
+    link::{EngineLink, LinkAccess},
+    maedeup::operate::Operate,
+};
+use ratatui::{Terminal, backend::TestBackend};
+use serde_json::{Value, json};
+use std::{
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, AtomicU8, Ordering::SeqCst},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+const LIMIT: Duration = Duration::from_secs(20);
+const OPERATE: u8 = 0;
+const STOP_ONLY: u8 = 1;
+
+#[derive(Default)]
+struct Wire {
+    /// Every call fails, as after the engine went away.
+    down: AtomicBool,
+    /// The next action reaches the engine but its answer is lost with the connection.
+    lose_answer: AtomicBool,
+    level: AtomicU8,
+}
+
+struct Client {
+    mock: Arc<Mutex<MockEngine>>,
+    wire: Arc<Wire>,
+}
+
+impl Client {
+    fn mock(&self) -> Result<MutexGuard<'_, MockEngine>, ClientError> {
+        if self.wire.down.load(SeqCst) {
+            return Err(ClientError::Offline("test".into()));
+        }
+        Ok(self.mock.lock().unwrap())
+    }
+}
+
+impl EngineClient for Client {
+    fn hello(&mut self) -> Result<String, ClientError> {
+        self.mock()?.hello()
+    }
+    fn snapshot(&mut self) -> Result<Snapshot, ClientError> {
+        self.mock()?.snapshot()
+    }
+    fn events(&mut self, seq: i64) -> Result<Vec<UxEvent>, ClientError> {
+        self.mock()?.events(seq)
+    }
+    fn act(&mut self, request: &ActionRequest) -> Result<ActionResponse, ClientError> {
+        let response = self.mock()?.act(request);
+        if self.wire.lose_answer.swap(false, SeqCst) {
+            self.wire.down.store(true, SeqCst);
+            return Err(ClientError::Offline("test".into()));
+        }
+        response
+    }
+    fn query(&mut self, name: &str, args: &Value) -> Result<Value, ClientError> {
+        self.mock()?.query(name, args)
+    }
+}
+
+struct Rig {
+    screen: Operate,
+    mock: Arc<Mutex<MockEngine>>,
+    wire: Arc<Wire>,
+    now: Instant,
+    size: (u16, u16),
+}
+
+fn scenario(name: &str) -> Value {
+    let path = scenario_dir().join(format!("{name}.json"));
+    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+}
+
+impl Rig {
+    fn start(data: &Value, seconds: f64) -> Self {
+        let mut mock = MockEngine::from_json(&data.to_string()).unwrap();
+        mock.advance(seconds).unwrap();
+        let mock = Arc::new(Mutex::new(mock));
+        let wire = Arc::new(Wire::default());
+        wire.level.store(OPERATE, SeqCst);
+        let shared = (Arc::clone(&mock), Arc::clone(&wire));
+        let now = Instant::now();
+        let screen = Operate::new(
+            move || {
+                let client = Client {
+                    mock: Arc::clone(&shared.0),
+                    wire: Arc::clone(&shared.1),
+                };
+                let mut link =
+                    EngineLink::new(client).with_access(|c| match c.wire.level.load(SeqCst) {
+                        OPERATE => LinkAccess::Operate { leased: false },
+                        STOP_ONLY => LinkAccess::StopOnly,
+                        _ => LinkAccess::ReadOnly,
+                    });
+                link.connect()?;
+                link.watch_foreground(|_| Ok(()))
+            },
+            now,
+        );
+        let mut rig = Self {
+            screen,
+            mock,
+            wire,
+            now,
+            size: (100, 50),
+        };
+        rig.until("a connection", |r| r.screen.connected());
+        rig.settle();
+        // A goal that waits for nothing starts on the home.
+        if rig.screen.open_goal().is_none() {
+            rig.key('g');
+            rig.settle();
+        }
+        rig
+    }
+
+    /// One turn of the terminal loop: take in the engine's news, then draw.
+    fn draw(&mut self) -> String {
+        self.screen.update(self.now);
+        let mut terminal = Terminal::new(TestBackend::new(self.size.0, self.size.1)).unwrap();
+        let done = terminal
+            .draw(|f| f.render_widget(&self.screen, f.area()))
+            .unwrap();
+        let (buffer, mut text) = (done.buffer, String::new());
+        for y in 0..self.size.1 {
+            let mut x = 0;
+            while x < self.size.0 {
+                let symbol = buffer[(x, y)].symbol();
+                text.push_str(symbol);
+                x += ratatui::text::Span::raw(symbol).width().max(1) as u16;
+            }
+            text.push('\n');
+        }
+        text
+    }
+
+    /// Let the shown page stay long enough for a key to act on it.
+    fn settle(&mut self) {
+        self.draw();
+        self.now += Duration::from_secs(1);
+        self.draw();
+    }
+
+    fn until(&mut self, what: &str, done: impl Fn(&Self) -> bool) {
+        let end = Instant::now() + LIMIT;
+        loop {
+            let shown = self.draw();
+            if done(self) {
+                return;
+            }
+            assert!(Instant::now() < end, "no {what}:\n{shown}");
+            self.now += Duration::from_millis(50);
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn until_shown(&mut self, text: &str) {
+        let end = Instant::now() + LIMIT;
+        while !self.draw().contains(text) {
+            assert!(Instant::now() < end, "no {text:?}:\n{}", self.draw());
+            self.now += Duration::from_millis(50);
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// Open the diagnosis of the selected hold and leave it standing.
+    fn diagnose(&mut self) {
+        self.enter();
+        self.until_shown(ko(T::Tries));
+        self.settle();
+    }
+
+    fn event(&mut self, key: KeyEvent) -> bool {
+        self.screen.handle(Event::Key(key), self.now)
+    }
+
+    fn press(&mut self, code: KeyCode) {
+        assert!(!self.event(KeyEvent::new(code, KeyModifiers::NONE)));
+    }
+
+    fn key(&mut self, c: char) {
+        self.press(KeyCode::Char(c));
+    }
+
+    fn enter(&mut self) {
+        self.press(KeyCode::Enter);
+    }
+
+    fn sent(&self) -> Vec<ActionRequest> {
+        self.mock.lock().unwrap().requests().to_vec()
+    }
+
+    fn state(&self) -> Snapshot {
+        self.mock.lock().unwrap().state().clone()
+    }
+
+    fn advance(&mut self, seconds: f64) {
+        self.mock.lock().unwrap().advance(seconds).unwrap();
+    }
+}
+
+fn ko(text: T) -> &'static str {
+    text.text(Locale::Ko)
+}
+
+fn mutate(data: &mut Value, change: &mut impl FnMut(&mut serde_json::Map<String, Value>)) {
+    match data {
+        Value::Object(map) => {
+            change(map);
+            map.values_mut().for_each(|v| mutate(v, change));
+        }
+        Value::Array(list) => list.iter_mut().for_each(|v| mutate(v, change)),
+        _ => {}
+    }
+}
+
+/// The line of the card list about this card.
+fn line(shown: &str, card: &str) -> String {
+    let from = shown.find(ko(T::CardsNow)).expect("the card list");
+    let rest = &shown[from..];
+    let at = rest
+        .find(&format!("  {card} "))
+        .unwrap_or_else(|| panic!("no {card}:\n{shown}"));
+    rest[at..].lines().next().unwrap().to_owned()
+}
+
+fn has(line: &str, texts: &[T]) {
+    for text in texts {
+        assert!(line.contains(ko(*text)), "no {text:?}: {line}");
+    }
+}
+
+#[test]
+fn each_card_says_its_state_its_reason_and_who_acts() {
+    let mut r = Rig::start(&scenario("home_running"), 0.0);
+    r.size = (200, 80);
+    let (shown, s) = (r.draw(), r.state());
+    let goal = r.screen.open_goal().map(str::to_owned);
+    let of = |state: &str| {
+        let found = s.cards.iter().find(|c| {
+            Some(c.goal_id.as_str()) == goal.as_deref()
+                && serde_json::to_value(c.state).unwrap() == json!(state)
+        });
+        found.map(|c| line(&shown, &c.card_id))
+    };
+    let mut seen = 0;
+    for (state, texts) in [
+        ("held", &[T::CardHeld, T::Why, T::YouDecide][..]),
+        ("waiting_env", &[T::CardEnv, T::SeeOnly]),
+        ("judging", &[T::CardJudging, T::NoAsk]),
+        ("waiting", &[T::CardWaiting, T::NotGiven, T::NoAsk]),
+        ("running", &[T::CardRunning, T::NoAsk]),
+    ] {
+        if let Some(line) = of(state) {
+            has(&line, texts);
+            seen += 1;
+        }
+    }
+    assert!(seen >= 3, "the scenario shows too little:\n{shown}");
+}
+
+#[test]
+fn a_reason_that_is_not_given_is_not_guessed() {
+    let mut data = scenario("home_running");
+    mutate(&mut data, &mut |map| {
+        if map.contains_key("lineage_id") && map.contains_key("activity") {
+            map.insert("activity".into(), Value::Null);
+        }
+    });
+    let engine = &mut data["snapshot"]["engine"];
+    engine["state"] = json!("paused");
+    engine["paused_reason"] = json!("something_new");
+    let mut r = Rig::start(&data, 0.0);
+    r.size = (200, 80);
+    let shown = r.draw();
+    let engine = shown.lines().find(|l| l.contains(ko(T::EnginePaused)));
+    has(engine.unwrap(), &[T::NotGiven]);
+    assert!(!shown.contains("something_new"));
+    let s = r.state();
+    let goal = r.screen.open_goal().map(str::to_owned);
+    let mut seen = 0;
+    let running = s.cards.iter().filter(|c| {
+        Some(c.goal_id.as_str()) == goal.as_deref() && c.state == orch_contract::CardState::Running
+    });
+    for card in running {
+        has(&line(&shown, &card.card_id), &[T::NotGiven]);
+        seen += 1;
+    }
+    assert!(seen > 0);
+}
+
+#[test]
+fn the_engine_names_a_lost_lease_and_a_persons_stop() {
+    let mut r = Rig::start(&scenario("recovery_lease_lost"), 0.0);
+    has(&r.draw(), &[T::EnginePaused, T::WhyLease]);
+    let mut r = Rig::start(&scenario("home_stopped"), 0.0);
+    r.size = (200, 80);
+    let shown = r.draw();
+    has(&shown, &[T::StopScope]);
+    // The stop names this card, so its reason is known and the person can lift it.
+    let stopped = line(&shown, "C00024");
+    has(&stopped, &[T::CardStopped, T::YouDecide]);
+    assert!(!stopped.contains(ko(T::NotGiven)));
+}
+
+#[test]
+fn a_retry_and_a_limit_are_told_apart_without_a_promise() {
+    for (verb, text) in [
+        ("retrying", T::DoRetry),
+        ("waiting_limit", T::DoLimit),
+        ("idle", T::DoIdle),
+    ] {
+        let mut data = scenario("home_running");
+        mutate(&mut data["snapshot"], &mut |map| {
+            if map.contains_key("tool_calls") {
+                map.insert("verb".into(), json!(verb));
+            }
+        });
+        let mut r = Rig::start(&data, 0.0);
+        r.size = (200, 80);
+        let (shown, s) = (r.draw(), r.state());
+        let goal = r.screen.open_goal().map(str::to_owned);
+        let card = s
+            .cards
+            .iter()
+            .find(|c| {
+                Some(c.goal_id.as_str()) == goal.as_deref()
+                    && c.state == orch_contract::CardState::Running
+                    && c.activity.is_some()
+            })
+            .unwrap();
+        has(&line(&shown, &card.card_id), &[text, T::NoAsk]);
+    }
+}
+
+/// `hold_blocked` with another kind of hold, and with or without its row.
+fn held(kind: &str, row: bool) -> Value {
+    let mut data = scenario("hold_blocked");
+    mutate(&mut data, &mut |map| {
+        if map.contains_key("hold_kind") {
+            map.insert("hold_kind".into(), json!(kind));
+        }
+    });
+    if !row {
+        let script = data["script"].as_array_mut().unwrap();
+        script.retain(|s| s["event"]["kind"] != "todo_upsert");
+    }
+    data
+}
+
+#[test]
+fn a_hold_without_a_row_is_still_explained_and_answers_nothing() {
+    for (kind, text) in [
+        ("card_problem", T::HeldCard),
+        ("strikes", T::HeldStrikes),
+        ("blocked", T::HeldBlocked),
+        ("infra", T::HeldInfra),
+        ("overlap", T::HeldOverlap),
+        ("human_undo", T::HeldUndo),
+        ("one_way", T::HeldOneWay),
+    ] {
+        let mut r = Rig::start(&held(kind, false), 16.0);
+        r.size = (200, 80);
+        let shown = r.draw();
+        has(&line(&shown, "C00012"), &[T::CardHeld, text, T::NoAsk]);
+        for c in ['1', '2', '3', '4', '5', 'x', 'd', 'r'] {
+            r.key(c);
+            r.settle();
+        }
+        r.enter();
+        assert!(r.sent().is_empty(), "{kind}");
+    }
+}
+
+#[test]
+fn a_decision_this_page_cannot_send_is_not_one_that_waits_here() {
+    // The only row is a package request, which the engine does not run yet.
+    let mut data = scenario("package_request_review");
+    data["responses"] = json!([]);
+    let mut mock = MockEngine::from_json(&data.to_string()).unwrap();
+    mock.play_to_end().unwrap();
+    let rows = mock.state().todo.decide_now.len();
+    assert!(rows > 0);
+    let mut r = Rig::start(&data, 60.0);
+    r.size = (200, 80);
+    let shown = r.draw();
+    has(&shown, &[T::ViewOnly, T::NothingToDecide]);
+    assert!(!shown.contains(ko(T::YouDecide)));
+    // It did not open by itself either: nothing on it waits for an answer.
+    r.press(KeyCode::Esc);
+    assert!(!r.draw().contains(ko(T::WaitDecision)));
+    assert!(r.sent().is_empty());
+}
+
+#[test]
+fn a_row_whose_only_key_names_two_actions_is_not_a_decision() {
+    let mut data = scenario("home_stopped");
+    let row = &mut data["snapshot"]["todo"]["decide_now"][0];
+    assert_eq!(row["item_id"], "resume_scope:C00024");
+    let twin = row["actions"][0].clone();
+    row["actions"].as_array_mut().unwrap().push(twin);
+    let mut r = Rig::start(&data, 0.0);
+    if r.screen.open_goal().is_none() {
+        r.key('g');
+        r.settle();
+    }
+    r.size = (200, 80);
+    let shown = r.draw();
+    has(&shown, &[T::ViewOnly, T::NothingToDecide]);
+    has(&line(&shown, "C00024"), &[T::SeeOnly]);
+    r.enter();
+    assert_eq!(r.screen.notice(), Some(T::Unsupported));
+    assert!(r.sent().is_empty());
+}
+
+#[test]
+fn only_failed_work_and_a_failed_review_look_like_the_works_failure() {
+    let mut failures = Vec::new();
+    for outcome in [
+        "succeeded",
+        "task_fail",
+        "verifier_fail",
+        "verifier_error",
+        "quota_exhausted",
+        "billing_blocked",
+        "auth_invalid",
+        "model_unavailable",
+        "harness_drift",
+        "transient",
+        "timeout_infra",
+        "superseded",
+        "commander_check_fail",
+        "resource_pressure",
+        "resource_leak",
+        "policy_block",
+        "negative_result",
+    ] {
+        let mut data = scenario("hold_blocked");
+        let attempts = data["queries"]["diagnosis"]["attempts"].as_array_mut();
+        attempts.unwrap()[0]["outcome"] = json!(outcome);
+        let mut r = Rig::start(&data, 16.0);
+        r.size = (200, 80);
+        r.diagnose();
+        let shown = r.draw();
+        let mut lines = shown.lines().map(str::trim);
+        lines.find(|line| *line == ko(T::Tries)).unwrap();
+        let first = lines.next().unwrap();
+        assert!(!first.contains(ko(T::NotGiven)), "{outcome}: {first}");
+        if first.contains('✗') {
+            failures.push(outcome);
+        }
+        assert_eq!(first.contains('✓'), outcome == "succeeded");
+    }
+    assert_eq!(failures, ["task_fail", "verifier_fail"]);
+}
+
+#[test]
+fn an_empty_part_of_a_diagnosis_is_not_shown_as_nothing_wrong() {
+    let mut data = scenario("hold_blocked");
+    let d = &mut data["queries"]["diagnosis"];
+    d["judge_notes"] = json!([]);
+    d["log_tail"] = json!([]);
+    d["diff"]["files"] = json!([]);
+    d["diff"]["truncated"] = json!(false);
+    let mut r = Rig::start(&data, 16.0);
+    r.size = (200, 80);
+    r.diagnose();
+    let shown = r.draw();
+    assert!(shown.matches(ko(T::NotGiven)).count() >= 3, "{shown}");
+}
+
+/// What happened to the hold on the page behind the person's back.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Behind {
+    Version,
+    OtherCard,
+    Gone,
+    Reconnected,
+}
+
+/// Swap the drawn hold, press every key at once, and count what the engine got.
+fn press_on_an_old_hold(behind: Behind) {
+    for code in ['1', '2', '3', '4', '5', '\n'] {
+        let mut data = scenario("hold_blocked");
+        let script = data["script"].as_array_mut().unwrap();
+        let row = script
+            .iter()
+            .find(|s| s["event"]["kind"] == "todo_upsert")
+            .unwrap()
+            .clone();
+        let mut later = vec![row.clone()];
+        match behind {
+            Behind::Version | Behind::Reconnected => {
+                later[0]["event"]["item"]["version"] = json!(2);
+            }
+            Behind::Gone | Behind::OtherCard => {
+                later[0]["event"] = json!({"kind": "todo_removed", "item_id": "unhold:C00012"});
+            }
+        }
+        if behind == Behind::OtherCard {
+            let mut other = row.clone();
+            let item = &mut other["event"]["item"];
+            item["item_id"] = json!("unhold:C00013");
+            item["target"]["id"] = json!("C00013");
+            later.push(other);
+        }
+        for mut step in later {
+            step["after_s"] = json!(30.0);
+            script.push(step);
+        }
+        let mut r = Rig::start(&data, 16.0);
+        r.diagnose();
+        if behind == Behind::Reconnected {
+            r.wire.down.store(true, SeqCst);
+            r.until("the loss", |r| !r.screen.connected());
+        }
+        r.advance(20.0);
+        // The link knows the new hold before the screen draws it.
+        thread::sleep(Duration::from_millis(550));
+        let press = |r: &mut Rig| match code {
+            '\n' => r.enter(),
+            c => r.key(c),
+        };
+        press(&mut r);
+        press(&mut r);
+        if behind == Behind::Reconnected {
+            r.wire.down.store(false, SeqCst);
+            r.until("the connection", |r| r.screen.connected());
+            press(&mut r);
+        }
+        r.draw();
+        press(&mut r);
+        assert!(r.sent().is_empty(), "{behind:?} {code:?}: {:?}", r.sent());
+    }
+}
+
+#[test]
+fn an_answer_to_an_older_version_of_a_hold_is_never_sent() {
+    press_on_an_old_hold(Behind::Version);
+}
+
+#[test]
+fn an_answer_is_never_sent_to_the_hold_of_another_card() {
+    press_on_an_old_hold(Behind::OtherCard);
+}
+
+#[test]
+fn an_answer_to_a_hold_that_is_gone_is_never_sent() {
+    press_on_an_old_hold(Behind::Gone);
+}
+
+#[test]
+fn an_answer_is_never_sent_right_after_a_reconnection() {
+    press_on_an_old_hold(Behind::Reconnected);
+}
+
+/// After the new version was read, one press sends one request, for that version.
+#[test]
+fn the_hold_that_was_read_again_gets_exactly_one_answer() {
+    let mut data = scenario("hold_blocked");
+    let script = data["script"].as_array_mut().unwrap();
+    let mut newer = script
+        .iter()
+        .find(|s| s["event"]["kind"] == "todo_upsert")
+        .unwrap()
+        .clone();
+    newer["after_s"] = json!(30.0);
+    newer["event"]["item"]["version"] = json!(2);
+    script.push(newer);
+    let mut r = Rig::start(&data, 16.0);
+    r.diagnose();
+    r.wire.down.store(true, SeqCst);
+    r.until("the loss", |r| !r.screen.connected());
+    r.advance(20.0);
+    r.wire.down.store(false, SeqCst);
+    r.until("the connection", |r| r.screen.connected());
+    r.until_shown(ko(T::Tries));
+    r.settle();
+    r.settle();
+    r.key('3');
+    r.key('3');
+    r.until_shown(ko(T::KeysDialog));
+    let sent = r.sent();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].action, ActionKind::HoldSkipCard);
+    assert_eq!(sent[0].expect.item_version, Some(2));
+    assert!(matches!(&sent[0].params, P::HoldSkipCard { card_id } if card_id == "C00012"));
+}
+
+#[test]
+fn a_confirmation_does_not_outlive_its_connection() {
+    let mut r = Rig::start(&scenario("hold_blocked"), 16.0);
+    r.diagnose();
+    r.key('3');
+    r.until_shown(ko(T::KeysDialog));
+    r.settle();
+    r.wire.down.store(true, SeqCst);
+    r.until("the loss", |r| !r.screen.connected());
+    r.enter();
+    r.wire.down.store(false, SeqCst);
+    r.until("the connection", |r| r.screen.connected());
+    r.enter();
+    r.draw();
+    r.enter();
+    let kinds: Vec<_> = r.sent().iter().map(|q| q.action).collect();
+    assert_eq!(kinds, [ActionKind::HoldSkipCard]);
+}

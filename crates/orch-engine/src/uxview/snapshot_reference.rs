@@ -171,6 +171,9 @@ fn reference_snapshot(
     let lease_lost_recovery = pause_info.is_some_and(|p| p.lease_lost)
         && engine_health.state == EngineState::Paused
         && engine_health.paused_reason.as_deref() == Some("lease_lost");
+    // A new manager goes on by itself with what the last one left (§26.6 U34); a stop or a
+    // pause has its own rows.
+    let resumed = engine_health.state == EngineState::Running;
     let has_v4 = orch_store::user_version(conn)? >= 4;
     let all = read::list_cards(conn, read::CardFilter::default())?;
     let cards: Vec<Card<'_>> = all.iter().filter_map(Card::of).collect();
@@ -213,7 +216,7 @@ fn reference_snapshot(
             meta.as_ref(),
             actual_verify_share,
             preview_ready,
-            lease_lost_recovery,
+            lease_lost_recovery || (resumed && facts.restarted_goals.contains(&g.id)),
             counts,
             facts,
             snap_briefings.latest_goal_briefings.get(&g.id).cloned(),
@@ -304,6 +307,23 @@ fn reference_snapshot(
     }
     let pending_skills = crate::skills::pending_summary(conn)?;
     let human_paused_since = pause_info.filter(|p| !p.lease_lost).map(|p| p.since);
+    let phase0 = if has_v4 {
+        match crate::phase0::session::list_active_sessions(conn, |goal_id| {
+            crate::phase0::blueprint::load_blueprint(conn, goal_id, None)
+                .ok()
+                .flatten()
+        }) {
+            Ok(sessions) => sessions
+                .into_iter()
+                .filter(|s| listed.contains(s.goal_id.as_str()))
+                .collect(),
+            Err(crate::phase0::session::SessionError::Store(e)) => return Err(e.into()),
+            Err(_) => Vec::new(),
+        }
+    } else {
+        Vec::new()
+    };
+    let phase0_rows = todo::phase0_rows(conn, &phase0, &goal_rows)?;
     let todo = todo::board(&Inputs {
         stops: &stops,
         paused_since: human_paused_since,
@@ -314,6 +334,8 @@ fn reference_snapshot(
         unread_briefings: unread_goal_briefings,
         pending_landings,
         pending_skills,
+        phase0: phase0_rows,
+        failed_proofs: todo::failed_proofs(conn, &goal_rows)?,
     });
     let count = |states: &[CardState]| {
         i64::try_from(shown.iter().filter(|c| states.contains(&c.state)).count())
@@ -327,7 +349,7 @@ fn reference_snapshot(
         held: count(&[CardState::Held]),
         waiting_human: i64::try_from(todo.decide_now.len()).unwrap_or(i64::MAX),
     };
-    let recovery = if lease_lost_recovery {
+    let recovery = if lease_lost_recovery || resumed {
         let interrupted_goals: Vec<String> = goal_rows
             .iter()
             .filter(|g| g.interrupted)
@@ -350,27 +372,11 @@ fn reference_snapshot(
             Some(RecoveryBanner {
                 goal_ids: interrupted_goals,
                 cards_left,
-                cause: "lease_lost".to_owned(),
+                cause: if resumed { "restart" } else { "lease_lost" }.to_owned(),
             })
         }
     } else {
         None
-    };
-    let phase0 = if has_v4 {
-        match crate::phase0::session::list_active_sessions(conn, |goal_id| {
-            crate::phase0::blueprint::load_blueprint(conn, goal_id, None)
-                .ok()
-                .flatten()
-        }) {
-            Ok(sessions) => sessions
-                .into_iter()
-                .filter(|s| listed.contains(s.goal_id.as_str()))
-                .collect(),
-            Err(crate::phase0::session::SessionError::Store(e)) => return Err(e.into()),
-            Err(_) => Vec::new(),
-        }
-    } else {
-        Vec::new()
     };
     let mut snap = Snapshot {
         contract_version: CONTRACT_VERSION.to_owned(),
@@ -392,7 +398,7 @@ fn reference_snapshot(
         unread_briefings: crate::uxview::briefing::unread_count(&snap_briefings.unread),
     };
     fit_wire_limit(&mut snap)?;
-    todo::stamp_board(&mut snap.todo, versions);
+    todo::stamp_board(conn, &mut snap.todo, versions)?;
     Ok(snap)
 }
 

@@ -26,6 +26,8 @@ struct Script {
     initialized: RefCell<Vec<String>>,
     stop_on_start: RefCell<Option<std::path::PathBuf>>,
     stop_on_join: RefCell<Option<std::path::PathBuf>>,
+    /// What happens while the manager collects.
+    on_join: RefCell<Option<Box<dyn FnOnce()>>>,
     /// The group each started worker reports at its start.
     start_group: Cell<Option<i64>>,
 }
@@ -65,6 +67,9 @@ impl Pool for &Script {
     }
 
     fn try_join(&mut self) -> Option<Completion> {
+        if let Some(happens) = self.on_join.take() {
+            happens();
+        }
         let done = self.done.borrow_mut().pop_front();
         if done.is_some()
             && let Some(path) = self.stop_on_join.borrow_mut().take()
@@ -2597,6 +2602,140 @@ fn answer_while_waiting(
     });
     resident.wait(std::time::Duration::from_millis(1200));
     person.join().unwrap()
+}
+
+#[test]
+fn a_full_stop_lifted_while_its_worker_still_ends_lets_the_manager_go_on() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = Registered::new();
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+    resident.serve_humans(operate()).unwrap();
+    let socket = f.paths.human_socket();
+    resident.step(&mut judge).unwrap();
+    assert_eq!(row(&f, CARD).state, "running");
+    assert!(control::write_stop_file(&f.paths.stop_request(), Fixed.now()).unwrap());
+    assert_eq!(resident.step(&mut judge).unwrap(), Step::Draining);
+    assert_eq!(read::active_stops(&f.conn).unwrap().len(), 1);
+
+    let resume = act_params("r-1", "resume", r#""resume_all:all""#, r#""scope":"all""#);
+    let asked = answer_while_waiting(&mut resident, &socket, resume);
+    ask_while_waiting(&mut resident, &socket, confirm_line("r-2", &asked));
+    assert!(read::active_stops(&f.conn).unwrap().is_empty());
+    assert!(!f.paths.stop_request().exists());
+
+    // The worker the stop had ended still has to go; its card starts anew only then.
+    assert_eq!(resident.step(&mut judge).unwrap(), Step::Idle);
+    assert!(!resident.stopping());
+    assert_eq!(pool.starts.borrow().len(), 1);
+    let result = pool.run(0, &f, Action::Killed("notes.txt", "partial\n"));
+    pool.finish(0, result);
+    for _ in 0..3 {
+        assert_ne!(resident.step(&mut judge).unwrap(), Step::Stopped);
+    }
+    assert!(read::active_stops(&f.conn).unwrap().is_empty());
+    assert_eq!(pool.starts.borrow().len(), 2);
+    assert_eq!(row(&f, CARD).state, "running");
+}
+
+/// A stop lifted in the very step that found every worker gone: the manager answered "lifted",
+/// so it stays.
+#[test]
+fn a_full_stop_lifted_as_the_manager_would_end_keeps_it() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = Registered::new();
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+    resident.serve_humans(operate()).unwrap();
+    resident.step(&mut judge).unwrap();
+    assert!(control::write_stop_file(&f.paths.stop_request(), Fixed.now()).unwrap());
+    assert_eq!(resident.step(&mut judge).unwrap(), Step::Draining);
+    let socket = f.paths.human_socket();
+    let resume = act_params("r-1", "resume", r#""resume_all:all""#, r#""scope":"all""#);
+    let asked = answer_while_waiting(&mut resident, &socket, resume);
+
+    let result = pool.run(0, &f, Action::Killed("notes.txt", "partial\n"));
+    pool.finish(0, result);
+    let lift = confirm_line("r-2", &asked);
+    let person = std::rc::Rc::new(Cell::new(None));
+    *pool.on_join.borrow_mut() = Some(Box::new({
+        let person = person.clone();
+        move || {
+            person.set(Some(std::thread::spawn(move || ask(&socket, &lift))));
+            // Asked before the manager would end; it answers after its tick.
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
+    }));
+    assert_eq!(resident.step(&mut judge).unwrap(), Step::Idle);
+    let answer = person.take().unwrap().join().unwrap();
+    assert_eq!(answer["result"]["status"], "done", "{answer}");
+    assert!(read::active_stops(&f.conn).unwrap().is_empty());
+}
+
+/// A stop pressed and lifted while a review runs has ended that review: the verifier did not
+/// fail, so it judges the change at once.
+#[test]
+fn a_review_ended_by_a_stop_that_was_lifted_meanwhile_is_no_failure() {
+    /// Its CLI ends on the stop, which the person has lifted by then.
+    struct Ended {
+        socket: std::path::PathBuf,
+        runs: usize,
+    }
+    impl orch_engine::manager::ports::LiveJudge for Ended {
+        fn try_judge(&mut self, _: Review<'_>, _: &str) -> Result<Verdict, WorkerFailure> {
+            self.runs += 1;
+            if self.runs > 1 {
+                return Ok(pass());
+            }
+            let stop = act_params("r-1", "stop", "null", r#""scope":"all""#);
+            let stopped = ask(&self.socket, &stop);
+            assert_eq!(stopped["result"]["status"], "done", "{stopped}");
+            let resume = act_params("r-2", "resume", r#""resume_all:all""#, r#""scope":"all""#);
+            let asked = ask(&self.socket, &resume);
+            let lifted = ask(&self.socket, &confirm_line("r-3", &asked));
+            assert_eq!(lifted["result"]["status"], "done", "{lifted}");
+            Err(WorkerFailure::Timeout)
+        }
+    }
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = Registered::new();
+    let pool = Script::default();
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+    resident.serve_humans(operate()).unwrap();
+    resident.step(&mut Judges::default()).unwrap();
+    pool.finish(0, pool.run(0, &f, Action::Write));
+    let mut judge = Ended {
+        socket: f.paths.human_socket(),
+        runs: 0,
+    };
+    resident.step(&mut judge).unwrap();
+    assert!(!f.paths.stop_request().exists());
+    assert!(read::active_stops(&f.conn).unwrap().is_empty());
+    let left_out = work::get_card_retry(&f.conn, CARD)
+        .unwrap()
+        .map(|r| r.judge_excluded)
+        .unwrap_or_default();
+    assert!(left_out.is_empty(), "{left_out:?}");
+    // The clock stands still: nothing had to be waited for.
+    for _ in 0..3 {
+        resident.step(&mut judge).unwrap();
+    }
+    assert_eq!(judge.runs, 2);
+    assert_ne!(row(&f, CARD).state, "judging");
 }
 
 /// A control folder whose plan applies: every offering its routes name has an alias, and
