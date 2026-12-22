@@ -1,17 +1,18 @@
 //! Home subscription with an independent emergency stop. Only the transport can renew a lease.
 //! No terminal input or draw call is required to drive this loop (DESIGN.md §27.6).
 use super::{
-    Diagnosis, EngineLink, ExitChoice, FeedbackUpdate, LinkAccess, LinkError, LivePeek, Sync,
-    feedback::FeedbackLog,
+    Diagnosis, EngineLink, ExitChoice, FeedbackUpdate, InputFrame, LinkAccess, LinkError, LivePeek,
+    ProofOpen, Sync, feedback::FeedbackLog,
 };
 use crate::state::StreamId;
 use orch_client::{ClientError, EngineClient};
 use orch_contract::{
     ActionKind, ActionParams, ActionRequest, ActionResponse, ActionStatus, ConfirmChallenge,
-    EngineState, LeaseState, RunMode, Snapshot, TodoItem,
+    EngineState, ProofBundle, RunMode, Snapshot, TodoItem,
 };
 use serde_json::Value;
 use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
@@ -30,6 +31,12 @@ enum Command {
     StopAll(String, Reply<ActionResponse>),
     Exit(StreamId, String, ExitChoice, Reply<ActionResponse>),
     Act(StreamId, Box<ActionRequest>, Reply<ActionResponse>),
+    ActOnDiagnosis {
+        displayed: Arc<Diagnosis>,
+        request_id: String,
+        params: Box<ActionParams>,
+        reply: Reply<ActionResponse>,
+    },
     Confirm {
         displayed: Option<Arc<ConfirmChallenge>>,
         request_id: String,
@@ -47,6 +54,13 @@ enum Command {
         reply: Reply<LivePeek>,
     },
     Diagnosis(Box<TodoItem>, Reply<Diagnosis>),
+    ProofOpen {
+        request_id: String,
+        state_dir: PathBuf,
+        bundle: Box<ProofBundle>,
+        artifact_id: String,
+        reply: Reply<ProofOpen>,
+    },
 }
 
 impl Command {
@@ -56,23 +70,34 @@ impl Command {
             Self::StopAll(_, reply)
             | Self::Exit(_, _, _, reply)
             | Self::Act(_, _, reply)
+            | Self::ActOnDiagnosis { reply, .. }
             | Self::Confirm { reply, .. } => drop(reply.send(Err(error))),
             Self::Query(_, _, reply) => drop(reply.send(Err(error))),
             Self::Peek { reply, .. } => drop(reply.send(Err(error))),
             Self::Diagnosis(_, reply) => drop(reply.send(Err(error))),
+            Self::ProofOpen { reply, .. } => drop(reply.send(Err(error))),
             Self::Cancel => {}
         }
     }
 
     /// A write that must not reach the engine once a later emergency stop is accepted.
     fn is_write(&self) -> bool {
-        matches!(self, Self::Act(..) | Self::Exit(..) | Self::Confirm { .. })
+        matches!(
+            self,
+            Self::Act(..)
+                | Self::ActOnDiagnosis { .. }
+                | Self::Exit(..)
+                | Self::Confirm { .. }
+                | Self::ProofOpen { .. }
+        )
     }
 
     // Confirmations are already bound to the exact displayed challenge.
     fn denied(&self, access: LinkAccess) -> bool {
         match self {
             Self::Act(_, request, _) => !access.permits(request.action),
+            Self::ActOnDiagnosis { params, .. } => !access.permits(params.action()),
+            Self::ProofOpen { .. } => !access.permits(ActionKind::ProofOpen),
             Self::Exit(..) => !access.permits(ActionKind::ExitChoice),
             Self::StopAll(..) => !access.permits(ActionKind::Stop),
             _ => false,
@@ -262,19 +287,26 @@ pub struct ForegroundFrame {
     pub snapshot: Arc<Snapshot>,
     stream: StreamId,
     access: LinkAccess,
+    input: InputFrame,
     challenge: Option<Arc<ConfirmChallenge>>,
     feedback: FeedbackLog,
 }
 
 impl ForegroundFrame {
+    /// Use with `Context::from_frame` for input on this drawing. Holding the
+    /// frame does not keep a previous subscription or permission alive.
+    pub fn input(&self) -> &InputFrame {
+        &self.input
+    }
+
     /// A read-only handshake can still supply a visible snapshot.
     pub fn writable(&self) -> bool {
-        matches!(self.access, LinkAccess::Operate { .. })
+        self.input.writable()
     }
 
     /// The emergency stop can be available even when other controls are disabled.
     pub fn can_stop(&self) -> bool {
-        self.access.permits(ActionKind::Stop)
+        self.input.can_stop()
     }
 
     /// Draw the dialog from this value. A row event can already have invalidated
@@ -304,6 +336,34 @@ pub struct ForegroundWatch {
 }
 
 impl ForegroundWatch {
+    /// Open an existing human socket on the connection task before entering
+    /// the terminal. Only the acknowledged lease on this socket is renewed.
+    #[cfg(unix)]
+    pub fn connect_socket(path: impl Into<std::path::PathBuf>) -> Result<Self, LinkError> {
+        Self::over(orch_client::SocketClient::foreground(path))
+    }
+
+    /// Operate beside the terminal that already holds the foreground lease. This
+    /// connection asks for none, so it neither renews one nor ends one when dropped.
+    #[cfg(unix)]
+    pub fn connect_beside(path: impl Into<std::path::PathBuf>) -> Result<Self, LinkError> {
+        Self::over(orch_client::SocketClient::new(path))
+    }
+
+    #[cfg(unix)]
+    fn over(client: orch_client::SocketClient) -> Result<Self, LinkError> {
+        use orch_client::{SocketAccess, SocketClient};
+        let mut link = EngineLink::new(client).with_access(|client| match client.access() {
+            Some(SocketAccess::Operate) => LinkAccess::Operate {
+                leased: client.has_lease(),
+            },
+            Some(SocketAccess::StopOnly) => LinkAccess::StopOnly,
+            _ => LinkAccess::ReadOnly,
+        });
+        link.connect()?;
+        link.watch_foreground(SocketClient::renew_lease)
+    }
+
     /// Wake the subscription task without waiting for a redraw or the next poll.
     /// The receiver reports the engine's answer, not just that the request was queued.
     /// The stop runs next, before every queued request, and is still sent if the handle is
@@ -334,6 +394,65 @@ impl ForegroundWatch {
         }
         let stream = self.latest_frame().map_err(|_| LinkError::Offline)?.stream;
         self.request(|reply| Command::Act(stream, Box::new(request), reply))
+    }
+
+    /// Admit terminal input only against the exact frame used to draw it.
+    /// Row versions and snapshot expectations still belong to the request.
+    pub fn act_from_frame(
+        &self,
+        displayed: &ForegroundFrame,
+        request: ActionRequest,
+    ) -> Result<mpsc::Receiver<Answer>, LinkError> {
+        if dedicated(&request) {
+            return Err(LinkError::InvalidAction);
+        }
+        if !displayed.access.permits(request.action) {
+            return Err(LinkError::ReadOnly);
+        }
+        self.request_from(Some(displayed), |reply| {
+            Command::Act(displayed.stream.clone(), Box::new(request), reply)
+        })
+    }
+
+    /// `EngineLink::act_on_diagnosis`, admitted like [`Self::act_from_frame`]. The link then
+    /// checks the diagnosis against its own subscription, row version and hold.
+    pub fn act_on_diagnosis(
+        &self,
+        frame: &ForegroundFrame,
+        request_id: String,
+        displayed: Arc<Diagnosis>,
+        params: ActionParams,
+    ) -> Result<mpsc::Receiver<Answer>, LinkError> {
+        if !frame.access.permits(params.action()) {
+            return Err(LinkError::ReadOnly);
+        }
+        self.request_from(Some(frame), |reply| Command::ActOnDiagnosis {
+            displayed,
+            request_id,
+            params: Box::new(params),
+            reply,
+        })
+    }
+
+    /// `EngineLink::proof_open`, admitted like [`Self::act_from_frame`]. It opens nothing here.
+    pub fn proof_open(
+        &self,
+        frame: &ForegroundFrame,
+        request_id: String,
+        state_dir: PathBuf,
+        bundle: Box<ProofBundle>,
+        artifact_id: String,
+    ) -> Result<mpsc::Receiver<Result<ProofOpen, LinkError>>, LinkError> {
+        if !frame.access.permits(ActionKind::ProofOpen) {
+            return Err(LinkError::ReadOnly);
+        }
+        self.request_from(Some(frame), |reply| Command::ProofOpen {
+            request_id,
+            state_dir,
+            bundle,
+            artifact_id,
+            reply,
+        })
     }
 
     /// `EngineLink::confirm`: the displayed challenge, once, before `now` reaches its expiry.
@@ -405,11 +524,27 @@ impl ForegroundWatch {
         &self,
         command: impl FnOnce(Reply<T>) -> Command,
     ) -> Result<mpsc::Receiver<Result<T, LinkError>>, LinkError> {
+        self.request_from(None, command)
+    }
+
+    fn request_from<T>(
+        &self,
+        displayed: Option<&ForegroundFrame>,
+        command: impl FnOnce(Reply<T>) -> Command,
+    ) -> Result<mpsc::Receiver<Result<T, LinkError>>, LinkError> {
         let (reply, answer) = mpsc::channel();
         let command = command(reply);
         // Serialize admission with publication of a restricted frame and revocation
         // of older queued writes. No engine I/O takes place under either lock.
         let latest = self.latest.lock().map_err(|_| LinkError::Protocol)?;
+        if let Some(shown) = displayed {
+            let current = latest.as_ref().map_err(|_| LinkError::Offline)?;
+            // Publication replaces the Arc even when a reconnect reuses the
+            // sequence number. Accepted stops keep their normal queue policy.
+            if !shown.can_stop() || !Arc::ptr_eq(&shown.snapshot, &current.snapshot) {
+                return Err(LinkError::InvalidAction);
+            }
+        }
         if latest
             .as_ref()
             .is_ok_and(|frame| command.denied(frame.access))
@@ -452,6 +587,7 @@ impl<C: EngineClient + Send + 'static> EngineLink<C> {
             stream: self.state.as_ref().ok_or(LinkError::Offline)?.stream_id(),
             access,
             challenge: self.pending_for(&grant).map(|p| Arc::clone(&p.challenge)),
+            input: self.input_for(access, grant, None),
             feedback: self.feedback.clone(),
         })
     }
@@ -471,6 +607,7 @@ impl<C: EngineClient + Send + 'static> EngineLink<C> {
         };
         same_challenge
             && access == shown.access
+            && shown.input.same_grant(&grant)
             && self.on_stream(&shown.stream)
             && self.snapshot().is_some_and(|s| s.seq == shown.snapshot.seq)
             && Arc::ptr_eq(&self.feedback.0, &shown.feedback.0)
@@ -498,6 +635,25 @@ impl<C: EngineClient + Send + 'static> EngineLink<C> {
                 }
                 answer(reply, self.act(&request))
             }
+            Command::ActOnDiagnosis {
+                displayed,
+                request_id,
+                params,
+                reply,
+            } => answer(
+                reply,
+                self.act_on_diagnosis(request_id, &displayed, *params),
+            ),
+            Command::ProofOpen {
+                request_id,
+                state_dir,
+                bundle,
+                artifact_id,
+                reply,
+            } => answer(
+                reply,
+                self.proof_open(request_id, &state_dir, &bundle, &artifact_id),
+            ),
             Command::Confirm {
                 displayed,
                 request_id,
@@ -679,11 +835,14 @@ impl Lease {
         }
     }
 
+    // Renew the lease this connection acknowledged (§22.3, §27.6), never the
+    // snapshot's: that one describes any terminal and predates the acknowledgement
+    // until the feed reports it. The engine answers a renewal it does not owe with
+    // an error, which ends this connection.
     fn held<C: EngineClient>(link: &EngineLink<C>) -> bool {
         matches!(link.access(), LinkAccess::Operate { leased: true })
             && link.snapshot().is_some_and(|s| {
                 s.modes.run_mode == RunMode::Foreground
-                    && s.engine.lease == LeaseState::Held
                     // A full stop suspends work, not the connection awaiting
                     // human approval to resume it (§19.4, §27.6).
                     && s.engine.state != EngineState::Offline
@@ -728,6 +887,7 @@ impl Lease {
 mod tests {
     use super::*;
     use crate::state::ScreenState;
+    use orch_contract::LeaseState;
     use orch_mock::MockEngine;
     use std::cell::Cell;
     use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -1270,15 +1430,51 @@ mod tests {
     }
 
     #[test]
-    fn no_renewal_on_release_unattended_mode_or_incompatible_version() {
-        for condition in ["released", "lost", "unattended", "wrong-version", "offline"] {
+    fn the_lease_this_connection_holds_is_renewed_before_the_feed_shows_it() {
+        // The first snapshot is read before the subscription takes the lease, and a long
+        // engine step can delay the event that reports it.
+        for shown in [LeaseState::NotUsed, LeaseState::Released, LeaseState::Lost] {
+            let mut link = connected();
+            let mut s = link.snapshot().unwrap().clone();
+            s.engine.lease = shown;
+            link.state = Some(ScreenState::new(s));
+            let start = Tick::now();
+            let mut lease = Lease::new(&link, start);
+            assert!(lease.held);
+            let calls = Cell::new(0u32);
+            assert_eq!(
+                lease.step(
+                    &mut link,
+                    &mut |_| {
+                        calls.set(calls.get() + 1);
+                        Ok(())
+                    },
+                    || start.after(PERIOD)
+                ),
+                Ok(Sync::Events(0))
+            );
+            assert_eq!(calls.get(), 1);
+            // A renewal the engine does not owe ends the connection instead of keeping it.
+            assert_eq!(
+                lease.step(
+                    &mut link,
+                    &mut |_| Err(ClientError::Protocol("conflict".into())),
+                    || start.after(PERIOD * 2)
+                ),
+                Err(LinkError::Protocol)
+            );
+            assert!(link.snapshot().is_none());
+        }
+    }
+
+    #[test]
+    fn no_renewal_in_unattended_mode_offline_or_incompatible_version() {
+        for condition in ["unattended", "wrong-version", "offline"] {
             let mut link = connected();
             let start = Tick::now();
             let mut lease = Lease::new(&link, start);
             let mut s = link.snapshot().unwrap().clone();
             match condition {
-                "released" => s.engine.lease = LeaseState::Released,
-                "lost" => s.engine.lease = LeaseState::Lost,
                 "unattended" => s.modes.run_mode = RunMode::Unattended,
                 "wrong-version" => link.compatible = false,
                 _ => s.engine.state = EngineState::Offline,
@@ -1339,11 +1535,11 @@ mod tests {
         let start = Tick::now();
         let mut lease = Lease::new(&link, start);
         let held = link.snapshot().unwrap().clone();
-        let mut released = held.clone();
-        released.engine.lease = LeaseState::Released;
-        link.state = Some(ScreenState::new(released));
+        let mut unattended = held.clone();
+        unattended.modes.run_mode = RunMode::Unattended;
+        link.state = Some(ScreenState::new(unattended));
         lease
-            .step(&mut link, &mut |_| panic!("released"), || {
+            .step(&mut link, &mut |_| panic!("unattended"), || {
                 start.after(PERIOD)
             })
             .unwrap();
