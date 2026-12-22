@@ -1362,6 +1362,8 @@ exit 1
 
 #[test]
 fn resident_foreground_lease_loss_auto_pauses_and_recovery_resume_restores_dispatch() {
+    // Long enough for a loaded machine to renew the third screen's lease in time.
+    const TTL: Duration = Duration::from_secs(2);
     let root = short_tmp("lease");
     let state_root = root.join("state");
     private_dir(&state_root);
@@ -1451,8 +1453,8 @@ fn resident_foreground_lease_loss_auto_pauses_and_recovery_resume_restores_dispa
             write_fake_pytest_python(&python);
             let mut resident =
                 Resident::open(&paths_mgr, "R1", &python, pool, &mut measure, &clock).unwrap();
-            let board = Board::reading(ctrl_mgr, Some("en_US.UTF-8".to_owned()))
-                .with_lease_ttl(Duration::from_millis(250));
+            let board =
+                Board::reading(ctrl_mgr, Some("en_US.UTF-8".to_owned())).with_lease_ttl(TTL);
             resident
                 .serve_humans_with_board(allow_all_opts(), board)
                 .unwrap();
@@ -1471,13 +1473,13 @@ fn resident_foreground_lease_loss_auto_pauses_and_recovery_resume_restores_dispa
     };
 
     // 1. First foreground screen connects and holds the real screen lease, then stops renewing
-    //    (simulating a hung/frozen foreground TUI) so the 150ms lease TTL genuinely expires.
+    //    (simulating a hung/frozen foreground TUI) so its lease genuinely expires.
     let mut link1 = connect_screen(&sock, true);
     assert!(link1.client_mut().has_lease());
 
-    // 2. Wait past the 250ms TTL so the foreground lease genuinely expires (`LeaseState::Lost`),
+    // 2. Wait past the TTL so the foreground lease genuinely expires (`LeaseState::Lost`),
     //    then enable `Resident::step` — Resident must auto-pause and block dispatching C00001.
-    thread::sleep(Duration::from_millis(340));
+    thread::sleep(TTL + Duration::from_millis(100));
     step_gate.store(true, Ordering::Release);
     drop(link1);
 
