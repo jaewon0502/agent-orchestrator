@@ -904,6 +904,11 @@ pub fn load_diagnosis(
         None if lineage.as_ref().is_some_and(|l| l.held) => HoldKind::Strikes,
         None => HoldKind::CardProblem,
     };
+    let blocked_reason = card
+        .hold_reason
+        .as_deref()
+        .and_then(|reason| reason.strip_prefix("blocked: "))
+        .map(str::to_owned);
     let strikes = lineage.as_ref().map_or(0, |l| l.strikes);
     let has_v4 = orch_store::user_version(conn)? >= 4;
     let offerings = load_offerings_map(conn)?;
@@ -975,12 +980,6 @@ pub fn load_diagnosis(
         truncated: false,
     });
     let blocked = blocked_dependents(conn, card_id)?;
-
-    let blocked_reason = card
-        .hold_reason
-        .as_deref()
-        .and_then(|reason| reason.strip_prefix("blocked: "))
-        .map(str::to_owned);
 
     let report = failure_diagnosis(DiagnosisInputs {
         card_id: card.id,
