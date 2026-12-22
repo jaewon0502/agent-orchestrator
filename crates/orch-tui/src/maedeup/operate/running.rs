@@ -19,7 +19,7 @@ use orch_contract::{
     ActionKind, ActionResult, ActionSpec, ActivityVerb, AttemptMode, CardRow, CardState,
     EngineState, Expect, FailureDiagnosis, HoldBrief, HoldKind, LeaseState, Locale, MessageKey,
     Milestone, Outcome, PlainMessageRef, PremiseReport, ProofBundle, ProofFailedRef, RouteOption,
-    RunMode, Snapshot, TodoItem, TodoKind, Urgency, ids::Kind,
+    RunMode, Snapshot, TextOrigin, TodoItem, TodoKind, Urgency, ids::Kind,
 };
 use ratatui::{crossterm::event::KeyCode, style::Color, text::Line};
 use serde_json::{Value, json};
@@ -805,8 +805,8 @@ fn engine(v: &View, out: &mut Lines) {
 }
 
 /// Each unfinished card: its state, the reason the engine gives, and whether it waits for the
-/// person. The contract has no reason for a waiting card, no time of the next attempt and no
-/// promise that a card recovers, so none is written.
+/// person. A reason is a statement, not a request: it adds no key and no decision, and nothing
+/// here promises that a card recovers.
 fn cards(v: &View, out: &mut Lines) {
     let (l, s) = (v.locale, v.snapshot);
     let open = s.cards.iter().filter(|c| {
@@ -827,7 +827,14 @@ fn cards(v: &View, out: &mut Lines) {
             labelled(l, &card.title),
             state.text(l)
         );
-        if let Some(why) = why {
+        if let Some(stall) =
+            stall(s, card).filter(|_| !matches!(why, Some(why) if why != T::NotGiven))
+        {
+            // The state may already say it, as a wait for the packages does.
+            if stall.why != state {
+                text.push_str(&format!(" · {}: {}", T::Why.text(l), stall.text(l)));
+            }
+        } else if let Some(why) = why {
             text.push_str(&format!(" · {}: {}", T::Why.text(l), why.text(l)));
             if why == T::HeldStrikes
                 && let Some(hold) = &card.hold
@@ -901,6 +908,125 @@ fn standing(s: &Snapshot, card: &CardRow) -> (T, Option<T>) {
         }
         _ => (T::NotGiven, None),
     }
+}
+
+/// Why a card that is not running does not move.
+struct Stall<'a> {
+    why: T,
+    /// The card it waits for, if the snapshot has it.
+    on: Option<&'a CardRow>,
+    seconds: Option<u64>,
+}
+
+impl Stall<'_> {
+    fn text(&self, l: Locale) -> String {
+        let mut text = self.why.text(l).to_owned();
+        if let Some(card) = self.on {
+            let title = labelled(l, &card.title);
+            text.push_str(&format!(": {} {title}", plain(&card.card_id)));
+        }
+        if let Some(seconds) = self.seconds {
+            text.push_str(&format!(" {seconds}"));
+        }
+        text
+    }
+}
+
+/// The engine's reason, which it sends as `<class>:<reason> [card id or time]` in the object of
+/// the activity. A reason that this version does not know is told by its class; anything else
+/// that does not fit the form gives none. The code itself never reaches the screen.
+fn stall<'a>(s: &'a Snapshot, card: &CardRow) -> Option<Stall<'a>> {
+    let object = card.activity.as_ref()?.object.as_ref()?;
+    if card.state == CardState::Running || object.origin != TextOrigin::Engine || object.truncated {
+        return None;
+    }
+    let (code, arg) = match object.text.split_once(' ') {
+        Some((code, arg)) => (code, Some(arg)),
+        None => (object.text.as_str(), None),
+    };
+    let (class, reason) = code.split_once(':')?;
+    let word = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_';
+    let well_formed = !reason.is_empty()
+        && reason.len() <= 64
+        && reason.bytes().all(word)
+        && arg
+            .is_none_or(|a| (1..=64).contains(&a.len()) && a.bytes().all(|b| b.is_ascii_graphic()));
+    if !well_formed {
+        return None;
+    }
+    let general = match class {
+        "environment" => T::StallEnvironment,
+        "implementation" => T::StallImplementation,
+        "card" => T::StallCard,
+        "order" => T::StallOrder,
+        "person" => T::StallPerson,
+        _ => return None,
+    };
+    let plainly = |why| Stall {
+        why,
+        on: None,
+        seconds: None,
+    };
+    let known = match (class, reason) {
+        ("environment", "retry_at") => {
+            return retry(s.at, arg?).map(|(why, seconds)| Stall {
+                why,
+                on: None,
+                seconds,
+            });
+        }
+        ("order", "dependency" | "awaits_build" | "behind") => {
+            let id = arg?;
+            return Some(Stall {
+                why: match reason {
+                    "dependency" => T::StallDependency,
+                    "awaits_build" => T::StallAwaitsBuild,
+                    _ => T::StallBehind,
+                },
+                on: s.cards.iter().find(|c| c.card_id == id),
+                seconds: None,
+            });
+        }
+        // Nothing is in its way, which explains nothing.
+        ("order", "next_step") => return None,
+        ("implementation", "held_strikes") => T::HeldStrikes,
+        ("environment", "held_infra") => T::HeldInfra,
+        ("order", "held_overlap") => T::HeldOverlap,
+        ("person", "held_human_undo") => T::HeldUndo,
+        ("person", "held_one_way") => T::HeldOneWay,
+        ("card", "held_card_problem") => T::HeldCard,
+        ("card", "held_blocked") => T::HeldBlocked,
+        ("person", "stopped") => T::WhyHuman,
+        ("person", "paused") => T::StallPaused,
+        ("order", "goal_not_active") => T::StallGoal,
+        ("order", "lineage_held") => T::StallLineage,
+        ("order", "merge_queue_full") => T::StallQueueFull,
+        ("card", "no_build") => T::StallNoBuild,
+        ("card", "unreadable") => T::StallUnreadable,
+        ("environment", "no_route") => T::StallNoRoute,
+        ("environment", "waiting_env") => T::CardEnv,
+        ("environment", "environment_check_failed") => T::StallCheck,
+        ("environment", "baseline_unusable") => T::StallBaseline,
+        ("environment", "worker_unavailable") => T::StallWorker,
+        ("environment", "admission") => T::StallAdmission,
+        _ => return Some(plainly(general)),
+    };
+    // None of these takes an argument.
+    arg.is_none().then(|| plainly(known))
+}
+
+/// The seconds until a retry, by the clock of the snapshot. A time that has passed says only
+/// that: whether the engine tried again is for the engine to report.
+fn retry(now: f64, at: &str) -> Option<(T, Option<u64>)> {
+    if at.len() > 12 || !at.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let left = (at.parse::<f64>().ok()? - now).ceil();
+    Some(if left > 0.0 {
+        (T::StallRetry, Some(left as u64))
+    } else {
+        (T::StallRetryPast, None)
+    })
 }
 
 fn doing(verb: ActivityVerb) -> T {
