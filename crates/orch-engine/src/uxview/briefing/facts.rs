@@ -770,7 +770,7 @@ mod tests {
         assert_eq!(shown.len(), 2);
         assert_eq!(shown[0].0.display, "todo list");
         assert_eq!(shown[0].2.as_deref(), Some("milk, eggs"));
-        assert_eq!(shown[1].0.display, "printf %s bread | todo add");
+        assert_eq!(shown[1].0.display, "printf 'bread' | todo add");
         assert_eq!(shown[1].1.as_deref(), Some("bread"));
         assert_eq!(shown[1].2, None);
     }
@@ -968,7 +968,7 @@ mod tests {
             lines,
             [
                 "PYTHONPATH=src:. python3 -m todo 'it'\"'\"'s two words'",
-                "printf %s 'oat milk' | todo add",
+                "printf 'oat milk' | todo add",
             ]
         );
     }
