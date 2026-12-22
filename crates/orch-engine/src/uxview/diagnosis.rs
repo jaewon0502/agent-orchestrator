@@ -29,6 +29,8 @@ pub struct DiagnosisInputs {
     pub lineage_id: String,
     pub lineage_slug: String,
     pub hold_kind: HoldKind,
+    /// What the worker of a blocked card said it lacks (`worker_status::BLOCKED_REASONS`).
+    pub blocked_reason: Option<String>,
     pub strikes: i64,
     pub attempts: Vec<AttemptBrief>,
     /// For a card without attempts that another card's strike holds: the struck attempt and its
@@ -974,11 +976,18 @@ pub fn load_diagnosis(
     });
     let blocked = blocked_dependents(conn, card_id)?;
 
+    let blocked_reason = card
+        .hold_reason
+        .as_deref()
+        .and_then(|reason| reason.strip_prefix("blocked: "))
+        .map(str::to_owned);
+
     let report = failure_diagnosis(DiagnosisInputs {
         card_id: card.id,
         lineage_id: card.lineage_id,
         lineage_slug: card.slug,
         hold_kind,
+        blocked_reason,
         strikes,
         attempts,
         lineage_cause,
@@ -1074,11 +1083,16 @@ fn build_summary(inputs: &DiagnosisInputs) -> (MessageRef, MessageRef, MessageRe
     };
     let line1 = if hold_kind == HoldKind::Blocked {
         let attempt_num = last_worker.map_or(1, |(num, _)| num);
-        msg(
-            MessageKey::DiagnosisBlockedSpecConflict,
-            &[("attempt", Scalar::Int(attempt_num))],
-            Vec::new(),
-        )
+        let key = match inputs.blocked_reason.as_deref() {
+            Some("spec_conflict") => Some(MessageKey::DiagnosisBlockedSpecConflict),
+            Some("needs_contract_change") => Some(MessageKey::DiagnosisBlockedNeedsContractChange),
+            Some("missing_subtask") => Some(MessageKey::DiagnosisBlockedMissingSubtask),
+            Some("missing_env") => Some(MessageKey::DiagnosisBlockedMissingEnv),
+            _ => None,
+        };
+        key.map_or_else(on_hold, |key| {
+            msg(key, &[("attempt", Scalar::Int(attempt_num))], Vec::new())
+        })
     } else {
         match last_worker.or(inputs.lineage_cause.as_ref().map(|(num, a)| (*num, a))) {
             Some((attempt_num, last)) => {
@@ -1247,6 +1261,7 @@ mod tests {
             lineage_id: expected.lineage_id.clone(),
             lineage_slug: expected.lineage_name.text.clone(),
             hold_kind: expected.hold_kind,
+            blocked_reason: None,
             strikes: expected.strikes,
             attempts: expected.attempts.clone(),
             lineage_cause: None,
@@ -1347,6 +1362,7 @@ mod tests {
             lineage_id: expected.lineage_id.clone(),
             lineage_slug: expected.lineage_name.text.clone(),
             hold_kind: expected.hold_kind,
+            blocked_reason: None,
             strikes: expected.strikes,
             attempts: expected.attempts.clone(),
             lineage_cause: None,
@@ -1386,6 +1402,7 @@ mod tests {
             lineage_id: expected.lineage_id.clone(),
             lineage_slug: expected.lineage_name.text.clone(),
             hold_kind: expected.hold_kind,
+            blocked_reason: Some("spec_conflict".to_owned()),
             strikes: expected.strikes,
             attempts: expected.attempts.clone(),
             lineage_cause: None,
@@ -1830,6 +1847,34 @@ mod tests {
                 names_only_the_check(same_gate, "acceptance", 2);
                 assert!(report.attempts.iter().all(|a| a.failed_tests.is_empty()));
             }
+        }
+    }
+
+    #[test]
+    fn a_blocked_hold_says_what_its_worker_lacks() {
+        let rows = Rows::new("blocked", T1);
+        rows.attempt("C00001", 1, "one");
+        for (reason, key) in [
+            ("spec_conflict", MessageKey::DiagnosisBlockedSpecConflict),
+            (
+                "needs_contract_change",
+                MessageKey::DiagnosisBlockedNeedsContractChange,
+            ),
+            (
+                "missing_subtask",
+                MessageKey::DiagnosisBlockedMissingSubtask,
+            ),
+            ("missing_env", MessageKey::DiagnosisBlockedMissingEnv),
+            // Nothing is made up for a reason that is not known.
+            ("", MessageKey::BriefItemUnhold),
+        ] {
+            rows.conn
+                .execute(
+                    "UPDATE cards SET hold_reason = ?1",
+                    [format!("blocked: {reason}")],
+                )
+                .unwrap();
+            assert_eq!(rows.load("C00001").summary.0.key, key, "{reason}");
         }
     }
 
