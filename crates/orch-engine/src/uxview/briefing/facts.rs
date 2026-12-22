@@ -4,9 +4,13 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use orch_contract::{CliBlock, LimitDelta, ModelUsage, OutputBlock, ProofKind, TrustedBase};
+use orch_contract::{
+    CliBlock, LimitDelta, ModelUsage, OutputBlock, ProofKind, ProofPath, TrustedBase,
+};
 use orch_store::{Connection, StoreError, read, v4};
+use serde_json::Value;
 
+use crate::pasted;
 use crate::phase0::gate;
 use crate::router::same_model;
 
@@ -28,6 +32,9 @@ type Offerings = HashMap<String, Offering>;
 struct Run {
     offering: String,
     served: Option<String>,
+    /// The vendor and model the attempt itself recorded when it started. An alias can be
+    /// pointed at another model later.
+    asked: Option<(String, String)>,
     judged: bool,
 }
 
@@ -48,7 +55,8 @@ fn offerings(conn: &Connection) -> Result<Offerings, StoreError> {
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
-/// The work of one goal, or with no goal the work that overlaps `from..=to`.
+/// The work of one goal, or with no goal the work that overlaps `from..=to`. A person's own
+/// fix is an attempt row but no model's work.
 fn runs(
     conn: &Connection,
     goal_id: Option<&str>,
@@ -56,12 +64,14 @@ fn runs(
     to: f64,
 ) -> Result<Vec<Run>, StoreError> {
     let mut stmt = conn.prepare(
-        "SELECT a.offering_id, a.served_model, 0 FROM attempts a \
+        "SELECT a.offering_id, a.served_model, k.value, 0 FROM attempts a \
          JOIN cards c ON c.id = a.card_id \
-         WHERE (?1 IS NULL AND a.started_at <= ?3 AND COALESCE(a.ended_at, ?3) >= ?2) \
-            OR c.goal_id = ?1 \
+         LEFT JOIN kv k ON k.key = 'attempt:' || a.id || ':builder' \
+         WHERE a.host_id != 'human' \
+           AND ((?1 IS NULL AND a.started_at <= ?3 AND COALESCE(a.ended_at, ?3) >= ?2) \
+                OR c.goal_id = ?1) \
          UNION ALL \
-         SELECT v.verifier_offering, v.served_model, 1 FROM verdicts v \
+         SELECT v.verifier_offering, v.served_model, NULL, 1 FROM verdicts v \
          JOIN cards c ON c.id = v.card_id \
          WHERE (?1 IS NULL AND v.created_at BETWEEN ?2 AND ?3) OR c.goal_id = ?1",
     )?;
@@ -71,10 +81,23 @@ fn runs(
             served: r
                 .get::<_, Option<String>>(1)?
                 .filter(|s| !s.trim().is_empty()),
-            judged: r.get(2)?,
+            asked: r
+                .get::<_, Option<String>>(2)?
+                .and_then(|text| recorded(&text)),
+            judged: r.get(3)?,
         })
     })?;
     Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// The vendor and model of an `attempt:<id>:builder` record.
+fn recorded(text: &str) -> Option<(String, String)> {
+    let value: Value = serde_json::from_str(text).ok()?;
+    let field = |name: &str| value[name].as_str().filter(|s| !s.trim().is_empty());
+    Some((
+        field("model_vendor")?.to_owned(),
+        field("model")?.to_owned(),
+    ))
 }
 
 /// The company of the model that answered. Empty when the records do not say: a served model
@@ -82,8 +105,14 @@ fn runs(
 fn vendor_of(run: &Run, offerings: &Offerings) -> String {
     let asked = offerings.get(&run.offering);
     let Some(served) = run.served.as_deref() else {
-        return asked.map(|o| o.vendor.clone()).unwrap_or_default();
+        return match &run.asked {
+            Some((vendor, _)) => vendor.clone(),
+            None => asked.map(|o| o.vendor.clone()).unwrap_or_default(),
+        };
     };
+    if let Some((vendor, _)) = run.asked.as_ref().filter(|(_, m)| same_model(m, served)) {
+        return vendor.clone();
+    }
     let matches = |o: &&Offering| !o.model.is_empty() && same_model(&o.model, served);
     if let Some(o) = asked.filter(matches) {
         return o.vendor.clone();
@@ -99,10 +128,13 @@ fn vendor_of(run: &Run, offerings: &Offerings) -> String {
     }
 }
 
-/// The served model when the CLI reported it, else the configured name of the one asked for.
+/// The served model when the CLI reported it, else the name of the one asked for.
 fn label_of(run: &Run, offerings: &Offerings) -> String {
     if let Some(served) = &run.served {
         return served.clone();
+    }
+    if let Some((_, model)) = &run.asked {
+        return model.clone();
     }
     offerings
         .get(&run.offering)
@@ -117,8 +149,21 @@ fn label_of(run: &Run, offerings: &Offerings) -> String {
 
 fn models(runs: &[Run], offerings: &Offerings) -> Vec<ModelUsage> {
     let mut by_model: BTreeMap<(String, String), ModelUsage> = BTreeMap::new();
+    let served: BTreeSet<(&str, String)> = runs
+        .iter()
+        .filter_map(|r| Some((r.served.as_deref()?, vendor_of(r, offerings))))
+        .collect();
     for run in runs {
-        let (label, vendor) = (label_of(run, offerings), vendor_of(run, offerings));
+        let (mut label, vendor) = (label_of(run, offerings), vendor_of(run, offerings));
+        // A run that reported no model joins the line of the one model it can have been.
+        if run.served.is_none() {
+            let mut alike = served
+                .iter()
+                .filter(|(s, v)| *v == vendor && same_model(&label, s));
+            if let (Some((only, _)), None) = (alike.next(), alike.next()) {
+                label = (*only).to_owned();
+            }
+        }
         let usage = by_model
             .entry((label.clone(), vendor.clone()))
             .or_insert(ModelUsage {
@@ -203,15 +248,61 @@ pub(super) fn work(
     Ok((models(&runs, &offerings), limits))
 }
 
+/// The companies of the judges whose PASS counted: one that can open the merge gate, on the
+/// work of a card that was kept. A PASS on work that was done again afterwards did not count.
+fn judges(
+    conn: &Connection,
+    goal_id: &str,
+    offerings: &Offerings,
+) -> Result<Vec<String>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT v.card_id, v.attempt_id, v.verifier_offering, v.served_model FROM verdicts v \
+         JOIN cards c ON c.id = v.card_id \
+         WHERE c.goal_id = ?1 AND c.state != 'cancelled' AND v.verdict = 'PASS' \
+           AND v.diversity != 'same_model_fresh' \
+         ORDER BY v.created_at, v.rowid",
+    )?;
+    let rows = stmt.query_map([goal_id], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            Run {
+                offering: r.get(2)?,
+                served: r
+                    .get::<_, Option<String>>(3)?
+                    .filter(|s| !s.trim().is_empty()),
+                asked: None,
+                judged: true,
+            },
+        ))
+    })?;
+    let passes: Vec<_> = rows.collect::<Result<_, _>>()?;
+    let last: HashMap<&str, &str> = passes
+        .iter()
+        .map(|(card, attempt, _)| (card.as_str(), attempt.as_str()))
+        .collect();
+    let vendors: BTreeSet<String> = passes
+        .iter()
+        .filter(|(card, attempt, _)| last.get(card.as_str()) == Some(&attempt.as_str()))
+        .map(|(_, _, run)| vendor_of(run, offerings))
+        .filter(|v| !v.is_empty())
+        .collect();
+    Ok(vendors.into_iter().collect())
+}
+
 /// The pinned tests the goal's cards had to pass, and who judged them. `None` when the goal
 /// pinned none. Which checks ran and what was stubbed are not recorded, so both stay empty.
 pub(super) fn trusted_base(
     conn: &Connection,
     goal_id: &str,
 ) -> Result<Option<TrustedBase>, StoreError> {
-    let cards: Vec<read::CardRow> = read::list_cards(conn, read::CardFilter::default())?
+    let of_goal = read::CardFilter {
+        goal_id: Some(goal_id),
+        ..Default::default()
+    };
+    let cards: Vec<read::CardRow> = read::list_cards(conn, of_goal)?
         .into_iter()
-        .filter(|c| c.goal_id == goal_id && c.state != "cancelled")
+        .filter(|c| c.state != "cancelled")
         .collect();
     let pins: HashMap<&str, &str> = cards
         .iter()
@@ -235,37 +326,32 @@ pub(super) fn trusted_base(
     if tests.is_empty() {
         return Ok(None);
     }
-    let offerings = offerings(conn)?;
-    let judge_vendors: BTreeSet<String> = runs(conn, Some(goal_id), 0.0, 0.0)?
-        .iter()
-        .filter(|r| r.judged)
-        .map(|r| vendor_of(r, &offerings))
-        .filter(|v| !v.is_empty())
-        .collect();
     Ok(Some(TrustedBase {
         acceptance_ref: refs.into_iter().collect::<Vec<_>>().join(", "),
         acceptance_count: i64::try_from(tests.len()).unwrap_or(i64::MAX),
         checks: Vec::new(),
-        judge_vendors: judge_vendors.into_iter().collect(),
+        judge_vendors: judges(conn, goal_id, &offerings(conn)?)?,
         stubs_assumptions: Vec::new(),
     }))
 }
 
-/// The commands the plan proves the result with, each once. A web address is not recorded
-/// anywhere, so there is no web block to fill.
+/// The commands the plan shows the result works with, each once, as lines that run when
+/// pasted. A step that is meant to fail or be cancelled is no way to try the result. A web
+/// address is not recorded anywhere, so there is no web block to fill.
 pub(super) fn outputs(conn: &Connection, goal_id: &str) -> Result<Vec<OutputBlock>, StoreError> {
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
     for step in gate::steps(conn, goal_id)?.into_iter().flat_map(|(_, s)| s) {
-        if step.kind != ProofKind::CliTranscript {
+        if step.kind != ProofKind::CliTranscript || step.path != ProofPath::Success {
             continue;
         }
-        let Some(run) = step.command else {
+        let Some(mut run) = step.command else {
             continue;
         };
         if !seen.insert((run.argv.clone(), step.stdin.clone())) {
             continue;
         }
+        run.display = pasted::line(&run, step.stdin.as_deref());
         let expect = step.expect.stdout_contains.join(", ");
         out.push(OutputBlock::CliBlock(CliBlock {
             run,
@@ -279,8 +365,8 @@ pub(super) fn outputs(conn: &Connection, goal_id: &str) -> Result<Vec<OutputBloc
 #[cfg(test)]
 mod tests {
     use orch_contract::{
-        Blueprint, CommandSpec, LimitDelta, ModelUsage, OutputBlock, ProofKind, ProofStep,
-        TrustedBase,
+        Blueprint, CommandSpec, EnvVar, LimitDelta, ModelUsage, OutputBlock, ProofKind, ProofPath,
+        ProofStep, TrustedBase,
     };
     use orch_store::{Connection, v4};
     use serde_json::{Value, json};
@@ -390,6 +476,25 @@ mod tests {
              base_sha, start_tree, started_at, ended_at, counts_as_failure, served_model) \
              VALUES (?1, ?2, 'L1', 'build', ?3, 'local', 'b', 't', ?4, ?5, 0, ?6)",
             (id, card, offering, started_at, ended_at, served),
+        )
+        .unwrap();
+    }
+
+    fn judged(
+        conn: &Connection,
+        id: &str,
+        (card, attempt): (&str, &str),
+        offering: &str,
+        verdict: &str,
+        diversity: &str,
+        at: f64,
+    ) {
+        conn.execute(
+            "INSERT INTO verdicts (id, card_id, attempt_id, head_sha, patch_id, diff_sha256, \
+             verifier_offering, served_model, diversity, rubric_version, verdict, findings, \
+             repro_tests, cost_usd, created_at) \
+             VALUES (?1, ?2, ?3, 'h', 'p', 'd', ?4, NULL, ?5, 'v1', ?6, '[]', '[]', NULL, ?7)",
+            (id, card, attempt, offering, diversity, verdict, at),
         )
         .unwrap();
     }
@@ -665,8 +770,206 @@ mod tests {
         assert_eq!(shown.len(), 2);
         assert_eq!(shown[0].0.display, "todo list");
         assert_eq!(shown[0].2.as_deref(), Some("milk, eggs"));
-        assert_eq!(shown[1].0.display, "todo add");
+        assert_eq!(shown[1].0.display, "printf %s bread | todo add");
         assert_eq!(shown[1].1.as_deref(), Some("bread"));
         assert_eq!(shown[1].2, None);
+    }
+
+    #[test]
+    fn a_persons_own_fix_is_not_a_model() {
+        let (_dir, mut conn) = setup();
+        attempt(&conn, "A1", "C00002", "claude-sonnet", None);
+        attempt(&conn, "A2", "C00002", "human", None);
+        conn.execute("UPDATE attempts SET host_id = 'human' WHERE id = 'A2'", [])
+            .unwrap();
+
+        assert_eq!(
+            goal_done(&mut conn).stats.models,
+            vec![usage("sonnet", "anthropic", (1, 0), false)]
+        );
+    }
+
+    #[test]
+    fn an_attempt_without_a_served_model_joins_its_models_line() {
+        let (_dir, mut conn) = setup();
+        attempt(
+            &conn,
+            "A1",
+            "C00002",
+            "claude-sonnet",
+            Some("claude-sonnet-5-1"),
+        );
+        attempt(&conn, "A2", "C00002", "claude-sonnet", None);
+
+        assert_eq!(
+            goal_done(&mut conn).stats.models,
+            vec![usage("claude-sonnet-5-1", "anthropic", (2, 0), false)]
+        );
+    }
+
+    #[test]
+    fn an_attempt_keeps_the_model_it_asked_for_when_its_alias_moves() {
+        let (_dir, mut conn) = setup();
+        attempt(&conn, "A1", "C00002", "claude-sonnet", None);
+        orch_store::write(&mut conn, |tx| {
+            orch_store::write::kv_set(
+                tx,
+                "attempt:A1:builder",
+                &json!({"model_vendor": "anthropic", "model": "opus"}),
+                NOW - 150.0,
+            )?;
+            tx.execute(
+                "UPDATE offerings SET model = 'gemini-flash', model_vendor = 'google' \
+                 WHERE id = 'claude-sonnet'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        assert_eq!(
+            goal_done(&mut conn).stats.models,
+            vec![usage("opus", "anthropic", (1, 0), false)]
+        );
+    }
+
+    #[test]
+    fn only_a_pass_that_counted_puts_a_judge_in_the_trusted_base() {
+        let (_dir, mut conn) = setup();
+        conn.execute(
+            "INSERT INTO offerings (id, harness, route, model_alias, model, effort, \
+             model_vendor, limit_owner, in_config, disabled, disabled_reason, updated_at) \
+             VALUES ('codex-gpt', 'h', 'r', '', 'gpt', NULL, 'openai', 'openai:main', 1, 0, \
+             NULL, 1)",
+            [],
+        )
+        .unwrap();
+        attempt(&conn, "A1", "C00002", "claude-sonnet", None);
+        attempt_at(
+            &conn,
+            "A2",
+            "C00002",
+            "claude-sonnet",
+            None,
+            (NOW - 110.0, NOW - 90.0),
+        );
+        // A rejection, a PASS on work that was then redone, and a PASS that opens no gate.
+        judged(
+            &conn,
+            "V1",
+            ("C00002", "A1"),
+            "gemini-pro",
+            "FAIL",
+            "cross_vendor",
+            NOW - 118.0,
+        );
+        judged(
+            &conn,
+            "V2",
+            ("C00002", "A1"),
+            "gemini-pro",
+            "PASS",
+            "cross_vendor",
+            NOW - 115.0,
+        );
+        judged(
+            &conn,
+            "V3",
+            ("C00002", "A2"),
+            "codex-gpt",
+            "PASS",
+            "cross_vendor",
+            NOW - 80.0,
+        );
+        judged(
+            &conn,
+            "V4",
+            ("C00002", "A2"),
+            "claude-sonnet",
+            "PASS",
+            "same_model_fresh",
+            NOW - 85.0,
+        );
+        // A PASS on a card that was cancelled afterwards.
+        orch_store::write(&mut conn, |tx| {
+            tx.execute(
+                "INSERT INTO cards (id, goal_id, repo_id, lineage_id, slug, kind, spec, state, \
+                 created_at, updated_at) \
+                 VALUES ('C00003', 'G3', 'R1', 'L1', 'dropped', 'build', '{}', 'cancelled', 1, 1)",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        attempt(&conn, "A3", "C00003", "claude-sonnet", None);
+        judged(
+            &conn,
+            "V5",
+            ("C00003", "A3"),
+            "gemini-pro",
+            "PASS",
+            "cross_vendor",
+            NOW - 70.0,
+        );
+
+        let base = goal_done(&mut conn).trusted_base.expect("pinned tests");
+
+        assert_eq!(base.judge_vendors, ["openai"]);
+    }
+
+    #[test]
+    fn an_unreadable_card_of_another_goal_costs_no_briefing() {
+        let (_dir, mut conn) = setup();
+        worked_and_judged(&conn);
+        orch_store::write(&mut conn, |tx| {
+            tx.execute_batch(
+                "INSERT INTO goals (id, repo_id, prompt, state, allowed_effects, created_at, \
+                     updated_at) VALUES ('G9', 'R1', 'old', 'done', '[]', 1, 1);
+                 INSERT INTO cards (id, goal_id, repo_id, lineage_id, slug, kind, spec, state, \
+                     created_at, updated_at) \
+                     VALUES ('C00009', 'G9', 'R1', 'L1', 'old', 'build', 'not json', 'merged', 1, 1);",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        assert!(goal_done(&mut conn).trusted_base.is_some());
+    }
+
+    #[test]
+    fn outputs_offer_only_success_paths_as_lines_that_run_when_pasted() {
+        let (_dir, mut conn) = setup();
+        let mut error = cli_step("p1", &["todo", "add", ""], None, &[]);
+        error.path = ProofPath::Error;
+        error.expect.exit_code = Some(2);
+        let mut quoted = cli_step(
+            "p2",
+            &["python3", "-m", "todo", "it's two words"],
+            None,
+            &[],
+        );
+        quoted.command.as_mut().unwrap().env = vec![EnvVar {
+            name: "PYTHONPATH".to_owned(),
+            value: "src:.".to_owned(),
+        }];
+        let fed = cli_step("p3", &["todo", "add"], Some("oat milk"), &[]);
+        save_blueprint(&mut conn, &blueprint_with(vec![error, quoted, fed])).unwrap();
+
+        let lines: Vec<String> = goal_done(&mut conn)
+            .outputs
+            .into_iter()
+            .map(|block| match block {
+                OutputBlock::CliBlock(c) => c.run.display,
+                other => panic!("only commands have a stored source: {other:?}"),
+            })
+            .collect();
+
+        assert_eq!(
+            lines,
+            [
+                "PYTHONPATH=src:. python3 -m todo 'it'\"'\"'s two words'",
+                "printf %s 'oat milk' | todo add",
+            ]
+        );
     }
 }

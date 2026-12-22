@@ -11,7 +11,9 @@ use serde_json::Value;
 use super::ports::Work;
 use super::rules::build_cards_of;
 use super::worker_status::{BLOCKED_REASONS, clean_text};
+// For display: the manager always runs the actual argv directly.
 use crate::model::{Card, CardKind, kind_str};
+use crate::pasted::join as command;
 use crate::protected::glob_covers;
 use crate::pystr::{py_rstrip, py_strip};
 use crate::redact::redact;
@@ -58,24 +60,6 @@ fn cut(text: &str, limit: usize) -> String {
         "{}\n… ({omitted} characters omitted)",
         py_rstrip(&text[..at])
     )
-}
-
-// shlex.join for display. The manager always runs the actual argv directly.
-fn command(argv: &[String]) -> String {
-    argv.iter()
-        .map(|arg| {
-            if !arg.is_empty()
-                && arg
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"_@%+=:,./-".contains(&b))
-            {
-                arg.clone()
-            } else {
-                format!("'{}'", arg.replace('\'', "'\"'\"'"))
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
 }
 
 /// A shared test card has one pin but each build gets only its own tests
