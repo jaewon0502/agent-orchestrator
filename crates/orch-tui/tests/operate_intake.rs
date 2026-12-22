@@ -1,0 +1,245 @@
+//! Writing a new goal, the way back from its questions, and the choice of a playbook
+//! (DESIGN.md §25.1, §25.2). What reaches the engine is counted, not only what is shown.
+#[path = "support/operate.rs"]
+mod rig;
+
+use crossterm::event::{Event, KeyCode};
+use orch_contract::{ActionKind, ActionParams, GoalPhase, PlaybookKind};
+use orch_tui::i18n::ScreenText as T;
+use rig::*;
+use serde_json::json;
+use std::sync::atomic::Ordering::SeqCst;
+
+/// The home of a folder without goals.
+fn empty_home(kind: &str) -> Rig {
+    let mut data = scenario("s0_plain_folder");
+    data["queries"]["folder"]["kind"] = json!(kind);
+    Rig::start(&data, 0.0, OPERATE)
+}
+
+fn write(r: &mut Rig, text: &str) {
+    r.key('/');
+    for c in text.chars() {
+        r.key(c);
+    }
+    r.settle();
+    let end = std::time::Instant::now() + LIMIT;
+    while r.draw().contains(ko(T::Loading)) {
+        assert!(std::time::Instant::now() < end);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    r.settle();
+}
+
+fn started(r: &Rig) -> Vec<(String, String)> {
+    let start = |p: &ActionParams| match p {
+        ActionParams::Phase0Start {
+            text,
+            folder_choice,
+            attachments,
+            approval_mode: None,
+        } if attachments.is_empty() => (text.clone(), folder_choice.clone()),
+        other => panic!("{other:?}"),
+    };
+    r.sent().iter().map(|q| start(&q.params)).collect()
+}
+
+#[test]
+fn a_sentence_starts_a_goal_and_its_page_opens() {
+    for kind in ["empty", "git"] {
+        let mut r = empty_home(kind);
+        assert_eq!(r.screen.open_goal(), None);
+        write(&mut r, "메모 앱에 검색");
+        for _ in 0..5 {
+            r.enter();
+            r.draw();
+        }
+        r.until("the goal", |r| r.screen.open_goal() == Some("G1"));
+        r.settle();
+        assert_eq!(started(&r), [("메모 앱에 검색".into(), "here".into())]);
+        assert!(!r.screen.busy());
+        assert_eq!(r.phase(), GoalPhase::Blueprint);
+    }
+}
+
+#[test]
+fn a_plain_folder_is_changed_only_after_a_choice() {
+    for (key, choice) in [('1', "git_init"), ('2', "subdir")] {
+        let mut r = empty_home("plain");
+        write(&mut r, "검색");
+        r.enter();
+        let shown = r.draw();
+        assert!(shown.contains(ko(T::PickInit)) && shown.contains(ko(T::PickSubfolder)));
+        // Pressed before the question could be read, and a key that is no answer.
+        r.key(key);
+        r.enter();
+        assert!(r.none_sent());
+        r.settle();
+        r.key(key);
+        r.key(key);
+        r.until("the goal", |r| r.screen.open_goal() == Some("G1"));
+        assert_eq!(started(&r), [("검색".into(), choice.into())]);
+    }
+}
+
+#[test]
+fn leaving_the_form_sends_nothing() {
+    // From the sentence.
+    let mut r = empty_home("git");
+    write(&mut r, "x");
+    r.press(KeyCode::Esc);
+    assert_eq!(r.screen.notice(), Some(T::Cancelled));
+    assert!(!r.draw().contains(ko(T::NewGoal).trim_start()) || r.screen.cursor().is_none());
+    r.settle();
+    r.enter();
+    assert!(r.none_sent());
+
+    // Back from the choice of a folder the sentence is still there; 3 gives up.
+    let mut r = empty_home("plain");
+    write(&mut r, "keep me");
+    r.enter();
+    r.settle();
+    r.press(KeyCode::Esc);
+    assert!(r.draw().contains("keep me") && r.screen.cursor().is_some());
+    r.settle();
+    r.enter();
+    r.settle();
+    r.key('3');
+    assert_eq!(r.screen.notice(), Some(T::Cancelled));
+    r.settle();
+    assert!(r.none_sent());
+}
+
+#[test]
+fn an_empty_or_secret_sentence_and_a_refused_folder_start_nothing() {
+    let mut r = empty_home("git");
+    write(&mut r, "  ");
+    r.enter();
+    assert_eq!(r.screen.notice(), Some(T::Empty));
+    r.settle();
+    let secret = format!("use sk-ant-{}", "a1B2".repeat(10));
+    assert!(!r.screen.handle(Event::Paste(secret.clone()), r.now));
+    assert_eq!(r.screen.notice(), Some(T::Masked));
+    r.enter();
+    r.until("the goal", |r| r.screen.open_goal().is_some());
+    let sent = started(&r);
+    assert!(sent.len() == 1 && !sent[0].0.contains("a1B2a1B2"));
+
+    let mut r = empty_home("refused");
+    write(&mut r, "x");
+    assert!(r.draw().contains(ko(T::FolderRefused)));
+    r.enter();
+    assert_eq!(r.screen.notice(), Some(T::FolderRefused));
+    assert!(r.none_sent());
+}
+
+#[test]
+fn a_lost_start_is_unknown_and_the_goal_is_not_started_twice() {
+    let mut r = empty_home("git");
+    write(&mut r, "once");
+    r.wire.lose_answer.store(true, SeqCst);
+    r.enter();
+    r.until("loss", |r| !r.screen.connected());
+    assert_eq!(r.screen.notice(), Some(T::Unknown));
+    r.enter();
+    r.wire.down.store(false, SeqCst);
+    r.until("reconnection", |r| r.screen.connected());
+    r.settle();
+    assert_eq!(started(&r).len(), 1);
+    // The sentence stays, next to the notice that the first try may have worked.
+    assert!(r.draw().contains("once") && r.draw().contains(ko(T::Unknown)));
+}
+
+#[test]
+fn without_permission_there_is_no_form() {
+    for level in [READ_ONLY, STOP_ONLY] {
+        let mut r = Rig::start(&scenario("s0_plain_folder"), 0.0, level);
+        r.key('/');
+        assert_eq!(r.screen.notice(), Some(T::NoRights));
+        assert!(r.screen.cursor().is_none() && r.none_sent());
+    }
+}
+
+#[test]
+fn a_refused_start_keeps_the_sentence() {
+    let mut data = scenario("s0_plain_folder");
+    data["queries"]["folder"]["kind"] = json!("git");
+    data["responses"][0]["response"] = json!({"request_id": "", "status": "rejected",
+        "error": {"code": "bad_request",
+            "message": {"key": "error.bad_request", "args": {}, "text_args": {}}}});
+    data["responses"][0]["events"] = json!([]);
+    let mut r = Rig::start(&data, 0.0, OPERATE);
+    write(&mut r, "again");
+    r.enter();
+    r.idle();
+    assert_eq!(r.screen.notice(), Some(T::Rejected));
+    assert!(r.draw().contains("again"));
+    assert_eq!(started(&r).len(), 1);
+}
+
+#[test]
+fn esc_leads_from_the_questions_to_the_sentence_and_enter_back() {
+    let mut r = Rig::load("s0_three_questions", 5.0);
+    r.press(KeyCode::Esc);
+    let shown = r.draw();
+    assert!(shown.contains(ko(T::InputStage)) && !shown.contains(ko(T::AiDecides)));
+    // Answer keys mean nothing here.
+    r.settle();
+    for c in ['1', '4', 's'] {
+        r.key(c);
+    }
+    assert!(r.none_sent() && r.screen.cursor().is_none());
+    r.enter();
+    assert!(r.draw().contains(ko(T::AiDecides)));
+    r.key('g');
+    assert_eq!(r.screen.open_goal(), None);
+    assert!(r.none_sent());
+}
+
+#[test]
+fn a_new_playbook_makes_a_version_that_needs_its_own_approval() {
+    let mut r = Rig::load("s1_playbook_auto", 7.0);
+    r.key('k');
+    assert!(r.draw().contains(ko(T::PickPlaybook)));
+    r.settle();
+    r.enter();
+    r.press(KeyCode::Esc);
+    assert!(r.none_sent());
+    r.settle();
+    r.key('k');
+    r.settle();
+    let current = r.mock.lock().unwrap().state().phase0[0]
+        .blueprint
+        .as_ref()
+        .map(|b| b.playbook);
+    let at = |k| PlaybookKind::ALL.iter().position(|p| *p == k).unwrap() as u32;
+    let same = char::from_digit(at(current.unwrap()) + 1, 10).unwrap();
+    r.key(same);
+    assert_eq!(r.screen.notice(), Some(T::SamePlaybook));
+    assert!(r.none_sent());
+    let other = PlaybookKind::ALL
+        .into_iter()
+        .find(|k| Some(*k) != current)
+        .unwrap();
+    // The engine takes the change, and the new version is late: v1 is still on the screen.
+    r.wire.hold_events.store(true, SeqCst);
+    r.key(char::from_digit(at(other) + 1, 10).unwrap());
+    r.until("answer", |r| r.screen.notice() == Some(T::Done));
+    r.settle();
+    r.enter();
+    assert!(r.screen.busy());
+    r.wire.hold_events.store(false, SeqCst);
+    r.idle();
+    let sent = r.sent();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(
+        sent[0].params,
+        ActionParams::BlueprintSetPlaybook { playbook: other }
+    );
+    assert_eq!(sent[0].expect.blueprint.as_ref().unwrap().version, 1);
+    r.enter();
+    r.idle();
+    let sent = r.sent();
+    assert_eq!(sent[1].action(), ActionKind::BlueprintConfirm);
+    assert_eq!(sent[1].expect.blueprint.as_ref().unwrap().version, 2);
+}
