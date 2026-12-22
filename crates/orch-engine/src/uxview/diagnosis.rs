@@ -14,12 +14,13 @@ use orch_contract::{
     Outcome, ParamSpec, PlainMessageRef, PremiseReport, RouteOption, Scalar, TextOrigin,
     VerdictValue,
 };
-use orch_store::read::{self, CardFilter};
-use orch_store::{Connection, StoreError};
+use orch_store::read::{self, AttemptRow, CardFilter, CardRow};
+use orch_store::{Connection, StoreError, work};
 use serde_json::Value;
 
 use super::shown;
 use crate::diff::valid_relative_path;
+use crate::manager::pytest_collect::path_args;
 
 /// Inputs needed to synthesize one [`FailureDiagnosis`] for a held card.
 #[derive(Clone, Debug)]
@@ -28,8 +29,13 @@ pub struct DiagnosisInputs {
     pub lineage_id: String,
     pub lineage_slug: String,
     pub hold_kind: HoldKind,
+    /// What the worker of a blocked card said it lacks (`worker_status::BLOCKED_REASONS`).
+    pub blocked_reason: Option<String>,
     pub strikes: i64,
     pub attempts: Vec<AttemptBrief>,
+    /// For a card without attempts that another card's strike holds: the struck attempt and its
+    /// number on that card.
+    pub lineage_cause: Option<(i64, AttemptBrief)>,
     /// Primary judge finding category per `attempt_id` (e.g., `"missing_error_handling"`),
     /// used by `detect_same_gate` (U54) because `AttemptBrief` does not carry finding categories.
     pub verdict_finding_kinds: BTreeMap<String, String>,
@@ -110,53 +116,33 @@ pub fn detect_same_gate(
         return None;
     }
     if let Some(stage) = last.check_stage.as_deref() {
-        let last_failed_test = last.failed_tests.first().map(|t| t.text.as_str());
+        let failed_test = last.failed_tests.first();
         let times = worker_attempts
             .iter()
             .rev()
             .take_while(|a| {
                 !matches!(a.outcome, Outcome::Succeeded | Outcome::NegativeResult)
                     && a.check_stage.as_deref() == Some(stage)
-                    && (!matches!(stage, "acceptance" | "full_test")
-                        || a.failed_tests.first().map(|t| t.text.as_str()) == last_failed_test)
+                    && a.failed_tests.first().map(|t| t.text.as_str())
+                        == failed_test.map(|t| t.text.as_str())
             })
             .count();
         if times >= 2 {
-            let times_i64 = i64::try_from(times).unwrap_or(i64::MAX);
-            return match stage {
-                "acceptance" => {
-                    let test = last
-                        .failed_tests
-                        .first()
-                        .cloned()
-                        .unwrap_or_else(|| shown("", TextOrigin::Worker));
-                    Some(msg(
-                        MessageKey::DiagnosisSameGateAcceptance,
-                        &[("times", Scalar::Int(times_i64))],
-                        vec![("failed_test", test)],
-                    ))
-                }
-                "full_test" => {
-                    let test = last
-                        .failed_tests
-                        .first()
-                        .cloned()
-                        .unwrap_or_else(|| shown("", TextOrigin::Worker));
-                    Some(msg(
-                        MessageKey::DiagnosisSameGateFullTest,
-                        &[("times", Scalar::Int(times_i64))],
-                        vec![("failed_test", test)],
-                    ))
-                }
-                other => Some(msg(
-                    MessageKey::DiagnosisSameGateCheck,
-                    &[
-                        ("check_id", Scalar::Str(other.to_owned())),
-                        ("times", Scalar::Int(times_i64)),
-                    ],
-                    Vec::new(),
-                )),
+            let times = Scalar::Int(i64::try_from(times).unwrap_or(i64::MAX));
+            let named = match stage {
+                "acceptance" => Some(MessageKey::DiagnosisSameGateAcceptance),
+                "full_test" => Some(MessageKey::DiagnosisSameGateFullTest),
+                _ => None,
             };
+            return Some(match (named, failed_test) {
+                (Some(key), Some(test)) => msg(
+                    key,
+                    &[("times", times)],
+                    vec![("failed_test", test.clone())],
+                ),
+                // Without a name only the check is known to be the same.
+                _ => check_failed(stage, times),
+            });
         }
     }
     if last.verdict == Some(VerdictValue::Fail)
@@ -187,6 +173,19 @@ pub fn detect_same_gate(
         }
     }
     None
+}
+
+/// Names only the check. No message names one failed check without its test, so for a single
+/// failure the count is one.
+fn check_failed(stage: &str, times: Scalar) -> MessageRef {
+    msg(
+        MessageKey::DiagnosisSameGateCheck,
+        &[
+            ("check_id", Scalar::Str(stage.to_owned())),
+            ("times", times),
+        ],
+        Vec::new(),
+    )
 }
 
 /// Build the typed recovery action menu for a held card (`hold_three_strikes.json`,
@@ -323,14 +322,7 @@ pub fn diagnosis_actions(
 /// Synthesize a complete [`FailureDiagnosis`] from [`DiagnosisInputs`].
 #[must_use]
 pub fn failure_diagnosis(inputs: DiagnosisInputs) -> FailureDiagnosis {
-    let summary = build_summary(
-        inputs.hold_kind,
-        &inputs.attempts,
-        inputs.latest_verdict_findings.max(0),
-        i64::try_from(inputs.diff.files.len()).unwrap_or(i64::MAX),
-        inputs.protected_edits.max(0),
-        inputs.premise_report.as_ref(),
-    );
+    let summary = build_summary(&inputs);
     let judge_notes = inputs
         .judge_notes
         .iter()
@@ -548,7 +540,156 @@ fn load_attempt_v4_meta(
     (mode, reported, premise)
 }
 
+/// Why an attempt counted as a failure. Its row only says how the CLI ended; what failed after
+/// that is in the strike, the stored check and the verdict the strike names.
+struct Cause {
+    struck: bool,
+    /// The check that failed, unless the judge failed the change.
+    stage: Option<String>,
+    /// The acceptance test that failed, when it can only have been that one.
+    test: Option<String>,
+    /// The FAIL verdict of the strike, which can be of an earlier attempt or another card.
+    verdict: Option<String>,
+    /// The strike's reason, unless a FAIL verdict says more.
+    reason: Option<String>,
+}
+
+fn cause(
+    conn: &Connection,
+    card: &CardRow,
+    row: &AttemptRow,
+    next_start: Option<f64>,
+) -> Result<Cause, StoreError> {
+    // A strike counted at merge names no attempt: it is of the last one started before it.
+    let mut stmt = conn.prepare(
+        "SELECT s.reason, s.test_ids, s.attempt_id IS NULL, v.id FROM lineage_strikes s \
+         LEFT JOIN verdicts v ON v.id = s.verdict_id AND v.verdict = 'FAIL' \
+         WHERE s.attempt_id = ?1 OR (s.attempt_id IS NULL AND s.card_id = ?2 \
+             AND s.created_at >= ?3 AND s.created_at < ?4) \
+         ORDER BY s.id DESC LIMIT 1",
+    )?;
+    let mut rows = stmt.query((
+        &row.id,
+        &card.id,
+        row.started_at,
+        next_start.unwrap_or(f64::MAX),
+    ))?;
+    let mut struck = false;
+    let mut at_merge = false;
+    let mut reason = None;
+    let mut tests: Vec<String> = Vec::new();
+    if let Some(strike) = rows.next()? {
+        struck = true;
+        reason = strike.get::<_, Option<String>>(0)?;
+        tests = serde_json::from_str(&strike.get::<_, String>(1)?).unwrap_or_default();
+        at_merge = strike.get(2)?;
+        let verdict: Option<String> = strike.get(3)?;
+        if verdict.is_some() {
+            return Ok(Cause {
+                struck,
+                stage: None,
+                test: None,
+                verdict,
+                reason: None,
+            });
+        }
+    }
+    let mut stage = failed_check(conn, row, at_merge, reason.as_deref())?;
+    if stage.is_none() && struck {
+        // These strikes can come without a stored check.
+        let reason = reason.as_deref().unwrap_or_default();
+        stage = if at_merge {
+            Some("recheck")
+        } else if reason.starts_with("non-executing check failed") {
+            Some("nonexec")
+        } else if reason.starts_with("cannot pin acceptance") {
+            Some("pin")
+        } else {
+            None
+        }
+        .map(str::to_owned);
+    }
+    // The checks of a blocked attempt count no strike: the hold keeps what they said.
+    let mut said = reason.clone();
+    if !struck
+        && next_start.is_none()
+        && let Some(facts) = read::card_hold(conn, &card.id)?.and_then(|h| h.facts)
+    {
+        said = facts
+            .get("check_report")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        tests = facts
+            .get("test_ids")
+            .and_then(|t| serde_json::from_value(t.clone()).ok())
+            .unwrap_or_default();
+    }
+    let test = match tests.as_slice() {
+        [id] if stage.as_deref() == Some("acceptance")
+            && said.as_deref() == Some("acceptance criteria failed")
+            && runs_only(&card.spec, id) =>
+        {
+            Some(id.clone())
+        }
+        _ => None,
+    };
+    Ok(Cause {
+        struck,
+        stage,
+        test,
+        verdict: None,
+        reason,
+    })
+}
+
+/// Do the criteria of the card run no other test than `id`? The strike and the hold list the
+/// acceptance tests of the card, not which test failed.
+fn runs_only(spec: &Value, id: &str) -> bool {
+    spec["done_criteria"].as_array().is_some_and(|criteria| {
+        !criteria.is_empty()
+            && criteria.iter().all(|c| {
+                serde_json::from_value::<Vec<String>>(c["argv"].clone())
+                    .is_ok_and(|argv| path_args(&argv).skip(1).eq([id]))
+            })
+    })
+}
+
+/// The stage at which the last check of an attempt, or its recheck at merge, failed.
+fn failed_check(
+    conn: &Connection,
+    row: &AttemptRow,
+    at_merge: bool,
+    reason: Option<&str>,
+) -> Result<Option<String>, StoreError> {
+    // A later attempt that made the same tree takes over the stored row. The row still tells
+    // what failed here when that attempt was struck for the same reason.
+    let mut stmt = conn.prepare(
+        "SELECT outcome, report FROM check_results c WHERE purpose = ?1 \
+         AND (attempt_id = ?2 OR (from_tree = ?3 AND tree = ?4 AND EXISTS \
+             (SELECT 1 FROM lineage_strikes s WHERE s.attempt_id = c.attempt_id AND s.reason = ?5))) \
+         ORDER BY attempt_id = ?2 DESC, checked_at DESC, id DESC LIMIT 1",
+    )?;
+    let mut rows = stmt.query((
+        if at_merge { "recheck" } else { "attempt" },
+        &row.id,
+        &row.start_tree,
+        &row.result_tree,
+        reason,
+    ))?;
+    let Some(row) = rows.next()? else {
+        return Ok(None);
+    };
+    let (outcome, report): (String, Option<String>) = (row.get(0)?, row.get(1)?);
+    if outcome != "fail" {
+        return Ok(None);
+    }
+    let report: Option<Value> = report.and_then(|r| serde_json::from_str(&r).ok());
+    let stage = report.as_ref().and_then(|r| r["stage"].as_str());
+    Ok(stage.filter(|s| !s.is_empty()).map(str::to_owned))
+}
+
 struct VerdictSummary {
+    id: String,
     verdict: Option<VerdictValue>,
     verdict_model: Option<ModelInfo>,
     diversity: Option<JudgeDiversity>,
@@ -557,20 +698,22 @@ struct VerdictSummary {
     findings_count: i64,
 }
 
-fn load_latest_verdict(
+/// The verdict `verdict_id`, or else the latest one on the attempt.
+fn load_verdict(
     conn: &Connection,
     attempt_id: &str,
+    verdict_id: Option<&str>,
     offerings: &HashMap<String, OfferingMeta>,
     routes: &[RouteOption],
 ) -> Result<Option<VerdictSummary>, StoreError> {
     let mut stmt = conn.prepare(
-        "SELECT verifier_offering, served_model, diversity, verdict, findings \
+        "SELECT verifier_offering, served_model, diversity, verdict, findings, id \
          FROM verdicts \
-         WHERE attempt_id = ?1 \
+         WHERE CASE WHEN ?2 IS NULL THEN attempt_id = ?1 ELSE id = ?2 END \
          ORDER BY created_at DESC, rowid DESC \
          LIMIT 1",
     )?;
-    let mut rows = stmt.query([attempt_id])?;
+    let mut rows = stmt.query((attempt_id, verdict_id))?;
     let Some(row) = rows.next()? else {
         return Ok(None);
     };
@@ -611,7 +754,7 @@ fn load_latest_verdict(
                             .filter(|s| !s.is_empty())
                             .map(str::to_owned);
                     }
-                    if let Some(note) = ["message", "summary", "detail", "reason"]
+                    if let Some(note) = ["text", "message", "summary", "detail", "reason"]
                         .into_iter()
                         .find_map(|k| map.get(k).and_then(Value::as_str))
                         .map(str::trim)
@@ -626,6 +769,7 @@ fn load_latest_verdict(
     }
 
     Ok(Some(VerdictSummary {
+        id: row.get(5)?,
         verdict,
         verdict_model,
         diversity,
@@ -633,6 +777,107 @@ fn load_latest_verdict(
         notes,
         findings_count,
     }))
+}
+
+struct LoadedAttempt {
+    brief: AttemptBrief,
+    verdict: Option<VerdictSummary>,
+    log: Vec<String>,
+    premise: Option<PremiseReport>,
+}
+
+/// Attempt `i` of the attempts of `card`, oldest first.
+fn load_attempt(
+    conn: &Connection,
+    card: &CardRow,
+    attempts: &[AttemptRow],
+    i: usize,
+    offerings: &HashMap<String, OfferingMeta>,
+    routes: &[RouteOption],
+    has_v4: bool,
+) -> Result<LoadedAttempt, StoreError> {
+    let row = &attempts[i];
+    let (mode, reported, premise) = load_attempt_v4_meta(conn, &row.id, has_v4);
+    let cause = cause(conn, card, row, attempts.get(i + 1).map(|a| a.started_at))?;
+    let verdict = load_verdict(conn, &row.id, cause.verdict.as_deref(), offerings, routes)?;
+    let row_reason = row.reason.as_deref().map_or("", str::trim);
+    let mut log = Vec::new();
+    if !row_reason.is_empty() {
+        log.push(row_reason.to_owned());
+    }
+    // The strike of a CLI that ended badly repeats the reason of its row.
+    if let Some(reason) = &cause.reason
+        && !row_reason.starts_with(reason.trim())
+    {
+        log.extend(reason.lines().map(str::to_owned));
+    }
+    let outcome = match row.outcome.as_deref().and_then(parse_json_enum) {
+        Some(Outcome::Succeeded) if cause.verdict.is_some() => Outcome::VerifierFail,
+        Some(Outcome::Succeeded) if cause.struck => Outcome::TaskFail,
+        outcome => outcome.unwrap_or(Outcome::TaskFail),
+    };
+    let duration_s = match row.ended_at {
+        Some(end) if end.is_finite() && row.started_at.is_finite() && end >= row.started_at => {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            {
+                (end - row.started_at).round() as u64
+            }
+        }
+        _ => 0,
+    };
+    let check_stage = if !matches!(outcome, Outcome::Succeeded | Outcome::NegativeResult) {
+        row.reason
+            .as_deref()
+            .and_then(|r| r.split([':', ' ']).next())
+            .map(str::trim)
+            .filter(|s| {
+                matches!(
+                    *s,
+                    "acceptance"
+                        | "full_test"
+                        | "lint"
+                        | "typecheck"
+                        | "import_boundary"
+                        | "unused"
+                        | "scope"
+                        | "proof"
+                )
+            })
+            .map(str::to_owned)
+    } else {
+        None
+    }
+    .or(cause.stage);
+    let brief = AttemptBrief {
+        attempt_id: row.id.clone(),
+        route: row.offering_id.clone(),
+        model: model_info_for_attempt(
+            &row.offering_id,
+            offerings.get(&row.offering_id),
+            reported,
+            row.served_model.clone(),
+            routes,
+        ),
+        outcome,
+        check_stage,
+        failed_tests: cause
+            .test
+            .iter()
+            .map(|t| shown(t, TextOrigin::Worker))
+            .collect(),
+        verdict: verdict.as_ref().and_then(|v| v.verdict),
+        verdict_model: verdict.as_ref().and_then(|v| v.verdict_model.clone()),
+        diversity: verdict.as_ref().and_then(|v| v.diversity),
+        started_at: row.started_at,
+        duration_s,
+        mode,
+    };
+    Ok(LoadedAttempt {
+        brief,
+        verdict,
+        log,
+        premise,
+    })
 }
 
 /// Synthesize a [`FailureDiagnosis`] directly from SQLite for a held card
@@ -659,6 +904,11 @@ pub fn load_diagnosis(
         None if lineage.as_ref().is_some_and(|l| l.held) => HoldKind::Strikes,
         None => HoldKind::CardProblem,
     };
+    let blocked_reason = card
+        .hold_reason
+        .as_deref()
+        .and_then(|reason| reason.strip_prefix("blocked: "))
+        .map(str::to_owned);
     let strikes = lineage.as_ref().map_or(0, |l| l.strikes);
     let has_v4 = orch_store::user_version(conn)? >= 4;
     let offerings = load_offerings_map(conn)?;
@@ -672,88 +922,55 @@ pub fn load_diagnosis(
     let mut premise_report = None;
     let mut fallback_base_short = None;
 
-    for row in &raw_attempts {
+    // Attempts that repeat one failed change share its verdict; its notes are shown once.
+    let mut noted = HashSet::new();
+    let mut add_verdict = |v: &VerdictSummary| {
+        if noted.insert(v.id.clone()) {
+            judge_notes.extend(v.notes.iter().cloned());
+        }
+        latest_verdict_findings = v.findings_count;
+    };
+
+    for (i, row) in raw_attempts.iter().enumerate() {
         if fallback_base_short.is_none() && !row.base_sha.trim().is_empty() {
             fallback_base_short = Some(row.base_sha.chars().take(7).collect::<String>());
         }
-        let (mode, reported, premise) = load_attempt_v4_meta(conn, &row.id, has_v4);
-        if let Some(p) = premise
+        let loaded = load_attempt(conn, &card, &raw_attempts, i, &offerings, &routes, has_v4)?;
+        if let Some(p) = loaded.premise
             && p.card_id == card_id
         {
             premise_report = Some(p);
         }
-        let verdict_info = load_latest_verdict(conn, &row.id, &offerings, &routes)?;
-        if let Some(v) = &verdict_info {
+        if let Some(v) = &loaded.verdict {
             if let Some(kind) = &v.finding_kind {
                 verdict_finding_kinds.insert(row.id.clone(), kind.clone());
             }
-            judge_notes.extend(v.notes.iter().cloned());
-            latest_verdict_findings = v.findings_count;
+            add_verdict(v);
         }
-        if let Some(reason) = row
-            .reason
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            log_tail.push(reason.to_owned());
-        }
-        let outcome = row
-            .outcome
-            .as_deref()
-            .and_then(parse_json_enum)
-            .unwrap_or(Outcome::TaskFail);
-        let duration_s = match row.ended_at {
-            Some(end) if end.is_finite() && row.started_at.is_finite() && end >= row.started_at => {
-                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                {
-                    (end - row.started_at).round() as u64
-                }
+        log_tail.extend(loaded.log);
+        attempts.push(loaded.brief);
+    }
+
+    // The third strike of a lineage also holds its cards that were never attempted.
+    let mut lineage_cause = None;
+    if attempts.is_empty()
+        && hold_kind == HoldKind::Strikes
+        && let Some(strike) = work::open_strikes(conn, &card.lineage_id)?.pop()
+        && let Some(struck) = &strike.card_id
+        && let Some(struck) = read::get_card(conn, struck)?
+    {
+        let rows = read::list_attempts_for_card(conn, &struck.id)?;
+        if let Some(i) = rows.iter().rposition(|a| match &strike.attempt_id {
+            Some(id) => a.id == *id,
+            None => a.started_at <= strike.created_at,
+        }) {
+            let loaded = load_attempt(conn, &struck, &rows, i, &offerings, &routes, has_v4)?;
+            if let Some(v) = &loaded.verdict {
+                add_verdict(v);
             }
-            _ => 0,
-        };
-        let check_stage = if !matches!(outcome, Outcome::Succeeded | Outcome::NegativeResult) {
-            row.reason
-                .as_deref()
-                .and_then(|r| r.split([':', ' ']).next())
-                .map(str::trim)
-                .filter(|s| {
-                    matches!(
-                        *s,
-                        "acceptance"
-                            | "full_test"
-                            | "lint"
-                            | "typecheck"
-                            | "import_boundary"
-                            | "unused"
-                            | "scope"
-                            | "proof"
-                    )
-                })
-                .map(str::to_owned)
-        } else {
-            None
-        };
-        attempts.push(AttemptBrief {
-            attempt_id: row.id.clone(),
-            route: row.offering_id.clone(),
-            model: model_info_for_attempt(
-                &row.offering_id,
-                offerings.get(&row.offering_id),
-                reported,
-                row.served_model.clone(),
-                &routes,
-            ),
-            outcome,
-            check_stage,
-            failed_tests: Vec::new(),
-            verdict: verdict_info.as_ref().and_then(|v| v.verdict),
-            verdict_model: verdict_info.as_ref().and_then(|v| v.verdict_model.clone()),
-            diversity: verdict_info.as_ref().and_then(|v| v.diversity),
-            started_at: row.started_at,
-            duration_s,
-            mode,
-        });
+            log_tail = loaded.log;
+            lineage_cause = Some((i64::try_from(i + 1).unwrap_or(i64::MAX), loaded.brief));
+        }
     }
 
     let diff = diff.unwrap_or_else(|| DiffView {
@@ -769,8 +986,10 @@ pub fn load_diagnosis(
         lineage_id: card.lineage_id,
         lineage_slug: card.slug,
         hold_kind,
+        blocked_reason,
         strikes,
         attempts,
+        lineage_cause,
         verdict_finding_kinds,
         judge_notes,
         latest_verdict_findings,
@@ -841,14 +1060,11 @@ pub fn valid_diagnosis(report: &FailureDiagnosis) -> bool {
         })
 }
 
-fn build_summary(
-    hold_kind: HoldKind,
-    attempts: &[AttemptBrief],
-    latest_verdict_findings: i64,
-    files: i64,
-    protected_edits: i64,
-    premise_report: Option<&PremiseReport>,
-) -> (MessageRef, MessageRef, MessageRef) {
+fn build_summary(inputs: &DiagnosisInputs) -> (MessageRef, MessageRef, MessageRef) {
+    let hold_kind = inputs.hold_kind;
+    let attempts = &inputs.attempts;
+    let latest_verdict_findings = inputs.latest_verdict_findings.max(0);
+    let files = i64::try_from(inputs.diff.files.len()).unwrap_or(i64::MAX);
     let latest_num = i64::try_from(attempts.len()).unwrap_or(i64::MAX).max(1);
     let last_worker = attempts
         .iter()
@@ -856,63 +1072,72 @@ fn build_summary(
         .rev()
         .find(|(_, a)| a.mode != AttemptMode::PremiseReview)
         .map(|(idx, a)| (i64::try_from(idx + 1).unwrap_or(i64::MAX), a));
-    let line1 = if hold_kind == HoldKind::Blocked {
-        let attempt_num = last_worker.map_or(1, |(num, _)| num);
+    // True of every hold. For a strike that no other message explains, the log has the reason.
+    let on_hold = || {
         msg(
-            MessageKey::DiagnosisBlockedSpecConflict,
-            &[("attempt", Scalar::Int(attempt_num))],
+            MessageKey::BriefItemUnhold,
+            &[("strikes", Scalar::Int(inputs.strikes.max(0)))],
             Vec::new(),
         )
+    };
+    let line1 = if hold_kind == HoldKind::Blocked {
+        let attempt_num = last_worker.map_or(1, |(num, _)| num);
+        let key = match inputs.blocked_reason.as_deref() {
+            Some("spec_conflict") => Some(MessageKey::DiagnosisBlockedSpecConflict),
+            Some("needs_contract_change") => Some(MessageKey::DiagnosisBlockedNeedsContractChange),
+            Some("missing_subtask") => Some(MessageKey::DiagnosisBlockedMissingSubtask),
+            Some("missing_env") => Some(MessageKey::DiagnosisBlockedMissingEnv),
+            _ => None,
+        };
+        key.map_or_else(on_hold, |key| {
+            msg(key, &[("attempt", Scalar::Int(attempt_num))], Vec::new())
+        })
     } else {
-        match last_worker {
-            Some((attempt_num, last)) => match last.check_stage.as_deref() {
-                Some("acceptance") => {
-                    let test = last
-                        .failed_tests
-                        .first()
-                        .cloned()
-                        .unwrap_or_else(|| shown("", TextOrigin::Worker));
-                    msg(
+        match last_worker.or(inputs.lineage_cause.as_ref().map(|(num, a)| (*num, a))) {
+            Some((attempt_num, last)) => {
+                match (last.check_stage.as_deref(), last.failed_tests.first()) {
+                    (Some("acceptance"), Some(test)) => msg(
                         MessageKey::DiagnosisTestFailedAcceptance,
                         &[("attempt", Scalar::Int(attempt_num))],
-                        vec![("failed_test", test)],
-                    )
-                }
-                Some("full_test") => {
-                    let test = last
-                        .failed_tests
-                        .first()
-                        .cloned()
-                        .unwrap_or_else(|| shown("", TextOrigin::Worker));
-                    msg(
+                        vec![("failed_test", test.clone())],
+                    ),
+                    (Some("full_test"), Some(test)) => msg(
                         MessageKey::DiagnosisTestFailedFullTest,
                         &[("attempt", Scalar::Int(attempt_num))],
-                        vec![("failed_test", test)],
-                    )
+                        vec![("failed_test", test.clone())],
+                    ),
+                    _ if last.verdict == Some(VerdictValue::Fail) => msg(
+                        MessageKey::DiagnosisVerdictFail,
+                        &[
+                            ("attempt", Scalar::Int(attempt_num)),
+                            ("findings", Scalar::Int(latest_verdict_findings)),
+                        ],
+                        Vec::new(),
+                    ),
+                    (Some(stage), _) => check_failed(stage, Scalar::Int(1)),
+                    _ if matches!(
+                        last.outcome,
+                        Outcome::Transient
+                            | Outcome::TimeoutInfra
+                            | Outcome::HarnessDrift
+                            | Outcome::ResourcePressure
+                            | Outcome::ResourceLeak
+                    ) =>
+                    {
+                        msg(
+                            MessageKey::DiagnosisCheckNotRunRunnerCrashed,
+                            &[("attempt", Scalar::Int(attempt_num))],
+                            Vec::new(),
+                        )
+                    }
+                    _ => on_hold(),
                 }
-                _ if last.verdict == Some(VerdictValue::Fail) => msg(
-                    MessageKey::DiagnosisVerdictFail,
-                    &[
-                        ("attempt", Scalar::Int(attempt_num)),
-                        ("findings", Scalar::Int(latest_verdict_findings)),
-                    ],
-                    Vec::new(),
-                ),
-                _ => msg(
-                    MessageKey::DiagnosisCheckNotRunRunnerCrashed,
-                    &[("attempt", Scalar::Int(attempt_num))],
-                    Vec::new(),
-                ),
-            },
-            None => msg(
-                MessageKey::DiagnosisCheckNotRunRunnerCrashed,
-                &[("attempt", Scalar::Int(1))],
-                Vec::new(),
-            ),
+            }
+            None => on_hold(),
         }
     };
 
-    let line2 = if premise_report.is_some() {
+    let line2 = if inputs.premise_report.is_some() {
         let premise_num = attempts
             .iter()
             .enumerate()
@@ -930,16 +1155,14 @@ fn build_summary(
         && let Some((attempt_num, last)) = last_worker
         && last.check_stage.as_deref() == Some("acceptance")
     {
-        let test = last
-            .failed_tests
-            .first()
-            .cloned()
-            .unwrap_or_else(|| shown("", TextOrigin::Worker));
-        msg(
-            MessageKey::DiagnosisTestFailedAcceptanceUncounted,
-            &[("attempt", Scalar::Int(attempt_num))],
-            vec![("failed_test", test)],
-        )
+        match last.failed_tests.first() {
+            Some(test) => msg(
+                MessageKey::DiagnosisTestFailedAcceptanceUncounted,
+                &[("attempt", Scalar::Int(attempt_num))],
+                vec![("failed_test", test.clone())],
+            ),
+            None => check_failed("acceptance", Scalar::Int(1)),
+        }
     } else {
         let judged =
             attempts.iter().enumerate().rev().find_map(|(idx, a)| {
@@ -967,6 +1190,10 @@ fn build_summary(
                 &[("attempt", Scalar::Int(num))],
                 Vec::new(),
             ),
+            // No message says that the review passed, and a card without attempts had none to miss.
+            _ if last_worker.is_none_or(|(_, a)| a.verdict == Some(VerdictValue::Pass)) => {
+                on_hold()
+            }
             _ => msg(
                 MessageKey::DiagnosisVerdictNotJudged,
                 &[("attempt", Scalar::Int(latest_num))],
@@ -979,7 +1206,10 @@ fn build_summary(
         MessageKey::DiagnosisDiffSize,
         &[
             ("files", Scalar::Int(files)),
-            ("protected_edits", Scalar::Int(protected_edits)),
+            (
+                "protected_edits",
+                Scalar::Int(inputs.protected_edits.max(0)),
+            ),
         ],
         Vec::new(),
     );
@@ -1030,8 +1260,10 @@ mod tests {
             lineage_id: expected.lineage_id.clone(),
             lineage_slug: expected.lineage_name.text.clone(),
             hold_kind: expected.hold_kind,
+            blocked_reason: None,
             strikes: expected.strikes,
             attempts: expected.attempts.clone(),
+            lineage_cause: None,
             verdict_finding_kinds: BTreeMap::new(),
             judge_notes: expected
                 .judge_notes
@@ -1129,8 +1361,10 @@ mod tests {
             lineage_id: expected.lineage_id.clone(),
             lineage_slug: expected.lineage_name.text.clone(),
             hold_kind: expected.hold_kind,
+            blocked_reason: None,
             strikes: expected.strikes,
             attempts: expected.attempts.clone(),
+            lineage_cause: None,
             verdict_finding_kinds: BTreeMap::new(),
             judge_notes: expected
                 .judge_notes
@@ -1167,8 +1401,10 @@ mod tests {
             lineage_id: expected.lineage_id.clone(),
             lineage_slug: expected.lineage_name.text.clone(),
             hold_kind: expected.hold_kind,
+            blocked_reason: Some("spec_conflict".to_owned()),
             strikes: expected.strikes,
             attempts: expected.attempts.clone(),
+            lineage_cause: None,
             verdict_finding_kinds: BTreeMap::new(),
             judge_notes: expected
                 .judge_notes
@@ -1286,6 +1522,523 @@ mod tests {
         // C00002 (direct) + C00003 (transitive via unfinished C00002); C00004 is merged so C00005 is not blocked.
         assert_eq!(blocked_dependents(&conn, "C00001").unwrap(), 2);
         assert_eq!(blocked_dependents(&conn, "C00999").unwrap(), 0);
+    }
+
+    /// The rows of a real three-strike hold: every CLI turn ended as `succeeded`.
+    #[test]
+    fn a_hold_names_the_check_or_the_verdict_that_failed_not_a_crash() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = orch_store::open(dir.path().join("orch.db")).unwrap();
+        orch_store::migrate(&mut conn).unwrap();
+        conn.execute_batch(
+            "PRAGMA foreign_keys = OFF;
+             INSERT INTO repos (id, source_path, canonical_path, default_branch, created_at)
+               VALUES ('R1', '/tmp/r', '/tmp/r', 'main', 1);
+             INSERT INTO lineages (id, repo_id, owns_paths, test_ids, strikes, held, created_at, updated_at)
+               VALUES ('L1', 'R1', '[]', '[]', 3, 1, 1, 1);
+             INSERT INTO cards (id, goal_id, repo_id, lineage_id, slug, kind, spec, state, created_at, updated_at)
+               VALUES ('C00001', 'G1', 'R1', 'L1', 'add', 'build',
+                 '{\"done_criteria\":[{\"argv\":[\"pytest\",\"tests/test_a.py::test_it\"]}]}', 'held', 1, 1);",
+        )
+        .unwrap();
+        let attempt = |id: &str| {
+            conn.execute(
+                "INSERT INTO attempts (id, card_id, lineage_id, role, offering_id, host_id, base_sha, start_tree, started_at, ended_at, outcome)
+                 VALUES (?1, 'C00001', 'L1', 'build', 'claude.claude_plan.default.high', 'local', 'abcdef0', 't', 1, 2, 'succeeded')",
+                [id],
+            )
+            .unwrap();
+        };
+        let strike = |attempt: &str, verdict: Option<&str>, reason: &str| {
+            conn.execute(
+                "INSERT INTO lineage_strikes (lineage_id, card_id, test_ids, attempt_id, verdict_id, reason, created_at)
+                 VALUES ('L1', 'C00001', '[\"tests/test_a.py::test_it\"]', ?1, ?2, ?3, 1)",
+                (attempt, verdict, reason),
+            )
+            .unwrap();
+        };
+        let failed_at = |attempt: &str, stage: &str| {
+            conn.execute(
+                "INSERT INTO check_results (repo_id, purpose, from_tree, tree, config_key, outcome, report, card_id, attempt_id, checked_at)
+                 VALUES ('R1', 'attempt', 't', ?1, 'k', 'fail', ?2, 'C00001', ?1, 1)",
+                (attempt, serde_json::json!({"stage": stage, "failures": 1}).to_string()),
+            )
+            .unwrap();
+        };
+        let load = || {
+            load_diagnosis(&conn, "C00001", None, Vec::new())
+                .unwrap()
+                .unwrap()
+        };
+
+        // The judge failed the first change, and the second attempt made the same one.
+        attempt("A1");
+        conn.execute(
+            "INSERT INTO verdicts (id, card_id, attempt_id, head_sha, patch_id, diff_sha256, verifier_offering, diversity, rubric_version, verdict, findings, repro_tests, created_at)
+             VALUES ('V1', 'C00001', 'A1', 'h', 'p', 'd', 'claude.claude_plan.default.high', 'same_vendor_diff_model', 'r', 'FAIL', ?1, '[]', 1)",
+            [r#"[{"text":"Missing edge case","path":"a.py","severity":"high"}]"#],
+        )
+        .unwrap();
+        strike("A1", Some("V1"), "verifier failed the change");
+        attempt("A2");
+        strike("A2", Some("V1"), "same change as a failed verdict");
+        let report = load();
+        assert_eq!(report.summary.0.key, MessageKey::DiagnosisVerdictFail);
+        assert_eq!(report.summary.0.args["attempt"], Scalar::Int(2));
+        assert_eq!(report.summary.0.args["findings"], Scalar::Int(1));
+        let notes: Vec<_> = report.judge_notes.iter().map(|n| n.text.as_str()).collect();
+        assert_eq!(notes, ["Missing edge case"]);
+        let ends = |r: &FailureDiagnosis| r.attempts.iter().map(|a| a.outcome).collect::<Vec<_>>();
+        assert_eq!(ends(&report), [Outcome::VerifierFail; 2]);
+
+        // Then the acceptance tests failed twice.
+        for id in ["A3", "A4"] {
+            attempt(id);
+            failed_at(id, "acceptance");
+            strike(id, None, "acceptance criteria failed");
+        }
+        let report = load();
+        assert_eq!(
+            report.summary.0.key,
+            MessageKey::DiagnosisTestFailedAcceptance
+        );
+        assert_eq!(
+            report.summary.0.text_args["failed_test"].text,
+            "tests/test_a.py::test_it"
+        );
+        assert_eq!(ends(&report)[2..], [Outcome::TaskFail; 2]);
+        assert_eq!(
+            report.same_gate.as_ref().unwrap().key,
+            MessageKey::DiagnosisSameGateAcceptance
+        );
+        assert_eq!(report.log_tail[0].text, "acceptance criteria failed");
+
+        // A check without a message of its own is named.
+        attempt("A5");
+        failed_at("A5", "red_check");
+        strike("A5", None, "the test card has no red check");
+        let report = load();
+        assert_eq!(report.summary.0.key, MessageKey::DiagnosisSameGateCheck);
+        assert_eq!(
+            report.summary.0.args["check_id"],
+            Scalar::Str("red_check".into())
+        );
+
+        // An end that no check, verdict or strike explains is no crash either.
+        attempt("A6");
+        assert_eq!(load().summary.0.key, MessageKey::BriefItemUnhold);
+    }
+
+    const T1: &str = "tests/test_a.py::test_one";
+    const T2: &str = "tests/test_a.py::test_two";
+
+    /// Rows of held cards of one lineage, as the manager writes them. Attempt `n` of a card
+    /// runs from `10n` to `10n + 1`; what is decided about it follows at `10n + 2`.
+    struct Rows {
+        _dir: tempfile::TempDir,
+        conn: Connection,
+    }
+
+    impl Rows {
+        /// The cards `C00001` and `C00002`. The criterion of each runs only `criterion`.
+        fn new(kind: &str, criterion: &str) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let mut conn = orch_store::open(dir.path().join("orch.db")).unwrap();
+            orch_store::migrate(&mut conn).unwrap();
+            conn.execute_batch(
+                "PRAGMA foreign_keys = OFF;
+                 INSERT INTO repos (id, source_path, canonical_path, default_branch, created_at)
+                   VALUES ('R1', '/tmp/r', '/tmp/r', 'main', 1);
+                 INSERT INTO lineages (id, repo_id, owns_paths, test_ids, strikes, held, created_at, updated_at)
+                   VALUES ('L1', 'R1', '[]', '[]', 3, 1, 1, 1);",
+            )
+            .unwrap();
+            let spec = serde_json::json!({
+                "done_criteria": [{"runner": "pytest", "argv": ["pytest", "-q", criterion]}]
+            });
+            for card in ["C00001", "C00002"] {
+                conn.execute(
+                    "INSERT INTO cards (id, goal_id, repo_id, lineage_id, slug, kind, spec, state, hold_kind, created_at, updated_at)
+                     VALUES (?1, 'G1', 'R1', 'L1', ?1, 'build', ?2, 'held', ?3, 1, 1)",
+                    (card, spec.to_string(), kind),
+                )
+                .unwrap();
+            }
+            Self { _dir: dir, conn }
+        }
+
+        /// Attempt `A<n>`: it starts from the tree `t` and ends well with the tree `tree`.
+        fn attempt(&self, card: &str, n: i64, tree: &str) {
+            self.conn
+                .execute(
+                    "INSERT INTO attempts (id, card_id, lineage_id, role, offering_id, host_id, base_sha, start_tree, result_tree, started_at, ended_at, outcome)
+                     VALUES ('A' || ?2, ?1, 'L1', 'build', 'claude.claude_plan.default.high', 'local', 'abcdef0', 't', ?3, 10 * ?2, 10 * ?2 + 1, 'succeeded')",
+                    (card, n, tree),
+                )
+                .unwrap();
+        }
+
+        /// One stored check, replaced by a later check of the same trees as the store does.
+        fn check(&self, purpose: &str, n: i64, tree: &str, outcome: &str, stage: &str) {
+            self.conn
+                .execute(
+                    "INSERT INTO check_results (repo_id, purpose, from_tree, tree, config_key, outcome, report, card_id, attempt_id, checked_at)
+                     VALUES ('R1', ?1, 't', ?3, 'k', ?4, json_object('stage', ?5, 'failures', 1), 'C00001', 'A' || ?2, 10 * ?2 + 2)
+                     ON CONFLICT (repo_id, purpose, from_tree, tree, config_key) DO UPDATE SET
+                       outcome = excluded.outcome, report = excluded.report,
+                       attempt_id = excluded.attempt_id, checked_at = excluded.checked_at",
+                    (purpose, n, tree, outcome, stage),
+                )
+                .unwrap();
+        }
+
+        /// The verdict `V<n>` on attempt `A<n>`, with one finding when it is a FAIL.
+        fn verdict(&self, card: &str, n: i64, verdict: &str) {
+            let findings = if verdict == "FAIL" {
+                r#"[{"text":"Missing edge case"}]"#
+            } else {
+                "[]"
+            };
+            self.conn
+                .execute(
+                    "INSERT INTO verdicts (id, card_id, attempt_id, head_sha, patch_id, diff_sha256, verifier_offering, diversity, rubric_version, verdict, findings, repro_tests, created_at)
+                     VALUES ('V' || ?2, ?1, 'A' || ?2, 'h', 'p', 'd', 'claude.claude_plan.default.high', 'same_vendor_diff_model', 'r', ?3, ?4, '[]', 10 * ?2 + 2)",
+                    (card, n, verdict, findings),
+                )
+                .unwrap();
+        }
+
+        /// The strike of attempt `n`, which a strike counted at merge does not name.
+        fn strike(
+            &self,
+            card: &str,
+            n: i64,
+            at_merge: bool,
+            verdict: Option<&str>,
+            tests: &[&str],
+            reason: &str,
+        ) {
+            self.conn
+                .execute(
+                    "INSERT INTO lineage_strikes (lineage_id, card_id, test_ids, attempt_id, verdict_id, reason, created_at)
+                     VALUES ('L1', ?1, ?3, iif(?4, NULL, 'A' || ?2), ?5, ?6, 10 * ?2 + 3)",
+                    (
+                        card,
+                        n,
+                        serde_json::json!(tests).to_string(),
+                        at_merge,
+                        verdict,
+                        reason,
+                    ),
+                )
+                .unwrap();
+        }
+
+        fn load(&self, card: &str) -> FailureDiagnosis {
+            load_diagnosis(&self.conn, card, None, Vec::new())
+                .unwrap()
+                .unwrap()
+        }
+    }
+
+    fn texts(lines: &[DisplayText]) -> Vec<&str> {
+        lines.iter().map(|l| l.text.as_str()).collect()
+    }
+
+    #[track_caller]
+    fn names_only_the_check(line: &MessageRef, check: &str, times: i64) {
+        assert_eq!(line.key, MessageKey::DiagnosisSameGateCheck);
+        assert_eq!(line.args["check_id"], Scalar::Str(check.into()));
+        assert_eq!(line.args["times"], Scalar::Int(times));
+        assert!(line.text_args.is_empty());
+    }
+
+    #[track_caller]
+    fn says_only_that_the_streak_holds_it(line: &MessageRef) {
+        assert_eq!(line.key, MessageKey::BriefItemUnhold);
+        assert_eq!(line.args["strikes"], Scalar::Int(3));
+    }
+
+    #[test]
+    fn a_strike_counted_at_merge_names_the_recheck_or_the_failed_verdict() {
+        let rows = Rows::new("strikes", T1);
+        rows.attempt("C00001", 1, "one");
+        rows.check("attempt", 1, "one", "pass", "done");
+        rows.verdict("C00001", 1, "PASS");
+        rows.check("recheck", 1, "merged", "fail", "full_test");
+        let regressed = "tests passing on the base regressed on the candidate";
+        rows.strike("C00001", 1, true, None, &[T1], regressed);
+        let report = rows.load("C00001");
+        names_only_the_check(&report.summary.0, "full_test", 1);
+        // The judge passed it, so there was a review.
+        says_only_that_the_streak_holds_it(&report.summary.1);
+        assert_eq!(report.attempts[0].outcome, Outcome::TaskFail);
+        assert_eq!(texts(&report.log_tail), [regressed]);
+
+        // The candidate of the next attempt is a change the judge failed on another card.
+        rows.attempt("C00002", 2, "two");
+        rows.verdict("C00002", 2, "FAIL");
+        rows.attempt("C00001", 3, "three");
+        rows.verdict("C00001", 3, "PASS");
+        let repeated = "candidate matches a failed verdict";
+        rows.strike("C00001", 3, true, Some("V2"), &[T1], repeated);
+        let report = rows.load("C00001");
+        for line in [&report.summary.0, &report.summary.1] {
+            assert_eq!(line.key, MessageKey::DiagnosisVerdictFail);
+            assert_eq!(line.args["attempt"], Scalar::Int(2));
+            assert_eq!(line.args["findings"], Scalar::Int(1));
+        }
+        assert_eq!(report.attempts[1].verdict, Some(VerdictValue::Fail));
+        assert_eq!(texts(&report.judge_notes), ["Missing edge case"]);
+        // The first strike stays with the attempt it was counted for.
+        assert_eq!(report.attempts[0].check_stage.as_deref(), Some("full_test"));
+        assert_eq!(texts(&report.log_tail), [regressed]);
+
+        // The recheck of an attempt may have left no row of its own.
+        rows.attempt("C00001", 4, "four");
+        rows.verdict("C00001", 4, "PASS");
+        rows.strike("C00001", 4, true, None, &[T1], regressed);
+        names_only_the_check(&rows.load("C00001").summary.0, "recheck", 1);
+    }
+
+    #[test]
+    fn failures_of_the_full_test_name_the_check_and_no_test() {
+        let rows = Rows::new("strikes", T1);
+        for (n, tree) in [(1, "one"), (2, "two")] {
+            rows.attempt("C00001", n, tree);
+            rows.check("attempt", n, tree, "fail", "full_test");
+            rows.strike("C00001", n, false, None, &[T1], "full suite regression");
+        }
+        let report = rows.load("C00001");
+        names_only_the_check(&report.summary.0, "full_test", 1);
+        names_only_the_check(report.same_gate.as_ref().unwrap(), "full_test", 2);
+        assert_eq!(report.summary.1.key, MessageKey::DiagnosisVerdictNotJudged);
+    }
+
+    #[test]
+    fn an_acceptance_test_is_named_only_when_no_other_test_can_have_failed() {
+        let failed = "acceptance criteria failed";
+        for (criterion, tests, reason, known) in [
+            (T1, &[T1][..], failed, true),
+            // The criterion ran more than the one listed test.
+            ("tests/test_a.py", &[T1], failed, false),
+            (T1, &[T1, T2], failed, false),
+            (T1, &[], failed, false),
+            // No test ran.
+            (T1, &[T1], "acceptance files differ from the pin", false),
+        ] {
+            let rows = Rows::new("strikes", criterion);
+            for (n, tree) in [(1, "one"), (2, "two")] {
+                rows.attempt("C00001", n, tree);
+                rows.check("attempt", n, tree, "fail", "acceptance");
+                rows.strike("C00001", n, false, None, tests, reason);
+            }
+            let report = rows.load("C00001");
+            let same_gate = report.same_gate.as_ref().unwrap();
+            if known {
+                let line = &report.summary.0;
+                assert_eq!(line.key, MessageKey::DiagnosisTestFailedAcceptance);
+                assert_eq!(line.text_args["failed_test"].text, T1);
+                assert_eq!(same_gate.key, MessageKey::DiagnosisSameGateAcceptance);
+                assert_eq!(same_gate.text_args["failed_test"].text, T1);
+            } else {
+                names_only_the_check(&report.summary.0, "acceptance", 1);
+                names_only_the_check(same_gate, "acceptance", 2);
+                assert!(report.attempts.iter().all(|a| a.failed_tests.is_empty()));
+            }
+        }
+    }
+
+    #[test]
+    fn a_blocked_hold_says_what_its_worker_lacks() {
+        let rows = Rows::new("blocked", T1);
+        rows.attempt("C00001", 1, "one");
+        for (reason, key) in [
+            ("spec_conflict", MessageKey::DiagnosisBlockedSpecConflict),
+            (
+                "needs_contract_change",
+                MessageKey::DiagnosisBlockedNeedsContractChange,
+            ),
+            (
+                "missing_subtask",
+                MessageKey::DiagnosisBlockedMissingSubtask,
+            ),
+            ("missing_env", MessageKey::DiagnosisBlockedMissingEnv),
+            // Nothing is made up for a reason that is not known.
+            ("", MessageKey::BriefItemUnhold),
+        ] {
+            rows.conn
+                .execute(
+                    "UPDATE cards SET hold_reason = ?1",
+                    [format!("blocked: {reason}")],
+                )
+                .unwrap();
+            assert_eq!(rows.load("C00001").summary.0.key, key, "{reason}");
+        }
+    }
+
+    #[test]
+    fn a_blocked_hold_never_shows_a_failed_test_without_a_name() {
+        for (tests, known) in [(&[T1][..], true), (&[T1, T2], false)] {
+            let rows = Rows::new("blocked", T1);
+            rows.attempt("C00001", 1, "one");
+            rows.check("attempt", 1, "one", "fail", "acceptance");
+            let facts = serde_json::json!({
+                "checks": "fail", "check_report": "acceptance criteria failed", "test_ids": tests
+            });
+            rows.conn
+                .execute("UPDATE cards SET hold_facts = ?1", [facts.to_string()])
+                .unwrap();
+            let line = rows.load("C00001").summary.1;
+            if known {
+                assert_eq!(line.key, MessageKey::DiagnosisTestFailedAcceptanceUncounted);
+                assert_eq!(line.text_args["failed_test"].text, T1);
+            } else {
+                names_only_the_check(&line, "acceptance", 1);
+            }
+        }
+    }
+
+    #[test]
+    fn a_strike_without_a_stored_check_is_a_failure_with_its_reason() {
+        let rows = Rows::new("strikes", T1);
+        rows.attempt("C00001", 1, "one");
+        let unowned = "non-executing check failed (outside_owns)";
+        rows.strike("C00001", 1, false, None, &[T1], unowned);
+        let report = rows.load("C00001");
+        names_only_the_check(&report.summary.0, "nonexec", 1);
+        assert_eq!(report.attempts[0].outcome, Outcome::TaskFail);
+        assert_eq!(texts(&report.log_tail), [unowned]);
+
+        // The attempt row already says why: once is enough.
+        rows.attempt("C00001", 2, "t");
+        rows.conn
+            .execute(
+                "UPDATE attempts SET outcome = 'task_fail', reason = 'no change' WHERE id = 'A2'",
+                [],
+            )
+            .unwrap();
+        rows.strike("C00001", 2, false, None, &[T1], "no change");
+        let report = rows.load("C00001");
+        says_only_that_the_streak_holds_it(&report.summary.0);
+        assert_eq!(texts(&report.log_tail), [unowned, "no change"]);
+    }
+
+    #[test]
+    fn a_card_held_with_its_lineage_shows_the_strike_of_the_other_card() {
+        let rows = Rows::new("strikes", T1);
+        // Nothing says which card was struck (a strike counted before schema 3).
+        let report = rows.load("C00002");
+        says_only_that_the_streak_holds_it(&report.summary.0);
+        says_only_that_the_streak_holds_it(&report.summary.1);
+
+        rows.attempt("C00001", 1, "one");
+        rows.verdict("C00001", 1, "FAIL");
+        rows.strike(
+            "C00001",
+            1,
+            false,
+            Some("V1"),
+            &[T1],
+            "verifier failed the change",
+        );
+        let report = rows.load("C00002");
+        assert_eq!(report.summary.0.key, MessageKey::DiagnosisVerdictFail);
+        assert_eq!(report.summary.0.args["findings"], Scalar::Int(1));
+        says_only_that_the_streak_holds_it(&report.summary.1);
+        assert_eq!(texts(&report.judge_notes), ["Missing edge case"]);
+
+        rows.attempt("C00001", 2, "two");
+        rows.check("attempt", 2, "two", "fail", "full_test");
+        rows.strike("C00001", 2, false, None, &[T1], "full suite regression");
+        let report = rows.load("C00002");
+        names_only_the_check(&report.summary.0, "full_test", 1);
+        assert_eq!(texts(&report.log_tail), ["full suite regression"]);
+        // The attempts stay those of the card that is shown.
+        assert!(report.attempts.is_empty() && report.same_gate.is_none());
+    }
+
+    #[test]
+    fn the_notes_of_another_cards_verdict_are_shown_once() {
+        let rows = Rows::new("strikes", T1);
+        rows.attempt("C00001", 1, "one");
+        rows.verdict("C00001", 1, "FAIL");
+        for n in [2, 3] {
+            rows.attempt("C00002", n, "one");
+            let why = "same change as a failed verdict";
+            rows.strike("C00002", n, false, Some("V1"), &[T1], why);
+        }
+        let report = rows.load("C00002");
+        assert_eq!(report.summary.0.key, MessageKey::DiagnosisVerdictFail);
+        assert_eq!(texts(&report.judge_notes), ["Missing edge case"]);
+        assert!(report.log_tail.is_empty());
+    }
+
+    #[test]
+    fn a_failed_pin_after_a_passed_review_is_not_a_judge_failure() {
+        let rows = Rows::new("strikes", T1);
+        rows.attempt("C00001", 1, "one");
+        rows.check("attempt", 1, "one", "pass", "done");
+        rows.verdict("C00001", 1, "PASS");
+        let why = "cannot pin acceptance: no acceptance test file to pin";
+        rows.strike("C00001", 1, false, Some("V1"), &[T1], why);
+        let report = rows.load("C00001");
+        assert_eq!(report.attempts[0].outcome, Outcome::TaskFail);
+        assert_eq!(report.attempts[0].verdict, Some(VerdictValue::Pass));
+        names_only_the_check(&report.summary.0, "pin", 1);
+        says_only_that_the_streak_holds_it(&report.summary.1);
+        assert_eq!(texts(&report.log_tail), [why]);
+    }
+
+    #[test]
+    fn an_attempt_keeps_its_failed_check_when_a_later_one_made_the_same_tree() {
+        let rows = Rows::new("strikes", T1);
+        for n in [1, 2] {
+            rows.attempt("C00001", n, "same");
+            rows.check("attempt", n, "same", "fail", "red_check");
+            rows.strike(
+                "C00001",
+                n,
+                false,
+                None,
+                &[T1],
+                "the test card has no red check",
+            );
+        }
+        let report = rows.load("C00001");
+        for a in &report.attempts {
+            assert_eq!(a.outcome, Outcome::TaskFail);
+            assert_eq!(a.check_stage.as_deref(), Some("red_check"));
+        }
+        names_only_the_check(report.same_gate.as_ref().unwrap(), "red_check", 2);
+
+        // The stored row now tells of another failure, so it is not that of the first two.
+        rows.attempt("C00001", 3, "same");
+        rows.check("attempt", 3, "same", "fail", "full_test");
+        rows.strike("C00001", 3, false, None, &[T1], "full suite regression");
+        let report = rows.load("C00001");
+        let stages: Vec<_> = report
+            .attempts
+            .iter()
+            .map(|a| a.check_stage.as_deref())
+            .collect();
+        assert_eq!(stages, [None, None, Some("full_test")]);
+        assert_eq!(report.attempts[0].outcome, Outcome::TaskFail);
+    }
+
+    #[test]
+    fn a_runner_crash_is_shown_when_the_runner_ended_badly() {
+        let rows = Rows::new("infra", T1);
+        rows.attempt("C00001", 1, "one");
+        rows.conn
+            .execute(
+                "UPDATE attempts SET outcome = 'timeout_infra', reason = 'worker timed out'",
+                [],
+            )
+            .unwrap();
+        let summary = rows.load("C00001").summary;
+        assert_eq!(summary.0.key, MessageKey::DiagnosisCheckNotRunRunnerCrashed);
+        assert_eq!(summary.1.key, MessageKey::DiagnosisVerdictNotJudged);
     }
 
     #[test]
