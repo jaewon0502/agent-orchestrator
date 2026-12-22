@@ -315,8 +315,19 @@ impl ForegroundWatch {
     /// the terminal. Only the acknowledged lease on this socket is renewed.
     #[cfg(unix)]
     pub fn connect_socket(path: impl Into<std::path::PathBuf>) -> Result<Self, LinkError> {
+        Self::over(orch_client::SocketClient::foreground(path))
+    }
+
+    /// Operate beside the terminal that already holds the foreground lease. This
+    /// connection asks for none, so it neither renews one nor ends one when dropped.
+    #[cfg(unix)]
+    pub fn connect_beside(path: impl Into<std::path::PathBuf>) -> Result<Self, LinkError> {
+        Self::over(orch_client::SocketClient::new(path))
+    }
+
+    #[cfg(unix)]
+    fn over(client: orch_client::SocketClient) -> Result<Self, LinkError> {
         use orch_client::{SocketAccess, SocketClient};
-        let client = SocketClient::foreground(path);
         let mut link = EngineLink::new(client).with_access(|client| match client.access() {
             Some(SocketAccess::Operate) => LinkAccess::Operate {
                 leased: client.has_lease(),

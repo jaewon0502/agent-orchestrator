@@ -90,6 +90,134 @@ pub fn doctor_no_report(locale: Locale) -> &'static str {
     localized(locale, NO_REPORT)
 }
 
+macro_rules! screen_text {
+    ($($name:ident = $key:literal,)+) => {
+        /// Fixed wording of the operating screen (`maedeup::operate`). Tests compare
+        /// these keys, never the translated text.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum ScreenText { $($name),+ }
+
+        impl ScreenText {
+            pub const ALL: &[Self] = &[$(Self::$name),+];
+
+            pub const fn key(self) -> &'static str {
+                match self { $(Self::$name => concat!("ui.operate.", $key)),+ }
+            }
+        }
+    };
+}
+
+screen_text! {
+    Operate = "operate",
+    ReadOnly = "read_only",
+    StopOnly = "stop_only",
+    Offline = "offline",
+    LeaseGone = "lease_gone",
+    Stopped = "stopped",
+    Paused = "paused",
+    TooSmall = "too_small",
+    Goal = "goal",
+    Questions = "questions",
+    Blueprint = "blueprint",
+    Prepare = "prepare",
+    Plan = "plan",
+    Intake = "intake",
+    MakingQuestions = "making_questions",
+    MakingBlueprint = "making_blueprint",
+    MakingPlan = "making_plan",
+    Recommended = "recommended",
+    FreeAnswer = "free_answer",
+    AiDecides = "ai_decides",
+    Answered = "answered",
+    Unanswered = "unanswered",
+    RestAi = "rest_ai",
+    Violations = "violations",
+    Toolchain = "toolchain",
+    Packages = "packages",
+    Playbook = "playbook",
+    Checks = "checks",
+    Proofs = "proofs",
+    Zones = "zones",
+    Landing = "landing",
+    Reserve = "reserve",
+    Guardrails = "guardrails",
+    Skills = "skills",
+    Arena = "arena",
+    None = "none",
+    OriginHuman = "origin.human",
+    OriginDecided = "origin.ai_decided",
+    OriginAuto = "origin.ai_auto",
+    AiCount = "ai_count",
+    ModeReview = "mode.review_important",
+    ModeAuto = "mode.auto",
+    LandBranch = "landing_target.branch",
+    LandDraft = "landing_target.draft_pr",
+    LandMain = "landing_target.main",
+    Feature = "playbook_kind.feature",
+    Prototype = "playbook_kind.prototype",
+    Bugfix = "playbook_kind.bugfix",
+    Hillclimb = "playbook_kind.hillclimb",
+    Gardening = "playbook_kind.gardening",
+    StepCanonical = "step.canonical",
+    StepSeedTree = "step.seed_tree",
+    StepEnvironment = "step.environment",
+    StepBaseline = "step.baseline",
+    StepSeedCommit = "step.seed_commit",
+    StepFolderLand = "step.folder_land",
+    AutoConfirm = "auto_confirm",
+    AutoLaunch = "auto_launch",
+    EngineTurn = "engine_turn",
+    MoreBelow = "more_below",
+    Unsupported = "unsupported",
+    KeysQuestions = "keys.questions",
+    KeysBlueprint = "keys.blueprint",
+    KeysLaunch = "keys.launch",
+    KeysFailure = "keys.failure",
+    KeysWait = "keys.wait",
+    KeysRead = "keys.read",
+    KeysText = "keys.text",
+    KeysDialog = "keys.dialog",
+    StopKey = "keys.stop",
+    SwitchGoal = "keys.switch",
+    OpenGoal = "keys.open",
+    WaitQuestions = "wait.questions",
+    WaitBlueprint = "wait.blueprint",
+    WaitFailure = "wait.failure",
+    WaitLaunch = "wait.launch",
+    InProgress = "wait.none",
+    AskDiscard = "ask.discard",
+    AskSeedOnly = "ask.seed_only",
+    AskCancel = "ask.cancel",
+    HumanOnly = "human_only",
+    AskAnswer = "ask.answer",
+    AskRevise = "ask.revise",
+    Sending = "sending",
+    Settling = "settling",
+    Done = "result.done",
+    Rejected = "result.rejected",
+    Stale = "result.stale",
+    Unknown = "result.unknown",
+    Changed = "result.changed",
+    NotNow = "result.not_now",
+    Expired = "result.expired",
+    Cancelled = "result.cancelled",
+    NoRights = "result.no_rights",
+    Empty = "result.empty",
+    TooLong = "result.too_long",
+    Masked = "result.masked",
+    DraftDropped = "result.draft_dropped",
+    MovedOn = "result.moved_on",
+    StopSent = "stop.sent",
+    StopDone = "stop.done",
+    StopUnknown = "stop.unknown",
+}
+
+impl ScreenText {
+    pub fn text(self, locale: Locale) -> &'static str {
+        localized(locale, self.key())
+    }
+}
+
 /// An interpolated message is a sequence of literals and typed values. Renderers must keep
 /// text origins and truncation markers, even when the text looks like another placeholder.
 #[derive(Debug, PartialEq)]
@@ -183,7 +311,9 @@ mod tests {
 
     /// Keys owned by the TUI. They live under `ui.*`, which no `MessageKey` may use (§26.5).
     fn tui_keys() -> impl Iterator<Item = &'static str> {
-        std::iter::once(NO_REPORT).chain(SOURCES)
+        std::iter::once(NO_REPORT)
+            .chain(SOURCES)
+            .chain(ScreenText::ALL.iter().map(|text| text.key()))
     }
 
     fn placeholders(key: MessageKey, text: &'static str) -> Option<BTreeSet<&'static str>> {
