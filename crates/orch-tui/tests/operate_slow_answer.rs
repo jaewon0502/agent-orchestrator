@@ -31,6 +31,23 @@ fn go_on(r: &mut Rig) {
     r.until("more polls", |r| r.wire.polls.load(SeqCst) > polls + 3);
 }
 
+fn lose(r: &mut Rig) {
+    r.wire.down.store(true, SeqCst);
+    r.until("the loss", |r| !r.screen.connected());
+}
+
+/// The connection returns, to an engine in the state of `name` that calls itself `run`.
+fn come_back(r: &mut Rig, name: &str, run: &str) {
+    let text = scenario(name).to_string();
+    assert!(text.contains("\"run-1\""));
+    let text = text.replace("\"run-1\"", &format!("\"{run}\""));
+    let mut engine = orch_mock::MockEngine::from_json(&text).unwrap();
+    engine.advance(5.0).unwrap();
+    *r.mock.lock().unwrap() = engine;
+    r.wire.down.store(false, SeqCst);
+    r.until("a connection", |r| r.screen.connected());
+}
+
 /// The answer to `1` is on its way, and the person presses `!`.
 fn stop_while_waiting(r: &mut Rig) {
     r.wire.hold_answer.store(true, SeqCst);
@@ -176,18 +193,46 @@ fn a_restarted_engine_ends_the_wait_with_an_unknown_result() {
     r.until_shown(ko(T::Settling));
     // A lost connection alone does not end it.
     for (run, waits) in [("run-1", true), ("run-2", false)] {
-        r.wire.down.store(true, SeqCst);
-        r.until("the loss", |r| !r.screen.connected());
-        let text = scenario("s0_three_questions").to_string();
-        assert!(text.contains("\"run-1\""));
-        let text = text.replace("\"run-1\"", &format!("\"{run}\""));
-        let mut engine = orch_mock::MockEngine::from_json(&text).unwrap();
-        engine.advance(5.0).unwrap();
-        *r.mock.lock().unwrap() = engine;
-        r.wire.down.store(false, SeqCst);
-        r.until("a connection", |r| r.screen.connected());
+        lose(&mut r);
+        come_back(&mut r, "s0_three_questions", run);
         assert_eq!(r.screen.busy(), waits, "{run}");
     }
     assert_eq!(r.screen.notice(), Some(T::Unknown));
     assert!(r.none_sent());
+}
+
+#[test]
+fn what_comes_by_itself_never_covers_the_word_on_a_stop() {
+    // The wait ends as unknown, with a new state, or the goal of the page is gone.
+    for (name, run) in [
+        ("s0_three_questions", "run-2"),
+        ("home_running", "run-2"),
+        ("home_running", "run-1"),
+    ] {
+        let mut r = questions();
+        fate(&r, ACCEPT);
+        r.key('1');
+        r.until_shown(ko(T::Settling));
+        lose(&mut r);
+        r.key('!');
+        assert_eq!(r.screen.notice(), Some(T::StopUnsent));
+        come_back(&mut r, name, run);
+        go_on(&mut r);
+        assert_eq!(r.screen.notice(), Some(T::StopUnsent), "{name} {run}");
+        assert!(r.none_sent());
+    }
+}
+
+#[test]
+fn the_word_on_a_stop_gives_way_to_what_the_person_does_next() {
+    let mut r = questions();
+    lose(&mut r);
+    r.key('!');
+    come_back(&mut r, "s0_three_questions", "run-2");
+    r.settle();
+    assert_eq!(r.screen.notice(), Some(T::StopUnsent));
+    r.key('1');
+    r.until("the answer", |r| !r.screen.busy() && !r.sent().is_empty());
+    assert_ne!(r.screen.notice(), Some(T::StopUnsent));
+    assert_eq!((stops(&r), writes(&r)), (0, 1));
 }

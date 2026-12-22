@@ -615,6 +615,10 @@ impl Operate {
     /// Take in answers, then the newest frame. Call it before each drawing.
     pub fn update(&mut self, now: Instant) {
         self.receive(now);
+        self.keep_stop_notice(|screen| screen.go_on(now));
+    }
+
+    fn go_on(&mut self, now: Instant) {
         self.show_picture();
         self.follow(now);
         let choices = self.choices();
@@ -892,15 +896,21 @@ impl Operate {
 
     fn receive(&mut self, now: Instant) {
         self.receive_stop();
-        // Whatever became of another request, the word on a full stop stays readable.
-        let stop = self.notice.take_if(|n| {
+        self.keep_stop_notice(|screen| screen.receive_answer(now));
+    }
+
+    /// Run what happens without the person. None of it covers the word on a full stop, which
+    /// stays until a newer one or until the person does something else.
+    fn keep_stop_notice(&mut self, run: impl FnOnce(&mut Self)) {
+        let about_stop = |n: &Notice| {
             matches!(
                 n.text,
                 T::StopSent | T::StopDone | T::StopUnsent | T::StopUnknown
             )
-        });
-        self.receive_answer(now);
-        if stop.is_some() {
+        };
+        let stop = self.notice.take_if(|n| about_stop(n));
+        run(self);
+        if stop.is_some() && !self.notice.as_ref().is_some_and(about_stop) {
             self.notice = stop;
         }
     }
