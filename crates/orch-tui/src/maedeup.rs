@@ -15,6 +15,7 @@ pub use settings::{Density, Preferences};
 use std::cell::Cell;
 mod mapping;
 pub mod nuri;
+pub mod operate;
 mod preview;
 mod screens;
 mod theme;

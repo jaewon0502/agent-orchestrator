@@ -1,6 +1,6 @@
 //! Read-only projection of the current contract snapshot. No display string is an action.
 use super::{Board, Decision, Goal, Job, Resource, metrics};
-use crate::i18n::{self, Part};
+use crate::i18n::{self, Part, ScreenText as T};
 use orch_contract::{
     ActivityVerb, CardKind, CardRow, CardState, Ecosystem, EngineState, Level, Locale, MessageKey,
     MessageRef, PackageChange, Snapshot, TextOrigin, TodoItem, TodoKind, ids::Kind,
@@ -22,7 +22,7 @@ pub(super) fn plain(value: &str) -> String {
 
 // Expand only catalog placeholders. Untrusted text remains a labelled, single-line
 // value even when it contains another placeholder or terminal controls.
-fn notice(locale: Locale, message: &MessageRef) -> String {
+pub(super) fn notice(locale: Locale, message: &MessageRef) -> String {
     let Some(parts) = i18n::message(locale, message) else {
         return message.key.as_str().to_owned();
     };
@@ -173,6 +173,9 @@ fn decision(item: &TodoItem, snapshot: &Snapshot) -> Decision {
         if let Some(hold) = &card.hold {
             use orch_contract::HoldKind::*;
             let why = match hold.hold_kind {
+                Blocked if let Some(why) = skipped(snapshot, card) => {
+                    why.text(snapshot.modes.locale)
+                }
                 Strikes => format!("실패 {}회", hold.strikes),
                 Blocked => "작업자가 진행할 수 없는 상태를 보고했습니다.".into(),
                 Overlap => "이전 보류 작업과 범위가 겹칩니다.".into(),
@@ -209,6 +212,153 @@ fn decision(item: &TodoItem, snapshot: &Snapshot) -> Decision {
         fields,
         ..Decision::default()
     }
+}
+
+/// Why a card that is not running does not move.
+pub(super) struct Stall<'a> {
+    why: T,
+    /// The card it waits for, if the snapshot has it.
+    on: Option<&'a CardRow>,
+    seconds: Option<u64>,
+}
+
+/// The skipped card that put this one on hold. The hold is `blocked` like the one of a worker
+/// that reported a block, but here no worker reported anything.
+pub(super) fn skipped<'a>(s: &'a Snapshot, card: &CardRow) -> Option<Stall<'a>> {
+    stall(s, card).filter(|stall| stall.why == T::StallSkipped)
+}
+
+impl Stall<'_> {
+    pub(super) fn text(&self, l: Locale) -> String {
+        let mut text = self.why.text(l).to_owned();
+        if let Some(card) = self.on {
+            let title = &card.title;
+            let more = if title.truncated { "…" } else { "" };
+            text.push_str(&format!(
+                ": {} [{}] {}{more}",
+                plain(&card.card_id),
+                i18n::source_label(l, title.origin),
+                plain(&title.text)
+            ));
+        }
+        if let Some(seconds) = self.seconds {
+            text.push_str(&format!(" {seconds}"));
+        }
+        text
+    }
+}
+
+/// The engine's reason, which it sends as `<class>:<reason> [card id or time]` in the object of
+/// the activity. A reason that this version does not know is told by its class; anything else
+/// that does not fit the form gives none, and so does a reason that the state already says. The
+/// code itself never reaches the screen.
+pub(super) fn stall<'a>(s: &'a Snapshot, card: &CardRow) -> Option<Stall<'a>> {
+    let object = card.activity.as_ref()?.object.as_ref()?;
+    if card.state == CardState::Running || object.origin != TextOrigin::Engine || object.truncated {
+        return None;
+    }
+    let (code, arg) = match object.text.split_once(' ') {
+        Some((code, arg)) => (code, Some(arg)),
+        None => (object.text.as_str(), None),
+    };
+    let (class, reason) = code.split_once(':')?;
+    let word = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_';
+    let well_formed = !reason.is_empty()
+        && reason.len() <= 64
+        && reason.bytes().all(word)
+        && arg
+            .is_none_or(|a| (1..=64).contains(&a.len()) && a.bytes().all(|b| b.is_ascii_graphic()));
+    if !well_formed {
+        return None;
+    }
+    let general = match class {
+        "environment" => T::StallEnvironment,
+        "implementation" => T::StallImplementation,
+        "card" => T::StallCard,
+        "order" => T::StallOrder,
+        "person" => T::StallPerson,
+        _ => return None,
+    };
+    let plainly = |why| Stall {
+        why,
+        on: None,
+        seconds: None,
+    };
+    let known = match (class, reason) {
+        ("environment", "retry_at") => {
+            return retry(s.at, arg?).map(|(why, seconds)| Stall {
+                why,
+                on: None,
+                seconds,
+            });
+        }
+        ("order", "dependency" | "awaits_build" | "behind") => {
+            let id = arg?;
+            return Some(Stall {
+                why: match reason {
+                    "dependency" => T::StallDependency,
+                    "awaits_build" => T::StallAwaitsBuild,
+                    _ => T::StallBehind,
+                },
+                on: s.cards.iter().find(|c| c.card_id == id),
+                seconds: None,
+            });
+        }
+        ("card", "dependency_skipped") => {
+            let id = arg?;
+            let blocked =
+                card.hold.as_ref().map(|h| h.hold_kind) == Some(orch_contract::HoldKind::Blocked);
+            return (card.state == CardState::Held && blocked).then(|| Stall {
+                why: T::StallSkipped,
+                on: s.cards.iter().find(|c| c.card_id == id),
+                seconds: None,
+            });
+        }
+        // Nothing is in its way, which explains nothing.
+        ("order", "next_step") => return None,
+        ("environment", "waiting_env") if card.state == CardState::WaitingEnv => return None,
+        ("implementation", "held_strikes") => T::HeldStrikes,
+        ("environment", "held_infra") => T::HeldInfra,
+        ("order", "held_overlap") => T::HeldOverlap,
+        ("person", "held_human_undo") => T::HeldUndo,
+        ("person", "held_one_way") => T::HeldOneWay,
+        ("card", "held_card_problem") => T::HeldCard,
+        ("card", "held_blocked") => T::HeldBlocked,
+        ("person", "stopped") => T::WhyHuman,
+        ("person", "paused") => T::StallPaused,
+        ("order", "goal_not_active") => T::StallGoal,
+        ("order", "lineage_held") => T::StallLineage,
+        ("order", "merge_queue_full") => T::StallQueueFull,
+        ("card", "no_build") => T::StallNoBuild,
+        ("card", "unreadable") => T::StallUnreadable,
+        ("environment", "no_route") => T::StallNoRoute,
+        // Not a person's pause. How it ends depends on more than this card (a goal that was
+        // under way needs `recovery_resume`), so the recovery row says that, not the reason.
+        ("environment", "lease_lost") => T::StallLease,
+        ("environment", "merge_queue_stopped") => T::StallQueueStopped,
+        ("environment", "waiting_env") => T::CardEnv,
+        ("environment", "environment_check_failed") => T::StallCheck,
+        ("environment", "baseline_unusable") => T::StallBaseline,
+        ("environment", "worker_unavailable") => T::StallWorker,
+        ("environment", "admission") => T::StallAdmission,
+        _ => return Some(plainly(general)),
+    };
+    // None of these takes an argument.
+    arg.is_none().then(|| plainly(known))
+}
+
+/// The seconds until a retry, by the clock of the snapshot. A time that has passed says only
+/// that: whether the engine tried again is for the engine to report.
+fn retry(now: f64, at: &str) -> Option<(T, Option<u64>)> {
+    if at.len() > 12 || !at.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let left = (at.parse::<f64>().ok()? - now).ceil();
+    Some(if left > 0.0 {
+        (T::StallRetry, Some(left as u64))
+    } else {
+        (T::StallRetryPast, None)
+    })
 }
 
 fn job(card: &CardRow) -> Option<Job> {
@@ -293,7 +443,12 @@ pub(super) fn worker_card(agent: &str, id: &str) -> String {
 
 // Count affected cards once and preserve every pending decision in its
 // priority order. Keep host failures and independent requests separate.
-fn group_blockers(board: &mut Board, todos: &[&TodoItem], cards: &[CardRow], engine_blocked: bool) {
+fn group_blockers(
+    board: &mut Board,
+    todos: &[&TodoItem],
+    snapshot: &Snapshot,
+    engine_blocked: bool,
+) {
     let mut by_card = HashMap::new();
     let mut explained = HashSet::new();
     let blockers = &mut board.blockers;
@@ -330,8 +485,13 @@ fn group_blockers(board: &mut Board, todos: &[&TodoItem], cards: &[CardRow], eng
             blockers.push(reason);
         }
     }
-    for card in cards {
-        let Some(row) = job(card) else { continue };
+    for card in &snapshot.cards {
+        let Some(mut row) = job(card) else { continue };
+        // Last, so that a narrow row loses the reason before the state.
+        if let Some(why) = stall(snapshot, card) {
+            let why = why.text(snapshot.modes.locale);
+            row.detail.push_str(&format!(" · {why}"));
+        }
         if let Some(&index) = by_card.get(card.card_id.as_str()) {
             if row.agent != "—" {
                 blockers[index] = worker_card(&row.agent, &blockers[index]);
@@ -412,7 +572,7 @@ pub(super) fn project(snapshot: &Snapshot) -> Board {
         decisions: todos.iter().map(|item| decision(item, snapshot)).collect(),
         ..Board::default()
     };
-    group_blockers(&mut board, &todos, &snapshot.cards, engine_blocked);
+    group_blockers(&mut board, &todos, snapshot, engine_blocked);
     place_constraints(&mut board, snapshot, engine_blocked);
     board
 }
@@ -511,6 +671,129 @@ mod tests {
         card.activity.as_mut().unwrap().verb = ActivityVerb::Idle;
         card.state = CardState::Checking;
         assert_eq!(job(&card).unwrap().detail, "검사 중 · 340초");
+    }
+
+    /// The rows and the blockers of `home_running` with this reason on a card in this state.
+    fn with_reason(state: CardState, object: Option<&str>, origin: TextOrigin) -> (Board, usize) {
+        let mock = MockEngine::load("home_running").unwrap();
+        let mut snapshot = mock.state().clone();
+        let mut line = snapshot
+            .cards
+            .iter()
+            .find_map(|c| c.activity.clone())
+            .unwrap();
+        line.verb = ActivityVerb::Idle;
+        line.stage = None;
+        line.object = object.map(|text| orch_contract::DisplayText::new(text, origin));
+        let card = snapshot
+            .cards
+            .iter_mut()
+            .find(|c| c.card_id == "C00017")
+            .unwrap();
+        card.state = state;
+        card.hold = None;
+        card.elapsed_s = None;
+        card.activity = Some(line);
+        let decisions = snapshot.todo.decide_now.len();
+        (project(&snapshot), decisions)
+    }
+
+    fn detail(board: &Board) -> &str {
+        let row = board.jobs.iter().find(|j| j.id == "C00017").unwrap();
+        &row.detail
+    }
+
+    #[test]
+    fn a_card_that_does_not_move_says_its_state_and_then_the_reason() {
+        use CardState::*;
+        let engine = TextOrigin::Engine;
+        let ko = |text: T| text.text(Locale::Ko);
+        for (state, code, action, why) in [
+            (Ready, "environment:no_route", "준비됨", T::StallNoRoute),
+            (Waiting, "order:goal_not_active", "대기", T::StallGoal),
+            (Waiting, "order:something_new", "대기", T::StallOrder),
+            (Held, "implementation:held_strikes", "보류", T::HeldStrikes),
+            (Stopped, "person:stopped", "정지", T::WhyHuman),
+            (Judging, "environment:no_route", "판정 중", T::StallNoRoute),
+            (
+                Judging,
+                "environment:admission",
+                "판정 중",
+                T::StallAdmission,
+            ),
+            (Ready, "environment:lease_lost", "준비됨", T::StallLease),
+            (Queued, "environment:lease_lost", "병합 대기", T::StallLease),
+            (Queued, "person:paused", "병합 대기", T::StallPaused),
+        ] {
+            let (board, decisions) = with_reason(state, Some(code), engine);
+            assert_eq!(detail(&board), format!("{action} · {}", ko(why)));
+            // It is no decision, and a card that only waits is no blocker.
+            assert_eq!(board.decisions.len(), decisions);
+            let (before, _) = with_reason(state, None, engine);
+            assert_eq!(board.blockers.len(), before.blockers.len(), "{code}");
+        }
+    }
+
+    #[test]
+    fn a_decision_names_the_skipped_card_and_not_a_workers_report() {
+        let mock = MockEngine::load("home_running").unwrap();
+        let mut snapshot = mock.state().clone();
+        let mut line = snapshot
+            .cards
+            .iter()
+            .find_map(|c| c.activity.clone())
+            .unwrap();
+        let mut item = snapshot.todo.decide_now[0].clone();
+        item.target = Some(orch_contract::TargetRef {
+            kind: Kind::Card,
+            id: "C00014".into(),
+        });
+        let mut why = |code: &str| {
+            line.object = Some(orch_contract::DisplayText::new(code, TextOrigin::Engine));
+            let card = snapshot
+                .cards
+                .iter_mut()
+                .find(|c| c.card_id == "C00014")
+                .unwrap();
+            card.hold.as_mut().unwrap().hold_kind = orch_contract::HoldKind::Blocked;
+            card.activity = Some(line.clone());
+            let shown = decision(&item, &snapshot);
+            let field = shown.fields.iter().find(|(name, _)| *name == "보류 원인");
+            field.unwrap().1.clone()
+        };
+        let skipped = why("card:dependency_skipped C00017");
+        let text = T::StallSkipped.text(Locale::Ko);
+        assert!(skipped.starts_with(&format!("{text}: C00017")), "{skipped}");
+        for code in ["card:held_blocked", "card:dependency_skipped"] {
+            assert_eq!(why(code), "작업자가 진행할 수 없는 상태를 보고했습니다.");
+        }
+    }
+
+    #[test]
+    fn a_row_without_a_reason_of_the_engine_is_as_before() {
+        use CardState::*;
+        let (engine, worker) = (TextOrigin::Engine, TextOrigin::Worker);
+        for (state, object, origin, expected) in [
+            (Waiting, None, engine, "대기"),
+            (Waiting, Some("order:goal_not_active"), worker, "대기"),
+            (Waiting, Some("order:next_step"), engine, "대기"),
+            (Waiting, Some("no code"), engine, "대기"),
+            (
+                WaitingEnv,
+                Some("environment:waiting_env"),
+                engine,
+                "환경 대기",
+            ),
+            (
+                Running,
+                Some("environment:no_route"),
+                engine,
+                "응답 기다림 · 0초",
+            ),
+        ] {
+            let (board, _) = with_reason(state, object, origin);
+            assert_eq!(detail(&board), expected, "{object:?}");
+        }
     }
 
     #[test]

@@ -129,7 +129,7 @@ impl HomeInput {
     }
 }
 
-fn dubeolsik(key: char) -> Option<char> {
+pub(crate) fn dubeolsik(key: char) -> Option<char> {
     "ㅂㅈㄷㄱㅅㅛㅕㅑㅐㅔㅁㄴㅇㄹㅎㅗㅓㅏㅣㅋㅌㅊㅍㅠㅜㅡ"
         .chars()
         .zip("qwertyuiopasdfghjklzxcvbnm".chars())
