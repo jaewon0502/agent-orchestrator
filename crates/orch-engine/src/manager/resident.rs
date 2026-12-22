@@ -21,7 +21,7 @@ use super::planning::{self, Planner, Planning};
 use super::ports::{Clock, LiveJudge, Pump, WorkResult, WorkerFailure};
 use super::proofs::Proofs;
 use super::runtime::{self, PhaseContext, ReviewMode, Turn};
-use super::{backpressure, holds, rules};
+use super::{backpressure, holds, rules, stall};
 use crate::admission::{MacPoint, Mode, Reservation, ShedCandidate, pick_victim, prior_peak};
 use crate::criteria::DoneCriterion;
 use crate::gitops::Canonical;
@@ -1493,6 +1493,29 @@ impl<'a, P: Pool> Resident<'a, P> {
         Ok(Readiness::Ran)
     }
 
+    /// Keep, or clear, why a ready card could not start when nothing else in the database
+    /// shows it ([`stall`]).
+    fn note_dispatch_block(&mut self, why: Option<&str>) -> Result<()> {
+        let key = stall::dispatch_block_key(&self.repo);
+        let noted = read::kv_get(&self.conn, &key)?;
+        if noted.as_ref().and_then(|v| v.as_str()) == why {
+            return Ok(());
+        }
+        let now = self.clock.now();
+        orch_store::write(&mut self.conn, |tx| {
+            kv_set(tx, &key, &serde_json::json!(why), now)
+        })?;
+        Ok(())
+    }
+
+    /// The result of a check before dispatch, a failure noted as the reason cards wait.
+    fn note_failed_check<T>(&mut self, result: Result<T>) -> Result<T> {
+        if result.is_err() {
+            self.note_dispatch_block(Some("environment_check_failed"))?;
+        }
+        result
+    }
+
     fn dispatch(&mut self, cards: &[Card], failed: &mut Option<Error>) -> Result<bool> {
         let now = self.clock.now();
         if self.baseline_retry.is_some_and(|until| now < until) {
@@ -1512,6 +1535,7 @@ impl<'a, P: Pool> Resident<'a, P> {
                 .workers
                 .retain(|o| !self.binding_retry.contains_key(&o.id));
             if config.workers.is_empty() {
+                self.note_dispatch_block(Some("worker_unavailable"))?;
                 continue;
             }
             let policy = config
@@ -1525,8 +1549,11 @@ impl<'a, P: Pool> Resident<'a, P> {
                 continue;
             }
             if !checked {
-                runtime::validate_environment(&self.conn, &self.git, card, &config)?;
-                let readiness = self.ready(&config)?;
+                let checked_environment =
+                    runtime::validate_environment(&self.conn, &self.git, card, &config);
+                self.note_failed_check(checked_environment)?;
+                let readiness = self.ready(&config);
+                let readiness = self.note_failed_check(readiness)?;
                 // Applied while the preflight or the baseline ran: nothing starts with the
                 // policy read before, and the next step checks again with the new one.
                 let current = runtime::policy_current(&self.conn, &config.snapshot);
@@ -1539,6 +1566,7 @@ impl<'a, P: Pool> Resident<'a, P> {
                 }
                 if readiness == Readiness::Unusable {
                     self.baseline_retry = Some(self.clock.now() + 30.0);
+                    self.note_dispatch_block(Some("baseline_unusable"))?;
                     return Ok(false);
                 }
                 self.baseline_retry = None;
@@ -1568,7 +1596,9 @@ impl<'a, P: Pool> Resident<'a, P> {
             if self.isolate(card, may_start, failed)? != Some(true) {
                 continue;
             }
-            runtime::validate_environment(&self.conn, &self.git, card, &config)?;
+            let checked_environment =
+                runtime::validate_environment(&self.conn, &self.git, card, &config);
+            self.note_failed_check(checked_environment)?;
             self.sample(self.clock.now())?;
             let mut engine = step_engine(
                 &mut self.conn,
@@ -1582,7 +1612,9 @@ impl<'a, P: Pool> Resident<'a, P> {
             engine.admission = Some(&mut self.places);
             let mut bound = None;
             let mut unavailable = None;
+            let mut asked = false;
             let claim = engine.claim_worker(&self.git, &card.id, |route| {
+                asked = true;
                 if runtime::pending_stop(&self.paths) {
                     return false;
                 }
@@ -1622,7 +1654,15 @@ impl<'a, P: Pool> Resident<'a, P> {
                     )
                 })?;
             }
-            let Some(claim) = claim else { continue };
+            let Some(claim) = claim else {
+                if asked {
+                    self.note_dispatch_block(Some("worker_unavailable"))?;
+                } else if !self.places.blocked_reasons().is_empty() {
+                    self.note_dispatch_block(Some("admission"))?;
+                }
+                continue;
+            };
+            self.note_dispatch_block(None)?;
             let claim = Arc::new(claim);
             let job = claim.work();
             let id = job.attempt_id.to_owned();

@@ -105,18 +105,24 @@ pub fn cancelled_dependency<'a>(card: &'a Card, repo_cards: &[Card]) -> Option<&
     })
 }
 
-/// A build also depends on its test card. A pinned dependency counts only for a
-/// non-end-to-end test card (§3.1, §9.1).
+/// The first dependency a card still waits for. A build also depends on its test card. A
+/// pinned dependency counts only for a non-end-to-end test card (§3.1, §9.1).
 #[must_use]
-pub fn deps_ready(card: &Card, repo_cards: &[Card]) -> bool {
-    dependencies(card).all(|id| {
-        repo_cards.iter().find(|c| &c.id == id).is_some_and(|dep| {
+pub fn unmet_dependency<'a>(card: &'a Card, repo_cards: &[Card]) -> Option<&'a str> {
+    dependencies(card).map(String::as_str).find(|id| {
+        !repo_cards.iter().find(|c| c.id == *id).is_some_and(|dep| {
             dep.state == CardState::Merged
                 || (dep.spec.kind == CardKind::Test
                     && !dep.spec.end_to_end
                     && dep.state == CardState::Pinned)
         })
     })
+}
+
+/// Whether a card waits for no other card.
+#[must_use]
+pub fn deps_ready(card: &Card, repo_cards: &[Card]) -> bool {
+    unmet_dependency(card, repo_cards).is_none()
 }
 
 /// Does this merge or pin clear an open strike of the same lineage (§5, DN-30)?

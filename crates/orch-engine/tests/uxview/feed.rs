@@ -329,7 +329,9 @@ fn a_snapshot_could_also_be_built_again_from_the_database() {
     step(&db, &mut feed, NOW + 1.0);
     let mut again = facts();
     again.seq = feed.seq();
-    let built: Snapshot = db.snap(&again, &mut orch_engine::uxview::TodoVersions::new());
+    let built: Snapshot =
+        uxview::explained(&db.conn, &again, NOW, &mut TodoVersions::new()).expect("snapshot");
+    assert_could_send(&built);
     let mut held = feed.snapshot().clone();
     held.at = built.at;
     assert_eq!(held, built, "the feed's snapshot is the database's");

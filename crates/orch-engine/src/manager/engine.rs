@@ -242,9 +242,7 @@ impl<'a> Engine<'a> {
     }
 
     pub(super) fn stopped(&self, scope: &str, id: &str) -> bool {
-        self.stops
-            .iter()
-            .any(|s| s.scope == "all" || (s.scope == scope && s.target.as_deref() == Some(id)))
+        stopped(&self.stops, scope, id)
     }
 
     pub(super) fn refresh_routes(&mut self) -> Result<()> {
@@ -259,15 +257,7 @@ impl<'a> Engine<'a> {
     }
 
     pub(super) fn available(&self, o: &Offering) -> bool {
-        !self.stopped("offering", &o.id)
-            && !self.stopped("vendor", &o.model_vendor)
-            && !self.unavailable.disabled.contains(&o.id)
-            && !self.unavailable.exhausted.contains(&o.limit_owner)
-            && !self
-                .unavailable
-                .models
-                .get(&o.limit_owner)
-                .is_some_and(|m| m.contains(&o.model))
+        offering_available(o, &self.stops, &self.unavailable)
     }
 
     pub(super) fn due(&self, id: &str) -> bool {
@@ -662,6 +652,28 @@ pub(super) fn tree_paths(git: &Canonical, rev: &str) -> Result<Vec<String>> {
         .keys()
         .map(|s| glob_text(s).into_owned())
         .collect())
+}
+
+pub(super) fn stopped(stops: &[StopRow], scope: &str, id: &str) -> bool {
+    stops
+        .iter()
+        .any(|s| s.scope == "all" || (s.scope == scope && s.target.as_deref() == Some(id)))
+}
+
+/// Whether a route may take work: not stopped, off or out of quota.
+pub(super) fn offering_available(
+    o: &Offering,
+    stops: &[StopRow],
+    off: &orch_store::routes::Unavailable,
+) -> bool {
+    !stopped(stops, "offering", &o.id)
+        && !stopped(stops, "vendor", &o.model_vendor)
+        && !off.disabled.contains(&o.id)
+        && !off.exhausted.contains(&o.limit_owner)
+        && !off
+            .models
+            .get(&o.limit_owner)
+            .is_some_and(|m| m.contains(&o.model))
 }
 
 pub(super) fn event(

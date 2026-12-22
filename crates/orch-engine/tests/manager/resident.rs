@@ -4041,3 +4041,116 @@ fn a_card_whose_runner_cannot_run_is_held_with_the_runner_as_the_reason() {
     let hold = read::card_hold(&f.conn, CARD).unwrap().unwrap();
     assert!(hold.reason.unwrap().contains("vitest"));
 }
+
+/// Every unfinished card's reason code, and the check that nothing stands unexplained: with no
+/// worker running, no card may be left waiting for a next step that does not take it.
+fn reasons(f: &Registered) -> std::collections::BTreeMap<String, String> {
+    use orch_engine::manager::stall::{Stall, stalls};
+    assert!(read::list_running_attempts(&f.conn).unwrap().is_empty());
+    let stalls = stalls(&f.conn, Fixed.now()).unwrap();
+    for card in read::list_cards(&f.conn, Default::default()).unwrap() {
+        if matches!(card.state.as_str(), "merged" | "cancelled") {
+            continue;
+        }
+        let why = &stalls[&card.id].why;
+        assert_ne!(
+            *why,
+            Stall::Next,
+            "{} {} has no reason",
+            card.id,
+            card.state
+        );
+    }
+    stalls
+        .into_iter()
+        .map(|(id, stalled)| (id, stalled.why.code()))
+        .collect()
+}
+
+#[test]
+fn every_card_has_a_reason_when_nothing_runs() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let mut f = Registered::new();
+    let pool = Script::default();
+    pool.busy.set(true);
+    let mut judge = Judges::default();
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+    macro_rules! settle {
+        () => {{
+            for _ in 0..3 {
+                resident.step(&mut judge).unwrap();
+            }
+            reasons(&f)
+        }};
+    }
+    let waits = format!("order:dependency {CARD}");
+
+    // No seat takes the card.
+    let found = settle!();
+    assert_eq!(found[CARD], "environment:worker_unavailable");
+    assert_eq!(found[SIBLING], waits);
+
+    // The person pauses the queue, then stops the card.
+    let now = Fixed.now();
+    orch_store::write(&mut f.conn, |tx| {
+        orch_store::write::kv_set(
+            tx,
+            orch_engine::control::PAUSE_KV_KEY,
+            &serde_json::json!(true),
+            now,
+        )
+    })
+    .unwrap();
+    assert_eq!(settle!()[CARD], "person:paused");
+    orch_store::write(&mut f.conn, |tx| {
+        orch_store::write::kv_set(
+            tx,
+            orch_engine::control::PAUSE_KV_KEY,
+            &serde_json::json!(false),
+            now,
+        )
+    })
+    .unwrap();
+
+    // Every route is off.
+    f.conn
+        .execute("UPDATE offerings SET disabled = 1", [])
+        .unwrap();
+    assert_eq!(settle!()[CARD], "environment:no_route");
+
+    // The screens get the same reason.
+    let facts = orch_engine::uxview::EngineFacts::new("R1", 1.0);
+    let snap = orch_engine::uxview::explained(
+        &f.conn,
+        &facts,
+        Fixed.now(),
+        &mut orch_engine::uxview::TodoVersions::new(),
+    )
+    .unwrap();
+    let shown = |id: &str| {
+        let card = snap.cards.iter().find(|c| c.card_id == id).unwrap();
+        let line = card.activity.clone().unwrap();
+        line.object.unwrap().text
+    };
+    assert_eq!(shown(CARD), "environment:no_route");
+    assert_eq!(shown(SIBLING), waits);
+
+    // A held card keeps its class apart from the environment's.
+    f.conn
+        .execute("UPDATE offerings SET disabled = 0", [])
+        .unwrap();
+    pool.busy.set(false);
+    let started = pool.starts.borrow().len();
+    for _ in 0..3 {
+        resident.step(&mut judge).unwrap();
+    }
+    assert_eq!(pool.starts.borrow().len(), started + 1);
+    pool.finish(started, blocked());
+    let found = settle!();
+    assert_eq!(found[CARD], "card:held_blocked");
+    assert_eq!(found[SIBLING], waits);
+}

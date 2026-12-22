@@ -21,7 +21,7 @@ use orch_contract::{
 use orch_store::{Connection, StoreError};
 
 use super::diff::{Unsent, diff};
-use super::{EngineFacts, SnapshotError, TodoVersions, day_start, snapshot};
+use super::{EngineFacts, SnapshotError, TodoVersions, day_start, explained};
 
 /// §27.6: the events the engine keeps for a screen catching up; one further behind resyncs.
 pub const RING: usize = 1_000;
@@ -117,7 +117,7 @@ impl Feed {
     /// # Errors
     /// A database failure or [`SnapshotError::TooLarge`].
     pub fn start(conn: &Connection, facts: &EngineFacts, now: f64) -> Result<Self, SnapshotError> {
-        Self::start_with(conn, facts, now, snapshot)
+        Self::start_with(conn, facts, now, explained)
     }
 
     fn start_with(
@@ -194,7 +194,7 @@ impl Feed {
         }
         let mut facts_seq = facts.clone();
         facts_seq.seq = self.current.seq;
-        let mut next = snapshot(conn, &facts_seq, now, &mut self.versions)?;
+        let mut next = explained(conn, &facts_seq, now, &mut self.versions)?;
         self.live_banners
             .retain(|b| b.expires_at.is_none_or(|t| t > now));
         for banner in &self.live_banners {
@@ -434,6 +434,7 @@ fn resync(reason: &str) -> UxEventBody {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::uxview::snapshot;
     use orch_contract::Counters;
 
     fn base() -> Snapshot {
