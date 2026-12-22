@@ -57,6 +57,8 @@ impl WorkerFailure {
             Self::ModelUnavailable => (Outcome::ModelUnavailable, "requested model unavailable"),
             Self::BillingBlocked => (Outcome::BillingBlocked, "subscription billing blocked"),
             Self::Drift => (Outcome::HarnessDrift, DRIFT_REASON),
+            // A turn reports this as a task failure; a probe that hits it is retried.
+            Self::OutputCap => (Outcome::Transient, "worker printed past the output cap"),
             Self::LimitReached | Self::LimitUntil(_) => {
                 (Outcome::QuotaExhausted, "worker quota exhausted")
             }

@@ -635,7 +635,8 @@ impl<A: WorkerAdapter> Session<A> {
                     return Ok(());
                 }
                 Err(LoginRequired) => (),
-                Err(Transient | Timeout) => reserved.busy = true,
+                // A probe that printed past a cap says nothing about the account.
+                Err(Transient | Timeout | WorkerFailure::OutputCap) => reserved.busy = true,
                 Err(e) => return Err(e),
             }
             reserved.seat = self

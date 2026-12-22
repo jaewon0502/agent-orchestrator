@@ -408,6 +408,11 @@ impl Stream {
     }
 
     pub fn failure(&self, error: WorkerFailure) -> Failure {
+        // Printing past a cap is a runaway turn, whatever it had done. An account
+        // refusal it had already reported still explains it.
+        if error == WorkerFailure::OutputCap {
+            return self.refusal().map_or(Failure::Task, Failure::Infra);
+        }
         // The process supervisor interrupts both deadlines and runaway
         // turns with SIGINT. Neither a pre-init timeout nor a zero-tool
         // timeout counts as a task failure.
@@ -912,6 +917,17 @@ mod tests {
             let reason = s.tool(&launch, &tool).unwrap_err();
             assert!(matches!(s.failure(reason), Failure::Task));
         }
+    }
+
+    #[test]
+    fn printing_past_a_cap_is_a_task_failure_unless_the_account_was_refused() {
+        let mut s = Stream::new(Role::R1, Duration::from_secs(600));
+        assert!(matches!(s.failure(WorkerFailure::OutputCap), Failure::Task));
+        s.auth = true;
+        assert!(matches!(
+            s.failure(WorkerFailure::OutputCap),
+            Failure::Infra(LoginRequired)
+        ));
     }
 
     #[test]
