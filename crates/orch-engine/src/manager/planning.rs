@@ -157,6 +157,8 @@ struct Task {
     offering: Offering,
     cancel: Arc<AtomicBool>,
     started: Instant,
+    /// The newest event when the call started.
+    since: i64,
     thread: JoinHandle<Reply>,
 }
 
@@ -260,6 +262,8 @@ impl Planning {
         }
         let answer = match reply.answer {
             Ok(answer) => answer,
+            // The stop ended the call, and a person lifted it before this step.
+            Err(_) if crate::control::full_stop_since(conn, task.since)? => return Ok(true),
             Err(failure) => {
                 self.failed(conn, &task.goal_id, &task.offering, failure, now)?;
                 return Ok(true);
@@ -464,6 +468,7 @@ impl Planning {
             prompt,
             cancel: Arc::clone(&cancel),
         };
+        let since = crate::control::newest_event(conn)?;
         let Some(mut planner) = self.planner.take() else {
             return Ok(false);
         };
@@ -481,6 +486,7 @@ impl Planning {
             offering,
             cancel,
             started: Instant::now(),
+            since,
             thread,
         });
         Ok(true)

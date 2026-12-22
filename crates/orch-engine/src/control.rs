@@ -128,6 +128,28 @@ pub fn has_full_stop(conn: &Connection) -> Result<bool, StoreError> {
     Ok(read::active_stops(conn)?.iter().any(|s| s.scope == "all"))
 }
 
+/// The number of the newest event, for [`full_stop_since`].
+///
+/// # Errors
+/// A database failure.
+pub fn newest_event(conn: &Connection) -> Result<i64, StoreError> {
+    Ok(conn.query_row("SELECT COALESCE(MAX(n), 0) FROM events", [], |r| r.get(0))?)
+}
+
+/// Whether a full stop was recorded after event `n`, lifted again or not. It ended every CLI
+/// that ran then, so such a call's failure says nothing about its route.
+///
+/// # Errors
+/// A database failure.
+pub fn full_stop_since(conn: &Connection, n: i64) -> Result<bool, StoreError> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM events WHERE n > ?1 AND kind = 'stopped' \
+         AND json_extract(subject_ids, '$.scope') = 'all')",
+        [n],
+        |r| r.get(0),
+    )?)
+}
+
 /// Pause: when not paused yet, set the key and record a `paused` event. Returns whether
 /// this call paused (the reference answers `{"paused": true}` either way).
 ///

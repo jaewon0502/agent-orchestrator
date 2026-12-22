@@ -503,6 +503,37 @@ fn a_stop_ends_the_running_call_before_the_manager_ends() -> Test {
     Ok(())
 }
 
+/// A stop pressed and lifted between two steps has ended the call: its route did not fail,
+/// so the goal asks again at once.
+#[test]
+fn a_call_ended_by_a_stop_that_was_lifted_meanwhile_is_no_failure() -> Test {
+    let room = Room::new(ApprovalMode::ReviewImportant)?;
+    let script = Script::default();
+    script
+        .answers
+        .lock()
+        .unwrap()
+        .push_back(Err(WorkerFailure::Timeout));
+    script.say(NO_QUESTIONS);
+    let mut other = orch_store::open(room.paths.db())?;
+    let mut measure = || None;
+    let mut resident = open(&room, &mut measure, &script);
+    resident.step(&mut Nothing::default())?;
+    assert!(resident.planning_busy());
+    orch_store::write(&mut other, |tx| {
+        crate::control::stop(tx, "all", None, 0, 11.0)
+            .map_err(|_| orch_store::StoreError::Invalid("stop"))
+    })?;
+    orch_store::write(&mut other, |tx| {
+        crate::control::resume(tx, "all", None, 11.0)
+            .map_err(|_| orch_store::StoreError::Invalid("resume"))
+    })?;
+    settle(&mut resident);
+    drop(resident);
+    assert_eq!(room.phase(), GoalPhase::Blueprint);
+    Ok(())
+}
+
 #[test]
 fn a_draft_becomes_a_design_and_cards_the_engine_accepts() -> Test {
     let base = draft::Base {

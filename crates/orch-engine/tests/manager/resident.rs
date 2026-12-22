@@ -2682,6 +2682,62 @@ fn a_full_stop_lifted_as_the_manager_would_end_keeps_it() {
     assert!(read::active_stops(&f.conn).unwrap().is_empty());
 }
 
+/// A stop pressed and lifted while a review runs has ended that review: the verifier did not
+/// fail, so it judges the change at once.
+#[test]
+fn a_review_ended_by_a_stop_that_was_lifted_meanwhile_is_no_failure() {
+    /// Its CLI ends on the stop, which the person has lifted by then.
+    struct Ended {
+        socket: std::path::PathBuf,
+        runs: usize,
+    }
+    impl orch_engine::manager::ports::LiveJudge for Ended {
+        fn try_judge(&mut self, _: Review<'_>, _: &str) -> Result<Verdict, WorkerFailure> {
+            self.runs += 1;
+            if self.runs > 1 {
+                return Ok(pass());
+            }
+            let stop = act_params("r-1", "stop", "null", r#""scope":"all""#);
+            let stopped = ask(&self.socket, &stop);
+            assert_eq!(stopped["result"]["status"], "done", "{stopped}");
+            let resume = act_params("r-2", "resume", r#""resume_all:all""#, r#""scope":"all""#);
+            let asked = ask(&self.socket, &resume);
+            let lifted = ask(&self.socket, &confirm_line("r-3", &asked));
+            assert_eq!(lifted["result"]["status"], "done", "{lifted}");
+            Err(WorkerFailure::Timeout)
+        }
+    }
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = Registered::new();
+    let pool = Script::default();
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+    resident.serve_humans(operate()).unwrap();
+    resident.step(&mut Judges::default()).unwrap();
+    pool.finish(0, pool.run(0, &f, Action::Write));
+    let mut judge = Ended {
+        socket: f.paths.human_socket(),
+        runs: 0,
+    };
+    resident.step(&mut judge).unwrap();
+    assert!(!f.paths.stop_request().exists());
+    assert!(read::active_stops(&f.conn).unwrap().is_empty());
+    let left_out = work::get_card_retry(&f.conn, CARD)
+        .unwrap()
+        .map(|r| r.judge_excluded)
+        .unwrap_or_default();
+    assert!(left_out.is_empty(), "{left_out:?}");
+    // The clock stands still: nothing had to be waited for.
+    for _ in 0..3 {
+        resident.step(&mut judge).unwrap();
+    }
+    assert_eq!(judge.runs, 2);
+    assert_ne!(row(&f, CARD).state, "judging");
+}
+
 /// A control folder whose plan applies: every offering its routes name has an alias, and
 /// another vendor verifies.
 fn control_folder() -> TempDir {

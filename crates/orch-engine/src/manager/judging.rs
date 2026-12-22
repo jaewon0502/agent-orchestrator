@@ -320,6 +320,7 @@ impl Engine<'_> {
             rubric: rubric.as_deref().unwrap_or_default(),
         };
         let started = std::time::Instant::now();
+        let before = crate::control::newest_event(self.conn)?;
         let (outcome, (findings, repro_tests), spend) =
             if let Some(judge) = self.live_judge.as_deref_mut() {
                 // The model call runs aside while the manager thread answers people.
@@ -363,6 +364,8 @@ impl Engine<'_> {
                 || !self.due(&c.id)
                 || !self.available(o)
                 || crate::control::paused(self.conn)?
+                // A person may have lifted the stop that ended this review.
+                || (outcome.is_err() && crate::control::full_stop_since(self.conn, before)?)
             {
                 return Ok(false);
             }
