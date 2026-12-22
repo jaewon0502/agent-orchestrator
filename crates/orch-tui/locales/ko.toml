@@ -760,3 +760,5 @@ ui.operate.copy_by_hand = "자동으로 복사하지 못했습니다. 직접 골
 ui.operate.finish.picture.opened = "그림을 열었습니다."
 ui.operate.finish.picture.path = "이 컴퓨터에서 열 수 없어 경로만 보입니다."
 ui.operate.keys.diff = "↑↓ 파일 · Enter 이 파일만 보기 · PgUp/PgDn 읽기 · Esc 브리핑"
+ui.operate.finish.proof.unverified = "미확인"
+ui.operate.finish.not_given = "제공되지 않음"
