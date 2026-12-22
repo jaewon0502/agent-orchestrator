@@ -144,6 +144,9 @@ pub(super) struct Module {
     /// Whether this goal has a page, and why it waits for the person.
     /// `T::InProgress` means that it has one and does not wait.
     pub claims: fn(&View) -> Option<T>,
+    /// Whether a key of this page can send something for this row of `todo.decide_now`. The home
+    /// counts only such rows as decisions and shows the others as ones to look at.
+    pub answers: fn(&View, &TodoItem) -> bool,
     /// Everything a request from this page depends on, `found` included. A change blocks keys
     /// until it has been read and closes an open input line, so leave out clocks and progress.
     pub content: fn(&View) -> Value,

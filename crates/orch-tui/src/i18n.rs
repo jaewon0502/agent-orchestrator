@@ -131,6 +131,8 @@ screen_text! {
     Running = "running.title",
     Loading = "loading",
     LoadFailed = "load_failed",
+    ProofUnverified = "finish.proof.unverified",
+    NotGiven = "finish.not_given",
     DiffTitle = "finish.diff.title",
     DiffFailed = "finish.diff.failed",
     DiffEmpty = "finish.diff.empty",

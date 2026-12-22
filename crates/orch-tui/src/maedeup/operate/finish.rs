@@ -25,6 +25,7 @@ use serde_json::{Value, json};
 
 pub(super) static PAGE: Module = Module {
     claims,
+    answers,
     content,
     rows: |v| match opened(v) {
         Open::Briefing => read(v).map_or(0, |b| artifacts(&b).len()),
@@ -110,6 +111,12 @@ fn unread<'a>(v: &View<'a>) -> Option<&'a TodoItem> {
         TodoKind::BriefingUnread,
         &TargetRef::new(Kind::Briefing, id).ok()?,
     )
+}
+
+/// `2` lands the goal and `x` marks its briefing as read. No other row has a key here.
+fn answers(v: &View, item: &TodoItem) -> bool {
+    let is = |row: Option<&TodoItem>| row.is_some_and(|r| r.item_id == item.item_id);
+    is(unread(v)) || (is(landing_row(v)) && !landings(v).is_empty())
 }
 
 fn landing_row<'a>(v: &View<'a>) -> Option<&'a TodoItem> {
@@ -870,5 +877,48 @@ fn results(l: Locale, b: &Briefing, out: &mut Lines) {
             _ => continue,
         };
         fact(l, T::TryIt, text, WHITE, out);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use orch_mock::MockEngine;
+
+    #[test]
+    fn only_rows_with_a_key_on_this_page_count_as_answerable() {
+        let mut mock = MockEngine::load("s5_landing_branch").unwrap();
+        mock.advance(35.0).unwrap();
+        let answerable = |snapshot: &orch_contract::Snapshot| -> Vec<TodoKind> {
+            let v = View {
+                snapshot,
+                goal: &snapshot.goals[0],
+                locale: Locale::Ko,
+                row: 0,
+                open: None,
+                found: None,
+                failed: false,
+                result: None,
+                feedback: &[],
+            };
+            let all = snapshot.todo.decide_now.iter().chain(&snapshot.todo.fyi);
+            all.filter(|i| answers(&v, i)).map(|i| i.kind).collect()
+        };
+        let mut snapshot = mock.state().clone();
+        assert!(snapshot.todo.fyi.len() > 2, "a row that is not ours");
+        let ours = [TodoKind::LandingPending, TodoKind::BriefingUnread];
+        assert_eq!(answerable(&snapshot), ours);
+
+        // Without a destination that the engine can carry out, there is nothing to send.
+        for row in &mut snapshot.todo.fyi {
+            if row.kind == TodoKind::LandingPending {
+                row.actions.clear();
+            }
+        }
+        assert_eq!(answerable(&snapshot), ours[1..]);
+        // The rows of another goal are not this page's.
+        snapshot.goals[0].goal_id = "G9".into();
+        snapshot.goals[0].briefing_id = Some("B9".into());
+        assert!(answerable(&snapshot).is_empty());
     }
 }
