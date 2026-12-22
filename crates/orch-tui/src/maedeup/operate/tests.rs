@@ -156,8 +156,9 @@ impl Rig {
         frame.buffer.content().iter().map(|c| c.symbol()).collect()
     }
 
+    /// Long enough on the screen, with the lookup that opening an item starts again.
     fn settle(&mut self) {
-        self.draw();
+        self.until(|r| !r.screen.looking());
         self.now += Duration::from_secs(1);
         self.draw();
     }
