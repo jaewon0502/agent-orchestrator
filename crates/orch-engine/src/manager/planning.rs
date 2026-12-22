@@ -20,9 +20,9 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use orch_contract::{
-    ApprovalMode, Blueprint, BlueprintRef, GoalPhase, LimitSafety, MessageKey, MessageRef,
-    Phase0Session, PlanPreview, PrepareProgress, PrepareStep, ProofBundle, Scalar, StepStatus,
-    Violation,
+    ActionKind, ApprovalMode, Blueprint, BlueprintRef, FolderInfo, GoalPhase, LimitSafety,
+    MessageKey, MessageRef, Phase0Session, PlanPreview, PrepareProgress, PrepareStep, ProofBundle,
+    Scalar, StepStatus, Violation,
 };
 use orch_store::write::kv_set;
 use orch_store::{Connection, read, v4, work};
@@ -932,6 +932,9 @@ fn prepare(conn: &mut Connection, cx: &Context<'_>, goal: &Goal, now: f64) -> Re
         return Ok(false);
     };
     let repo = work::get_repo(conn, cx.repo)?.ok_or(Error::Invalid("unknown repository"))?;
+    if !checkable(Path::new(&repo.source_path), &s.folder) {
+        return refuse_unchecked(conn, &s.goal_id, now);
+    }
     let request = SeedRequest {
         repo_id: cx.repo,
         // A plain folder became a repository when the person chose `git_init` (§25.1).
@@ -989,6 +992,66 @@ fn prepare(conn: &mut Connection, cx: &Context<'_>, goal: &Goal, now: f64) -> Re
         now,
     )
     .map_err(refused)?;
+    Ok(true)
+}
+
+/// Entries of a folder looked at for a Python file.
+const PYTHON_SEARCH: usize = 20_000;
+
+/// The checks run Python with pytest only. A folder that holds code of other languages and no
+/// Python, in its manifests or its files, has nothing they could show to work. The person's
+/// folder is read: the canonical main is made from it later.
+fn checkable(source: &Path, folder: &FolderInfo) -> bool {
+    if folder.languages.is_empty() || folder.languages.iter().any(|l| l == "python") {
+        return true;
+    }
+    let mut left = PYTHON_SEARCH;
+    let mut dirs = vec![source.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if left == 0 {
+                // Too large to say there is none.
+                return true;
+            }
+            left -= 1;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            // A link is neither: what it points to may lie outside the folder.
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_file() && name.ends_with(".py") {
+                return true;
+            }
+            let other = matches!(&*name, "node_modules" | "vendor" | "target");
+            if kind.is_dir() && !name.starts_with('.') && !other {
+                dirs.push(entry.path());
+            }
+        }
+    }
+    false
+}
+
+/// Stop screen 2 before anything is made. Trying the same preparation again cannot help.
+fn refuse_unchecked(conn: &mut Connection, goal_id: &str, now: f64) -> Result<bool> {
+    let mut steps = initial_steps();
+    set_step(&mut steps, PrepareStep::Baseline, StepStatus::Failed);
+    let progress = PrepareProgress {
+        steps,
+        failed_detail: Some(MessageRef {
+            key: MessageKey::PrepareDetailCheckFailed,
+            args: BTreeMap::from([("check_id".to_owned(), Scalar::Str("python-pytest".into()))]),
+            text_args: BTreeMap::new(),
+        }),
+        log_tail: Vec::new(),
+    };
+    let mut menu = drive::prepare_menu();
+    menu.actions
+        .retain(|a| a.action != Some(ActionKind::PrepareFixAuto));
+    session::update_prepare(conn, goal_id, &progress, Some(&menu), now).map_err(refused)?;
     Ok(true)
 }
 

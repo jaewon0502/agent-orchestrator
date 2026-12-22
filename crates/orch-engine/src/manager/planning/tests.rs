@@ -1,12 +1,12 @@
 use std::collections::VecDeque;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use orch_contract::{
-    ActionParams, ActionRequest, ActionResponse, ActionResult, ActionStatus, AnswerChoice, Expect,
-    FolderInfo, Milestone, TodoKind,
+    ActionKind, ActionParams, ActionRequest, ActionResponse, ActionResult, ActionStatus,
+    AnswerChoice, Expect, FolderInfo, Milestone, TodoKind,
 };
 
 use super::*;
@@ -1297,5 +1297,101 @@ fn the_judge_is_told_only_the_rules_the_checks_proved() -> Test {
         !summary.contains("acceptance criteria") && !summary.contains("passing on the base"),
         "{summary}"
     );
+    Ok(())
+}
+
+// ------------------------------------------------- what the checks can show
+
+fn designed(script: &Script, design: &str) -> Test<Room> {
+    let room = Room::new(ApprovalMode::ReviewImportant)?;
+    for answer in [NO_QUESTIONS, design] {
+        script.say(answer);
+    }
+    run_until_settled(&room, script);
+    Ok(room)
+}
+
+#[test]
+fn a_design_tells_the_person_that_it_is_a_python_program() -> Test {
+    let titles = |room: &Room| -> Vec<String> {
+        let bp = room.goal().blueprint.unwrap();
+        let sections = bp.summary.sections.into_iter();
+        sections.map(|s| s.title.text).collect()
+    };
+    let silent = designed(&Script::default(), &design("Notes"))?;
+    assert_eq!(titles(&silent), ["Use", "Python"]);
+    let body = silent.goal().blueprint.unwrap().summary.sections[1]
+        .body
+        .text
+        .clone();
+    assert_eq!(body, "python -m pytest");
+
+    let said = designed(&Script::default(), &design("Notes, a Python program"))?;
+    assert_eq!(titles(&said), ["Use"]);
+    Ok(())
+}
+
+impl Room {
+    /// Confirm the design over a folder of `languages` that holds `file`, and run screen 2.
+    fn prepared_over(languages: &[&str], file: &str) -> Test<Self> {
+        let script = Script::default();
+        let mut room = designed(&script, &design("Notes"))?;
+        room.db.execute(
+            "UPDATE phase0_sessions SET folder_json =
+                 json_set(folder_json, '$.languages', json(?1))",
+            [serde_json::to_string(languages)?],
+        )?;
+        let source = room
+            .db
+            .query_row("SELECT source_path FROM repos", [], |r| {
+                r.get::<_, String>(0)
+            })?;
+        let file = Path::new(&source).join(file);
+        fs::create_dir_all(file.parent().ok_or("parent")?)?;
+        fs::write(file, "x\n")?;
+        room.confirm();
+        run_until_settled(&room, &script);
+        Ok(room)
+    }
+}
+
+#[test]
+fn a_repository_the_checks_cannot_read_is_refused_before_anything_is_made() -> Test {
+    let room = Room::prepared_over(&["javascript"], "lib/index.js")?;
+    assert_eq!(room.phase(), GoalPhase::PrepFailed);
+    let session = room.goal().session;
+    let why = session
+        .prepare
+        .and_then(|p| p.failed_detail)
+        .ok_or("no reason")?;
+    assert_eq!(why.key, MessageKey::PrepareDetailCheckFailed);
+    assert_eq!(why.args["check_id"], Scalar::Str("python-pytest".into()));
+    let actions: Vec<_> = session
+        .failure
+        .ok_or("no menu")?
+        .actions
+        .into_iter()
+        .filter_map(|a| a.action)
+        .collect();
+    assert_eq!(
+        actions,
+        [
+            ActionKind::PrepareBackToBlueprint,
+            ActionKind::PrepareCancel
+        ]
+    );
+    assert_eq!(read::kv_get(&room.db, "repo:R1:full_test")?, None);
+
+    // Another package's Python is not this repository's.
+    let room = Room::prepared_over(&["javascript"], "node_modules/dep/build.py")?;
+    assert_eq!(room.phase(), GoalPhase::PrepFailed);
+
+    for (languages, file) in [
+        (&["javascript"][..], "lib/tool.py"),
+        (&["python", "go"], "main.go"),
+    ] {
+        let room = Room::prepared_over(languages, file)?;
+        assert_ne!(room.phase(), GoalPhase::PrepFailed, "{languages:?} {file}");
+    }
     Ok(())
 }

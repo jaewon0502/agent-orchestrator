@@ -335,25 +335,27 @@ pub(super) fn blueprint(answer: &str, base: &Base<'_>) -> Result<Blueprint, Malf
     if base.playbook_auto {
         field_origins.insert("playbook".to_owned(), FieldOrigin::AiAuto);
     }
+    let mut summary = FreeDesign {
+        headline: shown(&draft.headline)?,
+        sections: draft
+            .sections
+            .iter()
+            .map(|s| {
+                Ok(FreeSection {
+                    title: shown(&s.title)?,
+                    body: shown(&s.body)?,
+                })
+            })
+            .collect::<Result<_, _>>()?,
+    };
+    say_python(&mut summary);
     Ok(Blueprint {
         goal_id: base.goal_id.to_owned(),
         version: base.version,
         hash: String::new(),
         form: draft.form,
         form_label: None,
-        summary: FreeDesign {
-            headline: shown(&draft.headline)?,
-            sections: draft
-                .sections
-                .iter()
-                .map(|s| {
-                    Ok(FreeSection {
-                        title: shown(&s.title)?,
-                        body: shown(&s.body)?,
-                    })
-                })
-                .collect::<Result<_, _>>()?,
-        },
+        summary,
         contracts: CommonContracts {
             verification: verification(&zones, proofs, template, python),
             environment: environment(base),
@@ -395,6 +397,27 @@ pub(super) fn blueprint(answer: &str, base: &Base<'_>) -> Result<Blueprint, Malf
         eta: eta("blueprint", None),
         applied_skills: Vec::new(),
     })
+}
+
+/// The person hears that the result is a Python program, whatever the model left out: the
+/// checks run nothing else.
+fn say_python(design: &mut FreeDesign) {
+    let names = |t: &DisplayText| {
+        let lower = t.text.to_lowercase();
+        lower.contains("python")
+    };
+    let said = names(&design.headline)
+        || design
+            .sections
+            .iter()
+            .any(|s| names(&s.title) || names(&s.body));
+    if !said {
+        let own = |text| DisplayText::new(text, TextOrigin::Engine);
+        design.sections.push(FreeSection {
+            title: own("Python"),
+            body: own("python -m pytest"),
+        });
+    }
 }
 
 /// The design shown when no draft could be read: the goal's own words and one zone. A person
