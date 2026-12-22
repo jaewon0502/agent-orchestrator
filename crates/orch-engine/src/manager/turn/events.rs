@@ -434,7 +434,8 @@ impl Stream {
         stderr: &str,
         headroom: impl FnOnce() -> Option<bool>,
     ) -> Failure {
-        if error == Timeout {
+        // A turn cut for its time or its output may still have been refused by its account.
+        if matches!(error, Timeout | WorkerFailure::OutputCap) {
             if adapter.login_prompt(stderr) {
                 self.auth = true;
             }
@@ -722,7 +723,7 @@ impl Stream {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use WorkerFailure::{AgyQuotaLeft, LimitReached, LimitUntil, PolicyBlock};
+    use WorkerFailure::{AgyQuotaLeft, LimitReached, LimitUntil, OutputCap, PolicyBlock};
     use orch_harness::{ApiRetry, ErrorEvent, ErrorSource, RateLimit};
     use std::fs;
     use std::os::unix::{fs::symlink, process::ExitStatusExt};
@@ -1571,7 +1572,11 @@ mod tests {
                 Drift,
             ),
         ];
-        for (stderr_events, login_text, headroom, expected) in cases {
+        // A turn cut for its output was as refused by its account as one cut for its time.
+        for (cut, (stderr_events, login_text, headroom, expected)) in [Timeout, OutputCap]
+            .iter()
+            .flat_map(|cut| cases.iter().map(move |case| (*cut, case.clone())))
+        {
             let adapter = StubAdapter {
                 harness: "agy",
                 stderr_events,
@@ -1580,10 +1585,10 @@ mod tests {
             let mut s = stream();
             s.tool(&launch(Role::R1), &read(json!({}))).unwrap();
             let stderr = login_text.unwrap_or("AGY_ERROR");
-            let result = s.finish_error(&adapter, Timeout, stderr, || headroom);
+            let result = s.finish_error(&adapter, cut, stderr, || headroom);
             assert!(
                 matches!(result, Failure::Infra(reason) if reason == expected),
-                "expected {expected:?}"
+                "{cut:?}: expected {expected:?}"
             );
         }
         // Without account or login evidence on stderr, post-tool timeout remains Failure::Task.
@@ -1592,11 +1597,13 @@ mod tests {
             stderr_events: Vec::new(),
             login_text: Some("waiting for authentication"),
         };
-        let mut s = stream();
-        s.tool(&launch(Role::R1), &read(json!({}))).unwrap();
-        assert!(matches!(
-            s.finish_error(&adapter, Timeout, "ordinary timeout", || None),
-            Failure::Task
-        ));
+        for cut in [Timeout, OutputCap] {
+            let mut s = stream();
+            s.tool(&launch(Role::R1), &read(json!({}))).unwrap();
+            assert!(matches!(
+                s.finish_error(&adapter, cut, "ordinary timeout", || None),
+                Failure::Task
+            ));
+        }
     }
 }
