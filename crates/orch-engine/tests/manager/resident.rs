@@ -4196,3 +4196,107 @@ fn a_card_whose_claim_keeps_failing_backs_off_further_and_is_then_held() {
     assert_eq!(waits[..4], [30.0, 60.0, 120.0, 240.0]);
     assert!(pool.starts.borrow().is_empty());
 }
+
+fn reason(f: &Registered, id: &str, now: f64) -> String {
+    orch_engine::manager::stall::stalls(&f.conn, now).unwrap()[id]
+        .why
+        .code()
+}
+
+/// A judging card's reason comes from the judge's own choice of verifier, not from whether
+/// any verifier is on.
+#[test]
+fn a_judging_card_without_a_verifier_it_can_use_says_why() {
+    struct Timeout;
+    impl orch_engine::manager::ports::LiveJudge for Timeout {
+        fn try_judge(&mut self, _: Review<'_>, _: &str) -> Result<Verdict, WorkerFailure> {
+            Err(WorkerFailure::Timeout)
+        }
+    }
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = Registered::new();
+    let clock = Manual(Cell::new(Fixed.now()));
+    let pool = Script::default();
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &clock).unwrap();
+    resident.step(&mut Timeout).unwrap();
+    pool.finish(0, pool.run(0, &f, Action::Write));
+    resident.step(&mut Timeout).unwrap();
+    assert_eq!(row(&f, CARD).state, "judging");
+
+    // The one verifier is set aside for a while.
+    let until = Fixed.now() + 900.;
+    assert_eq!(
+        reason(&f, CARD, Fixed.now()),
+        format!("environment:retry_at {until:.0}")
+    );
+    // Back again, but the model that built the card is the verifier's own.
+    let attempt = read::list_attempts_for_card(&f.conn, CARD)
+        .unwrap()
+        .pop()
+        .unwrap();
+    f.conn
+        .execute(
+            "UPDATE kv SET value = ? WHERE key = ?",
+            (
+                serde_json::json!({"model_vendor": "anthropic", "model": "other-model"})
+                    .to_string(),
+                format!("attempt:{}:builder", attempt.id),
+            ),
+        )
+        .unwrap();
+    assert_eq!(reason(&f, CARD, until), "environment:no_route");
+}
+
+/// A card that waits on an undone dependency says so while ready or queued, not only while it
+/// waits to be promoted.
+#[test]
+fn a_ready_or_queued_card_names_the_dependency_that_was_undone() {
+    let f = Registered::new();
+    f.conn
+        .execute_batch(&format!(
+            "UPDATE cards SET state='held', hold_kind='human_undo' WHERE id='{CARD}';
+             UPDATE cards SET state='ready' WHERE id='{SIBLING}';"
+        ))
+        .unwrap();
+    let waits = format!("order:dependency {CARD}");
+    assert_eq!(reason(&f, SIBLING, Fixed.now()), waits);
+    f.conn
+        .execute("UPDATE cards SET state='queued' WHERE id = ?", [SIBLING])
+        .unwrap();
+    assert_eq!(reason(&f, SIBLING, Fixed.now()), waits);
+}
+
+/// A verdict refused for want of memory or disk is the card's reason.
+#[test]
+fn a_judge_refused_by_admission_is_the_cards_reason() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = Registered::new();
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    let clock = Manual(Cell::new(Fixed.now()));
+    let full = Cell::new(false);
+    let mut measure = || {
+        Some(MacPoint {
+            ts: clock.now(),
+            pressure: if full.get() { "critical" } else { "normal" }.into(),
+            ..available().unwrap()
+        })
+    };
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &clock).unwrap();
+    resident.step(&mut judge).unwrap();
+    pool.finish(0, pool.run(0, &f, Action::Write));
+    full.set(true);
+    for n in 1..=3 {
+        clock.0.set(Fixed.now() + f64::from(n) * MAC_PERIOD_S);
+        resident.step(&mut judge).unwrap();
+    }
+    assert_eq!(row(&f, CARD).state, "judging");
+    assert_eq!(reason(&f, CARD, clock.now()), "environment:admission");
+}

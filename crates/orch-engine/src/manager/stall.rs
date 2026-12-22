@@ -24,6 +24,12 @@ pub fn dispatch_block_key(repo: &str) -> String {
     format!("repo:{repo}:dispatch_block")
 }
 
+/// The `kv` key under which the manager keeps why this card alone could not go on.
+#[must_use]
+pub fn card_block_key(card: &str) -> String {
+    format!("card:{card}:dispatch_block")
+}
+
 /// The reason a card is where it is.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Stall {
@@ -210,7 +216,10 @@ impl World<'_> {
                 None => lineage_held()?.then_some(Stall::LineageHeld),
             },
             CardState::Ready => {
-                if lineage_held()? {
+                // Ready before the card it needs was undone.
+                if let Some(id) = rules::unmet_dependency(card, cards) {
+                    Some(Stall::Dependency(id.to_owned()))
+                } else if lineage_held()? {
                     Some(Stall::LineageHeld)
                 } else if let Some(other) = in_the_way(card, cards) {
                     Some(Stall::Behind(other.to_owned()))
@@ -219,14 +228,80 @@ impl World<'_> {
                 }
             }
             CardState::Pinned => awaits_build(card, cards),
-            CardState::Judging => applied::routes(self.conn, kind_str(card.spec.kind))
-                .ok()
-                .is_some_and(|c| !c.verifiers.iter().any(|v| self.available(v)))
-                .then_some(Stall::NoRoute),
+            CardState::Judging => self.judging(card, &retry)?,
+            CardState::Queued | CardState::Merging => {
+                let goal: Vec<Card> = cards
+                    .iter()
+                    .filter(|c| c.goal_id == card.goal_id)
+                    .cloned()
+                    .collect();
+                mergeq::merge_blockers(card, &goal)
+                    .into_iter()
+                    .next()
+                    .map(Stall::Dependency)
+            }
             CardState::WaitingEnv => Some(Stall::WaitingEnv),
             _ => None,
         };
         Ok(why.unwrap_or(Stall::Next))
+    }
+
+    /// The judge's own choice of verifier (judging.rs, `review`), asked without judging: one
+    /// that is on, not set aside and not the model that built the card.
+    fn judging(&self, card: &Card, retry: &work::CardRetry) -> Result<Option<Stall>, StoreError> {
+        let Ok(config) = applied::routes(self.conn, kind_str(card.spec.kind)) else {
+            return Ok(None);
+        };
+        let Some(attempt) = read::list_attempts_for_card(self.conn, &card.id)?.pop() else {
+            return Ok(None);
+        };
+        let saved = read::kv_get(self.conn, &format!("attempt:{}:builder", attempt.id))?;
+        let requested = match &saved {
+            Some(saved) => saved
+                .get("model_vendor")
+                .and_then(|v| v.as_str())
+                .zip(saved.get("model").and_then(|v| v.as_str())),
+            None => config
+                .all
+                .iter()
+                .find(|o| o.id == attempt.offering_id)
+                .map(|o| (o.model_vendor.as_str(), o.model.as_str())),
+        };
+        let (vendor, model) = requested.unwrap_or_default();
+        let mut builds = Vec::new();
+        if let Some(served) = attempt.served_model.as_deref().filter(|m| !m.is_empty()) {
+            builds.push((vendor, served));
+        }
+        if !model.is_empty() {
+            builds.push((vendor, model));
+        }
+        let independent = |verifiers: &[&router::Offering]| {
+            router::select_verify(verifiers.iter().copied(), &builds)
+                .is_some_and(|(_, rank)| rank != router::Diversity::SameModelFresh)
+        };
+        let on: Vec<_> = config
+            .verifiers
+            .iter()
+            .filter(|v| self.available(v))
+            .collect();
+        let aside = |v: &router::Offering| {
+            retry
+                .judge_excluded
+                .get(&v.id)
+                .copied()
+                .filter(|until| *until > self.now)
+        };
+        let usable: Vec<_> = on.iter().copied().filter(|v| aside(v).is_none()).collect();
+        if independent(&usable) {
+            return Ok(read::kv_get(self.conn, &card_block_key(&card.id))?
+                .and_then(|v| v.as_str().map(|why| Stall::Dispatch(why.to_owned()))));
+        }
+        Ok(Some(
+            match on.iter().filter_map(|v| aside(v)).reduce(f64::min) {
+                Some(until) if independent(&on) => Stall::Retry { until },
+                _ => Stall::NoRoute,
+            },
+        ))
     }
 
     fn ready(&self, card: &Card, retry: &work::CardRetry) -> Result<Option<Stall>, StoreError> {

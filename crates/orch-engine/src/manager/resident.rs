@@ -1323,6 +1323,7 @@ impl<'a, P: Pool> Resident<'a, P> {
                 running: 0,
                 lease: h.facts.lease,
             });
+            self.places.clear_blocked();
             let advanced = runtime::advance(
                 PhaseContext {
                     paths: &self.paths,
@@ -1343,6 +1344,10 @@ impl<'a, P: Pool> Resident<'a, P> {
             let Some(turn) = self.isolate(card, advanced, failed)? else {
                 continue;
             };
+            // A verdict that admission refused leaves the card judging.
+            let refused = !self.places.blocked_reasons().is_empty()
+                && read::get_card(&self.conn, &card.id)?.is_some_and(|r| r.state == "judging");
+            self.note_card_block(&card.id, refused.then_some("admission"))?;
             self.clear_step_errors(card)?;
             // Applied from the socket during this turn: the next step goes on with the new
             // policy, without the wait an unchanged turn gets.
@@ -1501,7 +1506,15 @@ impl<'a, P: Pool> Resident<'a, P> {
     /// Keep, or clear, why a ready card could not start when nothing else in the database
     /// shows it ([`stall`]).
     fn note_dispatch_block(&mut self, why: Option<&str>) -> Result<()> {
-        let key = stall::dispatch_block_key(&self.repo);
+        self.note_block(stall::dispatch_block_key(&self.repo), why)
+    }
+
+    /// As [`Self::note_dispatch_block`], for a cause that concerns this card alone.
+    fn note_card_block(&mut self, card: &str, why: Option<&str>) -> Result<()> {
+        self.note_block(stall::card_block_key(card), why)
+    }
+
+    fn note_block(&mut self, key: String, why: Option<&str>) -> Result<()> {
         let noted = read::kv_get(&self.conn, &key)?;
         if noted.as_ref().and_then(|v| v.as_str()) == why {
             return Ok(());
