@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 
-use orch_contract::{CommandSpec, Milestone, ProofKind, ProofPath, ProofStep};
+use orch_contract::{CommandSpec, EnvVar, Milestone, ProofKind, ProofPath, ProofStep};
 use orch_store::write::kv_set;
 use orch_store::{Connection, StoreError, read};
 use serde::{Deserialize, Serialize};
@@ -295,6 +295,14 @@ fn command_in(folder: &Path, step: &ProofStep) -> CommandSpec {
         folder.join(&run.cwd)
     };
     run.cwd = cwd.display().to_string();
+    // As the manager's own runner: caches that Python leaves would read as a person's changes.
+    let no_caches = "PYTHONDONTWRITEBYTECODE";
+    if run.env.iter().all(|v| v.name != no_caches) {
+        run.env.push(EnvVar {
+            name: no_caches.to_owned(),
+            value: "1".to_owned(),
+        });
+    }
     run.display = pasted::line(&run, step.stdin.as_deref());
     run
 }
@@ -331,8 +339,11 @@ fn run(job: Job, cancel: &AtomicBool) -> std::result::Result<Done, String> {
             Ok(Done::Made(preview))
         }
         Job::Remove { folder, made } => {
-            if untouched(&folder, &made) {
-                fs::remove_dir_all(&folder).map_err(written)?;
+            if let Some(aside) = delete_if(&folder, |at| untouched(at, &made)).map_err(written)? {
+                // Nothing will be made here any more: put it back where the person knows it.
+                if fs::symlink_metadata(&folder).is_err() {
+                    fs::rename(aside, &folder).map_err(written)?;
+                }
             }
             Ok(Done::Removed)
         }
@@ -346,20 +357,36 @@ fn untouched(folder: &Path, made: &str) -> bool {
         && fingerprint(folder).is_ok_and(|now| now == made)
 }
 
-/// Free the place of a preview: delete what is there if it is as `made`, else move it aside.
-fn clear(folder: &Path, made: Option<&str>) -> io::Result<()> {
+/// Delete what is at `folder` if `unchanged` says so of it. It is moved aside before the look, so
+/// that nothing saved under its path afterwards goes with it. What stays is left there and
+/// returned. A program that has a file open in it, or runs in it, can still write into what is
+/// being deleted.
+fn delete_if(folder: &Path, unchanged: impl FnOnce(&Path) -> bool) -> io::Result<Option<PathBuf>> {
     if fs::symlink_metadata(folder).is_err() {
-        return Ok(());
+        return Ok(None);
     }
-    if made.is_some_and(|made| untouched(folder, made)) {
-        return fs::remove_dir_all(folder);
+    let aside = kept(folder);
+    fs::rename(folder, &aside)?;
+    if unchanged(&aside) {
+        fs::remove_dir_all(&aside)?;
+        return Ok(None);
     }
+    Ok(Some(aside))
+}
+
+/// Free the place of a preview: delete what is there if it is as `made`, else leave it aside.
+fn clear(folder: &Path, made: Option<&str>) -> io::Result<()> {
+    delete_if(folder, |at| made.is_some_and(|made| untouched(at, made)))?;
+    Ok(())
+}
+
+/// A free name beside `folder` for what is kept of it.
+fn kept(folder: &Path) -> PathBuf {
     let name = folder.file_name().unwrap_or_default().to_string_lossy();
-    let aside = (1..)
+    (1..)
         .map(|n| folder.with_file_name(format!("{name}.kept-{n}")))
         .find(|p| fs::symlink_metadata(p).is_err())
-        .expect("a free name");
-    fs::rename(folder, aside)
+        .expect("a free name")
 }
 
 /// A digest of everything under `root`: names, kinds, permissions, contents and link targets.
@@ -511,22 +538,23 @@ mod tests {
             Ok(room)
         }
 
-        /// Make main one commit of `app.txt`.
+        /// Make main one commit of `app.txt` and a Python module.
         fn main_holds(&self, text: &str) -> Test {
-            let source = self.paths.root.join("app.source");
-            fs::write(&source, text)?;
-            let blob = self.git.run(
-                &[
-                    OsStr::new("hash-object"),
-                    OsStr::new("-w"),
-                    source.as_os_str(),
-                ],
-                Default::default(),
-            )?;
-            let listing = format!(
-                "100644 blob {}\tapp.txt\n",
-                String::from_utf8(blob.stdout)?.trim()
-            );
+            let mut listing = String::new();
+            for (name, content) in [("app.txt", text), ("helper.py", "x = 1\n")] {
+                let source = self.paths.root.join("app.source");
+                fs::write(&source, content)?;
+                let blob = self.git.run(
+                    &[
+                        OsStr::new("hash-object"),
+                        OsStr::new("-w"),
+                        source.as_os_str(),
+                    ],
+                    Default::default(),
+                )?;
+                let blob = String::from_utf8(blob.stdout)?;
+                listing.push_str(&format!("100644 blob {}\t{name}\n", blob.trim()));
+            }
             let tree = self.git.run(
                 &["mktree"],
                 crate::gitops::Run {
@@ -651,7 +679,7 @@ mod tests {
         assert_eq!(
             run.display,
             format!(
-                "cd {} && PYTHONPATH=src:. /bin/cat app.txt",
+                "cd {} && PYTHONPATH=src:. PYTHONDONTWRITEBYTECODE=1 /bin/cat app.txt",
                 room.folder().display()
             )
         );
@@ -673,7 +701,7 @@ mod tests {
         assert_eq!(run.cwd, "/a b/previews/G1");
         assert_eq!(
             run.display,
-            "cd '/a b/previews/G1' && PYTHONPATH=src:. python3 -m notes \
+            "cd '/a b/previews/G1' && PYTHONPATH=src:. PYTHONDONTWRITEBYTECODE=1 python3 -m notes \
              'it'\"'\"'s two words'"
         );
     }
@@ -698,8 +726,9 @@ mod tests {
 
         assert_eq!(run.argv, ["/bin/cat", "-", "app.txt"]);
         assert!(
-            run.display
-                .ends_with("&& printf 'hi' | PYTHONPATH=src:. /bin/cat - app.txt"),
+            run.display.ends_with(
+                "&& printf 'hi' | PYTHONPATH=src:. PYTHONDONTWRITEBYTECODE=1 /bin/cat - app.txt"
+            ),
             "{}",
             run.display
         );
@@ -895,6 +924,50 @@ mod tests {
 
         assert!(fs::symlink_metadata(room.folder())?.is_symlink());
         assert!(moved.join("app.txt").is_file());
+        Ok(())
+    }
+
+    #[test]
+    fn what_is_saved_while_a_folder_is_looked_at_is_not_deleted() -> Test {
+        let dir = tempfile::tempdir()?;
+        let folder = dir.path().join("G1");
+        fs::create_dir(&folder)?;
+
+        delete_if(&folder, |_| {
+            // An editor saves under the folder's path, making the folder again if it has to.
+            fs::create_dir_all(&folder).unwrap();
+            fs::write(folder.join("late.txt"), "mine\n").unwrap();
+            true
+        })?;
+
+        assert_eq!(
+            fs::read_to_string(folder.join("late.txt")).ok().as_deref(),
+            Some("mine\n")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn running_the_offered_command_leaves_nothing_that_keeps_the_folder() -> Test {
+        let imports = step(
+            "p1",
+            "success",
+            &["python3", "-c", "import helper"],
+            None,
+            0,
+        );
+        let mut room = Room::proved(vec![imports])?;
+
+        let ran = std::process::Command::new("/bin/sh")
+            .args(["-c", &room.command()?.display])
+            .env_remove("PYTHONDONTWRITEBYTECODE")
+            .env_remove("PYTHONPYCACHEPREFIX")
+            .status()?;
+        assert!(ran.success());
+        room.db.execute(END, [])?;
+        room.rest()?;
+
+        assert!(!room.folder().exists());
         Ok(())
     }
 }
