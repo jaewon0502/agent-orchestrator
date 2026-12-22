@@ -110,7 +110,8 @@ pub fn applied_policy(conn: &Connection) -> Option<schema::Policy> {
 pub fn plan(conn: &Connection, dir: &Path) -> Result<ApplyPlan, ApplyFailure> {
     let last = records::latest_policy_snapshot(conn)?;
     let plan = prepare_apply(dir, last.as_ref().map(|s| &s.files))?;
-    let problems = unnamed_offerings(&plan);
+    let mut problems = unnamed_offerings(&plan);
+    problems.extend(unplanned_offerings(&plan));
     if problems.is_empty() {
         Ok(plan)
     } else {
@@ -139,6 +140,29 @@ fn unnamed_offerings(plan: &ApplyPlan) -> Vec<Problem> {
         }
     }
     problems
+}
+
+/// The harnesses whose adapter takes a planning call ([`super::cli::Adapter::invoke_plan`]).
+/// Codex answers a read-only turn with a verdict only, so each of its plans would fail.
+const PLANNERS: &[&str] = &["claude", "agy"];
+
+/// One problem for each `[roles.plan]` offering that cannot plan. A snapshot applied before
+/// still loads.
+fn unplanned_offerings(plan: &ApplyPlan) -> Vec<Problem> {
+    plan.config
+        .role("plan")
+        .iter()
+        .enumerate()
+        .filter(|(_, o)| !PLANNERS.contains(&o.harness.as_str()))
+        .map(|(i, o)| Problem {
+            file: schema::ROUTES.to_string(),
+            at: At::Key(format!("roles.plan.offerings[{i}].harness")),
+            kind: ProblemKind::NotOneOf {
+                allowed: PLANNERS,
+                got: o.harness.clone(),
+            },
+        })
+        .collect()
 }
 
 /// Plans `dir` again and records it when its hash is `plan_hash` and it differs from the last
@@ -542,6 +566,37 @@ pub(crate) mod tests {
             super::super::applied::routes(&db, "test").unwrap().workers[0].id,
             "codex.codex_chatgpt.writer.high"
         );
+    }
+
+    #[test]
+    fn a_codex_planner_is_refused_with_its_place() {
+        let mut db = db();
+        let codex = "offerings = [{ harness = 'codex', route = 'codex_chatgpt', model = 'writer', effort = 'high' }]";
+        let claude = "offerings = [{ harness = 'claude', route = 'claude_plan', model = 'critic', effort = 'max' }]";
+        let routes = ROUTES.replace(
+            &format!("[roles.plan]\n{claude}"),
+            &format!("[roles.plan]\n{codex}"),
+        );
+        assert_ne!(routes, ROUTES);
+        let dir = folder("[hosts.mac]\nkind = 'mac'\n", &routes);
+        let Err(ApplyFailure::Refused(problems)) = plan(&db, dir.path()) else {
+            panic!("Codex cannot plan");
+        };
+        assert_eq!(
+            problems,
+            [Problem {
+                file: "routes.toml".to_string(),
+                at: At::Key("roles.plan.offerings[0].harness".to_string()),
+                kind: ProblemKind::NotOneOf {
+                    allowed: &["claude", "agy"],
+                    got: "codex".to_string(),
+                },
+            }]
+        );
+        // The other roles take it.
+        let dir = folder("[hosts.mac]\nkind = 'mac'\n", ROUTES);
+        let hash = plan(&db, dir.path()).unwrap().hash;
+        apply(&mut db, dir.path(), &hash, 1.0).unwrap();
     }
 
     #[test]
