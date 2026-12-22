@@ -541,8 +541,11 @@ fn briefing_lines(v: &View, b: &Briefing, out: &mut Lines) -> Focus {
         fact(l, T::Unexercised, list(rows, ""), GOLD, out);
     }
 
-    if !b.one_way.is_empty() {
-        heading(l, T::OneWayChanges, out);
+    heading(l, T::OneWayChanges, out);
+    if b.one_way.is_empty() {
+        // The engine may not have looked (§25.6), so an empty list is no promise.
+        not_given(l, out);
+    } else {
         for flag in &b.one_way {
             out.push(Line::from(span(
                 format!("  {}", notice(l, &flag.why)),
@@ -560,15 +563,15 @@ fn briefing_lines(v: &View, b: &Briefing, out: &mut Lines) -> Focus {
         }
     }
     results(l, b, out);
+    heading(l, T::TrustedBase, out);
     if let Some(base) = &b.trusted_base {
-        heading(l, T::TrustedBase, out);
         let tests = format!(
             "{} · {}",
             base.acceptance_count,
             plain(&base.acceptance_ref)
         );
         fact(l, T::AcceptanceTests, tests, TEXT, out);
-        let none = T::None.text(l);
+        let none = T::NotGiven.text(l);
         fact(
             l,
             T::Checks,
@@ -581,6 +584,8 @@ fn briefing_lines(v: &View, b: &Briefing, out: &mut Lines) -> Focus {
         for stub in &base.stubs_assumptions {
             out.push(Line::from(span(format!("  {}", notice(l, stub)), TEXT)));
         }
+    } else {
+        not_given(l, out);
     }
     if !b.amendments.is_empty() {
         heading(l, T::Amendments, out);
@@ -653,6 +658,20 @@ fn heading(l: Locale, title: T, out: &mut Lines) {
     out.push(Line::from(span(title.text(l), GEMINI)));
 }
 
+fn not_given(l: Locale, out: &mut Lines) {
+    out.push(Line::from(span(format!("  {}", T::NotGiven.text(l)), GOLD)));
+}
+
+/// What a check of an output said. No answer is not a pass.
+fn checked(l: Locale, ok: Option<bool>) -> &'static str {
+    match ok {
+        Some(true) => T::ProofPass,
+        Some(false) => T::ProofFail,
+        None => T::ProofUnverified,
+    }
+    .text(l)
+}
+
 fn fact(l: Locale, title: T, value: String, color: Color, out: &mut Lines) {
     out.push(Line::from(vec![
         span(format!("  {}  ", title.text(l)), MUTED),
@@ -671,7 +690,8 @@ fn artifact(l: Locale, a: &ProofArtifact, selected: bool, out: &mut Lines) {
         _ if a.flaky => ("⚠", T::ProofFlaky, GOLD),
         "pass" => ("✓", T::ProofPass, GEMINI),
         "fail" => ("✗", T::ProofFail, RED),
-        _ => ("–", T::ProofNotRun, GOLD),
+        "skipped" => ("–", T::ProofNotRun, GOLD),
+        _ => ("?", T::ProofUnverified, GOLD),
     };
     let point = if selected { "▸" } else { " " };
     let mut state = state.text(l).to_owned();
@@ -740,6 +760,10 @@ fn percent(share: f64) -> String {
 fn results(l: Locale, b: &Briefing, out: &mut Lines) {
     heading(l, T::Results, out);
     let s = &b.stats;
+    let minutes = match s.duration_s / 60 {
+        0 => "<1".to_owned(),
+        n => n.to_string(),
+    };
     out.push(Line::from(span(
         format!(
             "  {} {}/{} · {} {} · {} {} · {} {}",
@@ -750,12 +774,12 @@ fn results(l: Locale, b: &Briefing, out: &mut Lines) {
             s.checks_passed,
             T::Merges.text(l),
             s.merges,
-            s.duration_s / 60,
+            minutes,
             T::Minutes.text(l)
         ),
         TEXT,
     )));
-    let none = T::None.text(l);
+    let none = T::NotGiven.text(l);
     let models = s.models.iter().map(|m| {
         format!(
             "{} ({} {} · {} {})",
@@ -788,6 +812,9 @@ fn results(l: Locale, b: &Briefing, out: &mut Lines) {
             format!("  {}", notice(l, &item.message)),
             TEXT,
         )));
+    }
+    if b.outputs.is_empty() {
+        fact(l, T::TryIt, none.to_owned(), GOLD, out);
     }
     for output in &b.outputs {
         let text = match output {
@@ -822,8 +849,10 @@ fn results(l: Locale, b: &Briefing, out: &mut Lines) {
                 if let Some(baseline) = m.baseline {
                     text.push_str(&format!(" · {} {baseline}", T::Baseline.text(l)));
                 }
-                if let Some(path) = &m.submission_path {
-                    text.push_str(&format!(" · {}", plain(path)));
+                if m.submission_path.is_some() || m.submission_ok.is_some() {
+                    let path = m.submission_path.as_deref();
+                    let path = path.map_or_else(|| none.to_owned(), plain);
+                    text.push_str(&format!(" · {path} {}", checked(l, m.submission_ok)));
                 }
                 text
             }
@@ -831,7 +860,13 @@ fn results(l: Locale, b: &Briefing, out: &mut Lines) {
                 let install = b.install.iter().map(|c| c.display.clone());
                 list(install.chain([b.test.display.clone()]), none)
             }
-            OutputBlock::GenericBlock(g) => list(g.artifacts.iter().map(|a| a.path.clone()), none),
+            OutputBlock::GenericBlock(g) => {
+                let rows = g.artifacts.iter();
+                list(
+                    rows.map(|a| format!("{} {}", a.path, checked(l, a.check_ok))),
+                    none,
+                )
+            }
             _ => continue,
         };
         fact(l, T::TryIt, text, WHITE, out);
