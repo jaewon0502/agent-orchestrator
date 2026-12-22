@@ -21,10 +21,10 @@ const RED: &str = "red_check";
 const ACCEPTANCE: &str = "acceptance";
 const FULL: &str = "full_test";
 
-// A pending preview or unsupported runner cannot be credited as a pass.
-// Keep this distinct from a task failure and from transient execution trouble.
+// A check that cannot be decided (an undecidable preview, an unsupported runner) cannot be
+// credited as a pass. It is a card problem, distinct from a task failure and from transient
+// execution trouble: the same inputs would give the same answer, so waiting would not help.
 enum Stop {
-    Pending,
     Report(Report),
 }
 
@@ -48,6 +48,19 @@ fn problem(stage: &'static str, reason: &str) -> Stop {
     })
 }
 
+fn unsupported(stage: &'static str, runner: &str) -> Stop {
+    problem(
+        stage,
+        &format!("the engine cannot run the {runner} test runner yet"),
+    )
+}
+
+/// A build card's own criteria, run ahead of the build, do not say whether the red tests
+/// are right.
+fn undecided(why: &str) -> Stop {
+    problem(RED, &format!("the red check cannot be decided: {why}"))
+}
+
 fn infra(stage: &'static str) -> Stop {
     Stop::Report(Report {
         result: CheckResult::Infra("local checks could not complete".into()),
@@ -69,21 +82,20 @@ pub(super) fn run(
     full_test: Option<&DoneCriterion>,
     builds: &[&Card],
     baselines: &super::baseline::Baselines,
-) -> Option<Report> {
+) -> Report {
     let result = if job.card.spec.kind == CardKind::Test && !job.recheck {
         red(local, job, full_test, builds).map(|()| 0)
     } else {
         acceptance_and_full(local, job, full_test, baselines)
     };
     match result {
-        Ok(flaky) => Some(Report {
+        Ok(flaky) => Report {
             result: CheckResult::Pass,
             stage: "done",
             failures: 0,
             flaky,
-        }),
-        Err(Stop::Report(report)) => Some(report),
-        Err(Stop::Pending) => None,
+        },
+        Err(Stop::Report(report)) => report,
     }
 }
 
@@ -96,7 +108,7 @@ fn execute(
     baseline: bool,
 ) -> Checked<Run> {
     if criterion.runner != PYTEST {
-        return Err(Stop::Pending);
+        return Err(unsupported(stage, &criterion.runner));
     }
     local
         .run(git, tree, criterion, baseline)
@@ -455,7 +467,7 @@ fn red(
             .collect();
         if !touched.is_empty() {
             if full.runner != PYTEST {
-                return Err(Stop::Pending);
+                return Err(unsupported(RED, &full.runner));
             }
             check_removed(&touched, |baseline| {
                 local.run(job.git, if baseline { base } else { &tree }, full, baseline)
@@ -629,9 +641,13 @@ fn previews(
     .map_err(|_| infra(RED))?;
     for build in rules::build_cards_of(job.card, &cards) {
         let criteria = &build.spec.done_criteria;
-        let tests = build.spec.acceptance.as_ref().ok_or(Stop::Pending)?;
+        let tests = build
+            .spec
+            .acceptance
+            .as_ref()
+            .ok_or_else(|| undecided("a build card lists no acceptance tests"))?;
         if criteria.is_empty() {
-            return Err(Stop::Pending);
+            return Err(undecided("a build card has no checks of its own"));
         }
         let pin = rules::build_card_pin(&full, build, job.card, &cards).map_err(|_| infra(RED))?;
         let start = git.overlay(job.base_tree, &pin.tree, &pin.paths)?;
@@ -639,13 +655,20 @@ fn previews(
         let collected = pytest_collect::pytest_collect(git, &tree, criteria)?;
         let mut preview = Vec::new();
         for c in criteria {
-            if pytest_collect::stops_early(&c.argv, collected.stops_early) || c.runner != PYTEST {
-                return Err(Stop::Pending);
+            if c.runner != PYTEST {
+                return Err(unsupported(RED, &c.runner));
+            }
+            if pytest_collect::stops_early(&c.argv, collected.stops_early) {
+                return Err(undecided("a build card's test command stops early"));
             }
             match local.run(git, &tree, c, false) {
                 Ok(run) => preview.push(run),
                 Err(Problem::Infra) => return Err(infra(RED)),
-                Err(Problem::Invalid | Problem::Failed) => return Err(Stop::Pending),
+                Err(Problem::Invalid | Problem::Failed) => {
+                    return Err(undecided(
+                        "a build card's test command returned no trustworthy result",
+                    ));
+                }
             }
         }
         preview_results(
@@ -715,7 +738,7 @@ fn preview_results(
         }
         if !found {
             // The build may need another dependency or a revised command.
-            return Err(Stop::Pending);
+            return Err(undecided("a build card does not collect a listed test"));
         }
         for case in red_runs
             .iter()
@@ -735,7 +758,9 @@ fn preview_results(
     }) {
         // Resolving import ownership and dependency availability requires
         // repository-wide preview evidence. Leave that case undecided.
-        return Err(Stop::Pending);
+        return Err(undecided(
+            "a build card's tests do not load or collect as its checks expect",
+        ));
     }
     let seen: HashSet<_> = preview
         .iter()
@@ -1000,7 +1025,7 @@ mod tests {
             )
         };
         assert!(preview("src/calc/*.py").is_ok());
-        assert!(matches!(preview("src/other.py"), Err(Stop::Pending)));
+        assert!(card_problem(preview("src/other.py"), RED));
     }
 
     #[test]
@@ -1019,7 +1044,7 @@ mod tests {
             )
         };
         assert!(preview(&[("test_a.py::test_one", Failed)]).is_ok());
-        assert!(matches!(preview(&[]), Err(Stop::Pending)));
+        assert!(card_problem(preview(&[]), RED));
         assert!(task_failure(
             preview(&[("test_a.py::test_one", Passed)]),
             RED
@@ -1192,7 +1217,7 @@ mod tests {
                 test_ids: &ids,
                 required_test_ids: &ids,
             };
-            run(&local, &job, Some(&criterion(1)), &[], &Default::default()).unwrap()
+            run(&local, &job, Some(&criterion(1)), &[], &Default::default())
         };
         let missing_fix = check(&snapshot("a", "a - b"));
         assert_eq!(missing_fix.stage, ACCEPTANCE);

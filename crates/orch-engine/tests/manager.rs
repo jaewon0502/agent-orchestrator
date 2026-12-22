@@ -301,6 +301,38 @@ fn blocked(tree: Option<String>) -> WorkResult {
     }
 }
 
+/// An undone card can be skipped while a card that started on it already waits to merge. That
+/// card never merges over a skipped one, so it goes to the person like a waiting dependent.
+#[test]
+fn a_queued_dependent_of_a_skipped_undone_card_is_held_for_a_person() {
+    let mut f = Fixture::new(true);
+    let mut sibling = chore(SIBLING);
+    sibling.depends_on = vec![CARD.into()];
+    f.conn
+        .execute(
+            "UPDATE cards SET spec = ?, state = 'queued' WHERE id = ?",
+            (spec_to_value(&sibling).to_string(), SIBLING),
+        )
+        .unwrap();
+    f.conn
+        .execute_batch(&format!(
+            "UPDATE cards SET state='held', hold_kind='human_undo' WHERE id='{CARD}';
+             INSERT INTO merges (id,repo_id,card_id,status,enqueued_at,updated_at)
+                 VALUES ('M00001','R1','{SIBLING}','queued',0,0);"
+        ))
+        .unwrap();
+    orch_engine::hold_actions::skip_card(&mut f.conn, CARD, Fixed.now()).unwrap();
+    for _ in 0..3 {
+        f.engine().tick().unwrap();
+    }
+
+    let sibling = read::get_card(&f.conn, SIBLING).unwrap().unwrap();
+    assert_eq!(sibling.state, "held");
+    assert_eq!(sibling.hold_kind.as_deref(), Some("blocked"));
+    let merge = work::get_merge(&f.conn, "M00001").unwrap().unwrap();
+    assert_eq!(merge.status, "failed");
+}
+
 #[test]
 fn blocked_without_a_change_skips_checks_and_judgment() {
     for same_tree in [false, true] {

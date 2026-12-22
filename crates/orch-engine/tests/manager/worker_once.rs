@@ -1248,6 +1248,36 @@ fn harness_drift_disables_same_harness_offerings_across_roles_while_login_stays_
         .collect();
     assert_eq!(disabled_events, vec![SECOND.to_owned(), WRITER.to_owned()]);
 
+    // An offering already off for another reason keeps that reason: another version of the
+    // CLI must not turn it back on.
+    let mut off = Registered::with_routes(split_routes);
+    orch_store::write(&mut off.conn, |tx| {
+        orch_store::routes::disable(
+            tx,
+            &orch_store::routes::Offering {
+                id: SECOND,
+                harness: "codex",
+                route: "codex_chatgpt",
+                model_alias: "other",
+                model: "other",
+                effort: Some("high"),
+                model_vendor: "openai",
+                limit_owner: "openai:subscription",
+            },
+            "worker login required",
+            1.0,
+        )
+    })
+    .unwrap();
+    assert_eq!(
+        off.run(WRITER, Action::Drift, &mut available).unwrap(),
+        Turn::Retry
+    );
+    assert_eq!(
+        disabled_reason(&off.conn, SECOND).as_deref(),
+        Some("worker login required")
+    );
+
     // LoginRequired stays scoped to the single failing offering id.
     let f_login = Registered::with_routes(split_routes);
     assert_eq!(
@@ -1277,4 +1307,117 @@ fn harness_drift_disables_same_harness_offerings_across_roles_while_login_stays_
         .map(Result::unwrap)
         .collect();
     assert_eq!(login_events, vec![WRITER.to_owned()]);
+}
+
+/// What the settings screen sends for `offering_enable`, with its confirmation answered.
+fn enable_offering(conn: &mut Connection, offering: &str) -> orch_contract::ActionResponse {
+    use orch_contract::{ActionKind, ActionParams, ActionRequest, ActionStatus, Expect};
+    let request = |id: &str, action: ActionKind, params: ActionParams| ActionRequest {
+        request_id: id.into(),
+        action,
+        item_id: None,
+        target: None,
+        params,
+        expect: Expect {
+            snapshot_seq: None,
+            item_version: None,
+            blueprint: None,
+            merge_id: None,
+        },
+    };
+    let board = orch_engine::human::handler::Board::new();
+    let now = epoch_now();
+    let facts = orch_engine::uxview::EngineFacts::new("run-1", now);
+    let enable = request(
+        "r-enable",
+        ActionKind::OfferingEnable,
+        ActionParams::OfferingEnable {
+            offering_id: offering.into(),
+        },
+    );
+    let answer = board.answer(conn, &facts, &enable, 0, now).unwrap();
+    if answer.status != ActionStatus::NeedsConfirm {
+        return answer;
+    }
+    let challenge_id = answer.challenge.clone().unwrap().challenge_id;
+    let confirm = request(
+        "r-confirm",
+        ActionKind::Confirm,
+        ActionParams::Confirm { challenge_id },
+    );
+    board.answer(conn, &facts, &confirm, 0, now).unwrap()
+}
+
+fn disabled_reason(conn: &Connection, offering: &str) -> Option<String> {
+    conn.query_row(
+        "SELECT disabled_reason FROM offerings WHERE id = ?1 AND disabled = 1",
+        [offering],
+        |r| r.get(0),
+    )
+    .ok()
+}
+
+#[test]
+fn a_drift_disabled_offering_can_be_turned_back_on() {
+    use orch_contract::ActionStatus;
+
+    let mut f = Registered::new();
+    assert_eq!(
+        f.run(WRITER, Action::Drift, &mut available).unwrap(),
+        Turn::Retry
+    );
+    assert!(disabled_reason(&f.conn, WRITER).is_some());
+    let answer = enable_offering(&mut f.conn, WRITER);
+    assert_eq!(answer.status, ActionStatus::Done, "{:?}", answer.error);
+    assert_eq!(disabled_reason(&f.conn, WRITER), None);
+    let enabled: i64 = f
+        .conn
+        .query_row(
+            "SELECT COUNT(*) FROM events WHERE kind = 'offering_enabled' \
+             AND json_extract(subject_ids, '$.offering') = ?1",
+            [WRITER],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(enabled, 1);
+    // A second press finds nothing to turn on and stays harmless; an unknown id is refused.
+    assert_eq!(
+        enable_offering(&mut f.conn, WRITER).status,
+        ActionStatus::Done
+    );
+    let unknown = enable_offering(&mut f.conn, "codex.codex_chatgpt.nope.high");
+    assert_eq!(unknown.status, ActionStatus::Rejected);
+    assert_eq!(unknown.error.unwrap().code, "not_found");
+}
+
+/// §0 H: an offering turned off after a credential leak needs the person's identity, which
+/// this socket cannot verify. A later disable reason does not wash the leak away.
+#[test]
+fn an_offering_off_after_a_credential_leak_is_not_turned_on() {
+    use orch_contract::ActionStatus;
+
+    let mut f = Registered::new();
+    assert_eq!(
+        f.run(WRITER, Action::Drift, &mut available).unwrap(),
+        Turn::Retry
+    );
+    orch_store::write(&mut f.conn, |tx| {
+        orch_engine::events::emit(
+            tx,
+            "leak_detected",
+            orch_engine::events::Level::High,
+            &[("offering".to_owned(), WRITER.to_owned())].into(),
+            &[("registered".to_owned(), true.into())]
+                .into_iter()
+                .collect(),
+            1.0,
+        )
+        .map(|_| ())
+        .map_err(|_| orch_store::StoreError::Invalid("leak event"))
+    })
+    .unwrap();
+    let answer = enable_offering(&mut f.conn, WRITER);
+    assert_eq!(answer.status, ActionStatus::Rejected);
+    assert_eq!(answer.error.unwrap().code, "refused");
+    assert!(disabled_reason(&f.conn, WRITER).is_some());
 }

@@ -10,8 +10,17 @@ use super::end_mark::{EndMark, SNAPSHOT_FAILED, Source};
 use super::engine::{Engine, Result, event};
 use super::ports::WorkerFailure;
 use crate::events::Level;
+use crate::hold_actions::DRIFT_REASON;
 use crate::model::Card;
 use crate::router::Offering;
+
+fn disabled(tx: &Transaction<'_>, offering: &str) -> std::result::Result<bool, StoreError> {
+    Ok(tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM offerings WHERE id = ?1 AND disabled = 1)",
+        [offering],
+        |r| r.get(0),
+    )?)
+}
 
 impl WorkerFailure {
     /// DN-12 counts earlier positive probes on this card, even if the
@@ -47,7 +56,9 @@ impl WorkerFailure {
             Self::LoginRequired => (Outcome::AuthInvalid, "worker login required"),
             Self::ModelUnavailable => (Outcome::ModelUnavailable, "requested model unavailable"),
             Self::BillingBlocked => (Outcome::BillingBlocked, "subscription billing blocked"),
-            Self::Drift => (Outcome::HarnessDrift, "unexpected CLI behavior"),
+            Self::Drift => (Outcome::HarnessDrift, DRIFT_REASON),
+            // A turn reports this as a task failure; a probe that hits it is retried.
+            Self::OutputCap => (Outcome::Transient, "worker printed past the output cap"),
             Self::LimitReached | Self::LimitUntil(_) => {
                 (Outcome::QuotaExhausted, "worker quota exhausted")
             }
@@ -83,6 +94,9 @@ impl WorkerFailure {
                 for o in all {
                     if (o.id == used.id || (self == Self::Drift && o.harness == used.harness))
                         && seen.insert(&o.id)
+                        // One already off keeps its reason: a new CLI version turns back on
+                        // only what this drift turned off.
+                        && !(self == Self::Drift && disabled(tx, &o.id)?)
                     {
                         routes::disable(
                             tx,

@@ -45,6 +45,9 @@ pub enum WorkerFailure {
     ModelUnavailable,
     BillingBlocked,
     Drift,
+    /// The turn printed past the supervisor's line or output cap: a runaway task (§5),
+    /// not a changed CLI.
+    OutputCap,
     LimitReached,
     /// Account-wide reset in seconds since the Unix epoch.
     LimitUntil(i64),
