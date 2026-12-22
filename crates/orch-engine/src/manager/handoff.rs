@@ -13,6 +13,7 @@ use super::codec::enum_text;
 use super::end_mark::EndMark;
 use super::engine::{Engine, Result, key};
 use super::worker_status::clean_text;
+use crate::criteria::DoneCriterion;
 use crate::gitops::WIP_PREFIX;
 use crate::model::Card;
 use crate::pystr::py_prefix;
@@ -26,6 +27,11 @@ const REPRO_MAX: usize = 5;
 const HISTORY_MAX: usize = 3;
 const HISTORY_TEXT_CHARS: usize = 200;
 const HISTORY_FINDINGS: usize = 2;
+/// Caps on one entry of `checks`: the reason, and the required test ids and commands.
+const DETAIL_MAX_CHARS: usize = 1000;
+const NAMES_MAX: usize = 20;
+/// `checks[].at` of the re-check just before a merge; the other is the attempt's own check.
+pub(super) const RECHECK: &str = "recheck before merge";
 
 /// Told to the next worker after its result was dropped for a leak (§6.4, §10).
 const LEAK_HANDOFF: &str = "Secret-shaped text appeared in the output or the changed files, \
@@ -34,6 +40,31 @@ so the result was dropped. Do not print secret-shaped strings or write them to f
 pub(super) struct Handoff {
     key: String,
     data: Value,
+    /// What a failed check would have run, kept until the failure is known.
+    attempt: String,
+    card_commands: Vec<String>,
+    full_command: Option<String>,
+    required: Vec<String>,
+    /// `check` was called: `save` looks up whether this attempt's check failed.
+    checked: bool,
+}
+
+/// One failed check as the next worker reads it. The reason and the names are cleaned
+/// here and redacted with the rest of the handoff.
+pub(super) struct Failed<'a> {
+    pub at: &'a str,
+    /// "implementation", "card_or_test" or "environment".
+    pub cause: &'a str,
+    pub stage: Option<&'a str>,
+    pub failures: usize,
+    pub detail: &'a str,
+}
+
+fn command(c: &DoneCriterion) -> String {
+    clean_text(&redact(&c.argv.join(" ")))
+        .chars()
+        .take(DETAIL_MAX_CHARS)
+        .collect()
 }
 
 /// `usd_est` as the reference writes it: four decimals, or "0" when not known. A cost that
@@ -84,14 +115,67 @@ fn history(prev: Option<&Value>, attempt: usize) -> Vec<Value> {
 }
 
 impl Handoff {
+    /// Record why a check failed. The same failure as in the stored handoff names the
+    /// first attempt that had it, so the next worker does not repeat that change.
+    pub fn failed(&mut self, failed: &Failed<'_>, prev: Option<&Value>) {
+        let detail: String = clean_text(&redact(failed.detail))
+            .chars()
+            .take(DETAIL_MAX_CHARS)
+            .collect();
+        let mut entry = json!({"at":failed.at, "cause":failed.cause, "detail":detail});
+        if let Some(stage) = failed.stage {
+            entry["stage"] = json!(stage);
+        }
+        if failed.failures > 0 {
+            entry["failures"] = json!(failed.failures);
+        }
+        let mut commands = Vec::new();
+        // An unknown stage names everything the check was to run.
+        if !matches!(failed.stage, Some("full_test" | "nonexec")) {
+            commands.extend(self.card_commands.iter().cloned());
+        }
+        if !matches!(failed.stage, Some("acceptance" | "red_check" | "nonexec")) {
+            commands.extend(self.full_command.clone());
+        }
+        for (name, all) in [("commands", &commands), ("required_tests", &self.required)] {
+            if all.is_empty() {
+                continue;
+            }
+            entry[name] = json!(all.iter().take(NAMES_MAX).collect::<Vec<_>>());
+            if all.len() > NAMES_MAX {
+                entry[format!("{name}_left_out")] = json!(all.len() - NAMES_MAX);
+            }
+        }
+        if let Some(prev) = prev
+            && prev["attempt"].as_u64() < self.data["attempt"].as_u64()
+        {
+            let before = &prev["checks"][0];
+            if ["at", "cause", "stage", "failures", "detail"]
+                .iter()
+                .all(|k| before[k] == entry[k])
+            {
+                let first = before["same_as_attempt"]
+                    .as_u64()
+                    .or_else(|| prev["attempt"].as_u64());
+                entry["same_as_attempt"] = json!(first);
+            }
+        }
+        self.data["checks"] = json!([entry]);
+    }
+
     pub fn check(&mut self, report: &str, blocked: Option<&str>, claims: Option<&Value>) {
-        self.data["check_report"] = json!(py_prefix(&clean_text(report), 4000));
+        self.checked = true;
+        self.report(report);
         if let Some(blocked) = blocked {
             self.data["blocked_reason"] = json!(blocked);
         }
         if let Some(claims) = claims {
             self.claims(claims);
         }
+    }
+
+    pub fn report(&mut self, report: &str) {
+        self.data["check_report"] = json!(py_prefix(&clean_text(report), 4000));
     }
 
     /// The worker's own words, marked unverified (§10).
@@ -132,12 +216,62 @@ impl Handoff {
         self.data["spent"]["usd_est"] = json!(usd(usage.usd_est));
     }
 
+    /// The check failure this same transaction just logged, if it did: a blocked worker's
+    /// checks may have passed. Its stage is the failed stage, or for a check without
+    /// stored evidence the class of the result.
+    fn logged_failure(
+        &mut self,
+        tx: &Transaction<'_>,
+        now: f64,
+    ) -> std::result::Result<(), StoreError> {
+        let Some(found) = read::list_events(tx, None, None, 16)?
+            .into_iter()
+            .rev()
+            .find(|e| {
+                e.kind == "check_failed"
+                    && e.ts == now
+                    && e.subject_ids["attempt"] == self.attempt.as_str()
+            })
+        else {
+            return Ok(());
+        };
+        let logged = found.payload["stage"].as_str().unwrap_or_default();
+        let (cause, stage) = match logged {
+            "card_problem" => ("card_or_test", None),
+            "infra" => ("environment", None),
+            "fail" | "" => ("implementation", None),
+            stage => ("implementation", Some(stage)),
+        };
+        let detail = self.data["check_report"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        let prev = read::kv_get(tx, &self.key)?;
+        self.failed(
+            &Failed {
+                at: "check",
+                cause,
+                stage,
+                failures: found.payload["failures"]
+                    .as_u64()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .unwrap_or(0),
+                detail: &detail,
+            },
+            prev.as_ref(),
+        );
+        Ok(())
+    }
+
     pub fn save(
         mut self,
         tx: &Transaction<'_>,
         reason: &str,
         now: f64,
     ) -> std::result::Result<(), StoreError> {
+        if self.checked {
+            self.logged_failure(tx, now)?;
+        }
         let why = py_prefix(&clean_text(reason), 4000).to_owned();
         self.data["last_outcome"]["reason"] = json!(why);
         // Secret masking at the one place a handoff is stored (§6.4). The texts built here
@@ -217,7 +351,21 @@ impl Engine<'_> {
         if !past.is_empty() {
             data["history"] = json!(past);
         }
-        Ok(Handoff { key, data })
+        let full_command = super::runtime::full_test(self.conn, &card.repo_id)?
+            .as_ref()
+            .map(command);
+        Ok(Handoff {
+            key,
+            data,
+            attempt: id.to_owned(),
+            card_commands: card.spec.done_criteria.iter().map(command).collect(),
+            full_command,
+            required: super::engine::test_ids(card)
+                .iter()
+                .map(|t| clean_text(&redact(t)))
+                .collect(),
+            checked: false,
+        })
     }
 
     /// The handoff an ended attempt leaves when it goes neither to checks nor to a
@@ -313,6 +461,18 @@ mod tests {
     use super::*;
     use orch_store::{Connection, migrate, write};
 
+    fn bare(key: &str, data: Value) -> Handoff {
+        Handoff {
+            key: key.into(),
+            data,
+            attempt: String::new(),
+            card_commands: Vec::new(),
+            full_command: None,
+            required: Vec::new(),
+            checked: false,
+        }
+    }
+
     #[test]
     fn a_saved_handoff_masks_secrets_and_keeps_counts_and_ids() {
         let secret = format!("sk-ant-api03-{}", "A1b2C3d4".repeat(4));
@@ -328,14 +488,14 @@ mod tests {
             "last_verdict":{"verdict":"FAIL", "findings":[format!("prints {secret}")], "repro_tests":[]},
             "last_outcome":{"outcome":"task_fail", "reason":format!("worker said {secret}")},
         });
-        let mut h = Handoff {
-            key: "card:C1:handoff".into(),
-            data: json!({
+        let mut h = bare(
+            "card:C1:handoff",
+            json!({
                 "card":"C1", "attempt":2, "head_sha":null, "checks":[], "last_verdict":null,
                 "worker_claims":null, "last_outcome":{"outcome":"superseded"},
                 "history":history(Some(&prev), 2),
             }),
-        };
+        );
         h.spent(&Usage {
             tokens_in: 1_234_567_890,
             tokens_out: 89,
@@ -379,10 +539,7 @@ mod tests {
 
     #[test]
     fn a_cost_that_is_not_a_number_is_written_as_unknown() {
-        let mut h = Handoff {
-            key: "card:C1:handoff".into(),
-            data: json!({}),
-        };
+        let mut h = bare("card:C1:handoff", json!({}));
         for (cost, want) in [
             (Some(f64::NAN), "0"),
             (Some(f64::INFINITY), "0"),

@@ -39,6 +39,7 @@ struct Workers {
     results: VecDeque<WorkResult>,
     steps: Vec<(String, String)>,
     seeds: Vec<Option<String>>,
+    handoffs: Vec<Option<serde_json::Value>>,
 }
 
 impl Worker for Workers {
@@ -47,6 +48,7 @@ impl Worker for Workers {
         self.steps
             .push((job.offering.model.clone(), job.effort.unwrap().into()));
         self.seeds.push(job.seed_tree.map(str::to_owned));
+        self.handoffs.push(job.handoff.cloned());
         self.results.pop_front().expect("unexpected attempt")
     }
 }
@@ -903,6 +905,35 @@ fn a_changed_context_gets_a_fresh_verdict_on_the_candidate() {
     );
     assert_eq!(f.worker.steps.len(), 1);
     assert_eq!(f.checker.rechecks.len(), 1);
+}
+
+#[test]
+fn a_failed_recheck_before_merge_reaches_the_next_worker() {
+    let mut f = Fixture::new(false);
+    let moved = one_file(&f.git, "other.txt", b"v1\n");
+    f.judge.concurrent_main = Some(f.next_commit(&moved));
+    f.worker.results.push_back(f.success());
+    f.worker.results.push_back(blocked(None));
+    f.judge.results = [pass()].into();
+    f.checker.results = [
+        CheckResult::Pass,
+        CheckResult::Fail("red after the merge".into()),
+    ]
+    .into();
+    let mut e = f.engine();
+    for _ in 0..8 {
+        if !e.tick().unwrap() {
+            break;
+        }
+    }
+    drop(e);
+    assert_eq!(f.checker.rechecks.len(), 1);
+    let handoff = f.worker.handoffs[1].as_ref().expect("a handoff");
+    let check = &handoff["checks"][0];
+    assert_eq!(check["at"], "recheck before merge", "{handoff}");
+    assert_eq!(check["cause"], "implementation");
+    assert_eq!(check["detail"], "red after the merge");
+    assert_eq!(handoff["check_report"], "red after the merge");
 }
 
 #[test]

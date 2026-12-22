@@ -1129,3 +1129,66 @@ fn a_requirement_no_card_names_still_reaches_the_judge() -> Test {
     assert!(told.judge[0].contains(KEPT), "{}", told.judge[0]);
     Ok(())
 }
+
+/// Fails the first `.0` checks as the executable stages report it, then passes.
+struct Failing(usize);
+
+impl Checker for Failing {
+    fn check(&mut self, _: Check<'_>) -> CheckResult {
+        if self.0 == 0 {
+            return CheckResult::Pass;
+        }
+        self.0 -= 1;
+        CheckResult::Fail("acceptance criteria failed".into())
+    }
+}
+
+#[test]
+fn a_failed_check_is_in_the_next_workers_prompt_and_a_repeat_is_named() -> Test {
+    let script = Script::default();
+    let mut room = Room::launched_with_an_answer(&script)?;
+    let git = crate::manager::runtime::registered(&room.paths, &room.db, "R1")?;
+    let told = std::cell::RefCell::new(Told {
+        tree: with_a_test_file(&git),
+        ..Told::default()
+    });
+    let offerings = [offered("one"), offered("two")];
+    let (mut worker, mut judge, mut checker) = (ToldWorker(&told), ToldJudge(&told), Failing(2));
+    let mut engine = Engine::new(
+        &mut room.db,
+        "R1",
+        &git,
+        &offerings,
+        crate::manager::ports::Ports {
+            worker: &mut worker,
+            checker: &mut checker,
+            judge: &mut judge,
+            clock: &room.clock,
+        },
+    );
+    for _ in 0..12 {
+        if told.borrow().worker.len() >= 3 {
+            break;
+        }
+        engine.tick()?;
+    }
+    let told = told.borrow();
+    let second = &told.worker[1];
+    for part in [
+        "\"cause\": \"implementation\"",
+        "acceptance criteria failed",
+        "python -m pytest tests/test_add_test.py",
+        "\"required_tests\"",
+        "tests/test_add_test.py::test_it",
+    ] {
+        let body = &second[at(second, "from=handoff")..];
+        assert!(body.contains(part), "{part:?} is not in:\n{second}");
+    }
+    assert!(!second.contains("same_as_attempt\": "), "{second}");
+    assert!(
+        told.worker[2].contains("\"same_as_attempt\": 1"),
+        "{}",
+        told.worker[2]
+    );
+    Ok(())
+}
