@@ -22,7 +22,6 @@ use orch_store::{Connection, StoreError};
 use sha2::{Digest, Sha256};
 
 use super::{PendingApply, shown};
-use crate::manager::previews::{self, Preview};
 use crate::phase0::{drive, gate};
 use crate::skills::PendingSkillsSummary;
 
@@ -116,60 +115,6 @@ pub(super) struct Inputs<'a> {
     pub pending_skills: Option<PendingSkillsSummary>,
     pub phase0: Vec<Phase0Row>,
     pub failed_proofs: Vec<ProofBundle>,
-    pub previews: Vec<(String, Preview)>,
-}
-
-/// The M1 previews of the running goals among `goals` (§25.5).
-pub(super) fn m1_previews(
-    conn: &Connection,
-    goals: &[GoalRow],
-) -> Result<Vec<(String, Preview)>, StoreError> {
-    if orch_store::user_version(conn)? < 4 {
-        return Ok(Vec::new());
-    }
-    goals
-        .iter()
-        .filter(|g| g.phase == GoalPhase::Running)
-        .filter_map(|g| {
-            previews::published(conn, &g.goal_id)
-                .map(|p| p.map(|p| (g.goal_id.clone(), p)))
-                .transpose()
-        })
-        .collect()
-}
-
-fn m1_preview_row(goal_id: &str, preview: &Preview) -> TodoItem {
-    let spec = |key: &str, query: Option<&str>, copy, label| ActionSpec {
-        action: None,
-        query: query.map(str::to_owned),
-        copy,
-        key: key.to_owned(),
-        label: plain(label),
-        human_only: false,
-        needs_confirm: false,
-        destructive: false,
-        params: Vec::new(),
-    };
-    let mut item = row(
-        item_id(TodoKind::M1Preview, goal_id),
-        TodoKind::M1Preview,
-        Level::Info,
-        TargetRef::new(Kind::Goal, goal_id).ok(),
-        message(MessageKey::TodoM1PreviewTitle, &[], Vec::new()),
-        preview.created_at,
-        vec![
-            spec("enter", Some("proof"), None, MessageKey::ViewProof),
-            spec(
-                "c",
-                None,
-                Some(preview.run.clone()),
-                MessageKey::CopyRunCommand,
-            ),
-            spec("d", Some("diff"), None, MessageKey::ViewDiff),
-        ],
-    );
-    item.urgency = Urgency::Fyi;
-    item
 }
 
 /// A goal in screens 0 to 3 that a person has to move on.
@@ -397,10 +342,6 @@ pub(super) fn board(inputs: &Inputs<'_>) -> TodoBoard {
     }
     for briefing in &inputs.unread_briefings {
         let item = briefing_unread_row(briefing);
-        fyi_rows.entry(item.item_id.clone()).or_insert(item);
-    }
-    for (goal_id, preview) in &inputs.previews {
-        let item = m1_preview_row(goal_id, preview);
         fyi_rows.entry(item.item_id.clone()).or_insert(item);
     }
     if let Some(skills) = inputs.pending_skills {

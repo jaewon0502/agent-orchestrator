@@ -61,7 +61,7 @@ fn cut(text: &str, limit: usize) -> String {
 }
 
 // shlex.join for display. The manager always runs the actual argv directly.
-pub(super) fn command(argv: &[String]) -> String {
+fn command(argv: &[String]) -> String {
     argv.iter()
         .map(|arg| {
             if !arg.is_empty()
