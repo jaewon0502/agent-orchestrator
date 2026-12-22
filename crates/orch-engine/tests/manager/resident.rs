@@ -3827,6 +3827,16 @@ fn a_skipped_cards_dependent_is_held_for_a_person() {
         diagnosis.summary.0.key,
         orch_contract::MessageKey::DiagnosisBlockedMissingSubtask
     );
+    // It never ran, so no line may say that failures in a row hold it.
+    assert_eq!(
+        diagnosis.summary.1.key,
+        orch_contract::MessageKey::DiagnosisVerdictNotJudged
+    );
+    // No worker reported anything: the reason names the dependency.
+    assert_eq!(
+        reason(&f, SIBLING, Fixed.now()),
+        format!("card:dependency_skipped {CARD}")
+    );
 }
 
 /// One card in review whose pin can no longer be loaded must not stop the others. Build
@@ -4342,6 +4352,147 @@ fn a_judge_refused_by_admission_is_the_cards_reason() {
     }
     assert_eq!(row(&f, CARD).state, "judging");
     assert_eq!(reason(&f, CARD, clock.now()), "environment:admission");
+    // A worker that started since got its memory: the judge now waits for the worker.
+    f.conn
+        .execute("UPDATE cards SET state='running' WHERE id=?", [SIBLING])
+        .unwrap();
+    assert_eq!(reason(&f, CARD, clock.now()), "order:next_step");
+}
+
+/// What stops every card of the repository is the reason while it lasts, also for a card that
+/// was refused for its own reason before.
+#[test]
+fn a_repository_block_outranks_a_cards_old_note_until_its_checks_pass() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let mut f = Registered::new();
+    let broken = one_file(&f.git, "test_broken.py", b"def test_broken(:\n");
+    f.git
+        .set_ref(MAIN, &f.git.commit_for_tree(&broken, None).unwrap())
+        .unwrap();
+    orch_store::write(&mut f.conn, |tx| {
+        kv_set(
+            tx,
+            "repo:R1:full_test",
+            &json!({"runner":"pytest","argv":["pytest","-q"]}),
+            Fixed.now(),
+        )?;
+        // What an earlier refusal for want of memory leaves behind.
+        kv_set(
+            tx,
+            &format!("card:{CARD}:dispatch_block"),
+            &json!("admission"),
+            Fixed.now(),
+        )
+    })
+    .unwrap();
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    let clock = Manual(Cell::new(Fixed.now()));
+    let mut measure = || {
+        Some(MacPoint {
+            ts: clock.now(),
+            pressure: "critical".into(),
+            ..available().unwrap()
+        })
+    };
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &clock).unwrap();
+    resident.step(&mut judge).unwrap();
+    assert_eq!(
+        reason(&f, CARD, clock.now()),
+        "environment:baseline_unusable"
+    );
+
+    // The checks pass again, and memory is what refuses the card.
+    f.conn
+        .execute("DELETE FROM kv WHERE key='repo:R1:full_test'", [])
+        .unwrap();
+    clock.0.set(Fixed.now() + 30.);
+    resident.step(&mut judge).unwrap();
+    assert!(pool.starts.borrow().is_empty());
+    assert_eq!(reason(&f, CARD, clock.now()), "environment:admission");
+}
+
+/// The resident gives the merge queue one card at a time and never looks for rows of cards
+/// that left it, so the hold closes the row itself.
+#[test]
+fn a_held_queued_card_leaves_no_merge_row_waiting() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = Registered::new();
+    f.conn
+        .execute_batch(&format!(
+            "UPDATE cards SET state='cancelled' WHERE id='{CARD}';
+             UPDATE cards SET state='queued' WHERE id='{SIBLING}';
+             INSERT INTO merges (id,repo_id,card_id,status,enqueued_at,updated_at)
+                 VALUES ('M00001','R1','{SIBLING}','queued',0,0);"
+        ))
+        .unwrap();
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+    resident.step(&mut judge).unwrap();
+
+    assert_eq!(row(&f, SIBLING).state, "held");
+    let merge = work::get_merge(&f.conn, "M00001").unwrap().unwrap();
+    assert_eq!(merge.status, "failed");
+}
+
+/// The end of a quota block writes nothing, so it is one of the times the reasons change.
+#[test]
+fn a_quota_reset_is_a_time_the_reasons_change() {
+    let f = Registered::new();
+    let until = Fixed.now() + 3600.;
+    f.conn
+        .execute(
+            "INSERT INTO limit_state(limit_owner,window_name,exhausted_until,updated_at) \
+             VALUES ('openai:subscription','',?,0)",
+            [until],
+        )
+        .unwrap();
+    let next = |now| orch_engine::manager::stall::next_retry(&f.conn, now).unwrap();
+    assert_eq!(next(Fixed.now()), Some(until));
+    assert_eq!(next(until), None);
+}
+
+/// A queue stopped because git cannot update main is why every queued card waits.
+#[test]
+fn a_queued_card_says_that_the_merge_queue_is_stopped() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = Registered::new();
+    let clock = Manual(Cell::new(Fixed.now()));
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    judge.results.push_back(pass());
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &clock).unwrap();
+    resident.step(&mut judge).unwrap();
+    pool.finish(0, pool.run(0, &f, Action::Write));
+    let lock = f.git.path.join("refs/heads/main.lock");
+    fs::write(&lock, b"").unwrap();
+    resident.step(&mut judge).unwrap();
+    assert_eq!(row(&f, CARD).state, "queued");
+    resident.step(&mut judge).unwrap();
+    assert_eq!(
+        reason(&f, CARD, clock.now()),
+        "environment:merge_queue_stopped"
+    );
+
+    fs::remove_file(lock).unwrap();
+    clock.0.set(Fixed.now() + 60.);
+    resident.step(&mut judge).unwrap();
+    assert_eq!(row(&f, CARD).state, "merged");
+    resident.step(&mut judge).unwrap();
+    let noted = read::kv_get(&f.conn, "repo:R1:merge_block").unwrap();
+    assert_eq!(noted.and_then(|v| v.as_str().map(str::to_owned)), None);
 }
 
 /// One card's cause is not another's: what kept a card from a seat stays its reason after the

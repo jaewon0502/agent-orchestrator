@@ -329,6 +329,29 @@ fn a_queued_dependent_of_a_skipped_undone_card_is_held_for_a_person() {
     assert_eq!(sibling.hold_kind.as_deref(), Some("blocked"));
     let merge = work::get_merge(&f.conn, "M00001").unwrap().unwrap();
     assert_eq!(merge.status, "failed");
+
+    // Had it passed review, its second line is about the change that waits: nothing says
+    // that failures hold it, and nothing that it was not judged.
+    f.conn
+        .execute_batch(&format!(
+            "INSERT INTO attempts
+                 (id,card_id,lineage_id,role,offering_id,host_id,base_sha,start_tree,started_at)
+                 SELECT 'A00001',id,lineage_id,'worker','x','mac','b','t',0
+                 FROM cards WHERE id='{SIBLING}';
+             INSERT INTO verdicts
+                 (id,card_id,attempt_id,head_sha,patch_id,diff_sha256,verifier_offering,
+                  diversity,rubric_version,verdict,findings,repro_tests,created_at)
+                 VALUES ('V00001','{SIBLING}','A00001','h','p','d','v',
+                  'cross_vendor','1','PASS','[]','[]',0);"
+        ))
+        .unwrap();
+    let diagnosis = orch_engine::uxview::diagnosis::load_diagnosis(&f.conn, SIBLING, None, vec![])
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        diagnosis.summary.1.key,
+        orch_contract::MessageKey::DiagnosisDiffLines
+    );
 }
 
 #[test]

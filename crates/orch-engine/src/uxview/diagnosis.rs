@@ -1013,6 +1013,38 @@ pub fn load_diagnosis(
             &[("attempt", Scalar::Int(1))],
             Vec::new(),
         );
+        // It did not fail, so no line may say that failures in a row hold it.
+        if report.summary.1.key == MessageKey::BriefItemUnhold {
+            let passed = report
+                .attempts
+                .iter()
+                .any(|a| a.verdict == Some(VerdictValue::Pass));
+            report.summary.1 = if passed {
+                let files = &report.diff.files;
+                msg(
+                    MessageKey::DiagnosisDiffLines,
+                    &[
+                        ("added", Scalar::Int(files.iter().map(|f| f.added).sum())),
+                        (
+                            "files",
+                            Scalar::Int(i64::try_from(files.len()).unwrap_or(i64::MAX)),
+                        ),
+                        (
+                            "removed",
+                            Scalar::Int(files.iter().map(|f| f.removed).sum()),
+                        ),
+                    ],
+                    Vec::new(),
+                )
+            } else {
+                let latest = i64::try_from(report.attempts.len()).unwrap_or(i64::MAX);
+                msg(
+                    MessageKey::DiagnosisVerdictNotJudged,
+                    &[("attempt", Scalar::Int(latest.max(1)))],
+                    Vec::new(),
+                )
+            };
+        }
     }
     Ok(valid_diagnosis(&report).then_some(report))
 }

@@ -957,6 +957,9 @@ impl<'a, P: Pool> Resident<'a, P> {
         // A drift disable lasts as long as the CLI version it was seen with (§5). Before the
         // stopping path, so that a drift just collected is noted with that version.
         changed |= crate::hold_actions::follow_drift(&mut self.conn, &self.paths.root, now)?;
+        // A failed ref update stops the queue, which this process alone remembers.
+        let stopped_queue = self.delays.probe_after.map(|_| "merge_queue_stopped");
+        self.note_block(stall::merge_block_key(&self.repo), stopped_queue)?;
         self.record_groups()?;
         self.share_groups();
         for id in self.pool.initialized() {
@@ -1589,6 +1592,7 @@ impl<'a, P: Pool> Resident<'a, P> {
                     return Ok(false);
                 }
                 self.baseline_retry = None;
+                self.note_dispatch_block(None)?;
                 checked = true;
                 if !current {
                     return Ok(false);
@@ -1684,7 +1688,6 @@ impl<'a, P: Pool> Resident<'a, P> {
                 }
                 continue;
             };
-            self.note_dispatch_block(None)?;
             self.note_card_block(&card.id, None)?;
             let claim = Arc::new(claim);
             let job = claim.work();

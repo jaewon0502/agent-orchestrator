@@ -1,5 +1,5 @@
 {
-  "about": "home_running with cards that do not move, each with the reason the engine sends in the object of its activity (orch-engine manager::stall, `<class>:<reason> [card id or time]`): a waiting card with a dependency in the snapshot, a ready card with no route, a ready card backing off and a held card after three strikes, which has its hold as well (DESIGN.md §25.5).",
+  "about": "home_running with cards that do not move, each with the reason the engine sends in the object of its activity (orch-engine manager::stall, `<class>:<reason> [card id or time]`): a waiting card with a dependency in the snapshot, a ready card with no route, a ready card backing off, a card held because the card it waited for was skipped, and a held card after three strikes, which has its hold as well (DESIGN.md §25.5).",
   "snapshot": {
     "contract_version": "2.0",
     "run_id": "run-1",
@@ -214,8 +214,8 @@
       "running": 4,
       "judging": 0,
       "merge_queue": 0,
-      "held": 2,
-      "waiting_human": 3
+      "held": 3,
+      "waiting_human": 4
     },
     "limits": [],
     "places": [
@@ -257,10 +257,10 @@
           },
           {
             "milestone": "M2",
-            "total": 2,
+            "total": 4,
             "merged": 0,
             "running": 1,
-            "held": 0
+            "held": 1
           },
           {
             "milestone": "M3",
@@ -270,7 +270,7 @@
             "held": 0
           }
         ],
-        "cards_total": 12,
+        "cards_total": 14,
         "cards_merged": 1,
         "started_at": 1765396400.0,
         "updated_at": 1765396400.0,
@@ -888,6 +888,84 @@
         "place": null,
         "elapsed_s": null,
         "hold": null
+      },
+      {
+        "card_id": "C00025",
+        "goal_id": "G3",
+        "lineage_id": "L25",
+        "lineage_name": {
+          "text": "지도 위치 표시",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "title": {
+          "text": "지도 위치 표시",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "kind": "build",
+        "playbook": "prototype",
+        "milestone": "M2",
+        "state": "held",
+        "activity": {
+          "at": 1765399970.0,
+          "verb": "idle",
+          "object": {
+            "text": "card:dependency_skipped C00026",
+            "origin": "engine",
+            "tainted": false,
+            "truncated": false
+          },
+          "stage": null,
+          "idle_s": 0,
+          "tool_calls": 0
+        },
+        "attempt_id": null,
+        "attempt_mode": null,
+        "arena_peer": null,
+        "one_way": [],
+        "route": null,
+        "model": null,
+        "place": null,
+        "elapsed_s": null,
+        "hold": {
+          "hold_kind": "blocked",
+          "strikes": 0,
+          "since": 1765399760.0
+        }
+      },
+      {
+        "card_id": "C00026",
+        "goal_id": "G3",
+        "lineage_id": "L26",
+        "lineage_name": {
+          "text": "지도 타일 받기",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "title": {
+          "text": "지도 타일 받기",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "kind": "build",
+        "playbook": "prototype",
+        "milestone": "M2",
+        "state": "cancelled",
+        "activity": null,
+        "attempt_id": null,
+        "attempt_mode": null,
+        "arena_peer": null,
+        "one_way": [],
+        "route": null,
+        "model": null,
+        "place": null,
+        "elapsed_s": null,
+        "hold": null
       }
     ],
     "todo": {
@@ -1065,6 +1143,48 @@
           },
           "detail": null,
           "created_at": 1765399300.0,
+          "actions": [
+            {
+              "query": "diagnosis",
+              "key": "enter",
+              "label": {
+                "key": "view.diagnosis",
+                "args": {}
+              },
+              "human_only": false,
+              "needs_confirm": false,
+              "destructive": false,
+              "params": []
+            }
+          ]
+        },
+        {
+          "item_id": "unhold:C00025",
+          "version": 1,
+          "kind": "unhold",
+          "urgency": "decide_now",
+          "level": "high",
+          "target": {
+            "kind": "C",
+            "id": "C00025"
+          },
+          "title": {
+            "key": "todo.unhold.blocked.title",
+            "args": {
+              "card": "C00025",
+              "lineage_id": "L25"
+            },
+            "text_args": {
+              "lineage": {
+                "text": "지도 위치 표시",
+                "origin": "model",
+                "tainted": true,
+                "truncated": false
+              }
+            }
+          },
+          "detail": null,
+          "created_at": 1765399760.0,
           "actions": [
             {
               "query": "diagnosis",
