@@ -1553,7 +1553,7 @@ impl<'a, P: Pool> Resident<'a, P> {
                 .workers
                 .retain(|o| !self.binding_retry.contains_key(&o.id));
             if config.workers.is_empty() {
-                self.note_dispatch_block(Some("worker_unavailable"))?;
+                self.note_card_block(&card.id, Some("worker_unavailable"))?;
                 continue;
             }
             let policy = config
@@ -1677,13 +1677,14 @@ impl<'a, P: Pool> Resident<'a, P> {
             }
             let Some(claim) = claim else {
                 if asked {
-                    self.note_dispatch_block(Some("worker_unavailable"))?;
+                    self.note_card_block(&card.id, Some("worker_unavailable"))?;
                 } else if !self.places.blocked_reasons().is_empty() {
-                    self.note_dispatch_block(Some("admission"))?;
+                    self.note_card_block(&card.id, Some("admission"))?;
                 }
                 continue;
             };
             self.note_dispatch_block(None)?;
+            self.note_card_block(&card.id, None)?;
             let claim = Arc::new(claim);
             let job = claim.work();
             let id = job.attempt_id.to_owned();

@@ -293,8 +293,7 @@ impl World<'_> {
         };
         let usable: Vec<_> = on.iter().copied().filter(|v| aside(v).is_none()).collect();
         if independent(&usable) {
-            return Ok(read::kv_get(self.conn, &card_block_key(&card.id))?
-                .and_then(|v| v.as_str().map(|why| Stall::Dispatch(why.to_owned()))));
+            return self.noted(&card_block_key(&card.id));
         }
         Ok(Some(
             match on.iter().filter_map(|v| aside(v)).reduce(f64::min) {
@@ -340,7 +339,15 @@ impl World<'_> {
                 return Ok(Some(Stall::MergeQueueFull));
             }
         }
-        Ok(read::kv_get(self.conn, &dispatch_block_key(&card.repo_id))?
+        // What stopped this card alone, else what stops every card of the repository.
+        match self.noted(&card_block_key(&card.id))? {
+            Some(why) => Ok(Some(why)),
+            None => self.noted(&dispatch_block_key(&card.repo_id)),
+        }
+    }
+
+    fn noted(&self, key: &str) -> Result<Option<Stall>, StoreError> {
+        Ok(read::kv_get(self.conn, key)?
             .and_then(|v| v.as_str().map(|why| Stall::Dispatch(why.to_owned()))))
     }
 

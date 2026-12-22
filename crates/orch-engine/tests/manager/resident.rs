@@ -15,6 +15,8 @@ use super::*;
 #[derive(Default)]
 struct Script {
     busy: Cell<bool>,
+    /// The one card no seat takes.
+    busy_card: RefCell<Option<String>>,
     bind_error: Cell<Option<WorkerFailure>>,
     binds: Cell<usize>,
     spawn_error: Cell<Option<WorkerFailure>>,
@@ -42,7 +44,8 @@ impl Pool for &Script {
         if let Some(error) = self.bind_error.take() {
             return Err(error);
         }
-        Ok((!self.busy.get()).then(|| (card.to_owned(), offering.clone())))
+        let refused = self.busy.get() || self.busy_card.borrow().as_deref() == Some(card);
+        Ok((!refused).then(|| (card.to_owned(), offering.clone())))
     }
 
     fn start(&mut self, bound: Self::Bound, claim: Arc<Claim>) -> Result<(), WorkerFailure> {
@@ -4299,4 +4302,43 @@ fn a_judge_refused_by_admission_is_the_cards_reason() {
     }
     assert_eq!(row(&f, CARD).state, "judging");
     assert_eq!(reason(&f, CARD, clock.now()), "environment:admission");
+}
+
+/// One card's cause is not another's: what kept a card from a seat stays its reason after the
+/// next card has started.
+#[test]
+fn a_card_keeps_its_own_dispatch_reason_when_another_starts() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = competing_cards();
+    let pool = Script::default();
+    pool.busy_card.replace(Some("C00003".into()));
+    let mut judge = Judges::default();
+    let clock = Manual(Cell::new(Fixed.now()));
+    let mut measure = || {
+        Some(MacPoint {
+            ts: clock.now(),
+            ..available().unwrap()
+        })
+    };
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &clock).unwrap();
+    // A second worker starts once the first has had time to settle. The check reads right
+    // after that step: a later step would refuse the card and record its cause again.
+    for n in 0..2 {
+        clock.0.set(Fixed.now() + f64::from(n) * MAX_WAIT_S);
+        resident.step(&mut judge).unwrap();
+    }
+    let started: Vec<_> = pool
+        .starts
+        .borrow()
+        .iter()
+        .map(|c| c.work().card.id.clone())
+        .collect();
+    assert_eq!(started, [CARD, "C00004"]);
+    assert_eq!(
+        reason(&f, "C00003", clock.now()),
+        "environment:worker_unavailable"
+    );
 }
