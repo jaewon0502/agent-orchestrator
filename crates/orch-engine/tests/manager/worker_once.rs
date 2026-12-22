@@ -263,6 +263,8 @@ fn available() -> Option<MacPoint> {
 enum Action {
     Write,
     Change(&'static str, &'static str, bool),
+    /// Block, after checking that the prompt holds every one of these.
+    Told(&'static [&'static str]),
     Block,
     Retry,
     /// A done report with no change and measured usage: a counted failure.
@@ -296,7 +298,7 @@ impl Adapter for Fake<'_> {
         self.calls.set(self.calls.get() + 1);
         assert_eq!(req.offering.model, "test-model");
         // A repeated failure moves the lineage up the effort ladder.
-        if !matches!(self.action, Action::Idle) {
+        if !matches!(self.action, Action::Idle | Action::Told(_)) {
             assert_eq!(req.effort, Some("high"));
         }
         let message = match self.action {
@@ -315,6 +317,16 @@ impl Adapter for Fake<'_> {
                     report["blocked_reason"] = json!("missing_env");
                 }
                 report.to_string()
+            }
+            Action::Told(expected) => {
+                for text in expected {
+                    assert!(req.prompt.contains(text), "{text}: {}", req.prompt);
+                }
+                json!({
+                    "status": "blocked", "blocked_reason": "missing_env",
+                    "claims": {"done":"", "remaining":"", "caution":"", "ruled_out":[]},
+                })
+                .to_string()
             }
             Action::Block => json!({
                 "status": "blocked", "blocked_reason": "missing_env",

@@ -182,6 +182,9 @@ pub(super) struct Report {
     pub stage: &'static str,
     pub failures: usize,
     pub flaky: usize,
+    /// The tests a failure speaks of: required ids and ids that passed on the base tree,
+    /// never other text from the run.
+    pub tests: Vec<String>,
 }
 
 impl Inspection {
@@ -197,6 +200,7 @@ impl Inspection {
                 stage: "nonexec",
                 flaky: 0,
                 failures: 0,
+                tests: Vec::new(),
             })
         })
     }
@@ -208,6 +212,7 @@ impl Inspection {
             stage: "nonexec",
             flaky: 0,
             failures: self.failures.len(),
+            tests: Vec::new(),
         })
     }
 }
@@ -310,6 +315,7 @@ impl Checks<'_> {
                             stage: "acceptance",
                             flaky: 0,
                             failures: 0,
+                            tests: Vec::new(),
                         }));
                     }
                 }
@@ -336,6 +342,7 @@ impl Checks<'_> {
                     stage: "acceptance",
                     flaky: 0,
                     failures: problems.len(),
+                    tests: Vec::new(),
                 }));
             }
         }
@@ -361,6 +368,7 @@ impl Checks<'_> {
             stage: "done",
             flaky: 0,
             failures: 0,
+            tests: Vec::new(),
         }))
     }
 }
@@ -384,6 +392,7 @@ pub(super) struct Evidence {
     pub stage: &'static str,
     pub failures: usize,
     pub flaky: usize,
+    pub tests: Vec<String>,
 }
 
 impl Evidence {
@@ -402,6 +411,7 @@ impl Evidence {
             stage: report.stage,
             failures: report.failures,
             flaky: report.flaky,
+            tests: report.tests.clone(),
         })
     }
 

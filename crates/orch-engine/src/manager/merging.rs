@@ -497,7 +497,7 @@ impl Engine<'_> {
             test_ids: &ids,
             required_test_ids: test_ids(c),
         };
-        // Stage and failure count, when the local executable stages ran.
+        // Stage, failure count and tests, when the local executable stages ran.
         let mut ran = None;
         let check = if let Some(local) = self.local {
             let place = local
@@ -512,6 +512,7 @@ impl Engine<'_> {
                     stage: "reused",
                     failures: 0,
                     flaky: 0,
+                    tests: Vec::new(),
                 })
             } else {
                 local.load_baseline(self.conn, &c.repo_id, job.base_tree)?;
@@ -534,7 +535,7 @@ impl Engine<'_> {
                 return Ok(false);
             }
             let report = outcome.expect("checked above");
-            ran = Some((report.stage, report.failures));
+            ran = Some((report.stage, report.failures, report.tests.clone()));
             if let Some(from_attempt) = reused {
                 // merging.py `_on_recheck_reused`: the same inputs passed
                 // before, so this recheck did not run them again (DN-13).
@@ -719,7 +720,7 @@ impl Engine<'_> {
         c: &Card,
         cand: &Candidate,
         cause: &str,
-        ran: Option<(&str, usize)>,
+        ran: Option<(&str, usize, Vec<String>)>,
         detail: &str,
     ) -> Result<Option<Handoff>> {
         let Some(id) = cand.attempt_id.as_deref() else {
@@ -737,10 +738,11 @@ impl Engine<'_> {
             &Failed {
                 at: RECHECK,
                 cause,
-                stage: ran.map(|r| r.0),
-                failures: ran.map_or(0, |r| r.1),
+                stage: ran.as_ref().map(|r| r.0),
+                failures: ran.as_ref().map_or(0, |r| r.1),
                 detail,
                 tree: a.result_tree.as_deref(),
+                tests: ran.as_ref().map_or(&[], |r| &r.2),
             },
             prev.as_ref(),
         );

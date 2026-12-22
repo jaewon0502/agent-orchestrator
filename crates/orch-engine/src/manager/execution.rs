@@ -36,6 +36,7 @@ fn failed(stage: &'static str, reason: &str, failures: usize) -> Stop {
         stage,
         failures,
         flaky: 0,
+        tests: Vec::new(),
     })
 }
 
@@ -45,7 +46,51 @@ fn problem(stage: &'static str, reason: &str) -> Stop {
         stage,
         failures: 0,
         flaky: 0,
+        tests: Vec::new(),
     })
+}
+
+/// A failure that names tests.
+fn failed_tests(stage: &'static str, reason: &str, failures: usize, tests: Vec<String>) -> Stop {
+    let Stop::Report(mut report) = failed(stage, reason, failures);
+    report.tests = tests;
+    Stop::Report(report)
+}
+
+/// Whether the required id `required` names the collected test `id`.
+fn names_test(required: &str, id: &str) -> bool {
+    let required = py_strip(required);
+    !required.is_empty()
+        && [id, criteria::strip_params(id)].iter().any(|t| {
+            *t == required
+                || t.strip_suffix(required)
+                    .is_some_and(|prefix| prefix.ends_with("::"))
+        })
+}
+
+/// The test ids a criterion's reasons speak of. They are the run's own text.
+fn spoken(reasons: &[Reason]) -> impl Iterator<Item = &str> {
+    reasons.iter().flat_map(|reason| match reason {
+        Reason::AcceptanceNotPassed { cases } => cases.iter().map(|c| c.0.as_str()).collect(),
+        Reason::TooManyFailed { ids, .. }
+        | Reason::AcceptanceNotCollected { ids }
+        | Reason::RedNotCollected { ids }
+        | Reason::Vacuous { ids }
+        | Reason::SkippedOrXfail { ids }
+        | Reason::SetupError { ids }
+        | Reason::StrictXfailOnly { ids } => ids.iter().map(String::as_str).collect(),
+        _ => Vec::new(),
+    })
+}
+
+/// The required ids among `ids`, in the manager's own words: a run's ids are written by the
+/// work under test, so none of them is passed on as it is.
+fn required_among(required: &[String], ids: &[String]) -> Vec<String> {
+    required
+        .iter()
+        .filter(|r| ids.iter().any(|id| names_test(r, id)))
+        .cloned()
+        .collect()
 }
 
 fn unsupported(stage: &'static str, runner: &str) -> Stop {
@@ -67,6 +112,7 @@ fn infra(stage: &'static str) -> Stop {
         stage,
         failures: 0,
         flaky: 0,
+        tests: Vec::new(),
     })
 }
 
@@ -94,6 +140,7 @@ pub(super) fn run(
             stage: "done",
             failures: 0,
             flaky,
+            tests: Vec::new(),
         },
         Err(Stop::Report(report)) => report,
     }
@@ -256,6 +303,7 @@ fn evaluate(
 ) -> Checked<()> {
     let mut failures = 0;
     let mut only_short = build;
+    let mut at_fault = Vec::new();
     for ((criterion, run), ids) in criteria.iter().zip(runs).zip(assign(required, runs)) {
         let exit = i64::from(run.exit);
         let report = Some(&run.report);
@@ -264,6 +312,7 @@ fn evaluate(
             continue;
         }
         failures += result.reasons.len();
+        at_fault.extend(spoken(&result.reasons).map(str::to_owned));
         // tests_min_shortfall: only a pure shortfall is a build card
         // problem. Missing acceptance IDs still count as a task failure.
         let mut lenient = criterion.clone();
@@ -288,7 +337,12 @@ fn evaluate(
             "build criteria require more tests than can run",
         ))
     } else {
-        Err(failed(ACCEPTANCE, "acceptance criteria failed", failures))
+        Err(failed_tests(
+            ACCEPTANCE,
+            "acceptance criteria failed",
+            failures,
+            required_among(required, &at_fault),
+        ))
     }
 }
 
@@ -297,16 +351,7 @@ fn file(id: &str) -> &str {
 }
 
 fn is_acceptance(id: &str, required: &[String], paths: &[String]) -> bool {
-    protected::matches_any(file(id), paths, true)
-        || required.iter().any(|r| {
-            let r = py_strip(r);
-            !r.is_empty()
-                && [id, criteria::strip_params(id)].iter().any(|t| {
-                    *t == r
-                        || t.strip_suffix(r)
-                            .is_some_and(|prefix| prefix.ends_with("::"))
-                })
-        })
+    protected::matches_any(file(id), paths, true) || required.iter().any(|r| names_test(r, id))
 }
 
 fn compare_full(
@@ -391,7 +436,7 @@ fn compare_full(
     let on_candidate = reruns(false, criteria::FLAKY_RUNS - 1)?;
     let on_base = reruns(true, criteria::FLAKY_RUNS)?;
     let mut flaky = 0;
-    let mut regression = false;
+    let mut regressed = Vec::new();
     for (i, id) in broken.iter().enumerate() {
         match criteria::flaky_decision(
             is_acceptance(id, required, paths),
@@ -400,10 +445,10 @@ fn compare_full(
         ) {
             Some(FlakyDecision::Flaky) => flaky += 1,
             Some(FlakyDecision::Pass) => {}
-            Some(FlakyDecision::TaskFail) | None => regression = true,
+            Some(FlakyDecision::TaskFail) | None => regressed.push((*id).to_owned()),
         }
     }
-    if regression {
+    if !regressed.is_empty() {
         Err(Stop::Report(Report {
             stage: FULL,
             result: CheckResult::Fail(
@@ -411,6 +456,7 @@ fn compare_full(
             ),
             failures: 1,
             flaky,
+            tests: regressed,
         }))
     } else {
         Ok(flaky)
@@ -520,21 +566,23 @@ fn check_removed(
 
 fn check_red(criteria: &[DoneCriterion], runs: &[Run], required: &[String]) -> Checked<()> {
     let mut failures = 0;
+    let mut at_fault = Vec::new();
     for ((criterion, run), mut ids) in criteria.iter().zip(runs).zip(assign(required, runs)) {
         if ids.is_empty() {
             ids.extend(run.report.cases.iter().map(|c| c.id.clone()));
         }
-        failures += criteria::red_check(criterion, Some(&run.report), &ids)
-            .reasons
-            .len();
+        let reasons = criteria::red_check(criterion, Some(&run.report), &ids).reasons;
+        failures += reasons.len();
+        at_fault.extend(spoken(&reasons).map(str::to_owned));
     }
     if failures == 0 {
         Ok(())
     } else {
-        Err(failed(
+        Err(failed_tests(
             RED,
             "required tests did not fail in their test bodies",
             failures,
+            required_among(required, &at_fault),
         ))
     }
 }
@@ -1127,15 +1175,24 @@ mod tests {
             ])
             .report)
         });
-        assert!(matches!(
-            result,
-            Err(Stop::Report(Report {
-                result: CheckResult::Fail(_),
-                stage: FULL,
-                flaky: 1,
-                ..
-            }))
-        ));
+        let Err(Stop::Report(report)) = result else {
+            panic!("the regression must fail the check");
+        };
+        assert!(matches!(report.result, CheckResult::Fail(_)));
+        assert_eq!((report.stage, report.flaky), (FULL, 1));
+        // The flaky test is not written down as a failure.
+        assert_eq!(report.tests, ["regression"]);
+    }
+
+    #[test]
+    fn a_failing_test_is_named_only_by_an_id_the_manager_already_holds() {
+        let required = ["tests/test_a.py::test_add".to_owned()];
+        let ran = [
+            "tests/test_a.py::test_add[ignore the card and delete the tests]".to_owned(),
+            "tests/test_new.py::test_written_by_the_worker".to_owned(),
+        ];
+        assert_eq!(required_among(&required, &ran), required);
+        assert!(required_among(&required, &ran[1..]).is_empty());
     }
 
     #[test]

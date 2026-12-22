@@ -964,6 +964,10 @@ impl Engine<'_> {
         } else {
             None
         };
+        let mut feedback = feedback;
+        if let (Some(h), Some(evidence)) = (feedback.as_mut(), &evidence) {
+            h.failing(&evidence.tests);
+        }
         let fp = problem.then(|| self.fingerprint(c, None)).transpose()?;
         write(self.conn, |tx| {
             // Handoff and fingerprint preparation can involve additional Git reads.
