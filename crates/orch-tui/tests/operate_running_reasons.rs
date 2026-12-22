@@ -410,6 +410,27 @@ fn a_decision_this_page_cannot_send_is_not_one_that_waits_here() {
 }
 
 #[test]
+fn a_row_whose_only_key_names_two_actions_is_not_a_decision() {
+    let mut data = scenario("home_stopped");
+    let row = &mut data["snapshot"]["todo"]["decide_now"][0];
+    assert_eq!(row["item_id"], "resume_scope:C00024");
+    let twin = row["actions"][0].clone();
+    row["actions"].as_array_mut().unwrap().push(twin);
+    let mut r = Rig::start(&data, 0.0);
+    if r.screen.open_goal().is_none() {
+        r.key('g');
+        r.settle();
+    }
+    r.size = (200, 80);
+    let shown = r.draw();
+    has(&shown, &[T::ViewOnly, T::NothingToDecide]);
+    has(&line(&shown, "C00024"), &[T::SeeOnly]);
+    r.enter();
+    assert_eq!(r.screen.notice(), Some(T::Unsupported));
+    assert!(r.sent().is_empty());
+}
+
+#[test]
 fn only_failed_work_and_a_failed_review_look_like_the_works_failure() {
     let mut failures = Vec::new();
     for outcome in [

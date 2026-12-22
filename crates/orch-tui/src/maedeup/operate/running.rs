@@ -302,6 +302,9 @@ fn row_page<'a>(v: &View, item: &'a TodoItem, spec: &ActionSpec) -> Option<&'a s
 }
 
 fn runs_row(v: &View, item: &TodoItem, spec: &ActionSpec) -> bool {
+    if !sole_key(item, spec) {
+        return false;
+    }
     match spec.action {
         Some(action) => row_params(v.snapshot, item, action).is_some(),
         None => row_page(v, item, spec).is_some() || command(spec).is_some(),
@@ -311,10 +314,16 @@ fn runs_row(v: &View, item: &TodoItem, spec: &ActionSpec) -> bool {
 /// Whether the person can decide the row here. Reading a proof or a diff decides nothing; a
 /// diagnosis always holds an answer.
 fn decidable(s: &Snapshot, item: &TodoItem) -> bool {
-    item.actions.iter().any(|spec| match spec.action {
+    let mut specs = item.actions.iter().filter(|spec| sole_key(item, spec));
+    specs.any(|spec| match spec.action {
         Some(action) => row_params(s, item, action).is_some(),
         None => spec.query.as_deref() == Some("diagnosis") && diagnosable(s, item),
     })
+}
+
+/// Two actions on one key of a row name no single action, so that key does nothing.
+fn sole_key(item: &TodoItem, spec: &ActionSpec) -> bool {
+    item.actions.iter().filter(|a| a.key == spec.key).count() == 1
 }
 
 /// The engine's own command behind a copy key. The person pastes and runs it (§26.9), so text
@@ -489,12 +498,10 @@ fn list_key(v: &View, code: KeyCode) -> Step {
         }
         _ => return Step::Nothing,
     };
-    let mut specs = row.actions.iter().filter(|a| a.key == name);
-    let Some(spec) = specs.next() else {
+    let Some(spec) = row.actions.iter().find(|a| a.key == name) else {
         return Step::Nothing;
     };
-    // Two actions on one key name no single action.
-    if specs.next().is_some() || !runs_row(v, row, spec) {
+    if !runs_row(v, row, spec) {
         return Step::Tell(T::Unsupported);
     }
     if let Some(page) = row_page(v, row, spec) {
