@@ -11,7 +11,7 @@ mod worker;
 pub use launch::{LaunchSpec, LoginLease, Role};
 pub use output::{Report, UntrustedText, Usage};
 pub use rollout::Limit;
-pub use run::{Cancel, Stop, install_turn_supervisor};
+pub use run::{Cancel, PlanTurn, Stop, install_turn_supervisor};
 pub use worker::CodexAdapter;
 
 /// No raw CLI diagnostics, model output, or local paths in error messages.

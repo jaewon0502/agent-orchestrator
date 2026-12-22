@@ -12,6 +12,8 @@ use std::{
 };
 use tempfile::{TempDir, tempdir};
 
+#[path = "process/plan.rs"]
+mod plan;
 #[path = "process/schema.rs"]
 mod schema;
 
