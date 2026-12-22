@@ -936,7 +936,7 @@ fn sync_and_validate_depends_on(
         if !visited.insert(node.clone()) {
             continue;
         }
-        for next in read::card_dependencies(tx, &node)? {
+        for next in waits_on(tx, &node)? {
             if next == card.id {
                 return Ok(Err("depends_on introduces a dependency cycle"));
             }
@@ -1097,6 +1097,18 @@ fn next_unique_lineage_id(tx: &Transaction<'_>) -> Result<String, StoreError> {
     }
 }
 
+/// What a card waits for: its `depends_on` and, for a build, its test card, which
+/// `card_deps` does not list.
+fn waits_on(tx: &Transaction<'_>, card: &str) -> Result<Vec<String>, StoreError> {
+    let mut found = read::card_dependencies(tx, card)?;
+    if let Some(card) =
+        read::get_card(tx, card)?.and_then(|row| crate::manager::codec::card_from_row(&row).ok())
+    {
+        found.extend(crate::manager::rules::dependencies(&card).cloned());
+    }
+    Ok(found)
+}
+
 /// Move the cards that waited on a replaced card onto its replacements, all of them: which
 /// one carries the part a dependent needs is not known. A build bound to the replaced card
 /// as its test card is left alone, and held for the person (`Engine::hold_orphans`).
@@ -1109,14 +1121,7 @@ fn rewire_dependents(
     let mut before_replacements = HashSet::new();
     let mut stack = replacements.to_vec();
     while let Some(node) = stack.pop() {
-        let mut waits_on = read::card_dependencies(tx, &node)?;
-        // A build also waits for its test card, which `card_deps` does not list.
-        if let Some(card) = read::get_card(tx, &node)?
-            .and_then(|row| crate::manager::codec::card_from_row(&row).ok())
-        {
-            waits_on.extend(crate::manager::rules::dependencies(&card).cloned());
-        }
-        for next in waits_on {
+        for next in waits_on(tx, &node)? {
             if before_replacements.insert(next.clone()) {
                 stack.push(next);
             }
@@ -1642,11 +1647,10 @@ mod tests {
         assert_eq!(card.state, "held");
     }
 
-    /// A build waits for its test card without naming it in `depends_on`.
-    #[test]
-    fn a_replan_that_waits_on_a_build_whose_test_waits_on_the_replaced_card_is_refused() {
-        let (_dir, mut conn) = setup_held_db();
-        orch_store::write(&mut conn, |tx| {
+    /// Tests that wait on the held card, and a build that waits for those tests without
+    /// naming them in `depends_on`.
+    fn insert_test_and_build(conn: &mut Connection) {
+        orch_store::write(conn, |tx| {
             work::insert_lineage(tx, "L8", "R1", &[], &[], NOW - 40.0)?;
             let mut test = crate::model::CardSpec::new(
                 "old-tests",
@@ -1700,11 +1704,28 @@ mod tests {
             Ok(())
         })
         .unwrap();
+    }
+
+    /// A build waits for its test card without naming it in `depends_on`.
+    #[test]
+    fn a_replan_that_waits_on_a_build_whose_test_waits_on_the_replaced_card_is_refused() {
+        let (_dir, mut conn) = setup_held_db();
+        insert_test_and_build(&mut conn);
         attach_two_card_replan(&mut conn, &["old-build"]);
         assert!(matches!(
             accept_replan(&mut conn, "C00014", NOW),
             Err(HoldActionError::Invalid(_))
         ));
+    }
+
+    #[test]
+    fn edit_card_refuses_a_wait_on_a_build_whose_test_waits_on_it() {
+        let (_dir, mut conn) = setup_held_db();
+        insert_test_and_build(&mut conn);
+        let edited = edit_card(&mut conn, "C00014", r#"{"depends_on":["old-build"]}"#, NOW);
+        assert!(matches!(edited, Err(HoldActionError::Invalid(_))));
+        let card = read::get_card(&conn, "C00014").unwrap().unwrap();
+        assert_eq!(card.state, "held");
     }
 
     #[test]
