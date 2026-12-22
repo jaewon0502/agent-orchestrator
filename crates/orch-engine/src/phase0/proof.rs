@@ -551,39 +551,31 @@ pub(crate) fn execute_cli_proofs(
         return Err(CliProofError::Invalid("no proof steps to run"));
     }
 
+    for step in req.steps {
+        if !valid_id(&step.proof_id) {
+            return Err(CliProofError::Invalid("invalid proof_id"));
+        }
+        if step.kind == ProofKind::CliTranscript && step.command.is_none() {
+            return Err(CliProofError::Invalid(
+                "cli_transcript step missing command",
+            ));
+        }
+    }
+    let first = run_round(req, cancel)?;
+    let second = run_round(req, cancel)?;
+
     let mut artifacts = Vec::with_capacity(req.steps.len());
     let mut used_filenames = HashSet::new();
     let run_nonce = next_proof_run_nonce();
     for (idx, step) in req.steps.iter().enumerate() {
-        if !valid_id(&step.proof_id) {
-            return Err(CliProofError::Invalid("invalid proof_id"));
-        }
-        if step.kind != ProofKind::CliTranscript {
+        let Some(cmd) = cli_command(step) else {
             artifacts.push(not_run(req, step, idx));
             continue;
-        }
-        let Some(cmd) = &step.command else {
-            return Err(CliProofError::Invalid(
-                "cli_transcript step missing command",
-            ));
         };
-        let run1 = run_one_cli_step(
-            req.work_dir,
-            cmd,
-            step.stdin.as_deref(),
-            &step.expect,
-            cancel,
-        );
-        let run2 = run_one_cli_step(
-            req.work_dir,
-            cmd,
-            step.stdin.as_deref(),
-            &step.expect,
-            cancel,
-        );
+        let (run1, run2) = (&first[idx], &second[idx]);
         let flaky = run1.passed != run2.passed;
         let passed = run1.passed && run2.passed;
-        let last = if !run2.passed { &run2 } else { &run1 };
+        let last = if !run2.passed { run2 } else { run1 };
         let status = if passed { "pass" } else { "fail" }.to_owned();
 
         let safe_name = unique_proof_filename(
@@ -659,6 +651,58 @@ pub(crate) fn execute_cli_proofs(
     })
 }
 
+fn cli_command(step: &ProofStep) -> Option<&CommandSpec> {
+    step.command
+        .as_ref()
+        .filter(|_| step.kind == ProofKind::CliTranscript)
+}
+
+/// Run every CLI step once, in order, in a fresh copy of the tree with a HOME and TMPDIR of
+/// its own: a later step sees what an earlier one left, but no round sees another's files, so
+/// two rounds that differ mean the product does. A step that is not run has an empty result.
+fn run_round(
+    req: &CliProofRunRequest<'_>,
+    cancel: &AtomicBool,
+) -> Result<Vec<CliExecution>, CliProofError> {
+    let scratch = tempfile::Builder::new()
+        .prefix("orch-proof-run-")
+        .tempdir()?;
+    let round = Round {
+        tree: scratch.path().join("tree"),
+        home: scratch.path().join("home"),
+        tmp: scratch.path().join("tmp"),
+    };
+    copy_tree(req.work_dir, &round.tree)?;
+    fs::create_dir(&round.home)?;
+    fs::create_dir(&round.tmp)?;
+    Ok(req
+        .steps
+        .iter()
+        .map(|step| {
+            cli_command(step).map_or_else(CliExecution::default, |cmd| {
+                run_one_cli_step(&round, cmd, step.stdin.as_deref(), &step.expect, cancel)
+            })
+        })
+        .collect())
+}
+
+/// Copy the folder `from` to the new folder `to`: files with their modes, links as links.
+fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
+    fs::create_dir(to)?;
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        let (kind, source, dest) = (entry.file_type()?, entry.path(), to.join(entry.file_name()));
+        if kind.is_symlink() {
+            std::os::unix::fs::symlink(fs::read_link(&source)?, &dest)?;
+        } else if kind.is_dir() {
+            copy_tree(&source, &dest)?;
+        } else if kind.is_file() {
+            fs::copy(&source, &dest)?;
+        }
+    }
+    Ok(())
+}
+
 fn not_run(req: &CliProofRunRequest<'_>, step: &ProofStep, idx: usize) -> ProofArtifact {
     let message = |key, args, text_args| MessageRef {
         key,
@@ -718,7 +762,7 @@ pub fn m1_preview_ready(conn: &Connection, goal_id: &str) -> Result<bool, StoreE
     Ok(bundle_gate_passed(&bundle))
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct CliExecution {
     exit_code: i64,
     stdout: String,
@@ -727,8 +771,15 @@ struct CliExecution {
     passed: bool,
 }
 
+/// The folders one round of the steps runs in.
+struct Round {
+    tree: PathBuf,
+    home: PathBuf,
+    tmp: PathBuf,
+}
+
 fn run_one_cli_step(
-    work_dir: &Path,
+    round: &Round,
     cmd: &CommandSpec,
     stdin_text: Option<&str>,
     expect: &orch_contract::ProofExpect,
@@ -752,7 +803,7 @@ fn run_one_cli_step(
             passed: false,
         };
     }
-    let Some(cwd) = resolve_proof_cwd(work_dir, &cmd.cwd) else {
+    let Some(cwd) = resolve_proof_cwd(&round.tree, &cmd.cwd) else {
         return CliExecution {
             exit_code: -1,
             stdout: String::new(),
@@ -768,6 +819,8 @@ fn run_one_cli_step(
         .current_dir(&cwd)
         .env_clear()
         .env("PATH", path_env)
+        .env("HOME", &round.home)
+        .env("TMPDIR", &round.tmp)
         .env("LC_ALL", "C")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1717,6 +1770,72 @@ mod tests {
     }
 
     #[test]
+    fn a_round_keeps_its_steps_together_and_apart_from_the_other_round() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = tempfile::tempdir().unwrap();
+        let work_dir = tmp.path().join("work");
+        fs::create_dir_all(work_dir.join("bin")).unwrap();
+        fs::write(work_dir.join("bin/run"), "#!/bin/sh\n").unwrap();
+        fs::set_permissions(work_dir.join("bin/run"), fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink("bin/run", work_dir.join("link")).unwrap();
+        let step = |id: &str, script: &str| ProofStep {
+            proof_id: id.into(),
+            kind: ProofKind::CliTranscript,
+            path: ProofPath::Success,
+            area: None,
+            command: Some(CommandSpec {
+                argv: vec!["/bin/sh".into(), "-c".into(), script.into()],
+                cwd: ".".into(),
+                env: Vec::new(),
+                timeout_s: 10,
+                display: id.into(),
+            }),
+            route: None,
+            ui: Vec::new(),
+            stdin: None,
+            transitions: Vec::new(),
+            expect: orch_contract::ProofExpect {
+                http: Vec::new(),
+                dom: Vec::new(),
+                exit_code: Some(0),
+                stdout_contains: Vec::new(),
+                metric_check: None,
+                limits: None,
+            },
+            required: true,
+        };
+        // Adding refuses a note that is there; listing needs the one just added.
+        let steps = [
+            step(
+                "add",
+                "test -x bin/run && test -L link && \
+                 test ! -e note && test ! -e \"$HOME/note\" && test ! -e \"$TMPDIR/note\" && \
+                 touch note \"$HOME/note\" \"$TMPDIR/note\"",
+            ),
+            step("list", "test -e note && test -e \"$HOME/note\""),
+        ];
+        let bundle = execute_cli_proofs(
+            &CliProofRunRequest {
+                bundle_id: "pb-round",
+                goal_id: "G1",
+                card_id: None,
+                milestone: Milestone::M1,
+                sha: "5d21c8a",
+                playbook: PlaybookKind::Feature,
+                state_root: &tmp.path().join("state"),
+                work_dir: &work_dir,
+                steps: &steps,
+                now: 500.0,
+            },
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert!(bundle_gate_passed(&bundle), "{:?}", bundle.artifacts);
+        // The checkout itself is only read.
+        assert!(!work_dir.join("note").exists());
+    }
+
+    #[test]
     fn repeated_runs_with_same_proof_id_keep_distinct_immutable_files() {
         let tmp = tempfile::tempdir().unwrap();
         let state_root = tmp.path().join("state");
@@ -1809,6 +1928,11 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let work_dir = tmp.path().join("work");
         fs::create_dir_all(&work_dir).unwrap();
+        let round = Round {
+            tree: work_dir.clone(),
+            home: tmp.path().to_path_buf(),
+            tmp: tmp.path().to_path_buf(),
+        };
 
         // 1. Large stdin (>256 KiB) sent to a command that ignores stdin must time out promptly.
         let big_stdin = "x".repeat(512 * 1024);
@@ -1829,7 +1953,7 @@ mod tests {
         };
         let started = Instant::now();
         let exec = run_one_cli_step(
-            &work_dir,
+            &round,
             &cmd_ignore,
             Some(&big_stdin),
             &expect,
@@ -1865,13 +1989,7 @@ mod tests {
             limits: None,
         };
         let started2 = Instant::now();
-        let exec2 = run_one_cli_step(
-            &work_dir,
-            &cmd_bg,
-            None,
-            &expect_bg,
-            &AtomicBool::new(false),
-        );
+        let exec2 = run_one_cli_step(&round, &cmd_bg, None, &expect_bg, &AtomicBool::new(false));
         assert!(!exec2.timed_out);
         assert!(
             exec2.passed,
