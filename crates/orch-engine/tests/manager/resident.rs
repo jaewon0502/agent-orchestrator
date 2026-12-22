@@ -3634,3 +3634,78 @@ fn a_person_is_answered_while_the_baseline_runs_and_a_pause_then_holds_the_dispa
     assert!(pool.starts.borrow().is_empty());
     assert_eq!(pool.binds.get(), 0);
 }
+
+/// A card in review that resume() skips (here: stopped by the person while it
+/// is judging) must not cap the workers at one. With seats and memory free, a second
+/// independent ready card starts next to the first.
+#[test]
+fn a_stopped_card_in_review_does_not_limit_the_workers_to_one() {
+    struct Unavailable(usize);
+    impl orch_engine::manager::ports::LiveJudge for Unavailable {
+        fn try_judge(&mut self, _: Review<'_>, _: &str) -> Result<Verdict, WorkerFailure> {
+            self.0 += 1;
+            Err(WorkerFailure::Transient)
+        }
+    }
+
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let mut f = competing_cards();
+    let clock = Manual(Cell::new(Fixed.now()));
+    let mut measure = || {
+        Some(MacPoint {
+            ts: clock.now(),
+            ..available().unwrap()
+        })
+    };
+    let pool = Script::default();
+    let mut judge = Unavailable(0);
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &clock).unwrap();
+    resident.step(&mut judge).unwrap();
+    assert_eq!(resident.active(), 1);
+    assert_eq!(pool.starts.borrow()[0].work().card.id, CARD);
+    pool.finish(0, pool.run(0, &f, Action::Write));
+    // The card is checked and waits for a verifier that is not reachable yet; meanwhile the
+    // next independent card starts.
+    for i in 0..6 {
+        clock.0.set(Fixed.now() + 1. + i as f64);
+        resident.step(&mut judge).unwrap();
+        if resident.active() == 1 {
+            break;
+        }
+    }
+    assert_eq!(row(&f, CARD).state, "judging");
+    assert_eq!(resident.active(), 1);
+    assert_eq!(pool.starts.borrow()[1].work().card.id, "C00003");
+    let calls = judge.0;
+    assert!(calls >= 1);
+    // The person stops the card under review (`stop --card C00001`).
+    let now = clock.now();
+    orch_store::write(&mut f.conn, |tx| {
+        control::stop(tx, "card", Some(CARD), 1, now)
+            .map(|_| ())
+            .map_err(|_| orch_store::StoreError::Invalid("cannot stop the card"))
+    })
+    .unwrap();
+    // Long after the admission gate allows the next worker and the card's 60 s delay ended.
+    let mut admitted = Vec::new();
+    for i in 0..6 {
+        clock.0.set(Fixed.now() + 2. * MAX_WAIT_S + 10. * i as f64);
+        resident.step(&mut judge).unwrap();
+        admitted.push(resident.active());
+    }
+    assert_eq!(row(&f, CARD).state, "judging");
+    assert_eq!(judge.0, calls, "the stopped card was not judged again");
+    let started: Vec<_> = pool
+        .starts
+        .borrow()
+        .iter()
+        .map(|c| c.work().card.id.clone())
+        .collect();
+    assert!(
+        resident.active() >= 2,
+        "only one worker runs while the stopped card waits in judging: active per step {admitted:?}, started {started:?}"
+    );
+}

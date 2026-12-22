@@ -1046,19 +1046,15 @@ impl<'a, P: Pool> Resident<'a, P> {
             if self.resume(&cards, judge, paused)? {
                 return Ok(Step::Progress);
             }
-        } else if cards.iter().any(|c| {
-            matches!(
-                c.state,
-                CardState::Checking
-                    | CardState::RedCheck
-                    | CardState::Judging
-                    | CardState::Queued
-                    | CardState::Merging
-            ) && !self.delays.later.contains_key(&c.id)
-        }) {
-            // Finish the current batch before admitting more. A steady
-            // backlog must not prevent a completed card from being reviewed.
-            return Ok(if changed { Step::Progress } else { Step::Idle });
+        } else {
+            // Finish the current batch before admitting more. A steady backlog must not
+            // prevent a completed card from being reviewed. Only a card that resume()
+            // would act on counts: one it passes over would hold the workers to one.
+            for card in cards.iter() {
+                if self.due(card, paused)?.is_some() {
+                    return Ok(if changed { Step::Progress } else { Step::Idle });
+                }
+            }
         }
         if !paused && !runtime::pending_stop(&self.paths) && self.places.gate.may_decide(now) {
             changed |= self.dispatch(&cards)?;
@@ -1296,22 +1292,9 @@ impl<'a, P: Pool> Resident<'a, P> {
 
     fn resume(&mut self, cards: &[Card], judge: &mut dyn LiveJudge, paused: bool) -> Result<bool> {
         for card in cards {
-            let previous = match card.state {
-                CardState::Checking | CardState::RedCheck => Turn::Checking,
-                CardState::Judging if !paused => Turn::Judging,
-                CardState::Queued | CardState::Merging if !paused => Turn::Queued,
-                _ => continue,
-            };
-            if self.delays.later.contains_key(&card.id)
-                || (previous == Turn::Queued
-                    && self
-                        .delays
-                        .probe_after
-                        .is_some_and(|at| self.clock.now() < at))
-                || !self.eligible(card)?
-            {
+            let Some(previous) = self.due(card, paused)? else {
                 continue;
-            }
+            };
             let attempt = read::list_attempts_for_card(&self.conn, &card.id)?
                 .pop()
                 .ok_or(Error::Invalid("missing saved worker attempt"))?;
@@ -1359,6 +1342,25 @@ impl<'a, P: Pool> Resident<'a, P> {
                 .or_insert(self.clock.now() + delay);
         }
         Ok(false)
+    }
+
+    /// The turn [`Self::resume`] gives this card now. None for a card that is not in review,
+    /// waits out a delay, a backoff or the check of its merge queue, is stopped, or is
+    /// paused before its judge or merge.
+    fn due(&self, card: &Card, paused: bool) -> Result<Option<Turn>> {
+        let turn = match card.state {
+            CardState::Checking | CardState::RedCheck => Turn::Checking,
+            CardState::Judging if !paused => Turn::Judging,
+            CardState::Queued | CardState::Merging if !paused => Turn::Queued,
+            _ => return Ok(None),
+        };
+        let waits = self.delays.later.contains_key(&card.id)
+            || (turn == Turn::Queued
+                && self
+                    .delays
+                    .probe_after
+                    .is_some_and(|at| self.clock.now() < at));
+        Ok((!waits && self.eligible(card)?).then_some(turn))
     }
 
     fn eligible(&self, c: &Card) -> Result<bool> {
