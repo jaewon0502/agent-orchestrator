@@ -1351,8 +1351,8 @@ impl<'a, P: Pool> Resident<'a, P> {
             if turn != previous && turn != Turn::Idle {
                 return Ok(true);
             }
-            // Unsupported criteria and temporary verifier failures leave the
-            // original result in place. Do not spin or starve independent work.
+            // Temporary verifier failures and unfinished checks leave the original
+            // result in place. Do not spin or starve independent work.
             let delay = if turn == Turn::Judging { 60.0 } else { 10.0 };
             self.delays
                 .later

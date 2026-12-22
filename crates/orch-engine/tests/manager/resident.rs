@@ -3966,3 +3966,78 @@ fn a_card_whose_pin_fails_backs_off_alone_and_is_then_held() {
         "the broken card blocked dispatch"
     );
 }
+
+/// A criterion whose runner the engine cannot run (here vitest, put on a held card by the
+/// person's edit) holds the card as a card problem instead of leaving it in `checking`
+/// (DESIGN §8.1).
+#[test]
+fn a_card_whose_runner_cannot_run_is_held_with_the_runner_as_the_reason() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let mut f = Registered::new();
+    let clock = Manual(Cell::new(Fixed.now()));
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &clock).unwrap();
+    resident.step(&mut judge).unwrap();
+    pool.finish(0, blocked());
+    resident.step(&mut judge).unwrap();
+    assert_eq!(row(&f, CARD).state, "held");
+    // The person edits the held card's criterion (HoldEditCard) to the repo's JS runner.
+    let mut edited = chore(CARD);
+    edited.done_criteria.push(DoneCriterion {
+        runner: "vitest".into(),
+        argv: vec![
+            "npx".into(),
+            "vitest".into(),
+            "run".into(),
+            "tests/foo.test.ts".into(),
+        ],
+        expect: Expect {
+            tests_min: 1,
+            failed: 0,
+            skipped: 0,
+        },
+    });
+    let patch = serde_json::json!({
+        "done_criteria": spec_to_value(&edited)["done_criteria"].clone()
+    });
+    let outcome =
+        orch_engine::hold_actions::edit_card(&mut f.conn, CARD, &patch.to_string(), clock.now())
+            .unwrap();
+    assert!(
+        matches!(
+            outcome,
+            orch_engine::hold_actions::HoldActionOutcome::Applied { .. }
+        ),
+        "{outcome:?}"
+    );
+    for i in 0..4 {
+        clock.0.set(Fixed.now() + 1. + i as f64);
+        resident.step(&mut judge).unwrap();
+        if pool.starts.borrow().len() == 2 {
+            break;
+        }
+    }
+    assert_eq!(
+        pool.starts.borrow().len(),
+        2,
+        "the edited card was not retried"
+    );
+    pool.finish(1, pool.run(1, &f, Action::Write));
+    let mut states = Vec::new();
+    for i in 0..8 {
+        // Each unchanged turn waits 10 s before the card is looked at again.
+        clock.0.set(Fixed.now() + 100. + 11. * i as f64);
+        resident.step(&mut judge).unwrap();
+        states.push(row(&f, CARD).state);
+    }
+    let card = row(&f, CARD);
+    assert_eq!(card.state, "held", "states {states:?}");
+    assert_eq!(card.hold_kind.as_deref(), Some("card_problem"));
+    let hold = read::card_hold(&f.conn, CARD).unwrap().unwrap();
+    assert!(hold.reason.unwrap().contains("vitest"));
+}
