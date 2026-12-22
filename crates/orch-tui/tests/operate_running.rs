@@ -688,9 +688,11 @@ fn goals_stopped_with_the_lease_resume_once_and_a_restart_offers_nothing() {
 #[test]
 fn a_decision_the_engine_does_not_run_is_shown_without_a_request() {
     let mut r = Rig::load("home_running", 0.0);
-    let row = r.state().todo.decide_now;
-    let row = row.iter().position(|i| i.kind == TodoKind::PackageRequest);
-    for _ in 0..row.unwrap() {
+    let rows = r.state().todo.decide_now.len();
+    for _ in 0..rows {
+        if r.draw().contains(ko(T::Unsupported)) {
+            break;
+        }
         r.press(KeyCode::Down);
     }
     r.settle();

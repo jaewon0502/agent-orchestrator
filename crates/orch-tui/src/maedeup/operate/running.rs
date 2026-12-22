@@ -16,12 +16,12 @@ use crate::{
     },
 };
 use orch_contract::{
-    ActionKind, ActionResult, ActionSpec, AttemptMode, CardRow, CardState, EngineState, Expect,
-    FailureDiagnosis, HoldBrief, HoldKind, LeaseState, Locale, MessageKey, Milestone, Outcome,
-    PlainMessageRef, PremiseReport, ProofBundle, ProofFailedRef, RouteOption, RunMode, Snapshot,
-    TodoItem, TodoKind, Urgency, ids::Kind,
+    ActionKind, ActionResult, ActionSpec, ActivityVerb, AttemptMode, CardRow, CardState,
+    EngineState, Expect, FailureDiagnosis, HoldBrief, HoldKind, LeaseState, Locale, MessageKey,
+    Milestone, Outcome, PlainMessageRef, PremiseReport, ProofBundle, ProofFailedRef, RouteOption,
+    RunMode, Snapshot, TodoItem, TodoKind, Urgency, ids::Kind,
 };
-use ratatui::{crossterm::event::KeyCode, text::Line};
+use ratatui::{crossterm::event::KeyCode, style::Color, text::Line};
 use serde_json::{Value, json};
 
 /// The engine's own limit for a hint (§27.10 `ParamSpec.max_len`).
@@ -39,6 +39,10 @@ pub(super) static PAGE: Module = Module {
         } else {
             T::InProgress
         })
+    },
+    answers: |v, item| {
+        rows(v.snapshot, &v.goal.goal_id).any(|row| row.item_id == item.item_id)
+            && decidable(v.snapshot, item)
     },
     content,
     rows: |v| match open_hold(v) {
@@ -73,6 +77,8 @@ enum Entry<'a> {
     /// Goals that stopped with the screen's lease (§26.6).
     Recovery(&'a [String]),
     Todo(&'a TodoItem),
+    /// A decision that this page cannot send.
+    View(&'a TodoItem),
     /// The engine marks the goal but gives no row for the preview.
     Preview,
     Fyi(&'a TodoItem),
@@ -141,7 +147,16 @@ fn entries<'a>(v: &View<'a>) -> impl Iterator<Item = Entry<'a>> + use<'a> {
     recovery(s, &goal.goal_id)
         .map(Entry::Recovery)
         .into_iter()
-        .chain(rows(s, &goal.goal_id).map(Entry::Todo))
+        .chain(
+            rows(s, &goal.goal_id)
+                .filter(|i| decidable(s, i))
+                .map(Entry::Todo),
+        )
+        .chain(
+            rows(s, &goal.goal_id)
+                .filter(|i| !decidable(s, i))
+                .map(Entry::View),
+        )
         .chain(bare.then_some(Entry::Preview))
         .chain(notes().map(Entry::Fyi))
 }
@@ -291,6 +306,15 @@ fn runs_row(v: &View, item: &TodoItem, spec: &ActionSpec) -> bool {
         Some(action) => row_params(v.snapshot, item, action).is_some(),
         None => row_page(v, item, spec).is_some() || command(spec).is_some(),
     }
+}
+
+/// Whether the person can decide the row here. Reading a proof or a diff decides nothing; a
+/// diagnosis always holds an answer.
+fn decidable(s: &Snapshot, item: &TodoItem) -> bool {
+    item.actions.iter().any(|spec| match spec.action {
+        Some(action) => row_params(s, item, action).is_some(),
+        None => spec.query.as_deref() == Some("diagnosis") && diagnosable(s, item),
+    })
 }
 
 /// The engine's own command behind a copy key. The person pastes and runs it (§26.9), so text
@@ -453,7 +477,7 @@ fn list_key(v: &View, code: KeyCode) -> Step {
         return Step::Nothing;
     };
     let row = match entries(v).nth(v.row) {
-        Some(Entry::Todo(row) | Entry::Fyi(row)) => row,
+        Some(Entry::Todo(row) | Entry::View(row) | Entry::Fyi(row)) => row,
         Some(Entry::Preview) if code == KeyCode::Enter => return Step::Open(PREVIEW.into()),
         Some(Entry::Recovery(goals)) if code == KeyCode::Enter => {
             return Step::Send(on_queue(
@@ -676,6 +700,7 @@ fn draw_list(v: &View, out: &mut Lines) -> Focus {
             CODEX,
         )));
     }
+    engine(v, out);
     feedback(v, out);
     out.push(Line::default());
     out.push(Line::from(span(T::DecideNow.text(l), GOLD)));
@@ -683,18 +708,23 @@ fn draw_list(v: &View, out: &mut Lines) -> Focus {
     if !entries(v).any(Entry::waits) {
         out.push(Line::from(span(T::NothingToDecide.text(l), MUTED)));
     }
-    let mut noted = false;
+    let mut group = T::DecideNow;
     for (n, entry) in entries(v).enumerate() {
-        if !entry.waits() && !noted {
-            noted = true;
-            title(T::Fyi, l, out);
+        let of = match entry {
+            Entry::Recovery(_) | Entry::Todo(_) => T::DecideNow,
+            Entry::View(_) => T::ViewOnly,
+            Entry::Preview | Entry::Fyi(_) => T::Fyi,
+        };
+        if of != group {
+            group = of;
+            title(of, l, out);
         }
         let (first, picked) = (out.len(), n == v.row);
         let name = match entry {
             Entry::Recovery(goals) => {
                 format!("{} · {}", T::Interrupted.text(l), plain(&goals.join(", ")))
             }
-            Entry::Todo(row) | Entry::Fyi(row) => notice(l, &row.title),
+            Entry::Todo(row) | Entry::View(row) | Entry::Fyi(row) => notice(l, &row.title),
             Entry::Preview => T::Preview.text(l).to_owned(),
         };
         let mark = if picked { "▸" } else { " " };
@@ -715,7 +745,7 @@ fn draw_list(v: &View, out: &mut Lines) -> Focus {
         match entry {
             Entry::Recovery(_) => out.push(enter(MessageKey::ActionRecoveryResumeLabel)),
             Entry::Preview => out.push(enter(MessageKey::ViewProof)),
-            Entry::Todo(row) | Entry::Fyi(row) => {
+            Entry::Todo(row) | Entry::View(row) | Entry::Fyi(row) => {
                 if let Some(detail) = &row.detail {
                     block(l, detail, out);
                 }
@@ -732,7 +762,184 @@ fn draw_list(v: &View, out: &mut Lines) -> Focus {
         }
         focus = Some((first, out.len()));
     }
+    cards(v, out);
     focus
+}
+
+/// Why the engine as a whole does not go on. Only a cause it names is a cause.
+fn engine(v: &View, out: &mut Lines) {
+    let (l, engine) = (v.locale, &v.snapshot.engine);
+    let state = match engine.state {
+        EngineState::Running => None,
+        EngineState::Starting => Some(T::EngineStarting),
+        EngineState::Paused => Some(T::EnginePaused),
+        EngineState::Stopped => Some(T::EngineStopped),
+        EngineState::Degraded => Some(T::EngineDegraded),
+        _ => Some(T::NotGiven),
+    };
+    if let Some(state) = state {
+        let why = match engine.paused_reason.as_deref() {
+            Some("lease_lost") => T::WhyLease,
+            Some("human") => T::WhyHuman,
+            _ => T::NotGiven,
+        };
+        let text = format!("{} · {}: {}", state.text(l), T::Why.text(l), why.text(l));
+        out.push(Line::from(span(text, GOLD)));
+    }
+    for stop in &engine.stops {
+        let text = format!(
+            "{}: {} {}",
+            T::StopScope.text(l),
+            plain(&stop.scope),
+            plain(&stop.targets.join(", "))
+        );
+        out.push(Line::from(span(text, GOLD)));
+    }
+}
+
+/// Each unfinished card: its state, the reason the engine gives, and whether it waits for the
+/// person. The contract has no reason for a waiting card, no time of the next attempt and no
+/// promise that a card recovers, so none is written.
+fn cards(v: &View, out: &mut Lines) {
+    let (l, s) = (v.locale, v.snapshot);
+    let open = s.cards.iter().filter(|c| {
+        c.goal_id == v.goal.goal_id
+            && !matches!(
+                c.state,
+                CardState::Merged | CardState::Pinned | CardState::Cancelled
+            )
+    });
+    for (n, card) in open.enumerate() {
+        if n == 0 {
+            title(T::CardsNow, l, out);
+        }
+        let (state, why) = standing(s, card);
+        let mut text = format!(
+            "  {} {} · {}",
+            plain(&card.card_id),
+            labelled(l, &card.title),
+            state.text(l)
+        );
+        if let Some(why) = why {
+            text.push_str(&format!(" · {}: {}", T::Why.text(l), why.text(l)));
+            if why == T::HeldStrikes
+                && let Some(hold) = &card.hold
+            {
+                text.push_str(&format!(" {}", hold.strikes));
+            }
+        }
+        if let Some(line) = &card.activity {
+            if card.state == CardState::Running {
+                text.push_str(&format!(" · {}", doing(line.verb).text(l)));
+            }
+            if let Some(stage) = &line.stage {
+                text.push_str(&format!(" · {}", notice(l, stage)));
+            }
+        } else if card.state == CardState::Running {
+            text.push_str(&format!(" · {}", T::NotGiven.text(l)));
+        }
+        let asks = rows(s, &v.goal.goal_id).filter(|row| concerns(row, card));
+        let (next, color) = asks.fold((T::NoAsk, TEXT), |next, row| {
+            if decidable(s, row) {
+                (T::YouDecide, GOLD)
+            } else if next.0 == T::YouDecide {
+                next
+            } else {
+                (T::SeeOnly, GOLD)
+            }
+        });
+        text.push_str(&format!(" · {}", next.text(l)));
+        out.push(Line::from(span(text, color)));
+    }
+}
+
+fn concerns(row: &TodoItem, card: &CardRow) -> bool {
+    let target = row.target.as_ref();
+    target.is_some_and(|t| t.kind == Kind::Card && t.id == card.card_id)
+        || row
+            .package
+            .as_ref()
+            .is_some_and(|p| p.card_id == card.card_id)
+}
+
+/// A card's state, and its reason where the state alone does not say it.
+fn standing(s: &Snapshot, card: &CardRow) -> (T, Option<T>) {
+    match card.state {
+        CardState::Waiting => (T::CardWaiting, Some(T::NotGiven)),
+        CardState::Ready => (T::CardReady, Some(T::NotGiven)),
+        CardState::Running => (T::CardRunning, None),
+        CardState::Checking => (T::CardChecking, None),
+        CardState::RedCheck => (T::CardRedCheck, None),
+        CardState::Judging => (T::CardJudging, None),
+        CardState::Queued => (T::CardQueued, None),
+        CardState::Merging => (T::CardMerging, None),
+        CardState::WaitingEnv => (T::CardEnv, None),
+        CardState::Stopped => {
+            let mut stops = s.engine.stops.iter().filter(|stop| stop.scope == "card");
+            let named = stops.any(|stop| stop.targets.contains(&card.card_id));
+            (T::CardStopped, (!named).then_some(T::NotGiven))
+        }
+        CardState::Held => {
+            let why = match card.hold.as_ref().map(|h| h.hold_kind) {
+                Some(HoldKind::CardProblem) => T::HeldCard,
+                Some(HoldKind::Strikes) => T::HeldStrikes,
+                Some(HoldKind::Blocked) => T::HeldBlocked,
+                Some(HoldKind::Infra) => T::HeldInfra,
+                Some(HoldKind::Overlap) => T::HeldOverlap,
+                Some(HoldKind::HumanUndo) => T::HeldUndo,
+                Some(HoldKind::OneWay) => T::HeldOneWay,
+                _ => T::NotGiven,
+            };
+            (T::CardHeld, Some(why))
+        }
+        _ => (T::NotGiven, None),
+    }
+}
+
+fn doing(verb: ActivityVerb) -> T {
+    match verb {
+        ActivityVerb::Reading => T::DoReading,
+        ActivityVerb::Editing => T::DoEditing,
+        ActivityVerb::Testing => T::DoTesting,
+        ActivityVerb::Running => T::DoCommand,
+        ActivityVerb::Thinking => T::DoThinking,
+        ActivityVerb::WaitingLimit => T::DoLimit,
+        ActivityVerb::Retrying => T::DoRetry,
+        ActivityVerb::Compacting => T::DoCompact,
+        ActivityVerb::Idle => T::DoIdle,
+        ActivityVerb::Checking => T::CardChecking,
+        ActivityVerb::Judging => T::CardJudging,
+        ActivityVerb::Merging => T::CardMerging,
+        ActivityVerb::WaitingEnv => T::CardEnv,
+        ActivityVerb::Proving => T::DoProof,
+        ActivityVerb::PremiseReview => T::PremiseReview,
+        _ => T::NotGiven,
+    }
+}
+
+/// How an attempt ended. Only failed work and a failed review are the work's own failure (§5):
+/// a limit, a login or the infrastructure says nothing about it.
+fn ending(outcome: Outcome) -> (&'static str, T, Color) {
+    match outcome {
+        Outcome::Succeeded => ("✓", T::EndSucceeded, GEMINI),
+        Outcome::TaskFail => ("✗", T::EndTaskFail, RED),
+        Outcome::VerifierFail => ("✗", T::EndVerifierFail, RED),
+        Outcome::VerifierError => ("–", T::EndVerifierError, GOLD),
+        Outcome::QuotaExhausted => ("–", T::EndQuotaExhausted, GOLD),
+        Outcome::BillingBlocked => ("–", T::EndBillingBlocked, GOLD),
+        Outcome::AuthInvalid => ("–", T::EndAuthInvalid, GOLD),
+        Outcome::ModelUnavailable => ("–", T::EndModelUnavailable, GOLD),
+        Outcome::HarnessDrift => ("–", T::EndHarnessDrift, GOLD),
+        Outcome::Transient => ("–", T::EndTransient, GOLD),
+        Outcome::TimeoutInfra => ("–", T::EndTimeoutInfra, GOLD),
+        Outcome::Superseded => ("–", T::EndSuperseded, GOLD),
+        Outcome::CommanderCheckFail => ("–", T::EndCommanderCheckFail, GOLD),
+        Outcome::ResourcePressure => ("–", T::EndResourcePressure, GOLD),
+        Outcome::ResourceLeak => ("–", T::EndResourceLeak, GOLD),
+        Outcome::PolicyBlock => ("–", T::EndPolicyBlock, GOLD),
+        Outcome::NegativeResult => ("–", T::EndNegativeResult, GOLD),
+        _ => ("–", T::NotGiven, GOLD),
+    }
 }
 
 /// The newest word on each piece of feedback about this goal. Receiving it is not applying it.
@@ -870,25 +1077,22 @@ fn draw_hold(v: &View, row: &TodoItem, d: &FailureDiagnosis, out: &mut Lines) ->
             .or(model.reported.as_ref())
             .or(model.requested.as_ref())
             .unwrap_or(&model.harness);
-        let mark = match attempt.outcome {
-            Outcome::Succeeded => "✓",
-            _ => "✗",
-        };
-        let mut text = format!("  {mark} {}  {}", n + 1, plain(name));
+        let (mark, end, color) = ending(attempt.outcome);
+        let mut text = format!("  {mark} {}  {} · {}", n + 1, plain(name), end.text(l));
         if attempt.mode == AttemptMode::PremiseReview {
             text.push_str(&format!(" · {}", T::PremiseReview.text(l)));
         }
         for test in &attempt.failed_tests {
             text.push_str(&format!(" · {}", labelled(l, test)));
         }
-        out.push(Line::from(span(text, TEXT)));
+        out.push(Line::from(span(text, color)));
     }
-    if !d.judge_notes.is_empty() {
-        title(T::JudgeNotes, l, out);
-        for note in &d.judge_notes {
-            block(l, note, out);
-        }
+    missing(l, d.attempts.is_empty(), out);
+    title(T::JudgeNotes, l, out);
+    for note in &d.judge_notes {
+        block(l, note, out);
     }
+    missing(l, d.judge_notes.is_empty(), out);
     title(T::LastChange, l, out);
     for file in &d.diff.files {
         let text = format!("  {} +{} -{}", plain(&file.path), file.added, file.removed);
@@ -901,11 +1105,23 @@ fn draw_hold(v: &View, row: &TodoItem, d: &FailureDiagnosis, out: &mut Lines) ->
     if d.diff.truncated {
         out.push(Line::from(span("  …", MUTED)));
     }
+    missing(l, d.diff.files.is_empty() && !d.diff.truncated, out);
     title(T::FailureLog, l, out);
     for text in &d.log_tail {
         block(l, text, out);
     }
+    missing(l, d.log_tail.is_empty(), out);
     focus
+}
+
+/// An empty part can mean that there was nothing or that it was not read.
+fn missing(l: Locale, empty: bool, out: &mut Lines) {
+    if empty {
+        out.push(Line::from(span(
+            format!("  {}", T::NotGiven.text(l)),
+            MUTED,
+        )));
+    }
 }
 
 fn title(text: T, l: Locale, out: &mut Lines) {
