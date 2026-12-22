@@ -6,7 +6,7 @@ mod rig;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use orch_contract::{Snapshot, TodoKind};
 use orch_mock::MockEngine;
-use orch_tui::maedeup::Maedeup;
+use orch_tui::{i18n::ScreenText as T, maedeup::Maedeup};
 use ratatui::{Terminal, backend::TestBackend};
 use rig::*;
 use serde_json::{Value, json};
@@ -192,4 +192,53 @@ fn q_closes_the_screen_once_and_sends_nothing() {
     let mut r = Rig::load("s0_empty_folder", 0.0);
     r.key('/');
     assert!(!quit(&mut r) && r.draw().contains('q'));
+}
+
+#[test]
+fn without_permission_no_goal_is_said_to_wait_for_an_answer() {
+    let waits = [
+        T::WaitQuestions,
+        T::WaitBlueprint,
+        T::WaitFailure,
+        T::WaitLaunch,
+        T::WaitDecision,
+        T::WaitFinish,
+    ];
+    // The last one has no stage here: whether a page shows it depends on screen 4.
+    for (name, seconds, why, stage) in [
+        (
+            "s0_three_questions",
+            5.0,
+            Some(T::WaitQuestions),
+            Some(T::Questions),
+        ),
+        ("s1_web", 7.0, Some(T::WaitBlueprint), Some(T::Blueprint)),
+        ("home_running", 0.0, None, None),
+    ] {
+        let mut opened = Vec::new();
+        for level in [OPERATE, STOP_ONLY, READ_ONLY] {
+            let mut r = Rig::start(&scenario(name), seconds, level);
+            opened.push(r.screen.open_goal().map(str::to_owned));
+            while r.screen.open_goal().is_some() {
+                // On the questions Esc goes back to the sentence and `g` to the home.
+                r.press(match why {
+                    Some(T::WaitQuestions) => KeyCode::Char('g'),
+                    _ => KeyCode::Esc,
+                });
+            }
+            let home = r.draw();
+            let line = &home[home.rfind(ko(T::StopKey)).unwrap()..];
+            if level == OPERATE {
+                assert!(why.is_none_or(|w| line.contains(ko(w))), "{name}: {line}");
+            } else {
+                for w in waits {
+                    assert!(!line.contains(ko(w)), "{name}: {line}");
+                }
+                assert!(stage.is_none_or(|s| line.contains(ko(s))), "{name}: {line}");
+            }
+        }
+        assert_eq!(opened[0], opened[1]);
+        assert_eq!(opened[0], opened[2]);
+        assert!(why.is_none() || opened[0].is_some());
+    }
 }

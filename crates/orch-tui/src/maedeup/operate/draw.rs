@@ -3,7 +3,7 @@
 use super::{
     Operate, Purpose, T,
     attach::Body,
-    first_page,
+    find, first_page,
     intake::{Compose, PLAYBOOKS},
 };
 use crate::{
@@ -366,6 +366,16 @@ fn size(bytes: usize) -> String {
     }
 }
 
+fn phase0_stage(phase: Phase) -> T {
+    match phase {
+        Phase::Questioning => T::Questions,
+        Phase::Blueprint => T::Blueprint,
+        Phase::Preparing | Phase::PrepFailed => T::Prepare,
+        Phase::Planning | Phase::Launching => T::Plan,
+        _ => T::Intake,
+    }
+}
+
 fn head(l: Locale, goal: &str, stage: &str, mode: ApprovalMode) -> String {
     let mode = match mode {
         ApprovalMode::Auto => T::ModeAuto.text(l),
@@ -493,13 +503,7 @@ impl Operate {
     }
 
     fn phase0_sheet(&self, l: Locale, s: &Phase0Session) -> Sheet {
-        let stage = match s.phase {
-            Phase::Questioning => T::Questions,
-            Phase::Blueprint => T::Blueprint,
-            Phase::Preparing | Phase::PrepFailed => T::Prepare,
-            Phase::Planning | Phase::Launching => T::Plan,
-            _ => T::Intake,
-        };
+        let stage = phase0_stage(s.phase);
         let version = s
             .blueprint
             .as_ref()
@@ -643,13 +647,20 @@ impl Operate {
             text.push(span(format!("· {}", T::Offline.text(l)), RED));
         } else {
             let open = self.pages();
+            let writable = self.frame.as_ref().is_some_and(|f| f.writable());
             if let Some((goal, why)) = first_page(&open) {
                 // A page that waits for nobody names its stage: a landed goal is not in progress.
                 let stage = || {
-                    let (module, view) = self.view(self.snapshot()?, goal)?;
+                    let s = self.snapshot()?;
+                    if let Some(session) = find(s, goal) {
+                        return (!writable).then(|| phase0_stage(session.phase));
+                    }
+                    let (module, view) = self.view(s, goal)?;
                     Some((module.stage)(&view))
                 };
-                let (why, color) = match why {
+                // Without the right to act nothing here waits for the person. Only the words
+                // change: `g` still opens the same goal.
+                let (why, color) = match why.as_ref().filter(|_| writable) {
                     Some(why) => (*why, GOLD),
                     None => (stage().unwrap_or(T::InProgress), TEXT),
                 };

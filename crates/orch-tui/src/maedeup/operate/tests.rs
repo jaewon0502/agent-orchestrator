@@ -1,6 +1,7 @@
 //! The path from a page module to the engine, with a stand-in module on a running goal. The
 //! modules of screens 4 and 5 rely on it and test only their own rows and requests.
 use super::*;
+use crate::link::{EngineLink, LinkAccess};
 use orch_client::{ClientError, EngineClient};
 use orch_contract::UxEvent;
 use orch_mock::MockEngine;
@@ -72,7 +73,7 @@ struct Engine {
 }
 
 #[derive(Clone)]
-struct Client(Arc<Mutex<Engine>>);
+struct Client(Arc<Mutex<Engine>>, LinkAccess);
 
 impl Client {
     fn with<R>(&self, f: impl FnOnce(&mut Engine) -> R) -> Result<R, ClientError> {
@@ -128,6 +129,14 @@ impl Rig {
     }
 
     fn start(mock: MockEngine, modules: fn(Phase) -> Option<&'static Module>) -> Self {
+        Self::allowed(mock, modules, LinkAccess::Operate { leased: false })
+    }
+
+    fn allowed(
+        mock: MockEngine,
+        modules: fn(Phase) -> Option<&'static Module>,
+        access: LinkAccess,
+    ) -> Self {
         let engine = Arc::new(Mutex::new(Engine {
             mock,
             down: false,
@@ -135,10 +144,10 @@ impl Rig {
             queries: 0,
             acts: Vec::new(),
         }));
-        let (client, now) = (Client(Arc::clone(&engine)), Instant::now());
+        let (client, now) = (Client(Arc::clone(&engine), access), Instant::now());
         let mut screen = Operate::new(
             move || {
-                let mut link = crate::link::EngineLink::new(client.clone());
+                let mut link = EngineLink::new(client.clone()).with_access(|c| c.1);
                 link.connect()?;
                 link.watch_foreground(|_| Ok(()))
             },
@@ -537,4 +546,29 @@ fn a_failed_preparation_is_a_decision_of_its_own_page() {
     r.until(|r| r.screen.connected());
     assert_eq!(r.screen.choices().into_iter().next(), row);
     assert!(row.is_some());
+}
+
+#[test]
+fn a_page_asks_for_a_decision_only_where_one_can_be_sent() {
+    let l = Locale::Ko;
+    for (access, asks) in [
+        (LinkAccess::Operate { leased: false }, true),
+        (LinkAccess::StopOnly, false),
+        (LinkAccess::ReadOnly, false),
+    ] {
+        let mock = MockEngine::load("home_running").unwrap();
+        let modules = |phase| (phase == Phase::Running).then_some(&STAND_IN);
+        let mut r = Rig::allowed(mock, modules, access);
+        r.until(|r| r.screen.connected());
+        // The goal opened at the start, and the goals `g` and Tab reach, are the same.
+        assert_eq!(r.screen.open_goal(), Some("G3"));
+        assert_eq!(r.screen.pages(), [("G3".into(), Some(T::WaitFailure))]);
+        r.press(KeyCode::Esc);
+        let home = r.draw().replace(' ', "");
+        let says = |why: T| home.contains(&format!("·G3{}", why.text(l).replace(' ', "")));
+        assert_eq!(says(T::WaitFailure), asks, "{home}");
+        assert_eq!(says(T::Running), !asks, "{home}");
+        r.press(KeyCode::Char('g'));
+        assert_eq!(r.screen.open_goal(), Some("G3"));
+    }
 }
