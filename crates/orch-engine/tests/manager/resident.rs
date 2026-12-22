@@ -4344,3 +4344,26 @@ fn a_card_keeps_its_own_dispatch_reason_when_another_starts() {
         "environment:worker_unavailable"
     );
 }
+
+fn write_control(
+    f: &mut Registered,
+    change: impl FnOnce(
+        &orch_store::Transaction<'_>,
+    ) -> Result<bool, orch_engine::control::ControlError>,
+) {
+    let tx = f.conn.transaction().unwrap();
+    change(&tx).unwrap();
+    tx.commit().unwrap();
+}
+
+/// A pause the engine set when the screen's lease ran out is not the person's own.
+#[test]
+fn a_pause_from_a_lost_screen_is_not_the_persons() {
+    let mut f = Registered::new();
+    write_control(&mut f, |tx| {
+        orch_engine::control::pause_for_lease_loss(tx, Fixed.now())
+    });
+    assert_eq!(reason(&f, CARD, Fixed.now()), "environment:lease_lost");
+    write_control(&mut f, |tx| orch_engine::control::pause(tx, Fixed.now()));
+    assert_eq!(reason(&f, CARD, Fixed.now()), "person:paused");
+}

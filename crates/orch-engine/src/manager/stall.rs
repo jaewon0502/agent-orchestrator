@@ -39,8 +39,10 @@ pub enum Stall {
     Held(HoldKind),
     /// A full stop or a stop of this card.
     Stopped,
-    /// The queue is paused.
+    /// The person paused the queue.
     Paused,
+    /// The queue paused itself when the screen that held its lease was lost (§26.6).
+    LeaseLost,
     /// Its goal is not being worked on.
     GoalNotActive,
     /// Backing off after a failure, until this time.
@@ -89,6 +91,7 @@ impl Stall {
             }
             Self::Stopped => "person:stopped".into(),
             Self::Paused => "person:paused".into(),
+            Self::LeaseLost => "environment:lease_lost".into(),
             Self::GoalNotActive => "order:goal_not_active".into(),
             Self::Retry { until } => format!("environment:retry_at {until:.0}"),
             Self::Dependency(id) => format!("order:dependency {id}"),
@@ -137,7 +140,7 @@ pub fn next_retry(conn: &Connection, now: f64) -> Result<Option<f64>, StoreError
 struct World<'a> {
     conn: &'a Connection,
     now: f64,
-    paused: bool,
+    paused: Option<Stall>,
     stops: Vec<StopRow>,
     unavailable: Unavailable,
 }
@@ -159,7 +162,13 @@ pub fn stalls(conn: &Connection, now: f64) -> Result<HashMap<String, Stalled>, S
     let world = World {
         conn,
         now,
-        paused: crate::control::paused(conn)?,
+        paused: crate::control::pause_reason(conn)?.map(|reason| {
+            if reason == crate::control::LEASE_LOST_PAUSE_REASON {
+                Stall::LeaseLost
+            } else {
+                Stall::Paused
+            }
+        }),
         stops: read::active_stops(conn)?,
         unavailable: orch_store::routes::unavailable(conn, now)?,
     };
@@ -220,8 +229,10 @@ impl World<'_> {
             return Ok(Stall::Stopped);
         }
         // Checks go on while the queue is paused.
-        if self.paused && !matches!(card.state, CardState::Checking | CardState::RedCheck) {
-            return Ok(Stall::Paused);
+        if let Some(paused) = &self.paused
+            && !matches!(card.state, CardState::Checking | CardState::RedCheck)
+        {
+            return Ok(paused.clone());
         }
         let retry = work::get_card_retry(self.conn, &card.id)?.unwrap_or_default();
         if retry.not_before > self.now {
