@@ -3753,6 +3753,44 @@ fn a_drift_disable_lasts_only_as_long_as_the_pinned_cli_version() {
     assert_eq!(pool.starts.borrow().len(), 2, "the card runs again");
 }
 
+/// The version is the one that drifted, also when the drift is collected while stopping.
+#[test]
+fn a_drift_collected_while_stopping_keeps_the_version_it_was_seen_with() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = Registered::new();
+    let pin = |version: &str| {
+        let dir = f.paths.root.join("cli/codex");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("state.json"),
+            serde_json::json!({"v": 1, "harness": "codex", "current": version}).to_string(),
+        )
+        .unwrap();
+    };
+    pin("1.0.0");
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+    resident.step(&mut judge).unwrap();
+    assert!(control::write_stop_file(&f.paths.stop_request(), Fixed.now()).unwrap());
+    pool.finish(0, WorkResult::Infra(WorkerFailure::Drift));
+    for _ in 0..3 {
+        if resident.step(&mut judge).unwrap() == Step::Stopped {
+            break;
+        }
+    }
+    drop(resident);
+    pin("1.0.1");
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+    resident.step(&mut judge).unwrap();
+    assert_eq!(disabled_reason(&f.conn, WRITER), None);
+}
+
 /// A skipped card never merges, so the cards that wait on it go to the person.
 #[test]
 fn a_skipped_cards_dependent_is_held_for_a_person() {

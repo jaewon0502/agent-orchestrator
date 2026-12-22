@@ -954,6 +954,9 @@ impl<'a, P: Pool> Resident<'a, P> {
         self.stop_scoped()?;
         self.hear(now);
         let (mut changed, collect_stopped) = self.collect()?;
+        // A drift disable lasts as long as the CLI version it was seen with (§5). Before the
+        // stopping path, so that a drift just collected is noted with that version.
+        changed |= crate::hold_actions::follow_drift(&mut self.conn, &self.paths.root, now)?;
         self.record_groups()?;
         self.share_groups();
         for id in self.pool.initialized() {
@@ -1012,8 +1015,6 @@ impl<'a, P: Pool> Resident<'a, P> {
         let paused = crate::control::paused(&self.conn)? || self.lease_loss_pause_pending;
         changed |= self.plan(!paused)?;
         changed |= self.prove(!paused)?;
-        // A drift disable lasts as long as the CLI version it was seen with (§5).
-        changed |= crate::hold_actions::follow_drift(&mut self.conn, &self.paths.root, now)?;
         let mut engine = step_engine(
             &mut self.conn,
             &self.repo,
