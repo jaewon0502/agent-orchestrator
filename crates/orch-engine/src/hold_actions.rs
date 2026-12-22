@@ -21,8 +21,6 @@ use serde_json::{Map, Value, json};
 
 use crate::clean::clean_text;
 use crate::events::{self, EmitError, Level};
-use crate::manager::codec::card_from_row;
-use crate::manager::rules;
 
 /// Maximum character length accepted for a human retry hint (matches `ActionSpec` `max_len: 2000`).
 pub const MAX_HINT_CHARS: usize = 2_000;
@@ -1113,8 +1111,10 @@ fn rewire_dependents(
     while let Some(node) = stack.pop() {
         let mut waits_on = read::card_dependencies(tx, &node)?;
         // A build also waits for its test card, which `card_deps` does not list.
-        if let Some(card) = read::get_card(tx, &node)?.and_then(|row| card_from_row(&row).ok()) {
-            waits_on.extend(rules::dependencies(&card).cloned());
+        if let Some(card) = read::get_card(tx, &node)?
+            .and_then(|row| crate::manager::codec::card_from_row(&row).ok())
+        {
+            waits_on.extend(crate::manager::rules::dependencies(&card).cloned());
         }
         for next in waits_on {
             if before_replacements.insert(next.clone()) {
