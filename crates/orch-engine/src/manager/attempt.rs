@@ -381,7 +381,7 @@ impl Engine<'_> {
         Ok(Scheduled::Issued(Box::new(Inputs {
             cards: Arc::clone(cards),
             index,
-            goal_prompt: goal.prompt,
+            goal_prompt: super::planning::goal_brief(self.conn, &goal)?,
             full_test,
             handoff,
             e2e_after_build,

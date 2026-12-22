@@ -1090,7 +1090,7 @@ fn offered(vendor: &str) -> Offering {
 }
 
 #[test]
-fn a_requirement_no_card_names_still_reaches_the_judge() -> Test {
+fn a_requirement_no_card_names_still_reaches_the_worker_and_the_judge() -> Test {
     let script = Script::default();
     let mut room = Room::launched_with_an_answer(&script)?;
     let specs: String = room.db.query_row(
@@ -1126,6 +1126,7 @@ fn a_requirement_no_card_names_still_reaches_the_judge() -> Test {
         engine.tick()?;
     }
     let told = told.borrow();
+    assert!(told.worker[0].contains(KEPT), "{}", told.worker[0]);
     assert!(told.judge[0].contains(KEPT), "{}", told.judge[0]);
     Ok(())
 }
