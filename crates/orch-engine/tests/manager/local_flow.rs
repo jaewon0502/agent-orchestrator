@@ -164,7 +164,7 @@ impl LiveJudge for Measured {
 
 fn judge_runs(f: &Registered) -> Vec<(String, i64)> {
     f.conn
-        .prepare("SELECT offering_id, tokens_in FROM ledger WHERE attempt_id IS NULL")
+        .prepare("SELECT offering_id, tokens_in FROM ledger WHERE role_tag = 'verify'")
         .unwrap()
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
         .unwrap()
@@ -334,9 +334,11 @@ fn verifier_transport_failure_is_retryable_and_a_real_rejection_strikes_once() {
         serde_json::json!(["add ignores b"])
     );
     assert_eq!(h["last_outcome"]["outcome"], "verifier_fail");
-    // §12: each verifier run whose CLI started has a ledger row with no attempt; the
-    // first run never started.
+    // §12: each verifier run whose CLI started has a ledger row; the first run never started.
     assert_eq!(judge_runs(&f), vec![(CRITIC.to_owned(), 30)]);
+    // It counts in the verify share of the goal whose card it judged (§27.3).
+    let spent = orch_store::v4::ledger_tokens_by_role(&f.conn, "G1").unwrap();
+    assert!(spent[&Some("verify".to_owned())] >= 30, "{spent:?}");
     assert_eq!(f.git.rev_parse(MAIN).unwrap(), start);
     assert_eq!(judge.calls, 2);
     assert_eq!(f.calls.get(), 1);
@@ -909,7 +911,7 @@ fn a_started_verifier_run_has_one_ledger_row_and_an_unstarted_one_none() {
         f.conn
             .prepare(
                 "SELECT offering_id, tokens_in, tokens_out + cache_read_tokens + cache_write_tokens,
-                 duration_s IS NOT NULL FROM ledger WHERE attempt_id IS NULL ORDER BY id",
+                 duration_s IS NOT NULL FROM ledger WHERE role_tag = 'verify' ORDER BY id",
             )
             .unwrap()
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
@@ -927,7 +929,7 @@ fn a_started_verifier_run_has_one_ledger_row_and_an_unstarted_one_none() {
     assert!(finish(&f, &python, CARD, &mut unstarted).is_err());
     assert!(rows(&f).is_empty());
     // judging.py `_record_judge_run`: a CLI that started and never answered still has one
-    // 0-token row, with its duration and no attempt, for each run.
+    // 0-token row, with its duration, for each run.
     let mut judge = Silent(0);
     assert!(finish(&f, &python, CARD, &mut judge).is_err());
     assert_eq!(rows(&f), vec![silent.clone()]);
