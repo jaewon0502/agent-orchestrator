@@ -537,6 +537,8 @@ impl Operate {
         self.follow(now);
         let choices = self.choices();
         self.home.set_choices(Some(choices));
+        let writable = self.frame.as_ref().is_some_and(ForegroundFrame::writable);
+        self.home.set_writable(writable);
         self.look_up(now);
     }
 
@@ -1657,9 +1659,9 @@ fn run_in(
     options: Options,
     observer: Option<super::live::Observer>,
 ) -> io::Result<()> {
-    use super::terminal::Saved;
+    use super::terminal::{Saved, blank};
     use crate::interaction::terminal::Terminal as Modes;
-    use ratatui::{Terminal, backend::CrosstermBackend, crossterm::event, layout::Size};
+    use ratatui::{backend::CrosstermBackend, crossterm::event, layout::Size};
 
     let saved = Saved::load(options.no_save)?;
     let mut feed = observer.map(super::live::Observer::start).transpose()?;
@@ -1675,8 +1677,7 @@ fn run_in(
         .key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     let mut still = options.still;
     let mut modes = Modes::enter(false)?;
-    let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
-    terminal.clear()?;
+    let mut terminal = blank(CrosstermBackend::new(io::stdout()))?;
     let mut shown = None;
     loop {
         let now = Instant::now();

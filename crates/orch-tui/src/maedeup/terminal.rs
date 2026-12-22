@@ -3,7 +3,7 @@ pub use super::live::Observer;
 use super::{Maedeup, Preferences, metrics::LocalAgents};
 use ratatui::{
     Terminal,
-    backend::TestBackend,
+    backend::{Backend, TestBackend},
     crossterm::event::{self, Event, KeyCode, KeyEvent, KeyModifiers},
     layout::Size,
     text::Span,
@@ -193,6 +193,14 @@ impl Saved {
     }
 }
 
+/// A cleared full screen to draw on. `Terminal::clear` would first ask the terminal where its
+/// cursor is and wait for the answer; the first frame places the cursor anyway.
+pub(super) fn blank<B: Backend>(backend: B) -> Result<Terminal<B>, B::Error> {
+    let mut terminal = Terminal::new(backend)?;
+    terminal.backend_mut().clear()?;
+    Ok(terminal)
+}
+
 pub fn run(
     mut ui: Maedeup,
     agents: &LocalAgents,
@@ -330,5 +338,67 @@ mod tests {
         assert!(path.is_symlink());
         assert_eq!(fs::read_to_string(&other)?, "changed");
         fs::remove_dir_all(home)
+    }
+}
+
+#[cfg(test)]
+mod screen_tests {
+    use super::*;
+    use ratatui::{
+        backend::{ClearType, WindowSize},
+        buffer::Cell,
+        layout::Position,
+    };
+
+    /// A terminal that never says where its cursor is, with something already on it.
+    struct Silent(TestBackend);
+
+    fn sure<T>(result: Result<T, std::convert::Infallible>) -> io::Result<T> {
+        Ok(result.unwrap())
+    }
+
+    impl Backend for Silent {
+        type Error = io::Error;
+
+        fn draw<'a, I: Iterator<Item = (u16, u16, &'a Cell)>>(&mut self, i: I) -> io::Result<()> {
+            sure(self.0.draw(i))
+        }
+        fn hide_cursor(&mut self) -> io::Result<()> {
+            sure(self.0.hide_cursor())
+        }
+        fn show_cursor(&mut self) -> io::Result<()> {
+            sure(self.0.show_cursor())
+        }
+        fn get_cursor_position(&mut self) -> io::Result<Position> {
+            Err(io::Error::other("asked for the cursor"))
+        }
+        fn set_cursor_position<P: Into<Position>>(&mut self, at: P) -> io::Result<()> {
+            sure(self.0.set_cursor_position(at))
+        }
+        fn clear(&mut self) -> io::Result<()> {
+            sure(self.0.clear())
+        }
+        fn clear_region(&mut self, kind: ClearType) -> io::Result<()> {
+            sure(self.0.clear_region(kind))
+        }
+        fn size(&self) -> io::Result<Size> {
+            sure(self.0.size())
+        }
+        fn window_size(&mut self) -> io::Result<WindowSize> {
+            sure(self.0.window_size())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            sure(self.0.flush())
+        }
+    }
+
+    #[test]
+    fn the_first_screen_is_blank_without_asking_for_the_cursor() {
+        let mut terminal = blank(Silent(TestBackend::with_lines(["old", "old"]))).unwrap();
+        terminal.backend().0.assert_buffer_lines(["   ", "   "]);
+        // The first frame reaches a screen that holds nothing else.
+        let draw = |f: &mut ratatui::Frame| f.render_widget("new", f.area());
+        terminal.draw(draw).unwrap();
+        terminal.backend().0.assert_buffer_lines(["new", "   "]);
     }
 }

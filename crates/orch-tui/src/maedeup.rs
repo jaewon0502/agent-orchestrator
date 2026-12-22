@@ -151,6 +151,8 @@ pub struct Maedeup {
     tick: u64,
     celebration: Option<u64>,
     choices: Option<HashSet<String>>,
+    /// The surrounding screen may act on this engine now.
+    writable: bool,
 }
 
 impl Maedeup {
@@ -175,6 +177,7 @@ impl Maedeup {
             tick: 0,
             celebration: None,
             choices: None,
+            writable: false,
         }
     }
 
@@ -204,9 +207,16 @@ impl Maedeup {
             theme::badge(" 로컬 · 읽기 전용 ", theme::WHITE)
         } else if self.simulated_source && self.source == Source::Snapshot {
             theme::badge(" 모의 · 읽기 전용 ", theme::CODEX)
+        } else if self.writable && self.source == Source::Snapshot {
+            ratatui::text::Span::default()
         } else {
             theme::tag(self.source)
         }
+    }
+
+    /// Whether the surrounding screen may act now. Alone the home is read-only and says so.
+    fn set_writable(&mut self, writable: bool) {
+        self.writable = writable;
     }
 
     /// The rows of `decide_now` that the surrounding screen can answer, by item id. Without it
