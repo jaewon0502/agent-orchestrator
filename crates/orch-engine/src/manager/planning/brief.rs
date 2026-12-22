@@ -10,6 +10,7 @@ use orch_store::{Connection, read, v4};
 
 use super::super::engine::Result;
 use crate::phase0::blueprint::load_blueprint;
+use crate::phase0::drive;
 
 /// The whole brief, in UTF-8 bytes. The worker's and the judge's goal blocks hold this much.
 pub(crate) const BRIEF_MAX: usize = 24_000;
@@ -123,11 +124,29 @@ fn confirmed(conn: &Connection, goal_id: &str) -> Result<Option<Blueprint>> {
     Ok(None)
 }
 
-/// The heading of the confirmed design. After answers, one that a person confirmed, or had
-/// made again, replaces what it differs from; Auto's first is only a reading of them.
-fn heading(bp: &Blueprint, answered: bool) -> String {
-    let later = bp.version > 1 || bp.confirmed.as_ref().is_some_and(|c| c.by != "auto");
-    if answered && later {
+/// Whether a person acted on this design: asked for a change it holds, or confirmed this
+/// content. A version number says neither: the engine makes versions of its own.
+fn a_person_acted(conn: &Connection, goal_id: &str, bp: &Blueprint) -> Result<bool> {
+    if drive::revised_design(conn, goal_id)?.is_some_and(|shown| bp.version > shown) {
+        return Ok(true);
+    }
+    for version in 1..=bp.version {
+        let loaded = load_blueprint(conn, goal_id, Some(version)).map_err(super::unreadable)?;
+        if loaded.is_some_and(|b| {
+            b.hash == bp.hash
+                && b.summary == bp.summary
+                && b.confirmed.is_some_and(|c| c.by != "auto")
+        }) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The heading of the confirmed design. After answers, one a person acted on replaces what it
+/// differs from; otherwise it is only a model's reading of them.
+fn heading(bp: &Blueprint, answered: bool, by_person: bool) -> String {
+    if answered && by_person {
         format!(
             "Confirmed design, version {} (made after the answers above; where they differ, \
              this design wins):",
@@ -141,7 +160,7 @@ fn heading(bp: &Blueprint, answered: bool) -> String {
 /// The answers and the confirmed design as list lines, each cut to `max` bytes.
 fn confirmed_items(
     questions: Option<&[Question]>,
-    bp: Option<&Blueprint>,
+    bp: Option<(&Blueprint, bool)>,
     max: usize,
 ) -> Vec<String> {
     let mut items = Vec::new();
@@ -157,8 +176,8 @@ fn confirmed_items(
         }
         None => items.push("- The person's answers could not be read.".to_owned()),
     }
-    if let Some(bp) = bp {
-        items.push(heading(bp, any));
+    if let Some((bp, by_person)) = bp {
+        items.push(heading(bp, any, by_person));
         items.extend(design(bp, max));
     }
     items
@@ -178,9 +197,18 @@ pub(crate) fn goal_brief(conn: &Connection, goal: &read::GoalRow) -> Result<Stri
         .into_iter()
         .map(serde_json::from_value)
         .collect();
-    let bp = confirmed(conn, &goal.id)?;
+    let bp = match confirmed(conn, &goal.id)? {
+        Some(bp) => {
+            let by_person = a_person_acted(conn, &goal.id, &bp)?;
+            Some((bp, by_person))
+        }
+        None => None,
+    };
     let room = BRIEF_MAX - FRAME - goal.prompt.len().min(WORDS_FLOOR);
-    let lines = |max| confirmed_items(questions.as_deref().ok(), bp.as_ref(), max);
+    let lines = |max| {
+        let bp = bp.as_ref().map(|(bp, by_person)| (bp, *by_person));
+        confirmed_items(questions.as_deref().ok(), bp, max)
+    };
     let mut items = lines(usize::MAX);
     if items.iter().map(|line| line.len() + 1).sum::<usize>() > room {
         items = lines(ITEM_MAX);

@@ -399,8 +399,10 @@ pub(super) fn blueprint(answer: &str, base: &Base<'_>) -> Result<Blueprint, Malf
     })
 }
 
-/// The person hears that the result is a Python program, since the checks run nothing else.
-/// The section is always added: that a design names Python says nothing about what it builds.
+/// The planner is asked to say in the person's words that the result is a Python program,
+/// since the checks run nothing else. This section is there whether it did or not: that a
+/// design names Python says nothing about what it builds. A sentence of the manager's own
+/// would need a message key.
 fn say_python(design: &mut FreeDesign) {
     let own = |text| DisplayText::new(text, TextOrigin::Engine);
     let notice = FreeSection {

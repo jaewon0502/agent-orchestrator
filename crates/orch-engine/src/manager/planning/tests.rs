@@ -936,8 +936,31 @@ fn the_brief_puts_what_the_person_confirmed_ahead_of_the_goal_words() -> Test {
 
 const WINS: &str = "where they differ, this design wins";
 
+impl Room {
+    /// From screen 2 or 3 back to screen 1: the engine copies the design to the next version.
+    fn back_to_the_design(&mut self) -> Test {
+        self.db.execute(
+            "UPDATE goals SET phase = 'planning' WHERE id = ?1",
+            [&self.goal],
+        )?;
+        session::prepare_back_to_blueprint(&mut self.db, &self.goal, 20.0)
+            .map_err(|e| format!("{e:?}"))?;
+        Ok(())
+    }
+
+    /// Auto's countdown ran out on the latest version.
+    fn auto_confirms(&mut self) -> Test {
+        let goal = self.goal.clone();
+        orch_store::write(&mut self.db, |tx| {
+            let latest = v4::latest_blueprint(tx, &goal)?.map_or(0, |b| b.version);
+            v4::confirm_blueprint(tx, &goal, latest, "auto", 30.0).map(|_| ())
+        })?;
+        Ok(())
+    }
+}
+
 #[test]
-fn a_design_a_person_confirmed_later_outranks_their_answer() -> Test {
+fn a_design_outranks_the_answer_only_after_a_person_acted_on_it() -> Test {
     let script = Script::default();
     let mut room = Room::launched_with_an_answer(&script)?;
     assert!(room.brief().contains(WINS), "{}", room.brief());
@@ -947,15 +970,33 @@ fn a_design_a_person_confirmed_later_outranks_their_answer() -> Test {
         .execute("UPDATE blueprints SET confirmed_by = 'auto'", [])?;
     assert!(!room.brief().contains(WINS), "{}", room.brief());
 
-    // A later one was made because a person asked for it, whoever confirmed it.
+    // Going back copies it unchanged: still nobody's decision.
+    room.back_to_the_design()?;
+    room.auto_confirms()?;
+    assert!(!room.brief().contains(WINS), "{}", room.brief());
+
+    // A design made after a person asked for a change is theirs, whoever confirms it.
+    room.back_to_the_design()?;
+    let id = room.goal.clone();
+    drive::revise_blueprint(&mut room.db, &id, None, "Use SQLite instead", 25.0)
+        .map_err(|e| format!("{e:?}"))?;
     let mut next = room.goal().blueprint.ok_or("no design")?;
     next.version += 1;
     next.hash.clear();
     next.confirmed = None;
-    let next = save_blueprint(&mut room.db, &next).map_err(|e| format!("{e:?}"))?;
-    orch_store::write(&mut room.db, |tx| {
-        v4::confirm_blueprint(tx, &next.goal_id, next.version, "auto", 30.0).map(|_| ())
-    })?;
+    next.summary.headline.text = "Notes in SQLite".into();
+    save_blueprint(&mut room.db, &next).map_err(|e| format!("{e:?}"))?;
+    room.auto_confirms()?;
+    assert!(room.brief().contains(WINS), "{}", room.brief());
+    Ok(())
+}
+
+#[test]
+fn a_copy_of_a_design_a_person_confirmed_keeps_its_rank() -> Test {
+    let script = Script::default();
+    let mut room = Room::launched_with_an_answer(&script)?;
+    room.back_to_the_design()?;
+    room.auto_confirms()?;
     assert!(room.brief().contains(WINS), "{}", room.brief());
     Ok(())
 }
@@ -1064,6 +1105,16 @@ fn the_planner_is_asked_to_say_what_the_goal_leaves_out() -> Test {
     let script = Script::new(&[NO_QUESTIONS, &design("Notes")]);
     run_until_settled(&room, &script);
     assert!(script.asked()[1].contains("leaves out"));
+    Ok(())
+}
+
+#[test]
+fn the_planner_is_asked_to_say_in_words_that_the_result_is_python() -> Test {
+    let room = Room::new(ApprovalMode::ReviewImportant)?;
+    let script = Script::new(&[NO_QUESTIONS, &design("Notes")]);
+    run_until_settled(&room, &script);
+    let asked = &script.asked()[1];
+    assert!(asked.contains("the result is a Python program"), "{asked}");
     Ok(())
 }
 
