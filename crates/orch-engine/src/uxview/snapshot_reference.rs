@@ -251,6 +251,12 @@ fn reference_snapshot(
         }
     }
     let holds = holds(conn, &shown, &lineages, has_v4)?;
+    // Only a held card needs the log read.
+    let held_since = if lineages.is_empty() {
+        HashMap::new()
+    } else {
+        crate::events::held_since(conn)?
+    };
     let mut card_rows = Vec::with_capacity(shown.len());
     for c in &shown {
         let lineage = lineages
@@ -266,7 +272,11 @@ fn reference_snapshot(
         } else {
             CardV4Fields::default()
         };
-        card_rows.push(card_row(c, attempt, lineage, goal_pb, v4_card, now));
+        let mut card = card_row(c, attempt, lineage, goal_pb, v4_card, now);
+        if let Some(hold) = &mut card.hold {
+            hold.since = *held_since.get(&c.row.id).unwrap_or(&hold.since);
+        }
+        card_rows.push(card);
     }
 
     let notices = notices::list(conn)?;

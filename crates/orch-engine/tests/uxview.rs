@@ -192,6 +192,27 @@ impl Db {
         .expect("notice");
     }
 
+    /// An event of `kind` about `card`, listing `cards` as a lineage hold or a release does.
+    fn event(&self, kind: &str, card: &str, cards: &[&str], at: f64) {
+        let n: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))
+            .expect("events");
+        self.conn
+            .execute(
+                "INSERT INTO events(n, id, ts, kind, level, subject_ids, payload) \
+                 VALUES (?1, 'E' || ?1, ?2, ?3, 'info', ?4, ?5)",
+                (
+                    n + 1,
+                    at,
+                    kind,
+                    serde_json::json!({"card": card}).to_string(),
+                    serde_json::json!({"cards": cards}).to_string(),
+                ),
+            )
+            .expect("event");
+    }
+
     fn snap(&self, facts: &EngineFacts, versions: &mut TodoVersions) -> Snapshot {
         let st = uxview::snapshot(&self.conn, facts, NOW, versions).expect("snapshot");
         assert_could_send(&st);
@@ -963,4 +984,34 @@ fn snapshot_returns_too_large_without_advancing_todo_versions_when_even_empty_te
         .expect("cleanup");
     let recovered = db.snap(&f, &mut versions);
     assert_eq!(item(&recovered, "unhold:C00001").version, 1);
+}
+
+#[test]
+fn a_hold_is_dated_from_the_event_that_began_it() {
+    let db = db();
+    db.goal("G00001", "active", "Goal");
+    // Held, released, held again, then held again by a recheck while still held. The card row
+    // was written last of all.
+    db.card("C00001", "G00001", "held", Some("blocked"), 900.0);
+    db.event("held", "C00001", &[], 100.0);
+    db.event("unheld", "C00001", &["C00001"], 200.0);
+    db.event("held", "C00001", &[], 300.0);
+    db.event("held", "C00001", &[], 400.0);
+    // A lineage hold names the card that struck and lists every card it held.
+    db.card("C00002", "G00001", "held", Some("blocked"), 900.0);
+    db.event("held", "C00003", &["C00002"], 500.0);
+    // Some holds record no event: the card row is then the only record.
+    db.card("C00004", "G00001", "held", Some("blocked"), 700.0);
+
+    let st = db.snap(&facts(), &mut TodoVersions::new());
+
+    let since: Vec<(&str, f64)> = st
+        .cards
+        .iter()
+        .map(|c| (c.card_id.as_str(), c.hold.as_ref().expect("held").since))
+        .collect();
+    assert_eq!(
+        since,
+        [("C00001", 300.0), ("C00002", 500.0), ("C00004", 700.0)]
+    );
 }
