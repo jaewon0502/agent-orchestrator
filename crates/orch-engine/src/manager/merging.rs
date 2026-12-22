@@ -512,7 +512,7 @@ impl Engine<'_> {
                     stage: "reused",
                     failures: 0,
                     flaky: 0,
-                    tests: Vec::new(),
+                    tests: Default::default(),
                 })
             } else {
                 local.load_baseline(self.conn, &c.repo_id, job.base_tree)?;
@@ -720,7 +720,7 @@ impl Engine<'_> {
         c: &Card,
         cand: &Candidate,
         cause: &str,
-        ran: Option<(&str, usize, Vec<String>)>,
+        ran: Option<(&str, usize, super::checker::Tests)>,
         detail: &str,
     ) -> Result<Option<Handoff>> {
         let Some(id) = cand.attempt_id.as_deref() else {
@@ -733,6 +733,7 @@ impl Engine<'_> {
             return Ok(None);
         };
         let mut h = self.handoff(c, &a, "recheck_failed")?;
+        let none = Default::default();
         let prev = read::kv_get(self.conn, &key(c, "handoff"))?;
         h.failed(
             &Failed {
@@ -742,7 +743,7 @@ impl Engine<'_> {
                 failures: ran.as_ref().map_or(0, |r| r.1),
                 detail,
                 tree: a.result_tree.as_deref(),
-                tests: ran.as_ref().map_or(&[], |r| &r.2),
+                tests: ran.as_ref().map_or(&none, |r| &r.2),
             },
             prev.as_ref(),
         );

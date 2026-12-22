@@ -5,7 +5,7 @@
 use std::collections::HashSet;
 use std::ffi::OsStr;
 
-use super::checker::Report;
+use super::checker::{Report, Tests};
 use super::local::{Local, Problem, Run};
 use super::ports::{Check, CheckResult};
 use super::{nonexec, pytest_collect, rules};
@@ -36,7 +36,7 @@ fn failed(stage: &'static str, reason: &str, failures: usize) -> Stop {
         stage,
         failures,
         flaky: 0,
-        tests: Vec::new(),
+        tests: Tests::default(),
     })
 }
 
@@ -46,12 +46,12 @@ fn problem(stage: &'static str, reason: &str) -> Stop {
         stage,
         failures: 0,
         flaky: 0,
-        tests: Vec::new(),
+        tests: Tests::default(),
     })
 }
 
 /// A failure that names tests.
-fn failed_tests(stage: &'static str, reason: &str, failures: usize, tests: Vec<String>) -> Stop {
+fn failed_tests(stage: &'static str, reason: &str, failures: usize, tests: Tests) -> Stop {
     let Stop::Report(mut report) = failed(stage, reason, failures);
     report.tests = tests;
     Stop::Report(report)
@@ -68,19 +68,69 @@ fn names_test(required: &str, id: &str) -> bool {
         })
 }
 
-/// The test ids a criterion's reasons speak of. They are the run's own text.
-fn spoken(reasons: &[Reason]) -> impl Iterator<Item = &str> {
-    reasons.iter().flat_map(|reason| match reason {
-        Reason::AcceptanceNotPassed { cases } => cases.iter().map(|c| c.0.as_str()).collect(),
-        Reason::TooManyFailed { ids, .. }
-        | Reason::AcceptanceNotCollected { ids }
-        | Reason::RedNotCollected { ids }
-        | Reason::Vacuous { ids }
-        | Reason::SkippedOrXfail { ids }
-        | Reason::SetupError { ids }
-        | Reason::StrictXfailOnly { ids } => ids.iter().map(String::as_str).collect(),
-        _ => Vec::new(),
-    })
+/// The ids, in the run's own words, that a criterion's reasons speak of: those that ran,
+/// and those that did not. A skipped test did not run; an expected failure (xfail) did.
+fn spoken<'a>(reasons: &'a [Reason], report: &JunitReport) -> (Vec<&'a str>, Vec<&'a str>) {
+    let by_id = report.by_id();
+    let skipped = |id: &str| {
+        by_id
+            .get(id)
+            .is_some_and(|c| c.status == CaseStatus::Skipped && !c.xfail)
+    };
+    let (mut ran, mut unran) = (Vec::new(), Vec::new());
+    let mut sort = |id: &'a str| {
+        if skipped(id) {
+            unran.push(id);
+        } else {
+            ran.push(id);
+        }
+    };
+    let mut missing = Vec::new();
+    for reason in reasons {
+        match reason {
+            Reason::AcceptanceNotPassed { cases } => cases.iter().for_each(|c| sort(&c.0)),
+            Reason::TooManyFailed { ids, .. }
+            | Reason::Vacuous { ids }
+            | Reason::SkippedOrXfail { ids }
+            | Reason::SetupError { ids }
+            | Reason::StrictXfailOnly { ids } => ids.iter().for_each(|id| sort(id)),
+            Reason::AcceptanceNotCollected { ids } | Reason::RedNotCollected { ids } => {
+                missing.extend(ids.iter().map(String::as_str));
+            }
+            _ => {}
+        }
+    }
+    unran.extend(missing);
+    (ran, unran)
+}
+
+/// What the failed criteria say about the required ids.
+#[derive(Default)]
+struct Spoken {
+    ran: Vec<String>,
+    unran: Vec<String>,
+    load_error: bool,
+}
+
+impl Spoken {
+    fn add(&mut self, reasons: &[Reason], report: &JunitReport) {
+        let (ran, unran) = spoken(reasons, report);
+        self.ran.extend(ran.into_iter().map(str::to_owned));
+        self.unran.extend(unran.into_iter().map(str::to_owned));
+        self.load_error |= !report.collection_errors.is_empty();
+    }
+
+    /// In the manager's own words. A required id with a case that ran is at fault only.
+    fn tests(self, required: &[String]) -> Tests {
+        let at_fault = required_among(required, &self.ran);
+        let mut not_run = required_among(required, &self.unran);
+        not_run.retain(|id| !at_fault.contains(id));
+        Tests {
+            at_fault,
+            not_run,
+            load_error: self.load_error,
+        }
+    }
 }
 
 /// The required ids among `ids`, in the manager's own words: a run's ids are written by the
@@ -112,7 +162,7 @@ fn infra(stage: &'static str) -> Stop {
         stage,
         failures: 0,
         flaky: 0,
-        tests: Vec::new(),
+        tests: Tests::default(),
     })
 }
 
@@ -140,7 +190,7 @@ pub(super) fn run(
             stage: "done",
             failures: 0,
             flaky,
-            tests: Vec::new(),
+            tests: Tests::default(),
         },
         Err(Stop::Report(report)) => report,
     }
@@ -303,7 +353,7 @@ fn evaluate(
 ) -> Checked<()> {
     let mut failures = 0;
     let mut only_short = build;
-    let mut at_fault = Vec::new();
+    let mut said = Spoken::default();
     for ((criterion, run), ids) in criteria.iter().zip(runs).zip(assign(required, runs)) {
         let exit = i64::from(run.exit);
         let report = Some(&run.report);
@@ -312,7 +362,7 @@ fn evaluate(
             continue;
         }
         failures += result.reasons.len();
-        at_fault.extend(spoken(&result.reasons).map(str::to_owned));
+        said.add(&result.reasons, &run.report);
         // tests_min_shortfall: only a pure shortfall is a build card
         // problem. Missing acceptance IDs still count as a task failure.
         let mut lenient = criterion.clone();
@@ -341,7 +391,7 @@ fn evaluate(
             ACCEPTANCE,
             "acceptance criteria failed",
             failures,
-            required_among(required, &at_fault),
+            said.tests(required),
         ))
     }
 }
@@ -449,6 +499,12 @@ fn compare_full(
         }
     }
     if !regressed.is_empty() {
+        // One the candidate no longer has, or skips, did not fail: it did not run.
+        let (not_run, at_fault) = regressed.into_iter().partition(|id: &String| {
+            outcomes
+                .get(id.as_str())
+                .is_none_or(|c| c.status == CaseStatus::Skipped && !c.xfail)
+        });
         Err(Stop::Report(Report {
             stage: FULL,
             result: CheckResult::Fail(
@@ -456,7 +512,11 @@ fn compare_full(
             ),
             failures: 1,
             flaky,
-            tests: regressed,
+            tests: Tests {
+                at_fault,
+                not_run,
+                load_error: false,
+            },
         }))
     } else {
         Ok(flaky)
@@ -566,14 +626,14 @@ fn check_removed(
 
 fn check_red(criteria: &[DoneCriterion], runs: &[Run], required: &[String]) -> Checked<()> {
     let mut failures = 0;
-    let mut at_fault = Vec::new();
+    let mut said = Spoken::default();
     for ((criterion, run), mut ids) in criteria.iter().zip(runs).zip(assign(required, runs)) {
         if ids.is_empty() {
             ids.extend(run.report.cases.iter().map(|c| c.id.clone()));
         }
         let reasons = criteria::red_check(criterion, Some(&run.report), &ids).reasons;
         failures += reasons.len();
-        at_fault.extend(spoken(&reasons).map(str::to_owned));
+        said.add(&reasons, &run.report);
     }
     if failures == 0 {
         Ok(())
@@ -582,7 +642,7 @@ fn check_red(criteria: &[DoneCriterion], runs: &[Run], required: &[String]) -> C
             RED,
             "required tests did not fail in their test bodies",
             failures,
-            required_among(required, &at_fault),
+            said.tests(required),
         ))
     }
 }
@@ -1181,7 +1241,38 @@ mod tests {
         assert!(matches!(report.result, CheckResult::Fail(_)));
         assert_eq!((report.stage, report.flaky), (FULL, 1));
         // The flaky test is not written down as a failure.
-        assert_eq!(report.tests, ["regression"]);
+        assert_eq!(report.tests.at_fault, ["regression"]);
+    }
+
+    #[test]
+    fn a_skipped_required_test_is_not_called_failed() {
+        let required = ["tests/test_a.py::test_add".to_owned()];
+        let runs = [sample(&[(
+            "tests/test_a.py::test_add",
+            CaseStatus::Skipped,
+        )])];
+        let Err(Stop::Report(report)) = evaluate(&[criterion(0)], &runs, &required, true) else {
+            panic!("a skipped required test fails the check");
+        };
+        assert!(report.tests.at_fault.is_empty(), "{:?}", report.tests);
+        assert_eq!(report.tests.not_run, required);
+    }
+
+    #[test]
+    fn a_base_test_that_disappeared_is_not_called_failed() {
+        let result = compare_full(&[], &[], &HashSet::new(), |baseline| {
+            Ok(sample(if baseline {
+                &[("kept", Passed), ("gone", Passed)]
+            } else {
+                &[("kept", Passed)]
+            })
+            .report)
+        });
+        let Err(Stop::Report(report)) = result else {
+            panic!("a lost test fails the check");
+        };
+        assert!(report.tests.at_fault.is_empty(), "{:?}", report.tests);
+        assert_eq!(report.tests.not_run, ["gone"]);
     }
 
     #[test]

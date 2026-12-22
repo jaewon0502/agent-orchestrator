@@ -9,6 +9,7 @@ use orch_store::{
 };
 use serde_json::{Value, json};
 
+use super::checker::Tests;
 use super::codec::enum_text;
 use super::end_mark::EndMark;
 use super::engine::{Engine, Result, key};
@@ -31,6 +32,8 @@ const HISTORY_FINDINGS: usize = 2;
 const DETAIL_MAX_CHARS: usize = 1000;
 const NAMES_MAX: usize = 20;
 const NAME_MAX_CHARS: usize = 200;
+/// Why required tests did not run, in the manager's own words.
+const NOT_LOADED: &str = "A test file could not be loaded, so not every test ran.";
 /// `checks[].at` of the re-check just before a merge; the other is the attempt's own check.
 pub(super) const RECHECK: &str = "recheck before merge";
 
@@ -46,8 +49,8 @@ pub(super) struct Handoff {
     card_commands: Vec<String>,
     full_command: Option<String>,
     required: Vec<String>,
-    /// The tests this attempt's failed check spoke of.
-    failing: Vec<String>,
+    /// What this attempt's failed check said about tests.
+    failing: Tests,
     /// `check` was called: `save` looks up whether this attempt's check failed.
     checked: bool,
 }
@@ -63,8 +66,8 @@ pub(super) struct Failed<'a> {
     pub detail: &'a str,
     /// The tree the worker submitted: what tells a repeated change from a new one.
     pub tree: Option<&'a str>,
-    /// The tests the failure speaks of. A red check's did not fail as they had to.
-    pub tests: &'a [String],
+    /// What it says about tests. A red check's at fault did not fail as they had to.
+    pub tests: &'a Tests,
 }
 
 fn command(c: &DoneCriterion) -> String {
@@ -155,20 +158,26 @@ impl Handoff {
         } else {
             "failed"
         };
-        let tests: Vec<String> = failed
-            .tests
-            .iter()
-            .map(|t| {
-                clean_text(&redact(t))
-                    .chars()
-                    .take(NAME_MAX_CHARS)
-                    .collect()
-            })
-            .collect();
+        let cleaned = |ids: &[String]| -> Vec<String> {
+            ids.iter()
+                .map(|t| {
+                    clean_text(&redact(t))
+                        .chars()
+                        .take(NAME_MAX_CHARS)
+                        .collect()
+                })
+                .collect()
+        };
+        let at_fault = cleaned(&failed.tests.at_fault);
+        let not_run = cleaned(&failed.tests.not_run);
+        if failed.tests.load_error {
+            entry["not_run_why"] = json!(NOT_LOADED);
+        }
         for (name, all) in [
             ("commands", &commands),
             ("required_tests", &self.required),
-            (named, &tests),
+            (named, &at_fault),
+            ("not_run", &not_run),
         ] {
             if all.is_empty() {
                 continue;
@@ -186,7 +195,16 @@ impl Handoff {
             let before = &prev["checks"][0];
             if failed.tree.is_some()
                 && [
-                    "at", "cause", "stage", "failures", "detail", "tree", "failed", "not_red",
+                    "at",
+                    "cause",
+                    "stage",
+                    "failures",
+                    "detail",
+                    "tree",
+                    "failed",
+                    "not_red",
+                    "not_run",
+                    "not_run_why",
                 ]
                 .iter()
                 .all(|k| before[k] == entry[k])
@@ -200,9 +218,9 @@ impl Handoff {
         self.data["checks"] = json!([entry]);
     }
 
-    /// The tests the check that `check` is about to record spoke of.
-    pub fn failing(&mut self, tests: &[String]) {
-        self.failing = tests.to_vec();
+    /// What the check that `check` is about to record said about tests.
+    pub fn failing(&mut self, tests: &Tests) {
+        self.failing = tests.clone();
     }
 
     pub fn check(&mut self, report: &str, blocked: Option<&str>, claims: Option<&Value>) {
@@ -416,7 +434,7 @@ impl Engine<'_> {
             .iter()
             .map(|t| clean_text(&redact(t)))
             .collect(),
-            failing: Vec::new(),
+            failing: Default::default(),
             checked: false,
         })
     }
@@ -522,7 +540,7 @@ mod tests {
             card_commands: Vec::new(),
             full_command: None,
             required: Vec::new(),
-            failing: Vec::new(),
+            failing: Default::default(),
             checked: false,
         }
     }
@@ -618,7 +636,7 @@ mod tests {
             card_commands: Vec::new(),
             full_command: None,
             required: Vec::new(),
-            failing: Vec::new(),
+            failing: Default::default(),
             checked: false,
         };
         let failed = super::Failed {
@@ -628,7 +646,7 @@ mod tests {
             failures: 0,
             detail: "acceptance criteria failed",
             tree: Some("a-tree"),
-            tests: &[],
+            tests: &Default::default(),
         };
         let mut first = handoff(1);
         first.failed(&failed, None);
@@ -648,7 +666,7 @@ mod tests {
             card_commands: Vec::new(),
             full_command: None,
             required: Vec::new(),
-            failing: Vec::new(),
+            failing: Default::default(),
             checked: false,
         };
         let secret = format!("tests/test_a.py::test_key[sk-ant-api03-{}]", "A".repeat(24));
@@ -663,7 +681,10 @@ mod tests {
                 failures: 1,
                 detail: "tests passing on the base regressed on the candidate",
                 tree: None,
-                tests: &tests,
+                tests: &super::Tests {
+                    at_fault: tests,
+                    ..Default::default()
+                },
             },
             None,
         );

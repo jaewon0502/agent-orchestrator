@@ -1082,3 +1082,66 @@ fn an_attempt_check_names_the_base_test_that_the_change_broke() {
         "{check}"
     );
 }
+
+/// What the handoff says of tests that a file which did not load kept from running.
+fn not_run_for_a_load_error(check: &Value) {
+    assert_eq!(
+        check["not_run"],
+        json!(["test_calc.py::test_add"]),
+        "{check}"
+    );
+    assert_eq!(
+        check["not_run_why"], "A test file could not be loaded, so not every test ran.",
+        "{check}"
+    );
+    assert!(
+        check["failed"].is_null() && check["not_red"].is_null(),
+        "{check}"
+    );
+}
+
+#[test]
+fn tests_that_a_broken_import_kept_from_running_are_not_called_failed() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = pinned(&python, &[], false);
+    let renamed = "def plus(a, b):\n    return a + b\n";
+    let code = Action::Change("calc.py", renamed, false);
+    assert_eq!(
+        local_worker(&f, &python, SIBLING, code).unwrap(),
+        Turn::Checking
+    );
+    let build = attempt(&f, SIBLING);
+    check_local(&f.paths, "R1", SIBLING, &build, &python).unwrap();
+    not_run_for_a_load_error(&build_handoff(&f)["checks"][0]);
+}
+
+#[test]
+fn a_red_check_on_a_file_that_does_not_load_says_that_its_tests_did_not_run() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = pair();
+    // A test card names its own ids, as the planner writes them.
+    let own = json!({"card":CARD,"paths":["test_calc.py"],"test_ids":["test_calc.py::test_add"]});
+    f.conn
+        .execute(
+            "UPDATE cards SET spec = json_set(spec, '$.acceptance', json(?1)) WHERE id = ?2",
+            (own.to_string(), CARD),
+        )
+        .unwrap();
+    let missing = "from not_written_yet import x\n\ndef test_add():\n    assert x\n";
+    let test = Action::Change("test_calc.py", missing, false);
+    assert_eq!(
+        local_worker(&f, &python, CARD, test).unwrap(),
+        Turn::Checking
+    );
+    let id = attempt(&f, CARD);
+    check_local(&f.paths, "R1", CARD, &id, &python).unwrap();
+    let handoff = read::kv_get(&f.conn, &format!("card:{CARD}:handoff"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(handoff["checks"][0]["stage"], "red_check", "{handoff}");
+    not_run_for_a_load_error(&handoff["checks"][0]);
+}

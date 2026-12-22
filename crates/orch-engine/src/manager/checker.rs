@@ -177,14 +177,24 @@ pub(super) struct Checks<'a> {
     pub baselines: super::baseline::Baselines,
 }
 
+/// What a failed check says about tests, in ids the manager already holds: required ids and
+/// ids that passed on the base tree, never other text from the run.
+#[derive(Debug, Clone, Default)]
+pub(super) struct Tests {
+    /// Ran, and did not do as they had to.
+    pub at_fault: Vec<String>,
+    /// Did not run.
+    pub not_run: Vec<String>,
+    /// A test file could not be loaded.
+    pub load_error: bool,
+}
+
 pub(super) struct Report {
     pub result: CheckResult,
     pub stage: &'static str,
     pub failures: usize,
     pub flaky: usize,
-    /// The tests a failure speaks of: required ids and ids that passed on the base tree,
-    /// never other text from the run.
-    pub tests: Vec<String>,
+    pub tests: Tests,
 }
 
 impl Inspection {
@@ -200,7 +210,7 @@ impl Inspection {
                 stage: "nonexec",
                 flaky: 0,
                 failures: 0,
-                tests: Vec::new(),
+                tests: Tests::default(),
             })
         })
     }
@@ -212,7 +222,7 @@ impl Inspection {
             stage: "nonexec",
             flaky: 0,
             failures: self.failures.len(),
-            tests: Vec::new(),
+            tests: Tests::default(),
         })
     }
 }
@@ -315,7 +325,7 @@ impl Checks<'_> {
                             stage: "acceptance",
                             flaky: 0,
                             failures: 0,
-                            tests: Vec::new(),
+                            tests: Tests::default(),
                         }));
                     }
                 }
@@ -342,7 +352,7 @@ impl Checks<'_> {
                     stage: "acceptance",
                     flaky: 0,
                     failures: problems.len(),
-                    tests: Vec::new(),
+                    tests: Tests::default(),
                 }));
             }
         }
@@ -368,7 +378,7 @@ impl Checks<'_> {
             stage: "done",
             flaky: 0,
             failures: 0,
-            tests: Vec::new(),
+            tests: Tests::default(),
         }))
     }
 }
@@ -392,7 +402,7 @@ pub(super) struct Evidence {
     pub stage: &'static str,
     pub failures: usize,
     pub flaky: usize,
-    pub tests: Vec<String>,
+    pub tests: Tests,
 }
 
 impl Evidence {
