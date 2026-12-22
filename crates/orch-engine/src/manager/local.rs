@@ -32,7 +32,9 @@ const TAIL: usize = 8 * 1024;
 /// modules, so that a manager does not repeat the pytest runs every tick.
 type Probe = (Vec<String>, String);
 static PROBES: Mutex<BTreeMap<[u8; 32], Probe>> = Mutex::new(BTreeMap::new());
-const PROBE_CACHE_MAX: usize = 16;
+// A full cache is emptied. The tests of one process share it, each with an interpreter of
+// its own, so there it has to hold them all.
+const PROBE_CACHE_MAX: usize = if cfg!(test) { 1024 } else { 16 };
 /// The environment probe's stdout by interpreter path, with the paths that
 /// run reported reading and their marks from just before it started. After a
 /// first run there are none: marks taken afterwards could include a change
@@ -44,7 +46,7 @@ struct Seen {
     stdout: Vec<u8>,
 }
 static SEEN: Mutex<BTreeMap<PathBuf, Seen>> = Mutex::new(BTreeMap::new());
-const SEEN_CACHE_MAX: usize = 8;
+const SEEN_CACHE_MAX: usize = if cfg!(test) { 1024 } else { 8 };
 const MAX_SEEN_BYTES: u64 = 1024 * 1024;
 /// `lstat` and, through a symbolic link, `stat`; `None` is a missing path.
 type Stat = Option<(u64, u64, u32, u64, [i64; 4])>;
