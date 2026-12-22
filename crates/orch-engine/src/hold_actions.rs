@@ -12,13 +12,14 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use orch_contract::ids::{Kind, parse_canonical_id};
-use orch_contract::{PlanPreview, PremiseReport};
+use orch_contract::{Outcome, PlanPreview, PremiseReport};
 use orch_store::write::{IdKind, kv_set};
 use orch_store::{Connection, StoreError, Transaction, read, v4, work};
 use serde_json::{Map, Value, json};
 
 use crate::clean::clean_text;
 use crate::events::{self, EmitError, Level};
+use crate::manager::codec::enum_from;
 
 /// Maximum character length accepted for a human retry hint (matches `ActionSpec` `max_len: 2000`).
 pub const MAX_HINT_CHARS: usize = 2_000;
@@ -79,10 +80,72 @@ impl From<EmitError> for HoldActionError {
     }
 }
 
-/// `kv` key holding the latest human hint attached via `hold_retry_hint`.
+/// `kv` key holding the latest human hint attached via `hold_retry_hint`: `{"text", "at"}`,
+/// plus `"attempt"`, the attempt that last carried it (see [`pending_hint`]).
 #[must_use]
 pub fn hint_kv_key(card_id: &str) -> String {
     format!("card:{card_id}:human_hint")
+}
+
+/// Attempt ends in which the worker had its turn with the hint: a success (a `blocked`
+/// report included) or a failure of the work itself.
+const HINT_DELIVERED: [Outcome; 4] = [
+    Outcome::Succeeded,
+    Outcome::TaskFail,
+    Outcome::VerifierFail,
+    Outcome::CommanderCheckFail,
+];
+
+/// The human hint the next attempt of `card_id` carries, or `None`. Hold choice `1` puts the
+/// hint into the next handoff as a human instruction (DESIGN.md §25.5), once.
+///
+/// Until the attempt that carried it ended in one of [`HINT_DELIVERED`], every new attempt
+/// carries it again: an attempt that ended on its route or infrastructure (quota, billing,
+/// login, model, drift, transient, timeout), a stop, memory shedding or a manager restart did
+/// not give the model its turn, and the hint must not be lost. A new `hold_retry_hint` stores
+/// a value without `"attempt"`, so its text goes out again.
+pub(crate) fn pending_hint(conn: &Connection, card_id: &str) -> Result<Option<String>, StoreError> {
+    let Some(stored) = read::kv_get(conn, &hint_kv_key(card_id))? else {
+        return Ok(None);
+    };
+    let Some(text) = stored
+        .get("text")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    else {
+        return Ok(None);
+    };
+    if let Some(carrier) = stored.get("attempt").and_then(Value::as_str) {
+        let outcome = read::get_attempt(conn, carrier)?.and_then(|a| a.outcome);
+        if outcome
+            .as_deref()
+            .and_then(enum_from::<Outcome>)
+            .is_some_and(|o| HINT_DELIVERED.contains(&o))
+        {
+            return Ok(None);
+        }
+    }
+    Ok(Some(text.to_owned()))
+}
+
+/// Record `attempt_id` as the attempt that carries the pending hint `text`. Called in the
+/// transaction that inserts the attempt, so the two cannot come apart.
+pub(crate) fn record_hint_carrier(
+    tx: &Transaction<'_>,
+    card_id: &str,
+    text: &str,
+    attempt_id: &str,
+    now: f64,
+) -> Result<(), StoreError> {
+    let key = hint_kv_key(card_id);
+    let Some(Value::Object(mut stored)) = read::kv_get(tx, &key)? else {
+        return Ok(());
+    };
+    if stored.get("text").and_then(Value::as_str) != Some(text) {
+        return Ok(());
+    }
+    stored.insert("attempt".to_owned(), json!(attempt_id));
+    kv_set(tx, &key, &Value::Object(stored), now)
 }
 
 /// `kv` key holding the active human repair workspace recorded by `hold_open_workspace`.

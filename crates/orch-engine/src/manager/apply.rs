@@ -102,6 +102,14 @@ pub fn applied_policy(conn: &Connection) -> Option<schema::Policy> {
     super::applied::control_of(conn).map(|c| c.policy.clone())
 }
 
+/// The verify-share target a briefing made now is stored with: the applied policy's
+/// `[quality] verify_share_target`, or the default when none is applied.
+pub(super) fn verify_share_target(conn: &Connection) -> f64 {
+    applied_policy(conn).map_or(crate::uxview::briefing::DEFAULT_VERIFY_SHARE_TARGET, |p| {
+        p.quality.verify_share_target
+    })
+}
+
 /// The plan for the control folder `dir` against the last applied snapshot
 /// (`Manager._plan`).
 ///

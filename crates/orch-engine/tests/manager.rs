@@ -39,6 +39,7 @@ struct Workers {
     results: VecDeque<WorkResult>,
     steps: Vec<(String, String)>,
     seeds: Vec<Option<String>>,
+    handoffs: Vec<Option<serde_json::Value>>,
 }
 
 impl Worker for Workers {
@@ -47,6 +48,7 @@ impl Worker for Workers {
         self.steps
             .push((job.offering.model.clone(), job.effort.unwrap().into()));
         self.seeds.push(job.seed_tree.map(str::to_owned));
+        self.handoffs.push(job.handoff.cloned());
         self.results.pop_front().expect("unexpected attempt")
     }
 }
@@ -1703,6 +1705,72 @@ fn merging_the_last_card_of_a_running_goal_makes_its_briefing_and_a_crash_left_g
     assert!(!f.timed(&clock).tick().unwrap());
 }
 
+/// The `verify_share.target` the only briefing was stored with.
+fn briefed_target(f: &Fixture) -> f64 {
+    let payload: String = f
+        .conn
+        .query_row("SELECT payload_json FROM briefings", [], |r| r.get(0))
+        .unwrap();
+    let payload: serde_json::Value = serde_json::from_str(&payload).unwrap();
+    payload["verify_share"]["target"].as_f64().unwrap()
+}
+
+#[test]
+fn a_goal_done_briefing_keeps_the_verify_share_target_of_the_applied_policy() {
+    use orch_engine::policy::snapshot::bundle_hash;
+
+    // No policy applied: the default.
+    let mut f = Fixture::new(false);
+    let clock = Manual(std::cell::Cell::new(100.0));
+    finish_the_only_card(&mut f, &clock);
+    assert_eq!(briefed_target(&f), 0.7);
+
+    let files = |share: &str| {
+        let offering = "offerings = [{ harness = 'claude', route = 'claude_plan', \
+                        model = 'critic', effort = 'max' }]\n";
+        let routes: String = ["plan", "test", "build", "verify", "chore"]
+            .map(|role| format!("[roles.{role}]\n{offering}"))
+            .concat();
+        std::collections::BTreeMap::from(
+            [
+                ("routes.toml", routes),
+                (
+                    "aliases.toml",
+                    "[harness.claude.critic]\nmodel = 'critic-model'\nvendor = 'anthropic'\n"
+                        .into(),
+                ),
+                ("hosts.toml", "[hosts.mac]\nkind = 'mac'\n".into()),
+                (
+                    "policy.toml",
+                    format!("[quality]\nverify_share_target = {share}\n"),
+                ),
+                ("rubrics/default.md", "x\n".into()),
+            ]
+            .map(|(name, text)| (name.to_owned(), text)),
+        )
+    };
+    let mut f = Fixture::new(false);
+    let applied = files("0.57");
+    orch_store::write(&mut f.conn, |tx| {
+        orch_store::policy::insert_policy_snapshot(tx, &bundle_hash(&applied), &applied, 1.0)
+    })
+    .unwrap();
+    assert!(orch_engine::manager::apply::applied_policy(&f.conn).is_some());
+    finish_the_only_card(&mut f, &clock);
+    assert_eq!(briefed_target(&f), 0.57);
+
+    // A later policy leaves the stored briefing as it was.
+    let later = files("0.4");
+    orch_store::write(&mut f.conn, |tx| {
+        orch_store::policy::insert_policy_snapshot(tx, &bundle_hash(&later), &later, 150.0)
+    })
+    .unwrap();
+    clock.0.set(200.0);
+    f.timed(&clock).tick().unwrap();
+    assert_eq!(briefings(&f), 1);
+    assert_eq!(briefed_target(&f), 0.57);
+}
+
 #[test]
 fn a_failed_goal_done_briefing_still_settles_the_goal_and_requests_the_source_compare() {
     let mut f = Fixture::new(false);
@@ -1963,4 +2031,154 @@ fn judgment_of_a_legacy_attempt_uses_its_live_builder_route() {
         .unwrap();
     assert_eq!(verdict.verifier_offering, verifiers[1].id);
     assert_eq!(f.state(CARD), "merged");
+}
+
+const HINT: &str = "use library X";
+
+/// The human hint each worker call was given, in order.
+fn hints(f: &Fixture) -> Vec<Option<String>> {
+    f.worker
+        .handoffs
+        .iter()
+        .map(|h| {
+            h.as_ref()
+                .and_then(|v| v.get("human_hint"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        })
+        .collect()
+}
+
+/// Three failed attempts hold the card on strikes, then the person picks hold choice `1`
+/// (write a hint and retry, DESIGN §25.5) with `hint`.
+fn hold_then_hint(f: &mut Fixture, clock: &Manual, hint: &str) {
+    use orch_engine::hold_actions::{HoldActionOutcome, retry_with_hint};
+    f.worker.results = (0..3).map(|_| WorkResult::Failed("x".into())).collect();
+    assert_eq!(
+        run_to_hold(&mut f.timed(clock)).kind.as_deref(),
+        Some("strikes")
+    );
+    assert!(matches!(
+        retry_with_hint(&mut f.conn, CARD, hint, clock.now()).unwrap(),
+        HoldActionOutcome::Applied { .. }
+    ));
+}
+
+#[test]
+fn a_human_hint_goes_only_into_the_next_handoff() {
+    use orch_engine::hold_actions::{HoldActionOutcome, hint_kv_key, retry_with_route};
+    let mut f = Fixture::new(false);
+    let clock = Manual(std::cell::Cell::new(Fixed.now()));
+    hold_then_hint(&mut f, &clock, HINT);
+    f.worker.results = (0..3).map(|_| WorkResult::Failed("x".into())).collect();
+    assert_eq!(
+        run_to_hold(&mut f.timed(&clock)).kind.as_deref(),
+        Some("strikes")
+    );
+
+    // Choice `2` (another model) carries no hint: the old one must not ride along.
+    let cyan = f.offerings[2].clone();
+    f.conn
+        .execute(
+            "INSERT INTO offerings(id, harness, route, model_alias, model, effort, model_vendor, \
+             limit_owner, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1)",
+            (
+                &cyan.id,
+                &cyan.harness,
+                &cyan.route,
+                &cyan.model_alias,
+                &cyan.model,
+                &cyan.effort,
+                &cyan.model_vendor,
+                &cyan.limit_owner,
+            ),
+        )
+        .unwrap();
+    assert!(matches!(
+        retry_with_route(&mut f.conn, CARD, &cyan.id, clock.now()).unwrap(),
+        HoldActionOutcome::Applied { .. }
+    ));
+    f.worker.results.push_back(WorkResult::Failed("x".into()));
+    assert!(f.timed(&clock).tick().unwrap());
+    assert_eq!(f.worker.steps[6].0, "cyan");
+    let hint = Some(HINT.to_owned());
+    assert_eq!(hints(&f), [None, None, None, hint, None, None, None]);
+    // The text stays stored, for lesson collection.
+    let stored = read::kv_get(&f.conn, &hint_kv_key(CARD)).unwrap().unwrap();
+    assert_eq!(stored["text"], HINT);
+}
+
+#[test]
+fn a_hinted_attempt_that_ends_on_infrastructure_gives_the_hint_to_the_next_attempt() {
+    for (failure, outcome) in [
+        (WorkerFailure::Timeout, "timeout_infra"),
+        (WorkerFailure::Transient, "transient"),
+        (WorkerFailure::LimitReached, "quota_exhausted"),
+        (WorkerFailure::ModelUnavailable, "model_unavailable"),
+    ] {
+        let mut f = Fixture::new(false);
+        let clock = Manual(std::cell::Cell::new(Fixed.now()));
+        hold_then_hint(&mut f, &clock, HINT);
+        f.worker.results = [
+            WorkResult::Infra(failure),
+            WorkResult::Failed("x".into()),
+            WorkResult::Failed("x".into()),
+        ]
+        .into();
+        for _ in 0..3 {
+            // Past any infrastructure backoff.
+            clock.0.set(clock.now() + 1000.);
+            assert!(f.timed(&clock).tick().unwrap(), "{outcome}");
+        }
+        let a = read::get_attempt(&f.conn, "A4").unwrap().unwrap();
+        assert_eq!(a.outcome.as_deref(), Some(outcome));
+        let hint = Some(HINT.to_owned());
+        assert_eq!(
+            hints(&f),
+            [None, None, None, hint.clone(), hint, None],
+            "{outcome}"
+        );
+    }
+}
+
+#[test]
+fn a_hinted_attempt_a_person_stopped_gives_the_hint_to_the_next_attempt() {
+    let mut f = Fixture::new(false);
+    let clock = Manual(std::cell::Cell::new(Fixed.now()));
+    hold_then_hint(&mut f, &clock, HINT);
+    // A full stop, lifted before the worker exited, leaves the card ready.
+    f.worker.results = [
+        WorkResult::Stopped { tree: None },
+        blocked(None),
+        WorkResult::Failed("x".into()),
+    ]
+    .into();
+    assert!(f.timed(&clock).tick().unwrap());
+    let a = read::get_attempt(&f.conn, "A4").unwrap().unwrap();
+    assert_eq!(a.outcome.as_deref(), Some("superseded"));
+    assert_eq!(f.state(CARD), "ready");
+    // A worker that reports blocked has had its turn with the hint.
+    assert_eq!(
+        run_to_hold(&mut f.timed(&clock)).kind.as_deref(),
+        Some("blocked")
+    );
+    assert_eq!(f.timed(&clock).unhold(CARD, false, None).unwrap(), [CARD]);
+    assert!(f.timed(&clock).tick().unwrap());
+    let hint = Some(HINT.to_owned());
+    assert_eq!(hints(&f), [None, None, None, hint.clone(), hint, None]);
+}
+
+#[test]
+fn a_second_hint_goes_once_into_the_attempt_after_it() {
+    let mut f = Fixture::new(false);
+    let clock = Manual(std::cell::Cell::new(Fixed.now()));
+    hold_then_hint(&mut f, &clock, HINT);
+    hold_then_hint(&mut f, &clock, "use library Y");
+    f.worker.results = (0..3).map(|_| WorkResult::Failed("x".into())).collect();
+    assert_eq!(
+        run_to_hold(&mut f.timed(&clock)).kind.as_deref(),
+        Some("strikes")
+    );
+    let (x, y) = (Some(HINT.to_owned()), Some("use library Y".to_owned()));
+    assert_eq!(hints(&f), [None, None, None, x, None, None, y, None, None]);
 }
