@@ -2599,6 +2599,45 @@ fn answer_while_waiting(
     person.join().unwrap()
 }
 
+#[test]
+fn a_full_stop_lifted_while_its_worker_still_ends_is_not_recorded_again() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = Registered::new();
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+    resident.serve_humans(operate()).unwrap();
+    let socket = f.paths.human_socket();
+    resident.step(&mut judge).unwrap();
+    assert_eq!(row(&f, CARD).state, "running");
+    assert!(control::write_stop_file(&f.paths.stop_request(), Fixed.now()).unwrap());
+    assert_eq!(resident.step(&mut judge).unwrap(), Step::Draining);
+    assert_eq!(read::active_stops(&f.conn).unwrap().len(), 1);
+
+    let resume = act_params("r-1", "resume", r#""resume_all:all""#, r#""scope":"all""#);
+    let asked = answer_while_waiting(&mut resident, &socket, resume);
+    ask_while_waiting(&mut resident, &socket, confirm_line("r-2", &asked));
+    assert!(read::active_stops(&f.conn).unwrap().is_empty());
+    assert!(!f.paths.stop_request().exists());
+
+    // The worker the stop had ended still has to go, and the manager with it.
+    assert_eq!(resident.step(&mut judge).unwrap(), Step::Draining);
+    let result = pool.run(0, &f, Action::Killed("notes.txt", "partial\n"));
+    pool.finish(0, result);
+    assert_eq!(resident.step(&mut judge).unwrap(), Step::Stopped);
+    drop(resident);
+    assert!(read::active_stops(&f.conn).unwrap().is_empty());
+    assert_eq!(row(&f, CARD).state, "ready");
+
+    let mut resumed = Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+    resumed.step(&mut judge).unwrap();
+    assert_eq!(pool.starts.borrow().len(), 2);
+}
+
 /// A control folder whose plan applies: every offering its routes name has an alias, and
 /// another vendor verifies.
 fn control_folder() -> TempDir {

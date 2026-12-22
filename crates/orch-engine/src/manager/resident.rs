@@ -287,6 +287,7 @@ impl Drop for Humans {
 /// dispatch. Checks and verifiers run only once every worker was collected; the baseline
 /// run may have workers running, counted in `running`.
 struct Answering<'b> {
+    paths: &'b StatePaths,
     desk: &'b Desk,
     facts: &'b EngineFacts,
     clock: &'b dyn Clock,
@@ -305,7 +306,15 @@ impl Pump for Answering<'_> {
     fn serve(&mut self, conn: &mut Connection, wait: Duration) {
         if let Some(ticket) = self.desk.next(wait) {
             let now = self.clock.now();
-            reply(self.desk, self.facts, conn, ticket, self.running, now);
+            reply(
+                self.paths,
+                self.desk,
+                self.facts,
+                conn,
+                ticket,
+                self.running,
+                now,
+            );
         }
     }
 }
@@ -335,7 +344,11 @@ fn pause_on_foreground_lease_loss(
 /// Answer one action on the manager thread ([`crate::human::handler::Board::answer`]): the
 /// feed shows what
 /// it did before the answer goes out.
+///
+/// A full stop that this lifts takes its request file along: read again while the stopped
+/// workers end, the file would record the stop a second time.
 fn reply(
+    paths: &StatePaths,
     desk: &Desk,
     facts: &EngineFacts,
     conn: &mut Connection,
@@ -343,7 +356,21 @@ fn reply(
     running: i64,
     now: f64,
 ) {
+    let stopped = |conn: &Connection| crate::control::has_full_stop(conn).unwrap_or(false);
+    let was_stopped = stopped(conn);
+    // A stop pressed meanwhile leaves its file after this, or has its ticket waiting.
+    let _file = was_stopped.then(|| desk.board().stop_file());
     ticket.answer(|req| desk.board().answer(conn, facts, req, running, now));
+    if was_stopped && !stopped(conn) {
+        remove_stop_request(paths);
+    }
+}
+
+fn remove_stop_request(paths: &StatePaths) {
+    let path = paths.stop_request();
+    if path.symlink_metadata().is_ok_and(|m| m.is_file()) {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 impl<'a, P: Pool> Resident<'a, P> {
@@ -583,6 +610,7 @@ impl<'a, P: Pool> Resident<'a, P> {
             let now = self.clock.now();
             if let Some(humans) = self.humans.as_ref() {
                 reply(
+                    &self.paths,
                     &humans.desk,
                     &humans.facts,
                     &mut self.conn,
@@ -618,6 +646,7 @@ impl<'a, P: Pool> Resident<'a, P> {
             let now = self.clock.now();
             if let Some(humans) = self.humans.as_ref() {
                 reply(
+                    &self.paths,
                     &humans.desk,
                     &humans.facts,
                     &mut self.conn,
@@ -773,10 +802,7 @@ impl<'a, P: Pool> Resident<'a, P> {
         if self.stopping {
             return Ok(if self.running.is_empty() {
                 if stopped {
-                    let path = self.paths.stop_request();
-                    if path.symlink_metadata().is_ok_and(|m| m.is_file()) {
-                        let _ = std::fs::remove_file(path);
-                    }
+                    remove_stop_request(&self.paths);
                 }
                 Step::Stopped
             } else {
@@ -1078,6 +1104,7 @@ impl<'a, P: Pool> Resident<'a, P> {
             self.places.set_mode(config.mode);
             runtime::validate_environment(&self.conn, &self.git, card, &config)?;
             let mut answering = self.humans.as_ref().map(|h| Answering {
+                paths: &self.paths,
                 desk: &h.desk,
                 facts: &h.facts,
                 clock: self.clock,
@@ -1134,6 +1161,7 @@ impl<'a, P: Pool> Resident<'a, P> {
         // People are answered during the preflight and the baseline run. Workers may be
         // running: a stop answered now reaches them at the next step.
         let mut answering = self.humans.as_ref().map(|h| Answering {
+            paths: &self.paths,
             desk: &h.desk,
             facts: &h.facts,
             clock: self.clock,
