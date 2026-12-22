@@ -492,12 +492,21 @@ impl<'a> Engine<'a> {
     fn hold_orphans(&mut self, target: Option<&str>, cards: &[Card]) -> Result<bool> {
         let mut held = false;
         for c in cards {
-            if !matches!(c.state, CardState::Waiting | CardState::Ready)
-                || target.is_some_and(|id| c.id != id)
-            {
+            if target.is_some_and(|id| c.id != id) {
                 continue;
             }
-            let Some(gone) = rules::cancelled_dependency(c, cards) else {
+            let gone = match c.state {
+                CardState::Waiting | CardState::Ready => rules::cancelled_dependency(c, cards),
+                // Started before the dependency was undone and skipped. The merge queue asks
+                // only about `depends_on`, and would pass over it for good.
+                CardState::Queued => c.spec.depends_on.iter().map(String::as_str).find(|id| {
+                    cards
+                        .iter()
+                        .any(|dep| dep.id == *id && dep.state == CardState::Cancelled)
+                }),
+                _ => None,
+            };
+            let Some(gone) = gone else {
                 continue;
             };
             if read::get_goal(self.conn, &c.goal_id)?.is_none_or(|g| g.state != "active") {
