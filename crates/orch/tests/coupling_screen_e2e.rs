@@ -62,9 +62,15 @@ worker)
   *'WRITE-ADD-TEST'*) kind=add-test; mkdir -p tests; echo '# needs src/notes/add.py' > tests/test_add_test.py
     case "$prompt" in *'mind the empty note'*) echo '# an empty note' >> tests/test_add_test.py;; esac;;
   *'WRITE-WHOLE-TEST'*) kind=whole-test; mkdir -p tests; echo '# needs src/notes/add.py' > tests/test_whole_test.py;;
+  *'WRITE-SIDE-TEST'*) kind=side-test; mkdir -p tests; echo '# needs src/notes/side.py' > tests/test_side_test.py;;
+  *'BUILD-SIDE'*) kind=side; mkdir -p src/notes; echo 'print("side")' > src/notes/side.py;;
   *'BUILD-ADD'*) kind=build; mkdir -p src/notes; echo 'print("added")' > src/notes/add.py;;
   esac
-  answer='{"status":"done","claims":{"done":"wrote it","remaining":"","caution":"","ruled_out":[]}}';;
+  answer='{"status":"done","claims":{"done":"wrote it","remaining":"","caution":"","ruled_out":[]}}'
+  if [ -f "@ROOT@/ran/blocks-$kind" ]; then
+    rm -rf src
+    answer='{"status":"blocked","blocked_reason":"missing_env","claims":{"done":"","remaining":"needs a key","caution":"","ruled_out":[]}}'
+  fi;;
 esac
 echo "$kind" >> '@ROOT@/ran/calls'
 printf '%s\n' "$prompt" > "@ROOT@/ran/prompt-$kind"
@@ -76,6 +82,7 @@ printf '{"type":"result","subtype":"success","is_error":false,"structured_output
 const PYTHON: &str = r##"#!/bin/sh
 if [ "$1" = "-I" ]; then printf 'os sys\n'; exit 0; fi
 if [ "$1" = "-m" ] && [ "$2" = "notes" ]; then
+  if [ "$3" = "--bad" ]; then echo 'unknown option --bad'; exit 2; fi
   [ -f src/notes/add.py ] || exit 1
   echo added; exit 0
 fi
@@ -133,17 +140,20 @@ fn design() -> String {
             {"milestone": "M3", "goal": "Everything", "proofs": [{
                 "path": "success", "argv": ["python", "-m", "notes"], "stdin": null,
                 "exit_code": 0, "stdout_contains": ["added"],
+            }, {
+                "path": "error", "argv": ["python", "-m", "notes", "--bad"], "stdin": null,
+                "exit_code": 2, "stdout_contains": ["unknown option"],
             }]},
         ],
     })
     .to_string()
 }
 
-fn cards() -> String {
+fn cards(side: bool) -> String {
     let card = |slug: &str, kind: &str, milestone: &str, test: &str, does: &str, after: &[&str]| {
         let file = format!("tests/test_{}.py", test.replace('-', "_"));
         let owns = if kind == "build" {
-            "src/notes/add.py".to_owned()
+            format!("src/notes/{slug}.py")
         } else {
             file.clone()
         };
@@ -154,12 +164,38 @@ fn cards() -> String {
             "end_to_end": slug == "whole-test", "size": "small", "context_files": [],
         })
     };
-    serde_json::json!({"cards": [
+    let mut cards = vec![
         card("add-test", "test", "M1", "add-test", "WRITE-ADD-TEST", &[]),
         card("add", "build", "M1", "add-test", "BUILD-ADD", &["add-test"]),
-        card("whole-test", "test", "M3", "whole-test", "WRITE-WHOLE-TEST", &["add"]),
-    ]})
-    .to_string()
+        card(
+            "whole-test",
+            "test",
+            "M3",
+            "whole-test",
+            "WRITE-WHOLE-TEST",
+            &["add"],
+        ),
+    ];
+    if side {
+        // Nothing waits on these two, and they wait on none of the others.
+        cards.push(card(
+            "side-test",
+            "test",
+            "M2",
+            "side-test",
+            "WRITE-SIDE-TEST",
+            &[],
+        ));
+        cards.push(card(
+            "side",
+            "build",
+            "M2",
+            "side-test",
+            "BUILD-SIDE",
+            &["side-test"],
+        ));
+    }
+    serde_json::json!({ "cards": cards }).to_string()
 }
 
 /// What a terminal of this size shows after `bytes`: the cursor moves, erasing and printing
@@ -236,6 +272,20 @@ struct Home(PathBuf);
 impl Home {
     /// A machine with both scripts and a repository of one commit.
     fn new() -> Self {
+        Self::with(&cards(false))
+    }
+
+    /// The same machine in a folder with nothing in it, not even a repository.
+    fn empty() -> Self {
+        let home = Self::new();
+        let python = fs::read_to_string(home.0.join("work/.venv/bin/python")).unwrap();
+        script(&home.0.join("bin/python3"), &python);
+        fs::remove_dir_all(home.0.join("work")).unwrap();
+        fs::create_dir(home.0.join("work")).unwrap();
+        home
+    }
+
+    fn with(cards: &str) -> Self {
         let id = RandomState::new().hash_one(());
         // Under /tmp: a socket path must stay short on macOS.
         let root = Path::new("/tmp").join(format!("orch-screen-{id:016x}"));
@@ -251,7 +301,7 @@ impl Home {
         }
         let claude = CLAUDE
             .replace("@DESIGN@", &design())
-            .replace("@CARDS@", &cards())
+            .replace("@CARDS@", cards)
             .replace("@ROOT@", at);
         script(&home.0.join("bin/claude"), &claude);
         let python = home.0.join("work/.venv/bin/python");
@@ -289,6 +339,7 @@ impl Home {
             .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
             .env("SHELL", "/bin/sh")
             .env("TERM", "xterm-256color")
+            .env("LANG", "ko_KR.UTF-8")
             .env("ORCH_TEST_IDLE_HOST", "1")
             .current_dir(self.0.join("work"))
             .stdin(Stdio::null());
@@ -471,7 +522,11 @@ impl Screen<'_> {
             if Instant::now() >= deadline {
                 self.fails(next, &page);
             }
-            let refused = ["ui.operate.result.changed", "ui.operate.offline"];
+            let refused = [
+                "ui.operate.result.changed",
+                "ui.operate.offline",
+                "ui.operate.loading",
+            ];
             if refused.iter().any(|key| has(&page, key)) {
                 self.press(key);
             }
@@ -482,7 +537,8 @@ impl Screen<'_> {
     /// The completion briefing, which opens by itself unless a person is on another page.
     #[track_caller]
     fn briefed(&mut self) {
-        let (ready, open) = ("ui.operate.wait.finish", "ui.operate.proofs");
+        // The preview of M1 on the running page speaks of proofs too.
+        let (ready, open) = ("ui.operate.wait.finish", "ui.operate.finish.results");
         let page = self.until(ready, |p| has(p, ready) || has(p, open));
         if !has(&page, open) {
             self.goes("g", open);
@@ -609,13 +665,13 @@ impl Home {
     }
 
     /// The first screen with its first goal at the blueprint.
-    fn blueprint(&self) -> Screen<'_> {
+    fn blueprint(&self, asked: &str) -> Screen<'_> {
         let mut orch = self.orch();
         orch.until("the CLI", |page| page.contains("2.1.337"));
         orch.types("\r");
         orch.opens();
         orch.goes("/", "ui.operate.new.ask");
-        orch.types("a notes command");
+        orch.types(asked);
         orch.goes("\r", "Where do notes live?");
         orch.goes("1", "ui.operate.answered");
         orch.goes("\r", "Keep short notes");
@@ -624,7 +680,11 @@ impl Home {
 
     /// The same goal with its cards running.
     fn running(&self) -> Screen<'_> {
-        let mut orch = self.blueprint();
+        self.running_a("a notes command")
+    }
+
+    fn running_a(&self, asked: &str) -> Screen<'_> {
+        let mut orch = self.blueprint(asked);
         // A second Enter of a nervous hand approves nothing twice.
         orch.goes("\r\r", "ui.operate.run.cards_now");
         orch
@@ -662,6 +722,24 @@ fn a_goal_goes_from_a_sentence_to_its_landing_and_back_on_the_real_screen() {
     let mut orch = home.running();
     orch.briefed();
     assert_eq!(home.calls(), CALLS);
+    // The briefing shows the success and the error path, and all that a proof printed.
+    let page = orch.page();
+    for proof in ["python -m notes ", "python -m notes --bad "] {
+        assert!(page.contains(proof), "{page}");
+    }
+    // Three builds and three judgements of the same size.
+    let share = fixed(
+        include_str!("../../orch-tui/locales/ko.toml"),
+        "ui.operate.finish.share.actual",
+    );
+    assert!(page.contains(&format!("{share} 50%")), "{page}");
+    orch.press("\u{1b}[B");
+    let text = orch.goes("\r", "ui.operate.finish.full_text");
+    let whole = |p: &str| p.contains("unknown option --bad") && p.contains("[exit 2]");
+    if !whole(&text) {
+        orch.until("the whole text", whole);
+    }
+    orch.goes("\u{1b}", "ui.operate.finish.results");
     // The answer and what was confirmed reach the planner and the judge.
     assert!(home.prompt("design").contains("A file"));
     let first = home.git(&["rev-parse", "main"]);
@@ -897,7 +975,7 @@ fn a_card_held_after_three_strikes_goes_on_with_a_hint() {
 #[test]
 fn a_cancelled_goal_makes_no_card() {
     let home = Home::new();
-    let mut orch = home.blueprint();
+    let mut orch = home.blueprint("a notes command");
     orch.goes("c", "ui.operate.keys.dialog");
     // Going back cancels nothing.
     orch.goes("\u{1b}", "ui.operate.keys.blueprint");
@@ -908,4 +986,82 @@ fn a_cancelled_goal_makes_no_card() {
     orch.leaves_unasked();
     assert_eq!(home.calls(), ["questions", "design"]);
     assert_eq!(home.git(&["branch", "--format=%(refname:short)"]), "main\n");
+}
+
+/// A worker that says what it lacks holds its own card, without a strike; the others go on.
+#[test]
+fn a_blocked_card_is_held_alone_and_goes_on_once_a_person_says_so() {
+    let home = Home::with(&cards(true));
+    home.mark("blocks-build");
+    let mut orch = home.running();
+    // `add-test` and both of the independent cards are through; `whole-test` waits for `add`.
+    home.until("the others", |s| {
+        s["goals"][0]["held"] == 1 && s["goals"][0]["cards_merged"] == 2
+    });
+    let mut others = home.calls().split_off(3);
+    others.sort_unstable();
+    let through = [
+        "add-test",
+        "build",
+        "judge",
+        "judge",
+        "judge",
+        "side",
+        "side-test",
+    ];
+    assert_eq!(others, through);
+    let page = orch.goes("\r", "action.hold_retry_hint.label");
+    let lacks = fixed(
+        include_str!("../../orch-tui/locales/ko.toml"),
+        "diagnosis.blocked.missing_env",
+    );
+    assert!(page.contains(&lacks.replace("{attempt}", "1")), "{page}");
+
+    home.unmark("blocks-build");
+    orch.goes("1", "ui.operate.ask.hint");
+    orch.types("the key is there now");
+    orch.goes("\r", "ui.operate.keys.dialog");
+    orch.press("\r");
+    orch.briefed();
+    assert!(home.prompt("build").contains("the key is there now"));
+    assert_eq!(
+        home.calls()[10..],
+        ["build", "judge", "whole-test", "judge"]
+    );
+    assert_eq!(home.status()["goals"][0]["cards_merged"], 5);
+}
+
+/// Nothing is there yet: orch makes the repository, and its own first commit.
+#[test]
+fn a_goal_starts_in_an_empty_folder() {
+    let home = Home::empty();
+    let mut orch = home.running_a("a notes demo");
+    orch.briefed();
+    assert_eq!(home.calls(), CALLS);
+    let status = home.status();
+    assert_eq!(status["goals"][0]["playbook"], "prototype");
+    assert_eq!(status["goals"][0]["cards_merged"], 3);
+    // The person's branch holds the first commit alone until they say where the result goes.
+    assert_eq!(home.git(&["rev-list", "--count", "main"]), "1\n");
+    assert_eq!(home.git(&["status", "--porcelain"]), "");
+    assert!(!home.0.join("work/src").exists());
+}
+
+/// `s` at the question on the way out stops the worker that runs.
+#[test]
+fn leaving_can_stop_everything_while_a_worker_runs() {
+    let home = Home::new();
+    home.mark("hold-build");
+    let mut orch = home.running();
+    home.called("build");
+    orch.press("q");
+    let asked = ko("leave_ask");
+    orch.until("the question", |_| orch.said(&asked) == 1);
+    orch.types("s\r");
+    // The worker would wait for ever: the manager ends only because it ended the worker.
+    home.until("the stop", |s| s["engine"]["state"] == "offline");
+    // Not before: `script` can pass on the end of its input ahead of the keys.
+    orch.ends();
+    assert_eq!(home.status()["engine"]["stops"][0]["scope"], "all");
+    assert_eq!(home.calls(), CALLS[..6]);
 }
