@@ -59,12 +59,11 @@ fn printf_format(text: &str) -> String {
     let mut out = String::new();
     for (at, c) in text.char_indices() {
         match c {
-            '\\' => out.push_str("\\\\"),
             '%' => out.push_str("%%"),
             '\n' => out.push_str("\\n"),
-            // A quote would end the quoting, `!` expands history where a person types, and a
-            // leading `-` reads as an option.
-            c if drawn(c) && !matches!(c, '\'' | '!') && (at, c) != (0, '-') => out.push(c),
+            // A quote would end the quoting, fish reads two backslashes inside it as one, `!`
+            // expands history where a person types, and a leading `-` reads as an option.
+            c if drawn(c) && !matches!(c, '\'' | '\\' | '!') && (at, c) != (0, '-') => out.push(c),
             c => {
                 for byte in c.encode_utf8(&mut [0; 4]).bytes() {
                     let _ = write!(out, "\\{byte:03o}");
@@ -126,9 +125,12 @@ mod tests {
             "-n",
             "\tcol\r\n\u{1b}[31m\u{7}\u{7f}\0end",
             "우유 두 팩\n",
+            r#"{"text":"a\nb"}"#,
             "a\u{200b}b\u{2028}c\u{202e}d\u{9b}",
         ] {
             let pasted = line(&spec(&["cat"], &[]), Some(input));
+            // fish reads two backslashes inside single quotes as one.
+            assert!(!pasted.contains(r"\\"), "{pasted:?}");
 
             for (shell, stdout) in output(&pasted) {
                 assert_eq!(stdout, input.as_bytes(), "{shell}: {pasted:?}");
