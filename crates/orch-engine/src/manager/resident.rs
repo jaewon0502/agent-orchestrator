@@ -194,7 +194,10 @@ pub struct Resident<'a, P> {
     baseline: Option<Baseline>,
     baseline_retry: Option<f64>,
     binding_retry: BTreeMap<String, f64>,
-    stopping: bool,
+    /// It ends for good: asked to by the program, or after an error a step cannot recover from.
+    ending: bool,
+    /// A person's full stop stands. It ends the manager too, unless the person lifts it first.
+    full_stop: bool,
     /// Foreground lease loss was observed, but durably recording `paused` in SQLite failed.
     /// While set, dispatch stays blocked and subsequent `sync_lease` calls retry the pause
     /// write before advancing `facts.lease` to `LeaseState::Lost`.
@@ -418,7 +421,7 @@ impl<'a, P: Pool> Resident<'a, P> {
             return Err(Error::Invalid("an absolute Python executable is required"));
         }
         let (lock, mut conn) = runtime::lock_state(paths)?;
-        let stopping = record_stop(paths, &mut conn, clock.now())?;
+        let full_stop = record_stop(paths, &mut conn, clock.now())?;
         let git = Arc::new(runtime::registered(paths, &conn, repo)?);
         if work::get_committing(&conn, None)?
             .iter()
@@ -504,7 +507,8 @@ impl<'a, P: Pool> Resident<'a, P> {
             baseline: None,
             baseline_retry: None,
             binding_retry: BTreeMap::new(),
-            stopping,
+            ending: false,
+            full_stop,
             lease_loss_pause_pending: false,
             unwatched_since: None,
             undo_landing_retry_after,
@@ -904,20 +908,28 @@ impl<'a, P: Pool> Resident<'a, P> {
         }
         let now = self.clock.now();
         let since = *self.unwatched_since.get_or_insert(now);
-        self.stopping |= now - since >= UNWATCHED_END;
+        self.ending |= now - since >= UNWATCHED_END;
         Ok(())
     }
 
     /// Stop admitting work and finish collecting already issued claims.
     pub fn request_stop(&mut self) {
-        self.stopping = true;
+        self.ending = true;
     }
 
-    /// Whether the manager has stopped admitting work, after a stop request or an
-    /// error that [`Self::step`] does not recover from.
+    /// Whether the manager has stopped admitting work, after a stop request that still
+    /// stands or an error that [`Self::step`] does not recover from.
     #[must_use]
     pub fn stopping(&self) -> bool {
-        self.stopping
+        self.ending || self.full_stop
+    }
+
+    /// Whether a person lifted the full stop this manager was about to end on.
+    fn lifted(&self) -> bool {
+        !self.ending
+            && !runtime::pending_stop(&self.paths)
+            && read::active_stops(&self.conn)
+                .is_ok_and(|stops| stops.iter().all(|s| s.scope != "all"))
     }
 
     /// Collect every available completion and advance the next eligible card.
@@ -931,9 +943,9 @@ impl<'a, P: Pool> Resident<'a, P> {
     /// be drained.
     pub fn step(&mut self, judge: &mut dyn LiveJudge) -> Result<Step> {
         self.answer_waiting();
-        let result = self.tick(judge);
+        let mut result = self.tick(judge);
         if result.as_ref().is_err_and(|e| !recoverable(e)) {
-            self.stopping = true;
+            self.ending = true;
         }
         if matches!(result, Ok(Step::Progress)) {
             // Checks of finished cards go on while the queue is paused.
@@ -945,6 +957,11 @@ impl<'a, P: Pool> Resident<'a, P> {
         // Asked during the step: answered now, before an executable whose manager stopped
         // ends and takes the socket with it.
         self.answer_waiting();
+        // The person who just heard that the stop is lifted keeps the manager.
+        if matches!(result, Ok(Step::Stopped)) && self.lifted() {
+            self.full_stop = false;
+            result = Ok(Step::Idle);
+        }
         self.publish();
         result
     }
@@ -960,9 +977,9 @@ impl<'a, P: Pool> Resident<'a, P> {
                 runtime::pending_stop(&self.paths),
             )
         };
-        let full_stop = stopped.as_ref().is_ok_and(|&s| s) || pending;
-        self.stopping |= full_stop;
-        if full_stop {
+        // A stop lifted while its workers still end lets the manager go on (§11.2).
+        self.full_stop = pending || *stopped.as_ref().unwrap_or(&self.full_stop);
+        if self.full_stop {
             // A full stop ends every worker before collecting completions, so an
             // attempt aborted on the stop file is finished as superseded/stopped
             // rather than counted as an infrastructure failure.
@@ -981,7 +998,7 @@ impl<'a, P: Pool> Resident<'a, P> {
         let stopped = stopped? || collect_stopped;
         write_heartbeat(&self.paths.heartbeat(), std::process::id(), now)
             .map_err(|_| Error::Invalid("cannot write manager heartbeat"))?;
-        if self.stopping {
+        if self.stopping() {
             self.planning.cancel();
             self.proofs.cancel();
             self.plan(false)?;
@@ -1252,10 +1269,10 @@ impl<'a, P: Pool> Resident<'a, P> {
         while let Some(done) = self.pool.try_join() {
             // A stop file may arrive while draining completions; persist it and
             // mark every running claim before applying an abort as infra.
-            if !self.stopping && runtime::pending_stop(&self.paths) {
+            if !self.stopping() && runtime::pending_stop(&self.paths) {
                 match record_stop(&self.paths, &mut self.conn, self.clock.now()) {
                     Ok(true) => {
-                        self.stopping = true;
+                        self.full_stop = true;
                         recorded_stop = true;
                         self.mark_full_stop();
                     }
@@ -1588,7 +1605,7 @@ impl<'a, P: Pool> Resident<'a, P> {
                 Err(WorkerFailure::Transient) if runtime::pending_stop(&self.paths) => {
                     self.places.gate.record_ended(&id);
                     if record_stop(&self.paths, &mut self.conn, self.clock.now())? {
-                        self.stopping = true;
+                        self.full_stop = true;
                         self.mark_full_stop();
                     }
                     running.claim.request_stop(StopKind::All);
