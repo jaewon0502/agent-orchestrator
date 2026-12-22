@@ -17,13 +17,13 @@ use serde_json::{Value, json};
 
 use super::codec::{self, card_from_row, goal_from_row, spec_to_value};
 use super::ports::{Checker, Clock, Judge, Ports, Worker};
-use super::{CommitError, rules};
+use super::{CommitError, holds, rules};
 use crate::acceptance::{self, Pin, PinError};
 use crate::events::{self, EmitError, Level};
 use crate::gitops::{Canonical, CanonicalError, glob_text};
 use crate::intake::{self, IntakeInput, IntakeResult, LineageInfo};
 use crate::mergeq::{CandidateError, MAIN_REF};
-use crate::model::{Card, CardKind, CardSpec, CardState, GoalState, kind_str};
+use crate::model::{Card, CardKind, CardSpec, CardState, GoalState, HoldKind, kind_str};
 use crate::router::Offering;
 
 pub(super) const LOCK: Duration = Duration::from_secs(2);
@@ -481,7 +481,7 @@ impl<'a> Engine<'a> {
             self.sweep_kept_worktrees(false)?;
         }
         let cards = self.cards()?;
-        let mut advanced = false;
+        let mut advanced = self.hold_orphans(target, &cards)?;
         for c in cards.iter().filter(|c| c.state == CardState::Waiting) {
             if target.is_none_or(|id| c.id == id)
                 && self.due(&c.id)
@@ -495,6 +495,36 @@ impl<'a> Engine<'a> {
             }
         }
         Ok(advanced)
+    }
+
+    /// Hand a card that waits on a skipped card to the person: it would wait forever, and
+    /// what it should do without that work is not the manager's call (§25.5).
+    fn hold_orphans(&mut self, target: Option<&str>, cards: &[Card]) -> Result<bool> {
+        let mut held = false;
+        for c in cards {
+            if !matches!(c.state, CardState::Waiting | CardState::Ready)
+                || target.is_some_and(|id| c.id != id)
+            {
+                continue;
+            }
+            let Some(gone) = rules::cancelled_dependency(c, cards) else {
+                continue;
+            };
+            if read::get_goal(self.conn, &c.goal_id)?.is_none_or(|g| g.state != "active") {
+                continue;
+            }
+            let why = format!(
+                "depends on {gone}, which was skipped and will never merge; skip this card \
+                 too, or edit what it depends on"
+            );
+            let facts = json!({ "blocker": rules::DEPENDENCY_CANCELLED, "card": gone });
+            let now = self.now();
+            write(self.conn, |tx| {
+                holds::hold(tx, c, HoldKind::Blocked, &why, None, Some(&facts), now)
+            })?;
+            held = true;
+        }
+        Ok(held)
     }
 
     /// Return both AP(T) (excluded from patch identity) and the build's own

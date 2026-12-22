@@ -552,6 +552,10 @@ pub fn accept_replan(
                 return Err(StoreError::Invalid(reason));
             }
         };
+        if let Err(reason) = rewire_dependents(tx, &card, &created_ids, now)? {
+            invalid_err = Some(reason);
+            return Err(StoreError::Invalid(reason));
+        }
         kv_set(
             tx,
             &replan_kv_key(card_id),
@@ -1093,6 +1097,80 @@ fn next_unique_lineage_id(tx: &Transaction<'_>) -> Result<String, StoreError> {
     }
 }
 
+/// Move the cards that waited on a replaced card onto its replacements, all of them: which
+/// one carries the part a dependent needs is not known. A build bound to the replaced card
+/// as its test card is left alone, and held for the person (`Engine::hold_orphans`).
+fn rewire_dependents(
+    tx: &Transaction<'_>,
+    replaced: &orch_store::read::CardRow,
+    replacements: &[String],
+    now: f64,
+) -> Result<Result<(), &'static str>, StoreError> {
+    let mut before_replacements = HashSet::new();
+    let mut stack = replacements.to_vec();
+    while let Some(node) = stack.pop() {
+        for next in read::card_dependencies(tx, &node)? {
+            if before_replacements.insert(next.clone()) {
+                stack.push(next);
+            }
+        }
+    }
+    let goal_cards = read::list_cards(
+        tx,
+        read::CardFilter {
+            goal_id: Some(&replaced.goal_id),
+            ..read::CardFilter::default()
+        },
+    )?;
+    for dependent in goal_cards {
+        if matches!(dependent.state.as_str(), "merged" | "cancelled") || dependent.id == replaced.id
+        {
+            continue;
+        }
+        let old = read::card_dependencies(tx, &dependent.id)?;
+        if !old.contains(&replaced.id) {
+            continue;
+        }
+        if before_replacements.contains(&dependent.id) {
+            return Ok(Err(
+                "replacement cards wait on a card that waits on the replaced one",
+            ));
+        }
+        let mut deps: Vec<String> = Vec::with_capacity(old.len() + replacements.len());
+        for dep in old {
+            let moved = if dep == replaced.id {
+                replacements.to_vec()
+            } else {
+                vec![dep]
+            };
+            for id in moved {
+                if !deps.contains(&id) {
+                    deps.push(id);
+                }
+            }
+        }
+        let mut spec = dependent.spec.clone();
+        if let Value::Object(map) = &mut spec {
+            map.insert("depends_on".to_owned(), json!(deps));
+        }
+        let encoded = serde_json::to_string(&spec)
+            .map_err(|_| StoreError::Invalid("failed to encode spec"))?;
+        tx.execute(
+            "UPDATE cards SET spec = ?1, state = CASE WHEN state = 'ready' THEN 'waiting' \
+             ELSE state END, updated_at = ?2 WHERE id = ?3",
+            (&encoded, now, &dependent.id),
+        )?;
+        tx.execute("DELETE FROM card_deps WHERE card_id = ?1", [&dependent.id])?;
+        for dep in &deps {
+            tx.execute(
+                "INSERT INTO card_deps (card_id, depends_on) VALUES (?1, ?2)",
+                (&dependent.id, dep),
+            )?;
+        }
+    }
+    Ok(Ok(()))
+}
+
 fn materialize_replan_cards(
     tx: &Transaction<'_>,
     replaced: &orch_store::read::CardRow,
@@ -1394,6 +1472,169 @@ mod tests {
         (dir, conn)
     }
 
+    /// A validated two-card premise replan on the held card C00014. `first_deps` are the
+    /// dependencies of its first replacement card.
+    fn attach_two_card_replan(conn: &mut Connection, first_deps: &[&str]) {
+        let sample_eta = orch_contract::EtaEstimate {
+            stage: "replan".into(),
+            elapsed_s: 0,
+            min_s: Some(60),
+            max_s: Some(120),
+            tier: Some(orch_contract::EstimateTier::Short),
+            provisional: true,
+            overrun_reason: None,
+            from_history: false,
+        };
+        let premise_report = PremiseReport {
+            card_id: "C00014".into(),
+            attempt_id: "A00001".into(),
+            premise: orch_contract::DisplayText::new(
+                "Auth middleware expects 401 contract",
+                orch_contract::TextOrigin::Model,
+            ),
+            evidence: orch_contract::DisplayText::new(
+                "Two consecutive failures on missing 401 handler",
+                orch_contract::TextOrigin::Model,
+            ),
+            proposal: orch_contract::DisplayText::new(
+                "Split into auth contract card and verification test card",
+                orch_contract::TextOrigin::Model,
+            ),
+            reviewer: None,
+            replan: Some(PlanPreview {
+                cards: vec![
+                    orch_contract::PlanCard {
+                        card_id: None,
+                        slug: "auth-contract".into(),
+                        title: orch_contract::DisplayText::new(
+                            "Define 401 contract",
+                            orch_contract::TextOrigin::Model,
+                        ),
+                        kind: crate::model::CardKind::Build,
+                        milestone: orch_contract::Milestone::M1,
+                        zone_id: Some("z-auth".into()),
+                        depends_on: first_deps.iter().map(|d| (*d).to_owned()).collect(),
+                        playbook: orch_contract::PlaybookKind::Feature,
+                        arena: false,
+                    },
+                    orch_contract::PlanCard {
+                        card_id: None,
+                        slug: "auth-tests".into(),
+                        title: orch_contract::DisplayText::new(
+                            "Verify 401 tests",
+                            orch_contract::TextOrigin::Model,
+                        ),
+                        kind: crate::model::CardKind::Test,
+                        milestone: orch_contract::Milestone::M1,
+                        zone_id: Some("z-auth".into()),
+                        depends_on: vec!["auth-contract".into()],
+                        playbook: orch_contract::PlaybookKind::Feature,
+                        arena: false,
+                    },
+                ],
+                review_rounds: 1,
+                violations: Vec::new(),
+                m1_eta: sample_eta.clone(),
+                total_eta: sample_eta,
+                limit_safety: orch_contract::LimitSafety::MaySpillApi,
+            }),
+            weakens_acceptance: false,
+        };
+        let premise_json = serde_json::to_string(&premise_report).unwrap();
+        orch_store::write(conn, |tx| {
+            insert_replan_test_blueprint(
+                tx,
+                "G1",
+                1,
+                "sha256:bp-auth-v1",
+                vec![("z-auth", vec!["src/auth/**"])],
+                Some(NOW - 50.0),
+            )?;
+            tx.execute(
+                "INSERT INTO attempts \
+                 (id, card_id, lineage_id, role, offering_id, host_id, base_sha, start_tree, \
+                  started_at, mode, premise_json) \
+                 VALUES ('A00001', 'C00014', 'L1', 'build', 'offering-b', 'local', \
+                         '1111111111111111111111111111111111111111', \
+                         '2222222222222222222222222222222222222222', ?1, 'premise_review', ?2)",
+                (NOW - 5.0, &premise_json),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// A card of goal G1 that waits on the held card.
+    fn insert_dependent(conn: &mut Connection) {
+        orch_store::write(conn, |tx| {
+            work::insert_lineage(tx, "L9", "R1", &[], &[], NOW - 40.0)?;
+            let mut spec = crate::model::CardSpec::new(
+                "after-401",
+                crate::model::CardKind::Chore,
+                "After the 401 fix",
+                "Document it.",
+            );
+            spec.depends_on = vec!["C00014".into()];
+            let spec = crate::manager::codec::spec_to_value(&spec);
+            let depends_on = ["C00014".to_owned()];
+            work::insert_cards(
+                tx,
+                &[work::NewCard {
+                    id: "C00090",
+                    goal_id: "G1",
+                    repo_id: "R1",
+                    lineage_id: "L9",
+                    slug: "after-401",
+                    kind: "chore",
+                    spec: &spec,
+                    depends_on: &depends_on,
+                    state: "waiting",
+                    acceptance_ref: None,
+                    acceptance_hashes: &[],
+                    hold_reason: None,
+                    hold_kind: None,
+                    created_at: Some(NOW - 40.0),
+                }],
+                NOW - 40.0,
+            )
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn an_accepted_replan_moves_the_dependents_onto_the_replacement_cards() {
+        let (_dir, mut conn) = setup_held_db();
+        insert_dependent(&mut conn);
+        attach_two_card_replan(&mut conn, &[]);
+        accept_replan(&mut conn, "C00014", NOW).unwrap();
+        let cards = read::list_cards(&conn, read::CardFilter::default()).unwrap();
+        let replacements: Vec<String> = ["auth-contract", "auth-tests"]
+            .iter()
+            .map(|slug| cards.iter().find(|c| c.slug == *slug).unwrap().id.clone())
+            .collect();
+        let dependent = read::get_card(&conn, "C00090").unwrap().unwrap();
+        assert_eq!(dependent.state, "waiting");
+        assert_eq!(dependent.spec["depends_on"], json!(replacements));
+        assert_eq!(
+            read::card_dependencies(&conn, "C00090").unwrap(),
+            replacements
+        );
+    }
+
+    /// Rewiring such a dependent would leave the two cards waiting on each other.
+    #[test]
+    fn a_replan_that_waits_on_a_dependent_of_the_replaced_card_is_refused() {
+        let (_dir, mut conn) = setup_held_db();
+        insert_dependent(&mut conn);
+        attach_two_card_replan(&mut conn, &["after-401"]);
+        assert!(matches!(
+            accept_replan(&mut conn, "C00014", NOW),
+            Err(HoldActionError::Invalid(_))
+        ));
+        let card = read::get_card(&conn, "C00014").unwrap().unwrap();
+        assert_eq!(card.state, "held");
+    }
+
     #[test]
     fn retry_with_hint_stores_cleaned_hint_resets_strikes_and_returns_stale_if_repeated() {
         let (_dir, mut conn) = setup_held_db();
@@ -1602,93 +1843,7 @@ mod tests {
         assert_eq!(l1_unchanged.strikes, 3);
 
         // Attach a validated 2-card premise replan to an attempt on C00014 and accept it.
-        let sample_eta = orch_contract::EtaEstimate {
-            stage: "replan".into(),
-            elapsed_s: 0,
-            min_s: Some(60),
-            max_s: Some(120),
-            tier: Some(orch_contract::EstimateTier::Short),
-            provisional: true,
-            overrun_reason: None,
-            from_history: false,
-        };
-        let premise_report = PremiseReport {
-            card_id: "C00014".into(),
-            attempt_id: "A00001".into(),
-            premise: orch_contract::DisplayText::new(
-                "Auth middleware expects 401 contract",
-                orch_contract::TextOrigin::Model,
-            ),
-            evidence: orch_contract::DisplayText::new(
-                "Two consecutive failures on missing 401 handler",
-                orch_contract::TextOrigin::Model,
-            ),
-            proposal: orch_contract::DisplayText::new(
-                "Split into auth contract card and verification test card",
-                orch_contract::TextOrigin::Model,
-            ),
-            reviewer: None,
-            replan: Some(PlanPreview {
-                cards: vec![
-                    orch_contract::PlanCard {
-                        card_id: None,
-                        slug: "auth-contract".into(),
-                        title: orch_contract::DisplayText::new(
-                            "Define 401 contract",
-                            orch_contract::TextOrigin::Model,
-                        ),
-                        kind: crate::model::CardKind::Build,
-                        milestone: orch_contract::Milestone::M1,
-                        zone_id: Some("z-auth".into()),
-                        depends_on: Vec::new(),
-                        playbook: orch_contract::PlaybookKind::Feature,
-                        arena: false,
-                    },
-                    orch_contract::PlanCard {
-                        card_id: None,
-                        slug: "auth-tests".into(),
-                        title: orch_contract::DisplayText::new(
-                            "Verify 401 tests",
-                            orch_contract::TextOrigin::Model,
-                        ),
-                        kind: crate::model::CardKind::Test,
-                        milestone: orch_contract::Milestone::M1,
-                        zone_id: Some("z-auth".into()),
-                        depends_on: vec!["auth-contract".into()],
-                        playbook: orch_contract::PlaybookKind::Feature,
-                        arena: false,
-                    },
-                ],
-                review_rounds: 1,
-                violations: Vec::new(),
-                m1_eta: sample_eta.clone(),
-                total_eta: sample_eta,
-                limit_safety: orch_contract::LimitSafety::MaySpillApi,
-            }),
-            weakens_acceptance: false,
-        };
-        let premise_json = serde_json::to_string(&premise_report).unwrap();
-        orch_store::write(&mut c2, |tx| {
-            insert_replan_test_blueprint(
-                tx,
-                "G1",
-                1,
-                "sha256:bp-auth-v1",
-                vec![("z-auth", vec!["src/auth/**"])],
-                Some(NOW - 50.0),
-            )?;
-            tx.execute(
-                "INSERT INTO attempts \
-                 (id, card_id, lineage_id, role, offering_id, host_id, base_sha, start_tree, \
-                  started_at, mode, premise_json) \
-                 VALUES ('A00001', 'C00014', 'L1', 'build', 'offering-b', 'local', \
-                         '1111111111111111111111111111111111111111', \
-                         '2222222222222222222222222222222222222222', ?1, 'premise_review', ?2)",
-                (NOW - 5.0, &premise_json),
-            )?;
-            Ok(())
-        })
-        .unwrap();
+        attach_two_card_replan(&mut c2, &[]);
 
         assert_eq!(
             accept_replan(&mut c2, "C00014", NOW).unwrap(),

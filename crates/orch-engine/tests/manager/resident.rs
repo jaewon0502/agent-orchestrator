@@ -3749,3 +3749,41 @@ fn a_drift_disable_lasts_only_as_long_as_the_pinned_cli_version() {
     assert_eq!(state(&f.conn), None);
     assert_eq!(pool.starts.borrow().len(), 2, "the card runs again");
 }
+
+/// A skipped card never merges, so the cards that wait on it go to the person.
+#[test]
+fn a_skipped_cards_dependent_is_held_for_a_person() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let mut f = Registered::new();
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+    resident.step(&mut judge).unwrap();
+    assert_eq!(pool.starts.borrow()[0].work().card.id, CARD);
+    pool.finish(0, blocked());
+    resident.step(&mut judge).unwrap();
+    assert_eq!(row(&f, CARD).state, "held");
+    assert_eq!(row(&f, SIBLING).state, "waiting");
+
+    orch_engine::hold_actions::skip_card(&mut f.conn, CARD, Fixed.now()).unwrap();
+    for _ in 0..3 {
+        resident.step(&mut judge).unwrap();
+    }
+
+    let sibling = row(&f, SIBLING);
+    assert_eq!(sibling.state, "held");
+    assert_eq!(sibling.hold_kind.as_deref(), Some("blocked"));
+    let hold = read::card_hold(&f.conn, SIBLING).unwrap().unwrap();
+    assert!(hold.reason.unwrap().contains(CARD));
+    let diagnosis = orch_engine::uxview::diagnosis::load_diagnosis(&f.conn, SIBLING, None, vec![])
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        diagnosis.summary.0.key,
+        orch_contract::MessageKey::DiagnosisBlockedMissingSubtask
+    );
+}
