@@ -10,6 +10,7 @@ use sha2::{Digest, Sha256};
 use super::engine::{Engine, Error, LOCK, Result, event, key, state};
 use super::holds::{reset_answered, strike};
 use super::ports::{Review, WorkerFailure};
+use super::readiness::Place;
 use super::rules;
 use crate::acceptance::{self, PinError, PinInput};
 use crate::events::Level;
@@ -202,6 +203,71 @@ impl Engine<'_> {
         })
     }
 
+    /// The rubric's "proved by the manager" line (§8.2, DN-25), for the exact change a
+    /// passed check recorded: nothing for a change no check ran on. Criteria and the full
+    /// test are named only when a local interpreter ran them.
+    fn proved_line(&self, c: &Card, a: &AttemptRow, t: &Target) -> Result<String> {
+        let (checked, flaky): (i64, i64) = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*), COALESCE(MAX(json_extract(report, '$.flaky')), 0)
+                 FROM check_results WHERE repo_id=? AND card_id=? AND attempt_id=?
+                 AND from_tree=? AND tree=? AND purpose='attempt'
+                 AND outcome IN ('pass', 'flaky')",
+                (&c.repo_id, &c.id, &a.id, &t.from, &t.tree),
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(|_| Error::Invalid("cannot read local check evidence"))?;
+        if checked == 0 {
+            return Ok(String::new());
+        }
+        let kind = c.spec.kind;
+        let mut rules = vec!["owns_paths scope"];
+        // Plan cards may change protected, hijack and test-config files (§9.3).
+        if kind == CardKind::Plan {
+            rules.push("control files unchanged");
+        } else {
+            rules.extend([
+                "control and protected files unchanged",
+                "no import-hijack files",
+            ]);
+        }
+        rules.push("no symlinks or submodules");
+        if matches!(kind, CardKind::Build | CardKind::Chore) {
+            rules.push("acceptance test paths unchanged");
+        }
+        if kind == CardKind::Build {
+            rules.push("no test files added or changed");
+        }
+        rules.push("no secrets in known formats");
+        if let Some(local) = self
+            .local
+            .filter(|l| l.place.as_ref().is_some_and(Place::is_local))
+        {
+            if !c.spec.done_criteria.is_empty() {
+                rules.push(if kind == CardKind::Test {
+                    "the new tests fail before the implementation"
+                } else {
+                    "acceptance criteria passed"
+                });
+            }
+            if kind != CardKind::Test && local.full_test.is_some() {
+                rules.push(if flaky > 0 {
+                    "tests passing on the base still pass (mixed results excluded), skips did not grow"
+                } else {
+                    "tests passing on the base still pass, skips did not grow"
+                });
+            }
+        }
+        let mut line = format!("\n- Proved by the manager: {}", rules.join(", "));
+        if flaky > 0 {
+            line.push_str(&format!(
+                "\n- {flaky} tests gave mixed results: they do not count as passed"
+            ));
+        }
+        Ok(line)
+    }
+
     fn review(&mut self, c: &Card, cards: &[Card], a: &AttemptRow, t: &Target) -> Result<bool> {
         let prior = work::verdicts_by_patch_id(self.conn, &c.id, &t.patch_id, Some(&t.cid))?;
         // A durable test PASS survives a lock timeout or a restart before the
@@ -294,6 +360,8 @@ impl Engine<'_> {
                 return Err(Error::Invalid("missing check summary"));
             }
         }
+        let summary = format!("{summary}{}", self.proved_line(c, a, t)?);
+        let summary = summary.as_str();
         // judge.py: the judge reads the applied default rubric, and the
         // verdict records which one (control/schema.py `rubric_version`).
         let rubric = super::applied::snapshot_of(self.conn)

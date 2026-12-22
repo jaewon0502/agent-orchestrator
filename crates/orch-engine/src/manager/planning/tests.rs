@@ -1192,3 +1192,110 @@ fn a_failed_check_is_in_the_next_workers_prompt_and_a_repeat_is_named() -> Test 
     );
     Ok(())
 }
+
+struct Summaries(Vec<String>);
+
+impl crate::manager::ports::LiveJudge for Summaries {
+    fn try_judge(
+        &mut self,
+        _: Review<'_>,
+        check_summary: &str,
+    ) -> std::result::Result<Verdict, crate::manager::ports::WorkerFailure> {
+        self.0.push(check_summary.to_owned());
+        Ok(Verdict {
+            pass: true,
+            served_model: None,
+        })
+    }
+}
+
+#[test]
+fn the_judge_is_told_only_the_rules_the_checks_proved() -> Test {
+    let script = Script::default();
+    let mut room = Room::launched_with_an_answer(&script)?;
+    let git = crate::manager::runtime::registered(&room.paths, &room.db, "R1")?;
+    let told = std::cell::RefCell::new(Told {
+        tree: with_a_test_file(&git),
+        ..Told::default()
+    });
+    let offerings = [offered("one"), offered("two")];
+    let (mut worker, mut judge, mut checker) = (ToldWorker(&told), ToldJudge(&told), AllPass);
+    let judging = |db: &Connection| {
+        db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM cards WHERE state = 'judging')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )
+    };
+    for _ in 0..12 {
+        if judging(&room.db)? {
+            break;
+        }
+        Engine::new(
+            &mut room.db,
+            "R1",
+            &git,
+            &offerings,
+            crate::manager::ports::Ports {
+                worker: &mut worker,
+                checker: &mut checker,
+                judge: &mut judge,
+                clock: &room.clock,
+            },
+        )
+        .tick()?;
+    }
+    assert!(judging(&room.db)?);
+    // What a local check that passed leaves behind (no pytest in this test run).
+    let rows = room.db.execute(
+        "INSERT INTO check_results (repo_id, purpose, from_tree, tree, config_key, outcome,
+             card_id, attempt_id, checked_at)
+         SELECT c.repo_id, 'attempt', a.start_tree, a.result_tree, 'k', 'pass', c.id, a.id, 1.0
+         FROM attempts a JOIN cards c ON c.id = a.card_id WHERE c.state = 'judging'",
+        [],
+    )?;
+    assert_eq!(rows, 1);
+    let card: String =
+        room.db
+            .query_row("SELECT id FROM cards WHERE state = 'judging'", [], |row| {
+                row.get(0)
+            })?;
+    orch_store::write(&mut room.db, |tx| {
+        orch_store::write::kv_set(
+            tx,
+            &format!("card:{card}:check_summary"),
+            &json!("Checks passed."),
+            1.0,
+        )
+    })?;
+    let mut live = Summaries(Vec::new());
+    let mut engine = Engine::new(
+        &mut room.db,
+        "R1",
+        &git,
+        &offerings,
+        crate::manager::ports::Ports {
+            worker: &mut worker,
+            checker: &mut checker,
+            judge: &mut judge,
+            clock: &room.clock,
+        },
+    );
+    engine.live_judge = Some(&mut live);
+    for _ in 0..4 {
+        engine.tick()?;
+    }
+    let summary = &live.0[0];
+    assert!(
+        summary.starts_with("Checks passed.\n- Proved by the manager: "),
+        "{summary}"
+    );
+    assert!(summary.contains("owns_paths scope"), "{summary}");
+    assert!(summary.contains("no secrets in known formats"), "{summary}");
+    // No local interpreter ran, so no criteria or full test may be claimed.
+    assert!(
+        !summary.contains("acceptance criteria") && !summary.contains("passing on the base"),
+        "{summary}"
+    );
+    Ok(())
+}
