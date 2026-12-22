@@ -8,7 +8,7 @@ use orch_mock::{MockEngine, scenario_dir};
 use orch_tui::{
     i18n::ScreenText as T,
     link::{EngineLink, LinkAccess},
-    maedeup::operate::Operate,
+    maedeup::{Maedeup, operate::Operate},
 };
 use ratatui::{Terminal, backend::TestBackend};
 use serde_json::{Value, json};
@@ -373,4 +373,20 @@ fn a_reason_adds_no_decision_and_no_key_and_fits_a_narrow_screen() {
     let all: String = ko(T::StallDependency).split_whitespace().collect();
     assert!(shown.replace('│', "").contains(&all), "{shown}");
     assert!(!shown.contains("order:"));
+}
+
+#[test]
+fn a_narrow_home_keeps_the_state_before_the_reason() {
+    let data = data("ready", engine("environment:no_route"));
+    let mock = MockEngine::from_json(&data.to_string()).unwrap();
+    let mut home = Maedeup::from_snapshot(Some(mock.state()));
+    assert!(!home.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)));
+    for (width, whole) in [(60, false), (80, false), (200, true)] {
+        let mut terminal = Terminal::new(TestBackend::new(width, 60)).unwrap();
+        terminal.draw(|f| f.render_widget(&home, f.area())).unwrap();
+        let text = terminal.backend().to_string();
+        let row = text.lines().find(|l| l.contains(CARD)).expect(&text);
+        assert!(row.contains("준비됨"), "{width}: {row}");
+        assert_eq!(row.contains(ko(T::StallNoRoute)), whole, "{width}: {row}");
+    }
 }
