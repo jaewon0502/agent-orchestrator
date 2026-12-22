@@ -499,12 +499,16 @@ impl Screen<'_> {
         to.flush().unwrap();
     }
 
-    /// The screen asks where the cursor is, which a terminal answers.
+    /// Wait for the screen. One that first asks where the cursor is gets a terminal's answer.
     #[track_caller]
     fn opens(&mut self) {
         let deadline = Instant::now() + WAIT;
         while !String::from_utf8_lossy(&self.bytes()).contains("\u{1b}[6n") {
-            assert!(Instant::now() < deadline, "no screen:\n{}", self.page());
+            let page = self.page();
+            if has(&page, "ui.operate.keys.stop") {
+                return;
+            }
+            assert!(Instant::now() < deadline, "no screen:\n{page}");
             thread::sleep(Duration::from_millis(20));
         }
         self.types("\u{1b}[1;1R");
