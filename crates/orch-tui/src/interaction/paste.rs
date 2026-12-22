@@ -121,12 +121,17 @@ pub(super) fn redact_splice(text: &str, edit: Range<usize>) -> (Range<usize>, Co
     (start..end, Cow::Owned(safe))
 }
 
+/// A whole text with every recognizable credential masked.
+pub(crate) fn masked(text: &str) -> Cow<'_, str> {
+    redact_splice(text, 0..text.len()).1
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn redact(text: &str) -> Cow<'_, str> {
-        redact_splice(text, 0..text.len()).1
+        masked(text)
     }
 
     #[test]
