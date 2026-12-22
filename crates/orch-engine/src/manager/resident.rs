@@ -2430,7 +2430,7 @@ pub(super) mod tests {
             }
             // The next one starts as a new manager would.
             resident.unwatched_since = None;
-            Ok(std::mem::take(&mut resident.stopping))
+            Ok(std::mem::take(&mut resident.ending))
         };
         // G1 is active and goes on in the background; a lost screen pauses the queue.
         assert!(!ends(&mut resident, Held)?);
