@@ -1,6 +1,6 @@
 //! Opening a screenshot of the proof (DESIGN.md §25.6, §27.5). The engine checks the file and the
 //! link checks the path. Only that path is given to the system's viewer, without a shell.
-use super::{Link, LinkError, Notice, Operate, T, request_id};
+use super::{LinkError, Notice, Operate, T, request_id};
 use crate::link::ProofOpen;
 use orch_contract::{ActionStatus, ProofBundle};
 use std::{
@@ -58,20 +58,22 @@ pub(super) fn open(path: &Path) -> bool {
 }
 
 impl Operate {
-    pub(super) fn ask_picture(&mut self, bundle: Box<ProofBundle>, id: String) {
+    pub(super) fn ask_picture(&mut self, bundle: &ProofBundle, id: &str, now: Instant) {
         let Some(dir) = self.state_dir.clone() else {
             return self.tell(T::NotNow);
         };
-        let (Some(frame), Link::Live(watch)) = (&self.frame, &self.link) else {
-            return self.tell(T::Offline);
-        };
-        match watch.proof_open(frame, request_id(), dir, bundle, id) {
+        let request = request_id();
+        let asked = self.admitted(now, |watch, frame| {
+            let bundle = Box::new(bundle.clone());
+            watch.proof_open(frame, request.clone(), dir.clone(), bundle, id.to_owned())
+        });
+        match asked {
             Ok(reply) => {
                 self.picture = Some(Picture::Asked(reply));
                 self.notice = None;
             }
             Err(LinkError::ReadOnly) => self.tell(T::NoRights),
-            Err(LinkError::Offline) => self.tell(T::Offline),
+            Err(LinkError::Offline) => self.tell(self.away),
             Err(_) => self.tell(T::Changed),
         }
     }
@@ -96,7 +98,7 @@ impl Operate {
                 Ok(Err(LinkError::InvalidAction)) => self.tell(T::NotNow),
                 // Nothing was opened, so asking again is safe.
                 Ok(Err(LinkError::Offline)) | Err(TryRecvError::Disconnected) => {
-                    self.tell(T::Offline);
+                    self.tell(self.away);
                 }
                 // The engine named another file than the page shows.
                 Ok(Err(_)) => self.tell(T::LoadFailed),

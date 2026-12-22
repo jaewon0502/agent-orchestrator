@@ -67,6 +67,8 @@ static STAND_IN: Module = Module {
 struct Engine {
     mock: MockEngine,
     down: bool,
+    /// The next poll finds a heartbeat and nothing else.
+    beat: bool,
     answer: Value,
     queries: usize,
     acts: Vec<ActionRequest>,
@@ -93,7 +95,18 @@ impl EngineClient for Client {
         self.with(|e| e.mock.snapshot())?
     }
     fn events(&mut self, seq: i64) -> Result<Vec<UxEvent>, ClientError> {
-        self.with(|e| e.mock.events(seq))?
+        self.with(|e| {
+            if !std::mem::take(&mut e.beat) {
+                return e.mock.events(seq);
+            }
+            let s = e.mock.state();
+            Ok(vec![UxEvent {
+                run_id: s.run_id.clone(),
+                seq: seq + 1,
+                at: s.at + 1.0,
+                body: orch_contract::UxEventBody::Heartbeat {},
+            }])
+        })?
     }
     fn act(&mut self, request: &ActionRequest) -> Result<ActionResponse, ClientError> {
         self.with(|e| {
@@ -140,6 +153,7 @@ impl Rig {
         let engine = Arc::new(Mutex::new(Engine {
             mock,
             down: false,
+            beat: false,
             answer: json!("first"),
             queries: 0,
             acts: Vec::new(),
@@ -571,4 +585,81 @@ fn a_page_asks_for_a_decision_only_where_one_can_be_sent() {
         r.press(KeyCode::Char('g'));
         assert_eq!(r.screen.open_goal(), Some("G3"));
     }
+}
+
+impl Rig {
+    /// Let the link publish a frame that the screen has not taken in, as between its check of a
+    /// key and the request. `Rig::draw` would take it in.
+    fn outrun(&self, change: impl FnOnce(&mut Engine)) {
+        change(&mut self.engine.lock().unwrap());
+        let shown = Arc::clone(&self.screen.frame.as_ref().unwrap().snapshot);
+        let Link::Live(watch) = &self.screen.link else {
+            panic!("no connection");
+        };
+        let end = Instant::now() + LIMIT;
+        while Arc::ptr_eq(&watch.latest().unwrap(), &shown) {
+            assert!(Instant::now() < end, "no newer frame");
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn acts(&self) -> usize {
+        self.engine.lock().unwrap().acts.len()
+    }
+}
+
+fn questions() -> Rig {
+    let mut mock = MockEngine::load("s0_three_questions").unwrap();
+    mock.advance(5.0).unwrap();
+    let mut r = Rig::start(mock, |_| None);
+    r.until(|r| r.screen.connected());
+    r.settle();
+    r
+}
+
+fn first_answer(r: &Rig) -> Request {
+    let session = r.screen.session().unwrap();
+    let params = P::Phase0Answer {
+        question_id: session.questions[0].question_id.clone(),
+        choice: AnswerChoice::Opt1,
+        free_text: None,
+    };
+    Request::about(&session.goal_id, params)
+}
+
+#[test]
+fn a_heartbeat_between_the_check_and_the_request_does_not_refuse_it() {
+    let mut r = questions();
+    assert!(r.screen.ready(r.now));
+    let request = first_answer(&r);
+    let page = r.screen.current();
+    r.outrun(|engine| engine.beat = true);
+    r.screen.submit_request(request, false, r.now);
+    assert_eq!(r.screen.notice(), None);
+    assert!(r.screen.current() == page);
+    r.answered();
+    assert_eq!(r.acts(), 1);
+}
+
+#[test]
+fn a_change_of_the_page_between_the_check_and_the_request_still_refuses_it() {
+    let mut r = questions();
+    assert!(r.screen.ready(r.now));
+    let request = first_answer(&r);
+    let other = ActionRequest::new(
+        "other",
+        request.params.clone(),
+        None,
+        request.target.clone(),
+        request.expect.clone(),
+    );
+    // Another terminal answers the question first.
+    r.outrun(|engine| {
+        engine.mock.act(&other).unwrap();
+        engine.mock.advance(1.0).unwrap();
+    });
+    r.screen.submit_request(request, false, r.now);
+    assert_eq!(r.screen.notice(), Some(T::Changed));
+    assert!(!r.screen.busy());
+    assert_eq!(r.acts(), 0);
 }

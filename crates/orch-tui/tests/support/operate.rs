@@ -104,11 +104,20 @@ impl Rig {
     }
 
     pub fn start(data: &Value, seconds: f64, level: u8) -> Self {
+        let mut rig = Self::opening(data, seconds, level, false);
+        rig.until("a connection", |r| r.screen.connected());
+        rig.settle();
+        rig
+    }
+
+    /// The screen as it opens. With `down` no engine answers until the wire is repaired.
+    pub fn opening(data: &Value, seconds: f64, level: u8, down: bool) -> Self {
         let mut mock = MockEngine::from_json(&data.to_string()).unwrap();
         mock.advance(seconds).unwrap();
         let mock = Arc::new(Mutex::new(mock));
         let wire = Arc::new(Wire::default());
         wire.level.store(level, SeqCst);
+        wire.down.store(down, SeqCst);
         let shared = (Arc::clone(&mock), Arc::clone(&wire));
         let now = Instant::now();
         let screen = Operate::new(
@@ -128,16 +137,13 @@ impl Rig {
             },
             now,
         );
-        let mut rig = Self {
+        Self {
             screen,
             mock,
             wire,
             now,
             size: (100, 50),
-        };
-        rig.until("a connection", |r| r.screen.connected());
-        rig.settle();
-        rig
+        }
     }
 
     /// One turn of the terminal loop: take in the engine's news, then draw.

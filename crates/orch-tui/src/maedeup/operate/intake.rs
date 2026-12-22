@@ -47,7 +47,7 @@ impl Operate {
         match self.frame.as_ref().map(|f| f.writable()) {
             Some(true) => {}
             Some(false) => return self.tell(T::NoRights),
-            None => return self.tell(T::Offline),
+            None => return self.tell(self.away),
         }
         let mode = self
             .snapshot()
@@ -132,7 +132,7 @@ impl Operate {
             return self.tell(T::TooLong);
         }
         match self.folder().map(|f| f.kind) {
-            Some(FolderKind::Empty | FolderKind::Git) => self.send_goal("here"),
+            Some(FolderKind::Empty | FolderKind::Git) => self.send_goal("here", now),
             Some(FolderKind::Plain) => {
                 if let Some(compose) = &mut self.compose {
                     compose.choosing = true;
@@ -162,11 +162,11 @@ impl Operate {
             _ => return,
         };
         if self.ready(now) {
-            self.send_goal(choice);
+            self.send_goal(choice, now);
         }
     }
 
-    fn send_goal(&mut self, folder_choice: &str) {
+    fn send_goal(&mut self, folder_choice: &str, now: Instant) {
         let Some(text) = self
             .draft
             .get_mut()
@@ -189,7 +189,7 @@ impl Operate {
             target: None,
             ..Request::about("", params)
         };
-        self.submit_request(request, true);
+        self.submit_request(request, true, now);
     }
 
     /// Go on to the questions of the goal that was just started, once the feed has it.
@@ -221,7 +221,7 @@ impl Operate {
         let displayed = self.displayed();
         if self.ready(now) {
             self.picking = false;
-            self.send(P::BlueprintSetPlaybook { playbook }, displayed, false);
+            self.send(P::BlueprintSetPlaybook { playbook }, displayed, false, now);
             self.repaint(now);
         }
     }

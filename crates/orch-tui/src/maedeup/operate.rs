@@ -218,6 +218,9 @@ pub struct Operate {
     picture: Option<Picture>,
     refusals: Vec<Violation>,
     notice: Option<Notice>,
+    /// What it means to have no connection: none yet, one that was lost, or an engine that a
+    /// full stop has ended.
+    away: T,
 }
 
 fn request_id() -> String {
@@ -349,6 +352,7 @@ impl Operate {
             picture: None,
             refusals: Vec::new(),
             notice: None,
+            away: T::Connecting,
         }
     }
 
@@ -679,6 +683,19 @@ impl Operate {
         let (before, phase) = (self.subject(), self.phase());
         let asked = self.frame.as_ref().and_then(challenge);
         let asks = challenge(&frame);
+        if self.frame.is_none()
+            && self
+                .notice
+                .as_ref()
+                .is_some_and(|n| matches!(n.text, T::Connecting | T::Offline | T::StoppedAway))
+        {
+            // It refused a key for want of this connection.
+            self.notice = None;
+        }
+        // The engine records a full stop, shows it and then ends. Only that record tells it
+        // from any other loss.
+        let stopped = frame.snapshot.engine.stops.iter().any(|s| s.scope == "all");
+        self.away = if stopped { T::StoppedAway } else { T::Offline };
         self.frame = Some(frame);
         self.frame_at = now;
         if !self.opened_once {
@@ -959,7 +976,7 @@ impl Operate {
             match key.code {
                 Enter if modifiers.is_empty() && self.ready(now) => {
                     if let Some(dialog) = self.dialog.take() {
-                        self.submit_request(dialog.request, false);
+                        self.submit_request(dialog.request, false, now);
                     }
                 }
                 Esc => self.back(now),
@@ -1166,7 +1183,7 @@ impl Operate {
             _ => None,
         };
         let Some(latest) = latest else {
-            self.tell(T::Offline);
+            self.tell(self.away);
             return false;
         };
         if !latest.writable() {
@@ -1197,15 +1214,15 @@ impl Operate {
         true
     }
 
-    fn send(&mut self, params: P, blueprint: Option<BlueprintRef>, from_draft: bool) {
+    fn send(&mut self, params: P, blueprint: Option<BlueprintRef>, from_draft: bool, now: Instant) {
         if let Some(goal) = &self.goal {
             let mut request = Request::about(goal, params);
             request.expect.blueprint = blueprint;
-            self.submit_request(request, from_draft);
+            self.submit_request(request, from_draft, now);
         }
     }
 
-    fn submit_request(&mut self, request: Request, from_draft: bool) {
+    fn submit_request(&mut self, request: Request, from_draft: bool, now: Instant) {
         let before = self.current();
         let Request {
             params,
@@ -1227,16 +1244,16 @@ impl Operate {
         let settles =
             matches!(before, Some(Content::Phase0(_))) && !matches!(params, P::Phase0Answer { .. });
         let goal = self.goal.clone().unwrap_or_default();
-        let (Some(frame), Link::Live(watch)) = (&self.frame, &self.link) else {
-            return self.tell(T::Offline);
-        };
-        let sent = match shown {
-            Some(shown) => watch.act_on_diagnosis(frame, request_id(), shown, params),
-            None => {
-                let request = ActionRequest::new(request_id(), params, item_id, target, expect);
-                watch.act_from_frame(frame, request)
-            }
-        };
+        let request = ActionRequest::new(request_id(), params, item_id, target, expect);
+        let sent = self.admitted(now, |watch, frame| match &shown {
+            Some(shown) => watch.act_on_diagnosis(
+                frame,
+                request.request_id.clone(),
+                Arc::clone(shown),
+                request.params.clone(),
+            ),
+            None => watch.act_from_frame(frame, request.clone()),
+        });
         match sent {
             Ok(reply) => {
                 self.sent = Some(Sent {
@@ -1252,8 +1269,47 @@ impl Operate {
                 self.notice = None;
             }
             Err(LinkError::ReadOnly) => self.tell(T::NoRights),
-            Err(LinkError::Offline) => self.tell(T::Offline),
+            Err(LinkError::Offline) => self.tell(self.away),
             Err(_) => self.tell(T::Changed),
+        }
+    }
+
+    /// Hand a request over from the newest frame. The link takes one only from the frame it
+    /// published last, and a heartbeat can replace that after [`Self::ready`] looked. Such a
+    /// refusal queued nothing, so the same request is handed over again, but only while its
+    /// page and the rights read exactly as they did.
+    fn admitted<R>(
+        &mut self,
+        now: Instant,
+        hand_over: impl Fn(&ForegroundWatch, &ForegroundFrame) -> Result<R, LinkError>,
+    ) -> Result<R, LinkError> {
+        const TRIES: usize = 3;
+        let mut tries = 1;
+        loop {
+            let (Some(frame), Link::Live(watch)) = (&self.frame, &self.link) else {
+                return Err(LinkError::Offline);
+            };
+            let refused = match hand_over(watch, frame) {
+                Err(LinkError::InvalidAction) if tries < TRIES => LinkError::InvalidAction,
+                result => return result,
+            };
+            let latest = watch.latest_frame()?;
+            let (old, new) = (&frame.snapshot, &latest.snapshot);
+            let same = !Arc::ptr_eq(old, new)
+                && old.run_id == new.run_id
+                && old.seq <= new.seq
+                && latest.writable()
+                && frame.challenge().is_none()
+                && latest.challenge().is_none()
+                && self
+                    .goal
+                    .as_ref()
+                    .is_none_or(|goal| self.content(new, goal) == self.content(old, goal));
+            if !same {
+                return Err(refused);
+            }
+            self.absorb(latest, now);
+            tries += 1;
         }
     }
 
@@ -1283,7 +1339,7 @@ impl Operate {
                 });
                 self.notice = None;
             }
-            Err(_) => self.tell(T::Offline),
+            Err(_) => self.tell(self.away),
         }
     }
 
@@ -1359,12 +1415,13 @@ impl Operate {
                         },
                         None,
                         false,
+                        now,
                     );
                 }
             }
             (Phase::Questioning, Enter) if !s.questions.is_empty() => {
                 if self.ready(now) {
-                    self.send(P::Phase0QuestionsDone {}, None, false);
+                    self.send(P::Phase0QuestionsDone {}, None, false, now);
                 }
             }
             (Phase::Blueprint, Char('k'))
@@ -1392,7 +1449,7 @@ impl Operate {
                     hash: bp.hash.clone(),
                 };
                 if self.ready(now) {
-                    self.send(P::BlueprintConfirm {}, Some(displayed), false);
+                    self.send(P::BlueprintConfirm {}, Some(displayed), false, now);
                 }
             }
             (Phase::Blueprint, Char('e')) if s.blueprint.is_some() => {
@@ -1401,17 +1458,17 @@ impl Operate {
             // The engine asks for the confirmation of this one (§27.5).
             (Phase::Blueprint, Char('c')) => {
                 if self.ready(now) {
-                    self.send(P::BlueprintCancel {}, None, false);
+                    self.send(P::BlueprintCancel {}, None, false, now);
                 }
             }
             (Phase::Launching, Enter) => {
                 if self.ready(now) {
-                    self.send(P::LaunchNow {}, None, false);
+                    self.send(P::LaunchNow {}, None, false, now);
                 }
             }
             (Phase::Launching, Char('p')) => {
                 if self.ready(now) {
-                    self.send(P::LaunchHold {}, None, false);
+                    self.send(P::LaunchHold {}, None, false, now);
                 }
             }
             (Phase::Launching, Char('e')) => self.write(Purpose::Plan, now),
@@ -1436,7 +1493,7 @@ impl Operate {
                     }
                     Some((_, Some(params))) => {
                         if self.ready(now) {
-                            self.send(params, None, false);
+                            self.send(params, None, false, now);
                         }
                     }
                     _ => self.tell(T::Unsupported),
@@ -1467,7 +1524,7 @@ impl Operate {
             }
             Step::Picture(bundle, id) => {
                 if self.ready(now) {
-                    self.ask_picture(bundle, id);
+                    self.ask_picture(&bundle, &id, now);
                 }
             }
             Step::Reload => {
@@ -1487,7 +1544,7 @@ impl Operate {
             }
             Step::Send(request) => {
                 if self.ready(now) {
-                    self.submit_request(*request, false);
+                    self.submit_request(*request, false, now);
                 }
             }
             Step::Ask {
@@ -1599,7 +1656,7 @@ impl Operate {
                     .page()
                     .and_then(|(m, view)| (m.write)(&view, &id, text));
                 return match request {
-                    Some(request) => self.submit_request(request, true),
+                    Some(request) => self.submit_request(request, true, now),
                     None => self.tell(T::NotNow),
                 };
             }
@@ -1616,7 +1673,7 @@ impl Operate {
         let displayed = self
             .displayed()
             .filter(|_| matches!(params, P::BlueprintRevise { .. }));
-        self.send(params, displayed, true);
+        self.send(params, displayed, true, now);
     }
 }
 

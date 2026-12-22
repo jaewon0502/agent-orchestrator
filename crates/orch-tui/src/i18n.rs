@@ -177,6 +177,8 @@ screen_text! {
     ReadOnly = "read_only",
     StopOnly = "stop_only",
     Offline = "offline",
+    Connecting = "connecting",
+    StoppedAway = "stopped_away",
     LeaseGone = "lease_gone",
     Stopped = "stopped",
     Paused = "paused",

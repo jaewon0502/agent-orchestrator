@@ -627,12 +627,17 @@ impl Operate {
             .map(|_| (T::Settling.text(l).into(), GOLD))
     }
 
+    /// Only a connection that was lost is a fault.
+    fn away_color(&self) -> Color {
+        if self.away == T::Offline { RED } else { GOLD }
+    }
+
     fn access(&self) -> (T, Color) {
         match &self.frame {
             Some(f) if f.writable() => (T::Operate, GEMINI),
             Some(f) if f.can_stop() => (T::StopOnly, GOLD),
             Some(_) => (T::ReadOnly, WHITE),
-            None => (T::Offline, RED),
+            None => (self.away, self.away_color()),
         }
     }
 
@@ -644,7 +649,8 @@ impl Operate {
             text.push(span(format!("· {status} "), color));
         }
         if self.frame.is_none() {
-            text.push(span(format!("· {}", T::Offline.text(l)), RED));
+            let away = format!("· {}", self.away.text(l));
+            text.push(span(away, self.away_color()));
         } else {
             let open = self.pages();
             let writable = self.frame.as_ref().is_some_and(|f| f.writable());
@@ -695,7 +701,7 @@ impl Operate {
         let Some(page) = self.sheet(l) else {
             // Nothing from a lost connection stays on the page.
             if self.frame.is_none() {
-                line(b, r, 0, T::Offline.text(l), RED);
+                line(b, r, 0, self.away.text(l), self.away_color());
             } else {
                 bar(b, r, 0, Line::from(head));
             }
