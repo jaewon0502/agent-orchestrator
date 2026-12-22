@@ -1234,7 +1234,7 @@ impl Board {
         if let Some(done) = crate::control::act(conn, req, running, now) {
             return done.map(|r| (r, Vec::new())).map_err(drop);
         }
-        if let Some(done) = self.phase0_action(conn, req, now) {
+        if let Some(done) = self.phase0_action(conn, req, live, now) {
             return done.map(|r| (r, Vec::new()));
         }
         if let ActionParams::LandingApply { goal_id, target } = &req.params {
@@ -1351,6 +1351,7 @@ impl Board {
         &self,
         conn: &mut Connection,
         req: &ActionRequest,
+        live: Option<&LiveSettings>,
         now: f64,
     ) -> Option<Result<ActionResponse, ()>> {
         let plain = match self.recovery_row(req) {
@@ -1370,7 +1371,8 @@ impl Board {
                 text,
                 attachments,
                 folder_choice,
-                *approval_mode,
+                // A start that names no mode takes the applied setting (§32.2).
+                approval_mode.or_else(|| live.map(|l| l.policy.approval.default)),
                 now,
             )),
             ActionParams::Phase0Answer {
@@ -5908,6 +5910,65 @@ mod tests {
                 .snapshot()
                 .clone();
             assert_eq!(snap.modes.judge_diversity, JudgeDiversity::CrossVendor);
+        }
+
+        #[test]
+        fn a_start_without_an_approval_mode_follows_the_applied_setting() {
+            let f = super::Fixture::new();
+            let dir = folder(HOSTS, ROUTES);
+            fs::write(
+                dir.path().join("policy.toml"),
+                "[approval]\ndefault = \"auto\"\n",
+            )
+            .unwrap();
+            let source = tempfile::tempdir().unwrap();
+            let state = tempfile::tempdir().unwrap();
+            let board = Board::reading(dir.path().to_owned(), None)
+                .with_state_root(state.path().to_owned())
+                .with_repo("R1");
+            let (_handler, desk) = Desk::pair_with(f.stop_file.clone(), || NOW, board);
+            let mut conn = db();
+            conn.execute(
+                "INSERT INTO repos (id, source_path, canonical_path, default_branch, created_at) \
+                 VALUES ('R1', ?1, '/can', 'main', 1.0)",
+                [source.path().to_str().unwrap()],
+            )
+            .unwrap();
+            let facts = EngineFacts::new("run-1", NOW);
+            apply_now(&mut conn, desk.board(), dir.path(), &facts, NOW);
+
+            let mut mode_of_start = |id: &str, approval_mode| {
+                let start = act(
+                    id,
+                    ActionParams::Phase0Start {
+                        text: format!("add a login page {id}"),
+                        attachments: Vec::new(),
+                        folder_choice: "here".into(),
+                        approval_mode,
+                    },
+                );
+                let done = desk
+                    .board()
+                    .answer(&mut conn, &facts, &start, 0, NOW + 1.0)
+                    .unwrap();
+                assert_eq!(done.status, ActionStatus::Done, "{done:?}");
+                let Some(ActionResult::Goal { goal_id }) = done.result else {
+                    panic!("no goal: {done:?}");
+                };
+                conn.query_row(
+                    "SELECT approval_mode FROM goals WHERE id = ?1",
+                    [goal_id],
+                    |r| r.get::<_, String>(0),
+                )
+                .unwrap()
+            };
+
+            assert_eq!(mode_of_start("s-1", None), "auto");
+            // A mode the screen names wins over the setting.
+            assert_eq!(
+                mode_of_start("s-2", Some(ApprovalMode::ReviewImportant)),
+                "review_important"
+            );
         }
 
         #[test]
