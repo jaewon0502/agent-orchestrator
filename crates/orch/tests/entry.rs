@@ -27,26 +27,48 @@ fn ko(key: &str) -> String {
 struct Home(PathBuf);
 
 /// A command at a terminal, with what it wrote so far and a way to type.
-struct Typed {
+struct Typed<'a> {
+    home: &'a Home,
     out: PathBuf,
     keys: Option<ChildStdin>,
 }
 
-impl Typed {
+impl Typed<'_> {
     fn text(&self) -> String {
         String::from_utf8_lossy(&fs::read(self.out.with_extension("out")).unwrap_or_default())
             .into_owned()
     }
 
-    fn until(&self, what: &str, done: impl Fn(&Self) -> bool) {
+    fn until(&mut self, what: &str, done: impl Fn(&Self) -> bool) {
         let deadline = Instant::now() + WAIT;
         while !done(self) {
-            assert!(Instant::now() < deadline, "no {what} in:\n{}", self.text());
+            if Instant::now() >= deadline {
+                // Read after `seen`, so what it wrote once its input ended is there too.
+                let seen = self.seen();
+                panic!("no {what} in:\n{}\n{seen}", self.text());
+            }
             thread::sleep(Duration::from_millis(20));
         }
     }
 
-    fn shows(&self, text: &str) {
+    /// What tells a silent terminal apart: whether the command ends once its input does, what
+    /// the manager shows now (the lease, the run mode, the goals) and what it logged.
+    fn seen(&mut self) -> String {
+        drop(self.keys.take());
+        let rc = self.out.with_extension("rc");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !rc.exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        let ended = fs::read_to_string(rc).map_or_else(|_| "no".into(), |c| c.trim().to_owned());
+        let home = self.home;
+        let status = home.command(ORCH).args(["status", "--json"]).output();
+        let status = status.map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
+        let log = fs::read_to_string(home.state().join("manager.log"));
+        format!("ended: {ended}\nstatus: {status:?}\nmanager.log: {log:?}")
+    }
+
+    fn shows(&mut self, text: &str) {
         self.until(text, |t| t.text().contains(text));
     }
 
@@ -140,7 +162,7 @@ impl Home {
 
     /// `orch` with `args` at a terminal of its own, out of this test's ancestry: the shell that
     /// starts it exits, so an agent CLI that runs the tests is not above it (§2.1).
-    fn types_in(&self, folder: &str, args: &[&str]) -> Typed {
+    fn types_in(&self, folder: &str, args: &[&str]) -> Typed<'_> {
         let id = RandomState::new().hash_one(());
         let out = self.0.join(format!("ran/{id:016x}"));
         let mut words = vec!["script".to_owned()];
@@ -181,12 +203,13 @@ impl Home {
         let keys = shell.stdin.take().unwrap();
         assert!(shell.wait().unwrap().success());
         Typed {
+            home: self,
             out,
             keys: Some(keys),
         }
     }
 
-    fn types(&self, args: &[&str]) -> Typed {
+    fn types(&self, args: &[&str]) -> Typed<'_> {
         self.types_in("work", args)
     }
 
@@ -318,6 +341,20 @@ fn enter_starts_a_manager_that_outlives_the_screen_and_takes_a_sentence() {
         orch.types(key);
         orch.shows(&ko(said));
         assert_eq!(orch.ends().0, 0);
+    }
+    // A screen opened while another held the lease asks too, once that one has let go.
+    let mut first = home.types(&[]);
+    first.shows("\u{1b}[?1049h");
+    let mut second = home.types(&[]);
+    second.shows("\u{1b}[?1049h");
+    for mut orch in [first, second] {
+        orch.types("q");
+        orch.shows(&ko("leave_ask"));
+        orch.types("b\r");
+        orch.shows(&ko("leave_background"));
+        assert_eq!(orch.ends().0, 0);
+        // The server sees that screen's end on a thread of its own.
+        thread::sleep(Duration::from_millis(200));
     }
 
     // Another folder is not taken for the one the manager serves.

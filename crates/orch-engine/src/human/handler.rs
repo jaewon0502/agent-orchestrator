@@ -5054,6 +5054,12 @@ impl EventSource for Stream {
     fn renew_lease(&mut self) -> bool {
         self.lease.is_some_and(|id| self.board.renew_lease(id))
     }
+
+    fn on_peer_gone(&self) -> Option<Box<dyn FnOnce() + Send>> {
+        // The release on drop then changes nothing.
+        let (board, id) = (Arc::clone(&self.board), self.lease?);
+        Some(Box::new(move || board.release_lease(id)))
+    }
 }
 
 impl Drop for Stream {
@@ -7392,6 +7398,65 @@ mod tests {
         std::thread::sleep(SHORT * 2);
         assert!(!next.renew_lease());
         assert_eq!(board.lease_state(), LeaseState::Lost);
+    }
+
+    #[test]
+    fn a_closed_screen_frees_the_lease_while_its_stream_still_waits() {
+        use std::io::{BufRead as _, BufReader, Write as _};
+        use std::os::unix::net::UnixStream;
+
+        use super::super::server::{HumanServer, ServerOptions};
+
+        let f = Fixture::new();
+        let (send, _inbox) = mpsc::channel();
+        let board = Arc::new(Board::default());
+        let handler = EngineHandler::new(Arc::clone(&board), send, f.stop_file.clone(), || 1.0);
+        board
+            .publish(&f.conn(), &EngineFacts::new("run-1", 1.0), 1.0)
+            .unwrap();
+        let dir = tempfile::Builder::new()
+            .prefix("hl")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let path = dir.path().join("sock/human/orch.sock");
+        let opts = ServerOptions::new(Arc::new(|_: &UnixStream| peer()));
+        let server = HumanServer::bind(&path, Arc::new(handler), opts).unwrap();
+        let stopper = server.stopper();
+        let serving = std::thread::spawn(move || server.serve());
+
+        let mut screen = UnixStream::connect(&path).unwrap();
+        screen
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        screen
+            .write_all(
+                b"{\"v\":1,\"id\":\"s\",\"op\":\"ux_subscribe\",\"args\":{\"lease\":true}}\n",
+            )
+            .unwrap();
+        let mut reply = String::new();
+        BufReader::new(&screen).read_line(&mut reply).unwrap();
+        let reply: Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(reply["result"]["lease"], true, "{reply}");
+        // The stream's writer waits for the next event behind a publish under way, as it can
+        // for a whole poll; the screen's terminal closes meanwhile.
+        let feed = lock(&board.feed);
+        drop(screen);
+        // The next screen, often the next `orch` in the same terminal, takes over at once
+        // (§22.3), not only once that writer looks again.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let taken = loop {
+            if board.take_lease().is_ok() {
+                break true;
+            }
+            if Instant::now() >= deadline {
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        drop(feed);
+        stopper.stop();
+        serving.join().unwrap().unwrap();
+        assert!(taken, "the closed screen still holds the lease");
     }
 
     fn sample_briefing(

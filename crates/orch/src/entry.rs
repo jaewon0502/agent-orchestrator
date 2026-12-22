@@ -437,9 +437,23 @@ fn tell_news(news: Option<(Msg, String)>) {
     }
 }
 
+/// The lease as `held` keeps it while its watch goes on; else it is taken again, and what the
+/// old one had to tell is kept.
+fn kept(root: &Path, held: Option<Held>) -> Option<Held> {
+    if held.as_ref().is_some_and(|h| h.watch.latest().is_ok()) {
+        return held;
+    }
+    // The end of the old stream lets the new one take over at once.
+    let news = held.and_then(|h| h.news);
+    let mut next = hold(root)?;
+    next.news = next.news.or(news);
+    Some(next)
+}
+
 /// Keeps the lease while the screen is open: after a sleep, a slow answer or a restart of the
 /// manager it is taken again, and what its loss had stopped goes on.
 struct Keeper {
+    root: PathBuf,
     held: Arc<Mutex<Option<Held>>>,
     end: mpsc::Sender<()>,
     task: Option<JoinHandle<()>>,
@@ -451,35 +465,42 @@ impl Keeper {
         let shared = Arc::clone(&held);
         let (end, ended) = mpsc::channel();
         let task = thread::Builder::new().name("orch-lease".into());
+        let at = root.clone();
         let task = task.spawn(move || {
             while ended.recv_timeout(RETAKE) == Err(mpsc::RecvTimeoutError::Timeout) {
                 let mut held = shared.lock().unwrap_or_else(PoisonError::into_inner);
-                if held.as_ref().is_some_and(|h| h.watch.latest().is_ok()) {
-                    continue;
-                }
-                // The end of the old stream lets the new one take over at once.
-                let news = held.take().and_then(|h| h.news);
-                if let Some(mut next) = hold(&root) {
-                    next.news = next.news.or(news);
-                    *held = Some(next);
-                }
+                let last = held.take();
+                *held = kept(&at, last);
             }
         });
         Self {
+            root,
             held,
             end,
             task: task.ok(),
         }
     }
 
-    /// The lease once the screen closed, if this terminal has it.
+    /// The lease once the screen closed, if this terminal can have it. One the screen lost
+    /// since the last look, or did not get yet, is asked for once more: the person is still
+    /// there to say how to leave (§26.7).
     fn end(self) -> Option<Held> {
         drop(self.end);
         if let Some(task) = self.task {
             let _ = task.join();
         }
-        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
-        held.take()
+        let last = self
+            .held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        let news = last.as_ref().and_then(|h| h.news.clone());
+        let held = kept(&self.root, last);
+        // What the lost lease had still to tell is told even so.
+        if held.is_none() {
+            tell_news(news);
+        }
+        held
     }
 }
 
