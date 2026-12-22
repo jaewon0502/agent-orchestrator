@@ -6,8 +6,11 @@
 //! manager goes on answering people and collecting workers. Their answers are data: the engine
 //! assembles the design and the card file, and checks both before a screen shows them.
 
+mod brief;
 mod draft;
 mod prompt;
+
+pub(super) use brief::goal_brief;
 
 use std::collections::BTreeMap;
 use std::path::Path;

@@ -36,7 +36,7 @@ Task: design the result of this goal.
 - The checks run Python with pytest only. Design a Python program, or for an existing \
 repository the part of the work that Python with pytest can show.
 - \"headline\": one sentence saying what the person gets. \"sections\": two to five short sections \
-about how it is used.
+about how it is used. One of the sections says what this goal leaves out.
 - \"zones\": the parts of the repository that can be worked on at the same time. An id has lower \
 case letters, digits and hyphens. \"paths\" are repository paths or globs such as \"src/app/**\"; two \
 zones never share a path, and tests are in no zone of product code.

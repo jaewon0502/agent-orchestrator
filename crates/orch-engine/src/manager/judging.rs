@@ -277,6 +277,8 @@ impl Engine<'_> {
             return Ok(false);
         }
         let goal = read::get_goal(self.conn, &c.goal_id)?.ok_or(Error::Invalid("missing goal"))?;
+        // What the person confirmed, the same text the worker got (§8.2).
+        let brief = super::planning::goal_brief(self.conn, &goal)?;
         let summary = read::kv_get(self.conn, &key(c, "check_summary"))?;
         let summary = summary.as_ref().and_then(Value::as_str).unwrap_or_default();
         if self.local.is_some() {
@@ -311,7 +313,7 @@ impl Engine<'_> {
         let review = Review {
             git: self.git,
             card: c,
-            goal_prompt: &goal.prompt,
+            goal_prompt: &brief,
             attempt_id: &a.id,
             offering: o,
             from_tree: &t.from,

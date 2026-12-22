@@ -11,6 +11,7 @@ use orch_contract::{
 
 use super::*;
 use crate::human::handler::Board;
+use crate::manager::ports::{Check, CheckResult, Checker, Review, Verdict, Work, WorkResult};
 use crate::manager::resident::tests::{Nothing, StepClock, Test, apply_policy, registered};
 use crate::manager::resident::{Resident, Step as Tick};
 use crate::phase0::session::StartSessionRequest;
@@ -874,5 +875,257 @@ fn a_proof_run_has_a_home_of_its_own() -> Test {
         !text.contains("home=unset") && !text.contains("tmp=unset"),
         "{text}"
     );
+    Ok(())
+}
+
+// ------------------------------------------------- what the worker and the judge are told
+
+const KEPT: &str = "Keep notes in notes.json";
+
+impl Room {
+    /// Like [`Self::launched`], after a person answered one question in their own words.
+    fn launched_with_an_answer(script: &Script) -> Test<Self> {
+        let mut room = Self::new(ApprovalMode::ReviewImportant)?;
+        for answer in [QUESTIONS, &design("Notes"), &cards()] {
+            script.say(answer);
+        }
+        run_until_settled(&room, script);
+        let (id, now) = (room.goal.clone(), room.clock.now());
+        session::answer_question(&mut room.db, &id, "q1", AnswerChoice::Free, Some(KEPT), now)
+            .map_err(|e| format!("{e:?}"))?;
+        if room.phase() == GoalPhase::Questioning {
+            session::finish_questions(&mut room.db, &id, now).map_err(|e| format!("{e:?}"))?;
+        }
+        run_until_settled(&room, script);
+        room.confirm();
+        run_until_settled(&room, script);
+        session::launch_goal(&mut room.db, &room.goal, LaunchMode::Now, 10.0)
+            .map_err(|e| format!("{e:?}"))?;
+        Ok(room)
+    }
+
+    fn brief(&self) -> String {
+        let goal = read::get_goal(&self.db, &self.goal).unwrap().unwrap();
+        goal_brief(&self.db, &goal).unwrap()
+    }
+}
+
+fn at(text: &str, part: &str) -> usize {
+    text.find(part)
+        .unwrap_or_else(|| panic!("{part:?} is not in:\n{text}"))
+}
+
+#[test]
+fn the_brief_puts_what_the_person_confirmed_ahead_of_the_goal_words() -> Test {
+    let script = Script::default();
+    let room = Room::launched_with_an_answer(&script)?;
+    let brief = room.brief();
+    let words = at(&brief, "Write a small notes tool");
+    for confirmed in [
+        "Where do notes live?",
+        KEPT,
+        "Result: Notes",
+        "Use: notes add TEXT",
+        "M1: Add a note",
+        "output contains \"added\"",
+    ] {
+        assert!(at(&brief, confirmed) < words, "{confirmed}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_goal_without_a_design_reads_as_it_was_written() -> Test {
+    let room = Room::new(ApprovalMode::ReviewImportant)?;
+    assert_eq!(room.brief(), "Write a small notes tool");
+    Ok(())
+}
+
+#[test]
+fn the_brief_follows_the_latest_confirmed_design() -> Test {
+    let script = Script::default();
+    let mut room = Room::launched_with_an_answer(&script)?;
+    let mut next = room.goal().blueprint.ok_or("no design")?;
+    next.version += 1;
+    next.hash.clear();
+    next.confirmed = None;
+    next.summary.headline.text = "Notes with tags".into();
+    let next = save_blueprint(&mut room.db, &next).map_err(|e| format!("{e:?}"))?;
+    assert!(
+        !room.brief().contains("Notes with tags"),
+        "not confirmed yet"
+    );
+
+    orch_store::write(&mut room.db, |tx| {
+        v4::confirm_blueprint(tx, &next.goal_id, next.version, "human", 30.0).map(|_| ())
+    })?;
+    let brief = room.brief();
+    assert!(brief.contains("Result: Notes with tags"), "{brief}");
+    assert!(brief.contains("version 2"), "{brief}");
+    Ok(())
+}
+
+#[test]
+fn an_oversized_design_is_cut_with_a_note_and_keeps_the_answers() -> Test {
+    let script = Script::default();
+    let mut room = Room::launched_with_an_answer(&script)?;
+    let mut next = room.goal().blueprint.ok_or("no design")?;
+    next.version += 1;
+    next.hash.clear();
+    next.confirmed = None;
+    let section = next.summary.sections[0].clone();
+    next.summary.sections = (0..40)
+        .map(|i| {
+            let mut s = section.clone();
+            s.title.text = format!("Part {i}");
+            s.body.text = "a detail of the result. ".repeat(60);
+            s
+        })
+        .collect();
+    let next = save_blueprint(&mut room.db, &next).map_err(|e| format!("{e:?}"))?;
+    orch_store::write(&mut room.db, |tx| {
+        v4::confirm_blueprint(tx, &next.goal_id, next.version, "human", 30.0).map(|_| ())
+    })?;
+    let words = "please keep every word of this request ".repeat(900);
+    room.db.execute("UPDATE goals SET prompt = ?1", [&words])?;
+    let brief = room.brief();
+    assert!(brief.len() <= 12_000, "{}", brief.len());
+    assert!(at(&brief, KEPT) < at(&brief, "Part 0"));
+    assert!(!brief.contains("Part 39"));
+    assert!(brief.contains("confirmed items did not fit"), "{brief}");
+    let kept_words = &brief[at(&brief, "Original request")..];
+    assert!(kept_words.len() > 1_000, "the goal words keep a share");
+    assert!(kept_words.contains("characters left out"), "{kept_words}");
+    Ok(())
+}
+
+#[test]
+fn the_planner_is_asked_to_say_what_the_goal_leaves_out() -> Test {
+    let room = Room::new(ApprovalMode::ReviewImportant)?;
+    let script = Script::new(&[NO_QUESTIONS, &design("Notes")]);
+    run_until_settled(&room, &script);
+    assert!(script.asked()[1].contains("leaves out"));
+    Ok(())
+}
+
+/// Keeps the prompt each worker got and the goal text each judge got.
+#[derive(Default)]
+struct Told {
+    worker: Vec<String>,
+    judge: Vec<String>,
+    tree: String,
+}
+
+struct ToldWorker<'a>(&'a std::cell::RefCell<Told>);
+struct ToldJudge<'a>(&'a std::cell::RefCell<Told>);
+struct AllPass;
+
+impl crate::manager::ports::Worker for ToldWorker<'_> {
+    fn run(&mut self, job: Work<'_>) -> WorkResult {
+        let mut told = self.0.borrow_mut();
+        told.worker.push(crate::manager::prompt::render(&job, &[]));
+        WorkResult::Succeeded {
+            tree: told.tree.clone(),
+            served_model: None,
+        }
+    }
+}
+
+impl crate::manager::ports::Judge for ToldJudge<'_> {
+    fn judge(&mut self, job: Review<'_>) -> Verdict {
+        self.0.borrow_mut().judge.push(job.goal_prompt.to_owned());
+        Verdict {
+            pass: true,
+            served_model: None,
+        }
+    }
+}
+
+impl Checker for AllPass {
+    fn check(&mut self, _: Check<'_>) -> CheckResult {
+        CheckResult::Pass
+    }
+}
+
+/// Main with the first test card's file added.
+fn with_a_test_file(git: &Canonical) -> String {
+    let run = |args: &[&str], input: &str| {
+        let out = git
+            .run(
+                args,
+                crate::gitops::Run {
+                    input: Some(input.as_bytes()),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .stdout;
+        String::from_utf8(out).unwrap().trim().to_owned()
+    };
+    let blob = run(
+        &["hash-object", "-w", "--stdin"],
+        "def test_it():\n    pass\n",
+    );
+    let tests = run(
+        &["mktree"],
+        &format!("100644 blob {blob}\ttest_add_test.py\n"),
+    );
+    let base = main_tree(git).unwrap();
+    let mut root = run(&["ls-tree", &base], "");
+    root.push_str(&format!("\n040000 tree {tests}\ttests\n"));
+    run(&["mktree"], &root)
+}
+
+fn offered(vendor: &str) -> Offering {
+    Offering {
+        id: Offering::make_id("fake", "local", vendor, None),
+        harness: "fake".into(),
+        route: "local".into(),
+        model_alias: vendor.into(),
+        model: vendor.into(),
+        effort: None,
+        model_vendor: vendor.into(),
+        limit_owner: vendor.into(),
+    }
+}
+
+#[test]
+fn a_requirement_no_card_names_still_reaches_the_judge() -> Test {
+    let script = Script::default();
+    let mut room = Room::launched_with_an_answer(&script)?;
+    let specs: String = room.db.query_row(
+        "SELECT group_concat(spec, ' ') FROM cards WHERE goal_id = ?1",
+        [&room.goal],
+        |r| r.get(0),
+    )?;
+    assert!(!specs.contains("notes.json"), "the planner left it out");
+
+    let git = crate::manager::runtime::registered(&room.paths, &room.db, "R1")?;
+    let told = std::cell::RefCell::new(Told {
+        tree: with_a_test_file(&git),
+        ..Told::default()
+    });
+    let offerings = [offered("one"), offered("two")];
+    let (mut worker, mut judge, mut checker) = (ToldWorker(&told), ToldJudge(&told), AllPass);
+    let mut engine = Engine::new(
+        &mut room.db,
+        "R1",
+        &git,
+        &offerings,
+        crate::manager::ports::Ports {
+            worker: &mut worker,
+            checker: &mut checker,
+            judge: &mut judge,
+            clock: &room.clock,
+        },
+    );
+    for _ in 0..8 {
+        if !told.borrow().judge.is_empty() {
+            break;
+        }
+        engine.tick()?;
+    }
+    let told = told.borrow();
+    assert!(told.judge[0].contains(KEPT), "{}", told.judge[0]);
     Ok(())
 }

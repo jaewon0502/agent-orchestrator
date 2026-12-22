@@ -1,0 +1,181 @@
+//! What the worker and the judge are told the person asked for: the answers of screen 0 and
+//! the confirmed design (§25), ahead of the goal's own words. The planner's cards are its
+//! reading of these; a requirement it leaves off every card still reaches both this way.
+//!
+//! Nothing here comes from a worker, and nothing says which model wrote the design, so the
+//! judge stays blind (§8.2). The text is bounded; whatever does not fit is named.
+
+use orch_contract::{AnswerChoice, Blueprint, ProofStep, Question};
+use orch_store::{Connection, read, v4};
+
+use super::super::engine::Result;
+use crate::phase0::blueprint::load_blueprint;
+
+/// The whole brief, in UTF-8 bytes: what the judge's goal block holds.
+const BRIEF_MAX: usize = 12_000;
+/// What long confirmed items leave at least for the goal's own words.
+const WORDS_FLOOR: usize = 3_000;
+/// One answer or one design line, so that none crowds out the rest.
+const ITEM_MAX: usize = 2_000;
+/// Headings and cut notes.
+const FRAME: usize = 300;
+
+const LEAD: &str = "Confirmed requirements. Where they differ from the original request at the \
+                    end, they win.";
+const WORDS: &str = "Original request:";
+
+/// `text` cut to `max` bytes, saying how much is gone.
+fn clip(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_owned();
+    }
+    let mut end = max.saturating_sub(48);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let left = text[end..].chars().count();
+    format!("{} [cut: {left} characters left out]", &text[..end])
+}
+
+/// One entry of a list. Its further lines are indented, so that no text in it reads as a
+/// heading of the prompt around it.
+fn item(label: &str, text: &str) -> String {
+    clip(
+        &format!("- {label}: {}", text.trim().replace('\n', "\n  ")),
+        ITEM_MAX,
+    )
+}
+
+/// The questions a person answered. One they left to the planner is not a decision of theirs.
+fn answers(questions: &[Question]) -> Vec<String> {
+    let mut lines = Vec::new();
+    for q in questions {
+        let Some(answer) = &q.answer else { continue };
+        let chosen = match answer.choice {
+            AnswerChoice::Opt1 => Some(1),
+            AnswerChoice::Opt2 => Some(2),
+            AnswerChoice::Opt3 => Some(3),
+            _ => None,
+        }
+        .and_then(|n| q.options.iter().find(|o| o.n == n))
+        .map(|o| &o.text.text);
+        if let Some(text) = answer.free_text.as_ref().map(|t| &t.text).or(chosen) {
+            lines.push(item("Question", &q.prompt.text));
+            lines.push(item("Answer", text));
+        }
+    }
+    lines
+}
+
+fn shown(proof: &ProofStep) -> Option<String> {
+    let command = proof.command.as_ref()?;
+    let mut expect = Vec::new();
+    if let Some(code) = proof.expect.exit_code {
+        expect.push(format!("exit code {code}"));
+    }
+    expect.extend(
+        proof
+            .expect
+            .stdout_contains
+            .iter()
+            .map(|s| format!("output contains {s:?}")),
+    );
+    Some(format!("{} ({})", command.display, expect.join("; ")))
+}
+
+fn design(bp: &Blueprint) -> Vec<String> {
+    let mut lines = vec![item("Result", &bp.summary.headline.text)];
+    lines.extend(
+        bp.summary
+            .sections
+            .iter()
+            .map(|s| item(&s.title.text, &s.body.text)),
+    );
+    for m in &bp.contracts.work.milestones {
+        let name = m.milestone.as_str();
+        lines.push(item(name, &m.goal.text));
+        lines.extend(
+            bp.contracts
+                .verification
+                .proofs
+                .iter()
+                .filter(|p| m.proofs.contains(&p.proof_id))
+                .filter_map(shown)
+                .map(|text| item(&format!("{name} shows"), &text)),
+        );
+    }
+    lines
+}
+
+/// The design the person (or Auto) confirmed last; a newer one they have not confirmed does
+/// not count yet.
+fn confirmed(conn: &Connection, goal_id: &str) -> Result<Option<Blueprint>> {
+    let Some(latest) = v4::latest_blueprint(conn, goal_id)? else {
+        return Ok(None);
+    };
+    for version in (1..=latest.version).rev() {
+        let loaded = load_blueprint(conn, goal_id, Some(version)).map_err(super::unreadable)?;
+        if let Some(bp) = loaded.filter(|b| b.confirmed.is_some()) {
+            return Ok(Some(bp));
+        }
+    }
+    Ok(None)
+}
+
+/// The goal as the worker and the judge read it. A goal without screens 0 and 1, such as one
+/// made from a card file, is its own words.
+pub(crate) fn goal_brief(conn: &Connection, goal: &read::GoalRow) -> Result<String> {
+    if orch_store::user_version(conn)? < 4 {
+        return Ok(goal.prompt.clone());
+    }
+    let Some(row) = v4::get_phase0_session(conn, &goal.id)? else {
+        return Ok(goal.prompt.clone());
+    };
+    let mut items = Vec::new();
+    let questions: std::result::Result<Vec<Question>, _> = row
+        .questions
+        .into_iter()
+        .map(serde_json::from_value)
+        .collect();
+    match questions {
+        Ok(questions) => {
+            let answered = answers(&questions);
+            if !answered.is_empty() {
+                items.push("Answers the person gave:".to_owned());
+                items.extend(answered);
+            }
+        }
+        Err(_) => items.push("- The person's answers could not be read.".to_owned()),
+    }
+    if let Some(bp) = confirmed(conn, &goal.id)? {
+        items.push(format!("Confirmed design, version {}:", bp.version));
+        items.extend(design(&bp));
+    }
+    if items.is_empty() {
+        return Ok(goal.prompt.clone());
+    }
+    let room = BRIEF_MAX - FRAME - goal.prompt.len().min(WORDS_FLOOR);
+    let mut out = format!("{LEAD}\n");
+    let (mut used, mut left_out) = (0, 0);
+    for line in &items {
+        // Once one does not fit, the later ones stay out too: the order is the priority.
+        if left_out == 0 && used + line.len() < room {
+            used += line.len() + 1;
+            out.push_str(line);
+            out.push('\n');
+        } else {
+            left_out += 1;
+        }
+    }
+    if left_out > 0 {
+        out.push_str(&format!(
+            "[cut: {left_out} more lines of the confirmed items did not fit this prompt]\n"
+        ));
+    }
+    let words = clip(
+        &goal.prompt,
+        BRIEF_MAX.saturating_sub(out.len() + WORDS.len() + 2),
+    );
+    out.push_str(&format!("{WORDS}\n{words}"));
+    Ok(out)
+}
