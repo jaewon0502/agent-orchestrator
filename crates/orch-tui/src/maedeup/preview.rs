@@ -7,7 +7,7 @@ pub(super) fn sample() -> Board {
         status: "정상".into(),
         merged: 7,
         goals: [("G7  팀 캘린더",5,7),("G8  로그인 세션",4,6),("G9  공휴일",2,4)]
-        .map(|(title,merged,total)| Goal{title:title.into(),merged,total}).into(),
+        .map(|(title,merged,total)| Goal{title:title.into(),merged,total,..Goal::default()}).into(),
         jobs: [
             (
                 "C0043",

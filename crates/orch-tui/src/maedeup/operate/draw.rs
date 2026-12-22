@@ -1,0 +1,893 @@
+//! Drawing for the operating screen. Every text from outside keeps its source label and loses
+//! its control characters; keys and targets never come from what is drawn here.
+use super::{
+    Operate, Purpose, T,
+    attach::Body,
+    find, first_page,
+    intake::{Compose, PLAYBOOKS},
+};
+use crate::{
+    i18n::{self, Part, source_label},
+    maedeup::{
+        mapping::{notice, plain},
+        theme::*,
+    },
+};
+use orch_contract::{
+    AnswerChoice, ApprovalMode, Blueprint, DisplayText, EngineState, FieldOrigin, FolderKind,
+    GoalPhase as Phase, LandingTarget, LeaseState, Locale, Phase0Session, PlainMessageRef,
+    PlaybookKind, PrepareStep, Question, RunMode, StepStatus, Violation,
+};
+use ratatui::{
+    buffer::Buffer,
+    layout::{Position, Rect},
+    style::Color,
+    text::{Line, Span},
+    widgets::{Paragraph, Widget, Wrap},
+};
+use std::time::Instant;
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
+
+const MIN: (u16, u16) = (48, 15);
+
+pub(super) fn labelled(locale: Locale, text: &DisplayText) -> String {
+    let more = if text.truncated { "…" } else { "" };
+    let source = source_label(locale, text.origin);
+    format!("[{source}] {}{more}", plain(&text.text))
+}
+
+/// Keep the author's line breaks, each line cleaned on its own.
+pub(super) fn block(locale: Locale, text: &DisplayText, out: &mut Vec<Line<'static>>) {
+    let source = source_label(locale, text.origin);
+    let last = text.text.lines().count().saturating_sub(1);
+    for (i, row) in text.text.lines().enumerate() {
+        let head = if i == 0 {
+            format!("  [{source}] ")
+        } else {
+            "  ".into()
+        };
+        let more = if i == last && text.truncated {
+            "…"
+        } else {
+            ""
+        };
+        out.push(Line::from(span(
+            format!("{head}{}{more}", plain(row)),
+            TEXT,
+        )));
+    }
+}
+
+pub(super) fn label(locale: Locale, msg: &PlainMessageRef) -> String {
+    let Some(parts) = i18n::label(locale, msg) else {
+        return msg.key.as_str().to_owned();
+    };
+    parts
+        .iter()
+        .map(|part| match part {
+            Part::Literal(text) => (*text).to_owned(),
+            Part::Value(value) => plain(&i18n::format_value(value)),
+            Part::Text(text) => plain(&text.text),
+        })
+        .collect()
+}
+
+pub(super) fn list(items: impl IntoIterator<Item = String>, none: &str) -> String {
+    let joined = items.into_iter().collect::<Vec<_>>().join(", ");
+    if joined.is_empty() {
+        none.to_owned()
+    } else {
+        plain(&joined)
+    }
+}
+
+pub(super) fn violations(locale: Locale, rows: &[Violation], out: &mut Vec<Line<'static>>) {
+    if rows.is_empty() {
+        return;
+    }
+    let title = T::Violations.text(locale);
+    out.push(Line::from(span(format!("{title} {}", rows.len()), RED)));
+    for v in rows {
+        let text = format!(
+            "  {} · {}",
+            notice(locale, &v.message),
+            plain(&v.field_path)
+        );
+        out.push(Line::from(span(text, RED)));
+    }
+}
+
+fn question(
+    l: Locale,
+    n: usize,
+    count: usize,
+    q: &Question,
+    selected: bool,
+    out: &mut Vec<Line<'static>>,
+) {
+    let color = if selected { GOLD } else { MUTED };
+    let mark = if selected { "▸" } else { " " };
+    let state = if q.answer.is_some() {
+        T::Answered
+    } else {
+        T::Unanswered
+    };
+    out.push(Line::from(vec![
+        span(format!("{mark} {}/{count}  ", n + 1), color),
+        span(labelled(l, &q.prompt), if selected { WHITE } else { TEXT }),
+        span(format!("  · {}", state.text(l)), color),
+    ]));
+    let chosen = q.answer.as_ref().map(|a| a.choice);
+    let row = |key: &str, text: String, choice: AnswerChoice| {
+        let picked = chosen == Some(choice);
+        let dot = if picked { "●" } else { "○" };
+        Line::from(span(
+            format!("     {dot} {key}  {text}"),
+            if picked { GOLD } else { TEXT },
+        ))
+    };
+    for o in &q.options {
+        let choice = match o.n {
+            1 => AnswerChoice::Opt1,
+            2 => AnswerChoice::Opt2,
+            3 => AnswerChoice::Opt3,
+            _ => continue,
+        };
+        let mut text = labelled(l, &o.text);
+        if o.recommended {
+            text.push(' ');
+            text.push_str(T::Recommended.text(l));
+        }
+        out.push(row(&o.n.to_string(), text, choice));
+    }
+    let mut free = T::FreeAnswer.text(l).to_owned();
+    if let Some(text) = q.answer.as_ref().and_then(|a| a.free_text.as_ref()) {
+        free.push_str(": ");
+        free.push_str(&labelled(l, text));
+    }
+    out.push(row("4", free, AnswerChoice::Free));
+    out.push(row(
+        "s",
+        T::AiDecides.text(l).into(),
+        AnswerChoice::AiDecide,
+    ));
+    out.push(Line::default());
+}
+
+fn blueprint(l: Locale, bp: &Blueprint, out: &mut Vec<Line<'static>>) {
+    violations(l, &bp.violations, out);
+    let origin = |field: &str| {
+        // A value can be recorded for the field or for a part of it.
+        let at = bp.field_origins.iter().find(|(path, _)| {
+            path.strip_prefix(field)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with(['.', '[']))
+        });
+        at.map_or("", |(_, origin)| match origin {
+            FieldOrigin::Human => T::OriginHuman.text(l),
+            FieldOrigin::AiDecided => T::OriginDecided.text(l),
+            FieldOrigin::AiAuto => T::OriginAuto.text(l),
+            _ => "",
+        })
+    };
+    let none = T::None.text(l);
+    let mut fact = |title: T, field: &str, value: String| {
+        let mut spans = vec![
+            span(format!("{}  ", title.text(l)), MUTED),
+            span(value, TEXT),
+        ];
+        let from = origin(field);
+        if !from.is_empty() {
+            spans.push(span(format!("  ({from})"), CODEX));
+        }
+        out.push(Line::from(spans));
+    };
+    let ai = bp
+        .field_origins
+        .values()
+        .filter(|o| !matches!(o, FieldOrigin::Human))
+        .count();
+    fact(T::AiCount, "-", ai.to_string());
+    // The language is hard to change later, so it comes first (§25.2).
+    let env = &bp.contracts.environment;
+    let tools = env.toolchains.iter().map(|t| {
+        let version = t.version.as_deref().unwrap_or("");
+        format!("{} {version} · {}", t.lang, t.manager)
+    });
+    fact(
+        T::Toolchain,
+        "contracts.environment.toolchains",
+        list(tools, none),
+    );
+    let packages = env.packages.iter().map(|p| p.name.clone());
+    fact(
+        T::Packages,
+        "contracts.environment.packages",
+        list(packages, none),
+    );
+    let kind = match bp.playbook {
+        PlaybookKind::Feature => T::Feature.text(l),
+        PlaybookKind::Prototype => T::Prototype.text(l),
+        PlaybookKind::Bugfix => T::Bugfix.text(l),
+        PlaybookKind::Hillclimb => T::Hillclimb.text(l),
+        PlaybookKind::Gardening => T::Gardening.text(l),
+        _ => bp.playbook.as_str(),
+    };
+    fact(
+        T::Playbook,
+        "playbook",
+        format!("{kind} · {}", notice(l, &bp.playbook_reason)),
+    );
+    let work = &bp.contracts.work;
+    let target = match work.landing.target {
+        LandingTarget::Branch => T::LandBranch.text(l),
+        LandingTarget::DraftPr => T::LandDraft.text(l),
+        LandingTarget::Main => T::LandMain.text(l),
+        _ => work.landing.target.as_str(),
+    };
+    fact(
+        T::Landing,
+        "contracts.work.landing.target",
+        format!("{target} · {}", plain(&work.landing.branch)),
+    );
+    fact(
+        T::Reserve,
+        "contracts.work.limits.preset",
+        format!("{}%", work.limits.human_reserve_pct),
+    );
+    let spec = &bp.contracts.verification;
+    let mut checks = spec.m1_checks.clone();
+    checks.extend(spec.full_test.iter().cloned());
+    fact(
+        T::Checks,
+        "contracts.verification.checks",
+        format!("{} · {}", spec.checks.len(), list(checks, none)),
+    );
+    let proofs = spec.proofs.iter().map(|p| p.kind.as_str().to_owned());
+    fact(
+        T::Proofs,
+        "contracts.verification.proofs",
+        list(proofs, none),
+    );
+    let rules = bp.guardrails.iter().filter(|g| g.enabled);
+    fact(
+        T::Guardrails,
+        "guardrails",
+        list(rules.map(|g| g.rule_id.clone()), none),
+    );
+    fact(
+        T::Skills,
+        "applied_skills",
+        list(bp.applied_skills.iter().cloned(), none),
+    );
+    let zones = work
+        .zones
+        .iter()
+        .map(|z| format!("{} ({})", labelled(l, &z.name), z.owns_paths.join(" ")));
+    fact(T::Zones, "contracts.work.zones", list(zones, none));
+    if let Some(arena) = &bp.arena {
+        let (a, b) = &arena.options;
+        let text = format!(
+            "{} · {} / {}",
+            labelled(l, &arena.question),
+            labelled(l, a),
+            labelled(l, b)
+        );
+        fact(T::Arena, "arena", text);
+    }
+    out.push(Line::default());
+    out.push(Line::from(span(labelled(l, &bp.summary.headline), WHITE)));
+    for section in &bp.summary.sections {
+        out.push(Line::from(span(labelled(l, &section.title), GEMINI)));
+        block(l, &section.body, out);
+    }
+    for m in &work.milestones {
+        out.push(Line::from(vec![
+            span(format!("{}  ", m.milestone.as_str()), GEMINI),
+            span(labelled(l, &m.goal), TEXT),
+        ]));
+    }
+}
+
+fn progress(l: Locale, s: &Phase0Session, out: &mut Vec<Line<'static>>) {
+    if let Some(prepare) = &s.prepare {
+        for (step, status) in &prepare.steps {
+            let name = match step {
+                PrepareStep::Canonical => T::StepCanonical.text(l),
+                PrepareStep::SeedTree => T::StepSeedTree.text(l),
+                PrepareStep::Environment => T::StepEnvironment.text(l),
+                PrepareStep::Baseline => T::StepBaseline.text(l),
+                PrepareStep::SeedCommit => T::StepSeedCommit.text(l),
+                PrepareStep::FolderLand => T::StepFolderLand.text(l),
+                _ => step.as_str(),
+            };
+            let (mark, color) = match status {
+                StepStatus::Ok => ("✓", GEMINI),
+                StepStatus::Running => ("…", GOLD),
+                StepStatus::Failed => ("✗", RED),
+                StepStatus::Skipped => ("–", MUTED),
+                _ => ("·", MUTED),
+            };
+            out.push(Line::from(span(format!("{mark} {name}"), color)));
+        }
+        if let Some(detail) = &prepare.failed_detail {
+            out.push(Line::from(span(notice(l, detail), RED)));
+        }
+        for row in &prepare.log_tail {
+            block(l, row, out);
+        }
+    }
+    if let Some(plan) = &s.plan {
+        violations(l, &plan.violations, out);
+        for card in &plan.cards {
+            out.push(Line::from(vec![
+                span(format!("{}  ", card.milestone.as_str()), GEMINI),
+                span(labelled(l, &card.title), TEXT),
+            ]));
+        }
+    }
+    for action in s.failure.iter().flat_map(|menu| &menu.actions) {
+        let supported = action.action.is_some_and(|a| {
+            a == orch_contract::ActionKind::LaunchRevise || super::menu_params(a).is_some()
+        });
+        let mut text = format!("{}  {}", plain(&action.key), label(l, &action.label));
+        if !supported {
+            text.push_str(" · ");
+            text.push_str(T::Unsupported.text(l));
+        }
+        out.push(Line::from(span(
+            text,
+            if supported { WHITE } else { MUTED },
+        )));
+    }
+}
+
+fn count(lines: &[Line<'static>], width: u16) -> usize {
+    Paragraph::new(lines.to_vec())
+        .wrap(Wrap { trim: false })
+        .line_count(width)
+}
+
+/// One goal's page, before it is laid out.
+struct Sheet {
+    head: String,
+    about: String,
+    note: Option<(String, Color)>,
+    keys: T,
+    lines: Vec<Line<'static>>,
+    /// The first line of the selected row, and the line after it.
+    focus: Option<(usize, usize)>,
+}
+
+fn size(bytes: usize) -> String {
+    match bytes {
+        0..1024 => format!("{bytes}B"),
+        _ => format!("{}KB", bytes.div_ceil(1024)),
+    }
+}
+
+fn phase0_stage(phase: Phase) -> T {
+    match phase {
+        Phase::Questioning => T::Questions,
+        Phase::Blueprint => T::Blueprint,
+        Phase::Preparing | Phase::PrepFailed => T::Prepare,
+        Phase::Planning | Phase::Launching => T::Plan,
+        _ => T::Intake,
+    }
+}
+
+fn head(l: Locale, goal: &str, stage: &str, mode: ApprovalMode) -> String {
+    let mode = match mode {
+        ApprovalMode::Auto => T::ModeAuto.text(l),
+        _ => T::ModeReview.text(l),
+    };
+    format!("{} {} · {stage} · {mode}", T::Goal.text(l), plain(goal))
+}
+
+impl Operate {
+    fn sheet(&self, l: Locale) -> Option<Sheet> {
+        if let Some(compose) = &self.compose {
+            self.frame.as_ref()?;
+            return Some(self.compose_sheet(l, compose));
+        }
+        if let Some(s) = self.session() {
+            return Some(self.phase0_sheet(l, s));
+        }
+        let (module, view) = self.page()?;
+        let mut lines = Vec::new();
+        violations(l, &self.refusals, &mut lines);
+        let focus = (module.draw)(&view, &mut lines);
+        Some(Sheet {
+            head: head(
+                l,
+                &view.goal.goal_id,
+                (module.stage)(&view).text(l),
+                view.goal.approval_mode,
+            ),
+            about: labelled(l, &view.goal.title),
+            note: None,
+            keys: (module.keys)(&view),
+            lines,
+            focus,
+        })
+    }
+
+    fn compose_sheet(&self, l: Locale, compose: &Compose) -> Sheet {
+        let mut lines = Vec::new();
+        violations(l, &self.refusals, &mut lines);
+        let mut say = |text: String, color| lines.push(Line::from(span(text, color)));
+        match self.folder() {
+            Some(f) => {
+                let (kind, color) = match f.kind {
+                    FolderKind::Empty => (T::FolderEmpty, TEXT),
+                    FolderKind::Git => (T::FolderGit, TEXT),
+                    FolderKind::Plain => (T::FolderPlain, GOLD),
+                    _ => (T::FolderRefused, RED),
+                };
+                let mut facts = vec![plain(&f.path_display), kind.text(l).to_owned()];
+                facts.extend(f.default_branch.as_deref().map(plain));
+                facts.extend(f.languages.iter().map(|s| plain(s)));
+                say(facts.join(" · "), color);
+                if let Some(n) = f.dirty_files.filter(|&n| n > 0) {
+                    say(format!("{} ({n})", T::FolderDirty.text(l)), GOLD);
+                }
+            }
+            None if self.looking() => say(T::Loading.text(l).into(), MUTED),
+            None => say(T::LoadFailed.text(l).into(), RED),
+        }
+        let (mode, color) = match compose.mode {
+            ApprovalMode::Auto => (T::StartAuto, GOLD),
+            _ => (T::ModeReview, TEXT),
+        };
+        say(
+            format!("{}  {}", T::ApprovalMode.text(l), mode.text(l)),
+            color,
+        );
+        for file in &compose.files {
+            let (head, facts, color) = match &file.body {
+                Body::Ready { text, masked } => {
+                    let note = if *masked { T::FileMasked.text(l) } else { "" };
+                    let facts = [size(text.len()), note.to_owned()];
+                    (T::Attached, facts, if *masked { GOLD } else { TEXT })
+                }
+                Body::OverLimit => (
+                    T::NotAttached,
+                    [T::FileOverLimit.text(l).into(), String::new()],
+                    RED,
+                ),
+                Body::Unreadable => (
+                    T::NotAttached,
+                    [T::FileUnreadable.text(l).into(), String::new()],
+                    RED,
+                ),
+            };
+            let mut row = format!("{}  {}", head.text(l), file.name);
+            for fact in facts.iter().filter(|f| !f.is_empty()) {
+                row.push_str(" · ");
+                row.push_str(fact);
+            }
+            say(row, color);
+        }
+        if compose.choosing {
+            say(String::new(), TEXT);
+            say(T::PickFolder.text(l).into(), WHITE);
+            for (key, text) in [
+                ("1", T::PickInit),
+                ("2", T::PickSubfolder),
+                ("3", T::PickCancel),
+            ] {
+                say(format!("  {key}  {}", text.text(l)), TEXT);
+            }
+        }
+        Sheet {
+            head: T::NewGoal.text(l).into(),
+            about: String::new(),
+            note: None,
+            keys: T::KeysPick,
+            lines,
+            focus: None,
+        }
+    }
+
+    /// The sentence behind the questions (§25.1). It was sent, so it is only shown.
+    fn input_lines(l: Locale, s: &Phase0Session, out: &mut Vec<Line<'static>>) {
+        out.push(Line::from(span(T::InputStage.text(l), WHITE)));
+        block(l, &s.input_text, out);
+        for a in &s.attachments {
+            out.push(Line::from(span(
+                format!("  {} · {} B", plain(&a.name), a.bytes),
+                TEXT,
+            )));
+        }
+        out.push(Line::from(span(plain(&s.folder.path_display), MUTED)));
+    }
+
+    fn phase0_sheet(&self, l: Locale, s: &Phase0Session) -> Sheet {
+        let stage = phase0_stage(s.phase);
+        let version = s
+            .blueprint
+            .as_ref()
+            .filter(|_| s.phase == Phase::Blueprint)
+            .map(|bp| format!(" v{}", bp.version))
+            .unwrap_or_default();
+        let mut lines = Vec::new();
+        violations(l, &self.refusals, &mut lines);
+        let mut focus = None;
+        match s.phase {
+            Phase::Questioning if self.at_input => Self::input_lines(l, s, &mut lines),
+            Phase::Questioning if !s.questions.is_empty() => {
+                for (i, q) in s.questions.iter().enumerate() {
+                    let start = lines.len();
+                    question(l, i, s.questions.len(), q, i == self.row, &mut lines);
+                    if i == self.row {
+                        focus = Some((start, lines.len() - 1));
+                    }
+                }
+                let rest = s.questions.iter().filter(|q| q.answer.is_none()).count();
+                if rest > 0 {
+                    lines.push(Line::from(span(
+                        format!("Enter: {} {rest}", T::RestAi.text(l)),
+                        MUTED,
+                    )));
+                }
+            }
+            Phase::Questioning | Phase::Intake => {
+                lines.push(Line::from(span(T::MakingQuestions.text(l), GOLD)));
+            }
+            Phase::Blueprint => match &s.blueprint {
+                Some(bp) => blueprint(l, bp, &mut lines),
+                None => lines.push(Line::from(span(T::MakingBlueprint.text(l), GOLD))),
+            },
+            _ => {
+                if s.phase == Phase::Planning && s.failure.is_none() {
+                    lines.push(Line::from(span(T::MakingPlan.text(l), GOLD)));
+                }
+                progress(l, s, &mut lines);
+            }
+        }
+        Sheet {
+            head: head(
+                l,
+                &s.goal_id,
+                &format!("{}{version}", stage.text(l)),
+                s.approval_mode,
+            ),
+            about: labelled(l, &s.input_text),
+            note: self.countdown(l, s),
+            keys: self.keys(s),
+            lines,
+            focus,
+        }
+    }
+
+    fn keys(&self, s: &Phase0Session) -> T {
+        match s.phase {
+            Phase::Questioning if self.at_input => T::KeysInput,
+            Phase::Questioning if !s.questions.is_empty() => T::KeysQuestions,
+            Phase::Intake | Phase::Questioning => T::KeysWait,
+            Phase::Blueprint if s.blueprint.as_ref().is_some_and(|b| b.confirmed.is_none()) => {
+                T::KeysBlueprint
+            }
+            Phase::Launching => T::KeysLaunch,
+            Phase::PrepFailed | Phase::Planning if s.failure.is_some() => T::KeysFailure,
+            _ => T::KeysRead,
+        }
+    }
+
+    /// Conditions that change what an approval leads to. They stay in view on every page.
+    fn warning(&self, l: Locale) -> Option<(String, Color)> {
+        let s = self.snapshot()?;
+        let mut parts = Vec::new();
+        match s.engine.state {
+            EngineState::Stopped => parts.push(T::Stopped.text(l)),
+            EngineState::Paused => parts.push(T::Paused.text(l)),
+            _ => {}
+        }
+        if s.modes.run_mode == RunMode::Foreground
+            && matches!(s.engine.lease, LeaseState::Lost | LeaseState::Released)
+        {
+            parts.push(T::LeaseGone.text(l));
+        }
+        (!parts.is_empty()).then(|| (parts.join(" · "), RED))
+    }
+
+    fn countdown(&self, l: Locale, s: &Phase0Session) -> Option<(String, Color)> {
+        let deadline = s.countdown_deadline.filter(|d| d.is_finite())?;
+        let left = (deadline - self.engine_now(Instant::now())).ceil();
+        if left <= 0.0 {
+            return Some((T::EngineTurn.text(l).into(), GOLD));
+        }
+        let text = if s.phase == Phase::Launching {
+            T::AutoLaunch
+        } else {
+            T::AutoConfirm
+        };
+        Some((format!("{left:.0}s {}", text.text(l)), GOLD))
+    }
+
+    fn status(&self, l: Locale) -> Option<(String, Color)> {
+        if let Some(n) = &self.notice {
+            let mut text = n.text.text(l).to_owned();
+            if let Some(detail) = &n.detail {
+                text.push_str(" · ");
+                text.push_str(detail);
+            }
+            if self.settling.is_some() {
+                text.push_str(" · ");
+                text.push_str(T::Settling.text(l));
+            }
+            let calm = matches!(n.text, T::Done | T::Cancelled | T::StopDone | T::MovedOn);
+            return Some((text, if calm { GEMINI } else { RED }));
+        }
+        if self.sent.is_some() {
+            return Some((T::Sending.text(l).into(), GOLD));
+        }
+        self.settling
+            .as_ref()
+            .map(|_| (T::Settling.text(l).into(), GOLD))
+    }
+
+    /// Only a connection that was lost is a fault.
+    fn away_color(&self) -> Color {
+        if self.away == T::Offline { RED } else { GOLD }
+    }
+
+    fn access(&self) -> (T, Color) {
+        match &self.frame {
+            Some(f) if f.writable() => (T::Operate, GEMINI),
+            Some(f) if f.can_stop() => (T::StopOnly, GOLD),
+            Some(_) => (T::ReadOnly, WHITE),
+            None => (self.away, self.away_color()),
+        }
+    }
+
+    fn draw_home(&self, r: Rect, b: &mut Buffer) {
+        let l = self.locale();
+        (&self.home).render(area(r, 0, 0, r.width, r.height - 1), b);
+        let mut text = vec![span(format!("{} ", T::StopKey.text(l)), GOLD)];
+        if let Some((status, color)) = self.status(l) {
+            text.push(span(format!("· {status} "), color));
+        }
+        if self.frame.is_none() {
+            let away = format!("· {}", self.away.text(l));
+            text.push(span(away, self.away_color()));
+        } else {
+            let open = self.pages();
+            let writable = self.frame.as_ref().is_some_and(|f| f.writable());
+            if let Some((goal, why)) = first_page(&open) {
+                // A page that waits for nobody names its stage: a landed goal is not in progress.
+                let stage = || {
+                    let s = self.snapshot()?;
+                    if let Some(session) = find(s, goal) {
+                        return (!writable).then(|| phase0_stage(session.phase));
+                    }
+                    let (module, view) = self.view(s, goal)?;
+                    Some((module.stage)(&view))
+                };
+                // Without the right to act nothing here waits for the person. Only the words
+                // change: `g` still opens the same goal.
+                let (why, color) = match why.as_ref().filter(|_| writable) {
+                    Some(why) => (*why, GOLD),
+                    None => (stage().unwrap_or(T::InProgress), TEXT),
+                };
+                let more = if open.len() > 1 {
+                    format!(" (+{})", open.len() - 1)
+                } else {
+                    String::new()
+                };
+                text.push(span(
+                    format!(
+                        "· {} {}{more} · {}",
+                        plain(goal),
+                        why.text(l),
+                        T::OpenGoal.text(l)
+                    ),
+                    color,
+                ));
+            }
+        }
+        if self.frame.as_ref().is_some_and(|f| f.writable()) {
+            text.push(span(format!(" · {}", T::NewKey.text(l)), MUTED));
+        }
+        bar(b, r, r.height - 1, Line::from(text));
+    }
+
+    fn draw_goal(&self, r: Rect, b: &mut Buffer) {
+        let l = self.locale();
+        background(r, b);
+        let (access, color) = self.access();
+        let badge_text = format!(" {} ", access.text(l));
+        let mut head = vec![badge(&badge_text, color)];
+        let Some(page) = self.sheet(l) else {
+            // Nothing from a lost connection stays on the page.
+            if self.frame.is_none() {
+                line(b, r, 0, self.away.text(l), self.away_color());
+            } else {
+                bar(b, r, 0, Line::from(head));
+            }
+            if let Some((text, color)) = self.status(l) {
+                let rows = Paragraph::new(span(text, color)).wrap(Wrap { trim: false });
+                rows.render(area(r, 0, 2, r.width, 3), b);
+            }
+            self.foot(l, T::KeysRead, r, b);
+            self.draw_modal(l, area(r, 2, 4, r.width - 4, r.height - 7), b);
+            return;
+        };
+        head.push(span(format!("  {}", page.head), WHITE));
+        bar(b, r, 0, Line::from(head));
+        let inner = area(r, 1, 0, r.width - 2, r.height);
+        clipped(b, inner, 1, &page.about, MUTED);
+        if let Some((text, color)) = self.warning(l).or(page.note) {
+            clipped(b, inner, 2, &text, color);
+        }
+
+        let draft_height = match self.draft.borrow().as_ref().map(|d| &d.purpose) {
+            None => 0,
+            Some(purpose) if purpose.one_line() => 3,
+            Some(_) => 5,
+        };
+        let foot = self.foot(l, page.keys, r, b);
+        let status = self.status(l);
+        let status_rows = status.as_ref().map_or(1, |(text, color)| {
+            let rows = Paragraph::new(span(text.clone(), *color)).wrap(Wrap { trim: false });
+            let height = rows.line_count(inner.width).clamp(1, 3) as u16;
+            rows.render(
+                area(inner, 0, r.height - foot - height, inner.width, height),
+                b,
+            );
+            height
+        });
+        let below = foot + status_rows + draft_height;
+        let body = area(inner, 0, 3, inner.width, r.height.saturating_sub(below + 4));
+
+        let (lines, focus) = (page.lines, page.focus);
+        let end = count(&lines, body.width).saturating_sub(body.height.into());
+        // Keep the selected question in view; paging still reads on from there.
+        let base = focus.map_or(0, |(start, stop)| {
+            let top = count(&lines[..start], body.width);
+            let bottom = count(&lines[..stop], body.width);
+            bottom.saturating_sub(body.height.into()).min(top)
+        });
+        let offset = (base + usize::from(self.scroll.get())).min(end);
+        self.scroll
+            .set(u16::try_from(offset.saturating_sub(base)).unwrap_or(u16::MAX));
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .scroll((u16::try_from(offset).unwrap_or(u16::MAX), 0))
+            .render(body, b);
+        if offset < end {
+            line(b, inner, body.bottom() - r.y, T::MoreBelow.text(l), GOLD);
+        }
+        if draft_height > 0 {
+            let top = r.height - below;
+            self.draw_draft(l, area(inner, 0, top, inner.width, draft_height), b);
+        }
+        self.draw_modal(l, body, b);
+        self.painted.set(self.frame.is_some());
+    }
+
+    /// The emergency stop is always the first key named (§26.11). Returns the rows used.
+    fn foot(&self, l: Locale, keys: T, r: Rect, b: &mut Buffer) -> u16 {
+        let keys = if self.asking() || self.dialog.is_some() {
+            T::KeysDialog
+        } else if self.picking || self.compose.as_ref().is_some_and(|c| c.choosing) {
+            T::KeysPick
+        } else if self.compose.is_some() {
+            T::KeysGoal
+        } else if self.draft.borrow().is_some() {
+            T::KeysText
+        } else {
+            keys
+        };
+        let mut text = vec![
+            span(T::StopKey.text(l), GOLD),
+            span(format!(" · {}", keys.text(l)), MUTED),
+        ];
+        if self.pages().len() > 1 {
+            text.push(span(format!(" · {}", T::SwitchGoal.text(l)), MUTED));
+        }
+        let rows = Paragraph::new(Line::from(text)).wrap(Wrap { trim: true });
+        let height = rows.line_count(r.width).clamp(1, 4) as u16;
+        rows.render(area(r, 0, r.height - height, r.width, height), b);
+        height
+    }
+
+    fn draw_modal(&self, l: Locale, r: Rect, b: &mut Buffer) {
+        let mut lines = Vec::new();
+        let challenge = self.frame.as_ref().and_then(|f| f.challenge());
+        if let Some(c) = challenge {
+            lines.push(Line::from(span(notice(l, &c.op_label), WHITE)));
+            if c.human_only {
+                lines.push(Line::from(badge(T::HumanOnly.text(l), GOLD)));
+            }
+        } else if let Some(dialog) = &self.dialog {
+            lines.push(Line::from(span(dialog.title.text(l), WHITE)));
+            if let Some(detail) = &dialog.detail {
+                lines.push(Line::from(span(detail.clone(), TEXT)));
+            }
+        } else if self.picking {
+            lines.push(Line::from(span(T::PickPlaybook.text(l), WHITE)));
+            let blueprint = self.session().and_then(|s| s.blueprint.as_ref());
+            for (i, (kind, name)) in PLAYBOOKS.iter().enumerate() {
+                let now = blueprint.is_some_and(|b| b.playbook == *kind);
+                let (dot, color) = if now { ("●", GOLD) } else { ("○", TEXT) };
+                let text = format!("{dot} {}  {}", i + 1, name.text(l));
+                lines.push(Line::from(span(text, color)));
+            }
+        } else {
+            return;
+        }
+        let keys = if self.picking && challenge.is_none() {
+            T::KeysPick
+        } else {
+            T::KeysDialog
+        };
+        lines.push(Line::from(span(keys.text(l), GOLD)));
+        // The question grows with its text, and never hides the keys that answer it.
+        let height = count(&lines, r.width.saturating_sub(4)).clamp(4, 10) as u16 + 2;
+        let box_area = area(r, 0, 0, r.width, height.min(r.height));
+        background(box_area, b);
+        let inner = panel(b, box_area, "", RED);
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .render(inner, b);
+    }
+
+    fn draw_draft(&self, l: Locale, r: Rect, b: &mut Buffer) {
+        let mut draft = self.draft.borrow_mut();
+        let Some(draft) = draft.as_mut() else { return };
+        let title = match draft.purpose {
+            Purpose::Answer { .. } => T::AskAnswer,
+            Purpose::Page { title, .. } => title,
+            Purpose::Goal => T::AskGoal,
+            _ => T::AskRevise,
+        };
+        let inner = panel(b, r, title.text(l), GOLD);
+        let view = draft
+            .editor
+            .viewport(inner.width.into(), inner.height.into());
+        let rows = draft.editor.text().split('\n').skip(view.top);
+        for (y, row) in rows.take(inner.height.into()).enumerate() {
+            let (mut column, mut shown) = (0, String::new());
+            for g in row.graphemes(true) {
+                if column >= view.left {
+                    shown.push_str(g);
+                }
+                column += g.width();
+            }
+            line(b, inner, y as u16, shown, WHITE);
+        }
+        let at = Position::new(
+            inner.x + (view.column.saturating_sub(view.left)) as u16,
+            inner.y + (view.row.saturating_sub(view.top)) as u16,
+        );
+        if inner.contains(at) && self.dialog.is_none() && !self.asking() {
+            self.cursor.set(Some(at));
+        }
+    }
+}
+
+impl Widget for &Operate {
+    fn render(self, r: Rect, b: &mut Buffer) {
+        let r = r.intersection(b.area);
+        self.cursor.set(None);
+        if r.is_empty() {
+            self.painted.set(false);
+            return;
+        }
+        if r.width < MIN.0 || r.height < MIN.1 {
+            // A clipped decision cannot be approved.
+            self.painted.set(false);
+            background(r, b);
+            Paragraph::new(Span::from(T::TooSmall.text(self.locale())))
+                .wrap(Wrap { trim: true })
+                .render(r, b);
+            return;
+        }
+        if self.goal_page || self.compose.is_some() {
+            self.draw_goal(r, b);
+        } else {
+            self.draw_home(r, b);
+        }
+    }
+}
