@@ -86,6 +86,11 @@ impl<'a> Places<'a> {
         &self.blocked
     }
 
+    /// Forget the last refusal, so that a refusal seen afterwards is a new one.
+    pub(super) fn clear_blocked(&mut self) {
+        self.blocked.clear();
+    }
+
     pub fn admit(&mut self, now: f64, reservations: &[Reservation], new_peak: i64) -> bool {
         self.blocked.clear();
         if !self.mac_enabled {

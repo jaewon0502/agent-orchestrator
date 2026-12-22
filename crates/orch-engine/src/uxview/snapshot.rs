@@ -5,10 +5,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 
 use orch_contract::{
-    ArtifactForm, AttemptMode, BriefingScope, CONTRACT_VERSION, CardRow, CardState, CommanderState,
-    CommanderView, Counters, DisplayText, EngineHealth, EngineState, GoalPhase, GoalRow, HoldBrief,
-    HoldKind, LandingTarget, LeaseState, MessageRef, Milestone, OrchestrationView, PlaybookKind,
-    PremiseReport, RecoveryBanner, RunMode, Snapshot, StopState, TextOrigin, VerifyShare,
+    ActivityLine, ActivityVerb, ArtifactForm, AttemptMode, BriefingScope, CONTRACT_VERSION,
+    CardRow, CardState, CommanderState, CommanderView, Counters, DisplayText, EngineHealth,
+    EngineState, GoalPhase, GoalRow, HoldBrief, HoldKind, LandingTarget, LeaseState, MessageRef,
+    Milestone, OrchestrationView, PlaybookKind, PremiseReport, RecoveryBanner, RunMode, Snapshot,
+    StopState, TextOrigin, VerifyShare,
 };
 use orch_store::read::{self, AttemptRow, LineageRow, StopRow};
 use orch_store::{Connection, StoreError, notices, v4, work};
@@ -19,6 +20,7 @@ use super::todo::{self, HoldRow, Inputs};
 use super::{EngineFacts, TodoVersions, day_start, shown};
 use crate::control::PAUSE_KV_KEY;
 use crate::human::wire::MAX_MESSAGE_BYTES;
+use crate::manager::stall::{self, Stall};
 use crate::model::{GoalState, parse_kind};
 
 /// §27.1: a snapshot holds every unfinished card and the most recently merged ones.
@@ -740,6 +742,42 @@ fn holds<'a>(
         });
     }
     Ok(rows)
+}
+
+/// [`snapshot`] as the screens get it: each unfinished card that is not running also carries
+/// why it does not move ([`crate::manager::stall`]) as its activity, the code as the object.
+///
+/// # Errors
+/// As [`snapshot`].
+pub fn explained(
+    conn: &Connection,
+    facts: &EngineFacts,
+    now: f64,
+    versions: &mut TodoVersions,
+) -> Result<Snapshot, SnapshotError> {
+    let mut snap = snapshot(conn, facts, now, versions)?;
+    let stalls = stall::stalls(conn, now)?;
+    for card in &mut snap.cards {
+        let Some(stalled) = stalls.get(&card.card_id) else {
+            continue;
+        };
+        let verb = match stalled.why {
+            Stall::Running | Stall::Next => continue,
+            Stall::NoRoute => ActivityVerb::WaitingLimit,
+            Stall::Retry { .. } => ActivityVerb::Retrying,
+            _ => ActivityVerb::Idle,
+        };
+        card.activity = Some(ActivityLine {
+            at: stalled.since,
+            verb,
+            object: Some(shown(&stalled.why.code(), TextOrigin::Engine)),
+            stage: None,
+            idle_s: 0,
+            tool_calls: 0,
+        });
+    }
+    fit_wire_limit(&mut snap)?;
+    Ok(snap)
 }
 
 /// §27.3 `CardRow`. Only a running card shows its attempt; the model, milestone and activity

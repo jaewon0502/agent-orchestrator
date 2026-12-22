@@ -177,14 +177,44 @@ pub(super) struct Checks<'a> {
     pub baselines: super::baseline::Baselines,
 }
 
+/// What a failed check says about tests, in ids the manager already holds: required ids and
+/// ids that passed on the base tree, never other text from the run.
+#[derive(Debug, Clone, Default)]
+pub(super) struct Tests {
+    /// Ran, and did not do as they had to.
+    pub at_fault: Vec<String>,
+    /// Did not run.
+    pub not_run: Vec<String>,
+    /// A test file could not be loaded.
+    pub load_error: bool,
+}
+
 pub(super) struct Report {
     pub result: CheckResult,
     pub stage: &'static str,
     pub failures: usize,
     pub flaky: usize,
+    pub tests: Tests,
 }
 
 impl Inspection {
+    /// What the inspection alone decides: a failure, or a change it could not read. `None`
+    /// leaves the answer to the checks that follow.
+    fn verdict(&self) -> Option<Report> {
+        self.failure().or_else(|| {
+            // The only thing that leaves an inspection incomplete (see `inspect`).
+            (!self.complete).then(|| Report {
+                result: CheckResult::CardProblem(
+                    "a changed path is not UTF-8, so the checks cannot read the change".into(),
+                ),
+                stage: "nonexec",
+                flaky: 0,
+                failures: 0,
+                tests: Tests::default(),
+            })
+        })
+    }
+
     fn failure(&self) -> Option<Report> {
         let code = self.failures.first()?;
         Some(Report {
@@ -192,6 +222,7 @@ impl Inspection {
             stage: "nonexec",
             flaky: 0,
             failures: self.failures.len(),
+            tests: Tests::default(),
         })
     }
 }
@@ -294,6 +325,7 @@ impl Checks<'_> {
                             stage: "acceptance",
                             flaky: 0,
                             failures: 0,
+                            tests: Tests::default(),
                         }));
                     }
                 }
@@ -308,11 +340,8 @@ impl Checks<'_> {
             &collect,
             Some(&place.shadows),
         )?;
-        if let Some(report) = inspection.failure() {
+        if let Some(report) = inspection.verdict() {
             return Ok(Some(report));
-        }
-        if !inspection.complete {
-            return Ok(None);
         }
         if let Some(pin) = job.pin {
             let problems =
@@ -323,17 +352,18 @@ impl Checks<'_> {
                     stage: "acceptance",
                     flaky: 0,
                     failures: problems.len(),
+                    tests: Tests::default(),
                 }));
             }
         }
         if let Some(local) = &self.local {
-            return Ok(super::execution::run(
+            return Ok(Some(super::execution::run(
                 local,
                 job,
                 self.full_test.as_ref(),
                 builds,
                 &self.baselines,
-            ));
+            )));
         }
         // Only the reference's no-criteria, no-full-test case is complete
         // here. Never infer the result of an unexecuted runner or red check.
@@ -348,6 +378,7 @@ impl Checks<'_> {
             stage: "done",
             flaky: 0,
             failures: 0,
+            tests: Tests::default(),
         }))
     }
 }
@@ -371,6 +402,7 @@ pub(super) struct Evidence {
     pub stage: &'static str,
     pub failures: usize,
     pub flaky: usize,
+    pub tests: Tests,
 }
 
 impl Evidence {
@@ -389,6 +421,7 @@ impl Evidence {
             stage: report.stage,
             failures: report.failures,
             flaky: report.flaky,
+            tests: report.tests.clone(),
         })
     }
 
@@ -507,5 +540,39 @@ mod tests {
         let line = format!("{}\n", "0123456789".repeat(100));
         std::fs::write(&script, line.repeat(MAX_SCAN_CHARS / line.len() + 1)).unwrap();
         assert_eq!(failures(&tree()), ["scan_too_large"]);
+    }
+
+    #[test]
+    fn a_path_that_is_not_utf8_is_a_card_problem_rather_than_no_answer() {
+        use crate::gitops::{Git, GitOptions, Run};
+        let tmp = tempfile::tempdir().unwrap();
+        let git = Git::new(&tmp.path().join("gitconfig"), GitOptions::default()).unwrap();
+        let dir = tmp.path().join("repo.git");
+        git.run(
+            &["init", "--bare", "-q", dir.to_str().unwrap()],
+            &Run::default(),
+        )
+        .unwrap();
+        let git = Canonical::new(git, &dir);
+        let write = |args: &[&str], data: &[u8]| {
+            let run = Run {
+                input: Some(data),
+                ..Run::default()
+            };
+            let out = git.run(args, run).unwrap();
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        let blob = write(&["hash-object", "-w", "--stdin"], b"x\n");
+        // Some file systems refuse such a name, so the tree is made without one.
+        let entry = [format!("100644 blob {blob}\t").as_bytes(), b"bad\xff\0"].concat();
+        let start = write(&["mktree"], b"");
+        let tree = write(&["mktree", "-z"], &entry);
+        let mut spec = CardSpec::new("check", CardKind::Chore, "Example", "Example");
+        spec.owns_paths.push("**".into());
+        let inspection = inspect(&git, &spec, &start, &tree, &[], &[], None, None).unwrap();
+        let report = inspection
+            .verdict()
+            .expect("the checks cannot read the change");
+        assert!(matches!(report.result, CheckResult::CardProblem(_)));
     }
 }

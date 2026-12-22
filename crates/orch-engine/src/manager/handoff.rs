@@ -9,6 +9,7 @@ use orch_store::{
 };
 use serde_json::{Value, json};
 
+use super::checker::Tests;
 use super::codec::enum_text;
 use super::end_mark::EndMark;
 use super::engine::{Engine, Result, key};
@@ -30,6 +31,9 @@ const HISTORY_FINDINGS: usize = 2;
 /// Caps on one entry of `checks`: the reason, and the required test ids and commands.
 const DETAIL_MAX_CHARS: usize = 1000;
 const NAMES_MAX: usize = 20;
+const NAME_MAX_CHARS: usize = 200;
+/// Why required tests did not run, in the manager's own words.
+const NOT_LOADED: &str = "A test file could not be loaded, so not every test ran.";
 /// `checks[].at` of the re-check just before a merge; the other is the attempt's own check.
 pub(super) const RECHECK: &str = "recheck before merge";
 
@@ -45,6 +49,8 @@ pub(super) struct Handoff {
     card_commands: Vec<String>,
     full_command: Option<String>,
     required: Vec<String>,
+    /// What this attempt's failed check said about tests.
+    failing: Tests,
     /// `check` was called: `save` looks up whether this attempt's check failed.
     checked: bool,
 }
@@ -60,6 +66,8 @@ pub(super) struct Failed<'a> {
     pub detail: &'a str,
     /// The tree the worker submitted: what tells a repeated change from a new one.
     pub tree: Option<&'a str>,
+    /// What it says about tests. A red check's at fault did not fail as they had to.
+    pub tests: &'a Tests,
 }
 
 fn command(c: &DoneCriterion) -> String {
@@ -145,7 +153,32 @@ impl Handoff {
         if !matches!(failed.stage, Some("acceptance" | "red_check" | "nonexec")) {
             commands.extend(self.full_command.clone());
         }
-        for (name, all) in [("commands", &commands), ("required_tests", &self.required)] {
+        let named = if failed.stage == Some("red_check") {
+            "not_red"
+        } else {
+            "failed"
+        };
+        let cleaned = |ids: &[String]| -> Vec<String> {
+            ids.iter()
+                .map(|t| {
+                    clean_text(&redact(t))
+                        .chars()
+                        .take(NAME_MAX_CHARS)
+                        .collect()
+                })
+                .collect()
+        };
+        let at_fault = cleaned(&failed.tests.at_fault);
+        let not_run = cleaned(&failed.tests.not_run);
+        if failed.tests.load_error {
+            entry["not_run_why"] = json!(NOT_LOADED);
+        }
+        for (name, all) in [
+            ("commands", &commands),
+            ("required_tests", &self.required),
+            (named, &at_fault),
+            ("not_run", &not_run),
+        ] {
             if all.is_empty() {
                 continue;
             }
@@ -161,9 +194,20 @@ impl Handoff {
             // submitted change failing the same way is known to repeat.
             let before = &prev["checks"][0];
             if failed.tree.is_some()
-                && ["at", "cause", "stage", "failures", "detail", "tree"]
-                    .iter()
-                    .all(|k| before[k] == entry[k])
+                && [
+                    "at",
+                    "cause",
+                    "stage",
+                    "failures",
+                    "detail",
+                    "tree",
+                    "failed",
+                    "not_red",
+                    "not_run",
+                    "not_run_why",
+                ]
+                .iter()
+                .all(|k| before[k] == entry[k])
             {
                 let first = before["same_change_as_attempt"]
                     .as_u64()
@@ -172,6 +216,11 @@ impl Handoff {
             }
         }
         self.data["checks"] = json!([entry]);
+    }
+
+    /// What the check that `check` is about to record said about tests.
+    pub fn failing(&mut self, tests: &Tests) {
+        self.failing = tests.clone();
     }
 
     pub fn check(&mut self, report: &str, blocked: Option<&str>, claims: Option<&Value>) {
@@ -260,6 +309,7 @@ impl Handoff {
             .to_owned();
         let prev = read::kv_get(tx, &self.key)?;
         let tree = read::get_attempt(tx, &self.attempt)?.and_then(|a| a.result_tree);
+        let failing = std::mem::take(&mut self.failing);
         self.failed(
             &Failed {
                 at: "check",
@@ -271,6 +321,7 @@ impl Handoff {
                     .unwrap_or(0),
                 detail: &detail,
                 tree: tree.as_deref(),
+                tests: &failing,
             },
             prev.as_ref(),
         );
@@ -383,6 +434,7 @@ impl Engine<'_> {
             .iter()
             .map(|t| clean_text(&redact(t)))
             .collect(),
+            failing: Default::default(),
             checked: false,
         })
     }
@@ -488,6 +540,7 @@ mod tests {
             card_commands: Vec::new(),
             full_command: None,
             required: Vec::new(),
+            failing: Default::default(),
             checked: false,
         }
     }
@@ -583,6 +636,7 @@ mod tests {
             card_commands: Vec::new(),
             full_command: None,
             required: Vec::new(),
+            failing: Default::default(),
             checked: false,
         };
         let failed = super::Failed {
@@ -592,6 +646,7 @@ mod tests {
             failures: 0,
             detail: "acceptance criteria failed",
             tree: Some("a-tree"),
+            tests: &Default::default(),
         };
         let mut first = handoff(1);
         first.failed(&failed, None);
@@ -600,5 +655,44 @@ mod tests {
         let mut third = handoff(3);
         third.failed(&failed, Some(&carried));
         assert_eq!(third.data["checks"][0]["same_change_as_attempt"], 1);
+    }
+
+    #[test]
+    fn failing_tests_are_cleaned_and_bounded() {
+        let mut handoff = super::Handoff {
+            key: String::new(),
+            data: serde_json::json!({ "attempt": 1 }),
+            attempt: String::new(),
+            card_commands: Vec::new(),
+            full_command: None,
+            required: Vec::new(),
+            failing: Default::default(),
+            checked: false,
+        };
+        let secret = format!("tests/test_a.py::test_key[sk-ant-api03-{}]", "A".repeat(24));
+        let long = format!("tests/test_a.py::test_long[{}]", "x".repeat(400));
+        let mut tests = vec![secret, long];
+        tests.extend((0..23).map(|n| format!("tests/test_a.py::test_{n}")));
+        handoff.failed(
+            &super::Failed {
+                at: "check",
+                cause: "implementation",
+                stage: Some("full_test"),
+                failures: 1,
+                detail: "tests passing on the base regressed on the candidate",
+                tree: None,
+                tests: &super::Tests {
+                    at_fault: tests,
+                    ..Default::default()
+                },
+            },
+            None,
+        );
+        let check = &handoff.data["checks"][0];
+        let named = check["failed"].as_array().unwrap();
+        assert_eq!(named.len(), 20);
+        assert_eq!(check["failed_left_out"], 5);
+        assert!(!named[0].as_str().unwrap().contains("sk-ant-"), "{check}");
+        assert_eq!(named[1].as_str().unwrap().chars().count(), 200);
     }
 }

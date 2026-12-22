@@ -57,8 +57,8 @@ use crate::diff::{DiffError, diff_view, valid_relative_path};
 use crate::feedback::{SubmitOutcome, submit_feedback};
 use crate::gitops::{Canonical, CollectOpts, Git, GitOptions, WIP_PREFIX, check_attempt_id};
 use crate::hold_actions::{
-    HoldActionError, HoldActionOutcome, MAX_CARD_JSON_BYTES, MAX_HINT_CHARS, accept_replan,
-    complete_workspace_fix_with_tree, edit_card, record_workspace_opened_with_tree,
+    EnableOutcome, HoldActionError, HoldActionOutcome, MAX_CARD_JSON_BYTES, MAX_HINT_CHARS,
+    accept_replan, complete_workspace_fix_with_tree, edit_card, record_workspace_opened_with_tree,
     retry_with_hint, retry_with_route, skip_card, workspace_kv_key,
 };
 use crate::manager::apply::ApplyFailure;
@@ -1074,6 +1074,13 @@ impl Board {
             let _ = self.publish(conn, facts, now);
             return Ok(lock(&self.gate).finish(req, response));
         }
+        if let ActionParams::OfferingEnable { offering_id } = &req.params
+            && let Some(response) = offering_enable_rejection(conn, req, offering_id)
+                .map_err(|()| WireError::new(ErrorCode::Internal))?
+        {
+            let _ = self.publish(conn, facts, now);
+            return Ok(lock(&self.gate).finish(req, response));
+        }
         if is_hold_action(&req.params)
             && let Some(response) = self
                 .hold_preflight_rejection(conn, req)
@@ -1213,7 +1220,8 @@ impl Board {
             | ActionParams::SkillsConfirm { .. }
             | ActionParams::SkillSetExcluded { .. }
             | ActionParams::FeedbackSubmit { .. }
-            | ActionParams::CliRecheck { .. } => true,
+            | ActionParams::CliRecheck { .. }
+            | ActionParams::OfferingEnable { .. } => true,
             ActionParams::ControlApply { .. }
             | ActionParams::SettingsSet { .. }
             | ActionParams::SettingsSetList { .. }
@@ -1245,6 +1253,9 @@ impl Board {
         }
         if let Some(done) = self.hold_action(conn, req, now) {
             return done.map(|r| (r, Vec::new()));
+        }
+        if let ActionParams::OfferingEnable { offering_id } = &req.params {
+            return offering_enable_action(conn, req, offering_id, now).map(|r| (r, Vec::new()));
         }
         if let ActionParams::GoalFollowup { goal_id } = &req.params {
             return self
@@ -3518,6 +3529,7 @@ fn confirm_label(
             Err(_) => return Err(()),
         },
         ActionParams::HoldSkipCard { .. } => message(MessageKey::ActionHoldSkipCardLabel),
+        ActionParams::OfferingEnable { .. } => message(MessageKey::ActionOfferingEnableLabel),
         other => match hold_card_id(other) {
             Some(card_id) => with(
                 MessageKey::ConfirmUnhold,
@@ -3526,6 +3538,56 @@ fn confirm_label(
             None => return Ok(None),
         },
     }))
+}
+
+/// The answer of an `offering_enable` that does nothing: a malformed request, an unknown
+/// offering, or one off after a leak, which needs an identity this socket cannot verify.
+fn offering_enable_rejection(
+    conn: &Connection,
+    req: &ActionRequest,
+    offering_id: &str,
+) -> Result<Option<ActionResponse>, ()> {
+    if req.item_id.is_some()
+        || req.target.is_some()
+        || req.expect.item_version.is_some()
+        || req.expect.blueprint.is_some()
+        || req.expect.merge_id.is_some()
+    {
+        return Ok(Some(bad_request_response(req)));
+    }
+    // NULL when there is no such offering.
+    let off: Option<bool> = conn
+        .query_row(
+            "SELECT MAX(disabled) FROM offerings WHERE id = ?1",
+            [offering_id],
+            |r| r.get(0),
+        )
+        .map_err(drop)?;
+    Ok(match off {
+        None => Some(not_found_response(req)),
+        Some(true) if crate::hold_actions::leak_disabled(conn, offering_id).map_err(drop)? => {
+            Some(refused(req))
+        }
+        Some(_) => None,
+    })
+}
+
+fn offering_enable_action(
+    conn: &mut Connection,
+    req: &ActionRequest,
+    offering_id: &str,
+    now: f64,
+) -> Result<ActionResponse, ()> {
+    if let Some(rejection) = offering_enable_rejection(conn, req, offering_id)? {
+        return Ok(rejection);
+    }
+    Ok(
+        match crate::hold_actions::enable_offering(conn, offering_id, now).map_err(drop)? {
+            EnableOutcome::On => done_response(req),
+            EnableOutcome::Leaked => refused(req),
+            EnableOutcome::NotFound => not_found_response(req),
+        },
+    )
 }
 
 fn done_response(req: &ActionRequest) -> ActionResponse {

@@ -764,7 +764,14 @@ pub fn load_diagnosis(
     });
     let blocked = blocked_dependents(conn, card_id)?;
 
-    let report = failure_diagnosis(DiagnosisInputs {
+    // A card that never ran has no attempt to summarize: what stopped it is its dependency.
+    let dependency_skipped = read::card_hold(conn, card_id)?
+        .and_then(|h| h.facts)
+        .is_some_and(|f| {
+            f.get("blocker").and_then(serde_json::Value::as_str)
+                == Some(crate::manager::rules::DEPENDENCY_CANCELLED)
+        });
+    let mut report = failure_diagnosis(DiagnosisInputs {
         card_id: card.id,
         lineage_id: card.lineage_id,
         lineage_slug: card.slug,
@@ -781,6 +788,13 @@ pub fn load_diagnosis(
         blocked_dependents: blocked,
         premise_report,
     });
+    if dependency_skipped {
+        report.summary.0 = msg(
+            MessageKey::DiagnosisBlockedMissingSubtask,
+            &[("attempt", Scalar::Int(1))],
+            Vec::new(),
+        );
+    }
     Ok(valid_diagnosis(&report).then_some(report))
 }
 

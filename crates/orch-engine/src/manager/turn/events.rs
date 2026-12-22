@@ -408,6 +408,11 @@ impl Stream {
     }
 
     pub fn failure(&self, error: WorkerFailure) -> Failure {
+        // Printing past a cap is a runaway turn, whatever it had done. An account
+        // refusal it had already reported still explains it.
+        if error == WorkerFailure::OutputCap {
+            return self.refusal().map_or(Failure::Task, Failure::Infra);
+        }
         // The process supervisor interrupts both deadlines and runaway
         // turns with SIGINT. Neither a pre-init timeout nor a zero-tool
         // timeout counts as a task failure.
@@ -429,7 +434,8 @@ impl Stream {
         stderr: &str,
         headroom: impl FnOnce() -> Option<bool>,
     ) -> Failure {
-        if error == Timeout {
+        // A turn cut for its time or its output may still have been refused by its account.
+        if matches!(error, Timeout | WorkerFailure::OutputCap) {
             if adapter.login_prompt(stderr) {
                 self.auth = true;
             }
@@ -717,7 +723,7 @@ impl Stream {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use WorkerFailure::{AgyQuotaLeft, LimitReached, LimitUntil, PolicyBlock};
+    use WorkerFailure::{AgyQuotaLeft, LimitReached, LimitUntil, OutputCap, PolicyBlock};
     use orch_harness::{ApiRetry, ErrorEvent, ErrorSource, RateLimit};
     use std::fs;
     use std::os::unix::{fs::symlink, process::ExitStatusExt};
@@ -912,6 +918,17 @@ mod tests {
             let reason = s.tool(&launch, &tool).unwrap_err();
             assert!(matches!(s.failure(reason), Failure::Task));
         }
+    }
+
+    #[test]
+    fn printing_past_a_cap_is_a_task_failure_unless_the_account_was_refused() {
+        let mut s = Stream::new(Role::R1, Duration::from_secs(600));
+        assert!(matches!(s.failure(WorkerFailure::OutputCap), Failure::Task));
+        s.auth = true;
+        assert!(matches!(
+            s.failure(WorkerFailure::OutputCap),
+            Failure::Infra(LoginRequired)
+        ));
     }
 
     #[test]
@@ -1555,7 +1572,11 @@ mod tests {
                 Drift,
             ),
         ];
-        for (stderr_events, login_text, headroom, expected) in cases {
+        // A turn cut for its output was as refused by its account as one cut for its time.
+        for (cut, (stderr_events, login_text, headroom, expected)) in [Timeout, OutputCap]
+            .iter()
+            .flat_map(|cut| cases.iter().map(move |case| (*cut, case.clone())))
+        {
             let adapter = StubAdapter {
                 harness: "agy",
                 stderr_events,
@@ -1564,10 +1585,10 @@ mod tests {
             let mut s = stream();
             s.tool(&launch(Role::R1), &read(json!({}))).unwrap();
             let stderr = login_text.unwrap_or("AGY_ERROR");
-            let result = s.finish_error(&adapter, Timeout, stderr, || headroom);
+            let result = s.finish_error(&adapter, cut, stderr, || headroom);
             assert!(
                 matches!(result, Failure::Infra(reason) if reason == expected),
-                "expected {expected:?}"
+                "{cut:?}: expected {expected:?}"
             );
         }
         // Without account or login evidence on stderr, post-tool timeout remains Failure::Task.
@@ -1576,11 +1597,13 @@ mod tests {
             stderr_events: Vec::new(),
             login_text: Some("waiting for authentication"),
         };
-        let mut s = stream();
-        s.tool(&launch(Role::R1), &read(json!({}))).unwrap();
-        assert!(matches!(
-            s.finish_error(&adapter, Timeout, "ordinary timeout", || None),
-            Failure::Task
-        ));
+        for cut in [Timeout, OutputCap] {
+            let mut s = stream();
+            s.tool(&launch(Role::R1), &read(json!({}))).unwrap();
+            assert!(matches!(
+                s.finish_error(&adapter, cut, "ordinary timeout", || None),
+                Failure::Task
+            ));
+        }
     }
 }

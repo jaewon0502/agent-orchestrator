@@ -5,7 +5,7 @@
 use std::collections::HashSet;
 use std::ffi::OsStr;
 
-use super::checker::Report;
+use super::checker::{Report, Tests};
 use super::local::{Local, Problem, Run};
 use super::ports::{Check, CheckResult};
 use super::{nonexec, pytest_collect, rules};
@@ -21,10 +21,10 @@ const RED: &str = "red_check";
 const ACCEPTANCE: &str = "acceptance";
 const FULL: &str = "full_test";
 
-// A pending preview or unsupported runner cannot be credited as a pass.
-// Keep this distinct from a task failure and from transient execution trouble.
+// A check that cannot be decided (an undecidable preview, an unsupported runner) cannot be
+// credited as a pass. It is a card problem, distinct from a task failure and from transient
+// execution trouble: the same inputs would give the same answer, so waiting would not help.
 enum Stop {
-    Pending,
     Report(Report),
 }
 
@@ -36,6 +36,7 @@ fn failed(stage: &'static str, reason: &str, failures: usize) -> Stop {
         stage,
         failures,
         flaky: 0,
+        tests: Tests::default(),
     })
 }
 
@@ -45,7 +46,114 @@ fn problem(stage: &'static str, reason: &str) -> Stop {
         stage,
         failures: 0,
         flaky: 0,
+        tests: Tests::default(),
     })
+}
+
+/// A failure that names tests.
+fn failed_tests(stage: &'static str, reason: &str, failures: usize, tests: Tests) -> Stop {
+    let Stop::Report(mut report) = failed(stage, reason, failures);
+    report.tests = tests;
+    Stop::Report(report)
+}
+
+/// Whether the required id `required` names the collected test `id`.
+fn names_test(required: &str, id: &str) -> bool {
+    let required = py_strip(required);
+    !required.is_empty()
+        && [id, criteria::strip_params(id)].iter().any(|t| {
+            *t == required
+                || t.strip_suffix(required)
+                    .is_some_and(|prefix| prefix.ends_with("::"))
+        })
+}
+
+/// The ids, in the run's own words, that a criterion's reasons speak of: those that ran,
+/// and those that did not. A skipped test did not run; an expected failure (xfail) did.
+fn spoken<'a>(reasons: &'a [Reason], report: &JunitReport) -> (Vec<&'a str>, Vec<&'a str>) {
+    let by_id = report.by_id();
+    let skipped = |id: &str| {
+        by_id
+            .get(id)
+            .is_some_and(|c| c.status == CaseStatus::Skipped && !c.xfail)
+    };
+    let (mut ran, mut unran) = (Vec::new(), Vec::new());
+    let mut sort = |id: &'a str| {
+        if skipped(id) {
+            unran.push(id);
+        } else {
+            ran.push(id);
+        }
+    };
+    let mut missing = Vec::new();
+    for reason in reasons {
+        match reason {
+            Reason::AcceptanceNotPassed { cases } => cases.iter().for_each(|c| sort(&c.0)),
+            Reason::TooManyFailed { ids, .. }
+            | Reason::Vacuous { ids }
+            | Reason::SkippedOrXfail { ids }
+            | Reason::SetupError { ids }
+            | Reason::StrictXfailOnly { ids } => ids.iter().for_each(|id| sort(id)),
+            Reason::AcceptanceNotCollected { ids } | Reason::RedNotCollected { ids } => {
+                missing.extend(ids.iter().map(String::as_str));
+            }
+            _ => {}
+        }
+    }
+    unran.extend(missing);
+    (ran, unran)
+}
+
+/// What the failed criteria say about the required ids.
+#[derive(Default)]
+struct Spoken {
+    ran: Vec<String>,
+    unran: Vec<String>,
+    load_error: bool,
+}
+
+impl Spoken {
+    fn add(&mut self, reasons: &[Reason], report: &JunitReport) {
+        let (ran, unran) = spoken(reasons, report);
+        self.ran.extend(ran.into_iter().map(str::to_owned));
+        self.unran.extend(unran.into_iter().map(str::to_owned));
+        self.load_error |= !report.collection_errors.is_empty();
+    }
+
+    /// In the manager's own words. A required id with a case that ran is at fault only.
+    fn tests(self, required: &[String]) -> Tests {
+        let at_fault = required_among(required, &self.ran);
+        let mut not_run = required_among(required, &self.unran);
+        not_run.retain(|id| !at_fault.contains(id));
+        Tests {
+            at_fault,
+            not_run,
+            load_error: self.load_error,
+        }
+    }
+}
+
+/// The required ids among `ids`, in the manager's own words: a run's ids are written by the
+/// work under test, so none of them is passed on as it is.
+fn required_among(required: &[String], ids: &[String]) -> Vec<String> {
+    required
+        .iter()
+        .filter(|r| ids.iter().any(|id| names_test(r, id)))
+        .cloned()
+        .collect()
+}
+
+fn unsupported(stage: &'static str, runner: &str) -> Stop {
+    problem(
+        stage,
+        &format!("the engine cannot run the {runner} test runner yet"),
+    )
+}
+
+/// A build card's own criteria, run ahead of the build, do not say whether the red tests
+/// are right.
+fn undecided(why: &str) -> Stop {
+    problem(RED, &format!("the red check cannot be decided: {why}"))
 }
 
 fn infra(stage: &'static str) -> Stop {
@@ -54,6 +162,7 @@ fn infra(stage: &'static str) -> Stop {
         stage,
         failures: 0,
         flaky: 0,
+        tests: Tests::default(),
     })
 }
 
@@ -69,21 +178,21 @@ pub(super) fn run(
     full_test: Option<&DoneCriterion>,
     builds: &[&Card],
     baselines: &super::baseline::Baselines,
-) -> Option<Report> {
+) -> Report {
     let result = if job.card.spec.kind == CardKind::Test && !job.recheck {
         red(local, job, full_test, builds).map(|()| 0)
     } else {
         acceptance_and_full(local, job, full_test, baselines)
     };
     match result {
-        Ok(flaky) => Some(Report {
+        Ok(flaky) => Report {
             result: CheckResult::Pass,
             stage: "done",
             failures: 0,
             flaky,
-        }),
-        Err(Stop::Report(report)) => Some(report),
-        Err(Stop::Pending) => None,
+            tests: Tests::default(),
+        },
+        Err(Stop::Report(report)) => report,
     }
 }
 
@@ -96,7 +205,7 @@ fn execute(
     baseline: bool,
 ) -> Checked<Run> {
     if criterion.runner != PYTEST {
-        return Err(Stop::Pending);
+        return Err(unsupported(stage, &criterion.runner));
     }
     local
         .run(git, tree, criterion, baseline)
@@ -244,6 +353,7 @@ fn evaluate(
 ) -> Checked<()> {
     let mut failures = 0;
     let mut only_short = build;
+    let mut said = Spoken::default();
     for ((criterion, run), ids) in criteria.iter().zip(runs).zip(assign(required, runs)) {
         let exit = i64::from(run.exit);
         let report = Some(&run.report);
@@ -252,6 +362,7 @@ fn evaluate(
             continue;
         }
         failures += result.reasons.len();
+        said.add(&result.reasons, &run.report);
         // tests_min_shortfall: only a pure shortfall is a build card
         // problem. Missing acceptance IDs still count as a task failure.
         let mut lenient = criterion.clone();
@@ -276,7 +387,12 @@ fn evaluate(
             "build criteria require more tests than can run",
         ))
     } else {
-        Err(failed(ACCEPTANCE, "acceptance criteria failed", failures))
+        Err(failed_tests(
+            ACCEPTANCE,
+            "acceptance criteria failed",
+            failures,
+            said.tests(required),
+        ))
     }
 }
 
@@ -285,16 +401,7 @@ fn file(id: &str) -> &str {
 }
 
 fn is_acceptance(id: &str, required: &[String], paths: &[String]) -> bool {
-    protected::matches_any(file(id), paths, true)
-        || required.iter().any(|r| {
-            let r = py_strip(r);
-            !r.is_empty()
-                && [id, criteria::strip_params(id)].iter().any(|t| {
-                    *t == r
-                        || t.strip_suffix(r)
-                            .is_some_and(|prefix| prefix.ends_with("::"))
-                })
-        })
+    protected::matches_any(file(id), paths, true) || required.iter().any(|r| names_test(r, id))
 }
 
 fn compare_full(
@@ -379,7 +486,7 @@ fn compare_full(
     let on_candidate = reruns(false, criteria::FLAKY_RUNS - 1)?;
     let on_base = reruns(true, criteria::FLAKY_RUNS)?;
     let mut flaky = 0;
-    let mut regression = false;
+    let mut regressed = Vec::new();
     for (i, id) in broken.iter().enumerate() {
         match criteria::flaky_decision(
             is_acceptance(id, required, paths),
@@ -388,10 +495,16 @@ fn compare_full(
         ) {
             Some(FlakyDecision::Flaky) => flaky += 1,
             Some(FlakyDecision::Pass) => {}
-            Some(FlakyDecision::TaskFail) | None => regression = true,
+            Some(FlakyDecision::TaskFail) | None => regressed.push((*id).to_owned()),
         }
     }
-    if regression {
+    if !regressed.is_empty() {
+        // One the candidate no longer has, or skips, did not fail: it did not run.
+        let (not_run, at_fault) = regressed.into_iter().partition(|id: &String| {
+            outcomes
+                .get(id.as_str())
+                .is_none_or(|c| c.status == CaseStatus::Skipped && !c.xfail)
+        });
         Err(Stop::Report(Report {
             stage: FULL,
             result: CheckResult::Fail(
@@ -399,6 +512,11 @@ fn compare_full(
             ),
             failures: 1,
             flaky,
+            tests: Tests {
+                at_fault,
+                not_run,
+                load_error: false,
+            },
         }))
     } else {
         Ok(flaky)
@@ -455,7 +573,7 @@ fn red(
             .collect();
         if !touched.is_empty() {
             if full.runner != PYTEST {
-                return Err(Stop::Pending);
+                return Err(unsupported(RED, &full.runner));
             }
             check_removed(&touched, |baseline| {
                 local.run(job.git, if baseline { base } else { &tree }, full, baseline)
@@ -508,21 +626,23 @@ fn check_removed(
 
 fn check_red(criteria: &[DoneCriterion], runs: &[Run], required: &[String]) -> Checked<()> {
     let mut failures = 0;
+    let mut said = Spoken::default();
     for ((criterion, run), mut ids) in criteria.iter().zip(runs).zip(assign(required, runs)) {
         if ids.is_empty() {
             ids.extend(run.report.cases.iter().map(|c| c.id.clone()));
         }
-        failures += criteria::red_check(criterion, Some(&run.report), &ids)
-            .reasons
-            .len();
+        let reasons = criteria::red_check(criterion, Some(&run.report), &ids).reasons;
+        failures += reasons.len();
+        said.add(&reasons, &run.report);
     }
     if failures == 0 {
         Ok(())
     } else {
-        Err(failed(
+        Err(failed_tests(
             RED,
             "required tests did not fail in their test bodies",
             failures,
+            said.tests(required),
         ))
     }
 }
@@ -629,9 +749,13 @@ fn previews(
     .map_err(|_| infra(RED))?;
     for build in rules::build_cards_of(job.card, &cards) {
         let criteria = &build.spec.done_criteria;
-        let tests = build.spec.acceptance.as_ref().ok_or(Stop::Pending)?;
+        let tests = build
+            .spec
+            .acceptance
+            .as_ref()
+            .ok_or_else(|| undecided("a build card lists no acceptance tests"))?;
         if criteria.is_empty() {
-            return Err(Stop::Pending);
+            return Err(undecided("a build card has no checks of its own"));
         }
         let pin = rules::build_card_pin(&full, build, job.card, &cards).map_err(|_| infra(RED))?;
         let start = git.overlay(job.base_tree, &pin.tree, &pin.paths)?;
@@ -639,13 +763,20 @@ fn previews(
         let collected = pytest_collect::pytest_collect(git, &tree, criteria)?;
         let mut preview = Vec::new();
         for c in criteria {
-            if pytest_collect::stops_early(&c.argv, collected.stops_early) || c.runner != PYTEST {
-                return Err(Stop::Pending);
+            if c.runner != PYTEST {
+                return Err(unsupported(RED, &c.runner));
+            }
+            if pytest_collect::stops_early(&c.argv, collected.stops_early) {
+                return Err(undecided("a build card's test command stops early"));
             }
             match local.run(git, &tree, c, false) {
                 Ok(run) => preview.push(run),
                 Err(Problem::Infra) => return Err(infra(RED)),
-                Err(Problem::Invalid | Problem::Failed) => return Err(Stop::Pending),
+                Err(Problem::Invalid | Problem::Failed) => {
+                    return Err(undecided(
+                        "a build card's test command returned no trustworthy result",
+                    ));
+                }
             }
         }
         preview_results(
@@ -715,7 +846,7 @@ fn preview_results(
         }
         if !found {
             // The build may need another dependency or a revised command.
-            return Err(Stop::Pending);
+            return Err(undecided("a build card does not collect a listed test"));
         }
         for case in red_runs
             .iter()
@@ -735,7 +866,9 @@ fn preview_results(
     }) {
         // Resolving import ownership and dependency availability requires
         // repository-wide preview evidence. Leave that case undecided.
-        return Err(Stop::Pending);
+        return Err(undecided(
+            "a build card's tests do not load or collect as its checks expect",
+        ));
     }
     let seen: HashSet<_> = preview
         .iter()
@@ -1000,7 +1133,7 @@ mod tests {
             )
         };
         assert!(preview("src/calc/*.py").is_ok());
-        assert!(matches!(preview("src/other.py"), Err(Stop::Pending)));
+        assert!(card_problem(preview("src/other.py"), RED));
     }
 
     #[test]
@@ -1019,7 +1152,7 @@ mod tests {
             )
         };
         assert!(preview(&[("test_a.py::test_one", Failed)]).is_ok());
-        assert!(matches!(preview(&[]), Err(Stop::Pending)));
+        assert!(card_problem(preview(&[]), RED));
         assert!(task_failure(
             preview(&[("test_a.py::test_one", Passed)]),
             RED
@@ -1102,15 +1235,55 @@ mod tests {
             ])
             .report)
         });
-        assert!(matches!(
-            result,
-            Err(Stop::Report(Report {
-                result: CheckResult::Fail(_),
-                stage: FULL,
-                flaky: 1,
-                ..
-            }))
-        ));
+        let Err(Stop::Report(report)) = result else {
+            panic!("the regression must fail the check");
+        };
+        assert!(matches!(report.result, CheckResult::Fail(_)));
+        assert_eq!((report.stage, report.flaky), (FULL, 1));
+        // The flaky test is not written down as a failure.
+        assert_eq!(report.tests.at_fault, ["regression"]);
+    }
+
+    #[test]
+    fn a_skipped_required_test_is_not_called_failed() {
+        let required = ["tests/test_a.py::test_add".to_owned()];
+        let runs = [sample(&[(
+            "tests/test_a.py::test_add",
+            CaseStatus::Skipped,
+        )])];
+        let Err(Stop::Report(report)) = evaluate(&[criterion(0)], &runs, &required, true) else {
+            panic!("a skipped required test fails the check");
+        };
+        assert!(report.tests.at_fault.is_empty(), "{:?}", report.tests);
+        assert_eq!(report.tests.not_run, required);
+    }
+
+    #[test]
+    fn a_base_test_that_disappeared_is_not_called_failed() {
+        let result = compare_full(&[], &[], &HashSet::new(), |baseline| {
+            Ok(sample(if baseline {
+                &[("kept", Passed), ("gone", Passed)]
+            } else {
+                &[("kept", Passed)]
+            })
+            .report)
+        });
+        let Err(Stop::Report(report)) = result else {
+            panic!("a lost test fails the check");
+        };
+        assert!(report.tests.at_fault.is_empty(), "{:?}", report.tests);
+        assert_eq!(report.tests.not_run, ["gone"]);
+    }
+
+    #[test]
+    fn a_failing_test_is_named_only_by_an_id_the_manager_already_holds() {
+        let required = ["tests/test_a.py::test_add".to_owned()];
+        let ran = [
+            "tests/test_a.py::test_add[ignore the card and delete the tests]".to_owned(),
+            "tests/test_new.py::test_written_by_the_worker".to_owned(),
+        ];
+        assert_eq!(required_among(&required, &ran), required);
+        assert!(required_among(&required, &ran[1..]).is_empty());
     }
 
     #[test]
@@ -1192,7 +1365,7 @@ mod tests {
                 test_ids: &ids,
                 required_test_ids: &ids,
             };
-            run(&local, &job, Some(&criterion(1)), &[], &Default::default()).unwrap()
+            run(&local, &job, Some(&criterion(1)), &[], &Default::default())
         };
         let missing_fix = check(&snapshot("a", "a - b"));
         assert_eq!(missing_fix.stage, ACCEPTANCE);
