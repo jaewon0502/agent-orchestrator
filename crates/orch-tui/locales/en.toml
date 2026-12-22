@@ -841,3 +841,4 @@ ui.operate.run.stall.baseline_unusable = "the baseline test run on main is not u
 ui.operate.run.stall.worker_unavailable = "no worker can take it now"
 ui.operate.run.stall.admission = "not started for lack of memory or disk"
 ui.operate.run.stall.unreadable = "the stored card cannot be read"
+ui.operate.run.stall.lease_lost = "the engine paused because it lost the screen"

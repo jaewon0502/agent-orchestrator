@@ -394,6 +394,7 @@ screen_text! {
     StallWorker = "run.stall.worker_unavailable",
     StallAdmission = "run.stall.admission",
     StallUnreadable = "run.stall.unreadable",
+    StallLease = "run.stall.lease_lost",
 }
 
 impl ScreenText {

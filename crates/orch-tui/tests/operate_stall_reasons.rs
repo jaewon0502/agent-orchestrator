@@ -197,6 +197,7 @@ fn every_code_of_the_engine_is_said_in_words() {
         ("ready", "environment:baseline_unusable", T::StallBaseline),
         ("ready", "environment:worker_unavailable", T::StallWorker),
         ("ready", "environment:admission", T::StallAdmission),
+        ("ready", "environment:lease_lost", T::StallLease),
         ("ready", "card:unreadable", T::StallUnreadable),
         ("ready", "card:no_build", T::StallNoBuild),
     ] {
@@ -388,5 +389,89 @@ fn a_narrow_home_keeps_the_state_before_the_reason() {
         let row = text.lines().find(|l| l.contains(CARD)).expect(&text);
         assert!(row.contains("준비됨"), "{width}: {row}");
         assert_eq!(row.contains(ko(T::StallNoRoute)), whole, "{width}: {row}");
+    }
+}
+
+/// The row of the card on a wide home, after its title.
+fn at_home(state: &str, code: &str) -> String {
+    let mock = MockEngine::from_json(&data(state, engine(code)).to_string()).unwrap();
+    let mut home = Maedeup::from_snapshot(Some(mock.state()));
+    assert!(!home.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)));
+    let mut terminal = Terminal::new(TestBackend::new(200, 60)).unwrap();
+    terminal.draw(|f| f.render_widget(&home, f.area())).unwrap();
+    let text = terminal.backend().to_string();
+    let row = text.lines().find(|l| l.contains(CARD)).expect(&text);
+    row.split_once(TITLE).unwrap().1.to_owned()
+}
+
+#[test]
+fn a_card_that_waits_for_its_review_or_its_merge_says_why_on_both_screens() {
+    let at = epoch();
+    let retry = format!("environment:retry_at {:.0}", at + 90.0);
+    let dependency = format!("order:dependency {OTHER}");
+    for (state, code, text) in [
+        (
+            "judging",
+            retry.as_str(),
+            format!("{} 90", ko(T::StallRetry)),
+        ),
+        (
+            "judging",
+            "environment:no_route",
+            ko(T::StallNoRoute).into(),
+        ),
+        (
+            "judging",
+            "environment:admission",
+            ko(T::StallAdmission).into(),
+        ),
+        (
+            "judging",
+            "environment:lease_lost",
+            ko(T::StallLease).into(),
+        ),
+        ("judging", "person:paused", ko(T::StallPaused).into()),
+        (
+            "queued",
+            retry.as_str(),
+            format!("{} 90", ko(T::StallRetry)),
+        ),
+        (
+            "queued",
+            &dependency,
+            format!("{}: {OTHER}", ko(T::StallDependency)),
+        ),
+        ("queued", "environment:lease_lost", ko(T::StallLease).into()),
+        (
+            "merging",
+            &dependency,
+            format!("{}: {OTHER}", ko(T::StallDependency)),
+        ),
+        (
+            "ready",
+            &dependency,
+            format!("{}: {OTHER}", ko(T::StallDependency)),
+        ),
+    ] {
+        let page = said(state, engine(code));
+        assert!(page.starts_with(&because(&text)), "{state} {code}: {page}");
+        let home = at_home(state, code);
+        assert!(
+            home.contains(&format!(" · {text}")),
+            "{state} {code}: {home}"
+        );
+        for shown in [&page, &home] {
+            assert!(!shown.contains(code), "{state} {code}: {shown}");
+        }
+    }
+}
+
+#[test]
+fn a_lost_screen_is_not_told_as_a_persons_pause() {
+    let lost = said("ready", engine("environment:lease_lost"));
+    let paused = said("ready", engine("person:paused"));
+    assert_ne!(lost, paused);
+    for person in [T::WhyHuman, T::StallPerson, T::StallPaused] {
+        assert!(!lost.contains(ko(person)), "{lost}");
     }
 }

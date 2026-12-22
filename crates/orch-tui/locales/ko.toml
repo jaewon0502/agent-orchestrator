@@ -841,3 +841,4 @@ ui.operate.run.stall.baseline_unusable = "main의 기준 시험 결과를 쓸 �
 ui.operate.run.stall.worker_unavailable = "지금 맡길 수 있는 작업자가 없음"
 ui.operate.run.stall.admission = "메모리나 디스크가 모자라 시작을 미룸"
 ui.operate.run.stall.unreadable = "저장된 카드 내용을 읽을 수 없음"
+ui.operate.run.stall.lease_lost = "화면 연결이 끊겨 엔진이 일시정지함"

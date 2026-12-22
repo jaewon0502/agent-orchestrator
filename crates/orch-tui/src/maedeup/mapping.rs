@@ -313,6 +313,9 @@ pub(super) fn stall<'a>(s: &'a Snapshot, card: &CardRow) -> Option<Stall<'a>> {
         ("card", "no_build") => T::StallNoBuild,
         ("card", "unreadable") => T::StallUnreadable,
         ("environment", "no_route") => T::StallNoRoute,
+        // Not a person's pause. How it ends depends on more than this card (a goal that was
+        // under way needs `recovery_resume`), so the recovery row says that, not the reason.
+        ("environment", "lease_lost") => T::StallLease,
         ("environment", "waiting_env") => T::CardEnv,
         ("environment", "environment_check_failed") => T::StallCheck,
         ("environment", "baseline_unusable") => T::StallBaseline,
@@ -692,6 +695,15 @@ mod tests {
             (Held, "implementation:held_strikes", "보류", T::HeldStrikes),
             (Stopped, "person:stopped", "정지", T::WhyHuman),
             (Judging, "environment:no_route", "판정 중", T::StallNoRoute),
+            (
+                Judging,
+                "environment:admission",
+                "판정 중",
+                T::StallAdmission,
+            ),
+            (Ready, "environment:lease_lost", "준비됨", T::StallLease),
+            (Queued, "environment:lease_lost", "병합 대기", T::StallLease),
+            (Queued, "person:paused", "병합 대기", T::StallPaused),
         ] {
             let (board, decisions) = with_reason(state, Some(code), engine);
             assert_eq!(detail(&board), format!("{action} · {}", ko(why)));
