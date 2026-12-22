@@ -1117,11 +1117,9 @@ fn tests_that_a_broken_import_kept_from_running_are_not_called_failed() {
     not_run_for_a_load_error(&build_handoff(&f)["checks"][0]);
 }
 
-#[test]
-fn a_red_check_on_a_file_that_does_not_load_says_that_its_tests_did_not_run() {
-    let Some(python) = pytest::python() else {
-        return;
-    };
+/// The handoff check of a test card whose file, naming its own id, holds `source`.
+fn red_checked(source: &'static str) -> Option<Value> {
+    let python = pytest::python()?;
     let f = pair();
     // A test card names its own ids, as the planner writes them.
     let own = json!({"card":CARD,"paths":["test_calc.py"],"test_ids":["test_calc.py::test_add"]});
@@ -1131,8 +1129,7 @@ fn a_red_check_on_a_file_that_does_not_load_says_that_its_tests_did_not_run() {
             (own.to_string(), CARD),
         )
         .unwrap();
-    let missing = "from not_written_yet import x\n\ndef test_add():\n    assert x\n";
-    let test = Action::Change("test_calc.py", missing, false);
+    let test = Action::Change("test_calc.py", source, false);
     assert_eq!(
         local_worker(&f, &python, CARD, test).unwrap(),
         Turn::Checking
@@ -1143,5 +1140,28 @@ fn a_red_check_on_a_file_that_does_not_load_says_that_its_tests_did_not_run() {
         .unwrap()
         .unwrap();
     assert_eq!(handoff["checks"][0]["stage"], "red_check", "{handoff}");
-    not_run_for_a_load_error(&handoff["checks"][0]);
+    Some(handoff["checks"][0].clone())
+}
+
+#[test]
+fn a_red_check_on_a_file_that_does_not_load_says_that_its_tests_did_not_run() {
+    let missing = "from not_written_yet import x\n\ndef test_add():\n    assert x\n";
+    if let Some(check) = red_checked(missing) {
+        not_run_for_a_load_error(&check);
+    }
+}
+
+#[test]
+fn a_red_check_names_a_test_that_passed_before_the_work() {
+    if let Some(check) = red_checked("def test_add():\n    assert True\n") {
+        assert_eq!(
+            check["not_red"],
+            json!(["test_calc.py::test_add"]),
+            "{check}"
+        );
+        assert!(
+            check["not_run"].is_null() && check["not_run_why"].is_null(),
+            "{check}"
+        );
+    }
 }
