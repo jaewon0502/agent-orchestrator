@@ -606,7 +606,11 @@ impl Operate {
         if !self.opened_once {
             // Only at the start: a later goal must never take the screen from the person.
             self.opened_once = true;
-            let waiting = self.pages().into_iter().find(|(_, why)| why.is_some());
+            // Results to read can wait on the home, a question cannot.
+            let waiting = self
+                .pages()
+                .into_iter()
+                .find(|(_, why)| why.is_some_and(|w| w != T::WaitFinish));
             if let Some((goal, _)) = waiting {
                 self.goal = Some(goal);
                 self.goal_page = true;
