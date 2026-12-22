@@ -548,6 +548,58 @@ fn load_attempt_v4_meta(
     (mode, reported, premise)
 }
 
+/// The strike of an attempt: what failed after its CLI had ended well.
+struct CountedFailure {
+    reason: String,
+    tests: Vec<String>,
+    /// The judge failed this change, now or when an earlier attempt made the same one.
+    judged: bool,
+    judged_attempt: Option<String>,
+}
+
+fn counted_failure(
+    conn: &Connection,
+    attempt_id: &str,
+) -> Result<Option<CountedFailure>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT s.reason, s.test_ids, s.verdict_id IS NOT NULL, v.attempt_id \
+         FROM lineage_strikes s LEFT JOIN verdicts v ON v.id = s.verdict_id \
+         WHERE s.attempt_id = ?1 ORDER BY s.id DESC LIMIT 1",
+    )?;
+    let mut rows = stmt.query([attempt_id])?;
+    let Some(row) = rows.next()? else {
+        return Ok(None);
+    };
+    let tests: Option<String> = row.get(1)?;
+    Ok(Some(CountedFailure {
+        reason: row.get::<_, Option<String>>(0)?.unwrap_or_default(),
+        tests: tests
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default(),
+        judged: row.get(2)?,
+        judged_attempt: row.get(3)?,
+    }))
+}
+
+/// The stage at which the last check of an attempt failed.
+fn failed_check(conn: &Connection, attempt_id: &str) -> Result<Option<String>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT outcome, report FROM check_results \
+         WHERE attempt_id = ?1 AND purpose = 'attempt' ORDER BY checked_at DESC, id DESC LIMIT 1",
+    )?;
+    let mut rows = stmt.query([attempt_id])?;
+    let Some(row) = rows.next()? else {
+        return Ok(None);
+    };
+    let (outcome, report): (String, Option<String>) = (row.get(0)?, row.get(1)?);
+    if outcome != "fail" {
+        return Ok(None);
+    }
+    let report: Option<Value> = report.and_then(|r| serde_json::from_str(&r).ok());
+    let stage = report.as_ref().and_then(|r| r["stage"].as_str());
+    Ok(stage.filter(|s| !s.is_empty()).map(str::to_owned))
+}
+
 struct VerdictSummary {
     verdict: Option<VerdictValue>,
     verdict_model: Option<ModelInfo>,
@@ -611,7 +663,7 @@ fn load_latest_verdict(
                             .filter(|s| !s.is_empty())
                             .map(str::to_owned);
                     }
-                    if let Some(note) = ["message", "summary", "detail", "reason"]
+                    if let Some(note) = ["text", "message", "summary", "detail", "reason"]
                         .into_iter()
                         .find_map(|k| map.get(k).and_then(Value::as_str))
                         .map(str::trim)
@@ -682,7 +734,17 @@ pub fn load_diagnosis(
         {
             premise_report = Some(p);
         }
-        let verdict_info = load_latest_verdict(conn, &row.id, &offerings, &routes)?;
+        let failure = counted_failure(conn, &row.id)?;
+        let mut verdict_info = load_latest_verdict(conn, &row.id, &offerings, &routes)?;
+        // A change that repeats a failed one is not judged again: the strike names that verdict.
+        if verdict_info.is_none()
+            && let Some(judged) = failure.as_ref().and_then(|f| f.judged_attempt.as_deref())
+        {
+            verdict_info = load_latest_verdict(conn, judged, &offerings, &routes)?;
+            if let Some(v) = &mut verdict_info {
+                v.notes.clear();
+            }
+        }
         if let Some(v) = &verdict_info {
             if let Some(kind) = &v.finding_kind {
                 verdict_finding_kinds.insert(row.id.clone(), kind.clone());
@@ -703,6 +765,19 @@ pub fn load_diagnosis(
             .as_deref()
             .and_then(parse_json_enum)
             .unwrap_or(Outcome::TaskFail);
+        // The row says how the CLI ended. What failed after that is in the check result, the
+        // verdict and the strike.
+        let failed_check = failed_check(conn, &row.id)?;
+        let outcome = match (&failure, outcome) {
+            (Some(_), Outcome::Succeeded) if failed_check.is_some() => Outcome::TaskFail,
+            (Some(f), Outcome::Succeeded) if f.judged => Outcome::VerifierFail,
+            (_, outcome) => outcome,
+        };
+        if failed_check.is_some()
+            && let Some(f) = &failure
+        {
+            log_tail.extend(f.reason.lines().map(str::to_owned));
+        }
         let duration_s = match row.ended_at {
             Some(end) if end.is_finite() && row.started_at.is_finite() && end >= row.started_at => {
                 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -733,6 +808,12 @@ pub fn load_diagnosis(
                 .map(str::to_owned)
         } else {
             None
+        }
+        .or(failed_check);
+        // The strike keeps the acceptance tests of the card, not which of the others failed.
+        let failed_tests = match (check_stage.as_deref(), &failure) {
+            (Some("acceptance"), Some(f)) => f.tests.clone(),
+            _ => Vec::new(),
         };
         attempts.push(AttemptBrief {
             attempt_id: row.id.clone(),
@@ -746,7 +827,10 @@ pub fn load_diagnosis(
             ),
             outcome,
             check_stage,
-            failed_tests: Vec::new(),
+            failed_tests: failed_tests
+                .iter()
+                .map(|t| shown(t, TextOrigin::Worker))
+                .collect(),
             verdict: verdict_info.as_ref().and_then(|v| v.verdict),
             verdict_model: verdict_info.as_ref().and_then(|v| v.verdict_model.clone()),
             diversity: verdict_info.as_ref().and_then(|v| v.diversity),
@@ -895,6 +979,15 @@ fn build_summary(
                     &[
                         ("attempt", Scalar::Int(attempt_num)),
                         ("findings", Scalar::Int(latest_verdict_findings)),
+                    ],
+                    Vec::new(),
+                ),
+                // No message names one failed check of another kind, so the count is one.
+                Some(stage) => msg(
+                    MessageKey::DiagnosisSameGateCheck,
+                    &[
+                        ("check_id", Scalar::Str(stage.to_owned())),
+                        ("times", Scalar::Int(1)),
                     ],
                     Vec::new(),
                 ),
@@ -1286,6 +1379,113 @@ mod tests {
         // C00002 (direct) + C00003 (transitive via unfinished C00002); C00004 is merged so C00005 is not blocked.
         assert_eq!(blocked_dependents(&conn, "C00001").unwrap(), 2);
         assert_eq!(blocked_dependents(&conn, "C00999").unwrap(), 0);
+    }
+
+    /// The rows of a real three-strike hold: every CLI turn ended as `succeeded`.
+    #[test]
+    fn a_hold_names_the_check_or_the_verdict_that_failed_not_a_crash() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = orch_store::open(dir.path().join("orch.db")).unwrap();
+        orch_store::migrate(&mut conn).unwrap();
+        conn.execute_batch(
+            "PRAGMA foreign_keys = OFF;
+             INSERT INTO repos (id, source_path, canonical_path, default_branch, created_at)
+               VALUES ('R1', '/tmp/r', '/tmp/r', 'main', 1);
+             INSERT INTO lineages (id, repo_id, owns_paths, test_ids, strikes, held, created_at, updated_at)
+               VALUES ('L1', 'R1', '[]', '[]', 3, 1, 1, 1);
+             INSERT INTO cards (id, goal_id, repo_id, lineage_id, slug, kind, spec, state, created_at, updated_at)
+               VALUES ('C00001', 'G1', 'R1', 'L1', 'add', 'build', '{}', 'held', 1, 1);",
+        )
+        .unwrap();
+        let attempt = |id: &str| {
+            conn.execute(
+                "INSERT INTO attempts (id, card_id, lineage_id, role, offering_id, host_id, base_sha, start_tree, started_at, ended_at, outcome)
+                 VALUES (?1, 'C00001', 'L1', 'build', 'claude.claude_plan.default.high', 'local', 'abcdef0', 't', 1, 2, 'succeeded')",
+                [id],
+            )
+            .unwrap();
+        };
+        let strike = |attempt: &str, verdict: Option<&str>, reason: &str| {
+            conn.execute(
+                "INSERT INTO lineage_strikes (lineage_id, card_id, test_ids, attempt_id, verdict_id, reason, created_at)
+                 VALUES ('L1', 'C00001', '[\"tests/test_a.py::test_it\"]', ?1, ?2, ?3, 1)",
+                (attempt, verdict, reason),
+            )
+            .unwrap();
+        };
+        let failed_at = |attempt: &str, stage: &str| {
+            conn.execute(
+                "INSERT INTO check_results (repo_id, purpose, from_tree, tree, config_key, outcome, report, card_id, attempt_id, checked_at)
+                 VALUES ('R1', 'attempt', 't', ?1, 'k', 'fail', ?2, 'C00001', ?1, 1)",
+                (attempt, serde_json::json!({"stage": stage, "failures": 1}).to_string()),
+            )
+            .unwrap();
+        };
+        let load = || {
+            load_diagnosis(&conn, "C00001", None, Vec::new())
+                .unwrap()
+                .unwrap()
+        };
+
+        // The judge failed the first change, and the second attempt made the same one.
+        attempt("A1");
+        conn.execute(
+            "INSERT INTO verdicts (id, card_id, attempt_id, head_sha, patch_id, diff_sha256, verifier_offering, diversity, rubric_version, verdict, findings, repro_tests, created_at)
+             VALUES ('V1', 'C00001', 'A1', 'h', 'p', 'd', 'claude.claude_plan.default.high', 'same_vendor_diff_model', 'r', 'FAIL', ?1, '[]', 1)",
+            [r#"[{"text":"Missing edge case","path":"a.py","severity":"high"}]"#],
+        )
+        .unwrap();
+        strike("A1", Some("V1"), "verifier failed the change");
+        attempt("A2");
+        strike("A2", Some("V1"), "same change as a failed verdict");
+        let report = load();
+        assert_eq!(report.summary.0.key, MessageKey::DiagnosisVerdictFail);
+        assert_eq!(report.summary.0.args["attempt"], Scalar::Int(2));
+        assert_eq!(report.summary.0.args["findings"], Scalar::Int(1));
+        let notes: Vec<_> = report.judge_notes.iter().map(|n| n.text.as_str()).collect();
+        assert_eq!(notes, ["Missing edge case"]);
+        let ends = |r: &FailureDiagnosis| r.attempts.iter().map(|a| a.outcome).collect::<Vec<_>>();
+        assert_eq!(ends(&report), [Outcome::VerifierFail; 2]);
+
+        // Then the acceptance tests failed twice.
+        for id in ["A3", "A4"] {
+            attempt(id);
+            failed_at(id, "acceptance");
+            strike(id, None, "acceptance criteria failed");
+        }
+        let report = load();
+        assert_eq!(
+            report.summary.0.key,
+            MessageKey::DiagnosisTestFailedAcceptance
+        );
+        assert_eq!(
+            report.summary.0.text_args["failed_test"].text,
+            "tests/test_a.py::test_it"
+        );
+        assert_eq!(ends(&report)[2..], [Outcome::TaskFail; 2]);
+        assert_eq!(
+            report.same_gate.as_ref().unwrap().key,
+            MessageKey::DiagnosisSameGateAcceptance
+        );
+        assert_eq!(report.log_tail[0].text, "acceptance criteria failed");
+
+        // A check without a message of its own is named.
+        attempt("A5");
+        failed_at("A5", "red_check");
+        strike("A5", None, "the test card has no red check");
+        let report = load();
+        assert_eq!(report.summary.0.key, MessageKey::DiagnosisSameGateCheck);
+        assert_eq!(
+            report.summary.0.args["check_id"],
+            Scalar::Str("red_check".into())
+        );
+
+        // An end that no check, verdict or strike explains is still not a success story.
+        attempt("A6");
+        assert_eq!(
+            load().summary.0.key,
+            MessageKey::DiagnosisCheckNotRunRunnerCrashed
+        );
     }
 
     #[test]
