@@ -76,14 +76,18 @@ impl From<std::io::Error> for SeedError {
     }
 }
 
-fn initial_steps() -> Vec<(PrepareStep, StepStatus)> {
+pub(crate) fn initial_steps() -> Vec<(PrepareStep, StepStatus)> {
     PrepareStep::ALL
         .into_iter()
         .map(|s| (s, StepStatus::Pending))
         .collect()
 }
 
-fn set_step(steps: &mut [(PrepareStep, StepStatus)], step: PrepareStep, status: StepStatus) {
+pub(crate) fn set_step(
+    steps: &mut [(PrepareStep, StepStatus)],
+    step: PrepareStep,
+    status: StepStatus,
+) {
     if let Some((_, st)) = steps.iter_mut().find(|(s, _)| *s == step) {
         *st = status;
     }

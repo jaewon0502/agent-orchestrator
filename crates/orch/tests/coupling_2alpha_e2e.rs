@@ -15,7 +15,7 @@
 //!      -> blind `Judge` -> merge queue -> canonical `refs/heads/main` commit -> goal `done`)
 //!    - M1 CLI proof preview (`phase0::proof::run_cli_proofs`, `proof`, `proof_text`,
 //!      `Snapshot.goals[..].preview_ready == true`)
-//!    - Screen 5 completion briefing (`generate_goal_done_briefing`, `briefing`,
+//!    - Screen 5 completion briefing (made by the last merge, `briefing`,
 //!      `briefing_mark_read`)
 //!    - Reversible landing (`landing_apply` -> source `orch/<goal_id>` branch)
 //!    - Reversible goal undo (`undo_goal` through plain `Board` running real
@@ -84,10 +84,8 @@ use orch_engine::phase0::session::{set_plan_preview, set_questions, update_prepa
 use orch_engine::router::Offering;
 use orch_engine::state::StatePaths;
 use orch_engine::uxview::EngineFacts;
-use orch_engine::uxview::briefing::generate_goal_done_briefing;
 use orch_engine::uxview::doctor::{DoctorInputs, doctor_report, save_last_report};
 use orch_engine::uxview::peek::PeekStore;
-use orch_store::v4;
 use orch_store::write::kv_set;
 use orch_tui::link::{EngineLink, LinkAccess, LinkError, ProofTarget, Sync};
 use serde_json::Value;
@@ -1065,29 +1063,24 @@ fn full_2alpha_mvp_flow_screen0_to_screen5_proof_landing_undo_hold_settings_doct
     // -------------------------------------------------------------------------
     // 6. Screen 5: Completion Briefing + MarkRead + LandingApply + UndoGoal
     // -------------------------------------------------------------------------
-    let gid_brief = goal_id.clone();
-    let brief_id_holder = Arc::new(Mutex::new(String::new()));
-    let brief_id_out = Arc::clone(&brief_id_holder);
-    eng.on_db(move |conn| {
-        orch_store::write(conn, |tx| {
-            v4::set_goal_phase(tx, &gid_brief, "briefing", NOW + 29.0)
-        })
-        .unwrap();
-        let brief = generate_goal_done_briefing(conn, &gid_brief, 0.25, NOW + 30.0)
-            .unwrap()
-            .expect("goal done briefing");
-        assert_eq!(brief.stats.cards_done, 1);
-        *brief_id_out.lock().unwrap() = brief.briefing_id;
-    });
+    // The last merge made the completion briefing on its own and moved the goal from
+    // `running` to `briefing` (DESIGN.md §25.0).
     poll_until(&mut link, |s| {
-        s.goals
-            .iter()
-            .any(|g| g.goal_id == goal_id && g.phase == GoalPhase::Briefing)
-            && s.unread_briefings > 0
+        s.goals.iter().any(|g| {
+            g.goal_id == goal_id && g.phase == GoalPhase::Briefing && g.briefing_id.is_some()
+        }) && s.unread_briefings > 0
     });
-    let brief_id = brief_id_holder.lock().unwrap().clone();
+    let brief_id = link
+        .snapshot()
+        .unwrap()
+        .goals
+        .iter()
+        .find(|g| g.goal_id == goal_id)
+        .and_then(|g| g.briefing_id.clone())
+        .unwrap();
     let brief = link.briefing(&brief_id).unwrap();
     assert_eq!(brief.goal_id.as_deref(), Some(goal_id.as_str()));
+    assert_eq!(brief.stats.cards_done, 1);
     assert_eq!(
         link.act(&plain_req(
             "e2e-brief-read",
@@ -1237,7 +1230,14 @@ fn full_2alpha_mvp_flow_screen0_to_screen5_proof_landing_undo_hold_settings_doct
         .find(|a| a.offering_id == "human")
         .expect("human attempt");
     assert_eq!(human_attempt.offering_id, "human");
-    assert_eq!(human_attempt.outcome.as_deref(), Some("ok"));
+    assert_eq!(human_attempt.role, "chore");
+    assert_eq!(human_attempt.outcome.as_deref(), Some("succeeded"));
+    assert!(
+        orch_store::work::attempt_end_mark(&ro, &human_attempt.id)
+            .unwrap()
+            .is_some(),
+        "human workspace fix must persist EndMark"
+    );
     let human_tree = human_attempt.result_tree.as_deref().unwrap();
     assert_eq!(
         run_git(
