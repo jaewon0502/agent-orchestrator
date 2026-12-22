@@ -30,6 +30,12 @@ enum Command {
     StopAll(String, Reply<ActionResponse>),
     Exit(StreamId, String, ExitChoice, Reply<ActionResponse>),
     Act(StreamId, Box<ActionRequest>, Reply<ActionResponse>),
+    ActOnDiagnosis {
+        displayed: Arc<Diagnosis>,
+        request_id: String,
+        params: Box<ActionParams>,
+        reply: Reply<ActionResponse>,
+    },
     Confirm {
         displayed: Option<Arc<ConfirmChallenge>>,
         request_id: String,
@@ -56,6 +62,7 @@ impl Command {
             Self::StopAll(_, reply)
             | Self::Exit(_, _, _, reply)
             | Self::Act(_, _, reply)
+            | Self::ActOnDiagnosis { reply, .. }
             | Self::Confirm { reply, .. } => drop(reply.send(Err(error))),
             Self::Query(_, _, reply) => drop(reply.send(Err(error))),
             Self::Peek { reply, .. } => drop(reply.send(Err(error))),
@@ -66,13 +73,17 @@ impl Command {
 
     /// A write that must not reach the engine once a later emergency stop is accepted.
     fn is_write(&self) -> bool {
-        matches!(self, Self::Act(..) | Self::Exit(..) | Self::Confirm { .. })
+        matches!(
+            self,
+            Self::Act(..) | Self::ActOnDiagnosis { .. } | Self::Exit(..) | Self::Confirm { .. }
+        )
     }
 
     // Confirmations are already bound to the exact displayed challenge.
     fn denied(&self, access: LinkAccess) -> bool {
         match self {
             Self::Act(_, request, _) => !access.permits(request.action),
+            Self::ActOnDiagnosis { params, .. } => !access.permits(params.action()),
             Self::Exit(..) => !access.permits(ActionKind::ExitChoice),
             Self::StopAll(..) => !access.permits(ActionKind::Stop),
             _ => false,
@@ -389,6 +400,26 @@ impl ForegroundWatch {
         })
     }
 
+    /// `EngineLink::act_on_diagnosis`, admitted like [`Self::act_from_frame`]. The link then
+    /// checks the diagnosis against its own subscription, row version and hold.
+    pub fn act_on_diagnosis(
+        &self,
+        frame: &ForegroundFrame,
+        request_id: String,
+        displayed: Arc<Diagnosis>,
+        params: ActionParams,
+    ) -> Result<mpsc::Receiver<Answer>, LinkError> {
+        if !frame.access.permits(params.action()) {
+            return Err(LinkError::ReadOnly);
+        }
+        self.request_from(Some(frame), |reply| Command::ActOnDiagnosis {
+            displayed,
+            request_id,
+            params: Box::new(params),
+            reply,
+        })
+    }
+
     /// `EngineLink::confirm`: the displayed challenge, once, before `now` reaches its expiry.
     /// `now` is the session clock at this call. The time the request then waits in the queue
     /// is added before the check, so waiting never makes an expired challenge valid.
@@ -569,6 +600,15 @@ impl<C: EngineClient + Send + 'static> EngineLink<C> {
                 }
                 answer(reply, self.act(&request))
             }
+            Command::ActOnDiagnosis {
+                displayed,
+                request_id,
+                params,
+                reply,
+            } => answer(
+                reply,
+                self.act_on_diagnosis(request_id, &displayed, *params),
+            ),
             Command::Confirm {
                 displayed,
                 request_id,

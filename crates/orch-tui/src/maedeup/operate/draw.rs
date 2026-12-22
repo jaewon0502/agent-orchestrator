@@ -1,6 +1,6 @@
 //! Drawing for the operating screen. Every text from outside keeps its source label and loses
 //! its control characters; keys and targets never come from what is drawn here.
-use super::{Operate, Purpose, T, sessions, waits};
+use super::{Operate, Purpose, T};
 use crate::{
     i18n::{self, Part, source_label},
     maedeup::{
@@ -26,14 +26,14 @@ use unicode_width::UnicodeWidthStr;
 
 const MIN: (u16, u16) = (48, 15);
 
-fn labelled(locale: Locale, text: &DisplayText) -> String {
+pub(super) fn labelled(locale: Locale, text: &DisplayText) -> String {
     let more = if text.truncated { "…" } else { "" };
     let source = source_label(locale, text.origin);
     format!("[{source}] {}{more}", plain(&text.text))
 }
 
 /// Keep the author's line breaks, each line cleaned on its own.
-fn block(locale: Locale, text: &DisplayText, out: &mut Vec<Line<'static>>) {
+pub(super) fn block(locale: Locale, text: &DisplayText, out: &mut Vec<Line<'static>>) {
     let source = source_label(locale, text.origin);
     let last = text.text.lines().count().saturating_sub(1);
     for (i, row) in text.text.lines().enumerate() {
@@ -54,7 +54,7 @@ fn block(locale: Locale, text: &DisplayText, out: &mut Vec<Line<'static>>) {
     }
 }
 
-fn label(locale: Locale, msg: &PlainMessageRef) -> String {
+pub(super) fn label(locale: Locale, msg: &PlainMessageRef) -> String {
     let Some(parts) = i18n::label(locale, msg) else {
         return msg.key.as_str().to_owned();
     };
@@ -68,7 +68,7 @@ fn label(locale: Locale, msg: &PlainMessageRef) -> String {
         .collect()
 }
 
-fn list(items: impl IntoIterator<Item = String>, none: &str) -> String {
+pub(super) fn list(items: impl IntoIterator<Item = String>, none: &str) -> String {
     let joined = items.into_iter().collect::<Vec<_>>().join(", ");
     if joined.is_empty() {
         none.to_owned()
@@ -77,7 +77,7 @@ fn list(items: impl IntoIterator<Item = String>, none: &str) -> String {
     }
 }
 
-fn violations(locale: Locale, rows: &[Violation], out: &mut Vec<Line<'static>>) {
+pub(super) fn violations(locale: Locale, rows: &[Violation], out: &mut Vec<Line<'static>>) {
     if rows.is_empty() {
         return;
     }
@@ -343,7 +343,112 @@ fn count(lines: &[Line<'static>], width: u16) -> usize {
         .line_count(width)
 }
 
+/// One goal's page, before it is laid out.
+struct Sheet {
+    head: String,
+    about: String,
+    note: Option<(String, Color)>,
+    keys: T,
+    lines: Vec<Line<'static>>,
+    /// The first line of the selected row, and the line after it.
+    focus: Option<(usize, usize)>,
+}
+
+fn head(l: Locale, goal: &str, stage: &str, mode: ApprovalMode) -> String {
+    let mode = match mode {
+        ApprovalMode::Auto => T::ModeAuto.text(l),
+        _ => T::ModeReview.text(l),
+    };
+    format!("{} {} · {stage} · {mode}", T::Goal.text(l), plain(goal))
+}
+
 impl Operate {
+    fn sheet(&self, l: Locale) -> Option<Sheet> {
+        if let Some(s) = self.session() {
+            return Some(self.phase0_sheet(l, s));
+        }
+        let (module, view) = self.page()?;
+        let mut lines = Vec::new();
+        violations(l, &self.refusals, &mut lines);
+        let focus = (module.draw)(&view, &mut lines);
+        Some(Sheet {
+            head: head(
+                l,
+                &view.goal.goal_id,
+                (module.stage)(&view).text(l),
+                view.goal.approval_mode,
+            ),
+            about: labelled(l, &view.goal.title),
+            note: None,
+            keys: (module.keys)(&view),
+            lines,
+            focus,
+        })
+    }
+
+    fn phase0_sheet(&self, l: Locale, s: &Phase0Session) -> Sheet {
+        let stage = match s.phase {
+            Phase::Questioning => T::Questions,
+            Phase::Blueprint => T::Blueprint,
+            Phase::Preparing | Phase::PrepFailed => T::Prepare,
+            Phase::Planning | Phase::Launching => T::Plan,
+            _ => T::Intake,
+        };
+        let version = s
+            .blueprint
+            .as_ref()
+            .filter(|_| s.phase == Phase::Blueprint)
+            .map(|bp| format!(" v{}", bp.version))
+            .unwrap_or_default();
+        let mut lines = Vec::new();
+        violations(l, &self.refusals, &mut lines);
+        let mut focus = None;
+        match s.phase {
+            Phase::Questioning if !s.questions.is_empty() => {
+                for (i, q) in s.questions.iter().enumerate() {
+                    let start = lines.len();
+                    question(l, i, s.questions.len(), q, i == self.row, &mut lines);
+                    if i == self.row {
+                        focus = Some((start, lines.len() - 1));
+                    }
+                }
+                let rest = s.questions.iter().filter(|q| q.answer.is_none()).count();
+                if rest > 0 {
+                    lines.push(Line::from(span(
+                        format!("Enter: {} {rest}", T::RestAi.text(l)),
+                        MUTED,
+                    )));
+                }
+            }
+            Phase::Questioning | Phase::Intake => {
+                lines.push(Line::from(span(T::MakingQuestions.text(l), GOLD)));
+            }
+            Phase::Blueprint => match &s.blueprint {
+                Some(bp) => blueprint(l, bp, &mut lines),
+                None => lines.push(Line::from(span(T::MakingBlueprint.text(l), GOLD))),
+            },
+            _ => {
+                if s.phase == Phase::Planning && s.failure.is_none() {
+                    lines.push(Line::from(span(T::MakingPlan.text(l), GOLD)));
+                }
+                progress(l, s, &mut lines);
+            }
+        }
+        Sheet {
+            head: head(
+                l,
+                &s.goal_id,
+                &format!("{}{version}", stage.text(l)),
+                s.approval_mode,
+            ),
+            about: labelled(l, &s.input_text),
+            note: self.countdown(l, s),
+            keys: self.keys(s),
+            lines,
+            focus,
+        }
+    }
+
     fn keys(&self, s: &Phase0Session) -> T {
         match s.phase {
             Phase::Questioning if !s.questions.is_empty() => T::KeysQuestions,
@@ -428,11 +533,11 @@ impl Operate {
         }
         if self.frame.is_none() {
             text.push(span(format!("· {}", T::Offline.text(l)), RED));
-        } else if let Some(s) = self.snapshot() {
-            let open: Vec<_> = sessions(s).collect();
-            let first = open.iter().find(|p| waits(p).is_some()).or(open.first());
-            if let Some(p) = first {
-                let (why, color) = waits(p).map_or((T::InProgress, TEXT), |w| (w, GOLD));
+        } else {
+            let open = self.pages();
+            let first = open.iter().find(|(_, why)| why.is_some()).or(open.first());
+            if let Some((goal, why)) = first {
+                let (why, color) = why.map_or((T::InProgress, TEXT), |w| (w, GOLD));
                 let more = if open.len() > 1 {
                     format!(" (+{})", open.len() - 1)
                 } else {
@@ -441,7 +546,7 @@ impl Operate {
                 text.push(span(
                     format!(
                         "· {} {}{more} · {}",
-                        plain(&p.goal_id),
+                        plain(goal),
                         why.text(l),
                         T::OpenGoal.text(l)
                     ),
@@ -458,7 +563,7 @@ impl Operate {
         let (access, color) = self.access();
         let badge_text = format!(" {} ", access.text(l));
         let mut head = vec![badge(&badge_text, color)];
-        let Some(s) = self.session() else {
+        let Some(page) = self.sheet(l) else {
             // Nothing from a lost connection stays on the page.
             if self.frame.is_none() {
                 line(b, r, 0, T::Offline.text(l), RED);
@@ -473,45 +578,20 @@ impl Operate {
             self.draw_modal(l, area(r, 2, 4, r.width - 4, r.height - 7), b);
             return;
         };
-        let stage = match s.phase {
-            Phase::Questioning => T::Questions,
-            Phase::Blueprint => T::Blueprint,
-            Phase::Preparing | Phase::PrepFailed => T::Prepare,
-            Phase::Planning | Phase::Launching => T::Plan,
-            _ => T::Intake,
-        };
-        let version = s
-            .blueprint
-            .as_ref()
-            .filter(|_| s.phase == Phase::Blueprint)
-            .map(|bp| format!(" v{}", bp.version))
-            .unwrap_or_default();
-        let mode = match s.approval_mode {
-            ApprovalMode::Auto => T::ModeAuto.text(l),
-            _ => T::ModeReview.text(l),
-        };
-        head.push(span(
-            format!(
-                "  {} {} · {}{version} · {mode}",
-                T::Goal.text(l),
-                plain(&s.goal_id),
-                stage.text(l)
-            ),
-            WHITE,
-        ));
+        head.push(span(format!("  {}", page.head), WHITE));
         bar(b, r, 0, Line::from(head));
         let inner = area(r, 1, 0, r.width - 2, r.height);
-        clipped(b, inner, 1, &labelled(l, &s.input_text), MUTED);
-        if let Some((text, color)) = self.warning(l).or_else(|| self.countdown(l, s)) {
+        clipped(b, inner, 1, &page.about, MUTED);
+        if let Some((text, color)) = self.warning(l).or(page.note) {
             clipped(b, inner, 2, &text, color);
         }
 
         let draft_height = match self.draft.borrow().as_ref().map(|d| &d.purpose) {
             None => 0,
-            Some(Purpose::Answer { .. }) => 3,
+            Some(purpose) if purpose.one_line() => 3,
             Some(_) => 5,
         };
-        let foot = self.foot(l, self.keys(s), r, b);
+        let foot = self.foot(l, page.keys, r, b);
         let status = self.status(l);
         let status_rows = status.as_ref().map_or(1, |(text, color)| {
             let rows = Paragraph::new(span(text.clone(), *color)).wrap(Wrap { trim: false });
@@ -525,40 +605,7 @@ impl Operate {
         let below = foot + status_rows + draft_height;
         let body = area(inner, 0, 3, inner.width, r.height.saturating_sub(below + 4));
 
-        let mut lines = Vec::new();
-        violations(l, &self.refusals, &mut lines);
-        let mut focus = None;
-        match s.phase {
-            Phase::Questioning if !s.questions.is_empty() => {
-                for (i, q) in s.questions.iter().enumerate() {
-                    let start = lines.len();
-                    question(l, i, s.questions.len(), q, i == self.row, &mut lines);
-                    if i == self.row {
-                        focus = Some((start, lines.len() - 1));
-                    }
-                }
-                let rest = s.questions.iter().filter(|q| q.answer.is_none()).count();
-                if rest > 0 {
-                    lines.push(Line::from(span(
-                        format!("Enter: {} {rest}", T::RestAi.text(l)),
-                        MUTED,
-                    )));
-                }
-            }
-            Phase::Questioning | Phase::Intake => {
-                lines.push(Line::from(span(T::MakingQuestions.text(l), GOLD)));
-            }
-            Phase::Blueprint => match &s.blueprint {
-                Some(bp) => blueprint(l, bp, &mut lines),
-                None => lines.push(Line::from(span(T::MakingBlueprint.text(l), GOLD))),
-            },
-            _ => {
-                if s.phase == Phase::Planning && s.failure.is_none() {
-                    lines.push(Line::from(span(T::MakingPlan.text(l), GOLD)));
-                }
-                progress(l, s, &mut lines);
-            }
-        }
+        let (lines, focus) = (page.lines, page.focus);
         let end = count(&lines, body.width).saturating_sub(body.height.into());
         // Keep the selected question in view; paging still reads on from there.
         let base = focus.map_or(0, |(start, stop)| {
@@ -597,7 +644,7 @@ impl Operate {
             span(T::StopKey.text(l), GOLD),
             span(format!(" · {}", keys.text(l)), MUTED),
         ];
-        if self.snapshot().is_some_and(|s| sessions(s).count() > 1) {
+        if self.pages().len() > 1 {
             text.push(span(format!(" · {}", T::SwitchGoal.text(l)), MUTED));
         }
         let rows = Paragraph::new(Line::from(text)).wrap(Wrap { trim: true });
@@ -616,11 +663,16 @@ impl Operate {
             }
         } else if let Some(dialog) = &self.dialog {
             lines.push(Line::from(span(dialog.title.text(l), WHITE)));
+            if let Some(detail) = &dialog.detail {
+                lines.push(Line::from(span(detail.clone(), TEXT)));
+            }
         } else {
             return;
         }
         lines.push(Line::from(span(T::KeysDialog.text(l), GOLD)));
-        let box_area = area(r, 0, 0, r.width, 6);
+        // The question grows with its text, and never hides the keys that answer it.
+        let height = count(&lines, r.width.saturating_sub(4)).clamp(4, 10) as u16 + 2;
+        let box_area = area(r, 0, 0, r.width, height.min(r.height));
         background(box_area, b);
         let inner = panel(b, box_area, "", RED);
         Paragraph::new(lines)
@@ -633,6 +685,7 @@ impl Operate {
         let Some(draft) = draft.as_mut() else { return };
         let title = match draft.purpose {
             Purpose::Answer { .. } => T::AskAnswer,
+            Purpose::Page { title, .. } => title,
             _ => T::AskRevise,
         };
         let inner = panel(b, r, title.text(l), GOLD);

@@ -4,23 +4,26 @@
 //! the exact session and revision that was drawn, and never again after an unclear outcome.
 //! `terminal::watch` remains the read-only entry; [`open`] is the operating one.
 mod draw;
+mod finish;
+mod page;
+mod running;
 
 use super::{Maedeup, Page as HomePage, mapping, terminal::Options};
 use crate::{
     i18n::ScreenText as T,
     input::dubeolsik,
     interaction::{editor::Editor, paste},
-    link::{ForegroundFrame, ForegroundWatch, LinkError},
+    link::{Diagnosis, ForegroundFrame, ForegroundWatch, LinkError},
 };
 use orch_contract::{
     ActionKind, ActionParams as P, ActionRequest, ActionResponse, ActionResult, ActionStatus,
-    AnswerChoice, BlueprintRef, Expect, GoalPhase as Phase, Locale, Phase0Session, Snapshot,
-    TargetRef, Violation, ids::Kind,
+    AnswerChoice, BlueprintRef, GoalPhase as Phase, Locale, Phase0Session, Snapshot, Violation,
 };
 use ratatui::{
     crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
     layout::Position,
 };
+use serde_json::Value;
 use std::{
     cell::{Cell, RefCell},
     hash::{BuildHasher, RandomState},
@@ -38,6 +41,8 @@ use std::{
 const SETTLE: Duration = Duration::from_millis(750);
 const RETRY: Duration = Duration::from_secs(1);
 
+use page::{Found, Look, Module, Request, Step, View};
+
 type Connect = Arc<dyn Fn() -> Result<ForegroundWatch, LinkError> + Send + Sync>;
 type Answer = Receiver<Result<ActionResponse, LinkError>>;
 
@@ -50,9 +55,28 @@ enum Link {
 /// Which text the input line collects. It is bound to the goal it was opened for.
 #[derive(Clone, PartialEq)]
 enum Purpose {
-    Answer { question_id: String, prompt: String },
+    Answer {
+        question_id: String,
+        prompt: String,
+    },
     Blueprint,
     Plan,
+    /// Text a page module asked for, about exactly this content.
+    Page {
+        id: String,
+        title: T,
+        one_line: bool,
+        about: Option<Content>,
+    },
+}
+
+impl Purpose {
+    fn one_line(&self) -> bool {
+        matches!(
+            self,
+            Self::Answer { .. } | Self::Page { one_line: true, .. }
+        )
+    }
 }
 
 struct Draft {
@@ -61,10 +85,62 @@ struct Draft {
     editor: Editor,
 }
 
-/// A choice that ends a goal needs its own Enter before it is sent.
+/// A choice that is hard to take back needs its own Enter before it is sent.
 struct Dialog {
     title: T,
-    params: P,
+    detail: Option<String>,
+    request: Request,
+}
+
+/// What a request depends on. Two equal values read the same to the person.
+#[derive(Clone, PartialEq)]
+enum Content {
+    Phase0(Box<Phase0Session>),
+    Page {
+        phase: Phase,
+        open: Option<String>,
+        value: Value,
+    },
+}
+
+enum Reply {
+    Json(Receiver<Result<Value, LinkError>>),
+    Diagnosis(Receiver<Result<Diagnosis, LinkError>>),
+}
+
+impl Reply {
+    fn start(watch: &ForegroundWatch, look: &Look) -> Option<Self> {
+        match look {
+            Look::Query(name, args) => watch.query(name, args.clone()).ok().map(Self::Json),
+            Look::Diagnosis(item) => watch.diagnosis(item).ok().map(Self::Diagnosis),
+        }
+    }
+
+    /// `None` while the answer is on its way.
+    fn poll(&self) -> Option<Result<Found, LinkError>> {
+        fn take<T>(reply: &Receiver<Result<T, LinkError>>) -> Option<Result<T, LinkError>> {
+            match reply.try_recv() {
+                Ok(answer) => Some(answer),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => Some(Err(LinkError::Offline)),
+            }
+        }
+        match self {
+            Self::Json(reply) => take(reply).map(|a| a.map(Found::Json)),
+            Self::Diagnosis(reply) => take(reply).map(|a| a.map(|d| Found::Diagnosis(Arc::new(d)))),
+        }
+    }
+}
+
+/// The read-only query behind a page. Its answer is shown, and compared like the snapshot.
+struct Fetch {
+    want: Look,
+    /// The page without the answer. The query runs again when this changes.
+    base: Option<Content>,
+    reply: Option<Reply>,
+    answer: Option<Result<Found, ()>>,
+    /// The connection the answer came from is gone.
+    again: bool,
 }
 
 struct Sent {
@@ -73,7 +149,7 @@ struct Sent {
     question: Option<String>,
     from_draft: bool,
     /// The page the request was made from, to notice when its effect arrives.
-    before: Option<Phase0Session>,
+    before: Option<Content>,
 }
 
 /// A fixed message, and at most one sanitized value from the engine.
@@ -94,6 +170,13 @@ pub struct Operate {
     goal_page: bool,
     opened_once: bool,
     row: usize,
+    /// The item a page module opened, and the row to return to.
+    open: Option<(String, usize)>,
+    fetch: Option<Fetch>,
+    /// What the engine returned with the last accepted request of this page.
+    result: Option<ActionResult>,
+    /// Which module draws a goal after launch.
+    modules: fn(Phase) -> Option<&'static Module>,
     scroll: Cell<u16>,
     cursor: Cell<Option<Position>>,
     /// Whether the content that a key would act on is on the screen now.
@@ -105,7 +188,7 @@ pub struct Operate {
     sent: Option<Sent>,
     stop: Option<Answer>,
     /// An accepted request whose effect has not reached the feed yet.
-    settling: Option<Phase0Session>,
+    settling: Option<(String, Content)>,
     refusals: Vec<Violation>,
     notice: Option<Notice>,
 }
@@ -114,10 +197,6 @@ fn request_id() -> String {
     // Unique per request, not secret: the engine uses it to recognize a duplicate.
     let half = || RandomState::new().hash_one(Instant::now());
     format!("{:016x}{:016x}", half(), half())
-}
-
-fn target(goal: &str) -> Option<TargetRef> {
-    TargetRef::new(Kind::Goal, goal).ok()
 }
 
 /// What the person decides about. Progress, clocks and recorded answers do not change it.
@@ -184,6 +263,14 @@ fn menu_params(action: ActionKind) -> Option<P> {
     })
 }
 
+fn page_content(module: &Module, view: &View) -> Content {
+    Content::Page {
+        phase: view.goal.phase,
+        open: view.open.map(str::to_owned),
+        value: (module.content)(view),
+    }
+}
+
 impl Operate {
     /// `connect` opens one connection. It runs on its own thread, again after each loss.
     /// A connection made without the lease leaves the lease to whoever holds it.
@@ -201,6 +288,10 @@ impl Operate {
             goal_page: false,
             opened_once: false,
             row: 0,
+            open: None,
+            fetch: None,
+            result: None,
+            modules: page::module,
             scroll: Cell::new(0),
             cursor: Cell::new(None),
             painted: Cell::new(false),
@@ -253,6 +344,80 @@ impl Operate {
         find(self.snapshot()?, self.goal.as_deref()?)
     }
 
+    /// The page of a goal that a module draws. A goal listed twice has no safe target.
+    fn view<'a>(&'a self, s: &'a Snapshot, goal: &str) -> Option<(&'static Module, View<'a>)> {
+        let mut goals = s.goals.iter().filter(|g| g.goal_id == goal);
+        let (Some(row), None) = (goals.next(), goals.next()) else {
+            return None;
+        };
+        let module = (self.modules)(row.phase)?;
+        let current = self.goal.as_deref() == Some(goal);
+        let answer = self
+            .fetch
+            .as_ref()
+            .filter(|_| current)
+            .and_then(|f| f.answer.as_ref());
+        let view = View {
+            snapshot: s,
+            goal: row,
+            locale: s.modes.locale,
+            row: self.row,
+            open: self
+                .open
+                .as_ref()
+                .filter(|_| current)
+                .map(|(id, _)| id.as_str()),
+            found: answer.and_then(|a| a.as_ref().ok()),
+            failed: matches!(answer, Some(Err(()))),
+            result: self.result.as_ref().filter(|_| current),
+        };
+        (module.claims)(&view).map(|_| (module, view))
+    }
+
+    fn page(&self) -> Option<(&'static Module, View<'_>)> {
+        self.view(self.snapshot()?, self.goal.as_deref()?)
+    }
+
+    fn content(&self, s: &Snapshot, goal: &str) -> Option<Content> {
+        if let Some(session) = find(s, goal) {
+            return Some(Content::Phase0(Box::new(content(session))));
+        }
+        let (module, view) = self.view(s, goal)?;
+        Some(page_content(module, &view))
+    }
+
+    fn current(&self) -> Option<Content> {
+        self.content(self.snapshot()?, self.goal.as_deref()?)
+    }
+
+    fn subject(&self) -> Option<Content> {
+        match self.session() {
+            Some(session) => Some(Content::Phase0(Box::new(subject(session)))),
+            None => self.current(),
+        }
+    }
+
+    fn phase(&self) -> Option<Phase> {
+        let goal = self.goal.as_deref()?;
+        let mut goals = self.snapshot()?.goals.iter();
+        goals.find(|g| g.goal_id == goal).map(|g| g.phase)
+    }
+
+    /// Every goal with a page, and why it waits for the person if it does.
+    fn pages(&self) -> Vec<(String, Option<T>)> {
+        let Some(s) = self.snapshot() else {
+            return Vec::new();
+        };
+        let mut all: Vec<_> = sessions(s).map(|p| (p.goal_id.clone(), waits(p))).collect();
+        for goal in &s.goals {
+            if let Some((module, view)) = self.view(s, &goal.goal_id) {
+                let why = (module.claims)(&view).filter(|&why| why != T::InProgress);
+                all.push((goal.goal_id.clone(), why));
+            }
+        }
+        all
+    }
+
     fn locale(&self) -> Locale {
         self.snapshot().map_or(Locale::Ko, |s| s.modes.locale)
     }
@@ -276,6 +441,87 @@ impl Operate {
     /// Take in answers, then the newest frame. Call it before each drawing.
     pub fn update(&mut self, now: Instant) {
         self.receive(now);
+        self.follow(now);
+        self.look_up(now);
+    }
+
+    /// Run the open page's query, and again when the page or the connection changed.
+    fn look_up(&mut self, now: Instant) {
+        let Link::Live(watch) = &self.link else {
+            return;
+        };
+        if self.frame.is_none() {
+            return;
+        }
+        let wanted = self
+            .page()
+            .filter(|_| self.goal_page)
+            .and_then(|(m, view)| {
+                let bare = View {
+                    found: None,
+                    failed: false,
+                    ..view
+                };
+                Some(((m.query)(&bare)?, Some(page_content(m, &bare))))
+            });
+        let Some((want, base)) = wanted else {
+            self.fetch = None;
+            return;
+        };
+        let old = self.fetch.take();
+        let (same, fresh) = old.as_ref().map_or((false, false), |f| {
+            (f.want == want, f.want == want && f.base == base && !f.again)
+        });
+        let mut fetch = match old {
+            Some(old) if fresh => old,
+            old => Fetch {
+                reply: Reply::start(watch, &want),
+                want,
+                base,
+                // The last answer stays readable, but nothing is sent until the next one.
+                answer: old.filter(|_| same).and_then(|f| f.answer),
+                again: false,
+            },
+        };
+        let got = match fetch.reply.as_ref().and_then(Reply::poll) {
+            None => None,
+            Some(Ok(found)) => Some(Ok(found)),
+            Some(Err(LinkError::Offline)) => {
+                fetch.reply = None;
+                fetch.again = true;
+                None
+            }
+            Some(Err(_)) => Some(Err(())),
+        };
+        let mut changed = false;
+        if let Some(answer) = got {
+            fetch.reply = None;
+            changed = fetch.answer.as_ref() != Some(&answer);
+            fetch.answer = Some(answer);
+        }
+        self.fetch = Some(fetch);
+        if changed {
+            self.dialog = None;
+            self.repaint(now);
+            self.keep_draft();
+            self.keep_row();
+        }
+    }
+
+    /// Whether the page still waits for the answer it is drawn from.
+    fn looking(&self) -> bool {
+        self.fetch
+            .as_ref()
+            .is_some_and(|f| f.reply.is_some() || f.again)
+    }
+
+    fn keep_row(&mut self) {
+        if let Some(rows) = self.page().map(|(m, view)| (m.rows)(&view)) {
+            self.row = self.row.min(rows.saturating_sub(1));
+        }
+    }
+
+    fn follow(&mut self, now: Instant) {
         let next = match &self.link {
             Link::Live(watch) => match watch.latest_frame() {
                 Ok(frame) => {
@@ -286,6 +532,10 @@ impl Operate {
                     // No row of the lost connection stays: it may be out of date.
                     self.frame = None;
                     self.dialog = None;
+                    if let Some(fetch) = &mut self.fetch {
+                        fetch.reply = None;
+                        fetch.again = true;
+                    }
                     self.repaint(now);
                     // Queued requests are answered before the loss is published.
                     self.receive(now);
@@ -327,7 +577,7 @@ impl Operate {
             return;
         }
         let challenge = |f: &ForegroundFrame| f.challenge().map(|c| c.challenge_id.clone());
-        let before = self.session().map(subject);
+        let (before, phase) = (self.subject(), self.phase());
         let asked = self.frame.as_ref().and_then(challenge);
         let asks = challenge(&frame);
         self.frame = Some(frame);
@@ -335,15 +585,17 @@ impl Operate {
         if !self.opened_once {
             // Only at the start: a later goal must never take the screen from the person.
             self.opened_once = true;
-            let waiting = self
-                .snapshot()
-                .and_then(|s| sessions(s).find(|p| waits(p).is_some()));
-            if let Some(goal) = waiting.map(|p| p.goal_id.clone()) {
+            let waiting = self.pages().into_iter().find(|(_, why)| why.is_some());
+            if let Some((goal, _)) = waiting {
                 self.goal = Some(goal);
                 self.goal_page = true;
             }
         }
-        let after = self.session().map(subject);
+        // A lost connection has no phase to compare; the same goal comes back as it was.
+        if phase.is_some() && phase != self.phase() {
+            self.open = None;
+        }
+        let after = self.subject();
         if asks.is_some() {
             self.goal_page = true;
         }
@@ -354,23 +606,25 @@ impl Operate {
             self.dialog = None;
             self.refusals.clear();
             self.scroll.set(0);
-            self.row = after.as_ref().map_or(0, |s| {
-                s.questions
+            if let Some(s) = self.session() {
+                self.row = s
+                    .questions
                     .iter()
                     .position(|q| q.answer.is_none())
-                    .unwrap_or(0)
-            });
+                    .unwrap_or(0);
+            }
+            self.keep_row();
             self.keep_draft();
         }
         if self.goal_page && after.is_none() && asks.is_none() {
             self.goal_page = false;
             self.tell(T::MovedOn);
         }
-        let current = self
-            .settling
-            .as_ref()
-            .and_then(|old| find(self.snapshot()?, &old.goal_id).map(content));
-        if self.settling.is_some() && self.settling != current {
+        let arrived = self.settling.as_ref().is_some_and(|(goal, old)| {
+            let current = self.snapshot().and_then(|s| self.content(s, goal));
+            current.as_ref() != Some(old)
+        });
+        if arrived {
             self.settling = None;
         }
     }
@@ -378,6 +632,9 @@ impl Operate {
     /// Text typed for one question or stage never goes to another.
     fn keep_draft(&mut self) {
         let keep = self.draft.borrow().as_ref().is_none_or(|draft| {
+            if let Purpose::Page { about, .. } = &draft.purpose {
+                return self.goal.as_ref() == Some(&draft.goal) && *about == self.current();
+            }
             self.session().is_some_and(|s| {
                 s.goal_id == draft.goal
                     && match &draft.purpose {
@@ -392,6 +649,7 @@ impl Operate {
                         }
                         Purpose::Blueprint => s.phase == Phase::Blueprint && s.blueprint.is_some(),
                         Purpose::Plan => matches!(s.phase, Phase::Planning | Phase::Launching),
+                        Purpose::Page { .. } => false,
                     }
             })
         });
@@ -441,13 +699,14 @@ impl Operate {
                     self.draft.replace(None);
                 }
                 self.tell(T::Done);
+                self.result = response.result;
                 // The effect can arrive before this answer or after it.
                 if response.status == ActionStatus::Accepted {
-                    let current = self
-                        .snapshot()
-                        .and_then(|s| find(s, &sent.goal))
-                        .map(content);
-                    self.settling = sent.before.filter(|old| current.as_ref() == Some(old));
+                    let current = self.snapshot().and_then(|s| self.content(s, &sent.goal));
+                    self.settling = sent
+                        .before
+                        .filter(|old| current.as_ref() == Some(old))
+                        .map(|old| (sent.goal, old));
                 }
                 if let Some(id) = sent.question {
                     self.advance(&id);
@@ -508,7 +767,7 @@ impl Operate {
         let mut result = None;
         if let Some(draft) = self.draft.get_mut() {
             let mut clean = paste::plain(text).replace('\t', " ");
-            if matches!(draft.purpose, Purpose::Answer { .. }) {
+            if draft.purpose.one_line() {
                 clean = clean.trim_end().replace('\n', " ");
             }
             result = Some(draft.editor.insert_paste(&clean, false));
@@ -575,7 +834,7 @@ impl Operate {
             match key.code {
                 Enter if modifiers.is_empty() && self.ready(now) => {
                     if let Some(dialog) = self.dialog.take() {
-                        self.send(dialog.params, None, false);
+                        self.submit_request(dialog.request, false);
                     }
                 }
                 Esc => self.back(now),
@@ -608,6 +867,14 @@ impl Operate {
                 self.settling = None;
                 self.notice = None;
             }
+            Esc if self.open.is_some() => {
+                self.row = self.open.take().map_or(0, |(_, row)| row);
+                self.result = None;
+                self.scroll.set(0);
+                self.refusals.clear();
+                self.notice = None;
+                self.repaint(now);
+            }
             Esc => self.leave_page(now),
             Char('q') => {
                 self.leave_page(now);
@@ -615,17 +882,18 @@ impl Operate {
             }
             Tab | BackTab => self.switch(code == Tab, now),
             _ => {
-                if self
-                    .session()
-                    .is_some_and(|s| s.phase == Phase::Questioning && !s.questions.is_empty())
-                    && matches!(code, Up | Down)
-                {
-                    let last = self.session().map_or(0, |s| s.questions.len() - 1);
+                let rows = match (self.session(), self.page()) {
+                    (Some(s), _) if s.phase == Phase::Questioning => s.questions.len(),
+                    (None, Some((m, view))) => (m.rows)(&view),
+                    _ => 0,
+                };
+                if rows > 0 && matches!(code, Up | Down) {
                     self.row = if code == Up {
                         self.row.saturating_sub(1)
                     } else {
-                        (self.row + 1).min(last)
+                        (self.row + 1).min(rows - 1)
                     };
+                    self.scroll.set(0);
                 } else if movement || code == End {
                     let at = self.scroll.get();
                     // Drawing clamps the offset to the text.
@@ -645,13 +913,9 @@ impl Operate {
     }
 
     fn open_page(&mut self, now: Instant) {
-        let chosen = self.snapshot().and_then(|s| {
-            sessions(s)
-                .find(|p| waits(p).is_some())
-                .or_else(|| sessions(s).next())
-                .map(|p| p.goal_id.clone())
-        });
-        if let Some(goal) = chosen {
+        let pages = self.pages();
+        let chosen = pages.iter().find(|(_, why)| why.is_some());
+        if let Some((goal, _)) = chosen.or(pages.first()).cloned() {
             self.show(goal, now);
         }
     }
@@ -660,6 +924,9 @@ impl Operate {
         self.goal = Some(goal);
         self.goal_page = true;
         self.row = 0;
+        self.open = None;
+        self.result = None;
+        self.fetch = None;
         self.scroll.set(0);
         self.refusals.clear();
         self.notice = None;
@@ -667,10 +934,7 @@ impl Operate {
     }
 
     fn switch(&mut self, forward: bool, now: Instant) {
-        let goals: Vec<_> = self
-            .snapshot()
-            .map(|s| sessions(s).map(|p| p.goal_id.clone()).collect())
-            .unwrap_or_default();
+        let goals: Vec<_> = self.pages().into_iter().map(|(goal, _)| goal).collect();
         if goals.len() < 2 {
             return;
         }
@@ -745,15 +1009,20 @@ impl Operate {
             self.tell(T::NoRights);
             return false;
         }
+        if self.looking() {
+            self.tell(T::Loading);
+            return false;
+        }
         if !self.painted.get() {
             self.tell(T::Changed);
             return false;
         }
         // A heartbeat replaces the frame every few seconds. Go on with the newest one, but only
         // if this goal still reads as it was drawn.
-        let same = self.goal.as_ref().is_some_and(|goal| {
-            find(&latest.snapshot, goal).map(content) == self.session().map(content)
-        });
+        let same = self
+            .goal
+            .as_ref()
+            .is_some_and(|goal| self.content(&latest.snapshot, goal) == self.current());
         self.absorb(latest, now);
         if !same || now.saturating_duration_since(self.shown_since) < SETTLE {
             self.tell(T::Changed);
@@ -763,6 +1032,27 @@ impl Operate {
     }
 
     fn send(&mut self, params: P, blueprint: Option<BlueprintRef>, from_draft: bool) {
+        if let Some(goal) = &self.goal {
+            let mut request = Request::about(goal, params);
+            request.expect.blueprint = blueprint;
+            self.submit_request(request, from_draft);
+        }
+    }
+
+    fn submit_request(&mut self, request: Request, from_draft: bool) {
+        let before = self.current();
+        let Request {
+            params,
+            target,
+            item_id,
+            expect,
+            diagnosed,
+        } = request;
+        let shown = match self.fetch.as_ref().and_then(|f| f.answer.as_ref()) {
+            Some(Ok(Found::Diagnosis(shown))) if diagnosed => Some(Arc::clone(shown)),
+            _ if diagnosed => return self.tell(T::NotNow),
+            _ => None,
+        };
         let question = match &params {
             P::Phase0Answer { question_id, .. } => Some(question_id.clone()),
             _ => None,
@@ -771,27 +1061,23 @@ impl Operate {
         else {
             return self.tell(T::Offline);
         };
-        let request = ActionRequest::new(
-            request_id(),
-            params,
-            None,
-            target(goal),
-            Expect {
-                snapshot_seq: None,
-                item_version: None,
-                blueprint,
-                merge_id: None,
-            },
-        );
-        match watch.act_from_frame(frame, request) {
+        let sent = match shown {
+            Some(shown) => watch.act_on_diagnosis(frame, request_id(), shown, params),
+            None => {
+                let request = ActionRequest::new(request_id(), params, item_id, target, expect);
+                watch.act_from_frame(frame, request)
+            }
+        };
+        match sent {
             Ok(reply) => {
                 self.sent = Some(Sent {
                     reply,
                     goal: goal.clone(),
                     question,
                     from_draft,
-                    before: find(&frame.snapshot, goal).map(content),
+                    before,
                 });
+                self.result = None;
                 self.refusals.clear();
                 self.notice = None;
             }
@@ -822,7 +1108,7 @@ impl Operate {
                     goal: self.goal.clone().unwrap_or_default(),
                     question: None,
                     from_draft: false,
-                    before: self.session().map(content),
+                    before: self.current(),
                 });
                 self.notice = None;
             }
@@ -844,8 +1130,18 @@ impl Operate {
     }
 
     fn ask(&mut self, title: T, params: P, now: Instant) {
+        if let Some(goal) = &self.goal {
+            self.ask_first(title, None, Request::about(goal, params), now);
+        }
+    }
+
+    fn ask_first(&mut self, title: T, detail: Option<String>, request: Request, now: Instant) {
         if self.ready(now) {
-            self.dialog = Some(Dialog { title, params });
+            self.dialog = Some(Dialog {
+                title,
+                detail,
+                request,
+            });
             self.notice = None;
             self.repaint(now);
         }
@@ -854,7 +1150,9 @@ impl Operate {
     /// The keys of the page's phase (§25.1–25.4).
     fn act(&mut self, code: KeyCode, now: Instant) {
         use KeyCode::{Char, Enter};
-        let Some(s) = self.session() else { return };
+        let Some(s) = self.session() else {
+            return self.act_on_page(code, now);
+        };
         match (s.phase, code) {
             (Phase::Questioning, Char('1'..='4' | 's')) => {
                 let Some(q) = s.questions.get(self.row) else {
@@ -964,6 +1262,58 @@ impl Operate {
         }
     }
 
+    /// A page module names what a key asks for. Sending it follows the same rules everywhere.
+    fn act_on_page(&mut self, code: KeyCode, now: Instant) {
+        let Some(step) = self.page().map(|(m, view)| (m.key)(&view, code)) else {
+            return;
+        };
+        match step {
+            Step::Nothing => {}
+            Step::Tell(text) => self.tell(text),
+            Step::Reload => {
+                if let Some(fetch) = &mut self.fetch {
+                    fetch.again = true;
+                }
+                self.notice = None;
+            }
+            Step::Open(id) => {
+                self.open = Some((id, self.row));
+                self.result = None;
+                self.row = 0;
+                self.scroll.set(0);
+                self.refusals.clear();
+                self.notice = None;
+                self.repaint(now);
+            }
+            Step::Send(request) => {
+                if self.ready(now) {
+                    self.submit_request(*request, false);
+                }
+            }
+            Step::Ask {
+                title,
+                detail,
+                request,
+            } => self.ask_first(title, detail, *request, now),
+            Step::Write {
+                id,
+                title,
+                one_line,
+            } => {
+                let about = self.current();
+                self.write(
+                    Purpose::Page {
+                        id,
+                        title,
+                        one_line,
+                        about,
+                    },
+                    now,
+                );
+            }
+        }
+    }
+
     fn type_key(&mut self, key: KeyEvent, literal: bool, now: Instant) {
         use KeyCode::{Char, Enter, Esc, Tab};
         if key.code == Esc {
@@ -983,7 +1333,7 @@ impl Operate {
         let Some(draft) = self.draft.get_mut() else {
             return;
         };
-        let one_line = matches!(draft.purpose, Purpose::Answer { .. });
+        let one_line = draft.purpose.one_line();
         let fits = match key.code {
             _ if newline => one_line || draft.editor.insert("\n"),
             Char(c) if (plain || literal) && paste::printable(c) => {
@@ -1021,6 +1371,15 @@ impl Operate {
             Ok(false) => {}
         }
         let params = match purpose {
+            Purpose::Page { id, .. } => {
+                let request = self
+                    .page()
+                    .and_then(|(m, view)| (m.write)(&view, &id, text));
+                return match request {
+                    Some(request) => self.submit_request(request, true),
+                    None => self.tell(T::NotNow),
+                };
+            }
             Purpose::Answer { question_id, .. } => P::Phase0Answer {
                 question_id,
                 choice: AnswerChoice::Free,
@@ -1136,3 +1495,6 @@ pub fn run(
     }
     saved.store(prefs)
 }
+
+#[cfg(test)]
+mod tests;
