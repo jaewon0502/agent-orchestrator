@@ -467,7 +467,10 @@ fn only_failed_work_and_a_failed_review_look_like_the_works_failure() {
         if first.contains('✗') {
             failures.push(outcome);
         }
-        assert_eq!(first.contains('✓'), outcome == "succeeded");
+        // The card is on hold: no way that a run ended is shown as a success.
+        assert!(!first.contains('✓'), "{outcome}: {first}");
+        let normal = first.contains(ko(T::EndSucceeded));
+        assert_eq!(normal, outcome == "succeeded", "{first}");
     }
     assert_eq!(failures, ["task_fail", "verifier_fail"]);
 }
@@ -794,6 +797,52 @@ fn a_number_runs_its_own_choice_in_any_order_and_with_any_choice_missing() {
                 named.filter(|label| *label != of(edit)),
                 "{sent:?} {key}: {rows:?}"
             );
+        }
+    }
+}
+
+/// The attempts that the open diagnosis lists, one line each.
+fn tries(shown: &str) -> Vec<String> {
+    let mut lines = shown.lines().map(str::trim);
+    lines.find(|line| *line == ko(T::Tries)).unwrap();
+    lines
+        .take_while(|line| *line != ko(T::JudgeNotes))
+        .map(str::to_owned)
+        .collect()
+}
+
+#[test]
+fn a_run_that_ended_normally_is_no_success_on_any_hold() {
+    // The scenario has failed work and then the run of the worker that reported the block.
+    for (kind, outcomes) in [
+        ("blocked", ["task_fail", "succeeded"]),
+        ("blocked", ["succeeded", "succeeded"]),
+        ("strikes", ["succeeded", "verifier_fail"]),
+        ("infra", ["timeout_infra", "succeeded"]),
+        ("human_undo", ["negative_result", "succeeded"]),
+    ] {
+        let mut data = held(kind, true);
+        let attempts = data["queries"]["diagnosis"]["attempts"]
+            .as_array_mut()
+            .unwrap();
+        assert_eq!(attempts.len(), outcomes.len());
+        for (attempt, outcome) in attempts.iter_mut().zip(outcomes) {
+            attempt["outcome"] = json!(outcome);
+        }
+        let mut r = Rig::start(&data, 16.0);
+        r.size = (200, 80);
+        r.diagnose();
+        let lines = tries(&r.draw());
+        for (line, outcome) in lines.iter().zip(outcomes) {
+            let (mark, text) = match outcome {
+                "succeeded" => ("–", T::EndSucceeded),
+                "task_fail" => ("✗", T::EndTaskFail),
+                "verifier_fail" => ("✗", T::EndVerifierFail),
+                "timeout_infra" => ("–", T::EndTimeoutInfra),
+                _ => ("–", T::EndNegativeResult),
+            };
+            assert!(line.starts_with(mark), "{kind}: {line}");
+            assert!(line.contains(ko(text)), "{kind}: {line}");
         }
     }
 }

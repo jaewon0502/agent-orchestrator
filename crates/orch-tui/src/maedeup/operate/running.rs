@@ -937,10 +937,12 @@ fn doing(verb: ActivityVerb) -> T {
 }
 
 /// How an attempt ended. Only failed work and a failed review are the work's own failure (§5):
-/// a limit, a login or the infrastructure says nothing about it.
+/// a limit, a login or the infrastructure says nothing about it. Nothing here is a success: the
+/// contract's `succeeded` says that the run ended normally, also when the worker reported that
+/// it was blocked, and the card is on hold.
 fn ending(outcome: Outcome) -> (&'static str, T, Color) {
     match outcome {
-        Outcome::Succeeded => ("✓", T::EndSucceeded, GEMINI),
+        Outcome::Succeeded => ("–", T::EndSucceeded, TEXT),
         Outcome::TaskFail => ("✗", T::EndTaskFail, RED),
         Outcome::VerifierFail => ("✗", T::EndVerifierFail, RED),
         Outcome::VerifierError => ("–", T::EndVerifierError, GOLD),
