@@ -1,6 +1,6 @@
 //! Drawing for the operating screen. Every text from outside keeps its source label and loses
 //! its control characters; keys and targets never come from what is drawn here.
-use super::{Operate, Purpose, T};
+use super::{Operate, Purpose, T, intake::PLAYBOOKS};
 use crate::{
     i18n::{self, Part, source_label},
     maedeup::{
@@ -9,7 +9,7 @@ use crate::{
     },
 };
 use orch_contract::{
-    AnswerChoice, ApprovalMode, Blueprint, DisplayText, EngineState, FieldOrigin,
+    AnswerChoice, ApprovalMode, Blueprint, DisplayText, EngineState, FieldOrigin, FolderKind,
     GoalPhase as Phase, LandingTarget, LeaseState, Locale, Phase0Session, PlainMessageRef,
     PlaybookKind, PrepareStep, Question, RunMode, StepStatus, Violation,
 };
@@ -364,6 +364,10 @@ fn head(l: Locale, goal: &str, stage: &str, mode: ApprovalMode) -> String {
 
 impl Operate {
     fn sheet(&self, l: Locale) -> Option<Sheet> {
+        if let Some(compose) = &self.compose {
+            self.frame.as_ref()?;
+            return Some(self.compose_sheet(l, compose.choosing));
+        }
         if let Some(s) = self.session() {
             return Some(self.phase0_sheet(l, s));
         }
@@ -386,6 +390,63 @@ impl Operate {
         })
     }
 
+    fn compose_sheet(&self, l: Locale, choosing: bool) -> Sheet {
+        let mut lines = Vec::new();
+        violations(l, &self.refusals, &mut lines);
+        let mut say = |text: String, color| lines.push(Line::from(span(text, color)));
+        match self.folder() {
+            Some(f) => {
+                let (kind, color) = match f.kind {
+                    FolderKind::Empty => (T::FolderEmpty, TEXT),
+                    FolderKind::Git => (T::FolderGit, TEXT),
+                    FolderKind::Plain => (T::FolderPlain, GOLD),
+                    _ => (T::FolderRefused, RED),
+                };
+                let mut facts = vec![plain(&f.path_display), kind.text(l).to_owned()];
+                facts.extend(f.default_branch.as_deref().map(plain));
+                facts.extend(f.languages.iter().map(|s| plain(s)));
+                say(facts.join(" · "), color);
+                if let Some(n) = f.dirty_files.filter(|&n| n > 0) {
+                    say(format!("{} ({n})", T::FolderDirty.text(l)), GOLD);
+                }
+            }
+            None if self.looking() => say(T::Loading.text(l).into(), MUTED),
+            None => say(T::LoadFailed.text(l).into(), RED),
+        }
+        if choosing {
+            say(String::new(), TEXT);
+            say(T::PickFolder.text(l).into(), WHITE);
+            for (key, text) in [
+                ("1", T::PickInit),
+                ("2", T::PickSubfolder),
+                ("3", T::PickCancel),
+            ] {
+                say(format!("  {key}  {}", text.text(l)), TEXT);
+            }
+        }
+        Sheet {
+            head: T::NewGoal.text(l).into(),
+            about: String::new(),
+            note: None,
+            keys: T::KeysPick,
+            lines,
+            focus: None,
+        }
+    }
+
+    /// The sentence behind the questions (§25.1). It was sent, so it is only shown.
+    fn input_lines(l: Locale, s: &Phase0Session, out: &mut Vec<Line<'static>>) {
+        out.push(Line::from(span(T::InputStage.text(l), WHITE)));
+        block(l, &s.input_text, out);
+        for a in &s.attachments {
+            out.push(Line::from(span(
+                format!("  {} · {} B", plain(&a.name), a.bytes),
+                TEXT,
+            )));
+        }
+        out.push(Line::from(span(plain(&s.folder.path_display), MUTED)));
+    }
+
     fn phase0_sheet(&self, l: Locale, s: &Phase0Session) -> Sheet {
         let stage = match s.phase {
             Phase::Questioning => T::Questions,
@@ -404,6 +465,7 @@ impl Operate {
         violations(l, &self.refusals, &mut lines);
         let mut focus = None;
         match s.phase {
+            Phase::Questioning if self.at_input => Self::input_lines(l, s, &mut lines),
             Phase::Questioning if !s.questions.is_empty() => {
                 for (i, q) in s.questions.iter().enumerate() {
                     let start = lines.len();
@@ -451,6 +513,7 @@ impl Operate {
 
     fn keys(&self, s: &Phase0Session) -> T {
         match s.phase {
+            Phase::Questioning if self.at_input => T::KeysInput,
             Phase::Questioning if !s.questions.is_empty() => T::KeysQuestions,
             Phase::Intake | Phase::Questioning => T::KeysWait,
             Phase::Blueprint if s.blueprint.as_ref().is_some_and(|b| b.confirmed.is_none()) => {
@@ -554,6 +617,9 @@ impl Operate {
                 ));
             }
         }
+        if self.frame.as_ref().is_some_and(|f| f.writable()) {
+            text.push(span(format!(" · {}", T::NewKey.text(l)), MUTED));
+        }
         bar(b, r, r.height - 1, Line::from(text));
     }
 
@@ -635,6 +701,8 @@ impl Operate {
     fn foot(&self, l: Locale, keys: T, r: Rect, b: &mut Buffer) -> u16 {
         let keys = if self.asking() || self.dialog.is_some() {
             T::KeysDialog
+        } else if self.picking || self.compose.as_ref().is_some_and(|c| c.choosing) {
+            T::KeysPick
         } else if self.draft.borrow().is_some() {
             T::KeysText
         } else {
@@ -666,10 +734,24 @@ impl Operate {
             if let Some(detail) = &dialog.detail {
                 lines.push(Line::from(span(detail.clone(), TEXT)));
             }
+        } else if self.picking {
+            lines.push(Line::from(span(T::PickPlaybook.text(l), WHITE)));
+            let blueprint = self.session().and_then(|s| s.blueprint.as_ref());
+            for (i, (kind, name)) in PLAYBOOKS.iter().enumerate() {
+                let now = blueprint.is_some_and(|b| b.playbook == *kind);
+                let (dot, color) = if now { ("●", GOLD) } else { ("○", TEXT) };
+                let text = format!("{dot} {}  {}", i + 1, name.text(l));
+                lines.push(Line::from(span(text, color)));
+            }
         } else {
             return;
         }
-        lines.push(Line::from(span(T::KeysDialog.text(l), GOLD)));
+        let keys = if self.picking && challenge.is_none() {
+            T::KeysPick
+        } else {
+            T::KeysDialog
+        };
+        lines.push(Line::from(span(keys.text(l), GOLD)));
         // The question grows with its text, and never hides the keys that answer it.
         let height = count(&lines, r.width.saturating_sub(4)).clamp(4, 10) as u16 + 2;
         let box_area = area(r, 0, 0, r.width, height.min(r.height));
@@ -686,6 +768,7 @@ impl Operate {
         let title = match draft.purpose {
             Purpose::Answer { .. } => T::AskAnswer,
             Purpose::Page { title, .. } => title,
+            Purpose::Goal => T::AskGoal,
             _ => T::AskRevise,
         };
         let inner = panel(b, r, title.text(l), GOLD);
@@ -730,7 +813,7 @@ impl Widget for &Operate {
                 .render(r, b);
             return;
         }
-        if self.goal_page {
+        if self.goal_page || self.compose.is_some() {
             self.draw_goal(r, b);
         } else {
             self.draw_home(r, b);
