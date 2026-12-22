@@ -699,7 +699,7 @@ mod tests {
         assert_eq!(run.argv, ["/bin/cat", "-", "app.txt"]);
         assert!(
             run.display
-                .ends_with("&& printf %s hi | PYTHONPATH=src:. /bin/cat - app.txt"),
+                .ends_with("&& printf 'hi' | PYTHONPATH=src:. /bin/cat - app.txt"),
             "{}",
             run.display
         );
