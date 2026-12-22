@@ -7,7 +7,7 @@
 #[path = "support/operate.rs"]
 mod rig;
 
-use crossterm::event::KeyCode;
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use orch_contract::{ActionKind, ActionParams as P, ActionRequest, GoalPhase};
 use orch_mock::MockEngine;
 use orch_tui::i18n::ScreenText as T;
@@ -351,6 +351,59 @@ fn the_stop_key_works_once_on_every_page() {
         let last = &sent[before.len()].params;
         let all = matches!(last, P::Stop { scope, target: None } if scope == "all");
         assert!(all, "{name}: {last:?}");
+    }
+}
+
+/// The home asks both pages which rows they answer, so only the two together show this.
+#[test]
+fn the_home_counts_the_rows_of_both_pages_as_decisions() {
+    let mut data = two_goals();
+    let rows = ["unhold:C00012", "landing_pending:G3"].map(|id| item(&data, id));
+    let todo = &mut data["snapshot"]["todo"];
+    todo["decide_now"] = json!(rows);
+    let fyi = todo["fyi"].as_array_mut().unwrap();
+    fyi.retain(|i| i["item_id"] != "landing_pending:G3");
+    let home = |data: &Value| {
+        let mut r = Rig::start(data, 0.0, OPERATE);
+        if r.screen.open_goal().is_some() {
+            r.press(KeyCode::Esc);
+        } else {
+            // Past the welcome page.
+            r.enter();
+        }
+        // The terminal loop hands the home its rows.
+        let snapshot = r.mock.lock().unwrap().state().clone();
+        r.screen.home_mut().refresh(Some(&snapshot));
+        r.settle();
+        assert!(r.none_sent());
+        r.draw().replace(' ', "")
+    };
+    let shown = home(&data);
+    assert!(shown.contains("결정2건"), "{shown}");
+    assert!(!shown.contains("볼수만있"), "{shown}");
+    // A hold that offers no action has no key on its page either.
+    data["snapshot"]["todo"]["decide_now"][0]["actions"] = json!([]);
+    let shown = home(&data);
+    assert!(shown.contains("결정1건·볼수만있음1건"), "{shown}");
+}
+
+#[test]
+fn q_closes_every_page_without_a_question() {
+    let ways: [fn(&mut Rig); 4] = [
+        |_| (),
+        |r| r.diagnose(),
+        |r| r.go_to(DONE),
+        |r| {
+            r.go_to(DONE);
+            r.landing_menu();
+        },
+    ];
+    for walk in ways {
+        let mut r = both(&two_goals());
+        walk(&mut r);
+        let q = KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE);
+        assert!(r.screen.handle(Event::Key(q), r.now));
+        assert!(r.none_sent());
     }
 }
 
