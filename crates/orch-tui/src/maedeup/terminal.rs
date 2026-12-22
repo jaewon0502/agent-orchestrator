@@ -3,7 +3,7 @@ pub use super::live::Observer;
 use super::{Maedeup, Preferences, metrics::LocalAgents};
 use ratatui::{
     Terminal,
-    backend::TestBackend,
+    backend::{Backend, TestBackend},
     crossterm::event::{self, Event, KeyCode, KeyEvent, KeyModifiers},
     layout::Size,
     text::Span,
@@ -155,6 +155,52 @@ fn save_config(home: &Path, original: Option<&str>, prefs: Preferences) -> io::R
     result
 }
 
+/// The saved display preferences, as they were when a screen opened.
+pub(super) struct Saved {
+    home: Option<PathBuf>,
+    original: Option<String>,
+    pub(super) initial: Preferences,
+}
+
+impl Saved {
+    pub(super) fn load(no_save: bool) -> io::Result<Self> {
+        let home = (!no_save).then(config_home).transpose()?;
+        let original = if let Some(home) = &home {
+            read_config(&config_path(home, false)?)?
+        } else {
+            None
+        };
+        let initial = original
+            .as_deref()
+            .map(Preferences::from_json)
+            .transpose()
+            .map_err(|e| io::Error::other(format!("{e} --no-save로 임시 실행할 수 있습니다.")))?
+            .unwrap_or_default();
+        Ok(Self {
+            home,
+            original,
+            initial,
+        })
+    }
+
+    pub(super) fn store(&self, prefs: Preferences) -> io::Result<()> {
+        match &self.home {
+            Some(home) if prefs != self.initial => {
+                save_config(home, self.original.as_deref(), prefs)
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+/// A cleared full screen to draw on. `Terminal::clear` would first ask the terminal where its
+/// cursor is and wait for the answer; the first frame places the cursor anyway.
+pub(super) fn blank<B: Backend>(backend: B) -> Result<Terminal<B>, B::Error> {
+    let mut terminal = Terminal::new(backend)?;
+    terminal.backend_mut().clear()?;
+    Ok(terminal)
+}
+
 pub fn run(
     mut ui: Maedeup,
     agents: &LocalAgents,
@@ -181,18 +227,8 @@ pub fn run(
             "터미널에서 실행하거나 --dump 100x30을 사용하세요.",
         ));
     }
-    let home = (!no_save).then(config_home).transpose()?;
-    let original = if let Some(home) = &home {
-        read_config(&config_path(home, false)?)?
-    } else {
-        None
-    };
-    let initial = original
-        .as_deref()
-        .map(Preferences::from_json)
-        .transpose()
-        .map_err(|e| io::Error::other(format!("{e} --no-save로 임시 실행할 수 있습니다.")))?
-        .unwrap_or_default();
+    let saved = Saved::load(no_save)?;
+    let initial = saved.initial;
     ui.set_preferences(Preferences {
         animate: initial.animate && !still,
         ..initial
@@ -269,12 +305,7 @@ pub fn run(
     if temporary_still {
         prefs.animate = initial.animate;
     }
-    if let Some(home) = home
-        && prefs != initial
-    {
-        save_config(&home, original.as_deref(), prefs)?;
-    }
-    Ok(())
+    saved.store(prefs)
 }
 
 #[cfg(all(test, unix))]
@@ -307,5 +338,67 @@ mod tests {
         assert!(path.is_symlink());
         assert_eq!(fs::read_to_string(&other)?, "changed");
         fs::remove_dir_all(home)
+    }
+}
+
+#[cfg(test)]
+mod screen_tests {
+    use super::*;
+    use ratatui::{
+        backend::{ClearType, WindowSize},
+        buffer::Cell,
+        layout::Position,
+    };
+
+    /// A terminal that never says where its cursor is, with something already on it.
+    struct Silent(TestBackend);
+
+    fn sure<T>(result: Result<T, std::convert::Infallible>) -> io::Result<T> {
+        Ok(result.unwrap())
+    }
+
+    impl Backend for Silent {
+        type Error = io::Error;
+
+        fn draw<'a, I: Iterator<Item = (u16, u16, &'a Cell)>>(&mut self, i: I) -> io::Result<()> {
+            sure(self.0.draw(i))
+        }
+        fn hide_cursor(&mut self) -> io::Result<()> {
+            sure(self.0.hide_cursor())
+        }
+        fn show_cursor(&mut self) -> io::Result<()> {
+            sure(self.0.show_cursor())
+        }
+        fn get_cursor_position(&mut self) -> io::Result<Position> {
+            Err(io::Error::other("asked for the cursor"))
+        }
+        fn set_cursor_position<P: Into<Position>>(&mut self, at: P) -> io::Result<()> {
+            sure(self.0.set_cursor_position(at))
+        }
+        fn clear(&mut self) -> io::Result<()> {
+            sure(self.0.clear())
+        }
+        fn clear_region(&mut self, kind: ClearType) -> io::Result<()> {
+            sure(self.0.clear_region(kind))
+        }
+        fn size(&self) -> io::Result<Size> {
+            sure(self.0.size())
+        }
+        fn window_size(&mut self) -> io::Result<WindowSize> {
+            sure(self.0.window_size())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            sure(self.0.flush())
+        }
+    }
+
+    #[test]
+    fn the_first_screen_is_blank_without_asking_for_the_cursor() {
+        let mut terminal = blank(Silent(TestBackend::with_lines(["old", "old"]))).unwrap();
+        terminal.backend().0.assert_buffer_lines(["   ", "   "]);
+        // The first frame reaches a screen that holds nothing else.
+        let draw = |f: &mut ratatui::Frame| f.render_widget("new", f.area());
+        terminal.draw(draw).unwrap();
+        terminal.backend().0.assert_buffer_lines(["new", "   "]);
     }
 }
