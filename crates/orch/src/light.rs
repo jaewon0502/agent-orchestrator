@@ -2,7 +2,7 @@
 //! Both call `orch-client` only. They start no screen, engine or model and
 //! leave the terminal mode alone (§29 boundary test 2). They never print text
 //! the manager or the store supplied: ids and enum names pass a strict check.
-//! What they say comes from `messages/{ko,en}.toml`, so this file holds no
+//! What they say, and what `entry` says, comes from `messages/{ko,en}.toml`, so this file holds no
 //! sentence of either language.
 
 use orch_client::{ClientError, StatusReport, StopOutcome};
@@ -12,106 +12,100 @@ use std::io::Write;
 use std::process::ExitCode;
 use std::sync::LazyLock;
 
-pub(crate) const USAGE: &str = "orch status [--json]\norch stop";
+pub(crate) const USAGE: &str =
+    "orch\norch \"<sentence>\"\norch doctor\norch status [--json]\norch stop";
 
 /// The settings' default (§32.2), for what is said before any status is read.
-const DEFAULT_LOCALE: Locale = Locale::Ko;
+pub(crate) const DEFAULT_LOCALE: Locale = Locale::Ko;
 
-/// Every message the light paths print, by its key in `messages/*.toml`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Msg {
-    StatusUnread,
-    StatusNotInstalled,
-    StatusNotJson,
-    StopDone,
-    StopAccepted,
-    StopRefused,
-    StopUnclear,
-    StopRequested,
-    StopAlreadyRequested,
-    StopNoFile,
-    StopAgentCli,
-    StopFailed,
-    WhyBusy,
-    WhyOffline,
-    WhyDenied,
-    WhyOther,
-    SummaryManager,
-    SummaryOnline,
-    SummaryOffline,
-    SummaryCounters,
-    SummaryStops,
-    SummaryNoStops,
-    SummaryPaused,
-    SummaryGoals,
-    SummaryGoal,
-    SummaryTodo,
-    SummaryItem,
+/// The enum of the messages and the key of each in `messages/*.toml`.
+macro_rules! messages {
+    ($($name:ident = $key:literal,)*) => {
+        /// Every message `orch` prints outside a screen.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub(crate) enum Msg { $($name,)* }
+
+        impl Msg {
+            #[cfg(test)]
+            const ALL: &[Msg] = &[$(Msg::$name,)*];
+
+            const fn key(self) -> &'static str {
+                match self { $(Msg::$name => $key,)* }
+            }
+        }
+    };
 }
 
-impl Msg {
-    #[cfg(test)]
-    const ALL: [Msg; 27] = [
-        Msg::StatusUnread,
-        Msg::StatusNotInstalled,
-        Msg::StatusNotJson,
-        Msg::StopDone,
-        Msg::StopAccepted,
-        Msg::StopRefused,
-        Msg::StopUnclear,
-        Msg::StopRequested,
-        Msg::StopAlreadyRequested,
-        Msg::StopNoFile,
-        Msg::StopAgentCli,
-        Msg::StopFailed,
-        Msg::WhyBusy,
-        Msg::WhyOffline,
-        Msg::WhyDenied,
-        Msg::WhyOther,
-        Msg::SummaryManager,
-        Msg::SummaryOnline,
-        Msg::SummaryOffline,
-        Msg::SummaryCounters,
-        Msg::SummaryStops,
-        Msg::SummaryNoStops,
-        Msg::SummaryPaused,
-        Msg::SummaryGoals,
-        Msg::SummaryGoal,
-        Msg::SummaryTodo,
-        Msg::SummaryItem,
-    ];
-
-    const fn key(self) -> &'static str {
-        match self {
-            Msg::StatusUnread => "status_unread",
-            Msg::StatusNotInstalled => "status_not_installed",
-            Msg::StatusNotJson => "status_not_json",
-            Msg::StopDone => "stop_done",
-            Msg::StopAccepted => "stop_accepted",
-            Msg::StopRefused => "stop_refused",
-            Msg::StopUnclear => "stop_unclear",
-            Msg::StopRequested => "stop_requested",
-            Msg::StopAlreadyRequested => "stop_already_requested",
-            Msg::StopNoFile => "stop_no_file",
-            Msg::StopAgentCli => "stop_agent_cli",
-            Msg::StopFailed => "stop_failed",
-            Msg::WhyBusy => "why_busy",
-            Msg::WhyOffline => "why_offline",
-            Msg::WhyDenied => "why_denied",
-            Msg::WhyOther => "why_other",
-            Msg::SummaryManager => "summary_manager",
-            Msg::SummaryOnline => "summary_online",
-            Msg::SummaryOffline => "summary_offline",
-            Msg::SummaryCounters => "summary_counters",
-            Msg::SummaryStops => "summary_stops",
-            Msg::SummaryNoStops => "summary_no_stops",
-            Msg::SummaryPaused => "summary_paused",
-            Msg::SummaryGoals => "summary_goals",
-            Msg::SummaryGoal => "summary_goal",
-            Msg::SummaryTodo => "summary_todo",
-            Msg::SummaryItem => "summary_item",
-        }
-    }
+messages! {
+    StatusUnread = "status_unread",
+    StatusNotInstalled = "status_not_installed",
+    StatusNotJson = "status_not_json",
+    StopDone = "stop_done",
+    StopAccepted = "stop_accepted",
+    StopRefused = "stop_refused",
+    StopUnclear = "stop_unclear",
+    StopRequested = "stop_requested",
+    StopAlreadyRequested = "stop_already_requested",
+    StopNoFile = "stop_no_file",
+    StopAgentCli = "stop_agent_cli",
+    StopFailed = "stop_failed",
+    WhyBusy = "why_busy",
+    WhyOffline = "why_offline",
+    WhyDenied = "why_denied",
+    WhyOther = "why_other",
+    SummaryManager = "summary_manager",
+    SummaryOnline = "summary_online",
+    SummaryOffline = "summary_offline",
+    SummaryCounters = "summary_counters",
+    SummaryStops = "summary_stops",
+    SummaryNoStops = "summary_no_stops",
+    SummaryPaused = "summary_paused",
+    SummaryGoals = "summary_goals",
+    SummaryGoal = "summary_goal",
+    SummaryTodo = "summary_todo",
+    SummaryItem = "summary_item",
+    OpenAgentCli = "open_agent_cli",
+    OpenUnanswered = "open_unanswered",
+    OpenElsewhere = "open_elsewhere",
+    OpenFolderRefused = "open_folder_refused",
+    OpenNoCommit = "open_no_commit",
+    OpenNoClaude = "open_no_claude",
+    OpenNoLogin = "open_no_login",
+    OpenNoGit = "open_no_git",
+    OpenNoPython = "open_no_python",
+    OpenUpgrade = "open_upgrade",
+    OpenFound = "open_found",
+    OpenChecking = "open_checking",
+    OpenNew = "open_new",
+    OpenAdd = "open_add",
+    OpenStopped = "open_stopped",
+    OpenCancelled = "open_cancelled",
+    OpenNotPinned = "open_not_pinned",
+    OpenRoot = "open_root",
+    OpenControl = "open_control",
+    OpenFailed = "open_failed",
+    OpenStarting = "open_starting",
+    OpenNotStarted = "open_not_started",
+    OpenResumed = "open_resumed",
+    OpenStillPaused = "open_still_paused",
+    OpenScreen = "open_screen",
+    LeaveAsk = "leave_ask",
+    LeavePaused = "leave_paused",
+    LeaveBackground = "leave_background",
+    LeaveUnclear = "leave_unclear",
+    LeaveUnknown = "leave_unknown",
+    SayUnknown = "say_unknown",
+    SayNoTerminal = "say_no_terminal",
+    SayNotReady = "say_not_ready",
+    SayNeedsGit = "say_needs_git",
+    SayNoManager = "say_no_manager",
+    SayTaken = "say_taken",
+    SayFailed = "say_failed",
+    DoctorCli = "doctor_cli",
+    DoctorClear = "doctor_clear",
+    DoctorFinding = "doctor_finding",
+    DoctorFix = "doctor_fix",
+    DoctorUnread = "doctor_unread",
 }
 
 type Catalog = BTreeMap<String, String>;
@@ -132,7 +126,7 @@ fn catalog(source: &str) -> Catalog {
 
 /// `msg` in `locale`, its placeholders filled from `args`. A key missing from
 /// the locale falls back to English, then to the key itself.
-fn say(locale: Locale, msg: Msg, args: &[(&str, &str)]) -> String {
+pub(crate) fn say(locale: Locale, msg: Msg, args: &[(&str, &str)]) -> String {
     let selected = match locale {
         Locale::Ko => &*KO,
         _ => &*EN,
@@ -149,7 +143,7 @@ fn say(locale: Locale, msg: Msg, args: &[(&str, &str)]) -> String {
 }
 
 /// One line of `msg`, for a reply.
-fn line(locale: Locale, msg: Msg, args: &[(&str, &str)]) -> String {
+pub(crate) fn line(locale: Locale, msg: Msg, args: &[(&str, &str)]) -> String {
     say(locale, msg, args) + "\n"
 }
 
@@ -162,7 +156,7 @@ pub(crate) struct Reply {
 }
 
 impl Reply {
-    fn out(code: u8, out: String) -> Self {
+    pub(crate) fn out(code: u8, out: String) -> Self {
         Self {
             code,
             out,
@@ -170,7 +164,7 @@ impl Reply {
         }
     }
 
-    fn err(code: u8, err: String) -> Self {
+    pub(crate) fn err(code: u8, err: String) -> Self {
         Self {
             code,
             out: String::new(),
@@ -257,7 +251,7 @@ fn answered(reply: &ActionResponse) -> Reply {
     }
 }
 
-fn why(error: &ClientError) -> Msg {
+pub(crate) fn why(error: &ClientError) -> Msg {
     match error {
         e if e.is_busy() => Msg::WhyBusy,
         ClientError::Offline(_) => Msg::WhyOffline,

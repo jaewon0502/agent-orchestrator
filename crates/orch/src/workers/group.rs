@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use orch_adapter_codex::{Cancel, Stop as CodexStop};
 use orch_client::process::{Stop, signal_worker};
+use orch_engine::manager::live::Outbox;
 use orch_engine::manager::resident::{Groups, Member};
 
 /// The reference's stop sequence (proc.terminate): SIGINT to the leader and
@@ -38,6 +39,8 @@ pub struct Group {
     /// The manager's groups a leader joins while it runs, for the human socket's peer
     /// check: set for a judge's CLI, which the worker pool does not report.
     counted: Mutex<Option<Groups>>,
+    /// What the turn's CLI printed and the manager has not taken yet.
+    outbox: Outbox,
 }
 
 impl Default for Group {
@@ -74,7 +77,13 @@ impl Group {
             graces: (interrupt, terminate),
             cancel: Cancel::new(),
             counted: Mutex::default(),
+            outbox: Outbox::default(),
         }
+    }
+
+    #[must_use]
+    pub fn outbox(&self) -> &Outbox {
+        &self.outbox
     }
 
     /// Count each leader that enters among `groups` until it leaves.

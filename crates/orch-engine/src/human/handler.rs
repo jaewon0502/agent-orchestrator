@@ -39,13 +39,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use orch_contract::ids::{Kind, parse_canonical_id, parse_id};
 use orch_contract::{
-    ActionError, ActionParams, ActionRequest, ActionResponse, ActionResult, ActionStatus,
-    AnswerChoice, ApprovalMode, AttachmentIn, Banner, BlueprintRef, Briefing, CliDetect,
-    ConfirmState, DetectReport, DisplayText, DockerDetect, DoctorReport, FolderInfo, FolderKind,
-    JudgeDiversity, LandingStateKind, LandingTarget, LeaseState, Locale, MessageKey, MessageRef,
-    Milestone, OrchestrationView, PersonalSkill, PlanPreview, PlaybookKind, RoleRouteView,
-    RouteOption, RunMode, Scalar, SettingChange, SettingsView, TargetRef, TextOrigin, UxEvent,
-    UxEventBody,
+    ActionParams, ActionRequest, ActionResponse, ActionResult, ActionStatus, AnswerChoice,
+    ApprovalMode, AttachmentIn, Banner, BlueprintRef, Briefing, CliDetect, ConfirmState,
+    DetectReport, DisplayText, DockerDetect, DoctorReport, FolderInfo, FolderKind, JudgeDiversity,
+    LandingStateKind, LandingTarget, LeaseState, Locale, MessageKey, MessageRef, Milestone,
+    OrchestrationView, PersonalSkill, PlanPreview, PlaybookKind, RoleRouteView, RouteOption,
+    RunMode, Scalar, SettingChange, SettingsView, TargetRef, TextOrigin, TodoKind, UxEvent,
+    UxEventBody, Violation,
 };
 use orch_store::Connection;
 use serde_json::{Map, Value};
@@ -64,6 +64,7 @@ use crate::hold_actions::{
 use crate::manager::apply::ApplyFailure;
 use crate::manager::landing::{
     FallbackReason, LandingError, LandingOutcome, LandingRequest, land as run_landing,
+    preview_commit_count as preview_landing_commit_count,
 };
 use crate::manager::undo::{
     RevertCheckScope, UndoError, UndoGoalOutcome, UndoGoalPlan, UndoLastOutcome, UndoLastPlan,
@@ -77,15 +78,20 @@ use crate::phase0::blueprint::{
 use crate::phase0::detect::{
     DetectInputs, build_detect_report, detect_platform, detect_terminal, valid_detect_report,
 };
-use crate::phase0::folder::{FolderGuard, dirty_files, inspect as inspect_folder};
+use crate::phase0::folder::{
+    FolderGuard, dirty_files, has_branch, inspect as inspect_folder, make_repository,
+    make_subfolder,
+};
 use crate::phase0::proof::{
     ProofSelector, ProofTextError, load_bundle as load_proof_bundle, load_proof_text,
-    parse_artifact_id, valid_id as valid_proof_id,
+    parse_artifact_id, proof_picture, valid_id as valid_proof_id,
 };
 use crate::phase0::session::{
     LaunchMode, SessionError, StartSessionRequest, answer_question, cancel_session,
-    finish_questions, launch_goal, prepare_back_to_blueprint, prepare_retry, start_session,
+    finish_questions, launch_goal, open_draft, prepare_back_to_blueprint, prepare_retry,
+    start_prompt, start_session,
 };
+use crate::phase0::{drive, gate};
 use crate::policy::control::{ControlConfig, JUDGED_ROLES, RUBRIC_DIR};
 use crate::policy::schema::Policy;
 use crate::policy::snapshot::ApplyPlan;
@@ -196,6 +202,11 @@ struct Lease {
     holder: Option<(u64, Instant)>,
     next: u64,
     state: Option<LeaseState>,
+    /// The holder's stream ended without an exit choice: another screen may take over at
+    /// once, else the lease is lost when it runs out (§22.3).
+    left: bool,
+    /// A person chose how to leave (`exit_choice`): the end of the stream releases the lease.
+    let_go: bool,
 }
 
 /// Callback invoked by `ActionParams::CliRecheck` to probe a single CLI harness.
@@ -257,6 +268,8 @@ pub struct Board {
     /// Optional installation state root used to read proof files (`proofs/<goal_id>/...`) for
     /// `ux_query("proof_text")`. Falls back to `db_path.parent()` when unset.
     state_root: Option<PathBuf>,
+    /// The repository the manager serves: where `phase0_start` without a target starts.
+    repo: Option<String>,
     /// Bounded in-memory attempt timeline and cleaned raw-log buffer served by
     /// `ux_query("peek")` and `ux_query("raw_log")`. Never hold `Board::feed` while locking this.
     peek_store: Arc<Mutex<PeekStore>>,
@@ -691,6 +704,7 @@ impl Default for Board {
                 home: std::env::var_os("HOME").map(PathBuf::from),
             },
             state_root: None,
+            repo: None,
             peek_store: Arc::new(Mutex::new(PeekStore::new())),
         }
     }
@@ -770,6 +784,13 @@ impl Board {
             self.folder_guard.forbidden_roots.push(root.clone());
         }
         self.state_root = Some(root);
+        self
+    }
+
+    /// Set the repository a `phase0_start` without a target starts in.
+    #[must_use]
+    pub fn with_repo(mut self, repo: &str) -> Self {
+        self.repo = Some(repo.to_owned());
         self
     }
 
@@ -1007,7 +1028,7 @@ impl Board {
         if matches!(
             req.params,
             ActionParams::RecoveryResume { .. } | ActionParams::ExitChoice { .. }
-        ) && facts.modes.run_mode != RunMode::Foreground
+        ) && self.live_run_mode(conn, facts) != RunMode::Foreground
         {
             let response = crate::control::rejected(
                 req.request_id.clone(),
@@ -1063,6 +1084,26 @@ impl Board {
         }
         let has_full_stop =
             crate::control::has_full_stop(conn).map_err(|_| WireError::new(ErrorCode::Internal))?;
+        let confirm_label = if let ActionParams::LandingApply { goal_id, target } = &req.params {
+            match self
+                .landing_confirm_label(conn, goal_id, *target)
+                .map_err(|()| WireError::new(ErrorCode::Internal))?
+            {
+                Some(label) => Some(label),
+                None => {
+                    let response = crate::control::rejected(
+                        req.request_id.clone(),
+                        ErrorCode::Conflict.as_str(),
+                        MessageKey::ErrorConflict,
+                    );
+                    let _ = self.publish(conn, facts, now);
+                    return Ok(lock(&self.gate).finish(req, response));
+                }
+            }
+        } else {
+            confirm_label(conn, req, has_full_stop)
+                .map_err(|()| WireError::new(ErrorCode::Internal))?
+        };
         let run = if matches!(req.params, ActionParams::Confirm { .. }) || self.runs(&req.params) {
             let admitted = lock(&self.gate).admit(
                 req,
@@ -1080,44 +1121,13 @@ impl Board {
                 },
                 now,
                 || {
-                    let op_label = match &req.params {
-                        ActionParams::ControlApply { .. } => {
-                            message(MessageKey::ActionControlApplyLabel)
-                        }
-                        ActionParams::Resume { .. } => message(MessageKey::ActionResumeLabel),
-                        ActionParams::LandingApply { .. } => {
-                            message(MessageKey::ActionLandingApplyLabel)
-                        }
-                        ActionParams::BlueprintCancel {} => {
-                            message(MessageKey::ActionBlueprintCancelLabel)
-                        }
-                        ActionParams::UndoLastMerge { .. } => {
-                            message(MessageKey::ActionUndoLastMergeLabel)
-                        }
-                        ActionParams::UndoGoal { .. } => message(MessageKey::ActionUndoGoalLabel),
-                        ActionParams::HoldRetryHint { .. } => {
-                            message(MessageKey::ActionHoldRetryHintLabel)
-                        }
-                        ActionParams::HoldRetryRoute { .. } => {
-                            message(MessageKey::ActionHoldRetryRouteLabel)
-                        }
-                        ActionParams::HoldEditCard { .. } => {
-                            message(MessageKey::ActionHoldEditCardLabel)
-                        }
-                        ActionParams::HoldAcceptReplan { .. } => {
-                            message(MessageKey::ActionHoldAcceptReplanLabel)
-                        }
-                        ActionParams::HoldSkipCard { .. } => {
-                            message(MessageKey::ActionHoldSkipCardLabel)
-                        }
-                        ActionParams::HoldWorkspaceDone { .. } => {
-                            message(MessageKey::ActionHoldWorkspaceDoneLabel)
-                        }
-                        _ => live
-                            .as_ref()
-                            .and_then(|l| setting_op_label(&l.inputs(), &req.params))
-                            .unwrap_or_else(|| message(MessageKey::ActionSettingsSetLabel)),
-                    };
+                    let op_label = confirm_label
+                        .clone()
+                        .or_else(|| {
+                            live.as_ref()
+                                .and_then(|l| setting_op_label(&l.inputs(), &req.params))
+                        })
+                        .unwrap_or_else(|| message(MessageKey::ActionSettingsSetLabel));
                     Ask {
                         challenge_id: fresh_challenge_id(),
                         op_label,
@@ -1147,9 +1157,18 @@ impl Board {
         Ok(lock(&self.gate).finish(req, response))
     }
 
+    /// The run mode in force: the applied policy's when a control folder is read, since the
+    /// facts of this step were built before a policy applied during it.
+    fn live_run_mode(&self, conn: &Connection, facts: &EngineFacts) -> RunMode {
+        self.control
+            .as_ref()
+            .and_then(|_| crate::manager::apply::applied_policy(conn))
+            .map_or(facts.modes.run_mode, |policy| policy.run.mode)
+    }
+
     /// Whether this manager runs `params`: control actions (`stop`, `pause`, `resume`,
     /// `recovery_resume`, `exit_choice`), Phase 0 Screen 0–3 actions, `landing_apply`,
-    /// `briefing_mark_read`, `skills_confirm`, `skill_set_excluded`, `feedback_submit`,
+    /// `goal_followup`, `proof_open`, `todo_dismiss`, `briefing_mark_read`, `skills_confirm`, `skill_set_excluded`, `feedback_submit`,
     /// `cli_recheck`, and `control_apply` or `settings_*` with a control folder.
     fn runs(&self, params: &ActionParams) -> bool {
         match params {
@@ -1164,11 +1183,17 @@ impl Board {
             | ActionParams::Phase0Cancel {}
             | ActionParams::BlueprintConfirm {}
             | ActionParams::BlueprintSetPlaybook { .. }
+            | ActionParams::BlueprintRevise { .. }
             | ActionParams::BlueprintCancel {}
             | ActionParams::PrepareRetry {}
+            | ActionParams::ProofRerun { .. }
+            | ActionParams::ProofFixCard { .. }
+            | ActionParams::PrepareFixAuto {}
             | ActionParams::PrepareBackToBlueprint {}
             | ActionParams::PrepareCancel {}
             | ActionParams::LaunchNow {}
+            | ActionParams::LaunchRevise { .. }
+            | ActionParams::LaunchReplaceCards { .. }
             | ActionParams::LaunchHold {}
             | ActionParams::LaunchSeedOnly {}
             | ActionParams::LandingApply { .. }
@@ -1181,6 +1206,9 @@ impl Board {
             | ActionParams::HoldSkipCard { .. }
             | ActionParams::HoldOpenWorkspace { .. }
             | ActionParams::HoldWorkspaceDone { .. }
+            | ActionParams::GoalFollowup { .. }
+            | ActionParams::ProofOpen { .. }
+            | ActionParams::TodoDismiss { .. }
             | ActionParams::BriefingMarkRead { .. }
             | ActionParams::SkillsConfirm { .. }
             | ActionParams::SkillSetExcluded { .. }
@@ -1218,6 +1246,21 @@ impl Board {
         if let Some(done) = self.hold_action(conn, req, now) {
             return done.map(|r| (r, Vec::new()));
         }
+        if let ActionParams::GoalFollowup { goal_id } = &req.params {
+            return self
+                .goal_followup_action(conn, req, goal_id, now)
+                .map(|r| (r, Vec::new()));
+        }
+        if let ActionParams::ProofOpen { artifact_id } = &req.params {
+            return self
+                .proof_open_action(conn, req, artifact_id)
+                .map(|r| (r, Vec::new()));
+        }
+        if let ActionParams::TodoDismiss { item_id } = &req.params {
+            return self
+                .todo_dismiss_action(conn, req, item_id, now)
+                .map(|r| (r, Vec::new()));
+        }
         if let ActionParams::BriefingMarkRead { briefing_id } = &req.params {
             return mark_briefing_read(conn, req, briefing_id, now).map(|r| (r, Vec::new()));
         }
@@ -1249,12 +1292,72 @@ impl Board {
         Ok((refused(req), Vec::new()))
     }
 
+    /// A recovery choice made on its to-do row (§26.4), as the same choice without the row.
+    /// `None` if the request names no row of a recovery menu. The row must be the one on
+    /// screen now, for the goal the request names.
+    fn recovery_row(
+        &self,
+        req: &ActionRequest,
+    ) -> Result<Option<ActionRequest>, Box<ActionResponse>> {
+        if !matches!(
+            req.params,
+            ActionParams::PrepareFixAuto {}
+                | ActionParams::PrepareRetry {}
+                | ActionParams::PrepareBackToBlueprint {}
+                | ActionParams::PrepareCancel {}
+                | ActionParams::LaunchRevise { .. }
+                | ActionParams::LaunchReplaceCards { .. }
+                | ActionParams::ProofRerun { .. }
+                | ActionParams::ProofFixCard { .. }
+        ) {
+            return Ok(None);
+        }
+        let Some(item_id) = &req.item_id else {
+            return Ok(None);
+        };
+        let kinds: &[_] = match req.params {
+            ActionParams::ProofRerun { .. } | ActionParams::ProofFixCard { .. } => {
+                &[TodoKind::ProofFailed]
+            }
+            _ => &[TodoKind::PrepFailed, TodoKind::PlanFailed],
+        };
+        let of_goal = req.target.as_ref().is_some_and(|t| {
+            t.kind == Kind::Goal
+                && kinds
+                    .iter()
+                    .any(|k| *item_id == format!("{}:{}", k.as_str(), t.id))
+        });
+        if !of_goal {
+            return Err(Box::new(bad_request_response(req)));
+        }
+        if let Some(version) = req.expect.item_version {
+            let current = lock(&self.feed).as_ref().and_then(|feed| {
+                let rows = &feed.snapshot().todo.decide_now;
+                rows.iter()
+                    .find(|i| i.item_id == *item_id)
+                    .map(|i| i.version)
+            });
+            if current != Some(version) {
+                return Err(Box::new(crate::control::stale(req.request_id.clone())));
+            }
+        }
+        let mut plain = req.clone();
+        plain.item_id = None;
+        plain.expect.item_version = None;
+        Ok(Some(plain))
+    }
+
     fn phase0_action(
         &self,
         conn: &mut Connection,
         req: &ActionRequest,
         now: f64,
     ) -> Option<Result<ActionResponse, ()>> {
+        let plain = match self.recovery_row(req) {
+            Ok(plain) => plain,
+            Err(refused) => return Some(Ok(*refused)),
+        };
+        let req = plain.as_ref().unwrap_or(req);
         match &req.params {
             ActionParams::Phase0Start {
                 text,
@@ -1295,13 +1398,41 @@ impl Board {
             ActionParams::BlueprintSetPlaybook { playbook } => {
                 Some(blueprint_set_playbook_action(conn, req, *playbook, now))
             }
+            ActionParams::BlueprintRevise { text } => {
+                Some(blueprint_revise_action(conn, req, text, now))
+            }
             ActionParams::BlueprintCancel {} => Some(blueprint_cancel_action(conn, req, now)),
+            ActionParams::PrepareFixAuto {} => Some(phase0_step_action(
+                conn,
+                req,
+                &["prep_failed"],
+                |conn, goal| drive::fix_preparation(conn, goal, now),
+            )),
+            ActionParams::LaunchRevise { text } => Some(phase0_step_action(
+                conn,
+                req,
+                &["planning", "launching"],
+                |conn, goal| drive::revise_plan(conn, goal, text, now),
+            )),
+            ActionParams::LaunchReplaceCards { cards_json } => {
+                Some(launch_replace_cards_action(conn, req, cards_json, now))
+            }
             ActionParams::PrepareRetry {} => Some(prepare_retry_action(conn, req, now)),
             ActionParams::PrepareBackToBlueprint {} => {
                 Some(prepare_back_to_blueprint_action(conn, req, now))
             }
             ActionParams::PrepareCancel {} => {
                 Some(phase0_cancel_action(conn, req, &["prep_failed"], now))
+            }
+            ActionParams::ProofRerun { bundle_id } => {
+                Some(failed_proof_action(conn, req, bundle_id, |tx, bundle| {
+                    gate::request_rerun(tx, bundle, now)
+                }))
+            }
+            ActionParams::ProofFixCard { bundle_id } => {
+                Some(failed_proof_action(conn, req, bundle_id, |tx, bundle| {
+                    gate::request_fix(tx, bundle, now)
+                }))
             }
             ActionParams::LaunchNow {} => {
                 Some(phase0_launch_action(conn, req, LaunchMode::Now, now))
@@ -1345,7 +1476,17 @@ impl Board {
             return Ok(refused(req));
         }
         let repo_id = if let Some(target) = &req.target {
+            // One manager works on one repository: a goal elsewhere would never move.
+            if self
+                .repo
+                .as_ref()
+                .is_some_and(|served| *served != target.id)
+            {
+                return Ok(refused(req));
+            }
             target.id.clone()
+        } else if let Some(repo) = &self.repo {
+            repo.clone()
         } else {
             let mut stmt = conn
                 .prepare("SELECT id FROM repos ORDER BY created_at ASC, id ASC LIMIT 1")
@@ -1369,7 +1510,42 @@ impl Board {
             None if attachments.is_empty() => PathBuf::from("."),
             None => return Err(()),
         };
-        let folder = inspect_folder(&repo.source_path, &self.folder_guard);
+        let mut folder = inspect_folder(&repo.source_path, &self.folder_guard);
+        // Checked first: a start that is refused changes nothing in the person's folder.
+        if let Err(err) = start_prompt(text, attachments) {
+            return map_session_error(req, err);
+        }
+        match (folder.kind, folder_choice) {
+            (FolderKind::Plain, "git_init") => {
+                if !make_repository(
+                    Path::new(&repo.source_path),
+                    self.folder_guard.home.as_deref(),
+                ) {
+                    return Ok(refused(req));
+                }
+            }
+            (FolderKind::Plain, "subdir") => {
+                // The canonical `main` of a repository that has one came from this folder.
+                if has_branch(Path::new(&repo.canonical_path), "main") {
+                    return Ok(refused(req));
+                }
+                let Ok(made) = make_subfolder(Path::new(&repo.source_path)) else {
+                    return Ok(refused(req));
+                };
+                let path = made.to_str().ok_or(())?;
+                orch_store::write(conn, |tx| {
+                    tx.execute(
+                        "UPDATE repos SET source_path = ?1 WHERE id = ?2",
+                        (path, &repo.id),
+                    )?;
+                    Ok(())
+                })
+                .map_err(drop)?;
+                folder = inspect_folder(path, &self.folder_guard);
+            }
+            (FolderKind::Plain, _) => return Ok(bad_request_response(req)),
+            _ => {}
+        }
         match start_session(
             conn,
             &root_path,
@@ -1400,6 +1576,126 @@ impl Board {
             }),
             Err(err) => map_session_error(req, err),
         }
+    }
+
+    /// `goal_followup` (§25.6 `[3]`): opens screen 0 for the finished goal's repository as a
+    /// draft goal without text. The next `phase0_start` there fills it.
+    fn goal_followup_action(
+        &self,
+        conn: &mut Connection,
+        req: &ActionRequest,
+        goal_id: &str,
+        now: f64,
+    ) -> Result<ActionResponse, ()> {
+        if parse_canonical_id(goal_id, Some(Kind::Goal)).is_err()
+            || req.item_id.is_some()
+            || req.expect.item_version.is_some()
+            || req.expect.blueprint.is_some()
+            || req.expect.merge_id.is_some()
+            || req
+                .target
+                .as_ref()
+                .is_some_and(|t| t.kind != Kind::Goal || t.id != goal_id)
+        {
+            return Ok(bad_request_response(req));
+        }
+        if orch_store::user_version(conn).map_err(drop)? < 4 {
+            return Ok(refused(req));
+        }
+        let Some(goal) = orch_store::read::get_goal(conn, goal_id).map_err(drop)? else {
+            return Ok(not_found_response(req));
+        };
+        let meta = orch_store::v4::get_goal_v4_meta(conn, goal_id).map_err(drop)?;
+        if !meta.is_some_and(|m| matches!(m.phase.as_str(), "briefing" | "landed" | "done")) {
+            return Ok(crate::control::stale(req.request_id.clone()));
+        }
+        let Some(repo) = orch_store::work::get_repo(conn, &goal.repo_id).map_err(drop)? else {
+            return Ok(not_found_response(req));
+        };
+        let folder = inspect_folder(&repo.source_path, &self.folder_guard);
+        match open_draft(conn, &repo.id, &folder, now) {
+            Ok(goal_id) => {
+                let mut response = done_with_goal_effect(req, goal_id.clone());
+                response.result = Some(ActionResult::Goal { goal_id });
+                Ok(response)
+            }
+            Err(err) => map_session_error(req, err),
+        }
+    }
+
+    /// `proof_open` (§27.5): the picture's path for the screen to hand to the OS viewer.
+    fn proof_open_action(
+        &self,
+        conn: &Connection,
+        req: &ActionRequest,
+        artifact_id: &str,
+    ) -> Result<ActionResponse, ()> {
+        if req.expect.blueprint.is_some() || req.expect.merge_id.is_some() {
+            return Ok(bad_request_response(req));
+        }
+        let Some(root) = &self.state_root else {
+            return Ok(refused(req));
+        };
+        match proof_picture(conn, root, artifact_id) {
+            Ok(path) => {
+                let Some(path) = path.to_str().map(str::to_owned) else {
+                    return Ok(not_found_response(req));
+                };
+                let mut response = done_response(req);
+                response.result = Some(ActionResult::ProofFilePath { path });
+                Ok(response)
+            }
+            Err(ProofTextError::NotText) => Ok(bad_request_response(req)),
+            Err(ProofTextError::NotFound) => Ok(not_found_response(req)),
+            Err(ProofTextError::Store(_)) => Err(()),
+        }
+    }
+
+    /// `todo_dismiss` (§27.5): hides an `fyi` row until it changes. The version recorded is
+    /// the one the feed shows, so a row that moved on since the person saw it is `stale`.
+    fn todo_dismiss_action(
+        &self,
+        conn: &mut Connection,
+        req: &ActionRequest,
+        item_id: &str,
+        now: f64,
+    ) -> Result<ActionResponse, ()> {
+        if item_id.trim().is_empty()
+            || req.item_id.as_deref().is_some_and(|id| id != item_id)
+            || req.expect.blueprint.is_some()
+            || req.expect.merge_id.is_some()
+        {
+            return Ok(bad_request_response(req));
+        }
+        let (version, decide) = {
+            let feed = lock(&self.feed);
+            let todo = feed.as_ref().map(|f| &f.snapshot().todo);
+            let find = |rows: &[orch_contract::TodoItem]| {
+                rows.iter()
+                    .find(|i| i.item_id == item_id)
+                    .map(|i| i.version)
+            };
+            (
+                todo.and_then(|t| find(&t.fyi)),
+                todo.is_some_and(|t| find(&t.decide_now).is_some()),
+            )
+        };
+        let Some(version) = version else {
+            return Ok(if decide {
+                bad_request_response(req)
+            } else {
+                not_found_response(req)
+            });
+        };
+        if req.expect.item_version.is_some_and(|v| v != version) {
+            return Ok(crate::control::stale(req.request_id.clone()));
+        }
+        let version = u64::try_from(version).map_err(drop)?;
+        orch_store::write(conn, |tx| {
+            orch_store::v4::dismiss_todo(tx, item_id, version, now)
+        })
+        .map_err(drop)?;
+        Ok(done_response(req))
     }
 
     fn landing_preflight_rejection(
@@ -1457,14 +1753,25 @@ impl Board {
         if orch_store::user_version(conn).map_err(drop)? < 4 {
             return Ok(Some(refused(req)));
         }
-        if orch_store::read::get_goal(conn, goal_id)
-            .map_err(drop)?
-            .is_none()
-        {
+        let Some(goal) = orch_store::read::get_goal(conn, goal_id).map_err(drop)? else {
             return Ok(Some(crate::control::rejected(
                 req.request_id.clone(),
                 ErrorCode::NotFound.as_str(),
                 MessageKey::ErrorNotFound,
+            )));
+        };
+        let Some(repo) = orch_store::work::get_repo(conn, &goal.repo_id).map_err(drop)? else {
+            return Ok(Some(crate::control::rejected(
+                req.request_id.clone(),
+                ErrorCode::NotFound.as_str(),
+                MessageKey::ErrorNotFound,
+            )));
+        };
+        if target == LandingTarget::Main && repo.default_branch.trim().is_empty() {
+            return Ok(Some(crate::control::rejected(
+                req.request_id.clone(),
+                ErrorCode::BadRequest.as_str(),
+                MessageKey::ErrorBadRequest,
             )));
         }
         let phase: Option<String> = conn
@@ -1480,6 +1787,68 @@ impl Board {
             )));
         }
         Ok(None)
+    }
+
+    fn landing_confirm_label(
+        &self,
+        conn: &Connection,
+        goal_id: &str,
+        target: LandingTarget,
+    ) -> Result<Option<MessageRef>, ()> {
+        let goal = orch_store::read::get_goal(conn, goal_id)
+            .map_err(drop)?
+            .ok_or(())?;
+        let repo = orch_store::work::get_repo(conn, &goal.repo_id)
+            .map_err(drop)?
+            .ok_or(())?;
+        let existing_landings = orch_store::v4::list_landings(conn, goal_id).map_err(drop)?;
+        let branch_ref = format!("orch/{goal_id}");
+        let last_landed_branch_sha = existing_landings
+            .iter()
+            .rev()
+            .find(|row| {
+                matches!(row.state.as_str(), "landed" | "reverted")
+                    && row.branch == branch_ref
+                    && row.sha.is_some()
+            })
+            .and_then(|row| row.sha.as_deref());
+        let Some(commits) = preview_landing_commit_count(&LandingRequest {
+            goal_id,
+            canonical_repo: Path::new(&repo.canonical_path),
+            source_repo: Path::new(&repo.source_path),
+            default_branch: &repo.default_branch,
+            target,
+            last_landed_branch_sha,
+            guard: &self.folder_guard,
+        })
+        .map(|n| i64::try_from(n).unwrap_or(i64::MAX)) else {
+            return Ok(None);
+        };
+        let mut args = BTreeMap::new();
+        args.insert("commits".to_owned(), Scalar::Int(commits));
+        match target {
+            LandingTarget::Branch => {
+                args.insert("ref".to_owned(), Scalar::Str(branch_ref));
+                Ok(Some(MessageRef {
+                    key: MessageKey::ConfirmLandingBranch,
+                    args,
+                    text_args: BTreeMap::new(),
+                }))
+            }
+            LandingTarget::Main => {
+                let mut text_args = BTreeMap::new();
+                text_args.insert(
+                    "branch".to_owned(),
+                    DisplayText::new(repo.default_branch, TextOrigin::Human),
+                );
+                Ok(Some(MessageRef {
+                    key: MessageKey::ConfirmLandingMain,
+                    args,
+                    text_args,
+                }))
+            }
+            _ => Err(()),
+        }
     }
 
     fn landing_apply_action(
@@ -2205,7 +2574,11 @@ impl Board {
                     path: workspace_path,
                 }),
             }),
-            Ok(HoldActionOutcome::CheckFailed { .. }) => Ok(conflict_response(req)),
+            // No contract message key says "nothing changed" yet; until one exists both
+            // refusals reach the screen as a plain conflict.
+            Ok(HoldActionOutcome::CheckFailed { .. } | HoldActionOutcome::NoChanges { .. }) => {
+                Ok(conflict_response(req))
+            }
             Ok(HoldActionOutcome::Stale) => Ok(crate::control::stale(req.request_id.clone())),
             Ok(HoldActionOutcome::NotFound) => Ok(not_found_response(req)),
             Err(HoldActionError::Invalid(_)) => Ok(bad_request_response(req)),
@@ -2659,12 +3032,21 @@ impl Board {
         lease.state.unwrap_or(LeaseState::NotUsed)
     }
 
-    fn take_lease(&self) -> Result<u64, WireError> {
+    /// The lease in the feed the screens read.
+    #[cfg(test)]
+    pub(crate) fn shown_lease(&self) -> Option<LeaseState> {
+        let feed = lock(&self.feed);
+        feed.as_ref().map(|f| f.snapshot().engine.lease)
+    }
+
+    pub(crate) fn take_lease(&self) -> Result<u64, WireError> {
         let mut lease = lock(&self.lease);
         let now = Instant::now();
-        if lease.holder.is_some_and(|(_, until)| until > now) {
+        if !lease.left && lease.holder.is_some_and(|(_, until)| until > now) {
             return Err(WireError::new(ErrorCode::Conflict));
         }
+        lease.left = false;
+        lease.let_go = false;
         lease.next += 1;
         let id = lease.next;
         lease.holder = Some((id, now + self.ttl));
@@ -2691,10 +3073,20 @@ impl Board {
 
     fn release_lease(&self, id: u64) {
         let mut lease = lock(&self.lease);
-        if lease.holder.is_some_and(|(held, _)| held == id) {
+        if !lease.holder.is_some_and(|(held, _)| held == id) {
+            return;
+        }
+        if lease.let_go {
             lease.holder = None;
             lease.state = Some(LeaseState::Released);
+        } else {
+            lease.left = true;
         }
+    }
+
+    /// The person chose how to leave the screen that holds the lease.
+    fn let_go(&self) {
+        lock(&self.lease).let_go = true;
     }
 }
 
@@ -2795,8 +3187,18 @@ impl EngineHandler {
                 None => Err(WireError::new(ErrorCode::Busy)),
             };
         }
-        self.forward(req, self.human_wait)
-            .unwrap_or_else(|| Err(WireError::new(ErrorCode::Busy)))
+        let leaving = matches!(req.params, ActionParams::ExitChoice { .. });
+        let answer = self
+            .forward(req, self.human_wait)
+            .unwrap_or_else(|| Err(WireError::new(ErrorCode::Busy)));
+        if leaving
+            && answer
+                .as_ref()
+                .is_ok_and(|a| a.status == ActionStatus::Done)
+        {
+            self.board.let_go();
+        }
+        answer
     }
 }
 
@@ -3065,6 +3467,79 @@ fn conflict_response(req: &ActionRequest) -> ActionResponse {
     )
 }
 
+/// What the modal of an action other than `landing_apply` and the settings says it does
+/// (§27.5 `ConfirmChallenge.op_label`), with the targets read from the database.
+fn confirm_label(
+    conn: &Connection,
+    req: &ActionRequest,
+    has_full_stop: bool,
+) -> Result<Option<MessageRef>, ()> {
+    let with = |key, args: Vec<(&str, Scalar)>| {
+        let mut label = message(key);
+        label.args = args.into_iter().map(|(k, v)| (k.to_owned(), v)).collect();
+        label
+    };
+    Ok(Some(match &req.params {
+        ActionParams::ControlApply { .. } => message(MessageKey::ActionControlApplyLabel),
+        ActionParams::Resume { scope, .. } if scope == "all" && has_full_stop => {
+            message(MessageKey::ConfirmResumeAll)
+        }
+        ActionParams::Resume { .. } => message(MessageKey::ActionResumeLabel),
+        ActionParams::BlueprintCancel {} => message(MessageKey::ActionBlueprintCancelLabel),
+        ActionParams::UndoLastMerge { .. } => {
+            let merge_id = req.expect.merge_id.as_deref().ok_or(())?;
+            let card_id: String = conn
+                .query_row(
+                    "SELECT card_id FROM merges WHERE id = ?1",
+                    [merge_id],
+                    |r| r.get(0),
+                )
+                .map_err(drop)?;
+            with(
+                MessageKey::ConfirmUndoLastMerge,
+                vec![
+                    ("card_id", Scalar::Str(card_id)),
+                    ("merge_id", Scalar::Str(merge_id.to_owned())),
+                ],
+            )
+        }
+        ActionParams::UndoGoal { goal_id } => match plan_undo_goal(conn, goal_id) {
+            Ok(UndoGoalPlan::Ready(targets)) => with(
+                MessageKey::ConfirmUndoGoal,
+                vec![
+                    ("goal_id", Scalar::Str(goal_id.clone())),
+                    (
+                        "merges",
+                        Scalar::Int(i64::try_from(targets.len()).unwrap_or(i64::MAX)),
+                    ),
+                ],
+            ),
+            Ok(_) => message(MessageKey::ActionUndoGoalLabel),
+            Err(_) => return Err(()),
+        },
+        ActionParams::HoldSkipCard { .. } => message(MessageKey::ActionHoldSkipCardLabel),
+        other => match hold_card_id(other) {
+            Some(card_id) => with(
+                MessageKey::ConfirmUnhold,
+                vec![("card_id", Scalar::Str(card_id.to_owned()))],
+            ),
+            None => return Ok(None),
+        },
+    }))
+}
+
+fn done_response(req: &ActionRequest) -> ActionResponse {
+    ActionResponse {
+        request_id: req.request_id.clone(),
+        status: ActionStatus::Done,
+        receipt: None,
+        error: None,
+        challenge: None,
+        effects: Vec::new(),
+        result: None,
+    }
+}
+
 fn done_with_goal_effect(req: &ActionRequest, goal_id: String) -> ActionResponse {
     ActionResponse {
         request_id: req.request_id.clone(),
@@ -3293,19 +3768,112 @@ fn blueprint_confirm_action(
         Ok(ConfirmBlueprintOutcome::Confirmed(_)) => Ok(done_with_goal_effect(req, goal_id)),
         Ok(ConfirmBlueprintOutcome::Stale) => Ok(crate::control::stale(req.request_id.clone())),
         Ok(ConfirmBlueprintOutcome::NotFound) => Ok(not_found_response(req)),
-        Ok(ConfirmBlueprintOutcome::Violations(violations)) => Ok(ActionResponse {
-            request_id: req.request_id.clone(),
-            status: ActionStatus::Rejected,
-            receipt: None,
-            error: Some(ActionError {
-                code: ErrorCode::BadRequest.as_str().to_owned(),
-                message: message(MessageKey::ErrorBadRequest),
-            }),
-            challenge: None,
-            effects: Vec::new(),
-            result: Some(ActionResult::Violations { violations }),
-        }),
+        Ok(ConfirmBlueprintOutcome::Violations(violations)) => {
+            Ok(violations_response(req, violations))
+        }
         Err(err) => map_blueprint_error(req, err),
+    }
+}
+
+/// The person's design or card file breaks a rule of the engine; nothing changed.
+fn violations_response(req: &ActionRequest, violations: Vec<Violation>) -> ActionResponse {
+    ActionResponse {
+        result: Some(ActionResult::Violations { violations }),
+        ..bad_request_response(req)
+    }
+}
+
+fn blueprint_revise_action(
+    conn: &mut Connection,
+    req: &ActionRequest,
+    text: &str,
+    now: f64,
+) -> Result<ActionResponse, ()> {
+    let goal_id = match resolve_phase0_goal(conn, req, &["blueprint"], true)? {
+        Ok(gid) => gid,
+        Err(resp) => return Ok(resp),
+    };
+    let expect = req.expect.blueprint.as_ref();
+    match drive::revise_blueprint(conn, &goal_id, expect, text, now) {
+        Ok(()) => Ok(done_with_goal_effect(req, goal_id)),
+        Err(err) => map_session_error(req, err),
+    }
+}
+
+/// An action of screens 2 and 3 that only sends the goal to another step.
+fn phase0_step_action(
+    conn: &mut Connection,
+    req: &ActionRequest,
+    phases: &[&str],
+    act: impl FnOnce(&mut Connection, &str) -> Result<(), SessionError>,
+) -> Result<ActionResponse, ()> {
+    let goal_id = match resolve_phase0_goal(conn, req, phases, false)? {
+        Ok(gid) => gid,
+        Err(resp) => return Ok(resp),
+    };
+    match act(conn, &goal_id) {
+        Ok(()) => Ok(done_with_goal_effect(req, goal_id)),
+        Err(err) => map_session_error(req, err),
+    }
+}
+
+/// A choice on the `proof_failed` row (§27.5), for the bundle the row is about now. The
+/// manager does the work later, so the answer only says that it took the request.
+fn failed_proof_action(
+    conn: &mut Connection,
+    req: &ActionRequest,
+    bundle_id: &str,
+    ask: impl FnOnce(
+        &orch_store::Transaction<'_>,
+        &orch_contract::ProofBundle,
+    ) -> Result<(), orch_store::StoreError>,
+) -> Result<ActionResponse, ()> {
+    if req.expect.item_version.is_some()
+        || req.expect.merge_id.is_some()
+        || req.expect.blueprint.is_some()
+        || !valid_proof_id(bundle_id)
+    {
+        return Ok(bad_request_response(req));
+    }
+    let named = load_proof_bundle(conn, ProofSelector::Bundle(bundle_id)).map_err(drop)?;
+    let Some(named) = named else {
+        return Ok(not_found_response(req));
+    };
+    if req
+        .target
+        .as_ref()
+        .is_some_and(|t| t.kind != Kind::Goal || t.id != named.goal_id)
+    {
+        return Ok(bad_request_response(req));
+    }
+    let meta = orch_store::v4::get_goal_v4_meta(conn, &named.goal_id).map_err(drop)?;
+    let running = meta.is_some_and(|m| m.phase == "running");
+    let failing = gate::failing(conn, &named.goal_id).map_err(drop)?;
+    if !running || failing.is_none_or(|b| b.bundle_id != named.bundle_id) {
+        return Ok(crate::control::stale(req.request_id.clone()));
+    }
+    orch_store::write(conn, |tx| ask(tx, &named)).map_err(drop)?;
+    Ok(ActionResponse {
+        status: ActionStatus::Accepted,
+        ..crate::control::done(req.request_id.clone())
+    })
+}
+
+fn launch_replace_cards_action(
+    conn: &mut Connection,
+    req: &ActionRequest,
+    cards_json: &str,
+    now: f64,
+) -> Result<ActionResponse, ()> {
+    let goal_id = match resolve_phase0_goal(conn, req, &["planning", "launching"], false)? {
+        Ok(gid) => gid,
+        Err(resp) => return Ok(resp),
+    };
+    match crate::manager::planning::replace_cards(conn, &goal_id, cards_json, now) {
+        Ok(violations) if violations.is_empty() => Ok(done_with_goal_effect(req, goal_id)),
+        Ok(violations) => Ok(violations_response(req, violations)),
+        Err(crate::manager::engine::Error::Invalid(_)) => Ok(bad_request_response(req)),
+        Err(_) => Err(()),
     }
 }
 
@@ -4489,6 +5057,12 @@ impl EventSource for Stream {
     fn renew_lease(&mut self) -> bool {
         self.lease.is_some_and(|id| self.board.renew_lease(id))
     }
+
+    fn on_peer_gone(&self) -> Option<Box<dyn FnOnce() + Send>> {
+        // The release on drop then changes nothing.
+        let (board, id) = (Arc::clone(&self.board), self.lease?);
+        Some(Box::new(move || board.release_lease(id)))
+    }
 }
 
 impl Drop for Stream {
@@ -5240,6 +5814,33 @@ mod tests {
         fn snapshot_count(conn: &Connection) -> i64 {
             conn.query_row("SELECT COUNT(*) FROM policy_snapshots", [], |r| r.get(0))
                 .unwrap()
+        }
+
+        /// The facts of a step may still say `foreground` when the policy that made the run
+        /// unattended was applied during it, and the other way round.
+        #[test]
+        fn exit_choice_needs_the_foreground_mode_of_the_applied_policy() {
+            for (mode, stale, want) in [
+                ("unattended", RunMode::Foreground, ActionStatus::Rejected),
+                ("foreground", RunMode::Unattended, ActionStatus::Done),
+            ] {
+                let dir = folder(HOSTS, ROUTES);
+                let policy = dir.path().join("policy.toml");
+                let text = fs::read_to_string(&policy).unwrap_or_default();
+                fs::write(&policy, format!("{text}\n[run]\nmode = \"{mode}\"\n")).unwrap();
+                let board = Board::reading(dir.path().to_owned(), None);
+                let mut conn = db();
+                let mut facts = EngineFacts::new("run-1", NOW);
+                apply_now(&mut conn, &board, dir.path(), &facts, NOW);
+                facts.modes.run_mode = stale;
+                let choice = ActionParams::ExitChoice {
+                    choice: "pause".into(),
+                };
+                let answer = board
+                    .answer(&mut conn, &facts, &act("x-1", choice), 0, NOW + 1.0)
+                    .unwrap();
+                assert_eq!(answer.status, want, "{mode}");
+            }
         }
 
         #[test]
@@ -6776,7 +7377,17 @@ mod tests {
         let mut watching = handler.subscribe(None, false, &peer()).unwrap();
         assert!(!watching.renew_lease());
         assert!(held.renew_lease());
+        // A closed terminal is no choice to go on in the background: another screen may take
+        // over at once, else the lease is lost.
         drop(held);
+        assert_eq!(board.lease_state(), LeaseState::Held);
+        let next = handler.subscribe(None, true, &peer()).unwrap();
+        drop(next);
+        std::thread::sleep(SHORT * 2);
+        assert_eq!(board.lease_state(), LeaseState::Lost);
+        let leaving = handler.subscribe(None, true, &peer()).unwrap();
+        board.let_go();
+        drop(leaving);
         assert_eq!(board.lease_state(), LeaseState::Released);
         let mut lapsing = handler.subscribe(None, true, &peer()).unwrap();
         std::thread::sleep(SHORT * 2);
@@ -6790,6 +7401,65 @@ mod tests {
         std::thread::sleep(SHORT * 2);
         assert!(!next.renew_lease());
         assert_eq!(board.lease_state(), LeaseState::Lost);
+    }
+
+    #[test]
+    fn a_closed_screen_frees_the_lease_while_its_stream_still_waits() {
+        use std::io::{BufRead as _, BufReader, Write as _};
+        use std::os::unix::net::UnixStream;
+
+        use super::super::server::{HumanServer, ServerOptions};
+
+        let f = Fixture::new();
+        let (send, _inbox) = mpsc::channel();
+        let board = Arc::new(Board::default());
+        let handler = EngineHandler::new(Arc::clone(&board), send, f.stop_file.clone(), || 1.0);
+        board
+            .publish(&f.conn(), &EngineFacts::new("run-1", 1.0), 1.0)
+            .unwrap();
+        let dir = tempfile::Builder::new()
+            .prefix("hl")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let path = dir.path().join("sock/human/orch.sock");
+        let opts = ServerOptions::new(Arc::new(|_: &UnixStream| peer()));
+        let server = HumanServer::bind(&path, Arc::new(handler), opts).unwrap();
+        let stopper = server.stopper();
+        let serving = std::thread::spawn(move || server.serve());
+
+        let mut screen = UnixStream::connect(&path).unwrap();
+        screen
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        screen
+            .write_all(
+                b"{\"v\":1,\"id\":\"s\",\"op\":\"ux_subscribe\",\"args\":{\"lease\":true}}\n",
+            )
+            .unwrap();
+        let mut reply = String::new();
+        BufReader::new(&screen).read_line(&mut reply).unwrap();
+        let reply: Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(reply["result"]["lease"], true, "{reply}");
+        // The stream's writer waits for the next event behind a publish under way, as it can
+        // for a whole poll; the screen's terminal closes meanwhile.
+        let feed = lock(&board.feed);
+        drop(screen);
+        // The next screen, often the next `orch` in the same terminal, takes over at once
+        // (§22.3), not only once that writer looks again.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let taken = loop {
+            if board.take_lease().is_ok() {
+                break true;
+            }
+            if Instant::now() >= deadline {
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        drop(feed);
+        stopper.stop();
+        serving.join().unwrap().unwrap();
+        assert!(taken, "the closed screen still holds the lease");
     }
 
     fn sample_briefing(

@@ -329,7 +329,11 @@ pub fn save_blueprint(conn: &mut Connection, bp: &Blueprint) -> Result<Blueprint
         ));
     }
     let row = blueprint_to_row(&stored)?;
-    orch_store::write(conn, |tx| v4::insert_blueprint(tx, &row))?;
+    let now = bp.created_at;
+    orch_store::write(conn, |tx| {
+        v4::insert_blueprint(tx, &row)?;
+        hold_countdown(tx, &stored.goal_id, now)
+    })?;
     stored.eta = derive_blueprint_eta(conn)?;
     Ok(stored)
 }
@@ -408,6 +412,15 @@ pub fn confirm_blueprint(
     if latest.confirmed.is_none() {
         orch_store::write(conn, |tx| {
             let _ = v4::confirm_blueprint(tx, goal_id, latest.version, confirmed_by, now)?;
+            // Screen 1's countdown ends with the confirmation, whoever made it.
+            if let Some(mut row) = v4::get_phase0_session(tx, goal_id)?
+                && row.countdown_purpose.is_some()
+            {
+                row.countdown_purpose = None;
+                row.countdown_deadline = None;
+                row.updated_at = now;
+                v4::upsert_phase0_session(tx, &row)?;
+            }
             v4::set_goal_phase(tx, goal_id, "preparing", now)?;
             Ok(())
         })?;
@@ -479,9 +492,25 @@ pub fn set_playbook(
             "UPDATE goals SET playbook = ?1, updated_at = ?2 WHERE id = ?3",
             (playbook.as_str(), now, goal_id),
         )?;
-        Ok(())
+        hold_countdown(tx, goal_id, now)
     })?;
     Ok(UpdateBlueprintOutcome::Updated(Box::new(next)))
+}
+
+/// A person who changes the design is reading it: the automatic confirmation stops and waits
+/// for theirs (§25.2).
+fn hold_countdown(
+    tx: &orch_store::Transaction<'_>,
+    goal_id: &str,
+    now: f64,
+) -> Result<(), StoreError> {
+    if let Some(mut row) = v4::get_phase0_session(tx, goal_id)?
+        && row.countdown_deadline.take().is_some()
+    {
+        row.updated_at = now;
+        v4::upsert_phase0_session(tx, &row)?;
+    }
+    Ok(())
 }
 
 fn blueprint_to_row(bp: &Blueprint) -> Result<BlueprintRow, BlueprintError> {

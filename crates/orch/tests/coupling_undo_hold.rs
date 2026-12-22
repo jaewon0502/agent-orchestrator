@@ -25,8 +25,8 @@ use orch_client::{EngineClient as _, SocketAccess, SocketClient};
 use orch_contract::{
     ActionKind, ActionParams, ActionRequest, ActionResult, ActionStatus, CardKind, CardState,
     DisplayText, EstimateTier, EtaEstimate, Expect, GoalPhase, LandingTarget, LimitSafety,
-    MessageKey, Milestone, PlanCard, PlanPreview, PlaybookKind, PremiseReport, TargetRef,
-    TextOrigin, TodoKind, ids::Kind,
+    MessageKey, MessageRef, Milestone, PlanCard, PlanPreview, PlaybookKind, PremiseReport, Scalar,
+    TargetRef, TextOrigin, TodoKind, ids::Kind,
 };
 use orch_engine::hold_actions::{hint_kv_key, workspace_kv_key};
 use orch_engine::human::handler::{Board, Desk};
@@ -223,6 +223,24 @@ impl Drop for LiveEngine {
         }
         let _ = fs::remove_dir_all(&self.root);
     }
+}
+
+fn label(key: MessageKey, args: &[(&str, Scalar)]) -> MessageRef {
+    MessageRef {
+        key,
+        args: args
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), v.clone()))
+            .collect(),
+        text_args: Default::default(),
+    }
+}
+
+fn unhold(card_id: &str) -> MessageRef {
+    label(
+        MessageKey::ConfirmUnhold,
+        &[("card_id", Scalar::Str(card_id.into()))],
+    )
 }
 
 fn poll_until(link: &mut Screen, mut pred: impl FnMut(&orch_contract::Snapshot) -> bool) {
@@ -441,7 +459,16 @@ fn undo_last_merge_and_undo_goal_over_real_unix_socket() {
     let ch = modal.challenge.expect("undo_last_merge challenge");
     assert!(!ch.human_only);
     assert_eq!(ch.op, ActionKind::UndoLastMerge);
-    assert_eq!(ch.op_label.key, MessageKey::ActionUndoLastMergeLabel);
+    assert_eq!(
+        ch.op_label,
+        label(
+            MessageKey::ConfirmUndoLastMerge,
+            &[
+                ("card_id", Scalar::Str("C00002".into())),
+                ("merge_id", Scalar::Str("M2".into())),
+            ],
+        )
+    );
 
     let done = link
         .confirm(&ch.challenge_id, "undo-m2-confirm".into(), NOW + 5.0)
@@ -621,7 +648,17 @@ fn undo_last_merge_and_undo_goal_over_real_unix_socket() {
     let ug_ch = ug_modal.challenge.expect("undo_goal challenge");
     assert!(!ug_ch.human_only);
     assert_eq!(ug_ch.op, ActionKind::UndoGoal);
-    assert_eq!(ug_ch.op_label.key, MessageKey::ActionUndoGoalLabel);
+    // M2 is undone already, so only M1 is left to revert.
+    assert_eq!(
+        ug_ch.op_label,
+        label(
+            MessageKey::ConfirmUndoGoal,
+            &[
+                ("goal_id", Scalar::Str("G1".into())),
+                ("merges", Scalar::Int(1)),
+            ],
+        )
+    );
 
     let ug_done = link
         .confirm(&ug_ch.challenge_id, "undo-g1-confirm".into(), NOW + 15.0)
@@ -1260,7 +1297,7 @@ fn hold_diagnosis_and_all_seven_recovery_actions_over_real_unix_socket() {
     assert_eq!(m1.status, ActionStatus::NeedsConfirm);
     let ch1 = m1.challenge.unwrap();
     assert!(ch1.human_only);
-    assert_eq!(ch1.op_label.key, MessageKey::ActionHoldRetryHintLabel);
+    assert_eq!(ch1.op_label, unhold("C00001"));
     assert_eq!(
         link.confirm(&ch1.challenge_id, "h-hint-ok".into(), NOW + 2.0)
             .unwrap()
@@ -1295,7 +1332,7 @@ fn hold_diagnosis_and_all_seven_recovery_actions_over_real_unix_socket() {
     assert_eq!(m2.status, ActionStatus::NeedsConfirm);
     let ch2 = m2.challenge.unwrap();
     assert!(ch2.human_only);
-    assert_eq!(ch2.op_label.key, MessageKey::ActionHoldRetryRouteLabel);
+    assert_eq!(ch2.op_label, unhold("C00002"));
     assert_eq!(
         link.confirm(&ch2.challenge_id, "h-route-ok".into(), NOW + 3.0)
             .unwrap()
@@ -1332,7 +1369,7 @@ fn hold_diagnosis_and_all_seven_recovery_actions_over_real_unix_socket() {
     assert_eq!(m3.status, ActionStatus::NeedsConfirm);
     let ch3 = m3.challenge.unwrap();
     assert!(ch3.human_only);
-    assert_eq!(ch3.op_label.key, MessageKey::ActionHoldEditCardLabel);
+    assert_eq!(ch3.op_label, unhold("C00003"));
     assert_eq!(
         link.confirm(&ch3.challenge_id, "h-edit-ok".into(), NOW + 4.0)
             .unwrap()
@@ -1426,10 +1463,7 @@ fn hold_diagnosis_and_all_seven_recovery_actions_over_real_unix_socket() {
     assert_eq!(m4_bad.status, ActionStatus::NeedsConfirm);
     let ch4_bad = m4_bad.challenge.unwrap();
     assert!(ch4_bad.human_only);
-    assert_eq!(
-        ch4_bad.op_label.key,
-        MessageKey::ActionHoldWorkspaceDoneLabel
-    );
+    assert_eq!(ch4_bad.op_label, unhold("C00004"));
     let bad_resp = link
         .confirm(&ch4_bad.challenge_id, "h-ws-done-bad-ok".into(), NOW + 4.5)
         .unwrap();
@@ -1472,7 +1506,7 @@ fn hold_diagnosis_and_all_seven_recovery_actions_over_real_unix_socket() {
     assert_eq!(m4.status, ActionStatus::NeedsConfirm);
     let ch4 = m4.challenge.unwrap();
     assert!(ch4.human_only);
-    assert_eq!(ch4.op_label.key, MessageKey::ActionHoldWorkspaceDoneLabel);
+    assert_eq!(ch4.op_label, unhold("C00004"));
     assert_eq!(
         link.confirm(&ch4.challenge_id, "h-ws-done-ok".into(), NOW + 5.0)
             .unwrap()
@@ -1487,7 +1521,14 @@ fn hold_diagnosis_and_all_seven_recovery_actions_over_real_unix_socket() {
     let attempts_after_ok = orch_store::read::list_attempts_for_card(&ro, "C00004").unwrap();
     let ok_human = attempts_after_ok.last().unwrap();
     assert_eq!(ok_human.offering_id, "human");
-    assert_eq!(ok_human.outcome.as_deref(), Some("ok"));
+    assert_eq!(ok_human.role, "build");
+    assert_eq!(ok_human.outcome.as_deref(), Some("succeeded"));
+    assert!(
+        orch_store::work::attempt_end_mark(&ro, &ok_human.id)
+            .unwrap()
+            .is_some(),
+        "human workspace fix attempt must persist an EndMark for Resident/Engine"
+    );
     let collected_tree = ok_human.result_tree.as_deref().expect("human result_tree");
     let can_repo = eng.root.join("can.git");
     assert_eq!(
@@ -1560,7 +1601,7 @@ fn hold_diagnosis_and_all_seven_recovery_actions_over_real_unix_socket() {
     assert_eq!(m6.status, ActionStatus::NeedsConfirm);
     let ch6 = m6.challenge.unwrap();
     assert!(ch6.human_only);
-    assert_eq!(ch6.op_label.key, MessageKey::ActionHoldAcceptReplanLabel);
+    assert_eq!(ch6.op_label, unhold("C00006"));
     assert_eq!(
         link.confirm(&ch6.challenge_id, "h-replan-ok".into(), NOW + 7.0)
             .unwrap()
