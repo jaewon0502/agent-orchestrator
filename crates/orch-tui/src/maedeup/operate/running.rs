@@ -11,7 +11,7 @@ use super::{
 use crate::{
     link::{Diagnosis, FeedbackState},
     maedeup::{
-        mapping::{notice, plain, stall},
+        mapping::{notice, plain, skipped, stall},
         theme::*,
     },
 };
@@ -827,9 +827,14 @@ fn cards(v: &View, out: &mut Lines) {
             labelled(l, &card.title),
             state.text(l)
         );
-        if let Some(stall) =
-            stall(s, card).filter(|_| !matches!(why, Some(why) if why != T::NotGiven))
-        {
+        // The kind of a hold comes first, but for a hold that no worker asked for.
+        let known = why.is_some_and(|why| why != T::NotGiven);
+        let stall = if known {
+            skipped(s, card)
+        } else {
+            stall(s, card)
+        };
+        if let Some(stall) = stall {
             text.push_str(&format!(" · {}: {}", T::Why.text(l), stall.text(l)));
         } else if let Some(why) = why {
             text.push_str(&format!(" · {}: {}", T::Why.text(l), why.text(l)));

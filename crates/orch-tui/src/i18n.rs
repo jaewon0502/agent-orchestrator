@@ -395,6 +395,8 @@ screen_text! {
     StallAdmission = "run.stall.admission",
     StallUnreadable = "run.stall.unreadable",
     StallLease = "run.stall.lease_lost",
+    StallSkipped = "run.stall.dependency_skipped",
+    StallQueueStopped = "run.stall.merge_queue_stopped",
 }
 
 impl ScreenText {

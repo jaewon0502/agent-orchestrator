@@ -842,3 +842,5 @@ ui.operate.run.stall.worker_unavailable = "지금 맡길 수 있는 작업자가
 ui.operate.run.stall.admission = "메모리나 디스크가 모자라 시작을 미룸"
 ui.operate.run.stall.unreadable = "저장된 카드 내용을 읽을 수 없음"
 ui.operate.run.stall.lease_lost = "화면 연결이 끊겨 엔진이 일시정지함"
+ui.operate.run.stall.dependency_skipped = "기다리던 카드가 건너뛰어짐"
+ui.operate.run.stall.merge_queue_stopped = "main을 갱신할 수 없어 병합 대기열이 멈춤"

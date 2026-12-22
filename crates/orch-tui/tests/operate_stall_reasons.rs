@@ -51,7 +51,12 @@ struct Rig {
 
 impl Rig {
     fn start(data: &Value) -> Self {
-        let mock = MockEngine::from_json(&data.to_string()).unwrap();
+        Self::start_at(data, 0.0)
+    }
+
+    fn start_at(data: &Value, seconds: f64) -> Self {
+        let mut mock = MockEngine::from_json(&data.to_string()).unwrap();
+        mock.advance(seconds).unwrap();
         let mock = Arc::new(Mutex::new(mock));
         let shared = Arc::clone(&mock);
         let now = Instant::now();
@@ -394,7 +399,11 @@ fn a_narrow_home_keeps_the_state_before_the_reason() {
 
 /// The row of the card on a wide home, after its title.
 fn at_home(state: &str, code: &str) -> String {
-    let mock = MockEngine::from_json(&data(state, engine(code)).to_string()).unwrap();
+    row_at_home(&data(state, engine(code)))
+}
+
+fn row_at_home(data: &Value) -> String {
+    let mock = MockEngine::from_json(&data.to_string()).unwrap();
     let mut home = Maedeup::from_snapshot(Some(mock.state()));
     assert!(!home.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)));
     let mut terminal = Terminal::new(TestBackend::new(200, 60)).unwrap();
@@ -443,6 +452,11 @@ fn a_card_that_waits_for_its_review_or_its_merge_says_why_on_both_screens() {
         ),
         ("queued", "environment:lease_lost", ko(T::StallLease).into()),
         (
+            "queued",
+            "environment:merge_queue_stopped",
+            ko(T::StallQueueStopped).into(),
+        ),
+        (
             "merging",
             &dependency,
             format!("{}: {OTHER}", ko(T::StallDependency)),
@@ -473,5 +487,140 @@ fn a_lost_screen_is_not_told_as_a_persons_pause() {
     assert_ne!(lost, paused);
     for person in [T::WhyHuman, T::StallPerson, T::StallPaused] {
         assert!(!lost.contains(ko(person)), "{lost}");
+    }
+}
+
+/// The card on hold of this kind, with this code.
+fn on_hold(kind: &str, object: Value) -> Value {
+    let mut data = data("held", object);
+    let cards = data["snapshot"]["cards"].as_array_mut().unwrap();
+    let hold = cards.iter().find(|c| !c["hold"].is_null()).unwrap()["hold"].clone();
+    let card = cards.last_mut().unwrap();
+    card["hold"] = hold;
+    card["hold"]["hold_kind"] = json!(kind);
+    data
+}
+
+#[test]
+fn a_hold_for_a_skipped_card_is_not_told_as_a_workers_report() {
+    let named = format!("card:dependency_skipped {OTHER}");
+    let text = format!("{}: {OTHER}", ko(T::StallSkipped));
+    let data = on_hold("blocked", engine(&named));
+    let page = line(&Rig::start(&data).draw(200));
+    let home = row_at_home(&data);
+    for shown in [&page, &home] {
+        assert!(shown.contains(&text), "{shown}");
+        assert!(!shown.contains(ko(T::HeldBlocked)), "{shown}");
+        assert!(!shown.contains("dependency_skipped"), "{shown}");
+    }
+    // A card that the snapshot does not have is not named.
+    for id in ["C88888", "C\u{7}8\u{1b}[31m8888"] {
+        let data = on_hold("blocked", engine(&format!("card:dependency_skipped {id}")));
+        let page = line(&Rig::start(&data).draw(200));
+        assert!(page.contains(ko(T::StallSkipped)), "{page}");
+        assert!(!page.contains("8888"), "{page}");
+    }
+}
+
+#[test]
+fn any_other_hold_keeps_its_kind_as_the_reason() {
+    let long = format!("card:dependency_skipped {}", "C".repeat(5000));
+    let mut worker = engine(&format!("card:dependency_skipped {OTHER}"));
+    worker["origin"] = json!("worker");
+    worker["tainted"] = json!(true);
+    let mut objects = vec![Value::Null, worker];
+    objects.extend(
+        [
+            "card:held_blocked",
+            "card:dependency_skipped",
+            "card:dependency_skipped ",
+            "card:dependency_skipped C00017 C00018",
+            "card:dependency_skipped 다른_카드",
+            "order:dependency_skipped C00017",
+            "card:something_new C00017",
+            "environment:admission",
+            &long,
+        ]
+        .map(engine),
+    );
+    for object in objects {
+        let page = line(&Rig::start(&on_hold("blocked", object.clone())).draw(200));
+        let why = because(ko(T::HeldBlocked));
+        assert!(page.contains(&why), "{object}: {page}");
+        assert!(!page.contains(ko(T::StallSkipped)), "{object}: {page}");
+    }
+    // The code belongs to a blocked hold alone.
+    let code = engine(&format!("card:dependency_skipped {OTHER}"));
+    for (kind, text) in [("strikes", T::HeldStrikes), ("infra", T::HeldInfra)] {
+        let data = on_hold(kind, code.clone());
+        let page = line(&Rig::start(&data).draw(200));
+        assert!(page.contains(&because(ko(text))), "{page}");
+        for shown in [page, row_at_home(&data)] {
+            assert!(!shown.contains(ko(T::StallSkipped)), "{shown}");
+        }
+    }
+}
+
+#[test]
+fn a_hold_for_a_skipped_card_is_still_a_decision_with_the_same_answers() {
+    let read = |code: Option<&str>| {
+        let path = scenario_dir().join("hold_blocked.json");
+        let mut data: Value =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let mut set = 0;
+        if let Some(code) = code {
+            explain(&mut data, code, &mut set);
+            assert!(set > 0);
+        }
+        let mut rig = Rig::start_at(&data, 16.0);
+        let list = rig.draw(200);
+        rig.press(KeyCode::Char('3'));
+        assert!(rig.mock.lock().unwrap().requests().is_empty());
+        rig.press(KeyCode::Enter);
+        let end = Instant::now() + Duration::from_secs(20);
+        while !rig.draw(200).contains(ko(T::Tries)) {
+            assert!(Instant::now() < end, "no diagnosis");
+            rig.now += Duration::from_millis(50);
+            thread::sleep(Duration::from_millis(2));
+        }
+        rig.settle();
+        // Reading and moving about sends nothing; the key of an answer sends that answer.
+        rig.press(KeyCode::Down);
+        rig.settle();
+        assert!(rig.mock.lock().unwrap().requests().is_empty());
+        let page = rig.draw(200);
+        rig.press(KeyCode::Char('3'));
+        rig.settle();
+        let sent = rig.mock.lock().unwrap().requests().to_vec();
+        assert_eq!(sent.len(), 1);
+        (list, page, serde_json::to_value(&sent[0].params).unwrap())
+    };
+    let (list, page, sent) = read(Some("card:dependency_skipped C00001"));
+    let (before, page_before, sent_before) = read(None);
+    assert!(list.contains(ko(T::StallSkipped)), "{list}");
+    assert!(before.contains(ko(T::HeldBlocked)), "{before}");
+    for text in [T::YouDecide, T::DecideNow, T::NoAsk, T::SeeOnly] {
+        let count = |s: &str| s.matches(ko(text)).count();
+        assert_eq!(count(&list), count(&before), "{text:?}");
+    }
+    assert!(list.contains(ko(T::YouDecide)), "{list}");
+    assert_eq!(page, page_before);
+    assert_eq!(sent, sent_before);
+}
+
+/// Put the code on every card on hold in the scenario.
+fn explain(data: &mut Value, code: &str, set: &mut usize) {
+    match data {
+        Value::Object(map) => {
+            if map.contains_key("lineage_id") && map.get("hold").is_some_and(|h| !h.is_null()) {
+                let line = json!({"at": 0.0, "verb": "idle", "object": engine(code),
+                    "stage": null, "idle_s": 0, "tool_calls": 0});
+                map.insert("activity".into(), line);
+                *set += 1;
+            }
+            map.values_mut().for_each(|v| explain(v, code, set));
+        }
+        Value::Array(list) => list.iter_mut().for_each(|v| explain(v, code, set)),
+        _ => {}
     }
 }

@@ -2,8 +2,8 @@
 use super::{Board, Decision, Goal, Job, Resource, metrics};
 use crate::i18n::{self, Part, ScreenText as T};
 use orch_contract::{
-    ActivityVerb, CardKind, CardRow, CardState, Ecosystem, EngineState, Level, Locale, MessageKey,
-    MessageRef, PackageChange, Snapshot, TextOrigin, TodoItem, TodoKind, ids::Kind,
+    ActivityVerb, CardKind, CardRow, CardState, Ecosystem, EngineState, HoldKind, Level, Locale,
+    MessageKey, MessageRef, PackageChange, Snapshot, TextOrigin, TodoItem, TodoKind, ids::Kind,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -173,6 +173,9 @@ fn decision(item: &TodoItem, snapshot: &Snapshot) -> Decision {
         if let Some(hold) = &card.hold {
             use orch_contract::HoldKind::*;
             let why = match hold.hold_kind {
+                Blocked if let Some(why) = skipped(snapshot, card) => {
+                    why.text(snapshot.modes.locale)
+                }
                 Strikes => format!("실패 {}회", hold.strikes),
                 Blocked => "작업자가 진행할 수 없는 상태를 보고했습니다.".into(),
                 Overlap => "이전 보류 작업과 범위가 겹칩니다.".into(),
@@ -217,6 +220,12 @@ pub(super) struct Stall<'a> {
     /// The card it waits for, if the snapshot has it.
     on: Option<&'a CardRow>,
     seconds: Option<u64>,
+}
+
+/// The skipped card that put this one on hold. The hold is `blocked` like the one of a worker
+/// that reported a block, but here no worker reported anything.
+pub(super) fn skipped<'a>(s: &'a Snapshot, card: &CardRow) -> Option<Stall<'a>> {
+    stall(s, card).filter(|stall| stall.why == T::StallSkipped)
 }
 
 impl Stall<'_> {
@@ -295,6 +304,15 @@ pub(super) fn stall<'a>(s: &'a Snapshot, card: &CardRow) -> Option<Stall<'a>> {
                 seconds: None,
             });
         }
+        ("card", "dependency_skipped") => {
+            let id = arg?;
+            let blocked = card.hold.as_ref().map(|h| h.hold_kind) == Some(HoldKind::Blocked);
+            return (card.state == CardState::Held && blocked).then(|| Stall {
+                why: T::StallSkipped,
+                on: s.cards.iter().find(|c| c.card_id == id),
+                seconds: None,
+            });
+        }
         // Nothing is in its way, which explains nothing.
         ("order", "next_step") => return None,
         ("environment", "waiting_env") if card.state == CardState::WaitingEnv => return None,
@@ -316,6 +334,7 @@ pub(super) fn stall<'a>(s: &'a Snapshot, card: &CardRow) -> Option<Stall<'a>> {
         // Not a person's pause. How it ends depends on more than this card (a goal that was
         // under way needs `recovery_resume`), so the recovery row says that, not the reason.
         ("environment", "lease_lost") => T::StallLease,
+        ("environment", "merge_queue_stopped") => T::StallQueueStopped,
         ("environment", "waiting_env") => T::CardEnv,
         ("environment", "environment_check_failed") => T::StallCheck,
         ("environment", "baseline_unusable") => T::StallBaseline,
@@ -711,6 +730,41 @@ mod tests {
             assert_eq!(board.decisions.len(), decisions);
             let (before, _) = with_reason(state, None, engine);
             assert_eq!(board.blockers.len(), before.blockers.len(), "{code}");
+        }
+    }
+
+    #[test]
+    fn a_decision_names_the_skipped_card_and_not_a_workers_report() {
+        let mock = MockEngine::load("home_running").unwrap();
+        let mut snapshot = mock.state().clone();
+        let mut line = snapshot
+            .cards
+            .iter()
+            .find_map(|c| c.activity.clone())
+            .unwrap();
+        let mut item = snapshot.todo.decide_now[0].clone();
+        item.target = Some(orch_contract::TargetRef {
+            kind: Kind::Card,
+            id: "C00014".into(),
+        });
+        let mut why = |code: &str| {
+            line.object = Some(orch_contract::DisplayText::new(code, TextOrigin::Engine));
+            let card = snapshot
+                .cards
+                .iter_mut()
+                .find(|c| c.card_id == "C00014")
+                .unwrap();
+            card.hold.as_mut().unwrap().hold_kind = HoldKind::Blocked;
+            card.activity = Some(line.clone());
+            let shown = decision(&item, &snapshot);
+            let field = shown.fields.iter().find(|(name, _)| *name == "보류 원인");
+            field.unwrap().1.clone()
+        };
+        let skipped = why("card:dependency_skipped C00017");
+        let text = T::StallSkipped.text(Locale::Ko);
+        assert!(skipped.starts_with(&format!("{text}: C00017")), "{skipped}");
+        for code in ["card:held_blocked", "card:dependency_skipped"] {
+            assert_eq!(why(code), "작업자가 진행할 수 없는 상태를 보고했습니다.");
         }
     }
 
