@@ -21,6 +21,8 @@ use serde_json::{Map, Value, json};
 
 use crate::clean::clean_text;
 use crate::events::{self, EmitError, Level};
+use crate::manager::codec::card_from_row;
+use crate::manager::rules;
 
 /// Maximum character length accepted for a human retry hint (matches `ActionSpec` `max_len: 2000`).
 pub const MAX_HINT_CHARS: usize = 2_000;
@@ -1109,7 +1111,12 @@ fn rewire_dependents(
     let mut before_replacements = HashSet::new();
     let mut stack = replacements.to_vec();
     while let Some(node) = stack.pop() {
-        for next in read::card_dependencies(tx, &node)? {
+        let mut waits_on = read::card_dependencies(tx, &node)?;
+        // A build also waits for its test card, which `card_deps` does not list.
+        if let Some(card) = read::get_card(tx, &node)?.and_then(|row| card_from_row(&row).ok()) {
+            waits_on.extend(rules::dependencies(&card).cloned());
+        }
+        for next in waits_on {
             if before_replacements.insert(next.clone()) {
                 stack.push(next);
             }
@@ -1633,6 +1640,71 @@ mod tests {
         ));
         let card = read::get_card(&conn, "C00014").unwrap().unwrap();
         assert_eq!(card.state, "held");
+    }
+
+    /// A build waits for its test card without naming it in `depends_on`.
+    #[test]
+    fn a_replan_that_waits_on_a_build_whose_test_waits_on_the_replaced_card_is_refused() {
+        let (_dir, mut conn) = setup_held_db();
+        orch_store::write(&mut conn, |tx| {
+            work::insert_lineage(tx, "L8", "R1", &[], &[], NOW - 40.0)?;
+            let mut test = crate::model::CardSpec::new(
+                "old-tests",
+                crate::model::CardKind::Test,
+                "Tests of the old contract",
+                "Write them.",
+            );
+            test.depends_on = vec!["C00014".into()];
+            let mut build = crate::model::CardSpec::new(
+                "old-build",
+                crate::model::CardKind::Build,
+                "Build against those tests",
+                "Make them pass.",
+            );
+            build.acceptance = Some(crate::model::Acceptance {
+                card: "C00090".into(),
+                paths: vec!["tests/**".into()],
+                test_ids: vec!["t".into()],
+            });
+            for (id, slug, kind, spec, depends_on) in [
+                (
+                    "C00090",
+                    "old-tests",
+                    "test",
+                    &test,
+                    vec!["C00014".to_owned()],
+                ),
+                ("C00091", "old-build", "build", &build, Vec::new()),
+            ] {
+                work::insert_cards(
+                    tx,
+                    &[work::NewCard {
+                        id,
+                        goal_id: "G1",
+                        repo_id: "R1",
+                        lineage_id: "L8",
+                        slug,
+                        kind,
+                        spec: &crate::manager::codec::spec_to_value(spec),
+                        depends_on: &depends_on,
+                        state: "waiting",
+                        acceptance_ref: None,
+                        acceptance_hashes: &[],
+                        hold_reason: None,
+                        hold_kind: None,
+                        created_at: Some(NOW - 40.0),
+                    }],
+                    NOW - 40.0,
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        attach_two_card_replan(&mut conn, &["old-build"]);
+        assert!(matches!(
+            accept_replan(&mut conn, "C00014", NOW),
+            Err(HoldActionError::Invalid(_))
+        ));
     }
 
     #[test]

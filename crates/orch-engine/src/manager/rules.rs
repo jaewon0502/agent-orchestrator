@@ -85,7 +85,8 @@ pub fn goal_acceptance(goal_cards: &[Card]) -> (Vec<String>, Vec<String>) {
 pub const DEPENDENCY_CANCELLED: &str = "dependency_cancelled";
 
 /// What a card waits on: its `depends_on`, and for a build its test card too.
-fn dependencies(card: &Card) -> impl Iterator<Item = &String> {
+/// Every card this one waits for: `depends_on`, and for a build its test card.
+pub(crate) fn dependencies(card: &Card) -> impl Iterator<Item = &String> {
     let test = card
         .spec
         .acceptance
