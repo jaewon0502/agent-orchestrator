@@ -135,7 +135,10 @@ impl EndMark {
                 usage: usage.clone(),
                 duration_s: Some((now - a.started_at).max(0.0)),
             };
-            work::ledger_append(tx, &row, now)?;
+            let ledger_id = work::ledger_append(tx, &row, now)?;
+            if orch_store::user_version(tx)? >= 4 {
+                let _ = orch_store::v4::set_ledger_role_tag(tx, ledger_id, Some("build"))?;
+            }
         }
         if self.result_tree.as_ref().is_some_and(|s| !s.is_empty())
             && read::kv_get(tx, &key(c, "resume_seed"))?.is_some()

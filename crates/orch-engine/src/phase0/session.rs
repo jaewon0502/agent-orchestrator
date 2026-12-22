@@ -1129,18 +1129,13 @@ pub fn launch_goal(
             }
             let mut card_spec =
                 crate::model::CardSpec::new(&pc.slug, pc.kind, &pc.title.text, &pc.title.text);
-            card_spec.depends_on = pc.depends_on.clone();
+            card_spec.depends_on = deps.clone();
             card_spec.owns_paths = owns_paths;
             card_spec.milestone = Some(pc.milestone.as_str().to_owned());
             let spec = crate::manager::codec::spec_to_value(&card_spec);
             new_card_storage.push((cid.clone(), lid, pc.slug.clone(), spec, deps));
         }
 
-        let card_state = if mode == LaunchMode::Hold {
-            "held"
-        } else {
-            "ready"
-        };
         let (hold_reason, hold_kind) = if mode == LaunchMode::Hold {
             (Some("launch_hold"), Some("human"))
         } else {
@@ -1150,21 +1145,30 @@ pub fn launch_goal(
             .cards
             .iter()
             .zip(&new_card_storage)
-            .map(|(pc, (cid, lid, slug, spec, deps))| NewCard {
-                id: cid,
-                goal_id,
-                repo_id: &goal.repo_id,
-                lineage_id: lid,
-                slug,
-                kind: card_kind_str(pc.kind),
-                spec,
-                depends_on: deps,
-                state: card_state,
-                acceptance_ref: None,
-                acceptance_hashes: &[],
-                hold_reason,
-                hold_kind,
-                created_at: Some(now),
+            .map(|(pc, (cid, lid, slug, spec, deps))| {
+                let card_state = if mode == LaunchMode::Hold {
+                    "held"
+                } else if deps.is_empty() {
+                    "ready"
+                } else {
+                    "waiting"
+                };
+                NewCard {
+                    id: cid,
+                    goal_id,
+                    repo_id: &goal.repo_id,
+                    lineage_id: lid,
+                    slug,
+                    kind: card_kind_str(pc.kind),
+                    spec,
+                    depends_on: deps,
+                    state: card_state,
+                    acceptance_ref: None,
+                    acceptance_hashes: &[],
+                    hold_reason,
+                    hold_kind,
+                    created_at: Some(now),
+                }
             })
             .collect();
         insert_cards(tx, &new_cards, now)?;
@@ -1852,11 +1856,32 @@ mod tests {
                 .unwrap_or_else(|e| panic!("card {cid} must decode via card_from_row: {e}"));
             assert_eq!(decoded.id, *cid);
         }
+        let first_row = read::get_card(&conn, &launched.created_card_ids[0])
+            .unwrap()
+            .unwrap();
         let second_row = read::get_card(&conn, &launched.created_card_ids[1])
             .unwrap()
             .unwrap();
+        assert_eq!(first_row.state, "ready");
+        assert_eq!(second_row.state, "waiting");
+        let mut first_card = crate::manager::codec::card_from_row(&first_row).unwrap();
         let second_card = crate::manager::codec::card_from_row(&second_row).unwrap();
-        assert_eq!(second_card.spec.depends_on, vec!["core-cli"]);
+        assert_eq!(
+            second_card.spec.depends_on,
+            vec![launched.created_card_ids[0].clone()]
+        );
+        assert!(
+            !crate::manager::rules::deps_ready(
+                &second_card,
+                &[first_card.clone(), second_card.clone()]
+            ),
+            "dependent card must remain blocked before prerequisite merges"
+        );
+        first_card.state = crate::model::CardState::Merged;
+        assert!(
+            crate::manager::rules::deps_ready(&second_card, &[first_card, second_card.clone()]),
+            "dependent card must become schedulable once prerequisite card ID merges"
+        );
 
         // Active Phase 0 sessions list is now empty because goal moved to Running.
         assert!(list_active_sessions(&conn, |_| None).unwrap().is_empty());

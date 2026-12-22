@@ -2205,7 +2205,11 @@ impl Board {
                     path: workspace_path,
                 }),
             }),
-            Ok(HoldActionOutcome::CheckFailed { .. }) => Ok(conflict_response(req)),
+            // No contract message key says "nothing changed" yet; until one exists both
+            // refusals reach the screen as a plain conflict.
+            Ok(HoldActionOutcome::CheckFailed { .. } | HoldActionOutcome::NoChanges { .. }) => {
+                Ok(conflict_response(req))
+            }
             Ok(HoldActionOutcome::Stale) => Ok(crate::control::stale(req.request_id.clone())),
             Ok(HoldActionOutcome::NotFound) => Ok(not_found_response(req)),
             Err(HoldActionError::Invalid(_)) => Ok(bad_request_response(req)),

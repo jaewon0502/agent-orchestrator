@@ -830,7 +830,22 @@ impl Engine<'_> {
             .collect();
             if !active.is_empty() && active.iter().all(|c| c.state == "merged") {
                 write(self.conn, |tx| {
+                    // `set_goal_state` also moves the phase to `done`, which stays the end of
+                    // a goal made without Screen 0. A Screen 0 goal that was `running` stays
+                    // `running` until its completion briefing moves it on to `briefing`
+                    // (DESIGN.md §25.0); the pass below makes that briefing.
+                    let running = orch_store::user_version(tx)? >= 4
+                        && tx.query_row(
+                            "SELECT g.phase = 'running' AND EXISTS \
+                             (SELECT 1 FROM phase0_sessions s WHERE s.goal_id = g.id) \
+                             FROM goals g WHERE g.id = ?1",
+                            [&goal.id],
+                            |r| r.get::<_, bool>(0),
+                        )?;
                     work::set_goal_state(tx, &goal.id, "done", now)?;
+                    if running {
+                        orch_store::v4::set_goal_phase(tx, &goal.id, "running", now)?;
+                    }
                     event(
                         tx,
                         "goal_state",
@@ -844,6 +859,66 @@ impl Engine<'_> {
                 changed = true;
             }
         }
+        changed |= self.brief_finished_goals(only_goal, now)?;
         Ok(changed)
     }
+
+    /// Make the completion briefing of every finished Screen 0 goal still in phase `running`: the
+    /// goals finished just now, and any left by a crash between the `done` write and its
+    /// briefing. The goal's `done` is already committed and no longer `active`, so a failed
+    /// briefing must not skip the source compare or the other goals, nor fail the tick. Like
+    /// the away briefing after a lost lease it is best effort: a failure leaves the goal in
+    /// phase `done` (still landable) and a warning event. A briefing that is not ready yet
+    /// (`Ok(None)`, e.g. a failed required proof) leaves the goal `running` for a later pass.
+    fn brief_finished_goals(&mut self, only_goal: Option<&str>, now: f64) -> Result<bool> {
+        if orch_store::user_version(self.conn)? < 4 {
+            return Ok(false);
+        }
+        let goals = unbriefed_goals(self.conn, self.repo)?;
+        if goals.is_empty() {
+            return Ok(false);
+        }
+        let share_target = super::apply::verify_share_target(self.conn);
+        let mut changed = false;
+        for goal_id in goals
+            .iter()
+            .filter(|id| only_goal.is_none_or(|only| only == id.as_str()))
+        {
+            match crate::uxview::briefing::generate_goal_done_briefing(
+                self.conn,
+                goal_id,
+                share_target,
+                now,
+            ) {
+                Ok(briefing) => changed |= briefing.is_some(),
+                Err(err) => {
+                    let reason = py_prefix(&redact(&err.to_string()), 300).to_owned();
+                    let _ = write(self.conn, |tx| {
+                        orch_store::v4::set_goal_phase(tx, goal_id, "done", now)?;
+                        event(
+                            tx,
+                            "goal_state",
+                            Level::Warn,
+                            &[("goal", goal_id), ("repo", self.repo)],
+                            json!({"state":"done","briefing":false,"reason":reason}),
+                            now,
+                        )
+                    });
+                    changed = true;
+                }
+            }
+        }
+        Ok(changed)
+    }
+}
+
+/// Finished Screen 0 goals of `repo` whose phase is still `running`, i.e. without a
+/// completion briefing.
+fn unbriefed_goals(conn: &Connection, repo: &str) -> std::result::Result<Vec<String>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT g.id FROM goals g JOIN phase0_sessions s ON s.goal_id = g.id \
+         WHERE g.repo_id = ?1 AND g.state = 'done' AND g.phase = 'running' ORDER BY g.id",
+    )?;
+    let rows = stmt.query_map([repo], |r| r.get(0))?;
+    Ok(rows.collect::<std::result::Result<_, _>>()?)
 }

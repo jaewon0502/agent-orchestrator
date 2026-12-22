@@ -334,20 +334,27 @@ impl Engine<'_> {
                     .ok_or(Error::Invalid("judge is not connected"))?;
                 (Ok(judge.judge(review)), Default::default(), None)
             };
-        // Judge runs have no attempt row. As in the reference's `_record_judge_run`, every
-        // run whose CLI was spawned (`jr.started`) has one ledger row, whatever happens next: the
-        // usage it reported, an answer that was then refused included, or 0 tokens when it
-        // never answered. A run refused before launch has none (`spend` is `None`).
+        // As in the reference's `_record_judge_run`, every run whose CLI was spawned
+        // (`jr.started`) has one ledger row, whatever happens next: the usage it reported, an
+        // answer that was then refused included, or 0 tokens when it never answered. A run
+        // refused before launch has none (`spend` is `None`). The row names the attempt it
+        // judged, which leads to the goal whose verify share it counts in (DESIGN.md §27.3).
+        // Its role tells it from the worker's own, so without that column it names none.
         if let Some(usage) = spend.as_ref().and_then(super::cli::Usage::ledger) {
+            let tagged = orch_store::user_version(self.conn)? >= 4;
             let row = work::LedgerRow {
-                attempt_id: None,
+                attempt_id: tagged.then_some(a.id.as_str()),
                 offering_id: &o.id,
                 usage,
                 duration_s: Some(started.elapsed().as_secs_f64()),
             };
             let now = self.now();
             write(self.conn, |tx| {
-                work::ledger_append(tx, &row, now).map(|_| ())
+                let ledger_id = work::ledger_append(tx, &row, now)?;
+                if tagged {
+                    let _ = orch_store::v4::set_ledger_role_tag(tx, ledger_id, Some("verify"))?;
+                }
+                Ok(())
             })?;
         }
         if self.local.is_some() {

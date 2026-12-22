@@ -26,6 +26,10 @@ pub const MAX_CACHED_BRIEFINGS: usize = 512;
 /// Default page size when `ux_query("briefings")` omits `limit`.
 pub const DEFAULT_BRIEFINGS_LIMIT: usize = 20;
 
+/// Default verification share target when no `[quality] verify_share_target` override is active
+/// (DESIGN.md §26.12).
+pub const DEFAULT_VERIFY_SHARE_TARGET: f64 = 0.7;
+
 /// One validated unread briefing row, preserving creation time for `todo.fyi`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct UnreadBriefingEntry {
