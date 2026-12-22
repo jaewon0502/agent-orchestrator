@@ -4415,6 +4415,64 @@ fn a_repository_block_outranks_a_cards_old_note_until_its_checks_pass() {
     assert_eq!(reason(&f, CARD, clock.now()), "environment:admission");
 }
 
+/// A full stop ends the baseline run, which then says nothing about main: no reason is left
+/// behind, and nothing waits before the run is tried again.
+#[test]
+fn a_stop_during_the_baseline_leaves_no_block() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let mut f = Registered::new();
+    let mark = f.paths.root.join("baseline-started");
+    let test = format!(
+        "import pathlib, time\n\ndef test_slow():\n    pathlib.Path({:?}).touch()\n    time.sleep(3)\n",
+        mark.to_str().unwrap()
+    );
+    let tree = one_file(&f.git, "test_slow.py", test.as_bytes());
+    f.git
+        .set_ref(MAIN, &f.git.commit_for_tree(&tree, None).unwrap())
+        .unwrap();
+    orch_store::write(&mut f.conn, |tx| {
+        kv_set(
+            tx,
+            "repo:R1:full_test",
+            &json!({"runner":"pytest","argv":["pytest","-q","test_slow.py"]}),
+            Fixed.now(),
+        )
+    })
+    .unwrap();
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+    let stop = f.paths.stop_request();
+    let person = std::thread::spawn({
+        let (mark, stop) = (mark.clone(), stop.clone());
+        move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while !mark.exists() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the baseline never started"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            fs::write(stop, b"").unwrap();
+        }
+    });
+    resident.step(&mut judge).unwrap();
+    person.join().unwrap();
+    assert!(pool.starts.borrow().is_empty());
+    let noted = read::kv_get(&f.conn, "repo:R1:dispatch_block").unwrap();
+    assert_eq!(noted.and_then(|v| v.as_str().map(str::to_owned)), None);
+
+    // Lifted at the same instant: the baseline runs again and the card starts.
+    fs::remove_file(stop).unwrap();
+    resident.step(&mut judge).unwrap();
+    assert_eq!(pool.starts.borrow().len(), 1);
+}
+
 /// The resident gives the merge queue one card at a time and never looks for rows of cards
 /// that left it, so the hold closes the row itself.
 #[test]

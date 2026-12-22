@@ -135,6 +135,8 @@ enum Readiness {
     Ran,
     /// The full test just ran on main and is no usable baseline, or main moved meanwhile.
     Unusable,
+    /// A full stop ended the run of the full test, which therefore says nothing about main.
+    Stopped,
 }
 
 // Persist the human request before recovery or completion processing. Keep
@@ -1491,15 +1493,20 @@ impl<'a, P: Pool> Resident<'a, P> {
             return Ok(Readiness::Known);
         }
         let git = &self.git;
-        let usable = super::ports::aside(
+        let (usable, stopped) = super::ports::aside(
             answering.as_mut().map(|a| a as &mut dyn Pump),
             &mut self.conn,
             || {
-                runner
+                let usable = runner
                     .run(git, &input.tree, &input.full, true)
-                    .is_ok_and(|run| run.usable_baseline())
+                    .is_ok_and(|run| run.usable_baseline());
+                // Asked at once, before the stop can be lifted again.
+                (usable, !usable && runner.interrupted())
             },
         );
+        if stopped {
+            return Ok(Readiness::Stopped);
+        }
         if !usable || self.git.tree_of(crate::mergeq::MAIN_REF)? != input.tree {
             return Ok(Readiness::Unusable);
         }
@@ -1585,6 +1592,10 @@ impl<'a, P: Pool> Resident<'a, P> {
                 // a policy applied meanwhile the next step's preflight checks instead.
                 if readiness != Readiness::Known && current {
                     runtime::validate_environment(&self.conn, &self.git, card, &config)?;
+                }
+                // Neither a reason nor a delay: the run is tried again once the stop is lifted.
+                if readiness == Readiness::Stopped {
+                    return Ok(false);
                 }
                 if readiness == Readiness::Unusable {
                     self.baseline_retry = Some(self.clock.now() + 30.0);
