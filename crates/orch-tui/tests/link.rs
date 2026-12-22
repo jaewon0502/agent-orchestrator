@@ -313,11 +313,23 @@ impl EngineClient for Faults {
                 })
                 .into());
         }
+        if self.fault == "cut" {
+            return Err(ClientError::Offline("connection dropped".into()));
+        }
         self.mock.events(seq)
     }
 
     fn act(&mut self, req: &ActionRequest) -> Result<ActionResponse, ClientError> {
         let mut response = self.mock.act(req)?;
+        // The engine handled the request, but its reply never reached the screen.
+        let lost = match self.fault {
+            "lost resume" => req.action == ActionKind::Resume,
+            "lost confirm" => req.action == ActionKind::Confirm,
+            _ => false,
+        };
+        if lost {
+            return Err(ClientError::Offline("reply lost".into()));
+        }
         match self.fault {
             "stale" => {
                 response.status = ActionStatus::Stale;
@@ -457,6 +469,59 @@ fn stale_actions_are_resynced_not_retried_and_mismatched_replies_fail_closed() {
         }
         assert!(link.challenge().is_none());
         assert_eq!(link.client_mut().mock.requests().len(), 1);
+    }
+}
+
+#[test]
+fn a_lost_reply_is_not_resent_and_restores_no_dialog() {
+    // The reply is only late, or the subscription is gone as well.
+    for cut in [false, true] {
+        for (fault, sent) in [("lost resume", 1), ("lost confirm", 2)] {
+            let mut link = with_fault(fault);
+            let now = link.client_mut().mock.now();
+            let request = resume(link.snapshot().unwrap());
+            // The engine's challenge ID, whether or not the screen ever displayed it.
+            let challenge = if fault == "lost resume" {
+                assert_eq!(link.act(&request), Err(LinkError::NoAnswer));
+                "ch-1".to_owned()
+            } else {
+                let reply = link.act(&request).unwrap();
+                let id = reply.challenge.unwrap().challenge_id;
+                assert_eq!(
+                    link.confirm(&id, "enter".into(), now),
+                    Err(LinkError::NoAnswer)
+                );
+                id
+            };
+            // The outcome is unknown: the dialog is gone at once and nothing is retried.
+            assert!(link.challenge().is_none());
+            assert_eq!(
+                link.confirm(&challenge, "at once".into(), now),
+                Err(LinkError::NoConfirmation)
+            );
+            assert_eq!(link.client_mut().mock.requests().len(), sent, "{fault}");
+            // The next poll tells whether the session is gone too.
+            if cut {
+                link.client_mut().fault = "cut";
+                assert_eq!(link.poll(), Err(LinkError::Offline));
+                assert!(link.snapshot().is_none() && !link.writable());
+                assert!(link.challenge().is_none());
+                assert_eq!(link.connect(), Ok(Sync::Snapshot));
+            } else {
+                assert!(matches!(link.poll(), Ok(Sync::Events(_))));
+            }
+            // Either way the screen sees what the engine did instead of repeating the request.
+            let engine = link.client_mut().mock.state().clone();
+            assert_eq!(link.snapshot(), Some(&engine));
+            let resumed = fault == "lost confirm";
+            assert_eq!(engine.todo.decide_now.is_empty(), resumed);
+            assert!(link.writable() && link.challenge().is_none());
+            assert_eq!(
+                link.confirm(&challenge, "again".into(), now),
+                Err(LinkError::NoConfirmation)
+            );
+            assert_eq!(link.client_mut().mock.requests().len(), sent, "{fault}");
+        }
     }
 }
 
