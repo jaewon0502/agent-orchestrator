@@ -1008,11 +1008,20 @@ pub fn load_diagnosis(
         premise_report,
     });
     if dependency_skipped {
+        let last_attempt = report
+            .attempts
+            .iter()
+            .rposition(|a| a.mode != AttemptMode::PremiseReview)
+            .map_or(1, |i| i64::try_from(i + 1).unwrap_or(i64::MAX));
         report.summary.0 = msg(
             MessageKey::DiagnosisBlockedMissingSubtask,
-            &[("attempt", Scalar::Int(1))],
+            &[("attempt", Scalar::Int(last_attempt))],
             Vec::new(),
         );
+        // The line of a worker's own blocked report: here the failure was counted.
+        if report.summary.1.key == MessageKey::DiagnosisTestFailedAcceptanceUncounted {
+            report.summary.1.key = MessageKey::DiagnosisTestFailedAcceptance;
+        }
         // It did not fail, so no line may say that failures in a row hold it.
         if report.summary.1.key == MessageKey::BriefItemUnhold {
             let passed = report
@@ -1943,6 +1952,34 @@ mod tests {
                 names_only_the_check(&line, "acceptance", 1);
             }
         }
+    }
+
+    /// Held for a skipped dependency after an acceptance failure that was counted.
+    #[test]
+    fn a_skipped_dependency_hold_keeps_a_counted_failure_counted() {
+        let rows = Rows::new("blocked", T1);
+        rows.attempt("C00001", 1, "one");
+        rows.attempt("C00001", 2, "two");
+        rows.check("attempt", 2, "two", "fail", "acceptance");
+        rows.strike(
+            "C00001",
+            2,
+            false,
+            None,
+            &[T1],
+            "acceptance criteria failed",
+        );
+        let facts = serde_json::json!({"blocker": "dependency_cancelled", "card": "C00009"});
+        rows.conn
+            .execute("UPDATE cards SET hold_facts = ?1", [facts.to_string()])
+            .unwrap();
+        let report = rows.load("C00001");
+        let (held, last, _) = report.summary;
+        assert_eq!(last.key, MessageKey::DiagnosisTestFailedAcceptance);
+        assert_eq!(held.key, MessageKey::DiagnosisBlockedMissingSubtask);
+        assert_eq!(held.args["attempt"], Scalar::Int(2));
+        assert_eq!(last.args["attempt"], Scalar::Int(2));
+        assert_eq!(last.text_args["failed_test"].text, T1);
     }
 
     #[test]
