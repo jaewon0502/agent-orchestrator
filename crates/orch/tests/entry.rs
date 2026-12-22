@@ -72,12 +72,21 @@ impl Typed<'_> {
         self.until(text, |t| t.text().contains(text));
     }
 
-    /// The screen is there: it switched to the alternate screen and asked where the cursor is,
-    /// which a terminal answers.
+    /// The screen is there: it switched to the alternate screen and drew its first page, which
+    /// names the key of a full stop. One that first asks where the cursor is gets a terminal's
+    /// answer.
     fn opens(&mut self) {
-        self.shows("\u{1b}[?1049h");
-        self.shows("\u{1b}[6n");
-        self.types("\u{1b}[1;1R");
+        let screen = |t: &Self| {
+            let text = t.text();
+            text.split_once("\u{1b}[?1049h").map(|s| s.1.to_owned())
+        };
+        let asks = |s: &str| s.contains("\u{1b}[6n");
+        self.until("screen", |t| {
+            screen(t).is_some_and(|s| asks(&s) || s.contains('!'))
+        });
+        if screen(self).is_some_and(|s| asks(&s)) {
+            self.types("\u{1b}[1;1R");
+        }
     }
 
     fn types(&mut self, keys: &str) {
@@ -127,6 +136,11 @@ impl Home {
         for name in ["python3", "python"] {
             script(&home.0.join("bin").join(name), "#!/bin/sh\nexit 1\n");
         }
+        // The terminal `script` makes has no size, and a screen draws nothing on that.
+        script(
+            &home.start(),
+            &format!("#!/bin/sh\nstty rows 30 cols 120\nexec '{ORCH}' \"$@\"\n"),
+        );
         home
     }
 
@@ -145,6 +159,11 @@ impl Home {
             &self.0.join("bin/claude"),
             "#!/bin/sh\ncase \"$1\" in\n--version) echo '2.1.337 (Claude Code)';;\nauth) exit 0;;\n*) exit 1;;\nesac\n",
         );
+    }
+
+    /// `orch` at a terminal that has a size.
+    fn start(&self) -> PathBuf {
+        self.0.join("start")
     }
 
     fn state(&self) -> PathBuf {
@@ -173,15 +192,16 @@ impl Home {
     fn types_in(&self, folder: &str, args: &[&str]) -> Typed<'_> {
         let id = RandomState::new().hash_one(());
         let out = self.0.join(format!("ran/{id:016x}"));
+        let start = self.start().to_str().unwrap().to_owned();
         let mut words = vec!["script".to_owned()];
         if cfg!(target_os = "linux") {
-            let line: Vec<String> = std::iter::once(&ORCH)
+            let line: Vec<String> = std::iter::once(&start.as_str())
                 .chain(args)
                 .map(|w| format!("'{w}'"))
                 .collect();
             words.extend(["-qec".into(), line.join(" "), "/dev/null".into()]);
         } else {
-            words.extend(["-q".into(), "/dev/null".into(), ORCH.into()]);
+            words.extend(["-q".into(), "/dev/null".into(), start]);
             words.extend(args.iter().map(|a| (*a).to_owned()));
         }
         let mut shell = self.command("/bin/sh");
