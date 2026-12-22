@@ -1,7 +1,7 @@
 //! The status probe and one worker share the same exclusive login-home lease.
 use crate::{
     Failure, LaunchSpec, LoginLease, Report, RunFailure, UntrustedText,
-    launch::{Admission, Prepared},
+    launch::{Admission, Prepared, Role},
     output::Turn,
     rollout::Rollout,
 };
@@ -83,6 +83,13 @@ impl Default for Stop {
     }
 }
 
+/// What a planning turn is asked, and the inline JSON schema of its answer.
+#[derive(Clone, Copy)]
+pub struct PlanTurn<'a> {
+    pub prompt: &'a str,
+    pub schema: &'a str,
+}
+
 impl LaunchSpec<'_> {
     /// Check the selected home without a model call. Never expose the command's output.
     pub fn check_login(&self, timeout: Duration) -> Result<(), Failure> {
@@ -155,7 +162,11 @@ impl LaunchSpec<'_> {
         observe: impl FnOnce(u32) -> G,
     ) -> Result<Report, RunFailure> {
         self.run_with_lease(
-            Admission::Worker { lease, schema },
+            Admission::Structured {
+                lease,
+                schema,
+                role: Role::WorkspaceWrite,
+            },
             prompt,
             timeout,
             &Cancel::default(),
@@ -203,6 +214,36 @@ impl LaunchSpec<'_> {
         self.run_with_lease(
             Admission::Standalone(Some(lease)),
             prompt,
+            timeout,
+            cancel,
+            stop,
+            observe,
+        )
+    }
+
+    /// Run a reserved planning turn: read-only as a reviewer, but the answer follows
+    /// `plan.schema` instead of being free text. The schema file, the disabled features and
+    /// the temporary directory are those of [`Self::run_reserved_worker`], the cancellation
+    /// and the stop policy those of [`Self::run_reserved_controlled`]. A schema that is not
+    /// an inline JSON object, or a role other than [`Role::ReadOnly`], is refused as
+    /// [`Failure::InvalidLaunch`] before anything starts. The caller still has to check the
+    /// answer: this adapter passes the schema on and does not validate against it.
+    pub fn run_reserved_plan<G>(
+        &self,
+        lease: LoginLease,
+        plan: PlanTurn<'_>,
+        timeout: Duration,
+        cancel: &Cancel,
+        stop: Stop,
+        observe: impl FnOnce(u32) -> G,
+    ) -> Result<Report<UntrustedText>, RunFailure> {
+        self.run_with_lease(
+            Admission::Structured {
+                lease,
+                schema: plan.schema,
+                role: Role::ReadOnly,
+            },
+            plan.prompt,
             timeout,
             cancel,
             stop,
