@@ -1,16 +1,17 @@
 use std::collections::VecDeque;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use orch_contract::{
-    ActionParams, ActionRequest, ActionResponse, ActionResult, ActionStatus, AnswerChoice, Expect,
-    FolderInfo, Milestone, TodoKind,
+    ActionKind, ActionParams, ActionRequest, ActionResponse, ActionResult, ActionStatus,
+    AnswerChoice, Expect, FolderInfo, Milestone, TodoKind,
 };
 
 use super::*;
 use crate::human::handler::Board;
+use crate::manager::ports::{Check, CheckResult, Checker, Review, Verdict, Work, WorkResult};
 use crate::manager::resident::tests::{Nothing, StepClock, Test, apply_policy, registered};
 use crate::manager::resident::{Resident, Step as Tick};
 use crate::phase0::session::StartSessionRequest;
@@ -874,5 +875,746 @@ fn a_proof_run_has_a_home_of_its_own() -> Test {
         !text.contains("home=unset") && !text.contains("tmp=unset"),
         "{text}"
     );
+    Ok(())
+}
+
+// ------------------------------------------------- what the worker and the judge are told
+
+const KEPT: &str = "Keep notes in notes.json";
+
+impl Room {
+    /// Like [`Self::launched`], after a person answered one question in their own words.
+    fn launched_with_an_answer(script: &Script) -> Test<Self> {
+        let mut room = Self::new(ApprovalMode::ReviewImportant)?;
+        for answer in [QUESTIONS, &design("Notes"), &cards()] {
+            script.say(answer);
+        }
+        run_until_settled(&room, script);
+        let (id, now) = (room.goal.clone(), room.clock.now());
+        session::answer_question(&mut room.db, &id, "q1", AnswerChoice::Free, Some(KEPT), now)
+            .map_err(|e| format!("{e:?}"))?;
+        if room.phase() == GoalPhase::Questioning {
+            session::finish_questions(&mut room.db, &id, now).map_err(|e| format!("{e:?}"))?;
+        }
+        run_until_settled(&room, script);
+        room.confirm();
+        run_until_settled(&room, script);
+        session::launch_goal(&mut room.db, &room.goal, LaunchMode::Now, 10.0)
+            .map_err(|e| format!("{e:?}"))?;
+        Ok(room)
+    }
+
+    fn brief(&self) -> String {
+        let goal = read::get_goal(&self.db, &self.goal).unwrap().unwrap();
+        goal_brief(&self.db, &goal).unwrap()
+    }
+}
+
+fn at(text: &str, part: &str) -> usize {
+    text.find(part)
+        .unwrap_or_else(|| panic!("{part:?} is not in:\n{text}"))
+}
+
+#[test]
+fn the_brief_puts_what_the_person_confirmed_ahead_of_the_goal_words() -> Test {
+    let script = Script::default();
+    let room = Room::launched_with_an_answer(&script)?;
+    let brief = room.brief();
+    let words = at(&brief, "Write a small notes tool");
+    for confirmed in [
+        "Where do notes live?",
+        KEPT,
+        "Result: Notes",
+        "Use: notes add TEXT",
+        "M1: Add a note",
+        "output contains \"added\"",
+    ] {
+        assert!(at(&brief, confirmed) < words, "{confirmed}");
+    }
+    Ok(())
+}
+
+const WINS: &str = "where they differ, this design wins";
+
+impl Room {
+    /// From screen 2 or 3 back to screen 1: the engine copies the design to the next version.
+    fn back_to_the_design(&mut self) -> Test {
+        self.db.execute(
+            "UPDATE goals SET phase = 'planning' WHERE id = ?1",
+            [&self.goal],
+        )?;
+        session::prepare_back_to_blueprint(&mut self.db, &self.goal, 20.0)
+            .map_err(|e| format!("{e:?}"))?;
+        Ok(())
+    }
+
+    /// Auto's countdown ran out on the latest version.
+    fn auto_confirms(&mut self) -> Test {
+        let goal = self.goal.clone();
+        orch_store::write(&mut self.db, |tx| {
+            let latest = v4::latest_blueprint(tx, &goal)?.map_or(0, |b| b.version);
+            v4::confirm_blueprint(tx, &goal, latest, "auto", 30.0).map(|_| ())
+        })?;
+        Ok(())
+    }
+}
+
+#[test]
+fn a_design_outranks_the_answer_only_after_a_person_acted_on_it() -> Test {
+    let script = Script::default();
+    let mut room = Room::launched_with_an_answer(&script)?;
+    assert!(room.brief().contains(WINS), "{}", room.brief());
+
+    // Auto's first design is a model's reading of the answer, not a change of it.
+    room.db
+        .execute("UPDATE blueprints SET confirmed_by = 'auto'", [])?;
+    assert!(!room.brief().contains(WINS), "{}", room.brief());
+
+    // Going back copies it unchanged: still nobody's decision.
+    room.back_to_the_design()?;
+    room.auto_confirms()?;
+    assert!(!room.brief().contains(WINS), "{}", room.brief());
+
+    // A design made after a person asked for a change is theirs, whoever confirms it.
+    room.back_to_the_design()?;
+    let id = room.goal.clone();
+    drive::revise_blueprint(&mut room.db, &id, None, "Use SQLite instead", 25.0)
+        .map_err(|e| format!("{e:?}"))?;
+    let mut next = room.goal().blueprint.ok_or("no design")?;
+    next.version += 1;
+    next.hash.clear();
+    next.confirmed = None;
+    next.summary.headline.text = "Notes in SQLite".into();
+    save_blueprint(&mut room.db, &next).map_err(|e| format!("{e:?}"))?;
+    room.auto_confirms()?;
+    assert!(room.brief().contains(WINS), "{}", room.brief());
+    Ok(())
+}
+
+#[test]
+fn a_copy_of_a_design_a_person_confirmed_keeps_its_rank() -> Test {
+    let script = Script::default();
+    let mut room = Room::launched_with_an_answer(&script)?;
+    room.back_to_the_design()?;
+    room.auto_confirms()?;
+    assert!(room.brief().contains(WINS), "{}", room.brief());
+    Ok(())
+}
+
+impl Room {
+    fn answered_with(&mut self, text: &str) -> Test {
+        self.db.execute(
+            "UPDATE phase0_sessions SET questions_json =
+                 json_set(questions_json, '$[0].answer.free_text.text', ?1)",
+            [text],
+        )?;
+        Ok(())
+    }
+}
+
+#[test]
+fn a_long_korean_goal_reaches_the_brief_whole() -> Test {
+    let script = Script::default();
+    let mut room = Room::launched_with_an_answer(&script)?;
+    room.answered_with(&"\u{b098}".repeat(2_000))?;
+    let words = format!("{}END", "\u{ac00}".repeat(3_900));
+    room.db.execute("UPDATE goals SET prompt = ?1", [&words])?;
+    let brief = room.brief();
+    assert!(brief.ends_with(&words), "{}", brief.len());
+    Ok(())
+}
+
+#[test]
+fn one_long_answer_is_kept_whole_when_there_is_room() -> Test {
+    let script = Script::default();
+    let mut room = Room::launched_with_an_answer(&script)?;
+    let answer = format!("{}END", "\u{b098}".repeat(1_500));
+    room.answered_with(&answer)?;
+    assert!(room.brief().contains(&answer), "{}", room.brief());
+    Ok(())
+}
+
+#[test]
+fn a_goal_without_a_design_reads_as_it_was_written() -> Test {
+    let room = Room::new(ApprovalMode::ReviewImportant)?;
+    assert_eq!(room.brief(), "Write a small notes tool");
+    Ok(())
+}
+
+#[test]
+fn the_brief_follows_the_latest_confirmed_design() -> Test {
+    let script = Script::default();
+    let mut room = Room::launched_with_an_answer(&script)?;
+    let mut next = room.goal().blueprint.ok_or("no design")?;
+    next.version += 1;
+    next.hash.clear();
+    next.confirmed = None;
+    next.summary.headline.text = "Notes with tags".into();
+    let next = save_blueprint(&mut room.db, &next).map_err(|e| format!("{e:?}"))?;
+    assert!(
+        !room.brief().contains("Notes with tags"),
+        "not confirmed yet"
+    );
+
+    orch_store::write(&mut room.db, |tx| {
+        v4::confirm_blueprint(tx, &next.goal_id, next.version, "human", 30.0).map(|_| ())
+    })?;
+    let brief = room.brief();
+    assert!(brief.contains("Result: Notes with tags"), "{brief}");
+    assert!(brief.contains("version 2"), "{brief}");
+    Ok(())
+}
+
+#[test]
+fn an_oversized_design_is_cut_with_a_note_and_keeps_the_answers() -> Test {
+    let script = Script::default();
+    let mut room = Room::launched_with_an_answer(&script)?;
+    let mut next = room.goal().blueprint.ok_or("no design")?;
+    next.version += 1;
+    next.hash.clear();
+    next.confirmed = None;
+    let section = next.summary.sections[0].clone();
+    next.summary.sections = (0..40)
+        .map(|i| {
+            let mut s = section.clone();
+            s.title.text = format!("Part {i}");
+            s.body.text = "a detail of the result. ".repeat(60);
+            s
+        })
+        .collect();
+    let next = save_blueprint(&mut room.db, &next).map_err(|e| format!("{e:?}"))?;
+    orch_store::write(&mut room.db, |tx| {
+        v4::confirm_blueprint(tx, &next.goal_id, next.version, "human", 30.0).map(|_| ())
+    })?;
+    let words = "please keep every word of this request ".repeat(900);
+    room.db.execute("UPDATE goals SET prompt = ?1", [&words])?;
+    let brief = room.brief();
+    assert!(brief.len() <= 24_000, "{}", brief.len());
+    assert!(at(&brief, KEPT) < at(&brief, "Part 0"));
+    assert!(!brief.contains("Part 39"));
+    assert!(brief.contains("confirmed items did not fit"), "{brief}");
+    let kept_words = &brief[at(&brief, "Original request")..];
+    assert!(kept_words.len() > 1_000, "the goal words keep a share");
+    assert!(kept_words.contains("characters left out"), "{kept_words}");
+    Ok(())
+}
+
+#[test]
+fn the_planner_is_asked_to_say_what_the_goal_leaves_out() -> Test {
+    let room = Room::new(ApprovalMode::ReviewImportant)?;
+    let script = Script::new(&[NO_QUESTIONS, &design("Notes")]);
+    run_until_settled(&room, &script);
+    assert!(script.asked()[1].contains("leaves out"));
+    Ok(())
+}
+
+#[test]
+fn the_planner_is_asked_to_say_in_words_that_the_result_is_python() -> Test {
+    let room = Room::new(ApprovalMode::ReviewImportant)?;
+    let script = Script::new(&[NO_QUESTIONS, &design("Notes")]);
+    run_until_settled(&room, &script);
+    let asked = &script.asked()[1];
+    assert!(asked.contains("the result is a Python program"), "{asked}");
+    Ok(())
+}
+
+/// Keeps the prompt each worker got and the goal text each judge got.
+#[derive(Default)]
+struct Told {
+    worker: Vec<String>,
+    judge: Vec<String>,
+    tree: String,
+}
+
+struct ToldWorker<'a>(&'a std::cell::RefCell<Told>);
+struct ToldJudge<'a>(&'a std::cell::RefCell<Told>);
+struct AllPass;
+
+impl crate::manager::ports::Worker for ToldWorker<'_> {
+    fn run(&mut self, job: Work<'_>) -> WorkResult {
+        let mut told = self.0.borrow_mut();
+        told.worker.push(crate::manager::prompt::render(&job, &[]));
+        WorkResult::Succeeded {
+            tree: told.tree.clone(),
+            served_model: None,
+        }
+    }
+}
+
+impl crate::manager::ports::Judge for ToldJudge<'_> {
+    fn judge(&mut self, job: Review<'_>) -> Verdict {
+        self.0.borrow_mut().judge.push(job.goal_prompt.to_owned());
+        Verdict {
+            pass: true,
+            served_model: None,
+        }
+    }
+}
+
+impl Checker for AllPass {
+    fn check(&mut self, _: Check<'_>) -> CheckResult {
+        CheckResult::Pass
+    }
+}
+
+/// Main with the first test card's file added.
+fn with_a_test_file(git: &Canonical) -> String {
+    with_files(git, "pass", &[])
+}
+
+/// Main with a test whose body is `body`, and `more` files at the root.
+fn with_files(git: &Canonical, body: &str, more: &[(&str, &str)]) -> String {
+    let run = |args: &[&str], input: &str| {
+        let out = git
+            .run(
+                args,
+                crate::gitops::Run {
+                    input: Some(input.as_bytes()),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .stdout;
+        String::from_utf8(out).unwrap().trim().to_owned()
+    };
+    let blob = run(
+        &["hash-object", "-w", "--stdin"],
+        &format!("def test_it():\n    {body}\n"),
+    );
+    let tests = run(
+        &["mktree"],
+        &format!("100644 blob {blob}\ttest_add_test.py\n"),
+    );
+    let base = main_tree(git).unwrap();
+    let mut root = run(&["ls-tree", &base], "");
+    root.push_str(&format!("\n040000 tree {tests}\ttests\n"));
+    for (name, content) in more {
+        let blob = run(&["hash-object", "-w", "--stdin"], content);
+        root.push_str(&format!("100644 blob {blob}\t{name}\n"));
+    }
+    run(&["mktree"], &root)
+}
+
+fn offered(vendor: &str) -> Offering {
+    Offering {
+        id: Offering::make_id("fake", "local", vendor, None),
+        harness: "fake".into(),
+        route: "local".into(),
+        model_alias: vendor.into(),
+        model: vendor.into(),
+        effort: None,
+        model_vendor: vendor.into(),
+        limit_owner: vendor.into(),
+    }
+}
+
+#[test]
+fn a_requirement_no_card_names_still_reaches_the_worker_and_the_judge() -> Test {
+    let script = Script::default();
+    let mut room = Room::launched_with_an_answer(&script)?;
+    let specs: String = room.db.query_row(
+        "SELECT group_concat(spec, ' ') FROM cards WHERE goal_id = ?1",
+        [&room.goal],
+        |r| r.get(0),
+    )?;
+    assert!(!specs.contains("notes.json"), "the planner left it out");
+
+    let git = crate::manager::runtime::registered(&room.paths, &room.db, "R1")?;
+    let told = std::cell::RefCell::new(Told {
+        tree: with_a_test_file(&git),
+        ..Told::default()
+    });
+    let offerings = [offered("one"), offered("two")];
+    let (mut worker, mut judge, mut checker) = (ToldWorker(&told), ToldJudge(&told), AllPass);
+    let mut engine = Engine::new(
+        &mut room.db,
+        "R1",
+        &git,
+        &offerings,
+        crate::manager::ports::Ports {
+            worker: &mut worker,
+            checker: &mut checker,
+            judge: &mut judge,
+            clock: &room.clock,
+        },
+    );
+    for _ in 0..8 {
+        if !told.borrow().judge.is_empty() {
+            break;
+        }
+        engine.tick()?;
+    }
+    let told = told.borrow();
+    assert!(told.worker[0].contains(KEPT), "{}", told.worker[0]);
+    assert!(told.judge[0].contains(KEPT), "{}", told.judge[0]);
+    Ok(())
+}
+
+/// Fails the first `.0` checks as the executable stages report it, then passes.
+struct Failing(usize);
+
+impl Checker for Failing {
+    fn check(&mut self, _: Check<'_>) -> CheckResult {
+        if self.0 == 0 {
+            return CheckResult::Pass;
+        }
+        self.0 -= 1;
+        CheckResult::Fail("acceptance criteria failed".into())
+    }
+}
+
+#[test]
+fn a_failed_check_is_in_the_next_workers_prompt_and_a_repeat_is_named() -> Test {
+    let script = Script::default();
+    let mut room = Room::launched_with_an_answer(&script)?;
+    let git = crate::manager::runtime::registered(&room.paths, &room.db, "R1")?;
+    let told = std::cell::RefCell::new(Told {
+        tree: with_a_test_file(&git),
+        ..Told::default()
+    });
+    let offerings = [offered("one"), offered("two")];
+    let (mut worker, mut judge, mut checker) = (ToldWorker(&told), ToldJudge(&told), Failing(2));
+    let mut engine = Engine::new(
+        &mut room.db,
+        "R1",
+        &git,
+        &offerings,
+        crate::manager::ports::Ports {
+            worker: &mut worker,
+            checker: &mut checker,
+            judge: &mut judge,
+            clock: &room.clock,
+        },
+    );
+    for _ in 0..12 {
+        if told.borrow().worker.len() >= 3 {
+            break;
+        }
+        engine.tick()?;
+    }
+    let told = told.borrow();
+    let second = &told.worker[1];
+    for part in [
+        "\"cause\": \"implementation\"",
+        "acceptance criteria failed",
+        "python -m pytest tests/test_add_test.py",
+        "\"required_tests\"",
+        "tests/test_add_test.py::test_it",
+    ] {
+        let body = &second[at(second, "from=handoff")..];
+        assert!(body.contains(part), "{part:?} is not in:\n{second}");
+    }
+    assert!(!second.contains("_as_attempt\": "), "{second}");
+    assert!(
+        told.worker[2].contains("\"same_change_as_attempt\": 1"),
+        "{}",
+        told.worker[2]
+    );
+    Ok(())
+}
+
+/// Gives the next of its trees for each attempt, and keeps what it was told.
+struct Changing<'a>(&'a std::cell::RefCell<Told>, Vec<String>);
+
+impl crate::manager::ports::Worker for Changing<'_> {
+    fn run(&mut self, job: Work<'_>) -> WorkResult {
+        let mut told = self.0.borrow_mut();
+        told.worker.push(crate::manager::prompt::render(&job, &[]));
+        WorkResult::Succeeded {
+            tree: self.1[(told.worker.len() - 1) % self.1.len()].clone(),
+            served_model: None,
+        }
+    }
+}
+
+/// The prompts of the first `want` attempts, when the first `fails` checks fail.
+fn retried(room: &mut Room, trees: &[&str], (fails, want): (usize, usize)) -> Test<Vec<String>> {
+    let git = crate::manager::runtime::registered(&room.paths, &room.db, "R1")?;
+    let told = std::cell::RefCell::new(Told::default());
+    let trees = trees
+        .iter()
+        .map(|body| with_files(&git, body, &[]))
+        .collect();
+    let offerings = [offered("one"), offered("two")];
+    let (mut worker, mut judge, mut checker) =
+        (Changing(&told, trees), ToldJudge(&told), Failing(fails));
+    let mut engine = Engine::new(
+        &mut room.db,
+        "R1",
+        &git,
+        &offerings,
+        crate::manager::ports::Ports {
+            worker: &mut worker,
+            checker: &mut checker,
+            judge: &mut judge,
+            clock: &room.clock,
+        },
+    );
+    for _ in 0..12 {
+        if told.borrow().worker.len() >= want {
+            break;
+        }
+        engine.tick()?;
+    }
+    drop(engine);
+    Ok(told.into_inner().worker)
+}
+
+#[test]
+fn a_different_change_that_fails_the_same_way_is_not_called_the_same() -> Test {
+    let script = Script::default();
+    let mut room = Room::launched_with_an_answer(&script)?;
+    let told = retried(&mut room, &["pass", "assert 1"], (2, 3))?;
+    assert!(
+        told[2].contains("acceptance criteria failed"),
+        "{}",
+        told[2]
+    );
+    assert!(!told[2].contains("_as_attempt\": "), "{}", told[2]);
+    Ok(())
+}
+
+#[test]
+fn a_test_cards_handoff_names_the_ids_its_builds_list_for_it() -> Test {
+    let script = Script::default();
+    let mut room = Room::launched_with_an_answer(&script)?;
+    let changed = room.db.execute(
+        "UPDATE cards SET spec = json_remove(spec, '$.acceptance')
+         WHERE json_extract(spec, '$.kind') = 'test'",
+        [],
+    )?;
+    assert!(changed > 0);
+    let told = retried(&mut room, &["pass"], (1, 2))?;
+    let handed = &told[1][at(&told[1], "from=handoff")..];
+    assert!(
+        handed.contains("tests/test_add_test.py::test_it"),
+        "{}",
+        told[1]
+    );
+    Ok(())
+}
+
+struct Summaries(Vec<String>);
+
+impl crate::manager::ports::LiveJudge for Summaries {
+    fn try_judge(
+        &mut self,
+        _: Review<'_>,
+        check_summary: &str,
+    ) -> std::result::Result<Verdict, crate::manager::ports::WorkerFailure> {
+        self.0.push(check_summary.to_owned());
+        Ok(Verdict {
+            pass: true,
+            served_model: None,
+        })
+    }
+}
+
+/// What the judge reads of a passed check over the change to `tree`.
+fn proved_summary(tree: impl Fn(&Canonical) -> String) -> Test<String> {
+    let script = Script::default();
+    let mut room = Room::launched_with_an_answer(&script)?;
+    let git = crate::manager::runtime::registered(&room.paths, &room.db, "R1")?;
+    let told = std::cell::RefCell::new(Told {
+        tree: tree(&git),
+        ..Told::default()
+    });
+    let offerings = [offered("one"), offered("two")];
+    let (mut worker, mut judge, mut checker) = (ToldWorker(&told), ToldJudge(&told), AllPass);
+    let judging = |db: &Connection| {
+        db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM cards WHERE state = 'judging')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )
+    };
+    for _ in 0..12 {
+        if judging(&room.db)? {
+            break;
+        }
+        Engine::new(
+            &mut room.db,
+            "R1",
+            &git,
+            &offerings,
+            crate::manager::ports::Ports {
+                worker: &mut worker,
+                checker: &mut checker,
+                judge: &mut judge,
+                clock: &room.clock,
+            },
+        )
+        .tick()?;
+    }
+    assert!(judging(&room.db)?);
+    // What a local check that passed leaves behind (no pytest in this test run).
+    let rows = room.db.execute(
+        "INSERT INTO check_results (repo_id, purpose, from_tree, tree, config_key, outcome,
+             card_id, attempt_id, checked_at)
+         SELECT c.repo_id, 'attempt', a.start_tree, a.result_tree, 'k', 'pass', c.id, a.id, 1.0
+         FROM attempts a JOIN cards c ON c.id = a.card_id WHERE c.state = 'judging'",
+        [],
+    )?;
+    assert_eq!(rows, 1);
+    let card: String =
+        room.db
+            .query_row("SELECT id FROM cards WHERE state = 'judging'", [], |row| {
+                row.get(0)
+            })?;
+    orch_store::write(&mut room.db, |tx| {
+        orch_store::write::kv_set(
+            tx,
+            &format!("card:{card}:check_summary"),
+            &json!("Checks passed."),
+            1.0,
+        )
+    })?;
+    let mut live = Summaries(Vec::new());
+    let mut engine = Engine::new(
+        &mut room.db,
+        "R1",
+        &git,
+        &offerings,
+        crate::manager::ports::Ports {
+            worker: &mut worker,
+            checker: &mut checker,
+            judge: &mut judge,
+            clock: &room.clock,
+        },
+    );
+    engine.live_judge = Some(&mut live);
+    for _ in 0..4 {
+        engine.tick()?;
+    }
+    Ok(live.0.remove(0))
+}
+
+#[test]
+fn the_judge_is_told_only_the_rules_the_checks_proved() -> Test {
+    let summary = proved_summary(with_a_test_file)?;
+    assert!(
+        summary.starts_with("Checks passed.\n- Proved by the manager: "),
+        "{summary}"
+    );
+    assert!(summary.contains("owns_paths scope"), "{summary}");
+    assert!(summary.contains("no secrets in known formats"), "{summary}");
+    // No local interpreter ran, so no criteria or full test may be claimed.
+    assert!(
+        !summary.contains("acceptance criteria") && !summary.contains("passing on the base"),
+        "{summary}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_binary_file_no_check_read_is_counted_beside_the_secret_rule() -> Test {
+    let summary = proved_summary(|git| with_files(git, "pass", &[("seed.db", "\0key")]))?;
+    assert!(
+        summary.contains("no secrets in known formats in added text"),
+        "{summary}"
+    );
+    assert!(summary.contains("binary files not scanned: 1"), "{summary}");
+    Ok(())
+}
+
+// ------------------------------------------------- what the checks can show
+
+fn designed(script: &Script, design: &str) -> Test<Room> {
+    let room = Room::new(ApprovalMode::ReviewImportant)?;
+    for answer in [NO_QUESTIONS, design] {
+        script.say(answer);
+    }
+    run_until_settled(&room, script);
+    Ok(room)
+}
+
+#[test]
+fn a_design_tells_the_person_that_it_is_a_python_program() -> Test {
+    let titles = |room: &Room| -> Vec<String> {
+        let bp = room.goal().blueprint.unwrap();
+        let sections = bp.summary.sections.into_iter();
+        sections.map(|s| s.title.text).collect()
+    };
+    let silent = designed(&Script::default(), &design("Notes"))?;
+    assert_eq!(titles(&silent), ["Use", "Python"]);
+    let body = silent.goal().blueprint.unwrap().summary.sections[1]
+        .body
+        .text
+        .clone();
+    assert_eq!(body, "python -m pytest");
+
+    // A mention of Python says nothing about what is being built.
+    let other = designed(
+        &Script::default(),
+        &design("A Go version of the Python notes"),
+    )?;
+    assert_eq!(titles(&other), ["Use", "Python"]);
+    Ok(())
+}
+
+impl Room {
+    /// Confirm the design over a folder of `languages` that holds `file`, and run screen 2.
+    fn prepared_over(languages: &[&str], file: &str) -> Test<Self> {
+        let script = Script::default();
+        let mut room = designed(&script, &design("Notes"))?;
+        room.db.execute(
+            "UPDATE phase0_sessions SET folder_json =
+                 json_set(folder_json, '$.languages', json(?1))",
+            [serde_json::to_string(languages)?],
+        )?;
+        let source = room
+            .db
+            .query_row("SELECT source_path FROM repos", [], |r| {
+                r.get::<_, String>(0)
+            })?;
+        let file = Path::new(&source).join(file);
+        fs::create_dir_all(file.parent().ok_or("parent")?)?;
+        fs::write(file, "x\n")?;
+        room.confirm();
+        run_until_settled(&room, &script);
+        Ok(room)
+    }
+}
+
+#[test]
+fn a_repository_the_checks_cannot_read_is_refused_before_anything_is_made() -> Test {
+    let room = Room::prepared_over(&["javascript"], "lib/index.js")?;
+    assert_eq!(room.phase(), GoalPhase::PrepFailed);
+    let session = room.goal().session;
+    let why = session
+        .prepare
+        .and_then(|p| p.failed_detail)
+        .ok_or("no reason")?;
+    assert_eq!(why.key, MessageKey::PrepareDetailCheckFailed);
+    assert_eq!(why.args["check_id"], Scalar::Str("python-pytest".into()));
+    let actions: Vec<_> = session
+        .failure
+        .ok_or("no menu")?
+        .actions
+        .into_iter()
+        .filter_map(|a| a.action)
+        .collect();
+    assert_eq!(
+        actions,
+        [
+            ActionKind::PrepareBackToBlueprint,
+            ActionKind::PrepareCancel
+        ]
+    );
+    assert_eq!(read::kv_get(&room.db, "repo:R1:full_test")?, None);
+
+    // Another package's Python is not this repository's.
+    let room = Room::prepared_over(&["javascript"], "node_modules/dep/build.py")?;
+    assert_eq!(room.phase(), GoalPhase::PrepFailed);
+
+    for (languages, file) in [
+        (&["javascript"][..], "lib/tool.py"),
+        // A helper script does not make another language's project.
+        (&["shell"], "run.sh"),
+        (&["python", "go"], "main.go"),
+    ] {
+        let room = Room::prepared_over(languages, file)?;
+        assert_ne!(room.phase(), GoalPhase::PrepFailed, "{languages:?} {file}");
+    }
     Ok(())
 }

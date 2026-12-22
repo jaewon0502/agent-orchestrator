@@ -322,13 +322,11 @@ impl Engine<'_> {
             .transpose()
             .map_err(|_| Error::Invalid("invalid full test criterion"))?;
         let mut handoff = read::kv_get(self.conn, &key(c, "handoff"))?.filter(|v| !v.is_null());
-        if let Some(hint_text) = read::kv_get(self.conn, &crate::hold_actions::hint_kv_key(&c.id))?
-            .and_then(|v| v.get("text").and_then(Value::as_str).map(str::to_owned))
-            .filter(|s| !s.trim().is_empty())
-        {
+        let hint = crate::hold_actions::pending_hint(self.conn, &c.id)?;
+        if let Some(hint_text) = &hint {
             match handoff.as_mut() {
                 Some(Value::Object(map)) => {
-                    map.insert("human_hint".to_owned(), Value::String(hint_text));
+                    map.insert("human_hint".to_owned(), Value::String(hint_text.clone()));
                 }
                 _ => {
                     handoff = Some(json!({ "human_hint": hint_text }));
@@ -364,6 +362,9 @@ impl Engine<'_> {
                 &json!({"model_vendor":o.model_vendor, "model":o.model}),
                 now,
             )?;
+            if let Some(hint_text) = &hint {
+                crate::hold_actions::record_hint_carrier(tx, &c.id, hint_text, &id, now)?;
+            }
             state(tx, c, "running", now)?;
             event(
                 tx,
@@ -381,7 +382,7 @@ impl Engine<'_> {
         Ok(Scheduled::Issued(Box::new(Inputs {
             cards: Arc::clone(cards),
             index,
-            goal_prompt: goal.prompt,
+            goal_prompt: super::planning::goal_brief(self.conn, &goal)?,
             full_test,
             handoff,
             e2e_after_build,

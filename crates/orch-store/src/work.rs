@@ -914,8 +914,8 @@ pub fn finish_attempt(
     )? == 1)
 }
 
-/// One model call in the §12 ledger: a worker turn (`attempt_id` set) or a judge run
-/// (no attempt row; its verdict keeps the cost), as `ledger_append` in the reference.
+/// One model call in the §12 ledger: a worker turn, a judge run on `attempt_id` (told
+/// apart by the role it is tagged with), or a planning turn, which has no attempt.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct LedgerRow<'a> {
     pub attempt_id: Option<&'a str>,

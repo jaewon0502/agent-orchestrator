@@ -335,25 +335,27 @@ pub(super) fn blueprint(answer: &str, base: &Base<'_>) -> Result<Blueprint, Malf
     if base.playbook_auto {
         field_origins.insert("playbook".to_owned(), FieldOrigin::AiAuto);
     }
+    let mut summary = FreeDesign {
+        headline: shown(&draft.headline)?,
+        sections: draft
+            .sections
+            .iter()
+            .map(|s| {
+                Ok(FreeSection {
+                    title: shown(&s.title)?,
+                    body: shown(&s.body)?,
+                })
+            })
+            .collect::<Result<_, _>>()?,
+    };
+    say_python(&mut summary);
     Ok(Blueprint {
         goal_id: base.goal_id.to_owned(),
         version: base.version,
         hash: String::new(),
         form: draft.form,
         form_label: None,
-        summary: FreeDesign {
-            headline: shown(&draft.headline)?,
-            sections: draft
-                .sections
-                .iter()
-                .map(|s| {
-                    Ok(FreeSection {
-                        title: shown(&s.title)?,
-                        body: shown(&s.body)?,
-                    })
-                })
-                .collect::<Result<_, _>>()?,
-        },
+        summary,
         contracts: CommonContracts {
             verification: verification(&zones, proofs, template, python),
             environment: environment(base),
@@ -395,6 +397,23 @@ pub(super) fn blueprint(answer: &str, base: &Base<'_>) -> Result<Blueprint, Malf
         eta: eta("blueprint", None),
         applied_skills: Vec::new(),
     })
+}
+
+/// The planner is asked to say in the person's words that the result is a Python program,
+/// since the checks run nothing else. This section is there whether it did or not: that a
+/// design names Python says nothing about what it builds. A sentence of the manager's own
+/// would need a message key.
+fn say_python(design: &mut FreeDesign) {
+    let own = |text| DisplayText::new(text, TextOrigin::Engine);
+    let notice = FreeSection {
+        title: own("Python"),
+        body: own("python -m pytest"),
+    };
+    // A redraft may copy the one before.
+    design
+        .sections
+        .retain(|s| s.title.text != notice.title.text || s.body.text != notice.body.text);
+    design.sections.push(notice);
 }
 
 /// The design shown when no draft could be read: the goal's own words and one zone. A person

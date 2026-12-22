@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 
 use super::attempt::{INFRA_LIMIT, actual_size, goal_inputs};
 use super::engine::{Engine, Error, LOCK, Result, event, key, last_success, state, test_ids};
+use super::handoff::{Failed, Handoff, RECHECK};
 use super::holds::{hold, reset_answered, strike};
 use super::ports::{Check, CheckResult};
 use super::{commit, rules};
@@ -496,6 +497,8 @@ impl Engine<'_> {
             test_ids: &ids,
             required_test_ids: test_ids(c),
         };
+        // Stage and failure count, when the local executable stages ran.
+        let mut ran = None;
         let check = if let Some(local) = self.local {
             let place = local
                 .place
@@ -531,6 +534,7 @@ impl Engine<'_> {
                 return Ok(false);
             }
             let report = outcome.expect("checked above");
+            ran = Some((report.stage, report.failures));
             if let Some(from_attempt) = reused {
                 // merging.py `_on_recheck_reused`: the same inputs passed
                 // before, so this recheck did not run them again (DN-13).
@@ -569,20 +573,24 @@ impl Engine<'_> {
         };
         match check {
             CheckResult::CardProblem(s) => {
-                return self.merge_failed(c, row, cards, &s, Failure::Hold(HoldKind::CardProblem));
+                let h = self.recheck_handoff(c, cand, "card_or_test", ran, &s)?;
+                let hold = Failure::Hold(HoldKind::CardProblem);
+                return self.merge_failed_with(c, row, cards, &s, hold, h);
             }
-            CheckResult::Infra(s) => return self.merge_infra(c, row, cards, &s),
+            CheckResult::Infra(s) => {
+                let h = self.recheck_handoff(c, cand, "environment", ran, &s)?;
+                return self.merge_infra_with(c, row, cards, &s, h);
+            }
             CheckResult::Fail(s) if cand.empty() => {
-                return self.merge_failed(
-                    c,
-                    row,
-                    cards,
-                    &format!("main failed recheck: {s}"),
-                    Failure::Hold(HoldKind::CardProblem),
-                );
+                // Main already holds this change and fails: not this change's defect.
+                let why = format!("main failed recheck: {s}");
+                let h = self.recheck_handoff(c, cand, "card_or_test", ran, &why)?;
+                let hold = Failure::Hold(HoldKind::CardProblem);
+                return self.merge_failed_with(c, row, cards, &why, hold, h);
             }
             CheckResult::Fail(s) => {
-                return self.merge_failed(c, row, cards, &s, Failure::Strike(None));
+                let h = self.recheck_handoff(c, cand, "implementation", ran, &s)?;
+                return self.merge_failed_with(c, row, cards, &s, Failure::Strike(None), h);
             }
             CheckResult::Pass => {}
         }
@@ -704,12 +712,60 @@ impl Engine<'_> {
         Ok(true)
     }
 
+    /// What the next worker reads about a failed re-check. Read git before the
+    /// transaction that ends the merge.
+    fn recheck_handoff(
+        &self,
+        c: &Card,
+        cand: &Candidate,
+        cause: &str,
+        ran: Option<(&str, usize)>,
+        detail: &str,
+    ) -> Result<Option<Handoff>> {
+        let Some(id) = cand.attempt_id.as_deref() else {
+            return Ok(None);
+        };
+        let Some(a) = read::list_attempts_for_card(self.conn, &c.id)?
+            .into_iter()
+            .find(|a| a.id == id)
+        else {
+            return Ok(None);
+        };
+        let mut h = self.handoff(c, &a, "recheck_failed")?;
+        let prev = read::kv_get(self.conn, &key(c, "handoff"))?;
+        h.failed(
+            &Failed {
+                at: RECHECK,
+                cause,
+                stage: ran.map(|r| r.0),
+                failures: ran.map_or(0, |r| r.1),
+                detail,
+                tree: a.result_tree.as_deref(),
+            },
+            prev.as_ref(),
+        );
+        h.report(&redact(detail));
+        Ok(Some(h))
+    }
+
     fn merge_infra(
         &mut self,
         c: &Card,
         row: &MergeRow,
         cards: &[Card],
         reason: &str,
+    ) -> Result<bool> {
+        self.merge_infra_with(c, row, cards, reason, None)
+    }
+
+    /// `merge_infra`, leaving `handoff` once the retries are used up.
+    fn merge_infra_with(
+        &mut self,
+        c: &Card,
+        row: &MergeRow,
+        cards: &[Card],
+        reason: &str,
+        handoff: Option<Handoff>,
     ) -> Result<bool> {
         let k = key(c, "infra_streak");
         let n = read::kv_get(self.conn, &k)?
@@ -718,7 +774,8 @@ impl Engine<'_> {
             .min(5) as u32
             + 1;
         if n >= INFRA_LIMIT {
-            return self.merge_failed(c, row, cards, reason, Failure::Hold(HoldKind::Infra));
+            let hold = Failure::Hold(HoldKind::Infra);
+            return self.merge_failed_with(c, row, cards, reason, hold, handoff);
         }
         let now = self.now();
         write(self.conn, |tx| {
@@ -739,6 +796,18 @@ impl Engine<'_> {
         why: &str,
         action: Failure<'_>,
     ) -> Result<bool> {
+        self.merge_failed_with(c, row, cards, why, action, None)
+    }
+
+    fn merge_failed_with(
+        &mut self,
+        c: &Card,
+        row: &MergeRow,
+        cards: &[Card],
+        why: &str,
+        action: Failure<'_>,
+        handoff: Option<Handoff>,
+    ) -> Result<bool> {
         let action = match action {
             Failure::Strike(_) if c.spec.end_to_end => Failure::Hold(HoldKind::CardProblem),
             other => other,
@@ -749,6 +818,9 @@ impl Engine<'_> {
         let now = self.now();
         write(self.conn, |tx| {
             failed(tx, row, why, now)?;
+            if let Some(handoff) = handoff {
+                handoff.save(tx, why, now)?;
+            }
             match action {
                 Failure::Hold(kind) => hold(tx, c, kind, why, fp.as_ref(), None, now),
                 Failure::Strike(id) => {
@@ -875,6 +947,10 @@ impl Engine<'_> {
             return Ok(false);
         }
         let goals = unbriefed_goals(self.conn, self.repo)?;
+        if goals.is_empty() {
+            return Ok(false);
+        }
+        let share_target = super::apply::verify_share_target(self.conn);
         let mut changed = false;
         for goal_id in goals
             .iter()
@@ -886,7 +962,7 @@ impl Engine<'_> {
             match crate::uxview::briefing::generate_goal_done_briefing(
                 self.conn,
                 goal_id,
-                crate::uxview::briefing::DEFAULT_VERIFY_SHARE_TARGET,
+                share_target,
                 now,
             ) {
                 Ok(briefing) => changed |= briefing.is_some(),

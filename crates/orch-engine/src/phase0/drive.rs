@@ -136,6 +136,15 @@ fn countdown_in(
     v4::upsert_phase0_session(tx, &row)
 }
 
+fn revised_key(goal_id: &str) -> String {
+    format!("goal:{goal_id}:design_revised")
+}
+
+/// The design version a person first asked to have changed. Later versions hold that change.
+pub(crate) fn revised_design(conn: &Connection, goal_id: &str) -> Result<Option<i64>, StoreError> {
+    Ok(read::kv_get(conn, &revised_key(goal_id))?.and_then(|v| v.as_i64()))
+}
+
 /// `blueprint_revise`: have the design made again with `text` (§25.2). The version on the
 /// screen stays until the next one is ready.
 ///
@@ -162,6 +171,12 @@ pub(crate) fn revise_blueprint(
     orch_store::write(conn, |tx| {
         in_phase(tx, goal_id, &["blueprint"])?;
         countdown_in(tx, goal_id, None, now)?;
+        let key = revised_key(goal_id);
+        if read::kv_get(tx, &key)?.is_none()
+            && let Some(shown) = v4::latest_blueprint(tx, goal_id)?
+        {
+            kv_set(tx, &key, &shown.version.into(), now)?;
+        }
         let drive = Drive {
             ask: Some(ask),
             ..Drive::new(Step::Blueprint)

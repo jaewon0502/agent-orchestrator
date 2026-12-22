@@ -827,10 +827,11 @@ impl<'a, P: Pool> Resident<'a, P> {
                 humans.facts.restarted_goals.clear();
                 if wrote && orch_store::user_version(&self.conn).unwrap_or(0) >= 4 {
                     let since_at = (now - 86_400.0).max(0.0);
+                    let share_target = crate::manager::apply::verify_share_target(&self.conn);
                     let _ = crate::uxview::briefing::generate_away_briefing(
                         &mut self.conn,
                         since_at,
-                        crate::uxview::briefing::DEFAULT_VERIFY_SHARE_TARGET,
+                        share_target,
                         now,
                     );
                 }
@@ -2596,6 +2597,49 @@ pub(super) mod tests {
                     .iter()
                     .any(|l| l.text.contains("hello from resident worker")))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn the_away_briefing_after_a_lost_lease_keeps_the_applied_verify_share_target() -> Test {
+        for (share, target) in [(None, 0.7), (Some("0.57"), 0.57)] {
+            let tmp = tempfile::tempdir()?;
+            let (paths, mut db) = startable(tmp.path())?;
+            if let Some(share) = share {
+                let policy =
+                    apply::tests::folder("[hosts.mac]\nkind = 'mac'\n", apply::tests::ROUTES);
+                fs::write(
+                    policy.path().join("policy.toml"),
+                    format!("[quality]\nverify_share_target = {share}\n"),
+                )?;
+                let plan = apply::plan(&db, policy.path())?;
+                apply::apply(&mut db, policy.path(), &plan.hash, 2.0)?;
+            }
+            // A new hold gives the briefing something to tell.
+            card(&mut db, "C00003", "held", 2.0)?;
+            let python = PathBuf::from("/usr/bin/python3");
+            let mut measure = roomy;
+            let mut resident =
+                Resident::open(&paths, "R1", &python, Seats::default(), &mut measure, &At)?;
+            resident.serve_humans(ServerOptions::new(Arc::new(|_| {
+                crate::human::server::PeerContext::new(
+                    None,
+                    crate::peercheck::PeerVerdict {
+                        level: crate::peercheck::PeerLevel::Operate,
+                        reasons: Vec::new(),
+                        agent: None,
+                    },
+                )
+            })))?;
+            assert!(resident.sync_lease_state(orch_contract::LeaseState::Lost)?);
+            let payload: String =
+                resident
+                    .conn
+                    .query_row("SELECT payload_json FROM briefings", [], |r| r.get(0))?;
+            let payload: serde_json::Value = serde_json::from_str(&payload)?;
+            assert_eq!(payload["scope"], "away");
+            assert_eq!(payload["verify_share"]["target"], target);
+        }
         Ok(())
     }
 

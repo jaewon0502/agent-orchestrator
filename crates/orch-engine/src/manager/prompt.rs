@@ -16,7 +16,8 @@ use crate::protected::glob_covers;
 use crate::pystr::{py_rstrip, py_strip};
 use crate::redact::redact;
 
-const GOAL_MAX_CHARS: usize = 4000;
+/// Holds the whole brief of [`super::planning::goal_brief`], so it is not cut a second time.
+const GOAL_MAX_CHARS: usize = super::planning::BRIEF_MAX;
 const HANDOFF_MAX_CHARS: usize = 12000;
 const SEED_RESET_LISTED: usize = 20;
 const SEED_RESET_PATH_MAX_CHARS: usize = 300;
@@ -206,6 +207,8 @@ pub(super) fn render(job: &Work<'_>, seed_reset: &[String]) -> String {
             plain(&spec.title)
         ),
         format!("\nGoal {}", card.goal_id),
+        "The goal covers every card. Do this card's part and keep its other requirements intact."
+            .into(),
         cut(py_strip(&plain(job.goal_prompt)), GOAL_MAX_CHARS),
         "\nTask".into(),
         py_strip(&plain(&spec.instructions)).into(),

@@ -161,7 +161,8 @@ fn write_control_folder(dir: &Path) {
         [harness.codex.writer]\nmodel = 'test-model'\nvendor = 'openai'\n\
         [harness.claude.critic]\nmodel = 'critic-model'\nvendor = 'anthropic'\n\
         [harness.agy.other]\nmodel = 'other-model'\nvendor = 'google'\n";
-    let policy = "[run]\nmode = \"foreground\"\n[quota]\nhuman_reserve_pct = 20\n";
+    let policy = "[run]\nmode = \"foreground\"\n[quota]\nhuman_reserve_pct = 20\n\
+        [quality]\nverify_share_target = 0.57\n";
     for (name, text) in [
         ("routes.toml", routes),
         ("aliases.toml", aliases),
@@ -1083,6 +1084,11 @@ fn full_2alpha_mvp_flow_screen0_to_screen5_proof_landing_undo_hold_settings_doct
     let brief = link.briefing(&brief_id).unwrap();
     assert_eq!(brief.goal_id.as_deref(), Some(goal_id.as_str()));
     assert_eq!(brief.stats.cards_done, 1);
+    // The stored target is the applied policy's, as the snapshot shows it, not the default.
+    assert_eq!(brief.verify_share.target, 0.57);
+    let shown = link.snapshot().unwrap();
+    let goal = shown.goals.iter().find(|g| g.goal_id == goal_id).unwrap();
+    assert_eq!(goal.verify_share.target, 0.57);
     assert_eq!(
         link.act(&plain_req(
             "e2e-brief-read",
