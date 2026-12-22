@@ -1290,3 +1290,159 @@ fn landing_confirm_handles_local_source_commits_and_rejects_unrelated_history() 
     assert_eq!(resp3.status, ActionStatus::Rejected);
     assert!(resp3.challenge.is_none());
 }
+
+/// Append `n` empty commits to `branch` in `dir` only, as a `git pull` of upstream work that
+/// the canonical repository (fetched from the source once, at registration) never sees.
+fn add_source_only_commits(dir: &Path, branch: &str, n: usize) {
+    use std::io::Write as _;
+    let tip = run_git(dir, &["rev-parse", &format!("refs/heads/{branch}")]);
+    let mut stream = String::new();
+    for i in 1..=n {
+        let msg = format!("upstream commit {i}\n");
+        stream.push_str(&format!(
+            "commit refs/heads/{branch}\ncommitter Upstream <up@example.com> {} +0000\ndata {}\n{msg}",
+            1_700_000_000 + i,
+            msg.len()
+        ));
+        if i == 1 {
+            stream.push_str(&format!("from {tip}\n"));
+        }
+        stream.push('\n');
+    }
+    let mut cmd = Command::new("git");
+    for (k, _) in std::env::vars_os() {
+        if k.to_str().is_some_and(|s| s.starts_with("GIT_")) {
+            cmd.env_remove(k);
+        }
+    }
+    let mut child = cmd
+        .current_dir(dir)
+        .args(["fast-import", "--quiet"])
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(stream.as_bytes())
+        .unwrap();
+    assert!(child.wait().unwrap().success());
+}
+
+/// Source-only commits on the person's default branch since registration.
+const UPSTREAM_COMMITS: usize = 600;
+
+#[test]
+fn landing_confirm_still_offers_a_landing_after_the_source_pulled_many_commits() {
+    use orch_engine::manager::landing::{LandingOutcome, LandingRequest, land};
+    use orch_engine::phase0::folder::FolderGuard;
+
+    let repo_holder = Arc::new(Mutex::new((PathBuf::new(), PathBuf::new(), String::new())));
+    let holder_setup = Arc::clone(&repo_holder);
+    let engine = LiveEngine::start("land-many", RunMode::Unattended, move |conn, repos| {
+        let (src, can, sha) = setup_source_and_canonical_repos_with_branch(repos, "trunk", 2);
+        add_source_only_commits(&src, "trunk", UPSTREAM_COMMITS);
+        *holder_setup.lock().unwrap() = (src.clone(), can.clone(), sha);
+        orch_store::write(conn, |tx| {
+            tx.execute(
+                "INSERT INTO repos (id, source_path, canonical_path, default_branch, created_at) \
+                 VALUES ('R1', ?1, ?2, 'trunk', ?3)",
+                (src.to_str().unwrap(), can.to_str().unwrap(), NOW - 500.0),
+            )?;
+            for gid in ["G1", "G2"] {
+                orch_store::work::insert_goal(
+                    tx,
+                    &orch_store::work::NewGoal {
+                        id: gid,
+                        repo_id: "R1",
+                        prompt: "many upstream commits",
+                        state: "done",
+                        milestone: Some("M1"),
+                        allowed_effects: &[],
+                        created_at: Some(NOW - 400.0),
+                    },
+                    NOW - 400.0,
+                )?;
+                orch_store::v4::set_goal_phase(tx, gid, "briefing", NOW - 100.0)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    });
+    let (src_repo, can_repo, canonical_sha) = repo_holder.lock().unwrap().clone();
+    let trunk_before = run_git(&src_repo, &["rev-parse", "refs/heads/trunk"]);
+
+    // land() itself has no trouble: it builds a fresh `orch/G2` from canonical main.
+    let guard = FolderGuard::default();
+    let landed = land(&LandingRequest {
+        goal_id: "G2",
+        canonical_repo: &can_repo,
+        source_repo: &src_repo,
+        default_branch: "trunk",
+        target: LandingTarget::Branch,
+        last_landed_branch_sha: None,
+        guard: &guard,
+    })
+    .unwrap();
+    assert!(
+        matches!(landed, LandingOutcome::Landed { .. }),
+        "{landed:?}"
+    );
+    assert_eq!(
+        run_git(&src_repo, &["rev-parse", "refs/heads/orch/G2"]),
+        canonical_sha
+    );
+
+    // The same branch landing chosen on the screen must reach its confirm modal.
+    let mut screen = engine.connect();
+    let g1_ver = screen
+        .snapshot()
+        .unwrap()
+        .todo
+        .fyi
+        .iter()
+        .find(|i| i.item_id == "landing_pending:G1")
+        .unwrap()
+        .version;
+    let resp = screen
+        .act(&ActionRequest {
+            request_id: "land-many-g1".into(),
+            action: orch_contract::ActionKind::LandingApply,
+            item_id: Some("landing_pending:G1".into()),
+            target: Some(TargetRef::new(Kind::Goal, "G1").unwrap()),
+            params: ActionParams::LandingApply {
+                goal_id: "G1".into(),
+                target: LandingTarget::Branch,
+            },
+            expect: Expect {
+                snapshot_seq: Some(screen.snapshot().unwrap().seq),
+                item_version: Some(g1_ver),
+                blueprint: None,
+                merge_id: None,
+            },
+        })
+        .unwrap();
+    assert_eq!(
+        resp.status,
+        ActionStatus::NeedsConfirm,
+        "branch landing refused after {UPSTREAM_COMMITS} source-only commits: {resp:?}"
+    );
+    let ch = resp.challenge.expect("expected branch challenge");
+    assert_eq!(ch.op_label.key, MessageKey::ConfirmLandingBranch);
+    assert_eq!(
+        screen
+            .confirm(&ch.challenge_id, "land-many-g1-ok".into(), NOW + 5.0)
+            .unwrap()
+            .status,
+        ActionStatus::Done
+    );
+    assert_eq!(
+        run_git(&src_repo, &["rev-parse", "refs/heads/orch/G1"]),
+        canonical_sha
+    );
+    assert_eq!(
+        run_git(&src_repo, &["rev-parse", "refs/heads/trunk"]),
+        trunk_before
+    );
+}
