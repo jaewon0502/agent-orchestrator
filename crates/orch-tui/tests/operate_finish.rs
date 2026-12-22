@@ -12,6 +12,7 @@ use orch_contract::{
 use orch_mock::{MockEngine, scenario_dir};
 use orch_tui::{
     i18n::ScreenText as T,
+    interaction::terminal::CopyRoute,
     link::{EngineLink, LinkAccess},
     maedeup::operate::Operate,
 };
@@ -99,7 +100,11 @@ impl EngineClient for Client {
     }
 }
 
+type Seen = Arc<Mutex<Vec<String>>>;
+
 struct Rig {
+    copied: Seen,
+    viewed: Seen,
     screen: Operate,
     mock: Arc<Mutex<MockEngine>>,
     wire: Arc<Wire>,
@@ -133,7 +138,7 @@ impl Rig {
         wire.level.store(level, SeqCst);
         let shared = (Arc::clone(&mock), Arc::clone(&wire));
         let now = Instant::now();
-        let screen = Operate::new(
+        let mut screen = Operate::new(
             move || {
                 let client = Client {
                     mock: Arc::clone(&shared.0),
@@ -150,7 +155,21 @@ impl Rig {
             },
             now,
         );
+        // No test touches the clipboard or starts a program of the person running it.
+        let (copied, viewed) = <(Seen, Seen)>::default();
+        let (copies, views) = (Arc::clone(&copied), Arc::clone(&viewed));
+        screen.set_copier(move |text| {
+            copies.lock().unwrap().push(text.to_owned());
+            CopyRoute::Pbcopy
+        });
+        screen.set_viewer(move |path| {
+            views.lock().unwrap().push(path.display().to_string());
+            true
+        });
+        screen.set_state_dir("/work/orch-state".into());
         let mut rig = Self {
+            copied,
+            viewed,
             screen,
             mock,
             wire,
@@ -785,5 +804,47 @@ fn only_what_the_engine_gave_as_a_command_or_an_address_can_be_copied() {
     assert_eq!(r.screen.notice(), None);
     r.key('1');
     assert_eq!(r.screen.notice(), Some(T::Copied));
+    assert_eq!(*r.copied.lock().unwrap(), [command]);
     assert!(r.sent().is_empty(), "copying asks nothing of the engine");
+}
+
+#[test]
+fn a_screenshot_is_asked_for_once_by_its_id() {
+    let mut r = Rig::open("s5_proof_web");
+    r.key('o');
+    r.key('o');
+    r.idle();
+    assert_eq!(r.screen.notice(), Some(T::PictureOpened));
+    let sent = r.sent();
+    assert_eq!(sent.len(), 1);
+    let ActionParams::ProofOpen { artifact_id } = &sent[0].params else {
+        panic!("{sent:?}");
+    };
+    assert_eq!(artifact_id, "pa-31");
+    let file = "/work/orch-state/proofs/G3/map-filter-detail.png";
+    assert_eq!(*r.viewed.lock().unwrap(), [file]);
+
+    // The chart below it is text: it is read here and never handed to a program.
+    r.press(KeyCode::Down);
+    r.key('o');
+    r.until("the chart", |_, shown| shown.contains("stateDiagram-v2"));
+    assert_eq!((r.sent().len(), r.viewed.lock().unwrap().len()), (1, 1));
+}
+
+#[test]
+fn an_engine_that_does_not_open_screenshots_refuses_and_nothing_opens() {
+    // The engine of main answers like this until it carries out the action.
+    let mut data = scenario("s5_proof_web");
+    data["responses"] = json!([{
+        "match": {"action": "proof_open"},
+        "response": {"request_id": "", "status": "rejected",
+            "error": {"code": "refused", "message": {"key": "error.refused"}}},
+    }]);
+    let mut r = Rig::start(&data, OPERATE);
+    r.key('o');
+    r.idle();
+    assert_eq!(r.screen.notice(), Some(T::Rejected));
+    assert_eq!(r.kinds(), [ActionKind::ProofOpen]);
+    assert!(r.viewed.lock().unwrap().is_empty());
+    assert!(r.screen.connected());
 }
