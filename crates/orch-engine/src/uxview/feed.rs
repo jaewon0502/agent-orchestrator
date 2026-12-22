@@ -22,6 +22,7 @@ use orch_store::{Connection, StoreError};
 
 use super::diff::{Unsent, diff};
 use super::{EngineFacts, SnapshotError, TodoVersions, day_start, explained};
+use crate::manager::stall;
 
 /// §27.6: the events the engine keeps for a screen catching up; one further behind resyncs.
 pub const RING: usize = 1_000;
@@ -82,6 +83,8 @@ pub struct Feed {
     ring: VecDeque<UxEvent>,
     seen: Seen,
     quota_deadline: Option<QuotaDeadline>,
+    /// When a card's reason changes with nothing written ([`stall::next_retry`]).
+    retry_deadline: Option<f64>,
     last_checked_at: f64,
     /// Ephemeral live banners emitted via [`Feed::emit`] (e.g. feedback receipts), kept separate
     /// from DB-derived banners such as unread briefings so DB updates still clear briefing banners.
@@ -141,12 +144,14 @@ impl Feed {
         let mut current = build(conn, &first, now, &mut versions)?;
         prune_expired_banners(&mut current, now);
         let quota_deadline = next_quota_deadline(conn, facts, &current.limits, now)?;
+        let retry_deadline = stall::next_retry(conn, now)?;
         Ok(Self {
             current,
             versions,
             ring: VecDeque::new(),
             seen,
             quota_deadline,
+            retry_deadline,
             last_checked_at: now,
             live_banners: Vec::new(),
         })
@@ -189,7 +194,8 @@ impl Feed {
         now: f64,
     ) -> Result<usize, SnapshotError> {
         let seen = Seen::of(conn, facts, now)?;
-        if seen == self.seen && !self.quota_due(facts, now) {
+        let retry_due = self.retry_deadline.is_some_and(|at| now >= at);
+        if seen == self.seen && !self.quota_due(facts, now) && !retry_due {
             return Ok(0);
         }
         let mut facts_seq = facts.clone();
@@ -214,6 +220,7 @@ impl Feed {
                 .and_then(|c| c.activity.clone());
         }
         let quota_deadline = next_quota_deadline(conn, facts, &next.limits, now)?;
+        let retry_deadline = stall::next_retry(conn, now)?;
         let bodies = diff(&self.current, &next);
         let mut seq = self.current.seq;
         let mut stamp = |body| {
@@ -231,6 +238,7 @@ impl Feed {
         };
         self.seen = seen;
         self.quota_deadline = quota_deadline;
+        self.retry_deadline = retry_deadline;
         self.last_checked_at = now;
         if events.is_empty() {
             return Ok(0);

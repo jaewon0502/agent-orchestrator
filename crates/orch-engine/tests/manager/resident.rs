@@ -4232,6 +4232,8 @@ fn a_judging_card_without_a_verifier_it_can_use_says_why() {
 
     // The one verifier is set aside for a while.
     let until = Fixed.now() + 900.;
+    let next = orch_engine::manager::stall::next_retry(&f.conn, Fixed.now()).unwrap();
+    assert_eq!(next, Some(until));
     assert_eq!(
         reason(&f, CARD, Fixed.now()),
         format!("environment:retry_at {until:.0}")

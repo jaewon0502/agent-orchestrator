@@ -5,7 +5,7 @@
 //! that explains nothing: the manager takes such a card on at a next step, so with nothing
 //! running, a card that stays in it has stalled unexplained.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use orch_store::read::{self, CardFilter, CardRow, StopRow};
 use orch_store::routes::Unavailable;
@@ -111,6 +111,27 @@ impl Stall {
 pub struct Stalled {
     pub why: Stall,
     pub since: f64,
+}
+
+/// The next time a reason changes with nothing written: a card's back-off or a verifier's
+/// exclusion running out.
+///
+/// # Errors
+/// A database failure.
+pub fn next_retry(conn: &Connection, now: f64) -> Result<Option<f64>, StoreError> {
+    let mut stmt = conn.prepare("SELECT not_before, judge_excluded FROM card_retry")?;
+    let mut rows = stmt.query([])?;
+    let mut next: Option<f64> = None;
+    while let Some(row) = rows.next()? {
+        let excluded: String = row.get(1)?;
+        let excluded: BTreeMap<String, f64> = serde_json::from_str(&excluded).unwrap_or_default();
+        next = std::iter::once(row.get(0)?)
+            .chain(excluded.into_values())
+            .chain(next)
+            .filter(|at| *at > now)
+            .reduce(f64::min);
+    }
+    Ok(next)
 }
 
 struct World<'a> {
