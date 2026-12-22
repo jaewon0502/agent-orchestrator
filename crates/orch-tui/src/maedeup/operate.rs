@@ -8,13 +8,18 @@ mod draw;
 mod finish;
 mod intake;
 mod page;
+mod picture;
 mod running;
 
 use super::{Maedeup, Page as HomePage, mapping, terminal::Options};
 use crate::{
     i18n::ScreenText as T,
     input::dubeolsik,
-    interaction::{editor::Editor, paste},
+    interaction::{
+        editor::Editor,
+        paste,
+        terminal::{self, CopyRoute},
+    },
     link::{Diagnosis, ForegroundFrame, ForegroundWatch, LinkError},
 };
 use orch_contract::{
@@ -30,6 +35,7 @@ use std::{
     cell::{Cell, RefCell},
     hash::{BuildHasher, RandomState},
     io,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         mpsc::{self, Receiver, TryRecvError},
@@ -44,6 +50,7 @@ const SETTLE: Duration = Duration::from_millis(750);
 const RETRY: Duration = Duration::from_secs(1);
 
 use page::{Found, Look, Module, Request, Step, View};
+use picture::{Picture, Viewer};
 
 type Connect = Arc<dyn Fn() -> Result<ForegroundWatch, LinkError> + Send + Sync>;
 type Answer = Receiver<Result<ActionResponse, LinkError>>;
@@ -177,7 +184,8 @@ pub struct Operate {
     opened_once: bool,
     row: usize,
     /// The item a page module opened, and the row to return to.
-    open: Option<(String, usize)>,
+    /// The opened items, the shown one last, with the rows they were opened from.
+    open: Vec<(String, usize)>,
     fetch: Option<Fetch>,
     /// What the engine returned with the last accepted request of this page.
     result: Option<ActionResult>,
@@ -203,6 +211,10 @@ pub struct Operate {
     stop: Option<Answer>,
     /// An accepted request whose effect has not reached the feed yet.
     settling: Option<(String, Content)>,
+    state_dir: Option<PathBuf>,
+    copier: Box<dyn FnMut(&str) -> CopyRoute>,
+    viewer: Viewer,
+    picture: Option<Picture>,
     refusals: Vec<Violation>,
     notice: Option<Notice>,
 }
@@ -266,6 +278,15 @@ fn waits(s: &Phase0Session) -> Option<T> {
     }
 }
 
+/// The page to offer first: a question to the person, then results to read.
+fn first_page(pages: &[(String, Option<T>)]) -> Option<&(String, Option<T>)> {
+    let asks = |why: Option<T>| why.is_some_and(|w| w != T::WaitFinish);
+    let question = pages.iter().find(|(_, why)| asks(*why));
+    question
+        .or_else(|| pages.iter().find(|(_, why)| why.is_some()))
+        .or(pages.first())
+}
+
 /// The failure menu's actions that need nothing but the goal.
 fn menu_params(action: ActionKind) -> Option<P> {
     Some(match action {
@@ -302,7 +323,7 @@ impl Operate {
             goal_page: false,
             opened_once: false,
             row: 0,
-            open: None,
+            open: Vec::new(),
             fetch: None,
             result: None,
             modules: page::module,
@@ -320,6 +341,11 @@ impl Operate {
             sent: None,
             stop: None,
             settling: None,
+            state_dir: None,
+            // The screen does not know whether this terminal takes OSC 52.
+            copier: Box::new(|text| terminal::copy(text, false)),
+            viewer: Arc::new(picture::open),
+            picture: None,
             refusals: Vec::new(),
             notice: None,
         }
@@ -335,6 +361,22 @@ impl Operate {
         self.notice.as_ref().map(|n| n.text)
     }
 
+    /// Where the engine keeps its files. Without it no screenshot opens.
+    pub fn set_state_dir(&mut self, dir: PathBuf) {
+        self.state_dir = Some(dir);
+    }
+
+    /// Replace the clipboard, for a test.
+    pub fn set_copier(&mut self, copier: impl FnMut(&str) -> CopyRoute + 'static) {
+        self.copier = Box::new(copier);
+    }
+
+    /// Replace the program that shows a screenshot, for a test. It runs on its own thread and
+    /// tells whether the picture was shown.
+    pub fn set_viewer(&mut self, viewer: impl Fn(&Path) -> bool + Send + Sync + 'static) {
+        self.viewer = Arc::new(viewer);
+    }
+
     /// The goal on the goal page.
     pub fn open_goal(&self) -> Option<&str> {
         self.goal.as_deref().filter(|_| self.goal_page)
@@ -342,7 +384,10 @@ impl Operate {
 
     /// Whether an answer or a new state is still awaited.
     pub fn busy(&self) -> bool {
-        self.sent.is_some() || self.settling.is_some() || self.started.is_some()
+        self.sent.is_some()
+            || self.settling.is_some()
+            || self.started.is_some()
+            || self.picture.is_some()
     }
 
     pub fn connected(&self) -> bool {
@@ -382,12 +427,13 @@ impl Operate {
             row: self.row,
             open: self
                 .open
-                .as_ref()
+                .last()
                 .filter(|_| current)
                 .map(|(id, _)| id.as_str()),
             found: answer.and_then(|a| a.as_ref().ok()),
             failed: matches!(answer, Some(Err(()))),
             result: self.result.as_ref().filter(|_| current),
+            feedback: self.frame.as_ref().map_or(&[], ForegroundFrame::feedback),
         };
         (module.claims)(&view).map(|_| (module, view))
     }
@@ -459,6 +505,7 @@ impl Operate {
     /// Take in answers, then the newest frame. Call it before each drawing.
     pub fn update(&mut self, now: Instant) {
         self.receive(now);
+        self.show_picture();
         self.follow(now);
         self.look_up(now);
     }
@@ -619,7 +666,7 @@ impl Operate {
         }
         // A lost connection has no phase to compare; the same goal comes back as it was.
         if phase.is_some() && phase != self.phase() {
-            self.open = None;
+            self.open.clear();
         }
         let after = self.subject();
         if asks.is_some() {
@@ -665,7 +712,11 @@ impl Operate {
                 return self.compose.is_some();
             }
             if let Purpose::Page { about, .. } = &draft.purpose {
-                return self.goal.as_ref() == Some(&draft.goal) && *about == self.current();
+                return self.goal.as_ref() == Some(&draft.goal)
+                    && match about {
+                        Some(_) => *about == self.current(),
+                        None => self.page().is_some(),
+                    };
             }
             self.session().is_some_and(|s| {
                 s.goal_id == draft.goal
@@ -732,14 +783,16 @@ impl Operate {
                 }
                 self.tell(T::Done);
                 self.result = response.result;
-                // The effect can arrive before this answer or after it.
                 if let (Some(ActionResult::Goal { goal_id }), true) =
                     (&self.result, self.compose.is_some())
                 {
                     self.started = Some(goal_id.clone());
                     self.show_started(now);
                 }
-                if response.status == ActionStatus::Accepted || sent.settles {
+                // The effect can arrive before this answer or after it. A receipt is told apart
+                // from its effect: the page goes on, and shows the outcome when it comes.
+                let waits = response.status == ActionStatus::Accepted && response.receipt.is_none();
+                if waits || sent.settles {
                     let current = self.snapshot().and_then(|s| self.content(s, &sent.goal));
                     self.settling = sent
                         .before
@@ -943,8 +996,8 @@ impl Operate {
                 self.repaint(now);
             }
             Char('g') if self.answering() => self.leave_page(now),
-            Esc if self.open.is_some() => {
-                self.row = self.open.take().map_or(0, |(_, row)| row);
+            Esc if !self.open.is_empty() => {
+                self.row = self.open.pop().map_or(0, |(_, row)| row);
                 self.result = None;
                 self.scroll.set(0);
                 self.refusals.clear();
@@ -990,8 +1043,7 @@ impl Operate {
 
     fn open_page(&mut self, now: Instant) {
         let pages = self.pages();
-        let chosen = pages.iter().find(|(_, why)| why.is_some());
-        if let Some((goal, _)) = chosen.or(pages.first()).cloned() {
+        if let Some((goal, _)) = first_page(&pages).cloned() {
             self.show(goal, now);
         }
     }
@@ -1002,7 +1054,7 @@ impl Operate {
         self.row = 0;
         self.at_input = false;
         self.picking = false;
-        self.open = None;
+        self.open.clear();
         self.result = None;
         self.fetch = None;
         self.scroll.set(0);
@@ -1371,6 +1423,22 @@ impl Operate {
         match step {
             Step::Nothing => {}
             Step::Tell(text) => self.tell(text),
+            Step::Copy(text) => {
+                let route = (self.copier)(&text);
+                self.notice = Some(Notice {
+                    text: if route == CopyRoute::Manual {
+                        T::CopyByHand
+                    } else {
+                        T::Copied
+                    },
+                    detail: Some(paste::plain(&text)),
+                });
+            }
+            Step::Picture(bundle, id) => {
+                if self.ready(now) {
+                    self.ask_picture(bundle, id);
+                }
+            }
             Step::Reload => {
                 if let Some(fetch) = &mut self.fetch {
                     fetch.again = true;
@@ -1378,7 +1446,7 @@ impl Operate {
                 self.notice = None;
             }
             Step::Open(id) => {
-                self.open = Some((id, self.row));
+                self.open.push((id, self.row));
                 self.result = None;
                 self.row = 0;
                 self.scroll.set(0);
@@ -1400,8 +1468,9 @@ impl Operate {
                 id,
                 title,
                 one_line,
+                pinned,
             } => {
-                let about = self.current();
+                let about = pinned.then(|| self.current()).flatten();
                 self.write(
                     Purpose::Page {
                         id,
@@ -1532,8 +1601,9 @@ pub fn open(
     if options.dump.is_some() {
         return super::terminal::watch(root, socket, options, false);
     }
-    let observer = super::live::Observer::installation(root, socket.clone());
-    run(
+    let observer = super::live::Observer::installation(root.clone(), socket.clone());
+    run_in(
+        Some(root),
         move || ForegroundWatch::connect_beside(&socket),
         options,
         Some(observer),
@@ -1547,6 +1617,15 @@ pub fn run(
     options: Options,
     observer: Option<super::live::Observer>,
 ) -> io::Result<()> {
+    run_in(None, connect, options, observer)
+}
+
+fn run_in(
+    state_dir: Option<PathBuf>,
+    connect: impl Fn() -> Result<ForegroundWatch, LinkError> + Send + Sync + 'static,
+    options: Options,
+    observer: Option<super::live::Observer>,
+) -> io::Result<()> {
     use super::terminal::Saved;
     use crate::interaction::terminal::Terminal as Modes;
     use ratatui::{Terminal, backend::CrosstermBackend, crossterm::event, layout::Size};
@@ -1555,6 +1634,7 @@ pub fn run(
     let mut feed = observer.map(super::live::Observer::start).transpose()?;
     let start = Instant::now();
     let mut screen = Operate::new(connect, start);
+    screen.state_dir = state_dir;
     screen.home.set_preferences(super::Preferences {
         animate: saved.initial.animate && !options.still,
         ..saved.initial

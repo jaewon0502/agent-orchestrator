@@ -3,6 +3,7 @@
 use super::{
     Operate, Purpose, T,
     attach::Body,
+    first_page,
     intake::{Compose, PLAYBOOKS},
 };
 use crate::{
@@ -642,9 +643,16 @@ impl Operate {
             text.push(span(format!("· {}", T::Offline.text(l)), RED));
         } else {
             let open = self.pages();
-            let first = open.iter().find(|(_, why)| why.is_some()).or(open.first());
-            if let Some((goal, why)) = first {
-                let (why, color) = why.map_or((T::InProgress, TEXT), |w| (w, GOLD));
+            if let Some((goal, why)) = first_page(&open) {
+                // A page that waits for nobody names its stage: a landed goal is not in progress.
+                let stage = || {
+                    let (module, view) = self.view(self.snapshot()?, goal)?;
+                    Some((module.stage)(&view))
+                };
+                let (why, color) = match why {
+                    Some(why) => (*why, GOLD),
+                    None => (stage().unwrap_or(T::InProgress), TEXT),
+                };
                 let more = if open.len() > 1 {
                     format!(" (+{})", open.len() - 1)
                 } else {

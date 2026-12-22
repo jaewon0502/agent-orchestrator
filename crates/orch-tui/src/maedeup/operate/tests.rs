@@ -43,7 +43,15 @@ static STAND_IN: Module = Module {
                 id: "note".into(),
                 title: T::AskRevise,
                 one_line: true,
+                pinned: true,
             },
+            KeyCode::Char('4') => Step::Write {
+                id: "note".into(),
+                title: T::AskFeedback,
+                one_line: true,
+                pinned: false,
+            },
+            KeyCode::Char('5') => Step::Copy("npm run\u{1b}[31m dev".into()),
             KeyCode::Char('r') => Step::Reload,
             _ => Step::Tell(T::Unsupported),
         }
@@ -202,6 +210,12 @@ fn an_item_opens_from_its_row_and_esc_returns_to_it() {
     r.press(KeyCode::Down);
     r.press(KeyCode::Enter);
     assert!(r.draw().contains("item-1"));
+    // An item of that item, and back one step at a time.
+    r.settle();
+    r.press(KeyCode::Enter);
+    assert!(r.draw().contains("item-0"));
+    r.press(KeyCode::Esc);
+    assert!(r.draw().contains("item-1"));
     r.press(KeyCode::Esc);
     assert!(r.draw().contains("open=None"));
     assert_eq!((r.screen.row, r.screen.goal_page), (1, true));
@@ -338,4 +352,127 @@ fn a_choice_of_a_diagnosis_reaches_the_engine_once_and_asks_there() {
     let engine = r.engine.lock().unwrap();
     let sent: Vec<_> = engine.acts.iter().map(ActionRequest::action).collect();
     assert_eq!(sent, [ActionKind::HoldRetryHint, ActionKind::Confirm]);
+}
+
+#[test]
+fn text_about_the_goal_alone_outlives_a_change_of_the_page() {
+    let mut r = Rig::new();
+    r.press(KeyCode::Char('4'));
+    r.press(KeyCode::Char('y'));
+    r.engine.lock().unwrap().answer = json!("second");
+    r.screen.act_on_page(KeyCode::Char('r'), r.now);
+    r.until(|r| r.found() == Some(json!("second")));
+    assert!(r.screen.draft.borrow().is_some());
+    assert_ne!(r.screen.notice(), Some(T::DraftDropped));
+}
+
+#[test]
+fn a_copy_sends_nothing_and_shows_the_text_when_it_fails() {
+    let mut r = Rig::new();
+    for (route, notice) in [
+        (CopyRoute::Pbcopy, T::Copied),
+        (CopyRoute::Manual, T::CopyByHand),
+    ] {
+        let copied = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&copied);
+        r.screen.set_copier(move |text| {
+            seen.lock().unwrap().push(text.to_owned());
+            route
+        });
+        r.press(KeyCode::Char('5'));
+        assert_eq!(copied.lock().unwrap().len(), 1);
+        assert_eq!(r.screen.notice(), Some(notice));
+        assert!(r.draw().contains("npm run dev"));
+    }
+    assert!(!r.screen.busy() && r.texts().is_empty());
+}
+
+static GALLERY: Module = Module {
+    query: |v| {
+        Some(Look::Query(
+            "proof",
+            json!({"target": {"kind": "goal", "id": v.goal.goal_id}}),
+        ))
+    },
+    key: |v, _| {
+        let bundle = v
+            .json()
+            .and_then(|b| serde_json::from_value(b.clone()).ok());
+        Step::Picture(bundle.unwrap(), "pa-31".into())
+    },
+    ..STAND_IN_BASE
+};
+
+#[test]
+fn a_picture_opens_once_and_only_at_the_path_the_engine_confirmed() {
+    for (dir, shows, notice) in [
+        (Some("/work/orch-state"), true, T::PictureOpened),
+        (Some("/work/orch-state"), false, T::PicturePath),
+        // The engine keeps its files elsewhere: its path is not the expected one.
+        (Some("/work/other"), true, T::LoadFailed),
+        (None, true, T::NotNow),
+    ] {
+        let mock = MockEngine::load("s5_proof_web").unwrap();
+        let mut r = Rig::start(mock, |phase| (phase == Phase::Running).then_some(&GALLERY));
+        if let Some(dir) = dir {
+            r.screen.set_state_dir(dir.into());
+        }
+        let opened = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&opened);
+        r.screen.set_viewer(move |path| {
+            seen.lock().unwrap().push(path.to_owned());
+            shows
+        });
+        r.until(|r| r.screen.page().is_some_and(|(_, v)| v.json().is_some()));
+        r.settle();
+        r.press(KeyCode::Char('o'));
+        r.press(KeyCode::Char('o'));
+        r.answered();
+        assert_eq!(r.screen.notice(), Some(notice), "{dir:?} {shows}");
+        let asked = r.engine.lock().unwrap().acts.len();
+        assert_eq!(asked, usize::from(dir.is_some()));
+        let confirmed = dir == Some("/work/orch-state");
+        assert_eq!(opened.lock().unwrap().len(), usize::from(confirmed));
+        if notice == T::PicturePath {
+            assert!(r.draw().contains("/work/orch-state/proofs/G3/"));
+        }
+    }
+}
+
+#[test]
+fn a_question_is_offered_before_results_to_read() {
+    let page = |id: &str, why| (id.to_owned(), why);
+    let all = [
+        page("G1", None),
+        page("G2", Some(T::WaitFinish)),
+        page("G3", Some(T::WaitQuestions)),
+    ];
+    let first = |n: usize| first_page(&all[..n]).map(|(id, _)| id.as_str());
+    assert_eq!(first(3), Some("G3"));
+    assert_eq!(first(2), Some("G2"));
+    assert_eq!(first(1), Some("G1"));
+    assert_eq!(first(0), None);
+}
+
+#[test]
+fn a_receipt_ends_the_wait_for_its_request() {
+    let receipt = json!({"receipt_id": "F12",
+        "message": {"key": "receipt.received", "args": {}, "text_args": {}}});
+    for (receipt, waits) in [(Value::Null, true), (receipt, false)] {
+        let mut r = Rig::new();
+        let (done, reply) = mpsc::channel();
+        r.screen.sent = Some(Sent {
+            reply,
+            goal: r.screen.goal.clone().unwrap(),
+            question: None,
+            from_draft: false,
+            settles: false,
+            before: r.screen.current(),
+        });
+        let response = json!({"request_id": "x", "status": "accepted", "receipt": receipt});
+        done.send(Ok(serde_json::from_value(response).unwrap()))
+            .unwrap();
+        r.draw();
+        assert_eq!(r.screen.busy(), waits);
+    }
 }
