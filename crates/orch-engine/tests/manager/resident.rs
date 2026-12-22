@@ -3787,3 +3787,182 @@ fn a_skipped_cards_dependent_is_held_for_a_person() {
         orch_contract::MessageKey::DiagnosisBlockedMissingSubtask
     );
 }
+
+/// One card in review whose pin can no longer be loaded must not stop the others. Build
+/// SIBLING waits in judging, and the person edits held build C00003 of the same test card so
+/// that the test card's acceptance paths widen: SIBLING's pin then fails to load. Each such
+/// card backs off and is then held, and the independent card C00004 still starts.
+#[test]
+fn a_card_whose_pin_fails_backs_off_alone_and_is_then_held() {
+    struct OnlyTests(usize);
+    impl orch_engine::manager::ports::LiveJudge for OnlyTests {
+        fn try_judge(&mut self, job: Review<'_>, _: &str) -> Result<Verdict, WorkerFailure> {
+            self.0 += 1;
+            if job.card.spec.kind == CardKind::Test {
+                Ok(pass())
+            } else {
+                Err(WorkerFailure::Transient)
+            }
+        }
+    }
+    use super::local_flow::{TEST, pair};
+
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let mut f = pair();
+    orch_store::write(&mut f.conn, |tx| {
+        let mut spec = CardSpec::new("C00003", CardKind::Build, "Extra", "Add extra");
+        spec.size_planned = orch_engine::model::Size::Standard;
+        spec.owns_paths = vec!["extra.py".into()];
+        spec.done_criteria.push(DoneCriterion {
+            runner: "pytest".into(),
+            argv: vec!["pytest".into(), "test_calc.py".into()],
+            expect: Expect {
+                tests_min: 1,
+                failed: 0,
+                skipped: 0,
+            },
+        });
+        spec.acceptance = Some(Acceptance {
+            card: CARD.into(),
+            paths: vec!["test_calc.py".into()],
+            test_ids: vec!["test_calc.py::test_add".into()],
+        });
+        let now = Fixed.now();
+        work::insert_lineage(tx, "L3", "R1", &spec.owns_paths, &[], now)?;
+        work::insert_cards(
+            tx,
+            &[work::NewCard {
+                id: "C00003",
+                goal_id: "G1",
+                repo_id: "R1",
+                lineage_id: "L3",
+                slug: "C00003",
+                kind: kind_str(spec.kind),
+                spec: &spec_to_value(&spec),
+                depends_on: &[],
+                state: "waiting",
+                acceptance_ref: None,
+                acceptance_hashes: &[],
+                hold_reason: None,
+                hold_kind: None,
+                created_at: Some(Fixed.now() + 1.),
+            }],
+            now,
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let clock = Manual(Cell::new(Fixed.now()));
+    let pool = Script::default();
+    let mut judge = OnlyTests(0);
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &clock).unwrap();
+    let tick = |resident: &mut Resident<'_, &Script>, judge: &mut OnlyTests, at: f64| {
+        clock.0.set(at);
+        resident.step(judge)
+    };
+    let mut at = Fixed.now();
+    tick(&mut resident, &mut judge, at).unwrap();
+    assert_eq!(pool.starts.borrow()[0].work().card.id, CARD);
+    pool.finish(
+        0,
+        pool.run(0, &f, Action::Change("test_calc.py", TEST, false)),
+    );
+    for _ in 0..8 {
+        at += 11.;
+        tick(&mut resident, &mut judge, at).unwrap();
+        if pool.starts.borrow().len() == 2 {
+            break;
+        }
+    }
+    assert_eq!(row(&f, CARD).state, "pinned");
+    assert_eq!(pool.starts.borrow()[1].work().card.id, SIBLING);
+    let code = "def add(a, b):\n    return a + b\n";
+    pool.finish(1, pool.run(1, &f, Action::Change("calc.py", code, false)));
+    // SIBLING passes its checks and waits for the verifier; C00003 starts and is blocked.
+    for _ in 0..8 {
+        at += 61.;
+        tick(&mut resident, &mut judge, at).unwrap();
+        if pool.starts.borrow().len() == 3 {
+            break;
+        }
+    }
+    assert_eq!(row(&f, SIBLING).state, "judging");
+    assert_eq!(pool.starts.borrow()[2].work().card.id, "C00003");
+    pool.finish(2, blocked());
+    at += 1.;
+    tick(&mut resident, &mut judge, at).unwrap();
+    assert_eq!(row(&f, "C00003").state, "held");
+    // The person edits the held build's acceptance paths (HoldEditCard).
+    let patch = serde_json::json!({
+        "acceptance": {
+            "card": CARD,
+            "paths": ["test_calc.py", "calc.py"],
+            "test_ids": ["test_calc.py::test_add"],
+        }
+    });
+    let edited =
+        orch_engine::hold_actions::edit_card(&mut f.conn, "C00003", &patch.to_string(), at)
+            .unwrap();
+    assert!(
+        matches!(
+            edited,
+            orch_engine::hold_actions::HoldActionOutcome::Applied { .. }
+        ),
+        "{edited:?}"
+    );
+    orch_store::write(&mut f.conn, |tx| {
+        let mut spec = CardSpec::new("C00004", CardKind::Chore, "Notes", "Write notes");
+        spec.owns_paths = vec!["notes.md".into()];
+        work::insert_lineage(tx, "L4", "R1", &spec.owns_paths, &[], at)?;
+        work::insert_cards(
+            tx,
+            &[work::NewCard {
+                id: "C00004",
+                goal_id: "G1",
+                repo_id: "R1",
+                lineage_id: "L4",
+                slug: "C00004",
+                kind: kind_str(spec.kind),
+                spec: &spec_to_value(&spec),
+                depends_on: &[],
+                state: "waiting",
+                acceptance_ref: None,
+                acceptance_hashes: &[],
+                hold_reason: None,
+                hold_kind: None,
+                created_at: Some(Fixed.now() + 2.),
+            }],
+            at,
+        )
+    })
+    .unwrap();
+    for _ in 0..12 {
+        at += 601.;
+        // The failure is still reported, once per try.
+        let _ = tick(&mut resident, &mut judge, at);
+        // Reviews wait for the running batch, so end the independent card once it starts.
+        if pool.starts.borrow().len() == 4 && resident.active() == 1 {
+            pool.finish(3, blocked());
+        }
+        if row(&f, SIBLING).state == "held" {
+            break;
+        }
+    }
+    assert!(!resident.stopping());
+    let sibling = row(&f, SIBLING);
+    assert_eq!(sibling.state, "held");
+    assert_eq!(sibling.hold_kind.as_deref(), Some("infra"));
+    let hold = read::card_hold(&f.conn, SIBLING).unwrap().unwrap();
+    assert!(hold.reason.unwrap().contains("calc.py"));
+    assert!(
+        pool.starts
+            .borrow()
+            .iter()
+            .any(|s| s.work().card.id == "C00004"),
+        "the broken card blocked dispatch"
+    );
+}

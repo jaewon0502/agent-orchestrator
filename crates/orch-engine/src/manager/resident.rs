@@ -7,9 +7,11 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use orch_store::write::kv_set;
 use orch_store::{Connection, read, work};
 
 use super::applied::{self, Config};
+use super::attempt::INFRA_LIMIT;
 use super::claim::{Claim, StopKind};
 use super::end_mark::EndMark;
 use super::engine::{CardCache, Engine, Error, Result};
@@ -19,13 +21,13 @@ use super::planning::{self, Planner, Planning};
 use super::ports::{Clock, LiveJudge, Pump, WorkResult, WorkerFailure};
 use super::proofs::Proofs;
 use super::runtime::{self, PhaseContext, ReviewMode, Turn};
-use super::{backpressure, rules};
+use super::{backpressure, holds, rules};
 use crate::admission::{MacPoint, Mode, Reservation, ShedCandidate, pick_victim, prior_peak};
 use crate::criteria::DoneCriterion;
 use crate::gitops::Canonical;
 use crate::human::handler::{Board, Desk, Ticket};
 use crate::human::server::{HumanServer, PeerCheck, ServerOptions, Stopper, live_peer_check};
-use crate::model::{Card, CardKind, CardState, kind_str};
+use crate::model::{Card, CardKind, CardState, HoldKind, kind_str};
 use crate::peercheck::HumanCheck;
 use crate::phase0::folder::FolderGuard;
 use crate::router::Offering;
@@ -1042,11 +1044,13 @@ impl<'a, P: Pool> Resident<'a, P> {
         let cards = by_creation(engine.cards()?);
         self.delays.later.retain(|_, deadline| *deadline > now);
         self.sample(now)?;
+        // One card's failure is reported after the others have had their turn.
+        let mut failed = None;
         // Local pytest and blind reviews are synchronous. Prioritize draining
         // parallel workers over blocking their completion on a long check.
         if self.running.is_empty() {
-            if self.resume(&cards, judge, paused)? {
-                return Ok(Step::Progress);
+            if self.resume(&cards, judge, paused, &mut failed)? {
+                return failed.map_or(Ok(Step::Progress), Err);
             }
         } else {
             // Finish the current batch before admitting more. A steady backlog must not
@@ -1059,10 +1063,13 @@ impl<'a, P: Pool> Resident<'a, P> {
             }
         }
         if !paused && !runtime::pending_stop(&self.paths) && self.places.gate.may_decide(now) {
-            changed |= self.dispatch(&cards)?;
+            changed |= self.dispatch(&cards, &mut failed)?;
             // A worker that reported its group at its start is known before the next step.
             self.record_groups()?;
             self.share_groups();
+        }
+        if let Some(error) = failed {
+            return Err(error);
         }
         Ok(if changed { Step::Progress } else { Step::Idle })
     }
@@ -1292,7 +1299,13 @@ impl<'a, P: Pool> Resident<'a, P> {
         .finish_claim(&running.claim, result)
     }
 
-    fn resume(&mut self, cards: &[Card], judge: &mut dyn LiveJudge, paused: bool) -> Result<bool> {
+    fn resume(
+        &mut self,
+        cards: &[Card],
+        judge: &mut dyn LiveJudge,
+        paused: bool,
+        failed: &mut Option<Error>,
+    ) -> Result<bool> {
         for card in cards {
             let Some(previous) = self.due(card, paused)? else {
                 continue;
@@ -1310,7 +1323,7 @@ impl<'a, P: Pool> Resident<'a, P> {
                 running: 0,
                 lease: h.facts.lease,
             });
-            let turn = runtime::advance(
+            let advanced = runtime::advance(
                 PhaseContext {
                     paths: &self.paths,
                     conn: &mut self.conn,
@@ -1326,7 +1339,10 @@ impl<'a, P: Pool> Resident<'a, P> {
                     delays: &mut self.delays,
                     pump: answering.as_mut().map(|a| a as &mut dyn Pump),
                 }),
-            )?;
+            );
+            let Some(turn) = self.isolate(card, advanced, failed)? else {
+                continue;
+            };
             // Applied from the socket during this turn: the next step goes on with the new
             // policy, without the wait an unchanged turn gets.
             if !runtime::policy_current(&self.conn, &config.snapshot) {
@@ -1376,6 +1392,62 @@ impl<'a, P: Pool> Resident<'a, P> {
                 .is_none_or(|r| r.not_before <= self.clock.now()))
     }
 
+    /// Keep a git, pin, candidate or commit failure to the card it came from: the card
+    /// backs off and is held once it keeps failing, and the others go on. `None` for such
+    /// a failure, which is left in `failed` for the step to report.
+    fn isolate<T>(
+        &mut self,
+        card: &Card,
+        result: Result<T>,
+        failed: &mut Option<Error>,
+    ) -> Result<Option<T>> {
+        let streak = format!("card:{}:step_errors", card.id);
+        match result {
+            Ok(value) => {
+                if read::kv_get(&self.conn, &streak)?.is_some_and(|n| n != 0) {
+                    orch_store::write(&mut self.conn, |tx| {
+                        kv_set(tx, &streak, &serde_json::json!(0), self.clock.now())
+                    })?;
+                }
+                Ok(Some(value))
+            }
+            Err(error) if recoverable(&error) => {
+                self.card_failed(card, &streak, &error)?;
+                failed.get_or_insert(error);
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Back off a card whose step failed, unless the step already held it or backed it off.
+    fn card_failed(&mut self, card: &Card, streak: &str, error: &Error) -> Result<()> {
+        let now = self.clock.now();
+        let Some(row) = read::get_card(&self.conn, &card.id)? else {
+            return Ok(());
+        };
+        let mut retry = work::get_card_retry(&self.conn, &card.id)?.unwrap_or_default();
+        if matches!(row.state.as_str(), "held" | "merged" | "cancelled") || retry.not_before > now {
+            return Ok(());
+        }
+        let n = read::kv_get(&self.conn, streak)?
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0)
+            .min(u64::from(INFRA_LIMIT)) as u32
+            + 1;
+        orch_store::write(&mut self.conn, |tx| {
+            if n >= INFRA_LIMIT {
+                kv_set(tx, streak, &serde_json::json!(0), now)?;
+                let why = format!("failed {n} times in a row: {error}");
+                return holds::hold(tx, card, HoldKind::Infra, &why, None, None, now);
+            }
+            retry.not_before = now + 30.0 * f64::from(1u32 << (n - 1));
+            work::save_card_retry(tx, &card.id, &retry, now)?;
+            kv_set(tx, streak, &serde_json::json!(n), now)
+        })?;
+        Ok(())
+    }
+
     fn ready(&mut self, config: &Config) -> Result<Readiness> {
         // People are answered during the preflight and the baseline run. Workers may be
         // running: a stop answered now reaches them at the next step.
@@ -1421,7 +1493,7 @@ impl<'a, P: Pool> Resident<'a, P> {
         Ok(Readiness::Ran)
     }
 
-    fn dispatch(&mut self, cards: &[Card]) -> Result<bool> {
+    fn dispatch(&mut self, cards: &[Card], failed: &mut Option<Error>) -> Result<bool> {
         let now = self.clock.now();
         if self.baseline_retry.is_some_and(|until| now < until) {
             return Ok(false);
@@ -1492,8 +1564,8 @@ impl<'a, P: Pool> Resident<'a, P> {
                 &self.cards,
                 self.clock,
             )
-            .may_claim(&self.git, &card.id)?;
-            if !may_start {
+            .may_claim(&self.git, &card.id);
+            if self.isolate(card, may_start, failed)? != Some(true) {
                 continue;
             }
             runtime::validate_environment(&self.conn, &self.git, card, &config)?;
@@ -1519,7 +1591,10 @@ impl<'a, P: Pool> Resident<'a, P> {
                     Err(failure) => unavailable = Some((failure, route.clone())),
                 }
                 bound.is_some() && !runtime::pending_stop(&self.paths)
-            })?;
+            });
+            let Some(claim) = self.isolate(card, claim, failed)? else {
+                continue;
+            };
             if let Some((failure, route)) = unavailable {
                 let now = self.clock.now();
                 let (reason, delay) = match failure {
