@@ -150,16 +150,24 @@ fn a_limit_is_shown_as_it_was_reported_or_as_unknown() {
 
 #[test]
 fn a_row_without_a_key_is_not_called_a_decision() {
-    // This branch has no page yet for the rows of a running goal, so none can be answered.
-    let data = scenario("home_running");
-    let count = data["snapshot"]["todo"]["decide_now"].as_array().unwrap();
-    assert!(!count.is_empty());
+    let mut data = scenario("home_running");
+    // Only rows that no page can answer: a package request, for which this screen sends
+    // nothing, and a hold that offers no action at all.
+    let rows = data["snapshot"]["todo"]["decide_now"]
+        .as_array_mut()
+        .unwrap();
+    rows.retain(|row| row["kind"] == "package_request" || row["target"]["id"] == "C00014");
+    assert_eq!(rows.len(), 2);
+    let hold = rows.iter_mut().find(|row| row["kind"] == "unhold").unwrap();
+    hold["actions"] = json!([]);
     let mut r = Rig::start(&data, 0.0, OPERATE);
     r.enter();
     let snapshot = r.mock.lock().unwrap().state().clone();
     r.screen.home_mut().refresh(Some(&snapshot));
     let operating = r.draw();
     assert!(operating.contains(ONLY_TO_LOOK_AT), "{operating}");
+    let head = operating.replace(' ', "");
+    assert!(head.contains("볼수만있는항목2건"), "{operating}");
     assert!(!operating.contains("당신 차례") && !operating.contains("기다리고 있어요"));
     // The read-only home has no keys to judge by and stays as it was.
     let (reading, _) = pages(&data["snapshot"]);
