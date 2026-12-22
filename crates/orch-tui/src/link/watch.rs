@@ -2,16 +2,17 @@
 //! No terminal input or draw call is required to drive this loop (DESIGN.md §27.6).
 use super::{
     Diagnosis, EngineLink, ExitChoice, FeedbackUpdate, InputFrame, LinkAccess, LinkError, LivePeek,
-    Sync, feedback::FeedbackLog,
+    ProofOpen, Sync, feedback::FeedbackLog,
 };
 use crate::state::StreamId;
 use orch_client::{ClientError, EngineClient};
 use orch_contract::{
     ActionKind, ActionParams, ActionRequest, ActionResponse, ActionStatus, ConfirmChallenge,
-    EngineState, RunMode, Snapshot, TodoItem,
+    EngineState, ProofBundle, RunMode, Snapshot, TodoItem,
 };
 use serde_json::Value;
 use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
@@ -53,6 +54,13 @@ enum Command {
         reply: Reply<LivePeek>,
     },
     Diagnosis(Box<TodoItem>, Reply<Diagnosis>),
+    ProofOpen {
+        request_id: String,
+        state_dir: PathBuf,
+        bundle: Box<ProofBundle>,
+        artifact_id: String,
+        reply: Reply<ProofOpen>,
+    },
 }
 
 impl Command {
@@ -67,6 +75,7 @@ impl Command {
             Self::Query(_, _, reply) => drop(reply.send(Err(error))),
             Self::Peek { reply, .. } => drop(reply.send(Err(error))),
             Self::Diagnosis(_, reply) => drop(reply.send(Err(error))),
+            Self::ProofOpen { reply, .. } => drop(reply.send(Err(error))),
             Self::Cancel => {}
         }
     }
@@ -75,7 +84,11 @@ impl Command {
     fn is_write(&self) -> bool {
         matches!(
             self,
-            Self::Act(..) | Self::ActOnDiagnosis { .. } | Self::Exit(..) | Self::Confirm { .. }
+            Self::Act(..)
+                | Self::ActOnDiagnosis { .. }
+                | Self::Exit(..)
+                | Self::Confirm { .. }
+                | Self::ProofOpen { .. }
         )
     }
 
@@ -84,6 +97,7 @@ impl Command {
         match self {
             Self::Act(_, request, _) => !access.permits(request.action),
             Self::ActOnDiagnosis { params, .. } => !access.permits(params.action()),
+            Self::ProofOpen { .. } => !access.permits(ActionKind::ProofOpen),
             Self::Exit(..) => !access.permits(ActionKind::ExitChoice),
             Self::StopAll(..) => !access.permits(ActionKind::Stop),
             _ => false,
@@ -420,6 +434,27 @@ impl ForegroundWatch {
         })
     }
 
+    /// `EngineLink::proof_open`, admitted like [`Self::act_from_frame`]. It opens nothing here.
+    pub fn proof_open(
+        &self,
+        frame: &ForegroundFrame,
+        request_id: String,
+        state_dir: PathBuf,
+        bundle: Box<ProofBundle>,
+        artifact_id: String,
+    ) -> Result<mpsc::Receiver<Result<ProofOpen, LinkError>>, LinkError> {
+        if !frame.access.permits(ActionKind::ProofOpen) {
+            return Err(LinkError::ReadOnly);
+        }
+        self.request_from(Some(frame), |reply| Command::ProofOpen {
+            request_id,
+            state_dir,
+            bundle,
+            artifact_id,
+            reply,
+        })
+    }
+
     /// `EngineLink::confirm`: the displayed challenge, once, before `now` reaches its expiry.
     /// `now` is the session clock at this call. The time the request then waits in the queue
     /// is added before the check, so waiting never makes an expired challenge valid.
@@ -608,6 +643,16 @@ impl<C: EngineClient + Send + 'static> EngineLink<C> {
             } => answer(
                 reply,
                 self.act_on_diagnosis(request_id, &displayed, *params),
+            ),
+            Command::ProofOpen {
+                request_id,
+                state_dir,
+                bundle,
+                artifact_id,
+                reply,
+            } => answer(
+                reply,
+                self.proof_open(request_id, &state_dir, &bundle, &artifact_id),
             ),
             Command::Confirm {
                 displayed,

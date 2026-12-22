@@ -9,10 +9,10 @@
 // The modules of screens 4 and 5 use the rest once they land.
 #![allow(dead_code)]
 use super::{P, T, finish, running};
-use crate::link::Diagnosis;
+use crate::link::{Diagnosis, FeedbackUpdate};
 use orch_contract::{
-    ActionResult, Expect, GoalPhase as Phase, GoalRow, Locale, Snapshot, TargetRef, TodoItem,
-    ids::Kind,
+    ActionResult, Expect, GoalPhase as Phase, GoalRow, Locale, ProofBundle, Snapshot, TargetRef,
+    TodoItem, ids::Kind,
 };
 use ratatui::{crossterm::event::KeyCode, text::Line};
 use serde_json::Value;
@@ -32,6 +32,8 @@ pub(super) struct View<'a> {
     pub failed: bool,
     /// What the engine returned with the last request that it accepted from this page.
     pub result: Option<&'a ActionResult>,
+    /// What became of recent feedback, the newest last. It is never part of a request.
+    pub feedback: &'a [FeedbackUpdate],
 }
 
 /// A read-only lookup behind a page. It runs on the subscription, never on the drawing thread.
@@ -106,7 +108,8 @@ impl Request {
 /// What a key asks for.
 pub(super) enum Step {
     Nothing,
-    /// Show an item of the page. Esc returns to the row it was opened from.
+    /// Show an item of the page, or an item of that item. Esc returns to the row it was opened
+    /// from.
     Open(String),
     Send(Box<Request>),
     /// Send after a second Enter. `detail` is shown as it is: clean it first. Do not use this
@@ -121,8 +124,14 @@ pub(super) enum Step {
         id: String,
         title: T,
         one_line: bool,
+        /// Drop the text when [`Module::content`] changes. `false` if it is about the goal alone.
+        pinned: bool,
     },
     Tell(T),
+    /// Put this text on the clipboard. It is shown too, for when that fails.
+    Copy(String),
+    /// Open the screenshot with this id once the engine has checked its file.
+    Picture(Box<ProofBundle>, String),
     /// Run the page's lookup again.
     Reload,
 }
