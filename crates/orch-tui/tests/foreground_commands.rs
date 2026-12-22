@@ -262,8 +262,9 @@ fn a_permission_downgrade_retires_the_dialog_even_if_access_returns() {
                 after_read::<false>
             },
         );
-        let s = h.watch.latest().unwrap();
-        let id = answer(h.watch.act(resume(&s, "resume")))
+        let before = h.watch.latest_frame().unwrap();
+        let s = before.snapshot.clone();
+        let id = answer(h.watch.act_from_frame(&before, resume(&s, "resume")))
             .unwrap()
             .challenge
             .unwrap()
@@ -277,6 +278,11 @@ fn a_permission_downgrade_retires_the_dialog_even_if_access_returns() {
         let restored = h.watch.latest_frame().unwrap();
         assert!(restored.writable());
         assert_eq!(restored.snapshot.seq, s.seq);
+        assert!(!before.input().writable() && !restricted.input().can_stop());
+        assert!(matches!(
+            h.watch.act_from_frame(&before, resume(&s, "old-grant")),
+            Err(LinkError::InvalidAction)
+        ));
         assert_eq!(
             answer(h.watch.confirm(&id, "old-enter".into(), h.now)),
             Err(LinkError::NoConfirmation)
@@ -636,7 +642,8 @@ fn a_fresh_handshake_retires_queued_writes_even_when_the_cursor_is_reused() {
         }),
     );
     let h = start(&data, true);
-    let s = h.watch.latest().unwrap();
+    let frame = h.watch.latest_frame().unwrap();
+    let s = frame.snapshot.clone();
     let stale = h.watch.act(resume(&s, "first"));
     h.held();
     let queued = h.watch.act(resume(&s, "queued"));
@@ -646,6 +653,11 @@ fn a_fresh_handshake_retires_queued_writes_even_when_the_cursor_is_reused() {
     h.release.send(()).unwrap();
     assert_eq!(status(stale), ActionStatus::Stale);
     assert_eq!(h.watch.latest().unwrap().seq, s.seq);
+    assert!(!frame.writable());
+    assert!(matches!(
+        h.watch.act_from_frame(&frame, resume(&s, "old-screen")),
+        Err(LinkError::InvalidAction)
+    ));
     assert_eq!(answer(queued), Err(LinkError::InvalidAction));
     assert_eq!(answer(exit), Err(LinkError::InvalidAction));
     assert_eq!(

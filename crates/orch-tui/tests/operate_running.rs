@@ -1,0 +1,775 @@
+//! Screen 4 on the Mock engine: what a running goal waits for, the answers to a hold, and that
+//! each leaves once, only for what was drawn (DESIGN.md §25.5, §26.4, §26.7).
+//!
+//! The screen's clock is virtual, as in `operate.rs`: `Rig::until` waits for a result of the
+//! subscription thread, never for a time.
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use orch_client::{ClientError, EngineClient};
+use orch_contract::{
+    ActionKind, ActionParams as P, ActionRequest, ActionResponse, CardState, EngineState, Locale,
+    Snapshot, TodoKind, UxEvent,
+};
+use orch_mock::{MockEngine, scenario_dir};
+use orch_tui::{
+    i18n::ScreenText as T,
+    link::{EngineLink, LinkAccess},
+    maedeup::operate::Operate,
+};
+use ratatui::{Terminal, backend::TestBackend};
+use serde_json::{Value, json};
+use std::{
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, AtomicU8, Ordering::SeqCst},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+const LIMIT: Duration = Duration::from_secs(20);
+const OPERATE: u8 = 0;
+const STOP_ONLY: u8 = 1;
+const READ_ONLY: u8 = 2;
+
+#[derive(Default)]
+struct Wire {
+    /// Every call fails, as after the engine went away.
+    down: AtomicBool,
+    /// The next action reaches the engine but its answer is lost with the connection.
+    lose_answer: AtomicBool,
+    level: AtomicU8,
+}
+
+struct Client {
+    mock: Arc<Mutex<MockEngine>>,
+    wire: Arc<Wire>,
+}
+
+impl Client {
+    fn mock(&self) -> Result<MutexGuard<'_, MockEngine>, ClientError> {
+        if self.wire.down.load(SeqCst) {
+            return Err(ClientError::Offline("test".into()));
+        }
+        Ok(self.mock.lock().unwrap())
+    }
+}
+
+impl EngineClient for Client {
+    fn hello(&mut self) -> Result<String, ClientError> {
+        self.mock()?.hello()
+    }
+    fn snapshot(&mut self) -> Result<Snapshot, ClientError> {
+        self.mock()?.snapshot()
+    }
+    fn events(&mut self, seq: i64) -> Result<Vec<UxEvent>, ClientError> {
+        self.mock()?.events(seq)
+    }
+    fn act(&mut self, request: &ActionRequest) -> Result<ActionResponse, ClientError> {
+        let response = self.mock()?.act(request);
+        if self.wire.lose_answer.swap(false, SeqCst) {
+            self.wire.down.store(true, SeqCst);
+            return Err(ClientError::Offline("test".into()));
+        }
+        response
+    }
+    fn query(&mut self, name: &str, args: &Value) -> Result<Value, ClientError> {
+        self.mock()?.query(name, args)
+    }
+}
+
+struct Rig {
+    screen: Operate,
+    mock: Arc<Mutex<MockEngine>>,
+    wire: Arc<Wire>,
+    now: Instant,
+    size: (u16, u16),
+}
+
+fn scenario(name: &str) -> Value {
+    let path = scenario_dir().join(format!("{name}.json"));
+    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+}
+
+impl Rig {
+    fn load(name: &str, seconds: f64) -> Self {
+        Self::start(&scenario(name), seconds, OPERATE)
+    }
+
+    fn start(data: &Value, seconds: f64, level: u8) -> Self {
+        let mut mock = MockEngine::from_json(&data.to_string()).unwrap();
+        mock.advance(seconds).unwrap();
+        let mock = Arc::new(Mutex::new(mock));
+        let wire = Arc::new(Wire::default());
+        wire.level.store(level, SeqCst);
+        let shared = (Arc::clone(&mock), Arc::clone(&wire));
+        let now = Instant::now();
+        let screen = Operate::new(
+            move || {
+                let client = Client {
+                    mock: Arc::clone(&shared.0),
+                    wire: Arc::clone(&shared.1),
+                };
+                let mut link =
+                    EngineLink::new(client).with_access(|c| match c.wire.level.load(SeqCst) {
+                        OPERATE => LinkAccess::Operate { leased: false },
+                        STOP_ONLY => LinkAccess::StopOnly,
+                        _ => LinkAccess::ReadOnly,
+                    });
+                link.connect()?;
+                link.watch_foreground(|_| Ok(()))
+            },
+            now,
+        );
+        let mut rig = Self {
+            screen,
+            mock,
+            wire,
+            now,
+            size: (100, 50),
+        };
+        rig.until("a connection", |r| r.screen.connected());
+        rig.settle();
+        rig
+    }
+
+    /// One turn of the terminal loop: take in the engine's news, then draw.
+    fn draw(&mut self) -> String {
+        self.screen.update(self.now);
+        let mut terminal = Terminal::new(TestBackend::new(self.size.0, self.size.1)).unwrap();
+        let done = terminal
+            .draw(|f| f.render_widget(&self.screen, f.area()))
+            .unwrap();
+        let (buffer, mut text) = (done.buffer, String::new());
+        for y in 0..self.size.1 {
+            let mut x = 0;
+            while x < self.size.0 {
+                let symbol = buffer[(x, y)].symbol();
+                text.push_str(symbol);
+                x += ratatui::text::Span::raw(symbol).width().max(1) as u16;
+            }
+            text.push('\n');
+        }
+        text
+    }
+
+    /// Let the shown page stay long enough for a key to act on it.
+    fn settle(&mut self) {
+        self.draw();
+        self.now += Duration::from_secs(1);
+        self.draw();
+    }
+
+    fn until(&mut self, what: &str, done: impl Fn(&Self) -> bool) {
+        let end = Instant::now() + LIMIT;
+        loop {
+            let shown = self.draw();
+            if done(self) {
+                return;
+            }
+            assert!(Instant::now() < end, "no {what}:\n{shown}");
+            self.now += Duration::from_millis(50);
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn until_shown(&mut self, text: &str) {
+        let end = Instant::now() + LIMIT;
+        while !self.draw().contains(text) {
+            assert!(Instant::now() < end, "no {text:?}:\n{}", self.draw());
+            self.now += Duration::from_millis(50);
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// Open the diagnosis of the selected hold and leave it standing.
+    fn diagnose(&mut self) {
+        self.enter();
+        self.until_shown(ko(T::Tries));
+        self.settle();
+    }
+
+    /// The engine's own question is on the screen and was there long enough.
+    fn asked(&mut self) {
+        self.until_shown(ko(T::KeysDialog));
+        self.settle();
+    }
+
+    fn event(&mut self, key: KeyEvent) -> bool {
+        self.screen.handle(Event::Key(key), self.now)
+    }
+
+    fn press(&mut self, code: KeyCode) {
+        assert!(!self.event(KeyEvent::new(code, KeyModifiers::NONE)));
+    }
+
+    fn key(&mut self, c: char) {
+        self.press(KeyCode::Char(c));
+    }
+
+    fn enter(&mut self) {
+        self.press(KeyCode::Enter);
+    }
+
+    fn idle(&mut self) {
+        self.until("answer", |r| !r.screen.busy());
+        self.settle();
+    }
+
+    fn sent(&self) -> Vec<ActionRequest> {
+        self.mock.lock().unwrap().requests().to_vec()
+    }
+
+    fn kinds(&self) -> Vec<ActionKind> {
+        self.sent().iter().map(ActionRequest::action).collect()
+    }
+
+    fn state(&self) -> Snapshot {
+        self.mock.lock().unwrap().state().clone()
+    }
+
+    fn advance(&mut self, seconds: f64) {
+        self.mock.lock().unwrap().advance(seconds).unwrap();
+    }
+}
+
+fn ko(text: T) -> &'static str {
+    text.text(Locale::Ko)
+}
+
+/// The scenario with `accept` as the answer to its confirmation `id`.
+fn confirms(name: &str, id: &str) -> Value {
+    let mut data = scenario(name);
+    data["responses"].as_array_mut().unwrap().push(json!({
+        "match": {"action": "confirm", "params": {"challenge_id": id}},
+        "response": {"request_id": "", "status": "done"}
+    }));
+    data
+}
+
+fn card(s: &Snapshot, id: &str) -> CardState {
+    s.cards.iter().find(|c| c.card_id == id).unwrap().state
+}
+
+/// Every answer to a hold names the row that was read.
+fn bound(r: &ActionRequest, item: &str, version: i64) {
+    assert_eq!(r.item_id.as_deref(), Some(item));
+    assert_eq!(r.expect.item_version, Some(version));
+    assert_eq!(
+        r.target.as_ref().map(|t| t.id.as_str()),
+        item.split_once(':').map(|(_, id)| id)
+    );
+}
+
+#[test]
+fn a_hint_reaches_the_next_attempt_after_a_human_confirmation() {
+    let mut r = Rig::load("hold_three_strikes", 13.0);
+    assert_eq!(r.screen.open_goal(), Some("G1"));
+    assert!(r.draw().contains(ko(T::DecideNow)));
+    r.diagnose();
+    let shown = r.draw();
+    assert!(shown.contains(ko(T::Dependents)) && shown.contains("test_login_rejects"));
+    assert!(r.sent().is_empty(), "reading a hold sent something");
+
+    r.key('1');
+    r.settle();
+    r.enter();
+    assert_eq!(r.screen.notice(), Some(T::Empty));
+    for c in "401로 답하기".chars() {
+        r.key(c);
+    }
+    r.settle();
+    r.enter();
+    r.asked();
+    assert!(r.draw().contains(ko(T::HumanOnly)));
+    r.enter();
+    r.idle();
+    assert_eq!(r.kinds(), [ActionKind::HoldRetryHint, ActionKind::Confirm]);
+    let sent = r.sent();
+    bound(&sent[0], "unhold:C00014", 1);
+    assert_eq!(
+        sent[0].params,
+        P::HoldRetryHint {
+            card_id: "C00014".into(),
+            hint: "401로 답하기".into()
+        }
+    );
+}
+
+#[test]
+fn the_recommended_route_comes_first_and_its_effect_closes_the_hold() {
+    // The scenario accepts the hint's confirmation: here the same one accepts the route's.
+    let mut data = scenario("hold_three_strikes");
+    data["responses"][3]["match"]["params"]["challenge_id"] = json!("ch-1");
+    let mut r = Rig::start(&data, 13.0, OPERATE);
+    r.diagnose();
+    // One key, three routes: the key alone chooses none.
+    r.key('2');
+    assert_eq!(r.screen.notice(), Some(T::PickAnswer));
+    assert!(r.sent().is_empty());
+    assert!(r.draw().contains(ko(T::Recommended)));
+    // Below the hint, the recommended route is the first of them.
+    r.press(KeyCode::Down);
+    r.settle();
+    r.enter();
+    r.asked();
+    r.enter();
+    r.idle();
+    let sent = r.sent();
+    assert_eq!(r.kinds(), [ActionKind::HoldRetryRoute, ActionKind::Confirm]);
+    assert_eq!(
+        sent[0].params,
+        P::HoldRetryRoute {
+            card_id: "C00014".into(),
+            offering_id: "offering-b".into()
+        }
+    );
+    bound(&sent[0], "unhold:C00014", 1);
+    assert_eq!(card(&r.state(), "C00014"), CardState::Ready);
+    r.until_shown(ko(T::NothingToDecide));
+}
+
+#[test]
+fn skipping_a_card_can_be_declined_or_accepted_once() {
+    for accept in [false, true] {
+        let mut r = Rig::start(&confirms("hold_blocked", "ch-1"), 16.0, OPERATE);
+        r.diagnose();
+        // `3` also names editing the card, which this page does not offer.
+        r.key('3');
+        r.until_shown(ko(T::KeysDialog));
+        r.enter();
+        assert_eq!(r.sent().len(), 1, "confirmed before it could be read");
+        r.settle();
+        if accept {
+            for _ in 0..10 {
+                r.enter();
+                r.now += Duration::from_millis(40);
+            }
+            r.idle();
+            assert_eq!(r.kinds(), [ActionKind::HoldSkipCard, ActionKind::Confirm]);
+        } else {
+            r.press(KeyCode::Esc);
+            assert_eq!(r.screen.notice(), Some(T::Cancelled));
+            r.settle();
+            r.settle();
+            assert_eq!(r.kinds(), [ActionKind::HoldSkipCard]);
+        }
+        bound(&r.sent()[0], "unhold:C00012", 1);
+    }
+}
+
+#[test]
+fn a_person_repairs_the_card_in_the_folder_the_engine_opens() {
+    let mut r = Rig::load("hold_blocked", 16.0);
+    r.diagnose();
+    r.key('4');
+    assert_eq!(r.screen.notice(), Some(T::PickAnswer));
+    // Hint, three routes, skip, then the folder.
+    for _ in 0..5 {
+        r.press(KeyCode::Down);
+    }
+    r.settle();
+    r.enter();
+    r.idle();
+    assert_eq!(r.kinds(), [ActionKind::HoldOpenWorkspace]);
+    assert!(r.draw().contains("/work/orch-state/human/C00012"));
+    r.press(KeyCode::Down);
+    r.settle();
+    r.enter();
+    r.asked();
+    r.enter();
+    r.idle();
+    assert_eq!(
+        r.kinds(),
+        [
+            ActionKind::HoldOpenWorkspace,
+            ActionKind::HoldWorkspaceDone,
+            ActionKind::Confirm
+        ]
+    );
+    assert_eq!(card(&r.state(), "C00012"), CardState::Checking);
+    r.until_shown(ko(T::NothingToDecide));
+}
+
+#[test]
+fn esc_goes_back_one_level_at_a_time_and_sends_nothing() {
+    let mut r = Rig::load("hold_three_strikes", 13.0);
+    r.diagnose();
+    r.press(KeyCode::Down);
+    r.press(KeyCode::Esc);
+    assert!(r.draw().contains(ko(T::DecideNow)));
+    r.press(KeyCode::Esc);
+    assert_eq!(r.screen.open_goal(), None);
+    assert!(r.sent().is_empty());
+}
+
+#[test]
+fn a_new_plan_is_accepted_from_the_row_that_shows_it() {
+    let mut r = Rig::load("s4_premise_review", 901.0);
+    let shown = r.draw();
+    assert!(shown.contains(ko(T::Premise)) && shown.contains(ko(T::Replan)));
+    r.enter();
+    r.asked();
+    assert!(r.draw().contains(ko(T::HumanOnly)));
+    r.enter();
+    r.idle();
+    assert_eq!(
+        r.kinds(),
+        [ActionKind::HoldAcceptReplan, ActionKind::Confirm]
+    );
+    bound(&r.sent()[0], "unhold:C00014", 1);
+
+    // The same row also opens its diagnosis, and the plan can be accepted there.
+    let mut r = Rig::load("s4_premise_review", 901.0);
+    r.key('d');
+    r.until_shown(ko(T::Tries));
+    r.settle();
+    assert!(r.sent().is_empty());
+    r.enter();
+    r.asked();
+    bound(&r.sent()[0], "unhold:C00014", 1);
+}
+
+#[test]
+fn a_criteria_weakening_plan_says_so() {
+    let mut r = Rig::load("s4_premise_amendment_weaken", 601.0);
+    assert!(r.draw().contains(ko(T::Weakens)));
+}
+
+#[test]
+fn a_hold_that_changed_after_it_was_drawn_gets_no_answer() {
+    let mut data = scenario("hold_blocked");
+    let script = data["script"].as_array_mut().unwrap();
+    let mut newer = script
+        .iter()
+        .find(|s| s["event"]["kind"] == "todo_upsert")
+        .unwrap()
+        .clone();
+    newer["after_s"] = json!(30.0);
+    newer["event"]["item"]["version"] = json!(2);
+    script.push(newer);
+    let mut r = Rig::start(&data, 16.0, OPERATE);
+    r.diagnose();
+    r.advance(20.0);
+    // The link has the new row before the screen draws it.
+    thread::sleep(Duration::from_millis(600));
+    r.key('3');
+    assert_eq!(r.screen.notice(), Some(T::Changed));
+    r.key('3');
+    assert!(r.sent().is_empty());
+    r.settle();
+    r.settle();
+    r.key('3');
+    r.asked();
+    bound(&r.sent()[0], "unhold:C00012", 2);
+}
+
+#[test]
+fn a_refused_answer_is_shown_and_not_repeated() {
+    let mut data = scenario("hold_blocked");
+    data["responses"] = json!([]);
+    let mut r = Rig::start(&data, 16.0, OPERATE);
+    r.diagnose();
+    r.key('3');
+    r.idle();
+    assert_eq!(r.screen.notice(), Some(T::Rejected));
+    r.settle();
+    assert_eq!(r.kinds(), [ActionKind::HoldSkipCard]);
+    assert_eq!(card(&r.state(), "C00012"), CardState::Held);
+}
+
+#[test]
+fn a_lost_answer_is_unknown_and_the_hold_is_read_again_after_reconnecting() {
+    let mut r = Rig::load("hold_blocked", 16.0);
+    r.diagnose();
+    r.wire.lose_answer.store(true, SeqCst);
+    r.key('3');
+    r.until("loss", |r| !r.screen.connected());
+    assert_eq!(r.screen.notice(), Some(T::Unknown));
+    let shown = r.draw();
+    assert!(!shown.contains("C00012"), "a lost row stayed:\n{shown}");
+    for c in ['3', '4', '1'] {
+        r.key(c);
+    }
+    r.wire.down.store(false, SeqCst);
+    r.until("reconnection", |r| r.screen.connected());
+    r.until_shown(ko(T::Tries));
+    r.settle();
+    assert_eq!(r.kinds(), [ActionKind::HoldSkipCard]);
+}
+
+#[test]
+fn without_permission_no_key_answers_a_hold_or_pauses() {
+    for level in [READ_ONLY, STOP_ONLY] {
+        let mut r = Rig::start(&scenario("hold_blocked"), 16.0, level);
+        r.key('p');
+        assert_eq!(r.screen.notice(), Some(T::NoRights));
+        r.enter();
+        r.settle();
+        r.settle();
+        for c in ['1', '3', '4'] {
+            r.key(c);
+            r.settle();
+        }
+        r.enter();
+        assert!(r.sent().is_empty());
+    }
+    // The permission ends while the diagnosis is open.
+    let mut r = Rig::load("hold_blocked", 16.0);
+    r.diagnose();
+    r.wire.level.store(READ_ONLY, SeqCst);
+    r.until_shown(ko(T::ReadOnly));
+    r.settle();
+    r.key('3');
+    assert_eq!(r.screen.notice(), Some(T::NoRights));
+    assert!(r.sent().is_empty());
+}
+
+#[test]
+fn a_lease_lost_behind_the_drawn_page_stops_the_key() {
+    let mut data = scenario("hold_blocked");
+    let mut engine = data["snapshot"]["engine"].clone();
+    engine["state"] = json!("paused");
+    engine["paused_reason"] = json!("lease_lost");
+    engine["lease"] = json!("lost");
+    data["script"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"after_s": 30.0, "event": {"kind": "engine_health", "engine": engine}}));
+    let mut r = Rig::start(&data, 16.0, OPERATE);
+    r.diagnose();
+    r.advance(20.0);
+    thread::sleep(Duration::from_millis(600));
+    r.key('3');
+    assert_eq!(r.screen.notice(), Some(T::Changed));
+    assert!(r.sent().is_empty());
+    assert!(r.draw().contains(ko(T::LeaseGone)));
+}
+
+#[test]
+fn failed_proof_is_collected_again_and_then_gets_a_card() {
+    let mut r = Rig::load("s4_proof_failed", 21.0);
+    r.key('r');
+    r.key('r');
+    r.idle();
+    // The rerun failed too. An Enter now is about the new bundle.
+    r.settle();
+    r.enter();
+    r.enter();
+    r.idle();
+    let sent = r.sent();
+    assert_eq!(
+        sent.iter().map(|q| q.params.clone()).collect::<Vec<_>>(),
+        [
+            P::ProofRerun {
+                bundle_id: "b1".into()
+            },
+            P::ProofFixCard {
+                bundle_id: "b2".into()
+            }
+        ]
+    );
+    bound(&sent[0], "proof_failed:G1", 1);
+    bound(&sent[1], "proof_failed:G1", 2);
+    r.until_shown(ko(T::NothingToDecide));
+}
+
+#[test]
+fn a_failed_proof_without_its_bundle_offers_no_decision() {
+    let mut data = scenario("s4_proof_failed");
+    for step in data["script"].as_array_mut().unwrap() {
+        if let Some(item) = step["event"].get_mut("item") {
+            item.as_object_mut().unwrap().remove("proof");
+        }
+    }
+    let mut r = Rig::start(&data, 21.0, OPERATE);
+    r.key('r');
+    assert_eq!(r.screen.notice(), Some(T::Unsupported));
+    r.settle();
+    r.enter();
+    r.settle();
+    assert!(r.sent().is_empty());
+}
+
+#[test]
+fn p_pauses_and_lifts_exactly_that_pause() {
+    let mut r = Rig::load("home_stopped", 0.0);
+    r.key('ㅔ');
+    r.idle();
+    assert_eq!(r.state().engine.state, EngineState::Paused);
+    r.key('p');
+    r.idle();
+    let sent = r.sent();
+    assert_eq!(r.kinds(), [ActionKind::Pause, ActionKind::Resume]);
+    assert!(sent[0].item_id.is_none() && sent[0].target.is_none());
+    assert_eq!(sent[1].item_id.as_deref(), Some("resume_pause:all"));
+    assert_eq!(r.state().engine.state, EngineState::Running);
+    // The stop of one card is another row and stays.
+    assert_eq!(r.state().engine.stops.len(), 1);
+}
+
+#[test]
+fn one_stopped_card_resumes_without_a_question() {
+    let mut r = Rig::load("home_stopped", 0.0);
+    r.enter();
+    r.idle();
+    let sent = r.sent();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(
+        sent[0].params,
+        P::Resume {
+            scope: "card".into(),
+            target: Some("C00024".into())
+        }
+    );
+    bound(&sent[0], "resume_scope:C00024", 1);
+    assert_eq!(card(&r.state(), "C00024"), CardState::Waiting);
+}
+
+#[test]
+fn lifting_a_full_stop_asks_the_person_and_p_does_not() {
+    let mut r = Rig::load("home_stopped", 0.0);
+    r.key('!');
+    r.until("the stop", |r| r.kinds() == [ActionKind::Stop]);
+    r.until("the stop on the screen", |r| {
+        !r.screen.busy() && r.screen.notice() == Some(T::StopDone)
+    });
+    r.settle();
+    r.settle();
+    r.key('p');
+    assert_eq!(r.screen.notice(), Some(T::NotNow));
+    let at = r.state().todo.decide_now;
+    let row = at.iter().position(|i| i.kind == TodoKind::ResumeAll);
+    for _ in 0..row.unwrap() {
+        r.press(KeyCode::Down);
+    }
+    r.settle();
+    r.enter();
+    r.asked();
+    assert!(r.draw().contains(ko(T::HumanOnly)));
+    assert_eq!(r.sent().len(), 2);
+    r.enter();
+    r.idle();
+    assert_eq!(
+        r.kinds(),
+        [ActionKind::Stop, ActionKind::Resume, ActionKind::Confirm]
+    );
+    assert_eq!(r.state().engine.state, EngineState::Running);
+}
+
+#[test]
+fn goals_stopped_with_the_lease_resume_once_and_a_restart_offers_nothing() {
+    let mut r = Rig::load("recovery_lease_lost", 0.0);
+    assert!(r.draw().contains(ko(T::Interrupted)));
+    r.enter();
+    r.enter();
+    r.idle();
+    let sent = r.sent();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(
+        sent[0].params,
+        P::RecoveryResume {
+            goal_ids: vec!["G3".into()]
+        }
+    );
+    assert!(sent[0].item_id.is_none() && sent[0].target.is_none());
+    assert_eq!(r.state().engine.state, EngineState::Running);
+
+    let mut r = Rig::load("recovery_restart", 0.0);
+    let shown = r.draw();
+    assert!(shown.contains(ko(T::Resumed)) && !shown.contains(ko(T::Interrupted)));
+}
+
+#[test]
+fn a_decision_the_engine_does_not_run_is_shown_without_a_request() {
+    let mut r = Rig::load("home_running", 0.0);
+    let row = r.state().todo.decide_now;
+    let row = row.iter().position(|i| i.kind == TodoKind::PackageRequest);
+    for _ in 0..row.unwrap() {
+        r.press(KeyCode::Down);
+    }
+    r.settle();
+    assert!(r.draw().contains(ko(T::Unsupported)));
+    r.enter();
+    assert_eq!(r.screen.notice(), Some(T::Unsupported));
+
+    let mut r = Rig::load("hold_blocked", 16.0);
+    r.diagnose();
+    r.key('5');
+    assert_eq!(r.screen.notice(), Some(T::Unsupported));
+    assert!(r.sent().is_empty());
+}
+
+#[test]
+fn work_that_goes_on_does_not_take_a_key_away() {
+    let mut data = scenario("home_running");
+    data["responses"] = json!([{
+        "match": {"action": "pause"},
+        "response": {"request_id": "", "status": "done"}
+    }]);
+    let mut r = Rig::start(&data, 0.0, OPERATE);
+    // Activity of three cards arrives behind the drawn page.
+    r.advance(5.0);
+    thread::sleep(Duration::from_millis(600));
+    r.key('p');
+    r.idle();
+    assert_eq!(r.kinds(), [ActionKind::Pause]);
+}
+
+#[test]
+fn worker_text_is_labelled_and_cannot_control_the_terminal() {
+    let mut data = scenario("hold_blocked");
+    data["queries"]["diagnosis"]["log_tail"][0]["text"] =
+        json!("\u{1b}[2JFAILED\u{202e} here\u{7}");
+    let mut r = Rig::start(&data, 16.0, OPERATE);
+    r.diagnose();
+    r.press(KeyCode::End);
+    let shown = r.draw();
+    assert!(shown.contains("FAILED here"), "{shown}");
+    assert!(!shown.contains(['\u{1b}', '\u{202e}', '\u{7}']));
+}
+
+#[test]
+fn a_held_key_never_answers_what_it_opened() {
+    let mut r = Rig::load("hold_blocked", 16.0);
+    for _ in 0..30 {
+        r.enter();
+        assert!(!r.event(KeyEvent::new_with_kind(
+            KeyCode::Char('3'),
+            KeyModifiers::NONE,
+            KeyEventKind::Repeat,
+        )));
+        r.now += Duration::from_millis(40);
+        r.draw();
+    }
+    r.settle();
+    assert!(r.sent().is_empty());
+}
+
+#[test]
+fn a_hint_that_is_too_long_or_about_an_older_hold_is_not_sent() {
+    let mut data = scenario("hold_blocked");
+    let script = data["script"].as_array_mut().unwrap();
+    let mut newer = script
+        .iter()
+        .find(|s| s["event"]["kind"] == "todo_upsert")
+        .unwrap()
+        .clone();
+    newer["after_s"] = json!(30.0);
+    newer["event"]["item"]["version"] = json!(2);
+    script.push(newer);
+    let mut r = Rig::start(&data, 16.0, OPERATE);
+    r.diagnose();
+    r.key('1');
+    assert!(!r.screen.handle(Event::Paste("가".repeat(2001)), r.now));
+    r.settle();
+    r.enter();
+    assert!(r.sent().is_empty());
+    assert!(r.screen.notice().is_some());
+    r.advance(20.0);
+    r.until("the dropped text", |r| {
+        r.screen.notice() == Some(T::DraftDropped)
+    });
+    r.settle();
+    r.settle();
+    assert!(r.sent().is_empty());
+}

@@ -39,7 +39,7 @@ mod planning;
 pub use history::DiffTarget;
 
 mod autocomplete;
-mod briefing;
+pub(crate) mod briefing;
 mod decisions;
 mod diagnosis;
 mod doctor;
