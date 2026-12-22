@@ -12,6 +12,7 @@ const LIMIT: Duration = Duration::from_secs(20);
 
 static STAND_IN: Module = Module {
     claims: |_| Some(T::WaitFailure),
+    answers: |_, _| false,
     content: |v| json!([v.goal.cards_merged, v.json()]),
     rows: |_| 2,
     query: |_| Some(Look::Query("settings", json!({}))),
@@ -323,6 +324,7 @@ static HOLD: Module = Module {
 
 const STAND_IN_BASE: Module = Module {
     claims: |_| Some(T::WaitFailure),
+    answers: |_, _| false,
     content: |_| Value::Null,
     rows: |_| 0,
     query: |_| None,

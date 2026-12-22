@@ -8,6 +8,7 @@ use serde_json::Value;
 /// No goal has this page yet.
 pub(super) static PAGE: Module = Module {
     claims: |_| None,
+    answers: |_, _| false,
     content: |_| Value::Null,
     rows: |_| 0,
     query: |_| None,

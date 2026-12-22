@@ -156,6 +156,8 @@ screen_text! {
     KeysInput = "keys.input",
     PickPlaybook = "pick.playbook",
     SamePlaybook = "pick.same",
+    ProofUnverified = "finish.proof.unverified",
+    NotGiven = "finish.not_given",
     DiffTitle = "finish.diff.title",
     DiffFailed = "finish.diff.failed",
     DiffEmpty = "finish.diff.empty",
