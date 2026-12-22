@@ -2,8 +2,8 @@
 use super::{Board, Decision, Goal, Job, Resource, metrics};
 use crate::i18n::{self, Part, ScreenText as T};
 use orch_contract::{
-    ActivityVerb, CardKind, CardRow, CardState, Ecosystem, EngineState, HoldKind, Level, Locale,
-    MessageKey, MessageRef, PackageChange, Snapshot, TextOrigin, TodoItem, TodoKind, ids::Kind,
+    ActivityVerb, CardKind, CardRow, CardState, Ecosystem, EngineState, Level, Locale, MessageKey,
+    MessageRef, PackageChange, Snapshot, TextOrigin, TodoItem, TodoKind, ids::Kind,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -306,7 +306,8 @@ pub(super) fn stall<'a>(s: &'a Snapshot, card: &CardRow) -> Option<Stall<'a>> {
         }
         ("card", "dependency_skipped") => {
             let id = arg?;
-            let blocked = card.hold.as_ref().map(|h| h.hold_kind) == Some(HoldKind::Blocked);
+            let blocked =
+                card.hold.as_ref().map(|h| h.hold_kind) == Some(orch_contract::HoldKind::Blocked);
             return (card.state == CardState::Held && blocked).then(|| Stall {
                 why: T::StallSkipped,
                 on: s.cards.iter().find(|c| c.card_id == id),
@@ -754,7 +755,7 @@ mod tests {
                 .iter_mut()
                 .find(|c| c.card_id == "C00014")
                 .unwrap();
-            card.hold.as_mut().unwrap().hold_kind = HoldKind::Blocked;
+            card.hold.as_mut().unwrap().hold_kind = orch_contract::HoldKind::Blocked;
             card.activity = Some(line.clone());
             let shown = decision(&item, &snapshot);
             let field = shown.fields.iter().find(|(name, _)| *name == "보류 원인");
