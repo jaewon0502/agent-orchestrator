@@ -9,7 +9,7 @@ use super::{
     page::{Focus, Lines, Look, Module, Request, Step, View},
 };
 use crate::{
-    link::Diagnosis,
+    link::{Diagnosis, FeedbackState},
     maedeup::{
         mapping::{notice, plain},
         theme::*,
@@ -17,8 +17,9 @@ use crate::{
 };
 use orch_contract::{
     ActionKind, ActionResult, ActionSpec, AttemptMode, CardRow, CardState, EngineState, Expect,
-    FailureDiagnosis, HoldBrief, HoldKind, LeaseState, Locale, MessageKey, Outcome,
-    PlainMessageRef, PremiseReport, RouteOption, RunMode, Snapshot, TodoItem, TodoKind, ids::Kind,
+    FailureDiagnosis, HoldBrief, HoldKind, LeaseState, Locale, MessageKey, Milestone, Outcome,
+    PlainMessageRef, PremiseReport, ProofBundle, ProofFailedRef, RouteOption, RunMode, Snapshot,
+    TodoItem, TodoKind, Urgency, ids::Kind,
 };
 use ratatui::{crossterm::event::KeyCode, text::Line};
 use serde_json::{Value, json};
@@ -26,10 +27,13 @@ use serde_json::{Value, json};
 /// The engine's own limit for a hint (§27.10 `ParamSpec.max_len`).
 const HINT_MAX: usize = 2000;
 const HINT: &str = "hint";
+const FEEDBACK: &str = "feedback";
+/// The page of the M1 proof. Row ids have a colon, so none is equal to it.
+const PREVIEW: &str = "m1_preview";
 
 pub(super) static PAGE: Module = Module {
     claims: |v| {
-        let waits = entries(v).next().is_some();
+        let waits = entries(v).any(Entry::waits);
         Some(if waits {
             T::WaitDecision
         } else {
@@ -38,13 +42,24 @@ pub(super) static PAGE: Module = Module {
     },
     content,
     rows: |v| match open_hold(v) {
+        None if open_proof(v).is_some() => 0,
         None => entries(v).count(),
         Some(row) => report(v).map_or(0, |d| answers(v, row, d).len()),
     },
-    query: |v| Some(Look::Diagnosis(Box::new(open_hold(v)?.clone()))),
+    query: |v| {
+        if let Some(row) = open_hold(v) {
+            return Some(Look::Diagnosis(Box::new(row.clone())));
+        }
+        let args = match open_proof(v)? {
+            Proof::M1 => json!({"goal_id": v.goal.goal_id, "milestone": Milestone::M1}),
+            Proof::Failed(failed) => json!({"bundle_id": failed.bundle_id}),
+        };
+        Some(Look::Query("proof", args))
+    },
     stage: |_| T::Running,
     draw,
     keys: |v| match open_hold(v) {
+        None if open_proof(v).is_some() => T::KeysProof,
         None => T::KeysRunning,
         Some(_) => T::KeysHold,
     },
@@ -58,6 +73,21 @@ enum Entry<'a> {
     /// Goals that stopped with the screen's lease (§26.6).
     Recovery(&'a [String]),
     Todo(&'a TodoItem),
+    /// The engine marks the goal but gives no row for the preview.
+    Preview,
+    Fyi(&'a TodoItem),
+}
+
+impl Entry<'_> {
+    fn waits(self) -> bool {
+        matches!(self, Self::Recovery(_) | Self::Todo(_))
+    }
+}
+
+/// The proof that is open: what the M1 cards show, or what blocks a milestone.
+enum Proof<'a> {
+    M1,
+    Failed(&'a ProofFailedRef),
 }
 
 fn card<'a>(s: &'a Snapshot, item: &TodoItem) -> Option<&'a CardRow> {
@@ -65,10 +95,18 @@ fn card<'a>(s: &'a Snapshot, item: &TodoItem) -> Option<&'a CardRow> {
     s.cards.iter().find(|c| c.card_id == target.id)
 }
 
-/// The rows to decide that concern this goal, in the engine's order. A stop without a goal
-/// holds up every goal.
+/// The rows to decide that concern this goal, in the engine's order.
 fn rows<'a>(s: &'a Snapshot, goal: &'a str) -> impl Iterator<Item = &'a TodoItem> {
-    s.todo.decide_now.iter().filter(move |item| {
+    about(s, &s.todo.decide_now, goal)
+}
+
+/// The rows of `list` about this goal. A stop without a goal holds up every goal.
+fn about<'a>(
+    s: &'a Snapshot,
+    list: &'a [TodoItem],
+    goal: &'a str,
+) -> impl Iterator<Item = &'a TodoItem> {
+    list.iter().filter(move |item| {
         let of = |kind| {
             item.target
                 .as_ref()
@@ -97,10 +135,42 @@ fn recovery<'a>(s: &'a Snapshot, goal: &str) -> Option<&'a [String]> {
 }
 
 fn entries<'a>(v: &View<'a>) -> impl Iterator<Item = Entry<'a>> + use<'a> {
-    recovery(v.snapshot, &v.goal.goal_id)
+    let (s, goal) = (v.snapshot, v.goal);
+    let notes = || about(s, &s.todo.fyi, &goal.goal_id);
+    let bare = goal.preview_ready && !notes().any(|i| i.kind == TodoKind::M1Preview);
+    recovery(s, &goal.goal_id)
         .map(Entry::Recovery)
         .into_iter()
-        .chain(rows(v.snapshot, &v.goal.goal_id).map(Entry::Todo))
+        .chain(rows(s, &goal.goal_id).map(Entry::Todo))
+        .chain(bare.then_some(Entry::Preview))
+        .chain(notes().map(Entry::Fyi))
+}
+
+fn open_proof<'a>(v: &View<'a>) -> Option<Proof<'a>> {
+    let id = v.open?;
+    if id == PREVIEW {
+        return v.goal.preview_ready.then_some(Proof::M1);
+    }
+    let row = rows(v.snapshot, &v.goal.goal_id).find(|row| row.item_id == id)?;
+    (row.kind == TodoKind::ProofFailed)
+        .then_some(row.proof.as_ref()?)
+        .map(Proof::Failed)
+}
+
+/// The bundle on the page, if it is the one the page asked for and all of it is from one commit.
+fn bundle(v: &View) -> Option<ProofBundle> {
+    let bundle: ProofBundle = serde_json::from_value(v.json()?.clone()).ok()?;
+    let asked = match open_proof(v)? {
+        Proof::M1 => bundle.milestone == Milestone::M1,
+        Proof::Failed(failed) => {
+            bundle.bundle_id == failed.bundle_id && bundle.milestone == failed.milestone
+        }
+    };
+    (asked
+        && bundle.goal_id == v.goal.goal_id
+        && bundle.card_id.is_none()
+        && bundle.artifacts.iter().all(|a| a.sha == bundle.sha))
+    .then_some(bundle)
 }
 
 /// The row whose diagnosis is open. Once its hold is gone, the list is the page again.
@@ -130,7 +200,10 @@ fn content(v: &View) -> Value {
         "paused": s.engine.paused_reason,
         "stops": s.engine.stops,
         "recovery": recovery(s, &v.goal.goal_id),
+        "fyi": about(s, &s.todo.fyi, &v.goal.goal_id).collect::<Vec<_>>(),
+        "preview": v.goal.preview_ready,
         "found": report(v),
+        "proof": v.json(),
         "failed": v.failed,
     })
 }
@@ -168,6 +241,9 @@ fn untargeted_stop(s: &Snapshot) -> Option<P> {
 /// page does not run.
 fn row_params(s: &Snapshot, item: &TodoItem, action: ActionKind) -> Option<P> {
     Some(match (item.kind, action) {
+        (_, ActionKind::TodoDismiss) if item.urgency == Urgency::Fyi => P::TodoDismiss {
+            item_id: item.item_id.clone(),
+        },
         (TodoKind::ResumeAll | TodoKind::ResumePause, ActionKind::Resume) => resume("all", None),
         (TodoKind::ResumeScope, ActionKind::Resume) => match &item.target {
             Some(t) if t.kind == Kind::Card => resume("card", Some(t.id.clone())),
@@ -200,11 +276,20 @@ fn diagnosable(s: &Snapshot, item: &TodoItem) -> bool {
             .is_some_and(|h| h.hold_kind != HoldKind::OneWay)
 }
 
-fn runs_row(s: &Snapshot, item: &TodoItem, spec: &ActionSpec) -> bool {
-    match (spec.action, spec.query.as_deref()) {
-        (Some(action), _) => row_params(s, item, action).is_some(),
-        (None, Some("diagnosis")) => diagnosable(s, item),
-        _ => false,
+/// The page a row's lookup opens.
+fn row_page<'a>(v: &View, item: &'a TodoItem, spec: &ActionSpec) -> Option<&'a str> {
+    match (spec.query.as_deref()?, item.kind) {
+        ("diagnosis", _) if diagnosable(v.snapshot, item) => Some(&item.item_id),
+        ("proof", TodoKind::M1Preview) if v.goal.preview_ready => Some(PREVIEW),
+        ("proof", TodoKind::ProofFailed) if item.proof.is_some() => Some(&item.item_id),
+        _ => None,
+    }
+}
+
+fn runs_row(v: &View, item: &TodoItem, spec: &ActionSpec) -> bool {
+    match spec.action {
+        Some(action) => row_params(v.snapshot, item, action).is_some(),
+        None => row_page(v, item, spec).is_some(),
     }
 }
 
@@ -307,7 +392,14 @@ fn on_queue(v: &View, params: P) -> Box<Request> {
 
 fn key(v: &View, code: KeyCode) -> Step {
     let Some(row) = open_hold(v) else {
-        return list_key(v, code);
+        if open_proof(v).is_none() {
+            return list_key(v, code);
+        }
+        let unread = v.failed || (v.found.is_some() && bundle(v).is_none());
+        return match code {
+            KeyCode::Enter if unread => Step::Reload,
+            _ => Step::Nothing,
+        };
     };
     let Some(d) = report(v) else {
         // The page has no answers yet: no key can mean one.
@@ -325,11 +417,21 @@ fn list_key(v: &View, code: KeyCode) -> Step {
     if code == KeyCode::Char('p') {
         return pause(v);
     }
+    if code == KeyCode::Char('f') {
+        return Step::Write {
+            id: FEEDBACK.into(),
+            title: T::AskFeedback,
+            one_line: false,
+            // It names the goal alone: a card that moves on must not take the text away.
+            pinned: false,
+        };
+    }
     let Some(name) = key_name(code) else {
         return Step::Nothing;
     };
     let row = match entries(v).nth(v.row) {
-        Some(Entry::Todo(row)) => row,
+        Some(Entry::Todo(row) | Entry::Fyi(row)) => row,
+        Some(Entry::Preview) if code == KeyCode::Enter => return Step::Open(PREVIEW.into()),
         Some(Entry::Recovery(goals)) if code == KeyCode::Enter => {
             return Step::Send(on_queue(
                 v,
@@ -345,12 +447,15 @@ fn list_key(v: &View, code: KeyCode) -> Step {
         return Step::Nothing;
     };
     // Two actions on one key name no single action.
-    if specs.next().is_some() || !runs_row(v.snapshot, row, spec) {
+    if specs.next().is_some() || !runs_row(v, row, spec) {
         return Step::Tell(T::Unsupported);
+    }
+    if let Some(page) = row_page(v, row, spec) {
+        return Step::Open(page.into());
     }
     match spec.action.and_then(|a| row_params(v.snapshot, row, a)) {
         Some(params) => Step::Send(on_row(row, params)),
-        None => Step::Open(row.item_id.clone()),
+        None => Step::Tell(T::Unsupported),
     }
 }
 
@@ -380,6 +485,7 @@ fn hold_key(v: &View, row: &TodoItem, d: &FailureDiagnosis, code: KeyCode) -> St
             id: HINT.into(),
             title: T::AskHint,
             one_line: false,
+            pinned: true,
         },
         // Accepting the new plan belongs to the board row, which carries its version (§27.5).
         Some(params) if chosen.action == ActionKind::HoldAcceptReplan => {
@@ -402,6 +508,11 @@ fn accepts_replan(s: &Snapshot, row: &TodoItem) -> Option<P> {
 }
 
 fn write(v: &View, id: &str, text: String) -> Option<Request> {
+    if id == FEEDBACK {
+        let goal_id = v.goal.goal_id.clone();
+        let params = P::FeedbackSubmit { goal_id, text };
+        return Some(Request::about(&v.goal.goal_id, params));
+    }
     let (row, d) = (open_hold(v)?, report(v)?);
     let offered = answers(v, row, d)
         .iter()
@@ -490,7 +601,11 @@ fn premise(l: Locale, p: &PremiseReport, out: &mut Lines) {
 
 fn draw(v: &View, out: &mut Lines) -> Focus {
     let Some(row) = open_hold(v) else {
-        return draw_list(v, out);
+        let Some(proof) = open_proof(v) else {
+            return draw_list(v, out);
+        };
+        draw_proof(v, &proof, out);
+        return None;
     };
     let l = v.locale;
     out.push(Line::from(span(notice(l, &row.title), WHITE)));
@@ -535,52 +650,136 @@ fn draw_list(v: &View, out: &mut Lines) -> Focus {
             CODEX,
         )));
     }
+    feedback(v, out);
     out.push(Line::default());
     out.push(Line::from(span(T::DecideNow.text(l), GOLD)));
     let mut focus = None;
-    let start = out.len();
+    if !entries(v).any(Entry::waits) {
+        out.push(Line::from(span(T::NothingToDecide.text(l), MUTED)));
+    }
+    let mut noted = false;
     for (n, entry) in entries(v).enumerate() {
+        if !entry.waits() && !noted {
+            noted = true;
+            title(T::Fyi, l, out);
+        }
         let (first, picked) = (out.len(), n == v.row);
-        let title = match entry {
+        let name = match entry {
             Entry::Recovery(goals) => {
                 format!("{} · {}", T::Interrupted.text(l), plain(&goals.join(", ")))
             }
-            Entry::Todo(row) => notice(l, &row.title),
+            Entry::Todo(row) | Entry::Fyi(row) => notice(l, &row.title),
+            Entry::Preview => T::Preview.text(l).to_owned(),
         };
         let mark = if picked { "▸" } else { " " };
         out.push(Line::from(span(
-            format!("{mark} {title}"),
+            format!("{mark} {name}"),
             if picked { WHITE } else { TEXT },
         )));
         if !picked {
             continue;
         }
+        let enter = |key| {
+            let label = PlainMessageRef {
+                key,
+                args: Default::default(),
+            };
+            choice(l, "enter", &label, true)
+        };
         match entry {
-            Entry::Recovery(_) => {
-                let label = PlainMessageRef {
-                    key: MessageKey::ActionRecoveryResumeLabel,
-                    args: Default::default(),
-                };
-                out.push(choice(l, "enter", &label, true));
-            }
-            Entry::Todo(row) => {
+            Entry::Recovery(_) => out.push(enter(MessageKey::ActionRecoveryResumeLabel)),
+            Entry::Preview => out.push(enter(MessageKey::ViewProof)),
+            Entry::Todo(row) | Entry::Fyi(row) => {
                 if let Some(detail) = &row.detail {
                     block(l, detail, out);
+                }
+                if let Some(package) = &row.package {
+                    block(l, &package.reason, out);
                 }
                 if let Some(report) = &row.premise_report {
                     premise(l, report, out);
                 }
                 for spec in &row.actions {
-                    out.push(choice(l, &spec.key, &spec.label, runs_row(s, row, spec)));
+                    out.push(choice(l, &spec.key, &spec.label, runs_row(v, row, spec)));
                 }
             }
         }
         focus = Some((first, out.len()));
     }
-    if out.len() == start {
-        out.push(Line::from(span(T::NothingToDecide.text(l), MUTED)));
-    }
     focus
+}
+
+/// The newest word on each piece of feedback about this goal. Receiving it is not applying it.
+fn feedback(v: &View, out: &mut Lines) {
+    let sent = v.feedback.iter().filter(|f| f.goal_id == v.goal.goal_id);
+    for update in sent.rev().take(3) {
+        let color = match update.state {
+            FeedbackState::Received => CODEX,
+            FeedbackState::Applied => GEMINI,
+            FeedbackState::Archived => GOLD,
+        };
+        out.push(Line::from(span(notice(v.locale, &update.message), color)));
+    }
+}
+
+/// The proof comes first (`U51`), then the command that the person runs in another terminal.
+fn draw_proof(v: &View, proof: &Proof, out: &mut Lines) {
+    let l = v.locale;
+    let Some(bundle) = bundle(v) else {
+        let (text, color) = if v.failed || v.found.is_some() {
+            (T::ProofUnread, RED)
+        } else {
+            (T::Loading, GOLD)
+        };
+        out.push(Line::from(span(text.text(l), color)));
+        return;
+    };
+    let name = format!(
+        "{} · {} · {}",
+        bundle.milestone.as_str(),
+        T::ProofFrom.text(l),
+        plain(&bundle.sha)
+    );
+    out.push(Line::from(span(name, GOLD)));
+    if bundle.artifacts.is_empty() {
+        out.push(Line::from(span(T::NoProof.text(l), GOLD)));
+    }
+    for a in &bundle.artifacts {
+        // A flaky or unrun proof is not a pass, whatever else it says (§25.6).
+        let (mark, state, color) = match a.status.as_str() {
+            _ if a.flaky => ("⚠", T::ProofFlaky, GOLD),
+            "pass" => ("✓", T::ProofPass, GEMINI),
+            "fail" => ("✗", T::ProofFail, RED),
+            _ => ("–", T::ProofNotRun, GOLD),
+        };
+        let mut text = format!("{mark} {} · {}", notice(l, &a.title), state.text(l));
+        if a.required {
+            text.push_str(&format!(" · {}", T::ProofRequired.text(l)));
+        }
+        out.push(Line::from(span(text, color)));
+        out.push(Line::from(span(format!("  {}", notice(l, &a.how)), MUTED)));
+        if let Some(excerpt) = &a.excerpt {
+            block(l, excerpt, out);
+        }
+    }
+    for transition in &bundle.unexercised_transitions {
+        let text = format!("{}: {}", T::Unexercised.text(l), plain(transition));
+        out.push(Line::from(span(text, GOLD)));
+    }
+    if matches!(proof, Proof::Failed(_)) {
+        return;
+    }
+    let commands = about(v.snapshot, &v.snapshot.todo.fyi, &v.goal.goal_id)
+        .filter(|row| row.kind == TodoKind::M1Preview)
+        .flat_map(|row| &row.actions)
+        .filter_map(|spec| spec.copy.as_ref());
+    for (n, command) in commands.enumerate() {
+        if n == 0 {
+            title(T::RunIt, l, out);
+        }
+        let text = format!("  {}", plain(&command.display));
+        out.push(Line::from(span(text, WHITE)));
+    }
 }
 
 fn draw_hold(v: &View, row: &TodoItem, d: &FailureDiagnosis, out: &mut Lines) -> Focus {

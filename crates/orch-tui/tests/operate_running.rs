@@ -129,6 +129,11 @@ impl Rig {
         };
         rig.until("a connection", |r| r.screen.connected());
         rig.settle();
+        // A goal that waits for nothing starts on the home.
+        if rig.screen.open_goal().is_none() {
+            rig.key('g');
+            rig.settle();
+        }
         rig
     }
 
@@ -772,4 +777,205 @@ fn a_hint_that_is_too_long_or_about_an_older_hold_is_not_sent() {
     r.settle();
     r.settle();
     assert!(r.sent().is_empty());
+}
+
+fn write(r: &mut Rig, text: &str) {
+    for c in text.chars() {
+        r.key(c);
+    }
+    r.settle();
+}
+
+#[test]
+fn feedback_about_the_goal_leaves_once_and_its_fate_is_shown() {
+    for (name, end) in [("feedback_applied", "C00016"), ("feedback_archived", "F13")] {
+        let mut r = Rig::load(name, 0.0);
+        r.key('ㄹ');
+        write(&mut r, "평점 색을 바꿔 줘");
+        assert!(r.sent().is_empty(), "typing sent something");
+        for _ in 0..5 {
+            r.enter();
+        }
+        r.idle();
+        r.until_shown(end);
+        let sent = r.sent();
+        assert_eq!(sent.len(), 1, "{name}");
+        assert_eq!(
+            sent[0].params,
+            P::FeedbackSubmit {
+                goal_id: "G1".into(),
+                text: "평점 색을 바꿔 줘".into()
+            }
+        );
+        // The engine refuses feedback that names a row.
+        assert!(sent[0].item_id.is_none() && sent[0].expect.item_version.is_none());
+        assert_eq!(sent[0].target.as_ref().map(|t| t.id.as_str()), Some("G1"));
+        assert!(!r.draw().contains("평점 색을 바꿔 줘"));
+    }
+}
+
+#[test]
+fn feedback_being_typed_survives_a_new_row() {
+    let mut data = scenario("hold_blocked");
+    let mut newer = data["script"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["event"]["kind"] == "todo_upsert")
+        .unwrap()
+        .clone();
+    newer["after_s"] = json!(30.0);
+    newer["event"]["item"]["version"] = json!(2);
+    data["script"].as_array_mut().unwrap().push(newer);
+    let mut r = Rig::start(&data, 16.0, OPERATE);
+    r.key('f');
+    write(&mut r, "keep me");
+    r.advance(20.0);
+    r.until("the new row", |r| r.state().todo.decide_now[0].version == 2);
+    thread::sleep(Duration::from_millis(600));
+    r.until_shown("keep me");
+    r.settle();
+    r.enter();
+    r.idle();
+    assert_eq!(r.kinds(), [ActionKind::FeedbackSubmit]);
+}
+
+#[test]
+fn refused_or_lost_feedback_is_not_sent_again() {
+    let mut data = scenario("feedback_applied");
+    data["responses"] = json!([]);
+    let mut r = Rig::start(&data, 0.0, OPERATE);
+    r.key('f');
+    write(&mut r, "refused");
+    r.enter();
+    r.idle();
+    assert_eq!(r.screen.notice(), Some(T::Rejected));
+    assert!(r.draw().contains("refused"), "the text was thrown away");
+    assert_eq!(r.sent().len(), 1);
+
+    let mut r = Rig::load("feedback_applied", 0.0);
+    r.key('f');
+    write(&mut r, "lost");
+    r.wire.lose_answer.store(true, SeqCst);
+    r.enter();
+    r.until("loss", |r| !r.screen.connected());
+    assert_eq!(r.screen.notice(), Some(T::Unknown));
+    r.wire.down.store(false, SeqCst);
+    r.until("reconnection", |r| r.screen.connected());
+    r.settle();
+    r.settle();
+    assert_eq!(r.sent().len(), 1);
+
+    let mut r = Rig::start(&scenario("feedback_applied"), 0.0, READ_ONLY);
+    r.key('f');
+    write(&mut r, "no rights");
+    r.enter();
+    r.settle();
+    assert!(r.sent().is_empty());
+}
+
+#[test]
+fn the_m1_preview_shows_its_proof_first_and_runs_nothing() {
+    // The engine marks the goal but adds no row yet: both ways lead to the same page.
+    for bare in [false, true] {
+        let mut data = scenario("m1_preview_web");
+        if bare {
+            let script = data["script"].as_array_mut().unwrap();
+            script.retain(|s| s["event"]["kind"] != "todo_upsert");
+        }
+        let mut r = Rig::start(&data, 26.0, OPERATE);
+        let list = r.draw();
+        assert!(list.contains(ko(T::Fyi)) && list.contains(ko(T::NothingToDecide)));
+        r.enter();
+        r.until_shown(ko(T::ProofFrom));
+        let page = r.draw();
+        assert!(page.contains("/api/places") && page.contains(ko(T::ProofNotRun)));
+        assert!(page.contains(ko(T::Unexercised)));
+        let proof = page.find("/api/places");
+        let run = page.find("npm run dev");
+        assert!(bare == run.is_none() && (bare || proof < run), "{page}");
+        r.settle();
+        r.enter();
+        r.press(KeyCode::Esc);
+        assert!(r.draw().contains(ko(T::DecideNow)));
+        assert!(r.sent().is_empty());
+    }
+}
+
+#[test]
+fn a_proof_of_another_commit_or_milestone_is_not_shown() {
+    for (pointer, value) in [
+        ("/queries/proof/milestone", json!("M2")),
+        ("/queries/proof/goal_id", json!("G2")),
+        ("/queries/proof/artifacts/0/sha", json!("0000000")),
+    ] {
+        let mut data = scenario("m1_preview_web");
+        *data.pointer_mut(pointer).unwrap() = value;
+        let mut r = Rig::start(&data, 26.0, OPERATE);
+        r.enter();
+        r.until_shown(ko(T::ProofUnread));
+        assert!(!r.draw().contains("/api/places"));
+    }
+}
+
+#[test]
+fn a_failed_proof_shows_which_check_failed_before_it_is_answered() {
+    let mut r = Rig::load("s4_proof_failed", 21.0);
+    r.key('d');
+    r.until_shown(ko(T::ProofFrom));
+    assert!(r.draw().contains(ko(T::ProofFail)));
+    // The keys of the row do nothing on the page of its proof.
+    r.settle();
+    r.key('r');
+    r.enter();
+    assert!(r.sent().is_empty());
+}
+
+#[test]
+fn a_note_is_put_away_once_with_the_version_that_was_read() {
+    let mut r = Rig::load("package_auto_logged", 9.0);
+    assert!(r.draw().contains(ko(T::Fyi)) && r.draw().contains("dtype_backend"));
+    let version = r.state().todo.fyi[0].version;
+    r.key('x');
+    r.key('x');
+    r.idle();
+    let sent = r.sent();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(
+        sent[0].params,
+        P::TodoDismiss {
+            item_id: "package_auto_installed:D7".into()
+        }
+    );
+    bound(&sent[0], "package_auto_installed:D7", version);
+    assert!(r.state().todo.fyi.is_empty());
+}
+
+#[test]
+fn a_note_that_changed_after_it_was_drawn_is_not_put_away() {
+    let mut data = scenario("package_auto_logged");
+    let script = data["script"].as_array_mut().unwrap();
+    script.retain(|s| s["after_s"].as_f64().unwrap() < 10.0);
+    let mut newer = script
+        .iter()
+        .find(|s| s["event"]["kind"] == "todo_upsert")
+        .unwrap()
+        .clone();
+    newer["after_s"] = json!(30.0);
+    newer["event"]["item"]["version"] = json!(2);
+    script.push(newer);
+    let mut r = Rig::start(&data, 9.0, OPERATE);
+    r.advance(25.0);
+    // The link has the new row before the screen draws it.
+    thread::sleep(Duration::from_millis(600));
+    r.key('x');
+    assert_eq!(r.screen.notice(), Some(T::Changed));
+    r.draw();
+    r.key('x');
+    assert!(r.sent().is_empty(), "a row nobody could read was put away");
+    r.settle();
+    r.settle();
+    r.key('x');
+    r.idle();
+    bound(&r.sent()[0], "package_auto_installed:D7", 2);
 }
