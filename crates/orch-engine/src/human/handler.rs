@@ -1517,7 +1517,10 @@ impl Board {
         }
         match (folder.kind, folder_choice) {
             (FolderKind::Plain, "git_init") => {
-                if !make_repository(Path::new(&repo.source_path)) {
+                if !make_repository(
+                    Path::new(&repo.source_path),
+                    self.folder_guard.home.as_deref(),
+                ) {
                     return Ok(refused(req));
                 }
             }

@@ -764,10 +764,20 @@ impl<'a, P: Pool> Resident<'a, P> {
         } else {
             humans.facts.modes.run_mode
         };
+        // A lease lost while its rules were off pauses the work once they are in force.
+        let prev = if run_mode == orch_contract::RunMode::Foreground
+            && humans.facts.modes.run_mode != run_mode
+            && prev == orch_contract::LeaseState::Lost
+        {
+            orch_contract::LeaseState::NotUsed
+        } else {
+            prev
+        };
         // The screens show the mode in force and send `exit_choice` by it.
         humans.facts.modes.run_mode = run_mode;
         // The terminal that started this manager can go before its screen takes the lease.
-        let next = if next == orch_contract::LeaseState::NotUsed
+        let next = if run_mode == orch_contract::RunMode::Foreground
+            && next == orch_contract::LeaseState::NotUsed
             && humans.since.elapsed() >= crate::human::handler::LEASE_TTL
         {
             orch_contract::LeaseState::Lost
@@ -2439,6 +2449,116 @@ pub(super) mod tests {
         assert!(ends(&mut resident, Lost)?);
         resident.sync_lease_state(Held)?;
         assert!(crate::control::paused(&db)?);
+        Ok(())
+    }
+
+    /// §22.3: the lease rules are off in unattended mode. A screen that never came, or one that
+    /// went without an exit choice, pauses nothing there, so `orch status` (the live snapshot)
+    /// must not call the engine paused while work goes on.
+    #[test]
+    fn an_unattended_manager_without_a_screen_reads_as_running() -> Test {
+        let tmp = tempfile::tempdir()?;
+        let (paths, _db) = startable(tmp.path())?;
+        let python = PathBuf::from("/usr/bin/python3");
+        let mut measure = roomy;
+        let mut resident =
+            Resident::open(&paths, "R1", &python, Seats::default(), &mut measure, &At)?;
+        resident.serve_humans(ServerOptions::new(Arc::new(|_| {
+            crate::human::server::PeerContext::new(
+                None,
+                crate::peercheck::PeerVerdict {
+                    level: crate::peercheck::PeerLevel::Operate,
+                    reasons: Vec::new(),
+                    agent: None,
+                },
+            )
+        })))?;
+        resident.set_run_mode(orch_contract::RunMode::Unattended);
+        // No screen took the lease within a lease's time.
+        let humans = resident.humans.as_mut().ok_or("no screens")?;
+        humans.since = Instant::now()
+            .checked_sub(crate::human::handler::LEASE_TTL)
+            .ok_or("clock")?;
+        resident.sync_lease()?;
+        assert!(!crate::control::paused(&resident.conn)?);
+        let facts = &resident.humans.as_ref().ok_or("no screens")?.facts;
+        let snap = crate::uxview::snapshot(
+            &resident.conn,
+            facts,
+            200.0,
+            &mut crate::uxview::TodoVersions::new(),
+        )
+        .map_err(|_| Error::Invalid("snapshot"))?;
+        assert_eq!(snap.engine.paused_reason, None);
+        assert_eq!(snap.engine.state, orch_contract::EngineState::Running);
+        Ok(())
+    }
+
+    /// A lease lost in unattended mode stops nothing; once a person applies foreground mode,
+    /// the manager without a screen pauses as any foreground one does.
+    #[test]
+    fn a_lease_lost_unattended_pauses_only_once_foreground_is_applied() -> Test {
+        use orch_contract::LeaseState::{Held, Lost};
+        let tmp = tempfile::tempdir()?;
+        let (paths, mut db) = startable(tmp.path())?;
+        let policy = apply::tests::folder("[hosts.mac]\nkind = 'mac'\n", apply::tests::ROUTES);
+        let set_mode = |db: &mut Connection, mode: &str, now: f64| -> Test {
+            fs::write(
+                policy.path().join("policy.toml"),
+                format!("[run]\nmode = \"{mode}\"\n"),
+            )?;
+            let plan = apply::plan(db, policy.path())?;
+            apply::apply(db, policy.path(), &plan.hash, now)?;
+            Ok(())
+        };
+        set_mode(&mut db, "unattended", 2.0)?;
+        let python = PathBuf::from("/usr/bin/python3");
+        let mut measure = roomy;
+        let mut resident =
+            Resident::open(&paths, "R1", &python, Seats::default(), &mut measure, &At)?;
+        resident.serve_humans_with_control(
+            ServerOptions::new(Arc::new(|_| {
+                crate::human::server::PeerContext::new(
+                    None,
+                    crate::peercheck::PeerVerdict {
+                        level: crate::peercheck::PeerLevel::Operate,
+                        reasons: Vec::new(),
+                        agent: None,
+                    },
+                )
+            })),
+            policy.path().to_owned(),
+            None,
+        )?;
+        let shown = |resident: &Resident<'_, Seats>| -> std::result::Result<_, Error> {
+            let facts = &resident
+                .humans
+                .as_ref()
+                .ok_or(Error::Invalid("screens"))?
+                .facts;
+            let mut versions = crate::uxview::TodoVersions::new();
+            let snap = crate::uxview::snapshot(&resident.conn, facts, 200.0, &mut versions)
+                .map_err(|_| Error::Invalid("snapshot"))?;
+            Ok((snap.engine.state, snap.engine.paused_reason))
+        };
+        resident.sync_lease_state(Held)?;
+        resident.sync_lease_state(Lost)?;
+        assert!(!crate::control::paused(&db)?);
+        assert_eq!(
+            shown(&resident)?,
+            (orch_contract::EngineState::Running, None)
+        );
+
+        set_mode(&mut db, "foreground", 3.0)?;
+        assert!(resident.sync_lease_state(Lost)?);
+        assert!(crate::control::paused(&db)?);
+        assert_eq!(
+            shown(&resident)?,
+            (
+                orch_contract::EngineState::Paused,
+                Some("lease_lost".to_owned())
+            )
+        );
         Ok(())
     }
 

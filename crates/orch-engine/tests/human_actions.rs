@@ -10,6 +10,7 @@ use orch_contract::{
     ProofKind, RunMode, Snapshot, TargetRef, TextOrigin, ids::Kind,
 };
 use orch_engine::human::handler::Board;
+use orch_engine::phase0::folder::FolderGuard;
 use orch_engine::phase0::proof::store_bundle;
 use orch_engine::uxview::{self, EngineFacts, TodoVersions};
 use orch_store::Connection;
@@ -398,4 +399,27 @@ fn a_start_without_a_target_is_for_the_repository_the_manager_serves() {
     let elsewhere = TargetRef::new(Kind::Repo, "R1").unwrap();
     let reply = db.act_on("r-2", start("add search"), None, Some(elsewhere));
     assert_eq!(reply.status, ActionStatus::Rejected);
+}
+
+#[test]
+fn git_init_leaves_out_what_the_persons_global_excludes_file_lists() {
+    // The person's own ignore rules: `core.excludesFile` in ~/.gitconfig and the default
+    // ~/.config/git/ignore both list `.env`. `git add -A` by the person would leave it out.
+    let mut db = Db::new("done");
+    let home = db.dir.path().join("home");
+    fs::create_dir_all(home.join(".config/git")).unwrap();
+    fs::write(home.join(".config/git/ignore"), ".env\n").unwrap();
+    let global = home.join(".gitignore_global");
+    fs::write(&global, ".env\n").unwrap();
+    let gitconfig = format!("[core]\n\texcludesFile = {}\n", global.display());
+    fs::write(home.join(".gitconfig"), gitconfig).unwrap();
+    let state = db.dir.path().join("state");
+    let guard = FolderGuard::new(state.clone(), db.dir.path().join("config"), Some(home));
+    db.board = Board::new().with_folder_guard(guard).with_state_root(state);
+    let source = db.dir.path().join("source");
+    fs::write(source.join("app.py"), "print()\n").unwrap();
+    fs::write(source.join(".env"), "API_KEY=secret\n").unwrap();
+    let r = db.act("g-1", start_in("add search", "git_init"), None);
+    assert_eq!(r.status, ActionStatus::Done, "{r:?}");
+    assert_eq!(git(&source, &["ls-files"]), "app.py");
 }

@@ -8,7 +8,7 @@ use orch_contract::{
     ArtifactForm, AttemptMode, BriefingScope, CONTRACT_VERSION, CardRow, CardState, CommanderState,
     CommanderView, Counters, DisplayText, EngineHealth, EngineState, GoalPhase, GoalRow, HoldBrief,
     HoldKind, LandingTarget, LeaseState, MessageRef, Milestone, OrchestrationView, PlaybookKind,
-    PremiseReport, RecoveryBanner, Snapshot, StopState, TextOrigin, VerifyShare,
+    PremiseReport, RecoveryBanner, RunMode, Snapshot, StopState, TextOrigin, VerifyShare,
 };
 use orch_store::read::{self, AttemptRow, LineageRow, StopRow};
 use orch_store::{Connection, StoreError, notices, v4, work};
@@ -454,13 +454,16 @@ fn pause_info(conn: &Connection, facts: &EngineFacts) -> Result<Option<PauseInfo
 }
 
 /// §27.3 `EngineHealth`: a full stop or a human queue pause reads as `"human"`, while a
-/// foreground lease loss (either in `kv` or `facts.lease == LeaseState::Lost`) reads as
+/// foreground lease loss (either in `kv` or `facts.lease == LeaseState::Lost`, which pauses
+/// nothing in unattended mode) reads as
 /// `"lease_lost"` (Mock rules D2, `recovery_lease_lost.json`).
 fn engine(facts: &EngineFacts, stops: &[StopRow], pause: Option<PauseInfo>) -> EngineHealth {
     let human = pause.is_some_and(|p| !p.lease_lost) || stops.iter().any(|s| s.scope == "all");
     let reason = if human {
         Some("human")
-    } else if pause.is_some_and(|p| p.lease_lost) || facts.lease == LeaseState::Lost {
+    } else if pause.is_some_and(|p| p.lease_lost)
+        || (facts.lease == LeaseState::Lost && facts.modes.run_mode == RunMode::Foreground)
+    {
         Some("lease_lost")
     } else {
         None

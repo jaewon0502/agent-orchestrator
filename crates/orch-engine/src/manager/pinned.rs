@@ -178,13 +178,22 @@ pub fn version_of(exe: &Path, env: &[(&str, &str)]) -> Option<String> {
 }
 
 fn version_within(exe: &Path, env: &[(&str, &str)], limit: Duration) -> Option<String> {
-    let version = version::parse_version(&printed(exe, "--version", env, limit)?)?;
+    let version = version::parse_version(&printed(exe, &["--version"], env, limit)?)?;
     Some(version::version_text(version))
 }
 
-/// Whether the option column of `exe --help` lists every one of `flags`.
-fn takes_flags(exe: &Path, flags: &[&str], env: &[(&str, &str)]) -> bool {
-    let help = printed(exe, "--help", env, VERSION_TIMEOUT).unwrap_or_default();
+/// The free command of `harness` that lists the options its adapter passes: Codex takes them
+/// after `exec`, and the help of a CLI does not list those of its commands.
+fn help_args(harness: &str) -> &'static [&'static str] {
+    match harness {
+        "codex" => &["exec", "--help"],
+        _ => &["--help"],
+    }
+}
+
+/// Whether the option column of the help that `exe args` prints lists every one of `flags`.
+fn takes_flags(exe: &Path, args: &[&str], flags: &[&str], env: &[(&str, &str)]) -> bool {
+    let help = printed(exe, args, env, VERSION_TIMEOUT).unwrap_or_default();
     // A flag that a description only mentions is not one the CLI takes: an option's line
     // starts with a dash, and its description comes after a gap.
     let listed: Vec<&str> = help
@@ -201,14 +210,14 @@ fn takes_flags(exe: &Path, flags: &[&str], env: &[(&str, &str)]) -> bool {
     flags.iter().all(|flag| listed.contains(flag))
 }
 
-/// What the free command `exe arg` prints on either stream (agy's help goes to stderr).
+/// What the free command `exe args` prints on either stream (agy's help goes to stderr).
 /// `None` when it does not start, fails or takes too long.
-fn printed(exe: &Path, arg: &str, env: &[(&str, &str)], limit: Duration) -> Option<String> {
+fn printed(exe: &Path, args: &[&str], env: &[(&str, &str)], limit: Duration) -> Option<String> {
     // A file, not a pipe: a long answer never blocks the CLI, and a process it leaves behind
     // holds nothing open that is waited for.
     let mut out = tempfile::tempfile().ok()?;
     let mut child = Command::new(exe)
-        .arg(arg)
+        .args(args)
         .envs(env.iter().copied())
         .stdin(Stdio::null())
         .stdout(out.try_clone().ok()?)
@@ -294,7 +303,7 @@ fn look(
 /// Pin a copy of the CLI `found` (as PATH names it) when the manager has no usable one, and
 /// give the pinned version. Claude Code updates itself and keeps older builds beside the new
 /// one: the newest tested one of those is taken when the installed one is not tested. Without
-/// one, an installed version above the tested range is taken when its `--help` lists every
+/// one, an installed version above the tested range is taken when its help lists every
 /// flag the adapter needs (§4.7, owner decision 2026-12-08).
 ///
 /// # Errors
@@ -377,7 +386,7 @@ fn pin_tested(
         return Err(NoPin::Unusable);
     }
     // The bytes that are kept are the ones checked.
-    if how == "auto_free_check" && !takes_flags(&staged, flags, env) {
+    if how == "auto_free_check" && !takes_flags(&staged, help_args(harness), flags, env) {
         return Err(NoPin::Untested(version));
     }
     let version_dir = dir.join(&version);
