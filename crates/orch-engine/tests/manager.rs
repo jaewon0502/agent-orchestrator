@@ -1705,6 +1705,72 @@ fn merging_the_last_card_of_a_running_goal_makes_its_briefing_and_a_crash_left_g
     assert!(!f.timed(&clock).tick().unwrap());
 }
 
+/// The `verify_share.target` the only briefing was stored with.
+fn briefed_target(f: &Fixture) -> f64 {
+    let payload: String = f
+        .conn
+        .query_row("SELECT payload_json FROM briefings", [], |r| r.get(0))
+        .unwrap();
+    let payload: serde_json::Value = serde_json::from_str(&payload).unwrap();
+    payload["verify_share"]["target"].as_f64().unwrap()
+}
+
+#[test]
+fn a_goal_done_briefing_keeps_the_verify_share_target_of_the_applied_policy() {
+    use orch_engine::policy::snapshot::bundle_hash;
+
+    // No policy applied: the default.
+    let mut f = Fixture::new(false);
+    let clock = Manual(std::cell::Cell::new(100.0));
+    finish_the_only_card(&mut f, &clock);
+    assert_eq!(briefed_target(&f), 0.7);
+
+    let files = |share: &str| {
+        let offering = "offerings = [{ harness = 'claude', route = 'claude_plan', \
+                        model = 'critic', effort = 'max' }]\n";
+        let routes: String = ["plan", "test", "build", "verify", "chore"]
+            .map(|role| format!("[roles.{role}]\n{offering}"))
+            .concat();
+        std::collections::BTreeMap::from(
+            [
+                ("routes.toml", routes),
+                (
+                    "aliases.toml",
+                    "[harness.claude.critic]\nmodel = 'critic-model'\nvendor = 'anthropic'\n"
+                        .into(),
+                ),
+                ("hosts.toml", "[hosts.mac]\nkind = 'mac'\n".into()),
+                (
+                    "policy.toml",
+                    format!("[quality]\nverify_share_target = {share}\n"),
+                ),
+                ("rubrics/default.md", "x\n".into()),
+            ]
+            .map(|(name, text)| (name.to_owned(), text)),
+        )
+    };
+    let mut f = Fixture::new(false);
+    let applied = files("0.57");
+    orch_store::write(&mut f.conn, |tx| {
+        orch_store::policy::insert_policy_snapshot(tx, &bundle_hash(&applied), &applied, 1.0)
+    })
+    .unwrap();
+    assert!(orch_engine::manager::apply::applied_policy(&f.conn).is_some());
+    finish_the_only_card(&mut f, &clock);
+    assert_eq!(briefed_target(&f), 0.57);
+
+    // A later policy leaves the stored briefing as it was.
+    let later = files("0.4");
+    orch_store::write(&mut f.conn, |tx| {
+        orch_store::policy::insert_policy_snapshot(tx, &bundle_hash(&later), &later, 150.0)
+    })
+    .unwrap();
+    clock.0.set(200.0);
+    f.timed(&clock).tick().unwrap();
+    assert_eq!(briefings(&f), 1);
+    assert_eq!(briefed_target(&f), 0.57);
+}
+
 #[test]
 fn a_failed_goal_done_briefing_still_settles_the_goal_and_requests_the_source_compare() {
     let mut f = Fixture::new(false);
