@@ -12,6 +12,7 @@ use orch_contract::{
 use orch_mock::{MockEngine, scenario_dir};
 use orch_tui::{
     i18n::ScreenText as T,
+    interaction::terminal::CopyRoute,
     link::{EngineLink, LinkAccess},
     maedeup::operate::Operate,
 };
@@ -978,4 +979,44 @@ fn a_note_that_changed_after_it_was_drawn_is_not_put_away() {
     r.key('x');
     r.idle();
     bound(&r.sent()[0], "package_auto_installed:D7", 2);
+}
+
+#[test]
+fn the_run_command_is_copied_as_shown_and_never_run() {
+    let mut r = Rig::load("m1_preview_web", 26.0);
+    let copied = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&copied);
+    r.screen.set_copier(move |text| {
+        sink.lock().unwrap().push(text.to_owned());
+        CopyRoute::Osc52
+    });
+    r.key('c');
+    r.enter();
+    r.until_shown(ko(T::RunIt));
+    r.settle();
+    r.key('ㅊ');
+    let command = "cd /work/orch-state/previews/G1 && npm run dev";
+    assert_eq!(*copied.lock().unwrap(), [command, command]);
+    assert!(r.draw().contains(command));
+    assert!(r.sent().is_empty());
+}
+
+#[test]
+fn a_command_that_hides_something_is_not_copied() {
+    let mut data = scenario("m1_preview_web");
+    for step in data["script"].as_array_mut().unwrap() {
+        if let Some(copy) = step["event"].pointer_mut("/item/actions/1/copy") {
+            copy["display"] = json!("npm run dev\u{202e}\n rm");
+        }
+    }
+    let mut r = Rig::start(&data, 26.0, OPERATE);
+    let copied = Arc::new(Mutex::new(0));
+    let sink = Arc::clone(&copied);
+    r.screen.set_copier(move |_| {
+        *sink.lock().unwrap() += 1;
+        CopyRoute::Osc52
+    });
+    r.key('c');
+    assert_eq!(r.screen.notice(), Some(T::Unsupported));
+    assert_eq!(*copied.lock().unwrap(), 0);
 }

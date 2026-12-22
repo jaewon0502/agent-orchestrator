@@ -289,8 +289,23 @@ fn row_page<'a>(v: &View, item: &'a TodoItem, spec: &ActionSpec) -> Option<&'a s
 fn runs_row(v: &View, item: &TodoItem, spec: &ActionSpec) -> bool {
     match spec.action {
         Some(action) => row_params(v.snapshot, item, action).is_some(),
-        None => row_page(v, item, spec).is_some(),
+        None => row_page(v, item, spec).is_some() || command(spec).is_some(),
     }
+}
+
+/// The engine's own command behind a copy key. The person pastes and runs it (§26.9), so text
+/// that would not look the same on the screen is no command to copy.
+fn command(spec: &ActionSpec) -> Option<&str> {
+    let text = spec.copy.as_ref()?.display.as_str();
+    (!text.is_empty() && plain(text) == text).then_some(text)
+}
+
+/// The copy keys of this goal's preview.
+fn preview_commands<'a>(v: &View<'a>) -> impl Iterator<Item = &'a ActionSpec> {
+    about(v.snapshot, &v.snapshot.todo.fyi, &v.goal.goal_id)
+        .filter(|row| row.kind == TodoKind::M1Preview)
+        .flat_map(|row| &row.actions)
+        .filter(|spec| command(spec).is_some())
 }
 
 /// One answer to a hold that this page can send.
@@ -392,13 +407,21 @@ fn on_queue(v: &View, params: P) -> Box<Request> {
 
 fn key(v: &View, code: KeyCode) -> Step {
     let Some(row) = open_hold(v) else {
-        if open_proof(v).is_none() {
+        let Some(proof) = open_proof(v) else {
             return list_key(v, code);
-        }
+        };
         let unread = v.failed || (v.found.is_some() && bundle(v).is_none());
         return match code {
             KeyCode::Enter if unread => Step::Reload,
-            _ => Step::Nothing,
+            _ if matches!(proof, Proof::Failed(_)) || bundle(v).is_none() => Step::Nothing,
+            _ => {
+                let name = key_name(code);
+                let mut offered = preview_commands(v).filter(|s| Some(&s.key) == name.as_ref());
+                match (offered.next().and_then(command), offered.next()) {
+                    (Some(text), None) => Step::Copy(text.into()),
+                    _ => Step::Nothing,
+                }
+            }
         };
     };
     let Some(d) = report(v) else {
@@ -452,6 +475,9 @@ fn list_key(v: &View, code: KeyCode) -> Step {
     }
     if let Some(page) = row_page(v, row, spec) {
         return Step::Open(page.into());
+    }
+    if let Some(text) = command(spec) {
+        return Step::Copy(text.into());
     }
     match spec.action.and_then(|a| row_params(v.snapshot, row, a)) {
         Some(params) => Step::Send(on_row(row, params)),
@@ -769,16 +795,13 @@ fn draw_proof(v: &View, proof: &Proof, out: &mut Lines) {
     if matches!(proof, Proof::Failed(_)) {
         return;
     }
-    let commands = about(v.snapshot, &v.snapshot.todo.fyi, &v.goal.goal_id)
-        .filter(|row| row.kind == TodoKind::M1Preview)
-        .flat_map(|row| &row.actions)
-        .filter_map(|spec| spec.copy.as_ref());
-    for (n, command) in commands.enumerate() {
+    for (n, spec) in preview_commands(v).enumerate() {
         if n == 0 {
             title(T::RunIt, l, out);
         }
-        let text = format!("  {}", plain(&command.display));
+        let text = format!("  {}", command(spec).unwrap_or_default());
         out.push(Line::from(span(text, WHITE)));
+        out.push(choice(l, &spec.key, &spec.label, true));
     }
 }
 
