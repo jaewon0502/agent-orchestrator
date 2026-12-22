@@ -492,6 +492,7 @@ fn a_receipt_ends_the_wait_for_its_request() {
             question: None,
             from_draft: false,
             settles: false,
+            basis: Basis::Goals(Vec::new()),
             before: r.screen.current(),
         });
         let response = json!({"request_id": "x", "status": "accepted", "receipt": receipt});

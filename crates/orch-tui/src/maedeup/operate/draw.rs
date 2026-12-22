@@ -606,7 +606,10 @@ impl Operate {
     }
 
     fn status(&self, l: Locale) -> Option<(String, Color)> {
-        if let Some(n) = &self.notice {
+        // Being taken and waiting is one thing to say, not two.
+        let waits = self.settling.is_some();
+        let notice = self.notice.as_ref();
+        if let Some(n) = notice.filter(|n| !waits || n.text != T::Received) {
             let mut text = n.text.text(l).to_owned();
             if let Some(detail) = &n.detail {
                 text.push_str(" · ");
@@ -617,7 +620,12 @@ impl Operate {
                 text.push_str(T::Settling.text(l));
             }
             let calm = matches!(n.text, T::Done | T::Cancelled | T::StopDone | T::MovedOn);
-            return Some((text, if calm { GEMINI } else { RED }));
+            let color = match n.text {
+                _ if calm => GEMINI,
+                T::Received | T::NewState => GOLD,
+                _ => RED,
+            };
+            return Some((text, color));
         }
         if self.sent.is_some() {
             return Some((T::Sending.text(l).into(), GOLD));

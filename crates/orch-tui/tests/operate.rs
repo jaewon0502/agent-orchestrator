@@ -102,7 +102,7 @@ fn approval_names_the_drawn_version_and_a_held_enter_sends_it_once() {
         (displayed.version, displayed.hash.as_str()),
         (1, "sha256:g1-v1")
     );
-    assert_eq!(r.screen.notice(), Some(T::Done));
+    assert_eq!(r.screen.notice(), Some(T::Received));
     assert_ne!(r.phase(), GoalPhase::Blueprint);
     // The page moved on: another Enter has nothing to approve.
     r.enter();

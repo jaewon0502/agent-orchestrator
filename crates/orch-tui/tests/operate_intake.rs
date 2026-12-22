@@ -149,7 +149,7 @@ fn a_lost_start_is_unknown_and_the_goal_is_not_started_twice() {
     r.settle();
     assert_eq!(started(&r).len(), 1);
     // The sentence stays, next to the notice that the first try may have worked.
-    assert!(r.draw().contains("once") && r.draw().contains(ko(T::Unknown)));
+    assert!(r.draw().contains("once") && r.draw().contains(ko(T::NewState)));
 }
 
 #[test]

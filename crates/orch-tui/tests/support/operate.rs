@@ -6,12 +6,12 @@
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use orch_client::{ClientError, EngineClient};
 use orch_contract::{
-    ActionKind, ActionRequest, ActionResponse, GoalPhase, Locale, Snapshot, UxEvent,
+    ActionKind, ActionRequest, ActionResponse, ActionStatus, GoalPhase, Locale, Snapshot, UxEvent,
 };
 use orch_mock::{MockEngine, scenario_dir};
 use orch_tui::{
     i18n::ScreenText as T,
-    link::{EngineLink, LinkAccess},
+    link::{EngineLink, ForegroundWatch, LinkAccess, LinkError},
     maedeup::operate::Operate,
 };
 use ratatui::{Terminal, backend::TestBackend};
@@ -30,6 +30,17 @@ pub const OPERATE: u8 = 0;
 pub const STOP_ONLY: u8 = 1;
 pub const READ_ONLY: u8 = 2;
 
+/// What becomes of the next action, for [`Wire::fate`].
+pub const RUN: u8 = 0;
+/// The engine runs it, but its answer comes too late.
+pub const LATE: u8 = 1;
+/// It is lost, and so is any answer.
+pub const DROP: u8 = 2;
+/// The engine says that it is busy.
+pub const BUSY: u8 = 3;
+/// The engine takes it and has done nothing yet.
+pub const ACCEPT: u8 = 4;
+
 #[derive(Default)]
 pub struct Wire {
     /// Every call fails, as after the engine went away.
@@ -38,6 +49,11 @@ pub struct Wire {
     pub lose_answer: AtomicBool,
     /// Answers arrive, but no event does: the feed is behind.
     pub hold_events: AtomicBool,
+    pub fate: AtomicU8,
+    /// An action other than a stop waits for its answer until this is cleared.
+    pub hold_answer: AtomicBool,
+    pub waiting: AtomicBool,
+    pub hellos: AtomicUsize,
     pub level: AtomicU8,
     pub polls: AtomicUsize,
 }
@@ -58,6 +74,7 @@ impl Client {
 
 impl EngineClient for Client {
     fn hello(&mut self) -> Result<String, ClientError> {
+        self.wire.hellos.fetch_add(1, SeqCst);
         self.mock()?.hello()
     }
     fn snapshot(&mut self) -> Result<Snapshot, ClientError> {
@@ -73,6 +90,35 @@ impl EngineClient for Client {
         events
     }
     fn act(&mut self, request: &ActionRequest) -> Result<ActionResponse, ClientError> {
+        if request.action() != ActionKind::Stop {
+            let end = Instant::now() + LIMIT;
+            while self.wire.hold_answer.load(SeqCst) {
+                self.wire.waiting.store(true, SeqCst);
+                assert!(Instant::now() < end, "the answer was never released");
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+        let silent = |why: &str| Err(ClientError::Offline(why.into()));
+        match self.wire.fate.swap(RUN, SeqCst) {
+            LATE => {
+                self.mock()?.act(request)?;
+                return silent("timed out");
+            }
+            DROP => return silent("timed out"),
+            BUSY => return silent("engine busy"),
+            ACCEPT => {
+                return Ok(ActionResponse {
+                    request_id: request.request_id.clone(),
+                    status: ActionStatus::Accepted,
+                    receipt: None,
+                    error: None,
+                    challenge: None,
+                    effects: Vec::new(),
+                    result: None,
+                });
+            }
+            _ => {}
+        }
         let response = self.mock()?.act(request);
         if self.wire.lose_answer.swap(false, SeqCst) {
             self.wire.down.store(true, SeqCst);
@@ -91,6 +137,20 @@ pub struct Rig {
     pub wire: Arc<Wire>,
     pub now: Instant,
     pub size: (u16, u16),
+}
+
+fn connect(mock: &Arc<Mutex<MockEngine>>, wire: &Arc<Wire>) -> Result<ForegroundWatch, LinkError> {
+    let client = Client {
+        mock: Arc::clone(mock),
+        wire: Arc::clone(wire),
+    };
+    let mut link = EngineLink::new(client).with_access(|c| match c.wire.level.load(SeqCst) {
+        OPERATE => LinkAccess::Operate { leased: false },
+        STOP_ONLY => LinkAccess::StopOnly,
+        _ => LinkAccess::ReadOnly,
+    });
+    link.connect()?;
+    link.watch_foreground(|_| Ok(()))
 }
 
 pub fn scenario(name: &str) -> Value {
@@ -120,23 +180,7 @@ impl Rig {
         wire.down.store(down, SeqCst);
         let shared = (Arc::clone(&mock), Arc::clone(&wire));
         let now = Instant::now();
-        let screen = Operate::new(
-            move || {
-                let client = Client {
-                    mock: Arc::clone(&shared.0),
-                    wire: Arc::clone(&shared.1),
-                };
-                let mut link =
-                    EngineLink::new(client).with_access(|c| match c.wire.level.load(SeqCst) {
-                        OPERATE => LinkAccess::Operate { leased: false },
-                        STOP_ONLY => LinkAccess::StopOnly,
-                        _ => LinkAccess::ReadOnly,
-                    });
-                link.connect()?;
-                link.watch_foreground(|_| Ok(()))
-            },
-            now,
-        );
+        let screen = Operate::new(move || connect(&shared.0, &shared.1), now);
         Self {
             screen,
             mock,
@@ -144,6 +188,11 @@ impl Rig {
             now,
             size: (100, 50),
         }
+    }
+
+    /// A connection of its own to the same engine.
+    pub fn watch(&self) -> ForegroundWatch {
+        connect(&self.mock, &self.wire).unwrap()
     }
 
     /// One turn of the terminal loop: take in the engine's news, then draw.

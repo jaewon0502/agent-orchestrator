@@ -248,6 +248,14 @@ impl Mailbox {
         }
     }
 
+    /// Take out the writes that were queued before the consent to them was void.
+    fn drop_writes(&self) -> VecDeque<Command> {
+        let mut inbox = self.lock();
+        let (writes, rest) = inbox.queue.drain(..).partition(Command::is_write);
+        inbox.queue = rest;
+        writes
+    }
+
     /// Refuse every later request and return the ones still waiting, to answer `Offline`.
     fn shut(&self) -> Vec<Command> {
         let mut inbox = self.lock();
@@ -328,6 +336,10 @@ impl ForegroundFrame {
 /// the link's typed answer after any frame change it caused has been published. Every
 /// accepted request is answered: one still queued when the watch goes offline, completes
 /// its exit or is dropped gets `Offline` (an accepted stop is still sent on drop).
+///
+/// Except for an exit, `Offline` means that the request was not sent, and `NoAnswer` that it
+/// was and may have been carried out. After `NoAnswer` the subscription goes on if it still
+/// answers, writes queued behind the request get `Offline`, and a stop behind it is sent.
 pub struct ForegroundWatch {
     latest: Arc<Mutex<View>>,
     mailbox: Arc<Mailbox>,
@@ -756,6 +768,7 @@ impl<C: EngineClient + Send + 'static> EngineLink<C> {
                     };
                     // No final poll or heartbeat on a relinquished subscription. Otherwise
                     // poll even after a command so repeated input cannot starve the lease.
+                    let unanswered = error == Some(LinkError::NoAnswer);
                     let next = if closes {
                         Some(Err(LinkError::Offline))
                     } else if let Some(e) = error
@@ -778,6 +791,12 @@ impl<C: EngineClient + Send + 'static> EngineLink<C> {
                     }
                     for command in behind {
                         command.refuse(LinkError::Offline);
+                    }
+                    if unanswered {
+                        // As after a loss, but a stop that waits goes out on the next turn.
+                        for command in inbox.drop_writes() {
+                            command.refuse(LinkError::Offline);
+                        }
                     }
                     if let Some(deliver) = deliver {
                         deliver();

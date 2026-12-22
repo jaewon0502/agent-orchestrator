@@ -64,11 +64,21 @@ fn a_lost_connection_is_not_a_first_one_and_its_refusal_goes_with_it() {
 #[test]
 fn a_reconnection_keeps_what_was_said_about_a_request() {
     let mut r = Rig::load("s0_three_questions", 5.0);
+    r.wire.fate.store(DROP, SeqCst);
+    r.key('1');
+    r.until("the end of the wait", |r| !r.screen.busy());
+    lose(&mut r);
+    repair(&mut r);
+    assert_eq!(r.screen.notice(), Some(T::NoAnswer));
+
+    // This one was carried out, so the state it comes back to is a new one.
+    let mut r = Rig::load("s0_three_questions", 5.0);
     r.wire.lose_answer.store(true, SeqCst);
     r.key('1');
     r.until("the loss", |r| !r.screen.connected());
-    repair(&mut r);
     assert_eq!(r.screen.notice(), Some(T::Unknown));
+    repair(&mut r);
+    assert_eq!(r.screen.notice(), Some(T::NewState));
 }
 
 #[test]

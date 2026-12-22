@@ -387,6 +387,9 @@ screen_text! {
     Rejected = "result.rejected",
     Stale = "result.stale",
     Unknown = "result.unknown",
+    NoAnswer = "result.no_answer",
+    NewState = "result.new_state",
+    Received = "result.received",
     Changed = "result.changed",
     NotNow = "result.not_now",
     Expired = "result.expired",
@@ -399,6 +402,7 @@ screen_text! {
     MovedOn = "result.moved_on",
     StopSent = "stop.sent",
     StopDone = "stop.done",
+    StopUnsent = "stop.unsent",
     StopUnknown = "stop.unknown",
 }
 
