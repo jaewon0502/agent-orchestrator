@@ -48,7 +48,11 @@ esac
 printf '{"type":"system","subtype":"init","cwd":"%s","model":"%s","claude_code_version":"2.1.337","permissionMode":"default","tools":[%s,"StructuredOutput"],"apiKeySource":"none","mcp_servers":[]}\n' "$(pwd -P)" "$model" "$tools"
 case "$kind" in
 questions) answer='{"questions":[{"topic":"scope","prompt":"Where do notes live?","options":["A file","A database","Memory"]}]}';;
-design) answer='@DESIGN@';;
+design) answer='@DESIGN@'
+  # The person's wish to divide the work parts the two zones.
+  if [ -f '@ROOT@/ran/overlaps' ]; then
+    case "$prompt" in *'one zone is enough'*) ;; *) answer='@OVERLAP@';; esac
+  fi;;
 cards) answer='@CARDS@';;
 judge)
   if [ -f '@ROOT@/ran/judge-fails' ]; then
@@ -124,12 +128,17 @@ done
 [ "$failed" -eq 0 ]
 "##;
 
-fn design() -> String {
+fn design(overlaps: bool) -> String {
+    let mut zones =
+        vec![serde_json::json!({"id": "app", "name": "App", "paths": ["src/notes/**"]})];
+    if overlaps {
+        zones.push(serde_json::json!({"id": "add", "name": "Add", "paths": ["src/notes/add.py"]}));
+    }
     serde_json::json!({
         "form": "cli",
         "headline": "Keep short notes",
         "sections": [{"title": "Use", "body": "notes add TEXT"}, {"title": "Store", "body": "one file"}],
-        "zones": [{"id": "app", "name": "App", "paths": ["src/notes/**"]}],
+        "zones": zones,
         "skeleton": [],
         "milestones": [
             {"milestone": "M1", "goal": "Add a note", "proofs": [{
@@ -300,7 +309,8 @@ impl Home {
             script(&home.0.join("bin").join(name), "#!/bin/sh\nexit 1\n");
         }
         let claude = CLAUDE
-            .replace("@DESIGN@", &design())
+            .replace("@DESIGN@", &design(false))
+            .replace("@OVERLAP@", &design(true))
             .replace("@CARDS@", cards)
             .replace("@ROOT@", at);
         script(&home.0.join("bin/claude"), &claude);
@@ -877,6 +887,8 @@ fn a_killed_manager_is_replaced(kind: &str, at: usize) {
     orch.opens();
     let again = || home.calls().iter().filter(|c| *c == kind).count() == 2;
     home.until("the step again", |_| again());
+    // The page of the goal says that it went on by itself.
+    orch.goes("g", "ui.operate.run.resumed");
     home.unmark(&held);
     orch.briefed();
     let mut calls = CALLS.to_vec();
@@ -1064,4 +1076,34 @@ fn leaving_can_stop_everything_while_a_worker_runs() {
     orch.ends();
     assert_eq!(home.status()["engine"]["stops"][0]["scope"], "all");
     assert_eq!(home.calls(), CALLS[..6]);
+}
+
+/// A design that breaks a rule cannot be confirmed; the person's words make the next one.
+#[test]
+fn a_design_that_breaks_a_rule_is_made_again_as_the_person_says() {
+    let home = Home::new();
+    home.mark("overlaps");
+    let mut orch = home.blueprint("a notes command");
+    orch.shows("violation.zones_overlap");
+    // The list has this title already, and the refusal repeats it below.
+    let title = fixed(
+        include_str!("../../orch-tui/locales/ko.toml"),
+        "ui.operate.violations",
+    );
+    orch.press("\r");
+    orch.until("the refusal", |page| page.matches(&title).count() == 2);
+    assert_eq!(home.status()["goals"][0]["phase"], "blueprint");
+    // The engine had the planner try once more by itself before it asked the person.
+    assert_eq!(home.calls(), ["questions", "design", "design"]);
+
+    orch.goes("e", "ui.operate.ask.revise");
+    orch.types("one zone is enough");
+    orch.press("\r");
+    orch.until("the second design", |page| {
+        page.contains(" v2 ") && !has(page, "violation.zones_overlap")
+    });
+    assert!(home.prompt("design").contains("one zone is enough"));
+    orch.goes("\r", "ui.operate.run.cards_now");
+    orch.briefed();
+    assert_eq!(home.status()["goals"][0]["cards_merged"], 3);
 }
