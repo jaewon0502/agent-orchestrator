@@ -824,3 +824,55 @@ fn an_unusable_repair_gives_the_row_back() -> Test {
     assert_eq!(room.rows(), [TodoKind::ProofFailed]);
     Ok(())
 }
+
+/// DESIGN.md §25.5, §27.8: a proof's two runs are the same SHA run twice, so flakiness means
+/// the product, not the first run. A notes tool that keeps its notes in the folder it runs
+/// in, and refuses a note it already has, is correct and must pass.
+#[test]
+fn the_second_run_of_a_proof_does_not_see_what_the_first_one_wrote() -> Test {
+    let script = Script::default();
+    let mut room = Room::launched(&script)?;
+    fs::write(
+        &room.python,
+        "#!/bin/sh\nif [ -e notes.txt ]; then echo 'that note is already there'; exit 1; fi\n\
+         echo note > notes.txt\necho added a note\n",
+    )?;
+    room.merge(Some("M1"), 20.0)?;
+    prove(&mut room, &script);
+    let bundle = room.proof(Milestone::M1).ok_or("no proof")?;
+    let artifact = &bundle.artifacts[0];
+    let excerpt = artifact.excerpt.as_ref().map(|e| e.text.clone());
+    assert_eq!(
+        (artifact.status.as_str(), artifact.flaky),
+        ("pass", false),
+        "{excerpt:?}"
+    );
+    assert!(room.rows().is_empty(), "{:?}", room.rows());
+    assert!(!gate::holds_briefing(&room.db, &room.goal)?);
+    Ok(())
+}
+
+/// Each run has a scratch HOME and TMPDIR of its own, as the local checks do (local.rs), so a
+/// tool that keeps its state under `~` never reads or writes the person's own home.
+#[test]
+fn a_proof_run_has_a_home_of_its_own() -> Test {
+    let script = Script::default();
+    let mut room = Room::launched(&script)?;
+    fs::write(
+        &room.python,
+        "#!/bin/sh\necho added home=${HOME:-unset} tmp=${TMPDIR:-unset}\n",
+    )?;
+    room.merge(Some("M1"), 20.0)?;
+    prove(&mut room, &script);
+    let bundle = room.proof(Milestone::M1).ok_or("no proof")?;
+    let text = bundle.artifacts[0]
+        .excerpt
+        .as_ref()
+        .map(|e| e.text.clone())
+        .unwrap_or_default();
+    assert!(
+        !text.contains("home=unset") && !text.contains("tmp=unset"),
+        "{text}"
+    );
+    Ok(())
+}
