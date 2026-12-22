@@ -216,16 +216,28 @@ fn printed(exe: &Path, args: &[&str], env: &[(&str, &str)], limit: Duration) -> 
     // A file, not a pipe: a long answer never blocks the CLI, and a process it leaves behind
     // holds nothing open that is waited for.
     let mut out = tempfile::tempfile().ok()?;
-    let mut child = Command::new(exe)
+    let mut command = Command::new(exe);
+    command
         .args(args)
         .envs(env.iter().copied())
         .stdin(Stdio::null())
         .stdout(out.try_clone().ok()?)
         .stderr(out.try_clone().ok()?)
-        .process_group(0)
-        .spawn()
-        .ok()?;
+        .process_group(0);
     let deadline = Instant::now() + limit;
+    let mut child = loop {
+        match command.spawn() {
+            Ok(child) => break child,
+            // Linux runs no file that is open for writing (ETXTBSY). A copy made just now can
+            // still be open in a child that another thread forked and that has yet to exec.
+            Err(e)
+                if e.kind() == io::ErrorKind::ExecutableFileBusy && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => return None,
+        }
+    };
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
@@ -663,10 +675,16 @@ mod tests {
         assert_eq!(pin.read(TESTED), Err(Drift));
     }
 
-    /// A CLI that prints `version`, at `path`.
+    /// A CLI that prints `version`, at `path`. A shell writes it, so a test thread that forks
+    /// meanwhile does not keep it open, which Linux refuses to run (ETXTBSY).
     fn cli(path: &Path, version: &str) {
-        fs::write(path, format!("#!/bin/sh\necho '{version} (fake)'\n")).unwrap();
-        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        let text = format!("#!/bin/sh\necho '{version} (fake)'\n");
+        let status = Command::new("sh")
+            .args(["-c", r#"printf '%s' "$1" > "$2" && chmod 755 "$2""#, "sh"])
+            .arg(text)
+            .arg(path)
+            .status();
+        assert!(status.unwrap().success());
     }
 
     #[test]
@@ -756,6 +774,21 @@ mod tests {
         let entry = &value["versions"]["1.4.0"];
         assert_eq!(entry["how"], "auto_free_check");
         assert_eq!(entry["promoted_at"].as_str().unwrap().len(), 20);
+    }
+
+    /// Only Linux refuses to run a file that is open for writing.
+    #[test]
+    fn a_cli_that_is_still_open_for_writing_is_asked_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("fake");
+        cli(&exe, "1.2.3");
+        let open = fs::OpenOptions::new().append(true).open(&exe).unwrap();
+        let closing = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            drop(open);
+        });
+        assert_eq!(version_of(&exe, &[]).as_deref(), Some("1.2.3"));
+        closing.join().unwrap();
     }
 
     #[test]
