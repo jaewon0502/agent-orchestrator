@@ -20,7 +20,7 @@ use orch_adapter_codex::CodexAdapter;
 use orch_client::{ClientError, SocketAccess, SocketClient, human_socket};
 use orch_contract::{
     ActionStatus, FolderInfo, FolderKind, GoalPhase, LeaseState, Level, LoginState, MessageRef,
-    RunMode,
+    RunMode, Snapshot,
 };
 use orch_engine::manager::install::{self, Found, InstallError};
 use orch_engine::manager::ports::Clock as _;
@@ -403,7 +403,7 @@ fn hold(root: &Path) -> Option<Held> {
     if !link.client_mut().has_lease() {
         return None;
     }
-    let interrupted = |s: &orch_contract::Snapshot| {
+    let interrupted = |s: &Snapshot| {
         let banner = s.recovery.clone();
         banner.filter(|b| b.cause == "lease_lost")
     };
@@ -504,17 +504,30 @@ impl Keeper {
     }
 }
 
-/// How many goals of the screen's last picture would go on without it. None does once a
-/// person stopped or paused everything, and one that is briefed only waits for its landing.
-fn under_way(watch: &ForegroundWatch) -> usize {
-    let Ok(snapshot) = watch.latest() else {
-        return 0;
-    };
+/// What the screen's last picture leaves behind when it closes.
+#[derive(Debug, PartialEq)]
+enum Left {
+    /// Nothing to ask about.
+    Nothing,
+    /// Goals that go on only with a choice.
+    Goals(usize),
+    /// Workers that a person's own pause lets finish.
+    Workers(i64),
+}
+
+/// A full stop leaves nothing, and a goal that is briefed only waits for its landing.
+fn left(snapshot: &Snapshot) -> Left {
     let engine = &snapshot.engine;
-    let halted = engine.stops.iter().any(|s| s.scope == "all")
-        || engine.paused_reason.as_deref() == Some("human");
-    if snapshot.modes.run_mode != RunMode::Foreground || halted {
-        return 0;
+    if snapshot.modes.run_mode != RunMode::Foreground
+        || engine.stops.iter().any(|s| s.scope == "all")
+    {
+        return Left::Nothing;
+    }
+    if engine.paused_reason.as_deref() == Some("human") {
+        return match snapshot.counters.running {
+            0 => Left::Nothing,
+            running => Left::Workers(running),
+        };
     }
     let waits_or_ended = |phase| {
         matches!(
@@ -527,17 +540,35 @@ fn under_way(watch: &ForegroundWatch) -> usize {
         )
     };
     let goals = snapshot.goals.iter();
-    goals.filter(|g| !waits_or_ended(g.phase)).count()
+    match goals.filter(|g| !waits_or_ended(g.phase)).count() {
+        0 => Left::Nothing,
+        count => Left::Goals(count),
+    }
 }
 
 /// The exit choice of §26.7. Without one the lease runs out and the manager pauses.
-fn leave(watch: &ForegroundWatch) {
-    let count = under_way(watch);
-    if count == 0 {
+fn leave(watch: &ForegroundWatch, paths: &StatePaths) {
+    // A stop pressed just before may not be in the last picture yet.
+    if matches!(install::fully_stopped(paths), Ok(true)) {
         return;
     }
-    let answer = ask(&say(L, Msg::LeaveAsk, &[("count", &count.to_string())]));
-    match answer.unwrap_or_default().to_ascii_lowercase().as_str() {
+    let choose = |msg, count: String| {
+        let answer = ask(&say(L, msg, &[("count", &count)]));
+        answer.unwrap_or_default().to_ascii_lowercase()
+    };
+    let choice = match watch.latest().map_or(Left::Nothing, |s| left(&s)) {
+        Left::Nothing => return,
+        Left::Goals(count) => choose(Msg::LeaveAsk, count.to_string()),
+        Left::Workers(count) => {
+            if choose(Msg::LeaveAskPaused, count.to_string()) == "s" {
+                let _ = light::stop().emit();
+            } else {
+                tell(Msg::LeaveStillPaused, &[]);
+            }
+            return;
+        }
+    };
+    match choice.as_str() {
         "b" => {}
         "s" => {
             let _ = light::stop().emit();
@@ -605,7 +636,7 @@ pub(crate) fn open(place: Place) -> ExitCode {
     match keeper.end() {
         Some(held) => {
             tell_news(held.news);
-            leave(&held.watch);
+            leave(&held.watch, &place.paths);
         }
         None if had && matches!(answering(&place.paths.root), Ok(true)) => {
             tell(Msg::LeaveUnknown, &[]);
@@ -716,4 +747,49 @@ pub(crate) fn doctor(place: &Place) -> Reply {
     }
     let high = report.findings.iter().any(|f| f.level == Level::High);
     Reply::out(u8::from(high), out.join("\n") + "\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn picture() -> Snapshot {
+        let text = include_str!("../../orch-mock/scenarios/exit_foreground_busy.json");
+        let scenario: serde_json::Value = serde_json::from_str(text).unwrap();
+        serde_json::from_value(scenario["snapshot"].clone()).unwrap()
+    }
+
+    #[test]
+    fn leaving_asks_only_about_what_goes_on() {
+        assert_eq!(left(&picture()), Left::Goals(1));
+
+        let mut s = picture();
+        s.engine.paused_reason = Some("lease_lost".into());
+        assert_eq!(left(&s), Left::Goals(1));
+
+        let mut s = picture();
+        s.modes.run_mode = RunMode::Unattended;
+        assert_eq!(left(&s), Left::Nothing);
+
+        let mut s = picture();
+        s.goals[0].phase = GoalPhase::Briefing;
+        assert_eq!(left(&s), Left::Nothing);
+
+        let mut s = picture();
+        s.engine.stops.push(orch_contract::StopState {
+            scope: "all".into(),
+            targets: Vec::new(),
+            since: 0.0,
+        });
+        assert_eq!(left(&s), Left::Nothing);
+    }
+
+    #[test]
+    fn a_persons_own_pause_still_tells_of_the_workers_that_finish() {
+        let mut s = picture();
+        s.engine.paused_reason = Some("human".into());
+        assert_eq!(left(&s), Left::Workers(2));
+        s.counters.running = 0;
+        assert_eq!(left(&s), Left::Nothing);
+    }
 }

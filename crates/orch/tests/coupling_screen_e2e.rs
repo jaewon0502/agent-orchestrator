@@ -8,7 +8,7 @@
 use std::fs;
 use std::hash::{BuildHasher, RandomState};
 use std::io::Write as _;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, Command, Stdio};
@@ -222,9 +222,13 @@ fn page(cells: &[Vec<Option<char>>]) -> String {
     lines.join("\n")
 }
 
+/// Written by a shell: a file this process held open for writing could still be open in a child
+/// that another test forks, and would then not run (ETXTBSY).
 fn script(path: &Path, text: &str) {
-    fs::write(path, text).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    let write = r#"printf '%s' "$1" >"$2" && chmod 755 "$2""#;
+    let mut shell = Command::new("/bin/sh");
+    let done = shell.args(["-c", write, "sh", text]).arg(path).status();
+    assert!(done.unwrap().success());
 }
 
 struct Home(PathBuf);
@@ -722,8 +726,41 @@ fn a_paused_goal_starts_nothing_until_orch_is_opened_again() {
     home.until("the pause", paused);
     home.unmark("hold-build");
     thread::sleep(Duration::from_secs(4));
-    assert!(!home.calls().contains(&"whole-test".into()));
+    // The build that ran finishes; not even its judge starts.
+    assert_eq!(home.calls(), CALLS[..6]);
     home.goes_on();
+}
+
+/// `p` is the person's own pause: opening `orch` again does not lift it.
+#[test]
+fn a_persons_pause_stays_and_leaving_tells_of_the_worker_that_still_runs() {
+    let home = Home::new();
+    home.mark("hold-build");
+    let mut orch = home.running();
+    home.called("build");
+    let by_person = |s: &serde_json::Value| s["engine"]["paused_reason"] == "human";
+    orch.press("p");
+    home.until("the pause", by_person);
+    orch.press("q");
+    let asked = ko("leave_ask_paused");
+    orch.until("the question", |_| orch.said(&asked) == 1);
+    assert_eq!(orch.said(&ko("leave_ask")), 0);
+    orch.types("\r");
+    let told = ko("leave_still_paused");
+    orch.until("the answer", |_| orch.said(&told) == 1);
+    orch.ends();
+    home.unmark("hold-build");
+    thread::sleep(Duration::from_secs(4));
+    assert_eq!(home.calls(), CALLS[..6]);
+    assert!(by_person(&home.status()));
+
+    let mut orch = home.orch();
+    orch.opens();
+    orch.goes("g", "ui.operate.paused");
+    assert!(by_person(&home.status()));
+    orch.press("p");
+    orch.briefed();
+    assert_eq!(home.calls(), CALLS);
 }
 
 #[test]
@@ -736,7 +773,8 @@ fn a_goal_whose_terminal_was_closed_pauses_and_goes_on_when_orch_is_opened_again
     home.until("the pause", paused);
     home.unmark("hold-build");
     thread::sleep(Duration::from_secs(4));
-    assert!(!home.calls().contains(&"whole-test".into()));
+    // The build that ran finishes; not even its judge starts.
+    assert_eq!(home.calls(), CALLS[..6]);
     home.goes_on();
 }
 
@@ -812,6 +850,8 @@ fn a_full_stop_on_the_screen_ends_the_worker_and_holds_until_a_person_lifts_it()
     orch.until("the question", |_| orch.said(&asked) == 1);
     orch.types("n\r");
     orch.until("the refusal", |_| orch.said(&ko("open_cancelled")) == 1);
+    drop(orch.keys.take());
+    orch.until("its end", |_| orch.out.with_extension("rc").exists());
     assert_eq!(home.status()["engine"]["stops"][0]["scope"], "all");
 
     home.unmark("hold-build");

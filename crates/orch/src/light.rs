@@ -93,6 +93,8 @@ messages! {
     LeavePaused = "leave_paused",
     LeaveBackground = "leave_background",
     LeaveUnclear = "leave_unclear",
+    LeaveAskPaused = "leave_ask_paused",
+    LeaveStillPaused = "leave_still_paused",
     LeaveUnknown = "leave_unknown",
     SayUnknown = "say_unknown",
     SayNoTerminal = "say_no_terminal",
