@@ -23,6 +23,7 @@ pub mod junit;
 pub mod manager;
 pub mod mergeq;
 pub mod model;
+mod pasted;
 pub mod peercheck;
 pub mod phase0;
 pub mod playbooks;

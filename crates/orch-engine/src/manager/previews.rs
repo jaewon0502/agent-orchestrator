@@ -1,23 +1,34 @@
 //! The M1 preview (DESIGN.md §25.5): a folder a person can try the first milestone in, and the
-//! command to do it. It is made from the commit the proofs passed on, once a passing bundle,
-//! so what a person added to it stays. orch never runs the command.
+//! command to do it. It is made from the commit the proofs passed on, beside the manager on a
+//! thread of its own, and swapped into place when it is whole. What a person changed or added
+//! there is never deleted. orch never runs the command.
 
+use std::collections::BTreeMap;
 use std::fs;
-use std::io::ErrorKind;
-use std::os::unix::fs::DirBuilderExt;
-use std::path::Path;
+use std::io::{self, ErrorKind, Read};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::JoinHandle;
 
-use orch_contract::{CommandSpec, Milestone, ProofKind, ProofStep};
+use orch_contract::{CommandSpec, Milestone, ProofKind, ProofPath, ProofStep};
 use orch_store::write::kv_set;
 use orch_store::{Connection, StoreError, read};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
+use sha2::{Digest, Sha256};
 
-use super::engine::{Error, Result};
-use super::prompt;
+use super::engine::{Error, Result, event};
+use crate::events::Level;
 use crate::gitops::Canonical;
+use crate::pasted;
 use crate::phase0::gate;
-use crate::phase0::proof::{ProofSelector, load_bundle, m1_preview_ready};
+use crate::phase0::proof::{ProofSelector, bundle_gate_passed, load_bundle};
 use crate::state::StatePaths;
+
+/// How long a folder that could not be made or removed waits for another try.
+const RETRY_S: f64 = 60.0;
 
 /// What is remembered of a preview that was made.
 #[derive(Serialize, Deserialize)]
@@ -25,80 +36,254 @@ pub(crate) struct Preview {
     pub(crate) bundle_id: String,
     pub(crate) run: CommandSpec,
     pub(crate) created_at: f64,
+    folder: PathBuf,
+    /// [`fingerprint`] of the folder as it was made.
+    made: String,
 }
-
-const BLOCKED: Error = Error::Invalid("the preview folder cannot be written");
 
 fn key(goal_id: &str) -> String {
     format!("goal:{goal_id}:m1_preview")
 }
 
-/// The preview of a goal, while the latest M1 proofs still pass.
+fn record(conn: &Connection, goal_id: &str) -> std::result::Result<Option<Preview>, StoreError> {
+    Ok(read::kv_get(conn, &key(goal_id))?.and_then(|v| serde_json::from_value(v).ok()))
+}
+
+/// The id and time of the latest M1 bundle, when it passed and every M1 card is still merged
+/// as it was when the bundle was made.
+fn proved(
+    conn: &Connection,
+    goal_id: &str,
+) -> std::result::Result<Option<(String, String, f64)>, StoreError> {
+    let Some(bundle) = load_bundle(conn, ProofSelector::Goal(goal_id, Some(Milestone::M1)))? else {
+        return Ok(None);
+    };
+    let merged = gate::merged_at(conn, goal_id, Milestone::M1)?;
+    let stands = bundle_gate_passed(&bundle) && merged.is_some_and(|at| bundle.created_at >= at);
+    Ok(stands.then_some((bundle.bundle_id, bundle.sha, bundle.created_at)))
+}
+
+/// The preview of a goal, while the folder is there and the proofs it was made from stand.
 pub(crate) fn published(
     conn: &Connection,
     goal_id: &str,
 ) -> std::result::Result<Option<Preview>, StoreError> {
-    let Some(stored) = read::kv_get(conn, &key(goal_id))? else {
+    let Some(preview) = record(conn, goal_id)? else {
         return Ok(None);
     };
-    if !m1_preview_ready(conn, goal_id)? {
-        return Ok(None);
-    }
-    Ok(serde_json::from_value(stored).ok())
+    let current = proved(conn, goal_id)?.is_some_and(|(id, _, _)| id == preview.bundle_id);
+    Ok((current && preview.folder.is_dir()).then_some(preview))
 }
 
-/// Make the folder of a goal whose M1 proofs passed, unless it was made from them already.
-/// Returns whether it was made now.
-pub(super) fn publish(
-    conn: &mut Connection,
-    git: &Canonical,
-    paths: &StatePaths,
-    goal_id: &str,
-    now: f64,
-) -> Result<bool> {
-    if !m1_preview_ready(conn, goal_id)? {
-        return Ok(false);
-    }
-    let Some(bundle) = load_bundle(conn, ProofSelector::Goal(goal_id, Some(Milestone::M1)))? else {
-        return Ok(false);
-    };
-    if published(conn, goal_id)?.is_some_and(|p| p.bundle_id == bundle.bundle_id) {
-        return Ok(false);
-    }
-    let steps = gate::steps(conn, goal_id)?;
-    let Some(step) = tried(&steps) else {
-        return Ok(false);
-    };
-    let previews = paths.root.join("previews");
-    match fs::DirBuilder::new().mode(0o700).create(&previews) {
-        Err(e) if e.kind() != ErrorKind::AlreadyExists => return Err(BLOCKED),
-        _ => {}
-    }
-    let folder = previews.join(goal_id);
-    match fs::remove_dir_all(&folder) {
-        Err(e) if e.kind() != ErrorKind::NotFound => return Err(BLOCKED),
-        _ => {}
-    }
-    git.materialize(&bundle.sha, &folder, "main", None)?;
-    let preview = Preview {
-        bundle_id: bundle.bundle_id,
-        run: command_in(&folder, step),
-        created_at: bundle.created_at,
-    };
-    let value =
-        serde_json::to_value(&preview).map_err(|_| Error::Invalid("cannot record the preview"))?;
-    orch_store::write(conn, |tx| kv_set(tx, &key(goal_id), &value, now))?;
-    Ok(true)
+enum Job {
+    Make {
+        git: Arc<Canonical>,
+        previews: PathBuf,
+        goal_id: String,
+        sha: String,
+        preview: Box<Preview>,
+        /// The fingerprint of the folder this one replaces, as it was made.
+        old: Option<String>,
+    },
+    /// Remove the folder of an ended goal unless a person changed it.
+    Remove { folder: PathBuf, made: String },
 }
 
-/// The command to try M1 with: a success path that needs no input, when there is one.
+enum Done {
+    Made(Box<Preview>),
+    Removed,
+    Stopped,
+}
+
+struct Task {
+    goal_id: String,
+    cancel: Arc<AtomicBool>,
+    thread: JoinHandle<std::result::Result<Done, String>>,
+}
+
+/// The preview folder being made or removed, one at a time.
+#[derive(Default)]
+pub(super) struct Previews {
+    task: Option<Task>,
+    /// Goals whose folder could not be made or removed, and when to try again.
+    retry_at: BTreeMap<String, f64>,
+}
+
+impl Drop for Previews {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.cancel.store(true, Ordering::Relaxed);
+            let _ = task.thread.join();
+        }
+    }
+}
+
+impl Previews {
+    pub(super) fn busy(&self) -> bool {
+        self.task.is_some()
+    }
+
+    /// Do not put a folder into place any more; [`Self::collect`] still joins the thread.
+    pub(super) fn cancel(&self) {
+        if let Some(task) = &self.task {
+            task.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Record what the finished thread did.
+    pub(super) fn collect(&mut self, conn: &mut Connection, now: f64) -> Result<bool> {
+        let Some(task) = self.task.take_if(|t| t.thread.is_finished()) else {
+            return Ok(false);
+        };
+        let goal_id = task.goal_id;
+        let done = task
+            .thread
+            .join()
+            .unwrap_or_else(|_| Err("the preview thread failed".to_owned()));
+        match done {
+            Ok(Done::Stopped) => {}
+            Ok(Done::Made(preview)) => {
+                let value = serde_json::to_value(&preview)
+                    .map_err(|_| Error::Invalid("cannot record the preview"))?;
+                orch_store::write(conn, |tx| kv_set(tx, &key(&goal_id), &value, now))?;
+            }
+            Ok(Done::Removed) => {
+                orch_store::write(conn, |tx| {
+                    tx.execute("DELETE FROM kv WHERE key = ?1", [key(&goal_id)])?;
+                    Ok(())
+                })?;
+            }
+            Err(reason) => {
+                let reason = format!("cannot prepare the M1 preview: {reason}");
+                orch_store::write(conn, |tx| {
+                    event(
+                        tx,
+                        "admission_blocked",
+                        Level::Warn,
+                        &[("goal", &goal_id), ("host", "mac")],
+                        json!({"reasons": [reason]}),
+                        now,
+                    )
+                })?;
+                self.retry_at.insert(goal_id, now + RETRY_S);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Start on the folder of a running goal that has new proofs, else on the folder of an
+    /// ended goal.
+    pub(super) fn advance(
+        &mut self,
+        conn: &Connection,
+        git: &Arc<Canonical>,
+        paths: &StatePaths,
+        repo: &str,
+        now: f64,
+    ) -> Result<bool> {
+        if self.busy() {
+            return Ok(false);
+        }
+        self.retry_at.retain(|_, at| *at > now);
+        let Some((goal_id, job)) = self.next(conn, git, paths, repo)? else {
+            return Ok(false);
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&cancel);
+        let thread = std::thread::Builder::new()
+            .name("orch-preview".to_owned())
+            .spawn(move || run(job, &stop))
+            .map_err(|_| Error::Invalid("cannot start the preview thread"))?;
+        self.task = Some(Task {
+            goal_id,
+            cancel,
+            thread,
+        });
+        Ok(true)
+    }
+
+    fn next(
+        &self,
+        conn: &Connection,
+        git: &Arc<Canonical>,
+        paths: &StatePaths,
+        repo: &str,
+    ) -> Result<Option<(String, Job)>> {
+        for goal_id in gate::running_goals(conn, repo)? {
+            if self.retry_at.contains_key(&goal_id) {
+                continue;
+            }
+            let Some((bundle_id, sha, created_at)) = proved(conn, &goal_id)? else {
+                continue;
+            };
+            let old = record(conn, &goal_id)?;
+            if old.as_ref().is_some_and(|p| p.bundle_id == bundle_id) {
+                continue;
+            }
+            let steps = gate::steps(conn, &goal_id)?;
+            let Some(step) = tried(&steps) else {
+                continue;
+            };
+            let previews = paths.root.join("previews");
+            let folder = previews.join(&goal_id);
+            let preview = Box::new(Preview {
+                bundle_id,
+                run: command_in(&folder, step),
+                created_at,
+                folder,
+                made: String::new(),
+            });
+            let job = Job::Make {
+                git: Arc::clone(git),
+                previews,
+                goal_id: goal_id.clone(),
+                sha,
+                preview,
+                old: old.map(|p| p.made),
+            };
+            return Ok(Some((goal_id, job)));
+        }
+        for goal_id in ended(conn, repo)? {
+            if self.retry_at.contains_key(&goal_id) {
+                continue;
+            }
+            let Some(preview) = record(conn, &goal_id)? else {
+                continue;
+            };
+            let job = Job::Remove {
+                folder: preview.folder,
+                made: preview.made,
+            };
+            return Ok(Some((goal_id, job)));
+        }
+        Ok(None)
+    }
+}
+
+/// The goals of `repo` with a preview whose cards are no longer being worked on.
+fn ended(conn: &Connection, repo: &str) -> std::result::Result<Vec<String>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT g.id FROM goals g JOIN kv k ON k.key = 'goal:' || g.id || ':m1_preview' \
+         WHERE g.repo_id = ?1 \
+           AND NOT (g.state IN ('active', 'done') AND g.phase = 'running') \
+         ORDER BY g.id",
+    )?;
+    let rows = stmt.query_map([repo], |r| r.get(0))?;
+    Ok(rows.collect::<std::result::Result<_, _>>()?)
+}
+
+/// The command to try M1 with: the first success path, a required one before the others.
 fn tried(steps: &[(Milestone, Vec<ProofStep>)]) -> Option<&ProofStep> {
     steps
         .iter()
         .filter(|(milestone, _)| *milestone == Milestone::M1)
         .flat_map(|(_, steps)| steps)
-        .filter(|s| s.kind == ProofKind::CliTranscript && s.command.is_some())
-        .min_by_key(|s| (!s.required, s.stdin.is_some()))
+        .filter(|s| {
+            s.kind == ProofKind::CliTranscript
+                && s.path == ProofPath::Success
+                && s.command.is_some()
+        })
+        .min_by_key(|s| !s.required)
 }
 
 /// The command of `step` as run in `folder`. `display` is what a person pastes into a shell.
@@ -110,43 +295,378 @@ fn command_in(folder: &Path, step: &ProofStep) -> CommandSpec {
         folder.join(&run.cwd)
     };
     run.cwd = cwd.display().to_string();
-    let quoted = |text: &str| prompt::command(&[text.to_owned()]);
-    let env: String = run
-        .env
-        .iter()
-        .map(|v| format!("{}={} ", v.name, quoted(&v.value)))
-        .collect();
-    run.display = format!(
-        "cd {} && {env}{}",
-        quoted(&run.cwd),
-        prompt::command(&run.argv)
-    );
+    run.display = pasted::line(&run, step.stdin.as_deref());
     run
+}
+
+fn run(job: Job, cancel: &AtomicBool) -> std::result::Result<Done, String> {
+    let written = |e: io::Error| format!("the preview folder cannot be written ({})", e.kind());
+    match job {
+        Job::Make {
+            git,
+            previews,
+            goal_id,
+            sha,
+            mut preview,
+            old,
+        } => {
+            match fs::DirBuilder::new().mode(0o700).create(&previews) {
+                Err(e) if e.kind() != ErrorKind::AlreadyExists => return Err(written(e)),
+                _ => {}
+            }
+            // Only this thread writes the folder beside, and no row ever names it.
+            let beside = previews.join(format!("{goal_id}.new"));
+            match fs::remove_dir_all(&beside) {
+                Err(e) if e.kind() != ErrorKind::NotFound => return Err(written(e)),
+                _ => {}
+            }
+            git.materialize(&sha, &beside, "main", None)
+                .map_err(|e| e.to_string())?;
+            preview.made = fingerprint(&beside).map_err(written)?;
+            if cancel.load(Ordering::Relaxed) {
+                return Ok(Done::Stopped);
+            }
+            clear(&preview.folder, old.as_deref()).map_err(written)?;
+            fs::rename(&beside, &preview.folder).map_err(written)?;
+            Ok(Done::Made(preview))
+        }
+        Job::Remove { folder, made } => {
+            if untouched(&folder, &made) {
+                fs::remove_dir_all(&folder).map_err(written)?;
+            }
+            Ok(Done::Removed)
+        }
+    }
+}
+
+/// Whether `folder` is still the directory that was made, and may be deleted. One that
+/// cannot be read in full counts as changed.
+fn untouched(folder: &Path, made: &str) -> bool {
+    fs::symlink_metadata(folder).is_ok_and(|m| m.is_dir())
+        && fingerprint(folder).is_ok_and(|now| now == made)
+}
+
+/// Free the place of a preview: delete what is there if it is as `made`, else move it aside.
+fn clear(folder: &Path, made: Option<&str>) -> io::Result<()> {
+    if fs::symlink_metadata(folder).is_err() {
+        return Ok(());
+    }
+    if made.is_some_and(|made| untouched(folder, made)) {
+        return fs::remove_dir_all(folder);
+    }
+    let name = folder.file_name().unwrap_or_default().to_string_lossy();
+    let aside = (1..)
+        .map(|n| folder.with_file_name(format!("{name}.kept-{n}")))
+        .find(|p| fs::symlink_metadata(p).is_err())
+        .expect("a free name");
+    fs::rename(folder, aside)
+}
+
+/// A digest of everything under `root`: names, kinds, permissions, contents and link targets.
+/// Git's index is left out: `git status` alone rewrites it.
+fn fingerprint(root: &Path) -> io::Result<String> {
+    let mut digest = Sha256::new();
+    let mut dirs = vec![root.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        let mut entries = fs::read_dir(&dir)?.collect::<io::Result<Vec<_>>>()?;
+        entries.sort_by_key(fs::DirEntry::file_name);
+        for entry in entries {
+            let path = entry.path();
+            let name = path.strip_prefix(root).map_err(io::Error::other)?;
+            if name == Path::new(".git/index") {
+                continue;
+            }
+            let meta = entry.metadata()?;
+            digest.update(name.as_os_str().as_encoded_bytes());
+            digest.update([0]);
+            digest.update(meta.permissions().mode().to_le_bytes());
+            if meta.is_dir() {
+                dirs.push(path);
+            } else if meta.is_symlink() {
+                digest.update(fs::read_link(&path)?.as_os_str().as_encoded_bytes());
+            } else if meta.is_file() {
+                let mut file = fs::File::open(&path)?;
+                let mut content = Sha256::new();
+                let mut block = [0; 65536];
+                loop {
+                    let read = file.read(&mut block)?;
+                    if read == 0 {
+                        break;
+                    }
+                    content.update(&block[..read]);
+                }
+                digest.update(content.finalize());
+            }
+        }
+    }
+    Ok(digest
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect())
 }
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
+    use std::cell::Cell;
+    use std::ffi::OsStr;
+    use std::time::{Duration, Instant};
+
+    use orch_contract::{ActionSpec, Blueprint, TodoItem, TodoKind, Urgency};
+    use serde_json::Value;
 
     use super::*;
+    use crate::manager::proofs::Proofs;
+    use crate::manager::resident::tests::{StepClock, Test, registered};
+    use crate::manager::runtime;
+    use crate::mergeq::MAIN_REF;
+    use crate::phase0::blueprint::save_blueprint;
+    use crate::uxview::{EngineFacts, TodoVersions};
 
-    #[test]
-    fn a_pasted_command_survives_spaces_in_the_folder_and_the_arguments() {
-        let step: ProofStep = serde_json::from_value(json!({
-            "proof_id": "p1", "kind": "cli_transcript", "path": "success", "area": null,
+    fn step(id: &str, path: &str, argv: &[&str], stdin: Option<&str>, exit: i64) -> ProofStep {
+        serde_json::from_value(json!({
+            "proof_id": id, "kind": "cli_transcript", "path": path, "area": null,
             "command": {
-                "argv": ["python3", "-m", "notes", "it's two words"], "cwd": ".",
+                "argv": argv, "cwd": ".",
                 "env": [{"name": "PYTHONPATH", "value": "src:."}], "timeout_s": 60,
-                "display": "python -m notes",
+                "display": argv.join(" "),
             },
-            "route": null, "ui": [], "stdin": null, "transitions": [],
+            "route": null, "ui": [], "stdin": stdin, "transitions": [],
             "expect": {
-                "http": [], "dom": [], "exit_code": 0, "stdout_contains": [],
+                "http": [], "dom": [], "exit_code": exit, "stdout_contains": [],
                 "metric_check": null, "limits": null,
             },
             "required": true,
         }))
-        .unwrap();
+        .unwrap()
+    }
+
+    fn shows() -> ProofStep {
+        step("p1", "success", &["/bin/cat", "app.txt"], None, 0)
+    }
+
+    /// The blueprint of the Mock's web scenario with `steps` as the proofs of M1.
+    fn blueprint(steps: Vec<ProofStep>) -> Test<Blueprint> {
+        let scenario: Value =
+            serde_json::from_str(include_str!("../../../orch-mock/scenarios/s1_web.json"))?;
+        let stored = scenario["script"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find_map(|item| item["event"]["session"].get("blueprint"))
+            .ok_or("no blueprint")?;
+        let mut bp: Blueprint = serde_json::from_value(stored.clone())?;
+        bp.goal_id = "G1".to_owned();
+        bp.version = 1;
+        bp.hash.clear();
+        bp.confirmed = None;
+        for stage in &mut bp.contracts.work.milestones {
+            stage.proofs = if stage.milestone == Milestone::M1 {
+                steps.iter().map(|s| s.proof_id.clone()).collect()
+            } else {
+                Vec::new()
+            };
+        }
+        bp.contracts.verification.proofs = steps;
+        Ok(bp)
+    }
+
+    /// A running goal whose M1 card is merged, and its manager's proofs.
+    struct Room {
+        _dir: tempfile::TempDir,
+        paths: StatePaths,
+        db: Connection,
+        git: Arc<Canonical>,
+        clock: StepClock,
+        proofs: Proofs,
+    }
+
+    impl Room {
+        fn new(steps: Vec<ProofStep>) -> Test<Self> {
+            let dir = tempfile::tempdir()?;
+            let paths = registered(dir.path())?;
+            let mut db = orch_store::open(paths.db())?;
+            let git = Arc::new(runtime::registered(&paths, &db, "R1")?);
+            orch_store::write(&mut db, |tx| {
+                tx.execute_batch(
+                    "UPDATE goals SET state = 'active', phase = 'running' WHERE id = 'G1';
+                     INSERT INTO phase0_sessions (goal_id, folder_json, updated_at)
+                         VALUES ('G1', '{}', 1);
+                     UPDATE cards SET milestone = 'M1' WHERE id = 'C00001';
+                     INSERT INTO merges (id, repo_id, card_id, status, enqueued_at, updated_at,
+                         merged_at) VALUES ('M1', 'R1', 'C00001', 'merged', 2, 2, 2);",
+                )?;
+                Ok(())
+            })?;
+            save_blueprint(&mut db, &blueprint(steps)?).map_err(|e| format!("{e:?}"))?;
+            let room = Self {
+                _dir: dir,
+                paths,
+                db,
+                git,
+                clock: StepClock(Cell::new(10.0)),
+                proofs: Proofs::default(),
+            };
+            room.main_holds("hello\n")?;
+            Ok(room)
+        }
+
+        /// Make main one commit of `app.txt`.
+        fn main_holds(&self, text: &str) -> Test {
+            let source = self.paths.root.join("app.source");
+            fs::write(&source, text)?;
+            let blob = self.git.run(
+                &[
+                    OsStr::new("hash-object"),
+                    OsStr::new("-w"),
+                    source.as_os_str(),
+                ],
+                Default::default(),
+            )?;
+            let listing = format!(
+                "100644 blob {}\tapp.txt\n",
+                String::from_utf8(blob.stdout)?.trim()
+            );
+            let tree = self.git.run(
+                &["mktree"],
+                crate::gitops::Run {
+                    input: Some(listing.as_bytes()),
+                    ..Default::default()
+                },
+            )?;
+            let tree = String::from_utf8(tree.stdout)?.trim().to_owned();
+            self.git
+                .set_ref(MAIN_REF, &self.git.commit_for_tree(&tree, None)?)?;
+            Ok(())
+        }
+
+        /// One manager tick.
+        fn tick(&mut self) -> Test<bool> {
+            let collected = self.proofs.collect(&mut self.db, &self.clock)?;
+            let started =
+                self.proofs
+                    .advance(&mut self.db, &self.git, &self.paths, "R1", &self.clock)?;
+            Ok(collected || started)
+        }
+
+        /// Ticks until nothing is left to do.
+        fn rest(&mut self) -> Test {
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while Instant::now() < deadline {
+                if !self.tick()? && !self.proofs.busy() {
+                    return Ok(());
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err("the manager never came to rest".into())
+        }
+
+        fn proved(steps: Vec<ProofStep>) -> Test<Self> {
+            let mut room = Self::new(steps)?;
+            room.rest()?;
+            Ok(room)
+        }
+
+        /// M1 merged again with `text` on main, proved again.
+        fn merged_again(&mut self, text: &str) -> Test {
+            self.main_holds(text)?;
+            self.db
+                .execute("UPDATE merges SET merged_at = 20 WHERE id = 'M1'", [])?;
+            self.clock.0.set(30.0);
+            self.rest()
+        }
+
+        fn warned(&self) -> Test<i64> {
+            Ok(self.db.query_row(
+                "SELECT COUNT(*) FROM events WHERE kind = 'admission_blocked' \
+                 AND payload LIKE '%M1 preview%'",
+                [],
+                |r| r.get(0),
+            )?)
+        }
+
+        fn folder(&self) -> PathBuf {
+            self.paths.root.join("previews/G1")
+        }
+
+        fn read(&self, path: &str) -> Option<String> {
+            fs::read_to_string(self.paths.root.join("previews").join(path)).ok()
+        }
+
+        fn rows(&self) -> Test<Vec<TodoItem>> {
+            let facts = EngineFacts::new("run", 1.0);
+            let snap = crate::uxview::snapshot(&self.db, &facts, 40.0, &mut TodoVersions::new())?;
+            Ok(snap
+                .todo
+                .fyi
+                .into_iter()
+                .filter(|i| i.kind == TodoKind::M1Preview)
+                .collect())
+        }
+
+        fn command(&self) -> Test<CommandSpec> {
+            let rows = self.rows()?;
+            let [row] = rows.as_slice() else {
+                return Err(format!("{rows:?}").into());
+            };
+            Ok(row.actions[1].copy.clone().ok_or("no command")?)
+        }
+    }
+
+    #[test]
+    fn a_proved_first_milestone_leaves_a_folder_and_a_command_to_try_it() -> Test {
+        let room = Room::proved(vec![shows()])?;
+
+        assert_eq!(room.read("G1/app.txt").as_deref(), Some("hello\n"));
+        assert!(
+            room.folder().join(".git").is_dir(),
+            "a repository of its own"
+        );
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(room.folder())
+            .args(["status", "--porcelain"])
+            .output()?;
+        assert!(status.status.success());
+        assert_eq!(status.stdout, b"", "it still works where it was swapped to");
+        let rows = room.rows()?;
+        let [row] = rows.as_slice() else {
+            panic!("{rows:?}")
+        };
+        assert_eq!(
+            (row.item_id.as_str(), row.urgency),
+            ("m1_preview:G1", Urgency::Fyi)
+        );
+        let keys: Vec<(&str, Option<&str>)> = row
+            .actions
+            .iter()
+            .map(|a: &ActionSpec| (a.key.as_str(), a.query.as_deref()))
+            .collect();
+        assert_eq!(
+            keys,
+            [("enter", Some("proof")), ("c", None), ("d", Some("diff"))]
+        );
+        let run = room.command()?;
+        assert_eq!(run.argv, ["/bin/cat", "app.txt"]);
+        assert_eq!(
+            run.display,
+            format!(
+                "cd {} && PYTHONPATH=src:. /bin/cat app.txt",
+                room.folder().display()
+            )
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_pasted_command_survives_spaces_in_the_folder_and_the_arguments() {
+        let step = step(
+            "p1",
+            "success",
+            &["python3", "-m", "notes", "it's two words"],
+            None,
+            0,
+        );
 
         let run = command_in(Path::new("/a b/previews/G1"), &step);
 
@@ -156,5 +676,225 @@ mod tests {
             "cd '/a b/previews/G1' && PYTHONPATH=src:. python3 -m notes \
              'it'\"'\"'s two words'"
         );
+    }
+
+    #[test]
+    fn the_command_to_try_is_a_success_path_given_its_input() -> Test {
+        let fails = step("p1", "error", &["/bin/cat", "nope"], None, 1);
+        let fed = step(
+            "p2",
+            "success",
+            &["/bin/cat", "-", "app.txt"],
+            Some("hi"),
+            0,
+        );
+        let room = Room::proved(vec![
+            fails,
+            fed,
+            step("p3", "success", &["/bin/ls"], None, 0),
+        ])?;
+
+        let run = room.command()?;
+
+        assert_eq!(run.argv, ["/bin/cat", "-", "app.txt"]);
+        assert!(
+            run.display
+                .ends_with("&& printf %s hi | PYTHONPATH=src:. /bin/cat - app.txt"),
+            "{}",
+            run.display
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_milestone_without_a_success_path_has_no_preview() -> Test {
+        let fails = step("p1", "error", &["/bin/cat", "nope"], None, 1);
+        let room = Room::proved(vec![fails])?;
+
+        assert_eq!(room.rows()?, Vec::new());
+        assert!(!room.folder().exists());
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_first_milestone_leaves_no_preview() -> Test {
+        let room = Room::proved(vec![step("p1", "success", &["/bin/cat", "nope"], None, 0)])?;
+
+        assert!(!room.folder().exists());
+        assert_eq!(room.rows()?, Vec::new());
+        Ok(())
+    }
+
+    #[test]
+    fn a_preview_is_made_once_and_keeps_what_a_person_added() -> Test {
+        let mut room = Room::proved(vec![shows()])?;
+        fs::write(room.folder().join("notes.txt"), "mine\n")?;
+
+        room.proofs = Proofs::default();
+        room.rest()?;
+
+        assert_eq!(room.read("G1/notes.txt").as_deref(), Some("mine\n"));
+        Ok(())
+    }
+
+    #[test]
+    fn new_proofs_replace_a_preview_nobody_touched() -> Test {
+        let mut room = Room::proved(vec![shows()])?;
+
+        room.merged_again("again\n")?;
+
+        assert_eq!(room.read("G1/app.txt").as_deref(), Some("again\n"));
+        let left: Vec<_> = fs::read_dir(room.paths.root.join("previews"))?
+            .map(|e| Ok(e?.file_name()))
+            .collect::<io::Result<_>>()?;
+        assert_eq!(left, ["G1"]);
+        assert_eq!(room.rows()?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn new_proofs_set_a_preview_a_person_changed_aside() -> Test {
+        let mut room = Room::proved(vec![shows()])?;
+        fs::write(room.folder().join("app.txt"), "my edit\n")?;
+        fs::write(room.folder().join("notes.txt"), "mine\n")?;
+
+        room.merged_again("again\n")?;
+
+        assert_eq!(room.read("G1/app.txt").as_deref(), Some("again\n"));
+        assert_eq!(room.read("G1.kept-1/app.txt").as_deref(), Some("my edit\n"));
+        assert_eq!(room.read("G1.kept-1/notes.txt").as_deref(), Some("mine\n"));
+        Ok(())
+    }
+
+    #[test]
+    fn the_folder_is_made_beside_the_manager() -> Test {
+        let mut room = Room::new(vec![shows()])?;
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while load_bundle(&room.db, ProofSelector::Goal("G1", Some(Milestone::M1)))?.is_none() {
+            assert!(Instant::now() < deadline, "no proof");
+            room.tick()?;
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        assert!(
+            room.proofs.busy(),
+            "the manager did not wait for the folder"
+        );
+        assert_eq!(room.rows()?, Vec::new());
+        room.rest()?;
+        assert_eq!(room.rows()?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn a_preview_that_cannot_be_made_is_reported_and_waits_before_the_next_try() -> Test {
+        let mut room = Room::new(vec![shows()])?;
+        let in_the_way = room.paths.root.join("previews");
+        fs::write(&in_the_way, "in the way")?;
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while room.warned()? == 0 {
+            assert!(Instant::now() < deadline, "no warning");
+            // The attempt takes long: the clock moves on while it runs.
+            room.clock.0.set(room.clock.0.get() + 100.0);
+            room.tick()?;
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        room.tick()?;
+        assert!(!room.proofs.busy(), "tried again at once");
+        assert_eq!(room.rows()?, Vec::new());
+
+        fs::remove_file(in_the_way)?;
+        room.clock.0.set(room.clock.0.get() + RETRY_S);
+        room.rest()?;
+        assert_eq!(room.rows()?.len(), 1);
+        assert_eq!(room.warned()?, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn a_remake_that_fails_shows_no_row_and_leaves_the_old_folder_whole() -> Test {
+        let mut room = Room::proved(vec![shows()])?;
+        fs::write(room.paths.root.join("previews/G1.new"), "in the way")?;
+
+        room.merged_again("again\n")?;
+
+        assert_eq!(room.rows()?, Vec::new());
+        assert_eq!(room.read("G1/app.txt").as_deref(), Some("hello\n"));
+        Ok(())
+    }
+
+    #[test]
+    fn an_undone_card_takes_the_row_with_it() -> Test {
+        let room = Room::proved(vec![shows()])?;
+        assert_eq!(room.rows()?.len(), 1);
+
+        room.db.execute(
+            "UPDATE cards SET state = 'held', hold_kind = 'human_undo' WHERE id = 'C00001'",
+            [],
+        )?;
+
+        assert_eq!(room.rows()?, Vec::new());
+        Ok(())
+    }
+
+    #[test]
+    fn a_folder_a_person_removed_is_no_row() -> Test {
+        let mut room = Room::proved(vec![shows()])?;
+
+        fs::remove_dir_all(room.folder())?;
+        room.rest()?;
+
+        assert_eq!(room.rows()?, Vec::new());
+        assert!(!room.folder().exists());
+        Ok(())
+    }
+
+    const END: &str = "UPDATE goals SET state = 'done', phase = 'briefing' WHERE id = 'G1'";
+
+    #[test]
+    fn an_ended_goal_leaves_no_folder_unless_a_person_changed_it() -> Test {
+        let mut untouched = Room::proved(vec![shows()])?;
+        untouched.db.execute(END, [])?;
+        untouched.rest()?;
+        assert!(!untouched.folder().exists());
+
+        let mut changed = Room::proved(vec![shows()])?;
+        fs::write(changed.folder().join("notes.txt"), "mine\n")?;
+        changed.db.execute(END, [])?;
+        changed.rest()?;
+        assert_eq!(changed.read("G1/notes.txt").as_deref(), Some("mine\n"));
+        Ok(())
+    }
+
+    #[test]
+    fn an_ended_goal_keeps_a_folder_it_cannot_read_and_says_nothing() -> Test {
+        let mut room = Room::proved(vec![shows()])?;
+        let locked = room.folder().join("locked");
+        fs::write(&locked, "mine\n")?;
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000))?;
+
+        room.db.execute(END, [])?;
+        room.rest()?;
+
+        assert!(locked.exists());
+        assert_eq!(room.warned()?, 0);
+        assert!(record(&room.db, "G1")?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn a_link_a_person_put_in_the_folders_place_stays() -> Test {
+        let mut room = Room::proved(vec![shows()])?;
+        let moved = room.paths.root.join("elsewhere");
+        fs::rename(room.folder(), &moved)?;
+        std::os::unix::fs::symlink(&moved, room.folder())?;
+
+        room.db.execute(END, [])?;
+        room.rest()?;
+
+        assert!(fs::symlink_metadata(room.folder())?.is_symlink());
+        assert!(moved.join("app.txt").is_file());
+        Ok(())
     }
 }

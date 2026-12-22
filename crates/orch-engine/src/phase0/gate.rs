@@ -50,7 +50,7 @@ pub(crate) fn steps(
 
 /// When the last card of a finished milestone was merged; `None` while one is open. A
 /// milestone without cards ends with the goal.
-fn merged_at(
+pub(crate) fn merged_at(
     conn: &Connection,
     goal_id: &str,
     milestone: Milestone,
