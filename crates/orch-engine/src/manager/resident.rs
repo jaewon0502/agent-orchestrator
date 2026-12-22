@@ -1343,6 +1343,7 @@ impl<'a, P: Pool> Resident<'a, P> {
             let Some(turn) = self.isolate(card, advanced, failed)? else {
                 continue;
             };
+            self.clear_step_errors(card)?;
             // Applied from the socket during this turn: the next step goes on with the new
             // policy, without the wait an unchanged turn gets.
             if !runtime::policy_current(&self.conn, &config.snapshot) {
@@ -1401,23 +1402,27 @@ impl<'a, P: Pool> Resident<'a, P> {
         result: Result<T>,
         failed: &mut Option<Error>,
     ) -> Result<Option<T>> {
-        let streak = format!("card:{}:step_errors", card.id);
         match result {
-            Ok(value) => {
-                if read::kv_get(&self.conn, &streak)?.is_some_and(|n| n != 0) {
-                    orch_store::write(&mut self.conn, |tx| {
-                        kv_set(tx, &streak, &serde_json::json!(0), self.clock.now())
-                    })?;
-                }
-                Ok(Some(value))
-            }
+            Ok(value) => Ok(Some(value)),
             Err(error) if recoverable(&error) => {
-                self.card_failed(card, &streak, &error)?;
+                self.card_failed(card, &step_errors(card), &error)?;
                 failed.get_or_insert(error);
                 Ok(None)
             }
             Err(error) => Err(error),
         }
+    }
+
+    /// The step that had failed for this card went through. Only that step may say so: a
+    /// question asked before it, or a claim that started nothing, touched none of it.
+    fn clear_step_errors(&mut self, card: &Card) -> Result<()> {
+        let streak = step_errors(card);
+        if read::kv_get(&self.conn, &streak)?.is_some_and(|n| n != 0) {
+            orch_store::write(&mut self.conn, |tx| {
+                kv_set(tx, &streak, &serde_json::json!(0), self.clock.now())
+            })?;
+        }
+        Ok(())
     }
 
     /// Back off a card whose step failed, unless the step already held it or backed it off.
@@ -1654,6 +1659,9 @@ impl<'a, P: Pool> Resident<'a, P> {
                     )
                 })?;
             }
+            if claim.is_some() {
+                self.clear_step_errors(card)?;
+            }
             let Some(claim) = claim else {
                 if asked {
                     self.note_dispatch_block(Some("worker_unavailable"))?;
@@ -1748,6 +1756,11 @@ fn under_way(
     )?;
     let ids = stmt.query_map([repo], |r| r.get(0))?;
     Ok(ids.collect::<std::result::Result<_, _>>()?)
+}
+
+/// The `kv` key counting a card's failed steps in a row.
+fn step_errors(card: &Card) -> String {
+    format!("card:{}:step_errors", card.id)
 }
 
 /// A tick failure that concerns one card's git work, which the next tick retries or has

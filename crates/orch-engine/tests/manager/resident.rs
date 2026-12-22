@@ -4154,3 +4154,45 @@ fn every_card_has_a_reason_when_nothing_runs() {
     assert_eq!(found[CARD], "card:held_blocked");
     assert_eq!(found[SIBLING], waits);
 }
+
+/// A card that fails only when it is claimed still backs off further each time and is held:
+/// asking whether it may be claimed touches nothing of what failed, so it clears no streak.
+#[test]
+fn a_card_whose_claim_keeps_failing_backs_off_further_and_is_then_held() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = Registered::new();
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    let mut measure = available;
+    let clock = Manual(Cell::new(Fixed.now()));
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &clock).unwrap();
+    // The claim takes the repository's lock, which a directory in its place refuses.
+    let canonical: String = f
+        .conn
+        .query_row(
+            "SELECT canonical_path FROM repos WHERE id = 'R1'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    std::fs::create_dir(orch_engine::gitops::lock_path_for(canonical.as_ref())).unwrap();
+
+    let mut waits = Vec::new();
+    for _ in 0..5 {
+        assert!(resident.step(&mut judge).is_err());
+        let retry = work::get_card_retry(&f.conn, CARD)
+            .unwrap()
+            .unwrap_or_default();
+        waits.push(retry.not_before - clock.0.get());
+        clock.0.set(clock.0.get() + 1000.0);
+    }
+
+    let card = row(&f, CARD);
+    assert_eq!(card.state, "held", "waits: {waits:?}");
+    assert_eq!(card.hold_kind.as_deref(), Some("infra"));
+    assert_eq!(waits[..4], [30.0, 60.0, 120.0, 240.0]);
+    assert!(pool.starts.borrow().is_empty());
+}
