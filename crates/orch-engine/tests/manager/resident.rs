@@ -3709,3 +3709,43 @@ fn a_stopped_card_in_review_does_not_limit_the_workers_to_one() {
         "only one worker runs while the stopped card waits in judging: active per step {admitted:?}, started {started:?}"
     );
 }
+
+/// DESIGN §5: drift blocks one CLI version. When the manager's copy moves to another one,
+/// what that drift turned off runs again; what was off before stays off.
+#[test]
+fn a_drift_disable_lasts_only_as_long_as_the_pinned_cli_version() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = Registered::new();
+    let pin = |version: &str| {
+        let dir = f.paths.root.join("cli/codex");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("state.json"),
+            serde_json::json!({"v": 1, "harness": "codex", "current": version}).to_string(),
+        )
+        .unwrap();
+    };
+    let state = |conn: &Connection| disabled_reason(conn, WRITER);
+    pin("1.0.0");
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+    resident.step(&mut judge).unwrap();
+    pool.finish(0, WorkResult::Infra(WorkerFailure::Drift));
+    for _ in 0..3 {
+        resident.step(&mut judge).unwrap();
+    }
+    let off = state(&f.conn).expect("drift turns the offering off");
+    assert!(off.contains("1.0.0"), "the reason names the version: {off}");
+    assert_eq!(pool.starts.borrow().len(), 1);
+    pin("1.0.1");
+    for _ in 0..3 {
+        resident.step(&mut judge).unwrap();
+    }
+    assert_eq!(state(&f.conn), None);
+    assert_eq!(pool.starts.borrow().len(), 2, "the card runs again");
+}

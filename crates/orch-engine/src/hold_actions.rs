@@ -10,6 +10,8 @@
 //! event.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::Read as _;
+use std::path::Path;
 
 use orch_contract::ids::{Kind, parse_canonical_id};
 use orch_contract::{PlanPreview, PremiseReport};
@@ -24,6 +26,173 @@ use crate::events::{self, EmitError, Level};
 pub const MAX_HINT_CHARS: usize = 2_000;
 /// Maximum byte size accepted for an edited `card_json` payload.
 pub const MAX_CARD_JSON_BYTES: usize = 64 * 1024;
+
+// Offerings turned off and on (§5). Drift is scoped to the CLI version the manager pins; a
+// person turns the others back on.
+
+/// The reason [`crate::manager`] writes on the offerings a CLI drift turns off.
+pub(crate) const DRIFT_REASON: &str = "unexpected CLI behavior";
+const MAX_CLI_STATE: u64 = 1 << 20;
+
+/// Outcome of [`enable_offering`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EnableOutcome {
+    /// It is on, or already was.
+    On,
+    /// Off after a credential leak: turning it on needs the person's identity (§0 H).
+    Leaked,
+    NotFound,
+}
+
+/// Whether a registered credential was seen in `offering`'s output with no enable since. A
+/// later disable for another reason overwrites `disabled_reason`, so the events say it.
+///
+/// # Errors
+/// A database failure.
+pub fn leak_disabled(conn: &Connection, offering: &str) -> Result<bool, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT kind, payload FROM events WHERE kind IN ('offering_enabled', 'leak_detected') \
+         AND json_extract(subject_ids, '$.offering') = ?1 ORDER BY n DESC",
+    )?;
+    let mut rows = stmt.query([offering])?;
+    while let Some(row) = rows.next()? {
+        if row.get::<_, String>(0)? == "offering_enabled" {
+            return Ok(false);
+        }
+        let payload: String = row.get(1)?;
+        if serde_json::from_str::<Value>(&payload).is_ok_and(|p| p["registered"] == true) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn disabled_reason(
+    conn: &Connection,
+    offering: &str,
+) -> Result<Option<Option<String>>, StoreError> {
+    let mut stmt = conn.prepare("SELECT disabled, disabled_reason FROM offerings WHERE id = ?1")?;
+    let mut rows = stmt.query([offering])?;
+    let Some(row) = rows.next()? else {
+        return Ok(None);
+    };
+    Ok(Some(match row.get::<_, i64>(0)? {
+        0 => None,
+        _ => Some(row.get::<_, Option<String>>(1)?.unwrap_or_default()),
+    }))
+}
+
+fn turn_on(tx: &Transaction<'_>, offering: &str, why: &str, now: f64) -> Result<(), StoreError> {
+    tx.execute(
+        "UPDATE offerings SET disabled = 0, disabled_reason = NULL, updated_at = ?2 WHERE id = ?1",
+        (offering, now),
+    )?;
+    let subjects = BTreeMap::from([("offering".to_owned(), offering.to_owned())]);
+    let payload = Map::from_iter([("reason".to_owned(), Value::from(why))]);
+    events::emit(
+        tx,
+        "offering_enabled",
+        Level::Info,
+        &subjects,
+        &payload,
+        now,
+    )
+    .map_err(|e| match e {
+        EmitError::Store(e) => e,
+        _ => StoreError::Invalid("offering event"),
+    })?;
+    Ok(())
+}
+
+/// `offering_enable`: the person turns an offering back on.
+///
+/// # Errors
+/// A database failure.
+pub fn enable_offering(
+    conn: &mut Connection,
+    offering: &str,
+    now: f64,
+) -> Result<EnableOutcome, StoreError> {
+    orch_store::write(conn, |tx| match disabled_reason(tx, offering)? {
+        None => Ok(EnableOutcome::NotFound),
+        Some(None) => Ok(EnableOutcome::On),
+        Some(Some(_)) if leak_disabled(tx, offering)? => Ok(EnableOutcome::Leaked),
+        Some(Some(_)) => {
+            turn_on(tx, offering, "turned on by a person", now)?;
+            Ok(EnableOutcome::On)
+        }
+    })
+}
+
+/// The version of the copy the manager runs for `harness`, as its pin state records it.
+fn pinned_version(state_root: &Path, harness: &str) -> Option<String> {
+    // The harness comes from the offerings table and names one folder.
+    if harness.is_empty()
+        || !harness
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return None;
+    }
+    let path = state_root.join("cli").join(harness).join("state.json");
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(MAX_CLI_STATE)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    let state: Value = serde_json::from_slice(&bytes).ok()?;
+    state["current"]
+        .as_str()
+        .filter(|v| !v.is_empty())
+        .map(str::to_owned)
+}
+
+/// Keep each drift disable to its CLI version (§5): note the pinned version on a new one, and
+/// turn on those noted with a version the manager no longer runs. One off after a leak stays
+/// off. Returns whether any came back.
+pub(crate) fn follow_drift(
+    conn: &mut Connection,
+    state_root: &Path,
+    now: f64,
+) -> Result<bool, StoreError> {
+    let off = {
+        let mut stmt = conn.prepare(
+            "SELECT id, harness, disabled_reason FROM offerings \
+             WHERE disabled = 1 AND disabled_reason LIKE ?1 || '%'",
+        )?;
+        let rows = stmt.query_map([DRIFT_REASON], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+    let mut back = false;
+    for (id, harness, reason) in off {
+        let Some(version) = pinned_version(state_root, &harness) else {
+            continue;
+        };
+        let noted = format!("{DRIFT_REASON} (cli {version})");
+        if reason == DRIFT_REASON {
+            orch_store::write(conn, |tx| {
+                tx.execute(
+                    "UPDATE offerings SET disabled_reason = ?2 WHERE id = ?1",
+                    (&id, &noted),
+                )?;
+                Ok(())
+            })?;
+        } else if reason != noted && !leak_disabled(conn, &id)? {
+            orch_store::write(conn, |tx| {
+                turn_on(tx, &id, "another CLI version is pinned", now)
+            })?;
+            back = true;
+        }
+    }
+    Ok(back)
+}
 
 /// Outcome of a hold recovery mutation.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2146,6 +2315,60 @@ mod tests {
                 .unwrap()
                 .owns_paths
                 .is_empty()
+        );
+    }
+}
+
+#[cfg(test)]
+mod offering_tests {
+    use super::*;
+
+    #[test]
+    fn a_new_cli_version_does_not_turn_on_an_offering_off_after_a_leak() {
+        const LEAKED: &str = "claude.claude_plan.leaked.default";
+        const PLAIN: &str = "claude.claude_plan.plain.default";
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("cli/claude");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("state.json"), r#"{"current":"2.0.0"}"#).unwrap();
+        let mut db = Connection::open_in_memory().unwrap();
+        orch_store::migrate(&mut db).unwrap();
+        orch_store::write(&mut db, |tx| {
+            for id in [LEAKED, PLAIN] {
+                orch_store::routes::disable(
+                    tx,
+                    &orch_store::routes::Offering {
+                        id,
+                        harness: "claude",
+                        route: "claude_plan",
+                        model_alias: id,
+                        model: id,
+                        effort: None,
+                        model_vendor: "anthropic",
+                        limit_owner: "anthropic:subscription",
+                    },
+                    &format!("{DRIFT_REASON} (cli 1.0.0)"),
+                    1.0,
+                )?;
+            }
+            events::emit(
+                tx,
+                "leak_detected",
+                Level::High,
+                &BTreeMap::from([("offering".to_owned(), LEAKED.to_owned())]),
+                &Map::from_iter([("registered".to_owned(), Value::from(true))]),
+                1.0,
+            )
+            .map_err(|_| StoreError::Invalid("leak event"))?;
+            Ok(())
+        })
+        .unwrap();
+        assert!(follow_drift(&mut db, root.path(), 2.0).unwrap());
+        assert_eq!(disabled_reason(&db, PLAIN).unwrap(), Some(None));
+        assert!(matches!(disabled_reason(&db, LEAKED), Ok(Some(Some(_)))));
+        assert_eq!(
+            enable_offering(&mut db, LEAKED, 3.0).unwrap(),
+            EnableOutcome::Leaked
         );
     }
 }

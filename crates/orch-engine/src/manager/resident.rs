@@ -1010,6 +1010,8 @@ impl<'a, P: Pool> Resident<'a, P> {
         let paused = crate::control::paused(&self.conn)? || self.lease_loss_pause_pending;
         changed |= self.plan(!paused)?;
         changed |= self.prove(!paused)?;
+        // A drift disable lasts as long as the CLI version it was seen with (§5).
+        changed |= crate::hold_actions::follow_drift(&mut self.conn, &self.paths.root, now)?;
         let mut engine = step_engine(
             &mut self.conn,
             &self.repo,
