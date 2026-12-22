@@ -8,16 +8,17 @@ use super::{
     page::{Focus, Lines, Look, Module, Request, Step, View},
 };
 use crate::{
-    link::briefing,
+    link::{briefing, history},
     maedeup::{
         mapping::{notice, plain},
         theme::*,
     },
 };
 use orch_contract::{
-    ActionKind, ActionResult, ActionSpec, Briefing, CardState, DisplayText, GoalPhase as Phase,
-    LandingStateKind, LandingTarget, Locale, MessageKey, MessageRef, MetricValue, OutputBlock,
-    PlainMessageRef, ProofArtifact, ProofKind, TargetRef, TodoItem, TodoKind, ids::Kind,
+    ActionKind, ActionResult, ActionSpec, Briefing, CardState, DiffFile, DiffView, DisplayText,
+    GoalPhase as Phase, LandingStateKind, LandingTarget, Locale, MessageKey, MessageRef,
+    MetricValue, OutputBlock, PlainMessageRef, ProofArtifact, ProofKind, TargetRef, TodoItem,
+    TodoKind, ids::Kind,
 };
 use ratatui::{crossterm::event::KeyCode, style::Color, text::Line};
 use serde_json::{Value, json};
@@ -27,6 +28,7 @@ pub(super) static PAGE: Module = Module {
     content,
     rows: |v| match opened(v) {
         Open::Briefing => read(v).map_or(0, |b| artifacts(&b).len()),
+        Open::Diff(None) => diff(v).map_or(0, |d| d.files.len()),
         _ => 0,
     },
     query,
@@ -35,8 +37,9 @@ pub(super) static PAGE: Module = Module {
     keys: |v| match opened(v) {
         Open::Briefing if read(v).is_none() => T::KeysRead,
         Open::Briefing => T::KeysFinish,
-        Open::Proof(_) => T::KeysFullText,
-        Open::Landing | Open::Undo => T::KeysPick,
+        Open::Diff(None) => T::KeysDiff,
+        Open::Proof(_) | Open::Diff(Some(_)) => T::KeysFullText,
+        Open::Landing | Open::Undo | Open::Copy => T::KeysPick,
     },
     key,
     write: |_, _, _| None,
@@ -44,22 +47,34 @@ pub(super) static PAGE: Module = Module {
 
 const LANDING: &str = "landing";
 const UNDO: &str = "undo";
+const COPY: &str = "copy";
 const PROOF: &str = "proof:";
+const DIFF: &str = "diff";
+const DIFF_FILE: &str = "diff:";
 
 /// What lies over the briefing.
 enum Open<'a> {
     Briefing,
     /// The full text of one proof.
     Proof(&'a str),
+    /// The goal's changes, or those of one file.
+    Diff(Option<&'a str>),
     Landing,
     Undo,
+    Copy,
 }
 
 fn opened<'a>(v: &View<'a>) -> Open<'a> {
     match v.open {
         Some(LANDING) => Open::Landing,
         Some(UNDO) => Open::Undo,
-        Some(id) => id.strip_prefix(PROOF).map_or(Open::Briefing, Open::Proof),
+        Some(COPY) => Open::Copy,
+        Some(DIFF) => Open::Diff(None),
+        Some(id) => match (id.strip_prefix(PROOF), id.strip_prefix(DIFF_FILE)) {
+            (Some(proof), _) => Open::Proof(proof),
+            (_, Some(path)) => Open::Diff(Some(path)),
+            _ => Open::Briefing,
+        },
         None => Open::Briefing,
     }
 }
@@ -141,8 +156,18 @@ fn follow_up<'a>(v: &View<'a>) -> Option<&'a str> {
 }
 
 fn query(v: &View) -> Option<Look> {
-    if let Open::Proof(id) = opened(v) {
-        return Some(Look::Query("proof_text", json!({ "artifact_id": id })));
+    match opened(v) {
+        Open::Proof(id) => {
+            return Some(Look::Query("proof_text", json!({ "artifact_id": id })));
+        }
+        Open::Diff(path) => {
+            let mut args = json!({ "goal_id": v.goal.goal_id });
+            if let Some(path) = path {
+                args["path"] = json!(path);
+            }
+            return Some(Look::Query("diff", args));
+        }
+        _ => {}
     }
     let id = v.goal.briefing_id.as_ref()?;
     Some(Look::Query("briefing", json!({ "briefing_id": id })))
@@ -152,6 +177,42 @@ fn query(v: &View) -> Option<Look> {
 fn read(v: &View) -> Option<Briefing> {
     briefing::decode(v.json()?, v.goal.briefing_id.as_deref()?)
         .filter(|b| b.goal_id.as_ref() == Some(&v.goal.goal_id))
+}
+
+/// The changes the open page asked for.
+fn diff(v: &View) -> Option<DiffView> {
+    let Open::Diff(path) = opened(v) else {
+        return None;
+    };
+    history::decode_diff(v.json()?, path)
+}
+
+/// What the engine gave as a command or an address, never the text of a worker or a model
+/// (§26.9). One that would not be copied as it is shown is left out.
+fn copies(b: &Briefing) -> Vec<String> {
+    let mut all = Vec::new();
+    for output in &b.outputs {
+        match output {
+            OutputBlock::WebBlock(w) => all.extend([&w.run.display, &w.url]),
+            OutputBlock::CliBlock(c) => all.push(&c.run.display),
+            OutputBlock::LibraryBlock(l) => {
+                all.extend(l.install.iter().chain([&l.test]).map(|c| &c.display));
+            }
+            _ => {}
+        }
+    }
+    let offered = b.actions.iter().filter_map(|a| a.copy.as_ref());
+    let proofs = artifacts(b).iter().filter_map(|a| a.command.as_ref());
+    all.extend(offered.chain(proofs).map(|c| &c.display));
+    let mut kept: Vec<String> = Vec::new();
+    for text in all {
+        if !text.trim().is_empty() && plain(text) == *text && !kept.contains(text) {
+            kept.push(text.clone());
+        }
+    }
+    // One digit picks each.
+    kept.truncate(9);
+    kept
 }
 
 fn artifacts(b: &Briefing) -> &[ProofArtifact] {
@@ -247,6 +308,18 @@ fn key(v: &View, code: KeyCode) -> Step {
                 None => Step::Nothing,
             }
         }
+        (Open::Copy, Char(c @ '1'..='9')) => {
+            match read(v).and_then(|b| copies(&b).into_iter().nth(pick(c))) {
+                Some(text) => Step::Copy(text),
+                None => Step::Nothing,
+            }
+        }
+        (Open::Diff(None), Enter) => match diff(v).and_then(|d| d.files.into_iter().nth(v.row)) {
+            Some(file) => Step::Open(format!("{DIFF_FILE}{}", file.path)),
+            None => Step::Nothing,
+        },
+        // Reading the changes does not need the briefing.
+        (Open::Briefing, Char('1' | 'd')) => Step::Open(DIFF.into()),
         (Open::Briefing, Char('x')) => match (unread(v), read(v)) {
             // Only what could be read can be marked as read. The row offers no such action, so
             // the request names just the briefing.
@@ -260,12 +333,20 @@ fn key(v: &View, code: KeyCode) -> Step {
             }
             _ => Step::Tell(T::NotNow),
         },
-        (Open::Briefing, Enter | Char('2'..='4')) => {
+        (Open::Briefing, Enter | Char('2'..='5' | 'c' | 'o')) => {
             let Some(b) = read(v) else {
                 return Step::Nothing;
             };
             match code {
-                Enter => match artifacts(&b).get(v.row) {
+                Char('5' | 'c') if !copies(&b).is_empty() => Step::Open(COPY.into()),
+                Enter | Char('o') => match artifacts(&b).get(v.row) {
+                    // The engine names the file. The page has only the proof's id (§31 I5).
+                    Some(a) if a.kind == ProofKind::Screenshot && a.file.is_some() => {
+                        match &b.proof {
+                            Some(p) => Step::Picture(Box::new(p.clone()), a.artifact_id.clone()),
+                            None => Step::Nothing,
+                        }
+                    }
                     Some(a) if readable(a.kind) => Step::Open(format!("{PROOF}{}", a.artifact_id)),
                     Some(_) => Step::Tell(T::NoFullText),
                     None => Step::Nothing,
@@ -302,6 +383,14 @@ fn draw(v: &View, out: &mut Lines) -> Focus {
             _ => out.push(pending(T::TextFailed)),
         }
         return None;
+    }
+    if let Open::Diff(path) = opened(v) {
+        heading(l, T::DiffTitle, out);
+        let Some(d) = diff(v) else {
+            out.push(pending(T::DiffFailed));
+            return None;
+        };
+        return changes(l, &d, v.row, path.is_some(), out);
     }
     let Some(b) = read(v) else {
         out.push(pending(T::BriefFailed));
@@ -341,6 +430,15 @@ fn draw(v: &View, out: &mut Lines) -> Focus {
             none_left(l, all.is_empty(), out);
             None
         }
+        Open::Copy => {
+            heading(l, T::PickCopy, out);
+            let all = copies(&b);
+            for (n, text) in all.iter().enumerate() {
+                out.push(Line::from(span(format!("  {}  {text}", n + 1), WHITE)));
+            }
+            none_left(l, all.is_empty(), out);
+            None
+        }
         _ => {
             if let Some(goal) = follow_up(v) {
                 let name = PlainMessageRef {
@@ -353,6 +451,64 @@ fn draw(v: &View, out: &mut Lines) -> Focus {
             briefing_lines(v, &b, out)
         }
     }
+}
+
+/// The files, and the text of the selected one. All of them at once would hide the list.
+fn changes(l: Locale, d: &DiffView, row: usize, single: bool, out: &mut Lines) -> Focus {
+    let sum = |of: fn(&DiffFile) -> i64| d.files.iter().map(of).sum::<i64>();
+    out.push(Line::from(span(
+        format!(
+            "  {} → {} · {} {} · +{} −{}",
+            plain(&d.base_short),
+            plain(&d.head_short),
+            T::DiffFiles.text(l),
+            d.files.len(),
+            sum(|f| f.added),
+            sum(|f| f.removed)
+        ),
+        MUTED,
+    )));
+    if d.truncated {
+        out.push(Line::from(span(format!("  {}", T::DiffCut.text(l)), GOLD)));
+    }
+    if d.files.is_empty() {
+        out.push(Line::from(span(
+            format!("  {}", T::DiffEmpty.text(l)),
+            TEXT,
+        )));
+    }
+    let mut focus = None;
+    for (i, file) in d.files.iter().enumerate() {
+        let selected = i == row;
+        let start = out.len();
+        out.push(Line::from(span(
+            format!(
+                "{} {} · {} · +{} −{}",
+                if selected { "▸" } else { " " },
+                plain(&file.path),
+                plain(&file.status),
+                file.added,
+                file.removed
+            ),
+            if selected { WHITE } else { TEXT },
+        )));
+        if !selected {
+            continue;
+        }
+        focus = Some((start, out.len()));
+        if file.hunks.text.is_empty() {
+            let why = if file.truncated {
+                T::DiffCut
+            } else {
+                T::DiffNoText
+            };
+            out.push(Line::from(span(format!("  {}", why.text(l)), GOLD)));
+        } else {
+            block(l, &file.hunks, out);
+        }
+    }
+    // One file has no other row to select, so its text scrolls freely.
+    focus.filter(|_| !single)
 }
 
 fn none_left(l: Locale, empty: bool, out: &mut Lines) {
@@ -522,10 +678,6 @@ fn artifact(l: Locale, a: &ProofArtifact, selected: bool, out: &mut Lines) {
     if a.required {
         state.push_str(" · ");
         state.push_str(T::ProofRequired.text(l));
-    }
-    if a.kind == ProofKind::Screenshot {
-        state.push_str(" · ");
-        state.push_str(T::Unsupported.text(l));
     }
     out.push(Line::from(vec![
         span(format!("{point} {mark} "), color),

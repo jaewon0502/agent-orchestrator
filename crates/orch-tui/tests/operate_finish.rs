@@ -84,6 +84,13 @@ impl EngineClient for Client {
         let reply = self.mock()?.query(name, args);
         let mut asked = self.wire.asked.lock().unwrap();
         asked.push((name.to_owned(), args.clone()));
+        // The engine answers about the one file it was asked for. The script holds only the list.
+        if let (Ok(Value::Object(all)), Some(path)) = (&reply, args.get("path")) {
+            let mut one = all.clone();
+            let files = one["files"].as_array_mut().unwrap();
+            files.retain(|f| f["path"] == *path);
+            return Ok(Value::Object(one));
+        }
         let replaced = self.wire.briefing.lock().unwrap().clone();
         match replaced {
             Some(briefing) if name == "briefing" => Ok(briefing),
@@ -337,13 +344,8 @@ fn marking_as_read_names_the_drawn_briefing_and_happens_once() {
 }
 
 #[test]
-fn a_text_proof_opens_in_full_and_a_picture_does_not() {
+fn a_text_proof_opens_in_full() {
     let mut r = Rig::open("s5_proof_web");
-    r.press(KeyCode::Enter);
-    assert_eq!(r.screen.notice(), Some(T::NoFullText));
-    assert!(r.asked("proof_text").is_empty());
-
-    r.now += Duration::from_secs(1);
     r.press(KeyCode::Down);
     r.press(KeyCode::Enter);
     r.until("the chart", |_, shown| shown.contains("stateDiagram-v2"));
@@ -703,4 +705,85 @@ fn a_follow_up_goal_is_requested_once_from_the_briefings_offer() {
     r.key('3');
     assert_eq!(r.screen.notice(), Some(T::NotNow));
     assert!(r.sent().is_empty());
+}
+
+#[test]
+fn the_changes_list_opens_one_file_and_steps_back_to_it() {
+    let mut r = Rig::open("s5_web");
+    r.key('1');
+    r.until("the files", |_, shown| shown.contains("data/places.json"));
+    assert_eq!(r.asked("diff"), [json!({"goal_id": "G3"})]);
+    // Only the selected file shows its text, and a cut list says so.
+    let shown = r.draw();
+    assert!(shown.contains("MapView({ places }") && !shown.contains(r#""cat": "분식""#));
+    assert!(shown.contains(ko(T::DiffCut)) && shown.contains("+252 −40"));
+
+    r.press(KeyCode::Down);
+    assert!(r.draw().contains(r#""cat": "분식""#));
+    r.press(KeyCode::Enter);
+    r.until("one file", |_, shown| {
+        shown.contains(r#""cat": "분식""#) && !shown.contains("MapView")
+    });
+    assert_eq!(
+        r.asked("diff")[1..],
+        [json!({"goal_id": "G3", "path": "data/places.json"})]
+    );
+    r.press(KeyCode::Esc);
+    r.until("the same row", |_, shown| {
+        shown.contains("▸ data/places.json")
+    });
+    r.press(KeyCode::Esc);
+    r.read();
+    assert!(headed(&r.draw(), T::Proofs));
+    assert!(r.sent().is_empty(), "reading changes nothing");
+}
+
+#[test]
+fn an_unusable_diff_shows_no_file() {
+    // A path that leaves the repository, and one listed twice.
+    for fault in ["../secret", "src/map/MapView.tsx"] {
+        let mut data = scenario("s5_web");
+        data["queries"]["diff"]["files"][1]["path"] = json!(fault);
+        let mut r = Rig::start(&data, OPERATE);
+        r.key('1');
+        r.until_shown(T::DiffFailed);
+        assert!(!r.draw().contains("MapView"), "{fault}");
+        r.settle();
+        r.press(KeyCode::Enter);
+        r.polled();
+        assert_eq!(r.asked("diff").len(), 1, "nothing to open");
+    }
+}
+
+#[test]
+fn changed_code_names_its_source_and_loses_its_controls() {
+    let mut data = scenario("s5_web");
+    data["queries"]["diff"]["files"][0]["hunks"]["text"] = json!("+if x {\n+  go()\u{7}\u{202e}");
+    let mut r = Rig::start(&data, OPERATE);
+    r.key('d');
+    r.until("the text", |_, shown| shown.contains("+  go()"));
+    let shown = r.draw();
+    assert!(shown.contains("[작업자] +if x {"));
+    assert!(!shown.contains('\u{7}') && !shown.contains('\u{202e}'));
+}
+
+#[test]
+fn only_what_the_engine_gave_as_a_command_or_an_address_can_be_copied() {
+    let mut data = scenario("s5_web");
+    let web = &mut data["queries"]["briefing"]["outputs"][0];
+    web["url"] = json!("http://127.0.0.1:5173/\u{202e}gpj");
+    let command = web["run"]["display"].as_str().unwrap().to_owned();
+    let mut r = Rig::start(&data, OPERATE);
+    r.key('5');
+    r.until_shown(T::PickCopy);
+    r.settle();
+    let shown = r.draw();
+    assert!(shown.contains(&format!("1  {command}")), "{shown}");
+    // It would be copied otherwise than it reads.
+    assert!(!shown.contains("5173"), "{shown}");
+    r.key('9');
+    assert_eq!(r.screen.notice(), None);
+    r.key('1');
+    assert_eq!(r.screen.notice(), Some(T::Copied));
+    assert!(r.sent().is_empty(), "copying asks nothing of the engine");
 }
