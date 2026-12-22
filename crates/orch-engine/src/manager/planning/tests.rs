@@ -934,6 +934,65 @@ fn the_brief_puts_what_the_person_confirmed_ahead_of_the_goal_words() -> Test {
     Ok(())
 }
 
+const WINS: &str = "where they differ, this design wins";
+
+#[test]
+fn a_design_a_person_confirmed_later_outranks_their_answer() -> Test {
+    let script = Script::default();
+    let mut room = Room::launched_with_an_answer(&script)?;
+    assert!(room.brief().contains(WINS), "{}", room.brief());
+
+    // Auto's first design is a model's reading of the answer, not a change of it.
+    room.db
+        .execute("UPDATE blueprints SET confirmed_by = 'auto'", [])?;
+    assert!(!room.brief().contains(WINS), "{}", room.brief());
+
+    // A later one was made because a person asked for it, whoever confirmed it.
+    let mut next = room.goal().blueprint.ok_or("no design")?;
+    next.version += 1;
+    next.hash.clear();
+    next.confirmed = None;
+    let next = save_blueprint(&mut room.db, &next).map_err(|e| format!("{e:?}"))?;
+    orch_store::write(&mut room.db, |tx| {
+        v4::confirm_blueprint(tx, &next.goal_id, next.version, "auto", 30.0).map(|_| ())
+    })?;
+    assert!(room.brief().contains(WINS), "{}", room.brief());
+    Ok(())
+}
+
+impl Room {
+    fn answered_with(&mut self, text: &str) -> Test {
+        self.db.execute(
+            "UPDATE phase0_sessions SET questions_json =
+                 json_set(questions_json, '$[0].answer.free_text.text', ?1)",
+            [text],
+        )?;
+        Ok(())
+    }
+}
+
+#[test]
+fn a_long_korean_goal_reaches_the_brief_whole() -> Test {
+    let script = Script::default();
+    let mut room = Room::launched_with_an_answer(&script)?;
+    room.answered_with(&"\u{b098}".repeat(2_000))?;
+    let words = format!("{}END", "\u{ac00}".repeat(3_900));
+    room.db.execute("UPDATE goals SET prompt = ?1", [&words])?;
+    let brief = room.brief();
+    assert!(brief.ends_with(&words), "{}", brief.len());
+    Ok(())
+}
+
+#[test]
+fn one_long_answer_is_kept_whole_when_there_is_room() -> Test {
+    let script = Script::default();
+    let mut room = Room::launched_with_an_answer(&script)?;
+    let answer = format!("{}END", "\u{b098}".repeat(1_500));
+    room.answered_with(&answer)?;
+    assert!(room.brief().contains(&answer), "{}", room.brief());
+    Ok(())
+}
+
 #[test]
 fn a_goal_without_a_design_reads_as_it_was_written() -> Test {
     let room = Room::new(ApprovalMode::ReviewImportant)?;
@@ -989,7 +1048,7 @@ fn an_oversized_design_is_cut_with_a_note_and_keeps_the_answers() -> Test {
     let words = "please keep every word of this request ".repeat(900);
     room.db.execute("UPDATE goals SET prompt = ?1", [&words])?;
     let brief = room.brief();
-    assert!(brief.len() <= 12_000, "{}", brief.len());
+    assert!(brief.len() <= 24_000, "{}", brief.len());
     assert!(at(&brief, KEPT) < at(&brief, "Part 0"));
     assert!(!brief.contains("Part 39"));
     assert!(brief.contains("confirmed items did not fit"), "{brief}");
@@ -1049,6 +1108,11 @@ impl Checker for AllPass {
 
 /// Main with the first test card's file added.
 fn with_a_test_file(git: &Canonical) -> String {
+    with_files(git, "pass", &[])
+}
+
+/// Main with a test whose body is `body`, and `more` files at the root.
+fn with_files(git: &Canonical, body: &str, more: &[(&str, &str)]) -> String {
     let run = |args: &[&str], input: &str| {
         let out = git
             .run(
@@ -1064,7 +1128,7 @@ fn with_a_test_file(git: &Canonical) -> String {
     };
     let blob = run(
         &["hash-object", "-w", "--stdin"],
-        "def test_it():\n    pass\n",
+        &format!("def test_it():\n    {body}\n"),
     );
     let tests = run(
         &["mktree"],
@@ -1073,6 +1137,10 @@ fn with_a_test_file(git: &Canonical) -> String {
     let base = main_tree(git).unwrap();
     let mut root = run(&["ls-tree", &base], "");
     root.push_str(&format!("\n040000 tree {tests}\ttests\n"));
+    for (name, content) in more {
+        let blob = run(&["hash-object", "-w", "--stdin"], content);
+        root.push_str(&format!("100644 blob {blob}\t{name}\n"));
+    }
     run(&["mktree"], &root)
 }
 
@@ -1185,11 +1253,92 @@ fn a_failed_check_is_in_the_next_workers_prompt_and_a_repeat_is_named() -> Test 
         let body = &second[at(second, "from=handoff")..];
         assert!(body.contains(part), "{part:?} is not in:\n{second}");
     }
-    assert!(!second.contains("same_as_attempt\": "), "{second}");
+    assert!(!second.contains("_as_attempt\": "), "{second}");
     assert!(
-        told.worker[2].contains("\"same_as_attempt\": 1"),
+        told.worker[2].contains("\"same_change_as_attempt\": 1"),
         "{}",
         told.worker[2]
+    );
+    Ok(())
+}
+
+/// Gives the next of its trees for each attempt, and keeps what it was told.
+struct Changing<'a>(&'a std::cell::RefCell<Told>, Vec<String>);
+
+impl crate::manager::ports::Worker for Changing<'_> {
+    fn run(&mut self, job: Work<'_>) -> WorkResult {
+        let mut told = self.0.borrow_mut();
+        told.worker.push(crate::manager::prompt::render(&job, &[]));
+        WorkResult::Succeeded {
+            tree: self.1[(told.worker.len() - 1) % self.1.len()].clone(),
+            served_model: None,
+        }
+    }
+}
+
+/// The prompts of the first `want` attempts, when the first `fails` checks fail.
+fn retried(room: &mut Room, trees: &[&str], (fails, want): (usize, usize)) -> Test<Vec<String>> {
+    let git = crate::manager::runtime::registered(&room.paths, &room.db, "R1")?;
+    let told = std::cell::RefCell::new(Told::default());
+    let trees = trees
+        .iter()
+        .map(|body| with_files(&git, body, &[]))
+        .collect();
+    let offerings = [offered("one"), offered("two")];
+    let (mut worker, mut judge, mut checker) =
+        (Changing(&told, trees), ToldJudge(&told), Failing(fails));
+    let mut engine = Engine::new(
+        &mut room.db,
+        "R1",
+        &git,
+        &offerings,
+        crate::manager::ports::Ports {
+            worker: &mut worker,
+            checker: &mut checker,
+            judge: &mut judge,
+            clock: &room.clock,
+        },
+    );
+    for _ in 0..12 {
+        if told.borrow().worker.len() >= want {
+            break;
+        }
+        engine.tick()?;
+    }
+    drop(engine);
+    Ok(told.into_inner().worker)
+}
+
+#[test]
+fn a_different_change_that_fails_the_same_way_is_not_called_the_same() -> Test {
+    let script = Script::default();
+    let mut room = Room::launched_with_an_answer(&script)?;
+    let told = retried(&mut room, &["pass", "assert 1"], (2, 3))?;
+    assert!(
+        told[2].contains("acceptance criteria failed"),
+        "{}",
+        told[2]
+    );
+    assert!(!told[2].contains("_as_attempt\": "), "{}", told[2]);
+    Ok(())
+}
+
+#[test]
+fn a_test_cards_handoff_names_the_ids_its_builds_list_for_it() -> Test {
+    let script = Script::default();
+    let mut room = Room::launched_with_an_answer(&script)?;
+    let changed = room.db.execute(
+        "UPDATE cards SET spec = json_remove(spec, '$.acceptance')
+         WHERE json_extract(spec, '$.kind') = 'test'",
+        [],
+    )?;
+    assert!(changed > 0);
+    let told = retried(&mut room, &["pass"], (1, 2))?;
+    let handed = &told[1][at(&told[1], "from=handoff")..];
+    assert!(
+        handed.contains("tests/test_add_test.py::test_it"),
+        "{}",
+        told[1]
     );
     Ok(())
 }
@@ -1210,13 +1359,13 @@ impl crate::manager::ports::LiveJudge for Summaries {
     }
 }
 
-#[test]
-fn the_judge_is_told_only_the_rules_the_checks_proved() -> Test {
+/// What the judge reads of a passed check over the change to `tree`.
+fn proved_summary(tree: impl Fn(&Canonical) -> String) -> Test<String> {
     let script = Script::default();
     let mut room = Room::launched_with_an_answer(&script)?;
     let git = crate::manager::runtime::registered(&room.paths, &room.db, "R1")?;
     let told = std::cell::RefCell::new(Told {
-        tree: with_a_test_file(&git),
+        tree: tree(&git),
         ..Told::default()
     });
     let offerings = [offered("one"), offered("two")];
@@ -1286,7 +1435,12 @@ fn the_judge_is_told_only_the_rules_the_checks_proved() -> Test {
     for _ in 0..4 {
         engine.tick()?;
     }
-    let summary = &live.0[0];
+    Ok(live.0.remove(0))
+}
+
+#[test]
+fn the_judge_is_told_only_the_rules_the_checks_proved() -> Test {
+    let summary = proved_summary(with_a_test_file)?;
     assert!(
         summary.starts_with("Checks passed.\n- Proved by the manager: "),
         "{summary}"
@@ -1298,6 +1452,17 @@ fn the_judge_is_told_only_the_rules_the_checks_proved() -> Test {
         !summary.contains("acceptance criteria") && !summary.contains("passing on the base"),
         "{summary}"
     );
+    Ok(())
+}
+
+#[test]
+fn a_binary_file_no_check_read_is_counted_beside_the_secret_rule() -> Test {
+    let summary = proved_summary(|git| with_files(git, "pass", &[("seed.db", "\0key")]))?;
+    assert!(
+        summary.contains("no secrets in known formats in added text"),
+        "{summary}"
+    );
+    assert!(summary.contains("binary files not scanned: 1"), "{summary}");
     Ok(())
 }
 
@@ -1327,8 +1492,12 @@ fn a_design_tells_the_person_that_it_is_a_python_program() -> Test {
         .clone();
     assert_eq!(body, "python -m pytest");
 
-    let said = designed(&Script::default(), &design("Notes, a Python program"))?;
-    assert_eq!(titles(&said), ["Use"]);
+    // A mention of Python says nothing about what is being built.
+    let other = designed(
+        &Script::default(),
+        &design("A Go version of the Python notes"),
+    )?;
+    assert_eq!(titles(&other), ["Use", "Python"]);
     Ok(())
 }
 
@@ -1389,6 +1558,8 @@ fn a_repository_the_checks_cannot_read_is_refused_before_anything_is_made() -> T
 
     for (languages, file) in [
         (&["javascript"][..], "lib/tool.py"),
+        // A helper script does not make another language's project.
+        (&["shell"], "run.sh"),
         (&["python", "go"], "main.go"),
     ] {
         let room = Room::prepared_over(languages, file)?;

@@ -10,7 +10,7 @@ mod brief;
 mod draft;
 mod prompt;
 
-pub(super) use brief::goal_brief;
+pub(super) use brief::{BRIEF_MAX, goal_brief};
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -1002,7 +1002,10 @@ const PYTHON_SEARCH: usize = 20_000;
 /// Python, in its manifests or its files, has nothing they could show to work. The person's
 /// folder is read: the canonical main is made from it later.
 fn checkable(source: &Path, folder: &FolderInfo) -> bool {
-    if folder.languages.is_empty() || folder.languages.iter().any(|l| l == "python") {
+    // A shell script helps a project of any language: alone it names none.
+    if folder.languages.iter().all(|l| l == "shell")
+        || folder.languages.iter().any(|l| l == "python")
+    {
         return true;
     }
     let mut left = PYTHON_SEARCH;

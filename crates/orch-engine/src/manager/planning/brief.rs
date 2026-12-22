@@ -11,11 +11,12 @@ use orch_store::{Connection, read, v4};
 use super::super::engine::Result;
 use crate::phase0::blueprint::load_blueprint;
 
-/// The whole brief, in UTF-8 bytes: what the judge's goal block holds.
-const BRIEF_MAX: usize = 12_000;
-/// What long confirmed items leave at least for the goal's own words.
-const WORDS_FLOOR: usize = 3_000;
-/// One answer or one design line, so that none crowds out the rest.
+/// The whole brief, in UTF-8 bytes. The worker's and the judge's goal blocks hold this much.
+pub(crate) const BRIEF_MAX: usize = 24_000;
+/// What long confirmed items leave at least for the goal's own words: the room they had
+/// before there was anything to put ahead of them.
+const WORDS_FLOOR: usize = 12_000;
+/// One answer or one design line when not all fit whole, so that none crowds out the rest.
 const ITEM_MAX: usize = 2_000;
 /// Headings and cut notes.
 const FRAME: usize = 300;
@@ -39,15 +40,15 @@ fn clip(text: &str, max: usize) -> String {
 
 /// One entry of a list. Its further lines are indented, so that no text in it reads as a
 /// heading of the prompt around it.
-fn item(label: &str, text: &str) -> String {
+fn item(label: &str, text: &str, max: usize) -> String {
     clip(
         &format!("- {label}: {}", text.trim().replace('\n', "\n  ")),
-        ITEM_MAX,
+        max,
     )
 }
 
 /// The questions a person answered. One they left to the planner is not a decision of theirs.
-fn answers(questions: &[Question]) -> Vec<String> {
+fn answers(questions: &[Question], max: usize) -> Vec<String> {
     let mut lines = Vec::new();
     for q in questions {
         let Some(answer) = &q.answer else { continue };
@@ -60,8 +61,8 @@ fn answers(questions: &[Question]) -> Vec<String> {
         .and_then(|n| q.options.iter().find(|o| o.n == n))
         .map(|o| &o.text.text);
         if let Some(text) = answer.free_text.as_ref().map(|t| &t.text).or(chosen) {
-            lines.push(item("Question", &q.prompt.text));
-            lines.push(item("Answer", text));
+            lines.push(item("Question", &q.prompt.text, max));
+            lines.push(item("Answer", text, max));
         }
     }
     lines
@@ -83,17 +84,17 @@ fn shown(proof: &ProofStep) -> Option<String> {
     Some(format!("{} ({})", command.display, expect.join("; ")))
 }
 
-fn design(bp: &Blueprint) -> Vec<String> {
-    let mut lines = vec![item("Result", &bp.summary.headline.text)];
+fn design(bp: &Blueprint, max: usize) -> Vec<String> {
+    let mut lines = vec![item("Result", &bp.summary.headline.text, max)];
     lines.extend(
         bp.summary
             .sections
             .iter()
-            .map(|s| item(&s.title.text, &s.body.text)),
+            .map(|s| item(&s.title.text, &s.body.text, max)),
     );
     for m in &bp.contracts.work.milestones {
         let name = m.milestone.as_str();
-        lines.push(item(name, &m.goal.text));
+        lines.push(item(name, &m.goal.text, max));
         lines.extend(
             bp.contracts
                 .verification
@@ -101,7 +102,7 @@ fn design(bp: &Blueprint) -> Vec<String> {
                 .iter()
                 .filter(|p| m.proofs.contains(&p.proof_id))
                 .filter_map(shown)
-                .map(|text| item(&format!("{name} shows"), &text)),
+                .map(|text| item(&format!("{name} shows"), &text, max)),
         );
     }
     lines
@@ -122,6 +123,47 @@ fn confirmed(conn: &Connection, goal_id: &str) -> Result<Option<Blueprint>> {
     Ok(None)
 }
 
+/// The heading of the confirmed design. After answers, one that a person confirmed, or had
+/// made again, replaces what it differs from; Auto's first is only a reading of them.
+fn heading(bp: &Blueprint, answered: bool) -> String {
+    let later = bp.version > 1 || bp.confirmed.as_ref().is_some_and(|c| c.by != "auto");
+    if answered && later {
+        format!(
+            "Confirmed design, version {} (made after the answers above; where they differ, \
+             this design wins):",
+            bp.version
+        )
+    } else {
+        format!("Confirmed design, version {}:", bp.version)
+    }
+}
+
+/// The answers and the confirmed design as list lines, each cut to `max` bytes.
+fn confirmed_items(
+    questions: Option<&[Question]>,
+    bp: Option<&Blueprint>,
+    max: usize,
+) -> Vec<String> {
+    let mut items = Vec::new();
+    let mut any = false;
+    match questions {
+        Some(questions) => {
+            let answered = answers(questions, max);
+            any = !answered.is_empty();
+            if any {
+                items.push("Answers the person gave:".to_owned());
+                items.extend(answered);
+            }
+        }
+        None => items.push("- The person's answers could not be read.".to_owned()),
+    }
+    if let Some(bp) = bp {
+        items.push(heading(bp, any));
+        items.extend(design(bp, max));
+    }
+    items
+}
+
 /// The goal as the worker and the judge read it. A goal without screens 0 and 1, such as one
 /// made from a card file, is its own words.
 pub(crate) fn goal_brief(conn: &Connection, goal: &read::GoalRow) -> Result<String> {
@@ -131,30 +173,21 @@ pub(crate) fn goal_brief(conn: &Connection, goal: &read::GoalRow) -> Result<Stri
     let Some(row) = v4::get_phase0_session(conn, &goal.id)? else {
         return Ok(goal.prompt.clone());
     };
-    let mut items = Vec::new();
     let questions: std::result::Result<Vec<Question>, _> = row
         .questions
         .into_iter()
         .map(serde_json::from_value)
         .collect();
-    match questions {
-        Ok(questions) => {
-            let answered = answers(&questions);
-            if !answered.is_empty() {
-                items.push("Answers the person gave:".to_owned());
-                items.extend(answered);
-            }
-        }
-        Err(_) => items.push("- The person's answers could not be read.".to_owned()),
-    }
-    if let Some(bp) = confirmed(conn, &goal.id)? {
-        items.push(format!("Confirmed design, version {}:", bp.version));
-        items.extend(design(&bp));
+    let bp = confirmed(conn, &goal.id)?;
+    let room = BRIEF_MAX - FRAME - goal.prompt.len().min(WORDS_FLOOR);
+    let lines = |max| confirmed_items(questions.as_deref().ok(), bp.as_ref(), max);
+    let mut items = lines(usize::MAX);
+    if items.iter().map(|line| line.len() + 1).sum::<usize>() > room {
+        items = lines(ITEM_MAX);
     }
     if items.is_empty() {
         return Ok(goal.prompt.clone());
     }
-    let room = BRIEF_MAX - FRAME - goal.prompt.len().min(WORDS_FLOOR);
     let mut out = format!("{LEAD}\n");
     let (mut used, mut left_out) = (0, 0);
     for line in &items {

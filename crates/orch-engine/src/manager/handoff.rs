@@ -15,7 +15,7 @@ use super::engine::{Engine, Result, key};
 use super::worker_status::clean_text;
 use crate::criteria::DoneCriterion;
 use crate::gitops::WIP_PREFIX;
-use crate::model::Card;
+use crate::model::{Card, CardKind};
 use crate::pystr::py_prefix;
 use crate::redact::{redact, redact_obj};
 
@@ -58,6 +58,8 @@ pub(super) struct Failed<'a> {
     pub stage: Option<&'a str>,
     pub failures: usize,
     pub detail: &'a str,
+    /// The tree the worker submitted: what tells a repeated change from a new one.
+    pub tree: Option<&'a str>,
 }
 
 fn command(c: &DoneCriterion) -> String {
@@ -122,7 +124,13 @@ impl Handoff {
             .chars()
             .take(DETAIL_MAX_CHARS)
             .collect();
-        let mut entry = json!({"at":failed.at, "cause":failed.cause, "detail":detail});
+        let mut entry = json!({
+            "at":failed.at, "cause":failed.cause, "detail":detail,
+            "attempt":self.data["attempt"],
+        });
+        if let Some(tree) = failed.tree {
+            entry["tree"] = json!(tree);
+        }
         if let Some(stage) = failed.stage {
             entry["stage"] = json!(stage);
         }
@@ -149,15 +157,18 @@ impl Handoff {
         if let Some(prev) = prev
             && prev["attempt"].as_u64() < self.data["attempt"].as_u64()
         {
+            // The stage, count and message do not name the failing tests: only the same
+            // submitted change failing the same way is known to repeat.
             let before = &prev["checks"][0];
-            if ["at", "cause", "stage", "failures", "detail"]
-                .iter()
-                .all(|k| before[k] == entry[k])
+            if failed.tree.is_some()
+                && ["at", "cause", "stage", "failures", "detail", "tree"]
+                    .iter()
+                    .all(|k| before[k] == entry[k])
             {
-                let first = before["same_as_attempt"]
+                let first = before["same_change_as_attempt"]
                     .as_u64()
-                    .or_else(|| prev["attempt"].as_u64());
-                entry["same_as_attempt"] = json!(first);
+                    .or_else(|| before["attempt"].as_u64());
+                entry["same_change_as_attempt"] = json!(first);
             }
         }
         self.data["checks"] = json!([entry]);
@@ -238,7 +249,8 @@ impl Handoff {
         let logged = found.payload["stage"].as_str().unwrap_or_default();
         let (cause, stage) = match logged {
             "card_problem" => ("card_or_test", None),
-            "infra" => ("environment", None),
+            // "manager": the check itself broke on the manager's side.
+            "infra" | "manager" => ("environment", None),
             "fail" | "" => ("implementation", None),
             stage => ("implementation", Some(stage)),
         };
@@ -247,6 +259,7 @@ impl Handoff {
             .unwrap_or_default()
             .to_owned();
         let prev = read::kv_get(tx, &self.key)?;
+        let tree = read::get_attempt(tx, &self.attempt)?.and_then(|a| a.result_tree);
         self.failed(
             &Failed {
                 at: "check",
@@ -257,6 +270,7 @@ impl Handoff {
                     .and_then(|n| usize::try_from(n).ok())
                     .unwrap_or(0),
                 detail: &detail,
+                tree: tree.as_deref(),
             },
             prev.as_ref(),
         );
@@ -360,10 +374,15 @@ impl Engine<'_> {
             attempt: id.to_owned(),
             card_commands: card.spec.done_criteria.iter().map(command).collect(),
             full_command,
-            required: super::engine::test_ids(card)
-                .iter()
-                .map(|t| clean_text(&redact(t)))
-                .collect(),
+            required: if card.spec.kind == CardKind::Test {
+                // What its red check requires: its own ids and its builds' (§3.1).
+                super::rules::test_card_ids(card, &self.cards()?)
+            } else {
+                super::engine::test_ids(card).to_vec()
+            }
+            .iter()
+            .map(|t| clean_text(&redact(t)))
+            .collect(),
             checked: false,
         })
     }
@@ -553,5 +572,33 @@ mod tests {
             });
             assert_eq!(h.data["spent"]["usd_est"], want, "{cost:?}");
         }
+    }
+
+    #[test]
+    fn a_repeat_names_the_attempt_that_was_checked_not_one_that_carried_it() {
+        let handoff = |n: usize| super::Handoff {
+            key: String::new(),
+            data: serde_json::json!({ "attempt": n }),
+            attempt: String::new(),
+            card_commands: Vec::new(),
+            full_command: None,
+            required: Vec::new(),
+            checked: false,
+        };
+        let failed = super::Failed {
+            at: "check",
+            cause: "implementation",
+            stage: None,
+            failures: 0,
+            detail: "acceptance criteria failed",
+            tree: Some("a-tree"),
+        };
+        let mut first = handoff(1);
+        first.failed(&failed, None);
+        // Attempt 2 was stopped before any check and kept what attempt 1 left.
+        let carried = serde_json::json!({ "attempt": 2, "checks": first.data["checks"] });
+        let mut third = handoff(3);
+        third.failed(&failed, Some(&carried));
+        assert_eq!(third.data["checks"][0]["same_change_as_attempt"], 1);
     }
 }

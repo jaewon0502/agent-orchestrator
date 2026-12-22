@@ -1162,6 +1162,11 @@ fn check_error_preserves_blocked_work_and_backs_off_other_builds() {
             let facts = hold.facts.unwrap();
             assert_eq!(facts["checks"], "error");
             assert_eq!(facts["check_report"], "");
+            // The manager's own trouble, not the worker's.
+            let handoff = read::kv_get(&f.conn, "card:C00001:handoff")
+                .unwrap()
+                .unwrap();
+            assert_eq!(handoff["checks"][0]["cause"], "environment");
             assert_eq!(
                 read::kv_get(&f.conn, "card:C00001:resume_seed")
                     .unwrap()

@@ -14,7 +14,7 @@ use super::readiness::Place;
 use super::rules;
 use crate::acceptance::{self, PinError, PinInput};
 use crate::events::Level;
-use crate::gitops::{WIP_PREFIX, content_id};
+use crate::gitops::{EXEC_MODE, FILE_MODE, WIP_PREFIX, content_id};
 use crate::mergeq;
 use crate::model::{Card, CardKind, HoldKind};
 use crate::policy::control;
@@ -203,6 +203,18 @@ impl Engine<'_> {
         })
     }
 
+    /// Files of the change that no line rule read.
+    fn binaries(&self, t: &Target) -> Result<usize> {
+        let mut count = 0;
+        for change in self.git.changes::<&str>(&t.from, &t.tree, &[])? {
+            let regular = matches!(change.new_mode.as_str(), FILE_MODE | EXEC_MODE);
+            if let Some(blob) = change.new_blob.as_deref().filter(|_| regular) {
+                count += usize::from(self.git.blob_text(blob, 8000)?.binary);
+            }
+        }
+        Ok(count)
+    }
+
     /// The rubric's "proved by the manager" line (§8.2, DN-25), for the exact change a
     /// passed check recorded: nothing for a change no check ran on. Criteria and the full
     /// test are named only when a local interpreter ran them.
@@ -222,6 +234,8 @@ impl Engine<'_> {
             return Ok(String::new());
         }
         let kind = c.spec.kind;
+        let binaries = self.binaries(t)?;
+        let unscanned = format!("binary files not scanned: {binaries}");
         let mut rules = vec!["owns_paths scope"];
         // Plan cards may change protected, hijack and test-config files (§9.3).
         if kind == CardKind::Plan {
@@ -239,7 +253,11 @@ impl Engine<'_> {
         if kind == CardKind::Build {
             rules.push("no test files added or changed");
         }
-        rules.push("no secrets in known formats");
+        // The line rules read added text; a binary file has none.
+        rules.push("no secrets in known formats in added text");
+        if binaries > 0 {
+            rules.push(&unscanned);
+        }
         if let Some(local) = self
             .local
             .filter(|l| l.place.as_ref().is_some_and(Place::is_local))

@@ -39,7 +39,7 @@ Return one JSON object only, with exactly three fields:
 /// string to 131072 bytes, so the whole prompt stays below `PROMPT_MAX_BYTES`.
 const PROMPT_MAX_BYTES: usize = 120_000;
 const DIFF_MAX_BYTES: usize = 80_000;
-const GOAL_MAX_BYTES: usize = 12_000;
+const GOAL_MAX_BYTES: usize = super::planning::BRIEF_MAX;
 const CARD_TEXT_MAX_BYTES: usize = 12_000;
 const CHECK_SUMMARY_MAX_BYTES: usize = 8_000;
 const RUBRIC_MAX_BYTES: usize = 10_000;
@@ -603,7 +603,7 @@ mod tests {
         let png = b"diff --git a/logo.png b/logo.png\nnew file mode 100644\n\
 GIT binary patch\nliteral 5\nMcmZ?wbhEHbM\n\nliteral 0\nHcmV?d00001\n\n";
         let latin1 = b"diff --git a/a.txt b/a.txt\n+caf\xe9\n";
-        let long_goal = "g".repeat(13_000);
+        let long_goal = "g".repeat(GOAL_MAX_BYTES + 1_000);
         let long_rubric = "r\n".repeat(6_000);
         let cases: [(&str, &str, &[u8], &str); 5] = [
             (

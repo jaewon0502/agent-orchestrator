@@ -740,6 +740,7 @@ impl Engine<'_> {
                 stage: ran.map(|r| r.0),
                 failures: ran.map_or(0, |r| r.1),
                 detail,
+                tree: a.result_tree.as_deref(),
             },
             prev.as_ref(),
         );

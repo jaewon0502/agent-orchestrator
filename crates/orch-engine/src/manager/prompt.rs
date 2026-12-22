@@ -17,7 +17,7 @@ use crate::pystr::{py_rstrip, py_strip};
 use crate::redact::redact;
 
 /// Holds the whole brief of [`super::planning::goal_brief`], so it is not cut a second time.
-const GOAL_MAX_CHARS: usize = 12_000;
+const GOAL_MAX_CHARS: usize = super::planning::BRIEF_MAX;
 const HANDOFF_MAX_CHARS: usize = 12000;
 const SEED_RESET_LISTED: usize = 20;
 const SEED_RESET_PATH_MAX_CHARS: usize = 300;

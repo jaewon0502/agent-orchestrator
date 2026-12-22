@@ -399,25 +399,19 @@ pub(super) fn blueprint(answer: &str, base: &Base<'_>) -> Result<Blueprint, Malf
     })
 }
 
-/// The person hears that the result is a Python program, whatever the model left out: the
-/// checks run nothing else.
+/// The person hears that the result is a Python program, since the checks run nothing else.
+/// The section is always added: that a design names Python says nothing about what it builds.
 fn say_python(design: &mut FreeDesign) {
-    let names = |t: &DisplayText| {
-        let lower = t.text.to_lowercase();
-        lower.contains("python")
+    let own = |text| DisplayText::new(text, TextOrigin::Engine);
+    let notice = FreeSection {
+        title: own("Python"),
+        body: own("python -m pytest"),
     };
-    let said = names(&design.headline)
-        || design
-            .sections
-            .iter()
-            .any(|s| names(&s.title) || names(&s.body));
-    if !said {
-        let own = |text| DisplayText::new(text, TextOrigin::Engine);
-        design.sections.push(FreeSection {
-            title: own("Python"),
-            body: own("python -m pytest"),
-        });
-    }
+    // A redraft may copy the one before.
+    design
+        .sections
+        .retain(|s| s.title.text != notice.title.text || s.body.text != notice.body.text);
+    design.sections.push(notice);
 }
 
 /// The design shown when no draft could be read: the goal's own words and one zone. A person
