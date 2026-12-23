@@ -1,0 +1,296 @@
+//! A person at the operating screen, with the Mock engine behind a wire that can fail.
+//!
+//! The screen's clock is virtual, so the guards against repeated keys need no real delay. The
+//! subscription runs on its own thread; `Rig::until` waits for its result, never for a time.
+#![allow(dead_code)]
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+use orch_client::{ClientError, EngineClient};
+use orch_contract::{
+    ActionKind, ActionRequest, ActionResponse, ActionStatus, GoalPhase, Locale, Snapshot, UxEvent,
+};
+use orch_mock::{MockEngine, scenario_dir};
+use orch_tui::{
+    i18n::ScreenText as T,
+    link::{EngineLink, ForegroundWatch, LinkAccess, LinkError},
+    maedeup::operate::Operate,
+};
+use ratatui::{Terminal, backend::TestBackend};
+use serde_json::Value;
+use std::{
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering::SeqCst},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+pub const LIMIT: Duration = Duration::from_secs(20);
+pub const OPERATE: u8 = 0;
+pub const STOP_ONLY: u8 = 1;
+pub const READ_ONLY: u8 = 2;
+
+/// What becomes of the next action, for [`Wire::fate`].
+pub const RUN: u8 = 0;
+/// The engine runs it, but its answer comes too late.
+pub const LATE: u8 = 1;
+/// It is lost, and so is any answer.
+pub const DROP: u8 = 2;
+/// The engine says that it is busy.
+pub const BUSY: u8 = 3;
+/// The engine takes it and has done nothing yet.
+pub const ACCEPT: u8 = 4;
+
+#[derive(Default)]
+pub struct Wire {
+    /// Every call fails, as after the engine went away.
+    pub down: AtomicBool,
+    /// The next action reaches the engine but its answer is lost with the connection.
+    pub lose_answer: AtomicBool,
+    /// Answers arrive, but no event does: the feed is behind.
+    pub hold_events: AtomicBool,
+    pub fate: AtomicU8,
+    /// An action other than a stop waits for its answer until this is cleared.
+    pub hold_answer: AtomicBool,
+    pub waiting: AtomicBool,
+    pub hellos: AtomicUsize,
+    pub level: AtomicU8,
+    pub polls: AtomicUsize,
+}
+
+pub struct Client {
+    mock: Arc<Mutex<MockEngine>>,
+    wire: Arc<Wire>,
+}
+
+impl Client {
+    pub fn mock(&self) -> Result<MutexGuard<'_, MockEngine>, ClientError> {
+        if self.wire.down.load(SeqCst) {
+            return Err(ClientError::Offline("test".into()));
+        }
+        Ok(self.mock.lock().unwrap())
+    }
+}
+
+impl EngineClient for Client {
+    fn hello(&mut self) -> Result<String, ClientError> {
+        self.wire.hellos.fetch_add(1, SeqCst);
+        self.mock()?.hello()
+    }
+    fn snapshot(&mut self) -> Result<Snapshot, ClientError> {
+        self.mock()?.snapshot()
+    }
+    fn events(&mut self, seq: i64) -> Result<Vec<UxEvent>, ClientError> {
+        if self.wire.hold_events.load(SeqCst) {
+            drop(self.mock()?);
+            return Ok(Vec::new());
+        }
+        let events = self.mock()?.events(seq);
+        self.wire.polls.fetch_add(1, SeqCst);
+        events
+    }
+    fn act(&mut self, request: &ActionRequest) -> Result<ActionResponse, ClientError> {
+        if request.action() != ActionKind::Stop {
+            let end = Instant::now() + LIMIT;
+            while self.wire.hold_answer.load(SeqCst) {
+                self.wire.waiting.store(true, SeqCst);
+                assert!(Instant::now() < end, "the answer was never released");
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+        let silent = |why: &str| Err(ClientError::Offline(why.into()));
+        match self.wire.fate.swap(RUN, SeqCst) {
+            LATE => {
+                self.mock()?.act(request)?;
+                return silent("timed out");
+            }
+            DROP => return silent("timed out"),
+            BUSY => return silent("engine busy"),
+            ACCEPT => {
+                return Ok(ActionResponse {
+                    request_id: request.request_id.clone(),
+                    status: ActionStatus::Accepted,
+                    receipt: None,
+                    error: None,
+                    challenge: None,
+                    effects: Vec::new(),
+                    result: None,
+                });
+            }
+            _ => {}
+        }
+        let response = self.mock()?.act(request);
+        if self.wire.lose_answer.swap(false, SeqCst) {
+            self.wire.down.store(true, SeqCst);
+            return Err(ClientError::Offline("test".into()));
+        }
+        response
+    }
+    fn query(&mut self, name: &str, args: &Value) -> Result<Value, ClientError> {
+        self.mock()?.query(name, args)
+    }
+}
+
+pub struct Rig {
+    pub screen: Operate,
+    pub mock: Arc<Mutex<MockEngine>>,
+    pub wire: Arc<Wire>,
+    pub now: Instant,
+    pub size: (u16, u16),
+}
+
+fn connect(mock: &Arc<Mutex<MockEngine>>, wire: &Arc<Wire>) -> Result<ForegroundWatch, LinkError> {
+    let client = Client {
+        mock: Arc::clone(mock),
+        wire: Arc::clone(wire),
+    };
+    let mut link = EngineLink::new(client).with_access(|c| match c.wire.level.load(SeqCst) {
+        OPERATE => LinkAccess::Operate { leased: false },
+        STOP_ONLY => LinkAccess::StopOnly,
+        _ => LinkAccess::ReadOnly,
+    });
+    link.connect()?;
+    link.watch_foreground(|_| Ok(()))
+}
+
+pub fn scenario(name: &str) -> Value {
+    let path = scenario_dir().join(format!("{name}.json"));
+    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+}
+
+impl Rig {
+    pub fn load(name: &str, seconds: f64) -> Self {
+        Self::start(&scenario(name), seconds, OPERATE)
+    }
+
+    pub fn start(data: &Value, seconds: f64, level: u8) -> Self {
+        let mut rig = Self::opening(data, seconds, level, false);
+        rig.until("a connection", |r| r.screen.connected());
+        rig.settle();
+        rig
+    }
+
+    /// The screen as it opens. With `down` no engine answers until the wire is repaired.
+    pub fn opening(data: &Value, seconds: f64, level: u8, down: bool) -> Self {
+        let mut mock = MockEngine::from_json(&data.to_string()).unwrap();
+        mock.advance(seconds).unwrap();
+        let mock = Arc::new(Mutex::new(mock));
+        let wire = Arc::new(Wire::default());
+        wire.level.store(level, SeqCst);
+        wire.down.store(down, SeqCst);
+        let shared = (Arc::clone(&mock), Arc::clone(&wire));
+        let now = Instant::now();
+        let screen = Operate::new(move || connect(&shared.0, &shared.1), now);
+        Self {
+            screen,
+            mock,
+            wire,
+            now,
+            size: (100, 50),
+        }
+    }
+
+    /// A connection of its own to the same engine.
+    pub fn watch(&self) -> ForegroundWatch {
+        connect(&self.mock, &self.wire).unwrap()
+    }
+
+    /// One turn of the terminal loop: take in the engine's news, then draw.
+    pub fn draw(&mut self) -> String {
+        self.screen.update(self.now);
+        let mut terminal = Terminal::new(TestBackend::new(self.size.0, self.size.1)).unwrap();
+        let done = terminal
+            .draw(|f| f.render_widget(&self.screen, f.area()))
+            .unwrap();
+        let (buffer, mut text) = (done.buffer, String::new());
+        for y in 0..self.size.1 {
+            let mut x = 0;
+            while x < self.size.0 {
+                let symbol = buffer[(x, y)].symbol();
+                text.push_str(symbol);
+                x += ratatui::text::Span::raw(symbol).width().max(1) as u16;
+            }
+            text.push('\n');
+        }
+        text
+    }
+
+    /// Let the shown page stay long enough for a key to act on it.
+    pub fn settle(&mut self) {
+        self.draw();
+        self.now += Duration::from_secs(1);
+        self.draw();
+    }
+
+    pub fn until(&mut self, what: &str, done: impl Fn(&Self) -> bool) {
+        let end = Instant::now() + LIMIT;
+        loop {
+            let shown = self.draw();
+            if done(self) {
+                return;
+            }
+            assert!(Instant::now() < end, "no {what}:\n{shown}");
+            self.now += Duration::from_millis(50);
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// The same without the person's clock moving on.
+    pub fn until_shown(&mut self, text: &str) {
+        let end = Instant::now() + LIMIT;
+        loop {
+            let shown = self.draw();
+            if shown.contains(text) {
+                return;
+            }
+            assert!(Instant::now() < end, "no {text:?}:\n{shown}");
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    pub fn event(&mut self, key: KeyEvent) -> bool {
+        self.screen.handle(Event::Key(key), self.now)
+    }
+
+    pub fn press(&mut self, code: KeyCode) {
+        assert!(!self.event(KeyEvent::new(code, KeyModifiers::NONE)));
+    }
+
+    pub fn key(&mut self, c: char) {
+        self.press(KeyCode::Char(c));
+    }
+
+    pub fn enter(&mut self) {
+        self.press(KeyCode::Enter);
+    }
+
+    pub fn idle(&mut self) {
+        self.until("answer", |r| !r.screen.busy());
+        self.settle();
+    }
+
+    pub fn sent(&self) -> Vec<ActionRequest> {
+        self.mock.lock().unwrap().requests().to_vec()
+    }
+
+    /// Nothing reached the engine and nothing is on its way there.
+    pub fn none_sent(&self) -> bool {
+        !self.screen.busy() && self.sent().is_empty()
+    }
+
+    pub fn kinds(&self) -> Vec<ActionKind> {
+        self.sent().iter().map(ActionRequest::action).collect()
+    }
+
+    pub fn phase(&self) -> GoalPhase {
+        self.mock.lock().unwrap().state().goals[0].phase
+    }
+
+    pub fn advance(&mut self, seconds: f64) {
+        self.mock.lock().unwrap().advance(seconds).unwrap();
+    }
+}
+
+pub fn ko(text: T) -> &'static str {
+    text.text(Locale::Ko)
+}
