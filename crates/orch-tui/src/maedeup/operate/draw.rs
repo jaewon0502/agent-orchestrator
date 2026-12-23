@@ -21,7 +21,7 @@ use orch_contract::{
 use ratatui::{
     buffer::Buffer,
     layout::{Position, Rect},
-    style::Color,
+    style::{Color, Style},
     text::{Line, Span},
     widgets::{Paragraph, Widget, Wrap},
 };
@@ -348,6 +348,21 @@ fn count(lines: &[Line<'static>], width: u16) -> usize {
         .line_count(width)
 }
 
+/// Draw a wrapped text, and mark the end of one that does not fit.
+fn wrapped(b: &mut Buffer, a: Rect, text: &str, color: Color) {
+    let rows = Paragraph::new(span(text, color)).wrap(Wrap { trim: false });
+    let more = rows.line_count(a.width) > a.height.into();
+    rows.render(a, b);
+    if more && a.width > 1 && a.height > 0 {
+        let (x, y) = (a.right() - 1, a.bottom() - 1);
+        // Never leave half of a wide character next to the mark.
+        if b[(x - 1, y)].symbol().width() > 1 {
+            b[(x - 1, y)].set_symbol(" ");
+        }
+        b[(x, y)].set_symbol("…").set_fg(color);
+    }
+}
+
 /// One goal's page, before it is laid out.
 struct Sheet {
     head: String,
@@ -605,20 +620,11 @@ impl Operate {
         Some((format!("{left:.0}s {}", text.text(l)), GOLD))
     }
 
-    /// Whether the status names a goal whose page is not the one shown.
-    fn names_goal(&self) -> bool {
-        let told = self.notice.as_ref().and_then(|n| n.about.as_ref());
-        let sent = self.sent.as_ref().and_then(|s| s.about.as_ref());
-        let waited = self.settling.as_ref().and_then(|w| w.about.as_ref());
-        let mut goals = [told, sent, waited].into_iter().flatten();
-        goals.any(|goal| self.open_goal() != Some(goal))
-    }
-
-    /// How many rows the status takes. A goal's name takes no room from the reason after it.
-    fn status_height(&self, text: &str, width: u16) -> u16 {
+    /// How many rows the status takes. `room` is what the rest of the screen can spare; four
+    /// rows hold every fixed text next to a goal's name on the smallest window.
+    fn status_height(text: &str, width: u16, room: u16) -> u16 {
         let rows = Paragraph::new(text).wrap(Wrap { trim: false });
-        let most = if self.names_goal() { 4 } else { 3 };
-        rows.line_count(width).clamp(1, most) as u16
+        rows.line_count(width).clamp(1, room.max(4).into()) as u16
     }
 
     /// The name of the goal that a result is about, unless its page is the one shown.
@@ -682,22 +688,8 @@ impl Operate {
 
     fn draw_home(&self, r: Rect, b: &mut Buffer) {
         let l = self.locale();
-        (&self.home).render(area(r, 0, 0, r.width, r.height - 1), b);
-        let mut text = vec![span(format!("{} ", T::StopKey.text(l)), GOLD)];
-        if let Some((status, color)) = self.status(l) {
-            let used = text[0].width() + status.width() + 3;
-            let height = self.status_height(&status, r.width);
-            // The bar has one row. What it would cut off a goal's result goes above the last
-            // rows of the home, which name its keys and a full stop.
-            if self.names_goal() && used > r.width.into() {
-                let a = area(r, 0, r.height.saturating_sub(height + 3), r.width, height);
-                background(a, b);
-                let rows = Paragraph::new(span(status, color)).wrap(Wrap { trim: false });
-                rows.render(a, b);
-            } else {
-                text.push(span(format!("· {status} "), color));
-            }
-        }
+        let stop = span(format!("{} ", T::StopKey.text(l)), GOLD);
+        let mut text = Vec::new();
         if self.frame.is_none() {
             let away = format!("· {}", self.away.text(l));
             text.push(span(away, self.away_color()));
@@ -739,7 +731,30 @@ impl Operate {
         if self.frame.as_ref().is_some_and(|f| f.writable()) {
             text.push(span(format!(" · {}", T::NewKey.text(l)), MUTED));
         }
-        bar(b, r, r.height - 1, Line::from(text));
+        let width = |spans: &[Span]| spans.iter().map(Span::width).sum::<usize>();
+        let status = self.status(l);
+        let told = status.as_ref().map(|(s, c)| span(format!("· {s} "), *c));
+        let used = stop.width() + told.as_ref().map_or(0, Span::width) + width(&text);
+        // What the one row of the bar would cut off gets rows of its own, and the home gives
+        // them up: a result covers neither the selection nor a full stop.
+        let above = status.filter(|_| used > r.width.into());
+        text.splice(0..0, told.filter(|_| above.is_none()));
+        text.insert(0, stop);
+        let rows = Paragraph::new(Line::from(text)).wrap(Wrap { trim: true });
+        let most = if self.frame.is_some() { 2 } else { 3 };
+        let height = rows.line_count(r.width).clamp(1, most) as u16;
+        let result = above.as_ref().map_or(0, |(s, _)| {
+            Self::status_height(s, r.width, r.height.saturating_sub(height) / 3)
+        });
+        let home = area(r, 0, 0, r.width, r.height - 1);
+        self.home.draw_above(home, height - 1 + result, b);
+        if let Some((status, color)) = above {
+            let a = area(r, 0, r.height - height - result, r.width, result);
+            wrapped(b, a, &status, color);
+        }
+        let a = area(r, 0, r.height - height, r.width, height);
+        b.set_style(a, Style::new().bg(PANEL));
+        rows.render(a, b);
     }
 
     fn draw_goal(&self, r: Rect, b: &mut Buffer) {
@@ -755,13 +770,15 @@ impl Operate {
             } else {
                 bar(b, r, 0, Line::from(head));
             }
+            let mut top = 4;
             if let Some((text, color)) = self.status(l) {
-                let height = self.status_height(&text, r.width);
-                let rows = Paragraph::new(span(text, color)).wrap(Wrap { trim: false });
-                rows.render(area(r, 0, 2, r.width, height), b);
+                let height = Self::status_height(&text, r.width, r.height / 3);
+                wrapped(b, area(r, 0, 2, r.width, height), &text, color);
+                top = top.max(2 + height);
             }
-            self.foot(l, T::KeysRead, r, b);
-            self.draw_modal(l, area(r, 2, 4, r.width - 4, r.height - 7), b);
+            let foot = self.foot(l, T::KeysRead, r, b);
+            let height = r.height.saturating_sub(top + foot);
+            self.draw_modal(l, area(r, 2, top, r.width - 4, height), b);
             return;
         };
         head.push(span(format!("  {}", page.head), WHITE));
@@ -780,12 +797,11 @@ impl Operate {
         let foot = self.foot(l, page.keys, r, b);
         let status = self.status(l);
         let status_rows = status.as_ref().map_or(1, |(text, color)| {
-            let rows = Paragraph::new(span(text.clone(), *color)).wrap(Wrap { trim: false });
-            let height = self.status_height(text, inner.width);
-            rows.render(
-                area(inner, 0, r.height - foot - height, inner.width, height),
-                b,
-            );
+            // The page keeps its head, a few lines and the mark that more follows.
+            let room = r.height.saturating_sub(foot + draft_height + 7);
+            let height = Self::status_height(text, inner.width, room.min(r.height / 3));
+            let a = area(inner, 0, r.height - foot - height, inner.width, height);
+            wrapped(b, a, text, *color);
             height
         });
         let below = foot + status_rows + draft_height;
@@ -873,12 +889,29 @@ impl Operate {
         } else {
             T::KeysDialog
         };
+        let width = r.width.saturating_sub(4);
+        let room = r.height.saturating_sub(2);
+        let asked = count(&lines, width) as u16;
         lines.push(Line::from(span(keys.text(l), GOLD)));
         // The question grows with its text, and never hides the keys that answer it.
-        let height = count(&lines, r.width.saturating_sub(4)).clamp(4, 10) as u16 + 2;
-        let box_area = area(r, 0, 0, r.width, height.min(r.height));
+        let height = (count(&lines, width) as u16).max(4).min(room) + 2;
+        let box_area = area(r, 0, 0, r.width, height);
         background(box_area, b);
         let inner = panel(b, box_area, "", RED);
+        // A clipped question cannot be approved either. The foot still names its keys.
+        let cut = asked > inner.height;
+        self.cut.set(cut);
+        if cut {
+            let more = [Line::from(span(T::Widen.text(l), GOLD))];
+            let last = (count(&more, width) as u16).min(inner.height);
+            let top = inner.height - last;
+            lines.pop();
+            let text = Paragraph::new(lines).wrap(Wrap { trim: false });
+            text.render(area(inner, 0, 0, inner.width, top), b);
+            let more = Paragraph::new(more.to_vec()).wrap(Wrap { trim: false });
+            more.render(area(inner, 0, top, inner.width, last), b);
+            return;
+        }
         Paragraph::new(lines)
             .wrap(Wrap { trim: false })
             .render(inner, b);
@@ -922,6 +955,10 @@ impl Widget for &Operate {
     fn render(self, r: Rect, b: &mut Buffer) {
         let r = r.intersection(b.area);
         self.cursor.set(None);
+        self.cut.set(false);
+        if self.size.replace((r.width, r.height)) != (r.width, r.height) {
+            self.sized_at.set(self.turn);
+        }
         if r.is_empty() {
             self.painted.set(false);
             return;
@@ -930,9 +967,11 @@ impl Widget for &Operate {
             // A clipped decision cannot be approved.
             self.painted.set(false);
             background(r, b);
-            Paragraph::new(Span::from(T::TooSmall.text(self.locale())))
-                .wrap(Wrap { trim: true })
-                .render(r, b);
+            let l = self.locale();
+            let mut text = vec![Line::from(T::TooSmall.text(l))];
+            // A full stop also works here, and so does the word that it was not sent.
+            text.extend(self.status(l).map(|(s, color)| Line::from(span(s, color))));
+            Paragraph::new(text).wrap(Wrap { trim: true }).render(r, b);
             return;
         }
         if self.goal_page || self.compose.is_some() {

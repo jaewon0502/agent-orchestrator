@@ -183,6 +183,7 @@ screen_text! {
     Stopped = "stopped",
     Paused = "paused",
     TooSmall = "too_small",
+    Widen = "widen",
     Goal = "goal",
     Questions = "questions",
     Blueprint = "blueprint",

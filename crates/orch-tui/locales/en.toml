@@ -565,6 +565,7 @@ ui.operate.lease_gone = "Screen lease lost · automatic progress may have paused
 ui.operate.stopped = "Fully stopped · no new work starts"
 ui.operate.paused = "Paused"
 ui.operate.too_small = "Widen the window to 48 × 15 or more. ! still stops everything."
+ui.operate.widen = "Not all of this fits. Widen the window before you answer."
 ui.operate.goal = "Goal"
 ui.operate.questions = "Questions"
 ui.operate.blueprint = "Blueprint"

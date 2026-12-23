@@ -63,7 +63,10 @@ pub(super) fn draw(ui: &Maedeup, outer: Rect, b: &mut Buffer) {
         line(b, a, 3, "  엔진 연결을 기다리고 있어요.", WHITE);
         line(b, a, 5, "  이전 카드와 결정을 숨겼습니다.", MUTED);
         if p.memory && !ui.local.is_empty() {
-            resources(ui, area(a, 1, 7, a.width - 2, 3), b);
+            let rows = a.height.saturating_sub(8).min(3);
+            if rows > 0 {
+                resources(ui, area(a, 1, 7, a.width - 2, rows), b);
+            }
         }
         line(
             b,
@@ -107,7 +110,10 @@ pub(super) fn draw(ui: &Maedeup, outer: Rect, b: &mut Buffer) {
         if !p.details && p.expanded && count > 0 {
             focused(ui, rows, b, decision.saturating_sub(5) as usize);
         }
-        let msg = if data.partial && data.jobs.is_empty() {
+        let msg = if p.details && !data.jobs.is_empty() {
+            // There is no room for them now, and the summary counts them.
+            ""
+        } else if data.partial && data.jobs.is_empty() {
             "  현재 표시할 실행·대기 카드가 없습니다."
         } else if data.jobs.is_empty() {
             "  열린 카드가 없습니다."

@@ -578,8 +578,10 @@ impl Maedeup {
     }
 }
 
-impl Widget for &Maedeup {
-    fn render(self, area: Rect, buf: &mut Buffer) {
+impl Maedeup {
+    /// Draw in `area` without its last `taken` rows. The window did not change its size, so the
+    /// place in a long text stays.
+    fn draw_above(&self, area: Rect, taken: u16, buf: &mut Buffer) {
         let area = area.intersection(buf.area);
         let small = area.width < 48 || area.height < 14;
         let previous = self.view.replace(View {
@@ -606,10 +608,17 @@ impl Widget for &Maedeup {
             theme::line(buf, area, 1, "Ctrl+C  종료", theme::MUTED);
             return;
         }
+        let area = theme::area(area, 0, 0, area.width, area.height - taken.min(area.height));
         match self.page {
             Page::Settings => self.prefs.draw_home(area, buf, self.option, self),
             Page::Home => home::draw(self, area, buf),
             _ => screens::draw(self, area, buf),
         }
+    }
+}
+
+impl Widget for &Maedeup {
+    fn render(self, area: Rect, buf: &mut Buffer) {
+        self.draw_above(area, 0, buf);
     }
 }

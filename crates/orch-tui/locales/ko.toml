@@ -565,6 +565,7 @@ ui.operate.lease_gone = "화면 임대 끊김 · 자동 진행이 멈췄을 수 
 ui.operate.stopped = "전체 정지 상태 · 새 작업을 시작하지 않음"
 ui.operate.paused = "일시정지 상태"
 ui.operate.too_small = "창을 48 × 15 이상으로 넓혀 주세요. ! 전체 멈춤은 됩니다."
+ui.operate.widen = "창이 좁아 다 보이지 않습니다. 넓힌 뒤에 답하세요."
 ui.operate.goal = "목표"
 ui.operate.questions = "역질문"
 ui.operate.blueprint = "설계안"

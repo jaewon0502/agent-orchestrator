@@ -281,16 +281,14 @@ fn a_result_does_not_cover_a_full_stop_on_the_home() {
     data["script"] = json!([]);
     let mut r = Rig::start(&data, 0.0, OPERATE);
     r.size = (48, 15);
-    let last = |r: &mut Rig| -> Vec<String> {
-        let shown = r.draw();
-        shown.lines().skip(12).take(2).map(str::to_owned).collect()
-    };
     r.press(KeyCode::Esc);
     assert_eq!(r.screen.open_goal(), None);
     let state = r.mock.lock().unwrap().state().clone();
     r.screen.home_mut().refresh(Some(&state));
-    let before = last(&mut r);
-    assert!(before[0].contains("전체 멈춤"), "{}", r.draw());
+    let quiet = r.draw();
+    // The row that says why nothing runs, and the row of keys below it.
+    let before: Vec<_> = quiet.lines().skip(12).take(2).collect();
+    assert!(before[0].contains("전체 멈춤"), "{quiet}");
     r.key('g');
     let goal = r.screen.open_goal().unwrap().to_owned();
     r.settle();
@@ -307,7 +305,8 @@ fn a_result_does_not_cover_a_full_stop_on_the_home() {
     assert_eq!(r.screen.open_goal(), None);
     let shown = r.draw();
     assert!(squash(&shown).contains(&text), "{shown}");
-    assert_eq!(last(&mut r), before, "{shown}");
+    let rows: Vec<_> = shown.lines().collect();
+    assert!(rows.windows(2).any(|two| two == before), "{shown}");
 }
 
 /// A pause of the whole queue is about no goal, whichever page it was sent from.

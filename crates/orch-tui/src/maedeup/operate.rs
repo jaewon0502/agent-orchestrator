@@ -235,6 +235,13 @@ pub struct Operate {
     cursor: Cell<Option<Position>>,
     /// Whether the content that a key would act on is on the screen now.
     painted: Cell<bool>,
+    /// The question over the page did not fit, so nobody can have read all of it.
+    cut: Cell<bool>,
+    /// The size of the last drawing, and since when it has that size.
+    size: Cell<(u16, u16)>,
+    sized_at: Cell<Instant>,
+    /// The time of the turn that is drawn next.
+    turn: Instant,
     shown_since: Instant,
     last_enter: Option<Instant>,
     /// The last key that asked a page for something, to tell a held key from a new press.
@@ -254,6 +261,8 @@ pub struct Operate {
     unsure: Option<(Basis, Option<String>)>,
     /// The engine process of the last frame.
     run: Option<String>,
+    /// The language of the last frame. A lost connection does not change it.
+    locale: Locale,
     state_dir: Option<PathBuf>,
     copier: Box<dyn FnMut(&str) -> CopyRoute>,
     viewer: Viewer,
@@ -381,6 +390,10 @@ impl Operate {
             scroll: Cell::new(0),
             cursor: Cell::new(None),
             painted: Cell::new(false),
+            cut: Cell::new(false),
+            size: Cell::new((0, 0)),
+            sized_at: Cell::new(now),
+            turn: now,
             shown_since: now,
             last_enter: None,
             last_act: None,
@@ -394,6 +407,7 @@ impl Operate {
             settling: None,
             unsure: None,
             run: None,
+            locale: Locale::Ko,
             state_dir: None,
             // The screen does not know whether this terminal takes OSC 52.
             copier: Box::new(|text| terminal::copy(text, false)),
@@ -623,7 +637,7 @@ impl Operate {
     }
 
     fn locale(&self) -> Locale {
-        self.snapshot().map_or(Locale::Ko, |s| s.modes.locale)
+        self.snapshot().map_or(self.locale, |s| s.modes.locale)
     }
 
     /// The engine's clock: its last reported time plus the time since.
@@ -648,11 +662,20 @@ impl Operate {
 
     fn repaint(&mut self, now: Instant) {
         self.painted.set(false);
+        self.cut.set(false);
         self.shown_since = now;
+    }
+
+    /// Whether what is on the screen can have been read. Another size of the window shows other
+    /// lines, so it counts as new content.
+    fn read(&self, now: Instant) -> bool {
+        let since = self.shown_since.max(self.sized_at.get());
+        now.saturating_duration_since(since) >= SETTLE
     }
 
     /// Take in answers, then the newest frame. Call it before each drawing.
     pub fn update(&mut self, now: Instant) {
+        self.turn = now;
         self.receive(now);
         self.keep_stop_notice(|screen| screen.go_on(now));
     }
@@ -861,6 +884,7 @@ impl Operate {
         let run = &frame.snapshot.run_id;
         let restarted = self.run.as_ref().is_some_and(|old| old != run);
         self.run = Some(run.clone());
+        self.locale = frame.snapshot.modes.locale;
         if !self
             .notice
             .as_ref()
@@ -1464,6 +1488,10 @@ impl Operate {
             self.tell(T::Loading);
             return false;
         }
+        if self.cut.get() {
+            self.tell(T::Widen);
+            return false;
+        }
         if !self.painted.get() {
             self.tell(T::Changed);
             return false;
@@ -1476,7 +1504,7 @@ impl Operate {
                 .as_ref()
                 .is_some_and(|goal| self.content(&latest.snapshot, goal) == self.current());
         self.absorb(latest, now);
-        if !same || now.saturating_duration_since(self.shown_since) < SETTLE {
+        if !same || !self.read(now) {
             self.tell(T::Changed);
             return false;
         }
@@ -1595,7 +1623,10 @@ impl Operate {
         if self.sent.is_some() {
             return;
         }
-        if !self.painted.get() || now.saturating_duration_since(self.shown_since) < SETTLE {
+        if self.cut.get() {
+            return self.tell(T::Widen);
+        }
+        if !self.painted.get() || !self.read(now) {
             return self.tell(T::Changed);
         }
         let engine_now = self.engine_now(now);
