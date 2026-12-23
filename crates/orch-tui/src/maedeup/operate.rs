@@ -724,9 +724,12 @@ impl Operate {
                         fetch.again = true;
                     }
                     self.repaint(now);
-                    // Queued requests are answered before the loss is published.
+                    // The link publishes a loss before it answers the request that met it, and
+                    // dropping the link waits for that answer. Take it in this same turn, or
+                    // the page would say for one turn that the request is still being sent.
+                    self.link = Link::Waiting(now + RETRY);
                     self.receive(now);
-                    Link::Waiting(now + RETRY)
+                    return;
                 }
             },
             Link::Opening(opening) => match opening.try_recv() {

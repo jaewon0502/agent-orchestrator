@@ -664,3 +664,34 @@ fn a_change_of_the_page_between_the_check_and_the_request_still_refuses_it() {
     assert!(!r.screen.busy());
     assert_eq!(r.acts(), 0);
 }
+
+/// The link publishes a loss first and then answers the request that met it.
+#[test]
+fn an_answer_behind_the_loss_is_taken_in_the_same_turn() {
+    for stops in [false, true] {
+        let mut r = questions();
+        let (done, reply) = mpsc::channel();
+        if stops {
+            r.screen.stop = Some(reply);
+        } else {
+            let goal = r.screen.goal.clone().unwrap();
+            r.screen.sent = Some(Sent {
+                reply,
+                basis: r.screen.basis(Some(&goal)),
+                goal,
+                question: None,
+                from_draft: false,
+                settles: false,
+                before: r.screen.current(),
+            });
+        }
+        r.screen.link = Link::Live(ForegroundWatch::lost_before(move || {
+            done.send(Err(LinkError::NoAnswer)).unwrap();
+        }));
+        r.screen.update(r.now);
+        assert!(!r.screen.connected());
+        let told = if stops { T::StopUnknown } else { T::Unknown };
+        assert_eq!(r.screen.notice(), Some(told));
+        assert!(r.screen.sent.is_none() && r.screen.stop.is_none());
+    }
+}

@@ -582,6 +582,30 @@ impl ForegroundWatch {
     }
 }
 
+#[cfg(test)]
+impl ForegroundWatch {
+    /// A link that has published its loss, and answers the request that met it only once the
+    /// owner drops the link: the latest moment at which that answer can come.
+    pub(crate) fn lost_before(answer: impl FnOnce() + Send + 'static) -> Self {
+        let mailbox = Arc::new(Mailbox::default());
+        let inbox = Arc::clone(&mailbox);
+        let task = thread::spawn(move || {
+            let mut state = inbox.lock();
+            while !state.closing {
+                state = inbox.wake.wait(state).unwrap();
+            }
+            drop(state);
+            answer();
+        });
+        Self {
+            latest: Arc::new(Mutex::new(Err(LinkError::Offline))),
+            mailbox,
+            clock: Arc::new(Tick::now),
+            task: Some(task),
+        }
+    }
+}
+
 impl Drop for ForegroundWatch {
     fn drop(&mut self) {
         self.mailbox.close();
