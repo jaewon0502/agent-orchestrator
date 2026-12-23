@@ -47,6 +47,10 @@ pub struct InputFrame {
 }
 
 impl InputFrame {
+    pub(super) fn same_grant(&self, grant: &Weak<()>) -> bool {
+        self.grant.ptr_eq(grant)
+    }
+
     pub fn writable(&self) -> bool {
         self.writable && self.can_stop()
     }
@@ -100,6 +104,15 @@ impl<C: EngineClient> EngineLink<C> {
     /// Drop cancelled request IDs before passing the latest reply here.
     pub fn input_frame(&self, latest: Option<&Completions>) -> InputFrame {
         let (access, grant) = self.access_grant();
+        self.input_for(access, grant, latest)
+    }
+
+    pub(super) fn input_for(
+        &self,
+        access: LinkAccess,
+        grant: Weak<()>,
+        latest: Option<&Completions>,
+    ) -> InputFrame {
         let writable = matches!(access, LinkAccess::Operate { .. });
         InputFrame {
             grant,
