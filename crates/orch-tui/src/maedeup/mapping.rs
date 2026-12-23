@@ -22,7 +22,7 @@ pub(super) fn plain(value: &str) -> String {
 
 // Expand only catalog placeholders. Untrusted text remains a labelled, single-line
 // value even when it contains another placeholder or terminal controls.
-fn notice(locale: Locale, message: &MessageRef) -> String {
+pub(super) fn notice(locale: Locale, message: &MessageRef) -> String {
     let Some(parts) = i18n::message(locale, message) else {
         return message.key.as_str().to_owned();
     };
