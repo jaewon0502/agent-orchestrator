@@ -2,8 +2,9 @@
 use super::{Board, Decision, Goal, Job, Resource, metrics};
 use crate::i18n::{self, Part};
 use orch_contract::{
-    ActivityVerb, CardKind, CardRow, CardState, Ecosystem, EngineState, Level, Locale, MessageKey,
-    MessageRef, PackageChange, Snapshot, TextOrigin, TodoItem, TodoKind, ids::Kind,
+    ActivityVerb, CardKind, CardRow, CardState, Ecosystem, EngineState, GoalPhase, GoalRow, Level,
+    LimitRow, Locale, MessageKey, MessageRef, PackageChange, QuotaKnowledge, Snapshot, TextOrigin,
+    TodoItem, TodoKind, ids::Kind,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -22,7 +23,7 @@ pub(super) fn plain(value: &str) -> String {
 
 // Expand only catalog placeholders. Untrusted text remains a labelled, single-line
 // value even when it contains another placeholder or terminal controls.
-fn notice(locale: Locale, message: &MessageRef) -> String {
+pub(super) fn notice(locale: Locale, message: &MessageRef) -> String {
     let Some(parts) = i18n::message(locale, message) else {
         return message.key.as_str().to_owned();
     };
@@ -405,16 +406,96 @@ pub(super) fn project(snapshot: &Snapshot) -> Board {
             .iter()
             .map(|g| Goal {
                 title: format!("{}  {}", plain(&g.goal_id), plain(&g.title.text)),
+                states: goal_states(g, snapshot),
                 merged: g.cards_merged,
                 total: g.cards_total,
             })
             .collect(),
         decisions: todos.iter().map(|item| decision(item, snapshot)).collect(),
+        limits: snapshot
+            .limits
+            .iter()
+            .map(|l| limit(l, snapshot.at))
+            .collect(),
         ..Board::default()
     };
     group_blockers(&mut board, &todos, &snapshot.cards, engine_blocked);
     place_constraints(&mut board, snapshot, engine_blocked);
     board
+}
+
+pub(super) const RUNNING: &str = "실행 중";
+
+/// Only what the row and its landing entry say, never a guess at the cause.
+fn goal_states(goal: &GoalRow, snapshot: &Snapshot) -> Vec<&'static str> {
+    use GoalPhase::*;
+    let mut states = vec![match goal.phase {
+        Intake => "준비",
+        Questioning => "질문 중",
+        Blueprint => "설계안",
+        Preparing => "환경 준비",
+        PrepFailed => "준비 실패",
+        Planning => "계획 중",
+        Launching => "시작 전",
+        Running => RUNNING,
+        Briefing => "완료 브리핑",
+        Landed => "반영됨",
+        Done => "완료",
+        SeedOnly => "기반만 완료",
+        Cancelled => "취소됨",
+        _ => "단계 미상",
+    }];
+    if goal.interrupted {
+        states.push("중단됨");
+    }
+    let todo = &snapshot.todo;
+    let lands = |item: &&TodoItem| {
+        item.kind == TodoKind::LandingPending
+            && item
+                .target
+                .as_ref()
+                .is_some_and(|t| t.kind == Kind::Goal && t.id == goal.goal_id)
+    };
+    if todo.decide_now.iter().chain(&todo.fyi).any(|i| lands(&i)) {
+        states.push("반영 대기");
+    }
+    states
+}
+
+fn duration(seconds: f64) -> String {
+    let minutes = (seconds.max(0.) / 60.) as u64;
+    match (minutes / 1440, minutes / 60 % 24, minutes % 60) {
+        (0, 0, 0) => "1분 미만".into(),
+        (0, 0, m) => format!("{m}분"),
+        (0, h, m) => format!("{h}시간 {m}분"),
+        (d, h, _) => format!("{d}일 {h}시간"),
+    }
+}
+
+/// A missing value is named as missing. An old observation keeps its age beside it.
+fn limit(row: &LimitRow, now: f64) -> (String, String) {
+    let used = match (row.knowledge, row.used_pct) {
+        (QuotaKnowledge::Exact, Some(used)) => format!("사용 {used:.0}%"),
+        (QuotaKnowledge::LowerBound, Some(used)) => format!("사용 {used:.0}% 이상"),
+        _ => "사용량 모름".into(),
+    };
+    let window = row
+        .window
+        .as_deref()
+        .map_or_else(|| "기간 모름".into(), plain);
+    let resets = match row.resets_at {
+        Some(at) if at > now => format!("{} 뒤 초기화", duration(at - now)),
+        Some(_) => "초기화 시각 지남".into(),
+        None => "초기화 시각 모름".into(),
+    };
+    let seen = match row.observed_at {
+        Some(at) => format!("{} 전 확인", duration(now - at)),
+        None => "확인한 적 없음".into(),
+    };
+    (
+        format!("{} · {}", plain(&row.vendor), plain(&row.account)),
+        format!("{window} · {used} · {resets} · {seen}"),
+    )
 }
 
 fn place_constraints(board: &mut Board, snapshot: &Snapshot, engine_blocked: bool) {
