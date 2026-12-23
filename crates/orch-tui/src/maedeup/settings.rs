@@ -226,7 +226,7 @@ impl Preferences {
     }
 
     fn draw_settings(&self, bounds: Rect, buf: &mut Buffer, selected: usize, plan: Option<Layout>) {
-        if bounds.width < 48 || bounds.height < 14 {
+        if bounds.width < 48 || bounds.height < 5 {
             return;
         }
         let wide = bounds.width >= 68;
@@ -273,9 +273,16 @@ impl Preferences {
         let step = if h >= 24 { 2 } else { 1 };
         let mut copy = *self;
         let switches = copy.switches();
-        let start = (h - switches.len() as u16 * step) / 2;
         let selected = selected % (switches.len() + 1);
-        for i in 0..=switches.len() {
+        // With fewer rows than options, the ones up to the selected option are shown.
+        let room = usize::from(h - 4);
+        let (start, first) = if h < 14 {
+            (2, (selected + 1).saturating_sub(room))
+        } else {
+            ((h - switches.len() as u16 * step) / 2, 0)
+        };
+        let shown = if h < 14 { room } else { switches.len() + 1 };
+        for i in (0..=switches.len()).skip(first).take(shown) {
             let (name, value, hint, color) = if let Some(s) = switches.get(i) {
                 let folded = plan.is_some_and(|layout| match s.key {
                     "character" => layout.hero < 6,
@@ -312,7 +319,7 @@ impl Preferences {
                 };
                 ("간격", value, hint, WHITE)
             };
-            let y = start + step * i as u16;
+            let y = start + step * (i - first) as u16;
             let focus = selected == i;
             if focus {
                 bar(buf, frame, y, Line::from(span("  ›", GOLD)));

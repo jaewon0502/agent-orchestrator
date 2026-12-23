@@ -25,6 +25,12 @@ pub(super) fn valid_diff(view: &DiffView, path: Option<&str>) -> bool {
         })
 }
 
+/// The changes in a raw reply, if they can be shown. `path` is the one that was asked for.
+pub(crate) fn decode_diff(reply: &serde_json::Value, path: Option<&str>) -> Option<DiffView> {
+    let view = serde_json::from_value::<DiffView>(reply.clone()).ok()?;
+    valid_diff(&view, path).then_some(view)
+}
+
 impl<C: EngineClient> EngineLink<C> {
     /// DiffView echoes paths, but not the goal or card. Send exactly one typed selector.
     pub fn diff(
@@ -48,10 +54,7 @@ impl<C: EngineClient> EngineLink<C> {
             }
             args["path"] = json!(path);
         }
-        self.checked_query("diff", &args, |value| {
-            let view = serde_json::from_value::<DiffView>(value).ok()?;
-            valid_diff(&view, path).then_some(view)
-        })
+        self.checked_query("diff", &args, |value| decode_diff(&value, path))
     }
 
     /// Historical goals may be absent from this session. Preserve the engine's order.

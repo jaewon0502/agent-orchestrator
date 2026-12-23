@@ -45,7 +45,26 @@ impl Layout {
             stride: 1,
         };
         // Header, commands, optional blocker, one title row for the card table.
-        let fixed = 2 + u16::from(p.blockers || stopped) + u16::from(jobs > 0);
+        let mut fixed = 2 + u16::from(p.blockers || stopped) + u16::from(jobs > 0);
+        // Below the smallest window something else needs the rows. Resources go first, then
+        // cards; the summary, the selected decision and a full stop stay.
+        let full = fixed + plan.hero + plan.decision + plan.memory + plan.visible;
+        if height < full {
+            let mut lack = full - height;
+            let freed = lack.min(plan.memory);
+            plan.memory -= freed;
+            lack -= freed;
+            if lack >= plan.visible && plan.visible > 0 {
+                // A title without cards says nothing.
+                plan.visible = 0;
+                fixed -= 1;
+            } else {
+                plan.visible -= lack.min(plan.visible);
+            }
+            if plan.visible == 0 {
+                return plan;
+            }
+        }
         let mut spare =
             height.saturating_sub(fixed + plan.hero + plan.decision + plan.memory + plan.visible);
         // Reserve any partial payment for a multi-line element as whitespace.
@@ -154,6 +173,16 @@ mod tests {
                 for jobs in [1, 3, 7, 10, 50, 200] {
                     for decisions in [0, 1, 3] {
                         let mut previous = 0;
+                        for h in 9..14 {
+                            let q = Layout::new(p, h, stopped, decisions, jobs);
+                            assert!(q.visible >= previous, "{p:?} at {h}");
+                            let table = q.visible + u16::from(q.visible > 0);
+                            let fixed = 2 + u16::from(p.blockers || stopped);
+                            let used = fixed + q.hero + q.decision + q.memory + table;
+                            assert!(used <= h, "{p:?} at {h} needs {used} rows");
+                            assert!(q.hero >= 2 && (q.decision >= 4) == (decisions > 0));
+                            previous = q.visible;
+                        }
                         for h in 14..=70 {
                             let q = Layout::new(p, h, stopped, decisions, jobs);
                             assert!(

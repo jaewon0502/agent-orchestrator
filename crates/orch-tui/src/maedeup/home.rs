@@ -1,7 +1,7 @@
 //! Responsive home. Allocate space for decisions and status before optional rows.
 use super::{
-    Density, Goal, Maedeup, Source, View, layout::Layout, metrics, nuri::Nuri, review::measurement,
-    theme::*,
+    Density, Goal, Maedeup, Source, View, layout::Layout, mapping::RUNNING, metrics, nuri::Nuri,
+    review::measurement, theme::*,
 };
 use ratatui::{
     buffer::Buffer,
@@ -63,7 +63,10 @@ pub(super) fn draw(ui: &Maedeup, outer: Rect, b: &mut Buffer) {
         line(b, a, 3, "  엔진 연결을 기다리고 있어요.", WHITE);
         line(b, a, 5, "  이전 카드와 결정을 숨겼습니다.", MUTED);
         if p.memory && !ui.local.is_empty() {
-            resources(ui, area(a, 1, 7, a.width - 2, 3), b);
+            let rows = a.height.saturating_sub(8).min(3);
+            if rows > 0 {
+                resources(ui, area(a, 1, 7, a.width - 2, rows), b);
+            }
         }
         line(
             b,
@@ -107,7 +110,10 @@ pub(super) fn draw(ui: &Maedeup, outer: Rect, b: &mut Buffer) {
         if !p.details && p.expanded && count > 0 {
             focused(ui, rows, b, decision.saturating_sub(5) as usize);
         }
-        let msg = if data.partial && data.jobs.is_empty() {
+        let msg = if p.details && !data.jobs.is_empty() {
+            // There is no room for them now, and the summary counts them.
+            ""
+        } else if data.partial && data.jobs.is_empty() {
             "  현재 표시할 실행·대기 카드가 없습니다."
         } else if data.jobs.is_empty() {
             "  열린 카드가 없습니다."
@@ -295,9 +301,16 @@ fn focused(ui: &Maedeup, a: Rect, b: &mut Buffer, already_shown: usize) {
 }
 
 fn goal(b: &mut Buffer, r: Rect, goal: &Goal) {
-    let count = format!("{}/{}", goal.merged, goal.total);
+    // One state fits: what stopped the goal, else what it waits for, else its stage. The count
+    // already tells a goal that simply runs.
+    let state = goal.states.get(1).or(goal.states.first());
+    let state = state.filter(|s| **s != RUNNING);
+    let count = match state {
+        Some(state) => format!("{state} {}/{}", goal.merged, goal.total),
+        None => format!("{}/{}", goal.merged, goal.total),
+    };
     let n = Line::from(count.as_str()).width() as u16;
-    let wide = r.width >= 32 && goal.total > 0;
+    let wide = r.width >= 32 && goal.total > 0 && state.is_none();
     let left = r.width.saturating_sub(n + 1 + if wide { 9 } else { 0 });
     clipped(b, area(r, 0, 0, left, 1), 0, &goal.title, TEXT);
     if wide {
@@ -345,6 +358,7 @@ fn summary(ui: &Maedeup, a: Rect, b: &mut Buffer) {
     let r = area(a, x, 0, a.width - x - tracks, a.height);
     let y = u16::from(show);
     let count = data.decisions.len();
+    let choices = data.decisions.iter().filter(|d| ui.can_choose(d)).count();
     let (state, c) = if data.stopped {
         ("전체 멈춤".into(), RED)
     } else if ui.celebration.is_some() {
@@ -359,6 +373,11 @@ fn summary(ui: &Maedeup, a: Rect, b: &mut Buffer) {
         }
     } else if count == 0 {
         ("검토할 결정 없음".into(), TEXT)
+    } else if choices == 0 {
+        (format!("볼 수만 있는 항목 {count}건"), TEXT)
+    } else if choices < count {
+        let others = count - choices;
+        (format!("결정 {choices}건 · 볼 수만 있음 {others}건"), GOLD)
     } else if r.width >= 44 {
         (format!("결정 {count}건이 기다리고 있어요."), GOLD)
     } else {
@@ -446,18 +465,22 @@ fn summary(ui: &Maedeup, a: Rect, b: &mut Buffer) {
 
 fn decisions(ui: &Maedeup, a: Rect, b: &mut Buffer) {
     let all = &ui.board.decisions;
+    let item = &all[ui.selected];
+    let (turn, tone) = if ui.can_choose(item) {
+        ("◆ 당신 차례", GOLD)
+    } else {
+        ("볼 수만 있음", EDGE)
+    };
     let r = panel(
         b,
         a,
-        span(
-            format!(" ◆ 당신 차례  {}/{} ", ui.selected + 1, all.len()),
-            GOLD,
-        ),
-        GOLD,
+        span(format!(" {turn}  {}/{} ", ui.selected + 1, all.len()), tone),
+        tone,
     );
-    let item = &all[ui.selected];
     let badge_text = if item.deferred {
         " 보류 "
+    } else if !ui.can_choose(item) {
+        " 보기 "
     } else if r.width < 58 {
         " ◆ "
     } else {

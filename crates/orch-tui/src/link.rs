@@ -33,13 +33,13 @@ fn valid_relative_path(path: &str) -> bool {
 }
 
 // Read-only views that share the typed query checks below.
-mod history;
+pub(crate) mod history;
 mod insights;
 mod planning;
 pub use history::DiffTarget;
 
 mod autocomplete;
-mod briefing;
+pub(crate) mod briefing;
 mod decisions;
 mod diagnosis;
 mod doctor;
@@ -84,6 +84,8 @@ pub enum LinkError {
     StaleSkills,
     NoConfirmation,
     Expired,
+    /// The request went out and no answer came. It may have been carried out. Never sent again.
+    NoAnswer,
 }
 
 /// The two choices after a hillclimb goal exhausts its experiment budget (§25.4).
@@ -235,6 +237,16 @@ impl<C: EngineClient> EngineLink<C> {
         self.resume_rows = validate::ResumeRows::default();
         self.feedback = feedback::FeedbackLog::default();
         self.cancel();
+    }
+
+    /// Void every open confirmation and every input admitted so far. The access stays.
+    fn retire_input(&mut self) {
+        self.cancel();
+        let grant = self
+            .input_grant
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner);
+        grant.1 = Arc::new(());
     }
 
     fn receive<T>(&mut self, result: Result<T, ClientError>) -> Result<T, LinkError> {
@@ -589,6 +601,15 @@ impl<C: EngineClient> EngineLink<C> {
             return Err(LinkError::NoConfirmation);
         }
         let reply = self.client.act(request);
+        // An action has a connection of its own, so silence there says nothing about the
+        // subscription: the next poll tells whether that is alive. A busy engine is no
+        // different, because it can also say so after it started. Consent given before is
+        // void as after a loss. An exit still ends its session.
+        if request.action != ActionKind::ExitChoice && matches!(reply, Err(ClientError::Offline(_)))
+        {
+            self.retire_input();
+            return Err(LinkError::NoAnswer);
+        }
         let response = self.receive(reply)?;
         if response.request_id != request.request_id
             || matches!(&request.params, ActionParams::CliRecheck { harness } if !inspect::valid_recheck(harness, &response))
@@ -620,7 +641,13 @@ impl<C: EngineClient> EngineLink<C> {
             return Err(LinkError::Protocol);
         }
         if response.status == ActionStatus::Stale {
-            self.connect()?;
+            // `Offline` means that nothing was sent.
+            self.connect().map_err(|e| match e {
+                LinkError::Offline if request.action != ActionKind::ExitChoice => {
+                    LinkError::NoAnswer
+                }
+                e => e,
+            })?;
         } else if let Some(challenge) = &response.challenge {
             if !self.writable() || grant.strong_count() == 0 {
                 return Err(LinkError::ReadOnly);
