@@ -1,13 +1,17 @@
 //! Exercise the screen and its Unix transport together, with the official Mock as the peer.
 #![cfg(unix)]
 
+use crossterm::event::{Event, KeyCode};
 use orch_client::{EngineClient, SocketAccess, SocketClient};
 use orch_contract::{
     ActionParams, ActionRequest, ActionStatus, ApprovalMode, CONTRACT_VERSION, Expect, Scalar,
     SettingKey,
 };
 use orch_mock::{MockEngine, Scenario, scenario_dir};
-use orch_tui::link::{EngineLink, LinkAccess, LinkError, Sync};
+use orch_tui::{
+    interaction::{Context, Intent, Interaction},
+    link::{EngineLink, ForegroundFrame, ForegroundWatch, LinkAccess, LinkError, Sync},
+};
 use serde_json::{Value, json};
 use std::{
     io::{BufRead, BufReader, ErrorKind, Write},
@@ -45,7 +49,12 @@ impl Peer {
 
 // Keep the subscription open across independent RPCs. Send any events before acknowledging
 // the RPC so the next poll needs no sleep or assumption about thread scheduling.
-fn serve(listener: UnixListener, mut mock: MockEngine, done: mpsc::Receiver<()>) -> Vec<String> {
+fn serve(
+    listener: UnixListener,
+    mut mock: MockEngine,
+    level: &str,
+    done: mpsc::Receiver<()>,
+) -> Vec<String> {
     let version = mock.hello().unwrap();
     let mut subscription = None;
     let mut calls = Vec::new();
@@ -76,7 +85,7 @@ fn serve(listener: UnixListener, mut mock: MockEngine, done: mpsc::Receiver<()>)
         peer.answer(
             &hello,
             json!({"protocol":1, "contract_version":version,
-            "contract_match":version == CONTRACT_VERSION, "level":"operate", "reason":"test"}),
+            "contract_match":version == CONTRACT_VERSION, "level":level, "reason":"test"}),
         );
         let request = peer.read();
         let args = &request["args"];
@@ -85,11 +94,25 @@ fn serve(listener: UnixListener, mut mock: MockEngine, done: mpsc::Receiver<()>)
                 assert!(subscription.is_none());
                 let state = mock.snapshot().unwrap();
                 peer.answer(&request, json!(state));
+                if level == "readonly" {
+                    continue;
+                }
                 let sub = peer.read();
                 assert_eq!(sub["op"], "ux_subscribe");
-                assert_eq!(sub["args"], json!({"since_seq":state.seq, "lease":true}));
-                peer.answer(&sub, json!({"subscribed":true,"lease":true}));
+                let lease = level == "operate";
+                assert_eq!(sub["args"], json!({"since_seq":state.seq, "lease":lease}));
+                peer.answer(&sub, json!({"subscribed":true,"lease":lease}));
                 subscription = Some(peer);
+            }
+            "ux_query" if args["name"] == "folder" => {
+                assert_eq!(level, "operate");
+                let path = args["path"].as_str().unwrap();
+                assert!(std::path::Path::new(path).is_absolute());
+                calls.push("folder".to_owned());
+                peer.answer(
+                    &request,
+                    mock.query("folder", &json!({"path":path})).unwrap(),
+                );
             }
             "ux_query" => {
                 assert_eq!(args, &json!({"name":"settings"}));
@@ -115,13 +138,21 @@ fn serve(listener: UnixListener, mut mock: MockEngine, done: mpsc::Receiver<()>)
     }
 }
 
-fn exercise(mock: MockEngine, check: impl FnOnce(&mut Screen)) -> Vec<String> {
+fn with_peer(mock: MockEngine, level: &str, check: impl FnOnce(&std::path::Path)) -> Vec<String> {
     let dir = tempfile::tempdir_in("/tmp").unwrap();
     let path = dir.path().join("human");
     let listener = UnixListener::bind(&path).unwrap();
     thread::scope(|scope| {
         let (done, end) = mpsc::channel();
-        let server = scope.spawn(move || serve(listener, mock, end));
+        let server = scope.spawn(move || serve(listener, mock, level, end));
+        check(&path);
+        drop(done);
+        server.join().unwrap()
+    })
+}
+
+fn exercise(mock: MockEngine, check: impl FnOnce(&mut Screen)) -> Vec<String> {
+    with_peer(mock, "operate", |path| {
         let client = SocketClient::foreground(path);
         let mut link = EngineLink::new(client).with_access(|client| match client.access() {
             Some(SocketAccess::Operate) => LinkAccess::Operate {
@@ -133,8 +164,6 @@ fn exercise(mock: MockEngine, check: impl FnOnce(&mut Screen)) -> Vec<String> {
         assert_eq!(link.connect(), Ok(Sync::Snapshot));
         assert!(link.client_mut().has_lease());
         check(&mut link);
-        drop(done);
-        server.join().unwrap()
     })
 }
 
@@ -295,4 +324,113 @@ fn a_plan_conflict_requires_the_replacement_row_and_fresh_consent() {
         calls,
         ["control_apply", "confirm", "control_apply", "confirm"]
     );
+}
+
+fn key(ui: &mut Interaction, frame: &ForegroundFrame, code: KeyCode) -> Intent {
+    ui.handle(
+        Event::Key(code.into()),
+        std::time::Instant::now(),
+        Context::from_frame(frame.input(), None),
+        true,
+    )
+}
+
+#[test]
+fn a_foreground_submission_uses_the_displayed_input_and_one_socket_action() {
+    use KeyCode::{Char, Enter};
+    let calls = with_peer(
+        MockEngine::load("s0_plain_folder").unwrap(),
+        "operate",
+        |socket| {
+            let watch = ForegroundWatch::connect_socket(socket).unwrap();
+            let frame = watch.latest_frame().unwrap();
+            assert!(frame.writable() && frame.can_stop());
+            assert!(frame.snapshot.goals.is_empty());
+            let mut ui = Interaction::default();
+            for c in "/search".chars() {
+                assert_eq!(key(&mut ui, &frame, Char(c)), Intent::None);
+            }
+            assert_eq!(key(&mut ui, &frame, Enter), Intent::Submit);
+            assert_eq!(key(&mut ui, &frame, Enter), Intent::None);
+            assert_eq!(ui.draft().text(), "search");
+            // Simulate an explicit directory choice in the view. The peer is a Mock.
+            let mut start = change(ActionParams::Phase0Start {
+                text: ui.draft().text().into(),
+                attachments: vec![],
+                folder_choice: "git_init".into(),
+                approval_mode: None,
+            });
+            start.expect.snapshot_seq = Some(frame.snapshot.seq);
+            let answer = watch.act_from_frame(&frame, start.clone()).unwrap();
+            let reply = answer
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .unwrap();
+            assert_eq!(reply.status, ActionStatus::Accepted);
+            ui.finish_submission(true);
+            assert_eq!(ui.draft().text(), "");
+            let current = watch.latest_frame().unwrap();
+            assert!(current.snapshot.seq > frame.snapshot.seq);
+            assert_eq!(
+                current.snapshot.phase0[0].phase,
+                orch_contract::GoalPhase::Blueprint
+            );
+            start.request_id = "stale".into();
+            assert!(matches!(
+                watch.act_from_frame(&frame, start),
+                Err(LinkError::InvalidAction)
+            ));
+            drop(watch);
+            assert!(!current.input().writable() && !current.input().can_stop());
+        },
+    );
+    assert_eq!(calls, ["folder", "phase0_start"]);
+}
+
+#[test]
+fn socket_authority_overrides_the_lease_shown_in_the_snapshot() {
+    use KeyCode::{Char, Enter};
+    for level in ["readonly", "stop_only"] {
+        let calls = with_peer(MockEngine::load("home_stopped").unwrap(), level, |socket| {
+            let watch = ForegroundWatch::connect_socket(socket).unwrap();
+            let frame = watch.latest_frame().unwrap();
+            let mut ui = Interaction::default();
+            assert!(!frame.writable());
+            let stop = key(&mut ui, &frame, Char('!'));
+            if level == "stop_only" {
+                assert_eq!(stop, Intent::StopAll);
+                let reply = watch
+                    .stop_all("stop".into())
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(reply.status, ActionStatus::Done);
+            } else {
+                assert_eq!(stop, Intent::Unavailable);
+            }
+            for c in "/test".chars() {
+                assert_eq!(key(&mut ui, &frame, Char(c)), Intent::None);
+            }
+            assert_eq!(key(&mut ui, &frame, Enter), Intent::Unavailable);
+            assert_eq!(ui.draft().text(), "test");
+        });
+        assert_eq!(
+            calls,
+            if level == "stop_only" {
+                vec!["stop"]
+            } else {
+                vec![]
+            }
+        );
+    }
+}
+
+#[test]
+fn missing_socket_never_falls_back_to_a_preview_or_an_operating_session() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    assert!(matches!(
+        ForegroundWatch::connect_socket(dir.path().join("absent")),
+        Err(LinkError::Offline)
+    ));
 }
