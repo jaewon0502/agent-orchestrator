@@ -5,7 +5,9 @@ use crate::link::{EngineLink, LinkAccess};
 use orch_client::{ClientError, EngineClient};
 use orch_contract::UxEvent;
 use orch_mock::MockEngine;
-use ratatui::{Terminal, backend::TestBackend, text::Line};
+use ratatui::{
+    Terminal, backend::TestBackend, buffer::Buffer, layout::Rect, text::Line, widgets::Widget,
+};
 use serde_json::json;
 use std::sync::Mutex;
 
@@ -491,6 +493,7 @@ fn a_receipt_ends_the_wait_for_its_request() {
         r.screen.sent = Some(Sent {
             reply,
             goal: r.screen.goal.clone().unwrap(),
+            about: None,
             open: None,
             question: None,
             from_draft: false,
@@ -682,6 +685,7 @@ fn an_answer_behind_the_loss_is_taken_in_the_same_turn() {
                 reply,
                 basis: r.screen.basis(Some(&goal)),
                 goal,
+                about: None,
                 open: None,
                 question: None,
                 from_draft: false,
@@ -716,6 +720,7 @@ fn a_result_is_kept_only_for_the_item_that_asked() {
         r.screen.sent = Some(Sent {
             reply,
             goal: goal.into(),
+            about: None,
             open: open.map(str::to_owned),
             question: None,
             from_draft: false,
@@ -730,5 +735,65 @@ fn a_result_is_kept_only_for_the_item_that_asked() {
         r.draw();
         assert!(r.screen.sent.is_none());
         assert_eq!(r.screen.result.is_some(), kept, "{goal} {open:?}");
+    }
+}
+
+/// Every way in which a request can end without an answer keeps the goal it is about.
+#[test]
+fn a_request_that_failed_names_its_goal_unless_its_page_is_open() {
+    use LinkError::{
+        Expired, InvalidAction, NoAnswer, NoConfirmation, Offline, ReadOnly, StaleSkills,
+    };
+    for (error, told) in [
+        (Expired, T::Expired),
+        (NoConfirmation, T::Changed),
+        (InvalidAction, T::NotNow),
+        (StaleSkills, T::NotNow),
+        (ReadOnly, T::NoRights),
+        (NoAnswer, T::NoAnswer),
+        (Offline, T::Unknown),
+    ] {
+        for (about, name) in [(Some("G9"), "목표 G9 · "), (Some("G3"), ""), (None, "")] {
+            let mut r = Rig::new();
+            let (done, reply) = mpsc::channel();
+            r.screen.sent = Some(Sent {
+                reply,
+                goal: about.unwrap_or_default().into(),
+                about: about.map(str::to_owned),
+                open: None,
+                question: None,
+                from_draft: false,
+                settles: false,
+                basis: r.screen.basis(None),
+                before: None,
+            });
+            done.send(Err(error)).unwrap();
+            r.draw();
+            let (text, _) = r.screen.status(Locale::Ko).unwrap();
+            assert_eq!(
+                text,
+                format!("{name}{}", told.text(Locale::Ko)),
+                "{about:?}"
+            );
+        }
+    }
+}
+
+/// The name of the goal costs the reason of a refusal nothing, also in a narrow window.
+#[test]
+fn a_long_reason_is_shown_to_its_end_after_a_goals_name() {
+    for (about, home) in [("G3", false), ("G9", false), ("G3", true)] {
+        let mut r = Rig::new();
+        r.screen.goal_page = !home;
+        r.screen.notice = Some(Notice {
+            text: T::Rejected,
+            detail: Some("x ".repeat(59) + "END"),
+            about: Some(about.into()),
+        });
+        let area = Rect::new(0, 0, 48, 20);
+        let mut buffer = Buffer::empty(area);
+        (&r.screen).render(area, &mut buffer);
+        let shown: String = buffer.content.iter().map(|c| c.symbol()).collect();
+        assert!(shown.contains("END"), "{about} {home}: {shown}");
     }
 }

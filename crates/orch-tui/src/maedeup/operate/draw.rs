@@ -605,18 +605,48 @@ impl Operate {
         Some((format!("{left:.0}s {}", text.text(l)), GOLD))
     }
 
-    fn status(&self, l: Locale) -> Option<(String, Color)> {
+    /// Whether the status names a goal whose page is not the one shown.
+    fn names_goal(&self) -> bool {
+        let told = self.notice.as_ref().and_then(|n| n.about.as_ref());
+        let sent = self.sent.as_ref().and_then(|s| s.about.as_ref());
+        let waited = self.settling.as_ref().and_then(|w| w.about.as_ref());
+        let mut goals = [told, sent, waited].into_iter().flatten();
+        goals.any(|goal| self.open_goal() != Some(goal))
+    }
+
+    /// How many rows the status takes. A goal's name takes no room from the reason after it.
+    fn status_height(&self, text: &str, width: u16) -> u16 {
+        let rows = Paragraph::new(text).wrap(Wrap { trim: false });
+        let most = if self.names_goal() { 4 } else { 3 };
+        rows.line_count(width).clamp(1, most) as u16
+    }
+
+    /// The name of the goal that a result is about, unless its page is the one shown.
+    fn elsewhere(&self, l: Locale, about: Option<&String>) -> String {
+        match about {
+            Some(goal) if self.open_goal() != Some(goal) => {
+                format!("{} {} · ", T::Goal.text(l), plain(goal))
+            }
+            _ => String::new(),
+        }
+    }
+
+    pub(super) fn status(&self, l: Locale) -> Option<(String, Color)> {
         // Being taken and waiting is one thing to say, not two.
         let waits = self.settling.is_some();
         let notice = self.notice.as_ref();
         if let Some(n) = notice.filter(|n| !waits || n.text != T::Received) {
-            let mut text = n.text.text(l).to_owned();
+            let mut text = self.elsewhere(l, n.about.as_ref());
+            text.push_str(n.text.text(l));
             if let Some(detail) = &n.detail {
                 text.push_str(" · ");
                 text.push_str(detail);
             }
-            if self.settling.is_some() {
+            if let Some(waited) = &self.settling {
                 text.push_str(" · ");
+                if waited.about != n.about {
+                    text.push_str(&self.elsewhere(l, waited.about.as_ref()));
+                }
                 text.push_str(T::Settling.text(l));
             }
             let calm = matches!(n.text, T::Done | T::Cancelled | T::StopDone | T::MovedOn);
@@ -627,12 +657,13 @@ impl Operate {
             };
             return Some((text, color));
         }
-        if self.sent.is_some() {
-            return Some((T::Sending.text(l).into(), GOLD));
-        }
-        self.settling
-            .as_ref()
-            .map(|_| (T::Settling.text(l).into(), GOLD))
+        let (about, text) = match (&self.sent, &self.settling) {
+            (Some(sent), _) => (&sent.about, T::Sending),
+            (None, Some(waited)) => (&waited.about, T::Settling),
+            (None, None) => return None,
+        };
+        let goal = self.elsewhere(l, about.as_ref());
+        Some((goal + text.text(l), GOLD))
     }
 
     /// Only a connection that was lost is a fault.
@@ -654,7 +685,18 @@ impl Operate {
         (&self.home).render(area(r, 0, 0, r.width, r.height - 1), b);
         let mut text = vec![span(format!("{} ", T::StopKey.text(l)), GOLD)];
         if let Some((status, color)) = self.status(l) {
-            text.push(span(format!("· {status} "), color));
+            let used = text[0].width() + status.width() + 3;
+            let height = self.status_height(&status, r.width);
+            // The bar has one row. What it would cut off a goal's result goes above the last
+            // rows of the home, which name its keys and a full stop.
+            if self.names_goal() && used > r.width.into() {
+                let a = area(r, 0, r.height.saturating_sub(height + 3), r.width, height);
+                background(a, b);
+                let rows = Paragraph::new(span(status, color)).wrap(Wrap { trim: false });
+                rows.render(a, b);
+            } else {
+                text.push(span(format!("· {status} "), color));
+            }
         }
         if self.frame.is_none() {
             let away = format!("· {}", self.away.text(l));
@@ -714,8 +756,9 @@ impl Operate {
                 bar(b, r, 0, Line::from(head));
             }
             if let Some((text, color)) = self.status(l) {
+                let height = self.status_height(&text, r.width);
                 let rows = Paragraph::new(span(text, color)).wrap(Wrap { trim: false });
-                rows.render(area(r, 0, 2, r.width, 3), b);
+                rows.render(area(r, 0, 2, r.width, height), b);
             }
             self.foot(l, T::KeysRead, r, b);
             self.draw_modal(l, area(r, 2, 4, r.width - 4, r.height - 7), b);
@@ -738,7 +781,7 @@ impl Operate {
         let status = self.status(l);
         let status_rows = status.as_ref().map_or(1, |(text, color)| {
             let rows = Paragraph::new(span(text.clone(), *color)).wrap(Wrap { trim: false });
-            let height = rows.line_count(inner.width).clamp(1, 3) as u16;
+            let height = self.status_height(text, inner.width);
             rows.render(
                 area(inner, 0, r.height - foot - height, inner.width, height),
                 b,

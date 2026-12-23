@@ -110,6 +110,7 @@ impl Operate {
                     self.notice = Some(Notice {
                         text: T::PicturePath,
                         detail: Some(path.display().to_string()),
+                        about: None,
                     });
                 }
             },

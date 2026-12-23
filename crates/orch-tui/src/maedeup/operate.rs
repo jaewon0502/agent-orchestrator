@@ -160,6 +160,8 @@ struct Fetch {
 struct Sent {
     reply: Answer,
     goal: String,
+    /// The goal it is about, if it is about one: a pause of the whole queue or a new goal is not.
+    about: Option<String>,
     /// The item that was open on that goal's page.
     open: Option<String>,
     question: Option<String>,
@@ -183,6 +185,7 @@ enum Basis {
 /// A page that waits for the effect of its last request.
 struct Settling {
     goal: String,
+    about: Option<String>,
     old: Content,
     basis: Basis,
     /// The engine only took the request, so its result is not known yet.
@@ -193,6 +196,9 @@ struct Settling {
 struct Notice {
     text: T,
     detail: Option<String>,
+    /// The goal of the request that this is the result of. It is named while the goal's page is
+    /// not the one shown.
+    about: Option<String>,
 }
 
 /// The whole operating screen. The owner calls [`Self::update`] before each drawing and passes
@@ -236,14 +242,16 @@ pub struct Operate {
     held: bool,
     /// The goal of the last request. The engine's question about it names no goal.
     asker: Option<String>,
+    /// What that request was about, for the person's answer to the engine's question.
+    asked: Option<String>,
     draft: RefCell<Option<Draft>>,
     dialog: Option<Dialog>,
     sent: Option<Sent>,
     stop: Option<Answer>,
     /// An accepted request whose effect has not reached the feed yet.
     settling: Option<Settling>,
-    /// The state before a request whose result is unknown.
-    unsure: Option<Basis>,
+    /// The state before a request whose result is unknown, and what the request was about.
+    unsure: Option<(Basis, Option<String>)>,
     /// The engine process of the last frame.
     run: Option<String>,
     state_dir: Option<PathBuf>,
@@ -378,6 +386,7 @@ impl Operate {
             last_act: None,
             held: false,
             asker: None,
+            asked: None,
             draft: RefCell::new(None),
             dialog: None,
             sent: None,
@@ -530,21 +539,23 @@ impl Operate {
 
     /// The result of a request is unknown. A later state is worth a look, but it can come from
     /// anyone and never counts as a success.
-    fn doubt(&mut self, text: T, basis: Basis) {
-        self.tell(text);
-        self.unsure = Some(basis);
+    fn doubt(&mut self, text: T, basis: Basis, about: Option<String>) {
+        self.report(text, about.clone());
+        self.unsure = Some((basis, about));
         self.look_again();
     }
 
     fn look_again(&mut self) {
-        let changed = self.frame.is_some()
-            && self
-                .unsure
-                .as_ref()
-                .is_some_and(|old| self.basis_now(old) != *old);
-        if changed {
-            self.unsure = None;
-            self.tell(T::NewState);
+        if self.frame.is_none() {
+            return;
+        }
+        let Some((old, about)) = self.unsure.take() else {
+            return;
+        };
+        if self.basis_now(&old) == old {
+            self.unsure = Some((old, about));
+        } else {
+            self.report(T::NewState, about);
         }
     }
 
@@ -623,7 +634,16 @@ impl Operate {
     }
 
     fn tell(&mut self, text: T) {
-        self.notice = Some(Notice { text, detail: None });
+        self.report(text, None);
+    }
+
+    /// Tell the result of a request about this goal.
+    fn report(&mut self, text: T, about: Option<String>) {
+        self.notice = Some(Notice {
+            text,
+            detail: None,
+            about,
+        });
     }
 
     fn repaint(&mut self, now: Instant) {
@@ -909,12 +929,12 @@ impl Operate {
         if restarted {
             // The new process may know nothing of what the old one had only taken.
             if let Some(waited) = self.settling.take().filter(|w| w.accepted) {
-                self.doubt(T::Unknown, waited.basis);
+                self.doubt(T::Unknown, waited.basis, waited.about);
             }
             if self.started.is_some() {
                 let goals = self.basis(None);
                 self.close_compose(now);
-                self.doubt(T::Unknown, goals);
+                self.doubt(T::Unknown, goals, None);
             }
         }
         let arrived = self.settling.as_ref().is_some_and(|w| {
@@ -1014,6 +1034,7 @@ impl Operate {
             Ok(result) => result,
         };
         let Some(sent) = self.sent.take() else { return };
+        let about = sent.about;
         let same_goal = self.goal.as_deref().unwrap_or_default() == sent.goal;
         let here = same_goal && self.opened() == sent.open;
         let response = match result {
@@ -1021,12 +1042,14 @@ impl Operate {
             Err(error) => {
                 let live = matches!(&self.link, Link::Live(w) if w.latest_frame().is_ok());
                 match error {
-                    LinkError::ReadOnly => self.tell(T::NoRights),
-                    LinkError::InvalidAction | LinkError::StaleSkills => self.tell(T::NotNow),
-                    LinkError::NoConfirmation => self.tell(T::Changed),
-                    LinkError::Expired => self.tell(T::Expired),
-                    LinkError::NoAnswer if live => self.doubt(T::NoAnswer, sent.basis),
-                    _ => self.doubt(T::Unknown, sent.basis),
+                    LinkError::ReadOnly => self.report(T::NoRights, about),
+                    LinkError::InvalidAction | LinkError::StaleSkills => {
+                        self.report(T::NotNow, about);
+                    }
+                    LinkError::NoConfirmation => self.report(T::Changed, about),
+                    LinkError::Expired => self.report(T::Expired, about),
+                    LinkError::NoAnswer if live => self.doubt(T::NoAnswer, sent.basis, about),
+                    _ => self.doubt(T::Unknown, sent.basis, about),
                 }
                 return;
             }
@@ -1040,11 +1063,12 @@ impl Operate {
                 // The engine calls feedback done once it is stored. Only a later receipt event
                 // says that a card took it, so no answer is told as an effect (§25.5).
                 let feedback = |r: &Receipt| parse_id(&r.receipt_id, Some(Kind::Feedback)).is_ok();
-                self.tell(match &response.receipt {
+                let text = match &response.receipt {
                     Some(receipt) if feedback(receipt) => T::FeedbackReceived,
                     _ if accepted => T::Received,
                     _ => T::Done,
-                });
+                };
+                self.report(text, about.clone());
                 // Another goal or item can be on the page by now, and this says nothing about it.
                 self.result = response.result.filter(|_| here);
                 if let (Some(ActionResult::Goal { goal_id }), true) =
@@ -1063,6 +1087,7 @@ impl Operate {
                             .filter(|old| current.as_ref() == Some(old))
                             .map(|old| Settling {
                                 goal: sent.goal,
+                                about,
                                 old,
                                 basis: sent.basis,
                                 accepted,
@@ -1076,7 +1101,7 @@ impl Operate {
                     self.repaint(now);
                 }
             }
-            ActionStatus::Stale => self.tell(T::Stale),
+            ActionStatus::Stale => self.report(T::Stale, about),
             ActionStatus::NeedsConfirm => self.notice = None,
             _ => {
                 let locale = self.locale();
@@ -1086,6 +1111,7 @@ impl Operate {
                         .error
                         .as_ref()
                         .map(|e| mapping::notice(locale, &e.message)),
+                    about,
                 });
                 if let Some(ActionResult::Violations { violations }) =
                     response.result.filter(|_| same_goal)
@@ -1489,6 +1515,8 @@ impl Operate {
         let goal = self.goal.clone().unwrap_or_default();
         let starts = matches!(params, P::Phase0Start { .. });
         let basis = self.basis((!starts).then_some(goal.as_str()));
+        // Without a target it concerns more than the goal whose page it was sent from.
+        let about = self.goal.clone().filter(|_| target.is_some());
         let request = ActionRequest::new(request_id(), params, item_id, target, expect);
         let sent = self.admitted(now, |watch, frame| match &shown {
             Some(shown) => watch.act_on_diagnosis(
@@ -1502,9 +1530,11 @@ impl Operate {
         match sent {
             Ok(reply) => {
                 self.asker = self.goal.clone();
+                self.asked = about.clone();
                 self.sent = Some(Sent {
                     reply,
                     goal,
+                    about,
                     open: self.opened(),
                     question,
                     from_draft,
@@ -1580,6 +1610,7 @@ impl Operate {
                 self.sent = Some(Sent {
                     reply,
                     goal: self.goal.clone().unwrap_or_default(),
+                    about: self.asked.clone(),
                     open: self.opened(),
                     question: None,
                     from_draft: false,
@@ -1776,6 +1807,7 @@ impl Operate {
                         T::Copied
                     },
                     detail: Some(paste::plain(&text)),
+                    about: None,
                 });
             }
             Step::Picture(bundle, id) => {
