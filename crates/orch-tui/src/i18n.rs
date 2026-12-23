@@ -392,6 +392,7 @@ screen_text! {
     Received = "result.received",
     FeedbackReceived = "result.feedback_received",
     Changed = "result.changed",
+    RowHidden = "result.row_hidden",
     NotNow = "result.not_now",
     Expired = "result.expired",
     Cancelled = "result.cancelled",

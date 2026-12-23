@@ -24,6 +24,8 @@ pub(super) struct View<'a> {
     pub locale: Locale,
     /// The selected row. [`Module::content`] must not depend on it.
     pub row: usize,
+    /// Whether the person sees which row is selected. Paging can move it out of view.
+    pub row_shown: bool,
     /// The item that [`Step::Open`] opened. It may have left the snapshot since.
     pub open: Option<&'a str>,
     /// The answer to [`Module::query`]. An old one stays until the next arrives.
@@ -134,6 +136,8 @@ pub(super) enum Step {
     Picture(Box<ProofBundle>, String),
     /// Run the page's lookup again.
     Reload,
+    /// Bring the selected row back into view instead of acting on it unseen.
+    ShowRow,
 }
 
 pub(super) type Lines = Vec<Line<'static>>;

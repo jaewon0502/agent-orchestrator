@@ -651,6 +651,7 @@ ui.operate.result.new_state = "답은 못 받았지만 새 상태가 왔습니�
 ui.operate.result.received = "접수했습니다. 결과는 화면에서 확인하세요."
 ui.operate.result.feedback_received = "피드백을 접수했습니다. 접수만으로는 카드가 바뀌지 않습니다."
 ui.operate.result.changed = "누르는 사이 화면이 바뀌어 보내지 않았습니다. 확인하고 다시 누르세요."
+ui.operate.result.row_hidden = "고른 항목이 화면 밖에 있어 실행하지 않았습니다. 확인하고 다시 누르세요."
 ui.operate.result.not_now = "지금 상태에서는 할 수 없어 보내지 않았습니다."
 ui.operate.result.expired = "확인 시간이 지났습니다. 처음부터 다시 하세요."
 ui.operate.result.cancelled = "취소했습니다. 반영한 것은 없습니다."

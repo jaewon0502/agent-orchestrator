@@ -222,6 +222,8 @@ pub struct Operate {
     /// The list of playbooks is open over the blueprint.
     picking: bool,
     scroll: Cell<u16>,
+    /// Whether the last drawing had the selected row in it.
+    row_shown: Cell<bool>,
     cursor: Cell<Option<Position>>,
     /// Whether the content that a key would act on is on the screen now.
     painted: Cell<bool>,
@@ -361,6 +363,7 @@ impl Operate {
             at_input: false,
             picking: false,
             scroll: Cell::new(0),
+            row_shown: Cell::new(true),
             cursor: Cell::new(None),
             painted: Cell::new(false),
             shown_since: now,
@@ -457,6 +460,7 @@ impl Operate {
             goal: row,
             locale: s.modes.locale,
             row: self.row,
+            row_shown: self.row_shown.get(),
             open: self
                 .open
                 .last()
@@ -1543,6 +1547,9 @@ impl Operate {
             return self.act_on_page(code, now);
         };
         match (s.phase, code) {
+            (Phase::Questioning, Char('1'..='4' | 's')) if !self.row_shown.get() => {
+                self.show_row(now);
+            }
             (Phase::Questioning, Char('1'..='4' | 's')) => {
                 let Some(q) = s.questions.get(self.row) else {
                     return;
@@ -1661,6 +1668,13 @@ impl Operate {
         }
     }
 
+    /// Bring the selected row back into view. The key that asked for it does nothing else.
+    fn show_row(&mut self, now: Instant) {
+        self.scroll.set(0);
+        self.repaint(now);
+        self.tell(T::RowHidden);
+    }
+
     /// A page module names what a key asks for. Sending it follows the same rules everywhere.
     fn act_on_page(&mut self, code: KeyCode, now: Instant) {
         let Some(step) = self.page().map(|(m, view)| (m.key)(&view, code)) else {
@@ -1691,6 +1705,7 @@ impl Operate {
                 }
                 self.notice = None;
             }
+            Step::ShowRow => self.show_row(now),
             Step::Open(id) => {
                 self.open.push((id, self.row));
                 self.result = None;

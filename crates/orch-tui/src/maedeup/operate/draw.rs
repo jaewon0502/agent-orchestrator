@@ -759,6 +759,14 @@ impl Operate {
         let offset = (base + usize::from(self.scroll.get())).min(end);
         self.scroll
             .set(u16::try_from(offset.saturating_sub(base)).unwrap_or(u16::MAX));
+        // Its name tells which one it is. A row that is longer than the page may be read on past
+        // its name, as long as nothing else is on the page that a key could be meant for.
+        self.row_shown.set(focus.is_none_or(|(start, stop)| {
+            let top = count(&lines[..start], body.width);
+            let bottom = count(&lines[..stop], body.width);
+            let below = offset + usize::from(body.height);
+            (offset..below).contains(&top) || (top < offset && bottom >= below)
+        }));
         Paragraph::new(lines)
             .wrap(Wrap { trim: false })
             .scroll((u16::try_from(offset).unwrap_or(u16::MAX), 0))

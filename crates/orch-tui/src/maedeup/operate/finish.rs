@@ -895,6 +895,7 @@ mod tests {
                 goal: &snapshot.goals[0],
                 locale: Locale::Ko,
                 row: 0,
+                row_shown: true,
                 open: None,
                 found: None,
                 failed: false,
