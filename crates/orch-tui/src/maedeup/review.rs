@@ -41,7 +41,13 @@ fn body(ui: &Maedeup, r: Rect, b: &mut Buffer, lines: Vec<Line<'_>>, review: boo
 
 pub(super) fn decision(ui: &Maedeup, r: Rect, b: &mut Buffer) -> &'static str {
     let d = &ui.board.decisions[ui.selected];
-    let title = if d.deferred { "보류 중" } else { "결정" };
+    let (title, tone) = if d.deferred {
+        ("보류 중", GOLD)
+    } else if ui.can_choose(d) {
+        ("결정", GOLD)
+    } else {
+        ("볼 수만 있음", MUTED)
+    };
     // Keep the reviewed target and its risk pinned even on the last page of a diff.
     let prefix = format!(
         "◆ {title} {}/{} · ",
@@ -58,7 +64,7 @@ pub(super) fn decision(ui: &Maedeup, r: Rect, b: &mut Buffer) -> &'static str {
             .width()
             .min(u16::MAX as usize) as u16,
     );
-    line(b, r, 0, prefix, GOLD);
+    line(b, r, 0, prefix, tone);
     clipped(b, area(r, x, 0, width, 1), 0, &d.subject, WHITE);
     line(b, area(r, x + width, 0, r.width, 1), 0, suffix, GOLD);
     let mut timing = format!("{} 대기", d.age);
@@ -143,6 +149,11 @@ pub(super) fn bottlenecks(ui: &Maedeup, r: Rect, b: &mut Buffer) -> &'static str
     };
     line(b, r, 0, title, WHITE);
     let demo = ui.source == Source::Demo;
+    let goals: Vec<_> = board
+        .goals
+        .iter()
+        .map(|g| format!("{} · 카드 {}/{}", g.states.join(" · "), g.merged, g.total))
+        .collect();
     let mut lines = Vec::new();
     if board.stopped && demo {
         lines.push(Line::from(span(
@@ -247,6 +258,24 @@ pub(super) fn bottlenecks(ui: &Maedeup, r: Rect, b: &mut Buffer) -> &'static str
         lines.push(header("호스트별 여유 메모리"));
         for res in &board.resources {
             lines.push(field(&res.name, &res.note));
+        }
+    }
+    if ui.source == Source::Snapshot && !board.partial && !board.single_turn {
+        lines.push(Line::default());
+        lines.push(header("목표"));
+        for (goal, note) in board.goals.iter().zip(&goals) {
+            lines.push(field(&goal.title, note));
+        }
+        if board.goals.is_empty() {
+            lines.push(Line::from(span("진행 중인 목표가 없습니다.", MUTED)));
+        }
+        lines.push(Line::default());
+        lines.push(header("계정 한도"));
+        for (name, note) in &board.limits {
+            lines.push(field(name, note));
+        }
+        if board.limits.is_empty() {
+            lines.push(Line::from(span("엔진이 알려 준 한도가 없습니다.", MUTED)));
         }
     }
     let done = body(ui, area(r, 0, 2, r.width, r.height - 3), b, lines, false);
