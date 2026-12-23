@@ -16,6 +16,7 @@ static STAND_IN: Module = Module {
     answers: |_, _| false,
     content: |v| json!([v.goal.cards_merged, v.json()]),
     rows: |_| 2,
+    row_name: |_, _| None,
     query: |_| Some(Look::Query("settings", json!({}))),
     stage: |_| T::Running,
     draw: |v, out| {
@@ -350,6 +351,7 @@ const STAND_IN_BASE: Module = Module {
     answers: |_, _| false,
     content: |_| Value::Null,
     rows: |_| 0,
+    row_name: |_, _| None,
     query: |_| None,
     stage: |_| T::Running,
     draw: |_, _| None,
@@ -489,6 +491,7 @@ fn a_receipt_ends_the_wait_for_its_request() {
         r.screen.sent = Some(Sent {
             reply,
             goal: r.screen.goal.clone().unwrap(),
+            open: None,
             question: None,
             from_draft: false,
             settles: false,
@@ -679,6 +682,7 @@ fn an_answer_behind_the_loss_is_taken_in_the_same_turn() {
                 reply,
                 basis: r.screen.basis(Some(&goal)),
                 goal,
+                open: None,
                 question: None,
                 from_draft: false,
                 settles: false,
@@ -693,5 +697,38 @@ fn an_answer_behind_the_loss_is_taken_in_the_same_turn() {
         let told = if stops { T::StopUnknown } else { T::Unknown };
         assert_eq!(r.screen.notice(), Some(told));
         assert!(r.screen.sent.is_none() && r.screen.stop.is_none());
+    }
+}
+
+/// A path or a new goal in an answer belongs to the item that asked for it.
+#[test]
+fn a_result_is_kept_only_for_the_item_that_asked() {
+    for (goal, open, kept) in [
+        ("G3", Some("item-1"), true),
+        ("G3", Some("item-0"), false),
+        ("G3", None, false),
+        ("G9", Some("item-1"), false),
+    ] {
+        let mut r = Rig::new();
+        assert_eq!(r.screen.goal.as_deref(), Some("G3"));
+        r.screen.open.push(("item-1".into(), 0, None));
+        let (done, reply) = mpsc::channel();
+        r.screen.sent = Some(Sent {
+            reply,
+            goal: goal.into(),
+            open: open.map(str::to_owned),
+            question: None,
+            from_draft: false,
+            settles: false,
+            basis: Basis::Goals(Vec::new()),
+            before: None,
+        });
+        let response = json!({"request_id": "x", "status": "done",
+            "result": {"kind": "workspace_path", "path": "/work/C1"}});
+        done.send(Ok(serde_json::from_value(response).unwrap()))
+            .unwrap();
+        r.draw();
+        assert!(r.screen.sent.is_none());
+        assert_eq!(r.screen.result.is_some(), kept, "{goal} {open:?}");
     }
 }

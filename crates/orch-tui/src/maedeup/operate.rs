@@ -160,6 +160,8 @@ struct Fetch {
 struct Sent {
     reply: Answer,
     goal: String,
+    /// The item that was open on that goal's page.
+    open: Option<String>,
     question: Option<String>,
     from_draft: bool,
     /// The effect changes the page, so nothing more is sent from the old one.
@@ -207,7 +209,9 @@ pub struct Operate {
     row: usize,
     /// The item a page module opened, and the row to return to.
     /// The opened items, the shown one last, with the rows they were opened from.
-    open: Vec<(String, usize)>,
+    open: Vec<(String, usize, Option<String>)>,
+    /// The name of the row to select again once the page can be read.
+    picked: Option<String>,
     fetch: Option<Fetch>,
     /// What the engine returned with the last accepted request of this page.
     result: Option<ActionResult>,
@@ -227,6 +231,11 @@ pub struct Operate {
     painted: Cell<bool>,
     shown_since: Instant,
     last_enter: Option<Instant>,
+    /// The last key that asked a page for something, to tell a held key from a new press.
+    last_act: Option<(KeyCode, usize, Instant)>,
+    held: bool,
+    /// The goal of the last request. The engine's question about it names no goal.
+    asker: Option<String>,
     draft: RefCell<Option<Draft>>,
     dialog: Option<Dialog>,
     sent: Option<Sent>,
@@ -353,6 +362,7 @@ impl Operate {
             opened_once: false,
             row: 0,
             open: Vec::new(),
+            picked: None,
             fetch: None,
             result: None,
             modules: page::module,
@@ -365,6 +375,9 @@ impl Operate {
             painted: Cell::new(false),
             shown_since: now,
             last_enter: None,
+            last_act: None,
+            held: false,
+            asker: None,
             draft: RefCell::new(None),
             dialog: None,
             sent: None,
@@ -461,7 +474,7 @@ impl Operate {
                 .open
                 .last()
                 .filter(|_| current)
-                .map(|(id, _)| id.as_str()),
+                .map(|(id, ..)| id.as_str()),
             found: answer.and_then(|a| a.as_ref().ok()),
             failed: matches!(answer, Some(Err(()))),
             result: self.result.as_ref().filter(|_| current),
@@ -533,6 +546,10 @@ impl Operate {
             self.unsure = None;
             self.tell(T::NewState);
         }
+    }
+
+    fn opened(&self) -> Option<String> {
+        self.open.last().map(|(id, ..)| id.clone())
     }
 
     fn current(&self) -> Option<Content> {
@@ -681,17 +698,25 @@ impl Operate {
             Some(Err(_)) => Some(Err(())),
         };
         let mut changed = false;
+        let mut name = None;
         if let Some(answer) = got {
             fetch.reply = None;
             changed = fetch.answer.as_ref() != Some(&answer);
-            fetch.answer = Some(answer);
+            self.fetch = Some(fetch);
+            if changed {
+                name = self.row_name();
+            }
+            if let Some(fetch) = &mut self.fetch {
+                fetch.answer = Some(answer);
+            }
+        } else {
+            self.fetch = Some(fetch);
         }
-        self.fetch = Some(fetch);
         if changed {
             self.dialog = None;
             self.repaint(now);
             self.keep_draft();
-            self.keep_row();
+            self.keep_row(name, now);
         }
     }
 
@@ -702,9 +727,37 @@ impl Operate {
             .is_some_and(|f| f.reply.is_some() || f.again)
     }
 
-    fn keep_row(&mut self) {
-        if let Some(rows) = self.page().map(|(m, view)| (m.rows)(&view)) {
-            self.row = self.row.min(rows.saturating_sub(1));
+    fn row_name(&self) -> Option<String> {
+        let (m, view) = self.page()?;
+        (m.row_name)(&view, self.row)
+    }
+
+    /// Keep the selection on the row called `name` wherever it is now. An Enter must not go to
+    /// the row that took its place.
+    fn keep_row(&mut self, name: Option<String>, now: Instant) {
+        let name = name.or_else(|| self.picked.take());
+        let Some((rows, at)) = self.page().map(|(m, view)| {
+            let rows = (m.rows)(&view);
+            let is = |i: &usize| name.is_some() && (m.row_name)(&view, *i) == name;
+            let at = Some(self.row).filter(is).or_else(|| (0..rows).find(is));
+            (rows, at)
+        }) else {
+            self.picked = name;
+            return;
+        };
+        self.row = at.unwrap_or(self.row.min(rows.saturating_sub(1)));
+        if at.is_some() || name.is_none() {
+            return;
+        }
+        if rows == 0 {
+            // The page is not there yet, or has nothing that a key could act on.
+            self.picked = name;
+            return;
+        }
+        self.repaint(now);
+        // What a request came to matters more, and its own row often goes with it.
+        if self.notice.is_none() && !self.busy() {
+            self.tell(T::RowGone);
         }
     }
 
@@ -716,6 +769,7 @@ impl Operate {
                     return;
                 }
                 Err(_) => {
+                    self.picked = self.row_name().or_else(|| self.picked.take());
                     // No row of the lost connection stays: it may be out of date.
                     self.frame = None;
                     self.dialog = None;
@@ -768,6 +822,7 @@ impl Operate {
         }
         let challenge = |f: &ForegroundFrame| f.challenge().map(|c| c.challenge_id.clone());
         let (before, phase) = (self.subject(), self.phase());
+        let mut name = self.row_name();
         let asked = self.frame.as_ref().and_then(challenge);
         let asks = challenge(&frame);
         if self.frame.is_none()
@@ -812,6 +867,16 @@ impl Operate {
         // A lost connection has no phase to compare; the same goal comes back as it was.
         if phase.is_some() && phase != self.phase() {
             self.open.clear();
+            (name, self.picked) = (None, None);
+        }
+        if asks.is_some()
+            && asks != asked
+            && self.goal != self.asker
+            && let Some(goal) = self.asker.clone()
+        {
+            // The person went to another goal while the engine was making up its question.
+            self.show(goal, now);
+            name = None;
         }
         let after = self.subject();
         if asks.is_some() {
@@ -833,7 +898,7 @@ impl Operate {
                     .position(|q| q.answer.is_none())
                     .unwrap_or(0);
             }
-            self.keep_row();
+            self.keep_row(name, now);
             self.keep_draft();
         }
         if self.goal_page && after.is_none() && asks.is_none() {
@@ -949,6 +1014,8 @@ impl Operate {
             Ok(result) => result,
         };
         let Some(sent) = self.sent.take() else { return };
+        let same_goal = self.goal.as_deref().unwrap_or_default() == sent.goal;
+        let here = same_goal && self.opened() == sent.open;
         let response = match result {
             Ok(response) => response,
             Err(error) => {
@@ -978,7 +1045,8 @@ impl Operate {
                     _ if accepted => T::Received,
                     _ => T::Done,
                 });
-                self.result = response.result;
+                // Another goal or item can be on the page by now, and this says nothing about it.
+                self.result = response.result.filter(|_| here);
                 if let (Some(ActionResult::Goal { goal_id }), true) =
                     (&self.result, self.compose.is_some())
                 {
@@ -1000,8 +1068,8 @@ impl Operate {
                                 accepted,
                             });
                 }
-                if let Some(id) = sent.question {
-                    self.advance(&id);
+                if let Some(id) = sent.question.filter(|_| same_goal) {
+                    self.advance(&id, now);
                 }
                 if sent.from_draft {
                     // The page below has its own meaning for Enter.
@@ -1019,7 +1087,9 @@ impl Operate {
                         .as_ref()
                         .map(|e| mapping::notice(locale, &e.message)),
                 });
-                if let Some(ActionResult::Violations { violations }) = response.result {
+                if let Some(ActionResult::Violations { violations }) =
+                    response.result.filter(|_| same_goal)
+                {
                     self.refusals = violations;
                 }
             }
@@ -1027,7 +1097,7 @@ impl Operate {
     }
 
     /// After an answer, the next question without one.
-    fn advance(&mut self, answered: &str) {
+    fn advance(&mut self, answered: &str, now: Instant) {
         let Some(s) = self.session() else { return };
         let count = s.questions.len();
         let next = (1..count)
@@ -1035,6 +1105,8 @@ impl Operate {
             .find(|&i| s.questions[i].answer.is_none() && s.questions[i].question_id != answered);
         if let Some(row) = next {
             self.row = row;
+            // The person did not choose this question, so it has to be read first.
+            self.repaint(now);
         }
     }
 
@@ -1084,6 +1156,7 @@ impl Operate {
         if key.kind == KeyEventKind::Release {
             return false;
         }
+        self.held = false;
         let typing = self.draft.get_mut().is_some() && self.dialog.is_none() && !self.asking();
         let modifiers = key.modifiers - KeyModifiers::SHIFT;
         let literal = typing && modifiers == KeyModifiers::ALT && key.code == Char('!');
@@ -1202,12 +1275,26 @@ impl Operate {
             }
             Char('g') if self.answering() => self.leave_page(now),
             Esc if !self.open.is_empty() => {
-                self.row = self.open.pop().map_or(0, |(_, row)| row);
+                if let Some((_, row, name)) = self.open.pop() {
+                    (self.row, self.picked) = (row, name);
+                }
                 self.result = None;
                 self.scroll.set(0);
                 self.refusals.clear();
                 self.notice = None;
                 self.repaint(now);
+                let read = self.page().is_some_and(|(m, view)| {
+                    let bare = View {
+                        found: None,
+                        failed: false,
+                        ..view
+                    };
+                    let want = (m.query)(&bare);
+                    want.is_none() || want.as_ref() == self.fetch.as_ref().map(|f| &f.want)
+                });
+                if read {
+                    self.keep_row(None, now);
+                }
             }
             Esc => self.leave_page(now),
             Char('q') => return true,
@@ -1224,6 +1311,7 @@ impl Operate {
                     } else {
                         (self.row + 1).min(rows - 1)
                     };
+                    self.picked = None;
                     self.scroll.set(0);
                 } else if movement || code == End {
                     let at = self.scroll.get();
@@ -1254,6 +1342,7 @@ impl Operate {
         self.goal = Some(goal);
         self.goal_page = true;
         self.row = 0;
+        self.picked = None;
         self.at_input = false;
         self.picking = false;
         self.open.clear();
@@ -1329,7 +1418,7 @@ impl Operate {
 
     /// Whether a request may go out for what is on the screen. Says why when it may not.
     fn ready(&mut self, now: Instant) -> bool {
-        if self.busy() {
+        if self.busy() || self.held {
             return false;
         }
         let latest = match &self.link {
@@ -1412,9 +1501,11 @@ impl Operate {
         });
         match sent {
             Ok(reply) => {
+                self.asker = self.goal.clone();
                 self.sent = Some(Sent {
                     reply,
                     goal,
+                    open: self.opened(),
                     question,
                     from_draft,
                     settles,
@@ -1489,6 +1580,7 @@ impl Operate {
                 self.sent = Some(Sent {
                     reply,
                     goal: self.goal.clone().unwrap_or_default(),
+                    open: self.opened(),
                     question: None,
                     from_draft: false,
                     settles: self.session().is_some(),
@@ -1539,6 +1631,12 @@ impl Operate {
             // The questions are out of view, so no key answers them.
             return;
         }
+        // Many terminals report a held key as one press after another. Each would send the
+        // same again as soon as the last answer is there.
+        let last = self.last_act.replace((code, self.row, now));
+        self.held = last.is_some_and(|(key, row, at)| {
+            (key, row) == (code, self.row) && now.saturating_duration_since(at) < SETTLE
+        });
         let Some(s) = self.session() else {
             return self.act_on_page(code, now);
         };
@@ -1692,7 +1790,9 @@ impl Operate {
                 self.notice = None;
             }
             Step::Open(id) => {
-                self.open.push((id, self.row));
+                let name = self.row_name();
+                self.open.push((id, self.row, name));
+                self.picked = None;
                 self.result = None;
                 self.row = 0;
                 self.scroll.set(0);

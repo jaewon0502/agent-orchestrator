@@ -151,6 +151,8 @@ pub(super) struct Module {
     /// until it has been read and closes an open input line, so leave out clocks and progress.
     pub content: fn(&View) -> Value,
     pub rows: fn(&View) -> usize,
+    /// What a row is about, so that the selection stays on it when other rows come and go.
+    pub row_name: fn(&View, usize) -> Option<String>,
     /// The lookup this page is drawn from. `found` is empty here.
     pub query: fn(&View) -> Option<Look>,
     pub stage: fn(&View) -> T,

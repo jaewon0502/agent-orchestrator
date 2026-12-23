@@ -50,6 +50,7 @@ pub(super) static PAGE: Module = Module {
         None => entries(v).count(),
         Some(row) => report(v).map_or(0, |d| answers(v, row, d).len()),
     },
+    row_name,
     query: |v| {
         if let Some(row) = open_hold(v) {
             return Some(Look::Diagnosis(Box::new(row.clone())));
@@ -70,6 +71,18 @@ pub(super) static PAGE: Module = Module {
     key,
     write,
 };
+
+fn row_name(v: &View, at: usize) -> Option<String> {
+    let Some(row) = open_hold(v) else {
+        return entries(v).nth(at).map(|entry| match entry {
+            Entry::Recovery(_) => "recovery".into(),
+            Entry::Todo(row) | Entry::View(row) | Entry::Fyi(row) => row.item_id.clone(),
+            Entry::Preview => PREVIEW.into(),
+        });
+    };
+    let all = answers(v, row, report(v)?);
+    all.get(at).map(|a| format!("{} {:?}", a.key, a.params))
+}
 
 /// One line of the list.
 #[derive(Clone, Copy)]

@@ -32,6 +32,11 @@ pub(super) static PAGE: Module = Module {
         Open::Diff(None) => diff(v).map_or(0, |d| d.files.len()),
         _ => 0,
     },
+    row_name: |v, at| match opened(v) {
+        Open::Briefing => artifacts(&read(v)?).get(at).map(|a| a.artifact_id.clone()),
+        Open::Diff(None) => diff(v)?.files.get(at).map(|f| f.path.clone()),
+        _ => None,
+    },
     query,
     stage: |_| T::Finish,
     draw,

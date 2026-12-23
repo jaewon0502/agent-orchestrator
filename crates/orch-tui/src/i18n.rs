@@ -400,6 +400,7 @@ screen_text! {
     TooLong = "result.too_long",
     Masked = "result.masked",
     DraftDropped = "result.draft_dropped",
+    RowGone = "result.row_gone",
     MovedOn = "result.moved_on",
     StopSent = "stop.sent",
     StopDone = "stop.done",
