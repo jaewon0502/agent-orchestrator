@@ -67,7 +67,11 @@ pub(super) static PAGE: Module = Module {
         None => T::KeysRunning,
         Some(_) => T::KeysHold,
     },
-    key,
+    key: |v, code| match key(v, code) {
+        Step::Nothing => Step::Nothing,
+        _ if !v.row_shown && by_row(v, code) => Step::ShowRow,
+        step => step,
+    },
     write,
 };
 
@@ -436,6 +440,15 @@ fn on_queue(v: &View, params: P) -> Box<Request> {
         target: None,
         ..Request::about(&v.goal.goal_id, params)
     })
+}
+
+/// Whether what a key does depends on the selected row. In a diagnosis a number names its own
+/// answer, and a proof has no rows.
+fn by_row(v: &View, code: KeyCode) -> bool {
+    if open_hold(v).is_some() {
+        return code == KeyCode::Enter;
+    }
+    !matches!(code, KeyCode::Char('p' | 'f'))
 }
 
 fn key(v: &View, code: KeyCode) -> Step {
