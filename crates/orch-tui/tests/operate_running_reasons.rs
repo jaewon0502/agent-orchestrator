@@ -430,6 +430,97 @@ fn a_row_whose_only_key_names_two_actions_is_not_a_decision() {
     assert!(r.sent().is_empty());
 }
 
+/// Several cards that a person stopped. The engine gives all their rows the same title.
+#[test]
+fn each_row_that_resumes_names_what_its_key_resumes() {
+    let ids = ["C00022", "C00024", "C00025"];
+    let mut data = scenario("home_stopped");
+    let row = data["snapshot"]["todo"]["decide_now"][0].to_string();
+    let rows = ids.map(|id| serde_json::from_str::<Value>(&row.replace("C00024", id)).unwrap());
+    data["snapshot"]["todo"]["decide_now"] = json!(rows);
+    data["snapshot"]["engine"]["stops"][0]["targets"] = json!(ids);
+    data["responses"] = json!([]);
+    mutate(&mut data, &mut |map| {
+        if ids.iter().any(|id| map.get("card_id") == Some(&json!(id))) && map.contains_key("state")
+        {
+            map.insert("state".into(), json!("stopped"));
+        }
+    });
+    for (n, id) in ids.into_iter().enumerate() {
+        let mut r = Rig::start(&data, 0.0);
+        for _ in 0..n {
+            r.press(KeyCode::Down);
+        }
+        r.settle();
+        let shown = r.draw();
+        let selected = shown.lines().find(|line| line.contains('▸')).unwrap();
+        assert!(selected.contains(id), "{selected}");
+        r.enter();
+        r.until("the request", |r| !r.sent().is_empty());
+        let sent = r.sent();
+        assert!(
+            matches!(&sent[..], [one] if matches!(&one.params,
+                P::Resume { scope, target: Some(card) } if scope == "card" && card == id)),
+            "{sent:?}"
+        );
+    }
+}
+
+/// A stop without a card: the engine's list of stops is all that names it.
+#[test]
+fn a_stopped_model_is_named_only_while_it_is_the_only_one() {
+    for (targets, named) in [
+        (json!(["model-a"]), true),
+        (json!(["model-a", "model-b"]), false),
+    ] {
+        let mut data = scenario("home_stopped");
+        let row = &mut data["snapshot"]["todo"]["decide_now"][0];
+        row["item_id"] = json!("resume_scope:model-a");
+        row["target"] = json!(null);
+        let stop = &mut data["snapshot"]["engine"]["stops"][0];
+        stop["scope"] = json!("offering");
+        stop["targets"] = targets;
+        data["responses"] = json!([]);
+        let mut r = Rig::start(&data, 0.0);
+        let shown = r.draw();
+        let selected = shown.lines().find(|line| line.contains('▸')).unwrap();
+        assert_eq!(selected.contains("model-a"), named, "{selected}");
+        r.enter();
+        if named {
+            r.until("the request", |r| !r.sent().is_empty());
+            let sent = r.sent();
+            assert!(matches!(&sent[0].params,
+                P::Resume { target: Some(id), .. } if id == "model-a"));
+        } else {
+            assert_eq!(r.screen.notice(), Some(T::Unsupported));
+            assert!(r.sent().is_empty());
+        }
+    }
+}
+
+/// `p` pauses the queue and `f` writes feedback on every row, so a row that puts one of its own
+/// actions there must not promise it.
+#[test]
+fn a_key_of_the_page_is_not_shown_beside_a_rows_choice() {
+    for key in ["p", "f"] {
+        let mut data = scenario("home_stopped");
+        let row = &mut data["snapshot"]["todo"]["decide_now"][0];
+        row["actions"][0]["key"] = json!(key);
+        let mut r = Rig::start(&data, 0.0);
+        r.size = (200, 80);
+        let shown = r.draw();
+        has(&shown, &[T::ViewOnly, T::NothingToDecide]);
+        let mut below = shown.lines().skip_while(|line| !line.contains('▸')).skip(1);
+        let choice = below.next().unwrap().trim();
+        has(choice, &[T::Unsupported]);
+        assert!(!choice.starts_with(&format!("{key} ")), "{choice}");
+        r.key(key.chars().next().unwrap());
+        r.settle();
+        let resumed = |q: &ActionRequest| matches!(q.params, P::Resume { .. });
+        assert!(!r.sent().iter().any(resumed), "{:?}", r.sent());
+    }
+}
+
 #[test]
 fn only_failed_work_and_a_failed_review_look_like_the_works_failure() {
     let mut failures = Vec::new();

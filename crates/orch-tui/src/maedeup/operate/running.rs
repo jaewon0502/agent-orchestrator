@@ -321,9 +321,15 @@ fn decidable(s: &Snapshot, item: &TodoItem) -> bool {
     })
 }
 
-/// Two actions on one key of a row name no single action, so that key does nothing.
+/// Keys of the list that mean the same whichever row is selected (§26.11).
+fn page_key(key: &str) -> bool {
+    matches!(key, "p" | "f" | "q" | "!")
+}
+
+/// Two actions on one key of a row name no single action, so that key does nothing. A key of
+/// the page never reaches the row.
 fn sole_key(item: &TodoItem, spec: &ActionSpec) -> bool {
-    item.actions.iter().filter(|a| a.key == spec.key).count() == 1
+    !page_key(&spec.key) && item.actions.iter().filter(|a| a.key == spec.key).count() == 1
 }
 
 /// The engine's own command behind a copy key. The person pastes and runs it (§26.9), so text
@@ -678,6 +684,20 @@ fn draw(v: &View, out: &mut Lines) -> Focus {
     None
 }
 
+/// A row's title. Every stop of a card or a model has the same one, so what the request would
+/// resume is named beside it.
+fn heading(v: &View, row: &TodoItem) -> String {
+    let mut text = notice(v.locale, &row.title);
+    if row.kind == TodoKind::ResumeScope
+        && let Some(P::Resume {
+            target: Some(id), ..
+        }) = row_params(v.snapshot, row, ActionKind::Resume)
+    {
+        text.push_str(&format!(" · {}", plain(&id)));
+    }
+    text
+}
+
 fn draw_list(v: &View, out: &mut Lines) -> Focus {
     let (l, s) = (v.locale, v.snapshot);
     for m in &v.goal.milestones {
@@ -731,7 +751,7 @@ fn draw_list(v: &View, out: &mut Lines) -> Focus {
             Entry::Recovery(goals) => {
                 format!("{} · {}", T::Interrupted.text(l), plain(&goals.join(", ")))
             }
-            Entry::Todo(row) | Entry::View(row) | Entry::Fyi(row) => notice(l, &row.title),
+            Entry::Todo(row) | Entry::View(row) | Entry::Fyi(row) => heading(v, row),
             Entry::Preview => T::Preview.text(l).to_owned(),
         };
         let mark = if picked { "▸" } else { " " };
@@ -763,7 +783,9 @@ fn draw_list(v: &View, out: &mut Lines) -> Focus {
                     premise(l, report, out);
                 }
                 for spec in &row.actions {
-                    out.push(choice(l, &spec.key, &spec.label, runs_row(v, row, spec)));
+                    // Beside a choice it would promise that choice and do something else.
+                    let key = if page_key(&spec.key) { " " } else { &spec.key };
+                    out.push(choice(l, key, &spec.label, runs_row(v, row, spec)));
                 }
             }
         }
