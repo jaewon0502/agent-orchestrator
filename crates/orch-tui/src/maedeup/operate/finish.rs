@@ -788,8 +788,14 @@ fn results(l: Locale, b: &Briefing, out: &mut Lines) {
     )));
     let none = T::NotGiven.text(l);
     let models = s.models.iter().map(|m| {
+        // Asked for, but no CLI said that this model answered (§4.6).
+        let mark = if m.confirmed {
+            String::new()
+        } else {
+            format!(" · {}", T::ProofUnverified.text(l))
+        };
         format!(
-            "{} ({} {} · {} {})",
+            "{} ({} {} · {} {}{mark})",
             m.label,
             T::Attempts.text(l),
             m.attempts,
@@ -799,10 +805,15 @@ fn results(l: Locale, b: &Briefing, out: &mut Lines) {
     });
     fact(l, T::ModelsUsed, list(models, none), TEXT, out);
     let limits = s.limits.iter().map(|d| {
-        let used = d
-            .used_pct_delta
-            .map_or(T::NotKnown.text(l).to_owned(), |p| format!("{p:.0}%"));
-        format!("{} {used}", d.vendor)
+        let used = match d.used_pct_delta {
+            None => T::NotKnown.text(l).to_owned(),
+            // A small rise is not no rise.
+            Some(p) if p > 0.0 && p < 1.0 => "<1%".to_owned(),
+            Some(p) => format!("{p:.0}%"),
+        };
+        let alone = s.limits.iter().filter(|o| o.vendor == d.vendor).count() == 1;
+        let name = if alone { &d.vendor } else { &d.account };
+        format!("{name} {used}")
     });
     fact(l, T::LimitUse, list(limits, none), TEXT, out);
     let share = &b.verify_share;
@@ -842,7 +853,9 @@ fn results(l: Locale, b: &Briefing, out: &mut Lines) {
                 let mut text = plain(&c.run.display);
                 for part in [&c.example_stdin, &c.expect].into_iter().flatten() {
                     text.push_str(" · ");
-                    text.push_str(&plain(part));
+                    // Without its line breaks two lines would read as one word.
+                    let lines: Vec<_> = part.lines().map(plain).collect();
+                    text.push_str(&lines.join(" ⏎ "));
                 }
                 text
             }
