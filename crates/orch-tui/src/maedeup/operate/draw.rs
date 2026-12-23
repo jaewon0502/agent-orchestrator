@@ -622,7 +622,7 @@ impl Operate {
             let calm = matches!(n.text, T::Done | T::Cancelled | T::StopDone | T::MovedOn);
             let color = match n.text {
                 _ if calm => GEMINI,
-                T::Received | T::NewState => GOLD,
+                T::Received | T::FeedbackReceived | T::NewState => GOLD,
                 _ => RED,
             };
             return Some((text, color));

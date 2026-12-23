@@ -390,6 +390,7 @@ screen_text! {
     NoAnswer = "result.no_answer",
     NewState = "result.new_state",
     Received = "result.received",
+    FeedbackReceived = "result.feedback_received",
     Changed = "result.changed",
     NotNow = "result.not_now",
     Expired = "result.expired",

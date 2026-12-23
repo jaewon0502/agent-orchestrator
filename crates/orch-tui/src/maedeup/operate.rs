@@ -24,7 +24,9 @@ use crate::{
 };
 use orch_contract::{
     ActionKind, ActionParams as P, ActionRequest, ActionResponse, ActionResult, ActionStatus,
-    AnswerChoice, BlueprintRef, GoalPhase as Phase, Locale, Phase0Session, Snapshot, Violation,
+    AnswerChoice, BlueprintRef, GoalPhase as Phase, Locale, Phase0Session, Receipt, Snapshot,
+    Violation,
+    ids::{Kind, parse_id},
 };
 use ratatui::{
     crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
@@ -965,7 +967,14 @@ impl Operate {
                     self.draft.replace(None);
                 }
                 let accepted = response.status == ActionStatus::Accepted;
-                self.tell(if accepted { T::Received } else { T::Done });
+                // The engine calls feedback done once it is stored. Only a later receipt event
+                // says that a card took it, so no answer is told as an effect (§25.5).
+                let feedback = |r: &Receipt| parse_id(&r.receipt_id, Some(Kind::Feedback)).is_ok();
+                self.tell(match &response.receipt {
+                    Some(receipt) if feedback(receipt) => T::FeedbackReceived,
+                    _ if accepted => T::Received,
+                    _ => T::Done,
+                });
                 self.result = response.result;
                 if let (Some(ActionResult::Goal { goal_id }), true) =
                     (&self.result, self.compose.is_some())
