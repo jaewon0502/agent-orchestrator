@@ -1,7 +1,7 @@
 //! Drawing for the operating screen. Every text from outside keeps its source label and loses
 //! its control characters; keys and targets never come from what is drawn here.
 use super::{
-    Operate, Purpose, T,
+    Numbered, Operate, Purpose, T,
     attach::Body,
     find, first_page,
     intake::{Compose, PLAYBOOKS},
@@ -560,6 +560,23 @@ impl Operate {
         }
     }
 
+    /// The numbered answers of the selected question, which starts at line `start`, and the line
+    /// of each.
+    fn answer_lines(&self, start: usize) -> Vec<(Numbered, (usize, usize))> {
+        let session = self.session().filter(|s| s.phase == Phase::Questioning);
+        let Some((s, q)) = session.and_then(|s| Some((s, s.questions.get(self.row)?))) else {
+            return Vec::new();
+        };
+        let numbered = q.options.iter().filter(|o| (1..=3).contains(&o.n));
+        numbered
+            .zip(start + 1..)
+            .map(|(o, line)| {
+                let answer = (s.goal_id.clone(), q.question_id.clone(), o.n);
+                (answer, (line, line + 1))
+            })
+            .collect()
+    }
+
     fn keys(&self, s: &Phase0Session) -> T {
         match s.phase {
             Phase::Questioning if self.at_input => T::KeysInput,
@@ -756,7 +773,31 @@ impl Operate {
             let bottom = count(&lines[..stop], body.width);
             bottom.saturating_sub(body.height.into()).min(top)
         });
-        let offset = (base + usize::from(self.scroll.get())).min(end);
+        let mut offset = (base + usize::from(self.scroll.get())).min(end);
+        let height = usize::from(body.height);
+        let rows = |(first, last): (usize, usize)| {
+            let to = |line: usize| count(&lines[..line], body.width);
+            (to(first), to(last))
+        };
+        let answers = focus.map_or_else(Vec::new, |(start, _)| self.answer_lines(start));
+        if let Some(n) = self.wanted.take()
+            && let Some((_, at)) = answers.iter().find(|(answer, _)| answer.2 == n)
+        {
+            // At the bottom of the page nothing after it shows that the number could mean.
+            let (top, bottom) = rows(*at);
+            offset = bottom
+                .saturating_sub(height)
+                .min(top)
+                .clamp(base, end.max(base));
+        }
+        self.unseen.borrow_mut().retain(|answer| {
+            !answers.iter().any(|(shown, at)| {
+                let (top, bottom) = rows(*at);
+                let below = offset + height;
+                shown == answer
+                    && ((top >= offset && bottom <= below) || (top <= offset && bottom >= below))
+            })
+        });
         self.scroll
             .set(u16::try_from(offset.saturating_sub(base)).unwrap_or(u16::MAX));
         // Its name tells which one it is. A row that is longer than the page may be read on past
