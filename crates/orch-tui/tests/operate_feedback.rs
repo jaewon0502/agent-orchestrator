@@ -33,7 +33,7 @@ fn received(locale: Locale) -> String {
     parts.iter().map(text).collect()
 }
 
-fn send(data: &Value) -> Rig {
+fn send(data: &Value, id: &str) -> Rig {
     let mut r = Rig::start(data, 0.0, OPERATE);
     // This goal waits for nothing, so the screen starts on the home.
     r.key('g');
@@ -45,7 +45,7 @@ fn send(data: &Value) -> Rig {
     r.settle();
     r.enter();
     r.idle();
-    r.until_shown("F12");
+    r.until_shown(id);
     assert_eq!(r.kinds(), [ActionKind::FeedbackSubmit]);
     r
 }
@@ -53,7 +53,7 @@ fn send(data: &Value) -> Rig {
 #[test]
 fn stored_feedback_is_never_called_applied() {
     let data = stored_only();
-    let mut r = send(&data);
+    let mut r = send(&data, "F12");
     r.settle();
     assert_eq!(r.screen.notice(), Some(T::FeedbackReceived));
     let shown = r.draw();
@@ -62,27 +62,71 @@ fn stored_feedback_is_never_called_applied() {
 }
 
 #[test]
-fn the_notice_stays_true_once_the_engine_applies_it() {
-    let mut data = scenario("feedback_applied");
-    for status in ["accepted", "done"] {
-        data["responses"][0]["response"]["status"] = json!(status);
-        let mut r = send(&data);
-        r.until_shown("C00016");
-        assert_eq!(r.screen.notice(), Some(T::FeedbackReceived), "{status}");
-        assert!(r.draw().contains(ko(T::FeedbackReceived)));
+fn the_notice_stays_true_whatever_becomes_of_it() {
+    for (name, id, end) in [
+        ("feedback_applied", "F12", "receipt.applied"),
+        ("feedback_archived", "F13", "receipt.archived"),
+    ] {
+        let mut data = scenario(name);
+        let events = data["responses"][0]["events"].to_string();
+        assert!(events.contains(end), "{name}");
+        for status in ["accepted", "done"] {
+            data["responses"][0]["response"]["status"] = json!(status);
+            let mut r = send(&data, id);
+            assert_eq!(r.screen.notice(), Some(T::FeedbackReceived), "{status}");
+            let shown = r.draw();
+            assert!(shown.contains(ko(T::FeedbackReceived)), "{shown}");
+            assert!(!shown.contains(&received(Locale::Ko)), "{shown}");
+        }
+    }
+}
+
+/// What is cut or wrapped in a small window is not the part that says no card changed.
+#[test]
+fn a_narrow_window_still_says_that_no_card_changed() {
+    for (locale, unchanged) in [("ko", "카드가 바뀌지 않"), ("en", "changes no card")] {
+        let mut data = stored_only();
+        data["snapshot"]["modes"]["locale"] = json!(locale);
+        let mut r = Rig::start(&data, 0.0, OPERATE);
+        r.size = (48, 40);
+        r.key('g');
+        r.settle();
+        r.key('f');
+        r.settle();
+        let asked = r.draw();
+        assert!(asked.contains(unchanged), "{asked}");
+        r.key('x');
+        r.settle();
+        r.enter();
+        r.idle();
+        // A wrapped line breaks between words, or inside a Korean one.
+        let shown: String = r.draw().split_whitespace().collect();
+        let locale = if locale == "ko" {
+            Locale::Ko
+        } else {
+            Locale::En
+        };
+        for text in [T::FeedbackReceived.text(locale), &received(locale)] {
+            let text: String = text.split_whitespace().collect();
+            assert!(shown.contains(&text), "{text}: {shown}");
+        }
     }
 }
 
 /// b3's own wording: neither the prompt nor the receipt promises work that has not been done.
 #[test]
 fn the_words_for_taken_feedback_promise_nothing() {
-    for (locale, not_yet, promises) in [
-        (Locale::Ko, "아직", ["계산 중", "카드에만 반영"]),
-        (Locale::En, "Not applied", ["Finding", "changes only"]),
+    for (locale, unchanged, promises) in [
+        (Locale::Ko, "않", ["계산 중", "카드에만", "반영되면"]),
+        (Locale::En, "no", ["Finding", "changes only", "If "]),
     ] {
-        let received = received(locale);
-        assert!(received.contains(not_yet), "{received}");
-        for word in [received.as_str(), T::AskFeedback.text(locale)] {
+        let words = [
+            &received(locale),
+            T::AskFeedback.text(locale),
+            T::FeedbackReceived.text(locale),
+        ];
+        for word in words {
+            assert!(word.to_lowercase().contains(unchanged), "{word}");
             assert!(!promises.iter().any(|p| word.contains(p)), "{word}");
         }
     }
