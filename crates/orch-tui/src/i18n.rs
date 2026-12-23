@@ -386,6 +386,7 @@ screen_text! {
     Stale = "result.stale",
     Unknown = "result.unknown",
     Changed = "result.changed",
+    RowHidden = "result.row_hidden",
     NotNow = "result.not_now",
     Expired = "result.expired",
     Cancelled = "result.cancelled",

@@ -130,6 +130,9 @@ pub(super) enum Step {
     Tell(T),
     /// Put this text on the clipboard. It is shown too, for when that fails.
     Copy(String),
+    /// The same for one entry of a menu: the lines of the page that show it, as [`Module::draw`]
+    /// adds them. An entry that is out of view is shown instead.
+    CopyEntry(String, (usize, usize)),
     /// Open the screenshot with this id once the engine has checked its file.
     Picture(Box<ProofBundle>, String),
     /// Run the page's lookup again.

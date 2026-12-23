@@ -412,6 +412,28 @@ impl Operate {
         })
     }
 
+    /// Whether these lines of a page module are all on the screen, or are all that is on it.
+    /// If not, the page moves to them.
+    pub(super) fn reach(&self, (start, stop): (usize, usize)) -> bool {
+        let Some((sheet, own)) = self.sheet(self.locale()).zip(self.page()) else {
+            return false;
+        };
+        let (offset, width, height) = self.body.get();
+        let mut lines = Vec::new();
+        (own.0.draw)(&own.1, &mut lines);
+        // What the engine refused is listed above the module's own lines.
+        let above = sheet.lines.len().saturating_sub(lines.len());
+        let rows = |to: usize| count(&sheet.lines[..(above + to).min(sheet.lines.len())], width);
+        let (top, bottom) = (rows(start), rows(stop));
+        let below = offset + usize::from(height);
+        let whole = top >= offset && bottom <= below;
+        if whole || (top <= offset && bottom >= below) {
+            return true;
+        }
+        self.scroll.set(u16::try_from(top).unwrap_or(u16::MAX));
+        false
+    }
+
     fn compose_sheet(&self, l: Locale, compose: &Compose) -> Sheet {
         let mut lines = Vec::new();
         violations(l, &self.refusals, &mut lines);
@@ -749,6 +771,7 @@ impl Operate {
             .wrap(Wrap { trim: false })
             .scroll((u16::try_from(offset).unwrap_or(u16::MAX), 0))
             .render(body, b);
+        self.body.set((offset, body.width, body.height));
         if offset < end {
             line(b, inner, body.bottom() - r.y, T::MoreBelow.text(l), GOLD);
         }

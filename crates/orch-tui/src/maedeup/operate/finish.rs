@@ -316,8 +316,13 @@ fn key(v: &View, code: KeyCode) -> Step {
             }
         }
         (Open::Copy, Char(c @ '1'..='9')) => {
-            match read(v).and_then(|b| copies(&b).into_iter().nth(pick(c))) {
-                Some(text) => Step::Copy(text),
+            let all = read(v).map_or_else(Vec::new, |b| copies(&b));
+            let mut lines = Vec::new();
+            draw(v, &mut lines);
+            // The entries end the page, one line each.
+            let at = lines.len().saturating_sub(all.len()) + pick(c);
+            match all.into_iter().nth(pick(c)) {
+                Some(text) => Step::CopyEntry(text, (at, at + 1)),
                 None => Step::Nothing,
             }
         }

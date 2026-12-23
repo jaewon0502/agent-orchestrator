@@ -198,6 +198,8 @@ pub struct Operate {
     started: Option<String>,
     /// The questions' Esc leads back to the sentence they came from (§25.1).
     at_input: bool,
+    /// The first row of the page that was drawn, and the width and height it was drawn in.
+    body: Cell<(usize, u16, u16)>,
     /// The list of playbooks is open over the blueprint.
     picking: bool,
     scroll: Cell<u16>,
@@ -331,6 +333,7 @@ impl Operate {
             compose: None,
             started: None,
             at_input: false,
+            body: Cell::new((0, 0, 0)),
             picking: false,
             scroll: Cell::new(0),
             cursor: Cell::new(None),
@@ -1454,7 +1457,9 @@ impl Operate {
         match step {
             Step::Nothing => {}
             Step::Tell(text) => self.tell(text),
-            Step::Copy(text) => {
+            Step::Copy(_) if !self.readable(None, now) => {}
+            Step::CopyEntry(_, lines) if !self.readable(Some(lines), now) => {}
+            Step::Copy(text) | Step::CopyEntry(text, _) => {
                 let route = (self.copier)(&text);
                 self.notice = Some(Notice {
                     text: if route == CopyRoute::Manual {
@@ -1513,6 +1518,22 @@ impl Operate {
                 );
             }
         }
+    }
+
+    /// Whether the person can have read what a key would copy. Says why when not. Copying needs
+    /// no engine, so nothing else is asked for.
+    fn readable(&mut self, lines: Option<(usize, usize)>, now: Instant) -> bool {
+        // The text can have taken the place of the one that was read.
+        if !self.painted.get() || now.saturating_duration_since(self.shown_since) < SETTLE {
+            self.tell(T::Changed);
+            return false;
+        }
+        if lines.is_some_and(|lines| !self.reach(lines)) {
+            self.repaint(now);
+            self.tell(T::RowHidden);
+            return false;
+        }
+        true
     }
 
     /// The version of the blueprint on the page.
