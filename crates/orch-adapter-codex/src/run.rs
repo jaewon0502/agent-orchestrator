@@ -5,6 +5,7 @@ use crate::{
     output::Turn,
     rollout::Rollout,
 };
+use orch_harness::{Event, WorkerAdapter};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
 use rustix::process::{
@@ -219,6 +220,36 @@ impl LaunchSpec<'_> {
         stop: Stop,
         observe: impl FnOnce(u32) -> G,
     ) -> Result<Report<UntrustedText>, RunFailure> {
+        let silent = &mut |_: &str| ();
+        self.run_heard(admission, (prompt, silent), timeout, cancel, stop, observe)
+    }
+
+    /// [`Self::run_reserved_controlled`] that also passes on what the worker prints while it
+    /// is still running: the activity line and the log of a card come from it.
+    pub fn run_reserved_live<G>(
+        &self,
+        lease: LoginLease,
+        turn: LiveTurn<'_>,
+        timeout: Duration,
+        cancel: &Cancel,
+        stop: Stop,
+        observe: impl FnOnce(u32) -> G,
+    ) -> Result<Report<UntrustedText>, RunFailure> {
+        let admission = Admission::Standalone(Some(lease));
+        let LiveTurn { prompt, heard } = turn;
+        let tell = &mut |line: &str| heard(line, crate::CodexAdapter.parse_stdout_line(line));
+        self.run_heard(admission, (prompt, tell), timeout, cancel, stop, observe)
+    }
+
+    fn run_heard<G>(
+        &self,
+        admission: Admission<'_>,
+        (prompt, heard): (&str, &mut dyn FnMut(&str)),
+        timeout: Duration,
+        cancel: &Cancel,
+        stop: Stop,
+        observe: impl FnOnce(u32) -> G,
+    ) -> Result<Report<UntrustedText>, RunFailure> {
         let until = deadline(timeout)?;
         until
             .checked_add(stop.interrupt_grace)
@@ -251,7 +282,7 @@ impl LaunchSpec<'_> {
             if data.is_empty() && !eof {
                 launch.check_config()?;
             }
-            turn.feed(data, eof)?;
+            turn.feed_heard(data, eof, heard)?;
             if let Some(id) = turn.thread_id() {
                 rollout.observe(&launch, id, false)?;
             }
@@ -269,6 +300,16 @@ impl LaunchSpec<'_> {
             .map_err(|reason| turn.refusal(reason))?;
         turn.finish(exit.success(), &stderr, rollout)
     }
+}
+
+/// A prompt, and who hears the worker's lines while it runs.
+pub struct LiveTurn<'a> {
+    pub prompt: &'a str,
+    /// Called once for each JSON line the runner accepted, in order and without its line end,
+    /// with what `CodexAdapter` reads in it. A line the runner refuses ends the turn unheard.
+    /// The text is untrusted: scan and sanitize it before it is stored or shown. The call
+    /// holds up the turn's pipes, deadline and cancellation, so it must only hand the line on.
+    pub heard: &'a mut dyn FnMut(&str, Vec<Event>),
 }
 
 fn wrap_turn(
