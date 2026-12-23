@@ -321,6 +321,10 @@ fn key(v: &View, code: KeyCode) -> Step {
                 None => Step::Nothing,
             }
         }
+        // These act on the selected proof or file, which the person may have scrolled past.
+        (Open::Briefing, Enter | Char('o')) | (Open::Diff(None), Enter) if !v.row_shown => {
+            Step::ShowRow
+        }
         (Open::Diff(None), Enter) => match diff(v).and_then(|d| d.files.into_iter().nth(v.row)) {
             Some(file) => Step::Open(format!("{DIFF_FILE}{}", file.path)),
             None => Step::Nothing,
