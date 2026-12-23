@@ -33,13 +33,13 @@ fn valid_relative_path(path: &str) -> bool {
 }
 
 // Read-only views that share the typed query checks below.
-mod history;
+pub(crate) mod history;
 mod insights;
 mod planning;
 pub use history::DiffTarget;
 
 mod autocomplete;
-mod briefing;
+pub(crate) mod briefing;
 mod decisions;
 mod diagnosis;
 mod doctor;
