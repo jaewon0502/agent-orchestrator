@@ -194,6 +194,21 @@ fn diff(v: &View) -> Option<DiffView> {
     history::decode_diff(v.json()?, path)
 }
 
+/// The full text of the open proof.
+fn proof_text(v: &View) -> Option<DisplayText> {
+    serde_json::from_value(v.json()?.clone()).ok()
+}
+
+/// An answer came, but the page can show nothing of it.
+fn unusable(v: &View) -> bool {
+    v.found.is_some()
+        && match opened(v) {
+            Open::Proof(_) => proof_text(v).is_none(),
+            Open::Diff(_) => diff(v).is_none(),
+            _ => read(v).is_none(),
+        }
+}
+
 /// What the engine gave as a command or an address, never the text of a worker or a model
 /// (§26.9). One that would not be copied as it is shown is left out.
 fn copies(b: &Briefing) -> Vec<String> {
@@ -278,10 +293,12 @@ fn key(v: &View, code: KeyCode) -> Step {
     use KeyCode::{Char, Enter};
     let goal_id = v.goal.goal_id.clone();
     let pick = |c: char| (c as usize) - ('1' as usize);
-    if v.failed && code == Char('r') {
+    if code == Char('r') && (v.failed || unusable(v)) {
         return Step::Reload;
     }
     match (opened(v), code) {
+        // Without the briefing the page shows its loss and none of the choices.
+        (Open::Landing, Char(_)) if read(v).is_none() => Step::Nothing,
         (Open::Landing, Char(c @ '1'..='9')) => match (landings(v).get(pick(c)), landing_row(v)) {
             (Some(&target), Some(row)) => {
                 let mut request =
@@ -382,12 +399,9 @@ fn draw(v: &View, out: &mut Lines) -> Focus {
     };
     if let Open::Proof(_) = opened(v) {
         heading(l, T::FullText, out);
-        match v
-            .json()
-            .map(|f| serde_json::from_value::<DisplayText>(f.clone()))
-        {
-            Some(Ok(text)) => block(l, &text, out),
-            _ => out.push(pending(T::TextFailed)),
+        match proof_text(v) {
+            Some(text) => block(l, &text, out),
+            None => out.push(pending(T::TextFailed)),
         }
         return None;
     }
