@@ -270,7 +270,7 @@ pub(crate) fn limits_reached(
             on(o, &off)
                 && (off.credits.contains(&o.limit_owner) || !off.used_up(&o.limit_owner, &o.model))
         });
-        keep_shares(conn, &mut routes, &config.quota, &off, at)?;
+        keep_shares(conn, None, &mut routes, &config.quota, &off, at)?;
         Ok(routes)
     };
     let off = unavailable(conn, now)?;
@@ -316,16 +316,20 @@ pub(crate) fn on_credits(
 /// Leave the workers whose account may take new work, by what was last seen of its limits
 /// (§17.6): one that has reached the person's own share gets none, nor one with a tenth left,
 /// so that judges and merges can go on. The rest come in the order in which the person wants
-/// their limits spent (U17). An account on bought credits has no share left to keep.
+/// their limits spent (U17). An account on bought credits has no share left to keep. The share a
+/// person set for `goal` alone (§25.2 `l`) goes before the one of the settings.
 pub(super) fn keep_shares(
     conn: &Connection,
+    goal: Option<&str>,
     workers: &mut Vec<Offering>,
     policy: &QuotaPolicy,
     off: &Unavailable,
     now: f64,
 ) -> std::result::Result<(), StoreError> {
     let accounts = live::accounts_of(workers);
-    let kept = u8::try_from(policy.human_reserve_pct).unwrap_or(100);
+    let own = goal.map(|g| share_of(conn, g)).transpose()?.flatten();
+    let kept = own.unwrap_or(policy.human_reserve_pct);
+    let kept = u8::try_from(kept).unwrap_or(100);
     let kept = kept.max(if policy.reserve_at_90pct { 10 } else { 0 });
     if kept > 0 {
         let rows = quota::derive_limit_rows(conn, &accounts, now)?;
@@ -343,6 +347,20 @@ pub(super) fn keep_shares(
         workers.sort_by_key(|o| order.iter().position(|a| a.account == o.limit_owner));
     }
     Ok(())
+}
+
+/// The share the person chose on the design of `goal` that they confirmed last.
+fn share_of(conn: &Connection, goal: &str) -> std::result::Result<Option<i64>, StoreError> {
+    if orch_store::user_version(conn)? < 4 {
+        return Ok(None);
+    }
+    // `SELECT (…)` gives one row, NULL when nothing is found.
+    let sql = "SELECT (SELECT CASE json_extract(field_origins_json, \
+               '$.\"contracts.work.limits.preset\"') WHEN 'human' \
+               THEN json_extract(contracts_json, '$.work.limits.human_reserve_pct') END \
+               FROM blueprints WHERE goal_id = ?1 AND confirmed_at IS NOT NULL \
+               ORDER BY version DESC LIMIT 1)";
+    Ok(conn.query_row(sql, [goal], |r| r.get(0))?)
 }
 
 #[cfg(test)]
@@ -524,7 +542,15 @@ r2_image = 'checks:1'
                 ..QuotaPolicy::default()
             };
             let mut workers = listed.to_vec();
-            keep_shares(&db, &mut workers, &policy, &Unavailable::default(), 1.0).unwrap();
+            keep_shares(
+                &db,
+                None,
+                &mut workers,
+                &policy,
+                &Unavailable::default(),
+                1.0,
+            )
+            .unwrap();
             workers.iter().map(|o| o.id.clone()).collect::<String>()
         };
         assert_eq!(order(&[]), "abc");

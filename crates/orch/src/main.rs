@@ -489,7 +489,10 @@ fn maedeup(args: &[OsString]) -> ExitCode {
 fn main() -> ExitCode {
     let args: Vec<_> = env::args_os().skip(1).collect();
     match args.as_slice() {
-        [] => placed(|place| entry::open(&place).emit()),
+        [] => placed(|place| entry::open(&place, None).emit()),
+        // §26.13: for this run only, whatever the setting says.
+        [opt] if opt == "--mouse" => placed(|place| entry::open(&place, Some(true)).emit()),
+        [opt] if opt == "--no-mouse" => placed(|place| entry::open(&place, Some(false)).emit()),
         [command, args @ ..] if command == "maedeup" => maedeup(args),
         [opt] if opt == "--help" || opt == "-h" => {
             println!(

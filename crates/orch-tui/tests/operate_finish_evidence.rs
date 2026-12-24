@@ -223,6 +223,21 @@ fn what_the_engine_leaves_empty_is_not_called_none() {
 }
 
 #[test]
+fn the_checks_the_engine_ran_have_names() {
+    // What the engine sends for a finished goal, and an id that only a design gives.
+    let mut r = briefed("s5_web", |b| {
+        b["trusted_base"]["checks"] =
+            json!(["nonexec", "red_check", "acceptance", "full_test", "lint"]);
+    });
+    let checks = [T::ChangedFiles, T::FailsFirst, T::PinnedTests, T::WholeTest].map(ko);
+    let shown = r.draw();
+    assert_eq!(
+        fact(&shown, T::Checks),
+        format!("{}, lint", checks.join(", "))
+    );
+}
+
+#[test]
 fn empty_parts_of_the_trusted_base_are_not_called_none() {
     let mut r = briefed("s5_web", |b| {
         b["trusted_base"]["checks"] = json!([]);

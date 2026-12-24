@@ -197,6 +197,14 @@ fn event_notice(
                 Level::Info,
             )
         }
+        // A rest after infrastructure failures: the other ways a route goes off are rows.
+        "offering_disabled" if e.payload["until"].is_number() => {
+            return Ok(Some(Notification {
+                title: message(MessageKey::NotifyInfraBreaker, &[]),
+                item_id: String::new(),
+                level: Level::Warn,
+            }));
+        }
         "attempt_finished" if e.payload["outcome"] == "policy_block" => (
             MessageKey::NotifyContentBlock,
             ("card_id", card),
@@ -558,6 +566,18 @@ mod tests {
         let told = due(&mut conn, &policy, &rows, NOW).unwrap();
         assert_eq!(keys(&told), [limits, paid]);
         assert!(due(&mut conn, &policy, &rows, NOW).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_route_that_rests_after_infra_failures_is_told() {
+        let mut conn = db();
+        let policy = AlertsPolicy::default();
+        due(&mut conn, &policy, &[], NOW).unwrap();
+        let why = json!({"reason": "infrastructure failures on several cards", "until": NOW + 9.0});
+        emit(&mut conn, "offering_disabled", ("offering", "a1"), why);
+        let told = due(&mut conn, &policy, &[], NOW).unwrap();
+        assert_eq!(told.len(), 1);
+        assert_eq!(told[0].title.key, MessageKey::NotifyInfraBreaker);
     }
 
     /// The login belongs to the CLI, and each of its routes that runs into it is turned off by

@@ -11,7 +11,7 @@ use super::{
 use crate::{
     link::briefing,
     maedeup::{
-        mapping::{notice, plain},
+        mapping::{check, notice, plain},
         theme::*,
     },
 };
@@ -552,7 +552,7 @@ fn briefing_lines(v: &View, b: &Briefing, out: &mut Lines) -> Focus {
         fact(
             l,
             T::Checks,
-            list(base.checks.iter().cloned(), none),
+            list(base.checks.iter().map(|id| check(l, id)), none),
             TEXT,
             out,
         );

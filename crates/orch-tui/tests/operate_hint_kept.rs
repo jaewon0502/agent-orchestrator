@@ -347,6 +347,8 @@ fn a_typed_hint_stays_when_the_diagnosis_comes_too_late() {
     }
     assert!(r.draw().contains(TYPED), "{}", r.draw());
     assert_eq!(r.asked.times.load(SeqCst), times + 1);
+    // `r` is a letter here.
+    assert!(r.draw().contains(ko(T::OldEnter)), "{}", r.draw());
 
     r.enter();
     assert_eq!(r.screen.notice(), Some(T::Loading));
@@ -358,6 +360,7 @@ fn a_typed_hint_stays_when_the_diagnosis_comes_too_late() {
     r.enter();
     r.until_shown(ko(T::AiHint));
     assert_eq!(r.screen.notice(), None);
+    assert!(!r.draw().contains(ko(T::Old)), "{}", r.draw());
     assert!(r.draw().contains(TYPED), "{}", r.draw());
     assert_eq!(r.sent().len(), requests);
     r.settle();

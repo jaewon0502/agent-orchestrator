@@ -205,15 +205,14 @@ impl Found {
     }
 
     /// The CLIs that fill the roles together, the first of them in the lead. A single model
-    /// does not: nothing could judge its work (§8.4, `ProblemKind::NoCrossVerifier`).
+    /// does too: the person is asked at the first judgement whether it may judge its own work
+    /// (§23.1, §34 question 2).
     fn chosen(&self) -> Option<Vec<(&'static Cli, Option<Models>)>> {
         let all: Vec<_> = CLIS
             .iter()
             .filter_map(|cli| Some((cli, cli.models(self)?)))
             .collect();
-        let (_, models) = all.first()?;
-        let two = all.len() > 1 || models.as_ref().is_none_or(|m| m.second.is_some());
-        two.then_some(all)
+        (!all.is_empty()).then_some(all)
     }
 }
 
@@ -296,7 +295,7 @@ impl Cli {
             ("verify", second, "high"),
             ("chore", chore, "medium"),
         ];
-        if alone {
+        if alone && two {
             all.push(("verify", main, "high"));
         }
         all
@@ -452,9 +451,11 @@ pub fn propose(report: &mut DetectReport, found: &Found) {
         })
         .flatten()
         .collect();
+    let single = alone && !clis.iter().any(|(_, models)| two(models, alone));
     let proposal = &mut report.proposal;
     proposal.judge_diversity = match vendors.len() {
         0 => JudgeDiversity::None,
+        _ if single => JudgeDiversity::SingleModel,
         1 => JudgeDiversity::SameVendorDiffModel,
         _ => JudgeDiversity::CrossVendor,
     };
@@ -476,9 +477,14 @@ pub fn propose(report: &mut DetectReport, found: &Found) {
             MessageKey::OnboardWarnSameVendorJudge | MessageKey::OnboardWarnSingleJudge
         )
     });
-    if proposal.judge_diversity == JudgeDiversity::SameVendorDiffModel {
+    let warning = match proposal.judge_diversity {
+        JudgeDiversity::SameVendorDiffModel => Some(MessageKey::OnboardWarnSameVendorJudge),
+        JudgeDiversity::SingleModel => Some(MessageKey::OnboardWarnSingleJudge),
+        _ => None,
+    };
+    if let Some(key) = warning {
         proposal.warnings.push(MessageRef {
-            key: MessageKey::OnboardWarnSameVendorJudge,
+            key,
             args: BTreeMap::new(),
             text_args: BTreeMap::new(),
         });
@@ -619,6 +625,27 @@ fn source_of(folder: &Path, guard: &FolderGuard) -> Result<(PathBuf, FolderKind,
     }
 }
 
+/// The branch a new repository starts from, `branch` when the folder has it.
+fn start_branch(source: &Path, kind: FolderKind, branch: Option<String>) -> Result<String> {
+    let there = |b: &String| kind != FolderKind::Git || folder::has_branch(source, b);
+    branch.filter(there).ok_or_else(|| {
+        if folder::has_no_commit(source) {
+            InstallError::NoCommit
+        } else {
+            InstallError::NoBranch
+        }
+    })
+}
+
+/// Whether [`register`] can take `folder` as a new repository. Nothing is made.
+///
+/// # Errors
+/// A refused folder, or a repository without a commit or a branch to start from.
+pub fn startable(folder: &Path, guard: &FolderGuard) -> Result<()> {
+    let (source, kind, branch) = source_of(folder, guard)?;
+    start_branch(&source, kind, branch).map(drop)
+}
+
 /// The repository already registered for `folder`. It takes no lock, so it also answers
 /// while a manager runs.
 ///
@@ -734,14 +761,7 @@ pub fn register(
         }
         return Ok(repo.id);
     }
-    let there = |b: &String| kind != FolderKind::Git || folder::has_branch(&source, b);
-    let Some(branch) = branch.filter(there) else {
-        return Err(if folder::has_no_commit(&source) {
-            InstallError::NoCommit
-        } else {
-            InstallError::NoBranch
-        });
-    };
+    let branch = start_branch(&source, kind, branch)?;
     let source_path = source.to_str().ok_or(InstallError::FolderRefused)?;
     // An id is never given out twice, so what a failure below leaves is never reused.
     let id = orch_store::write(&mut conn, |tx| work::issue_id(tx, IdKind::Repo))?;
@@ -1189,6 +1209,41 @@ mod tests {
         Ok(())
     }
 
+    fn two_clis() -> serde_json::Result<DetectReport> {
+        let scenario = include_str!("../../../orch-mock/scenarios/onboard_two_clis.json");
+        let scenario: serde_json::Value = serde_json::from_str(scenario)?;
+        serde_json::from_value(scenario["queries"]["detect"].clone())
+    }
+
+    /// §34 question 2: one model starts too, with the red warning, and each goal asks before it
+    /// judges its own work.
+    #[test]
+    fn a_single_model_fills_every_role_and_says_so() -> Test {
+        let single = |agy, codex| Found {
+            claude: false,
+            agy,
+            codex,
+        };
+        for found in [
+            single(models("gemini-test", None), None),
+            single(None, models("codex-test", None)),
+        ] {
+            let p = place()?;
+            prepare(&p.paths, &p.config).unwrap();
+            write_control(&p.config.join("control"), &found).unwrap();
+            let config = applied(&p);
+            for role in ["plan", "test", "build", "verify", "chore"] {
+                assert_eq!(config.role(role).len(), 1, "{role}");
+            }
+            let mut report = two_clis()?;
+            propose(&mut report, &found);
+            assert_eq!(report.proposal.judge_diversity, JudgeDiversity::SingleModel);
+            let warned = report.proposal.warnings.iter().map(|w| w.key);
+            assert!(warned.eq([MessageKey::OnboardWarnSingleJudge]));
+        }
+        Ok(())
+    }
+
     #[test]
     fn nothing_is_written_when_the_clis_cannot_fill_the_roles() -> Test {
         let p = place()?;
@@ -1197,9 +1252,6 @@ mod tests {
         for (agy, codex) in [
             (None, None),
             (models("", None), None),
-            // One model has nothing that could judge it.
-            (models("gemini-test", None), None),
-            (None, models("codex-test", None)),
             (None, models("a\"\nb", Some("codex-test"))),
         ] {
             let found = Found {
@@ -1275,15 +1327,13 @@ mod tests {
                 false,
                 models("gemini-test", None),
                 None,
-                JudgeDiversity::None,
+                JudgeDiversity::SingleModel,
             ),
+            (false, None, None, JudgeDiversity::None),
         ]
         .map(|(claude, agy, codex, diversity)| (Found { claude, agy, codex }, diversity))
         {
-            let mut report: DetectReport = serde_json::from_str::<serde_json::Value>(include_str!(
-                "../../../orch-mock/scenarios/onboard_two_clis.json"
-            ))
-            .and_then(|s| serde_json::from_value(s["queries"]["detect"].clone()))?;
+            let mut report = two_clis()?;
             propose(&mut report, &found);
             let proposal = &report.proposal;
             assert_eq!(proposal.judge_diversity, diversity);

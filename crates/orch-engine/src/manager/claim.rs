@@ -146,7 +146,14 @@ pub(super) fn release(conn: &mut Connection, cards: &[Card], now: f64) -> Result
         let routed = |off, at| -> Result<bool> {
             let mut workers = config.workers.clone();
             if !pinned {
-                applied::keep_shares(conn, &mut workers, &config.quota, off, at)?;
+                applied::keep_shares(
+                    conn,
+                    Some(&card.goal_id),
+                    &mut workers,
+                    &config.quota,
+                    off,
+                    at,
+                )?;
             }
             let judged =
                 stall::routed(conn, card, &workers, &config.verifiers, &retry, &stops, off)?;
@@ -180,7 +187,14 @@ pub(super) fn choose_workers(
         return Ok(());
     }
     let off = applied::unavailable(conn, now)?;
-    applied::keep_shares(conn, &mut config.workers, &config.quota, &off, now)?;
+    applied::keep_shares(
+        conn,
+        Some(&card.goal_id),
+        &mut config.workers,
+        &config.quota,
+        &off,
+        now,
+    )?;
     if off.credits.is_empty() {
         return Ok(());
     }
