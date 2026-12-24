@@ -1083,16 +1083,31 @@ impl Board {
             let _ = self.publish(conn, facts, now);
             return Ok(lock(&self.gate).finish(req, response));
         }
+        // The row of the missing background jobs offers the step that registers them, no other.
+        let promotes_elsewhere = match &req.params {
+            ActionParams::SettingsPromote { step } => {
+                let row = req.item_id.as_deref();
+                req.target.is_some()
+                    || row.is_some_and(|id| {
+                        id != crate::manager::DAEMON_MISSING || *step != PromoteStep::Daemon
+                    })
+            }
+            _ => false,
+        };
         if matches!(req.params, ActionParams::Resume { .. })
             && !crate::control::resume_request_valid(req)
-            || matches!(req.params, ActionParams::SettingsPromote { .. })
-                && (req.target.is_some() || req.item_id.is_some())
+            || promotes_elsewhere
         {
             let response = crate::control::rejected(
                 req.request_id.clone(),
                 ErrorCode::BadRequest.as_str(),
                 MessageKey::ErrorBadRequest,
             );
+            let _ = self.publish(conn, facts, now);
+            return Ok(lock(&self.gate).finish(req, response));
+        }
+        if matches!(req.params, ActionParams::SettingsPromote { .. }) && self.row_moved(req) {
+            let response = crate::control::stale(req.request_id.clone());
             let _ = self.publish(conn, facts, now);
             return Ok(lock(&self.gate).finish(req, response));
         }
@@ -2915,6 +2930,10 @@ impl Board {
         let Some(platform) = &self.platform else {
             return Ok(refused(req));
         };
+        // The jobs may be back since the person was asked.
+        if self.row_moved(req) {
+            return Ok(crate::control::stale(req.request_id.clone()));
+        }
         if step == PromoteStep::Finish {
             let id = req.request_id.clone();
             let applied =
@@ -2960,6 +2979,16 @@ impl Board {
         Ok(guide(req, platform))
     }
 
+    /// Whether `req` names a row that is not on the screen now as the person saw it.
+    fn row_moved(&self, req: &ActionRequest) -> bool {
+        let Some(id) = &req.item_id else {
+            return false;
+        };
+        let rows = self.decide_now();
+        let row = rows.iter().find(|r| &r.item_id == id);
+        req.expect.item_version.is_none() || row.map(|r| r.version) != req.expect.item_version
+    }
+
     /// The command that logs a CLI in or asks for a value at the person's own terminal, which
     /// the screen steps aside for (§26.13). The manager runs none of it and sees no value.
     fn cred_connect_action(&self, req: &ActionRequest, harness: &str) -> ActionResponse {
@@ -2974,14 +3003,8 @@ impl Board {
         let Some(platform) = &self.platform else {
             return refused(req);
         };
-        if let Some(id) = &req.item_id {
-            let rows = self.decide_now();
-            let row = rows.iter().find(|r| &r.item_id == id);
-            if req.expect.item_version.is_none()
-                || row.map(|r| r.version) != req.expect.item_version
-            {
-                return crate::control::stale(req.request_id.clone());
-            }
+        if self.row_moved(req) {
+            return crate::control::stale(req.request_id.clone());
         }
         let mut hint = message(MessageKey::OnboardSuspendLogin);
         hint.args
@@ -6566,6 +6589,64 @@ mod tests {
             let refused = step(&mut conn, PromoteStep::Finish);
             assert_eq!(code(&refused), Some("conflict"));
             assert!(!steps.iter().any(|s| s.status == Pending));
+        }
+
+        /// §26.4: the row of the missing jobs offers its own action, which names the row. It
+        /// registers the jobs and takes no other step.
+        #[test]
+        fn the_row_of_the_missing_jobs_registers_them() {
+            use crate::platform::promote::tests::{launchctl, platform};
+            let state = tempfile::tempdir().unwrap();
+            let dir = folder(HOSTS, ROUTES);
+            let platform = Arc::new(platform(state.path(), launchctl(true)));
+            let board =
+                Board::reading(dir.path().to_owned(), None).with_platform(Arc::clone(&platform));
+            let mut conn = db();
+            let facts = EngineFacts::new("run-1", NOW);
+            apply_now(&mut conn, &board, dir.path(), &facts, NOW);
+            orch_store::write(&mut conn, |tx| {
+                let notice = orch_store::notices::NewNotice {
+                    key: crate::manager::DAEMON_MISSING,
+                    kind: crate::manager::DAEMON_MISSING,
+                    level: "high",
+                    target_id: None,
+                    text_ko: "",
+                    op: None,
+                    args: None,
+                };
+                orch_store::notices::set(tx, &notice, NOW)
+            })
+            .unwrap();
+            board.publish(&conn, &facts, NOW).unwrap();
+            let row = board.decide_now().pop().expect("a row");
+            assert_eq!(row.kind, orch_contract::TodoKind::DaemonMissing);
+            let ask = |conn: &mut Connection, id: &str, step, version| {
+                let mut req = act(id, ActionParams::SettingsPromote { step });
+                req.item_id = Some(row.item_id.clone());
+                req.expect.item_version = version;
+                board.answer(conn, &facts, &req, 0, NOW).unwrap()
+            };
+            let seen = Some(row.version);
+            let other = ask(&mut conn, "r-1", PromoteStep::Finish, seen);
+            assert_eq!(code(&other), Some("bad_request"));
+            for old in [None, Some(row.version + 1)] {
+                let late = ask(&mut conn, &format!("r-2{old:?}"), PromoteStep::Daemon, old);
+                assert_eq!(late.status, ActionStatus::Stale);
+            }
+            let twice = ["r-3", "r-4"].map(|id| {
+                let asked = ask(&mut conn, id, PromoteStep::Daemon, seen);
+                asked.challenge.expect("a challenge").challenge_id
+            });
+            assert!(!platform.registered());
+            let yes = |conn: &mut Connection, n: usize| {
+                let req = confirm(&format!("r-{n}c"), &twice[n]);
+                board.answer(conn, &facts, &req, 0, NOW + 1.0).unwrap()
+            };
+            assert_eq!(yes(&mut conn, 0).status, ActionStatus::Done);
+            assert!(platform.registered());
+            assert!(board.decide_now().is_empty());
+            // The row went while the second question was open.
+            assert_eq!(yes(&mut conn, 1).status, ActionStatus::Stale);
         }
 
         /// The manager names the command and runs nothing: the person logs in at their own
