@@ -1546,10 +1546,25 @@ impl Operate {
 
     fn send(&mut self, params: P, blueprint: Option<BlueprintRef>, from_draft: bool, now: Instant) {
         if let Some(goal) = &self.goal {
-            let mut request = Request::about(goal, params);
+            let mut request = self.about(goal, params);
             request.expect.blueprint = blueprint;
             self.submit_request(request, from_draft, now);
         }
+    }
+
+    /// A request about the goal. A failure offers its choices on a row of the to-do list too, and
+    /// the link then takes them only with that row, as it was drawn.
+    fn about(&self, goal: &str, params: P) -> Request {
+        let action = params.action();
+        let mut request = Request::about(goal, params);
+        let mut rows = self.snapshot().into_iter().flat_map(|s| &s.todo.decide_now);
+        if let Some(row) = rows.find(|i| {
+            i.target == request.target && i.actions.iter().any(|a| a.action == Some(action))
+        }) {
+            request.item_id = Some(row.item_id.clone());
+            request.expect.item_version = Some(row.version);
+        }
+        request
     }
 
     fn submit_request(&mut self, request: Request, from_draft: bool, now: Instant) {
@@ -1703,7 +1718,7 @@ impl Operate {
 
     fn ask(&mut self, title: T, params: P, now: Instant) {
         if let Some(goal) = &self.goal {
-            self.ask_first(title, None, Request::about(goal, params), now);
+            self.ask_first(title, None, self.about(goal, params), now);
         }
     }
 
