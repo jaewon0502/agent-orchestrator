@@ -1386,6 +1386,40 @@ pub fn enqueue_merge(
     Ok(id)
 }
 
+/// Count the time in the queue of a card's waiting merge from now.
+///
+/// # Errors
+/// A database failure.
+pub fn restart_queued_merge(
+    tx: &Transaction<'_>,
+    card_id: &str,
+    now: f64,
+) -> Result<(), StoreError> {
+    tx.execute(
+        "UPDATE merges SET enqueued_at = ?1, updated_at = ?1 WHERE card_id = ?2 AND status = 'queued'",
+        params![now, card_id],
+    )?;
+    Ok(())
+}
+
+/// The patch id a card was last queued with.
+///
+/// # Errors
+/// A database failure.
+pub fn last_patch_id(
+    conn: &rusqlite::Connection,
+    card_id: &str,
+) -> Result<Option<String>, StoreError> {
+    Ok(conn
+        .query_row(
+            "SELECT patch_id FROM merges WHERE card_id = ? AND patch_id IS NOT NULL \
+             ORDER BY rowid DESC LIMIT 1",
+            [card_id],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
 /// # Errors
 /// A database failure.
 pub fn get_merge(

@@ -1271,6 +1271,9 @@ fn build_summary(inputs: &DiagnosisInputs) -> (MessageRef, MessageRef, MessageRe
         .map(|(idx, a)| (i64::try_from(idx + 1).unwrap_or(i64::MAX), a));
     // True of every hold. For a strike that no other message explains, the log has the reason.
     let on_hold = || {
+        if hold_kind == HoldKind::OneWay {
+            return msg(MessageKey::OneWayWaiting, &[], Vec::new());
+        }
         msg(
             MessageKey::BriefItemUnhold,
             &[("strikes", Scalar::Int(inputs.strikes.max(0)))],

@@ -5,7 +5,7 @@
 //! and fields alone, never from the text beside them.
 use super::{
     P, T,
-    draw::{block, label, labelled},
+    draw::{block, label, labelled, one_way},
     events::{self, Part},
     evidence,
     finish::choice as numbered,
@@ -371,6 +371,14 @@ fn row_params(s: &Snapshot, item: &TodoItem, spec: &ActionSpec) -> Option<P> {
             let step = PromoteStep::Daemon;
             (value("step")? == step.as_str()).then_some(P::SettingsPromote { step })?
         }
+        (TodoKind::OneWayReview | TodoKind::Unhold, ActionKind::OneWayApprove) => {
+            P::OneWayApprove {
+                card_id: card(s, item)?.card_id.clone(),
+            }
+        }
+        (TodoKind::OneWayReview, ActionKind::OneWayHold) => P::OneWayHold {
+            card_id: card(s, item)?.card_id.clone(),
+        },
         (TodoKind::Unhold, ActionKind::HoldAcceptReplan) => P::HoldAcceptReplan {
             card_id: item
                 .premise_report
@@ -410,21 +418,22 @@ pub(super) fn row_step(s: &Snapshot, row: &TodoItem, key: &str) -> Option<Step> 
     }))
 }
 
-/// A diagnosis exists for a held card, except for a hard-to-undo change a person held back.
+/// A diagnosis exists for a held card.
 fn diagnosable(s: &Snapshot, item: &TodoItem) -> bool {
-    item.kind == TodoKind::Unhold
-        && card(s, item)
-            .and_then(|c| c.hold.as_ref())
-            .is_some_and(|h| h.hold_kind != HoldKind::OneWay)
+    item.kind == TodoKind::Unhold && card(s, item).is_some_and(|c| c.hold.is_some())
 }
 
 /// The page a row's lookup opens.
-fn row_page<'a>(v: &View, item: &'a TodoItem, spec: &ActionSpec) -> Option<&'a str> {
+fn row_page(v: &View, item: &TodoItem, spec: &ActionSpec) -> Option<String> {
     match (spec.query.as_deref()?, item.kind) {
-        ("diagnosis", _) if diagnosable(v.snapshot, item) => Some(&item.item_id),
-        ("proof", TodoKind::M1Preview) if v.goal.preview_ready => Some(PREVIEW),
-        ("proof", TodoKind::ProofFailed) if item.proof.is_some() => Some(&item.item_id),
-        ("diff", TodoKind::M1Preview) if v.goal.preview_ready => Some(evidence::DIFF),
+        ("diagnosis", _) if diagnosable(v.snapshot, item) => Some(item.item_id.clone()),
+        ("proof", TodoKind::M1Preview) if v.goal.preview_ready => Some(PREVIEW.into()),
+        ("proof", TodoKind::ProofFailed) if item.proof.is_some() => Some(item.item_id.clone()),
+        ("diff", TodoKind::M1Preview) if v.goal.preview_ready => Some(evidence::DIFF.into()),
+        ("diff", TodoKind::OneWayReview) => {
+            let card = &card(v.snapshot, item)?.card_id;
+            Some(evidence::diff_of(Some(card), None))
+        }
         _ => None,
     }
 }
@@ -765,7 +774,7 @@ fn list_key(v: &View, code: KeyCode) -> Step {
         return Step::Tell(T::Unsupported);
     }
     if let Some(page) = row_page(v, row, spec) {
-        return Step::Open(page.into());
+        return Step::Open(page);
     }
     if let Some(text) = command(spec) {
         return Step::Copy(text.into());
@@ -1114,6 +1123,9 @@ fn draw_list(v: &View, out: &mut Lines) -> Focus {
                 }
                 if let Some(report) = &row.premise_report {
                     premise(l, report, out);
+                }
+                for flag in &row.one_way {
+                    one_way(l, flag, None, out);
                 }
                 for spec in &row.actions {
                     // Beside a choice it would promise that choice and do something else.

@@ -8,8 +8,8 @@ use orch_contract::{
     ApprovalMode, ArenaSpec, ArtifactForm, Blueprint, BlueprintRef, Check, CommonContracts,
     ConfirmInfo, DisplayText, EstimateTier, EtaEstimate, FieldOrigin, FreeDesign, GuardrailKind,
     GuardrailSpec, LandingTarget, LimitPreset, LimitSafety, MessageKey, MessageRef, Milestone,
-    ModelInfo, PlaybookKind, ProofPath, Requirement, Scalar, SkeletonEntry, StateEdge, TextOrigin,
-    Violation,
+    ModelInfo, OneWayFlag, PlaybookKind, ProofPath, Requirement, Scalar, SkeletonEntry, StateEdge,
+    TextOrigin, Violation,
 };
 use orch_store::v4::{self, BlueprintRow};
 use orch_store::{Connection, StoreError};
@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::phase0::drive::COUNTDOWN_S;
-use crate::{hex, playbooks};
+use crate::{hex, oneway, playbooks};
 
 /// Errors raised when validating, storing, or mutating a Phase 0 blueprint.
 #[derive(Debug)]
@@ -392,6 +392,11 @@ pub fn save_blueprint(conn: &mut Connection, bp: &Blueprint) -> Result<Blueprint
         hold_countdown(tx, &stored.goal_id, now)
     })?;
     stored.eta = derive_blueprint_eta(conn)?;
+    stored.one_way = one_way(
+        &stored.contracts,
+        &stored.skeleton,
+        stored.confirmed.as_ref(),
+    );
     Ok(stored)
 }
 
@@ -499,6 +504,11 @@ pub fn confirm_blueprint(
             at: now,
             by: confirmed_by.to_owned(),
         });
+        latest.one_way = one_way(
+            &latest.contracts,
+            &latest.skeleton,
+            latest.confirmed.as_ref(),
+        );
     }
     latest.violations.clear();
     Ok(ConfirmBlueprintOutcome::Confirmed(Box::new(latest)))
@@ -916,6 +926,7 @@ fn row_to_blueprint(
         (None, None) => None,
         _ => return None,
     };
+    let one_way = one_way(&contracts, &skeleton, confirmed.as_ref());
     Some(Blueprint {
         goal_id: row.goal_id.clone(),
         version: row.version,
@@ -944,8 +955,21 @@ fn row_to_blueprint(
         applied_skills,
         requirements: quality.requirements,
         follows_goal,
-        one_way: None,
+        one_way,
     })
+}
+
+/// The hard-to-undo choices of a design. Whoever confirmed the design took them with it.
+fn one_way(
+    contracts: &CommonContracts,
+    skeleton: &[SkeletonEntry],
+    confirmed: Option<&ConfirmInfo>,
+) -> Option<Vec<OneWayFlag>> {
+    let mut flags = oneway::of_design(&contracts.work.zones, skeleton)?;
+    for flag in &mut flags {
+        flag.approval = confirmed.cloned();
+    }
+    Some(flags)
 }
 
 /// How long the whole goal will take, before its cards are known (§25.2).

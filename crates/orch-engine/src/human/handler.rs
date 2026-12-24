@@ -76,6 +76,7 @@ use crate::manager::landing::{
     preview_commit_count as preview_landing_commit_count,
 };
 use crate::manager::nonexec;
+use crate::manager::oneway::{self, Answered};
 use crate::manager::packages::{self, Decided};
 use crate::manager::stall::Stall;
 use crate::manager::undo::{
@@ -1204,6 +1205,14 @@ impl Board {
             let _ = self.publish(conn, facts, now);
             return Ok(lock(&self.gate).finish(req, response));
         }
+        if let Some(card_id) = one_way_card_id(&req.params)
+            && let Some(response) = self
+                .one_way_rejection(conn, req, card_id)
+                .map_err(|()| WireError::new(ErrorCode::Internal))?
+        {
+            let _ = self.publish(conn, facts, now);
+            return Ok(lock(&self.gate).finish(req, response));
+        }
         let has_full_stop =
             crate::control::has_full_stop(conn).map_err(|_| WireError::new(ErrorCode::Internal))?;
         let confirm_label = if let ActionParams::LandingApply {
@@ -1250,6 +1259,12 @@ impl Board {
                 return Ok(lock(&self.gate).finish(req, response));
             }
         }
+        let releases_one_way = match &req.params {
+            ActionParams::OneWayApprove { card_id } => orch_store::read::get_card(conn, card_id)
+                .map_err(|_| WireError::new(ErrorCode::Internal))?
+                .is_some_and(|card| oneway::held(&card)),
+            _ => false,
+        };
         let run = if matches!(req.params, ActionParams::Confirm { .. }) || self.runs(&req.params) {
             let admitted = lock(&self.gate).admit(
                 req,
@@ -1268,7 +1283,7 @@ impl Board {
                                 }
                                 None => SettingChange::Neutral,
                             },
-                            ..ConfirmState::default()
+                            releases_one_way_hold: releases_one_way,
                         },
                         about: repository.filter(|_| accepts),
                     }
@@ -1375,6 +1390,8 @@ impl Board {
             | ActionParams::HoldOpenWorkspace { .. }
             | ActionParams::HoldWorkspaceDone { .. }
             | ActionParams::HoldAskAi { .. }
+            | ActionParams::OneWayApprove { .. }
+            | ActionParams::OneWayHold { .. }
             | ActionParams::HoldRetryGroup { .. }
             | ActionParams::GoalFollowup { .. }
             | ActionParams::GoalSetApprovalMode { .. }
@@ -1439,6 +1456,9 @@ impl Board {
         }
         if let Some(done) = self.hold_action(conn, req, now) {
             return done;
+        }
+        if one_way_card_id(&req.params).is_some() {
+            return one_way_action(conn, req, now).map(|r| (r, Vec::new()));
         }
         if let ActionParams::OfferingEnable { offering_id }
         | ActionParams::OfferingDisable { offering_id } = &req.params
@@ -2152,6 +2172,37 @@ impl Board {
         Ok((!asked).then(|| conflict_response(req)))
     }
 
+    /// The answer of a `one_way_approve` or `one_way_hold` that does nothing: a malformed
+    /// request, or one about a row the person was not shown as it is now (§27.5).
+    fn one_way_rejection(
+        &self,
+        conn: &Connection,
+        req: &ActionRequest,
+        card_id: &str,
+    ) -> Result<Option<ActionResponse>, ()> {
+        let of_row = |kind: TodoKind| {
+            let id = format!("{}:{card_id}", kind.as_str());
+            req.item_id.as_ref() == Some(&id)
+        };
+        let approves = matches!(req.params, ActionParams::OneWayApprove { .. });
+        if parse_canonical_id(card_id, Some(Kind::Card)).is_err()
+            || req.expect.blueprint.is_some()
+            || req.expect.merge_id.is_some()
+            || !(of_row(TodoKind::OneWayReview) || approves && of_row(TodoKind::Unhold))
+            || req
+                .target
+                .as_ref()
+                .is_some_and(|t| t.kind != Kind::Card || t.id != card_id)
+        {
+            return Ok(Some(bad_request_response(req)));
+        }
+        let Some(card) = orch_store::read::get_card(conn, card_id).map_err(drop)? else {
+            return Ok(Some(not_found_response(req)));
+        };
+        let stale = self.row_moved(req) || of_row(TodoKind::Unhold) != oneway::held(&card);
+        Ok(stale.then(|| crate::control::stale(req.request_id.clone())))
+    }
+
     fn single_judge_action(
         &self,
         conn: &mut Connection,
@@ -2575,9 +2626,6 @@ impl Board {
         if card.state != "held" {
             return Ok(Some(crate::control::stale(req.request_id.clone())));
         }
-        if card.hold_kind.as_deref() == Some("one_way") {
-            return Ok(Some(refused(req)));
-        }
         match &req.params {
             ActionParams::HoldRetryRoute { offering_id, .. } => {
                 let row: Option<(String, i64, i64)> = conn
@@ -2876,7 +2924,7 @@ impl Board {
         let Some(card) = orch_store::read::get_card(conn, card_id).map_err(drop)? else {
             return Ok(Ok(HoldActionOutcome::NotFound));
         };
-        if card.state != "held" || card.hold_kind.as_deref() == Some("one_way") {
+        if card.state != "held" {
             return Ok(Ok(HoldActionOutcome::Stale));
         }
         let Some(repo) = orch_store::work::get_repo(conn, &card.repo_id).map_err(drop)? else {
@@ -3045,7 +3093,7 @@ impl Board {
         let Some(card) = orch_store::read::get_card(conn, card_id).map_err(drop)? else {
             return Ok(Finish::Now(Ok(HoldActionOutcome::NotFound)));
         };
-        if card.state != "held" || card.hold_kind.as_deref() == Some("one_way") {
+        if card.state != "held" {
             return Ok(Finish::Now(Ok(HoldActionOutcome::Stale)));
         }
         let opened = orch_store::read::kv_get(conn, &workspace_kv_key(card_id)).map_err(drop)?;
@@ -3770,6 +3818,33 @@ fn is_hold_action(params: &ActionParams) -> bool {
     )
 }
 
+fn one_way_card_id(params: &ActionParams) -> Option<&str> {
+    match params {
+        ActionParams::OneWayApprove { card_id } | ActionParams::OneWayHold { card_id } => {
+            Some(card_id)
+        }
+        _ => None,
+    }
+}
+
+/// `one_way_approve` and `one_way_hold` (§25.5): the person's word on a hard-to-undo change.
+fn one_way_action(
+    conn: &mut Connection,
+    req: &ActionRequest,
+    now: f64,
+) -> Result<ActionResponse, ()> {
+    let answered = match &req.params {
+        ActionParams::OneWayApprove { card_id } => oneway::approve(conn, card_id, now),
+        ActionParams::OneWayHold { card_id } => oneway::hold(conn, card_id, now),
+        _ => return Ok(refused(req)),
+    };
+    Ok(match answered.map_err(drop)? {
+        Answered::Done => done_response(req),
+        Answered::Stale => crate::control::stale(req.request_id.clone()),
+        Answered::NotFound => not_found_response(req),
+    })
+}
+
 fn hold_card_id(params: &ActionParams) -> Option<&str> {
     match params {
         ActionParams::HoldRetryHint { card_id, .. }
@@ -4301,6 +4376,7 @@ fn confirm_label(
             )],
         ),
         ActionParams::HoldSkipCard { .. } => message(MessageKey::ActionHoldSkipCardLabel),
+        ActionParams::OneWayApprove { .. } => message(MessageKey::ActionOneWayApproveLabel),
         ActionParams::SettingsPromote { step } => message(match step {
             PromoteStep::Daemon => MessageKey::OnboardPromoteStepDaemon,
             PromoteStep::SetupToken => MessageKey::OnboardPromoteStepSetupToken,
@@ -5317,24 +5393,30 @@ fn query_diff(
             }
             let mut stmt = ro
                 .prepare(
-                    "SELECT id, base_sha FROM attempts \
-                     WHERE card_id = ?1 AND base_sha != '' \
+                    "SELECT id, base_sha, \
+                            iif(offering_id = 'human' AND outcome = 'succeeded', result_tree, NULL) \
+                     FROM attempts WHERE card_id = ?1 AND base_sha != '' \
                      ORDER BY started_at DESC, rowid DESC",
                 )
                 .map_err(|_| WireError::new(ErrorCode::Internal))?;
             let attempts = stmt
                 .query_map([card_id], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                    ))
                 })
                 .map_err(|_| WireError::new(ErrorCode::Internal))?;
             for item in attempts {
-                let (attempt_id, base_sha) =
+                let (attempt_id, base_sha, own_fix) =
                     item.map_err(|_| WireError::new(ErrorCode::Internal))?;
                 let Ok(checked) = check_attempt_id(&attempt_id) else {
                     continue;
                 };
-                let wip_ref = format!("{WIP_PREFIX}{checked}");
-                match diff_view(&repo_path, &base_sha, &wip_ref, path) {
+                // Only a worker's snapshot has a ref. A person's fix is the tree they handed in.
+                let head = own_fix.unwrap_or_else(|| format!("{WIP_PREFIX}{checked}"));
+                match diff_view(&repo_path, &base_sha, &head, path) {
                     Ok(view) => return Ok(view),
                     Err(DiffError::InvalidRevision(_)) => continue,
                     Err(err) => return Err(map_diff_error(err)),

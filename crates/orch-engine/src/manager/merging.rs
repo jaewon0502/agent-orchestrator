@@ -16,7 +16,7 @@ use super::handoff::{Failed, Handoff, RECHECK};
 use super::holds::{hold, reset_answered, strike};
 use super::ports::{Check, CheckResult};
 use super::proofs::CardProofs;
-use super::{commit, integrity, rules};
+use super::{commit, integrity, oneway, rules};
 use crate::events::Level;
 use crate::gitops::{Canonical, LockError, Run};
 use crate::mergeq::{
@@ -201,6 +201,7 @@ impl Engine<'_> {
             if !self.due(&c.id)
                 || work::get_card_retry(self.conn, &c.id)?.is_some_and(|r| r.not_before > now)
                 || !mergeq::merge_blockers(c, &cards).is_empty()
+                || oneway::asks(self.conn, &c.goal_id, &c.id)?.is_some()
             {
                 continue;
             }
@@ -406,6 +407,15 @@ impl Engine<'_> {
                 return Ok(true);
             }
             _ => {}
+        }
+        // Main moved, so what merges is not the change that was classified (§25.5).
+        if cand.main_old != a.base_sha && c.spec.kind != CardKind::Test && !cand.empty() {
+            let flags = oneway::of_change(self.git, &from, tree, strip)?;
+            write(self.conn, |tx| oneway::store(tx, &a.id, flags))?;
+            if oneway::asks(self.conn, &c.goal_id, &c.id)?.is_some() {
+                write(self.conn, |tx| state(tx, c, "queued", now))?;
+                return Ok(false);
+            }
         }
         let candidate = if let Some(id) = reuse
             .verdict_id
@@ -665,6 +675,8 @@ impl Engine<'_> {
             || self.interrupted()
             || crate::control::paused(self.conn)?
             || self.pump.as_ref().is_some_and(|pump| pump.needs_main())
+            // The person took the goal out of Auto meanwhile.
+            || oneway::asks(self.conn, &c.goal_id, &c.id)?.is_some()
         {
             write(self.conn, |tx| state(tx, c, "queued", now))?;
             return Ok(false);

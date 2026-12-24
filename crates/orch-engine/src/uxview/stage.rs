@@ -56,6 +56,12 @@ pub(super) fn step(
     Ok(Some((verb, message(key, &[]))))
 }
 
+/// A card that passed its gates and waits for a person's word (§25.5).
+pub(super) fn asked() -> (ActivityVerb, MessageRef) {
+    let stage = message(MessageKey::OneWayWaiting, &[]);
+    (ActivityVerb::Idle, stage)
+}
+
 fn int(n: usize) -> Scalar {
     Scalar::Int(i64::try_from(n).unwrap_or(i64::MAX))
 }

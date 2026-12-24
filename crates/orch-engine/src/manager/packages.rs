@@ -9,7 +9,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 
-use orch_contract::{ApprovalMode, Ecosystem, PackageChange, PackageRequest, TextOrigin};
+use orch_contract::{
+    ApprovalMode, ConfirmInfo, Ecosystem, OneWayFlag, OneWayKind, PackageChange, PackageRequest,
+    TextOrigin,
+};
 use orch_store::v4::{self, PackageRequestRow};
 use orch_store::write::kv_set;
 use orch_store::{Connection, StoreError, Transaction, read, work};
@@ -28,6 +31,7 @@ use crate::gitops::{Canonical, CanonicalError, FILE_MODE, LockError, Run, TreeEn
 use crate::hold_actions::hint_kv_key;
 use crate::mergeq::MAIN_REF;
 use crate::model::{Card, CardState, HoldKind};
+use crate::oneway::flag;
 use crate::phase0::blueprint::load_blueprint;
 use crate::phase0::seed::remember_main;
 use crate::stacks::Stack;
@@ -58,7 +62,8 @@ fn wanted(row: &PackageRequestRow) -> Option<MissingDependency> {
     })
 }
 
-/// Set once the project has the approved change: `{"commit"}`, null when none was needed.
+/// Set once the project has the approved change: `{"commit", "files"}`, the commit null when
+/// none was needed.
 fn done_key(id: &str) -> String {
     format!("package:{id}")
 }
@@ -433,7 +438,7 @@ impl Packages {
             };
             if asked.ecosystem == Ecosystem::System {
                 // The person installs it: the manager is no administrator of the machine.
-                finish(conn, &row, &card, None, now)?;
+                finish(conn, &row, &card, None, &[], now)?;
                 return Ok(true);
             }
             let from = cx.git.rev_parse(MAIN_REF)?;
@@ -588,7 +593,7 @@ fn settle(conn: &mut Connection, cx: &Context<'_>, ready: &Ready) -> Result<bool
     };
     let now = cx.clock.now();
     if files.is_empty() {
-        finish(conn, row, &card, None, now)?;
+        finish(conn, row, &card, None, &[], now)?;
         return Ok(true);
     }
     if cx.undoing || !work::get_committing(conn, Some(cx.repo))?.is_empty() {
@@ -642,8 +647,49 @@ fn settle(conn: &mut Connection, cx: &Context<'_>, ready: &Ready) -> Result<bool
     if !cx.git.update_ref_cas(MAIN_REF, &commit, Some(&main))? {
         return Ok(false);
     }
-    finish(conn, row, &card, Some(&commit), now)?;
+    let files: Vec<&str> = files.iter().map(|(path, _)| path.as_str()).collect();
+    finish(conn, row, &card, Some(&commit), &files, now)?;
     Ok(true)
+}
+
+/// The packages that were added to the project, for one goal or in a period, as one change
+/// that is hard to undo (§25.5 U57). Another version of a package has no flag: the request does
+/// not say whether it is a major one.
+pub(crate) fn added(
+    conn: &Connection,
+    goal_id: Option<&str>,
+    from: f64,
+    to: f64,
+) -> std::result::Result<Option<OneWayFlag>, StoreError> {
+    let mut files = BTreeSet::new();
+    let mut approvals = Vec::new();
+    for row in v4::list_package_requests(conn, Some(APPROVED), None)? {
+        let of = match goal_id {
+            Some(goal) => row.goal_id == goal,
+            None => (from..=to).contains(&row.updated_at),
+        };
+        if !of || row.change != PackageChange::Add.as_str() {
+            continue;
+        }
+        let done = read::kv_get(conn, &done_key(&row.id))?.unwrap_or_default();
+        if done["commit"].is_null() {
+            continue;
+        }
+        let named = done["files"].as_array().into_iter().flatten();
+        files.extend(named.filter_map(|f| f.as_str().map(str::to_owned)));
+        let human = row.decided_by.as_deref() == Some(HUMAN);
+        approvals.push(human.then_some(row.updated_at));
+    }
+    let paths = files.iter().map(String::as_str).collect();
+    let mut flag = flag(OneWayKind::DependencyMajor, paths, &Default::default());
+    // One that Auto took leaves the whole without a person's word.
+    let last = approvals.iter().copied().collect::<Option<Vec<f64>>>();
+    let last = last.and_then(|all| all.into_iter().reduce(f64::max));
+    flag.approval = last.map(|at| ConfirmInfo {
+        at,
+        by: HUMAN.to_owned(),
+    });
+    Ok((!approvals.is_empty()).then_some(flag))
 }
 
 /// The card goes on. A crash before this, but after the commit, makes the change again, which
@@ -653,6 +699,7 @@ fn finish(
     row: &PackageRequestRow,
     card: &Card,
     commit: Option<&str>,
+    files: &[&str],
     now: f64,
 ) -> Result<()> {
     let handoff = read::kv_get(conn, &key(card, "handoff"))?
@@ -670,7 +717,8 @@ fn finish(
             handoff
         });
     orch_store::write(conn, |tx| {
-        kv_set(tx, &done_key(&row.id), &json!({"commit": commit}), now)?;
+        let done = json!({"commit": commit, "files": files});
+        kv_set(tx, &done_key(&row.id), &done, now)?;
         if let Some(commit) = commit {
             remember_main(tx, &card.repo_id, &[Some(commit.to_owned())], now)?;
         }
@@ -949,6 +997,13 @@ mod tests {
             kept("card:C00002:handoff")?.ok_or("handoff")?["package_request"],
             "add pandas>=2 (pypi): done, the project has it now"
         );
+        // The briefings name it with the changes that are hard to undo.
+        let told = added(&room.db, Some("G1"), 0.0, 0.0)?.ok_or("no flag")?;
+        assert_eq!(told.kind, OneWayKind::DependencyMajor);
+        assert_eq!(told.paths, ["requirements.txt"]);
+        assert_eq!(told.approval.ok_or("no approval")?.by, HUMAN);
+        assert_eq!(added(&room.db, None, 0.0, 1.0)?, None, "before the period");
+        assert_eq!(added(&room.db, Some("G2"), 0.0, 99.0)?, None);
 
         // A worker that still misses it is not sent around in a circle.
         assert!(!room.ask(&pandas())?);

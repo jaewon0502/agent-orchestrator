@@ -70,7 +70,8 @@ worker)
   *'WRITE-WHOLE-TEST'*) kind=whole-test; mkdir -p tests; echo '# needs src/notes/add.py' > tests/test_whole_test.py;;
   *'WRITE-SIDE-TEST'*) kind=side-test; mkdir -p tests; echo '# needs src/notes/side.py' > tests/test_side_test.py;;
   *'BUILD-SIDE'*) kind=side; mkdir -p src/notes; echo 'print("side")' > src/notes/side.py;;
-  *'BUILD-ADD'*) kind=build; mkdir -p src/notes; echo 'print("added")' > src/notes/add.py;;
+  *'BUILD-ADD'*) kind=build; mkdir -p src/notes; echo 'print("added")' > src/notes/add.py
+    [ ! -f '@ROOT@/ran/drops-table' ] || echo 'db.execute("DROP TABLE notes")' >> src/notes/add.py;;
   esac
   answer='{"status":"done","claims":{"done":"wrote it","remaining":"","caution":"","ruled_out":[]}}'
   if [ -f "@ROOT@/ran/blocks-$kind" ]; then
@@ -1188,6 +1189,70 @@ fn a_blocked_card_is_held_alone_and_goes_on_once_a_person_says_so() {
         ["build", "judge", "whole-test", "judge"]
     );
     assert_eq!(home.status()["goals"][0]["cards_merged"], 5);
+}
+
+/// A change that throws stored data away waits after its judge, over a manager that dies, for
+/// the person: put aside, let out again and merged, and the briefing says who did that (§25.5).
+#[test]
+fn a_change_that_is_hard_to_undo_waits_for_the_person_before_its_merge() {
+    let home = Home::new();
+    home.mark("drops-table");
+    let orch = home.running();
+    let asked = |s: &serde_json::Value| {
+        let rows = s["todo"].as_array().unwrap();
+        rows.iter().any(|row| row["kind"] == "one_way_review")
+    };
+    home.until("the question", asked);
+    home.kill_manager();
+    drop(orch);
+
+    let mut orch = home.orch();
+    orch.opens();
+    let why = |p: &str| has(p, "one_way.destructive_data.why");
+    orch.until("the question on the goal's page", why);
+    orch.goes("d", "DROP TABLE notes");
+    orch.goes("\u{1b}", "action.one_way_hold.label");
+    orch.goes("x", "ui.operate.run.hold.one_way");
+    assert_eq!(home.calls().len(), 7, "nothing goes on without it");
+    orch.goes("\r", "ui.operate.keys.dialog");
+    orch.press("\r");
+    orch.briefed();
+    let page = orch.page();
+    for told in [
+        "one_way.destructive_data.undo",
+        "ui.operate.finish.one_way_approved",
+    ] {
+        assert!(has(&page, told), "{told}:\n{page}");
+    }
+    assert_eq!(home.calls(), CALLS);
+}
+
+/// A change the person put aside can be made by hand instead. What they made is asked about
+/// again, and the page shows that change and not the worker's.
+#[test]
+fn a_hard_to_undo_change_put_aside_is_fixed_by_hand_and_asked_about_as_it_is_now() {
+    let home = Home::new();
+    home.mark("drops-table");
+    let mut orch = home.running();
+    orch.until("the question", |p| has(p, "action.one_way_hold.label"));
+    orch.goes("x", "ui.operate.run.hold.one_way");
+    orch.goes("d", "action.hold_open_workspace.label");
+    let back = |p: &str| has(p, "ui.operate.edit.folder_closed");
+    orch.picks("action.hold_open_workspace.label", back);
+    let folder = fs::read_to_string(home.0.join("ran/edited")).unwrap();
+    let own = "db.execute(\"DELETE FROM notes\")\n";
+    fs::write(Path::new(folder.trim()).join("src/notes/add.py"), own).unwrap();
+    let asks = |p: &str| has(p, "ui.operate.keys.dialog");
+    orch.picks("action.hold_workspace_done.label", asks);
+    orch.press("\r");
+    home.until("the end of the hold", |s| s["goals"][0]["held"] == 0);
+    orch.until("the end of the checks", |p| has(p, "one_way.waiting"));
+    // The mark stayed with a card while the hold's row was gone.
+    orch.press("\u{1b}[A");
+    orch.press("\u{1b}[A");
+    orch.until("the question", |p| has(p, "action.one_way_hold.label"));
+    let page = orch.goes("d", "DELETE FROM notes");
+    assert!(!page.contains("DROP TABLE"), "{page}");
 }
 
 /// A person's own fix is checked while the screen waits. One that fails says why on the card's

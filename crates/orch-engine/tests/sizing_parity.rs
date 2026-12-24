@@ -86,6 +86,7 @@ impl Ko {
         match l {
             SensitiveLabel::Protected(r) => format!("보호 파일({})", self.reason[*r]),
             SensitiveLabel::Class(c) => self.sensitive[c.as_str()].clone(),
+            SensitiveLabel::OneWay(kind) => unreachable!("not in the reference: {kind:?}"),
         }
     }
 

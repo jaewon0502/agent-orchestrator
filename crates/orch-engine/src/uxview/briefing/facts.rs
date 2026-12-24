@@ -8,8 +8,8 @@ use orch_contract::ids::Kind;
 use orch_contract::{
     BriefItem, BriefItemKind, BriefStats, Briefing, ChangeSize, CliBlock, DisplayText, JudgeNote,
     LimitDelta, MessageKey, MessageRef, ModelConfidence, ModelInfo, ModelPair, ModelUsage,
-    NoteSeverity, OutputBlock, ProofArtifact, ProofBundle, ProofKind, ProofPath, Scalar,
-    SpecAmendment, TargetRef, TextOrigin, TodoKind, TrustedBase, WebBlock,
+    NoteSeverity, OneWayFlag, OutputBlock, ProofArtifact, ProofBundle, ProofKind, ProofPath,
+    Scalar, SpecAmendment, TargetRef, TextOrigin, TodoKind, TrustedBase, WebBlock,
 };
 use orch_store::read::{CardRow, GoalRow};
 use orch_store::{Connection, StoreError, read, v4};
@@ -19,7 +19,7 @@ use serde_json::Value;
 use crate::diff::diff_stats;
 use crate::gitops::Canonical;
 use crate::manager::live::READING_HOLDS_S;
-use crate::manager::nonexec;
+use crate::manager::{nonexec, oneway, packages};
 use crate::model::CardKind;
 use crate::pasted;
 use crate::phase0::gate;
@@ -383,6 +383,35 @@ pub(super) fn paid(
         (goal_id, from, to),
         |r| r.get(0),
     )?)
+}
+
+/// The hard-to-undo parts of the changes that are on main (§25.6): those of one goal, or with
+/// no goal those merged in the period. A change that was undone since is none.
+pub(super) fn one_way(
+    conn: &Connection,
+    goal_id: Option<&str>,
+    from: f64,
+    to: f64,
+) -> Result<Vec<OneWayFlag>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT c.id FROM cards c WHERE c.state = 'merged' AND (?1 IS NULL OR c.goal_id = ?1) \
+           AND (?1 IS NOT NULL OR EXISTS (SELECT 1 FROM merges m WHERE m.card_id = c.id \
+                AND m.status = 'merged' AND m.revert_of IS NULL \
+                AND COALESCE(m.merged_at, m.updated_at) BETWEEN ?2 AND ?3)) ORDER BY c.id",
+    )?;
+    let cards = stmt
+        .query_map((goal_id, from, to), |r| r.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut flags: Vec<_> = packages::added(conn, goal_id, from, to)?
+        .into_iter()
+        .collect();
+    for card in cards {
+        flags.extend(oneway::of_card(conn, &card)?);
+    }
+    // Stable: the cards of one kind keep their order.
+    flags.sort_by_key(|f| f.kind);
+    flags.truncate(OneWayFlag::LIST_MAX);
+    Ok(flags)
 }
 
 /// What changed on the way from what was asked (§25.6): the held cards a person edited, skipped

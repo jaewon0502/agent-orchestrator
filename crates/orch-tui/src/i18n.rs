@@ -295,6 +295,7 @@ screen_text! {
     WithinNoise = "finish.metric.within",
     BeyondNoise = "finish.metric.beyond",
     OneWayChanges = "finish.one_way",
+    OneWayApproved = "finish.one_way_approved",
     Results = "finish.results",
     CardsDone = "finish.cards",
     ChecksPassed = "finish.checks_passed",
