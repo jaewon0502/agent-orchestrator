@@ -1117,6 +1117,10 @@ fn refused_fix(l: Locale, row: &TodoItem) -> Option<String> {
         "changed" | "stopped" => Some(MessageKey::ErrorConflict),
         "git_error" => Some(MessageKey::PrepareDetailGitError),
         "internal" => Some(MessageKey::ErrorInternal),
+        "no_changes" => {
+            args.insert("count".to_owned(), Scalar::Int(0));
+            Some(MessageKey::SizeFiles)
+        }
         _ => why.strip_prefix("check_failed:").map(|id| {
             args.insert("check_id".to_owned(), Scalar::Str(id.to_owned()));
             MessageKey::PrepareDetailCheckFailed
