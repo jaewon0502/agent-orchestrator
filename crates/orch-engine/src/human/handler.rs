@@ -1441,12 +1441,9 @@ impl Board {
             ActionParams::Phase0QuestionsDone {} => {
                 Some(phase0_questions_done_action(conn, req, now))
             }
-            ActionParams::Phase0Cancel {} => Some(phase0_cancel_action(
-                conn,
-                req,
-                &["intake", "questioning"],
-                now,
-            )),
+            ActionParams::Phase0Cancel {} => {
+                Some(self.phase0_cancel_action(conn, req, &["intake", "questioning"], now))
+            }
             ActionParams::BlueprintConfirm {} => Some(blueprint_confirm_action(conn, req, now)),
             ActionParams::BlueprintSet { field, value } => {
                 Some(blueprint_change(conn, req, |conn, goal_id, shown| {
@@ -1462,18 +1459,7 @@ impl Board {
             ActionParams::BlueprintRevise { text } => {
                 Some(blueprint_revise_action(conn, req, text, now))
             }
-            ActionParams::BlueprintExport {} => Some(blueprint_export_action(conn, req)),
-            ActionParams::BlueprintReplace {
-                base_version,
-                toml,
-                markdown,
-            } => Some(blueprint_replace_action(
-                conn,
-                req,
-                (*base_version, toml, markdown),
-                now,
-            )),
-            ActionParams::BlueprintCancel {} => Some(blueprint_cancel_action(conn, req, now)),
+            ActionParams::BlueprintCancel {} => Some(self.blueprint_cancel_action(conn, req, now)),
             ActionParams::PrepareFixAuto {} => Some(phase0_step_action(
                 conn,
                 req,
@@ -1496,7 +1482,7 @@ impl Board {
                 Some(prepare_back_to_blueprint_action(conn, req, now))
             }
             ActionParams::PrepareCancel {} => {
-                Some(phase0_cancel_action(conn, req, &["prep_failed"], now))
+                Some(self.phase0_cancel_action(conn, req, &["prep_failed"], now))
             }
             ActionParams::ProofRerun { bundle_id } => {
                 Some(failed_proof_action(conn, req, bundle_id, |tx, bundle| {
@@ -2274,6 +2260,85 @@ impl Board {
         } else {
             Ok(std::env::current_dir().map_err(drop)?.join(root))
         }
+    }
+
+    fn phase0_cancel_action(
+        &self,
+        conn: &mut Connection,
+        req: &ActionRequest,
+        allowed_phases: &[&str],
+        now: f64,
+    ) -> Result<ActionResponse, ()> {
+        match resolve_phase0_goal(conn, req, allowed_phases, false)? {
+            Ok(goal_id) => self.cancel_goal(conn, req, goal_id, now),
+            Err(resp) => Ok(resp),
+        }
+    }
+
+    fn blueprint_cancel_action(
+        &self,
+        conn: &mut Connection,
+        req: &ActionRequest,
+        now: f64,
+    ) -> Result<ActionResponse, ()> {
+        match blueprint_cancel_preflight(conn, req)? {
+            Ok(goal_id) => self.cancel_goal(conn, req, goal_id, now),
+            Err(resp) => Ok(resp),
+        }
+    }
+
+    fn cancel_goal(
+        &self,
+        conn: &mut Connection,
+        req: &ActionRequest,
+        goal_id: String,
+        now: f64,
+    ) -> Result<ActionResponse, ()> {
+        match cancel_session(conn, &goal_id, now) {
+            Ok(()) => {
+                // The goal is cancelled whether or not this works: the next preparation goes on
+                // from whatever `main` it finds.
+                let _ = self.empty_unused_canonical(conn, &goal_id);
+                Ok(done_with_goal_effect(req, goal_id))
+            }
+            Err(err) => map_session_error(req, err),
+        }
+    }
+
+    /// A cancelled preparation leaves nothing in the canonical repository when only it used
+    /// that (§25.3). The person's folder is not touched.
+    fn empty_unused_canonical(&self, conn: &Connection, goal_id: &str) -> Result<(), ()> {
+        let goal = orch_store::read::get_goal(conn, goal_id)
+            .map_err(drop)?
+            .ok_or(())?;
+        let repo = orch_store::work::get_repo(conn, &goal.repo_id)
+            .map_err(drop)?
+            .ok_or(())?;
+        let used: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM goals WHERE repo_id = ?1 AND phase NOT IN \
+                 ('intake', 'questioning', 'blueprint', 'cancelled')) \
+                 OR EXISTS(SELECT 1 FROM attempts JOIN cards ON cards.id = attempts.card_id \
+                 WHERE cards.repo_id = ?1)",
+                [&repo.id],
+                |r| r.get(0),
+            )
+            .map_err(drop)?;
+        let root = self.resolve_abs_state_root(conn)?;
+        let path = Path::new(&repo.canonical_path)
+            .canonicalize()
+            .map_err(drop)?;
+        let own = root.join("repos").canonicalize().map_err(drop)?;
+        if used || path.parent() != Some(&own) {
+            return Ok(());
+        }
+        let git = Git::new(&root.join("gitconfig"), GitOptions::default()).map_err(drop)?;
+        let canonical = Canonical::new(git, &path);
+        let _lock = canonical.lock(Duration::from_secs(1)).map_err(drop)?;
+        if !canonical.list_refs("refs").map_err(drop)?.is_empty() {
+            canonical.empty().map_err(drop)?;
+        }
+        Ok(())
     }
 
     fn open_human_workspace(
@@ -3603,22 +3668,6 @@ fn phase0_questions_done_action(
     }
 }
 
-fn phase0_cancel_action(
-    conn: &mut Connection,
-    req: &ActionRequest,
-    allowed_phases: &[&str],
-    now: f64,
-) -> Result<ActionResponse, ()> {
-    let goal_id = match resolve_phase0_goal(conn, req, allowed_phases, false)? {
-        Ok(gid) => gid,
-        Err(resp) => return Ok(resp),
-    };
-    match cancel_session(conn, &goal_id, now) {
-        Ok(()) => Ok(done_with_goal_effect(req, goal_id)),
-        Err(err) => map_session_error(req, err),
-    }
-}
-
 fn blueprint_confirm_action(
     conn: &mut Connection,
     req: &ActionRequest,
@@ -3977,21 +4026,6 @@ fn blueprint_change(
         Ok(UpdateBlueprintOutcome::Stale) => Ok(crate::control::stale(req.request_id.clone())),
         Ok(UpdateBlueprintOutcome::NotFound) => Ok(not_found_response(req)),
         Err(err) => map_blueprint_error(req, err),
-    }
-}
-
-fn blueprint_cancel_action(
-    conn: &mut Connection,
-    req: &ActionRequest,
-    now: f64,
-) -> Result<ActionResponse, ()> {
-    let goal_id = match blueprint_cancel_preflight(conn, req)? {
-        Ok(gid) => gid,
-        Err(resp) => return Ok(resp),
-    };
-    match cancel_session(conn, &goal_id, now) {
-        Ok(()) => Ok(done_with_goal_effect(req, goal_id)),
-        Err(err) => map_session_error(req, err),
     }
 }
 

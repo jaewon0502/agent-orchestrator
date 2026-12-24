@@ -1220,6 +1220,92 @@ fn a_failed_baseline_offers_the_repair_which_makes_a_new_design() -> Test {
     Ok(())
 }
 
+impl Room {
+    fn source(&self) -> Test<PathBuf> {
+        let source: String = self
+            .db
+            .query_row("SELECT source_path FROM repos", [], |r| r.get(0))?;
+        Ok(source.into())
+    }
+
+    /// Make the person's folder a repository that holds `notes.txt`.
+    fn over_a_repository(self) -> Test<Self> {
+        let source = self.source()?;
+        let git = |args: &[&str]| -> Test {
+            let done = std::process::Command::new("git")
+                .args(["-c", "user.name=Ana", "-c", "user.email=ana@home"])
+                .args(args)
+                .current_dir(&source)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .output()?;
+            assert!(done.status.success(), "{args:?}");
+            Ok(())
+        };
+        fs::write(source.join("notes.txt"), "mine\n")?;
+        git(&["init", "-q", "-b", "main"])?;
+        git(&["add", "-A"])?;
+        git(&["commit", "-q", "-m", "mine"])?;
+        self.db.execute(
+            "UPDATE phase0_sessions SET folder_json = json_set(folder_json, '$.kind', 'git')",
+            [],
+        )?;
+        Ok(self)
+    }
+
+    /// Confirm the design over that repository, whose baseline check fails.
+    fn failed_over_a_repository() -> Test<Self> {
+        let mut room = Self::new(ApprovalMode::ReviewImportant)?.over_a_repository()?;
+        let script = Script::new(&[NO_QUESTIONS, &design("Notes")]);
+        run_until_settled(&room, &script);
+        room.python_exits(1)?;
+        room.confirm();
+        run_until_settled(&room, &script);
+        assert_eq!(room.phase(), GoalPhase::PrepFailed);
+        Ok(room)
+    }
+}
+
+#[test]
+fn a_cancelled_preparation_leaves_nothing_in_a_canonical_repository_only_it_used() -> Test {
+    let mut room = Room::failed_over_a_repository()?;
+    room.db
+        .execute("UPDATE goals SET phase = 'cancelled' WHERE id = 'G1'", [])?;
+    let git = crate::manager::runtime::registered(&room.paths, &room.db, "R1")?;
+    assert!(main_tree(&git).is_some(), "the preparation fetched it");
+
+    let cancel = ActionParams::PrepareCancel {};
+    let done = room.answer("c-1", TodoKind::PrepFailed, cancel);
+    assert_eq!(done.status, ActionStatus::Done);
+    assert_eq!(room.phase(), GoalPhase::Cancelled);
+    assert!(git.list_refs("refs")?.is_empty());
+    let objects = git.run(&["count-objects", "-v"], crate::gitops::Run::default())?;
+    let objects = String::from_utf8(objects.stdout)?;
+    assert!(
+        objects.contains("count: 0\n") && objects.contains("in-pack: 0\n"),
+        "{objects}"
+    );
+    // The repository is still the registered one, and the person's folder is as it was.
+    crate::manager::runtime::registered(&room.paths, &room.db, "R1")?;
+    let source = room.source()?;
+    assert_eq!(fs::read_to_string(source.join("notes.txt"))?, "mine\n");
+    assert!(crate::phase0::folder::has_branch(&source, "main"));
+    Ok(())
+}
+
+#[test]
+fn a_cancelled_preparation_keeps_the_main_another_goal_uses() -> Test {
+    let mut room = Room::failed_over_a_repository()?;
+    // The fixture's G1 ran in this repository.
+    let git = crate::manager::runtime::registered(&room.paths, &room.db, "R1")?;
+    let main = main_tree(&git);
+    let cancel = ActionParams::PrepareCancel {};
+    let done = room.answer("c-1", TodoKind::PrepFailed, cancel);
+    assert_eq!(done.status, ActionStatus::Done);
+    assert!(main.is_some());
+    assert_eq!(main_tree(&git), main);
+    Ok(())
+}
+
 #[test]
 fn a_cancelled_goal_ends_its_call_and_drops_the_answer() -> Test {
     let mut room = Room::new(ApprovalMode::ReviewImportant)?;
@@ -2030,13 +2116,18 @@ impl Room {
     }
 
     fn decide(&mut self, id: &str, params: ActionParams) -> ActionResponse {
+        self.answer(id, TodoKind::ProofFailed, params)
+    }
+
+    /// Answer the goal's `row`.
+    fn answer(&mut self, id: &str, row: TodoKind, params: ActionParams) -> ActionResponse {
         let board = Board::new();
         let facts = EngineFacts::new("run", 1.0);
         let now = self.clock.now();
         let req = ActionRequest {
             request_id: id.into(),
             action: params.action(),
-            item_id: Some(format!("proof_failed:{}", self.goal)),
+            item_id: Some(format!("{}:{}", row.as_str(), self.goal)),
             target: orch_contract::TargetRef::new(orch_contract::ids::Kind::Goal, &self.goal).ok(),
             params,
             expect: Expect {

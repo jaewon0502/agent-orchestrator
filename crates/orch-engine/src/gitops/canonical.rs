@@ -777,6 +777,26 @@ impl Canonical {
         Ok(())
     }
 
+    /// Deletes every ref, their history and every object, so that the repository is as
+    /// [`Git::init_canonical`] made it. Its config and its integrity baseline stay. Caller
+    /// holds the lock and knows that nothing uses the repository.
+    ///
+    /// # Errors
+    /// Git failed. What is left is still a usable repository.
+    pub fn empty(&self) -> Result<()> {
+        for r in self.list_refs("refs")?.keys() {
+            self.delete_ref(r, None)?;
+        }
+        let slow = Run {
+            timeout: Some(SLOW_TIMEOUT),
+            ..Run::default()
+        };
+        self.run(&["reflog", "expire", "--expire=now", "--all"], slow.clone())?;
+        // `-a` drops the packs a fetch left, which `reclaim` alone would keep.
+        self.run(&["repack", "-a", "-d", "-q"], slow)?;
+        self.reclaim(&[], "now")
+    }
+
     /// `{ref name: object id}` for refs equal to or under `prefix`.
     ///
     /// # Errors
