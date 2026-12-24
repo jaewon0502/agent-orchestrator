@@ -1,5 +1,5 @@
 {
-  "about": "One model connected and a card that waits for its judge: the row of the goal offers a second CLI and, with an ordinary Enter, to let the one model judge this goal. After that the goal row says who accepted it and when, the card is judged and the red badge stays, since nothing changed for other goals; landing on main is still refused with a reason of its own (DESIGN.md §23.1, §27.3, §27.5 goal_accept_single_judge).",
+  "about": "One model connected and a card that waits for its judge: the row of the goal offers a second CLI and, with an ordinary Enter, to let the one model judge this goal. After that the goal row says who accepted it and when, the card is judged and the red badge stays, since nothing changed for other goals; landing on main or as a draft PR is still refused with a reason of its own (DESIGN.md §23.1, §27.3, §27.5 goal_accept_single_judge).",
   "snapshot": {
     "contract_version": "current",
     "run_id": "run-1",
@@ -797,6 +797,27 @@
         "params": {
           "goal_id": "G1",
           "target": "main"
+        }
+      },
+      "response": {
+        "request_id": "",
+        "status": "rejected",
+        "error": {
+          "code": "refused",
+          "message": {
+            "key": "error.single_judge",
+            "args": {},
+            "text_args": {}
+          }
+        }
+      }
+    },
+    {
+      "match": {
+        "action": "landing_apply",
+        "params": {
+          "goal_id": "G1",
+          "target": "draft_pr"
         }
       },
       "response": {

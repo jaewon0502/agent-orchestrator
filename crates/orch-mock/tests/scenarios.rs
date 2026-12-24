@@ -12251,7 +12251,7 @@ mod final_contract {
     }
 
     #[test]
-    fn home_single_judge_accepted_judges_this_goal_and_still_keeps_main_shut() {
+    fn home_single_judge_accepted_judges_this_goal_and_lands_it_on_a_branch_at_most() {
         let mut mock = play("home_single_judge_accepted");
         let before = mock.state().clone();
         assert_eq!(before.modes.judge_diversity, JudgeDiversity::SingleModel);
@@ -12273,21 +12273,23 @@ mod final_contract {
         assert_eq!(st.goals[0].single_judge.as_ref().unwrap().by, "human");
         assert_eq!(st.modes, before.modes, "the red badge stays");
         assert!(card_of(&st, "C00001").stall.is_none() && st.todo.decide_now.is_empty());
-        let r = act(
-            &mut mock,
-            "main",
-            ActionParams::LandingApply {
-                goal_id: "G1".into(),
-                target: LandingTarget::Main,
-                branch: None,
-            },
-        );
-        assert_eq!(r.status, ActionStatus::Rejected);
-        let e = r.error.unwrap();
-        assert_eq!(
-            (e.code.as_str(), e.message.key),
-            ("refused", MessageKey::ErrorSingleJudge)
-        );
+        for target in [LandingTarget::Main, LandingTarget::DraftPr] {
+            let r = act(
+                &mut mock,
+                target.as_str(),
+                ActionParams::LandingApply {
+                    goal_id: "G1".into(),
+                    target,
+                    branch: None,
+                },
+            );
+            assert_eq!(r.status, ActionStatus::Rejected);
+            let e = r.error.unwrap();
+            assert_eq!(
+                (e.code.as_str(), e.message.key),
+                ("refused", MessageKey::ErrorSingleJudge)
+            );
+        }
         assert_eq!(mock.state(), &st);
         all_used(&mock);
     }
