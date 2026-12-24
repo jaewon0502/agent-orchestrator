@@ -3,7 +3,7 @@
 mod rig;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use orch_contract::ActionParams as P;
+use orch_contract::{ActionParams as P, Locale};
 use orch_tui::{i18n::ScreenText as T, link::ExitChoice};
 use rig::*;
 use serde_json::{Value, json};
@@ -154,4 +154,47 @@ fn ctrl_q_asks_like_q_on_every_page() {
     r.key('!');
     // A full stop answers the question.
     assert!(!asked(&mut r));
+}
+
+/// Every choice can be read and made in the smallest window, in both languages.
+#[test]
+fn the_question_fits_the_smallest_window() {
+    for (language, locale) in [("ko", Locale::Ko), ("en", Locale::En)] {
+        for page in [false, true] {
+            let mut data = busy();
+            data["snapshot"]["modes"]["locale"] = json!(language);
+            let mut r = Rig::home(&data);
+            if page {
+                r.key('g');
+                assert!(r.screen.open_goal().is_some());
+            }
+            r.size = (48, 15);
+            r.settle();
+            assert!(!r.event(q()));
+            r.settle();
+            let shown = r.draw();
+            // Its frame is whole, also where it covers half of a wide letter.
+            let mut asked = String::new();
+            let rows = shown.lines().skip_while(|l| !l.contains('┌')).skip(1);
+            for row in rows.take_while(|l| !l.contains('└')) {
+                let parts: Vec<_> = row.split('│').collect();
+                assert_eq!(parts.len(), 3, "{row}\n{shown}");
+                asked.push_str(parts[1].trim());
+            }
+            let bare = |text: &str| text.replace(' ', "");
+            for text in [
+                T::ExitTitle,
+                T::ExitBackground,
+                T::ExitPause,
+                T::ExitStop,
+                T::KeysExit,
+            ] {
+                let text = text.text(locale);
+                assert!(bare(&asked).contains(&bare(text)), "{text}\n{shown}");
+            }
+            r.key('2');
+            r.until("an exit", |r| r.screen.left().is_some());
+            assert_eq!(r.screen.left(), Some(ExitChoice::Pause));
+        }
+    }
 }

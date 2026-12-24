@@ -34,6 +34,13 @@ pub(super) fn agent_color(agent: &str) -> Color {
 
 pub(super) fn background(a: Rect, b: &mut Buffer) {
     for y in a.top()..a.bottom() {
+        // A wide letter that starts before this area would be drawn over its first column.
+        if a.left() > b.area.left() {
+            let before = &mut b[(a.left() - 1, y)];
+            if Span::raw(before.symbol()).width() > 1 {
+                before.set_symbol(" ");
+            }
+        }
         for x in a.left()..a.right() {
             let cell = &mut b[(x, y)];
             cell.reset();

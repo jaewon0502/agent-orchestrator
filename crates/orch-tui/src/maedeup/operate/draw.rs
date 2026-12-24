@@ -856,7 +856,8 @@ impl Operate {
         rows.render(a, b);
         let room = r.height.saturating_sub(4 + height);
         let room = area(r, 2, 3, r.width - 4, room);
-        self.draw_modal(l, room, b);
+        let most = r.height.saturating_sub(1 + height + result);
+        self.draw_modal(l, room, area(r, 2, 1, r.width - 4, most), b);
         self.draw_palette(l, room, b);
         // Nothing of a closed page stays selected.
         let mut mouse = self.mouse.borrow_mut();
@@ -887,7 +888,7 @@ impl Operate {
             let foot = self.foot(l, T::KeysRead, r, b);
             let height = r.height.saturating_sub(top + foot);
             let room = area(r, 2, top, r.width - 4, height);
-            self.draw_modal(l, room, b);
+            self.draw_modal(l, room, room, b);
             self.draw_palette(l, room, b);
             return;
         };
@@ -974,7 +975,9 @@ impl Operate {
             let top = r.height - below;
             self.draw_draft(l, area(inner, 0, top, inner.width, draft_height), b);
         }
-        self.draw_modal(l, body, b);
+        // A question that needs more than the text leaves the head and what is told below it.
+        let most = r.height.saturating_sub(1 + foot + status_rows);
+        self.draw_modal(l, body, area(inner, 0, 1, inner.width, most), b);
         self.draw_palette(l, body, b);
         self.painted.set(self.frame.is_some());
     }
@@ -1026,7 +1029,8 @@ impl Operate {
         height
     }
 
-    fn draw_modal(&self, l: Locale, r: Rect, b: &mut Buffer) {
+    /// In `r`, or in the larger `most` if the question or its keys need more.
+    fn draw_modal(&self, l: Locale, r: Rect, most: Rect, b: &mut Buffer) {
         let mut lines = Vec::new();
         let challenge = self.frame.as_ref().and_then(|f| f.challenge());
         if let Some(c) = challenge {
@@ -1059,13 +1063,13 @@ impl Operate {
             Some(_) => T::KeysExit,
             None => T::KeysPick,
         };
-        // The frame, its margin and the column that `spare` leaves free.
-        let width = r.width.saturating_sub(5);
-        let room = r.height.saturating_sub(2);
+        let width = r.width.saturating_sub(4);
         let asked = count(&lines, width) as u16;
         lines.push(Line::from(span(keys.text(l), GOLD)));
         // The question grows with its text, and never hides the keys that answer it.
-        let height = (count(&lines, width) as u16).max(4).min(room) + 2;
+        let height = (count(&lines, width) as u16).max(4);
+        let r = if height + 2 > r.height { most } else { r };
+        let height = height.min(r.height.saturating_sub(2)) + 2;
         let box_area = area(r, 0, 0, r.width, height);
         background(box_area, b);
         let inner = panel(b, box_area, "", RED);
