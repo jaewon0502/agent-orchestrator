@@ -16,11 +16,11 @@
 //! a minute per (reason, op, agent). A handler that panics is answered `internal`, without the
 //! panic's text (it may quote paths or worker output).
 //!
-//! The fields added to the contract after it was fixed (DESIGN.md §27.1: `TodoItem.proof` and
-//! `TodoItem.control_apply`) go only to a connection whose `ux_hello` gave this contract
-//! version (`contract_match: true`). A peer of another version, or one that
-//! has not said hello, refuses a key it does not know, so its snapshots and `todo_upsert`
-//! events leave them out.
+//! What was added to the contract after it was fixed (DESIGN.md §27.1) goes only to a connection
+//! whose `ux_hello` gave this contract version (`contract_match: true`). A peer of another
+//! version, or one that has not said hello, refuses a word it does not know, so every query
+//! answer and event it is sent goes through [`trim_for_older`] first. An event that cannot be
+//! made readable is sent as `resync_required` under the same `seq`.
 //!
 //! Difference from the reference: a refusal sends its `error.*` key alone, since §27.12 gives
 //! those keys no arguments. A `readonly` or `stop_only` peer still learns the reason and the
@@ -44,7 +44,7 @@ use std::time::{Duration, Instant};
 
 use orch_contract::{
     ActionKind, ActionRequest, ActionResponse, CONTRACT_VERSION, DisplayText, QUERIES, TextOrigin,
-    UxEvent, UxEventBody,
+    UxEvent, UxEventBody, trim_for_older,
 };
 use regex::Regex;
 use serde_json::{Map, Value, json};
@@ -1048,31 +1048,34 @@ struct Greeted {
 }
 
 impl Greeted {
-    /// A snapshot as this peer may read it.
-    fn snapshot(self, snapshot: &mut Value) {
-        if self.current {
-            return;
-        }
-        for list in ["/todo/decide_now", "/todo/fyi"] {
-            if let Some(Value::Array(items)) = snapshot.pointer_mut(list) {
-                for item in items.iter_mut().filter_map(Value::as_object_mut) {
-                    item.remove("proof");
-                    item.remove("control_apply");
-                }
-            }
+    /// The answer to the query `name` as this peer may read it.
+    fn answer(self, name: &str, mut v: Value) -> Result<Value, WireError> {
+        if self.current || trim_for_older(name, &mut v) {
+            Ok(v)
+        } else {
+            Err(internal())
         }
     }
 
     /// An event as this peer may read it.
     fn event(self, ev: &mut UxEvent) -> &UxEvent {
-        if !self.current
-            && let UxEventBody::TodoUpsert { item } = &mut ev.body
-        {
-            item.proof = None;
-            item.control_apply = None;
+        if !self.current {
+            ev.body = older_body(&ev.body).unwrap_or_else(|| UxEventBody::ResyncRequired {
+                reason: "contract_version".to_owned(),
+            });
         }
         ev
     }
+}
+
+/// `body` for a peer of another contract version, `None` when nothing it can read is left.
+fn older_body(body: &UxEventBody) -> Option<UxEventBody> {
+    let mut v = serde_json::to_value(body).ok()?;
+    let kind = v.get("kind")?.as_str()?.to_owned();
+    if !trim_for_older(&kind, &mut v) {
+        return None;
+    }
+    serde_json::from_value(v).ok()
 }
 
 fn handle_line(shared: &Shared, line: &[u8], peer: &PeerContext, greeted: &mut Greeted) -> Outcome {
@@ -1180,11 +1183,8 @@ fn dispatch(shared: &Shared, req: &Request, peer: &PeerContext, greeted: &mut Gr
             };
             let mut args = req.args.clone();
             args.remove("name");
-            let mut result = call(&|| shared.handler.query(name, &args, peer));
-            if let (Ok(v), "snapshot") = (&mut result, name) {
-                greeted.snapshot(v);
-            }
-            Outcome::Line(reply(id, result))
+            let result = call(&|| shared.handler.query(name, &args, peer));
+            Outcome::Line(reply(id, result.and_then(|v| greeted.answer(name, v))))
         }
         UxOp::Act => {
             let action: ActionRequest =
@@ -1358,7 +1358,7 @@ mod tests {
         })
     }
 
-    /// Sends one `todo_upsert` of [`later_row`], then heartbeats.
+    /// Sends one `todo_upsert` of [`later_row`], one `places`, then heartbeats.
     struct Rows(i64);
 
     impl EventSource for Rows {
@@ -1369,6 +1369,8 @@ mod tests {
                 UxEventBody::TodoUpsert {
                     item: serde_json::from_value(later_row("r")).unwrap(),
                 }
+            } else if self.0 == ROWS_SEQ + 2 {
+                UxEventBody::Places { places: Vec::new() }
             } else {
                 UxEventBody::Heartbeat {}
             };
@@ -1435,6 +1437,9 @@ mod tests {
                     Ok(json!({}))
                 }
                 "raw_log" => Ok(json!({"text": "x".repeat(MAX_MESSAGE_BYTES)})),
+                "settings" => {
+                    Ok(json!({"rows": [{"key": "ui.mouse"}, {"key": "memory.max_workers"}]}))
+                }
                 _ => Err(WireError::new(ErrorCode::NotFound)),
             }
         }
@@ -1810,11 +1815,20 @@ mod tests {
         let v = ask(&mut c2, &mut r2, snapshot);
         assert_eq!(v["result"]["todo"]["decide_now"][0], stripped);
         assert_eq!(v["result"]["seq"], 7);
+        // Every query, not the snapshot alone.
+        let settings = r#"{"v":1,"id":"q","op":"ux_query","args":{"name":"settings"}}"#;
+        assert_eq!(
+            ask(&mut c2, &mut r2, settings)["result"]["rows"],
+            json!([{"key": "ui.mouse"}])
+        );
+        let v = ask(&mut c, &mut r, settings);
+        assert_eq!(v["result"]["rows"].as_array().unwrap().len(), 2);
         s.stop();
     }
 
-    /// The first `todo_upsert` a subscription sends, after `hello` when one is given.
-    fn first_upsert(s: &Running, hello: Option<&str>) -> Value {
+    /// The `todo_upsert` a subscription sends and the event after it, after `hello` when one is
+    /// given.
+    fn first_rows(s: &Running, hello: Option<&str>) -> (Value, Value) {
         let (mut c, mut r) = s.connect();
         if let Some(hello) = hello {
             assert_eq!(ask(&mut c, &mut r, hello)["ok"], true);
@@ -1826,7 +1840,12 @@ mod tests {
         for _ in 0..50 {
             let v = read(&mut r);
             if v["event"]["body"]["kind"] == "todo_upsert" {
-                return v["event"]["body"]["item"].clone();
+                let next = read(&mut r);
+                assert_eq!(next["event"]["seq"], ROWS_SEQ + 2);
+                return (
+                    v["event"]["body"]["item"].clone(),
+                    next["event"]["body"].clone(),
+                );
             }
         }
         panic!("no todo_upsert came");
@@ -1838,13 +1857,19 @@ mod tests {
         let current = format!(
             r#"{{"v":1,"id":"h","op":"ux_hello","args":{{"contract_version":"{CONTRACT_VERSION}"}}}}"#
         );
-        assert_eq!(first_upsert(&s, Some(&current)), later_row("r"));
+        let places = json!({"kind": "places", "places": []});
+        assert_eq!(first_rows(&s, Some(&current)), (later_row("r"), places));
         let mut stripped = later_row("r");
         stripped.as_object_mut().unwrap().remove("proof");
         stripped.as_object_mut().unwrap().remove("control_apply");
         let older = r#"{"v":1,"id":"h","op":"ux_hello","args":{"contract_version":"2.0"}}"#;
-        assert_eq!(first_upsert(&s, Some(older)), stripped);
-        assert_eq!(first_upsert(&s, None), stripped);
+        // An event kind it does not know becomes one that makes it read the snapshot again.
+        let resync = json!({"kind": "resync_required", "reason": "contract_version"});
+        assert_eq!(
+            first_rows(&s, Some(older)),
+            (stripped.clone(), resync.clone())
+        );
+        assert_eq!(first_rows(&s, None), (stripped, resync));
         s.stop();
     }
 

@@ -626,6 +626,8 @@ fn skills_confirm_row(summary: PendingSkillsSummary) -> TodoItem {
         package: None,
         proof: None,
         control_apply: None,
+        covers: None,
+        repo_changes: None,
     }
 }
 
@@ -723,6 +725,8 @@ fn row(
         package: None,
         proof: None,
         control_apply: None,
+        covers: None,
+        repo_changes: None,
     }
 }
 

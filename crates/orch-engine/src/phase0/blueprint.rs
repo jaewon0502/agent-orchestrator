@@ -662,6 +662,8 @@ fn row_to_blueprint(row: &BlueprintRow, eta: EtaEstimate) -> Option<Blueprint> {
         field_origins,
         eta,
         applied_skills,
+        requirements: None,
+        follows_goal: None,
     })
 }
 
