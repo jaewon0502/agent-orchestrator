@@ -43,7 +43,7 @@ use orch_contract::{
     ApprovalMode, AttachmentIn, Banner, Blueprint, BlueprintRef, Briefing, CliDetect, ConfirmState,
     DetectReport, DisplayText, DockerDetect, DoctorReport, FolderInfo, FolderKind, JudgeDiversity,
     LandingStateKind, LandingTarget, LeaseState, Locale, MessageKey, MessageRef, Milestone,
-    PersonalSkill, PlanPreview, PlaybookKind, RoleRouteView, RouteOption, RunMode, Scalar,
+    OrchestrationView, PersonalSkill, PlanPreview, RoleRouteView, RouteOption, RunMode, Scalar,
     SettingChange, SettingsView, TargetRef, TextOrigin, TodoKind, UxEvent, UxEventBody, Violation,
 };
 use orch_store::Connection;
@@ -76,7 +76,7 @@ use crate::manager::undo::{
 };
 use crate::phase0::blueprint::{
     BlueprintError, ConfirmBlueprintOutcome, UpdateBlueprintOutcome, confirm_blueprint,
-    load_blueprint, set_playbook,
+    load_blueprint, set_field, set_playbook,
 };
 use crate::phase0::detect::{
     DetectInputs, build_detect_report, detect_platform, detect_terminal, valid_detect_report,
@@ -364,7 +364,7 @@ fn effective_role_offerings<'a>(
 
 /// The least best-case judge diversity over every judged worker offering (§8.4, §23.1),
 /// respecting `[parser.pins]` on both judged worker roles and `verify`.
-fn judge_diversity(config: &ControlConfig) -> JudgeDiversity {
+pub(crate) fn judge_diversity(config: &ControlConfig) -> JudgeDiversity {
     let verifiers = effective_role_offerings(config, "verify");
     if verifiers.is_empty() {
         return JudgeDiversity::None;
@@ -1207,6 +1207,7 @@ impl Board {
             | ActionParams::Phase0QuestionsDone {}
             | ActionParams::Phase0Cancel {}
             | ActionParams::BlueprintConfirm {}
+            | ActionParams::BlueprintSet { .. }
             | ActionParams::BlueprintSetPlaybook { .. }
             | ActionParams::BlueprintRevise { .. }
             | ActionParams::BlueprintExport {}
@@ -1445,8 +1446,16 @@ impl Board {
                 now,
             )),
             ActionParams::BlueprintConfirm {} => Some(blueprint_confirm_action(conn, req, now)),
+            ActionParams::BlueprintSet { field, value } => {
+                Some(blueprint_change(conn, req, |conn, goal_id, shown| {
+                    set_field(conn, goal_id, shown, (field, value), now)
+                }))
+            }
             ActionParams::BlueprintSetPlaybook { playbook } => {
-                Some(blueprint_set_playbook_action(conn, req, *playbook, now))
+                Some(blueprint_change(conn, req, |conn, goal_id, shown| {
+                    let reason = message(MessageKey::PlaybookSignalPersonChose);
+                    set_playbook(conn, goal_id, shown, *playbook, reason, now)
+                }))
             }
             ActionParams::BlueprintRevise { text } => {
                 Some(blueprint_revise_action(conn, req, text, now))
@@ -4134,11 +4143,15 @@ fn launch_replace_cards_action(
     }
 }
 
-fn blueprint_set_playbook_action(
+/// A key of screen 1 that saves the design on it as its next version.
+fn blueprint_change(
     conn: &mut Connection,
     req: &ActionRequest,
-    playbook: PlaybookKind,
-    now: f64,
+    change: impl FnOnce(
+        &mut Connection,
+        &str,
+        &BlueprintRef,
+    ) -> Result<UpdateBlueprintOutcome, BlueprintError>,
 ) -> Result<ActionResponse, ()> {
     let goal_id = match resolve_phase0_goal(conn, req, &["blueprint"], true)? {
         Ok(gid) => gid,
@@ -4159,14 +4172,7 @@ fn blueprint_set_playbook_action(
             hash: latest.hash,
         }
     };
-    match set_playbook(
-        conn,
-        &goal_id,
-        &expect_bp,
-        playbook,
-        message(MessageKey::PlaybookSignalPersonChose),
-        now,
-    ) {
+    match change(conn, &goal_id, &expect_bp) {
         Ok(UpdateBlueprintOutcome::Updated(_)) => Ok(done_with_goal_effect(req, goal_id)),
         Ok(UpdateBlueprintOutcome::Stale) => Ok(crate::control::stale(req.request_id.clone())),
         Ok(UpdateBlueprintOutcome::NotFound) => Ok(not_found_response(req)),

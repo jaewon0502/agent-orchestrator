@@ -6,9 +6,9 @@ use std::collections::{BTreeMap, HashSet};
 use orch_contract::ids::{Kind, parse_canonical_id};
 use orch_contract::{
     ApprovalMode, ArenaSpec, ArtifactForm, Blueprint, BlueprintRef, Check, CommonContracts,
-    ConfirmInfo, DisplayText, EstimateTier, EtaEstimate, FreeDesign, GuardrailKind, GuardrailSpec,
-    MessageKey, MessageRef, ModelInfo, PlaybookKind, Requirement, Scalar, SkeletonEntry, StateEdge,
-    TextOrigin, Violation,
+    ConfirmInfo, DisplayText, EstimateTier, EtaEstimate, FieldOrigin, FreeDesign, GuardrailKind,
+    GuardrailSpec, LandingTarget, LimitPreset, MessageKey, MessageRef, ModelInfo, PlaybookKind,
+    Scalar, SkeletonEntry, StateEdge, TextOrigin, Violation,
 };
 use orch_store::v4::{self, BlueprintRow};
 use orch_store::{Connection, StoreError};
@@ -348,6 +348,7 @@ pub fn save_blueprint(conn: &mut Connection, bp: &Blueprint) -> Result<Blueprint
     let now = bp.created_at;
     orch_store::write(conn, |tx| {
         v4::insert_blueprint(tx, &row)?;
+        keep_target(tx, &stored)?;
         hold_countdown(tx, &stored.goal_id, now)
     })?;
     stored.eta = derive_blueprint_eta(conn)?;
@@ -463,6 +464,86 @@ pub fn set_playbook(
     reason: MessageRef,
     now: f64,
 ) -> Result<UpdateBlueprintOutcome, BlueprintError> {
+    next_version(conn, goal_id, expect, now, |next| {
+        next.playbook = playbook;
+        next.playbook_reason = reason;
+        next.playbook_auto = false;
+        if let Some(tmpl) = playbooks::template(playbook) {
+            if !tmpl.arena {
+                next.arena = None;
+            }
+            for m in &mut next.contracts.work.milestones {
+                if let Some(role) = tmpl.role(m.milestone) {
+                    m.role = role;
+                }
+            }
+        }
+        Ok(())
+    })
+}
+
+/// How much of a limit each preset leaves to the person, in percent, the most first.
+pub(crate) const LIMIT_PRESETS: [(LimitPreset, i64); 3] = [
+    (LimitPreset::Reserve20, 20),
+    (LimitPreset::Reserve10, 10),
+    (LimitPreset::Reserve0, 0),
+];
+
+/// Set one choice of screen 1 on the latest unconfirmed blueprint
+/// (`ActionParams::BlueprintSet`): where the goal lands, among the places it may, or how much
+/// of the limits stays the person's (§25.2).
+///
+/// # Errors
+/// Returns [`BlueprintError`] on another field, a value the design does not offer, schema < 4,
+/// or SQLite errors.
+pub fn set_field(
+    conn: &mut Connection,
+    goal_id: &str,
+    expect: &BlueprintRef,
+    (field, value): (&str, &Scalar),
+    now: f64,
+) -> Result<UpdateBlueprintOutcome, BlueprintError> {
+    let Scalar::Str(value) = value else {
+        return Err(BlueprintError::Invalid("the value is not a text"));
+    };
+    next_version(conn, goal_id, expect, now, |next| {
+        let auto = next.approval_mode == ApprovalMode::Auto;
+        let work = &mut next.contracts.work;
+        match field {
+            "landing.target" => {
+                let offered = work.landing.available.iter().find(|t| t.as_str() == value);
+                let target = *offered.ok_or(BlueprintError::Invalid("not a place to land"))?;
+                work.landing.target = target;
+                work.landing.auto_apply = lands_alone(auto, target);
+            }
+            "limits.preset" => {
+                let preset = LIMIT_PRESETS.iter().find(|(p, _)| p.as_str() == value);
+                let (preset, pct) = preset.ok_or(BlueprintError::Invalid("no such preset"))?;
+                work.limits.preset = *preset;
+                work.limits.human_reserve_pct = *pct;
+            }
+            _ => return Err(BlueprintError::Invalid("a field that cannot be set")),
+        }
+        next.field_origins
+            .insert(format!("contracts.work.{field}"), FieldOrigin::Human);
+        Ok(())
+    })
+}
+
+/// Whether the goal lands without a person (§27.7 `auto_apply`): Auto, and not to a remote.
+pub(crate) fn lands_alone(auto: bool, target: LandingTarget) -> bool {
+    auto && matches!(target, LandingTarget::Branch | LandingTarget::Main)
+}
+
+/// Save `change` of the latest unconfirmed blueprint as `version + 1`, with its own hash and
+/// fresh violations. The goal's row follows it.
+fn next_version(
+    conn: &mut Connection,
+    goal_id: &str,
+    expect: &BlueprintRef,
+    now: f64,
+    change: impl FnOnce(&mut Blueprint) -> Result<(), BlueprintError>,
+) -> Result<UpdateBlueprintOutcome, BlueprintError> {
     parse_canonical_id(goal_id, Some(Kind::Goal))
         .map_err(|_| BlueprintError::Invalid("invalid goal_id"))?;
     if expect.goal_id != goal_id {
@@ -485,21 +566,9 @@ pub fn set_playbook(
     }
     let mut next = latest;
     next.version += 1;
-    next.playbook = playbook;
-    next.playbook_reason = reason;
-    next.playbook_auto = false;
     next.created_at = now;
     next.confirmed = None;
-    if let Some(tmpl) = playbooks::template(playbook) {
-        if !tmpl.arena {
-            next.arena = None;
-        }
-        for m in &mut next.contracts.work.milestones {
-            if let Some(role) = tmpl.role(m.milestone) {
-                m.role = role;
-            }
-        }
-    }
+    change(&mut next)?;
     next.hash = canonical_blueprint_hash(&next)?;
     next.violations = validate_blueprint(&next);
     let row = blueprint_to_row(&next)?;
@@ -507,11 +576,21 @@ pub fn set_playbook(
         v4::insert_blueprint(tx, &row)?;
         tx.execute(
             "UPDATE goals SET playbook = ?1, updated_at = ?2 WHERE id = ?3",
-            (playbook.as_str(), now, goal_id),
+            (next.playbook.as_str(), now, goal_id),
         )?;
+        keep_target(tx, &next)?;
         hold_countdown(tx, goal_id, now)
     })?;
     Ok(UpdateBlueprintOutcome::Updated(Box::new(next)))
+}
+
+/// The goal's own row says where it lands (§27.3 `GoalRow.landing_target`).
+fn keep_target(tx: &orch_store::Transaction<'_>, bp: &Blueprint) -> Result<(), StoreError> {
+    tx.execute(
+        "UPDATE goals SET landing_target = ?1 WHERE id = ?2",
+        (bp.contracts.work.landing.target.as_str(), &bp.goal_id),
+    )?;
+    Ok(())
 }
 
 /// A person who changes the design is reading it: the automatic confirmation stops and waits
@@ -1185,6 +1264,66 @@ mod tests {
         )
         .unwrap();
         assert_eq!(stale, ConfirmBlueprintOutcome::Stale);
+    }
+
+    #[test]
+    fn a_choice_of_screen_1_is_a_new_version_with_its_own_hash() {
+        let (_dir, mut conn) = setup_db();
+        let mut bp = scenario_blueprint(include_str!("../../../orch-mock/scenarios/s1_web.json"));
+        bp.hash.clear();
+        bp.approval_mode = ApprovalMode::Auto;
+        bp.contracts.work.landing.available = vec![LandingTarget::Branch, LandingTarget::Main];
+        let mut shown = save_blueprint(&mut conn, &bp).unwrap();
+        let target = |conn: &Connection| {
+            v4::get_goal_v4_meta(conn, "G1")
+                .unwrap()
+                .unwrap()
+                .landing_target
+        };
+        assert_eq!(target(&conn).as_deref(), Some("branch"));
+
+        for (field, value) in [("landing.target", "main"), ("limits.preset", "reserve_0")] {
+            let value = Scalar::Str(value.into());
+            let expect = BlueprintRef {
+                goal_id: "G1".into(),
+                version: shown.version,
+                hash: shown.hash.clone(),
+            };
+            let set = set_field(&mut conn, "G1", &expect, (field, &value), NOW + 5.0).unwrap();
+            let UpdateBlueprintOutcome::Updated(next) = set else {
+                panic!("expected Updated, got {set:?}");
+            };
+            assert_eq!(next.version, shown.version + 1);
+            assert_ne!(next.hash, shown.hash);
+            let origin = next.field_origins.get(&format!("contracts.work.{field}"));
+            assert_eq!(origin, Some(&FieldOrigin::Human));
+            // The version before it is no longer the one on the screen.
+            let old = set_field(&mut conn, "G1", &expect, (field, &value), NOW + 6.0).unwrap();
+            assert_eq!(old, UpdateBlueprintOutcome::Stale);
+            shown = *next;
+        }
+        let work = &shown.contracts.work;
+        assert_eq!(work.landing.target, LandingTarget::Main);
+        assert!(work.landing.auto_apply);
+        assert_eq!(work.limits.human_reserve_pct, 0);
+        assert_eq!(target(&conn).as_deref(), Some("main"));
+
+        let expect = BlueprintRef {
+            goal_id: "G1".into(),
+            version: shown.version,
+            hash: shown.hash,
+        };
+        for (field, value) in [
+            ("landing.target", Scalar::Str("draft_pr".into())),
+            ("limits.preset", Scalar::Int(20)),
+            ("arena", Scalar::Str("on".into())),
+        ] {
+            let refused = set_field(&mut conn, "G1", &expect, (field, &value), NOW + 7.0);
+            assert!(
+                matches!(refused, Err(BlueprintError::Invalid(_))),
+                "{field}"
+            );
+        }
     }
 
     #[test]

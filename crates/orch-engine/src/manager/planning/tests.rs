@@ -1277,6 +1277,7 @@ fn a_draft_becomes_a_design_and_cards_the_engine_accepts() -> Test {
         playbook_reason: plan_violation("x").message,
         playbook_auto: true,
         python: Path::new("/opt/python"),
+        to_main: false,
         now: 1.0,
     };
     let bp = draft::blueprint(&design("Notes"), &base).map_err(|e| e.0)?;
@@ -1463,6 +1464,39 @@ fn a_failed_design_is_made_again_or_written_by_the_person() -> Test {
     assert_eq!(room.send(None, again()).status, ActionStatus::Rejected);
     let cancel = room.send(None, ActionParams::BlueprintCancel {});
     assert_eq!(cancel.status, ActionStatus::NeedsConfirm);
+    Ok(())
+}
+
+#[test]
+fn a_person_sets_where_the_goal_lands_and_what_stays_theirs() -> Test {
+    let script = Script::default();
+    let mut room = designed(&script, &design("Notes"))?;
+    let mut set = |field: &str, value: &str| {
+        let params = ActionParams::BlueprintSet {
+            field: field.into(),
+            value: Scalar::Str(value.into()),
+        };
+        room.send(None, params).status
+    };
+    assert_eq!(set("landing.target", "draft_pr"), ActionStatus::Rejected);
+    assert_eq!(set("landing.target", "main"), ActionStatus::Done);
+    assert_eq!(set("limits.preset", "reserve_10"), ActionStatus::Done);
+    let bp = room.goal().blueprint.ok_or("no design")?;
+    let work = &bp.contracts.work;
+    assert_eq!((bp.version, work.landing.target.as_str()), (3, "main"));
+    assert_eq!(work.limits.human_reserve_pct, 10);
+
+    // The next draft of the model keeps both.
+    let ask = ActionParams::BlueprintRevise {
+        text: "Shorter".into(),
+    };
+    assert_eq!(room.send(None, ask).status, ActionStatus::Done);
+    script.say(&design("Short notes"));
+    run_until_settled(&room, &script);
+    let next = room.goal().blueprint.ok_or("no design")?;
+    assert_eq!(next.version, 4);
+    assert_eq!(next.contracts.work.landing, work.landing);
+    assert_eq!(next.contracts.work.limits, work.limits);
     Ok(())
 }
 

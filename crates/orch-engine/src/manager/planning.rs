@@ -20,9 +20,9 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use orch_contract::{
-    ActionKind, ApprovalMode, Blueprint, BlueprintRef, FolderInfo, GoalPhase, LimitSafety,
-    MessageKey, MessageRef, Phase0Session, PlanPreview, PrepareProgress, PrepareStep, ProofBundle,
-    Scalar, StepStatus, Violation,
+    ActionKind, ApprovalMode, Blueprint, BlueprintRef, FolderInfo, GoalPhase, JudgeDiversity,
+    LimitSafety, MessageKey, MessageRef, Phase0Session, PlanPreview, PrepareProgress, PrepareStep,
+    ProofBundle, Scalar, StepStatus, Violation,
 };
 use orch_store::write::kv_set;
 use orch_store::{Connection, read, v4, work};
@@ -36,6 +36,7 @@ use super::ports::{Clock, WorkerFailure};
 use crate::cards::IntakeError;
 use crate::estimate;
 use crate::gitops::Canonical;
+use crate::human::handler::judge_diversity;
 use crate::model::{CardKind, CardSpec};
 use crate::phase0::blueprint::{
     BlueprintError, ConfirmBlueprintOutcome, confirm_blueprint, load_blueprint, save_blueprint,
@@ -933,7 +934,18 @@ fn take_blueprint(
     now: f64,
 ) -> Result<()> {
     let s = &goal.session;
-    let base = base(conn, cx, goal, now)?;
+    let (playbook, playbook_reason, playbook_auto) = goal_playbook(conn, goal)?;
+    let base = draft::Base {
+        goal_id: &s.goal_id,
+        version: goal.blueprint.as_ref().map_or(1, |b| b.version + 1),
+        approval_mode: s.approval_mode,
+        playbook,
+        playbook_reason,
+        playbook_auto,
+        python: cx.python,
+        to_main: to_main(conn),
+        now,
+    };
     let state = drive::load(conn, &s.goal_id, Step::Blueprint)?;
     let last_try = state.tries + 1 >= DRAFT_TRIES;
     let mut next = match draft::blueprint(answer, &base) {
@@ -968,6 +980,16 @@ fn take_blueprint(
     // A design that still breaks a rule is shown with it, and cannot be confirmed.
     save_blueprint(conn, &next).map_err(unreadable)?;
     forget(conn, &s.goal_id)
+}
+
+/// One model that judges its own work lands on a branch only (§23.1).
+fn to_main(conn: &Connection) -> bool {
+    applied::control_of(conn).is_some_and(|c| {
+        matches!(
+            judge_diversity(&c),
+            JudgeDiversity::CrossVendor | JudgeDiversity::SameVendorDiffModel
+        )
+    })
 }
 
 /// What the person set on screen 1 with a key of its own is no draft's to change.
@@ -1456,6 +1478,8 @@ pub(crate) fn replace_design(
         playbook_reason: last.playbook_reason.clone(),
         playbook_auto: last.playbook_auto,
         python: Path::new(python.ok_or(Error::Invalid("the design has no check"))?),
+        // `keep_choices` puts the last version's landing back.
+        to_main: false,
         now,
     };
     let mut next = match draft::edited(toml, markdown, &base) {

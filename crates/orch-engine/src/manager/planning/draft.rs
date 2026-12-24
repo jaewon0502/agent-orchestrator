@@ -24,7 +24,8 @@ use crate::cards::{IntakeError, parse_cards};
 use crate::diff::valid_relative_path;
 use crate::junit::PYTEST;
 use crate::model::CardSpec;
-use crate::{pasted, playbooks, protected};
+use crate::phase0::blueprint::lands_alone;
+use crate::{playbooks, protected};
 
 /// The check ids the engine gives every blueprint it assembles.
 const SEED_CHECK: &str = "test_tool";
@@ -241,6 +242,8 @@ pub(super) struct Base<'a> {
     pub playbook_auto: bool,
     /// The interpreter the manager runs checks with.
     pub python: &'a Path,
+    /// Whether the goal may land on `main` itself.
+    pub to_main: bool,
     pub now: f64,
 }
 
@@ -376,8 +379,15 @@ fn assemble(
                     target: LandingTarget::Branch,
                     branch: format!("orch/{}", base.goal_id),
                     remote: None,
-                    auto_apply: false,
-                    available: vec![LandingTarget::Branch],
+                    auto_apply: lands_alone(
+                        base.approval_mode == ApprovalMode::Auto,
+                        LandingTarget::Branch,
+                    ),
+                    available: if base.to_main {
+                        vec![LandingTarget::Branch, LandingTarget::Main]
+                    } else {
+                        vec![LandingTarget::Branch]
+                    },
                 },
                 limits: LimitPlan {
                     preset: LimitPreset::Reserve20,
