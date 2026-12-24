@@ -1078,6 +1078,8 @@ pub(super) struct Delays {
     overlaps: super::merging::Overlaps,
     /// A review turn finished a goal: compare the source repository (DN-09).
     pub source_due: bool,
+    /// The CLI of a verifier that could not start for want of a login.
+    pub no_login: Option<String>,
 }
 
 pub(super) enum ReviewMode<'a> {
@@ -1297,6 +1299,7 @@ pub(super) fn advance(
             delays.overlaps = std::mem::take(&mut engine.overlaps);
             delays.later.append(&mut engine.retry_at);
             delays.source_due |= engine.setup.source_due();
+            delays.no_login = engine.no_login.take();
         }
         if let Some(turn) = reviewed? {
             return Ok(turn);

@@ -1692,6 +1692,44 @@ fn a_stop_ends_the_running_call_before_the_manager_ends() -> Test {
     Ok(())
 }
 
+/// §6.3: a planning call that finds no login has the login checked, as a worker's does.
+#[test]
+fn a_call_without_a_login_has_it_checked_soon() -> Test {
+    let room = Room::new(ApprovalMode::ReviewImportant)?;
+    let script = Script::default();
+    let gone = Arc::new(AtomicBool::new(false));
+    let lost = Arc::clone(&gone);
+    let mut measure = || None;
+    let mut resident =
+        open(&room, &mut measure, &script).with_login_check(Arc::new(move |_: &str| {
+            if lost.load(Ordering::Relaxed) {
+                orch_contract::LoginState::Missing
+            } else {
+                orch_contract::LoginState::Ok
+            }
+        }));
+    // The first call fails for another reason, with every login there.
+    settle(&mut resident);
+    script
+        .answers
+        .lock()
+        .unwrap()
+        .push_back(Err(WorkerFailure::LoginRequired));
+    room.clock.0.set(room.clock.now() + RETRY_S + 1.0);
+    settle(&mut resident);
+    gone.store(true, Ordering::Relaxed);
+    room.clock.0.set(room.clock.now() + ROUTE_REST_S);
+    settle(&mut resident);
+    drop(resident);
+    let off: i64 = room.db.query_row(
+        "SELECT COUNT(*) FROM offerings WHERE disabled_reason = ?1",
+        [crate::manager::logins::LOGIN_MISSING],
+        |r| r.get(0),
+    )?;
+    assert!(off > 0);
+    Ok(())
+}
+
 /// A stop pressed and lifted between two steps has ended the call: its route did not fail,
 /// so the goal asks again at once.
 #[test]

@@ -212,9 +212,9 @@ impl WorkerFailure {
                 for o in all {
                     if (o.id == used.id || (self == Self::Drift && o.harness == used.harness))
                         && seen.insert(&o.id)
-                        // One already off keeps its reason: a new CLI version turns back on
-                        // only what this drift turned off.
-                        && !(self == Self::Drift && disabled(tx, &o.id)?)
+                        // One already off keeps its reason, which says what turns it on again:
+                        // the person, the login or a new CLI version.
+                        && !disabled(tx, &o.id)?
                     {
                         routes::disable(
                             tx,

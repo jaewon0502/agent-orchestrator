@@ -889,6 +889,9 @@ impl<'a, P: Pool> Resident<'a, P> {
             facts,
         };
         let mut changed = self.planning.collect(&mut self.conn, &cx)?;
+        if let Some(harness) = self.planning.no_login.take() {
+            self.logins.doubt(&harness);
+        }
         if go_on {
             changed |= self.planning.advance(&mut self.conn, &cx)?;
         }
@@ -1754,6 +1757,9 @@ impl<'a, P: Pool> Resident<'a, P> {
                     pump: answering.as_mut().map(|a| a as &mut dyn Pump),
                 }),
             );
+            if let Some(harness) = self.delays.no_login.take() {
+                self.logins.doubt(&harness);
+            }
             let Some(turn) = self.isolate(card, advanced, failed)? else {
                 continue;
             };

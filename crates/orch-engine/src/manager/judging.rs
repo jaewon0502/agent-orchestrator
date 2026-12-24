@@ -573,6 +573,9 @@ impl Engine<'_> {
             }
             Err(failure) if self.admission.is_some() => {
                 let now = self.now();
+                if failure == WorkerFailure::LoginRequired {
+                    self.no_login = Some(o.harness.clone());
+                }
                 let mut retry = retry;
                 write(self.conn, |tx| {
                     match failure {

@@ -36,6 +36,14 @@ fn count(v: &Value) -> Option<u64> {
     })
 }
 
+/// Whether what `claude auth status` printed says that nobody is logged in. The command ends
+/// with an error for that, and for any other trouble too, which says nothing of the login.
+#[must_use]
+pub fn signed_out(status: &str) -> bool {
+    serde_json::from_str::<Value>(status)
+        .is_ok_and(|v| v["loggedIn"] == false || v["authMethod"] == "none")
+}
+
 pub(super) fn parse(line: &str) -> Vec<Event> {
     let line = line.trim();
     if line.is_empty() {

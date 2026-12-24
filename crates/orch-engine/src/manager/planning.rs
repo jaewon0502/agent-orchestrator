@@ -182,11 +182,10 @@ pub(super) struct Planning {
     connected: bool,
     /// When a goal may be tried again after a failure that was not its own.
     retry_at: BTreeMap<String, f64>,
-    /// How often in a row the person's repository could not be read, by goal.
-    unread: BTreeMap<String, u32>,
-    /// Routes left out for a while, by offering: until when, and what a goal that waits for one
-    /// says of it.
-    resting: BTreeMap<String, (f64, RouteGap)>,
+    /// Routes left out for a while, by offering.
+    resting: BTreeMap<String, f64>,
+    /// The CLI of a call that could not start for want of a login.
+    pub(super) no_login: Option<String>,
 }
 
 /// What the steps use of the resident.
@@ -378,13 +377,10 @@ impl Planning {
             // As for a verifier: the failure may repeat, but says nothing about the workers
             // on the same route.
             _ => {
-                let gap = if failure == WorkerFailure::LoginRequired {
-                    RouteGap::LoginNeeded
-                } else {
-                    RouteGap::NoRoute
-                };
-                let rest = (now + ROUTE_REST_S, gap);
-                self.resting.insert(used.id.clone(), rest);
+                if failure == WorkerFailure::LoginRequired {
+                    self.no_login = Some(used.harness.clone());
+                }
+                self.resting.insert(used.id.clone(), now + ROUTE_REST_S);
             }
         }
         blocked(conn, "planning call failed", now)

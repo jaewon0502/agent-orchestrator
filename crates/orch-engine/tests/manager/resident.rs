@@ -5837,6 +5837,94 @@ fn a_lost_login_moves_the_work_to_another_account_until_it_is_back() {
     }
 }
 
+/// §6.3: a verifier that finds no login has the login checked, as a worker's route does.
+#[test]
+fn a_judge_without_a_login_has_it_checked_soon() {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    struct NoLogin;
+    impl orch_engine::manager::ports::LiveJudge for NoLogin {
+        fn try_judge(&mut self, _: Review<'_>, _: &str) -> Result<Verdict, WorkerFailure> {
+            Err(WorkerFailure::LoginRequired)
+        }
+    }
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = Registered::new();
+    let clock = Manual(Cell::new(Fixed.now()));
+    let pool = Script::default();
+    let mut measure = || {
+        Some(MacPoint {
+            ts: clock.now(),
+            ..available().unwrap()
+        })
+    };
+    let asked: Arc<Mutex<Vec<String>>> = Arc::default();
+    let heard = Arc::clone(&asked);
+    let mut resident = Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &clock)
+        .unwrap()
+        .with_login_check(Arc::new(move |harness| {
+            let mut asked = heard.lock().unwrap();
+            let first = !asked.iter().any(|h| h == harness);
+            asked.push(harness.to_owned());
+            if first || harness != "claude" {
+                orch_contract::LoginState::Ok
+            } else {
+                orch_contract::LoginState::Missing
+            }
+        }));
+    let deadline = Instant::now() + Duration::from_secs(20);
+    // One check at a time: with the second CLI asked, the answer about the judge's is in.
+    while asked.lock().unwrap().len() < 2 {
+        assert!(Instant::now() < deadline);
+        resident.step(&mut NoLogin).unwrap();
+    }
+    assert_eq!(asked.lock().unwrap()[0], "claude");
+    pool.finish(0, pool.run(0, &f, Action::Write));
+    resident.step(&mut NoLogin).unwrap();
+    assert_eq!(row(&f, CARD).state, "judging");
+    clock.0.set(clock.now() + 900.);
+    while disabled_reason(&f.conn, CRITIC).is_none() {
+        assert!(Instant::now() < deadline, "{:?}", asked.lock().unwrap());
+        resident.step(&mut NoLogin).unwrap();
+    }
+    assert_eq!(disabled_reason(&f.conn, WRITER), None);
+}
+
+/// §5: what a run finds of a route that a person switched off meanwhile does not become the
+/// reason it is off, which the next login check or CLI version would lift.
+#[test]
+fn a_route_switched_off_during_its_run_stays_off_for_the_persons_reason() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    for failure in [
+        WorkerFailure::LoginRequired,
+        WorkerFailure::ModelUnavailable,
+    ] {
+        let f = Registered::with_routes(TWO_ACCOUNTS);
+        let mut conn = orch_store::open(f.paths.db()).unwrap();
+        let pool = Script::default();
+        let mut judge = Judges::default();
+        let mut measure = available;
+        let mut resident =
+            Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+        resident.step(&mut judge).unwrap();
+        assert_eq!(pool.starts.borrow()[0].work().offering.id, CRITIC);
+        assert!(
+            orch_engine::hold_actions::disable_offering(&mut conn, CRITIC, Fixed.now()).unwrap()
+        );
+        pool.finish(0, WorkResult::Infra(failure));
+        resident.step(&mut judge).unwrap();
+        assert_eq!(
+            disabled_reason(&f.conn, CRITIC).as_deref(),
+            Some("turned off by a person")
+        );
+    }
+}
+
 /// §8.4: a build route whose only judge of another model is off asks for that judge.
 #[test]
 fn a_judge_that_is_switched_off_is_asked_for_once() {

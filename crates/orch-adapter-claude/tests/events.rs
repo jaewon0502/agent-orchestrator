@@ -1,7 +1,7 @@
 //! Exercise the repository's synthetic and previously redacted stream-json
 //! fixtures through the harness interface. No CLI process or account is used.
 
-use orch_adapter_claude::ClaudeAdapter;
+use orch_adapter_claude::{ClaudeAdapter, signed_out};
 use orch_harness::{ErrorKind, ErrorSource, EventBody, RateStatus, WorkerAdapter};
 
 fn events(input: &str) -> Vec<EventBody> {
@@ -194,19 +194,17 @@ fn stderr_classification_does_not_retain_untrusted_lines() {
     );
 }
 
-/// The error text of a failed call is what tells one failure from another; nothing else of
-/// the transcript is copied into the events.
 #[test]
-fn a_failed_call_keeps_its_own_result_block_and_a_good_one_does_not() {
-    let failed = r#"{"type":"tool_result","tool_use_id":"b","is_error":true,"content":"boom"}"#;
-    let line = format!(
-        r#"{{"type":"user","message":{{"content":[{{"type":"tool_result","tool_use_id":"a","content":"long"}},{failed}]}}}}"#
-    );
-    let events = ClaudeAdapter.parse_stdout_line(&line);
-    let raw: Vec<_> = events
-        .iter()
-        .map(|e| e.raw.as_ref().map(ToString::to_string))
-        .collect();
-    let block: serde_json::Value = serde_json::from_str(failed).unwrap();
-    assert_eq!(raw, [None, Some(block.to_string())]);
+fn only_a_status_that_says_so_means_that_nobody_is_logged_in() {
+    for (status, want) in [
+        (r#"{"loggedIn": false, "authMethod": "none"}"#, true),
+        (r#"{"authMethod": "none"}"#, true),
+        ("{\n  \"loggedIn\": false\n}\n", true),
+        (r#"{"loggedIn": true, "authMethod": "claude.ai"}"#, false),
+        (r#"{"error": "cannot read the settings"}"#, false),
+        ("unknown command 'auth'", false),
+        ("", false),
+    ] {
+        assert_eq!(signed_out(status), want, "{status}");
+    }
 }

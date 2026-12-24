@@ -101,7 +101,7 @@ pub(crate) fn turn_on(
     switched(tx, "offering_enabled", Level::Info, offering, why, now)
 }
 
-/// Turn `offering` off for `why`. One already off takes the new reason, with no new event.
+/// Turn `offering` off for `why`. One already off for that reason stays as it is.
 pub(crate) fn turn_off(
     tx: &Transaction<'_>,
     offering: &str,
@@ -109,14 +109,13 @@ pub(crate) fn turn_off(
     level: Level,
     now: f64,
 ) -> Result<(), StoreError> {
-    let was_off = disabled_reason(tx, offering)?.flatten().is_some();
+    if disabled_reason(tx, offering)?.flatten().as_deref() == Some(why) {
+        return Ok(());
+    }
     tx.execute(
         "UPDATE offerings SET disabled = 1, disabled_reason = ?2, updated_at = ?3 WHERE id = ?1",
         (offering, why, now),
     )?;
-    if was_off {
-        return Ok(());
-    }
     switched(tx, "offering_disabled", level, offering, why, now)
 }
 
