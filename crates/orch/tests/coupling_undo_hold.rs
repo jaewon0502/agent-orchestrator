@@ -692,6 +692,144 @@ fn undo_last_merge_and_undo_goal_over_real_unix_socket() {
     assert!(!files_after_goal.lines().any(|l| l == "a.txt"));
 }
 
+/// The person switches to the landed branch while the checks of an undo run: the merge is
+/// undone all the same, so the answer says so, and the branch follows later.
+#[test]
+fn an_undo_whose_landed_branch_must_wait_is_answered_as_done() {
+    let source: Arc<Mutex<Option<PathBuf>>> = Arc::default();
+    let seen = Arc::clone(&source);
+    let eng = LiveEngine::start_with_board(
+        "undo-wait",
+        move |conn, root| {
+            let (src, can, base_sha, c1_sha, c2_sha) = setup_undo_repos(root);
+            run_git(
+                &src,
+                &[
+                    "fetch",
+                    can.to_str().unwrap(),
+                    "refs/heads/main:refs/heads/orch/G1",
+                ],
+            );
+            orch_store::write(conn, |tx| {
+                tx.execute(
+                    "INSERT INTO repos (id, source_path, canonical_path, default_branch, \
+                     created_at) VALUES ('R1', ?1, ?2, 'main', ?3)",
+                    (src.to_str().unwrap(), can.to_str().unwrap(), NOW - 100.0),
+                )?;
+                orch_store::work::insert_goal(
+                    tx,
+                    &orch_store::work::NewGoal {
+                        id: "G1",
+                        repo_id: "R1",
+                        prompt: "undo while the branch is taken",
+                        state: "done",
+                        milestone: Some("M1"),
+                        allowed_effects: &[],
+                        created_at: Some(NOW - 90.0),
+                    },
+                    NOW - 90.0,
+                )?;
+                orch_store::v4::set_goal_phase(tx, "G1", "landed", NOW - 40.0)?;
+                orch_store::work::insert_lineage(tx, "L1", "R1", &[], &[], NOW - 90.0)?;
+                for (card, merge, new, old, at) in [
+                    ("C00001", "M1", &c1_sha, &base_sha, NOW - 60.0),
+                    ("C00002", "M2", &c2_sha, &c1_sha, NOW - 50.0),
+                ] {
+                    let spec = json!({"slug":card,"kind":"build","title":card,"instructions":"A"});
+                    orch_store::work::insert_cards(
+                        tx,
+                        &[orch_store::work::NewCard {
+                            id: card,
+                            goal_id: "G1",
+                            repo_id: "R1",
+                            lineage_id: "L1",
+                            slug: card,
+                            kind: "build",
+                            spec: &spec,
+                            depends_on: &[],
+                            state: "merged",
+                            acceptance_ref: None,
+                            acceptance_hashes: &[],
+                            hold_reason: None,
+                            hold_kind: None,
+                            created_at: Some(NOW - 80.0),
+                        }],
+                        NOW - 80.0,
+                    )?;
+                    tx.execute(
+                        "INSERT INTO merges (id, card_id, repo_id, candidate_sha, \
+                         expected_old_sha, status, enqueued_at, updated_at, merged_at) \
+                         VALUES (?1, ?2, 'R1', ?3, ?4, 'merged', ?5, ?5, ?5)",
+                        (merge, card, new, old, at),
+                    )?;
+                }
+                orch_store::v4::insert_landing(
+                    tx,
+                    &orch_store::v4::NewLanding {
+                        goal_id: "G1",
+                        repo_id: "R1",
+                        target: "branch",
+                        branch: "orch/G1",
+                        remote: None,
+                        sha: Some(&c2_sha),
+                        state: "landed",
+                        undo_of_merge_id: None,
+                        now: NOW - 40.0,
+                    },
+                )?;
+                Ok(())
+            })
+            .unwrap();
+            *source.lock().unwrap() = Some(src);
+        },
+        move |board| {
+            board.with_undo_check(move |_wt, _scope| {
+                let src = seen.lock().unwrap().clone().unwrap();
+                run_git(&src, &["switch", "-q", "orch/G1"]);
+                Ok(true)
+            })
+        },
+    );
+    let mut link = eng.connect();
+    let asked = link
+        .act(&ActionRequest {
+            request_id: "undo-wait".to_owned(),
+            action: ActionKind::UndoLastMerge,
+            item_id: None,
+            target: Some(TargetRef {
+                kind: Kind::Goal,
+                id: "G1".to_owned(),
+            }),
+            params: ActionParams::UndoLastMerge {
+                goal_id: Some("G1".to_owned()),
+                repo_id: None,
+            },
+            expect: Expect {
+                snapshot_seq: None,
+                item_version: None,
+                blueprint: None,
+                merge_id: Some("M2".to_owned()),
+            },
+        })
+        .unwrap();
+    assert_eq!(asked.status, ActionStatus::NeedsConfirm);
+    let challenge = asked.challenge.unwrap();
+    let done = link
+        .confirm(
+            &challenge.challenge_id,
+            "undo-wait-confirm".into(),
+            NOW + 3.0,
+        )
+        .unwrap();
+    assert_eq!(done.status, ActionStatus::Done);
+    let effects: Vec<Kind> = done.effects.iter().map(|e| e.kind).collect();
+    assert_eq!(effects, [Kind::Goal, Kind::Card, Kind::Merge]);
+    assert_eq!(done.effects[1].id, "C00002");
+    let ro = orch_store::open_read_only(&eng.db_path).unwrap();
+    let card = orch_store::read::get_card(&ro, "C00002").unwrap().unwrap();
+    assert_eq!(card.state, "held");
+}
+
 #[test]
 fn undo_without_check_hook_refuses_both_actions_and_preserves_refs_and_db() {
     let (tx_paths, rx_paths) = mpsc::channel();

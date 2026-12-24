@@ -2,7 +2,10 @@
 //! reading and called it normal, and a count outside its total is not a progress report.
 use orch_contract::{MessageKey, Snapshot};
 use orch_mock::MockEngine;
-use orch_tui::maedeup::{Maedeup, metrics::AgentMemory};
+use orch_tui::maedeup::{
+    Maedeup,
+    metrics::{AgentMemory, METRIC},
+};
 use ratatui::{
     Terminal,
     backend::TestBackend,
@@ -155,10 +158,9 @@ fn a_normal_host_and_an_empty_list_leave_the_home_as_it_was() {
         }
     }
     let page = screen(&measured(&nowhere, [Some(32), Some(16)]), SIZES[0]);
-    assert!(
-        memory(&page).contains("실제 점유 · 하위 포함 · 실측 2/2"),
-        "{page}"
-    );
+    // What is measured has another name on Linux.
+    let title = format!(" 메모리 · {METRIC} · 하위 포함 · 실측 2/2 ");
+    assert!(memory(&page).contains(&title), "{page}");
 }
 
 #[test]
