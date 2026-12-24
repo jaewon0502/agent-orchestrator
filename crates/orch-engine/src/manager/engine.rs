@@ -318,6 +318,7 @@ impl<'a> Engine<'a> {
             lineages: &lineages,
             now,
             base_paths: base.as_deref(),
+            repair: false,
         };
         Ok(write(self.conn, |tx| {
             // Intake's id source is infallible. Discard all provisional ids on a

@@ -465,21 +465,21 @@ impl World<'_> {
     ) -> Result<Option<Stall>, StoreError> {
         if let Ok(mut config) = applied::routes(self.conn, kind_str(card.spec.kind)) {
             let build = card.spec.kind == CardKind::Build;
-            let pinned = claim::pinned(self.conn, card)?;
-            if pinned.is_none() {
-                let off = &self.unavailable;
-                applied::keep_shares(self.conn, &mut config.workers, &config.quota, off, self.now)?;
+            match claim::pinned(self.conn, card)? {
+                Some(id) => config.workers.retain(|o| o.id == id),
+                None => {
+                    let off = &self.unavailable;
+                    applied::keep_shares(
+                        self.conn,
+                        &mut config.workers,
+                        &config.quota,
+                        off,
+                        self.now,
+                    )?;
+                }
             }
-            let routed = routed(card, &config.workers, &config.verifiers, retry, |o| {
-                self.available(o)
-            });
-            let pin_gone = pinned.is_some_and(|id| {
-                !config
-                    .workers
-                    .iter()
-                    .any(|o| o.id == id && self.available(o))
-            });
-            if !routed || pin_gone {
+            let usable = |o: &router::Offering| self.available(o);
+            if !routed(card, &config.workers, &config.verifiers, retry, usable) {
                 return Ok(Some(Stall::NoRoute));
             }
             let policy = config

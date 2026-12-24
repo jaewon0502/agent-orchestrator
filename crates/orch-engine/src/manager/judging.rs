@@ -590,18 +590,18 @@ impl Engine<'_> {
                         | WorkerFailure::ModelUnavailable => {
                             failure.apply_route(tx, o, self.verifiers.iter(), now)?;
                         }
-                        WorkerFailure::Drift
-                        | WorkerFailure::LoginRequired
-                        | WorkerFailure::Timeout
-                        | WorkerFailure::SensitiveOutput
-                        | WorkerFailure::VerifierError => {
-                            // A verifier can fail before launch or repeat a
-                            // deterministic failure. Exclude its route for
-                            // this review without disabling unrelated workers.
+                        // Nothing was started, for a busy seat or a stop. That says
+                        // nothing about the verifier.
+                        WorkerFailure::Transient if spend.is_none() => {}
+                        _ => {
+                            // A verifier can fail before launch, repeat a
+                            // deterministic failure or stay out of service.
+                            // Exclude its route for this review, so that the
+                            // next one is asked, without disabling unrelated
+                            // workers.
                             retry.judge_excluded.insert(o.id.clone(), now + 900.0);
                             work::save_card_retry(tx, &c.id, &retry, now)?;
                         }
-                        _ => {}
                     }
                     event(
                         tx,

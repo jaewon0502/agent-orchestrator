@@ -10,7 +10,10 @@ use orch_engine::{
     cards::parse_cards,
     control,
     gitops::{Canonical, CollectOpts, Git, GitOptions, Run},
-    hold_actions::retry_with_hint,
+    hold_actions::{
+        WorkspaceSource, complete_workspace_fix_with_tree, hint_kv_key,
+        record_workspace_opened_with_tree, retry_with_hint,
+    },
     manager::{
         Engine,
         cli::{Adapter, CliWorker, Failure, Request, Response, Usage, Workspace},
@@ -242,6 +245,8 @@ struct Checks {
     attempts: Vec<String>,
     merges: Vec<String>,
     late_red: bool,
+    /// The first recheck of the end-to-end card on main fails.
+    reject_flow: bool,
 }
 
 impl Checker for Checks {
@@ -277,6 +282,9 @@ impl Checker for Checks {
             suite,
             job.card.spec.kind == orch_engine::model::CardKind::Test && !job.recheck,
         );
+        if job.recheck && slug == "E2E" && std::mem::take(&mut self.reject_flow) {
+            return CheckResult::Fail("the flow does not fit main".into());
+        }
         CheckResult::Pass
     }
 }
@@ -480,6 +488,167 @@ fn an_undone_end_to_end_card_is_written_again() {
     run_suite(&git, MAIN_REF, "tests/e2e", false);
     assert_eq!(checks.attempts, ["T1", "B1", "E2E", "E2E"]);
     assert_eq!(checks.merges, ["B1", "E2E", "E2E"]);
+}
+
+/// The end-to-end tests fail on the merged main, and the person's hint reaches a worker who
+/// writes them anew. The failed ones are not merged again.
+#[test]
+fn an_end_to_end_card_that_failed_on_main_takes_a_hint_to_a_worker() {
+    let root = tempdir().unwrap();
+    let (git, mut conn, _) = setup(root.path());
+    let routes = [offering("one", "writer"), offering("two", "reviewer")];
+    let worktrees = tempdir().unwrap();
+    let mut worker = CliWorker {
+        adapter: Fake,
+        worktrees: worktrees.path().to_owned(),
+    };
+    let mut checks = Checks {
+        reject_flow: true,
+        ..Checks::default()
+    };
+    let mut run = |conn: &mut Connection, new: &[CardSpec]| {
+        let ports = Ports {
+            worker: &mut worker,
+            checker: &mut checks,
+            judge: &mut Fake,
+            clock: &Fake,
+        };
+        let mut engine =
+            Engine::new(conn, "R1", &git, &routes[..1], ports).with_verifiers(&routes[1..]);
+        if !new.is_empty() {
+            assert!(engine.add_cards("G1", new).unwrap().ok());
+        }
+        for n in 0..32 {
+            if !engine.tick().unwrap() {
+                break;
+            }
+            assert!(n < 31, "engine did not become idle");
+        }
+    };
+    let mut cards = parse_cards(CARDS).unwrap();
+    cards[2].depends_on.push("B1".into());
+    run(&mut conn, &cards);
+    let card = |conn: &Connection| read::get_card(conn, "C00003").unwrap().unwrap();
+    assert_eq!(card(&conn).hold_kind.as_deref(), Some("card_problem"));
+
+    retry_with_hint(
+        &mut conn,
+        "C00003",
+        "The flow starts with a sum",
+        Fake.now(),
+    )
+    .unwrap();
+    run(&mut conn, &[]);
+    assert_eq!(card(&conn).state, "merged");
+    let attempts = read::list_attempts_for_card(&conn, "C00003").unwrap();
+    assert_eq!(attempts.len(), 2);
+    let hint = read::kv_get(&conn, &hint_kv_key("C00003"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(hint["attempt"], attempts[1].id);
+    assert_eq!(checks.attempts, ["T1", "B1", "E2E", "E2E"]);
+    assert_eq!(checks.merges, ["B1", "E2E", "E2E"]);
+}
+
+/// The person writes the end-to-end tests of a held card. They are pinned and merged after
+/// their review, also when the card was held with other tests pinned: here for the
+/// environment, and then after its merge was undone.
+#[test]
+fn a_persons_end_to_end_tests_are_pinned_whatever_the_card_was_held_for() {
+    let root = tempdir().unwrap();
+    let (git, mut conn, _) = setup(root.path());
+    let routes = [offering("one", "writer"), offering("two", "reviewer")];
+    let worktrees = tempdir().unwrap();
+    let mut worker = CliWorker {
+        adapter: Fake,
+        worktrees: worktrees.path().to_owned(),
+    };
+    let mut checks = Checks {
+        reject_flow: true,
+        ..Checks::default()
+    };
+    let mut run = |conn: &mut Connection, new: &[CardSpec]| {
+        let ports = Ports {
+            worker: &mut worker,
+            checker: &mut checks,
+            judge: &mut Fake,
+            clock: &Fake,
+        };
+        let mut engine =
+            Engine::new(conn, "R1", &git, &routes[..1], ports).with_verifiers(&routes[1..]);
+        if !new.is_empty() {
+            assert!(engine.add_cards("G1", new).unwrap().ok());
+        }
+        for n in 0..32 {
+            if !engine.tick().unwrap() {
+                break;
+            }
+            assert!(n < 31, "engine did not become idle");
+        }
+    };
+    let card = |conn: &Connection| read::get_card(conn, "C00003").unwrap().unwrap();
+    let hand_in = |conn: &mut Connection, note: &str| {
+        let main = git.ref_value(MAIN_REF).unwrap().unwrap();
+        let folder = tempdir().unwrap();
+        git.archive_snapshot(&main, folder.path(), None).unwrap();
+        fs::create_dir_all(folder.path().join("tests/e2e")).unwrap();
+        fs::write(folder.path().join(FLOW), COMBINED).unwrap();
+        fs::write(folder.path().join("tests/e2e/note.txt"), note).unwrap();
+        let tree = git
+            .collect_tree(folder.path(), &CollectOpts::default())
+            .unwrap();
+        let start = git.tree_of(&main).unwrap();
+        let source = WorkspaceSource {
+            base_sha: Some(&main),
+            start_tree: Some(&start),
+            ..WorkspaceSource::default()
+        };
+        let path = folder.path().to_str().unwrap();
+        record_workspace_opened_with_tree(conn, "C00003", path, &source, Fake.now()).unwrap();
+        complete_workspace_fix_with_tree(conn, "C00003", &tree, &[], None, &[], Fake.now())
+            .unwrap();
+    };
+    let merged_note = || {
+        let folder = tempdir().unwrap();
+        git.archive_snapshot(MAIN_REF, folder.path(), None).unwrap();
+        fs::read_to_string(folder.path().join("tests/e2e/note.txt")).ok()
+    };
+
+    let mut cards = parse_cards(CARDS).unwrap();
+    cards[2].depends_on.push("B1".into());
+    run(&mut conn, &cards);
+    assert_eq!(card(&conn).state, "held");
+    assert!(card(&conn).acceptance_ref.is_some());
+    conn.execute(
+        "UPDATE cards SET hold_kind = 'infra' WHERE id = 'C00003'",
+        [],
+    )
+    .unwrap();
+    hand_in(&mut conn, "one");
+    run(&mut conn, &[]);
+    assert_eq!(card(&conn).state, "merged", "{:?}", card(&conn).hold_reason);
+    assert_eq!(merged_note().as_deref(), Some("one"));
+
+    let undone = execute_undo_last_merge_with_check(
+        &mut conn,
+        &git.path,
+        None,
+        &FolderGuard::default(),
+        "G1",
+        "M3",
+        Fake.now(),
+        |_, _| Ok(true),
+    )
+    .unwrap();
+    assert!(
+        matches!(undone, UndoLastOutcome::Undone { .. }),
+        "{undone:?}"
+    );
+    assert_eq!(card(&conn).hold_kind.as_deref(), Some("human_undo"));
+    hand_in(&mut conn, "two");
+    run(&mut conn, &[]);
+    assert_eq!(card(&conn).state, "merged", "{:?}", card(&conn).hold_reason);
+    assert_eq!(merged_note().as_deref(), Some("two"));
 }
 
 fn run_flow(late: bool) {

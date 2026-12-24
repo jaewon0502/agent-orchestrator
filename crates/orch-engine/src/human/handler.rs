@@ -62,8 +62,8 @@ use crate::gitops::{Canonical, CollectOpts, Git, GitOptions, WIP_PREFIX, check_a
 use crate::hold_actions::{
     EnableOutcome, HoldActionError, HoldActionOutcome, MAX_CARD_JSON_BYTES, MAX_HINT_CHARS,
     WorkspaceSource, accept_replan, complete_workspace_fix_with_tree, edit_card,
-    record_workspace_opened_with_tree, retry_with_hint, retry_with_route, skip_card,
-    workspace_kv_key,
+    record_workspace_opened_with_tree, refuse_workspace, retry_with_hint, retry_with_route,
+    skip_card, workspace_kv_key,
 };
 use crate::manager::apply::ApplyFailure;
 use crate::manager::finish::{self, End, Start};
@@ -2334,7 +2334,9 @@ impl Board {
                     (s.scope == "offering" && s.target.as_deref() == Some(offering_id))
                         || (s.scope == "vendor" && s.target.as_deref() == Some(vendor.as_str()))
                 });
-                if stopped {
+                let other_role = crate::manager::apply::card_routes(conn, &card.kind)
+                    .is_some_and(|routes| routes.iter().all(|o| o.id != *offering_id));
+                if stopped || other_role {
                     return Ok(Some(bad_request_response(req)));
                 }
             }
@@ -2808,6 +2810,17 @@ impl Board {
             &failures,
             now,
         );
+        // The hold's row keeps why, as it does for a fix refused after its checks.
+        let why = match &outcome {
+            Ok(HoldActionOutcome::CheckFailed { failures, .. }) => failures
+                .first()
+                .map(|check| format!("check_failed:{check}")),
+            Ok(HoldActionOutcome::NoChanges { .. }) => Some("no_changes".to_owned()),
+            _ => None,
+        };
+        if let Some(why) = why {
+            orch_store::write(conn, |tx| refuse_workspace(tx, card_id, &why, now)).map_err(drop)?;
+        }
         Ok(match outcome {
             Ok(HoldActionOutcome::CheckFailed { failures, .. }) => {
                 Finish::Refused(broken_rule(&failures, &inspection.paths))
@@ -4673,13 +4686,17 @@ fn query_diff(
             if !repo_path.exists() {
                 return Err(WireError::new(ErrorCode::NotFound));
             }
+            // An undone merge is no longer the card's change, and its revert never was (§26.4).
             let merge_pair: Option<(String, String)> = {
                 let mut stmt = ro
                     .prepare(
                         "SELECT expected_old_sha, candidate_sha \
-                         FROM merges \
+                         FROM merges m \
                          WHERE card_id = ?1 \
                            AND status IN ('merged', 'committing') \
+                           AND revert_of IS NULL \
+                           AND NOT EXISTS (SELECT 1 FROM merges r \
+                                           WHERE r.revert_of = m.id AND r.status = 'merged') \
                            AND expected_old_sha IS NOT NULL AND expected_old_sha != '' \
                            AND candidate_sha IS NOT NULL AND candidate_sha != '' \
                          ORDER BY CASE WHEN status = 'merged' THEN 0 ELSE 1 END ASC, \
@@ -4969,7 +4986,9 @@ fn parse_proof_text_arg(args: &Map<String, Value>) -> Result<&str, WireError> {
     Ok(id.as_str())
 }
 
-fn diagnosis_routes_from_db(conn: &Connection) -> Vec<RouteOption> {
+/// The routes a held card of `kind` can go on with: neither off nor stopped, and of the card's
+/// own role once a policy is applied.
+fn diagnosis_routes_from_db(conn: &Connection, kind: &str) -> Vec<RouteOption> {
     let stops = orch_store::read::active_stops(conn).unwrap_or_default();
     let is_stopped = |id: &str, vendor: &str| {
         stops.iter().any(|s| {
@@ -4977,20 +4996,6 @@ fn diagnosis_routes_from_db(conn: &Connection) -> Vec<RouteOption> {
                 || (s.scope == "vendor" && s.target.as_deref() == Some(vendor))
         })
     };
-    if let Some(config) = crate::manager::apply::applied_config(conn) {
-        let mut seen = std::collections::HashSet::new();
-        let mut routes = Vec::new();
-        for role in ["build", "tests", "fix"] {
-            for offering in config.role(role) {
-                if !is_stopped(&offering.id, &offering.model_vendor)
-                    && seen.insert(offering.id.clone())
-                {
-                    routes.push(route_option(&offering.id, &offering.model_vendor));
-                }
-            }
-        }
-        return routes;
-    }
     let Ok(mut stmt) = conn.prepare(
         "SELECT id, model_vendor FROM offerings \
          WHERE in_config = 1 AND disabled = 0 \
@@ -5002,9 +5007,19 @@ fn diagnosis_routes_from_db(conn: &Connection) -> Vec<RouteOption> {
     else {
         return Vec::new();
     };
-    rows.flatten()
+    let mut open: Vec<_> = rows
+        .flatten()
         .filter(|(id, vendor)| !is_stopped(id, vendor))
-        .map(|(id, vendor)| route_option(&id, &vendor))
+        .collect();
+    if let Some(routes) = crate::manager::apply::card_routes(conn, kind) {
+        open = routes
+            .into_iter()
+            .map(|o| (o.id, o.model_vendor))
+            .filter(|route| open.contains(route))
+            .collect();
+    }
+    open.iter()
+        .map(|(id, vendor)| route_option(id, vendor))
         .collect()
 }
 
@@ -5223,7 +5238,10 @@ impl Handler for EngineHandler {
                 let ro = orch_store::open_read_only(&db_path)
                     .map_err(|_| WireError::new(ErrorCode::Internal))?;
                 let diff = query_diff(&db_path, DiffSelector::Card(card_id), None).ok();
-                let routes = diagnosis_routes_from_db(&ro);
+                let card = orch_store::read::get_card(&ro, card_id)
+                    .map_err(|_| WireError::new(ErrorCode::Internal))?
+                    .ok_or_else(|| WireError::new(ErrorCode::NotFound))?;
+                let routes = diagnosis_routes_from_db(&ro, &card.kind);
                 let report = load_diagnosis(&ro, card_id, diff, routes)
                     .map_err(|_| WireError::new(ErrorCode::Internal))?
                     .ok_or_else(|| WireError::new(ErrorCode::NotFound))?;
@@ -9021,6 +9039,111 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(missing.code, ErrorCode::NotFound);
+    }
+
+    /// With the shipped `routes.toml` each kind of card has routes of its own. The diagnosis
+    /// offers those alone, in their order, and a route of another role is refused.
+    #[test]
+    fn a_held_card_is_offered_and_takes_only_the_routes_of_its_own_role() {
+        use crate::manager::apply::{applied_config, apply, plan};
+        for kind in ["chore", "test", "build"] {
+            let f = Fixture::new();
+            let (handler, desk) = f.pair();
+            let mut conn = f.conn();
+            let control = tempfile::tempdir().unwrap();
+            std::fs::create_dir(control.path().join("rubrics")).unwrap();
+            crate::policy::init::write_templates(control.path()).unwrap();
+            // The one name the person has to fill in.
+            let aliases = control.path().join("aliases.toml");
+            let shipped = std::fs::read_to_string(&aliases).unwrap();
+            let filled = shipped.replace("\nmodel = \"\"", "\nmodel = \"agy-model\"");
+            std::fs::write(&aliases, filled).unwrap();
+            let hash = plan(&conn, control.path()).unwrap().hash;
+            apply(&mut conn, control.path(), &hash, 90.0).unwrap();
+            seed_goal(&mut conn, "G1", 90.0);
+            orch_store::write(&mut conn, |tx| {
+                orch_store::work::insert_lineage(tx, "L1", "R1", &[], &[], 90.0)?;
+                orch_store::work::insert_cards(
+                    tx,
+                    &[orch_store::work::NewCard {
+                        id: "C00001",
+                        goal_id: "G1",
+                        repo_id: "R1",
+                        lineage_id: "L1",
+                        slug: "held",
+                        kind,
+                        spec: &serde_json::json!({}),
+                        depends_on: &[],
+                        state: "held",
+                        acceptance_ref: None,
+                        acceptance_hashes: &[],
+                        hold_reason: Some("three strikes"),
+                        hold_kind: Some("strikes"),
+                        created_at: Some(90.0),
+                    }],
+                    90.0,
+                )
+            })
+            .unwrap();
+            desk.board()
+                .publish(&conn, &EngineFacts::new("run-1", 100.0), 100.0)
+                .unwrap();
+            let config = applied_config(&conn).unwrap();
+            let role: Vec<_> = config.role(kind).iter().map(|o| o.id.clone()).collect();
+            let offered = || -> Vec<String> {
+                let args = serde_json::json!({"card_id": "C00001"});
+                let answer = handler
+                    .query("diagnosis", args.as_object().unwrap(), &peer())
+                    .unwrap();
+                let report: orch_contract::FailureDiagnosis =
+                    serde_json::from_value(answer).unwrap();
+                report.routes.into_iter().map(|r| r.offering_id).collect()
+            };
+            assert_eq!(offered(), role, "{kind}");
+
+            let pick = |id: &str| {
+                request(
+                    ActionKind::HoldRetryRoute,
+                    ActionParams::HoldRetryRoute {
+                        card_id: "C00001".into(),
+                        offering_id: id.into(),
+                    },
+                )
+            };
+            let board = desk.board();
+            let others: Vec<_> = config
+                .offerings()
+                .into_iter()
+                .filter(|o| !role.contains(&o.id))
+                .collect();
+            assert!(!others.is_empty());
+            for other in others {
+                let refused = board
+                    .hold_preflight_rejection(&conn, &pick(&other.id))
+                    .unwrap()
+                    .expect("a route of another role");
+                assert_eq!(refused.error.unwrap().code, "bad_request");
+                assert!(retry_with_route(&mut conn, "C00001", &other.id, 101.0).is_err());
+            }
+            let card = read::get_card(&conn, "C00001").unwrap().unwrap();
+            assert_eq!(card.state, "held");
+            let fields = orch_store::v4::get_card_v4_fields(&conn, "C00001").unwrap();
+            assert_eq!(fields.unwrap().pinned_offering, None);
+
+            conn.execute(
+                "UPDATE offerings SET disabled = 1 WHERE id = ?1",
+                [&role[0]],
+            )
+            .unwrap();
+            assert_eq!(offered(), role[1..], "{kind}: one is off");
+            assert!(
+                board
+                    .hold_preflight_rejection(&conn, &pick(&role[1]))
+                    .unwrap()
+                    .is_none()
+            );
+            retry_with_route(&mut conn, "C00001", &role[1], 101.0).unwrap();
+        }
     }
 
     #[test]

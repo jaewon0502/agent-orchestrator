@@ -195,7 +195,7 @@ pub(super) fn choose_workers(
     Ok(())
 }
 
-/// The offering a person sent `card` to.
+/// The offering a person sent `card` to: it takes no other.
 pub(super) fn pinned(
     conn: &Connection,
     card: &Card,

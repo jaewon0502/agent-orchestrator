@@ -477,6 +477,16 @@ pub fn retry_with_route(
                 "offering or vendor is stopped by policy",
             ));
         }
+        // The scheduler picks from the role of the card's kind alone, so a route of another
+        // role would leave the card waiting for good.
+        if crate::manager::apply::card_routes(tx, &card.kind)
+            .is_some_and(|routes| routes.iter().all(|o| o.id != offering_id))
+        {
+            invalid_err = Some("offering is not in the role of the card's kind");
+            return Err(StoreError::Invalid(
+                "offering is not in the role of the card's kind",
+            ));
+        }
         if is_v4 {
             let _ = v4::set_card_pinned_offering(tx, card_id, Some(offering_id), now)?;
         }
@@ -683,7 +693,7 @@ pub fn accept_replan(
         )?;
         let _ = work::unhold_card(tx, card_id, Some("cancelled"), now)?;
         // §25.5 U54: preserve the original lineage's strike history when accepting a replan.
-        clear_lineage_hold_preserving_strikes(tx, &card.lineage_id, now)?;
+        let along = clear_lineage_hold_preserving_strikes(tx, &card.lineage_id, now)?;
         let tests = spec_of(&card).map(|s| tests_of(&s)).unwrap_or_default();
         let kind = if weakens { "weaken" } else { "neutral" };
         reopen_goal(tx, &card.goal_id, now)?;
@@ -695,6 +705,7 @@ pub fn accept_replan(
                 "replacement_card_ids": created_ids,
                 "change": {"kind": kind, "tests": tests, "attempt": attempt},
             }),
+            &along,
             now,
             &mut emit_err,
         )?;
@@ -714,7 +725,7 @@ pub fn accept_replan(
 }
 
 /// Skip a held card (`ActionParams::HoldSkipCard`), moving it to `"cancelled"` and unholding its
-/// lineage if no other held cards remain on that lineage.
+/// lineage if no other card is held there for failures of its own.
 ///
 /// # Errors
 /// Returns [`HoldActionError::Invalid`] on malformed `card_id` or non-finite `now`, or propagates
@@ -735,9 +746,9 @@ pub fn skip_card(
             return missing_or_stale(tx, card_id);
         };
         let _ = work::unhold_card(tx, card_id, Some("cancelled"), now)?;
-        release_lineage_if_clear(tx, &card.lineage_id, now)?;
+        let along = release_lineage_if_clear(tx, &card.lineage_id, now)?;
         let extra = asked_change(&card, None);
-        emit_unheld(tx, &card, "skip_card", extra, now, &mut emit_err)?;
+        emit_unheld(tx, &card, "skip_card", extra, &along, now, &mut emit_err)?;
         Ok(HoldActionOutcome::Applied {
             card_id: card.id,
             lineage_id: card.lineage_id,
@@ -1062,13 +1073,15 @@ pub fn complete_workspace_fix_with_tree(
         ws.insert("result_tree".to_owned(), json!(result_tree));
         kv_set(tx, &key, &Value::Object(ws), now)?;
 
+        // The person's tests take the place of the pinned ones, whatever the hold was for.
+        drop_end_to_end_pin(tx, &card)?;
         tx.execute(
             "UPDATE cards SET state = 'checking', hold_kind = NULL, hold_reason = NULL, \
              updated_at = ?1 WHERE id = ?2 AND state = 'held'",
             (now, &card.id),
         )?;
         tx.execute("DELETE FROM card_retry WHERE card_id = ?1", [&card.id])?;
-        release_lineage_if_clear(tx, &card.lineage_id, now)?;
+        let along = release_lineage_if_clear(tx, &card.lineage_id, now)?;
         reopen_goal(tx, &card.goal_id, now)?;
         emit_unheld(
             tx,
@@ -1080,6 +1093,7 @@ pub fn complete_workspace_fix_with_tree(
                 "result_tree": result_tree,
                 "next_state": "checking",
             }),
+            &along,
             now,
             &mut emit_err,
         )?;
@@ -1237,6 +1251,23 @@ fn missing_or_stale(tx: &Transaction<'_>, card_id: &str) -> Result<HoldActionOut
     })
 }
 
+/// Take the pin off an end-to-end card, so that new tests can be written and pinned. A card
+/// still pinned goes back to the merge queue with the same tests and no worker, and refuses
+/// any others. The ref itself stays until the next pin replaces it.
+fn drop_end_to_end_pin(
+    tx: &Transaction<'_>,
+    card: &orch_store::read::CardRow,
+) -> Result<bool, StoreError> {
+    if card.acceptance_ref.is_none() || card.spec["end_to_end"] != true {
+        return Ok(false);
+    }
+    tx.execute(
+        "UPDATE cards SET acceptance_ref = NULL, acceptance_hashes = '[]' WHERE id = ?1",
+        [&card.id],
+    )?;
+    Ok(true)
+}
+
 fn release_for_retry(
     tx: &Transaction<'_>,
     card: &orch_store::read::CardRow,
@@ -1245,53 +1276,97 @@ fn release_for_retry(
     now: f64,
     emit_err: &mut Option<EmitError>,
 ) -> Result<String, StoreError> {
-    let next_state = if card.acceptance_ref.is_some() {
-        "pinned"
-    } else {
-        "waiting"
-    };
-    let _ = work::unhold_card(tx, &card.id, None, now)?;
+    // Tests held for the environment are not at fault: they are merged as they are.
+    let keeps_pin = card.acceptance_ref.is_some()
+        && (card.hold_kind.as_deref() == Some("infra") || !drop_end_to_end_pin(tx, card)?);
+    let next_state = if keeps_pin { "pinned" } else { "waiting" };
+    release_card(tx, &card.id, now)?;
     work::unhold_lineage(tx, &card.lineage_id, now)?;
     work::reset_strikes(tx, &card.lineage_id, now)?;
-    // Match `manager/holds.rs` explicit unhold semantics so stale retry backoff, blocked vendors,
-    // and infra streaks do not silently prevent the human-requested retry or route choice.
-    kv_set(
-        tx,
-        &format!("card:{}:infra_streak", card.id),
-        &json!(0),
-        now,
-    )?;
-    work::save_card_retry(tx, &card.id, &work::CardRetry::default(), now)?;
+    let along = if card.hold_kind.as_deref() == Some("strikes") {
+        release_held_along(tx, &card.lineage_id, now)?
+    } else {
+        Vec::new()
+    };
     reopen_goal(tx, &card.goal_id, now)?;
-    if read::kv_get(tx, &format!("card:{}:hold_lineages", card.id))?.is_some() {
-        kv_set(
-            tx,
-            &format!("card:{}:hold_lineages", card.id),
-            &Value::Null,
-            now,
-        )?;
-    }
-    emit_unheld(tx, card, action, extra, now, emit_err)?;
+    emit_unheld(tx, card, action, extra, &along, now, emit_err)?;
     Ok(next_state.to_owned())
+}
+
+/// Take a card out of its hold. Match `manager/holds.rs` explicit unhold semantics so stale
+/// retry backoff, blocked vendors, and infra streaks do not silently prevent the
+/// human-requested retry or route choice.
+fn release_card(tx: &Transaction<'_>, card_id: &str, now: f64) -> Result<(), StoreError> {
+    let _ = work::unhold_card(tx, card_id, None, now)?;
+    kv_set(tx, &format!("card:{card_id}:infra_streak"), &json!(0), now)?;
+    work::save_card_retry(tx, card_id, &work::CardRetry::default(), now)?;
+    let key = format!("card:{card_id}:hold_lineages");
+    if read::kv_get(tx, &key)?.is_some() {
+        kv_set(tx, &key, &Value::Null, now)?;
+    }
+    Ok(())
+}
+
+/// Release the cards the third failure in a lineage held along with the one that failed. The
+/// person is asked once for all of them (§5), so they go on when that hold is answered. While
+/// a held card has open failures of its own, the question stands and none is released. A retry
+/// cleared the failures of the whole lineage before this, so it releases every one.
+fn release_held_along(
+    tx: &Transaction<'_>,
+    lineage_id: &str,
+    now: f64,
+) -> Result<Vec<String>, StoreError> {
+    let strikes = work::open_strikes(tx, lineage_id)?;
+    let filter = read::CardFilter {
+        lineage_id: Some(lineage_id),
+        ..read::CardFilter::default()
+    };
+    let held: Vec<String> = read::list_cards(tx, filter)?
+        .into_iter()
+        .filter(|c| c.state == "held" && c.hold_kind.as_deref() == Some("strikes"))
+        .map(|c| c.id)
+        .collect();
+    if strikes
+        .iter()
+        .filter_map(|s| s.card_id.as_ref())
+        .any(|id| held.contains(id))
+    {
+        return Ok(Vec::new());
+    }
+    for id in &held {
+        release_card(tx, id, now)?;
+    }
+    Ok(held)
+}
+
+/// Whether nothing holds the lineage any more, and the cards released with it.
+fn release_others(
+    tx: &Transaction<'_>,
+    lineage_id: &str,
+    now: f64,
+) -> Result<(bool, Vec<String>), StoreError> {
+    let along = release_held_along(tx, lineage_id, now)?;
+    let remaining_held: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM cards WHERE lineage_id = ?1 AND state = 'held'",
+        [lineage_id],
+        |r| r.get(0),
+    )?;
+    Ok((remaining_held == 0 || !along.is_empty(), along))
 }
 
 fn clear_lineage_hold_preserving_strikes(
     tx: &Transaction<'_>,
     lineage_id: &str,
     now: f64,
-) -> Result<(), StoreError> {
-    let remaining_held: i64 = tx.query_row(
-        "SELECT COUNT(*) FROM cards WHERE lineage_id = ?1 AND state = 'held'",
-        [lineage_id],
-        |r| r.get(0),
-    )?;
-    if remaining_held == 0 {
+) -> Result<Vec<String>, StoreError> {
+    let (clear, along) = release_others(tx, lineage_id, now)?;
+    if clear {
         tx.execute(
             "UPDATE lineages SET held = 0, hold_reason = NULL, updated_at = ?1 WHERE id = ?2",
             (now, lineage_id),
         )?;
     }
-    Ok(())
+    Ok(along)
 }
 
 /// The new plan of the card's latest premise review, the attempt that reviewed it and whether
@@ -1531,17 +1606,13 @@ fn release_lineage_if_clear(
     tx: &Transaction<'_>,
     lineage_id: &str,
     now: f64,
-) -> Result<(), StoreError> {
-    let remaining_held: i64 = tx.query_row(
-        "SELECT COUNT(*) FROM cards WHERE lineage_id = ?1 AND state = 'held'",
-        [lineage_id],
-        |r| r.get(0),
-    )?;
-    if remaining_held == 0 {
+) -> Result<Vec<String>, StoreError> {
+    let (clear, along) = release_others(tx, lineage_id, now)?;
+    if clear {
         work::unhold_lineage(tx, lineage_id, now)?;
         work::reset_strikes(tx, lineage_id, now)?;
     }
-    Ok(())
+    Ok(along)
 }
 
 /// A card that goes on needs its goal: one undone after the goal was done (§25.6) would wait
@@ -1558,6 +1629,7 @@ fn emit_unheld(
     card: &orch_store::read::CardRow,
     action: &str,
     extra: Value,
+    along: &[String],
     now: f64,
     emit_err: &mut Option<EmitError>,
 ) -> Result<(), StoreError> {
@@ -1569,6 +1641,9 @@ fn emit_unheld(
         _ => Map::new(),
     };
     payload.insert("action".to_owned(), Value::String(action.to_owned()));
+    if !along.is_empty() {
+        payload.insert("cards".to_owned(), json!(along));
+    }
     if let Err(err) = events::emit(tx, "unheld", Level::Info, &subjects, &payload, now) {
         *emit_err = Some(err);
         return Err(StoreError::Invalid("failed to emit unheld event"));
@@ -1747,6 +1822,103 @@ mod tests {
             Ok(())
         })
         .unwrap();
+    }
+
+    /// An end-to-end card held after its pinned tests failed on `main` (`kind` card_problem),
+    /// after three failures (`strikes`), or for the environment (`infra`).
+    fn hold_pinned_end_to_end(conn: &mut Connection, kind: &str) {
+        let mut spec = crate::model::CardSpec::new(
+            "fix-401",
+            crate::model::CardKind::Test,
+            "Whole flow",
+            "Test the whole flow.",
+        );
+        spec.end_to_end = true;
+        let spec = crate::manager::codec::spec_to_value(&spec).to_string();
+        orch_store::write(conn, |tx| {
+            tx.execute(
+                "UPDATE cards SET kind = 'test', spec = ?1, hold_kind = ?2, \
+                 acceptance_ref = 'refs/orch/acceptance/C00014', \
+                 acceptance_hashes = '[[\"tests/e2e/test_flow.py\", \"00\"]]' WHERE id = 'C00014'",
+                (&spec, kind),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    type Release = fn(&mut Connection) -> Result<HoldActionOutcome, HoldActionError>;
+
+    /// The three ways to ask for new work from a worker.
+    const RELEASES: [Release; 3] = [
+        |conn| retry_with_hint(conn, "C00014", "The flow ends at the list", NOW),
+        |conn| retry_with_route(conn, "C00014", "offering-b", NOW),
+        |conn| {
+            edit_card(
+                conn,
+                "C00014",
+                r#"{"instructions":"Stop at the list."}"#,
+                NOW,
+            )
+        },
+    ];
+
+    #[test]
+    fn an_end_to_end_card_whose_tests_failed_on_main_goes_back_to_a_worker() {
+        for kind in ["card_problem", "strikes"] {
+            for release in RELEASES {
+                let (_dir, mut conn) = setup_held_db();
+                hold_pinned_end_to_end(&mut conn, kind);
+                let out = release(&mut conn).unwrap();
+                assert!(
+                    matches!(&out, HoldActionOutcome::Applied { next_state, .. } if next_state == "waiting"),
+                    "{kind}: {out:?}"
+                );
+                let card = read::get_card(&conn, "C00014").unwrap().unwrap();
+                assert_eq!(card.state, "waiting");
+                assert_eq!(card.acceptance_ref, None);
+                assert!(card.acceptance_hashes.is_empty());
+            }
+        }
+    }
+
+    /// The person's tests are pinned after their judgment, so the ones before make room,
+    /// whatever the card was held for.
+    #[test]
+    fn a_persons_end_to_end_tests_replace_the_pinned_ones() {
+        for kind in ["card_problem", "infra", "strikes"] {
+            let (_dir, mut conn) = setup_held_db();
+            hold_pinned_end_to_end(&mut conn, kind);
+            let source = WorkspaceSource {
+                base_sha: Some("1111111111111111111111111111111111111111"),
+                start_tree: Some("2222222222222222222222222222222222222222"),
+                ..WorkspaceSource::default()
+            };
+            record_workspace_opened_with_tree(&mut conn, "C00014", "/tmp/ws/C00014", &source, NOW)
+                .unwrap();
+            let fixed = "3333333333333333333333333333333333333333";
+            complete_workspace_fix_with_tree(&mut conn, "C00014", fixed, &[], None, &[], NOW + 1.0)
+                .unwrap();
+            let card = read::get_card(&conn, "C00014").unwrap().unwrap();
+            assert_eq!(card.state, "checking");
+            assert_eq!(card.acceptance_ref, None, "{kind}");
+        }
+    }
+
+    #[test]
+    fn an_end_to_end_card_held_for_the_environment_keeps_its_tests() {
+        for release in RELEASES {
+            let (_dir, mut conn) = setup_held_db();
+            hold_pinned_end_to_end(&mut conn, "infra");
+            let out = release(&mut conn).unwrap();
+            assert!(
+                matches!(&out, HoldActionOutcome::Applied { next_state, .. } if next_state == "pinned"),
+                "{out:?}"
+            );
+            let card = read::get_card(&conn, "C00014").unwrap().unwrap();
+            assert_eq!(card.state, "pinned");
+            assert!(card.acceptance_ref.is_some() && !card.acceptance_hashes.is_empty());
+        }
     }
 
     /// A card of goal G1 that waits on the held card.
@@ -1934,6 +2106,113 @@ mod tests {
             retry_with_hint(&mut conn, "C00014", "again", NOW + 1.0).unwrap(),
             HoldActionOutcome::Stale
         );
+    }
+
+    /// C00014 failed three times. C00015, of the same lineage and never tried, was held with
+    /// it. `own` is how many of the three failures were C00015's.
+    fn hold_sibling_along(conn: &mut Connection, own: usize) {
+        orch_store::write(conn, |tx| {
+            tx.execute(
+                "INSERT INTO cards (id, goal_id, repo_id, lineage_id, slug, kind, spec, state, \
+                 hold_reason, hold_kind, created_at, updated_at) \
+                 SELECT 'C00015', goal_id, repo_id, lineage_id, 'sibling', kind, spec, state, \
+                 hold_reason, hold_kind, created_at, updated_at FROM cards WHERE id = 'C00014'",
+                [],
+            )?;
+            tx.execute("UPDATE lineages SET strikes = 0 WHERE id = 'L1'", [])?;
+            for i in 0..3 {
+                let card = if i < own { "C00015" } else { "C00014" };
+                work::add_strike(
+                    tx,
+                    "L1",
+                    &work::Strike {
+                        card_id: Some(card),
+                        test_ids: &[],
+                        attempt_id: None,
+                        verdict_id: None,
+                        reason: Some("acceptance"),
+                    },
+                    NOW - 10.0,
+                )?;
+            }
+            events::emit(
+                tx,
+                "held",
+                Level::High,
+                &BTreeMap::from([("card".to_owned(), "C00014".to_owned())]),
+                json!({"strikes": 3, "cards": ["C00014", "C00015"]})
+                    .as_object()
+                    .unwrap(),
+                NOW - 10.0,
+            )
+            .unwrap();
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// The person is asked once for a lineage held after three failures. Whatever they
+    /// answer, the cards that only waited behind the failed one go on.
+    #[test]
+    fn an_answered_strike_hold_releases_the_cards_held_along_with_it() {
+        const TREE: &str = "2222222222222222222222222222222222222222";
+        let fixed: Release = |conn| {
+            let source = WorkspaceSource {
+                base_sha: Some("1111111111111111111111111111111111111111"),
+                start_tree: Some("4b825dc642cb6eb9a060e54bf8d69288fbee4904"),
+                ..WorkspaceSource::default()
+            };
+            record_workspace_opened_with_tree(conn, "C00014", "/tmp/ws/C00014", &source, NOW)?;
+            complete_workspace_fix_with_tree(conn, "C00014", TREE, &[], None, &[], NOW)
+        };
+        let replanned: Release = |conn| {
+            attach_two_card_replan(conn, &[]);
+            accept_replan(conn, "C00014", NOW)
+        };
+        let skipped: Release = |conn| skip_card(conn, "C00014", NOW);
+        for release in RELEASES.into_iter().chain([fixed, replanned, skipped]) {
+            let (_dir, mut conn) = setup_held_db();
+            hold_sibling_along(&mut conn, 0);
+            assert!(events::held_since(&conn).unwrap().contains_key("C00015"));
+            let out = release(&mut conn).unwrap();
+            assert!(matches!(out, HoldActionOutcome::Applied { .. }), "{out:?}");
+            let sibling = read::get_card(&conn, "C00015").unwrap().unwrap();
+            assert_eq!(
+                (sibling.state.as_str(), sibling.hold_kind),
+                ("waiting", None)
+            );
+            assert!(!read::get_lineage(&conn, "L1").unwrap().unwrap().held);
+            assert!(events::held_since(&conn).unwrap().is_empty());
+        }
+    }
+
+    /// Skipping one failed card says nothing about another that failed too.
+    #[test]
+    fn a_card_with_failures_of_its_own_stays_held_when_another_is_skipped() {
+        let (_dir, mut conn) = setup_held_db();
+        hold_sibling_along(&mut conn, 1);
+        skip_card(&mut conn, "C00014", NOW).unwrap();
+        let sibling = read::get_card(&conn, "C00015").unwrap().unwrap();
+        assert_eq!(sibling.state, "held");
+        let lineage = read::get_lineage(&conn, "L1").unwrap().unwrap();
+        assert!(lineage.held);
+        assert_eq!(lineage.strikes, 3);
+    }
+
+    /// A retry starts the count of the whole lineage anew, so no card of it stays behind with
+    /// failures that no longer count.
+    #[test]
+    fn a_retry_also_releases_a_card_with_failures_of_its_own() {
+        for release in RELEASES {
+            let (_dir, mut conn) = setup_held_db();
+            hold_sibling_along(&mut conn, 1);
+            release(&mut conn).unwrap();
+            let sibling = read::get_card(&conn, "C00015").unwrap().unwrap();
+            assert_eq!(sibling.state, "waiting");
+            let lineage = read::get_lineage(&conn, "L1").unwrap().unwrap();
+            assert_eq!((lineage.held, lineage.strikes), (false, 0));
+            assert!(work::open_strikes(&conn, "L1").unwrap().is_empty());
+        }
     }
 
     #[test]
@@ -2482,7 +2761,7 @@ mod tests {
 
     #[test]
     fn retry_with_route_clears_retry_backoff_and_rejects_disabled_or_stopped_routes() {
-        let (_dir, mut conn) = setup_held_db();
+        let (dir, mut conn) = setup_held_db();
         // Seed a disabled offering and a stale CardRetry blocking `google` for 1 hour.
         let mut blocked_vendors = std::collections::BTreeSet::new();
         blocked_vendors.insert("google".to_owned());
@@ -2584,47 +2863,107 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        let can_dir = _dir.path().join("can.git");
+        assert_eq!(
+            planned(&dir, &mut conn, NOW + 2.0).as_deref(),
+            Some("offering-b")
+        );
+    }
+
+    /// The route the scheduler gives C00014 at `now`, with `offering-a` ahead of `offering-b`.
+    fn planned(dir: &tempfile::TempDir, conn: &mut Connection, now: f64) -> Option<String> {
         let git_runner = crate::gitops::Git::new(
-            &_dir.path().join("gitconfig"),
+            &dir.path().join("gitconfig"),
             crate::gitops::GitOptions::default(),
         )
         .unwrap();
-        let git = crate::gitops::Canonical::new(git_runner, &can_dir);
-        let offering_a = crate::router::Offering {
-            id: "offering-a".into(),
-            harness: "claude".into(),
+        let git = crate::gitops::Canonical::new(git_runner, &dir.path().join("can.git"));
+        let offering = |id: &str, vendor: &str| crate::router::Offering {
+            id: id.into(),
+            harness: "fake".into(),
             route: "sub".into(),
-            model_alias: "sonnet".into(),
-            model: "claude-sonnet".into(),
+            model_alias: vendor.into(),
+            model: format!("{vendor}-model"),
             effort: None,
-            model_vendor: "anthropic".into(),
-            limit_owner: "acct-a".into(),
+            model_vendor: vendor.into(),
+            limit_owner: id.into(),
         };
-        let offering_b = crate::router::Offering {
-            id: "offering-b".into(),
-            harness: "agy".into(),
-            route: "sub".into(),
-            model_alias: "gemini".into(),
-            model: "gemini-pro".into(),
-            effort: None,
-            model_vendor: "google".into(),
-            limit_owner: "acct-b".into(),
-        };
-        let offerings = vec![offering_a.clone(), offering_b.clone()];
-        let verifiers = vec![offering_a];
-        let card_row = read::get_card(&conn, "C00014").unwrap().unwrap();
-        let card = crate::manager::codec::card_from_row(&card_row).unwrap();
-        let cards = vec![card.clone()];
-        let clock = FixedClock(NOW + 2.0);
+        let offerings = [
+            offering("offering-a", "anthropic"),
+            offering("offering-b", "google"),
+        ];
+        let row = read::get_card(conn, "C00014").unwrap().unwrap();
+        let card = crate::manager::codec::card_from_row(&row).unwrap();
+        let clock = FixedClock(now);
         let engine = crate::manager::Engine::for_phase_test(
-            &mut conn, "R1", &git, &offerings, &verifiers, &clock,
+            conn, "R1", &git, &offerings, &offerings, &clock,
         );
         let picked = engine
-            .planned_route_for_test(&cards, &card)
-            .unwrap()
-            .expect("pinned offering-b must be dispatchable after retry_with_route");
-        assert_eq!(picked.0.id, "offering-b");
+            .planned_route_for_test(std::slice::from_ref(&card), &card)
+            .unwrap();
+        picked.map(|(offering, _)| offering.id)
+    }
+
+    /// The scheduler keeps a build away from the author of its tests and from a route that
+    /// just failed. Neither stands in the way of the route a person picked.
+    #[test]
+    fn a_picked_route_wins_over_the_tests_author_and_a_transient_failure() {
+        let (dir, mut conn) = setup_held_db();
+        orch_store::write(&mut conn, |tx| {
+            tx.execute(
+                "INSERT INTO cards (id, goal_id, repo_id, lineage_id, slug, kind, spec, state, \
+                 created_at, updated_at) \
+                 SELECT 'C00013', goal_id, repo_id, lineage_id, 'test-401', 'test', '{}', \
+                 'pinned', 1, 1 FROM cards WHERE id = 'C00014'",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO attempts (id, card_id, lineage_id, role, offering_id, host_id, \
+                 base_sha, start_tree, started_at, ended_at, outcome, result_tree) \
+                 VALUES ('A00001', 'C00013', 'L1', 'test', 'offering-b', 'local', 'b', 's', 1, \
+                 2, 'succeeded', 't')",
+                [],
+            )?;
+            tx.execute(
+                "UPDATE cards SET spec = json_set(spec, '$.acceptance', json( \
+                 '{\"card\":\"C00013\",\"paths\":[\"tests/**\"],\"test_ids\":[\"test_401\"]}')) \
+                 WHERE id = 'C00014'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let ready = |conn: &Connection| {
+            conn.execute("UPDATE cards SET state = 'ready' WHERE id = 'C00014'", [])
+                .unwrap()
+        };
+        retry_with_hint(&mut conn, "C00014", "Return 401", NOW).unwrap();
+        ready(&conn);
+        assert_eq!(
+            planned(&dir, &mut conn, NOW).as_deref(),
+            Some("offering-a"),
+            "without a pick the author of the tests stays out"
+        );
+
+        conn.execute("UPDATE cards SET state = 'held' WHERE id = 'C00014'", [])
+            .unwrap();
+        retry_with_route(&mut conn, "C00014", "offering-b", NOW).unwrap();
+        ready(&conn);
+        assert_eq!(planned(&dir, &mut conn, NOW).as_deref(), Some("offering-b"));
+
+        orch_store::write(&mut conn, |tx| {
+            let retry = work::CardRetry {
+                not_before: NOW + 30.0,
+                avoid: ["offering-b".to_owned()].into(),
+                ..work::CardRetry::default()
+            };
+            work::save_card_retry(tx, "C00014", &retry, NOW)
+        })
+        .unwrap();
+        assert_eq!(planned(&dir, &mut conn, NOW), None);
+        assert_eq!(
+            planned(&dir, &mut conn, NOW + 30.0).as_deref(),
+            Some("offering-b")
+        );
     }
 
     struct FixedClock(f64);

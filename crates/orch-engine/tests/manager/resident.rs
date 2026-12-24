@@ -882,6 +882,59 @@ fn verifier_error_excludes_that_route_for_fifteen_minutes_across_restart() {
     assert_eq!(row(&f, CARD).state, "merged");
 }
 
+/// A verifier that stays out of service must not keep the change from the next one. One whose
+/// CLI was never started, as with a busy seat, is asked again.
+#[test]
+fn a_verifier_that_keeps_failing_gives_way_to_the_next_one() {
+    use orch_engine::manager::cli::Usage;
+    struct Down {
+        started: bool,
+        asked: Vec<String>,
+    }
+    impl orch_engine::manager::ports::LiveJudge for Down {
+        fn try_judge(&mut self, job: Review<'_>, _: &str) -> Result<Verdict, WorkerFailure> {
+            self.asked.push(job.offering.id.clone());
+            if job.offering.harness == "claude" {
+                Err(WorkerFailure::Transient)
+            } else {
+                Ok(pass())
+            }
+        }
+
+        fn spend(&self) -> Option<Usage> {
+            self.started.then(Usage::default)
+        }
+    }
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let critic = r#"{ harness="claude", route="claude_plan", model="critic" }"#;
+    let other = r#"{ harness="codex", route="codex_chatgpt", model="other", effort="high" }"#;
+    let f = Registered::with_routes(
+        &DEFAULT_ROUTES.replace(&format!("[{critic}]"), &format!("[{critic}, {other}]")),
+    );
+    let clock = Manual(Cell::new(Fixed.now()));
+    let pool = Script::default();
+    let mut measure = available;
+    let mut judge = Down {
+        started: false,
+        asked: Vec::new(),
+    };
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &clock).unwrap();
+    resident.step(&mut judge).unwrap();
+    pool.finish(0, pool.run(0, &f, Action::Write));
+    resident.step(&mut judge).unwrap();
+    judge.started = true;
+    for _ in 0..2 {
+        clock.0.set(clock.now() + 60.);
+        resident.step(&mut judge).unwrap();
+    }
+    let critic = "claude.claude_plan.critic.none";
+    assert_eq!(judge.asked, [critic, critic, SECOND]);
+    assert_eq!(row(&f, CARD).state, "merged");
+}
+
 #[test]
 fn malformed_verdict_from_blind_run_excludes_verifier_before_and_after_restart() {
     use orch_engine::manager::cli::{Response, Usage, Workspace};

@@ -297,6 +297,14 @@ impl LiveEngine {
                  VALUES ('M2', 'R1', 'C00002', 'merged', ?1, ?2, ?3, ?3, ?3)",
                 (&c2, &c1, NOW - 150.0),
             )?;
+            // Card 3 was merged once and undone, and has run again since.
+            tx.execute(
+                "INSERT INTO merges (id, repo_id, card_id, status, candidate_sha, expected_old_sha, \
+                 revert_of, enqueued_at, updated_at, merged_at) \
+                 VALUES ('M6', 'R1', 'C00003', 'merged', ?1, ?2, NULL, ?3, ?3, ?3), \
+                        ('M7', 'R1', 'C00003', 'merged', ?2, ?1, 'M6', ?4, ?4, ?4)",
+                (&c5_stale, &c2, NOW - 80.0, NOW - 70.0),
+            )?;
             tx.execute(
                 "INSERT INTO merges (id, repo_id, card_id, status, candidate_sha, expected_old_sha, \
                  enqueued_at, updated_at, merged_at) \
@@ -426,7 +434,8 @@ fn diff_queries_for_goal_card_rename_filter_and_wip_couple_over_real_socket() {
     assert_eq!(card1.files[0].path, "src/renamed.rs");
     assert_eq!(card1.files[0].status, "renamed");
 
-    // 4. Unmerged held card falls back to its latest attempt WIP ref (refs/orch/wip/A00001).
+    // 4. Unmerged held card falls back to its latest attempt WIP ref (refs/orch/wip/A00001),
+    //    never to the merge that was undone or to the undo itself.
     let card3 = link.diff(DiffTarget::Card("C00003"), None).unwrap();
     assert_eq!(card3.files.len(), 1);
     assert_eq!(card3.files[0].path, "src/wip.rs");

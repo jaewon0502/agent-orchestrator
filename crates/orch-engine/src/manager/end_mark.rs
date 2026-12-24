@@ -194,15 +194,17 @@ impl EndMark {
             // subscription can carry models from more than one vendor.
             let mut retry = work::get_card_retry(tx, &c.id)?.unwrap_or_default();
             retry.blocked_vendors.insert(vendor.into());
-            if !routes
-                .iter()
-                .any(|o| !retry.blocked_vendors.contains(&o.model_vendor))
-            {
+            // A person's pick is not swapped for another vendor without them.
+            let pin = super::claim::pinned(tx, c)?;
+            if !routes.iter().any(|o| {
+                pin.as_ref().is_none_or(|id| *id == o.id)
+                    && !retry.blocked_vendors.contains(&o.model_vendor)
+            }) {
                 return hold(
                     tx,
                     c,
                     HoldKind::Infra,
-                    "provider refused the content and no other vendor is configured",
+                    "provider refused the content and no other route is left for this card",
                     None,
                     None,
                     now,

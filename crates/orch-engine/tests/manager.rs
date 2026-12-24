@@ -10,6 +10,7 @@ mod worker_once;
 
 use std::collections::VecDeque;
 
+use orch_contract::{CardRow, CardState, GoalPhase};
 use orch_engine::gitops::{Canonical, Git, GitOptions, Run};
 use orch_engine::manager::codec::{spec_sha256, spec_to_value};
 use orch_engine::manager::ports::{
@@ -19,6 +20,7 @@ use orch_engine::manager::ports::{
 use orch_engine::manager::{Engine, Error};
 use orch_engine::model::{Acceptance, CardKind, CardSpec, kind_str};
 use orch_engine::router::Offering;
+use orch_engine::uxview;
 use orch_store::{Connection, read, work};
 use tempfile::TempDir;
 
@@ -379,6 +381,89 @@ fn a_queued_dependent_of_a_skipped_undone_card_is_held_for_a_person() {
         diagnosis.summary.1.key,
         orch_contract::MessageKey::DiagnosisDiffLines
     );
+}
+
+/// Tests ride to main with their build. When the person skips the only build, its pinned test
+/// card ends with it, and the goal finishes. A card that waited for the pin goes on first.
+#[test]
+fn a_pinned_test_card_ends_when_its_only_build_is_skipped() {
+    const OTHER: &str = "C00003";
+    let mut test = CardSpec::new(CARD, CardKind::Test, "Test notes", "Write the test");
+    test.owns_paths.push("tests/**".into());
+    let mut build = CardSpec::new(SIBLING, CardKind::Build, "Notes", "Write the notes");
+    build.owns_paths.push("notes.txt".into());
+    build.acceptance = Some(Acceptance {
+        card: CARD.into(),
+        paths: vec!["tests/**".into()],
+        test_ids: vec!["test_notes".into()],
+    });
+    let mut other = chore(OTHER);
+    other.depends_on = vec![CARD.into()];
+    let mut f = Fixture::with_cards(&[(CARD, test), (SIBLING, build), (OTHER, other)]);
+    f.conn
+        .execute_batch(&format!(
+            "UPDATE cards SET state='pinned', acceptance_ref='refs/orch/acceptance/{CARD}'
+                 WHERE id='{CARD}';
+             UPDATE cards SET state='held', hold_kind='card_problem'
+                 WHERE id IN ('{SIBLING}', '{OTHER}');"
+        ))
+        .unwrap();
+    let states = |f: &Fixture| {
+        let card = |id| read::get_card(&f.conn, id).unwrap().unwrap().state;
+        let goal = read::get_goal(&f.conn, "G1").unwrap().unwrap();
+        (card(CARD), card(OTHER), goal.state)
+    };
+    orch_engine::hold_actions::skip_card(&mut f.conn, SIBLING, Fixed.now()).unwrap();
+    f.engine().tick().unwrap();
+    assert_eq!(
+        states(&f),
+        ("pinned".into(), "held".into(), "active".into())
+    );
+
+    let ended = format!("UPDATE cards SET state='merged', hold_kind=NULL WHERE id='{OTHER}'");
+    f.conn.execute(&ended, []).unwrap();
+    f.engine().tick().unwrap();
+    assert_eq!(
+        states(&f),
+        ("cancelled".into(), "merged".into(), "done".into())
+    );
+    // Home shows a finished goal and no card left to work on.
+    let facts = uxview::EngineFacts::new("run-1", 0.0);
+    let mut versions = uxview::TodoVersions::default();
+    let home = uxview::snapshot(&f.conn, &facts, Fixed.now(), &mut versions).unwrap();
+    assert_eq!(home.goals[0].phase, GoalPhase::Done);
+    let ended = |c: &CardRow| matches!(c.state, CardState::Merged | CardState::Cancelled);
+    assert!(home.cards.iter().all(ended), "{:?}", home.cards);
+}
+
+/// A person can drop a goal by skipping its last card. It is finished then: it gets its
+/// briefing, whatever its proofs had shown, and no longer counts as running.
+#[test]
+fn a_goal_whose_cards_were_all_skipped_is_finished() {
+    let mut f = Fixture::new(false);
+    let sha = "1".repeat(40);
+    let said = r#"{"key":"brief.item.m1_preview","args":{},"text_args":{}}"#;
+    f.conn
+        .execute_batch(&format!(
+            "INSERT INTO phase0_sessions (goal_id, folder_json, updated_at)
+                 VALUES ('G1', '{{}}', 0);
+             INSERT INTO proof_bundles (id, goal_id, milestone, sha, playbook, created_at)
+                 VALUES ('PB1', 'G1', 'M1', '{sha}', 'feature', 1);
+             INSERT INTO proof_artifacts
+                 (bundle_id, proof_id, kind, title_json, how_json, required, status, sha,
+                  created_at)
+                 VALUES ('PB1', 'p1', 'cli_transcript', '{said}', '{said}', 1, 'fail', '{sha}', 1);
+             UPDATE cards SET state='held', hold_kind='human_undo' WHERE id='{CARD}';"
+        ))
+        .unwrap();
+    f.engine().tick().unwrap();
+    let goal = |f: &Fixture| read::get_goal(&f.conn, "G1").unwrap().unwrap().state;
+    assert_eq!(goal(&f), "active");
+
+    orch_engine::hold_actions::skip_card(&mut f.conn, CARD, Fixed.now()).unwrap();
+    f.engine().tick().unwrap();
+    assert_eq!(goal(&f), "done");
+    assert_eq!((goal_phase(&f).as_str(), briefings(&f)), ("briefing", 1));
 }
 
 #[test]
@@ -872,6 +957,24 @@ fn content_refusals_without_another_vendor_hold_only_the_card() {
 
 fn model_limit(window: &str) -> WorkerFailure {
     WorkerFailure::ModelLimit(ModelWindow::new(window).unwrap(), None)
+}
+
+/// Another vendor is there, but the person picked this one: the choice goes back to them.
+#[test]
+fn a_content_refusal_of_the_picked_route_holds_the_card() {
+    let mut f = Fixture::new(false);
+    let picked = &f.offerings[0].id;
+    f.conn
+        .execute(
+            "UPDATE cards SET pinned_offering = ?1 WHERE id = ?2",
+            [picked.as_str(), CARD],
+        )
+        .unwrap();
+    let refused = WorkResult::Infra(WorkerFailure::PolicyBlock);
+    f.worker.results.push_back(refused);
+    assert!(f.engine().tick().unwrap());
+    let hold = read::card_hold(&f.conn, CARD).unwrap().unwrap();
+    assert_eq!(hold.kind.as_deref(), Some("infra"));
 }
 
 #[test]

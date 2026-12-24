@@ -1368,6 +1368,8 @@ fn run_intake(
         lineages: &lineages,
         now,
         base_paths,
+        // A plan launches once. Whatever comes after it is a repair ([`add_cards`]).
+        repair: cards.iter().any(|c| c.goal_id == goal.id),
     };
     Ok(intake::intake(specs, &input, issue))
 }

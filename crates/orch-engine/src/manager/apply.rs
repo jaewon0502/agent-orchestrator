@@ -35,6 +35,7 @@ use crate::events::{self, EmitError, Level};
 use crate::policy::hosts::HostConfig;
 use crate::policy::schema::{self, At, Problem, ProblemKind};
 use crate::policy::snapshot::{ApplyError, ApplyPlan, Files, prepare_apply};
+use crate::router::Offering;
 
 /// What [`apply`] did.
 #[derive(Debug, PartialEq, Eq)]
@@ -97,6 +98,14 @@ impl From<StoreError> for ApplyFailure {
 #[must_use]
 pub fn applied_config(conn: &Connection) -> Option<crate::policy::control::ControlConfig> {
     super::applied::control_of(conn).map(std::sync::Arc::unwrap_or_clone)
+}
+
+/// The routes the scheduler picks from for a card of `kind`, in the policy's order: the ones a
+/// person may pin the card to. `None` before the first apply, or when that snapshot cannot be
+/// read.
+pub(crate) fn card_routes(conn: &Connection, kind: &str) -> Option<Vec<Offering>> {
+    super::applied::control_of(conn)?;
+    Some(super::applied::routes(conn, kind).map_or_else(|_| Vec::new(), |c| c.workers))
 }
 
 /// The `policy.toml` settings of the last applied snapshot, which the screens show (§32.2):
