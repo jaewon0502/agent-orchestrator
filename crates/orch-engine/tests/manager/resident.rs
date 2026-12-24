@@ -1467,10 +1467,10 @@ fn a_stable_worker_lets_the_next_one_in_after_thirty_seconds() {
     let f = competing_cards();
     let clock = Manual(Cell::new(Fixed.now()));
     let mut measure = || {
-        Some(MacPoint {
+        Some(Point::Mac(MacPoint {
             ts: clock.now(),
-            ..available().unwrap()
-        })
+            ..roomy_mac()
+        }))
     };
     let pool = Script::default();
     let mut judge = Judges::default();
@@ -1606,11 +1606,11 @@ fn critical_memory_pressure_sheds_a_worker_without_counting_it() {
     let clock = Manual(Cell::new(Fixed.now()));
     let critical = Cell::new(false);
     let mut measure = || {
-        Some(MacPoint {
+        Some(Point::Mac(MacPoint {
             ts: clock.now(),
             pressure: if critical.get() { "critical" } else { "normal" }.into(),
-            ..available().unwrap()
-        })
+            ..roomy_mac()
+        }))
     };
     let pool = Script::default();
     let mut judge = Judges::default();
@@ -1709,11 +1709,11 @@ fn parallel_admission_accounts_for_unmeasured_peaks_and_drains_out_of_order() {
     let clock = Manual(Cell::new(Fixed.now()));
     let peak = prior_peak("codex", CardKind::Chore, None, None);
     let mut measure = || {
-        Some(MacPoint {
+        Some(Point::Mac(MacPoint {
             ts: clock.now(),
             h: 2 * peak + Mode::Max.reserve(),
-            ..available().unwrap()
-        })
+            ..roomy_mac()
+        }))
     };
     let pool = Script::default();
     let mut judge = Judges::default();
@@ -1854,12 +1854,12 @@ fn the_persons_number_of_workers_replaces_the_forecast() {
         apply_policy(&f.conn, policy, 2);
         let clock = Manual(Cell::new(Fixed.now()));
         let mut measure = || {
-            Some(MacPoint {
+            Some(Point::Mac(MacPoint {
                 ts: clock.now(),
                 // Room for the reserve, and for less than one expected worker above it.
                 h: Mode::Max.reserve() + peak / 2,
-                ..available().unwrap()
-            })
+                ..roomy_mac()
+            }))
         };
         let pool = Script::default();
         let mut judge = Judges::default();
@@ -1916,10 +1916,10 @@ fn the_persons_number_does_not_override_what_is_measured() {
         let mut measure = || {
             let mut point = MacPoint {
                 ts: clock.now(),
-                ..available().unwrap()
+                ..roomy_mac()
             };
             lack(&mut point);
-            Some(point)
+            Some(Point::Mac(point))
         };
         let pool = Script::default();
         let mut judge = Judges::default();
@@ -1954,11 +1954,11 @@ fn admission_learns_from_the_workers_that_came_to_their_end() {
     let peak = prior_peak("codex", CardKind::Chore, None, None);
     // Room for one worker of the expected size, or for many of the measured one.
     let mut measure = || {
-        Some(MacPoint {
+        Some(Point::Mac(MacPoint {
             ts: clock.now(),
             h: Mode::Max.reserve() + peak + peak / 2,
-            ..available().unwrap()
-        })
+            ..roomy_mac()
+        }))
     };
     let pool = Script::default();
     let mut judge = Judges::default();
@@ -2026,11 +2026,11 @@ fn measurements_larger_than_the_machine_still_let_one_worker_run() {
     .unwrap();
     let clock = Manual(Cell::new(Fixed.now()));
     let mut measure = || {
-        Some(MacPoint {
+        Some(Point::Mac(MacPoint {
             ts: clock.now(),
             h: 16 << 30,
-            ..available().unwrap()
-        })
+            ..roomy_mac()
+        }))
     };
     let pool = Script::default();
     let mut judge = Judges::default();
@@ -2057,12 +2057,12 @@ fn the_persons_number_keeps_the_gap_after_a_shed() {
         let clock = Manual(Cell::new(Fixed.now()));
         let critical = Cell::new(false);
         let mut measure = || {
-            Some(MacPoint {
+            Some(Point::Mac(MacPoint {
                 ts: clock.now(),
                 h: Mode::Max.reserve() + spare,
                 pressure: if critical.get() { "critical" } else { "normal" }.into(),
-                ..available().unwrap()
-            })
+                ..roomy_mac()
+            }))
         };
         let pool = Script::default();
         let mut judge = Judges::default();
@@ -2102,15 +2102,15 @@ fn low_disk_clears_kept_worktrees_while_the_number_is_reached() {
     let clock = Manual(Cell::new(Fixed.now()));
     let low = Cell::new(false);
     let mut measure = || {
-        Some(MacPoint {
+        Some(Point::Mac(MacPoint {
             ts: clock.now(),
             disk_free: if low.get() {
                 Some(1 << 30)
             } else {
-                available().unwrap().disk_free
+                roomy_mac().disk_free
             },
-            ..available().unwrap()
-        })
+            ..roomy_mac()
+        }))
     };
     let pool = Script::default();
     let mut judge = Judges::default();
@@ -4217,10 +4217,10 @@ fn a_stop_of_one_card_offering_or_vendor_ends_only_the_workers_it_names() {
         let f = competing_cards();
         let clock = Manual(Cell::new(Fixed.now()));
         let mut measure = || {
-            Some(MacPoint {
+            Some(Point::Mac(MacPoint {
                 ts: clock.now(),
-                ..available().unwrap()
-            })
+                ..roomy_mac()
+            }))
         };
         let pool = Script::default();
         let mut judge = Judges::default();
@@ -4686,10 +4686,10 @@ fn a_stopped_card_in_review_does_not_limit_the_workers_to_one() {
     let mut f = competing_cards();
     let clock = Manual(Cell::new(Fixed.now()));
     let mut measure = || {
-        Some(MacPoint {
+        Some(Point::Mac(MacPoint {
             ts: clock.now(),
-            ..available().unwrap()
-        })
+            ..roomy_mac()
+        }))
     };
     let pool = Script::default();
     let mut judge = Unavailable(0);
@@ -5370,11 +5370,11 @@ fn a_judge_refused_by_admission_is_the_cards_reason() {
     let clock = Manual(Cell::new(Fixed.now()));
     let full = Cell::new(false);
     let mut measure = || {
-        Some(MacPoint {
+        Some(Point::Mac(MacPoint {
             ts: clock.now(),
             pressure: if full.get() { "critical" } else { "normal" }.into(),
-            ..available().unwrap()
-        })
+            ..roomy_mac()
+        }))
     };
     let mut resident =
         Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &clock).unwrap();
@@ -5426,11 +5426,11 @@ fn a_repository_block_outranks_a_cards_old_note_until_its_checks_pass() {
     let mut judge = Judges::default();
     let clock = Manual(Cell::new(Fixed.now()));
     let mut measure = || {
-        Some(MacPoint {
+        Some(Point::Mac(MacPoint {
             ts: clock.now(),
             pressure: "critical".into(),
-            ..available().unwrap()
-        })
+            ..roomy_mac()
+        }))
     };
     let mut resident =
         Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &clock).unwrap();
@@ -5601,10 +5601,10 @@ fn a_card_keeps_its_own_dispatch_reason_when_another_starts() {
     let mut judge = Judges::default();
     let clock = Manual(Cell::new(Fixed.now()));
     let mut measure = || {
-        Some(MacPoint {
+        Some(Point::Mac(MacPoint {
             ts: clock.now(),
-            ..available().unwrap()
-        })
+            ..roomy_mac()
+        }))
     };
     let mut resident =
         Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &clock).unwrap();

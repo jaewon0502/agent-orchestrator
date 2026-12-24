@@ -25,7 +25,7 @@ use super::ports::{Clock, Facts, LiveJudge, Pressure, Pump, WorkResult, WorkerFa
 use super::proofs::Proofs;
 use super::runtime::{self, PhaseContext, ReviewMode, Turn};
 use super::{backpressure, holds, integrity, kept, peaks, rules, stall};
-use crate::admission::{MacPoint, Mode, Reservation, ShedCandidate, pick_victim};
+use crate::admission::{Mode, Point, Reservation, ShedCandidate, pick_victim};
 use crate::criteria::DoneCriterion;
 use crate::estimate;
 use crate::gitops::Canonical;
@@ -492,7 +492,7 @@ impl<'a, P: Pool> Resident<'a, P> {
         repo: &str,
         python: &Path,
         pool: P,
-        measure: &'a mut dyn FnMut() -> Option<MacPoint>,
+        measure: &'a mut dyn FnMut() -> Option<Point>,
         clock: &'a dyn Clock,
     ) -> Result<Self> {
         if !python.is_absolute() {
@@ -2216,6 +2216,7 @@ pub(super) mod tests {
     use orch_store::write::kv_set;
 
     use super::*;
+    use crate::admission::MacPoint;
     use crate::gitops::{Git, GitOptions, Run};
     use crate::manager::engine::CARD_READS;
     use crate::manager::ports::{Judge, Review, Verdict};
@@ -2315,14 +2316,18 @@ pub(super) mod tests {
     }
 
     /// A Mac with room for another worker, measured now.
-    fn roomy() -> Option<MacPoint> {
-        Some(MacPoint {
+    fn roomy() -> Option<Point> {
+        Some(Point::Mac(roomy_mac()))
+    }
+
+    fn roomy_mac() -> MacPoint {
+        MacPoint {
             ts: At.now(),
             h: 64 << 30,
             pressure: "normal".into(),
             disk_free: Some(120 << 30),
             ..MacPoint::default()
-        })
+        }
     }
 
     /// A registered repo with one merged card in a done goal, in a file database so that
@@ -2554,10 +2559,10 @@ pub(super) mod tests {
         }
         let recent = tree("recent")?;
         let mut measure = || {
-            Some(MacPoint {
+            Some(Point::Mac(MacPoint {
                 disk_free: Some(1 << 30),
-                ..roomy()?
-            })
+                ..roomy_mac()
+            }))
         };
         let python = paths.root.join("python");
         let mut resident =
@@ -3623,7 +3628,7 @@ pub(super) mod tests {
     fn resident_at<'a>(
         paths: &StatePaths,
         clock: &'a StepClock,
-        measure: &'a mut dyn FnMut() -> Option<MacPoint>,
+        measure: &'a mut dyn FnMut() -> Option<Point>,
     ) -> Test<Resident<'a, Seats>> {
         let python = PathBuf::from("/usr/bin/python3");
         Ok(Resident::open(

@@ -213,6 +213,15 @@ impl Point {
         }
     }
 
+    /// A clock that ran ahead does not put a point in the future.
+    pub fn not_after(&mut self, now: f64) {
+        let ts = match self {
+            Self::Mac(p) => &mut p.ts,
+            Self::Linux(p) => &mut p.ts,
+        };
+        *ts = ts.min(now);
+    }
+
     fn cpu(&self) -> (Option<f64>, Option<i64>, Option<i64>, Option<i64>) {
         match self {
             Self::Mac(p) => (p.load1, p.ncpu, p.user_procs, p.proc_limit),

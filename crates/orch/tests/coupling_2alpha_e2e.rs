@@ -59,7 +59,7 @@ use orch_contract::{
     QuotaSource, RunMode, Scalar, SettingKey, SmokeCliCheck, StepStatus, TargetRef, TextOrigin,
     TodoKind, VerificationSpec, WorkZone,
 };
-use orch_engine::admission::MacPoint;
+use orch_engine::admission::{MacPoint, Point};
 use orch_engine::gitops::{Canonical, CollectOpts, Git, GitOptions, Run};
 use orch_engine::human::handler::{Board, Desk};
 use orch_engine::human::server::{HumanServer, PeerContext, ServerOptions, Stopper};
@@ -1494,13 +1494,13 @@ fn resident_foreground_lease_loss_auto_pauses_and_recovery_resume_restores_dispa
         let handle = thread::spawn(move || {
             let clock = FixedClock(NOW + 1.0);
             let mut measure = || {
-                Some(MacPoint {
+                Some(Point::Mac(MacPoint {
                     ts: NOW + 1.0,
                     h: 64 << 30,
                     pressure: "normal".into(),
                     disk_free: Some(120 << 30),
                     ..MacPoint::default()
-                })
+                }))
             };
             let python = paths_mgr.root.join("fake-python");
             write_fake_pytest_python(&python);

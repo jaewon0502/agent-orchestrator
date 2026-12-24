@@ -13,7 +13,7 @@ use super::engine::{Engine, Error, Result};
 use super::places::Places;
 use super::ports::{Clock, WorkerFailure};
 use super::{applied, backpressure, codec, integrity, readiness, rules};
-use crate::admission::MacPoint;
+use crate::admission::Point;
 use crate::gitops::{Canonical, Git, GitOptions, check_oid};
 use crate::model::{CardKind, CardState, kind_str};
 use crate::router::Offering;
@@ -335,7 +335,7 @@ pub fn worker_once<A: Adapter>(
     repo: &str,
     card: &str,
     expected: &str,
-    measure: &mut dyn FnMut() -> Option<MacPoint>,
+    measure: &mut dyn FnMut() -> Option<Point>,
     bind: impl FnOnce(&Offering) -> std::result::Result<Option<A>, WorkerFailure>,
 ) -> Result<Turn> {
     worker_with_environment(paths, repo, card, expected, None, measure, bind)
@@ -352,7 +352,7 @@ pub fn worker_with_environment<A: Adapter>(
     card: &str,
     expected: &str,
     python: Option<&Path>,
-    measure: &mut dyn FnMut() -> Option<MacPoint>,
+    measure: &mut dyn FnMut() -> Option<Point>,
     bind: impl FnOnce(&Offering) -> std::result::Result<Option<A>, WorkerFailure>,
 ) -> Result<Turn> {
     if expected.is_empty() {
@@ -468,7 +468,7 @@ pub fn check_local(
 pub struct Finish<'a> {
     pub expected_verifier: &'a str,
     pub judge: &'a mut dyn super::ports::LiveJudge,
-    pub measure: &'a mut dyn FnMut() -> Option<MacPoint>,
+    pub measure: &'a mut dyn FnMut() -> Option<Point>,
 }
 
 /// Advance this result through checks, at most one blind judgment, and at

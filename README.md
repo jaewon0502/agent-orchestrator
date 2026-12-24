@@ -140,7 +140,7 @@ flowchart LR
 
 ## 써 보기
 
-지금은 macOS에서만 작업자를 띄웁니다. Linux에서는 여유를 재는 코드가 관리 프로그램에 아직 이어지지 않아 새 작업을 시작하지 않습니다.
+macOS와 Linux에서 작업자를 띄웁니다. 다만 Linux에서는 가짜 CLI로 하는 자동 시험만 해 봤습니다.
 
 ```bash
 cargo build --release --locked -p orch   # target/release/orch

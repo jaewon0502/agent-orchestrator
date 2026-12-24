@@ -7,21 +7,21 @@ use serde_json::{Value, json};
 use super::applied::Config;
 use super::engine::{Engine, Result, event};
 use crate::admission::{
-    self, AdmissionGate, MAC_PERIOD_S, MacPoint, Mode, NEW_WORKER_PROCS, NO_BASELINE, Point,
+    self, AdmissionGate, LinuxAsk, MAC_PERIOD_S, Mode, NEW_WORKER_PROCS, NO_BASELINE, Point,
     Reservation, ShedController, ShedState, SwapHours, Why,
 };
 use crate::events::Level;
 use crate::uxview::day_start;
 
 pub struct Places<'a> {
-    measure: &'a mut dyn FnMut() -> Option<MacPoint>,
+    measure: &'a mut dyn FnMut() -> Option<Point>,
     ctl: ShedController,
     pub gate: AdmissionGate,
     pub mac_enabled: bool,
     pub vm_size: i64,
     max_workers: Option<u32>,
     sampled_at: Option<f64>,
-    point: Option<MacPoint>,
+    point: Option<Point>,
     state: Option<ShedState>,
     blocked: Vec<&'static str>,
     reported: Vec<&'static str>,
@@ -46,7 +46,7 @@ const SWAP_SAVE_EVERY_S: f64 = 600.0;
 
 impl<'a> Places<'a> {
     /// An unavailable or failed measurement must be returned as None.
-    pub fn new(measure: &'a mut dyn FnMut() -> Option<MacPoint>, mode: Mode) -> Self {
+    pub fn new(measure: &'a mut dyn FnMut() -> Option<Point>, mode: Mode) -> Self {
         Self {
             measure,
             ctl: ShedController::new("mac", mode, NO_BASELINE, None),
@@ -91,7 +91,7 @@ impl<'a> Places<'a> {
     }
 
     fn follow_swap(&mut self, now: f64) {
-        let (Some(swap), Some(point)) = (&mut self.swap, &self.point) else {
+        let (Some(swap), Some(Point::Mac(point))) = (&mut self.swap, &self.point) else {
             return;
         };
         let hour = ((now - day_start(now)) / 3600.0) as usize;
@@ -107,7 +107,7 @@ impl<'a> Places<'a> {
     }
 
     /// A place under the applied policy `config`.
-    pub(super) fn under(measure: &'a mut dyn FnMut() -> Option<MacPoint>, config: &Config) -> Self {
+    pub(super) fn under(measure: &'a mut dyn FnMut() -> Option<Point>, config: &Config) -> Self {
         let mut places = Self::new(measure, config.mode);
         places.follow(config);
         places
@@ -160,13 +160,8 @@ impl<'a> Places<'a> {
             self.point = (self.measure)();
             self.follow_swap(now);
             self.state = if let Some(point) = &mut self.point {
-                if point.ts > now {
-                    point.ts = now;
-                }
-                Some(
-                    self.ctl
-                        .update(Point::Mac(point.clone()), now, reservations),
-                )
+                point.not_after(now);
+                Some(self.ctl.update(point.clone(), now, reservations))
             } else {
                 self.ctl.on_missing(now)
             };
@@ -209,23 +204,34 @@ impl<'a> Places<'a> {
             } else if self.gate.may_decide(now) {
                 // The gap after a shed (§17.5) keeps the sizes even under the person's number:
                 // without it the place fills again at the bare reserve and sheds again.
-                let held = admission::readmit_held_back(state, reservations, new_peak)
-                    + admission::mac_vm_held_back(point, self.vm_size);
+                let held = admission::readmit_held_back(state, reservations, new_peak);
                 let (reservations, new_peak): (&[Reservation], i64) = if self.ctl.forecast {
                     (reservations, new_peak)
                 } else {
                     (&[], 0)
                 };
-                let decision = admission::decide_mac(
-                    &self.ctl.mac_window(),
-                    reservations,
-                    new_peak,
-                    self.ctl.mode,
-                    now,
-                    held,
-                    &self.ctl.baseline,
-                    NEW_WORKER_PROCS,
-                );
+                let decision = match point {
+                    Point::Mac(point) => admission::decide_mac(
+                        &self.ctl.mac_window(),
+                        reservations,
+                        new_peak,
+                        self.ctl.mode,
+                        now,
+                        held + admission::mac_vm_held_back(point, self.vm_size),
+                        &self.ctl.baseline,
+                        NEW_WORKER_PROCS,
+                    ),
+                    Point::Linux(_) => admission::decide_linux(
+                        &self.ctl.linux_window(),
+                        reservations,
+                        new_peak,
+                        now,
+                        &LinuxAsk {
+                            held_back: held,
+                            ..LinuxAsk::default()
+                        },
+                    ),
+                };
                 self.blocked.extend(decision.reasons.iter().map(reason));
                 return decision.admit;
             } else {
@@ -244,7 +250,7 @@ const LOW_DISK: &str = "free disk below the floor";
 // Stable descriptions suppress duplicate board events as measurements fluctuate.
 pub(super) fn reason(why: &Why) -> &'static str {
     match why {
-        Why::NoSample => "no measurement available",
+        Why::NoSample | Why::MemAvailableUnread => "no measurement available",
         Why::Stale { .. } => "stale measurement",
         Why::MemoryShort { .. } => "insufficient memory headroom",
         Why::PressureCritical => "critical memory pressure",
@@ -337,6 +343,7 @@ impl Admission for Places<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::admission::{LinuxPoint, MacPoint};
 
     /// A Mac with room for a worker whose own apps read 30 MB/s from swap.
     fn swapping(ts: f64) -> MacPoint {
@@ -363,7 +370,7 @@ mod tests {
     fn the_macs_own_swapping_closes_admission_only_until_it_is_learned() {
         let start = day_start(1_800_000_000.0) + 10.0 * 3600.0;
         let clock = std::cell::Cell::new(start);
-        let mut measure = || Some(swapping(clock.get()));
+        let mut measure = || Some(Point::Mac(swapping(clock.get())));
         let mut places = Places::new(&mut measure, Mode::Max);
         places.learn_swap(Value::Null);
         assert_eq!(places.learned(start), None);
@@ -384,7 +391,7 @@ mod tests {
         assert_eq!(places.learned(start + 1000.0), None, "nothing new");
 
         // A later manager starts with it, also in an hour that has no value of its own.
-        let mut measure = || Some(swapping(clock.get()));
+        let mut measure = || Some(Point::Mac(swapping(clock.get())));
         let mut places = Places::new(&mut measure, Mode::Max);
         places.learn_swap(learned);
         assert!(admits(&mut places, 3.0 * 3600.0, &[]));
@@ -393,5 +400,79 @@ mod tests {
             admits(&mut places, 4.0 * 3600.0 + f64::from(at) * 2.0, &[worker()]);
         }
         assert_eq!(places.learned(start + 5.0 * 3600.0), None);
+    }
+
+    #[test]
+    fn a_linux_machine_admits_by_its_own_rules() {
+        let quiet = LinuxPoint {
+            mem_available: Some(4 << 30),
+            mem_total: Some(16 << 30),
+            psi_mem_some: Some(0.0),
+            psi_mem_full: Some(0.0),
+            psi_cpu_some: Some(1.0),
+            disk_free: Some(40 << 30),
+            ..LinuxPoint::default()
+        };
+        let admits = |point: LinuxPoint, peak: i64| {
+            // The clock of the measurement may run ahead of the manager's.
+            let mut measure = || {
+                Some(Point::Linux(LinuxPoint {
+                    ts: 101.0,
+                    ..point.clone()
+                }))
+            };
+            let mut places = Places::new(&mut measure, Mode::Max);
+            places.sample(100.0, &[]);
+            let admitted = places.admit(100.0, &[], peak);
+            (
+                admitted,
+                places.blocked_reasons().to_vec(),
+                places.low_disk(),
+            )
+        };
+        assert_eq!(admits(quiet.clone(), 3 << 30), (true, vec![], false));
+        // 3 % of 16 GiB is less than the half GiB that always stays free.
+        let short = vec!["insufficient memory headroom"];
+        assert_eq!(admits(quiet.clone(), (7 << 29) + 1), (false, short, false));
+        for (point, why, low_disk) in [
+            (
+                LinuxPoint {
+                    mem_available: None,
+                    ..quiet.clone()
+                },
+                "no measurement available",
+                false,
+            ),
+            (
+                LinuxPoint {
+                    psi_mem_some: Some(5.0),
+                    ..quiet.clone()
+                },
+                "memory pressure",
+                false,
+            ),
+            (
+                LinuxPoint {
+                    psi_cpu_some: Some(20.0),
+                    ..quiet.clone()
+                },
+                "CPU busy",
+                false,
+            ),
+            (
+                LinuxPoint {
+                    disk_free: Some(9 << 30),
+                    ..quiet.clone()
+                },
+                "free disk below the floor",
+                true,
+            ),
+        ] {
+            assert_eq!(
+                admits(point, 1 << 30),
+                (false, vec![why], low_disk),
+                "{why}"
+            );
+        }
     }
 }

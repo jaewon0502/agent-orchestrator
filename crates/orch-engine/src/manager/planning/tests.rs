@@ -238,7 +238,7 @@ impl Room {
 
 fn open<'a>(
     room: &'a Room,
-    measure: &'a mut dyn FnMut() -> Option<crate::admission::MacPoint>,
+    measure: &'a mut dyn FnMut() -> Option<crate::admission::Point>,
     script: &Script,
 ) -> Resident<'a, Nothing> {
     Resident::open(

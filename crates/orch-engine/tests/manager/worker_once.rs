@@ -5,7 +5,7 @@ use std::cell::Cell;
 use std::fs;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 
-use orch_engine::admission::MacPoint;
+use orch_engine::admission::{MacPoint, Point};
 use orch_engine::control;
 use orch_engine::manager::cli::{Adapter, Failure, Request, Response, Usage, Workspace};
 use orch_engine::manager::runtime::{Turn, check_once, worker_once};
@@ -225,7 +225,7 @@ impl Registered {
         &self,
         expected: &str,
         action: Action,
-        measure: &mut dyn FnMut() -> Option<MacPoint>,
+        measure: &mut dyn FnMut() -> Option<Point>,
     ) -> Result<Turn, Error> {
         worker_once(&self.paths, "R1", CARD, expected, measure, |offering| {
             assert_eq!(offering.id, expected);
@@ -250,14 +250,18 @@ impl Registered {
     }
 }
 
-fn available() -> Option<MacPoint> {
-    Some(MacPoint {
+fn available() -> Option<Point> {
+    Some(Point::Mac(roomy_mac()))
+}
+
+fn roomy_mac() -> MacPoint {
+    MacPoint {
         ts: epoch_now(),
         h: 64 << 30,
         pressure: "normal".into(),
         disk_free: Some(120 << 30),
         ..MacPoint::default()
-    })
+    }
 }
 
 enum Action {

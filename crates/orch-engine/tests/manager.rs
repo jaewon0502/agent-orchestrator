@@ -1707,7 +1707,7 @@ fn a_refused_vendor_is_never_a_fallback_for_an_avoided_worker() {
 
 #[test]
 fn local_admission_delays_the_attempt_and_reports_each_reason_once() {
-    use orch_engine::admission::{MacPoint, Mode};
+    use orch_engine::admission::{MacPoint, Mode, Point};
     use orch_engine::manager::places::Places;
 
     let mut f = Fixture::new(false);
@@ -1716,13 +1716,13 @@ fn local_admission_delays_the_attempt_and_reports_each_reason_once() {
     let mut readings = VecDeque::from([
         None,
         None,
-        Some(MacPoint {
+        Some(Point::Mac(MacPoint {
             ts: 101.0,
             h: 64 << 30,
             pressure: "normal".into(),
             disk_free: Some(120 << 30),
             ..MacPoint::default()
-        }),
+        })),
     ]);
     let mut measure = || readings.pop_front().expect("unexpected measurement");
     let mut engine = f
