@@ -25,7 +25,8 @@ const ROWS: usize = 60;
 const CLAUDE: &str = r##"#!/bin/sh
 case "$1" in
 --version) echo '2.1.337 (Claude Code)'; exit 0;;
-auth) exit 0;;
+# What the manager asks of a CLI for free, before it uses one.
+auth|--help) exit 0;;
 esac
 # A shell that waits for a child ignores an interrupt; the real CLI ends on it.
 trap 'exit 130' INT

@@ -27,6 +27,7 @@ use super::{applied, pinned, runtime};
 use crate::router::Offering;
 use crate::state::StatePaths;
 pub(super) use seat::Seat;
+pub(crate) use watch::RUNAWAY;
 pub use watch::Watch;
 
 type Result<T> = std::result::Result<T, WorkerFailure>;
@@ -107,11 +108,13 @@ struct Session<A> {
     paths: StatePaths,
     config: PathBuf,
     exe: PathBuf,
+    /// Keeps the copy `exe` in its place.
+    _copy: fs::File,
     identity: (u64, u64),
     account: PathBuf,
     offering: Offering,
     adapter: A,
-    live: crate::redact::Redactor,
+    live: std::sync::Arc<crate::redact::Redactor>,
 }
 
 pub struct Subscription<A, G> {
@@ -224,11 +227,12 @@ impl<A: WorkerAdapter, G> Subscription<A, G> {
             paths: paths.clone(),
             config: config_root(account)?,
             identity: file_id(&exe)?,
+            _copy: pinned::hold(&exe)?,
             exe,
             account: account.to_owned(),
             offering: o.clone(),
             adapter,
-            live: crate::redact::Redactor::new([], []).expect("no secrets"),
+            live: crate::redact::current(),
         };
         let google = match login {
             Login::Claude => None,
@@ -296,11 +300,11 @@ impl<A: WorkerAdapter, G> Subscription<A, G> {
         self
     }
 
-    /// Supply registered secrets for live output checks (DESIGN §6.4).
+    /// Supply other registered secrets for live output checks than the process's (§6.4).
     /// Pattern-only matches in repository fixtures never abort a running turn.
     #[must_use]
     pub fn with_redactor(mut self, live: crate::redact::Redactor) -> Self {
-        self.session.live = live;
+        self.session.live = std::sync::Arc::new(live);
         self
     }
 
@@ -623,7 +627,7 @@ impl<A: WorkerAdapter> Session<A> {
             }
             Ok(Ok(done)) => done,
             Ok(Err((error, stderr))) => {
-                if error != Drift && self.has_registered_secret(&stderr) {
+                if !error.is_drift() && self.has_registered_secret(&stderr) {
                     return Err(Failure::Infra(WorkerFailure::SensitiveOutput));
                 }
                 return Err(stream.finish_error(&self.adapter, error, &stderr, headroom));
@@ -663,9 +667,11 @@ impl<A: WorkerAdapter> Session<A> {
         run: impl FnOnce() -> Result<T>,
     ) -> Result<T> {
         stop(&self.paths)?;
-        if pinned::resolve(&self.paths, &self.adapter)? != self.exe
-            || file_id(&self.exe)? != self.identity
-        {
+        if pinned::resolve(&self.paths, &self.adapter)? != self.exe {
+            // Another version was taken since this one was chosen; the next turn runs it.
+            return Err(Transient);
+        }
+        if file_id(&self.exe)? != self.identity {
             return Err(Drift);
         }
         files_intact(launch)?;

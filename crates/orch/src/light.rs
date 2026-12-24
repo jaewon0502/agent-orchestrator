@@ -140,7 +140,20 @@ messages! {
     DoctorClear = "doctor_clear",
     DoctorFinding = "doctor_finding",
     DoctorFix = "doctor_fix",
+    DoctorSpent = "doctor_spent",
+    DoctorSpentEach = "doctor_spent_each",
     DoctorUnread = "doctor_unread",
+    CredAgentCli = "cred_agent_cli",
+    CredUnknown = "cred_unknown",
+    CredKeptOnly = "cred_kept_only",
+    CredFreeTier = "cred_free_tier",
+    CredValue = "cred_value",
+    CredStored = "cred_stored",
+    CredNotStored = "cred_not_stored",
+    CredTooLong = "cred_too_long",
+    CredLoggedIn = "cred_logged_in",
+    CredNoLogin = "cred_no_login",
+    CredUnchecked = "cred_unchecked",
 }
 
 type Catalog = BTreeMap<String, String>;

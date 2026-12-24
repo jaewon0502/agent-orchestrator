@@ -217,6 +217,8 @@ struct Fake {
     probes: u32,
     reuse_at: Option<u32>,
     after_term: Option<Box<dyn FnOnce()>>,
+    /// Runs during the first wait.
+    asleep: Option<Box<dyn FnOnce()>>,
 }
 
 impl Clock for Fake {
@@ -267,6 +269,9 @@ impl Runtime for Fake {
 
     fn sleep(&mut self, seconds: f64) {
         self.elapsed += seconds;
+        if let Some(change) = self.asleep.take() {
+            change();
+        }
     }
 }
 
@@ -298,6 +303,8 @@ fn decisions_state_reads_and_grace_match_python() {
     old_lock(&paths.manager_lock());
     for c in cases["stops"].as_array().unwrap() {
         let mut fake = Fake {
+            // The reference signals without a second look, so its time starts after ours.
+            elapsed: -watch::WAKE_S,
             exit_at: c[1].as_f64(),
             gone_on: c[2].as_str().map(str::to_owned),
             ..Fake::default()
@@ -381,6 +388,19 @@ fn a_fresh_heartbeat_or_replaced_lock_cancels_escalation() {
         );
         assert_eq!(fake.sent, ["SIGTERM"]);
     }
+    old_lock(&paths.manager_lock());
+    fs::remove_file(paths.heartbeat()).unwrap();
+    let woken = paths.clone();
+    let mut awake = Fake {
+        asleep: Some(Box::new(move || {
+            write_heartbeat(&woken.heartbeat(), 42, 1000.).unwrap();
+        })),
+        ..Fake::default()
+    };
+    let (decision, stop) = watch_once(&paths, &mut awake, GRACE_S).unwrap();
+    assert!(decision.kill);
+    assert_eq!(stop, Some(Stop::Changed));
+    assert!(awake.sent.is_empty(), "it only slept with the machine");
     let mut fresh = Fake::default();
     assert_eq!(watch_once(&paths, &mut fresh, GRACE_S).unwrap().1, None);
     assert!(fresh.sent.is_empty());

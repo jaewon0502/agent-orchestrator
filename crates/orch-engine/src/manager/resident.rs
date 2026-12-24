@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use orch_harness::event::EventBody;
@@ -22,12 +23,13 @@ use super::live::{Live, Output};
 use super::logins::{LoginCheck, Logins};
 use super::pace::Pace;
 use super::packages::{self, Packages};
+use super::pinned::follow::{self, After, Followed};
 use super::places::Places;
 use super::planning::{self, Planner, Planning};
 use super::ports::{Clock, Facts, LiveJudge, Pressure, Pump, WorkResult, WorkerFailure, aside};
 use super::proofs::Proofs;
 use super::runtime::{self, PhaseContext, ReviewMode, Turn};
-use super::{backpressure, holds, integrity, kept, peaks, rules, stall};
+use super::{backpressure, clis, holds, integrity, kept, peaks, rules, stall};
 use crate::admission::{
     Mode, PRIOR_TEST_EXTRA, Point, Reservation, ShedCandidate, ShedState, pick_victim, prior_peak,
 };
@@ -132,6 +134,8 @@ struct Running {
     pressure: Pressure,
     /// Whether its provider refused a request for now.
     refused: bool,
+    /// The version of the CLI it runs.
+    cli: Option<String>,
 }
 
 // Only a collectable pre-dispatch baseline can be shared by waiting
@@ -197,8 +201,28 @@ const FREE_DISK_EVERY_S: f64 = 600.0;
 /// How often the workers are looked after while something slow goes on beside them.
 const BESIDE: Duration = Duration::from_millis(250);
 
+/// Seconds between two looks at the kept values and the CLIs, and for something to tell the
+/// person outside the screen.
+const LOOK_EVERY: f64 = 5.0;
+
+/// The values the person stored, by their dates, and the name the webhook address is kept under.
+type Kept = (Vec<(String, f64)>, String);
+
+/// How soon a kept value that could not be read, as behind a locked keychain, is read again.
+const MASK_AGAIN: f64 = 60.0;
+
+/// How often the CLIs on PATH are looked at, and how soon again while one has no copy to run
+/// or was just followed (§4.7).
+const CLIS_EVERY: f64 = 6.0 * 3600.0;
+const CLIS_SOON: f64 = 600.0;
+
 /// Seconds a foreground manager without a screen or anything to do stays (§26.7).
 const UNWATCHED_END: f64 = 60.0;
+/// How often an open screen is noted, and after how long without one a summary is written
+/// (§26.6): the short one and the morning's.
+const SEEN_EVERY_S: f64 = 60.0;
+const AWAY_S: f64 = 1800.0;
+const MORNING_S: f64 = 6.0 * 3600.0;
 
 /// The refused requests kept while the database takes none.
 const REFUSALS_KEPT: usize = 256;
@@ -264,6 +288,22 @@ pub struct Resident<'a, P> {
     /// there, as landing does ([`source_guard`]): the human board's guard once
     /// [`Resident::serve_humans`] bound the socket.
     source_guard: FolderGuard,
+    /// When `ux:last_seen_at` was last written ([`Self::note_viewer`]).
+    seen_at: f64,
+    /// The run mode the background jobs were last looked at in, whether the screen had gone,
+    /// and when to look again.
+    jobs_seen: Option<(orch_contract::RunMode, bool, f64)>,
+    /// When to look next at the kept values and the CLIs ([`LOOK_EVERY`]).
+    kept_at: f64,
+    /// When to look at the CLIs on PATH next, and the look that is on.
+    clis_at: f64,
+    clis: Option<JoinHandle<Vec<(String, Followed)>>>,
+    /// The kept values that were last read to be masked, and when to read them again: never
+    /// once all of them were read.
+    masked: Option<(Kept, f64)>,
+    /// When to look next for something to tell the person outside the screen.
+    tell_at: f64,
+    telling: Option<std::thread::JoinHandle<()>>,
     /// The human socket, once [`Resident::serve_humans`] bound it. Stopped before the lock
     /// goes.
     humans: Option<Humans>,
@@ -753,6 +793,14 @@ impl<'a, P: Pool> Resident<'a, P> {
             unrecovered: (!intact).then_some(left),
             look_at: None,
             source_guard,
+            seen_at: 0.0,
+            jobs_seen: None,
+            kept_at: 0.0,
+            clis_at: 0.0,
+            clis: None,
+            masked: None,
+            tell_at: 0.0,
+            telling: None,
             humans: None,
             pgids: BTreeMap::new(),
             groups: Groups::default(),
@@ -1120,6 +1168,55 @@ impl<'a, P: Pool> Resident<'a, P> {
     }
 
     fn sync_lease_state(&mut self, next: orch_contract::LeaseState) -> Result<bool> {
+        let told = self.note_viewer(next).unwrap_or_else(|why| {
+            eprintln!("summary: {why}");
+            false
+        });
+        Ok(self.follow_lease(next)? || told)
+    }
+
+    /// Keep when a screen was last open, and when one opens again write what happened meanwhile
+    /// (§26.6): after a lost lease or [`AWAY_S`], and after [`MORNING_S`] with the goals left.
+    fn note_viewer(&mut self, next: orch_contract::LeaseState) -> Result<bool> {
+        use crate::uxview::briefing;
+        use orch_contract::LeaseState::{Held, Lost, Released};
+        let Some(was) = self.humans.as_ref().map(|h| h.facts.lease) else {
+            return Ok(false);
+        };
+        let now = self.clock.now();
+        let left = was == Held && next == Released;
+        if next != Held && !left {
+            return Ok(false);
+        }
+        let came = next == Held && was != Held;
+        if !came && !left && now - self.seen_at < SEEN_EVERY_S {
+            return Ok(false);
+        }
+        self.seen_at = now;
+        let last = orch_store::v4::get_ux_last_seen_at(&self.conn)?;
+        orch_store::write(&mut self.conn, |tx| {
+            orch_store::v4::set_ux_last_seen_at(tx, now, now)
+        })?;
+        let Some(last) = last.filter(|last| came && *last < now) else {
+            return Ok(false);
+        };
+        let lost = was == Lost
+            || crate::control::pause_reason(&self.conn)?.as_deref()
+                == Some(crate::control::LEASE_LOST_PAUSE_REASON);
+        let away = now - last;
+        if (!lost && away <= AWAY_S) || orch_store::user_version(&self.conn)? < 4 {
+            return Ok(false);
+        }
+        let write = if away > MORNING_S {
+            briefing::generate_morning_briefing
+        } else {
+            briefing::generate_away_briefing
+        };
+        let share_target = crate::manager::apply::verify_share_target(&self.conn);
+        Ok(write(&mut self.conn, last, share_target, now)?.is_some())
+    }
+
+    fn follow_lease(&mut self, next: orch_contract::LeaseState) -> Result<bool> {
         let Some(humans) = self.humans.as_mut() else {
             return Ok(false);
         };
@@ -1198,16 +1295,6 @@ impl<'a, P: Pool> Resident<'a, P> {
                 self.lease_loss_pause_pending = false;
                 humans.facts.lease = orch_contract::LeaseState::Lost;
                 humans.facts.restarted_goals.clear();
-                if wrote && orch_store::user_version(&self.conn).unwrap_or(0) >= 4 {
-                    let since_at = (now - 86_400.0).max(0.0);
-                    let share_target = crate::manager::apply::verify_share_target(&self.conn);
-                    let _ = crate::uxview::briefing::generate_away_briefing(
-                        &mut self.conn,
-                        since_at,
-                        share_target,
-                        now,
-                    );
-                }
                 Ok(wrote)
             }
             Err(err) => {
@@ -1254,6 +1341,135 @@ impl<'a, P: Pool> Resident<'a, P> {
         })?;
         humans.unwritten.clear();
         Ok(())
+    }
+
+    /// Keep the background jobs and the run mode together (§19.4, §23.2): in unattended mode a
+    /// job that is gone is a row, and going back to foreground takes the jobs away. So does
+    /// closing the screen between the promotion's first step and its last. Looked at once an
+    /// hour and when the mode changes or the screen goes.
+    fn check_jobs(&mut self, now: f64) -> Result<bool> {
+        use orch_contract::{LeaseState, RunMode};
+        let Some(platform) = self.board().and_then(Board::platform).map(Arc::clone) else {
+            return Ok(false);
+        };
+        // An unreadable policy says nothing about the mode the person chose.
+        let Some(policy) = crate::manager::apply::applied_policy(&self.conn) else {
+            return Ok(false);
+        };
+        let mode = policy.run.mode;
+        let alone = self
+            .humans
+            .as_ref()
+            .is_some_and(|h| matches!(h.facts.lease, LeaseState::Lost | LeaseState::Released));
+        if self
+            .jobs_seen
+            .is_some_and(|(seen, left, next)| (seen, left) == (mode, alone) && now < next)
+        {
+            return Ok(false);
+        }
+        self.jobs_seen = Some((mode, alone, now + super::setup::PERIOD_S));
+        let missing = mode == RunMode::Unattended && !platform.registered();
+        if mode == RunMode::Foreground
+            && (platform.promoted() || alone && platform.promoting())
+            && let Err(why) = platform.demote()
+        {
+            eprintln!("background jobs: {why}");
+        }
+        Ok(orch_store::write(&mut self.conn, |tx| {
+            if !missing {
+                return orch_store::notices::clear(tx, super::DAEMON_MISSING);
+            }
+            orch_store::notices::set(
+                tx,
+                &orch_store::notices::NewNotice {
+                    key: super::DAEMON_MISSING,
+                    kind: super::DAEMON_MISSING,
+                    level: "high",
+                    target_id: None,
+                    text_ko: "The background jobs of unattended mode are not registered. Register them again.",
+                    op: None,
+                    args: None,
+                },
+                now,
+            )
+        })?)
+    }
+
+    /// Mask the values the person stored, read again only when one was stored or renamed, or
+    /// after a while when one could not be read. The step waits for it: what starts next has to
+    /// be masked for them. People are answered meanwhile.
+    fn mask_kept(&mut self, now: f64) -> Result<()> {
+        let Some(platform) = self.board().and_then(Board::platform).map(Arc::clone) else {
+            return Ok(());
+        };
+        let webhook = crate::manager::apply::applied_policy(&self.conn)
+            .map(|p| p.alerts.webhook_url_keychain_ref)
+            .unwrap_or_default();
+        let kept = (
+            crate::platform::setup_file::credentials(&platform.paths),
+            webhook,
+        );
+        let known = self.masked.as_ref();
+        if known.is_some_and(|(read, again)| *read == kept && now < *again) {
+            return Ok(());
+        }
+        let new = known.is_none_or(|(read, _)| *read != kept);
+        let (unread, _, failed) = self.beside(false, |conn, pump| {
+            aside(Some(pump), conn, || platform.mask_kept(&kept.1))
+        })?;
+        if new {
+            for why in &unread {
+                eprintln!("not masked until it can be read: {why}");
+            }
+        }
+        let again = if unread.is_empty() {
+            f64::INFINITY
+        } else {
+            now + MASK_AGAIN
+        };
+        self.masked = Some((kept, again));
+        failed.map_or(Ok(()), Err)
+    }
+
+    /// Tell the person what is new since the last look, through the channels turned on in
+    /// `[alerts]` (§11.3).
+    fn tell(&mut self) -> Result<()> {
+        use crate::platform::notify;
+        let now = self.clock.now();
+        let sending = self.telling.as_ref().is_some_and(|t| !t.is_finished());
+        if sending || now < self.tell_at {
+            return Ok(());
+        }
+        self.tell_at = now + LOOK_EVERY;
+        let Some(humans) = &self.humans else {
+            return Ok(());
+        };
+        let board = humans.desk.board();
+        let (Some(platform), Some(policy)) = (
+            board.platform().map(Arc::clone),
+            crate::manager::apply::applied_policy(&self.conn),
+        ) else {
+            return Ok(());
+        };
+        if !notify::wanted(&policy.alerts) {
+            return Ok(notify::forget(&mut self.conn, now)?);
+        }
+        let rows = board.decide_now();
+        let locale = crate::uxview::locale_of(policy.ui.locale, board.lang());
+        let told = notify::due(&mut self.conn, &policy.alerts, &rows, now)?;
+        self.telling = platform.tell(&policy.alerts, locale, told);
+        Ok(())
+    }
+
+    /// Whether a full stop leaves this manager running with nothing to do: the system would
+    /// start an unattended one again at once.
+    fn stays_stopped(&self) -> bool {
+        !self.ending
+            && !runtime::signalled()
+            && self
+                .humans
+                .as_ref()
+                .is_some_and(|h| h.facts.modes.run_mode == orch_contract::RunMode::Unattended)
     }
 
     /// Bring the screens' feed up to date after a step. A recorded stop or pause already
@@ -1370,6 +1586,8 @@ impl<'a, P: Pool> Resident<'a, P> {
             result = Ok(Step::Idle);
         }
         self.publish();
+        // A notice that cannot be made is no reason to stop the work.
+        let _ = self.tell();
         result
     }
 
@@ -1411,6 +1629,8 @@ impl<'a, P: Pool> Resident<'a, P> {
         };
         self.note_block(stall::merge_block_key(&self.repo), stopped_queue)?;
         let stopped = stopped? || collect_stopped;
+        // Before the stopping path: a job that is kept alive would start this manager again.
+        changed |= self.check_jobs(now)?;
         if self.stopping() {
             self.planning.cancel();
             self.proofs.cancel();
@@ -1426,7 +1646,11 @@ impl<'a, P: Pool> Resident<'a, P> {
                 if stopped {
                     remove_stop_request(&self.paths.stop_request());
                 }
-                Step::Stopped
+                if self.stays_stopped() {
+                    Step::Idle
+                } else {
+                    Step::Stopped
+                }
             } else {
                 Step::Draining
             });
@@ -1464,6 +1688,12 @@ impl<'a, P: Pool> Resident<'a, P> {
             changed |= wrote;
         }
         changed |= self.logins.step(&mut self.conn, now)?;
+        if now >= self.kept_at {
+            self.kept_at = now + LOOK_EVERY;
+            changed |= super::tokens::sync(&mut self.conn, &self.paths, now)?;
+            changed |= self.follow_clis()?;
+            self.mask_kept(now)?;
+        }
         let paused = crate::control::paused(&self.conn)? || self.lease_loss_pause_pending;
         if repository_changed || self.board().is_some_and(Board::undoing) {
             // It moves the repository's main at its end.
@@ -1582,9 +1812,14 @@ impl<'a, P: Pool> Resident<'a, P> {
                 self.places.gate.record_stable(&id, now);
             }
         }
-        write_heartbeat(&self.paths.heartbeat(), std::process::id(), now)
-            .map_err(|_| Error::Invalid("cannot write manager heartbeat"))?;
+        self.beat(now)?;
         Ok(collected)
+    }
+
+    /// Say that the manager is alive.
+    fn beat(&self, now: f64) -> Result<()> {
+        write_heartbeat(&self.paths.heartbeat(), std::process::id(), now)
+            .map_err(|_| Error::Invalid("cannot write manager heartbeat"))
     }
 
     /// The part of a step that does not wait for a check, a judge or the baseline run
@@ -1593,7 +1828,8 @@ impl<'a, P: Pool> Resident<'a, P> {
         if runtime::pending_stop(&self.paths) {
             // What runs beside the workers ends on this request too. The next step records it.
             self.mark_full_stop();
-            return Ok(());
+            // What ends can take longer than the watchdog's patience (§18.1).
+            return self.beat(self.clock.now());
         }
         let now = self.clock.now();
         self.look_after(now)?;
@@ -2006,6 +2242,13 @@ impl<'a, P: Pool> Resident<'a, P> {
         facts.pressure = running.pressure;
         // A failure that keeps no work brings no facts either.
         facts.scope = facts.scope.or_else(|| running.claim.take_scope());
+        let ended = match &result {
+            WorkResult::Infra(failure) => Some(*failure),
+            _ => None,
+        };
+        // A run that was stopped or that started no CLI tells nothing of it.
+        let told = facts.usage.is_some() && !matches!(result, WorkResult::Stopped { .. })
+            || matches!(result, WorkResult::Collected(ref turn) if !turn.stopped);
         step_engine(
             &mut self.conn,
             &self.repo,
@@ -2019,7 +2262,100 @@ impl<'a, P: Pool> Resident<'a, P> {
         // What the worker did reached the repository's directory, too, if it wrote there.
         let now = self.clock.now();
         integrity::intact(&mut self.conn, &self.git, &self.repo, now)?;
-        Ok(())
+        clis::served(&mut self.conn, &running.claim.work().offering.id, now)?;
+        self.note_cli(running, ended, told)
+    }
+
+    /// What an ended run tells of the CLI version it ran (§4.7).
+    fn note_cli(
+        &mut self,
+        running: &Running,
+        ended: Option<WorkerFailure>,
+        told: bool,
+    ) -> Result<()> {
+        let platform = self.board().and_then(Board::platform);
+        let (Some(platform), Some(version)) = (platform, &running.cli) else {
+            return Ok(());
+        };
+        let job = running.claim.work();
+        let harness = &job.offering.harness;
+        let Some(cap) = platform.clis.iter().find(|c| c.harness == harness) else {
+            return Ok(());
+        };
+        let paths = &self.paths;
+        let after = match ended {
+            Some(failure) if failure.is_drift() => {
+                let sign = failure == WorkerFailure::WrongVersion;
+                follow::drifted(
+                    paths,
+                    harness,
+                    cap.tested_versions,
+                    version,
+                    &job.card.id,
+                    sign,
+                )
+            }
+            Some(WorkerFailure::UpgradeRequired) => follow::outdated(paths, harness, version),
+            _ => {
+                if told {
+                    follow::ran(paths, harness, version);
+                }
+                return Ok(());
+            }
+        };
+        if after == After::Stopped {
+            self.clis_at = 0.0;
+        }
+        clis::after(&mut self.conn, harness, version, &after, self.clock.now())
+    }
+
+    /// Look at the CLIs on PATH beside the steps, for those the routes use: at the start,
+    /// every six hours, and every ten minutes while one has no copy to run (§4.7).
+    fn follow_clis(&mut self) -> Result<bool> {
+        let now = self.clock.now();
+        if let Some(looking) = self.clis.take_if(|looking| looking.is_finished()) {
+            let looks = looking.join().unwrap_or_default();
+            let soon = looks
+                .iter()
+                .any(|(_, look)| matches!(look, Followed::Stopped { .. } | Followed::Now { .. }));
+            self.clis_at = now + if soon { CLIS_SOON } else { CLIS_EVERY };
+            return clis::record(&mut self.conn, &looks, now);
+        }
+        if self.clis.is_some() || now < self.clis_at {
+            return Ok(false);
+        }
+        let Some(platform) = self.board().and_then(Board::platform).map(Arc::clone) else {
+            return Ok(false);
+        };
+        self.clis_at = now + CLIS_SOON;
+        let used: Vec<String> = {
+            let mut routes = self
+                .conn
+                .prepare("SELECT DISTINCT harness FROM offerings WHERE in_config = 1")
+                .map_err(orch_store::StoreError::from)?;
+            let rows = routes
+                .query_map([], |row| row.get(0))
+                .map_err(orch_store::StoreError::from)?;
+            rows.collect::<std::result::Result<_, _>>()
+                .map_err(orch_store::StoreError::from)?
+        };
+        let mut ours = platform.clis.clone();
+        ours.retain(|cap| used.iter().any(|harness| harness == cap.harness));
+        if ours.is_empty() {
+            return Ok(false);
+        }
+        self.clis = std::thread::Builder::new()
+            .name("orch-clis".into())
+            .spawn(move || {
+                let look = |cap: orch_harness::Capability| {
+                    let found = (platform.find)(cap.harness);
+                    let look = follow::follow(&platform.paths, &cap, found.as_deref());
+                    (cap.harness.to_owned(), look)
+                };
+                ours.into_iter().map(look).collect()
+            })
+            .ok();
+        Ok(false)
     }
 
     /// Whether the policy and the repository are still those `card` was read with. A changed
@@ -2593,6 +2929,7 @@ impl<'a, P: Pool> Resident<'a, P> {
             let peak = peaks::expected(&self.conn, &job.offering.harness, card.spec.kind)?;
             // The end of the attempt asks which routes there are, not which could start it.
             config.workers = workers;
+            let cli = crate::hold_actions::pinned_version(&self.paths.root, &job.offering.harness);
             let running = Running {
                 claim,
                 config,
@@ -2600,6 +2937,7 @@ impl<'a, P: Pool> Resident<'a, P> {
                 seen: 0,
                 pressure: Pressure::default(),
                 refused: false,
+                cli,
             };
             self.places.started(&id, self.clock.now());
             let seat = bound.ok_or(Error::Invalid("claim has no worker binding"))?;
@@ -3828,13 +4166,7 @@ pub(super) mod tests {
         let humans = resident.humans.as_ref().ok_or("no screens")?;
         let board = humans.desk.board();
         board.take_lease().map_err(|_| "the lease is free")?;
-        let mut answering = Answering {
-            desk: &humans.desk,
-            facts: &humans.facts,
-            clock: &clock,
-            running: 0,
-            lease: humans.facts.lease,
-        };
+        let mut answering = humans.answering(&clock, 0, humans.facts.lease);
         answering.begin(&mut db);
         assert_eq!(board.shown_lease(), Some(Lost));
         answering.serve(&mut db, Duration::ZERO);
@@ -4280,6 +4612,248 @@ pub(super) mod tests {
         }))
     }
 
+    /// Nothing to start, so that a step needs no Python with pytest.
+    fn without_work(root: &Path) -> Test<(StatePaths, Connection)> {
+        let (paths, db) = startable(root)?;
+        db.execute("UPDATE cards SET state = 'cancelled'", [])?;
+        Ok((paths, db))
+    }
+
+    #[test]
+    fn the_clis_on_path_are_looked_at_beside_the_steps() -> Test {
+        use crate::platform::promote::tests::{launchctl, platform};
+        let tmp = tempfile::tempdir()?;
+        let (paths, mut db) = without_work(tmp.path())?;
+        let policy = apply::tests::folder("[hosts.mac]\nkind = 'mac'\n", apply::tests::ROUTES);
+        let plan = apply::plan(&db, policy.path())?;
+        apply::apply(&mut db, policy.path(), &plan.hash, 2.0)?;
+        let clock = StepClock(Cell::new(100.0));
+        let mut measure = roomy;
+        let mut judge = Nothing::default();
+        let mut resident = resident_at(&paths, &clock, &mut measure)?;
+        let asked: Arc<Mutex<Vec<String>>> = Arc::default();
+        let mut platform = platform(&paths.root, launchctl(true));
+        platform.clis = ["claude", "never-in-a-route"]
+            .map(|harness| orch_harness::Capability {
+                harness,
+                ..follow::tests::CAP
+            })
+            .into();
+        let heard = Arc::clone(&asked);
+        platform.find = Arc::new(move |name| {
+            heard.lock().unwrap().push(name.to_owned());
+            None
+        });
+        let board =
+            Board::reading(policy.path().to_owned(), None).with_platform(Arc::new(platform));
+        resident.serve_humans_with_board(operating(), board)?;
+        let row = |db: &Connection| orch_store::notices::get(db, "cli_stopped:claude");
+
+        resident.step(&mut judge)?;
+        let looked = |resident: &Resident<'_, Seats>| {
+            for _ in 0..500 {
+                if resident.clis.as_ref().is_none_or(JoinHandle::is_finished) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("the look at the CLIs does not end");
+        };
+        looked(&resident);
+        assert_eq!(*asked.lock().unwrap(), ["claude"], "a route uses it");
+        assert!(row(&db)?.is_none());
+        clock.0.set(100.0 + LOOK_EVERY);
+        resident.step(&mut judge)?;
+        assert_eq!(row(&db)?.map(|n| n.level), Some("high".to_owned()));
+        // Without a copy to run it looks again after ten minutes.
+        clock.0.set(100.0 + CLIS_SOON);
+        resident.step(&mut judge)?;
+        assert!(resident.clis.is_none());
+        clock.0.set(110.0 + CLIS_SOON);
+        resident.step(&mut judge)?;
+        looked(&resident);
+        assert_eq!(asked.lock().unwrap().len(), 2);
+        Ok(())
+    }
+
+    /// §19.4, §23.2: in unattended mode a job that is gone is a row, a full stop leaves the
+    /// manager running, and going back to foreground takes the jobs away.
+    #[test]
+    fn the_background_jobs_follow_the_run_mode() -> Test {
+        use crate::platform::promote::tests::{launchctl, platform};
+        use orch_contract::{PromoteStep, StepStatus};
+        let tmp = tempfile::tempdir()?;
+        let (paths, mut db) = without_work(tmp.path())?;
+        let policy = apply::tests::folder("[hosts.mac]\nkind = 'mac'\n", apply::tests::ROUTES);
+        let set_mode = |db: &mut Connection, mode: &str, now: f64| -> Test {
+            fs::write(
+                policy.path().join("policy.toml"),
+                format!("[run]\nmode = \"{mode}\"\n"),
+            )?;
+            let plan = apply::plan(db, policy.path())?;
+            apply::apply(db, policy.path(), &plan.hash, now)?;
+            Ok(())
+        };
+        set_mode(&mut db, "unattended", 2.0)?;
+        let clock = StepClock(Cell::new(100.0));
+        let mut measure = roomy;
+        let mut judge = Nothing::default();
+        let mut resident = resident_at(&paths, &clock, &mut measure)?;
+        let tools = launchctl(true);
+        let platform = Arc::new(platform(&paths.root, tools.clone()));
+        let board =
+            Board::reading(policy.path().to_owned(), None).with_platform(Arc::clone(&platform));
+        resident.serve_humans_with_board(operating(), board)?;
+        let row = |db: &Connection| orch_store::notices::get(db, crate::manager::DAEMON_MISSING);
+
+        assert_eq!(resident.step(&mut judge)?, Step::Progress);
+        assert!(row(&db)?.is_some());
+        // Notices are off until the person turns them on.
+        assert!(resident.telling.is_none());
+        // Looked at once an hour, not at every step.
+        platform.run(PromoteStep::Daemon, true)?;
+        platform.run(PromoteStep::Finish, true)?;
+        tools.taken();
+        resident.step(&mut judge)?;
+        assert!(row(&db)?.is_some() && tools.taken().is_empty());
+        clock.0.set(100.0 + super::super::setup::PERIOD_S);
+        resident.step(&mut judge)?;
+        assert!(row(&db)?.is_none());
+
+        // The system would start a manager that ends on the stop at once.
+        orch_store::write(&mut db, |tx| {
+            crate::control::stop(tx, "all", None, 0, 200.0)
+                .map(|_| ())
+                .map_err(|_| orch_store::StoreError::Invalid("stop"))
+        })?;
+        assert_eq!(resident.step(&mut judge)?, Step::Idle);
+        assert!(resident.stopping());
+        orch_store::write(&mut db, |tx| {
+            crate::control::resume(tx, "all", None, 300.0)
+                .map(|_| ())
+                .map_err(|_| orch_store::StoreError::Invalid("resume"))
+        })?;
+
+        set_mode(&mut db, "foreground", 4000.0)?;
+        resident.step(&mut judge)?;
+        assert!(!platform.registered() && !platform.promoted());
+        assert_eq!(
+            crate::platform::setup_file::step(&paths, PromoteStep::Daemon),
+            StepStatus::Pending
+        );
+        Ok(())
+    }
+
+    /// §23.2: a person who registered the jobs and closed the screen before the last step
+    /// stays in foreground mode, which has none. So does one who goes back during a full stop,
+    /// where the job that is kept alive would start the manager again.
+    #[test]
+    fn foreground_mode_keeps_no_background_jobs() -> Test {
+        use crate::platform::promote::tests::{launchctl, platform};
+        use orch_contract::LeaseState::{Held, Lost};
+        use orch_contract::PromoteStep;
+        let tmp = tempfile::tempdir()?;
+        let (paths, mut db) = without_work(tmp.path())?;
+        let policy = apply::tests::folder("[hosts.mac]\nkind = 'mac'\n", apply::tests::ROUTES);
+        let set_mode = |db: &mut Connection, mode: &str, now: f64| -> Test {
+            fs::write(
+                policy.path().join("policy.toml"),
+                format!("[run]\nmode = \"{mode}\"\n"),
+            )?;
+            let plan = apply::plan(db, policy.path())?;
+            apply::apply(db, policy.path(), &plan.hash, now)?;
+            Ok(())
+        };
+        set_mode(&mut db, "foreground", 2.0)?;
+        let clock = StepClock(Cell::new(100.0));
+        let mut measure = roomy;
+        let mut judge = Nothing::default();
+        let mut resident = resident_at(&paths, &clock, &mut measure)?;
+        let platform = Arc::new(platform(&paths.root, launchctl(true)));
+        let board =
+            Board::reading(policy.path().to_owned(), None).with_platform(Arc::clone(&platform));
+        resident.serve_humans_with_board(operating(), board)?;
+        resident.sync_lease_state(Held)?;
+        platform.run(PromoteStep::Daemon, false)?;
+        let mut at = 100.0;
+        let mut look = |resident: &mut Resident<'_, Seats>, lease| -> Test {
+            resident.sync_lease_state(lease)?;
+            at += super::super::setup::PERIOD_S;
+            resident.check_jobs(at)?;
+            Ok(())
+        };
+        look(&mut resident, Held)?;
+        assert!(platform.registered(), "the person is still at it");
+        look(&mut resident, Lost)?;
+        assert!(!platform.registered());
+
+        platform.run(PromoteStep::Daemon, false)?;
+        platform.run(PromoteStep::Finish, false)?;
+        set_mode(&mut db, "unattended", 20_000.0)?;
+        clock.0.set(20_001.0);
+        resident.step(&mut judge)?;
+        orch_store::write(&mut db, |tx| {
+            crate::control::stop(tx, "all", None, 0, 20_002.0)
+                .map(|_| ())
+                .map_err(|_| orch_store::StoreError::Invalid("stop"))
+        })?;
+        assert_eq!(resident.step(&mut judge)?, Step::Idle);
+        assert!(platform.registered());
+        set_mode(&mut db, "foreground", 20_003.0)?;
+        resident.step(&mut judge)?;
+        assert!(!platform.registered() && !platform.promoted());
+        Ok(())
+    }
+
+    /// §6.4: a keychain can be locked right after the login of the person.
+    #[test]
+    fn a_kept_value_that_cannot_be_read_yet_is_masked_later() -> Test {
+        use crate::platform::Ran;
+        use crate::platform::promote::tests::platform;
+        use crate::platform::setup_file::record_credential;
+        use crate::platform::tests::{Recorded, ok};
+        let tmp = tempfile::tempdir()?;
+        let (paths, _db) = without_work(tmp.path())?;
+        let clock = StepClock(Cell::new(100.0));
+        let mut measure = roomy;
+        let mut judge = Nothing::default();
+        let mut resident = resident_at(&paths, &clock, &mut measure)?;
+        let open = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let unlocked = Arc::clone(&open);
+        let tools = Arc::new(Recorded::new(move |argv| match argv {
+            [.., "hf-token", "-w"] => ok("first-kept-value"),
+            [.., "-w"] if unlocked.load(std::sync::atomic::Ordering::SeqCst) => {
+                ok("second-kept-value")
+            }
+            _ => Ran::default(),
+        }));
+        record_credential(&paths, "hf-token", 1.0)?;
+        let platform = Arc::new(platform(&paths.root, tools.clone()));
+        let board = Board::new().with_platform(platform);
+        resident.serve_humans_with_board(operating(), board)?;
+        let masked = |value: &str| crate::redact::current().has_registered(value);
+        resident.step(&mut judge)?;
+        assert!(masked("first-kept-value"));
+        record_credential(&paths, "openai-api", 2.0)?;
+        clock.0.set(100.0 + LOOK_EVERY);
+        resident.step(&mut judge)?;
+        assert!(masked("first-kept-value") && !masked("second-kept-value"));
+        // It is not asked for at every look: a locked keychain may ask the person.
+        tools.taken();
+        clock.0.set(100.0 + 2.0 * LOOK_EVERY);
+        resident.step(&mut judge)?;
+        assert!(tools.taken().is_empty());
+        open.store(true, std::sync::atomic::Ordering::SeqCst);
+        clock.0.set(200.0 + CLIS_SOON);
+        resident.step(&mut judge)?;
+        assert!(masked("first-kept-value") && masked("second-kept-value"));
+        tools.taken();
+        clock.0.set(300.0 + 2.0 * CLIS_SOON);
+        resident.step(&mut judge)?;
+        assert!(tools.taken().is_empty(), "all of them are masked");
+        Ok(())
+    }
+
     #[test]
     fn serve_humans_wires_state_root_and_peek_store() -> Test {
         let tmp = tempfile::tempdir()?;
@@ -4333,30 +4907,103 @@ pub(super) mod tests {
                 apply::apply(&mut db, policy.path(), &plan.hash, 2.0)?;
             }
             // A new hold gives the briefing something to tell.
-            card(&mut db, "C00003", "held", 2.0)?;
+            card(&mut db, "C00003", "held", 20.0)?;
             let python = PathBuf::from("/usr/bin/python3");
             let mut measure = roomy;
-            let mut resident =
-                Resident::open(&paths, "R1", &python, Seats::default(), &mut measure, &At)?;
-            resident.serve_humans(ServerOptions::new(Arc::new(|_| {
-                crate::human::server::PeerContext::new(
-                    None,
-                    crate::peercheck::PeerVerdict {
-                        level: crate::peercheck::PeerLevel::Operate,
-                        reasons: Vec::new(),
-                        agent: None,
-                    },
-                )
-            })))?;
+            let clock = StepClock(Cell::new(10.0));
+            let mut resident = Resident::open(
+                &paths,
+                "R1",
+                &python,
+                Seats::default(),
+                &mut measure,
+                &clock,
+            )?;
+            resident.serve_humans(operating())?;
+            resident.sync_lease_state(orch_contract::LeaseState::Held)?;
+            clock.0.set(25.0);
             assert!(resident.sync_lease_state(orch_contract::LeaseState::Lost)?);
+            let none: i64 = resident
+                .conn
+                .query_row("SELECT COUNT(*) FROM briefings", [], |r| r.get(0))?;
+            assert_eq!(none, 0, "written when the screen is back");
+            clock.0.set(30.0);
+            assert!(resident.sync_lease_state(orch_contract::LeaseState::Held)?);
             let payload: String =
                 resident
                     .conn
                     .query_row("SELECT payload_json FROM briefings", [], |r| r.get(0))?;
             let payload: serde_json::Value = serde_json::from_str(&payload)?;
             assert_eq!(payload["scope"], "away");
+            assert_eq!(
+                (&payload["period_from"], &payload["period_to"]),
+                (&10.0.into(), &30.0.into())
+            );
             assert_eq!(payload["verify_share"]["target"], target);
         }
+        Ok(())
+    }
+
+    /// Closing the screen and opening it again soon tells nothing; after half an hour it is the
+    /// short summary and after six hours the morning's, each from when the screen was last open.
+    #[test]
+    fn a_summary_covers_the_time_without_a_screen() -> Test {
+        use orch_contract::LeaseState::{Held, Released};
+        const HOUR: f64 = 3600.0;
+        let tmp = tempfile::tempdir()?;
+        let (paths, mut db) = startable(tmp.path())?;
+        let python = PathBuf::from("/usr/bin/python3");
+        let mut measure = roomy;
+        let clock = StepClock(Cell::new(HOUR));
+        let mut resident = Resident::open(
+            &paths,
+            "R1",
+            &python,
+            Seats::default(),
+            &mut measure,
+            &clock,
+        )?;
+        resident.serve_humans(operating())?;
+        let written = |db: &Connection| -> Test<Vec<(String, f64, f64)>> {
+            let mut stmt =
+                db.prepare("SELECT scope, period_from, period_to FROM briefings ORDER BY rowid")?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            Ok(rows.collect::<std::result::Result<_, _>>()?)
+        };
+        // Nobody has looked before: there is no time to sum up.
+        assert!(!resident.sync_lease_state(Held)?);
+        // The screen stays open for an hour, then is closed.
+        clock.0.set(1.99 * HOUR);
+        resident.sync_lease_state(Held)?;
+        clock.0.set(2.0 * HOUR);
+        resident.sync_lease_state(Released)?;
+
+        // Something happens, but the person is back within minutes and sees it on the screen.
+        card(&mut db, "C00003", "held", 2.1 * HOUR)?;
+        clock.0.set(2.2 * HOUR);
+        assert!(!resident.sync_lease_state(Held)?);
+        resident.sync_lease_state(Released)?;
+        assert_eq!(written(&db)?, []);
+
+        card(&mut db, "C00004", "held", 2.5 * HOUR)?;
+        clock.0.set(3.2 * HOUR);
+        assert!(resident.sync_lease_state(Held)?);
+        let away = ("away".to_owned(), 2.2 * HOUR, 3.2 * HOUR);
+        assert_eq!(written(&db)?, std::slice::from_ref(&away));
+        resident.sync_lease_state(Released)?;
+
+        // Overnight nothing new happened; the goal is still to be done today.
+        clock.0.set(10.0 * HOUR);
+        assert!(resident.sync_lease_state(Held)?);
+        let morning = ("morning".to_owned(), 3.2 * HOUR, 10.0 * HOUR);
+        assert_eq!(written(&db)?, [away, morning]);
+        let left: String = db.query_row(
+            "SELECT json_extract(payload_json, '$.items[0].message.key') FROM briefings \
+             WHERE scope = 'morning'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(left, "brief.item.goal_open");
         Ok(())
     }
 

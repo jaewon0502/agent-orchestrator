@@ -61,7 +61,7 @@ pub(crate) struct Place {
     pub(crate) home: Option<PathBuf>,
 }
 
-fn at_terminal() -> bool {
+pub(crate) fn at_terminal() -> bool {
     std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
 }
 
@@ -89,11 +89,11 @@ fn ask(prompt: &str) -> Option<String> {
     (read > 0).then(|| text.trim().to_owned())
 }
 
-fn tell(msg: Msg, args: &[(&str, &str)]) {
+pub(crate) fn tell(msg: Msg, args: &[(&str, &str)]) {
     let _ = std::io::stdout().write_all(line(L, msg, args).as_bytes());
 }
 
-fn refuse(msg: Msg, args: &[(&str, &str)]) -> Reply {
+pub(crate) fn refuse(msg: Msg, args: &[(&str, &str)]) -> Reply {
     Reply::err(1, line(L, msg, args))
 }
 
@@ -105,7 +105,7 @@ fn shown(path: &Path) -> String {
         .collect()
 }
 
-fn request_id() -> Option<String> {
+pub(crate) fn request_id() -> Option<String> {
     let mut bytes = [0_u8; 16];
     let mut random = std::fs::File::open("/dev/urandom").ok()?;
     random.read_exact(&mut bytes).ok()?;
@@ -157,7 +157,7 @@ fn at_the_keyboard(command: &mut Command) -> std::io::Result<std::process::ExitS
 
 /// Whether an agent CLI runs this terminal, or that cannot be told. The peer check would keep
 /// such a caller from everything but reading (§2.1).
-fn under_agent() -> bool {
+pub(crate) fn under_agent() -> bool {
     let agent = peercheck::process_table().map(|table| {
         let own = i64::from(std::process::id());
         peercheck::agent_cli_above(own, &table, peercheck::own_home().as_deref())
@@ -472,7 +472,7 @@ impl Place {
     /// Start the CLI's own login (§6.3, §23.1): Claude Code's for the person, the others' in
     /// the managed folder `number`, made when it is missing. The person types, and nothing that
     /// is typed or stored there is read.
-    fn login(&self, harness: &str, number: u8) -> Result<(), Reply> {
+    pub(crate) fn login(&self, harness: &str, number: u8) -> Result<(), Reply> {
         let probe = self.probe();
         let not_found = || refuse(Msg::OpenNotPinned, &[("harness", harness)]);
         let mut command;
@@ -1115,6 +1115,30 @@ pub(crate) fn inputs(machine: &Machine, at: f64) -> DoctorInputs {
     }
 }
 
+/// What the work of the last days took, in tokens and shares of them (§12).
+fn costs(spent: &install::Spent) -> Vec<String> {
+    let share = |of: Option<f64>| of.map_or("-".to_owned(), |s| format!("{:.0}%", s * 100.0));
+    let mut out = vec![say(
+        L,
+        Msg::DoctorSpent,
+        &[
+            ("days", &install::SPENT_DAYS.to_string()),
+            ("cards", &spent.merged_cards.to_string()),
+            ("waste", &share(spent.waste_share)),
+            ("cache", &share(spent.cache_read_share)),
+        ],
+    )];
+    if let Some(tokens) = spent.tokens_per_card {
+        let tokens = if tokens >= 1_000_000.0 {
+            format!("{:.1}M", tokens / 1_000_000.0)
+        } else {
+            format!("{:.0}K", (tokens / 1000.0).ceil())
+        };
+        out.push(say(L, Msg::DoctorSpentEach, &[("tokens", &tokens)]));
+    }
+    out
+}
+
 /// `orch doctor` (§22.4): exit code 0 without a finding of the highest level, else 1.
 pub(crate) fn doctor(place: &Place) -> Reply {
     let machine = place.probe().look();
@@ -1147,6 +1171,10 @@ pub(crate) fn doctor(place: &Place) -> Reply {
     if report.findings.is_empty() {
         out.push(say(L, Msg::DoctorClear, &[]));
     }
+    // A state that cannot be read is a finding above already.
+    if let Ok(Some(spent)) = install::spent(&place.paths, now) {
+        out.extend(costs(&spent));
+    }
     let high = report.findings.iter().any(|f| f.level == Level::High);
     Reply::out(u8::from(high), out.join("\n") + "\n")
 }
@@ -1160,6 +1188,24 @@ mod tests {
         let text = include_str!("../../orch-mock/scenarios/exit_foreground_busy.json");
         let scenario: serde_json::Value = serde_json::from_str(text).unwrap();
         serde_json::from_value(scenario["snapshot"].clone()).unwrap()
+    }
+
+    #[test]
+    fn the_cost_of_the_work_is_shares_and_tokens_for_each_task() {
+        let mut spent = install::Spent {
+            merged_cards: 0,
+            tokens_per_card: None,
+            cache_read_share: None,
+            waste_share: Some(1.0),
+        };
+        let lines = costs(&spent);
+        assert!(lines.len() == 1 && lines[0].contains("100%"), "{lines:?}");
+        spent.merged_cards = 4;
+        spent.cache_read_share = Some(0.934);
+        spent.tokens_per_card = Some(1_240_000.0);
+        let lines = costs(&spent);
+        assert!(lines[0].contains("93%"), "{lines:?}");
+        assert!(lines[1].contains("1.2M"), "{lines:?}");
     }
 
     #[test]

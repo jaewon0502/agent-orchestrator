@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use orch_contract::ids::Kind;
 use orch_contract::{
     ActionKind, ActionSpec, ChoiceOption, ConfirmNeed, Level, MessageKey, ParamSpec,
-    PlainMessageRef, Scalar, TargetRef, TodoItem, TodoKind, Urgency,
+    PlainMessageRef, Scalar, TargetRef, TodoItem, TodoKind,
 };
 use orch_store::{Connection, StoreError, read};
 
@@ -49,11 +49,7 @@ fn routes_off(conn: &Connection) -> Result<Vec<Off>, StoreError> {
     Ok(off)
 }
 
-/// `refused` names the CLIs whose installed version the manager does not run.
-pub(in crate::uxview) fn rows(
-    conn: &Connection,
-    refused: &[(String, f64)],
-) -> Result<Vec<TodoItem>, StoreError> {
+pub(in crate::uxview) fn rows(conn: &Connection) -> Result<Vec<TodoItem>, StoreError> {
     let off = routes_off(conn)?;
     let mut logins: BTreeMap<&str, f64> = BTreeMap::new();
     let mut stopped: BTreeMap<&str, (f64, Vec<&str>)> = BTreeMap::new();
@@ -85,19 +81,10 @@ pub(in crate::uxview) fn rows(
             Vec::new(),
         )
     });
-    let mut routed = conn
-        .prepare("SELECT EXISTS (SELECT 1 FROM offerings WHERE in_config = 1 AND harness = ?1)")?;
-    let mut fyi = Vec::new();
-    for (harness, at) in refused {
-        if routed.query_row([harness], |r| r.get(0))? {
-            fyi.push(refused_row(harness, *at));
-        }
-    }
     Ok(logins
         .chain(stopped)
         .chain(judge_row(conn, &off)?)
         .chain(baselines)
-        .chain(fyi)
         .collect())
 }
 
@@ -172,21 +159,7 @@ fn stopped_row(harness: &str, since: f64, routes: &[&str]) -> TodoItem {
     )
 }
 
-fn refused_row(harness: &str, at: f64) -> TodoItem {
-    let mut item = row(
-        item_id(TodoKind::CliRefused, harness),
-        TodoKind::CliRefused,
-        Level::Warn,
-        None,
-        message(MessageKey::TodoCliRefusedTitle, &[], Vec::new()),
-        at,
-        vec![recheck(harness)],
-    );
-    item.urgency = Urgency::Fyi;
-    item
-}
-
-/// The person logs in with the CLI itself; the row's key asks it again (§6.3).
+/// `Enter` opens the CLI's own login (§6.3); a person who logged in elsewhere has it asked again.
 fn login_row(harness: &str, since: f64) -> TodoItem {
     let (kind, title) = if harness == "agy" {
         (TodoKind::AgyLogin, MessageKey::TodoAgyLoginTitle)
@@ -203,8 +176,24 @@ fn login_row(harness: &str, since: f64) -> TodoItem {
         None,
         message(title, &[], Vec::new()),
         since,
-        vec![recheck(harness)],
+        vec![connect(harness), recheck(harness)],
     )
+}
+
+/// Log in, or store a value again, at the person's own terminal (§26.13).
+pub(super) fn connect(harness: &str) -> ActionSpec {
+    let mut spec = action(
+        ActionKind::CredConnect,
+        MessageKey::ActionCredConnectLabel,
+        ConfirmNeed::None,
+    );
+    spec.params = vec![choice(
+        "harness",
+        &[harness],
+        MessageKey::ValueConnect,
+        "harness",
+    )];
+    spec
 }
 
 fn recheck(harness: &str) -> ActionSpec {
@@ -213,6 +202,7 @@ fn recheck(harness: &str) -> ActionSpec {
         MessageKey::ActionCliRecheckLabel,
         ConfirmNeed::None,
     );
+    spec.key = "r".to_owned();
     spec.params = vec![choice(
         "harness",
         &[harness],

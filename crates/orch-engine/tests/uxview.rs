@@ -775,6 +775,63 @@ fn the_state_root_notice_is_a_row_and_the_source_notices_wait_for_landing() {
     );
 }
 
+/// §26.4: `Enter` on missing background jobs registers them, after a person confirms.
+#[test]
+fn missing_background_jobs_are_a_row_that_registers_them() {
+    let mut db = db();
+    db.notice("daemon_missing", "high", NOW - 400.0);
+    let st = db.snap(&facts(), &mut TodoVersions::new());
+    let row = &st.todo.decide_now[0];
+    assert_eq!(
+        (row.kind, row.level),
+        (TodoKind::DaemonMissing, Level::High)
+    );
+    let [enter] = row.actions.as_slice() else {
+        panic!("{:?}", row.actions);
+    };
+    assert_eq!(enter.action, Some(ActionKind::SettingsPromote));
+    assert!(enter.human_only && enter.key == "enter");
+    assert_eq!(enter.params[0].name, "step");
+    assert_eq!(enter.params[0].choices[0].value, "daemon");
+}
+
+/// §26.4: what became of a CLI and of the model it serves is for information, but a CLI without
+/// a copy that runs is not. Each names the versions or models and opens its page.
+#[test]
+fn news_of_a_cli_and_its_model_opens_the_page_it_is_about() {
+    let mut db = db();
+    for (kind, level) in [
+        ("cli_followed", "info"),
+        ("cli_refused", "warn"),
+        ("model_plan_changed", "warn"),
+        ("cli_stopped", "high"),
+    ] {
+        db.notice(kind, level, NOW - 400.0);
+    }
+    let st = uxview::snapshot(&db.conn, &facts(), NOW, &mut TodoVersions::new()).unwrap();
+    let opens = |rows: &[TodoItem]| -> Vec<(TodoKind, Option<String>)> {
+        for row in rows {
+            assert!(row.detail.is_some(), "{:?}", row.kind);
+        }
+        rows.iter()
+            .map(|r| (r.kind, r.actions[0].query.clone()))
+            .collect()
+    };
+    let detect = Some("detect".to_owned());
+    assert_eq!(
+        opens(&st.todo.decide_now),
+        [(TodoKind::CliStopped, detect.clone())]
+    );
+    assert_eq!(
+        opens(&st.todo.fyi),
+        [
+            (TodoKind::CliRefused, detect.clone()),
+            (TodoKind::ModelPlanChanged, Some("orchestration".to_owned())),
+            (TodoKind::CliFollowed, detect),
+        ]
+    );
+}
+
 #[test]
 fn a_card_or_goal_this_program_cannot_read_is_left_out_of_rows_and_counts() {
     let mut db = db();
@@ -1065,12 +1122,14 @@ impl Db {
     }
 }
 
-/// The values the row's one parameter offers for `action`.
+/// The values that the one parameter of `action` offers. Each key of the row names one action.
 fn choices(row: &TodoItem, action: ActionKind) -> Vec<&str> {
-    let [spec] = row.actions.as_slice() else {
-        panic!("{}: one action", row.item_id);
+    let keys: std::collections::BTreeSet<_> = row.actions.iter().map(|a| &a.key).collect();
+    assert_eq!(keys.len(), row.actions.len(), "{}: its keys", row.item_id);
+    let mut specs = row.actions.iter().filter(|a| a.action == Some(action));
+    let (Some(spec), None) = (specs.next(), specs.next()) else {
+        panic!("{}: one such action", row.item_id);
     };
-    assert_eq!(spec.action, Some(action));
     let [param] = spec.params.as_slice() else {
         panic!("{}: one parameter", row.item_id);
     };
@@ -1091,12 +1150,13 @@ fn a_lost_login_is_one_row_for_each_cli() {
     );
     let agy = item(&st, "agy_login:agy");
     assert_eq!((agy.level, agy.created_at), (Level::High, 20.0));
+    assert_eq!(choices(agy, ActionKind::CredConnect), ["agy"]);
     assert_eq!(choices(agy, ActionKind::CliRecheck), ["agy"]);
 }
 
 #[test]
-fn a_stopped_cli_a_broken_baseline_and_a_refused_version_are_one_row_each() {
-    let db = db();
+fn a_stopped_cli_and_a_broken_baseline_are_one_row_each() {
+    let mut db = db();
     db.route_off("codex.a", "codex", "unexpected CLI behavior", 30.0);
     db.route_off(
         "codex.b",
@@ -1125,16 +1185,29 @@ fn a_stopped_cli_a_broken_baseline_and_a_refused_version_are_one_row_each() {
             ),
         )
         .expect("block");
-    let mut f = facts();
-    // No route uses the last one.
-    f.refused_clis = vec![("claude".into(), 50.0), ("other".into(), 50.0)];
-    let st = uxview::snapshot(&db.conn, &f, NOW, &mut TodoVersions::new()).expect("snapshot");
+    // The manager tells of the stopped version too, in a notice of the same name.
+    write(&mut db.conn, |tx| {
+        let told = NewNotice {
+            key: "cli_stopped:codex",
+            kind: "cli_stopped",
+            level: "high",
+            target_id: None,
+            text_ko: "codex 1.0.0",
+            op: None,
+            args: None,
+        };
+        notices::set(tx, &told, 60.0)
+    })
+    .expect("notice");
+    let st = uxview::snapshot(&db.conn, &facts(), NOW, &mut TodoVersions::new()).expect("snapshot");
     assert_eq!(
         ids(&st.todo.decide_now),
         ["cli_stopped:codex", "baseline_blocked:R1"]
     );
     let stopped = item(&st, "cli_stopped:codex");
     assert_eq!(stopped.created_at, 20.0);
+    let detail = stopped.detail.as_ref().map(|d| d.text.as_str());
+    assert_eq!(detail, Some("codex 1.0.0"));
     assert_eq!(
         choices(stopped, ActionKind::OfferingEnable),
         ["codex.a", "codex.b"]
@@ -1144,12 +1217,10 @@ fn a_stopped_cli_a_broken_baseline_and_a_refused_version_are_one_row_each() {
         baseline.target.as_ref().map(orch_contract::TargetRef::id),
         Some("R1")
     );
-    assert_eq!(ids(&st.todo.fyi), ["cli_refused:claude"]);
-    assert_eq!(choices(&st.todo.fyi[0], ActionKind::CliRecheck), ["claude"]);
     // Nothing looks at the baseline again once no card waits for it.
     db.conn
         .execute("UPDATE cards SET state = 'cancelled'", [])
         .expect("card");
-    let st = uxview::snapshot(&db.conn, &f, NOW, &mut TodoVersions::new()).expect("snapshot");
+    let st = uxview::snapshot(&db.conn, &facts(), NOW, &mut TodoVersions::new()).expect("snapshot");
     assert_eq!(ids(&st.todo.decide_now), ["cli_stopped:codex"]);
 }

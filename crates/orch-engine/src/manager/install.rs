@@ -797,6 +797,19 @@ pub fn fully_stopped(paths: &StatePaths) -> Result<bool> {
     Ok(read::active_stops(&conn)?.iter().any(|s| s.scope == "all"))
 }
 
+/// Whether the manager of the background job may start now: the run mode in force is
+/// `unattended` and no other manager runs (§19.4). A failure to tell is a no; the job asks
+/// again.
+#[must_use]
+pub fn job_may_run(paths: &StatePaths) -> bool {
+    paths.db().exists()
+        && orch_store::open_read_only(paths.db())
+            .ok()
+            .and_then(|conn| super::apply::applied_policy(&conn))
+            .is_some_and(|policy| policy.run.mode == orch_contract::RunMode::Unattended)
+        && crate::state::ManagerLock::free(&paths.manager_lock())
+}
+
 /// Lift the full stop while no manager runs. Only a person may (§11.2): the caller has asked.
 ///
 /// # Errors
@@ -881,6 +894,41 @@ pub fn doctor(
     Ok(doctor::doctor_report(with_store(
         &conn, found, skills, now,
     )?))
+}
+
+/// What the work of the last [`SPENT_DAYS`] days took (§12).
+pub struct Spent {
+    pub merged_cards: i64,
+    /// Tokens of all attempts of those cards, for each of them.
+    pub tokens_per_card: Option<f64>,
+    pub cache_read_share: Option<f64>,
+    /// The share of the tokens that went into work nobody kept.
+    pub waste_share: Option<f64>,
+}
+
+pub const SPENT_DAYS: u32 = 30;
+
+/// Read what the work took, or `None` before any work was measured.
+///
+/// # Errors
+/// The state cannot be read.
+pub fn spent(paths: &StatePaths, now: f64) -> Result<Option<Spent>> {
+    if !paths.db().exists() {
+        return Ok(None);
+    }
+    let conn = orch_store::open_read_only(paths.db())?;
+    let since = now - f64::from(SPENT_DAYS) * 86_400.0;
+    let report = orch_store::slop::report(&conn, Some(since))?;
+    Ok((report.total.tokens > 0)
+        .then(|| {
+            Ok::<_, orch_store::StoreError>(Spent {
+                merged_cards: report.merged_cards,
+                tokens_per_card: report.tokens_per_merged_card(),
+                cache_read_share: orch_store::slop::cache_read_share(&conn, since)?,
+                waste_share: report.waste_share(),
+            })
+        })
+        .transpose()?)
 }
 
 /// [`doctor`] on the manager's own connection.

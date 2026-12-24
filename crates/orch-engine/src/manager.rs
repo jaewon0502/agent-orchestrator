@@ -11,6 +11,7 @@ pub mod blind;
 pub mod checker;
 pub mod claim;
 pub mod cli;
+mod clis;
 pub mod codec;
 mod commit;
 pub mod diff_view;
@@ -58,11 +59,17 @@ pub mod setup_checks;
 mod snapshot;
 pub mod stall;
 mod stopped;
+pub(crate) mod tokens;
 pub mod turn;
 pub mod undo;
 pub mod watch;
 mod worker_failure;
 pub mod worker_status;
+
+/// The key and the kind of the notice that a background job of unattended mode is gone.
+pub(crate) const DAEMON_MISSING: &str = "daemon_missing";
+
+pub(crate) use tokens::SETUP_TOKEN;
 
 pub use commit::CommitError;
 pub use engine::{Engine, Error};

@@ -107,6 +107,14 @@ impl std::fmt::Debug for ModelWindow {
     }
 }
 
+impl WorkerFailure {
+    /// Whether the CLI did not do what it was launched for.
+    #[must_use]
+    pub const fn is_drift(self) -> bool {
+        matches!(self, Self::Drift | Self::WrongVersion)
+    }
+}
+
 /// The adapter reports categories only. Never store raw CLI diagnostics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkerFailure {
@@ -123,6 +131,11 @@ pub enum WorkerFailure {
     ModelUnavailable,
     BillingBlocked,
     Drift,
+    /// A drift that only the CLI's version explains: its init event is not what it was
+    /// launched with, or it refused the command line itself (§4.7).
+    WrongVersion,
+    /// The vendor does not serve this version of the CLI any more (§4.7).
+    UpgradeRequired,
     /// The turn printed past the supervisor's line or output cap: a runaway task (§5),
     /// not a changed CLI.
     OutputCap,

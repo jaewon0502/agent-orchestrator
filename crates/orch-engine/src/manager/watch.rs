@@ -262,6 +262,9 @@ pub trait Runtime: Clock {
     fn sleep(&mut self, seconds: f64);
 }
 
+/// How long a manager that looks stuck has to show that it is not.
+pub const WAKE_S: f64 = 5.0;
+
 /// Check once. Revalidate the manager and lock immediately before each request
 /// so a replacement manager or a resumed heartbeat cancels escalation.
 pub fn watch_once(
@@ -287,6 +290,9 @@ pub fn watch_once(
     let (Some(pid), Some(lock), true) = (pid, lock, decision.kill) else {
         return Ok((decision, None));
     };
+    // Right after the machine woke the heartbeat is as old as the sleep was. A manager that
+    // works writes it again before the first signal, which looks once more.
+    runtime.sleep(WAKE_S);
     let stopped = stop_manager(paths, runtime, grace_s, pid, lock)?;
     Ok((decision, Some(stopped)))
 }

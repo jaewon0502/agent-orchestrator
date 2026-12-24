@@ -82,10 +82,16 @@ pub fn install_stop_handlers() -> Result<()> {
     Ok(())
 }
 
+/// Whether a signal asked this process to end.
+#[must_use]
+pub(crate) fn signalled() -> bool {
+    STOPPING.load(Ordering::Relaxed)
+}
+
 /// Recheck immediately before a supervised child is handed to an adapter.
 #[must_use]
 pub fn pending_stop(paths: &StatePaths) -> bool {
-    STOPPING.load(Ordering::Relaxed)
+    signalled()
         || !matches!(paths.stop_request().symlink_metadata(), Err(e) if e.kind()==io::ErrorKind::NotFound)
 }
 
@@ -407,7 +413,7 @@ pub fn worker_with_environment<A: Adapter>(
     let Some(adapter) = bind(selected).map_err(|e| {
         Error::Invalid(match e {
             WorkerFailure::LoginRequired => "managed login unavailable",
-            WorkerFailure::Drift => "managed CLI changed",
+            WorkerFailure::Drift | WorkerFailure::WrongVersion => "managed CLI changed",
             _ => "worker binding unavailable",
         })
     })?

@@ -11,7 +11,7 @@ use super::end_mark::{EndMark, SNAPSHOT_FAILED, Source};
 use super::engine::{Engine, Result, event};
 use super::ports::WorkerFailure;
 use crate::events::Level;
-use crate::hold_actions::{DRIFT_REASON, LOGIN_REASON, leak_disabled, turn_on};
+use crate::hold_actions::{DRIFT_REASON, LOGIN_REASON, UPGRADE_REASON, leak_disabled, turn_on};
 use crate::model::Card;
 use crate::router::Offering;
 
@@ -169,7 +169,8 @@ impl WorkerFailure {
             Self::LoginRequired => (Outcome::AuthInvalid, LOGIN_REASON),
             Self::ModelUnavailable => (Outcome::ModelUnavailable, "requested model unavailable"),
             Self::BillingBlocked => (Outcome::BillingBlocked, "subscription billing blocked"),
-            Self::Drift => (Outcome::HarnessDrift, DRIFT_REASON),
+            Self::Drift | Self::WrongVersion => (Outcome::HarnessDrift, DRIFT_REASON),
+            Self::UpgradeRequired => (Outcome::HarnessDrift, UPGRADE_REASON),
             // A turn reports this as a task failure; a probe that hits it is retried.
             Self::OutputCap => (Outcome::Transient, "worker printed past the output cap"),
             Self::LimitReached | Self::LimitUntil(_) | Self::ModelLimit(..) => {
@@ -227,10 +228,15 @@ impl WorkerFailure {
                 routes::note_credits(tx, &used.limit_owner, false, now)?;
                 exhausted(tx, used, limit, now)?;
             }
-            Self::LoginRequired | Self::ModelUnavailable | Self::Drift => {
+            Self::LoginRequired
+            | Self::ModelUnavailable
+            | Self::Drift
+            | Self::WrongVersion
+            | Self::UpgradeRequired => {
+                let whole_cli = self.is_drift() || self == Self::UpgradeRequired;
                 let mut seen = BTreeSet::new();
                 for o in all {
-                    if (o.id == used.id || (self == Self::Drift && o.harness == used.harness))
+                    if (o.id == used.id || (whole_cli && o.harness == used.harness))
                         && seen.insert(&o.id)
                         // One already off keeps its reason, which says what turns it on again:
                         // the person, the login or a new CLI version.
@@ -318,9 +324,9 @@ impl Engine<'_> {
             // After the end, which still sees the credits that this limit forgets.
             failure.apply_route(tx, used, all, now)?;
             if mark.leaked {
-                // `_on_leak`: any secret in the output is a high event. The engine
-                // registers no credential values, so `registered` is always false
-                // here and the offering stays on.
+                // `_on_leak`: any secret in the output is a high event. Nothing else
+                // follows (§6.4: the automatic answer to a leak is gone), so `registered`,
+                // which keeps an offering off, stays false.
                 event(
                     tx,
                     "leak_detected",

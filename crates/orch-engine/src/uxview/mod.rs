@@ -91,9 +91,6 @@ pub struct EngineFacts {
     pub restarted_goals: BTreeSet<String>,
     /// The machines workers run on, as they were last measured (§18).
     pub places: Vec<PlaceRow>,
-    /// The CLIs whose installed version the manager does not run, with none of its own, and
-    /// when they were looked at.
-    pub refused_clis: Vec<(String, f64)>,
 }
 
 /// A plan of the control folder that differs from what was applied (§27.4 `control_apply`).
@@ -132,7 +129,6 @@ impl EngineFacts {
             quota_accounts: Vec::new(),
             restarted_goals: BTreeSet::new(),
             places: Vec::new(),
-            refused_clis: Vec::new(),
         }
     }
 
@@ -193,7 +189,7 @@ impl EngineFacts {
 
 /// `[ui] locale` as a screen shows it: `auto` is Korean when `lang` names Korean (`ko`,
 /// `ko_KR.UTF-8`) and English otherwise, unknown included (§32.2, U3).
-fn locale_of(setting: LocaleSetting, lang: Option<&str>) -> Locale {
+pub(crate) fn locale_of(setting: LocaleSetting, lang: Option<&str>) -> Locale {
     match setting {
         LocaleSetting::Ko => Locale::Ko,
         LocaleSetting::En => Locale::En,

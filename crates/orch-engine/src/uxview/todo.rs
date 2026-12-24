@@ -13,8 +13,8 @@ use orch_contract::ids::Kind;
 use orch_contract::{
     ActionKind, ActionParams, ActionSpec, ChoiceOption, CommandSpec, ConfirmNeed, ConfirmState,
     ControlApplyRef, DisplayText, GoalPhase, GoalRow, Level, MessageKey, MessageRef, ParamSpec,
-    Phase0Session, PlainMessageRef, PremiseReport, ProofBundle, ProofFailedRef, Scalar, TargetRef,
-    TextOrigin, TodoBoard, TodoItem, TodoKind, Urgency,
+    Phase0Session, PlainMessageRef, PremiseReport, PromoteStep, ProofBundle, ProofFailedRef,
+    Scalar, TargetRef, TextOrigin, TodoBoard, TodoItem, TodoKind, Urgency,
 };
 use orch_store::notices::Notice;
 use orch_store::read::{CardRow, StopRow};
@@ -491,9 +491,15 @@ pub(super) fn board(inputs: &Inputs<'_>) -> TodoBoard {
     for hold in &inputs.holds {
         add(unhold_row(hold));
     }
+    let (mut news, mut stopped) = (Vec::new(), BTreeMap::new());
     for notice in inputs.notices {
-        if let Some(item) = notice_row(notice) {
-            add(item);
+        match notice_row(notice) {
+            Some(item) if item.urgency == Urgency::Fyi => news.push(item),
+            Some(item) if item.kind == TodoKind::CliStopped => {
+                stopped.insert(item.item_id.clone(), item);
+            }
+            Some(item) => add(item),
+            None => {}
         }
     }
     if let Some(pending) = inputs.pending_apply {
@@ -521,9 +527,16 @@ pub(super) fn board(inputs: &Inputs<'_>) -> TodoBoard {
         // The goals whose cards wait for a judge have rows of their own for it.
         let asked = item.kind == TodoKind::NoCrossVerifier && !inputs.single_judge.is_empty();
         if item.urgency == Urgency::DecideNow && !asked {
-            add(item.clone());
+            let mut item = item.clone();
+            // A CLI that stopped is a notice with its version too: one row, whose key turns its
+            // routes on again.
+            if let Some(told) = stopped.remove(&item.item_id) {
+                item.detail = told.detail;
+            }
+            add(item);
         }
     }
+    stopped.into_values().for_each(&mut add);
     for (goal_id, since) in &inputs.single_judge {
         add(single_judge_row(goal_id, *since));
     }
@@ -559,10 +572,8 @@ pub(super) fn board(inputs: &Inputs<'_>) -> TodoBoard {
         let item = skills_confirm_row(skills);
         fyi_rows.entry(item.item_id.clone()).or_insert(item);
     }
-    for item in &inputs.trouble {
-        if item.urgency == Urgency::Fyi {
-            fyi_rows.insert(item.item_id.clone(), item.clone());
-        }
+    for item in news {
+        fyi_rows.entry(item.item_id.clone()).or_insert(item);
     }
     let mut fyi: Vec<TodoItem> = fyi_rows.into_values().collect();
     fyi.sort_by(|a, b| {
@@ -748,25 +759,73 @@ fn apply_row(pending: &PendingApply) -> TodoItem {
 /// lists the files it is about.
 fn notice_row(n: &Notice) -> Option<TodoItem> {
     let kind: TodoKind = serde_json::from_value(serde_json::Value::String(n.kind.clone())).ok()?;
-    let key = match kind {
-        TodoKind::StateRootInstructions => MessageKey::TodoStateRootInstructionsTitle,
+    let (key, actions) = match kind {
+        TodoKind::StateRootInstructions => {
+            let files = n.args["files"].as_array().into_iter().flatten();
+            let files: Vec<_> = files.filter_map(|f| f.as_str()).collect();
+            let list = (!files.is_empty()).then(|| list_files(&files));
+            (
+                MessageKey::TodoStateRootInstructionsTitle,
+                list.into_iter().collect(),
+            )
+        }
+        TodoKind::DaemonMissing => {
+            let mut register = action(
+                ActionKind::SettingsPromote,
+                MessageKey::ActionSettingsPromoteLabel,
+                ConfirmNeed::HumanOnly,
+            );
+            register.params = vec![only_choice(
+                "step",
+                PromoteStep::Daemon.as_str(),
+                plain(MessageKey::OnboardPromoteStepDaemon),
+            )];
+            (MessageKey::TodoDaemonMissingTitle, vec![register])
+        }
+        TodoKind::TokenAge => {
+            let connect = trouble::connect(n.target_id.as_deref()?);
+            (MessageKey::TodoTokenAgeTitle, vec![connect])
+        }
+        TodoKind::CliFollowed => (
+            MessageKey::TodoCliFollowedTitle,
+            vec![open_screen("detect", MessageKey::ViewDetect)],
+        ),
+        TodoKind::CliRefused => (
+            MessageKey::TodoCliRefusedTitle,
+            vec![open_screen("detect", MessageKey::ViewDetect)],
+        ),
+        TodoKind::CliStopped => (
+            MessageKey::TodoCliStoppedTitle,
+            vec![open_screen("detect", MessageKey::ViewDetect)],
+        ),
+        TodoKind::ModelPlanChanged => (
+            MessageKey::TodoModelPlanChangedTitle,
+            vec![open_screen("orchestration", MessageKey::ViewOrchestration)],
+        ),
         _ => return None,
     };
     let level = serde_json::from_value(serde_json::Value::String(n.level.clone())).ok()?;
-    let files = n.args["files"].as_array().into_iter().flatten();
-    let files: Vec<_> = files.filter_map(|f| f.as_str()).collect();
-    Some(row(
+    let mut item = row(
         n.key.clone(),
         kind,
         level,
         None,
         message(key, &[], Vec::new()),
         n.created_at,
-        (!files.is_empty())
-            .then(|| list_files(&files))
-            .into_iter()
-            .collect(),
-    ))
+        actions,
+    );
+    let news = matches!(
+        kind,
+        TodoKind::CliFollowed | TodoKind::CliRefused | TodoKind::ModelPlanChanged
+    );
+    if news {
+        item.urgency = Urgency::Fyi;
+    }
+    if news || kind == TodoKind::CliStopped {
+        // Names, versions and flags, the same in every language.
+        item.detail = Some(shown(&n.text_ko, TextOrigin::Engine));
+    }
+    Some(item)
 }
 
 fn list_files(files: &[&str]) -> ActionSpec {
@@ -981,6 +1040,20 @@ fn action(kind: ActionKind, label: MessageKey, need: ConfirmNeed) -> ActionSpec 
         needs_confirm: need != ConfirmNeed::None,
         destructive: false,
         params: Vec::new(),
+    }
+}
+
+/// A parameter the row leaves no choice in.
+fn only_choice(name: &str, value: &str, label: PlainMessageRef) -> ParamSpec {
+    ParamSpec {
+        name: name.to_owned(),
+        r#type: "choice".to_owned(),
+        required: true,
+        max_len: None,
+        choices: vec![ChoiceOption {
+            value: value.to_owned(),
+            label,
+        }],
     }
 }
 

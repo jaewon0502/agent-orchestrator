@@ -158,7 +158,7 @@ impl<G> Group<G> {
         stderr: &mut Stderr,
         late: &mut Late<'_>,
     ) -> WorkerFailure {
-        let grace = !matches!(failure, Drift | SensitiveOutput);
+        let grace = !failure.is_drift() && failure != SensitiveOutput;
         if grace {
             self.stop(failure == Timeout, stderr, late);
         }

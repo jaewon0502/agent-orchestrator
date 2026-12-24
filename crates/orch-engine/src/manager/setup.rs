@@ -14,7 +14,7 @@ use crate::events::Level;
 use crate::mergeq::MAIN_REF;
 use crate::state::StatePaths;
 
-const PERIOD_S: f64 = 3600.0;
+pub(super) const PERIOD_S: f64 = 3600.0;
 /// How long a stored check result is kept (§14 P1a).
 const CHECK_RESULT_MAX_AGE_S: f64 = 14.0 * 86_400.0;
 const INSTRUCTIONS: &str = "state_root_instructions";

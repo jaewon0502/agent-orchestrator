@@ -360,7 +360,7 @@ fn with_stalls(
         phase0: phase0_rows,
         failed_proofs: todo::failed_proofs(conn, &goal_rows)?,
         previews: todo::m1_previews(conn, &goal_rows)?,
-        trouble: todo::trouble::rows(conn, &facts.refused_clis)?,
+        trouble: todo::trouble::rows(conn)?,
         single_judge,
         packages: crate::manager::packages::shown(conn)?,
     });

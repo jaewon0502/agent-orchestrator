@@ -5,7 +5,7 @@ use super::codex::{Scratch, compile_fake, private_dir, repository};
 use super::ending;
 use WorkerFailure::{
     AgyQuotaLeft, Drift, LimitReached, LimitUntil, LoginRequired, SensitiveOutput, Transient,
-    VerifierError,
+    VerifierError, WrongVersion,
 };
 use orch::verifier::ManagedJudge;
 use orch::workers::group::Group;
@@ -13,6 +13,7 @@ use orch::workers::{BindingResult, Bindings, Bound, agy_with, claude_with};
 use orch_contract::VerdictValue;
 use orch_engine::gitops::{CollectOpts, WIP_PREFIX};
 use orch_engine::manager::cli::{Adapter, CliWorker, Failure, Request, Response, Usage, Workspace};
+use orch_engine::manager::pinned;
 use orch_engine::manager::ports::{
     LiveJudge, Review, Verdict, Work, WorkResult, Worker, WorkerFailure,
 };
@@ -305,8 +306,11 @@ fn exercise(harness: &str, version: &str, inside: &str, keychain: bool) {
     // A refused init never settles the gate: the turn fails instead, and the
     // gate opens when it ends. A second init before any result fails the turn; the
     // first still settles it once.
-    for (attempt, case, settled) in [("A5", "BAD_INIT", false), ("A10", "DUPLICATE_INIT", true)] {
-        assert_eq!(worker(attempt, case), WorkResult::Infra(Drift), "{case}");
+    for (attempt, case, reason, settled) in [
+        ("A5", "BAD_INIT", WrongVersion, false),
+        ("A10", "DUPLICATE_INIT", Drift, true),
+    ] {
+        assert_eq!(worker(attempt, case), WorkResult::Infra(reason), "{case}");
         assert!(wip(attempt).is_none());
         assert_eq!(delivered(), (settled, u32::from(settled)), "{case}");
     }
@@ -531,8 +535,8 @@ fn exercise(harness: &str, version: &str, inside: &str, keychain: bool) {
     // A leader that entered and gave no answer, its init refused or never sent,
     // has one 0-token row, as the reference writes one for every spawned run
     // (`jr.started`); neither init settles the admission gate.
-    for case in ["BAD_INIT", "NO_INIT"] {
-        assert_eq!(review(case), Err(Drift), "{case}");
+    for (case, reason) in [("BAD_INIT", WrongVersion), ("NO_INIT", Drift)] {
+        assert_eq!(review(case), Err(reason), "{case}");
         assert_eq!(last.take(), (Some(Usage::default()), false), "{case}");
     }
     // Bound but refused before its leader spawned (a worker's WIP tree is not a
@@ -645,6 +649,10 @@ fn live_redaction_allows_example_tokens_and_blocks_registered_secrets() {
         )
         .unwrap()
         .unwrap();
+        // The copy it runs stays, also when another version is taken meanwhile (§4.7).
+        let copy = pinned::resolve(&paths, &ClaudeAdapter).unwrap();
+        let removal = fs::File::open(copy).unwrap().try_lock();
+        assert!(matches!(removal, Err(fs::TryLockError::WouldBlock)));
         if let Some(redactor) = live {
             sub = sub.with_redactor(redactor);
         }

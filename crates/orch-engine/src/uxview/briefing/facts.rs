@@ -6,10 +6,12 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use orch_contract::ids::Kind;
 use orch_contract::{
-    BriefStats, CliBlock, DisplayText, LimitDelta, MessageKey, MessageRef, ModelConfidence,
-    ModelInfo, ModelPair, ModelUsage, OutputBlock, ProofKind, ProofPath, SpecAmendment, TargetRef,
-    TextOrigin, TrustedBase, WebBlock,
+    BriefItem, BriefItemKind, BriefStats, CliBlock, DisplayText, LimitDelta, MessageKey,
+    MessageRef, ModelConfidence, ModelInfo, ModelPair, ModelUsage, OutputBlock, ProofArtifact,
+    ProofBundle, ProofKind, ProofPath, Scalar, SpecAmendment, TargetRef, TextOrigin, TodoKind,
+    TrustedBase, WebBlock,
 };
+use orch_store::read::{CardRow, GoalRow};
 use orch_store::{Connection, StoreError, read, v4};
 use serde_json::Value;
 
@@ -17,12 +19,8 @@ use crate::manager::live::READING_HOLDS_S;
 use crate::pasted;
 use crate::phase0::gate;
 use crate::phase0::proof::{ProofSelector, address_to_try, load_bundle, to_try};
+use crate::quota::{SAME_RESET_S, WEEKLY};
 use crate::router::same_model;
-
-/// The names the CLIs give their weekly plan window.
-const WEEKLY: [&str; 2] = ["seven_day", "weekly"];
-/// Two readings belong to one window when their reset times are this close.
-const SAME_RESET_S: f64 = 60.0;
 
 struct Offering {
     harness: String,
@@ -261,6 +259,123 @@ pub(super) fn work(
         })
         .collect::<Result<_, StoreError>>()?;
     Ok((models(&runs, &offerings), limits))
+}
+
+fn item(
+    kind: BriefItemKind,
+    goal_id: &str,
+    key: MessageKey,
+    args: &[(&str, Scalar)],
+) -> Option<BriefItem> {
+    Some(BriefItem {
+        kind,
+        target: Some(TargetRef::new(Kind::Goal, goal_id).ok()?),
+        message: MessageRef {
+            key,
+            args: args
+                .iter()
+                .map(|(name, value)| ((*name).to_owned(), value.clone()))
+                .collect(),
+            text_args: BTreeMap::new(),
+        },
+    })
+}
+
+fn count(n: usize) -> Scalar {
+    Scalar::Int(i64::try_from(n).unwrap_or(i64::MAX))
+}
+
+/// The goals that reached the person's repository in the period.
+pub(super) fn landed(conn: &Connection, from: f64, to: f64) -> Result<Vec<BriefItem>, StoreError> {
+    let mut out = Vec::new();
+    for (goal_id, landings) in v4::list_landings_of_goals(conn, |_| true)? {
+        // What came last is where the goal is now: one that was undone again is no news.
+        let Some(last) = landings.last().filter(|l| {
+            l.state == "landed"
+                && l.undo_of_merge_id.is_none()
+                && l.updated_at >= from
+                && l.updated_at <= to
+        }) else {
+            continue;
+        };
+        let kind = BriefItemKind::Other("landed".to_owned());
+        let goal = ("goal_id", Scalar::Str(goal_id.clone()));
+        let told = if last.target == "main" {
+            let mut told = item(kind, &goal_id, MessageKey::BriefItemLandedMain, &[goal]);
+            if let Some(told) = &mut told {
+                let branch = crate::uxview::shown(&last.branch, TextOrigin::Engine);
+                told.message.text_args.insert("branch".to_owned(), branch);
+            }
+            told
+        } else {
+            let to = ("ref", Scalar::Str(last.branch.clone()));
+            item(kind, &goal_id, MessageKey::BriefItemLanded, &[goal, to])
+        };
+        out.extend(told.map(|told| (last.updated_at, told)));
+    }
+    out.sort_by(|a, b| a.0.total_cmp(&b.0));
+    Ok(out.into_iter().map(|(_, told)| told).collect())
+}
+
+/// What the evidence of a goal found wrong; `None` when all of it holds.
+pub(super) fn proof_found(bundle: &ProofBundle) -> Option<BriefItem> {
+    let of = |wrong: &dyn Fn(&ProofArtifact) -> bool| {
+        bundle.artifacts.iter().filter(|a| wrong(a)).count()
+    };
+    let found = [
+        ("failed", of(&|a| a.status == "fail" && !a.flaky)),
+        ("flaky", of(&|a| a.flaky)),
+        ("not_run", of(&|a| a.status == "skipped")),
+        ("unexercised", bundle.unexercised_transitions.len()),
+    ];
+    if found.iter().all(|(_, n)| *n == 0) {
+        return None;
+    }
+    item(
+        BriefItemKind::Todo(TodoKind::ProofFailed),
+        &bundle.goal_id,
+        MessageKey::BriefItemProofFailed,
+        &found.map(|(name, n)| (name, count(n))),
+    )
+}
+
+/// The open goals with work left, and how much.
+pub(super) fn goals_left(goals: &[GoalRow], cards: &[CardRow]) -> Vec<BriefItem> {
+    goals
+        .iter()
+        .filter_map(|goal| {
+            let left = cards
+                .iter()
+                .filter(|c| c.goal_id == goal.id)
+                .filter(|c| !matches!(c.state.as_str(), "merged" | "cancelled"))
+                .count();
+            (left > 0).then(|| {
+                item(
+                    BriefItemKind::Other("goal_open".to_owned()),
+                    &goal.id,
+                    MessageKey::BriefItemGoalOpen,
+                    &[("cards_left", count(left))],
+                )
+            })?
+        })
+        .collect()
+}
+
+/// What was paid beyond the subscriptions in the period; `None` when nothing was.
+pub(super) fn paid(
+    conn: &Connection,
+    goal_id: Option<&str>,
+    from: f64,
+    to: f64,
+) -> Result<Option<f64>, StoreError> {
+    Ok(conn.query_row(
+        "SELECT SUM(l.usd_est) FROM ledger l LEFT JOIN attempts a ON a.id = l.attempt_id \
+         LEFT JOIN cards c ON c.id = a.card_id \
+         WHERE l.paid = 1 AND l.ts >= ?2 AND l.ts <= ?3 \
+           AND (?1 IS NULL OR COALESCE(l.goal_id, c.goal_id) = ?1)",
+        (goal_id, from, to),
+        |r| r.get(0),
+    )?)
 }
 
 /// What changed on the way from what was asked (§25.6): the held cards a person edited, skipped
@@ -759,6 +874,79 @@ mod tests {
                 usage("gemini-pro", "google", (1, 1), false),
             ]
         );
+    }
+
+    #[test]
+    fn a_summary_names_the_goals_that_landed_and_the_ones_that_are_left() {
+        let (_dir, mut conn) = setup();
+        let summary = |conn: &mut Connection, from: f64| -> Vec<serde_json::Value> {
+            let made = crate::uxview::briefing::generate_morning_briefing(conn, from, 0.7, NOW);
+            let items = made.unwrap().map(|b| b.items).unwrap_or_default();
+            let named = items
+                .iter()
+                .filter(|i| matches!(i.kind, super::BriefItemKind::Other(_)));
+            named.map(|i| serde_json::to_value(i).unwrap()).collect()
+        };
+        let landing = |conn: &Connection, target: &str, at: f64, state: &str| {
+            conn.execute(
+                "INSERT INTO landings (goal_id, repo_id, target, branch, sha, state, created_at, \
+                     updated_at) VALUES ('G3', 'R1', ?1, 'orch/G3', 'abc', ?2, ?3, ?3)",
+                (target, state, at),
+            )
+            .unwrap();
+        };
+        // One card of the goal is merged, the other is not.
+        conn.execute("UPDATE cards SET state = 'ready' WHERE id = 'C00002'", [])
+            .unwrap();
+        landing(&conn, "branch", NOW - 50.0, "landed");
+        let told = summary(&mut conn, NOW - 60.0);
+        assert_eq!(told[0]["kind"], "landed");
+        assert_eq!(told[0]["message"]["key"], "brief.item.landed");
+        assert_eq!(told[0]["message"]["args"]["ref"], "orch/G3");
+        assert_eq!(told[1]["kind"], "goal_open");
+        assert_eq!(told[1]["message"]["args"]["cards_left"], 1);
+        assert_eq!(told.len(), 2);
+
+        // It landed before the person left.
+        assert_eq!(summary(&mut conn, NOW - 40.0).len(), 1);
+        landing(&conn, "main", NOW - 30.0, "landed");
+        let told = summary(&mut conn, NOW - 40.0);
+        assert_eq!(told[0]["message"]["key"], "brief.item.landed_main");
+        assert_eq!(told[0]["message"]["text_args"]["branch"]["text"], "orch/G3");
+        // The goal was undone meanwhile.
+        landing(&conn, "main", NOW - 20.0, "reverted");
+        assert_eq!(summary(&mut conn, NOW - 40.0).len(), 1);
+    }
+
+    #[test]
+    fn only_paid_calls_of_the_goal_and_the_period_are_money() {
+        let (_dir, mut conn) = setup();
+        attempt(&conn, "A1", "C00001", "claude-sonnet", None);
+        assert_eq!(goal_done(&mut conn).stats.api_usd_est, None);
+        // The other goal's.
+        conn.execute(
+            "INSERT INTO goals (id, repo_id, prompt, state, allowed_effects, created_at, updated_at) \
+             VALUES ('G9', 'R1', 'p', 'active', '[]', 0, 0)",
+            [],
+        )
+        .unwrap();
+        for (ts, attempt, goal, usd, paid) in [
+            (NOW - 100.0, Some("A1"), None, 0.25, Some(1)),
+            (NOW - 90.0, None, Some("G3"), 0.5, Some(1)),
+            (NOW - 80.0, None, Some("G9"), 4.0, Some(1)),
+            (NOW - 70.0, Some("A1"), None, 8.0, None),
+            (NOW + 10.0, Some("A1"), None, 16.0, Some(1)),
+        ] {
+            conn.execute(
+                "INSERT INTO ledger (ts, attempt_id, goal_id, offering_id, usd_est, paid) \
+                 VALUES (?1, ?2, ?3, 'o', ?4, ?5)",
+                (ts, attempt, goal, usd, paid),
+            )
+            .unwrap();
+        }
+        let spent = |goal| super::paid(&conn, goal, NOW - 200.0, NOW).unwrap();
+        assert_eq!(spent(Some("G3")), Some(0.75));
+        assert_eq!(spent(None), Some(4.75));
     }
 
     #[test]
