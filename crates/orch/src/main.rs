@@ -11,6 +11,7 @@ use orch::workers::{Bindings, ManagedPool};
 use orch_contract::Locale;
 use orch_engine::human::handler::Board;
 use orch_engine::human::server::ServerOptions;
+use orch_engine::manager::awake::Caffeinate;
 use orch_engine::manager::install;
 use orch_engine::manager::ports::{Clock as _, LiveJudge};
 use orch_engine::manager::resident::{Resident, Step};
@@ -147,6 +148,9 @@ fn resident(repo: &str, python: &Path) -> Result<(), Error> {
     entry::note_serving(&paths, repo);
     let planner = ManagedPlanner::new(&paths, manager.groups());
     let mut manager = manager.with_planner(Box::new(planner));
+    if cfg!(target_os = "macos") {
+        manager = manager.with_awake(Box::<Caffeinate>::default());
+    }
     // A review's CLI is the manager's too: the peer check refuses it (DESIGN.md §2.1).
     let mut judge = ManagedJudge::new(&paths).with_groups(manager.groups());
     // DESIGN.md §22.4: `orch status` and `orch stop` ask this manager first.
