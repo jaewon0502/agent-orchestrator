@@ -149,6 +149,8 @@ pub(super) enum Refusal {
     Changed,
     /// The landed branch of this name cannot take the undo.
     Landed(String, LandingBlockReason),
+    /// Canonical main is on a commit the manager did not put there.
+    MainMoved,
     /// A full stop, a lost screen or the end of the manager ended the checks.
     Stopped,
     Git,
@@ -166,7 +168,7 @@ impl From<UndoError> for Refusal {
 
 impl Refusal {
     /// The closest message there is. None says that a stop ended the checks, or what is wrong
-    /// with the landed branch, so these too are told as a state that changed.
+    /// with the landed branch or canonical main, so these too are told as a state that changed.
     fn message(&self) -> MessageRef {
         match self {
             Self::Check(id) => {
@@ -178,7 +180,9 @@ impl Refusal {
             Self::Git | Self::Landed(_, LandingBlockReason::GitFailed) => {
                 message(MessageKey::PrepareDetailGitError)
             }
-            Self::Changed | Self::Landed(..) | Self::Stopped => message(MessageKey::ErrorConflict),
+            Self::Changed | Self::Landed(..) | Self::MainMoved | Self::Stopped => {
+                message(MessageKey::ErrorConflict)
+            }
             Self::Internal => message(MessageKey::ErrorInternal),
         }
     }
@@ -189,6 +193,7 @@ impl Refusal {
             Self::Check(id) => format!("{what} refused: check {id} failed"),
             Self::Changed => format!("{what} refused: state changed"),
             Self::Landed(branch, why) => format!("{what} refused: landed on {branch}: {why:?}"),
+            Self::MainMoved => format!("{what} refused: canonical main was moved"),
             Self::Stopped => format!("{what} refused: stopped while its checks ran"),
             Self::Git => format!("{what} failed: git error"),
             Self::Internal => format!("{what} failed: internal error"),
@@ -199,7 +204,7 @@ impl Refusal {
     fn code(&self) -> String {
         match self {
             Self::Check(id) => return format!("check_failed:{id}"),
-            Self::Changed | Self::Landed(..) => "changed",
+            Self::Changed | Self::Landed(..) | Self::MainMoved => "changed",
             Self::Stopped => "stopped",
             Self::Git => "git_error",
             Self::Internal => "internal",

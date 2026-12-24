@@ -978,6 +978,25 @@ fn an_undo_refused_at_once_for_its_landed_branch_logs_why() {
 }
 
 #[test]
+fn an_undo_refused_for_a_main_that_somebody_else_moved_logs_why() {
+    refused_at_once(
+        "undo-moved",
+        |conn, root| {
+            let src = root.join("src");
+            run_git(&src, &["checkout", "-q", "--detach", "orch/G1"]);
+            run_git(&src, &["commit", "-q", "--allow-empty", "-m", "theirs"]);
+            run_git(&src, &["push", "-q", "../can.git", "HEAD:refs/heads/main"]);
+            run_git(&src, &["checkout", "-q", "main"]);
+            orch_store::write(conn, |tx| {
+                orch_store::write::kv_set(tx, "repo:R1:known_main", &json!([]), NOW)
+            })
+            .unwrap();
+        },
+        "undo refused: canonical main was moved",
+    );
+}
+
+#[test]
 fn undo_without_check_hook_refuses_both_actions_and_preserves_refs_and_db() {
     let (tx_paths, rx_paths) = mpsc::channel();
     let eng = LiveEngine::start("undo-nohook", |conn, root| {

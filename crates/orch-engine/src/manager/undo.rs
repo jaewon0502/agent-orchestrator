@@ -48,6 +48,7 @@ use crate::criteria::{self, DoneCriterion};
 use crate::gitops::TRANSPORT_ENV;
 use crate::junit::{self, MAX_JUNIT_BYTES, PYTEST};
 use crate::phase0::folder::{self, FolderGuard};
+use crate::phase0::seed;
 
 const PENDING_GOAL_UNDO_KV_PREFIX: &str = "undo_goal_pending:";
 
@@ -892,6 +893,9 @@ pub enum UndoLastOutcome {
         new_main_sha: String,
     },
     Stale,
+    /// Canonical `main` is on a commit the manager did not put there. A revert on top of it
+    /// would take it along, so nothing is undone.
+    MainMoved,
     ChecksFailed,
     Conflict {
         merge_id: String,
@@ -924,6 +928,8 @@ pub enum UndoGoalOutcome {
         reverted_branch: Option<String>,
     },
     Stale,
+    /// As [`UndoLastOutcome::MainMoved`].
+    MainMoved,
     ChecksFailed,
     /// Pre-check blocked updating the previously landed target before mutating canonical `main` or
     /// the database; the goal remains untouched and retryable once cleared.
@@ -1003,6 +1009,7 @@ enum PrepareResult {
     Ready(PreparedRevert),
     Conflict { merge_id: String, card_id: String },
     CasMismatch,
+    MainMoved,
 }
 
 /// Reconcile any `status = 'committing'` revert rows left by an interrupted process or DB write
@@ -1386,8 +1393,9 @@ pub(crate) fn prepare_undo_last_merge(
         return Ok(Err(UndoLastOutcome::LandingBlocked { branch, reason }));
     }
     Ok(
-        match prepare_revert_commits(canonical_repo, std::slice::from_ref(&target))? {
+        match prepare_revert_commits(conn, canonical_repo, std::slice::from_ref(&target))? {
             PrepareResult::Ready(prepared) => Ok(ReadyLastUndo { target, prepared }),
+            PrepareResult::MainMoved => Err(UndoLastOutcome::MainMoved),
             PrepareResult::Conflict { merge_id, card_id } => {
                 Err(UndoLastOutcome::Conflict { merge_id, card_id })
             }
@@ -1662,12 +1670,14 @@ pub(crate) fn prepare_undo_goal(
     {
         return Ok(Err(UndoGoalOutcome::LandingBlocked { branch, reason }));
     }
-    Ok(match prepare_revert_commits(canonical_repo, &targets)? {
+    let reverted = prepare_revert_commits(conn, canonical_repo, &targets)?;
+    Ok(match reverted {
         PrepareResult::Ready(prepared) => Ok(ReadyGoalUndo {
             goal_id: goal_id.to_owned(),
             targets,
             prepared,
         }),
+        PrepareResult::MainMoved => Err(UndoGoalOutcome::MainMoved),
         PrepareResult::Conflict { merge_id, card_id } => Err(UndoGoalOutcome::Conflict {
             merge_id: Some(merge_id),
             card_id: Some(card_id),
@@ -2330,12 +2340,21 @@ fn apply_landed_target_revert(
     Ok(())
 }
 
+/// Revert `targets`, all of one repository, on top of canonical `main` in a scratch checkout.
+/// `main` moves to the result only from the very commit asked about here, so it needs no second
+/// look later.
 fn prepare_revert_commits(
+    conn: &Connection,
     canonical_repo: &Path,
     targets: &[UndoTarget],
 ) -> Result<PrepareResult, UndoError> {
     let initial_main = rev_parse_commit(canonical_repo, "refs/heads/main")
         .ok_or(UndoError::GitFailed("canonical refs/heads/main missing"))?;
+    if let Some(target) = targets.first()
+        && !seed::is_known_main(conn, &target.repo_id, Some(&initial_main))?
+    {
+        return Ok(PrepareResult::MainMoved);
+    }
 
     let tmp = tempfile::tempdir()?;
     let scratch = tmp.path().join("revert");
@@ -3174,6 +3193,43 @@ pub(super) mod tests {
         assert!(!f.source.join("feature_a.txt").exists());
     }
 
+    /// A worker can reach the canonical repository. Nobody checked a commit it puts on main
+    /// there, and a revert on top would both pass it off as known and bring it to the person.
+    #[test]
+    fn nothing_is_undone_on_a_main_that_somebody_else_moved() {
+        let mut f = RepoFixture::new();
+        let landed = land_to_main(&mut f);
+        orch_store::write(&mut f.conn, |tx| {
+            let seeds = serde_json::json!([landed]);
+            kv_set(tx, "repo:R1:known_main", &seeds, NOW)
+        })
+        .unwrap();
+        let theirs = merge_on_canonical(&f, "theirs.txt");
+
+        let last = undo_last(&mut f, NOW + 5.0).unwrap();
+        assert_eq!(last, UndoLastOutcome::MainMoved);
+        let goal =
+            execute_undo_goal(&mut f.conn, &f.canonical, Some(&f.source), "G3", NOW + 6.0).unwrap();
+        assert_eq!(goal, UndoGoalOutcome::MainMoved);
+        assert_eq!(canonical_main(&f), theirs);
+        let source_main = rev_parse_commit(&f.source, "refs/heads/main");
+        assert_eq!(source_main.as_ref(), Some(&landed));
+        let reverts: i64 = f
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM merges WHERE revert_of IS NOT NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(reverts, 0);
+
+        // Put back, the undo goes on.
+        git_ok(&f.canonical, &["update-ref", "refs/heads/main", &landed]);
+        let last = undo_last(&mut f, NOW + 7.0).unwrap();
+        assert!(matches!(last, UndoLastOutcome::Undone { .. }), "{last:?}");
+    }
+
     #[test]
     fn undo_last_merge_leaves_a_deleted_or_moved_landed_branch_alone() {
         let mut deleted = RepoFixture::new();
@@ -3604,7 +3660,7 @@ pub(super) mod tests {
             UndoLastPlan::Ready(t) => t,
             other => panic!("expected Ready, got {other:?}"),
         };
-        let prepared = match prepare_revert_commits(&f2.canonical, &[target]).unwrap() {
+        let prepared = match prepare_revert_commits(&f2.conn, &f2.canonical, &[target]).unwrap() {
             PrepareResult::Ready(p) => p,
             _ => panic!("expected prepared revert"),
         };
@@ -4474,7 +4530,7 @@ pub(super) mod tests {
                 panic!("{lure:?}: no undo plan");
             };
             let PrepareResult::Ready(prepared) =
-                prepare_revert_commits(&folder.canonical, &targets).unwrap()
+                prepare_revert_commits(&conn, &folder.canonical, &targets).unwrap()
             else {
                 panic!("{lure:?}: no revert");
             };

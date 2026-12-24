@@ -2291,6 +2291,10 @@ impl Board {
                 let why = Refusal::Landed(branch, reason);
                 Ok(refuse_undo(conn, req, &goal_id, &goal.repo_id, &why, now))
             }
+            Ok(Err(UndoLastOutcome::MainMoved)) => {
+                let why = Refusal::MainMoved;
+                Ok(refuse_undo(conn, req, &goal_id, &goal.repo_id, &why, now))
+            }
             Ok(Err(_)) => Ok((crate::control::stale(req.request_id.clone()), Vec::new())),
             Err(error) => undo_error(req, &error),
         }
@@ -2331,6 +2335,10 @@ impl Board {
             }
             Ok(Err(UndoGoalOutcome::LandingBlocked { branch, reason })) => {
                 let why = Refusal::Landed(branch, reason);
+                Ok(refuse_undo(conn, req, goal_id, &goal.repo_id, &why, now))
+            }
+            Ok(Err(UndoGoalOutcome::MainMoved)) => {
+                let why = Refusal::MainMoved;
                 Ok(refuse_undo(conn, req, goal_id, &goal.repo_id, &why, now))
             }
             Ok(Err(_)) => Ok((conflict_response(req), Vec::new())),

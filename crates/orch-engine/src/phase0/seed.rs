@@ -596,27 +596,38 @@ fn remember_main(
     Ok(())
 }
 
-/// Whether canonical `main` is on a commit the manager put there: the last Seed, or a merge or
-/// an undo that no later one built on (§7.1). Settle interrupted merges and undos first. A
-/// repository whose Seed was never recorded passes.
+/// Whether canonical `main` is on a commit the manager put there (§7.1). A repository whose Seed
+/// was never recorded passes.
 pub(crate) fn main_is_known(
     conn: &Connection,
     canonical: &Path,
     repo_id: &str,
 ) -> Result<bool, StoreError> {
+    let main = rev_parse_commit(canonical, "refs/heads/main");
+    is_known_main(conn, repo_id, main.as_deref())
+}
+
+/// As [`main_is_known`], for a canonical `main` that was read already: the last Seed, or a merge
+/// or an undo that no later one built on. One that was interrupted after it moved `main` counts.
+pub(crate) fn is_known_main(
+    conn: &Connection,
+    repo_id: &str,
+    main: Option<&str>,
+) -> Result<bool, StoreError> {
     let Some(seeds) = kv_get(conn, &known_main_key(repo_id))? else {
         return Ok(true);
     };
-    let Some(main) = rev_parse_commit(canonical, "refs/heads/main") else {
+    let Some(main) = main else {
         return Ok(false);
     };
     let (merged, left): (bool, bool) = conn.query_row(
         "SELECT EXISTS (SELECT 1 FROM merges \
-                        WHERE repo_id = ?1 AND status = 'merged' AND candidate_sha = ?2), \
+                        WHERE repo_id = ?1 AND status IN ('merged', 'committing') \
+                          AND candidate_sha = ?2), \
                 EXISTS (SELECT 1 FROM merges \
                         WHERE repo_id = ?1 AND status = 'merged' AND expected_old_sha = ?2 \
                           AND candidate_sha <> ?2)",
-        [repo_id, &main],
+        [repo_id, main],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
     let seeded = seeds.as_array().is_some_and(|s| s.contains(&json!(main)));
@@ -1462,6 +1473,12 @@ mod tests {
         })
         .unwrap();
         assert!(known(&conn));
+        // So is one that was interrupted before its row said so.
+        for status in ["committing", "merged"] {
+            conn.execute("UPDATE merges SET status = ?1", [status])
+                .unwrap();
+            assert!(known(&conn), "{status}");
+        }
         move_main(&seed);
         assert!(!known(&conn));
         move_main(&theirs);
