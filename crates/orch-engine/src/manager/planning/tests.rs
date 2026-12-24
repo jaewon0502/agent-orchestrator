@@ -79,6 +79,8 @@ struct Script {
     trees: Arc<Mutex<Vec<Option<String>>>>,
     /// Without an answer left: wait for one until nobody wants it.
     waits: bool,
+    /// The limit its calls go past on bought credits.
+    past_limit: Option<WorkerFailure>,
 }
 
 impl Script {
@@ -113,6 +115,7 @@ impl Planner for Script {
             usage: Some(Usage {
                 input: 10,
                 output: 5,
+                past_limit: self.past_limit.map(Box::new),
                 ..Usage::default()
             }),
         }
@@ -725,6 +728,25 @@ fn a_goal_goes_from_its_text_to_a_plan_with_a_person_at_each_gate() -> Test {
         |r| r.get(0),
     )?;
     assert_eq!(calls, 3);
+    Ok(())
+}
+
+/// §12: a planning call on bought credits is told of though no worker reached the limit.
+#[test]
+fn a_planning_call_on_bought_credits_is_marked_as_paid() -> Test {
+    let room = Room::new(ApprovalMode::ReviewImportant)?;
+    let script = Script {
+        past_limit: Some(WorkerFailure::LimitUntil(9_000)),
+        ..Script::new(&[QUESTIONS])
+    };
+    run_until_settled(&room, &script);
+    assert_eq!(room.phase(), GoalPhase::Questioning);
+    let paid: i64 = room.db.query_row(
+        "SELECT count(*) FROM ledger WHERE role_tag = 'plan' AND paid = 1",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(paid, 1);
     Ok(())
 }
 

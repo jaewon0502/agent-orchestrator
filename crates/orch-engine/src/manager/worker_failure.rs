@@ -98,20 +98,20 @@ pub(super) fn note_route(
     }
 }
 
-/// A worker of `used` runs on bought credits past `limit` (§12): its account counts as used
+/// A call of `used` runs on bought credits past `limit` (§12): its account counts as used
 /// up, so that new work goes elsewhere first. Told once until the reset.
-pub(super) fn note_credits(
+pub(super) fn note_credits<'a>(
     conn: &mut orch_store::Connection,
     limit: WorkerFailure,
     used: &Offering,
-    all: &[Offering],
+    all: impl Iterator<Item = &'a Offering>,
     now: f64,
 ) -> Result<()> {
     if routes::unavailable(conn, now)?.on_credits(&used.limit_owner, &used.model) {
         return Ok(());
     }
     write(conn, |tx| {
-        let mut facts = limit.exhaust(tx, used, all.iter(), now)?;
+        let mut facts = limit.exhaust(tx, used, all, now)?;
         facts["paid"] = true.into();
         routes::note_credits(tx, &used.limit_owner, true, now)?;
         exhausted(tx, used, facts, now)

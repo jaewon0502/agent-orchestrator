@@ -88,6 +88,8 @@ pub struct Usage {
     pub cache_write: u64,
     /// What the CLI says the turn costs at the prices of the API, in millionths of a dollar.
     pub usd_micros: Option<u64>,
+    /// The limit the turn went past on bought credits (§12).
+    pub past_limit: Option<Box<WorkerFailure>>,
 }
 
 impl Usage {

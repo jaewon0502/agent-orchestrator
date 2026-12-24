@@ -380,6 +380,7 @@ impl Adapter for Fake<'_> {
                 cache_read: 5,
                 cache_write: 0,
                 usd_micros: None,
+                past_limit: None,
             }
         } else {
             Usage::default()

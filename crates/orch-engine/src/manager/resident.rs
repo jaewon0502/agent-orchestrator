@@ -1950,7 +1950,7 @@ impl<'a, P: Pool> Resident<'a, P> {
             };
             running.refused |= super::live::refused_for_now(output);
             if let Some(limit) = super::live::past_limit(output) {
-                let (used, all) = (running.claim.work().offering, &running.config.all);
+                let (used, all) = (running.claim.work().offering, running.config.all.iter());
                 let _ = super::worker_failure::note_credits(&mut self.conn, limit, used, all, now);
             }
         }

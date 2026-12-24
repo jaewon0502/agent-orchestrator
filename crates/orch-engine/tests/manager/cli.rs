@@ -760,6 +760,7 @@ fn every_started_run_has_its_ledger_row_with_what_it_used() {
             cache_read: 1,
             cache_write: 0,
             usd_micros: None,
+            past_limit: None,
         };
         Failure::Spent(Box::new(end), usage)
     };

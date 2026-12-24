@@ -545,6 +545,12 @@ impl Engine<'_> {
                 (Ok(judge.judge(review)), Default::default(), None)
             };
         let took = started.elapsed().as_secs_f64();
+        if let Some(limit) = spend.as_ref().and_then(|used| used.past_limit.as_deref()) {
+            let all = self.verifiers.iter().chain(self.offerings);
+            let now = self.now();
+            let all = all.chain(self.all_offerings);
+            super::worker_failure::note_credits(self.conn, *limit, o, all, now)?;
+        }
         // As in the reference's `_record_judge_run`, every run whose CLI was spawned
         // (`jr.started`) has one ledger row, whatever happens next: the usage it reported, an
         // answer that was then refused included, or 0 tokens when it never answered. A run

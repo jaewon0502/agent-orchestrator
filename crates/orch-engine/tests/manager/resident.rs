@@ -6437,6 +6437,52 @@ fn bought_credits_are_spent_only_when_no_other_account_can_take_the_card() {
     );
 }
 
+/// §12: a judge that goes on with bought credits is told of and paid for as a worker is, though
+/// no worker has reached the limit.
+#[test]
+fn a_judge_on_bought_credits_is_marked_as_paid() {
+    struct Buys;
+    impl orch_engine::manager::ports::LiveJudge for Buys {
+        fn try_judge(&mut self, _: Review<'_>, _: &str) -> Result<Verdict, WorkerFailure> {
+            Ok(pass())
+        }
+
+        fn spend(&self) -> Option<Usage> {
+            #[allow(clippy::cast_possible_truncation)]
+            let reset = Fixed.now() as i64 + 9000;
+            Some(Usage {
+                output: 7,
+                usd_micros: Some(1_250_000),
+                past_limit: Some(Box::new(WorkerFailure::LimitUntil(reset))),
+                ..Usage::default()
+            })
+        }
+    }
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = Registered::new();
+    let pool = Script::default();
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+    resident.step(&mut Buys).unwrap();
+    pool.finish(0, pool.run(0, &f, Action::Write));
+    resident.step(&mut Buys).unwrap();
+    assert_eq!(row(&f, CARD).state, "merged");
+    let paid: (bool, f64) = f
+        .conn
+        .query_row(
+            "SELECT paid, usd_est FROM ledger WHERE role_tag = 'verify'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(paid, (true, 1.25));
+    let news = told(&f.conn, Fixed.now());
+    assert!(news.iter().any(|i| i.item_id == "paid_credits:claude"));
+}
+
 /// The rows a screen shows only to tell something, at `now`.
 fn told(conn: &Connection, now: f64) -> Vec<orch_contract::TodoItem> {
     use orch_engine::uxview::{EngineFacts, TodoVersions, explained};
