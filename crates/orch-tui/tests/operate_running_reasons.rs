@@ -851,17 +851,17 @@ fn a_number_stands_beside_the_one_choice_of_a_hold_that_it_runs() {
     keys.dedup();
     assert_eq!(keys.len(), all, "a number twice: {rows:?}");
     let key_of = |label: K| rows.iter().find(|(l, _)| *l == label).unwrap().1;
-    // The engine gives `3` to editing too, which this page cannot do: `3` runs the other.
+    // The engine gives `3` to editing too, which has the key of the editor: `3` runs the other.
     assert_eq!(key_of(K::ActionHoldEditCardLabel), None);
+    let edit = format!("v  {}", wording(K::ActionHoldEditCardLabel));
+    assert!(r.draw().contains(&edit), "{}", r.draw());
     assert_eq!(key_of(K::ActionHoldSkipCardLabel), Some('3'));
     // `4` means two choices that both run here, so it picks neither.
     assert_eq!(key_of(K::ActionHoldOpenWorkspaceLabel), None);
     assert_eq!(key_of(K::ActionHoldWorkspaceDoneLabel), None);
-    // The page says that editing is not possible here, and how to pick a row with no number.
+    // The page says how to pick a row with no number.
     let shown = r.draw();
-    let edit = wording(K::ActionHoldEditCardLabel);
-    let edit = shown.lines().find(|l| l.contains(&edit)).unwrap();
-    assert!(edit.contains(ko(T::Unsupported)), "{edit}");
+    assert!(!shown.contains(ko(T::Unsupported)), "{shown}");
     assert!(shown.contains(ko(T::KeysHold)), "{shown}");
     r.key('4');
     assert_eq!(r.screen.notice(), Some(T::PickAnswer));
@@ -1017,7 +1017,7 @@ fn a_number_runs_its_own_choice_in_any_order_and_with_any_choice_missing() {
             assert!(numbered.len() <= 1, "{sent:?}: {rows:?}");
             r.key(key);
             r.settle();
-            // Editing alone keeps its number, and says that it cannot run here.
+            // Editing has no number: `v` opens the editor.
             let named = numbered.first().map(|(label, _)| *label);
             assert_eq!(
                 runs(&r),

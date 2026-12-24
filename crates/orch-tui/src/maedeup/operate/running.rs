@@ -475,21 +475,25 @@ struct Answer<'a> {
     action: ActionKind,
     /// The route a retry takes.
     route: Option<&'a RouteOption>,
-    /// `None` for the hint, which is typed first.
+    /// `None` for the hint and the card, which are written first.
     params: Option<P>,
 }
 
 /// The answers to a hold in the engine's order, one row each. The engine puts two actions on
-/// `3` and on `4`, and `2` has one answer for each route. Editing a card needs its current
-/// file, which no query returns, so it is none.
+/// `3` and on `4`, and `2` has one answer for each route. The editor opens with `v` here as on
+/// the pages before the start, which leaves `3` to skipping the card.
 fn answers<'a>(v: &View, row: &TodoItem, d: &'a FailureDiagnosis) -> Vec<Answer<'a>> {
     let mut all = Vec::new();
     for spec in &d.actions {
         let Some(action) = spec.action else { continue };
         let card_id = d.card_id.clone();
+        let key = match action {
+            ActionKind::HoldEditCard => "v",
+            _ => &spec.key,
+        };
         let mut add = |route, params| {
             all.push(Answer {
-                key: &spec.key,
+                key,
                 action,
                 route,
                 params,
@@ -501,7 +505,7 @@ fn answers<'a>(v: &View, row: &TodoItem, d: &'a FailureDiagnosis) -> Vec<Answer<
                     add(None, Some(params));
                 }
             }
-            ActionKind::HoldRetryHint => add(None, None),
+            ActionKind::HoldRetryHint | ActionKind::HoldEditCard => add(None, None),
             ActionKind::HoldRetryRoute => {
                 for route in routes(d, spec) {
                     let params = P::HoldRetryRoute {
@@ -779,10 +783,11 @@ fn hold_key(v: &View, row: &TodoItem, d: &FailureDiagnosis, code: KeyCode) -> St
         let Some(name) = key_name(code) else {
             return Step::Nothing;
         };
-        if !d.actions.iter().any(|a| a.key == name) {
+        all.retain(|a| a.key == name);
+        let other = |a: &ActionSpec| a.key == name && a.action != Some(ActionKind::HoldEditCard);
+        if all.is_empty() && !d.actions.iter().any(other) {
             return Step::Nothing;
         }
-        all.retain(|a| a.key == name);
         match all.len() {
             0 => return Step::Tell(T::Unsupported),
             1 => all.swap_remove(0),
@@ -790,6 +795,7 @@ fn hold_key(v: &View, row: &TodoItem, d: &FailureDiagnosis, code: KeyCode) -> St
         }
     };
     match chosen.params {
+        None if chosen.action == ActionKind::HoldEditCard => Step::EditCard(d.card_id.clone()),
         None => match suggested(v.locale, d) {
             Some(text) => Step::Edit {
                 id: HINT.into(),
@@ -810,6 +816,30 @@ fn hold_key(v: &View, row: &TodoItem, d: &FailureDiagnosis, code: KeyCode) -> St
         // The engine asks for the confirmation of all of these but opening the folder (§27.5).
         Some(params) => Step::Send(on_hold(row, params)),
     }
+}
+
+/// The held card on the page, if the engine takes another specification for it.
+pub(super) fn held_card<'a>(v: &View<'a>) -> Option<&'a String> {
+    open_hold(v)?;
+    let d = report(v)?;
+    let mut actions = d.actions.iter();
+    actions
+        .any(|a| a.action == Some(ActionKind::HoldEditCard))
+        .then_some(&d.card_id)
+}
+
+pub(super) fn replace_card(
+    v: &View,
+    card_json: String,
+    base_hash: Option<String>,
+) -> Option<Request> {
+    let card_id = held_card(v)?.clone();
+    let params = P::HoldEditCard {
+        card_id,
+        card_json,
+        base_hash,
+    };
+    Some(*on_hold(open_hold(v)?, params))
 }
 
 /// The hint an AI suggested for this hold, marked as such, for the person to change (§25.5).

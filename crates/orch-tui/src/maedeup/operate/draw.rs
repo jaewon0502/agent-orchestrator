@@ -3,10 +3,12 @@
 use super::{
     Numbered, Operate, Purpose, T,
     attach::Body,
+    cards::About,
     chip::Folded,
     estimate, find, first_page,
     intake::{Compose, PLAYBOOKS, draft},
     mouse::cells,
+    running,
 };
 use crate::{
     i18n::{self, Part, source_label},
@@ -18,9 +20,9 @@ use crate::{
     },
 };
 use orch_contract::{
-    AnswerChoice, ApprovalMode, DisplayText, EngineState, FolderKind, GoalPhase as Phase,
-    LeaseState, LimitRow, Locale, MessageKey, MessageRef, Phase0Session, PlainMessageRef,
-    PlanningWait, PrepareStep, Question, RunMode, StepStatus, Violation,
+    ActionKind, AnswerChoice, ApprovalMode, DisplayText, EngineState, FolderKind,
+    GoalPhase as Phase, LeaseState, LimitRow, Locale, MessageKey, MessageRef, Phase0Session,
+    PlainMessageRef, PlanningWait, PrepareStep, Question, RunMode, StepStatus, Violation,
 };
 use ratatui::{
     buffer::Buffer,
@@ -231,7 +233,8 @@ fn progress(l: Locale, s: &Phase0Session, limits: &[LimitRow], out: &mut Vec<Lin
     }
     for action in s.failure.iter().flat_map(|menu| &menu.actions) {
         let supported = action.action.is_some_and(|a| {
-            a == orch_contract::ActionKind::LaunchRevise || super::menu_params(a).is_some()
+            matches!(a, ActionKind::LaunchRevise | ActionKind::LaunchReplaceCards)
+                || super::menu_params(a).is_some()
         });
         let mut text = format!("{}  {}", plain(&action.key), label(l, &action.label));
         if !supported {
@@ -329,6 +332,10 @@ impl Operate {
         let (module, view) = self.page()?;
         let mut lines = Vec::new();
         violations(l, &self.refusals, &mut lines);
+        let held = running::held_card(&view).cloned().map(About::Held);
+        if held.is_some_and(|about| self.cards.keeps(&about)) {
+            lines.push(Line::from(span(T::CardsKept.text(l), GOLD)));
+        }
         let focus = (module.draw)(&view, &mut lines);
         Some(Sheet {
             head: head(
@@ -524,6 +531,9 @@ impl Operate {
                     Phase::Planning => lines.push(self.waiting(l, s, T::MakingPlan)),
                     Phase::Preparing => lines.push(self.waiting(l, s, T::MakingReady)),
                     _ => {}
+                }
+                if self.cards.keeps(&About::Plan(s.goal_id.clone())) {
+                    lines.push(Line::from(span(T::CardsKept.text(l), GOLD)));
                 }
                 let limits = self.snapshot().map_or(&[][..], |s| &s.limits);
                 progress(l, s, limits, &mut lines);

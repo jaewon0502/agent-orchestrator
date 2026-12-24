@@ -5,6 +5,7 @@
 //! `terminal::watch` remains the read-only entry; [`open`] is the operating one.
 mod attach;
 mod by_hand;
+mod cards;
 mod chip;
 mod commands;
 mod control;
@@ -77,6 +78,7 @@ use std::{
 pub(super) const SETTLE: Duration = Duration::from_millis(750);
 const RETRY: Duration = Duration::from_secs(1);
 
+use cards::About;
 use page::{Found, Look, Module, Request, Step, View};
 use picture::{Picture, Viewer};
 
@@ -296,6 +298,7 @@ pub struct Operate {
     hold_asked: Option<(BlueprintRef, Instant)>,
     history: design::History,
     hand: by_hand::Hand,
+    cards: cards::Cards,
     scroll: Cell<u16>,
     /// Whether the last drawing had the selected row in it.
     row_shown: Cell<bool>,
@@ -489,6 +492,7 @@ impl Operate {
             hold_asked: None,
             history: design::History::default(),
             hand: by_hand::Hand::default(),
+            cards: cards::Cards::default(),
             scroll: Cell::new(0),
             row_shown: Cell::new(true),
             last_questions: HashMap::new(),
@@ -826,6 +830,7 @@ impl Operate {
         self.show_picture();
         self.follow(now);
         self.open_held(now);
+        self.receive_cards();
         let choices = self.choices();
         self.home.set_choices(Some(choices));
         let writable = self.frame.as_ref().is_some_and(ForegroundFrame::writable);
@@ -1267,6 +1272,9 @@ impl Operate {
             |r: &ActionResponse| matches!(r.status, ActionStatus::Done | ActionStatus::Accepted);
         self.hand.answered(result.as_ref().is_ok_and(took));
         let asks = |r: &ActionResponse| r.status == ActionStatus::NeedsConfirm;
+        if !result.as_ref().is_ok_and(asks) {
+            self.cards.answered(result.as_ref().is_ok_and(took));
+        }
         // What a page over the home lists does not come with the feed, so it is read again.
         if !self.over.is_empty()
             && !result.as_ref().is_ok_and(asks)
@@ -1343,7 +1351,13 @@ impl Operate {
                 }
                 self.show_draft(now);
             }
-            ActionStatus::Stale => self.report(T::Stale, about),
+            ActionStatus::Stale => {
+                self.report(T::Stale, about);
+                // The link connected again, and takes no choice of what it answered before.
+                if let Some(fetch) = &mut self.fetch {
+                    fetch.again = true;
+                }
+            }
             ActionStatus::NeedsConfirm => self.notice = None,
             _ => {
                 let locale = self.locale();
@@ -1831,6 +1845,8 @@ impl Operate {
 
     fn submit_request(&mut self, request: Request, from_draft: bool, now: Instant) {
         let before = self.current();
+        // Whatever the person did not confirm is over.
+        self.cards.sent = false;
         let Request {
             params,
             target,
@@ -2134,7 +2150,8 @@ impl Operate {
                     self.send(P::LaunchHold {}, None, false, now);
                 }
             }
-            (Phase::Launching, Char('e')) => self.revise_plan(now),
+            (Phase::Launching, Char('e')) => self.revise_plan(false, now),
+            (Phase::Launching, Char('v')) => self.revise_plan(true, now),
             (Phase::Launching, Char('c')) => {
                 self.ask(T::AskSeedOnly, P::LaunchSeedOnly {}, now);
             }
@@ -2151,6 +2168,12 @@ impl Operate {
                 let (action, destructive) = (row.action, row.destructive);
                 match action.map(|a| (a, menu_params(a))) {
                     Some((ActionKind::LaunchRevise, _)) => self.write(Purpose::Plan, now),
+                    Some((ActionKind::LaunchReplaceCards, _)) => {
+                        let about = About::Plan(s.goal_id.clone());
+                        if self.ready(now) {
+                            self.ask_cards(about);
+                        }
+                    }
                     Some((_, Some(params))) if destructive => {
                         self.ask(T::AskCancel, params, now);
                     }
@@ -2271,6 +2294,11 @@ impl Operate {
             Step::Send(request) => {
                 if self.ready(now) {
                     self.submit_request(*request, false, now);
+                }
+            }
+            Step::EditCard(card) => {
+                if self.ready(now) {
+                    self.ask_cards(About::Held(card));
                 }
             }
             Step::Ask {

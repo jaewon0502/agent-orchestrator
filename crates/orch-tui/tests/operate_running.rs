@@ -339,7 +339,7 @@ fn skipping_a_card_can_be_declined_or_accepted_once() {
     for accept in [false, true] {
         let mut r = Rig::start(&confirms("hold_blocked", "ch-1"), 16.0, OPERATE);
         r.diagnose();
-        // `3` also names editing the card, which this page does not offer.
+        // `3` also names editing the card, which has `v` here.
         r.key('3');
         r.until_shown(ko(T::KeysDialog));
         r.enter();
@@ -376,8 +376,8 @@ fn a_person_repairs_the_card_in_the_folder_the_engine_opens() {
     r.diagnose();
     r.key('4');
     assert_eq!(r.screen.notice(), Some(T::PickAnswer));
-    // Hint, three routes, skip, then the folder.
-    for _ in 0..5 {
+    // Hint, three routes, the card, skip, then the folder.
+    for _ in 0..6 {
         r.press(KeyCode::Down);
     }
     r.settle();
@@ -417,7 +417,7 @@ fn a_person_repairs_the_card_in_the_folder_the_engine_opens() {
 fn a_folder_on_another_computer_is_only_named() {
     let mut r = Rig::load("hold_blocked", 16.0);
     r.diagnose();
-    for _ in 0..5 {
+    for _ in 0..6 {
         r.press(KeyCode::Down);
     }
     r.settle();
@@ -802,7 +802,10 @@ fn a_decision_the_engine_does_not_run_is_shown_without_a_request() {
     data["queries"]["diagnosis"]["actions"]
         .as_array_mut()
         .unwrap()
-        .retain(|a| a["key"] != "3" || a["action"] == "hold_edit_card");
+        .retain(|a| a["key"] != "3" || a["action"] == "hold_skip_card");
+    let actions = data["queries"]["diagnosis"]["actions"].as_array_mut();
+    let mut skip = actions.unwrap().iter_mut().filter(|a| a["key"] == "3");
+    skip.next().unwrap()["action"] = json!("hold_retry_group");
     let mut r = Rig::start(&data, 16.0, OPERATE);
     r.diagnose();
     r.key('3');
