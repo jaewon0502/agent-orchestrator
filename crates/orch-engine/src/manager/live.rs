@@ -113,12 +113,25 @@ pub(super) fn by_vendor(
     o: &Offering,
     mut windows: Vec<(String, f64, Option<f64>)>,
 ) -> Vec<(String, f64, Option<f64>)> {
-    if !o.limit_owner.starts_with(&format!("{}:", o.model_vendor)) {
+    if other_vendor(o) {
         for (window, ..) in &mut windows {
             *window = format!("{window}_{}", o.model_vendor);
         }
     }
     windows
+}
+
+fn other_vendor(o: &Offering) -> bool {
+    o.harness == "agy" && !o.limit_owner.starts_with(&format!("{}:", o.model_vendor))
+}
+
+/// Whether a window seen on the account of `o` limits `o`: its model's own or its vendor's,
+/// or one of the whole plan. The credits a person bought are no part of the plan.
+pub(super) fn limits_it(window: &str, o: &Offering) -> bool {
+    match ModelWindow::new(window) {
+        Some(window) => window.covers(o),
+        None => window != "overage" && !other_vendor(o),
+    }
 }
 
 /// The failure of a turn whose quota group has a window with nothing left. It switches off
@@ -171,8 +184,12 @@ impl Outbox {
 /// The subscriptions the applied routes use, in route order: the rows of `Snapshot.limits`.
 #[must_use]
 pub fn accounts(config: &ControlConfig) -> Vec<AccountSpec> {
+    accounts_of(&config.offerings())
+}
+
+pub(super) fn accounts_of(offerings: &[Offering]) -> Vec<AccountSpec> {
     let mut out: Vec<AccountSpec> = Vec::new();
-    for o in config.offerings() {
+    for o in offerings {
         if out.iter().any(|a| a.account == o.limit_owner) {
             continue;
         }
@@ -399,6 +416,14 @@ mod tests {
         };
         assert_eq!(names("google"), "weekly");
         assert_eq!(names("anthropic"), "weekly_anthropic");
+        for (window, google, anthropic) in [
+            ("weekly", true, false),
+            ("weekly_anthropic", false, true),
+            ("overage", false, false),
+        ] {
+            assert_eq!(limits_it(window, &o("google")), google, "{window}");
+            assert_eq!(limits_it(window, &o("anthropic")), anthropic, "{window}");
+        }
 
         let soon = epoch_now().ceil() + 600.0;
         let windows = [

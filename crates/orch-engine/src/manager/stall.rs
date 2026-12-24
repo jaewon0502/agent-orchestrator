@@ -12,7 +12,7 @@ use orch_store::routes::Unavailable;
 use orch_store::{Connection, StoreError, work};
 
 use super::codec::{card_from_row, enum_text};
-use super::{applied, backpressure, engine, rules};
+use super::{applied, backpressure, claim, engine, rules};
 use crate::mergeq;
 use crate::model::{Card, CardKind, CardState, HoldKind, kind_str};
 use crate::router;
@@ -68,7 +68,8 @@ pub enum Stall {
     LineageHeld,
     /// Waits for this card, of its lineage or of overlapping paths, to leave review.
     Behind(String),
-    /// Every route it could use is off, resting after infra failures or out of quota.
+    /// Every route it could use is off, resting after infra failures, out of quota or down to
+    /// the share that is kept.
     NoRoute,
     /// Too many changes wait to be merged.
     MergeQueueFull,
@@ -168,7 +169,7 @@ pub struct Stalled {
 }
 
 /// The next time a reason changes with nothing written: a card's back-off, a verifier's
-/// exclusion, a quota block or a route's rest running out.
+/// exclusion, a quota block or a route's rest running out, or a limit window starting anew.
 ///
 /// # Errors
 /// A database failure.
@@ -191,7 +192,17 @@ pub fn next_retry(conn: &Connection, now: f64) -> Result<Option<f64>, StoreError
         |r| r.get(0),
     )?;
     let tried = orch_store::routes::unavailable(conn, now)?.next_try();
-    Ok(next.into_iter().chain(reset).chain(tried).reduce(f64::min))
+    let window: Option<f64> = if orch_store::user_version(conn)? < 4 {
+        None
+    } else {
+        conn.query_row(
+            "SELECT MIN(resets_at) FROM quota_observations WHERE resets_at > ?",
+            [now],
+            |r| r.get(0),
+        )?
+    };
+    let times = next.into_iter().chain(reset).chain(tried).chain(window);
+    Ok(times.reduce(f64::min))
 }
 
 struct World<'a> {
@@ -423,17 +434,15 @@ impl World<'_> {
         cards: &[Card],
         retry: &work::CardRetry,
     ) -> Result<Option<Stall>, StoreError> {
-        if let Ok(config) = applied::routes(self.conn, kind_str(card.spec.kind)) {
+        if let Ok(mut config) = applied::routes(self.conn, kind_str(card.spec.kind)) {
             let build = card.spec.kind == CardKind::Build;
+            let pinned = claim::pinned(self.conn, card)?;
+            if pinned.is_none() {
+                applied::keep_shares(self.conn, &mut config, &self.unavailable, self.now)?;
+            }
             let routed = routed(card, &config.workers, &config.verifiers, retry, |o| {
                 self.available(o)
             });
-            let pinned = if orch_store::user_version(self.conn)? >= 4 {
-                orch_store::v4::get_card_v4_fields(self.conn, &card.id)?
-                    .and_then(|f| f.pinned_offering)
-            } else {
-                None
-            };
             let pin_gone = pinned.is_some_and(|id| {
                 !config
                     .workers

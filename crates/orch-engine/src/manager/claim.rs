@@ -4,7 +4,7 @@
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use orch_store::{Connection, read, routes, work, write};
+use orch_store::{Connection, StoreError, read, routes, work, write};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -155,17 +155,21 @@ pub(super) fn release(conn: &mut Connection, cards: &[Card], now: f64) -> Result
     Ok(())
 }
 
-/// Leave the workers that may start `card` now. One that would spend bought credits is left
-/// out while another route takes the card (§12). A card the person pinned goes where they
-/// sent it.
+/// Leave the workers that may start `card` now, best first ([`applied::keep_shares`]). One
+/// that would spend bought credits is left out while another route takes the card (§12). A
+/// card the person pinned goes where they sent it.
 pub(super) fn choose_workers(
     conn: &Connection,
     card: &Card,
     config: &mut applied::Config,
     now: f64,
 ) -> Result<()> {
+    if pinned(conn, card)?.is_some() {
+        return Ok(());
+    }
     let off = applied::unavailable(conn, now)?;
-    if off.credits.is_empty() || pinned(conn, card)? {
+    applied::keep_shares(conn, config, &off, now)?;
+    if off.credits.is_empty() {
         return Ok(());
     }
     let stops = read::active_stops(conn)?;
@@ -180,10 +184,15 @@ pub(super) fn choose_workers(
     Ok(())
 }
 
-fn pinned(conn: &Connection, card: &Card) -> Result<bool> {
-    Ok(orch_store::user_version(conn)? >= 4
-        && orch_store::v4::get_card_v4_fields(conn, &card.id)?
-            .is_some_and(|f| f.pinned_offering.is_some()))
+/// The offering a person sent `card` to.
+pub(super) fn pinned(
+    conn: &Connection,
+    card: &Card,
+) -> std::result::Result<Option<String>, StoreError> {
+    if orch_store::user_version(conn)? < 4 {
+        return Ok(None);
+    }
+    Ok(orch_store::v4::get_card_v4_fields(conn, &card.id)?.and_then(|f| f.pinned_offering))
 }
 
 /// A wait of 0 to 120 s that differs from card to card and from reset to reset.

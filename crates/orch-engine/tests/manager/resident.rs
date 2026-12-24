@@ -5702,6 +5702,68 @@ fn bought_credits_are_spent_only_when_no_other_account_can_take_the_card() {
     assert_eq!(paid("attempt_finished"), [Some(true), None, Some(true)]);
 }
 
+/// §17.6: new work goes to the account the person wants spent first, passes by one that has
+/// reached the share they keep, and waits when every account has, until a window starts anew.
+#[test]
+fn new_work_follows_the_save_order_and_leaves_the_kept_share_alone() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = Registered::with_routes(TWO_ACCOUNTS);
+    let quota = "[quota]\nhuman_reserve_pct = 20\nsave_order = ['openai', 'anthropic']\n";
+    apply_files_with_routes(&f.conn, TWO_ACCOUNTS, quota, 2, true);
+    let mut conn = orch_store::open(f.paths.db()).unwrap();
+    let mut seen = |account: &str, window: &str, used: f64| {
+        let seen = orch_contract::LimitObservation {
+            account: format!("{account}:subscription"),
+            window: window.into(),
+            used_frac: used,
+            resets_at: Some(Fixed.now() + 600.),
+            observed_at: Fixed.now(),
+            source: orch_contract::QuotaSource::Passive,
+        };
+        orch_engine::quota::record_observation(&mut conn, &seen).unwrap();
+    };
+    let clock = Manual(Cell::new(Fixed.now()));
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    let mut measure = || {
+        Some(MacPoint {
+            ts: clock.now(),
+            ..available().unwrap()
+        })
+    };
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &clock).unwrap();
+    let mut started = |i: usize| {
+        resident.step(&mut judge).unwrap();
+        let on = pool
+            .starts
+            .borrow()
+            .get(i)
+            .map(|c| c.work().offering.id.clone());
+        if on.is_some() {
+            pool.finish(i, WorkResult::Infra(WorkerFailure::Transient));
+            resident.step(&mut judge).unwrap();
+            f.conn.execute("DELETE FROM card_retry", []).unwrap();
+        }
+        on
+    };
+    // Another model's own window says nothing of this one.
+    seen("openai", "seven_day_elsewhere", 0.95);
+    seen("openai", "seven_day", 0.79);
+    assert_eq!(started(0).as_deref(), Some(WRITER));
+    seen("openai", "five_hour", 0.8);
+    assert_eq!(started(1).as_deref(), Some(CRITIC));
+    seen("anthropic", "seven_day", 0.85);
+    assert_eq!(started(2), None);
+    assert_eq!(reason(&f, CARD, clock.now()), "environment:no_route");
+    let next = orch_engine::manager::stall::next_retry(&f.conn, clock.now()).unwrap();
+    assert_eq!(next, Some(Fixed.now() + 600.));
+    clock.0.set(Fixed.now() + 600.);
+    assert_eq!(started(2).as_deref(), Some(WRITER));
+}
+
 /// A queue stopped because git cannot update main is why every queued card waits.
 #[test]
 fn a_queued_card_says_that_the_merge_queue_is_stopped() {

@@ -15,12 +15,14 @@ use orch_store::routes::Unavailable;
 use orch_store::{Connection, StoreError};
 
 use super::engine::{Error, Result};
-use crate::admission::{GIB, Mode};
+use super::live;
+use crate::admission::Mode;
 use crate::events;
 use crate::policy::control::{ControlConfig, parse_control};
-use crate::policy::hosts::{HostConfig, HostKind};
-use crate::policy::schema::MemoryMode;
+use crate::policy::hosts::HostKind;
+use crate::policy::schema::{MemoryMode, QuotaPolicy};
 use crate::policy::snapshot::{Files, bundle_hash};
+use crate::quota;
 use crate::router::Offering;
 
 /// What a place inside this Mac takes when hosts.toml does not say.
@@ -60,8 +62,7 @@ pub(super) struct Config {
     pub mode: Mode,
     /// `[memory] max_workers`: the person's number, `None` for `"auto"` (§7.4).
     pub max_workers: Option<u32>,
-    /// Bytes that the places inside this Mac may take together (§17.4).
-    pub vm_size: i64,
+    pub quota: QuotaPolicy,
     pub snapshot: Snapshot,
 }
 
@@ -208,7 +209,7 @@ fn applied(conn: &Connection, role: &str, recent: &Recent) -> Option<Config> {
             MemoryMode::Normal => Mode::Normal,
         },
         max_workers: config.policy.memory.max_workers,
-        vm_size: vm_size(&config.hosts),
+        quota: config.policy.quota.clone(),
         snapshot,
     })
 }
@@ -244,6 +245,36 @@ pub(super) fn unavailable(
         off.credits.clear();
     }
     Ok(off)
+}
+
+/// Leave the workers whose account may take new work, by what was last seen of its limits
+/// (§17.6): one that has reached the person's own share gets none, nor one with a tenth left,
+/// so that judges and merges can go on. The rest come in the order in which the person wants
+/// their limits spent (U17). An account on bought credits has no share left to keep.
+pub(super) fn keep_shares(
+    conn: &Connection,
+    config: &mut Config,
+    off: &Unavailable,
+    now: f64,
+) -> std::result::Result<(), StoreError> {
+    let accounts = live::accounts_of(&config.workers);
+    let kept = u8::try_from(config.quota.human_reserve_pct).unwrap_or(100);
+    let kept = kept.max(if config.quota.reserve_at_90pct { 10 } else { 0 });
+    if kept > 0 {
+        let rows = quota::derive_limit_rows(conn, &accounts, now)?;
+        config.workers.retain(|o| {
+            let mut own = rows.clone();
+            own.retain(|r| r.window.as_deref().is_none_or(|w| live::limits_it(w, o)));
+            off.on_credits(&o.limit_owner, &o.model)
+                || quota::allows_auto_dispatch(&own, &o.limit_owner, kept)
+        });
+    }
+    let accounts: Vec<_> = accounts.iter().collect();
+    let order = quota::order_accounts_for_save(&accounts, &config.quota.save_order);
+    config
+        .workers
+        .sort_by_key(|o| order.iter().position(|a| a.account == o.limit_owner));
+    Ok(())
 }
 
 #[cfg(test)]

@@ -2038,9 +2038,12 @@ impl<'a, P: Pool> Resident<'a, P> {
             config
                 .workers
                 .retain(|o| !self.binding_retry.contains_key(&o.id));
-            super::claim::choose_workers(&self.conn, card, &mut config, now)?;
             if config.workers.is_empty() {
                 self.note_card_block(&card.id, Some("worker_unavailable"))?;
+                continue;
+            }
+            super::claim::choose_workers(&self.conn, card, &mut config, now)?;
+            if config.workers.is_empty() {
                 continue;
             }
             let policy = config
