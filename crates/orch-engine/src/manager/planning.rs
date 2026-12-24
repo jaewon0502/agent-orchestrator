@@ -994,7 +994,7 @@ fn confirm_in_time(
     match (purpose.as_deref(), s.countdown_deadline) {
         (None, _) => {
             let countdown = Some(("blueprint", Some(now + COUNTDOWN_S)));
-            drive::set_countdown(conn, &s.goal_id, "blueprint", countdown, now).map_err(refused)?;
+            drive::set_countdown(conn, &s.goal_id, "blueprint", countdown).map_err(refused)?;
             Ok(true)
         }
         (Some("blueprint"), Some(at)) if at <= now => {
@@ -1166,7 +1166,7 @@ fn launch_in_time(conn: &mut Connection, cx: &Context<'_>, goal: &Goal, now: f64
     };
     if !goes_on(cx, s) {
         // Nobody sees it count: it stops, and a person starts the goal.
-        drive::set_countdown(conn, &s.goal_id, "launching", Some(("launch", None)), now)
+        drive::set_countdown(conn, &s.goal_id, "launching", Some(("launch", None)))
             .map_err(refused)?;
         return Ok(true);
     }

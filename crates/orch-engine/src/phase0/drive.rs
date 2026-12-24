@@ -114,25 +114,24 @@ pub(crate) fn set_countdown(
     goal_id: &str,
     phase: &str,
     countdown: Option<(&str, Option<f64>)>,
-    now: f64,
 ) -> Result<(), SessionError> {
     orch_store::write(conn, |tx| {
         in_phase(tx, goal_id, &[phase])?;
-        countdown_in(tx, goal_id, countdown, now)
+        countdown_in(tx, goal_id, countdown)
     })
     .map_err(session::map_store_err)
 }
 
+/// `updated_at` stays as it is: a new time ends the model call that runs for the goal, and no
+/// design or plan is made from the countdown.
 fn countdown_in(
     tx: &Transaction<'_>,
     goal_id: &str,
     countdown: Option<(&str, Option<f64>)>,
-    now: f64,
 ) -> Result<(), StoreError> {
     let mut row = v4::get_phase0_session(tx, goal_id)?.ok_or_else(|| missing(goal_id))?;
     row.countdown_purpose = countdown.map(|(purpose, _)| purpose.to_owned());
     row.countdown_deadline = countdown.and_then(|(_, deadline)| deadline);
-    row.updated_at = now;
     v4::upsert_phase0_session(tx, &row)
 }
 
@@ -173,7 +172,7 @@ pub(crate) fn revise_blueprint(
         // The next version starts a countdown of its own, unless the person stopped this one:
         // then every version waits for them (`blueprint_hold`).
         if v4::get_phase0_session(tx, goal_id)?.is_some_and(|r| r.countdown_deadline.is_some()) {
-            countdown_in(tx, goal_id, None, now)?;
+            countdown_in(tx, goal_id, None)?;
         }
         let key = revised_key(goal_id);
         if read::kv_get(tx, &key)?.is_none()

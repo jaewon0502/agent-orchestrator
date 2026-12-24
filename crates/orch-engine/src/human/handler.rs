@@ -1269,7 +1269,7 @@ impl Board {
             return done.map(|r| (r, Vec::new()));
         }
         if let ActionParams::BlueprintHold { goal_id } = &req.params {
-            return blueprint_hold_action(conn, req, goal_id, now);
+            return blueprint_hold_action(conn, req, goal_id);
         }
         if let ActionParams::LandingApply { goal_id, target } = &req.params {
             return self.landing_apply_action(conn, req, goal_id, *target, now);
@@ -3881,7 +3881,6 @@ fn blueprint_hold_action(
     conn: &mut Connection,
     req: &ActionRequest,
     goal_id: &str,
-    now: f64,
 ) -> Result<(ActionResponse, Vec<UxEventBody>), ()> {
     let only = |response| Ok((response, Vec::new()));
     let named = TargetRef {
@@ -3909,9 +3908,7 @@ fn blueprint_hold_action(
     if design.is_none() || !auto {
         return only(refused(req));
     }
-    if let Err(err) =
-        drive::set_countdown(conn, &goal_id, "blueprint", Some(("blueprint", None)), now)
-    {
+    if let Err(err) = drive::set_countdown(conn, &goal_id, "blueprint", Some(("blueprint", None))) {
         return map_session_error(req, err).and_then(only);
     }
     let stopped = UxEventBody::Countdown {

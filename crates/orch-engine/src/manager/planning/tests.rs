@@ -68,7 +68,7 @@ struct Script {
     asked: Arc<Mutex<Vec<String>>>,
     /// The tree each call read.
     trees: Arc<Mutex<Vec<Option<String>>>>,
-    /// Without an answer left: wait until nobody wants one.
+    /// Without an answer left: wait for one until nobody wants it.
     waits: bool,
 }
 
@@ -94,9 +94,10 @@ impl Planner for Script {
     fn plan(&mut self, call: &PlanCall) -> PlanReply {
         self.asked.lock().unwrap().push(call.prompt.clone());
         self.trees.lock().unwrap().push(call.tree.clone());
-        let next = self.answers.lock().unwrap().pop_front();
+        let mut next = self.answers.lock().unwrap().pop_front();
         while next.is_none() && self.waits && !call.cancelled() {
             std::thread::sleep(Duration::from_millis(2));
+            next = self.answers.lock().unwrap().pop_front();
         }
         PlanReply {
             answer: next.unwrap_or(Err(WorkerFailure::Transient)),
@@ -477,12 +478,12 @@ fn auto_confirms_and_launches_only_after_each_countdown() -> Test {
 
 /// `blueprint_hold` as the screen sends it.
 fn hold(room: &mut Room, goal: &str) -> ActionResponse {
-    hold_on(&Board::new(), room, goal)
+    let now = room.clock.now();
+    hold_on(&Board::new(), &mut room.db, goal, now)
 }
 
-fn hold_on(board: &Board, room: &mut Room, goal: &str) -> ActionResponse {
+fn hold_on(board: &Board, db: &mut Connection, goal: &str, now: f64) -> ActionResponse {
     let facts = EngineFacts::new("run", 1.0);
-    let now = room.clock.now();
     let params = ActionParams::BlueprintHold {
         goal_id: goal.to_owned(),
     };
@@ -499,9 +500,7 @@ fn hold_on(board: &Board, room: &mut Room, goal: &str) -> ActionResponse {
             merge_id: None,
         },
     };
-    board
-        .answer(&mut room.db, &facts, &request, 0, now)
-        .unwrap()
+    board.answer(db, &facts, &request, 0, now).unwrap()
 }
 
 #[test]
@@ -605,6 +604,43 @@ fn a_hold_while_the_design_is_made_again_covers_the_next_version() -> Test {
     Ok(())
 }
 
+/// A hold changes nothing the design is made from, however often it comes.
+#[test]
+fn holds_neither_end_a_running_call_nor_pay_for_another() -> Test {
+    let mut room = Room::new(ApprovalMode::Auto)?;
+    let id = room.goal.clone();
+    run_until_settled(&room, &Script::new(&[NO_QUESTIONS, &design("Notes")]));
+    drive::revise_blueprint(&mut room.db, &id, None, "Keep notes in JSON", 11.0)
+        .map_err(|e| format!("{e:?}"))?;
+    let script = Script {
+        waits: true,
+        ..Script::default()
+    };
+    let mut db = orch_store::open(room.paths.db())?;
+    let mut measure = || None;
+    let mut resident = open(&room, &mut measure, &script);
+    resident.step(&mut Nothing::default())?;
+    assert!(resident.planning_busy());
+    for now in [12.0, 13.0, 14.0] {
+        room.clock.0.set(now);
+        let done = hold_on(&Board::new(), &mut db, &id, now);
+        assert_eq!(done.status, ActionStatus::Done, "{done:?}");
+        for _ in 0..20 {
+            resident.step(&mut Nothing::default())?;
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    script.say(&design("Notes in JSON"));
+    settle(&mut resident);
+    drop(resident);
+    assert_eq!(script.asked().len(), 1);
+    let goal = room.goal();
+    let bp = goal.blueprint.ok_or("no design")?;
+    assert_eq!((bp.version, bp.confirmed), (2, None));
+    assert!(goal.session.countdown_deadline.is_none());
+    Ok(())
+}
+
 #[test]
 fn the_screens_see_a_stop_as_a_countdown_without_a_deadline() -> Test {
     let mut room = Room::new(ApprovalMode::Auto)?;
@@ -625,7 +661,8 @@ fn the_screens_see_a_stop_as_a_countdown_without_a_deadline() -> Test {
         .subscribe(None, false, &peer)
         .map_err(|e| format!("{e:?}"))?;
     let id = room.goal.clone();
-    hold_on(desk.board(), &mut room, &id);
+    let now = room.clock.now();
+    hold_on(desk.board(), &mut room.db, &id, now);
     let sent: Vec<_> = std::iter::from_fn(|| events.next(Duration::ZERO).map(|e| e.body)).collect();
     let stop = UxEventBody::Countdown {
         goal_id: id,
