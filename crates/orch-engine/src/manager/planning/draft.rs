@@ -21,7 +21,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
-use crate::cards::{IntakeError, parse_cards};
+use crate::cards::{Code, IntakeError, Why, parse_cards};
 use crate::diff::valid_relative_path;
 use crate::loopback::{valid_mock, valid_route};
 use crate::model::CardSpec;
@@ -740,6 +740,8 @@ struct CardDraft {
     end_to_end: bool,
     size: String,
     context_files: Vec<String>,
+    #[serde(default)]
+    proofs: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -769,6 +771,7 @@ pub(super) fn cards_schema() -> String {
             "end_to_end": {"type": "boolean"},
             "size": choice(&["trivial", "small", "standard", "large"]),
             "context_files": list(text()),
+            "proofs": list(text()),
         }))),
     }))
     .to_string()
@@ -776,10 +779,11 @@ pub(super) fn cards_schema() -> String {
 
 /// The cards of a draft, through the same reader as a card file a person writes (§3.1). The
 /// engine writes `done_criteria`: the design's runner on the card's own test files, one passing
-/// test for each named one.
+/// test for each named one, and the driving proofs of the design the card is to pass by itself.
 pub(super) fn cards(
     answer: &str,
     stack: Stack,
+    proofs: &[ProofStep],
 ) -> Result<Result<Vec<CardSpec>, Vec<IntakeError>>, Malformed> {
     let draft: CardsDraft = read(answer)?;
     let file: Vec<Value> = draft
@@ -801,16 +805,36 @@ pub(super) fn cards(
             if let Some(t) = &c.tests {
                 card["acceptance"] =
                     json!({"card": t.card, "paths": t.paths, "test_ids": t.test_ids});
-                card["done_criteria"] = json!([{
+                let mut criteria = vec![json!({
                     "runner": stack.runner(),
                     "argv": stack.on_files(&t.paths),
                     "expect": {"tests_min": t.test_ids.len().max(1), "failed": 0, "skipped": 0},
-                }]);
+                })];
+                criteria.extend(c.proofs.iter().map(|id| json!({"proof": id})));
+                card["done_criteria"] = json!(criteria);
             }
             card
         })
         .collect();
-    Ok(parse_cards(&json!({"cards": file}).to_string()))
+    let read = parse_cards(&json!({"cards": file}).to_string());
+    Ok(read.and_then(|specs| {
+        let known = |id: &String| proofs.iter().any(|p| p.proof_id == *id);
+        let unknown: Vec<_> = specs
+            .iter()
+            .flat_map(|s| s.proofs.iter().map(move |id| (s, id)))
+            .filter(|(_, id)| !known(id))
+            .map(|(s, id)| IntakeError {
+                code: Code::Ref,
+                slug: Some(s.slug.clone()),
+                why: Why::UnknownProof(id.clone()),
+            })
+            .collect();
+        if unknown.is_empty() {
+            Ok(specs)
+        } else {
+            Err(unknown)
+        }
+    }))
 }
 
 /// Intake refusals as the screen's violations: a code and the card, never a worker's text.

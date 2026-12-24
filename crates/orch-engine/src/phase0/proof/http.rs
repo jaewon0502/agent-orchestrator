@@ -3,7 +3,6 @@
 
 use std::io::{Read, Seek};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -49,7 +48,7 @@ pub(super) fn run(
     round: &Round,
     step: &ProofStep,
     start: &CommandSpec,
-    cancel: &AtomicBool,
+    stopped: &dyn Fn() -> bool,
 ) -> CliExecution {
     let probes = &step.expect.http;
     let first = probes.first().map(|p| Asked {
@@ -95,7 +94,7 @@ pub(super) fn run(
     let ready = step.route.as_deref().filter(|r| valid_route(r));
     let ready = ready.unwrap_or(&probes[0].path);
     let answers = loop {
-        if cancel.load(Ordering::Relaxed) || Instant::now() >= deadline {
+        if stopped() || Instant::now() >= deadline {
             break false;
         }
         if ask(port, "GET", ready, deadline.min(Instant::now() + REQUEST)).is_ok() {
@@ -110,7 +109,7 @@ pub(super) fn run(
     let mut transcript = String::new();
     let mut wrong = None;
     for probe in probes.iter().take_while(|_| answers) {
-        if cancel.load(Ordering::Relaxed) {
+        if stopped() {
             break;
         }
         let answer = ask(
@@ -138,10 +137,9 @@ pub(super) fn run(
             });
         }
     }
-    let cancelled = cancel.load(Ordering::Relaxed);
+    let passed = answers && wrong.is_none() && !stopped();
     end(&mut server);
 
-    let passed = answers && wrong.is_none() && !cancelled;
     let mut said = Vec::new();
     if !passed && log.rewind().is_ok() {
         let _ = log
@@ -286,7 +284,7 @@ http.server.HTTPServer((os.environ["HOST"], int(os.environ["PORT"])), App).serve
                 }],
                 now: 500.0,
             },
-            &AtomicBool::new(false),
+            &|| false,
         )
         .unwrap();
         let [works, wrong, missing] = &bundle.artifacts[..] else {

@@ -14,6 +14,7 @@ use super::engine::{Engine, Error, LOCK, Result, event, key, last_success, state
 use super::handoff::{Failed, Handoff, RECHECK};
 use super::holds::{hold, reset_answered, strike};
 use super::ports::{Check, CheckResult};
+use super::proofs::CardProofs;
 use super::{commit, rules};
 use crate::events::Level;
 use crate::gitops::{Canonical, LockError, Run};
@@ -515,6 +516,17 @@ impl Engine<'_> {
         } else {
             base.to_owned()
         };
+        let tree = cand
+            .tree
+            .as_deref()
+            .ok_or(Error::Invalid("cannot recheck conflict"))?;
+        let proofs = match self.local {
+            Some(local) => {
+                let from = (tree, cand.main_old.as_str());
+                CardProofs::of(self.conn, self.git, local.paths, c, from, self.now())?
+            }
+            None => None,
+        };
         let job = Check {
             git: self.git,
             card: c,
@@ -526,14 +538,12 @@ impl Engine<'_> {
             red_base_tree: None,
             pin,
             from_tree: &from,
-            tree: cand
-                .tree
-                .as_deref()
-                .ok_or(Error::Invalid("cannot recheck conflict"))?,
+            tree,
             recheck: true,
             acceptance_paths: &paths,
             test_ids: &ids,
             required_test_ids: test_ids(c),
+            proofs: proofs.as_ref(),
         };
         // Stage, failure count and tests, when the local executable stages ran.
         let mut ran = None;
@@ -571,6 +581,9 @@ impl Engine<'_> {
                 let now = self.now();
                 write(self.conn, |tx| state(tx, c, "queued", now))?;
                 return Ok(false);
+            }
+            if let Some(proofs) = &proofs {
+                proofs.store(self.conn)?;
             }
             let report = outcome.expect("checked above");
             ran = Some((report.stage, report.failures, report.tests.clone()));

@@ -1055,7 +1055,11 @@ fn take_cards(
     };
     let state = drive::load(conn, &s.goal_id, Step::Cards)?;
     let round = state.tries + 1;
-    let (specs, violations, problems) = match draft::cards(answer, Stack::designed(bp)) {
+    let (specs, violations, problems) = match draft::cards(
+        answer,
+        Stack::designed(bp),
+        &bp.contracts.verification.proofs,
+    ) {
         Err(why) => (Vec::new(), vec![plan_violation("shape")], malformed(&why)),
         Ok(Err(errors)) => {
             let violations = draft::violations(&errors);
@@ -1114,7 +1118,11 @@ fn take_fix(
     let (Some(failed), Some(bp)) = (failed_bundle(conn, &state)?, &goal.blueprint) else {
         return forget(conn, id);
     };
-    let problems = match draft::cards(answer, Stack::designed(bp)) {
+    let problems = match draft::cards(
+        answer,
+        Stack::designed(bp),
+        &bp.contracts.verification.proofs,
+    ) {
         Err(why) => malformed(&why),
         Ok(Err(errors)) => errors.iter().map(reason).collect(),
         Ok(Ok(mut specs)) => {

@@ -849,25 +849,7 @@ mod tests {
             )?;
             Ok(())
         })?;
-        let mut bp = blueprint(vec![shows()])?;
-        let suite = Stack::Vitest.full_test();
-        bp.contracts
-            .verification
-            .checks
-            .push(orch_contract::Check::JUnitCheck(
-                orch_contract::JUnitCheck {
-                    check_id: crate::stacks::FULL_CHECK.to_owned(),
-                    runner: suite.runner,
-                    argv: suite.argv,
-                    expect: orch_contract::JunitExpect {
-                        tests_min: 1,
-                        failed: 0,
-                        skipped: 0,
-                    },
-                    scope: orch_contract::CheckScope::Full,
-                },
-            ));
-        save_blueprint(&mut room.db, &bp).map_err(|e| format!("{e:?}"))?;
+        save_blueprint(&mut room.db, &blueprint(vec![shows()])?).map_err(|e| format!("{e:?}"))?;
         let npm = |name: &str| MissingDependency {
             ecosystem: Ecosystem::Npm,
             name: name.to_owned(),

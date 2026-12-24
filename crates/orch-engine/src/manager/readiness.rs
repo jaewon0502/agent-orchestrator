@@ -142,6 +142,9 @@ impl Place {
             "place": self.parts(),
             "rules": CHECK_RULES_VERSION,
         });
+        if let Some(proofs) = job.proofs {
+            inputs["proofs"] = proofs.inputs();
+        }
         if let Some(undone) = job.red_base_tree.filter(|_| !job.card.spec.end_to_end) {
             inputs["without_builds"] = json!(undone);
         }

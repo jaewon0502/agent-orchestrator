@@ -151,6 +151,9 @@ runs the tests of the repository again after each build.
 has false. The manager runs it alone after all build cards, so no build card names it in \"tests\" \
 or depends on it. A build card of M3, such as one for the README, has a test card of its own.
 - Every card has its milestone. Put at least one test and one build card in M1.
+- \"proofs\": the ids of the proofs of the design that the result of this one build card must \
+pass by itself, before it is merged. Name a proof only on the build card that brings the last \
+piece of what it shows. Every other card has [], and every test card.
 - \"instructions\" say all the agent needs: the behavior, names and formats that other cards rely \
 on, and what is out of scope. Never put passwords or keys in them.
 - A slug has lower case letters, digits and hyphens. Dependencies have no cycle. Prefer few cards \
@@ -160,7 +163,8 @@ that each finish something.
 const FIX: &str = "
 The cards of this goal are merged, but the commands that prove one milestone failed on the \
 result. Make only the cards that repair it, usually one test card and one build card:
-- The test card shows the failure the way the proof does, and the build card makes it pass.
+- The test card shows the failure the way the proof does, and the build card makes it pass and \
+names the failed proof in \"proofs\".
 - No card is \"end_to_end\": the goal has that card already. This overrides the rule above.
 ";
 

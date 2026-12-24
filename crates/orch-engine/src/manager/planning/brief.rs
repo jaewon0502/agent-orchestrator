@@ -82,7 +82,8 @@ fn shown(proof: &ProofStep) -> Option<String> {
             .iter()
             .map(|s| format!("output contains {s:?}")),
     );
-    Some(format!("{} ({})", command.display, expect.join("; ")))
+    let (id, command) = (&proof.proof_id, &command.display);
+    Some(format!("{id}: {command} ({})", expect.join("; ")))
 }
 
 fn design(bp: &Blueprint, max: usize) -> Vec<String> {

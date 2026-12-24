@@ -8,6 +8,7 @@ use std::ffi::OsStr;
 use super::checker::{Report, Tests};
 use super::local::{Local, Problem, Run};
 use super::ports::{Check, CheckResult};
+use super::proofs::Proved;
 use super::{nonexec, pytest_collect, rules};
 use crate::acceptance::{self, Pin};
 use crate::criteria::{self, DoneCriterion, FlakyDecision, Reason};
@@ -21,6 +22,7 @@ use crate::{protected, testfiles};
 const RED: &str = "red_check";
 const ACCEPTANCE: &str = "acceptance";
 const FULL: &str = "full_test";
+const PROOF: &str = "proof";
 
 // A check that cannot be decided (an undecidable preview, an unsupported runner) cannot be
 // credited as a pass. It is a card problem, distinct from a task failure and from transient
@@ -184,7 +186,8 @@ pub(super) fn run(
         red(local, job, full_test, builds).map(|()| 0)
     } else {
         acceptance_and_full(local, job, full_test, baselines)
-    };
+    }
+    .and_then(|flaky| prove(local, job).map(|()| flaky));
     match result {
         Ok(flaky) => Report {
             result: CheckResult::Pass,
@@ -194,6 +197,33 @@ pub(super) fn run(
             tests: Tests::default(),
         },
         Err(Stop::Report(report)) => report,
+    }
+}
+
+/// The driving proofs come last: the tests passed on this tree (§27.8 rules 8 to 10).
+fn prove(local: &Local, job: &Check<'_>) -> Checked<()> {
+    let Some(proofs) = job.proofs else {
+        return Ok(());
+    };
+    match proofs.run(job.git, &|| local.interrupted()) {
+        Ok(Proved::Shown) => Ok(()),
+        Ok(Proved::Failed(failed)) => {
+            let named: Vec<_> = failed
+                .iter()
+                .map(|(id, cmd)| format!("{id} ({cmd})"))
+                .collect();
+            let why = format!(
+                "driving proofs failed in one of their two runs: {}",
+                named.join(", ")
+            );
+            let tests = Tests {
+                at_fault: failed.into_iter().map(|(id, _)| id).collect(),
+                ..Tests::default()
+            };
+            Err(failed_tests(PROOF, &why, named.len(), tests))
+        }
+        Ok(Proved::Undecided(why)) => Err(problem(PROOF, why)),
+        Err(_) => Err(infra(PROOF)),
     }
 }
 
@@ -1519,6 +1549,7 @@ mod tests {
                 acceptance_paths: &paths,
                 test_ids: &ids,
                 required_test_ids: &ids,
+                proofs: None,
             };
             run(&local, &job, Some(&criterion(1)), &[], &Default::default())
         };

@@ -147,6 +147,10 @@ pub fn ko(why: &Why) -> String {
         Why::AcceptanceCardNotText => "'acceptance.card'는 문자열이어야 합니다".to_owned(),
         Why::CriteriaNotArray => "'done_criteria'는 배열이어야 합니다".to_owned(),
         Why::CriterionNotObject => "done_criteria 항목은 객체여야 합니다".to_owned(),
+        // Not in the reference: it has no driving proofs.
+        Why::ProofNotId => "{\"proof\": …} 항목은 증거 id 하나만 받습니다".to_owned(),
+        Why::ProofOnKind(k) => format!("{} 카드는 구동 증거를 부를 수 없습니다", kind_str(*k)),
+        Why::UnknownProof(id) => format!("설계안에 없는 구동 증거입니다: {id}"),
         Why::CriterionRunnerNotText => "done_criteria.runner는 문자열이어야 합니다".to_owned(),
         Why::CriterionArgvNotList => {
             "done_criteria.argv는 비지 않은 문자열 배열이어야 합니다(셸 문자열 금지)".to_owned()

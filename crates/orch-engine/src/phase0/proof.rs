@@ -12,7 +12,7 @@ use std::io::{Read, Write as _};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -549,7 +549,7 @@ pub fn run_cli_proofs(
     if !req.steps.iter().any(|s| s.kind == ProofKind::CliTranscript) {
         return Err(CliProofError::Invalid("no cli_transcript steps to run"));
     }
-    let mut bundle = execute_cli_proofs(req, &AtomicBool::new(false))?;
+    let mut bundle = execute_cli_proofs(req, &|| false)?;
     let issued_ids = store_bundle(conn, &bundle)?;
     for (artifact, id) in bundle.artifacts.iter_mut().zip(issued_ids) {
         artifact.artifact_id = id;
@@ -560,14 +560,14 @@ pub fn run_cli_proofs(
 
 /// The part of [`run_cli_proofs`] that needs no database, for a thread of its own: run the
 /// steps and write their transcripts. The artifacts have no stored id yet. A step this engine
-/// cannot run is in the bundle as not run, which is no pass (§27.8 rule 15). Once `cancel` is
-/// set the commands end, and the bundle says nothing.
+/// cannot run is in the bundle as not run, which is no pass (§27.8 rule 15). Once `stopped`
+/// says so the commands end, and the bundle says nothing.
 ///
 /// # Errors
 /// Returns [`CliProofError`] on invalid inputs or an I/O error.
 pub(crate) fn execute_cli_proofs(
     req: &CliProofRunRequest<'_>,
-    cancel: &AtomicBool,
+    stopped: &dyn Fn() -> bool,
 ) -> Result<ProofBundle, CliProofError> {
     if !valid_id(req.bundle_id)
         || parse_id(req.goal_id, Some(Kind::Goal)).is_err()
@@ -591,8 +591,8 @@ pub(crate) fn execute_cli_proofs(
             return Err(CliProofError::Invalid("proof step missing command"));
         }
     }
-    let first = run_round(req, cancel)?;
-    let second = run_round(req, cancel)?;
+    let first = run_round(req, stopped)?;
+    let second = run_round(req, stopped)?;
 
     let mut artifacts = Vec::with_capacity(req.steps.len());
     let mut used_filenames = HashSet::new();
@@ -716,7 +716,7 @@ fn driven_command(step: &ProofStep) -> Option<&CommandSpec> {
 /// two rounds that differ mean the product does. A step that is not run has an empty result.
 fn run_round(
     req: &CliProofRunRequest<'_>,
-    cancel: &AtomicBool,
+    stopped: &dyn Fn() -> bool,
 ) -> Result<Vec<CliExecution>, CliProofError> {
     let scratch = tempfile::Builder::new()
         .prefix("orch-proof-run-")
@@ -742,9 +742,9 @@ fn run_round(
                 return CliExecution::default();
             };
             if step.kind == ProofKind::HttpCheck {
-                return http::run(&round, step, cmd, cancel);
+                return http::run(&round, step, cmd, stopped);
             }
-            run_one_cli_step(&round, cmd, step.stdin.as_deref(), &step.expect, cancel)
+            run_one_cli_step(&round, cmd, step.stdin.as_deref(), &step.expect, stopped)
         })
         .collect())
 }
@@ -898,7 +898,7 @@ fn run_one_cli_step(
     cmd: &CommandSpec,
     stdin_text: Option<&str>,
     expect: &orch_contract::ProofExpect,
-    cancel: &AtomicBool,
+    stopped: &dyn Fn() -> bool,
 ) -> CliExecution {
     let mut proc = match command(round, cmd) {
         Ok(proc) => proc,
@@ -968,7 +968,7 @@ fn run_one_cli_step(
         match child.try_wait() {
             Ok(Some(st)) => break Some(st),
             Ok(None) => {
-                if Instant::now() >= deadline || cancel.load(Ordering::Relaxed) {
+                if Instant::now() >= deadline || stopped() {
                     timed_out = true;
                     end(&mut child);
                     break None;
@@ -1920,7 +1920,7 @@ mod tests {
                 mocks: &[],
                 now: 500.0,
             },
-            &AtomicBool::new(false),
+            &|| false,
         )
         .unwrap();
         assert!(bundle_gate_passed(&bundle), "{:?}", bundle.artifacts);
@@ -2048,13 +2048,7 @@ mod tests {
             limits: None,
         };
         let started = Instant::now();
-        let exec = run_one_cli_step(
-            &round,
-            &cmd_ignore,
-            Some(&big_stdin),
-            &expect,
-            &AtomicBool::new(false),
-        );
+        let exec = run_one_cli_step(&round, &cmd_ignore, Some(&big_stdin), &expect, &|| false);
         assert!(exec.timed_out);
         assert!(!exec.passed);
         assert!(
@@ -2085,7 +2079,7 @@ mod tests {
             limits: None,
         };
         let started2 = Instant::now();
-        let exec2 = run_one_cli_step(&round, &cmd_bg, None, &expect_bg, &AtomicBool::new(false));
+        let exec2 = run_one_cli_step(&round, &cmd_bg, None, &expect_bg, &|| false);
         assert!(!exec2.timed_out);
         assert!(
             exec2.passed,

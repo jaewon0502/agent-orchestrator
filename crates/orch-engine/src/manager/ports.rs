@@ -203,6 +203,8 @@ pub struct Check<'a> {
     pub acceptance_paths: &'a [String],
     pub test_ids: &'a [String],
     pub required_test_ids: &'a [String],
+    /// The driving proofs the card names, to be shown on `tree` once its tests pass.
+    pub proofs: Option<&'a super::proofs::CardProofs>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -118,6 +118,9 @@ pub struct CardSpec {
     /// Required for build cards (§3.2 item 3).
     pub acceptance: Option<Acceptance>,
     pub done_criteria: Vec<DoneCriterion>,
+    /// The driving proofs of the goal's design that must pass on this card's result alone, in
+    /// `done_criteria` as `{"proof": "<proof_id>"}` (§27.8 rule 6).
+    pub proofs: Vec<String>,
     pub size_planned: Size,
     pub effect_request: Effect,
     pub untrusted_inputs: bool,
@@ -143,6 +146,7 @@ impl CardSpec {
             owns_paths: Vec::new(),
             acceptance: None,
             done_criteria: Vec::new(),
+            proofs: Vec::new(),
             size_planned: Size::Small,
             effect_request: Effect::Se1,
             untrusted_inputs: false,

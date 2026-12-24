@@ -228,6 +228,14 @@ pub(super) fn render(job: &Work<'_>, seed_reset: &[String]) -> String {
             ));
         }
     }
+    if !spec.proofs.is_empty() {
+        lines.push(
+            "\nDriving proofs the manager will run twice on your result. The goal above gives \
+             the command of each and what it has to show"
+                .into(),
+        );
+        lines.extend(spec.proofs.iter().map(bullet));
+    }
     if !spec.context_files.is_empty() {
         lines.push("\nRead these files first".into());
         lines.extend(spec.context_files.iter().map(bullet));

@@ -20,6 +20,7 @@ use super::engine::{
 };
 use super::holds::{hold, strike};
 use super::ports::{Check, CheckResult, Facts, Work, WorkResult, WorkerFailure};
+use super::proofs::CardProofs;
 use super::rules;
 use super::snapshot::restart_seed;
 use super::stopped::KILLED;
@@ -800,6 +801,13 @@ impl Engine<'_> {
         } else {
             None
         };
+        let proofs = match local {
+            Some(checks) => {
+                let from = (tree, a.base_sha.as_str());
+                CardProofs::of(self.conn, self.git, checks.paths, c, from, now)?
+            }
+            None => None,
+        };
         let job = Check {
             git: self.git,
             card: c,
@@ -813,6 +821,7 @@ impl Engine<'_> {
             acceptance_paths: &paths,
             test_ids: &ids,
             required_test_ids: &required,
+            proofs: proofs.as_ref(),
         };
         let (result, evidence) = if let Some(checks) = local {
             let Some(place) = checks.place.as_ref() else {
@@ -840,6 +849,9 @@ impl Engine<'_> {
                     .is_some_and(|policy| !super::runtime::policy_current(self.conn, policy))
             {
                 return Ok(());
+            }
+            if let Some(proofs) = &proofs {
+                proofs.store(self.conn)?;
             }
             match outcome {
                 Ok(None) | Err(Error::Pin(acceptance::PinError::Lock(LockError::Busy(_)))) => {
@@ -940,6 +952,12 @@ impl Engine<'_> {
         } else {
             None
         };
+        let tree = a
+            .result_tree
+            .as_deref()
+            .ok_or(Error::Invalid("missing result tree"))?;
+        let from = (tree, a.base_sha.as_str());
+        let proofs = CardProofs::of(self.conn, self.git, checks.paths, c, from, self.now())?;
         let job = Check {
             git: self.git,
             card: c,
@@ -948,14 +966,12 @@ impl Engine<'_> {
             red_base_tree: red_base.as_deref(),
             pin: pins.as_ref().map(|(_, own)| own),
             from_tree: &a.start_tree,
-            tree: a
-                .result_tree
-                .as_deref()
-                .ok_or(Error::Invalid("missing result tree"))?,
+            tree,
             recheck: false,
             acceptance_paths: &paths,
             test_ids: &ids,
             required_test_ids: test_ids(c),
+            proofs: proofs.as_ref(),
         };
         let key = place.check_key(
             &job,

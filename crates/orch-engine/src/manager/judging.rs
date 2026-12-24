@@ -383,7 +383,11 @@ impl Engine<'_> {
                 return Err(Error::Invalid("missing check summary"));
             }
         }
-        let summary = format!("{summary}{}", self.proved_line(c, a, t)?);
+        let shown = match c.spec.proofs[..] {
+            [] => String::new(),
+            _ => super::proofs::facts(self.conn, self.git, &c.id, &t.tree)?,
+        };
+        let summary = format!("{summary}{}{shown}", self.proved_line(c, a, t)?);
         let summary = summary.as_str();
         // judge.py: the judge reads the applied default rubric, and the
         // verdict records which one (control/schema.py `rubric_version`).

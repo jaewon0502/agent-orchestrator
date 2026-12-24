@@ -614,7 +614,13 @@ pub(super) mod tests {
     use crate::phase0::blueprint::save_blueprint;
     use crate::uxview::{EngineFacts, TodoVersions};
 
-    fn step(id: &str, path: &str, argv: &[&str], stdin: Option<&str>, exit: i64) -> ProofStep {
+    pub(in crate::manager) fn step(
+        id: &str,
+        path: &str,
+        argv: &[&str],
+        stdin: Option<&str>,
+        exit: i64,
+    ) -> ProofStep {
         serde_json::from_value(json!({
             "proof_id": id, "kind": "cli_transcript", "path": path, "area": null,
             "command": {

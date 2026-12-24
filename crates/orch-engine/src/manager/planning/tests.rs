@@ -1248,7 +1248,7 @@ fn a_draft_becomes_a_design_and_cards_the_engine_accepts() -> Test {
         r#"python -c 'print(1); print('"'"'added'"'"')'"#
     );
 
-    let specs = draft::cards(&cards(), Stack::designed(&bp))
+    let specs = draft::cards(&cards(), Stack::designed(&bp), &[])
         .map_err(|e| e.0)?
         .map_err(|e| format!("{e:?}"))?;
     assert_eq!(draft::plan_problem(&specs), None);
@@ -1257,6 +1257,19 @@ fn a_draft_becomes_a_design_and_cards_the_engine_accepts() -> Test {
         criterion.argv,
         ["python", "-m", "pytest", "tests/test_add_test.py"]
     );
+
+    // A build card can name a proof of the design, and no other.
+    let naming = |id: &str| -> Test<_> {
+        let mut answer: serde_json::Value = serde_json::from_str(&cards())?;
+        answer["cards"][1]["proofs"] = json!([id]);
+        let proofs = &bp.contracts.verification.proofs;
+        draft::cards(&answer.to_string(), Stack::designed(&bp), proofs).map_err(|e| e.0.into())
+    };
+    let specs = naming("m1-cli-1")?.map_err(|e| format!("{e:?}"))?;
+    assert_eq!(specs[1].proofs, ["m1-cli-1"]);
+    assert_eq!(specs[1].done_criteria.len(), 1);
+    let refused = naming("m1-cli-2")?.expect_err("not in the design");
+    assert_eq!(refused[0].code.as_str(), "unknown_ref");
     Ok(())
 }
 
@@ -2415,7 +2428,7 @@ fn a_design_names_a_runner_of_the_choices_and_its_cards_run_with_it() -> Test {
     assert_eq!(Stack::designed(&bp), Stack::Cargo);
 
     let answer = cards().replace("tests/test_add_test.py", "tests/add_test.rs");
-    let specs = draft::cards(&answer, Stack::Cargo)
+    let specs = draft::cards(&answer, Stack::Cargo, &[])
         .map_err(|e| e.0)?
         .map_err(|e| format!("{e:?}"))?;
     let criterion = &specs[1].done_criteria[0];
