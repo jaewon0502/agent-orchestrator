@@ -43,6 +43,14 @@ fn the_results_name_the_size_the_pairs_and_the_remarks() {
     assert!(at(ko(T::ChangedCode)) < at(ko(T::MyRepo)));
 }
 
+/// Judges write in lines, and a remark takes one.
+#[test]
+fn the_lines_of_a_remark_do_not_run_together() {
+    let mut r = page(|b| b["judge_notes"][0]["text"]["text"] = json!("first\nsecond\n\nthird"));
+    let shown = r.draw();
+    assert!(shown.contains("first second third"), "{shown}");
+}
+
 #[test]
 fn nothing_is_said_where_the_engine_gives_nothing() {
     let mut r = page(|b| {
