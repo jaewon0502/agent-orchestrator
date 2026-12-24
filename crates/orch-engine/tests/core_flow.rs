@@ -9,12 +9,16 @@ use std::{env, fs, path::Path};
 use orch_engine::{
     cards::parse_cards,
     gitops::{Canonical, CollectOpts, Git, GitOptions, Run},
+    hold_actions::retry_with_hint,
     manager::{
         Engine,
         cli::{Adapter, CliWorker, Failure, Request, Response, Usage, Workspace},
         ports::*,
+        undo::{UndoLastOutcome, execute_undo_last_merge_with_check},
     },
     mergeq::MAIN_REF,
+    model::CardSpec,
+    phase0::folder::FolderGuard,
     policy::snapshot::bundle_hash,
     router::Offering,
 };
@@ -354,6 +358,78 @@ fn core_flow() {
 #[test]
 fn end_to_end_after_build() {
     run_flow(true);
+}
+
+/// A person undid the end-to-end card and asked for it again: a worker writes its tests anew,
+/// and those are pinned and merged. The pin of the undone ones neither merges by itself nor
+/// refuses the new ones.
+#[test]
+fn an_undone_end_to_end_card_is_written_again() {
+    let root = tempdir().unwrap();
+    let (git, mut conn, _) = setup(root.path());
+    let routes = [offering("one", "writer"), offering("two", "reviewer")];
+    let worktrees = tempdir().unwrap();
+    let mut worker = CliWorker {
+        adapter: Fake,
+        worktrees: worktrees.path().to_owned(),
+    };
+    let mut checks = Checks::default();
+    let mut run = |conn: &mut Connection, new: &[CardSpec]| {
+        let ports = Ports {
+            worker: &mut worker,
+            checker: &mut checks,
+            judge: &mut Fake,
+            clock: &Fake,
+        };
+        let mut engine =
+            Engine::new(conn, "R1", &git, &routes[..1], ports).with_verifiers(&routes[1..]);
+        if !new.is_empty() {
+            assert!(engine.add_cards("G1", new).unwrap().ok());
+        }
+        for n in 0..32 {
+            if !engine.tick().unwrap() {
+                break;
+            }
+            assert!(n < 31, "engine did not become idle");
+        }
+    };
+    let mut cards = parse_cards(CARDS).unwrap();
+    cards[2].depends_on.push("B1".into());
+    run(&mut conn, &cards);
+    let state = |conn: &Connection| {
+        let card = read::get_card(conn, "C00003").unwrap().unwrap();
+        let goal = read::get_goal(conn, "G1").unwrap().unwrap();
+        (card.state, goal.state)
+    };
+    assert_eq!(state(&conn), ("merged".into(), "done".into()));
+    let first = git.ref_value("refs/orch/acceptance/C00003").unwrap();
+
+    let undone = execute_undo_last_merge_with_check(
+        &mut conn,
+        &git.path,
+        None,
+        &FolderGuard::default(),
+        "G1",
+        "M2",
+        Fake.now(),
+        |_, _| Ok(true),
+    )
+    .unwrap();
+    assert!(
+        matches!(undone, UndoLastOutcome::Undone { .. }),
+        "{undone:?}"
+    );
+    assert_eq!(state(&conn), ("held".into(), "done".into()));
+
+    retry_with_hint(&mut conn, "C00003", "Test the flow again", Fake.now()).unwrap();
+    run(&mut conn, &[]);
+    assert_eq!(state(&conn), ("merged".into(), "done".into()));
+    let attempts = read::list_attempts_for_card(&conn, "C00003").unwrap();
+    assert_eq!(attempts.len(), 2);
+    assert_ne!(git.ref_value("refs/orch/acceptance/C00003").unwrap(), first);
+    run_suite(&git, MAIN_REF, "tests/e2e", false);
+    assert_eq!(checks.attempts, ["T1", "B1", "E2E", "E2E"]);
+    assert_eq!(checks.merges, ["B1", "E2E", "E2E"]);
 }
 
 fn run_flow(late: bool) {

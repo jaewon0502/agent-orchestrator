@@ -1160,13 +1160,7 @@ pub fn recover_pending_reverts(
                  WHERE id = ?2 AND status = 'committing'",
                 (now, merge_id),
             )?;
-            tx.execute(
-                "UPDATE cards \
-                 SET state = 'held', hold_kind = 'human_undo', hold_reason = 'human_undo', \
-                     hold_fingerprint = NULL, hold_facts = NULL, updated_at = ?1 \
-                 WHERE id = ?2",
-                (now, card_id),
-            )?;
+            hold_undone(tx, card_id, now)?;
             recovered.finalized_merge_ids.push(merge_id.clone());
         }
         for merge_id in &to_abandon {
@@ -1179,16 +1173,7 @@ pub fn recover_pending_reverts(
         }
         for (key, intent, landing_state) in &goal_undos_to_finalize {
             if !intent.goal_restored {
-                tx.execute(
-                    "UPDATE goals SET state = 'active', updated_at = ?1 \
-                     WHERE id = ?2 AND state = 'done'",
-                    (now, &intent.goal_id),
-                )?;
-                tx.execute(
-                    "UPDATE goals SET phase = 'running', updated_at = ?1 \
-                     WHERE id = ?2 AND phase IN ('briefing', 'landed')",
-                    (now, &intent.goal_id),
-                )?;
+                v4::reopen_goal(tx, &intent.goal_id, now)?;
             }
             match landing_state {
                 LandingRecovery::Synced => {
@@ -1529,13 +1514,7 @@ pub(crate) fn apply_undo_last_merge(
              WHERE id = ?2",
             (now, &revert_merge_id),
         )?;
-        tx.execute(
-            "UPDATE cards \
-             SET state = 'held', hold_kind = 'human_undo', hold_reason = 'human_undo', \
-                 hold_fingerprint = NULL, hold_facts = NULL, updated_at = ?1 \
-             WHERE id = ?2",
-            (now, &target.card_id),
-        )?;
+        hold_undone(tx, &target.card_id, now)?;
         if let (Some(pending), Ok(_)) = (&pending, &landing_sync) {
             pending.record_landing(tx, now)?;
             tx.execute("DELETE FROM kv WHERE key = ?1", [&pending_key])?;
@@ -1774,21 +1753,11 @@ pub(crate) fn apply_undo_goal(
                 (now, rev_id),
             )?;
             if held_seen.insert(target.card_id.clone()) {
-                tx.execute(
-                    "UPDATE cards \
-                     SET state = 'held', hold_kind = 'human_undo', hold_reason = 'human_undo', \
-                         hold_fingerprint = NULL, hold_facts = NULL, updated_at = ?1 \
-                     WHERE id = ?2",
-                    (now, &target.card_id),
-                )?;
+                hold_undone(tx, &target.card_id, now)?;
                 held_cards.push(target.card_id.clone());
             }
         }
-        tx.execute(
-            "UPDATE goals SET state = 'active', updated_at = ?1 WHERE id = ?2 AND state = 'done'",
-            (now, goal_id),
-        )?;
-        v4::set_goal_phase(tx, goal_id, "running", now)?;
+        v4::reopen_goal(tx, goal_id, now)?;
         if landing_sync.is_ok() {
             pending_intent.record_landing(tx, now)?;
             tx.execute("DELETE FROM kv WHERE key = ?1", [&pending_intent_key])?;
@@ -1822,6 +1791,22 @@ pub(crate) fn apply_undo_goal(
             reason,
         }),
     }
+}
+
+/// Hold the card of an undone merge for the person (`human_undo`, no strike). The tests an
+/// end-to-end card had pinned went with its merge, so the pin goes too: a card still pinned
+/// merges the same tests again without a worker, and refuses any new ones. Its ref stays until
+/// the next pin replaces it.
+fn hold_undone(tx: &orch_store::Transaction<'_>, card: &str, now: f64) -> Result<(), StoreError> {
+    tx.execute(
+        "UPDATE cards \
+         SET state = 'held', hold_kind = 'human_undo', hold_reason = 'human_undo', \
+             hold_fingerprint = NULL, hold_facts = NULL, \
+             acceptance_ref = NULL, acceptance_hashes = '[]', updated_at = ?1 \
+         WHERE id = ?2",
+        (now, card),
+    )?;
+    Ok(())
 }
 
 fn clear_pending_goal_undo(conn: &mut Connection, key: &str) -> Result<(), UndoError> {

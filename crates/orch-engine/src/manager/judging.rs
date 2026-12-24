@@ -723,6 +723,7 @@ impl Engine<'_> {
             acceptance_paths: &rules::test_card_paths(c, cards),
             lock: Some(LOCK),
         };
+        self.drop_orphan_pins(std::slice::from_ref(c));
         match acceptance::pin(self.git, &input) {
             Ok(pin) => write(self.conn, |tx| {
                 work::set_acceptance(tx, &c.id, &pin.git_ref, &pin.hashes_record(), now)?;

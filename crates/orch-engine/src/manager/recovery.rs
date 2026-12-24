@@ -176,9 +176,9 @@ impl Engine<'_> {
         Ok(self.drop_orphan_pins(&cards) || progress)
     }
 
-    /// A crash between creating a test ref and recording it can prevent all
-    /// later pins of this card. Never delete a recorded or replaced pin.
-    fn drop_orphan_pins(&self, cards: &[Card]) -> bool {
+    /// A crash between creating a test ref and recording it, or an undone merge, can prevent
+    /// all later pins of this card. Never delete a recorded or replaced pin.
+    pub(super) fn drop_orphan_pins(&self, cards: &[Card]) -> bool {
         let mut refs = cards
             .iter()
             .filter(|c| {

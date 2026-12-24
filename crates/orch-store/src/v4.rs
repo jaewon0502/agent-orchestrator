@@ -189,6 +189,25 @@ pub fn set_goal_phase(
     Ok(n > 0)
 }
 
+/// Let a finished goal go on (DESIGN.md §25.0): `active` and `running` again, without the unread
+/// completion briefings of what it had made. The next one comes when it is done again. Any
+/// other goal stays as it is.
+pub fn reopen_goal(tx: &Transaction<'_>, goal_id: &str, now: f64) -> Result<(), StoreError> {
+    let n = tx.execute(
+        "UPDATE goals SET state = 'active', phase = 'running', updated_at = ? \
+         WHERE id = ? AND (state = 'done' OR phase IN ('briefing', 'landed'))",
+        params![now, goal_id],
+    )?;
+    if n > 0 {
+        tx.execute(
+            "UPDATE briefings SET read_at = ? \
+             WHERE goal_id = ? AND scope = 'goal_done' AND read_at IS NULL",
+            params![now, goal_id],
+        )?;
+    }
+    Ok(())
+}
+
 /// Update the V4 choice columns on a `goals` row.
 pub fn update_goal_v4_meta(
     tx: &Transaction<'_>,

@@ -631,6 +631,7 @@ pub fn accept_replan(
         let _ = work::unhold_card(tx, card_id, Some("cancelled"), now)?;
         // §25.5 U54: preserve the original lineage's strike history when accepting a replan.
         clear_lineage_hold_preserving_strikes(tx, &card.lineage_id, now)?;
+        reopen_goal(tx, &card.goal_id, now)?;
         emit_unheld(
             tx,
             &card,
@@ -994,6 +995,7 @@ pub fn complete_workspace_fix_with_tree(
         )?;
         tx.execute("DELETE FROM card_retry WHERE card_id = ?1", [&card.id])?;
         release_lineage_if_clear(tx, &card.lineage_id, now)?;
+        reopen_goal(tx, &card.goal_id, now)?;
         emit_unheld(
             tx,
             &card,
@@ -1174,6 +1176,7 @@ fn release_for_retry(
         now,
     )?;
     work::save_card_retry(tx, &card.id, &work::CardRetry::default(), now)?;
+    reopen_goal(tx, &card.goal_id, now)?;
     if read::kv_get(tx, &format!("card:{}:hold_lineages", card.id))?.is_some() {
         kv_set(
             tx,
@@ -1414,6 +1417,15 @@ fn release_lineage_if_clear(
     if remaining_held == 0 {
         work::unhold_lineage(tx, lineage_id, now)?;
         work::reset_strikes(tx, lineage_id, now)?;
+    }
+    Ok(())
+}
+
+/// A card that goes on needs its goal: one undone after the goal was done (§25.6) would wait
+/// for ever otherwise.
+fn reopen_goal(tx: &Transaction<'_>, goal_id: &str, now: f64) -> Result<(), StoreError> {
+    if orch_store::user_version(tx)? >= 4 {
+        orch_store::v4::reopen_goal(tx, goal_id, now)?;
     }
     Ok(())
 }
@@ -1949,6 +1961,71 @@ mod tests {
         assert_eq!(card.state, "held");
         let attempts = read::list_attempts_for_card(&conn, "C00014").unwrap();
         assert_eq!(attempts.len(), 1);
+    }
+
+    #[test]
+    fn a_card_undone_after_its_goal_was_done_takes_the_goal_along_when_it_goes_on() {
+        let landed = |conn: &mut Connection| {
+            orch_store::write(conn, |tx| {
+                work::set_goal_state(tx, "G1", "done", NOW - 5.0)?;
+                orch_store::v4::set_goal_phase(tx, "G1", "landed", NOW - 5.0)?;
+                orch_store::v4::insert_briefing(
+                    tx,
+                    &orch_store::v4::BriefingRow {
+                        id: "B1".into(),
+                        scope: "goal_done".into(),
+                        goal_id: Some("G1".into()),
+                        period_from: NOW - 100.0,
+                        period_to: NOW - 5.0,
+                        payload: json!({}),
+                        read_at: None,
+                        created_at: NOW - 5.0,
+                    },
+                )?;
+                tx.execute(
+                    "UPDATE cards SET hold_kind = 'human_undo', hold_reason = 'human_undo'",
+                    [],
+                )
+                .map_err(StoreError::from)
+            })
+            .unwrap();
+        };
+        let goal = |conn: &Connection| {
+            let state = read::get_goal(conn, "G1").unwrap().unwrap().state;
+            let meta = orch_store::v4::get_goal_v4_meta(conn, "G1").unwrap();
+            let unread = orch_store::v4::count_unread_briefings(conn).unwrap();
+            (state, meta.unwrap().phase, unread)
+        };
+        // Its briefing told of the work as it was before the undo.
+        let running = ("active".to_owned(), "running".to_owned(), 0);
+        let done = ("done".to_owned(), "landed".to_owned(), 1);
+
+        let (_d1, mut hinted) = setup_held_db();
+        landed(&mut hinted);
+        retry_with_hint(&mut hinted, "C00014", "keep the old name", NOW).unwrap();
+        assert_eq!(goal(&hinted), running);
+
+        let (_d2, mut fixed) = setup_held_db();
+        landed(&mut fixed);
+        let source = WorkspaceSource {
+            base_sha: Some("1111111111111111111111111111111111111111"),
+            start_tree: Some("4b825dc642cb6eb9a060e54bf8d69288fbee4904"),
+            ..WorkspaceSource::default()
+        };
+        record_workspace_opened_with_tree(&mut fixed, "C00014", "/tmp/ws/C00014", &source, NOW)
+            .unwrap();
+        let tree = "2222222222222222222222222222222222222222";
+        let failed = ["verification_failed".to_owned()];
+        complete_workspace_fix_with_tree(&mut fixed, "C00014", tree, &[], &failed, NOW).unwrap();
+        assert_eq!(goal(&fixed), done);
+        complete_workspace_fix_with_tree(&mut fixed, "C00014", tree, &[], &[], NOW).unwrap();
+        assert_eq!(goal(&fixed), running);
+
+        // Without the card the goal is as done as it was.
+        let (_d3, mut skipped) = setup_held_db();
+        landed(&mut skipped);
+        skip_card(&mut skipped, "C00014", NOW).unwrap();
+        assert_eq!(goal(&skipped), done);
     }
 
     #[test]
