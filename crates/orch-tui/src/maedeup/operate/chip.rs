@@ -78,6 +78,17 @@ impl Folded {
         }
         moved
     }
+
+    /// The part of the input behind a part that is drawn. A label that is touched stands for its
+    /// whole paste.
+    pub fn behind(&self, shown: Range<usize>) -> Range<usize> {
+        let mut pairs = self.labels.iter().zip(&self.sources);
+        let within = |label: &Range<usize>| label.start < shown.start && shown.start < label.end;
+        let start = pairs
+            .find(|((label, _), _)| within(label))
+            .map_or_else(|| self.source(shown.start), |(_, source)| source.start);
+        start..self.source(shown.end)
+    }
 }
 
 impl Operate {

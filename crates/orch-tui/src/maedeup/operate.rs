@@ -774,7 +774,7 @@ impl Operate {
 
     fn go_on(&mut self, now: Instant) {
         self.forget_interrupt(now);
-        self.follow_mouse_setting();
+        self.follow_mouse_setting(now);
         if self.alias == Some(true) && self.notice.is_none() && self.sent.is_none() {
             self.alias = Some(false);
             self.tell(T::AliasHint);

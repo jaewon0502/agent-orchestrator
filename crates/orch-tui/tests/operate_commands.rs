@@ -10,7 +10,7 @@ use orch_contract::ActionParams as P;
 use orch_tui::{i18n::ScreenText as T, interaction::terminal::CopyRoute};
 use rig::*;
 use serde_json::{Value, json};
-use std::{cell::RefCell, io, rc::Rc};
+use std::{cell::RefCell, io, rc::Rc, time::Duration};
 
 fn ctrl(r: &mut Rig, c: char) {
     assert!(!r.event(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)));
@@ -327,4 +327,62 @@ fn pause_from_the_command_search_works_on_the_page_of_a_goal_too() {
         assert_eq!(r.screen.open_goal(), Some(goal.as_str()));
         assert!(matches!(&r.sent()[0].params, P::Pause { scope, .. } if scope == "all"));
     }
+}
+
+#[test]
+fn a_copy_of_the_input_holds_the_pasted_text_and_not_its_label() {
+    let mut r = Rig::home(&scenario("s0_empty_folder"));
+    let copied = Rc::new(RefCell::new(String::new()));
+    let seen = Rc::clone(&copied);
+    r.screen.set_copier(move |text| {
+        seen.replace(text.to_owned());
+        CopyRoute::Osc52
+    });
+    r.key('/');
+    words(&mut r, "앞 ");
+    let long = "첫 줄\n둘째 줄\n셋째 줄";
+    paste(&mut r, long);
+    words(&mut r, " 끝");
+    let (x, y) = find(&mut r, "앞 [");
+    let end = find(&mut r, "] 끝").0;
+    // The whole text, then a part that starts within the label.
+    for (from, to, text) in [
+        (x, end + 4, format!("앞 {long} 끝")),
+        (x + 8, end + 4, format!("{long} 끝")),
+        (x, x + 8, format!("앞 {long}")),
+    ] {
+        r.now += Duration::from_secs(1);
+        point(&mut r, K::Down(MouseButton::Left), from, y);
+        point(&mut r, K::Drag(MouseButton::Left), to, y);
+        point(&mut r, K::Up(MouseButton::Left), to, y);
+        r.draw();
+        ctrl(&mut r, 'c');
+        assert_eq!(r.screen.notice(), Some(T::Copied), "{}", r.draw());
+        assert_eq!(*copied.borrow(), text);
+        r.press(KeyCode::Esc);
+    }
+}
+
+#[test]
+fn a_setting_that_could_not_be_read_is_asked_for_again() {
+    let mut data = scenario("settings_default");
+    data["script"] = json!([]);
+    let rows = data["queries"]["settings"]["rows"].as_array_mut();
+    let mut rows = rows.unwrap().iter_mut();
+    rows.find(|r| r["key"] == "ui.mouse").unwrap()["value"] = json!(false);
+    let mut r = Rig::home(&data);
+    let unreadable = |r: &Rig| {
+        let mut answers = r.wire.answers.lock().unwrap();
+        answers.insert("settings".into(), Value::Null);
+    };
+    unreadable(&r);
+    r.screen.ask_mouse_setting();
+    for _ in 0..5 {
+        r.settle();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // Nothing is known yet, so the mouse stays as it was.
+    assert!(r.screen.mouse_on());
+    r.wire.answers.lock().unwrap().clear();
+    r.until("the setting", |r| !r.screen.mouse_on());
 }

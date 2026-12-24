@@ -1,6 +1,6 @@
 //! The mouse on the operating screen (DESIGN.md §26.13, §26.9). It selects and scrolls, and never
 //! runs an action. A double click takes the whole text of a page for `Ctrl+C`.
-use super::{Link, Notice, Operate, T, chip::Folded, mapping::word};
+use super::{Link, Notice, Operate, RETRY, T, chip::Folded, mapping::word};
 use crate::{
     input::Focus,
     interaction::{
@@ -26,6 +26,8 @@ use std::{
 pub(super) enum Choice {
     /// Nobody yet.
     Open,
+    /// The answer could not be read. Ask again then.
+    Later(Instant),
     Asked(Receiver<Result<Value, LinkError>>),
     #[default]
     Made,
@@ -80,11 +82,12 @@ impl Operate {
         });
     }
 
-    /// Ask the engine once for the setting `ui.mouse`.
-    pub(super) fn follow_mouse_setting(&mut self) {
+    /// Ask the engine for the setting `ui.mouse`, until it has answered once.
+    pub(super) fn follow_mouse_setting(&mut self, now: Instant) {
         match &self.mouse_choice {
             Choice::Made => {}
-            Choice::Open => {
+            Choice::Later(at) if now < *at => {}
+            Choice::Open | Choice::Later(_) => {
                 if let Link::Live(watch) = &self.link
                     && let Ok(answer) = watch.query("settings", json!({}))
                 {
@@ -97,8 +100,11 @@ impl Operate {
                     Ok(Ok(value)) => serde_json::from_value::<SettingsView>(value).ok(),
                     _ => None,
                 };
-                let rows = answer.map(|view| view.rows).unwrap_or_default();
-                let row = rows.iter().find(|r| r.key == SettingKey::UiMouse);
+                let Some(view) = answer else {
+                    self.mouse_choice = Choice::Later(now + RETRY);
+                    return;
+                };
+                let row = view.rows.iter().find(|r| r.key == SettingKey::UiMouse);
                 self.mouse_on = row.is_none_or(|r| r.value != Scalar::Bool(false));
                 self.mouse_choice = Choice::Made;
             }
@@ -163,12 +169,22 @@ impl Operate {
 
     /// `Ctrl+C` on a selection. False without one.
     pub(super) fn copy_selection(&mut self) -> bool {
-        let Some(text) = self.mouse.get_mut().selected().map(paste::plain) else {
+        let locale = self.locale();
+        let mouse = self.mouse.get_mut();
+        let picked = match (mouse.selection(), self.draft.get_mut()) {
+            // The input draws a long paste as a label, and the person wants the text behind it.
+            (Some((Focus::Input, shown)), Some(draft)) => {
+                let behind = Folded::new(locale, &draft.editor).behind(shown);
+                draft.editor.text().get(behind)
+            }
+            _ => mouse.selected(),
+        };
+        let Some(text) = picked.map(paste::plain) else {
             return false;
         };
         let copied = (self.copier)(&text) != CopyRoute::Manual;
         let n = text.chars().count().to_string();
-        let detail = T::CopiedChars.fill(self.locale(), &[("n", &n)]);
+        let detail = T::CopiedChars.fill(locale, &[("n", &n)]);
         self.notice = Some(if copied {
             Notice {
                 text: T::Copied,
