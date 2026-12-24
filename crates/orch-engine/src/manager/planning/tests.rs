@@ -2993,6 +2993,11 @@ fn the_step_that_runs_says_since_when_and_how_long_it_took_before() -> Test {
         settle(&mut resident);
         assert_eq!(room.phase(), GoalPhase::Questioning);
         assert_eq!(running(&resident), None, "it waits for the person");
+        // §25.1: until there is a design, the first guess and what it came from.
+        let guess = |snap: orch_contract::Snapshot| snap.phase0[0].playbook_guess.clone();
+        let first = guess(resident.shown().ok_or("no screens")?).ok_or("no guess")?;
+        assert_eq!(first.playbook, orch_contract::PlaybookKind::Feature);
+        assert_eq!(first.reason.key, MessageKey::PlaybookSignalNone);
 
         let model: String = db.query_row(
             "SELECT model_key FROM duration_stats WHERE stage = 'questions'",
@@ -3013,6 +3018,7 @@ fn the_step_that_runs_says_since_when_and_how_long_it_took_before() -> Test {
         assert_eq!(running(&resident), Some((50.0, Some(writing))));
         script.say(&design("Notes"));
         settle(&mut resident);
+        assert_eq!(guess(resident.shown().ok_or("no screens")?), None);
     }
     room.confirm();
     let mut measure = || None;
