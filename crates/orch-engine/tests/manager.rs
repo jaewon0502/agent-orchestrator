@@ -356,6 +356,52 @@ fn a_queued_dependent_of_a_skipped_undone_card_is_held_for_a_person() {
     );
 }
 
+/// Tests ride to main with their build. When the person skips the only build, its pinned test
+/// card ends with it, and the goal finishes. A card that waited for the pin goes on first.
+#[test]
+fn a_pinned_test_card_ends_when_its_only_build_is_skipped() {
+    const OTHER: &str = "C00003";
+    let mut test = CardSpec::new(CARD, CardKind::Test, "Test notes", "Write the test");
+    test.owns_paths.push("tests/**".into());
+    let mut build = CardSpec::new(SIBLING, CardKind::Build, "Notes", "Write the notes");
+    build.owns_paths.push("notes.txt".into());
+    build.acceptance = Some(Acceptance {
+        card: CARD.into(),
+        paths: vec!["tests/**".into()],
+        test_ids: vec!["test_notes".into()],
+    });
+    let mut other = chore(OTHER);
+    other.depends_on = vec![CARD.into()];
+    let mut f = Fixture::with_cards(&[(CARD, test), (SIBLING, build), (OTHER, other)]);
+    f.conn
+        .execute_batch(&format!(
+            "UPDATE cards SET state='pinned', acceptance_ref='refs/orch/acceptance/{CARD}'
+                 WHERE id='{CARD}';
+             UPDATE cards SET state='held', hold_kind='card_problem'
+                 WHERE id IN ('{SIBLING}', '{OTHER}');"
+        ))
+        .unwrap();
+    let states = |f: &Fixture| {
+        let card = |id| read::get_card(&f.conn, id).unwrap().unwrap().state;
+        let goal = read::get_goal(&f.conn, "G1").unwrap().unwrap();
+        (card(CARD), card(OTHER), goal.state)
+    };
+    orch_engine::hold_actions::skip_card(&mut f.conn, SIBLING, Fixed.now()).unwrap();
+    f.engine().tick().unwrap();
+    assert_eq!(
+        states(&f),
+        ("pinned".into(), "held".into(), "active".into())
+    );
+
+    let ended = format!("UPDATE cards SET state='merged', hold_kind=NULL WHERE id='{OTHER}'");
+    f.conn.execute(&ended, []).unwrap();
+    f.engine().tick().unwrap();
+    assert_eq!(
+        states(&f),
+        ("cancelled".into(), "merged".into(), "done".into())
+    );
+}
+
 #[test]
 fn blocked_without_a_change_skips_checks_and_judgment() {
     for same_tree in [false, true] {

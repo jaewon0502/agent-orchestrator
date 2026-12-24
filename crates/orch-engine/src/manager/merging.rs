@@ -923,10 +923,17 @@ impl Engine<'_> {
                 }
             } else {
                 let builds = rules::build_cards_of(c, &cards);
-                if !builds.is_empty() && builds.iter().all(|b| b.state == CardState::Merged) {
+                let end = if builds.iter().any(|b| b.state != CardState::Merged) {
+                    None
+                } else if !builds.is_empty() {
+                    Some("merged")
+                } else {
+                    dropped_with_its_builds(c, &cards).then_some("cancelled")
+                };
+                if let Some(end) = end {
                     write(self.conn, |tx| {
                         work::save_card_retry(tx, &c.id, &work::CardRetry::default(), now)?;
-                        state(tx, c, "merged", now)
+                        state(tx, c, end, now)
                     })?;
                     changed = true;
                 }
@@ -1031,6 +1038,17 @@ impl Engine<'_> {
         }
         Ok(changed)
     }
+}
+
+/// Whether every build of a pinned test card was dropped: its tests ride to main with a build,
+/// so they never get there, and the card would keep its goal open for good. While another card
+/// that waited for the pin goes on, it stays.
+fn dropped_with_its_builds(test: &Card, cards: &[Card]) -> bool {
+    !rules::red_check_builds(test, cards).is_empty()
+        && !cards.iter().any(|c| {
+            c.spec.depends_on.contains(&test.id)
+                && !matches!(c.state, CardState::Merged | CardState::Cancelled)
+        })
 }
 
 /// Finished Screen 0 goals of `repo` whose phase is still `running`, i.e. without a
