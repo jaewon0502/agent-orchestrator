@@ -2614,6 +2614,7 @@ pub fn open(
         move || ForegroundWatch::connect_beside(&socket),
         options,
         Some(observer),
+        |_| {},
     )
 }
 
@@ -2624,14 +2625,16 @@ pub fn run(
     options: Options,
     observer: Option<super::live::Observer>,
 ) -> io::Result<Option<ExitChoice>> {
-    run_in(None, connect, options, observer)
+    run_in(None, connect, options, observer, |_| {})
 }
 
+/// `turn` runs before each frame. Tests take the terminal away there.
 fn run_in(
     state_dir: Option<PathBuf>,
     connect: impl Fn() -> Result<ForegroundWatch, LinkError> + Send + Sync + 'static,
     options: Options,
     observer: Option<super::live::Observer>,
+    mut turn: impl FnMut(&mut Operate),
 ) -> io::Result<Option<ExitChoice>> {
     use super::terminal::{Saved, blank};
     use crate::interaction::terminal::Terminal as Modes;
@@ -2660,6 +2663,7 @@ fn run_in(
     loop {
         let now = Instant::now();
         screen.update(now);
+        turn(&mut screen);
         if screen.left().is_some() {
             break;
         }
@@ -2716,7 +2720,8 @@ fn run_in(
         }
         still &= animated == screen.home.preferences().animate;
     }
-    modes.restore()?;
+    // The terminal may be gone. The settings and the way the person left hold all the same.
+    let _ = modes.restore();
     let mut prefs = screen.home.preferences();
     if still {
         prefs.animate = saved.initial.animate;

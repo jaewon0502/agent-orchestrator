@@ -860,3 +860,129 @@ fn a_long_reason_is_shown_to_its_end_after_a_goals_name() {
         assert!(shown.contains("END"), "{about} {home}: {shown}");
     }
 }
+
+/// How the screen ends once its terminal is gone, in a process of its own.
+#[cfg(unix)]
+mod lost_terminal {
+    use super::*;
+    use crate::maedeup::terminal::tests::{
+        DONE, FAILED, HIDE, READY, at_a_terminal, end, gone, read_to, signal,
+    };
+    use std::{env, fs, path::PathBuf, process::exit};
+
+    const CHILD: &str = "ORCH_TEST_OPERATE";
+    const CLOSED: &str = "ORCH_TEST_CLOSED";
+
+    /// Leaves a file once the connection is closed in order.
+    struct Watched(Client, PathBuf);
+
+    impl Drop for Watched {
+        fn drop(&mut self) {
+            fs::write(&self.1, "").unwrap();
+        }
+    }
+
+    impl EngineClient for Watched {
+        fn hello(&mut self) -> Result<String, ClientError> {
+            self.0.hello()
+        }
+        fn snapshot(&mut self) -> Result<Snapshot, ClientError> {
+            self.0.snapshot()
+        }
+        fn events(&mut self, seq: i64) -> Result<Vec<UxEvent>, ClientError> {
+            self.0.events(seq)
+        }
+        fn act(&mut self, request: &ActionRequest) -> Result<ActionResponse, ClientError> {
+            self.0.act(request)
+        }
+        fn query(&mut self, name: &str, args: &Value) -> Result<Value, ClientError> {
+            self.0.query(name, args)
+        }
+    }
+
+    #[test]
+    fn child_with_the_screen() {
+        let Ok(what) = env::var(CHILD) else {
+            return;
+        };
+        let closed = PathBuf::from(env::var_os(CLOSED).unwrap());
+        let rig = Rig::start(MockEngine::load("home_running").unwrap(), page::module);
+        let engine = Arc::clone(&rig.engine);
+        let connect = move || {
+            let client = Client(Arc::clone(&engine), LinkAccess::Operate { leased: false });
+            let client = Watched(client, closed.clone());
+            let mut link = EngineLink::new(client).with_access(|c| c.0.1);
+            link.connect()?;
+            link.watch_foreground(|_| Ok(()))
+        };
+        let mut drawn = false;
+        let ended = run_in(None, connect, Options::default(), None, |screen| {
+            // The first turn has no frame yet, and only a connected screen has one to close.
+            if !std::mem::replace(&mut drawn, screen.frame.is_some()) || what == "view" {
+                return;
+            }
+            let mut prefs = screen.home.preferences();
+            prefs.animate = !prefs.animate;
+            screen.home.set_preferences(prefs);
+            gone();
+            match what.as_str() {
+                "draw" => {}
+                "close" => screen.left = Some(ExitChoice::Background),
+                "panic" => panic!("simulated panic"),
+                _ => unreachable!("{what}"),
+            }
+        });
+        exit(match ended {
+            Ok(Some(ExitChoice::Background)) => DONE,
+            Ok(_) => 1,
+            Err(_) => FAILED,
+        });
+    }
+
+    fn start(what: &str) -> (std::process::Child, fs::File, tempfile::TempDir) {
+        let home = tempfile::tempdir().unwrap();
+        let closed = home.path().join("closed");
+        let vars = [
+            (CHILD, what),
+            (CLOSED, closed.to_str().unwrap()),
+            ("HOME", home.path().to_str().unwrap()),
+        ];
+        let test = "maedeup::operate::tests::lost_terminal::child_with_the_screen";
+        let (child, terminal) = at_a_terminal(test, &vars, HIDE);
+        (child, terminal, home)
+    }
+
+    /// The connection sends an accepted stop before it closes, and the display settings are kept.
+    #[test]
+    fn a_lost_terminal_costs_the_screen_nothing_that_it_does_at_its_end() {
+        // What ended it, its exit code, and whether it closed the connection and saved.
+        let ends = [
+            ("draw", FAILED, true, false),
+            ("close", DONE, true, true),
+            // A test program ends with 101 after a panic, as `main` does.
+            ("panic", 101, true, false),
+        ];
+        let ended = ends.map(|(what, ..)| {
+            let (child, mut terminal, home) = start(what);
+            read_to(&mut terminal, READY);
+            drop(terminal);
+            let ended = end(child).expect(what);
+            let has = |name: &str| home.path().join(name).exists();
+            let saved = has(".config/agent-orchestrator/maedeup.json");
+            (what, ended.code(), has("closed"), saved)
+        });
+        let want = ends.map(|(what, code, closed, saved)| (what, Some(code), closed, saved));
+        assert_eq!(ended, want);
+    }
+
+    #[test]
+    fn a_closed_terminal_ends_the_screen_by_its_signal() {
+        let (child, mut terminal, _home) = start("view");
+        // The first frame was up, and the screen asks for input before the next.
+        read_to(&mut terminal, HIDE);
+        drop(terminal);
+        signal(&child, "HUP");
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(end(child).expect("still open").signal(), Some(1));
+    }
+}
