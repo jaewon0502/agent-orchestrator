@@ -457,14 +457,49 @@ pub fn generate_goal_done_briefing(
     Ok(Some(briefing))
 }
 
-/// Generate and persist a minimal 2-alpha `away` recovery [`Briefing`] covering merges, holds,
-/// and M1 previews produced since `since_at`. Returns `Ok(None)` if nothing noteworthy happened
-/// during `[since_at, now]`.
+/// Generate and persist the `away` [`Briefing`] of what happened since `since_at` (§26.6):
+/// merges, holds, landings, M1 previews and what the M1 evidence found. Returns `Ok(None)` if
+/// nothing noteworthy happened during `[since_at, now]`.
 ///
 /// # Errors
 /// Returns [`StoreError::Invalid`] on invalid timestamps or schema < 4, or propagates SQLite errors.
 pub fn generate_away_briefing(
     conn: &mut Connection,
+    since_at: f64,
+    verify_share_target: f64,
+    now: f64,
+) -> Result<Option<Briefing>, StoreError> {
+    generate_since(
+        conn,
+        BriefingScope::Away,
+        since_at,
+        verify_share_target,
+        now,
+    )
+}
+
+/// As [`generate_away_briefing`] after a longer time, with the goals left for today (§26.6).
+///
+/// # Errors
+/// As [`generate_away_briefing`].
+pub fn generate_morning_briefing(
+    conn: &mut Connection,
+    since_at: f64,
+    verify_share_target: f64,
+    now: f64,
+) -> Result<Option<Briefing>, StoreError> {
+    generate_since(
+        conn,
+        BriefingScope::Morning,
+        since_at,
+        verify_share_target,
+        now,
+    )
+}
+
+fn generate_since(
+    conn: &mut Connection,
+    scope: BriefingScope,
     since_at: f64,
     verify_share_target: f64,
     now: f64,
@@ -532,12 +567,14 @@ pub fn generate_away_briefing(
         }
     }
 
+    items.extend(facts::landed(conn, since_at, now)?);
     let goals = read::list_goals(conn, None, Some(&["active"]))?;
     let mut featured_proof: Option<ProofBundle> = None;
     for goal in &goals {
-        if let Some(m1) = load_bundle(conn, ProofSelector::Goal(&goal.id, Some(Milestone::M1)))?
-            && m1.created_at >= since_at
-            && m1.created_at <= now
+        let m1 = load_bundle(conn, ProofSelector::Goal(&goal.id, Some(Milestone::M1)))?
+            .filter(|m1| m1.created_at >= since_at && m1.created_at <= now);
+        items.extend(m1.as_ref().and_then(facts::proof_found));
+        if let Some(m1) = m1
             && m1.card_id.is_none()
             && !m1.artifacts.is_empty()
             && !bundle_has_required_failure(&m1)
@@ -558,6 +595,10 @@ pub fn generate_away_briefing(
         }
     }
 
+    if scope == BriefingScope::Morning {
+        items.extend(facts::goals_left(&goals, &cards));
+    }
+
     if merges == 0 && holds_new == 0 && items.is_empty() {
         return Ok(None);
     }
@@ -573,7 +614,7 @@ pub fn generate_away_briefing(
         let briefing_id = next_briefing_id(tx)?;
         let b = Briefing {
             briefing_id: briefing_id.clone(),
-            scope: BriefingScope::Away,
+            scope,
             goal_id: None,
             period_from: since_at,
             period_to: now,
@@ -606,12 +647,12 @@ pub fn generate_away_briefing(
             judge_notes: None,
         };
         let payload = serde_json::to_value(&b)
-            .map_err(|_| StoreError::Invalid("failed to serialize away briefing"))?;
+            .map_err(|_| StoreError::Invalid("failed to serialize the briefing"))?;
         v4::insert_briefing(
             tx,
             &v4::BriefingRow {
                 id: briefing_id,
-                scope: BriefingScope::Away.as_str().to_owned(),
+                scope: scope.as_str().to_owned(),
                 goal_id: None,
                 period_from: since_at,
                 period_to: now,
@@ -1028,9 +1069,13 @@ mod tests {
             v4::get_goal_v4_meta(&conn, "G3").unwrap().unwrap().phase,
             "running"
         );
+        let kinds = |b: Option<Briefing>| -> Vec<BriefItemKind> {
+            b.map_or_else(Vec::new, |b| b.items.into_iter().map(|i| i.kind).collect())
+        };
         let away_fail = generate_away_briefing(&mut conn, NOW - 30.0, 0.7, NOW).unwrap();
-        assert!(
-            away_fail.is_none(),
+        assert_eq!(
+            kinds(away_fail),
+            [BriefItemKind::Todo(TodoKind::ProofFailed)],
             "failed required M1 proof must not emit M1Preview"
         );
 
@@ -1041,10 +1086,10 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        assert!(
-            generate_away_briefing(&mut conn, NOW - 15.0, 0.7, NOW + 1.0)
-                .unwrap()
-                .is_none()
+        let away_flaky = generate_away_briefing(&mut conn, NOW - 15.0, 0.7, NOW + 1.0).unwrap();
+        assert_eq!(
+            kinds(away_flaky),
+            [BriefItemKind::Todo(TodoKind::ProofFailed)]
         );
 
         // 3. Passing required + failing optional -> allowed for both M1Preview and goal_done.

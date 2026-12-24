@@ -4,9 +4,13 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use orch_contract::ids::Kind;
 use orch_contract::{
-    CliBlock, LimitDelta, ModelUsage, OutputBlock, ProofKind, ProofPath, TrustedBase,
+    BriefItem, BriefItemKind, CliBlock, LimitDelta, MessageKey, MessageRef, ModelUsage,
+    OutputBlock, ProofArtifact, ProofBundle, ProofKind, ProofPath, Scalar, TargetRef, TextOrigin,
+    TodoKind, TrustedBase,
 };
+use orch_store::read::{CardRow, GoalRow};
 use orch_store::{Connection, StoreError, read, v4};
 use serde_json::Value;
 
@@ -251,6 +255,106 @@ pub(super) fn work(
         })
         .collect::<Result<_, StoreError>>()?;
     Ok((models(&runs, &offerings), limits))
+}
+
+fn item(
+    kind: BriefItemKind,
+    goal_id: &str,
+    key: MessageKey,
+    args: &[(&str, Scalar)],
+) -> Option<BriefItem> {
+    Some(BriefItem {
+        kind,
+        target: Some(TargetRef::new(Kind::Goal, goal_id).ok()?),
+        message: MessageRef {
+            key,
+            args: args
+                .iter()
+                .map(|(name, value)| ((*name).to_owned(), value.clone()))
+                .collect(),
+            text_args: BTreeMap::new(),
+        },
+    })
+}
+
+fn count(n: usize) -> Scalar {
+    Scalar::Int(i64::try_from(n).unwrap_or(i64::MAX))
+}
+
+/// The goals that reached the person's repository in the period.
+pub(super) fn landed(conn: &Connection, from: f64, to: f64) -> Result<Vec<BriefItem>, StoreError> {
+    let mut out = Vec::new();
+    for (goal_id, landings) in v4::list_landings_of_goals(conn, |_| true)? {
+        // What came last is where the goal is now: one that was undone again is no news.
+        let Some(last) = landings.last().filter(|l| {
+            l.state == "landed"
+                && l.undo_of_merge_id.is_none()
+                && l.updated_at >= from
+                && l.updated_at <= to
+        }) else {
+            continue;
+        };
+        let kind = BriefItemKind::Other("landed".to_owned());
+        let goal = ("goal_id", Scalar::Str(goal_id.clone()));
+        let told = if last.target == "main" {
+            let mut told = item(kind, &goal_id, MessageKey::BriefItemLandedMain, &[goal]);
+            if let Some(told) = &mut told {
+                let branch = crate::uxview::shown(&last.branch, TextOrigin::Engine);
+                told.message.text_args.insert("branch".to_owned(), branch);
+            }
+            told
+        } else {
+            let to = ("ref", Scalar::Str(last.branch.clone()));
+            item(kind, &goal_id, MessageKey::BriefItemLanded, &[goal, to])
+        };
+        out.extend(told.map(|told| (last.updated_at, told)));
+    }
+    out.sort_by(|a, b| a.0.total_cmp(&b.0));
+    Ok(out.into_iter().map(|(_, told)| told).collect())
+}
+
+/// What the evidence of a goal found wrong; `None` when all of it holds.
+pub(super) fn proof_found(bundle: &ProofBundle) -> Option<BriefItem> {
+    let of = |wrong: &dyn Fn(&ProofArtifact) -> bool| {
+        bundle.artifacts.iter().filter(|a| wrong(a)).count()
+    };
+    let found = [
+        ("failed", of(&|a| a.status == "fail" && !a.flaky)),
+        ("flaky", of(&|a| a.flaky)),
+        ("not_run", of(&|a| a.status == "skipped")),
+        ("unexercised", bundle.unexercised_transitions.len()),
+    ];
+    if found.iter().all(|(_, n)| *n == 0) {
+        return None;
+    }
+    item(
+        BriefItemKind::Todo(TodoKind::ProofFailed),
+        &bundle.goal_id,
+        MessageKey::BriefItemProofFailed,
+        &found.map(|(name, n)| (name, count(n))),
+    )
+}
+
+/// The open goals with work left, and how much.
+pub(super) fn goals_left(goals: &[GoalRow], cards: &[CardRow]) -> Vec<BriefItem> {
+    goals
+        .iter()
+        .filter_map(|goal| {
+            let left = cards
+                .iter()
+                .filter(|c| c.goal_id == goal.id)
+                .filter(|c| !matches!(c.state.as_str(), "merged" | "cancelled"))
+                .count();
+            (left > 0).then(|| {
+                item(
+                    BriefItemKind::Other("goal_open".to_owned()),
+                    &goal.id,
+                    MessageKey::BriefItemGoalOpen,
+                    &[("cards_left", count(left))],
+                )
+            })?
+        })
+        .collect()
 }
 
 /// What was paid beyond the subscriptions in the period; `None` when nothing was.
@@ -587,6 +691,48 @@ mod tests {
                 usage("gemini-pro", "google", (1, 1), false),
             ]
         );
+    }
+
+    #[test]
+    fn a_summary_names_the_goals_that_landed_and_the_ones_that_are_left() {
+        let (_dir, mut conn) = setup();
+        let summary = |conn: &mut Connection, from: f64| -> Vec<serde_json::Value> {
+            let made = crate::uxview::briefing::generate_morning_briefing(conn, from, 0.7, NOW);
+            let items = made.unwrap().map(|b| b.items).unwrap_or_default();
+            let named = items
+                .iter()
+                .filter(|i| matches!(i.kind, super::BriefItemKind::Other(_)));
+            named.map(|i| serde_json::to_value(i).unwrap()).collect()
+        };
+        let landing = |conn: &Connection, target: &str, at: f64, state: &str| {
+            conn.execute(
+                "INSERT INTO landings (goal_id, repo_id, target, branch, sha, state, created_at, \
+                     updated_at) VALUES ('G3', 'R1', ?1, 'orch/G3', 'abc', ?2, ?3, ?3)",
+                (target, state, at),
+            )
+            .unwrap();
+        };
+        // One card of the goal is merged, the other is not.
+        conn.execute("UPDATE cards SET state = 'ready' WHERE id = 'C00002'", [])
+            .unwrap();
+        landing(&conn, "branch", NOW - 50.0, "landed");
+        let told = summary(&mut conn, NOW - 60.0);
+        assert_eq!(told[0]["kind"], "landed");
+        assert_eq!(told[0]["message"]["key"], "brief.item.landed");
+        assert_eq!(told[0]["message"]["args"]["ref"], "orch/G3");
+        assert_eq!(told[1]["kind"], "goal_open");
+        assert_eq!(told[1]["message"]["args"]["cards_left"], 1);
+        assert_eq!(told.len(), 2);
+
+        // It landed before the person left.
+        assert_eq!(summary(&mut conn, NOW - 40.0).len(), 1);
+        landing(&conn, "main", NOW - 30.0, "landed");
+        let told = summary(&mut conn, NOW - 40.0);
+        assert_eq!(told[0]["message"]["key"], "brief.item.landed_main");
+        assert_eq!(told[0]["message"]["text_args"]["branch"]["text"], "orch/G3");
+        // The goal was undone meanwhile.
+        landing(&conn, "main", NOW - 20.0, "reverted");
+        assert_eq!(summary(&mut conn, NOW - 40.0).len(), 1);
     }
 
     #[test]

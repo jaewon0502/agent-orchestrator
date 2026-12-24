@@ -187,6 +187,11 @@ const CLIS_SOON: f64 = 600.0;
 
 /// Seconds a foreground manager without a screen or anything to do stays (§26.7).
 const UNWATCHED_END: f64 = 60.0;
+/// How often an open screen is noted, and after how long without one a summary is written
+/// (§26.6): the short one and the morning's.
+const SEEN_EVERY_S: f64 = 60.0;
+const AWAY_S: f64 = 1800.0;
+const MORNING_S: f64 = 6.0 * 3600.0;
 
 /// The guard of undo recovery before the human socket is bound: the state root, as the human
 /// board's own guard holds it, so recovery runs no git in a source repository inside it.
@@ -237,6 +242,8 @@ pub struct Resident<'a, P> {
     /// there, as landing does ([`source_guard`]): the human board's guard once
     /// [`Resident::serve_humans`] bound the socket.
     source_guard: FolderGuard,
+    /// When `ux:last_seen_at` was last written ([`Self::note_viewer`]).
+    seen_at: f64,
     /// The run mode the background jobs were last looked at in, and when to look again.
     jobs_seen: Option<(orch_contract::RunMode, f64)>,
     /// When to look next for a login that was lost or came back.
@@ -584,6 +591,7 @@ impl<'a, P: Pool> Resident<'a, P> {
             unwatched: false,
             undo_landing_retry_after,
             source_guard,
+            seen_at: 0.0,
             jobs_seen: None,
             logins_at: 0.0,
             clis_at: 0.0,
@@ -879,6 +887,55 @@ impl<'a, P: Pool> Resident<'a, P> {
     }
 
     fn sync_lease_state(&mut self, next: orch_contract::LeaseState) -> Result<bool> {
+        let told = self.note_viewer(next).unwrap_or_else(|why| {
+            eprintln!("summary: {why}");
+            false
+        });
+        Ok(self.follow_lease(next)? || told)
+    }
+
+    /// Keep when a screen was last open, and when one opens again write what happened meanwhile
+    /// (§26.6): after a lost lease or [`AWAY_S`], and after [`MORNING_S`] with the goals left.
+    fn note_viewer(&mut self, next: orch_contract::LeaseState) -> Result<bool> {
+        use crate::uxview::briefing;
+        use orch_contract::LeaseState::{Held, Lost, Released};
+        let Some(was) = self.humans.as_ref().map(|h| h.facts.lease) else {
+            return Ok(false);
+        };
+        let now = self.clock.now();
+        let left = was == Held && next == Released;
+        if next != Held && !left {
+            return Ok(false);
+        }
+        let came = next == Held && was != Held;
+        if !came && !left && now - self.seen_at < SEEN_EVERY_S {
+            return Ok(false);
+        }
+        self.seen_at = now;
+        let last = orch_store::v4::get_ux_last_seen_at(&self.conn)?;
+        orch_store::write(&mut self.conn, |tx| {
+            orch_store::v4::set_ux_last_seen_at(tx, now, now)
+        })?;
+        let Some(last) = last.filter(|last| came && *last < now) else {
+            return Ok(false);
+        };
+        let lost = was == Lost
+            || crate::control::pause_reason(&self.conn)?.as_deref()
+                == Some(crate::control::LEASE_LOST_PAUSE_REASON);
+        let away = now - last;
+        if (!lost && away <= AWAY_S) || orch_store::user_version(&self.conn)? < 4 {
+            return Ok(false);
+        }
+        let write = if away > MORNING_S {
+            briefing::generate_morning_briefing
+        } else {
+            briefing::generate_away_briefing
+        };
+        let share_target = crate::manager::apply::verify_share_target(&self.conn);
+        Ok(write(&mut self.conn, last, share_target, now)?.is_some())
+    }
+
+    fn follow_lease(&mut self, next: orch_contract::LeaseState) -> Result<bool> {
         let Some(humans) = self.humans.as_mut() else {
             return Ok(false);
         };
@@ -957,16 +1014,6 @@ impl<'a, P: Pool> Resident<'a, P> {
                 self.lease_loss_pause_pending = false;
                 humans.facts.lease = orch_contract::LeaseState::Lost;
                 humans.facts.restarted_goals.clear();
-                if wrote && orch_store::user_version(&self.conn).unwrap_or(0) >= 4 {
-                    let since_at = (now - 86_400.0).max(0.0);
-                    let share_target = crate::manager::apply::verify_share_target(&self.conn);
-                    let _ = crate::uxview::briefing::generate_away_briefing(
-                        &mut self.conn,
-                        since_at,
-                        share_target,
-                        now,
-                    );
-                }
                 Ok(wrote)
             }
             Err(err) => {
@@ -3447,30 +3494,103 @@ pub(super) mod tests {
                 apply::apply(&mut db, policy.path(), &plan.hash, 2.0)?;
             }
             // A new hold gives the briefing something to tell.
-            card(&mut db, "C00003", "held", 2.0)?;
+            card(&mut db, "C00003", "held", 20.0)?;
             let python = PathBuf::from("/usr/bin/python3");
             let mut measure = roomy;
-            let mut resident =
-                Resident::open(&paths, "R1", &python, Seats::default(), &mut measure, &At)?;
-            resident.serve_humans(ServerOptions::new(Arc::new(|_| {
-                crate::human::server::PeerContext::new(
-                    None,
-                    crate::peercheck::PeerVerdict {
-                        level: crate::peercheck::PeerLevel::Operate,
-                        reasons: Vec::new(),
-                        agent: None,
-                    },
-                )
-            })))?;
+            let clock = StepClock(Cell::new(10.0));
+            let mut resident = Resident::open(
+                &paths,
+                "R1",
+                &python,
+                Seats::default(),
+                &mut measure,
+                &clock,
+            )?;
+            resident.serve_humans(operator())?;
+            resident.sync_lease_state(orch_contract::LeaseState::Held)?;
+            clock.0.set(25.0);
             assert!(resident.sync_lease_state(orch_contract::LeaseState::Lost)?);
+            let none: i64 = resident
+                .conn
+                .query_row("SELECT COUNT(*) FROM briefings", [], |r| r.get(0))?;
+            assert_eq!(none, 0, "written when the screen is back");
+            clock.0.set(30.0);
+            assert!(resident.sync_lease_state(orch_contract::LeaseState::Held)?);
             let payload: String =
                 resident
                     .conn
                     .query_row("SELECT payload_json FROM briefings", [], |r| r.get(0))?;
             let payload: serde_json::Value = serde_json::from_str(&payload)?;
             assert_eq!(payload["scope"], "away");
+            assert_eq!(
+                (&payload["period_from"], &payload["period_to"]),
+                (&10.0.into(), &30.0.into())
+            );
             assert_eq!(payload["verify_share"]["target"], target);
         }
+        Ok(())
+    }
+
+    /// Closing the screen and opening it again soon tells nothing; after half an hour it is the
+    /// short summary and after six hours the morning's, each from when the screen was last open.
+    #[test]
+    fn a_summary_covers_the_time_without_a_screen() -> Test {
+        use orch_contract::LeaseState::{Held, Released};
+        const HOUR: f64 = 3600.0;
+        let tmp = tempfile::tempdir()?;
+        let (paths, mut db) = startable(tmp.path())?;
+        let python = PathBuf::from("/usr/bin/python3");
+        let mut measure = roomy;
+        let clock = StepClock(Cell::new(HOUR));
+        let mut resident = Resident::open(
+            &paths,
+            "R1",
+            &python,
+            Seats::default(),
+            &mut measure,
+            &clock,
+        )?;
+        resident.serve_humans(operator())?;
+        let written = |db: &Connection| -> Test<Vec<(String, f64, f64)>> {
+            let mut stmt =
+                db.prepare("SELECT scope, period_from, period_to FROM briefings ORDER BY rowid")?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            Ok(rows.collect::<std::result::Result<_, _>>()?)
+        };
+        // Nobody has looked before: there is no time to sum up.
+        assert!(!resident.sync_lease_state(Held)?);
+        // The screen stays open for an hour, then is closed.
+        clock.0.set(1.99 * HOUR);
+        resident.sync_lease_state(Held)?;
+        clock.0.set(2.0 * HOUR);
+        resident.sync_lease_state(Released)?;
+
+        // Something happens, but the person is back within minutes and sees it on the screen.
+        card(&mut db, "C00003", "held", 2.1 * HOUR)?;
+        clock.0.set(2.2 * HOUR);
+        assert!(!resident.sync_lease_state(Held)?);
+        resident.sync_lease_state(Released)?;
+        assert_eq!(written(&db)?, []);
+
+        card(&mut db, "C00004", "held", 2.5 * HOUR)?;
+        clock.0.set(3.2 * HOUR);
+        assert!(resident.sync_lease_state(Held)?);
+        let away = ("away".to_owned(), 2.2 * HOUR, 3.2 * HOUR);
+        assert_eq!(written(&db)?, std::slice::from_ref(&away));
+        resident.sync_lease_state(Released)?;
+
+        // Overnight nothing new happened; the goal is still to be done today.
+        clock.0.set(10.0 * HOUR);
+        assert!(resident.sync_lease_state(Held)?);
+        let morning = ("morning".to_owned(), 3.2 * HOUR, 10.0 * HOUR);
+        assert_eq!(written(&db)?, [away, morning]);
+        let left: String = db.query_row(
+            "SELECT json_extract(payload_json, '$.items[0].message.key') FROM briefings \
+             WHERE scope = 'morning'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(left, "brief.item.goal_open");
         Ok(())
     }
 
