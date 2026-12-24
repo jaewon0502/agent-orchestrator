@@ -354,6 +354,7 @@ route.skip.own_share_reserved = "Only your reserved quota remains"
 route.skip.turned_off = "Run route turned off"
 route.skip.login_needed = "Sign-in required"
 route.skip.adapter_off = "CLI adapter disabled"
+route.skip.infra_rest = "resting after repeated errors"
 
 receipt.received = "Feedback {receipt_id} received · Not applied to any card"
 receipt.applied = "Feedback {receipt_id} applied to {card_ids}"
