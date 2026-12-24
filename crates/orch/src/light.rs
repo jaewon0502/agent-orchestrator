@@ -110,6 +110,7 @@ messages! {
     LoginHome = "login_home",
     OpenRoot = "open_root",
     OpenControl = "open_control",
+    OpenLeftLogin = "open_left_login",
     OpenFailed = "open_failed",
     OpenStarting = "open_starting",
     OpenNotStarted = "open_not_started",

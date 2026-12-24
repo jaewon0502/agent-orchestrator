@@ -3,6 +3,7 @@
 //! the running manager, and `orch doctor` checks the machine. What they say comes from
 //! `messages/{ko,en}.toml` through [`light`]. Nothing is made before the person agrees.
 
+use std::cell::Cell;
 use std::fs::OpenOptions;
 use std::io::{BufRead as _, IsTerminal as _, Read as _, Write as _};
 use std::os::unix::fs::OpenOptionsExt as _;
@@ -255,6 +256,11 @@ impl Place {
         Some(shown(&folder))
     }
 
+    /// Whether the control folder has routes: the person's own, which only they confirm.
+    fn has_routes(&self) -> bool {
+        self.control.join("routes.toml").symlink_metadata().is_ok()
+    }
+
     /// Whether Screen 0 takes this folder (§25.1).
     fn folder(&self) -> Result<FolderInfo, Reply> {
         let info = inspect(&self.cwd.to_string_lossy(), &self.guard());
@@ -264,12 +270,14 @@ impl Place {
         }
     }
 
-    /// The first-run page (§23.1). `None` where it cannot do the work: no route is missing, the
-    /// screen cannot be drawn, or a question about an earlier installation comes first.
+    /// The first-run page (§23.1). `None` where it cannot do the work: no route is missing,
+    /// control files are there already, the screen cannot be drawn, or a question about an
+    /// earlier installation comes first.
     fn first_run(&self) -> Option<Result<(), Reply>> {
         let new = install::offerings(&self.paths)
             .unwrap_or_default()
             .is_empty()
+            && !self.has_routes()
             && matches!(install::needs_upgrade(&self.paths), Ok(false))
             && matches!(install::fully_stopped(&self.paths), Ok(false));
         if !new || !first::fits() {
@@ -288,6 +296,7 @@ impl Place {
             place: self,
             probe: self.probe(),
             folder,
+            logged_in: Cell::new(false),
         };
         Some(match first::open(&setup, L, places) {
             Ok(Some(started)) => started.map(|notes| {
@@ -295,6 +304,13 @@ impl Place {
                     let _ = note.emit();
                 }
             }),
+            Ok(None) if setup.logged_in.get() => {
+                let state = shown(&self.paths.root);
+                Err(Reply::out(
+                    1,
+                    line(L, Msg::OpenLeftLogin, &[("state", &state)]),
+                ))
+            }
             Ok(None) => Err(cancelled()),
             Err(_) => Err(refuse(Msg::OpenScreen, &[])),
         })
@@ -312,15 +328,18 @@ impl Place {
         }
         let applied = install::offerings(&self.paths).unwrap_or_default();
         // The first control files name every CLI that is logged in; later ones are the person's.
-        let found = applied.is_empty().then(|| probe.found(&machine.clis));
+        // Those that wait to be applied are the home's to show.
+        let first = applied.is_empty() && !self.has_routes();
+        let mut found = first.then(|| probe.found(&machine.clis));
         if found.as_ref().is_some_and(|f| f.harnesses().is_empty()) {
-            let any = machine.clis.iter().any(|c| c.adapter == "available");
-            let msg = if any {
-                Msg::OpenNoLogin
-            } else {
-                Msg::OpenNoCli
-            };
-            return Err(refuse(msg, &[]));
+            if !machine.clis.iter().any(|c| c.adapter == "available") {
+                return Err(refuse(Msg::OpenNoCli, &[]));
+            }
+            if !self.paths.db().exists() {
+                return Err(refuse(Msg::OpenNoLogin, &[]));
+            }
+            // An installation opens without a login too, and its home says so (§23.1).
+            found = None;
         }
         if install::needs_upgrade(&self.paths).map_err(install)?
             && ask(&say(L, Msg::OpenUpgrade, &[])).as_deref() != Some("yes")
@@ -342,7 +361,9 @@ impl Place {
                 &args.each_ref().map(|(k, v)| (*k, v.as_str())),
             ))
         } else if self.known().is_none() {
-            Some(say(L, Msg::OpenAdd, &[("folder", &folder)]))
+            let state = shown(&self.paths.root);
+            let args = [("folder", folder.as_str()), ("state", &state)];
+            Some(say(L, Msg::OpenAdd, &args))
         } else {
             None
         };
@@ -399,16 +420,27 @@ impl Place {
         if stopped {
             install::lift_full_stop(&self.paths, now()).map_err(install)?;
         }
-        if let Some(found) = first {
-            install::write_control(&self.control, found).map_err(install)?;
+        // Only what the person just agreed to applies without the home's question.
+        if let Some(found) = first
+            && install::write_control(&self.control, found).map_err(install)?
+        {
             install::apply_first(&self.paths, &self.control, now()).map_err(install)?;
         }
         let offerings = install::offerings(&self.paths).map_err(install)?;
-        let mut harnesses: Vec<&str> = offerings.iter().map(|o| o.harness.as_str()).collect();
-        harnesses.sort_unstable();
-        harnesses.dedup();
+        let used = |harness: &&str| {
+            if offerings.is_empty() {
+                install::names(&self.control, harness) == Some(true)
+            } else {
+                offerings.iter().any(|o| o.harness == *harness)
+            }
+        };
+        let harnesses: Vec<_> = ["agy", "claude", "codex"]
+            .into_iter()
+            .filter(used)
+            .collect();
         let (mut notes, pinned) = self.pins(probe, &harnesses);
         if pinned == 0
+            && !offerings.is_empty()
             && let Some(note) = notes.pop()
         {
             return Err(note);
@@ -610,6 +642,8 @@ struct FirstRun<'a> {
     place: &'a Place,
     probe: Probe,
     folder: FolderInfo,
+    /// A CLI's own login was opened in a folder of orch, which stays.
+    logged_in: Cell<bool>,
 }
 
 impl first::Setup for FirstRun<'_> {
@@ -640,6 +674,9 @@ impl first::Setup for FirstRun<'_> {
         if let Err(reply) = self.place.login(harness, 1) {
             let _ = reply.emit();
             ask(&say(L, Msg::LoginBack, &[]));
+        }
+        if harness != "claude" && self.place.paths.root.exists() {
+            self.logged_in.set(true);
         }
     }
 
