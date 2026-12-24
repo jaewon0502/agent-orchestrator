@@ -652,3 +652,28 @@ fn offline_state_inside_a_snapshot_also_invalidates_the_review() {
     press(&mut ui, Enter);
     assert_eq!(ui.page(), Page::Home);
 }
+
+/// The keys work while the Korean input mode is on, and typed text stays as it is.
+#[test]
+fn the_pages_answer_to_the_korean_layout() {
+    let mut ui = Maedeup::demo();
+    press(&mut ui, Enter);
+    for (key, page) in [
+        ('ㅅ', Page::Bottlenecks),
+        ('ㅅ', Page::Home),
+        ('ㅐ', Page::Settings),
+        ('ㅐ', Page::Home),
+        ('ㅂ', Page::Exit),
+    ] {
+        press(&mut ui, Char(key));
+        assert_eq!(ui.page(), page, "{key}");
+    }
+    press(&mut ui, Esc);
+    press(&mut ui, Char('/'));
+    assert_eq!(ui.page(), Page::NewGoal);
+    for key in ['ㅂ', 'ㅅ'] {
+        press(&mut ui, Char(key));
+    }
+    press(&mut ui, Enter);
+    assert!(screen(&ui, 100, 30).contains("ㅂㅅ"));
+}

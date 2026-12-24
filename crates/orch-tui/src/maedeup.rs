@@ -25,7 +25,7 @@ mod preview;
 mod screens;
 mod theme;
 
-use crate::i18n::ScreenText as T;
+use crate::{i18n::ScreenText as T, input::dubeolsik};
 use nuri::Mood;
 use orch_contract::{Locale, Snapshot};
 use ratatui::{
@@ -659,7 +659,7 @@ impl Maedeup {
     }
 
     /// Returns true only when the terminal owner should exit.
-    pub fn key(&mut self, key: KeyEvent) -> bool {
+    pub fn key(&mut self, mut key: KeyEvent) -> bool {
         use KeyCode::{Backspace, Char, Down, Enter, Esc, Left, PageDown, PageUp, Right, Tab, Up};
         use Page::*;
         if key.kind == KeyEventKind::Release {
@@ -676,12 +676,16 @@ impl Maedeup {
         {
             return false;
         }
+        let typed = key.code;
+        if let Char(c) = typed {
+            key.code = Char(dubeolsik(c).unwrap_or(c));
+        }
         let view = self.view.get();
         if view.small {
             return key.code == Char('q') && self.page != NewGoal;
         }
         if self.page == NewGoal {
-            self.enter_goal(key.code);
+            self.enter_goal(typed);
             return false;
         }
         if self.page == Exit {
