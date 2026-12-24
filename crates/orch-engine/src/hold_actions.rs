@@ -1007,7 +1007,8 @@ pub fn complete_workspace_fix_with_tree(
         ws.insert("result_tree".to_owned(), json!(result_tree));
         kv_set(tx, &key, &Value::Object(ws), now)?;
 
-        drop_failed_pin(tx, &card)?;
+        // The person's tests take the place of the pinned ones, whatever the hold was for.
+        drop_end_to_end_pin(tx, &card)?;
         tx.execute(
             "UPDATE cards SET state = 'checking', hold_kind = NULL, hold_reason = NULL, \
              updated_at = ?1 WHERE id = ?2 AND state = 'held'",
@@ -1172,18 +1173,14 @@ fn missing_or_stale(tx: &Transaction<'_>, card_id: &str) -> Result<HoldActionOut
     })
 }
 
-/// Take the pin off an end-to-end card whose tests did not pass on `main`, so that new tests
-/// can be written and pinned. A card still pinned goes back to the merge queue with the same
-/// tests and no worker, and refuses any others. A hold for the environment keeps the pin: its
-/// tests are not at fault. The ref itself stays until the next pin replaces it.
-fn drop_failed_pin(
+/// Take the pin off an end-to-end card, so that new tests can be written and pinned. A card
+/// still pinned goes back to the merge queue with the same tests and no worker, and refuses
+/// any others. The ref itself stays until the next pin replaces it.
+fn drop_end_to_end_pin(
     tx: &Transaction<'_>,
     card: &orch_store::read::CardRow,
 ) -> Result<bool, StoreError> {
-    if card.acceptance_ref.is_none()
-        || card.hold_kind.as_deref() != Some("card_problem")
-        || card.spec["end_to_end"] != true
-    {
+    if card.acceptance_ref.is_none() || card.spec["end_to_end"] != true {
         return Ok(false);
     }
     tx.execute(
@@ -1201,11 +1198,10 @@ fn release_for_retry(
     now: f64,
     emit_err: &mut Option<EmitError>,
 ) -> Result<String, StoreError> {
-    let next_state = if card.acceptance_ref.is_some() && !drop_failed_pin(tx, card)? {
-        "pinned"
-    } else {
-        "waiting"
-    };
+    // Tests held for the environment are not at fault: they are merged as they are.
+    let keeps_pin = card.acceptance_ref.is_some()
+        && (card.hold_kind.as_deref() == Some("infra") || !drop_end_to_end_pin(tx, card)?);
+    let next_state = if keeps_pin { "pinned" } else { "waiting" };
     release_card(tx, &card.id, now)?;
     work::unhold_lineage(tx, &card.lineage_id, now)?;
     work::reset_strikes(tx, &card.lineage_id, now)?;
@@ -1709,7 +1705,7 @@ mod tests {
     }
 
     /// An end-to-end card held after its pinned tests failed on `main` (`kind` card_problem),
-    /// or for the environment (`infra`).
+    /// after three failures (`strikes`), or for the environment (`infra`).
     fn hold_pinned_end_to_end(conn: &mut Connection, kind: &str) {
         let mut spec = crate::model::CardSpec::new(
             "fix-401",
@@ -1749,38 +1745,44 @@ mod tests {
 
     #[test]
     fn an_end_to_end_card_whose_tests_failed_on_main_goes_back_to_a_worker() {
-        for release in RELEASES {
-            let (_dir, mut conn) = setup_held_db();
-            hold_pinned_end_to_end(&mut conn, "card_problem");
-            let out = release(&mut conn).unwrap();
-            assert!(
-                matches!(&out, HoldActionOutcome::Applied { next_state, .. } if next_state == "waiting"),
-                "{out:?}"
-            );
-            let card = read::get_card(&conn, "C00014").unwrap().unwrap();
-            assert_eq!(card.state, "waiting");
-            assert_eq!(card.acceptance_ref, None);
-            assert!(card.acceptance_hashes.is_empty());
+        for kind in ["card_problem", "strikes"] {
+            for release in RELEASES {
+                let (_dir, mut conn) = setup_held_db();
+                hold_pinned_end_to_end(&mut conn, kind);
+                let out = release(&mut conn).unwrap();
+                assert!(
+                    matches!(&out, HoldActionOutcome::Applied { next_state, .. } if next_state == "waiting"),
+                    "{kind}: {out:?}"
+                );
+                let card = read::get_card(&conn, "C00014").unwrap().unwrap();
+                assert_eq!(card.state, "waiting");
+                assert_eq!(card.acceptance_ref, None);
+                assert!(card.acceptance_hashes.is_empty());
+            }
         }
     }
 
-    /// The person's tests are pinned after their judgment, so the failed ones make room.
+    /// The person's tests are pinned after their judgment, so the ones before make room,
+    /// whatever the card was held for.
     #[test]
-    fn a_persons_fix_of_failed_end_to_end_tests_replaces_their_pin() {
-        let (_dir, mut conn) = setup_held_db();
-        hold_pinned_end_to_end(&mut conn, "card_problem");
-        let source = WorkspaceSource {
-            base_sha: Some("1111111111111111111111111111111111111111"),
-            start_tree: Some("2222222222222222222222222222222222222222"),
-            ..WorkspaceSource::default()
-        };
-        record_workspace_opened_with_tree(&mut conn, "C00014", "/tmp/ws/C00014", &source, NOW)
-            .unwrap();
-        let fixed = "3333333333333333333333333333333333333333";
-        complete_workspace_fix_with_tree(&mut conn, "C00014", fixed, &[], &[], NOW + 1.0).unwrap();
-        let card = read::get_card(&conn, "C00014").unwrap().unwrap();
-        assert_eq!(card.state, "checking");
-        assert_eq!(card.acceptance_ref, None);
+    fn a_persons_end_to_end_tests_replace_the_pinned_ones() {
+        for kind in ["card_problem", "infra", "strikes"] {
+            let (_dir, mut conn) = setup_held_db();
+            hold_pinned_end_to_end(&mut conn, kind);
+            let source = WorkspaceSource {
+                base_sha: Some("1111111111111111111111111111111111111111"),
+                start_tree: Some("2222222222222222222222222222222222222222"),
+                ..WorkspaceSource::default()
+            };
+            record_workspace_opened_with_tree(&mut conn, "C00014", "/tmp/ws/C00014", &source, NOW)
+                .unwrap();
+            let fixed = "3333333333333333333333333333333333333333";
+            complete_workspace_fix_with_tree(&mut conn, "C00014", fixed, &[], &[], NOW + 1.0)
+                .unwrap();
+            let card = read::get_card(&conn, "C00014").unwrap().unwrap();
+            assert_eq!(card.state, "checking");
+            assert_eq!(card.acceptance_ref, None, "{kind}");
+        }
     }
 
     #[test]
