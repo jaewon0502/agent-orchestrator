@@ -68,11 +68,14 @@ fn feedback(data: &Value) -> Rig {
 }
 
 /// What the person selected, what `g` opens and which keys there are.
-fn oriented(shown: &str) {
+fn oriented(shown: &str, locale: Locale) {
     has(shown, "2/5");
-    has(shown, "보류 검토 · 로그인 화면");
+    has(
+        shown,
+        &format!("{} · 로그인 화면", T::KindUnhold.text(locale)),
+    );
     has(shown, "Enter");
-    has(shown, "병목");
+    has(shown, T::Blockers.text(locale));
 }
 
 #[test]
@@ -113,7 +116,7 @@ fn a_long_result_leaves_the_selection_and_the_target_on_the_home() {
                     };
                     has(&shown, why);
                 }
-                oriented(&shown);
+                oriented(&shown, locale);
                 has(&shown, T::StopKey.text(locale));
                 has(&shown, &format!("G3 {}", T::WaitDecision.text(locale)));
                 has(&shown, T::OpenGoal.text(locale));
@@ -153,12 +156,13 @@ fn an_unsent_stop_is_told_in_full_on_every_page_of_the_home() {
                 // The reader of one language does not get the other with the loss.
                 has(&shown, T::Offline.text(locale));
                 match page {
-                    None => oriented(&shown),
+                    None => oriented(&shown, locale),
                     Some('o') => {
                         has(&shown, "›");
                         has(&shown, "o / Esc 닫기");
                     }
-                    Some('t') => has(&shown, "Esc 홈"),
+                    Some('t') if locale == Locale::Ko => has(&shown, "Esc 홈"),
+                    Some('t') => has(&shown, "Esc home"),
                     Some('^') => has(&shown, "Enter 종료 Esc 돌아가기"),
                     _ => has(&shown, "Esc"),
                 }

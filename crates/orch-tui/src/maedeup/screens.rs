@@ -5,6 +5,7 @@ use super::{
     review,
     theme::*,
 };
+use crate::i18n::ScreenText as T;
 use ratatui::{
     buffer::Buffer,
     layout::Rect,
@@ -17,8 +18,8 @@ pub(super) fn draw(ui: &Maedeup, a: Rect, b: &mut Buffer) {
         return welcome(ui, a, b);
     }
     let title = match ui.page {
-        Page::Review => "결정 검토",
-        Page::Bottlenecks => "자원과 병목",
+        Page::Review => T::ReviewPage.text(ui.locale),
+        Page::Bottlenecks => T::BlockersPage.text(ui.locale),
         Page::Guide => "조작법",
         Page::NewGoal => "목표 맡기기",
         Page::Exit => "화면 종료",

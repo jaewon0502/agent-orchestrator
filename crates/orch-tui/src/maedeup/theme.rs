@@ -1,5 +1,7 @@
 //! Cell-based drawing helpers shared by the home view and the full-screen panels.
 use super::Source;
+use crate::i18n::ScreenText as T;
+use orch_contract::Locale;
 use ratatui::{
     buffer::Buffer,
     layout::Rect,
@@ -57,6 +59,11 @@ pub(super) fn badge<'a>(s: &'a str, color: Color) -> Span<'a> {
     Span::styled(s, Style::new().fg(BG).bg(color).bold())
 }
 
+/// A badge of a text from the catalog, with its space on both sides.
+pub(super) fn chip(text: &str, color: Color) -> Span<'static> {
+    badge("", color).content(format!(" {text} "))
+}
+
 pub(super) fn row<'a>(b: &mut Buffer, a: Rect, y: u16, s: impl Into<Line<'a>>) {
     s.into().render(area(a, 0, y, a.width, 1), b);
 }
@@ -101,11 +108,11 @@ pub(super) fn brand() -> Line<'static> {
     ])
 }
 
-pub(super) fn tag(source: Source) -> Span<'static> {
+pub(super) fn tag(l: Locale, source: Source) -> Span<'static> {
     match source {
         Source::Demo => badge(" 시연 ", CODEX),
-        Source::Snapshot => badge(" 읽기 전용 ", WHITE),
-        Source::Offline => badge(" 연결 대기 ", RED),
+        Source::Snapshot => chip(T::ReadOnly.text(l), WHITE),
+        Source::Offline => chip(T::TagOffline.text(l), RED),
     }
 }
 

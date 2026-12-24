@@ -24,8 +24,9 @@ mod preview;
 mod screens;
 mod theme;
 
+use crate::i18n::ScreenText as T;
 use nuri::Mood;
-use orch_contract::Snapshot;
+use orch_contract::{Locale, Snapshot};
 use ratatui::{
     buffer::Buffer,
     crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
@@ -188,6 +189,8 @@ pub struct Maedeup {
     local: Vec<metrics::AgentMemory>,
     simulated_source: bool,
     connection_notice: Option<&'static str>,
+    /// The language of the last picture.
+    locale: Locale,
     tick: u64,
     celebration: Option<u64>,
     choices: Option<HashSet<String>>,
@@ -226,6 +229,7 @@ impl Maedeup {
             local: Vec::new(),
             simulated_source: false,
             connection_notice: None,
+            locale: Locale::Ko,
             tick: 0,
             celebration: None,
             choices: None,
@@ -268,7 +272,7 @@ impl Maedeup {
         } else if self.writable && self.source == Source::Snapshot {
             ratatui::text::Span::default()
         } else {
-            theme::tag(self.source)
+            theme::tag(self.locale, self.source)
         }
     }
 
@@ -293,7 +297,7 @@ impl Maedeup {
     fn enter_does(&self) -> &str {
         match self.row_keys.split(" · ").next() {
             Some(first) if !first.is_empty() => first,
-            _ => "Enter 검토",
+            _ => T::HomeReview.text(self.locale),
         }
     }
 
@@ -407,6 +411,9 @@ impl Maedeup {
         } else {
             Source::Offline
         };
+        if let Some(s) = snapshot {
+            self.locale = s.modes.locale;
+        }
         let board = snapshot.map(mapping::project).unwrap_or_default();
         // A new snapshot must receive a fresh set of per-attempt readings.
         // Explicit standalone --agent-pid labels never contain a middle dot.
@@ -792,14 +799,8 @@ impl Maedeup {
         }
         theme::background(area, buf);
         if small {
-            theme::line(
-                buf,
-                area,
-                0,
-                "창을 48 × 14 이상으로 넓혀 주세요.",
-                theme::GOLD,
-            );
-            theme::line(buf, area, 1, "Ctrl+C  종료", theme::MUTED);
+            theme::line(buf, area, 0, T::WidenWindow.text(self.locale), theme::GOLD);
+            theme::line(buf, area, 1, T::WidenQuit.text(self.locale), theme::MUTED);
             return;
         }
         let area = theme::area(area, 0, 0, area.width, area.height - taken.min(area.height));

@@ -98,76 +98,47 @@ fn affected_card(item: &TodoItem) -> Option<&str> {
         })
 }
 
-/// The CLI whose login is gone and the command that brings it back. The row of a manager that
-/// has no route at all asks about no single CLI.
-fn lost_login(item: &TodoItem) -> Option<(&'static str, &'static str)> {
-    if !matches!(item.kind, TodoKind::CredentialMissing | TodoKind::AgyLogin) {
-        return None;
-    }
-    let mut params = item.actions.iter().flat_map(|a| &a.params);
-    let harness = params.find(|p| p.name == "harness")?.choices.first()?;
-    Some(match harness.value.as_str() {
-        "claude" => ("Claude", "claude auth login"),
-        "agy" => ("agy", "orch login agy"),
-        "codex" => ("Codex", "orch login codex"),
-        _ => return None,
-    })
-}
-
-/// The accounts passed over for the design of a goal that waits for one (§27.7 `PlanningWait`).
-fn passed_over<'a>(item: &TodoItem, snapshot: &'a Snapshot) -> &'a [RouteSkip] {
-    let goal = item
-        .target
-        .as_ref()
-        .filter(|_| item.title.key == MessageKey::TodoPhase0WaitingNoRouteTitle);
-    goal.and_then(|goal| snapshot.phase0.iter().find(|s| s.goal_id == goal.id))
-        .and_then(|session| session.waiting.as_ref())
-        .map_or(&[], |wait| &wait.skipped)
-}
-
-fn ecosystem_label(ecosystem: Ecosystem) -> &'static str {
+fn ecosystem_label(l: Locale, ecosystem: Ecosystem) -> &'static str {
     match ecosystem {
         Ecosystem::Pypi => "PyPI",
         Ecosystem::Npm => "npm",
         Ecosystem::Crates => "crates.io",
         Ecosystem::Go => "Go",
-        Ecosystem::System => "시스템",
-        _ => "생태계 미상",
+        Ecosystem::System => T::EcoSystem.text(l),
+        _ => T::EcoUnknown.text(l),
     }
 }
 
 fn decision(item: &TodoItem, snapshot: &Snapshot) -> Decision {
     use TodoKind::*;
+    let l = snapshot.modes.locale;
     let fallback;
     let kind = match item.kind {
-        ResumeAll => "전체 정지 해제",
-        ResumePause => "일시정지 해제",
-        ResumeScope => "범위 정지 해제",
-        Unhold => "보류 검토",
+        ResumeAll => T::KindResumeAll.text(l),
+        ResumePause => T::KindResumePause.text(l),
+        ResumeScope => T::KindResumeScope.text(l),
+        Unhold => T::KindUnhold.text(l),
         PackageRequest => match item.package.as_ref().map(|request| request.change) {
-            Some(PackageChange::Add) => "패키지 추가 요청",
-            Some(PackageChange::Upgrade) => "패키지 버전 올림 요청",
-            Some(PackageChange::Remove) => "패키지 제거 요청",
-            _ => "패키지 요청",
+            Some(PackageChange::Add) => T::KindPackageAdd.text(l),
+            Some(PackageChange::Upgrade) => T::KindPackageUp.text(l),
+            Some(PackageChange::Remove) => T::KindPackageOut.text(l),
+            _ => T::KindPackage.text(l),
         },
-        OneWayReview => "되돌리기 어려운 변경 검토",
-        ProofFailed => "구동 증거 실패",
-        HillclimbDecision => "실험 예산 결정",
-        // The other title says that no account can design the goal now.
-        Phase0Waiting if item.title.key == MessageKey::TodoPhase0WaitingTitle => "초기 설계 확인",
-        PrepFailed => "준비 실패",
-        PlanFailed => "계획 실패",
-        Se4Approval | Se4Unknown => "외부 실행 확인",
-        CredentialMissing if lost_login(item).is_none() => "실행 경로 없음 · 로그인 필요",
-        CredentialMissing => "계정 연결 확인",
-        TokenAge | AgyLogin | OfferingToken => "계정 연결 확인",
-        NoCrossVerifier => "교차 판정자 없음",
-        BaselineBlocked => "기준 검사 막힘",
-        CliStopped => "CLI 중단",
-        ControlApply => "설정 변경 확인",
-        DecisionConfirm => "결정 확인",
-        ArenaResult => "두 안 비교",
-        LandingPending => "반영 대기",
+        OneWayReview => T::KindOneWay.text(l),
+        ProofFailed => T::KindProof.text(l),
+        HillclimbDecision => T::KindHillclimb.text(l),
+        Phase0Waiting => T::KindPhase0.text(l),
+        PrepFailed => T::KindPrep.text(l),
+        PlanFailed => T::KindPlan.text(l),
+        Se4Approval | Se4Unknown => T::KindOutside.text(l),
+        CredentialMissing | TokenAge | AgyLogin | OfferingToken => T::KindAccount.text(l),
+        NoCrossVerifier => T::KindNoCross.text(l),
+        BaselineBlocked => T::KindBaseline.text(l),
+        CliStopped => T::KindCli.text(l),
+        ControlApply => T::KindControl.text(l),
+        DecisionConfirm => T::KindConfirm.text(l),
+        ArenaResult => T::KindArena.text(l),
+        LandingPending => T::KindLanding.text(l),
         _ => {
             fallback = notice(snapshot.modes.locale, &item.title);
             fallback.as_str()
@@ -184,7 +155,7 @@ fn decision(item: &TodoItem, snapshot: &Snapshot) -> Decision {
             .map_or(&request.name, |text| &text.text);
         title.push_str(&format!(
             " · {} · {}",
-            ecosystem_label(request.ecosystem),
+            ecosystem_label(l, request.ecosystem),
             plain(name)
         ));
     } else if let Some(text) = item.title.text_args.get("lineage") {
@@ -212,37 +183,37 @@ fn decision(item: &TodoItem, snapshot: &Snapshot) -> Decision {
     let mut fields = vec![];
     for flag in &item.one_way {
         fields.push((
-            "변경 경로",
+            T::FieldPaths.text(l),
             flag.paths
                 .iter()
                 .map(|v| plain(v))
                 .collect::<Vec<_>>()
                 .join(" · "),
         ));
-        fields.push(("위험", notice(snapshot.modes.locale, &flag.why)));
-        fields.push(("복구 확인", notice(snapshot.modes.locale, &flag.undo)));
+        fields.push((T::FieldRisk.text(l), notice(l, &flag.why)));
+        fields.push((T::FieldUndo.text(l), notice(l, &flag.undo)));
         if let Some(note) = &flag.judge_note {
-            fields.push(("판정 의견", plain(&note.text)));
+            fields.push((T::FieldJudge.text(l), plain(&note.text)));
         }
     }
     if let Some(package) = &item.package {
         fields.push((
-            "요청",
+            T::FieldRequest.text(l),
             format!(
                 "{} · {} · {} {}",
                 plain(&package.card_id),
-                ecosystem_label(package.ecosystem),
+                ecosystem_label(l, package.ecosystem),
                 plain(&package.name),
                 plain(package.version_spec.as_deref().unwrap_or(""))
             ),
         ));
-        fields.push(("요청 이유", plain(&package.reason.text)));
+        fields.push((T::FieldReason.text(l), plain(&package.reason.text)));
     }
     if let Some(card) =
         affected_card(item).and_then(|id| snapshot.cards.iter().find(|card| card.card_id == id))
     {
         fields.push((
-            "관련 카드",
+            T::FieldCard.text(l),
             format!("{} · {}", plain(&card.goal_id), plain(&card.title.text)),
         ));
         if let Some(hold) = &card.hold {
@@ -251,22 +222,22 @@ fn decision(item: &TodoItem, snapshot: &Snapshot) -> Decision {
                 Blocked if let Some(why) = skipped(snapshot, card) => {
                     why.text(snapshot.modes.locale)
                 }
-                Strikes => format!("실패 {}회", hold.strikes),
-                Blocked => "작업자가 진행할 수 없는 상태를 보고했습니다.".into(),
-                Overlap => "이전 보류 작업과 범위가 겹칩니다.".into(),
-                OneWay => "되돌리기 어려운 변경입니다.".into(),
-                HumanUndo => "병합이 취소되었습니다.".into(),
-                Infra => "실행 환경에 문제가 있습니다.".into(),
-                _ => "카드 상태를 확인하세요.".into(),
+                Strikes => T::WhyStrikes.fill(l, &[("n", &hold.strikes.to_string())]),
+                Blocked => T::WhyBlocked.text(l).into(),
+                Overlap => T::WhyOverlap.text(l).into(),
+                OneWay => T::WhyOneWay.text(l).into(),
+                HumanUndo => T::WhyUndone.text(l).into(),
+                Infra => T::WhyInfra.text(l).into(),
+                _ => T::WhyOther.text(l).into(),
             };
-            fields.push(("보류 원인", why));
+            fields.push((T::FieldHold.text(l), why));
         }
     }
     let seconds = (snapshot.at - item.created_at).max(0.) as u64;
     let age = if seconds < 60 {
-        format!("{seconds}초")
+        T::TimeSeconds.fill(l, &[("s", &seconds.to_string())])
     } else {
-        format!("{}분", seconds / 60)
+        T::TimeMinutes.fill(l, &[("m", &(seconds / 60).to_string())])
     };
     Decision {
         identity: Some((item.item_id.clone(), item.version)),
@@ -275,12 +246,12 @@ fn decision(item: &TodoItem, snapshot: &Snapshot) -> Decision {
         detail,
         age,
         risk: if !item.one_way.is_empty() {
-            "되돌리기 어려움"
+            T::RiskOneWay.text(l)
         } else {
             match item.level {
-                Level::High => "우선 검토",
-                Level::Warn => "주의",
-                _ => "확인 필요",
+                Level::High => T::RiskHigh.text(l),
+                Level::Warn => T::RiskWarn.text(l),
+                _ => T::RiskOther.text(l),
             }
         }
         .into(),
@@ -478,17 +449,17 @@ fn retry(now: f64, at: f64) -> (T, Option<u64>) {
     }
 }
 
-fn job(locale: Locale, card: &CardRow) -> Option<Job> {
+fn job(l: Locale, card: &CardRow) -> Option<Job> {
     use CardState::*;
     let verb = card.activity.as_ref().map(|a| a.verb);
     // Sentinel 7 suppresses the timeline when the current phase is unknown.
     let (stage, action) = match card.state {
         Merged | Pinned | Cancelled => return None,
-        Waiting => (7, "대기"),
-        Ready => (7, "준비됨"),
-        WaitingEnv => (7, "환경 대기"),
-        Stopped => (7, "정지"),
-        Held => (7, "보류"),
+        Waiting => (7, T::CardWaiting.text(l)),
+        Ready => (7, T::CardReady.text(l)),
+        WaitingEnv => (7, T::WaitsEnv.text(l)),
+        Stopped => (7, T::CardStopped.text(l)),
+        Held => (7, T::CardHeld.text(l)),
         Running => {
             let phase = match card.kind {
                 CardKind::Plan => 0,
@@ -497,30 +468,30 @@ fn job(locale: Locale, card: &CardRow) -> Option<Job> {
                 _ => 7,
             };
             let activity = match verb {
-                Some(ActivityVerb::Editing) => "고치기",
-                Some(ActivityVerb::Reading) => "읽기",
-                Some(ActivityVerb::Running) => "명령",
-                Some(ActivityVerb::Compacting) => "문맥 정리",
-                Some(ActivityVerb::Idle) => "응답 기다림",
-                Some(ActivityVerb::Testing) => "테스트",
-                Some(ActivityVerb::WaitingLimit) => "한도 대기",
-                Some(ActivityVerb::Retrying) => "재시도",
-                Some(ActivityVerb::PremiseReview) => "전제 재점검",
-                Some(ActivityVerb::Thinking) => "생각 정리",
-                _ => "실행 중",
+                Some(ActivityVerb::Editing) => T::DoEditing.text(l),
+                Some(ActivityVerb::Reading) => T::DoReading.text(l),
+                Some(ActivityVerb::Running) => T::DoCommand.text(l),
+                Some(ActivityVerb::Compacting) => T::DoCompact.text(l),
+                Some(ActivityVerb::Idle) => T::DoIdle.text(l),
+                Some(ActivityVerb::Testing) => T::DoTesting.text(l),
+                Some(ActivityVerb::WaitingLimit) => T::DoLimit.text(l),
+                Some(ActivityVerb::Retrying) => T::DoRetry.text(l),
+                Some(ActivityVerb::PremiseReview) => T::PremiseReview.text(l),
+                Some(ActivityVerb::Thinking) => T::DoThinking.text(l),
+                _ => T::CardRunning.text(l),
             };
             (phase, activity)
         }
-        Checking if verb == Some(ActivityVerb::Proving) => (4, "구동 증거"),
-        RedCheck | Checking => (3, "검사 중"),
-        Judging => (5, "판정 중"),
-        Queued => (6, "병합 대기"),
-        Merging => (6, "병합 중"),
-        _ => (7, "단계 미상"),
+        Checking if verb == Some(ActivityVerb::Proving) => (4, T::DoProof.text(l)),
+        RedCheck | Checking => (3, T::CardChecking.text(l)),
+        Judging => (5, T::CardJudging.text(l)),
+        Queued => (6, T::CardQueued.text(l)),
+        Merging => (6, T::CardMerging.text(l)),
+        _ => (7, T::StageUnknown.text(l)),
     };
     // The engine names the step of a check, a judgement or a merge itself (§26.2).
     let step = card.activity.as_ref().and_then(|a| a.stage.as_ref());
-    let step = step.map(|stage| notice(locale, stage));
+    let step = step.map(|stage| notice(l, stage));
     let action = step.as_deref().unwrap_or(action);
     // On a card that does not run it is the engine's reason (see `stall`), not what it works on.
     let line = card.activity.as_ref().filter(|_| card.state == Running);
@@ -553,7 +524,13 @@ fn job(locale: Locale, card: &CardRow) -> Option<Job> {
         stage,
         issue: matches!(card.state, Held | WaitingEnv | Stopped)
             || (card.state == Running && verb == Some(ActivityVerb::WaitingLimit)),
-        detail: seconds.map_or_else(|| action.into(), |s| format!("{action} · {s}초")),
+        detail: seconds.map_or_else(
+            || action.into(),
+            |s| {
+                let time = T::TimeSeconds.fill(l, &[("s", &s.to_string())]);
+                format!("{action} · {time}")
+            },
+        ),
         object: object.map(|o| plain(&o.text)),
         model: card.model.as_ref().and_then(model_name),
     })
@@ -575,19 +552,21 @@ fn group_blockers(
     snapshot: &Snapshot,
     engine_blocked: bool,
 ) {
+    let l = snapshot.modes.locale;
     let mut by_card = HashMap::new();
     let mut explained = HashSet::new();
     let blockers = &mut board.blockers;
     if engine_blocked {
-        blockers.push(format!("엔진 {}", board.status));
+        blockers.push(T::HomeEngine.fill(l, &[("state", &board.status)]));
     }
     for (i, (item, decision)) in todos.iter().zip(&board.decisions).enumerate() {
         let action = match item.kind {
-            TodoKind::Unhold => "보류 해제 검토",
-            TodoKind::ResumeScope => "정지 해제 검토",
+            TodoKind::Unhold => T::ActUnhold.text(l),
+            TodoKind::ResumeScope => T::ActResume.text(l),
             _ => &decision.title,
         };
-        let reason = format!("{action} · {} · 결정 {}번", decision.age, i + 1);
+        let number = T::DecisionNo.fill(l, &[("n", &(i + 1).to_string())]);
+        let reason = format!("{action} · {} · {number}", decision.age);
         if engine_blocked && matches!(item.kind, TodoKind::ResumeAll | TodoKind::ResumePause) {
             blockers[0].push_str(&format!(" · {reason}"));
         } else if let Some(id) = affected_card(item) {
@@ -612,7 +591,7 @@ fn group_blockers(
         }
     }
     for card in &snapshot.cards {
-        let Some(mut row) = job(snapshot.modes.locale, card) else {
+        let Some(mut row) = job(l, card) else {
             continue;
         };
         // Last, so that a narrow row loses the reason before the state.
@@ -703,6 +682,7 @@ fn banners(snapshot: &Snapshot) -> Vec<Banner> {
 }
 
 pub(super) fn project(snapshot: &Snapshot) -> Board {
+    let l = snapshot.modes.locale;
     let all_stopped = snapshot.engine.stops.iter().any(|stop| stop.scope == "all");
     // A queue pause blocks new attempts but leaves running cards alone (§26.7).
     let stopped = all_stopped
@@ -712,14 +692,14 @@ pub(super) fn project(snapshot: &Snapshot) -> Board {
         );
     let engine_blocked = stopped || snapshot.engine.state == EngineState::Paused;
     let status = match snapshot.engine.state {
-        EngineState::Running | EngineState::Paused if all_stopped => "전체 정지",
-        EngineState::Running => "실행 중",
-        EngineState::Paused => "일시정지",
-        EngineState::Starting => "시작 중",
-        EngineState::Stopped => "정지",
-        EngineState::Degraded => "성능 저하",
-        EngineState::Offline => "연결 끊김",
-        _ => "상태 미상",
+        EngineState::Running | EngineState::Paused if all_stopped => T::EngineAllStopped.text(l),
+        EngineState::Running => T::CardRunning.text(l),
+        EngineState::Paused => T::EngineIsPaused.text(l),
+        EngineState::Starting => T::EngineIsStarting.text(l),
+        EngineState::Stopped => T::CardStopped.text(l),
+        EngineState::Degraded => T::EngineIsDegraded.text(l),
+        EngineState::Offline => T::EngineOffline.text(l),
+        _ => T::EngineUnknown.text(l),
     };
     let todos = decide_order(snapshot);
     let mut notes: Vec<_> = snapshot.todo.fyi.iter().collect();
@@ -799,29 +779,28 @@ fn milestone(goal: &GoalRow) -> Option<String> {
     Some(format!("{name} {}/{}", row.merged, row.total))
 }
 
-pub(super) const RUNNING: &str = "실행 중";
-
 /// Only what the row and its landing entry say, never a guess at the cause.
 fn goal_states(goal: &GoalRow, snapshot: &Snapshot) -> Vec<&'static str> {
     use GoalPhase::*;
+    let l = snapshot.modes.locale;
     let mut states = vec![match goal.phase {
-        Intake => "준비",
-        Questioning => "질문 중",
-        Blueprint => "설계안",
-        Preparing => "환경 준비",
-        PrepFailed => "준비 실패",
-        Planning => "계획 중",
-        Launching => "시작 전",
-        Running => RUNNING,
-        Briefing => "완료 브리핑",
-        Landed => "반영됨",
-        Done => "완료",
-        SeedOnly => "기반만 완료",
-        Cancelled => "취소됨",
-        _ => "단계 미상",
+        Intake => T::GoalIntake.text(l),
+        Questioning => T::GoalAsking.text(l),
+        Blueprint => T::GoalBlueprint.text(l),
+        Preparing => T::GoalPreparing.text(l),
+        PrepFailed => T::GoalPrepFailed.text(l),
+        Planning => T::GoalPlanning.text(l),
+        Launching => T::GoalLaunching.text(l),
+        Running => T::CardRunning.text(l),
+        Briefing => T::GoalBriefing.text(l),
+        Landed => T::GoalLanded.text(l),
+        Done => T::GoalDone.text(l),
+        SeedOnly => T::GoalSeed.text(l),
+        Cancelled => T::GoalCancelled.text(l),
+        _ => T::StageUnknown.text(l),
     }];
     if goal.interrupted {
-        states.push("중단됨");
+        states.push(T::GoalInterrupted.text(l));
     }
     let todo = &snapshot.todo;
     let lands = |item: &&TodoItem| {
@@ -832,7 +811,7 @@ fn goal_states(goal: &GoalRow, snapshot: &Snapshot) -> Vec<&'static str> {
                 .is_some_and(|t| t.kind == Kind::Goal && t.id == goal.goal_id)
     };
     if todo.decide_now.iter().chain(&todo.fyi).any(|i| lands(&i)) {
-        states.push("반영 대기");
+        states.push(T::GoalLands.text(l));
     }
     states
 }
@@ -852,23 +831,26 @@ pub(super) fn duration(l: Locale, seconds: f64) -> String {
 
 /// A missing value is named as missing. An old observation keeps its age beside it.
 fn limit(l: Locale, row: &LimitRow, now: f64) -> (String, String) {
+    let percent = |used: f64| format!("{used:.0}");
     let used = match (row.knowledge, row.used_pct) {
-        (QuotaKnowledge::Exact, Some(used)) => format!("사용 {used:.0}%"),
-        (QuotaKnowledge::LowerBound, Some(used)) => format!("사용 {used:.0}% 이상"),
-        _ => "사용량 모름".into(),
+        (QuotaKnowledge::Exact, Some(used)) => T::UsedExact.fill(l, &[("n", &percent(used))]),
+        (QuotaKnowledge::LowerBound, Some(used)) => {
+            T::UsedAtLeast.fill(l, &[("n", &percent(used))])
+        }
+        _ => T::UsedUnknown.text(l).into(),
     };
     let window = row
         .window
         .as_deref()
-        .map_or_else(|| "기간 모름".into(), plain);
+        .map_or_else(|| T::WindowUnknown.text(l).into(), plain);
     let resets = match row.resets_at {
-        Some(at) if at > now => format!("{} 뒤 초기화", duration(l, at - now)),
-        Some(_) => "초기화 시각 지남".into(),
-        None => "초기화 시각 모름".into(),
+        Some(at) if at > now => T::ResetsIn.fill(l, &[("time", &duration(l, at - now))]),
+        Some(_) => T::ResetPast.text(l).into(),
+        None => T::ResetUnknown.text(l).into(),
     };
     let seen = match row.observed_at {
-        Some(at) => format!("{} 전 확인", duration(l, now - at)),
-        None => "확인한 적 없음".into(),
+        Some(at) => T::SeenAgo.fill(l, &[("time", &duration(l, now - at))]),
+        None => T::NeverSeen.text(l).into(),
     };
     (
         format!("{} · {}", plain(&row.vendor), plain(&row.account)),
@@ -880,6 +862,7 @@ fn place_constraints(board: &mut Board, snapshot: &Snapshot, engine_blocked: boo
     // Surface admission failures even when there are also pending decisions.
     // A pause or full stop retains the first row. Host capacity and worker
     // usage are independent; a large process alone is not a blocker.
+    let l = snapshot.modes.locale;
     let mut seen = HashSet::new();
     let mut places = Vec::new();
     let mut resources: HashMap<&str, usize> = HashMap::new();
@@ -896,19 +879,16 @@ fn place_constraints(board: &mut Board, snapshot: &Snapshot, engine_blocked: boo
                 notice(snapshot.modes.locale, reason)
             ));
         }
-        let stale = blocked.is_some_and(|r| r.key == MessageKey::PlaceBlockedStaleSample);
-        let read = p.free_gib.is_some_and(|g| g.is_finite() && g >= 0.);
-        let normal = !stale && read && p.pressure.as_deref() == Some("normal");
-        let note = if stale {
-            "측정 만료 · 여유 미상".into()
+        let note = if blocked.is_some_and(|r| r.key == MessageKey::PlaceBlockedStaleSample) {
+            T::MemStale.text(l).into()
         } else {
-            host_memory(p.free_gib, p.pressure.as_deref())
+            host_memory(l, p.free_gib, p.pressure.as_deref())
         };
         if let Some(&index) = resources.get(p.place.as_str()) {
             let previous = &mut board.resources[index];
             previous.normal &= normal;
             if previous.note != note {
-                previous.note = "여유 미상 · 측정값 불일치".into();
+                previous.note = T::MemDiffers.text(l).into();
             }
         } else {
             resources.insert(&p.place, board.resources.len());
@@ -924,17 +904,18 @@ fn place_constraints(board: &mut Board, snapshot: &Snapshot, engine_blocked: boo
     board.blockers.splice(first..first, places);
 }
 
-fn host_memory(free_gib: Option<f64>, pressure: Option<&str>) -> String {
+fn host_memory(l: Locale, free_gib: Option<f64>, pressure: Option<&str>) -> String {
+    let free = |size: String| T::MemFree.fill(l, &[("size", &size)]);
     let mut note = match free_gib.filter(|g| g.is_finite() && *g >= 0.) {
-        Some(g) if g > 0. && g < 0.1 => format!("여유 {:.1} MiB", g * 1024.),
-        Some(g) => format!("여유 {g:.1} GiB"),
-        None => "여유 미상".into(),
+        Some(g) if g > 0. && g < 0.1 => free(format!("{:.1} MiB", g * 1024.)),
+        Some(g) => free(format!("{g:.1} GiB")),
+        None => T::MemFreeUnknown.text(l).into(),
     };
     if let Some(level) = pressure {
         let level = match level {
-            "normal" => "정상",
-            "warning" | "warn" => "주의",
-            "critical" => "위험",
+            "normal" => T::PressureNormal.text(l),
+            "warning" | "warn" => T::PressureWarn.text(l),
+            "critical" => T::PressureCritical.text(l),
             value => value,
         };
         note.push_str(&format!(" · {}", plain(level)));

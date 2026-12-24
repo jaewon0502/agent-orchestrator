@@ -1,8 +1,10 @@
 //! Responsive home. Allocate space for decisions and status before optional rows.
 use super::{
-    Goal, Hit, Maedeup, Source, View, layout::Layout, mapping::RUNNING, metrics, nuri::Nuri,
-    review::measurement, theme::*,
+    Goal, Hit, Maedeup, Source, View, layout::Layout, metrics, nuri::Nuri, review::measurement,
+    theme::*,
 };
+use crate::i18n::ScreenText as T;
+use orch_contract::Locale;
 use ratatui::{
     buffer::Buffer,
     layout::Rect,
@@ -14,6 +16,7 @@ use std::iter::once;
 
 pub(super) fn draw(ui: &Maedeup, outer: Rect, b: &mut Buffer) {
     let data = &ui.board;
+    let l = ui.locale;
     let p = ui.prefs;
     let width = outer.width.min(148);
     let a = area(outer, (outer.width - width) / 2, 0, width, outer.height);
@@ -21,26 +24,22 @@ pub(super) fn draw(ui: &Maedeup, outer: Rect, b: &mut Buffer) {
     heading.push_span(span("  ", WHITE));
     heading.push_span(ui.source_tag());
     let state = if data.stopped && ui.source == Source::Demo {
-        "멈춤"
+        T::HomeHalted.text(l)
     } else {
         &data.status
     };
+    let engine = format!("{} ", T::HomeEngine.fill(l, &[("state", state)]));
+    let merged = T::HomeMerged.fill(l, &[("n", &data.merged.to_string())]);
     let mut right = if ui.source == Source::Offline {
         Line::default()
     } else {
         Line::from(vec![
-            span(format!("병합 {}  ", data.merged), TEXT),
-            span(
-                format!("엔진 {state} "),
-                if data.stopped { RED } else { MUTED },
-            ),
+            span(format!("{merged}  "), TEXT),
+            span(engine.clone(), if data.stopped { RED } else { MUTED }),
         ])
     };
     if right.width() + heading.width() + 8 > usize::from(a.width) {
-        right = Line::from(span(
-            format!("엔진 {state} "),
-            if data.stopped { RED } else { MUTED },
-        ));
+        right = Line::from(span(engine, if data.stopped { RED } else { MUTED }));
     }
     let rw = right.width() as u16;
     bar(b, a, 0, Line::default());
@@ -61,21 +60,16 @@ pub(super) fn draw(ui: &Maedeup, outer: Rect, b: &mut Buffer) {
         row(b, area(a, a.width - rw, 0, rw, 1), 0, right);
     }
     if ui.source == Source::Offline {
-        line(b, a, 3, "  엔진 연결을 기다리고 있어요.", WHITE);
-        line(b, a, 5, "  이전 카드와 결정을 숨겼습니다.", MUTED);
+        let text = |text: T| format!("  {}", text.text(l));
+        line(b, a, 3, text(T::HomeOffline), WHITE);
+        line(b, a, 5, text(T::HomeHidden), MUTED);
         if p.memory && !ui.local.is_empty() {
             let rows = a.height.saturating_sub(8).min(3);
             if rows > 0 {
                 resources(ui, area(a, 1, 7, a.width - 2, rows), b);
             }
         }
-        line(
-            b,
-            a,
-            a.height - 1,
-            "  t 자원   o 설정   ? 도움   q 종료",
-            TEXT,
-        );
+        line(b, a, a.height - 1, text(T::HomeKeysOffline), TEXT);
         return;
     }
 
@@ -135,13 +129,13 @@ pub(super) fn draw(ui: &Maedeup, outer: Rect, b: &mut Buffer) {
             // There is no room for them now, and the summary counts them.
             ""
         } else if data.partial && data.jobs.is_empty() {
-            "  현재 표시할 실행·대기 카드가 없습니다."
+            "현재 표시할 실행·대기 카드가 없습니다."
         } else if data.jobs.is_empty() {
-            "  열린 카드가 없습니다."
+            T::HomeNoCards.text(l)
         } else {
-            "  o 화면 설정에서 카드 표시"
+            T::HomeCardsOff.text(l)
         };
-        line(b, rows, rows.height - 1, msg, MUTED);
+        line(b, rows, rows.height - 1, format!("  {msg}"), MUTED);
     }
     if memory > 0 {
         resources(
@@ -153,15 +147,19 @@ pub(super) fn draw(ui: &Maedeup, outer: Rect, b: &mut Buffer) {
     if bottom == 2 {
         let r = area(a, 0, a.height - 2, a.width, 1);
         let label = if data.stopped {
-            "전체 멈춤"
+            T::HomeStopped.text(l)
         } else {
             data.blockers
                 .first()
-                .map_or("확인된 병목 없음", String::as_str)
+                .map_or(T::NoBlocker.text(l), String::as_str)
         };
-        bar(b, r, 0, Line::from(span("  병목", WHITE)));
+        let title = Line::from(span(format!("  {}", T::Blockers.text(l)), WHITE));
+        let x = title.width() as u16 + 2;
+        bar(b, r, 0, title);
+        let decision = T::DecisionNo.text(l).split('{').next();
+        let decision = format!(" · {}", decision.unwrap_or_default());
         let text = if a.width < 64 && ui.source == Source::Snapshot {
-            label.split_once(" · 결정 ").map_or(label, |(why, _)| why)
+            label.split_once(&decision).map_or(label, |(why, _)| why)
         } else if a.width < 64 && ui.can_review_blocker() {
             "결정 18분 · C0045 → 대기 2장"
         } else if a.width < 86 && !data.stopped && ui.can_review_blocker() {
@@ -171,7 +169,7 @@ pub(super) fn draw(ui: &Maedeup, outer: Rect, b: &mut Buffer) {
         };
         clipped(
             b,
-            area(r, 8, 0, a.width - 15, 1),
+            area(r, x, 0, a.width.saturating_sub(x + 7), 1),
             0,
             text,
             if data.blockers.is_empty() && !data.stopped {
@@ -180,22 +178,30 @@ pub(super) fn draw(ui: &Maedeup, outer: Rect, b: &mut Buffer) {
                 GOLD
             },
         );
-        line(b, area(r, a.width - 6, 0, 6, 1), 0, "t 보기", MUTED);
+        line(
+            b,
+            area(r, a.width - 6, 0, 6, 1),
+            0,
+            T::SeeKey.text(l),
+            MUTED,
+        );
     }
     let mut keys = Line::default();
     if data.stopped && ui.source == Source::Demo {
         keys.push_span(span("Enter 재개  ", GOLD));
     } else if count > 0 {
-        keys.push_span(span(format!("↑↓ 선택  {}  ", ui.enter_does()), GOLD));
+        let select = T::HomeSelect.text(l);
+        keys.push_span(span(format!("{select}  {}  ", ui.enter_does()), GOLD));
     }
+    let pages = if ui.job_offset == 0 {
+        "PgDn"
+    } else if ui.job_offset >= usize::from(ui.view.get().max_scroll) {
+        "PgUp"
+    } else {
+        "PgUp/Dn"
+    };
+    let pages = T::HomeCardsKey.fill(l, &[("key", pages)]);
     if a.width < 64 && tasks && ui.view.get().max_scroll > 0 {
-        let hint = if ui.job_offset == 0 {
-            "PgDn"
-        } else if ui.job_offset >= usize::from(ui.view.get().max_scroll) {
-            "PgUp"
-        } else {
-            "PgUp/Dn"
-        };
         keys = Line::from(vec![
             span(
                 if data.stopped && ui.source == Source::Demo {
@@ -207,36 +213,26 @@ pub(super) fn draw(ui: &Maedeup, outer: Rect, b: &mut Buffer) {
                 },
                 GOLD,
             ),
-            span(format!("{hint} 카드 "), WHITE),
-            span("o 설정 t 병목 ? q", TEXT),
+            span(format!("{pages} "), WHITE),
+            span(T::HomeKeysShort.text(l), TEXT),
         ]);
         row(b, a, a.height - 1, keys);
         return;
     }
     for (key, color, show) in [
+        (&*pages, WHITE, ui.view.get().max_scroll > 0 && tasks),
+        (T::KeySettings.text(l), WHITE, true),
+        (T::KeyBlockers.text(l), TEXT, true),
+        (T::KeyHelp.text(l), TEXT, a.width >= 56),
+        (T::KeyQuit.text(l), TEXT, true),
         (
-            if ui.job_offset == 0 {
-                "PgDn 카드  "
-            } else if ui.job_offset >= usize::from(ui.view.get().max_scroll) {
-                "PgUp 카드  "
-            } else {
-                "PgUp/Dn 카드  "
-            },
-            WHITE,
-            ui.view.get().max_scroll > 0 && tasks,
-        ),
-        ("o 설정  ", WHITE, true),
-        ("t 병목  ", TEXT, true),
-        ("? 도움  ", TEXT, a.width >= 56),
-        ("q 종료  ", TEXT, true),
-        (
-            "/ 맡기기  ",
+            "/ 맡기기",
             CODEX,
             ui.source == Source::Demo && !data.stopped,
         ),
-        ("! 멈춤  ", RED, ui.source == Source::Demo && !data.stopped),
+        ("! 멈춤", RED, ui.source == Source::Demo && !data.stopped),
     ] {
-        let s = span(key, color);
+        let s = span(format!("{key}  "), color);
         if show && keys.width() + s.width() <= usize::from(a.width) {
             keys.push_span(s);
         }
@@ -247,6 +243,7 @@ pub(super) fn draw(ui: &Maedeup, outer: Rect, b: &mut Buffer) {
 // Give the selected decision the space released by the card table. Avoid
 // projecting the action itself: it still requires the full review page.
 fn focused(ui: &Maedeup, a: Rect, b: &mut Buffer, room: usize) {
+    let l = ui.locale;
     let data = &ui.board;
     let d = &data.decisions[ui.selected];
     let shown = beside(ui, room);
@@ -260,7 +257,7 @@ fn focused(ui: &Maedeup, a: Rect, b: &mut Buffer, room: usize) {
         let r = panel(
             b,
             area(a, 0, y, a.width, space),
-            span(" 선택한 결정 · 핵심 내용 ", TEXT),
+            span(format!(" {} ", T::HomeChosen.text(l)), TEXT),
             EDGE,
         );
         let stride = if usize::from(r.height) >= d.fields.len() * 2 {
@@ -281,7 +278,7 @@ fn focused(ui: &Maedeup, a: Rect, b: &mut Buffer, room: usize) {
                 y,
                 *name,
                 match *name {
-                    "위험" => RED,
+                    name if name == T::FieldRisk.text(l) => RED,
                     "승인 후" => GOLD,
                     _ => MUTED,
                 },
@@ -303,12 +300,7 @@ fn focused(ui: &Maedeup, a: Rect, b: &mut Buffer, room: usize) {
             b,
             area(a, 2, y, a.width - 14, 1),
             0,
-            &format!(
-                "{}   {}{}",
-                i + 1,
-                if item.deferred { "[보류] " } else { "" },
-                item.title
-            ),
+            &format!("{}   {}{}", i + 1, held_mark(ui, item), item.title),
             TEXT,
         );
         row(
@@ -321,11 +313,19 @@ fn focused(ui: &Maedeup, a: Rect, b: &mut Buffer, room: usize) {
     }
 }
 
-fn goal(b: &mut Buffer, r: Rect, goal: &Goal) {
+fn held_mark(ui: &Maedeup, item: &super::Decision) -> String {
+    if item.deferred {
+        format!("{} ", T::HeldMark.text(ui.locale))
+    } else {
+        String::new()
+    }
+}
+
+fn goal(l: Locale, b: &mut Buffer, r: Rect, goal: &Goal) {
     // One state fits: what stopped the goal, else what it waits for, else its stage. The count
     // already tells a goal that simply runs.
     let state = goal.states.get(1).or(goal.states.first());
-    let state = state.filter(|s| **s != RUNNING);
+    let state = state.filter(|s| **s != T::CardRunning.text(l));
     let mut count = match state {
         Some(state) => format!("{state} {}/{}", goal.merged, goal.total),
         None => format!("{}/{}", goal.merged, goal.total),
@@ -387,6 +387,7 @@ fn goal(b: &mut Buffer, r: Rect, goal: &Goal) {
 }
 
 fn summary(ui: &Maedeup, a: Rect, b: &mut Buffer) {
+    let l = ui.locale;
     let data = &ui.board;
     let show = ui.prefs.character && a.height == 6;
     if show {
@@ -415,7 +416,7 @@ fn summary(ui: &Maedeup, a: Rect, b: &mut Buffer) {
     let asks = data.decisions.iter().filter(|d| !d.fyi);
     let choices = asks.filter(|d| ui.can_choose(d)).count();
     let (state, c) = if data.stopped {
-        ("전체 멈춤".into(), RED)
+        (T::HomeStopped.text(l).into(), RED)
     } else if ui.celebration.is_some() {
         ("병합 완료 · 두 카드 시작".into(), WHITE)
     } else if data.single_turn {
@@ -427,23 +428,28 @@ fn summary(ui: &Maedeup, a: Rect, b: &mut Buffer) {
             ("대기 원인 확인".into(), GOLD)
         }
     } else if count == 0 {
-        ("검토할 결정 없음".into(), TEXT)
+        (T::HomeNoDecision.text(l).into(), TEXT)
     } else if choices == 0 {
-        (format!("볼 수만 있는 항목 {count}건"), TEXT)
+        (T::HomeOnlyView.fill(l, &[("n", &count.to_string())]), TEXT)
     } else if choices < count {
-        let others = count - choices;
-        (format!("결정 {choices}건 · 볼 수만 있음 {others}건"), GOLD)
+        let [n, others] = [choices, count - choices].map(|n| n.to_string());
+        let text = T::HomeMixed.fill(l, &[("n", &n), ("others", &others)]);
+        (text, GOLD)
     } else if r.width >= 44 {
-        (format!("결정 {count}건이 기다리고 있어요."), GOLD)
+        (T::HomeDecisions.fill(l, &[("n", &count.to_string())]), GOLD)
     } else {
-        (format!("결정 {count}건 대기"), GOLD)
+        (
+            T::HomeDecisionsShort.fill(l, &[("n", &count.to_string())]),
+            GOLD,
+        )
     };
     let name = if ui.prefs.character {
-        "누리  "
+        T::HomeNuri.text(l)
     } else {
-        "현황  "
+        T::HomeNow.text(l)
     };
-    row(b, r, y, Line::from(vec![span(name, c), span(state, WHITE)]));
+    let name = span(format!("{name}  "), c);
+    row(b, r, y, Line::from(vec![name, span(state, WHITE)]));
     let cards = data.jobs.len();
     let mut summary = if data.partial {
         match data.running {
@@ -454,23 +460,26 @@ fn summary(ui: &Maedeup, a: Rect, b: &mut Buffer) {
     } else if data.single_turn && data.unconfirmed != 0 && data.running == Some(0) {
         format!("열린 카드 {cards}장")
     } else if let Some(running) = data.running {
-        if r.width < 38 {
-            format!("실행 {running} · 열림 {cards}")
+        let text = if r.width < 38 {
+            T::HomeCountsShort
         } else {
-            format!("실행 {running} · 열린 카드 {cards}")
-        }
+            T::HomeCounts
+        };
+        let (n, cards) = (running.to_string(), cards.to_string());
+        text.fill(l, &[("n", &n), ("cards", &cards)])
     } else if data.stopped {
         format!("멈춘 카드 {cards}장")
     } else {
         format!("작업 중 {cards}장")
     };
     if ui.prefs.blockers {
-        summary.push_str(&format!(" · 병목 {}건", data.blockers.len()));
+        let n = data.blockers.len().to_string();
+        summary.push_str(&format!(" · {}", T::HomeBlockers.fill(l, &[("n", &n)])));
     }
     clipped(b, r, y + 1, &summary, MUTED);
     if show {
         let cue = if data.stopped {
-            "결정 항목은 유지됩니다."
+            T::CueStopped.text(l)
         } else if let Some(d) = data.decisions.get(ui.selected) {
             if d.deferred {
                 "보류 중 · Enter로 다시 검토하세요."
@@ -481,7 +490,7 @@ fn summary(ui: &Maedeup, a: Rect, b: &mut Buffer) {
                     "승인 후 두 작업이 시작돼요."
                 }
             } else if ui.source == Source::Snapshot {
-                "Enter로 결정 사유를 확인하세요."
+                T::CueReason.text(l)
             } else {
                 "Enter로 변경 내용을 확인하세요."
             }
@@ -494,9 +503,9 @@ fn summary(ui: &Maedeup, a: Rect, b: &mut Buffer) {
                 "t 키로 작업자별 메모리 확인"
             }
         } else if data.blockers.is_empty() {
-            "검토할 항목이 생기면 알려드릴게요."
+            T::CueNone.text(l)
         } else {
-            "t 키로 대기 원인을 확인하세요."
+            T::CueBlocked.text(l)
         };
         clipped(b, r, 3, cue, TEXT);
     }
@@ -508,13 +517,14 @@ fn summary(ui: &Maedeup, a: Rect, b: &mut Buffer) {
             .enumerate()
         {
             goal(
+                l,
                 b,
                 area(a, a.width - tracks + 1, y + i as u16, tracks - 2, 1),
                 g,
             );
         }
     } else if goals && a.height >= 3 {
-        goal(b, area(r, 0, r.height - 1, r.width, 1), &data.goals[0]);
+        goal(l, b, area(r, 0, r.height - 1, r.width, 1), &data.goals[0]);
     }
 }
 
@@ -526,34 +536,37 @@ fn beside(ui: &Maedeup, room: usize) -> std::ops::Range<usize> {
 }
 
 fn decisions(ui: &Maedeup, a: Rect, b: &mut Buffer) {
+    let l = ui.locale;
     let all = &ui.board.decisions;
     let item = &all[ui.selected];
     let (turn, tone) = if item.fyi {
-        ("참고·정리", EDGE)
+        (T::Fyi.text(l), EDGE)
     } else if ui.can_choose(item) {
-        ("◆ 당신 차례", GOLD)
+        (T::HomeYourTurn.text(l), GOLD)
     } else {
-        ("볼 수만 있음", EDGE)
+        (T::HomeReadOnly.text(l), EDGE)
     };
     let asks = ui.board.asks();
     let mut title = format!(" {turn}  {}/{} ", ui.selected + 1, all.len());
     if asks > 0 && asks < all.len() {
         // The two groups share one numbering (§26.4).
-        title.push_str(&format!("· 결정 {asks} · 참고 {} ", all.len() - asks));
+        let [n, notes] = [asks, all.len() - asks].map(|n| n.to_string());
+        let counted = T::HomeCounted.fill(l, &[("n", &n), ("notes", &notes)]);
+        title.push_str(&format!("· {counted} "));
     }
     let r = panel(b, a, span(title, tone), tone);
     let badge_text = if item.fyi {
-        " 참고 "
+        T::MarkFyi.text(l)
     } else if item.deferred {
-        " 보류 "
+        T::CardHeld.text(l)
     } else if !ui.can_choose(item) {
-        " 보기 "
+        T::RowRead.text(l)
     } else if r.width < 58 {
-        " ◆ "
+        "◆"
     } else {
-        " 확인 "
+        T::MarkAsk.text(l)
     };
-    let mark = badge(badge_text, GOLD);
+    let mark = chip(badge_text, GOLD);
     let x = mark.width() as u16 + 1;
     let age_width = (Line::from(item.age.as_str()).width() as u16 + 1).min(14);
     b.set_style(
@@ -595,7 +608,7 @@ fn decisions(ui: &Maedeup, a: Rect, b: &mut Buffer) {
         } else if item.deferred {
             "Enter 보류 검토"
         } else {
-            "Enter 검토"
+            T::HomeReview.text(l)
         };
         let w = if r.width >= 73 {
             (Line::from(hint).width() as u16 + 2).clamp(17, r.width / 2)
@@ -617,12 +630,7 @@ fn decisions(ui: &Maedeup, a: Rect, b: &mut Buffer) {
         .take(shown.len())
         .enumerate()
     {
-        let title = format!(
-            " {}   {}{}",
-            index + 1,
-            if d.deferred { "[보류] " } else { "" },
-            d.title
-        );
+        let title = format!(" {}   {}{}", index + 1, held_mark(ui, d), d.title);
         let y = i as u16 + 3;
         ui.hits
             .borrow_mut()
@@ -638,6 +646,7 @@ fn decisions(ui: &Maedeup, a: Rect, b: &mut Buffer) {
     }
 }
 fn jobs(ui: &Maedeup, a: Rect, b: &mut Buffer, plan: Layout) {
+    let l = ui.locale;
     let jobs = &ui.board.jobs;
     let total = jobs.len();
     let Layout {
@@ -657,25 +666,14 @@ fn jobs(ui: &Maedeup, a: Rect, b: &mut Buffer, plan: Layout) {
         ..ui.view.get()
     });
     let inner = if framed {
-        panel(
-            b,
-            a,
-            span(
-                format!(
-                    " 카드 {}–{} / {}  ·  {} ",
-                    start + 1,
-                    total.min(start + visible),
-                    total,
-                    if ui.source == Source::Demo {
-                        "결정 대기 별도"
-                    } else {
-                        "문제 카드 우선"
-                    }
-                ),
-                TEXT,
-            ),
-            EDGE,
-        )
+        let places = [start + 1, total.min(start + visible), total].map(|n| n.to_string());
+        let [from, to, all] = &places;
+        let title = if ui.source == Source::Demo {
+            format!("카드 {from}–{to} / {all}  ·  결정 대기 별도")
+        } else {
+            T::HomeCards.fill(l, &[("from", from), ("to", to), ("all", all)])
+        };
+        panel(b, a, span(format!(" {title} "), TEXT), EDGE)
     } else {
         a
     };
@@ -705,18 +703,18 @@ fn jobs(ui: &Maedeup, a: Rect, b: &mut Buffer, plan: Layout) {
     let status = if !framed {
         format!("{}–{} / {}", start + 1, (start + visible).min(total), total)
     } else {
-        "현재 상태".to_owned()
+        T::HomeState.text(l).to_owned()
     };
-    line(b, inner, 0, "카드    AI  작업", MUTED);
+    line(b, inner, 0, T::HomeColumns.text(l), MUTED);
     if timeline > 0 {
         line(
             b,
             area(inner, flow, 0, timeline, 1),
             0,
             if timeline == 35 {
-                "계획 수락 구현 검사 증거 판정 병합"
+                T::HomeSteps.text(l)
             } else {
-                "진행 단계"
+                T::HomeStep.text(l)
             },
             MUTED,
         );
@@ -734,18 +732,16 @@ fn jobs(ui: &Maedeup, a: Rect, b: &mut Buffer, plan: Layout) {
             b,
             memory_column(0),
             0,
-            Line::from(span("메모리", MUTED)).right_aligned(),
+            Line::from(span(T::Memory.text(l), MUTED)).right_aligned(),
         );
     }
     if legend {
-        let mut key = Line::from(vec![span(
-            if timeline == 35 {
-                "● 완료  ◐ 진행  × 실패  ○ 대기     "
-            } else {
-                "에이전트    "
-            },
-            MUTED,
-        )]);
+        let marks = if timeline == 35 {
+            T::HomeLegend.text(l)
+        } else {
+            T::HomeAgents.text(l)
+        };
+        let mut key = Line::from(vec![span(format!("{marks}     "), MUTED)]);
         key.push_span(span("C Claude   ", CLAUDE));
         key.push_span(span("X Codex   ", CODEX));
         key.push_span(span(
@@ -785,7 +781,8 @@ fn jobs(ui: &Maedeup, a: Rect, b: &mut Buffer, plan: Layout) {
         paint(b, 8, 3, &j.agent, color);
         paint(b, 12, title - 1, &j.title, TEXT);
         if timeline == 14 && j.stage < 7 {
-            let stage = ["계획", "수락", "구현", "검사", "증거", "판정", "병합"][j.stage];
+            let mut steps = T::HomeSteps.text(l).split_whitespace();
+            let stage = steps.nth(j.stage).unwrap_or_default();
             paint(
                 b,
                 flow,
@@ -821,7 +818,7 @@ fn jobs(ui: &Maedeup, a: Rect, b: &mut Buffer, plan: Layout) {
             }
         }
         let (detail, tint) = if ui.board.stopped {
-            ("멈춤", MUTED)
+            (T::HomeHalted.text(l), MUTED)
         } else {
             (j.detail.as_str(), if j.issue { RED } else { TEXT })
         };
@@ -881,6 +878,7 @@ fn jobs(ui: &Maedeup, a: Rect, b: &mut Buffer, plan: Layout) {
 }
 
 fn resources(ui: &Maedeup, a: Rect, b: &mut Buffer) {
+    let l = ui.locale;
     let demo = ui.source == Source::Demo;
     let local = !ui.local.is_empty();
     let measured = ui.local.iter().filter(|item| item.bytes.is_some()).count();
@@ -902,58 +900,45 @@ fn resources(ui: &Maedeup, a: Rect, b: &mut Buffer) {
         }
     } else if local {
         if measured == 0 {
-            " 로컬 프로세스 · 메모리 측정 불가 ".into()
+            T::MemNone.text(l).into()
         } else {
-            format!(
-                " 메모리 · {} · 하위 포함 · 실측 {measured}/{} ",
-                metrics::METRIC,
-                ui.local.len()
-            )
+            let [n, all] = [measured, ui.local.len()].map(|n| n.to_string());
+            let metric = metrics::metric(l);
+            T::MemMeasured.fill(l, &[("metric", metric), ("n", &n), ("all", &all)])
         }
     } else if demo {
         if a.width >= 74 {
-            " 에이전트 메모리 · GiB · 예시 · 최댓값 기준 ".into()
+            "에이전트 메모리 · GiB · 예시 · 최댓값 기준".into()
         } else {
-            " 메모리 · GiB · 예시 ".into()
+            "메모리 · GiB · 예시".into()
         }
     } else if ui.board.single_turn {
-        " 에이전트 메모리 ".into()
+        "에이전트 메모리".into()
     } else {
-        " 호스트 메모리 · 에이전트별 측정 없음 ".into()
+        T::MemHost.text(l).into()
     };
     let r = if a.height >= 3 {
-        panel(b, a, span(header, TEXT), EDGE)
-    } else if let Some(host) = &host {
-        let label = format!("메모리 · {host}  ");
-        let x = Line::from(label.as_str()).width() as u16;
-        bar(b, a, 0, Line::default());
-        // Room for the longest reading and the count of the others. Half a reading misleads,
-        // and the panel behind `t` has them all.
-        if a.width < x.saturating_add(18) {
-            clipped(b, a, 0, label.trim_end(), TEXT);
-            return;
-        }
-        line(b, a, 0, label, TEXT);
-        area(a, x, 0, a.width - x, 1)
+        panel(b, a, span(format!(" {header} "), TEXT), EDGE)
     } else {
         let label = if local {
             if measured > 0 {
-                "메모리 실측  "
+                T::MemShort.text(l)
             } else {
-                "측정 불가  "
+                T::MemUnread.text(l)
             }
         } else if demo {
             if a.width >= 53 {
-                "메모리 예시 · GiB  "
+                "메모리 예시 · GiB"
             } else {
-                "램 예시 GiB "
+                "램 예시 GiB"
             }
         } else if ui.board.single_turn {
-            "메모리  "
+            "메모리"
         } else {
-            "호스트 메모리 "
+            T::MemHostShort.text(l)
         };
-        let x = Line::from(label).width() as u16;
+        let label = format!("{label} ");
+        let x = Line::from(label.as_str()).width() as u16;
         bar(b, a, 0, Line::from(span(label, MUTED)));
         area(a, x, 0, a.width - x, 1)
     };
@@ -970,7 +955,7 @@ fn resources(ui: &Maedeup, a: Rect, b: &mut Buffer) {
             if ui.board.single_turn {
                 "측정할 로컬 작업자 없음"
             } else {
-                "측정값 없음"
+                T::MemEmpty.text(l)
             },
             MUTED,
         );
@@ -978,7 +963,8 @@ fn resources(ui: &Maedeup, a: Rect, b: &mut Buffer) {
     };
     if !demo {
         let summary = if r.width >= 55 {
-            format!("{}   ·   {}   ·   t 상세", first.name, first.note)
+            let more = T::MemDetails.text(l);
+            format!("{}   ·   {}   ·   {more}", first.name, first.note)
         } else if data.len() > 1 || first.name != "local" {
             format!("{} · {}", first.name, first.note)
         } else {

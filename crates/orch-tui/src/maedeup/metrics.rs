@@ -1,20 +1,25 @@
 //! Opt-in process tree observations. A local root PID is either supplied
 //! explicitly or linked by the runner's attempt map, never by process name.
 
+use crate::i18n::ScreenText as T;
 use orch_contract::{
-    CardState, Scalar, Snapshot,
+    CardState, Locale, Scalar, Snapshot,
     ids::{self, Kind},
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use orch_client::process as platform;
 
-#[cfg(target_os = "macos")]
-pub const METRIC: &str = "실제 점유";
-#[cfg(target_os = "linux")]
-pub const METRIC: &str = "RSS";
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-pub const METRIC: &str = "메모리";
+/// What the reading of this system counts.
+pub(super) fn metric(l: Locale) -> &'static str {
+    if cfg!(target_os = "macos") {
+        T::MemFootprint.text(l)
+    } else if cfg!(target_os = "linux") {
+        "RSS"
+    } else {
+        T::Memory.text(l)
+    }
+}
 
 /// An unavailable or exited process must not keep its last known measurement.
 #[derive(Clone, Debug, PartialEq, Eq)]
