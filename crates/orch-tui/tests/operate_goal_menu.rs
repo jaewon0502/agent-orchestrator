@@ -103,6 +103,23 @@ fn a_menu_key_does_nothing_on_the_list_and_esc_leads_back_to_it() {
 }
 
 #[test]
+fn p_and_e_work_on_the_menu_as_on_the_page() {
+    let mut data = scenario("home_card_stages");
+    data["responses"] = json!([{"match": {"action": "pause"},
+        "response": {"request_id": "", "status": "done"}}]);
+    let mut r = Rig::start(&data, 0.0, OPERATE);
+    r.draw_goal();
+    r.settle();
+    r.key('g');
+    r.settle();
+    r.key('ㅔ');
+    r.idle();
+    assert_eq!(r.kinds(), [ActionKind::Pause]);
+    r.key('e');
+    r.until_shown(ko(T::EventsNewest));
+}
+
+#[test]
 fn a_key_of_the_menu_says_why_without_the_right_to_act() {
     let data = scenario("home_card_stages");
     let mut r = Rig::start(&data, 0.0, READ_ONLY);
