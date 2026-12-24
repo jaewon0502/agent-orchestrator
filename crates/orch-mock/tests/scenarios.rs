@@ -574,6 +574,21 @@ fn every_card_row() -> Vec<(String, CardRow)> {
 }
 
 #[test]
+fn a_card_with_no_worker_on_it_says_its_step() {
+    // §26.2: the engine names the step of every card it checks, judges or merges itself.
+    use CardState::{Checking, Judging, Merging, Queued, RedCheck, WaitingEnv};
+    for (name, c) in every_card_row() {
+        if matches!(
+            c.state,
+            Checking | RedCheck | Judging | Queued | Merging | WaitingEnv
+        ) {
+            let stage = c.activity.and_then(|line| line.stage);
+            assert!(stage.is_some(), "{name} {}: {:?}", c.card_id, c.state);
+        }
+    }
+}
+
+#[test]
 fn a_card_that_does_not_move_says_why_with_the_engines_own_facts() {
     // §27.3 `StallReason`: the class is the one of the reason, the reason names a card exactly
     // when it is about one, and the stored facts stand beside the reason that needs them.
