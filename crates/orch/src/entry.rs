@@ -129,7 +129,7 @@ fn answering(root: &Path) -> Result<bool, ClientError> {
     }
 }
 
-/// The manager's own note of the repository it serves, for [`Place::elsewhere`].
+/// The manager's own note of the repository it serves, for [`Place::served_here`].
 pub(crate) fn note_serving(paths: &StatePaths, repo: &str) {
     // Only what `orch` says in another folder depends on it.
     let _ = std::fs::write(paths.root.join(SERVING), repo);
@@ -287,14 +287,20 @@ impl Place {
             .flatten()
     }
 
-    /// The folder the running manager serves, when it is not this one.
-    fn elsewhere(&self) -> Option<String> {
-        let serving = std::fs::read_to_string(self.paths.root.join(SERVING)).ok()?;
+    /// Refuse while the running manager serves another folder.
+    fn served_here(&self) -> Result<(), Reply> {
+        let Ok(serving) = std::fs::read_to_string(self.paths.root.join(SERVING)) else {
+            return Ok(());
+        };
         if self.known().as_deref() == Some(serving.as_str()) {
-            return None;
+            return Ok(());
         }
-        let folder = install::folder_of(&self.paths, &serving).ok().flatten()?;
-        Some(shown(&folder))
+        let Ok(Some(folder)) = install::folder_of(&self.paths, &serving) else {
+            return Ok(());
+        };
+        // A folder that cannot be read, as without a usable git, may be the one it serves.
+        self.folder()?;
+        Err(refuse(Msg::OpenElsewhere, &[("folder", &shown(&folder))]))
     }
 
     /// Whether the control folder has routes: the person's own, which only they confirm.
@@ -929,8 +935,8 @@ pub(crate) fn open(place: &Place) -> Reply {
     }
     match answering(&place.paths.root) {
         Ok(true) => {
-            if let Some(folder) = place.elsewhere() {
-                return refuse(Msg::OpenElsewhere, &[("folder", &folder)]);
+            if let Err(reply) = place.served_here() {
+                return reply;
             }
             // It may run without a route: the person can have logged in since. Files that wait
             // to be applied are the home's to show.
@@ -950,8 +956,8 @@ pub(crate) fn open(place: &Place) -> Reply {
                 return reply;
             }
             // Another terminal can have started one for its folder meanwhile.
-            if let Some(folder) = place.elsewhere() {
-                return refuse(Msg::OpenElsewhere, &[("folder", &folder)]);
+            if let Err(reply) = place.served_here() {
+                return reply;
             }
         }
         Err(error) => {
@@ -1026,9 +1032,9 @@ pub(crate) fn sentence(place: &Place, words: &[String]) -> Reply {
         return propose(place, intent).unwrap_or_else(|reply| reply);
     }
     if let Ok(true) = answering(&place.paths.root)
-        && let Some(folder) = place.elsewhere()
+        && let Err(reply) = place.served_here()
     {
-        return refuse(Msg::OpenElsewhere, &[("folder", &folder)]);
+        return reply;
     }
     let Some(repo) = place.known() else {
         return refuse(Msg::SayNotReady, &[]);

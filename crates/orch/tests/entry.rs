@@ -934,6 +934,27 @@ fn enter_starts_a_manager_that_outlives_the_screen_and_takes_a_sentence() {
         assert_eq!(code, 1);
         assert!(text.contains(&ko("open_elsewhere")), "{text}");
     }
+    // Nor is its own folder taken for another one by a terminal whose git cannot read it.
+    fs::create_dir(home.0.join("old")).unwrap();
+    script(
+        &home.0.join("old/git"),
+        "#!/bin/sh\necho 'git version 2.34.1'\n",
+    );
+    let old = home.0.join("old/start");
+    let start = home.start();
+    script(
+        &old,
+        &format!(
+            "#!/bin/sh\nPATH='{}':\"$PATH\" exec '{}' \"$@\"\n",
+            home.0.join("old").display(),
+            start.display()
+        ),
+    );
+    for args in [&[][..], &["make a page"]] {
+        let (code, text) = home.types_at(&old, "work", args).ends();
+        assert_eq!(code, 1);
+        assert!(text.contains(&ko("open_no_git")), "{text}");
+    }
     let (code, text) = home.types(&["stop"]).ends();
     assert_eq!(code, 0, "{text}");
     home.no_manager();
