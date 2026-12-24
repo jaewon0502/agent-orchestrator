@@ -2285,8 +2285,14 @@ fn open_by_hand(f: &mut Fixture, now: f64) {
 }
 
 fn hand_in(f: &mut Fixture, tree: &str, now: f64) -> read::AttemptRow {
-    use orch_engine::hold_actions::{HoldActionOutcome, complete_workspace_fix_with_tree};
-    let change = f.git.numstat::<&str>(&f.base, tree, &[]).unwrap();
+    use orch_engine::hold_actions::{
+        HoldActionOutcome, complete_workspace_fix_with_tree, workspace_kv_key,
+    };
+    let opened = read::kv_get(&f.conn, &workspace_kv_key(CARD))
+        .unwrap()
+        .unwrap();
+    let from = opened["source_tree"].as_str().unwrap();
+    let change = f.git.numstat::<&str>(from, tree, &[]).unwrap();
     assert!(matches!(
         complete_workspace_fix_with_tree(&mut f.conn, CARD, tree, &change, &[], now).unwrap(),
         HoldActionOutcome::Applied { .. }
@@ -2378,8 +2384,8 @@ fn after_a_persons_fix_the_next_worker_gets_its_diff_statistics_and_no_earlier_w
         assert!(f.timed(&clock).tick().unwrap());
     }
 
-    let stats = serde_json::json!({"files": 1, "added": 1, "deleted": 0,
-        "paths": [{"path": "notes.txt", "added": 1, "deleted": 0}]});
+    let stats = serde_json::json!({"files": 1, "added": 1, "deleted": 1,
+        "paths": [{"path": "notes.txt", "added": 1, "deleted": 1}]});
     let next = f.worker.handoffs[3].as_ref().unwrap();
     assert_eq!(next["human_change"], stats);
     assert_eq!(next["human_hint"], HINT);

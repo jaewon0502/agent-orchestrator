@@ -218,8 +218,9 @@ pub enum HoldActionOutcome {
         attempt_id: String,
         failures: Vec<String>,
     },
-    /// Human workspace submission changed nothing (`result_tree == start_tree`). No attempt is
-    /// recorded or issued; the card stays `held` and the workspace stays open for a resubmit.
+    /// Human workspace submission changed nothing: `result_tree` is the attempt's start tree or
+    /// the tree the folder was filled with. No attempt is recorded or issued; the card stays
+    /// `held` and the workspace stays open for a resubmit.
     NoChanges { card_id: String },
     /// Card is no longer in an actionable `held` state (or no open workspace exists for
     /// `hold_workspace_done`).
@@ -714,11 +715,11 @@ pub fn record_workspace_opened(
 #[derive(Clone, Copy, Debug, Default)]
 pub struct WorkspaceSource<'a> {
     pub base_sha: Option<&'a str>,
-    /// The start tree of the attempt: what the person's change is compared with.
+    /// The start tree of the attempt, against which the checks read the whole change.
     pub start_tree: Option<&'a str>,
-    /// The tree the folder was filled with.
+    /// The tree the folder was first filled with: what differs from it is the person's.
     pub source_tree: Option<&'a str>,
-    /// The card's last attempt then, whose work the folder shows.
+    /// The worker's attempt that tree came from; `None` when no worker had tried.
     pub attempt: Option<&'a str>,
 }
 
@@ -812,19 +813,19 @@ pub(crate) fn workspace_refusal(
 
 /// Who built most of a tree a person hands back. The folder showed the work of `attempt`, so
 /// the judge must be another model than that one (§25.5). Only a folder opened on a tree no
-/// worker submitted is the person's own. `None` when the attempt's model is not known: no
-/// judge may then take the tree for the person's.
+/// worker submitted is the person's own. An unknown model is an error: no judge could ever be
+/// chosen for the tree, and none may take it for the person's.
 fn fix_builder(
     tx: &Transaction<'_>,
     attempt: Option<&read::AttemptRow>,
-) -> Result<Option<Value>, StoreError> {
+) -> Result<Value, StoreError> {
     let submitted = |a: &&read::AttemptRow| {
         a.result_tree
             .as_deref()
             .is_some_and(|t| !t.trim().is_empty())
     };
     let Some(attempt) = attempt.filter(submitted) else {
-        return Ok(Some(json!({"model_vendor": "human", "model": "human"})));
+        return Ok(json!({"model_vendor": "human", "model": "human"}));
     };
     let mut builder = match read::kv_get(tx, &format!("attempt:{}:builder", attempt.id))? {
         Some(Value::Object(saved)) => saved,
@@ -832,7 +833,7 @@ fn fix_builder(
             let mut stmt = tx.prepare("SELECT model_vendor, model FROM offerings WHERE id = ?1")?;
             let mut rows = stmt.query([&attempt.offering_id])?;
             let Some(row) = rows.next()? else {
-                return Ok(None);
+                return Err(StoreError::Invalid("the model of the attempt is not known"));
             };
             let mut live = Map::new();
             live.insert("model_vendor".to_owned(), json!(row.get::<_, String>(0)?));
@@ -843,12 +844,14 @@ fn fix_builder(
     if let Some(served) = &attempt.served_model {
         builder.insert("served_model".to_owned(), json!(served));
     }
-    Ok(Some(Value::Object(builder)))
+    Ok(Value::Object(builder))
 }
 
 /// Record a collected human workspace tree as an `offering_id = "human"` worker attempt
-/// (DESIGN §25.5). `change` is what git counts between the start tree and `result_tree`.
+/// (DESIGN §25.5). `change` is what git counts between the tree the folder was first filled
+/// with and `result_tree`.
 ///
+/// - A folder handed in as it was filled holds nothing of the person's: no attempt.
 /// - When `check_failures` is non-empty, records the attempt with `outcome = "failed"` and keeps
 ///   the card `held` (workspace remains open so the human can fix and resubmit).
 /// - When `check_failures` is empty, records the attempt with `role = card.kind`,
@@ -897,6 +900,11 @@ pub fn complete_workspace_fix_with_tree(
         else {
             return Ok(HoldActionOutcome::Stale);
         };
+        if result_tree == start_tree
+            || ws.get("source_tree").and_then(Value::as_str) == Some(result_tree)
+        {
+            return Ok(HoldActionOutcome::NoChanges { card_id: card.id });
+        }
         let opened_at = ws.get("opened_at").and_then(Value::as_f64).unwrap_or(now);
         let attempts = read::list_attempts_for_card(tx, card_id)?;
         // A worker may have run while the folder was open. The engine goes on with the card's
@@ -934,9 +942,6 @@ pub fn complete_workspace_fix_with_tree(
             });
         }
 
-        if result_tree == start_tree {
-            return Ok(HoldActionOutcome::NoChanges { card_id: card.id });
-        }
         let attempt_id = work::issue_id(tx, IdKind::Attempt)?;
 
         tx.execute(
@@ -969,13 +974,13 @@ pub fn complete_workspace_fix_with_tree(
             "at": now,
         });
         work::set_attempt_end_mark(tx, &attempt_id, &end_mark)?;
+        // A record without an attempt: no worker had tried, or it is older than that field.
         let source = match ws.get("source_attempt").and_then(Value::as_str) {
             Some(id) => attempts.iter().find(|a| a.id == id),
-            None => attempts.last(),
+            None => attempts.iter().rfind(|a| a.offering_id != "human"),
         };
-        if let Some(builder) = fix_builder(tx, source)? {
-            kv_set(tx, &format!("attempt:{attempt_id}:builder"), &builder, now)?;
-        }
+        let builder = fix_builder(tx, source)?;
+        kv_set(tx, &format!("attempt:{attempt_id}:builder"), &builder, now)?;
         crate::manager::handoff::hand_back(tx, &card.id, change, now)?;
         ws.insert("completed_at".to_owned(), json!(now));
         ws.insert("attempt_id".to_owned(), json!(&attempt_id));
@@ -1916,6 +1921,34 @@ mod tests {
             read::kv_get(&conn, "attempt:A1:builder").unwrap(),
             Some(json!({"model_vendor": "human", "model": "human"}))
         );
+    }
+
+    #[test]
+    fn a_fix_of_work_by_an_unknown_model_leaves_the_card_held() {
+        let (_d, mut conn) = setup_held_db();
+        let id = |c: &str| c.repeat(40);
+        conn.execute(
+            "INSERT INTO attempts (id, card_id, lineage_id, role, offering_id, host_id, base_sha, \
+             start_tree, started_at, ended_at, outcome, result_tree) \
+             VALUES ('A1', 'C00014', 'L1', 'build', 'gone', 'local', ?1, ?1, 1.0, 2.0, 'failed', ?2)",
+            (id("1"), id("2")),
+        )
+        .unwrap();
+        let source = WorkspaceSource {
+            base_sha: Some(&id("1")),
+            start_tree: Some(&id("1")),
+            source_tree: Some(&id("2")),
+            attempt: Some("A1"),
+        };
+        record_workspace_opened_with_tree(&mut conn, "C00014", "/tmp/ws/C00014", &source, NOW)
+            .unwrap();
+        // No judge could be chosen for it, so it may not leave the hold.
+        let fix = complete_workspace_fix_with_tree(&mut conn, "C00014", &id("3"), &[], &[], NOW);
+        assert!(fix.is_err(), "{fix:?}");
+        let card = read::get_card(&conn, "C00014").unwrap().unwrap();
+        assert_eq!(card.state, "held");
+        let attempts = read::list_attempts_for_card(&conn, "C00014").unwrap();
+        assert_eq!(attempts.len(), 1);
     }
 
     #[test]

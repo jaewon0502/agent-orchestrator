@@ -2546,11 +2546,20 @@ impl Board {
             .as_ref()
             .and_then(|a| a.result_tree.as_deref())
             .filter(|t| !t.trim().is_empty());
+        let record = orch_store::read::kv_get(conn, &workspace_kv_key(card_id)).map_err(drop)?;
+        let recorded = |name: &str| record.as_ref()?.get(name)?.as_str();
+        // An attempt by hand was made in the folder of the record. What a person changed still
+        // counts from the worker's tree that folder was first filled with.
+        let by_hand = last.as_ref().is_some_and(|a| a.offering_id == "human");
         let mut source = WorkspaceSource {
             base_sha: Some(&base_sha),
             start_tree: Some(&start_tree),
-            source_tree: submitted.or(Some(&start_tree)),
-            attempt: last.as_ref().map(|a| a.id.as_str()),
+            source_tree: recorded("source_tree").filter(|_| by_hand),
+            attempt: if by_hand {
+                recorded("source_attempt")
+            } else {
+                last.as_ref().map(|a| a.id.as_str())
+            },
         };
 
         let human_root = abs_root.join("human");
@@ -2571,36 +2580,28 @@ impl Board {
             return Err(());
         }
         // Reuse the folder so pressing `4` a second time (which has no confirmation modal)
-        // never wipes unsaved edits.
+        // never wipes unsaved edits. It is the last attempt's as long as no worker ran since.
         if folder.is_some()
-            && let Some(Value::Object(existing)) =
-                orch_store::read::kv_get(conn, &workspace_kv_key(card_id)).map_err(drop)?
-            && existing
-                .get("path")
-                .and_then(Value::as_str)
-                .is_some_and(|p| p == ws_str)
-            && existing.get("base_sha").and_then(Value::as_str).is_some()
-            && existing.get("start_tree").and_then(Value::as_str).is_some()
+            && recorded("path") == Some(ws_str)
+            && recorded("base_sha").is_some()
+            && recorded("start_tree").is_some()
+            && recorded("source_attempt") == source.attempt
         {
-            if existing.get("completed_at").is_none_or(Value::is_null) {
-                return Ok(Ok(HoldActionOutcome::WorkspaceOpened {
-                    card_id: card_id.to_owned(),
-                    workspace_path: ws_str.to_owned(),
-                }));
-            }
-            // The last attempt is what this folder handed back: the person goes on from it.
-            if existing
-                .get("attempt_id")
-                .and_then(Value::as_str)
-                .is_some_and(|id| source.attempt == Some(id))
-            {
+            let handed_back = record
+                .as_ref()
+                .and_then(|r| r.get("completed_at"))
+                .is_some_and(|at| !at.is_null());
+            if handed_back {
                 return Ok(record_workspace_opened_with_tree(
                     conn, card_id, ws_str, &source, now,
                 ));
             }
+            return Ok(Ok(HoldActionOutcome::WorkspaceOpened {
+                card_id: card_id.to_owned(),
+                workspace_path: ws_str.to_owned(),
+            }));
         }
-        // A worker ran after this folder was handed back. What the person wrote in it stays
-        // beside the new one.
+        // What the person wrote in a folder of an older attempt stays beside the new one.
         if folder.is_some() {
             let aside = (1u32..)
                 .map(|n| human_root.join(format!("{card_id}.{n}")))
@@ -2624,7 +2625,7 @@ impl Board {
             }
             None => start_tree.clone(),
         };
-        source.source_tree = Some(&cleaned);
+        source.source_tree = source.source_tree.or(Some(&cleaned));
         let made = canonical
             .materialize(&cleaned, &ws_dir, &format!("human-{card_id}"), None)
             .map_err(drop)
@@ -2667,6 +2668,7 @@ impl Board {
         let Some(start_tree) = ws.get("start_tree").and_then(Value::as_str) else {
             return Ok(Finish::Now(Ok(HoldActionOutcome::Stale)));
         };
+        let source_tree = ws.get("source_tree").and_then(Value::as_str);
         let abs_root = self.resolve_abs_state_root(conn)?;
         let ws_dir = PathBuf::from(ws_path);
         let human_root = fs::canonicalize(abs_root.join("human")).map_err(drop)?;
@@ -2694,7 +2696,7 @@ impl Board {
             .map_err(drop)?;
 
         let change = canonical
-            .numstat::<&str>(start_tree, &result_tree, &[])
+            .numstat::<&str>(source_tree.unwrap_or(start_tree), &result_tree, &[])
             .map_err(drop)?;
         let rules = hand_over_rules(conn, &card)?;
         let inspection = crate::manager::checker::inspect(

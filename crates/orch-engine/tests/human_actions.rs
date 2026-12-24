@@ -557,7 +557,8 @@ fn open_folder(db: &mut Db, id: &str) -> PathBuf {
     path.into()
 }
 
-fn hand_back(db: &mut Db, id: &str) -> read::AttemptRow {
+/// The person says they are done and confirms it.
+fn hand_in(db: &mut Db, id: &str) -> ActionResponse {
     let done = ActionParams::HoldWorkspaceDone {
         card_id: CARD.into(),
     };
@@ -568,10 +569,32 @@ fn hand_back(db: &mut Db, id: &str) -> read::AttemptRow {
     let confirm = ActionParams::Confirm {
         challenge_id: challenge.challenge_id,
     };
-    let r = db.act(&format!("{id}-ok"), confirm, None);
+    db.act(&format!("{id}-ok"), confirm, None)
+}
+
+fn hand_back(db: &mut Db, id: &str) -> read::AttemptRow {
+    let r = hand_in(db, id);
     assert_eq!(r.status, ActionStatus::Done, "{r:?}");
     let row = read::list_attempts_for_card(&db.conn, CARD).unwrap().pop();
     row.filter(|a| a.offering_id == "human").unwrap()
+}
+
+fn hand_in_refused(db: &mut Db, id: &str) {
+    let r = hand_in(db, id);
+    assert_eq!(r.status, ActionStatus::Rejected, "{r:?}");
+    assert_eq!(r.error.unwrap().code, "conflict");
+    let card = read::get_card(&db.conn, CARD).unwrap().unwrap();
+    assert_eq!(card.state, "held");
+}
+
+fn builder(db: &Db, attempt: &read::AttemptRow) -> Option<serde_json::Value> {
+    read::kv_get(&db.conn, &format!("attempt:{}:builder", attempt.id)).unwrap()
+}
+
+/// What the next worker is told of the person's change.
+fn human_change(db: &Db) -> serde_json::Value {
+    let handoff = read::kv_get(&db.conn, &format!("card:{CARD}:handoff")).unwrap();
+    handoff.unwrap()["human_change"].clone()
 }
 
 #[test]
@@ -598,19 +621,103 @@ fn a_person_gets_the_workers_tree_without_the_protected_files_it_planted() {
     // Only the person's own edits decide whether the folder passes the path rules.
     fs::write(folder.join("app.txt"), "person\n").unwrap();
     let fix = hand_back(&mut db, "d-1");
-    let builder = read::kv_get(&db.conn, &format!("attempt:{}:builder", fix.id)).unwrap();
     assert_eq!(
-        builder,
+        builder(&db, &fix),
         Some(json!({"model_vendor": "one", "model": "amber"}))
     );
-    let handoff = read::kv_get(&db.conn, &format!("card:{CARD}:handoff")).unwrap();
+    // `notes.txt` is the worker's alone.
     assert_eq!(
-        handoff.unwrap()["human_change"],
-        json!({"files": 2, "added": 2, "deleted": 1, "paths": [
+        human_change(&db),
+        json!({"files": 1, "added": 1, "deleted": 1, "paths": [
             {"path": "app.txt", "added": 1, "deleted": 1},
-            {"path": "notes.txt", "added": 1, "deleted": 0},
         ]})
     );
+}
+
+#[test]
+fn a_folder_handed_in_as_it_was_opened_is_not_a_persons_fix() {
+    let mut db = Db::new("running");
+    held_card(&mut db);
+    let folder = open_folder(&mut db, "o-1");
+    hand_in_refused(&mut db, "d-1");
+    let attempts = read::list_attempts_for_card(&db.conn, CARD).unwrap();
+    assert_eq!(attempts.len(), 1, "nobody made another attempt");
+
+    fs::write(folder.join("app.txt"), "person\n").unwrap();
+    let first = hand_back(&mut db, "d-2");
+    let change = human_change(&db);
+    // Held again for a reason outside the files: the person's own fix may go in as it is.
+    hold_again(&db);
+    assert_eq!(open_folder(&mut db, "o-2"), folder);
+    let second = hand_back(&mut db, "d-3");
+    assert_ne!(first.id, second.id);
+    assert_eq!(first.result_tree, second.result_tree);
+    assert_eq!(human_change(&db), change);
+
+    // The same after the person deleted the folder.
+    hold_again(&db);
+    fs::remove_dir_all(&folder).unwrap();
+    assert_eq!(open_folder(&mut db, "o-3"), folder);
+    let third = hand_back(&mut db, "d-4");
+    assert_eq!(first.result_tree, third.result_tree);
+    assert_eq!(human_change(&db), change);
+}
+
+#[test]
+fn a_fix_names_who_built_the_tree_after_a_refused_hand_in_too() {
+    let mut db = Db::new("running");
+    held_card(&mut db);
+    let folder = open_folder(&mut db, "o-1");
+    fs::write(folder.join("app.txt"), "person\n").unwrap();
+    fs::write(folder.join("AGENTS.md"), "by mistake\n").unwrap();
+    hand_in_refused(&mut db, "d-1");
+    fs::remove_dir_all(&folder).unwrap();
+    assert_eq!(open_folder(&mut db, "o-2"), folder);
+    assert!(!folder.join("AGENTS.md").exists());
+    let fix = hand_back(&mut db, "d-2");
+    assert_eq!(
+        builder(&db, &fix),
+        Some(json!({"model_vendor": "one", "model": "amber"}))
+    );
+
+    // No worker ever tried: the person built all of it.
+    let mut db = Db::new("running");
+    held_card(&mut db);
+    db.conn.execute("DELETE FROM attempts", []).unwrap();
+    let folder = open_folder(&mut db, "o-1");
+    fs::write(folder.join("app.txt"), "person\n").unwrap();
+    fs::write(folder.join("AGENTS.md"), "by mistake\n").unwrap();
+    hand_in_refused(&mut db, "d-1");
+    fs::remove_file(folder.join("AGENTS.md")).unwrap();
+    let fix = hand_back(&mut db, "d-2");
+    assert_eq!(
+        builder(&db, &fix),
+        Some(json!({"model_vendor": "human", "model": "human"}))
+    );
+}
+
+#[test]
+fn an_open_folder_makes_way_for_the_attempt_of_a_worker_that_ran_since() {
+    let mut db = Db::new("running");
+    let shared = held_card(&mut db);
+    let folder = open_folder(&mut db, "o-1");
+    let app = folder.join("app.txt");
+    fs::write(&app, "draft\n").unwrap();
+    worker_attempt(&mut db, &shared, NOW + 1.0);
+    hold_again(&db);
+    assert_eq!(open_folder(&mut db, "o-2"), folder);
+    assert_eq!(fs::read_to_string(&app).unwrap(), "worker\n");
+    let aside = folder.with_file_name(format!("{CARD}.1"));
+    assert_eq!(
+        fs::read_to_string(aside.join("app.txt")).unwrap(),
+        "draft\n"
+    );
+
+    // A refused hand-in is no such attempt.
+    fs::write(folder.join("AGENTS.md"), "by mistake\n").unwrap();
+    hand_in_refused(&mut db, "d-1");
+    assert_eq!(open_folder(&mut db, "o-3"), folder);
+    assert!(folder.join("AGENTS.md").exists());
 }
 
 #[test]
