@@ -569,6 +569,51 @@ fn a_failed_preparation_is_a_decision_of_its_own_page() {
     assert!(row.is_some());
 }
 
+/// The to-do list offers the choices of a failure too. A request without the row it answers is
+/// refused, so each number would do nothing.
+#[test]
+fn a_choice_of_a_failure_names_the_row_that_offers_it() {
+    use orch_contract::TodoKind::{PlanFailed, PrepFailed};
+    let cases = [
+        ("s2_local_fail", PrepFailed),
+        ("s3_plan_failed", PlanFailed),
+    ];
+    for (name, kind) in cases {
+        let failed = |s: &Snapshot| {
+            let mut rows = s.todo.decide_now.iter();
+            let row = rows.find(|i| i.kind == kind);
+            row.map(|i| (i.item_id.clone(), i.version))
+        };
+        for back in [false, true] {
+            let mut mock = MockEngine::load(name).unwrap();
+            for _ in 0..600 {
+                if failed(mock.state()).is_some() {
+                    break;
+                }
+                mock.advance(1.0).unwrap();
+            }
+            let (item, version) = failed(mock.state()).unwrap();
+            let mut r = Rig::start(mock, |_| None);
+            r.until(|r| r.screen.connected());
+            r.settle();
+            r.press(KeyCode::Char(if back { '2' } else { '1' }));
+            if kind == PlanFailed && !back {
+                // The first choice takes a text.
+                "x".chars().for_each(|c| r.press(KeyCode::Char(c)));
+                r.press(KeyCode::Enter);
+            }
+            r.answered();
+            let engine = r.engine.lock().unwrap();
+            let sent: Vec<_> = engine
+                .acts
+                .iter()
+                .map(|a| (a.item_id.clone(), a.expect.item_version))
+                .collect();
+            assert_eq!(sent, [(Some(item), Some(version))], "{name} {back}");
+        }
+    }
+}
+
 #[test]
 fn a_page_asks_for_a_decision_only_where_one_can_be_sent() {
     let l = Locale::Ko;
