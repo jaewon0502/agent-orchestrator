@@ -8,8 +8,8 @@ use orch_contract::{
     ActivityLine, ActivityVerb, ArtifactForm, AttemptMode, BriefingScope, CONTRACT_VERSION,
     CardRow, CardState, CommanderState, CommanderView, Counters, DisplayText, EngineHealth,
     EngineState, GoalPhase, GoalRow, HoldBrief, HoldKind, LandingTarget, LeaseState, MessageRef,
-    Milestone, OrchestrationView, PlaybookKind, PremiseReport, RecoveryBanner, RunMode, Snapshot,
-    StopState, TextOrigin, VerifyShare,
+    Milestone, MilestoneRow, OrchestrationView, PlaybookKind, PremiseReport, RecoveryBanner,
+    RunMode, Snapshot, StopState, TextOrigin, VerifyShare,
 };
 use orch_store::read::{self, AttemptRow, LineageRow, StopRow};
 use orch_store::{Connection, StoreError, notices, v4, work};
@@ -788,6 +788,10 @@ pub fn explained(
             .find(|(a, _)| Some(&a.id) == card.attempt_id.as_ref())
             .map(|(_, model)| model.clone());
     }
+    let mut milestones = milestones(conn)?;
+    for goal in &mut snap.goals {
+        goal.milestones = milestones.remove(&goal.goal_id).unwrap_or_default();
+    }
     let stalls = stall::stalls(conn, now)?;
     for card in &mut snap.cards {
         let Some(stalled) = stalls.get(&card.card_id) else {
@@ -810,6 +814,36 @@ pub fn explained(
     }
     fit_wire_limit(&mut snap)?;
     Ok(snap)
+}
+
+/// The progress of each milestone of every goal (§27.3 `MilestoneRow`), by goal. A milestone
+/// counts the cards `cards_total` counts; those the manager works on count as running.
+fn milestones(conn: &Connection) -> Result<HashMap<String, Vec<MilestoneRow>>, StoreError> {
+    let mut goals: HashMap<String, Vec<MilestoneRow>> = HashMap::new();
+    if orch_store::user_version(conn)? < 4 {
+        return Ok(goals);
+    }
+    let mut stmt = conn.prepare(
+        "SELECT goal_id, milestone, COUNT(*), SUM(state = 'merged'), \
+             SUM(state IN ('running', 'checking', 'red_check', 'judging', 'queued', 'merging', \
+                 'waiting_env')), \
+             SUM(state = 'held') \
+         FROM cards WHERE milestone IS NOT NULL GROUP BY goal_id, milestone ORDER BY milestone",
+    )?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let Some(milestone) = text_enum(&row.get::<_, String>(1)?) else {
+            continue;
+        };
+        goals.entry(row.get(0)?).or_default().push(MilestoneRow {
+            milestone,
+            total: row.get(2)?,
+            merged: row.get(3)?,
+            running: row.get(4)?,
+            held: row.get(5)?,
+        });
+    }
+    Ok(goals)
 }
 
 /// §27.3 `CardRow`. Only a running card shows its attempt; its model and the activity are

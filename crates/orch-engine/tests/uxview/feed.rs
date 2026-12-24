@@ -3,8 +3,8 @@
 //! + the events after it = the next snapshot"), `seq` rising by one per event.
 
 use orch_contract::{
-    ActivityVerb, EngineState, GoalPhase, LeaseState, ModelConfidence, Snapshot, UxEvent,
-    UxEventBody, reduce, reduce_all,
+    ActivityVerb, EngineState, GoalPhase, LeaseState, Milestone, ModelConfidence, Snapshot,
+    UxEvent, UxEventBody, reduce, reduce_all,
 };
 use orch_engine::human::wire;
 use orch_engine::manager::codec::spec_to_value;
@@ -57,6 +57,26 @@ fn step(db: &Db, feed: &mut Feed, now: f64) -> Vec<UxEvent> {
 
 fn set(db: &Db, sql: &str) {
     db.conn.execute(sql, []).expect(sql);
+}
+
+/// Give a card a spec the engine can read: the reason of one it cannot is that it cannot.
+fn spec(db: &Db, id: &str, spec: &CardSpec) {
+    db.conn
+        .execute(
+            "UPDATE cards SET kind = ?, spec = ? WHERE id = ?",
+            (
+                orch_engine::model::kind_str(spec.kind),
+                spec_to_value(spec).to_string(),
+                id,
+            ),
+        )
+        .expect("spec");
+}
+
+fn state(db: &Db, id: &str, state: &str) {
+    db.conn
+        .execute("UPDATE cards SET state = ? WHERE id = ?", [state, id])
+        .expect("state");
 }
 
 #[test]
@@ -462,14 +482,8 @@ fn a_retry_that_came_due_is_sent_without_a_write() {
     let db = db();
     db.goal("G00001", "active", "Goal");
     db.card("C00001", "G00001", "ready", None, 50.0);
-    // A card the engine can read: the reason of one it cannot is that it cannot.
-    let spec = CardSpec::new("C00001", CardKind::Chore, "t", "g");
-    db.conn
-        .execute(
-            "UPDATE cards SET spec = ? WHERE id = 'C00001'",
-            [spec_to_value(&spec).to_string()],
-        )
-        .unwrap();
+    let chore = CardSpec::new("C00001", CardKind::Chore, "t", "g");
+    spec(&db, "C00001", &chore);
     set(
         &db,
         &format!(
@@ -483,4 +497,47 @@ fn a_retry_that_came_due_is_sent_without_a_write() {
     assert!(step(&db, &mut feed, NOW + 29.0).is_empty());
     assert!(!step(&db, &mut feed, NOW + 30.0).is_empty());
     assert_eq!(verb(&feed), None);
+}
+
+#[test]
+fn a_goal_carries_the_progress_of_its_milestones() {
+    let db = db();
+    db.goal("G00001", "active", "Goal");
+    db.goal("G00002", "active", "Other");
+    for (n, milestone, state) in [
+        (1, "M2", "waiting"),
+        (2, "M1", "merged"),
+        (3, "M1", "judging"),
+        (4, "M1", "held"),
+    ] {
+        let id = format!("C0000{n}");
+        db.card(&id, "G00001", state, None, 50.0);
+        set(
+            &db,
+            &format!("UPDATE cards SET milestone = '{milestone}' WHERE id = '{id}'"),
+        );
+    }
+    let mut feed = start(&db);
+    let rows = |feed: &Feed| -> Vec<_> {
+        let goal = &feed.snapshot().goals[0];
+        let rows = goal.milestones.iter();
+        rows.map(|r| (r.milestone, r.total, r.merged, r.running, r.held))
+            .collect()
+    };
+    assert_eq!(
+        rows(&feed),
+        [(Milestone::M1, 3, 1, 1, 1), (Milestone::M2, 1, 0, 0, 0)]
+    );
+    assert_eq!(feed.snapshot().goals[1].milestones, []);
+
+    state(&db, "C00003", "merged");
+    let events = step(&db, &mut feed, NOW + 1.0);
+    assert!(kinds(&events).contains(&"goal_upsert".to_owned()));
+    assert_eq!(rows(&feed)[0], (Milestone::M1, 3, 2, 0, 1));
+    // Queued instead of judged: the same progress.
+    state(&db, "C00001", "judging");
+    step(&db, &mut feed, NOW + 2.0);
+    state(&db, "C00001", "queued");
+    let events = step(&db, &mut feed, NOW + 3.0);
+    assert!(!kinds(&events).contains(&"goal_upsert".to_owned()));
 }
