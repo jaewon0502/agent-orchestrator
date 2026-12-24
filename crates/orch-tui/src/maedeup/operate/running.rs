@@ -13,16 +13,16 @@ use super::{
 use crate::{
     link::{Diagnosis, FeedbackState},
     maedeup::{
-        mapping::{model_name, notice, plain, skipped, stall},
+        mapping::{ecosystem_label, model_name, notice, plain, skipped, stall, word},
         theme::*,
     },
 };
 use orch_contract::{
     ActionKind, ActionResult, ActionSpec, ActivityVerb, AttemptMode, CardRow, CardState, CauseAsk,
-    CauseAskState, DisplayText, EngineState, Expect, FailureDiagnosis, HoldBrief, HoldKind,
-    LeaseState, Locale, MessageKey, MessageRef, Milestone, Outcome, PlainMessageRef, PremiseReport,
-    PromoteStep, ProofBundle, ProofFailedRef, RouteOption, RunMode, Scalar, Snapshot, TextOrigin,
-    TodoItem, TodoKind, Urgency, ids::Kind,
+    CauseAskState, ChoiceOption, DisplayText, EngineState, Expect, FailureDiagnosis, HoldBrief,
+    HoldKind, LeaseState, Locale, MessageKey, MessageRef, Milestone, Outcome, PlainMessageRef,
+    PremiseReport, PromoteStep, ProofBundle, ProofFailedRef, RouteOption, RunMode, Scalar,
+    Snapshot, TextOrigin, TodoItem, TodoKind, Urgency, ids::Kind,
 };
 use ratatui::{crossterm::event::KeyCode, style::Color, text::Line};
 use serde_json::{Value, json};
@@ -309,20 +309,29 @@ fn untargeted_stop(s: &Snapshot) -> Option<P> {
     Some(resume(scope, Some(id.clone())))
 }
 
-/// The one value that a row's action leaves for the parameter `name`.
-fn only<'a>(item: &'a TodoItem, action: ActionKind, name: &str) -> Option<&'a str> {
-    let spec = item.actions.iter().find(|a| a.action == Some(action))?;
+/// The one choice that a row's action leaves for the parameter `name`.
+fn only<'a>(spec: &'a ActionSpec, name: &str) -> Option<&'a ChoiceOption> {
     let param = spec.params.iter().find(|p| p.name == name)?;
     match param.choices.as_slice() {
-        [choice] => Some(&choice.value),
+        [choice] => Some(choice),
         _ => None,
     }
 }
 
+/// What a row's action does, in words. Yes and no to a package are one action with one name, and
+/// only their choice tells them apart.
+pub(super) fn act_name(l: Locale, spec: &ActionSpec) -> String {
+    let choice = (spec.action == Some(ActionKind::PackageDecide))
+        .then(|| only(spec, "decision"))
+        .flatten();
+    label(l, choice.map_or(&spec.label, |choice| &choice.label))
+}
+
 /// The request behind a row's action, from typed fields alone. `None` for an action that this
 /// page does not run.
-fn row_params(s: &Snapshot, item: &TodoItem, action: ActionKind) -> Option<P> {
-    Some(match (item.kind, action) {
+fn row_params(s: &Snapshot, item: &TodoItem, spec: &ActionSpec) -> Option<P> {
+    let value = |name| Some(only(spec, name)?.value.clone());
+    Some(match (item.kind, spec.action?) {
         (_, ActionKind::TodoDismiss) if item.urgency == Urgency::Fyi => P::TodoDismiss {
             item_id: item.item_id.clone(),
         },
@@ -346,14 +355,14 @@ fn row_params(s: &Snapshot, item: &TodoItem, action: ActionKind) -> Option<P> {
             }
         }
         (_, ActionKind::CredConnect) => P::CredConnect {
-            harness: only(item, action, "harness")?.to_owned(),
+            harness: value("harness")?,
         },
         (_, ActionKind::CliRecheck) => P::CliRecheck {
-            harness: only(item, action, "harness")?.to_owned(),
+            harness: value("harness")?,
         },
         (TodoKind::DaemonMissing, ActionKind::SettingsPromote) => {
             let step = PromoteStep::Daemon;
-            (only(item, action, "step")? == step.as_str()).then_some(P::SettingsPromote { step })?
+            (value("step")? == step.as_str()).then_some(P::SettingsPromote { step })?
         }
         (TodoKind::Unhold, ActionKind::HoldAcceptReplan) => P::HoldAcceptReplan {
             card_id: item
@@ -362,6 +371,10 @@ fn row_params(s: &Snapshot, item: &TodoItem, action: ActionKind) -> Option<P> {
                 .filter(|p| p.replan.is_some())?
                 .card_id
                 .clone(),
+        },
+        (TodoKind::PackageRequest, ActionKind::PackageDecide) => P::PackageDecide {
+            request_id: item.package.as_ref()?.request_id.clone(),
+            decision: value("decision")?,
         },
         _ => return None,
     })
@@ -376,7 +389,7 @@ pub(super) fn row_step(s: &Snapshot, row: &TodoItem, key: &str) -> Option<Step> 
     if let Some(text) = command(spec) {
         return Some(Step::Copy(text.into()));
     }
-    let params = row_params(s, row, spec.action?)?;
+    let params = row_params(s, row, spec)?;
     Some(Step::Send(match params {
         // It looks at the CLI, whatever has become of the row (§27.5).
         P::CliRecheck { .. } => Box::new(Request::alone(params)),
@@ -408,7 +421,7 @@ fn runs_row(v: &View, item: &TodoItem, spec: &ActionSpec) -> bool {
         return false;
     }
     match spec.action {
-        Some(action) => row_params(v.snapshot, item, action).is_some(),
+        Some(_) => row_params(v.snapshot, item, spec).is_some(),
         None => row_page(v, item, spec).is_some() || command(spec).is_some(),
     }
 }
@@ -418,7 +431,7 @@ fn runs_row(v: &View, item: &TodoItem, spec: &ActionSpec) -> bool {
 fn decidable(s: &Snapshot, item: &TodoItem) -> bool {
     let mut specs = item.actions.iter().filter(|spec| sole_key(item, spec));
     specs.any(|spec| match spec.action {
-        Some(action) => row_params(s, item, action).is_some(),
+        Some(_) => row_params(s, item, spec).is_some(),
         None => spec.query.as_deref() == Some("diagnosis") && diagnosable(s, item),
     })
 }
@@ -543,7 +556,11 @@ pub(super) fn anywhere(s: &Snapshot, params: P) -> Box<Request> {
         _ => return Box::new(Request::alone(params)),
     };
     let mut rows = s.todo.decide_now.iter().chain(&s.todo.fyi);
-    let row = rows.find(|row| row.target.is_none() && only(row, action, name) == Some(value));
+    let row = rows.find(|row| {
+        let mut specs = row.actions.iter().filter(|a| a.action == Some(action));
+        let offered = specs.next().and_then(|spec| only(spec, name));
+        row.target.is_none() && offered.is_some_and(|choice| choice.value == value)
+    });
     match row {
         Some(row) => on_row(row, params),
         None => Box::new(Request::alone(params)),
@@ -674,7 +691,7 @@ fn list_key(v: &View, code: KeyCode) -> Step {
     if let Some(text) = command(spec) {
         return Step::Copy(text.into());
     }
-    match spec.action.and_then(|a| row_params(v.snapshot, row, a)) {
+    match row_params(v.snapshot, row, spec) {
         Some(params) => Step::Send(on_row(row, params)),
         None => Step::Tell(T::Unsupported),
     }
@@ -737,10 +754,10 @@ fn accepts_replan(s: &Snapshot, row: &TodoItem) -> Option<P> {
         .actions
         .iter()
         .filter(|a| a.action == Some(ActionKind::HoldAcceptReplan));
-    let (Some(_), None) = (offers.next(), offers.next()) else {
+    let (Some(offer), None) = (offers.next(), offers.next()) else {
         return None;
     };
-    row_params(s, row, ActionKind::HoldAcceptReplan)
+    row_params(s, row, offer)
 }
 
 fn write(v: &View, id: &str, text: String) -> Result<Request, T> {
@@ -802,8 +819,8 @@ pub(super) fn pause(s: &Snapshot) -> Step {
     }
 }
 
-fn choice(l: Locale, key: &str, spec: &PlainMessageRef, runs: bool) -> Line<'static> {
-    let mut text = format!("  {}  {}", plain(key), label(l, spec));
+fn choice(l: Locale, key: &str, name: &str, runs: bool) -> Line<'static> {
+    let mut text = format!("  {}  {name}", plain(key));
     if !runs {
         text.push_str(" · ");
         text.push_str(T::Unsupported.text(l));
@@ -879,9 +896,10 @@ fn heading(v: &View, row: &TodoItem) -> String {
     let mut text = notice(v.locale, &row.title);
     if row.kind == TodoKind::ResumeScope
         && row.repo_changes.is_none()
+        && let Some(spec) = (row.actions.iter()).find(|a| a.action == Some(ActionKind::Resume))
         && let Some(P::Resume {
             target: Some(id), ..
-        }) = row_params(v.snapshot, row, ActionKind::Resume)
+        }) = row_params(v.snapshot, row, spec)
     {
         text.push_str(&format!(" · {}", plain(&id)));
     }
@@ -955,13 +973,7 @@ fn draw_list(v: &View, out: &mut Lines) -> Focus {
         if !picked {
             continue;
         }
-        let enter = |key| {
-            let label = PlainMessageRef {
-                key,
-                args: Default::default(),
-            };
-            choice(l, "enter", &label, true)
-        };
+        let enter = |key| choice(l, "enter", &word(l, key), true);
         match entry {
             Entry::Recovery(_) => out.push(enter(MessageKey::ActionRecoveryResumeLabel)),
             Entry::Preview => out.push(enter(MessageKey::ViewProof)),
@@ -977,6 +989,8 @@ fn draw_list(v: &View, out: &mut Lines) -> Focus {
                     out.push(Line::from(span(format!("  {text}"), GOLD)));
                 }
                 if let Some(package) = &row.package {
+                    let from = ecosystem_label(l, package.ecosystem);
+                    out.push(Line::from(span(format!("  {from}"), TEXT)));
                     block(l, &package.reason, out);
                 }
                 if let Some(report) = &row.premise_report {
@@ -985,7 +999,7 @@ fn draw_list(v: &View, out: &mut Lines) -> Focus {
                 for spec in &row.actions {
                     // Beside a choice it would promise that choice and do something else.
                     let key = if page_key(&spec.key) { " " } else { &spec.key };
-                    out.push(choice(l, key, &spec.label, runs_row(v, row, spec)));
+                    out.push(choice(l, key, &act_name(l, spec), runs_row(v, row, spec)));
                 }
             }
         }
@@ -1276,13 +1290,9 @@ fn draw_proof(v: &View, proof: &Proof, out: &mut Lines) -> Focus {
         }
         let text = format!("  {}", command(spec).unwrap_or_default());
         out.push(Line::from(span(text, WHITE)));
-        out.push(choice(l, &spec.key, &spec.label, true));
+        out.push(choice(l, &spec.key, &label(l, &spec.label), true));
     }
-    let changes = PlainMessageRef {
-        key: MessageKey::ViewDiff,
-        args: Default::default(),
-    };
-    out.push(choice(l, "d", &changes, true));
+    out.push(choice(l, "d", &word(l, MessageKey::ViewDiff), true));
     focus
 }
 
@@ -1374,7 +1384,7 @@ fn draw_hold(v: &View, row: &TodoItem, d: &FailureDiagnosis, out: &mut Lines) ->
         }
         if !runs {
             let key = shown_key(d, &all, &spec.key, false);
-            out.push(choice(l, key, &spec.label, false));
+            out.push(choice(l, key, &label(l, &spec.label), false));
         }
     }
     if let Some(ActionResult::WorkspacePath {

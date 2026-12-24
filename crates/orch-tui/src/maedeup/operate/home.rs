@@ -1,7 +1,6 @@
 //! The keys of the home: what the selected row of `todo` offers (DESIGN.md §26.4, §26.11).
 use super::{
-    Content, Operate, SETTLE, T, draw::label, find, finish, over::Page, page::Step, peek, running,
-    stop,
+    Content, Operate, SETTLE, T, find, finish, over::Page, page::Step, peek, running, stop,
 };
 use crate::link::ForegroundFrame;
 use crate::maedeup::mapping::decide_order;
@@ -410,7 +409,7 @@ impl Operate {
             let text = match (&act, spec) {
                 (Act::Read, _) => T::RowRead.text(l).into(),
                 (Act::Page { press: false, .. } | Act::Over(_), _) => T::RowOpen.text(l).into(),
-                (_, Some(spec)) => label(l, &spec.label),
+                (_, Some(spec)) => running::act_name(l, spec),
                 (_, None) => continue,
             };
             let shown = if name == "enter" { "Enter" } else { name };

@@ -154,7 +154,7 @@ fn stopped_part(item: &TodoItem, snapshot: &Snapshot) -> String {
     text.fill(snapshot.modes.locale, &[("name", &plain(target))])
 }
 
-fn ecosystem_label(l: Locale, ecosystem: Ecosystem) -> &'static str {
+pub(super) fn ecosystem_label(l: Locale, ecosystem: Ecosystem) -> &'static str {
     match ecosystem {
         Ecosystem::Pypi => "PyPI",
         Ecosystem::Npm => "npm",

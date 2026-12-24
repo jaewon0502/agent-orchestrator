@@ -777,7 +777,14 @@ fn goals_stopped_with_the_lease_resume_once_and_a_restart_offers_nothing() {
 
 #[test]
 fn a_decision_the_engine_does_not_run_is_shown_without_a_request() {
-    let mut r = Rig::load("home_running", 0.0);
+    let mut data = scenario("home_running");
+    let rows = data["snapshot"]["todo"]["decide_now"].as_array_mut();
+    for row in rows.unwrap() {
+        if row["kind"] == "package_request" {
+            row["actions"][0]["params"] = json!([]);
+        }
+    }
+    let mut r = Rig::start(&data, 0.0, OPERATE);
     let rows = r.state().todo.decide_now.len();
     for _ in 0..rows {
         if r.draw().contains(ko(T::Unsupported)) {

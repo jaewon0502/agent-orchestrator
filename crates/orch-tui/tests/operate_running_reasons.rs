@@ -267,7 +267,7 @@ fn each_card_says_its_state_its_reason_and_who_acts() {
     let mut seen = 0;
     for (state, texts) in [
         ("held", &[T::CardHeld, T::Why, T::YouDecide][..]),
-        ("waiting_env", &[T::CardEnv, T::SeeOnly]),
+        ("waiting_env", &[T::CardEnv, T::YouDecide]),
         ("judging", &[T::CardJudging, T::NoAsk]),
         ("waiting", &[T::CardWaiting, T::NotGiven, T::NoAsk]),
         ("running", &[T::CardRunning, T::NoAsk]),
@@ -464,9 +464,14 @@ fn a_hold_without_a_row_is_still_explained_and_answers_nothing() {
 
 #[test]
 fn a_decision_this_page_cannot_send_is_not_one_that_waits_here() {
-    // The only row is a package request, which the engine does not run yet.
+    // The only rows are package requests that do not say what a yes or a no is.
     let mut data = scenario("package_request_review");
     data["responses"] = json!([]);
+    mutate(&mut data, &mut |map| {
+        if map.get("action") == Some(&json!("package_decide")) {
+            map.insert("params".into(), json!([]));
+        }
+    });
     let mut mock = MockEngine::from_json(&data.to_string()).unwrap();
     mock.play_to_end().unwrap();
     let rows = mock.state().todo.decide_now.len();
