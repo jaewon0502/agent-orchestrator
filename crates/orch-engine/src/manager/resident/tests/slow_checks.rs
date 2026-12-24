@@ -780,6 +780,7 @@ fn what_would_move_main_waits_for_an_undo_or_is_told_so() -> Test {
     let landing = ActionParams::LandingApply {
         goal_id: "G3".into(),
         target: LandingTarget::Branch,
+        branch: None,
     };
     for (id, params) in [("a", undo_goal()), ("b", undo_last()), ("c", landing)] {
         let busy = act(&mut resident, id, params)?;
