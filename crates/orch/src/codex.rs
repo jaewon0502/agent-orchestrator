@@ -15,6 +15,7 @@ use orch_engine::manager::cli::{
     Adapter, Failure, Request, Response, Usage, Workspace, workspace_for,
 };
 use orch_engine::manager::live::Output;
+use orch_engine::manager::pinned;
 use orch_engine::manager::ports::WorkerFailure;
 use orch_engine::router::Offering;
 
@@ -26,6 +27,8 @@ use WorkerFailure::{Drift, LoginRequired, Timeout, Transient};
 pub struct Codex {
     offering: Offering,
     executable: PathBuf,
+    /// Keeps the manager's copy `executable` in its place (§4.7).
+    _copy: File,
     revision: Revision,
     seats: Vec<Seat>,
     reservation: Mutex<Option<(usize, LoginLease)>>,
@@ -112,6 +115,7 @@ impl Codex {
         workspace_for(&CodexAdapter, offering, Vec::new())?;
         Ok(Self {
             offering: offering.clone(),
+            _copy: pinned::hold(&executable)?,
             executable,
             revision,
             seats,
@@ -504,6 +508,16 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.root);
         }
+    }
+
+    #[test]
+    fn a_binding_keeps_its_copy_from_being_removed() {
+        let f = Fixture::new();
+        let binding = f.bind();
+        let copy = File::open(&f.exe).unwrap();
+        assert!(matches!(copy.try_lock(), Err(TryLockError::WouldBlock)));
+        drop(binding);
+        copy.lock().unwrap();
     }
 
     #[test]
