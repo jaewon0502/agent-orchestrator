@@ -160,7 +160,8 @@ fn about<'a>(
             || card(s, item).is_some_and(|c| c.goal_id == goal)
             || item.package.as_ref().is_some_and(|p| p.goal_id == goal)
             || matches!(item.kind, TodoKind::ResumeAll | TodoKind::ResumePause)
-            || (item.kind == TodoKind::ResumeScope && item.target.is_none())
+            || (item.kind == TodoKind::ResumeScope
+                && item.target.as_ref().is_none_or(|t| t.kind == Kind::Repo))
     })
 }
 
@@ -328,6 +329,7 @@ fn row_params(s: &Snapshot, item: &TodoItem, action: ActionKind) -> Option<P> {
         (TodoKind::ResumeAll | TodoKind::ResumePause, ActionKind::Resume) => resume("all", None),
         (TodoKind::ResumeScope, ActionKind::Resume) => match &item.target {
             Some(t) if t.kind == Kind::Card => resume("card", Some(t.id.clone())),
+            Some(t) if t.kind == Kind::Repo => resume("repo", Some(t.id.clone())),
             Some(_) => return None,
             None => untargeted_stop(s)?,
         },
@@ -853,11 +855,23 @@ fn draw(v: &View, out: &mut Lines) -> Focus {
     None
 }
 
+/// What changed in the repository of this row, in words. The names of the files are its detail.
+pub(super) fn changed(l: Locale, row: &TodoItem) -> Vec<String> {
+    match &row.repo_changes {
+        Some(none) if none.is_empty() && row.detail.is_none() => {
+            vec![T::RepoAsBefore.text(l).to_owned()]
+        }
+        Some(changes) => changes.iter().map(|m| notice(l, m)).collect(),
+        None => Vec::new(),
+    }
+}
+
 /// A row's title. Every stop of a card or a model has the same one, so what the request would
 /// resume is named beside it.
 fn heading(v: &View, row: &TodoItem) -> String {
     let mut text = notice(v.locale, &row.title);
     if row.kind == TodoKind::ResumeScope
+        && row.repo_changes.is_none()
         && let Some(P::Resume {
             target: Some(id), ..
         }) = row_params(v.snapshot, row, ActionKind::Resume)
@@ -946,6 +960,9 @@ fn draw_list(v: &View, out: &mut Lines) -> Focus {
             Entry::Preview => out.push(enter(MessageKey::ViewProof)),
             Entry::Card(_) => {}
             Entry::Todo(row) | Entry::View(row) | Entry::Fyi(row) => {
+                for text in changed(l, row) {
+                    out.push(Line::from(span(format!("  {text}"), GOLD)));
+                }
                 if let Some(detail) = &row.detail {
                     block(l, detail, out);
                 }

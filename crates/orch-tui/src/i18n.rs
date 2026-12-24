@@ -920,6 +920,8 @@ screen_text! {
     NotHeld = "not_held",
     NothingStopped = "nothing_stopped",
     StoppedInPart = "stopped_in_part",
+    RepoAsBefore = "repo_as_before",
+    AskResumeRepo = "ask.resume_repo",
     NoRouteLogin = "no_route_login",
     LostLogin = "lost_login",
     StallEnvironment = "run.stall.environment",

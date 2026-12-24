@@ -221,10 +221,22 @@ impl Operate {
                 rows.find(|row| kinds.contains(&row.kind))
             };
             if let Some(row) = of(&[TodoKind::ResumeAll, TodoKind::ResumePause]) {
-                // The question says why it stands, and the request names the row that said so.
-                let why = row.detail.as_ref().map(|d| d.text.clone());
                 let request = *running::on_row(row, params);
-                return self.ask_first(T::AskResumeAll, why, request, now);
+                return self.ask_first(T::AskResumeAll, None, request, now);
+            }
+            // The question says what changed, and the request names the row that said so.
+            let mut rows = s.todo.decide_now.iter();
+            if let Some(row) = rows.find(|row| row.repo_changes.is_some())
+                && let Some(repo) = &row.target
+            {
+                let mut why = running::changed(s.modes.locale, row);
+                why.extend(row.detail.as_ref().map(|d| d.text.clone()));
+                let params = P::Resume {
+                    scope: "repo".into(),
+                    target: Some(repo.id.clone()),
+                };
+                let request = *running::on_row(row, params);
+                return self.ask_first(T::AskResumeRepo, Some(why.join(" · ")), request, now);
             }
             if s.engine.state == EngineState::Running {
                 let part = of(&[TodoKind::ResumeScope]).is_some();

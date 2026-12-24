@@ -137,18 +137,18 @@ fn a_confirmed_full_stop_goes_out_once() {
     }
 }
 
-/// A pause for a repository that changed outside orch: the question shows what changed, and the
-/// request names the row that showed it, so the engine can tell when it changed again (§7.1).
+/// A stop for a repository that changed outside orch: the question shows what changed, and the
+/// request names the row that showed it, so the engine can tell when it changed again (§27.4).
 #[test]
 fn a_sentence_that_resumes_shows_what_changed_and_names_its_row() {
     let mut data = scenario("home_running");
-    let stopped = scenario("home_stopped");
-    let mut row = stopped["responses"][3]["events"][1]["item"].clone();
-    assert_eq!(row["kind"], "resume_pause");
+    let changed = scenario("home_repo_changed");
+    data["queries"]["folder"] = scenario("s0_plain_folder")["queries"]["folder"].clone();
+    data["snapshot"]["engine"]["stops"] = changed["snapshot"]["engine"]["stops"].clone();
+    let mut row = changed["snapshot"]["todo"]["decide_now"][0].clone();
     row["version"] = json!(7);
-    row["detail"] = json!({"text": "main: moved", "origin": "worker", "tainted": true,
+    row["detail"] = json!({"text": "hooks: added pre-push", "origin": "worker", "tainted": true,
         "truncated": false});
-    data["snapshot"]["engine"]["state"] = json!("paused");
     let rows = data["snapshot"]["todo"]["decide_now"]
         .as_array_mut()
         .unwrap();
@@ -161,15 +161,40 @@ fn a_sentence_that_resumes_shows_what_changed_and_names_its_row() {
     write(&mut r, "재개해 줘");
     r.enter();
     let shown = r.draw();
-    assert!(shown.contains(ko(T::AskResumeAll)), "{shown}");
-    assert!(shown.contains("main: moved"), "{shown}");
+    assert!(shown.contains(ko(T::AskResumeRepo)), "{shown}");
+    assert!(shown.contains("hooks: added pre-push"), "{shown}");
+    assert!(shown.contains("Git 훅이 바뀜"), "{shown}");
     assert!(r.none_sent());
     r.settle();
     r.enter();
     r.until("the resume", |r| !r.sent().is_empty());
     let sent = &r.sent()[0];
-    assert_eq!(sent.item_id.as_deref(), Some("resume_pause:all"));
+    let resume = ActionParams::Resume {
+        scope: "repo".into(),
+        target: Some("R1".into()),
+    };
+    assert_eq!(sent.params, resume);
+    assert_eq!(sent.item_id.as_deref(), Some("resume_scope:R1"));
     assert_eq!(sent.expect.item_version, Some(7));
+}
+
+/// The row itself says what changed, and `Enter` on it asks as the human-only modal.
+#[test]
+fn the_row_of_a_changed_repository_is_answered_where_it_stands() {
+    let mut r = Rig::load("home_repo_changed", 0.0);
+    let shown = r.draw();
+    for text in ["저장소 설정이 바뀜", "Git 훅이 바뀜"] {
+        assert!(shown.contains(text), "{shown}");
+    }
+    r.settle();
+    r.enter();
+    r.until("the question", |r| r.sent().len() == 1 && !r.screen.busy());
+    let asked = r.draw();
+    assert!(asked.contains("병합을 다시 시작할까요?"), "{asked}");
+    r.settle();
+    r.enter();
+    r.until("the answer", |r| r.sent().len() == 2 && !r.screen.busy());
+    assert_eq!(r.kinds(), [ActionKind::Resume, ActionKind::Confirm]);
 }
 
 /// Nothing to lift is not told as a resume that was done.
