@@ -388,6 +388,7 @@ fn acceptance_and_full(
         // pipeline._full_test: the base tree's runs come from the job's
         // baseline cache, in order, and are measured only once (DN-13).
         let mut base_runs = 0;
+        let mut first = None;
         let flaky = compare_full(job.required_test_ids, paths, &pinned, |baseline| {
             if baseline {
                 base_runs += 1;
@@ -395,10 +396,18 @@ fn acceptance_and_full(
                     execute(local, git, job.base_tree, full, FULL, true).map(|run| run.report)
                 })
             } else {
-                execute(local, git, &tree, full, FULL, false).map(|run| run.report)
+                let run = execute(local, git, &tree, full, FULL, false)?;
+                if first.is_none() && run.usable_baseline() {
+                    first = Some(run.report.clone());
+                }
+                Ok(run.report)
             }
         })?;
         turn.passed();
+        // Merged, this tree is the next base, and what it does is known already.
+        if let (0, Some(report)) = (flaky, first) {
+            baselines.run(&tree, 0, || Ok::<_, Stop>(report))?;
+        }
         return Ok(flaky);
     }
     Ok(0)
@@ -2160,6 +2169,52 @@ mod tests {
                 Some(why)
             }
             other => panic!("{}: {other:?}", report.stage),
+        }
+    }
+
+    /// Merged, the tree becomes the next base: what the full test said of it is kept.
+    #[test]
+    fn a_tree_that_passes_the_full_test_is_measured_as_the_next_base() {
+        let Some(local) = super::super::local::test_local() else {
+            return;
+        };
+        let trees = Trees::new();
+        let kept = ("test_old.py", KEPT);
+        let base = trees.tree(&[TODAY, kept]);
+        for (work, broken) in [
+            (DONE, false),
+            (("test_old.py", "def test_old():\n    assert 0\n"), true),
+        ] {
+            let after = if broken {
+                vec![TODAY, work]
+            } else {
+                vec![work, kept]
+            };
+            let after = trees.tree(&after);
+            let mut spec = CardSpec::new("card", CardKind::Chore, "Card", "Do it");
+            spec.owns_paths.push("*.py".into());
+            let card = Card::new("C00001", "G1", "R1", "L1", spec, CardState::Checking);
+            let job = Check {
+                git: &trees.git,
+                card: &card,
+                attempt_id: "A00001",
+                base_tree: &base,
+                red_base_tree: None,
+                on_base: BasePolarity::MustFail,
+                pin: None,
+                from_tree: &base,
+                tree: &after,
+                recheck: true,
+                acceptance_paths: &[],
+                test_ids: &[],
+                required_test_ids: &[],
+                proofs: None,
+            };
+            let baselines = super::super::baseline::Baselines::default();
+            let report = run(&local, &job, Some(&criterion(1)), &[], &baselines, &turn());
+            assert_eq!(report.result == CheckResult::Pass, !broken);
+            let known = baselines.run(&after, 0, || Err("not measured"));
+            assert_eq!(known.is_ok(), !broken);
         }
     }
 

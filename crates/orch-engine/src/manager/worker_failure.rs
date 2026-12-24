@@ -17,6 +17,10 @@ use crate::router::Offering;
 
 /// The reason of an offering that refused the content of several cards in a row (§4.4).
 pub const REFUSED_REASON: &str = "the provider refused the content of several cards";
+/// The reason of an offering whose model the provider does not have for this account (§4.4).
+pub(crate) const MODEL_GONE_REASON: &str = "requested model unavailable";
+/// What an attempt or a hold says when the provider would not work on the content of the card.
+pub(crate) const CONTENT_REFUSED: &str = "provider refused the content";
 /// A 429 while the plan has something left: the content is suspected, not the route (§4.4).
 const QUOTA_LEFT: &str = "agy 429 with quota left";
 
@@ -94,20 +98,20 @@ pub(super) fn note_route(
     }
 }
 
-/// A worker of `used` runs on bought credits past `limit` (§12): its account counts as used
+/// A call of `used` runs on bought credits past `limit` (§12): its account counts as used
 /// up, so that new work goes elsewhere first. Told once until the reset.
-pub(super) fn note_credits(
+pub(super) fn note_credits<'a>(
     conn: &mut orch_store::Connection,
     limit: WorkerFailure,
     used: &Offering,
-    all: &[Offering],
+    all: impl Iterator<Item = &'a Offering>,
     now: f64,
 ) -> Result<()> {
     if routes::unavailable(conn, now)?.on_credits(&used.limit_owner, &used.model) {
         return Ok(());
     }
     write(conn, |tx| {
-        let mut facts = limit.exhaust(tx, used, all.iter(), now)?;
+        let mut facts = limit.exhaust(tx, used, all, now)?;
         facts["paid"] = true.into();
         routes::note_credits(tx, &used.limit_owner, true, now)?;
         exhausted(tx, used, facts, now)
@@ -152,7 +156,7 @@ impl WorkerFailure {
         match self {
             Self::Transient => (Outcome::Transient, "temporary worker failure"),
             Self::AgyQuotaLeft => (Outcome::Transient, QUOTA_LEFT),
-            Self::PolicyBlock => (Outcome::PolicyBlock, "provider refused the content"),
+            Self::PolicyBlock => (Outcome::PolicyBlock, CONTENT_REFUSED),
             Self::Snapshot => (Outcome::Transient, SNAPSHOT_FAILED),
             Self::SensitiveOutput => (Outcome::Transient, "sensitive output discarded"),
             Self::VerifierError => (
@@ -167,7 +171,7 @@ impl WorkerFailure {
             Self::Killed => (Outcome::Transient, "worker was killed from outside"),
             Self::NotStarted => (Outcome::Transient, "the CLI could not be started"),
             Self::LoginRequired => (Outcome::AuthInvalid, LOGIN_REASON),
-            Self::ModelUnavailable => (Outcome::ModelUnavailable, "requested model unavailable"),
+            Self::ModelUnavailable => (Outcome::ModelUnavailable, MODEL_GONE_REASON),
             Self::BillingBlocked => (Outcome::BillingBlocked, "subscription billing blocked"),
             Self::Drift | Self::WrongVersion => (Outcome::HarnessDrift, DRIFT_REASON),
             Self::UpgradeRequired => (Outcome::HarnessDrift, UPGRADE_REASON),
@@ -187,10 +191,13 @@ impl WorkerFailure {
         all: impl Iterator<Item = &'a Offering>,
         now: f64,
     ) -> std::result::Result<Value, StoreError> {
-        let reset = match self {
-            Self::LimitUntil(t) | Self::ModelLimit(_, Some(t)) if t as f64 > now => t as f64,
-            _ => now + 3600.,
+        let known = match self {
+            Self::LimitUntil(t) | Self::ModelLimit(_, Some(t)) => Some(t as f64),
+            _ => None,
         };
+        let known = known.filter(|t| *t > now);
+        // A whole second, so that the note of a guess holds the time in the table.
+        let reset = known.unwrap_or_else(|| (now + 3600.).ceil());
         let owner = &used.limit_owner;
         let window = match &self {
             Self::ModelLimit(window, _) if window.covers(used) => Some(window.as_str()),
@@ -207,6 +214,9 @@ impl WorkerFailure {
             }
             _ => routes::exhaust(tx, owner, "", reset, now)?,
         };
+        if known.is_none() && until == reset {
+            routes::note_guess(tx, owner, window.unwrap_or_default(), until, now)?;
+        }
         Ok(json!({"until": until, "window": window}))
     }
 

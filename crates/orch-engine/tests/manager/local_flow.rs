@@ -107,6 +107,8 @@ fn review_usage() -> orch_engine::manager::cli::Usage {
         output: 4,
         cache_read: 0,
         cache_write: 0,
+        usd_micros: None,
+        past_limit: None,
     }
 }
 

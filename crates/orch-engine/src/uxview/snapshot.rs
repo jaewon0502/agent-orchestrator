@@ -26,7 +26,7 @@ use super::{
 use crate::activity::MAX_OBJECT_BYTES;
 use crate::control::PAUSE_KV_KEY;
 use crate::estimate::{self, GoesOn};
-use crate::hold_actions::workspace_refusal;
+use crate::hold_actions::{shared_cause, workspace_refusal};
 use crate::human::wire::MAX_MESSAGE_BYTES;
 use crate::manager::codec::enum_text;
 use crate::manager::previews;
@@ -374,6 +374,17 @@ fn with_stalls(
             *since = since.min(stalled.since);
         }
     }
+    // Since when some work finds no route: a card, or the planning of a goal.
+    let waiting = listed_cards
+        .iter()
+        .filter_map(|c| stalls.get(&c.head.id))
+        .filter(|s| s.why == Stall::NoRoute)
+        .map(|s| s.since);
+    let planning = phase0_rows
+        .iter()
+        .filter(|r| r.no_route)
+        .map(|r| r.created_at);
+    let waits_since = waiting.chain(planning).reduce(f64::min);
     let todo = todo::board(&Inputs {
         stops: &stops,
         paused_since: human_paused_since,
@@ -389,7 +400,7 @@ fn with_stalls(
         phase0: phase0_rows,
         failed_proofs: todo::failed_proofs(conn, &goal_rows)?,
         previews: todo::m1_previews(conn, &goal_rows)?,
-        trouble: todo::trouble::rows(conn)?,
+        trouble: todo::trouble::rows(conn, waits_since, now)?,
         single_judge,
         packages: crate::manager::packages::shown(conn)?,
     });
@@ -809,7 +820,8 @@ fn load_latest_replan_premise(conn: &Connection, card_id: &str) -> Option<Premis
 
 /// The rows of the holds a person decides on: one per lineage held after three failures, on
 /// the card whose failure was the third (the other cards waited behind it and were held with
-/// it), and one per card held as blocked or human-undone.
+/// it), one per card held as blocked or human-undone, and one for all cards that a tool or a
+/// service holds in the same way (§27.4 `covers`).
 fn holds<'a>(
     conn: &Connection,
     cards: &[&Card<'a>],
@@ -826,12 +838,34 @@ fn holds<'a>(
             HoldKind::Strikes => struck.entry(&c.row.lineage_id).or_default().push(c.row),
             HoldKind::Blocked | HoldKind::HumanUndo => rows.push(HoldRow {
                 card: c.row,
+                covers: Vec::new(),
                 blocked: true,
                 strikes: 0,
                 premise_report: None,
                 refused: workspace_refusal(conn, c.row)?,
             }),
             _ => {}
+        }
+    }
+    let mut alike: BTreeMap<&str, Vec<&'a read::CardRow>> = BTreeMap::new();
+    for c in cards {
+        if let Some(cause) = shared_cause(c.row) {
+            alike.entry(cause).or_default().push(c.row);
+        }
+    }
+    for held in alike
+        .values()
+        .flat_map(|c| c.chunks(orch_contract::TodoItem::COVERS_MAX))
+    {
+        if let [first, _, ..] = held {
+            rows.push(HoldRow {
+                card: first,
+                covers: held.iter().map(|c| c.id.clone()).collect(),
+                blocked: false,
+                strikes: 0,
+                premise_report: None,
+                refused: None,
+            });
         }
     }
     let has_strikes = !struck.is_empty() && conn.table_exists(None, "lineage_strikes")?;
@@ -858,6 +892,7 @@ fn holds<'a>(
         };
         rows.push(HoldRow {
             card,
+            covers: Vec::new(),
             blocked: false,
             strikes,
             premise_report,

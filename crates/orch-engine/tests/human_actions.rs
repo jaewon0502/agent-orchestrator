@@ -1171,3 +1171,136 @@ fn a_package_the_rule_of_auto_took_is_news_once_the_project_has_it() {
     assert_eq!(seen.status, ActionStatus::Done);
     assert!(db.snapshot().todo.fyi.is_empty());
 }
+
+/// §27.4 `covers`: cards that the same broken tool holds are one row and one decision; a card held
+/// for its own failure, or for another breakage, is not among them.
+#[test]
+fn cards_held_by_the_same_failure_are_tried_again_together_or_not_at_all() {
+    const BROKEN: &str = "repeated infrastructure failure: the test runner could not start";
+    // The same words about the content of each card.
+    const NO_VENDOR: &str = "provider refused the content and no other route is left for this card";
+    const REFUSED_OFTEN: &str = "repeated infrastructure failure: provider refused the content";
+    const PASSED: &str = "judges passed this change while listing a high finding: 1 high findings";
+    let mut db = Db::new("running");
+    orch_store::write(&mut db.conn, |tx| {
+        for (n, kind, why) in [
+            (1, "infra", BROKEN),
+            (
+                2,
+                "infra",
+                "repeated infrastructure failure: worker timed out",
+            ),
+            (3, "infra", BROKEN),
+            (4, "blocked", BROKEN),
+            (5, "infra", BROKEN),
+            (6, "infra", NO_VENDOR),
+            (7, "infra", NO_VENDOR),
+            (8, "infra", REFUSED_OFTEN),
+            (9, "infra", REFUSED_OFTEN),
+            (10, "infra", PASSED),
+            (11, "infra", PASSED),
+        ] {
+            let (id, lineage) = (format!("C{n:05}"), format!("L{n}"));
+            let mut spec = CardSpec::new(&format!("card-{n}"), CardKind::Chore, "t", "i");
+            spec.owns_paths = vec![format!("{n}.txt")];
+            work::insert_lineage(tx, &lineage, "R1", &spec.owns_paths, &[], NOW)?;
+            let card = work::NewCard {
+                id: &id,
+                goal_id: "G1",
+                repo_id: "R1",
+                lineage_id: &lineage,
+                slug: &spec.slug,
+                kind: "chore",
+                spec: &spec_to_value(&spec),
+                depends_on: &[],
+                state: "held",
+                acceptance_ref: None,
+                acceptance_hashes: &[],
+                hold_reason: Some(why),
+                hold_kind: Some(kind),
+                created_at: None,
+            };
+            work::insert_cards(tx, &[card], NOW)?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    db.board.publish(&db.conn, &db.facts, NOW).unwrap();
+    let row = |db: &Db| {
+        let rows = db.snapshot().todo.decide_now;
+        let mut rows = rows.into_iter().filter(|i| i.covers.is_some());
+        let row = rows.next();
+        assert!(rows.next().is_none());
+        row
+    };
+    let group = row(&db).expect("one row");
+    let ids: Vec<String> = ["C00001", "C00003", "C00005"].map(String::from).into();
+    assert_eq!(group.covers.as_ref(), Some(&ids));
+    assert_eq!(group.item_id, "unhold:C00001");
+    assert_eq!(group.title.key, MessageKey::TodoUnholdGroupTitle);
+    assert_eq!(group.title.args["count"], Scalar::Int(3));
+    let keys: Vec<_> = group.actions.iter().map(|a| a.key.as_str()).collect();
+    assert_eq!(keys, ["enter", "d"]);
+    assert!(group.actions[0].human_only);
+
+    let state = |db: &Db, id: &str| read::get_card(&db.conn, id).unwrap().unwrap().state;
+    let ask = |db: &mut Db, id: &str, ids: &[String], version| {
+        let params = ActionParams::HoldRetryGroup {
+            card_ids: ids.to_vec(),
+        };
+        let req = ActionRequest {
+            request_id: id.into(),
+            action: params.action(),
+            item_id: Some("unhold:C00001".into()),
+            target: None,
+            params,
+            expect: Expect {
+                snapshot_seq: None,
+                item_version: version,
+                blueprint: None,
+                merge_id: None,
+            },
+        };
+        db.board
+            .answer(&mut db.conn, &db.facts, &req, 0, NOW)
+            .unwrap()
+    };
+    assert_eq!(code(&ask(&mut db, "no-version", &ids, None)), "bad_request");
+    let part = ask(&mut db, "part", &ids[..2], Some(1));
+    assert_eq!(part.status, ActionStatus::Stale);
+
+    // One of them went on by itself between the question and the answer: none is released.
+    let asked = ask(&mut db, "first", &ids, Some(1));
+    let challenge = asked.challenge.expect("a question");
+    assert!(challenge.human_only);
+    assert_eq!(challenge.op_label.key, MessageKey::ConfirmUnholdGroup);
+    let set = |db: &Db, id: &str, state: &str| {
+        let sql = "UPDATE cards SET state = ?2 WHERE id = ?1";
+        db.conn.execute(sql, [id, state]).unwrap();
+    };
+    set(&db, "C00005", "waiting");
+    let yes = |db: &mut Db, id: &str, challenge_id: String| {
+        db.act(id, ActionParams::Confirm { challenge_id }, None)
+    };
+    let late = yes(&mut db, "first-yes", challenge.challenge_id);
+    assert_eq!(late.status, ActionStatus::Stale);
+    assert_eq!(state(&db, "C00001"), "held");
+
+    set(&db, "C00005", "held");
+    db.board.publish(&db.conn, &db.facts, NOW).unwrap();
+    // The row was one for two cards meanwhile, and is one for three again.
+    let asked = ask(&mut db, "second", &ids, Some(3));
+    let challenge = asked.challenge.expect("a question");
+    let done = yes(&mut db, "second-yes", challenge.challenge_id);
+    assert_eq!(done.status, ActionStatus::Done, "{done:?}");
+    for (id, now) in [
+        ("C00001", "waiting"),
+        ("C00002", "held"),
+        ("C00003", "waiting"),
+        ("C00004", "held"),
+        ("C00005", "waiting"),
+    ] {
+        assert_eq!(state(&db, id), now, "{id}");
+    }
+    assert!(row(&db).is_none());
+}

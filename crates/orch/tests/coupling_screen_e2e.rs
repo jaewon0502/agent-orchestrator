@@ -836,12 +836,12 @@ fn a_goal_goes_from_a_sentence_to_its_landing_and_back_on_the_real_screen() {
     for proof in ["python -m notes ", "python -m notes --bad "] {
         assert!(page.contains(proof), "{page}");
     }
-    // Three builds and three judgements of the same size.
+    // Three planning calls, three builds and three judgements of the same size (§26.12).
     let share = fixed(
         include_str!("../../orch-tui/locales/ko.toml"),
         "ui.operate.finish.share.actual",
     );
-    assert!(page.contains(&format!("{share} 50%")), "{page}");
+    assert!(page.contains(&format!("{share} 33%")), "{page}");
     orch.press("\u{1b}[B");
     let text = orch.goes("\r", "ui.operate.finish.full_text");
     let whole = |p: &str| p.contains("unknown option --bad") && p.contains("[exit 2]");

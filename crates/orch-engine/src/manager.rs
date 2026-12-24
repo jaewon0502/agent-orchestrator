@@ -8,6 +8,7 @@ pub mod awake;
 mod backpressure;
 mod baseline;
 pub mod blind;
+pub(crate) mod cancel;
 pub mod checker;
 pub mod claim;
 pub mod cli;
@@ -24,7 +25,7 @@ pub(crate) mod handoff;
 mod holds;
 pub mod install;
 mod integrity;
-mod judging;
+pub(crate) mod judging;
 mod kept;
 pub mod landing;
 mod line_checks;
@@ -63,7 +64,7 @@ pub(crate) mod tokens;
 pub mod turn;
 pub mod undo;
 pub mod watch;
-mod worker_failure;
+pub(crate) mod worker_failure;
 pub mod worker_status;
 
 /// The key and the kind of the notice that a background job of unattended mode is gone.

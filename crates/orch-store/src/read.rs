@@ -615,6 +615,59 @@ pub fn list_events(
     query(conn, &sql, &refs, event)
 }
 
+/// Which rows of the event log [`events_before`] reads.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct EventFilter<'a> {
+    /// The goal's own events and those of its cards.
+    pub goal_id: Option<&'a str>,
+    pub card_id: Option<&'a str>,
+    /// That level and above.
+    pub level: Option<&'a str>,
+    /// Only events before this number.
+    pub before: Option<i64>,
+}
+
+/// The latest `limit` events that `filter` lets through, oldest first.
+///
+/// # Errors
+/// [`StoreError::BadId`] for an unknown level; a database failure or an unreadable row.
+pub fn events_before(
+    conn: &Connection,
+    filter: EventFilter<'_>,
+    limit: usize,
+) -> Result<Vec<EventRow>, StoreError> {
+    let rank = match filter.level {
+        None => 0,
+        Some(level) => LEVELS
+            .iter()
+            .position(|l| *l == level)
+            .ok_or_else(|| StoreError::BadId(level.to_string()))?,
+    };
+    let mut cond = format!("level IN {}", placeholders(LEVELS.len() - rank));
+    let mut args: Vec<&dyn ToSql> = LEVELS[rank..].iter().map(|l| l as &dyn ToSql).collect();
+    if let Some(goal) = &filter.goal_id {
+        cond.push_str(
+            " AND (json_extract(subject_ids, '$.goal') = ? OR json_extract(subject_ids, '$.card') \
+             IN (SELECT id FROM cards WHERE goal_id = ?))",
+        );
+        args.extend([goal as &dyn ToSql; 2]);
+    }
+    if let Some(card) = &filter.card_id {
+        cond.push_str(" AND json_extract(subject_ids, '$.card') = ?");
+        args.push(card);
+    }
+    if let Some(before) = &filter.before {
+        cond.push_str(" AND n < ?");
+        args.push(before);
+    }
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    args.push(&limit);
+    let sql = format!("SELECT * FROM events WHERE {cond} ORDER BY n DESC LIMIT ?");
+    let mut rows = query(conn, &sql, &args, event)?;
+    rows.reverse();
+    Ok(rows)
+}
+
 // ------------------------------------------------------------------------------------ merges
 
 /// Merges that reached main at or after `since` and still stand (`Counters.merged_today`,

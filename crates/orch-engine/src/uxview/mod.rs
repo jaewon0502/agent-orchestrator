@@ -10,9 +10,11 @@
 //! the orchestration view, why a card waits) is added by [`explained`].
 
 pub mod briefing;
+pub(crate) mod card_spec;
 pub mod diagnosis;
 mod diff;
 pub mod doctor;
+pub(crate) mod event_log;
 mod feed;
 mod orchestration;
 pub mod peek;
@@ -238,6 +240,22 @@ fn cut(text: &mut DisplayText) {
     if let Some((end, _)) = text.text.char_indices().nth(TEXT_MAX) {
         text.text.truncate(end);
         text.truncated = true;
+    }
+}
+
+/// `at` on the person's clock, with its day when that is not the one of `now`.
+fn local_time(at: f64, now: f64) -> String {
+    #[allow(clippy::cast_possible_truncation)]
+    let t = at.floor() as libc::time_t;
+    // SAFETY: `tm` is a plain C struct that `localtime_r` fills; an all-zero one is valid.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    // SAFETY: both pointers are to live locals; `localtime_r` keeps neither.
+    unsafe { libc::localtime_r(&raw const t, &raw mut tm) };
+    let clock = format!("{:02}:{:02}", tm.tm_hour, tm.tm_min);
+    if day_start(at) == day_start(now) {
+        clock
+    } else {
+        format!("{:02}-{:02} {clock}", tm.tm_mon + 1, tm.tm_mday)
     }
 }
 

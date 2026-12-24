@@ -9,7 +9,7 @@ use rustix::{
 };
 use std::{
     fs::{DirBuilder, File},
-    io::{Read, Write},
+    io::{ErrorKind, Read, Write},
     os::unix::fs::DirBuilderExt,
     path::Path,
 };
@@ -22,6 +22,8 @@ pub enum StopOutcome {
     Requested,
     /// No reply. An existing request was preserved.
     AlreadyRequested,
+    /// Nothing was ever installed here, so there is nothing to stop and nothing was left.
+    Nothing,
 }
 
 /// Ask the manager for one global stop (DESIGN §§2.1, 11.2).
@@ -50,6 +52,10 @@ pub(super) fn request(
         Err(other) => return Err(other),
     }
     check()?;
+    let db = root.join("orch.db").symlink_metadata();
+    if db.is_err_and(|e| e.kind() == ErrorKind::NotFound) {
+        return Ok(StopOutcome::Nothing);
+    }
     leave_request(root, clock()?)
 }
 

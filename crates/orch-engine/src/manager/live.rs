@@ -88,22 +88,25 @@ pub(super) fn reset(at: Option<f64>, now: f64) -> Option<i64> {
 
 /// The limit a CLI went past on bought credits (§12), while its turn goes on.
 pub(super) fn past_limit(output: &Output) -> Option<WorkerFailure> {
-    output.events.iter().find_map(|event| {
-        let EventBody::RateLimit(rate) = &event.body else {
-            return None;
-        };
-        let full = rate.utilization.is_some_and(|u| u >= 1.0);
-        if rate.using_overage != Some(true) && !(full && rate.overage_enabled == Some(true)) {
-            return None;
-        }
-        let window = rate.window.as_deref().unwrap_or_default();
-        // The reset of the credits themselves is not the plan's.
-        let reset = reset(rate.resets_at, output.at).filter(|_| window != "overage");
-        Some(match (ModelWindow::new(window), reset) {
-            (Some(window), reset) => WorkerFailure::ModelLimit(window, reset),
-            (None, Some(reset)) => WorkerFailure::LimitUntil(reset),
-            (None, None) => WorkerFailure::LimitReached,
-        })
+    output.events.iter().find_map(|event| match &event.body {
+        EventBody::RateLimit(rate) => past_plan(rate, output.at),
+        _ => None,
+    })
+}
+
+/// As [`past_limit`], for one report of a limit at `now`.
+pub(super) fn past_plan(rate: &RateLimit, now: f64) -> Option<WorkerFailure> {
+    let full = rate.utilization.is_some_and(|u| u >= 1.0);
+    if rate.using_overage != Some(true) && !(full && rate.overage_enabled == Some(true)) {
+        return None;
+    }
+    let window = rate.window.as_deref().unwrap_or_default();
+    // The reset of the credits themselves is not the plan's.
+    let reset = reset(rate.resets_at, now).filter(|_| window != "overage");
+    Some(match (ModelWindow::new(window), reset) {
+        (Some(window), reset) => WorkerFailure::ModelLimit(window, reset),
+        (None, Some(reset)) => WorkerFailure::LimitUntil(reset),
+        (None, None) => WorkerFailure::LimitReached,
     })
 }
 

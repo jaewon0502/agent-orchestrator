@@ -2,9 +2,10 @@
 //! the queue pause, a hold row for each lineage held after three failures and each card held
 //! as blocked, and the manager's notices that are to-do kinds.
 //!
-//! Holds of the other kinds (`card_problem`, `infra`, `overlap`) show on their card row only:
-//! §26.4 gives `unhold` rows to the three-strike, `blocked`, `human_undo` and `one_way` holds,
-//! and the last two come with schema 4 (α15).
+//! Holds of the other kinds (`card_problem`, `infra`, `overlap`) show on their card row only, but
+//! for several cards that the same failure of a tool holds (`covers`): §26.4 gives `unhold` rows
+//! to the three-strike, `blocked`, `human_undo` and `one_way` holds, and the last two come with
+//! schema 4 (α15).
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -87,6 +88,8 @@ pub(super) fn stamp_board(
 /// A held card that gets a row, with what its title says.
 pub(super) struct HoldRow<'a> {
     pub card: &'a CardRow,
+    /// The cards the row stands for, `card` first, when they are held for the same cause.
+    pub covers: Vec<String>,
     pub blocked: bool,
     pub strikes: i64,
     pub premise_report: Option<PremiseReport>,
@@ -200,10 +203,10 @@ fn m1_preview_row(goal_id: &str, preview: &Preview) -> TodoItem {
 pub(super) struct Phase0Row {
     kind: TodoKind,
     goal_id: String,
-    created_at: f64,
+    pub created_at: f64,
     actions: Vec<ActionSpec>,
     /// The next step of the engine waits for an account (§25.1).
-    no_route: bool,
+    pub no_route: bool,
 }
 
 fn open_screen(query: &str, label: MessageKey) -> ActionSpec {
@@ -497,7 +500,11 @@ pub(super) fn board(inputs: &Inputs<'_>) -> TodoBoard {
         }
     }
     for hold in &inputs.holds {
-        add(unhold_row(hold));
+        add(if hold.covers.is_empty() {
+            unhold_row(hold)
+        } else {
+            group_row(hold)
+        });
     }
     let (mut news, mut stopped) = (Vec::new(), BTreeMap::new());
     for notice in inputs.notices {
@@ -537,9 +544,9 @@ pub(super) fn board(inputs: &Inputs<'_>) -> TodoBoard {
         if item.urgency == Urgency::DecideNow && !asked {
             let mut item = item.clone();
             // A CLI that stopped is a notice with its version too: one row, whose key turns its
-            // routes on again.
+            // routes on again. What the person has to do about it is told before the version.
             if let Some(told) = stopped.remove(&item.item_id) {
-                item.detail = told.detail;
+                item.detail = item.detail.or(told.detail);
             }
             add(item);
         }
@@ -580,7 +587,11 @@ pub(super) fn board(inputs: &Inputs<'_>) -> TodoBoard {
         let item = skills_confirm_row(skills);
         fyi_rows.entry(item.item_id.clone()).or_insert(item);
     }
-    for item in news {
+    let told = inputs.trouble.iter().cloned();
+    for item in news
+        .into_iter()
+        .chain(told.filter(|i| i.urgency == Urgency::Fyi))
+    {
         fyi_rows.entry(item.item_id.clone()).or_insert(item);
     }
     let mut fyi: Vec<TodoItem> = fyi_rows.into_values().collect();
@@ -696,6 +707,46 @@ fn repo_change(code: &str) -> Option<MessageKey> {
     })
 }
 
+/// Opens the diagnosis of the row's card.
+fn diagnosis(key: &str) -> ActionSpec {
+    ActionSpec {
+        action: None,
+        query: Some("diagnosis".to_owned()),
+        copy: None,
+        key: key.to_owned(),
+        label: plain(MessageKey::ViewDiagnosis),
+        human_only: false,
+        needs_confirm: false,
+        destructive: false,
+        params: Vec::new(),
+    }
+}
+
+/// The cards held for the same cause (§27.4 `covers`): `Enter` tries all of them again.
+fn group_row(hold: &HoldRow<'_>) -> TodoItem {
+    let count = i64::try_from(hold.covers.len()).unwrap_or(i64::MAX);
+    let retry = action(
+        ActionKind::HoldRetryGroup,
+        MessageKey::ActionHoldRetryGroupLabel,
+        ConfirmNeed::HumanOnly,
+    );
+    let mut item = row(
+        item_id(TodoKind::Unhold, &hold.card.id),
+        TodoKind::Unhold,
+        Level::High,
+        TargetRef::new(Kind::Card, &hold.card.id).ok(),
+        message(
+            MessageKey::TodoUnholdGroupTitle,
+            &[("count", Scalar::Int(count))],
+            Vec::new(),
+        ),
+        hold.card.updated_at,
+        vec![retry, diagnosis("d")],
+    );
+    item.covers = Some(hold.covers.clone());
+    item
+}
+
 fn unhold_row(hold: &HoldRow<'_>) -> TodoItem {
     let card = hold.card;
     let mut args = vec![
@@ -709,18 +760,7 @@ fn unhold_row(hold: &HoldRow<'_>) -> TodoItem {
         MessageKey::TodoUnholdTitle
     };
     let lineage = shown(&card.slug, TextOrigin::Model);
-    let diagnosis = ActionSpec {
-        action: None,
-        query: Some("diagnosis".to_owned()),
-        copy: None,
-        key: "enter".to_owned(),
-        label: plain(MessageKey::ViewDiagnosis),
-        human_only: false,
-        needs_confirm: false,
-        destructive: false,
-        params: Vec::new(),
-    };
-    let mut actions = vec![diagnosis];
+    let mut actions = vec![diagnosis("enter")];
     if hold
         .premise_report
         .as_ref()
@@ -860,12 +900,21 @@ fn notice_row(n: &Notice) -> Option<TodoItem> {
         _ => return None,
     };
     let level = serde_json::from_value(serde_json::Value::String(n.level.clone())).ok()?;
+    let title = match (kind, n.target_id.as_deref()) {
+        (TodoKind::CliRefused, Some(cli)) => {
+            trouble::about_cli(MessageKey::TodoCliRefusedCliTitle, cli)
+        }
+        (TodoKind::CliStopped, Some(cli)) => {
+            trouble::about_cli(MessageKey::TodoCliStoppedCliTitle, cli)
+        }
+        _ => message(key, &[], Vec::new()),
+    };
     let mut item = row(
         n.key.clone(),
         kind,
         level,
         None,
-        message(key, &[], Vec::new()),
+        title,
         n.created_at,
         actions,
     );
@@ -885,9 +934,14 @@ fn notice_row(n: &Notice) -> Option<TodoItem> {
 
 fn list_files(files: &[&str]) -> ActionSpec {
     let argv = ["ls", "-ld"].iter().chain(files);
+    copy_command(argv.map(|&arg| arg.to_owned()).collect(), ".")
+}
+
+/// `Enter` copies the command that shows the person what the row is about.
+fn copy_command(argv: Vec<String>, cwd: &str) -> ActionSpec {
     let mut run = CommandSpec {
-        argv: argv.map(|&arg| arg.to_owned()).collect(),
-        cwd: ".".to_owned(),
+        argv,
+        cwd: cwd.to_owned(),
         env: Vec::new(),
         timeout_s: 10,
         display: String::new(),

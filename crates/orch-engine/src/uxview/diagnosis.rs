@@ -402,7 +402,8 @@ fn parse_json_enum<T: serde::de::DeserializeOwned>(raw: &str) -> Option<T> {
 }
 
 pub(super) struct OfferingMeta {
-    harness: String,
+    pub harness: String,
+    pub route: String,
     model_alias: String,
     pub model: String,
     effort: Option<String>,
@@ -417,13 +418,14 @@ pub(super) fn load_offerings_map(
 ) -> Result<HashMap<String, OfferingMeta>, StoreError> {
     let mut stmt = conn.prepare(
         "SELECT id, harness, model_alias, model, effort, model_vendor, limit_owner, \
-         CASE WHEN disabled THEN COALESCE(disabled_reason, '') END FROM offerings",
+         CASE WHEN disabled THEN COALESCE(disabled_reason, '') END, route FROM offerings",
     )?;
     let rows = stmt.query_map([], |r| {
         Ok((
             r.get::<_, String>(0)?,
             OfferingMeta {
                 harness: r.get(1)?,
+                route: r.get(8)?,
                 model_alias: r.get(2)?,
                 model: r.get(3)?,
                 effort: r.get(4)?,
@@ -536,6 +538,7 @@ pub(super) fn model_info_for_attempt(
 pub(crate) fn model_info(offering: &Offering, served: Option<String>) -> ModelInfo {
     let meta = OfferingMeta {
         harness: offering.harness.clone(),
+        route: offering.route.clone(),
         model_alias: offering.model_alias.clone(),
         model: offering.model.clone(),
         effort: offering.effort.clone(),
@@ -2367,6 +2370,7 @@ mod tests {
     fn mismatch_triggers_only_on_confirmed_served_model_not_cli_reported() {
         let offering = OfferingMeta {
             harness: "codex".into(),
+            route: "codex_chatgpt".into(),
             model_alias: "default".into(),
             model: "model-a".into(),
             effort: Some("high".into()),

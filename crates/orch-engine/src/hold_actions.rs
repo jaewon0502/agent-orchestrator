@@ -23,6 +23,8 @@ use crate::clean::clean_text;
 use crate::events::{self, EmitError, Level};
 use crate::gitops::NumStat;
 use crate::manager::codec::enum_from;
+use crate::manager::judging::JUDGES_PASSED;
+use crate::manager::worker_failure::CONTENT_REFUSED;
 use crate::model::CardSpec;
 use crate::phase0::plan_cards::{self, DepsFault};
 
@@ -443,6 +445,49 @@ pub fn retry_with_hint(
     res.map_err(Into::into)
 }
 
+/// What stopped the held `card`, where other cards stop for the very same thing: a tool or a
+/// service that failed. A failure of the work, what a worker lacks, and content that a provider
+/// or a rule of the judges refused are each card's own.
+pub(crate) fn shared_cause(card: &read::CardRow) -> Option<&str> {
+    (card.state == "held" && card.hold_kind.as_deref() == Some("infra"))
+        .then_some(card.hold_reason.as_deref())
+        .flatten()
+        .filter(|why| {
+            !why.is_empty() && !why.contains(CONTENT_REFUSED) && !why.starts_with(JUDGES_PASSED)
+        })
+}
+
+/// Release cards held for the same cause (`ActionParams::HoldRetryGroup`), all of them or none.
+/// `false` when one of them is not held for it any more.
+///
+/// # Errors
+/// Propagates SQLite/event errors.
+pub(crate) fn retry_group(
+    conn: &mut Connection,
+    card_ids: &[String],
+    now: f64,
+) -> Result<bool, HoldActionError> {
+    let mut emit_err: Option<EmitError> = None;
+    let res = orch_store::write(conn, |tx| {
+        let mut cards = Vec::new();
+        for id in card_ids {
+            cards.extend(read::get_card(tx, id)?);
+        }
+        let causes: HashSet<_> = cards.iter().map(shared_cause).collect();
+        if cards.len() != card_ids.len() || causes.len() != 1 || causes.contains(&None) {
+            return Ok(false);
+        }
+        for card in &cards {
+            release_for_retry(tx, card, "retry_group", json!({}), now, &mut emit_err)?;
+        }
+        Ok(true)
+    });
+    if let Some(err) = emit_err {
+        return Err(err.into());
+    }
+    res.map_err(Into::into)
+}
+
 /// Release a held card pinned to an alternative route (`ActionParams::HoldRetryRoute`).
 ///
 /// # Errors
@@ -536,8 +581,9 @@ pub fn retry_with_route(
 
 /// Update a held card's JSON specification and release it for retry (`ActionParams::HoldEditCard`).
 ///
-/// Merges top-level fields from `card_json` into the card's existing `spec_json` object, refusing
-/// non-object payloads, oversized payloads, or mismatched `id` / `goal_id` / `lineage_id` fields.
+/// A `whole` card, the text of the query `card_spec` with its hash, replaces the stored one: a
+/// field that is not in it any more has its default. Otherwise the top-level fields of `card_json`
+/// are merged into the card's existing `spec_json` object. Refuses non-object payloads, oversized payloads, or mismatched `id` / `goal_id` / `lineage_id` fields.
 ///
 /// # Errors
 /// Returns [`HoldActionError::Invalid`] on invalid inputs or malformed JSON, or propagates
@@ -546,6 +592,7 @@ pub fn edit_card(
     conn: &mut Connection,
     card_id: &str,
     card_json: &str,
+    whole: bool,
     now: f64,
 ) -> Result<HoldActionOutcome, HoldActionError> {
     parse_canonical_id(card_id, Some(Kind::Card))
@@ -585,7 +632,7 @@ pub fn edit_card(
             return Err(StoreError::Invalid("card_json lineage_id mismatch"));
         }
         let mut merged = match &card.spec {
-            Value::Object(map) => map.clone(),
+            Value::Object(map) if !whole => map.clone(),
             _ => Map::new(),
         };
         for (k, v) in &patch {
@@ -613,7 +660,7 @@ pub fn edit_card(
                 "card_json violates CardSpec invariants",
             ));
         }
-        if patch.contains_key("depends_on") {
+        if whole || patch.contains_key("depends_on") {
             match sync_and_validate_depends_on(tx, &card, &parsed.depends_on)? {
                 Ok(resolved) => {
                     if let Value::Object(obj) = &mut merged_val {
@@ -1617,7 +1664,7 @@ fn materialize_replan_cards(
     Ok(Ok(issued_ids))
 }
 
-fn release_lineage_if_clear(
+pub(crate) fn release_lineage_if_clear(
     tx: &Transaction<'_>,
     lineage_id: &str,
     now: f64,
@@ -1873,6 +1920,7 @@ mod tests {
                 conn,
                 "C00014",
                 r#"{"instructions":"Stop at the list."}"#,
+                false,
                 NOW,
             )
         },
@@ -2082,7 +2130,13 @@ mod tests {
     fn edit_card_refuses_a_wait_on_a_build_whose_test_waits_on_it() {
         let (_dir, mut conn) = setup_held_db();
         insert_test_and_build(&mut conn);
-        let edited = edit_card(&mut conn, "C00014", r#"{"depends_on":["old-build"]}"#, NOW);
+        let edited = edit_card(
+            &mut conn,
+            "C00014",
+            r#"{"depends_on":["old-build"]}"#,
+            false,
+            NOW,
+        );
         assert!(matches!(edited, Err(HoldActionError::Invalid(_))));
         let card = read::get_card(&conn, "C00014").unwrap().unwrap();
         assert_eq!(card.state, "held");
@@ -2253,11 +2307,11 @@ mod tests {
     #[test]
     fn edit_card_merges_spec_and_unholds_while_rejecting_mismatched_id_and_invalid_spec() {
         let (_dir, mut conn) = setup_held_db();
-        assert!(edit_card(&mut conn, "C00014", r#"{"id":"C00099"}"#, NOW).is_err());
+        assert!(edit_card(&mut conn, "C00014", r#"{"id":"C00099"}"#, false, NOW).is_err());
 
         // Invalid CardSpec field type (owns_paths: 42) must fail and preserve hold + spec.
         assert!(matches!(
-            edit_card(&mut conn, "C00014", r#"{"owns_paths":42}"#, NOW),
+            edit_card(&mut conn, "C00014", r#"{"owns_paths":42}"#, false, NOW),
             Err(HoldActionError::Invalid(_))
         ));
         let still_held = read::get_card(&conn, "C00014").unwrap().unwrap();
@@ -2271,6 +2325,7 @@ mod tests {
             &mut conn,
             "C00014",
             r#"{"instructions":"Handle unknown user as 401.","owns_paths":["src/auth.rs"]}"#,
+            false,
             NOW + 1.0,
         )
         .unwrap();
@@ -2286,6 +2341,37 @@ mod tests {
         assert_eq!(card.spec["title"], "Fix 401 login");
         assert_eq!(card.spec["instructions"], "Handle unknown user as 401.");
         assert_eq!(card.spec["owns_paths"], json!(["src/auth.rs"]));
+    }
+
+    #[test]
+    fn a_whole_card_replaces_the_stored_one() {
+        let (_dir, mut conn) = setup_held_db();
+        conn.execute_batch(
+            "INSERT INTO cards(id, goal_id, repo_id, lineage_id, slug, kind, spec, state, created_at, updated_at)
+               SELECT 'C00015', goal_id, repo_id, lineage_id, 'other', kind, spec, 'waiting', 0, 0
+               FROM cards WHERE id = 'C00014';
+             INSERT INTO card_deps(card_id, depends_on) VALUES ('C00014', 'C00015');
+             UPDATE cards SET spec = json_set(spec, '$.depends_on', json('[\"C00015\"]'), '$.milestone', 'M2')
+               WHERE id = 'C00014';",
+        )
+        .unwrap();
+        let stored = |conn: &Connection| read::get_card(conn, "C00014").unwrap().unwrap();
+        let mut text = stored(&conn).spec;
+        let fields = text.as_object_mut().unwrap();
+        fields.remove("depends_on").unwrap();
+        fields.remove("milestone").unwrap();
+        edit_card(&mut conn, "C00014", &text.to_string(), true, NOW).unwrap();
+        let spec = stored(&conn).spec;
+        assert_eq!(spec["depends_on"], json!([]));
+        assert!(spec.get("milestone").is_none(), "{spec}");
+        let waits: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM card_deps WHERE card_id = 'C00014'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(waits, 0);
     }
 
     #[test]
@@ -2307,7 +2393,7 @@ mod tests {
         let row = |kind: &str, tests: &str| (kind.to_owned(), tests.to_owned(), "human".to_owned());
         let edit = |conn: &mut Connection, patch: &str| {
             conn.execute("UPDATE cards SET state = 'held'", []).unwrap();
-            edit_card(conn, "C00014", patch, NOW + 1.0).unwrap();
+            edit_card(conn, "C00014", patch, false, NOW + 1.0).unwrap();
         };
         let tests = |ids: &str| {
             format!(r#"{{"acceptance":{{"card":"C1","paths":["tests/*"],"test_ids":{ids}}}}}"#)
@@ -2719,6 +2805,7 @@ mod tests {
             &mut conn,
             "C00014",
             r#"{"depends_on":["nonexistent"]}"#,
+            false,
             NOW,
         );
         assert!(matches!(err_missing, Err(HoldActionError::Invalid(_))));
@@ -2728,7 +2815,13 @@ mod tests {
         assert!(read::card_dependencies(&conn, "C00014").unwrap().is_empty());
 
         // 2. Mutual dependency cycle (C00014 -> C00015 -> C00014) is rejected atomically.
-        let err_cycle = edit_card(&mut conn, "C00014", r#"{"depends_on":["downstream"]}"#, NOW);
+        let err_cycle = edit_card(
+            &mut conn,
+            "C00014",
+            r#"{"depends_on":["downstream"]}"#,
+            false,
+            NOW,
+        );
         assert!(matches!(err_cycle, Err(HoldActionError::Invalid(_))));
         let after_cycle = read::get_card(&conn, "C00014").unwrap().unwrap();
         assert_eq!(after_cycle.state, "held");
@@ -2747,6 +2840,7 @@ mod tests {
             &mut conn,
             "C00014",
             r#"{"depends_on":["prereq"]}"#,
+            false,
             NOW + 1.0,
         )
         .unwrap();

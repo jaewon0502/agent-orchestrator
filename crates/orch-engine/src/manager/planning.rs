@@ -954,11 +954,16 @@ fn spent(
     elapsed: f64,
     now: f64,
 ) -> Result<()> {
+    if let Some(limit) = usage.and_then(|used| used.past_limit.as_deref()) {
+        let all = applied::routes(conn, "plan").map_or_else(|_| Vec::new(), |c| c.all);
+        super::worker_failure::note_credits(conn, *limit, offering, all.iter(), now)?;
+    }
     if let Some(usage) = usage.and_then(Usage::ledger) {
+        let paid = orch_store::routes::spends_credits(conn, &offering.id, now)?;
         let row = work::LedgerRow {
             attempt_id: None,
             offering_id: &offering.id,
-            usage,
+            usage: super::end_mark::priced(usage, paid),
             duration_s: Some(elapsed),
         };
         orch_store::write(conn, |tx| {

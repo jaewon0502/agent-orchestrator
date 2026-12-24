@@ -109,6 +109,8 @@ pub enum Stall {
     MergeQueueFull,
     /// As many workers run as the person set (§7.4): it waits for one of them to end.
     WorkerLimit,
+    /// The person switched the Mac off for workers (`hosts.toml`).
+    MacOff,
     /// Merging waits for the checks of an undo a person asked for.
     UndoChecks,
     /// It asked for a package and waits for the environment.
@@ -158,6 +160,7 @@ impl Stall {
             Self::NoCrossVerifier => "environment:no_cross_verifier".into(),
             Self::MergeQueueFull => "order:merge_queue_full".into(),
             Self::WorkerLimit => "order:worker_limit".into(),
+            Self::MacOff => "person:mac_off".into(),
             Self::UndoChecks => "order:undo_checks".into(),
             Self::WaitingEnv => "environment:waiting_env".into(),
             Self::Dispatch(why) => format!("environment:{why}"),
@@ -199,6 +202,7 @@ impl Stall {
             Self::NoCrossVerifier => StallCode::NoCrossVerifier,
             Self::MergeQueueFull => StallCode::MergeQueueFull,
             Self::WorkerLimit => StallCode::WorkerLimit,
+            Self::MacOff => other("mac_off"),
             Self::UndoChecks => other(UNDO_CHECKS),
             Self::WaitingEnv => StallCode::WaitingEnv,
             Self::Dispatch(why) => match why.as_str() {
@@ -219,9 +223,11 @@ impl Stall {
             | Self::Behind(id) => Some(id.clone()),
             _ => None,
         };
-        // Its own words name what the contract has none for: an undo's checks, or the machine.
+        // Its own words name what the contract has none for: an undo's checks, the person's
+        // switch for the Mac, or the machine.
         let class = reason.class().unwrap_or(match self {
             Self::UndoChecks => StallClass::Order,
+            Self::MacOff => StallClass::Person,
             _ => StallClass::Environment,
         });
         Some(StallReason {
@@ -254,6 +260,7 @@ impl Stall {
             | Self::NoCrossVerifier
             | Self::MergeQueueFull
             | Self::WorkerLimit
+            | Self::MacOff
             | Self::WaitingEnv
             | Self::Unreadable => false,
         }
@@ -533,6 +540,9 @@ impl World<'_> {
         retry: &work::CardRetry,
     ) -> Result<Option<Stall>, StoreError> {
         if let Ok(mut config) = applied::routes(self.conn, kind_str(card.spec.kind)) {
+            if !config.mac_enabled {
+                return Ok(Some(Stall::MacOff));
+            }
             let build = card.spec.kind == CardKind::Build;
             match claim::pinned(self.conn, card)? {
                 Some(id) => config.workers.retain(|o| o.id == id),
@@ -540,6 +550,7 @@ impl World<'_> {
                     let off = &self.unavailable;
                     applied::keep_shares(
                         self.conn,
+                        Some(&card.goal_id),
                         &mut config.workers,
                         &config.quota,
                         off,

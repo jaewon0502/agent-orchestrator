@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use orch_contract::{
     Level, Locale, MessageKey, MessageRef, Notification, Notifier, Scalar, SecretStore, TodoItem,
-    TodoKind,
+    TodoKind, Urgency,
 };
 use orch_store::{Connection, StoreError, read, write};
 use serde_json::{Value, json};
@@ -48,8 +48,15 @@ fn message(key: MessageKey, args: &[(&str, &str)]) -> MessageRef {
     }
 }
 
-/// What the person is not told of yet: rows that now wait for a decision, then events, then a
-/// spending spike. The first look only remembers what is there.
+/// Whether the person is told of `row` when it comes: it waits for a decision, no account has any
+/// limit left for the work, or bought credits are spent (§11.3).
+fn matters(row: &TodoItem) -> bool {
+    row.urgency == Urgency::DecideNow
+        || matches!(row.kind, TodoKind::LimitsExhausted | TodoKind::PaidCredits)
+}
+
+/// What the person is not told of yet: `rows` that matter, then events, then a spending spike.
+/// The first look only remembers what is there.
 ///
 /// # Errors
 /// A database failure.
@@ -60,6 +67,7 @@ pub fn due(
     now: f64,
 ) -> Result<Vec<Notification>, StoreError> {
     let last = newest(conn)?;
+    let rows: Vec<&TodoItem> = rows.iter().filter(|r| matters(r)).collect();
     let ids: BTreeSet<&str> = rows.iter().map(|r| r.item_id.as_str()).collect();
     let old = read::kv_get(conn, STATE)?.filter(Value::is_object);
     let mut told = Vec::new();
@@ -75,7 +83,7 @@ pub fn due(
         told.extend(
             rows.iter()
                 .filter(|r| !known.contains(r.item_id.as_str()))
-                .map(row_notice),
+                .map(|r| row_notice(r)),
         );
         let since = old["event"].as_i64().unwrap_or(last);
         if since < last {
@@ -188,6 +196,14 @@ fn event_notice(
                 ("card_id", card),
                 Level::Info,
             )
+        }
+        // A rest after infrastructure failures: the other ways a route goes off are rows.
+        "offering_disabled" if e.payload["until"].is_number() => {
+            return Ok(Some(Notification {
+                title: message(MessageKey::NotifyInfraBreaker, &[]),
+                item_id: String::new(),
+                level: Level::Warn,
+            }));
         }
         "attempt_finished" if e.payload["outcome"] == "policy_block" => (
             MessageKey::NotifyContentBlock,
@@ -524,6 +540,44 @@ mod tests {
             json!({"state": "done"}),
         );
         assert!(due(&mut conn, &policy, &[], NOW).unwrap().is_empty());
+    }
+
+    #[test]
+    fn of_the_rows_without_a_decision_only_limits_and_paid_credits_are_told() {
+        let mut conn = db();
+        let policy = AlertsPolicy::default();
+        due(&mut conn, &policy, &[], NOW).unwrap();
+        let fyi = |id: &str, kind, title| TodoItem {
+            kind,
+            urgency: Urgency::Fyi,
+            ..row(id, message(title, &[]))
+        };
+        let limits = MessageKey::TodoLimitsExhaustedUnknownTitle;
+        let paid = MessageKey::TodoPaidCreditsTitle;
+        let rows = [
+            fyi("limits_exhausted:all", TodoKind::LimitsExhausted, limits),
+            fyi("paid_credits:claude", TodoKind::PaidCredits, paid),
+            fyi(
+                "landing_pending:G1",
+                TodoKind::LandingPending,
+                MessageKey::TodoLandingPendingTitle,
+            ),
+        ];
+        let told = due(&mut conn, &policy, &rows, NOW).unwrap();
+        assert_eq!(keys(&told), [limits, paid]);
+        assert!(due(&mut conn, &policy, &rows, NOW).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_route_that_rests_after_infra_failures_is_told() {
+        let mut conn = db();
+        let policy = AlertsPolicy::default();
+        due(&mut conn, &policy, &[], NOW).unwrap();
+        let why = json!({"reason": "infrastructure failures on several cards", "until": NOW + 9.0});
+        emit(&mut conn, "offering_disabled", ("offering", "a1"), why);
+        let told = due(&mut conn, &policy, &[], NOW).unwrap();
+        assert_eq!(told.len(), 1);
+        assert_eq!(told[0].title.key, MessageKey::NotifyInfraBreaker);
     }
 
     /// The login belongs to the CLI, and each of its routes that runs into it is turned off by

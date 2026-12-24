@@ -375,12 +375,22 @@ pub(super) fn questions(
     let kind = playbook.as_str();
     let mut out =
         format!("{COMMON}{QUESTIONS}- The kind of work is \"{kind}\".\n- Ask at most {limit}.\n");
-    if playbook == PlaybookKind::Bugfix {
-        out.push_str(
+    // The one question of its own that a playbook may ask before the others (§25.1).
+    out.push_str(match playbook {
+        PlaybookKind::Bugfix => {
             "- When the goal does not say how to make the fault happen, ask that first, with \
-             the topic \"data\".\n",
-        );
-    }
+             the topic \"data\".\n"
+        }
+        PlaybookKind::Hillclimb => {
+            "- When the goal does not say which number has to improve and from what, ask that \
+             first, with the topic \"success_criteria\".\n"
+        }
+        PlaybookKind::Gardening => {
+            "- When the goal does not say which behaviour has to stay as it is, ask that first, \
+             with the topic \"constraint\".\n"
+        }
+        _ => "",
+    });
     goal(&mut out, session, state_root, &marker);
     again(&mut out, drive, &marker);
     out
