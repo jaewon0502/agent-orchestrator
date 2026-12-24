@@ -249,13 +249,31 @@ impl Stall<'_> {
     }
 }
 
-/// The engine's reason, which it sends as `<class>:<reason> [card id or time]` in the object of
-/// the activity. A reason that this version does not know is told by its class; anything else
-/// that does not fit the form gives none, and so does a reason that the state already says. The
-/// code itself never reaches the screen.
+/// Why a card does not move. A card with the field `stall` is told by it alone (DESIGN.md
+/// §27.4), any other by the text form of an engine that does not send the field. A reason that
+/// this version does not know is told by its class; an unknown class gives none, and so does a
+/// reason that the state already says. The words of the engine never reach the screen.
 pub(super) fn stall<'a>(s: &'a Snapshot, card: &CardRow) -> Option<Stall<'a>> {
+    if card.state == CardState::Running {
+        return None;
+    }
+    match &card.stall {
+        Some(stall) => {
+            let class = stall.reason.class();
+            let class = class.as_ref().unwrap_or(&stall.class).as_str();
+            let on = stall.blocked_by.as_deref();
+            let on = on.filter(|_| stall.reason.names_a_card());
+            told(s, card, class, stall.reason.as_str(), on, card.retry_at)
+        }
+        None => coded(s, card),
+    }
+}
+
+/// The text form: `<class>:<reason> [card id or time]` in the object of the activity. Anything
+/// that does not fit it gives no reason.
+fn coded<'a>(s: &'a Snapshot, card: &CardRow) -> Option<Stall<'a>> {
     let object = card.activity.as_ref()?.object.as_ref()?;
-    if card.state == CardState::Running || object.origin != TextOrigin::Engine || object.truncated {
+    if object.origin != TextOrigin::Engine || object.truncated {
         return None;
     }
     let (code, arg) = match object.text.split_once(' ') {
@@ -272,6 +290,29 @@ pub(super) fn stall<'a>(s: &'a Snapshot, card: &CardRow) -> Option<Stall<'a>> {
     if !well_formed {
         return None;
     }
+    let mut at = None;
+    match (class, reason) {
+        ("environment", "retry_at") => {
+            let time = arg.filter(|a| a.len() <= 12 && a.bytes().all(|b| b.is_ascii_digit()))?;
+            at = Some(time.parse().ok()?);
+        }
+        ("order", "dependency" | "awaits_build" | "behind") | ("card", "dependency_skipped") => {
+            arg?;
+        }
+        _ => {}
+    }
+    told(s, card, class, reason, arg, at)
+}
+
+/// The words for a reason, the card `on` that it is about and the time `at` of the next try.
+fn told<'a>(
+    s: &'a Snapshot,
+    card: &CardRow,
+    class: &str,
+    reason: &str,
+    on: Option<&str>,
+    at: Option<f64>,
+) -> Option<Stall<'a>> {
     let general = match class {
         "environment" => T::StallEnvironment,
         "implementation" => T::StallImplementation,
@@ -285,33 +326,34 @@ pub(super) fn stall<'a>(s: &'a Snapshot, card: &CardRow) -> Option<Stall<'a>> {
         on: None,
         seconds: None,
     };
+    let named = on.and_then(|id| s.cards.iter().find(|c| c.card_id == id));
     let known = match (class, reason) {
         ("environment", "retry_at") => {
-            return retry(s.at, arg?).map(|(why, seconds)| Stall {
+            // Without the time only the class is known: not that it has passed.
+            let (why, seconds) = at.map_or((general, None), |at| retry(s.at, at));
+            return Some(Stall {
                 why,
                 on: None,
                 seconds,
             });
         }
         ("order", "dependency" | "awaits_build" | "behind") => {
-            let id = arg?;
             return Some(Stall {
                 why: match reason {
                     "dependency" => T::StallDependency,
                     "awaits_build" => T::StallAwaitsBuild,
                     _ => T::StallBehind,
                 },
-                on: s.cards.iter().find(|c| c.card_id == id),
+                on: named,
                 seconds: None,
             });
         }
         ("card", "dependency_skipped") => {
-            let id = arg?;
             let blocked =
                 card.hold.as_ref().map(|h| h.hold_kind) == Some(orch_contract::HoldKind::Blocked);
-            return (card.state == CardState::Held && blocked).then(|| Stall {
+            return (card.state == CardState::Held && blocked).then_some(Stall {
                 why: T::StallSkipped,
-                on: s.cards.iter().find(|c| c.card_id == id),
+                on: named,
                 seconds: None,
             });
         }
@@ -330,7 +372,7 @@ pub(super) fn stall<'a>(s: &'a Snapshot, card: &CardRow) -> Option<Stall<'a>> {
         ("order", "goal_not_active") => T::StallGoal,
         ("order", "lineage_held") => T::StallLineage,
         ("order", "merge_queue_full") => T::StallQueueFull,
-        ("order", "worker_limit") => T::StallWorkerLimit,
+        ("person" | "order", "worker_limit") => T::StallWorkerLimit,
         ("card", "no_build") => T::StallNoBuild,
         ("card", "unreadable") => T::StallUnreadable,
         ("environment", "no_route") => T::StallNoRoute,
@@ -346,21 +388,18 @@ pub(super) fn stall<'a>(s: &'a Snapshot, card: &CardRow) -> Option<Stall<'a>> {
         _ => return Some(plainly(general)),
     };
     // None of these takes an argument.
-    arg.is_none().then(|| plainly(known))
+    on.is_none().then(|| plainly(known))
 }
 
 /// The seconds until a retry, by the clock of the snapshot. A time that has passed says only
 /// that: whether the engine tried again is for the engine to report.
-fn retry(now: f64, at: &str) -> Option<(T, Option<u64>)> {
-    if at.len() > 12 || !at.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let left = (at.parse::<f64>().ok()? - now).ceil();
-    Some(if left > 0.0 {
+fn retry(now: f64, at: f64) -> (T, Option<u64>) {
+    let left = (at - now).ceil();
+    if left > 0.0 {
         (T::StallRetry, Some(left as u64))
     } else {
         (T::StallRetryPast, None)
-    })
+    }
 }
 
 fn job(card: &CardRow) -> Option<Job> {
