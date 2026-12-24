@@ -2016,7 +2016,7 @@ impl Operate {
         let Some(s) = self.session() else {
             return self.act_on_page(code, now);
         };
-        if let (Phase::Blueprint, Char(key @ ('b' | 'l' | 'v'))) = (s.phase, code) {
+        if let (Phase::Blueprint, Char(key @ ('b' | 'l' | 'm' | 'v'))) = (s.phase, code) {
             return self.design_key(key, now);
         }
         match (s.phase, code) {
@@ -2344,7 +2344,7 @@ impl Operate {
         }
         let asks = matches!(
             code,
-            KeyCode::Enter | KeyCode::Char('b' | 'c' | 'e' | 'k' | 'l')
+            KeyCode::Enter | KeyCode::Char('b' | 'c' | 'e' | 'k' | 'l' | 'm')
         );
         let last = self.hold_asked.take().filter(|(old, _)| *old == shown);
         let goal_id = shown.goal_id.clone();
