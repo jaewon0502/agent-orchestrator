@@ -64,6 +64,8 @@ fn cards() -> String {
 struct Script {
     answers: Arc<Mutex<VecDeque<std::result::Result<String, WorkerFailure>>>>,
     asked: Arc<Mutex<Vec<String>>>,
+    /// The tree each call read.
+    trees: Arc<Mutex<Vec<Option<String>>>>,
     /// Without an answer left: wait until nobody wants one.
     waits: bool,
 }
@@ -89,6 +91,7 @@ impl Script {
 impl Planner for Script {
     fn plan(&mut self, call: &PlanCall) -> PlanReply {
         self.asked.lock().unwrap().push(call.prompt.clone());
+        self.trees.lock().unwrap().push(call.tree.clone());
         let next = self.answers.lock().unwrap().pop_front();
         while next.is_none() && self.waits && !call.cancelled() {
             std::thread::sleep(Duration::from_millis(2));
@@ -241,6 +244,143 @@ fn settle(resident: &mut Resident<'_, Nothing>) {
 fn run_until_settled(room: &Room, script: &Script) {
     let mut measure = || None;
     settle(&mut open(room, &mut measure, script));
+}
+
+/// The folder of `room` as an existing repository whose branch is `trunk`.
+fn existing(room: &Room) -> Test<PathBuf> {
+    let source: String = room
+        .db
+        .query_row("SELECT source_path FROM repos", [], |r| r.get(0))?;
+    room.db
+        .execute("UPDATE repos SET default_branch = 'trunk'", [])?;
+    room.db.execute(
+        "UPDATE phase0_sessions SET folder_json = json_set(folder_json, '$.kind', 'git')",
+        [],
+    )?;
+    let source = PathBuf::from(source);
+    git(&source, &["init", "-q", "-b", "trunk"]);
+    Ok(source)
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    let done = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+        .args(args)
+        .status();
+    assert!(done.is_ok_and(|s| s.success()), "git {args:?}");
+}
+
+/// The first goal in an existing repository is asked about, and designed for, the code there
+/// (§25.1), although the canonical copy is only made later.
+#[test]
+fn the_first_goal_of_an_existing_repository_is_planned_from_its_code() -> Test {
+    let room = Room::new(ApprovalMode::Auto)?;
+    let source = existing(&room)?;
+    fs::write(source.join("notes.py"), "NOTES = []\n")?;
+    git(&source, &["add", "notes.py"]);
+    git(&source, &["commit", "-q", "-m", "Start"]);
+    let script = Script::new(&[NO_QUESTIONS, &design("Notes"), &cards()]);
+    let mut measure = || None;
+    let mut resident = open(&room, &mut measure, &script);
+    settle(&mut resident);
+    room.clock.0.set(30.0);
+    settle(&mut resident);
+    assert_eq!(room.phase(), GoalPhase::Launching);
+
+    let canonical = crate::manager::runtime::registered(&room.paths, &room.db, "R1")?;
+    let trees = script.trees.lock().unwrap().clone();
+    assert_eq!(trees.len(), 3);
+    for tree in trees {
+        let files = canonical.ls_tree(&tree.ok_or("an empty project")?)?;
+        assert!(files.contains_key(std::ffi::OsStr::new("notes.py")));
+    }
+    Ok(())
+}
+
+/// An existing repository whose first commit is already the canonical `main`, and one with
+/// `later.py` that the person made after that. The files the next planning call is given.
+fn second_goal(change: impl FnOnce(&Room, &Path) -> Test) -> Test<Vec<String>> {
+    let room = Room::new(ApprovalMode::ReviewImportant)?;
+    let source = existing(&room)?;
+    fs::write(source.join("notes.py"), "NOTES = []\n")?;
+    git(&source, &["add", "notes.py"]);
+    git(&source, &["commit", "-q", "-m", "Start"]);
+    let canonical = crate::manager::runtime::registered(&room.paths, &room.db, "R1")?;
+    seed::import_source(&canonical.path, &source, "trunk", &FolderGuard::default())
+        .map_err(|e| format!("{e:?}"))?;
+    change(&room, &canonical.path)?;
+    fs::write(source.join("later.py"), "LATER = []\n")?;
+    git(&source, &["add", "later.py"]);
+    git(&source, &["commit", "-q", "-m", "Later"]);
+
+    let script = Script::new(&[QUESTIONS]);
+    run_until_settled(&room, &script);
+
+    assert_eq!(room.phase(), GoalPhase::Questioning);
+    let tree = script.trees.lock().unwrap()[0].clone();
+    let files = canonical.ls_tree(&tree.ok_or("an empty project")?)?;
+    Ok(files
+        .keys()
+        .map(|name| name.to_string_lossy().into_owned())
+        .collect())
+}
+
+#[test]
+fn a_later_goal_is_planned_from_what_the_person_committed_since() -> Test {
+    let files = second_goal(|_, _| Ok(()))?;
+    assert_eq!(files, ["later.py", "notes.py"]);
+    Ok(())
+}
+
+/// The merges of a running goal go onto `main`: planning another one does not move it.
+#[test]
+fn planning_leaves_main_alone_while_another_goal_runs() -> Test {
+    let files = second_goal(|room, _| {
+        room.db.execute_batch(
+            "INSERT INTO goals (id, repo_id, prompt, state, phase, allowed_effects, created_at, \
+                 updated_at) \
+             SELECT 'G9', repo_id, 'other', 'active', 'running', allowed_effects, 1, 1 \
+             FROM goals LIMIT 1",
+        )?;
+        Ok(())
+    })?;
+    assert_eq!(files, ["notes.py"]);
+    Ok(())
+}
+
+/// Work that has not been landed is not the person's yet, so theirs cannot be taken in.
+#[test]
+fn a_main_with_work_of_its_own_is_planned_as_it_is() -> Test {
+    let files = second_goal(|_, canonical| {
+        let git = |args: &[&str]| -> Test<String> {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(canonical)
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                .args(args)
+                .output()?;
+            assert!(out.status.success(), "{args:?}");
+            Ok(String::from_utf8(out.stdout)?.trim().to_owned())
+        };
+        let work = git(&["commit-tree", "main^{tree}", "-p", "main", "-m", "Work"])?;
+        git(&["update-ref", "refs/heads/main", &work])?;
+        Ok(())
+    })?;
+    assert_eq!(files, ["notes.py"]);
+    Ok(())
+}
+
+#[test]
+fn a_repository_without_a_commit_is_planned_as_a_new_project() -> Test {
+    let room = Room::new(ApprovalMode::ReviewImportant)?;
+    existing(&room)?;
+    let script = Script::new(&[QUESTIONS]);
+    run_until_settled(&room, &script);
+    assert_eq!(*script.trees.lock().unwrap(), [None]);
+    assert_eq!(room.phase(), GoalPhase::Questioning);
+    Ok(())
 }
 
 #[test]

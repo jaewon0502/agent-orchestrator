@@ -151,81 +151,12 @@ where
         return Err(SeedError::GitFailed("git init bare canonical failed"));
     }
     if req.source_kind == FolderKind::Git {
-        let source_str = req
-            .source_repo
-            .to_str()
-            .ok_or(SeedError::Invalid("source_repo path is not valid UTF-8"))?;
-        if !folder::repository_still_allowed(req.source_repo, req.guard) {
-            return Err(SeedError::Invalid(
-                "source_repo no longer passes the Screen 0 repository checks",
-            ));
-        }
-        let src_ref = format!("refs/heads/{}", req.default_branch);
-        if run_git(
+        import_source(
             req.canonical_repo,
-            false,
-            WHOLE_REPO,
-            &["fetch", "--no-tags", "-q", "--", source_str, &src_ref],
-        )
-        .is_none()
-        {
-            return Err(SeedError::GitFailed(
-                "fetch source default branch into canonical failed",
-            ));
-        }
-        let source_sha = rev_parse_commit(req.canonical_repo, "FETCH_HEAD")
-            .ok_or(SeedError::GitFailed("fetched source commit missing"))?;
-        match rev_parse_commit(req.canonical_repo, "refs/heads/main") {
-            None => {
-                if run_git(
-                    req.canonical_repo,
-                    false,
-                    PLUMBING,
-                    &[
-                        "update-ref",
-                        "--no-deref",
-                        "refs/heads/main",
-                        &source_sha,
-                        ZERO_OID,
-                    ],
-                )
-                .is_none()
-                {
-                    return Err(SeedError::GitFailed(
-                        "initialize canonical main from source failed",
-                    ));
-                }
-            }
-            Some(existing_main) if existing_main == source_sha => {}
-            Some(existing_main) => {
-                if is_ancestor(req.canonical_repo, &source_sha, &existing_main)? {
-                    // Canonical already includes source (e.g. retrying after an earlier Seed commit).
-                } else if is_ancestor(req.canonical_repo, &existing_main, &source_sha)? {
-                    if run_git(
-                        req.canonical_repo,
-                        false,
-                        PLUMBING,
-                        &[
-                            "update-ref",
-                            "--no-deref",
-                            "refs/heads/main",
-                            &source_sha,
-                            &existing_main,
-                        ],
-                    )
-                    .is_none()
-                    {
-                        return Err(SeedError::GitFailed(
-                            "fast-forward canonical main from source failed",
-                        ));
-                    }
-                } else {
-                    return Err(SeedError::GitFailed(
-                        "source default branch diverged from canonical main",
-                    ));
-                }
-            }
-        }
+            req.source_repo,
+            req.default_branch,
+            req.guard,
+        )?;
     }
     let initial_main = rev_parse_commit(req.canonical_repo, "refs/heads/main");
     set_step(&mut steps, PrepareStep::Canonical, StepStatus::Ok);
@@ -618,6 +549,101 @@ fn build_repo_profile_row(req: &SeedRequest<'_>, now: f64) -> Result<RepoProfile
         hash,
         confirmed_at: now,
     })
+}
+
+/// Bring `branch` of the person's repository into the canonical `main`: `main` starts there, or
+/// moves on to it while it holds nothing of its own.
+///
+/// # Errors
+/// When the folder no longer passes the Screen 0 checks, the branch cannot be fetched, or the
+/// two have diverged.
+pub(crate) fn import_source(
+    canonical: &Path,
+    source: &Path,
+    branch: &str,
+    guard: &FolderGuard,
+) -> Result<(), SeedError> {
+    let source_str = source
+        .to_str()
+        .ok_or(SeedError::Invalid("source_repo path is not valid UTF-8"))?;
+    if !folder::repository_still_allowed(source, guard) {
+        return Err(SeedError::Invalid(
+            "source_repo no longer passes the Screen 0 repository checks",
+        ));
+    }
+    let src_ref = format!("refs/heads/{}", branch);
+    if run_git(
+        canonical,
+        false,
+        WHOLE_REPO,
+        &["fetch", "--no-tags", "-q", "--", source_str, &src_ref],
+    )
+    .is_none()
+    {
+        return Err(SeedError::GitFailed(
+            "fetch source default branch into canonical failed",
+        ));
+    }
+    let source_sha = rev_parse_commit(canonical, "FETCH_HEAD")
+        .ok_or(SeedError::GitFailed("fetched source commit missing"))?;
+    match rev_parse_commit(canonical, "refs/heads/main") {
+        None => {
+            if run_git(
+                canonical,
+                false,
+                PLUMBING,
+                &[
+                    "update-ref",
+                    "--no-deref",
+                    "refs/heads/main",
+                    &source_sha,
+                    ZERO_OID,
+                ],
+            )
+            .is_none()
+            {
+                return Err(SeedError::GitFailed(
+                    "initialize canonical main from source failed",
+                ));
+            }
+        }
+        Some(existing_main) if existing_main == source_sha => {}
+        Some(existing_main) => {
+            if is_ancestor(canonical, &source_sha, &existing_main)? {
+                // Canonical already includes source (e.g. retrying after an earlier Seed commit).
+            } else if is_ancestor(canonical, &existing_main, &source_sha)? {
+                if run_git(
+                    canonical,
+                    false,
+                    PLUMBING,
+                    &[
+                        "update-ref",
+                        "--no-deref",
+                        "refs/heads/main",
+                        &source_sha,
+                        &existing_main,
+                    ],
+                )
+                .is_none()
+                {
+                    return Err(SeedError::GitFailed(
+                        "fast-forward canonical main from source failed",
+                    ));
+                }
+            } else {
+                return Err(SeedError::GitFailed(
+                    "source default branch diverged from canonical main",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Whether `source` is itself a repository, not a folder inside one, whose `branch` has a commit.
+pub(crate) fn has_commit(source: &Path, branch: &str) -> bool {
+    source.join(".git").exists()
+        && rev_parse_commit(source, &format!("refs/heads/{branch}")).is_some()
 }
 
 fn rev_parse_commit(dir: &Path, rev: &str) -> Option<String> {

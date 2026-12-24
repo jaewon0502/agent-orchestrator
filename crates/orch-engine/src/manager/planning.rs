@@ -13,7 +13,7 @@ mod prompt;
 pub(super) use brief::{BRIEF_MAX, goal_brief};
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
@@ -43,7 +43,7 @@ use crate::phase0::drive::{self, COUNTDOWN_S, Drive, Step};
 use crate::phase0::folder::FolderGuard;
 use crate::phase0::gate;
 use crate::phase0::proof::{ProofSelector, load_bundle};
-use crate::phase0::seed::{SeedError, SeedRequest, initial_steps, prepare_seed, set_step};
+use crate::phase0::seed::{self, SeedError, SeedRequest, initial_steps, prepare_seed, set_step};
 use crate::phase0::session::{self, LaunchMode, SessionError};
 use crate::router::{Offering, same_model};
 use crate::state::StatePaths;
@@ -462,7 +462,8 @@ impl Planning {
             return Ok(false);
         };
         let cancel = Arc::new(AtomicBool::new(false));
-        let call = PlanCall {
+        let source = Source::to_import(conn, cx, s)?;
+        let mut call = PlanCall {
             git: Arc::clone(cx.git),
             tree: main_tree(cx.git),
             goal_id: s.goal_id.clone(),
@@ -478,6 +479,21 @@ impl Planning {
         let thread = std::thread::Builder::new()
             .name("orch-plan".to_owned())
             .spawn(move || {
+                if let Some(source) = source {
+                    // With a `main` already there the goal is planned from that, and the seed
+                    // says what is wrong with the person's branch.
+                    if source.import(&call.git).is_err() && call.tree.is_none() {
+                        let answer = Err(WorkerFailure::Transient);
+                        return (
+                            planner,
+                            PlanReply {
+                                answer,
+                                usage: None,
+                            },
+                        );
+                    }
+                    call.tree = main_tree(&call.git);
+                }
                 let reply = planner.plan(&call);
                 (planner, reply)
             })
@@ -562,6 +578,51 @@ fn current(conn: &Connection, goal_id: &str, step: Step) -> Result<Option<String
         ])
         .to_string(),
     ))
+}
+
+/// The person's repository, while nothing else depends on where the canonical `main` is.
+struct Source {
+    folder: PathBuf,
+    branch: String,
+    guard: FolderGuard,
+}
+
+impl Source {
+    /// Nothing for a new project, or while the merges of another goal go onto `main`.
+    fn to_import(
+        conn: &Connection,
+        cx: &Context<'_>,
+        session: &Phase0Session,
+    ) -> Result<Option<Self>> {
+        if session.folder.kind == orch_contract::FolderKind::Empty {
+            return Ok(None);
+        }
+        let taken: bool = conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM goals WHERE repo_id = ?1 AND id != ?2 \
+                 AND state = 'active' AND phase IN ('preparing', 'launching', 'running'))",
+                [cx.repo, &session.goal_id],
+                |r| r.get(0),
+            )
+            .map_err(orch_store::StoreError::from)?;
+        if taken {
+            return Ok(None);
+        }
+        let repo = work::get_repo(conn, cx.repo)?.ok_or(Error::Invalid("unknown repository"))?;
+        let folder = PathBuf::from(repo.source_path);
+        Ok(
+            seed::has_commit(&folder, &repo.default_branch).then(|| Self {
+                folder,
+                branch: repo.default_branch,
+                guard: cx.guard.clone(),
+            }),
+        )
+    }
+
+    /// As the seed does it later, which then finds nothing left to bring.
+    fn import(&self, git: &Canonical) -> std::result::Result<(), SeedError> {
+        seed::import_source(&git.path, &self.folder, &self.branch, &self.guard)
+    }
 }
 
 fn main_tree(git: &Canonical) -> Option<String> {
