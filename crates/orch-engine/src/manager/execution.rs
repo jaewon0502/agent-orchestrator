@@ -1043,7 +1043,8 @@ fn check_removed(
 /// Builds of the goal that merged before this card started may have delivered what some of
 /// its tests ask for. Such a test is still a real one when it fails with those builds undone
 /// (`without_builds`, run only then), as long as another test is red now: with none, nothing
-/// is left to build. Returns the tests let through this way.
+/// is left to build. Returns the tests let through this way. A refusal counts as fake only the
+/// tests that pass there too.
 fn check_red(
     criteria: &[DoneCriterion],
     runs: &[Run],
@@ -1077,29 +1078,38 @@ fn check_red(
         })
         .flatten()
         .collect();
-    let mut fake = passing.clone();
     let only_passing = reasons.iter().all(|r| matches!(r, Reason::Vacuous { .. }));
-    if only_passing && passing.len() < asked.len() {
-        let undone = match without_builds() {
-            // A run that says nothing there leaves the first answer as it is.
-            Err(Stop::Report(Report {
-                result: CheckResult::Fail(_),
-                ..
-            })) => None,
-            other => other?,
-        };
-        let red = |id: &String| {
-            undone
-                .iter()
-                .flatten()
-                .flat_map(|r| &r.report.cases)
-                .any(|c| c.id == *id && c.status == CaseStatus::Failed && !c.xpass_strict)
-        };
-        if passing.iter().all(red) {
-            return Ok(passing);
+    let excused = only_passing && passing.len() < asked.len();
+    let undone = if passing.is_empty() {
+        Ok(None)
+    } else {
+        without_builds()
+    };
+    let fake: HashSet<String> = match undone {
+        // No build of the goal came before.
+        Ok(None) => passing,
+        Ok(Some(undone)) => {
+            let there = |id: &String, did: fn(&junit::CaseResult) -> bool| {
+                let mut cases = undone.iter().flat_map(|r| &r.report.cases);
+                cases.any(|c| c.id == *id && did(c))
+            };
+            let red = |c: &junit::CaseResult| c.status == CaseStatus::Failed && !c.xpass_strict;
+            if excused && passing.iter().all(|id| there(id, red)) {
+                return Ok(passing);
+            }
+            let passes = |c: &junit::CaseResult| c.status == CaseStatus::Passed || c.xpass_strict;
+            let fake = passing.into_iter().filter(|id| there(id, passes));
+            fake.collect()
         }
-        fake.retain(|id| !red(id));
-    }
+        // A run that says nothing there leaves the refusal, and shows no test to be fake.
+        Err(stop) => {
+            let Stop::Report(report) = &stop;
+            if excused && !matches!(report.result, CheckResult::Fail(_)) {
+                return Err(stop);
+            }
+            HashSet::new()
+        }
+    };
     let tests = Tests {
         false_tests: fake.iter().map(|id| false_test(id)).collect(),
         ..said.tests(required)
@@ -1591,6 +1601,34 @@ mod tests {
                 RED
             ));
         }
+    }
+
+    #[test]
+    fn a_refusal_counts_as_fake_only_the_tests_that_pass_without_the_earlier_builds() {
+        let cs = [criterion(2)];
+        let required = ["test_old".into(), "test_new".into()];
+        let fakes = |new, undone: Checked<Option<CaseStatus>>| {
+            let runs = [sample(&[("test_old", Passed), ("test_new", new)])];
+            let undone = undone.map(|old| old.map(|old| vec![sample(&[("test_old", old)])]));
+            let Err(Stop::Report(report)) = check_red(&cs, &runs, &required, || undone) else {
+                panic!("not refused")
+            };
+            assert!(matches!(report.result, CheckResult::Fail(_)));
+            report.tests.false_tests.len()
+        };
+        // Another test does not get as far as its body, or nothing is left to build.
+        for new in [Error, Skipped] {
+            assert_eq!(fakes(new, Ok(None)), 1, "no build came before");
+            assert_eq!(
+                fakes(new, Ok(Some(Failed))),
+                0,
+                "an earlier build delivered it"
+            );
+            assert_eq!(fakes(new, Ok(Some(Passed))), 1);
+            assert_eq!(fakes(new, Err(infra(RED))), 0, "nobody knows");
+        }
+        assert_eq!(fakes(Passed, Ok(Some(Failed))), 0);
+        assert_eq!(fakes(Failed, Ok(Some(Error))), 0, "it did not run there");
     }
 
     fn dependent(id: &str, path: &str, test: &str, state: CardState) -> Card {
