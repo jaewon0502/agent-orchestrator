@@ -1482,7 +1482,10 @@ fn the_change_that_overlaps_the_fewest_others_merges_first() {
     let both = f.git.overlay(&a, &b, &["b.txt"]).unwrap();
     let main = f.git.rev_parse(MAIN).unwrap();
     let base = f.base.clone();
+    let baseline = f.git.integrity_baseline().unwrap();
     orch_store::write(&mut f.conn, |tx| {
+        // The manager took it before the first of these attempts.
+        orch_store::write::kv_set(tx, "repo:R1:integrity", &baseline, 0.5)?;
         for ((card, tree), now) in cards.into_iter().zip([&both, &a, &b]).zip([1., 2., 3.]) {
             let id = format!("A-{card}");
             work::insert_attempt(
