@@ -261,8 +261,8 @@ pub fn expected_rise(
 }
 
 /// The percentage points a window rises for each token orch spends on the account: the median
-/// over the pairs of readings between which it rose, `None` with too few of them. Readings that
-/// say the same are one: a CLI rounds what it tells.
+/// over the pairs of readings since its last reset between which it rose, `None` with too few
+/// of them. Readings that say the same are one: a CLI rounds what it tells.
 fn rise_per_token(
     conn: &Connection,
     account: &str,
@@ -281,7 +281,11 @@ fn rise_per_token(
             (Some(a), Some(b)) => (a - b).abs() < SAME_RESET_S,
             (a, b) => a == b,
         };
-        let Some(first) = from.filter(|a| one_window(a) && a.used_frac <= seen.used_frac) else {
+        if !from.is_some_and(one_window) {
+            rises.clear();
+            from = None;
+        }
+        let Some(first) = from.filter(|a| a.used_frac <= seen.used_frac) else {
             from = Some(seen);
             continue;
         };
@@ -436,6 +440,50 @@ mod tests {
         let after_reset = derive_limit_rows(&conn, &accounts, 1_765_403_600.0).unwrap();
         assert_eq!(after_reset[1].knowledge, QuotaKnowledge::Unknown);
         assert_eq!(after_reset[1].used_pct, None);
+    }
+
+    /// §26.13 wants the pairs from one window: a limit can change from one week to the next.
+    #[test]
+    fn pairs_of_different_weeks_do_not_add_up_to_a_forecast() {
+        let (_dir, mut conn) = v4_db();
+        conn.execute(
+            "INSERT INTO offerings(id, harness, route, model_alias, model, model_vendor,
+                                   limit_owner, updated_at)
+             VALUES ('o1', 'claude', 'claude_plan', 'a', 'm', 'anthropic', 'anthropic:me', 1)",
+            [],
+        )
+        .unwrap();
+        let mut pair = |at: f64, from: f64, resets_at: f64| {
+            for (at, used_frac) in [(at, from), (at + 100.0, from + 0.1)] {
+                record_observation(
+                    &mut conn,
+                    &LimitObservation {
+                        account: "anthropic:me".into(),
+                        window: "seven_day".into(),
+                        used_frac,
+                        resets_at: Some(resets_at),
+                        observed_at: at,
+                        source: QuotaSource::Passive,
+                    },
+                )
+                .unwrap();
+            }
+            conn.execute(
+                "INSERT INTO ledger(ts, offering_id, tokens_in, tokens_out, role_tag)
+                 VALUES (?1, 'o1', 1000, 0, 'build')",
+                [at + 50.0],
+            )
+            .unwrap();
+            rise_per_token(&conn, "anthropic:me", "seven_day").unwrap()
+        };
+        for week in [1.0, 2.0, 3.0] {
+            assert_eq!(
+                pair(week * 100_000.0, 0.1, week * 100_000.0 + 90_000.0),
+                None
+            );
+        }
+        assert_eq!(pair(301_000.0, 0.3, 390_000.0), None);
+        assert!(pair(302_000.0, 0.5, 390_000.0).is_some());
     }
 
     /// Four cards took 250,000 tokens each, and the weekly window rose 10 points for a million.
