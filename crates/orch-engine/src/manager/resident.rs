@@ -1018,11 +1018,10 @@ impl<'a, P: Pool> Resident<'a, P> {
         if !humans.facts.restarted_goals.is_empty() && held_back(&self.conn) {
             humans.facts.restarted_goals.clear();
         }
+        let now = self.clock.now();
+        humans.facts.places = self.places.row(now).cloned().into_iter().collect();
         // A feed that cannot be read now is brought up to date after the next step.
-        let _ = humans
-            .desk
-            .board()
-            .publish(&self.conn, &humans.facts, self.clock.now());
+        let _ = humans.desk.board().publish(&self.conn, &humans.facts, now);
     }
 
     #[must_use]
@@ -3046,10 +3045,15 @@ pub(super) mod tests {
             orch_store::write::kv_set(tx, "paused", &serde_json::json!({"since": 95.0}), 95.0)
         })?;
         assert_eq!(shown(&db)?.recovery, None);
-        // Once the person resumes, the restart is old news.
+        // Once the person resumes, the restart is old news. The screens also get the Mac as
+        // it was measured.
+        resident.places.sample(100.0, &[]);
         resident.publish();
         let facts = &resident.humans.as_ref().ok_or("no screens")?.facts;
         assert!(facts.restarted_goals.is_empty());
+        let snap = crate::uxview::snapshot(&db, facts, 100.0, &mut Default::default())?;
+        let free: Vec<_> = snap.places.iter().map(|p| p.free_gib).collect();
+        assert_eq!(free, [Some(64.0)]);
         Ok(())
     }
 

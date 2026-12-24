@@ -1,14 +1,15 @@
 //! Sampling and admission for the single local R1 place (§17.2–17.5).
 //! The resident supervisor supplies outstanding reservations on each tick.
 
+use orch_contract::{MessageKey, MessageRef, PlaceRow};
 use orch_store::write;
 use serde_json::{Value, json};
 
 use super::applied::Config;
 use super::engine::{Engine, Result, event};
 use crate::admission::{
-    self, AdmissionGate, LinuxAsk, MAC_PERIOD_S, Mode, NEW_WORKER_PROCS, NO_BASELINE, Point,
-    Reservation, ShedController, ShedState, SwapHours, Why,
+    self, AdmissionGate, LinuxAsk, LinuxPoint, MAC_PERIOD_S, Mode, NEW_WORKER_PROCS, NO_BASELINE,
+    Point, Reservation, ShedController, ShedState, SwapHours, Why,
 };
 use crate::events::Level;
 use crate::uxview::day_start;
@@ -27,6 +28,10 @@ pub struct Places<'a> {
     reported: Vec<&'static str>,
     reservations: Vec<Reservation>,
     swap: Option<Swap>,
+    /// When the sizes of a worker last did not fit, and what was short.
+    refused: Option<(f64, MessageKey)>,
+    /// The row the screens have, and since when.
+    shown: Option<(PlaceRow, f64)>,
 }
 
 /// What the Mac swaps by itself, for a manager that lives long enough to learn it (§17.2).
@@ -43,6 +48,13 @@ struct Swap {
 const SWAP_LEARN_AFTER_S: f64 = 60.0;
 /// Seconds between two writes of what was learned.
 const SWAP_SAVE_EVERY_S: f64 = 600.0;
+/// Seconds between two rows of the screens that differ only in what was measured.
+const ROW_EVERY_S: f64 = 30.0;
+/// The least change of the free memory, in GiB, that makes another row.
+const ROW_GIB: f64 = 0.5;
+/// Seconds a refused worker counts as what blocks the machine: one that still waits asks
+/// again within a minute.
+const REFUSED_FOR_S: f64 = 90.0;
 
 impl<'a> Places<'a> {
     /// An unavailable or failed measurement must be returned as None.
@@ -61,6 +73,8 @@ impl<'a> Places<'a> {
             reported: Vec::new(),
             reservations: Vec::new(),
             swap: None,
+            refused: None,
+            shown: None,
         }
     }
 
@@ -181,6 +195,60 @@ impl<'a> Places<'a> {
         }
     }
 
+    /// This machine as the screens show it (§18), `None` before it was measured. It stays
+    /// the same until a person would see a difference: what blocks the next worker changes it
+    /// at once, the numbers at most each [`ROW_EVERY_S`].
+    pub(super) fn row(&mut self, now: f64) -> Option<&PlaceRow> {
+        self.sampled_at?;
+        let (free, pressure) = match &self.point {
+            None => (None, None),
+            Some(Point::Mac(p)) => (
+                Some(p.h),
+                ["normal", "warn", "critical"]
+                    .into_iter()
+                    .find(|level| *level == p.pressure),
+            ),
+            Some(Point::Linux(p)) => (p.mem_available, linux_pressure(p)),
+        };
+        let next = PlaceRow {
+            place: "local".to_owned(),
+            kind: "local".to_owned(),
+            free_gib: free.map(|b| (b.max(0) as f64 / admission::GIB as f64 * 10.0).round() / 10.0),
+            pressure: pressure.map(str::to_owned),
+            blocked_reason: self.blocked_by(now).map(|key| MessageRef {
+                key,
+                args: Default::default(),
+                text_args: Default::default(),
+            }),
+        };
+        let stays = self.shown.as_ref().is_some_and(|(row, since)| {
+            let moved = row.pressure != next.pressure
+                || match (row.free_gib, next.free_gib) {
+                    (Some(before), Some(after)) => (before - after).abs() >= ROW_GIB,
+                    (before, after) => before != after,
+                };
+            row.blocked_reason == next.blocked_reason && (!moved || now - since < ROW_EVERY_S)
+        });
+        if !stays {
+            self.shown = Some((next, now));
+        }
+        self.shown.as_ref().map(|(row, _)| row)
+    }
+
+    fn blocked_by(&self, now: f64) -> Option<MessageKey> {
+        match &self.state {
+            None => Some(MessageKey::PlaceBlockedStaleSample),
+            Some(state) if state.admit_stopped && state.reasons.is_empty() => {
+                Some(MessageKey::PlaceBlockedMemory)
+            }
+            Some(state) if state.admit_stopped => state.reasons.iter().find_map(short_of),
+            Some(_) => self
+                .refused
+                .filter(|(at, _)| now - at < REFUSED_FOR_S)
+                .map(|(_, key)| key),
+        }
+    }
+
     #[must_use]
     pub fn blocked_reasons(&self) -> &[&'static str] {
         &self.blocked
@@ -233,6 +301,11 @@ impl<'a> Places<'a> {
                     ),
                 };
                 self.blocked.extend(decision.reasons.iter().map(reason));
+                self.refused = decision
+                    .reasons
+                    .iter()
+                    .find_map(short_of)
+                    .map(|key| (now, key));
                 return decision.admit;
             } else {
                 self.blocked
@@ -246,6 +319,35 @@ impl<'a> Places<'a> {
 }
 
 const LOW_DISK: &str = "free disk below the floor";
+
+/// What a person is told is short, if the screens have words for it.
+fn short_of(why: &Why) -> Option<MessageKey> {
+    match why {
+        Why::NoSample
+        | Why::MemAvailableUnread
+        | Why::Stale { .. }
+        | Why::PressureUnknown
+        | Why::MissingStage3 => Some(MessageKey::PlaceBlockedStaleSample),
+        Why::MacDiskShort { .. } | Why::LinuxDiskShort { .. } => Some(MessageKey::PlaceBlockedDisk),
+        Why::CpuBusy { .. } | Why::PsiCpuSome { .. } => Some(MessageKey::PlaceBlockedCpu),
+        Why::ProcsNearLimit { .. } => None,
+        _ => Some(MessageKey::PlaceBlockedMemory),
+    }
+}
+
+/// Linux gives no level of its own: warn is where no worker starts any more, critical where
+/// one ends (§17.3, §17.5).
+fn linux_pressure(point: &LinuxPoint) -> Option<&'static str> {
+    let some = point.psi_mem_some?;
+    let full = point.psi_mem_full.unwrap_or(0.0);
+    Some(if full >= admission::PSI_MEMORY_FULL_SHED {
+        "critical"
+    } else if some >= admission::PSI_MEMORY_SOME_ADMIT || full >= admission::PSI_MEMORY_FULL_ADMIT {
+        "warn"
+    } else {
+        "normal"
+    })
+}
 
 // Stable descriptions suppress duplicate board events as measurements fluctuate.
 pub(super) fn reason(why: &Why) -> &'static str {
@@ -343,7 +445,7 @@ impl Admission for Places<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::admission::{LinuxPoint, MacPoint};
+    use crate::admission::MacPoint;
 
     /// A Mac with room for a worker whose own apps read 30 MB/s from swap.
     fn swapping(ts: f64) -> MacPoint {
@@ -474,5 +576,88 @@ mod tests {
                 "{why}"
             );
         }
+    }
+
+    #[test]
+    fn the_row_of_the_machine_changes_when_a_person_would_see_it() {
+        let mac = std::cell::RefCell::new(Some(MacPoint {
+            h: 5 << 30,
+            pressure: "normal".into(),
+            disk_free: Some(120 << 30),
+            ..MacPoint::default()
+        }));
+        let clock = std::cell::Cell::new(100.0);
+        let mut measure = || {
+            let mac = mac.borrow().clone();
+            mac.map(|p| {
+                Point::Mac(MacPoint {
+                    ts: clock.get(),
+                    ..p
+                })
+            })
+        };
+        let mut places = Places::new(&mut measure, Mode::Max);
+        assert_eq!(places.row(100.0), None);
+        let mut row = |after: f64, change: &dyn Fn(&mut MacPoint), ask: i64| {
+            if let Some(point) = mac.borrow_mut().as_mut() {
+                change(point);
+            }
+            clock.set(clock.get() + after);
+            let now = clock.get();
+            places.sample(now, &[]);
+            if ask > 0 {
+                places.admit(now, &[], ask);
+            }
+            let row = places.row(now).expect("no row").clone();
+            (
+                row.free_gib,
+                row.pressure,
+                row.blocked_reason.map(|r| r.key),
+            )
+        };
+        let normal = Some("normal".to_owned());
+        assert_eq!(row(0.0, &|_| (), 0), (Some(5.0), normal.clone(), None));
+        // Little, or too soon after the last change.
+        let little = &|p: &mut MacPoint| p.h -= 200 << 20;
+        assert_eq!(row(40.0, little, 0).0, Some(5.0));
+        let more = &|p: &mut MacPoint| p.h = 4 << 30;
+        assert_eq!(row(2.0, more, 0).0, Some(4.0));
+        assert_eq!(row(2.0, &|p| p.h = 6 << 30, 0).0, Some(4.0));
+        assert_eq!(row(30.0, &|_| (), 0).0, Some(6.0));
+        // A worker that does not fit shows at once, for as long as one waits.
+        let short = Some(MessageKey::PlaceBlockedMemory);
+        assert_eq!(row(2.0, &|_| (), 20 << 30).2, short);
+        assert_eq!(row(60.0, &|_| (), 0).2, short);
+        assert_eq!(row(40.0, &|_| (), 0).2, None);
+        // What closes admission needs no worker that asks.
+        let disk = Some(MessageKey::PlaceBlockedDisk);
+        assert_eq!(row(2.0, &|p| p.disk_free = Some(1 << 30), 0).2, disk);
+    }
+
+    #[test]
+    fn a_machine_that_is_not_measured_says_so() {
+        let mut measure = || None;
+        let mut places = Places::new(&mut measure, Mode::Max);
+        places.sample(100.0, &[]);
+        let row = places.row(100.0).expect("no row");
+        assert_eq!((row.free_gib, row.pressure.as_deref()), (None, None));
+        let key = row.blocked_reason.as_ref().map(|r| r.key);
+        assert_eq!(key, Some(MessageKey::PlaceBlockedStaleSample));
+    }
+
+    #[test]
+    fn linux_pressure_has_the_levels_of_admission() {
+        let level = |some, full| {
+            linux_pressure(&LinuxPoint {
+                psi_mem_some: some,
+                psi_mem_full: full,
+                ..LinuxPoint::default()
+            })
+        };
+        assert_eq!(level(None, None), None);
+        assert_eq!(level(Some(4.9), None), Some("normal"));
+        assert_eq!(level(Some(5.0), Some(0.0)), Some("warn"));
+        assert_eq!(level(Some(1.0), Some(0.5)), Some("warn"));
+        assert_eq!(level(Some(9.0), Some(5.0)), Some("critical"));
     }
 }

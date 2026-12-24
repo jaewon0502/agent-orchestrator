@@ -16,8 +16,9 @@ pub(super) struct Unsent(pub &'static str);
 ///
 /// # Errors
 /// [`Unsent`] when a change has no event: a goal left (no event removes a goal), a new goal
-/// came before one the screen has, places, recovery or the order of the phase-0 sessions
-/// changed, or a briefing was read (`briefing_ready` only adds one).
+/// came before one the screen has, a place changed (the manager keeps the row of a place until
+/// a person would see a difference), or recovery, phase-0 sessions, banners or unread
+/// briefings changed (nothing in this version sends those).
 pub(super) fn diff(prev: &Snapshot, next: &Snapshot) -> Result<Vec<UxEventBody>, Unsent> {
     if prev.places != next.places {
         return Err(Unsent("places"));

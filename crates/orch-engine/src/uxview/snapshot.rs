@@ -364,7 +364,7 @@ pub fn snapshot(
         orchestration: orchestration(facts),
         counters,
         limits: crate::quota::derive_limit_rows(conn, &facts.quota_accounts, now)?,
-        places: Vec::new(),
+        places: facts.places.clone(),
         goals: goal_rows,
         cards: card_rows,
         todo,
