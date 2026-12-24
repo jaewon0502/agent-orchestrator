@@ -630,6 +630,10 @@ fn notice_row(n: &Notice) -> Option<TodoItem> {
             MessageKey::TodoCliStoppedTitle,
             vec![open_screen("detect", MessageKey::ViewDetect)],
         ),
+        TodoKind::ModelPlanChanged => (
+            MessageKey::TodoModelPlanChangedTitle,
+            vec![open_screen("orchestration", MessageKey::ViewOrchestration)],
+        ),
         _ => return None,
     };
     let level = serde_json::from_value(serde_json::Value::String(n.level.clone())).ok()?;
@@ -642,13 +646,14 @@ fn notice_row(n: &Notice) -> Option<TodoItem> {
         n.created_at,
         actions,
     );
-    if matches!(kind, TodoKind::CliFollowed | TodoKind::CliRefused) {
+    let news = matches!(
+        kind,
+        TodoKind::CliFollowed | TodoKind::CliRefused | TodoKind::ModelPlanChanged
+    );
+    if news {
         item.urgency = Urgency::Fyi;
     }
-    if matches!(
-        kind,
-        TodoKind::CliFollowed | TodoKind::CliRefused | TodoKind::CliStopped
-    ) {
+    if news || kind == TodoKind::CliStopped {
         // Names, versions and flags, the same in every language.
         item.detail = Some(shown(&n.text_ko, TextOrigin::Engine));
     }

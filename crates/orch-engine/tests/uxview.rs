@@ -760,6 +760,43 @@ fn missing_background_jobs_are_a_row_that_registers_them() {
     assert_eq!(enter.params[0].choices[0].value, "daemon");
 }
 
+/// §26.4: what became of a CLI and of the model it serves is for information, but a CLI without
+/// a copy that runs is not. Each names the versions or models and opens its page.
+#[test]
+fn news_of_a_cli_and_its_model_opens_the_page_it_is_about() {
+    let mut db = db();
+    for (kind, level) in [
+        ("cli_followed", "info"),
+        ("cli_refused", "warn"),
+        ("model_plan_changed", "warn"),
+        ("cli_stopped", "high"),
+    ] {
+        db.notice(kind, level, NOW - 400.0);
+    }
+    let st = uxview::snapshot(&db.conn, &facts(), NOW, &mut TodoVersions::new()).unwrap();
+    let opens = |rows: &[TodoItem]| -> Vec<(TodoKind, Option<String>)> {
+        for row in rows {
+            assert!(row.detail.is_some(), "{:?}", row.kind);
+        }
+        rows.iter()
+            .map(|r| (r.kind, r.actions[0].query.clone()))
+            .collect()
+    };
+    let detect = Some("detect".to_owned());
+    assert_eq!(
+        opens(&st.todo.decide_now),
+        [(TodoKind::CliStopped, detect.clone())]
+    );
+    assert_eq!(
+        opens(&st.todo.fyi),
+        [
+            (TodoKind::CliRefused, detect.clone()),
+            (TodoKind::ModelPlanChanged, Some("orchestration".to_owned())),
+            (TodoKind::CliFollowed, detect),
+        ]
+    );
+}
+
 #[test]
 fn a_card_or_goal_this_program_cannot_read_is_left_out_of_rows_and_counts() {
     let mut db = db();

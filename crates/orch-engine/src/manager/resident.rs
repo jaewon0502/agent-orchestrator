@@ -1700,6 +1700,11 @@ impl<'a, P: Pool> Resident<'a, P> {
             self.clock,
         )
         .finish_claim(&running.claim, result.observed(facts))?;
+        clis::served(
+            &mut self.conn,
+            &running.claim.work().offering.id,
+            self.clock.now(),
+        )?;
         self.note_cli(running, ended, told)
     }
 

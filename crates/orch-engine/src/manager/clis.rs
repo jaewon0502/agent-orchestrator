@@ -1,16 +1,20 @@
-//! What following the CLIs came to (§4.7), as events and as rows of the home screen.
+//! What following the CLIs came to (§4.7), as events and as rows of the home screen, and the
+//! new models their logins serve (§23.1 `U45`).
 
 use orch_store::{Connection, StoreError, Transaction, notices, write};
 use serde_json::{Value, json};
 
 use super::engine::{Result, event};
 use super::pinned::follow::{After, Followed};
+use crate::clean::clean_text;
 use crate::events::Level;
+use crate::router::same_model;
 
 const FOLLOWED: &str = "cli_followed";
 const REFUSED: &str = "cli_refused";
 const STOPPED: &str = "cli_stopped";
-/// How long the home screen tells of a version that was followed.
+const MODEL: &str = "model_plan_changed";
+/// How long the home screen tells of a version that was followed or of a new model.
 const TOLD_S: f64 = 86_400.0;
 
 /// One harness, and the row it gets: what of which version, and whether an event tells of it.
@@ -67,7 +71,7 @@ pub(super) fn record(
 ) -> Result<bool> {
     let old: Vec<String> = notices::list(conn)?
         .into_iter()
-        .filter(|n| n.kind == FOLLOWED && n.updated_at < now - TOLD_S)
+        .filter(|n| [FOLLOWED, MODEL].contains(&&*n.kind) && n.updated_at < now - TOLD_S)
         .map(|n| n.key)
         .collect();
     Ok(write(conn, |tx| {
@@ -109,11 +113,7 @@ pub(super) fn record(
 
 fn refused<'a>(harness: &'a str, version: &str, lost: &[String], keeps: &str) -> Row<'a> {
     // Flags come from the CLI's own help.
-    let lost: Vec<String> = lost
-        .iter()
-        .take(5)
-        .map(|flag| crate::clean::clean_text(flag))
-        .collect();
+    let lost: Vec<String> = lost.iter().take(5).map(|flag| clean_text(flag)).collect();
     let without = if lost.is_empty() {
         String::new()
     } else {
@@ -160,6 +160,50 @@ pub(super) fn after(
     };
     write(conn, |tx| row.show(tx, now))?;
     Ok(())
+}
+
+/// The two models `offering` served last, the newest first: the name, and when first and last.
+fn two_models(
+    conn: &Connection,
+    offering: &str,
+) -> std::result::Result<Vec<(String, f64, f64)>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT served_model, MIN(ts), MAX(ts) FROM ledger \
+         WHERE offering_id = ?1 AND served_model != '' \
+         GROUP BY served_model ORDER BY MAX(ts) DESC LIMIT 2",
+    )?;
+    let rows = stmt.query_map([offering], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+    Ok(rows.collect::<std::result::Result<_, _>>()?)
+}
+
+/// After a run of `offering`: a row when its login serves another model than before (`U45`).
+/// Claude and Codex have no list of models to read, so this is how a new one is seen. A model
+/// that comes back between runs of another is no new one. Returns whether the row changed.
+pub(super) fn served(conn: &mut Connection, offering: &str, now: f64) -> Result<bool> {
+    let models = two_models(conn, offering)?;
+    let [(new, since, _), (old, _, until)] = &models[..] else {
+        return Ok(false);
+    };
+    if since <= until || *since < now - TOLD_S || same_model(new, old) {
+        return Ok(false);
+    }
+    // The CLI names the models.
+    let text = clean_text(&format!("{old} \u{2192} {new}"));
+    Ok(write(conn, |tx| {
+        notices::set(
+            tx,
+            &notices::NewNotice {
+                key: &notices::key(MODEL, Some(offering)),
+                kind: MODEL,
+                level: Level::Warn.as_str(),
+                target_id: Some(offering),
+                text_ko: &text,
+                op: None,
+                args: None,
+            },
+            now,
+        )
+    })?)
 }
 
 #[cfg(test)]
@@ -232,6 +276,34 @@ mod tests {
         assert!(!record(&mut conn, &[], 8.0 + TOLD_S).unwrap());
         assert!(record(&mut conn, &[], 9.0 + TOLD_S).unwrap());
         assert!(rows(&conn).is_empty(), "it is told for a day");
+    }
+
+    #[test]
+    fn a_model_the_login_did_not_serve_before_is_told_for_a_day() {
+        let mut conn = db();
+        let run = |conn: &mut Connection, model: Option<&str>, at: f64| {
+            conn.execute(
+                "INSERT INTO ledger (ts, offering_id, served_model) VALUES (?1, 'o', ?2)",
+                (at, model),
+            )
+            .unwrap();
+            served(conn, "o", at).unwrap()
+        };
+        assert!(!run(&mut conn, Some("m-4"), 1.0), "the first one");
+        assert!(!run(&mut conn, None, 2.0));
+        assert!(!run(&mut conn, Some("m-4-20260101"), 3.0), "another name");
+        assert!(run(&mut conn, Some("m-5"), 4.0));
+        assert!(!run(&mut conn, Some("m-5"), 5.0));
+        let row = (
+            "model_plan_changed:o".to_owned(),
+            "m-4-20260101 \u{2192} m-5".to_owned(),
+        );
+        assert_eq!(rows(&conn), [row]);
+        assert!(record(&mut conn, &[], 6.0 + TOLD_S).unwrap());
+        assert!(!run(&mut conn, Some("m-5"), 7.0 + TOLD_S), "no news twice");
+        // Runs that go back and forth between two models tell of no new one.
+        assert!(!run(&mut conn, Some("m-4-20260101"), 8.0 + TOLD_S));
+        assert!(rows(&conn).is_empty());
     }
 
     #[test]
