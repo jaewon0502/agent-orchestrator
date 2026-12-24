@@ -1,6 +1,6 @@
 //! Responsive home. Allocate space for decisions and status before optional rows.
 use super::{
-    Density, Goal, Maedeup, Source, View, layout::Layout, mapping::RUNNING, metrics, nuri::Nuri,
+    Goal, Maedeup, Source, View, layout::Layout, mapping::RUNNING, metrics, nuri::Nuri,
     review::measurement, theme::*,
 };
 use ratatui::{
@@ -78,7 +78,6 @@ pub(super) fn draw(ui: &Maedeup, outer: Rect, b: &mut Buffer) {
         return;
     }
 
-    let compact = p.density == Density::Compact;
     let bottom = 1 + u16::from(p.blockers || data.stopped);
     let count = data.decisions.len();
     let plan = Layout::home(ui, a.height);
@@ -130,7 +129,7 @@ pub(super) fn draw(ui: &Maedeup, outer: Rect, b: &mut Buffer) {
         } else if data.jobs.is_empty() {
             "  열린 카드가 없습니다."
         } else {
-            "  d 카드 펼치기   o 화면 설정"
+            "  o 화면 설정에서 카드 표시"
         };
         line(b, rows, rows.height - 1, msg, MUTED);
     }
@@ -226,8 +225,6 @@ pub(super) fn draw(ui: &Maedeup, outer: Rect, b: &mut Buffer) {
             ui.source == Source::Demo && !data.stopped,
         ),
         ("! 멈춤  ", RED, ui.source == Source::Demo && !data.stopped),
-        ("d 카드  ", MUTED, !compact),
-        ("m 메모리", MUTED, !compact),
     ] {
         let s = span(key, color);
         if show && keys.width() + s.width() <= usize::from(a.width) {

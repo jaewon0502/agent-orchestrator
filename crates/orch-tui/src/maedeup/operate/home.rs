@@ -1,8 +1,10 @@
 //! The keys of the home: what the selected row of `todo` offers (DESIGN.md §26.4, §26.11).
-use super::{Content, Operate, T, draw::label, find, over::Page, page::Step, peek, running};
+use super::{
+    Content, Operate, T, draw::label, find, finish, over::Page, page::Step, peek, running, stop,
+};
 use crate::link::ForegroundFrame;
 use crate::maedeup::mapping::decide_order;
-use orch_contract::{Snapshot, TargetRef, TodoItem, TodoKind, ids::Kind};
+use orch_contract::{GoalRow, Snapshot, TargetRef, TodoItem, TodoKind, ids::Kind};
 use ratatui::crossterm::event::KeyCode;
 use serde_json::{Value, json};
 use std::time::Instant;
@@ -22,6 +24,20 @@ enum Act {
     Over(Page),
     /// Nothing here can act on it: only its text can be read.
     Read,
+}
+
+/// The finished goal whose last merge `u` offers to undo. Only a briefing names a merge, so while
+/// a goal that already merged something goes on, which merge is the last one is not known here.
+fn last_undo(s: &Snapshot) -> Result<String, T> {
+    let (done, open): (Vec<&GoalRow>, Vec<_>) =
+        s.goals.iter().partition(|g| g.briefing_id.is_some());
+    if open.iter().any(|g| g.cards_merged > 0) {
+        return Err(T::UndoRunning);
+    }
+    let last = done
+        .into_iter()
+        .max_by(|a, b| a.updated_at.total_cmp(&b.updated_at));
+    last.map(|g| g.goal_id.clone()).ok_or(T::UndoNone)
 }
 
 /// The goal that a target belongs to.
@@ -125,6 +141,40 @@ impl Operate {
             }),
             _ => (key == "enter").then_some(Act::Read),
         }
+    }
+
+    /// The keys of the home itself (§26.11). No row of `todo` has one of these letters.
+    pub(super) fn run_home_key(&mut self, code: KeyCode, now: Instant) -> bool {
+        let KeyCode::Char(key @ ('b' | 'p' | 's' | 'u')) = code else {
+            return false;
+        };
+        let Some(s) = self.snapshot() else {
+            self.tell(self.away);
+            return true;
+        };
+        match key {
+            'b' => self.open_over(Page::Summaries, now),
+            'p' => {
+                let step = running::pause(s);
+                self.press(code, self.home.selected, now);
+                self.run_step(step, now);
+            }
+            's' => {
+                let card = self.home.cards_focused().then(|| self.home.selected_card());
+                let row = card.flatten().map(stop::card_row);
+                self.open_over(Page::Stop, now);
+                self.picked = row;
+                self.keep_row(None, now);
+            }
+            _ => match last_undo(s) {
+                Ok(goal) => {
+                    self.show(goal, now);
+                    self.open.push((finish::UNDO.into(), 0, None));
+                }
+                Err(why) => self.tell(why),
+            },
+        }
+        true
     }
 
     /// Run a key of the selected row. `false` leaves the key to the home itself.

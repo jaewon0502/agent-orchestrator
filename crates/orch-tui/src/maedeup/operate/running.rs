@@ -496,11 +496,8 @@ fn on_hold(row: &TodoItem, params: P) -> Box<Request> {
 }
 
 /// A request about the whole queue. It has no row and no target (§27.5).
-fn on_queue(v: &View, params: P) -> Box<Request> {
-    Box::new(Request {
-        target: None,
-        ..Request::about(&v.goal.goal_id, params)
-    })
+fn on_queue(params: P) -> Box<Request> {
+    Box::new(Request::alone(params))
 }
 
 /// Whether what a key does depends on the selected row. In a diagnosis a number names its own
@@ -545,7 +542,7 @@ fn key(v: &View, code: KeyCode) -> Step {
 fn list_key(v: &View, code: KeyCode) -> Step {
     // `p` is always pause and resume, whichever row is selected (§26.11).
     if code == KeyCode::Char('p') {
-        return pause(v);
+        return pause(v.snapshot);
     }
     if code == KeyCode::Char('f') {
         return Step::Write {
@@ -566,12 +563,9 @@ fn list_key(v: &View, code: KeyCode) -> Step {
             return peek::page_of(card).map_or(Step::Tell(T::PeekNone), Step::Over);
         }
         Some(Entry::Recovery(goals)) if code == KeyCode::Enter => {
-            return Step::Send(on_queue(
-                v,
-                P::RecoveryResume {
-                    goal_ids: goals.to_vec(),
-                },
-            ));
+            return Step::Send(on_queue(P::RecoveryResume {
+                goal_ids: goals.to_vec(),
+            }));
         }
         _ => return Step::Nothing,
     };
@@ -668,16 +662,12 @@ pub(super) fn key_name(code: KeyCode) -> Option<String> {
 }
 
 /// Pause the queue, or lift exactly that pause. A full stop has its own row and confirmation.
-fn pause(v: &View) -> Step {
-    let s = v.snapshot;
+pub(super) fn pause(s: &Snapshot) -> Step {
     if s.engine.state == EngineState::Running {
-        return Step::Send(on_queue(
-            v,
-            P::Pause {
-                scope: "all".into(),
-                target: None,
-            },
-        ));
+        return Step::Send(on_queue(P::Pause {
+            scope: "all".into(),
+            target: None,
+        }));
     }
     let mut paused = s
         .todo

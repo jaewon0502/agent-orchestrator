@@ -325,3 +325,11 @@ impl Rig {
 pub fn ko(text: T) -> &'static str {
     text.text(Locale::Ko)
 }
+
+/// The Korean text with its `{name}` places filled.
+pub fn ko_with(text: T, values: &[(&str, &str)]) -> String {
+    let empty = ko(text).to_owned();
+    values.iter().fold(empty, |text, (name, value)| {
+        text.replace(&format!("{{{name}}}"), value)
+    })
+}

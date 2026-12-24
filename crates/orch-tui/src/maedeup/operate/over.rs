@@ -4,7 +4,7 @@ use super::{
     Content, Operate, T,
     draw::Sheet,
     page::{Found, Look, Step},
-    peek, summaries,
+    peek, stop, summaries,
 };
 use crate::link::ForegroundFrame;
 use orch_contract::{Locale, Snapshot};
@@ -20,6 +20,8 @@ pub(super) enum Page {
     Peek(String, String),
     /// The cleaned log of the attempt below.
     Log,
+    /// What to stop.
+    Stop,
 }
 
 /// An open page, and where the person was on the one below it.
@@ -62,6 +64,7 @@ pub(super) enum Move {
     LogPage(i64),
     /// Go to the most urgent row of the home.
     Urgent,
+    StopAll,
 }
 
 impl Page {
@@ -69,7 +72,7 @@ impl Page {
         match self {
             Self::Summaries | Self::Summary(_) => summaries::look(self),
             Self::Peek(_, attempt) => peek::look(s, attempt),
-            Self::Log => None,
+            Self::Log | Self::Stop => None,
         }
     }
 
@@ -77,13 +80,14 @@ impl Page {
     fn rows(&self, v: &Side) -> Vec<String> {
         match self {
             Self::Summaries => summaries::rows(v),
+            Self::Stop => stop::rows(v),
             _ => Vec::new(),
         }
     }
 
     /// Everything a request from this page depends on.
     fn content(&self, v: &Side) -> Value {
-        json!({ "found": v.json(), "failed": v.failed })
+        json!({ "found": v.json(), "failed": v.failed, "rows": self.rows(v) })
     }
 
     fn sheet(&self, v: &Side) -> Option<Sheet> {
@@ -92,6 +96,7 @@ impl Page {
             Self::Summary(id) => Some(summaries::sheet(v, id)),
             Self::Peek(_, attempt) => peek::sheet(v, attempt),
             Self::Log => peek::log_sheet(v),
+            Self::Stop => Some(stop::sheet(v)),
         }
     }
 
@@ -100,6 +105,7 @@ impl Page {
             Self::Summaries | Self::Summary(_) => summaries::key(self, v, code),
             Self::Peek(_, attempt) => peek::key(v, attempt, code),
             Self::Log => peek::log_key(code),
+            Self::Stop => stop::key(v, code),
         }
     }
 }
@@ -197,6 +203,7 @@ impl Operate {
             }
             Move::LogPage(by) => self.turn_log(by),
             Move::Urgent => self.go_urgent(now),
+            Move::StopAll => self.stop_all(),
         }
     }
 }

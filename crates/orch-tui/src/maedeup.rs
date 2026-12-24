@@ -607,9 +607,6 @@ impl Maedeup {
                     ..view
                 });
             }
-            Char('n') => self.prefs.character = !self.prefs.character,
-            Char('m') => self.prefs.memory = !self.prefs.memory,
-            Char('d') if self.page == Home => self.prefs.details = !self.prefs.details,
             Char(' ') => self.prefs.animate = !self.prefs.animate,
             Char('/')
                 if self.page == Home && self.source == Source::Demo && !self.board.stopped =>

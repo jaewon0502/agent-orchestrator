@@ -52,7 +52,7 @@ pub(super) static PAGE: Module = Module {
 };
 
 const LANDING: &str = "landing";
-const UNDO: &str = "undo";
+pub(super) const UNDO: &str = "undo";
 const COPY: &str = "copy";
 /// The kind of the banner that says why an undo was refused.
 const REFUSED_UNDO: &str = "undo";

@@ -13,6 +13,7 @@ mod page;
 mod peek;
 mod picture;
 mod running;
+mod stop;
 mod summaries;
 
 use super::{Maedeup, Page as HomePage, mapping, terminal::Options};
@@ -1402,14 +1403,9 @@ impl Operate {
                 }
                 return false;
             }
-            if self.home.page() == HomePage::Home && code == Char('b') {
-                match self.frame {
-                    Some(_) => self.open_over(over::Page::Summaries, now),
-                    None => self.tell(self.away),
-                }
-                return false;
-            }
-            if self.home.page() == HomePage::Home && self.act_on_home(code, now) {
+            if self.home.page() == HomePage::Home
+                && (self.run_home_key(code, now) || self.act_on_home(code, now))
+            {
                 return false;
             }
             return self.home.key(key);

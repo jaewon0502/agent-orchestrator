@@ -174,12 +174,12 @@ fn goal(ui: &Maedeup, r: Rect, b: &mut Buffer) -> &'static str {
 
 fn guide(ui: &Maedeup, r: Rect, b: &mut Buffer) -> &'static str {
     let keys = [
-        ("o", "1 기본 2 집중 3 여유 4 전체"),
+        ("o", "화면 설정 · 카드, 메모리, 누리 표시 전환"),
         ("↑ ↓", "홈 선택 · 검토와 병목 스크롤"),
         ("← →", "검토 중 이전 결정과 다음 결정"),
         ("PgUp PgDn", "카드 목록 · 긴 설명 이동"),
         ("Enter", "시작 · 검토 · 시연 승인 또는 재개"),
-        ("d / m / n", "카드 · 메모리 · 누리 표시 전환"),
+        ("Tab", "할 일과 카드 사이 이동"),
         ("t / Space", "자원과 병목 · 움직임 전환"),
         ("q / Ctrl+C", "종료 확인 · 바로 종료"),
         ("x / d", "시연 검토에서 보류 전환 · 변경 내역"),
@@ -187,7 +187,10 @@ fn guide(ui: &Maedeup, r: Rect, b: &mut Buffer) -> &'static str {
     ];
     let demo = ui.source == Source::Demo;
     let spacing = if r.height >= 20 { 2 } else { 1 };
-    for (i, (key, label)) in keys.iter().take(if demo { 10 } else { 8 }).enumerate() {
+    // Only the operating screen can move to the cards.
+    let keys = keys.iter().take(if demo { 10 } else { 8 });
+    let keys = keys.filter(|(key, _)| *key != "Tab" || ui.choices.is_some());
+    for (i, (key, label)) in keys.enumerate() {
         let y = i as u16 * spacing;
         line(b, r, y, *key, GOLD);
         let label = if !demo && *key == "Enter" {

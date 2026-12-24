@@ -93,8 +93,16 @@ impl Request {
     /// A request about the goal itself, with nothing pinned.
     pub fn about(goal: &str, params: P) -> Self {
         Self {
-            params,
             target: TargetRef::new(Kind::Goal, goal).ok(),
+            ..Self::alone(params)
+        }
+    }
+
+    /// A request about no goal or row, with nothing pinned.
+    pub fn alone(params: P) -> Self {
+        Self {
+            params,
+            target: None,
             item_id: None,
             expect: Expect {
                 snapshot_seq: None,

@@ -114,9 +114,29 @@ fn preview_changes_only_on_explicit_keys_and_injected_time() {
     press(&mut ui, Enter);
     assert_eq!(ui.mood(), Mood::Turn);
     let full = draw(&ui, 100, 30);
-    for key in ['d', 'm', 'n'] {
-        press(&mut ui, Char(key));
+    let shown = ui.preferences();
+    let hidden = [
+        Preferences {
+            details: false,
+            ..shown
+        },
+        Preferences {
+            memory: false,
+            ..shown
+        },
+        Preferences {
+            character: false,
+            ..shown
+        },
+    ];
+    for prefs in hidden {
+        ui.set_preferences(prefs);
         assert_ne!(draw(&ui, 100, 30), full);
+        ui.set_preferences(shown);
+        assert_eq!(draw(&ui, 100, 30), full);
+    }
+    // These letters belong to the operating screen; the settings page hides and shows the rest.
+    for key in ['d', 'm', 'n'] {
         press(&mut ui, Char(key));
         assert_eq!(draw(&ui, 100, 30), full);
     }
