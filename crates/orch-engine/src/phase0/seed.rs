@@ -48,6 +48,8 @@ pub struct SeedRequest<'a> {
 /// Result of running Screen 2 preparation & deterministic Seed commit.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SeedOutcome {
+    /// The commit canonical `main` is at: the Seed, or the person's own in an existing
+    /// repository.
     pub seed_sha: String,
     pub profile_hash: String,
     pub landed_empty_folder: bool,
@@ -179,6 +181,9 @@ where
 
     // 2. Materialize deterministic Seed tree in an isolated scratch repo and freeze the intended
     //    commit BEFORE running any baseline callback so check side effects can never enter Seed.
+    //    An existing repository gets no Seed: its own main is checked as it is, and what orch
+    //    knows of it stays in the RepoProfile row.
+    let seeds = req.source_kind == FolderKind::Empty;
     set_step(&mut steps, PrepareStep::SeedTree, StepStatus::Running);
     let tmp = tempfile::tempdir()?;
     let scratch = tmp.path().join("seed");
@@ -219,18 +224,21 @@ where
         }
     }
 
-    materialize_seed_tree(&scratch, req)?;
-    if run_git(&scratch, false, WHOLE_REPO, &["add", "-A"]).is_none() {
-        return Err(SeedError::GitFailed("git add seed files failed"));
+    if seeds {
+        materialize_seed_tree(&scratch, req)?;
+        if run_git(&scratch, false, WHOLE_REPO, &["add", "-A"]).is_none() {
+            return Err(SeedError::GitFailed("git add seed files failed"));
+        }
     }
     // Exit 1 is "the index differs from HEAD". Any other failure stops here: taken for changes,
     // it would commit an empty Seed and move canonical main on a same-input retry.
-    let has_staged = match git_exit_code(&scratch, PLUMBING, &["diff", "--cached", "--quiet"]) {
-        Some(0) => false,
-        Some(1) => true,
-        _ => return Err(SeedError::GitFailed("diff of staged seed files failed")),
-    };
-    let candidate_seed_sha = if has_staged || initial_main.is_none() {
+    let has_staged = seeds
+        && match git_exit_code(&scratch, PLUMBING, &["diff", "--cached", "--quiet"]) {
+            Some(0) => false,
+            Some(1) => true,
+            _ => return Err(SeedError::GitFailed("diff of staged seed files failed")),
+        };
+    let candidate_seed_sha = if has_staged || (seeds && initial_main.is_none()) {
         let commit_ok = git::run(
             &scratch,
             &[
@@ -255,7 +263,12 @@ where
     } else {
         None
     };
-    set_step(&mut steps, PrepareStep::SeedTree, StepStatus::Ok);
+    let seeded = if seeds {
+        StepStatus::Ok
+    } else {
+        StepStatus::Skipped
+    };
+    set_step(&mut steps, PrepareStep::SeedTree, seeded);
 
     // 3. Environment preparation (local deterministic hook; skipped when no install step).
     set_step(&mut steps, PrepareStep::Environment, StepStatus::Skipped);
@@ -343,7 +356,7 @@ where
     let profile_row = build_repo_profile_row(req, now)?;
     let profile_hash = profile_row.hash.clone();
     orch_store::write(conn, |tx| v4::upsert_repo_profile(tx, &profile_row))?;
-    set_step(&mut steps, PrepareStep::SeedCommit, StepStatus::Ok);
+    set_step(&mut steps, PrepareStep::SeedCommit, seeded);
 
     // 6. Land into empty source folder only if it is STILL empty (DESIGN.md §25.3 step 6). One
     //    that filled up meanwhile is left as it is, and the person is told: landing goes there.
@@ -926,6 +939,7 @@ mod tests {
             assert!(scratch.join(".orch/profile.toml").exists());
             assert!(scratch.join(".orch/features/README.md").exists());
             assert!(scratch.join("src/app.py").exists());
+            fs::write(scratch.join("report.tmp"), "ephemeral report\n")?;
             Ok(true)
         })
         .unwrap();
@@ -956,11 +970,52 @@ mod tests {
         assert!(!source.join(".git/objects/info/alternates").exists());
         assert!(source.join(".orch/profile.toml").exists());
         assert!(source.join("src/app.py").exists());
+        assert!(!source.join("report.tmp").exists(), "left by the check");
 
         // RepoProfile persisted in schema 4 repo_profiles.
         let stored = v4::get_repo_profile(&conn, "R1").unwrap().unwrap();
         assert_eq!(stored.hash, out.profile_hash);
         assert_eq!(stored.languages, vec!["python"]);
+    }
+
+    #[test]
+    fn an_existing_repository_gets_no_seed_and_its_profile_stays_in_the_database() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = git_source(tmp.path());
+        let canonical = tmp.path().join("canonical.git");
+        let (_db_dir, mut conn) = setup_db(&source, &canonical);
+        let bp = scenario_blueprint();
+        let own = rev_parse_commit(&source, "refs/heads/main");
+        let req = git_request(&source, &canonical, &bp);
+        let out = prepare_seed(&mut conn, &req, NOW, |dir| {
+            // The check runs on the person's own files.
+            let names: Vec<_> = fs::read_dir(dir)?
+                .flatten()
+                .map(|e| e.file_name())
+                .collect();
+            assert_eq!(names.len(), 2, "{names:?}");
+            assert!(dir.join(".git").exists() && dir.join("app.txt").exists());
+            Ok(true)
+        })
+        .unwrap();
+        assert_eq!(Some(out.seed_sha), own);
+        assert_eq!(rev_parse_commit(&canonical, "refs/heads/main"), own);
+        let status = |step| {
+            out.progress
+                .steps
+                .iter()
+                .find(|(s, _)| *s == step)
+                .unwrap()
+                .1
+        };
+        assert_eq!(status(PrepareStep::SeedTree), StepStatus::Skipped);
+        assert_eq!(status(PrepareStep::Baseline), StepStatus::Ok);
+        assert_eq!(status(PrepareStep::SeedCommit), StepStatus::Skipped);
+        let stored = v4::get_repo_profile(&conn, "R1").unwrap().unwrap();
+        assert_eq!(
+            (stored.source_kind.as_str(), stored.hash),
+            ("git", out.profile_hash)
+        );
     }
 
     #[test]
@@ -1109,7 +1164,7 @@ mod tests {
         .unwrap();
         assert_eq!(app_blob, "original-content\n");
 
-        // 2. Retrying prepare_seed with the exact same Git source succeeds (preserving Seed commit).
+        // 2. Retrying prepare_seed with the exact same Git source succeeds and moves nothing.
         let out2 = prepare_seed(&mut conn, &req, NOW + 10.0, |_| Ok(true)).unwrap();
         assert_eq!(out2.seed_sha, out1.seed_sha);
         assert_eq!(
@@ -1170,17 +1225,16 @@ mod tests {
     #[test]
     fn a_retry_with_new_seed_files_commits_them_on_top_of_canonical_main() {
         let tmp = tempfile::tempdir().unwrap();
-        let source = git_source(tmp.path());
+        let source = tmp.path().join("project");
+        fs::create_dir_all(&source).unwrap();
         let canonical = tmp.path().join("canonical.git");
         let (_db_dir, mut conn) = setup_db(&source, &canonical);
         let bp = scenario_blueprint();
-        let out1 = prepare_seed(
-            &mut conn,
-            &git_request(&source, &canonical, &bp),
-            NOW,
-            |_| Ok(true),
-        )
-        .unwrap();
+        let first = SeedRequest {
+            source_kind: FolderKind::Empty,
+            ..git_request(&source, &canonical, &bp)
+        };
+        let out1 = prepare_seed(&mut conn, &first, NOW, |_| Ok(true)).unwrap();
 
         // One more skeleton stub: `diff --cached --quiet` exits 1 and the retry commits it.
         let mut grown = scenario_blueprint();
@@ -1190,13 +1244,11 @@ mod tests {
             purpose: DisplayText::new("extra", TextOrigin::Model),
             layer: None,
         });
-        let out2 = prepare_seed(
-            &mut conn,
-            &git_request(&source, &canonical, &grown),
-            NOW + 10.0,
-            |_| Ok(true),
-        )
-        .unwrap();
+        let second = SeedRequest {
+            blueprint: &grown,
+            ..first
+        };
+        let out2 = prepare_seed(&mut conn, &second, NOW + 10.0, |_| Ok(true)).unwrap();
         assert_ne!(out2.seed_sha, out1.seed_sha);
         assert_eq!(
             rev_parse_commit(&canonical, "refs/heads/main").as_deref(),
@@ -1265,12 +1317,37 @@ mod tests {
             other => panic!("unknown case {other}"),
         };
         let tmp = tempfile::tempdir().unwrap();
-        let source = git_source(tmp.path());
+        // Only a new project has a Seed to diff, only an existing repository a history to
+        // compare.
+        let existing = words.starts_with("merge-base");
+        let source = if existing {
+            git_source(tmp.path())
+        } else {
+            let source = tmp.path().join("project");
+            fs::create_dir_all(&source).unwrap();
+            source
+        };
         let canonical = tmp.path().join("canonical.git");
         let (_db_dir, mut conn) = setup_db(&source, &canonical);
         let bp = scenario_blueprint();
-        let req = git_request(&source, &canonical, &bp);
+        let mut req = git_request(&source, &canonical, &bp);
+        if !existing {
+            req.source_kind = FolderKind::Empty;
+        }
         let out1 = prepare_seed(&mut conn, &req, NOW, |_| Ok(true)).unwrap();
+        let mut healed = out1.seed_sha.clone();
+        if existing {
+            // The person's main moved on since.
+            let dev = Opts {
+                limits: WHOLE_REPO,
+                read_only: false,
+                config: &["user.name=dev", "user.email=dev@local"],
+                env: &[],
+            };
+            let more = ["commit", "-q", "--allow-empty", "-m", "more"];
+            assert!(git::run(&source, &more, dev).is_some());
+            healed = rev_parse_commit(&source, "refs/heads/main").unwrap();
+        }
         let profile = v4::get_repo_profile(&conn, "R1").unwrap();
         assert!(profile.is_some());
 
@@ -1305,8 +1382,9 @@ mod tests {
         );
         assert_eq!(v4::get_repo_profile(&conn, "R1").unwrap(), profile);
 
-        // Under the real git again, the same input keeps its Seed commit.
+        // Under the real git again, the same input keeps its Seed commit, and main follows the
+        // person's.
         let out3 = prepare_seed(&mut conn, &req, NOW + 20.0, |_| Ok(true)).unwrap();
-        assert_eq!(out3.seed_sha, out1.seed_sha);
+        assert_eq!(out3.seed_sha, healed);
     }
 }

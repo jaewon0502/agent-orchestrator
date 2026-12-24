@@ -1002,14 +1002,7 @@ fn a_killed_manager_is_replaced(kind: &str, at: usize) {
     // Each change was merged once.
     let merged = home.git(&["log", "--format=%s", "main..orch/G1"]);
     let merged: Vec<&str> = merged.lines().collect();
-    assert_eq!(
-        merged,
-        [
-            "orch: C00003 whole-test",
-            "orch: C00002 add",
-            "orch: seed repository"
-        ]
-    );
+    assert_eq!(merged, ["orch: C00003 whole-test", "orch: C00002 add"]);
 }
 
 #[test]
