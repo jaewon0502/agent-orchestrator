@@ -139,6 +139,21 @@ fn passed_over<'a>(item: &TodoItem, snapshot: &'a Snapshot) -> &'a [RouteSkip] {
         .map_or(&[], |wait| &wait.skipped)
 }
 
+/// What a stop covers that has no card of its own on the row. The id of the row has only its
+/// target; the stops of the engine have the scope too.
+fn stopped_part(item: &TodoItem, snapshot: &Snapshot) -> String {
+    let id = &item.item_id;
+    let target = id.split_once(':').map_or(id.as_str(), |(_, target)| target);
+    let mut stops = snapshot.engine.stops.iter();
+    let stop = stops.find(|s| s.targets.iter().any(|t| t == target));
+    let text = match stop.map(|s| s.scope.as_str()) {
+        Some("vendor") => T::StopVendor,
+        Some("offering") => T::StopRoute,
+        _ => return plain(target),
+    };
+    text.fill(snapshot.modes.locale, &[("name", &plain(target))])
+}
+
 fn ecosystem_label(l: Locale, ecosystem: Ecosystem) -> &'static str {
     match ecosystem {
         Ecosystem::Pypi => "PyPI",
@@ -206,11 +221,15 @@ fn decision(item: &TodoItem, snapshot: &Snapshot) -> Decision {
     } else if let Some(text) = item.title.text_args.get("lineage") {
         title.push_str(&format!(" · {}", plain(&text.text)));
     }
-    let id = item
-        .target
-        .as_ref()
-        .map_or(&item.item_id, |target| &target.id);
-    let mut detail = plain(id);
+    let name = match (&item.target, item.kind) {
+        (Some(target), _) => plain(&target.id),
+        // The title says it all.
+        (None, ResumeAll | ResumePause) => String::new(),
+        (None, ResumeScope) => stopped_part(item, snapshot),
+        (None, _) => plain(&item.item_id),
+    };
+    let subject = affected_card(item).map_or_else(|| name.clone(), plain);
+    let mut detail = name;
     // A row about a login names no target, so it says what the person can do (§6.3, §23.1).
     if let Some((cli, command)) = lost_login(item) {
         let values = [("cli", cli), ("command", command)];
@@ -219,7 +238,10 @@ fn decision(item: &TodoItem, snapshot: &Snapshot) -> Decision {
         detail = T::NoRouteLogin.text(snapshot.modes.locale).into();
     }
     if let Some(text) = &item.detail {
-        detail.push_str(&format!(" · {}", plain(&text.text)));
+        if !detail.is_empty() {
+            detail.push_str(" · ");
+        }
+        detail.push_str(&plain(&text.text));
     }
     for skip in passed_over(item, snapshot) {
         let why = notice(snapshot.modes.locale, &skip.reason);
@@ -286,7 +308,11 @@ fn decision(item: &TodoItem, snapshot: &Snapshot) -> Decision {
     };
     Decision {
         identity: Some((item.item_id.clone(), item.version)),
-        subject: plain(affected_card(item).unwrap_or(id)),
+        subject: if subject.is_empty() {
+            title.clone()
+        } else {
+            subject
+        },
         title,
         detail,
         age,
@@ -654,6 +680,8 @@ fn group_blockers(
             blockers[row].push_str(&format!(" · {reason}"));
         } else if let Some(target) = &item.target {
             blockers.push(format!("{} · {reason}", plain(&target.id)));
+        } else if item.kind == TodoKind::ResumeScope {
+            blockers.push(format!("{} · {reason}", decision.subject));
         } else {
             blockers.push(reason);
         }
@@ -1546,6 +1574,36 @@ mod tests {
             text_args: Default::default(),
         });
         assert_eq!(blockers([admission; 3], &mut snap), ["local · 메모리 부족"]);
+    }
+
+    #[test]
+    fn a_stop_without_a_card_is_named_in_words() {
+        let mock = MockEngine::load("home_stopped").unwrap();
+        let mut snap = mock.state().clone();
+        for (scope, target, name) in [
+            ("vendor", "google", "회사 google"),
+            ("offering", "claude-plan", "실행 경로 claude-plan"),
+            ("card", "C00077", "C00077"),
+        ] {
+            let item = &mut snap.todo.decide_now[0];
+            item.item_id = format!("resume_scope:{target}");
+            item.target = None;
+            snap.engine.stops[0].scope = scope.into();
+            snap.engine.stops[0].targets = vec![target.into()];
+            let board = project(&snap);
+            let row = &board.decisions[0];
+            assert_eq!((&*row.detail, &*row.subject), (name, name));
+            assert!(board.blockers[0].starts_with(&format!("{name} · 정지 해제 검토")));
+        }
+        for (kind, title) in [
+            (TodoKind::ResumeAll, "전체 정지 해제"),
+            (TodoKind::ResumePause, "일시정지 해제"),
+        ] {
+            let item = &mut snap.todo.decide_now[0];
+            (item.kind, item.item_id) = (kind, format!("{}:all", kind.as_str()));
+            let row = decision(item, mock.state());
+            assert_eq!((&*row.detail, &*row.subject), ("", title));
+        }
     }
 
     #[test]
