@@ -518,13 +518,17 @@ fn place_constraints(board: &mut Board, snapshot: &Snapshot, engine_blocked: boo
                 notice(snapshot.modes.locale, reason)
             ));
         }
-        let note = if blocked.is_some_and(|r| r.key == MessageKey::PlaceBlockedStaleSample) {
+        let stale = blocked.is_some_and(|r| r.key == MessageKey::PlaceBlockedStaleSample);
+        let read = p.free_gib.is_some_and(|g| g.is_finite() && g >= 0.);
+        let normal = !stale && read && p.pressure.as_deref() == Some("normal");
+        let note = if stale {
             "측정 만료 · 여유 미상".into()
         } else {
             host_memory(p.free_gib, p.pressure.as_deref())
         };
         if let Some(&index) = resources.get(p.place.as_str()) {
             let previous = &mut board.resources[index];
+            previous.normal &= normal;
             if previous.note != note {
                 previous.note = "여유 미상 · 측정값 불일치".into();
             }
@@ -534,6 +538,7 @@ fn place_constraints(board: &mut Board, snapshot: &Snapshot, engine_blocked: boo
                 name,
                 used_gib: None,
                 note,
+                normal,
             });
         }
     }
