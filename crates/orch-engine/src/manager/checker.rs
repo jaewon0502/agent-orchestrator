@@ -571,10 +571,29 @@ pub(super) struct Evidence {
     key: String,
     pub executed: bool,
     outcome: &'static str,
+    /// The checks of a pass, for the briefing (DESIGN.md §27.10 `TrustedBase.checks`).
+    ran: Vec<&'static str>,
     pub stage: &'static str,
     pub failures: usize,
     pub flaky: usize,
     pub tests: Tests,
+}
+
+/// Every check a change that passed went through, by the stage it would have failed at.
+fn all_checks(job: &Check<'_>, full_test: Option<&DoneCriterion>) -> Vec<&'static str> {
+    let spec = &job.card.spec;
+    let mut ran = vec!["nonexec"];
+    if spec.kind == CardKind::Test && !job.recheck {
+        ran.push("red_check");
+        return ran;
+    }
+    if !spec.done_criteria.is_empty() {
+        ran.push("acceptance");
+    }
+    if full_test.is_some() {
+        ran.push("full_test");
+    }
+    ran
 }
 
 impl Evidence {
@@ -590,6 +609,10 @@ impl Evidence {
             key: place.check_key(job, full_test, builds),
             executed: place.is_local(),
             outcome,
+            ran: match report.result {
+                CheckResult::Pass => all_checks(job, full_test),
+                _ => Vec::new(),
+            },
             stage: report.stage,
             failures: report.failures,
             flaky: report.flaky,
@@ -643,6 +666,14 @@ impl Evidence {
         now: f64,
     ) -> std::result::Result<(), orch_store::StoreError> {
         use orch_store::work::{CheckRecord, put_check_result};
+        let mut report = serde_json::json!({
+            "stage": self.stage,
+            "failures": self.failures,
+            "flaky": self.flaky,
+        });
+        if !self.ran.is_empty() {
+            report["ran"] = self.ran.clone().into();
+        }
         put_check_result(
             tx,
             &CheckRecord {
@@ -652,7 +683,7 @@ impl Evidence {
                 tree: trees.1,
                 config_key: &self.key,
                 outcome: self.outcome,
-                report: &serde_json::json!({"stage":self.stage,"failures":self.failures,"flaky": self.flaky}),
+                report: &report,
                 card_id: Some(&card.id),
                 attempt_id: Some(attempt_id),
                 checked_at: now,

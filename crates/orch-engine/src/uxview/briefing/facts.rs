@@ -298,8 +298,32 @@ fn judges(
     Ok(vendors.into_iter().collect())
 }
 
-/// The pinned tests the goal's cards had to pass, and who judged them. `None` when the goal
-/// pinned none. Which checks ran and what was stubbed are not recorded, so both stay empty.
+/// The checks the merged work of the goal passed, each once, in the order they ran.
+fn checks(conn: &Connection, goal_id: &str) -> Result<Vec<String>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT r.report FROM check_results r JOIN cards c ON c.id = r.card_id \
+         WHERE c.goal_id = ?1 AND c.state = 'merged' AND r.outcome IN ('pass', 'flaky') \
+           AND r.purpose IN ('attempt', 'recheck') \
+         ORDER BY r.checked_at, r.id",
+    )?;
+    let mut rows = stmt.query([goal_id])?;
+    let mut out: Vec<String> = Vec::new();
+    while let Some(row) = rows.next()? {
+        // A check an older version stored does not say what ran.
+        let report: Value = serde_json::from_str(&row.get::<_, String>(0)?).unwrap_or_default();
+        for check in report["ran"].as_array().into_iter().flatten() {
+            if let Some(check) = check.as_str()
+                && !out.iter().any(|c| c == check)
+            {
+                out.push(check.to_owned());
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The pinned tests the goal's cards had to pass, the checks that ran, and who judged them.
+/// `None` when the goal pinned none. What was stubbed is not recorded, so it stays empty.
 pub(super) fn trusted_base(
     conn: &Connection,
     goal_id: &str,
@@ -337,7 +361,7 @@ pub(super) fn trusted_base(
     Ok(Some(TrustedBase {
         acceptance_ref: refs.into_iter().collect::<Vec<_>>().join(", "),
         acceptance_count: i64::try_from(tests.len()).unwrap_or(i64::MAX),
-        checks: Vec::new(),
+        checks: checks(conn, goal_id)?,
         judge_vendors: judges(conn, goal_id, &offerings(conn)?)?,
         stubs_assumptions: Vec::new(),
     }))
@@ -690,6 +714,59 @@ mod tests {
             .unwrap()
             .expect("away briefing");
         assert_eq!(away.trusted_base, None);
+    }
+
+    #[test]
+    fn the_trusted_base_names_the_checks_the_merged_work_passed() {
+        let (_dir, mut conn) = setup();
+        worked_and_judged(&conn);
+        for (tree, card, purpose, outcome, ran, at) in [
+            (
+                "t1",
+                "C00001",
+                "attempt",
+                "pass",
+                json!(["nonexec", "red_check"]),
+                9.0,
+            ),
+            ("t2", "C00002", "attempt", "fail", json!(["other"]), 8.0),
+            (
+                "t3",
+                "C00002",
+                "attempt",
+                "flaky",
+                json!(["nonexec", "acceptance"]),
+                7.0,
+            ),
+            (
+                "t4",
+                "C00002",
+                "recheck",
+                "pass",
+                json!(["nonexec", "full_test"]),
+                6.0,
+            ),
+            ("t5", "C00002", "baseline", "pass", json!(["other"]), 5.0),
+        ] {
+            conn.execute(
+                "INSERT INTO check_results (repo_id, purpose, tree, config_key, outcome, \
+                 report, card_id, checked_at) VALUES ('R1', ?1, ?2, 'k', ?3, ?4, ?5, ?6)",
+                (
+                    purpose,
+                    tree,
+                    outcome,
+                    json!({"ran": ran}).to_string(),
+                    card,
+                    NOW - at,
+                ),
+            )
+            .unwrap();
+        }
+
+        let base = goal_done(&mut conn).trusted_base.expect("pinned tests");
+
+        let ran = ["nonexec", "red_check", "acceptance", "full_test"];
+        assert_eq!(base.checks, ran);
     }
 
     #[test]

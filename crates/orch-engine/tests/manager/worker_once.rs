@@ -730,7 +730,7 @@ fn one_named_check_durably_records_the_inputs_without_judging_or_merging() {
     );
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&report).unwrap(),
-        json!({"stage":"done","flaky":0,"failures":0})
+        json!({"stage":"done","flaky":0,"failures":0,"ran":["nonexec"]})
     );
     assert!(
         read::kv_get(&f.conn, "card:C00001:check_summary")

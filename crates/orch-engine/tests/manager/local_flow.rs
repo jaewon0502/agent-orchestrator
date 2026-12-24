@@ -296,6 +296,18 @@ fn red_pin_build_acceptance_and_exact_candidate_recheck_reach_main() {
         [&build], |r| r.get(0)
     ).unwrap();
     assert_eq!(checked_tree, f.git.tree_of(&merged).unwrap());
+    // Each check keeps what ran in it, which the briefing names (DESIGN.md §27.10).
+    let ran = |card: &str| -> String {
+        f.conn
+            .query_row(
+                "SELECT report ->> '$.ran' FROM check_results WHERE card_id=? AND outcome='pass'",
+                [card],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(ran(CARD), r#"["nonexec","red_check"]"#);
+    assert_eq!(ran(SIBLING), r#"["nonexec","acceptance"]"#);
     assert_eq!(rechecks(&f), 0);
     assert_eq!(reused(&f), vec![build]);
     assert_eq!(
