@@ -1159,7 +1159,8 @@ fn asked_about(room: &Room) -> (Option<CauseAskState>, Option<CauseAsk>) {
     let snapshot = crate::uxview::snapshot(&room.db, &facts, now, &mut Default::default()).unwrap();
     let row = snapshot.cards.iter().find(|c| c.card_id == "C00009");
     let report =
-        crate::uxview::diagnosis::load_diagnosis(&room.db, "C00009", None, Vec::new()).unwrap();
+        crate::uxview::diagnosis::load_diagnosis(&room.db, "C00009", None, None, Vec::new())
+            .unwrap();
     (
         row.and_then(|c| c.cause_ask),
         report.and_then(|r| r.cause_ask),

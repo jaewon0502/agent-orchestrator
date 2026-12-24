@@ -72,6 +72,7 @@ use crate::manager::install::{follow_branch, move_into};
 use crate::manager::landing::{
     LandingError, first_commit_count, preview_commit_count as preview_landing_commit_count,
 };
+use crate::manager::nonexec;
 use crate::manager::packages::{self, Decided};
 use crate::manager::stall::Stall;
 use crate::manager::undo::{
@@ -79,6 +80,7 @@ use crate::manager::undo::{
     UndoLastOutcome, UndoLastPlan, load_configured_undo_checks, plan_undo_goal,
     plan_undo_last_merge, prepare_undo_goal, prepare_undo_last_merge,
 };
+use crate::model::parse_kind;
 use crate::phase0::blueprint::{
     BlueprintError, ConfirmBlueprintOutcome, UpdateBlueprintOutcome, confirm_blueprint,
     load_blueprint, set_approval_mode, set_field, set_playbook,
@@ -5084,6 +5086,23 @@ fn query_diff(
     }
 }
 
+/// How many edits of protected files (§9.3) are in the change of `card` that `diff` shows.
+/// `None`: git could not tell.
+fn protected_edits(
+    abs_root: &Path,
+    conn: &Connection,
+    card: &orch_store::read::CardRow,
+    diff: &orch_contract::DiffView,
+) -> Option<i64> {
+    let repo = orch_store::work::get_repo(conn, &card.repo_id).ok()??;
+    let git = canonical_of(abs_root, &repo).ok()?;
+    let changes = git
+        .changes::<&str>(&diff.base_short, &diff.head_short, &[])
+        .ok()?;
+    let edits = nonexec::protected_edits(&git, &changes, parse_kind(&card.kind)?).ok()?;
+    i64::try_from(edits).ok()
+}
+
 fn parse_briefing_id_arg(args: &Map<String, Value>) -> Result<&str, WireError> {
     if args.len() != 1 {
         return Err(WireError::new(ErrorCode::BadRequest));
@@ -5572,7 +5591,11 @@ impl Handler for EngineHandler {
                     .map_err(|_| WireError::new(ErrorCode::Internal))?
                     .ok_or_else(|| WireError::new(ErrorCode::NotFound))?;
                 let routes = diagnosis_routes_from_db(&ro, &card.kind);
-                let report = load_diagnosis(&ro, card_id, diff, routes)
+                let edits = diff.as_ref().and_then(|diff| {
+                    let root = self.board.resolve_abs_state_root(&ro).ok()?;
+                    protected_edits(&root, &ro, &card, diff)
+                });
+                let report = load_diagnosis(&ro, card_id, diff, edits, routes)
                     .map_err(|_| WireError::new(ErrorCode::Internal))?
                     .ok_or_else(|| WireError::new(ErrorCode::NotFound))?;
                 serde_json::to_value(report).map_err(|_| WireError::new(ErrorCode::Internal))
@@ -9580,6 +9603,76 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(missing.code, ErrorCode::NotFound);
+    }
+
+    #[test]
+    fn a_diagnosis_counts_the_protected_edits_the_check_refused_in_the_change() {
+        let f = Fixture::new();
+        let (handler, desk) = f.pair();
+        let mut conn = f.conn();
+        seed_goal(&mut conn, "G1", 90.0);
+        let root = f.db.parent().unwrap();
+        let git = Git::new(&root.join("gitconfig"), GitOptions::default()).unwrap();
+        git.init_canonical(&root.join("demo.git"), "main").unwrap();
+        let git = Canonical::new(git, &root.join("demo.git"));
+        let commit = |files: &[(&str, &str)]| {
+            let dir = tempfile::tempdir().unwrap();
+            for (name, text) in files {
+                fs::write(dir.path().join(name), text).unwrap();
+            }
+            let tree = git.collect_tree(dir.path(), &CollectOpts::default());
+            git.commit_for_tree(&tree.unwrap(), None).unwrap()
+        };
+        let hook = "import pytest\n\n\ndef pytest_configure(config):\n    pass\n";
+        let settings = "[tool.pytest.ini_options]\naddopts = ";
+        let base = commit(&[
+            ("conftest.py", hook),
+            ("pyproject.toml", &format!("{settings}'-q'\n")),
+        ]);
+        // One protected file moved away, and the test settings in another file changed.
+        let head = commit(&[
+            ("helpers.py", hook),
+            ("pyproject.toml", &format!("{settings}'-x'\n")),
+        ]);
+        git.set_ref(&format!("{WIP_PREFIX}A00001"), &head).unwrap();
+        orch_store::write(&mut conn, |tx| {
+            tx.execute(
+                "UPDATE repos SET canonical_path = ?1",
+                [root.join("demo.git").to_str().unwrap()],
+            )?;
+            tx.execute(
+                "INSERT INTO lineages (id, repo_id, owns_paths, test_ids, strikes, held, \
+                 created_at, updated_at) VALUES ('L1', 'R1', '[]', '[]', 3, 1, 1, 1)",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO cards (id, goal_id, repo_id, lineage_id, slug, kind, spec, state, \
+                 hold_kind, created_at, updated_at) VALUES ('C00001', 'G1', 'R1', 'L1', 'held', \
+                 'build', '{}', 'held', 'strikes', 1, 1)",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO attempts (id, card_id, lineage_id, role, offering_id, host_id, \
+                 base_sha, start_tree, started_at, ended_at, outcome) VALUES ('A00001', \
+                 'C00001', 'L1', 'build', 'claude.claude_plan.default.high', 'local', ?1, 't', \
+                 1, 2, 'succeeded')",
+                [&base],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        desk.board()
+            .publish(&conn, &EngineFacts::new("run-1", 100.0), 100.0)
+            .unwrap();
+
+        let args = serde_json::json!({"card_id": "C00001"});
+        let answer = handler.query("diagnosis", args.as_object().unwrap(), &peer());
+        let report: orch_contract::FailureDiagnosis =
+            serde_json::from_value(answer.unwrap()).unwrap();
+        let size = report.summary.2;
+        assert_eq!(size.key, MessageKey::DiagnosisDiffSize);
+        assert_eq!(size.args["files"], Scalar::Int(2));
+        assert_eq!(size.args["protected_edits"], Scalar::Int(2));
     }
 
     /// With the shipped `routes.toml` each kind of card has routes of its own. The diagnosis

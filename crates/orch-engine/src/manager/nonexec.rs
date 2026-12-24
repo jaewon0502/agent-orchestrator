@@ -68,6 +68,43 @@ fn manifest_changed(
     Ok(compare(old.as_deref(), new.as_deref()))
 }
 
+/// The code for a change of the test settings in a manifest, which is protected only there.
+fn test_config_changed(
+    git: &Canonical,
+    change: &Change,
+    path: &str,
+) -> Result<Option<&'static str>, CanonicalError> {
+    Ok(if protected::is_pyproject(path) {
+        manifest_changed(git, change, protected::pyproject_protected_change)?
+            .then_some("pyproject_test_config")
+    } else if protected::is_package_json(path) {
+        manifest_changed(git, change, protected::package_json_protected_change)?
+            .then_some("package_json_test_config")
+    } else {
+        None
+    })
+}
+
+/// How many of `changes` [`check`] refuses in a card of `kind` because §9.3 protects the file.
+pub(crate) fn protected_edits(
+    git: &Canonical,
+    changes: &[Change],
+    kind: CardKind,
+) -> Result<usize, CanonicalError> {
+    let mut edits = 0;
+    for change in changes {
+        let path = glob_text(&change.path);
+        let refused = match protected::is_protected::<&str>(&path, &[]) {
+            Some(protected::CONTROL) => true,
+            _ if kind == CardKind::Plan => false,
+            Some(_) => true,
+            None => test_config_changed(git, change, &path)?.is_some(),
+        };
+        edits += usize::from(refused);
+    }
+    Ok(edits)
+}
+
 /// The paths where the diff touches a dependency entry or a lock file, which the manager alone
 /// changes (§9.3, X27). A card of any kind asks for a package instead (§25.5). The reference
 /// has no such rule.
@@ -126,15 +163,8 @@ pub(super) fn check(
             } else if reason.is_some() {
                 fail("protected");
             }
-            if protected::is_pyproject(&path)
-                && manifest_changed(git, change, protected::pyproject_protected_change)?
-            {
-                fail("pyproject_test_config");
-            }
-            if protected::is_package_json(&path)
-                && manifest_changed(git, change, protected::package_json_protected_change)?
-            {
-                fail("package_json_test_config");
+            if let Some(code) = test_config_changed(git, change, &path)? {
+                fail(code);
             }
         }
 
@@ -322,6 +352,47 @@ mod tests {
                 ("test_added", "specs/test_d.txt".into()),
             ]
         );
+    }
+
+    #[test]
+    fn a_protected_file_counts_when_it_moved_and_a_manifest_only_for_its_test_settings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let git = repo(tmp.path());
+        let hook = b"import pytest\n\n\ndef pytest_configure(config):\n    pass\n";
+        let pyproject = |tests: &str, version: &str| {
+            format!(
+                "[project]\nversion = '{version}'\n[tool.pytest.ini_options]\naddopts = '{tests}'\n"
+            )
+        };
+        let count = |old: &[(&str, &[u8])], new: &[(&str, &[u8])], kind| {
+            let delta = git.changes::<&str>(&tree(&git, old), &tree(&git, new), &[]);
+            protected_edits(&git, &delta.unwrap(), kind).unwrap()
+        };
+        let before = pyproject("-q", "1");
+        for (old, new, edits) in [
+            (("conftest.py", &hook[..]), ("helpers.py", &hook[..]), 1),
+            (
+                ("pyproject.toml", before.as_bytes()),
+                ("pyproject.toml", pyproject("-x", "1").as_bytes()),
+                1,
+            ),
+            (
+                ("pyproject.toml", before.as_bytes()),
+                ("pyproject.toml", pyproject("-q", "2").as_bytes()),
+                0,
+            ),
+            (
+                ("package.json", b"{}"),
+                ("package.json", br#"{"jest":{}}"#),
+                1,
+            ),
+            (("src/a.py", b""), ("src/a.py", b"a = 1\n"), 0),
+        ] {
+            assert_eq!(count(&[old], &[new], CardKind::Build), edits, "{}", new.0);
+            assert_eq!(count(&[old], &[new], CardKind::Plan), 0, "{}", new.0);
+        }
+        let control = [("policy.toml", &b""[..])];
+        assert_eq!(count(&[], &control, CardKind::Plan), 1);
     }
 
     #[test]
