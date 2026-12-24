@@ -192,6 +192,7 @@ fn every_code_of_the_engine_is_said_in_words() {
         ("waiting", "order:goal_not_active", T::StallGoal),
         ("waiting", "order:lineage_held", T::StallLineage),
         ("ready", "order:merge_queue_full", T::StallQueueFull),
+        ("ready", "order:worker_limit", T::StallWorkerLimit),
         ("ready", "environment:no_route", T::StallNoRoute),
         ("judging", "environment:no_route", T::StallNoRoute),
         (
