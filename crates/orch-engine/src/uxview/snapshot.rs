@@ -229,6 +229,8 @@ pub fn snapshot(
         if let Some(hold) = &mut card.hold {
             hold.since = *held_since.get(&c.row.id).unwrap_or(&hold.since);
         }
+        card.size_raised = read::kv_get(conn, &format!("card:{}:size_raised", c.row.id))?
+            .and_then(|raise| serde_json::from_value(raise).ok());
         card_rows.push(card);
     }
 

@@ -1249,6 +1249,19 @@ pub fn verdicts_by_patch_id(
     )
 }
 
+/// How far the judge of the card's last PASS was from its builder (§8.4), or `None`.
+///
+/// # Errors
+/// A database failure.
+pub fn last_pass_diversity(
+    conn: &rusqlite::Connection,
+    card_id: &str,
+) -> Result<Option<String>, StoreError> {
+    let sql = "SELECT diversity FROM verdicts WHERE card_id = ? AND verdict = 'PASS' \
+               ORDER BY rowid DESC LIMIT 1";
+    Ok(query(conn, sql, &[&card_id], |row| Ok(row.get(0)?))?.pop())
+}
+
 /// FAIL verdicts on this change for the card or any card of its lineage.
 ///
 /// # Errors

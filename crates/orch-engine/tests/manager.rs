@@ -18,7 +18,7 @@ use orch_engine::manager::ports::{
     WorkerFailure,
 };
 use orch_engine::manager::{Engine, Error};
-use orch_engine::model::{Acceptance, CardKind, CardSpec, kind_str};
+use orch_engine::model::{Acceptance, CardKind, CardSpec, Size, kind_str};
 use orch_engine::router::Offering;
 use orch_store::{Connection, read, work};
 use tempfile::TempDir;
@@ -293,6 +293,16 @@ fn run_to_hold(engine: &mut Engine<'_>) -> read::CardHoldRow {
         }
     }
     panic!("expected the manager to hold the card");
+}
+
+/// Level and payload of the last event of a kind.
+fn event(f: &Fixture, kind: &str) -> (String, serde_json::Value) {
+    let sql = "SELECT level, payload FROM events WHERE kind = ? ORDER BY n DESC LIMIT 1";
+    let row: (String, String) = f
+        .conn
+        .query_row(sql, [kind], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap();
+    (row.0, serde_json::from_str(&row.1).unwrap())
 }
 
 fn blocked(tree: Option<String>) -> WorkResult {
@@ -2101,6 +2111,45 @@ fn judgment_remembers_the_requested_builder_after_its_alias_changes() {
         .unwrap();
     assert_eq!(verdict.diversity, "same_vendor_diff_model");
     assert_eq!(f.state(CARD), "merged");
+    // The merge is a notice: no other company's model judged it (§11.3).
+    let (level, payload) = event(&f, "merged");
+    assert_eq!(
+        (level.as_str(), &payload["diversity"]),
+        ("warn", &verdict.diversity.into())
+    );
+}
+
+#[test]
+fn a_change_larger_than_planned_is_marked_on_the_card_and_the_verdict() {
+    let mut spec = chore(CARD);
+    spec.size_planned = Size::Trivial;
+    let mut f = Fixture::with_cards(&[(CARD, spec)]);
+    let text = "a line of text\n".repeat(400);
+    f.worker.results.push_back(WorkResult::Succeeded {
+        tree: one_file(&f.git, "notes.txt", text.as_bytes()),
+        served_model: None,
+    });
+    f.checker.results = [CheckResult::Pass, CheckResult::Pass].into();
+    f.judge
+        .results
+        .push_back(Verdict::new(VerdictValue::Pass, Some("cyan-1".into())));
+    assert!(f.engine().tick().unwrap());
+    let facts = orch_engine::uxview::EngineFacts::new("run-1", Fixed.now());
+    let snapshot =
+        orch_engine::uxview::snapshot(&f.conn, &facts, Fixed.now(), &mut Default::default());
+    let row = snapshot.unwrap().cards.remove(0);
+    let raise = row.size_raised.unwrap();
+    assert_eq!(raise.from, orch_contract::CardSize::Trivial);
+    assert!(raise.to > orch_contract::CardSize::Small);
+    assert_eq!(raise.reasons.len(), 1);
+    assert_eq!(raise.reasons[0].key, orch_contract::MessageKey::SizeLines);
+    while f.state(CARD) != "merged" {
+        assert!(f.engine().tick().unwrap());
+    }
+    let (_, verdict) = event(&f, "verdict");
+    assert_eq!(verdict["size"], serde_json::to_value(raise).unwrap());
+    let (level, merged) = event(&f, "merged");
+    assert_eq!((level.as_str(), merged.get("diversity")), ("info", None));
 }
 
 #[test]

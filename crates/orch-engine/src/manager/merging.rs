@@ -352,7 +352,7 @@ impl Engine<'_> {
         } else {
             effective_size(
                 c.spec.size_planned,
-                actual_size(self.git, &from, tree, strip)?,
+                actual_size(self.git, &from, tree, strip)?.size,
                 c.spec.untrusted_inputs,
             )
         };

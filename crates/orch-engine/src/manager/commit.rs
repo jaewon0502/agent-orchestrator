@@ -18,6 +18,7 @@ use crate::events::{self, EmitError, Level};
 use crate::gitops::{Canonical, CanonicalError, LockError, RepoLock, Run, check_oid};
 use crate::mergeq::{Candidate, REASON_PATHS_MAX};
 use crate::redact::redact;
+use crate::router::Diversity;
 
 const COMMIT_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -260,7 +261,14 @@ impl Merge<'_> {
             if already_in_main {
                 payload["already_in_main"] = json!(true);
             }
-            emit(tx, row, "merged", Level::Info, payload, now)
+            // A merge that another company's model did not judge is a notice (§8.4, §11.3).
+            let judged = work::last_pass_diversity(tx, &row.card_id)?;
+            let mut level = Level::Info;
+            if let Some(diversity) = judged.filter(|d| d != Diversity::CrossVendor.as_str()) {
+                payload["diversity"] = json!(diversity);
+                level = Level::Warn;
+            }
+            emit(tx, row, "merged", level, payload, now)
         })?;
         // Best effort under the same lock. A later disk cleanup can retry it.
         let attempts = read::list_attempts_for_card(self.conn, &row.card_id)?;

@@ -26,10 +26,11 @@ use super::stopped::KILLED;
 use crate::events::Level;
 use crate::gitops::{Canonical, LockError, WIP_PREFIX, content_id, glob_text};
 use crate::mergeq::MAIN_REF;
-use crate::model::{Card, CardKind, CardState, HoldKind, Size, kind_str};
+use crate::model::{Card, CardKind, CardState, HoldKind, kind_str};
 use crate::pystr::py_prefix;
 use crate::redact::redact;
 use crate::router::{self, Offering};
+use crate::sizing::SizeAssessment;
 use crate::{acceptance, cards, intake, sizing};
 
 pub(super) const INFRA_LIMIT: u32 = 5;
@@ -756,12 +757,22 @@ impl Engine<'_> {
             |(_, own)| own.paths.as_slice(),
         );
         let size = actual_size(self.git, &a.start_tree, tree, size_globs).ok();
+        // A raise goes on the verdict record and on the card's row (§8.3).
+        let raise = size.as_ref().and_then(|size| {
+            sizing::raise_note(c.spec.size_planned, size, c.spec.untrusted_inputs)
+        });
+        let raised = key(c, "size_raised");
+        let was_raised = read::kv_get(self.conn, &raised)?.is_some_and(|v| !v.is_null());
         if local.is_some_and(|checks| super::runtime::pending_stop(checks.paths)) {
             return Ok(());
         }
         write(self.conn, |tx| {
             work::set_attempt_content_id(tx, &a.id, cid.as_deref())?;
-            work::set_attempt_size(tx, &a.id, size.map(Size::as_str))
+            work::set_attempt_size(tx, &a.id, size.as_ref().map(|s| s.size.as_str()))?;
+            if raise.is_some() || was_raised {
+                kv_set(tx, &raised, &json!(raise.as_ref().map(|r| r.view())), now)?;
+            }
+            Ok(())
         })?;
         if blocked.is_none()
             && cid.is_some()
@@ -1162,7 +1173,7 @@ pub(super) fn actual_size(
     from: &str,
     tree: &str,
     globs: &[String],
-) -> Result<Size> {
+) -> Result<SizeAssessment> {
     let stats: Vec<_> = git
         .numstat(from, tree, globs)?
         .into_iter()
@@ -1192,5 +1203,11 @@ pub(super) fn actual_size(
         }
         paths.push(path);
     }
-    Ok(sizing::actual_size(&stats, &paths, globs, &texts, &sizing::DEFAULT_THRESHOLDS).size)
+    Ok(sizing::actual_size(
+        &stats,
+        &paths,
+        globs,
+        &texts,
+        &sizing::DEFAULT_THRESHOLDS,
+    ))
 }

@@ -692,6 +692,7 @@ impl Engine<'_> {
             } => Some(self.fingerprint(c, None)?),
             _ => None,
         };
+        let raise = read::kv_get(self.conn, &key(c, "size_raised"))?.filter(|v| !v.is_null());
         let queued = diversity != Diversity::SameModelFresh && c.spec.kind != CardKind::Test;
         let id = write(self.conn, |tx| {
             let id = work::insert_verdict(tx, &verdict, now)?;
@@ -720,6 +721,9 @@ impl Engine<'_> {
             }
             if delta.is_some() {
                 payload["fix_delta"] = json!(true);
+            }
+            if let Some(raise) = &raise {
+                payload["size"] = raise.clone();
             }
             event(
                 tx,
