@@ -450,12 +450,13 @@ fn leaving_the_page_or_the_screen_sends_nothing() {
 }
 
 #[test]
-fn a_countdown_runs_on_the_engines_clock_without_stopping_for_keys() {
+fn a_countdown_runs_on_the_engines_clock() {
     let mut r = Rig::load("s1_auto_countdown", 7.0);
-    assert!(r.draw().contains(ko(T::AutoConfirm)));
-    r.press(KeyCode::Down);
-    r.settle();
-    assert!(r.draw().contains(ko(T::AutoConfirm)));
+    for _ in 0..2 {
+        let shown = r.draw();
+        assert!(shown.contains(ko(T::AutoConfirm)) && shown.contains(ko(T::AutoStops)));
+        r.settle();
+    }
     assert!(r.none_sent());
 }
 

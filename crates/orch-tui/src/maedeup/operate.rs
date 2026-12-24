@@ -24,8 +24,8 @@ use crate::{
 };
 use orch_contract::{
     ActionKind, ActionParams as P, ActionRequest, ActionResponse, ActionResult, ActionStatus,
-    AnswerChoice, BlueprintRef, GoalPhase as Phase, Locale, Phase0Session, Question, Receipt,
-    Snapshot, Violation,
+    AnswerChoice, ApprovalMode, BlueprintRef, GoalPhase as Phase, Locale, Phase0Session, Question,
+    Receipt, Snapshot, Violation,
     ids::{Kind, parse_id},
 };
 use ratatui::{
@@ -236,6 +236,8 @@ pub struct Operate {
     body: Cell<(usize, u16, u16)>,
     /// The list of playbooks is open over the blueprint.
     picking: bool,
+    /// The version whose countdown a key has asked the engine to stop, and the last such key.
+    hold_asked: Option<(BlueprintRef, Instant)>,
     scroll: Cell<u16>,
     /// Whether the last drawing had the selected row in it.
     row_shown: Cell<bool>,
@@ -401,6 +403,7 @@ impl Operate {
             at_input: false,
             body: Cell::new((0, 0, 0)),
             picking: false,
+            hold_asked: None,
             scroll: Cell::new(0),
             row_shown: Cell::new(true),
             last_questions: HashMap::new(),
@@ -1331,6 +1334,9 @@ impl Operate {
             }
             return self.home.key(key);
         }
+        if code != Char('q') && self.hold_countdown(code, now) {
+            return false;
+        }
         match code {
             Esc if self.settling.is_some() => {
                 self.settling = None;
@@ -1989,6 +1995,40 @@ impl Operate {
             return false;
         }
         true
+    }
+
+    /// The version on the page that Auto approves when its countdown ends.
+    fn counting(&self) -> Option<BlueprintRef> {
+        let s = self.session()?;
+        let counts = s.phase == Phase::Blueprint
+            && s.approval_mode == ApprovalMode::Auto
+            && s.countdown_deadline.is_some();
+        self.displayed()
+            .filter(|_| counts && s.blueprint.as_ref().is_some_and(|b| b.confirmed.is_none()))
+    }
+
+    /// Any key stops the countdown of screen 1, and the person approves after that (§25.2). It
+    /// has stopped when the engine's news has no deadline any more, not when it answers.
+    /// Whether the key is used up: one that asks for something itself waits for the stop.
+    fn hold_countdown(&mut self, code: KeyCode, now: Instant) -> bool {
+        let Some(shown) = self.counting() else {
+            return false;
+        };
+        let writable = self.frame.as_ref().is_some_and(|f| f.writable());
+        if self.busy() || !writable || !self.painted.get() {
+            return false;
+        }
+        let asks = matches!(code, KeyCode::Enter | KeyCode::Char('c' | 'e' | 'k'));
+        let last = self.hold_asked.take().filter(|(old, _)| *old == shown);
+        let goal_id = shown.goal_id.clone();
+        self.hold_asked = Some((shown, now));
+        // The engine did not stop it. The person can still decide before it ends, and another
+        // key asks again, but not one that is held down.
+        if last.is_some_and(|(_, at)| asks || now.saturating_duration_since(at) < SETTLE) {
+            return false;
+        }
+        self.send(P::BlueprintHold { goal_id }, None, false, now);
+        asks
     }
 
     /// The version of the blueprint on the page.

@@ -399,3 +399,57 @@ fn whole_goal_undo_requires_a_reviewable_goal_and_a_confirmation() {
         }
     }
 }
+
+/// The stop of the Auto countdown names its goal in the parameters (§27.5).
+#[test]
+fn a_countdown_is_stopped_only_for_the_goal_it_names() {
+    let auto = || {
+        let mut link = connected(MockEngine::load("s1_auto_hold").unwrap());
+        link.client_mut().advance(7.0).unwrap();
+        poll(&mut link);
+        link
+    };
+    let hold = |goal: &str| {
+        request(P::BlueprintHold {
+            goal_id: goal.into(),
+        })
+    };
+    let goal = |id: &str| Some(TargetRef::new(Kind::Goal, id).unwrap());
+    let mut other_target = hold("G1");
+    other_target.target = goal("G2");
+    let mut other_revision = hold("G1");
+    other_revision.expect.blueprint = Some(BlueprintRef {
+        goal_id: "G2".into(),
+        ..displayed(&auto())
+    });
+    let mut old_revision = hold("G1");
+    old_revision.expect.blueprint = Some(BlueprintRef {
+        version: 99,
+        ..displayed(&auto())
+    });
+    for wrong in [
+        hold("G2"),
+        hold(""),
+        other_target,
+        other_revision,
+        old_revision,
+    ] {
+        let mut link = auto();
+        assert_eq!(link.act(&wrong), Err(LinkError::InvalidAction), "{wrong:?}");
+        assert!(link.client_mut().requests().is_empty());
+    }
+    let mut review = ready("s1_web");
+    assert_eq!(review.act(&hold("G1")), Err(LinkError::InvalidAction));
+    let mut named = hold("G1");
+    named.target = goal("G1");
+    for right in [hold("G1"), named] {
+        let mut link = auto();
+        assert_eq!(link.act(&right).unwrap().status, ActionStatus::Accepted);
+        poll(&mut link);
+        let after = link.snapshot().unwrap();
+        assert_eq!(after.phase0[0].countdown_deadline, None);
+        let shown = displayed(&link);
+        let reply = link.confirm_blueprint("enter".into(), &shown).unwrap();
+        assert_eq!(reply.status, ActionStatus::Accepted);
+    }
+}
