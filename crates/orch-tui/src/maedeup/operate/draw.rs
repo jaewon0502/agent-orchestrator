@@ -313,6 +313,9 @@ fn progress(l: Locale, s: &Phase0Session, out: &mut Vec<Line<'static>>) {
         if let Some(detail) = &prepare.failed_detail {
             out.push(Line::from(span(notice(l, detail), RED)));
         }
+        if let Some(detail) = &prepare.skipped_detail {
+            out.push(Line::from(span(notice(l, detail), MUTED)));
+        }
         for row in &prepare.log_tail {
             block(l, row, out);
         }

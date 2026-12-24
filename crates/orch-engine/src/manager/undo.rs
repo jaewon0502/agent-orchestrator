@@ -532,7 +532,7 @@ fn run_undo_check_command(
     worktree: &Path,
     command: &CommandSpec,
     stdin: Option<&str>,
-    cancel: Option<&AtomicBool>,
+    cancel: &AtomicBool,
 ) -> Option<UndoCommandOutput> {
     if cancel.load(Ordering::Relaxed) {
         return None;
@@ -609,8 +609,8 @@ fn run_undo_check_command(
         match child.try_wait() {
             Ok(Some(st)) => break Some(st),
             Ok(None) => {
-                if Instant::now() >= deadline || cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-                    timed_out = true;
+                if Instant::now() >= deadline || cancel.load(Ordering::Relaxed) {
+                    cut_short = true;
                     #[cfg(unix)]
                     kill_check_group(child_pid);
                     let _ = child.kill();
@@ -721,7 +721,7 @@ fn run_undo_junit_check(
         timeout_s: 300,
         display: display.to_owned(),
     };
-    let Some(out) = run_undo_check_command(worktree, &command, None, None) else {
+    let Some(out) = run_undo_check_command(worktree, &command, None, cancel) else {
         return false;
     };
     let Some(bytes) = read_junit_report_file(Path::new(&plan.junit_path)) else {
@@ -761,7 +761,7 @@ pub(super) fn run_seed_check(
         _ => None,
     });
     let ran = smoke.and_then(|s| {
-        let out = run_undo_check_command(worktree, &s.command, s.stdin.as_deref(), Some(cancel))?;
+        let out = run_undo_check_command(worktree, &s.command, s.stdin.as_deref(), cancel)?;
         Some((s, out))
     });
     let Some((s, out)) = ran else {
@@ -821,13 +821,13 @@ fn run_undo_check_item(
             stdout_contains,
             stdout_json_keys,
         } => {
-            let out = run_undo_check_command(worktree, command, stdin.as_deref(), None);
+            let out = run_undo_check_command(worktree, command, stdin.as_deref(), cancel);
             Ok(out.is_some_and(|out| {
                 smoke_passed(&out, *expect_exit, stdout_contains, stdout_json_keys)
             }))
         }
         UndoCheckKind::Guardrail { command } => {
-            let Some(out) = run_undo_check_command(worktree, command, None, None) else {
+            let Some(out) = run_undo_check_command(worktree, command, None, cancel) else {
                 return Ok(false);
             };
             Ok(out.exit_code == 0)
@@ -1365,6 +1365,60 @@ fn reverted_by(source_repo: Option<&Path>, guard: &FolderGuard) -> CommitIdentit
     })
 }
 
+/// A reverted tree of `undo_last_merge` in a scratch checkout, before its checks. Neither the
+/// database nor canonical `main` has changed, so dropping it leaves nothing behind.
+pub(crate) struct ReadyLastUndo {
+    target: UndoTarget,
+    prepared: PreparedRevert,
+}
+
+impl ReadyLastUndo {
+    /// The tree the checks run on, and which of them.
+    pub(crate) fn tree(&self) -> (&Path, RevertCheckScope) {
+        (&self.prepared.scratch, self.prepared.check_scope)
+    }
+
+    pub(crate) fn target(&self) -> &UndoTarget {
+        &self.target
+    }
+}
+
+/// Make the reverted tree of `undo_last_merge`, or say why there is none.
+///
+/// # Errors
+/// As [`execute_undo_last_merge_with_check`].
+pub(crate) fn prepare_undo_last_merge(
+    conn: &Connection,
+    canonical_repo: &Path,
+    source_repo: Option<&Path>,
+    guard: &FolderGuard,
+    goal_id: &str,
+    expected_merge_id: &str,
+) -> Result<Result<ReadyLastUndo, UndoLastOutcome>, UndoError> {
+    let target = match plan_undo_last_merge(conn, goal_id, expected_merge_id)? {
+        UndoLastPlan::Ready(t) => t,
+        UndoLastPlan::Stale => return Ok(Err(UndoLastOutcome::Stale)),
+    };
+    if let Some((branch, reason)) = earlier_undo_waits(conn, goal_id)? {
+        return Ok(Err(UndoLastOutcome::LandingBlocked { branch, reason }));
+    }
+    if let Err((branch, reason)) =
+        precheck_landing_at_main(conn, canonical_repo, source_repo, guard, goal_id)?
+    {
+        return Ok(Err(UndoLastOutcome::LandingBlocked { branch, reason }));
+    }
+    let who = reverted_by(source_repo, guard);
+    Ok(
+        match prepare_revert_commits(canonical_repo, slice::from_ref(&target), &who)? {
+            PrepareResult::Ready(prepared) => Ok(ReadyLastUndo { target, prepared }),
+            PrepareResult::Conflict { merge_id, card_id } => {
+                Err(UndoLastOutcome::Conflict { merge_id, card_id })
+            }
+            PrepareResult::CasMismatch => Err(UndoLastOutcome::Stale),
+        },
+    )
+}
+
 /// Execute `undo_last_merge` with a deterministic check callback invoked on the prepared scratch
 /// worktree before any database write or canonical `refs/heads/main` mutation (DESIGN.md §25.6).
 ///
@@ -1405,17 +1459,8 @@ where
         Ok(ready) => ready,
         Err(outcome) => return Ok(outcome),
     };
-
-    let who = reverted_by(source_repo, guard);
-    let prepared = match prepare_revert_commits(canonical_repo, slice::from_ref(&target), &who)? {
-        PrepareResult::Ready(p) => p,
-        PrepareResult::Conflict { merge_id, card_id } => {
-            return Ok(UndoLastOutcome::Conflict { merge_id, card_id });
-        }
-        PrepareResult::CasMismatch => return Ok(UndoLastOutcome::Stale),
-    };
-
-    if !deterministic_check(&prepared.scratch, prepared.check_scope)? {
+    let (tree, scope) = ready.tree();
+    if !deterministic_check(tree, scope)? {
         return Ok(UndoLastOutcome::ChecksFailed);
     }
     apply_undo_last_merge(conn, canonical_repo, source_repo, guard, ready, now)
@@ -1640,18 +1685,21 @@ pub(crate) fn prepare_undo_goal(
     {
         return Ok(Err(UndoGoalOutcome::LandingBlocked { branch, reason }));
     }
-    Ok(match prepare_revert_commits(canonical_repo, &targets)? {
-        PrepareResult::Ready(prepared) => Ok(ReadyGoalUndo {
-            goal_id: goal_id.to_owned(),
-            targets,
-            prepared,
-        }),
-        PrepareResult::Conflict { merge_id, card_id } => Err(UndoGoalOutcome::Conflict {
-            merge_id: Some(merge_id),
-            card_id: Some(card_id),
-        }),
-        PrepareResult::CasMismatch => Err(UndoGoalOutcome::Stale),
-    })
+    let who = reverted_by(source_repo, guard);
+    Ok(
+        match prepare_revert_commits(canonical_repo, &targets, &who)? {
+            PrepareResult::Ready(prepared) => Ok(ReadyGoalUndo {
+                goal_id: goal_id.to_owned(),
+                targets,
+                prepared,
+            }),
+            PrepareResult::Conflict { merge_id, card_id } => Err(UndoGoalOutcome::Conflict {
+                merge_id: Some(merge_id),
+                card_id: Some(card_id),
+            }),
+            PrepareResult::CasMismatch => Err(UndoGoalOutcome::Stale),
+        },
+    )
 }
 
 /// Execute `undo_goal` with a deterministic check callback invoked on the prepared scratch worktree
@@ -1682,37 +1730,8 @@ where
         Ok(ready) => ready,
         Err(outcome) => return Ok(outcome),
     };
-
-    // Pre-check any active landed target BEFORE touching canonical main or SQLite so blocked
-    // checkouts (e.g. `git switch orch/G3`), symbolic refs, or diverged branches never leave
-    // canonical and source out of sync or turn retries into Stale.
-    let active_landing = active_landing_for_goal(conn, goal_id)?;
-    let prepared_landing = match active_landing {
-        Some(landed) => match precheck_landed_target(canonical_repo, source_repo, guard, &landed) {
-            Ok(prep) => Some(prep),
-            Err(reason) => {
-                return Ok(UndoGoalOutcome::LandingBlocked {
-                    branch: landed.branch,
-                    reason,
-                });
-            }
-        },
-        None => None,
-    };
-
-    let who = reverted_by(source_repo, guard);
-    let prepared = match prepare_revert_commits(canonical_repo, &targets, &who)? {
-        PrepareResult::Ready(p) => p,
-        PrepareResult::Conflict { merge_id, card_id } => {
-            return Ok(UndoGoalOutcome::Conflict {
-                merge_id: Some(merge_id),
-                card_id: Some(card_id),
-            });
-        }
-        PrepareResult::CasMismatch => return Ok(UndoGoalOutcome::Stale),
-    };
-
-    if !deterministic_check(&prepared.scratch, prepared.check_scope)? {
+    let (tree, scope) = ready.tree();
+    if !deterministic_check(tree, scope)? {
         return Ok(UndoGoalOutcome::ChecksFailed);
     }
     apply_undo_goal(conn, canonical_repo, source_repo, guard, ready, now)

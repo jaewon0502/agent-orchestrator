@@ -203,7 +203,7 @@ impl<'a> Places<'a> {
 
     /// Whether the CPU was overloaded when the place was last measured.
     pub(super) fn cpu_busy(&self) -> bool {
-        self.point.as_ref().is_some_and(MacPoint::cpu_busy)
+        self.point.as_ref().is_some_and(Point::cpu_busy)
     }
 
     pub fn record_shed(&mut self, now: f64) {

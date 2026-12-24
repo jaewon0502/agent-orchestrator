@@ -25,7 +25,7 @@ use super::ports::{Clock, Facts, LiveJudge, Pressure, Pump, WorkResult, WorkerFa
 use super::proofs::Proofs;
 use super::runtime::{self, PhaseContext, ReviewMode, Turn};
 use super::{backpressure, holds, integrity, kept, peaks, rules, stall};
-use crate::admission::{Mode, Point, Reservation, ShedCandidate, pick_victim};
+use crate::admission::{Mode, Point, Reservation, ShedCandidate, ShedState, pick_victim};
 use crate::criteria::DoneCriterion;
 use crate::estimate;
 use crate::gitops::Canonical;
@@ -174,6 +174,9 @@ fn record_stop(paths: &StatePaths, conn: &mut Connection, now: f64) -> Result<bo
 /// ordinary ticks so a persistent source-repo block (e.g. checked-out/dirty/diverged branch)
 /// does not spawn git on every step.
 const UNDO_LANDING_RETRY_INTERVAL: f64 = 10.0;
+
+/// How soon a waiting manager sees that the checks of an accepted action have ended.
+const CHECKS_POLL: Duration = Duration::from_millis(50);
 
 /// What the Mac swaps without a worker, by hour of the day ([`Places::learned`]).
 const SWAP_HOURS: &str = "place:mac:swap_hours";
@@ -445,10 +448,12 @@ fn recover_left(
     conn: &mut Connection,
     repo: &str,
     git: &Canonical,
+    worktrees: &Path,
     clock: &dyn Clock,
     left: &[Left],
 ) -> Result<()> {
     let mut engine = Engine::for_phase(conn, repo, git, &[], None, clock);
+    engine.worktrees = Some(worktrees);
     // No worker is left in these directories: keep them for inspection and sweep them
     // later, like a failed final snapshot's.
     for (card, id) in left {
@@ -573,8 +578,11 @@ impl<'a, P: Pool> Resident<'a, P> {
                 undo_landing_retry_after = Some(now + UNDO_LANDING_RETRY_INTERVAL);
             }
         }
+        orch_store::write(&mut conn, |tx| {
+            super::worker_failure::retry_routes(tx, clock.now())
+        })?;
         if intact {
-            recover_left(&mut conn, repo, &git, clock, &left)?;
+            recover_left(&mut conn, repo, &git, &worktrees, clock, &left)?;
         }
         let mut places = Places::new(measure, Mode::Max);
         places.learn_swap(read::kv_get(&conn, SWAP_HOURS)?.unwrap_or_default());
@@ -1279,7 +1287,7 @@ impl<'a, P: Pool> Resident<'a, P> {
             changed |= wrote;
         }
         let paused = crate::control::paused(&self.conn)? || self.lease_loss_pause_pending;
-        if repository_changed {
+        if repository_changed || self.board().is_some_and(Board::undoing) {
             // It moves the repository's main at its end.
             self.planning.cancel_preparation();
         }
@@ -1298,7 +1306,14 @@ impl<'a, P: Pool> Resident<'a, P> {
         }
         self.look_at = None;
         if let Some(left) = &self.unrecovered {
-            recover_left(&mut self.conn, &self.repo, &self.git, self.clock, left)?;
+            recover_left(
+                &mut self.conn,
+                &self.repo,
+                &self.git,
+                &self.worktrees,
+                self.clock,
+                left,
+            )?;
             self.unrecovered = None;
             changed = true;
         }
@@ -1319,7 +1334,14 @@ impl<'a, P: Pool> Resident<'a, P> {
             }
         }
         changed |= engine.settle_goals(!paused, None)?;
-        if !paused && orch_store::user_version(engine.conn)? >= 4 {
+        if !paused
+            && orch_store::user_version(engine.conn)? >= 4
+            && super::finish::waits_in_auto(engine.conn, &self.repo)?
+        {
+            // As before a landing that a person confirms (§7.1).
+            if !integrity::intact(engine.conn, &self.git, &self.repo, now)? {
+                return Ok(Step::Progress);
+            }
             let events =
                 super::finish::land_alone(engine.conn, &self.repo, &self.source_guard, now)?;
             changed |= !events.is_empty();
@@ -1486,7 +1508,16 @@ impl<'a, P: Pool> Resident<'a, P> {
         if self.planning.busy() || self.proofs.busy() {
             self.places.not_quiet();
         }
+        let due = self.places.due(now);
         let state = self.places.sample(now, &reservations).cloned();
+        if due {
+            // A place that cannot be measured is taken as under pressure.
+            let memory = state.as_ref().is_none_or(ShedState::memory_pressed);
+            let cpu = self.places.cpu_busy();
+            for running in self.running.values_mut() {
+                running.pressure.sampled(memory, cpu);
+            }
+        }
         if let Some(hours) = self.places.learned(now) {
             orch_store::write(&mut self.conn, |tx| kv_set(tx, SWAP_HOURS, &hours, now))?;
         }
@@ -1664,7 +1695,7 @@ impl<'a, P: Pool> Resident<'a, P> {
             &self.cards,
             self.clock,
         )
-        .finish_claim(&running.claim, result)?;
+        .finish_claim(&running.claim, result.observed(facts))?;
         // What the worker did reached the repository's directory, too, if it wrote there.
         let now = self.clock.now();
         integrity::intact(&mut self.conn, &self.git, &self.repo, now)?;

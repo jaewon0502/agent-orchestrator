@@ -19,7 +19,9 @@ use super::engine::{
     Engine, Error, LOCK, Result, event, key, last_success, state, test_ids, tree_paths,
 };
 use super::holds::{hold, strike};
-use super::ports::{Check, CheckResult, Work, WorkResult, WorkerFailure};
+use super::ports::{Check, CheckResult, Facts, Work, WorkResult, WorkerFailure};
+use super::snapshot::restart_seed;
+use super::stopped::KILLED;
 use super::{integrity, rules};
 use crate::events::Level;
 use crate::gitops::{Canonical, LockError, WIP_PREFIX, content_id, glob_text};

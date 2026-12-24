@@ -254,13 +254,18 @@ impl Engine<'_> {
                 );
             }
         };
-        let passed = row
-            .patch_id
-            .as_deref()
-            .filter(|p| !p.is_empty())
-            .map(|p| work::find_pass_by_patch_id(self.conn, &c.id, p, true, None))
-            .transpose()?
-            .flatten();
+        let passed = if c.spec.end_to_end {
+            // Queued without a patch: its verdict is the one its tests were pinned on.
+            work::latest_verdict_for_card(self.conn, &c.id)?
+                .filter(|v| v.attempt_id == a.id && v.verdict == "PASS")
+        } else {
+            row.patch_id
+                .as_deref()
+                .filter(|p| !p.is_empty())
+                .map(|p| work::find_pass_by_patch_id(self.conn, &c.id, p, true, None))
+                .transpose()?
+                .flatten()
+        };
         let repo =
             work::get_repo(self.conn, self.repo)?.ok_or(Error::Invalid("unknown repository"))?;
         let who = person_identity(Path::new(&repo.source_path), self.home);

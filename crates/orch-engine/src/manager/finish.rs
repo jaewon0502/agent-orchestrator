@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use orch_contract::{
-    Banner, DisplayText, JudgeDiversity, LandingStateKind, LandingTarget, MessageKey, MessageRef,
-    Scalar, TextOrigin, UxEventBody,
+    Banner, DisplayText, FolderKind, JudgeDiversity, LandingStateKind, LandingTarget, MessageKey,
+    MessageRef, Scalar, TextOrigin, UxEventBody,
 };
 use orch_store::work::RepoRow;
 use orch_store::{Connection, StoreError, Transaction, read, v4, work};
@@ -17,7 +17,7 @@ use super::engine::event;
 use super::landing::{self, FallbackReason, LandingError, LandingOutcome, LandingRequest};
 use crate::events::Level;
 use crate::human::handler::{count_dirty_files, judge_diversity};
-use crate::phase0::folder::FolderGuard;
+use crate::phase0::folder::{self, FolderGuard};
 use crate::policy::control::ControlConfig;
 use crate::uxview::briefing::refresh_landing;
 
@@ -31,6 +31,10 @@ pub(crate) struct Start {
     pub branch: String,
     /// The commit orch left on `branch`.
     landed: Option<String>,
+    /// Whether the repository is a folder that was empty at the start and filled up before the
+    /// Seed was put there (§25.3 step 6). It is still no repository: a landing that a person
+    /// confirms makes it one, and Auto leaves it to them.
+    pub filled_up: bool,
 }
 
 impl Start {
@@ -66,11 +70,18 @@ impl Start {
                 (branch, landed) = (free, None);
             }
         }
+        let filled_up = v4::get_repo_profile(conn, &repo.id)?
+            .is_some_and(|p| p.source_kind == FolderKind::Empty.as_str())
+            && matches!(
+                folder::inspect(&repo.source_path, guard).kind,
+                FolderKind::Empty | FolderKind::Plain
+            );
         Ok(Some(Self {
             goal_id: goal_id.to_owned(),
             repo,
             branch,
             landed,
+            filled_up,
         }))
     }
 
@@ -259,6 +270,11 @@ pub(super) fn judged_by_another(config: &ControlConfig) -> bool {
         judge_diversity(config),
         JudgeDiversity::CrossVendor | JudgeDiversity::SameVendorDiffModel
     )
+}
+
+/// Whether [`land_alone`] has a goal to land.
+pub(super) fn waits_in_auto(conn: &Connection, repo: &str) -> Result<bool, StoreError> {
+    Ok(!waiting_in_auto(conn, repo)?.is_empty())
 }
 
 /// Land the finished goals of `repo` that are in Auto where their design says (§24.3), and on a

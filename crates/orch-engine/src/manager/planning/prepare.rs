@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::JoinHandle;
+use std::time::Instant;
 
 use orch_contract::{
     ActionKind, Blueprint, DisplayText, FolderInfo, FolderKind, MessageKey, MessageRef,
@@ -19,6 +20,7 @@ use orch_store::{Connection, read, v4, work};
 use serde_json::json;
 
 use super::{Context, Goal, refused};
+use crate::estimate;
 use crate::manager::engine::{Error, Result};
 use crate::manager::undo::run_seed_check;
 use crate::phase0::drive;
@@ -42,6 +44,7 @@ pub(super) struct Preparation {
     news: Receiver<Steps>,
     steps: Steps,
     cancel: Arc<AtomicBool>,
+    began: Instant,
     thread: JoinHandle<Ended>,
 }
 
@@ -106,8 +109,8 @@ impl Preparation {
         now: f64,
     ) -> Result<(Option<Self>, bool)> {
         let s = &goal.session;
-        // The next commit on main is made from the main this one leaves.
-        if !work::get_committing(conn, Some(cx.repo))?.is_empty() {
+        // The next commit on main is made from the main this one, or an undo, leaves.
+        if cx.undoing || !work::get_committing(conn, Some(cx.repo))?.is_empty() {
             return Ok((None, false));
         }
         let Some(bp) = goal.blueprint.as_ref().filter(|b| b.confirmed.is_some()) else {
@@ -138,6 +141,7 @@ impl Preparation {
             news,
             steps: initial_steps(),
             cancel,
+            began: Instant::now(),
             thread,
         };
         Ok((Some(started), true))
@@ -164,12 +168,14 @@ impl Preparation {
                 steps: self.steps.clone(),
                 failed_detail: None,
                 log_tail: Vec::new(),
+                skipped_detail: None,
             })
     }
 
     /// Store what came of it.
     fn finish(mut self, conn: &mut Connection, now: f64) -> Result<()> {
         let _ = self.news();
+        let took = self.began.elapsed().as_secs_f64();
         let Ended { result, log } = self
             .thread
             .join()
@@ -189,6 +195,7 @@ impl Preparation {
                     }
                     Ok(())
                 })?;
+                estimate::record(conn, "prepare", None, None, took, now);
                 let progress = finished(outcome.progress);
                 session::update_prepare(conn, &self.goal_id, &progress, None, now)
                     .map_err(refused)?;
@@ -211,6 +218,7 @@ impl Preparation {
             steps: self.steps,
             failed_detail: Some(detail),
             log_tail,
+            skipped_detail: None,
         };
         let menu = drive::prepare_menu();
         session::update_prepare(conn, &self.goal_id, &progress, Some(&menu), now)
@@ -348,6 +356,7 @@ fn refuse_unchecked(conn: &mut Connection, goal_id: &str, now: f64) -> Result<()
             text_args: BTreeMap::new(),
         }),
         log_tail: Vec::new(),
+        skipped_detail: None,
     };
     let mut menu = drive::prepare_menu();
     menu.actions

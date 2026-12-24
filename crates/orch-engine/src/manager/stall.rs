@@ -137,7 +137,8 @@ impl Stall {
     /// an account's limit that is used up now has a reset ahead.
     pub(super) fn goes_on(&self, limit_ends: bool) -> bool {
         match self {
-            Self::Running | Self::Retry { .. } | Self::Next => true,
+            // The checks of an undo end by themselves.
+            Self::Running | Self::Retry { .. } | Self::UndoChecks | Self::Next => true,
             Self::NoRoute => limit_ends,
             // Room for a worker comes back, and main is tried again (§9.1).
             Self::Dispatch(why) => matches!(why.as_str(), "admission" | "merge_queue_stopped"),

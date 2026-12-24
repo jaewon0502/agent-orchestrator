@@ -239,8 +239,8 @@ fn a_slow_undo_is_accepted_at_once_and_the_manager_goes_on() -> Test {
         let (git, merged) = merged_goal(&paths, &mut db)?;
         let clock = StepClock(Cell::new(100.0));
         let mut measure = || {
-            let at = roomy()?;
-            Some(MacPoint { ts: 101.0, ..at })
+            let ts = 101.0;
+            Some(Point::Mac(MacPoint { ts, ..roomy_mac() }))
         };
         let mut resident = Resident::open(
             &paths,

@@ -405,10 +405,17 @@ impl Board {
                 .stop_file()
                 .as_ref()
                 .is_some_and(|file| file.symlink_metadata().is_ok());
+        let undo = !matches!(job, Job::Workspace { .. });
         let passed = if stopped {
             Err(Refusal::Stopped)
         } else {
-            checks.result()
+            // An undo works on the canonical repository, which may have been changed meanwhile.
+            checks.result().and_then(|()| {
+                match !undo || self.canonical_intact(conn, &repo_id, now).unwrap_or(false) {
+                    true => Ok(()),
+                    false => Err(Refusal::Changed),
+                }
+            })
         };
         let events = match job {
             Job::UndoLast {

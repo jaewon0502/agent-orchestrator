@@ -1528,15 +1528,15 @@ fn a_failed_run_is_weighed_by_the_pressure_the_machine_was_under() {
         let clock = Manual(Cell::new(Fixed.now()));
         let now = Cell::new('-');
         let mut measure = || {
-            Some(MacPoint {
+            Some(Point::Mac(MacPoint {
                 ts: clock.now(),
                 // Admission stops at this one, and nothing is shed yet.
                 compressor_ratio: (now.get() == 'm').then_some(0.75),
                 load1: Some(if now.get() == 'c' { 16. } else { 1. }),
                 ncpu: Some(8),
                 disk_free: Some(if now.get() == 'd' { 1 << 30 } else { 120 << 30 }),
-                ..available().unwrap()
-            })
+                ..roomy_mac()
+            }))
         };
         let pool = Script::default();
         let mut judge = Judges::default();
@@ -1785,11 +1785,11 @@ fn shedding_spares_the_first_milestone_and_the_busiest_worker() {
     let clock = Manual(Cell::new(Fixed.now()));
     let critical = Cell::new(false);
     let mut measure = || {
-        Some(MacPoint {
+        Some(Point::Mac(MacPoint {
             ts: clock.now(),
             pressure: if critical.get() { "critical" } else { "normal" }.into(),
-            ..available().unwrap()
-        })
+            ..roomy_mac()
+        }))
     };
     let pool = Script::default();
     let mut judge = Judges::default();

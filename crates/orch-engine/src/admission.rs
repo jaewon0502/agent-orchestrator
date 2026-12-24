@@ -166,14 +166,6 @@ pub struct MacPoint {
     pub vm_footprint: Option<i64>,
 }
 
-impl MacPoint {
-    /// §17.3: the load is past the one that stops admission.
-    #[must_use]
-    pub fn cpu_busy(&self) -> bool {
-        load_per_cpu(self.load1, self.ncpu, 0.0).is_some_and(|load| load >= LOAD_PER_CPU_ADMIT)
-    }
-}
-
 /// One Linux measurement as admission sees it (§17.2). `None`: not measured.
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct LinuxPoint {
@@ -220,6 +212,13 @@ impl Point {
             Self::Linux(p) => &mut p.ts,
         };
         *ts = ts.min(now);
+    }
+
+    /// §17.3: the load is past the one that stops admission.
+    #[must_use]
+    pub fn cpu_busy(&self) -> bool {
+        let (load1, ncpu, ..) = self.cpu();
+        load_per_cpu(load1, ncpu, 0.0).is_some_and(|load| load >= LOAD_PER_CPU_ADMIT)
     }
 
     fn cpu(&self) -> (Option<f64>, Option<i64>, Option<i64>, Option<i64>) {

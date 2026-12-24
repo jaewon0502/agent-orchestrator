@@ -7,7 +7,7 @@ use orch_contract::ids::Kind;
 use orch_contract::{
     ActionKind, ActionParams, ActionRequest, ActionResponse, ActionResult, ActionStatus,
     AnswerChoice, Expect, FolderInfo, LandingTarget, MessageKey, Milestone, PrepareStep, Scalar,
-    StepStatus, TodoKind,
+    StepStatus, TargetRef, TodoKind, UxEventBody,
 };
 
 use super::*;
@@ -184,8 +184,7 @@ impl Room {
     }
 
     fn python(&self, script: &str) -> Test {
-        fs::write(&self.python, format!("#!/bin/sh\n{script}\n"))?;
-        fs::set_permissions(&self.python, fs::Permissions::from_mode(0o755))?;
+        install(&self.python, &format!("#!/bin/sh\n{script}\n"));
         Ok(())
     }
 
@@ -1469,7 +1468,7 @@ fn a_result_lands_in_a_folder_that_filled_up_without_touching_its_files() -> Tes
         room.confirm();
         run_until_settled(&room, &script);
         let prepare = room.goal().session.prepare.ok_or("no preparation")?;
-        let why = prepare.failed_detail.ok_or("the person is not told")?;
+        let why = prepare.skipped_detail.ok_or("the person is not told")?;
         assert_eq!(why.key, MessageKey::PrepareDetailFolderNotEmpty);
         assert_eq!(fs::read_dir(&source)?.count(), 1);
 
@@ -1479,12 +1478,16 @@ fn a_result_lands_in_a_folder_that_filled_up_without_touching_its_files() -> Tes
         )?;
         let board = Board::new();
         let goal_id = room.goal.clone();
-        let land = ActionParams::LandingApply { goal_id, target };
-        let asked = room.send(&board, "l-1", None, land);
+        let land = ActionParams::LandingApply {
+            goal_id,
+            target,
+            branch: None,
+        };
+        let asked = room.send_to(&board, "l-1", None, land);
         let challenge_id = asked.challenge.ok_or("no confirmation")?.challenge_id;
         // Nothing is made before the person confirms.
         assert_eq!(fs::read_dir(&source)?.count(), 1);
-        let done = room.send(&board, "l-2", None, ActionParams::Confirm { challenge_id });
+        let done = room.send_to(&board, "l-2", None, ActionParams::Confirm { challenge_id });
         assert_eq!(done.status, ActionStatus::Done);
         // With files of the person's own there, main gets a branch as well.
         let branch = format!("orch/{}", room.goal);
@@ -1515,6 +1518,7 @@ fn nothing_lands_from_a_repository_that_nobody_accepted() -> Test {
     let land = ActionParams::LandingApply {
         goal_id: room.goal.clone(),
         target: LandingTarget::Branch,
+        branch: None,
     };
     let confirm = |asked: ActionResponse| -> Test<ActionParams> {
         let challenge_id = asked.challenge.ok_or("no confirmation")?.challenge_id;
@@ -1522,15 +1526,15 @@ fn nothing_lands_from_a_repository_that_nobody_accepted() -> Test {
     };
     let code = |r: ActionResponse| r.error.map(|e| e.code);
 
-    let asked = room.send(&board, "l-1", None, land.clone());
+    let asked = room.send_to(&board, "l-1", None, land.clone());
     let hooks = room.paths.root.join("repos/R1.git/hooks");
     fs::create_dir_all(&hooks)?;
     fs::write(hooks.join("post-checkout"), "#!/bin/sh\n")?;
-    let refused = room.send(&board, "l-2", None, confirm(asked)?);
+    let refused = room.send_to(&board, "l-2", None, confirm(asked)?);
     assert_eq!(code(refused).as_deref(), Some("conflict"));
     // The person finds the reason in the list, and is not asked to confirm in vain.
     assert!(crate::control::repository_changed(&room.db)?);
-    let refused = room.send(&board, "l-3", None, land.clone());
+    let refused = room.send_to(&board, "l-3", None, land.clone());
     assert_eq!(code(refused).as_deref(), Some("conflict"));
     assert!(!landed());
 
@@ -1538,9 +1542,44 @@ fn nothing_lands_from_a_repository_that_nobody_accepted() -> Test {
         crate::control::resume(tx, "all", None, 11.0)
             .map_err(|_| orch_store::StoreError::Invalid("resume"))
     })?;
-    let asked = room.send(&board, "l-4", None, land);
-    let done = room.send(&board, "l-5", None, confirm(asked)?);
+    let asked = room.send_to(&board, "l-4", None, land);
+    let done = room.send_to(&board, "l-5", None, confirm(asked)?);
     assert_eq!(done.status, ActionStatus::Done);
+    assert!(landed());
+    Ok(())
+}
+
+/// Auto looks at the repository right before it lands, as it does for a person's landing.
+#[test]
+fn auto_lands_nothing_from_a_repository_that_changed() -> Test {
+    let mut room = Room::new(ApprovalMode::ReviewImportant)?;
+    let script = Script::new(&[NO_QUESTIONS, &design("Notes"), &cards()]);
+    run_until_settled(&room, &script);
+    room.confirm();
+    run_until_settled(&room, &script);
+    let mut other = orch_store::open(room.paths.db())?;
+    let (source, branch) = (room.source()?, format!("orch/{}", room.goal));
+    let landed = || crate::phase0::folder::has_branch(&source, &branch);
+
+    let mut measure = || None;
+    let mut resident = open(&room, &mut measure, &script);
+    let hooks = room.paths.root.join("repos/R1.git/hooks");
+    fs::create_dir_all(&hooks)?;
+    fs::write(hooks.join("post-checkout"), "#!/bin/sh\n")?;
+    other.execute(
+        "UPDATE goals SET state = 'done', phase = 'briefing', approval_mode = 'auto', \
+         landing_target = 'branch' WHERE id = ?1",
+        [&room.goal],
+    )?;
+    settle(&mut resident);
+    assert!(crate::control::repository_changed(&other)?);
+    assert!(!landed());
+
+    orch_store::write(&mut other, |tx| {
+        crate::control::resume(tx, "all", None, 11.0)
+            .map_err(|_| orch_store::StoreError::Invalid("resume"))
+    })?;
+    settle(&mut resident);
     assert!(landed());
     Ok(())
 }
@@ -2399,10 +2438,10 @@ impl Room {
 
     /// Answer the goal's `row`.
     fn answer(&mut self, id: &str, row: TodoKind, params: ActionParams) -> ActionResponse {
-        self.send(&Board::new(), id, Some(row), params)
+        self.send_to(&Board::new(), id, Some(row), params)
     }
 
-    fn send(
+    fn send_to(
         &mut self,
         board: &Board,
         id: &str,
@@ -3420,7 +3459,8 @@ fn the_first_commit_of_a_goal_waits_for_the_checks_of_an_undo() -> Test {
     let mut planning = Planning::default();
     planning.connect(Box::new(script.clone()));
     for undoing in [true, false] {
-        for _ in 0..3 {
+        // The preparation runs on a thread of its own once it has started.
+        for turn in 0..2_000 {
             let cx = Context {
                 git: &git,
                 paths: &room.paths,
@@ -3433,6 +3473,11 @@ fn the_first_commit_of_a_goal_waits_for_the_checks_of_an_undo() -> Test {
                 facts: None,
             };
             planning.advance(&mut room.db, &cx)?;
+            planning.collect(&mut room.db, &cx)?;
+            if turn > 2 && !planning.busy() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(main_tree(&git).is_none(), undoing);
         assert_eq!(room.phase() == GoalPhase::Preparing, undoing);

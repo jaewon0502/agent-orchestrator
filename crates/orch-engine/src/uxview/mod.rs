@@ -30,7 +30,7 @@ use std::collections::BTreeSet;
 
 use orch_contract::{
     ApprovalMode, DisplayText, EngineState, JudgeDiversity, LeaseState, Locale, Modes, PlaceRow,
-    RunMode, TextOrigin,
+    RoleRouteView, RunMode, TextOrigin,
 };
 
 use crate::policy::schema::{LocaleSetting, Policy};

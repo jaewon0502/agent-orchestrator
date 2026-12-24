@@ -174,50 +174,12 @@ pub fn prepare_seed(
         ));
     }
     if req.source_kind == FolderKind::Git && has_default_branch(req)? {
-        let source_str = req
-            .source_repo
-            .to_str()
-            .ok_or(SeedError::Invalid("source_repo path is not valid UTF-8"))?;
-        let src_ref = format!("refs/heads/{}", req.default_branch);
-        if run_git(
+        import_source(
             req.canonical_repo,
-            false,
-            WHOLE_REPO,
-            &["fetch", "--no-tags", "-q", "--", source_str, &src_ref],
-        )
-        .is_none()
-        {
-            return Err(SeedError::GitFailed(
-                "fetch source default branch into canonical failed",
-            ));
-        }
-        let source_sha = rev_parse_commit(req.canonical_repo, "FETCH_HEAD")
-            .ok_or(SeedError::GitFailed("fetched source commit missing"))?;
-        match rev_parse_commit(req.canonical_repo, "refs/heads/main") {
-            None => move_main(
-                req.canonical_repo,
-                None,
-                &source_sha,
-                "initialize canonical main from source failed",
-            )?,
-            Some(existing_main) if existing_main == source_sha => {}
-            Some(existing_main) => {
-                if is_ancestor(req.canonical_repo, &source_sha, &existing_main)? {
-                    // Canonical already includes source (e.g. retrying after an earlier Seed commit).
-                } else if is_ancestor(req.canonical_repo, &existing_main, &source_sha)? {
-                    move_main(
-                        req.canonical_repo,
-                        Some(&existing_main),
-                        &source_sha,
-                        "fast-forward canonical main from source failed",
-                    )?;
-                } else {
-                    return Err(SeedError::GitFailed(
-                        "source default branch diverged from canonical main",
-                    ));
-                }
-            }
-        }
+            req.source_repo,
+            req.default_branch,
+            req.guard,
+        )?;
     }
     let initial_main = rev_parse_commit(req.canonical_repo, "refs/heads/main");
     progress.set(PrepareStep::Canonical, StepStatus::Ok)?;
@@ -455,9 +417,9 @@ pub fn prepare_seed(
         landed_empty_folder,
         progress: PrepareProgress {
             steps: progress.steps,
-            failed_detail: not_empty,
+            failed_detail: None,
             log_tail: Vec::new(),
-            skipped_detail: None,
+            skipped_detail: not_empty,
         },
     })
 }
@@ -687,49 +649,23 @@ pub(crate) fn import_source(
     let source_sha = rev_parse_commit(canonical, "FETCH_HEAD")
         .ok_or(SeedError::GitFailed("fetched source commit missing"))?;
     match rev_parse_commit(canonical, "refs/heads/main") {
-        None => {
-            if run_git(
-                canonical,
-                false,
-                PLUMBING,
-                &[
-                    "update-ref",
-                    "--no-deref",
-                    "refs/heads/main",
-                    &source_sha,
-                    ZERO_OID,
-                ],
-            )
-            .is_none()
-            {
-                return Err(SeedError::GitFailed(
-                    "initialize canonical main from source failed",
-                ));
-            }
-        }
+        None => move_main(
+            canonical,
+            None,
+            &source_sha,
+            "initialize canonical main from source failed",
+        )?,
         Some(existing_main) if existing_main == source_sha => {}
         Some(existing_main) => {
             if is_ancestor(canonical, &source_sha, &existing_main)? {
                 // Canonical already includes source (e.g. retrying after an earlier Seed commit).
             } else if is_ancestor(canonical, &existing_main, &source_sha)? {
-                if run_git(
+                move_main(
                     canonical,
-                    false,
-                    PLUMBING,
-                    &[
-                        "update-ref",
-                        "--no-deref",
-                        "refs/heads/main",
-                        &source_sha,
-                        &existing_main,
-                    ],
-                )
-                .is_none()
-                {
-                    return Err(SeedError::GitFailed(
-                        "fast-forward canonical main from source failed",
-                    ));
-                }
+                    Some(&existing_main),
+                    &source_sha,
+                    "fast-forward canonical main from source failed",
+                )?;
             } else {
                 return Err(SeedError::GitFailed(
                     "source default branch diverged from canonical main",
@@ -1134,7 +1070,7 @@ mod tests {
         assert!(!out.landed_empty_folder);
         let last = out.progress.steps.last().unwrap();
         assert_eq!(*last, (PrepareStep::FolderLand, StepStatus::Skipped));
-        let told = out.progress.failed_detail.unwrap();
+        let told = out.progress.skipped_detail.unwrap();
         assert_eq!(told.key, MessageKey::PrepareDetailFolderNotEmpty);
         assert_eq!(fs::read_dir(&source).unwrap().count(), 1);
 

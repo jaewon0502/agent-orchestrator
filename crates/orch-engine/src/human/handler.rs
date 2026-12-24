@@ -49,6 +49,9 @@ use orch_contract::{
 use orch_store::Connection;
 use serde_json::{Map, Value};
 
+mod accepted;
+
+use self::accepted::{Job, Task};
 use super::confirm::{Admit, Ask, ConfirmGate, Known, request_hash};
 use super::server::{EventSource, Handler, PeerContext};
 use super::wire::{ErrorCode, WireError};
@@ -62,9 +65,9 @@ use crate::hold_actions::{
     workspace_kv_key,
 };
 use crate::manager::apply::ApplyFailure;
+use crate::manager::finish::{self, End, Start};
 use crate::manager::landing::{
-    FallbackReason, LandingError, LandingOutcome, LandingRequest, first_commit_count,
-    land as run_landing, preview_commit_count as preview_landing_commit_count,
+    LandingError, first_commit_count, preview_commit_count as preview_landing_commit_count,
 };
 use crate::manager::undo::{
     RevertCheckScope, UndoError, UndoGoalOutcome, UndoGoalPlan, UndoLastOutcome, UndoLastPlan,
@@ -1299,10 +1302,19 @@ impl Board {
         if let Some(done) = self.phase0_action(conn, req, live, now) {
             return done.map(|r| (r, Vec::new()));
         }
+        if let ActionParams::BlueprintHold { goal_id } = &req.params {
+            return blueprint_hold_action(conn, req, goal_id);
+        }
+        if let ActionParams::LaunchHold {} = &req.params {
+            return launch_hold_action(conn, req);
+        }
         if !self.repository_intact(conn, req, now)? {
             return Ok((conflict_response(req), Vec::new()));
         }
-        if let ActionParams::LandingApply { goal_id, target } = &req.params {
+        if let ActionParams::LandingApply {
+            goal_id, target, ..
+        } = &req.params
+        {
             return self.landing_apply_action(conn, req, goal_id, *target, now);
         }
         if let Some(done) = self.undo_action(conn, req) {
@@ -1484,6 +1496,17 @@ impl Board {
             ActionParams::BlueprintRevise { text } => {
                 Some(blueprint_revise_action(conn, req, text, now))
             }
+            ActionParams::BlueprintExport {} => Some(blueprint_export_action(conn, req)),
+            ActionParams::BlueprintReplace {
+                base_version,
+                toml,
+                markdown,
+            } => Some(blueprint_replace_action(
+                conn,
+                req,
+                (*base_version, toml, markdown),
+                now,
+            )),
             ActionParams::BlueprintCancel {} => Some(self.blueprint_cancel_action(conn, req, now)),
             ActionParams::PrepareFixAuto {} => Some(phase0_step_action(
                 conn,
@@ -1888,32 +1911,10 @@ impl Board {
         let start = Start::of(conn, goal_id, &self.folder_guard)
             .map_err(drop)?
             .ok_or(())?;
-        let repo = orch_store::work::get_repo(conn, &goal.repo_id)
-            .map_err(drop)?
-            .ok_or(())?;
-        let existing_landings = orch_store::v4::list_landings(conn, goal_id).map_err(drop)?;
-        let branch_ref = format!("orch/{goal_id}");
-        let last_landed_branch_sha = existing_landings
-            .iter()
-            .rev()
-            .find(|row| {
-                matches!(row.state.as_str(), "landed" | "reverted")
-                    && row.branch == branch_ref
-                    && row.sha.is_some()
-            })
-            .and_then(|row| row.sha.as_deref());
-        let count = if self.filled_up(conn, &repo)? {
-            first_commit_count(Path::new(&repo.canonical_path))
+        let count = if start.filled_up {
+            first_commit_count(Path::new(&start.repo.canonical_path))
         } else {
-            preview_landing_commit_count(&LandingRequest {
-                goal_id,
-                canonical_repo: Path::new(&repo.canonical_path),
-                source_repo: Path::new(&repo.source_path),
-                default_branch: &repo.default_branch,
-                target,
-                last_landed_branch_sha,
-                guard: &self.folder_guard,
-            })
+            preview_landing_commit_count(&start.request(target, &self.folder_guard))
         };
         let Some(commits) = count.map(|n| i64::try_from(n).unwrap_or(i64::MAX)) else {
             return Ok(None);
@@ -1945,19 +1946,6 @@ impl Board {
         }
     }
 
-    /// Whether `repo` is a folder that was empty at the start and filled up before the Seed was
-    /// put there (§25.3 step 6). It is still no repository: landing makes it one.
-    fn filled_up(&self, conn: &Connection, repo: &orch_store::work::RepoRow) -> Result<bool, ()> {
-        let began_empty = orch_store::v4::get_repo_profile(conn, &repo.id)
-            .map_err(drop)?
-            .is_some_and(|p| p.source_kind == FolderKind::Empty.as_str());
-        Ok(began_empty
-            && matches!(
-                inspect_folder(&repo.source_path, &self.folder_guard).kind,
-                FolderKind::Empty | FolderKind::Plain
-            ))
-    }
-
     fn landing_apply_action(
         &self,
         conn: &mut Connection,
@@ -1973,94 +1961,22 @@ impl Board {
         let Some(start) = Start::of(conn, goal_id, guard).map_err(drop)? else {
             return Ok((not_found_response(req), Vec::new()));
         };
-        let (end, events) = finish::land(conn, &start, target, guard, now).map_err(drop)?;
+        let folder = Path::new(&start.repo.source_path);
+        let (end, events) =
+            if start.filled_up && !begin_repository(folder, &start.repo.default_branch) {
+                let why = LandingError::GitFailed("git init of the folder failed");
+                (End::Refused(why), Vec::new())
+            } else {
+                finish::land(conn, &start, target, guard, now).map_err(drop)?
+            };
         let rejected = |code: ErrorCode, key| {
             crate::control::rejected(req.request_id.clone(), code.as_str(), key)
         };
-        let existing_landings = orch_store::v4::list_landings(conn, goal_id).map_err(drop)?;
-        let branch_ref = format!("orch/{goal_id}");
-        let last_landed_branch_sha = existing_landings
-            .iter()
-            .rev()
-            .find(|row| {
-                matches!(row.state.as_str(), "landed" | "reverted")
-                    && row.branch == branch_ref
-                    && row.sha.is_some()
-            })
-            .and_then(|row| row.sha.as_deref());
-        let outcome = if self.filled_up(conn, &repo)?
-            && !begin_repository(Path::new(&repo.source_path), &repo.default_branch)
-        {
-            Err(LandingError::GitFailed("git init of the folder failed"))
-        } else {
-            run_landing(&LandingRequest {
-                goal_id,
-                canonical_repo: Path::new(&repo.canonical_path),
-                source_repo: Path::new(&repo.source_path),
-                default_branch: &repo.default_branch,
-                target,
-                last_landed_branch_sha,
-                guard: &self.folder_guard,
-            })
-        };
-        match outcome {
-            Ok(LandingOutcome::Landed { ref_name, sha, .. }) => {
-                let landing_seq = orch_store::write(conn, |tx| {
-                    orch_store::v4::insert_landing(
-                        tx,
-                        &orch_store::v4::NewLanding {
-                            goal_id,
-                            repo_id: &goal.repo_id,
-                            target: target.as_str(),
-                            branch: &ref_name,
-                            remote: None,
-                            sha: Some(&sha),
-                            state: "landed",
-                            undo_of_merge_id: None,
-                            now,
-                        },
-                    )?;
-                    orch_store::v4::set_goal_phase(tx, goal_id, "landed", now)?;
-                    let count: i64 = tx.query_row(
-                        "SELECT COUNT(*) FROM landings WHERE goal_id = ?1",
-                        [goal_id],
-                        |r| r.get(0),
-                    )?;
-                    Ok(count)
-                })
-                .map_err(drop)?;
-                let banner_msg = match target {
-                    LandingTarget::Main => MessageRef {
-                        key: MessageKey::BriefLandingDoneMain,
-                        args: BTreeMap::new(),
-                        text_args: BTreeMap::from([(
-                            "branch".to_owned(),
-                            DisplayText::new(&ref_name, TextOrigin::Engine),
-                        )]),
-                    },
-                    _ => MessageRef {
-                        key: MessageKey::BriefLandingDoneBranch,
-                        args: BTreeMap::from([("ref".to_owned(), Scalar::Str(ref_name))]),
-                        text_args: BTreeMap::new(),
-                    },
-                };
-                let events = vec![
-                    UxEventBody::Landing {
-                        goal_id: goal_id.to_owned(),
-                        landing_seq,
-                        target,
-                        state: LandingStateKind::Landed,
-                    },
-                    UxEventBody::Banner {
-                        banner: Banner {
-                            banner_id: format!("landing:{goal_id}"),
-                            kind: "landing".to_owned(),
-                            message: banner_msg,
-                            expires_at: None,
-                        },
-                    },
-                ];
-                Ok((crate::control::done(req.request_id.clone()), events))
+        let response = match end {
+            End::Landed => crate::control::done(req.request_id.clone()),
+            End::Refused(LandingError::UnsupportedTarget) => refused(req),
+            End::Refused(LandingError::InvalidGoalId | LandingError::InvalidDefaultBranch) => {
+                rejected(ErrorCode::BadRequest, MessageKey::ErrorBadRequest)
             }
             End::BranchMoved
             | End::Refused(LandingError::InvalidRepository(_) | LandingError::GitFailed(_)) => {
@@ -2081,13 +1997,17 @@ impl Board {
         let Some(repo_id) = Self::repository_of(conn, req)? else {
             return Ok(true);
         };
-        let Some(repo) = orch_store::work::get_repo(conn, &repo_id).map_err(drop)? else {
+        self.canonical_intact(conn, &repo_id, now)
+    }
+
+    fn canonical_intact(&self, conn: &mut Connection, repo_id: &str, now: f64) -> Result<bool, ()> {
+        let Some(repo) = orch_store::work::get_repo(conn, repo_id).map_err(drop)? else {
             return Ok(true);
         };
         let gitconfig = self.resolve_abs_state_root(conn)?.join("gitconfig");
         let git = Git::new(&gitconfig, GitOptions::default()).map_err(drop)?;
         let canonical = Canonical::new(git, Path::new(&repo.canonical_path));
-        crate::manager::repository_intact(conn, &canonical, &repo_id, now).map_err(drop)
+        crate::manager::repository_intact(conn, &canonical, repo_id, now).map_err(drop)
     }
 
     /// The repository whose `main` a landing or an undo uses, if the request names one.
@@ -2117,16 +2037,11 @@ impl Board {
         if let Some(rejection) = undo_preflight_rejection(conn, req)? {
             return Ok(Some(rejection));
         }
-        if self.undo_check.is_none() {
-            let Some(repo_id) = Self::repository_of(conn, req)? else {
-                return Ok(Some(refused(req)));
-            };
-            if load_configured_undo_checks(conn, &repo_id)
-                .map_err(drop)?
-                .is_none()
-            {
-                return Ok(Some(refused(req)));
-            }
+        let Some(repo_id) = Self::repository_of(conn, req)? else {
+            return Ok(Some(refused(req)));
+        };
+        if self.undo_checks(conn, &repo_id)?.is_none() {
+            return Ok(Some(refused(req)));
         }
         self.checks_refusal(conn, req, Some(&repo_id))
     }
@@ -2169,9 +2084,9 @@ impl Board {
         let guard = &self.folder_guard;
         match prepare_undo_last_merge(
             conn,
-            Path::new(&repo.canonical_path),
-            Some(Path::new(&repo.source_path)),
-            &self.folder_guard,
+            &canonical,
+            Some(&source),
+            guard,
             &goal_id,
             &expected_merge_id,
         ) {
