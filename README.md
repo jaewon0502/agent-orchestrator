@@ -151,7 +151,7 @@ cargo build --release --locked -p orch   # target/release/orch
 | 명령 | 하는 일 |
 |---|---|
 | `orch` | 폴더를 준비하고 관리 프로그램을 띄운 뒤 화면을 엽니다 |
-| `orch "하려는 일"` | 떠 있는 관리 프로그램에 새 목표를 넘깁니다 |
+| `orch "하려는 일"` | 새 목표로 넘길지 물어봅니다. `멈춰`, `L42 보류 풀어 줘`처럼 이미 있는 동작이면 그 동작과 대상을 보여 줍니다. `Enter`를 눌러야 실행합니다 |
 | `orch login agy\|codex [--home N \| --status]` | orch 전용 폴더에서 그 CLI의 로그인을 띄우거나, 로그인됐는지 알려 줍니다 |
 | `orch stop` | 화면을 거치지 않고 바로 전체 정지합니다 |
 | `orch status [--json]` | 지금 상태를 글이나 JSON으로 보여 줍니다 |
