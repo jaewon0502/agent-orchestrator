@@ -70,6 +70,7 @@ fn a_fix_that_was_not_taken_says_so_and_why_on_both_pages() {
         ("stopped", because(MessageKey::ErrorConflict)),
         ("git_error", because(MessageKey::PrepareDetailGitError)),
         ("internal", because(MessageKey::ErrorInternal)),
+        ("no_changes", " · 바뀐 파일 0개".to_owned()),
         // A later engine's reason: that it was refused is known, why is not.
         ("something_new", String::new()),
     ] {
