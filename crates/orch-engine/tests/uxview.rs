@@ -1093,3 +1093,52 @@ fn a_lost_login_is_one_row_for_each_cli() {
     assert_eq!((agy.level, agy.created_at), (Level::High, 20.0));
     assert_eq!(choices(agy, ActionKind::CliRecheck), ["agy"]);
 }
+
+#[test]
+fn a_stopped_cli_a_broken_baseline_and_a_refused_version_are_one_row_each() {
+    let db = db();
+    db.route_off("codex.a", "codex", "unexpected CLI behavior", 30.0);
+    db.route_off(
+        "codex.b",
+        "codex",
+        "unexpected CLI behavior (cli 1.0.0)",
+        20.0,
+    );
+    db.conn
+        .execute(
+            "INSERT INTO repos(id, source_path, canonical_path, default_branch, created_at) \
+             VALUES ('R1', '/other', '/other.git', 'main', 1.0)",
+            [],
+        )
+        .expect("repo");
+    db.conn
+        .execute(
+            "INSERT INTO kv(key, value, updated_at) VALUES (?1, ?2, 40.0)",
+            (
+                orch_engine::manager::stall::dispatch_block_key("R1"),
+                serde_json::json!("baseline_unusable").to_string(),
+            ),
+        )
+        .expect("block");
+    let mut f = facts();
+    // No route uses the last one.
+    f.refused_clis = vec![("claude".into(), 50.0), ("other".into(), 50.0)];
+    let st = uxview::snapshot(&db.conn, &f, NOW, &mut TodoVersions::new()).expect("snapshot");
+    assert_eq!(
+        ids(&st.todo.decide_now),
+        ["cli_stopped:codex", "baseline_blocked:R1"]
+    );
+    let stopped = item(&st, "cli_stopped:codex");
+    assert_eq!(stopped.created_at, 20.0);
+    assert_eq!(
+        choices(stopped, ActionKind::OfferingEnable),
+        ["codex.a", "codex.b"]
+    );
+    let baseline = item(&st, "baseline_blocked:R1");
+    assert_eq!(
+        baseline.target.as_ref().map(orch_contract::TargetRef::id),
+        Some("R1")
+    );
+    assert_eq!(ids(&st.todo.fyi), ["cli_refused:claude"]);
+    assert_eq!(choices(&st.todo.fyi[0], ActionKind::CliRecheck), ["claude"]);
+}

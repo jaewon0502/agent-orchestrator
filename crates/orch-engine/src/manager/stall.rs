@@ -24,6 +24,24 @@ pub fn dispatch_block_key(repo: &str) -> String {
     format!("repo:{repo}:dispatch_block")
 }
 
+/// The note of a repository whose own tests cannot run on its main branch.
+pub(super) const BASELINE_UNUSABLE: &str = "baseline_unusable";
+
+/// The repositories whose baseline cannot run, and since when.
+///
+/// # Errors
+/// A database failure.
+pub(crate) fn unusable_baselines(conn: &Connection) -> Result<Vec<(String, f64)>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT r.id, k.updated_at FROM repos r \
+         JOIN kv k ON k.key = 'repo:' || r.id || ':dispatch_block' WHERE k.value = ?1",
+    )?;
+    let rows = stmt.query_map([serde_json::json!(BASELINE_UNUSABLE).to_string()], |r| {
+        Ok((r.get(0)?, r.get(1)?))
+    })?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
 /// The `kv` key under which the manager keeps why this card alone could not go on.
 #[must_use]
 pub fn card_block_key(card: &str) -> String {

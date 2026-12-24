@@ -2066,7 +2066,7 @@ impl<'a, P: Pool> Resident<'a, P> {
                 }
                 if readiness == Readiness::Unusable {
                     self.baseline_retry = Some(self.clock.now() + 30.0);
-                    self.note_dispatch_block(Some("baseline_unusable"))?;
+                    self.note_dispatch_block(Some(stall::BASELINE_UNUSABLE))?;
                     return Ok(false);
                 }
                 self.baseline_retry = None;

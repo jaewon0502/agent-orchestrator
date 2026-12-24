@@ -427,7 +427,9 @@ pub(super) fn board(inputs: &Inputs<'_>) -> TodoBoard {
         add(proof_failed_row(bundle));
     }
     for item in &inputs.trouble {
-        add(item.clone());
+        if item.urgency == Urgency::DecideNow {
+            add(item.clone());
+        }
     }
     let mut decide_now: Vec<TodoItem> = rows.into_values().collect();
     // §26.4: the higher level first, then the older.
@@ -453,6 +455,11 @@ pub(super) fn board(inputs: &Inputs<'_>) -> TodoBoard {
     if let Some(skills) = inputs.pending_skills {
         let item = skills_confirm_row(skills);
         fyi_rows.entry(item.item_id.clone()).or_insert(item);
+    }
+    for item in &inputs.trouble {
+        if item.urgency == Urgency::Fyi {
+            fyi_rows.insert(item.item_id.clone(), item.clone());
+        }
     }
     let mut fyi: Vec<TodoItem> = fyi_rows.into_values().collect();
     fyi.sort_by(|a, b| {

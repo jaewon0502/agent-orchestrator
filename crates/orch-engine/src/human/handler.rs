@@ -813,6 +813,21 @@ impl Board {
         *lock(&self.detect) = Some(report);
     }
 
+    /// The CLIs the last look found in a version the manager does not run.
+    fn refused_clis(&self) -> Vec<(String, f64)> {
+        let detect = lock(&self.detect);
+        let Some(report) = detect.as_ref() else {
+            return Vec::new();
+        };
+        let refused = |c: &&CliDetect| c.version.is_some() && !c.tested;
+        report
+            .clis
+            .iter()
+            .filter(refused)
+            .map(|c| (c.harness.clone(), report.at))
+            .collect()
+    }
+
     /// Attach a CLI probe invoked by `ActionParams::CliRecheck`.
     #[must_use]
     pub fn with_cli_probe(
@@ -877,6 +892,10 @@ impl Board {
     ) -> Result<usize, SnapshotError> {
         // Taken before anything is read, so that a write made meanwhile shows next time.
         let written = Written::of(conn);
+        let facts = &EngineFacts {
+            refused_clis: self.refused_clis(),
+            ..facts.clone()
+        };
         let read;
         let mut view = None;
         let facts = match &self.control {
