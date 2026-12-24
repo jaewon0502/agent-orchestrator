@@ -2236,11 +2236,20 @@ impl Board {
                 (None, None) => Ok(false),
             },
         ) {
-            Ok(UndoLastOutcome::Undone {
-                revert_merge_id,
-                card_id,
-                ..
-            }) => {
+            // The merge is undone either way. A landed branch that must wait gets the revert from
+            // recovery, once the person has let go of it.
+            Ok(
+                UndoLastOutcome::Undone {
+                    revert_merge_id,
+                    card_id,
+                    ..
+                }
+                | UndoLastOutcome::LandingSyncFailed {
+                    revert_merge_id,
+                    card_id,
+                    ..
+                },
+            ) => {
                 let events = vec![UxEventBody::Undo {
                     goal_id: goal_id.clone(),
                     merge_id: revert_merge_id.clone(),
@@ -2291,9 +2300,7 @@ impl Board {
                     state: "conflict".to_owned(),
                 }],
             )),
-            Ok(
-                UndoLastOutcome::LandingBlocked { .. } | UndoLastOutcome::LandingSyncFailed { .. },
-            ) => Ok((conflict_response(req), Vec::new())),
+            Ok(UndoLastOutcome::LandingBlocked { .. }) => Ok((conflict_response(req), Vec::new())),
             Err(UndoError::Invalid(_)) => Ok((bad_request_response(req), Vec::new())),
             Err(UndoError::GitFailed(_)) => Ok((conflict_response(req), Vec::new())),
             Err(UndoError::Store(_) | UndoError::Io(_)) => Err(()),
