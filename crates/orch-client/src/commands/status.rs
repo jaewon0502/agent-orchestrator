@@ -8,7 +8,8 @@ use orch_contract::{
     StalledCard, StatusJson, StopState, TargetRef, TodoBrief, TodoKind, Urgency,
     ids::{self, Kind},
 };
-use orch_store::{Connection, read};
+use orch_store::{Connection, read, v4};
+use serde::de::DeserializeOwned;
 use std::{
     collections::{HashMap, HashSet},
     io,
@@ -142,32 +143,62 @@ fn checked<T, E>(result: Result<T, E>) -> Result<T, ClientError> {
     result.map_err(|_| invalid())
 }
 
-// V1-V3 persist the v4 goal states, counts and decisions, but no UX cursor,
+fn named<T: DeserializeOwned>(name: &str) -> Option<T> {
+    serde_json::from_value(name.into()).ok()
+}
+
+// The store holds the goal states, counts and decisions, but no UX cursor,
 // lease or live settings. Use the same initial modes as the foreground view.
 pub(super) fn offline(conn: &Connection, at: f64) -> Result<StatusJson, ClientError> {
     let mut goals = Vec::new();
+    let mut todo = Vec::new();
     let mut index = HashMap::new();
+    // Phases and playbooks came with version 4.
+    let mut metas = HashMap::new();
+    if checked(orch_store::user_version(conn))? >= 4 {
+        for meta in checked(v4::list_goal_v4_meta(conn, |_| true))? {
+            metas.insert(meta.goal_id.clone(), meta);
+        }
+    }
     for row in checked(read::list_goals(conn, None, None))? {
         checked(ids::parse_id(&row.id, Some(Kind::Goal)))?;
-        let phase = match row.state.as_str() {
-            "needs_cards" => GoalPhase::Planning,
-            "active" => GoalPhase::Running,
-            "done" => GoalPhase::Done,
-            "cancelled" => GoalPhase::Cancelled,
+        let meta = metas.get(&row.id);
+        let stored = meta.and_then(|m| named(&m.phase));
+        // As a live view reads them.
+        let phase = match (row.state.as_str(), stored) {
+            ("needs_cards", Some(GoalPhase::Intake)) => GoalPhase::Intake,
+            ("needs_cards", _) => GoalPhase::Planning,
+            ("active", stored) => stored.unwrap_or(GoalPhase::Running),
+            ("done", Some(p @ (GoalPhase::Briefing | GoalPhase::Landed | GoalPhase::SeedOnly))) => {
+                p
+            }
+            ("done", _) => GoalPhase::Done,
+            ("cancelled", _) => GoalPhase::Cancelled,
             _ => return Err(invalid()),
         };
+        // Whether a design or a plan waits for the person takes more than its phase to tell.
+        let waits = match phase {
+            GoalPhase::Questioning => Some(TodoKind::Phase0Waiting),
+            GoalPhase::PrepFailed => Some(TodoKind::PrepFailed),
+            _ => None,
+        };
+        if let Some(kind) = waits {
+            let target = checked(TargetRef::new(Kind::Goal, &row.id))?;
+            todo.push(decision(kind, &row.id, Some(target)));
+        }
         index.insert(row.id.clone(), goals.len());
         goals.push(GoalStatus {
             goal_id: row.id,
             phase,
-            playbook: PlaybookKind::Feature,
+            playbook: meta
+                .and_then(|m| named(m.playbook.as_deref()?))
+                .unwrap_or(PlaybookKind::Feature),
             cards_total: 0,
             cards_merged: 0,
             held: 0,
         });
     }
 
-    let mut todo = Vec::new();
     let mut held_lineages = HashSet::new();
     let mut held = 0;
     let mut judging = 0;
@@ -238,7 +269,7 @@ pub(super) fn offline(conn: &Connection, at: f64) -> Result<StatusJson, ClientEr
             since,
         });
     }
-    let paused = local::paused(conn)?;
+    let paused = local::pause_reason(conn)?;
     let day_start: f64 = checked(conn.query_row(
         "SELECT CAST(strftime('%s',?,'unixepoch','localtime','start of day','utc') AS REAL)",
         [at],
@@ -254,7 +285,8 @@ pub(super) fn offline(conn: &Connection, at: f64) -> Result<StatusJson, ClientEr
         [],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     ))?;
-    if paused && pause_event {
+    // What the loss of a screen paused goes on by itself with the next one (§26.6).
+    if paused == Some("human") && pause_event {
         todo.push(decision(TodoKind::ResumePause, "all", None));
     }
     Ok(StatusJson {
@@ -267,7 +299,7 @@ pub(super) fn offline(conn: &Connection, at: f64) -> Result<StatusJson, ClientEr
             heartbeat_age_s: None,
             lease: LeaseState::NotUsed,
             stops,
-            paused_reason: paused.then(|| "human".into()),
+            paused_reason: paused.map(Into::into),
         },
         modes: Modes {
             run_mode: RunMode::Foreground,

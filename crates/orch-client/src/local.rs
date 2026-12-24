@@ -362,6 +362,17 @@ pub(crate) fn paused(conn: &Connection) -> Result<bool, ClientError> {
     })
 }
 
+/// Why the queue is paused, as a live view names it: `lease_lost` once the screen was gone, else
+/// `human`. `None` when it is not.
+pub(crate) fn pause_reason(conn: &Connection) -> Result<Option<&'static str>, ClientError> {
+    if !paused(conn)? {
+        return Ok(None);
+    }
+    let value = inspect(read::kv_get(conn, "paused"))?;
+    let lost = value.is_some_and(|v| v["reason"] == "lease_lost");
+    Ok(Some(if lost { "lease_lost" } else { "human" }))
+}
+
 /// One card-scoped reading. A missing value retains the denominator without
 /// inventing a zero or showing the previous worker's reading.
 #[derive(Debug)]

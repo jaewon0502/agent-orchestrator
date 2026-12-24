@@ -182,6 +182,37 @@ fn a_changed_repository_is_a_stop_of_its_own_while_no_manager_runs() {
     assert!(s.todo.iter().any(|t| t.item_id == "resume_scope:R1"));
 }
 
+/// §22.4, §27.3: a goal that waits for its answers after its screen was gone.
+#[test]
+fn offline_status_reads_the_phase_the_playbook_and_the_reason_of_a_pause() {
+    let dir = installation();
+    let db = store(dir.path());
+    db.execute_batch(
+        r#"DELETE FROM stops;
+           UPDATE kv SET value = '{"since":3.0,"reason":"lease_lost"}' WHERE key = 'paused';
+           UPDATE goals SET phase = 'questioning', playbook = 'bugfix' WHERE id = 'G1';
+           UPDATE goals SET state = 'active', phase = 'prep_failed' WHERE id = 'G2';"#,
+    )
+    .unwrap();
+    let s = status(dir.path()).unwrap().status.unwrap();
+    assert_eq!(s.engine.paused_reason.as_deref(), Some("lease_lost"));
+    assert_eq!(s.goals[0].phase, GoalPhase::Questioning);
+    assert_eq!(s.goals[0].playbook, orch_contract::PlaybookKind::Bugfix);
+    assert_eq!(s.goals[1].phase, GoalPhase::PrepFailed);
+    let items: Vec<_> = s.todo.iter().map(|t| t.item_id.as_str()).collect();
+    assert_eq!(
+        items,
+        [
+            "phase0_waiting:G1",
+            "prep_failed:G2",
+            "unhold:L1",
+            "unhold:C00005"
+        ]
+    );
+    assert_eq!(s.todo[0].target.as_ref().unwrap().id, "G1");
+    assert_eq!(s.counters.waiting_human, 4);
+}
+
 #[test]
 fn offline_projection_is_read_only_and_counts_all_cards_but_one_decision_per_lineage() {
     let dir = installation();
