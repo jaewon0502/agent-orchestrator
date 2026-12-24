@@ -146,12 +146,13 @@ macOS와 Linux에서 작업자를 띄웁니다. 다만 Linux에서는 가짜 CLI
 cargo build --release --locked -p orch   # target/release/orch
 ```
 
-준비물은 git, 설치하고 로그인한 Claude Code, pytest가 있는 Python(예: 작업할 폴더의 `.venv`)입니다. 작업할 폴더에서 `orch`를 열면 찾은 것과 만들 것을 보여 주고, `Enter`를 눌러야 만듭니다. 폴더는 커밋이 있는 Git 저장소, 일반 폴더, 빈 폴더를 모두 받지만 한 번에 한 폴더만 맡습니다.
+준비물은 git, Claude Code·agy·Codex 가운데 하나 이상, pytest가 있는 Python(예: 작업할 폴더의 `.venv`)입니다. Claude Code는 평소 로그인을 그대로 쓰고, agy와 Codex는 첫 화면의 `l`이나 `orch login agy`, `orch login codex`로 orch 전용 폴더에 한 번 로그인합니다. 작업할 폴더에서 `orch`를 열면 찾은 것과 만들 것을 보여 주고, `Enter`를 눌러야 만듭니다. 폴더는 커밋이 있는 Git 저장소, 일반 폴더, 빈 폴더를 모두 받지만 한 번에 한 폴더만 맡습니다.
 
 | 명령 | 하는 일 |
 |---|---|
 | `orch` | 폴더를 준비하고 관리 프로그램을 띄운 뒤 화면을 엽니다 |
 | `orch "하려는 일"` | 떠 있는 관리 프로그램에 새 목표를 넘깁니다 |
+| `orch login agy\|codex [--home N \| --status]` | orch 전용 폴더에서 그 CLI의 로그인을 띄우거나, 로그인됐는지 알려 줍니다 |
 | `orch stop` | 화면을 거치지 않고 바로 전체 정지합니다 |
 | `orch status [--json]` | 지금 상태를 글이나 JSON으로 보여 줍니다 |
 | `orch doctor` | 이 컴퓨터의 준비 상태를 점검합니다 |

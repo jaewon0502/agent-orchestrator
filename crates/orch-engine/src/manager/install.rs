@@ -132,11 +132,12 @@ fn private_dir(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// The folder of one managed login (§6.3), kept from the turns of an agy home while this lives.
+/// The folder of one managed login (§6.3), kept from the turns that use it while this lives.
 #[derive(Debug)]
 pub struct LoginHome {
     pub path: PathBuf,
     _seat: Option<super::turn::Seat>,
+    _folder: Option<fs::File>,
 }
 
 /// Make the managed login folder `number` of `harness` when it is missing, open to its owner
@@ -151,13 +152,24 @@ pub fn login_home(paths: &StatePaths, harness: &str, number: u8) -> Result<Login
     }
     let path = paths.root.join(format!("{harness}-homes/{number}"));
     private_dir(&path)?;
-    let seat = if harness == "agy" {
-        let seat = super::turn::Seat::acquire(paths, number).map_err(|_| InstallError::Root)?;
-        Some(seat.ok_or(InstallError::LoginBusy)?)
+    // Each CLI's turns hold their home in their own way.
+    let (mut seat, mut folder) = (None, None);
+    if harness == "agy" {
+        let free = super::turn::Seat::acquire(paths, number).map_err(|_| InstallError::Root)?;
+        seat = Some(free.ok_or(InstallError::LoginBusy)?);
     } else {
-        None
-    };
-    Ok(LoginHome { path, _seat: seat })
+        let held = fs::File::open(&path).map_err(|_| InstallError::Root)?;
+        held.try_lock().map_err(|e| match e {
+            fs::TryLockError::WouldBlock => InstallError::LoginBusy,
+            fs::TryLockError::Error(_) => InstallError::Root,
+        })?;
+        folder = Some(held);
+    }
+    Ok(LoginHome {
+        path,
+        _seat: seat,
+        _folder: folder,
+    })
 }
 
 /// The CLIs the control files may name. Claude Code takes its tier names as model names; the
@@ -1148,17 +1160,19 @@ mod tests {
     fn a_login_home_is_private_and_not_taken_from_a_turn() -> Test {
         let p = place()?;
         prepare(&p.paths, &p.config).unwrap();
-        let held = login_home(&p.paths, "agy", 2).unwrap();
-        assert_eq!(held.path, p.paths.root.join("agy-homes/2"));
-        assert_eq!(held.path.metadata()?.permissions().mode() & 0o777, 0o700);
-        assert!(matches!(
-            login_home(&p.paths, "agy", 2),
-            Err(InstallError::LoginBusy)
-        ));
-        drop(held);
-        assert!(login_home(&p.paths, "agy", 2).is_ok());
-        let codex = login_home(&p.paths, "codex", 1).unwrap();
-        assert_eq!(runtime::codex_homes(&p.paths).unwrap(), [codex.path]);
+        for harness in ["agy", "codex"] {
+            let held = login_home(&p.paths, harness, 2).unwrap();
+            assert_eq!(held.path, p.paths.root.join(format!("{harness}-homes/2")));
+            assert_eq!(held.path.metadata()?.permissions().mode() & 0o777, 0o700);
+            assert!(matches!(
+                login_home(&p.paths, harness, 2),
+                Err(InstallError::LoginBusy)
+            ));
+            drop(held);
+            assert!(login_home(&p.paths, harness, 2).is_ok());
+        }
+        let codex = p.paths.root.join("codex-homes/2");
+        assert_eq!(runtime::codex_homes(&p.paths).unwrap(), [codex]);
         assert!(login_home(&p.paths, "agy", 9).is_err());
         Ok(())
     }
