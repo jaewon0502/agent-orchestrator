@@ -562,6 +562,7 @@ impl Screen<'_> {
                 "ui.operate.result.changed",
                 "ui.operate.offline",
                 "ui.operate.loading",
+                "ui.operate.result.late",
                 // A key pressed again before its input line opened counts as text.
                 "ui.operate.result.typed_ahead",
             ];
