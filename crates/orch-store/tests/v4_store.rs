@@ -521,6 +521,8 @@ fn attempts_cards_ledger_and_revert_merge_invariants() {
         .is_err()
     );
 
+    // An undo takes its merge out of the count, and is no merge itself.
+    assert_eq!(orch_store::read::merged_since(&conn, 100.0).unwrap(), 2);
     // Even if M4 lands as 'merged', build counts leave revert rows out and undo order is reverse.
     orch_store::write(&mut conn, |tx| {
         tx.execute(
@@ -530,6 +532,7 @@ fn attempts_cards_ledger_and_revert_merge_invariants() {
         Ok(())
     })
     .unwrap();
+    assert_eq!(orch_store::read::merged_since(&conn, 100.0).unwrap(), 1);
     assert_eq!(v4::count_build_merges(&conn, "G1").unwrap(), 2);
     assert_eq!(
         v4::list_landed_merges_for_undo(&conn, "G1").unwrap(),
