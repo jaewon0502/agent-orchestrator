@@ -1219,6 +1219,34 @@ fn a_change_that_is_hard_to_undo_waits_for_the_person_before_its_merge() {
     assert_eq!(home.calls(), CALLS);
 }
 
+/// A change the person put aside can be made by hand instead. What they made is asked about
+/// again, and the page shows that change and not the worker's.
+#[test]
+fn a_hard_to_undo_change_put_aside_is_fixed_by_hand_and_asked_about_as_it_is_now() {
+    let home = Home::new();
+    home.mark("drops-table");
+    let mut orch = home.running();
+    orch.until("the question", |p| has(p, "action.one_way_hold.label"));
+    orch.goes("x", "ui.operate.run.hold.one_way");
+    orch.goes("d", "action.hold_open_workspace.label");
+    let back = |p: &str| has(p, "ui.operate.edit.folder_closed");
+    orch.picks("action.hold_open_workspace.label", back);
+    let folder = fs::read_to_string(home.0.join("ran/edited")).unwrap();
+    let own = "db.execute(\"DELETE FROM notes\")\n";
+    fs::write(Path::new(folder.trim()).join("src/notes/add.py"), own).unwrap();
+    let asks = |p: &str| has(p, "ui.operate.keys.dialog");
+    orch.picks("action.hold_workspace_done.label", asks);
+    orch.press("\r");
+    home.until("the end of the hold", |s| s["goals"][0]["held"] == 0);
+    orch.until("the end of the checks", |p| has(p, "one_way.waiting"));
+    // The mark stayed with a card while the hold's row was gone.
+    orch.press("\u{1b}[A");
+    orch.press("\u{1b}[A");
+    orch.until("the question", |p| has(p, "action.one_way_hold.label"));
+    let page = orch.goes("d", "DELETE FROM notes");
+    assert!(!page.contains("DROP TABLE"), "{page}");
+}
+
 /// A person's own fix is checked while the screen waits. One that fails says why on the card's
 /// row, and the same folder can be handed in again.
 #[test]

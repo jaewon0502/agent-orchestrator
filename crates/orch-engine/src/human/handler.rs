@@ -5143,24 +5143,30 @@ fn query_diff(
             }
             let mut stmt = ro
                 .prepare(
-                    "SELECT id, base_sha FROM attempts \
-                     WHERE card_id = ?1 AND base_sha != '' \
+                    "SELECT id, base_sha, \
+                            iif(offering_id = 'human' AND outcome = 'succeeded', result_tree, NULL) \
+                     FROM attempts WHERE card_id = ?1 AND base_sha != '' \
                      ORDER BY started_at DESC, rowid DESC",
                 )
                 .map_err(|_| WireError::new(ErrorCode::Internal))?;
             let attempts = stmt
                 .query_map([card_id], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                    ))
                 })
                 .map_err(|_| WireError::new(ErrorCode::Internal))?;
             for item in attempts {
-                let (attempt_id, base_sha) =
+                let (attempt_id, base_sha, own_fix) =
                     item.map_err(|_| WireError::new(ErrorCode::Internal))?;
                 let Ok(checked) = check_attempt_id(&attempt_id) else {
                     continue;
                 };
-                let wip_ref = format!("{WIP_PREFIX}{checked}");
-                match diff_view(&repo_path, &base_sha, &wip_ref, path) {
+                // Only a worker's snapshot has a ref. A person's fix is the tree they handed in.
+                let head = own_fix.unwrap_or_else(|| format!("{WIP_PREFIX}{checked}"));
+                match diff_view(&repo_path, &base_sha, &head, path) {
                     Ok(view) => return Ok(view),
                     Err(DiffError::InvalidRevision(_)) => continue,
                     Err(err) => return Err(map_diff_error(err)),
