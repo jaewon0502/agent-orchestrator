@@ -1,12 +1,13 @@
 //! Lightweight live activity tracker for running cards (PORTING.md S5b 2-alpha, DESIGN.md §27.3).
 //!
-//! Maps normalized [`orch_harness::Event`] streams and engine-owned stages into bounded,
-//! secret-redacted [`ActivityLine`] snapshots with idle-time detection and tool-call counting.
+//! Maps normalized [`orch_harness::Event`] streams into bounded, secret-redacted
+//! [`ActivityLine`] snapshots with idle-time detection and tool-call counting. The stage of a
+//! card comes from its stored state instead (`uxview/stage.rs`).
 
 use std::collections::HashMap;
 
 use orch_contract::text::strip_terminal_controls;
-use orch_contract::{ActivityLine, ActivityVerb, DisplayText, MessageRef, TextOrigin};
+use orch_contract::{ActivityLine, ActivityVerb, DisplayText, TextOrigin};
 use orch_harness::{Event, EventBody, RateStatus, ToolUse};
 
 use crate::redact::redact;
@@ -348,7 +349,6 @@ struct CardActivity {
     last_at: f64,
     verb: ActivityVerb,
     object: Option<DisplayText>,
-    stage: Option<MessageRef>,
     tool_calls: i64,
 }
 
@@ -381,7 +381,6 @@ impl ActivityTracker {
                 last_at: at,
                 verb: ActivityVerb::Thinking,
                 object: None,
-                stage: None,
                 tool_calls: 0,
             },
         );
@@ -407,7 +406,6 @@ impl ActivityTracker {
                 last_at: at,
                 verb: ActivityVerb::Thinking,
                 object: None,
-                stage: None,
                 tool_calls: 0,
             });
         if entry.attempt_id.as_deref() != Some(attempt_id) {
@@ -418,7 +416,6 @@ impl ActivityTracker {
             EventBody::Init(_) | EventBody::Text(_) => {
                 entry.verb = ActivityVerb::Thinking;
                 entry.object = None;
-                entry.stage = None;
             }
             EventBody::ToolUse(tool) => {
                 let (verb, raw_obj) = classify_tool_use(tool);
@@ -430,13 +427,11 @@ impl ActivityTracker {
                         sanitize_object(raw)
                     }
                 });
-                entry.stage = None;
                 entry.tool_calls = entry.tool_calls.saturating_add(1);
             }
             EventBody::ToolResult(_) => {
                 entry.verb = ActivityVerb::Thinking;
                 entry.object = None;
-                entry.stage = None;
             }
             EventBody::RateLimit(rate) if rate.status == RateStatus::Rejected => {
                 entry.verb = ActivityVerb::WaitingLimit;
@@ -452,33 +447,6 @@ impl ActivityTracker {
             }
             _ => {}
         }
-    }
-
-    /// Record an engine-owned lifecycle stage (`Checking`, `Judging`, `Merging`, `WaitingEnv`,
-    /// `Proving`, `PremiseReview`) for `card_id`.
-    pub fn set_engine_stage(
-        &mut self,
-        card_id: impl Into<String>,
-        verb: ActivityVerb,
-        stage: Option<MessageRef>,
-        at: f64,
-    ) {
-        if !at.is_finite() {
-            return;
-        }
-        let key = card_id.into();
-        let entry = self.cards.entry(key).or_insert_with(|| CardActivity {
-            attempt_id: None,
-            last_at: at,
-            verb,
-            object: None,
-            stage: None,
-            tool_calls: 0,
-        });
-        entry.last_at = at.max(entry.last_at);
-        entry.verb = verb;
-        entry.object = None;
-        entry.stage = stage;
     }
 
     /// Clear tracked activity when a card leaves active execution.
@@ -515,7 +483,7 @@ impl ActivityTracker {
             at: entry.last_at,
             verb,
             object: entry.object.clone(),
-            stage: entry.stage.clone(),
+            stage: None,
             idle_s,
             tool_calls: entry.tool_calls,
         })
@@ -729,7 +697,7 @@ mod tests {
     }
 
     #[test]
-    fn tracks_rate_limit_retry_compaction_and_engine_stages() {
+    fn tracks_rate_limit_retry_and_compaction() {
         let mut tracker = ActivityTracker::new();
         tracker.start_attempt("C00002", "A2", NOW);
 
@@ -781,13 +749,6 @@ mod tests {
             tracker.snapshot_line("C00002", NOW + 6.0).unwrap().verb,
             ActivityVerb::Compacting
         );
-
-        // Engine stage (Judging) stays Judging even past IDLE_THRESHOLD_S.
-        tracker.set_engine_stage("C00002", ActivityVerb::Judging, None, NOW + 10.0);
-        let judging = tracker
-            .snapshot_line("C00002", NOW + 10.0 + (IDLE_THRESHOLD_S as f64) + 5.0)
-            .unwrap();
-        assert_eq!(judging.verb, ActivityVerb::Judging);
 
         tracker.finish_card("C00002");
         assert!(tracker.snapshot_line("C00002", NOW + 100.0).is_none());
