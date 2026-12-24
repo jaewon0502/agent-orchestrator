@@ -1781,6 +1781,7 @@ fn hold_diagnosis_and_all_seven_recovery_actions_over_real_unix_socket() {
             &diag4,
             ActionParams::HoldWorkspaceDone {
                 card_id: "C00004".into(),
+                note: None,
             },
         )
         .unwrap();
