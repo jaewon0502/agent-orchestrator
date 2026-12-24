@@ -585,47 +585,80 @@ pub fn set_ledger_role_tag(
     Ok(n > 0)
 }
 
-/// Sum `(tokens_in + tokens_out)` grouped by `ledger.role_tag` for a goal's attempts.
+/// Set the goal of a ledger row that has no attempt, such as a planning call. Returns `false`
+/// if the row does not exist.
+pub fn set_ledger_goal(
+    tx: &Transaction<'_>,
+    ledger_id: i64,
+    goal_id: &str,
+) -> Result<bool, StoreError> {
+    let n = tx.execute(
+        "UPDATE ledger SET goal_id = ? WHERE id = ?",
+        params![goal_id, ledger_id],
+    )?;
+    Ok(n > 0)
+}
+
+/// Sum `(tokens_in + tokens_out)` grouped by `ledger.role_tag` for a goal: its attempts, and
+/// the calls without an attempt that name it ([`set_ledger_goal`]).
 pub fn ledger_tokens_by_role(
     conn: &Connection,
     goal_id: &str,
 ) -> Result<BTreeMap<Option<String>, i64>, StoreError> {
+    let own = if crate::user_version(conn)? < 5 {
+        ""
+    } else {
+        "UNION ALL \
+         SELECT role_tag, tokens_in + tokens_out FROM ledger \
+         WHERE goal_id = ?1 AND attempt_id IS NULL"
+    };
     let rows = query_all(
         conn,
-        "SELECT l.role_tag, SUM(l.tokens_in + l.tokens_out) AS total \
-         FROM ledger l \
-         JOIN attempts a ON a.id = l.attempt_id \
-         JOIN cards c ON c.id = a.card_id \
-         WHERE c.goal_id = ? \
-         GROUP BY l.role_tag",
+        &format!(
+            "SELECT role_tag, SUM(tokens) AS total FROM ( \
+                 SELECT l.role_tag, l.tokens_in + l.tokens_out AS tokens \
+                 FROM ledger l \
+                 JOIN attempts a ON a.id = l.attempt_id \
+                 JOIN cards c ON c.id = a.card_id \
+                 WHERE c.goal_id = ?1 {own}) \
+             GROUP BY role_tag"
+        ),
         &[&goal_id],
         |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, i64>(1)?)),
     )?;
     Ok(rows.into_iter().collect())
 }
 
-/// [`ledger_tokens_by_role`] for many groups of cards at once: `(tokens_in + tokens_out)`
-/// summed by `ledger.role_tag` over the attempts of the cards `group_of_card` puts in each
-/// group. A card it puts in none, and an attempt or ledger row that names no attempt or
-/// card, counts nowhere; a group with no ledger row is left out.
+/// [`ledger_tokens_by_role`] for many groups at once: `(tokens_in + tokens_out)` summed by
+/// `ledger.role_tag` over the attempts of the cards `group_of_card` puts in each group and the
+/// calls without an attempt of the goals `group_of_goal` puts there. A card or goal in no
+/// group, and an attempt or ledger row that names nothing known, counts nowhere; a group with
+/// no ledger row is left out.
 ///
 /// Two table scans and a lookup in memory per row, in place of the per-goal join, which
 /// looks up an attempt and a card for every ledger row of every goal. Only the ledger rows
-/// of a group's cards are decoded, and one fails as it fails [`ledger_tokens_by_role`] of
+/// of a group are decoded, and one fails as it fails [`ledger_tokens_by_role`] of
 /// that group: a `role_tag` that is not text, a sum that is not an integer, or one past
 /// `i64`, with that query's own error.
 ///
 /// # Errors
-/// A database failure, or a ledger row of a group's card as above.
+/// A database failure, or a ledger row of a group as above.
 pub fn ledger_tokens_by_group_and_role<K: Clone + Eq + Hash>(
     conn: &Connection,
     group_of_card: impl Fn(&str) -> Option<K>,
+    group_of_goal: impl Fn(&str) -> Option<K>,
 ) -> Result<HashMap<K, BTreeMap<Option<String>, i64>>, StoreError> {
-    // Each attempt points at its group's slot, so a ledger row costs one lookup.
-    let mut slot_of_group: HashMap<K, usize> = HashMap::new();
     // A group's roles are few: a list searched in order, made a map once all rows are in.
     type RoleSums = Vec<(Option<String>, i64)>;
+    // Each attempt points at its group's slot, so a ledger row costs one lookup.
     let mut slots: Vec<(K, RoleSums)> = Vec::new();
+    let mut slot_of_group: HashMap<K, usize> = HashMap::new();
+    let mut slot_of = |slots: &mut Vec<(K, RoleSums)>, group: K| {
+        *slot_of_group.entry(group).or_insert_with_key(|group| {
+            slots.push((group.clone(), Vec::new()));
+            slots.len() - 1
+        })
+    };
     // `l.attempt_id = a.id` compares two text columns as stored: text matches text with the
     // same bytes, and a blob a blob.
     let mut text_attempts: HashMap<Vec<u8>, usize> = HashMap::new();
@@ -642,25 +675,31 @@ pub fn ledger_tokens_by_group_and_role<K: Clone + Eq + Hash>(
             ValueRef::Blob(_) => &mut blob_attempts,
             _ => continue,
         };
-        let slot = *slot_of_group.entry(group).or_insert_with_key(|group| {
-            slots.push((group.clone(), Vec::new()));
-            slots.len() - 1
-        });
+        let slot = slot_of(&mut slots, group);
         if let ValueRef::Text(id) | ValueRef::Blob(id) = row.get_ref(0)? {
             attempts.insert(id.to_vec(), slot);
         }
     }
     // Column names and order as the per-goal query's, so a row fails with its error.
-    let mut stmt =
-        conn.prepare("SELECT role_tag, tokens_in + tokens_out AS total, attempt_id FROM ledger")?;
+    let goal = if crate::user_version(conn)? < 5 {
+        "NULL"
+    } else {
+        "goal_id"
+    };
+    let mut stmt = conn.prepare(&format!(
+        "SELECT role_tag, tokens_in + tokens_out AS total, attempt_id, {goal} FROM ledger"
+    ))?;
     let mut rows = stmt.query([])?;
     while let Some(row) = rows.next()? {
         let slot = match row.get_ref(2)? {
-            ValueRef::Text(a) => text_attempts.get(a),
-            ValueRef::Blob(a) => blob_attempts.get(a),
+            ValueRef::Text(a) => text_attempts.get(a).copied(),
+            ValueRef::Blob(a) => blob_attempts.get(a).copied(),
+            ValueRef::Null => text_str(row.get_ref(3)?)
+                .and_then(&group_of_goal)
+                .map(|group| slot_of(&mut slots, group)),
             _ => None,
         };
-        let Some(&slot) = slot else {
+        let Some(slot) = slot else {
             continue;
         };
         // That query reads its group's `role_tag` as text or NULL; a value that read refuses

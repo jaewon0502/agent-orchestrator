@@ -10,6 +10,7 @@ use std::fs::{self, DirBuilder};
 use std::io;
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use orch_contract::{
     DetectReport, DoctorReport, FolderKind, JudgeDiversity, MessageKey, MessageRef, PersonalSkill,
@@ -602,7 +603,9 @@ pub fn add_to_control(dir: &Path, found: &Found) -> Result<Vec<&'static str>> {
 /// folder in it is one repository, else the folder itself. With it the default branch, unless
 /// it cannot be told, as on a detached `HEAD`.
 fn source_of(folder: &Path, guard: &FolderGuard) -> Result<(PathBuf, FolderKind, Option<String>)> {
-    let info = folder::inspect(folder.to_str().ok_or(InstallError::FolderRefused)?, guard);
+    // How many files changed does not matter here.
+    let named = folder.to_str().ok_or(InstallError::FolderRefused)?;
+    let info = folder::inspect_within(named, guard, Duration::ZERO);
     let real = folder
         .canonicalize()
         .map_err(|_| InstallError::FolderRefused)?;

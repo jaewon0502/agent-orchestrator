@@ -60,7 +60,7 @@ use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
     hash::{BuildHasher, RandomState},
-    io,
+    io, mem,
     ops::Range,
     path::{Path, PathBuf},
     sync::{
@@ -202,6 +202,8 @@ struct Fetch {
     answer: Option<Result<Found, ()>>,
     /// The connection the answer came from is gone.
     again: bool,
+    /// The newest answer came too late, so `answer` is the one before it.
+    late: bool,
 }
 
 struct Sent {
@@ -866,14 +868,18 @@ impl Operate {
         });
         let mut fetch = match old {
             Some(old) if fresh => old,
-            old => Fetch {
-                reply: Reply::start(watch, &want),
-                want,
-                base,
-                // The last answer stays readable, but nothing is sent until the next one.
-                answer: old.filter(|_| same).and_then(|f| f.answer),
-                again: false,
-            },
+            old => {
+                let old = old.filter(|_| same);
+                Fetch {
+                    reply: Reply::start(watch, &want),
+                    want,
+                    base,
+                    late: old.as_ref().is_some_and(|f| f.late),
+                    // The last answer stays readable, but nothing is sent until the next one.
+                    answer: old.and_then(|f| f.answer),
+                    again: false,
+                }
+            }
         };
         let got = match fetch.reply.as_ref().and_then(Reply::poll) {
             None => None,
@@ -883,12 +889,25 @@ impl Operate {
                 fetch.again = true;
                 None
             }
+            // It says nothing about the content, so the text typed about it stays too.
+            Some(Err(LinkError::Late)) if matches!(fetch.answer, Some(Ok(_))) => {
+                fetch.reply = None;
+                fetch.late = true;
+                self.notice.take_if(|n| n.text == T::Loading);
+                if self.notice.is_none() {
+                    self.tell(T::LoadFailed);
+                }
+                None
+            }
             Some(Err(_)) => Some(Err(())),
         };
         let mut changed = false;
         let mut name = None;
         if let Some(answer) = got {
             fetch.reply = None;
+            let late = mem::take(&mut fetch.late);
+            self.notice
+                .take_if(|n| n.text == T::Loading || late && n.text == T::LoadFailed);
             changed = fetch.answer.as_ref() != Some(&answer);
             self.fetch = Some(fetch);
             if changed {
@@ -1168,7 +1187,10 @@ impl Operate {
                                     q.question_id == *question_id && q.prompt.text == *prompt
                                 })
                         }
-                        Purpose::Blueprint => s.phase == Phase::Blueprint && s.blueprint.is_some(),
+                        Purpose::Blueprint => {
+                            s.phase == Phase::Blueprint
+                                && (s.blueprint.is_some() || self.design_failed(s))
+                        }
                         Purpose::Plan => matches!(s.phase, Phase::Planning | Phase::Launching),
                         Purpose::Goal | Purpose::Page { .. } => false,
                     }
@@ -1252,6 +1274,7 @@ impl Operate {
                 match error {
                     LinkError::ReadOnly => self.report(T::NoRights, about),
                     LinkError::InvalidAction => self.report(T::NotNow, about),
+                    LinkError::Late => self.report(T::Late, about),
                     LinkError::StaleSkills => self.report(T::Stale, about),
                     LinkError::NoConfirmation => self.report(T::Changed, about),
                     LinkError::Expired => self.report(T::Expired, about),
@@ -1742,6 +1765,9 @@ impl Operate {
             self.tell(T::NoRights);
             return false;
         }
+        if let Some(fetch) = self.fetch.as_mut().filter(|f| f.late) {
+            fetch.again = true;
+        }
         if self.looking() {
             self.tell(T::Loading);
             return false;
@@ -1945,13 +1971,17 @@ impl Operate {
         if let Some(goal) = self.goal.clone()
             && self.ready(now)
         {
-            self.draft.replace(Some(Draft {
-                goal,
-                purpose,
-                editor: Editor::default(),
-            }));
-            self.notice = None;
+            self.open_line(goal, purpose);
         }
+    }
+
+    fn open_line(&mut self, goal: String, purpose: Purpose) {
+        self.draft.replace(Some(Draft {
+            goal,
+            purpose,
+            editor: Editor::default(),
+        }));
+        self.notice = None;
     }
 
     fn ask(&mut self, title: T, params: P, now: Instant) {
@@ -1986,7 +2016,7 @@ impl Operate {
         let Some(s) = self.session() else {
             return self.act_on_page(code, now);
         };
-        if let (Phase::Blueprint, Char(key @ ('b' | 'l' | 'v'))) = (s.phase, code) {
+        if let (Phase::Blueprint, Char(key @ ('b' | 'l' | 'm' | 'v'))) = (s.phase, code) {
             return self.design_key(key, now);
         }
         match (s.phase, code) {
@@ -2090,7 +2120,7 @@ impl Operate {
                     self.send(P::LaunchHold {}, None, false, now);
                 }
             }
-            (Phase::Launching, Char('e')) => self.write(Purpose::Plan, now),
+            (Phase::Launching, Char('e')) => self.revise_plan(now),
             (Phase::Launching, Char('c')) => {
                 self.ask(T::AskSeedOnly, P::LaunchSeedOnly {}, now);
             }
@@ -2314,7 +2344,7 @@ impl Operate {
         }
         let asks = matches!(
             code,
-            KeyCode::Enter | KeyCode::Char('b' | 'c' | 'e' | 'k' | 'l')
+            KeyCode::Enter | KeyCode::Char('b' | 'c' | 'e' | 'k' | 'l' | 'm')
         );
         let last = self.hold_asked.take().filter(|(old, _)| *old == shown);
         let goal_id = shown.goal_id.clone();
@@ -2416,11 +2446,10 @@ impl Operate {
                 if given.is_some_and(|given| given.trim() == text) {
                     return self.tell(T::EditFirst);
                 }
-                let request = self
-                    .page()
-                    .and_then(|(m, view)| (m.write)(&view, &id, text));
+                let request = self.page().map(|(m, view)| (m.write)(&view, &id, text));
                 return match request {
-                    Some(request) => self.submit_request(request, true, now),
+                    Some(Ok(request)) => self.submit_request(request, true, now),
+                    Some(Err(why)) => self.tell(why),
                     None => self.tell(T::NotNow),
                 };
             }

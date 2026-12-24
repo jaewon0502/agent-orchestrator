@@ -1,5 +1,5 @@
 {
-  "about": "Home while a card goes through its gates, with what the engine knows at each step: C00013 is checked (stage.check_progress), proves itself, is judged (stage.judge_progress), is checked once more on the way into main and merges; its change turned out larger than planned, so the row says from which size to which and why. The goal's own stage then counts the M1 proofs before the preview is up. Goal and card rows carry an estimate range from history, a places event brings the row of a full machine to a connected screen, the query events lists the log, and goal_cancel gives the rest of the goal up after an ordinary Enter: what merged stays (DESIGN.md §26.2, §27.3, §27.5 goal_cancel, §27.6 places, §27.10 EventPage, §27.12).",
+  "about": "Home while a card goes through its gates, with what the engine knows at each step: C00013 is checked (stage.check_progress), proves itself, is judged (stage.judge_progress), is checked once more on the way into main and merges; its change turned out larger than planned, so the row says from which size to which and why. The goal's own stage then counts the M1 proofs before the preview is up. Goal and card rows carry an estimate range from history, a places event brings the row of a full machine to a connected screen, the query events lists the log, goal_set_approval_mode asks before Auto and says what Auto does by itself (`confirm.goal_set_auto`), and goal_cancel gives the rest of the goal up after an ordinary Enter: what merged stays (DESIGN.md §26.2, §27.3, §27.5 goal_cancel, §27.6 places, §27.10 EventPage, §27.12).",
   "snapshot": {
     "contract_version": "current",
     "run_id": "run-1",
@@ -2504,6 +2504,109 @@
   "responses": [
     {
       "match": {
+        "action": "goal_set_approval_mode",
+        "params": {
+          "goal_id": "G1",
+          "mode": "auto"
+        }
+      },
+      "response": {
+        "request_id": "",
+        "status": "needs_confirm",
+        "challenge": {
+          "challenge_id": "ch-auto-1",
+          "op": "goal_set_approval_mode",
+          "op_label": {
+            "key": "confirm.goal_set_auto",
+            "args": {
+              "goal_id": "G1"
+            },
+            "text_args": {}
+          },
+          "human_only": false,
+          "expires_at": 1765400202.0
+        }
+      }
+    },
+    {
+      "match": {
+        "action": "confirm",
+        "params": {
+          "challenge_id": "ch-auto-1"
+        }
+      },
+      "response": {
+        "request_id": "",
+        "status": "done"
+      },
+      "events": [
+        {
+          "kind": "goal_upsert",
+          "goal": {
+            "goal_id": "G1",
+            "repo_id": "R1",
+            "title": {
+              "text": "주말 해커톤용 동네 맛집 지도 데모",
+              "origin": "human",
+              "tainted": false,
+              "truncated": false
+            },
+            "phase": "running",
+            "approval_mode": "auto",
+            "metric_scoring": null,
+            "landing_target": "branch",
+            "form": "web_app",
+            "playbook": "prototype",
+            "verify_share": {
+              "target": 0.7,
+              "actual": 0.64
+            },
+            "milestones": [
+              {
+                "milestone": "M1",
+                "total": 4,
+                "merged": 4,
+                "running": 0,
+                "held": 0
+              },
+              {
+                "milestone": "M2",
+                "total": 2,
+                "merged": 0,
+                "running": 1,
+                "held": 0
+              },
+              {
+                "milestone": "M3",
+                "total": 1,
+                "merged": 0,
+                "running": 0,
+                "held": 0
+              }
+            ],
+            "cards_total": 7,
+            "cards_merged": 4,
+            "started_at": 1765394600.0,
+            "updated_at": 1765400082.0,
+            "interrupted": false,
+            "preview_ready": false,
+            "briefing_id": null,
+            "eta": {
+              "stage": "run",
+              "elapsed_s": 5460,
+              "min_s": 1800,
+              "max_s": 5400,
+              "tier": null,
+              "provisional": false,
+              "overrun_reason": null,
+              "from_history": true
+            }
+          }
+        }
+      ]
+    },
+    {
+      "match": {
         "action": "goal_cancel",
         "params": {
           "goal_id": "G1"
@@ -2659,7 +2762,7 @@
               "truncated": false
             },
             "phase": "cancelled",
-            "approval_mode": "review_important",
+            "approval_mode": "auto",
             "metric_scoring": null,
             "landing_target": "branch",
             "form": "web_app",

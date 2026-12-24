@@ -19,7 +19,7 @@ use std::fs;
 use std::os::unix::ffi::OsStringExt as _;
 use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
 use std::path::{Component, Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use orch_contract::{FolderInfo, FolderKind};
 
@@ -214,6 +214,9 @@ fn refused(path_display: String) -> FolderInfo {
     }
 }
 
+/// A screen waits two seconds for a query (`orch-client`), the way there and back included.
+const ANSWER_WITHIN: Duration = Duration::from_millis(1500);
+
 /// Inspect `raw_path` and classify it for Phase 0 (`ux_query("folder", {path})`).
 ///
 /// Relative paths, paths containing NUL bytes, non-directories, directories owned by another
@@ -221,6 +224,22 @@ fn refused(path_display: String) -> FolderInfo {
 /// [`FolderKind::Refused`].
 #[must_use]
 pub fn inspect(raw_path: &str, guard: &FolderGuard) -> FolderInfo {
+    inspect_within(raw_path, guard, git::STATUS.timeout)
+}
+
+/// [`inspect`] for somebody who waits for the answer: the changed files of a large work tree
+/// stay unknown when they are not counted by then.
+pub(crate) fn inspect_soon(raw_path: &str, guard: &FolderGuard) -> FolderInfo {
+    inspect_within(raw_path, guard, ANSWER_WITHIN)
+}
+
+/// [`inspect`], with the changed files counted only until `count_within` after it began.
+pub(crate) fn inspect_within(
+    raw_path: &str,
+    guard: &FolderGuard,
+    count_within: Duration,
+) -> FolderInfo {
+    let began = Instant::now();
     if raw_path.trim().is_empty() || raw_path.contains('\0') {
         return refused(sanitize_display(raw_path));
     }
@@ -252,8 +271,14 @@ pub fn inspect(raw_path: &str, guard: &FolderGuard) -> FolderInfo {
             return refused(display);
         }
         let default_branch = git_default_branch(&canon);
-        let dirty_files = git_dirty_files(&canon, git::STATUS, guard.home.as_deref());
         let (manifests, languages) = scan_project(&canon);
+        let limits = Limits {
+            timeout: count_within.saturating_sub(began.elapsed()),
+            ..git::STATUS
+        };
+        let dirty_files = (!limits.timeout.is_zero())
+            .then(|| git_dirty_files(&canon, limits, guard.home.as_deref()))
+            .flatten();
         return FolderInfo {
             path_display: display,
             kind: FolderKind::Git,
@@ -1302,7 +1327,6 @@ mod tests {
     use crate::test_program::install;
     use std::os::unix::fs::symlink;
     use std::process::Command;
-    use std::time::{Duration, Instant};
 
     fn run_git(dir: &Path, args: &[&str]) {
         let out = git::run(
@@ -1593,6 +1617,23 @@ mod tests {
             other_head_before
         );
         assert_eq!(fs::read(&index_path).unwrap(), before);
+    }
+
+    #[test]
+    fn a_folder_is_known_before_its_changed_files_are_counted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        committed_repo(&repo, &[("old.txt", "x")]);
+        fs::write(repo.join("new.txt"), "x").unwrap();
+        let (path, guard) = (repo.to_str().unwrap(), guard_in(tmp.path()));
+        let counted = inspect(path, &guard);
+        assert_eq!(counted.dirty_files, Some(1), "{counted:?}");
+        let in_time = inspect_within(path, &guard, Duration::ZERO);
+        let unknown = FolderInfo {
+            dirty_files: None,
+            ..counted
+        };
+        assert_eq!(in_time, unknown);
     }
 
     #[test]

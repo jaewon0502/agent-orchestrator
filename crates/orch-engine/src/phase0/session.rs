@@ -1474,6 +1474,9 @@ pub fn load_session(
         return Ok(None);
     };
     session.waiting = drive::waiting(conn, goal_id, session.phase)?.map(|wait| wait.shown());
+    if session.phase == GoalPhase::Blueprint && drive::empty_form(conn, goal_id)?.is_some() {
+        session.failure = Some(drive::design_menu());
+    }
     Ok(Some(session))
 }
 

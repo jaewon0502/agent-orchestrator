@@ -4,13 +4,14 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 
+use orch_contract::ids::Kind;
 use orch_contract::{
     ActivityLine, ActivityVerb, ArtifactForm, AttemptMode, BriefingScope, CONTRACT_VERSION,
     CardRow, CardState, CommanderState, CommanderView, ConfirmInfo, Counters, DisplayText,
     EngineHealth, EngineState, GoalPhase, GoalRow, HoldBrief, HoldKind, JudgeDiversity,
     LandingTarget, LeaseState, MessageRef, Milestone, MilestoneRow, OrchestrationView,
-    Phase0Session, PlaybookKind, PremiseReport, RecoveryBanner, RunMode, Snapshot, StopState,
-    TextOrigin, VerifyShare,
+    Phase0Session, PlaybookKind, PremiseReport, RecoveryBanner, RunMode, Scalar, Snapshot,
+    StopState, TextOrigin, VerifyShare,
 };
 use orch_store::read::{self, AttemptRow, LineageRow, StopRow};
 use orch_store::{Connection, StoreError, notices, v4, work};
@@ -22,6 +23,7 @@ use super::todo::{self, HoldRow, Inputs};
 use super::{
     EngineFacts, TodoVersions, cut, day_start, diagnosis, shown, stage, verify_share_actual,
 };
+use crate::activity::MAX_OBJECT_BYTES;
 use crate::control::PAUSE_KV_KEY;
 use crate::hold_actions::workspace_refusal;
 use crate::human::wire::MAX_MESSAGE_BYTES;
@@ -39,6 +41,12 @@ const MAX_SNAPSHOT_BYTES: usize = MAX_MESSAGE_BYTES - WIRE_ENVELOPE_MAX;
 /// and each `TodoItem.version` so bumping `seq` or stamping versions never invalidates the wire
 /// budget or causes a feed snapshot to diverge from a freshly built snapshot.
 const MAX_I64_DIGITS: usize = 20;
+
+/// The most JSON one [`ActivityLine`] of a worker takes: its object, every byte escaped, and
+/// the rest of the line.
+const LIVE_LINE_MAX: usize = 2 * MAX_OBJECT_BYTES + 200;
+/// Room for the banners [`super::Feed::emit`] shows until they expire.
+const LIVE_BANNERS_ROOM: usize = 8 * 1024;
 
 /// Why a snapshot could not be built for the wire.
 #[derive(Debug)]
@@ -87,22 +95,36 @@ impl From<StoreError> for SnapshotError {
 ///
 /// # Errors
 /// A database failure, a stored JSON value that does not parse, or [`SnapshotError::TooLarge`]
-/// if the snapshot cannot fit inside [`MAX_MESSAGE_BYTES`] even with every `DisplayText` empty.
+/// if the snapshot cannot fit inside [`MAX_MESSAGE_BYTES`] even with every `DisplayText` empty
+/// and without the finished goals nothing else is about.
 pub fn snapshot(
     conn: &Connection,
     facts: &EngineFacts,
     now: f64,
     versions: &mut TodoVersions,
 ) -> Result<Snapshot, SnapshotError> {
-    with_stalls(conn, facts, now, versions, &HashMap::new())
+    let snap = with_stalls(conn, facts, now, &HashMap::new())?;
+    finished(conn, snap, MAX_SNAPSHOT_BYTES, versions)
 }
 
-/// [`snapshot`], with the to-do rows of the cards that wait for a person's word in `stalls`.
+/// `snap` in at most `limit` bytes, its to-do rows with their versions.
+fn finished(
+    conn: &Connection,
+    mut snap: Snapshot,
+    limit: usize,
+    versions: &mut TodoVersions,
+) -> Result<Snapshot, SnapshotError> {
+    fit(&mut snap, limit)?;
+    todo::stamp_board(conn, &mut snap.todo, versions)?;
+    Ok(snap)
+}
+
+/// [`snapshot`] of any size and without versions, with the to-do rows of the cards that wait
+/// for a person's word in `stalls`.
 fn with_stalls(
     conn: &Connection,
     facts: &EngineFacts,
     now: f64,
-    versions: &mut TodoVersions,
     stalls: &HashMap<String, Stalled>,
 ) -> Result<Snapshot, SnapshotError> {
     let stops = read::active_stops(conn)?;
@@ -129,7 +151,7 @@ fn with_stalls(
         .collect();
     let snap_briefings = super::briefing::load_snapshot_briefings(conn)?;
     // Every goal this program can read: §27.1 bounds only the cards, and no event removes a goal
-    // (§27.6), so a goal a snapshot has stays in every later one.
+    // (§27.6), so a goal a snapshot has stays in every later one. Only [`fit`] leaves some out.
     let readable: Vec<(&read::GoalRow, GoalState)> = goals
         .iter()
         .filter_map(|g| Some((g, GoalState::parse(&g.state)?)))
@@ -151,9 +173,11 @@ fn with_stalls(
             .collect();
         GoalV4Facts {
             meta: v4::list_goal_v4_meta(conn, |g| readable_ids.contains(g))?,
-            tokens: v4::ledger_tokens_by_group_and_role(conn, |card| {
-                card_goals.get(card).copied()
-            })?,
+            tokens: v4::ledger_tokens_by_group_and_role(
+                conn,
+                |card| card_goals.get(card).copied(),
+                |goal| readable_ids.get(goal).copied(),
+            )?,
             m1_proofs: v4::latest_goal_bundle_counts(conn, "M1", |g| readable_ids.contains(g))?,
         }
     } else {
@@ -404,7 +428,7 @@ fn with_stalls(
     } else {
         None
     };
-    let mut snap = Snapshot {
+    Ok(Snapshot {
         contract_version: CONTRACT_VERSION.to_owned(),
         run_id: facts.run_id.clone(),
         seq: facts.seq,
@@ -422,10 +446,7 @@ fn with_stalls(
         recovery,
         banners: super::briefing::unread_banners(&snap_briefings.unread),
         unread_briefings: super::briefing::unread_count(&snap_briefings.unread),
-    };
-    fit_wire_limit(&mut snap)?;
-    todo::stamp_board(conn, &mut snap.todo, versions)?;
-    Ok(snap)
+    })
 }
 
 /// A card row whose state and kind this program knows. A row a newer program wrote with a
@@ -844,7 +865,8 @@ fn holds<'a>(
 
 /// [`snapshot`] as the screens get it: a running card carries the model at work, each other
 /// unfinished one why it does not move ([`crate::manager::stall`]) as its activity, the code
-/// as the object, and the orchestration view is filled.
+/// as the object, and the orchestration view is filled. It leaves room for what the feed adds
+/// to it before the next one: a line for each running card, and banners.
 ///
 /// # Errors
 /// As [`snapshot`].
@@ -855,7 +877,7 @@ pub fn explained(
     versions: &mut TodoVersions,
 ) -> Result<Snapshot, SnapshotError> {
     let stalls = stall::stalls(conn, now)?;
-    let mut snap = with_stalls(conn, facts, now, versions, &stalls)?;
+    let mut snap = with_stalls(conn, facts, now, &stalls)?;
     let routes = Routes::load(conn)?;
     snap.orchestration = build_orchestration_view(conn, facts, &routes, now)?;
     for card in snap.cards.iter_mut().filter(|c| c.attempt_id.is_some()) {
@@ -911,8 +933,10 @@ pub fn explained(
             tool_calls: 0,
         });
     }
-    fit_wire_limit(&mut snap)?;
-    Ok(snap)
+    let running = snap.cards.iter().filter(|c| c.attempt_id.is_some()).count();
+    let live = LIVE_BANNERS_ROOM + running * LIVE_LINE_MAX;
+    let limit = MAX_SNAPSHOT_BYTES.saturating_sub(live);
+    finished(conn, snap, limit, versions)
 }
 
 /// The progress of each milestone of every goal (§27.3 `MilestoneRow`), by goal. A milestone
@@ -1022,24 +1046,73 @@ fn effective_len(snap: &Snapshot) -> Result<usize, SnapshotError> {
     Ok(bytes + seq_slack + version_slack)
 }
 
+/// Make `snap` fit in `limit` bytes. When emptied texts are not enough ([`fit_wire_limit`]),
+/// finished goals are left out: the newest of them stay, as far as a fixed share of the wire
+/// limit goes, and so do those a card or a to-do row is about. The share does not depend on
+/// `limit` or on the rest of the snapshot, so that the same goals stay while cards come and go.
+fn fit(snap: &mut Snapshot, limit: usize) -> Result<(), SnapshotError> {
+    let whole = fit_wire_limit(snap, limit);
+    if !matches!(whole, Err(SnapshotError::TooLarge { .. })) {
+        return whole;
+    }
+    let mut about: HashSet<&str> = snap.cards.iter().map(|c| c.goal_id.as_str()).collect();
+    for item in snap.todo.decide_now.iter().chain(&snap.todo.fyi) {
+        if let Some(target) = item.target.as_ref().filter(|t| t.kind() == Kind::Goal) {
+            about.insert(target.id());
+        }
+        if let Some(Scalar::Str(goal)) = item.title.args.get("goal_id") {
+            about.insert(goal);
+        }
+    }
+    let mut old: Vec<&GoalRow> = snap
+        .goals
+        .iter()
+        .filter(|g| {
+            let over = matches!(
+                g.phase,
+                GoalPhase::Landed | GoalPhase::Done | GoalPhase::Cancelled
+            );
+            over && !about.contains(g.goal_id.as_str())
+        })
+        .rev()
+        .collect();
+    old.sort_by(|a, b| b.updated_at.total_cmp(&a.updated_at));
+    // Each with the bytes of the goals up to it.
+    let mut bytes = 0;
+    let old: HashMap<String, usize> = old
+        .into_iter()
+        .map(|g| {
+            bytes += serde_json::to_vec(g).map_or(limit, |json| json.len() + 1);
+            (g.goal_id.clone(), bytes)
+        })
+        .collect();
+    let mut fitted = whole;
+    let most = MAX_SNAPSHOT_BYTES / 2;
+    for share in [most, most / 2, most / 4, 0] {
+        snap.goals
+            .retain(|g| old.get(&g.goal_id).is_none_or(|upto| *upto <= share));
+        fitted = fit_wire_limit(snap, limit);
+        if !matches!(fitted, Err(SnapshotError::TooLarge { .. })) {
+            break;
+        }
+    }
+    fitted
+}
+
 /// Trim long `DisplayText` values evenly (at UTF-8 char boundaries, marking `truncated = true`)
-/// so the snapshot fits inside [`MAX_MESSAGE_BYTES`] together with the `wire::ok_line` envelope
-/// while keeping every goal id (§27.1). Reserves worst-case `i64` widths for `seq` and every
-/// `TodoItem.version` so later sequence growth and version stamping never exceed the wire limit
-/// or change truncation decisions.
-fn fit_wire_limit(snap: &mut Snapshot) -> Result<(), SnapshotError> {
+/// so the snapshot fits in `limit` bytes while keeping every goal id (§27.1). Reserves
+/// worst-case `i64` widths for `seq` and every `TodoItem.version` so later sequence growth and
+/// version stamping never exceed the wire limit or change truncation decisions.
+fn fit_wire_limit(snap: &mut Snapshot, limit: usize) -> Result<(), SnapshotError> {
     let base = effective_len(snap)?;
-    if base <= MAX_SNAPSHOT_BYTES {
+    if base <= limit {
         return Ok(());
     }
-    let excess = base - MAX_SNAPSHOT_BYTES;
+    let excess = base - limit;
     let mut texts = collect_display_texts(snap);
     let max_len = texts.iter().map(|d| d.text.len()).max().unwrap_or(0);
     if max_len == 0 {
-        return Err(SnapshotError::TooLarge {
-            bytes: base,
-            limit: MAX_SNAPSHOT_BYTES,
-        });
+        return Err(SnapshotError::TooLarge { bytes: base, limit });
     }
     let orig_json_lens: Vec<usize> = texts.iter().map(|d| json_str_len(&d.text)).collect();
     let savings_at = |cap: usize| -> usize {
@@ -1062,7 +1135,7 @@ fn fit_wire_limit(snap: &mut Snapshot) -> Result<(), SnapshotError> {
     if max_savings < excess {
         return Err(SnapshotError::TooLarge {
             bytes: base - max_savings,
-            limit: MAX_SNAPSHOT_BYTES,
+            limit,
         });
     }
     let mut lo = 0usize;
@@ -1087,10 +1160,10 @@ fn fit_wire_limit(snap: &mut Snapshot) -> Result<(), SnapshotError> {
         }
     }
     let final_len = effective_len(snap)?;
-    if final_len > MAX_SNAPSHOT_BYTES {
+    if final_len > limit {
         return Err(SnapshotError::TooLarge {
             bytes: final_len,
-            limit: MAX_SNAPSHOT_BYTES,
+            limit,
         });
     }
     Ok(())
@@ -1289,6 +1362,24 @@ mod tests {
         let mut unknown = Vec::new();
         left(&serde_json::to_value(&s).unwrap(), "", &mut unknown);
         assert_eq!(unknown, Vec::<String>::new());
+    }
+
+    #[test]
+    fn the_room_for_a_live_line_holds_the_longest_one() {
+        let verb = ActivityVerb::ALL
+            .into_iter()
+            .max_by_key(|v| v.as_str().len());
+        let object = DisplayText::new("\"".repeat(MAX_OBJECT_BYTES), TextOrigin::External);
+        let line = ActivityLine {
+            at: 1_765_400_000.123_456_7,
+            verb: verb.unwrap(),
+            object: Some(object),
+            stage: None,
+            idle_s: u64::MAX,
+            tool_calls: i64::MIN,
+        };
+        let bytes = serde_json::to_vec(&line).unwrap().len();
+        assert!(bytes <= LIVE_LINE_MAX, "{bytes}");
     }
 
     #[test]

@@ -3,8 +3,9 @@
 //! + the events after it = the next snapshot"), `seq` rising by one per event.
 
 use orch_contract::{
-    ActivityVerb, EngineState, GoalPhase, LeaseState, MessageKey, Milestone, ModelConfidence,
-    Scalar, Snapshot, UxEvent, UxEventBody, reduce, reduce_all,
+    ActivityLine, ActivityVerb, Banner, DisplayText, EngineState, GoalPhase, LeaseState,
+    MessageKey, MessageRef, Milestone, ModelConfidence, Scalar, Snapshot, TextOrigin, UxEvent,
+    UxEventBody, reduce, reduce_all,
 };
 use orch_engine::human::wire;
 use orch_engine::manager::codec::spec_to_value;
@@ -468,13 +469,108 @@ fn feed_snapshot_stays_sendable_and_matches_direct_snapshot_when_seq_grows_digit
 
     let mut direct_facts = f.clone();
     direct_facts.seq = feed.seq();
-    let direct = uxview::snapshot(&db.conn, &direct_facts, NOW + 1.0, &mut TodoVersions::new())
+    let direct = uxview::explained(&db.conn, &direct_facts, NOW + 1.0, &mut TodoVersions::new())
         .expect("direct snapshot");
     assert_eq!(
         feed.snapshot(),
         &direct,
         "feed snapshot after seq digit growth must match direct snapshot byte-for-byte"
     );
+}
+
+#[test]
+fn a_feed_trimmed_to_the_limit_has_room_for_live_lines_and_banners() {
+    let db = db();
+    let title = "가".repeat(2_000);
+    for i in 1..=44 {
+        db.goal(&format!("G{i:05}"), "done", &title);
+    }
+    db.goal("G00045", "active", "Goal");
+    let running = [
+        ("C00001", "A00001"),
+        ("C00002", "A00002"),
+        ("C00003", "A00003"),
+    ];
+    for (card, attempt) in running {
+        db.card(card, "G00045", "running", None, 50.0);
+        db.attempt(attempt, card, NOW - 60.0, None);
+    }
+    let mut feed = start(&db);
+    let sendable = |feed: &Feed| {
+        let shown = serde_json::to_value(feed.snapshot()).expect("value");
+        assert!(wire::ok_line(&"a".repeat(64), shown).is_ok());
+    };
+    sendable(&feed);
+
+    let mut told: Vec<UxEventBody> = running
+        .into_iter()
+        .map(|(card, attempt)| UxEventBody::Activity {
+            card_id: card.to_owned(),
+            attempt_id: attempt.to_owned(),
+            line: ActivityLine {
+                at: NOW,
+                verb: ActivityVerb::Reading,
+                object: Some(DisplayText::new("a".repeat(160), TextOrigin::Worker)),
+                stage: None,
+                idle_s: 0,
+                tool_calls: 1,
+            },
+        })
+        .collect();
+    told.push(UxEventBody::Banner {
+        banner: Banner {
+            banner_id: "landing:G00045".to_owned(),
+            kind: "landing".to_owned(),
+            message: MessageRef {
+                key: MessageKey::BriefBannerGoalDone,
+                args: [("goal_id".to_owned(), Scalar::Str("G00045".to_owned()))].into(),
+                text_args: Default::default(),
+            },
+            expires_at: Some(NOW + 60.0),
+        },
+    });
+    assert_eq!(feed.emit(told, NOW), 4);
+    sendable(&feed);
+
+    db.goal("G00046", "done", &title);
+    feed.refresh(&db.conn, &facts(), NOW + 1.0)
+        .expect("refresh");
+    let shown = feed.snapshot();
+    assert_eq!(shown.banners.len(), 1);
+    assert!(shown.cards.iter().all(|c| c.activity.is_some()));
+    sendable(&feed);
+}
+
+#[test]
+fn the_same_finished_goals_stay_while_attempts_start_and_end() {
+    let db = db();
+    for i in 1..=650 {
+        db.goal(&format!("G{i:05}"), "done", "Finished goal");
+    }
+    db.goal("G00651", "active", "Goal");
+    let cards = ["C00001", "C00002", "C00003", "C00004"];
+    for card in cards {
+        db.card(card, "G00651", "ready", None, 50.0);
+    }
+    let mut feed = start(&db);
+    let goals = |feed: &Feed| -> Vec<String> {
+        let goals = feed.snapshot().goals.iter();
+        goals.map(|g| g.goal_id.clone()).collect()
+    };
+    let kept = goals(&feed);
+    assert!(kept.len() < 651, "{}", kept.len());
+
+    for (card, now) in cards.into_iter().zip([1.0, 2.0, 3.0, 4.0]) {
+        state(&db, card, "running");
+        db.attempt(&card.replace('C', "A"), card, NOW, None);
+        assert!(!step(&db, &mut feed, NOW + now).is_empty());
+        assert_eq!(goals(&feed), kept, "{card} started");
+    }
+    for card in cards {
+        state(&db, card, "ready");
+    }
+    step(&db, &mut feed, NOW + 5.0);
+    assert_eq!(goals(&feed), kept, "all ended");
 }
 
 #[test]

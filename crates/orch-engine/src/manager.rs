@@ -32,7 +32,7 @@ pub mod live;
 pub mod local;
 pub mod logins;
 mod merging;
-mod nonexec;
+pub(crate) mod nonexec;
 mod pace;
 pub(crate) mod packages;
 mod peaks;

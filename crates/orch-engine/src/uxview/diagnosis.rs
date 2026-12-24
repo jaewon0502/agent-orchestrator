@@ -19,7 +19,7 @@ use orch_store::{Connection, StoreError, work};
 use serde_json::Value;
 
 use super::shown;
-use crate::diff::valid_relative_path;
+use crate::diff::{MAX_FILES, valid_relative_path};
 use crate::manager::pytest_collect::path_args;
 use crate::router::Offering;
 
@@ -44,8 +44,9 @@ pub struct DiagnosisInputs {
     /// Number of judge findings recorded on the latest judged attempt, if known.
     pub latest_verdict_findings: i64,
     pub diff: DiffView,
-    /// Number of protected-file edits detected in the diff.
-    pub protected_edits: i64,
+    /// How many edits of protected files the change holds. `None`: the change could not be
+    /// read, or the diff does not list every file.
+    pub protected_edits: Option<i64>,
     pub log_tail: Vec<String>,
     pub routes: Vec<RouteOption>,
     pub blocked_dependents: i64,
@@ -916,7 +917,7 @@ fn load_attempt(
 
 /// Synthesize a [`FailureDiagnosis`] directly from SQLite for a held card
 /// (`ux_query("diagnosis", {card_id})`). Returns `Ok(None)` when the card does not exist or is
-/// not currently `held`.
+/// not currently `held`. `protected_edits` counts the edits of protected files in `diff`.
 ///
 /// # Errors
 /// Propagates SQLite errors.
@@ -924,6 +925,7 @@ pub fn load_diagnosis(
     conn: &Connection,
     card_id: &str,
     diff: Option<DiffView>,
+    protected_edits: Option<i64>,
     routes: Vec<RouteOption>,
 ) -> Result<Option<FailureDiagnosis>, StoreError> {
     let Some(card) = read::get_card(conn, card_id)? else {
@@ -1015,6 +1017,12 @@ pub fn load_diagnosis(
         log_tail.push(reason.clone());
     }
 
+    let protected_edits = match &diff {
+        Some(diff) if diff.truncated && diff.files.len() >= MAX_FILES => None,
+        Some(_) => protected_edits,
+        // A card that never ran changed nothing.
+        None => raw_attempts.is_empty().then_some(0),
+    };
     let diff = diff.unwrap_or_else(|| DiffView {
         base_short: fallback_base_short.unwrap_or_else(|| "none".to_owned()),
         head_short: "none".to_owned(),
@@ -1048,7 +1056,7 @@ pub fn load_diagnosis(
         judge_notes,
         latest_verdict_findings,
         diff,
-        protected_edits: 0,
+        protected_edits,
         log_tail,
         routes,
         blocked_dependents: blocked,
@@ -1071,6 +1079,9 @@ pub fn load_diagnosis(
             report.summary.1.key = MessageKey::DiagnosisTestFailedAcceptance;
         }
         // It did not fail, so no line may say that failures in a row hold it.
+        if protected_edits.is_none() {
+            report.summary.2 = report.summary.0.clone();
+        }
         if report.summary.1.key == MessageKey::BriefItemUnhold {
             let passed = report
                 .attempts
@@ -1340,17 +1351,19 @@ fn build_summary(inputs: &DiagnosisInputs) -> (MessageRef, MessageRef, MessageRe
         }
     };
 
-    let line3 = msg(
-        MessageKey::DiagnosisDiffSize,
-        &[
-            ("files", Scalar::Int(files)),
-            (
-                "protected_edits",
-                Scalar::Int(inputs.protected_edits.max(0)),
-            ),
-        ],
-        Vec::new(),
-    );
+    let line3 = match inputs.protected_edits {
+        Some(edits) => msg(
+            MessageKey::DiagnosisDiffSize,
+            &[
+                ("files", Scalar::Int(files)),
+                ("protected_edits", Scalar::Int(edits)),
+            ],
+            Vec::new(),
+        ),
+        None if hold_kind == HoldKind::Strikes => on_hold(),
+        // No failures in a row hold it.
+        None => line1.clone(),
+    };
 
     (line1, line2, line3)
 }
@@ -1410,7 +1423,7 @@ mod tests {
                 .collect(),
             latest_verdict_findings: 2,
             diff: expected.diff.clone(),
-            protected_edits: 0,
+            protected_edits: Some(0),
             log_tail: expected.log_tail.iter().map(|d| d.text.clone()).collect(),
             routes: expected.routes.clone(),
             blocked_dependents: expected.blocked_dependents,
@@ -1511,7 +1524,7 @@ mod tests {
                 .collect(),
             latest_verdict_findings: 0,
             diff: expected.diff.clone(),
-            protected_edits: 0,
+            protected_edits: Some(0),
             log_tail: expected.log_tail.iter().map(|d| d.text.clone()).collect(),
             routes: expected.routes.clone(),
             blocked_dependents: expected.blocked_dependents,
@@ -1551,7 +1564,7 @@ mod tests {
                 .collect(),
             latest_verdict_findings: 0,
             diff: expected.diff.clone(),
-            protected_edits: 0,
+            protected_edits: Some(0),
             log_tail: expected.log_tail.iter().map(|d| d.text.clone()).collect(),
             routes: expected.routes.clone(),
             blocked_dependents: expected.blocked_dependents,
@@ -1704,7 +1717,7 @@ mod tests {
             .unwrap();
         };
         let load = || {
-            load_diagnosis(&conn, "C00001", None, Vec::new())
+            load_diagnosis(&conn, "C00001", None, None, Vec::new())
                 .unwrap()
                 .unwrap()
         };
@@ -1873,9 +1886,88 @@ mod tests {
         }
 
         fn load(&self, card: &str) -> FailureDiagnosis {
-            load_diagnosis(&self.conn, card, None, Vec::new())
+            load_diagnosis(&self.conn, card, None, None, Vec::new())
                 .unwrap()
                 .unwrap()
+        }
+    }
+
+    fn changed(paths: &[&str], truncated: bool) -> DiffView {
+        let file = |path: &&str| orch_contract::DiffFile {
+            path: (*path).to_owned(),
+            status: "modified".to_owned(),
+            added: 1,
+            removed: 0,
+            hunks: DisplayText::new("", TextOrigin::Worker),
+            truncated: false,
+            card_ids: None,
+            card_kinds: None,
+        };
+        DiffView {
+            base_short: "abcdef0".to_owned(),
+            head_short: "abcdef1".to_owned(),
+            files: paths.iter().map(file).collect(),
+            truncated,
+        }
+    }
+
+    #[test]
+    fn the_size_line_claims_no_number_that_is_not_known() {
+        let rows = Rows::new("strikes", T1);
+        let third = |diff: Option<DiffView>, edits| {
+            let report = load_diagnosis(&rows.conn, "C00001", diff, edits, Vec::new());
+            report.unwrap().unwrap().summary.2
+        };
+        let counted = |line: &MessageRef, files, edits| {
+            assert_eq!(line.key, MessageKey::DiagnosisDiffSize);
+            assert_eq!(line.args["files"], Scalar::Int(files));
+            assert_eq!(line.args["protected_edits"], Scalar::Int(edits));
+        };
+        counted(&third(None, None), 0, 0); // It never ran.
+
+        rows.attempt("C00001", 1, "t1");
+        let diff = changed(&["src/a.py", "conftest.py"], false);
+        counted(&third(Some(diff.clone()), Some(1)), 2, 1);
+
+        // A change that could not be read or counted, and one whose list of files was cut.
+        let many: Vec<String> = (0..MAX_FILES).map(|n| format!("src/{n}.py")).collect();
+        let many: Vec<&str> = many.iter().map(String::as_str).collect();
+        for (diff, edits) in [
+            (None, None),
+            (Some(diff), None),
+            (Some(changed(&many, true)), Some(1)),
+        ] {
+            says_only_that_the_streak_holds_it(&third(diff, edits));
+        }
+    }
+
+    #[test]
+    fn a_hold_without_a_streak_and_without_a_change_to_read_names_no_streak() {
+        for (kind, reason, outcome, key) in [
+            (
+                "infra",
+                "the worker did not start",
+                "transient",
+                MessageKey::DiagnosisCheckNotRunRunnerCrashed,
+            ),
+            (
+                "blocked",
+                "blocked: spec_conflict",
+                "succeeded",
+                MessageKey::DiagnosisBlockedSpecConflict,
+            ),
+        ] {
+            let rows = Rows::new(kind, T1);
+            rows.attempt("C00001", 1, "one");
+            rows.conn
+                .execute("UPDATE cards SET hold_reason = ?1", [reason])
+                .unwrap();
+            rows.conn
+                .execute("UPDATE attempts SET outcome = ?1", [outcome])
+                .unwrap();
+            let (held, _, size) = rows.load("C00001").summary;
+            assert_eq!(held.key, key);
+            assert_eq!(size, held, "{kind}");
         }
     }
 
@@ -2068,7 +2160,8 @@ mod tests {
             .execute("UPDATE cards SET hold_facts = ?1", [facts.to_string()])
             .unwrap();
         let report = rows.load("C00001");
-        let (held, last, _) = report.summary;
+        let (held, last, size) = report.summary;
+        assert_eq!(size, held, "the change could not be read");
         assert_eq!(last.key, MessageKey::DiagnosisTestFailedAcceptance);
         assert_eq!(held.key, MessageKey::DiagnosisBlockedMissingSubtask);
         assert_eq!(held.args["attempt"], Scalar::Int(2));

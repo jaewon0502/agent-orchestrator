@@ -61,8 +61,9 @@ static STAND_IN: Module = Module {
             _ => Step::Tell(T::Unsupported),
         }
     },
-    write: |v, id, text| {
-        (id == "note").then(|| Request::about(&v.goal.goal_id, P::LaunchRevise { text }))
+    write: |v, id, text| match id {
+        "note" => Ok(Request::about(&v.goal.goal_id, P::LaunchRevise { text })),
+        _ => Err(T::NotNow),
     },
 };
 
@@ -376,7 +377,7 @@ const STAND_IN_BASE: Module = Module {
     draw: |_, _| None,
     keys: |_| T::KeysRead,
     key: |_, _| Step::Nothing,
-    write: |_, _, _| None,
+    write: |_, _, _| Err(T::NotNow),
 };
 
 #[test]

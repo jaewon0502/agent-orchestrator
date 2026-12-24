@@ -231,7 +231,11 @@ fn compute_verify_share_actual(conn: &Connection) -> Result<Option<f64>, Snapsho
         .filter(|(_, goal_id)| goal_ids.contains(goal_id.as_str()))
         .map(|(id, goal_id)| (id.as_str(), goal_id.as_str()))
         .collect();
-    let by_goal = v4::ledger_tokens_by_group_and_role(conn, |card| card_goals.get(card).copied())?;
+    let by_goal = v4::ledger_tokens_by_group_and_role(
+        conn,
+        |card| card_goals.get(card).copied(),
+        |goal| goal_ids.get(goal).copied(),
+    )?;
     Ok(verify_share_actual(
         by_goal
             .values()
@@ -456,6 +460,15 @@ mod tests {
         // nothing: 50 of 150, where summing card by card would give 200 of 300.
         let view = build(&conn, &EngineFacts::new("run-3", 30.0)).unwrap();
         assert!((view.verify_share.actual.unwrap() - 50.0 / 150.0).abs() < 1e-12);
+        // The planning of a goal names no attempt.
+        conn.execute(
+            "INSERT INTO ledger (ts, goal_id, offering_id, tokens_in, tokens_out, role_tag) \
+             VALUES (20.0, 'G1', 'o', 100, 0, 'plan')",
+            [],
+        )
+        .unwrap();
+        let view = build(&conn, &EngineFacts::new("run-3", 30.0)).unwrap();
+        assert!((view.verify_share.actual.unwrap() - 50.0 / 250.0).abs() < 1e-12);
     }
 
     #[test]

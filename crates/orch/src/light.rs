@@ -17,8 +17,13 @@ use std::sync::LazyLock;
 
 pub(crate) const USAGE: &str = "orch\norch \"<sentence>\"\norch doctor\norch login agy|codex [--home <n> | --status]\norch status [--json]\norch stop [--card <id> | --offering <id> | --vendor <name>]\norch pause\norch resume [--card <id> | --offering <id> | --vendor <name>]";
 
-/// The settings' default (§32.2), for what is said before any status is read.
-pub(crate) const DEFAULT_LOCALE: Locale = Locale::Ko;
+/// The language of what is said before any status is read: the system's, which is also what the
+/// settings start with (§32.2).
+pub(crate) fn locale() -> Locale {
+    static SYSTEM: LazyLock<Locale> =
+        LazyLock::new(|| Locale::of_system(std::env::var("LANG").ok().as_deref()));
+    *SYSTEM
+}
 
 /// The enum of the messages and the key of each in `messages/*.toml`.
 macro_rules! messages {
@@ -259,7 +264,7 @@ pub(crate) fn stop() -> Reply {
 /// DESIGN §22.4: 0 when the manager answered, 3 when the store was read
 /// without it, 4 when there is no installation, 1 when nothing was read.
 fn status_reply(report: Result<StatusReport, ClientError>, json: bool) -> Reply {
-    let l = DEFAULT_LOCALE;
+    let l = locale();
     let report = match report {
         Ok(report) => report,
         Err(error) => {
@@ -281,7 +286,7 @@ fn status_reply(report: Result<StatusReport, ClientError>, json: bool) -> Reply 
 }
 
 fn stop_reply(outcome: Result<StopOutcome, ClientError>) -> Reply {
-    let l = DEFAULT_LOCALE;
+    let l = locale();
     match outcome {
         Ok(StopOutcome::Answered(reply)) => {
             let said = [Msg::StopAccepted, Msg::StopRefused, Msg::StopUnclear];
@@ -333,7 +338,7 @@ fn names(params: &ActionParams) -> [(&'static str, &str); 2] {
 
 /// The question that shows `params` to the person before they are sent (§18.1).
 pub(crate) fn question(params: &ActionParams) -> String {
-    say(DEFAULT_LOCALE, words(params).0, &names(params))
+    say(locale(), words(params).0, &names(params))
 }
 
 /// As [`question`] for a resume that lifts what `row` tells of: what changed in a repository is
@@ -344,7 +349,7 @@ pub(crate) fn resume_question(params: &ActionParams, row: &TodoItem) -> String {
         return asked;
     };
     let detail: String = detail.text.chars().filter(|c| !c.is_control()).collect();
-    let changed = say(DEFAULT_LOCALE, Msg::ActPausedFor, &[("detail", &detail)]);
+    let changed = say(locale(), Msg::ActPausedFor, &[("detail", &detail)]);
     format!("{changed}\n{asked}")
 }
 
@@ -353,7 +358,7 @@ pub(crate) fn stop_question(root: &Path) -> String {
     let status = orch_client::status(root).ok().and_then(|r| r.status);
     let running = status.map_or_else(|| "?".to_owned(), |s| s.counters.running.to_string());
     let running = [("running", running.as_str())];
-    say(DEFAULT_LOCALE, Msg::ActAskStopAll, &running)
+    say(locale(), Msg::ActAskStopAll, &running)
 }
 
 /// Run one action the person named (§11.2, §18.1). Where the engine asks for a person's own word
@@ -390,7 +395,7 @@ fn once(
     row: Option<&TodoItem>,
     agree: &impl Fn(&str) -> Result<(), Reply>,
 ) -> Result<Reply, Reply> {
-    let l = DEFAULT_LOCALE;
+    let l = locale();
     let asked = question(&params);
     let done = line(l, words(&params).1, &names(&params));
     let not_stopped = match &params {
@@ -442,14 +447,14 @@ fn once(
 pub(crate) fn unknown_vendor(name: &str) -> Reply {
     let name: String = name.chars().filter(|c| !c.is_control()).take(40).collect();
     let args = [("name", name.as_str())];
-    Reply::err(2, line(DEFAULT_LOCALE, Msg::ActUnknownVendor, &args))
+    Reply::err(2, line(locale(), Msg::ActUnknownVendor, &args))
 }
 
 /// §27.5: an action that was done or accepted carries no error, no challenge
 /// (needs_confirm only) and no result (none of these has one). An answer that does is
 /// not taken as either: exit 1, nothing on stdout, and nothing sent again.
 fn answered(reply: &ActionResponse, done: String, said: [Msg; 3]) -> Reply {
-    let l = DEFAULT_LOCALE;
+    let l = locale();
     let [accepted, refused, unclear] = said;
     let clean = reply.error.is_none() && reply.challenge.is_none() && reply.result.is_none();
     match reply.status {
@@ -584,6 +589,11 @@ mod tests {
 
     fn ko(msg: Msg) -> String {
         say(Locale::Ko, msg, &[])
+    }
+
+    /// As it is said before a status is read: in the language of whoever runs the tests.
+    fn here(msg: Msg) -> String {
+        say(locale(), msg, &[])
     }
 
     fn sample() -> StatusJson {
@@ -788,7 +798,7 @@ mod tests {
         let busy = status_reply(Err(ClientError::Offline("engine busy".into())), true);
         assert_eq!(busy.code, 1);
         assert!(busy.out.is_empty());
-        assert!(busy.err.contains(&ko(Msg::WhyBusy)));
+        assert!(busy.err.contains(&here(Msg::WhyBusy)));
         for error in [
             ClientError::Protocol("secret /path".into()),
             ClientError::ServerInternal,
@@ -804,11 +814,11 @@ mod tests {
     #[test]
     fn a_clean_stop_answer_is_exit_zero() {
         let done = stop_reply(Ok(StopOutcome::Answered(reply(json!({"status": "done"})))));
-        assert_eq!(done, Reply::out(0, ko(Msg::StopDone) + "\n"));
+        assert_eq!(done, Reply::out(0, here(Msg::StopDone) + "\n"));
         let accepted = stop_reply(Ok(StopOutcome::Answered(reply(
             json!({"status": "accepted"}),
         ))));
-        assert_eq!(accepted, Reply::out(0, ko(Msg::StopAccepted) + "\n"));
+        assert_eq!(accepted, Reply::out(0, here(Msg::StopAccepted) + "\n"));
     }
 
     #[test]
@@ -827,7 +837,7 @@ mod tests {
                 let r = stop_reply(Ok(StopOutcome::Answered(answer)));
                 assert_eq!(
                     r,
-                    Reply::err(1, ko(Msg::StopUnclear) + "\n"),
+                    Reply::err(1, here(Msg::StopUnclear) + "\n"),
                     "{status} {field}"
                 );
             }
@@ -840,20 +850,17 @@ mod tests {
             let answer = reply(json!({"status": status,
                 "error": {"code": "forbidden", "message": {"key": "error.denied"}}}));
             let r = stop_reply(Ok(StopOutcome::Answered(answer)));
-            let refused = line(DEFAULT_LOCALE, Msg::StopRefused, &[("code", "forbidden")]);
+            let refused = line(locale(), Msg::StopRefused, &[("code", "forbidden")]);
             assert_eq!(r, Reply::err(1, refused));
         }
         let odd = reply(json!({"status": "rejected",
             "error": {"code": "\u{1b}]0;title\u{7}", "message": {"key": "error.denied"}}}));
         let r = stop_reply(Ok(StopOutcome::Answered(odd)));
-        assert_eq!(
-            r.err,
-            line(DEFAULT_LOCALE, Msg::StopRefused, &[("code", "?")])
-        );
+        assert_eq!(r.err, line(locale(), Msg::StopRefused, &[("code", "?")]));
         let r = stop_reply(Ok(StopOutcome::Answered(reply(json!({"status": "stale"})))));
         assert_eq!(
             r.err,
-            line(DEFAULT_LOCALE, Msg::StopRefused, &[("code", "unknown")])
+            line(locale(), Msg::StopRefused, &[("code", "unknown")])
         );
     }
 
@@ -880,13 +887,13 @@ mod tests {
             ),
         ];
         for (outcome, code, msg) in cases {
-            assert_eq!(stop_reply(outcome), Reply::err(code, ko(msg) + "\n"));
+            assert_eq!(stop_reply(outcome), Reply::err(code, here(msg) + "\n"));
         }
         let denied = stop_reply(Err(ClientError::AccessDenied));
-        let why = ko(Msg::WhyDenied);
+        let why = here(Msg::WhyDenied);
         assert_eq!(
             denied,
-            Reply::err(1, line(Locale::Ko, Msg::StopFailed, &[("why", &why)]))
+            Reply::err(1, line(locale(), Msg::StopFailed, &[("why", &why)]))
         );
     }
 }

@@ -5226,9 +5226,10 @@ fn a_skipped_cards_dependent_is_held_for_a_person() {
     assert_eq!(sibling.hold_kind.as_deref(), Some("blocked"));
     let hold = read::card_hold(&f.conn, SIBLING).unwrap().unwrap();
     assert!(hold.reason.unwrap().contains(CARD));
-    let diagnosis = orch_engine::uxview::diagnosis::load_diagnosis(&f.conn, SIBLING, None, vec![])
-        .unwrap()
-        .unwrap();
+    let diagnosis =
+        orch_engine::uxview::diagnosis::load_diagnosis(&f.conn, SIBLING, None, None, vec![])
+            .unwrap()
+            .unwrap();
     assert_eq!(
         diagnosis.summary.0.key,
         orch_contract::MessageKey::DiagnosisBlockedMissingSubtask
@@ -5498,9 +5499,10 @@ fn a_card_whose_runner_cannot_run_is_held_with_the_runner_as_the_reason() {
     let hold = read::card_hold(&f.conn, CARD).unwrap().unwrap();
     assert!(hold.reason.unwrap().contains("vitest"));
     // The person who opens the hold reads it too.
-    let shown = orch_engine::uxview::diagnosis::load_diagnosis(&f.conn, CARD, None, Vec::new())
-        .unwrap()
-        .unwrap();
+    let shown =
+        orch_engine::uxview::diagnosis::load_diagnosis(&f.conn, CARD, None, None, Vec::new())
+            .unwrap()
+            .unwrap();
     let told = |line: &orch_contract::DisplayText| line.text.contains("vitest");
     assert!(shown.log_tail.iter().any(told), "{:?}", shown.log_tail);
 }

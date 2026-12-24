@@ -14,8 +14,12 @@ use orch_contract::MessageKey;
 use std::{
     env,
     io::{self, IsTerminal, Write, stdout},
-    panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
+    panic::{self, AssertUnwindSafe, catch_unwind, resume_unwind},
     process::{Command, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -29,6 +33,15 @@ enum Mode {
     Capture(bool),
     ShowCursor,
 }
+
+const RESTORE: [Mode; 6] = [
+    Mode::Capture(false),
+    Mode::FocusReporting(false),
+    Mode::Paste(false),
+    Mode::Screen(false),
+    Mode::ShowCursor,
+    Mode::Raw(false),
+];
 
 fn apply(mode: Mode) -> io::Result<()> {
     match mode {
@@ -50,7 +63,7 @@ fn apply(mode: Mode) -> io::Result<()> {
 #[must_use]
 pub struct Terminal {
     mouse: bool,
-    active: bool,
+    active: Arc<AtomicBool>,
     apply: Box<dyn FnMut(Mode) -> io::Result<()> + Send>,
 }
 
@@ -60,7 +73,11 @@ impl Terminal {
         {
             return Err(io::Error::other("expected an idle interactive terminal"));
         }
-        Self::start(mouse, apply)
+        let guard = Self::start(mouse, apply)?;
+        restore_before_panics(Arc::clone(&guard.active), apply);
+        let active = Arc::clone(&guard.active);
+        restore_before_signals(Some(Box::new(move || take_down(&active, apply))));
+        Ok(guard)
     }
 
     fn start(
@@ -69,7 +86,7 @@ impl Terminal {
     ) -> io::Result<Self> {
         let mut guard = Self {
             mouse,
-            active: false,
+            active: Arc::default(),
             apply: Box::new(apply),
         };
         guard.resume()?;
@@ -78,7 +95,7 @@ impl Terminal {
 
     fn resume(&mut self) -> io::Result<()> {
         (self.apply)(Mode::Raw(true))?;
-        self.active = true;
+        self.active.store(true, Ordering::Relaxed);
         for mode in [
             Mode::Screen(true),
             Mode::Paste(true),
@@ -99,7 +116,7 @@ impl Terminal {
 
     /// Commit the logical switch only after the terminal accepted the write.
     pub fn set_mouse(&mut self, enabled: bool) -> io::Result<()> {
-        if !self.active {
+        if !self.active.load(Ordering::Relaxed) {
             return Err(io::Error::other("terminal inactive"));
         }
         if self.mouse != enabled {
@@ -114,7 +131,7 @@ impl Terminal {
 
     /// Hand off the normal terminal without stopping the independent lease task.
     pub fn safe_suspend<T>(&mut self, operation: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
-        if !self.active {
+        if !self.active.load(Ordering::Relaxed) {
             return Err(io::Error::other("terminal inactive"));
         }
         self.restore()?;
@@ -128,21 +145,14 @@ impl Terminal {
 
     /// Attempt every step even after an I/O error. Drop retries failed cleanup.
     pub fn restore(&mut self) -> io::Result<()> {
-        if !self.active {
+        if !self.active.load(Ordering::Relaxed) {
             return Ok(());
         }
         let mut result = Ok(());
-        for mode in [
-            Mode::Capture(false),
-            Mode::FocusReporting(false),
-            Mode::Paste(false),
-            Mode::Screen(false),
-            Mode::ShowCursor,
-            Mode::Raw(false),
-        ] {
+        for mode in RESTORE {
             result = result.and((self.apply)(mode));
         }
-        self.active = result.is_err();
+        self.active.store(result.is_err(), Ordering::Relaxed);
         result
     }
 }
@@ -151,6 +161,68 @@ impl Drop for Terminal {
     fn drop(&mut self) {
         let _ = self.restore();
     }
+}
+
+/// A panic is reported before the guard is dropped. Leaving the alternate screen only then would
+/// take the report with it, so the modes of this thread's screen go first.
+fn restore_before_panics(
+    active: Arc<AtomicBool>,
+    apply: impl Fn(Mode) -> io::Result<()> + Send + Sync + 'static,
+) {
+    let (owner, report) = (thread::current().id(), panic::take_hook());
+    panic::set_hook(Box::new(move |info| {
+        if thread::current().id() == owner {
+            take_down(&active, &apply);
+        }
+        report(info);
+    }));
+}
+
+/// Leave the modes of a screen that is up, whatever fails on the way.
+fn take_down(active: &AtomicBool, apply: impl Fn(Mode) -> io::Result<()>) {
+    if active.swap(false, Ordering::Relaxed) {
+        for mode in RESTORE {
+            let _ = apply(mode);
+        }
+    }
+}
+
+type Restore = Box<dyn FnOnce() + Send>;
+
+/// A signal that ends the program drops nothing, so its screen would stay behind in the shell.
+/// `restore` runs first, and the program then ends of the signal as before. It takes the place of
+/// the one before it.
+pub(crate) fn restore_before_signals(restore: Option<Restore>) {
+    #[cfg(unix)]
+    {
+        use signal_hook::{
+            consts::{SIGHUP, SIGINT, SIGTERM},
+            iterator::Signals,
+            low_level::emulate_default_handler,
+        };
+        use std::sync::{Mutex, Once, PoisonError};
+        static SCREEN: Mutex<Option<Restore>> = Mutex::new(None);
+        static WATCH: Once = Once::new();
+        let screen = || SCREEN.lock().unwrap_or_else(PoisonError::into_inner);
+        *screen() = restore;
+        // For the rest of the program: a signal that is no longer watched would be ignored.
+        WATCH.call_once(|| {
+            let Ok(mut signals) = Signals::new([SIGHUP, SIGINT, SIGTERM]) else {
+                return;
+            };
+            thread::spawn(move || {
+                for signal in signals.forever() {
+                    let restore = screen().take();
+                    if let Some(restore) = restore {
+                        restore();
+                    }
+                    let _ = emulate_default_handler(signal);
+                }
+            });
+        });
+    }
+    #[cfg(not(unix))]
+    drop(restore);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -280,7 +352,7 @@ fn native(program: &str, args: &[&str], text: &str) -> bool {
 mod tests {
     use super::*;
     use Mode::*;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Mutex;
 
     fn setup(mouse: bool) -> [Mode; 5] {
         [
@@ -291,15 +363,6 @@ mod tests {
             Capture(mouse),
         ]
     }
-
-    const RESTORE: [Mode; 6] = [
-        Capture(false),
-        FocusReporting(false),
-        Paste(false),
-        Screen(false),
-        ShowCursor,
-        Raw(false),
-    ];
 
     fn fake(trace: &Arc<Mutex<Vec<Mode>>>, fail: usize) -> io::Result<Terminal> {
         let trace = trace.clone();
@@ -442,6 +505,89 @@ mod tests {
         });
         assert!(result.is_err());
         assert!(trace.lock().unwrap().ends_with(&RESTORE));
+    }
+
+    #[test]
+    fn a_panic_is_reported_on_the_normal_screen() {
+        let trace: Arc<Mutex<Vec<Mode>>> = Arc::default();
+        let reported = Arc::new(Mutex::new(Vec::new()));
+        let original = panic::take_hook();
+        let (seen, out, owner) = (trace.clone(), reported.clone(), thread::current().id());
+        panic::set_hook(Box::new(move |_| {
+            // Other tests panic at the same time.
+            if thread::current().id() == owner {
+                out.lock().unwrap().push(seen.lock().unwrap().clone());
+            }
+        }));
+        let terminal = fake(&trace, 0).unwrap();
+        let events = trace.clone();
+        restore_before_panics(Arc::clone(&terminal.active), move |mode| {
+            events.lock().unwrap().push(mode);
+            Ok(())
+        });
+        // The screen goes on after a panic of a helper.
+        let helper = thread::spawn(|| panic!("simulated helper panic"));
+        assert!(helper.join().is_err());
+        assert_eq!(*trace.lock().unwrap(), setup(true));
+        let result = catch_unwind(AssertUnwindSafe(move || {
+            let _terminal = terminal;
+            panic!("simulated event loop panic");
+        }));
+        panic::set_hook(original);
+        assert!(result.is_err());
+        let restored = [&setup(true)[..], &RESTORE].concat();
+        assert_eq!(*trace.lock().unwrap(), restored);
+        assert_eq!(*reported.lock().unwrap(), [restored]);
+    }
+
+    /// The screen of the test below, in a process that a signal can end.
+    #[cfg(unix)]
+    #[test]
+    fn child_with_a_screen() {
+        let Some(up) = env::var_os("ORCH_TEST_SCREEN_UP") else {
+            return;
+        };
+        let print = |mode| writeln!(io::stderr(), "{mode:?}");
+        let mut terminal = Terminal::start(true, print).unwrap();
+        let active = Arc::clone(&terminal.active);
+        restore_before_signals(Some(Box::new(move || take_down(&active, print))));
+        if up == "0" {
+            terminal.restore().unwrap();
+        }
+        writeln!(io::stderr(), "ready").unwrap();
+        thread::sleep(Duration::from_secs(60));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_signal_ends_the_program_after_its_screen() {
+        use std::{
+            io::{BufRead, BufReader},
+            os::unix::process::ExitStatusExt,
+        };
+        let restored: Vec<String> = RESTORE.iter().map(|m| format!("{m:?}")).collect();
+        for (name, number) in [("HUP", 1), ("INT", 2), ("TERM", 15)] {
+            for (up, want) in [("1", &restored[..]), ("0", &[])] {
+                let mut child = Command::new(env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "interaction::terminal::tests::child_with_a_screen",
+                    ])
+                    .arg("--nocapture")
+                    .env("ORCH_TEST_SCREEN_UP", up)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+                assert!(lines.any(|l| l.unwrap() == "ready"));
+                let kill = [format!("-{name}"), child.id().to_string()];
+                assert!(Command::new("kill").args(kill).status().unwrap().success());
+                let after: Vec<String> = lines.map(Result::unwrap).collect();
+                assert_eq!(after, want, "{name} {up}");
+                assert_eq!(child.wait().unwrap().signal(), Some(number), "{name} {up}");
+            }
+        }
     }
 
     #[test]

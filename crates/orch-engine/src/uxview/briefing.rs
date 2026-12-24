@@ -375,7 +375,7 @@ pub fn generate_goal_done_briefing(
         i64::try_from(cards.iter().filter(|c| c.state == "held").count()).unwrap_or(i64::MAX);
     let (standing, undo_merge_id) = standing_merges(conn, goal_id)?;
     let merges = i64::try_from(standing).unwrap_or(i64::MAX);
-    let checks_passed = count_passed_checks_for_goal(conn, goal_id)?;
+    let checks_passed = passed_checks(conn, Some(goal_id), 0.0, now)?;
     // With every card skipped, proofs of what was there before say nothing about the result.
     let dropped = !cards.is_empty() && cards.iter().all(|c| c.state == "cancelled");
     let proof = load_bundle(conn, ProofSelector::Goal(goal_id, None))?
@@ -578,12 +578,7 @@ fn generate_since(
         .filter(|c| c.state == "held" && c.updated_at >= since_at && c.updated_at <= now)
         .collect();
     let holds_new = i64::try_from(new_holds.len()).unwrap_or(i64::MAX);
-    let checks_passed: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM check_results \
-         WHERE outcome = 'pass' AND checked_at >= ?1 AND checked_at <= ?2",
-        (since_at, now),
-        |r| r.get(0),
-    )?;
+    let checks_passed = passed_checks(conn, None, since_at, now)?;
 
     let mut items = Vec::new();
     for card in &new_holds {
@@ -722,12 +717,25 @@ fn next_briefing_id(tx: &orch_store::Transaction<'_>) -> Result<String, StoreErr
     Ok(format!("B{}", max_num + 1))
 }
 
-fn count_passed_checks_for_goal(conn: &Connection, goal_id: &str) -> Result<i64, StoreError> {
+/// The cards, of `goal_id` or of every goal, whose last check from `since` to `now` passed. Each
+/// try and each recheck before a merge stores a run of its own, and only the last one counts
+/// (§27.10 `CheckCounts`). A cancelled card counts nowhere.
+fn passed_checks(
+    conn: &Connection,
+    goal_id: Option<&str>,
+    since: f64,
+    now: f64,
+) -> Result<i64, StoreError> {
     Ok(conn.query_row(
-        "SELECT COUNT(*) FROM check_results cr \
-         JOIN cards c ON c.id = cr.card_id \
-         WHERE c.goal_id = ?1 AND cr.outcome = 'pass'",
-        [goal_id],
+        "SELECT COUNT(*) FROM ( \
+             SELECT r.outcome, ROW_NUMBER() OVER ( \
+                 PARTITION BY r.card_id ORDER BY r.checked_at DESC, r.id DESC) AS nth \
+             FROM check_results r JOIN cards c ON c.id = r.card_id \
+             WHERE (?1 IS NULL OR c.goal_id = ?1) AND c.state <> 'cancelled' \
+               AND r.purpose IN ('attempt', 'recheck') \
+               AND r.checked_at >= ?2 AND r.checked_at <= ?3) \
+         WHERE nth = 1 AND outcome = 'pass'",
+        (goal_id, since, now),
         |r| r.get(0),
     )?)
 }
@@ -1053,6 +1061,40 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_card_counts_once_in_the_passed_checks_by_its_last_run() {
+        let (_dir, mut conn) = setup_db();
+        let check = |card: &str, purpose: &str, outcome: &str, at: f64| {
+            conn.execute(
+                "INSERT INTO check_results (repo_id, purpose, tree, config_key, outcome, card_id, \
+                 checked_at) VALUES ('R1', ?2, ?1 || ?4, 'k', ?3, ?1, ?4)",
+                (card, purpose, outcome, at),
+            )
+            .unwrap();
+        };
+        check("C00001", "attempt", "pass", NOW - 90.0);
+        check("C00001", "attempt", "pass", NOW - 80.0);
+        check("C00001", "recheck", "pass", NOW - 70.0);
+        // Its last run failed.
+        check("C00002", "attempt", "pass", NOW - 60.0);
+        check("C00002", "attempt", "fail", NOW - 50.0);
+        // The person skipped it after a pass.
+        conn.execute(
+            "INSERT INTO cards (id, goal_id, repo_id, lineage_id, slug, kind, spec, state, \
+             created_at, updated_at) \
+             SELECT 'C00003', goal_id, repo_id, lineage_id, 'skipped', kind, spec, 'cancelled', \
+             created_at, updated_at FROM cards WHERE id = 'C00001'",
+            [],
+        )
+        .unwrap();
+        check("C00003", "attempt", "pass", NOW - 40.0);
+
+        let done = generate_goal_done_briefing(&mut conn, "G3", 0.7, NOW).unwrap();
+        assert_eq!(done.unwrap().stats.checks_passed, 1);
+        let away = generate_away_briefing(&mut conn, NOW - 150.0, 0.7, NOW + 1.0).unwrap();
+        assert_eq!(away.unwrap().stats.checks_passed, 1);
+    }
+
     /// A person undid the card and an agent did it again: M1 is out, M3 is in.
     #[test]
     fn a_merge_that_was_undone_is_not_counted_or_offered_for_undo() {
@@ -1253,5 +1295,17 @@ mod tests {
         assert!((goal_share.actual.unwrap() - 0.7).abs() < 1e-9);
         let global_share = compute_verify_share(&conn, None, 0.7).unwrap();
         assert!((global_share.actual.unwrap() - 0.7).abs() < 1e-9);
+
+        // Planning has no attempt and counts for the goal it names: 70 / (70 + 30 + 40).
+        conn.execute(
+            "INSERT INTO ledger (ts, goal_id, offering_id, tokens_in, tokens_out, role_tag) \
+             VALUES (?1, 'G3', 'claude', 30, 10, 'plan')",
+            [NOW - 58.0],
+        )
+        .unwrap();
+        for goal in [Some("G3"), None] {
+            let share = compute_verify_share(&conn, goal, 0.7).unwrap();
+            assert!((share.actual.unwrap() - 0.5).abs() < 1e-9, "{goal:?}");
+        }
     }
 }

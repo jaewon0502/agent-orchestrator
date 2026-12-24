@@ -245,11 +245,15 @@ pub(super) fn phase0_rows(
             _ if turn.wait.is_some() => (TodoKind::Phase0Waiting, Vec::new()),
             GoalPhase::Questioning => (TodoKind::Phase0Waiting, Vec::new()),
             GoalPhase::Blueprint => {
-                // Auto counts down, and a design being made again is the engine's turn.
-                if s.blueprint.is_none() || s.countdown_deadline.is_some() || turn.ask.is_some() {
+                let failed = drive::design_failed(&turn);
+                // Auto counts down, and a design being made is the engine's turn.
+                if (s.blueprint.is_none() && !failed)
+                    || s.countdown_deadline.is_some()
+                    || turn.ask.is_some()
+                {
                     continue;
                 }
-                if drive::design_failed(&turn) {
+                if failed {
                     (TodoKind::PlanFailed, drive::design_actions())
                 } else {
                     let open = open_screen("blueprint", MessageKey::ViewBlueprint);

@@ -384,9 +384,10 @@ fn a_queued_dependent_of_a_skipped_undone_card_is_held_for_a_person() {
                   'cross_vendor','1','PASS','[]','[]',0);"
         ))
         .unwrap();
-    let diagnosis = orch_engine::uxview::diagnosis::load_diagnosis(&f.conn, SIBLING, None, vec![])
-        .unwrap()
-        .unwrap();
+    let diagnosis =
+        orch_engine::uxview::diagnosis::load_diagnosis(&f.conn, SIBLING, None, None, vec![])
+            .unwrap()
+            .unwrap();
     assert_eq!(
         diagnosis.summary.1.key,
         orch_contract::MessageKey::DiagnosisDiffLines

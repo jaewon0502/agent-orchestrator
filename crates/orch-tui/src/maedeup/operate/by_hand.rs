@@ -3,12 +3,12 @@
 //!
 //! The screen does not own the terminal. Its owner calls [`Operate::take_edit`] after each turn,
 //! lends the terminal to the program and gives the outcome to [`Operate::edited`].
-use super::{Notice, Operate, P, Phase, T};
+use super::{Notice, Operate, P, Phase, Purpose, T};
 use crate::{
     interaction::external,
     maedeup::{mapping::plain, terminal::AtKeyboard},
 };
-use orch_contract::{ActionResult, Blueprint, BlueprintRef};
+use orch_contract::{ActionResult, BlueprintRef};
 use std::{collections::HashMap, io, mem, path::PathBuf, process::Command, time::Instant};
 
 pub enum Job {
@@ -80,6 +80,8 @@ pub(super) struct Hand {
     sent: bool,
     /// The version to open once the engine has stopped its countdown.
     after_hold: Option<BlueprintRef>,
+    /// The goal whose plan gets an input line once the engine has stopped its countdown.
+    plan_after_hold: Option<String>,
     folder: Option<PathBuf>,
     command: Option<Vec<String>>,
     /// The command has the terminal.
@@ -88,8 +90,8 @@ pub(super) struct Hand {
 
 impl Hand {
     /// Whether the person's text about this design waits to be opened again.
-    pub fn keeps(&self, bp: &Blueprint) -> bool {
-        self.designs.get(&bp.goal_id).is_some_and(Design::waits)
+    pub fn keeps(&self, goal_id: &str) -> bool {
+        self.designs.get(goal_id).is_some_and(Design::waits)
     }
 
     /// The last request has its answer.
@@ -102,13 +104,19 @@ impl Hand {
     /// The person no longer waits for the countdown to stop.
     pub fn stay(&mut self) {
         self.after_hold = None;
+        self.plan_after_hold = None;
     }
+}
+
+/// How a request names `base`: the empty form is no design that could change.
+fn named(base: BlueprintRef) -> Option<BlueprintRef> {
+    Some(base).filter(|b| b.version > 0)
 }
 
 impl Operate {
     /// Ask for the design in its strict form, or go on with what the person wrote on it.
     pub(super) fn open_design(&mut self, now: Instant) {
-        let Some(base) = self.displayed().filter(|_| self.ready(now)) else {
+        let Some(base) = self.changeable().filter(|_| self.ready(now)) else {
             return;
         };
         if self.counting().is_some() {
@@ -121,10 +129,35 @@ impl Operate {
         }
     }
 
-    /// Open the design that waited for its countdown to stop. A countdown that still runs, or
-    /// another page, leaves it closed.
+    /// Write what the plan should do otherwise.
+    pub(super) fn revise_plan(&mut self, now: Instant) {
+        if self.launch_counts() == Some(false) {
+            return self.write(Purpose::Plan, now);
+        }
+        // The cards would start while the person writes, and the text could not go out any more.
+        if self.ready(now) && self.launch_counts() == Some(true) {
+            self.send(P::LaunchHold {}, None, false, now);
+            self.hand.plan_after_hold = self.goal.clone().filter(|_| self.sent.is_some());
+        }
+    }
+
+    /// Whether the plan on the page starts by itself.
+    fn launch_counts(&self) -> Option<bool> {
+        let session = self.session().filter(|s| s.phase == Phase::Launching)?;
+        Some(session.countdown_deadline.is_some())
+    }
+
+    /// Open the design or the input line that waited for its countdown to stop. A countdown that
+    /// still runs, or another page, leaves it closed.
     pub(super) fn open_held(&mut self, now: Instant) {
         if self.busy() {
+            return;
+        }
+        if let Some(goal) = self.hand.plan_after_hold.take() {
+            let here = self.goal_page && self.over.is_empty() && self.goal.as_ref() == Some(&goal);
+            if here && self.launch_counts() == Some(false) {
+                self.open_line(goal, Purpose::Plan);
+            }
             return;
         }
         let Some(base) = self.hand.after_hold.take() else {
@@ -138,11 +171,18 @@ impl Operate {
         }
     }
 
-    /// The version on the page, while the person can still change it.
+    /// The version on the page, while the person can still change it. A design that could not be
+    /// made is an empty form, version 0.
     fn changeable(&self) -> Option<BlueprintRef> {
         let session = self.session().filter(|s| s.phase == Phase::Blueprint)?;
-        let open = session.blueprint.as_ref()?.confirmed.is_none();
-        self.displayed().filter(|_| open)
+        match &session.blueprint {
+            Some(bp) => self.displayed().filter(|_| bp.confirmed.is_none()),
+            None => self.design_failed(session).then(|| BlueprintRef {
+                goal_id: session.goal_id.clone(),
+                version: 0,
+                hash: String::new(),
+            }),
+        }
     }
 
     fn give_out(&mut self, base: BlueprintRef, now: Instant) {
@@ -150,7 +190,7 @@ impl Operate {
         if kept.is_some_and(|d| d.base == base && d.waits()) {
             (self.hand.goal, self.hand.due) = (base.goal_id, true);
         } else {
-            self.send(P::BlueprintExport {}, Some(base), false, now);
+            self.send(P::BlueprintExport {}, named(base), false, now);
         }
     }
 
@@ -170,7 +210,7 @@ impl Operate {
             }
             _ => return,
         };
-        let shown = self.displayed().filter(|b| b.version == version);
+        let shown = self.changeable().filter(|b| b.version == version);
         let (Some(ActionResult::BlueprintExport { toml, markdown, .. }), Some(base), true) =
             (self.result.take(), shown, self.goal_page)
         else {
@@ -277,7 +317,16 @@ impl Operate {
         let ready = self.ready(now);
         if self.frame.is_some() {
             match self.changeable() {
-                None => return self.tell(T::DesignLeft),
+                None => {
+                    let making = self
+                        .session()
+                        .is_some_and(|s| s.phase == Phase::Blueprint && s.blueprint.is_none());
+                    return self.tell(if making {
+                        T::DesignMaking
+                    } else {
+                        T::DesignLeft
+                    });
+                }
                 Some(shown) if shown != base => return self.tell(T::DesignMoved),
                 Some(_) => {}
             }
@@ -290,7 +339,7 @@ impl Operate {
             toml: text.toml,
             markdown: text.markdown,
         };
-        self.send(params, Some(base), false, now);
+        self.send(params, named(base), false, now);
         self.hand.sent = self.sent.is_some();
     }
 }

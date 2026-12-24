@@ -635,3 +635,26 @@ fn explain(data: &mut Value, code: &str, set: &mut usize) {
         _ => {}
     }
 }
+
+/// The reason does not fit into the rows of a narrow window, so the line below them has to say
+/// that nothing can go on.
+#[test]
+fn a_home_whose_cards_have_no_route_does_not_look_healthy() {
+    let mut data = data("ready", engine("environment:no_route"));
+    let s = &mut data["snapshot"];
+    s["todo"]["decide_now"] = json!([]);
+    let cards = s["cards"].as_array_mut().unwrap();
+    cards.retain(|c| c["card_id"] == CARD);
+    let mock = MockEngine::from_json(&data.to_string()).unwrap();
+    let mut home = Maedeup::from_snapshot(Some(mock.state()));
+    assert!(!home.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)));
+    for width in [80, 100, 200] {
+        let mut terminal = Terminal::new(TestBackend::new(width, 60)).unwrap();
+        terminal.draw(|f| f.render_widget(&home, f.area())).unwrap();
+        let shown = terminal.backend().to_string();
+        assert!(!shown.contains(ko(T::NoBlocker)), "{shown}");
+        let says =
+            |l: &str| l.contains(ko(T::Blockers)) && l.contains("쓸 수 있는 모델 경로가 없음");
+        assert!(shown.lines().any(says), "{shown}");
+    }
+}

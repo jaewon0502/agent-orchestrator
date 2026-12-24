@@ -404,7 +404,7 @@ fn reference_snapshot(
     } else {
         None
     };
-    let mut snap = Snapshot {
+    let snap = Snapshot {
         contract_version: CONTRACT_VERSION.to_owned(),
         run_id: facts.run_id.clone(),
         seq: facts.seq,
@@ -423,9 +423,7 @@ fn reference_snapshot(
         banners: crate::uxview::briefing::unread_banners(&snap_briefings.unread),
         unread_briefings: crate::uxview::briefing::unread_count(&snap_briefings.unread),
     };
-    fit_wire_limit(&mut snap)?;
-    todo::stamp_board(conn, &mut snap.todo, versions)?;
-    Ok(snap)
+    finished(conn, snap, MAX_SNAPSHOT_BYTES, versions)
 }
 
 const T0: f64 = 1_765_400_000.0;
@@ -762,6 +760,15 @@ fn schema4_rows(conn: &mut Connection) {
             (attempt, tokens_in, tokens_out, role),
         );
     }
+    // Planning calls name their goal themselves; the unreadable goal's count nowhere.
+    for (goal, tokens) in [("G2", 150), ("G9", 1000)] {
+        exec!(
+            conn,
+            "INSERT INTO ledger (ts, goal_id, offering_id, tokens_in, tokens_out, role_tag) \
+             VALUES (1.0, ?1, 'claude-opus', ?2, 0, 'plan')",
+            (goal, tokens),
+        );
+    }
     // Proof bundles: latest by time, then by insertion; card-level and other milestones
     // never count; empty, flaky and optional-failure bundles.
     let bundle = |id: &str,
@@ -922,7 +929,7 @@ fn bulk_reads_encode_the_same_snapshot_as_per_goal_reads() {
         // to nothing positive and G9's rows are never read.
         let share = |id: &str| goal(id).verify_share.actual;
         assert_eq!(share("G1"), Some(1.0));
-        assert!((share("G2").unwrap() - 750.0 / 1050.0).abs() < 1e-12);
+        assert!((share("G2").unwrap() - 750.0 / 1200.0).abs() < 1e-12);
         assert!((share("G3").unwrap() - 150.0 / 600.0).abs() < 1e-12);
         assert_eq!(share("G4"), Some(0.0));
         assert_eq!(share("G5"), None);
@@ -1034,7 +1041,8 @@ fn bulk_reads_never_fail_on_rows_the_per_goal_reads_never_decode() {
         (
             "ledger rows of no listed goal's card",
             "UPDATE ledger SET role_tag = x'00' \
-             WHERE attempt_id IN ('A303', 'A999') OR attempt_id IS NULL; \
+             WHERE attempt_id IN ('A303', 'A999') \
+             OR (attempt_id IS NULL AND goal_id IS NOT 'G2'); \
              INSERT INTO ledger (ts, attempt_id, offering_id, tokens_in, tokens_out, role_tag) \
              VALUES (1.0, 'A8', 'o', 1.5, 0, x'00')",
         ),

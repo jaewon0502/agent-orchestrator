@@ -1220,10 +1220,26 @@ pub enum MessageKey {
     ActionCardStartLabel,
     #[serde(rename = "hold.workspace.broken_rule")]
     HoldWorkspaceBrokenRule,
+    #[serde(rename = "brief.landing.fallback_held")]
+    BriefLandingFallbackHeld,
+    #[serde(rename = "brief.landing.fallback_filter")]
+    BriefLandingFallbackFilter,
+    #[serde(rename = "brief.landing.fallback_git")]
+    BriefLandingFallbackGit,
+    #[serde(rename = "brief.landing.fallback_one_judge")]
+    BriefLandingFallbackOneJudge,
+    #[serde(rename = "brief.landing.auto_failed")]
+    BriefLandingAutoFailed,
+    #[serde(rename = "confirm.goal_set_auto")]
+    ConfirmGoalSetAuto,
+    #[serde(rename = "undo.refused.main_moved")]
+    UndoRefusedMainMoved,
+    #[serde(rename = "violation.no_success_proof")]
+    ViolationNoSuccessProof,
 }
 
 impl MessageKey {
-    pub const ALL: [MessageKey; 602] = [
+    pub const ALL: [MessageKey; 610] = [
         MessageKey::TodoResumeAllTitle,
         MessageKey::TodoResumePauseTitle,
         MessageKey::TodoResumeScopeTitle,
@@ -1826,6 +1842,14 @@ impl MessageKey {
         MessageKey::ViolationControlFile,
         MessageKey::ActionCardStartLabel,
         MessageKey::HoldWorkspaceBrokenRule,
+        MessageKey::BriefLandingFallbackHeld,
+        MessageKey::BriefLandingFallbackFilter,
+        MessageKey::BriefLandingFallbackGit,
+        MessageKey::BriefLandingFallbackOneJudge,
+        MessageKey::BriefLandingAutoFailed,
+        MessageKey::ConfirmGoalSetAuto,
+        MessageKey::UndoRefusedMainMoved,
+        MessageKey::ViolationNoSuccessProof,
     ];
 
     /// The JSON value.
@@ -2493,6 +2517,14 @@ impl MessageKey {
             MessageKey::ViolationControlFile => "violation.control_file",
             MessageKey::ActionCardStartLabel => "action.card_start.label",
             MessageKey::HoldWorkspaceBrokenRule => "hold.workspace.broken_rule",
+            MessageKey::BriefLandingFallbackHeld => "brief.landing.fallback_held",
+            MessageKey::BriefLandingFallbackFilter => "brief.landing.fallback_filter",
+            MessageKey::BriefLandingFallbackGit => "brief.landing.fallback_git",
+            MessageKey::BriefLandingFallbackOneJudge => "brief.landing.fallback_one_judge",
+            MessageKey::BriefLandingAutoFailed => "brief.landing.auto_failed",
+            MessageKey::ConfirmGoalSetAuto => "confirm.goal_set_auto",
+            MessageKey::UndoRefusedMainMoved => "undo.refused.main_moved",
+            MessageKey::ViolationNoSuccessProof => "violation.no_success_proof",
         }
     }
 
@@ -3136,6 +3168,14 @@ impl MessageKey {
             MessageKey::ViolationControlFile => &["code"],
             MessageKey::ActionCardStartLabel => &[],
             MessageKey::HoldWorkspaceBrokenRule => &["code"],
+            MessageKey::BriefLandingFallbackHeld => &["fallback"],
+            MessageKey::BriefLandingFallbackFilter => &["fallback"],
+            MessageKey::BriefLandingFallbackGit => &["fallback"],
+            MessageKey::BriefLandingFallbackOneJudge => &["fallback"],
+            MessageKey::BriefLandingAutoFailed => &["goal_id"],
+            MessageKey::ConfirmGoalSetAuto => &["goal_id"],
+            MessageKey::UndoRefusedMainMoved => &[],
+            MessageKey::ViolationNoSuccessProof => &["milestone"],
         }
     }
 
@@ -3746,6 +3786,14 @@ impl MessageKey {
             MessageKey::ViolationControlFile => &["file"],
             MessageKey::ActionCardStartLabel => &[],
             MessageKey::HoldWorkspaceBrokenRule => &["paths"],
+            MessageKey::BriefLandingFallbackHeld => &[],
+            MessageKey::BriefLandingFallbackFilter => &[],
+            MessageKey::BriefLandingFallbackGit => &[],
+            MessageKey::BriefLandingFallbackOneJudge => &[],
+            MessageKey::BriefLandingAutoFailed => &[],
+            MessageKey::ConfirmGoalSetAuto => &[],
+            MessageKey::UndoRefusedMainMoved => &[],
+            MessageKey::ViolationNoSuccessProof => &[],
         }
     }
 }

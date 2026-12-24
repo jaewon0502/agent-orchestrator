@@ -139,6 +139,21 @@ fn passed_over<'a>(item: &TodoItem, snapshot: &'a Snapshot) -> &'a [RouteSkip] {
         .map_or(&[], |wait| &wait.skipped)
 }
 
+/// What a stop covers that has no card of its own on the row. The id of the row has only its
+/// target; the stops of the engine have the scope too.
+fn stopped_part(item: &TodoItem, snapshot: &Snapshot) -> String {
+    let id = &item.item_id;
+    let target = id.split_once(':').map_or(id.as_str(), |(_, target)| target);
+    let mut stops = snapshot.engine.stops.iter();
+    let stop = stops.find(|s| s.targets.iter().any(|t| t == target));
+    let text = match stop.map(|s| s.scope.as_str()) {
+        Some("vendor") => T::StopVendor,
+        Some("offering") => T::StopRoute,
+        _ => return plain(target),
+    };
+    text.fill(snapshot.modes.locale, &[("name", &plain(target))])
+}
+
 fn ecosystem_label(l: Locale, ecosystem: Ecosystem) -> &'static str {
     match ecosystem {
         Ecosystem::Pypi => "PyPI",
@@ -206,11 +221,15 @@ fn decision(item: &TodoItem, snapshot: &Snapshot) -> Decision {
     } else if let Some(text) = item.title.text_args.get("lineage") {
         title.push_str(&format!(" · {}", plain(&text.text)));
     }
-    let id = item
-        .target
-        .as_ref()
-        .map_or(&item.item_id, |target| &target.id);
-    let mut detail = plain(id);
+    let name = match (&item.target, item.kind) {
+        (Some(target), _) => plain(&target.id),
+        // The title says it all.
+        (None, ResumeAll | ResumePause) => String::new(),
+        (None, ResumeScope) => stopped_part(item, snapshot),
+        (None, _) => plain(&item.item_id),
+    };
+    let subject = affected_card(item).map_or_else(|| name.clone(), plain);
+    let mut detail = name;
     // A row about a login names no target, so it says what the person can do (§6.3, §23.1).
     if let Some((cli, command)) = lost_login(item) {
         let values = [("cli", cli), ("command", command)];
@@ -219,7 +238,10 @@ fn decision(item: &TodoItem, snapshot: &Snapshot) -> Decision {
         detail = T::NoRouteLogin.text(snapshot.modes.locale).into();
     }
     if let Some(text) = &item.detail {
-        detail.push_str(&format!(" · {}", plain(&text.text)));
+        if !detail.is_empty() {
+            detail.push_str(" · ");
+        }
+        detail.push_str(&plain(&text.text));
     }
     for skip in passed_over(item, snapshot) {
         let why = notice(snapshot.modes.locale, &skip.reason);
@@ -286,7 +308,11 @@ fn decision(item: &TodoItem, snapshot: &Snapshot) -> Decision {
     };
     Decision {
         identity: Some((item.item_id.clone(), item.version)),
-        subject: plain(affected_card(item).unwrap_or(id)),
+        subject: if subject.is_empty() {
+            title.clone()
+        } else {
+            subject
+        },
         title,
         detail,
         age,
@@ -336,6 +362,39 @@ impl Stall<'_> {
             text.push_str(&format!(" {seconds}"));
         }
         text
+    }
+
+    /// Whether the card stays where it is until something outside the work changes, and no row
+    /// about the engine, a place or a decision says so already.
+    fn blocks(&self, s: &Snapshot, engine_blocked: bool) -> bool {
+        let asked = |kind| s.todo.decide_now.iter().any(|item| item.kind == kind);
+        match self.why {
+            T::StallNoRoute => {
+                // A limit that is used up has no row of its own.
+                let mut skipped = s.orchestration.roles.iter().flat_map(|role| &role.skipped);
+                let mut stops = s.engine.stops.iter();
+                skipped.any(|route| route.reason.key == MessageKey::RouteSkipLimitExhausted)
+                    || !(asked(TodoKind::CredentialMissing)
+                        || asked(TodoKind::AgyLogin)
+                        || asked(TodoKind::CliStopped)
+                        || asked(TodoKind::ResumeScope)
+                            && stops.any(|s| matches!(s.scope.as_str(), "vendor" | "offering")))
+            }
+            T::StallLease => !engine_blocked,
+            T::StallAdmission => s.places.iter().all(|p| p.blocked_reason.is_none()),
+            T::StallRepoChanged => s.todo.decide_now.iter().all(|i| i.repo_changes.is_none()),
+            T::StallOneModel => !asked(TodoKind::NoCrossVerifier),
+            T::StallBaseline => !asked(TodoKind::BaselineBlocked),
+            T::StallEnvironment
+            | T::StallCard
+            | T::StallQueueStopped
+            | T::StallCheck
+            | T::StallWorker
+            | T::StallNoBuild
+            | T::StallUnreadable
+            | T::CardEnv => true,
+            _ => false,
+        }
     }
 }
 
@@ -631,18 +690,21 @@ fn group_blockers(
             blockers[row].push_str(&format!(" · {reason}"));
         } else if let Some(target) = &item.target {
             blockers.push(format!("{} · {reason}", plain(&target.id)));
+        } else if item.kind == TodoKind::ResumeScope {
+            blockers.push(format!("{} · {reason}", decision.subject));
         } else {
             blockers.push(reason);
         }
     }
+    let mut stuck: Vec<(T, Vec<String>)> = Vec::new();
     for card in &snapshot.cards {
         let Some(mut row) = job(l, card) else {
             continue;
         };
         // Last, so that a narrow row loses the reason before the state.
-        if let Some(why) = stall(snapshot, card) {
-            let why = why.text(snapshot.modes.locale);
-            row.detail.push_str(&format!(" · {why}"));
+        let why = stall(snapshot, card);
+        if let Some(why) = &why {
+            row.detail.push_str(&format!(" · {}", why.text(l)));
         }
         if let Some(&index) = by_card.get(card.card_id.as_str()) {
             if row.agent != "—" {
@@ -658,9 +720,17 @@ fn group_blockers(
                 worker_card(&row.agent, &row.id),
                 row.detail
             ));
+        } else if let Some(why) = why.filter(|why| why.blocks(snapshot, engine_blocked)) {
+            match stuck.iter_mut().find(|(cause, _)| *cause == why.why) {
+                Some((_, cards)) => cards.push(row.id.clone()),
+                None => stuck.push((why.why, vec![row.id.clone()])),
+            }
         }
         board.jobs.push(row);
     }
+    // One cause can keep every card, so it is one row.
+    let stuck = stuck.into_iter();
+    blockers.extend(stuck.map(|(why, cards)| format!("{} · {}", why.text(l), cards.join(", "))));
     board.jobs.sort_by_key(|j| !j.issue);
 }
 
@@ -1473,6 +1543,128 @@ mod tests {
         assert_eq!(board.blockers.len(), 1);
         assert!(board.blockers[0].contains("결정 1번"));
         assert!(board.blockers[0].contains("결정 2번"));
+    }
+
+    #[test]
+    fn one_cause_that_keeps_several_cards_is_one_blocker() {
+        let mock = MockEngine::load("home_running").unwrap();
+        let mut snap = mock.state().clone();
+        snap.todo.decide_now.clear();
+        snap.cards.truncate(3);
+        let mut line = mock
+            .state()
+            .cards
+            .iter()
+            .find_map(|c| c.activity.clone())
+            .unwrap();
+        line.stage = None;
+        let mut blockers = |codes: [&str; 3], snap: &mut Snapshot| {
+            for (card, code) in snap.cards.iter_mut().zip(codes) {
+                (card.state, card.hold) = (CardState::Ready, None);
+                line.object = Some(orch_contract::DisplayText::new(code, TextOrigin::Engine));
+                card.activity = Some(line.clone());
+            }
+            project(snap).blockers
+        };
+        let ids: Vec<_> = snap.cards.iter().map(|c| c.card_id.clone()).collect();
+        let (route, admission) = ("environment:no_route", "environment:admission");
+        let no_route = T::StallNoRoute.text(Locale::Ko);
+        assert_eq!(
+            blockers([route, "order:worker_limit", route], &mut snap),
+            [format!("{no_route} · {}, {}", ids[0], ids[2])]
+        );
+        // These go on by themselves, or when the person lets them.
+        let turns = ["order:next_step", "order:worker_limit", "person:paused"];
+        assert!(blockers(turns, &mut snap).is_empty());
+        // The row of the place says it already.
+        assert_eq!(blockers([admission; 3], &mut snap).len(), 1);
+        snap.places[0].blocked_reason = Some(MessageRef {
+            key: MessageKey::PlaceBlockedMemory,
+            args: Default::default(),
+            text_args: Default::default(),
+        });
+        assert_eq!(blockers([admission; 3], &mut snap), ["local · 메모리 부족"]);
+    }
+
+    #[test]
+    fn a_stop_without_a_card_is_named_in_words() {
+        let mock = MockEngine::load("home_stopped").unwrap();
+        let mut snap = mock.state().clone();
+        for (scope, target, name) in [
+            ("vendor", "google", "회사 google"),
+            ("offering", "claude-plan", "실행 경로 claude-plan"),
+            ("card", "C00077", "C00077"),
+        ] {
+            let item = &mut snap.todo.decide_now[0];
+            item.item_id = format!("resume_scope:{target}");
+            item.target = None;
+            snap.engine.stops[0].scope = scope.into();
+            snap.engine.stops[0].targets = vec![target.into()];
+            let board = project(&snap);
+            let row = &board.decisions[0];
+            assert_eq!((&*row.detail, &*row.subject), (name, name));
+            assert!(board.blockers[0].starts_with(&format!("{name} · 정지 해제 검토")));
+        }
+        for (kind, title) in [
+            (TodoKind::ResumeAll, "전체 정지 해제"),
+            (TodoKind::ResumePause, "일시정지 해제"),
+        ] {
+            let item = &mut snap.todo.decide_now[0];
+            (item.kind, item.item_id) = (kind, format!("{}:all", kind.as_str()));
+            let row = decision(item, mock.state());
+            assert_eq!((&*row.detail, &*row.subject), ("", title));
+        }
+    }
+
+    #[test]
+    fn a_row_about_the_routes_already_says_why_no_card_has_one() {
+        let mock = MockEngine::load("home_running").unwrap();
+        let mut snap = mock.state().clone();
+        let mut line = (snap.cards.iter().find_map(|c| c.activity.clone())).unwrap();
+        line.stage = None;
+        line.object = Some(orch_contract::DisplayText::new(
+            "environment:no_route",
+            TextOrigin::Engine,
+        ));
+        snap.cards.truncate(1);
+        let card = &mut snap.cards[0];
+        (card.state, card.hold, card.activity) = (CardState::Ready, None, Some(line));
+        let mut row = snap.todo.decide_now[0].clone();
+        row.target = None;
+        let blockers = |snap: &Snapshot| project(snap).blockers.len();
+        for (kind, scope, count) in [
+            (TodoKind::CredentialMissing, None, 1),
+            (TodoKind::AgyLogin, None, 1),
+            (TodoKind::CliStopped, None, 1),
+            (TodoKind::ResumeScope, Some("vendor"), 1),
+            (TodoKind::ResumeScope, Some("offering"), 1),
+            // Another cause.
+            (TodoKind::ResumeScope, Some("card"), 2),
+            (TodoKind::PackageRequest, None, 2),
+        ] {
+            row.kind = kind;
+            snap.todo.decide_now = vec![row.clone()];
+            snap.engine.stops = Vec::from_iter(scope.map(|scope| orch_contract::StopState {
+                scope: scope.into(),
+                targets: vec!["one".into()],
+                since: snap.at,
+            }));
+            assert_eq!(blockers(&snap), count, "{kind:?} {scope:?}");
+        }
+        // A used-up limit is a cause of its own beside the login.
+        row.kind = TodoKind::AgyLogin;
+        (snap.todo.decide_now, snap.engine.stops) = (vec![row], Vec::new());
+        snap.orchestration.roles[0]
+            .skipped
+            .push(orch_contract::RouteSkip {
+                offering_id: "claude-build".into(),
+                reason: MessageRef {
+                    key: MessageKey::RouteSkipLimitExhausted,
+                    args: Default::default(),
+                    text_args: Default::default(),
+                },
+            });
+        assert_eq!(blockers(&snap), 2);
     }
 
     #[test]

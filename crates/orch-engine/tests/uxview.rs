@@ -1037,10 +1037,10 @@ fn todo_version_bumps_when_wire_limit_truncates_item_text_and_stays_stable_on_re
 
 #[test]
 fn snapshot_returns_too_large_without_advancing_todo_versions_when_even_empty_texts_exceed_limit() {
-    // 607 done goals alone cannot fit in 256 KiB even with every DisplayText emptied.
+    // 607 unfinished goals alone cannot fit in 256 KiB even with every DisplayText emptied.
     let db_bare = db();
     for i in 1..=607 {
-        db_bare.goal(&format!("G{i:05}"), "done", "ok");
+        db_bare.goal(&format!("G{i:05}"), "active", "ok");
     }
     let mut bare_versions = TodoVersions::new();
     let f = EngineFacts::new("run-1", NOW - 600.0);
@@ -1060,7 +1060,7 @@ fn snapshot_returns_too_large_without_advancing_todo_versions_when_even_empty_te
     let saved_versions = versions.clone();
 
     for i in 2..=608 {
-        db.goal(&format!("G{i:05}"), "done", "ok");
+        db.goal(&format!("G{i:05}"), "active", "ok");
     }
     let err = uxview::snapshot(&db.conn, &f, NOW, &mut versions)
         .expect_err("oversized snapshot must fail explicitly");
@@ -1076,6 +1076,37 @@ fn snapshot_returns_too_large_without_advancing_todo_versions_when_even_empty_te
         .expect("cleanup");
     let recovered = db.snap(&f, &mut versions);
     assert_eq!(item(&recovered, "unhold:C00001").version, 1);
+}
+
+#[test]
+fn more_goals_than_the_wire_takes_leave_out_the_oldest_finished_ones() {
+    let db = db();
+    for i in 1..=650 {
+        db.goal(&format!("G{i:05}"), "done", "Finished goal");
+        db.conn
+            .execute(
+                "UPDATE goals SET updated_at = ? WHERE id = ?",
+                (f64::from(i), format!("G{i:05}")),
+            )
+            .expect("date");
+    }
+    // An old finished goal with a card a person decides on, and an unfinished one.
+    db.card("C00001", "G00002", "held", Some("blocked"), 50.0);
+    db.goal("G00651", "active", "Unfinished goal");
+
+    let st = db.snap(&facts(), &mut TodoVersions::new());
+    let explained = uxview::explained(&db.conn, &facts(), NOW, &mut TodoVersions::new());
+    for st in [st, explained.expect("explained")] {
+        assert_could_send(&st);
+        let goals: Vec<&str> = st.goals.iter().map(|g| g.goal_id.as_str()).collect();
+        assert_eq!(goals[0], "G00002");
+        assert!(goals.len() > 200, "{}", goals.len());
+        // The rest are the newest ones, in their order and with their titles.
+        let first = 651 - (goals.len() - 2);
+        let newest: Vec<String> = (first..=651).map(|i| format!("G{i:05}")).collect();
+        assert_eq!(goals[1..], newest);
+        assert!(st.goals.iter().all(|g| !g.title.truncated()));
+    }
 }
 
 #[test]

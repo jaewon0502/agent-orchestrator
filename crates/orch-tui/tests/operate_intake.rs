@@ -354,6 +354,30 @@ fn without_permission_there_is_no_form() {
 }
 
 #[test]
+fn the_page_says_when_the_changed_files_are_not_known() {
+    for (kind, dirty, said) in [
+        ("git", json!(null), Some(T::FolderUncounted)),
+        ("git", json!(3), Some(T::FolderDirty)),
+        ("git", json!(0), None),
+        ("empty", json!(null), None),
+    ] {
+        let mut data = scenario("s0_plain_folder");
+        data["queries"]["folder"]["kind"] = json!(kind);
+        data["queries"]["folder"]["dirty_files"] = dirty.clone();
+        let mut r = Rig::start(&data, 0.0, OPERATE);
+        write(&mut r, "again");
+        let shown = r.draw();
+        for text in [T::FolderUncounted, T::FolderDirty] {
+            assert_eq!(
+                shown.contains(ko(text)),
+                said == Some(text),
+                "{kind} {dirty}"
+            );
+        }
+    }
+}
+
+#[test]
 fn a_refused_start_keeps_the_sentence() {
     let mut data = scenario("s0_plain_folder");
     data["queries"]["folder"]["kind"] = json!("git");

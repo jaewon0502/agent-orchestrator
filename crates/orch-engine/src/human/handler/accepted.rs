@@ -186,7 +186,8 @@ impl Refusal {
             }
             Self::MainChanged => message(MessageKey::ChecksChanged),
             Self::LandingBlocked { branch, reason } => blocked(branch, *reason),
-            Self::Changed | Self::MainMoved => message(MessageKey::ErrorConflict),
+            Self::MainMoved => message(MessageKey::UndoRefusedMainMoved),
+            Self::Changed => message(MessageKey::ErrorConflict),
             Self::FullStop => message(MessageKey::ChecksFullStop),
             Self::Stopped => message(MessageKey::ChecksStopped),
             Self::Git => message(MessageKey::PrepareDetailGitError),

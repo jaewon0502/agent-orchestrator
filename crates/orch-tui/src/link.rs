@@ -87,6 +87,8 @@ pub enum LinkError {
     Expired,
     /// The request went out and no answer came. It may have been carried out. Never sent again.
     NoAnswer,
+    /// A lookup got no answer in time. Nothing was sent that changes anything.
+    Late,
 }
 
 /// The two choices after a hillclimb goal exhausts its experiment budget (§25.4).
@@ -351,6 +353,11 @@ impl<C: EngineClient> EngineLink<C> {
             return Err(LinkError::ReadOnly);
         }
         let reply = self.client.query(name, args);
+        // As for an action, silence on a connection of its own says nothing about the
+        // subscription.
+        if matches!(reply, Err(ClientError::Offline(_))) {
+            return self.receive(Ok(())).and(Err(LinkError::Late));
+        }
         self.receive(reply)
     }
 

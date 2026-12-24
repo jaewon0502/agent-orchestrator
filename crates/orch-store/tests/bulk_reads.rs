@@ -245,6 +245,20 @@ fn ledger(conn: &Connection, attempt: Option<&str>, tokens: (i64, i64), role: Op
     );
 }
 
+fn no_goal(_: &str) -> Option<&'static str> {
+    None
+}
+
+/// A call without an attempt, such as a planning turn, of `goal`.
+fn ledger_of_goal(conn: &Connection, goal: &str, tokens: i64, role: &str) {
+    exec(
+        conn,
+        "INSERT INTO ledger (ts, goal_id, offering_id, tokens_in, tokens_out, role_tag) \
+         VALUES (1.0, ?1, 'o', ?2, 0, ?3)",
+        (goal, tokens, role),
+    );
+}
+
 #[test]
 fn ledger_tokens_by_group_match_each_goal_read() {
     let (_dir, conn) = open_v4();
@@ -267,13 +281,16 @@ fn ledger_tokens_by_group_match_each_goal_read() {
     ledger(&conn, Some("A5"), (50, 50), Some("plan"));
     ledger(&conn, None, (1000, 0), Some("verify"));
     ledger(&conn, Some("A404"), (1000, 0), Some("verify"));
+    ledger_of_goal(&conn, "G1", 40, "plan");
+    ledger_of_goal(&conn, "G3", 30, "plan");
     let heads = read::list_card_heads(&conn).unwrap();
     let goal_of: HashMap<String, String> = heads
         .iter()
         .map(|h| (h.id.clone(), h.goal_id.clone()))
         .collect();
-    let by_goal =
-        v4::ledger_tokens_by_group_and_role(&conn, |card| goal_of.get(card).cloned()).unwrap();
+    let of_card = |card: &str| goal_of.get(card).cloned();
+    let of_goal = |goal: &str| Some(goal.to_owned());
+    let by_goal = v4::ledger_tokens_by_group_and_role(&conn, of_card, of_goal).unwrap();
     for g in ["G1", "G2", "G3"] {
         assert_eq!(
             by_goal.get(g),
@@ -286,19 +303,22 @@ fn ledger_tokens_by_group_match_each_goal_read() {
         BTreeMap::from([
             (None, 2),
             (Some("build".to_owned()), 100),
+            (Some("plan".to_owned()), 40),
             (Some("verify".to_owned()), 25),
         ])
     );
-    // Only the cards a group takes count, and a group with no rows is left out.
-    let only_g3 = v4::ledger_tokens_by_group_and_role(&conn, |card| {
-        (goal_of.get(card).map(String::as_str) == Some("G3")).then_some(3u8)
-    })
-    .unwrap();
+    // Only the cards and goals a group takes count, and a group with no rows is left out.
+    let g3 = |goal: &str| (goal == "G3").then_some(3u8);
+    let g3_card = |card: &str| goal_of.get(card).and_then(|goal| g3(goal));
+    let only_g3 = v4::ledger_tokens_by_group_and_role(&conn, g3_card, g3).unwrap();
     assert_eq!(only_g3.len(), 1);
     assert_eq!(only_g3[&3], v4::ledger_tokens_by_role(&conn, "G3").unwrap());
-    exec(&conn, "DELETE FROM ledger WHERE attempt_id = 'A5'", []);
-    let by_goal =
-        v4::ledger_tokens_by_group_and_role(&conn, |card| goal_of.get(card).cloned()).unwrap();
+    exec(
+        &conn,
+        "DELETE FROM ledger WHERE attempt_id = 'A5' OR goal_id = 'G3'",
+        [],
+    );
+    let by_goal = v4::ledger_tokens_by_group_and_role(&conn, of_card, of_goal).unwrap();
     assert!(!by_goal.contains_key("G3"));
     assert!(v4::ledger_tokens_by_role(&conn, "G3").unwrap().is_empty());
     // An integer sum past i64 is SQLite's error, as the per-goal SUM's.
@@ -306,15 +326,15 @@ fn ledger_tokens_by_group_match_each_goal_read() {
     let err = debug(v4::ledger_tokens_by_role(&conn, "G1"));
     assert!(err.contains("integer overflow"), "{err}");
     assert_eq!(
-        debug(v4::ledger_tokens_by_group_and_role(&conn, |card| goal_of
-            .get(card)
-            .cloned())),
+        debug(v4::ledger_tokens_by_group_and_role(&conn, of_card, of_goal)),
         err
     );
     // Only for a group taken.
-    let not_g1 = v4::ledger_tokens_by_group_and_role(&conn, |card| {
-        goal_of.get(card).filter(|g| *g != "G1").cloned()
-    })
+    let not_g1 = v4::ledger_tokens_by_group_and_role(
+        &conn,
+        |card| of_card(card).filter(|g| g != "G1"),
+        |goal| of_goal(goal).filter(|g| g != "G1"),
+    )
     .unwrap();
     assert_eq!(not_g1.len(), 1);
 }
@@ -348,7 +368,7 @@ fn ledger_tokens_by_group_join_attempts_as_sql_compares_them() {
         [],
     );
     let g1 = |card: &str| ["C1", "C3"].contains(&card).then_some("G1");
-    let by_goal = v4::ledger_tokens_by_group_and_role(&conn, g1).unwrap();
+    let by_goal = v4::ledger_tokens_by_group_and_role(&conn, g1, no_goal).unwrap();
     assert_eq!(
         by_goal["G1"],
         v4::ledger_tokens_by_role(&conn, "G1").unwrap()
@@ -373,17 +393,23 @@ fn ledger_tokens_by_group_refuse_a_sum_the_per_goal_read_refuses() {
     let err = debug(v4::ledger_tokens_by_role(&conn, "G1"));
     assert_ne!(err, "ok");
     let g1 = |card: &str| (card == "C1").then_some("G1");
-    assert_eq!(debug(v4::ledger_tokens_by_group_and_role(&conn, g1)), err);
+    assert_eq!(
+        debug(v4::ledger_tokens_by_group_and_role(&conn, g1, no_goal)),
+        err
+    );
     // A role that is not text, with that query's error.
     exec(&conn, "DELETE FROM ledger", []);
     ledger(&conn, Some("A1"), (1, 1), None);
     exec(&conn, "UPDATE ledger SET role_tag = x'00'", []);
     let err = debug(v4::ledger_tokens_by_role(&conn, "G1"));
     assert_ne!(err, "ok");
-    assert_eq!(debug(v4::ledger_tokens_by_group_and_role(&conn, g1)), err);
+    assert_eq!(
+        debug(v4::ledger_tokens_by_group_and_role(&conn, g1, no_goal)),
+        err
+    );
     // A card no group takes is never read.
     assert!(
-        v4::ledger_tokens_by_group_and_role(&conn, |_| None::<u8>)
+        v4::ledger_tokens_by_group_and_role(&conn, |_| None::<u8>, |_| None)
             .unwrap()
             .is_empty()
     );
