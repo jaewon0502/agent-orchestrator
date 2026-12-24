@@ -15,13 +15,12 @@ use std::path::Path;
 
 use orch_contract::ids::{Kind, parse_canonical_id};
 use orch_contract::{
-    Answer, AnswerChoice, ApprovalMode, AttachmentIn, AttachmentRef, Blueprint, CardKind,
-    DisplayText, FailureMenu, FolderInfo, FolderKind, GoalPhase, LimitSafety, MessageKey,
-    MessageRef, Phase0Session, PlanPreview, PlaybookKind, PrepareProgress, Question, StepStatus,
-    TextOrigin,
+    Answer, AnswerChoice, ApprovalMode, AttachmentIn, AttachmentRef, Blueprint, DisplayText,
+    FailureMenu, FolderInfo, FolderKind, GoalPhase, LimitSafety, MessageKey, MessageRef,
+    Phase0Session, PlanPreview, PlaybookKind, PrepareProgress, Question, StepStatus, TextOrigin,
 };
 use orch_store::v4::{self, GoalV4Update, Phase0SessionRow};
-use orch_store::work::{Hold, NewCard, hold_card, insert_cards, insert_lineage, issue_id};
+use orch_store::work::{Hold, hold_card, issue_id};
 use orch_store::write::{IdKind, kv_set};
 use orch_store::{Connection, StoreError, Transaction, read};
 use serde_json::Value;
@@ -32,6 +31,8 @@ use crate::hex;
 use crate::intake::{self, IntakeInput, LineageInfo};
 use crate::model::{CardSpec, Effect};
 use crate::redact::redact;
+
+use super::plan_cards::{self, DepsFault};
 
 /// Maximum UTF-8 bytes allowed for the Screen 0 prompt text.
 pub const MAX_INPUT_BYTES: usize = 64 * 1024;
@@ -361,34 +362,6 @@ fn next_unique_goal_id(tx: &orch_store::Transaction<'_>) -> Result<String, Store
         let id = issue_id(tx, IdKind::Goal)?;
         let exists = tx
             .prepare("SELECT 1 FROM goals WHERE id = ?1 LIMIT 1")?
-            .query([&id])?
-            .next()?
-            .is_some();
-        if !exists {
-            return Ok(id);
-        }
-    }
-}
-
-fn next_unique_card_id(tx: &orch_store::Transaction<'_>) -> Result<String, StoreError> {
-    loop {
-        let id = issue_id(tx, IdKind::Card)?;
-        let exists = tx
-            .prepare("SELECT 1 FROM cards WHERE id = ?1 LIMIT 1")?
-            .query([&id])?
-            .next()?
-            .is_some();
-        if !exists {
-            return Ok(id);
-        }
-    }
-}
-
-fn next_unique_lineage_id(tx: &orch_store::Transaction<'_>) -> Result<String, StoreError> {
-    loop {
-        let id = issue_id(tx, IdKind::Lineage)?;
-        let exists = tx
-            .prepare("SELECT 1 FROM lineages WHERE id = ?1 LIMIT 1")?
             .query([&id])?
             .next()?
             .is_some();
@@ -1225,7 +1198,14 @@ pub fn launch_goal(
         if !plan.violations.is_empty() {
             return Err(StoreError::Invalid("plan_violations"));
         }
-        validate_plan_dependencies(&plan.cards)?;
+        plan_cards::check_deps(&plan.cards, |_| false).map_err(|fault| {
+            StoreError::Invalid(match fault {
+                DepsFault::DuplicateSlug => "duplicate plan card slug",
+                DepsFault::OnItself => "plan card cannot depend on itself",
+                DepsFault::Unknown => "plan card depends_on references unknown slug",
+                DepsFault::Cycle => "plan card depends_on contains a cycle",
+            })
+        })?;
         let zone_owns = match resolve_confirmed_zone_owns(tx, goal_id, &plan.cards, true)? {
             Ok(map) => map,
             Err(reason) => return Err(StoreError::Invalid(reason)),
@@ -1235,19 +1215,7 @@ pub fn launch_goal(
             Some(specs) => launch_specs(tx, &goal, &plan, &specs, mode, now)?,
             None => launch_preview(tx, &goal, &plan, &zone_owns, mode, now)?,
         };
-        for (pc, cid) in plan.cards.iter().zip(&issued_cards) {
-            tx.execute(
-                "UPDATE cards SET milestone = ?1, zone_id = ?2, playbook = ?3, arena = ?4 \
-                 WHERE id = ?5",
-                (
-                    pc.milestone.as_str(),
-                    pc.zone_id.as_deref(),
-                    pc.playbook.as_str(),
-                    i64::from(pc.arena),
-                    cid,
-                ),
-            )?;
-        }
+        plan_cards::mark(tx, &plan.cards, &issued_cards)?;
 
         let promoted_pins = v4::promote_phase0_pins_to_cards(tx, goal_id, now)?;
         row.countdown_purpose = None;
@@ -1276,95 +1244,22 @@ fn launch_preview(
     mode: LaunchMode,
     now: f64,
 ) -> Result<Vec<String>, StoreError> {
-    let mut slug_to_card_id: HashMap<String, String> = HashMap::new();
     let mut issued_cards = Vec::with_capacity(plan.cards.len());
     for pc in &plan.cards {
-        let cid = match &pc.card_id {
+        issued_cards.push(match &pc.card_id {
             Some(existing) if parse_canonical_id(existing, Some(Kind::Card)).is_ok() => {
                 existing.clone()
             }
-            _ => next_unique_card_id(tx)?,
-        };
-        slug_to_card_id.insert(pc.slug.clone(), cid.clone());
-        issued_cards.push(cid);
+            _ => plan_cards::new_card_id(tx)?,
+        });
     }
-
-    let mut lineages_by_zone: HashMap<LineageKey, String> = HashMap::new();
-    let mut new_card_storage: Vec<(String, String, String, Value, Vec<String>)> =
-        Vec::with_capacity(plan.cards.len());
-    for (pc, cid) in plan.cards.iter().zip(&issued_cards) {
-        let (zone_key, owns_paths) = match pc.zone_id.as_deref() {
-            Some(zone_id) => (
-                LineageKey::Zone(zone_id.to_owned()),
-                zone_owns.get(zone_id).cloned().unwrap_or_default(),
-            ),
-            None => (LineageKey::CardSlug(pc.slug.clone()), Vec::new()),
-        };
-        let lid = if let Some(existing) = lineages_by_zone.get(&zone_key) {
-            existing.clone()
-        } else {
-            let id = next_unique_lineage_id(tx)?;
-            insert_lineage(tx, &id, &goal.repo_id, &owns_paths, &[], now)?;
-            lineages_by_zone.insert(zone_key, id.clone());
-            id
-        };
-        let mut deps: Vec<String> = Vec::with_capacity(pc.depends_on.len());
-        for dep in &pc.depends_on {
-            if dep == &pc.slug {
-                return Err(StoreError::Invalid("plan card cannot depend on itself"));
-            }
-            let Some(dep_id) = slug_to_card_id.get(dep) else {
-                return Err(StoreError::Invalid(
-                    "plan card depends_on references unknown slug",
-                ));
-            };
-            deps.push(dep_id.clone());
-        }
-        let mut card_spec =
-            crate::model::CardSpec::new(&pc.slug, pc.kind, &pc.title.text, &pc.title.text);
-        card_spec.depends_on = deps.clone();
-        card_spec.owns_paths = owns_paths;
-        card_spec.milestone = Some(pc.milestone.as_str().to_owned());
-        let spec = crate::manager::codec::spec_to_value(&card_spec);
-        new_card_storage.push((cid.clone(), lid, pc.slug.clone(), spec, deps));
-    }
-
-    let (hold_reason, hold_kind) = if mode == LaunchMode::Hold {
-        (Some("launch_hold"), Some("human"))
-    } else {
-        (None, None)
+    let place = plan_cards::Place {
+        goal_id: &goal.id,
+        repo_id: &goal.repo_id,
+        held: mode == LaunchMode::Hold,
+        zone_owns,
     };
-    let new_cards: Vec<NewCard<'_>> = plan
-        .cards
-        .iter()
-        .zip(&new_card_storage)
-        .map(|(pc, (cid, lid, slug, spec, deps))| {
-            let card_state = if mode == LaunchMode::Hold {
-                "held"
-            } else if deps.is_empty() {
-                "ready"
-            } else {
-                "waiting"
-            };
-            NewCard {
-                id: cid,
-                goal_id: &goal.id,
-                repo_id: &goal.repo_id,
-                lineage_id: lid,
-                slug,
-                kind: card_kind_str(pc.kind),
-                spec,
-                depends_on: deps,
-                state: card_state,
-                acceptance_ref: None,
-                acceptance_hashes: &[],
-                hold_reason,
-                hold_kind,
-                created_at: Some(now),
-            }
-        })
-        .collect();
-    insert_cards(tx, &new_cards, now)?;
+    plan_cards::insert(tx, &place, &plan.cards, &issued_cards, |_| None, now)?;
     Ok(issued_cards)
 }
 
@@ -1419,9 +1314,9 @@ fn take_in(
     // before each card runs (DN-14).
     let result = run_intake(tx, goal, specs, None, now, &mut |kind| {
         let id = if kind == Kind::Card {
-            next_unique_card_id(tx)
+            plan_cards::new_card_id(tx)
         } else {
-            next_unique_lineage_id(tx)
+            plan_cards::new_lineage_id(tx)
         };
         id.unwrap_or_else(|err| {
             failure = Some(err);
@@ -1720,16 +1615,6 @@ fn default_effects() -> Vec<String> {
         .collect()
 }
 
-fn card_kind_str(kind: CardKind) -> &'static str {
-    match kind {
-        CardKind::Build => "build",
-        CardKind::Test => "test",
-        CardKind::Plan => "plan",
-        CardKind::Chore => "chore",
-        _ => "build",
-    }
-}
-
 pub(super) fn map_store_err(err: StoreError) -> SessionError {
     match err {
         StoreError::NotFound { .. } => SessionError::NotFound,
@@ -1740,12 +1625,6 @@ pub(super) fn map_store_err(err: StoreError) -> SessionError {
         StoreError::Invalid(msg) => SessionError::Invalid(msg),
         other => SessionError::Store(other),
     }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum LineageKey {
-    Zone(String),
-    CardSlug(String),
 }
 
 pub(crate) fn is_valid_zone_id(zone_id: &str) -> bool {
@@ -1866,55 +1745,6 @@ pub(crate) fn resolve_confirmed_zone_owns(
     }
 
     Ok(Ok(zone_owns))
-}
-
-fn validate_plan_dependencies(cards: &[orch_contract::PlanCard]) -> Result<(), StoreError> {
-    let mut slug_to_idx: HashMap<&str, usize> = HashMap::with_capacity(cards.len());
-    for (idx, card) in cards.iter().enumerate() {
-        if slug_to_idx.insert(card.slug.as_str(), idx).is_some() {
-            return Err(StoreError::Invalid("duplicate plan card slug"));
-        }
-    }
-    let mut deps_of: Vec<Vec<usize>> = Vec::with_capacity(cards.len());
-    for card in cards {
-        let mut edges = Vec::with_capacity(card.depends_on.len());
-        for dep in &card.depends_on {
-            if dep == &card.slug {
-                return Err(StoreError::Invalid("plan card cannot depend on itself"));
-            }
-            let Some(&dep_idx) = slug_to_idx.get(dep.as_str()) else {
-                return Err(StoreError::Invalid(
-                    "plan card depends_on references unknown slug",
-                ));
-            };
-            edges.push(dep_idx);
-        }
-        deps_of.push(edges);
-    }
-
-    // 3-color DFS cycle check (DESIGN.md §3.2): 0 = unvisited, 1 = visiting, 2 = visited.
-    fn visit(node: usize, deps_of: &[Vec<usize>], state: &mut [u8]) -> Result<(), StoreError> {
-        state[node] = 1;
-        for &next in &deps_of[node] {
-            match state[next] {
-                0 => visit(next, deps_of, state)?,
-                1 => {
-                    return Err(StoreError::Invalid("plan card depends_on contains a cycle"));
-                }
-                _ => {}
-            }
-        }
-        state[node] = 2;
-        Ok(())
-    }
-
-    let mut state = vec![0u8; cards.len()];
-    for idx in 0..cards.len() {
-        if state[idx] == 0 {
-            visit(idx, &deps_of, &mut state)?;
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]
