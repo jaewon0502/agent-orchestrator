@@ -136,6 +136,56 @@ fn a_reason_is_one_plain_word_both_ways() {
     read::<StallCode>(json!(7)).unwrap_err();
 }
 
+#[test]
+fn the_hold_and_the_worker_limit_have_their_labels() {
+    // §27.12: the action and the setting are drawn by name, the options of the limit by theirs.
+    assert_eq!(ActionKind::BlueprintHold.as_str(), "blueprint_hold");
+    assert!(!ActionKind::BlueprintHold.always_human_only());
+    assert_eq!(SettingKey::MemoryMaxWorkers.as_str(), "memory.max_workers");
+    assert_eq!(SettingKey::MemoryMaxWorkers.shape(), SettingShape::Scalar);
+    let args = |key: &str| {
+        let m = MessageKey::ALL
+            .into_iter()
+            .find(|m| m.as_str() == key)
+            .unwrap_or_else(|| panic!("{key}"));
+        assert!(m.text_args().is_empty(), "{key}");
+        m.args().to_vec()
+    };
+    assert!(args("action.blueprint_hold.label").is_empty());
+    assert!(args("setting.memory.max_workers").is_empty());
+    assert!(args("value.max_workers.auto").is_empty());
+    assert_eq!(args("value.max_workers.up_to"), ["value"]);
+}
+
+#[test]
+fn of_the_actions_of_screens_0_to_3_only_the_blueprint_hold_names_its_goal_in_the_params() {
+    // §27.5 '목표를 매개변수로 받지 않는 액션': 3 of phase0, 7 of blueprint, 4 of prepare and 5
+    // of launch take the goal from `target`. `phase0_start` has no goal yet.
+    let mut by_target = std::collections::BTreeMap::new();
+    let mut by_params = Vec::new();
+    for p in samples::action_params_all() {
+        let kind = p.action().as_str();
+        let screen = kind.split('_').next().unwrap();
+        if !["phase0", "blueprint", "prepare", "launch"].contains(&screen) || kind == "phase0_start"
+        {
+            continue;
+        }
+        if serde_json::to_value(&p).unwrap().get("goal_id").is_some() {
+            by_params.push(kind);
+        } else {
+            *by_target.entry(screen).or_insert(0) += 1;
+        }
+    }
+    assert_eq!(by_params, ["blueprint_hold"]);
+    let want = [
+        ("blueprint", 7),
+        ("launch", 5),
+        ("phase0", 3),
+        ("prepare", 4),
+    ];
+    assert_eq!(by_target, want.into());
+}
+
 /// `CardRow` as a peer built before this note reads it.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]

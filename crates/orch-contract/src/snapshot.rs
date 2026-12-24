@@ -737,7 +737,9 @@ pub struct CardRow {
     /// `None` writes no key (§27.1), here and in the next two.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hold_reason: Option<DisplayText>,
-    /// The stored time before which the engine does not try the card again.
+    /// The time before which the engine does not try the card again: its stored back-off, or for a
+    /// card in judging the earliest end of a judge's exclusion. `stall.reason = retry_at` always
+    /// comes with it. The engine sends a stored 0 or a time already past as `None`.
     #[serde(serialize_with = "crate::json::finite_opt")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_at: Option<f64>,

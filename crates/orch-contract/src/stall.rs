@@ -106,7 +106,8 @@ open_list! {
         HeldInfra = "held_infra",
         /// The queue paused itself when the screen that held its lease was lost (§26.6).
         LeaseLost = "lease_lost",
-        /// Backing off after a failure until `retry_at`.
+        /// Not tried again before `CardRow.retry_at`, which always stands beside it: the card backs
+        /// off after a failure, or every judge left for it is set aside for a while.
         RetryAt = "retry_at",
         /// Every route it could use is off or out of quota.
         NoRoute = "no_route",

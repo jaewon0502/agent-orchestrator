@@ -3232,7 +3232,7 @@ class CardRow:
     hold: HoldBrief | None
     # 아래 셋은 None이면 키를 쓰지 않는다(§27.1 '판 고정 뒤 더한 칸')
     hold_reason: DisplayText | None = None   # 저장된 보류 이유. 비밀값을 가리고 300자까지. 작업자·시험 글이 섞일 수 있어 origin=WORKER
-    retry_at: float | None = None       # 이 시각까지는 다시 시도하지 않는다(저장된 값 그대로)
+    retry_at: float | None = None       # 이 시각까지는 다시 시도하지 않는다. 저장된 카드의 재시도 시각, 판정 중인 카드면 빠져 있는 판정자가 가장 먼저 돌아오는 시각. stall.reason이 RETRY_AT이면 늘 있다. 저장된 값이 0이거나 이미 지난 시각이면 None
     stall: StallReason | None = None    # 끝나지 않은 카드가 움직이지 않는 이유. 작업자가 돌고 있거나 바로 다음 차례면 None
 
 class StallClass(StrEnum): ENVIRONMENT; IMPLEMENTATION; CARD; ORDER; PERSON   # 누구의 일인가: 기계·계정·도구, 실패한 작업, 카드 내용, 다른 일 기다림, 사람이 고른 것
@@ -3392,12 +3392,12 @@ class StatusJson:                    # `orch status --json`. 자유 글(DisplayT
     limits: tuple[LimitRow, ...]
     goals: tuple[GoalStatus, ...]
     todo: tuple[TodoBrief, ...]
-    stalled: tuple[StalledCard, ...] | None = None   # stall이 있는 카드, 스냅숏 순서. 그런 카드가 없거나 엔진이 답하지 않으면 키를 쓰지 않는다(§27.1 '판 고정 뒤 더한 칸')
+    stalled: tuple[StalledCard, ...] | None = None   # stall이 있는 카드, 스냅숏 순서. 키가 없는 세 경우는 아래 '움직이지 않는 이유'
 ```
 
 `StatusJson`에 자유 글이 없으므로 스크립트가 이 출력을 다른 에이전트에 넘겨도 프롬프트 인젝션 통로가 되지 않는다.
 
-**움직이지 않는 이유(`StallReason`, §27.3):** 홈과 `orch status`는 같은 `CardRow.stall`을 읽는다. 이유 목록은 엔진과 함께 늘어나므로 읽는 쪽은 모르는 이유나 부류를 거절하지 않고 그대로 갖고 있는다(Rust의 `Other`). 화면은 모르는 이유면 부류의 일반 문구를 쓰고, 부류까지 모르면 이유 줄을 비운다. 이유와 부류는 소문자·숫자·밑줄로 된 64자 이하 낱말만 받아 문장이 들어올 수 없고, 이 낱말을 화면에 그대로 찍지 않는다. 보류한 카드의 이유 문장은 `CardRow.hold_reason`이며 `StatusJson`에는 싣지 않는다.
+**움직이지 않는 이유(`StallReason`, §27.3):** 홈과 `orch status`는 같은 `CardRow.stall`을 읽는다. 이유 목록은 엔진과 함께 늘어나므로 읽는 쪽은 모르는 이유나 부류를 거절하지 않고 그대로 갖고 있는다(Rust의 `Other`). 화면은 모르는 이유면 부류의 일반 문구를 쓰고, 부류까지 모르면 이유 줄을 비운다. 이유와 부류는 소문자·숫자·밑줄로 된 64자 이하 낱말만 받아 문장이 들어올 수 없고, 이 낱말을 화면에 그대로 찍지 않는다. 보류한 카드의 이유 문장은 `CardRow.hold_reason`이며 `StatusJson`에는 싣지 않는다. `StatusJson`에 `stalled` 키가 없는 경우는 셋이다. 이유가 있는 카드가 없을 때, 엔진이 답하지 않을 때, 그리고 엔진이 이유를 보내지 않을 때다. 엔진은 계약 판이 같은 `orch`에만 이유를 보내므로(§27.1), `orch`를 새로 깐 뒤에도 옛 엔진이 계속 돌고 있으면 멈춘 카드가 있어도 키가 없다. 그래서 스크립트는 키가 없다는 것만 보고 멈춘 카드가 없다고 읽지 않는다. `contract_version`은 엔진의 판이고, 이 `orch`의 판과 같을 때만 키가 없는 것이 '멈춘 카드 없음'이다.
 
 **품질 전략 항목(`U50`, `U51`, `U53`, `U54`, `U57`):** 사람이 보는 표는 §26.4다. "그 안에서"의 키는 `Enter`로 연 화면 안에서만 걸린다(§26.11).
 
@@ -3485,7 +3485,7 @@ class ActionResponse:
 | `blueprint_cancel` | - | 새 `blueprint` | 아니요(확인 모달) | - |
 | `prepare_retry`, `prepare_fix_auto`, `prepare_back_to_blueprint`, `prepare_cancel` | - | 새 `prepare` | 아니요 | - |
 | `launch_now`, `launch_hold`, `launch_seed_only` | - | 새 `launch` | 아니요 | - |
-| `blueprint_hold` | `goal_id` | 새 `blueprint` | 아니요 | - (화면 1 `Auto`의 확정 카운트다운을 멈춘다. 멈춤은 `countdown`의 `deadline_at: null`로 보이고, 그 뒤에는 사람이 `blueprint_confirm`을 보내야 확정된다. 이미 멈췄으면 그대로 두고, 이미 확정됐으면 `stale`) |
+| `blueprint_hold` | `goal_id`(`blueprint_` 액션 가운데 이것만. 아래 예외) | 새 `blueprint` | 아니요 | - (화면 1 `Auto`의 확정 카운트다운을 멈춘다. 멈춤은 `countdown`의 `deadline_at: null`로 보이고, 그 뒤에는 사람이 `blueprint_confirm`을 보내야 확정된다. 이미 멈췄으면 그대로 두고, 이미 확정됐으면 `stale`) |
 | `launch_revise` / `launch_replace_cards` | `text` / `cards_json` | 새 `launch` (카드는 v4 `card_add` 접수 경로) | 아니요 | `violations` |
 | `feedback_submit` | `goal_id`, `text` | 새 `feedback` | 아니요 | `Receipt(F…)` |
 | `package_decide` | `request_id`(D…), `decision`(approve, reject) | 새 `package` | 아니요 | - |
@@ -3526,7 +3526,7 @@ class ActionResponse:
 | `briefing_mark_read`, `todo_dismiss` | `briefing_id` / `item_id`(참고·정리만) | 새 `ux_misc` | 아니요 | - |
 | `confirm` | `challenge_id` | 새 `confirm`(도전은 원래 요청 해시에 묶인 1회용) | -(이것이 확인 모달의 답) | 원래 액션의 응답 |
 
-- **목표를 매개변수로 받지 않는 액션:** 화면 0~3의 `phase0_answer`·`phase0_questions_done`·`phase0_cancel`, `blueprint_`로 시작하는 일곱 액션, `prepare_`로 시작하는 네 액션, `launch_`로 시작하는 다섯 액션은 `target{kind: goal, id}`로 목표를 고른다. 매개변수에 `goal_id`를 더하지 않는 것은 지금 요청을 그대로 두기 위해서다. `target`을 빼도 되는 것은 그 액션을 받는 단계(§25)에 있는 목표가 하나뿐일 때다. 그런 목표가 둘 이상인데 `target`이 없거나, `target`이 목표가 아니거나, `expect.blueprint.goal_id`가 `target`과 다르면 엔진은 `REJECTED`(`bad_request`)로 답한다. 고른 목표가 이미 그 단계를 지났으면 `STALE`이다.
+- **목표를 매개변수로 받지 않는 액션:** 화면 0~3의 `phase0_answer`·`phase0_questions_done`·`phase0_cancel`, `blueprint_hold`를 뺀 `blueprint_` 일곱 액션, `prepare_`로 시작하는 네 액션, `launch_`로 시작하는 다섯 액션은 `target{kind: goal, id}`로 목표를 고른다. 매개변수에 `goal_id`를 더하지 않는 것은 지금 요청을 그대로 두기 위해서다. `target`을 빼도 되는 것은 그 액션을 받는 단계(§25)에 있는 목표가 하나뿐일 때다. 그런 목표가 둘 이상인데 `target`이 없거나, `target`이 목표가 아니거나, `expect.blueprint.goal_id`가 `target`과 다르면 엔진은 `REJECTED`(`bad_request`)로 답한다. 고른 목표가 이미 그 단계를 지났으면 `STALE`이다. **예외는 `blueprint_hold` 하나다.** 멈출 목표를 `params.goal_id`로 고르고, `target`은 빼도 된다. 화면 1에 목표가 둘 이상이어도 같다. `target`이나 `expect.blueprint`를 함께 보냈는데 다른 목표를 가리키면 `REJECTED`(`bad_request`)이고, 그 목표가 화면 1을 이미 지났으면 `STALE`이다. 어느 판을 보고 눌렀는지는 따지지 않는다.
 - **`phase0_start`의 답:** 질문과 설계안을 만드는 모델 호출이 뒤따르므로 엔진은 `ACCEPTED`로 답하고 `result`에 새 목표(`ActionResult.goal`)를 싣는다. `effects`는 비었거나 그 목표 하나다. 목표와 세션은 뒤따르는 `goal_upsert`·`phase0_update`로 온다. 받는 쪽은 `DONE`도 같은 뜻으로 받는다. `orch "문장"`(§18.1, §22.4)이 새 목표를 만들 때는 `target{kind: repo, id}`로 보내므로 등록된 저장소에서만 된다. orch가 모르는 폴더나 빈 폴더는 화면 0으로 간다(§25.1 진입 경로 1).
 - **`skills_confirm`:** 흐름은 §24.4다. `sha256s`는 사람이 본 목록의 해시라 그새 바뀐 스킬이 있으면 `STALE`이다.
 - **`blueprint_set_playbook`(`U53`):** 엔진이 플레이북 틀(`playbooks`, §28.3)로 다시 채운 새 판을 만들고(바뀌는 것은 §25.2) `playbook_auto=False`로 둔다. 설명 글은 계획 모델이 다시 쓰므로 `ACCEPTED` 뒤 `phase0_update`로 온다. 매개변수가 `kind`가 아닌 것은 `ActionParams` 태그와 겹치기 때문이다(§27.1).

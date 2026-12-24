@@ -1,6 +1,8 @@
 use super::*;
 use crate::socket::{self, tests as fixture};
-use orch_contract::{ActionRequest, ActionStatus, EngineState, GoalPhase, StatusJson, TodoKind};
+use orch_contract::{
+    ActionRequest, ActionStatus, CONTRACT_VERSION, EngineState, GoalPhase, StatusJson, TodoKind,
+};
 use rustix::event::PollFlags;
 use serde_json::{Value, json};
 use std::{
@@ -335,6 +337,34 @@ fn live_status_leaves_the_stalled_key_out_when_no_card_has_a_reason() {
     )
     .unwrap();
     let raw: Value = serde_json::from_str(&report.to_json().unwrap().unwrap()).unwrap();
+    assert_eq!(raw.get("stalled"), None);
+}
+
+#[test]
+fn status_of_another_contract_version_has_no_stalled_key_and_names_that_version() {
+    // §27.4: such an engine sends no reasons, so the missing key does not say that no card is
+    // stuck. `contract_version` is the engine's, not the one this `orch` was built with.
+    let dir = installation();
+    let root = dir.path();
+    let major = CONTRACT_VERSION.split('.').next().unwrap();
+    let theirs = format!("{major}.99999");
+    let mut hello = fixture::hello();
+    hello["result"]["contract_version"] = json!(theirs);
+    hello["result"]["contract_match"] = json!(false);
+    let report = serve(
+        root,
+        hello,
+        |_| {
+            let mut v = fixture::snapshot();
+            v["result"]["contract_version"] = json!(theirs);
+            v
+        },
+        || status(root),
+    )
+    .unwrap();
+    assert_eq!(report.exit_code(), 0);
+    let raw: Value = serde_json::from_str(&report.to_json().unwrap().unwrap()).unwrap();
+    assert_eq!(raw["contract_version"], json!(theirs));
     assert_eq!(raw.get("stalled"), None);
 }
 

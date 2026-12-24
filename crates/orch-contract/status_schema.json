@@ -619,7 +619,7 @@
       "$ref": "#/$defs/Modes"
     },
     "stalled": {
-      "description": "The cards with a `CardRow.stall`, in the order of the snapshot. Left out when there is\nnone, and when no engine answers: the reason is of the moment, not of the database.",
+      "description": "The cards with a `CardRow.stall`, in the order of the snapshot. The key is left out in three\ncases: no card has a reason; no engine answers, since the reason is of the moment and not of\nthe database; or the engine does not send the reasons, as one of another contract version\nthan this `orch`. So a missing key alone does not say that no card is stuck.",
       "items": {
         "$ref": "#/$defs/StalledCard"
       },

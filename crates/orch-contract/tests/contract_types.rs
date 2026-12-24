@@ -502,7 +502,6 @@ fn the_section_27_14_extensions_exist() {
         "skills_confirm",
         "settings_set_list",
         "settings_pin",
-        "blueprint_hold",
     ] {
         assert!(actions.contains(&a), "action {a}");
         if a != "skills_confirm" {
@@ -537,7 +536,6 @@ fn the_section_27_14_extensions_exist() {
         "skills.auto_scan",
         "parser.enabled",
         "parser.pins",
-        "memory.max_workers",
     ] {
         assert!(settings.contains(&k), "setting {k}");
         let label = format!("setting.{k}");

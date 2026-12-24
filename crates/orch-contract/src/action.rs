@@ -634,6 +634,8 @@ pub enum ActionParams {
         offering_id: Option<String>,
     },
     /// Stops the `Auto` countdown of the blueprint of `goal_id`; the person confirms it then.
+    /// The one action of screens 0 to 3 whose goal is named here and not by `target`: `target` may
+    /// be left out, and one that names another goal is refused (`bad_request`, §27.5).
     #[serde(rename = "blueprint_hold")]
     BlueprintHold { goal_id: String },
 }
