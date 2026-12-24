@@ -5,11 +5,11 @@
 //! marker file.
 
 use std::ffi::OsStr;
-use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::Command;
 
 use super::{Git, GitOptions, GitVersion, Run};
+use crate::test_program::install;
 
 /// A commit id no object store here holds. `refs/remotes/origin/HEAD` names it, and in a
 /// work tree so does `HEAD`.
@@ -124,12 +124,10 @@ fn lured(lure: Lure, work_tree: bool) -> Lured {
     let git = Git::new(&root.join("gitconfig"), GitOptions::default()).expect("git");
     let marker = root.join("marker");
     let prog = root.join("prog");
-    std::fs::write(
+    install(
         &prog,
-        format!("#!/bin/sh\necho \"$@\" >> '{}'\nexit 1\n", marker.display()),
-    )
-    .expect("prog");
-    std::fs::set_permissions(&prog, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        &format!("#!/bin/sh\necho \"$@\" >> '{}'\nexit 1\n", marker.display()),
+    );
     let init = |path: &PathBuf, bare: bool| {
         let mut args = vec![
             OsStr::new("init"),

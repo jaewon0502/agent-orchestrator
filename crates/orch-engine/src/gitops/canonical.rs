@@ -1976,6 +1976,7 @@ fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<String, String>) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_program::install;
 
     #[test]
     fn blob_bytes_gives_raw_content_and_none_past_the_limit() {

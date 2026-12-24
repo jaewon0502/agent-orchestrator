@@ -178,6 +178,8 @@ pub(super) mod testing {
     use std::thread;
     use std::time::{Duration, Instant};
 
+    use crate::test_program::install;
+
     thread_local! {
         pub(super) static DEADLINE_CAP: Cell<Option<Duration>> = const { Cell::new(None) };
     }
@@ -344,6 +346,7 @@ mod tests {
     use std::time::Instant;
 
     use super::*;
+    use crate::test_program::install;
 
     /// A git that answers `version` like a real one and runs `body` for any other command.
     fn fake_git(dir: &Path, body: &str) -> Git {

@@ -760,6 +760,7 @@ mod tests {
     use super::*;
     use crate::criteria::Expect;
     use crate::gitops::{CollectOpts, Git, GitOptions};
+    use crate::test_program::install;
     use std::os::unix::fs::symlink;
     use std::time::{SystemTime, UNIX_EPOCH};
 

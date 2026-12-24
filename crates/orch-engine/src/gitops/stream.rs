@@ -249,6 +249,7 @@ mod tests {
 
     use super::super::runner::GitOptions;
     use super::*;
+    use crate::test_program::install;
 
     fn kept(stderr: &[u8]) -> String {
         GitError::new(Vec::new(), 1, stderr, None).stderr_tail
