@@ -128,7 +128,7 @@ flowchart LR
 
 | 회사 | CLI | 구독 | 쓰임 |
 |---|---|---|---|
-| Anthropic | Claude Code (`claude -p`) | Claude 구독 | 작업자와 판정. 처음 만드는 설정은 Claude만 씁니다. P1b의 첫 지휘관 후보 |
+| Anthropic | Claude Code (`claude -p`) | Claude 구독 | 작업자와 판정. 처음 만드는 설정은 설치되고 로그인된 CLI를 모두 씁니다. P1b의 첫 지휘관 후보 |
 | Google | Antigravity CLI (`agy -p`) | Google AI Pro | 두 번째 회사의 작업자와 판정 |
 | OpenAI | Codex | ChatGPT 구독(Rust 판) | Python 참조판(`orch`)에서는 꺼 둠: 설정 검사가 `codex` 하네스를 거절하므로 자격증명을 등록해도 쓸 수 없음. Rust 판은 ChatGPT 구독 로그인 경로(`codex_chatgpt`)로 작업자를 연결함 |
 

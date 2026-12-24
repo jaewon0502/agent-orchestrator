@@ -19,7 +19,7 @@ use super::apply::{self, ApplyFailure};
 use super::{Error, live, runtime};
 use crate::gitops::{Canonical, Git, GitOptions};
 use crate::phase0::folder::{self, FolderGuard};
-use crate::policy::init;
+use crate::policy::{edit, init};
 use crate::router::Offering;
 use crate::skills;
 use crate::state::{StatePaths, root_owned_or_absent};
@@ -87,6 +87,7 @@ pub fn prepare(paths: &StatePaths, config_root: &Path) -> Result<()> {
         "attempts",
         "cli",
         "agy-homes",
+        "codex-homes",
         "artifacts",
         "logs",
     ] {
@@ -125,76 +126,281 @@ fn private_dir(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// The CLIs the first control files may name. Claude Code takes its tier names as model
-/// names; the others need the name of a model their login can call.
+/// The CLIs the control files may name. Claude Code takes its tier names as model names; the
+/// others need the names of models their login can call.
 #[derive(Clone, Debug, Default)]
 pub struct Found {
     pub claude: bool,
-    pub agy_model: Option<String>,
-    pub codex_model: Option<String>,
+    pub agy: Option<Models>,
+    pub codex: Option<Models>,
+}
+
+impl Found {
+    /// The CLIs the first control files would name: none when what was found cannot fill the
+    /// roles.
+    #[must_use]
+    pub fn harnesses(&self) -> Vec<&'static str> {
+        let chosen = self.chosen().unwrap_or_default();
+        chosen.iter().map(|(cli, _)| cli.harness).collect()
+    }
+
+    /// The CLIs that fill the roles together, the first of them in the lead. A single model
+    /// does not: nothing could judge its work (§8.4, `ProblemKind::NoCrossVerifier`).
+    fn chosen(&self) -> Option<Vec<(&'static Cli, Option<Models>)>> {
+        let all: Vec<_> = CLIS
+            .iter()
+            .filter_map(|cli| Some((cli, cli.models(self)?)))
+            .collect();
+        let (lead, models) = all.first()?;
+        let two = all.len() > 1 || models.as_ref().is_none_or(|m| m.second.is_some());
+        // Codex takes no planning call yet.
+        (two && lead.harness != "codex").then_some(all)
+    }
+}
+
+/// The models of one login.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Models {
+    /// The one that plans and builds.
+    pub main: String,
+    /// Another one, which judges the first while no other CLI does: a Claude model for agy
+    /// (§0 decision 5), another OpenAI model for Codex.
+    pub second: Option<String>,
+}
+
+/// A CLI as the control files name it, with the vendor of each alias.
+struct Cli {
+    harness: &'static str,
+    route: &'static str,
+    main: (&'static str, &'static str),
+    second: (&'static str, &'static str),
+}
+
+/// In the order the first control files prefer them.
+const CLIS: [Cli; 3] = [
+    Cli {
+        harness: "claude",
+        route: "claude_plan",
+        main: ("default", "anthropic"),
+        second: ("alt_tier", "anthropic"),
+    },
+    Cli {
+        harness: "agy",
+        route: "google_plan",
+        main: ("default", "google"),
+        second: ("judge", "anthropic"),
+    },
+    Cli {
+        harness: "codex",
+        route: "codex_chatgpt",
+        main: ("writer", "openai"),
+        second: ("judge", "openai"),
+    },
+];
+
+/// Where an offering goes in a role's list.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum End {
+    First,
+    Last,
+}
+
+impl Cli {
+    /// The models of `found` for this CLI: `None` when it is not there, or its model has no
+    /// name a control file can hold. The shipped aliases already name Claude Code's.
+    fn models(&self, found: &Found) -> Option<Option<Models>> {
+        let ours = match self.harness {
+            "claude" => return found.claude.then_some(None),
+            "agy" => &found.agy,
+            _ => &found.codex,
+        };
+        let named =
+            |m: &String| !m.is_empty() && !m.contains(['"', '\\']) && !m.contains(char::is_control);
+        let ours = ours.as_ref().filter(|m| named(&m.main))?;
+        Some(Some(Models {
+            main: ours.main.clone(),
+            second: ours.second.clone().filter(named),
+        }))
+    }
+
+    /// Its offerings in the lead, with its second model where it has one: alone the two judge
+    /// each other (§8.4).
+    fn lead(&self, two: bool, alone: bool) -> Vec<(&'static str, &'static str, &'static str)> {
+        let main = self.main.0;
+        let second = if two { self.second.0 } else { main };
+        // Gemini builds and the Claude model in agy judges (§23.1).
+        let chore = if self.harness == "agy" { main } else { second };
+        let mut all = vec![
+            ("plan", main, "high"),
+            ("test", second, "high"),
+            ("build", main, "high"),
+            ("verify", second, "high"),
+            ("chore", chore, "medium"),
+        ];
+        if alone {
+            all.push(("verify", main, "high"));
+        }
+        all
+    }
+
+    /// Its offerings beside another CLI: first where it checks the other's work (§3.1, §8.4),
+    /// last where it works.
+    fn beside(&self) -> Vec<(&'static str, &'static str, End)> {
+        vec![
+            ("plan", "high", End::Last),
+            ("test", "high", End::First),
+            ("build", "high", End::Last),
+            ("verify", "high", End::First),
+            ("chore", "medium", End::Last),
+        ]
+    }
+
+    fn offering(&self, alias: &str, effort: &str) -> toml::Table {
+        [
+            ("harness", self.harness),
+            ("route", self.route),
+            ("model", alias),
+            ("effort", effort),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.into()))
+        .collect()
+    }
+
+    /// `routes` with this CLI beside those it names.
+    fn routed(&self, routes: String) -> Option<String> {
+        self.beside()
+            .into_iter()
+            // Codex takes no planning call yet.
+            .filter(|(role, ..)| self.harness != "codex" || *role != "plan")
+            .try_fold(routes, |text, (role, effort, end)| {
+                with_offering(&text, role, &self.offering(self.main.0, effort), end)
+            })
+    }
+
+    /// `aliases` with this CLI's models. A model the person already named stays.
+    fn aliased(&self, aliases: String, models: &Models, two: bool) -> Option<String> {
+        let mut text = aliases;
+        let second = models.second.as_ref().filter(|_| two);
+        for ((alias, vendor), model) in [(self.main, Some(&models.main)), (self.second, second)] {
+            let Some(model) = model else { continue };
+            let tables = ["harness", self.harness, alias];
+            let old: toml::Table = toml::from_str(&text).ok()?;
+            let theirs = tables
+                .iter()
+                .try_fold(&toml::Value::Table(old), |t, k| t.get(k))
+                .cloned();
+            let theirs = theirs.as_ref().and_then(|t| t.get("model")?.as_str());
+            if theirs.is_some_and(|m| !m.trim().is_empty()) {
+                continue;
+            }
+            for (key, value) in [("model", model.as_str()), ("vendor", vendor)] {
+                text = edit::set_in(&text, &tables, key, Some(&value.into()))
+                    .ok()?
+                    .text;
+            }
+        }
+        Some(text)
+    }
+}
+
+/// The model the shipped aliases name for `cli`.
+fn shipped_model(cli: &Cli) -> Option<Models> {
+    let aliases: toml::Table = toml::from_str(init::template_text("aliases.toml")?).ok()?;
+    let alias = aliases.get("harness")?.get(cli.harness)?.get(cli.main.0)?;
+    Some(Models {
+        main: alias.get("model")?.as_str()?.to_owned(),
+        second: None,
+    })
+}
+
+/// `routes` with `offering` in the list of `role`. A list with one offering to a line, as the
+/// shipped file has them, keeps its comments.
+fn with_offering(routes: &str, role: &str, offering: &toml::Table, end: End) -> Option<String> {
+    let mut want: toml::Table = toml::from_str(routes).ok()?;
+    let list = want.get_mut("roles")?.get_mut(role)?.get_mut("offerings")?;
+    let items = list.as_array_mut()?;
+    let index = if end == End::First { 0 } else { items.len() };
+    items.insert(index, toml::Value::Table(offering.clone()));
+    let list = list.clone();
+    let line = |key: &str| offering[key].as_str().unwrap_or_default();
+    let line = format!(
+        "  {{ harness = \"{}\", route = \"{}\", model = \"{}\", effort = \"{}\" }},\n",
+        line("harness"),
+        line("route"),
+        line("model"),
+        line("effort"),
+    );
+    in_place(routes, role, &line, end)
+        .filter(|text| toml::from_str::<toml::Table>(text).is_ok_and(|t| t == want))
+        .or_else(|| {
+            let whole = edit::set_in(routes, &["roles", role], "offerings", Some(&list)).ok()?;
+            Some(whole.text)
+        })
+}
+
+fn in_place(routes: &str, role: &str, line: &str, end: End) -> Option<String> {
+    const LIST: &str = "\nofferings = [\n";
+    let table = routes.find(&format!("[roles.{role}]"))?;
+    let first = table + routes[table..].find(LIST)? + LIST.len();
+    // From the line break before the list, so that an empty list ends too.
+    let last = first + routes[first - 1..].find("\n]")?;
+    let (head, tail) = routes.split_at(if end == End::First { first } else { last });
+    Some(format!("{head}{line}{tail}"))
 }
 
 /// Write the first control files (§23.1) into the control folder `dir`: the shipped ones
-/// ([`init`]) without the CLIs that are not in `found`, and with a verifier of another model
-/// for every writer (§8.4). They take effect when the person confirms them
-/// (`control_apply`). `false`, and nothing written, when there are routes already.
+/// ([`init`]) for the CLIs in `found`, with a verifier of another model for every writer where
+/// there is one (§8.4). They take effect when the person confirms them (`control_apply`).
+/// `false`, and nothing written, when there are routes already.
 ///
 /// # Errors
-/// [`InstallError::NoCli`] when what was found cannot fill the roles: Claude Code has two
-/// models and is enough alone, agy and Codex name one model each and need another CLI. Or a
-/// file could not be written.
+/// [`InstallError::NoCli`] when what was found cannot fill the roles ([`Found::harnesses`]). Or
+/// a file could not be written.
 pub fn write_control(dir: &Path, found: &Found) -> Result<bool> {
-    let name = |model: &Option<String>| {
-        model
-            .clone()
-            .filter(|m| !m.is_empty() && !m.contains(['"', '\\']) && !m.contains(char::is_control))
-    };
     if dir.join("routes.toml").symlink_metadata().is_ok() {
         return Ok(false);
     }
-    let (agy, codex) = (name(&found.agy_model), name(&found.codex_model));
-    if !found.claude && (agy.is_none() || codex.is_none()) {
+    let clis = found.chosen().ok_or(InstallError::NoCli)?;
+    let Some(((lead, models), others)) = clis.split_first() else {
         return Err(InstallError::NoCli);
-    }
+    };
     let shipped = |file| init::template_text(file).unwrap_or_default();
+    let codex = clis.iter().any(|(cli, _)| cli.harness == "codex");
     let mut routes: String = shipped("routes.toml")
         .split_inclusive('\n')
-        .filter(|line| {
-            (found.claude || !line.starts_with("  { harness = \"claude\""))
-                && (agy.is_some() || !line.starts_with("  { harness = \"agy\""))
-        })
+        .filter(|line| !line.starts_with("  { harness = "))
+        .filter(|line| !(codex && line.starts_with("  # { harness = \"codex\"")))
         .collect();
-    let mut aliases = match &agy {
-        Some(model) => shipped("aliases.toml").replacen(
-            "model = \"\"\nvendor = \"google\"",
-            &format!("model = \"{model}\"\nvendor = \"google\""),
-            1,
-        ),
-        None => shipped("aliases.toml")
+    let mut aliases = shipped("aliases.toml").to_owned();
+    if !clis.iter().any(|(cli, _)| cli.harness == "agy") {
+        aliases = aliases
             .split("\n\n")
             .filter(|part| !part.starts_with("[harness.agy."))
             .collect::<Vec<_>>()
-            .join("\n\n"),
+            .join("\n\n");
+    }
+    let alone = others.is_empty();
+    let two = |models: &Option<Models>| {
+        // The shipped aliases name two models of Claude Code.
+        models.as_ref().is_none_or(|m| alone && m.second.is_some())
     };
-    let verify = "[roles.verify]\nofferings = [\n";
-    if codex.is_none() && agy.is_none() {
-        let line = "  { harness = \"claude\", route = \"claude_plan\", model = \"default\", effort = \"high\" },\n";
-        routes = routes.replacen(verify, &format!("{verify}{line}"), 1);
-    }
-    if let Some(model) = &codex {
-        let line = "  { harness = \"codex\", route = \"codex_chatgpt\", model = \"writer\", effort = \"high\" },\n";
-        routes = routes.replacen(verify, &format!("{verify}{line}"), 1);
-        routes = routes.replacen(
-            "  # { harness = \"codex\", route = \"codex_chatgpt\"",
-            "  { harness = \"codex\", route = \"codex_chatgpt\"",
-            1,
-        );
-        aliases = aliases.replacen(
-            "# [harness.codex.writer]\n# model = \"\"\n# vendor = \"openai\"",
-            &format!("[harness.codex.writer]\nmodel = \"{model}\"\nvendor = \"openai\""),
-            1,
-        );
-    }
+    let mut fill = || -> Option<()> {
+        for (role, alias, effort) in lead.lead(two(models), alone) {
+            let offering = lead.offering(alias, effort);
+            routes = with_offering(&routes, role, &offering, End::Last)?;
+        }
+        for (cli, _) in others {
+            routes = cli.routed(std::mem::take(&mut routes))?;
+        }
+        for (cli, models) in &clis {
+            if let Some(m) = models {
+                aliases = cli.aliased(std::mem::take(&mut aliases), m, two(models))?;
+            }
+        }
+        Some(())
+    };
+    fill().ok_or(InstallError::Control)?;
     private_dir(&dir.join("rubrics"))?;
     // Routes last: until they are there, a later run starts over.
     for (file, text) in [
@@ -207,6 +413,63 @@ pub fn write_control(dir: &Path, found: &Found) -> Result<bool> {
         init::write_new(&dir.join(file), text).map_err(|_| InstallError::Root)?;
     }
     Ok(true)
+}
+
+/// Whether a role of the control folder `dir` names `harness`. `None` when its routes cannot
+/// be read: nothing can be offered then.
+#[must_use]
+pub fn names(dir: &Path, harness: &str) -> Option<bool> {
+    let routes: toml::Table =
+        toml::from_str(&fs::read_to_string(dir.join("routes.toml")).ok()?).ok()?;
+    let roles = routes.get("roles")?.as_table()?;
+    let named = |role: &toml::Value| {
+        let list = role.get("offerings").and_then(toml::Value::as_array);
+        list.into_iter()
+            .flatten()
+            .any(|o| o.get("harness").and_then(toml::Value::as_str) == Some(harness))
+    };
+    Some(roles.values().any(named))
+}
+
+/// Write the CLIs of `found` that no role names yet into the control files of `dir`, beside
+/// those that are there, and give their names. Nothing is applied: the manager shows the
+/// change, and the person confirms it there (`control_apply`, §23.3).
+///
+/// # Errors
+/// [`InstallError::Control`] when the files cannot be read or changed.
+pub fn add_to_control(dir: &Path, found: &Found) -> Result<Vec<&'static str>> {
+    let read = |file| fs::read_to_string(dir.join(file)).map_err(|_| InstallError::Control);
+    let (old_routes, old_aliases) = (read("routes.toml")?, read("aliases.toml")?);
+    let (mut routes, mut aliases) = (old_routes.clone(), old_aliases.clone());
+    let mut added = Vec::new();
+    for cli in &CLIS {
+        let Some(models) = cli.models(found) else {
+            continue;
+        };
+        if names(dir, cli.harness).ok_or(InstallError::Control)? {
+            continue;
+        }
+        let models = match models {
+            Some(models) => models,
+            // Claude Code's model, in case its shipped alias is gone from the folder.
+            None => shipped_model(cli).ok_or(InstallError::Control)?,
+        };
+        aliases = cli
+            .aliased(aliases, &models, false)
+            .ok_or(InstallError::Control)?;
+        routes = cli.routed(routes).ok_or(InstallError::Control)?;
+        added.push(cli.harness);
+    }
+    // Aliases first: routes never name one that is not there.
+    for (file, old, new) in [
+        ("aliases.toml", &old_aliases, &aliases),
+        ("routes.toml", &old_routes, &routes),
+    ] {
+        if old != new {
+            super::settings::replace(&dir.join(file), new).map_err(|_| InstallError::Control)?;
+        }
+    }
+    Ok(added)
 }
 
 /// The folder a repository row names: the work tree's top for a Git folder, so that every
@@ -532,7 +795,7 @@ mod tests {
     fn prepare_makes_private_roots_and_keeps_what_is_there() -> Test {
         let p = place()?;
         prepare(&p.paths, &p.config).map_err(|e| format!("{e:?}"))?;
-        for dir in ["", "repos", "cli", "sockets/human", "logs"] {
+        for dir in ["", "repos", "cli", "codex-homes", "sockets/human", "logs"] {
             assert_eq!(p.paths.root.join(dir).metadata()?.mode() & 0o777, 0o700);
         }
         assert_eq!(p.config.join("control").metadata()?.mode() & 0o777, 0o700);
@@ -560,40 +823,47 @@ mod tests {
         Ok(())
     }
 
+    fn models(main: &str, second: Option<&str>) -> Option<Models> {
+        Some(Models {
+            main: main.to_owned(),
+            second: second.map(str::to_owned),
+        })
+    }
+
+    /// The offerings of `role` as `harness.alias`, in the order they are tried.
+    fn order(config: &crate::policy::control::ControlConfig, role: &str) -> Vec<String> {
+        let name = |o: &Offering| format!("{}.{}", o.harness, o.model_alias);
+        config.role(role).iter().map(name).collect()
+    }
+
+    /// What the control folder says once the person applied it.
+    fn applied(p: &Place) -> crate::policy::control::ControlConfig {
+        let dir = p.config.join("control");
+        let mut conn = orch_store::open(p.paths.db()).unwrap();
+        let plan = apply::plan(&conn, &dir).unwrap();
+        apply::apply(&mut conn, &dir, &plan.hash, 100.0).unwrap();
+        apply::applied_config(&conn).unwrap()
+    }
+
     #[test]
     fn first_control_files_name_the_clis_found_and_apply() -> Test {
-        let model = |name: &str| Some(name.to_owned());
+        let gemini = models("gemini-test", Some("claude-test"));
+        let codex = models("codex-test", Some("codex-small"));
         let cases = [
             (true, None, None, vec!["claude"]),
-            (true, None, model("codex-test"), vec!["claude", "codex"]),
-            (
-                false,
-                model("gemini-test"),
-                model("codex-test"),
-                vec!["agy", "codex"],
-            ),
-            (true, model("gemini-test"), None, vec!["agy", "claude"]),
-            (
-                true,
-                model("gemini-test"),
-                model("codex-test"),
-                vec!["agy", "claude", "codex"],
-            ),
+            (true, None, codex.clone(), vec!["claude", "codex"]),
+            (false, gemini.clone(), codex.clone(), vec!["agy", "codex"]),
+            (true, gemini.clone(), None, vec!["agy", "claude"]),
+            (true, gemini.clone(), codex, vec!["agy", "claude", "codex"]),
+            (false, gemini, None, vec!["agy"]),
         ];
-        for (claude, agy_model, codex_model, want) in cases {
+        for (claude, agy, codex, want) in cases {
             let p = place()?;
             prepare(&p.paths, &p.config).map_err(|e| format!("{e:?}"))?;
             let dir = p.config.join("control");
-            let found = Found {
-                claude,
-                agy_model,
-                codex_model,
-            };
+            let found = Found { claude, agy, codex };
             assert!(write_control(&dir, &found).map_err(|e| format!("{e:?}"))?);
-            let mut conn = orch_store::open(p.paths.db())?;
-            let plan = apply::plan(&conn, &dir).map_err(|e| format!("{want:?}: {e:?}"))?;
-            apply::apply(&mut conn, &dir, &plan.hash, 100.0).map_err(|e| format!("{e:?}"))?;
-            let config = apply::applied_config(&conn).ok_or("not applied")?;
+            let config = applied(&p);
             let mut named: Vec<_> = config.offerings().into_iter().map(|o| o.harness).collect();
             named.sort();
             named.dedup();
@@ -601,11 +871,36 @@ mod tests {
             for role in ["plan", "test", "build", "verify", "chore"] {
                 assert!(!config.role(role).is_empty(), "{want:?}: {role}");
             }
+            // Every writer has a verifier of another model (§8.4).
+            for role in ["test", "build", "chore"] {
+                for writer in config.role(role) {
+                    let other = |v: &Offering| v.model != writer.model;
+                    assert!(config.role("verify").iter().any(other), "{want:?}: {role}");
+                }
+            }
 
             fs::write(dir.join("routes.toml"), "# mine\n")?;
             assert!(!write_control(&dir, &found).map_err(|e| format!("{e:?}"))?);
             assert_eq!(fs::read_to_string(dir.join("routes.toml"))?, "# mine\n");
         }
+        Ok(())
+    }
+
+    /// §23.1: Gemini builds and the Claude model agy can call judges.
+    #[test]
+    fn agy_alone_judges_with_its_claude_model() -> Test {
+        let p = place()?;
+        prepare(&p.paths, &p.config).unwrap();
+        let found = Found {
+            agy: models("gemini-test", Some("claude-test")),
+            ..Found::default()
+        };
+        write_control(&p.config.join("control"), &found).unwrap();
+        let config = applied(&p);
+        assert_eq!(order(&config, "build"), ["agy.default"]);
+        assert_eq!(order(&config, "chore"), ["agy.default"]);
+        assert_eq!(order(&config, "verify"), ["agy.judge", "agy.default"]);
+        assert_eq!(config.role("verify")[0].model_vendor, "anthropic");
         Ok(())
     }
 
@@ -616,20 +911,68 @@ mod tests {
         let dir = p.config.join("control");
         for (agy, codex) in [
             (None, None),
-            (Some("gemini-test"), None),
-            (Some("gemini-test"), Some("a\"\nb")),
+            (models("", None), None),
+            // One model has nothing that could judge it.
+            (models("gemini-test", None), None),
+            (None, models("a\"\nb", None)),
         ] {
             let found = Found {
                 claude: false,
-                agy_model: agy.map(str::to_owned),
-                codex_model: codex.map(str::to_owned),
+                agy,
+                codex,
             };
+            assert!(found.harnesses().is_empty());
             assert!(matches!(
                 write_control(&dir, &found),
                 Err(InstallError::NoCli)
             ));
         }
         assert!(!dir.join("aliases.toml").exists());
+        Ok(())
+    }
+
+    /// A CLI found later is written beside the others for the person to confirm: nothing is
+    /// applied, and what they wrote stays.
+    #[test]
+    fn a_cli_found_later_is_a_change_of_the_control_files_and_no_more() -> Test {
+        let p = place()?;
+        prepare(&p.paths, &p.config).unwrap();
+        let dir = p.config.join("control");
+        let claude = Found {
+            claude: true,
+            ..Found::default()
+        };
+        write_control(&dir, &claude).unwrap();
+        let before = applied(&p);
+        // The person's own layout: a comment, and one list on one line.
+        let mine = fs::read_to_string(dir.join("routes.toml"))?.replace(
+            "[roles.plan]\nofferings = [\n  { harness = \"claude\", route = \"claude_plan\", model = \"default\", effort = \"high\" },\n]",
+            "# mine\n[roles.plan]\nofferings = [{ harness = \"claude\", route = \"claude_plan\", model = \"default\", effort = \"high\" }]",
+        );
+        assert!(mine.contains("# mine"));
+        fs::write(dir.join("routes.toml"), &mine)?;
+        assert_eq!(names(&dir, "claude"), Some(true));
+        assert_eq!(names(&dir, "agy"), Some(false));
+
+        let found = Found {
+            claude: true,
+            agy: models("gemini-test", Some("claude-test")),
+            codex: None,
+        };
+        assert_eq!(add_to_control(&dir, &found).unwrap(), ["agy"]);
+        assert!(add_to_control(&dir, &found).unwrap().is_empty());
+        assert!(fs::read_to_string(dir.join("routes.toml"))?.contains("# mine"));
+        let conn = orch_store::open(p.paths.db())?;
+        let still = apply::applied_config(&conn).ok_or("not applied")?;
+        assert_eq!(still.offerings(), before.offerings());
+        assert!(apply::plan(&conn, &dir).unwrap().changed);
+        drop(conn);
+
+        let config = applied(&p);
+        assert_eq!(order(&config, "plan"), ["claude.default", "agy.default"]);
+        assert_eq!(order(&config, "test"), ["agy.default", "claude.alt_tier"]);
+        assert_eq!(order(&config, "verify")[0], "agy.default");
+        assert_eq!(order(&config, "build"), ["claude.default", "agy.default"]);
         Ok(())
     }
 

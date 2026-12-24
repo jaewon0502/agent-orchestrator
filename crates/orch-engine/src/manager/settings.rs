@@ -105,7 +105,7 @@ fn toml_value(value: &Scalar) -> Option<toml::Value> {
 /// Replaces `path` with `text` through a file beside it that only this write makes, with its
 /// permission bits less what the umask takes. The folder was applied, so they hold no group or
 /// other write bit for the bundle reader to refuse.
-fn replace(path: &Path, text: &str) -> io::Result<()> {
+pub(super) fn replace(path: &Path, text: &str) -> io::Result<()> {
     replace_through(path, text, &NAMES)
 }
 
