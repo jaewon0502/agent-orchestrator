@@ -1493,15 +1493,23 @@ mod tests {
         let blob = run_git(source, true, PLUMBING, &["rev-parse", "HEAD:app.txt"]).unwrap();
         let blob = String::from_utf8(blob).unwrap();
         let entry = format!("100644,{},{path}", blob.trim());
-        let add = ["update-index", "--add", "--cacheinfo", &entry];
-        assert!(run_git(source, false, PLUMBING, &add).is_some());
         let dev = Opts {
             limits: WHOLE_REPO,
             read_only: false,
-            config: &["user.name=dev", "user.email=dev@local"],
+            // On macOS git would turn the name into its other Unicode form.
+            config: &[
+                "user.name=dev",
+                "user.email=dev@local",
+                "core.precomposeUnicode=false",
+            ],
             env: &[],
         };
-        assert!(git::run(source, &["commit", "-q", "-m", path], dev).is_some());
+        for args in [
+            &["update-index", "--add", "--cacheinfo", &entry][..],
+            &["commit", "-q", "-m", path],
+        ] {
+            assert!(git::run(source, args, dev).is_some(), "{args:?}");
+        }
     }
 
     /// As on macOS, where no work folder can hold both files.
