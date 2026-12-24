@@ -735,6 +735,17 @@ impl Home {
         }
     }
 
+    /// End the manager without a word (`kill -9`).
+    fn kill_manager(&self) {
+        let lock = fs::read_to_string(self.0.join("state/manager.lock")).unwrap();
+        let pid: libc::pid_t = lock.trim().parse().unwrap();
+        // SAFETY: the manager this test's `orch` started, which holds the lock.
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+        self.until("the end of the manager", |s| {
+            s["engine"]["state"] == "offline"
+        });
+    }
+
     /// Wait until the CLI was called for this.
     #[track_caller]
     fn called(&self, kind: &str) {
@@ -990,13 +1001,7 @@ fn a_killed_manager_is_replaced(kind: &str, at: usize) {
     home.mark(&held);
     let orch = home.running();
     home.called(kind);
-    let lock = fs::read_to_string(home.0.join("state/manager.lock")).unwrap();
-    let pid: libc::pid_t = lock.trim().parse().unwrap();
-    // SAFETY: the manager this test's `orch` started, which holds the lock.
-    assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
-    home.until("the end of the manager", |s| {
-        s["engine"]["state"] == "offline"
-    });
+    home.kill_manager();
     drop(orch);
 
     let mut orch = home.orch();
@@ -1028,6 +1033,32 @@ fn a_manager_killed_while_a_worker_runs_is_replaced() {
 #[test]
 fn a_manager_killed_while_a_judge_runs_is_replaced() {
     a_killed_manager_is_replaced("judge", 4);
+}
+
+/// A worker has a deadline process of its own (§2.1, §7.3), so it ends without its manager and
+/// before anybody opens `orch` again.
+#[test]
+fn a_worker_whose_manager_was_killed_ends_by_itself() {
+    let home = Home::new();
+    home.mark("hold-build");
+    let orch = home.running();
+    home.called("build");
+    let report = |reason: &str| {
+        let attempts = fs::read_dir(home.0.join("state/attempts")).ok()?;
+        attempts
+            .filter_map(|a| fs::read(a.ok()?.path().join("selfdeadline.json")).ok())
+            .filter_map(|r| serde_json::from_slice::<serde_json::Value>(&r).ok())
+            .find(|r| r["reason"] == reason)
+    };
+    let running = report("running").expect("a worker under its own deadline");
+    let group: libc::pid_t = running["wrapper_pid"].to_string().parse().unwrap();
+    home.kill_manager();
+    drop(orch);
+    home.until("the end of the worker", |_| report("parent_gone").is_some());
+    home.until("the end of its group", |_| {
+        // SAFETY: signal 0 only asks whether the group is there.
+        unsafe { libc::kill(-group, 0) != 0 }
+    });
 }
 
 #[test]
