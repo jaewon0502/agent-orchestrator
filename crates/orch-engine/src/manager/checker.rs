@@ -2,8 +2,8 @@
 //! Never materialize the candidate or interpret a command in this phase.
 //! An incomplete inspection can establish a failure but cannot establish a pass.
 
-use std::collections::HashSet;
-use std::ffi::OsStr;
+use std::collections::{BTreeMap, HashSet};
+use std::ffi::{OsStr, OsString};
 use std::path::Path;
 
 use super::added::{self, MAX_SCAN_CHARS};
@@ -13,10 +13,19 @@ use super::pytest_collect::{self, PytestCollect};
 use super::python::PythonFile;
 use super::readiness::Place;
 use super::{line_checks, nonexec};
-use crate::gitops::{Canonical, CanonicalError, EXEC_MODE, FILE_MODE, glob_text};
+use crate::casefold::casefold;
+use crate::gitops::{
+    Canonical, CanonicalError, Change, EXEC_MODE, FILE_MODE, SYMLINK_MODE, TreeEntry, glob_text,
+};
 use crate::model::{CardKind, CardSpec, DoneCriterion};
 use crate::pystr::py_lines;
 use crate::{acceptance, protected, testfiles};
+
+/// Longest path a link can hold on the systems orch runs on.
+const MAX_LINK_BYTES: u64 = 4096;
+/// More names than links give one file in practice, the shortest first. It bounds the search
+/// when many links lead round in circles.
+const MAX_NAMES: usize = 1000;
 
 /// Stable rule identifiers only. A raw added line may contain sensitive data.
 #[derive(Debug, PartialEq, Eq)]
@@ -60,9 +69,10 @@ pub fn inspect(
 
 /// `tree` with every protected path it changed since `start_tree` put back as it was there,
 /// for a folder a person opens in an editor (§25.5). What counts is the list no worker may
-/// change (§9.3), for a plan card too: an editor runs some of these files by itself. Links
+/// change (§9.3), for a plan card too: an editor runs some of these files by itself. New links
 /// and submodules go wherever they are, since a link called `.vscode` turns any other folder
-/// into a protected one. No other change is touched.
+/// into a protected one; a link of the start tree makes what it leads to protected in the same
+/// way. No other change is touched: a name the checks refuse is left for them to refuse.
 ///
 /// # Errors
 /// Propagates Git failures.
@@ -84,12 +94,21 @@ pub fn put_back_protected(
     };
     let mut any = CardSpec::new("", CardKind::Chore, "", "");
     any.owns_paths.push("**".into());
+    let links = links(git, &start)?;
     let changes = git.changes::<&str>(start_tree, tree, &[])?;
     let mut back = HashSet::new();
     for change in &changes {
-        let one = std::slice::from_ref(change);
-        if !nonexec::check(git, one, &any, acceptance, &collect, None)?.is_empty() {
-            back.insert(Path::new(&change.path));
+        for name in names(&glob_text(&change.path), &links) {
+            // The characters that make a whole name refused say nothing of what it names.
+            let odd = |c: char| c == '~' || c == '\\' || c.is_ascii_control();
+            let named = Change {
+                path: name.replace(odd, "\u{fffd}").into(),
+                ..change.clone()
+            };
+            if !nonexec::check(git, &[named], &any, acceptance, &collect, None)?.is_empty() {
+                back.insert(Path::new(&change.path));
+                break;
+            }
         }
     }
     if back.is_empty() {
@@ -106,6 +125,77 @@ pub fn put_back_protected(
     entries.retain(|path, _| !put_back(path) && !folders.contains(Path::new(path)));
     entries.extend(restored.into_iter().map(|(p, e)| (p.clone(), e.clone())));
     git.write_tree(&entries)
+}
+
+/// The links in `entries` that lead to a place in the same tree, each with that place.
+fn links(
+    git: &Canonical,
+    entries: &BTreeMap<OsString, TreeEntry>,
+) -> std::result::Result<Vec<(String, String)>, CanonicalError> {
+    let mut out = Vec::new();
+    for (path, entry) in entries.iter().filter(|(_, e)| e.mode == SYMLINK_MODE) {
+        let link = glob_text(path).into_owned();
+        let target = git.blob_text(&entry.oid, MAX_LINK_BYTES)?.text;
+        let mut place: Vec<&str> = link.split('/').collect();
+        place.pop();
+        let inside = !target.starts_with('/')
+            && target.split('/').all(|part| match part {
+                "" | "." => true,
+                ".." => place.pop().is_some(),
+                name => {
+                    place.push(name);
+                    true
+                }
+            });
+        if inside {
+            let place = place.join("/");
+            out.push((link, place));
+        }
+    }
+    Ok(out)
+}
+
+/// Every name under which `path` can be opened: its own and those `links` give it. As on the
+/// default macOS file system, a link finds its place in any case.
+fn names(path: &str, links: &[(String, String)]) -> Vec<String> {
+    // Each name with the links it went through: one that leads round in circles counts once.
+    let mut found = vec![(path.to_owned(), Vec::new())];
+    let mut next = 0;
+    while let Some((name, through)) = found.get(next).cloned() {
+        next += 1;
+        for (i, (link, place)) in links.iter().enumerate() {
+            if through.contains(&i) {
+                continue;
+            }
+            let rest = if place.is_empty() {
+                Some(name.as_str())
+            } else {
+                below(&name, place)
+            };
+            let Some(rest) = rest else { continue };
+            let new = match rest {
+                "" => link.clone(),
+                rest => format!("{link}/{rest}"),
+            };
+            if found.len() < MAX_NAMES && !found.iter().any(|(known, _)| *known == new) {
+                let mut through = through.clone();
+                through.push(i);
+                found.push((new, through));
+            }
+        }
+    }
+    found.into_iter().map(|(name, _)| name).collect()
+}
+
+/// What of `path` is below `place`, empty for `place` itself.
+fn below<'a>(path: &'a str, place: &str) -> Option<&'a str> {
+    let depth = place.split('/').count();
+    let end = path
+        .match_indices('/')
+        .nth(depth - 1)
+        .map_or(path.len(), |(at, _)| at);
+    let (head, rest) = path.split_at(end);
+    (casefold(head) == casefold(place)).then(|| rest.trim_start_matches('/'))
 }
 
 fn scan(
@@ -561,9 +651,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_folder_for_a_person_keeps_only_the_workers_unprotected_changes() {
-        use crate::gitops::{Git, GitOptions, Run, SYMLINK_MODE, TreeEntry};
+    fn bare() -> (tempfile::TempDir, Canonical) {
+        use crate::gitops::{Git, GitOptions, Run};
         let tmp = tempfile::tempdir().unwrap();
         let git = Git::new(&tmp.path().join("gitconfig"), GitOptions::default()).unwrap();
         let dir = tmp.path().join("repo.git");
@@ -573,30 +662,39 @@ mod tests {
         )
         .unwrap();
         let git = Canonical::new(git, &dir);
-        // Each entry is a path and its text; a text that starts with "->" is a link.
-        let tree = |files: &[(&str, &str)]| {
-            let entries = files
-                .iter()
-                .map(|(path, text)| {
-                    let (mode, data) = match text.strip_prefix("->") {
-                        Some(target) => (SYMLINK_MODE, target),
-                        None => (FILE_MODE, *text),
-                    };
-                    let run = Run {
-                        input: Some(data.as_bytes()),
-                        ..Run::default()
-                    };
-                    let res = git.run(&["hash-object", "-w", "--stdin"], run).unwrap();
-                    let entry = TreeEntry {
-                        mode: mode.into(),
-                        kind: "blob".into(),
-                        oid: String::from_utf8(res.stdout).unwrap().trim().into(),
-                    };
-                    ((*path).into(), entry)
-                })
-                .collect();
-            git.write_tree(&entries).unwrap()
-        };
+        (tmp, git)
+    }
+
+    /// Each entry is a path and its text; a text that starts with "->" is a link.
+    fn tree_of(git: &Canonical, files: &[(&str, &str)]) -> String {
+        use crate::gitops::{Run, SYMLINK_MODE, TreeEntry};
+        let entries = files
+            .iter()
+            .map(|(path, text)| {
+                let (mode, data) = match text.strip_prefix("->") {
+                    Some(target) => (SYMLINK_MODE, target),
+                    None => (FILE_MODE, *text),
+                };
+                let run = Run {
+                    input: Some(data.as_bytes()),
+                    ..Run::default()
+                };
+                let res = git.run(&["hash-object", "-w", "--stdin"], run).unwrap();
+                let entry = TreeEntry {
+                    mode: mode.into(),
+                    kind: "blob".into(),
+                    oid: String::from_utf8(res.stdout).unwrap().trim().into(),
+                };
+                ((*path).into(), entry)
+            })
+            .collect();
+        git.write_tree(&entries).unwrap()
+    }
+
+    #[test]
+    fn a_folder_for_a_person_keeps_only_the_workers_unprotected_changes() {
+        let (_tmp, git) = bare();
+        let tree = |files: &[(&str, &str)]| tree_of(&git, files);
         let opened = |kind, start: &[(&str, &str)], after: &[(&str, &str)]| {
             let spec = CardSpec::new("check", kind, "Example", "Example");
             let acceptance = ["tests/acceptance/**".to_owned()];
@@ -651,10 +749,70 @@ mod tests {
         want.push(("evil/tasks.json", "b"));
         assert_eq!(opened(CardKind::Build, &start, &after), tree(&want));
 
+        // A name the checks refuse is the worker's own work, unless what it names is protected.
+        let after = [
+            ("a\\b.txt", "b"),
+            ("~plan.txt", "b"),
+            ("~x/.envrc", "planted"),
+            ("~y", "->src"),
+        ];
+        let kept = [("a\\b.txt", "b"), ("~plan.txt", "b")];
+        assert_eq!(opened(CardKind::Build, &[], &after), tree(&kept));
+
         // Nothing protected changed: the tree is the worker's own.
         let after = [("src/app.py", "b"), (".envrc", "a")];
         let whole = [(".envrc", "a")];
         assert_eq!(opened(CardKind::Build, &whole, &after), tree(&after));
+    }
+
+    #[test]
+    fn a_folder_for_a_person_keeps_no_change_that_a_link_makes_a_protected_one() {
+        let (_tmp, git) = bare();
+        let opened = |start: &[(&str, &str)], after: &[(&str, &str)]| {
+            let spec = CardSpec::new("check", CardKind::Build, "Example", "Example");
+            let (start, after) = (tree_of(&git, start), tree_of(&git, after));
+            put_back_protected(&git, &spec, &start, &after, &[], None).unwrap()
+        };
+        let links = [
+            // A folder, a file, and a link inside a linked folder.
+            (".claude", "->conf/claude"),
+            (".envrc", "->./conf/env"),
+            (".vscode", "->./tools/VSCode"),
+            ("conf/claude/skills", "->../../shared/skills"),
+            // These lead round in circles, or out of the repository.
+            ("conf/up", "->.."),
+            ("shared/conf", "->../conf"),
+            ("out", "->../../etc"),
+            ("root", "->/etc"),
+        ];
+        let with = |files: &[(&'static str, &'static str)]| {
+            let mut all = links.to_vec();
+            all.extend(files);
+            all
+        };
+        let start = with(&[
+            ("conf/env", "a"),
+            ("shared/note.md", "a"),
+            ("shared/skills/one.md", "a"),
+            ("tools/vscode/tasks.json", "a"),
+        ]);
+        let after = with(&[
+            ("conf/claude/settings.json", "planted"),
+            ("conf/env", "planted"),
+            ("shared/note.md", "b"),
+            ("shared/skills/one.md", "planted"),
+            ("shared/skills/two.md", "planted"),
+            ("tools/vscode/colors.json", "b"),
+            ("tools/vscode/tasks.json", "planted"),
+        ]);
+        let want = with(&[
+            ("conf/env", "a"),
+            ("shared/note.md", "b"),
+            ("shared/skills/one.md", "a"),
+            ("tools/vscode/colors.json", "b"),
+            ("tools/vscode/tasks.json", "a"),
+        ]);
+        assert_eq!(opened(&start, &after), tree_of(&git, &want));
     }
 
     #[test]
