@@ -186,7 +186,15 @@ fn allow_all_opts() -> ServerOptions {
     }))
 }
 
+/// A person opens the screen in their project's folder, and a start checks the folder it is
+/// open in. The checkout these tests run in is no such folder: CI's is a shallow clone.
+fn open_in_an_empty_folder() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| std::env::set_current_dir(short_tmp("here")).unwrap());
+}
+
 fn connect_screen(sock: &Path, foreground: bool) -> Screen {
+    open_in_an_empty_folder();
     let client = if foreground {
         SocketClient::foreground(sock.to_path_buf())
     } else {

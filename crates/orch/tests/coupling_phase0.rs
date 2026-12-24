@@ -56,6 +56,13 @@ fn short_tmp(tag: &str) -> PathBuf {
     dir
 }
 
+/// A person opens the screen in their project's folder, and a start checks the folder it is
+/// open in. The checkout these tests run in is no such folder: CI's is a shallow clone.
+fn open_in_an_empty_folder() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| std::env::set_current_dir(short_tmp("here")).unwrap());
+}
+
 fn run_git(dir: &Path, args: &[&str]) {
     let mut cmd = Command::new("git");
     for (k, _) in std::env::vars_os() {
@@ -436,6 +443,7 @@ impl LiveEngine {
     }
 
     fn connect(&self) -> Screen {
+        open_in_an_empty_folder();
         let client = SocketClient::foreground(self.sock.clone());
         let mut link = EngineLink::new(client).with_access(|c| match c.access() {
             Some(SocketAccess::Operate) => LinkAccess::Operate {
