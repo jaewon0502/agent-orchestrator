@@ -992,6 +992,14 @@ pub fn load_diagnosis(
         }
     }
 
+    // What is wrong with the card itself is no failure of an attempt, so no other line says it.
+    if hold_kind == HoldKind::CardProblem
+        && let Some(reason) = &card.hold_reason
+        && !log_tail.contains(reason)
+    {
+        log_tail.push(reason.clone());
+    }
+
     let diff = diff.unwrap_or_else(|| DiffView {
         base_short: fallback_base_short.unwrap_or_else(|| "none".to_owned()),
         head_short: "none".to_owned(),

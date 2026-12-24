@@ -4894,6 +4894,12 @@ fn a_card_whose_runner_cannot_run_is_held_with_the_runner_as_the_reason() {
     assert_eq!(card.hold_kind.as_deref(), Some("card_problem"));
     let hold = read::card_hold(&f.conn, CARD).unwrap().unwrap();
     assert!(hold.reason.unwrap().contains("vitest"));
+    // The person who opens the hold reads it too.
+    let shown = orch_engine::uxview::diagnosis::load_diagnosis(&f.conn, CARD, None, Vec::new())
+        .unwrap()
+        .unwrap();
+    let told = |line: &orch_contract::DisplayText| line.text.contains("vitest");
+    assert!(shown.log_tail.iter().any(told), "{:?}", shown.log_tail);
 }
 
 /// Every unfinished card's reason code, and the check that nothing stands unexplained: with no

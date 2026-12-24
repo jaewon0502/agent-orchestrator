@@ -146,7 +146,7 @@ fn required_among(required: &[String], ids: &[String]) -> Vec<String> {
 fn unsupported(stage: &'static str, runner: &str) -> Stop {
     problem(
         stage,
-        &format!("the engine cannot run the {runner} test runner yet"),
+        &format!("the checks run pytest only, so they cannot run the {runner} test runner yet"),
     )
 }
 
