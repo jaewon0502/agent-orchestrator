@@ -87,6 +87,19 @@ pub(super) fn playbook(l: Locale, kind: PlaybookKind) -> &'static str {
     }
 }
 
+/// The name of a check of a design or a finished goal. Besides the ids that a design gives, the
+/// engine names the steps of its own check.
+pub(super) fn check(l: Locale, id: &str) -> String {
+    let name = match id {
+        "nonexec" => T::ChangedFiles,
+        "red_check" => T::FailsFirst,
+        "acceptance" => T::PinnedTests,
+        "full_test" => T::WholeTest,
+        _ => return id.to_owned(),
+    };
+    name.text(l).to_owned()
+}
+
 pub(super) fn proof_kind(l: Locale, kind: ProofKind) -> String {
     let key = match kind {
         ProofKind::Screenshot => MessageKey::ProofScreenshot,
