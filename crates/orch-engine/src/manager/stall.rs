@@ -131,6 +131,34 @@ impl Stall {
     }
 }
 
+impl Stall {
+    /// Whether the manager takes the card on without a person, now or later. One that waits
+    /// for another card does not count: that other card does if it goes on. `limit_ends`:
+    /// an account's limit that is used up now has a reset ahead.
+    pub(super) fn goes_on(&self, limit_ends: bool) -> bool {
+        match self {
+            Self::Running | Self::Retry { .. } | Self::Next => true,
+            Self::NoRoute => limit_ends,
+            // Room for a worker comes back, and main is tried again (§9.1).
+            Self::Dispatch(why) => matches!(why.as_str(), "admission" | "merge_queue_stopped"),
+            Self::Held(_)
+            | Self::DependencySkipped(_)
+            | Self::Stopped
+            | Self::Paused
+            | Self::LeaseLost
+            | Self::GoalNotActive
+            | Self::Dependency(_)
+            | Self::AwaitsBuild(_)
+            | Self::LineageHeld
+            | Self::Behind(_)
+            | Self::MergeQueueFull
+            | Self::WorkerLimit
+            | Self::WaitingEnv
+            | Self::Unreadable => false,
+        }
+    }
+}
+
 /// A card's reason and when the card last changed.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Stalled {

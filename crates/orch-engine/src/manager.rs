@@ -4,6 +4,7 @@ mod added;
 mod applied;
 pub mod apply;
 pub(crate) mod attempt;
+pub mod awake;
 mod backpressure;
 mod baseline;
 pub mod blind;

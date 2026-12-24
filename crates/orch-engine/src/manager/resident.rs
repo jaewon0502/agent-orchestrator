@@ -14,6 +14,7 @@ use orch_store::{Connection, read, v4, work};
 
 use super::applied::{self, Config};
 use super::attempt::INFRA_LIMIT;
+use super::awake::{KeepAwake, LOOK_S, cards_go_on};
 use super::claim::{Claim, StopKind};
 use super::end_mark::EndMark;
 use super::engine::{CardCache, Engine, Error, Result};
@@ -238,6 +239,8 @@ pub struct Resident<'a, P> {
     /// The process group of each running attempt whose worker reported one.
     pgids: BTreeMap<String, i64>,
     groups: Groups,
+    /// What keeps the Mac awake, and when to look next whether it has to.
+    awake: Option<(Box<dyn KeepAwake>, f64)>,
     /// Screens 0 to 3, once [`Resident::with_planner`] connected a planner. Its thread is
     /// joined before the lock goes.
     planning: Planning,
@@ -588,6 +591,7 @@ impl<'a, P: Pool> Resident<'a, P> {
             humans: None,
             pgids: BTreeMap::new(),
             groups: Groups::default(),
+            awake: None,
             planning: Planning::default(),
             proofs: Proofs::default(),
             live: Live::default(),
@@ -601,6 +605,31 @@ impl<'a, P: Pool> Resident<'a, P> {
     pub fn with_planner(mut self, planner: Box<dyn Planner>) -> Self {
         self.planning.connect(planner);
         self
+    }
+
+    /// Keep the computer awake with `awake` while something goes on without a person.
+    #[must_use]
+    pub fn with_awake(mut self, awake: Box<dyn KeepAwake>) -> Self {
+        self.awake = Some((awake, f64::NEG_INFINITY));
+        self
+    }
+
+    /// Before each step, so that one with a long check does not sleep in it.
+    fn keep_awake(&mut self) -> Result<()> {
+        let now = self.clock.now();
+        let Some((awake, next)) = &mut self.awake else {
+            return Ok(());
+        };
+        if now < *next {
+            return Ok(());
+        }
+        *next = now + LOOK_S;
+        let needed = !self.running.is_empty()
+            || self.proofs.busy()
+            || self.planning.goes_on(&self.conn, &self.repo)?
+            || cards_go_on(&self.conn, &self.repo, now)?;
+        awake.keep(needed, now);
+        Ok(())
     }
 
     /// The running workers' process groups, kept current after each step.
@@ -1054,6 +1083,8 @@ impl<'a, P: Pool> Resident<'a, P> {
         if self.unwatched {
             let _ = self.end_unwatched();
         }
+        // Unknown now is asked again a little later.
+        let _ = self.keep_awake();
         let mut result = self.tick(judge);
         if result.as_ref().is_err_and(|e| !recoverable(e)) {
             self.ending = true;
@@ -2142,7 +2173,7 @@ fn step_engine<'a>(
 
 #[cfg(test)]
 pub(super) mod tests {
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
     use std::convert::Infallible;
     use std::fs;
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -2375,6 +2406,66 @@ pub(super) mod tests {
     /// Environment checks on this thread since the last call.
     fn checks() -> usize {
         ENVIRONMENT_CHECKS.with(|n| n.replace(0))
+    }
+
+    #[test]
+    fn the_mac_stays_awake_only_while_something_goes_on_without_a_person() -> Test {
+        #[derive(Clone, Default)]
+        struct Seen(Rc<RefCell<Vec<bool>>>);
+        impl KeepAwake for Seen {
+            fn keep(&mut self, awake: bool, _: f64) {
+                self.0.borrow_mut().push(awake);
+            }
+        }
+        struct Later(Cell<f64>);
+        impl Clock for Later {
+            fn now(&self) -> f64 {
+                self.0.set(self.0.get() + LOOK_S);
+                self.0.get()
+            }
+        }
+        let tmp = tempfile::tempdir()?;
+        let (paths, mut db) = startable(tmp.path())?;
+        let python = paths.root.join("python");
+        let clock = Later(Cell::new(At.now()));
+        let mut measure = || None;
+        let seen = Seen::default();
+        let mut resident = Resident::open(
+            &paths,
+            "R1",
+            &python,
+            Nothing::default(),
+            &mut measure,
+            &clock,
+        )?
+        .with_awake(Box::new(seen.clone()));
+        let mut kept = |db: &mut Connection, change: &str| -> Test<Option<bool>> {
+            orch_store::write(db, |tx| Ok(tx.execute_batch(change)?))?;
+            seen.0.borrow_mut().clear();
+            resident.keep_awake()?;
+            Ok(seen.0.borrow().last().copied())
+        };
+        // A ready card starts by itself, and so does one that waits out a delay or a limit.
+        assert_eq!(kept(&mut db, "")?, Some(true));
+        let delay =
+            "INSERT INTO card_retry (card_id, not_before, updated_at) VALUES ('C00002', 9e12, 1)";
+        assert_eq!(kept(&mut db, delay)?, Some(true));
+        // One that a person holds, stopped or paused does not.
+        let held =
+            "UPDATE cards SET state = 'held', hold_kind = 'card_problem' WHERE id = 'C00002'";
+        assert_eq!(kept(&mut db, held)?, Some(false));
+        let ready = "UPDATE cards SET state = 'ready', hold_kind = NULL WHERE id = 'C00002';
+            INSERT INTO kv (key, value, updated_at)
+                VALUES ('paused', '{\"since\":1,\"reason\":\"human\"}', 1)";
+        assert_eq!(kept(&mut db, ready)?, Some(false));
+        let resumed = "DELETE FROM kv WHERE key = 'paused'; DELETE FROM card_retry";
+        assert_eq!(kept(&mut db, resumed)?, Some(true));
+        // Nor does a card of a repository that this manager does not serve.
+        let elsewhere = "INSERT INTO repos (id, source_path, canonical_path, default_branch,
+                created_at) VALUES ('R2', 'src2', 'path2', 'main', 1);
+            UPDATE cards SET repo_id = 'R2' WHERE id = 'C00002'";
+        assert_eq!(kept(&mut db, elsewhere)?, Some(false));
+        Ok(())
     }
 
     #[test]

@@ -230,6 +230,27 @@ impl Planning {
         self.task.is_some() || self.preparation.is_some()
     }
 
+    /// Whether a goal in screens 0 to 3 goes on without a person, now or once a delay or a
+    /// countdown is over (§25.0).
+    pub(super) fn goes_on(&self, conn: &Connection, repo: &str) -> Result<bool> {
+        if self.busy() {
+            return Ok(true);
+        }
+        if !self.connected || crate::control::paused(conn)? || orch_store::user_version(conn)? < 4 {
+            return Ok(false);
+        }
+        let waits: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM goals g JOIN phase0_sessions s ON s.goal_id = g.id \
+                 WHERE g.repo_id = ?1 AND g.state = 'active' AND s.failure_json IS NULL \
+                 AND (g.phase IN ('preparing', 'planning') OR s.countdown_deadline IS NOT NULL))",
+                [repo],
+                |r| r.get(0),
+            )
+            .map_err(orch_store::StoreError::Sqlite)?;
+        Ok(waits || !self.retry_at.is_empty())
+    }
+
     /// End the running call and the preparation; [`Self::collect`] still joins them.
     pub(super) fn cancel(&self) {
         if let Some(preparation) = &self.preparation {
