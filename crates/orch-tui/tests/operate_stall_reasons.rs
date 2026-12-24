@@ -458,6 +458,16 @@ fn a_card_that_waits_for_its_review_or_its_merge_says_why_on_both_screens() {
             ko(T::StallQueueStopped).into(),
         ),
         (
+            "queued",
+            "environment:repo_changed",
+            ko(T::StallRepoChanged).into(),
+        ),
+        (
+            "judging",
+            "environment:no_cross_verifier",
+            ko(T::StallOneModel).into(),
+        ),
+        (
             "merging",
             &dependency,
             format!("{}: {OTHER}", ko(T::StallDependency)),

@@ -290,6 +290,7 @@ fn a_new_hold_or_an_edited_card_invalidates_pending_recovery() {
             P::HoldEditCard {
                 card_id: CARD.into(),
                 card_json: "{}".into(),
+                base_hash: None,
             }
         } else {
             offer(&mut data, "hold_retry_hint", true);
@@ -491,6 +492,7 @@ fn violations_belong_to_card_edits_but_not_workspace_completion() {
             P::HoldEditCard {
                 card_id: CARD.into(),
                 card_json: "{}".into(),
+                base_hash: None,
             },
         ),
         (

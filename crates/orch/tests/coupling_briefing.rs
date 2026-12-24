@@ -64,6 +64,8 @@ fn goal_done_briefing() -> Briefing {
             limits: Vec::new(),
             api_usd_est: None,
             models: Vec::new(),
+            check_counts: None,
+            change_size: None,
         },
         outputs: Vec::new(),
         landing: None,
@@ -115,6 +117,8 @@ fn goal_done_briefing() -> Briefing {
             target: 0.7,
             actual: Some(0.75),
         },
+        requirements: None,
+        judge_notes: None,
     }
 }
 
@@ -135,6 +139,8 @@ fn morning_briefing() -> Briefing {
             limits: Vec::new(),
             api_usd_est: None,
             models: Vec::new(),
+            check_counts: None,
+            change_size: None,
         },
         outputs: Vec::new(),
         landing: None,
@@ -151,6 +157,8 @@ fn morning_briefing() -> Briefing {
             target: 0.7,
             actual: None,
         },
+        requirements: None,
+        judge_notes: None,
     }
 }
 
@@ -171,6 +179,8 @@ fn read_away_briefing() -> Briefing {
             limits: Vec::new(),
             api_usd_est: None,
             models: Vec::new(),
+            check_counts: None,
+            change_size: None,
         },
         outputs: Vec::new(),
         landing: None,
@@ -187,6 +197,8 @@ fn read_away_briefing() -> Briefing {
             target: 0.7,
             actual: None,
         },
+        requirements: None,
+        judge_notes: None,
     }
 }
 

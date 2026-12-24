@@ -1565,6 +1565,11 @@ mod tests {
                         depends_on: first_deps.iter().map(|d| (*d).to_owned()).collect(),
                         playbook: orch_contract::PlaybookKind::Feature,
                         arena: false,
+                        requirement_ids: None,
+                        difficulty: None,
+                        route: None,
+                        model: None,
+                        skills: None,
                     },
                     orch_contract::PlanCard {
                         card_id: None,
@@ -1579,6 +1584,11 @@ mod tests {
                         depends_on: vec!["auth-contract".into()],
                         playbook: orch_contract::PlaybookKind::Feature,
                         arena: false,
+                        requirement_ids: None,
+                        difficulty: None,
+                        route: None,
+                        model: None,
+                        skills: None,
                     },
                 ],
                 review_rounds: 1,
@@ -2558,6 +2568,11 @@ mod tests {
             depends_on: Vec::new(),
             playbook: orch_contract::PlaybookKind::Feature,
             arena: false,
+            requirement_ids: None,
+            difficulty: None,
+            route: None,
+            model: None,
+            skills: None,
         };
 
         // 1. Unknown zone_id must reject without cancelling C00014 or creating replacement cards.

@@ -118,6 +118,7 @@ impl<C: EngineClient> EngineLink<C> {
             ActionParams::LandingApply {
                 goal_id: goal_id.to_owned(),
                 target,
+                branch: None,
             },
             Some(spec),
         )

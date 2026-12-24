@@ -306,8 +306,14 @@ fn key(v: &View, code: KeyCode) -> Step {
         (Open::Landing, Char(_)) if read(v).is_none() => Step::Nothing,
         (Open::Landing, Char(c @ '1'..='9')) => match (landings(v).get(pick(c)), landing_row(v)) {
             (Some(&target), Some(row)) => {
-                let mut request =
-                    Request::about(&v.goal.goal_id, P::LandingApply { goal_id, target });
+                let mut request = Request::about(
+                    &v.goal.goal_id,
+                    P::LandingApply {
+                        goal_id,
+                        target,
+                        branch: None,
+                    },
+                );
                 // Name the row as it was drawn, so a newer one is refused.
                 request.item_id = Some(row.item_id.clone());
                 request.expect.item_version = Some(row.version);

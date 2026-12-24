@@ -461,7 +461,8 @@ fn landing_asks_for_a_place_and_the_engines_question_before_it_happens_once() {
         sent[0].params,
         ActionParams::LandingApply {
             goal_id: "G3".into(),
-            target: LandingTarget::Branch
+            target: LandingTarget::Branch,
+            branch: None,
         }
     );
     assert_eq!(sent[0].item_id.as_deref(), Some("landing_pending:G3"));
@@ -486,7 +487,8 @@ fn a_refused_default_branch_says_where_the_result_went_instead() {
         r.sent()[0].params,
         ActionParams::LandingApply {
             goal_id: "G3".into(),
-            target: LandingTarget::Main
+            target: LandingTarget::Main,
+            branch: None,
         }
     );
     assert_eq!(

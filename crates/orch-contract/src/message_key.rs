@@ -1056,10 +1056,96 @@ pub enum MessageKey {
     TodoBriefingUnreadMorningTitle,
     #[serde(rename = "todo.proof_failed.optional.title")]
     TodoProofFailedOptionalTitle,
+    #[serde(rename = "todo.unhold.group.title")]
+    TodoUnholdGroupTitle,
+    #[serde(rename = "todo.resume_scope.repo_changed.title")]
+    TodoResumeScopeRepoChangedTitle,
+    #[serde(rename = "todo.phase0_waiting.no_route.title")]
+    TodoPhase0WaitingNoRouteTitle,
+    #[serde(rename = "confirm.unhold_group")]
+    ConfirmUnholdGroup,
+    #[serde(rename = "confirm.resume_repo")]
+    ConfirmResumeRepo,
+    #[serde(rename = "confirm.goal_cancel")]
+    ConfirmGoalCancel,
+    #[serde(rename = "confirm.single_judge")]
+    ConfirmSingleJudge,
+    #[serde(rename = "error.single_judge")]
+    ErrorSingleJudge,
+    #[serde(rename = "repo_change.config")]
+    RepoChangeConfig,
+    #[serde(rename = "repo_change.hooks")]
+    RepoChangeHooks,
+    #[serde(rename = "repo_change.refs")]
+    RepoChangeRefs,
+    #[serde(rename = "repo_change.worktrees")]
+    RepoChangeWorktrees,
+    #[serde(rename = "repo_change.objects")]
+    RepoChangeObjects,
+    #[serde(rename = "repo_change.head")]
+    RepoChangeHead,
+    #[serde(rename = "repo_change.info")]
+    RepoChangeInfo,
+    #[serde(rename = "repo_change.main")]
+    RepoChangeMain,
+    #[serde(rename = "repo_change.no_baseline")]
+    RepoChangeNoBaseline,
+    #[serde(rename = "cause_ask.no_route")]
+    CauseAskNoRoute,
+    #[serde(rename = "cause_ask.no_answer")]
+    CauseAskNoAnswer,
+    #[serde(rename = "phase0.fixed_questions")]
+    Phase0FixedQuestions,
+    #[serde(rename = "size.files")]
+    SizeFiles,
+    #[serde(rename = "size.lines")]
+    SizeLines,
+    #[serde(rename = "size.binary")]
+    SizeBinary,
+    #[serde(rename = "size.public_api")]
+    SizePublicApi,
+    #[serde(rename = "size.dependency")]
+    SizeDependency,
+    #[serde(rename = "size.sensitive")]
+    SizeSensitive,
+    #[serde(rename = "size.untrusted_inputs")]
+    SizeUntrustedInputs,
+    #[serde(rename = "stage.check_progress")]
+    StageCheckProgress,
+    #[serde(rename = "stage.check_failed")]
+    StageCheckFailed,
+    #[serde(rename = "stage.checks_passed")]
+    StageChecksPassed,
+    #[serde(rename = "stage.judge_progress")]
+    StageJudgeProgress,
+    #[serde(rename = "stage.judge_passed")]
+    StageJudgePassed,
+    #[serde(rename = "stage.judge_failed")]
+    StageJudgeFailed,
+    #[serde(rename = "stage.judge_error")]
+    StageJudgeError,
+    #[serde(rename = "stage.merge_recheck")]
+    StageMergeRecheck,
+    #[serde(rename = "stage.merge_conflict")]
+    StageMergeConflict,
+    #[serde(rename = "stage.milestone_proof")]
+    StageMilestoneProof,
+    #[serde(rename = "stage.milestone_proof_done")]
+    StageMilestoneProofDone,
+    #[serde(rename = "action.goal_cancel.label")]
+    ActionGoalCancelLabel,
+    #[serde(rename = "action.goal_accept_single_judge.label")]
+    ActionGoalAcceptSingleJudgeLabel,
+    #[serde(rename = "action.hold_retry_group.label")]
+    ActionHoldRetryGroupLabel,
+    #[serde(rename = "view.card_spec")]
+    ViewCardSpec,
+    #[serde(rename = "view.events")]
+    ViewEvents,
 }
 
 impl MessageKey {
-    pub const ALL: [MessageKey; 520] = [
+    pub const ALL: [MessageKey; 563] = [
         MessageKey::TodoResumeAllTitle,
         MessageKey::TodoResumePauseTitle,
         MessageKey::TodoResumeScopeTitle,
@@ -1580,6 +1666,49 @@ impl MessageKey {
         MessageKey::TodoBriefingUnreadAwayTitle,
         MessageKey::TodoBriefingUnreadMorningTitle,
         MessageKey::TodoProofFailedOptionalTitle,
+        MessageKey::TodoUnholdGroupTitle,
+        MessageKey::TodoResumeScopeRepoChangedTitle,
+        MessageKey::TodoPhase0WaitingNoRouteTitle,
+        MessageKey::ConfirmUnholdGroup,
+        MessageKey::ConfirmResumeRepo,
+        MessageKey::ConfirmGoalCancel,
+        MessageKey::ConfirmSingleJudge,
+        MessageKey::ErrorSingleJudge,
+        MessageKey::RepoChangeConfig,
+        MessageKey::RepoChangeHooks,
+        MessageKey::RepoChangeRefs,
+        MessageKey::RepoChangeWorktrees,
+        MessageKey::RepoChangeObjects,
+        MessageKey::RepoChangeHead,
+        MessageKey::RepoChangeInfo,
+        MessageKey::RepoChangeMain,
+        MessageKey::RepoChangeNoBaseline,
+        MessageKey::CauseAskNoRoute,
+        MessageKey::CauseAskNoAnswer,
+        MessageKey::Phase0FixedQuestions,
+        MessageKey::SizeFiles,
+        MessageKey::SizeLines,
+        MessageKey::SizeBinary,
+        MessageKey::SizePublicApi,
+        MessageKey::SizeDependency,
+        MessageKey::SizeSensitive,
+        MessageKey::SizeUntrustedInputs,
+        MessageKey::StageCheckProgress,
+        MessageKey::StageCheckFailed,
+        MessageKey::StageChecksPassed,
+        MessageKey::StageJudgeProgress,
+        MessageKey::StageJudgePassed,
+        MessageKey::StageJudgeFailed,
+        MessageKey::StageJudgeError,
+        MessageKey::StageMergeRecheck,
+        MessageKey::StageMergeConflict,
+        MessageKey::StageMilestoneProof,
+        MessageKey::StageMilestoneProofDone,
+        MessageKey::ActionGoalCancelLabel,
+        MessageKey::ActionGoalAcceptSingleJudgeLabel,
+        MessageKey::ActionHoldRetryGroupLabel,
+        MessageKey::ViewCardSpec,
+        MessageKey::ViewEvents,
     ];
 
     /// The JSON value.
@@ -2165,6 +2294,49 @@ impl MessageKey {
             MessageKey::TodoBriefingUnreadAwayTitle => "todo.briefing_unread.away.title",
             MessageKey::TodoBriefingUnreadMorningTitle => "todo.briefing_unread.morning.title",
             MessageKey::TodoProofFailedOptionalTitle => "todo.proof_failed.optional.title",
+            MessageKey::TodoUnholdGroupTitle => "todo.unhold.group.title",
+            MessageKey::TodoResumeScopeRepoChangedTitle => "todo.resume_scope.repo_changed.title",
+            MessageKey::TodoPhase0WaitingNoRouteTitle => "todo.phase0_waiting.no_route.title",
+            MessageKey::ConfirmUnholdGroup => "confirm.unhold_group",
+            MessageKey::ConfirmResumeRepo => "confirm.resume_repo",
+            MessageKey::ConfirmGoalCancel => "confirm.goal_cancel",
+            MessageKey::ConfirmSingleJudge => "confirm.single_judge",
+            MessageKey::ErrorSingleJudge => "error.single_judge",
+            MessageKey::RepoChangeConfig => "repo_change.config",
+            MessageKey::RepoChangeHooks => "repo_change.hooks",
+            MessageKey::RepoChangeRefs => "repo_change.refs",
+            MessageKey::RepoChangeWorktrees => "repo_change.worktrees",
+            MessageKey::RepoChangeObjects => "repo_change.objects",
+            MessageKey::RepoChangeHead => "repo_change.head",
+            MessageKey::RepoChangeInfo => "repo_change.info",
+            MessageKey::RepoChangeMain => "repo_change.main",
+            MessageKey::RepoChangeNoBaseline => "repo_change.no_baseline",
+            MessageKey::CauseAskNoRoute => "cause_ask.no_route",
+            MessageKey::CauseAskNoAnswer => "cause_ask.no_answer",
+            MessageKey::Phase0FixedQuestions => "phase0.fixed_questions",
+            MessageKey::SizeFiles => "size.files",
+            MessageKey::SizeLines => "size.lines",
+            MessageKey::SizeBinary => "size.binary",
+            MessageKey::SizePublicApi => "size.public_api",
+            MessageKey::SizeDependency => "size.dependency",
+            MessageKey::SizeSensitive => "size.sensitive",
+            MessageKey::SizeUntrustedInputs => "size.untrusted_inputs",
+            MessageKey::StageCheckProgress => "stage.check_progress",
+            MessageKey::StageCheckFailed => "stage.check_failed",
+            MessageKey::StageChecksPassed => "stage.checks_passed",
+            MessageKey::StageJudgeProgress => "stage.judge_progress",
+            MessageKey::StageJudgePassed => "stage.judge_passed",
+            MessageKey::StageJudgeFailed => "stage.judge_failed",
+            MessageKey::StageJudgeError => "stage.judge_error",
+            MessageKey::StageMergeRecheck => "stage.merge_recheck",
+            MessageKey::StageMergeConflict => "stage.merge_conflict",
+            MessageKey::StageMilestoneProof => "stage.milestone_proof",
+            MessageKey::StageMilestoneProofDone => "stage.milestone_proof_done",
+            MessageKey::ActionGoalCancelLabel => "action.goal_cancel.label",
+            MessageKey::ActionGoalAcceptSingleJudgeLabel => "action.goal_accept_single_judge.label",
+            MessageKey::ActionHoldRetryGroupLabel => "action.hold_retry_group.label",
+            MessageKey::ViewCardSpec => "view.card_spec",
+            MessageKey::ViewEvents => "view.events",
         }
     }
 
@@ -2726,6 +2898,49 @@ impl MessageKey {
             MessageKey::TodoBriefingUnreadAwayTitle => &[],
             MessageKey::TodoBriefingUnreadMorningTitle => &[],
             MessageKey::TodoProofFailedOptionalTitle => &["failed", "flaky", "unexercised"],
+            MessageKey::TodoUnholdGroupTitle => &["count"],
+            MessageKey::TodoResumeScopeRepoChangedTitle => &["repo_id"],
+            MessageKey::TodoPhase0WaitingNoRouteTitle => &[],
+            MessageKey::ConfirmUnholdGroup => &["count"],
+            MessageKey::ConfirmResumeRepo => &["repo_id"],
+            MessageKey::ConfirmGoalCancel => &["goal_id"],
+            MessageKey::ConfirmSingleJudge => &["goal_id"],
+            MessageKey::ErrorSingleJudge => &[],
+            MessageKey::RepoChangeConfig => &[],
+            MessageKey::RepoChangeHooks => &[],
+            MessageKey::RepoChangeRefs => &[],
+            MessageKey::RepoChangeWorktrees => &[],
+            MessageKey::RepoChangeObjects => &[],
+            MessageKey::RepoChangeHead => &[],
+            MessageKey::RepoChangeInfo => &[],
+            MessageKey::RepoChangeMain => &[],
+            MessageKey::RepoChangeNoBaseline => &[],
+            MessageKey::CauseAskNoRoute => &[],
+            MessageKey::CauseAskNoAnswer => &[],
+            MessageKey::Phase0FixedQuestions => &["goal_id"],
+            MessageKey::SizeFiles => &["count"],
+            MessageKey::SizeLines => &["count"],
+            MessageKey::SizeBinary => &["count"],
+            MessageKey::SizePublicApi => &["count"],
+            MessageKey::SizeDependency => &["count"],
+            MessageKey::SizeSensitive => &["count"],
+            MessageKey::SizeUntrustedInputs => &[],
+            MessageKey::StageCheckProgress => &["done", "total"],
+            MessageKey::StageCheckFailed => &["failed", "total"],
+            MessageKey::StageChecksPassed => &["total"],
+            MessageKey::StageJudgeProgress => &["done", "total"],
+            MessageKey::StageJudgePassed => &[],
+            MessageKey::StageJudgeFailed => &["findings"],
+            MessageKey::StageJudgeError => &[],
+            MessageKey::StageMergeRecheck => &[],
+            MessageKey::StageMergeConflict => &[],
+            MessageKey::StageMilestoneProof => &["done", "milestone", "total"],
+            MessageKey::StageMilestoneProofDone => &["milestone", "total"],
+            MessageKey::ActionGoalCancelLabel => &[],
+            MessageKey::ActionGoalAcceptSingleJudgeLabel => &[],
+            MessageKey::ActionHoldRetryGroupLabel => &[],
+            MessageKey::ViewCardSpec => &[],
+            MessageKey::ViewEvents => &[],
         }
     }
 
@@ -3254,6 +3469,49 @@ impl MessageKey {
             MessageKey::TodoBriefingUnreadAwayTitle => &[],
             MessageKey::TodoBriefingUnreadMorningTitle => &[],
             MessageKey::TodoProofFailedOptionalTitle => &[],
+            MessageKey::TodoUnholdGroupTitle => &[],
+            MessageKey::TodoResumeScopeRepoChangedTitle => &[],
+            MessageKey::TodoPhase0WaitingNoRouteTitle => &[],
+            MessageKey::ConfirmUnholdGroup => &[],
+            MessageKey::ConfirmResumeRepo => &[],
+            MessageKey::ConfirmGoalCancel => &[],
+            MessageKey::ConfirmSingleJudge => &[],
+            MessageKey::ErrorSingleJudge => &[],
+            MessageKey::RepoChangeConfig => &[],
+            MessageKey::RepoChangeHooks => &[],
+            MessageKey::RepoChangeRefs => &[],
+            MessageKey::RepoChangeWorktrees => &[],
+            MessageKey::RepoChangeObjects => &[],
+            MessageKey::RepoChangeHead => &[],
+            MessageKey::RepoChangeInfo => &[],
+            MessageKey::RepoChangeMain => &[],
+            MessageKey::RepoChangeNoBaseline => &[],
+            MessageKey::CauseAskNoRoute => &[],
+            MessageKey::CauseAskNoAnswer => &[],
+            MessageKey::Phase0FixedQuestions => &[],
+            MessageKey::SizeFiles => &[],
+            MessageKey::SizeLines => &[],
+            MessageKey::SizeBinary => &[],
+            MessageKey::SizePublicApi => &[],
+            MessageKey::SizeDependency => &[],
+            MessageKey::SizeSensitive => &[],
+            MessageKey::SizeUntrustedInputs => &[],
+            MessageKey::StageCheckProgress => &[],
+            MessageKey::StageCheckFailed => &[],
+            MessageKey::StageChecksPassed => &[],
+            MessageKey::StageJudgeProgress => &[],
+            MessageKey::StageJudgePassed => &[],
+            MessageKey::StageJudgeFailed => &[],
+            MessageKey::StageJudgeError => &[],
+            MessageKey::StageMergeRecheck => &[],
+            MessageKey::StageMergeConflict => &[],
+            MessageKey::StageMilestoneProof => &[],
+            MessageKey::StageMilestoneProofDone => &[],
+            MessageKey::ActionGoalCancelLabel => &[],
+            MessageKey::ActionGoalAcceptSingleJudgeLabel => &[],
+            MessageKey::ActionHoldRetryGroupLabel => &[],
+            MessageKey::ViewCardSpec => &[],
+            MessageKey::ViewEvents => &[],
         }
     }
 }

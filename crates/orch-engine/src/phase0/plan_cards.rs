@@ -234,6 +234,11 @@ mod tests {
             depends_on: on.iter().map(|s| (*s).to_owned()).collect(),
             playbook: PlaybookKind::Feature,
             arena: false,
+            requirement_ids: None,
+            difficulty: None,
+            route: None,
+            model: None,
+            skills: None,
         }
     }
 

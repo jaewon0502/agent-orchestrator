@@ -338,6 +338,8 @@ pub(super) fn stall<'a>(s: &'a Snapshot, card: &CardRow) -> Option<Stall<'a>> {
         // under way needs `recovery_resume`), so the recovery row says that, not the reason.
         ("environment", "lease_lost") => T::StallLease,
         ("environment", "merge_queue_stopped") => T::StallQueueStopped,
+        ("environment", "repo_changed") => T::StallRepoChanged,
+        ("environment", "no_cross_verifier") => T::StallOneModel,
         ("environment", "waiting_env") => T::CardEnv,
         ("environment", "environment_check_failed") => T::StallCheck,
         ("environment", "baseline_unusable") => T::StallBaseline,

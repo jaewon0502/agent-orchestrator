@@ -1,6 +1,6 @@
 //! The settings screen's rows (DESIGN.md §23.3, §27.10 `SettingRow`, §32.2): one row per
-//! [`SettingKey`], in the order of the §23.3 table (items 1 to 9), each with the value in force,
-//! the values it offers and what choosing each one does to the setting's strength.
+//! [`SettingKey`], in the order of the §23.3 table (items 1 to 9) and the worker count (§7.4)
+//! last, each with the value in force, the values it offers and what choosing each one does to the setting's strength.
 //!
 //! The engine determines the grade (DESIGN.md §23.3): `weaken` asks for the
 //! human-only modal, `strengthen` and `neutral` for the plain one. A choice weakens when it lies
@@ -51,6 +51,8 @@ pub const API_CAP_STEPS: [f64; 3] = [2.0, 5.0, 10.0];
 pub const RESERVE_STEPS: [i64; 5] = [0, 10, 20, 30, 50];
 /// The verify-share targets offered (§23.3 item 9, §26.12).
 pub const VERIFY_SHARE_STEPS: [f64; 4] = [0.5, 0.6, 0.7, 0.8];
+/// The worker counts offered beside `auto` (§7.4).
+pub const MAX_WORKERS_STEPS: [i64; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
 
 /// What the rows need besides the applied `policy.toml`.
 #[derive(Clone, Copy, Debug)]
@@ -319,6 +321,27 @@ pub fn setting_rows(inputs: &SettingsInputs<'_>) -> Vec<SettingRow> {
             })
             .collect(),
     );
+    // Any number keeps the memory protection (§7.4), so no choice weakens anything.
+    let max_workers = p.memory.max_workers.map(i64::from);
+    let auto = || Scalar::Str("auto".to_owned());
+    let counts = match max_workers {
+        Some(n) => with_current(&MAX_WORKERS_STEPS, n),
+        None => MAX_WORKERS_STEPS.to_vec(),
+    };
+    let max_workers_row = row(
+        K::MemoryMaxWorkers,
+        max_workers.map_or_else(auto, Scalar::Int),
+        std::iter::once(choice(
+            auto(),
+            message(M::ValueMaxWorkersAuto, &[]),
+            NEUTRAL,
+        ))
+        .chain(counts.into_iter().map(|v| {
+            let label = message(M::ValueMaxWorkersUpTo, &[("value", Scalar::Int(v))]);
+            choice(Scalar::Int(v), label, NEUTRAL)
+        }))
+        .collect(),
+    );
     let save_order_row = SettingRow {
         list: p.quota.save_order.clone(),
         ..row(
@@ -449,6 +472,7 @@ pub fn setting_rows(inputs: &SettingsInputs<'_>) -> Vec<SettingRow> {
             false,
         ),
         share_row,
+        max_workers_row,
     ]
 }
 
@@ -948,6 +972,26 @@ mod tests {
     }
 
     #[test]
+    fn the_worker_count_offers_auto_the_steps_and_the_number_in_force() {
+        let mut p = Policy::default();
+        let offered = |p: &Policy| {
+            let rows = rows(p, &[], &[]);
+            let row = of(&rows, SettingKey::MemoryMaxWorkers);
+            assert!(row.options.iter().all(|o| o.security == NEUTRAL));
+            let values: Vec<Scalar> = row.options.iter().map(|o| o.value.clone()).collect();
+            (row.value.clone(), values)
+        };
+        let steps = std::iter::once(s("auto")).chain((1..=8).map(Scalar::Int));
+        let mut all: Vec<Scalar> = steps.collect();
+        assert_eq!(offered(&p), (s("auto"), all.clone()));
+        p.memory.max_workers = Some(3);
+        assert_eq!(offered(&p), (Scalar::Int(3), all.clone()));
+        p.memory.max_workers = Some(12);
+        all.push(Scalar::Int(12));
+        assert_eq!(offered(&p), (Scalar::Int(12), all));
+    }
+
+    #[test]
     fn a_change_has_the_grade_its_row_shows() {
         let mut p = Policy::default();
         p.credits.api_daily_cap_usd = 7.5;
@@ -980,8 +1024,8 @@ mod tests {
                 seen += 1;
             }
         }
-        // Sixteen single-value rows; the cap and the reserve offer the value in force too.
-        assert_eq!(seen, 43);
+        // Seventeen single-value rows; the cap and the reserve offer the value in force too.
+        assert_eq!(seen, 52);
         use SettingKey as K;
         let f = Scalar::Float;
         assert_eq!(

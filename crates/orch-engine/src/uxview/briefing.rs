@@ -407,6 +407,8 @@ pub fn generate_goal_done_briefing(
                 limits,
                 api_usd_est: None,
                 models,
+                check_counts: None,
+                change_size: None,
             },
             outputs,
             landing: Some(landing),
@@ -420,6 +422,8 @@ pub fn generate_goal_done_briefing(
             lessons: Vec::new(),
             idle_rules: Vec::new(),
             verify_share,
+            requirements: None,
+            judge_notes: None,
         };
         let payload = serde_json::to_value(&b)
             .map_err(|_| StoreError::Invalid("failed to serialize goal_done briefing"))?;
@@ -575,6 +579,8 @@ pub fn generate_away_briefing(
                 limits,
                 api_usd_est: None,
                 models,
+                check_counts: None,
+                change_size: None,
             },
             outputs: Vec::new(),
             landing: None,
@@ -588,6 +594,8 @@ pub fn generate_away_briefing(
             lessons: Vec::new(),
             idle_rules: Vec::new(),
             verify_share,
+            requirements: None,
+            judge_notes: None,
         };
         let payload = serde_json::to_value(&b)
             .map_err(|_| StoreError::Invalid("failed to serialize away briefing"))?;

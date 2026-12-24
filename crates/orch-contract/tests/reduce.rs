@@ -179,6 +179,23 @@ fn limit_upsert_replaces_the_same_account_and_window_and_adds_others() {
 }
 
 #[test]
+fn places_come_as_the_whole_list() {
+    let s = base();
+    let mut remote = samples::place_row();
+    remote.place = "remote".into();
+    let rows = vec![remote, samples::place_row()];
+    let a = ok(
+        &s,
+        UxEventBody::Places {
+            places: rows.clone(),
+        },
+    );
+    assert_eq!(a.places, rows);
+    let b = ok(&a, UxEventBody::Places { places: vec![] });
+    assert_eq!(b.places, []);
+}
+
+#[test]
 fn goal_phase_checks_prev_and_drops_the_session_after_screen_three() {
     let s = base();
     let phase = |phase, prev| UxEventBody::GoalPhase {
@@ -581,6 +598,23 @@ fn countdown_and_prepare_progress_land_in_the_phase0_session() {
         c.phase0[0].prepare.as_ref().unwrap().failed_detail,
         Some(samples::message_ref()),
         "only a failure sets the detail"
+    );
+    // A skipped step says why in a field of its own, and leaves the failure alone.
+    let d = ok(
+        &c,
+        step(
+            PrepareStep::FolderLand,
+            StepStatus::Skipped,
+            Some(samples::message_ref()),
+        ),
+    );
+    let p = d.phase0[0].prepare.as_ref().unwrap();
+    assert_eq!(p.skipped_detail, Some(samples::message_ref()));
+    assert_eq!(c.phase0[0].prepare.as_ref().unwrap().skipped_detail, None);
+    let again = ok(&d, step(PrepareStep::FolderLand, StepStatus::Running, None));
+    assert_eq!(
+        again.phase0[0].prepare.as_ref().unwrap().skipped_detail,
+        p.skipped_detail
     );
 
     let gone = UxEventBody::Countdown {
