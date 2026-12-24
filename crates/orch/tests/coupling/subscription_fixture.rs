@@ -290,6 +290,23 @@ fn main() -> io::Result<()> {
         fs::write(root.join("hanging"), "")?;
         std::thread::sleep(std::time::Duration::from_secs(120));
     }
+    if prompt.contains("LOOP_CASE") {
+        // The same call again and again: only a rule of the watch ends this turn.
+        fs::write("notes.txt", "draft\n")?;
+        for n in 1..500 {
+            if claude {
+                println!(
+                    r#"{{"type":"assistant","message":{{"content":[{{"type":"tool_use","id":"t{n}","name":"Read","input":{{"file_path":"notes.txt"}}}}]}}}}"#
+                );
+            } else {
+                println!(
+                    r#"{{"event":"step_update","step_update":{{"step_index":{n},"state":"DONE","step_type":"tool","tool_info":{{"name":"read_file","parameters":{{"Path":"notes.txt"}}}}}}}}"#
+                );
+            }
+            io::stdout().flush()?;
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
     if prompt.contains("SIGINT_AUTH_WAIT") {
         // Emit a tool call so the turn has tool activity, then trap SIGINT and
         // print only the login-prompt text on stderr when timed out.

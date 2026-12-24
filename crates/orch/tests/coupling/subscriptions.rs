@@ -14,6 +14,7 @@ use orch_engine::manager::cli::{Adapter, CliWorker, Failure, Request, Response, 
 use orch_engine::manager::ports::{
     LiveJudge, Review, Verdict, Work, WorkResult, Worker, WorkerFailure,
 };
+use orch_engine::manager::turn::Watch;
 use orch_engine::manager::worker_status::parse_worker_status;
 use orch_engine::mergeq::MAIN_REF;
 use orch_engine::model::{Card, CardKind, CardSpec, CardState};
@@ -95,6 +96,10 @@ struct Observe(Bound);
 impl Adapter for Observe {
     fn workspace(&self, offering: &Offering) -> Result<Workspace, WorkerFailure> {
         self.0.workspace(offering)
+    }
+
+    fn watch(&mut self, watch: &Arc<Watch>) {
+        self.0.watch(watch);
     }
 
     fn invoke(&mut self, request: Request<'_>) -> Result<Response, Failure> {
@@ -297,6 +302,17 @@ fn exercise(harness: &str, version: &str, inside: &str, keychain: bool) {
         assert!(wip(attempt).is_none());
         assert_eq!(delivered(), (settled, u32::from(settled)), "{case}");
     }
+    // A turn that repeats one call is ended by the rule, with its draft kept (§7.3).
+    let looped = worker("A11", "LOOP_CASE");
+    assert!(
+        matches!(&looped, WorkResult::Failed(why) if why.starts_with("stopped as a loop: the same tool call ")),
+        "{looped:?}"
+    );
+    let draft = git.ls_tree(&wip("A11").unwrap()).unwrap();
+    assert_eq!(
+        draft[OsStr::new("notes.txt")].oid,
+        git.blob_id(b"draft\n").unwrap()
+    );
     // The Claude fixture reports a reset one hour after its own clock.
     let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs() as i64;
     let quota = worker("A6", "QUOTA");

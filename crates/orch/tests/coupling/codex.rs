@@ -13,6 +13,7 @@ use orch::workers::group::Group;
 use orch_engine::gitops::{Canonical, CollectOpts, Git, GitOptions, Run, WIP_PREFIX};
 use orch_engine::manager::cli::{Adapter, CliWorker, Failure, Request, Response, Usage, Workspace};
 use orch_engine::manager::ports::{Work, WorkResult, Worker, WorkerFailure};
+use orch_engine::manager::turn::Watch;
 use orch_engine::manager::worker_status::parse_worker_status;
 use orch_engine::mergeq::MAIN_REF;
 use orch_engine::model::{Card, CardKind, CardSpec, CardState};
@@ -72,11 +73,15 @@ pub(super) fn repository(root: &Path) -> (Canonical, String, String) {
 
 // Observe the request and response at the adapter boundary. The worker consumes
 // the original response and independently produces its private Collected result.
-struct Observe(Codex);
+struct Observe(Codex, Arc<Group>);
 
 impl Adapter for Observe {
     fn workspace(&self, offering: &Offering) -> Result<Workspace, WorkerFailure> {
         self.0.workspace(offering)
+    }
+
+    fn watch(&mut self, watch: &Arc<Watch>) {
+        self.1.watch(watch);
     }
 
     fn invoke(&mut self, req: Request<'_>) -> Result<Response, Failure> {
@@ -137,7 +142,7 @@ fn codex_worker_snapshots_only_completed_turns() {
     assert_eq!(adapter.has_free_home(), Ok(false));
 
     let mut worker = CliWorker {
-        adapter: Observe(adapter),
+        adapter: Observe(adapter, Arc::clone(&group)),
         worktrees: private_dir(root.0.join("work")),
     };
     let mut run = |attempt_id: &str, mode: &str| {
@@ -235,6 +240,18 @@ fn codex_worker_snapshots_only_completed_turns() {
                 .is_none()
         );
     }
+    // A turn that fails the same way again and again is ended by the rule, with its draft
+    // kept (§7.3, §10). Its group is stopped, so it is the last turn here.
+    let looped = run("A7", "FAKE_LOOP");
+    assert!(
+        matches!(&looped, WorkResult::Failed(why) if why.starts_with("stopped as a loop: the same error ")),
+        "{looped:?}"
+    );
+    let draft = git.ls_tree(&format!("{WIP_PREFIX}A7")).unwrap();
+    assert_eq!(
+        draft[OsStr::new("notes.txt")].oid,
+        git.blob_id(b"draft\n").unwrap()
+    );
     assert_eq!(worker.adapter.0.has_free_home(), Ok(true));
     first.unlock().unwrap();
     assert_eq!(fs::read_dir(worker.worktrees).unwrap().count(), 0);
