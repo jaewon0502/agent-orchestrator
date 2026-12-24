@@ -4559,7 +4559,8 @@ fn goal_set_approval_mode_action(
     }
 }
 
-/// The design on screen 1, if it is the one the request names.
+/// The design on screen 1, if it is the one the request names, or the empty form where there is
+/// none.
 fn shown_blueprint(
     conn: &Connection,
     req: &ActionRequest,
@@ -4569,6 +4570,7 @@ fn shown_blueprint(
         Err(resp) => return Ok(Err(resp)),
     };
     let latest = match load_blueprint(conn, &goal_id, None) {
+        Ok(None) => drive::empty_form(conn, &goal_id).map_err(drop)?,
         Ok(bp) => bp,
         Err(err) => return map_blueprint_error(req, err).map(Err),
     };

@@ -435,10 +435,15 @@ impl Planning {
         };
         let unread = goal.blueprint.is_none();
         let base = base(conn, cx, &goal, now)?;
-        stand_in(conn, &goal, &base)?;
+        if unread {
+            let plain = plain_design(&goal, &base)?;
+            save_blueprint(conn, &plain).map_err(unreadable)?;
+        }
+        // Auto does not confirm it (`tries`).
         let state = Drive {
+            tries: DRAFT_TRIES,
             unread,
-            ..drive::load(conn, goal_id, Step::Blueprint)?
+            ..Drive::new(Step::Blueprint)
         };
         orch_store::write(conn, |tx| drive::save(tx, goal_id, &state, now))?;
         Ok(())
@@ -493,12 +498,13 @@ impl Planning {
                 let state = drive::load(conn, &s.goal_id, Step::Blueprint)?;
                 match &goal.blueprint {
                     Some(bp) if state.ask.is_none() && state.problems.is_empty() => {
-                        // The engine's own stand-in is for a person to read (§25.2).
+                        // A person decides on an older design, and on the engine's plain one.
                         if s.approval_mode != ApprovalMode::Auto || state.tries >= DRAFT_TRIES {
                             return Ok(false);
                         }
                         confirm_in_time(conn, s, bp, now)
                     }
+                    None if drive::design_failed(&state) => Ok(false),
                     _ => self.call(conn, cx, goal, Step::Blueprint, now),
                 }
             }
@@ -1074,20 +1080,30 @@ fn datasets(paths: &StatePaths, playbook: PlaybookKind) -> Datasets {
     }
 }
 
-/// The screen needs a design to act on. A person changes the one they have, or the engine's
-/// plain one; Auto does not confirm it (`tries`).
-fn stand_in(conn: &mut Connection, goal: &Goal, base: &draft::Base<'_>) -> Result<()> {
-    let s = &goal.session;
-    if goal.blueprint.is_none() {
-        let plain = draft::plain_blueprint(&s.input_text.text, base)
-            .map_err(|_| Error::Invalid("cannot assemble a plain design"))?;
-        save_blueprint(conn, &plain).map_err(unreadable)?;
-    }
+fn plain_design(goal: &Goal, base: &draft::Base<'_>) -> Result<Blueprint> {
+    draft::plain_blueprint(&goal.session.input_text.text, base)
+        .map_err(|_| Error::Invalid("cannot assemble a plain design"))
+}
+
+/// No answer could be read. The person has it made again, or writes the design in the one they
+/// have; without one, in the empty form (§27.7).
+fn give_up(conn: &mut Connection, goal: &Goal, base: draft::Base<'_>) -> Result<()> {
+    let now = base.now;
+    let form = match &goal.blueprint {
+        Some(_) => None,
+        None => Some(Box::new(plain_design(
+            goal,
+            &draft::Base { version: 0, ..base },
+        )?)),
+    };
     let given_up = Drive {
         tries: DRAFT_TRIES,
+        form,
         ..Drive::new(Step::Blueprint)
     };
-    orch_store::write(conn, |tx| drive::save(tx, &s.goal_id, &given_up, base.now))?;
+    orch_store::write(conn, |tx| {
+        drive::save(tx, &goal.session.goal_id, &given_up, now)
+    })?;
     Ok(())
 }
 
@@ -1107,7 +1123,7 @@ fn take_blueprint(
         Err(why) if !last_try => {
             return note(conn, &s.goal_id, state, malformed(&why), now);
         }
-        Err(_) => return stand_in(conn, goal, &base),
+        Err(_) => return give_up(conn, goal, base),
     };
     if let Some(last) = &goal.blueprint {
         keep_choices(&mut next, last);
@@ -1623,14 +1639,15 @@ fn launch_in_time(conn: &mut Connection, cx: &Context<'_>, goal: &Goal, now: f64
     }
 }
 
-/// `blueprint_export`: the version on screen 1 as the two files the editor opens (§25.2).
+/// `blueprint_export`: a design as the two files the editor opens (§25.2).
 pub(crate) fn export_design(bp: &Blueprint) -> Result<(String, String)> {
     draft::export(bp).map_err(|why| Error::Invalid(why.0))
 }
 
 /// `blueprint_replace`: the edited files as the next version (§25.2). `None` when `base` is
-/// not the version on the screen. Files that cannot be read change nothing and give what is
-/// wrong; a design that breaks a rule is saved and shown with it, as the model's is.
+/// not the version on the screen, or 0 for the empty form. Files that cannot be read change
+/// nothing and give what is wrong; a design that breaks a rule is saved and shown with it, as
+/// the model's is.
 pub(crate) fn replace_design(
     conn: &mut Connection,
     paths: &StatePaths,
@@ -1641,7 +1658,11 @@ pub(crate) fn replace_design(
     now: f64,
 ) -> Result<Option<std::result::Result<Blueprint, Vec<Violation>>>> {
     let goal = load(conn, goal_id)?.ok_or(Error::Invalid("no such goal"))?;
-    let Some(last) = goal.blueprint.filter(|b| b.version == base) else {
+    let shown = match goal.blueprint {
+        None => drive::empty_form(conn, goal_id)?,
+        shown => shown,
+    };
+    let Some(last) = shown.filter(|b| b.version == base) else {
         return Ok(None);
     };
     let checks = &last.contracts.verification.checks;
