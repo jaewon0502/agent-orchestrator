@@ -78,6 +78,8 @@ doctor_cli = "{harness} {version} · 로그인 {login}"
 doctor_clear = "고칠 문제를 찾지 못했습니다."
 doctor_finding = "[{level}] {text}"
 doctor_fix = "    {text}"
+doctor_spent = "지난 {days}일: 합친 작업 {cards}개, 남기지 않은 작업에 쓴 토큰 {waste}, 캐시에서 읽은 비율 {cache}"
+doctor_spent_each = "    합친 작업 하나에 든 토큰 {tokens}"
 doctor_unread = "점검 결과를 만들지 못했습니다({code})."
 
 # What `orch cred add` prints. The value itself is asked for by the system's own tool on macOS.

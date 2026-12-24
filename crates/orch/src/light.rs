@@ -107,6 +107,8 @@ messages! {
     DoctorClear = "doctor_clear",
     DoctorFinding = "doctor_finding",
     DoctorFix = "doctor_fix",
+    DoctorSpent = "doctor_spent",
+    DoctorSpentEach = "doctor_spent_each",
     DoctorUnread = "doctor_unread",
     CredAgentCli = "cred_agent_cli",
     CredUnknown = "cred_unknown",

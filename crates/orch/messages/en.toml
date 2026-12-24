@@ -78,6 +78,8 @@ doctor_cli = "{harness} {version}, login {login}"
 doctor_clear = "Found nothing to fix."
 doctor_finding = "[{level}] {text}"
 doctor_fix = "    {text}"
+doctor_spent = "Last {days} days: {cards} merged tasks, {waste} of the tokens in work that was not kept, {cache} read from the cache"
+doctor_spent_each = "    {tokens} tokens for each merged task"
 doctor_unread = "Could not make the report ({code})."
 
 # What `orch cred add` prints. The value itself is asked for by the system's own tool on macOS.
