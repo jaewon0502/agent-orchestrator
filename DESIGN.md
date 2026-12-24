@@ -1911,7 +1911,7 @@ codex = "app_server"               # Codex(선택)는 "app_server"만
 | `orch policy diff \| apply` | 제어 파일 변경분 표시 및 DB 반영(스냅샷 해시 저장) | P1a TTY / Rust 판 확인 모달(`Enter`) | P1a |
 | `orch pause` | 큐 일시정지(새 시도 차단, 실행 중 시도는 유지, 지휘관은 보기·알림만) | 없음 | P1a |
 | `orch stop [--card <id> \| --offering <id> \| --vendor <name> \| commander]` | **사람용.** 인자가 없으면 화면도 모델 호출도 없이 바로 전체 정지, 옵션을 주면 그 대상만 정지(`commander`는 P1b). 사람은 부분 정지를 홈 화면 `s`에서 고른다(§18.1) | 없음 | P1a / P1b |
-| `orch resume [--card <id>\|--offering <id>\|--vendor <name>]` | 전체 정지, 부분 정지(정지 때와 같은 대상 옵션), `orch pause`를 풀고 스냅샷·인계로 재개 | 전체 정지 해제: P1a TTY / Rust 판 확인 모달 | P1a |
+| `orch resume [--card <id>\|--offering <id>\|--vendor <name>]` | 전체 정지, 부분 정지(정지 때와 같은 대상 옵션), `orch pause`를 풀고 스냅샷·인계로 재개 | 전체 정지 해제: P1a TTY / Rust 판 확인 모달, 명령으로 치면 무엇이 풀리는지 보고 `Enter` | P1a |
 | `orch start commander` | `orch stop commander`로 꺼 둔 지휘관 재기동 | 없음 | P1b |
 | `orch unhold <lineage-id\|card-id> [--note "..."] [--force]` | 3연속 실패 보류 또는 `blocked` 보류 해제(해제 후 실패 카운터 재시작). 카드 문제 보류는 그 뒤 카드, `main`, 제어 설정, 수락 테스트 고정, 검사 환경(참조 구현은 R2 이미지) 가운데 바뀐 것이 없으면 거절하고, `--force`와 `--note`를 함께 줄 때만 푼다(사용자 결정 2026-12-07) | P1a TTY / Rust 판 확인 모달 | P1a |
 | `orch watch commander` | 지휘관 생각·도구 호출·조치(`<action-id>` 포함) 실시간 읽기 전용 스트림 | 없음 | P1b |
