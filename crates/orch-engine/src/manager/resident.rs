@@ -1270,7 +1270,9 @@ impl<'a, P: Pool> Resident<'a, P> {
         changed |= self.prove(!paused)?;
         if repository_changed {
             // Checks, repairs and merges all use the repository: none goes on before a
-            // person resumes. Looking again only keeps what they are shown up to date.
+            // person resumes. Workers that still run are measured and shed as ever.
+            self.sample(now)?;
+            // Looking again only keeps what the person is shown up to date.
             if self.look_at.is_none_or(|at| now >= at) {
                 self.look_at = Some(now + integrity::LOOK_AGAIN_S);
                 integrity::intact(&mut self.conn, &self.git, &self.repo, now)?;
@@ -2805,6 +2807,56 @@ pub(super) mod tests {
         assert!(resident.pool.started.is_empty());
         assert!(read::list_attempts_for_card(&db, "C00002")?.is_empty());
         assert_eq!(read::get_card(&db, "C00002")?.ok_or("card")?.state, "ready");
+        Ok(())
+    }
+
+    /// Such a stop can last for hours, and what already runs goes on meanwhile.
+    #[test]
+    fn a_worker_is_still_shed_while_a_changed_repository_stops_the_queue() -> Test {
+        let Some(python) = local::test_python::python() else {
+            return Ok(());
+        };
+        let tmp = tempfile::tempdir()?;
+        let (paths, mut db) = startable(tmp.path())?;
+        let clock = StepClock(Cell::new(2.0));
+        let pressure = Cell::new("normal");
+        let mut measure = || {
+            Some(Point::Mac(MacPoint {
+                ts: clock.now(),
+                pressure: pressure.get().into(),
+                ..roomy_mac()
+            }))
+        };
+        let mut resident = Resident::open(
+            &paths,
+            "R1",
+            &python,
+            Seats::default(),
+            &mut measure,
+            &clock,
+        )?;
+        let mut judge = Nothing::default();
+        resident.step(&mut judge)?;
+        assert_eq!(resident.pool.started, ["C00002"]);
+        changed_repository(&mut db, 3.0)?;
+        pressure.set("critical");
+        clock.0.set(10.0);
+        resident.step(&mut judge)?;
+        assert!(crate::control::repository_changed(&db)?);
+        let shed: i64 =
+            db.query_row("SELECT count(*) FROM events WHERE kind = 'shed'", [], |r| {
+                r.get(0)
+            })?;
+        assert_eq!(shed, 1);
+        Ok(())
+    }
+
+    fn changed_repository(db: &mut Connection, now: f64) -> Test {
+        orch_store::write(db, |tx| {
+            let changes = ["hooks: added post-checkout".to_owned()];
+            crate::control::pause_for_repository(tx, "R1", &changes, None, now)
+                .map_err(|_| orch_store::StoreError::Invalid("pause"))
+        })?;
         Ok(())
     }
 
