@@ -78,7 +78,7 @@ fn welcome(ui: &Maedeup, a: Rect, b: &mut Buffer) {
         _ => 12,
     };
     let x = (a.width - w) / 2;
-    let y = (a.height - size - 6) / 2 + 1;
+    let y = a.height.saturating_sub(size + 6) / 2 + 1;
     let center = y + size / 2;
     if ui.prefs.character {
         Nuri {

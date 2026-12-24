@@ -732,6 +732,25 @@ pub struct CardRow {
     pub elapsed_s: Option<u64>,
     #[serde(deserialize_with = "crate::json::nullable")]
     pub hold: Option<HoldBrief>,
+    /// Why the card is held, as the engine stored it: secrets masked, at most
+    /// [`CardRow::HOLD_REASON_MAX_CHARS`]. It may quote a worker or a test, so `origin = worker`.
+    /// `None` writes no key (§27.1), here and in the next two.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hold_reason: Option<DisplayText>,
+    /// The time before which the engine does not try the card again: its stored back-off, or for a
+    /// card in judging the earliest end of a judge's exclusion. `stall.reason = retry_at` always
+    /// comes with it. The engine sends a stored 0 or a time already past as `None`.
+    #[serde(serialize_with = "crate::json::finite_opt")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_at: Option<f64>,
+    /// Why the card does not move; `None` while a worker is on it or its turn is next.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stall: Option<StallReason>,
+}
+
+impl CardRow {
+    /// The longest `hold_reason`, in characters.
+    pub const HOLD_REASON_MAX_CHARS: usize = 300;
 }
 
 /// DESIGN.md §27.3 `PlaceRow`.

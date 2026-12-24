@@ -1,0 +1,340 @@
+//! What the engine keeps between ticks while it works through screens 0 to 3 by itself
+//! (DESIGN.md §25.1-§25.4), and the person's requests that start a step again.
+//!
+//! The record is one `kv` value per goal, so a manager that restarts goes on where it was: how
+//! often the running step failed, what the engine refused, and what the person asked for.
+
+use std::collections::BTreeMap;
+
+use orch_contract::{
+    ActionKind, ActionSpec, BlueprintRef, FailureMenu, MessageKey, ParamSpec, PlainMessageRef,
+};
+use orch_store::v4;
+use orch_store::write::kv_set;
+use orch_store::{Connection, StoreError, Transaction, read};
+use serde::{Deserialize, Serialize};
+
+use super::blueprint::{BlueprintError, load_blueprint};
+use super::session::{self, SessionError};
+use crate::clean::strip_controls;
+use crate::redact::redact;
+
+/// How long screens 1 and 3 count down before the engine goes on (§24.3, §25.4).
+pub(crate) const COUNTDOWN_S: f64 = 20.0;
+/// Longest request a person may write to have a design or a plan made again.
+const ASK_MAX: usize = 2_000;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Step {
+    #[default]
+    Questions,
+    Blueprint,
+    Cards,
+    /// The cards that repair a failed milestone proof; `ask` names its bundle.
+    Fix,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Drive {
+    pub step: Step,
+    /// Answers of this step the engine refused.
+    pub tries: u32,
+    /// What it refused in the last one: codes and places, never text of a worker.
+    pub problems: Vec<String>,
+    /// What the person, or the recovery of a failed preparation, asked to change.
+    pub ask: Option<String>,
+}
+
+impl Drive {
+    pub(crate) fn new(step: Step) -> Self {
+        Self {
+            step,
+            ..Self::default()
+        }
+    }
+}
+
+fn key(goal_id: &str) -> String {
+    format!("phase0:drive:{goal_id}")
+}
+
+/// The record of `step`. One left by another step, or that cannot be read, counts as none.
+pub(crate) fn load(conn: &Connection, goal_id: &str, step: Step) -> Result<Drive, StoreError> {
+    Ok(read::kv_get(conn, &key(goal_id))?
+        .and_then(|v| serde_json::from_value::<Drive>(v).ok())
+        .filter(|d| d.step == step)
+        .unwrap_or_else(|| Drive::new(step)))
+}
+
+pub(crate) fn save(
+    tx: &Transaction<'_>,
+    goal_id: &str,
+    drive: &Drive,
+    now: f64,
+) -> Result<(), StoreError> {
+    let value =
+        serde_json::to_value(drive).map_err(|_| StoreError::Invalid("cannot encode the step"))?;
+    kv_set(tx, &key(goal_id), &value, now)
+}
+
+pub(crate) fn clear(tx: &Transaction<'_>, goal_id: &str) -> Result<(), StoreError> {
+    tx.execute("DELETE FROM kv WHERE key = ?1", [&key(goal_id)])?;
+    Ok(())
+}
+
+/// The person's words, as every other text they give a goal.
+fn asked(text: &str) -> Result<Option<String>, SessionError> {
+    let text = redact(&strip_controls(text)).trim().to_owned();
+    if text.chars().count() > ASK_MAX {
+        return Err(SessionError::Invalid("the request is too long"));
+    }
+    Ok((!text.is_empty()).then_some(text))
+}
+
+/// The goal's phase, or an error when it is none of `allowed`.
+fn in_phase(tx: &Transaction<'_>, goal_id: &str, allowed: &[&str]) -> Result<(), StoreError> {
+    let meta = v4::get_goal_v4_meta(tx, goal_id)?.ok_or_else(|| missing(goal_id))?;
+    if !allowed.contains(&meta.phase.as_str()) {
+        return Err(StoreError::Invalid("wrong_phase"));
+    }
+    Ok(())
+}
+
+fn missing(goal_id: &str) -> StoreError {
+    StoreError::NotFound {
+        what: "phase0_session",
+        key: goal_id.to_owned(),
+    }
+}
+
+/// Start, pause (`purpose` without a deadline) or clear the countdown of a goal in `phase`.
+pub(crate) fn set_countdown(
+    conn: &mut Connection,
+    goal_id: &str,
+    phase: &str,
+    countdown: Option<(&str, Option<f64>)>,
+    now: f64,
+) -> Result<(), SessionError> {
+    orch_store::write(conn, |tx| {
+        in_phase(tx, goal_id, &[phase])?;
+        countdown_in(tx, goal_id, countdown, now)
+    })
+    .map_err(session::map_store_err)
+}
+
+fn countdown_in(
+    tx: &Transaction<'_>,
+    goal_id: &str,
+    countdown: Option<(&str, Option<f64>)>,
+    now: f64,
+) -> Result<(), StoreError> {
+    let mut row = v4::get_phase0_session(tx, goal_id)?.ok_or_else(|| missing(goal_id))?;
+    row.countdown_purpose = countdown.map(|(purpose, _)| purpose.to_owned());
+    row.countdown_deadline = countdown.and_then(|(_, deadline)| deadline);
+    row.updated_at = now;
+    v4::upsert_phase0_session(tx, &row)
+}
+
+fn revised_key(goal_id: &str) -> String {
+    format!("goal:{goal_id}:design_revised")
+}
+
+/// The design version a person first asked to have changed. Later versions hold that change.
+pub(crate) fn revised_design(conn: &Connection, goal_id: &str) -> Result<Option<i64>, StoreError> {
+    Ok(read::kv_get(conn, &revised_key(goal_id))?.and_then(|v| v.as_i64()))
+}
+
+/// `blueprint_revise`: have the design made again with `text` (§25.2). The version on the
+/// screen stays until the next one is ready.
+///
+/// # Errors
+/// Returns [`SessionError`] on an empty text, another phase, or a blueprint other than
+/// `expect`.
+pub(crate) fn revise_blueprint(
+    conn: &mut Connection,
+    goal_id: &str,
+    expect: Option<&BlueprintRef>,
+    text: &str,
+    now: f64,
+) -> Result<(), SessionError> {
+    let ask = asked(text)?.ok_or(SessionError::Invalid("the request is empty"))?;
+    if let Some(expect) = expect {
+        let latest = load_blueprint(conn, goal_id, None).map_err(|e| match e {
+            BlueprintError::Invalid(m) => SessionError::Invalid(m),
+            BlueprintError::Store(e) => SessionError::Store(e),
+        })?;
+        if latest.is_none_or(|b| b.version != expect.version || b.hash != expect.hash) {
+            return Err(SessionError::WrongPhase);
+        }
+    }
+    orch_store::write(conn, |tx| {
+        in_phase(tx, goal_id, &["blueprint"])?;
+        countdown_in(tx, goal_id, None, now)?;
+        let key = revised_key(goal_id);
+        if read::kv_get(tx, &key)?.is_none()
+            && let Some(shown) = v4::latest_blueprint(tx, goal_id)?
+        {
+            kv_set(tx, &key, &shown.version.into(), now)?;
+        }
+        let drive = Drive {
+            ask: Some(ask),
+            ..Drive::new(Step::Blueprint)
+        };
+        save(tx, goal_id, &drive, now)
+    })
+    .map_err(session::map_store_err)
+}
+
+/// `prepare_fix_auto`: back to screen 1 with a new version that passes what failed (§25.3).
+///
+/// # Errors
+/// As [`session::prepare_back_to_blueprint`], and outside `prep_failed`.
+pub(crate) fn fix_preparation(
+    conn: &mut Connection,
+    goal_id: &str,
+    now: f64,
+) -> Result<(), SessionError> {
+    let current = session::load_session(conn, goal_id, None)?.ok_or(SessionError::NotFound)?;
+    if current.phase != orch_contract::GoalPhase::PrepFailed {
+        return Err(SessionError::WrongPhase);
+    }
+    let step = current
+        .prepare
+        .iter()
+        .flat_map(|p| &p.steps)
+        .find(|(_, status)| *status == orch_contract::StepStatus::Failed)
+        .map_or("unknown", |(step, _)| step.as_str());
+    let drive = Drive {
+        ask: Some(format!(
+            "Preparing the repository from this design failed at the step \"{step}\". Change the \
+             design so that this step passes, and keep everything else."
+        )),
+        ..Drive::new(Step::Blueprint)
+    };
+    session::prepare_back_to_blueprint(conn, goal_id, now)?;
+    Ok(orch_store::write(conn, |tx| {
+        save(tx, goal_id, &drive, now)
+    })?)
+}
+
+/// `launch_revise`: have the plan made again, with `text` when the person wrote one (§25.4).
+///
+/// # Errors
+/// Returns [`SessionError`] on a text too long or another phase.
+pub(crate) fn revise_plan(
+    conn: &mut Connection,
+    goal_id: &str,
+    text: &str,
+    now: f64,
+) -> Result<(), SessionError> {
+    let ask = asked(text)?;
+    orch_store::write(conn, |tx| {
+        in_phase(tx, goal_id, &["planning", "launching"])?;
+        let mut row = v4::get_phase0_session(tx, goal_id)?.ok_or_else(|| missing(goal_id))?;
+        row.plan = None;
+        row.failure = None;
+        row.countdown_purpose = None;
+        row.countdown_deadline = None;
+        row.updated_at = now;
+        v4::upsert_phase0_session(tx, &row)?;
+        session::drop_plan_specs(tx, goal_id)?;
+        tx.execute(
+            "DELETE FROM kv WHERE key = ?1",
+            [&session::plan_bp_kv_key(goal_id)],
+        )?;
+        let drive = Drive {
+            ask,
+            ..Drive::new(Step::Cards)
+        };
+        save(tx, goal_id, &drive, now)?;
+        v4::set_goal_phase(tx, goal_id, "planning", now).map(|_| ())
+    })
+    .map_err(session::map_store_err)
+}
+
+// ------------------------------------------------------------------------------- the menus
+
+fn item(kind: ActionKind, key: &str, label: MessageKey) -> ActionSpec {
+    ActionSpec {
+        action: Some(kind),
+        query: None,
+        copy: None,
+        key: key.to_owned(),
+        label: PlainMessageRef {
+            key: label,
+            args: BTreeMap::new(),
+        },
+        human_only: false,
+        needs_confirm: false,
+        destructive: false,
+        params: Vec::new(),
+    }
+}
+
+fn text_param(name: &str, required: bool, max_len: Option<i64>) -> ParamSpec {
+    ParamSpec {
+        name: name.to_owned(),
+        r#type: "text".to_owned(),
+        required,
+        max_len,
+        choices: Vec::new(),
+    }
+}
+
+fn back() -> ActionSpec {
+    item(
+        ActionKind::PrepareBackToBlueprint,
+        "2",
+        MessageKey::ActionPrepareBackToBlueprintLabel,
+    )
+}
+
+/// Screen 2's recovery menu (§25.3).
+pub(crate) fn prepare_menu() -> FailureMenu {
+    FailureMenu {
+        menu: "prepare".to_owned(),
+        actions: vec![
+            item(
+                ActionKind::PrepareFixAuto,
+                "1",
+                MessageKey::ActionPrepareFixAutoLabel,
+            ),
+            back(),
+            ActionSpec {
+                destructive: true,
+                ..item(
+                    ActionKind::PrepareCancel,
+                    "3",
+                    MessageKey::ActionPrepareCancelLabel,
+                )
+            },
+        ],
+    }
+}
+
+/// Screen 3's recovery menu (§25.4).
+pub(crate) fn plan_menu() -> FailureMenu {
+    FailureMenu {
+        menu: "plan".to_owned(),
+        actions: vec![
+            ActionSpec {
+                params: vec![text_param("text", false, Some(ASK_MAX as i64))],
+                ..item(
+                    ActionKind::LaunchRevise,
+                    "1",
+                    MessageKey::ActionLaunchReviseLabel,
+                )
+            },
+            back(),
+            ActionSpec {
+                params: vec![text_param("cards_json", true, None)],
+                ..item(
+                    ActionKind::LaunchReplaceCards,
+                    "3",
+                    MessageKey::ActionLaunchReplaceCardsLabel,
+                )
+            },
+        ],
+    }
+}

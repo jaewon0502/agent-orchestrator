@@ -195,11 +195,16 @@ fn the_display_text_scan_sees_every_field() {
     //
     // One exception, the fields added after the contract was fixed (§27.1 '판 고정 뒤 더한 칸'):
     // each writes no key while it is `None`, because a peer built before it refuses the key,
-    // `null` included. None is in a type the scan above covers, and each sample holds a value,
-    // so the field is on the wire wherever a scan looks.
-    const ADDED_LATER: [(&str, &str); 2] = [
+    // `null` included. Each sample holds a value, so the field is on the wire wherever a scan
+    // looks; `StatusJson.stalled` is in a type the scan above covers, which finds it filled there.
+    const ADDED_LATER: [(&str, &str); 7] = [
         ("src/todo.rs", "pub proof: Option<ProofFailedRef>,"),
         ("src/todo.rs", "pub control_apply: Option<ControlApplyRef>,"),
+        ("src/todo.rs", "pub stalled: Option<Vec<StalledCard>>,"),
+        ("src/snapshot.rs", "pub hold_reason: Option<DisplayText>,"),
+        ("src/snapshot.rs", "pub retry_at: Option<f64>,"),
+        ("src/snapshot.rs", "pub stall: Option<StallReason>,"),
+        ("src/views.rs", "pub failed_tests_left_out: Option<i64>,"),
     ];
     const SKIP_NONE: &str = r#"#[serde(default, skip_serializing_if = "Option::is_none")]"#;
     assert!(
@@ -209,6 +214,19 @@ fn the_display_text_scan_sees_every_field() {
     assert!(
         samples::todo_item().control_apply.is_some(),
         "TodoItem.control_apply sample"
+    );
+    let card = samples::card_row();
+    assert!(
+        card.hold_reason.is_some() && card.retry_at.is_some() && card.stall.is_some(),
+        "CardRow sample"
+    );
+    assert!(
+        samples::attempt_brief().failed_tests_left_out.is_some(),
+        "AttemptBrief.failed_tests_left_out sample"
+    );
+    assert!(
+        samples::status_json().stalled.is_some(),
+        "StatusJson sample"
     );
     let (mut seen, mut later) = (0, 0);
     for (path, text) in contract_sources() {
@@ -598,6 +616,52 @@ fn setting_shapes_follow_the_keys() {
     assert_eq!(of(SettingShape::List), ["quota.save_order"]);
     assert_eq!(of(SettingShape::Map), ["parser.pins"]);
     assert_eq!(of(SettingShape::Scalar).len(), SettingKey::ALL.len() - 2);
+}
+
+#[test]
+fn the_worker_limit_is_auto_or_a_whole_number_and_any_change_is_an_ordinary_one() {
+    // §27.10 `memory.max_workers`: one scalar, the word `auto` or a whole number; both travel in
+    // `value` as they are, and each has its label. Raising the limit weakens nothing (the memory
+    // protection still applies), so there is no `confirm.setting.*` line for it: the ordinary
+    // modal shows the row's name (§27.12).
+    let k = SettingKey::MemoryMaxWorkers;
+    assert_eq!(k.shape(), SettingShape::Scalar);
+    for value in [Scalar::Str("auto".into()), Scalar::Int(3)] {
+        let set = ActionParams::SettingsSet { key: k, value };
+        let back: ActionParams =
+            serde_json::from_value(serde_json::to_value(&set).unwrap()).unwrap();
+        assert_eq!(back, set);
+        assert_eq!(
+            set.confirm_need(ConfirmState::default()),
+            ConfirmNeed::Enter
+        );
+    }
+    assert!(key("value.max_workers.auto").args().is_empty());
+    assert_eq!(key("value.max_workers.up_to").args(), ["value"]);
+    assert!(
+        key_suffixes("confirm.setting.")
+            .iter()
+            .all(|s| !s.starts_with("memory.")),
+        "no change of the limit weakens a protection"
+    );
+}
+
+#[test]
+fn blueprint_hold_names_the_goal_whose_countdown_it_stops() {
+    // §27.5 `blueprint_hold`: unlike `launch_hold`, the goal is a parameter.
+    let hold = ActionParams::BlueprintHold {
+        goal_id: "G1".into(),
+    };
+    assert_eq!(hold.action(), ActionKind::BlueprintHold);
+    let v = serde_json::to_value(&hold).unwrap();
+    assert_eq!(v, json!({"kind": "blueprint_hold", "goal_id": "G1"}));
+    assert_eq!(serde_json::from_value::<ActionParams>(v).unwrap(), hold);
+    let err = serde_json::from_value::<ActionParams>(json!({"kind": "blueprint_hold"}));
+    assert!(
+        err.unwrap_err()
+            .to_string()
+            .contains("missing field `goal_id`")
+    );
 }
 
 #[test]

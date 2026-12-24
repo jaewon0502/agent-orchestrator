@@ -3,8 +3,11 @@
 
 pub mod blueprint;
 pub mod detect;
+pub(crate) mod drive;
 pub mod folder;
+pub(crate) mod gate;
 mod git;
+pub(crate) mod plan_cards;
 pub mod proof;
 pub mod seed;
 pub mod session;

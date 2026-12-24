@@ -23,6 +23,7 @@ pub mod junit;
 pub mod manager;
 pub mod mergeq;
 pub mod model;
+mod pasted;
 pub mod peercheck;
 pub mod phase0;
 pub mod playbooks;
@@ -37,5 +38,7 @@ pub mod router;
 pub mod sizing;
 pub mod skills;
 pub mod state;
+#[cfg(test)]
+mod test_program;
 pub mod testfiles;
 pub mod uxview;

@@ -7,9 +7,9 @@
 //! file and the key, and all problems come back at once rather than the first one.
 //!
 //! Each TOML file is read as a [`toml::Table`] first ([`read_toml`]), and the checks on the
-//! whole tree run there, before any section is read: a key anywhere that fixes a concurrency
-//! count (§14 P1a: concurrency comes from measurement and admission, never from a setting)
-//! and a float that is not finite. [`secret_scan`] looks at the raw text of every file. The
+//! whole tree run there, before any section is read: a key that fixes a concurrency count
+//! anywhere but at its one place, `[memory] max_workers` ([`WORKER_LIMIT_KEY`], §7.4), and a
+//! float that is not finite. [`secret_scan`] looks at the raw text of every file. The
 //! section readers ([`parse_policy`]) then check each key they know and keep the §19.2
 //! default where a key is missing or has a problem.
 //!
@@ -31,6 +31,9 @@
 //! guardrails`, `[ui]` `locale`, `mouse` and `autocomplete`, and `[alerts]` `desktop` and
 //! `tab_title_badge`, `quota.save_order`, the v5 `[credits]` keys, `[parser]` and `[skills]`.
 //! The reference refuses them as unknown keys.
+//!
+//! Planned difference from the reference (§7.4, owner decision 2026-12-24): `policy.toml`
+//! takes `[memory] max_workers`, which the reference refuses as a concurrency key.
 //!
 //! Integers are the `toml` crate's `i64`: a text holding an integer outside
 //! `i64::MIN..=i64::MAX` is a syntax problem, where `tomllib` reads any integer and the
@@ -67,7 +70,12 @@ pub const ALIASES: &str = "aliases.toml";
 /// The four TOML files of a control bundle, in the order they are checked.
 pub const TOML_FILES: [&str; 4] = [POLICY, ROUTES, HOSTS, ALIASES];
 
-/// Keys that fix a concurrency count, which the design leaves unfixed (§14 P1a, §4.3 step 2).
+/// The one place a person sets how many workers run at once (§7.4), in `policy.toml`.
+const WORKER_LIMIT_KEY: (&str, &str) = ("memory", "max_workers");
+/// The largest number it takes: beyond it a typing mistake is likelier than such a machine.
+pub const MAX_WORKERS: i64 = 64;
+
+/// Keys that fix a concurrency count, which only [`WORKER_LIMIT_KEY`] may (§7.4, §14 P1a).
 pub const BANNED_CONCURRENCY_KEYS: [&str; 8] = [
     "max_workers",
     "concurrency",
@@ -139,6 +147,8 @@ pub enum Type {
     /// A number: an integer or a float.
     Float,
     Str,
+    /// An integer or the string `"auto"`.
+    IntOrAuto,
     List,
     Table,
 }
@@ -152,6 +162,7 @@ impl Type {
             Type::Int => value.is_integer(),
             Type::Float => value.is_integer() || value.is_float(),
             Type::Str => value.is_str(),
+            Type::IntOrAuto => value.is_integer() || value.as_str() == Some("auto"),
             Type::List => value.is_array(),
             Type::Table => value.is_table(),
         }
@@ -540,7 +551,8 @@ fn child(path: &str, key: &str) -> String {
 fn walk_table(file: &str, table: &Table, path: &str, problems: &mut Vec<Problem>) {
     for (key, value) in table {
         let here = child(path, key);
-        if is_concurrency_key(key) {
+        if is_concurrency_key(key) && !(file == POLICY && (path, key.as_str()) == WORKER_LIMIT_KEY)
+        {
             push(
                 problems,
                 file,
@@ -847,6 +859,9 @@ impl SoftGuardMode {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct MemoryPolicy {
     pub mode: MemoryMode,
+    /// How many workers run at once, set by the person; `None` is `"auto"`, as many as the
+    /// measurements take (§7.4).
+    pub max_workers: Option<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1184,18 +1199,29 @@ fn texts_of(v: &Value) -> Vec<String> {
 const POLICY_SPEC: &[Section<Policy>] = &[
     Section {
         name: "memory",
-        keys: &[Key {
-            name: "mode",
-            ty: Type::Str,
-            check: Check::OneOf(&["max", "normal"]),
-            set: |p, v| {
-                p.memory.mode = if v.as_str() == Some("normal") {
-                    MemoryMode::Normal
-                } else {
-                    MemoryMode::Max
-                };
+        keys: &[
+            Key {
+                name: "mode",
+                ty: Type::Str,
+                check: Check::OneOf(&["max", "normal"]),
+                set: |p, v| {
+                    p.memory.mode = if v.as_str() == Some("normal") {
+                        MemoryMode::Normal
+                    } else {
+                        MemoryMode::Max
+                    };
+                },
             },
-        }],
+            Key {
+                name: "max_workers",
+                ty: Type::IntOrAuto,
+                // No number is `"auto"`, which the check passes over.
+                check: Check::Between(1, MAX_WORKERS),
+                set: |p, v| {
+                    p.memory.max_workers = v.as_integer().and_then(|n| u32::try_from(n).ok());
+                },
+            },
+        ],
     },
     Section {
         name: "quota",
@@ -2001,6 +2027,55 @@ mod tests {
         ];
         want.sort();
         assert_eq!(got, want);
+    }
+
+    #[test]
+    fn the_worker_limit_is_auto_or_a_number_and_has_one_place() {
+        for (text, want) in [
+            ("", None),
+            ("[memory]\nmax_workers = \"auto\"\n", None),
+            ("[memory]\nmax_workers = 1\n", Some(1)),
+            ("[memory]\nmax_workers = 64\n", Some(64)),
+        ] {
+            let (policy, problems) = read(text);
+            assert_eq!(codes(&problems), [], "{text}");
+            assert_eq!(policy.unwrap().memory.max_workers, want, "{text}");
+        }
+        for (value, code) in [
+            ("0", "not_between"),
+            ("-1", "not_between"),
+            ("65", "not_between"),
+            ("4294967299", "not_between"),
+            ("\"3\"", "wrong_type"),
+            ("\"AUTO\"", "wrong_type"),
+            ("2.0", "wrong_type"),
+            ("true", "wrong_type"),
+        ] {
+            let (policy, problems) = read(&format!("[memory]\nmax_workers = {value}\n"));
+            assert_eq!(codes(&problems), [(key("memory.max_workers"), code)]);
+            assert_eq!(policy.unwrap().memory.max_workers, None, "{value}");
+        }
+        // The same name anywhere else, or in another file, still fixes a count.
+        for text in [
+            "[quota]\nmax_workers = 3\n",
+            "[memory]\nMAX_WORKERS = 3\n",
+            "[memory.max_workers]\nmax_workers = 3\n",
+            "\"memory.max_workers\" = 3\n",
+        ] {
+            let (_, problems) = read(text);
+            assert!(
+                problems
+                    .iter()
+                    .any(|p| p.kind == ProblemKind::ConcurrencyKey),
+                "{text}: {problems:?}"
+            );
+        }
+        let mut problems = Vec::new();
+        read_toml(HOSTS, "[memory]\nmax_workers = 3\n", &mut problems);
+        assert_eq!(
+            codes(&problems),
+            [(key("memory.max_workers"), "concurrency_key")]
+        );
     }
 
     #[test]

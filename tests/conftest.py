@@ -1,8 +1,38 @@
+import os
 import sys
+from pathlib import Path
 
 import pytest
 
 from orch.paths import CONFIG_ENV, STATE_ENV
+
+_REPO = Path(__file__).resolve().parents[1]
+_CRATES_INPUTS = ".github/python-suite-crates-inputs.txt"
+_CRATES = os.path.join(_REPO, "crates")
+_LISTED = frozenset(
+    os.path.join(_REPO, *line.strip().split("/"))
+    for line in (_REPO / _CRATES_INPUTS).read_text(encoding="utf-8").splitlines()
+    if line.strip() and not line.startswith("#")
+)
+
+
+def _refuse_unlisted_crates_reads(event, args):
+    """CI skips this suite on a pull request that changes only crates/ files it does not read
+    (xtask/src/python_suite.rs), so a read of one that is not listed has to fail here. Sees
+    this process's opens and directory listings, not a child's, and not a bare stat."""
+    if event not in ("open", "os.listdir", "os.scandir"):
+        return
+    if not isinstance(args[0], (str, bytes, os.PathLike)):  # a file descriptor, or None
+        return
+    try:
+        path = os.path.abspath(os.fsdecode(args[0]))
+    except OSError:  # a relative path in a removed working directory: not in the repository
+        return
+    if (path == _CRATES or path.startswith(_CRATES + os.sep)) and path not in _LISTED:
+        raise RuntimeError(f"{path} is not listed in {_CRATES_INPUTS}: add it there")
+
+
+sys.addaudithook(_refuse_unlisted_crates_reads)
 
 
 def pytest_collection_modifyitems(config, items):

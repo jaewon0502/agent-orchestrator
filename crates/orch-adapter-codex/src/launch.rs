@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use tempfile::TempDir;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Role {
     ReadOnly,
     WorkspaceWrite,
@@ -55,7 +55,12 @@ set = { PATH = "/usr/bin:/bin:/usr/sbin:/sbin" }
 
 pub(crate) enum Admission<'a> {
     Standalone(Option<LoginLease>),
-    Worker { lease: LoginLease, schema: &'a str },
+    /// An answer to a schema. `role` is the only one its entry point runs as.
+    Structured {
+        lease: LoginLease,
+        schema: &'a str,
+        role: Role,
+    },
 }
 
 pub(crate) struct Prepared<'a> {
@@ -277,8 +282,12 @@ impl<'a> LaunchSpec<'a> {
     ) -> Result<Prepared<'a>, Failure> {
         let (reservation, schema) = match admission {
             Admission::Standalone(lease) => (lease, None),
-            Admission::Worker { lease, schema } => {
-                if !matches!(self.role, Role::WorkspaceWrite) {
+            Admission::Structured {
+                lease,
+                schema,
+                role,
+            } => {
+                if self.role != role {
                     return Err(Failure::InvalidLaunch);
                 }
                 let text = worker::schema_text(schema).ok_or(Failure::InvalidLaunch)?;

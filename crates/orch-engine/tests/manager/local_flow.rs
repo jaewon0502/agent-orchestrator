@@ -6,6 +6,7 @@ use std::path::Path;
 use orch_engine::criteria::{DoneCriterion, Expect};
 use orch_engine::manager::ports::LiveJudge;
 use orch_engine::manager::runtime::{Finish, check_local, finish_once, worker_with_environment};
+use serde_json::Value;
 
 use super::*;
 
@@ -164,7 +165,7 @@ impl LiveJudge for Measured {
 
 fn judge_runs(f: &Registered) -> Vec<(String, i64)> {
     f.conn
-        .prepare("SELECT offering_id, tokens_in FROM ledger WHERE attempt_id IS NULL")
+        .prepare("SELECT offering_id, tokens_in FROM ledger WHERE role_tag = 'verify'")
         .unwrap()
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
         .unwrap()
@@ -334,9 +335,11 @@ fn verifier_transport_failure_is_retryable_and_a_real_rejection_strikes_once() {
         serde_json::json!(["add ignores b"])
     );
     assert_eq!(h["last_outcome"]["outcome"], "verifier_fail");
-    // §12: each verifier run whose CLI started has a ledger row with no attempt; the
-    // first run never started.
+    // §12: each verifier run whose CLI started has a ledger row; the first run never started.
     assert_eq!(judge_runs(&f), vec![(CRITIC.to_owned(), 30)]);
+    // It counts in the verify share of the goal whose card it judged (§27.3).
+    let spent = orch_store::v4::ledger_tokens_by_role(&f.conn, "G1").unwrap();
+    assert!(spent[&Some("verify".to_owned())] >= 30, "{spent:?}");
     assert_eq!(f.git.rev_parse(MAIN).unwrap(), start);
     assert_eq!(judge.calls, 2);
     assert_eq!(f.calls.get(), 1);
@@ -909,7 +912,7 @@ fn a_started_verifier_run_has_one_ledger_row_and_an_unstarted_one_none() {
         f.conn
             .prepare(
                 "SELECT offering_id, tokens_in, tokens_out + cache_read_tokens + cache_write_tokens,
-                 duration_s IS NOT NULL FROM ledger WHERE attempt_id IS NULL ORDER BY id",
+                 duration_s IS NOT NULL FROM ledger WHERE role_tag = 'verify' ORDER BY id",
             )
             .unwrap()
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
@@ -927,7 +930,7 @@ fn a_started_verifier_run_has_one_ledger_row_and_an_unstarted_one_none() {
     assert!(finish(&f, &python, CARD, &mut unstarted).is_err());
     assert!(rows(&f).is_empty());
     // judging.py `_record_judge_run`: a CLI that started and never answered still has one
-    // 0-token row, with its duration and no attempt, for each run.
+    // 0-token row, with its duration, for each run.
     let mut judge = Silent(0);
     assert!(finish(&f, &python, CARD, &mut judge).is_err());
     assert_eq!(rows(&f), vec![silent.clone()]);
@@ -947,4 +950,218 @@ fn a_started_verifier_run_has_one_ledger_row_and_an_unstarted_one_none() {
         rows(&f),
         vec![silent.clone(), silent, (CRITIC.to_owned(), 30, 4, true)]
     );
+}
+
+/// The handoff the next worker of the build card reads.
+fn build_handoff(f: &Registered) -> Value {
+    read::kv_get(&f.conn, &format!("card:{SIBLING}:handoff"))
+        .unwrap()
+        .unwrap()
+}
+
+/// The test card pinned, on a main that has the given extra files.
+fn pinned(python: &Path, more: &[(&str, &str)], full: bool) -> Registered {
+    let mut f = pair();
+    add_to_main(&f, more);
+    if full {
+        orch_store::write(&mut f.conn, |tx| {
+            kv_set(
+                tx,
+                "repo:R1:full_test",
+                &json!({"runner":"pytest","argv":["pytest","-q"]}),
+                Fixed.now(),
+            )
+        })
+        .unwrap();
+    }
+    let test = Action::Change("test_calc.py", TEST, false);
+    assert_eq!(
+        local_worker(&f, python, CARD, test).unwrap(),
+        Turn::Checking
+    );
+    let mut judge = ReviewScript {
+        calls: 0,
+        verdict: Some(true),
+    };
+    assert_eq!(finish(&f, python, CARD, &mut judge).unwrap(), Turn::Pinned);
+    f
+}
+
+fn add_to_main(f: &Registered, files: &[(&str, &str)]) {
+    for (name, body) in files {
+        let main = f.git.rev_parse(MAIN).unwrap();
+        let over = one_file(&f.git, name, body.as_bytes());
+        let tree = f
+            .git
+            .overlay(&f.git.tree_of(&main).unwrap(), &over, &[*name])
+            .unwrap();
+        let next = f.git.commit_for_tree(&tree, Some(&main)).unwrap();
+        f.git.set_ref(MAIN, &next).unwrap();
+    }
+}
+
+/// Right for the acceptance test, wrong for two zeros.
+const BREAKS_ZERO: &str = "def add(a, b):\n    return a + b if a else 999\n";
+const ZERO: &str = "from calc import add\n\ndef test_zero():\n    assert add(0, 0) == 0\n";
+
+#[test]
+fn the_next_worker_is_told_which_required_test_failed() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    // The change would break test_zero too, but the full suite never runs: nothing says so.
+    let f = pinned(&python, &[("test_zero.py", ZERO)], true);
+    let wrong = "def add(a, b):\n    return 999\n";
+    let code = Action::Change("calc.py", wrong, false);
+    assert_eq!(
+        local_worker(&f, &python, SIBLING, code).unwrap(),
+        Turn::Checking
+    );
+    let build = attempt(&f, SIBLING);
+    check_local(&f.paths, "R1", SIBLING, &build, &python).unwrap();
+    let check = &build_handoff(&f)["checks"][0];
+    assert_eq!(
+        check["failed"],
+        json!(["test_calc.py::test_add"]),
+        "{check}"
+    );
+    let told = Action::Told(&["from=handoff", "\"failed\": ["]);
+    local_worker(&f, &python, SIBLING, told).unwrap();
+}
+
+#[test]
+fn a_recheck_names_the_base_test_that_the_merge_would_break() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = pinned(&python, &[], true);
+    let code = Action::Change("calc.py", BREAKS_ZERO, false);
+    assert_eq!(
+        local_worker(&f, &python, SIBLING, code).unwrap(),
+        Turn::Checking
+    );
+    let build = attempt(&f, SIBLING);
+    assert_eq!(
+        check_local(&f.paths, "R1", SIBLING, &build, &python).unwrap(),
+        Turn::Judging
+    );
+    // Main moves before the merge: it now has a test that passes there and not with the change.
+    add_to_main(&f, &[("test_zero.py", ZERO)]);
+    let mut judge = ReviewScript {
+        calls: 0,
+        verdict: Some(true),
+    };
+    finish(&f, &python, SIBLING, &mut judge).unwrap();
+    let check = &build_handoff(&f)["checks"][0];
+    assert_eq!(check["at"], "recheck before merge", "{check}");
+    assert_eq!(
+        check["failed"],
+        json!(["test_zero.py::test_zero"]),
+        "{check}"
+    );
+}
+
+#[test]
+fn an_attempt_check_names_the_base_test_that_the_change_broke() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = pinned(&python, &[("test_zero.py", ZERO)], true);
+    let code = Action::Change("calc.py", BREAKS_ZERO, false);
+    assert_eq!(
+        local_worker(&f, &python, SIBLING, code).unwrap(),
+        Turn::Checking
+    );
+    let build = attempt(&f, SIBLING);
+    check_local(&f.paths, "R1", SIBLING, &build, &python).unwrap();
+    let check = &build_handoff(&f)["checks"][0];
+    assert_eq!(check["stage"], "full_test", "{check}");
+    assert_eq!(
+        check["failed"],
+        json!(["test_zero.py::test_zero"]),
+        "{check}"
+    );
+}
+
+/// What the handoff says of tests that a file which did not load kept from running.
+fn not_run_for_a_load_error(check: &Value) {
+    assert_eq!(
+        check["not_run"],
+        json!(["test_calc.py::test_add"]),
+        "{check}"
+    );
+    assert_eq!(
+        check["not_run_why"], "A test file could not be loaded, so not every test ran.",
+        "{check}"
+    );
+    assert!(
+        check["failed"].is_null() && check["not_red"].is_null(),
+        "{check}"
+    );
+}
+
+#[test]
+fn tests_that_a_broken_import_kept_from_running_are_not_called_failed() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = pinned(&python, &[], false);
+    let renamed = "def plus(a, b):\n    return a + b\n";
+    let code = Action::Change("calc.py", renamed, false);
+    assert_eq!(
+        local_worker(&f, &python, SIBLING, code).unwrap(),
+        Turn::Checking
+    );
+    let build = attempt(&f, SIBLING);
+    check_local(&f.paths, "R1", SIBLING, &build, &python).unwrap();
+    not_run_for_a_load_error(&build_handoff(&f)["checks"][0]);
+}
+
+/// The handoff check of a test card whose file, naming its own id, holds `source`.
+fn red_checked(source: &'static str) -> Option<Value> {
+    let python = pytest::python()?;
+    let f = pair();
+    // A test card names its own ids, as the planner writes them.
+    let own = json!({"card":CARD,"paths":["test_calc.py"],"test_ids":["test_calc.py::test_add"]});
+    f.conn
+        .execute(
+            "UPDATE cards SET spec = json_set(spec, '$.acceptance', json(?1)) WHERE id = ?2",
+            (own.to_string(), CARD),
+        )
+        .unwrap();
+    let test = Action::Change("test_calc.py", source, false);
+    assert_eq!(
+        local_worker(&f, &python, CARD, test).unwrap(),
+        Turn::Checking
+    );
+    let id = attempt(&f, CARD);
+    check_local(&f.paths, "R1", CARD, &id, &python).unwrap();
+    let handoff = read::kv_get(&f.conn, &format!("card:{CARD}:handoff"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(handoff["checks"][0]["stage"], "red_check", "{handoff}");
+    Some(handoff["checks"][0].clone())
+}
+
+#[test]
+fn a_red_check_on_a_file_that_does_not_load_says_that_its_tests_did_not_run() {
+    let missing = "from not_written_yet import x\n\ndef test_add():\n    assert x\n";
+    if let Some(check) = red_checked(missing) {
+        not_run_for_a_load_error(&check);
+    }
+}
+
+#[test]
+fn a_red_check_names_a_test_that_passed_before_the_work() {
+    if let Some(check) = red_checked("def test_add():\n    assert True\n") {
+        assert_eq!(
+            check["not_red"],
+            json!(["test_calc.py::test_add"]),
+            "{check}"
+        );
+        assert!(
+            check["not_run"].is_null() && check["not_run_why"].is_null(),
+            "{check}"
+        );
+    }
 }

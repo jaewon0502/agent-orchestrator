@@ -17,6 +17,7 @@ use orch_engine::manager::worker_status::parse_worker_status;
 use orch_engine::mergeq::MAIN_REF;
 use orch_engine::model::{Card, CardKind, CardSpec, CardState};
 use orch_engine::router::Offering;
+use orch_engine::uxview::peek::harness_event::EventBody;
 
 const RULES: [&str; 3] = ["AGENTS.md", "nested/AgEntS.md", ".codex/config.toml"];
 
@@ -178,8 +179,33 @@ fn codex_worker_snapshots_only_completed_turns() {
         ("A3", "FAKE_BLOCK", Some("blocked\n")),
         ("A4", "FAKE_NO_CHANGE", None),
     ] {
+        let _ = group.outbox().take();
         assert!(
             matches!(run(attempt, mode), WorkResult::Collected(_)),
+            "{attempt}"
+        );
+        // Every line the worker printed is there for its card's activity and log.
+        let heard = group.outbox().take();
+        let kinds: Vec<_> = heard
+            .iter()
+            .map(|o| serde_json::from_str::<serde_json::Value>(&o.line).unwrap())
+            .map(|line| line["type"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                "thread.started",
+                "turn.started",
+                "item.completed",
+                "turn.completed"
+            ],
+            "{attempt}"
+        );
+        assert!(
+            heard
+                .iter()
+                .flat_map(|o| &o.events)
+                .any(|e| matches!(e.body, EventBody::Text(_))),
             "{attempt}"
         );
         let mut entries = git.ls_tree(&format!("{WIP_PREFIX}{attempt}")).unwrap();
@@ -441,5 +467,106 @@ fn codex_reviews_only_the_archived_tree_and_drops_stale_details() {
     assert_eq!(
         fs::read_to_string(source.join("notes.txt")).unwrap(),
         "new notes\n"
+    );
+}
+
+/// A control folder whose `[roles.plan]` names Codex, as the routes template invites, is
+/// refused when it is applied, or Codex takes the planning call (DESIGN.md §25.1, §25.4).
+#[test]
+fn a_codex_plan_offering_is_refused_at_apply_or_plans() {
+    use orch_engine::manager::apply;
+    let id = RandomState::new().hash_one(());
+    let root = Scratch(private_dir(
+        std::env::temp_dir().join(format!("orch-coupling-{id:016x}")),
+    ));
+    let mut db = orch_store::open(root.0.join("orch.db")).unwrap();
+    orch_store::migrate(&mut db).unwrap();
+    let claude =
+        "{ harness = 'claude', route = 'claude_plan', model = 'default', effort = 'high' }";
+    let codex = "{ harness = 'codex', route = 'codex_chatgpt', model = 'writer', effort = 'high' }";
+    let judge =
+        "{ harness = 'claude', route = 'claude_plan', model = 'alt_tier', effort = 'high' }";
+    let control = |name: &str, planner: &str| {
+        let dir = private_dir(root.0.join(name));
+        fs::create_dir(dir.join("rubrics")).unwrap();
+        let routes: String = ["plan", "test", "build", "verify", "chore"]
+            .iter()
+            .map(|role| {
+                let offering = match *role {
+                    "plan" => planner,
+                    "verify" => judge,
+                    _ => claude,
+                };
+                format!("[roles.{role}]\nofferings = [{offering}]\n")
+            })
+            .collect();
+        let aliases = "[harness.claude.default]\nmodel = 'opus'\nvendor = 'anthropic'\n\
+                       [harness.claude.alt_tier]\nmodel = 'sonnet'\nvendor = 'anthropic'\n\
+                       [harness.codex.writer]\nmodel = 'test-model'\nvendor = 'openai'\n";
+        for (file, text) in [
+            ("routes.toml", routes.as_str()),
+            ("aliases.toml", aliases),
+            ("hosts.toml", "[hosts.mac]\nkind = 'mac'\n"),
+            ("policy.toml", ""),
+            ("rubrics/default.md", "x\n"),
+        ] {
+            fs::write(dir.join(file), text).unwrap();
+        }
+        dir
+    };
+    let take = |db: &mut orch_store::Connection, dir: &Path| {
+        let plan = apply::plan(db, dir).ok()?;
+        apply::apply(db, dir, &plan.hash, 1.0).ok()
+    };
+    // The same folder with Claude planning is taken: only the planner differs below.
+    assert!(take(&mut db, &control("claude", claude)).is_some());
+    if take(&mut db, &control("codex", codex)).is_none() {
+        return;
+    }
+    // Taken: the call the manager makes on the plan role's first offering must not be refused
+    // as a role Codex does not implement.
+    let exe = compile_fake(&root.0, "../orch-engine/tests/fixtures/fake_codex.rs");
+    let seats = [private_dir(root.0.join("first"))];
+    // The offering as apply recorded it.
+    let offering = db
+        .query_row(
+            "SELECT id, harness, route, model_alias, model, effort, model_vendor, limit_owner \
+             FROM offerings WHERE harness = 'codex' AND in_config = 1",
+            [],
+            |r| {
+                Ok(Offering {
+                    id: r.get(0)?,
+                    harness: r.get(1)?,
+                    route: r.get(2)?,
+                    model_alias: r.get(3)?,
+                    model: r.get(4)?,
+                    effort: r.get(5)?,
+                    model_vendor: r.get(6)?,
+                    limit_owner: r.get(7)?,
+                })
+            },
+        )
+        .unwrap();
+    let mut adapter = Codex::new(&exe, &offering, &seats)
+        .unwrap()
+        .try_reserve_home()
+        .unwrap()
+        .unwrap();
+    adapter.workspace(&offering).unwrap();
+    let workdir = private_dir(root.0.join("plan"));
+    let reply = adapter.invoke_plan(
+        Request {
+            workdir: &workdir,
+            offering: &offering,
+            effort: offering.effort.as_deref(),
+            prompt: "Plan the goal",
+            write_deny: &[],
+            timeout: std::time::Duration::from_secs(30),
+        },
+        r#"{"type":"object"}"#,
+    );
+    assert!(
+        !matches!(reply, Err(Failure::Infra(WorkerFailure::Drift))),
+        "the plan role's Codex offering was taken at apply, but Codex refuses every planning call"
     );
 }

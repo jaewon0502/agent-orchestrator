@@ -36,22 +36,22 @@ xtask/                    저장소 도구
 
 ## 3. 크레이트
 
-담당은 2026-12-10에 확정했다: 엔진은 팀 A, 화면은 팀 B다([DECISIONS_2026-12-09.md](DECISIONS_2026-12-09.md) 5절, 협업 규칙은 [CONTRIBUTING.md](../CONTRIBUTING.md)). 어댑터는 유료 시험을 자기 계정으로만 돌리는 규칙(CONTRIBUTING.md '유료 시험과 녹화') 때문에 계정을 따르며 고정이다. 레인 열은 `lanes.toml`에 미리 예약해 둔 값이다.
+엔진과 화면 모두 팀 B가 맡는다. 화면은 2026-12-10에 정했고, 엔진은 팀 A가 2-alpha까지 짓고 #94로 팀 B의 `b4`에 넘겼다([DECISIONS_2026-12-09.md](DECISIONS_2026-12-09.md) 6절 1번, 7절. 협업 규칙은 [CONTRIBUTING.md](../CONTRIBUTING.md)). 유료 시험은 어댑터 레인과 상관없이 자기 계정으로만 돌린다(CONTRIBUTING.md '유료 시험과 녹화'). 레인 열은 `lanes.toml`의 값이다.
 
 | 크레이트 | 하는 일 | 담당 | 레인 |
 |---|---|---|---|
 | `orch-contract` | 화면과 엔진이 주고받는 타입(`Snapshot`, `UxEvent`, `ActionRequest`, `TodoKind`, `DisplayText` 등, DESIGN §27), 순수 리듀서 `reduce`, 순수 도우미 `derive_limit_row`, `orch status --json`의 모양과 JSON Schema | 공유 | contract |
 | `orch-client` | 사람용 소켓 프로토콜의 클라이언트, `EngineClient` trait, `orch stop`·`orch status` 경로 | 공유 | infra |
-| `orch-mock` | `EngineClient`를 구현한 가짜 엔진과 시나리오 JSON(DESIGN §27.13). 시나리오(`scenarios/`)는 실제 엔진이 낼 수 있는 흐름이라 엔진 담당이 엔진 동작과 함께 고친다 | 가짜 엔진 코드는 공유, 시나리오는 엔진 담당(팀 A) | infra, 시나리오는 a2 |
+| `orch-mock` | `EngineClient`를 구현한 가짜 엔진과 시나리오 JSON(DESIGN §27.13). 시나리오(`scenarios/`)는 실제 엔진이 낼 수 있는 흐름이라 엔진 담당이 엔진 동작과 함께 고친다 | 가짜 엔진 코드는 공유, 시나리오는 엔진 담당(팀 B) | infra, 시나리오는 b4 |
 | `orch-tui` | Ratatui 화면 전부: 온보딩, 설정, 화면 0~5, 홈, 모달, 입력 칸, 로케일 | 화면 담당(팀 B) | b3 |
-| `orch-engine` | 관리 프로그램: 카드 접수, 라우터, 입장 심사와 측정, 감시, 결정적 검사, 판정, 병합 실행(git), 착지, 사람용 소켓 서버, 플랫폼 경계(데몬, 알림, 비밀값) | 엔진 담당(팀 A) | a2 |
-| `orch-store` | SQLite 스키마, 덧붙이기만 하는 이전, 질의. 엔진만 쓰고 `orch status`는 읽기 전용으로 연다 | 엔진 담당(팀 A). 이전(`migrations/`)은 공유 | a2, 이전은 contract |
-| `orch-mergeq` | 병합 큐의 2단계 기록(COMMITTING → CAS → MERGED)과 복구를 입출력 없는 상태 기계로 | 엔진 담당(팀 A) | a2 |
-| `orch-mergeq-model` | `orch-mergeq`를 직접 불러 멈춤·바깥 잠금·사람 커밋의 모든 순서를 훑는 시험 | 엔진 담당(팀 A) | a2 |
+| `orch-engine` | 관리 프로그램: 카드 접수, 라우터, 입장 심사와 측정, 감시, 결정적 검사, 판정, 병합 실행(git), 착지, 사람용 소켓 서버, 플랫폼 경계(데몬, 알림, 비밀값) | 엔진 담당(팀 B) | b4 |
+| `orch-store` | SQLite 스키마, 덧붙이기만 하는 이전, 질의. 엔진만 쓰고 `orch status`는 읽기 전용으로 연다 | 엔진 담당(팀 B). 이전(`migrations/`)은 공유 | b4, 이전은 contract |
+| `orch-mergeq` | 병합 큐의 2단계 기록(COMMITTING → CAS → MERGED)과 복구를 입출력 없는 상태 기계로 | 엔진 담당(팀 B) | b4 |
+| `orch-mergeq-model` | `orch-mergeq`를 직접 불러 멈춤·바깥 잠금·사람 커밋의 모든 순서를 훑는 시험 | 엔진 담당(팀 B) | b4 |
 | `orch-harness` | CLI 어댑터가 구현하는 trait, 결과 분류, 한도 신호와 정규화한 이벤트 타입, 하네스 등록표 | 공유 | contract |
-| `orch-adapter-claude`, `orch-adapter-agy` | 각 CLI 띄우기, 출력 해석, 버전 따라가기 | 팀 A | a2 |
+| `orch-adapter-claude`, `orch-adapter-agy` | 각 CLI 띄우기, 출력 해석, 버전 따라가기 | 엔진 담당(팀 B) | b4 |
 | `orch-adapter-codex` | Codex 띄우기, 출력 해석, ChatGPT 로그인 홈 | 팀 B | b2 |
-| `orch` | 실행 파일. 서브명령을 나누고 어댑터를 엔진에 꽂는다. 엔진과 TUI를 함께 부를 수 있는 유일한 크레이트라 결합 시험(`tests/coupling*`, DESIGN §29 경계 시험 3)이 여기 있다 | 공유(얇게 유지), 결합 시험은 엔진 담당(팀 A) | infra, 결합 시험은 a2 |
+| `orch` | 실행 파일. 서브명령을 나누고 어댑터를 엔진에 꽂는다. 엔진과 TUI를 함께 부를 수 있는 유일한 크레이트라 결합 시험(`tests/coupling*`, DESIGN §29 경계 시험 3)이 여기 있다 | 공유(얇게 유지), 결합 시험은 엔진 담당(팀 B) | infra, 결합 시험은 b4 |
 | `xtask` | 저장소 도구: 의존 방향 검사, `status --json` 스키마 생성, 녹화 가리기, 레인 검사(옮길 때) | 공유 | infra |
 
 ## 4. 실행 파일과 프로세스

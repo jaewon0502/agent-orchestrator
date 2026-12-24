@@ -398,7 +398,7 @@ pub fn worker_with_environment<A: Adapter>(
     )
     .with_verifiers(&config.verifiers)
     .with_all_offerings(&config.all)
-    .with_places(Places::new(measure, config.mode));
+    .with_places(Places::under(measure, &config));
     if pending_stop(paths)
         || !rules::deps_ready(&c, &engine.cards()?)
         || !engine.dispatch_worker(card, expected, paths)?
@@ -1182,7 +1182,7 @@ pub(super) fn advance(
             ReviewMode::Named(finish) => {
                 engine.expected_verifier = Some(finish.expected_verifier);
                 engine.live_judge = Some(finish.judge);
-                let mut places = Places::new(finish.measure, config.mode);
+                let mut places = Places::under(finish.measure, config);
                 places.sample(engine.now(), &[]);
                 engine.places = Some(places);
             }

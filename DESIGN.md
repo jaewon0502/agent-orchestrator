@@ -39,7 +39,7 @@ P1a 구현 뒤 2026-12-06에 사용자가 여섯 가지를 정했다. 원격 Lin
 | 작업자 | 코딩 에이전트 CLI 프로세스 | 카드 하나를 맡아 구현, 테스트 작성, 판정 등을 한다 | 커밋, 병합, push, 다른 키 사용, 지휘관에게 직접 말 걸기 |
 
 - 지휘관이 죽거나 한도가 차도 관리 프로그램은 계속 돈다. 안전장치는 전부 관리 프로그램에 있다. 그래서 지휘관이 실수하거나 오염돼도 나쁜 변경이 main에 들어가지 않는다.
-- 동시에 몇 개를 돌릴지 정하는 숫자는 없다. 남은 메모리·CPU·디스크와 제공사가 보내는 속도 제한 신호로 정한다. 예외는 사람이 해 둔 로그인 수와 병합 대기열뿐이다(결정 10).
+- 동시에 몇 개를 돌릴지는 남은 메모리·CPU·디스크와 제공사가 보내는 속도 제한 신호에 맞춰 정한다. 사람이 숫자로 직접 정할 수도 있다(결정 10, 소유자 결정 2026-12-24). 그 밖에 폭을 줄이는 것은 사람이 해 둔 로그인 수와 병합 대기열뿐이다.
 - 작업 장소는 맥과 원격 VM이다(v3). 원격 Linux 호스트는 클라우드 VM이든 개인 서버든 SSH로 접속해 CLI를 돌릴 수 있는 Linux면 되고, 있는 사람만 쓰는 선택이다(사용자 결정 2026-12-06). 동시에 돌리는 작업 수는 원격 호스트를 붙여 늘린다. 맥 안 VM·컨테이너는 격리용으로 쓰지 않는다(2026-12-09 격리 결정. Docker는 대회용 ML 채점을 고를 때만 쓴다, §8.7). 결과물이 큰 작업은 여전히 맥에서 먼저 돌릴 수 있는지 본다.
 
 ### 용어 풀이
@@ -59,7 +59,7 @@ P1a 구현 뒤 2026-12-06에 사용자가 여섯 가지를 정했다. 원격 Lin
 | 키링 | 운영체제가 비밀번호·토큰을 넣어 두는 금고. 맥의 키체인 같은 것 |
 | 실행 장소 | 작업자가 도는 곳: 맥, 원격 VM(클라우드 VM이나 개인 서버. 있는 사람만 쓰는 선택이고, 있으면 주 확장 경로), HF Jobs·Colab. 맥 안 VM·컨테이너는 쓰지 않는다(대회용 Docker 채점만 예외, §8.7, §17.1) |
 | 입장 심사 | 새 작업자를 띄워도 되는지 메모리·CPU·디스크를 보고 정하는 것(§17.3) |
-| 폭 | 동시에 돌리는 작업자 수. 정해 둔 숫자 없이 측정값과 제공사 신호로 정한다(§7.4) |
+| 폭 | 동시에 돌리는 작업자 수. 기본은 측정값과 제공사 신호로 정하고, 사람이 숫자로 정할 수도 있다(§7.4) |
 | 덜어내기 | 메모리가 위험할 때 가장 덜 중요한 작업자부터 멈추고, 작업을 보존해 다시 줄 세우는 것(§17.5) |
 | 속도 조절 | 제공사가 "너무 많다"고 거절하면 동시 요청을 절반으로 줄이고, 괜찮으면 조금씩 늘리는 것. 영어로 AIMD(§17.6) |
 | 세대, 임대 | 지휘관을 교체할 때마다 세대 번호가 1씩 오르고, 최신 세대의 지휘관만 요청할 수 있게 하는 장치(§16.9) |
@@ -95,7 +95,7 @@ P1a 구현 뒤 2026-12-06에 사용자가 여섯 가지를 정했다. 원격 Lin
 | 실행 장소 | Mac, Docker, VM | Runner 등급 R0·R1 (§7). 검사는 맥이나 원격 호스트에서 사람 계정으로 돈다. Docker는 대회용 ML 채점에만 쓰고(§8.7), VM은 원격이다(결정 13). 2026-12-09 격리 결정으로 R2·R3을 없앴다 |
 | 용도 | 범용 + ML 학습 프로젝트(예: 대회) | JobBackend로 HF Jobs·Colab 연결 (§7.5) |
 | 지휘 (v2) | 기사처럼 관리하고 죽이는 세션 필요 | 지휘관 AI 세션 추가. 판단은 지휘관, 집행과 안전장치는 관리 프로그램 (§16) |
-| 동시 실행 (v2) | 제한 없음. 직접 지켜봄 | 개수 설정 없음. 메모리·CPU·디스크 측정값과 제공사 신호로만 정함. 예외 두 가지: 로그인 수와 병합 대기열. 한 로그인을 같이 쓰면 서로 로그아웃시키는 CLI(Codex ChatGPT 로그인, 그리고 P0에서 정하기 전까지의 agy)는 로그인해 둔 개수만큼만 돈다. 원격 호스트도 그 기계의 사람 계정 로그인을 쓰므로 같은 규칙을 따른다(2026-12-09 격리 결정으로 작업자 계정 분리를 없앴다). 병합 대기열이 1시간 넘게 밀리면 새 build를 잠시 멈춤 (§6.3, §17.1, §17.6, §12) |
+| 동시 실행 (v2) | 제한 없음. 직접 지켜봄. 2026-12-24: 메모리에 맞추되 손으로도 정할 수 있게 | 기본은 자동. 메모리·CPU·디스크 측정값과 제공사 신호로 정함. 사람이 `[memory] max_workers`에 숫자를 적으면 그 수까지 돌림(§7.4). 그 밖에 폭을 줄이는 것 두 가지: 로그인 수와 병합 대기열. 한 로그인을 같이 쓰면 서로 로그아웃시키는 CLI(Codex ChatGPT 로그인, 그리고 P0에서 정하기 전까지의 agy)는 로그인해 둔 개수만큼만 돈다. 원격 호스트도 그 기계의 사람 계정 로그인을 쓰므로 같은 규칙을 따른다(2026-12-09 격리 결정으로 작업자 계정 분리를 없앴다). 병합 대기열이 1시간 넘게 밀리면 새 build를 잠시 멈춤 (§6.3, §17.1, §17.6, §12) |
 | 메모리 (v2) | 최대한 사용, VM 메모리도 | 맥과 원격 VM을 실행 장소로 등록. 맥 안 VM은 맥 메모리를 떼어 쓰므로 용량으로 세지 않는다(해석 G). 기본은 최대 사용 모드 (§17.3) |
 | 산출물 위치 (v2) | 큰 산출물은 로컬 우선 | 결과물이 큰 작업은 맥 우선. 원격에서 돌면 결과물은 그 자리에 두고 다음 작업도 거기서 (§17.7) |
 | 원격 VM (v3) | VM은 원격으로 쓴다. 원격 호스트는 있는 사람만 쓰고, 클라우드 VM 말고 개인 서버도 된다(2026-12-06) | 원격 호스트가 있으면 SSH로 접속해 사람 계정에서 CLI를 돌리는 `ssh_vm`이 주 확장 경로. 없으면 맥만으로 돈다. 맥 안 VM·Docker는 격리용으로 쓰지 않는다(2026-12-09 격리 결정. Docker는 대회용 ML 채점만, §8.7) (§17.1, §17.4) |
@@ -113,7 +113,7 @@ P1a 구현 뒤 2026-12-06에 사용자가 여섯 가지를 정했다. 원격 Lin
 - **B. "같은 SHA에 PASS":** 병합 큐는 한 번에 하나씩 처리하고, 실제로 main에 들어갈 후보 커밋에 대해 판정한다. 앞서 병렬로 받아 둔 판정은 변경 내용(`git patch-id`)이 완전히 같을 때만 그대로 쓰고, 테스트는 후보 SHA에서 다시 돌린다(§9.1). 엄격하게 하려면 매번 재판정하면 된다(비용 증가).
 - **C. "검증 3회 연속 FAIL":** 결정적 검사 실패, 판정 FAIL, 폭주 정지, 작업 탓 시간 초과를 모두 "작업 실패"로 센다. 한도 소진, 인증 오류, CLI 변경 같은 인프라 실패는 세지 않는다(§5). 이렇게 하지 않으면 결정적 검사에서 계속 떨어지는 작업은 영원히 재시도된다.
 - **D. 공개 원격으로의 push:** 공개 GitHub·HF 저장소 push, push하면 바로 배포되는 저장소의 main push는 "되돌릴 수 없는 외부 행동"(SE4)으로 본다. 비공개 저장소 push는 자동(SE3).
-- **E. 구독과 API 순서 (v2 수정):** 구독을 먼저 쓰고, 동시 개수 제한은 두지 않는다. 한 계정이 한도에 닿았거나 리셋 전에 닿을 것으로 계산되면 API 경로로 넘긴다. 일시적인 "너무 많음" 거절만으로는 넘기지 않는다(§4.5, §17.6). 약관 경계는 아래 '현재 구독 구성'에 정리했다. 공식 CLI를 본인 구독으로 헤드리스 실행하는 것은 두 회사 문서가 허용한다. 다만 무인으로 넓게 병렬로 돌리는 규모는 Anthropic이 기준을 밝히지 않았다. Google은 2026-12-01 약관 개정 뒤 저장소 담당자 답(2026-12-02)에서, 한 사람이 수정하지 않은 `agy`를 다른 하네스의 도구·하위 에이전트로 여러 세션 나란히 부르는 것은 허용되지만 같은 한도와 남용 방지 장치를 받는다고 했다. 약관 원문이 아니라 담당자 답이므로 여전히 회색지대로 본다. 사용자는 이 위험을 알고 `agy`를 원격 VM에서도 구독 로그인으로 쓰기로 했다(2026-12-04). Google이 막으면 §5의 `policy_block`으로 분류해 그 경로를 끄고 다음 offering으로 넘긴다.
+- **E. 구독과 API 순서 (v2 수정):** 구독을 먼저 쓰고, 구독 때문에 동시 개수를 제한하지는 않는다. 한 계정이 한도에 닿았거나 리셋 전에 닿을 것으로 계산되면 API 경로로 넘긴다. 일시적인 "너무 많음" 거절만으로는 넘기지 않는다(§4.5, §17.6). 약관 경계는 아래 '현재 구독 구성'에 정리했다. 공식 CLI를 본인 구독으로 헤드리스 실행하는 것은 두 회사 문서가 허용한다. 다만 무인으로 넓게 병렬로 돌리는 규모는 Anthropic이 기준을 밝히지 않았다. Google은 2026-12-01 약관 개정 뒤 저장소 담당자 답(2026-12-02)에서, 한 사람이 수정하지 않은 `agy`를 다른 하네스의 도구·하위 에이전트로 여러 세션 나란히 부르는 것은 허용되지만 같은 한도와 남용 방지 장치를 받는다고 했다. 약관 원문이 아니라 담당자 답이므로 여전히 회색지대로 본다. 사용자는 이 위험을 알고 `agy`를 원격 VM에서도 구독 로그인으로 쓰기로 했다(2026-12-04). Google이 막으면 §5의 `policy_block`으로 분류해 그 경로를 끄고 다음 offering으로 넘긴다.
 - **F. 지휘관이 없을 때:** 관리 프로그램은 멈추지 않고 계속 돈다. 판단이 필요한 조치(조기 교체, 재배정, 작업 쪼개기)만 빠진다(§16.9).
 - **G. 맥 안 VM은 메모리를 늘리지 않는다:**
   - Docker Desktop, Lima, OrbStack 모두 맥의 메모리를 떼어 쓴다.
@@ -347,7 +347,7 @@ offering에는 `model_vendor`(모델 제작사, §8.4)와 `limit_owner`(돈을 �
 ### 4.3 선택
 
 1. 역할의 offering 중 `disabled`가 아니고 `exhausted_until < 지금`인 것만 남긴다.
-2. 다음 두 조건을 만족하는 것만 남긴다. 고정된 동시 개수는 없다(v2).
+2. 다음 두 조건을 만족하는 것만 남긴다. offering마다 정해진 동시 개수는 없다(v2). 전체 작업자 수는 §7.4를 따른다.
    - 그 offering의 한도 묶음(계정 + 한도 창)이 속도 조절(§17.6)에서 지금 받아 줄 수 있다.
    - 로그인을 공유할 수 없는 CLI(능력표 `auth_concurrency=per_home`)면 비어 있는 로그인 홈이 있다. 알려진 예는 Codex ChatGPT 로그인이고, agy는 P0에서 정하며 그 전에는 `per_home`으로 둔다. 로그인 홈 하나에 그 CLI 프로세스는 하나다. 작업자, 판정자, `agy usage` 로그인 확인이 같은 자리를 세고, 고른 offering의 자리가 차 있으면 다른 offering으로 돌리지 않고, 사람도 부르지 않고 'agy 로그인 홈이 사용 중'으로 기다린다(P1a는 맥 한 곳). `shared`는 제한이 없다.
 3. P1~P3은 목록 순서대로 고른다. 다만 verify는 §8.4를 먼저 따라 build와 `model_vendor`가 다른 것부터 고른다(§4.1). P4부터는 아래 기준으로 고른다:
@@ -371,7 +371,7 @@ offering에는 `model_vendor`(모델 제작사, §8.4)와 `limit_owner`(돈을 �
 
 ### 4.5 구독과 API 순서 (해석 E, v2)
 
-- 구독을 먼저 쓴다. 동시 개수 제한은 없다.
+- 구독을 먼저 쓴다. 경로별 동시 개수 제한은 없다.
 - API로 넘기는 조건은 하나다: 그 구독의 한도 묶음이 소진됐거나, 리셋 전에 소진될 것으로 계산될 때.
 - 일시적 거절로 속도가 줄었다는 이유만으로는 넘기지 않는다. 넘기면 구독에 여유가 있는데도 돈을 쓰게 된다.
 - API 경로는 게이트웨이가 생기는 P3부터 쓴다. 그 전에는 다른 구독 offering으로만 넘긴다.
@@ -398,7 +398,7 @@ offering에는 `model_vendor`(모델 제작사, §8.4)와 `limit_owner`(돈을 �
 
 ### 4.7 CLI 버전도 승격 대상
 
-- 관리 프로그램은 에이전트 CLI마다 자기 사본을 두고(§19.1 `cli/<harness>/<버전>/`, 0700), 버전이 고정된 그 실행 파일 경로로만 부른다. 설치 프로그램이 옛 버전 파일을 바꾸거나 지워도 돌던 시도의 실행 파일이 바뀌지 않게 하려는 것이다. 사본이 만들어지지 않거나 사본이 같은 버전을 말하지 않으면 그 버전만 원래 파일 경로를 쓰고(`mode = "path"`), 그렇다고 알린다. 사본 목록, 지금 버전, 되돌릴 이전 버전, 거부한 버전은 `cli/<harness>/state.json`에 둔다. 작업자 환경에서는 자동 업데이트를 끄고(`DISABLE_AUTOUPDATER` 등), 사본을 제자리에서 업그레이드하지 않는다. 사람이 쓰는 CLI는 자동 업데이트를 켜 둬도 된다(사용자 결정 2026-12-06).
+- 관리 프로그램은 에이전트 CLI마다 자기 사본을 두고(§19.1 `cli/<harness>/<버전>/`, 0700), 버전이 고정된 그 실행 파일 경로로만 부른다. 설치 프로그램이 옛 버전 파일을 바꾸거나 지워도 돌던 시도의 실행 파일이 바뀌지 않게 하려는 것이다. macOS에서 앱 묶음(`*.app`)으로 설치된 CLI는 묶음째 복사한다. 실행 파일만 복사하면 서명이 맞지 않아 macOS가 바로 끝낸다. 사본이 만들어지지 않거나 사본이 같은 버전을 말하지 않으면 그 버전만 원래 파일 경로를 쓰고(`mode = "path"`), 그렇다고 알린다. 사본 목록, 지금 버전, 되돌릴 이전 버전, 거부한 버전은 `cli/<harness>/state.json`에 둔다. 작업자 환경에서는 자동 업데이트를 끄고(`DISABLE_AUTOUPDATER` 등), 사본을 제자리에서 업그레이드하지 않는다. 사람이 쓰는 CLI는 자동 업데이트를 켜 둬도 된다(사용자 결정 2026-12-06).
 - **사람의 CLI 따라가기 (P1a, 사용자 결정 2026-12-06):** 관리 프로그램은 시작할 때와 그 뒤 6시간마다 PATH의 CLI를 본다. 파일이 지난번과 같으면 `stat` 한 번으로 끝나고, 같은 파일을 두 번 묻지 않는다. 새 버전이면 돈이 들지 않는 검사(`--version`과 `--help`만 실행, agy는 `usage`·`models`·`acp`의 `--help`도)로 따라갈지 정한다.
   - 버전을 읽을 수 있고 지금 버전보다 높아야 한다. PATH가 낮은 버전으로 내려가면 따라가지 않는다(P1a 기본값).
   - `--help`의 플래그: 지금 사본에 있던 플래그가 하나도 빠지지 않았고, 어댑터에 필요한 플래그가 모두 있어야 한다. 새 플래그와 명령은 괜찮고 목록으로 남긴다.
@@ -614,7 +614,16 @@ offering에는 `model_vendor`(모델 제작사, §8.4)와 `limit_owner`(돈을 �
 
 ### 7.4 동시 실행 (v2)
 
-고정 개수는 없다. 실행 장소별 입장 심사(§17.3)와 한도 묶음별 속도 조절(§17.6)로 정한다. 그 밖에 폭을 줄이는 것은 사람이 해 둔 로그인 수와 병합 대기열 압력(§12)뿐이다. 로그인 수는 한 로그인을 같이 쓰면 서로 로그아웃시키는 CLI(능력표 `per_home`, §17.6)에 걸린다. agy는 맥과 원격 호스트 모두 로그인된 로그인 홈 수다(§6.3, §17.1). 2026-12-09 격리 결정으로 원격 작업자 계정은 없앴다. 모자라면 `orch top`에 입장을 막는 이유로 보인다(§17.7).
+폭은 `policy.toml`의 `[memory] max_workers` 하나로 정한다(소유자 결정 2026-12-24. 그 전에는 숫자 설정이 없었다).
+
+- **`"auto"`(기본):** 컴퓨터의 메모리에 맞춘다. 실행 장소별 입장 심사(§17.3)와 한도 묶음별 속도 조절(§17.6)로 정하고, 앞으로 커질 몫까지 미리 잡아 둔다. 그 몫은 이 컴퓨터에서 작업자가 실제로 쓴 메모리를 재서 배운다.
+- **숫자(1~64):** 그 수까지 돌린다. 앞으로 커질 몫을 미리 잡아 두는 계산(§17.3 예약)을 사람이 정한 숫자로 대신한다. 지금 잰 값으로 하는 보호는 그대로 남는다. 남은 메모리가 예비분보다 적거나, 메모리 압박·스왑·압축·디스크·CPU·프로세스 한도(§17.3)에 걸리면 숫자가 남아도 띄우지 않고, 메모리가 바닥나면 §17.5대로 덜어 낸다.
+- 세는 것은 작업자 시도뿐이다. 판정, 계획, 변경 미리보기, 증거 실행은 세지 않는다.
+- 숫자를 줄여도 이미 도는 작업자는 멈추지 않는다. 끝나는 대로 줄어든다.
+- 숫자가 다 찼을 때 준비된 카드는 대기 이유를 `order:worker_limit`으로 보인다. 메모리가 모자라서 기다리는 것(`environment:admission`)과 구분하고, 입장 거절 이벤트는 남기지 않는다.
+- 다른 이름이나 다른 자리에 적은 동시 개수 키는 지금처럼 거절한다.
+
+그 밖에 폭을 줄이는 것은 사람이 해 둔 로그인 수와 병합 대기열 압력(§12)뿐이다. 로그인 수는 한 로그인을 같이 쓰면 서로 로그아웃시키는 CLI(능력표 `per_home`, §17.6)에 걸린다. agy는 맥과 원격 호스트 모두 로그인된 로그인 홈 수다(§6.3, §17.1). 2026-12-09 격리 결정으로 원격 작업자 계정은 없앴다. 모자라면 `orch top`에 입장을 막는 이유로 보인다(§17.7).
 
 ### 7.5 JobBackend (HF Jobs, Colab)
 
@@ -864,7 +873,7 @@ offering에는 `model_vendor`(모델 제작사, §8.4)와 `limit_owner`(돈을 �
 - **덜어내기 낭비 (v2):** 덜어낸 시도가 쓴 토큰을 따로 기록해 보여 준다.
 - **병합 대기열 압력 (v2):**
   - 병합은 하나씩 하므로, 시간당 병합 수는 1/병합 시간을 넘지 못한다.
-  - 병합 대기 수 × 병합 시간이 1시간을 넘으면 새 build 시도를 잠시 받지 않는다. 개수 제한이 아니라 버려질 일을 줄이는 신호이고, 설정 한 줄로 끈다.
+  - 병합 대기 수 × 병합 시간이 1시간을 넘으면 새 build 시도를 잠시 받지 않는다. 작업자 수 설정(§7.4)과 별개로, 버려질 일을 줄이는 신호이고, 설정 한 줄로 끈다.
   - `orch top`에 '유효 폭'(병합 속도 × 시도 시간)을 띄운다.
 - **원격 장소 비용 (v2):** 클라우드 VM처럼 시간당 비용이 있는 장소는 그 비용도 원장에 넣어 병합당 비용에 포함한다.
 - **폭주 감지 (상한이 아니라 버그 감지):** 시간 제한, 정체·결과 없는 도구 호출·같은 호출 반복(§7.3), 같은 오류 반복이면 해당 작업만 멈추고 다음 단계로 재시도한다(§5 task_fail). 이력이 쌓이면(같은 size 작업 30건 이상) 비용이 중앙값의 10배를 넘을 때 알림을 보낸다.
@@ -955,9 +964,9 @@ offering에는 `model_vendor`(모델 제작사, §8.4)와 `limit_owner`(돈을 �
 - 3연속 실패는 보류와 보고로 이어진다.
 - 작업자 환경에 다른 키와 push·배포 자격증명이 없다.
 - 가짜 긴급 압박: 입장이 멈추고, 가장 최근 시도가 덜어지고, 실패로 세지 않는다.
-- 작업자들이 동시에 메모리를 급히 늘려도 OOM이 나지 않는다.
+- 작업자들이 동시에 메모리를 급히 늘려도 OOM이 나지 않는다(`max_workers`가 `"auto"`일 때).
 - 관리 프로그램을 멈춰도 작업자가 마감에 스스로 끝난다.
-- 설정 파일에 고정 동시 개수 키가 없다.
+- 설정 파일에서 동시 개수를 정하는 키는 `[memory] max_workers` 하나뿐이고, 기본은 `"auto"`다(§7.4). 다른 동시 개수 키는 거절한다.
 
 ### P1b 지휘관 핵심
 
@@ -1033,7 +1042,7 @@ offering에는 `model_vendor`(모델 제작사, §8.4)와 `limit_owner`(돈을 �
 **잘 되는 경우**
 - 심어 둔 결함을 breaker나 판정이 잡는다.
 - main을 깨는 병합이 자동 revert된다.
-- 장소 2곳 이상에서 카드 20개를 충돌 없이 처리하고, 입장하지 못한 모든 순간에 막은 이유가 기록된다. 동시 개수는 입장 심사로만 정해진다.
+- 장소 2곳 이상에서 카드 20개를 충돌 없이 처리하고, 입장하지 못한 모든 순간에 막은 이유가 기록된다. `max_workers`가 `"auto"`면 동시 개수는 입장 심사로만 정해진다.
 - 첫 지휘관 후보가 소진되면 다음 후보가 2분 안에 넘겨받고 같은 조치가 두 번 실행되지 않는다. 후보가 없으면 지휘관 없이 계속 진행된다(해석 F). 대본 지휘관으로 시험하고 fixture는 둘로 나눈다. Fable 주간 한도만 소진되면 다른 Claude 모델이 받는다. 모든 모델 주간 한도가 소진되면 그 단계에서 켜진 다음 후보가 받고, 없으면 관리 프로그램만 돌며 알림이 간다.
 - 중복 fixture에서 한쪽만 superseded로 정리된다.
 - 원격 시도를 교체해도 스냅샷 번들이 회수된다.
@@ -1096,7 +1105,7 @@ P1은 구현, 적대적 검토, 커밋을 정해진 모델로 잇던 기존 자�
   - §4.7이 핵심 방어선이다. P1a는 자기 사본과 무료 검사로 따라가고, 유료 적합성 시험은 사람이 돌린다(자동은 P4). 그 사이 플래그는 그대로이고 동작만 바뀐 버전은 따라간 뒤 첫 시도들에서야 드러난다.
   - 구독 한도 필드는 실험 기능이다. 없으면 "한도 상태 모름"으로 두고 거절 신호만으로 동작한다.
   - Codex app-server도 실험 기능이다.
-- **약관:** 구독을 무인 병렬로 쓰는 것은 회색지대다. 동시 개수 제한을 없앴으므로 위험이 v1보다 크다.
+- **약관:** 구독을 무인 병렬로 쓰는 것은 회색지대다. 기본값에는 동시 개수 제한이 없으므로 위험이 v1보다 크다. 줄이려면 `max_workers`에 지금 도는 수보다 작은 숫자를 적는다. `"auto"`가 돌리는 수보다 큰 숫자를 적으면 오히려 늘어난다(§7.4).
   - 확인한 경계는 §0 '현재 구독 구성'에 있다. Google 쪽 저장소 담당자(collaborator)는 개정 전인 2026-11-23(antigravity-cli #1701)에 더 엄격하게 답했다. 그 답에서 '지원하지 않는다'는 말은 기본 에이전트의 내장 도구를 끄는 설정(`disableBuiltInTools`)에 대한 것이고, 429 차단은 다른 하네스의 시스템 지시문이나 도구 이름을 agy로 보내는 요청에 대한 것이다. orch는 `disableBuiltInTools`를 쓰지 않고, agy에 다른 하네스의 시스템 지시문을 넣지 않는다(§0 '현재 구독 구성'). 2026-12-01 약관·FAQ 개정 뒤 담당자 답(#2065, 2026-12-02)은 수정하지 않은 agy를 다른 하네스가 도구·하위 에이전트로 부르는 것과 MCP 서버·권한 같은 지원 확장을 허용했다. 다만 agy를 외부 에이전트 루프의 모델 통로로 쓰는 것은 금지로 남았고, 내장 도구를 거의 다 막은 agy 지휘관이 여기에 드는지는 답이 없다. 그래서 agy 지휘관은 Google의 서면 확인을 받은 뒤에만 켜고, 질문은 P2 가까이에서 보낸다(§16.8, 사용자 결정 2026-12-06).
   - 사용자는 이 위험을 알고 작업자·판정자 `agy`를 구독 로그인으로 쓰기로 했다(2026-12-04). 한도가 남았는데 429가 되풀이되면 `policy_block`으로 분류해 그 경로를 끄고 알린다(§4.4, §5). 개정 뒤 담당자 답으로는 약관 위반 정지가 Antigravity 접근에만 걸리고 Google 계정 전체에는 미치지 않는다. 그래도 사용자가 직접 쓰는 Antigravity는 함께 막힌다.
   - Google 소비자 요금제는 telemetry가 켜져 있으면 대화를 제품 개선에 쓰고 사람이 볼 수 있다. 설정은 계정 쪽에 있다.
@@ -1118,7 +1127,7 @@ P1은 구현, 적대적 검토, 커밋을 정해진 모델로 잇던 기존 자�
   - 메모리 기준값은 실제로 돌릴 맥의 실측으로 P0~P1a에서 다시 맞춘다.
   - 맥 안 VM(대회용 Docker 채점의 Docker Desktop 등)을 켤 때, 메모리를 많이 주면 사용자의 다른 작업이 느려진다.
 - **비용:**
-  - 개수 제한이 없어서, 구독이 바닥난 뒤에는 원격 메모리를 붙인 만큼 API 비용이 된다.
+  - 기본값에는 개수 제한이 없어서, 구독이 바닥난 뒤에는 원격 메모리를 붙인 만큼 API 비용이 된다.
   - 자동 상한이 없으므로(결정 4) `orch top`의 금액 표시와 알림이 유일한 신호다.
   - 지휘관 자체 비용도 바쁠 때 시간당 수 달러 상당이다.
 - **조사하지 못한 것:** 원격 호스트 항목은 원격 호스트가 있을 때 P1c 전에(§14 P1c '시작 전 확인'), 나머지는 P0 시험 항목이다. Codex 항목(app-server 함께 구독, 실제 점유)은 Codex를 켤 때만 본다.
@@ -1500,13 +1509,16 @@ P1은 구현, 적대적 검토, 커밋을 정해진 모델로 잇던 기존 자�
 
 ### 17.3 입장 심사 (작업자를 하나 더 띄울지)
 
-개수 설정은 없다. 아래 조건을 모두 통과하면 그 장소에 작업자를 하나 띄운다. 띄운 작업자가 30초 동안 안정되거나 2분이 지나면 다음 심사를 한다.
+아래 조건을 모두 통과하면 그 장소에 작업자를 하나 띄운다. 띄운 작업자가 30초 동안 안정되거나 2분이 지나면 다음 심사를 한다.
+
+`[memory] max_workers`에 숫자가 있으면(§7.4) 먼저 도는 작업자 수를 보고, 다 찼으면 심사하지 않고 기다린다. 자리가 있으면 아래 메모리 식에서 예약 두 항(실행 중 작업자가 더 커질 몫, 새 작업자의 예상 최대치)만 0으로 둔다. 덜어낸 뒤에 두는 간격(§17.5)을 비롯한 나머지 조건은 그대로 본다. 다 찬 동안에도 디스크가 모자라면 남겨 둔 worktree를 치운다.
 
 **메모리 (예약 방식)**
 - 하위 10% H − Σ max(0, 실행 중 작업자의 예상 최대치 − 현재 점유) − 새 작업자의 예상 최대치 ≥ 예비분일 때 띄운다.
 - 예약은 시도가 끝날 때만 풀린다. 스왑이 없는 Linux에서는 예비분을 실행 중 작업자들의 (메모리 상한 − 현재 점유) 중 최댓값 이상으로 둔다.
 - 작업자는 처음엔 작다가 테스트·빌드 때 커진다. 그래서 아직 커지지 않은 몫을 미리 잡아 둔다.
 - 예상 최대치는 (CLI, 버전, 역할, 장소, MCP 구성, 카드 종류)별 실측 최대 점유의 p90에 20%를 더한 값이다. 맥에서는 입장 직후 하위 10% H가 실제로 줄어든 양의 p90도 학습해, 둘 중 큰 값을 쓴다. 압축 효과와 측정 차이를 반영하기 위해서다.
+- 지금 구현은 (CLI, 카드 종류)별로만 나눠 최근 50회를 저장소에 남기고, 턴을 끝까지 마친 작업자만 센다. 멈춘 작업자, 실패로 끝나거나 시간·출력 상한에 걸린 작업자, CLI·로그인·컴퓨터 사정으로 끊긴 작업자는 얼마나 커졌을지 모르므로 뺀다. 도는 작업자가 하나도 없으면 사전값보다 크게 잡지 않는다. 잰 값은 작업자가 끝나야 바뀌므로, 그러지 않으면 빈 메모리보다 커진 값 때문에 아무것도 다시 시작하지 못한다. 버전·장소·MCP 구성별 구분과 H가 줄어든 양의 학습은 아직 없다.
 - 실측이 20회 쌓이기 전에는 사전값을 쓴다:
 
   | 구분 | 사전값 |
@@ -1574,14 +1586,14 @@ P1은 구현, 적대적 검토, 커밋을 정해진 모델로 잇던 기존 자�
 
 **다시 받기**
 - 1단계 조건이 60초 동안 풀려 있어야 한다.
-- 입장 기준과 덜어내기 기준 사이에 평균 작업자 2개분 이상의 간격을 둔다.
+- 입장 기준과 덜어내기 기준 사이에 평균 작업자 2개분 이상의 간격을 둔다. `max_workers`에 숫자가 있어도 같다.
 - 덜어낸 장소는 5분, 10분, 20분으로 늘려 가며 쉬게 한다. 넣었다 뺐다를 반복하지 않기 위해서다.
 - 덜어낸 시도가 버린 토큰은 '덜어내기 낭비'로 기록한다.
 
 **사용자 앱:** 관리 프로그램은 브라우저, Drive 같은 사용자 앱을 절대 건드리지 않는다.
 
 **P1a 시험**
-- 작업자 N개가 2분 놀다가 동시에 예상 최대치까지 메모리를 써도, 3단계 덜어내기나 OOM이 나지 않아야 한다.
+- 작업자 N개가 2분 놀다가 동시에 예상 최대치까지 메모리를 써도, 3단계 덜어내기나 OOM이 나지 않아야 한다. `max_workers`가 `"auto"`일 때의 기준이다. 숫자를 적었으면 덜어낼 수 있고, 그것은 실패로 세지 않는다.
 - 폭을 늘려 가며 `orch stop`이 5초 넘게 걸리는 지점을 그 장소의 실제 한계로 기록한다.
 
 ### 17.6 제공사 속도 조절과 한도
@@ -1656,7 +1668,7 @@ P1은 구현, 적대적 검토, 커밋을 정해진 모델로 잇던 기존 자�
 ### 17.8 맥 여유가 적을 때
 
 - 사용자 앱과 여러 에이전트 세션이 메모리 대부분을 쓰는 맥에서는 압박이 보통과 경고 사이를 오가고 스왑도 크게 늘 수 있다.
-- 이런 맥에는 최대 사용 모드에서도 헤드리스 작업자가 거의 들어가지 않는다. 사전값이 1GiB(§17.3)라서, 여유가 2~3GiB 안팎이면 지휘관 1GiB와 예비분 0.5GiB를 빼고 작업자는 많아야 하나다. 지휘관(1GiB)은 작업자보다 먼저 잡는다(§16.9).
+- 이런 맥에는 최대 사용 모드에서도 헤드리스 작업자가 거의 들어가지 않는다(`max_workers`가 `"auto"`일 때). 사전값이 1GiB(§17.3)라서, 여유가 2~3GiB 안팎이면 지휘관 1GiB와 예비분 0.5GiB를 빼고 작업자는 많아야 하나다. 지휘관(1GiB)은 작업자보다 먼저 잡는다(§16.9).
 - 폭은 원격 VM으로 넓힌다(v3, 사용자 확인). 맥에는 관리 프로그램과 지휘관을 먼저 두고, 큰 산출물 작업을 우선한다. 보통 작업자는 원격을 먼저 쓰고(§17.7 3번) 맥은 남는 틈에만 받는다. 원격 VM 한 대에 몇 개가 들어갈지는 P1c 실측으로 정한다.
 
 ## 18. 지켜보기와 조작 (v2, v4 보강)
@@ -1803,6 +1815,7 @@ P1은 구현, 적대적 검토, 커밋을 정해진 모델로 잇던 기존 자�
 # ~/.config/agent-orchestrator/control/policy.toml
 [memory]
 mode = "max"                       # "max"(기본, 최대 사용) | "normal"(일반 모드, P1a)
+max_workers = "auto"               # "auto"(기본, 메모리에 맞춤) | 1~64(직접 정한 수까지, §7.4)
 
 [quota]
 aimd_enabled = true                # false로 두면 속도 조절(§17.6) 끔 (P1c)
@@ -2463,7 +2476,7 @@ briefing 또는 landed ─[4] ② 목표 전체 되돌리기─▶ running
 - M1: 가장 먼저 끝까지 도는 최소 데모나 베이스라인. M1 카드가 모두 병합되면 미리 보기(§25.5).
 - M2: 병렬 확장. M3: 통합과 종단 검증(§3.2 4번의 종단 수락 카드), 회귀 스윕(Feature Map의 `어떻게 구동하나` 항목을 README 순서대로 모두 다시 돌림, `U52`).
 - **자동 보정:** v4 접수 검사(§3.2 1~5번, 참조: `cards.py`)에서 떨어지면 위반 코드와 위치만 계획 호출에 돌려준다(작업자 글 없음, 3회까지). 그래도 떨어지면 '지금 결정'의 `plan_failed`(`FailureMenu.menu="plan"`, §27.7)로 `[1] 다시 [2] 설계안 수정 [3] 카드 파일 직접 편집($EDITOR)`. [2]는 `prepare_back_to_blueprint`, [3]은 `launch_replace_cards`다. 6번(red 확인)은 v4처럼 test 카드가 테스트를 쓴 뒤에, 7번(계획 판정 모델)은 P2다.
-- 스케줄러는 M1 카드를 먼저 띄운다(같은 입장 심사 안 우선순위만). 동시 개수는 정하지 않는다(결정 10).
+- 스케줄러는 M1 카드를 먼저 띄운다(같은 입장 심사 안 우선순위만). 동시 개수는 여기서 정하지 않는다. 메모리에 맞추거나 사람이 `max_workers`에 적은 수를 따른다(결정 10, §7.4).
 
 **플레이북별 마일스톤 틀(`U53`):**
 
@@ -3051,7 +3064,7 @@ ML 목표의 구동 증거 블록 예:
 - **의존성:** `orch-contract`는 다른 orch 크레이트에 의존하지 않고, 외부 크레이트는 직렬화(serde, serde_json)만 쓴다. 예외는 `StatusJson` 스키마를 만드는 `schemars`이고 선택 기능 `schema`로만 들어오며 `xtask`만 켠다. 비동기 런타임과 DB 크레이트는 쓰지 않는다([RUST_ARCHITECTURE.md](docs/RUST_ARCHITECTURE.md) 5절 금지 규칙 2). v4 참조 구현의 공유 열거형(`CardState`, `CardKind`, `HoldKind`, `VerdictValue`, `Diversity`, `Outcome`, `events.Level`, `ids.Kind`)은 `orch-contract`에 한 번만 정의하고 엔진과 화면이 같이 쓴다. v4에서 v5로 오며 더하는 값: `Outcome.NEGATIVE_RESULT`(§27.14, §30 X36), `CardState.WAITING_ENV`, `HoldKind.HUMAN_UNDO`·`ONE_WAY`(§32.1).
 - **JSON:** 필드 이름 = 키(snake_case). 열거형은 값, 튜플은 배열, `None`은 `null`. 모르는 키, 빠진 필수 키, NaN·Infinity, 중복 키는 디코드 오류(참조: `human/protocol.py`. Rust에서는 serde `deny_unknown_fields`, 구조체 중복 필드를 거절하는 serde derive, 맵 안 중복 키를 거절하는 맵 역직렬화([RUST_ARCHITECTURE.md](docs/RUST_ARCHITECTURE.md) 6절)와 0-B 왕복 시험으로 확인). 시각은 epoch 초(`f64`, `*_at`), 길이는 초(`u64`, `*_s`).
 - **쓸 때도 같은 규칙:** 디코드가 거절하는 규칙(`TargetRef.id`가 그 종류의 정규 id, `ActionSpec`은 `action`·`query`·`copy` 가운데 정확히 하나, `ActionRequest.params`는 그 `action`의 구조체)은 인코드도 같은 오류로 거절한다. 필드가 공개라 만든 뒤 고친 값도, 받는 쪽이 아니라 보내는 쪽에서 실패한다. `DisplayText`만은 거절하지 않고 고쳐 쓴다(§27.2 규칙 (1)).
-- **판 고정 뒤 더한 칸:** 옛 판 피어는 모르는 키를 거절하고 그 키의 `null`도 거절한다. 그래서 판 고정 뒤 더한 `Option` 칸은 `None`이면 키를 쓰지 않고, 엔진은 값이 있어도 `ux_hello`의 `contract_match`가 참인 피어에게만 그 칸을 보낸다. 읽을 때는 키가 없거나 `null`이면 `None`이다. 그 밖의 `None`은 위대로 `null`로 쓴다. 이런 칸은 계약 시험의 목록(`ADDED_LATER`)에 있고, 지금은 `TodoItem.proof`와 `TodoItem.control_apply`(§27.4) 둘이다.
+- **판 고정 뒤 더한 칸:** 옛 판 피어는 모르는 키를 거절하고 그 키의 `null`도 거절한다. 그래서 판 고정 뒤 더한 `Option` 칸은 `None`이면 키를 쓰지 않고, 엔진은 값이 있어도 `ux_hello`의 `contract_match`가 참인 피어에게만 그 칸을 보낸다. 읽을 때는 키가 없거나 `null`이면 `None`이다. 그 밖의 `None`은 위대로 `null`로 쓴다. 이런 칸은 계약 시험의 목록(`ADDED_LATER`)에 있고, 지금은 `TodoItem.proof`와 `TodoItem.control_apply`(§27.4), `CardRow.hold_reason`·`retry_at`·`stall`(§27.3), `StatusJson.stalled`(§27.4), `AttemptBrief.failed_tests_left_out`(§27.10)이다. `StatusJson`은 상대의 판을 알 수 없는 출력이라 `stalled`는 이유가 있는 카드가 있을 때만 쓴다. 판 고정 뒤 더한 설정 줄(`memory.max_workers`)도 옛 판 화면은 그 키를 몰라 설정 답 전체를 거절하므로, 엔진은 `contract_match`가 참인 피어에게만 그 줄을 넣는다.
 - **태그 유니언:** 변형마다 `kind` 필드를 둔다(`VerificationSpec.checks`, `UxEvent.body`, `ActionRequest.params`, `OutputBlock`).
 - **스키마 고정:** 화면과 엔진 사이의 내부 계약은 Rust 타입이 정본이라 따로 스키마 파일을 두지 않는다(두 쪽이 같은 크레이트를 쓰므로 어긋나면 컴파일이 실패한다). 밖으로 나가는 `orch status --json`(`StatusJson`, §27.4)만 Rust 타입에서 JSON Schema(2020-12)를 만들어(`schemars`, `orch-contract`의 선택 기능 `schema`를 `xtask`가 켜서) `orch-contract`에 커밋하고, 시험이 "만든 것 == 커밋된 것"을 확인한다([DECISIONS_2026-12-09.md](docs/DECISIONS_2026-12-09.md) 1절 5번).
 - **판 번호:** `ux_hello`가 `contract_version`을 주고받는다. 주 번호가 다르면 TUI는 "엔진과 화면 판이 다릅니다"를 띄우고 읽기 전용으로 연다. `CONTRACT_VERSION`은 PR #15 방식(변경 메모에서 계산)이고, 메모 폴더는 `crates/orch-contract/changes/`다.
@@ -3230,6 +3243,23 @@ class CardRow:
     place: str | None
     elapsed_s: int | None
     hold: HoldBrief | None
+    # 아래 셋은 None이면 키를 쓰지 않는다(§27.1 '판 고정 뒤 더한 칸')
+    hold_reason: DisplayText | None = None   # 저장된 보류 이유. 비밀값을 가리고 300자까지. 작업자·시험 글이 섞일 수 있어 origin=WORKER
+    retry_at: float | None = None       # 이 시각까지는 다시 시도하지 않는다. 저장된 카드의 재시도 시각, 판정 중인 카드면 빠져 있는 판정자가 가장 먼저 돌아오는 시각. stall.reason이 RETRY_AT이면 늘 있다. 저장된 값이 0이거나 이미 지난 시각이면 None
+    stall: StallReason | None = None    # 끝나지 않은 카드가 움직이지 않는 이유. 작업자가 돌고 있거나 바로 다음 차례면 None
+
+class StallClass(StrEnum): ENVIRONMENT; IMPLEMENTATION; CARD; ORDER; PERSON   # 누구의 일인가: 기계·계정·도구, 실패한 작업, 카드 내용, 다른 일 기다림, 사람이 고른 것
+class StallCode(StrEnum):            # 괄호 안은 그 이유의 StallClass
+    HELD_STRIKES                                                                        # (implementation)
+    HELD_INFRA; LEASE_LOST; RETRY_AT; NO_ROUTE; WAITING_ENV; ENVIRONMENT_CHECK_FAILED   # (environment)
+    BASELINE_UNUSABLE; WORKER_UNAVAILABLE; ADMISSION; MERGE_QUEUE_STOPPED               # (environment) ADMISSION: 메모리·디스크 보호(§7.4)
+    HELD_OVERLAP; GOAL_NOT_ACTIVE; DEPENDENCY; AWAITS_BUILD; LINEAGE_HELD; BEHIND; MERGE_QUEUE_FULL   # (order)
+    HELD_HUMAN_UNDO; HELD_ONE_WAY; STOPPED; PAUSED; WORKER_LIMIT                        # (person) WORKER_LIMIT: 사람이 정한 작업자 수만큼 이미 돌고 있음(memory.max_workers, §27.10)
+    HELD_CARD_PROBLEM; HELD_BLOCKED; DEPENDENCY_SKIPPED; NO_BUILD; UNREADABLE           # (card)
+class StallReason:
+    class_: StallClass                  # JSON 키는 class
+    reason: StallCode
+    blocked_by: str | None              # 기다리는 카드 id. DEPENDENCY, AWAITS_BUILD, BEHIND, DEPENDENCY_SKIPPED일 때만
 
 class PlaceRow: place: str; kind: str; free_gib: float | None; pressure: str | None; blocked_reason: MessageRef | None
 
@@ -3364,6 +3394,8 @@ class TodoBoard: decide_now: tuple[TodoItem, ...]; fyi: tuple[TodoItem, ...]
 class GoalStatus: goal_id: str; phase: GoalPhase; playbook: PlaybookKind; cards_total: int; cards_merged: int; held: int
 class TodoBrief: item_id: str; kind: TodoKind; urgency: Urgency; target: TargetRef | None
 
+class StalledCard: goal_id: str; card_id: str; stall: StallReason; retry_at: float | None   # CardRow.stall·retry_at과 같은 값(§27.3)
+
 class StatusJson:                    # `orch status --json`. 자유 글(DisplayText)이 하나도 없다
     contract_version: str
     at: float
@@ -3373,9 +3405,12 @@ class StatusJson:                    # `orch status --json`. 자유 글(DisplayT
     limits: tuple[LimitRow, ...]
     goals: tuple[GoalStatus, ...]
     todo: tuple[TodoBrief, ...]
+    stalled: tuple[StalledCard, ...] | None = None   # stall이 있는 카드, 스냅숏 순서. 키가 없는 세 경우는 아래 '움직이지 않는 이유'
 ```
 
 `StatusJson`에 자유 글이 없으므로 스크립트가 이 출력을 다른 에이전트에 넘겨도 프롬프트 인젝션 통로가 되지 않는다.
+
+**움직이지 않는 이유(`StallReason`, §27.3):** 홈과 `orch status`는 같은 `CardRow.stall`을 읽는다. 이유 목록은 엔진과 함께 늘어나므로 읽는 쪽은 모르는 이유나 부류를 거절하지 않고 그대로 갖고 있는다(Rust의 `Other`). 화면은 모르는 이유면 부류의 일반 문구를 쓰고, 부류까지 모르면 이유 줄을 비운다. 이유와 부류는 소문자·숫자·밑줄로 된 64자 이하 낱말만 받아 문장이 들어올 수 없고, 이 낱말을 화면에 그대로 찍지 않는다. 보류한 카드의 이유 문장은 `CardRow.hold_reason`이며 `StatusJson`에는 싣지 않는다. `StatusJson`에 `stalled` 키가 없는 경우는 셋이다. 이유가 있는 카드가 없을 때, 엔진이 답하지 않을 때, 그리고 엔진이 이유를 보내지 않을 때다. 엔진은 계약 판이 같은 `orch`에만 이유를 보내므로(§27.1), `orch`를 새로 깐 뒤에도 옛 엔진이 계속 돌고 있으면 멈춘 카드가 있어도 키가 없다. 그래서 스크립트는 키가 없다는 것만 보고 멈춘 카드가 없다고 읽지 않는다. `contract_version`은 엔진의 판이고, 이 `orch`의 판과 같을 때만 키가 없는 것이 '멈춘 카드 없음'이다.
 
 **품질 전략 항목(`U50`, `U51`, `U53`, `U54`, `U57`):** 사람이 보는 표는 §26.4다. "그 안에서"의 키는 `Enter`로 연 화면 안에서만 걸린다(§26.11).
 
@@ -3463,6 +3498,7 @@ class ActionResponse:
 | `blueprint_cancel` | - | 새 `blueprint` | 아니요(확인 모달) | - |
 | `prepare_retry`, `prepare_fix_auto`, `prepare_back_to_blueprint`, `prepare_cancel` | - | 새 `prepare` | 아니요 | - |
 | `launch_now`, `launch_hold`, `launch_seed_only` | - | 새 `launch` | 아니요 | - |
+| `blueprint_hold` | `goal_id`(`blueprint_` 액션 가운데 이것만. 아래 예외) | 새 `blueprint` | 아니요 | - (화면 1 `Auto`의 확정 카운트다운을 멈춘다. 멈춤은 `countdown`의 `deadline_at: null`로 보이고, 그 뒤에는 사람이 `blueprint_confirm`을 보내야 확정된다. 이미 멈췄으면 그대로 두고, 이미 확정됐으면 `stale`) |
 | `launch_revise` / `launch_replace_cards` | `text` / `cards_json` | 새 `launch` (카드는 v4 `card_add` 접수 경로) | 아니요 | `violations` |
 | `feedback_submit` | `goal_id`, `text` | 새 `feedback` | 아니요 | `Receipt(F…)` |
 | `package_decide` | `request_id`(D…), `decision`(approve, reject) | 새 `package` | 아니요 | - |
@@ -3503,7 +3539,7 @@ class ActionResponse:
 | `briefing_mark_read`, `todo_dismiss` | `briefing_id` / `item_id`(참고·정리만) | 새 `ux_misc` | 아니요 | - |
 | `confirm` | `challenge_id` | 새 `confirm`(도전은 원래 요청 해시에 묶인 1회용) | -(이것이 확인 모달의 답) | 원래 액션의 응답 |
 
-- **목표를 매개변수로 받지 않는 액션:** 화면 0~3의 `phase0_answer`·`phase0_questions_done`·`phase0_cancel`, `blueprint_`로 시작하는 일곱 액션, `prepare_`로 시작하는 네 액션, `launch_`로 시작하는 다섯 액션은 `target{kind: goal, id}`로 목표를 고른다. 매개변수에 `goal_id`를 더하지 않는 것은 지금 요청을 그대로 두기 위해서다. `target`을 빼도 되는 것은 그 액션을 받는 단계(§25)에 있는 목표가 하나뿐일 때다. 그런 목표가 둘 이상인데 `target`이 없거나, `target`이 목표가 아니거나, `expect.blueprint.goal_id`가 `target`과 다르면 엔진은 `REJECTED`(`bad_request`)로 답한다. 고른 목표가 이미 그 단계를 지났으면 `STALE`이다.
+- **목표를 매개변수로 받지 않는 액션:** 화면 0~3의 `phase0_answer`·`phase0_questions_done`·`phase0_cancel`, `blueprint_hold`를 뺀 `blueprint_` 일곱 액션, `prepare_`로 시작하는 네 액션, `launch_`로 시작하는 다섯 액션은 `target{kind: goal, id}`로 목표를 고른다. 매개변수에 `goal_id`를 더하지 않는 것은 지금 요청을 그대로 두기 위해서다. `target`을 빼도 되는 것은 그 액션을 받는 단계(§25)에 있는 목표가 하나뿐일 때다. 그런 목표가 둘 이상인데 `target`이 없거나, `target`이 목표가 아니거나, `expect.blueprint.goal_id`가 `target`과 다르면 엔진은 `REJECTED`(`bad_request`)로 답한다. 고른 목표가 이미 그 단계를 지났으면 `STALE`이다. **예외는 `blueprint_hold` 하나다.** 멈출 목표를 `params.goal_id`로 고르고, `target`은 빼도 된다. 화면 1에 목표가 둘 이상이어도 같다. `target`이나 `expect.blueprint`를 함께 보냈는데 다른 목표를 가리키면 `REJECTED`(`bad_request`)이고, 그 목표가 화면 1을 이미 지났으면 `STALE`이다. 어느 판을 보고 눌렀는지는 따지지 않는다.
 - **`phase0_start`의 답:** 질문과 설계안을 만드는 모델 호출이 뒤따르므로 엔진은 `ACCEPTED`로 답하고 `result`에 새 목표(`ActionResult.goal`)를 싣는다. `effects`는 비었거나 그 목표 하나다. 목표와 세션은 뒤따르는 `goal_upsert`·`phase0_update`로 온다. 받는 쪽은 `DONE`도 같은 뜻으로 받는다. `orch "문장"`(§18.1, §22.4)이 새 목표를 만들 때는 `target{kind: repo, id}`로 보내므로 등록된 저장소에서만 된다. orch가 모르는 폴더나 빈 폴더는 화면 0으로 간다(§25.1 진입 경로 1).
 - **`skills_confirm`:** 흐름은 §24.4다. `sha256s`는 사람이 본 목록의 해시라 그새 바뀐 스킬이 있으면 `STALE`이다.
 - **`blueprint_set_playbook`(`U53`):** 엔진이 플레이북 틀(`playbooks`, §28.3)로 다시 채운 새 판을 만들고(바뀌는 것은 §25.2) `playbook_auto=False`로 둔다. 설명 글은 계획 모델이 다시 쓰므로 `ACCEPTED` 뒤 `phase0_update`로 온다. 매개변수가 `kind`가 아닌 것은 `ActionParams` 태그와 겹치기 때문이다(§27.1).
@@ -4027,6 +4063,7 @@ class SettingKey(StrEnum): APPROVAL_DEFAULT = "approval.default"
     LANDING_DEFAULT = "landing.default"; ALERTS_DESKTOP = "alerts.desktop"; UI_LOCALE = "ui.locale"   # CLI 켜고 끄기는 키 없이 offering_enable·offering_disable(§23.3 1번, §27.5)
     PREMISE_REVIEW_AFTER = "quality.premise_review_after"; VERIFY_SHARE_TARGET = "quality.verify_share_target"   # U54, U56
     ARENA = "quality.arena"; SEED_GUARDRAILS = "seed.guardrails"                                                  # U53, U49
+    MEMORY_MAX_WORKERS = "memory.max_workers"   # 동시에 돌릴 작업자 수. "auto"(기본. 잰 메모리·CPU·디스크가 허락하는 만큼) 또는 1 이상의 정수(상한). 수를 정해도 메모리 보호(§7.4)는 그대로라, 올리는 것도 기준을 낮추는 변경이 아니다
 class SettingOption: value: Scalar; label: MessageRef; security: str ("weaken" | "strengthen" | "neutral")
                      entry: str | None = None    # 맵 설정에서 이 선택지가 속한 키(parser.pins면 역할). 그 밖은 None
 class SettingRow: key: SettingKey; scope: str | None; value: Scalar; options: tuple[SettingOption, ...]; disabled_reason: MessageRef | None
@@ -4146,6 +4183,7 @@ class AttemptBrief: attempt_id: str; route: str; model: ModelInfo; outcome: type
                     failed_tests: tuple[DisplayText, ...]; verdict: VerdictValue | None; verdict_model: ModelInfo | None   # failed_tests origin=WORKER(시험 이름)
                     diversity: JudgeDiversity | None; started_at: float; duration_s: int
                     mode: AttemptMode   # §27.14. 전제 재점검·arena 시도 표시(U53, U54)
+                    failed_tests_left_out: int | None = None   # failed_tests는 20개까지, 이름 하나는 200자까지. 다 싣지 못했으면 남은 수. None이면 키를 쓰지 않는다(§27.1)
 class DiffFile: path: str; status: str; added: int; removed: int; hunks: DisplayText; truncated: bool   # hunks origin=WORKER
 class DiffView: base_short: str; head_short: str; files: tuple[DiffFile, ...]; truncated: bool
 class RouteOption: offering_id: str; vendor: str; label: MessageRef
@@ -4226,7 +4264,7 @@ class SecretStore(Protocol):        # macOS 로그인 키체인(v4 그대로) | 
 
 ### 27.12 문구 키와 엔진 클라이언트 경계
 
-- `MessageKey`(열거형): 엔진이 보낼 수 있는 문구 키 전부. 묶음은 `todo.*`(할 일 제목, 보류 종류별 `todo.unhold.<종류>.title`, 패키지 변경 종류별 `todo.package_request.<change>.title`·`todo.package_auto_installed.<change>.title`. 추가는 `<change>` 없이 `.title`), `action.*`(동작 이름), `view.*`·`copy.*`(질의를 여는 동작과 복사 동작 이름), `value.*`(설정 값과 선택지 이름, 목록·맵 설정의 `value.vendor.<회사>`·`value.offering`·`value.pin_auto`), `confirm.*`(사실을 보여야 하는 확인 모달 제목, 기준을 낮추는 설정 변경 `confirm.setting.*`), `error.*`, `prepare.*`(Seed 단계 이름, 실패 사유 `prepare.detail.*`), `setting.*`(설정 줄 이름), `disabled.*`(설정 줄이 꺼진 이유), `playbook.*`(플레이북 이름, 고른 이유 `playbook.signal.*`), `violation.*`(설계안·계획 검사 위반), `stage.*`(카드 단계 이름과 결과 한 줄), `proof.*`(증거 종류 이름, `proof.title.*` 제목, `proof.how.*` 돌린 방법, 진행·결과 줄), `premise.*`, `arena.*`, `one_way.*`, `lesson.*`(교훈 요약, 설정에서 나온 교훈 `lesson.setup.*`), `diagnosis.*`(3탭 진단 요약 줄, 같은 관문, 추천 이유, 경로 선택지), `route.*`(건너뛴 실행 경로 이유), `receipt.*`(피드백 영수증), `brief.*`(배너, 브리핑 항목, 착지 결과, '이 결과가 기대는 것'), `onboard.*`(감지, 점검 줄과 막는 문제 `onboard.check.<코드>`, 해결 안내 `onboard.fix.<코드>`(`Blocker`와 `doctor`가 같은 키를 쓴다), 제안 경고, 승격 단계, 터미널 넘기기 안내), `eta.*`, `skill.*`, `autocomplete.*`, `place.*`, `notify.*`(알림 제목)다. 새 키는 열거형 멤버 추가라 additive 변경이고, 키를 빼거나 키의 인자 이름(`args()`·`text_args()`)을 바꾸는 것은 breaking 변경이다.
+- `MessageKey`(열거형): 엔진이 보낼 수 있는 문구 키 전부. 묶음은 `todo.*`(할 일 제목, 보류 종류별 `todo.unhold.<종류>.title`, 패키지 변경 종류별 `todo.package_request.<change>.title`·`todo.package_auto_installed.<change>.title`. 추가는 `<change>` 없이 `.title`), `action.*`(동작 이름), `view.*`·`copy.*`(질의를 여는 동작과 복사 동작 이름), `value.*`(설정 값과 선택지 이름, 목록·맵 설정의 `value.vendor.<회사>`·`value.offering`·`value.pin_auto`, 작업자 수의 `value.max_workers.auto`·`value.max_workers.up_to`), `confirm.*`(사실을 보여야 하는 확인 모달 제목, 기준을 낮추는 설정 변경 `confirm.setting.*`), `error.*`, `prepare.*`(Seed 단계 이름, 실패 사유 `prepare.detail.*`), `setting.*`(설정 줄 이름), `disabled.*`(설정 줄이 꺼진 이유), `playbook.*`(플레이북 이름, 고른 이유 `playbook.signal.*`), `violation.*`(설계안·계획 검사 위반), `stage.*`(카드 단계 이름과 결과 한 줄), `proof.*`(증거 종류 이름, `proof.title.*` 제목, `proof.how.*` 돌린 방법, 진행·결과 줄), `premise.*`, `arena.*`, `one_way.*`, `lesson.*`(교훈 요약, 설정에서 나온 교훈 `lesson.setup.*`), `diagnosis.*`(3탭 진단 요약 줄, 같은 관문, 추천 이유, 경로 선택지), `route.*`(건너뛴 실행 경로 이유), `receipt.*`(피드백 영수증), `brief.*`(배너, 브리핑 항목, 착지 결과, '이 결과가 기대는 것'), `onboard.*`(감지, 점검 줄과 막는 문제 `onboard.check.<코드>`, 해결 안내 `onboard.fix.<코드>`(`Blocker`와 `doctor`가 같은 키를 쓴다), 제안 경고, 승격 단계, 터미널 넘기기 안내), `eta.*`, `skill.*`, `autocomplete.*`, `place.*`, `notify.*`(알림 제목)다. 새 키는 열거형 멤버 추가라 additive 변경이고, 키를 빼거나 키의 인자 이름(`args()`·`text_args()`)을 바꾸는 것은 breaking 변경이다.
 - **키마다 인자가 정해져 있다.** `MessageKey::args()`·`text_args()`가 키마다 보낼 인자 이름을 돌려주고, 엔진은 그 이름을 빠짐없이 그대로 보낸다. 로케일 문구는 그 가운데 일부만 써도 된다. 단순 치환은 값을 그대로 찍으므로 값에 따라 문장이 달라지면(승인·거절, 최소 횟수 채움 여부, 막힌 이유, 검사 단계, 가드레일 종류, 판정 값, 패키지 변경 종류, 제출 파일 형식이 맞았는지) 그 값을 인자로 넘기지 않고 키를 나눈다. 열거형 값을 사실로 함께 보낼 수는 있지만 문구에 찍지 않는다.
 - **`args`에는 엔진 값만 싣는다:** id, 설정 이름, 수, 수 문자열(§27.2). 경로, 명령, 경로 주소(route), 선택자, 시험 이름, 데이터 필드 이름, 스텁 이름, 작업 줄기 이름, 패키지 이름과 판 조건, 사람의 기본 브랜치 이름, 사람 입력에서 찾은 낱말처럼 사람·모델·작업자가 쓴 글은 `text_args`(`DisplayText`, 실제 출처)로 보낸다. 패키지 할 일의 `package`는 작업자가 준 이름과 판 조건을 생태계 표기로 이은 글 하나다(`pandas>=2`, `leaflet@^1.9`, 판 조건이 없으면 `libomp`. origin=worker). 사람의 기본 브랜치(아무 이름, §25.6)는 `branch`(origin=human)이고, `args`의 브랜치 이름(`ref`·`fallback`·`suggest`)은 엔진이 만든 `orch/<목표>` 브랜치뿐이다. `ActivityLine.stage`와 `Notification.title`의 키에는 `text_args`가 없다. 결과 줄이 가리키는 파일은 `ActivityLine.object`에 싣는다. `PlainMessageRef`를 쓰는 `ActionSpec.label`·`ChoiceOption.label`의 키에도 `text_args`가 없다.
 - **목록:** 엔진이 발급한 id 목록은 엔진이 ", "로 이어 str 인자 하나로 보낸다(`receipt.applied`의 `card_ids`). 동작이 쓰는 목록은 같은 이벤트나 뷰의 타입 필드(`affected_cards`)뿐이다. 모델·작업자 글의 목록은 `DisplayText` 하나로 잇는다. 그 밖에는 수를 보낸다.
@@ -4249,12 +4287,12 @@ class SecretStore(Protocol):        # macOS 로그인 키체인(v4 그대로) | 
 | 사람 전용 확인 모달(`Enter`) | `NEEDS_CONFIRM` 응답, `ConfirmChallenge`(`human_only=true`), `confirm` | `confirm_modal_human_only` |
 | 손으로 고친 제어 파일 반영 | `TodoItem(control_apply)`와 그 `control_apply`(`ControlApplyRef`), `control_apply{plan_hash}`, `NEEDS_CONFIRM`(`human_only`), `rejected`(`conflict`) | `control_apply_review`(확인 뒤 파일이 바뀌어 `conflict` → 새 내용·새 해시로 다시 확인 → 반영), `control_apply_old_engine`(이전 계약 판: 칸 없는 행, 보내지 않음) |
 | 화면 0 입력·역질문 | `Phase0Session`, `Question`, `FolderInfo`, `phase0_*` | `s0_empty_folder`, `s0_three_questions`, `s0_auto_one_question`, `s0_plain_folder` |
-| 화면 1 | `Blueprint`, `Violation`, `blueprint_*`, `countdown` | `s1_web`, `s1_ml`, `s1_cli`, `s1_auto_countdown`, `s1_stale_confirm`, `s1_violations` |
+| 화면 1 | `Blueprint`, `Violation`, `blueprint_*`, `countdown` | `s1_web`, `s1_ml`, `s1_cli`, `s1_auto_countdown`, `s1_auto_hold`(`blueprint_hold`로 카운트다운을 멈추고 사람이 확정), `s1_stale_confirm`, `s1_violations` |
 | 화면 1 플레이북 자동 매칭(`U53`) | `PlaybookKind`, `Blueprint.playbook`·`playbook_reason`·`playbook_auto`, `blueprint_set_playbook`, 플레이북별 `VerificationSpec` 기본값 | `s1_playbook_auto`(스택 추적을 붙인 입력에서 `bugfix`를 고름) |
 | 화면 2 | `PrepareProgress`, `FailureMenu`, `prepare_progress` | `s2_progress_ok`, `s2_local_fail`, `s2_metric_docker_down` |
 | 화면 3 | `PlanPreview`, `launch_*`, `countdown` | `s3_launch_countdown`, `s3_plan_failed` |
 | 화면 3 2안 비교 arena(`U53`) | `ArenaSpec`, `PlanCard.arena`, `AttemptMode.ARENA`, `CardRow.arena_peer`, `arena_started`·`arena_decided`, `ArenaOutcome`, `arena_pick` | `s3_arena` |
-| 홈(화면 4) | `Snapshot`, `CardRow`, `ActivityLine`, `TodoBoard`, `LimitRow`(정확·하한·모름), 배지 | `home_running`, `home_single_judge`, `home_metric_isolation_weak`, `home_quota_levels`, `home_stopped`, `engine_offline` |
+| 홈(화면 4) | `Snapshot`, `CardRow`, `ActivityLine`, `TodoBoard`, `LimitRow`(정확·하한·모름), 배지 | `home_running`, `home_single_judge`, `home_metric_isolation_weak`, `home_quota_levels`, `home_stopped`, `home_card_facts`(보류 이유, 다시 시도할 시각, 움직이지 않는 이유, 실패한 시험 이름과 남은 수), `engine_offline` |
 | M1 미리 보기, 복사 | `PreviewInfo`(`proof`·`arena` 포함), `m1_preview_ready`, `CommandSpec` | `m1_preview_web` |
 | 피드백 영수증 | `feedback_submit`, `receipt` | `feedback_applied`, `feedback_archived` |
 | 패키지 요청 | `TodoItem(package_request)`, `PackageRequest`(`change` 포함), `package_decide` | `package_request_review`(추가와 올림. 올림 제목은 `todo.package_request.upgrade.title`), `package_auto_logged` |
@@ -4455,13 +4493,13 @@ Rust 크레이트([RUST_ARCHITECTURE.md](docs/RUST_ARCHITECTURE.md) 3절)와 Pyt
 
 ## 29. Track A(엔진) · Track B(TUI) 파일 소유권 경계
 
-두 사람이 각자 브랜치에서 동시에 개발해도 머지 충돌이 나지 않도록 소유권을 크레이트 단위로 겹침 없이 가른다. 담당은 2026-12-10에 확정했다(엔진 팀 A, 화면 팀 B). 협업 규칙 전체는 [CONTRIBUTING.md](CONTRIBUTING.md)에 있고, 경로는 `.github/lanes.toml`에 예약돼 있다. 어댑터는 유료 시험을 자기 계정으로만 돌리는 규칙 때문에 계정을 따른다([RUST_ARCHITECTURE.md](docs/RUST_ARCHITECTURE.md) 3절).
+두 사람이 각자 브랜치에서 동시에 개발해도 머지 충돌이 나지 않도록 소유권을 크레이트 단위로 겹침 없이 가른다. Track은 코드의 갈래 이름이고, 어느 팀의 어느 레인이 맡는지는 `.github/lanes.toml`이 정한다. 화면은 팀 B가 맡는다(`b3`, 2026-12-10 확정). 엔진은 팀 A가 2-alpha까지 짓고 #94로 팀 B의 `b4`에 넘겼다([DECISIONS_2026-12-09.md](docs/DECISIONS_2026-12-09.md) 6절 1번, 7절). Claude·agy 어댑터 코드도 `b4`에 들고 Codex 어댑터는 `b2`다. 유료 시험은 어댑터 레인과 상관없이 자기 계정으로만 돌린다. 이 설계서의 절 담당은 그대로다. 협업 규칙 전체는 [CONTRIBUTING.md](CONTRIBUTING.md)에, 크레이트별 담당은 [RUST_ARCHITECTURE.md](docs/RUST_ARCHITECTURE.md) 3절에 있다.
 
 | 영역 | 소유 | 경로 | 규칙 |
 |---|---|---|---|
 | **공유(계약·기반)** | 0-B에서 고정 · 변경 시 양측 합의 PR(`c/` 브랜치) | `crates/orch-contract/**`, `crates/orch-harness/**`, `crates/orch-store/migrations/**`, `crates/orch-client/**`, `crates/orch-mock/**`(시나리오 빼고), `crates/orch/**`(결합 시험 빼고), `xtask/**`, workspace `Cargo.toml` | 계약 변경 PR은 `MockEngine` 시나리오(와 바뀌었으면 `StatusJson` 스키마)를 함께 갱신해 `main`에 먼저 머지한다 |
-| **Track A** | 엔진 담당 | `crates/orch-engine/**`, `crates/orch-store/**`(이전 제외), `crates/orch-mergeq/**`, `crates/orch-mergeq-model/**`, `crates/orch-adapter-claude/**`, `crates/orch-adapter-agy/**`, `crates/orch-mock/scenarios/**`, `crates/orch/tests/coupling*` | `orch-tui`에 의존하지 않는다. 어댑터는 `orch-engine`·`orch-store`에 의존하지 않는다. 엔진 동작을 바꾸는 PR은 그 동작을 보여 주는 Mock 시나리오를 같은 PR에서 고친다 |
-| **Track B** | TUI 담당 | `crates/orch-tui/**`, `crates/orch-adapter-codex/**` | `orch-tui`는 `orch-contract`와 `orch-client`만 의존한다(`orch-mock`은 시험 의존으로만) |
+| **Track A** | 엔진 담당(팀 B, `b4`) | `crates/orch-engine/**`, `crates/orch-store/**`(이전 제외), `crates/orch-mergeq/**`, `crates/orch-mergeq-model/**`, `crates/orch-adapter-claude/**`, `crates/orch-adapter-agy/**`, `crates/orch-mock/scenarios/**`, `crates/orch/tests/coupling*` | `orch-tui`에 의존하지 않는다. 어댑터는 `orch-engine`·`orch-store`에 의존하지 않는다. 엔진 동작을 바꾸는 PR은 그 동작을 보여 주는 Mock 시나리오를 같은 PR에서 고친다 |
+| **Track B** | TUI 담당(팀 B, `b3`). Codex 어댑터는 `b2` | `crates/orch-tui/**`, `crates/orch-adapter-codex/**` | `orch-tui`는 `orch-contract`와 `orch-client`만 의존한다(`orch-mock`은 시험 의존으로만) |
 
 **Track B가 가진 실행 구조:** `orch-tui`의 실행 구조, 엔진 구독(`ux_subscribe{lease=true}`)과 5초마다 `ux_lease` 임대 심장 박동을 보내는 EngineLink 작업(§27.6), 모든 터미널 넘기기를 감싸는 `safe_suspend` 래퍼, `Ctrl+T` 마우스 전환(§26.13)은 Track B 소유다. EngineLink는 `EngineClient` trait만 쓰므로 의존 규칙을 지키고, 터미널을 넘긴 동안에도 15초 임대가 끊기지 않는다(§22.3).
 
@@ -4503,7 +4541,7 @@ v4 본문(0~19장)과 v5 개편(20장 이후)이 부딪히는 지점을 숨기�
 | **X23** | 작업자 홈·규칙 파일 전면 차단(§7.2, `claude-parent-rules`, `agy` scrub) | 사람 홈의 개인 스킬을 작업자에게 전달(`U42`, 예전 `U35`·`U36`) | **작업 대상 저장소** 안의 `.claude/`·`.agents/`·`CLAUDE.md`·`AGENTS.md`는 v4처럼 계속 완전 차단한다. **사람 홈**의 개인 스킬은 어떤 하네스 스킬 로더에도 넘기지 않는다. 관리 프로그램이 확인된 스킬 가운데 맞는 것 최대 3개의 이름·설명·`SKILL.md` 본문만 작업자(R1) 프롬프트에 평문으로 붙인다(16KiB 이하). R1 실행 잠금(Claude `--safe-mode`, `Skill` 없는 고정 도구 목록, agy `--disable-slash-commands`)은 스킬이 있든 없든 바이트까지 같다(Claude는 사람의 평소 로그인을 그대로 쓴다. 빈 `CLAUDE_CONFIG_DIR`는 2026-12-09 격리 결정으로 없앴다). 첫 스캔 때와 내용이 바뀔 때 사람이 `Enter` 한 번으로 확인한 해시의 스킬만 보내고, 판정자(R0)와 지휘관에는 넣지 않는다(§24.4). 스킬 강화(파일 팩, 실행 가능 분류 등)는 [보관 문서 B7](docs/archive/SECURITY_BACKLOG_FUTURE.md#b7) |
 | **X24** | 유료 구독·API 키 전제(§0 현재 구독 구성) | 무료 등급 제공사 연결(`U18`) | 연결 시 모델 학습 사용 가능 약관을 안내하고, 비공개 저장소 목표에는 기본 제외한다(목표 화면에서 명시적으로 켤 때만 사용, `⚠ 무료 등급` 표시) |
 | **X25** | 사람만 하는 일은 본인 확인(§0 해석 H). P1b에서 macOS Touch ID + 키체인 서명으로 강화(§14 P1b) | macOS·Linux 모두 TUI 확인 모달 하나로 통일(`U39`). 풀스크린 TUI 위에는 터미널 코드를 따로 쓸 수 없고, Touch ID 서명은 별도 헬퍼와 키 관리가 필요해 첫 판 범위를 넘는다 | (2026-12-09 격리 결정으로 바뀜: 확인 코드 대신 `Enter`) 사람 전용 동작에 엔진이 `NEEDS_CONFIRM`과 `ConfirmChallenge{human_only=true}`로 답하면 TUI가 '사람 전용' 표시를 단 모달을 그리고, 사람이 `Enter`를 눌러 `confirm`을 보낸다. 대상은 `SE4` 승인, 3연속 보류 해제, 전체 정지 해제, 약화 설정 변경(X8), 실행 방식 전환(포그라운드 ↔ 무인)이고, 나머지 확인은 보통 `Enter` 모달이다. 해석 H의 나머지 대상도 이 안에 든다: SE4 결과 불명 확정(`se4_unknown`)은 SE4 승인과 같고, 목표의 SE4 사전 허가 더하기·넓히기와 손으로 고친 제어 파일 반영(`control_apply`)은 약화 설정 변경이다(유출로 꺼진 offering 다시 켜기는 유출 자동 대응과 함께 없앴다). 지휘관 결정 확정(`decision_confirm`, P1b·P2)은 첫 판에 없고, P2에서 TUI로 들어오면 사람 전용 확인 대상이다. 이 모달은 실수를 막고, 에이전트 앱 터미널과 다른 프로그램의 요청은 피어 검사와 `STOP_ONLY_OPS`가 막는다. 같은 OS 계정에서 작정하고 도는 프로그램은 막지 않는다. Touch ID와 키체인 서명은 없앴다(예전 강화안은 [보관 문서 B2](docs/archive/SECURITY_BACKLOG_FUTURE.md#b2)) |
-| **X26** | Claude 주간 사용률은 관리 프로그램 전용 `/login` 세션으로 가끔 `/usage`를 불러 읽는다(§17.6) | 1단은 추가 로그인 없이 30초 안에 시작해야 하고, 동시 작업 수를 정해진 숫자로 묶지 않는다(결정 10) | 계정·창마다 관측을 `quota_observations`에 쌓는다. 출처는 관리 프로그램이 부르는 공식 무료 조회(`agy usage`), 작업자·판정자·파서 CLI 스트림에서 본 값(Claude `-p`의 `rate_limit_event`), orch 자신의 API 지출 장부(`U11` 하루 상한 대비)다. 정확(30분 이내)·하한(오래됐지만 리셋 전)·모름 3단계로 보고, 모름 계정은 조심스러운 출발 + AIMD로 동시 작업을 조절한다(`U44`). 스트림에서 본 값만으로는 유료 API 경로(§4.5)로 넘어가지 않는다. 추가 로그인은 필요 없고, `/usage` 조회는 [보관 문서 B9](docs/archive/SECURITY_BACKLOG_FUTURE.md#b9)로 미룬다 |
+| **X26** | Claude 주간 사용률은 관리 프로그램 전용 `/login` 세션으로 가끔 `/usage`를 불러 읽는다(§17.6) | 1단은 추가 로그인 없이 30초 안에 시작해야 하고, 동시 작업 수를 기본값에서 정해진 숫자로 묶지 않는다(결정 10) | 계정·창마다 관측을 `quota_observations`에 쌓는다. 출처는 관리 프로그램이 부르는 공식 무료 조회(`agy usage`), 작업자·판정자·파서 CLI 스트림에서 본 값(Claude `-p`의 `rate_limit_event`), orch 자신의 API 지출 장부(`U11` 하루 상한 대비)다. 정확(30분 이내)·하한(오래됐지만 리셋 전)·모름 3단계로 보고, 모름 계정은 조심스러운 출발 + AIMD로 동시 작업을 조절한다(`U44`). 스트림에서 본 값만으로는 유료 API 경로(§4.5)로 넘어가지 않는다. 추가 로그인은 필요 없고, `/usage` 조회는 [보관 문서 B9](docs/archive/SECURITY_BACKLOG_FUTURE.md#b9)로 미룬다 |
 | **X27** | 보호 파일(§9.3)은 수락 테스트·테스트 설정 등을 지키지만, 의존성 항목과 잠금 파일은 작업자 diff로 바뀔 수 있다 | 환경 캐시는 잠금 파일로 만들고, `Auto`는 정한 규칙대로만 패키지를 자동 설치한다(X9). 작업자가 의존성 파일을 직접 바꾸면 이 규칙을 건너뛴다 | `package.json`·`pyproject.toml`의 의존성 항목, `requirements*.txt`, 잠금 파일을 관리 프로그램 소유 보호 파일로 더한다. 작업자 diff가 이를 건드리면 비실행 검사가 `dependency_unmanaged`로 FAIL하고 요청하라는 힌트를 준다. 작업자는 `missing_dependency{ecosystem, name, version_spec, change, reason}`로 요청하고, `change`는 `add`(추가)·`upgrade`(올림)·`remove`(제거)다. 잠금 파일 갱신은 Seed 커밋과 같은 관리 프로그램 커밋이다 |
 | **X28** | 관리 프로그램은 맥에 고정되고(§7.1) launchd로 상주한다(§19.4). 비밀값은 파일에 평문 저장하지 않고 macOS 키체인에 둔다(§19.1) | Linux도 첫 판부터 지원하는데, 모든 배포판에 같은 기본 키체인이 없고 무인 상주 때는 로그인 세션도 없다 | macOS는 v4대로 로그인 키체인을 쓴다. Linux는 0600 파일이 정식 경로다: `~/.local/state/agent-orchestrator/secrets/`(폴더 0700, 계정마다 0600 파일 하나). 값은 TUI를 잠시 내려놓은(`safe_suspend`) 동안 도우미가 화면에 보이지 않게 받아 쓰고, TUI 입력 칸·소켓·argv·환경 변수·로그를 지나지 않는다. 내 소유의 일반 파일이 아니거나 그룹·기타 권한이 있으면 쓰지 않는다. Claude Code·Codex·gh가 Linux에서 자격증명을 두는 방식과 같은 수준이고, orch 밖에서 같은 사용자로 도는 프로그램은 읽을 수 있다. 저장 강화는 [보관 문서 B5](docs/archive/SECURITY_BACKLOG_FUTURE.md#b5) |
 | **X29** | R1 작업자는 자기 작업 디렉터리, 작업별 HOME, TMP, 도구 경로만 다시 연다(§7.1 R1 줄) | 작업자가 테스트를 직접 돌리려면 프로젝트 환경(설치된 패키지)이 필요하다(`U48`) | 관리 프로그램이 저장소 밖 orch 캐시 루트에 만든 환경 캐시 항목을 R1에도 읽기 전용 권한으로 연다. 항목은 한 번 만들면 바꾸지 않는다(패키지 변경은 새 항목). 복사 모드로 만들어 패키지 관리자 캐시와 하드링크를 나누지 않는다. (2026-12-09 격리 결정으로 R1의 OS 쓰기 범위 제한은 없앴다. 같은 계정이라 권한 비트는 막는 장치가 아니고, 작업 폴더 밖 쓰기는 관리 프로그램이 정본 저장소 무결성을 대조해 잡아내며 어긋나면 병합 큐를 멈춘다.) 공유 파일 무결성 점검 같은 강화는 [보관 문서 B6](docs/archive/SECURITY_BACKLOG_FUTURE.md#b6) |
@@ -4564,7 +4602,7 @@ Rust 판의 스키마와 이전은 `orch-store`가 맡고, 이전 폴더(`migrat
   - 출처가 정해진 글은 평문으로 두고 읽을 때 그 출처의 `DisplayText`로 만든다(`package_requests.reason`·`proof_artifacts.excerpt`는 작업자 글, `feedbacks.text`는 사람 글). 출처가 바뀔 수 있는 글(`form_label_json`, 설계안 본문과 질문)은 `DisplayText` JSON을 그대로 둔다
   - 덧붙이기만 하는 두 표는 쓰는 쪽이 줄을 넣는 트랜잭션에서 오래된 줄을 지운다. `quota_observations`는 관측 시각이 14일 지난 줄을 지우되 계정·창마다 가장 최근 줄 하나는 남긴다. 가장 긴 한도 창이 주간이라 14일이면 두 창의 소모 추세를 볼 수 있고, 리셋 전 하한 판단에는 마지막 관측이 있어야 한다. `duration_stats`는 (`stage`, `model_key`, `difficulty`)마다 최근 50줄만 남긴다. 예상 범위에는 최근 실행이 중요하고, 모델이나 기계가 바뀐 옛 기록은 범위를 흐린다
   - 값 하나를 통째로 바꾸는 상태는 새 표 없이 V1 `kv`에 둔다. 마지막 `DoctorReport`는 `doctor:last_report`, away·morning 브리핑의 마지막으로 본 시각은 `ux:last_seen_at`, `todo_dismiss`로 숨긴 참고 항목은 `todo:dismissed:<item_id>`(값은 숨긴 판 `{"version": n}`이라 새 판은 다시 보인다)다
-  - 빈 폴더 목표: `goals.repo_id`가 `NOT NULL` 외래 키(V1)이므로 `phase0_start`는 같은 트랜잭션에서 `repos` 행(앞으로 만들 `canonical_path`, `default_branch`는 `main`)을 먼저 넣고 목표를 넣는다. canonical 저장소는 화면 2 준비 단계(`canonical`)가 만든다. `REFUSED` 폴더는 어떤 행도 만들지 않는다
+  - 폴더 등록: `goals.repo_id`가 `NOT NULL` 외래 키(V1)이고 관리 프로그램 하나가 저장소 하나를 맡으므로, `repos` 행은 관리 프로그램을 띄우기 전에 `orch`가 넣는다(`manager/install.rs`). 이때 비어 있는 bare canonical 저장소와 그 무결성 기준도 함께 만들고, 사용자 폴더는 읽기만 한다. canonical의 `main`은 화면 2 준비 단계(`canonical`)가 만든다. Git 저장소 안의 하위 폴더는 그 저장소 하나로 본다. `REFUSED` 폴더와 커밋이 없는 Git 저장소는 어떤 행도 만들지 않는다. 일반 폴더의 `folder_choice`는 `phase0_start`가 목표를 넣기 전에 실행한다: `git_init`은 폴더의 파일을 첫 커밋으로 담고(실패하면 `.git`을 지운다), `subdir`은 빈 `orch-project` 폴더를 만들어 그 폴더를 저장소로 삼는다
 - **스키마 5(2-beta), 품질 전략 신규 표:** `ArenaOutcome.question`의 자리와 `rule_firings`의 보존 기간은 V5에서 정한다.
   - `arenas(goal_id, card_id, attempt_ids_json, bundle_ids_json, rubric_json, judge_json, winner, decided_by, graft_json, graft_card_id, updated_at, PRIMARY KEY(goal_id, card_id))` — `U53` 2안 비교 한 번(`ArenaOutcome`, §27.14). `decided_by`는 `judge` | `human`이다. 질의 `arena{goal_id}`, `arena_pick`·`arena_drop_graft`의 되돌림 판단, 재시작 뒤 `arena_result` 항목의 원본이다
   - `lessons(id PRIMARY KEY, signature UNIQUE, source, occurrences, guard_kind, state, summary_json, draft_card_json, card_id, evidence_json, updated_at)` — id `N…`, `U50`. `signature`는 정규화한 실패 서명, `source`는 `recurrence` | `setup`(기존 저장소의 빠진 가드레일, `U49`), `guard_kind`는 `GuardKind` 값, `state`는 `suggested` | `accepted` | `dismissed`, `card_id`는 수락해 만든 `gardening` 카드다. 같은 서명이 두 번째로 나오면 `suggested`로 생기고, 무시하면 `dismissed`로 두고 `occurrences`를 0부터 다시 세어 3에 닿으면 다시 `suggested`다

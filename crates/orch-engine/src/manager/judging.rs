@@ -10,10 +10,11 @@ use sha2::{Digest, Sha256};
 use super::engine::{Engine, Error, LOCK, Result, event, key, state};
 use super::holds::{reset_answered, strike};
 use super::ports::{Review, WorkerFailure};
+use super::readiness::Place;
 use super::rules;
 use crate::acceptance::{self, PinError, PinInput};
 use crate::events::Level;
-use crate::gitops::{WIP_PREFIX, content_id};
+use crate::gitops::{EXEC_MODE, FILE_MODE, WIP_PREFIX, content_id};
 use crate::mergeq;
 use crate::model::{Card, CardKind, HoldKind};
 use crate::policy::control;
@@ -202,6 +203,89 @@ impl Engine<'_> {
         })
     }
 
+    /// Files of the change that no line rule read.
+    fn binaries(&self, t: &Target) -> Result<usize> {
+        let mut count = 0;
+        for change in self.git.changes::<&str>(&t.from, &t.tree, &[])? {
+            let regular = matches!(change.new_mode.as_str(), FILE_MODE | EXEC_MODE);
+            if let Some(blob) = change.new_blob.as_deref().filter(|_| regular) {
+                count += usize::from(self.git.blob_text(blob, 8000)?.binary);
+            }
+        }
+        Ok(count)
+    }
+
+    /// The rubric's "proved by the manager" line (§8.2, DN-25), for the exact change a
+    /// passed check recorded: nothing for a change no check ran on. Criteria and the full
+    /// test are named only when a local interpreter ran them.
+    fn proved_line(&self, c: &Card, a: &AttemptRow, t: &Target) -> Result<String> {
+        let (checked, flaky): (i64, i64) = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*), COALESCE(MAX(json_extract(report, '$.flaky')), 0)
+                 FROM check_results WHERE repo_id=? AND card_id=? AND attempt_id=?
+                 AND from_tree=? AND tree=? AND purpose='attempt'
+                 AND outcome IN ('pass', 'flaky')",
+                (&c.repo_id, &c.id, &a.id, &t.from, &t.tree),
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(|_| Error::Invalid("cannot read local check evidence"))?;
+        if checked == 0 {
+            return Ok(String::new());
+        }
+        let kind = c.spec.kind;
+        let binaries = self.binaries(t)?;
+        let unscanned = format!("binary files not scanned: {binaries}");
+        let mut rules = vec!["owns_paths scope"];
+        // Plan cards may change protected, hijack and test-config files (§9.3).
+        if kind == CardKind::Plan {
+            rules.push("control files unchanged");
+        } else {
+            rules.extend([
+                "control and protected files unchanged",
+                "no import-hijack files",
+            ]);
+        }
+        rules.push("no symlinks or submodules");
+        if matches!(kind, CardKind::Build | CardKind::Chore) {
+            rules.push("acceptance test paths unchanged");
+        }
+        if kind == CardKind::Build {
+            rules.push("no test files added or changed");
+        }
+        // The line rules read added text; a binary file has none.
+        rules.push("no secrets in known formats in added text");
+        if binaries > 0 {
+            rules.push(&unscanned);
+        }
+        if let Some(local) = self
+            .local
+            .filter(|l| l.place.as_ref().is_some_and(Place::is_local))
+        {
+            if !c.spec.done_criteria.is_empty() {
+                rules.push(if kind == CardKind::Test {
+                    "the new tests fail before the implementation"
+                } else {
+                    "acceptance criteria passed"
+                });
+            }
+            if kind != CardKind::Test && local.full_test.is_some() {
+                rules.push(if flaky > 0 {
+                    "tests passing on the base still pass (mixed results excluded), skips did not grow"
+                } else {
+                    "tests passing on the base still pass, skips did not grow"
+                });
+            }
+        }
+        let mut line = format!("\n- Proved by the manager: {}", rules.join(", "));
+        if flaky > 0 {
+            line.push_str(&format!(
+                "\n- {flaky} tests gave mixed results: they do not count as passed"
+            ));
+        }
+        Ok(line)
+    }
+
     fn review(&mut self, c: &Card, cards: &[Card], a: &AttemptRow, t: &Target) -> Result<bool> {
         let prior = work::verdicts_by_patch_id(self.conn, &c.id, &t.patch_id, Some(&t.cid))?;
         // A durable test PASS survives a lock timeout or a restart before the
@@ -277,12 +361,14 @@ impl Engine<'_> {
             return Ok(false);
         }
         let goal = read::get_goal(self.conn, &c.goal_id)?.ok_or(Error::Invalid("missing goal"))?;
+        // What the person confirmed, the same text the worker got (§8.2).
+        let brief = super::planning::goal_brief(self.conn, &goal)?;
         let summary = read::kv_get(self.conn, &key(c, "check_summary"))?;
         let summary = summary.as_ref().and_then(Value::as_str).unwrap_or_default();
         if self.local.is_some() {
             let peak =
                 crate::admission::prior_peak(&o.harness, c.spec.kind, Some(false), Some(false));
-            if !self.may_start_worker(peak)?
+            if !self.may_start_worker(peak, peak)?
                 || self.interrupted()
                 || crate::control::paused(self.conn)?
             {
@@ -292,6 +378,8 @@ impl Engine<'_> {
                 return Err(Error::Invalid("missing check summary"));
             }
         }
+        let summary = format!("{summary}{}", self.proved_line(c, a, t)?);
+        let summary = summary.as_str();
         // judge.py: the judge reads the applied default rubric, and the
         // verdict records which one (control/schema.py `rubric_version`).
         let rubric = super::applied::snapshot_of(self.conn)
@@ -311,7 +399,7 @@ impl Engine<'_> {
         let review = Review {
             git: self.git,
             card: c,
-            goal_prompt: &goal.prompt,
+            goal_prompt: &brief,
             attempt_id: &a.id,
             offering: o,
             from_tree: &t.from,
@@ -320,6 +408,7 @@ impl Engine<'_> {
             rubric: rubric.as_deref().unwrap_or_default(),
         };
         let started = std::time::Instant::now();
+        let before = crate::control::newest_event(self.conn)?;
         let (outcome, (findings, repro_tests), spend) =
             if let Some(judge) = self.live_judge.as_deref_mut() {
                 // The model call runs aside while the manager thread answers people.
@@ -334,20 +423,27 @@ impl Engine<'_> {
                     .ok_or(Error::Invalid("judge is not connected"))?;
                 (Ok(judge.judge(review)), Default::default(), None)
             };
-        // Judge runs have no attempt row. As in the reference's `_record_judge_run`, every
-        // run whose CLI was spawned (`jr.started`) has one ledger row, whatever happens next: the
-        // usage it reported, an answer that was then refused included, or 0 tokens when it
-        // never answered. A run refused before launch has none (`spend` is `None`).
+        // As in the reference's `_record_judge_run`, every run whose CLI was spawned
+        // (`jr.started`) has one ledger row, whatever happens next: the usage it reported, an
+        // answer that was then refused included, or 0 tokens when it never answered. A run
+        // refused before launch has none (`spend` is `None`). The row names the attempt it
+        // judged, which leads to the goal whose verify share it counts in (DESIGN.md §27.3).
+        // Its role tells it from the worker's own, so without that column it names none.
         if let Some(usage) = spend.as_ref().and_then(super::cli::Usage::ledger) {
+            let tagged = orch_store::user_version(self.conn)? >= 4;
             let row = work::LedgerRow {
-                attempt_id: None,
+                attempt_id: tagged.then_some(a.id.as_str()),
                 offering_id: &o.id,
                 usage,
                 duration_s: Some(started.elapsed().as_secs_f64()),
             };
             let now = self.now();
             write(self.conn, |tx| {
-                work::ledger_append(tx, &row, now).map(|_| ())
+                let ledger_id = work::ledger_append(tx, &row, now)?;
+                if tagged {
+                    let _ = orch_store::v4::set_ledger_role_tag(tx, ledger_id, Some("verify"))?;
+                }
+                Ok(())
             })?;
         }
         if self.local.is_some() {
@@ -356,6 +452,8 @@ impl Engine<'_> {
                 || !self.due(&c.id)
                 || !self.available(o)
                 || crate::control::paused(self.conn)?
+                // A person may have lifted the stop that ended this review.
+                || (outcome.is_err() && crate::control::full_stop_since(self.conn, before)?)
             {
                 return Ok(false);
             }

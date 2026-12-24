@@ -128,6 +128,28 @@ pub fn has_full_stop(conn: &Connection) -> Result<bool, StoreError> {
     Ok(read::active_stops(conn)?.iter().any(|s| s.scope == "all"))
 }
 
+/// The number of the newest event, for [`full_stop_since`].
+///
+/// # Errors
+/// A database failure.
+pub fn newest_event(conn: &Connection) -> Result<i64, StoreError> {
+    Ok(conn.query_row("SELECT COALESCE(MAX(n), 0) FROM events", [], |r| r.get(0))?)
+}
+
+/// Whether a full stop was recorded after event `n`, lifted again or not. It ended every CLI
+/// that ran then, so such a call's failure says nothing about its route.
+///
+/// # Errors
+/// A database failure.
+pub fn full_stop_since(conn: &Connection, n: i64) -> Result<bool, StoreError> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM events WHERE n > ?1 AND kind = 'stopped' \
+         AND json_extract(subject_ids, '$.scope') = 'all')",
+        [n],
+        |r| r.get(0),
+    )?)
+}
+
 /// Pause: when not paused yet, set the key and record a `paused` event. Returns whether
 /// this call paused (the reference answers `{"paused": true}` either way).
 ///
@@ -200,6 +222,37 @@ impl Resumed {
     }
 }
 
+/// Let the cards whose attempt a stop ended go on from their snapshot and handoff (§11.2):
+/// all of them, or only `card`. One that a full stop or a stop of its own still covers stays.
+fn wake_stopped(tx: &Transaction<'_>, card: Option<&str>, now: f64) -> Result<(), ControlError> {
+    let stops = read::active_stops(tx)?;
+    if stops.iter().any(|s| s.scope == "all") {
+        return Ok(());
+    }
+    let mut query = tx
+        .prepare("SELECT id, goal_id, repo_id, lineage_id FROM cards WHERE state = 'stopped'")
+        .map_err(StoreError::from)?;
+    let names = ["card", "goal", "repo", "lineage"];
+    let cards = query
+        .query_map([], |row| {
+            let of = |(i, name): (usize, &str)| Ok((name.to_owned(), row.get(i)?));
+            names.into_iter().enumerate().map(of).collect()
+        })
+        .and_then(Iterator::collect::<Result<Vec<BTreeMap<String, String>>, _>>)
+        .map_err(StoreError::from)?;
+    for subjects in cards {
+        let id = subjects["card"].as_str();
+        let own = |s: &read::StopRow| s.scope == "card" && s.target.as_deref() == Some(id);
+        if card.is_some_and(|c| c != id) || stops.iter().any(own) {
+            continue;
+        }
+        orch_store::work::set_card_state(tx, id, "waiting", Some(&["stopped"]), now)?;
+        let payload = Map::from_iter([("state".to_owned(), json!("waiting"))]);
+        events::emit(tx, "card_state", Level::Info, &subjects, &payload, now)?;
+    }
+    Ok(())
+}
+
 /// Lift an active stop or queue pause (`ActionParams::Resume`, DESIGN.md §26.4, §27.5).
 ///
 /// - `scope = "all"`, `target = None`: clears any active full stop (`scope = "all"`) and any
@@ -231,6 +284,7 @@ pub fn resume(
             } else {
                 false
             };
+            wake_stopped(tx, None, now)?;
             if cleared_stops > 0 || cleared_pause {
                 let mut payload = Map::new();
                 payload.insert("cleared_stops".to_owned(), json!(cleared_stops));
@@ -259,6 +313,9 @@ pub fn resume(
                 return Err(ControlError::BadRequest("resume target must not be empty"));
             }
             let cleared_stops = store::clear_stop(tx, other, Some(t), now)?;
+            if other == StopScope::Card {
+                wake_stopped(tx, Some(t), now)?;
+            }
             if cleared_stops > 0 {
                 let mut payload = Map::new();
                 payload.insert("target".to_owned(), Value::String(t.to_owned()));
@@ -277,6 +334,18 @@ pub fn resume(
             })
         }
     }
+}
+
+/// Lift a lease-loss pause that interrupted no goal, once a screen is back: there is nothing
+/// a recovery banner could name. `false` when another pause or a full stop is in force.
+///
+/// # Errors
+/// As [`resume`].
+pub(crate) fn lift_lease_loss_pause(tx: &Transaction<'_>, now: f64) -> Result<bool, ControlError> {
+    if has_full_stop(tx)? || pause_reason(tx)?.as_deref() != Some(LEASE_LOST_PAUSE_REASON) {
+        return Ok(false);
+    }
+    resume(tx, "all", None, now).map(|r| r.cleared_pause)
 }
 
 /// Outcome of [`recovery_resume`] (`ActionParams::RecoveryResume`, DESIGN.md §26.6, §27.5).
@@ -1053,6 +1122,46 @@ mod tests {
             )
         })
         .unwrap();
+    }
+
+    #[test]
+    fn resume_wakes_the_cards_a_stop_ended_unless_another_stop_covers_them() {
+        let (_d, mut conn) = db();
+        conn.execute_batch(
+            "PRAGMA foreign_keys = OFF;
+             INSERT INTO cards (id, goal_id, repo_id, lineage_id, slug, kind, spec, state, created_at, updated_at)
+               VALUES ('C00001', 'G1', 'R1', 'L1', 'a', 'build', '{}', 'stopped', 1, 1),
+                      ('C00002', 'G1', 'R1', 'L2', 'b', 'build', '{}', 'stopped', 1, 1),
+                      ('C00003', 'G1', 'R1', 'L3', 'c', 'build', '{}', 'held', 1, 1);",
+        )
+        .unwrap();
+        let stop = |conn: &mut Connection, scope: &str, target: Option<&str>| {
+            orch_store::write(conn, |tx| {
+                store::add_stop(tx, StopScope::parse(scope).unwrap(), target, 2.0).map(|_| ())
+            })
+            .unwrap();
+        };
+        let lift = |conn: &mut Connection, scope: &str, target: Option<&str>| {
+            orch_store::write(conn, |tx| Ok(resume(tx, scope, target, 3.0).unwrap())).unwrap();
+            let mut states = conn.prepare("SELECT state FROM cards ORDER BY id").unwrap();
+            let states = states.query_map([], |r| r.get(0)).unwrap();
+            states.collect::<Result<Vec<String>, _>>().unwrap()
+        };
+        stop(&mut conn, "all", None);
+        stop(&mut conn, "card", Some("C00002"));
+        // The full stop still covers it.
+        assert_eq!(
+            lift(&mut conn, "card", Some("C00002")),
+            ["stopped", "stopped", "held"]
+        );
+        stop(&mut conn, "card", Some("C00002"));
+        assert_eq!(lift(&mut conn, "all", None), ["waiting", "stopped", "held"]);
+        assert_eq!(
+            lift(&mut conn, "card", Some("C00002")),
+            ["waiting", "waiting", "held"]
+        );
+        let woken = events(&conn).into_iter().filter(|e| e.0 == "card_state");
+        assert_eq!(woken.count(), 2);
     }
 
     #[test]

@@ -1,6 +1,8 @@
 use super::*;
 use crate::socket::{self, tests as fixture};
-use orch_contract::{ActionRequest, ActionStatus, EngineState, GoalPhase, StatusJson, TodoKind};
+use orch_contract::{
+    ActionRequest, ActionStatus, CONTRACT_VERSION, EngineState, GoalPhase, StatusJson, TodoKind,
+};
 use rustix::event::PollFlags;
 use serde_json::{Value, json};
 use std::{
@@ -278,7 +280,19 @@ fn live_status_uses_only_hello_and_snapshot_and_drops_display_fields() {
             "card_id":"C00001","goal_id":"G1","lineage_id":"L1","lineage_name":text,"title":text,
             "state":"held","kind":"build","playbook":"feature","milestone":null,"activity":null,
             "attempt_id":null,"attempt_mode":null,"route":null,"model":null,"place":null,
+            "elapsed_s":null,"hold":null,"hold_reason":text,"retry_at":5.5,
+            "stall":{"class":"environment","reason":"retry_at","blocked_by":null}
+        },{
+            "card_id":"C00002","goal_id":"G1","lineage_id":"L1","lineage_name":text,"title":text,
+            "state":"running","kind":"build","playbook":"feature","milestone":null,"activity":null,
+            "attempt_id":null,"attempt_mode":null,"route":null,"model":null,"place":null,
             "elapsed_s":null,"hold":null
+        },{
+            "card_id":"C00003","goal_id":"G1","lineage_id":"L2","lineage_name":text,"title":text,
+            "state":"ready","kind":"build","playbook":"feature","milestone":null,"activity":null,
+            "attempt_id":null,"attempt_mode":null,"route":null,"model":null,"place":null,
+            "elapsed_s":null,"hold":null,
+            "stall":{"class":"order","reason":"from_a_later_engine","blocked_by":"C00002"}
         }]);
         let mut todo = json!({"item_id":"unhold:L1","version":1,"kind":"unhold","urgency":"decide_now",
             "level":"warn","target":{"kind":"L","id":"L1"},"title":{"key":"todo.unhold.title"},
@@ -297,6 +311,61 @@ fn live_status_uses_only_hello_and_snapshot_and_drops_display_fields() {
     assert_eq!(data.goals[0].cards_merged, 52);
     assert_eq!(data.todo.len(), 2);
     assert_eq!(data.todo[1].item_id, "unhold:C00001");
+    // The reasons a screen reads from the card rows, for the cards that have one; a word this
+    // client does not know is passed on.
+    let raw: Value = serde_json::from_str(&output).unwrap();
+    assert_eq!(
+        raw["stalled"],
+        json!([
+            {"goal_id":"G1","card_id":"C00001","retry_at":5.5,
+             "stall":{"class":"environment","reason":"retry_at","blocked_by":null}},
+            {"goal_id":"G1","card_id":"C00003","retry_at":null,
+             "stall":{"class":"order","reason":"from_a_later_engine","blocked_by":"C00002"}}
+        ])
+    );
+}
+
+#[test]
+fn live_status_leaves_the_stalled_key_out_when_no_card_has_a_reason() {
+    let dir = installation();
+    let root = dir.path();
+    let report = serve(
+        root,
+        fixture::hello(),
+        |_| fixture::snapshot(),
+        || status(root),
+    )
+    .unwrap();
+    let raw: Value = serde_json::from_str(&report.to_json().unwrap().unwrap()).unwrap();
+    assert_eq!(raw.get("stalled"), None);
+}
+
+#[test]
+fn status_of_another_contract_version_has_no_stalled_key_and_names_that_version() {
+    // §27.4: such an engine sends no reasons, so the missing key does not say that no card is
+    // stuck. `contract_version` is the engine's, not the one this `orch` was built with.
+    let dir = installation();
+    let root = dir.path();
+    let major = CONTRACT_VERSION.split('.').next().unwrap();
+    let theirs = format!("{major}.99999");
+    let mut hello = fixture::hello();
+    hello["result"]["contract_version"] = json!(theirs);
+    hello["result"]["contract_match"] = json!(false);
+    let report = serve(
+        root,
+        hello,
+        |_| {
+            let mut v = fixture::snapshot();
+            v["result"]["contract_version"] = json!(theirs);
+            v
+        },
+        || status(root),
+    )
+    .unwrap();
+    assert_eq!(report.exit_code(), 0);
+    let raw: Value = serde_json::from_str(&report.to_json().unwrap().unwrap()).unwrap();
+    assert_eq!(raw["contract_version"], json!(theirs));
+    assert_eq!(raw.get("stalled"), None);
 }
 
 #[test]

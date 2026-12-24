@@ -7,22 +7,27 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use orch_store::write::kv_set;
 use orch_store::{Connection, read, work};
 
 use super::applied::{self, Config};
+use super::attempt::INFRA_LIMIT;
 use super::claim::{Claim, StopKind};
 use super::end_mark::EndMark;
 use super::engine::{CardCache, Engine, Error, Result};
+use super::live::{Live, Output};
 use super::places::Places;
+use super::planning::{self, Planner, Planning};
 use super::ports::{Clock, LiveJudge, Pump, WorkResult, WorkerFailure};
+use super::proofs::Proofs;
 use super::runtime::{self, PhaseContext, ReviewMode, Turn};
-use super::{backpressure, rules};
-use crate::admission::{MacPoint, Mode, Reservation, ShedCandidate, pick_victim, prior_peak};
+use super::{backpressure, holds, peaks, rules, stall};
+use crate::admission::{MacPoint, Mode, Reservation, ShedCandidate, pick_victim};
 use crate::criteria::DoneCriterion;
 use crate::gitops::Canonical;
 use crate::human::handler::{Board, Desk, Ticket};
 use crate::human::server::{HumanServer, PeerCheck, ServerOptions, Stopper, live_peer_check};
-use crate::model::{Card, CardKind, CardState, kind_str};
+use crate::model::{Card, CardKind, CardState, HoldKind, kind_str};
 use crate::peercheck::HumanCheck;
 use crate::phase0::folder::FolderGuard;
 use crate::router::Offering;
@@ -82,6 +87,12 @@ pub trait Pool {
         Vec::new()
     }
 
+    /// What the CLIs printed since the last call, by attempt and in order. A completion
+    /// [`Self::try_join`] gave has all of its output here at the next call.
+    fn heard(&mut self) -> Vec<(String, Output)> {
+        Vec::new()
+    }
+
     /// A person stopped all work (§11.2) or memory pressure shed this attempt (§17.5):
     /// end its worker process group now. The claim is already marked; the completion
     /// still arrives through [`Self::try_join`] and keeps the partial work for the
@@ -100,7 +111,10 @@ pub enum Step {
 struct Running {
     claim: Arc<Claim>,
     config: Config,
+    /// What admission set aside for it.
     peak: i64,
+    /// The most it was measured to take so far; 0 before the first measurement.
+    seen: i64,
 }
 
 // Only a collectable pre-dispatch baseline can be shared by waiting
@@ -124,6 +138,8 @@ enum Readiness {
     Ran,
     /// The full test just ran on main and is no usable baseline, or main moved meanwhile.
     Unusable,
+    /// A full stop ended the run of the full test, which therefore says nothing about main.
+    Stopped,
 }
 
 // Persist the human request before recovery or completion processing. Keep
@@ -150,6 +166,9 @@ fn record_stop(paths: &StatePaths, conn: &mut Connection, now: f64) -> Result<bo
 /// ordinary ticks so a persistent source-repo block (e.g. checked-out/dirty/diverged branch)
 /// does not spawn git on every step.
 const UNDO_LANDING_RETRY_INTERVAL: f64 = 10.0;
+
+/// Seconds a foreground manager without a screen or anything to do stays (§26.7).
+const UNWATCHED_END: f64 = 60.0;
 
 /// The guard of undo recovery before the human socket is bound: the state root, as the human
 /// board's own guard holds it, so recovery runs no git in a source repository inside it.
@@ -182,11 +201,18 @@ pub struct Resident<'a, P> {
     baseline: Option<Baseline>,
     baseline_retry: Option<f64>,
     binding_retry: BTreeMap<String, f64>,
-    stopping: bool,
+    /// It ends for good: asked to by the program, or after an error a step cannot recover from.
+    ending: bool,
+    /// A person's full stop stands. It ends the manager too, unless the person lifts it first.
+    full_stop: bool,
     /// Foreground lease loss was observed, but durably recording `paused` in SQLite failed.
     /// While set, dispatch stays blocked and subsequent `sync_lease` calls retry the pause
     /// write before advancing `facts.lease` to `LeaseState::Lost`.
     lease_loss_pause_pending: bool,
+    /// Since when no screen was there and nothing went on ([`Self::end_unwatched`]).
+    unwatched_since: Option<f64>,
+    /// That was long enough to end the manager, unless a person comes back first.
+    unwatched: bool,
     /// Earliest timestamp to retry a blocked `undo_goal_pending` landing-branch sync on ticks.
     undo_landing_retry_after: Option<f64>,
     /// What undo recovery checks the person's source repository against before it runs git
@@ -199,6 +225,11 @@ pub struct Resident<'a, P> {
     /// The process group of each running attempt whose worker reported one.
     pgids: BTreeMap<String, i64>,
     groups: Groups,
+    /// Screens 0 to 3, once [`Resident::with_planner`] connected a planner. Its thread is
+    /// joined before the lock goes.
+    planning: Planning,
+    proofs: Proofs,
+    live: Live,
     _lock: ManagerLock,
 }
 
@@ -264,6 +295,8 @@ impl Drop for Member {
 
 /// A resident's human socket: the server thread and the manager thread's end of its inbox.
 struct Humans {
+    /// When the socket opened: a screen is expected within a lease's time.
+    since: Instant,
     desk: Desk,
     facts: EngineFacts,
     stopper: Stopper,
@@ -291,6 +324,8 @@ struct Answering<'b> {
     facts: &'b EngineFacts,
     clock: &'b dyn Clock,
     running: i64,
+    /// The lease the feed shows.
+    lease: orch_contract::LeaseState,
 }
 
 impl Pump for Answering<'_> {
@@ -303,6 +338,19 @@ impl Pump for Answering<'_> {
     }
 
     fn serve(&mut self, conn: &mut Connection, wait: Duration) {
+        // A screen renews its lease only once the feed shows it, and this step can take longer
+        // than a lease lasts. The pause for a lost one is recorded after the step.
+        let lease = self.desk.board().lease_state();
+        if lease != self.lease && lease != orch_contract::LeaseState::NotUsed {
+            let facts = EngineFacts {
+                lease,
+                ..self.facts.clone()
+            };
+            let now = self.clock.now();
+            if self.desk.board().publish(conn, &facts, now).is_ok() {
+                self.lease = lease;
+            }
+        }
         if let Some(ticket) = self.desk.next(wait) {
             let now = self.clock.now();
             reply(self.desk, self.facts, conn, ticket, self.running, now);
@@ -335,6 +383,9 @@ fn pause_on_foreground_lease_loss(
 /// Answer one action on the manager thread ([`crate::human::handler::Board::answer`]): the
 /// feed shows what
 /// it did before the answer goes out.
+///
+/// A full stop that this lifts takes its request file along: read again while the stopped
+/// workers end, the file would record the stop a second time.
 fn reply(
     desk: &Desk,
     facts: &EngineFacts,
@@ -343,7 +394,22 @@ fn reply(
     running: i64,
     now: f64,
 ) {
+    let stopped = |conn: &Connection| crate::control::has_full_stop(conn).unwrap_or(false);
+    let was_stopped = stopped(conn);
+    // A stop pressed meanwhile leaves its file after this, or has its ticket waiting.
+    let file = was_stopped.then(|| desk.board().stop_file());
     ticket.answer(|req| desk.board().answer(conn, facts, req, running, now));
+    if let Some(path) = file.as_ref().and_then(|f| f.as_ref())
+        && !stopped(conn)
+    {
+        remove_stop_request(path);
+    }
+}
+
+fn remove_stop_request(path: &Path) {
+    if path.symlink_metadata().is_ok_and(|m| m.is_file()) {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 impl<'a, P: Pool> Resident<'a, P> {
@@ -364,7 +430,7 @@ impl<'a, P: Pool> Resident<'a, P> {
             return Err(Error::Invalid("an absolute Python executable is required"));
         }
         let (lock, mut conn) = runtime::lock_state(paths)?;
-        let stopping = record_stop(paths, &mut conn, clock.now())?;
+        let full_stop = record_stop(paths, &mut conn, clock.now())?;
         let git = Arc::new(runtime::registered(paths, &conn, repo)?);
         if work::get_committing(&conn, None)?
             .iter()
@@ -450,15 +516,29 @@ impl<'a, P: Pool> Resident<'a, P> {
             baseline: None,
             baseline_retry: None,
             binding_retry: BTreeMap::new(),
-            stopping,
+            ending: false,
+            full_stop,
             lease_loss_pause_pending: false,
+            unwatched_since: None,
+            unwatched: false,
             undo_landing_retry_after,
             source_guard,
             humans: None,
             pgids: BTreeMap::new(),
             groups: Groups::default(),
+            planning: Planning::default(),
+            proofs: Proofs::default(),
+            live: Live::default(),
             _lock: lock,
         })
+    }
+
+    /// Let the manager take new goals through screens 0 to 3 by itself (§25.1-§25.4), with
+    /// `planner` for the model calls.
+    #[must_use]
+    pub fn with_planner(mut self, planner: Box<dyn Planner>) -> Self {
+        self.planning.connect(planner);
+        self
     }
 
     /// The running workers' process groups, kept current after each step.
@@ -519,6 +599,21 @@ impl<'a, P: Pool> Resident<'a, P> {
         self.serve(opts, board)
     }
 
+    /// Make and keep the report of `orch doctor` (§22.4) for what was `found` on the machine,
+    /// as [`super::install::doctor`] does without a manager.
+    ///
+    /// # Errors
+    /// A database failure.
+    pub fn record_doctor(
+        &mut self,
+        found: crate::uxview::doctor::DoctorInputs,
+        home: Option<&Path>,
+    ) -> Result<()> {
+        let now = self.clock.now();
+        super::install::record_doctor(&mut self.conn, found, home, now)?;
+        Ok(())
+    }
+
     /// Return the live [`PeekStore`] attached to the human socket board, if serving.
     #[must_use]
     pub fn peek_store(&self) -> Option<Arc<Mutex<PeekStore>>> {
@@ -533,11 +628,16 @@ impl<'a, P: Pool> Resident<'a, P> {
     }
 
     fn serve(&mut self, opts: ServerOptions, board: Board) -> Result<()> {
-        let board = board.with_state_root(self.paths.root.clone());
+        let board = board
+            .with_state_root(self.paths.root.clone())
+            .with_repo(&self.repo);
         self.source_guard = board.folder_guard().clone();
         let now = self.clock.now();
         let (handler, desk) = Desk::pair_with(self.paths.stop_request(), epoch_now, board);
-        let facts = EngineFacts::new(format!("run-{}-{now:.0}", std::process::id()), now);
+        let mut facts = EngineFacts::new(format!("run-{}-{now:.0}", std::process::id()), now);
+        if !held_back(&self.conn) {
+            facts.restarted_goals = under_way(&self.conn, &self.repo)?;
+        }
         desk.board()
             .publish(&self.conn, &facts, now)
             .map_err(|_| Error::Invalid("cannot read the human feed"))?;
@@ -549,6 +649,7 @@ impl<'a, P: Pool> Resident<'a, P> {
             .spawn(move || server.serve())
             .map_err(|_| Error::Invalid("cannot start the human socket"))?;
         self.humans = Some(Humans {
+            since: Instant::now(),
             desk,
             facts,
             stopper,
@@ -629,6 +730,47 @@ impl<'a, P: Pool> Resident<'a, P> {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn planning_busy(&self) -> bool {
+        self.planning.busy()
+    }
+
+    /// Collect the finished planning call and, when `go_on`, take goals in screens 0 to 3 a
+    /// step further.
+    fn plan(&mut self, go_on: bool) -> Result<bool> {
+        let facts = self.humans.as_ref().map(|h| &h.facts);
+        let cx = planning::Context {
+            git: &self.git,
+            paths: &self.paths,
+            repo: &self.repo,
+            python: &self.python,
+            guard: &self.source_guard,
+            clock: self.clock,
+            watched: facts.is_some_and(|f| f.lease == orch_contract::LeaseState::Held),
+            facts,
+        };
+        let mut changed = self.planning.collect(&mut self.conn, &cx)?;
+        if go_on {
+            changed |= self.planning.advance(&mut self.conn, &cx)?;
+        }
+        Ok(changed)
+    }
+
+    /// Store the finished milestone proofs and, when `go_on`, start the next.
+    fn prove(&mut self, go_on: bool) -> Result<bool> {
+        let mut changed = self.proofs.collect(&mut self.conn, self.clock)?;
+        if go_on {
+            changed |= self.proofs.advance(
+                &mut self.conn,
+                &self.git,
+                &self.paths,
+                &self.repo,
+                self.clock,
+            )?;
+        }
+        Ok(changed)
+    }
+
     /// Observe foreground screen-lease expiry (`LeaseState::Lost` transition) and durably pause
     /// the queue for recovery (`RecoveryBanner`) before dispatching more work (DESIGN.md §27.6).
     fn sync_lease(&mut self) -> Result<bool> {
@@ -644,15 +786,52 @@ impl<'a, P: Pool> Resident<'a, P> {
         };
         let prev = humans.facts.lease;
         let run_mode = if humans.desk.board().control().is_some() {
-            crate::manager::apply::applied_config(&self.conn)
-                .map_or(humans.facts.modes.run_mode, |c| c.policy.run.mode)
+            crate::manager::apply::applied_config(&self.conn).map_or(
+                humans.facts.modes.run_mode,
+                |c| {
+                    humans.facts.quota_accounts = super::live::accounts(&c);
+                    c.policy.run.mode
+                },
+            )
         } else {
             humans.facts.modes.run_mode
+        };
+        // A lease lost while its rules were off pauses the work once they are in force.
+        let prev = if run_mode == orch_contract::RunMode::Foreground
+            && humans.facts.modes.run_mode != run_mode
+            && prev == orch_contract::LeaseState::Lost
+        {
+            orch_contract::LeaseState::NotUsed
+        } else {
+            prev
+        };
+        // The screens show the mode in force and send `exit_choice` by it.
+        humans.facts.modes.run_mode = run_mode;
+        // The terminal that started this manager can go before its screen takes the lease.
+        let next = if run_mode == orch_contract::RunMode::Foreground
+            && next == orch_contract::LeaseState::NotUsed
+            && humans.since.elapsed() >= crate::human::handler::LEASE_TTL
+        {
+            orch_contract::LeaseState::Lost
+        } else {
+            next
         };
         if run_mode != orch_contract::RunMode::Foreground || next == orch_contract::LeaseState::Held
         {
             self.lease_loss_pause_pending = false;
             humans.facts.lease = next;
+            // Goals that were under way wait for the screen to send `recovery_resume`.
+            if next == orch_contract::LeaseState::Held
+                && prev != next
+                && under_way(&self.conn, &self.repo)?.is_empty()
+            {
+                let now = self.clock.now();
+                return Ok(orch_store::write(&mut self.conn, |tx| {
+                    crate::control::lift_lease_loss_pause(tx, now).map_err(|_| {
+                        orch_store::StoreError::Invalid("cannot lift the lease-loss pause")
+                    })
+                })?);
+            }
             return Ok(false);
         }
         let needs_pause = self.lease_loss_pause_pending
@@ -666,16 +845,28 @@ impl<'a, P: Pool> Resident<'a, P> {
         } else {
             prev
         };
+        let now = self.clock.now();
         match pause_on_foreground_lease_loss(
             &mut self.conn,
             effective_prev,
             orch_contract::LeaseState::Lost,
             run_mode,
-            self.clock.now(),
+            now,
         ) {
             Ok(wrote) => {
                 self.lease_loss_pause_pending = false;
                 humans.facts.lease = orch_contract::LeaseState::Lost;
+                humans.facts.restarted_goals.clear();
+                if wrote && orch_store::user_version(&self.conn).unwrap_or(0) >= 4 {
+                    let since_at = (now - 86_400.0).max(0.0);
+                    let share_target = crate::manager::apply::verify_share_target(&self.conn);
+                    let _ = crate::uxview::briefing::generate_away_briefing(
+                        &mut self.conn,
+                        since_at,
+                        share_target,
+                        now,
+                    );
+                }
                 Ok(wrote)
             }
             Err(err) => {
@@ -692,6 +883,10 @@ impl<'a, P: Pool> Resident<'a, P> {
         let Some(humans) = self.humans.as_mut() else {
             return;
         };
+        // A person's own resume is no news about a restart.
+        if !humans.facts.restarted_goals.is_empty() && held_back(&self.conn) {
+            humans.facts.restarted_goals.clear();
+        }
         // A feed that cannot be read now is brought up to date after the next step.
         let _ = humans
             .desk
@@ -704,16 +899,50 @@ impl<'a, P: Pool> Resident<'a, P> {
         self.running.len()
     }
 
-    /// Stop admitting work and finish collecting already issued claims.
-    pub fn request_stop(&mut self) {
-        self.stopping = true;
+    /// A manager that a screen started ends by itself when no screen is there and nothing goes
+    /// on, for [`UNWATCHED_END`] seconds (§26.7). The next `orch` starts one that carries on.
+    fn end_unwatched(&mut self) -> Result<()> {
+        use orch_contract::{LeaseState, RunMode};
+        let left = self.humans.as_ref().is_some_and(|h| {
+            h.facts.modes.run_mode == RunMode::Foreground
+                && matches!(h.facts.lease, LeaseState::Lost | LeaseState::Released)
+        });
+        let quiet = left
+            && self.running.is_empty()
+            && !self.planning.busy()
+            && !self.proofs.busy()
+            && (crate::control::paused(&self.conn)? || !has_active_goal(&self.conn)?);
+        if !quiet {
+            self.unwatched_since = None;
+            self.unwatched = false;
+            return Ok(());
+        }
+        let now = self.clock.now();
+        let since = *self.unwatched_since.get_or_insert(now);
+        self.unwatched = now - since >= UNWATCHED_END;
+        Ok(())
     }
 
-    /// Whether the manager has stopped admitting work, after a stop request or an
-    /// error that [`Self::step`] does not recover from.
+    /// Stop admitting work and finish collecting already issued claims.
+    pub fn request_stop(&mut self) {
+        self.ending = true;
+    }
+
+    /// Whether the manager has stopped admitting work, after a stop request that still
+    /// stands, a minute without a screen or an error that [`Self::step`] does not recover from.
     #[must_use]
     pub fn stopping(&self) -> bool {
-        self.stopping
+        self.ending || self.full_stop || self.unwatched
+    }
+
+    /// Whether a person lifted the full stop this manager was about to end on, or came back
+    /// to a manager that nobody had watched.
+    fn lifted(&self) -> bool {
+        !self.ending
+            && !self.unwatched
+            && !runtime::pending_stop(&self.paths)
+            && read::active_stops(&self.conn)
+                .is_ok_and(|stops| stops.iter().all(|s| s.scope != "all"))
     }
 
     /// Collect every available completion and advance the next eligible card.
@@ -727,14 +956,31 @@ impl<'a, P: Pool> Resident<'a, P> {
     /// be drained.
     pub fn step(&mut self, judge: &mut dyn LiveJudge) -> Result<Step> {
         self.answer_waiting();
-        let result = self.tick(judge);
-        if result.as_ref().is_err_and(|e| !recoverable(e)) {
-            self.stopping = true;
+        if self.unwatched {
+            let _ = self.end_unwatched();
         }
+        let mut result = self.tick(judge);
+        if result.as_ref().is_err_and(|e| !recoverable(e)) {
+            self.ending = true;
+        }
+        if matches!(result, Ok(Step::Progress)) {
+            // Checks of finished cards go on while the queue is paused.
+            self.unwatched_since = None;
+        }
+        // Unknown now is asked again after the next step.
+        let _ = self.end_unwatched();
         self.share_groups();
         // Asked during the step: answered now, before an executable whose manager stopped
         // ends and takes the socket with it.
         self.answer_waiting();
+        if self.unwatched {
+            let _ = self.end_unwatched();
+        }
+        // The person who just heard that the stop is lifted keeps the manager.
+        if matches!(result, Ok(Step::Stopped)) && self.lifted() {
+            self.full_stop = false;
+            result = Ok(Step::Idle);
+        }
         self.publish();
         result
     }
@@ -750,16 +996,23 @@ impl<'a, P: Pool> Resident<'a, P> {
                 runtime::pending_stop(&self.paths),
             )
         };
-        let full_stop = stopped.as_ref().is_ok_and(|&s| s) || pending;
-        self.stopping |= full_stop;
-        if full_stop {
+        // A stop lifted while its workers still end lets the manager go on (§11.2).
+        self.full_stop = pending || *stopped.as_ref().unwrap_or(&self.full_stop);
+        if self.full_stop {
             // A full stop ends every worker before collecting completions, so an
             // attempt aborted on the stop file is finished as superseded/stopped
             // rather than counted as an infrastructure failure.
             self.mark_full_stop();
         }
         self.stop_scoped()?;
+        self.hear(now);
         let (mut changed, collect_stopped) = self.collect()?;
+        // A drift disable lasts as long as the CLI version it was seen with (§5). Before the
+        // stopping path, so that a drift just collected is noted with that version.
+        changed |= crate::hold_actions::follow_drift(&mut self.conn, &self.paths.root, now)?;
+        // A failed ref update stops the queue, which this process alone remembers.
+        let stopped_queue = self.delays.probe_after.map(|_| "merge_queue_stopped");
+        self.note_block(stall::merge_block_key(&self.repo), stopped_queue)?;
         self.record_groups()?;
         self.share_groups();
         for id in self.pool.initialized() {
@@ -770,13 +1023,15 @@ impl<'a, P: Pool> Resident<'a, P> {
         let stopped = stopped? || collect_stopped;
         write_heartbeat(&self.paths.heartbeat(), std::process::id(), now)
             .map_err(|_| Error::Invalid("cannot write manager heartbeat"))?;
-        if self.stopping {
-            return Ok(if self.running.is_empty() {
+        if self.stopping() {
+            self.planning.cancel();
+            self.proofs.cancel();
+            self.plan(false)?;
+            self.prove(false)?;
+            let idle = !self.planning.busy() && !self.proofs.busy();
+            return Ok(if self.running.is_empty() && idle {
                 if stopped {
-                    let path = self.paths.stop_request();
-                    if path.symlink_metadata().is_ok_and(|m| m.is_file()) {
-                        let _ = std::fs::remove_file(path);
-                    }
+                    remove_stop_request(&self.paths.stop_request());
                 }
                 Step::Stopped
             } else {
@@ -811,6 +1066,8 @@ impl<'a, P: Pool> Resident<'a, P> {
             changed |= wrote;
         }
         let paused = crate::control::paused(&self.conn)? || self.lease_loss_pause_pending;
+        changed |= self.plan(!paused)?;
+        changed |= self.prove(!paused)?;
         let mut engine = step_engine(
             &mut self.conn,
             &self.repo,
@@ -841,33 +1098,73 @@ impl<'a, P: Pool> Resident<'a, P> {
         let cards = by_creation(engine.cards()?);
         self.delays.later.retain(|_, deadline| *deadline > now);
         self.sample(now)?;
+        // One card's failure is reported after the others have had their turn.
+        let mut failed = None;
         // Local pytest and blind reviews are synchronous. Prioritize draining
         // parallel workers over blocking their completion on a long check.
         if self.running.is_empty() {
-            if self.resume(&cards, judge, paused)? {
-                return Ok(Step::Progress);
+            if self.resume(&cards, judge, paused, &mut failed)? {
+                return failed.map_or(Ok(Step::Progress), Err);
             }
-        } else if cards.iter().any(|c| {
-            matches!(
-                c.state,
-                CardState::Checking
-                    | CardState::RedCheck
-                    | CardState::Judging
-                    | CardState::Queued
-                    | CardState::Merging
-            ) && !self.delays.later.contains_key(&c.id)
-        }) {
-            // Finish the current batch before admitting more. A steady
-            // backlog must not prevent a completed card from being reviewed.
-            return Ok(if changed { Step::Progress } else { Step::Idle });
+        } else {
+            // Finish the current batch before admitting more. A steady backlog must not
+            // prevent a completed card from being reviewed. Only a card that resume()
+            // would act on counts: one it passes over would hold the workers to one.
+            for card in cards.iter() {
+                if self.due(card, paused)?.is_some() {
+                    return Ok(if changed { Step::Progress } else { Step::Idle });
+                }
+            }
         }
         if !paused && !runtime::pending_stop(&self.paths) && self.places.gate.may_decide(now) {
-            changed |= self.dispatch(&cards)?;
+            changed |= self.dispatch(&cards, &mut failed)?;
             // A worker that reported its group at its start is known before the next step.
             self.record_groups()?;
             self.share_groups();
         }
+        if let Some(error) = failed {
+            return Err(error);
+        }
         Ok(if changed { Step::Progress } else { Step::Idle })
+    }
+
+    /// Pass on what the workers printed: their timeline, their activity and the limits they
+    /// report. None of it is needed to go on, so a failure here never stops a step.
+    fn hear(&mut self, now: f64) {
+        let outputs = self.pool.heard();
+        let Some(humans) = &self.humans else {
+            return;
+        };
+        let board = humans.desk.board();
+        let peek = board.peek_store();
+        for (id, output) in outputs {
+            let Some(work) = self.running.get(&id).map(|r| r.claim.work()) else {
+                continue;
+            };
+            {
+                let mut peek = peek.lock().unwrap_or_else(PoisonError::into_inner);
+                for event in &output.events {
+                    peek.record_event(&id, output.at, event);
+                }
+                if !output.line.is_empty() {
+                    peek.record_raw_chunk(&id, &output.line);
+                    peek.record_raw_chunk(&id, "\n");
+                }
+            }
+            self.live.heard(&work.card.id, &id, &output);
+            for seen in self.live.limits(&work.offering.limit_owner, &output) {
+                let _ = crate::quota::record_observation(&mut self.conn, &seen);
+            }
+        }
+        let running: Vec<_> = self
+            .running
+            .iter()
+            .map(|(id, r)| (r.claim.work(), id))
+            .collect();
+        let pairs = running
+            .iter()
+            .map(|(w, id)| (w.card.id.as_str(), id.as_str()));
+        board.emit_events(self.live.changes(pairs, now), now);
     }
 
     fn record_groups(&mut self) -> Result<()> {
@@ -893,6 +1190,11 @@ impl<'a, P: Pool> Resident<'a, P> {
     // but its card is ready again and the attempt does not count.
     fn sample(&mut self, now: f64) -> Result<()> {
         let measured: BTreeMap<_, _> = self.pool.measurements().into_iter().collect();
+        for (id, bytes) in &measured {
+            if let Some(running) = self.running.get_mut(id) {
+                running.seen = running.seen.max(*bytes);
+            }
+        }
         let reservations = self
             .running
             .iter()
@@ -998,10 +1300,10 @@ impl<'a, P: Pool> Resident<'a, P> {
         while let Some(done) = self.pool.try_join() {
             // A stop file may arrive while draining completions; persist it and
             // mark every running claim before applying an abort as infra.
-            if !self.stopping && runtime::pending_stop(&self.paths) {
+            if !self.stopping() && runtime::pending_stop(&self.paths) {
                 match record_stop(&self.paths, &mut self.conn, self.clock.now()) {
                     Ok(true) => {
-                        self.stopping = true;
+                        self.full_stop = true;
                         recorded_stop = true;
                         self.mark_full_stop();
                     }
@@ -1011,11 +1313,14 @@ impl<'a, P: Pool> Resident<'a, P> {
                     }
                 }
             }
+            // Its last lines, before the screens' timeline of it closes.
+            self.hear(self.clock.now());
             // A completed earlier generation cannot consume a current claim.
             let Some(running) = self.running.remove(&done.attempt_id) else {
                 continue;
             };
             self.places.gate.record_ended(&done.attempt_id);
+            self.live.finish(&done.card_id);
             if let Some(humans) = &self.humans {
                 humans
                     .desk
@@ -1030,7 +1335,18 @@ impl<'a, P: Pool> Resident<'a, P> {
                 first_error.get_or_insert(Error::Invalid("worker completion identity mismatch"));
                 continue;
             }
-            match self.finish(&running, done.result) {
+            let ran_out = done.result.ran_out() && !running.claim.stop_requested();
+            let mut finished = self.finish(&running, done.result);
+            if finished.is_ok() && ran_out && running.seen > 0 {
+                finished = peaks::record(
+                    &mut self.conn,
+                    &job.offering.harness,
+                    job.card.spec.kind,
+                    running.seen,
+                    self.clock.now(),
+                );
+            }
+            match finished {
                 Ok(()) => changed = true,
                 Err(e) => {
                     first_error.get_or_insert(e);
@@ -1053,37 +1369,32 @@ impl<'a, P: Pool> Resident<'a, P> {
         .finish_claim(&running.claim, result)
     }
 
-    fn resume(&mut self, cards: &[Card], judge: &mut dyn LiveJudge, paused: bool) -> Result<bool> {
+    fn resume(
+        &mut self,
+        cards: &[Card],
+        judge: &mut dyn LiveJudge,
+        paused: bool,
+        failed: &mut Option<Error>,
+    ) -> Result<bool> {
         for card in cards {
-            let previous = match card.state {
-                CardState::Checking | CardState::RedCheck => Turn::Checking,
-                CardState::Judging if !paused => Turn::Judging,
-                CardState::Queued | CardState::Merging if !paused => Turn::Queued,
-                _ => continue,
-            };
-            if self.delays.later.contains_key(&card.id)
-                || (previous == Turn::Queued
-                    && self
-                        .delays
-                        .probe_after
-                        .is_some_and(|at| self.clock.now() < at))
-                || !self.eligible(card)?
-            {
+            let Some(previous) = self.due(card, paused)? else {
                 continue;
-            }
+            };
             let attempt = read::list_attempts_for_card(&self.conn, &card.id)?
                 .pop()
                 .ok_or(Error::Invalid("missing saved worker attempt"))?;
             let config = applied::routes(&self.conn, kind_str(card.spec.kind))?;
-            self.places.set_mode(config.mode);
+            self.places.follow(&config);
             runtime::validate_environment(&self.conn, &self.git, card, &config)?;
             let mut answering = self.humans.as_ref().map(|h| Answering {
                 desk: &h.desk,
                 facts: &h.facts,
                 clock: self.clock,
                 running: 0,
+                lease: h.facts.lease,
             });
-            let turn = runtime::advance(
+            self.places.clear_blocked();
+            let advanced = runtime::advance(
                 PhaseContext {
                     paths: &self.paths,
                     conn: &mut self.conn,
@@ -1099,7 +1410,15 @@ impl<'a, P: Pool> Resident<'a, P> {
                     delays: &mut self.delays,
                     pump: answering.as_mut().map(|a| a as &mut dyn Pump),
                 }),
-            )?;
+            );
+            let Some(turn) = self.isolate(card, advanced, failed)? else {
+                continue;
+            };
+            // A verdict that admission refused leaves the card judging.
+            let refused = !self.places.blocked_reasons().is_empty()
+                && read::get_card(&self.conn, &card.id)?.is_some_and(|r| r.state == "judging");
+            self.note_card_block(&card.id, refused.then_some("admission"))?;
+            self.clear_step_errors(card)?;
             // Applied from the socket during this turn: the next step goes on with the new
             // policy, without the wait an unchanged turn gets.
             if !runtime::policy_current(&self.conn, &config.snapshot) {
@@ -1108,8 +1427,8 @@ impl<'a, P: Pool> Resident<'a, P> {
             if turn != previous && turn != Turn::Idle {
                 return Ok(true);
             }
-            // Unsupported criteria and temporary verifier failures leave the
-            // original result in place. Do not spin or starve independent work.
+            // Temporary verifier failures and unfinished checks leave the original
+            // result in place. Do not spin or starve independent work.
             let delay = if turn == Turn::Judging { 60.0 } else { 10.0 };
             self.delays
                 .later
@@ -1117,6 +1436,25 @@ impl<'a, P: Pool> Resident<'a, P> {
                 .or_insert(self.clock.now() + delay);
         }
         Ok(false)
+    }
+
+    /// The turn [`Self::resume`] gives this card now. None for a card that is not in review,
+    /// waits out a delay, a backoff or the check of its merge queue, is stopped, or is
+    /// paused before its judge or merge.
+    fn due(&self, card: &Card, paused: bool) -> Result<Option<Turn>> {
+        let turn = match card.state {
+            CardState::Checking | CardState::RedCheck => Turn::Checking,
+            CardState::Judging if !paused => Turn::Judging,
+            CardState::Queued | CardState::Merging if !paused => Turn::Queued,
+            _ => return Ok(None),
+        };
+        let waits = self.delays.later.contains_key(&card.id)
+            || (turn == Turn::Queued
+                && self
+                    .delays
+                    .probe_after
+                    .is_some_and(|at| self.clock.now() < at));
+        Ok((!waits && self.eligible(card)?).then_some(turn))
     }
 
     fn eligible(&self, c: &Card) -> Result<bool> {
@@ -1130,6 +1468,66 @@ impl<'a, P: Pool> Resident<'a, P> {
                 .is_none_or(|r| r.not_before <= self.clock.now()))
     }
 
+    /// Keep a git, pin, candidate or commit failure to the card it came from: the card
+    /// backs off and is held once it keeps failing, and the others go on. `None` for such
+    /// a failure, which is left in `failed` for the step to report.
+    fn isolate<T>(
+        &mut self,
+        card: &Card,
+        result: Result<T>,
+        failed: &mut Option<Error>,
+    ) -> Result<Option<T>> {
+        match result {
+            Ok(value) => Ok(Some(value)),
+            Err(error) if recoverable(&error) => {
+                self.card_failed(card, &step_errors(card), &error)?;
+                failed.get_or_insert(error);
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// The step that had failed for this card went through. Only that step may say so: a
+    /// question asked before it, or a claim that started nothing, touched none of it.
+    fn clear_step_errors(&mut self, card: &Card) -> Result<()> {
+        let streak = step_errors(card);
+        if read::kv_get(&self.conn, &streak)?.is_some_and(|n| n != 0) {
+            orch_store::write(&mut self.conn, |tx| {
+                kv_set(tx, &streak, &serde_json::json!(0), self.clock.now())
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Back off a card whose step failed, unless the step already held it or backed it off.
+    fn card_failed(&mut self, card: &Card, streak: &str, error: &Error) -> Result<()> {
+        let now = self.clock.now();
+        let Some(row) = read::get_card(&self.conn, &card.id)? else {
+            return Ok(());
+        };
+        let mut retry = work::get_card_retry(&self.conn, &card.id)?.unwrap_or_default();
+        if matches!(row.state.as_str(), "held" | "merged" | "cancelled") || retry.not_before > now {
+            return Ok(());
+        }
+        let n = read::kv_get(&self.conn, streak)?
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0)
+            .min(u64::from(INFRA_LIMIT)) as u32
+            + 1;
+        orch_store::write(&mut self.conn, |tx| {
+            if n >= INFRA_LIMIT {
+                kv_set(tx, streak, &serde_json::json!(0), now)?;
+                let why = format!("failed {n} times in a row: {error}");
+                return holds::hold(tx, card, HoldKind::Infra, &why, None, None, now);
+            }
+            retry.not_before = now + 30.0 * f64::from(1u32 << (n - 1));
+            work::save_card_retry(tx, &card.id, &retry, now)?;
+            kv_set(tx, streak, &serde_json::json!(n), now)
+        })?;
+        Ok(())
+    }
+
     fn ready(&mut self, config: &Config) -> Result<Readiness> {
         // People are answered during the preflight and the baseline run. Workers may be
         // running: a stop answered now reaches them at the next step.
@@ -1138,6 +1536,7 @@ impl<'a, P: Pool> Resident<'a, P> {
             facts: &h.facts,
             clock: self.clock,
             running: self.running.len() as i64,
+            lease: h.facts.lease,
         });
         let (paths, python) = (&self.paths, &self.python);
         let runner = super::ports::aside(
@@ -1158,15 +1557,20 @@ impl<'a, P: Pool> Resident<'a, P> {
             return Ok(Readiness::Known);
         }
         let git = &self.git;
-        let usable = super::ports::aside(
+        let (usable, stopped) = super::ports::aside(
             answering.as_mut().map(|a| a as &mut dyn Pump),
             &mut self.conn,
             || {
-                runner
+                let usable = runner
                     .run(git, &input.tree, &input.full, true)
-                    .is_ok_and(|run| run.usable_baseline())
+                    .is_ok_and(|run| run.usable_baseline());
+                // Asked at once, before the stop can be lifted again.
+                (usable, !usable && runner.interrupted())
             },
         );
+        if stopped {
+            return Ok(Readiness::Stopped);
+        }
         if !usable || self.git.tree_of(crate::mergeq::MAIN_REF)? != input.tree {
             return Ok(Readiness::Unusable);
         }
@@ -1174,7 +1578,38 @@ impl<'a, P: Pool> Resident<'a, P> {
         Ok(Readiness::Ran)
     }
 
-    fn dispatch(&mut self, cards: &[Card]) -> Result<bool> {
+    /// Keep, or clear, why a ready card could not start when nothing else in the database
+    /// shows it ([`stall`]).
+    fn note_dispatch_block(&mut self, why: Option<&str>) -> Result<()> {
+        self.note_block(stall::dispatch_block_key(&self.repo), why)
+    }
+
+    /// As [`Self::note_dispatch_block`], for a cause that concerns this card alone.
+    fn note_card_block(&mut self, card: &str, why: Option<&str>) -> Result<()> {
+        self.note_block(stall::card_block_key(card), why)
+    }
+
+    fn note_block(&mut self, key: String, why: Option<&str>) -> Result<()> {
+        let noted = read::kv_get(&self.conn, &key)?;
+        if noted.as_ref().and_then(|v| v.as_str()) == why {
+            return Ok(());
+        }
+        let now = self.clock.now();
+        orch_store::write(&mut self.conn, |tx| {
+            kv_set(tx, &key, &serde_json::json!(why), now)
+        })?;
+        Ok(())
+    }
+
+    /// The result of a check before dispatch, a failure noted as the reason cards wait.
+    fn note_failed_check<T>(&mut self, result: Result<T>) -> Result<T> {
+        if result.is_err() {
+            self.note_dispatch_block(Some("environment_check_failed"))?;
+        }
+        result
+    }
+
+    fn dispatch(&mut self, cards: &[Card], failed: &mut Option<Error>) -> Result<bool> {
         let now = self.clock.now();
         if self.baseline_retry.is_some_and(|until| now < until) {
             return Ok(false);
@@ -1189,10 +1624,33 @@ impl<'a, P: Pool> Resident<'a, P> {
                 continue;
             }
             let mut config = applied::routes(&self.conn, kind_str(card.spec.kind))?;
+            // The policy's memory mode and number of workers reach the shed controller even
+            // while this card waits: the next step's measurement uses them.
+            self.places.follow(&config);
+            // As many run as the person set (§7.4): no other card starts before one ends, so
+            // none of the checks below is worth its time. [`stall`] tells why they wait.
+            if self.places.full(self.running.len()) {
+                // The one thing a refused admission would have done: free the disk that the
+                // workers still running need.
+                if self.places.low_disk() {
+                    step_engine(
+                        &mut self.conn,
+                        &self.repo,
+                        &self.git,
+                        &self.worktrees,
+                        Some(&config),
+                        &self.cards,
+                        self.clock,
+                    )
+                    .sweep_kept_worktrees(true)?;
+                }
+                return Ok(false);
+            }
             config
                 .workers
                 .retain(|o| !self.binding_retry.contains_key(&o.id));
             if config.workers.is_empty() {
+                self.note_card_block(&card.id, Some("worker_unavailable"))?;
                 continue;
             }
             let policy = config
@@ -1206,8 +1664,11 @@ impl<'a, P: Pool> Resident<'a, P> {
                 continue;
             }
             if !checked {
-                runtime::validate_environment(&self.conn, &self.git, card, &config)?;
-                let readiness = self.ready(&config)?;
+                let checked_environment =
+                    runtime::validate_environment(&self.conn, &self.git, card, &config);
+                self.note_failed_check(checked_environment)?;
+                let readiness = self.ready(&config);
+                let readiness = self.note_failed_check(readiness)?;
                 // Applied while the preflight or the baseline ran: nothing starts with the
                 // policy read before, and the next step checks again with the new one.
                 let current = runtime::policy_current(&self.conn, &config.snapshot);
@@ -1218,19 +1679,22 @@ impl<'a, P: Pool> Resident<'a, P> {
                 if readiness != Readiness::Known && current {
                     runtime::validate_environment(&self.conn, &self.git, card, &config)?;
                 }
+                // Neither a reason nor a delay: the run is tried again once the stop is lifted.
+                if readiness == Readiness::Stopped {
+                    return Ok(false);
+                }
                 if readiness == Readiness::Unusable {
                     self.baseline_retry = Some(self.clock.now() + 30.0);
+                    self.note_dispatch_block(Some("baseline_unusable"))?;
                     return Ok(false);
                 }
                 self.baseline_retry = None;
+                self.note_dispatch_block(None)?;
                 checked = true;
                 if !current {
                     return Ok(false);
                 }
             }
-            // The policy's memory mode reaches the shed controller even while this card
-            // waits: the next step's measurement uses it.
-            self.places.set_mode(config.mode);
             // Only a card that its claim would take to admission pays for the integrity
             // check and the measurement, which otherwise took most of a step whose Ready
             // cards wait on a busy lineage. The claim asks the same questions again after
@@ -1245,11 +1709,13 @@ impl<'a, P: Pool> Resident<'a, P> {
                 &self.cards,
                 self.clock,
             )
-            .may_claim(&self.git, &card.id)?;
-            if !may_start {
+            .may_claim(&self.git, &card.id);
+            if self.isolate(card, may_start, failed)? != Some(true) {
                 continue;
             }
-            runtime::validate_environment(&self.conn, &self.git, card, &config)?;
+            let checked_environment =
+                runtime::validate_environment(&self.conn, &self.git, card, &config);
+            self.note_failed_check(checked_environment)?;
             self.sample(self.clock.now())?;
             let mut engine = step_engine(
                 &mut self.conn,
@@ -1263,7 +1729,9 @@ impl<'a, P: Pool> Resident<'a, P> {
             engine.admission = Some(&mut self.places);
             let mut bound = None;
             let mut unavailable = None;
+            let mut asked = false;
             let claim = engine.claim_worker(&self.git, &card.id, |route| {
+                asked = true;
                 if runtime::pending_stop(&self.paths) {
                     return false;
                 }
@@ -1272,7 +1740,10 @@ impl<'a, P: Pool> Resident<'a, P> {
                     Err(failure) => unavailable = Some((failure, route.clone())),
                 }
                 bound.is_some() && !runtime::pending_stop(&self.paths)
-            })?;
+            });
+            let Some(claim) = self.isolate(card, claim, failed)? else {
+                continue;
+            };
             if let Some((failure, route)) = unavailable {
                 let now = self.clock.now();
                 let (reason, delay) = match failure {
@@ -1300,15 +1771,27 @@ impl<'a, P: Pool> Resident<'a, P> {
                     )
                 })?;
             }
-            let Some(claim) = claim else { continue };
+            if claim.is_some() {
+                self.clear_step_errors(card)?;
+            }
+            let Some(claim) = claim else {
+                if asked {
+                    self.note_card_block(&card.id, Some("worker_unavailable"))?;
+                } else if !self.places.blocked_reasons().is_empty() {
+                    self.note_card_block(&card.id, Some("admission"))?;
+                }
+                continue;
+            };
+            self.note_card_block(&card.id, None)?;
             let claim = Arc::new(claim);
             let job = claim.work();
             let id = job.attempt_id.to_owned();
-            let peak = prior_peak(&job.offering.harness, card.spec.kind, None, None);
+            let peak = peaks::expected(&self.conn, &job.offering.harness, card.spec.kind)?;
             let running = Running {
                 claim,
                 config,
                 peak,
+                seen: 0,
             };
             self.places.gate.record_admit(&id, self.clock.now());
             let seat = bound.ok_or(Error::Invalid("claim has no worker binding"))?;
@@ -1322,13 +1805,14 @@ impl<'a, P: Pool> Resident<'a, P> {
                             .lock()
                             .unwrap_or_else(PoisonError::into_inner)
                             .start_attempt(&id, &card.id, None);
+                        self.live.start(&card.id, &id, self.clock.now());
                     }
                     self.running.insert(id, running);
                 }
                 Err(WorkerFailure::Transient) if runtime::pending_stop(&self.paths) => {
                     self.places.gate.record_ended(&id);
                     if record_stop(&self.paths, &mut self.conn, self.clock.now())? {
-                        self.stopping = true;
+                        self.full_stop = true;
                         self.mark_full_stop();
                     }
                     running.claim.request_stop(StopKind::All);
@@ -1355,6 +1839,41 @@ fn by_creation(cards: Arc<[Card]>) -> Arc<[Card]> {
     let mut sorted = cards.to_vec();
     sorted.sort_by(order);
     sorted.into()
+}
+
+/// Whether a stop or a pause keeps the manager from going on by itself.
+fn held_back(conn: &Connection) -> bool {
+    crate::control::paused(conn).unwrap_or(true)
+        || read::active_stops(conn).map_or(true, |stops| stops.iter().any(|s| s.scope == "all"))
+}
+
+fn has_active_goal(conn: &Connection) -> std::result::Result<bool, orch_store::StoreError> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM goals WHERE state = 'active')",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
+/// The goals of `repo` that an earlier manager left between launch and their last merge.
+fn under_way(
+    conn: &Connection,
+    repo: &str,
+) -> std::result::Result<BTreeSet<String>, orch_store::StoreError> {
+    if orch_store::user_version(conn)? < 4 {
+        return Ok(BTreeSet::new());
+    }
+    let mut stmt = conn.prepare(
+        "SELECT id FROM goals WHERE repo_id = ?1 AND state = 'active' \
+         AND phase IN ('preparing', 'launching', 'running')",
+    )?;
+    let ids = stmt.query_map([repo], |r| r.get(0))?;
+    Ok(ids.collect::<std::result::Result<_, _>>()?)
+}
+
+/// The `kv` key counting a card's failed steps in a row.
+fn step_errors(card: &Card) -> String {
+    format!("card:{}:step_errors", card.id)
 }
 
 /// A tick failure that concerns one card's git work, which the next tick retries or has
@@ -1390,7 +1909,7 @@ fn step_engine<'a>(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::cell::Cell;
     use std::convert::Infallible;
     use std::fs;
@@ -1406,7 +1925,7 @@ mod tests {
     use crate::manager::{apply, local};
     use crate::mergeq::MAIN_REF;
 
-    type Test<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
+    pub(in crate::manager) type Test<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 
     struct At;
     impl Clock for At {
@@ -1417,7 +1936,7 @@ mod tests {
 
     /// No card ever starts or is reviewed, so nothing is bound, started or judged.
     #[derive(Default)]
-    struct Nothing {
+    pub(in crate::manager) struct Nothing {
         sampled: Cell<usize>,
     }
 
@@ -1508,7 +2027,7 @@ mod tests {
 
     /// A registered repo with one merged card in a done goal, in a file database so that
     /// another connection's commits show.
-    fn registered(root: &Path) -> Test<StatePaths> {
+    pub(in crate::manager) fn registered(root: &Path) -> Test<StatePaths> {
         let paths = StatePaths::new(root.canonicalize()?);
         fs::set_permissions(&paths.root, fs::Permissions::from_mode(0o700))?;
         for name in ["repos", "worktrees", "repos/R1.git"] {
@@ -1541,7 +2060,7 @@ mod tests {
         Ok(paths)
     }
 
-    fn apply_policy(db: &mut Connection, hosts: &str) -> Test {
+    pub(in crate::manager) fn apply_policy(db: &mut Connection, hosts: &str) -> Test {
         let policy = apply::tests::folder(hosts, apply::tests::ROUTES);
         let plan = apply::plan(db, policy.path())?;
         apply::apply(db, policy.path(), &plan.hash, 1.0)?;
@@ -2025,6 +2544,326 @@ mod tests {
         Ok(())
     }
 
+    /// U34: a goal the last manager left goes on by itself, and the screen says so. A pause
+    /// of a person is no restart to report.
+    #[test]
+    fn a_restart_names_the_goals_it_goes_on_with() -> Test {
+        let tmp = tempfile::tempdir()?;
+        let (paths, mut db) = startable(tmp.path())?;
+        orch_store::write(&mut db, |tx| {
+            orch_store::v4::set_goal_phase(tx, "G1", "running", 90.0)
+        })?;
+        let mut measure = roomy;
+        let mut resident = Resident::open(
+            &paths,
+            "R1",
+            Path::new("/usr/bin/python3"),
+            Seats::default(),
+            &mut measure,
+            &At,
+        )?;
+        resident.serve_humans(ServerOptions::new(Arc::new(|_| {
+            crate::human::server::PeerContext::new(
+                None,
+                crate::peercheck::PeerVerdict {
+                    level: crate::peercheck::PeerLevel::Operate,
+                    reasons: Vec::new(),
+                    agent: None,
+                },
+            )
+        })))?;
+        let facts = resident.humans.as_ref().ok_or("no screens")?.facts.clone();
+        let shown =
+            |db: &Connection| crate::uxview::snapshot(db, &facts, 100.0, &mut Default::default());
+        let snap = shown(&db)?;
+        let banner = snap.recovery.ok_or("no banner")?;
+        assert_eq!(
+            (banner.cause.as_str(), banner.goal_ids),
+            ("restart", vec!["G1".to_owned()])
+        );
+        assert!(
+            snap.goals
+                .iter()
+                .all(|g| g.interrupted == (g.goal_id == "G1"))
+        );
+        orch_store::write(&mut db, |tx| {
+            orch_store::write::kv_set(tx, "paused", &serde_json::json!({"since": 95.0}), 95.0)
+        })?;
+        assert_eq!(shown(&db)?.recovery, None);
+        // Once the person resumes, the restart is old news.
+        resident.publish();
+        let facts = &resident.humans.as_ref().ok_or("no screens")?.facts;
+        assert!(facts.restarted_goals.is_empty());
+        Ok(())
+    }
+
+    /// §26.7: with no screen, a manager whose queue is paused or that has no goal ends after a
+    /// minute. A lost screen's pause goes when one is back and no goal was interrupted.
+    #[test]
+    fn a_manager_no_screen_watches_ends_once_nothing_goes_on() -> Test {
+        use orch_contract::LeaseState::{Held, Lost, Released};
+        struct Later(Cell<f64>);
+        impl Clock for Later {
+            fn now(&self) -> f64 {
+                self.0.get()
+            }
+        }
+        let tmp = tempfile::tempdir()?;
+        let (paths, mut db) = startable(tmp.path())?;
+        orch_store::write(&mut db, |tx| {
+            orch_store::v4::set_goal_phase(tx, "G1", "intake", 90.0)
+        })?;
+        let clock = Later(Cell::new(100.0));
+        let mut measure = roomy;
+        let mut resident = Resident::open(
+            &paths,
+            "R1",
+            Path::new("/usr/bin/python3"),
+            Seats::default(),
+            &mut measure,
+            &clock,
+        )?;
+        resident.serve_humans(ServerOptions::new(Arc::new(|_| {
+            crate::human::server::PeerContext::new(
+                None,
+                crate::peercheck::PeerVerdict {
+                    level: crate::peercheck::PeerLevel::Operate,
+                    reasons: Vec::new(),
+                    agent: None,
+                },
+            )
+        })))?;
+        let ends = |resident: &mut Resident<'_, _>, lease| -> std::result::Result<bool, Error> {
+            resident.sync_lease_state(lease)?;
+            for wait in [0.0, 59.0, 2.0] {
+                clock.0.set(clock.0.get() + wait);
+                assert!(!resident.stopping());
+                resident.end_unwatched()?;
+            }
+            // The next one starts as a new manager would.
+            resident.unwatched_since = None;
+            Ok(std::mem::take(&mut resident.unwatched))
+        };
+        // G1 is active and goes on in the background; a lost screen pauses the queue.
+        assert!(!ends(&mut resident, Held)?);
+        assert!(!ends(&mut resident, Released)?);
+        assert!(ends(&mut resident, Lost)?);
+        assert!(crate::control::paused(&db)?);
+        // G1 was not under way, so no banner could ask to resume it.
+        assert!(!ends(&mut resident, Held)?);
+        assert!(!crate::control::paused(&db)?);
+        assert!(!ends(&mut resident, Released)?);
+        orch_store::write(&mut db, |tx| {
+            tx.execute("UPDATE goals SET state = 'done'", [])?;
+            Ok(())
+        })?;
+        assert!(ends(&mut resident, Released)?);
+
+        // No screen came at all: the same as a lost one, once a lease's time is over.
+        let humans = resident.humans.as_mut().ok_or("no screens")?;
+        humans.facts.lease = orch_contract::LeaseState::NotUsed;
+        resident.sync_lease()?;
+        assert!(!ends(&mut resident, orch_contract::LeaseState::NotUsed)?);
+        let humans = resident.humans.as_mut().ok_or("no screens")?;
+        humans.since = Instant::now()
+            .checked_sub(crate::human::handler::LEASE_TTL)
+            .ok_or("clock")?;
+        assert!(ends(&mut resident, orch_contract::LeaseState::NotUsed)?);
+
+        // A screen that came during a long step is shown before the step ends, so it renews.
+        let humans = resident.humans.as_ref().ok_or("no screens")?;
+        let board = humans.desk.board();
+        board.take_lease().map_err(|_| "the lease is free")?;
+        let mut answering = Answering {
+            desk: &humans.desk,
+            facts: &humans.facts,
+            clock: &clock,
+            running: 0,
+            lease: humans.facts.lease,
+        };
+        answering.begin(&mut db);
+        assert_eq!(board.shown_lease(), Some(Lost));
+        answering.serve(&mut db, Duration::ZERO);
+        assert_eq!(board.shown_lease(), Some(Held));
+
+        // A goal that was under way keeps the pause until the screen resumes it.
+        orch_store::write(&mut db, |tx| {
+            tx.execute("UPDATE goals SET state = 'active'", [])?;
+            orch_store::v4::set_goal_phase(tx, "G1", "running", 90.0)
+        })?;
+        assert!(ends(&mut resident, Lost)?);
+        resident.sync_lease_state(Held)?;
+        assert!(crate::control::paused(&db)?);
+        Ok(())
+    }
+
+    /// The minute is over, but the manager still answers until its next step: a person who
+    /// comes back by then keeps it.
+    #[test]
+    fn a_screen_that_comes_back_before_the_unwatched_end_keeps_the_manager() -> Test {
+        struct Later(Cell<f64>);
+        impl Clock for Later {
+            fn now(&self) -> f64 {
+                self.0.get()
+            }
+        }
+        for back in [false, true] {
+            let tmp = tempfile::tempdir()?;
+            let (paths, db) = startable(tmp.path())?;
+            db.execute("UPDATE goals SET state = 'done'", [])?;
+            let clock = Later(Cell::new(100.0));
+            let python = PathBuf::from("/usr/bin/python3");
+            let mut measure = roomy;
+            let mut resident = Resident::open(
+                &paths,
+                "R1",
+                &python,
+                Seats::default(),
+                &mut measure,
+                &clock,
+            )?;
+            resident.serve_humans(ServerOptions::new(Arc::new(|_| {
+                crate::human::server::PeerContext::new(
+                    None,
+                    crate::peercheck::PeerVerdict {
+                        level: crate::peercheck::PeerLevel::Operate,
+                        reasons: Vec::new(),
+                        agent: None,
+                    },
+                )
+            })))?;
+            // The terminal that started it went before its screen came.
+            resident.humans.as_mut().ok_or("no screens")?.since = Instant::now()
+                .checked_sub(crate::human::handler::LEASE_TTL)
+                .ok_or("clock")?;
+            for wait in [0.0, 61.0] {
+                assert!(!resident.stopping());
+                clock.0.set(clock.0.get() + wait);
+                assert_ne!(resident.step(&mut Nothing::default())?, Step::Stopped);
+            }
+            assert!(resident.stopping());
+            if back {
+                let humans = resident.humans.as_ref().ok_or("no screens")?;
+                let taken = humans.desk.board().take_lease();
+                taken.map_err(|_| "the lease is free")?;
+            }
+            let step = resident.step(&mut Nothing::default())?;
+            assert_eq!(step == Step::Stopped, !back, "{step:?}");
+            assert_eq!(resident.stopping(), !back);
+        }
+        Ok(())
+    }
+
+    /// §22.3: the lease rules are off in unattended mode. A screen that never came, or one that
+    /// went without an exit choice, pauses nothing there, so `orch status` (the live snapshot)
+    /// must not call the engine paused while work goes on.
+    #[test]
+    fn an_unattended_manager_without_a_screen_reads_as_running() -> Test {
+        let tmp = tempfile::tempdir()?;
+        let (paths, _db) = startable(tmp.path())?;
+        let python = PathBuf::from("/usr/bin/python3");
+        let mut measure = roomy;
+        let mut resident =
+            Resident::open(&paths, "R1", &python, Seats::default(), &mut measure, &At)?;
+        resident.serve_humans(ServerOptions::new(Arc::new(|_| {
+            crate::human::server::PeerContext::new(
+                None,
+                crate::peercheck::PeerVerdict {
+                    level: crate::peercheck::PeerLevel::Operate,
+                    reasons: Vec::new(),
+                    agent: None,
+                },
+            )
+        })))?;
+        resident.set_run_mode(orch_contract::RunMode::Unattended);
+        // No screen took the lease within a lease's time.
+        let humans = resident.humans.as_mut().ok_or("no screens")?;
+        humans.since = Instant::now()
+            .checked_sub(crate::human::handler::LEASE_TTL)
+            .ok_or("clock")?;
+        resident.sync_lease()?;
+        assert!(!crate::control::paused(&resident.conn)?);
+        let facts = &resident.humans.as_ref().ok_or("no screens")?.facts;
+        let snap = crate::uxview::snapshot(
+            &resident.conn,
+            facts,
+            200.0,
+            &mut crate::uxview::TodoVersions::new(),
+        )
+        .map_err(|_| Error::Invalid("snapshot"))?;
+        assert_eq!(snap.engine.paused_reason, None);
+        assert_eq!(snap.engine.state, orch_contract::EngineState::Running);
+        Ok(())
+    }
+
+    /// A lease lost in unattended mode stops nothing; once a person applies foreground mode,
+    /// the manager without a screen pauses as any foreground one does.
+    #[test]
+    fn a_lease_lost_unattended_pauses_only_once_foreground_is_applied() -> Test {
+        use orch_contract::LeaseState::{Held, Lost};
+        let tmp = tempfile::tempdir()?;
+        let (paths, mut db) = startable(tmp.path())?;
+        let policy = apply::tests::folder("[hosts.mac]\nkind = 'mac'\n", apply::tests::ROUTES);
+        let set_mode = |db: &mut Connection, mode: &str, now: f64| -> Test {
+            fs::write(
+                policy.path().join("policy.toml"),
+                format!("[run]\nmode = \"{mode}\"\n"),
+            )?;
+            let plan = apply::plan(db, policy.path())?;
+            apply::apply(db, policy.path(), &plan.hash, now)?;
+            Ok(())
+        };
+        set_mode(&mut db, "unattended", 2.0)?;
+        let python = PathBuf::from("/usr/bin/python3");
+        let mut measure = roomy;
+        let mut resident =
+            Resident::open(&paths, "R1", &python, Seats::default(), &mut measure, &At)?;
+        resident.serve_humans_with_control(
+            ServerOptions::new(Arc::new(|_| {
+                crate::human::server::PeerContext::new(
+                    None,
+                    crate::peercheck::PeerVerdict {
+                        level: crate::peercheck::PeerLevel::Operate,
+                        reasons: Vec::new(),
+                        agent: None,
+                    },
+                )
+            })),
+            policy.path().to_owned(),
+            None,
+        )?;
+        let shown = |resident: &Resident<'_, Seats>| -> std::result::Result<_, Error> {
+            let facts = &resident
+                .humans
+                .as_ref()
+                .ok_or(Error::Invalid("screens"))?
+                .facts;
+            let mut versions = crate::uxview::TodoVersions::new();
+            let snap = crate::uxview::snapshot(&resident.conn, facts, 200.0, &mut versions)
+                .map_err(|_| Error::Invalid("snapshot"))?;
+            Ok((snap.engine.state, snap.engine.paused_reason))
+        };
+        resident.sync_lease_state(Held)?;
+        resident.sync_lease_state(Lost)?;
+        assert!(!crate::control::paused(&db)?);
+        assert_eq!(
+            shown(&resident)?,
+            (orch_contract::EngineState::Running, None)
+        );
+
+        set_mode(&mut db, "foreground", 3.0)?;
+        assert!(resident.sync_lease_state(Lost)?);
+        assert!(crate::control::paused(&db)?);
+        assert_eq!(
+            shown(&resident)?,
+            (
+                orch_contract::EngineState::Paused,
+                Some("lease_lost".to_owned())
+            )
+        );
+        Ok(())
+    }
+
     #[test]
     fn serve_humans_wires_state_root_and_peek_store() -> Test {
         let tmp = tempfile::tempdir()?;
@@ -2059,6 +2898,49 @@ mod tests {
                     .iter()
                     .any(|l| l.text.contains("hello from resident worker")))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn the_away_briefing_after_a_lost_lease_keeps_the_applied_verify_share_target() -> Test {
+        for (share, target) in [(None, 0.7), (Some("0.57"), 0.57)] {
+            let tmp = tempfile::tempdir()?;
+            let (paths, mut db) = startable(tmp.path())?;
+            if let Some(share) = share {
+                let policy =
+                    apply::tests::folder("[hosts.mac]\nkind = 'mac'\n", apply::tests::ROUTES);
+                fs::write(
+                    policy.path().join("policy.toml"),
+                    format!("[quality]\nverify_share_target = {share}\n"),
+                )?;
+                let plan = apply::plan(&db, policy.path())?;
+                apply::apply(&mut db, policy.path(), &plan.hash, 2.0)?;
+            }
+            // A new hold gives the briefing something to tell.
+            card(&mut db, "C00003", "held", 2.0)?;
+            let python = PathBuf::from("/usr/bin/python3");
+            let mut measure = roomy;
+            let mut resident =
+                Resident::open(&paths, "R1", &python, Seats::default(), &mut measure, &At)?;
+            resident.serve_humans(ServerOptions::new(Arc::new(|_| {
+                crate::human::server::PeerContext::new(
+                    None,
+                    crate::peercheck::PeerVerdict {
+                        level: crate::peercheck::PeerLevel::Operate,
+                        reasons: Vec::new(),
+                        agent: None,
+                    },
+                )
+            })))?;
+            assert!(resident.sync_lease_state(orch_contract::LeaseState::Lost)?);
+            let payload: String =
+                resident
+                    .conn
+                    .query_row("SELECT payload_json FROM briefings", [], |r| r.get(0))?;
+            let payload: serde_json::Value = serde_json::from_str(&payload)?;
+            assert_eq!(payload["scope"], "away");
+            assert_eq!(payload["verify_share"]["target"], target);
+        }
         Ok(())
     }
 
@@ -2259,7 +3141,7 @@ mod tests {
         )?)
     }
 
-    struct StepClock(std::cell::Cell<f64>);
+    pub(in crate::manager) struct StepClock(pub(in crate::manager) std::cell::Cell<f64>);
 
     impl Clock for StepClock {
         fn now(&self) -> f64 {

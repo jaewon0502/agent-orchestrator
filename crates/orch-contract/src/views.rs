@@ -273,10 +273,14 @@ pub enum SettingKey {
     ParserEnabled,
     #[serde(rename = "parser.pins")]
     ParserPins,
+    /// How many workers may run at once: `"auto"` (as many as the measured memory, CPU and disk
+    /// allow) or a whole number from 1 up, an upper limit under the same protection.
+    #[serde(rename = "memory.max_workers")]
+    MemoryMaxWorkers,
 }
 
 impl SettingKey {
-    pub const ALL: [SettingKey; 18] = [
+    pub const ALL: [SettingKey; 19] = [
         SettingKey::ApprovalDefault,
         SettingKey::RunMode,
         SettingKey::HumanReservePct,
@@ -295,6 +299,7 @@ impl SettingKey {
         SettingKey::SkillsAutoScan,
         SettingKey::ParserEnabled,
         SettingKey::ParserPins,
+        SettingKey::MemoryMaxWorkers,
     ];
 
     /// The JSON value.
@@ -318,6 +323,7 @@ impl SettingKey {
             SettingKey::SkillsAutoScan => "skills.auto_scan",
             SettingKey::ParserEnabled => "parser.enabled",
             SettingKey::ParserPins => "parser.pins",
+            SettingKey::MemoryMaxWorkers => "memory.max_workers",
         }
     }
 }
@@ -879,7 +885,13 @@ pub struct AttemptBrief {
     #[serde(deserialize_with = "crate::json::nullable")]
     pub check_stage: Option<String>,
     /// Test node ids from the worker's test code: `origin = worker`.
+    /// At most [`AttemptBrief::FAILED_TESTS_MAX`] names, each of at most
+    /// [`AttemptBrief::FAILED_TEST_MAX_CHARS`].
     pub failed_tests: Vec<DisplayText>,
+    /// How many more tests failed than `failed_tests` names. `None` writes no key (§27.1): every
+    /// failed test is named, or the engine does not know which failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed_tests_left_out: Option<i64>,
     #[serde(deserialize_with = "crate::json::nullable")]
     pub verdict: Option<VerdictValue>,
     #[serde(deserialize_with = "crate::json::nullable")]
@@ -890,6 +902,13 @@ pub struct AttemptBrief {
     pub started_at: f64,
     pub duration_s: u64,
     pub mode: AttemptMode,
+}
+
+impl AttemptBrief {
+    /// The most names in `failed_tests`; `failed_tests_left_out` counts the rest.
+    pub const FAILED_TESTS_MAX: usize = 20;
+    /// The longest name in `failed_tests`, in characters.
+    pub const FAILED_TEST_MAX_CHARS: usize = 200;
 }
 
 /// DESIGN.md §27.10 `DiffFile`.

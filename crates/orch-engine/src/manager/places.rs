@@ -4,6 +4,7 @@
 use orch_store::write;
 use serde_json::json;
 
+use super::applied::Config;
 use super::engine::{Engine, Result, event};
 use crate::admission::{
     self, AdmissionGate, MAC_PERIOD_S, MacPoint, Mode, NEW_WORKER_PROCS, NO_BASELINE, Point,
@@ -17,6 +18,7 @@ pub struct Places<'a> {
     pub gate: AdmissionGate,
     pub mac_enabled: bool,
     pub vm_size: i64,
+    max_workers: Option<u32>,
     sampled_at: Option<f64>,
     point: Option<MacPoint>,
     state: Option<ShedState>,
@@ -34,6 +36,7 @@ impl<'a> Places<'a> {
             gate: AdmissionGate::new(),
             mac_enabled: true,
             vm_size: 0,
+            max_workers: None,
             sampled_at: None,
             point: None,
             state: None,
@@ -43,8 +46,42 @@ impl<'a> Places<'a> {
         }
     }
 
+    /// A place under the applied policy `config`.
+    pub(super) fn under(measure: &'a mut dyn FnMut() -> Option<MacPoint>, config: &Config) -> Self {
+        let mut places = Self::new(measure, config.mode);
+        places.follow(config);
+        places
+    }
+
+    /// Take the memory mode and the number of workers of the applied policy.
+    pub(super) fn follow(&mut self, config: &Config) {
+        self.set_mode(config.mode);
+        self.set_max_workers(config.max_workers);
+    }
+
     pub fn set_mode(&mut self, mode: Mode) {
         self.ctl.mode = mode;
+    }
+
+    /// The person's number of workers at once, `None` for as many as fit (§7.4). A number
+    /// takes the place of the forecast of what workers will grow into: up to it, a worker
+    /// starts while the memory measured now keeps the reserve and nothing else is short.
+    pub fn set_max_workers(&mut self, max: Option<u32>) {
+        self.max_workers = max;
+        self.ctl.forecast = max.is_none();
+    }
+
+    /// Whether the person's number of workers already run.
+    #[must_use]
+    pub fn full(&self, running: usize) -> bool {
+        self.max_workers.is_some_and(|max| running >= max as usize)
+    }
+
+    /// Whether the disk is short by the last measurement, with or without a worker to admit.
+    pub(super) fn low_disk(&self) -> bool {
+        self.state
+            .as_ref()
+            .is_some_and(|state| state.reasons.iter().any(|why| reason(why) == LOW_DISK))
     }
 
     #[must_use]
@@ -86,6 +123,11 @@ impl<'a> Places<'a> {
         &self.blocked
     }
 
+    /// Forget the last refusal, so that a refusal seen afterwards is a new one.
+    pub(super) fn clear_blocked(&mut self) {
+        self.blocked.clear();
+    }
+
     pub fn admit(&mut self, now: f64, reservations: &[Reservation], new_peak: i64) -> bool {
         self.blocked.clear();
         if !self.mac_enabled {
@@ -97,8 +139,15 @@ impl<'a> Places<'a> {
                     self.blocked.push("memory pressure");
                 }
             } else if self.gate.may_decide(now) {
+                // The gap after a shed (§17.5) keeps the sizes even under the person's number:
+                // without it the place fills again at the bare reserve and sheds again.
                 let held = admission::readmit_held_back(state, reservations, new_peak)
                     + admission::mac_vm_held_back(point, self.vm_size);
+                let (reservations, new_peak): (&[Reservation], i64) = if self.ctl.forecast {
+                    (reservations, new_peak)
+                } else {
+                    (&[], 0)
+                };
                 let decision = admission::decide_mac(
                     &self.ctl.mac_window(),
                     reservations,
@@ -155,14 +204,16 @@ impl<'a> Engine<'a> {
         self
     }
 
-    pub(super) fn may_start_worker(&mut self, peak: i64) -> Result<bool> {
+    /// Whether a worker expected to take `peak` may start now, or `alone` when no other one
+    /// runs.
+    pub(super) fn may_start_worker(&mut self, peak: i64, alone: i64) -> Result<bool> {
         let now = self.now();
         let limits: &mut dyn Admission = match (&mut self.places, &mut self.admission) {
             (Some(p), _) => p,
             (_, Some(p)) => *p,
             _ => return Ok(true),
         };
-        let (allowed, low_disk) = limits.check(self.conn, now, peak)?;
+        let (allowed, low_disk) = limits.check(self.conn, now, peak, alone)?;
         if low_disk {
             self.sweep_kept_worktrees(true)?;
         }
@@ -177,6 +228,7 @@ pub(super) trait Admission {
         conn: &mut orch_store::Connection,
         now: f64,
         peak: i64,
+        alone: i64,
     ) -> Result<(bool, bool)>;
 }
 
@@ -186,8 +238,10 @@ impl Admission for Places<'_> {
         conn: &mut orch_store::Connection,
         now: f64,
         peak: i64,
+        alone: i64,
     ) -> Result<(bool, bool)> {
         let reservations = std::mem::take(&mut self.reservations);
+        let peak = if reservations.is_empty() { alone } else { peak };
         let allowed = self.admit(now, &reservations, peak);
         self.reservations = reservations;
         if allowed {

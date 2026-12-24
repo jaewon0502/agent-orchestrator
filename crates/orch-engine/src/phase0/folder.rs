@@ -16,6 +16,7 @@
 use std::collections::{BTreeSet, VecDeque};
 use std::ffi::OsString;
 use std::fs;
+use std::os::unix::ffi::OsStringExt as _;
 use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
 use std::path::{Component, Path, PathBuf};
 use std::time::Instant;
@@ -770,6 +771,125 @@ fn is_partial_clone(dir: &Path) -> Option<bool> {
             .split(|&b| b == 0)
             .any(|entry| entry.ends_with(b"\ntrue")),
     )
+}
+
+/// The top of the work tree `dir` is in, for a folder [`inspect`] called a Git repository.
+pub(crate) fn toplevel(dir: &Path) -> Option<PathBuf> {
+    git_toplevel(dir)?.canonicalize().ok()
+}
+
+/// Whether the repository at `dir` has a commit on its branch `branch`.
+pub(crate) fn has_branch(dir: &Path, branch: &str) -> bool {
+    let commit = format!("refs/heads/{branch}^{{commit}}");
+    let args = ["rev-parse", "--verify", "--quiet", &commit];
+    git_lookup(dir, &args).flatten().is_some()
+}
+
+/// The person's own ignore file, which `git add` by them would follow: the last
+/// `core.excludesFile` of the global config files under `home`, else git's default place. The
+/// manager's git reads no global config, so it has to be named. `None` when a config file
+/// cannot be read.
+fn global_excludes(dir: &Path, home: &Path, xdg: Option<OsString>) -> Option<OsString> {
+    let xdg = xdg
+        .filter(|v| !v.is_empty())
+        .map_or_else(|| home.join(".config"), PathBuf::from)
+        .join("git");
+    let home_env = [("HOME", home.to_str()?)];
+    // git reads both, `~/.gitconfig` last.
+    for file in [home.join(".gitconfig"), xdg.join("config")] {
+        if !file.exists() {
+            continue;
+        }
+        let args = [
+            "config",
+            "-z",
+            "--includes",
+            "--type=path",
+            "--file",
+            file.to_str()?,
+            "--get",
+            "core.excludesFile",
+        ];
+        let opts = Opts {
+            limits: git::REF,
+            read_only: true,
+            config: &[],
+            env: &home_env,
+        };
+        match git::outcome(dir, &args, opts)? {
+            Ok(out) => {
+                let value = out.strip_suffix(b"\0").unwrap_or(&out);
+                return Some(OsString::from_vec(value.to_vec()));
+            }
+            Err(1) => {}
+            Err(_) => return None,
+        }
+    }
+    Some(xdg.join("ignore").into_os_string())
+}
+
+/// Make the plain folder `dir` a repository whose one commit on `main` holds its files (§25.1
+/// `git_init`), but not those that the ignore file of the person at `home` lists. `false` when
+/// git failed: the folder is then as it was.
+pub(crate) fn make_repository(dir: &Path, home: Option<&Path>) -> bool {
+    let dot_git = dir.join(".git");
+    if dot_git.symlink_metadata().is_ok() {
+        return false;
+    }
+    let excludes =
+        match home.map(|home| global_excludes(dir, home, std::env::var_os("XDG_CONFIG_HOME"))) {
+            None => None,
+            // Committing what the person keeps out of git (a `.env`) is worse than no commit.
+            Some(None) => return false,
+            Some(Some(file)) => match file.to_str() {
+                Some(file) => Some(format!("core.excludesFile={file}")),
+                None => return false,
+            },
+        };
+    let excludes: Vec<&str> = excludes.as_deref().into_iter().collect();
+    let opts = |limits, config| Opts {
+        limits,
+        read_only: false,
+        config,
+        env: SCREEN0_ENV,
+    };
+    let steps: [(&[&str], Opts<'_>); 3] = [
+        (
+            &["init", "-q", "--template=", "-b", "main"],
+            opts(git::PLUMBING, &[]),
+        ),
+        (&["add", "-A"], opts(git::WHOLE_REPO, &excludes)),
+        (
+            &["commit", "-q", "--allow-empty", "-m", "Start"],
+            opts(git::WHOLE_REPO, super::seed::SEED_IDENTITY),
+        ),
+    ];
+    let made = steps
+        .into_iter()
+        .all(|(args, opts)| git::run(dir, args, opts).is_some());
+    if !made {
+        let _ = fs::remove_dir_all(&dot_git);
+    }
+    made
+}
+
+/// Make a new empty folder in the plain folder `dir` for the project (§25.1 `subdir`).
+///
+/// # Errors
+/// It cannot be made, or every name is taken.
+pub(crate) fn make_subfolder(dir: &Path) -> std::io::Result<PathBuf> {
+    for n in 1..100 {
+        let name = match n {
+            1 => "orch-project".to_owned(),
+            n => format!("orch-project-{n}"),
+        };
+        match fs::create_dir(dir.join(&name)) {
+            Ok(()) => return Ok(dir.join(name)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::ErrorKind::AlreadyExists.into())
 }
 
 /// The Screen 0 dirty count of the work tree at `dir` ([`git_dirty_files`] under
@@ -1549,15 +1669,11 @@ mod tests {
     /// A program that appends its arguments to `marker`, then runs `then` (`exec cat` passes a
     /// filter's input through unchanged, so a git that runs it still answers).
     fn marker_program(dir: &Path, marker: &Path, then: &str) -> String {
-        use std::os::unix::fs::PermissionsExt;
-
         let path = dir.join("program.sh");
-        fs::write(
+        crate::test_program::install(
             &path,
-            format!("#!/bin/sh\necho \"$*\" >> '{}'\n{then}\n", marker.display()),
-        )
-        .unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            &format!("#!/bin/sh\necho \"$*\" >> '{}'\n{then}\n", marker.display()),
+        );
         path.to_str().unwrap().to_owned()
     }
 
@@ -2464,5 +2580,46 @@ mod tests {
             let info = inspect(repo.to_str().unwrap(), &guard);
             assert_eq!(info.kind, expected, "{name}: {info:?}");
         }
+    }
+
+    #[test]
+    fn the_first_commit_follows_the_persons_ignore_file_wherever_git_keeps_it() {
+        // (file under home, its text): how the person names or places the ignore file.
+        let cases: [(&str, &str, &str); 4] = [
+            (".gitconfig", "[core]\n\texcludesFile = ~/mine\n", "mine"),
+            (
+                ".config/git/config",
+                "[core]\n\texcludesFile = ~/mine\n",
+                "mine",
+            ),
+            (".gitconfig", "[user]\n\tname = x\n", ".config/git/ignore"),
+            ("unrelated", "", ".config/git/ignore"),
+        ];
+        for (config, text, ignore) in cases {
+            let tmp = tempfile::tempdir().unwrap();
+            let home = tmp.path().join("home");
+            let dir = tmp.path().join("project");
+            fs::create_dir_all(home.join(".config/git")).unwrap();
+            fs::create_dir(&dir).unwrap();
+            fs::write(home.join(config), text).unwrap();
+            fs::write(home.join(ignore), ".env\n").unwrap();
+            let found = global_excludes(&dir, &home, None).expect("readable");
+            assert_eq!(PathBuf::from(found), home.join(ignore), "{config}: {text}");
+        }
+    }
+
+    #[test]
+    fn a_global_config_git_cannot_read_makes_no_repository() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let dir = tmp.path().join("project");
+        fs::create_dir(&home).unwrap();
+        fs::create_dir(&dir).unwrap();
+        fs::write(home.join(".gitconfig"), "[core\n").unwrap();
+        fs::write(dir.join(".env"), "KEY=1\n").unwrap();
+        assert!(!make_repository(&dir, Some(&home)));
+        assert!(!dir.join(".git").exists());
+        fs::remove_file(home.join(".gitconfig")).unwrap();
+        assert!(make_repository(&dir, Some(&home)));
     }
 }

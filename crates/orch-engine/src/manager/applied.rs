@@ -54,6 +54,8 @@ pub(super) struct Config {
     pub verifiers: Vec<Offering>,
     pub all: Vec<Offering>,
     pub mode: Mode,
+    /// `[memory] max_workers`: the person's number, `None` for `"auto"` (§7.4).
+    pub max_workers: Option<u32>,
     pub snapshot: Snapshot,
 }
 
@@ -199,6 +201,7 @@ fn applied(conn: &Connection, role: &str, recent: &Recent) -> Option<Config> {
             MemoryMode::Max => Mode::Max,
             MemoryMode::Normal => Mode::Normal,
         },
+        max_workers: config.policy.memory.max_workers,
         snapshot,
     })
 }
@@ -289,6 +292,19 @@ mod tests {
                 &format!("[memory]\nmode = '{mode}'\n"),
             );
             assert_eq!(routes(&db, "test").ok().map(|c| c.mode), want, "{mode}");
+        }
+    }
+
+    #[test]
+    fn the_applied_number_of_workers_reaches_the_manager() {
+        let db = fixture();
+        for (text, want) in [("", None), ("'auto'", None), ("3", Some(3))] {
+            let policy = match text {
+                "" => String::new(),
+                value => format!("[memory]\nmax_workers = {value}\n"),
+            };
+            snapshot(&db, &routes_toml(), "", &policy);
+            assert_eq!(routes(&db, "test").unwrap().max_workers, want, "{text}");
         }
     }
 

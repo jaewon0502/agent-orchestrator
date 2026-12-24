@@ -8,12 +8,13 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use orch_adapter_codex::{
-    Cancel, CodexAdapter, Failure as Refusal, LaunchSpec, LoginLease, Report, Role, RunFailure,
-    Stop as CodexStop, Usage as Counts,
+    Cancel, CodexAdapter, Failure as Refusal, LaunchSpec, Limit, LiveTurn, LoginLease, Report,
+    Role, RunFailure, Stop as CodexStop, Usage as Counts,
 };
 use orch_engine::manager::cli::{
     Adapter, Failure, Request, Response, Usage, Workspace, workspace_for,
 };
+use orch_engine::manager::live::Output;
 use orch_engine::manager::ports::WorkerFailure;
 use orch_engine::router::Offering;
 
@@ -213,7 +214,15 @@ impl Codex {
             role,
             || start.elapsed(),
             |spec, lease, prompt, remaining| {
-                spec.run_reserved_controlled(lease, prompt, remaining, &cancel, stop, |pid| {
+                // Only a worker's lines go to its card. They are untrusted: `PeekStore`
+                // redacts and cleans them before a screen reads them.
+                let heard = &mut |line: &str, events| {
+                    if let (Some(group), Role::WorkspaceWrite) = (&self.group, role) {
+                        group.outbox().put(Output::now(line, events));
+                    }
+                };
+                let turn = LiveTurn { prompt, heard };
+                spec.run_reserved_live(lease, turn, remaining, &cancel, stop, |pid| {
                     // The leader leads its own group (process_group(0)), so its
                     // pid is the group id. Both guards drop before it is reaped.
                     // The adapter owns cancellation. Only the worker spawn after
@@ -231,6 +240,8 @@ impl Codex {
                     };
                     (observed, entered)
                 })
+                .inspect(|report| self.tell_limits(role, &report.limits))
+                .inspect_err(|failure| self.tell_limits(role, &failure.limits))
                 .map(|report| Report {
                     text: report.text.into_untrusted(),
                     usage: report.usage,
@@ -240,6 +251,16 @@ impl Codex {
                 })
             },
         )
+    }
+
+    /// Codex tells the account's limits once, with the turn's end (§27.3).
+    fn tell_limits(&self, role: Role, limits: &[Limit]) {
+        if let Some(group) = &self.group
+            && matches!(role, Role::WorkspaceWrite)
+            && !limits.is_empty()
+        {
+            group.outbox().put(limits_heard(limits));
+        }
     }
 
     fn run(
@@ -324,6 +345,25 @@ impl Adapter for Codex {
     }
 }
 
+/// The two windows of the plan by the names Claude Code gives them, any other by its length.
+fn limits_heard(limits: &[Limit]) -> Output {
+    Output::limits(
+        "codex",
+        limits.iter().map(|l| {
+            let window = match l.window_minutes {
+                300 => "five_hour".to_owned(),
+                10_080 => "seven_day".to_owned(),
+                minutes => format!("{minutes}m"),
+            };
+            (
+                window,
+                l.used_percent / 100.0,
+                l.resets_at.map(|t| t as f64),
+            )
+        }),
+    )
+}
+
 // Reasoning is part of output, and this CLI has no evidence of the serving model.
 // Each count must fit the ledger's columns, SQLite INTEGERs written as i64: a
 // larger one is no measurement of a real turn, and no row could hold it.
@@ -395,7 +435,6 @@ fn classify(err: RunFailure) -> Failure {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use orch_adapter_codex::Limit;
     use std::fs;
     use std::hash::{BuildHasher, RandomState};
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};

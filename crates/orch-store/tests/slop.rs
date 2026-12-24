@@ -163,9 +163,9 @@ fn judge_runs_are_a_separate_total_from_the_ledger() -> Result<(), StoreError> {
     use orch_store::work::{LedgerRow, Usage, ledger_append};
     let mut db = db()?;
     write(&mut db, |tx| {
-        let judge = |tokens_in, ts| {
+        let call = |tokens_in, ts, attempt_id, role: Option<&str>| {
             let row = LedgerRow {
-                attempt_id: None,
+                attempt_id,
                 offering_id: "judge",
                 usage: Usage {
                     tokens_in,
@@ -177,10 +177,14 @@ fn judge_runs_are_a_separate_total_from_the_ledger() -> Result<(), StoreError> {
                 },
                 duration_s: Some(3.0),
             };
-            ledger_append(tx, &row, ts)
+            let id = ledger_append(tx, &row, ts)?;
+            orch_store::v4::set_ledger_role_tag(tx, id, role)
         };
-        judge(100, 10.0)?;
-        judge(40, 50.0)?;
+        call(100, 10.0, None, None)?;
+        call(40, 50.0, Some("A1"), Some("verify"))?;
+        // A worker's turn and a planner's are no judge's.
+        call(1000, 50.0, Some("A1"), Some("build"))?;
+        call(1000, 50.0, None, Some("plan"))?;
         Ok(())
     })?;
     let all = report(&db, None)?;

@@ -21,7 +21,8 @@ use orch_contract::{
 use orch_store::{Connection, StoreError};
 
 use super::diff::{Unsent, diff};
-use super::{EngineFacts, SnapshotError, TodoVersions, day_start, snapshot};
+use super::{EngineFacts, SnapshotError, TodoVersions, day_start, explained};
+use crate::manager::stall;
 
 /// §27.6: the events the engine keeps for a screen catching up; one further behind resyncs.
 pub const RING: usize = 1_000;
@@ -82,6 +83,8 @@ pub struct Feed {
     ring: VecDeque<UxEvent>,
     seen: Seen,
     quota_deadline: Option<QuotaDeadline>,
+    /// When a card's reason changes with nothing written ([`stall::next_retry`]).
+    retry_deadline: Option<f64>,
     last_checked_at: f64,
     /// Ephemeral live banners emitted via [`Feed::emit`] (e.g. feedback receipts), kept separate
     /// from DB-derived banners such as unread briefings so DB updates still clear briefing banners.
@@ -117,7 +120,7 @@ impl Feed {
     /// # Errors
     /// A database failure or [`SnapshotError::TooLarge`].
     pub fn start(conn: &Connection, facts: &EngineFacts, now: f64) -> Result<Self, SnapshotError> {
-        Self::start_with(conn, facts, now, snapshot)
+        Self::start_with(conn, facts, now, explained)
     }
 
     fn start_with(
@@ -141,12 +144,14 @@ impl Feed {
         let mut current = build(conn, &first, now, &mut versions)?;
         prune_expired_banners(&mut current, now);
         let quota_deadline = next_quota_deadline(conn, facts, &current.limits, now)?;
+        let retry_deadline = stall::next_retry(conn, now)?;
         Ok(Self {
             current,
             versions,
             ring: VecDeque::new(),
             seen,
             quota_deadline,
+            retry_deadline,
             last_checked_at: now,
             live_banners: Vec::new(),
         })
@@ -189,12 +194,13 @@ impl Feed {
         now: f64,
     ) -> Result<usize, SnapshotError> {
         let seen = Seen::of(conn, facts, now)?;
-        if seen == self.seen && !self.quota_due(facts, now) {
+        let retry_due = self.retry_deadline.is_some_and(|at| now >= at);
+        if seen == self.seen && !self.quota_due(facts, now) && !retry_due {
             return Ok(0);
         }
         let mut facts_seq = facts.clone();
         facts_seq.seq = self.current.seq;
-        let mut next = snapshot(conn, &facts_seq, now, &mut self.versions)?;
+        let mut next = explained(conn, &facts_seq, now, &mut self.versions)?;
         self.live_banners
             .retain(|b| b.expires_at.is_none_or(|t| t > now));
         for banner in &self.live_banners {
@@ -202,7 +208,19 @@ impl Feed {
                 next.banners.push(banner.clone());
             }
         }
+        // The database holds no activity: the last one told stays while the attempt does.
+        for card in next.cards.iter_mut().filter(|c| c.attempt_id.is_some()) {
+            let shown = self
+                .current
+                .cards
+                .iter()
+                .find(|c| c.card_id == card.card_id);
+            card.activity = shown
+                .filter(|c| c.attempt_id == card.attempt_id)
+                .and_then(|c| c.activity.clone());
+        }
         let quota_deadline = next_quota_deadline(conn, facts, &next.limits, now)?;
+        let retry_deadline = stall::next_retry(conn, now)?;
         let bodies = diff(&self.current, &next);
         let mut seq = self.current.seq;
         let mut stamp = |body| {
@@ -220,6 +238,7 @@ impl Feed {
         };
         self.seen = seen;
         self.quota_deadline = quota_deadline;
+        self.retry_deadline = retry_deadline;
         self.last_checked_at = now;
         if events.is_empty() {
             return Ok(0);
@@ -423,6 +442,7 @@ fn resync(reason: &str) -> UxEventBody {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::uxview::snapshot;
     use orch_contract::Counters;
 
     fn base() -> Snapshot {

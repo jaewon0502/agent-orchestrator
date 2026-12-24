@@ -12,8 +12,13 @@ use std::{
 };
 use tempfile::{TempDir, tempdir};
 
+#[path = "process/plan.rs"]
+mod plan;
 #[path = "process/schema.rs"]
 mod schema;
+
+#[path = "process/live.rs"]
+mod live;
 
 /// Compile the synthetic CLI once per test binary.
 fn compiled_fake() -> &'static Path {

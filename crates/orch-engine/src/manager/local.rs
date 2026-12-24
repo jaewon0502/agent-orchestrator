@@ -32,7 +32,9 @@ const TAIL: usize = 8 * 1024;
 /// modules, so that a manager does not repeat the pytest runs every tick.
 type Probe = (Vec<String>, String);
 static PROBES: Mutex<BTreeMap<[u8; 32], Probe>> = Mutex::new(BTreeMap::new());
-const PROBE_CACHE_MAX: usize = 16;
+// A full cache is emptied. The tests of one process share it, each with an interpreter of
+// its own, so there it has to hold them all.
+const PROBE_CACHE_MAX: usize = if cfg!(test) { 1024 } else { 16 };
 /// The environment probe's stdout by interpreter path, with the paths that
 /// run reported reading and their marks from just before it started. After a
 /// first run there are none: marks taken afterwards could include a change
@@ -44,7 +46,7 @@ struct Seen {
     stdout: Vec<u8>,
 }
 static SEEN: Mutex<BTreeMap<PathBuf, Seen>> = Mutex::new(BTreeMap::new());
-const SEEN_CACHE_MAX: usize = 8;
+const SEEN_CACHE_MAX: usize = if cfg!(test) { 1024 } else { 8 };
 const MAX_SEEN_BYTES: u64 = 1024 * 1024;
 /// `lstat` and, through a symbolic link, `stat`; `None` is a missing path.
 type Stat = Option<(u64, u64, u32, u64, [i64; 4])>;
@@ -828,23 +830,6 @@ mod tests {
         assert!(before.elapsed() < Duration::from_secs(15));
     }
 
-    // Writes an executable through `sh`, so this process never holds it open for writing.
-    // On Linux a file open for writing cannot be run (ETXTBSY), and a test thread that forks
-    // while `fs::write` has it open passes that descriptor to its child until the child execs.
-    fn install(path: &Path, text: &str) {
-        let status = Command::new("sh")
-            .args([
-                "-c",
-                r#"printf '%s' "$1" > "$2" && chmod 755 "$2""#,
-                "sh",
-                text,
-            ])
-            .arg(path)
-            .status()
-            .unwrap();
-        assert!(status.success());
-    }
-
     #[test]
     fn a_second_preflight_of_one_interpreter_skips_the_pytest_runs() {
         let Some(python) = test_python::python() else {
@@ -860,7 +845,7 @@ mod tests {
                 python.display()
             )
         };
-        install(&wrapper, &script("first"));
+        crate::test_program::install(&wrapper, &script("first"));
         let calls = || fs::read_to_string(&log).unwrap().lines().count();
         let started = Instant::now();
         let first = Local::new(&wrapper).unwrap();
@@ -878,7 +863,7 @@ mod tests {
         assert_eq!(calls(), 6);
         // A changed interpreter file is measured again in full.
         std::thread::sleep(Duration::from_millis(20));
-        install(&wrapper, &script("second"));
+        crate::test_program::install(&wrapper, &script("second"));
         Local::new(&wrapper).unwrap();
         assert_eq!(calls(), 10);
     }

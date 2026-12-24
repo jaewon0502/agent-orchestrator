@@ -10,7 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const SCHEMA: &str = r#"
+pub(super) const SCHEMA: &str = r#"
 {
     "additionalProperties": false,
     "properties": {"status": {"enum": ["done", "blocked"], "type": "string"}},
@@ -19,11 +19,11 @@ const SCHEMA: &str = r#"
 }
 "#;
 
-fn expect_prompt(f: &Fixture, prompt: &str) {
+pub(super) fn expect_prompt(f: &Fixture, prompt: &str) {
     fs::write(f.login.join("expect-prompt"), prompt).unwrap();
 }
 
-fn assert_cleaned(f: &Fixture) -> PathBuf {
+pub(super) fn assert_cleaned(f: &Fixture) -> PathBuf {
     assert!(f.login.join("schema-ready").exists());
     let schema = PathBuf::from(fs::read_to_string(f.login.join("schema-path")).unwrap());
     assert!(!schema.try_exists().unwrap());

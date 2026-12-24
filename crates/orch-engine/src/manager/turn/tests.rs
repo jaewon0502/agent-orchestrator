@@ -79,8 +79,7 @@ fn git_run_during_a_turn_skips_repository_hooks_and_fsmonitor() {
     assert!(git(&["init", "-q"]).status.success());
     let marker = dir.path().join("hook-ran");
     let hook = repo.join(".git/hooks/pre-commit");
-    fs::write(&hook, format!("#!/bin/sh\n: > '{}'\n", marker.display())).unwrap();
-    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    crate::test_program::install(&hook, &format!("#!/bin/sh\n: > '{}'\n", marker.display()));
     let commit = git(&[
         "-c",
         "user.name=t",

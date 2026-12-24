@@ -547,6 +547,47 @@ mod tests {
             },
             true,
         );
+        // `stalled` came after the contract was fixed (§27.1): the sample above has no such key.
+        let stalled = |class: &str, reason: &str| {
+            serde_json::json!([{"goal_id": "G1", "card_id": "C00001", "retry_at": null,
+                "stall": {"class": class, "reason": reason, "blocked_by": "C00002"}}])
+        };
+        add(
+            "stalled cards",
+            &|v| {
+                v["stalled"] = stalled("order", "dependency");
+            },
+            true,
+        );
+        add(
+            "stalled as null",
+            &|v| {
+                v["stalled"] = Value::Null;
+            },
+            true,
+        );
+        add(
+            "a stall class and reason of a later version",
+            &|v| {
+                v["stalled"] = stalled("weather", "rain_2");
+            },
+            true,
+        );
+        add(
+            "a sentence for a stall reason",
+            &|v| {
+                v["stalled"] = stalled("order", "waits for C00002");
+            },
+            false,
+        );
+        add(
+            "a stalled card without retry_at",
+            &|v| {
+                v["stalled"] = stalled("order", "dependency");
+                v["stalled"][0].as_object_mut().unwrap().remove("retry_at");
+            },
+            false,
+        );
         add(
             "no rows",
             &|v| {

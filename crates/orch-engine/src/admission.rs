@@ -2,9 +2,9 @@
 //! `src/orch/admission.py`.
 //!
 //! Pure decisions over a window of recent measurement points and the running workers'
-//! reservations; the clock is always passed in. There is no fixed worker count anywhere
-//! (§7.4): a place takes one more worker when every check passes, and [`AdmissionGate`]
-//! paces the decisions.
+//! reservations; the clock is always passed in. No worker count is fixed here (§7.4): a
+//! place takes one more worker when every check passes, and [`AdmissionGate`] paces the
+//! decisions. A number the person set is the manager's to keep ([`ShedController::forecast`]).
 //!
 //! Inputs are small point records ([`MacPoint`], [`LinuxPoint`]) so tests can feed numbers
 //! directly. Memory sizes are bytes, rates bytes per second, swap growth bytes per minute,
@@ -1067,6 +1067,10 @@ pub struct ShedController {
     pub mode: Mode,
     pub baseline: SwapBaseline,
     pub period_s: Option<f64>,
+    /// Whether stage 1 sets aside what the running workers are expected to grow into. Off
+    /// while the person's own number says how many run (§7.4): then only what is measured
+    /// stops admission.
+    pub forecast: bool,
     window: VecDeque<Point>,
     stage1_since: Option<f64>,
     stage1_ref: Option<(f64, f64)>,
@@ -1093,6 +1097,7 @@ impl ShedController {
             mode,
             baseline,
             period_s,
+            forecast: true,
             window: VecDeque::new(),
             stage1_since: None,
             stage1_ref: None,
@@ -1165,6 +1170,7 @@ impl ShedController {
             new_procs: 0,
             full: false,
         };
+        let reservations = if self.forecast { reservations } else { &[] };
         match point {
             Point::Mac(_) => evaluate_mac(
                 &self.mac_window(),

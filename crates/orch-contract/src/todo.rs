@@ -370,4 +370,10 @@ pub struct StatusJson {
     pub limits: Vec<LimitRow>,
     pub goals: Vec<GoalStatus>,
     pub todo: Vec<TodoBrief>,
+    /// The cards with a `CardRow.stall`, in the order of the snapshot. The key is left out in three
+    /// cases: no card has a reason; no engine answers, since the reason is of the moment and not of
+    /// the database; or the engine does not send the reasons, as one of another contract version
+    /// than this `orch`. So a missing key alone does not say that no card is stuck.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stalled: Option<Vec<StalledCard>>,
 }

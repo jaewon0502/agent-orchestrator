@@ -45,6 +45,9 @@ pub enum WorkerFailure {
     ModelUnavailable,
     BillingBlocked,
     Drift,
+    /// The turn printed past the supervisor's line or output cap: a runaway task (§5),
+    /// not a changed CLI.
+    OutputCap,
     LimitReached,
     /// Account-wide reset in seconds since the Unix epoch.
     LimitUntil(i64),
@@ -87,6 +90,19 @@ pub enum WorkResult {
     /// final snapshot of the partial work, if one could be taken; the next attempt
     /// continues from it.
     Stopped { tree: Option<String> },
+}
+
+impl WorkResult {
+    /// Whether the worker came to its own end, rather than being stopped or cut short by its
+    /// time limit, its CLI, its login or the machine. A turn past its deadline or its output
+    /// cap is a [`Self::Failed`] like one whose CLI failed, so none of those counts.
+    pub(super) fn ran_out(&self) -> bool {
+        match self {
+            Self::Collected(turn) => !turn.stopped,
+            Self::Succeeded { .. } | Self::Blocked { .. } => true,
+            Self::Failed(_) | Self::Infra(_) | Self::Stopped { .. } => false,
+        }
+    }
 }
 
 pub trait Worker {

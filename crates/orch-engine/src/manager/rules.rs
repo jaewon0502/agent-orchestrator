@@ -81,24 +81,49 @@ pub fn goal_acceptance(goal_cards: &[Card]) -> (Vec<String>, Vec<String>) {
     )
 }
 
-/// A build also depends on its test card. A pinned dependency counts only for a
-/// non-end-to-end test card (§3.1, §9.1).
-#[must_use]
-pub fn deps_ready(card: &Card, repo_cards: &[Card]) -> bool {
+/// The `blocker` fact of a hold on a card whose dependency was skipped.
+pub const DEPENDENCY_CANCELLED: &str = "dependency_cancelled";
+
+/// What a card waits on: its `depends_on`, and for a build its test card too.
+/// Every card this one waits for: `depends_on`, and for a build its test card.
+pub(crate) fn dependencies(card: &Card) -> impl Iterator<Item = &String> {
     let test = card
         .spec
         .acceptance
         .as_ref()
         .filter(|_| card.spec.kind == CardKind::Build)
         .map(|a| &a.card);
-    card.spec.depends_on.iter().chain(test).all(|id| {
-        repo_cards.iter().find(|c| &c.id == id).is_some_and(|dep| {
+    card.spec.depends_on.iter().chain(test)
+}
+
+/// A dependency that will never merge, so [`deps_ready`] can never become true.
+#[must_use]
+pub fn cancelled_dependency<'a>(card: &'a Card, repo_cards: &[Card]) -> Option<&'a str> {
+    dependencies(card).map(String::as_str).find(|id| {
+        repo_cards
+            .iter()
+            .any(|c| c.id == *id && c.state == CardState::Cancelled)
+    })
+}
+
+/// The first dependency a card still waits for. A build also depends on its test card. A
+/// pinned dependency counts only for a non-end-to-end test card (§3.1, §9.1).
+#[must_use]
+pub fn unmet_dependency<'a>(card: &'a Card, repo_cards: &[Card]) -> Option<&'a str> {
+    dependencies(card).map(String::as_str).find(|id| {
+        !repo_cards.iter().find(|c| c.id == *id).is_some_and(|dep| {
             dep.state == CardState::Merged
                 || (dep.spec.kind == CardKind::Test
                     && !dep.spec.end_to_end
                     && dep.state == CardState::Pinned)
         })
     })
+}
+
+/// Whether a card waits for no other card.
+#[must_use]
+pub fn deps_ready(card: &Card, repo_cards: &[Card]) -> bool {
+    unmet_dependency(card, repo_cards).is_none()
 }
 
 /// Does this merge or pin clear an open strike of the same lineage (§5, DN-30)?

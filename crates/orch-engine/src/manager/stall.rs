@@ -1,0 +1,498 @@
+//! Why each unfinished card is not moving, from one fixed list.
+//!
+//! It asks the questions the manager asks before it takes a card on, of the database alone, so
+//! that the screens can say what the manager would not do. [`Stall::Next`] is the one answer
+//! that explains nothing: the manager takes such a card on at a next step, so with nothing
+//! running, a card that stays in it has stalled unexplained.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use orch_store::read::{self, CardFilter, CardRow, StopRow};
+use orch_store::routes::Unavailable;
+use orch_store::{Connection, StoreError, work};
+
+use super::codec::{card_from_row, enum_text};
+use super::{applied, backpressure, engine, rules};
+use crate::mergeq;
+use crate::model::{Card, CardKind, CardState, HoldKind, kind_str};
+use crate::router;
+
+/// The `kv` key under which the manager keeps why it last could not start a ready card, when
+/// the database does not show it otherwise.
+#[must_use]
+pub fn dispatch_block_key(repo: &str) -> String {
+    format!("repo:{repo}:dispatch_block")
+}
+
+/// The `kv` key under which the manager keeps why this card alone could not go on.
+#[must_use]
+pub fn card_block_key(card: &str) -> String {
+    format!("card:{card}:dispatch_block")
+}
+
+/// The `kv` key under which the manager keeps that the repository's merge queue is stopped.
+#[must_use]
+pub fn merge_block_key(repo: &str) -> String {
+    format!("repo:{repo}:merge_block")
+}
+
+/// The reason a card is where it is.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Stall {
+    /// A worker is on it.
+    Running,
+    /// A person decides; the card's hold keeps the reason.
+    Held(HoldKind),
+    /// Held for a person because this card, which it waited for, was skipped. No worker
+    /// reported anything.
+    DependencySkipped(String),
+    /// A full stop or a stop of this card.
+    Stopped,
+    /// The person paused the queue.
+    Paused,
+    /// The queue paused itself when the screen that held its lease was lost (§26.6).
+    LeaseLost,
+    /// Its goal is not being worked on.
+    GoalNotActive,
+    /// Backing off after a failure, until this time.
+    Retry { until: f64 },
+    /// Waits for this card to merge.
+    Dependency(String),
+    /// A test card that merges with its builds. `None` when it has no build left.
+    AwaitsBuild(Option<String>),
+    /// Another card of its lineage is held.
+    LineageHeld,
+    /// Waits for this card, of its lineage or of overlapping paths, to leave review.
+    Behind(String),
+    /// Every route it could use is off or out of quota.
+    NoRoute,
+    /// Too many changes wait to be merged.
+    MergeQueueFull,
+    /// As many workers run as the person set (§7.4): it waits for one of them to end.
+    WorkerLimit,
+    /// It asked for a package and waits for the environment.
+    WaitingEnv,
+    /// What the manager noted: `environment_check_failed`, `baseline_unusable`,
+    /// `worker_unavailable` or `admission` (memory or disk) keep it from starting or
+    /// judging, and `merge_queue_stopped` keeps it from merging until main can be updated.
+    Dispatch(String),
+    /// Its stored definition cannot be read.
+    Unreadable,
+    /// Nothing is in its way: its turn comes at a next step.
+    Next,
+}
+
+impl Stall {
+    /// A fixed code, `<whose matter it is>:<reason> [id or time]`: `environment` for the
+    /// machine, the accounts and the tools, `implementation` for work that failed, `card` for
+    /// what the card asks, `order` for waiting on other work and `person` for a person's own
+    /// choice.
+    #[must_use]
+    pub fn code(&self) -> String {
+        match self {
+            Self::Running => "working".into(),
+            Self::Held(kind) => {
+                let class = match kind {
+                    HoldKind::Strikes => "implementation",
+                    HoldKind::Infra => "environment",
+                    HoldKind::Overlap => "order",
+                    HoldKind::HumanUndo | HoldKind::OneWay => "person",
+                    _ => "card",
+                };
+                format!("{class}:held_{}", enum_text(kind))
+            }
+            Self::DependencySkipped(id) => format!("card:dependency_skipped {id}"),
+            Self::Stopped => "person:stopped".into(),
+            Self::Paused => "person:paused".into(),
+            Self::LeaseLost => "environment:lease_lost".into(),
+            Self::GoalNotActive => "order:goal_not_active".into(),
+            Self::Retry { until } => format!("environment:retry_at {until:.0}"),
+            Self::Dependency(id) => format!("order:dependency {id}"),
+            Self::AwaitsBuild(Some(id)) => format!("order:awaits_build {id}"),
+            Self::AwaitsBuild(None) => "card:no_build".into(),
+            Self::LineageHeld => "order:lineage_held".into(),
+            Self::Behind(id) => format!("order:behind {id}"),
+            Self::NoRoute => "environment:no_route".into(),
+            Self::MergeQueueFull => "order:merge_queue_full".into(),
+            Self::WorkerLimit => "order:worker_limit".into(),
+            Self::WaitingEnv => "environment:waiting_env".into(),
+            Self::Dispatch(why) => format!("environment:{why}"),
+            Self::Unreadable => "card:unreadable".into(),
+            Self::Next => "order:next_step".into(),
+        }
+    }
+}
+
+/// A card's reason and when the card last changed.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Stalled {
+    pub why: Stall,
+    pub since: f64,
+}
+
+/// The next time a reason changes with nothing written: a card's back-off, a verifier's
+/// exclusion or a quota block running out.
+///
+/// # Errors
+/// A database failure.
+pub fn next_retry(conn: &Connection, now: f64) -> Result<Option<f64>, StoreError> {
+    let mut stmt = conn.prepare("SELECT not_before, judge_excluded FROM card_retry")?;
+    let mut rows = stmt.query([])?;
+    let mut next: Option<f64> = None;
+    while let Some(row) = rows.next()? {
+        let excluded: String = row.get(1)?;
+        let excluded: BTreeMap<String, f64> = serde_json::from_str(&excluded).unwrap_or_default();
+        next = std::iter::once(row.get(0)?)
+            .chain(excluded.into_values())
+            .chain(next)
+            .filter(|at| *at > now)
+            .reduce(f64::min);
+    }
+    let reset: Option<f64> = conn.query_row(
+        "SELECT MIN(exhausted_until) FROM limit_state WHERE exhausted_until > ?",
+        [now],
+        |r| r.get(0),
+    )?;
+    Ok(next.into_iter().chain(reset).reduce(f64::min))
+}
+
+struct World<'a> {
+    conn: &'a Connection,
+    now: f64,
+    paused: Option<Stall>,
+    stops: Vec<StopRow>,
+    unavailable: Unavailable,
+}
+
+/// The reason of every card that is neither merged nor cancelled.
+///
+/// # Errors
+/// A database failure.
+pub fn stalls(conn: &Connection, now: f64) -> Result<HashMap<String, Stalled>, StoreError> {
+    let rows = read::list_cards(conn, CardFilter::default())?;
+    let open: HashSet<&str> = rows
+        .iter()
+        .filter(|r| !matches!(r.state.as_str(), "merged" | "cancelled"))
+        .map(|r| r.goal_id.as_str())
+        .collect();
+    if open.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let world = World {
+        conn,
+        now,
+        paused: crate::control::pause_reason(conn)?.map(|reason| {
+            if reason == crate::control::LEASE_LOST_PAUSE_REASON {
+                Stall::LeaseLost
+            } else {
+                Stall::Paused
+            }
+        }),
+        stops: read::active_stops(conn)?,
+        unavailable: orch_store::routes::unavailable(conn, now)?,
+    };
+    let goals = read::list_goals(conn, None, None)?;
+    let mut found = HashMap::new();
+    let mut cards = Vec::new();
+    for row in rows.iter().filter(|r| open.contains(r.goal_id.as_str())) {
+        match card_from_row(row) {
+            Ok(card) => cards.push((card, row)),
+            Err(_) if !matches!(row.state.as_str(), "merged" | "cancelled") => {
+                found.insert(row.id.clone(), stalled(Stall::Unreadable, row));
+            }
+            Err(_) => {}
+        }
+    }
+    let all: Vec<Card> = cards.iter().map(|(c, _)| c.clone()).collect();
+    for (card, row) in &cards {
+        if matches!(card.state, CardState::Merged | CardState::Cancelled) {
+            continue;
+        }
+        let active = goals
+            .iter()
+            .any(|g| g.id == card.goal_id && g.state == "active");
+        let why = world.why(card, &all, active)?;
+        found.insert(card.id.clone(), stalled(why, row));
+    }
+    Ok(found)
+}
+
+fn stalled(why: Stall, row: &CardRow) -> Stalled {
+    Stalled {
+        why,
+        since: row.updated_at,
+    }
+}
+
+impl World<'_> {
+    fn why(&self, card: &Card, cards: &[Card], active: bool) -> Result<Stall, StoreError> {
+        match card.state {
+            CardState::Running => return Ok(Stall::Running),
+            CardState::Held => {
+                let lineage = read::get_lineage(self.conn, &card.lineage_id)?;
+                let kind = card.hold_kind.unwrap_or_else(|| {
+                    if lineage.is_some_and(|l| l.held) {
+                        HoldKind::Strikes
+                    } else {
+                        HoldKind::CardProblem
+                    }
+                });
+                if kind == HoldKind::Blocked
+                    && let Some(gone) = self.skipped_dependency(&card.id)?
+                {
+                    return Ok(Stall::DependencySkipped(gone));
+                }
+                return Ok(Stall::Held(kind));
+            }
+            _ => {}
+        }
+        if !active {
+            return Ok(Stall::GoalNotActive);
+        }
+        if self.stopped("card", &card.id) || card.state == CardState::Stopped {
+            return Ok(Stall::Stopped);
+        }
+        // Checks go on while the queue is paused.
+        if let Some(paused) = &self.paused
+            && !matches!(card.state, CardState::Checking | CardState::RedCheck)
+        {
+            return Ok(paused.clone());
+        }
+        let retry = work::get_card_retry(self.conn, &card.id)?.unwrap_or_default();
+        if retry.not_before > self.now {
+            return Ok(Stall::Retry {
+                until: retry.not_before,
+            });
+        }
+        let lineage_held =
+            || read::get_lineage(self.conn, &card.lineage_id).map(|l| l.is_some_and(|l| l.held));
+        let why = match card.state {
+            CardState::Waiting => match rules::unmet_dependency(card, cards) {
+                Some(id) => Some(Stall::Dependency(id.to_owned())),
+                None => lineage_held()?.then_some(Stall::LineageHeld),
+            },
+            CardState::Ready => {
+                // Ready before the card it needs was undone.
+                if let Some(id) = rules::unmet_dependency(card, cards) {
+                    Some(Stall::Dependency(id.to_owned()))
+                } else if lineage_held()? {
+                    Some(Stall::LineageHeld)
+                } else if let Some(other) = in_the_way(card, cards) {
+                    Some(Stall::Behind(other.to_owned()))
+                } else {
+                    self.ready(card, cards, &retry)?
+                }
+            }
+            CardState::Pinned => awaits_build(card, cards),
+            CardState::Judging => self.judging(card, cards, &retry)?,
+            CardState::Queued | CardState::Merging => {
+                let goal: Vec<Card> = cards
+                    .iter()
+                    .filter(|c| c.goal_id == card.goal_id)
+                    .cloned()
+                    .collect();
+                // Nothing merges while main cannot be updated, whatever else it waits for.
+                match self.noted(&merge_block_key(&card.repo_id))? {
+                    Some(why) => Some(why),
+                    None => mergeq::merge_blockers(card, &goal)
+                        .into_iter()
+                        .next()
+                        .map(Stall::Dependency),
+                }
+            }
+            CardState::WaitingEnv => Some(Stall::WaitingEnv),
+            _ => None,
+        };
+        Ok(why.unwrap_or(Stall::Next))
+    }
+
+    /// The judge's own choice of verifier (judging.rs, `review`), asked without judging: one
+    /// that is on, not set aside and not the model that built the card.
+    fn judging(
+        &self,
+        card: &Card,
+        cards: &[Card],
+        retry: &work::CardRetry,
+    ) -> Result<Option<Stall>, StoreError> {
+        let Ok(config) = applied::routes(self.conn, kind_str(card.spec.kind)) else {
+            return Ok(None);
+        };
+        let Some(attempt) = read::list_attempts_for_card(self.conn, &card.id)?.pop() else {
+            return Ok(None);
+        };
+        let saved = read::kv_get(self.conn, &format!("attempt:{}:builder", attempt.id))?;
+        let requested = match &saved {
+            Some(saved) => saved
+                .get("model_vendor")
+                .and_then(|v| v.as_str())
+                .zip(saved.get("model").and_then(|v| v.as_str())),
+            None => config
+                .all
+                .iter()
+                .find(|o| o.id == attempt.offering_id)
+                .map(|o| (o.model_vendor.as_str(), o.model.as_str())),
+        };
+        let (vendor, model) = requested.unwrap_or_default();
+        let mut builds = Vec::new();
+        if let Some(served) = attempt.served_model.as_deref().filter(|m| !m.is_empty()) {
+            builds.push((vendor, served));
+        }
+        if !model.is_empty() {
+            builds.push((vendor, model));
+        }
+        let independent = |verifiers: &[&router::Offering]| {
+            router::select_verify(verifiers.iter().copied(), &builds)
+                .is_some_and(|(_, rank)| rank != router::Diversity::SameModelFresh)
+        };
+        let on: Vec<_> = config
+            .verifiers
+            .iter()
+            .filter(|v| self.available(v))
+            .collect();
+        let aside = |v: &router::Offering| {
+            retry
+                .judge_excluded
+                .get(&v.id)
+                .copied()
+                .filter(|until| *until > self.now)
+        };
+        let usable: Vec<_> = on.iter().copied().filter(|v| aside(v).is_none()).collect();
+        if independent(&usable) {
+            // A refusal for want of memory or disk is stale once a worker has started since:
+            // the judge then waits for that worker.
+            let working = cards
+                .iter()
+                .any(|c| c.repo_id == card.repo_id && c.state == CardState::Running);
+            return Ok(self
+                .noted(&card_block_key(&card.id))?
+                .filter(|why| !(working && *why == Stall::Dispatch("admission".into()))));
+        }
+        Ok(Some(
+            match on.iter().filter_map(|v| aside(v)).reduce(f64::min) {
+                Some(until) if independent(&on) => Stall::Retry { until },
+                _ => Stall::NoRoute,
+            },
+        ))
+    }
+
+    fn ready(
+        &self,
+        card: &Card,
+        cards: &[Card],
+        retry: &work::CardRetry,
+    ) -> Result<Option<Stall>, StoreError> {
+        if let Ok(config) = applied::routes(self.conn, kind_str(card.spec.kind)) {
+            let build = card.spec.kind == CardKind::Build;
+            let routed = config.workers.iter().any(|o| {
+                self.available(o)
+                    && !retry.blocked_vendors.contains(&o.model_vendor)
+                    && (!build
+                        || config
+                            .verifiers
+                            .iter()
+                            .any(|v| self.available(v) && !router::same_model(&o.model, &v.model)))
+            });
+            let pinned = if orch_store::user_version(self.conn)? >= 4 {
+                orch_store::v4::get_card_v4_fields(self.conn, &card.id)?
+                    .and_then(|f| f.pinned_offering)
+            } else {
+                None
+            };
+            let pin_gone = pinned.is_some_and(|id| {
+                !config
+                    .workers
+                    .iter()
+                    .any(|o| o.id == id && self.available(o))
+            });
+            if !routed || pin_gone {
+                return Ok(Some(Stall::NoRoute));
+            }
+            let policy = config
+                .snapshot
+                .files
+                .get("policy.toml")
+                .map_or("", String::as_str);
+            if build && backpressure::blocked(self.conn, &card.repo_id, policy) != Some(false) {
+                return Ok(Some(Stall::MergeQueueFull));
+            }
+            let running = cards.iter().filter(|c| c.state == CardState::Running);
+            if config
+                .max_workers
+                .is_some_and(|max| running.count() >= max as usize)
+            {
+                return Ok(Some(Stall::WorkerLimit));
+            }
+        }
+        // What stops every card of the repository, else what stopped this card alone. The
+        // manager clears the first once its checks pass; a card's own note lasts until the
+        // card starts.
+        match self.noted(&dispatch_block_key(&card.repo_id))? {
+            Some(why) => Ok(Some(why)),
+            None => self.noted(&card_block_key(&card.id)),
+        }
+    }
+
+    fn skipped_dependency(&self, card: &str) -> Result<Option<String>, StoreError> {
+        Ok(read::card_hold(self.conn, card)?
+            .and_then(|h| h.facts)
+            .filter(|f| {
+                f.get("blocker").and_then(|v| v.as_str()) == Some(rules::DEPENDENCY_CANCELLED)
+            })
+            .and_then(|f| f.get("card").and_then(|v| v.as_str()).map(str::to_owned)))
+    }
+
+    fn noted(&self, key: &str) -> Result<Option<Stall>, StoreError> {
+        Ok(read::kv_get(self.conn, key)?
+            .and_then(|v| v.as_str().map(|why| Stall::Dispatch(why.to_owned()))))
+    }
+
+    fn stopped(&self, scope: &str, id: &str) -> bool {
+        engine::stopped(&self.stops, scope, id)
+    }
+
+    fn available(&self, o: &router::Offering) -> bool {
+        engine::offering_available(o, &self.stops, &self.unavailable)
+    }
+}
+
+/// The card that keeps a ready card from its turn: one in work or review that shares its
+/// lineage or could write the same paths.
+fn in_the_way<'a>(card: &Card, cards: &'a [Card]) -> Option<&'a str> {
+    cards
+        .iter()
+        .find(|c| {
+            c.repo_id == card.repo_id
+                && matches!(
+                    c.state,
+                    CardState::Running
+                        | CardState::Checking
+                        | CardState::RedCheck
+                        | CardState::Judging
+                        | CardState::Queued
+                        | CardState::Merging
+                )
+                && (c.lineage_id == card.lineage_id
+                    || c.spec.owns_paths.iter().any(|p| {
+                        card.spec
+                            .owns_paths
+                            .iter()
+                            .any(|q| crate::protected::globs_may_overlap(p, q, true))
+                    }))
+        })
+        .map(|c| c.id.as_str())
+}
+
+fn awaits_build(card: &Card, cards: &[Card]) -> Option<Stall> {
+    if card.spec.end_to_end {
+        return mergeq::e2e_gate(card, cards.iter().filter(|c| c.goal_id == card.goal_id))
+            .ok()
+            .and_then(|gate| gate.waiting_on.into_iter().next())
+            .map(|id| Stall::AwaitsBuild(Some(id)));
+    }
+    let builds = rules::build_cards_of(card, cards);
+    let unmerged = builds.iter().find(|b| b.state != CardState::Merged);
+    match unmerged {
+        Some(build) => Some(Stall::AwaitsBuild(Some(build.id.clone()))),
+        None => builds.is_empty().then_some(Stall::AwaitsBuild(None)),
+    }
+}

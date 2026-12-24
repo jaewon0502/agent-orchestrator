@@ -12,9 +12,10 @@ mod review;
 mod settings;
 pub mod terminal;
 pub use settings::{Density, Preferences};
-use std::cell::Cell;
+use std::{cell::Cell, collections::HashSet};
 mod mapping;
 pub mod nuri;
+pub mod operate;
 mod preview;
 mod screens;
 mod theme;
@@ -45,11 +46,15 @@ struct Board {
     decisions: Vec<Decision>,
     jobs: Vec<Job>,
     resources: Vec<Resource>,
+    /// What the engine reports about each account, or that it does not know.
+    limits: Vec<(String, String)>,
     blockers: Vec<String>,
 }
 #[derive(Default, Clone, Debug)]
 struct Goal {
     title: String,
+    /// Its stage, then what else holds: interrupted, or waiting to land.
+    states: Vec<&'static str>,
     merged: i64,
     total: i64,
 }
@@ -145,6 +150,9 @@ pub struct Maedeup {
     connection_notice: Option<&'static str>,
     tick: u64,
     celebration: Option<u64>,
+    choices: Option<HashSet<String>>,
+    /// The surrounding screen may act on this engine now.
+    writable: bool,
 }
 
 impl Maedeup {
@@ -168,6 +176,8 @@ impl Maedeup {
             connection_notice: None,
             tick: 0,
             celebration: None,
+            choices: None,
+            writable: false,
         }
     }
 
@@ -197,9 +207,28 @@ impl Maedeup {
             theme::badge(" 로컬 · 읽기 전용 ", theme::WHITE)
         } else if self.simulated_source && self.source == Source::Snapshot {
             theme::badge(" 모의 · 읽기 전용 ", theme::CODEX)
+        } else if self.writable && self.source == Source::Snapshot {
+            ratatui::text::Span::default()
         } else {
             theme::tag(self.source)
         }
+    }
+
+    /// Whether the surrounding screen may act now. Alone the home is read-only and says so.
+    fn set_writable(&mut self, writable: bool) {
+        self.writable = writable;
+    }
+
+    /// The rows of `decide_now` that the surrounding screen can answer, by item id. Without it
+    /// every row counts as a decision, as on the read-only home.
+    fn set_choices(&mut self, choices: Option<HashSet<String>>) {
+        self.choices = choices;
+    }
+
+    fn can_choose(&self, d: &Decision) -> bool {
+        self.choices
+            .as_ref()
+            .is_none_or(|ids| d.identity.as_ref().is_some_and(|(id, _)| ids.contains(id)))
     }
 
     /// Replace all visible rows as a unit and close a stale detail view.
@@ -361,8 +390,8 @@ impl Maedeup {
                     0,
                     Goal {
                         title: format!("G{id}  {}", self.goal.trim()),
-                        merged: 0,
                         total: 1,
+                        ..Goal::default()
                     },
                 );
                 // The preview goal is local; keep the user's layout unchanged.
@@ -559,8 +588,10 @@ impl Maedeup {
     }
 }
 
-impl Widget for &Maedeup {
-    fn render(self, area: Rect, buf: &mut Buffer) {
+impl Maedeup {
+    /// Draw in `area` without its last `taken` rows. The window did not change its size, so the
+    /// place in a long text stays.
+    fn draw_above(&self, area: Rect, taken: u16, buf: &mut Buffer) {
         let area = area.intersection(buf.area);
         let small = area.width < 48 || area.height < 14;
         let previous = self.view.replace(View {
@@ -587,10 +618,17 @@ impl Widget for &Maedeup {
             theme::line(buf, area, 1, "Ctrl+C  종료", theme::MUTED);
             return;
         }
+        let area = theme::area(area, 0, 0, area.width, area.height - taken.min(area.height));
         match self.page {
             Page::Settings => self.prefs.draw_home(area, buf, self.option, self),
             Page::Home => home::draw(self, area, buf),
             _ => screens::draw(self, area, buf),
         }
+    }
+}
+
+impl Widget for &Maedeup {
+    fn render(self, area: Rect, buf: &mut Buffer) {
+        self.draw_above(area, 0, buf);
     }
 }

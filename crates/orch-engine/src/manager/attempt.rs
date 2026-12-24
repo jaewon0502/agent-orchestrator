@@ -167,8 +167,9 @@ impl Engine<'_> {
             if expected.is_some_and(|id| id != o.id) {
                 return Ok(Scheduled::Idle);
             }
-            let peak = crate::admission::prior_peak(&o.harness, card.spec.kind, None, None);
-            if !self.may_start_worker(peak)? {
+            let peak = super::peaks::expected(self.conn, &o.harness, card.spec.kind)?;
+            let alone = super::peaks::alone(peak, &o.harness, card.spec.kind);
+            if !self.may_start_worker(peak, alone)? {
                 break;
             }
             match self.attempt(index, &cards, &o, effort.as_deref(), &mut bind)? {
@@ -321,7 +322,18 @@ impl Engine<'_> {
             .map(super::codec::criterion)
             .transpose()
             .map_err(|_| Error::Invalid("invalid full test criterion"))?;
-        let handoff = read::kv_get(self.conn, &key(c, "handoff"))?.filter(|v| !v.is_null());
+        let mut handoff = read::kv_get(self.conn, &key(c, "handoff"))?.filter(|v| !v.is_null());
+        let hint = crate::hold_actions::pending_hint(self.conn, &c.id)?;
+        if let Some(hint_text) = &hint {
+            match handoff.as_mut() {
+                Some(Value::Object(map)) => {
+                    map.insert("human_hint".to_owned(), Value::String(hint_text.clone()));
+                }
+                _ => {
+                    handoff = Some(json!({ "human_hint": hint_text }));
+                }
+            }
+        }
         let e2e_after_build =
             c.spec.end_to_end && self.red_base(c, cards, &base).ok().flatten().is_some();
         if self.interrupted() || !bind(o) || self.interrupted() {
@@ -351,6 +363,9 @@ impl Engine<'_> {
                 &json!({"model_vendor":o.model_vendor, "model":o.model}),
                 now,
             )?;
+            if let Some(hint_text) = &hint {
+                crate::hold_actions::record_hint_carrier(tx, &c.id, hint_text, &id, now)?;
+            }
             state(tx, c, "running", now)?;
             event(
                 tx,
@@ -368,7 +383,7 @@ impl Engine<'_> {
         Ok(Scheduled::Issued(Box::new(Inputs {
             cards: Arc::clone(cards),
             index,
-            goal_prompt: goal.prompt,
+            goal_prompt: super::planning::goal_brief(self.conn, &goal)?,
             full_test,
             handoff,
             e2e_after_build,
@@ -950,6 +965,10 @@ impl Engine<'_> {
         } else {
             None
         };
+        let mut feedback = feedback;
+        if let (Some(h), Some(evidence)) = (feedback.as_mut(), &evidence) {
+            h.failing(&evidence.tests);
+        }
         let fp = problem.then(|| self.fingerprint(c, None)).transpose()?;
         write(self.conn, |tx| {
             // Handoff and fingerprint preparation can involve additional Git reads.

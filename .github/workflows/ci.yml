@@ -8,7 +8,9 @@
 #   test (macos-latest, py3.x)
 #
 # No required job here is switched by the event name, so no event posts a skipped check
-# under a required name. The advisory jobs (docker, lane-guard-stacked) never become required
+# under a required name. One step is skipped inside a required job: the frozen Python suite, on
+# a pull request that changes only crates/ files it does not read (xtask/src/python_suite.rs).
+# The job still runs and reports under its own name. The advisory jobs (docker, lane-guard-stacked) never become required
 # in this file without a c/ PR.
 #
 # Python tools come from .github/requirements-ci.txt: exact versions with their hashes, binary
@@ -85,6 +87,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # A pull request's merge commit and its parents: the python-suite step diffs them.
+          fetch-depth: 2
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python }}
@@ -103,7 +107,13 @@ jobs:
           rustup toolchain install
           cargo --version
           cargo test --workspace --locked
+      # skip=true only for a pull request that changes nothing the Python suite reads; a push
+      # to main and every doubt run it. The log line says why.
+      - name: May this change skip the frozen Python suite?
+        id: python
+        run: cargo run --quiet --locked -p xtask -- python-suite >> "$GITHUB_OUTPUT"
       - name: Free suite on parallel pytest processes
+        if: steps.python.outputs.skip != 'true'
         run: python scripts/test_parallel.py --pytest "python -m pytest"
 
   docker:

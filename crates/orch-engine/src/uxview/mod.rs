@@ -20,8 +20,10 @@ mod snapshot;
 mod todo;
 
 pub use feed::{Catchup, Feed, HEARTBEAT_S, RING};
-pub use snapshot::{RECENT_MERGED, SnapshotError, snapshot};
+pub use snapshot::{RECENT_MERGED, SnapshotError, explained, snapshot};
 pub use todo::TodoVersions;
+
+use std::collections::BTreeSet;
 
 use orch_contract::{
     ApprovalMode, DisplayText, EngineState, JudgeDiversity, LeaseState, Locale, Modes, RunMode,
@@ -57,6 +59,9 @@ pub struct EngineFacts {
     /// Configured quota accounts projected into `Snapshot.limits` from schema 4
     /// `quota_observations` (DESIGN.md §27.3, U44).
     pub quota_accounts: Vec<AccountSpec>,
+    /// The goals an earlier manager left under way, which this one went on with: the
+    /// `"restart"` banner (§26.6, U34).
+    pub restarted_goals: BTreeSet<String>,
 }
 
 /// A plan of the control folder that differs from what was applied (§27.4 `control_apply`).
@@ -88,6 +93,7 @@ impl EngineFacts {
             verify_share_target: DEFAULT_VERIFY_SHARE_TARGET,
             pending_apply: None,
             quota_accounts: Vec::new(),
+            restarted_goals: BTreeSet::new(),
         }
     }
 
