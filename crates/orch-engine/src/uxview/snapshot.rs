@@ -489,18 +489,12 @@ fn pause_info(conn: &Connection, facts: &EngineFacts) -> Result<Option<PauseInfo
 
 /// How the canonical repository changed, when that is what paused the queue.
 fn repository_changes(conn: &Connection) -> Result<Option<Vec<String>>, StoreError> {
-    if !crate::control::repository_changed(conn)? {
-        return Ok(None);
-    }
-    let pause = read::kv_get(conn, PAUSE_KV_KEY)?;
-    let changes = pause.as_ref().and_then(|v| v["changes"].as_array());
-    Ok(Some(
+    Ok(crate::control::repository_stop(conn)?.map(|stop| {
+        let changes = stop["changes"].as_array().into_iter().flatten();
         changes
-            .into_iter()
-            .flatten()
             .filter_map(|c| c.as_str().map(str::to_owned))
-            .collect(),
-    ))
+            .collect()
+    }))
 }
 
 /// §27.3 `EngineHealth`: a full stop or a human queue pause reads as `"human"`, while a

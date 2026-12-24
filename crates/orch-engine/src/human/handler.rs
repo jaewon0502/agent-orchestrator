@@ -49,10 +49,7 @@ use orch_contract::{
 use orch_store::Connection;
 use serde_json::{Map, Value};
 
-mod accepted;
-
-use self::accepted::{Job, Task};
-use super::confirm::{Admit, Ask, ConfirmGate, request_hash};
+use super::confirm::{Admit, Ask, ConfirmGate, Known, request_hash};
 use super::server::{EventSource, Handler, PeerContext};
 use super::wire::{ErrorCode, WireError};
 use crate::diff::{DiffError, diff_view, valid_relative_path};
@@ -1111,24 +1108,49 @@ impl Board {
             confirm_label(conn, req, has_full_stop)
                 .map_err(|()| WireError::new(ErrorCode::Internal))?
         };
-        // Going on with a changed repository takes a person's confirmation as well (§26.4).
-        let lifts_full_stop = has_full_stop
-            || crate::control::repository_changed(conn)
+        // Going on with a changed repository takes a person's confirmation as well (§26.4), of
+        // the state they were shown (§7.1). Under a full stop they were shown only that.
+        let repository = if has_full_stop {
+            None
+        } else {
+            crate::control::repository_stop(conn)
+                .map_err(|_| WireError::new(ErrorCode::Internal))?
+        };
+        if repository.is_some()
+            && matches!(&req.params, ActionParams::Resume { scope, .. } if scope == "all")
+            && let Some(expected) = req.expect.item_version
+        {
+            // The row of an earlier state may still be on screen.
+            self.publish(conn, facts, now)
                 .map_err(|_| WireError::new(ErrorCode::Internal))?;
+            let row = req.item_id.as_deref().unwrap_or("resume_pause:all");
+            if self.shown_version(row) != Some(expected) {
+                let response = crate::control::stale(req.request_id.clone());
+                return Ok(lock(&self.gate).finish(req, response));
+            }
+        }
         let run = if matches!(req.params, ActionParams::Confirm { .. }) || self.runs(&req.params) {
             let admitted = lock(&self.gate).admit(
                 req,
-                |original| ConfirmState {
-                    lifts_full_stop: matches!(
+                |original| {
+                    let resumes_all = matches!(
                         &original.params,
                         ActionParams::Resume { scope, .. } if scope == "all"
-                    ) && lifts_full_stop,
-                    setting: match &live {
-                        Some(l) => setting_change(&l.inputs(), &original.params),
-                        None if is_settings_action(&original.params) => SettingChange::Weakens,
-                        None => SettingChange::Neutral,
-                    },
-                    ..ConfirmState::default()
+                    );
+                    Known {
+                        state: ConfirmState {
+                            lifts_full_stop: resumes_all && (has_full_stop || repository.is_some()),
+                            setting: match &live {
+                                Some(l) => setting_change(&l.inputs(), &original.params),
+                                None if is_settings_action(&original.params) => {
+                                    SettingChange::Weakens
+                                }
+                                None => SettingChange::Neutral,
+                            },
+                            ..ConfirmState::default()
+                        },
+                        about: repository.filter(|_| resumes_all),
+                    }
                 },
                 now,
                 || {
@@ -1796,18 +1818,10 @@ impl Board {
         if !matches!(target, LandingTarget::Branch | LandingTarget::Main) {
             return Ok(Some(refused(req)));
         }
-        if let Some(expected_version) = req.expect.item_version {
-            let current_version = lock(&self.feed).as_ref().and_then(|feed| {
-                let todo = &feed.snapshot().todo;
-                todo.fyi
-                    .iter()
-                    .chain(&todo.decide_now)
-                    .find(|item| item.item_id == expected_item)
-                    .map(|item| item.version)
-            });
-            if current_version != Some(expected_version) {
-                return Ok(Some(crate::control::stale(req.request_id.clone())));
-            }
+        if let Some(expected_version) = req.expect.item_version
+            && self.shown_version(&expected_item) != Some(expected_version)
+        {
+            return Ok(Some(crate::control::stale(req.request_id.clone())));
         }
         if orch_store::user_version(conn).map_err(drop)? < 4 {
             return Ok(Some(refused(req)));
@@ -1846,6 +1860,17 @@ impl Board {
             )));
         }
         self.checks_refusal(conn, req, Some(&goal.repo_id))
+    }
+
+    /// The version of the to-do row `item_id` in the snapshot the screens have.
+    fn shown_version(&self, item_id: &str) -> Option<i64> {
+        let feed = lock(&self.feed);
+        let todo = &feed.as_ref()?.snapshot().todo;
+        todo.fyi
+            .iter()
+            .chain(&todo.decide_now)
+            .find(|item| item.item_id == item_id)
+            .map(|item| item.version)
     }
 
     fn landing_confirm_label(
@@ -5506,6 +5531,82 @@ mod tests {
                 ticket.answer(|req| answer(conn, desk.board(), req, 0, 2_000.0));
             }
         }
+    }
+
+    /// §7.1: the new baseline is what the person was shown. What came to it since, before
+    /// they confirmed or before they pressed the row, waits for them again.
+    #[test]
+    fn a_resume_counts_only_for_the_changed_repository_the_person_was_shown() {
+        let f = Fixture::new();
+        let mut conn = f.conn();
+        let board = Board::new();
+        let see = |conn: &mut Connection, hooks: &str, now| {
+            let seen = serde_json::json!({ "hooks": hooks });
+            orch_store::write(conn, |tx| {
+                crate::control::pause_for_repository(
+                    tx,
+                    "R1",
+                    &[format!("hooks: added {hooks}")],
+                    Some(&seen),
+                    now,
+                )
+                .map_err(|_| orch_store::StoreError::Invalid("pause"))
+            })
+            .unwrap();
+        };
+        let ask = |id: &str, version| ActionRequest {
+            request_id: id.into(),
+            item_id: Some("resume_pause:all".into()),
+            expect: Expect {
+                item_version: Some(version),
+                ..pause().expect
+            },
+            ..request(
+                ActionKind::Resume,
+                ActionParams::Resume {
+                    scope: "all".into(),
+                    target: None,
+                },
+            )
+        };
+        let confirm = |id: &str, asked: ActionResponse| ActionRequest {
+            request_id: id.into(),
+            ..request(
+                ActionKind::Confirm,
+                ActionParams::Confirm {
+                    challenge_id: asked.challenge.expect("a challenge").challenge_id,
+                },
+            )
+        };
+        let accepted =
+            |conn: &Connection| read::kv_get(conn, &crate::control::integrity_key("R1")).unwrap();
+        see(&mut conn, "post-checkout", 1.0);
+        board
+            .publish(&conn, &EngineFacts::new("run-1", 1.0), 1.0)
+            .unwrap();
+        let shown = board.shown_version("resume_pause:all").expect("a row");
+        let asked = answer(&mut conn, &board, &ask("r-1", shown), 0, 2.0).unwrap();
+        assert_eq!(asked.status, ActionStatus::NeedsConfirm);
+        see(&mut conn, "pre-commit", 3.0);
+        let late = answer(&mut conn, &board, &confirm("r-2", asked), 0, 4.0).unwrap();
+        assert_eq!(late.status, ActionStatus::Stale);
+        assert!(crate::control::repository_changed(&conn).unwrap());
+        assert_eq!(accepted(&conn), None);
+
+        see(&mut conn, "pre-push", 5.0);
+        let old = answer(&mut conn, &board, &ask("r-3", shown), 0, 6.0).unwrap();
+        assert_eq!(old.status, ActionStatus::Stale);
+        let shown = board.shown_version("resume_pause:all").expect("a row");
+        let asked = answer(&mut conn, &board, &ask("r-4", shown), 0, 7.0).unwrap();
+        // The same look again changes nothing.
+        see(&mut conn, "pre-push", 8.0);
+        let done = answer(&mut conn, &board, &confirm("r-5", asked), 0, 9.0).unwrap();
+        assert_eq!(done.status, ActionStatus::Done);
+        assert!(!crate::control::repository_changed(&conn).unwrap());
+        assert_eq!(
+            accepted(&conn),
+            Some(serde_json::json!({ "hooks": "pre-push" }))
+        );
     }
 
     mod control_folder {

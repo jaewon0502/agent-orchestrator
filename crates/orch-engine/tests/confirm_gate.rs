@@ -363,7 +363,7 @@ fn confirm_turns_stale_when_state_now_requires_stronger_confirmation() {
     assert_eq!(
         answer(gate.admit(
             &ok,
-            |_| panic!("kept answer should not re-evaluate state"),
+            |_| -> ConfirmState { panic!("kept answer should not re-evaluate state") },
             NOW + 2.0,
             no_ask
         )),
@@ -374,7 +374,7 @@ fn confirm_turns_stale_when_state_now_requires_stronger_confirmation() {
     assert_eq!(
         error_code(&answer(gate.admit(
             &retry,
-            |_| panic!("spent challenge should not re-evaluate state"),
+            |_| -> ConfirmState { panic!("spent challenge should not re-evaluate state") },
             NOW + 2.0,
             no_ask
         ))),

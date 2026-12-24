@@ -218,12 +218,24 @@ pub fn integrity_key(repo: &str) -> String {
     format!("repo:{repo}:integrity")
 }
 
+/// The stop [`pause_for_repository`] recorded, if it stands: the repository (`repo`), how it
+/// differs (`changes`) and the fingerprint a resume accepts (`seen`).
+///
+/// # Errors
+/// As [`pause_reason`].
+pub fn repository_stop(conn: &Connection) -> Result<Option<Value>, StoreError> {
+    Ok(
+        read::kv_get(conn, PAUSE_KV_KEY)?
+            .filter(|v| v["reason"] == REPOSITORY_CHANGED_PAUSE_REASON),
+    )
+}
+
 /// Whether the queue is stopped because the canonical repository changed.
 ///
 /// # Errors
 /// As [`pause_reason`].
 pub fn repository_changed(conn: &Connection) -> Result<bool, StoreError> {
-    Ok(pause_reason(conn)?.as_deref() == Some(REPOSITORY_CHANGED_PAUSE_REASON))
+    Ok(repository_stop(conn)?.is_some())
 }
 
 /// Stop the merge queue and new attempts because the canonical repository `repo` is no
@@ -244,8 +256,7 @@ pub fn pause_for_repository(
     if !now.is_finite() {
         return Err(ControlError::BadRequest("now must be finite"));
     }
-    let standing = read::kv_get(tx, PAUSE_KV_KEY)?
-        .filter(|v| v["reason"] == REPOSITORY_CHANGED_PAUSE_REASON && v["repo"] == repo);
+    let standing = repository_stop(tx)?.filter(|v| v["repo"] == repo);
     let since = standing
         .as_ref()
         .map_or_else(|| json!(now), |v| v["since"].clone());
@@ -286,7 +297,7 @@ pub fn pause_for_repository(
 /// next check compares with that, so a change made since stops the queue again. A repository
 /// that could not be read has nothing to accept, and the next check looks at it again.
 fn accept_repository(tx: &Transaction<'_>, now: f64) -> Result<(), ControlError> {
-    let Some(pause) = read::kv_get(tx, PAUSE_KV_KEY)? else {
+    let Some(pause) = repository_stop(tx)? else {
         return Ok(());
     };
     let (Some(repo), true) = (pause["repo"].as_str(), pause["seen"].is_object()) else {
