@@ -18,11 +18,11 @@ use crate::{
     },
 };
 use orch_contract::{
-    ActionKind, ActionResult, ActionSpec, ActivityVerb, AttemptMode, CardRow, CardState,
-    DisplayText, EngineState, Expect, FailureDiagnosis, HoldBrief, HoldKind, LeaseState, Locale,
-    MessageKey, MessageRef, Milestone, Outcome, PlainMessageRef, PremiseReport, ProofBundle,
-    ProofFailedRef, RouteOption, RunMode, Scalar, Snapshot, TextOrigin, TodoItem, TodoKind,
-    Urgency, ids::Kind,
+    ActionKind, ActionResult, ActionSpec, ActivityVerb, AttemptMode, CardRow, CardState, CauseAsk,
+    CauseAskState, DisplayText, EngineState, Expect, FailureDiagnosis, HoldBrief, HoldKind,
+    LeaseState, Locale, MessageKey, MessageRef, Milestone, Outcome, PlainMessageRef, PremiseReport,
+    ProofBundle, ProofFailedRef, RouteOption, RunMode, Scalar, Snapshot, TextOrigin, TodoItem,
+    TodoKind, Urgency, ids::Kind,
 };
 use ratatui::{crossterm::event::KeyCode, style::Color, text::Line};
 use serde_json::{Value, json};
@@ -252,11 +252,11 @@ fn report<'a>(v: &View<'a>) -> Option<&'a FailureDiagnosis> {
 /// request depends on them.
 fn content(v: &View) -> Value {
     let s = v.snapshot;
-    let holds: Vec<(&str, &Option<HoldBrief>)> = s
+    let holds: Vec<(&str, &Option<HoldBrief>, Option<CauseAskState>)> = s
         .cards
         .iter()
         .filter(|c| c.goal_id == v.goal.goal_id && c.state == CardState::Held)
-        .map(|c| (c.card_id.as_str(), &c.hold))
+        .map(|c| (c.card_id.as_str(), &c.hold, c.cause_ask))
         .collect();
     json!({
         "rows": rows(s, &v.goal.goal_id).collect::<Vec<_>>(),
@@ -321,6 +321,12 @@ fn row_params(s: &Snapshot, item: &TodoItem, action: ActionKind) -> Option<P> {
         (TodoKind::ProofFailed, ActionKind::ProofFixCard) => P::ProofFixCard {
             bundle_id: item.proof.as_ref()?.bundle_id.clone(),
         },
+        (TodoKind::NoCrossVerifier, ActionKind::GoalAcceptSingleJudge) => {
+            let goal = item.target.as_ref().filter(|t| t.kind == Kind::Goal)?;
+            P::GoalAcceptSingleJudge {
+                goal_id: goal.id.clone(),
+            }
+        }
         (TodoKind::Unhold, ActionKind::HoldAcceptReplan) => P::HoldAcceptReplan {
             card_id: item
                 .premise_report
@@ -423,7 +429,7 @@ struct Answer<'a> {
 
 /// The answers to a hold in the engine's order, one row each. The engine puts two actions on
 /// `3` and on `4`, and `2` has one answer for each route. Editing a card needs its current
-/// file, which no query returns, and the engine does not run `hold_ask_ai`: neither is one.
+/// file, which no query returns, so it is none.
 fn answers<'a>(v: &View, row: &TodoItem, d: &'a FailureDiagnosis) -> Vec<Answer<'a>> {
     let mut all = Vec::new();
     for spec in &d.actions {
@@ -462,6 +468,7 @@ fn answers<'a>(v: &View, row: &TodoItem, d: &'a FailureDiagnosis) -> Vec<Answer<
                     note: None,
                 }),
             ),
+            ActionKind::HoldAskAi => add(None, Some(P::HoldAskAi { card_id })),
             _ => {}
         }
     }
@@ -647,11 +654,18 @@ fn hold_key(v: &View, row: &TodoItem, d: &FailureDiagnosis, code: KeyCode) -> St
         }
     };
     match chosen.params {
-        None => Step::Write {
-            id: HINT.into(),
-            title: T::AskHint,
-            one_line: false,
-            pinned: true,
+        None => match suggested(v.locale, d) {
+            Some(text) => Step::Edit {
+                id: HINT.into(),
+                title: T::AskHint,
+                text,
+            },
+            None => Step::Write {
+                id: HINT.into(),
+                title: T::AskHint,
+                one_line: false,
+                pinned: true,
+            },
         },
         // Accepting the new plan belongs to the board row, which carries its version (§27.5).
         Some(params) if chosen.action == ActionKind::HoldAcceptReplan => {
@@ -660,6 +674,14 @@ fn hold_key(v: &View, row: &TodoItem, d: &FailureDiagnosis, code: KeyCode) -> St
         // The engine asks for the confirmation of all of these but opening the folder (§27.5).
         Some(params) => Step::Send(on_hold(row, params)),
     }
+}
+
+/// The hint an AI suggested for this hold, marked as such, for the person to change (§25.5).
+fn suggested(l: Locale, d: &FailureDiagnosis) -> Option<String> {
+    let explain = d.cause_ask.as_ref()?.explain.as_ref()?;
+    let hint = plain(&explain.suggested_hint.text().replace('\n', " "));
+    let text = format!("{}: {hint}", T::AiBased.text(l));
+    (!hint.trim().is_empty()).then(|| text.chars().take(HINT_MAX).collect())
 }
 
 fn accepts_replan(s: &Snapshot, row: &TodoItem) -> Option<P> {
@@ -1324,6 +1346,9 @@ fn draw_hold(v: &View, row: &TodoItem, d: &FailureDiagnosis, out: &mut Lines) ->
     if let Some(gate) = &d.same_gate {
         out.push(Line::from(span(notice(l, gate), GOLD)));
     }
+    if let Some(ask) = &d.cause_ask {
+        guess(l, ask, out);
+    }
     title(T::Tries, l, out);
     for (n, attempt) in d.attempts.iter().enumerate() {
         let model = &attempt.model;
@@ -1372,6 +1397,24 @@ fn draw_hold(v: &View, row: &TodoItem, d: &FailureDiagnosis, out: &mut Lines) ->
     }
     missing(l, d.log_tail.is_empty(), out);
     focus
+}
+
+/// What the AI said that the person asked about this hold. It stands under a title that calls
+/// it a guess. Its hint goes nowhere by itself: the person changes and sends it as the hint of
+/// the hold ([`suggested`]).
+fn guess(l: Locale, ask: &CauseAsk, out: &mut Lines) {
+    title(T::AiGuess, l, out);
+    if ask.state == CauseAskState::Asked {
+        out.push(Line::from(span(T::AiAsked.text(l), MUTED)));
+    }
+    if let Some(failed) = &ask.failed {
+        out.push(Line::from(span(notice(l, failed), GOLD)));
+    }
+    if let Some(explain) = &ask.explain {
+        block(l, &explain.summary, out);
+        out.push(Line::from(span(T::AiHint.text(l), MUTED)));
+        block(l, &explain.suggested_hint, out);
+    }
 }
 
 /// An empty part can mean that there was nothing or that it was not read.

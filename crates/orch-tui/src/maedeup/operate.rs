@@ -108,6 +108,8 @@ enum Purpose {
         title: T,
         one_line: bool,
         about: Option<Content>,
+        /// What the input line was opened with, if the person did not type all of it.
+        given: Option<String>,
     },
 }
 
@@ -2229,9 +2231,26 @@ impl Operate {
                         title,
                         one_line,
                         about,
+                        given: None,
                     },
                     now,
                 );
+            }
+            Step::Edit { id, title, text } => {
+                let about = self.current();
+                self.write(
+                    Purpose::Page {
+                        id,
+                        title,
+                        one_line: false,
+                        about,
+                        given: Some(text.clone()),
+                    },
+                    now,
+                );
+                if let Some(draft) = self.draft.get_mut() {
+                    draft.editor.insert(&text);
+                }
             }
         }
     }
@@ -2377,7 +2396,10 @@ impl Operate {
             Ok(false) => {}
         }
         let params = match purpose {
-            Purpose::Page { id, .. } => {
+            Purpose::Page { id, given, .. } => {
+                if given.is_some_and(|given| given.trim() == text) {
+                    return self.tell(T::EditFirst);
+                }
                 let request = self
                     .page()
                     .and_then(|(m, view)| (m.write)(&view, &id, text));
