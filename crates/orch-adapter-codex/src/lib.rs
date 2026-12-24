@@ -14,6 +14,8 @@ pub use rollout::Limit;
 pub use run::{Cancel, Stop, install_turn_supervisor};
 pub use worker::CodexAdapter;
 
+pub use run::LiveTurn;
+
 /// No raw CLI diagnostics, model output, or local paths in error messages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Failure {

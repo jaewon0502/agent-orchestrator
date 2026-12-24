@@ -15,6 +15,9 @@ use tempfile::{TempDir, tempdir};
 #[path = "process/schema.rs"]
 mod schema;
 
+#[path = "process/live.rs"]
+mod live;
+
 /// Compile the synthetic CLI once per test binary.
 fn compiled_fake() -> &'static Path {
     static FAKE: OnceLock<PathBuf> = OnceLock::new();

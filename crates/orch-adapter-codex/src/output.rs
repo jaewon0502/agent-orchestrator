@@ -262,7 +262,18 @@ impl Turn {
         self.thread.as_deref()
     }
 
-    pub fn feed(&mut self, mut data: &[u8], eof: bool) -> Result<(), Failure> {
+    #[cfg(test)]
+    pub fn feed(&mut self, data: &[u8], eof: bool) -> Result<(), Failure> {
+        self.feed_heard(data, eof, &mut |_| ())
+    }
+
+    /// Take the next bytes of the stream and tell `heard` each whole line it accepted.
+    pub fn feed_heard(
+        &mut self,
+        mut data: &[u8],
+        eof: bool,
+        heard: &mut dyn FnMut(&str),
+    ) -> Result<(), Failure> {
         while !data.is_empty() || (eof && !self.pending.is_empty()) {
             let end = data.iter().position(|&c| c == b'\n');
             let n = end.unwrap_or(data.len());
@@ -274,12 +285,14 @@ impl Turn {
                 break;
             }
             data = end.map_or(&[][..], |pos| &data[pos + 1..]);
-            if !self.pending.trim_ascii().is_empty() {
-                let value =
-                    serde_json::from_slice(&self.pending).map_err(|_| Failure::MalformedOutput)?;
+            let line = std::mem::take(&mut self.pending);
+            let line = line.trim_ascii();
+            if !line.is_empty() {
+                let line = str::from_utf8(line).map_err(|_| Failure::MalformedOutput)?;
+                let value = serde_json::from_str(line).map_err(|_| Failure::MalformedOutput)?;
                 self.event(value)?;
+                heard(line);
             }
-            self.pending.clear();
         }
         Ok(())
     }
@@ -402,6 +415,29 @@ mod tests {
         "{\"type\":\"thread.started\",\"thread_id\":\"019bd247-ad49-7000-a000-000000000001\"}\n",
         "{\"type\":\"turn.started\"}\n"
     );
+
+    #[test]
+    fn each_accepted_line_is_heard_once_and_whole_however_it_arrives() {
+        let lines = [
+            r#"{"type":"thread.started","thread_id":"019bd247-ad49-7000-a000-000000000001"}"#,
+            r#"{"type":"turn.started"}"#,
+            r#"{"type":"item.started","item":{"type":"command_execution","command":"한글"}}"#,
+        ];
+        let input = format!("{}\r\n\n {}\n{}", lines[0], lines[1], lines[2]);
+        for size in [1, 7, input.len()] {
+            let mut turn = Turn::default();
+            let mut heard = Vec::new();
+            for bytes in input.as_bytes().chunks(size) {
+                turn.feed_heard(bytes, false, &mut |line| heard.push(line.to_owned()))
+                    .unwrap();
+            }
+            // The last line has no end yet: it can still grow.
+            assert_eq!(heard, lines[..2], "{size}");
+            turn.feed_heard(&[], true, &mut |line| heard.push(line.to_owned()))
+                .unwrap();
+            assert_eq!(heard, lines, "{size}");
+        }
+    }
 
     #[test]
     fn a_split_utf8_sequence_and_unterminated_last_line_are_supported() {

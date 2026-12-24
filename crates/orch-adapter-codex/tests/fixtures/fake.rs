@@ -439,6 +439,16 @@ fn main() {
     }
     println!(r#"{{"type":"thread.started","thread_id":"{thread}"}}"#);
     println!(r#"{{"type":"turn.started"}}"#);
+    if mode == "live" {
+        // Go on only once the caller has heard of this tool: never, if lines come at the end.
+        println!(
+            r#"{{"type":"item.started","item":{{"id":"item_0","type":"command_execution","command":"cargo test"}}}}"#
+        );
+        std::io::stdout().flush().unwrap();
+        while !home.join("heard").exists() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
     if matches!(mode.as_str(), "web-search" | "web-search-eof") {
         // Item shape of `codex exec --json`; the managed config disables this tool.
         let event = r#"{"type":"item.started","item":{"id":"item_0","type":"web_search","query":"example"}}"#;
