@@ -859,6 +859,8 @@ fn a_resident_manager_refuses_to_upgrade_a_v3_database_with_needs_cards_goals() 
         err.contains("needs_cards"),
         "expected needs_cards refusal in stderr: {err:?}"
     );
+    // It says what to do about them.
+    assert!(err.contains("orch goal cancel"), "{err:?}");
     assert!(!install.socket().exists());
     assert!(!install.0.join("orch.db.v3.bak").exists());
 

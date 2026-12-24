@@ -256,7 +256,10 @@ fn lock_state_with(
                 .map_err(orch_store::StoreError::from)?;
             if has_needs_cards {
                 return Err(Error::Invalid(
-                    "cannot upgrade v3 database with pending needs_cards goals",
+                    "goals of the earlier orch still wait for a card file (needs_cards; `orch status` \
+                     lists them). Give each its cards with the earlier version (`orch card add \
+                     <goal> --file <cards.json>`) or drop it there (`orch goal cancel <goal>`), \
+                     then start this version again. Nothing was changed",
                 ));
             }
         }
