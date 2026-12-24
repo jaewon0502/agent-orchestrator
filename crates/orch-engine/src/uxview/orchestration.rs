@@ -22,7 +22,7 @@ use crate::hold_actions::LOGIN_REASON;
 /// The routes the store knows and the attempts that run on them, read once for the card rows
 /// and the orchestration view of one snapshot.
 pub(super) struct Routes {
-    offerings: HashMap<String, OfferingMeta>,
+    pub(super) offerings: HashMap<String, OfferingMeta>,
     pub running: Vec<(AttemptRow, ModelInfo)>,
 }
 

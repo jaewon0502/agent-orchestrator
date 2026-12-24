@@ -208,16 +208,17 @@ impl Feed {
                 next.banners.push(banner.clone());
             }
         }
-        // The database holds no activity: the last one told stays while the attempt does.
+        // The database holds nothing a worker told: its last line stays while the attempt does.
         for card in next.cards.iter_mut().filter(|c| c.attempt_id.is_some()) {
             let shown = self
                 .current
                 .cards
                 .iter()
                 .find(|c| c.card_id == card.card_id);
-            card.activity = shown
+            let told = shown
                 .filter(|c| c.attempt_id == card.attempt_id)
                 .and_then(|c| c.activity.clone());
+            card.activity = told.or(card.activity.take());
         }
         let quota_deadline = next_quota_deadline(conn, facts, &next.limits, now)?;
         let retry_deadline = stall::next_retry(conn, now)?;

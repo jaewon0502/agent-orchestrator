@@ -1134,6 +1134,59 @@ pub fn valid_diagnosis(report: &FailureDiagnosis) -> bool {
         })
 }
 
+/// What the last finished attempt of a card that goes on was turned down for: the line that
+/// says why it is worked on again (§26.2). None when no check and no judge turned it down.
+///
+/// # Errors
+/// Propagates SQLite errors.
+pub(super) fn last_result(
+    conn: &Connection,
+    card_id: &str,
+    offerings: &HashMap<String, OfferingMeta>,
+) -> Result<Option<MessageRef>, StoreError> {
+    let attempts = read::list_attempts_for_card(conn, card_id)?;
+    let Some(last) = attempts.iter().rposition(|a| a.ended_at.is_some()) else {
+        return Ok(None);
+    };
+    let Some(card) = read::get_card(conn, card_id)? else {
+        return Ok(None);
+    };
+    let has_v4 = orch_store::user_version(conn)? >= 4;
+    let loaded = load_attempt(conn, &card, &attempts, last, offerings, &[], has_v4)?;
+    let findings = loaded.verdict.map_or(0, |v| v.findings_count);
+    let num = i64::try_from(last + 1).unwrap_or(i64::MAX);
+    Ok(turned_down(num, &loaded.brief, findings))
+}
+
+/// The check or the judge that turned attempt `num` down.
+fn turned_down(num: i64, attempt: &AttemptBrief, findings: i64) -> Option<MessageRef> {
+    let failed = |key, test: &DisplayText| {
+        msg(
+            key,
+            &[("attempt", Scalar::Int(num))],
+            vec![("failed_test", test.clone())],
+        )
+    };
+    match (attempt.check_stage.as_deref(), attempt.failed_tests.first()) {
+        (Some("acceptance"), Some(test)) => {
+            Some(failed(MessageKey::DiagnosisTestFailedAcceptance, test))
+        }
+        (Some("full_test"), Some(test)) => {
+            Some(failed(MessageKey::DiagnosisTestFailedFullTest, test))
+        }
+        _ if attempt.verdict == Some(VerdictValue::Fail) => Some(msg(
+            MessageKey::DiagnosisVerdictFail,
+            &[
+                ("attempt", Scalar::Int(num)),
+                ("findings", Scalar::Int(findings)),
+            ],
+            Vec::new(),
+        )),
+        (Some(stage), _) => Some(check_failed(stage, Scalar::Int(1))),
+        _ => None,
+    }
+}
+
 fn build_summary(inputs: &DiagnosisInputs) -> (MessageRef, MessageRef, MessageRef) {
     let hold_kind = inputs.hold_kind;
     let attempts = &inputs.attempts;
@@ -1168,45 +1221,25 @@ fn build_summary(inputs: &DiagnosisInputs) -> (MessageRef, MessageRef, MessageRe
         })
     } else {
         match last_worker.or(inputs.lineage_cause.as_ref().map(|(num, a)| (*num, a))) {
-            Some((attempt_num, last)) => {
-                match (last.check_stage.as_deref(), last.failed_tests.first()) {
-                    (Some("acceptance"), Some(test)) => msg(
-                        MessageKey::DiagnosisTestFailedAcceptance,
-                        &[("attempt", Scalar::Int(attempt_num))],
-                        vec![("failed_test", test.clone())],
-                    ),
-                    (Some("full_test"), Some(test)) => msg(
-                        MessageKey::DiagnosisTestFailedFullTest,
-                        &[("attempt", Scalar::Int(attempt_num))],
-                        vec![("failed_test", test.clone())],
-                    ),
-                    _ if last.verdict == Some(VerdictValue::Fail) => msg(
-                        MessageKey::DiagnosisVerdictFail,
-                        &[
-                            ("attempt", Scalar::Int(attempt_num)),
-                            ("findings", Scalar::Int(latest_verdict_findings)),
-                        ],
-                        Vec::new(),
-                    ),
-                    (Some(stage), _) => check_failed(stage, Scalar::Int(1)),
-                    _ if matches!(
+            Some((attempt_num, last)) => turned_down(attempt_num, last, latest_verdict_findings)
+                .unwrap_or_else(|| {
+                    if matches!(
                         last.outcome,
                         Outcome::Transient
                             | Outcome::TimeoutInfra
                             | Outcome::HarnessDrift
                             | Outcome::ResourcePressure
                             | Outcome::ResourceLeak
-                    ) =>
-                    {
+                    ) {
                         msg(
                             MessageKey::DiagnosisCheckNotRunRunnerCrashed,
                             &[("attempt", Scalar::Int(attempt_num))],
                             Vec::new(),
                         )
+                    } else {
+                        on_hold()
                     }
-                    _ => on_hold(),
-                }
-            }
+                }),
             None => on_hold(),
         }
     };

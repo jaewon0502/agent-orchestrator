@@ -3,12 +3,12 @@
 //! + the events after it = the next snapshot"), `seq` rising by one per event.
 
 use orch_contract::{
-    ActivityVerb, EngineState, GoalPhase, LeaseState, Milestone, ModelConfidence, Snapshot,
-    UxEvent, UxEventBody, reduce, reduce_all,
+    ActivityVerb, EngineState, GoalPhase, LeaseState, MessageKey, Milestone, ModelConfidence,
+    Scalar, Snapshot, UxEvent, UxEventBody, reduce, reduce_all,
 };
 use orch_engine::human::wire;
 use orch_engine::manager::codec::spec_to_value;
-use orch_engine::model::{CardKind, CardSpec};
+use orch_engine::model::{Acceptance, CardKind, CardSpec};
 use orch_engine::uxview::{self, Catchup, EngineFacts, Feed, RING, TodoVersions};
 
 use super::{DAY, Db, NOW, assert_could_send, db, facts, ids};
@@ -540,4 +540,134 @@ fn a_goal_carries_the_progress_of_its_milestones() {
     state(&db, "C00001", "queued");
     let events = step(&db, &mut feed, NOW + 3.0);
     assert!(!kinds(&events).contains(&"goal_upsert".to_owned()));
+}
+
+#[test]
+fn a_card_with_no_worker_on_it_says_the_step_it_is_in() {
+    let db = db();
+    db.goal("G00001", "active", "Goal");
+    db.card("C00001", "G00001", "checking", None, 50.0);
+    db.card("C00002", "G00001", "waiting", None, 50.0);
+    let test = CardSpec::new("tests", CardKind::Test, "t", "g");
+    spec(&db, "C00001", &test);
+    let mut build = CardSpec::new("build", CardKind::Build, "t", "g");
+    build.acceptance = Some(Acceptance {
+        card: "C00001".to_owned(),
+        paths: vec!["tests/test_a.py".to_owned()],
+        test_ids: vec![
+            "tests/test_a.py::a".to_owned(),
+            "tests/test_a.py::b".to_owned(),
+        ],
+    });
+    spec(&db, "C00002", &build);
+    let mut feed = start(&db);
+    let mut at = NOW;
+    let mut shown = |to: &str| {
+        at += 1.0;
+        state(&db, "C00001", to);
+        step(&db, &mut feed, at);
+        let line = feed.snapshot().cards[0].activity.clone();
+        line.map(|l| (l.verb, l.stage.map(|s| (s.key, s.args))))
+    };
+    let plain = |key| Some((key, std::collections::BTreeMap::new()));
+    for (to, verb, stage) in [
+        (
+            "judging",
+            ActivityVerb::Judging,
+            plain(MessageKey::StageJudging),
+        ),
+        (
+            "checking",
+            ActivityVerb::Checking,
+            plain(MessageKey::StageChecking),
+        ),
+        (
+            "queued",
+            ActivityVerb::Merging,
+            plain(MessageKey::StageQueued),
+        ),
+        (
+            "merging",
+            ActivityVerb::Merging,
+            plain(MessageKey::StageMerging),
+        ),
+        (
+            "waiting_env",
+            ActivityVerb::WaitingEnv,
+            plain(MessageKey::StageWaitingEnv),
+        ),
+        (
+            "red_check",
+            ActivityVerb::Checking,
+            Some((
+                MessageKey::StageRedCheck,
+                [("tests".to_owned(), Scalar::Int(2))].into(),
+            )),
+        ),
+    ] {
+        assert_eq!(shown(to), Some((verb, stage)), "{to}");
+    }
+    assert_eq!(shown("merged"), None);
+}
+
+/// §26.2: the result of a check stays on the card until the next event, so that a person sees
+/// why it is worked on again.
+#[test]
+fn a_card_that_goes_again_says_what_its_last_check_failed() {
+    let db = db();
+    db.goal("G00001", "active", "Goal");
+    db.card("C00001", "G00001", "running", None, 50.0);
+    let chore = CardSpec::new("chore", CardKind::Chore, "t", "g");
+    spec(&db, "C00001", &chore);
+    db.attempt("A00001", "C00001", 60.0, None);
+    let mut feed = start(&db);
+    assert_eq!(feed.snapshot().cards[0].activity, None);
+    let result = |feed: &Feed| {
+        let line = feed.snapshot().cards[0].activity.clone().expect("a line");
+        let stage = line.stage.expect("the last result");
+        (line.verb, stage.key, stage.args["check_id"].clone())
+    };
+
+    set(
+        &db,
+        "UPDATE attempts SET ended_at = 90.0, outcome = 'succeeded' WHERE id = 'A00001'",
+    );
+    set(
+        &db,
+        "INSERT INTO check_results (repo_id, purpose, tree, config_key, outcome, report, \
+         card_id, attempt_id, checked_at) VALUES ('R00001', 'attempt', 't1', 'k', 'fail', \
+         '{\"stage\": \"acceptance\", \"failures\": 1}', 'C00001', 'A00001', 91.0)",
+    );
+    set(
+        &db,
+        "INSERT INTO lineage_strikes (lineage_id, card_id, test_ids, attempt_id, reason, \
+         created_at) VALUES ('L00001', 'C00001', '[]', 'A00001', 'acceptance criteria failed', \
+         92.0)",
+    );
+    state(&db, "C00001", "ready");
+    step(&db, &mut feed, NOW + 1.0);
+    let failed = MessageKey::DiagnosisSameGateCheck;
+    let gate = Scalar::Str("acceptance".to_owned());
+    assert_eq!(result(&feed).1, failed);
+    assert_eq!(result(&feed).2, gate);
+
+    // The next attempt has not reported anything yet.
+    db.attempt("A00002", "C00001", 100.0, None);
+    state(&db, "C00001", "running");
+    step(&db, &mut feed, NOW + 2.0);
+    assert_eq!(result(&feed), (ActivityVerb::Thinking, failed, gate));
+
+    // What the worker says takes its place, and stays when something else changes.
+    let mut line = feed.snapshot().cards[0].activity.clone().unwrap();
+    line.verb = ActivityVerb::Reading;
+    line.stage = None;
+    let told = UxEventBody::Activity {
+        card_id: "C00001".to_owned(),
+        attempt_id: "A00002".to_owned(),
+        line: line.clone(),
+    };
+    assert_eq!(feed.emit(vec![told], NOW + 3.0), 1);
+    db.goal("G00002", "active", "Other");
+    step(&db, &mut feed, NOW + 4.0);
+    assert_eq!(feed.snapshot().cards[0].activity, Some(line));
 }

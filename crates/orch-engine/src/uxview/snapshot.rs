@@ -18,7 +18,9 @@ use serde_json::Value;
 
 use super::orchestration::{Routes, build_orchestration_view};
 use super::todo::{self, HoldRow, Inputs};
-use super::{EngineFacts, TodoVersions, day_start, shown, verify_share_actual};
+use super::{
+    EngineFacts, TodoVersions, day_start, diagnosis, shown, stage, verify_share_actual,
+};
 use crate::control::PAUSE_KV_KEY;
 use crate::hold_actions::workspace_refusal;
 use crate::human::wire::MAX_MESSAGE_BYTES;
@@ -797,17 +799,40 @@ pub fn explained(
         let Some(stalled) = stalls.get(&card.card_id) else {
             continue;
         };
-        let verb = match stalled.why {
-            Stall::Running | Stall::Next => continue,
-            Stall::NoRoute => ActivityVerb::WaitingLimit,
-            Stall::Retry { .. } => ActivityVerb::Retrying,
+        let step = match stalled.why {
+            Stall::Next | Stall::WaitingEnv => stage::step(conn, card)?,
+            _ => None,
+        };
+        let verb = match (&stalled.why, &step) {
+            (_, Some((verb, _))) => *verb,
+            // What a worker does before it reports anything.
+            (Stall::Running, _) => ActivityVerb::Thinking,
+            (Stall::NoRoute, _) => ActivityVerb::WaitingLimit,
+            (Stall::Retry { .. }, _) => ActivityVerb::Retrying,
             _ => ActivityVerb::Idle,
         };
+        // The last result stays until the next event (§26.2). A held card has its diagnosis.
+        let again = matches!(
+            card.state,
+            CardState::Waiting | CardState::Ready | CardState::Running
+        );
+        let stage = match step {
+            Some((_, stage)) => Some(stage),
+            None if again => diagnosis::last_result(conn, &card.card_id, &routes.offerings)?,
+            None => None,
+        };
+        let object = match &stalled.why {
+            Stall::Running | Stall::Next => None,
+            why => Some(shown(&why.code(), TextOrigin::Engine)),
+        };
+        if stage.is_none() && object.is_none() {
+            continue;
+        }
         card.activity = Some(ActivityLine {
             at: stalled.since,
             verb,
-            object: Some(shown(&stalled.why.code(), TextOrigin::Engine)),
-            stage: None,
+            object,
+            stage,
             idle_s: 0,
             tool_calls: 0,
         });
@@ -1005,6 +1030,9 @@ fn collect_display_texts(snap: &mut Snapshot) -> Vec<&mut DisplayText> {
     for c in &mut snap.cards {
         out.push(&mut c.title);
         out.push(&mut c.lineage_name);
+        if let Some(stage) = c.activity.as_mut().and_then(|line| line.stage.as_mut()) {
+            collect_message_texts(stage, &mut out);
+        }
     }
     for item in snap
         .todo

@@ -18,6 +18,7 @@ mod orchestration;
 pub mod peek;
 pub mod settings;
 mod snapshot;
+mod stage;
 mod todo;
 
 pub use feed::{Catchup, Feed, HEARTBEAT_S, RING};
