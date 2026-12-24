@@ -422,7 +422,13 @@ fn land_branch(
     }
     let existing = resolve_ref_commit(source, &full_ref);
 
-    if !may_move(source, &full_ref, existing.as_deref(), last_landed_sha)? {
+    // Already at `sha`: an earlier landing moved it, but was not recorded.
+    let last = if existing.as_deref() == Some(sha) {
+        Some(sha)
+    } else {
+        last_landed_sha
+    };
+    if !may_move(source, &full_ref, existing.as_deref(), last)? {
         return Ok(LandingOutcome::BranchDiverged {
             ref_name,
             suggested_ref: next_available_branch(source, &format!("orch/{goal_id}")),
@@ -1190,6 +1196,7 @@ pub(super) mod tests {
             source_repo: &repos.source,
             default_branch: "main",
             target: LandingTarget::Branch,
+            branch: None,
             last_landed_branch_sha: None,
             guard: &repos.guard,
         };

@@ -37,6 +37,18 @@ pub(crate) enum Step {
     Fix,
 }
 
+impl Step {
+    /// The stage its calls are timed under.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Questions => "questions",
+            Self::Blueprint => "blueprint",
+            Self::Cards => "plan",
+            Self::Fix => "fix",
+        }
+    }
+}
+
 /// Why no account can make the model call a goal needs next (§25.1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -217,7 +229,11 @@ pub(crate) fn revise_blueprint(
     }
     orch_store::write(conn, |tx| {
         in_phase(tx, goal_id, &["blueprint"])?;
-        countdown_in(tx, goal_id, None, now)?;
+        // The next version starts a countdown of its own, unless the person stopped this one:
+        // then every version waits for them (`blueprint_hold`).
+        if v4::get_phase0_session(tx, goal_id)?.is_some_and(|r| r.countdown_deadline.is_some()) {
+            countdown_in(tx, goal_id, None)?;
+        }
         if request.is_some()
             && let Some(shown) = v4::latest_blueprint(tx, goal_id)?
         {

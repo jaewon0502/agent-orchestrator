@@ -8,7 +8,7 @@ use orch_contract::{
     ApprovalMode, ArenaSpec, ArtifactForm, Blueprint, BlueprintRef, Check, CommonContracts,
     ConfirmInfo, DisplayText, EstimateTier, EtaEstimate, FieldOrigin, FreeDesign, GuardrailKind,
     GuardrailSpec, LandingTarget, LimitPreset, LimitSafety, MessageKey, MessageRef, ModelInfo,
-    PlaybookKind, Scalar, SkeletonEntry, StateEdge, TextOrigin, Violation,
+    PlaybookKind, Requirement, Scalar, SkeletonEntry, StateEdge, TextOrigin, Violation,
 };
 use orch_store::v4::{self, BlueprintRow};
 use orch_store::{Connection, StoreError};
@@ -639,7 +639,11 @@ pub(super) fn reopen(
         .into_iter()
         .find(|m| mode.as_deref() == Some(m.as_str()) && row.approval_mode != m.as_str());
     if let Some(mode) = mode
-        && let Some(mut bp) = row_to_blueprint(&row, derive_blueprint_eta(tx)?)
+        && let Some(mut bp) = row_to_blueprint(
+            &row,
+            derive_blueprint_eta(tx)?,
+            orch_store::read::follows_goal(tx, goal_id)?,
+        )
     {
         set_mode(&mut bp, mode);
         bp.hash = canonical_blueprint_hash(&bp)?;

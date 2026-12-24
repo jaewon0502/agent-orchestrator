@@ -42,9 +42,9 @@ use orch_contract::{
     ActionParams, ActionRequest, ActionResponse, ActionResult, ActionStatus, AnswerChoice,
     ApprovalMode, AttachmentIn, Blueprint, BlueprintRef, Briefing, CliDetect, ConfirmState,
     DetectReport, DisplayText, DockerDetect, DoctorReport, FolderInfo, FolderKind, JudgeDiversity,
-    LandingTarget, LeaseState, Locale, MessageKey, MessageRef, Milestone, OrchestrationView,
-    PersonalSkill, PlanPreview, RoleRouteView, RouteOption, RunMode, Scalar, SettingChange,
-    SettingsView, TargetRef, TextOrigin, TodoKind, UxEvent, UxEventBody, Violation,
+    LandingTarget, LeaseState, Locale, MessageKey, MessageRef, Milestone, PersonalSkill,
+    PlanPreview, RoleRouteView, RouteOption, RunMode, Scalar, SettingChange, SettingsView,
+    TargetRef, TextOrigin, TodoKind, UxEvent, UxEventBody, Violation,
 };
 use orch_store::Connection;
 use serde_json::{Map, Value};
@@ -1482,7 +1482,7 @@ impl Board {
                 &["planning", "launching"],
                 |conn, goal| drive::revise_plan(conn, goal, text, now),
             )),
-            ActionParams::LaunchReplaceCards { cards_json } => {
+            ActionParams::LaunchReplaceCards { cards_json, .. } => {
                 Some(self.resolve_abs_state_root(conn).and_then(|root| {
                     launch_replace_cards_action(conn, req, &root, cards_json, now)
                 }))
@@ -2049,67 +2049,16 @@ impl Board {
         let Some(checks) = self.undo_checks(conn, &goal.repo_id)? else {
             return Ok((refused(req), Vec::new()));
         };
-        match execute_undo_goal_with_check(
-            conn,
-            Path::new(&repo.canonical_path),
-            Some(Path::new(&repo.source_path)),
-            &self.folder_guard,
-            goal_id,
-            now,
-            |wt, scope| match (&self.undo_check, &configured) {
-                (Some(hook), _) => hook(wt, scope),
-                (None, Some(cfg)) => cfg.run(wt, scope),
-                (None, None) => Ok(false),
-            },
-        ) {
-            Ok(UndoGoalOutcome::Undone {
-                revert_merge_ids,
-                held_card_ids,
-                reverted_branch,
-                ..
-            }) => {
-                let mut effects =
-                    Vec::with_capacity(1 + held_card_ids.len() + revert_merge_ids.len());
-                effects.push(TargetRef {
-                    kind: Kind::Goal,
-                    id: goal_id.to_owned(),
-                });
-                for cid in held_card_ids {
-                    effects.push(TargetRef {
-                        kind: Kind::Card,
-                        id: cid,
-                    });
-                }
-                let mut events = Vec::new();
-                if let Some(last_revert) = revert_merge_ids.last() {
-                    events.push(UxEventBody::Undo {
-                        goal_id: goal_id.to_owned(),
-                        merge_id: last_revert.clone(),
-                        state: "done".to_owned(),
-                    });
-                }
-                if let Some(branch) = reverted_branch {
-                    let back = finish::taken_back(conn, goal_id, branch, now);
-                    events.extend(back.map_err(drop)?);
-                }
-                for mid in revert_merge_ids {
-                    effects.push(TargetRef {
-                        kind: Kind::Merge,
-                        id: mid,
-                    });
-                }
-                Ok((
-                    ActionResponse {
-                        request_id: req.request_id.clone(),
-                        status: ActionStatus::Done,
-                        receipt: None,
-                        error: None,
-                        challenge: None,
-                        effects,
-                        result: None,
-                    },
-                    events,
-                ))
+        let canonical = PathBuf::from(&repo.canonical_path);
+        let source = PathBuf::from(&repo.source_path);
+        match prepare_undo_goal(conn, &canonical, Some(&source), &self.folder_guard, goal_id) {
+            Ok(Ok(ready)) => {
+                let job = Job::UndoGoal {
+                    ready,
+                    canonical,
+                    source,
+                };
+                self.accept_undo(req, job, checks)
             }
             Ok(Err(UndoGoalOutcome::Stale)) => {
                 Ok((crate::control::stale(req.request_id.clone()), Vec::new()))
@@ -2340,24 +2289,36 @@ impl Board {
         };
         let abs_root = self.resolve_abs_state_root(conn)?;
         let canonical = canonical_of(&abs_root, &repo)?;
-        let (base_sha, start_tree, source_tree) =
-            match orch_store::read::list_attempts_for_card(conn, card_id)
-                .map_err(drop)?
-                .pop()
-            {
-                Some(attempt) => {
-                    let source = attempt
-                        .result_tree
-                        .filter(|t| !t.trim().is_empty())
-                        .unwrap_or_else(|| attempt.start_tree.clone());
-                    (attempt.base_sha, attempt.start_tree, source)
-                }
-                None => {
-                    let main_sha = canonical.rev_parse("refs/heads/main").map_err(drop)?;
-                    let main_tree = canonical.tree_of(&main_sha).map_err(drop)?;
-                    (main_sha, main_tree.clone(), main_tree)
-                }
-            };
+        let last = orch_store::read::list_attempts_for_card(conn, card_id)
+            .map_err(drop)?
+            .pop();
+        let (base_sha, start_tree) = match &last {
+            Some(attempt) => (attempt.base_sha.clone(), attempt.start_tree.clone()),
+            None => {
+                let main_sha = canonical.rev_parse("refs/heads/main").map_err(drop)?;
+                let main_tree = canonical.tree_of(&main_sha).map_err(drop)?;
+                (main_sha, main_tree)
+            }
+        };
+        let submitted = last
+            .as_ref()
+            .and_then(|a| a.result_tree.as_deref())
+            .filter(|t| !t.trim().is_empty());
+        let record = orch_store::read::kv_get(conn, &workspace_kv_key(card_id)).map_err(drop)?;
+        let recorded = |name: &str| record.as_ref()?.get(name)?.as_str();
+        // An attempt by hand was made in the folder of the record. What a person changed still
+        // counts from the worker's tree that folder was first filled with.
+        let by_hand = last.as_ref().is_some_and(|a| a.offering_id == "human");
+        let mut source = WorkspaceSource {
+            base_sha: Some(&base_sha),
+            start_tree: Some(&start_tree),
+            source_tree: recorded("source_tree").filter(|_| by_hand),
+            attempt: if by_hand {
+                recorded("source_attempt")
+            } else {
+                last.as_ref().map(|a| a.id.as_str())
+            },
+        };
 
         let human_root = abs_root.join("human");
         if human_root.exists() {

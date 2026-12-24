@@ -200,8 +200,8 @@ fn open_screen(query: &str, label: MessageKey) -> ActionSpec {
 }
 
 /// The goals among `sessions` that wait for a person (§26.4): questions to answer, a design to
-/// confirm, or a recovery menu to choose from. A goal whose next model call finds no account is
-/// one too, though a limit that resets needs nobody.
+/// confirm, a plan to start, or a recovery menu to choose from. A goal whose next model call finds
+/// no account is one too, though a limit that resets needs nobody.
 pub(super) fn phase0_rows(
     conn: &Connection,
     sessions: &[Phase0Session],
@@ -228,22 +228,17 @@ pub(super) fn phase0_rows(
                 if s.blueprint.is_none() || s.countdown_deadline.is_some() || turn.ask.is_some() {
                     continue;
                 }
-                let open = ActionSpec {
-                    action: None,
-                    query: Some("blueprint".to_owned()),
-                    copy: None,
-                    key: "enter".to_owned(),
-                    label: plain(MessageKey::ViewBlueprint),
-                    human_only: false,
-                    needs_confirm: false,
-                    destructive: false,
-                    params: Vec::new(),
-                };
                 if drive::design_failed(&turn) {
                     (TodoKind::PlanFailed, drive::design_actions())
                 } else {
+                    let open = open_screen("blueprint", MessageKey::ViewBlueprint);
                     (TodoKind::Phase0Waiting, vec![open])
                 }
+            }
+            // A plan whose countdown stopped, or that never had one, waits for its start.
+            GoalPhase::Launching if s.plan.is_some() && s.countdown_deadline.is_none() => {
+                let open = open_screen("plan", MessageKey::ViewPlan);
+                (TodoKind::Phase0Waiting, vec![open])
             }
             GoalPhase::PrepFailed => (TodoKind::PrepFailed, menu().unwrap_or_default()),
             GoalPhase::Planning => match menu() {

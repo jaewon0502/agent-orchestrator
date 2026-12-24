@@ -13,7 +13,7 @@ mod prompt;
 pub(super) use brief::{BRIEF_MAX, goal_brief};
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
@@ -44,7 +44,7 @@ use crate::phase0::blueprint::{
     save_blueprint, validate_blueprint,
 };
 use crate::phase0::drive::{self, COUNTDOWN_S, DRAFT_TRIES, Drive, RouteGap, RouteWait, Step};
-use crate::phase0::folder::FolderGuard;
+use crate::phase0::folder::{self, FolderGuard};
 use crate::phase0::gate;
 use crate::phase0::proof::{ProofSelector, load_bundle};
 use crate::phase0::seed::{self, SeedError, SeedRequest, initial_steps, prepare_seed, set_step};
@@ -179,6 +179,8 @@ pub(super) struct Planning {
     connected: bool,
     /// When a goal may be tried again after a failure that was not its own.
     retry_at: BTreeMap<String, f64>,
+    /// How often in a row the person's repository could not be read, by goal.
+    unread: BTreeMap<String, u32>,
     /// Routes left out for a while, by offering: until when, and what a goal that waits for one
     /// says of it.
     resting: BTreeMap<String, (f64, RouteGap)>,
@@ -918,7 +920,8 @@ fn base<'a>(
     goal: &'a Goal,
     now: f64,
 ) -> Result<draft::Base<'a>> {
-    let (playbook, playbook_reason, playbook_auto) = goal_playbook(conn, goal)?;
+    let (landing, available) = landing_choice(conn);
+    let (playbook, playbook_reason, playbook_auto) = goal_playbook(conn, &cx.paths.root, goal)?;
     Ok(draft::Base {
         goal_id: &goal.session.goal_id,
         version: goal.blueprint.as_ref().map_or(1, |b| b.version + 1),
@@ -927,6 +930,9 @@ fn base<'a>(
         playbook_reason,
         playbook_auto,
         python: cx.python,
+        landing,
+        available,
+        limits: limit_choice(conn),
         now,
     })
 }
@@ -956,21 +962,7 @@ fn take_blueprint(
     now: f64,
 ) -> Result<()> {
     let s = &goal.session;
-    let (landing, available) = landing_choice(conn);
-    let (playbook, playbook_reason, playbook_auto) = goal_playbook(conn, &cx.paths.root, goal)?;
-    let base = draft::Base {
-        goal_id: &s.goal_id,
-        version: goal.blueprint.as_ref().map_or(1, |b| b.version + 1),
-        approval_mode: s.approval_mode,
-        playbook,
-        playbook_reason,
-        playbook_auto,
-        python: cx.python,
-        landing,
-        available,
-        limits: limit_choice(conn),
-        now,
-    };
+    let base = base(conn, cx, goal, now)?;
     let state = drive::load(conn, &s.goal_id, Step::Blueprint)?;
     let last_try = state.tries + 1 >= DRAFT_TRIES;
     let mut next = match draft::blueprint(answer, &base) {
@@ -978,21 +970,7 @@ fn take_blueprint(
         Err(why) if !last_try => {
             return note(conn, &s.goal_id, state, malformed(&why), now);
         }
-        Err(_) => {
-            // The screen needs a design to act on. A person changes the one they have, or the
-            // engine's plain one, from the row that says so; Auto does not confirm it (`tries`).
-            if goal.blueprint.is_none() {
-                let plain = draft::plain_blueprint(&s.input_text.text, &base)
-                    .map_err(|_| Error::Invalid("cannot assemble a plain design"))?;
-                save_blueprint(conn, &plain).map_err(unreadable)?;
-            }
-            let given_up = Drive {
-                tries: DRAFT_TRIES,
-                ..Drive::new(Step::Blueprint)
-            };
-            orch_store::write(conn, |tx| drive::save(tx, &s.goal_id, &given_up, now))?;
-            return Ok(());
-        }
+        Err(_) => return stand_in(conn, goal, &base),
     };
     if let Some(last) = &goal.blueprint {
         keep_choices(&mut next, last);
@@ -1201,12 +1179,25 @@ fn plan_violations(
     specs: &[CardSpec],
     now: f64,
 ) -> Result<Vec<Violation>> {
+    let (errors, more) = plan_errors(conn, git, goal_id, specs, now)?;
+    let mut violations = draft::violations(&errors);
+    violations.extend(more);
+    Ok(violations)
+}
+
+/// What intake refuses in the cards, and what is wrong with the plan as a whole.
+fn plan_errors(
+    conn: &Connection,
+    git: Option<&Canonical>,
+    goal_id: &str,
+    specs: &[CardSpec],
+    now: f64,
+) -> Result<(Vec<IntakeError>, Option<Violation>)> {
     let paths = git.and_then(main_paths);
     let intake =
         session::try_intake(conn, goal_id, specs, paths.as_deref(), now).map_err(refused)?;
-    let mut violations = draft::violations(&intake.errors);
-    violations.extend(draft::milestone_problem(specs).map(plan_violation));
-    Ok(violations)
+    let more = draft::plan_problem(specs).map(plan_violation);
+    Ok((intake.errors, more))
 }
 
 fn main_paths(git: &Canonical) -> Option<Vec<String>> {

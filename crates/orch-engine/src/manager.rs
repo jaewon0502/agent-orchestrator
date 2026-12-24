@@ -17,7 +17,7 @@ mod end_mark;
 pub(crate) mod engine;
 mod execution;
 pub(crate) mod finish;
-mod handoff;
+pub(crate) mod handoff;
 mod holds;
 pub mod install;
 mod judging;

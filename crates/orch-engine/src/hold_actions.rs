@@ -637,6 +637,7 @@ pub fn accept_replan(
         clear_lineage_hold_preserving_strikes(tx, &card.lineage_id, now)?;
         let tests = spec_of(&card).map(|s| tests_of(&s)).unwrap_or_default();
         let kind = if weakens { "weaken" } else { "neutral" };
+        reopen_goal(tx, &card.goal_id, now)?;
         emit_unheld(
             tx,
             &card,

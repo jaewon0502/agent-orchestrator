@@ -373,20 +373,8 @@ pub fn generate_goal_done_briefing(
         i64::try_from(cards.iter().filter(|c| c.state == "merged").count()).unwrap_or(i64::MAX);
     let holds_new =
         i64::try_from(cards.iter().filter(|c| c.state == "held").count()).unwrap_or(i64::MAX);
-    // A merge that was undone since is no longer part of the result.
-    let landed = v4::list_landed_merges_for_undo(conn, goal_id)?;
-    let mut standing = Vec::new();
-    for merge_id in &landed {
-        if !has_merged_revert(conn, merge_id)? {
-            standing.push(merge_id);
-        }
-    }
-    let merges = i64::try_from(standing.len()).unwrap_or(i64::MAX);
-    // Undoing the last merge never falls back to an earlier one (U32).
-    let undo_merge_id = landed
-        .first()
-        .filter(|newest| standing.first() == Some(newest))
-        .cloned();
+    let (standing, undo_merge_id) = standing_merges(conn, goal_id)?;
+    let merges = i64::try_from(standing).unwrap_or(i64::MAX);
     let checks_passed = count_passed_checks_for_goal(conn, goal_id)?;
     let proof =
         load_bundle(conn, ProofSelector::Goal(goal_id, None))?.filter(|b| b.card_id.is_none());
@@ -398,7 +386,7 @@ pub fn generate_goal_done_briefing(
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let duration_s = (period_to - period_from).max(0.0).round() as u64;
 
-    let actions = goal_done_actions(undo_merge_id.is_some(), &landing);
+    let actions = goal_done_actions(undo_merge_id.is_some(), standing > 0, &landing);
     let (models, limits) = facts::work(conn, Some(goal_id), period_from, period_to)?;
     let outputs = facts::outputs(conn, goal_id)?;
     let trusted_base = facts::trusted_base(conn, goal_id)?;
@@ -465,6 +453,24 @@ pub fn generate_goal_done_briefing(
     Ok(Some(briefing))
 }
 
+/// How many merges of the goal still stand (one that was undone since is no longer part of the
+/// result), and the newest merge while it does: undoing the last merge never falls back to an
+/// earlier one (U32).
+fn standing_merges(
+    conn: &Connection,
+    goal_id: &str,
+) -> Result<(usize, Option<String>), StoreError> {
+    let landed = v4::list_landed_merges_for_undo(conn, goal_id)?;
+    let mut standing = Vec::new();
+    for merge_id in &landed {
+        if !has_merged_revert(conn, merge_id)? {
+            standing.push(merge_id);
+        }
+    }
+    let newest = landed.first().filter(|m| standing.first() == Some(m));
+    Ok((standing.len(), newest.cloned()))
+}
+
 /// Write the finish briefing of `goal_id` again after its landing changed: where the result is
 /// now, and what can still be done with it.
 pub(crate) fn refresh_landing(
@@ -479,10 +485,9 @@ pub(crate) fn refresh_landing(
         return Ok(());
     };
     let landing = derive_landing_state(tx, goal_id)?;
-    briefing.undo_merge_id = v4::list_landed_merges_for_undo(tx, goal_id)?
-        .first()
-        .cloned();
-    briefing.actions = goal_done_actions(briefing.undo_merge_id.is_some(), &landing);
+    let (standing, undo_merge_id) = standing_merges(tx, goal_id)?;
+    briefing.actions = goal_done_actions(undo_merge_id.is_some(), standing > 0, &landing);
+    briefing.undo_merge_id = undo_merge_id;
     briefing.landing = Some(landing);
     let payload = serde_json::to_value(&briefing)
         .map_err(|_| StoreError::Invalid("failed to serialize goal_done briefing"))?;
@@ -777,7 +782,11 @@ fn switch_to(branch: &str) -> ActionSpec {
     }
 }
 
-fn goal_done_actions(can_undo: bool, landing: &LandingState) -> Vec<ActionSpec> {
+fn goal_done_actions(
+    can_undo_last: bool,
+    can_undo_goal: bool,
+    landing: &LandingState,
+) -> Vec<ActionSpec> {
     let landed = landing.state == LandingStateKind::Landed;
     let mut actions = Vec::new();
     if landed
@@ -825,7 +834,7 @@ fn goal_done_actions(can_undo: bool, landing: &LandingState) -> Vec<ActionSpec> 
         destructive: false,
         params: Vec::new(),
     });
-    if can_undo {
+    if can_undo_last {
         actions.push(ActionSpec {
             action: Some(ActionKind::UndoLastMerge),
             query: None,

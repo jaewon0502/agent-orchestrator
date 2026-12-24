@@ -10,7 +10,8 @@ use orch_contract::{
 };
 
 use super::*;
-use crate::human::handler::Board;
+use crate::human::handler::{Board, Desk};
+use crate::human::server::{Handler, PeerContext};
 use crate::manager::apply;
 use crate::manager::engine::Engine;
 use crate::manager::ports::{Check, CheckResult, Checker, Review, Verdict, Work, WorkResult};
@@ -68,6 +69,8 @@ fn cards() -> String {
 struct Script {
     answers: Arc<Mutex<VecDeque<std::result::Result<String, WorkerFailure>>>>,
     asked: Arc<Mutex<Vec<String>>>,
+    /// The tree each call read.
+    trees: Arc<Mutex<Vec<Option<String>>>>,
     /// Without an answer left: wait for one until nobody wants it.
     waits: bool,
 }
@@ -93,6 +96,7 @@ impl Script {
 impl Planner for Script {
     fn plan(&mut self, call: &PlanCall) -> PlanReply {
         self.asked.lock().unwrap().push(call.prompt.clone());
+        self.trees.lock().unwrap().push(call.tree.clone());
         let mut next = self.answers.lock().unwrap().pop_front();
         while next.is_none() && self.waits && !call.cancelled() {
             std::thread::sleep(Duration::from_millis(2));
@@ -1567,6 +1571,7 @@ fn what_intake_notices_about_accepted_cards_is_in_the_log() -> Test {
     file[2]["instructions"] = json!("Test what src/notes/store.py keeps.");
     let params = ActionParams::LaunchReplaceCards {
         cards_json: serde_json::Value::Array(file).to_string(),
+        base_hash: None,
     };
     let done = room.send(None, params);
     assert_eq!(done.status, ActionStatus::Done, "{done:?}");

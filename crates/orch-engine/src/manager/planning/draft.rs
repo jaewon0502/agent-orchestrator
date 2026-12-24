@@ -25,7 +25,7 @@ use crate::diff::valid_relative_path;
 use crate::junit::PYTEST;
 use crate::model::CardSpec;
 use crate::phase0::blueprint::lands_alone;
-use crate::{playbooks, protected};
+use crate::{pasted, playbooks, protected};
 
 /// The check ids the engine gives every blueprint it assembles.
 const SEED_CHECK: &str = "test_tool";

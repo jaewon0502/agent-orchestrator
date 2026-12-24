@@ -29,6 +29,7 @@ use crate::gitops::{Canonical, NumStat};
 use crate::hold_actions::{
     HoldActionOutcome, complete_workspace_fix_with_tree, refuse_workspace, workspace_kv_key,
 };
+use crate::manager::finish;
 use crate::manager::undo::{
     ConfiguredUndoChecks, FULL_TEST, ReadyGoalUndo, ReadyLastUndo, RevertCheckScope, UndoError,
     UndoGoalOutcome, UndoLastOutcome, apply_undo_goal, apply_undo_last_merge,
@@ -449,6 +450,7 @@ impl Board {
                     .first()
                     .map_or_else(String::new, |t| t.merge_id.clone());
                 let guard = &self.folder_guard;
+                let mut taken = None;
                 let done = passed.and_then(|()| {
                     let mut reverts = match apply_undo_goal(
                         conn,
@@ -459,8 +461,13 @@ impl Board {
                         now,
                     )? {
                         UndoGoalOutcome::Undone {
-                            revert_merge_ids, ..
-                        } => revert_merge_ids,
+                            revert_merge_ids,
+                            reverted_branch,
+                            ..
+                        } => {
+                            taken = reverted_branch;
+                            revert_merge_ids
+                        }
                         // Done as well. The manager goes on trying to take the landed branch
                         // along (`recover_pending_reverts`).
                         UndoGoalOutcome::LandingSyncFailed {
@@ -477,7 +484,12 @@ impl Board {
                     reverts.pop().ok_or(Refusal::Internal)
                 });
                 let landed = self.withdrawn(&undo_banner(&goal_id), &[LANDING]);
-                undo_told(conn, goal_id, &repo_id, target, done, landed, now)
+                // The undo is done, so a landing that cannot be read is only not announced.
+                let back =
+                    taken.and_then(|branch| finish::taken_back(conn, &goal_id, branch, now).ok());
+                let mut events = undo_told(conn, goal_id, &repo_id, target, done, landed, now);
+                events.extend(back.into_iter().flatten());
+                events
             }
             Job::Workspace {
                 card_id,
