@@ -63,9 +63,22 @@ fn proved(
     Ok(stands.then_some((bundle.bundle_id, bundle.sha, bundle.created_at)))
 }
 
-/// Whether the latest proofs of M1 passed and still say what main holds.
+/// Whether every M1 card is still merged as it was when the latest proofs of M1 were made.
+/// It does not say that they passed.
 pub(crate) fn stands(conn: &Connection, goal_id: &str) -> std::result::Result<bool, StoreError> {
-    Ok(proved(conn, goal_id)?.is_some())
+    let Some(merged) = gate::merged_at(conn, goal_id, Milestone::M1)? else {
+        return Ok(false);
+    };
+    let mut stmt = conn.prepare_cached(
+        "SELECT created_at >= ?2 FROM proof_bundles \
+         WHERE goal_id = ?1 AND card_id IS NULL AND milestone = 'M1' \
+         ORDER BY created_at DESC, rowid DESC LIMIT 1",
+    )?;
+    let mut rows = stmt.query((goal_id, merged))?;
+    Ok(match rows.next()? {
+        Some(row) => row.get(0)?,
+        None => false,
+    })
 }
 
 /// The preview of a goal, while the folder is there and the proofs it was made from stand.

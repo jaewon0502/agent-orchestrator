@@ -159,15 +159,8 @@ pub fn snapshot(
             snap_briefings.latest_goal_briefings.get(&g.id).cloned(),
         ));
     }
-    // A goal can lose what its proofs showed: a person undoes a merge of M1. A finished goal
-    // then has a card that is not merged.
     if has_v4 {
-        for goal in &mut goal_rows {
-            let open = goal.phase == GoalPhase::Running || goal.cards_merged < goal.cards_total;
-            if goal.preview_ready && open {
-                goal.preview_ready = previews::stands(conn, &goal.goal_id)?;
-            }
-        }
+        drop_undone_previews(conn, &mut goal_rows)?;
     }
     let goal_playbooks: HashMap<&str, PlaybookKind> = goal_rows
         .iter()
@@ -606,6 +599,17 @@ fn effective_phase(state: GoalState, meta_phase: Option<&str>) -> GoalPhase {
         },
         GoalState::Active => parsed.unwrap_or(GoalPhase::Running),
     }
+}
+
+/// A goal can lose what its proofs showed: a person undoes a merge of M1. A finished goal then
+/// has a card that is not merged.
+fn drop_undone_previews(conn: &Connection, goals: &mut [GoalRow]) -> Result<(), StoreError> {
+    for goal in goals.iter_mut().filter(|g| g.preview_ready) {
+        if goal.phase == GoalPhase::Running || goal.cards_merged < goal.cards_total {
+            goal.preview_ready = previews::stands(conn, &goal.goal_id)?;
+        }
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
