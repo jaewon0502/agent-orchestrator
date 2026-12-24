@@ -496,7 +496,18 @@
         "playbook": "hillclimb",
         "milestone": "M3",
         "state": "merging",
-        "activity": null,
+        "activity": {
+          "at": 1765399996.0,
+          "verb": "merging",
+          "object": null,
+          "stage": {
+            "key": "stage.merging",
+            "args": {},
+            "text_args": {}
+          },
+          "idle_s": 0,
+          "tool_calls": 0
+        },
         "attempt_id": null,
         "attempt_mode": null,
         "arena_peer": null,

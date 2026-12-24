@@ -250,7 +250,11 @@
           "at": 1765399994.0,
           "verb": "judging",
           "object": null,
-          "stage": null,
+          "stage": {
+            "key": "stage.judging",
+            "args": {},
+            "text_args": {}
+          },
           "idle_s": 0,
           "tool_calls": 0
         },
@@ -334,7 +338,11 @@
           "at": 1765399997.0,
           "verb": "judging",
           "object": null,
-          "stage": null,
+          "stage": {
+            "key": "stage.judging",
+            "args": {},
+            "text_args": {}
+          },
           "idle_s": 0,
           "tool_calls": 0
         },
@@ -715,7 +723,18 @@
             "playbook": "feature",
             "milestone": "M2",
             "state": "queued",
-            "activity": null,
+            "activity": {
+              "at": 1765400010.0,
+              "verb": "merging",
+              "object": null,
+              "stage": {
+                "key": "stage.queued",
+                "args": {},
+                "text_args": {}
+              },
+              "idle_s": 0,
+              "tool_calls": 0
+            },
             "attempt_id": "A00061",
             "attempt_mode": "normal",
             "arena_peer": null,
@@ -1001,7 +1020,18 @@
             "playbook": "feature",
             "milestone": "M2",
             "state": "queued",
-            "activity": null,
+            "activity": {
+              "at": 1765400025.0,
+              "verb": "merging",
+              "object": null,
+              "stage": {
+                "key": "stage.queued",
+                "args": {},
+                "text_args": {}
+              },
+              "idle_s": 0,
+              "tool_calls": 0
+            },
             "attempt_id": "A00062",
             "attempt_mode": "normal",
             "arena_peer": null,

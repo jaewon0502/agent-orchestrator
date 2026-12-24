@@ -281,7 +281,11 @@
           "at": 1765399995.0,
           "verb": "checking",
           "object": null,
-          "stage": null,
+          "stage": {
+            "key": "stage.checking",
+            "args": {},
+            "text_args": {}
+          },
           "idle_s": 0,
           "tool_calls": 0
         },

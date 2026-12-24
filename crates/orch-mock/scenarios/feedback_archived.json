@@ -370,7 +370,11 @@
           "at": 1765399990.0,
           "verb": "judging",
           "object": null,
-          "stage": null,
+          "stage": {
+            "key": "stage.judging",
+            "args": {},
+            "text_args": {}
+          },
           "idle_s": 0,
           "tool_calls": 0
         },
