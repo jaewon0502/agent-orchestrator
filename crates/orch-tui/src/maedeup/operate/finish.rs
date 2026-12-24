@@ -324,8 +324,11 @@ fn key(v: &View, code: KeyCode) -> Step {
                 (Some(to), Some(row)) => {
                     let (target, branch) = match to {
                         Landing::Main => (LandingTarget::Main, None),
-                        Landing::Branch | Landing::Again(_) => (LandingTarget::Branch, None),
-                        Landing::Other(name) => (LandingTarget::Branch, Some(name)),
+                        Landing::Branch => (LandingTarget::Branch, None),
+                        // The engine picks another name for a landing that says none.
+                        Landing::Other(name) | Landing::Again(name) => {
+                            (LandingTarget::Branch, Some(name))
+                        }
                     };
                     let mut request = Request::about(
                         &v.goal.goal_id,

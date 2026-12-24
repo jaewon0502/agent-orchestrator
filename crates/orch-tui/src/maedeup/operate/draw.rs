@@ -39,10 +39,13 @@ const MIN: (u16, u16) = (48, 15);
 /// From this width on, the work of a card stands beside the home (§26, §26.3).
 const BESIDE: u16 = 120;
 
+/// A text on one line: `plain` takes line breaks out, which would join the words around them.
 pub(super) fn labelled(locale: Locale, text: &DisplayText) -> String {
     let more = if text.truncated { "…" } else { "" };
     let source = source_label(locale, text.origin);
-    format!("[{source}] {}{more}", plain(&text.text))
+    let rows = text.text.lines().filter(|row| !row.trim().is_empty());
+    let text = rows.map(plain).collect::<Vec<_>>().join(" ");
+    format!("[{source}] {text}{more}")
 }
 
 /// Keep the author's line breaks, each line cleaned on its own.

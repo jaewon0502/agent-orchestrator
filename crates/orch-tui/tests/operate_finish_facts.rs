@@ -43,6 +43,14 @@ fn the_results_name_the_size_the_pairs_and_the_remarks() {
     assert!(at(ko(T::ChangedCode)) < at(ko(T::MyRepo)));
 }
 
+/// Judges write in lines, and a remark takes one.
+#[test]
+fn the_lines_of_a_remark_do_not_run_together() {
+    let mut r = page(|b| b["judge_notes"][0]["text"]["text"] = json!("first\nsecond\n\nthird"));
+    let shown = r.draw();
+    assert!(shown.contains("first second third"), "{shown}");
+}
+
 #[test]
 fn nothing_is_said_where_the_engine_gives_nothing() {
     let mut r = page(|b| {
@@ -97,10 +105,12 @@ fn the_moved_branch_stays_on_the_menu() {
     r.key(digit);
     r.until("the request", |r| !r.sent().is_empty());
     let (goal_id, target) = ("G3".to_owned(), LandingTarget::Branch);
+    // Without the name the engine would take the next free one while the branch is still moved.
+    let branch = Some("orch/G3".to_owned());
     let params = P::LandingApply {
         goal_id,
         target,
-        branch: None,
+        branch,
     };
     assert_eq!(r.sent()[0].params, params);
 }
