@@ -7,6 +7,7 @@ use super::{
     estimate, find, first_page,
     intake::{Compose, PLAYBOOKS, draft},
     mouse::cells,
+    summaries::ago,
 };
 use crate::{
     i18n::{self, Part, source_label},
@@ -19,8 +20,8 @@ use crate::{
 };
 use orch_contract::{
     AnswerChoice, ApprovalMode, DisplayText, EngineState, FolderKind, GoalPhase as Phase,
-    LeaseState, LimitRow, Locale, MessageKey, MessageRef, Phase0Session, PlainMessageRef,
-    PlanningWait, PrepareStep, Question, RunMode, StepStatus, Violation,
+    LeaseState, LimitRow, Locale, MessageKey, MessageRef, OneWayFlag, Phase0Session,
+    PlainMessageRef, PlanningWait, PrepareStep, Question, RunMode, StepStatus, Violation,
 };
 use ratatui::{
     buffer::Buffer,
@@ -218,6 +219,7 @@ fn progress(l: Locale, s: &Phase0Session, limits: &[LimitRow], out: &mut Vec<Lin
     }
     if let Some(plan) = &s.plan {
         violations(l, &plan.violations, out);
+        one_ways(l, plan.one_way.as_deref(), out);
         for (title, text, color) in estimate::plan(l, plan, limits) {
             let title = span(format!("{}  ", title.text(l)), MUTED);
             out.push(Line::from(vec![title, span(text, color)]));
@@ -242,6 +244,45 @@ fn progress(l: Locale, s: &Phase0Session, limits: &[LimitRow], out: &mut Vec<Lin
             text,
             if supported { WHITE } else { MUTED },
         )));
+    }
+}
+
+/// One change that is hard to undo: why it is, the files it is in and the way back, and with
+/// `now` when the person let it in. An approval that is not there is not known (§27.3).
+pub(super) fn one_way(
+    l: Locale,
+    flag: &OneWayFlag,
+    now: Option<f64>,
+    out: &mut Vec<Line<'static>>,
+) {
+    out.push(Line::from(span(
+        format!("  {}", notice(l, &flag.why)),
+        GOLD,
+    )));
+    let mut say = |text: String| out.push(Line::from(span(format!("    {text}"), TEXT)));
+    if !flag.paths.is_empty() {
+        say(plain(&flag.paths.join(", ")));
+    }
+    say(notice(l, &flag.undo));
+    if let Some(note) = &flag.judge_note {
+        say(labelled(l, note));
+    }
+    let approval = flag.approval.as_ref().filter(|a| a.by == "human");
+    if let (Some(now), Some(approval)) = (now, approval) {
+        let ago = ago(l, now - approval.at);
+        say(T::OneWayApproved.fill(l, &[("ago", &ago)]));
+    }
+}
+
+/// The hard-to-undo parts of a design or a plan, before all that is easy to change (§25.2). The
+/// engine says nothing where it did not look, and so does this.
+pub(super) fn one_ways(l: Locale, flags: Option<&[OneWayFlag]>, out: &mut Vec<Line<'static>>) {
+    let Some(flags) = flags.filter(|f| !f.is_empty()) else {
+        return;
+    };
+    out.push(Line::from(span(T::OneWayChanges.text(l), GEMINI)));
+    for flag in flags {
+        one_way(l, flag, None, out);
     }
 }
 

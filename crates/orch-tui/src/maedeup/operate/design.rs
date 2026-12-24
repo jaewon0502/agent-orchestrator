@@ -2,7 +2,7 @@
 //! and what the newest version changed is marked.
 use super::{
     Operate, P, T,
-    draw::{block, labelled, list, one_line, violations},
+    draw::{block, labelled, list, one_line, one_ways, violations},
     estimate,
 };
 use crate::maedeup::{
@@ -381,6 +381,7 @@ impl Operate {
 
     pub(super) fn draw_design(&self, l: Locale, bp: &Blueprint, out: &mut Vec<Line<'static>>) {
         violations(l, &bp.violations, out);
+        one_ways(l, bp.one_way.as_deref(), out);
         if self.hand.keeps(&bp.goal_id) {
             out.push(Line::from(span(T::HandKept.text(l), GOLD)));
         }

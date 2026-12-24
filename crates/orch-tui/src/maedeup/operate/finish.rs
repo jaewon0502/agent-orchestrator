@@ -4,7 +4,7 @@
 //! again whenever the goal changes or a menu opens, so a choice names what is true now.
 use super::{
     P, T,
-    draw::{label, labelled, list, one_line},
+    draw::{label, list, one_line, one_way},
     evidence,
     page::{Focus, Lines, Look, Module, Request, Step, View},
 };
@@ -523,19 +523,7 @@ fn briefing_lines(v: &View, b: &Briefing, out: &mut Lines) -> Focus {
         not_given(l, out);
     } else {
         for flag in &b.one_way {
-            out.push(Line::from(span(
-                format!("  {}", notice(l, &flag.why)),
-                GOLD,
-            )));
-            let paths = list(flag.paths.iter().cloned(), T::None.text(l));
-            out.push(Line::from(span(format!("    {paths}"), TEXT)));
-            out.push(Line::from(span(
-                format!("    {}", notice(l, &flag.undo)),
-                TEXT,
-            )));
-            if let Some(note) = &flag.judge_note {
-                out.push(Line::from(span(format!("    {}", labelled(l, note)), TEXT)));
-            }
+            one_way(l, flag, Some(v.snapshot.at), out);
         }
     }
     results(l, b, &undone(v), out);

@@ -537,6 +537,8 @@ fn told<'a>(
         // Nothing is in its way, which explains nothing.
         ("order", "next_step") => return None,
         ("environment", "waiting_env") if card.state == CardState::WaitingEnv => return None,
+        // The stage of the card says it.
+        ("person", "one_way_review") => return None,
         ("implementation", "held_strikes") => T::HeldStrikes,
         ("environment", "held_infra") => T::HeldInfra,
         ("order", "held_overlap") => T::HeldOverlap,
