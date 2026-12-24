@@ -6,6 +6,7 @@ mod rig;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use orch_contract::{ActionKind, Locale};
 use orch_tui::i18n::ScreenText as T;
+use ratatui::{Terminal, backend::TestBackend, text::Span};
 use rig::*;
 use serde_json::{Value, json};
 use std::sync::atomic::Ordering::SeqCst;
@@ -347,4 +348,48 @@ fn a_window_too_small_still_says_that_a_stop_was_not_sent() {
     let shown = r.draw();
     has(&shown, ko(T::TooSmall));
     has(&shown, ko(T::StopUnsent));
+}
+
+/// A character of two columns that begins in the last one has no cell for its second half. A
+/// terminal moves it to the next row, and in the last row the next picture ended the program.
+#[test]
+fn no_character_is_cut_in_half_at_the_right_edge() {
+    let pages = [
+        ("home_running", 0.0, false),
+        ("home_running", 0.0, true),
+        ("s0_three_questions", 10.0, false),
+        ("s1_cli", 7.0, false),
+        ("s3_launch_countdown", 9.0, false),
+        ("s5_proof_cli", 60.0, false),
+        ("hold_three_strikes", 10.0, false),
+    ];
+    let mut cut = Vec::new();
+    for (name, seconds, home) in pages {
+        let mut data = scenario(name);
+        data["snapshot"]["modes"]["locale"] = json!("ko");
+        let mut r = Rig::start(&data, seconds, OPERATE);
+        if home {
+            select_second(&mut r);
+        }
+        for dialog in [false, true] {
+            if dialog {
+                r.settle();
+                r.key('c');
+            }
+            r.screen.update(r.now);
+            for width in 48..=160 {
+                let mut terminal = Terminal::new(TestBackend::new(width, 24)).unwrap();
+                let done = terminal
+                    .draw(|f| f.render_widget(&r.screen, f.area()))
+                    .unwrap();
+                for y in 0..24 {
+                    let last = done.buffer[(width - 1, y)].symbol();
+                    if Span::raw(last).width() > 1 {
+                        cut.push(format!("{name} {width} row {y}: {last}"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(cut.is_empty(), "{} cut: {cut:#?}", cut.len());
 }

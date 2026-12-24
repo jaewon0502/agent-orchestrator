@@ -348,8 +348,20 @@ fn count(lines: &[Line<'static>], width: u16) -> usize {
         .line_count(width)
 }
 
+/// Where to wrap a text that may reach the right edge. ratatui lets a word end in the last
+/// column with a character of two columns, as in Korean. The terminal moves such a character to
+/// the next row, which covers what is there or scrolls the whole screen, and in the last row the
+/// next `draw` panics on the cell after the buffer. With the last column left free it fits.
+const fn spare(a: Rect) -> Rect {
+    Rect {
+        width: a.width.saturating_sub(1),
+        ..a
+    }
+}
+
 /// Draw a wrapped text, and mark the end of one that does not fit.
 fn wrapped(b: &mut Buffer, a: Rect, text: &str, color: Color) {
+    let a = spare(a);
     let rows = Paragraph::new(span(text, color)).wrap(Wrap { trim: false });
     let more = rows.line_count(a.width) > a.height.into();
     rows.render(a, b);
@@ -681,6 +693,7 @@ impl Operate {
     /// rows hold every fixed text next to a goal's name on the smallest window.
     fn status_height(text: &str, width: u16, room: u16) -> u16 {
         let rows = Paragraph::new(text).wrap(Wrap { trim: false });
+        let width = width.saturating_sub(1);
         rows.line_count(width).clamp(1, room.max(4).into()) as u16
     }
 
@@ -799,7 +812,7 @@ impl Operate {
         text.insert(0, stop);
         let rows = Paragraph::new(Line::from(text)).wrap(Wrap { trim: true });
         let most = if self.frame.is_some() { 2 } else { 3 };
-        let height = rows.line_count(r.width).clamp(1, most) as u16;
+        let height = rows.line_count(spare(r).width).clamp(1, most) as u16;
         let result = above.as_ref().map_or(0, |(s, _)| {
             Self::status_height(s, r.width, r.height.saturating_sub(height) / 3)
         });
@@ -811,7 +824,7 @@ impl Operate {
         }
         let a = area(r, 0, r.height - height, r.width, height);
         b.set_style(a, Style::new().bg(PANEL));
-        rows.render(a, b);
+        rows.render(spare(a), b);
     }
 
     fn draw_goal(&self, r: Rect, b: &mut Buffer) {
@@ -944,8 +957,9 @@ impl Operate {
             text.push(span(format!(" · {}", T::SwitchGoal.text(l)), MUTED));
         }
         let rows = Paragraph::new(Line::from(text)).wrap(Wrap { trim: true });
-        let height = rows.line_count(r.width).clamp(1, 4) as u16;
-        rows.render(area(r, 0, r.height - height, r.width, height), b);
+        let height = rows.line_count(spare(r).width).clamp(1, 4) as u16;
+        let a = area(r, 0, r.height - height, r.width, height);
+        rows.render(spare(a), b);
         height
     }
 
@@ -979,7 +993,8 @@ impl Operate {
         } else {
             T::KeysDialog
         };
-        let width = r.width.saturating_sub(4);
+        // The frame, its margin and the column that `spare` leaves free.
+        let width = r.width.saturating_sub(5);
         let room = r.height.saturating_sub(2);
         let asked = count(&lines, width) as u16;
         lines.push(Line::from(span(keys.text(l), GOLD)));
@@ -997,14 +1012,14 @@ impl Operate {
             let top = inner.height - last;
             lines.pop();
             let text = Paragraph::new(lines).wrap(Wrap { trim: false });
-            text.render(area(inner, 0, 0, inner.width, top), b);
+            text.render(spare(area(inner, 0, 0, inner.width, top)), b);
             let more = Paragraph::new(more.to_vec()).wrap(Wrap { trim: false });
-            more.render(area(inner, 0, top, inner.width, last), b);
+            more.render(spare(area(inner, 0, top, inner.width, last)), b);
             return;
         }
         Paragraph::new(lines)
             .wrap(Wrap { trim: false })
-            .render(inner, b);
+            .render(spare(inner), b);
     }
 
     fn draw_draft(&self, l: Locale, r: Rect, b: &mut Buffer) {
@@ -1061,7 +1076,8 @@ impl Widget for &Operate {
             let mut text = vec![Line::from(T::TooSmall.text(l))];
             // A full stop also works here, and so does the word that it was not sent.
             text.extend(self.status(l).map(|(s, color)| Line::from(span(s, color))));
-            Paragraph::new(text).wrap(Wrap { trim: true }).render(r, b);
+            let rows = Paragraph::new(text).wrap(Wrap { trim: true });
+            rows.render(spare(r), b);
             return;
         }
         if self.goal_page || self.compose.is_some() {
