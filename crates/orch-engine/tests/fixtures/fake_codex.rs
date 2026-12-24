@@ -62,6 +62,22 @@ fn main() -> io::Result<()> {
         eprintln!("Not logged in");
         process::exit(1);
     }
+    if prompt.contains("FAKE_LOOP") {
+        // The same failing command again and again: only a rule of the watch ends this turn.
+        fs::write("notes.txt", "draft\n")?;
+        let thread = write_rollout(true)?;
+        println!(r#"{{"type":"thread.started","thread_id":"{thread}"}}"#);
+        println!(r#"{{"type":"turn.started"}}"#);
+        for n in 1..500 {
+            let item = format!(r#""id":"item_{n}","type":"command_execution","command":"make""#);
+            println!(r#"{{"type":"item.started","item":{{{item},"status":"in_progress"}}}}"#);
+            println!(
+                r#"{{"type":"item.completed","item":{{{item},"status":"failed","exit_code":2,"aggregated_output":"failed in {n} s"}}}}"#
+            );
+            io::stdout().flush()?;
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
     let report = if prompt.contains("FAKE_BLOCK") {
         fs::write("notes.txt", "blocked\n")?;
         r#"{"status":"blocked","blocked_reason":"missing_env","claims":{"done":"started notes","remaining":"finish notes","caution":"","ruled_out":[]}}"#

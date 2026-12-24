@@ -11,6 +11,7 @@ use orch_harness::{
 };
 use serde_json::{Value, json};
 
+use super::watch::call_cap;
 use super::{Drift, Failure, LoginRequired, Response, Timeout, Transient, WorkerFailure};
 use crate::gitops::glob_text;
 use crate::manager::cli::Usage;
@@ -385,14 +386,11 @@ pub(super) struct Stream {
 impl Stream {
     pub fn new(role: Role, timeout: Duration) -> Self {
         // attempt.tool_call_cap and judge.JUDGE_MAX_TOOL_CALLS (§7.2).
-        let minutes = timeout
-            .as_nanos()
-            .div_ceil(Duration::from_secs(60).as_nanos()) as u64;
         Self {
             tool_limit: if role == Role::R0 {
                 200
             } else {
-                500.max(minutes * 12)
+                call_cap(timeout)
             },
             ..Self::default()
         }

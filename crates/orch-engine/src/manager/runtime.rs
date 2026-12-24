@@ -99,6 +99,10 @@ impl<A: Adapter> Adapter for Guarded<'_, A> {
         self.adapter.workspace(offering)
     }
 
+    fn watch(&mut self, watch: &std::sync::Arc<super::turn::Watch>) {
+        self.adapter.watch(watch);
+    }
+
     fn invoke(&mut self, request: Request<'_>) -> std::result::Result<Response, Failure> {
         if pending_stop(self.paths) {
             return Err(Failure::Infra(WorkerFailure::Transient));

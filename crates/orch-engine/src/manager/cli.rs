@@ -5,11 +5,13 @@ use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::Value;
 
 use super::ports::{Work, WorkResult, Worker, WorkerFailure};
+use super::turn::Watch;
 use super::worker_status::{WorkerStatus, parse_worker_status};
 use super::{prompt, seed, snapshot};
 use crate::casefold::casefold;
@@ -17,6 +19,9 @@ use crate::gitops::{
     CanonicalError, CollectOpts, DEFAULT_LOCK_TIMEOUT, LockError, check_attempt_id, glob_text,
 };
 use crate::router::Offering;
+
+/// How long the collector waits for the repository. The next minute brings another turn.
+const COLLECT_LOCK: Duration = Duration::from_secs(5);
 
 /// Per-adapter rule files to omit from a worker's view. Sensitive directory
 /// paths stay local and are never included in a report or diagnostic.
@@ -126,6 +131,9 @@ pub trait Adapter {
     /// # Errors
     /// An unavailable route must refuse before starting a process.
     fn workspace(&self, offering: &Offering) -> Result<Workspace, WorkerFailure>;
+    /// Before a worker's turn: tell `watch` when its CLI was spawned and what it prints,
+    /// and let a rule that is hit end the turn (§7.3, §12).
+    fn watch(&mut self, _watch: &Arc<Watch>) {}
     /// # Errors
     /// Return a classification without any diagnostic stream contents.
     fn invoke(&mut self, request: Request<'_>) -> Result<Response, Failure>;
@@ -169,26 +177,35 @@ impl<A: Adapter> Worker for CliWorker<A> {
     }
 
     fn run(&mut self, job: Work<'_>) -> WorkResult {
-        match self.collect(job) {
+        let mut watch = None;
+        match self.collect(job, &mut watch) {
             Ok(turn) if turn.stopped => WorkResult::Stopped { tree: turn.tree },
             Ok(turn) => WorkResult::Collected(Box::new(turn)),
-            Err(e) => failed(e),
+            Err(e) => failed(e, watch.as_deref()),
         }
     }
 }
 
 // `WorkResult::Infra` has no usage, so a refused worker turn keeps its 0-token
 // row even when its CLI reported usage (attempt.py would keep `final.usage`).
-fn failed(e: Failure) -> WorkResult {
+fn failed(e: Failure, watch: Option<&Watch>) -> WorkResult {
     match e {
-        Failure::Task => WorkResult::Failed("worker task failed".into()),
+        Failure::Task => WorkResult::Failed(
+            watch
+                .and_then(Watch::failure)
+                .unwrap_or_else(|| "worker task failed".into()),
+        ),
         Failure::Infra(reason) => WorkResult::Infra(reason),
-        Failure::Spent(e, _) => failed(*e),
+        Failure::Spent(e, _) => failed(*e, watch),
     }
 }
 
 impl<A: Adapter> CliWorker<A> {
-    fn collect(&mut self, job: Work<'_>) -> Result<Collected, Failure> {
+    fn collect(
+        &mut self,
+        job: Work<'_>,
+        watched: &mut Option<Arc<Watch>>,
+    ) -> Result<Collected, Failure> {
         let workspace = self
             .adapter
             .workspace(job.offering)
@@ -229,38 +246,60 @@ impl<A: Adapter> CliWorker<A> {
         } else {
             Vec::new()
         };
-        let (response, stopped) = match self.adapter.invoke(Request {
+        let timeout = Duration::from_secs(minutes.saturating_mul(60));
+        let watch = Arc::clone(watched.insert(Arc::new(Watch::new(&seed, timeout))));
+        self.adapter.watch(&watch);
+        let files = Files {
+            job,
             workdir,
-            offering: job.offering,
-            effort: job.effort,
-            prompt: &prompt::render(&job, &reset),
-            write_deny: &denied,
-            timeout: Duration::from_secs(minutes.saturating_mul(60)),
-        }) {
+            seed: &seed,
+            workspace: &workspace,
+        };
+        let mut stored = job.start_tree.to_owned();
+        let ended = watch.during(
+            || files.partial(&mut stored),
+            || {
+                self.adapter.invoke(Request {
+                    workdir,
+                    offering: job.offering,
+                    effort: job.effort,
+                    prompt: &prompt::render(&job, &reset),
+                    write_deny: &denied,
+                    timeout,
+                })
+            },
+        );
+        let (response, stopped) = match watch.judge(ended) {
             Ok(response) => (response, false),
-            // The pool ended the process group for a full stop. Keep the partial work
-            // for the next attempt, as the reference takes a final snapshot (§11.2),
-            // while preserving critical/route failures a stop cannot cause.
+            // The worker was cut short. Its work so far stays, the last minute included
+            // (§7.3), while a critical or route failure keeps nothing.
             Err(
-                Failure::Task
+                e @ (Failure::Task
                 | Failure::Infra(
                     WorkerFailure::Transient | WorkerFailure::Timeout | WorkerFailure::Snapshot,
-                ),
-            ) if job.stop_requested() => (
-                Response {
-                    message: String::new(),
-                    usage: Usage::default(),
-                    files_read: BTreeSet::new(),
-                },
-                true,
-            ),
+                )),
+            ) => {
+                // The pool ended the process group for a full stop. Keep the partial work
+                // for the next attempt, as the reference takes a final snapshot (§11.2).
+                if !job.stop_requested() {
+                    files.partial(&mut stored);
+                    return Err(e);
+                }
+                (
+                    Response {
+                        message: String::new(),
+                        usage: Usage::default(),
+                        files_read: BTreeSet::new(),
+                    },
+                    true,
+                )
+            }
             Err(e) => return Err(e),
         };
         if response.usage.ledger().is_none() && !stopped {
             return Err(Failure::Infra(WorkerFailure::Drift));
         }
-        let result = final_snapshot(job, workdir, &seed, &workspace, &response.message);
-        let (tree, refused) = match result {
+        let (tree, refused) = match files.finish(&response.message) {
             Ok(tree) => (Some(tree), false),
             Err(Failure::Task) => (None, true),
             Err(Failure::Infra(WorkerFailure::Snapshot)) => (None, false),
@@ -281,55 +320,88 @@ impl<A: Adapter> CliWorker<A> {
     }
 }
 
-fn final_snapshot(
-    job: Work<'_>,
-    workdir: &Path,
-    seed: &str,
-    workspace: &Workspace,
-    message: &str,
-) -> Result<String, Failure> {
-    let hide = |path: &OsStr| workspace.hidden(path);
-    // Read once outside the canonical lock. Compare to the original tree,
+/// The worktree of one attempt, as its snapshots read it.
+struct Files<'a> {
+    job: Work<'a>,
+    workdir: &'a Path,
+    seed: &'a str,
+    workspace: &'a Workspace,
+}
+
+impl Files<'_> {
+    // Read outside the canonical lock. Compare to the original tree,
     // even on a resume. Missing workspace rules come back from the seed.
-    let tree = job
-        .git
-        .collect_tree(
-            workdir,
-            &CollectOpts {
-                base_tree: Some(job.start_tree),
-                keep_hidden: Some(&hide),
-                hidden_tree: Some(seed),
-                refuse_links_into: &workspace.refuse_links_into,
-                ..Default::default()
-            },
-        )
-        .map_err(|e| match e {
-            CanonicalError::Collect(e) if e.refused => Failure::Task,
-            _ => Failure::Infra(WorkerFailure::Snapshot),
-        })?;
-    if !snapshot::safe_output(job.git, job.start_tree, &tree, message)
-        .map_err(|_| Failure::Infra(WorkerFailure::Snapshot))?
-    {
-        return Err(Failure::Infra(WorkerFailure::SensitiveOutput));
-    }
-    // A busy lock is retried without re-reading a potentially large tree.
-    for _ in 0..5 {
-        let _guard = match job.git.lock(DEFAULT_LOCK_TIMEOUT) {
-            Ok(lock) => lock,
-            Err(LockError::Busy(_)) => continue,
-            Err(_) => break,
-        };
-        return job
+    fn read(&self) -> Result<String, Failure> {
+        let hide = |path: &OsStr| self.workspace.hidden(path);
+        self.job
             .git
+            .collect_tree(
+                self.workdir,
+                &CollectOpts {
+                    base_tree: Some(self.job.start_tree),
+                    keep_hidden: Some(&hide),
+                    hidden_tree: Some(self.seed),
+                    refuse_links_into: &self.workspace.refuse_links_into,
+                    ..Default::default()
+                },
+            )
+            .map_err(|e| match e {
+                CanonicalError::Collect(e) if e.refused => Failure::Task,
+                _ => Failure::Infra(WorkerFailure::Snapshot),
+            })
+    }
+
+    fn safe(&self, tree: &str, message: &str) -> Result<(), Failure> {
+        match snapshot::safe_output(self.job.git, self.job.start_tree, tree, message) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(Failure::Infra(WorkerFailure::SensitiveOutput)),
+            Err(_) => Err(Failure::Infra(WorkerFailure::Snapshot)),
+        }
+    }
+
+    // None while another holder keeps the repository lock.
+    fn store(&self, tree: &str, wait: Duration) -> Result<Option<String>, Failure> {
+        let job = &self.job;
+        let _guard = match job.git.lock(wait) {
+            Ok(lock) => lock,
+            Err(LockError::Busy(_)) => return Ok(None),
+            Err(_) => return Err(Failure::Infra(WorkerFailure::Snapshot)),
+        };
+        job.git
             .snapshot_wip(
-                workdir,
+                self.workdir,
                 job.attempt_id,
                 job.base_sha,
                 Some(job.start_tree),
-                Some(&tree),
+                Some(tree),
             )
-            .map(|s| s.tree)
-            .map_err(|_| Failure::Infra(WorkerFailure::Snapshot));
+            .map(|s| Some(s.tree))
+            .map_err(|_| Failure::Infra(WorkerFailure::Snapshot))
     }
-    Err(Failure::Infra(WorkerFailure::Snapshot))
+
+    /// The collector's snapshot of a turn that is not over (§7.3): what is there now, stored
+    /// under the rules of the final one when it differs from the last `stored`. A failure
+    /// is made up for by the next snapshot.
+    fn partial(&self, stored: &mut String) -> Option<String> {
+        let tree = self.read().ok()?;
+        if tree != *stored
+            && self.safe(&tree, "").is_ok()
+            && matches!(self.store(&tree, COLLECT_LOCK), Ok(Some(_)))
+        {
+            stored.clone_from(&tree);
+        }
+        Some(tree)
+    }
+
+    fn finish(&self, message: &str) -> Result<String, Failure> {
+        let tree = self.read()?;
+        self.safe(&tree, message)?;
+        // A busy lock is retried without re-reading a potentially large tree.
+        for _ in 0..5 {
+            if let Some(tree) = self.store(&tree, DEFAULT_LOCK_TIMEOUT)? {
+                return Ok(tree);
+            }
+        }
+        Err(Failure::Infra(WorkerFailure::Snapshot))
+    }
 }

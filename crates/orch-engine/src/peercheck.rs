@@ -269,10 +269,19 @@ pub fn parse_ps(text: &str) -> Result<ProcTable, ProcessTableError> {
 
 /// Snapshots every process with one `ps` call.
 pub fn process_table() -> Result<ProcTable, ProcessTableError> {
+    let table = parse_ps(&run_ps(&PS_ARGV)?)?;
+    if table.is_empty() {
+        return Err(ProcessTableError("ps printed no parsable rows".into()));
+    }
+    Ok(table)
+}
+
+/// The output of one bounded `ps` call: `argv` is its absolute path and its arguments.
+pub(crate) fn run_ps(argv: &[&str]) -> Result<String, ProcessTableError> {
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
-    let mut child = Command::new(PS_ARGV[0])
-        .args(&PS_ARGV[1..])
+    let mut child = Command::new(argv[0])
+        .args(&argv[1..])
         .env_clear()
         .env("PATH", PS_PATH)
         .env("LC_ALL", "C")
@@ -328,11 +337,7 @@ pub fn process_table() -> Result<ProcTable, ProcessTableError> {
             status.code().unwrap_or(-1)
         )));
     }
-    let table = parse_ps(&String::from_utf8_lossy(&out))?;
-    if table.is_empty() {
-        return Err(ProcessTableError("ps printed no parsable rows".into()));
-    }
-    Ok(table)
+    Ok(String::from_utf8_lossy(&out).into_owned())
 }
 
 /// `pid`'s own row, then its parent, and so on up to pid 1. Stops at a pid missing from the

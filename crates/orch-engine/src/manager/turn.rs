@@ -6,6 +6,7 @@ mod process;
 mod seat;
 #[cfg(test)]
 mod tests;
+mod watch;
 
 use std::cell::Cell;
 use std::fs::{self, OpenOptions};
@@ -23,6 +24,7 @@ use super::{applied, pinned, runtime};
 use crate::router::Offering;
 use crate::state::StatePaths;
 use seat::Seat;
+pub use watch::Watch;
 
 type Result<T> = std::result::Result<T, WorkerFailure>;
 type Observer<G> = fn(&Path, &str, &str, &Path, u32) -> Option<G>;

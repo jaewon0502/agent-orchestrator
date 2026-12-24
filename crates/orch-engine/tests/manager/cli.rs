@@ -6,10 +6,14 @@ use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
 
+use orch_engine::gitops::WIP_PREFIX;
 use orch_engine::manager::cli::{Adapter, CliWorker, Failure, Request, Response, Usage, Workspace};
+use orch_engine::manager::turn::Watch;
 use orch_engine::model::Size;
+use orch_harness::{Event, EventBody, ToolUse};
 use serde_json::{Value, json};
 
 use super::*;
@@ -343,6 +347,89 @@ fn unsafe_results_do_not_become_wip_or_claims() {
                 .unwrap()
                 .is_none()
         );
+    }
+}
+
+/// A turn that writes a draft and then makes the same call until a rule ends it.
+struct Looping {
+    ended: Option<(Arc<Watch>, mpsc::Receiver<()>)>,
+    /// What the ended turn leaves: the signal's exit, or a login refusal seen before it.
+    left: WorkerFailure,
+}
+
+impl Adapter for Looping {
+    fn workspace(&self, _: &Offering) -> Result<Workspace, WorkerFailure> {
+        Ok(Workspace {
+            rule_names: &[],
+            root_rule_names: &[],
+            refuse_links_into: vec![],
+        })
+    }
+    fn watch(&mut self, watch: &Arc<Watch>) {
+        let (send, ended) = mpsc::channel();
+        watch.on_hit(move || send.send(()).unwrap());
+        self.ended = Some((Arc::clone(watch), ended));
+    }
+    fn invoke(&mut self, req: Request<'_>) -> Result<Response, Failure> {
+        let (watch, ended) = self.ended.take().unwrap();
+        fs::write(req.workdir.join("notes.txt"), "draft").unwrap();
+        let start = Instant::now();
+        let mut calls = 0;
+        while ended.try_recv().is_err() {
+            assert!(start.elapsed() < Duration::from_secs(60) && calls < 500);
+            calls += 1;
+            watch.heard(&[Event::new(
+                "claude",
+                EventBody::ToolUse(ToolUse {
+                    id: Some(calls.to_string()),
+                    name: "Bash".into(),
+                    input: json!({"command":"make"}),
+                }),
+            )]);
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        // The first eight calls came with a new draft: that is progress, not a loop.
+        assert!(calls >= 16, "{calls}");
+        fs::write(req.workdir.join("notes.txt"), "last words").unwrap();
+        Err(Failure::Infra(self.left))
+    }
+}
+
+#[test]
+fn a_looping_turn_is_ended_with_its_work_and_its_reason_kept() {
+    for (left, looped) in [
+        (WorkerFailure::Transient, true),
+        (WorkerFailure::LoginRequired, false),
+    ] {
+        let mut f = fixture("");
+        let mut worker = CliWorker {
+            worktrees: f._dir.path().to_owned(),
+            adapter: Looping { ended: None, left },
+        };
+        tick(&mut f, &mut worker);
+        let a = f.recovered_attempt();
+        let kept = f.git.ls_tree(&format!("{WIP_PREFIX}{}", a.id)).unwrap();
+        let text = |words: &str| f.git.blob_id(words.as_bytes()).unwrap();
+        assert_eq!(a.counts_as_failure, looped);
+        if looped {
+            assert_eq!(a.outcome.as_deref(), Some("task_fail"));
+            let mark = work::attempt_end_mark(&f.conn, &a.id).unwrap().unwrap();
+            let reason = mark["reason"].as_str().unwrap();
+            assert!(reason.starts_with("stopped as a loop: the same tool call "));
+            assert!(reason.ends_with("with no file change (Bash)"), "{reason}");
+            // The next worker reads why, and what the last minute left.
+            let h = read::kv_get(&f.conn, &format!("card:{CARD}:handoff"))
+                .unwrap()
+                .unwrap();
+            assert_eq!(h["last_outcome"]["reason"], reason);
+            assert!(h["head_sha"].is_string());
+            assert_eq!(kept[OsStr::new("notes.txt")].oid, text("last words"));
+        } else {
+            // What the account refused outranks the rule that ended the turn. No last
+            // snapshot is taken then: this one the collector took while the turn ran.
+            assert_eq!(a.outcome.as_deref(), Some("auth_invalid"));
+            assert_eq!(kept[OsStr::new("notes.txt")].oid, text("draft"));
+        }
     }
 }
 
