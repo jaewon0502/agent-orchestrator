@@ -128,6 +128,22 @@ impl SocketClient {
         Ok(stream)
     }
 
+    /// As [`EngineClient::act`]. The outer error means that nothing was sent.
+    pub(crate) fn try_act(
+        &self,
+        action: &ActionRequest,
+    ) -> Result<Result<ActionResponse, ClientError>, ClientError> {
+        let hello = self.hello.as_ref().ok_or_else(disconnected)?;
+        // Another major opens the screens read-only (§27.1).
+        if !compatible(hello) {
+            return Err(ClientError::Protocol("action unavailable".into()));
+        }
+        authorize(hello, action)?;
+        let deadline = Instant::now() + TIMEOUT;
+        let mut stream = self.rpc(deadline)?;
+        Ok(act(&mut stream, deadline, hello, action))
+    }
+
     fn start(&mut self, wait: impl Fn(Duration)) -> Result<Snapshot, ClientError> {
         if self.opening.is_none() {
             self.hello()?;
@@ -256,15 +272,7 @@ impl EngineClient for SocketClient {
     }
 
     fn act(&mut self, action: &ActionRequest) -> Result<ActionResponse, ClientError> {
-        let hello = self.hello.as_ref().ok_or_else(disconnected)?;
-        // Another major opens the screens read-only (§27.1).
-        if !compatible(hello) {
-            return Err(ClientError::Protocol("action unavailable".into()));
-        }
-        authorize(hello, action)?;
-        let deadline = Instant::now() + TIMEOUT;
-        let mut stream = self.rpc(deadline)?;
-        act(&mut stream, deadline, hello, action)
+        self.try_act(action)?
     }
 
     fn query(&mut self, name: &str, args: &Value) -> Result<Value, ClientError> {

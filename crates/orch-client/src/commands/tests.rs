@@ -820,13 +820,20 @@ fn neither_path_follows_links_or_mistakes_a_collision_for_a_stop() {
     assert_eq!(fs::read(&target).unwrap(), b"unchanged");
 }
 
-fn submit_in_folder(kind: &str) -> Result<String, GoalError> {
+fn operating() -> Value {
+    let mut greeting = fixture::hello();
+    greeting["result"]["level"] = json!("operate");
+    greeting
+}
+
+/// `last` greets the connection of the action.
+fn submit_in_folder(kind: &str, last: &Value) -> Result<String, GoalError> {
     let dir = installation();
     let server = listener(dir.path());
     thread::scope(|scope| {
         let task = scope.spawn(|| {
             // SocketClient handshakes on the opening socket and again for each RPC.
-            let connect = || {
+            let greet = |greeting: &Value| {
                 let timeout = Duration::from_secs(3);
                 socket::ready(&server, PollFlags::IN, Instant::now() + timeout).unwrap();
                 let (conn, _) = server.accept().unwrap();
@@ -834,11 +841,10 @@ fn submit_in_folder(kind: &str) -> Result<String, GoalError> {
                 conn.set_write_timeout(Some(timeout)).unwrap();
                 let mut peer = BufReader::new(conn);
                 assert_eq!(read(&mut peer)["op"], "ux_hello");
-                let mut greeting = fixture::hello();
-                greeting["result"]["level"] = json!("operate");
                 writeln!(peer.get_mut(), "{greeting}").unwrap();
                 peer
             };
+            let connect = || greet(&operating());
             let mut opening = connect();
             let mut peer = connect();
             let query = read(&mut peer);
@@ -861,7 +867,11 @@ fn submit_in_folder(kind: &str) -> Result<String, GoalError> {
             let mut peer = connect();
             assert_eq!(read(&mut peer)["args"], json!({"name":"snapshot"}));
             writeln!(peer.get_mut(), "{}", fixture::snapshot()).unwrap();
-            let mut peer = connect();
+            let mut peer = greet(last);
+            if last["ok"] == false {
+                assert_eq!(peer.read_line(&mut String::new()).unwrap(), 0);
+                return;
+            }
             let request = read(&mut peer);
             assert_eq!(request["op"], "ux_act");
             let action: ActionRequest = serde_json::from_value(request["args"].clone()).unwrap();
@@ -888,13 +898,19 @@ fn submit_in_folder(kind: &str) -> Result<String, GoalError> {
 
 #[test]
 fn sentence_queries_the_absolute_folder_and_accepts_one_queued_goal() {
-    assert_eq!(submit_in_folder("git").unwrap(), "G1");
+    assert_eq!(submit_in_folder("git", &operating()).unwrap(), "G1");
+}
+
+#[test]
+fn a_sentence_whose_own_connection_is_refused_was_not_sent() {
+    let result = submit_in_folder("git", &refusal(&json!({"id":"-"}), "busy"));
+    assert!(matches!(result, Err(GoalError::NotSent(e)) if e.is_busy()));
 }
 
 #[test]
 fn sentence_stops_before_snapshot_or_action_outside_git() {
     for kind in ["empty", "plain", "refused"] {
-        let result = submit_in_folder(kind);
+        let result = submit_in_folder(kind, &operating());
         assert!(matches!(
             result,
             Err(GoalError::NotSent(ClientError::Protocol(_)))

@@ -184,7 +184,7 @@ pub fn submit_goal(root: &Path, repo: &str, text: &str) -> Result<String, GoalEr
     let req = request(repo, text, &view)?;
     accepted(
         &req.request_id,
-        client.act(&req).map_err(GoalError::Unclear)?,
+        client.try_act(&req)?.map_err(GoalError::Unclear)?,
     )
 }
 
