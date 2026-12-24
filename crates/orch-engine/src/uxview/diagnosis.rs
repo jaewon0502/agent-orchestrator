@@ -355,6 +355,7 @@ pub fn failure_diagnosis(inputs: DiagnosisInputs) -> FailureDiagnosis {
         recommended_reason,
         premise_report: inputs.premise_report,
         same_gate,
+        cause_ask: None,
     }
 }
 

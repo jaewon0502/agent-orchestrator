@@ -32,6 +32,10 @@ pub enum UxEventBody {
     Limits { limits: Vec<LimitRow> },
     #[serde(rename = "limit_upsert")]
     LimitUpsert { limit: LimitRow },
+    /// All rows of `Snapshot.places` at once. Added after the contract was fixed: a peer of
+    /// another version gets a `resync_required` instead ([`crate::trim_for_older`]).
+    #[serde(rename = "places")]
+    Places { places: Vec<PlaceRow> },
     #[serde(rename = "goal_upsert")]
     GoalUpsert { goal: GoalRow },
     #[serde(rename = "goal_phase")]

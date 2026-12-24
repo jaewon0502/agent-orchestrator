@@ -128,6 +128,9 @@ pub fn goal_row() -> GoalRow {
         interrupted: true,
         preview_ready: true,
         briefing_id: Some("s".to_owned()),
+        eta: Some(eta_estimate()),
+        stage: Some(message_ref()),
+        single_judge: Some(confirm_info()),
     }
 }
 
@@ -174,6 +177,17 @@ pub fn card_row() -> CardRow {
         hold_reason: Some(DisplayText::new("t", TextOrigin::Worker)),
         retry_at: Some(1.5),
         stall: Some(stall_reason()),
+        eta: Some(eta_estimate()),
+        size_raised: Some(size_raise()),
+        cause_ask: Some(CauseAskState::ALL[0]),
+    }
+}
+
+pub fn size_raise() -> SizeRaise {
+    SizeRaise {
+        from: CardSize::ALL[0],
+        to: CardSize::ALL[1],
+        reasons: vec![message_ref()],
     }
 }
 
@@ -394,6 +408,8 @@ pub fn todo_item() -> TodoItem {
         package: Some(package_request()),
         proof: Some(proof_failed_ref()),
         control_apply: Some(control_apply_ref()),
+        covers: Some(vec!["s".to_owned()]),
+        repo_changes: Some(vec![message_ref()]),
     }
 }
 
@@ -692,6 +708,14 @@ pub fn confirm_info() -> ConfirmInfo {
     }
 }
 
+pub fn requirement() -> Requirement {
+    Requirement {
+        id: "s".to_owned(),
+        when: Some(DisplayText::new("t", TextOrigin::Model)),
+        expect: DisplayText::new("t", TextOrigin::Model),
+    }
+}
+
 pub fn blueprint() -> Blueprint {
     Blueprint {
         goal_id: "s".to_owned(),
@@ -721,6 +745,8 @@ pub fn blueprint() -> Blueprint {
             .collect(),
         eta: eta_estimate(),
         applied_skills: vec!["s".to_owned()],
+        requirements: Some(vec![requirement()]),
+        follows_goal: Some("s".to_owned()),
     }
 }
 
@@ -729,6 +755,7 @@ pub fn prepare_progress() -> PrepareProgress {
         steps: vec![(PrepareStep::ALL[0], StepStatus::ALL[0])],
         failed_detail: Some(message_ref()),
         log_tail: vec![DisplayText::new("t", TextOrigin::Model)],
+        skipped_detail: Some(message_ref()),
     }
 }
 
@@ -750,6 +777,11 @@ pub fn plan_card() -> PlanCard {
         depends_on: vec!["s".to_owned()],
         playbook: PlaybookKind::ALL[0],
         arena: true,
+        requirement_ids: Some(vec!["s".to_owned()]),
+        difficulty: Some(Difficulty::ALL[0]),
+        route: Some("s".to_owned()),
+        model: Some(model_info()),
+        skills: Some(vec!["s".to_owned()]),
     }
 }
 
@@ -761,6 +793,20 @@ pub fn plan_preview() -> PlanPreview {
         m1_eta: eta_estimate(),
         total_eta: eta_estimate(),
         limit_safety: LimitSafety::ALL[0],
+    }
+}
+
+pub fn playbook_guess() -> PlaybookGuess {
+    PlaybookGuess {
+        playbook: PlaybookKind::ALL[0],
+        reason: message_ref(),
+    }
+}
+
+pub fn planning_wait() -> PlanningWait {
+    PlanningWait {
+        skipped: vec![route_skip()],
+        retry_at: Some(1.5),
     }
 }
 
@@ -778,6 +824,8 @@ pub fn phase0_session() -> Phase0Session {
         plan: Some(plan_preview()),
         countdown_deadline: Some(1.5),
         failure: Some(failure_menu()),
+        playbook_guess: Some(playbook_guess()),
+        waiting: Some(planning_wait()),
     }
 }
 
@@ -1516,6 +1564,25 @@ pub fn brief_stats() -> BriefStats {
         limits: vec![limit_delta()],
         api_usd_est: Some(1.5),
         models: vec![model_usage()],
+        check_counts: Some(check_counts()),
+        change_size: Some(change_size()),
+    }
+}
+
+pub fn check_counts() -> CheckCounts {
+    CheckCounts {
+        passed: 1,
+        failed: 1,
+        flaky: 1,
+        not_run: 1,
+    }
+}
+
+pub fn change_size() -> ChangeSize {
+    ChangeSize {
+        files: 1,
+        added: 1,
+        removed: 1,
     }
 }
 
@@ -1534,6 +1601,23 @@ pub fn brief_item() -> BriefItem {
         kind: BriefItemKind::Todo(TodoKind::ALL[0]),
         target: Some(TargetRef::new(Kind::Card, "C00001").unwrap()),
         message: message_ref(),
+    }
+}
+
+pub fn requirement_result() -> RequirementResult {
+    RequirementResult {
+        requirement: requirement(),
+        status: RequirementStatus::ALL[0],
+        card_ids: vec!["s".to_owned()],
+        tests: vec![DisplayText::new("t", TextOrigin::Worker)],
+    }
+}
+
+pub fn judge_note() -> JudgeNote {
+    JudgeNote {
+        card_id: "s".to_owned(),
+        severity: NoteSeverity::ALL[0],
+        text: DisplayText::new("t", TextOrigin::Model),
     }
 }
 
@@ -1557,6 +1641,8 @@ pub fn briefing() -> Briefing {
         lessons: vec![lesson_candidate()],
         idle_rules: vec!["s".to_owned()],
         verify_share: verify_share(),
+        requirements: Some(vec![requirement_result()]),
+        judge_notes: Some(vec![judge_note()]),
     }
 }
 
@@ -1625,6 +1711,7 @@ pub fn failure_diagnosis() -> FailureDiagnosis {
         recommended_reason: Some(message_ref()),
         premise_report: Some(premise_report()),
         same_gate: Some(message_ref()),
+        cause_ask: Some(cause_ask()),
     }
 }
 
@@ -1723,6 +1810,42 @@ pub fn autocomplete_candidate() -> AutocompleteCandidate {
     }
 }
 
+pub fn card_spec_view() -> CardSpecView {
+    CardSpecView {
+        goal_id: "s".to_owned(),
+        card_id: Some("s".to_owned()),
+        cards_json: "s".to_owned(),
+        hash: "s".to_owned(),
+    }
+}
+
+pub fn event_row() -> EventRow {
+    EventRow {
+        n: 1,
+        at: 1.5,
+        kind: "s".to_owned(),
+        level: Level::Info,
+        targets: vec![TargetRef::new(Kind::Card, "C00001").unwrap()],
+        text: DisplayText::new("t", TextOrigin::Engine),
+    }
+}
+
+pub fn event_page() -> EventPage {
+    EventPage {
+        rows: vec![event_row()],
+        before: Some(1),
+    }
+}
+
+pub fn cause_ask() -> CauseAsk {
+    CauseAsk {
+        state: CauseAskState::ALL[0],
+        asked_at: 1.5,
+        explain: Some(cause_explain()),
+        failed: Some(message_ref()),
+    }
+}
+
 pub fn cause_explain() -> CauseExplain {
     CauseExplain {
         card_id: "s".to_owned(),
@@ -1793,6 +1916,9 @@ pub fn ux_event_body_all() -> Vec<UxEventBody> {
             limits: vec![limit_row()],
         },
         UxEventBody::LimitUpsert { limit: limit_row() },
+        UxEventBody::Places {
+            places: vec![place_row()],
+        },
         UxEventBody::GoalUpsert { goal: goal_row() },
         UxEventBody::GoalPhase {
             goal_id: "s".to_owned(),
@@ -1942,6 +2068,7 @@ pub fn action_params_all() -> Vec<ActionParams> {
         },
         ActionParams::LaunchReplaceCards {
             cards_json: "s".to_owned(),
+            base_hash: Some("s".to_owned()),
         },
         ActionParams::FeedbackSubmit {
             goal_id: "s".to_owned(),
@@ -1998,6 +2125,7 @@ pub fn action_params_all() -> Vec<ActionParams> {
         ActionParams::HoldEditCard {
             card_id: "s".to_owned(),
             card_json: "s".to_owned(),
+            base_hash: Some("s".to_owned()),
         },
         ActionParams::HoldAcceptReplan {
             card_id: "s".to_owned(),
@@ -2014,6 +2142,7 @@ pub fn action_params_all() -> Vec<ActionParams> {
         ActionParams::LandingApply {
             goal_id: "s".to_owned(),
             target: LandingTarget::ALL[0],
+            branch: Some("s".to_owned()),
         },
         ActionParams::Se4Decide {
             item_id: "s".to_owned(),
@@ -2103,6 +2232,15 @@ pub fn action_params_all() -> Vec<ActionParams> {
         },
         ActionParams::BlueprintHold {
             goal_id: "s".to_owned(),
+        },
+        ActionParams::GoalCancel {
+            goal_id: "s".to_owned(),
+        },
+        ActionParams::GoalAcceptSingleJudge {
+            goal_id: "s".to_owned(),
+        },
+        ActionParams::HoldRetryGroup {
+            card_ids: vec!["s".to_owned()],
         },
     ]
 }
@@ -2442,6 +2580,21 @@ pub fn check_every_number_field() {
             deadline_at: Some(f64::INFINITY),
         },
     );
+    super::checks::refuses_to_encode("PlanningWait.retry_at", &{
+        let mut v = planning_wait();
+        v.retry_at = Some(f64::INFINITY);
+        v
+    });
+    super::checks::refuses_to_encode("CauseAsk.asked_at", &{
+        let mut v = cause_ask();
+        v.asked_at = f64::NAN;
+        v
+    });
+    super::checks::refuses_to_encode("EventRow.at", &{
+        let mut v = event_row();
+        v.at = f64::NAN;
+        v
+    });
     super::checks::refuses_to_encode("UxEvent.at", &{
         let mut v = ux_event();
         v.at = f64::NAN;
@@ -2473,14 +2626,25 @@ pub fn check_every_type() {
     super::checks::check_struct::<LimitObservation>(&limit_observation(), &[]);
     super::checks::check_struct::<LimitRow>(&limit_row(), &[]);
     super::checks::check_struct::<MilestoneRow>(&milestone_row(), &[]);
-    super::checks::check_struct::<GoalRow>(&goal_row(), &[]);
+    super::checks::check_struct::<GoalRow>(&goal_row(), &["eta", "stage", "single_judge"]);
     super::checks::check_enum::<ActivityVerb>(&ActivityVerb::ALL.map(|v| (v, v.as_str())));
     super::checks::check_struct::<ActivityLine>(&activity_line(), &[]);
     super::checks::check_struct::<HoldBrief>(&hold_brief(), &[]);
     super::checks::check_struct::<CardRow>(
         &card_row(),
-        &["arena_peer", "one_way", "hold_reason", "retry_at", "stall"],
+        &[
+            "arena_peer",
+            "one_way",
+            "hold_reason",
+            "retry_at",
+            "stall",
+            "eta",
+            "size_raised",
+            "cause_ask",
+        ],
     );
+    super::checks::check_enum::<CardSize>(&CardSize::ALL.map(|v| (v, v.as_str())));
+    super::checks::check_struct::<SizeRaise>(&size_raise(), &[]);
     super::checks::check_struct::<StallReason>(&stall_reason(), &[]);
     super::checks::check_struct::<StalledCard>(&stalled_card(), &[]);
     super::checks::check_struct::<PlaceRow>(&place_row(), &[]);
@@ -2514,6 +2678,8 @@ pub fn check_every_type() {
             "package",
             "proof",
             "control_apply",
+            "covers",
+            "repo_changes",
         ],
     );
     super::checks::check_struct::<TodoBoard>(&todo_board(), &[]);
@@ -2563,14 +2729,27 @@ pub fn check_every_type() {
     super::checks::check_struct::<StateEdge>(&state_edge(), &["required"]);
     super::checks::check_struct::<Violation>(&violation(), &[]);
     super::checks::check_struct::<ConfirmInfo>(&confirm_info(), &[]);
-    super::checks::check_struct::<Blueprint>(&blueprint(), &[]);
+    super::checks::check_struct::<Requirement>(&requirement(), &[]);
+    super::checks::check_struct::<Blueprint>(&blueprint(), &["requirements", "follows_goal"]);
     super::checks::check_enum::<PrepareStep>(&PrepareStep::ALL.map(|v| (v, v.as_str())));
     super::checks::check_enum::<StepStatus>(&StepStatus::ALL.map(|v| (v, v.as_str())));
-    super::checks::check_struct::<PrepareProgress>(&prepare_progress(), &[]);
+    super::checks::check_struct::<PrepareProgress>(&prepare_progress(), &["skipped_detail"]);
     super::checks::check_struct::<FailureMenu>(&failure_menu(), &[]);
-    super::checks::check_struct::<PlanCard>(&plan_card(), &["arena"]);
+    super::checks::check_struct::<PlanCard>(
+        &plan_card(),
+        &[
+            "arena",
+            "requirement_ids",
+            "difficulty",
+            "route",
+            "model",
+            "skills",
+        ],
+    );
     super::checks::check_struct::<PlanPreview>(&plan_preview(), &[]);
-    super::checks::check_struct::<Phase0Session>(&phase0_session(), &[]);
+    super::checks::check_struct::<PlaybookGuess>(&playbook_guess(), &[]);
+    super::checks::check_struct::<PlanningWait>(&planning_wait(), &[]);
+    super::checks::check_struct::<Phase0Session>(&phase0_session(), &["playbook_guess", "waiting"]);
     super::checks::check_enum::<NetworkNeed>(&NetworkNeed::ALL.map(|v| (v, v.as_str())));
     super::checks::check_enum::<GpuNeed>(&GpuNeed::ALL.map(|v| (v, v.as_str())));
     super::checks::check_enum::<CheckScope>(&CheckScope::ALL.map(|v| (v, v.as_str())));
@@ -2666,7 +2845,9 @@ pub fn check_every_type() {
     super::checks::check_struct::<PreviewInfo>(&preview_info(), &[]);
     super::checks::check_struct::<LimitDelta>(&limit_delta(), &[]);
     super::checks::check_struct::<ModelUsage>(&model_usage(), &[]);
-    super::checks::check_struct::<BriefStats>(&brief_stats(), &[]);
+    super::checks::check_struct::<BriefStats>(&brief_stats(), &["check_counts", "change_size"]);
+    super::checks::check_struct::<CheckCounts>(&check_counts(), &[]);
+    super::checks::check_struct::<ChangeSize>(&change_size(), &[]);
     super::checks::check_enum::<LandingStateKind>(&LandingStateKind::ALL.map(|v| (v, v.as_str())));
     super::checks::check_struct::<LandingState>(&landing_state(), &[]);
     super::checks::check_enum::<BriefingScope>(&BriefingScope::ALL.map(|v| (v, v.as_str())));
@@ -2679,15 +2860,26 @@ pub fn check_every_type() {
         },
         &[],
     );
-    super::checks::check_struct::<Briefing>(&briefing(), &[]);
+    super::checks::check_enum::<RequirementStatus>(
+        &RequirementStatus::ALL.map(|v| (v, v.as_str())),
+    );
+    super::checks::check_struct::<RequirementResult>(&requirement_result(), &[]);
+    super::checks::check_enum::<NoteSeverity>(&NoteSeverity::ALL.map(|v| (v, v.as_str())));
+    super::checks::check_struct::<JudgeNote>(&judge_note(), &[]);
+    super::checks::check_struct::<Briefing>(&briefing(), &["requirements", "judge_notes"]);
     super::checks::check_struct::<AttemptBrief>(&attempt_brief(), &["failed_tests_left_out"]);
     super::checks::check_struct::<DiffFile>(&diff_file(), &[]);
     super::checks::check_struct::<DiffView>(&diff_view(), &[]);
     super::checks::check_struct::<RouteOption>(&route_option(), &[]);
-    super::checks::check_struct::<FailureDiagnosis>(&failure_diagnosis(), &[]);
+    super::checks::check_enum::<CauseAskState>(&CauseAskState::ALL.map(|v| (v, v.as_str())));
+    super::checks::check_struct::<CauseAsk>(&cause_ask(), &[]);
+    super::checks::check_struct::<FailureDiagnosis>(&failure_diagnosis(), &["cause_ask"]);
     super::checks::check_struct::<PeekEntry>(&peek_entry(), &[]);
     super::checks::check_struct::<PeekView>(&peek_view(), &[]);
     super::checks::check_struct::<RawLogPage>(&raw_log_page(), &[]);
+    super::checks::check_struct::<CardSpecView>(&card_spec_view(), &[]);
+    super::checks::check_struct::<EventRow>(&event_row(), &[]);
+    super::checks::check_struct::<EventPage>(&event_page(), &[]);
     super::checks::check_struct::<DaemonSpec>(&daemon_spec(), &[]);
     super::checks::check_struct::<DaemonStatus>(&daemon_status(), &[]);
     super::checks::check_enum::<SecretsBackend>(&SecretsBackend::ALL.map(|v| (v, v.as_str())));
@@ -2711,6 +2903,7 @@ pub fn check_every_type() {
     super::checks::check_union::<UxEventBody>(
         &ux_event_body_all(),
         &[
+            &[],
             &[],
             &[],
             &[],
@@ -2767,6 +2960,7 @@ pub fn check_every_type() {
             &[],
             &[],
             &[],
+            &["base_hash"],
             &[],
             &[],
             &[],
@@ -2782,19 +2976,21 @@ pub fn check_every_type() {
             &[],
             &[],
             &[],
+            &["base_hash"],
             &[],
             &[],
             &[],
             &[],
-            &[],
-            &[],
-            &[],
+            &["branch"],
             &[],
             &[],
             &[],
             &["target"],
             &["target"],
             &["target"],
+            &[],
+            &[],
+            &[],
             &[],
             &[],
             &[],

@@ -594,6 +594,18 @@ pub struct GoalRow {
     pub preview_ready: bool,
     #[serde(deserialize_with = "crate::json::nullable")]
     pub briefing_id: Option<String>,
+    /// How long the rest of the goal takes. Added after the contract was fixed, as the two
+    /// fields below are (§27.1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eta: Option<EtaEstimate>,
+    /// What the engine does for the goal itself and not for one card, such as collecting the
+    /// proofs of a milestone: a `stage.*` line without text arguments.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage: Option<MessageRef>,
+    /// The person accepted that one model writes and judges this goal
+    /// (`goal_accept_single_judge`): who and when. It then lands on a branch at most (§23.1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub single_judge: Option<ConfirmInfo>,
 }
 
 /// DESIGN.md §27.3 `ActivityVerb`.
@@ -746,6 +758,60 @@ pub struct CardRow {
     /// Why the card does not move; `None` while a worker is on it or its turn is next.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stall: Option<StallReason>,
+    /// How long the rest of the card takes. Added after the contract was fixed, as the two
+    /// fields below are (§27.1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eta: Option<EtaEstimate>,
+    /// The size the change really has, when it is above the planned one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_raised: Option<SizeRaise>,
+    /// How far the question of `hold_ask_ai` is; `FailureDiagnosis.cause_ask` has the answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cause_ask: Option<CauseAskState>,
+}
+
+/// DESIGN.md §27.3 `CardSize` (§8.3), smallest first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum CardSize {
+    #[serde(rename = "trivial")]
+    Trivial,
+    #[serde(rename = "small")]
+    Small,
+    #[serde(rename = "standard")]
+    Standard,
+    #[serde(rename = "large")]
+    Large,
+}
+
+impl CardSize {
+    pub const ALL: [CardSize; 4] = [
+        CardSize::Trivial,
+        CardSize::Small,
+        CardSize::Standard,
+        CardSize::Large,
+    ];
+
+    /// The JSON value.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            CardSize::Trivial => "trivial",
+            CardSize::Small => "small",
+            CardSize::Standard => "standard",
+            CardSize::Large => "large",
+        }
+    }
+}
+
+/// DESIGN.md §27.3 `SizeRaise`: the real change is larger than the plan said, so the card is
+/// checked and judged as the larger size.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SizeRaise {
+    pub from: CardSize,
+    pub to: CardSize,
+    /// `size.*` lines, at least one and each key once.
+    pub reasons: Vec<MessageRef>,
 }
 
 impl CardRow {

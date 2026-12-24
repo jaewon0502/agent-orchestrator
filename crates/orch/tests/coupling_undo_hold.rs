@@ -590,6 +590,7 @@ fn undo_last_merge_and_undo_goal_over_real_unix_socket() {
             params: ActionParams::LandingApply {
                 goal_id: "G1".to_owned(),
                 target: LandingTarget::Branch,
+                branch: None,
             },
             expect: Expect {
                 snapshot_seq: None,
@@ -1157,6 +1158,11 @@ fn hold_diagnosis_and_all_seven_recovery_actions_over_real_unix_socket() {
                         depends_on: Vec::new(),
                         playbook: PlaybookKind::Feature,
                         arena: false,
+                        requirement_ids: None,
+                        difficulty: None,
+                        route: None,
+                        model: None,
+                        skills: None,
                     },
                     PlanCard {
                         card_id: None,
@@ -1168,6 +1174,11 @@ fn hold_diagnosis_and_all_seven_recovery_actions_over_real_unix_socket() {
                         depends_on: vec!["part-1".to_owned()],
                         playbook: PlaybookKind::Feature,
                         arena: false,
+                        requirement_ids: None,
+                        difficulty: None,
+                        route: None,
+                        model: None,
+                        skills: None,
                     },
                 ],
                 review_rounds: 1,
@@ -1406,6 +1417,7 @@ fn hold_diagnosis_and_all_seven_recovery_actions_over_real_unix_socket() {
             ActionParams::HoldEditCard {
                 card_id: "C00003".into(),
                 card_json: json!({"instructions": "Updated instructions"}).to_string(),
+                base_hash: None,
             },
         )
         .unwrap();

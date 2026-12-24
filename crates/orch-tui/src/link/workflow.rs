@@ -245,7 +245,7 @@ pub(super) fn check<'a>(
                 return Err(InvalidAction);
             }
         }
-        P::LaunchReplaceCards { cards_json }
+        P::LaunchReplaceCards { cards_json, .. }
             if !matches!(
                 serde_json::from_str(cards_json),
                 Ok(serde_json::Value::Array(_))

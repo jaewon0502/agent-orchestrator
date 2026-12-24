@@ -186,6 +186,7 @@ fn failed_plan_requires_an_offered_action_and_a_card_array() {
     let mut link = connected("s3_plan_failed");
     let replace = |json: &str| P::LaunchReplaceCards {
         cards_json: json.into(),
+        base_hash: None,
     };
     let cards = replace(r#"[{"slug":"add-due-test","kind":"test"}]"#);
     let early = request(link.snapshot().unwrap(), cards.clone());

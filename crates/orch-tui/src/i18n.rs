@@ -433,6 +433,8 @@ screen_text! {
     StallLease = "run.stall.lease_lost",
     StallSkipped = "run.stall.dependency_skipped",
     StallQueueStopped = "run.stall.merge_queue_stopped",
+    StallRepoChanged = "run.stall.repo_changed",
+    StallOneModel = "run.stall.no_cross_verifier",
 }
 
 impl ScreenText {

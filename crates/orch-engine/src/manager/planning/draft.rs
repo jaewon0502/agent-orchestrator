@@ -396,6 +396,8 @@ pub(super) fn blueprint(answer: &str, base: &Base<'_>) -> Result<Blueprint, Malf
         // `save_blueprint` derives the estimate that is shown.
         eta: eta("blueprint", None),
         applied_skills: Vec::new(),
+        requirements: None,
+        follows_goal: None,
     })
 }
 
@@ -754,6 +756,11 @@ pub(super) fn preview(
                 depends_on: s.depends_on.clone(),
                 playbook: bp.playbook,
                 arena: false,
+                requirement_ids: None,
+                difficulty: None,
+                route: None,
+                model: None,
+                skills: None,
             })
             .collect(),
         review_rounds: rounds,

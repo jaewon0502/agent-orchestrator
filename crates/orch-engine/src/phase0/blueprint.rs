@@ -7,8 +7,8 @@ use orch_contract::ids::{Kind, parse_canonical_id};
 use orch_contract::{
     ApprovalMode, ArenaSpec, ArtifactForm, Blueprint, BlueprintRef, Check, CommonContracts,
     ConfirmInfo, DisplayText, EstimateTier, EtaEstimate, FreeDesign, GuardrailKind, GuardrailSpec,
-    MessageKey, MessageRef, ModelInfo, PlaybookKind, Scalar, SkeletonEntry, StateEdge, TextOrigin,
-    Violation,
+    MessageKey, MessageRef, ModelInfo, PlaybookKind, Requirement, Scalar, SkeletonEntry, StateEdge,
+    TextOrigin, Violation,
 };
 use orch_store::v4::{self, BlueprintRow};
 use orch_store::{Connection, StoreError};
@@ -57,6 +57,9 @@ struct QualityPayload {
     layers: Vec<String>,
     states: Vec<String>,
     transitions: Vec<StateEdge>,
+    /// Not in the rows written before there were requirements.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    requirements: Option<Vec<Requirement>>,
 }
 
 fn plain_violation(field_path: impl Into<String>, code: &str, key: MessageKey) -> Violation {
@@ -247,8 +250,9 @@ pub fn validate_blueprint(bp: &Blueprint) -> Vec<Violation> {
 
 /// Compute a deterministic canonical `sha256:<hex>` hash over the 10 designated semantic fields
 /// of `bp` per DESIGN.md §27.7 (`contracts`, `skeleton`, `approval_mode`, `form`, `playbook`,
-/// `arena`, `guardrails`, `layers`, `states`, `transitions`), excluding free-form `summary`,
-/// `playbook_reason`, `playbook_auto`, metadata, and derived fields.
+/// `arena`, `guardrails`, `layers`, `states`, `transitions`) and, when there are any, its
+/// `requirements`, excluding free-form `summary`, `playbook_reason`, `playbook_auto`,
+/// `follows_goal`, metadata, and derived fields.
 ///
 /// # Errors
 /// Returns [`BlueprintError::Invalid`] if the blueprint cannot be serialized to JSON.
@@ -265,6 +269,9 @@ pub fn canonical_blueprint_hash(bp: &Blueprint) -> Result<String, BlueprintError
         layers: &'a [String],
         states: &'a [String],
         transitions: &'a [StateEdge],
+        /// Left out when there are none: the hashes made before there were requirements stay.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        requirements: Option<&'a [Requirement]>,
     }
     let bytes = serde_json::to_vec(&HashInput {
         contracts: &bp.contracts,
@@ -277,6 +284,7 @@ pub fn canonical_blueprint_hash(bp: &Blueprint) -> Result<String, BlueprintError
         layers: &bp.layers,
         states: &bp.states,
         transitions: &bp.transitions,
+        requirements: bp.requirements.as_deref().filter(|r| !r.is_empty()),
     })
     .map_err(|_| BlueprintError::Invalid("failed to serialize blueprint for hashing"))?;
     Ok(format!("sha256:{}", hex::sha256(&bytes)))
@@ -293,11 +301,12 @@ pub fn valid_blueprint(bp: &Blueprint) -> bool {
 }
 
 /// Store a new [`Blueprint`] version into schema 4 `blueprints`, recomputing engine violations
-/// and computing [`canonical_blueprint_hash`] when `bp.hash` is empty.
+/// and computing [`canonical_blueprint_hash`] when `bp.hash` is empty. The goal's own row says
+/// which goal it continues (§32.1), so the returned blueprint has that `follows_goal`.
 ///
 /// # Errors
 /// Returns [`BlueprintError`] on invalid inputs, schema < 4, confirmed blueprint with violations,
-/// or SQLite errors.
+/// a `follows_goal` that is not the goal's, or SQLite errors.
 pub fn save_blueprint(conn: &mut Connection, bp: &Blueprint) -> Result<Blueprint, BlueprintError> {
     parse_canonical_id(&bp.goal_id, Some(Kind::Goal))
         .map_err(|_| BlueprintError::Invalid("invalid goal_id"))?;
@@ -314,6 +323,13 @@ pub fn save_blueprint(conn: &mut Connection, bp: &Blueprint) -> Result<Blueprint
     }
 
     let mut stored = bp.clone();
+    let follows = orch_store::read::follows_goal(conn, &bp.goal_id)?;
+    if bp.follows_goal.is_some() && bp.follows_goal != follows {
+        return Err(BlueprintError::Invalid(
+            "follows_goal is not the goal's own",
+        ));
+    }
+    stored.follows_goal = follows;
     stored.violations = validate_blueprint(&stored);
     if stored.confirmed.is_some() && !stored.violations.is_empty() {
         return Err(BlueprintError::Invalid(
@@ -368,7 +384,8 @@ pub fn load_blueprint(
         return Ok(None);
     };
     let eta = derive_blueprint_eta(conn)?;
-    let Some(bp) = row_to_blueprint(&row, eta) else {
+    let follows = orch_store::read::follows_goal(conn, goal_id)?;
+    let Some(bp) = row_to_blueprint(&row, eta, follows) else {
         return Ok(None);
     };
     Ok(valid_blueprint(&bp).then_some(bp))
@@ -523,6 +540,7 @@ fn blueprint_to_row(bp: &Blueprint) -> Result<BlueprintRow, BlueprintError> {
         layers: bp.layers.clone(),
         states: bp.states.clone(),
         transitions: bp.transitions.clone(),
+        requirements: bp.requirements.clone(),
     };
     let skeleton: Vec<Value> = bp
         .skeleton
@@ -588,7 +606,11 @@ fn blueprint_to_row(bp: &Blueprint) -> Result<BlueprintRow, BlueprintError> {
     })
 }
 
-fn row_to_blueprint(row: &BlueprintRow, eta: EtaEstimate) -> Option<Blueprint> {
+fn row_to_blueprint(
+    row: &BlueprintRow,
+    eta: EtaEstimate,
+    follows_goal: Option<String>,
+) -> Option<Blueprint> {
     let form: ArtifactForm = serde_json::from_value(Value::String(row.form.clone())).ok()?;
     let form_label: Option<DisplayText> = row
         .form_label
@@ -662,6 +684,8 @@ fn row_to_blueprint(row: &BlueprintRow, eta: EtaEstimate) -> Option<Blueprint> {
         field_origins,
         eta,
         applied_skills,
+        requirements: quality.requirements,
+        follows_goal,
     })
 }
 
@@ -1437,6 +1461,115 @@ mod tests {
         exact_hash.hash = base_hash.clone();
         let saved = save_blueprint(&mut conn, &exact_hash).unwrap();
         assert_eq!(saved.hash, base_hash);
+    }
+
+    #[test]
+    fn requirements_are_hashed_when_there_are_any_and_the_goal_continued_is_not() {
+        let bp = scenario_blueprint(include_str!(
+            "../../../orch-mock/scenarios/s1_requirements.json"
+        ));
+        let hash = |edit: &dyn Fn(&mut Blueprint)| {
+            let mut other = bp.clone();
+            edit(&mut other);
+            canonical_blueprint_hash(&other).unwrap()
+        };
+        let whole = hash(&|_| {});
+        let without = hash(&|b| b.requirements = None);
+        assert_ne!(whole, without);
+        assert_ne!(
+            whole,
+            hash(&|b| drop(b.requirements.as_mut().unwrap().pop()))
+        );
+        assert_ne!(
+            whole,
+            hash(&|b| {
+                b.requirements.as_mut().unwrap()[0].expect =
+                    DisplayText::new("Something else", TextOrigin::Human);
+            })
+        );
+        assert!(bp.follows_goal.is_some());
+        assert_eq!(whole, hash(&|b| b.follows_goal = None));
+        // Without requirements the hash is what it was before they existed: the ten fields alone.
+        assert_eq!(without, hash(&|b| b.requirements = Some(Vec::new())));
+        let json = |v: Result<String, serde_json::Error>| v.unwrap();
+        let ten = format!(
+            "{{\"contracts\":{},\"skeleton\":{},\"approval_mode\":{},\"form\":{},\"playbook\":{},\
+             \"arena\":{},\"guardrails\":{},\"layers\":{},\"states\":{},\"transitions\":{}}}",
+            json(serde_json::to_string(&bp.contracts)),
+            json(serde_json::to_string(&bp.skeleton)),
+            json(serde_json::to_string(&bp.approval_mode)),
+            json(serde_json::to_string(&bp.form)),
+            json(serde_json::to_string(&bp.playbook)),
+            json(serde_json::to_string(&bp.arena)),
+            json(serde_json::to_string(&bp.guardrails)),
+            json(serde_json::to_string(&bp.layers)),
+            json(serde_json::to_string(&bp.states)),
+            json(serde_json::to_string(&bp.transitions)),
+        );
+        assert_eq!(without, format!("sha256:{}", hex::sha256(ten.as_bytes())));
+    }
+
+    #[test]
+    fn requirements_and_the_goal_continued_come_back_from_the_database() {
+        let (_dir, mut conn) = setup_db();
+        let mut bp = scenario_blueprint(include_str!(
+            "../../../orch-mock/scenarios/s1_requirements.json"
+        ));
+        bp.hash.clear();
+        assert_eq!(bp.goal_id, "G4");
+        assert_eq!(bp.follows_goal.as_deref(), Some("G1"));
+        conn.execute(
+            "INSERT INTO goals (id, repo_id, prompt, state, allowed_effects, created_at, \
+             updated_at, phase) VALUES ('G4', 'R1', 'p', 'active', '[]', ?1, ?1, 'blueprint')",
+            [NOW - 40.0],
+        )
+        .unwrap();
+        // The goal itself continues nothing yet: the blueprint is refused, not saved without it.
+        assert!(matches!(
+            save_blueprint(&mut conn, &bp),
+            Err(BlueprintError::Invalid(_))
+        ));
+        conn.execute("UPDATE goals SET follows_goal = 'G1' WHERE id = 'G4'", [])
+            .unwrap();
+        let saved = save_blueprint(&mut conn, &bp).unwrap();
+        assert_eq!(saved.requirements, bp.requirements);
+        assert_eq!(saved.follows_goal, bp.follows_goal);
+        assert_eq!(load_blueprint(&conn, "G4", None).unwrap().unwrap(), saved);
+
+        // A new version that only drops a requirement, and does not say which goal it continues.
+        let mut next = saved.clone();
+        next.version += 1;
+        next.hash.clear();
+        next.requirements.as_mut().unwrap().pop();
+        next.follows_goal = None;
+        let next = save_blueprint(&mut conn, &next).unwrap();
+        assert_ne!(next.hash, saved.hash);
+        assert_eq!(next.follows_goal, saved.follows_goal);
+        assert_eq!(load_blueprint(&conn, "G4", None).unwrap().unwrap(), next);
+        // Another playbook keeps both.
+        let expect = BlueprintRef {
+            goal_id: "G4".into(),
+            version: next.version,
+            hash: next.hash.clone(),
+        };
+        let reason = next.playbook_reason.clone();
+        let changed = set_playbook(
+            &mut conn,
+            "G4",
+            &expect,
+            PlaybookKind::Prototype,
+            reason,
+            NOW + 1.0,
+        )
+        .unwrap();
+        let UpdateBlueprintOutcome::Updated(changed) = changed else {
+            panic!("{changed:?}");
+        };
+        assert_eq!(changed.requirements, next.requirements);
+        assert_eq!(
+            load_blueprint(&conn, "G4", None).unwrap().unwrap(),
+            *changed
+        );
     }
 
     #[test]

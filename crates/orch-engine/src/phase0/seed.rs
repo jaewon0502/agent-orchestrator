@@ -58,7 +58,7 @@ pub struct SeedOutcome {
 pub enum SeedError {
     Invalid(&'static str),
     InvalidSkeletonPath(String),
-    BaselineFailed(PrepareProgress),
+    BaselineFailed(Box<PrepareProgress>),
     GitFailed(&'static str),
     Store(StoreError),
     Io(std::io::Error),
@@ -275,14 +275,15 @@ where
     }
     if !baseline_check(&check_dir)? {
         set_step(&mut steps, PrepareStep::Baseline, StepStatus::Failed);
-        return Err(SeedError::BaselineFailed(PrepareProgress {
+        return Err(SeedError::BaselineFailed(Box::new(PrepareProgress {
             steps,
             failed_detail: None,
             log_tail: vec![DisplayText::new(
                 "baseline check failed",
                 TextOrigin::Engine,
             )],
-        }));
+            skipped_detail: None,
+        })));
     }
     set_step(&mut steps, PrepareStep::Baseline, StepStatus::Ok);
 
@@ -386,6 +387,7 @@ where
             steps,
             failed_detail: None,
             log_tail: Vec::new(),
+            skipped_detail: None,
         },
     })
 }

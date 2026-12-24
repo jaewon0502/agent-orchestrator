@@ -773,7 +773,10 @@ fn a_resident_manager_backs_up_and_upgrades_a_version_3_database_once() {
     assert!(manager.ended().success());
     let first_err = std::io::read_to_string(manager.0.stderr.take().unwrap()).unwrap();
     assert!(
-        first_err.contains("upgraded database schema from 3 to 4"),
+        first_err.contains(&format!(
+            "upgraded database schema from 3 to {}",
+            orch_store::SCHEMA_VERSION
+        )),
         "expected upgrade warning in stderr: {first_err:?}"
     );
     assert!(
