@@ -62,3 +62,4 @@ pub mod worker_status;
 
 pub use commit::CommitError;
 pub use engine::{Engine, Error};
+pub(crate) use integrity::repository_intact;

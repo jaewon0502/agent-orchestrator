@@ -1061,6 +1061,13 @@ impl Board {
             let _ = self.publish(conn, facts, now);
             return Ok(lock(&self.gate).finish(req, response));
         }
+        if !self
+            .repository_intact(conn, req, now)
+            .map_err(|()| WireError::new(ErrorCode::Internal))?
+        {
+            let _ = self.publish(conn, facts, now);
+            return Ok(lock(&self.gate).finish(req, conflict_response(req)));
+        }
         if let ActionParams::OfferingEnable { offering_id } = &req.params
             && let Some(response) = offering_enable_rejection(conn, req, offering_id)
                 .map_err(|()| WireError::new(ErrorCode::Internal))?
@@ -1292,16 +1299,10 @@ impl Board {
         if let Some(done) = self.phase0_action(conn, req, live, now) {
             return done.map(|r| (r, Vec::new()));
         }
-        if let ActionParams::BlueprintHold { goal_id } = &req.params {
-            return blueprint_hold_action(conn, req, goal_id);
+        if !self.repository_intact(conn, req, now)? {
+            return Ok((conflict_response(req), Vec::new()));
         }
-        if let ActionParams::LaunchHold {} = &req.params {
-            return launch_hold_action(conn, req);
-        }
-        if let ActionParams::LandingApply {
-            goal_id, target, ..
-        } = &req.params
-        {
+        if let ActionParams::LandingApply { goal_id, target } = &req.params {
             return self.landing_apply_action(conn, req, goal_id, *target, now);
         }
         if let Some(done) = self.undo_action(conn, req) {
@@ -2064,14 +2065,38 @@ impl Board {
         Ok((response, events))
     }
 
-    fn resolve_undo_repo_id(conn: &Connection, req: &ActionRequest) -> Result<Option<String>, ()> {
+    /// Whether the canonical repository a landing or an undo works on is the one last accepted.
+    /// One that is not is a stop, and only the person's resume lets either go on (§7.1).
+    fn repository_intact(
+        &self,
+        conn: &mut Connection,
+        req: &ActionRequest,
+        now: f64,
+    ) -> Result<bool, ()> {
+        let Some(repo_id) = Self::repository_of(conn, req)? else {
+            return Ok(true);
+        };
+        let Some(repo) = orch_store::work::get_repo(conn, &repo_id).map_err(drop)? else {
+            return Ok(true);
+        };
+        let gitconfig = self.resolve_abs_state_root(conn)?.join("gitconfig");
+        let git = Git::new(&gitconfig, GitOptions::default()).map_err(drop)?;
+        let canonical = Canonical::new(git, Path::new(&repo.canonical_path));
+        crate::manager::repository_intact(conn, &canonical, &repo_id, now).map_err(drop)
+    }
+
+    /// The repository whose `main` a landing or an undo uses, if the request names one.
+    fn repository_of(conn: &Connection, req: &ActionRequest) -> Result<Option<String>, ()> {
         match &req.params {
             ActionParams::UndoLastMerge {
                 goal_id: Some(gid), ..
             }
-            | ActionParams::UndoGoal { goal_id: gid } => Ok(orch_store::read::get_goal(conn, gid)
-                .map_err(drop)?
-                .map(|g| g.repo_id)),
+            | ActionParams::UndoGoal { goal_id: gid }
+            | ActionParams::LandingApply { goal_id: gid, .. } => {
+                Ok(orch_store::read::get_goal(conn, gid)
+                    .map_err(drop)?
+                    .map(|g| g.repo_id))
+            }
             ActionParams::UndoLastMerge {
                 repo_id: Some(rid), ..
             } => Ok(Some(rid.clone())),
@@ -2087,11 +2112,16 @@ impl Board {
         if let Some(rejection) = undo_preflight_rejection(conn, req)? {
             return Ok(Some(rejection));
         }
-        let Some(repo_id) = Self::resolve_undo_repo_id(conn, req)? else {
-            return Ok(Some(refused(req)));
-        };
-        if self.undo_checks(conn, &repo_id)?.is_none() {
-            return Ok(Some(refused(req)));
+        if self.undo_check.is_none() {
+            let Some(repo_id) = Self::repository_of(conn, req)? else {
+                return Ok(Some(refused(req)));
+            };
+            if load_configured_undo_checks(conn, &repo_id)
+                .map_err(drop)?
+                .is_none()
+            {
+                return Ok(Some(refused(req)));
+            }
         }
         self.checks_refusal(conn, req, Some(&repo_id))
     }

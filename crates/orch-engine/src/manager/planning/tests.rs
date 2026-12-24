@@ -1310,6 +1310,42 @@ fn the_steps_show_while_the_preparation_runs() -> Test {
 }
 
 #[test]
+fn a_changed_repository_ends_the_preparation_which_starts_again_once_accepted() -> Test {
+    let mut room = Room::new(ApprovalMode::ReviewImportant)?;
+    let script = Script::new(&[NO_QUESTIONS, &design("Notes"), &cards()]);
+    run_until_settled(&room, &script);
+    room.python("sleep 100")?;
+    room.confirm();
+    let mut other = orch_store::open(room.paths.db())?;
+    let mut measure = || None;
+    let mut resident = open(&room, &mut measure, &script);
+    step_until(&mut resident, || {
+        status_of(&room, PrepareStep::Baseline) == Some(StepStatus::Running)
+    });
+    orch_store::write(&mut other, |tx| {
+        let changes = ["hooks: added post-checkout".to_owned()];
+        crate::control::pause_for_repository(tx, "R1", &changes, None, 11.0)
+            .map_err(|_| orch_store::StoreError::Invalid("pause"))
+    })?;
+    let started = Instant::now();
+    settle(&mut resident);
+    assert!(started.elapsed() < Duration::from_secs(50));
+    // Main did not move, and nothing failed that a person would have to repair.
+    let git = crate::manager::runtime::registered(&room.paths, &room.db, "R1")?;
+    assert!(main_tree(&git).is_none());
+    assert_eq!(room.phase(), GoalPhase::Preparing);
+
+    room.python_exits(0)?;
+    orch_store::write(&mut other, |tx| {
+        crate::control::resume(tx, "all", None, 12.0)
+            .map_err(|_| orch_store::StoreError::Invalid("resume"))
+    })?;
+    settle(&mut resident);
+    assert_eq!(room.phase(), GoalPhase::Launching);
+    Ok(())
+}
+
+#[test]
 fn a_stop_ends_the_check_and_the_next_manager_prepares_again() -> Test {
     let mut room = Room::new(ApprovalMode::ReviewImportant)?;
     let script = Script::new(&[NO_QUESTIONS, &design("Notes"), &cards()]);
@@ -1457,6 +1493,55 @@ fn a_result_lands_in_a_folder_that_filled_up_without_touching_its_files() -> Tes
         assert_eq!(fs::read_to_string(source.join("todo.txt"))?, "mine\n");
         assert_eq!(fs::read_dir(&source)?.count(), 2, "only .git is new");
     }
+    Ok(())
+}
+
+/// §7.1: a landing copies canonical main into the person's repository, so it waits as a merge
+/// does until they accepted what changed.
+#[test]
+fn nothing_lands_from_a_repository_that_nobody_accepted() -> Test {
+    let mut room = Room::new(ApprovalMode::ReviewImportant)?;
+    let script = Script::new(&[NO_QUESTIONS, &design("Notes"), &cards()]);
+    run_until_settled(&room, &script);
+    room.confirm();
+    run_until_settled(&room, &script);
+    room.db.execute(
+        "UPDATE goals SET phase = 'briefing' WHERE id = ?1",
+        [&room.goal],
+    )?;
+    let (source, board) = (room.source()?, Board::new());
+    let branch = format!("orch/{}", room.goal);
+    let landed = || crate::phase0::folder::has_branch(&source, &branch);
+    let land = ActionParams::LandingApply {
+        goal_id: room.goal.clone(),
+        target: LandingTarget::Branch,
+    };
+    let confirm = |asked: ActionResponse| -> Test<ActionParams> {
+        let challenge_id = asked.challenge.ok_or("no confirmation")?.challenge_id;
+        Ok(ActionParams::Confirm { challenge_id })
+    };
+    let code = |r: ActionResponse| r.error.map(|e| e.code);
+
+    let asked = room.send(&board, "l-1", None, land.clone());
+    let hooks = room.paths.root.join("repos/R1.git/hooks");
+    fs::create_dir_all(&hooks)?;
+    fs::write(hooks.join("post-checkout"), "#!/bin/sh\n")?;
+    let refused = room.send(&board, "l-2", None, confirm(asked)?);
+    assert_eq!(code(refused).as_deref(), Some("conflict"));
+    // The person finds the reason in the list, and is not asked to confirm in vain.
+    assert!(crate::control::repository_changed(&room.db)?);
+    let refused = room.send(&board, "l-3", None, land.clone());
+    assert_eq!(code(refused).as_deref(), Some("conflict"));
+    assert!(!landed());
+
+    orch_store::write(&mut room.db, |tx| {
+        crate::control::resume(tx, "all", None, 11.0)
+            .map_err(|_| orch_store::StoreError::Invalid("resume"))
+    })?;
+    let asked = room.send(&board, "l-4", None, land);
+    let done = room.send(&board, "l-5", None, confirm(asked)?);
+    assert_eq!(done.status, ActionStatus::Done);
+    assert!(landed());
     Ok(())
 }
 

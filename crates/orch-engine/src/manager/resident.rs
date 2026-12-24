@@ -1266,6 +1266,10 @@ impl<'a, P: Pool> Resident<'a, P> {
             changed |= wrote;
         }
         let paused = crate::control::paused(&self.conn)? || self.lease_loss_pause_pending;
+        if repository_changed {
+            // It moves the repository's main at its end.
+            self.planning.cancel_preparation();
+        }
         changed |= self.plan(!paused)?;
         changed |= self.prove(!paused)?;
         if repository_changed {

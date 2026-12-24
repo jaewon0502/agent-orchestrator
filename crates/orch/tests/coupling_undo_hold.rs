@@ -23,10 +23,10 @@ use std::time::{Duration, Instant};
 
 use orch_client::{EngineClient as _, SocketAccess, SocketClient};
 use orch_contract::{
-    ActionKind, ActionParams, ActionRequest, ActionResult, ActionStatus, CardKind, CardState,
-    DisplayText, EstimateTier, EtaEstimate, Expect, GoalPhase, LandingTarget, LimitSafety,
-    MessageKey, MessageRef, Milestone, PlanCard, PlanPreview, PlaybookKind, PremiseReport, Scalar,
-    TargetRef, TextOrigin, TodoKind, ids::Kind,
+    ActionKind, ActionParams, ActionRequest, ActionResponse, ActionResult, ActionStatus, CardKind,
+    CardState, DisplayText, EstimateTier, EtaEstimate, Expect, GoalPhase, LandingTarget,
+    LimitSafety, MessageKey, MessageRef, Milestone, PlanCard, PlanPreview, PlaybookKind,
+    PremiseReport, Scalar, TargetRef, TextOrigin, TodoKind, ids::Kind,
 };
 use orch_engine::hold_actions::{hint_kv_key, workspace_kv_key};
 use orch_engine::human::handler::{Board, Desk};
@@ -299,6 +299,46 @@ fn unhold(card_id: &str) -> MessageRef {
     )
 }
 
+/// §7.1: an undo asked for before or after somebody changed the canonical repository is refused
+/// until the person goes on with it as it is, and moves nothing.
+fn refused_once_changed(link: &mut Screen, can: &Path, hook: &str, undo: &ActionRequest) {
+    let main = run_git(can, &["rev-parse", "refs/heads/main"]);
+    let ask = |n: i32, action, params| ActionRequest {
+        request_id: format!("{hook}-{n}"),
+        action,
+        params,
+        ..undo.clone()
+    };
+    let confirm = |link: &mut Screen, asked: ActionResponse, n| {
+        let id = asked.challenge.expect("a challenge").challenge_id;
+        link.confirm(&id, format!("{hook}-{n}"), NOW + 3.0).unwrap()
+    };
+    let asked = link.act(&ask(1, undo.action, undo.params.clone())).unwrap();
+    fs::create_dir_all(can.join("hooks")).unwrap();
+    fs::write(can.join("hooks").join(hook), "#!/bin/sh\n").unwrap();
+    let confirmed = confirm(link, asked, 2);
+    let again = link.act(&ask(3, undo.action, undo.params.clone())).unwrap();
+    for refused in [confirmed, again] {
+        assert_eq!(refused.error.expect("refused").code, "conflict");
+    }
+    assert_eq!(run_git(can, &["rev-parse", "refs/heads/main"]), main);
+
+    let params = ActionParams::Resume {
+        scope: "all".to_owned(),
+        target: None,
+    };
+    let resume = ActionRequest {
+        target: None,
+        expect: Expect {
+            merge_id: None,
+            ..undo.expect.clone()
+        },
+        ..ask(4, ActionKind::Resume, params)
+    };
+    let asked = link.act(&resume).unwrap();
+    assert_eq!(confirm(link, asked, 5).status, ActionStatus::Done);
+}
+
 fn poll_until(link: &mut Screen, mut pred: impl FnMut(&orch_contract::Snapshot) -> bool) {
     let deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < deadline {
@@ -488,8 +528,11 @@ fn undo_last_merge_and_undo_goal_over_real_unix_socket() {
         vec![RevertCheckScope::TreeUnchanged]
     );
 
-    // 2b. Passing deterministic check succeeds on UndoLastMerge (M2) and holds C00002.
+    // 2b. Nor does it run on a canonical repository that somebody changed.
     allow_check.store(true, Ordering::Relaxed);
+    refused_once_changed(&mut link, &can, "post-checkout", &undo_last_fail_req);
+
+    // 2c. Passing deterministic check succeeds on UndoLastMerge (M2) and holds C00002.
     let undo_last_req = ActionRequest {
         request_id: "undo-m2".to_owned(),
         action: ActionKind::UndoLastMerge,
@@ -695,6 +738,7 @@ fn undo_last_merge_and_undo_goal_over_real_unix_socket() {
             merge_id: None,
         },
     };
+    refused_once_changed(&mut link, &can, "pre-commit", &undo_goal_req);
     let ug_modal = link.act(&undo_goal_req).unwrap();
     assert_eq!(ug_modal.status, ActionStatus::NeedsConfirm);
     let ug_ch = ug_modal.challenge.expect("undo_goal challenge");

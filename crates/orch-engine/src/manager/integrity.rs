@@ -105,6 +105,20 @@ pub(super) fn first_baseline(
     Ok(())
 }
 
+/// [`first_baseline`] and [`intact`], for what works on the repository between two steps.
+///
+/// # Errors
+/// As those.
+pub(crate) fn repository_intact(
+    conn: &mut Connection,
+    git: &Canonical,
+    repo: &str,
+    now: f64,
+) -> Result<bool> {
+    first_baseline(conn, git, repo, now)?;
+    intact(conn, git, repo, now)
+}
+
 fn attempted(conn: &Connection, repo: &str) -> Result<bool> {
     conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM attempts JOIN cards ON cards.id = attempts.card_id \

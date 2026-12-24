@@ -253,11 +253,16 @@ impl Planning {
 
     /// End the running call and the preparation; [`Self::collect`] still joins them.
     pub(super) fn cancel(&self) {
-        if let Some(preparation) = &self.preparation {
-            preparation.cancel();
-        }
+        self.cancel_preparation();
         if let Some(task) = &self.task {
             task.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// End the preparation alone. Its goal starts it again once the queue goes on.
+    pub(super) fn cancel_preparation(&self) {
+        if let Some(preparation) = &self.preparation {
+            preparation.cancel();
         }
     }
 
