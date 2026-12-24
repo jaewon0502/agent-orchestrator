@@ -221,10 +221,14 @@ pub fn validate_blueprint(bp: &Blueprint) -> Vec<Violation> {
         };
         for (i, m) in bp.contracts.work.milestones.iter().enumerate() {
             if needed.contains(&m.milestone) && !proved(&m.proofs) {
-                violations.push(coded_violation(
+                let mut missing = plain_violation(
                     format!("contracts.work.milestones[{i}].proofs"),
                     "no_success_proof",
-                ));
+                    MessageKey::ViolationNoSuccessProof,
+                );
+                let which = Scalar::Str(m.milestone.as_str().to_owned());
+                missing.message.args.insert("milestone".to_owned(), which);
+                violations.push(missing);
             }
         }
     }

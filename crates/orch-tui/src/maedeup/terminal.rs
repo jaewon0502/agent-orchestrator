@@ -1,6 +1,7 @@
 //! Shared Ratatui session and preferences for the manager view and the preview.
 pub use super::live::Observer;
 use super::{Maedeup, Preferences, metrics::LocalAgents};
+use crate::interaction::terminal::restore_before_signals;
 use ratatui::{
     Terminal,
     backend::{Backend, TestBackend},
@@ -252,7 +253,8 @@ pub fn run(
     let tick = || (start.elapsed().as_millis() / 100) as u64;
     let mut next = (!agents.is_empty()).then_some(start);
     let mut elapsed = 0;
-    ratatui::run(|terminal| -> io::Result<()> {
+    restore_before_signals(Some(Box::new(ratatui::restore)));
+    let ended = ratatui::run(|terminal| -> io::Result<()> {
         loop {
             if let Some(feed) = feed.as_mut() {
                 feed.poll(&mut ui);
@@ -310,7 +312,9 @@ pub fn run(
                 temporary_still &= animated == ui.preferences().animate;
             }
         }
-    })?;
+    });
+    restore_before_signals(None);
+    ended?;
     let mut prefs = ui.preferences();
     if temporary_still {
         prefs.animate = initial.animate;

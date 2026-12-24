@@ -240,3 +240,13 @@ fn the_home_names_its_keys_where_they_fit() {
         "{shown}"
     );
 }
+
+#[test]
+fn a_page_of_the_home_opens_with_the_korean_layout_too() {
+    let mut r = Rig::home(&answering("home_running", &[]));
+    let blockers = ko(T::BlockersPage);
+    assert!(!r.draw().contains(blockers));
+    r.key('ㅅ');
+    r.settle();
+    assert!(r.draw().contains(blockers));
+}

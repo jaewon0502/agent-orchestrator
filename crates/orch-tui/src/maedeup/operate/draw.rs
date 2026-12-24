@@ -383,8 +383,12 @@ impl Operate {
                 facts.extend(f.default_branch.as_deref().map(plain));
                 facts.extend(f.languages.iter().map(|s| plain(s)));
                 say(facts.join(" · "), color);
-                if let Some(n) = f.dirty_files.filter(|&n| n > 0) {
-                    say(format!("{} ({n})", T::FolderDirty.text(l)), GOLD);
+                match f.dirty_files {
+                    Some(n) if n > 0 => say(format!("{} ({n})", T::FolderDirty.text(l)), GOLD),
+                    None if f.kind == FolderKind::Git => {
+                        say(T::FolderUncounted.text(l).into(), GOLD);
+                    }
+                    _ => {}
                 }
             }
             None if self.looking() => say(T::Loading.text(l).into(), MUTED),
@@ -499,11 +503,18 @@ impl Operate {
                 let failed = self.design_failed(s);
                 if failed {
                     lines.push(Line::from(span(T::DesignFailed.text(l), RED)));
+                    if s.blueprint.is_some() {
+                        lines.push(Line::from(span(T::DesignBelow.text(l), RED)));
+                    }
                     lines.push(Line::from(span(T::DesignAgain.text(l), TEXT)));
                 }
                 match &s.blueprint {
                     Some(bp) => self.draw_design(l, bp, &mut lines),
-                    None if failed => {}
+                    None if failed => {
+                        if self.hand.keeps(&s.goal_id) {
+                            lines.push(Line::from(span(T::HandKept.text(l), GOLD)));
+                        }
+                    }
                     None => lines.push(self.waiting(l, s, T::MakingBlueprint)),
                 }
             }

@@ -29,6 +29,8 @@ struct Client {
     polls_since_query: Option<usize>,
     /// Once set, every call fails as if the connection had dropped.
     cut: Arc<AtomicBool>,
+    /// The next lookup is answered too late.
+    late: Arc<AtomicBool>,
 }
 
 impl Client {
@@ -79,6 +81,9 @@ impl EngineClient for Client {
         self.connected()?;
         self.polls_since_query = Some(0);
         self.record(format!("?{name}"));
+        if self.late.swap(false, Ordering::SeqCst) {
+            return Err(ClientError::Offline("timed out".into()));
+        }
         self.mock.query(name, args)
     }
 }
@@ -87,6 +92,7 @@ struct Started {
     watch: ForegroundWatch,
     sent: Arc<Mutex<Vec<String>>>,
     cut: Arc<AtomicBool>,
+    late: Arc<AtomicBool>,
     /// The scenario clock, for confirmations.
     now: f64,
     entered: mpsc::Receiver<()>,
@@ -122,12 +128,14 @@ fn with_permissions(
     let (release, gate) = mpsc::channel();
     let sent = Arc::new(Mutex::new(Vec::new()));
     let cut = Arc::new(AtomicBool::new(false));
+    let late = Arc::new(AtomicBool::new(false));
     let mut link = EngineLink::new(Client {
         mock: MockEngine::from_json(&data.to_string()).unwrap(),
         sent: Arc::clone(&sent),
         hold: hold.map(|at| (at, entered_tx, gate)),
         polls_since_query: None,
         cut: Arc::clone(&cut),
+        late: Arc::clone(&late),
     })
     .with_access(access);
     link.connect().unwrap();
@@ -136,6 +144,7 @@ fn with_permissions(
         watch: link.watch_foreground(|_| Ok(())).unwrap(),
         sent,
         cut,
+        late,
         now,
         entered,
         release,
@@ -426,6 +435,30 @@ fn a_transient_read_only_turn_keeps_stops_already_accepted() {
         answer(read).unwrap();
         answer(stop).unwrap();
         assert_eq!(h.sent(), ["?settings", "stop"]);
+    }
+}
+
+/// Nothing that waits behind a late lookup is dropped with it.
+#[test]
+fn a_stop_or_a_write_behind_a_late_lookup_still_goes_out() {
+    for stops in [true, false] {
+        let mut data = if stops { stopped_home() } else { base() };
+        data["queries"] = json!({"settings": {}});
+        let h = start(&data, true);
+        let s = h.watch.latest().unwrap();
+        h.late.store(true, Ordering::SeqCst);
+        let read = h.watch.query("settings", json!({}));
+        h.held();
+        let next = if stops {
+            h.watch.stop_all("next".into())
+        } else {
+            h.watch.act(resume(&s, "next"))
+        };
+        h.release.send(()).unwrap();
+        assert_eq!(answer(read), Err(LinkError::Late));
+        answer(next).unwrap();
+        assert_eq!(h.sent(), ["?settings", "next"]);
+        assert!(h.watch.latest().is_ok());
     }
 }
 

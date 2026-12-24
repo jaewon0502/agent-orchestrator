@@ -109,9 +109,13 @@ pub(crate) fn design_failed(s: &Snapshot, p: &Phase0Session) -> bool {
 fn check_blueprint(s: &Snapshot, p: &Phase0Session, r: &ActionRequest) -> bool {
     let failed = design_failed(s, p);
     let Some(bp) = &p.blueprint else {
-        let open = match r.params {
+        let open = match &r.params {
             P::BlueprintCancel {} => true,
-            P::BlueprintRevise { .. } => failed,
+            P::BlueprintRevise { .. } | P::BlueprintExport {} => failed,
+            // What the person wrote in the empty form (§27.7).
+            P::BlueprintReplace {
+                base_version, toml, ..
+            } => failed && *base_version == 0 && !toml.trim().is_empty(),
             _ => false,
         };
         return open && r.expect.blueprint.is_none();

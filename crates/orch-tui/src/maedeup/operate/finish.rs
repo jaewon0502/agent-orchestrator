@@ -47,7 +47,7 @@ pub(super) static PAGE: Module = Module {
         Open::Landing | Open::Undo | Open::Copy => T::KeysPick,
     },
     key,
-    write: |_, _, _| None,
+    write: |_, _, _| Err(T::NotNow),
 };
 
 const LANDING: &str = "landing";

@@ -188,7 +188,13 @@ impl Operate {
                 self.repaint(now);
             }
             Some(FolderKind::Refused) => self.tell(T::FolderRefused),
-            _ => self.tell(T::LoadFailed),
+            _ => {
+                // `r` is a letter here, so Enter looks again.
+                if let Some(fetch) = &mut self.fetch {
+                    fetch.again = true;
+                }
+                self.tell(T::Loading);
+            }
         }
     }
 

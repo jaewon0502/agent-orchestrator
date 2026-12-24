@@ -191,7 +191,8 @@ pub(super) struct Module {
     pub keys: fn(&View) -> T,
     pub key: fn(&View, KeyCode) -> Step,
     /// The request for text typed after [`Step::Write`]: trimmed, not empty, secrets masked.
-    pub write: fn(&View, &str, String) -> Option<Request>,
+    /// Or why it cannot go out.
+    pub write: fn(&View, &str, String) -> Result<Request, T>,
 }
 
 pub(super) fn module(phase: Phase) -> Option<&'static Module> {

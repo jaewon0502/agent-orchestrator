@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use orch_contract::CONTRACT_VERSION;
 use serde_json::{Value, json};
 
-/// A message as the binary prints it in Korean, the settings' default.
+/// A message as the binary prints it in Korean, the language these tests run it in.
 fn ko(key: &str, args: &[(&str, &str)]) -> String {
     let table: toml::Table = include_str!("../messages/ko.toml").parse().unwrap();
     let mut text = table[key].as_str().unwrap().to_owned();
@@ -49,6 +49,7 @@ impl Root {
         cmd.env_clear()
             .env("ORCH_STATE_HOME", &self.0)
             .env("PATH", "/usr/bin:/bin")
+            .env("LANG", "ko_KR.UTF-8")
             .args(args);
         cmd
     }
@@ -671,5 +672,29 @@ fn status_reads_a_version_3_database_without_modifying_it_and_refuses_v2_or_newe
         drop(rw);
         let out = root.command(&["status", "--json"]).output().unwrap();
         assert_eq!(out.status.code(), Some(1), "version {bad_version}");
+    }
+}
+
+/// §32.2, U3: what is said before a status is read is in the system's language, English when that
+/// is not known.
+#[test]
+fn a_command_speaks_the_language_of_the_system() {
+    let en: toml::Table = include_str!("../messages/en.toml").parse().unwrap();
+    let english = en["status_not_installed"].as_str().unwrap().to_owned();
+    let root = Root::missing();
+    for (lang, want) in [
+        (Some("ko_KR.UTF-8"), ko("status_not_installed", &[])),
+        (Some("en_US.UTF-8"), english.clone()),
+        (Some("ja_JP.UTF-8"), english.clone()),
+        (None, english),
+    ] {
+        let mut command = root.command(&["status"]);
+        match lang {
+            Some(lang) => command.env("LANG", lang),
+            None => command.env_remove("LANG"),
+        };
+        let out = command.output().unwrap();
+        assert_eq!(out.status.code(), Some(4), "{lang:?}");
+        assert_eq!(String::from_utf8(out.stderr).unwrap(), want + "\n");
     }
 }

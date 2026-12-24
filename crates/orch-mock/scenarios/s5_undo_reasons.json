@@ -1,5 +1,5 @@
 {
-  "about": "Undoing a whole goal that landed on main, with every reason the person gets on the way (DESIGN.md §27.5): the first try is refused at once because the person's main has unsaved changes (`undo.refused.unsaved_changes`); the second is accepted, but main changes while the checks run, so nothing is undone and the banner says so (`checks.changed`); the checks of the third end early because the screen was lost (`checks.stopped`); the fourth undoes the goal in orch's own copy first, while the person's main cannot follow yet (`undo.landing_behind`), and when it has followed the same banner says that the goal that had landed there was undone (`brief.landing.reverted_main`).",
+  "about": "Undoing a whole goal that landed on main, with every reason the person gets on the way (DESIGN.md §27.5): the first try is refused at once because the person's main has unsaved changes (`undo.refused.unsaved_changes`), the second because main has a commit that orch did not merge (`undo.refused.main_moved`); the third is accepted, but main changes while the checks run, so nothing is undone and the banner says so (`checks.changed`); the checks of the fourth end early because the screen was lost (`checks.stopped`); the fifth undoes the goal in orch's own copy first, while the person's main cannot follow yet (`undo.landing_behind`), and when it has followed the same banner says that the goal that had landed there was undone (`brief.landing.reverted_main`).",
   "snapshot": {
     "contract_version": "current",
     "run_id": "run-1",
@@ -527,6 +527,26 @@
                 "truncated": false
               }
             }
+          }
+        }
+      }
+    },
+    {
+      "match": {
+        "action": "undo_goal",
+        "params": {
+          "goal_id": "G3"
+        }
+      },
+      "response": {
+        "request_id": "",
+        "status": "rejected",
+        "error": {
+          "code": "refused",
+          "message": {
+            "key": "undo.refused.main_moved",
+            "args": {},
+            "text_args": {}
           }
         }
       }

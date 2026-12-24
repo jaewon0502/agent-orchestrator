@@ -283,6 +283,18 @@ impl Locale {
             Locale::En => "en",
         }
     }
+
+    /// The system's language as `LANG` names it: Korean for `ko` and `ko_KR.UTF-8`, English for
+    /// any other and for none (DESIGN.md §32.2, U3).
+    #[must_use]
+    pub fn of_system(lang: Option<&str>) -> Self {
+        let language = lang.and_then(|l| l.split(['_', '-', '.', '@']).next());
+        if language.is_some_and(|l| l.eq_ignore_ascii_case("ko")) {
+            Locale::Ko
+        } else {
+            Locale::En
+        }
+    }
 }
 
 /// DESIGN.md §27.3 `PlaybookKind`.

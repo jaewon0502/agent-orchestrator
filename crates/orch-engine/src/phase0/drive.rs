@@ -7,8 +7,8 @@
 use std::collections::BTreeMap;
 
 use orch_contract::{
-    ActionKind, ActionSpec, BlueprintRef, FailureMenu, GoalPhase, MessageKey, MessageRef,
-    ParamSpec, PlainMessageRef, PlanningWait, RouteSkip,
+    ActionKind, ActionSpec, Blueprint, BlueprintRef, FailureMenu, GoalPhase, MessageKey,
+    MessageRef, ParamSpec, PlainMessageRef, PlanningWait, RouteSkip,
 };
 use orch_store::v4;
 use orch_store::write::kv_set;
@@ -100,6 +100,10 @@ pub(crate) struct Drive {
     /// plain design may go on to the preparation, which shows the step that fails (§25.2).
     #[serde(default)]
     pub unread: bool,
+    /// No first design could be made: the empty form, version 0, that the person may write
+    /// theirs in (§27.7).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub form: Option<Box<Blueprint>>,
 }
 
 impl RouteWait {
@@ -276,8 +280,16 @@ pub(crate) fn design_is_due(conn: &Connection, goal_id: &str) -> Result<bool, St
     Ok(drive.ask.is_some() || (drive.tries > 0 && !drive.unread))
 }
 
-/// Whether the model failed to give the design asked for last, so that the one on the screen
-/// is an older one or the engine's plain one (§25.2).
+/// The empty form of a goal whose first design could not be made (§27.7).
+pub(crate) fn empty_form(
+    conn: &Connection,
+    goal_id: &str,
+) -> Result<Option<Blueprint>, StoreError> {
+    Ok(load(conn, goal_id, Step::Blueprint)?.form.map(|form| *form))
+}
+
+/// Whether the model failed to give the design asked for last, so that the one on the screen,
+/// if any, is an older one (§25.2).
 pub(crate) fn design_failed(drive: &Drive) -> bool {
     drive.step == Step::Blueprint && drive.tries >= DRAFT_TRIES && drive.ask.is_none()
 }
@@ -459,8 +471,16 @@ fn back() -> ActionSpec {
     )
 }
 
-/// What a person can do about a design that failed (§25.2): have it made again, write it from
-/// the plain one, or give the goal up. A [`FailureMenu`] has no name for it yet.
+/// Screen 1's recovery menu, when there is no design at all (§27.7).
+pub(crate) fn design_menu() -> FailureMenu {
+    FailureMenu {
+        menu: "blueprint".to_owned(),
+        actions: design_actions(),
+    }
+}
+
+/// What a person can do about a design that failed (§25.2): have it made again, write it by
+/// hand, or give the goal up.
 pub(crate) fn design_actions() -> Vec<ActionSpec> {
     vec![
         ActionSpec {

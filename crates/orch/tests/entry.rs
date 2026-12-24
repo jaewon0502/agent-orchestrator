@@ -859,3 +859,26 @@ fn enter_starts_a_manager_that_outlives_the_screen_and_takes_a_sentence() {
     orch.leaves("3", &ko("stop_accepted"));
     home.no_manager();
 }
+
+/// A signal from outside ends the screen, and the shell gets its terminal back.
+#[test]
+fn a_terminated_screen_gives_the_terminal_back() {
+    let home = Home::new();
+    home.claude();
+    home.python();
+    home.repository();
+    let mut orch = home.types(&[]);
+    orch.shows("2.1.337");
+    orch.starts();
+    orch.opens();
+    let pid = fs::read_to_string(orch.out.with_extension("pid")).unwrap();
+    let pid: libc::pid_t = pid.trim().parse().unwrap();
+    // SAFETY: the command this test started, which is still open.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+    let (code, text) = orch.ends();
+    assert_ne!(code, 0);
+    let (up, down) = ("\u{1b}[?1049h", "\u{1b}[?1049l");
+    assert!(text.rfind(up) < text.rfind(down), "{text}");
+    // The manager goes on without the screen.
+    assert_eq!(home.types(&["status"]).ends().0, 0);
+}

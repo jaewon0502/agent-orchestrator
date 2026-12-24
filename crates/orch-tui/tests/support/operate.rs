@@ -59,6 +59,10 @@ pub struct Wire {
     pub polls: AtomicUsize,
     /// What a lookup answers from now on, in the place of the scenario's answer.
     pub answers: Mutex<BTreeMap<String, Value>>,
+    /// The lookup whose answer comes too late.
+    pub slow: Mutex<Option<&'static str>>,
+    /// Every lookup that reached the engine.
+    pub lookups: Mutex<Vec<String>>,
 }
 
 pub struct Client {
@@ -131,6 +135,10 @@ impl EngineClient for Client {
     }
     fn query(&mut self, name: &str, args: &Value) -> Result<Value, ClientError> {
         let mut mock = self.mock()?;
+        self.wire.lookups.lock().unwrap().push(name.into());
+        if *self.wire.slow.lock().unwrap() == Some(name) {
+            return Err(ClientError::Offline("timed out".into()));
+        }
         let answers = self.wire.answers.lock().unwrap();
         answers
             .get(name)

@@ -868,7 +868,7 @@ fn a_hint_that_is_too_long_or_about_an_older_hold_is_not_sent() {
     r.settle();
     r.enter();
     assert!(r.sent().is_empty());
-    assert!(r.screen.notice().is_some());
+    assert_eq!(r.screen.notice(), Some(T::TooLong));
     r.advance(20.0);
     r.until("the dropped text", |r| {
         r.screen.notice() == Some(T::DraftDropped)

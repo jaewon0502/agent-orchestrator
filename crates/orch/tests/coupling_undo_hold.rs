@@ -323,13 +323,21 @@ fn refused_once_changed(link: &mut Screen, can: &Path, hook: &str, undo: &Action
     }
     assert_eq!(run_git(can, &["rev-parse", "refs/heads/main"]), main);
 
+    let row = "resume_scope:R1";
+    let shown = |s: &orch_contract::Snapshot| {
+        let mut rows = s.todo.decide_now.iter();
+        rows.find(|i| i.item_id == row).map(|i| i.version)
+    };
+    poll_until(link, |s| shown(s).is_some());
     let params = ActionParams::Resume {
-        scope: "all".to_owned(),
-        target: None,
+        scope: "repo".to_owned(),
+        target: Some("R1".to_owned()),
     };
     let resume = ActionRequest {
-        target: None,
+        item_id: Some(row.to_owned()),
+        target: TargetRef::new(Kind::Repo, "R1").ok(),
         expect: Expect {
+            item_version: link.snapshot().and_then(shown),
             merge_id: None,
             ..undo.expect.clone()
         },
