@@ -392,6 +392,8 @@ struct Humans {
     refusals: mpsc::Receiver<Refusal>,
     /// Those of them the database has not taken yet, the newest [`REFUSALS_KEPT`].
     unwritten: Vec<Refusal>,
+    /// The screens could not be brought up to date, and [`note_feed`] wrote it down.
+    stale: bool,
     stopper: Stopper,
     thread: Option<std::thread::JoinHandle<std::io::Result<()>>>,
 }
@@ -480,6 +482,34 @@ impl Pump for Answering<'_> {
     fn needs_main(&self) -> bool {
         self.desk.board().undoing()
     }
+}
+
+/// Write down `failed`, why the screens could not be brought up to date: they go on showing
+/// what they have, and cannot say so themselves. `stale` keeps it to one event until the feed
+/// can be read again. Returns whether it failed.
+fn note_feed(
+    conn: &mut Connection,
+    stale: &mut bool,
+    failed: Option<&crate::uxview::SnapshotError>,
+    now: f64,
+) -> bool {
+    let Some(why) = failed else {
+        *stale = false;
+        return false;
+    };
+    if !*stale {
+        let payload = serde_json::json!({
+            "ok": false,
+            "note": "the screens could not be brought up to date",
+            "error": why.to_string(),
+        });
+        let level = crate::events::Level::High;
+        let noted = orch_store::write(conn, |tx| {
+            super::engine::event(tx, "integrity", level, &[], payload, now)
+        });
+        *stale = noted.is_ok();
+    }
+    true
 }
 
 impl Humans {
@@ -956,9 +986,10 @@ impl<'a, P: Pool> Resident<'a, P> {
         if !held_back(&self.conn) {
             facts.restarted_goals = under_way(&self.conn, &self.repo)?;
         }
-        desk.board()
-            .publish(&self.conn, &facts, now)
-            .map_err(|_| Error::Invalid("cannot read the human feed"))?;
+        let first = desk.board().publish(&self.conn, &facts, now);
+        if note_feed(&mut self.conn, &mut false, first.as_ref().err(), now) {
+            return Err(Error::Invalid("cannot read the human feed"));
+        }
         let server = HumanServer::bind(&self.paths.human_socket(), Arc::new(handler), opts)
             .map_err(|_| Error::Invalid("cannot bind the human socket"))?;
         let stopper = server.stopper();
@@ -972,6 +1003,7 @@ impl<'a, P: Pool> Resident<'a, P> {
             facts,
             refusals,
             unwritten: Vec::new(),
+            stale: false,
             stopper,
             thread: Some(thread),
         });
@@ -1491,7 +1523,8 @@ impl<'a, P: Pool> Resident<'a, P> {
             humans.facts.places = self.places.row(now).cloned().into_iter().collect();
         }
         // A feed that cannot be read now is brought up to date after the next step.
-        let _ = humans.desk.board().publish(&self.conn, &humans.facts, now);
+        let sent = humans.desk.board().publish(&self.conn, &humans.facts, now);
+        note_feed(&mut self.conn, &mut humans.stale, sent.as_ref().err(), now);
     }
 
     #[must_use]
@@ -4484,6 +4517,66 @@ pub(super) mod tests {
                 })
             );
         }
+        Ok(())
+    }
+
+    /// Finished goals past what a snapshot holds do not keep the manager from starting. When
+    /// the screens cannot be told anything new, the event log says so, once.
+    #[test]
+    fn many_goals_let_the_manager_start_and_a_feed_that_fails_is_noted_once() -> Test {
+        let tmp = tempfile::tempdir()?;
+        let (paths, db) = startable(tmp.path())?;
+        let add = |ids: std::ops::Range<u32>, state: &str| -> Test {
+            for n in ids {
+                db.execute(
+                    "INSERT INTO goals (id, repo_id, prompt, state, allowed_effects, created_at, \
+                     updated_at) VALUES ('G' || ?1, 'R1', 'goal', ?2, '[]', 1.0, 1.0)",
+                    (n, state),
+                )?;
+            }
+            Ok(())
+        };
+        let noted = || -> Test<Vec<String>> {
+            Ok(db
+                .prepare(
+                    "SELECT payload ->> 'error' FROM events \
+                     WHERE kind = 'integrity' AND level = 'high' ORDER BY n",
+                )?
+                .query_map([], |r| r.get(0))?
+                .collect::<std::result::Result<_, _>>()?)
+        };
+        let open = |measure| {
+            Resident::open(
+                &paths,
+                "R1",
+                Path::new("/usr/bin/python3"),
+                Seats::default(),
+                measure,
+                &At,
+            )
+        };
+        add(1000..1650, "done")?;
+        let (mut measure, mut again) = (roomy, roomy);
+        let mut resident = open(&mut measure)?;
+        resident.serve_humans(operating())?;
+        resident.publish();
+        assert!(noted()?.is_empty());
+
+        add(2000..2650, "active")?;
+        resident.publish();
+        resident.publish();
+        let first = noted()?;
+        assert_eq!(first.len(), 1);
+        assert!(first[0].contains("exceeds wire size limit"), "{first:?}");
+        db.execute("UPDATE goals SET state = 'done' WHERE id >= 'G2000'", [])?;
+        resident.publish();
+        assert!(!resident.humans.as_ref().ok_or("no screens")?.stale);
+        drop(resident);
+
+        // A manager that cannot start for it leaves the reason too.
+        db.execute("UPDATE goals SET state = 'active' WHERE id >= 'G2000'", [])?;
+        assert!(open(&mut again)?.serve_humans(operating()).is_err());
+        assert_eq!(noted()?.len(), 2);
         Ok(())
     }
 

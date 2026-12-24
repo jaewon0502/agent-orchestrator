@@ -404,7 +404,7 @@ fn reference_snapshot(
     } else {
         None
     };
-    let mut snap = Snapshot {
+    let snap = Snapshot {
         contract_version: CONTRACT_VERSION.to_owned(),
         run_id: facts.run_id.clone(),
         seq: facts.seq,
@@ -423,9 +423,7 @@ fn reference_snapshot(
         banners: crate::uxview::briefing::unread_banners(&snap_briefings.unread),
         unread_briefings: crate::uxview::briefing::unread_count(&snap_briefings.unread),
     };
-    fit_wire_limit(&mut snap)?;
-    todo::stamp_board(conn, &mut snap.todo, versions)?;
-    Ok(snap)
+    finished(conn, snap, MAX_SNAPSHOT_BYTES, versions)
 }
 
 const T0: f64 = 1_765_400_000.0;
