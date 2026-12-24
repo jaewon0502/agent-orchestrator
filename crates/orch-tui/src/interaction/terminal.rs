@@ -75,6 +75,8 @@ impl Terminal {
         }
         let guard = Self::start(mouse, apply)?;
         restore_before_panics(Arc::clone(&guard.active), apply);
+        let active = Arc::clone(&guard.active);
+        restore_before_signals(Some(Box::new(move || take_down(&active, apply))));
         Ok(guard)
     }
 
@@ -169,13 +171,58 @@ fn restore_before_panics(
 ) {
     let (owner, report) = (thread::current().id(), panic::take_hook());
     panic::set_hook(Box::new(move |info| {
-        if thread::current().id() == owner && active.swap(false, Ordering::Relaxed) {
-            for mode in RESTORE {
-                let _ = apply(mode);
-            }
+        if thread::current().id() == owner {
+            take_down(&active, &apply);
         }
         report(info);
     }));
+}
+
+/// Leave the modes of a screen that is up, whatever fails on the way.
+fn take_down(active: &AtomicBool, apply: impl Fn(Mode) -> io::Result<()>) {
+    if active.swap(false, Ordering::Relaxed) {
+        for mode in RESTORE {
+            let _ = apply(mode);
+        }
+    }
+}
+
+type Restore = Box<dyn FnOnce() + Send>;
+
+/// A signal that ends the program drops nothing, so its screen would stay behind in the shell.
+/// `restore` runs first, and the program then ends of the signal as before. It takes the place of
+/// the one before it.
+pub(crate) fn restore_before_signals(restore: Option<Restore>) {
+    #[cfg(unix)]
+    {
+        use signal_hook::{
+            consts::{SIGHUP, SIGINT, SIGTERM},
+            iterator::Signals,
+            low_level::emulate_default_handler,
+        };
+        use std::sync::{Mutex, Once, PoisonError};
+        static SCREEN: Mutex<Option<Restore>> = Mutex::new(None);
+        static WATCH: Once = Once::new();
+        let screen = || SCREEN.lock().unwrap_or_else(PoisonError::into_inner);
+        *screen() = restore;
+        // For the rest of the program: a signal that is no longer watched would be ignored.
+        WATCH.call_once(|| {
+            let Ok(mut signals) = Signals::new([SIGHUP, SIGINT, SIGTERM]) else {
+                return;
+            };
+            thread::spawn(move || {
+                for signal in signals.forever() {
+                    let restore = screen().take();
+                    if let Some(restore) = restore {
+                        restore();
+                    }
+                    let _ = emulate_default_handler(signal);
+                }
+            });
+        });
+    }
+    #[cfg(not(unix))]
+    drop(restore);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -491,6 +538,56 @@ mod tests {
         let restored = [&setup(true)[..], &RESTORE].concat();
         assert_eq!(*trace.lock().unwrap(), restored);
         assert_eq!(*reported.lock().unwrap(), [restored]);
+    }
+
+    /// The screen of the test below, in a process that a signal can end.
+    #[cfg(unix)]
+    #[test]
+    fn child_with_a_screen() {
+        let Some(up) = env::var_os("ORCH_TEST_SCREEN_UP") else {
+            return;
+        };
+        let print = |mode| writeln!(io::stderr(), "{mode:?}");
+        let mut terminal = Terminal::start(true, print).unwrap();
+        let active = Arc::clone(&terminal.active);
+        restore_before_signals(Some(Box::new(move || take_down(&active, print))));
+        if up == "0" {
+            terminal.restore().unwrap();
+        }
+        writeln!(io::stderr(), "ready").unwrap();
+        thread::sleep(Duration::from_secs(60));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_signal_ends_the_program_after_its_screen() {
+        use std::{
+            io::{BufRead, BufReader},
+            os::unix::process::ExitStatusExt,
+        };
+        let restored: Vec<String> = RESTORE.iter().map(|m| format!("{m:?}")).collect();
+        for (name, number) in [("HUP", 1), ("INT", 2), ("TERM", 15)] {
+            for (up, want) in [("1", &restored[..]), ("0", &[])] {
+                let mut child = Command::new(env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "interaction::terminal::tests::child_with_a_screen",
+                    ])
+                    .arg("--nocapture")
+                    .env("ORCH_TEST_SCREEN_UP", up)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+                assert!(lines.any(|l| l.unwrap() == "ready"));
+                let kill = [format!("-{name}"), child.id().to_string()];
+                assert!(Command::new("kill").args(kill).status().unwrap().success());
+                let after: Vec<String> = lines.map(Result::unwrap).collect();
+                assert_eq!(after, want, "{name} {up}");
+                assert_eq!(child.wait().unwrap().signal(), Some(number), "{name} {up}");
+            }
+        }
     }
 
     #[test]

@@ -31,3 +31,4 @@ orch-mock = { workspace = true }
 
 [target."cfg(unix)".dependencies]
 rustix = { version = "1", features = ["fs"] }
+signal-hook = { version = "0.3.18", default-features = false, features = ["iterator"] }
