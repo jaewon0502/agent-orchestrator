@@ -49,9 +49,17 @@ fn english(word: &str) -> Option<Word> {
         "card" | "model" | "vendor" => Word::One,
         "all" | "everything" => Word::All,
         "please" | "now" | "the" | "of" | "on" => Word::Filler,
-        "anthropic" | "claude" => Word::Vendor("anthropic"),
-        "openai" | "codex" => Word::Vendor("openai"),
-        "google" | "gemini" => Word::Vendor("google"),
+        _ => Word::Vendor(vendor(word)?),
+    })
+}
+
+/// The vendor a person means by `name`: the company, its CLI or its models.
+#[must_use]
+pub fn vendor(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "anthropic" | "claude" => "anthropic",
+        "openai" | "codex" => "openai",
+        "google" | "gemini" | "agy" => "google",
         _ => return None,
     })
 }
@@ -76,6 +84,19 @@ const ENDINGS: [&str; 14] = [
     "기",
 ];
 
+const STEMS: [(&str, Verb); 10] = [
+    ("일시정지", Verb::Pause),
+    ("멈춰", Verb::Stop),
+    ("멈추", Verb::Stop),
+    ("멈춤", Verb::Stop),
+    ("정지", Verb::Stop),
+    ("중지", Verb::Stop),
+    ("재개", Verb::Resume),
+    ("계속", Verb::Resume),
+    ("풀어", Verb::Release),
+    ("해제", Verb::Release),
+];
+
 fn korean(word: &str) -> Option<Word> {
     let noun = |word: &str| {
         Some(match word {
@@ -95,36 +116,48 @@ fn korean(word: &str) -> Option<Word> {
         let ending = word.strip_prefix(stem)?;
         ENDINGS.contains(&ending).then_some(Word::Verb(*verb))
     };
-    let stems = [
-        ("일시정지", Verb::Pause),
-        ("멈춰", Verb::Stop),
-        ("멈추", Verb::Stop),
-        ("멈춤", Verb::Stop),
-        ("정지", Verb::Stop),
-        ("중지", Verb::Stop),
-        ("재개", Verb::Resume),
-        ("계속", Verb::Resume),
-        ("풀어", Verb::Release),
-        ("해제", Verb::Release),
-    ];
     noun(word)
         .or_else(|| PARTICLES.iter().find_map(|p| noun(word.strip_suffix(p)?)))
-        .or_else(|| stems.iter().find_map(verb))
+        .or_else(|| STEMS.iter().find_map(verb))
+}
+
+/// `sentence` with the words apart that the table has as one or as two.
+fn spaced(sentence: &str) -> String {
+    sentence
+        .replace("일시 정지", "일시정지")
+        .replace("보류", " 보류 ")
+}
+
+/// The ASCII start of a word and what follows it. "L42를": an id takes its particle without a
+/// space.
+fn parts(word: &str) -> (&str, &str) {
+    let word = word.trim_matches(['.', ',', '!', '?', '~', '"', '“', '”']);
+    word.split_at(word.find(|c: char| !c.is_ascii()).unwrap_or(word.len()))
+}
+
+/// Whether a sentence that [`read`] left unread still speaks of an action of the table, or of
+/// something by its id: "멈추지 마", "G3 멈춰", "A221 승인". The person may not mean a goal.
+#[must_use]
+pub fn mentions(sentence: &str) -> bool {
+    spaced(sentence).split_whitespace().any(|word| {
+        let (ascii, rest) = parts(word);
+        parse_id(&ascii.to_ascii_uppercase(), None).is_ok()
+            || matches!(
+                english(&ascii.to_ascii_lowercase()),
+                Some(Word::Verb(_) | Word::Hold)
+            )
+            || rest == "보류"
+            || STEMS.iter().any(|(stem, _)| rest.starts_with(stem))
+    })
 }
 
 /// The one action `sentence` names, or `None` when it says anything else.
 #[must_use]
 pub fn read(sentence: &str) -> Option<Intent> {
-    let sentence = sentence
-        .replace("일시 정지", "일시정지")
-        .replace("보류", " 보류 ");
     let (mut verb, mut target) = (None, None);
     let (mut hold, mut one, mut all) = (false, false, false);
-    for word in sentence.split_whitespace() {
-        let word = word.trim_matches(['.', ',', '!', '?', '~', '"', '“', '”']);
-        // "L42를": an id takes its particle without a space.
-        let end = word.find(|c: char| !c.is_ascii()).unwrap_or(word.len());
-        let (ascii, rest) = word.split_at(end);
+    for word in spaced(sentence).split_whitespace() {
+        let (ascii, rest) = parts(word);
         let found = if ascii.is_empty() {
             if PARTICLES.contains(&rest) || rest.is_empty() {
                 Word::Filler
@@ -179,11 +212,11 @@ fn named(word: &str) -> Option<(&'static str, String)> {
         Err(_) => {}
     }
     // `<harness>.<route>.<alias>.<effort>`. A version has fewer parts.
-    let parts = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-');
+    let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-');
     let offering = word.split('.').count() >= 4
         && word
             .split('.')
-            .all(|p| !p.is_empty() && p.chars().all(parts));
+            .all(|p| !p.is_empty() && p.chars().all(plain));
     offering.then(|| ("offering", word.to_owned()))
 }
 
@@ -241,7 +274,9 @@ mod tests {
         for text in ["codex 멈춰 줘", "코덱스를 정지", "stop openai"] {
             assert_eq!(read(text), stop("vendor", Some("openai")), "{text}");
         }
-        assert_eq!(read("구글 쪽만 멈춰"), stop("vendor", Some("google")));
+        for text in ["구글 쪽만 멈춰", "agy 멈춰"] {
+            assert_eq!(read(text), stop("vendor", Some("google")), "{text}");
+        }
         let offering = "agy.google_plan.default.high";
         assert_eq!(
             read(&format!("{offering} 정지")),
@@ -309,6 +344,34 @@ mod tests {
             "stop the flicker in index.html",
         ] {
             assert_eq!(read(text), None, "{text}");
+        }
+    }
+
+    /// What the input line asks about before it starts a goal (§18.1).
+    #[test]
+    fn an_unread_sentence_with_an_action_or_an_id_is_told_from_a_goal() {
+        for text in [
+            "멈추지 마",
+            "정지하지 마!",
+            "보류 풀어 줘",
+            "카드 멈춰",
+            "G3 멈춰",
+            "멈추고 재개해 줘",
+            "C00012 이제 그만해",
+            "L19 승인",
+            "a221을 승인해 줘",
+            "don't stop",
+        ] {
+            assert_eq!(read(text), None, "{text}");
+            assert!(mentions(text), "{text}");
+        }
+        for text in [
+            "로그인 화면 만들어 줘",
+            "모든 카드의 색을 바꿔 줘",
+            "claude 로고를 넣어 줘",
+            "Add a page for v1.2.3",
+        ] {
+            assert!(!mentions(text), "{text}");
         }
     }
 
