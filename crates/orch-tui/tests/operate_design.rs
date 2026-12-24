@@ -523,3 +523,20 @@ fn an_empty_request_about_a_good_design_is_not_sent() {
     assert_eq!(r.screen.notice(), Some(T::Empty));
     assert!(r.none_sent());
 }
+
+/// The keys of a design stand on one row of a window of 120 columns, in both languages.
+#[test]
+fn the_keys_of_a_design_fit_on_one_row() {
+    for (locale, stop, home) in [
+        ("ko", "! 전체 멈춤", "Esc 홈"),
+        ("en", "! stop everything", "Esc home"),
+    ] {
+        let mut data = scenario("s1_stale_confirm");
+        data["snapshot"]["modes"]["locale"] = locale.into();
+        let mut r = Rig::start(&data, 7.0, OPERATE);
+        r.size.0 = 120;
+        let shown = r.draw();
+        let row = shown.lines().find(|l| l.contains(stop)).unwrap();
+        assert!(row.contains(home), "{shown}");
+    }
+}
