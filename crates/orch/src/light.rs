@@ -138,6 +138,8 @@ messages! {
     SayNeedsGit = "say_needs_git",
     SayNoManager = "say_no_manager",
     SayTaken = "say_taken",
+    SayNotSent = "say_not_sent",
+    SayBadText = "say_bad_text",
     SayFailed = "say_failed",
     DoctorCli = "doctor_cli",
     DoctorClear = "doctor_clear",
@@ -466,7 +468,7 @@ pub(crate) fn why(error: &ClientError) -> Msg {
 }
 
 /// An id or wire name as received, or `?` when it is not plainly one.
-fn plain(s: &str) -> &str {
+pub(crate) fn plain(s: &str) -> &str {
     let ok = (1..=64).contains(&s.len())
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':'));

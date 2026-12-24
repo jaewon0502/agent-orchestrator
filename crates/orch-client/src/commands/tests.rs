@@ -690,7 +690,7 @@ fn a_busy_hello_never_advances_to_goal_submission() {
         |_| panic!("unexpected request after busy"),
         || submit_goal(root, "R1", "sample"),
     );
-    assert!(result.unwrap_err().is_busy());
+    assert!(matches!(result, Err(GoalError::NotSent(e)) if e.is_busy()));
     assert!(!root.join("orch.db").exists());
 }
 
@@ -820,7 +820,7 @@ fn neither_path_follows_links_or_mistakes_a_collision_for_a_stop() {
     assert_eq!(fs::read(&target).unwrap(), b"unchanged");
 }
 
-fn submit_in_folder(kind: &str) -> Result<String, ClientError> {
+fn submit_in_folder(kind: &str) -> Result<String, GoalError> {
     let dir = installation();
     let server = listener(dir.path());
     thread::scope(|scope| {
@@ -895,6 +895,9 @@ fn sentence_queries_the_absolute_folder_and_accepts_one_queued_goal() {
 fn sentence_stops_before_snapshot_or_action_outside_git() {
     for kind in ["empty", "plain", "refused"] {
         let result = submit_in_folder(kind);
-        assert!(matches!(result, Err(ClientError::Protocol(_))));
+        assert!(matches!(
+            result,
+            Err(GoalError::NotSent(ClientError::Protocol(_)))
+        ));
     }
 }

@@ -19,7 +19,7 @@ use orch_adapter_agy::AgyAdapter;
 use orch_adapter_claude::ClaudeAdapter;
 use orch_adapter_codex::CodexAdapter;
 use orch_client::intent::{self, Intent};
-use orch_client::{ClientError, SocketAccess, SocketClient, human_socket};
+use orch_client::{ClientError, GoalError, SocketAccess, SocketClient, human_socket};
 use orch_contract::{
     ActionParams, ActionStatus, CliDetect, DetectReport, FolderInfo, FolderKind, LeaseState, Level,
     LoginState, MessageRef, RunMode, Snapshot,
@@ -990,10 +990,19 @@ pub(crate) fn sentence(place: &Place, words: &[String]) -> Reply {
     }
     match orch_client::submit_goal(&place.paths.root, &repo, text) {
         Ok(goal) => Reply::out(0, line(L, Msg::SayTaken, &[("goal", &goal)])),
-        Err(ClientError::Offline(_)) if matches!(answering(&place.paths.root), Ok(false)) => {
+        Err(GoalError::NotSent(ClientError::Offline(_)))
+            if matches!(answering(&place.paths.root), Ok(false)) =>
+        {
             refuse(Msg::SayNoManager, &[])
         }
-        Err(error) => refuse(Msg::SayFailed, &[("why", &say(L, why(&error), &[]))]),
+        Err(GoalError::NotSent(error)) => {
+            refuse(Msg::SayNotSent, &[("why", &say(L, why(&error), &[]))])
+        }
+        Err(GoalError::Text) => refuse(Msg::SayBadText, &[]),
+        Err(GoalError::Refused(code)) => refuse(Msg::ActRefused, &[("code", light::plain(&code))]),
+        Err(GoalError::Unclear(error)) => {
+            refuse(Msg::SayFailed, &[("why", &say(L, why(&error), &[]))])
+        }
     }
 }
 

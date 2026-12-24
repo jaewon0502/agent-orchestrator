@@ -1,27 +1,49 @@
 //! Noninteractive input for a registered project. A sentence creates an
 //! unconfirmed draft. It is never a command, confirmation or path.
 use super::{endpoint_exists, human_socket, invalid};
-use crate::{ClientError, EngineClient, SocketAccess, SocketClient, intent};
+use crate::{ClientError, EngineClient, SocketAccess, SocketClient, intent, same_major};
 use orch_contract::{
-    ActionParams, ActionRequest, ActionResponse, ActionResult, ActionStatus, ApprovalMode, Expect,
-    FailureDiagnosis, FolderInfo, FolderKind, Snapshot, TargetRef, TodoItem, TodoKind, ids::Kind,
+    ActionParams, ActionRequest, ActionResponse, ActionResult, ActionStatus, ApprovalMode,
+    CONTRACT_VERSION, Expect, FailureDiagnosis, FolderInfo, FolderKind, Snapshot, TargetRef,
+    TodoItem, TodoKind, ids::Kind,
 };
 use std::{
     hash::{BuildHasher, RandomState},
     path::Path,
 };
 
-fn request(repo: &str, text: &str, view: &Snapshot) -> Result<ActionRequest, ClientError> {
+/// Why [`submit_goal`] names no goal.
+#[derive(Debug)]
+pub enum GoalError {
+    /// Nothing was sent.
+    NotSent(ClientError),
+    /// Nothing was sent: the text is empty, too long or has control characters.
+    Text,
+    /// The manager did not take it, with the code of its reason.
+    Refused(String),
+    /// It was sent, and no answer tells what became of it.
+    Unclear(ClientError),
+}
+
+impl From<ClientError> for GoalError {
+    fn from(error: ClientError) -> Self {
+        Self::NotSent(error)
+    }
+}
+
+fn request(repo: &str, text: &str, view: &Snapshot) -> Result<ActionRequest, GoalError> {
+    // The line ends of a file from elsewhere.
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
     if text.trim().is_empty()
         || text.len() > 64 * 1024
         || text
             .chars()
             .any(|c| c.is_control() && !matches!(c, '\n' | '\t'))
     {
-        return Err(invalid());
+        return Err(GoalError::Text);
     }
     let params = ActionParams::Phase0Start {
-        text: text.to_owned(),
+        text,
         attachments: Vec::new(),
         folder_choice: "here".into(),
         // This process exits before it can display a review countdown.
@@ -43,7 +65,14 @@ fn request(repo: &str, text: &str, view: &Snapshot) -> Result<ActionRequest, Cli
     })
 }
 
-fn accepted(id: &str, result: ActionResponse) -> Result<String, ClientError> {
+fn accepted(id: &str, result: ActionResponse) -> Result<String, GoalError> {
+    let invalid = || GoalError::Unclear(invalid());
+    if matches!(result.status, ActionStatus::Rejected | ActionStatus::Stale)
+        && result.request_id == id
+    {
+        let code = result.error.map_or_else(|| "unknown".into(), |e| e.code);
+        return Err(GoalError::Refused(code));
+    }
     if !matches!(result.status, ActionStatus::Accepted | ActionStatus::Done)
         || result.request_id != id
         || result.error.is_some()
@@ -129,14 +158,16 @@ pub fn release(root: &Path, id: &str) -> Result<Option<(ActionParams, TodoItem)>
 ///
 /// # Errors
 /// The manager is absent, refuses the action or cannot identify the draft.
-pub fn submit_goal(root: &Path, repo: &str, text: &str) -> Result<String, ClientError> {
+pub fn submit_goal(root: &Path, repo: &str, text: &str) -> Result<String, GoalError> {
     if !endpoint_exists(root)? {
-        return Err(ClientError::Offline("manager unavailable".into()));
+        return Err(ClientError::Offline("manager unavailable".into()).into());
     }
     let mut client = SocketClient::new(human_socket(root));
-    client.hello()?;
+    if !same_major(&client.hello()?, CONTRACT_VERSION) {
+        return Err(ClientError::Incompatible.into());
+    }
     if client.access() != Some(SocketAccess::Operate) {
-        return Err(invalid());
+        return Err(invalid().into());
     }
     // The installation root and the manager's working directory are not the project.
     let cwd = std::env::current_dir().map_err(|_| invalid())?;
@@ -146,12 +177,15 @@ pub fn submit_goal(root: &Path, repo: &str, text: &str) -> Result<String, Client
             .map_err(|_| invalid())?;
     // Empty folders require the interactive screen 0 flow (§27.5).
     if folder.kind != FolderKind::Git {
-        return Err(invalid());
+        return Err(invalid().into());
     }
     let view: Snapshot = serde_json::from_value(client.query("snapshot", &serde_json::json!({}))?)
         .map_err(|_| invalid())?;
     let req = request(repo, text, &view)?;
-    accepted(&req.request_id, client.act(&req)?)
+    accepted(
+        &req.request_id,
+        client.act(&req).map_err(GoalError::Unclear)?,
+    )
 }
 
 #[cfg(test)]
@@ -163,7 +197,15 @@ mod tests {
             serde_json::from_value(crate::socket::tests::snapshot()["result"].take()).unwrap();
         assert!(request("R1", " ", &view).is_err());
         assert!(request("G1", "hello", &view).is_err());
-        assert!(request("R1", "\x1b[20m", &view).is_err());
+        assert!(matches!(
+            request("R1", "\x1b[20m", &view),
+            Err(GoalError::Text)
+        ));
+        // A file with the line ends of Windows or an old Mac.
+        let lines = request("R1", "a\r\nb\rc", &view).unwrap();
+        assert!(
+            matches!(&lines.params, ActionParams::Phase0Start { text, .. } if text == "a\nb\nc")
+        );
         let a = request("R1", "한글 목표", &view).unwrap();
         assert_eq!(a.expect.snapshot_seq, Some(view.seq));
         assert_eq!(a.target.unwrap(), TargetRef::new(Kind::Repo, "R1").unwrap());
@@ -208,7 +250,20 @@ mod tests {
         reply.effects = vec![target];
         for status in [ActionStatus::Rejected, ActionStatus::Stale] {
             reply.status = status;
-            assert!(accepted("one", reply.clone()).is_err());
+            assert!(matches!(
+                accepted("one", reply.clone()),
+                Err(GoalError::Refused(code)) if code == "unknown"
+            ));
+            let mut why = reply.clone();
+            why.error = serde_json::from_value(serde_json::json!(
+                {"code": "refused", "message": {"key": "error.refused"}}
+            ))
+            .unwrap();
+            assert!(matches!(
+                accepted("one", why.clone()),
+                Err(GoalError::Refused(code)) if code == "refused"
+            ));
+            assert!(matches!(accepted("two", why), Err(GoalError::Unclear(_))));
         }
         reply.status = ActionStatus::Done;
         assert!(accepted("two", reply.clone()).is_err());
