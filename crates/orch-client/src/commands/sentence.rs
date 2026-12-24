@@ -4,7 +4,7 @@ use super::{endpoint_exists, human_socket, invalid};
 use crate::{ClientError, EngineClient, SocketAccess, SocketClient, intent};
 use orch_contract::{
     ActionParams, ActionRequest, ActionResponse, ActionResult, ActionStatus, ApprovalMode, Expect,
-    FailureDiagnosis, FolderInfo, FolderKind, Snapshot, TargetRef, TodoItem, ids::Kind,
+    FailureDiagnosis, FolderInfo, FolderKind, Snapshot, TargetRef, TodoItem, TodoKind, ids::Kind,
 };
 use std::{
     hash::{BuildHasher, RandomState},
@@ -61,6 +61,28 @@ fn accepted(id: &str, result: ActionResponse) -> Result<String, ClientError> {
     Ok(goal_id)
 }
 
+fn look(root: &Path) -> Result<(SocketClient, Snapshot), ClientError> {
+    if !endpoint_exists(root)? {
+        return Err(ClientError::Offline("manager unavailable".into()));
+    }
+    let mut client = SocketClient::new(human_socket(root));
+    client.hello()?;
+    let view = client.query("snapshot", &serde_json::json!({}))?;
+    Ok((client, serde_json::from_value(view).map_err(|_| invalid())?))
+}
+
+/// The row of the full stop or the pause that a resume of everything lifts, and `None` when
+/// there is neither. Its detail is what changed in a repository that was changed outside orch.
+/// Nothing is sent: the person sees it first (DESIGN §7.1, §18.1).
+///
+/// # Errors
+/// The manager is absent or its answer cannot be read.
+pub fn standing(root: &Path) -> Result<Option<TodoItem>, ClientError> {
+    let (_, view) = look(root)?;
+    let lifted = |row: &TodoItem| matches!(row.kind, TodoKind::ResumeAll | TodoKind::ResumePause);
+    Ok(view.todo.decide_now.into_iter().find(lifted))
+}
+
 /// What lifts the hold of `id`, a card or a lineage: a retry on the route the manager recommends,
 /// else on the first it offers, with the row it answers. `None` when nothing one could lift this
 /// way is held there. Nothing is sent: the person sees the route first (DESIGN §18.1).
@@ -68,13 +90,7 @@ fn accepted(id: &str, result: ActionResponse) -> Result<String, ClientError> {
 /// # Errors
 /// The manager is absent or its answer cannot be read.
 pub fn release(root: &Path, id: &str) -> Result<Option<(ActionParams, TodoItem)>, ClientError> {
-    if !endpoint_exists(root)? {
-        return Err(ClientError::Offline("manager unavailable".into()));
-    }
-    let mut client = SocketClient::new(human_socket(root));
-    client.hello()?;
-    let view: Snapshot = serde_json::from_value(client.query("snapshot", &serde_json::json!({}))?)
-        .map_err(|_| invalid())?;
+    let (mut client, view) = look(root)?;
     let row = intent::held(&view, id);
     let Some((row, card)) = row.and_then(|r| Some((r, r.target.as_ref()?.id.clone()))) else {
         return Ok(None);

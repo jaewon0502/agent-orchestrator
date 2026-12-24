@@ -7,7 +7,7 @@ mod stop;
 #[cfg(test)]
 mod tests;
 
-pub use sentence::{release, submit_goal};
+pub use sentence::{release, standing, submit_goal};
 pub use status::{StatusReport, status};
 pub use stop::{StopOutcome, act, stop};
 

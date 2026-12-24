@@ -1139,16 +1139,15 @@ fn format_cleaned_transcript(exec: &CliExecution) -> String {
     body
 }
 
-/// The first lines of a transcript and its last one, which says how a command ended.
+/// The first lines of a transcript and its last ones, which say why a command failed and how it
+/// ended.
 fn build_excerpt(transcript: &str) -> String {
     let lines: Vec<&str> = transcript.lines().collect();
     if lines.len() <= 8 {
         return transcript.trim_end_matches('\n').to_owned();
     }
-    let mut excerpt = lines[..6].join("\n");
-    excerpt.push_str("\n...\n");
-    excerpt.push_str(lines[lines.len() - 1]);
-    excerpt
+    let (head, tail) = (&lines[..3], &lines[lines.len() - 4..]);
+    format!("{}\n...\n{}", head.join("\n"), tail.join("\n"))
 }
 
 fn write_safe_proof_file(
@@ -1430,6 +1429,18 @@ fn parse_enum<T: serde::de::DeserializeOwned>(raw: &str) -> Option<T> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_excerpt_keeps_the_last_lines_that_say_why_a_command_failed() {
+        let said: String = (1..=20).map(|n| format!("line {n}\n")).collect();
+        let text = super::build_excerpt(&format!("{said}[stderr]\nboom: no such file\n[exit 1]\n"));
+        assert!(text.starts_with("line 1\nline 2\nline 3\n...\n"), "{text}");
+        assert!(
+            text.ends_with("[stderr]\nboom: no such file\n[exit 1]"),
+            "{text}"
+        );
+        assert_eq!(super::build_excerpt("one\n[exit 0]\n"), "one\n[exit 0]");
+    }
+
     use std::collections::BTreeMap;
 
     use orch_contract::MessageKey;

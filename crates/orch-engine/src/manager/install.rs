@@ -825,9 +825,11 @@ pub fn lift_full_stop(paths: &StatePaths, now: f64) -> Result<()> {
         Err(_) => return Err(InstallError::Root),
     }
     orch_store::write(&mut conn, |tx| {
-        crate::control::resume(tx, "all", None, now)
-            .map(|_| ())
-            .map_err(|_| orch_store::StoreError::Invalid("cannot lift the full stop"))
+        match crate::control::resume(tx, "all", None, now) {
+            // A request that no manager took was never recorded: its file was all there was.
+            Ok(_) | Err(crate::control::ControlError::NotFound) => Ok(()),
+            Err(_) => Err(orch_store::StoreError::Invalid("cannot lift the full stop")),
+        }
     })?;
     Ok(())
 }

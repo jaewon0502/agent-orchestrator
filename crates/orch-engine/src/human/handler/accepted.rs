@@ -217,7 +217,8 @@ impl Refusal {
             Self::Check(id) => return format!("check_failed:{id}"),
             Self::MainChanged | Self::MainMoved | Self::Changed => "changed",
             Self::LandingBlocked { .. } => "landing_blocked",
-            Self::FullStop | Self::Stopped => "stopped",
+            Self::FullStop => "full_stop",
+            Self::Stopped => "stopped",
             Self::Git => "git_error",
             Self::Internal => "internal",
         }

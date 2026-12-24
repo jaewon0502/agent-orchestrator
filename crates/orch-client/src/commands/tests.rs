@@ -409,6 +409,41 @@ fn live_stop_sends_one_typed_request_and_never_turns_any_answer_into_a_file() {
     }
 }
 
+/// Answer `connections` connections, the first with a hello alone and each other one with a hello
+/// and one request, and return what was asked.
+fn answer(
+    server: &UnixListener,
+    connections: usize,
+    result: impl Fn(Option<&str>, Option<&str>) -> Value,
+) -> Vec<Value> {
+    let mut opening = Vec::new();
+    let mut sent = Vec::new();
+    for _ in 0..connections {
+        let timeout = Duration::from_secs(3);
+        socket::ready(server, PollFlags::IN, Instant::now() + timeout).unwrap();
+        let (conn, _) = server.accept().unwrap();
+        conn.set_read_timeout(Some(timeout)).unwrap();
+        let mut peer = BufReader::new(conn);
+        assert_eq!(read(&mut peer)["op"], "ux_hello");
+        let mut greeting = fixture::hello();
+        greeting["result"]["level"] = json!("operate");
+        writeln!(peer.get_mut(), "{greeting}").unwrap();
+        if opening.is_empty() {
+            opening.push(peer);
+            continue;
+        }
+        let request = read(&mut peer);
+        let mut result = result(request["op"].as_str(), request["args"]["name"].as_str());
+        if request["op"] == "ux_act" {
+            result["request_id"] = request["args"]["request_id"].clone();
+        }
+        let reply = json!({"v":1,"id":request["id"],"ok":true,"result":result});
+        writeln!(peer.get_mut(), "{reply}").unwrap();
+        sent.push(request["args"].clone());
+    }
+    sent
+}
+
 /// §18.1: what lifts a hold is read before anything is sent, and it answers the row it was read
 /// from, so a row that changed since is refused.
 #[test]
@@ -427,34 +462,11 @@ fn a_release_takes_the_recommended_route_and_answers_the_row_it_read() {
     let server = listener(dir.path());
     let (released, sent) = thread::scope(|scope| {
         let task = scope.spawn(|| {
-            // One connection for each hello alone, and one for each request.
-            let mut opening = Vec::new();
-            let mut sent = Vec::new();
-            for _ in 0..4 {
-                let timeout = Duration::from_secs(3);
-                socket::ready(&server, PollFlags::IN, Instant::now() + timeout).unwrap();
-                let (conn, _) = server.accept().unwrap();
-                conn.set_read_timeout(Some(timeout)).unwrap();
-                let mut peer = BufReader::new(conn);
-                assert_eq!(read(&mut peer)["op"], "ux_hello");
-                let mut greeting = fixture::hello();
-                greeting["result"]["level"] = json!("operate");
-                writeln!(peer.get_mut(), "{greeting}").unwrap();
-                if opening.is_empty() {
-                    opening.push(peer);
-                    continue;
-                }
-                let request = read(&mut peer);
-                let result = match (request["op"].as_str(), request["args"]["name"].as_str()) {
-                    (_, Some("snapshot")) => running["snapshot"].clone(),
-                    (_, Some("diagnosis")) => found.clone(),
-                    _ => json!({"request_id": request["args"]["request_id"], "status": "done"}),
-                };
-                let reply = json!({"v":1,"id":request["id"],"ok":true,"result":result});
-                writeln!(peer.get_mut(), "{reply}").unwrap();
-                sent.push(request["args"].clone());
-            }
-            sent
+            answer(&server, 4, |op, name| match (op, name) {
+                (_, Some("snapshot")) => running["snapshot"].clone(),
+                (_, Some("diagnosis")) => found.clone(),
+                _ => json!({"status": "done"}),
+            })
         });
         let (params, row) = release(dir.path(), "L14").unwrap().unwrap();
         act(dir.path(), params.clone(), Some(&row)).unwrap();
@@ -473,6 +485,36 @@ fn a_release_takes_the_recommended_route_and_answers_the_row_it_read() {
     assert_eq!(sent[1]["card_id"], "C00014");
     assert_eq!(sent[2]["item_id"], "unhold:C00014");
     assert_eq!(sent[2]["expect"]["item_version"], json!(row.version));
+}
+
+/// The row a resume of everything answers, and none where nothing stands (DESIGN §7.1).
+#[test]
+fn a_resume_reads_the_row_of_what_stands() {
+    let mut running: Value = serde_json::from_str(include_str!(
+        "../../../orch-mock/scenarios/home_running.json"
+    ))
+    .unwrap();
+    running["snapshot"]["contract_version"] = json!(CONTRACT_VERSION);
+    let row = json!({"item_id": "resume_pause:all", "version": 3, "kind": "resume_pause",
+        "urgency": "decide_now", "level": "high", "target": null,
+        "title": {"key": "todo.resume_pause.title", "args": {}, "text_args": {}},
+        "detail": {"text": "main: moved", "origin": "worker", "tainted": true,
+            "truncated": false},
+        "created_at": 1.0, "actions": []});
+    for expected in [None, Some(3)] {
+        if expected.is_some() {
+            let rows = &mut running["snapshot"]["todo"]["decide_now"];
+            rows.as_array_mut().unwrap().push(row.clone());
+        }
+        let dir = installation();
+        let server = listener(dir.path());
+        let snapshot = &running["snapshot"];
+        let found = thread::scope(|scope| {
+            scope.spawn(|| answer(&server, 2, |_, _| snapshot.clone()));
+            standing(dir.path()).unwrap()
+        });
+        assert_eq!(found.map(|r| r.version), expected);
+    }
 }
 
 #[test]

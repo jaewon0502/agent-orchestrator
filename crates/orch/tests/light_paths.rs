@@ -478,16 +478,20 @@ fn a_resume_of_what_was_not_stopped_says_so() {
         json!({"request_id": request["args"]["request_id"], "status": "rejected",
             "error": {"code": "not_found", "message": {"key": "error.not_found"}}})
     }
-    for (command, said) in [
-        ("resume", ko("act_not_stopped", &[("target", "C99999")])),
-        ("stop", ko("act_refused", &[("code", "not_found")])),
+    for (args, said) in [
+        (
+            &["resume", "--card", "C99999"][..],
+            ko("act_not_stopped", &[("target", "C99999")]),
+        ),
+        (&["resume"], ko("act_nothing_stopped", &[])),
+        (
+            &["stop", "--card", "C99999"],
+            ko("act_refused", &[("code", "not_found")]),
+        ),
     ] {
         let root = Root::new();
         let server = manager(&root, "operate", nothing);
-        let out = root
-            .command(&[command, "--card", "C99999"])
-            .output()
-            .unwrap();
+        let out = root.command(args).output().unwrap();
         server.join().unwrap();
         assert_eq!(out.status.code(), Some(1));
         assert_eq!(String::from_utf8(out.stderr).unwrap(), said + "\n");

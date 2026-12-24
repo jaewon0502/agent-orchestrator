@@ -119,7 +119,9 @@ fn korean(word: &str) -> Option<Word> {
 /// `sentence` with the words apart that the table has as one or as two.
 fn spaced(sentence: &str) -> String {
     let split: Vec<_> = row("split").collect();
-    let joined = sentence.replace(&split.join(" "), &split.concat());
+    let joined = split.chunks(2).fold(sentence.to_owned(), |s, two| {
+        s.replace(&two.join(" "), &two.concat())
+    });
     row("hold").fold(joined, |s, hold| s.replace(hold, &format!(" {hold} ")))
 }
 
@@ -260,6 +262,8 @@ mod tests {
             "모두 정지해 주세요",
             "stop everything",
             "Please stop now.",
+            "중단해 줘",
+            "그만",
         ] {
             assert_eq!(read(text), stop("all", None), "{text}");
         }
@@ -281,7 +285,13 @@ mod tests {
             scope: "all".into(),
             target: None,
         }));
-        for text in ["일시정지", "일시 정지 해 줘", "pause"] {
+        for text in [
+            "일시정지",
+            "일시 정지 해 줘",
+            "일시중지",
+            "일시 중지해 줘",
+            "pause",
+        ] {
             assert_eq!(read(text), pause, "{text}");
         }
         for text in ["재개", "계속해 줘", "resume everything"] {

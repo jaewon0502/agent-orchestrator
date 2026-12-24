@@ -376,7 +376,7 @@ fn wake_stopped(tx: &Transaction<'_>, card: Option<&str>, now: f64) -> Result<bo
 ///
 /// # Errors
 /// [`ControlError::BadRequest`] on invalid scope/target combinations or non-finite `now`,
-/// [`ControlError::NotFound`] when the card, vendor or offering is not stopped, or a database
+/// [`ControlError::NotFound`] when nothing that the resume could lift is stopped, or a database
 /// failure.
 pub fn resume(
     tx: &Transaction<'_>,
@@ -400,7 +400,10 @@ pub fn resume(
                 }
                 store::kv_set(tx, PAUSE_KV_KEY, &Value::Bool(false), now)?;
             }
-            wake_stopped(tx, None, now)?;
+            let woke = wake_stopped(tx, None, now)?;
+            if cleared_stops == 0 && !cleared_pause && !woke {
+                return Err(ControlError::NotFound);
+            }
             if cleared_stops > 0 || cleared_pause {
                 let mut payload = Map::new();
                 payload.insert("cleared_stops".to_owned(), json!(cleared_stops));
@@ -1208,8 +1211,14 @@ mod tests {
             .query_row("SELECT state FROM cards", [], |r| r.get(0))
             .unwrap();
         assert_eq!(state, "waiting");
-        // The whole queue goes on, whatever held it.
+        // The whole queue goes on once, whatever held it.
+        let pause = ActionParams::Pause {
+            scope: "all".into(),
+            target: None,
+        };
+        assert_eq!(answer(&mut conn, pause), done);
         assert_eq!(answer(&mut conn, resume("all", None)), done);
+        assert_eq!(answer(&mut conn, resume("all", None)), not_found);
     }
 
     #[test]

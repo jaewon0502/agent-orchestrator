@@ -1027,7 +1027,16 @@ fn propose(place: &Place, intent: Intent) -> Result<Reply, Reply> {
     if matches!(answering(root), Ok(false)) {
         return Err(refuse(Msg::SayNoManager, &[]));
     }
-    agreed(&light::question(&params))?;
+    let (asked, row) = if matches!(params, ActionParams::Resume { target: None, .. }) {
+        let standing = orch_client::standing(root)
+            .map_err(|e| refuse(Msg::ActFailed, &[("why", &say(L, why(&e), &[]))]))?;
+        let row = standing.ok_or_else(|| refuse(Msg::ActNothingStopped, &[]))?;
+        (light::resume_question(&row), Some(row))
+    } else {
+        (light::question(&params), row)
+    };
+    agreed(&asked)?;
+    // The row says which state the person was shown.
     Ok(light::act(params, row.as_ref(), |_| Ok(())))
 }
 
