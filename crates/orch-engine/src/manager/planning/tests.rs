@@ -513,7 +513,7 @@ fn a_goal_goes_from_its_text_to_a_plan_with_a_person_at_each_gate() -> Test {
 
     // What the cards of earlier goals took.
     orch_store::write(&mut room.db, |tx| {
-        for took in [60.0, 70.0, 90.0] {
+        for took in [1.0, 60.0, 70.0, 90.0, 9000.0] {
             v4::record_duration_stat(tx, "goal_card", None, None, took, now)?;
         }
         Ok(())

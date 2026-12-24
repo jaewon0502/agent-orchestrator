@@ -10,8 +10,9 @@ use orch_store::{Connection, StoreError, read, write};
 use crate::model::{CardSpec, kind_str};
 use crate::sizing::Size;
 
-/// Fewer records than this give no range: the screens then call the estimate a rough one.
-const ENOUGH: usize = 3;
+/// Fewer records than this give no range: the screens then call the estimate a rough one. With
+/// this many, the range leaves out at least the shortest and the longest run.
+const ENOUGH: usize = 5;
 
 /// A whole goal from its launch to its briefing, and the part of that each of its cards took.
 const GOAL: &str = "goal";
@@ -151,13 +152,33 @@ mod tests {
         record(&mut db, GOAL, Some("model-a"), None, 5.0, 1.0);
         assert_eq!(goal(&db, first()).unwrap(), first());
 
-        for took in [1000.0, 1100.0, 90_000.0] {
+        for took in [1000.0, 90_000.0] {
             record(&mut db, GOAL, None, None, took, took);
         }
+        assert_eq!(goal(&db, first()).unwrap(), first());
+
+        record(&mut db, GOAL, None, None, 1100.0, 1100.0);
         let eta = goal(&db, first()).unwrap();
         assert_eq!((eta.min_s, eta.max_s), (Some(900), Some(1100)));
         assert_eq!(eta.tier, Some(EstimateTier::Short));
         assert!(eta.from_history && eta.provisional);
+    }
+
+    #[test]
+    fn one_odd_run_is_never_an_end_of_the_range() {
+        for odd in [1.0, 90_000.0] {
+            let mut db = Connection::open_in_memory().unwrap();
+            orch_store::migrate(&mut db).unwrap();
+            record(&mut db, GOAL, None, None, odd, 1.0);
+            for n in 0..11 {
+                let took = 600.0 + 10.0 * f64::from(n);
+                record(&mut db, GOAL, None, None, took, 1.0);
+                let eta = goal(&db, first()).unwrap();
+                for end in [eta.min_s, eta.max_s].into_iter().flatten() {
+                    assert!((600..=700).contains(&end), "{odd} among {n} more: {eta:?}");
+                }
+            }
+        }
     }
 
     #[test]

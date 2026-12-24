@@ -1564,18 +1564,17 @@ mod tests {
 
         // Populate duration_stats and verify load_blueprint derives eta from history.
         orch_store::write(&mut conn, |tx| {
-            v4::record_duration_stat(tx, "goal", None, None, 600.0, NOW - 30.0)?;
-            v4::record_duration_stat(tx, "goal", None, None, 900.0, NOW - 20.0)?;
-            v4::record_duration_stat(tx, "goal", None, None, 1000.0, NOW - 10.0)?;
+            for took in [1.0, 600.0, 900.0, 1000.0, 90_000.0] {
+                v4::record_duration_stat(tx, "goal", None, None, took, NOW - 10.0)?;
+            }
             Ok(())
         })
         .unwrap();
         let loaded_with_hist = load_blueprint(&conn, "G1", Some(2)).unwrap().unwrap();
         assert!(loaded_with_hist.eta.from_history);
         assert_eq!(loaded_with_hist.eta.tier, Some(EstimateTier::Short));
-        assert!(loaded_with_hist.eta.min_s.is_some());
-        assert!(loaded_with_hist.eta.max_s.is_some());
-        assert!(loaded_with_hist.eta.min_s <= loaded_with_hist.eta.max_s);
+        let eta = &loaded_with_hist.eta;
+        assert_eq!((eta.min_s, eta.max_s), (Some(600), Some(1000)));
 
         let confirmed = confirm_blueprint(
             &mut conn,
