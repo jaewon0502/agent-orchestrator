@@ -847,6 +847,19 @@ mod tests {
         }
     }
 
+    /// What this thread has computed so far. Time it waits for a busy machine is not in it.
+    fn cpu_time() -> std::time::Duration {
+        // SAFETY: a zeroed timespec is valid, and clock_gettime writes only that one.
+        let mut now: libc::timespec = unsafe { std::mem::zeroed() };
+        // SAFETY: as above.
+        let read = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &raw mut now) };
+        assert_eq!(read, 0);
+        std::time::Duration::new(
+            u64::try_from(now.tv_sec).unwrap(),
+            u32::try_from(now.tv_nsec).unwrap(),
+        )
+    }
+
     #[test]
     fn long_tags_parse_in_linear_time() {
         // Thousands of attributes, and as many prefixes declared on one tag: a scan per
@@ -860,9 +873,10 @@ mod tests {
             format!("<s{plain}/>"),
             format!("<s{prefixed}><c p0:b=\"w\"/></s>"),
         ] {
-            let started = std::time::Instant::now();
+            let started = cpu_time();
             let parsed = parse(&doc).unwrap();
-            assert!(std::time::Duration::from_secs(2) > started.elapsed());
+            let used = cpu_time() - started;
+            assert!(used < std::time::Duration::from_secs(2), "{used:?}");
             assert_eq!(parsed.elements[0].attrs.len(), n);
         }
         let dup = format!("<s{plain} a{}=\"v\"/>", n - 1);
