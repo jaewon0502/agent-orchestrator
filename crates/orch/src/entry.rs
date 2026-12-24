@@ -36,7 +36,7 @@ use orch_engine::uxview::doctor::DoctorInputs;
 use orch_tui::i18n::{self, Part};
 use orch_tui::link::{EngineLink, ExitChoice, ForegroundWatch, Left, LinkAccess, left};
 use orch_tui::maedeup::first::{self, Places};
-use orch_tui::maedeup::{operate, terminal};
+use orch_tui::maedeup::{Preferences, operate, terminal};
 
 use crate::light::{self, DEFAULT_LOCALE as L, Msg, Reply, line, say, why};
 
@@ -236,6 +236,30 @@ fn not_pinned(harness: &str, why: &str) -> Reply {
     refuse(Msg::OpenNotPinned, &[("harness", harness), ("why", why)])
 }
 
+/// Whether the screen can read its display settings. It refuses some, such as those behind a
+/// linked `~/.config`, and does not open then; without them it opens and saves none.
+fn display_settings_ok(home: &Path) -> bool {
+    let missing = |e: std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
+    let mut path = home.to_owned();
+    for folder in [".config", "agent-orchestrator"] {
+        path.push(folder);
+        match path.symlink_metadata() {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => return false,
+            Err(e) => return missing(e),
+        }
+    }
+    path.push("maedeup.json");
+    match path.symlink_metadata() {
+        Ok(meta) => {
+            meta.is_file()
+                && meta.len() <= 16 * 1024
+                && std::fs::read_to_string(&path).is_ok_and(|t| Preferences::from_json(&t).is_ok())
+        }
+        Err(e) => missing(e),
+    }
+}
+
 impl Place {
     fn config(&self) -> &Path {
         self.control.parent().unwrap_or(&self.control)
@@ -337,7 +361,7 @@ impl Place {
                 ))
             }
             Ok(None) => Err(cancelled()),
-            Err(_) => Err(refuse(Msg::OpenScreen, &[])),
+            Err(error) => Err(refuse(Msg::OpenScreen, &[("why", &error.to_string())])),
         })
     }
 
@@ -945,6 +969,7 @@ pub(crate) fn open(place: &Place) -> Reply {
         place.paths.root.clone(),
         socket,
         terminal::Options {
+            no_save: !place.home.as_deref().is_some_and(display_settings_ok),
             at_keyboard: Some(at_the_keyboard),
             ..terminal::Options::default()
         },
@@ -964,7 +989,7 @@ pub(crate) fn open(place: &Place) -> Reply {
     }
     match opened {
         Ok(_) => Reply::out(0, String::new()),
-        Err(_) => refuse(Msg::OpenScreen, &[]),
+        Err(error) => refuse(Msg::OpenScreen, &[("why", &error.to_string())]),
     }
 }
 

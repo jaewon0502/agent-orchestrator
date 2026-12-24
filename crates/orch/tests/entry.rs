@@ -677,6 +677,35 @@ fn control_files_that_were_there_first_wait_for_the_person() {
     assert_eq!(after, routes);
 }
 
+/// A person may keep `~/.config` in a repository of their own, or have settings of another
+/// version: the display settings never keep the work from its screen.
+#[test]
+fn display_settings_that_cannot_be_read_do_not_keep_the_screen_shut() {
+    let home = Home::new();
+    home.claude();
+    home.python();
+    home.repository();
+    fs::create_dir(home.0.join("dotfiles")).unwrap();
+    let config = home.0.join(".config");
+    std::os::unix::fs::symlink("dotfiles", &config).unwrap();
+    let mut orch = home.types(&[]);
+    orch.shows("2.1.337");
+    orch.starts();
+    orch.opens();
+    orch.types("q");
+    assert_eq!(orch.ends().0, 0);
+
+    fs::remove_file(&config).unwrap();
+    fs::create_dir_all(config.join("agent-orchestrator")).unwrap();
+    let file = config.join("agent-orchestrator/maedeup.json");
+    fs::write(&file, "{\"version\":999}").unwrap();
+    let mut orch = home.types(&[]);
+    orch.opens();
+    orch.types("q");
+    assert_eq!(orch.ends().0, 0);
+    assert_eq!(fs::read_to_string(&file).unwrap(), "{\"version\":999}");
+}
+
 /// A folder in the repository is that repository (§25.1), its Python environment too.
 #[test]
 fn a_subfolder_works_with_the_python_of_its_repository() {
