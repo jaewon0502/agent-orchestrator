@@ -3,7 +3,7 @@
 //! thread of its own, and swapped into place when it is whole. What a person changed or added
 //! there is never deleted. orch never runs the command.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, ErrorKind, Read};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -79,7 +79,6 @@ enum Job {
     Make {
         git: Arc<Canonical>,
         previews: PathBuf,
-        goal_id: String,
         sha: String,
         preview: Box<Preview>,
         /// The fingerprint of the folder this one replaces, as it was made.
@@ -87,11 +86,18 @@ enum Job {
     },
     /// Remove the folder of an ended goal unless a person changed it.
     Remove { folder: PathBuf, made: String },
+    /// Clear what an earlier manager left half done. The folders of the goals in `keep` stay:
+    /// they are recorded, or made again.
+    Tidy {
+        previews: PathBuf,
+        keep: BTreeSet<String>,
+    },
 }
 
 enum Done {
     Made(Box<Preview>),
     Removed,
+    Tidied,
     Stopped,
 }
 
@@ -107,6 +113,8 @@ pub(super) struct Previews {
     task: Option<Task>,
     /// Goals whose folder could not be made or removed, and when to try again.
     retry_at: BTreeMap<String, f64>,
+    /// Whether this manager has cleared what an earlier one left.
+    tidied: bool,
 }
 
 impl Drop for Previews {
@@ -141,11 +149,12 @@ impl Previews {
             .join()
             .unwrap_or_else(|_| Err("the preview thread failed".to_owned()));
         match done {
-            Ok(Done::Stopped) => {}
+            Ok(Done::Tidied | Done::Stopped) => {}
             Ok(Done::Made(preview)) => {
                 let value = serde_json::to_value(&preview)
                     .map_err(|_| Error::Invalid("cannot record the preview"))?;
                 orch_store::write(conn, |tx| kv_set(tx, &key(&goal_id), &value, now))?;
+                let _ = fs::remove_file(beside(&preview.folder, MADE));
             }
             Ok(Done::Removed) => {
                 orch_store::write(conn, |tx| {
@@ -185,7 +194,17 @@ impl Previews {
             return Ok(false);
         }
         self.retry_at.retain(|_, at| *at > now);
-        let Some((goal_id, job)) = self.next(conn, git, paths, repo)? else {
+        let tidy = if self.tidied {
+            None
+        } else {
+            left_over(conn, paths, repo)?
+        };
+        self.tidied = true;
+        let next = match tidy {
+            Some(job) => Some((String::new(), job)),
+            None => self.next(conn, git, paths, repo)?,
+        };
+        let Some((goal_id, job)) = next else {
             return Ok(false);
         };
         let cancel = Arc::new(AtomicBool::new(false));
@@ -236,7 +255,6 @@ impl Previews {
             let job = Job::Make {
                 git: Arc::clone(git),
                 previews,
-                goal_id: goal_id.clone(),
                 sha,
                 preview,
                 old: old.map(|p| p.made),
@@ -258,6 +276,25 @@ impl Previews {
         }
         Ok(None)
     }
+}
+
+/// The job that clears what an earlier manager left, when there is a place to look at.
+fn left_over(conn: &Connection, paths: &StatePaths, repo: &str) -> Result<Option<Job>> {
+    let previews = paths.root.join("previews");
+    if !previews.is_dir() {
+        return Ok(None);
+    }
+    let mut keep: BTreeSet<_> = gate::running_goals(conn, repo)?.into_iter().collect();
+    let mut stmt = conn
+        .prepare("SELECT g.id FROM goals g JOIN kv k ON k.key = 'goal:' || g.id || ':m1_preview'")
+        .map_err(StoreError::from)?;
+    let recorded = stmt
+        .query_map([], |r| r.get::<_, String>(0))
+        .map_err(StoreError::from)?;
+    for goal_id in recorded {
+        keep.insert(goal_id.map_err(StoreError::from)?);
+    }
+    Ok(Some(Job::Tidy { previews, keep }))
 }
 
 /// The goals of `repo` with a preview whose cards are no longer being worked on.
@@ -307,76 +344,174 @@ fn command_in(folder: &Path, step: &ProofStep) -> CommandSpec {
     run
 }
 
+/// Beside the folder of a goal: the folder being made, one being looked at, one that may be
+/// deleted, and the fingerprint of one put in place, until its record is written.
+const NEW: &str = "new";
+const OLD: &str = "old";
+const GONE: &str = "gone";
+const MADE: &str = "made";
+
+fn beside(folder: &Path, what: &str) -> PathBuf {
+    let name = folder.file_name().unwrap_or_default().to_string_lossy();
+    folder.with_file_name(format!("{name}.{what}"))
+}
+
 fn run(job: Job, cancel: &AtomicBool) -> std::result::Result<Done, String> {
-    let written = |e: io::Error| format!("the preview folder cannot be written ({})", e.kind());
-    match job {
+    let done = match job {
         Job::Make {
             git,
             previews,
-            goal_id,
             sha,
-            mut preview,
+            preview,
             old,
         } => {
-            match fs::DirBuilder::new().mode(0o700).create(&previews) {
-                Err(e) if e.kind() != ErrorKind::AlreadyExists => return Err(written(e)),
-                _ => {}
+            let new = beside(&preview.folder, NEW);
+            let done = make(&git, &previews, &sha, preview, old, cancel);
+            if !matches!(done, Ok(Done::Made(_))) {
+                let _ = fs::remove_dir_all(new);
             }
-            // Only this thread writes the folder beside, and no row ever names it.
-            let beside = previews.join(format!("{goal_id}.new"));
-            match fs::remove_dir_all(&beside) {
-                Err(e) if e.kind() != ErrorKind::NotFound => return Err(written(e)),
-                _ => {}
-            }
-            git.materialize(&sha, &beside, "main", None)
-                .map_err(|e| e.to_string())?;
-            preview.made = fingerprint(&beside).map_err(written)?;
-            if cancel.load(Ordering::Relaxed) {
-                return Ok(Done::Stopped);
-            }
-            clear(&preview.folder, old.as_deref()).map_err(written)?;
-            fs::rename(&beside, &preview.folder).map_err(written)?;
-            Ok(Done::Made(preview))
+            done
         }
         Job::Remove { folder, made } => {
-            if let Some(aside) = delete_if(&folder, |at| untouched(at, &made)).map_err(written)? {
-                // Nothing will be made here any more: put it back where the person knows it.
-                if fs::symlink_metadata(&folder).is_err() {
-                    fs::rename(aside, &folder).map_err(written)?;
-                }
+            delete_if(&folder, |at| untouched(at, &made, cancel)).map(|_| Done::Removed)
+        }
+        Job::Tidy { previews, keep } => tidy(&previews, &keep, cancel).map(|()| Done::Tidied),
+    };
+    match done {
+        Err(e) if e.kind() == ErrorKind::Interrupted => Ok(Done::Stopped),
+        // Git's own reasons come as `Other`.
+        Err(e) if e.kind() == ErrorKind::Other => Err(e.to_string()),
+        Err(e) => Err(format!(
+            "the preview folder cannot be written ({})",
+            e.kind()
+        )),
+        Ok(done) => Ok(done),
+    }
+}
+
+fn make(
+    git: &Canonical,
+    previews: &Path,
+    sha: &str,
+    mut preview: Box<Preview>,
+    old: Option<String>,
+    cancel: &AtomicBool,
+) -> io::Result<Done> {
+    match fs::DirBuilder::new().mode(0o700).create(previews) {
+        Err(e) if e.kind() != ErrorKind::AlreadyExists => return Err(e),
+        _ => {}
+    }
+    // Only this thread writes the folder beside, and no row ever names it.
+    let new = beside(&preview.folder, NEW);
+    match fs::remove_dir_all(&new) {
+        Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    git.materialize(sha, &new, "main", None)
+        .map_err(|e| io::Error::other(e.to_string()))?;
+    preview.made = fingerprint(&new, cancel)?;
+    // A manager that ended before the record leaves the fingerprint of what it put in place.
+    let made = beside(&preview.folder, MADE);
+    let old = old.or_else(|| fs::read_to_string(&made).ok());
+    clear(&preview.folder, old.as_deref(), cancel)?;
+    fs::write(made, &preview.made)?;
+    fs::rename(&new, &preview.folder)?;
+    Ok(Done::Made(preview))
+}
+
+/// Finish or take back what a manager that ended in the middle of a job left in `previews`.
+fn tidy(previews: &Path, keep: &BTreeSet<String>, cancel: &AtomicBool) -> io::Result<()> {
+    for entry in fs::read_dir(previews)? {
+        let path = entry?.path();
+        let Some((folder, what)) = path
+            .file_stem()
+            .zip(path.extension().and_then(|e| e.to_str()))
+            .map(|(goal, what)| (previews.join(goal), what))
+        else {
+            continue;
+        };
+        match what {
+            NEW | GONE => {
+                let _ = fs::remove_dir_all(&path);
             }
-            Ok(Done::Removed)
+            OLD => put_back(&path, &folder).map(drop)?,
+            MADE if folder
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|goal| !keep.contains(goal)) =>
+            {
+                let made = fs::read_to_string(&path)?;
+                delete_if(&folder, |at| untouched(at, &made, cancel))?;
+                fs::remove_file(&path)?;
+            }
+            _ => {}
         }
     }
+    Ok(())
 }
 
 /// Whether `folder` is still the directory that was made, and may be deleted. One that
 /// cannot be read in full counts as changed.
-fn untouched(folder: &Path, made: &str) -> bool {
-    fs::symlink_metadata(folder).is_ok_and(|m| m.is_dir())
-        && fingerprint(folder).is_ok_and(|now| now == made)
+///
+/// # Errors
+/// `Interrupted` when the manager stops before that is known.
+fn untouched(folder: &Path, made: &str, cancel: &AtomicBool) -> io::Result<bool> {
+    if !fs::symlink_metadata(folder).is_ok_and(|m| m.is_dir()) {
+        return Ok(false);
+    }
+    match fingerprint(folder, cancel) {
+        Err(e) if e.kind() == ErrorKind::Interrupted => Err(e),
+        now => Ok(now.is_ok_and(|now| now == made)),
+    }
 }
 
-/// Delete what is at `folder` if `unchanged` says so of it. It is moved aside before the look, so
-/// that nothing saved under its path afterwards goes with it. What stays is left there and
-/// returned. A program that has a file open in it, or runs in it, can still write into what is
-/// being deleted.
-fn delete_if(folder: &Path, unchanged: impl FnOnce(&Path) -> bool) -> io::Result<Option<PathBuf>> {
+/// Delete what is at `folder` if `unchanged` says so of it, first where it is and then moved
+/// aside, so that nothing saved under its path afterwards goes with it. Where it is now is
+/// returned when it stays. A program that has a file open in it, or runs in it, can still write
+/// into what is being deleted.
+fn delete_if(
+    folder: &Path,
+    unchanged: impl Fn(&Path) -> io::Result<bool>,
+) -> io::Result<Option<PathBuf>> {
     if fs::symlink_metadata(folder).is_err() {
         return Ok(None);
     }
-    let aside = kept(folder);
-    fs::rename(folder, &aside)?;
-    if unchanged(&aside) {
-        fs::remove_dir_all(&aside)?;
-        return Ok(None);
+    if !unchanged(folder)? {
+        return Ok(Some(folder.to_path_buf()));
     }
-    Ok(Some(aside))
+    let aside = beside(folder, OLD);
+    fs::rename(folder, &aside)?;
+    let answer = unchanged(&aside);
+    if !matches!(answer, Ok(true)) {
+        let left = put_back(&aside, folder)?;
+        return answer.map(|_| Some(left));
+    }
+    let gone = beside(folder, GONE);
+    fs::rename(aside, &gone)?;
+    fs::remove_dir_all(gone)?;
+    Ok(None)
+}
+
+/// Put what was moved `aside` back where the person knows it, or, when something else is there
+/// by now, under a name of its own. Where it is now is returned.
+fn put_back(aside: &Path, folder: &Path) -> io::Result<PathBuf> {
+    let place = if fs::symlink_metadata(folder).is_err() {
+        folder.to_path_buf()
+    } else {
+        kept(folder)
+    };
+    fs::rename(aside, &place)?;
+    Ok(place)
 }
 
 /// Free the place of a preview: delete what is there if it is as `made`, else leave it aside.
-fn clear(folder: &Path, made: Option<&str>) -> io::Result<()> {
-    delete_if(folder, |at| made.is_some_and(|made| untouched(at, made)))?;
+fn clear(folder: &Path, made: Option<&str>, cancel: &AtomicBool) -> io::Result<()> {
+    let left = delete_if(folder, |at| {
+        made.map_or(Ok(false), |made| untouched(at, made, cancel))
+    })?;
+    if left.is_some_and(|at| at == folder) {
+        fs::rename(folder, kept(folder))?;
+    }
     Ok(())
 }
 
@@ -391,13 +526,23 @@ fn kept(folder: &Path) -> PathBuf {
 
 /// A digest of everything under `root`: names, kinds, permissions, contents and link targets.
 /// Git's index is left out: `git status` alone rewrites it.
-fn fingerprint(root: &Path) -> io::Result<String> {
+///
+/// # Errors
+/// `Interrupted` once `cancel` is set.
+fn fingerprint(root: &Path, cancel: &AtomicBool) -> io::Result<String> {
+    let go_on = || {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(io::Error::from(ErrorKind::Interrupted));
+        }
+        Ok(())
+    };
     let mut digest = Sha256::new();
     let mut dirs = vec![root.to_path_buf()];
     while let Some(dir) = dirs.pop() {
         let mut entries = fs::read_dir(&dir)?.collect::<io::Result<Vec<_>>>()?;
         entries.sort_by_key(fs::DirEntry::file_name);
         for entry in entries {
+            go_on()?;
             let path = entry.path();
             let name = path.strip_prefix(root).map_err(io::Error::other)?;
             if name == Path::new(".git/index") {
@@ -416,6 +561,7 @@ fn fingerprint(root: &Path) -> io::Result<String> {
                 let mut content = Sha256::new();
                 let mut block = [0; 65536];
                 loop {
+                    go_on()?;
                     let read = file.read(&mut block)?;
                     if read == 0 {
                         break;
@@ -867,6 +1013,30 @@ mod tests {
         Ok(())
     }
 
+    /// The undone card's own merge row carries the time of its revert.
+    #[test]
+    fn dropping_an_undone_card_does_not_bring_the_row_back() -> Test {
+        let mut room = Room::new(vec![shows()])?;
+        room.db.execute_batch(
+            "CREATE TEMP TABLE other AS SELECT * FROM cards WHERE id = 'C00001';
+             UPDATE other SET id = 'C00002', slug = 'other';
+             INSERT INTO cards SELECT * FROM other;
+             DROP TABLE other;
+             INSERT INTO merges (id, repo_id, card_id, status, enqueued_at, updated_at, merged_at)
+                 VALUES ('M2', 'R1', 'C00002', 'merged', 5, 5, 5);",
+        )?;
+        room.rest()?;
+        assert_eq!(room.rows()?.len(), 1);
+
+        room.db.execute_batch(
+            "UPDATE merges SET merged_at = 20 WHERE id = 'M2';
+             UPDATE cards SET state = 'cancelled' WHERE id = 'C00002';",
+        )?;
+
+        assert_eq!(room.rows()?, Vec::new());
+        Ok(())
+    }
+
     #[test]
     fn a_folder_a_person_removed_is_no_row() -> Test {
         let mut room = Room::proved(vec![shows()])?;
@@ -928,6 +1098,97 @@ mod tests {
     }
 
     #[test]
+    fn a_changed_folder_is_never_moved_to_look_at_it() -> Test {
+        let dir = tempfile::tempdir()?;
+        let folder = dir.path().join("G1");
+        fs::create_dir(&folder)?;
+
+        let left = delete_if(&folder, |at| {
+            assert_eq!(at, folder);
+            Ok(false)
+        })?;
+
+        assert_eq!(left, Some(folder));
+        Ok(())
+    }
+
+    #[test]
+    fn a_stop_while_a_folder_is_looked_at_puts_it_back() -> Test {
+        let dir = tempfile::tempdir()?;
+        let folder = dir.path().join("G1");
+        fs::create_dir(&folder)?;
+        fs::write(folder.join("app.txt"), "hello\n")?;
+
+        let left = delete_if(&folder, |at| {
+            if at == folder {
+                Ok(true)
+            } else {
+                Err(ErrorKind::Interrupted.into())
+            }
+        });
+
+        assert!(left.is_err_and(|e| e.kind() == ErrorKind::Interrupted));
+        assert!(folder.join("app.txt").is_file());
+        assert_eq!(fs::read_dir(dir.path())?.count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn a_stop_ends_the_look_at_a_folder() -> Test {
+        let dir = tempfile::tempdir()?;
+        fs::write(dir.path().join("app.txt"), "hello\n")?;
+
+        let stopped = fingerprint(dir.path(), &AtomicBool::new(true));
+
+        assert!(stopped.is_err_and(|e| e.kind() == ErrorKind::Interrupted));
+        Ok(())
+    }
+
+    /// What a manager that ended in the middle leaves is tidied by the next one.
+    #[test]
+    fn a_new_manager_clears_what_the_last_one_left_half_done() -> Test {
+        let mut room = Room::proved(vec![shows()])?;
+        let previews = room.paths.root.join("previews");
+        // Being made, being deleted, being looked at, and put in place but not yet recorded.
+        for name in ["G7.new", "G7.gone", "G8.old", "G9"] {
+            fs::create_dir(previews.join(name))?;
+            fs::write(previews.join(name).join("app.txt"), "hello\n")?;
+        }
+        let made = fingerprint(&previews.join("G9"), &AtomicBool::new(false))?;
+        fs::write(previews.join("G9.made"), made)?;
+        fs::create_dir(previews.join("G5.kept-1"))?;
+
+        room.proofs = Proofs::default();
+        room.rest()?;
+
+        let mut left: Vec<_> = fs::read_dir(previews)?
+            .map(|e| Ok(e?.file_name().into_string().unwrap_or_default()))
+            .collect::<io::Result<_>>()?;
+        left.sort();
+        assert_eq!(left, ["G1", "G5.kept-1", "G8"]);
+        assert_eq!(room.rows()?.len(), 1);
+        Ok(())
+    }
+
+    /// A stop between the swap and its record.
+    #[test]
+    fn a_folder_put_in_place_without_a_record_is_made_again_in_the_same_place() -> Test {
+        let mut room = Room::proved(vec![shows()])?;
+        let made = record(&room.db, "G1")?.ok_or("no record")?.made;
+        fs::write(room.paths.root.join("previews/G1.made"), made)?;
+        room.db
+            .execute("DELETE FROM kv WHERE key = ?1", [key("G1")])?;
+
+        room.proofs = Proofs::default();
+        room.rest()?;
+
+        assert_eq!(room.rows()?.len(), 1);
+        let left = fs::read_dir(room.paths.root.join("previews"))?.count();
+        assert_eq!(left, 1, "nothing was set aside");
+        Ok(())
+    }
+
+    #[test]
     fn what_is_saved_while_a_folder_is_looked_at_is_not_deleted() -> Test {
         let dir = tempfile::tempdir()?;
         let folder = dir.path().join("G1");
@@ -937,7 +1198,7 @@ mod tests {
             // An editor saves under the folder's path, making the folder again if it has to.
             fs::create_dir_all(&folder).unwrap();
             fs::write(folder.join("late.txt"), "mine\n").unwrap();
-            true
+            Ok(true)
         })?;
 
         assert_eq!(
