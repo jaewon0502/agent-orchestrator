@@ -44,9 +44,9 @@ pub(super) fn request(
     };
     match act(root, all, None) {
         Ok(reply) => return Ok(StopOutcome::Answered(Box::new(reply))),
-        // The server could not service the request. Retain the checked,
-        // durable stop path without treating a refusal as a missing reply.
-        Err(ClientError::Offline(_) | ClientError::ServerInternal) => (),
+        // The server could not service the request, or its answer is in another version. Retain
+        // the checked, durable stop path without treating a refusal as a missing reply.
+        Err(ClientError::Offline(_) | ClientError::ServerInternal | ClientError::Incompatible) => {}
         Err(other) => return Err(other),
     }
     check()?;

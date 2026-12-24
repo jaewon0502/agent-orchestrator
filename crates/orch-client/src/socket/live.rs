@@ -20,17 +20,21 @@ use std::{
 // machine can delay that further. Retry well after a few polls, inside TIMEOUT (2 s).
 const HANDOFF: Duration = Duration::from_secs(1);
 
+fn full_stop(action: &ActionRequest) -> bool {
+    matches!(
+        &action.params,
+        orch_contract::ActionParams::Stop {
+            scope,
+            target: None,
+        } if scope == "all" && action.target.is_none()
+    )
+}
+
 // Give the manager's two- and four-second waits one second of headroom
 // (backend.py STOP_TIMEOUT_S / CALL_TIMEOUT_S). Only a full stop has the
 // shorter wait and a file fallback. A scoped stop uses the normal inbox.
 fn reply_timeout(action: &ActionRequest) -> Duration {
-    match &action.params {
-        orch_contract::ActionParams::Stop {
-            scope,
-            target: None,
-        } if scope == "all" && action.target.is_none() => Duration::from_secs(3),
-        _ => Duration::from_secs(5),
-    }
+    Duration::from_secs(if full_stop(action) { 3 } else { 5 })
 }
 
 /// Unix transport for one screen. Call [`EngineClient::hello`] followed by
@@ -172,8 +176,7 @@ fn compatible(hello: &Hello) -> bool {
 }
 
 fn authorize(hello: &Hello, action: &ActionRequest) -> Result<(), ClientError> {
-    if !compatible(hello)
-        || hello.level == SocketAccess::ReadOnly
+    if hello.level == SocketAccess::ReadOnly
         || (hello.level == SocketAccess::StopOnly && action.action != ActionKind::Stop)
         || action.action != action.params.action()
         || action.request_id.trim().is_empty()
@@ -190,6 +193,25 @@ pub(super) fn act(
     action: &ActionRequest,
 ) -> Result<ActionResponse, ClientError> {
     authorize(hello, action)?;
+    if !compatible(hello) {
+        // Nothing but a full stop is sent to another contract major: a manager that was left
+        // running must always be stoppable (§11.2).
+        if !full_stop(action) {
+            return Err(ClientError::Incompatible);
+        }
+        return send(stream, deadline, action).map_err(|e| match e {
+            ClientError::Protocol(_) => ClientError::Incompatible,
+            e => e,
+        });
+    }
+    send(stream, deadline, action)
+}
+
+fn send(
+    stream: &mut UnixStream,
+    deadline: Instant,
+    action: &ActionRequest,
+) -> Result<ActionResponse, ClientError> {
     let args = serde_json::to_value(action).map_err(|_| protocol())?;
     write_request(stream, deadline, "act", "ux_act", args)?;
     let reply = read_reply(stream, Instant::now() + reply_timeout(action))?;
@@ -235,6 +257,10 @@ impl EngineClient for SocketClient {
 
     fn act(&mut self, action: &ActionRequest) -> Result<ActionResponse, ClientError> {
         let hello = self.hello.as_ref().ok_or_else(disconnected)?;
+        // Another major opens the screens read-only (§27.1).
+        if !compatible(hello) {
+            return Err(ClientError::Protocol("action unavailable".into()));
+        }
         authorize(hello, action)?;
         let deadline = Instant::now() + TIMEOUT;
         let mut stream = self.rpc(deadline)?;

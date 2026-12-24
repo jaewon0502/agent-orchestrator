@@ -42,6 +42,7 @@ act_failed = "됐는지 확인하지 못했습니다. orch status 로 확인하�
 why_busy = "관리 프로그램이 바빠 답하지 못했습니다. 잠시 뒤 다시 하세요."
 why_offline = "관리 프로그램에 닿지 못했습니다."
 why_denied = "관리 프로그램이 이 터미널의 요청을 받지 않았습니다."
+why_version = "떠 있는 관리 프로그램이 지금 orch와 다른 버전이라 전체 정지만 받습니다. orch stop 을 실행한 뒤 orch를 다시 여세요."
 why_other = "관리 프로그램의 답이나 설치 상태를 읽을 수 없습니다."
 
 summary_manager = "관리 프로그램: {answer}, 엔진 {state}"

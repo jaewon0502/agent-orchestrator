@@ -626,6 +626,49 @@ fn a_wire_level_stop_refusal_is_final_even_after_an_operating_hello() {
     assert!(!root.join("stop-request").exists());
 }
 
+/// §11.2: a manager left running before an update that changed the contract's major can still be
+/// stopped, by its answer or by the file.
+#[test]
+fn a_full_stop_reaches_a_manager_of_another_contract_major() {
+    for readable in [true, false] {
+        let dir = installation();
+        let root = dir.path();
+        let mut hello = fixture::hello();
+        hello["result"]["contract_version"] = json!("999.9");
+        hello["result"]["contract_match"] = json!(false);
+        hello["result"]["level"] = json!("operate");
+        let outcome = serve(
+            root,
+            hello.clone(),
+            |msg| {
+                assert_eq!(msg["op"], "ux_act");
+                assert_eq!(msg["args"]["action"], "stop");
+                let id = &msg["args"]["request_id"];
+                let status = if readable { "accepted" } else { "later" };
+                json!({"v":1,"id":"act","ok":true,"result":{"request_id":id,"status":status}})
+            },
+            || offline_stop(root),
+        )
+        .unwrap();
+        assert_eq!(matches!(outcome, StopOutcome::Answered(_)), readable);
+        assert_eq!(root.join("stop-request").exists(), !readable);
+
+        // Anything else is not sent.
+        fs::remove_file(human_socket(root)).unwrap();
+        let card = ActionParams::Stop {
+            scope: "card".into(),
+            target: Some("C00001".into()),
+        };
+        let refused = serve(
+            root,
+            hello,
+            |_| panic!("unexpected action"),
+            || act(root, card, None),
+        );
+        assert!(matches!(refused, Err(ClientError::Incompatible)));
+    }
+}
+
 #[test]
 fn a_busy_manager_does_not_authorize_an_independent_database_read() {
     let dir = installation();

@@ -42,6 +42,7 @@ act_failed = "Could not confirm that it was done. Check with orch status. {why}"
 why_busy = "The manager was too busy to answer. Try again shortly."
 why_offline = "The manager could not be reached."
 why_denied = "The manager does not take requests from this terminal."
+why_version = "The manager is from another version of orch and takes only a full stop from this one. Run orch stop, then open orch again."
 why_other = "The manager's answer or the installation cannot be read."
 
 summary_manager = "Manager: {answer}, engine {state}"

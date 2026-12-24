@@ -76,6 +76,7 @@ messages! {
     WhyBusy = "why_busy",
     WhyOffline = "why_offline",
     WhyDenied = "why_denied",
+    WhyVersion = "why_version",
     WhyOther = "why_other",
     SummaryManager = "summary_manager",
     SummaryOnline = "summary_online",
@@ -417,6 +418,8 @@ fn once(
         ),
         // As for a stop: under an agent CLI the caller check refuses with this kind.
         Err(ClientError::Protocol(_)) => Reply::err(1, line(l, Msg::ActAgentCli, &[])),
+        // It was not sent, so nothing is left to check.
+        Err(ClientError::Incompatible) => Reply::err(1, line(l, Msg::WhyVersion, &[])),
         Err(error) => {
             let gone = matches!(error, ClientError::Offline(_)) && !error.is_busy();
             let why = say(l, why(&error), &[]);
@@ -457,6 +460,7 @@ pub(crate) fn why(error: &ClientError) -> Msg {
         e if e.is_busy() => Msg::WhyBusy,
         ClientError::Offline(_) => Msg::WhyOffline,
         ClientError::AccessDenied => Msg::WhyDenied,
+        ClientError::Incompatible => Msg::WhyVersion,
         _ => Msg::WhyOther,
     }
 }
