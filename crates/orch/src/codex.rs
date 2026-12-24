@@ -1,10 +1,11 @@
 //! R1 binding for a single configured ChatGPT offering (§6.3, §17.6).
 //! No executable discovery or login selection from worker input.
 
+use std::collections::BTreeMap;
 use std::fs::{File, TryLockError};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use orch_adapter_codex::{
@@ -60,6 +61,25 @@ fn seat_identity(path: &Path) -> Result<(u64, u64), WorkerFailure> {
         return Err(LoginRequired);
     }
     Ok((m.dev(), m.ino()))
+}
+
+/// The homes that the free login check found logged out, each with its login file at that time.
+/// A binding lives for one turn, and the next one must not take such a home for a free seat.
+static LOGGED_OUT: Mutex<BTreeMap<PathBuf, LoginFile>> = Mutex::new(BTreeMap::new());
+
+/// What changes when a person logs in to a home; its contents belong to the CLI.
+type LoginFile = Option<(u64, u64, i64, i64)>;
+
+fn login_file(home: &Path) -> LoginFile {
+    let m = home.join("auth.json").symlink_metadata().ok()?;
+    Some((m.ino(), m.len(), m.mtime(), m.mtime_nsec()))
+}
+
+fn known_logged_out(home: &Path) -> bool {
+    let known = LOGGED_OUT.lock().unwrap_or_else(PoisonError::into_inner);
+    known
+        .get(home)
+        .is_some_and(|then| *then == login_file(home))
 }
 
 fn overlaps(left: &Path, right: &Path) -> bool {
@@ -156,14 +176,24 @@ impl Codex {
     }
 
     /// Reserve one home for the next worker or verifier. A busy account
-    /// defers admission. Dropping the binding cancels an unused reservation.
+    /// defers admission, and a home known to be logged out does not count as free, unless they
+    /// all are: then the turn has to tell. Dropping the binding cancels an unused reservation.
     pub fn try_reserve_home(mut self) -> Result<Option<Self>, WorkerFailure> {
         self.check(&self.offering)?;
         let reservation = self.reservation.get_mut().map_err(|_| Transient)?;
         if reservation.is_some() {
             return Ok(Some(self));
         }
+        let logged_out: Vec<_> = self
+            .seats
+            .iter()
+            .map(|s| known_logged_out(&s.path))
+            .collect();
+        let none_left = logged_out.iter().all(|out| *out);
         for (index, seat) in self.seats.iter().enumerate() {
+            if logged_out[index] && !none_left {
+                continue;
+            }
             match LoginLease::try_reserve(&seat.path, seat.identity) {
                 Ok(lease) => {
                     *reservation = Some((index, lease));
@@ -321,6 +351,7 @@ impl Codex {
                 effort,
             };
             let mut began = false;
+            let login = login_file(&seat.path);
             match lease
                 .map_err(RunFailure::from)
                 .and_then(|lease| launch(spec, lease, req.prompt, remaining, &mut began))
@@ -328,7 +359,13 @@ impl Codex {
                 Ok(report) => return response(report),
                 // Never replay a turn on another seat after an execution failure.
                 Err(e) if !began && e.reason == Refusal::HomeBusy => {}
-                Err(e) if !began && e.reason == Refusal::LoginRequired => logged_out += 1,
+                Err(e) if !began && e.reason == Refusal::LoginRequired => {
+                    logged_out += 1;
+                    LOGGED_OUT
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .insert(seat.path.clone(), login);
+                }
                 Err(e) => return Err(refused(e)),
             }
         }
@@ -749,6 +786,7 @@ mod tests {
     }
 
     /// A home that another turn holds may be logged in, so the route is not turned off for it.
+    /// The next card waits for that home instead of failing in the one without a login.
     #[test]
     fn a_logged_out_home_beside_a_busy_one_is_no_lost_login() {
         let f = Fixture::new();
@@ -768,6 +806,30 @@ mod tests {
         );
         assert_eq!(n, 1);
         assert!(matches!(result, Err(Failure::Infra(Transient))));
+
+        let reserved = || {
+            let binding = f.bind().try_reserve_home().unwrap()?;
+            let index = binding.reservation.lock().unwrap().as_ref().unwrap().0;
+            Some((index, binding))
+        };
+        assert!(reserved().is_none());
+        second.unlock().unwrap();
+        let (index, binding) = reserved().unwrap();
+        assert_eq!(index, 1);
+        // With no login left anywhere the next card is taken, and its turn says so.
+        let lost = binding.run(
+            f.request(),
+            Role::WorkspaceWrite,
+            || Duration::ZERO,
+            |_, _, _, _, _| Err(Refusal::LoginRequired.into()),
+        );
+        assert!(matches!(lost, Err(Failure::Infra(LoginRequired))));
+        assert_eq!(reserved().unwrap().0, 0);
+        // A person logged in to the second home, then to the first.
+        fs::write(f.seats[1].join("auth.json"), "").unwrap();
+        assert_eq!(reserved().unwrap().0, 1);
+        fs::write(f.seats[0].join("auth.json"), "").unwrap();
+        assert_eq!(reserved().unwrap().0, 0);
     }
 
     #[test]
