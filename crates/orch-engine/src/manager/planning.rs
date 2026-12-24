@@ -726,15 +726,21 @@ fn current(conn: &Connection, goal_id: &str, step: Step) -> Result<Option<String
     let Some(row) = v4::get_phase0_session(conn, goal_id)? else {
         return Ok(None);
     };
-    let blueprint = v4::latest_blueprint(conn, goal_id)?.map(|b| (b.version, b.hash));
     let state = drive::load(conn, goal_id, step)?;
+    // While a design is made, what a person can still change is the playbook, the request in
+    // `state`, and choices that the answer takes over ([`keep_choices`]).
+    let shown = if step == Step::Blueprint {
+        None
+    } else {
+        let blueprint = v4::latest_blueprint(conn, goal_id)?.map(|b| (b.version, b.hash));
+        Some((row.updated_at, blueprint))
+    };
     Ok(Some(
         json!([
-            row.updated_at,
+            shown,
             meta.playbook,
             // It decides how many questions are asked. A design or a plan under way stays good.
             (step == Step::Questions).then_some(meta.approval_mode),
-            blueprint,
             state
         ])
         .to_string(),

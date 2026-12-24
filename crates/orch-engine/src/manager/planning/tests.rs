@@ -68,8 +68,6 @@ fn cards() -> String {
 struct Script {
     answers: Arc<Mutex<VecDeque<std::result::Result<String, WorkerFailure>>>>,
     asked: Arc<Mutex<Vec<String>>>,
-    /// The tree each call read.
-    trees: Arc<Mutex<Vec<Option<String>>>>,
     /// Without an answer left: wait for one until nobody wants it.
     waits: bool,
 }
@@ -95,7 +93,6 @@ impl Script {
 impl Planner for Script {
     fn plan(&mut self, call: &PlanCall) -> PlanReply {
         self.asked.lock().unwrap().push(call.prompt.clone());
-        self.trees.lock().unwrap().push(call.tree.clone());
         let mut next = self.answers.lock().unwrap().pop_front();
         while next.is_none() && self.waits && !call.cancelled() {
             std::thread::sleep(Duration::from_millis(2));
@@ -1686,6 +1683,71 @@ fn the_countdown_follows_the_mode_a_person_changes_the_goal_to() -> Test {
         mode: ApprovalMode::Auto,
     };
     assert_eq!(room.send(None, late).status, ActionStatus::Rejected);
+    Ok(())
+}
+
+/// Step until the planner was asked `n` times, and some time more.
+fn step_until_asked(resident: &mut Resident<'_, Nothing>, script: &Script, n: usize) {
+    let mut more = 50;
+    for _ in 0..2_000 {
+        resident.step(&mut Nothing::default()).unwrap();
+        std::thread::sleep(Duration::from_millis(1));
+        more -= u32::from(script.asked().len() >= n);
+        if more == 0 {
+            return;
+        }
+    }
+    panic!("the planner was not asked");
+}
+
+#[test]
+fn a_choice_of_the_person_does_not_end_the_call_that_writes_the_design() -> Test {
+    let room = Room::new(ApprovalMode::ReviewImportant)?;
+    let id = room.goal.as_str();
+    let script = Script {
+        waits: true,
+        ..Script::new(&[NO_QUESTIONS])
+    };
+    let mut db = orch_store::open(room.paths.db())?;
+    let mode = |db: &mut Connection, mode| {
+        crate::phase0::blueprint::set_approval_mode(db, id, None, mode, 11.0)
+            .map_err(|e| format!("{e:?}"))
+    };
+    let mut measure = || None;
+    let mut resident = open(&room, &mut measure, &script);
+    step_until_asked(&mut resident, &script, 2);
+    assert!(mode(&mut db, ApprovalMode::Auto)?);
+    step_until_asked(&mut resident, &script, 2);
+    script.say(&design("Notes"));
+    settle(&mut resident);
+    let bp = room.goal().blueprint.ok_or("no design")?;
+    assert_eq!((bp.version, bp.approval_mode), (1, ApprovalMode::Auto));
+    assert!(bp.contracts.work.landing.auto_apply);
+
+    // The same while a design on the screen is made again: the next one takes the choices over.
+    drive::revise_blueprint(&mut db, id, None, "Keep notes in JSON", 12.0)
+        .map_err(|e| format!("{e:?}"))?;
+    step_until_asked(&mut resident, &script, 3);
+    assert!(mode(&mut db, ApprovalMode::ReviewImportant)?);
+    let bp = room.goal().blueprint.ok_or("no design")?;
+    let shown = BlueprintRef {
+        goal_id: bp.goal_id,
+        version: bp.version,
+        hash: bp.hash,
+    };
+    let less = Scalar::Str("reserve_10".into());
+    crate::phase0::blueprint::set_field(&mut db, id, &shown, ("limits.preset", &less), 13.0)
+        .map_err(|e| format!("{e:?}"))?;
+    step_until_asked(&mut resident, &script, 3);
+    script.say(&design("Notes in JSON"));
+    settle(&mut resident);
+    assert_eq!(script.asked().len(), 3, "each design was paid for once");
+    let bp = room.goal().blueprint.ok_or("no design")?;
+    assert_eq!(bp.summary.headline.text, "Notes in JSON");
+    assert_eq!(bp.approval_mode, ApprovalMode::ReviewImportant);
+    let work = &bp.contracts.work;
+    assert!(!work.landing.auto_apply);
+    assert_eq!(work.limits.preset, LimitPreset::Reserve10);
     Ok(())
 }
 
