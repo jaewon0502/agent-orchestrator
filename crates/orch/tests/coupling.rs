@@ -10,6 +10,7 @@ use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use orch_engine::manager::ports::WorkResult;
 use orch_engine::manager::resident::Groups;
 use orch_engine::manager::turn::deadline;
 
@@ -18,6 +19,14 @@ use orch_engine::manager::turn::deadline;
 fn keep_deadlines() {
     deadline::install(env!("CARGO_BIN_EXE_orch").into());
     let _ = orch_adapter_codex::install_turn_supervisor(deadline::wrap);
+}
+
+/// How a run ended, without what was seen of it besides (its usage, its paths).
+fn ending(result: WorkResult) -> WorkResult {
+    match result {
+        WorkResult::Observed(result, _) => *result,
+        result => result,
+    }
 }
 
 /// Runs `run` while another thread notes every process group `groups` holds, and returns

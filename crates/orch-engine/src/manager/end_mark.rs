@@ -40,10 +40,39 @@ pub(super) struct EndMark {
     pub at: f64,
 }
 
+/// What made the end known. Each says what the run used: `None` when its CLI never started,
+/// zeros when it started and did not say (§10).
 pub(super) enum Source<'a> {
-    Worker(Usage<'a>),
-    PolicyBlock(&'a str, &'a [Offering]),
-    Restart,
+    Worker(Option<Usage<'a>>),
+    PolicyBlock(&'a str, &'a [Offering], Option<Usage<'a>>),
+    /// Whether the manager had recorded the run's process group.
+    Restart(bool),
+}
+
+/// The counts an attempt row stores: an end with no reported usage has none, not zeros (§12).
+pub(super) fn measured<'a>(used: Option<&Usage<'a>>) -> Option<Usage<'a>> {
+    used.filter(|u| **u != Usage::default()).cloned()
+}
+
+/// §12: one ledger row per run, however it ended, with the card's kind as its role.
+pub(super) fn charge(
+    tx: &Transaction<'_>,
+    a: &read::AttemptRow,
+    usage: Usage<'_>,
+    duration_s: Option<f64>,
+    now: f64,
+) -> Result<(), StoreError> {
+    let row = work::LedgerRow {
+        attempt_id: Some(&a.id),
+        offering_id: &a.offering_id,
+        usage,
+        duration_s,
+    };
+    let id = work::ledger_append(tx, &row, now)?;
+    if orch_store::user_version(tx)? >= 4 {
+        orch_store::v4::set_ledger_role_tag(tx, id, Some(&a.role))?;
+    }
+    Ok(())
 }
 
 impl EndMark {
@@ -88,7 +117,6 @@ impl EndMark {
             .as_deref()
             .map(|s| py_prefix(&redact(s), 500).to_owned());
         let outcome = enum_text(&self.outcome);
-        let worker = matches!(&source, Source::Worker(u) if *u != Usage::default());
         let (level, payload) = match source {
             // `_after_attempt`: a counted failure or a dropped leak is a warning.
             Source::Worker(_) | Source::PolicyBlock(..) => (
@@ -99,7 +127,7 @@ impl EndMark {
                 },
                 json!({"outcome":outcome,"changed":self.changed}),
             ),
-            Source::Restart => (
+            Source::Restart(_) => (
                 Level::Warn,
                 json!({
                     "outcome":outcome, "counts":self.counts_as_failure, "recovered":true,
@@ -107,10 +135,12 @@ impl EndMark {
                 }),
             ),
         };
-        let (usage, policy) = match source {
-            Source::Worker(served) => (served, None),
-            Source::PolicyBlock(vendor, routes) => (Usage::default(), Some((vendor, routes))),
-            Source::Restart => (Usage::default(), None),
+        // How long a run went on that ended while no manager watched is unknown.
+        let seen = !matches!(source, Source::Restart(_));
+        let (used, policy) = match source {
+            Source::Worker(used) => (used, None),
+            Source::PolicyBlock(vendor, routes, used) => (used, Some((vendor, routes))),
+            Source::Restart(started) => (started.then(Usage::default), None),
         };
         if !work::finish_attempt(
             tx,
@@ -120,25 +150,17 @@ impl EndMark {
                 reason: reason.as_deref(),
                 result_tree: self.result_tree.as_deref(),
                 counts_as_failure: self.counts_as_failure,
-                // An end with no reported usage stores no counts, not zeros (§12).
-                usage: worker.then(|| usage.clone()),
+                usage: measured(used.as_ref()),
                 ended_at: now,
             },
         )? {
             return Ok(());
         }
-        // §12: one ledger row per worker turn that reported usage, as in the reference.
-        if worker && let Some(a) = read::get_attempt(tx, id)? {
-            let row = work::LedgerRow {
-                attempt_id: Some(id),
-                offering_id: &a.offering_id,
-                usage: usage.clone(),
-                duration_s: Some((now - a.started_at).max(0.0)),
-            };
-            let ledger_id = work::ledger_append(tx, &row, now)?;
-            if orch_store::user_version(tx)? >= 4 {
-                let _ = orch_store::v4::set_ledger_role_tag(tx, ledger_id, Some("build"))?;
-            }
+        if let Some(usage) = &used
+            && let Some(a) = read::get_attempt(tx, id)?
+        {
+            let duration = seen.then(|| (now - a.started_at).max(0.0));
+            charge(tx, &a, usage.clone(), duration, now)?;
         }
         if self.result_tree.as_ref().is_some_and(|s| !s.is_empty())
             && read::kv_get(tx, &key(c, "resume_seed"))?.is_some()
@@ -157,7 +179,7 @@ impl EndMark {
             return state(tx, c, "checking", now);
         }
         if let Some((mut h, why)) = handoff {
-            h.spent(&usage);
+            h.spent(&used.unwrap_or_default());
             h.save(tx, &why, now)?;
         }
         if let Some((vendor, routes)) = policy {

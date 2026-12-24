@@ -119,9 +119,8 @@ pub struct Response {
 pub enum Failure {
     Task,
     Infra(WorkerFailure),
-    /// The boxed refusal of a turn whose CLI had already reported its usage, as Codex's
-    /// `RunFailure.usage`. Only a judge run's ledger row reads the usage (§12); the
-    /// refusal is otherwise the boxed one.
+    /// The boxed refusal of a turn whose CLI had already reported its usage, for the
+    /// ledger row of the run (§12).
     Spent(Box<Failure>, Usage),
 }
 
@@ -181,15 +180,16 @@ impl<A: Adapter> Worker for CliWorker<A> {
         let mut facts = Facts::default();
         let result = match self.collect(job, &mut watch, &mut facts) {
             Ok(turn) if turn.stopped => WorkResult::Stopped { tree: turn.tree },
-            Ok(turn) => WorkResult::Collected(Box::new(turn)),
+            Ok(turn) => {
+                facts.usage = None;
+                WorkResult::Collected(Box::new(turn))
+            }
             Err(e) => failed(e, watch.as_deref()),
         };
         result.observed(facts)
     }
 }
 
-// `WorkResult::Infra` has no usage, so a refused worker turn keeps its 0-token
-// row even when its CLI reported usage (attempt.py would keep `final.usage`).
 fn failed(e: Failure, watch: Option<&Watch>) -> WorkResult {
     match e {
         Failure::Task => WorkResult::Failed(
@@ -273,6 +273,17 @@ impl<A: Adapter> CliWorker<A> {
                 })
             },
         );
+        let (ended, spent) = match ended {
+            Ok(response) => {
+                let usage = response.usage.clone();
+                (Ok(response), Some(usage))
+            }
+            Err(Failure::Spent(e, usage)) => (Err(*e), Some(usage)),
+            Err(e) => (Err(e), None),
+        };
+        facts.usage = spent
+            .filter(|usage| usage.ledger().is_some())
+            .or_else(|| watch.started().then(Usage::default));
         let (response, stopped) = match watch.judge(ended) {
             Ok(response) => (response, false),
             // The worker was cut short. Its work so far stays, the last minute included
@@ -287,7 +298,7 @@ impl<A: Adapter> CliWorker<A> {
                 // for the next attempt, as the reference takes a final snapshot (§11.2).
                 if !job.stop_requested() {
                     files.partial();
-                    *facts = files.facts();
+                    files.tell(facts);
                     return Err(e);
                 }
                 (
@@ -305,7 +316,7 @@ impl<A: Adapter> CliWorker<A> {
             return Err(Failure::Infra(WorkerFailure::Drift));
         }
         let finished = files.finish(&response.message);
-        *facts = files.facts();
+        files.tell(facts);
         let (tree, refused) = match finished {
             Ok(tree) => (Some(tree), false),
             Err(Failure::Task) => (None, true),
@@ -418,11 +429,9 @@ impl Files<'_> {
     }
 
     /// What the snapshots showed, for the next worker and the person. The last one was taken.
-    fn facts(&mut self) -> Facts {
+    fn tell(&mut self, facts: &mut Facts) {
         let scope = std::mem::take(&mut self.rules.scope);
-        Facts {
-            scope: (!scope.seen.is_empty()).then_some(scope),
-            uncollected: scope::uncollected(&self.job, self.workdir),
-        }
+        facts.scope = (!scope.seen.is_empty()).then_some(scope);
+        facts.uncollected = scope::uncollected(&self.job, self.workdir);
     }
 }

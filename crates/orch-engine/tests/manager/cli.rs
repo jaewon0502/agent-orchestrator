@@ -18,6 +18,16 @@ use serde_json::{Value, json};
 
 use super::*;
 
+/// The attempt, the role and the tokens of every ledger row.
+pub(crate) fn ledger(conn: &Connection) -> Vec<(String, String, i64)> {
+    conn.prepare("SELECT attempt_id, role_tag, tokens_in + tokens_out FROM ledger ORDER BY id")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
 pub(crate) fn compile_fake(dir: &Path) -> PathBuf {
     let exe = dir.join("fake-worker");
     let source =
@@ -563,6 +573,82 @@ fn a_looping_turn_is_ended_with_its_work_and_its_reason_kept() {
             // snapshot is taken then: this one the collector took while the turn ran.
             assert_eq!(a.outcome.as_deref(), Some("auth_invalid"));
             assert_eq!(kept[OsStr::new("notes.txt")].oid, text("draft"));
+        }
+    }
+}
+
+/// A turn that ends in a failure, after its CLI was started or before.
+struct Failing {
+    started: bool,
+    end: Option<Failure>,
+}
+
+impl Adapter for Failing {
+    fn workspace(&self, _: &Offering) -> Result<Workspace, WorkerFailure> {
+        Ok(Workspace {
+            rule_names: &[],
+            root_rule_names: &[],
+            refuse_links_into: vec![],
+        })
+    }
+    fn watch(&mut self, watch: &Arc<Watch>) {
+        if self.started {
+            watch.spawned(std::process::id());
+        }
+    }
+    fn invoke(&mut self, _: Request<'_>) -> Result<Response, Failure> {
+        Err(self.end.take().unwrap())
+    }
+}
+
+#[test]
+fn every_started_run_has_its_ledger_row_with_what_it_used() {
+    let spent = |end| {
+        let usage = Usage {
+            served_model: Some("test-model".into()),
+            input: 40,
+            output: 2,
+            cache_read: 1,
+            cache_write: 0,
+        };
+        Failure::Spent(Box::new(end), usage)
+    };
+    let limit = Failure::Infra(WorkerFailure::LimitReached);
+    let login = || Failure::Infra(WorkerFailure::LoginRequired);
+    for (started, end, outcome, row, stored) in [
+        (true, spent(Failure::Task), "task_fail", Some(42), Some(40)),
+        (true, spent(limit), "quota_exhausted", Some(42), Some(40)),
+        // It ran, and what it used is not known: a row, but no counts for the attempt.
+        (true, login(), "auth_invalid", Some(0), None),
+        (false, login(), "auth_invalid", None, None),
+    ] {
+        let mut f = fixture("");
+        let mut worker = CliWorker {
+            worktrees: f._dir.path().to_owned(),
+            adapter: Failing {
+                started,
+                end: Some(end),
+            },
+        };
+        tick(&mut f, &mut worker);
+        let a = f.recovered_attempt();
+        assert_eq!(a.outcome.as_deref(), Some(outcome));
+        let counts: Option<i64> = f
+            .conn
+            .query_row("SELECT tokens_in FROM attempts", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(counts, stored);
+        assert_eq!(
+            ledger(&f.conn),
+            row.map(|tokens| (a.id.clone(), "chore".to_owned(), tokens))
+                .into_iter()
+                .collect::<Vec<_>>()
+        );
+        if a.counts_as_failure {
+            let h = read::kv_get(&f.conn, &format!("card:{CARD}:handoff"))
+                .unwrap()
+                .unwrap();
+            assert_eq!(h["spent"]["tokens_in"], 40);
         }
     }
 }

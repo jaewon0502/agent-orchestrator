@@ -709,7 +709,7 @@ fn compute_verify_share(
             Some("verify" | "proof" | "sweep" | "premise" | "arena") => {
                 verify_tokens = verify_tokens.saturating_add(tokens);
             }
-            Some("build" | "plan") => {
+            Some("build" | "test" | "chore" | "plan") => {
                 build_tokens = build_tokens.saturating_add(tokens);
             }
             _ => {}

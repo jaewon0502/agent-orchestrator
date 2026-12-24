@@ -359,6 +359,23 @@ pub(super) fn contains_registered_secret(text: &str, live: &crate::redact::Redac
     live.has_secrets() && string_has_registered_secret(text, live, 3)
 }
 
+/// The counts of a result, with the served model that answers for `model`.
+fn usage(served: &[String], counts: Option<orch_harness::Usage>, model: &str) -> Usage {
+    let u = counts.unwrap_or_default();
+    Usage {
+        served_model: served
+            .iter()
+            .find(|m| m.as_str() == model)
+            .or_else(|| served.iter().find(|m| same_model(m, model)))
+            .or_else(|| served.first())
+            .cloned(),
+        input: u.input_tokens,
+        output: u.output_tokens,
+        cache_read: u.cache_read_tokens,
+        cache_write: u.cache_write_tokens,
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Stream {
     pub initialized: bool,
@@ -403,6 +420,13 @@ impl Stream {
             .or(self.limit)
             .or(self.billing.then_some(WorkerFailure::BillingBlocked))
             .or(self.blocked.then_some(WorkerFailure::PolicyBlock))
+    }
+
+    /// What the CLI reported it used, if it came to its result.
+    pub fn spent(&self, model: &str) -> Option<Usage> {
+        let result = self.result.as_ref()?;
+        result.usage?;
+        Some(usage(&result.served_models, result.usage, model)).filter(|u| u.ledger().is_some())
     }
 
     pub fn failure(&self, error: WorkerFailure) -> Failure {
@@ -671,21 +695,7 @@ impl Stream {
                     Value::String(s) => s,
                     obj => obj.to_string(),
                 };
-                let served = &result.served_models;
-                let served_model = served
-                    .iter()
-                    .find(|m| m.as_str() == model)
-                    .or_else(|| served.iter().find(|m| same_model(m, model)))
-                    .or_else(|| served.first())
-                    .cloned();
-                let u = result.usage.unwrap_or_default();
-                let usage = Usage {
-                    served_model,
-                    input: u.input_tokens,
-                    output: u.output_tokens,
-                    cache_read: u.cache_read_tokens,
-                    cache_write: u.cache_write_tokens,
-                };
+                let usage = usage(&result.served_models, result.usage, model);
                 if usage.ledger().is_none() {
                     return Err(Failure::Infra(Drift));
                 }
@@ -778,6 +788,32 @@ mod tests {
             classify(Stream::default(), 1),
             Err(Failure::Infra(Drift))
         ));
+    }
+
+    #[test]
+    fn a_result_tells_what_the_turn_used_however_it_is_classified() {
+        let mut s = stream();
+        assert!(s.spent("model").is_none());
+        s.result = Some(ResultEvent {
+            is_error: true,
+            ..ResultEvent::default()
+        });
+        assert!(s.spent("model").is_none());
+        let result = s.result.as_mut().unwrap();
+        result.served_models = vec!["helper".into(), "model".into()];
+        result.usage = Some(orch_harness::Usage {
+            input_tokens: 7,
+            output_tokens: 4,
+            cache_read_tokens: 5,
+            ..Default::default()
+        });
+        let used = s.spent("model").unwrap();
+        assert_eq!((used.input, used.output, used.cache_read), (7, 4, 5));
+        assert_eq!(used.served_model.as_deref(), Some("model"));
+        // Counts the ledger cannot hold are not known.
+        let result = s.result.as_mut().unwrap();
+        result.usage.as_mut().unwrap().input_tokens = u64::MAX;
+        assert!(s.spent("model").is_none());
     }
 
     #[test]

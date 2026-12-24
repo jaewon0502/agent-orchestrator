@@ -20,6 +20,8 @@ use orch_engine::model::{Card, CardKind, CardSpec, CardState};
 use orch_engine::router::Offering;
 use orch_engine::uxview::peek::harness_event::EventBody;
 
+use super::ending;
+
 const RULES: [&str; 3] = ["AGENTS.md", "nested/AgEntS.md", ".codex/config.toml"];
 
 pub(super) struct Scratch(pub(super) PathBuf);
@@ -155,7 +157,7 @@ fn codex_worker_snapshots_only_completed_turns() {
         );
         spec.owns_paths.push("notes.txt".into());
         let card = Card::new("C00001", "G1", "R1", "L1", spec, CardState::Running);
-        worker.run(Work {
+        ending(worker.run(Work {
             git: &git,
             card: &card,
             cards: std::slice::from_ref(&card),
@@ -170,7 +172,7 @@ fn codex_worker_snapshots_only_completed_turns() {
             start_tree: &start,
             seed_tree: None,
             stop: None,
-        })
+        }))
     };
 
     assert!(matches!(

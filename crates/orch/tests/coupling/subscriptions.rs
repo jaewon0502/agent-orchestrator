@@ -2,6 +2,7 @@
 //! Bind only synthetic accounts and slot counts. No live detection or DB lookup.
 
 use super::codex::{Scratch, compile_fake, private_dir, repository};
+use super::ending;
 use WorkerFailure::{
     AgyQuotaLeft, Drift, LimitReached, LimitUntil, LoginRequired, SensitiveOutput, Transient,
     Unverified, VerifierError,
@@ -250,7 +251,7 @@ fn exercise(harness: &str, version: &str, inside: &str, keychain: bool) {
             adapter: Observe(bound),
             worktrees: worktrees.clone(),
         };
-        worker.run(Work {
+        ending(worker.run(Work {
             git: &git,
             card: &card,
             cards: std::slice::from_ref(&card),
@@ -265,7 +266,7 @@ fn exercise(harness: &str, version: &str, inside: &str, keychain: bool) {
             start_tree: &start,
             seed_tree: None,
             stop: None,
-        })
+        }))
     };
     let wip = |attempt: &str| git.ref_value(&format!("{WIP_PREFIX}{attempt}")).unwrap();
     for (attempt, case) in [("A1", "DONE_CASE"), ("A2", "BLOCKED_CASE")] {

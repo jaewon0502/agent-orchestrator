@@ -450,15 +450,16 @@ impl Engine<'_> {
         // Preserve critical/route failures (leaks, auth, drift, quota) that a stop
         // cannot manufacture and that already happened before the stop took effect.
         if let Some(kind) = claim.stop_kind() {
+            let spent = facts.usage.as_ref();
             match result {
                 WorkResult::Stopped { tree } => {
-                    return self.finish_stopped(card, &a.id, job.base_sha, tree, kind);
+                    return self.finish_stopped(card, &a.id, job.base_sha, tree, kind, spent);
                 }
                 WorkResult::Infra(
                     WorkerFailure::Transient | WorkerFailure::Timeout | WorkerFailure::Snapshot,
                 )
                 | WorkResult::Failed(_) => {
-                    return self.finish_stopped(card, &a.id, job.base_sha, None, kind);
+                    return self.finish_stopped(card, &a.id, job.base_sha, None, kind, spent);
                 }
                 _ => {}
             }
@@ -486,21 +487,27 @@ impl Engine<'_> {
             offering,
             ..
         } = job;
-        let infra =
-            |engine: &mut Self, failure| engine.worker_failure(c, cards, id, offering, failure);
+        // What the run used: nothing when its CLI never started, zeros when it did not say.
+        let mut spent = facts.usage.clone();
+        let infra = |engine: &mut Self, failure, spent: Option<&Usage>| {
+            engine.worker_failure(c, cards, id, offering, failure, spent)
+        };
         let mut status = None;
         let mut claims = Value::Null;
         let mut blocked = None;
         let mut failed = None;
-        let mut usage = Usage::default();
         let anchored = matches!(result, WorkResult::Collected(_));
         let tree = match result {
             WorkResult::Succeeded { tree, served_model } => {
-                usage.served_model = served_model;
+                spent = Some(Usage {
+                    served_model,
+                    ..Usage::default()
+                });
                 status = Some("done".to_owned());
                 Some(tree)
             }
             WorkResult::Blocked { tree, reason } => {
+                spent = Some(Usage::default());
                 status = Some("blocked".to_owned());
                 blocked = Some(redact(&reason));
                 tree
@@ -509,13 +516,13 @@ impl Engine<'_> {
                 failed = Some(redact(&reason));
                 None
             }
-            WorkResult::Infra(failure) => return infra(self, failure),
+            WorkResult::Infra(failure) => return infra(self, failure, spent.as_ref()),
             WorkResult::Observed(..) => return Err(Error::Invalid("nested worker result")),
             WorkResult::Stopped { tree } => {
-                return self.finish_stopped(c, id, base, tree, StopKind::All);
+                return self.finish_stopped(c, id, base, tree, StopKind::All, spent.as_ref());
             }
             WorkResult::Collected(turn) => {
-                usage = turn.usage;
+                spent = Some(turn.usage);
                 if let Some(report) = turn.status {
                     status = Some(report.status);
                     claims = report.claims;
@@ -534,16 +541,17 @@ impl Engine<'_> {
                         } else if status.is_none() {
                             failed = Some("missing worker report".into());
                         } else {
-                            return infra(self, WorkerFailure::Snapshot);
+                            return infra(self, WorkerFailure::Snapshot, spent.as_ref());
                         }
                     }
                 }
                 turn.tree
             }
         };
-        let Some(usage) = usage.ledger() else {
-            return infra(self, WorkerFailure::Drift);
-        };
+        let used = spent.as_ref().map(Usage::ledger);
+        if used == Some(None) {
+            return infra(self, WorkerFailure::Drift, spent.as_ref());
+        }
         // Anchor the snapshot so git gc cannot remove a pending check or resume seed.
         let snapshot = tree
             .map(|tree| {
@@ -561,7 +569,7 @@ impl Engine<'_> {
             })
             .transpose();
         let Ok(tree) = snapshot else {
-            return infra(self, WorkerFailure::Snapshot);
+            return infra(self, WorkerFailure::Snapshot, spent.as_ref());
         };
         let changed = tree.as_deref().is_some_and(|t| t != start);
         let mut reason = blocked.as_deref().map(|s| format!("worker blocked: {s}"));
@@ -601,7 +609,8 @@ impl Engine<'_> {
         })?;
         let handoff = self.end_handoff(c, id, &mark, false)?;
         write(self.conn, |tx| {
-            mark.apply(tx, c, cards, id, Source::Worker(usage), handoff, now)
+            let source = Source::Worker(used.flatten());
+            mark.apply(tx, c, cards, id, source, handoff, now)
         })?;
         Ok(())
     }

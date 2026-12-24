@@ -5,12 +5,12 @@
 use std::time::Duration;
 
 use orch_store::read::{self, AttemptRow};
-use orch_store::work::{self, Finish};
+use orch_store::work::{self, Finish, Usage};
 use orch_store::{write, write::kv_set};
 use serde_json::json;
 
 use super::codec::card_from_row;
-use super::end_mark::{EndMark, Source};
+use super::end_mark::{EndMark, Source, charge};
 use super::engine::{Engine, Result, event, key, state};
 use super::snapshot::restart_seed;
 use crate::acceptance;
@@ -95,7 +95,8 @@ impl Engine<'_> {
             let cards = self.cards()?;
             let handoff = self.end_handoff(c, &a.id, &mark, true)?;
             write(self.conn, |tx| {
-                mark.apply(tx, c, &cards, &a.id, Source::Restart, handoff, now)
+                let source = Source::Restart(a.pgid.is_some());
+                mark.apply(tx, c, &cards, &a.id, source, handoff, now)
             })?;
             return Ok(());
         }
@@ -124,6 +125,10 @@ impl Engine<'_> {
                 },
             )? {
                 return Ok(());
+            }
+            // Its CLI ran, and what it used died with the manager.
+            if a.pgid.is_some() {
+                charge(tx, a, Usage::default(), None, now)?;
             }
             event(
                 tx,

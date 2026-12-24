@@ -369,37 +369,13 @@ impl<A: WorkerAdapter, G> Subscription<A, G> {
                 },
             ))
         });
-        let (status, stderr) = match result {
-            Ok(Ok(done)) => done,
-            Ok(Err((error, stderr))) => {
-                if error != Drift && run.has_registered_secret(&stderr) {
-                    return Err(Failure::Infra(WorkerFailure::SensitiveOutput));
-                }
-                return Err(stream.finish_error(&run.adapter, error, &stderr, || {
-                    let (provider, seat) = google?;
-                    run.quota_after_limit(provider, seat)
-                }));
-            }
-            Err(error) => return Err(stream.failure(error)),
-        };
-        if run.has_registered_secret(&stderr) {
-            return Err(Failure::Infra(WorkerFailure::SensitiveOutput));
-        }
-        let response = stream.finish(
-            &run.adapter,
-            &launch,
-            &req.offering.model,
-            status,
-            &stderr,
-            || {
-                let (provider, seat) = google?;
-                run.quota_after_limit(provider, seat)
-            },
-        )?;
-        if run.has_registered_secret(&response.message) {
-            return Err(Failure::Infra(WorkerFailure::SensitiveOutput));
-        }
-        Ok(response)
+        // A refused turn still used what its result says (§12).
+        let spent = stream.spent(&req.offering.model);
+        run.reply(&launch, google, stream, result)
+            .map_err(|refused| match spent {
+                Some(usage) => Failure::Spent(Box::new(refused), usage),
+                None => refused,
+            })
     }
 }
 
@@ -584,6 +560,39 @@ impl<A: WorkerAdapter> Session<A> {
         let mut cmd = Command::new(&self.exe);
         cmd.current_dir(&launch.cwd).env_clear().envs(&launch.env);
         cmd
+    }
+
+    /// What a turn that ran, or was refused before, comes to.
+    fn reply(
+        &self,
+        launch: &Launch,
+        google: Option<(Google, &Seat)>,
+        stream: events::Stream,
+        ended: Result<process::Ended>,
+    ) -> std::result::Result<Response, Failure> {
+        let headroom = || {
+            let (provider, seat) = google?;
+            self.quota_after_limit(provider, seat)
+        };
+        let (status, stderr) = match ended {
+            Ok(Ok(done)) => done,
+            Ok(Err((error, stderr))) => {
+                if error != Drift && self.has_registered_secret(&stderr) {
+                    return Err(Failure::Infra(WorkerFailure::SensitiveOutput));
+                }
+                return Err(stream.finish_error(&self.adapter, error, &stderr, headroom));
+            }
+            Err(error) => return Err(stream.failure(error)),
+        };
+        if self.has_registered_secret(&stderr) {
+            return Err(Failure::Infra(WorkerFailure::SensitiveOutput));
+        }
+        let model = &self.offering.model;
+        let response = stream.finish(&self.adapter, launch, model, status, &stderr, headroom)?;
+        if self.has_registered_secret(&response.message) {
+            return Err(Failure::Infra(WorkerFailure::SensitiveOutput));
+        }
+        Ok(response)
     }
 
     fn has_registered_secret(&self, text: &str) -> bool {

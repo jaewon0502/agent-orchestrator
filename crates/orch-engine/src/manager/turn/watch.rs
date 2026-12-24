@@ -373,6 +373,11 @@ impl Watch {
         self.lock().leader = Some(leader);
     }
 
+    /// Whether the turn's CLI ran.
+    pub(in crate::manager) fn started(&self) -> bool {
+        self.lock().leader.is_some()
+    }
+
     /// The events of a line the CLI printed.
     pub fn heard(&self, events: &[Event]) {
         let now = self.start.elapsed();

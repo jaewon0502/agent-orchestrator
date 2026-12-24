@@ -95,10 +95,13 @@ pub enum WorkResult {
     Observed(Box<WorkResult>, Box<Facts>),
 }
 
-/// What the snapshots of a run showed, whatever its result is (§7.3).
+/// What is known of a run, whatever its result is.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Facts {
-    /// The path rules they broke, if any.
+    /// What its CLI used. `None` when none was started or the result says it itself, zeros
+    /// when it did not say (§10).
+    pub usage: Option<super::cli::Usage>,
+    /// The path rules its snapshots broke, if any (§7.3).
     pub scope: Option<super::scope::Scope>,
     /// Files under the card's paths that the last one left out, if any.
     pub uncollected: Option<crate::gitops::Uncollected>,

@@ -285,6 +285,9 @@ impl Stderr {
     }
 }
 
+/// The exit and the stderr of a CLI, or what ended it before and the stderr until then.
+pub(super) type Ended = std::result::Result<(ExitStatus, String), (WorkerFailure, String)>;
+
 // A command supplies only its trusted executable, arguments, directory and
 // allowlisted environment. No command or stream content enters diagnostics.
 pub(super) fn run<G>(
@@ -295,7 +298,7 @@ pub(super) fn run<G>(
     mut on_line: impl FnMut(&str) -> Result<()>,
     mut on_stderr: impl FnMut(&str) -> Result<()>,
     mut on_tick: impl FnMut() -> Result<()>,
-) -> std::result::Result<(ExitStatus, String), (WorkerFailure, String)> {
+) -> Ended {
     let start = Instant::now();
     if input.len() > MAX_INPUT {
         return Err((Drift, String::new()));

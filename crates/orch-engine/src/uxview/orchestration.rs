@@ -123,7 +123,7 @@ fn compute_verify_share_actual(conn: &Connection) -> Result<Option<f64>, Snapsho
                 Some("verify" | "proof" | "sweep" | "premise" | "arena") => {
                     verify = verify.saturating_add(tokens);
                 }
-                Some("build" | "plan") => {
+                Some("build" | "test" | "chore" | "plan") => {
                     build = build.saturating_add(tokens);
                 }
                 _ => {}
@@ -241,12 +241,14 @@ mod tests {
             "codex:verify",
             Some("gpt-5.4"),
         );
-        conn.execute(
-            "INSERT INTO ledger (ts, attempt_id, offering_id, tokens_in, tokens_out, \
-             role_tag) VALUES (20.0, 'A1', 'claude:fast', 20, 10, 'build')",
-            [],
-        )
-        .unwrap();
+        for role in ["build", "test", "chore"] {
+            conn.execute(
+                "INSERT INTO ledger (ts, attempt_id, offering_id, tokens_in, tokens_out, \
+                 role_tag) VALUES (20.0, 'A1', 'claude:fast', 6, 4, ?1)",
+                [role],
+            )
+            .unwrap();
+        }
         conn.execute(
             "INSERT INTO ledger (ts, attempt_id, offering_id, tokens_in, tokens_out, \
              role_tag) VALUES (21.0, 'A2', 'codex:verify', 50, 20, 'sweep')",

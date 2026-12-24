@@ -9,6 +9,8 @@ use orch_store::{write, write::kv_set};
 use serde_json::json;
 
 use super::claim::StopKind;
+use super::cli::Usage;
+use super::end_mark::{charge, measured};
 use super::engine::{Engine, LOCK, Result, event, key, state};
 use crate::events::Level;
 use crate::gitops::WIP_PREFIX;
@@ -26,7 +28,9 @@ impl Engine<'_> {
         base: &str,
         tree: Option<String>,
         kind: StopKind,
+        used: Option<&Usage>,
     ) -> Result<()> {
+        let used = used.map(|u| u.ledger().unwrap_or_default());
         let (outcome, reason) = match kind {
             StopKind::All | StopKind::Scoped => ("superseded", STOPPED_REASON),
             StopKind::Shed => ("resource_pressure", SHED_REASON),
@@ -49,6 +53,7 @@ impl Engine<'_> {
         if let Some(prev) = read::kv_get(self.conn, &key(c, "handoff"))? {
             handoff.carry(&prev);
         }
+        handoff.spent(&used.clone().unwrap_or_default());
         // Only a stop still in force keeps the card stopped: a resume that came before
         // the worker exited already lifted it, and nothing else would wake the card.
         let held = read::active_stops(self.conn)?
@@ -64,12 +69,16 @@ impl Engine<'_> {
                     reason: Some(reason),
                     result_tree: tree.as_deref(),
                     counts_as_failure: false,
-                    // A stopped or shed worker reported no usage: unmeasured, not free (§12).
-                    usage: None,
+                    // Without a report it is unmeasured, not free (§12).
+                    usage: measured(used.as_ref()),
                     ended_at: now,
                 },
             )? {
                 return Ok(());
+            }
+            if let Some(usage) = &used {
+                let duration = Some((now - a.started_at).max(0.0));
+                charge(tx, &a, usage.clone(), duration, now)?;
             }
             event(
                 tx,

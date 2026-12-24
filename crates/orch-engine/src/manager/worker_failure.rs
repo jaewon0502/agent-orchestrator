@@ -6,6 +6,7 @@ use orch_contract::Outcome;
 use orch_store::{StoreError, Transaction, routes, work, write};
 use serde_json::{Value, json};
 
+use super::cli::Usage;
 use super::end_mark::{EndMark, SNAPSHOT_FAILED, Source};
 use super::engine::{Engine, Result, event};
 use super::ports::WorkerFailure;
@@ -138,8 +139,10 @@ impl Engine<'_> {
         id: &str,
         used: &Offering,
         failure: WorkerFailure,
+        spent: Option<&Usage>,
     ) -> Result<()> {
         let now = self.now();
+        let spent = spent.map(|u| u.ledger().unwrap_or_default());
         let quota_left = failure == WorkerFailure::AgyQuotaLeft;
         let failure = failure.for_card(self.conn, &c.id, Some(id))?;
         let (outcome, reason) = failure.classification();
@@ -170,9 +173,9 @@ impl Engine<'_> {
         write(self.conn, |tx| {
             failure.apply_route(tx, used, all, now)?;
             let source = if failure == WorkerFailure::PolicyBlock {
-                Source::PolicyBlock(&used.model_vendor, self.offerings)
+                Source::PolicyBlock(&used.model_vendor, self.offerings, spent.clone())
             } else {
-                Source::Worker(work::Usage::default())
+                Source::Worker(spent.clone())
             };
             mark.apply(tx, c, cards, id, source, handoff, now)?;
             if mark.leaked {

@@ -7,9 +7,11 @@ use std::sync::Arc;
 use orch_engine::admission::{MAC_PERIOD_S, MAX_WAIT_S, Mode, STABLE_S, prior_peak};
 use orch_engine::criteria::{DoneCriterion, Expect};
 use orch_engine::manager::claim::Claim;
-use orch_engine::manager::cli::CliWorker;
+use orch_engine::manager::cli::{CliWorker, Usage};
+use orch_engine::manager::ports::Facts;
 use orch_engine::manager::resident::{Completion, Pool, Resident, Step};
 
+use super::cli::ledger;
 use super::*;
 
 #[derive(Default)]
@@ -1260,6 +1262,42 @@ fn a_stable_worker_lets_the_next_one_in_after_thirty_seconds() {
 }
 
 #[test]
+fn a_stopped_worker_leaves_what_it_used() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = Registered::new();
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+    resident.step(&mut judge).unwrap();
+    let attempt = pool.starts.borrow()[0].work().attempt_id.to_owned();
+    assert!(control::write_stop_file(&f.paths.stop_request(), Fixed.now()).unwrap());
+    resident.step(&mut judge).unwrap();
+    let result = pool.run(0, &f, Action::Killed("notes.txt", "partial\n"));
+    let facts = Facts {
+        usage: Some(Usage {
+            input: 40,
+            output: 2,
+            ..Usage::default()
+        }),
+        ..Facts::default()
+    };
+    pool.finish(0, WorkResult::Observed(Box::new(result), Box::new(facts)));
+    resident.step(&mut judge).unwrap();
+    let a = read::get_attempt(&f.conn, &attempt).unwrap().unwrap();
+    assert_eq!(a.outcome.as_deref(), Some("superseded"));
+    assert_eq!(tokens(&f, &attempt), (Some(40), Some(2)));
+    assert_eq!(ledger(&f.conn), [(attempt, "chore".to_owned(), 42)]);
+    let h = read::kv_get(&f.conn, &format!("card:{CARD}:handoff"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(h["spent"]["tokens_in"], 40);
+}
+
+#[test]
 fn critical_memory_pressure_sheds_a_worker_without_counting_it() {
     let Some(python) = pytest::python() else {
         return;
@@ -2129,6 +2167,8 @@ fn a_worker_group_left_by_a_crashed_manager_is_stopped_and_recovered() {
     let old = read::get_attempt(&f.conn, &attempt).unwrap().unwrap();
     assert_eq!(old.outcome.as_deref(), Some("superseded"));
     assert_eq!(pool.starts.borrow().len(), 1);
+    // It ran, and what it used is gone with the first manager.
+    assert_eq!(ledger(&f.conn), [(attempt, "chore".to_owned(), 0)]);
 }
 
 #[test]
