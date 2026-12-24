@@ -28,8 +28,11 @@ fn words(key: MessageKey) -> String {
 }
 
 fn told(n: u32, why: &str) -> String {
-    let done = words(MessageKey::ActionHoldWorkspaceDoneLabel);
-    flat(&format!("{done} #{n} · {}{why}", ko(T::Rejected)))
+    flat(&format!(
+        "{} #{n} · {}{why}",
+        ko(T::OwnFix),
+        ko(T::Rejected)
+    ))
 }
 
 fn with(detail: Value) -> Value {
@@ -83,6 +86,17 @@ fn a_fix_that_was_not_taken_says_so_and_why_on_both_pages() {
             assert!(!page.contains("something_new"), "{page}");
         }
     }
+}
+
+/// The action has the same name before and after: a line that says what came of it must not read
+/// like the choice to hand the folder in again.
+#[test]
+fn the_news_of_a_fix_does_not_read_like_the_choice() {
+    let choice = flat(&words(MessageKey::ActionHoldWorkspaceDoneLabel));
+    let count = |detail| pages(&with(detail), 100).map(|shown| shown.matches(&choice).count());
+    let before = count(Value::Null);
+    assert_eq!(before, [0, 1]);
+    assert_eq!(count(engine("manual_fix#1:check_failed:smoke")), before);
 }
 
 #[test]
