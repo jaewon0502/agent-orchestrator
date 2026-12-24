@@ -7,7 +7,7 @@ use super::{
     P, T,
     draw::{block, label, labelled},
     evidence,
-    page::{Focus, Lines, Look, Module, Request, Step, View},
+    page::{Focus, Lines, Look, Module, NEWS, Request, Step, View},
     peek,
 };
 use crate::{
@@ -249,15 +249,20 @@ fn report<'a>(v: &View<'a>) -> Option<&'a FailureDiagnosis> {
 }
 
 /// Activity, clocks and the counts of other cards change every second while a goal runs, and no
-/// request depends on them.
+/// request depends on them. What an AI says about a hold is news: a hint typed meanwhile is
+/// about the hold and not about that answer.
 fn content(v: &View) -> Value {
     let s = v.snapshot;
-    let holds: Vec<(&str, &Option<HoldBrief>, Option<CauseAskState>)> = s
-        .cards
-        .iter()
-        .filter(|c| c.goal_id == v.goal.goal_id && c.state == CardState::Held)
-        .map(|c| (c.card_id.as_str(), &c.hold, c.cause_ask))
-        .collect();
+    let held = || {
+        let of = |c: &&CardRow| c.goal_id == v.goal.goal_id && c.state == CardState::Held;
+        s.cards.iter().filter(of)
+    };
+    let holds: Vec<(&str, &Option<HoldBrief>)> =
+        held().map(|c| (c.card_id.as_str(), &c.hold)).collect();
+    let asks: Vec<(&str, Option<CauseAskState>)> =
+        held().map(|c| (c.card_id.as_str(), c.cause_ask)).collect();
+    let mut found = report(v).cloned();
+    let answer = found.as_mut().and_then(|d| d.cause_ask.take());
     json!({
         "rows": rows(s, &v.goal.goal_id).collect::<Vec<_>>(),
         "holds": holds,
@@ -267,9 +272,10 @@ fn content(v: &View) -> Value {
         "recovery": recovery(s, &v.goal.goal_id),
         "fyi": about(s, &s.todo.fyi, &v.goal.goal_id).collect::<Vec<_>>(),
         "preview": v.goal.preview_ready,
-        "found": report(v),
+        "found": found,
         "proof": v.json(),
         "failed": v.failed,
+        NEWS: [json!(asks), json!(answer)],
     })
 }
 
