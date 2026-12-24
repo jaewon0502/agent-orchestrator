@@ -524,13 +524,14 @@ struct UndoCommandOutput {
     stdout: Vec<u8>,
     stdout_tail: Vec<u8>,
     stdout_truncated: bool,
+    stderr_tail: Vec<u8>,
 }
 
 fn run_undo_check_command(
     worktree: &Path,
     command: &CommandSpec,
     stdin: Option<&str>,
-    cancel: &AtomicBool,
+    cancel: Option<&AtomicBool>,
 ) -> Option<UndoCommandOutput> {
     if cancel.load(Ordering::Relaxed) {
         return None;
@@ -595,7 +596,7 @@ fn run_undo_check_command(
     {
         let buf = Arc::clone(&stderr_buf);
         std::thread::spawn(move || {
-            read_bounded_into(stderr_pipe, MAX_UNDO_CHECK_CAPTURE_BYTES, false, &buf);
+            read_bounded_into(stderr_pipe, MAX_UNDO_CHECK_CAPTURE_BYTES, true, &buf);
             let _ = err_done_tx.send(());
         });
     }
@@ -607,8 +608,8 @@ fn run_undo_check_command(
         match child.try_wait() {
             Ok(Some(st)) => break Some(st),
             Ok(None) => {
-                if Instant::now() >= deadline || cancel.load(Ordering::Relaxed) {
-                    cut_short = true;
+                if Instant::now() >= deadline || cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    timed_out = true;
                     #[cfg(unix)]
                     kill_check_group(child_pid);
                     let _ = child.kill();
@@ -654,11 +655,16 @@ fn run_undo_check_command(
         .lock()
         .map(|g| (g.head.clone(), g.tail_bytes(), g.truncated))
         .unwrap_or_default();
+    let stderr_tail = stderr_buf
+        .lock()
+        .map(|g| g.tail_bytes())
+        .unwrap_or_default();
     Some(UndoCommandOutput {
         exit_code: i64::from(code),
         stdout,
         stdout_tail,
         stdout_truncated,
+        stderr_tail,
     })
 }
 
@@ -714,7 +720,7 @@ fn run_undo_junit_check(
         timeout_s: 300,
         display: display.to_owned(),
     };
-    let Some(out) = run_undo_check_command(worktree, &command, None, cancel) else {
+    let Some(out) = run_undo_check_command(worktree, &command, None, None) else {
         return false;
     };
     let Some(bytes) = read_junit_report_file(Path::new(&plan.junit_path)) else {
@@ -742,28 +748,60 @@ fn run_undo_junit_check(
 }
 
 /// The seed check of a design that is about to be prepared (§25.3 step 4), run the same way as
-/// the checks of a revert. A check of a kind this machine cannot run fails.
-pub(super) fn run_seed_check(worktree: &Path, spec: &VerificationSpec) -> bool {
-    let kind = spec.checks.iter().find_map(|c| match c {
-        Check::SmokeCliCheck(s) if s.check_id == spec.seed_check && !s.command.argv.is_empty() => {
-            Some(UndoCheckKind::SmokeCli {
-                command: s.command.clone(),
-                stdin: s.stdin.clone(),
-                expect_exit: s.expect_exit,
-                stdout_contains: s.stdout_contains.clone(),
-                stdout_json_keys: s.stdout_json_keys.clone(),
-            })
-        }
+/// the checks of a revert, and the lines it printed last. A check of a kind this machine cannot
+/// run fails, and so does one that `cancel` ended.
+pub(super) fn run_seed_check(
+    worktree: &Path,
+    spec: &VerificationSpec,
+    cancel: &AtomicBool,
+) -> (bool, Vec<String>) {
+    let smoke = spec.checks.iter().find_map(|c| match c {
+        Check::SmokeCliCheck(s) if s.check_id == spec.seed_check => Some(s),
         _ => None,
     });
-    kind.is_some_and(|kind| {
-        let item = UndoCheckItem {
-            check_id: spec.seed_check.clone(),
-            is_full_only: false,
-            kind,
-        };
-        run_undo_check_item(worktree, &item, &AtomicBool::new(false)).unwrap_or(false)
-    })
+    let ran = smoke.and_then(|s| {
+        let out = run_undo_check_command(worktree, &s.command, s.stdin.as_deref(), Some(cancel))?;
+        Some((s, out))
+    });
+    let Some((s, out)) = ran else {
+        return (false, Vec::new());
+    };
+    let passed = smoke_passed(&out, s.expect_exit, &s.stdout_contains, &s.stdout_json_keys);
+    let printed = [&out.stdout_tail, &out.stderr_tail]
+        .into_iter()
+        .flat_map(|t| {
+            let text = String::from_utf8_lossy(t);
+            text.lines().map(str::to_owned).collect::<Vec<_>>()
+        })
+        .collect();
+    (passed, printed)
+}
+
+fn smoke_passed(
+    out: &UndoCommandOutput,
+    expect_exit: i64,
+    stdout_contains: &[String],
+    stdout_json_keys: &[String],
+) -> bool {
+    if out.exit_code != expect_exit {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    if stdout_contains.iter().any(|n| !text.contains(n.as_str())) {
+        return false;
+    }
+    if stdout_json_keys.is_empty() {
+        return true;
+    }
+    if out.stdout_truncated {
+        return false;
+    }
+    match serde_json::from_slice::<serde_json::Value>(&out.stdout) {
+        Ok(serde_json::Value::Object(map)) => stdout_json_keys
+            .iter()
+            .all(|k| map.contains_key(k.as_str())),
+        _ => false,
+    }
 }
 
 fn run_undo_check_item(
@@ -782,42 +820,13 @@ fn run_undo_check_item(
             stdout_contains,
             stdout_json_keys,
         } => {
-            let Some(out) = run_undo_check_command(worktree, command, stdin.as_deref(), cancel)
-            else {
-                return Ok(false);
-            };
-            if out.exit_code != *expect_exit {
-                return Ok(false);
-            }
-            if !stdout_contains.is_empty() {
-                let stdout_text = String::from_utf8_lossy(&out.stdout);
-                if stdout_contains
-                    .iter()
-                    .any(|needle| !stdout_text.contains(needle.as_str()))
-                {
-                    return Ok(false);
-                }
-            }
-            if !stdout_json_keys.is_empty() {
-                if out.stdout_truncated {
-                    return Ok(false);
-                }
-                let Ok(serde_json::Value::Object(map)) =
-                    serde_json::from_slice::<serde_json::Value>(&out.stdout)
-                else {
-                    return Ok(false);
-                };
-                if stdout_json_keys
-                    .iter()
-                    .any(|key| !map.contains_key(key.as_str()))
-                {
-                    return Ok(false);
-                }
-            }
-            Ok(true)
+            let out = run_undo_check_command(worktree, command, stdin.as_deref(), None);
+            Ok(out.is_some_and(|out| {
+                smoke_passed(&out, *expect_exit, stdout_contains, stdout_json_keys)
+            }))
         }
         UndoCheckKind::Guardrail { command } => {
-            let Some(out) = run_undo_check_command(worktree, command, None, cancel) else {
+            let Some(out) = run_undo_check_command(worktree, command, None, None) else {
                 return Ok(false);
             };
             Ok(out.exit_code == 0)

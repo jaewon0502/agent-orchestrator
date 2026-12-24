@@ -8,9 +8,11 @@
 
 mod brief;
 mod draft;
+mod prepare;
 mod prompt;
 
 pub(super) use brief::{BRIEF_MAX, goal_brief};
+use prepare::Preparation;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -20,11 +22,9 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use orch_contract::{
-    ActionKind, ApprovalMode, Blueprint, BlueprintRef, FolderInfo, GoalPhase, LandingTarget,
-    LimitPlan, LimitPreset, LimitSafety, MessageKey, MessageRef, Phase0Session, PlanPreview,
-    PrepareProgress, PrepareStep, ProofBundle, Scalar, StepStatus, Violation,
+    ApprovalMode, Blueprint, BlueprintRef, GoalPhase, LimitSafety, MessageKey, MessageRef,
+    Phase0Session, PlanPreview, ProofBundle, Scalar, Violation,
 };
-use orch_store::write::kv_set;
 use orch_store::{Connection, read, v4, work};
 use serde_json::json;
 
@@ -47,7 +47,6 @@ use crate::phase0::drive::{self, COUNTDOWN_S, DRAFT_TRIES, Drive, RouteGap, Rout
 use crate::phase0::folder::{self, FolderGuard};
 use crate::phase0::gate;
 use crate::phase0::proof::{ProofSelector, load_bundle};
-use crate::phase0::seed::{self, SeedError, SeedRequest, initial_steps, prepare_seed, set_step};
 use crate::phase0::session::{self, LaunchMode, SessionError};
 use crate::router::{Offering, same_model};
 use crate::state::StatePaths;
@@ -176,6 +175,7 @@ struct Task {
 pub(super) struct Planning {
     planner: Option<Box<dyn Planner>>,
     task: Option<Task>,
+    preparation: Option<Preparation>,
     connected: bool,
     /// When a goal may be tried again after a failure that was not its own.
     retry_at: BTreeMap<String, f64>,
@@ -214,6 +214,9 @@ impl Drop for Planning {
             task.cancel.store(true, Ordering::Relaxed);
             let _ = task.thread.join();
         }
+        if let Some(preparation) = self.preparation.take() {
+            preparation.join();
+        }
     }
 }
 
@@ -224,18 +227,26 @@ impl Planning {
     }
 
     pub(super) fn busy(&self) -> bool {
-        self.task.is_some()
+        self.task.is_some() || self.preparation.is_some()
     }
 
-    /// End the running call; [`Self::collect`] still joins it.
+    /// End the running call and the preparation; [`Self::collect`] still joins them.
     pub(super) fn cancel(&self) {
+        if let Some(preparation) = &self.preparation {
+            preparation.cancel();
+        }
         if let Some(task) = &self.task {
             task.cancel.store(true, Ordering::Relaxed);
         }
     }
 
-    /// Take the finished call's answer, if one finished.
+    /// Take the finished call's answer, if one finished, and what the preparation did.
     pub(super) fn collect(&mut self, conn: &mut Connection, cx: &Context<'_>) -> Result<bool> {
+        let prepared = prepare::collect(&mut self.preparation, conn, cx.clock.now())?;
+        Ok(self.collect_call(conn, cx)? || prepared)
+    }
+
+    fn collect_call(&mut self, conn: &mut Connection, cx: &Context<'_>) -> Result<bool> {
         if !self.task.as_ref().is_some_and(|t| t.thread.is_finished()) {
             // A call whose goal went away or changed is paid for nothing: end it.
             if let Some(task) = &self.task
@@ -436,8 +447,12 @@ impl Planning {
                     _ => self.call(conn, cx, goal, Step::Blueprint, now),
                 }
             }
-            GoalPhase::Preparing if self.waiting(&s.goal_id) => Ok(false),
-            GoalPhase::Preparing => prepare(conn, cx, goal, now),
+            GoalPhase::Preparing if self.preparation.is_some() => Ok(false),
+            GoalPhase::Preparing => {
+                let (started, changed) = Preparation::start(conn, cx, goal, now)?;
+                self.preparation = started;
+                Ok(changed)
+            }
             GoalPhase::Planning if s.failure.is_none() => {
                 self.call(conn, cx, goal, Step::Cards, now)
             }
@@ -1328,158 +1343,6 @@ fn confirm_in_time(
         }
         _ => Ok(false),
     }
-}
-
-/// Screen 2 (§25.3): the seed commit and the baseline check.
-fn prepare(conn: &mut Connection, cx: &Context<'_>, goal: &Goal, now: f64) -> Result<bool> {
-    let s = &goal.session;
-    // The next commit on main is made from the main this one, or an undo, leaves.
-    if cx.undoing || !work::get_committing(conn, Some(cx.repo))?.is_empty() {
-        return Ok(false);
-    }
-    let Some(bp) = goal.blueprint.as_ref().filter(|b| b.confirmed.is_some()) else {
-        return Ok(false);
-    };
-    let repo = work::get_repo(conn, cx.repo)?.ok_or(Error::Invalid("unknown repository"))?;
-    if !checkable(Path::new(&repo.source_path), &s.folder) {
-        return refuse_unchecked(conn, &s.goal_id, now);
-    }
-    let request = SeedRequest {
-        repo_id: cx.repo,
-        // A plain folder became a repository when the person chose `git_init` (§25.1).
-        source_kind: match s.folder.kind {
-            orch_contract::FolderKind::Plain => orch_contract::FolderKind::Git,
-            kind => kind,
-        },
-        source_repo: Path::new(&repo.source_path),
-        canonical_repo: Path::new(&repo.canonical_path),
-        default_branch: &repo.default_branch,
-        blueprint: bp,
-        languages: &s.folder.languages,
-        manifests: &s.folder.manifests,
-        guard: cx.guard,
-    };
-    let spec = &bp.contracts.verification;
-    let started = Instant::now();
-    let progress = match prepare_seed(conn, &request, now, |dir| {
-        Ok(super::undo::run_seed_check(dir, spec))
-    }) {
-        Ok(outcome) => {
-            let took = started.elapsed().as_secs_f64();
-            estimate::record(conn, "prepare", None, None, took, now);
-            let progress = finished(outcome.progress);
-            let key = format!("repo:{}:full_test", cx.repo);
-            if read::kv_get(conn, &key)?.is_none() {
-                let full = json!({
-                    "runner": "pytest",
-                    "argv": ["pytest"],
-                    "expect": {"tests_min": 1, "failed": 0, "skipped": 0},
-                });
-                orch_store::write(conn, |tx| kv_set(tx, &key, &full, now))?;
-            }
-            session::update_prepare(conn, &s.goal_id, &progress, None, now).map_err(refused)?;
-            return Ok(true);
-        }
-        Err(SeedError::Store(e)) => return Err(Error::Store(e)),
-        Err(SeedError::BaselineFailed(progress)) => *progress,
-        Err(error) => {
-            let step = match error {
-                SeedError::InvalidSkeletonPath(_) => PrepareStep::SeedTree,
-                _ => PrepareStep::Canonical,
-            };
-            let mut steps = initial_steps();
-            set_step(&mut steps, step, StepStatus::Failed);
-            PrepareProgress {
-                steps,
-                failed_detail: None,
-                log_tail: Vec::new(),
-                skipped_detail: None,
-            }
-        }
-    };
-    session::update_prepare(
-        conn,
-        &s.goal_id,
-        &progress,
-        Some(&drive::prepare_menu()),
-        now,
-    )
-    .map_err(refused)?;
-    Ok(true)
-}
-
-/// Entries of a folder looked at for a Python file.
-const PYTHON_SEARCH: usize = 20_000;
-
-/// The checks run Python with pytest only. A folder that holds code of other languages and no
-/// Python, in its manifests or its files, has nothing they could show to work. The person's
-/// folder is read: the canonical main is made from it later.
-fn checkable(source: &Path, folder: &FolderInfo) -> bool {
-    // A shell script helps a project of any language: alone it names none.
-    if folder.languages.iter().all(|l| l == "shell")
-        || folder.languages.iter().any(|l| l == "python")
-    {
-        return true;
-    }
-    let mut left = PYTHON_SEARCH;
-    let mut dirs = vec![source.to_path_buf()];
-    while let Some(dir) = dirs.pop() {
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            if left == 0 {
-                // Too large to say there is none.
-                return true;
-            }
-            left -= 1;
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            // A link is neither: what it points to may lie outside the folder.
-            let Ok(kind) = entry.file_type() else {
-                continue;
-            };
-            if kind.is_file() && name.ends_with(".py") {
-                return true;
-            }
-            let other = matches!(&*name, "node_modules" | "vendor" | "target");
-            if kind.is_dir() && !name.starts_with('.') && !other {
-                dirs.push(entry.path());
-            }
-        }
-    }
-    false
-}
-
-/// Stop screen 2 before anything is made. Trying the same preparation again cannot help.
-fn refuse_unchecked(conn: &mut Connection, goal_id: &str, now: f64) -> Result<bool> {
-    let mut steps = initial_steps();
-    set_step(&mut steps, PrepareStep::Baseline, StepStatus::Failed);
-    let progress = PrepareProgress {
-        steps,
-        failed_detail: Some(MessageRef {
-            key: MessageKey::PrepareDetailCheckFailed,
-            args: BTreeMap::from([("check_id".to_owned(), Scalar::Str("python-pytest".into()))]),
-            text_args: BTreeMap::new(),
-        }),
-        log_tail: Vec::new(),
-        skipped_detail: None,
-    };
-    let mut menu = drive::prepare_menu();
-    menu.actions
-        .retain(|a| a.action != Some(ActionKind::PrepareFixAuto));
-    session::update_prepare(conn, goal_id, &progress, Some(&menu), now).map_err(refused)?;
-    Ok(true)
-}
-
-/// A seed that was made leaves no step open: what it did not need was skipped.
-fn finished(mut progress: PrepareProgress) -> PrepareProgress {
-    for (_, status) in &mut progress.steps {
-        if matches!(status, StepStatus::Pending | StepStatus::Running) {
-            *status = StepStatus::Skipped;
-        }
-    }
-    progress
 }
 
 /// Launch when the countdown of screen 3 ran out (§25.4).

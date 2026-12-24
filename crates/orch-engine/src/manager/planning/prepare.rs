@@ -1,0 +1,358 @@
+//! Screen 2 (DESIGN.md §25.3): the preparation of a confirmed design. Its git work and the
+//! baseline check run on a thread of their own, so that the screen shows each step as it is
+//! done and the manager goes on answering people. The manager's thread stores what came of it.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread::JoinHandle;
+
+use orch_contract::{
+    ActionKind, Blueprint, DisplayText, FolderInfo, FolderKind, MessageKey, MessageRef,
+    PrepareProgress, PrepareStep, Scalar, StepStatus, TextOrigin,
+};
+use orch_store::work::RepoRow;
+use orch_store::write::kv_set;
+use orch_store::{Connection, read, v4, work};
+use serde_json::json;
+
+use super::{Context, Goal, refused};
+use crate::manager::engine::{Error, Result};
+use crate::manager::undo::run_seed_check;
+use crate::phase0::drive;
+use crate::phase0::folder::FolderGuard;
+use crate::phase0::seed::{
+    SeedError, SeedOutcome, SeedRequest, initial_steps, prepare_seed, set_step,
+};
+use crate::phase0::session;
+use crate::redact::redact;
+
+type Steps = Vec<(PrepareStep, StepStatus)>;
+
+/// Lines of the failed check shown with the menu.
+const LOG_LINES: usize = 20;
+
+/// The preparation in progress.
+pub(super) struct Preparation {
+    goal_id: String,
+    seed_check: String,
+    /// The steps, whenever one changed.
+    news: Receiver<Steps>,
+    steps: Steps,
+    cancel: Arc<AtomicBool>,
+    thread: JoinHandle<Ended>,
+}
+
+struct Ended {
+    result: std::result::Result<SeedOutcome, SeedError>,
+    /// What the baseline check printed last.
+    log: Vec<String>,
+}
+
+struct Job {
+    repo: RepoRow,
+    blueprint: Blueprint,
+    folder: FolderInfo,
+    guard: FolderGuard,
+    now: f64,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Job {
+    fn run(&self, news: &Sender<Steps>) -> Ended {
+        let request = SeedRequest {
+            repo_id: &self.repo.id,
+            // A plain folder became a repository when the person chose `git_init` (§25.1).
+            source_kind: match self.folder.kind {
+                FolderKind::Plain => FolderKind::Git,
+                kind => kind,
+            },
+            source_repo: Path::new(&self.repo.source_path),
+            canonical_repo: Path::new(&self.repo.canonical_path),
+            default_branch: &self.repo.default_branch,
+            blueprint: &self.blueprint,
+            languages: &self.folder.languages,
+            manifests: &self.folder.manifests,
+            guard: &self.guard,
+        };
+        let spec = &self.blueprint.contracts.verification;
+        let mut log = Vec::new();
+        let result = prepare_seed(
+            &request,
+            self.now,
+            |dir| {
+                let (passed, printed) = run_seed_check(dir, spec, &self.cancel);
+                log = printed;
+                Ok(passed)
+            },
+            |steps| {
+                let _ = news.send(steps.to_vec());
+                !self.cancel.load(Ordering::Relaxed)
+            },
+        );
+        Ended { result, log }
+    }
+}
+
+impl Preparation {
+    /// Start the preparation of `goal`, or refuse it before anything is made. `None` when it
+    /// has to wait, and after a refusal, which is stored.
+    pub(super) fn start(
+        conn: &mut Connection,
+        cx: &Context<'_>,
+        goal: &Goal,
+        now: f64,
+    ) -> Result<(Option<Self>, bool)> {
+        let s = &goal.session;
+        // The next commit on main is made from the main this one leaves.
+        if !work::get_committing(conn, Some(cx.repo))?.is_empty() {
+            return Ok((None, false));
+        }
+        let Some(bp) = goal.blueprint.as_ref().filter(|b| b.confirmed.is_some()) else {
+            return Ok((None, false));
+        };
+        let repo = work::get_repo(conn, cx.repo)?.ok_or(Error::Invalid("unknown repository"))?;
+        if !checkable(Path::new(&repo.source_path), &s.folder) {
+            refuse_unchecked(conn, &s.goal_id, now)?;
+            return Ok((None, true));
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let job = Job {
+            repo,
+            blueprint: bp.clone(),
+            folder: s.folder.clone(),
+            guard: cx.guard.clone(),
+            now,
+            cancel: Arc::clone(&cancel),
+        };
+        let (tell, news) = mpsc::channel();
+        let thread = std::thread::Builder::new()
+            .name("orch-prepare".to_owned())
+            .spawn(move || job.run(&tell))
+            .map_err(|_| Error::Invalid("cannot start the preparation thread"))?;
+        let started = Self {
+            goal_id: s.goal_id.clone(),
+            seed_check: bp.contracts.verification.seed_check.clone(),
+            news,
+            steps: initial_steps(),
+            cancel,
+            thread,
+        };
+        Ok((Some(started), true))
+    }
+
+    /// End it; [`collect`] still joins it.
+    pub(super) fn cancel(&self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+
+    pub(super) fn join(self) {
+        self.cancel();
+        let _ = self.thread.join();
+    }
+
+    /// The new steps, if any. The last ones wait for the end, which stores all of it.
+    fn news(&mut self) -> Option<PrepareProgress> {
+        self.steps = self.news.try_iter().last()?;
+        let open = |s: &StepStatus| matches!(s, StepStatus::Pending | StepStatus::Running);
+        self.steps
+            .iter()
+            .any(|(_, s)| open(s))
+            .then(|| PrepareProgress {
+                steps: self.steps.clone(),
+                failed_detail: None,
+                log_tail: Vec::new(),
+            })
+    }
+
+    /// Store what came of it.
+    fn finish(mut self, conn: &mut Connection, now: f64) -> Result<()> {
+        let _ = self.news();
+        let Ended { result, log } = self
+            .thread
+            .join()
+            .map_err(|_| Error::Invalid("the preparation thread failed"))?;
+        let error = match result {
+            Ok(outcome) => {
+                orch_store::write(conn, |tx| {
+                    v4::upsert_repo_profile(tx, &outcome.profile)?;
+                    let key = format!("repo:{}:full_test", outcome.profile.repo_id);
+                    if read::kv_get(tx, &key)?.is_none() {
+                        let full = json!({
+                            "runner": "pytest",
+                            "argv": ["pytest"],
+                            "expect": {"tests_min": 1, "failed": 0, "skipped": 0},
+                        });
+                        kv_set(tx, &key, &full, now)?;
+                    }
+                    Ok(())
+                })?;
+                let progress = finished(outcome.progress);
+                session::update_prepare(conn, &self.goal_id, &progress, None, now)
+                    .map_err(refused)?;
+                return Ok(());
+            }
+            // Nothing of it counts: the next step of the goal starts it again.
+            Err(SeedError::Stopped | SeedError::Moved) => return Ok(()),
+            Err(_) if self.cancel.load(Ordering::Relaxed) => return Ok(()),
+            Err(error) => error,
+        };
+        let running = |(_, status): &&(PrepareStep, StepStatus)| *status == StepStatus::Running;
+        let step = self
+            .steps
+            .iter()
+            .find(running)
+            .map_or(PrepareStep::Canonical, |(step, _)| *step);
+        set_step(&mut self.steps, step, StepStatus::Failed);
+        let (detail, log_tail) = cause(&error, &self.seed_check, &log);
+        let progress = PrepareProgress {
+            steps: self.steps,
+            failed_detail: Some(detail),
+            log_tail,
+        };
+        let menu = drive::prepare_menu();
+        session::update_prepare(conn, &self.goal_id, &progress, Some(&menu), now)
+            .map_err(refused)?;
+        Ok(())
+    }
+}
+
+/// Show the steps of the running preparation, and store what came of one that ended. One whose
+/// goal went on without it is dropped.
+pub(super) fn collect(
+    slot: &mut Option<Preparation>,
+    conn: &mut Connection,
+    now: f64,
+) -> Result<bool> {
+    let Some(task) = slot else {
+        return Ok(false);
+    };
+    let wanted = v4::get_goal_v4_meta(conn, &task.goal_id)?.is_some_and(|m| m.phase == "preparing");
+    if !wanted {
+        task.cancel();
+    }
+    if !task.thread.is_finished() {
+        let news = task.news().filter(|_| !task.cancel.load(Ordering::Relaxed));
+        if let Some(progress) = &news {
+            session::update_prepare(conn, &task.goal_id, progress, None, now).map_err(refused)?;
+        }
+        return Ok(news.is_some());
+    }
+    if let Some(task) = slot.take() {
+        if wanted {
+            task.finish(conn, now)?;
+        } else {
+            task.join();
+        }
+    }
+    Ok(true)
+}
+
+/// Why a step failed, and what is shown below that.
+fn cause(error: &SeedError, seed_check: &str, log: &[String]) -> (MessageRef, Vec<DisplayText>) {
+    let mut detail = MessageRef {
+        key: MessageKey::PrepareDetailGitError,
+        args: BTreeMap::new(),
+        text_args: BTreeMap::new(),
+    };
+    let text = match error {
+        SeedError::BaselineFailed => {
+            detail.key = MessageKey::PrepareDetailCheckFailed;
+            detail
+                .args
+                .insert("check_id".to_owned(), Scalar::Str(seed_check.to_owned()));
+            let last = &log[log.len().saturating_sub(LOG_LINES)..];
+            return (
+                detail,
+                last.iter()
+                    .map(|line| DisplayText::new(redact(line), TextOrigin::Worker))
+                    .collect(),
+            );
+        }
+        SeedError::InvalidSkeletonPath(path) => {
+            detail.key = MessageKey::PrepareDetailPathRule;
+            let path = DisplayText::new(path.as_str(), TextOrigin::Model);
+            detail.text_args.insert("path".to_owned(), path);
+            return (detail, Vec::new());
+        }
+        SeedError::Invalid(what) | SeedError::GitFailed(what) => (*what).to_owned(),
+        SeedError::Io(e) => e.to_string(),
+        SeedError::Moved | SeedError::Stopped => return (detail, Vec::new()),
+    };
+    (detail, vec![DisplayText::new(text, TextOrigin::Engine)])
+}
+
+/// Entries of a folder looked at for a Python file.
+const PYTHON_SEARCH: usize = 20_000;
+
+/// The checks run Python with pytest only. A folder that holds code of other languages and no
+/// Python, in its manifests or its files, has nothing they could show to work. The person's
+/// folder is read: the canonical main is made from it later.
+fn checkable(source: &Path, folder: &FolderInfo) -> bool {
+    // A shell script helps a project of any language: alone it names none.
+    if folder.languages.iter().all(|l| l == "shell")
+        || folder.languages.iter().any(|l| l == "python")
+    {
+        return true;
+    }
+    let mut left = PYTHON_SEARCH;
+    let mut dirs = vec![source.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if left == 0 {
+                // Too large to say there is none.
+                return true;
+            }
+            left -= 1;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            // A link is neither: what it points to may lie outside the folder.
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_file() && name.ends_with(".py") {
+                return true;
+            }
+            let other = matches!(&*name, "node_modules" | "vendor" | "target");
+            if kind.is_dir() && !name.starts_with('.') && !other {
+                dirs.push(entry.path());
+            }
+        }
+    }
+    false
+}
+
+/// Stop screen 2 before anything is made. Trying the same preparation again cannot help.
+fn refuse_unchecked(conn: &mut Connection, goal_id: &str, now: f64) -> Result<()> {
+    let mut steps = initial_steps();
+    set_step(&mut steps, PrepareStep::Baseline, StepStatus::Failed);
+    let progress = PrepareProgress {
+        steps,
+        failed_detail: Some(MessageRef {
+            key: MessageKey::PrepareDetailCheckFailed,
+            args: BTreeMap::from([("check_id".to_owned(), Scalar::Str("python-pytest".into()))]),
+            text_args: BTreeMap::new(),
+        }),
+        log_tail: Vec::new(),
+    };
+    let mut menu = drive::prepare_menu();
+    menu.actions
+        .retain(|a| a.action != Some(ActionKind::PrepareFixAuto));
+    session::update_prepare(conn, goal_id, &progress, Some(&menu), now).map_err(refused)?;
+    Ok(())
+}
+
+/// A seed that was made leaves no step open: what it did not need was skipped.
+fn finished(mut progress: PrepareProgress) -> PrepareProgress {
+    for (_, status) in &mut progress.steps {
+        if matches!(status, StepStatus::Pending | StepStatus::Running) {
+            *status = StepStatus::Skipped;
+        }
+    }
+    progress
+}

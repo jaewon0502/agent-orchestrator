@@ -6,7 +6,8 @@ use std::sync::Mutex;
 use orch_contract::ids::Kind;
 use orch_contract::{
     ActionKind, ActionParams, ActionRequest, ActionResponse, ActionResult, ActionStatus,
-    AnswerChoice, Expect, FolderInfo, LandingTarget, Milestone, TodoKind,
+    AnswerChoice, Expect, FolderInfo, LandingTarget, MessageKey, Milestone, PrepareStep, Scalar,
+    StepStatus, TodoKind,
 };
 
 use super::*;
@@ -179,7 +180,12 @@ impl Room {
     }
 
     fn python_exits(&self, code: i32) -> Test {
-        install(&self.python, &format!("#!/bin/sh\nexit {code}\n"));
+        self.python(&format!("exit {code}"))
+    }
+
+    fn python(&self, script: &str) -> Test {
+        fs::write(&self.python, format!("#!/bin/sh\n{script}\n"))?;
+        fs::set_permissions(&self.python, fs::Permissions::from_mode(0o755))?;
         Ok(())
     }
 
@@ -1198,12 +1204,30 @@ fn a_failed_baseline_offers_the_repair_which_makes_a_new_design() -> Test {
     let mut room = Room::new(ApprovalMode::ReviewImportant)?;
     let script = Script::new(&[NO_QUESTIONS, &design("Notes")]);
     run_until_settled(&room, &script);
-    room.python_exits(1)?;
+    room.python("echo 'no such module' >&2; exit 1")?;
     room.confirm();
     run_until_settled(&room, &script);
     let s = room.goal().session;
     assert_eq!(s.phase, GoalPhase::PrepFailed);
     assert_eq!(s.failure.map(|f| f.menu), Some("prepare".to_owned()));
+    let shown = s.prepare.ok_or("no steps")?;
+    assert!(
+        shown
+            .steps
+            .contains(&(PrepareStep::Canonical, StepStatus::Ok))
+    );
+    assert!(
+        shown
+            .steps
+            .contains(&(PrepareStep::Baseline, StepStatus::Failed))
+    );
+    let why = shown.failed_detail.ok_or("no cause")?;
+    assert_eq!(why.key, MessageKey::PrepareDetailCheckFailed);
+    assert!(why.args.contains_key("check_id"));
+    assert_eq!(
+        shown.log_tail.last().map(|l| l.text()),
+        Some("no such module")
+    );
     assert_eq!(room.rows(), [TodoKind::PrepFailed]);
 
     let (id, now) = (room.goal.clone(), room.clock.now());
@@ -1217,6 +1241,98 @@ fn a_failed_baseline_offers_the_repair_which_makes_a_new_design() -> Test {
     assert_eq!(bp.summary.headline.text, "Notes, repaired");
     let last = script.asked().pop().ok_or("not asked")?;
     assert!(last.contains("\"baseline\""), "{last}");
+    Ok(())
+}
+
+#[test]
+fn a_git_failure_shows_the_step_it_stopped_and_its_cause() -> Test {
+    let mut room = Room::new(ApprovalMode::ReviewImportant)?.over_a_repository()?;
+    let script = Script::new(&[NO_QUESTIONS, &design("Notes")]);
+    run_until_settled(&room, &script);
+    room.db
+        .execute("UPDATE repos SET default_branch = 'gone'", [])?;
+    room.confirm();
+    run_until_settled(&room, &script);
+    let s = room.goal().session;
+    assert_eq!(s.phase, GoalPhase::PrepFailed);
+    let shown = s.prepare.ok_or("no steps")?;
+    assert_eq!(shown.steps[0], (PrepareStep::Canonical, StepStatus::Failed));
+    assert_eq!(shown.steps[1], (PrepareStep::SeedTree, StepStatus::Pending));
+    let why = shown.failed_detail.ok_or("no cause")?;
+    assert_eq!(why.key, MessageKey::PrepareDetailGitError);
+    let log = shown.log_tail.first().ok_or("no log")?;
+    assert!(log.text().contains("fetch"), "{}", log.text());
+    Ok(())
+}
+
+/// Step until `done`, while the manager's thread stays free.
+fn step_until(resident: &mut Resident<'_, Nothing>, done: impl Fn() -> bool) {
+    for _ in 0..5_000 {
+        resident.step(&mut Nothing::default()).unwrap();
+        if done() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    panic!("it never came");
+}
+
+fn status_of(room: &Room, step: PrepareStep) -> Option<StepStatus> {
+    let steps = room.goal().session.prepare?.steps;
+    steps.iter().find(|(s, _)| *s == step).map(|(_, st)| *st)
+}
+
+#[test]
+fn the_steps_show_while_the_preparation_runs() -> Test {
+    let mut room = Room::new(ApprovalMode::ReviewImportant)?;
+    let script = Script::new(&[NO_QUESTIONS, &design("Notes"), &cards()]);
+    run_until_settled(&room, &script);
+    let go = room.python.with_file_name("go");
+    room.python(&format!(
+        "while [ ! -e '{}' ]; do sleep 0.02; done",
+        go.display()
+    ))?;
+    room.confirm();
+    let mut measure = || None;
+    let mut resident = open(&room, &mut measure, &script);
+    step_until(&mut resident, || {
+        status_of(&room, PrepareStep::Baseline) == Some(StepStatus::Running)
+    });
+    assert_eq!(room.phase(), GoalPhase::Preparing);
+    let tree = status_of(&room, PrepareStep::SeedTree);
+    assert_eq!(tree, Some(StepStatus::Ok));
+    let commit = status_of(&room, PrepareStep::SeedCommit);
+    assert_eq!(commit, Some(StepStatus::Pending));
+    fs::write(&go, "")?;
+    settle(&mut resident);
+    assert_eq!(room.phase(), GoalPhase::Launching);
+    Ok(())
+}
+
+#[test]
+fn a_stop_ends_the_check_and_the_next_manager_prepares_again() -> Test {
+    let mut room = Room::new(ApprovalMode::ReviewImportant)?;
+    let script = Script::new(&[NO_QUESTIONS, &design("Notes"), &cards()]);
+    run_until_settled(&room, &script);
+    room.python("sleep 100")?;
+    room.confirm();
+    {
+        let mut measure = || None;
+        let mut resident = open(&room, &mut measure, &script);
+        step_until(&mut resident, || {
+            status_of(&room, PrepareStep::Baseline) == Some(StepStatus::Running)
+        });
+        let started = Instant::now();
+        resident.request_stop();
+        while resident.step(&mut Nothing::default())? != Tick::Stopped {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(started.elapsed() < Duration::from_secs(50));
+    }
+    assert_eq!(room.phase(), GoalPhase::Preparing);
+    room.python_exits(0)?;
+    run_until_settled(&room, &script);
+    assert_eq!(room.phase(), GoalPhase::Launching);
     Ok(())
 }
 

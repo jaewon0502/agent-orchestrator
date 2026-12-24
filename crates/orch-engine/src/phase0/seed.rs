@@ -13,11 +13,10 @@ use std::fs;
 use std::path::Path;
 
 use orch_contract::{
-    ArtifactForm, Blueprint, DisplayText, FolderKind, MessageKey, MessageRef, PrepareProgress,
-    PrepareStep, SkeletonKind, StepStatus, TextOrigin,
+    ArtifactForm, Blueprint, FolderKind, MessageKey, MessageRef, PrepareProgress, PrepareStep,
+    SkeletonKind, StepStatus,
 };
-use orch_store::v4::{self, RepoProfileRow};
-use orch_store::{Connection, StoreError};
+use orch_store::v4::RepoProfileRow;
 
 use super::folder::{self, FolderGuard};
 use super::git::{self, Limits, Opts, PLUMBING, WHOLE_REPO};
@@ -51,7 +50,8 @@ pub struct SeedOutcome {
     /// The commit canonical `main` is at: the Seed, or the person's own in an existing
     /// repository.
     pub seed_sha: String,
-    pub profile_hash: String,
+    /// What orch knows of the repository. The caller stores it.
+    pub profile: RepoProfileRow,
     pub landed_empty_folder: bool,
     pub progress: PrepareProgress,
 }
@@ -61,16 +61,13 @@ pub struct SeedOutcome {
 pub enum SeedError {
     Invalid(&'static str),
     InvalidSkeletonPath(String),
-    BaselineFailed(Box<PrepareProgress>),
+    BaselineFailed,
     GitFailed(&'static str),
-    Store(StoreError),
+    /// A merge moved canonical `main` meanwhile. The same preparation starts again from there.
+    Moved,
+    /// The caller ended it.
+    Stopped,
     Io(std::io::Error),
-}
-
-impl From<StoreError> for SeedError {
-    fn from(err: StoreError) -> Self {
-        Self::Store(err)
-    }
 }
 
 impl From<std::io::Error> for SeedError {
@@ -96,26 +93,39 @@ pub(crate) fn set_step(
     }
 }
 
-/// Execute Screen 2 deterministic preparation (DESIGN.md §25.3) with an optional `baseline_check`
-/// hook invoked on the prepared Seed worktree before committing to canonical `main`.
+/// The steps so far, told to whoever shows them after each change.
+struct Progress<R> {
+    steps: Vec<(PrepareStep, StepStatus)>,
+    report: R,
+}
+
+impl<R: FnMut(&[(PrepareStep, StepStatus)]) -> bool> Progress<R> {
+    fn set(&mut self, step: PrepareStep, status: StepStatus) -> Result<(), SeedError> {
+        set_step(&mut self.steps, step, status);
+        if (self.report)(&self.steps) {
+            Ok(())
+        } else {
+            Err(SeedError::Stopped)
+        }
+    }
+}
+
+/// Execute Screen 2 deterministic preparation (DESIGN.md §25.3): the git work, without the
+/// database, so that it can run beside the manager. `baseline_check` runs on the prepared Seed
+/// worktree before canonical `main` moves. `report` gets the steps whenever one changed, and
+/// ends the preparation with `false`. When a step fails it is the one last reported as running.
 ///
 /// # Errors
 /// Returns [`SeedError`] on invalid inputs/paths, baseline check failure, git failure, I/O error,
-/// or SQLite error.
-pub fn prepare_seed<F>(
-    conn: &mut Connection,
+/// or when `report` ended it.
+pub fn prepare_seed(
     req: &SeedRequest<'_>,
     now: f64,
-    mut baseline_check: F,
-) -> Result<SeedOutcome, SeedError>
-where
-    F: FnMut(&Path) -> Result<bool, SeedError>,
-{
+    mut baseline_check: impl FnMut(&Path) -> Result<bool, SeedError>,
+    report: impl FnMut(&[(PrepareStep, StepStatus)]) -> bool,
+) -> Result<SeedOutcome, SeedError> {
     if !now.is_finite() {
         return Err(SeedError::Invalid("now must be finite"));
-    }
-    if orch_store::user_version(conn)? < 4 {
-        return Err(SeedError::Invalid("seed requires schema version 4"));
     }
     if req.repo_id.trim().is_empty() || req.default_branch.trim().is_empty() {
         return Err(SeedError::Invalid("invalid repo_id or default_branch"));
@@ -129,10 +139,13 @@ where
         ));
     }
 
-    let mut steps = initial_steps();
+    let mut progress = Progress {
+        steps: initial_steps(),
+        report,
+    };
 
     // 1. Canonical bare repository setup.
-    set_step(&mut steps, PrepareStep::Canonical, StepStatus::Running);
+    progress.set(PrepareStep::Canonical, StepStatus::Running)?;
     if !req.canonical_repo.exists() {
         fs::create_dir_all(req.canonical_repo)?;
     }
@@ -177,14 +190,14 @@ where
         )?;
     }
     let initial_main = rev_parse_commit(req.canonical_repo, "refs/heads/main");
-    set_step(&mut steps, PrepareStep::Canonical, StepStatus::Ok);
+    progress.set(PrepareStep::Canonical, StepStatus::Ok)?;
 
     // 2. Materialize deterministic Seed tree in an isolated scratch repo and freeze the intended
     //    commit BEFORE running any baseline callback so check side effects can never enter Seed.
     //    An existing repository gets no Seed: its own main is checked as it is, and what orch
     //    knows of it stays in the RepoProfile row.
     let seeds = req.source_kind == FolderKind::Empty;
-    set_step(&mut steps, PrepareStep::SeedTree, StepStatus::Running);
+    progress.set(PrepareStep::SeedTree, StepStatus::Running)?;
     let tmp = tempfile::tempdir()?;
     let scratch = tmp.path().join("seed");
     fs::create_dir_all(&scratch)?;
@@ -268,14 +281,14 @@ where
     } else {
         StepStatus::Skipped
     };
-    set_step(&mut steps, PrepareStep::SeedTree, seeded);
+    progress.set(PrepareStep::SeedTree, seeded)?;
 
     // 3. Environment preparation (local deterministic hook; skipped when no install step).
-    set_step(&mut steps, PrepareStep::Environment, StepStatus::Skipped);
+    progress.set(PrepareStep::Environment, StepStatus::Skipped)?;
 
     // 4. Baseline deterministic check (e.g. smoke_seed) runs on a separate checkout of the frozen
     //    Seed commit so report files or accidental edits during checks never leak into canonical.
-    set_step(&mut steps, PrepareStep::Baseline, StepStatus::Running);
+    progress.set(PrepareStep::Baseline, StepStatus::Running)?;
     let check_dir = tmp.path().join("baseline_check");
     let scratch_str = scratch
         .to_str()
@@ -303,21 +316,12 @@ where
         ));
     }
     if !baseline_check(&check_dir)? {
-        set_step(&mut steps, PrepareStep::Baseline, StepStatus::Failed);
-        return Err(SeedError::BaselineFailed(Box::new(PrepareProgress {
-            steps,
-            failed_detail: None,
-            log_tail: vec![DisplayText::new(
-                "baseline check failed",
-                TextOrigin::Engine,
-            )],
-            skipped_detail: None,
-        })));
+        return Err(SeedError::BaselineFailed);
     }
-    set_step(&mut steps, PrepareStep::Baseline, StepStatus::Ok);
+    progress.set(PrepareStep::Baseline, StepStatus::Ok)?;
 
-    // 5. CAS-advance canonical refs/heads/main to the frozen Seed commit, then persist RepoProfile.
-    set_step(&mut steps, PrepareStep::SeedCommit, StepStatus::Running);
+    // 5. CAS-advance canonical refs/heads/main to the frozen Seed commit, then make its RepoProfile.
+    progress.set(PrepareStep::SeedCommit, StepStatus::Running)?;
     let seed_sha = if let Some(sha) = candidate_seed_sha {
         if run_git(
             req.canonical_repo,
@@ -346,24 +350,35 @@ where
         )
         .is_none()
         {
-            return Err(SeedError::GitFailed("canonical main update-ref failed"));
+            let main = rev_parse_commit(req.canonical_repo, "refs/heads/main");
+            return Err(if main == initial_main {
+                SeedError::GitFailed("canonical main update-ref failed")
+            } else {
+                SeedError::Moved
+            });
         }
         sha
     } else {
         initial_main.ok_or(SeedError::GitFailed("canonical main missing"))?
     };
 
-    let profile_row = build_repo_profile_row(req, now)?;
-    let profile_hash = profile_row.hash.clone();
-    orch_store::write(conn, |tx| v4::upsert_repo_profile(tx, &profile_row))?;
-    set_step(&mut steps, PrepareStep::SeedCommit, seeded);
+    let profile = build_repo_profile_row(req, now)?;
+    progress.set(PrepareStep::SeedCommit, seeded)?;
 
     // 6. Land into empty source folder only if it is STILL empty (DESIGN.md §25.3 step 6). One
     //    that filled up meanwhile is left as it is, and the person is told: landing goes there.
+    //    One that already has the Seed got it from a preparation nobody stored the end of.
     let mut not_empty = None;
     let landed_empty_folder = if req.source_kind == FolderKind::Empty {
-        if dir_is_empty(req.source_repo)? {
-            set_step(&mut steps, PrepareStep::FolderLand, StepStatus::Running);
+        let landed_before =
+            rev_parse_commit(req.source_repo, "refs/heads/main").is_some_and(|sha| {
+                matches!(is_ancestor(req.canonical_repo, &sha, &seed_sha), Ok(true))
+            });
+        if landed_before {
+            progress.set(PrepareStep::FolderLand, StepStatus::Ok)?;
+            true
+        } else if dir_is_empty(req.source_repo)? {
+            progress.set(PrepareStep::FolderLand, StepStatus::Running)?;
             let canonical_str = req
                 .canonical_repo
                 .to_str()
@@ -399,10 +414,10 @@ where
             {
                 return Err(SeedError::GitFailed("land seed into empty folder failed"));
             }
-            set_step(&mut steps, PrepareStep::FolderLand, StepStatus::Ok);
+            progress.set(PrepareStep::FolderLand, StepStatus::Ok)?;
             true
         } else {
-            set_step(&mut steps, PrepareStep::FolderLand, StepStatus::Skipped);
+            progress.set(PrepareStep::FolderLand, StepStatus::Skipped)?;
             not_empty = Some(MessageRef {
                 key: MessageKey::PrepareDetailFolderNotEmpty,
                 args: BTreeMap::new(),
@@ -411,16 +426,16 @@ where
             false
         }
     } else {
-        set_step(&mut steps, PrepareStep::FolderLand, StepStatus::Skipped);
+        progress.set(PrepareStep::FolderLand, StepStatus::Skipped)?;
         false
     };
 
     Ok(SeedOutcome {
         seed_sha,
-        profile_hash,
+        profile,
         landed_empty_folder,
         progress: PrepareProgress {
-            steps,
+            steps: progress.steps,
             failed_detail: not_empty,
             log_tail: Vec::new(),
             skipped_detail: None,
@@ -769,7 +784,8 @@ fn run_git(dir: &Path, read_only: bool, limits: Limits, args: &[&str]) -> Option
 #[cfg(test)]
 mod tests {
     use super::*;
-    use orch_contract::SkeletonEntry;
+    use orch_contract::{DisplayText, SkeletonEntry, TextOrigin};
+    use orch_store::{Connection, v4};
 
     /// A guard with no orch roots, for tests about something else.
     static OPEN_GUARD: FolderGuard = FolderGuard {
@@ -790,6 +806,18 @@ mod tests {
             }
         }
         panic!("no blueprint in s1_web.json");
+    }
+
+    /// [`super::prepare_seed`] with its profile stored, as the manager does.
+    fn prepare_seed(
+        conn: &mut Connection,
+        req: &SeedRequest<'_>,
+        now: f64,
+        check: impl FnMut(&Path) -> Result<bool, SeedError>,
+    ) -> Result<SeedOutcome, SeedError> {
+        let out = super::prepare_seed(req, now, check, |_| true)?;
+        orch_store::write(conn, |tx| v4::upsert_repo_profile(tx, &out.profile)).unwrap();
+        Ok(out)
     }
 
     fn setup_db(source: &Path, canonical: &Path) -> (tempfile::TempDir, Connection) {
@@ -974,7 +1002,7 @@ mod tests {
 
         // RepoProfile persisted in schema 4 repo_profiles.
         let stored = v4::get_repo_profile(&conn, "R1").unwrap().unwrap();
-        assert_eq!(stored.hash, out.profile_hash);
+        assert_eq!(stored.hash, out.profile.hash);
         assert_eq!(stored.languages, vec!["python"]);
     }
 
@@ -1014,7 +1042,7 @@ mod tests {
         let stored = v4::get_repo_profile(&conn, "R1").unwrap().unwrap();
         assert_eq!(
             (stored.source_kind.as_str(), stored.hash),
-            ("git", out.profile_hash)
+            ("git", out.profile.hash)
         );
     }
 
@@ -1089,7 +1117,7 @@ mod tests {
         };
         assert!(matches!(
             prepare_seed(&mut conn, &ok_req, NOW, |_| Ok(false)),
-            Err(SeedError::BaselineFailed(_))
+            Err(SeedError::BaselineFailed)
         ));
         assert!(rev_parse_commit(&canonical, "refs/heads/main").is_none());
         assert!(v4::get_repo_profile(&conn, "R1").unwrap().is_none());
