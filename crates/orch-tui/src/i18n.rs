@@ -356,6 +356,8 @@ screen_text! {
     StepSeedCommit = "step.seed_commit",
     StepFolderLand = "step.folder_land",
     AutoConfirm = "auto_confirm",
+    AutoStops = "auto_stops",
+    AutoWaits = "auto_waits",
     AutoLaunch = "auto_launch",
     EngineTurn = "engine_turn",
     MoreBelow = "more_below",
