@@ -220,11 +220,12 @@ mod tests {
         let folder = dir.path().join("my tools");
         std::fs::create_dir(&folder).unwrap();
         let exe = folder.join("orch");
-        // A link, not a copy: macOS runs no copy of a system program.
-        std::os::unix::fs::symlink("/bin/sleep", &exe).unwrap();
+        // A link, not a copy: macOS runs no copy of a system program. Not `sleep`: where one
+        // file holds all the core utilities, it goes by its name and ends at once under another.
+        std::os::unix::fs::symlink("/bin/sh", &exe).unwrap();
         let mut child = Command::new(&exe)
-            .arg("60")
-            .stdin(Stdio::null())
+            .args(["-c", "read line"])
+            .stdin(Stdio::piped())
             .process_group(0)
             .spawn()
             .unwrap();
@@ -242,9 +243,9 @@ mod tests {
         assert_eq!(row.ppid, i64::from(std::process::id()));
         assert_eq!(row.uid, live.uid());
         let words: Vec<&str> = row.args.split(' ').collect();
-        assert_eq!(words.len(), 2, "{}", row.args);
+        assert_eq!(words.len(), 3, "{}", row.args);
         assert!(words[0].ends_with("my\u{2423}tools/orch"), "{}", row.args);
-        assert_eq!(words[1], "60");
+        assert_eq!(words[1..], ["-c", "read\u{2423}line"]);
         assert!(live.signal(pid, Signal::Term).unwrap());
         assert!(!child.wait().unwrap().success());
         assert_eq!(live.process(pid), None);

@@ -219,12 +219,15 @@ impl Room {
 
     /// The design on the screen.
     fn shown(&self) -> BlueprintRef {
-        let bp = self.goal().blueprint.unwrap();
-        BlueprintRef {
+        self.on_screen().unwrap()
+    }
+
+    fn on_screen(&self) -> Option<BlueprintRef> {
+        self.goal().blueprint.map(|bp| BlueprintRef {
             goal_id: bp.goal_id,
             version: bp.version,
             hash: bp.hash,
-        }
+        })
     }
 
     fn confirm(&mut self) {
@@ -1425,26 +1428,20 @@ fn two_unreadable_lists_of_questions_are_named_in_the_log() -> Test {
 }
 
 #[test]
-fn two_unreadable_designs_leave_a_plain_one_that_auto_does_not_confirm() -> Test {
+fn auto_stops_at_two_unreadable_designs_until_the_person_asks_again() -> Test {
     let mut room = Room::new(ApprovalMode::Auto)?;
     let script = Script::new(&[NO_QUESTIONS, "nonsense", "{}"]);
     run_until_settled(&room, &script);
     let goal = room.goal();
     assert_eq!(goal.session.phase, GoalPhase::Blueprint);
-    let bp = goal.blueprint.ok_or("no design")?;
-    assert_eq!(bp.summary.headline.text, "Write a small notes tool");
+    assert!(goal.blueprint.is_none());
     assert!(goal.session.countdown_deadline.is_none());
     assert_eq!(room.rows(), [TodoKind::PlanFailed], "the failure shows");
     assert_eq!(script.asked().len(), 3, "it stops asking");
 
     // The person asks for another one, and Auto goes on with that.
     let (id, now) = (room.goal.clone(), room.clock.now());
-    let shown = BlueprintRef {
-        goal_id: id.clone(),
-        version: 1,
-        hash: bp.hash,
-    };
-    drive::revise_blueprint(&mut room.db, &id, Some(&shown), "Keep notes in JSON", now)
+    drive::revise_blueprint(&mut room.db, &id, None, "Keep notes in JSON", now)
         .map_err(|e| format!("{e:?}"))?;
     script.say(&design("Notes in JSON"));
     run_until_settled(&room, &script);
@@ -1452,7 +1449,7 @@ fn two_unreadable_designs_leave_a_plain_one_that_auto_does_not_confirm() -> Test
     let bp = goal.blueprint.ok_or("no design")?;
     assert_eq!(
         (bp.version, bp.summary.headline.text.as_str()),
-        (2, "Notes in JSON")
+        (1, "Notes in JSON")
     );
     assert!(goal.session.countdown_deadline.is_some());
     let last = script.asked().pop().ok_or("not asked")?;
@@ -2518,7 +2515,7 @@ impl Room {
             expect: Expect {
                 snapshot_seq: None,
                 item_version: None,
-                blueprint: confirms.then(|| self.shown()),
+                blueprint: self.on_screen().filter(|_| confirms),
                 merge_id: None,
             },
         };
@@ -2599,9 +2596,19 @@ fn a_failed_design_is_made_again_or_written_by_the_person() -> Test {
         (TodoKind::PlanFailed, &menu[..])
     );
 
-    // Enter does not take the engine's plain design for the one that failed.
+    // There is no design at all, and nothing goes on without the person (§27.7).
+    let failed = room.goal();
+    assert!(failed.blueprint.is_none());
+    let shown = failed.session.failure.ok_or("no menu")?;
+    assert_eq!(
+        (shown.menu.as_str(), &shown.actions),
+        ("blueprint", &row.actions)
+    );
     let enter = room.send(None, ActionParams::BlueprintConfirm {});
     assert_eq!(enter.status, ActionStatus::Rejected);
+    room.clock.0.set(500.0);
+    run_until_settled(&room, &script);
+    assert_eq!(script.asked().len(), 3, "no call is made again by itself");
     assert_eq!(room.phase(), GoalPhase::Blueprint);
 
     // Again, without a word: this one fails too and the row stays.
@@ -2612,23 +2619,29 @@ fn a_failed_design_is_made_again_or_written_by_the_person() -> Test {
         room.send(Some("plan_failed"), again()).status,
         ActionStatus::Done
     );
+    assert!(room.goal().session.failure.is_none(), "it is being made");
+    let early = room.send(None, ActionParams::BlueprintExport {});
+    assert_eq!(early.status, ActionStatus::Rejected);
     script.say("nonsense");
     script.say("nonsense");
     run_until_settled(&room, &script);
     assert_eq!(room.rows(), [TodoKind::PlanFailed]);
 
-    // The plain design is the empty form the person writes theirs in.
+    // The person writes theirs in the empty form.
     let (version, toml, markdown) = room.exported(Some("plan_failed"))?;
+    assert_eq!(version, 0);
     let toml = toml.replace("src/**", "src/notes/**");
     let markdown = markdown.replace("Write a small notes tool", "Notes in a file");
     assert_eq!(
         room.replaced(version, &toml, &markdown).status,
         ActionStatus::Done
     );
-    let bp = room.goal().blueprint.ok_or("no design")?;
+    let made = room.goal();
+    assert!(made.session.failure.is_none());
+    let bp = made.blueprint.ok_or("no design")?;
     assert_eq!(
         (bp.version, bp.origin),
-        (2, orch_contract::TextOrigin::Human)
+        (1, orch_contract::TextOrigin::Human)
     );
     assert_eq!(bp.summary.headline.text, "Notes in a file");
     assert_eq!(bp.contracts.work.zones[0].owns_paths, ["src/notes/**"]);
@@ -2789,10 +2802,12 @@ fn the_countdown_follows_the_mode_a_person_changes_the_goal_to() -> Test {
             },
         );
         let challenge = asked.challenge.ok_or("no question")?;
-        assert_eq!(
-            challenge.op_label.key,
-            MessageKey::ActionGoalSetApprovalModeLabel
-        );
+        // Auto does things by itself, and the question says which.
+        let question = match mode {
+            ApprovalMode::Auto => MessageKey::ConfirmGoalSetAuto,
+            _ => MessageKey::ActionGoalSetApprovalModeLabel,
+        };
+        assert_eq!(challenge.op_label.key, question);
         let challenge_id = challenge.challenge_id;
         let done = act("b", ActionParams::Confirm { challenge_id });
         assert_eq!(done.status, ActionStatus::Done);

@@ -273,7 +273,8 @@ pub(super) fn offline(conn: &Connection, at: f64) -> Result<StatusJson, ClientEr
             run_mode: RunMode::Foreground,
             judge_diversity: JudgeDiversity::None,
             approval_default: ApprovalMode::ReviewImportant,
-            locale: Locale::Ko,
+            // The settings are the manager's to read: this is what they start with (§32.2).
+            locale: Locale::of_system(std::env::var("LANG").ok().as_deref()),
             onboarding_tier: 1,
             human_reserve_pct: 20,
         },

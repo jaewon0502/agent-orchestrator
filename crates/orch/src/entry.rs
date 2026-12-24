@@ -37,7 +37,7 @@ use orch_tui::link::{EngineLink, ExitChoice, ForegroundWatch, Left, LinkAccess, 
 use orch_tui::maedeup::first::{self, Places};
 use orch_tui::maedeup::{operate, terminal};
 
-use crate::light::{self, DEFAULT_LOCALE as L, Msg, Reply, line, say, why};
+use crate::light::{self, Msg, Reply, line, locale, say, why};
 
 /// How long a manager may take to answer first: it may convert a database and look at the CLIs.
 const START: Duration = Duration::from_secs(90);
@@ -90,11 +90,11 @@ fn ask(prompt: &str) -> Option<String> {
 }
 
 pub(crate) fn tell(msg: Msg, args: &[(&str, &str)]) {
-    let _ = std::io::stdout().write_all(line(L, msg, args).as_bytes());
+    let _ = std::io::stdout().write_all(line(locale(), msg, args).as_bytes());
 }
 
 pub(crate) fn refuse(msg: Msg, args: &[(&str, &str)]) -> Reply {
-    Reply::err(1, line(L, msg, args))
+    Reply::err(1, line(locale(), msg, args))
 }
 
 /// A path for the terminal: a control character in a name is not passed on.
@@ -135,7 +135,7 @@ pub(crate) fn note_serving(paths: &StatePaths, repo: &str) {
 }
 
 fn cancelled() -> Reply {
-    Reply::out(1, line(L, Msg::OpenCancelled, &[]))
+    Reply::out(1, line(locale(), Msg::OpenCancelled, &[]))
 }
 
 /// Run `command` on this terminal and wait for it. `Ctrl+C` ends the command only: it is how a
@@ -194,7 +194,7 @@ fn cli_row(cli: &CliDetect, msg: Msg) -> String {
         ("version", cli.version.as_deref().unwrap_or("?")),
         ("login", login(cli.login)),
     ];
-    say(L, msg, &args)
+    say(locale(), msg, &args)
 }
 
 fn clis(machine: &Machine, msg: Msg) -> Vec<String> {
@@ -304,7 +304,7 @@ impl Place {
             folder,
             logged_in: Cell::new(false),
         };
-        Some(match first::open(&setup, L, places) {
+        Some(match first::open(&setup, locale(), places) {
             Ok(Some(started)) => started.map(|notes| {
                 for note in notes {
                     let _ = note.emit();
@@ -314,7 +314,7 @@ impl Place {
                 let state = shown(&self.paths.root);
                 Err(Reply::out(
                     1,
-                    line(L, Msg::OpenLeftLogin, &[("state", &state)]),
+                    line(locale(), Msg::OpenLeftLogin, &[("state", &state)]),
                 ))
             }
             Ok(None) => Err(cancelled()),
@@ -348,7 +348,7 @@ impl Place {
             found = None;
         }
         if install::needs_upgrade(&self.paths).map_err(install)?
-            && ask(&say(L, Msg::OpenUpgrade, &[])).as_deref() != Some("yes")
+            && ask(&say(locale(), Msg::OpenUpgrade, &[])).as_deref() != Some("yes")
         {
             return Err(cancelled());
         }
@@ -362,14 +362,14 @@ impl Place {
                 ("folder", folder),
             ];
             Some(say(
-                L,
+                locale(),
                 Msg::OpenNew,
                 &args.each_ref().map(|(k, v)| (*k, v.as_str())),
             ))
         } else if self.known().is_none() {
             let state = shown(&self.paths.root);
             let args = [("folder", folder.as_str()), ("state", &state)];
-            Some(say(L, Msg::OpenAdd, &args))
+            Some(say(locale(), Msg::OpenAdd, &args))
         } else {
             None
         };
@@ -380,7 +380,7 @@ impl Place {
         }
         // Only a person lifts a full stop, and Enter is the confirmation (§11.2, §26.6).
         let stopped = install::fully_stopped(&self.paths).map_err(install)?;
-        if stopped && ask(&say(L, Msg::OpenStopped, &[])).is_none_or(|a| !a.is_empty()) {
+        if stopped && ask(&say(locale(), Msg::OpenStopped, &[])).is_none_or(|a| !a.is_empty()) {
             return Err(cancelled());
         }
         if found.is_none() {
@@ -542,7 +542,7 @@ impl Place {
         };
         for cli in clis.iter().filter(new) {
             let harness = [("harness", cli.harness.as_str())];
-            if ask(&say(L, Msg::OpenFoundMore, &harness)).as_deref() == Some("y") {
+            if ask(&say(locale(), Msg::OpenFoundMore, &harness)).as_deref() == Some("y") {
                 let found = probe.found(std::slice::from_ref(cli));
                 let added = install::add_to_control(&self.control, &found);
                 let msg = match added {
@@ -671,7 +671,7 @@ impl first::Setup for FirstRun<'_> {
         // The folder's Python runs only after Enter, so nothing is said of it here.
         let mut report = self
             .probe
-            .detect(machine.clone(), folder, true, L, false, now);
+            .detect(machine.clone(), folder, true, locale(), false, now);
         install::propose(&mut report, &found.clone().without(left_out));
         report
     }
@@ -679,7 +679,7 @@ impl first::Setup for FirstRun<'_> {
     fn login(&self, harness: &str) {
         if let Err(reply) = self.place.login(harness, 1) {
             let _ = reply.emit();
-            ask(&say(L, Msg::LoginBack, &[]));
+            ask(&say(locale(), Msg::LoginBack, &[]));
         }
         if harness != "claude" && self.place.paths.root.exists() {
             self.logged_in.set(true);
@@ -827,7 +827,7 @@ fn leave(watch: &ForegroundWatch, paths: &StatePaths) {
         return;
     }
     let choose = |msg, count: String| {
-        let answer = ask(&say(L, msg, &[("count", &count)]));
+        let answer = ask(&say(locale(), msg, &[("count", &count)]));
         answer.unwrap_or_default().to_ascii_lowercase()
     };
     let last = watch.latest().ok();
@@ -904,7 +904,10 @@ pub(crate) fn open(place: &Place) -> Reply {
             }
         }
         Err(error) => {
-            return refuse(Msg::OpenUnanswered, &[("why", &say(L, why(&error), &[]))]);
+            return refuse(
+                Msg::OpenUnanswered,
+                &[("why", &say(locale(), why(&error), &[]))],
+            );
         }
     }
     let mut first = hold(&place.paths.root);
@@ -965,7 +968,7 @@ pub(crate) fn sentence(place: &Place, words: &[String]) -> Reply {
     let bare = !text.contains(char::is_whitespace) && text.is_ascii();
     if bare || text.starts_with('-') {
         let word: String = text.chars().filter(|c| !c.is_control()).take(40).collect();
-        return Reply::err(2, line(L, Msg::SayUnknown, &[("word", &word)]));
+        return Reply::err(2, line(locale(), Msg::SayUnknown, &[("word", &word)]));
     }
     if !at_terminal() {
         return refuse(Msg::SayNoTerminal, &[]);
@@ -985,15 +988,15 @@ pub(crate) fn sentence(place: &Place, words: &[String]) -> Reply {
     if inspect(&place.cwd.to_string_lossy(), &place.guard()).kind != FolderKind::Git {
         return refuse(Msg::SayNeedsGit, &[]);
     }
-    if let Err(reply) = agreed(&say(L, Msg::ActAskGoal, &[])) {
+    if let Err(reply) = agreed(&say(locale(), Msg::ActAskGoal, &[])) {
         return reply;
     }
     match orch_client::submit_goal(&place.paths.root, &repo, text) {
-        Ok(goal) => Reply::out(0, line(L, Msg::SayTaken, &[("goal", &goal)])),
+        Ok(goal) => Reply::out(0, line(locale(), Msg::SayTaken, &[("goal", &goal)])),
         Err(ClientError::Offline(_)) if matches!(answering(&place.paths.root), Ok(false)) => {
             refuse(Msg::SayNoManager, &[])
         }
-        Err(error) => refuse(Msg::SayFailed, &[("why", &say(L, why(&error), &[]))]),
+        Err(error) => refuse(Msg::SayFailed, &[("why", &say(locale(), why(&error), &[]))]),
     }
 }
 
@@ -1008,7 +1011,7 @@ fn propose(place: &Place, intent: Intent) -> Result<Reply, Reply> {
                 return Err(refuse(Msg::SayNoManager, &[]));
             }
             Err(error) => {
-                let why = say(L, why(&error), &[]);
+                let why = say(locale(), why(&error), &[]);
                 return Err(refuse(Msg::ActFailed, &[("why", &why)]));
             }
         },
@@ -1034,7 +1037,7 @@ fn propose(place: &Place, intent: Intent) -> Result<Reply, Reply> {
         return Ok(run(params, row.as_ref()));
     }
     let standing = orch_client::standing(root)
-        .map_err(|e| refuse(Msg::ActFailed, &[("why", &say(L, why(&e), &[]))]))?;
+        .map_err(|e| refuse(Msg::ActFailed, &[("why", &say(locale(), why(&e), &[]))]))?;
     let mut said = None;
     for (params, row) in standing {
         let before = said.map_or_else(String::new, |reply: Reply| reply.out);
@@ -1053,7 +1056,7 @@ fn propose(place: &Place, intent: Intent) -> Result<Reply, Reply> {
 
 /// A report line in the words of the screens.
 fn worded(message: &MessageRef) -> String {
-    let parts = i18n::message(L, message).unwrap_or_default();
+    let parts = i18n::message(locale(), message).unwrap_or_default();
     parts
         .iter()
         .map(|part| match part {
@@ -1112,7 +1115,7 @@ pub(crate) fn log_in(place: &Place, harness: &str, number: Option<u8>) -> Reply 
             let state = login(probe.cli_in(harness, Some(*n)).login);
             let args = [("number", n.to_string()), ("login", state.to_owned())];
             let args = args.each_ref().map(|(k, v)| (*k, v.as_str()));
-            rows += &line(L, Msg::LoginHome, &args);
+            rows += &line(locale(), Msg::LoginHome, &args);
         }
     }
     let _ = Reply::out(0, rows).emit();
@@ -1142,7 +1145,7 @@ pub(crate) fn inputs(machine: &Machine, at: f64) -> DoctorInputs {
 fn costs(spent: &install::Spent) -> Vec<String> {
     let share = |of: Option<f64>| of.map_or("-".to_owned(), |s| format!("{:.0}%", s * 100.0));
     let mut out = vec![say(
-        L,
+        locale(),
         Msg::DoctorSpent,
         &[
             ("days", &install::SPENT_DAYS.to_string()),
@@ -1157,7 +1160,7 @@ fn costs(spent: &install::Spent) -> Vec<String> {
         } else {
             format!("{:.0}K", (tokens / 1000.0).ceil())
         };
-        out.push(say(L, Msg::DoctorSpentEach, &[("tokens", &tokens)]));
+        out.push(say(locale(), Msg::DoctorSpentEach, &[("tokens", &tokens)]));
     }
     out
 }
@@ -1183,16 +1186,16 @@ pub(crate) fn doctor(place: &Place) -> Reply {
         };
         let text = worded(&finding.message);
         out.push(say(
-            L,
+            locale(),
             Msg::DoctorFinding,
             &[("level", level), ("text", &text)],
         ));
         if let Some(fix) = &finding.fix {
-            out.push(say(L, Msg::DoctorFix, &[("text", &worded(fix))]));
+            out.push(say(locale(), Msg::DoctorFix, &[("text", &worded(fix))]));
         }
     }
     if report.findings.is_empty() {
-        out.push(say(L, Msg::DoctorClear, &[]));
+        out.push(say(locale(), Msg::DoctorClear, &[]));
     }
     // A state that cannot be read is a finding above already.
     if let Ok(Some(spent)) = install::spent(&place.paths, now) {

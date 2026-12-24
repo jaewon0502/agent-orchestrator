@@ -311,13 +311,15 @@ impl Operate {
 
     /// The keys that change one value of the design. The engine answers with a new version.
     pub(super) fn design_key(&mut self, key: char, now: Instant) {
+        if key == 'v' {
+            return self.open_design(now);
+        }
         let shown = self.session().and_then(|s| s.blueprint.as_ref());
         let Some(bp) = shown.filter(|b| b.confirmed.is_none()) else {
             return;
         };
         let work = &bp.contracts.work;
         let (field, value) = match key {
-            'v' => return self.open_design(now),
             'b' => {
                 let landing = &work.landing;
                 let offered = LandingTarget::ALL.into_iter();

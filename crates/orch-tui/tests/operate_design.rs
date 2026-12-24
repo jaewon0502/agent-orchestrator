@@ -466,8 +466,40 @@ fn a_goal_without_a_free_account_says_why_on_its_own_page() {
     }
 }
 
-/// The engine could not make the design. It says so with the goal, or as the engine of today does:
-/// with the row that asks the person, beside a plain design that nobody can approve.
+/// Without a design `v` opens the empty form, version 0, and what is written in it becomes the
+/// first design.
+#[test]
+fn a_design_that_could_not_be_made_is_written_in_the_empty_form() {
+    let mut data = scenario("s1_design_failed");
+    let next = data["responses"][1]["events"].clone();
+    data["responses"].as_array_mut().unwrap().push(json!({
+        "match": {"action": "blueprint_replace"},
+        "response": {"request_id": "", "status": "done"},
+        "events": next,
+    }));
+    let mut r = Rig::start(&data, 60.0, OPERATE);
+    let shown = r.draw_goal();
+    assert!(shown.contains(ko(T::DesignFailed)), "{shown}");
+    assert!(!shown.contains(ko(T::DesignBelow)), "{shown}");
+    let files = opened(&mut r);
+    assert!(files[0].1.contains("version = 0"), "{files:?}");
+    save(&mut r, "form = \"cli\"\n");
+    r.until("the request", |r| r.sent().len() == 2);
+    let sent = r.sent();
+    assert!(sent.iter().all(|s| s.expect.blueprint.is_none()));
+    assert!(matches!(
+        sent[1].params,
+        ActionParams::BlueprintReplace {
+            base_version: 0,
+            ..
+        }
+    ));
+    r.until_shown(" v1");
+    assert!(!r.draw().contains(ko(T::DesignFailed)));
+}
+
+/// The engine could not make the design. It says so with the goal, or, beside an earlier design
+/// that nobody can approve any more, with the row that asks the person.
 #[test]
 fn a_failed_design_is_made_again_without_a_word_and_never_approved() {
     let said = scenario("s1_design_failed");

@@ -4043,6 +4043,13 @@ fn confirm_label(
         ),
         ActionParams::Resume { .. } => message(MessageKey::ActionResumeLabel),
         ActionParams::BlueprintCancel {} => message(MessageKey::ActionBlueprintCancelLabel),
+        ActionParams::GoalSetApprovalMode {
+            goal_id,
+            mode: ApprovalMode::Auto,
+        } => with(
+            MessageKey::ConfirmGoalSetAuto,
+            vec![("goal_id", Scalar::Str(goal_id.clone()))],
+        ),
         ActionParams::GoalSetApprovalMode { .. } => {
             message(MessageKey::ActionGoalSetApprovalModeLabel)
         }
@@ -4508,8 +4515,8 @@ fn blueprint_revise_action(
 }
 
 /// The answer of a `goal_set_approval_mode` that does nothing: a malformed request, an unknown
-/// goal, or one with no step left for the mode. A finished goal has only its landing left: Auto
-/// would do that at once, and the question before it does not say so.
+/// goal, or one with no step left for the mode. A finished goal has only its landing left, which
+/// the person does from the briefing: Auto would do it the moment it is chosen (§24.3).
 fn approval_mode_rejection(
     conn: &Connection,
     req: &ActionRequest,
@@ -4559,7 +4566,8 @@ fn goal_set_approval_mode_action(
     }
 }
 
-/// The design on screen 1, if it is the one the request names.
+/// The design on screen 1, if it is the one the request names, or the empty form where there is
+/// none.
 fn shown_blueprint(
     conn: &Connection,
     req: &ActionRequest,
@@ -4569,6 +4577,7 @@ fn shown_blueprint(
         Err(resp) => return Ok(Err(resp)),
     };
     let latest = match load_blueprint(conn, &goal_id, None) {
+        Ok(None) => drive::empty_form(conn, &goal_id).map_err(drop)?,
         Ok(bp) => bp,
         Err(err) => return map_blueprint_error(req, err).map(Err),
     };
