@@ -13,7 +13,7 @@ use common::checks::{decodes, obj};
 use common::samples;
 use orch_contract::*;
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 #[test]
@@ -160,6 +160,310 @@ fn contract_sources() -> Vec<(String, String)> {
     out
 }
 
+/// The fields added after the contract was fixed (§27.1), by source file and line: two of one
+/// name in one file are two entries.
+const ADDED_LATER: [(&str, &str); 33] = [
+    ("src/todo.rs", "pub proof: Option<ProofFailedRef>,"),
+    ("src/todo.rs", "pub control_apply: Option<ControlApplyRef>,"),
+    ("src/todo.rs", "pub covers: Option<Vec<String>>,"),
+    ("src/todo.rs", "pub repo_changes: Option<Vec<MessageRef>>,"),
+    ("src/todo.rs", "pub stalled: Option<Vec<StalledCard>>,"),
+    ("src/snapshot.rs", "pub hold_reason: Option<DisplayText>,"),
+    ("src/snapshot.rs", "pub retry_at: Option<f64>,"),
+    ("src/snapshot.rs", "pub stall: Option<StallReason>,"),
+    ("src/snapshot.rs", "pub eta: Option<EtaEstimate>,"),
+    ("src/snapshot.rs", "pub size_raised: Option<SizeRaise>,"),
+    ("src/snapshot.rs", "pub cause_ask: Option<CauseAskState>,"),
+    ("src/snapshot.rs", "pub eta: Option<EtaEstimate>,"),
+    ("src/snapshot.rs", "pub stage: Option<MessageRef>,"),
+    ("src/snapshot.rs", "pub single_judge: Option<ConfirmInfo>,"),
+    (
+        "src/phase0.rs",
+        "pub requirements: Option<Vec<Requirement>>,",
+    ),
+    ("src/phase0.rs", "pub follows_goal: Option<String>,"),
+    ("src/phase0.rs", "pub skipped_detail: Option<MessageRef>,"),
+    ("src/phase0.rs", "pub requirement_ids: Option<Vec<String>>,"),
+    ("src/phase0.rs", "pub difficulty: Option<Difficulty>,"),
+    ("src/phase0.rs", "pub route: Option<String>,"),
+    ("src/phase0.rs", "pub model: Option<ModelInfo>,"),
+    ("src/phase0.rs", "pub skills: Option<Vec<String>>,"),
+    (
+        "src/phase0.rs",
+        "pub playbook_guess: Option<PlaybookGuess>,",
+    ),
+    ("src/phase0.rs", "pub waiting: Option<PlanningWait>,"),
+    ("src/views.rs", "pub failed_tests_left_out: Option<i64>,"),
+    ("src/views.rs", "pub check_counts: Option<CheckCounts>,"),
+    ("src/views.rs", "pub change_size: Option<ChangeSize>,"),
+    (
+        "src/views.rs",
+        "pub requirements: Option<Vec<RequirementResult>>,",
+    ),
+    ("src/views.rs", "pub judge_notes: Option<Vec<JudgeNote>>,"),
+    ("src/views.rs", "pub cause_ask: Option<CauseAsk>,"),
+    ("src/action.rs", "base_hash: Option<String>,"),
+    ("src/action.rs", "base_hash: Option<String>,"),
+    ("src/action.rs", "branch: Option<String>,"),
+];
+
+/// The four of them the engine does not send to a screen: `orch status --json` has no peer, and
+/// the others are in what a screen sends.
+const NOT_SENT_TO_A_SCREEN: [&str; 4] = [
+    "pub stalled: Option<Vec<StalledCard>>,",
+    "base_hash: Option<String>,",
+    "base_hash: Option<String>,",
+    "branch: Option<String>,",
+];
+
+/// `v` without what a peer of another version cannot read, and the keys that went, by the path of
+/// their object. The object is reached through every list, so `*` is any element.
+fn trimmed(name: &str, v: &Value) -> (Value, BTreeSet<String>) {
+    fn gone(old: &Value, new: &Value, at: &str, out: &mut BTreeSet<String>) {
+        match (old, new) {
+            (Value::Object(o), Value::Object(n)) => {
+                assert!(n.keys().all(|k| o.contains_key(k)), "{at}");
+                for (k, x) in o {
+                    match n.get(k) {
+                        Some(y) => gone(x, y, &format!("{at}/{k}"), out),
+                        None => {
+                            out.insert(format!("{at}/{k}"));
+                        }
+                    }
+                }
+            }
+            (Value::Array(o), Value::Array(n)) => {
+                assert_eq!(o.len(), n.len(), "{at}");
+                for (x, y) in o.iter().zip(n) {
+                    gone(x, y, &format!("{at}/*"), out);
+                }
+            }
+            _ => assert_eq!(old, new, "{at}"),
+        }
+    }
+    let mut new = v.clone();
+    assert!(trim_for_older(name, &mut new), "{name}");
+    let mut out = BTreeSet::new();
+    gone(v, &new, "", &mut out);
+    (new, out)
+}
+
+#[test]
+fn an_older_peer_gets_everything_but_the_fields_added_later() {
+    let json = |v: Result<Value, serde_json::Error>| v.unwrap();
+    // Each type with such a field, in the sample that fills them all, and where the engine sends
+    // it: a query's answer or an event's body, and the path there.
+    type Sent = &'static [(&'static str, &'static str)];
+    let types: [(&str, Value, Sent); 11] = [
+        (
+            "GoalRow",
+            json(serde_json::to_value(samples::goal_row())),
+            &[("snapshot", "/goals/*"), ("goal_upsert", "/goal")],
+        ),
+        (
+            "CardRow",
+            json(serde_json::to_value(samples::card_row())),
+            &[("snapshot", "/cards/*"), ("card_upsert", "/card")],
+        ),
+        (
+            "TodoItem",
+            json(serde_json::to_value(samples::todo_item())),
+            &[
+                ("snapshot", "/todo/decide_now/*"),
+                ("snapshot", "/todo/fyi/*"),
+                ("todo_upsert", "/item"),
+            ],
+        ),
+        (
+            "Phase0Session",
+            json(serde_json::to_value(samples::phase0_session())),
+            &[("snapshot", "/phase0/*"), ("phase0_update", "/session")],
+        ),
+        (
+            "Blueprint",
+            json(serde_json::to_value(samples::blueprint())),
+            &[
+                ("snapshot", "/phase0/*/blueprint"),
+                ("phase0_update", "/session/blueprint"),
+                ("blueprint", ""),
+            ],
+        ),
+        (
+            "PrepareProgress",
+            json(serde_json::to_value(samples::prepare_progress())),
+            &[
+                ("snapshot", "/phase0/*/prepare"),
+                ("phase0_update", "/session/prepare"),
+            ],
+        ),
+        (
+            "PlanCard",
+            json(serde_json::to_value(samples::plan_card())),
+            &[
+                ("snapshot", "/phase0/*/plan/cards/*"),
+                ("phase0_update", "/session/plan/cards/*"),
+                ("plan", "/cards/*"),
+            ],
+        ),
+        (
+            "Briefing",
+            json(serde_json::to_value(samples::briefing())),
+            &[("briefing", ""), ("briefings", "/*")],
+        ),
+        (
+            "BriefStats",
+            json(serde_json::to_value(samples::brief_stats())),
+            &[("briefing", "/stats"), ("briefings", "/*/stats")],
+        ),
+        (
+            "FailureDiagnosis",
+            json(serde_json::to_value(samples::failure_diagnosis())),
+            &[("diagnosis", "")],
+        ),
+        (
+            "AttemptBrief",
+            json(serde_json::to_value(samples::attempt_brief())),
+            &[("diagnosis", "/attempts/*")],
+        ),
+    ];
+    let mut sent: Vec<(&str, Value)> = vec![
+        ("snapshot", json(serde_json::to_value(samples::snapshot()))),
+        (
+            "blueprint",
+            json(serde_json::to_value(samples::blueprint())),
+        ),
+        ("plan", json(serde_json::to_value(samples::plan_preview()))),
+        ("briefing", json(serde_json::to_value(samples::briefing()))),
+        (
+            "briefings",
+            json(serde_json::to_value([samples::briefing()])),
+        ),
+        (
+            "diagnosis",
+            json(serde_json::to_value(samples::failure_diagnosis())),
+        ),
+    ];
+    let bodies: Vec<Value> = samples::ux_event_body_all()
+        .iter()
+        .map(|b| serde_json::to_value(b).unwrap())
+        .filter(|b| b["kind"] != "places")
+        .collect();
+    sent.extend(
+        bodies
+            .iter()
+            .map(|b| (b["kind"].as_str().unwrap(), b.clone())),
+    );
+    let names: BTreeSet<&str> = ADDED_LATER
+        .iter()
+        .map(|(_, line)| line.trim_start_matches("pub ").split(':').next().unwrap())
+        .collect();
+    let mut fields = 0;
+    let mut want: Vec<(&str, String)> = Vec::new();
+    for (what, sample, places) in &types {
+        let (name, path) = places[0];
+        // The keys of this one type: those that go where it stands and are not inside a field.
+        let whole = sent.iter().find(|(n, _)| *n == name).unwrap();
+        let (_, gone) = trimmed(name, &whole.1);
+        let keys: Vec<&str> = gone
+            .iter()
+            .filter_map(|p| p.strip_prefix(&format!("{path}/")))
+            .filter(|k| !k.contains('/'))
+            .collect();
+        assert!(!keys.is_empty(), "{what}");
+        for k in keys {
+            assert!(names.contains(k), "{what}.{k} was there from the start");
+            assert!(!sample[k].is_null(), "{what}.{k} sample");
+            fields += 1;
+            want.extend(places.iter().map(|(n, p)| (*n, format!("{p}/{k}"))));
+        }
+    }
+    assert_eq!(fields, ADDED_LATER.len() - NOT_SENT_TO_A_SCREEN.len());
+    for (name, v) in &sent {
+        let (_, gone) = trimmed(name, v);
+        let want: BTreeSet<String> = want
+            .iter()
+            .filter(|(n, _)| n == name)
+            .map(|(_, p)| p.clone())
+            .collect();
+        assert_eq!(gone, want, "{name}");
+    }
+}
+
+#[test]
+fn an_older_peer_gets_no_line_action_query_or_setting_added_later() {
+    // The first and the last word of each list that is new, and the last one that is not.
+    let line = |key: &str| json!({"key": key, "args": {}, "text_args": {}});
+    let action = |a: Value, q: Value| json!({"action": a, "query": q, "copy": null, "key": "x", "label": line("action.stop.label")});
+    for (word, v, ok) in [
+        ("key", line("todo.proof_failed.optional.title"), true),
+        ("key", line("todo.unhold.group.title"), false),
+        ("key", line("view.events"), false),
+        ("key", line("action.blueprint_hold.label"), false),
+        ("action", action(json!("settings_pin"), Value::Null), true),
+        (
+            "action",
+            action(json!("blueprint_hold"), Value::Null),
+            false,
+        ),
+        (
+            "action",
+            action(json!("hold_retry_group"), Value::Null),
+            false,
+        ),
+        ("query", action(Value::Null, json!("feature_maps")), true),
+        ("query", action(Value::Null, json!("card_spec")), false),
+        ("query", action(Value::Null, json!("events")), false),
+    ] {
+        assert_eq!(trim_for_older("x", &mut v.clone()), ok, "{word}: {v}");
+        // An entry goes, the list stays.
+        let mut list = json!([v]);
+        assert!(trim_for_older("x", &mut list));
+        assert_eq!(list.as_array().unwrap().len(), usize::from(ok), "{v}");
+    }
+    // A row whose title it cannot read goes from the board; a stage it cannot read goes from the
+    // feed line, and the line stays.
+    let mut snapshot = samples::snapshot();
+    snapshot.todo.decide_now[0].title.key = MessageKey::TodoUnholdGroupTitle;
+    snapshot.cards[0].activity.as_mut().unwrap().stage = Some(MessageRef {
+        key: MessageKey::StageJudgePassed,
+        args: BTreeMap::new(),
+        text_args: BTreeMap::new(),
+    });
+    let mut v = serde_json::to_value(&snapshot).unwrap();
+    assert!(trim_for_older("snapshot", &mut v));
+    let got: Snapshot = serde_json::from_value(v).unwrap();
+    assert_eq!(got.todo.decide_now, []);
+    assert_eq!(got.todo.fyi.len(), snapshot.todo.fyi.len());
+    let line = got.cards[0].activity.as_ref().unwrap();
+    assert_eq!(line.stage, None);
+    assert_eq!(line.verb, snapshot.cards[0].activity.as_ref().unwrap().verb);
+    // An event that is nothing without the word is not sent.
+    let mut row = serde_json::to_value(UxEventBody::TodoUpsert {
+        item: snapshot.todo.decide_now[0].clone(),
+    })
+    .unwrap();
+    assert!(!trim_for_older("todo_upsert", &mut row));
+    let mut places = serde_json::to_value(UxEventBody::Places {
+        places: vec![samples::place_row()],
+    })
+    .unwrap();
+    assert!(!trim_for_older("places", &mut places));
+    // The settings answer loses the row of a key it does not know (§27.1).
+    let mut view = samples::settings_view();
+    view.rows = vec![samples::setting_row(), samples::setting_row()];
+    view.rows[0].key = SettingKey::UiMouse;
+    view.rows[1].key = SettingKey::MemoryMaxWorkers;
+    let mut v = serde_json::to_value(&view).unwrap();
+    assert!(trim_for_older("settings", &mut v));
+    let keys: Vec<&Value> = v["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| &r["key"])
+        .collect();
+    assert_eq!(keys, ["ui.mouse"]);
+}
+
 #[test]
 fn the_display_text_scan_sees_every_field() {
     // §33: the scan above sees what a field holds only through the sample's value, and `None`,
@@ -197,33 +501,7 @@ fn the_display_text_scan_sees_every_field() {
     // each writes no key while it is `None`, because a peer built before it refuses the key,
     // `null` included. Each sample holds a value, so the field is on the wire wherever a scan
     // looks; `StatusJson.stalled` is in a type the scan above covers, which finds it filled there.
-    const ADDED_LATER: [(&str, &str); 7] = [
-        ("src/todo.rs", "pub proof: Option<ProofFailedRef>,"),
-        ("src/todo.rs", "pub control_apply: Option<ControlApplyRef>,"),
-        ("src/todo.rs", "pub stalled: Option<Vec<StalledCard>>,"),
-        ("src/snapshot.rs", "pub hold_reason: Option<DisplayText>,"),
-        ("src/snapshot.rs", "pub retry_at: Option<f64>,"),
-        ("src/snapshot.rs", "pub stall: Option<StallReason>,"),
-        ("src/views.rs", "pub failed_tests_left_out: Option<i64>,"),
-    ];
     const SKIP_NONE: &str = r#"#[serde(default, skip_serializing_if = "Option::is_none")]"#;
-    assert!(
-        samples::todo_item().proof.is_some(),
-        "TodoItem.proof sample"
-    );
-    assert!(
-        samples::todo_item().control_apply.is_some(),
-        "TodoItem.control_apply sample"
-    );
-    let card = samples::card_row();
-    assert!(
-        card.hold_reason.is_some() && card.retry_at.is_some() && card.stall.is_some(),
-        "CardRow sample"
-    );
-    assert!(
-        samples::attempt_brief().failed_tests_left_out.is_some(),
-        "AttemptBrief.failed_tests_left_out sample"
-    );
     assert!(
         samples::status_json().stalled.is_some(),
         "StatusJson sample"

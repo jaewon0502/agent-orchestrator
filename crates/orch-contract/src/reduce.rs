@@ -208,6 +208,7 @@ fn apply(s: &mut Snapshot, body: &UxEventBody) -> Result<(), ReduceError> {
                 a.account == b.account && a.window == b.window
             });
         }
+        UxEventBody::Places { places } => s.places.clone_from(places),
         UxEventBody::GoalUpsert { goal } => {
             if let Some(held) = s.goals.iter().find(|g| g.goal_id == goal.goal_id)
                 && held.phase != goal.phase
@@ -286,13 +287,16 @@ fn apply(s: &mut Snapshot, body: &UxEventBody) -> Result<(), ReduceError> {
                     steps: Vec::new(),
                     failed_detail: None,
                     log_tail: Vec::new(),
+                    skipped_detail: None,
                 });
             match prepare.steps.iter_mut().find(|(st, _)| st == step) {
                 Some(entry) => entry.1 = *status,
                 None => prepare.steps.push((*step, *status)),
             }
-            if *status == StepStatus::Failed {
-                prepare.failed_detail.clone_from(detail);
+            match status {
+                StepStatus::Failed => prepare.failed_detail.clone_from(detail),
+                StepStatus::Skipped => prepare.skipped_detail.clone_from(detail),
+                _ => {}
             }
         }
         UxEventBody::M1PreviewReady { goal_id, .. } => goal(s, goal_id)?.preview_ready = true,

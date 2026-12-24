@@ -206,6 +206,7 @@ impl crate::ActionKind {
                 | A::HoldEditCard
                 | A::HoldAcceptReplan
                 | A::HoldWorkspaceDone
+                | A::HoldRetryGroup
                 | A::SettingsPromote
                 | A::ControlApply
         )
@@ -244,9 +245,10 @@ pub enum SettingChange {
 /// is the least the request needs: the engine may ask for more than that, never for less.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct ConfirmState {
-    /// `resume` lifts the full stop (a stop with `scope = all`, the `resume_all` item), or
-    /// restarts a merge queue stopped because the canonical repository stopped matching (§24.2
-    /// 1). Lifting a scoped stop or a queue pause is not one of them.
+    /// `resume` lifts the full stop (a stop with `scope = all`, the `resume_all` item), or takes
+    /// the state of a canonical repository that changed outside orch as the new baseline (a stop
+    /// with `scope = repo`, §24.2 1). Lifting any other scoped stop or a queue pause is not one of
+    /// them.
     pub lifts_full_stop: bool,
     /// `one_way_approve` releases a `HoldKind.ONE_WAY` hold (its `unhold` item), not a
     /// `one_way_review` item.
@@ -272,6 +274,7 @@ impl crate::ActionParams {
             | P::HoldEditCard { .. }
             | P::HoldAcceptReplan { .. }
             | P::HoldWorkspaceDone { .. }
+            | P::HoldRetryGroup { .. }
             | P::SettingsPromote { .. }
             | P::ControlApply { .. } => HumanOnly,
             // Approving SE4 and settling its unknown outcome are human-only; rejecting is not.
@@ -288,6 +291,8 @@ impl crate::ActionParams {
             // '아니요(확인)', '아니요(확인 모달)'.
             P::GoalSetApprovalMode { .. }
             | P::BlueprintCancel { .. }
+            | P::GoalCancel { .. }
+            | P::GoalAcceptSingleJudge { .. }
             | P::ArenaPick { .. }
             | P::ArenaDropGraft { .. }
             | P::HoldSkipCard { .. }
@@ -451,6 +456,8 @@ pub const QUERIES: &[&str] = &[
     "skills",
     "autocomplete",
     "feature_maps",
+    "card_spec",
+    "events",
 ];
 
 #[cfg(test)]

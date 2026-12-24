@@ -14,7 +14,7 @@ use std::collections::BTreeSet;
 /// The list by hand: whose matter each reason is, and whether it names another card. The engine
 /// gives each of them (`manager/stall.rs`), except `worker_limit`, which comes with the setting
 /// `memory.max_workers`.
-const REASONS: [(&str, &str, bool); 28] = [
+const REASONS: [(&str, &str, bool); 30] = [
     ("held_strikes", "implementation", false),
     ("held_infra", "environment", false),
     ("lease_lost", "environment", false),
@@ -26,6 +26,8 @@ const REASONS: [(&str, &str, bool); 28] = [
     ("worker_unavailable", "environment", false),
     ("admission", "environment", false),
     ("merge_queue_stopped", "environment", false),
+    ("repo_changed", "environment", false),
+    ("no_cross_verifier", "environment", false),
     ("held_overlap", "order", false),
     ("goal_not_active", "order", false),
     ("dependency", "order", true),
@@ -282,6 +284,9 @@ fn an_older_peer_reads_rows_without_the_facts_and_refuses_any_of_them() {
         hold_reason: None,
         retry_at: None,
         stall: None,
+        eta: None,
+        size_raised: None,
+        cause_ask: None,
         ..full.clone()
     };
     added_later::<_, CardRowBefore>(&full, &empty, &["hold_reason", "retry_at", "stall"]);
@@ -323,6 +328,9 @@ fn an_upsert_replaces_the_facts_of_a_card() {
         hold_reason: None,
         retry_at: None,
         stall: None,
+        eta: None,
+        size_raised: None,
+        cause_ask: None,
         ..samples::card_row()
     };
     let event = UxEvent {
