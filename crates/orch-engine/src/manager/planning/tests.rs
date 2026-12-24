@@ -5,14 +5,16 @@ use std::sync::Mutex;
 
 use orch_contract::{
     ActionKind, ActionParams, ActionRequest, ActionResponse, ActionResult, ActionStatus,
-    AnswerChoice, Expect, FolderInfo, Milestone, TodoKind,
+    AnswerChoice, Expect, FolderInfo, Milestone, TodoKind, UxEventBody,
 };
 
 use super::*;
-use crate::human::handler::Board;
+use crate::human::handler::{Board, Desk};
+use crate::human::server::{Handler, PeerContext};
 use crate::manager::ports::{Check, CheckResult, Checker, Review, Verdict, Work, WorkResult};
 use crate::manager::resident::tests::{Nothing, StepClock, Test, apply_policy, registered};
 use crate::manager::resident::{Resident, Step as Tick};
+use crate::peercheck::{PeerLevel, PeerVerdict};
 use crate::phase0::session::StartSessionRequest;
 use crate::test_program::install;
 
@@ -133,9 +135,24 @@ impl Room {
             "UPDATE repos SET source_path = ?1",
             [source.to_str().ok_or("path")?],
         )?;
+        let mut room = Self {
+            _dir: dir,
+            paths,
+            python,
+            db,
+            clock: StepClock(std::cell::Cell::new(10.0)),
+            goal: String::new(),
+        };
+        room.goal = room.start(mode)?;
+        room.python_exits(0)?;
+        Ok(room)
+    }
+
+    /// Write one more goal on screen 0.
+    fn start(&mut self, mode: ApprovalMode) -> Test<String> {
         let (s, _) = session::start_session(
-            &mut db,
-            &paths.root,
+            &mut self.db,
+            &self.paths.root,
             &StartSessionRequest {
                 repo_id: "R1",
                 text: "Write a small notes tool",
@@ -155,16 +172,7 @@ impl Room {
             1.0,
         )
         .map_err(|e| format!("{e:?}"))?;
-        let room = Self {
-            _dir: dir,
-            paths,
-            python,
-            db,
-            clock: StepClock(std::cell::Cell::new(10.0)),
-            goal: s.goal_id,
-        };
-        room.python_exits(0)?;
-        Ok(room)
+        Ok(s.goal_id)
     }
 
     fn python_exits(&self, code: i32) -> Test {
@@ -464,6 +472,199 @@ fn auto_confirms_and_launches_only_after_each_countdown() -> Test {
     // The launch, and then the cards need a real pytest, which this interpreter is not.
     let _ = resident.step(&mut Nothing::default());
     assert_eq!(room.phase(), GoalPhase::Running);
+    Ok(())
+}
+
+/// `blueprint_hold` as the screen sends it.
+fn hold(room: &mut Room, goal: &str) -> ActionResponse {
+    hold_on(&Board::new(), room, goal)
+}
+
+fn hold_on(board: &Board, room: &mut Room, goal: &str) -> ActionResponse {
+    let facts = EngineFacts::new("run", 1.0);
+    let now = room.clock.now();
+    let params = ActionParams::BlueprintHold {
+        goal_id: goal.to_owned(),
+    };
+    let request = ActionRequest {
+        request_id: format!("hold-{goal}-{now}"),
+        action: params.action(),
+        item_id: None,
+        target: None,
+        params,
+        expect: Expect {
+            snapshot_seq: None,
+            item_version: None,
+            blueprint: None,
+            merge_id: None,
+        },
+    };
+    board
+        .answer(&mut room.db, &facts, &request, 0, now)
+        .unwrap()
+}
+
+#[test]
+fn a_held_design_waits_for_the_person_while_another_goal_goes_on() -> Test {
+    let mut room = Room::new(ApprovalMode::Auto)?;
+    let held = room.goal.clone();
+    let script = Script::new(&[NO_QUESTIONS, &design("Notes")]);
+    run_until_settled(&room, &script);
+    // A second goal on screen 1, whose countdown ends at the same time.
+    let other = room.start(ApprovalMode::Auto)?;
+    script.say(NO_QUESTIONS);
+    script.say(&design("Other notes"));
+    run_until_settled(&room, &script);
+    let deadline = |room: &Room, goal: &str| {
+        let goal = load(&room.db, goal).unwrap().unwrap();
+        (goal.session.phase, goal.session.countdown_deadline)
+    };
+    assert_eq!(deadline(&room, &held), (GoalPhase::Blueprint, Some(30.0)));
+    assert_eq!(deadline(&room, &other), (GoalPhase::Blueprint, Some(30.0)));
+
+    // One second before the end.
+    room.clock.0.set(29.0);
+    let done = hold(&mut room, &held);
+    assert_eq!(done.status, ActionStatus::Done, "{done:?}");
+    assert_eq!(deadline(&room, &held), (GoalPhase::Blueprint, None));
+    assert_eq!(deadline(&room, &other), (GoalPhase::Blueprint, Some(30.0)));
+    assert_eq!(
+        room.rows(),
+        [TodoKind::Phase0Waiting],
+        "it waits for the person"
+    );
+
+    // Each round is an engine that started again.
+    script.say(&cards());
+    for now in [30.0, 31.0, 10_000.0] {
+        room.clock.0.set(now);
+        run_until_settled(&room, &script);
+        assert_eq!(
+            deadline(&room, &held),
+            (GoalPhase::Blueprint, None),
+            "{now}"
+        );
+        if now == 30.0 {
+            assert_eq!(deadline(&room, &other).0, GoalPhase::Launching);
+            // Only the held goal is of interest from here on.
+            session::cancel_session(&mut room.db, &other, now).map_err(|e| format!("{e:?}"))?;
+        }
+    }
+    assert_eq!(
+        hold(&mut room, &held).status,
+        done.status,
+        "again is harmless"
+    );
+
+    // Another version does not start it again either.
+    let shown = room.goal().blueprint.ok_or("no design")?;
+    assert!(shown.confirmed.is_none());
+    let now = room.clock.now();
+    drive::revise_blueprint(&mut room.db, &held, None, "Keep notes in JSON", now)
+        .map_err(|e| format!("{e:?}"))?;
+    script.say(&design("Notes in JSON"));
+    run_until_settled(&room, &script);
+    room.clock.0.set(20_000.0);
+    run_until_settled(&room, &script);
+    assert_eq!(deadline(&room, &held), (GoalPhase::Blueprint, None));
+    let next = room.goal().blueprint.ok_or("no design")?;
+    assert_eq!((next.version, next.confirmed), (2, None));
+
+    // The person's own confirmation goes on as ever, and a hold after it comes too late.
+    room.confirm();
+    assert_eq!(room.phase(), GoalPhase::Preparing);
+    let late = hold(&mut room, &held);
+    assert_eq!(late.status, ActionStatus::Stale);
+    let by = room.goal().blueprint.and_then(|b| b.confirmed);
+    assert_eq!(by.map(|c| c.by).as_deref(), Some("human"));
+    Ok(())
+}
+
+#[test]
+fn a_hold_while_the_design_is_made_again_covers_the_next_version() -> Test {
+    let mut room = Room::new(ApprovalMode::Auto)?;
+    let script = Script::new(&[NO_QUESTIONS, &design("Notes")]);
+    let id = room.goal.clone();
+    // Too early: the goal is not on screen 1.
+    assert_eq!(hold(&mut room, &id).status, ActionStatus::Stale);
+    run_until_settled(&room, &script);
+    room.clock.0.set(11.0);
+    drive::revise_blueprint(&mut room.db, &id, None, "Keep notes in JSON", 11.0)
+        .map_err(|e| format!("{e:?}"))?;
+    assert!(room.goal().session.countdown_deadline.is_none());
+    assert_eq!(hold(&mut room, &id).status, ActionStatus::Done);
+
+    script.say(&design("Notes in JSON"));
+    run_until_settled(&room, &script);
+    room.clock.0.set(10_000.0);
+    run_until_settled(&room, &script);
+    let goal = room.goal();
+    let bp = goal.blueprint.ok_or("no design")?;
+    assert_eq!((goal.session.phase, bp.version), (GoalPhase::Blueprint, 2));
+    assert!(goal.session.countdown_deadline.is_none() && bp.confirmed.is_none());
+    Ok(())
+}
+
+#[test]
+fn the_screens_see_a_stop_as_a_countdown_without_a_deadline() -> Test {
+    let mut room = Room::new(ApprovalMode::Auto)?;
+    let script = Script::new(&[NO_QUESTIONS, &design("Notes")]);
+    run_until_settled(&room, &script);
+    let (handler, desk) = Desk::pair(room.paths.root.join("stop"), || 10.0);
+    let facts = EngineFacts::new("run", 1.0);
+    desk.board().publish(&room.db, &facts, room.clock.now())?;
+    let peer = PeerContext::new(
+        None,
+        PeerVerdict {
+            level: PeerLevel::Operate,
+            reasons: Vec::new(),
+            agent: None,
+        },
+    );
+    let mut events = handler
+        .subscribe(None, false, &peer)
+        .map_err(|e| format!("{e:?}"))?;
+    let id = room.goal.clone();
+    hold_on(desk.board(), &mut room, &id);
+    let sent: Vec<_> = std::iter::from_fn(|| events.next(Duration::ZERO).map(|e| e.body)).collect();
+    let stop = UxEventBody::Countdown {
+        goal_id: id,
+        purpose: "blueprint".to_owned(),
+        deadline_at: None,
+    };
+    assert!(sent.contains(&stop), "{sent:?}");
+    Ok(())
+}
+
+#[test]
+fn a_hold_needs_auto_and_a_design() -> Test {
+    let refused = |r: ActionResponse| {
+        assert_eq!(r.status, ActionStatus::Rejected, "{r:?}");
+        r.error.map(|e| e.code)
+    };
+    let mut room = Room::new(ApprovalMode::ReviewImportant)?;
+    let script = Script::new(&[NO_QUESTIONS, &design("Notes")]);
+    run_until_settled(&room, &script);
+    let id = room.goal.clone();
+    assert_eq!(room.phase(), GoalPhase::Blueprint);
+    assert_eq!(refused(hold(&mut room, &id)).as_deref(), Some("refused"));
+
+    let mut room = Room::new(ApprovalMode::Auto)?;
+    let id = room.goal.clone();
+    orch_store::write(&mut room.db, |tx| {
+        v4::set_goal_phase(tx, &id, "blueprint", 11.0)
+    })?;
+    assert!(room.goal().blueprint.is_none());
+    assert_eq!(refused(hold(&mut room, &id)).as_deref(), Some("refused"));
+    assert!(room.goal().session.countdown_deadline.is_none());
+    assert_eq!(
+        refused(hold(&mut room, "G99")).as_deref(),
+        Some("not_found")
+    );
+    assert_eq!(
+        refused(hold(&mut room, "x")).as_deref(),
+        Some("bad_request")
+    );
     Ok(())
 }
 

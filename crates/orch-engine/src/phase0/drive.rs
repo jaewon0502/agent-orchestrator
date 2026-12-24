@@ -170,7 +170,11 @@ pub(crate) fn revise_blueprint(
     }
     orch_store::write(conn, |tx| {
         in_phase(tx, goal_id, &["blueprint"])?;
-        countdown_in(tx, goal_id, None, now)?;
+        // The next version starts a countdown of its own, unless the person stopped this one:
+        // then every version waits for them (`blueprint_hold`).
+        if v4::get_phase0_session(tx, goal_id)?.is_some_and(|r| r.countdown_deadline.is_some()) {
+            countdown_in(tx, goal_id, None, now)?;
+        }
         let key = revised_key(goal_id);
         if read::kv_get(tx, &key)?.is_none()
             && let Some(shown) = v4::latest_blueprint(tx, goal_id)?

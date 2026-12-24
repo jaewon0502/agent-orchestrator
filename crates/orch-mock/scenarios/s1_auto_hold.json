@@ -1,5 +1,5 @@
 {
-  "about": "Screen 1 in Auto, and the person stops the 20-second countdown: `blueprint_hold` names the goal, the engine answers `accepted` and sends the countdown without a deadline, and nothing is confirmed after that until the person confirms the blueprint (DESIGN.md §25.2 Auto, §27.5 `blueprint_hold`).",
+  "about": "Screen 1 in Auto, and the person stops the 20-second countdown: `blueprint_hold` names the goal, the engine answers `done` and sends the countdown without a deadline, and nothing is confirmed after that until the person confirms the blueprint (DESIGN.md §25.2 Auto, §27.5 `blueprint_hold`).",
   "snapshot": {
     "contract_version": "current",
     "run_id": "run-1",
@@ -369,7 +369,7 @@
       },
       "response": {
         "request_id": "",
-        "status": "accepted"
+        "status": "done"
       },
       "events": [
         {

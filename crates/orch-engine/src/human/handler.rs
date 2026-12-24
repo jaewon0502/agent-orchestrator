@@ -1214,6 +1214,7 @@ impl Board {
             | ActionParams::BlueprintSetPlaybook { .. }
             | ActionParams::BlueprintRevise { .. }
             | ActionParams::BlueprintCancel {}
+            | ActionParams::BlueprintHold { .. }
             | ActionParams::PrepareRetry {}
             | ActionParams::ProofRerun { .. }
             | ActionParams::ProofFixCard { .. }
@@ -1266,6 +1267,9 @@ impl Board {
         }
         if let Some(done) = self.phase0_action(conn, req, live, now) {
             return done.map(|r| (r, Vec::new()));
+        }
+        if let ActionParams::BlueprintHold { goal_id } = &req.params {
+            return blueprint_hold_action(conn, req, goal_id, now);
         }
         if let ActionParams::LandingApply { goal_id, target } = &req.params {
             return self.landing_apply_action(conn, req, goal_id, *target, now);
@@ -3868,6 +3872,54 @@ fn blueprint_confirm_action(
         }
         Err(err) => map_blueprint_error(req, err),
     }
+}
+
+/// `blueprint_hold` (§27.5): Auto no longer confirms this design by itself. The goal is the one
+/// of the parameters; the stop is a countdown without a deadline, which the engine never starts
+/// again before the person confirmed.
+fn blueprint_hold_action(
+    conn: &mut Connection,
+    req: &ActionRequest,
+    goal_id: &str,
+    now: f64,
+) -> Result<(ActionResponse, Vec<UxEventBody>), ()> {
+    let only = |response| Ok((response, Vec::new()));
+    let named = TargetRef {
+        kind: Kind::Goal,
+        id: goal_id.to_owned(),
+    };
+    if req.target.as_ref().is_some_and(|t| *t != named) {
+        return only(bad_request_response(req));
+    }
+    let named = ActionRequest {
+        target: Some(named),
+        ..req.clone()
+    };
+    let goal_id = match resolve_phase0_goal(conn, &named, &["blueprint"], true)? {
+        Ok(gid) => gid,
+        Err(resp) => return only(resp),
+    };
+    let design = match load_blueprint(conn, &goal_id, None) {
+        Ok(design) => design,
+        Err(err) => return map_blueprint_error(req, err).and_then(only),
+    };
+    let auto = orch_store::v4::get_goal_v4_meta(conn, &goal_id)
+        .map_err(drop)?
+        .is_some_and(|m| m.approval_mode.as_deref() == Some(ApprovalMode::Auto.as_str()));
+    if design.is_none() || !auto {
+        return only(refused(req));
+    }
+    if let Err(err) =
+        drive::set_countdown(conn, &goal_id, "blueprint", Some(("blueprint", None)), now)
+    {
+        return map_session_error(req, err).and_then(only);
+    }
+    let stopped = UxEventBody::Countdown {
+        goal_id: goal_id.clone(),
+        purpose: "blueprint".to_owned(),
+        deadline_at: None,
+    };
+    Ok((done_with_goal_effect(req, goal_id), vec![stopped]))
 }
 
 /// The person's design or card file breaks a rule of the engine; nothing changed.
