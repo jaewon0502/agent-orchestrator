@@ -87,7 +87,7 @@ fn main() -> io::Result<()> {
     if prompt.contains("FAKE_LOOP") {
         // The same failing command again and again: only a rule of the watch ends this turn.
         fs::write("notes.txt", "draft\n")?;
-        let thread = write_rollout(true)?;
+        let thread = write_rollout(true, "workspace-write")?;
         println!(r#"{{"type":"thread.started","thread_id":"{thread}"}}"#);
         println!(r#"{{"type":"turn.started"}}"#);
         for n in 1..500 {
