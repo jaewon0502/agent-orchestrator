@@ -52,7 +52,7 @@ impl ManagedPlanner {
                 bound.invoke_plan(request, schema)
             })
         });
-        reply.usage = spent(reply.usage, &group);
+        reply.usage = spent(reply.usage, &group, &reply.answer);
         Ok(reply)
     }
 }
