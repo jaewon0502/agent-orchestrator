@@ -562,6 +562,8 @@ impl Screen<'_> {
                 "ui.operate.result.changed",
                 "ui.operate.offline",
                 "ui.operate.loading",
+                // A key pressed again before its input line opened counts as text.
+                "ui.operate.result.typed_ahead",
             ];
             if refused.iter().any(|key| has(&page, key)) {
                 self.press(key);

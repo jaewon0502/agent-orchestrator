@@ -16,13 +16,9 @@ pub(super) struct Unsent(pub &'static str);
 ///
 /// # Errors
 /// [`Unsent`] when a change has no event: a goal left (no event removes a goal), a new goal
-/// came before one the screen has, a place changed (the manager keeps the row of a place until
-/// a person would see a difference), recovery or the order of the phase-0 sessions changed, or
+/// came before one the screen has, recovery or the order of the phase-0 sessions changed, or
 /// a briefing was read (`briefing_ready` only adds one).
 pub(super) fn diff(prev: &Snapshot, next: &Snapshot) -> Result<Vec<UxEventBody>, Unsent> {
-    if prev.places != next.places {
-        return Err(Unsent("places"));
-    }
     if prev.recovery != next.recovery {
         return Err(Unsent("recovery"));
     }
@@ -30,6 +26,11 @@ pub(super) fn diff(prev: &Snapshot, next: &Snapshot) -> Result<Vec<UxEventBody>,
         return Err(Unsent("banners"));
     }
     let mut out = Vec::new();
+    if prev.places != next.places {
+        out.push(UxEventBody::Places {
+            places: next.places.clone(),
+        });
+    }
     if prev.engine != next.engine {
         out.push(UxEventBody::EngineHealth {
             engine: next.engine.clone(),
@@ -339,6 +340,21 @@ mod tests {
         assert_eq!(replay(&fyi, &mut next), next, "fyi to decide_now");
         let mut next = fyi.clone();
         assert_eq!(replay(&decide, &mut next), next, "decide_now to fyi");
+    }
+
+    /// The memory row of the machine changes often: a screen that had to start over for it would
+    /// drop the question the person is reading.
+    #[test]
+    fn a_change_of_a_place_is_told_without_a_new_snapshot() {
+        let file = include_str!("../../../orch-mock/scenarios/home_running.json");
+        let mut file: serde_json::Value = serde_json::from_str(file).unwrap();
+        let prev: Snapshot = serde_json::from_value(file["snapshot"].take()).unwrap();
+        let mut next = prev.clone();
+        next.places[0].free_gib = next.places[0].free_gib.map(|gib| gib / 2.0);
+        assert_ne!(prev.places, next.places);
+        let places = next.places.clone();
+        assert_eq!(diff(&prev, &next), Ok(vec![UxEventBody::Places { places }]));
+        assert_eq!(replay(&prev, &mut next), next);
     }
 
     /// §27.6: a countdown that starts, moves or stops is told as such.

@@ -202,8 +202,8 @@ impl Stall {
             Self::NoCrossVerifier => StallCode::NoCrossVerifier,
             Self::MergeQueueFull => StallCode::MergeQueueFull,
             Self::WorkerLimit => StallCode::WorkerLimit,
-            Self::MacOff => other("mac_off"),
-            Self::UndoChecks => other(UNDO_CHECKS),
+            Self::MacOff => StallCode::MacOff,
+            Self::UndoChecks => StallCode::UndoChecks,
             Self::WaitingEnv => StallCode::WaitingEnv,
             Self::Dispatch(why) => match why.as_str() {
                 "environment_check_failed" => StallCode::EnvironmentCheckFailed,
@@ -223,13 +223,8 @@ impl Stall {
             | Self::Behind(id) => Some(id.clone()),
             _ => None,
         };
-        // Its own words name what the contract has none for: an undo's checks, the person's
-        // switch for the Mac, or the machine.
-        let class = reason.class().unwrap_or(match self {
-            Self::UndoChecks => StallClass::Order,
-            Self::MacOff => StallClass::Person,
-            _ => StallClass::Environment,
-        });
+        // Its own words name what the contract has none for: the machine.
+        let class = reason.class().unwrap_or(StallClass::Environment);
         Some(StallReason {
             class,
             reason,
