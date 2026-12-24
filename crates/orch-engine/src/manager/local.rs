@@ -81,6 +81,62 @@ try:
 except Exception:
     pass
 "#;
+/// The `sitecustomize` of a check. An editable install (`uv sync`, `pip install -e`) sends
+/// imports to the person's folder: here they go to the same place in the copy, for the test
+/// process and for each Python that it starts, and the environment stays as it is. A path
+/// keeps its rank, so nothing in the copy comes before the standard library. A finder it does
+/// not know can still load the person's code; the file `outside` then says so.
+const FROM_COPY: &str = r#"import atexit, os, sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path[:] = [p for p in sys.path if os.path.abspath(p) != HERE]
+
+
+def same(path, other):
+    try:
+        return os.path.samefile(path, other)
+    except OSError:
+        return False
+
+
+def moved(path):
+    at, rest = os.path.realpath(path), []
+    while at != os.path.dirname(at) and not same(at, sys.prefix):
+        if same(at, SOURCE):
+            return os.path.join(COPY, *rest)
+        rest.insert(0, os.path.basename(at))
+        at = os.path.dirname(at)
+    return path
+
+
+@atexit.register
+def look():
+    for module in list(sys.modules.values()):
+        at = getattr(module, "__dict__", {}).get("__file__")
+        if isinstance(at, str) and moved(at) != at:
+            open(os.path.join(HERE, "outside"), "w").close()
+            break
+
+
+sys.path[:] = map(moved, sys.path)
+tables = []
+for name, module in list(sys.modules.items()):
+    if name.startswith("__editable__"):  # setuptools
+        tables += [getattr(module, "MAPPING", {}), getattr(module, "NAMESPACES", {})]
+    elif name == "editables.redirector":  # hatchling, pdm-backend
+        tables.append(module.RedirectingFinder._redirections)
+for table in tables:
+    for name, at in table.items():
+        table[name] = moved(at) if isinstance(at, str) else [moved(p) for p in at]
+
+own = sys.modules.pop(__name__)
+try:
+    import sitecustomize  # the environment's own
+except ImportError as e:
+    if e.name != __name__:
+        raise
+    sys.modules[__name__] = own
+"#;
 const MAX_TREE_BYTES: u64 = 1024 * 1024 * 1024;
 
 #[derive(Clone)]
@@ -89,6 +145,7 @@ pub struct Local {
     identity: String,
     shadows: Vec<String>,
     stop: Option<StatePaths>,
+    source: Option<PathBuf>,
 }
 
 /// Only these categories cross the execution boundary. Discard raw diagnostics.
@@ -377,6 +434,7 @@ impl Local {
             identity: String::new(),
             shadows: vec![],
             stop: None,
+            source: None,
         };
         local.probe().map_err(|_| Problem::Infra)?;
         Ok(local)
@@ -385,6 +443,14 @@ impl Local {
     #[must_use]
     pub fn with_stop(mut self, paths: &StatePaths) -> Self {
         self.stop = Some(paths.clone());
+        self
+    }
+
+    /// The person's folder: what the environment has installed from it is taken from the
+    /// checked tree instead.
+    #[must_use]
+    pub fn with_source(mut self, folder: Option<PathBuf>) -> Self {
+        self.source = folder;
         self
     }
 
@@ -498,7 +564,21 @@ impl Local {
         cmd.args(["-B", "-m", "pytest"])
             .args(&plan.argv[prefix..])
             .envs(plan.env);
+        let site = dir.work.with_file_name("site");
+        if let Some(source) = &self.source {
+            let text = |path: &Path| {
+                let path = path.to_str().ok_or(Problem::Infra)?;
+                Ok::<_, Problem>(serde_json::json!(path))
+            };
+            let paths = format!("SOURCE, COPY = {}, {}\n", text(source)?, text(&dir.work)?);
+            fs::create_dir(&site)?;
+            fs::write(site.join("sitecustomize.py"), paths + FROM_COPY)?;
+            cmd.env("PYTHONPATH", &site);
+        }
         let output = self.execute(cmd, CHECK_TIMEOUT, TAIL)?;
+        if site.join("outside").exists() {
+            return Err(Problem::Infra);
+        }
         let report = dir.report(&plan.junit_path, &output.stdout, baseline)?;
         Ok(Run {
             exit: output.exit,
@@ -512,7 +592,7 @@ impl Local {
         // sys.path. Keep built-in protections even on a narrower installation.
         let names: BTreeSet<String> = protected::builtin_shadow_names().into_iter().collect();
         let mut identity = Sha256::new();
-        identity.update(b"local-pytest-v1\0");
+        identity.update(b"local-pytest-v2\0");
         identity.update(self.python.as_os_str().as_encoded_bytes());
         let meta = self.python.metadata()?;
         identity.update(meta.dev().to_le_bytes());
@@ -820,6 +900,7 @@ mod tests {
             identity: String::new(),
             shadows: Vec::new(),
             stop: None,
+            source: None,
         };
         let mut command = dir.command(local.python()).unwrap();
         command.arg("30");
@@ -1169,6 +1250,86 @@ def test_red():
             local.run(&git, &tree, &check, false),
             Err(Problem::Infra)
         ));
+    }
+
+    #[test]
+    fn an_editable_install_of_the_persons_folder_gives_way_to_the_checked_tree() {
+        let Some(venv) = private_venv() else { return };
+        let root = tempfile::tempdir().unwrap();
+        let bare = root.path().join("bare.git");
+        let git = Git::new(&root.path().join("gitconfig"), GitOptions::default()).unwrap();
+        git.run(
+            &["init", "--bare", "-q", bare.to_str().unwrap()],
+            &Default::default(),
+        )
+        .unwrap();
+        let git = Canonical::new(git, &bare);
+        let write = |folder: &str, value: u32| {
+            let folder = root.path().join(folder);
+            fs::create_dir_all(folder.join("src/pkg")).unwrap();
+            fs::create_dir_all(folder.join("tests")).unwrap();
+            fs::write(
+                folder.join("src/pkg/__init__.py"),
+                format!("VALUE = {value}\n"),
+            )
+            .unwrap();
+            fs::write(
+                folder.join("tests/test_v.py"),
+                r#"import subprocess, sys
+import pkg
+
+def test_value():
+    assert pkg.VALUE == 2
+    code = "import pkg, sys; sys.exit(pkg.VALUE)"
+    assert subprocess.run([sys.executable, "-c", code]).returncode == 2
+"#,
+            )
+            .unwrap();
+            folder
+        };
+        let tree = git
+            .collect_tree(&write("work", 2), &CollectOpts::default())
+            .unwrap();
+        // The person's own files, with the same tests.
+        let source = write("source", 1);
+        let src = source.join("src");
+        let check = DoneCriterion {
+            runner: PYTEST.into(),
+            argv: vec!["pytest".into(), "tests".into()],
+            expect: Expect {
+                tests_min: 1,
+                failed: 0,
+                skipped: 0,
+            },
+        };
+        let run = || {
+            let local = Local::new(&venv.python)
+                .unwrap()
+                .with_source(Some(source.clone()));
+            local.run(&git, &tree, &check, false)
+        };
+        let pth = venv.site.join("project.pth");
+        // A path, as uv and hatchling write it, and then a finder, as setuptools does.
+        fs::write(&pth, format!("{}\n", src.display())).unwrap();
+        assert_eq!(run().ok().unwrap().report.passed(), 1);
+        let finder = |table: &str| {
+            format!(
+                "import sys\nfrom importlib.util import spec_from_file_location as spec\n\
+                 {table} = {{'pkg': {:?}}}\nclass Finder:\n    @staticmethod\n    \
+                 def find_spec(name, path=None, target=None):\n        \
+                 at = {table}.get(name)\n        \
+                 return at and spec(name, at + '/__init__.py')\n\
+                 sys.meta_path.append(Finder)\n",
+                src.join("pkg")
+            )
+        };
+        fs::write(&pth, "import __editable___project_finder\n").unwrap();
+        let module = venv.site.join("__editable___project_finder.py");
+        fs::write(&module, finder("MAPPING")).unwrap();
+        assert_eq!(run().ok().unwrap().report.passed(), 1);
+        // One that cannot be sent to the copy proves nothing about the checked tree.
+        fs::write(&module, finder("OTHER")).unwrap();
+        assert_eq!(run().err(), Some(Problem::Infra));
     }
 
     #[test]

@@ -1668,10 +1668,11 @@ impl<'a, P: Pool> Resident<'a, P> {
             lease: h.facts.lease,
         });
         let (paths, python) = (&self.paths, &self.python);
+        let source = runtime::source(&self.conn, &self.repo)?;
         let runner = super::ports::aside(
             answering.as_mut().map(|a| a as &mut dyn Pump),
             &mut self.conn,
-            || runtime::runner(paths, python),
+            || runtime::runner(paths, python, source),
         )?;
         let Some(full) = runtime::full_test(&self.conn, &self.repo)? else {
             return Ok(Readiness::Known);
