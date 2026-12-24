@@ -385,9 +385,14 @@ pub(super) fn board(inputs: &Inputs<'_>) -> TodoBoard {
         let level = changes.map_or(Level::Warn, |_| Level::High);
         let confirmed = changes.is_some();
         let mut row = resume_row(TodoKind::ResumePause, "all", None, level, since, confirmed);
-        row.detail = changes
-            .filter(|c| !c.is_empty())
-            .map(|c| shown(&c.join("; "), TextOrigin::Worker));
+        row.detail = changes.map(|c| {
+            if c.is_empty() {
+                // It was put back by hand. The stop still waits for a person.
+                shown("no difference left", TextOrigin::Engine)
+            } else {
+                shown(&c.join("; "), TextOrigin::Worker)
+            }
+        });
         add(row);
     }
     for stop in inputs.stops {

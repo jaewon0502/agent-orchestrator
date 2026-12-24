@@ -457,6 +457,8 @@ fn recent_merged<'a>(cards: &[&Head<'a>]) -> BTreeSet<&'a str> {
 struct PauseInfo {
     since: f64,
     lease_lost: bool,
+    /// Nobody paused: the canonical repository changed.
+    repository: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -476,14 +478,14 @@ fn pause_info(conn: &Connection, facts: &EngineFacts) -> Result<Option<PauseInfo
         .as_ref()
         .and_then(|v| v.get("since"))
         .and_then(Value::as_f64);
-    let lease_lost = val
+    let reason = val
         .as_ref()
         .and_then(|v| v.get("reason"))
-        .and_then(Value::as_str)
-        == Some("lease_lost");
+        .and_then(Value::as_str);
     Ok(Some(PauseInfo {
         since: since.or(facts.started_at).unwrap_or(0.0),
-        lease_lost,
+        lease_lost: reason == Some("lease_lost"),
+        repository: reason == Some(crate::control::REPOSITORY_CHANGED_PAUSE_REASON),
     }))
 }
 
@@ -500,11 +502,16 @@ fn repository_changes(conn: &Connection) -> Result<Option<Vec<String>>, StoreErr
 /// §27.3 `EngineHealth`: a full stop or a human queue pause reads as `"human"`, while a
 /// foreground lease loss (either in `kv` or `facts.lease == LeaseState::Lost`, which pauses
 /// nothing in unattended mode) reads as
-/// `"lease_lost"` (Mock rules D2, `recovery_lease_lost.json`).
+/// `"lease_lost"` (Mock rules D2, `recovery_lease_lost.json`). A stop for a changed repository
+/// gives no reason: the contract has no word for it, and no person paused.
 fn engine(facts: &EngineFacts, stops: &[StopRow], pause: Option<PauseInfo>) -> EngineHealth {
-    let human = pause.is_some_and(|p| !p.lease_lost) || stops.iter().any(|s| s.scope == "all");
+    let repository = pause.is_some_and(|p| p.repository);
+    let human = pause.is_some_and(|p| !p.lease_lost && !p.repository)
+        || stops.iter().any(|s| s.scope == "all");
     let reason = if human {
         Some("human")
+    } else if repository {
+        None
     } else if pause.is_some_and(|p| p.lease_lost)
         || (facts.lease == LeaseState::Lost && facts.modes.run_mode == RunMode::Foreground)
     {
@@ -512,9 +519,9 @@ fn engine(facts: &EngineFacts, stops: &[StopRow], pause: Option<PauseInfo>) -> E
     } else {
         None
     };
-    let state = match (facts.state, reason) {
-        (EngineState::Running, Some(_)) => EngineState::Paused,
-        (state, _) => state,
+    let state = match facts.state {
+        EngineState::Running if repository || reason.is_some() => EngineState::Paused,
+        state => state,
     };
     EngineHealth {
         state,
@@ -1086,6 +1093,37 @@ mod reference;
 mod tests {
     use super::*;
     use crate::human::wire;
+
+    /// §7.1: nobody paused, and the row says why the queue stands, also once the repository
+    /// is as it was again.
+    #[test]
+    fn a_stop_for_a_changed_repository_is_no_persons_pause_and_always_has_its_reason() {
+        let db = tempfile::tempdir().unwrap();
+        let mut conn = orch_store::open(db.path().join("orch.db")).unwrap();
+        orch_store::migrate(&mut conn).unwrap();
+        let mut facts = EngineFacts::new("run-1", 1.0);
+        facts.lease = LeaseState::Lost;
+        for (changes, detail) in [
+            (
+                vec!["hooks: added pre-commit".to_owned()],
+                "hooks: added pre-commit",
+            ),
+            (vec![], "no difference left"),
+        ] {
+            orch_store::write(&mut conn, |tx| {
+                crate::control::pause_for_repository(tx, "R1", &changes, None, 2.0)
+                    .map_err(|_| StoreError::Invalid("pause"))
+            })
+            .unwrap();
+            let snap = snapshot(&conn, &facts, 3.0, &mut TodoVersions::new()).unwrap();
+            assert_eq!(snap.engine.state, EngineState::Paused);
+            assert_eq!(snap.engine.paused_reason, None);
+            assert_eq!(snap.recovery, None);
+            let row = &snap.todo.decide_now[0];
+            assert_eq!(row.item_id, "resume_pause:all");
+            assert_eq!(row.detail.as_ref().map(|d| d.text()), Some(detail));
+        }
+    }
 
     #[test]
     fn wire_envelope_reserve_matches_max_id_ok_line() {
