@@ -13,7 +13,7 @@ use orch_store::{Connection, StoreError, work};
 
 use super::codec::{card_from_row, enum_text};
 use super::judging::single::{self, Judged};
-use super::{applied, backpressure, claim, engine, rules};
+use super::{applied, backpressure, claim, engine, oneway, rules};
 use crate::mergeq;
 use crate::model::{Card, CardKind, CardState, HoldKind, kind_str};
 use crate::router;
@@ -110,6 +110,8 @@ pub enum Stall {
     WorkerLimit,
     /// Merging waits for the checks of an undo a person asked for.
     UndoChecks,
+    /// A person has to let its hard-to-undo change merge (§25.5).
+    OneWayReview,
     /// It asked for a package and waits for the environment.
     WaitingEnv,
     /// What the manager noted: `environment_check_failed`, `baseline_unusable`,
@@ -158,6 +160,7 @@ impl Stall {
             Self::MergeQueueFull => "order:merge_queue_full".into(),
             Self::WorkerLimit => "order:worker_limit".into(),
             Self::UndoChecks => "order:undo_checks".into(),
+            Self::OneWayReview => "person:one_way_review".into(),
             Self::WaitingEnv => "environment:waiting_env".into(),
             Self::Dispatch(why) => format!("environment:{why}"),
             Self::Unreadable => "card:unreadable".into(),
@@ -190,6 +193,7 @@ impl Stall {
             | Self::NoCrossVerifier
             | Self::MergeQueueFull
             | Self::WorkerLimit
+            | Self::OneWayReview
             | Self::WaitingEnv
             | Self::Unreadable => false,
         }
@@ -383,6 +387,9 @@ impl World<'_> {
                 match self.noted(&merge_block_key(&card.repo_id))? {
                     Some(Stall::Dispatch(why)) if why == UNDO_CHECKS => Some(Stall::UndoChecks),
                     Some(why) => Some(why),
+                    None if oneway::asks(self.conn, &card.goal_id, &card.id)?.is_some() => {
+                        Some(Stall::OneWayReview)
+                    }
                     None => match mergeq::merge_blockers(card, &goal).into_iter().next() {
                         Some(id) => Some(Stall::Dependency(id)),
                         None => self.noted(&card_block_key(&card.id))?,

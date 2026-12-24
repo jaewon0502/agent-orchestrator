@@ -456,6 +456,45 @@ pub fn set_attempt_reported_model(
     Ok(n > 0)
 }
 
+/// Record what of an attempt's change is hard to undo: a list of `OneWayFlag` (§25.5).
+///
+/// # Errors
+/// A database failure.
+pub fn set_attempt_one_way(
+    tx: &Transaction<'_>,
+    attempt_id: &str,
+    one_way: &Value,
+) -> Result<(), StoreError> {
+    tx.execute(
+        "UPDATE attempts SET one_way_json = ? WHERE id = ?",
+        params![to_json_text(one_way)?, attempt_id],
+    )?;
+    Ok(())
+}
+
+/// The last attempt of a card that has a result, with its `one_way_json`: the change the card
+/// has now.
+///
+/// # Errors
+/// A database failure or a column that is not JSON.
+pub fn last_one_way(
+    conn: &Connection,
+    card_id: &str,
+) -> Result<Option<(String, Option<Value>)>, StoreError> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT id, one_way_json FROM attempts \
+         WHERE card_id = ? AND outcome = 'succeeded' AND result_tree != '' \
+         ORDER BY started_at DESC, rowid DESC LIMIT 1",
+    )?;
+    let mut rows = stmt.query([card_id])?;
+    let Some(row) = rows.next()? else {
+        return Ok(None);
+    };
+    let id: String = row.get(0)?;
+    let flags = from_opt_json(row.get(1)?, "attempts", "one_way_json", &id)?;
+    Ok(Some((id, flags)))
+}
+
 /// Read the V4 columns of an `attempts` row.
 pub fn get_attempt_v4_fields(
     conn: &Connection,

@@ -27,6 +27,12 @@ pub(super) fn step(
     Ok(Some((verb, message(key, &[]))))
 }
 
+/// A card that passed its gates and waits for a person's word (§25.5).
+pub(super) fn asked() -> (ActivityVerb, MessageRef) {
+    let stage = message(MessageKey::OneWayWaiting, &[]);
+    (ActivityVerb::Idle, stage)
+}
+
 /// How many new tests must fail without the work they are for (§30 X34).
 fn red_check(conn: &Connection, card: &CardRow) -> Result<(ActivityVerb, MessageRef), StoreError> {
     let rows = read::list_cards(
