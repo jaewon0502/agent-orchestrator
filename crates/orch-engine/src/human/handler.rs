@@ -70,6 +70,7 @@ use crate::manager::landing::{
     FallbackReason, LandingError, LandingOutcome, LandingRequest, land as run_landing,
     preview_commit_count as preview_landing_commit_count,
 };
+use crate::manager::packages::{self, Decided};
 use crate::manager::undo::{
     RevertCheckScope, UndoError, UndoGoalOutcome, UndoGoalPlan, UndoLastOutcome, UndoLastPlan,
     load_configured_undo_checks, plan_undo_goal, plan_undo_last_merge, prepare_undo_goal,
@@ -1227,6 +1228,7 @@ impl Board {
             | ActionParams::PrepareRetry {}
             | ActionParams::ProofRerun { .. }
             | ActionParams::ProofFixCard { .. }
+            | ActionParams::PackageDecide { .. }
             | ActionParams::PrepareFixAuto {}
             | ActionParams::PrepareBackToBlueprint {}
             | ActionParams::PrepareCancel {}
@@ -1350,7 +1352,7 @@ impl Board {
 
     /// A recovery choice made on its to-do row (§26.4), as the same choice without the row.
     /// `None` if the request names no row of a recovery menu. The row must be the one on
-    /// screen now, for the goal the request names.
+    /// screen now, for the goal or package request that `req` names.
     fn recovery_row(
         &self,
         req: &ActionRequest,
@@ -1365,25 +1367,29 @@ impl Board {
                 | ActionParams::LaunchReplaceCards { .. }
                 | ActionParams::ProofRerun { .. }
                 | ActionParams::ProofFixCard { .. }
+                | ActionParams::PackageDecide { .. }
         ) {
             return Ok(None);
         }
         let Some(item_id) = &req.item_id else {
             return Ok(None);
         };
-        let kinds: &[_] = match req.params {
+        let (subject, kinds): (_, &[_]) = match req.params {
             ActionParams::ProofRerun { .. } | ActionParams::ProofFixCard { .. } => {
-                &[TodoKind::ProofFailed]
+                (Kind::Goal, &[TodoKind::ProofFailed])
             }
-            _ => &[TodoKind::PrepFailed, TodoKind::PlanFailed],
+            ActionParams::PackageDecide { .. } => {
+                (Kind::PackageRequest, &[TodoKind::PackageRequest])
+            }
+            _ => (Kind::Goal, &[TodoKind::PrepFailed, TodoKind::PlanFailed]),
         };
-        let of_goal = req.target.as_ref().is_some_and(|t| {
-            t.kind == Kind::Goal
+        let of_row = req.target.as_ref().is_some_and(|t| {
+            t.kind == subject
                 && kinds
                     .iter()
                     .any(|k| *item_id == format!("{}:{}", k.as_str(), t.id))
         });
-        if !of_goal {
+        if !of_row {
             return Err(Box::new(bad_request_response(req)));
         }
         if let Some(version) = req.expect.item_version {
@@ -1492,6 +1498,10 @@ impl Board {
                     gate::request_fix(tx, bundle, now)
                 }))
             }
+            ActionParams::PackageDecide {
+                request_id,
+                decision,
+            } => Some(package_decide_action(conn, req, request_id, decision, now)),
             ActionParams::LaunchNow {} => {
                 Some(phase0_launch_action(conn, req, LaunchMode::Now, now))
             }
@@ -4044,6 +4054,43 @@ fn failed_proof_action(
         status: ActionStatus::Accepted,
         ..crate::control::done(req.request_id.clone())
     })
+}
+
+/// Take or refuse the package change a worker asked for (§25.5).
+fn package_decide_action(
+    conn: &mut Connection,
+    req: &ActionRequest,
+    request_id: &str,
+    decision: &str,
+    now: f64,
+) -> Result<ActionResponse, ()> {
+    let approve = match decision {
+        "approve" => true,
+        "reject" => false,
+        _ => return Ok(bad_request_response(req)),
+    };
+    if req.expect.merge_id.is_some()
+        || req.expect.blueprint.is_some()
+        || parse_id(request_id, Some(Kind::PackageRequest)).is_err()
+        || req
+            .target
+            .as_ref()
+            .is_some_and(|t| t.kind != Kind::PackageRequest || t.id != request_id)
+    {
+        return Ok(bad_request_response(req));
+    }
+    Ok(
+        match packages::decide(conn, request_id, approve, now).map_err(drop)? {
+            Decided::Done if approve => ActionResponse {
+                // The installation comes now.
+                status: ActionStatus::Accepted,
+                ..crate::control::done(req.request_id.clone())
+            },
+            Decided::Done => crate::control::done(req.request_id.clone()),
+            Decided::NotFound => not_found_response(req),
+            Decided::Stale => crate::control::stale(req.request_id.clone()),
+        },
+    )
 }
 
 fn launch_replace_cards_action(

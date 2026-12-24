@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
 
-use orch_contract::{Blueprint, Check};
+use orch_contract::{Blueprint, Check, Ecosystem};
 use serde_json::Value;
 
 use crate::criteria::{DoneCriterion, Expect};
@@ -47,6 +47,17 @@ impl Stack {
             Self::Jest => "jest",
             Self::Go => "go",
             Self::Cargo => "cargo",
+        }
+    }
+
+    /// Where its packages come from.
+    #[must_use]
+    pub fn ecosystem(self) -> Ecosystem {
+        match self {
+            Self::Pytest => Ecosystem::Pypi,
+            Self::Vitest | Self::Jest => Ecosystem::Npm,
+            Self::Go => Ecosystem::Go,
+            Self::Cargo => Ecosystem::Crates,
         }
     }
 

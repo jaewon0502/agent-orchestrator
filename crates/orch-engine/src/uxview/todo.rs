@@ -22,6 +22,7 @@ use orch_store::{Connection, StoreError};
 use sha2::{Digest, Sha256};
 
 use super::{PendingApply, shown};
+use crate::manager::packages::Shown;
 use crate::manager::previews::{self, Preview};
 use crate::phase0::{drive, gate};
 use crate::skills::PendingSkillsSummary;
@@ -119,6 +120,8 @@ pub(super) struct Inputs<'a> {
     pub phase0: Vec<Phase0Row>,
     pub failed_proofs: Vec<ProofBundle>,
     pub previews: Vec<(String, Preview)>,
+    /// Package changes that wait for the person, and those Auto made by its rule.
+    pub packages: (Vec<Shown>, Vec<Shown>),
 }
 
 /// The M1 previews of the running goals among `goals` (§25.5).
@@ -317,6 +320,78 @@ fn proof_failed_row(bundle: &ProofBundle) -> TodoItem {
     item
 }
 
+/// A package change a worker asked for: a question while it waits, news when Auto took it
+/// (§25.5).
+fn package_row(asked: &Shown, waits: bool) -> TodoItem {
+    use orch_contract::PackageChange::{Remove, Upgrade};
+    let request = &asked.request;
+    let title = match (request.change, waits) {
+        (Upgrade, true) => MessageKey::TodoPackageRequestUpgradeTitle,
+        (Remove, true) => MessageKey::TodoPackageRequestRemoveTitle,
+        (_, true) => MessageKey::TodoPackageRequestTitle,
+        (Upgrade, false) => MessageKey::TodoPackageAutoInstalledUpgradeTitle,
+        (Remove, false) => MessageKey::TodoPackageAutoInstalledRemoveTitle,
+        (_, false) => MessageKey::TodoPackageAutoInstalledTitle,
+    };
+    let answer = |key: &str, value: &str, label| ActionSpec {
+        key: key.to_owned(),
+        params: vec![ParamSpec {
+            name: "decision".to_owned(),
+            r#type: "choice".to_owned(),
+            required: true,
+            max_len: None,
+            choices: vec![ChoiceOption {
+                value: value.to_owned(),
+                label: plain(label),
+            }],
+        }],
+        ..action(
+            ActionKind::PackageDecide,
+            MessageKey::ActionPackageDecideLabel,
+            ConfirmNeed::None,
+        )
+    };
+    let (kind, level, actions) = if waits {
+        let actions = vec![
+            answer("enter", "approve", MessageKey::ValuePackageApprove),
+            answer("x", "reject", MessageKey::ValuePackageReject),
+        ];
+        (TodoKind::PackageRequest, Level::Warn, actions)
+    } else {
+        let dismiss = action(
+            ActionKind::TodoDismiss,
+            MessageKey::ActionTodoDismissLabel,
+            ConfirmNeed::None,
+        );
+        let actions = vec![ActionSpec {
+            key: "x".to_owned(),
+            ..dismiss
+        }];
+        (TodoKind::PackageAutoInstalled, Level::Info, actions)
+    };
+    let mut item = row(
+        item_id(kind, &request.request_id),
+        kind,
+        level,
+        TargetRef::new(Kind::PackageRequest, &request.request_id).ok(),
+        message(
+            title,
+            &[("card_id", Scalar::Str(request.card_id.clone()))],
+            vec![(
+                "package",
+                DisplayText::new(asked.spec.clone(), TextOrigin::Worker),
+            )],
+        ),
+        asked.at,
+        actions,
+    );
+    if !waits {
+        item.urgency = Urgency::Fyi;
+    }
+    item.package = Some(request.clone());
+    item
+}
+
 fn phase0_row(waiting: &Phase0Row) -> TodoItem {
     let (level, title) = match waiting.kind {
         TodoKind::PrepFailed => (Level::High, MessageKey::TodoPrepFailedTitle),
@@ -393,6 +468,9 @@ pub(super) fn board(inputs: &Inputs<'_>) -> TodoBoard {
     for bundle in &inputs.failed_proofs {
         add(proof_failed_row(bundle));
     }
+    for asked in &inputs.packages.0 {
+        add(package_row(asked, true));
+    }
     let mut decide_now: Vec<TodoItem> = rows.into_values().collect();
     // §26.4: the higher level first, then the older.
     decide_now.sort_by(|a, b| {
@@ -412,6 +490,10 @@ pub(super) fn board(inputs: &Inputs<'_>) -> TodoBoard {
     }
     for (goal_id, preview) in &inputs.previews {
         let item = m1_preview_row(goal_id, preview);
+        fyi_rows.entry(item.item_id.clone()).or_insert(item);
+    }
+    for asked in &inputs.packages.1 {
+        let item = package_row(asked, false);
         fyi_rows.entry(item.item_id.clone()).or_insert(item);
     }
     if let Some(skills) = inputs.pending_skills {

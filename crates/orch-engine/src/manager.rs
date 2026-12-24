@@ -28,6 +28,7 @@ pub mod live;
 pub mod local;
 mod merging;
 mod nonexec;
+pub(crate) mod packages;
 mod peaks;
 pub mod pinned;
 pub mod places;

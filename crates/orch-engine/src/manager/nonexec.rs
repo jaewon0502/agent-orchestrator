@@ -7,7 +7,7 @@ use crate::gitops::{
     tree_path_parts,
 };
 use crate::model::{CardKind, CardSpec};
-use crate::{protected, testfiles};
+use crate::{dependencies, protected, testfiles};
 
 const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
 const MAX_SCAN_BYTES: u64 = 4 * 1024 * 1024;
@@ -66,6 +66,27 @@ fn manifest_changed(
         }
     }
     Ok(compare(old.as_deref(), new.as_deref()))
+}
+
+/// The paths where the diff touches a dependency entry or a lock file, which the manager alone
+/// changes (§9.3, X27). A card of any kind asks for a package instead (§25.5). The reference
+/// has no such rule.
+pub(super) fn dependencies(
+    git: &Canonical,
+    changes: &[Change],
+) -> Result<Vec<String>, CanonicalError> {
+    let mut out = Vec::new();
+    for change in changes.iter().filter(|c| c.old_blob != c.new_blob) {
+        let path = glob_text(&change.path);
+        if dependencies::watched(&path)
+            && manifest_changed(git, change, |old, new| {
+                dependencies::changed(&path, old, new)
+            })?
+        {
+            out.push(path.into_owned());
+        }
+    }
+    Ok(out)
 }
 
 /// Keep all rule hits in diff order, including distinct violations on one path.

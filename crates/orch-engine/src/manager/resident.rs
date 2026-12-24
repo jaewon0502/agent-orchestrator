@@ -17,6 +17,7 @@ use super::claim::{Claim, StopKind};
 use super::end_mark::EndMark;
 use super::engine::{CardCache, Engine, Error, Result};
 use super::live::{Live, Output};
+use super::packages::{self, Packages};
 use super::places::Places;
 use super::planning::{self, Planner, Planning};
 use super::ports::{Clock, Facts, LiveJudge, Pressure, Pump, WorkResult, WorkerFailure};
@@ -236,6 +237,7 @@ pub struct Resident<'a, P> {
     /// joined before the lock goes.
     planning: Planning,
     proofs: Proofs,
+    packages: Packages,
     live: Live,
     _lock: ManagerLock,
 }
@@ -567,6 +569,7 @@ impl<'a, P: Pool> Resident<'a, P> {
             groups: Groups::default(),
             planning: Planning::default(),
             proofs: Proofs::default(),
+            packages: Packages::default(),
             live: Live::default(),
             _lock: lock,
         })
@@ -841,6 +844,23 @@ impl<'a, P: Pool> Resident<'a, P> {
         Ok(changed)
     }
 
+    /// Take the package change in progress further and, when `go_on`, start the next (§25.5).
+    fn install_packages(&mut self, go_on: bool) -> Result<bool> {
+        let mut changed = self.packages.collect(&mut self.conn, self.clock)?;
+        if go_on {
+            let cx = packages::Context {
+                git: &self.git,
+                paths: &self.paths,
+                repo: &self.repo,
+                python: &self.python,
+                clock: self.clock,
+                undoing: self.board().is_some_and(Board::undoing),
+            };
+            changed |= self.packages.advance(&mut self.conn, &cx)?;
+        }
+        Ok(changed)
+    }
+
     /// Observe foreground screen-lease expiry (`LeaseState::Lost` transition) and durably pause
     /// the queue for recovery (`RecoveryBanner`) before dispatching more work (DESIGN.md §27.6).
     fn sync_lease(&mut self) -> Result<bool> {
@@ -983,6 +1003,7 @@ impl<'a, P: Pool> Resident<'a, P> {
             && self.running.is_empty()
             && !self.planning.busy()
             && !self.proofs.busy()
+            && !self.packages.busy()
             && !self.board().is_some_and(Board::checking)
             && (crate::control::paused(&self.conn)? || !has_active_goal(&self.conn)?);
         if !quiet {
@@ -1111,10 +1132,13 @@ impl<'a, P: Pool> Resident<'a, P> {
         if self.stopping() {
             self.planning.cancel();
             self.proofs.cancel();
+            self.packages.cancel();
             self.plan(false)?;
             self.prove(false)?;
+            self.install_packages(false)?;
             let idle = !self.planning.busy()
                 && !self.proofs.busy()
+                && !self.packages.busy()
                 && !self.board().is_some_and(Board::checking);
             return Ok(if self.running.is_empty() && idle {
                 if stopped {
@@ -1155,6 +1179,7 @@ impl<'a, P: Pool> Resident<'a, P> {
         let paused = crate::control::paused(&self.conn)? || self.lease_loss_pause_pending;
         changed |= self.plan(!paused)?;
         changed |= self.prove(!paused)?;
+        changed |= self.install_packages(!paused)?;
         let mut engine = step_engine(
             &mut self.conn,
             &self.repo,
@@ -2224,7 +2249,7 @@ pub(super) mod tests {
     }
 
     /// Make main one commit of one file.
-    fn commit_main(git: &Canonical, path: &str, text: &str) -> Test {
+    pub(in crate::manager) fn commit_main(git: &Canonical, path: &str, text: &str) -> Test {
         let write = |args: &[&str], data: &[u8]| -> Test<String> {
             let out = git.run(
                 args,
@@ -2244,7 +2269,12 @@ pub(super) mod tests {
         Ok(())
     }
 
-    fn card(conn: &mut Connection, id: &str, state: &str, created_at: f64) -> Test {
+    pub(in crate::manager) fn card(
+        conn: &mut Connection,
+        id: &str,
+        state: &str,
+        created_at: f64,
+    ) -> Test {
         orch_store::write(conn, |tx| {
             tx.execute(
                 "INSERT INTO cards

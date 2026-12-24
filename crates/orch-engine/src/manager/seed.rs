@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ffi::OsString;
 
 use super::attempt::goal_inputs;
+use super::nonexec;
 use super::ports::Work;
 use super::pytest_collect;
 use crate::gitops::{CanonicalError, TreeEntry, glob_text};
@@ -24,7 +25,10 @@ pub(super) fn prepare(job: &Work<'_>) -> (String, Vec<String>) {
 fn prepare_seed(job: &Work<'_>, seed: &str) -> Result<(String, Vec<String>), CanonicalError> {
     let mut entries = job.git.ls_tree(seed)?;
     let start = job.git.ls_tree(job.start_tree)?;
-    let globs = restrictions(job, Some(&start));
+    let mut globs = restrictions(job, Some(&start));
+    // The manager alone changes these, and may have by now (§9.3, X27).
+    let changes = job.git.changes::<&str>(job.start_tree, seed, &[])?;
+    globs.extend(nonexec::dependencies(job.git, &changes)?);
     let reset = restore(&mut entries, &start, &globs);
     if reset.is_empty() {
         return Ok((seed.to_owned(), reset));

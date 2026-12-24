@@ -212,6 +212,9 @@ fn scan(
         .into_iter()
         .map(|(code, _)| code)
         .collect();
+    if !nonexec::dependencies(git, &changes)?.is_empty() {
+        failures.push("dependency_unmanaged");
+    }
     let lossless = changes.iter().all(|c| c.path.to_str().is_some());
     let mut patch = added::parse(&git.diff_text::<&str>(start, tree, &[])?);
     let mut omitted = Vec::new();

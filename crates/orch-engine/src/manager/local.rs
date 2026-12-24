@@ -20,7 +20,10 @@ use orch_contract::MockBoundary;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
-use super::envcache::{Base, Cache, Environment, Failure, Project, Recipe};
+use super::envcache::{
+    self, Base, Cache, Environment, Failure, Installer, Project, Recipe, Written,
+};
+use super::worker_status::MissingDependency;
 use crate::criteria::{self, DoneCriterion};
 use crate::gitops::{Canonical, check_oid};
 use crate::junit::{self, JunitReport, MAX_JUNIT_BYTES, PYTEST};
@@ -607,12 +610,25 @@ impl Local {
         stopped: &dyn Fn() -> bool,
     ) -> Result<Environment, Failure> {
         let cache = self.cache.as_ref().ok_or(Failure { log: Vec::new() })?;
-        let base = Base {
+        cache.get(recipe, folder, self.base(), stopped)
+    }
+
+    /// See [`envcache::change`].
+    pub(super) fn change(
+        &self,
+        asked: &MissingDependency,
+        folder: &Path,
+        stopped: &dyn Fn() -> bool,
+    ) -> Result<(Installer, Written), Failure> {
+        envcache::change(self.base(), folder, asked, stopped)
+    }
+
+    fn base(&self) -> Base<'_> {
+        Base {
             python: &self.python,
             identity: &self.interpreter,
             tools: &self.tools,
-        };
-        cache.get(recipe, folder, base, stopped)
+        }
     }
 
     fn probe(&mut self) -> Result<(), Problem> {

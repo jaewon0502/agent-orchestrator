@@ -528,6 +528,7 @@ impl Engine<'_> {
         let mut status = None;
         let mut claims = Value::Null;
         let mut blocked = None;
+        let mut package = None;
         let mut failed = None;
         let anchored = matches!(result, WorkResult::Collected(_));
         let tree = match result {
@@ -567,6 +568,7 @@ impl Engine<'_> {
                     status = Some(report.status);
                     claims = report.claims;
                     blocked = report.blocked_reason;
+                    package = report.missing_dependency;
                 }
                 if turn.tree.is_none() {
                     if self.worktrees.is_none_or(|root| {
@@ -641,6 +643,7 @@ impl Engine<'_> {
             result_tree: tree,
             changed,
             claims,
+            package,
             at: now,
         };
         // DN-15: the mark must survive a rollback of the second transaction.
@@ -1117,6 +1120,9 @@ impl Engine<'_> {
                         Some(&facts),
                         now,
                     );
+                }
+                if mark.waits_for_package(tx, c, &a.id, now)? {
+                    return Ok(());
                 }
                 return hold(
                     tx,

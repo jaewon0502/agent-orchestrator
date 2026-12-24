@@ -12,9 +12,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
+use orch_contract::{Ecosystem, PackageChange};
 use sha2::{Digest, Sha256};
 
 use super::local::{Problem, TAIL, execute};
+use super::worker_status::MissingDependency;
 use crate::loopback::Stubs;
 use crate::stacks::{Stack, Tools, toolchain_env};
 use crate::state::StatePaths;
@@ -90,6 +92,39 @@ impl Installer {
             Self::Pnpm => "pnpm-lock.yaml",
             Self::Go => "go.sum",
             Self::Cargo => "Cargo.lock",
+        }
+    }
+
+    /// What a change of the packages can rewrite, at the top of the repository.
+    fn files(self) -> [&'static str; 2] {
+        let manifest = match self {
+            Self::Uv => "pyproject.toml",
+            Self::Pip => return ["requirements.txt"; 2],
+            Self::Npm | Self::Pnpm => "package.json",
+            Self::Go => "go.mod",
+            Self::Cargo => "Cargo.toml",
+        };
+        [manifest, self.lock()]
+    }
+
+    /// The package manager that the project in `folder` keeps its packages of `ecosystem` with.
+    fn keeps(ecosystem: Ecosystem, folder: &Path) -> Option<Self> {
+        let has = |name: &str| folder.join(name).is_file();
+        match ecosystem {
+            Ecosystem::Pypi if has(Self::Uv.lock()) => Some(Self::Uv),
+            Ecosystem::Pypi if has(Self::Pip.lock()) => Some(Self::Pip),
+            Ecosystem::Pypi => {
+                let project = read_file(&folder.join("pyproject.toml"))
+                    .is_some_and(|text| contains(&text, b"[project]"));
+                Some(if project { Self::Uv } else { Self::Pip })
+            }
+            Ecosystem::Npm if has(Self::Pnpm.lock()) => Some(Self::Pnpm),
+            Ecosystem::Npm => (has("package.json")
+                && !["yarn.lock", "bun.lock", "bun.lockb"].into_iter().any(has))
+            .then_some(Self::Npm),
+            Ecosystem::Go => has("go.mod").then_some(Self::Go),
+            Ecosystem::Crates => has("Cargo.toml").then_some(Self::Cargo),
+            _ => None,
         }
     }
 
@@ -557,11 +592,166 @@ impl Cache {
 }
 
 fn log(dir: &Path) -> Vec<String> {
-    let text = fs::read(dir.join("install.log")).unwrap_or_default();
-    let text = crate::redact::redact(&String::from_utf8_lossy(&text)).to_string();
+    tail(&fs::read(dir.join("install.log")).unwrap_or_default())
+}
+
+fn tail(text: &[u8]) -> Vec<String> {
+    let text = crate::redact::redact(&String::from_utf8_lossy(text)).to_string();
     let lines: Vec<_> = text.lines().filter(|l| !l.trim().is_empty()).collect();
     let from = lines.len().saturating_sub(8);
     lines[from..].iter().map(|l| (*l).to_owned()).collect()
+}
+
+/// A file of the project, by its path, with what is in it now.
+pub(super) type Written = Vec<(String, Vec<u8>)>;
+
+/// Let the package manager of the project in `folder` make the change `asked` for, in its
+/// manifest and its lock file. The files that differ now come back; nothing is installed.
+///
+/// # Errors
+/// When no package manager here can, or it refuses.
+pub(super) fn change(
+    base: Base<'_>,
+    folder: &Path,
+    asked: &MissingDependency,
+    stopped: &dyn Fn() -> bool,
+) -> Result<(Installer, Written), Failure> {
+    let refused = |why: String| Failure { log: vec![why] };
+    let ecosystem = asked.ecosystem.as_str();
+    let installer = Installer::keeps(asked.ecosystem, folder)
+        .ok_or_else(|| refused(format!("no known {ecosystem} manifest and lock file here")))?;
+    let read = || installer.files().map(|name| read_file(&folder.join(name)));
+    let before = read();
+    if installer == Installer::Pip {
+        let text = String::from_utf8_lossy(before[0].as_deref().unwrap_or_default()).into_owned();
+        fs::write(folder.join(installer.lock()), requirements(&text, asked))
+            .map_err(|_| Failure { log: Vec::new() })?;
+    }
+    let private = tempfile::tempdir().map_err(|_| Failure { log: Vec::new() })?;
+    for args in steps(installer, folder, asked) {
+        let name = installer.name();
+        let program = base
+            .tools
+            .find(name)
+            .ok_or_else(|| refused(format!("{name}: not found")))?;
+        let mut cmd = command(&program, folder);
+        cmd.args(args)
+            .env("GOMODCACHE", private.path().join("mod"))
+            .env("UV_PROJECT_ENVIRONMENT", private.path().join("venv"))
+            .env("UV_PYTHON", base.python);
+        let output = execute(cmd, INSTALL_TIMEOUT, TAIL, true, stopped)
+            .map_err(|_| Failure { log: Vec::new() })?;
+        if output.exit != 0 {
+            return Err(Failure {
+                log: tail(&output.stdout),
+            });
+        }
+    }
+    let after = installer.files().into_iter().zip(read());
+    let written: BTreeMap<_, _> = after
+        .zip(before)
+        .filter(|((_, now), old)| now != old)
+        .filter_map(|((name, now), _)| Some((name.to_owned(), now?)))
+        .collect();
+    Ok((installer, written.into_iter().collect()))
+}
+
+/// The commands that make a change, in order. `uv` and `cargo` keep the versions of the other
+/// packages; npm and pnpm write no `node_modules`.
+fn steps(installer: Installer, folder: &Path, asked: &MissingDependency) -> Vec<Vec<String>> {
+    let (name, spec) = (asked.name.as_str(), asked.spec());
+    let (remove, upgrade) = (
+        asked.change == PackageChange::Remove,
+        asked.change == PackageChange::Upgrade,
+    );
+    let latest = if asked.version_spec.is_none() && upgrade {
+        format!("{name}@latest")
+    } else {
+        spec.clone()
+    };
+    let steps: Vec<Vec<&str>> = match installer {
+        Installer::Uv if remove => vec![vec!["remove", "--no-sync", name]],
+        Installer::Uv if upgrade => {
+            let base = name.split('[').next().unwrap_or(name);
+            vec![vec!["add", "--no-sync", "--upgrade-package", base, &spec]]
+        }
+        Installer::Uv => vec![vec!["add", "--no-sync", &spec]],
+        Installer::Pip => Vec::new(),
+        Installer::Npm => {
+            let (verb, what) = if remove {
+                ("uninstall", name)
+            } else {
+                ("install", latest.as_str())
+            };
+            vec![vec![
+                verb,
+                "--package-lock-only",
+                "--no-audit",
+                "--no-fund",
+                what,
+            ]]
+        }
+        Installer::Pnpm => {
+            let (verb, what) = if remove {
+                ("remove", name)
+            } else {
+                ("add", latest.as_str())
+            };
+            let mut args = vec![verb, "--config.lockfile-only=true"];
+            if folder.join("pnpm-workspace.yaml").is_file() {
+                args.push("--workspace-root");
+            }
+            args.push(what);
+            vec![args]
+        }
+        Installer::Go if remove => return vec![vec!["get".to_owned(), format!("{name}@none")]],
+        Installer::Go => vec![vec!["get", &latest]],
+        Installer::Cargo if upgrade && asked.version_spec.is_none() => {
+            vec![vec!["update", "--package", name]]
+        }
+        Installer::Cargo => {
+            let change = if remove {
+                vec!["remove", name]
+            } else {
+                vec!["add", &spec]
+            };
+            vec![change, vec!["update", "--workspace"]]
+        }
+    };
+    let owned = |args: Vec<&str>| args.into_iter().map(str::to_owned).collect();
+    steps.into_iter().map(owned).collect()
+}
+
+/// `requirements.txt` after a change: the lines that name the package go, and what it is now
+/// comes last.
+fn requirements(text: &str, asked: &MissingDependency) -> String {
+    let plain = |line: &str| -> String {
+        let end = |c: char| !(c.is_ascii_alphanumeric() || "-_.".contains(c));
+        let name = line.trim().split(end).next().unwrap_or_default();
+        name.to_ascii_lowercase().replace(['_', '.'], "-")
+    };
+    let name = plain(&asked.name);
+    let mut lines: Vec<String> = text
+        .lines()
+        .filter(|line| plain(line) != name)
+        .map(str::to_owned)
+        .collect();
+    if asked.change != PackageChange::Remove {
+        lines.push(asked.spec());
+    }
+    lines.iter().map(|line| format!("{line}\n")).collect()
+}
+
+fn command(program: &Path, cwd: &Path) -> Command {
+    let mut cmd = Command::new(program);
+    cmd.current_dir(cwd).env_clear().stdin(Stdio::null());
+    cmd.process_group(0).envs(toolchain_env());
+    for name in PASSED {
+        if let Some(value) = std::env::var_os(name) {
+            cmd.env(name, value);
+        }
+    }
+    cmd
 }
 
 struct Install<'a> {
@@ -589,7 +779,7 @@ impl Install<'_> {
         let tool = |name: &str| self.base.tools.find(name).ok_or(Problem::NoRunner);
         match self.recipe.installer {
             Installer::Uv => {
-                let mut sync = self.command(&tool("uv")?, &project);
+                let mut sync = command(&tool("uv")?, &project);
                 sync.args(["sync", "--frozen", "--no-install-project"])
                     .args(["--all-groups", "--all-extras", "--python"])
                     .arg(self.base.python)
@@ -597,7 +787,7 @@ impl Install<'_> {
                     .env("UV_LINK_MODE", "copy");
                 self.step(sync)?;
                 if !self.has_pytest(&python)? {
-                    let mut add = self.command(&tool("uv")?, &project);
+                    let mut add = command(&tool("uv")?, &project);
                     add.args(["pip", "install", "--python"])
                         .arg(&python)
                         .arg("pytest")
@@ -606,11 +796,11 @@ impl Install<'_> {
                 }
             }
             Installer::Pip => {
-                let mut make = self.command(self.base.python, &project);
+                let mut make = command(self.base.python, &project);
                 make.args(["-m", "venv"]).arg(&venv);
                 self.step(make)?;
                 let pip = || {
-                    let mut cmd = self.command(&python, &project);
+                    let mut cmd = command(&python, &project);
                     cmd.args(["-m", "pip", "install", "--no-input"])
                         .arg("--disable-pip-version-check");
                     cmd
@@ -629,12 +819,12 @@ impl Install<'_> {
                 }
             }
             Installer::Npm => {
-                let mut ci = self.command(&tool("npm")?, &project);
+                let mut ci = command(&tool("npm")?, &project);
                 ci.args(["ci", "--no-audit", "--no-fund"]);
                 self.step(ci)?;
             }
             Installer::Pnpm => {
-                let mut install = self.command(&tool("pnpm")?, &project);
+                let mut install = command(&tool("pnpm")?, &project);
                 install.args(["install", "--frozen-lockfile"]).args([
                     "--config.package-import-method=copy",
                     "--config.confirm-modules-purge=false",
@@ -642,7 +832,7 @@ impl Install<'_> {
                 self.step(install)?;
             }
             Installer::Go => {
-                let mut download = self.command(&tool("go")?, self.folder);
+                let mut download = command(&tool("go")?, self.folder);
                 download
                     .args(["mod", "download"])
                     .env("GOMODCACHE", self.dir.join("mod"));
@@ -650,7 +840,7 @@ impl Install<'_> {
             }
             Installer::Cargo => {
                 // Cargo wants the targets of the manifests too, so it reads the copy.
-                let mut fetch = self.command(&tool("cargo")?, self.folder);
+                let mut fetch = command(&tool("cargo")?, self.folder);
                 fetch
                     .args(["fetch", "--locked"])
                     .env("CARGO_HOME", self.dir.join("cargo"));
@@ -661,18 +851,6 @@ impl Install<'_> {
         fs::write(self.dir.join("ready"), "")?;
         fs::set_permissions(self.dir.join("ready"), fs::Permissions::from_mode(0o444))?;
         Ok(())
-    }
-
-    fn command(&self, program: &Path, cwd: &Path) -> Command {
-        let mut cmd = Command::new(program);
-        cmd.current_dir(cwd).env_clear().stdin(Stdio::null());
-        cmd.process_group(0).envs(toolchain_env());
-        for name in PASSED {
-            if let Some(value) = std::env::var_os(name) {
-                cmd.env(name, value);
-            }
-        }
-        cmd
     }
 
     /// One command of the installation. What it says goes to `install.log`.
@@ -687,7 +865,7 @@ impl Install<'_> {
     }
 
     fn has_pytest(&self, python: &Path) -> Result<bool, Problem> {
-        let mut cmd = self.command(python, self.dir);
+        let mut cmd = command(python, self.dir);
         cmd.args(["-I", "-c", "import pytest"]);
         Ok(execute(cmd, INSTALL_TIMEOUT, TAIL, true, self.stopped)?.exit == 0)
     }
@@ -748,6 +926,12 @@ pub(super) mod tests {
 [ "$1" = --version ] && { echo 10.0.0; exit 0; }
 echo "run $*" >> "$HOME_OF_TEST/npm.log"
 [ -n "$GITHUB_TOKEN" ] && exit 9
+case "$1" in install|uninstall)
+  echo '{"packages":{"changed":{}}}' > package-lock.json
+  for what in "$@"; do :; done
+  echo "{\"$1\":\"$what\"}" > package.json
+  exit 0;;
+esac
 grep -q broken package-lock.json && { echo 'npm error 404 no such package'; exit 1; }
 mkdir -p node_modules/.bin node_modules/vitest node_modules/@scope/a
 echo "$VITEST" > node_modules/vitest/vitest.mjs
@@ -884,6 +1068,125 @@ ln -s ../packages/own node_modules/own
         machine.cache().forget_failures();
         assert!(machine.get(none).is_err());
         assert_eq!(machine.runs("npm.log"), 2);
+    }
+
+    fn asked(
+        ecosystem: Ecosystem,
+        name: &str,
+        spec: &str,
+        change: PackageChange,
+    ) -> MissingDependency {
+        MissingDependency {
+            ecosystem,
+            name: name.to_owned(),
+            version_spec: (!spec.is_empty()).then(|| spec.to_owned()),
+            change,
+            reason: String::new(),
+        }
+    }
+
+    #[test]
+    fn a_change_of_the_packages_is_made_by_the_projects_own_manager() {
+        use Ecosystem::{Crates, Go, Npm, Pypi};
+        use PackageChange::{Add, Remove, Upgrade};
+        let machine = Machine::new();
+        let base = Base {
+            python: Path::new("/nowhere/python"),
+            identity: "one",
+            tools: &machine.tools,
+        };
+        let change = |what: &MissingDependency| change(base, &machine.project(), what, &|| false);
+        let react = asked(Npm, "react", "^18", Add);
+        assert!(change(&react).unwrap_err().log[0].contains("no known npm"));
+
+        machine.write("package.json", "{}");
+        machine.write("package-lock.json", LOCK);
+        let (installer, files) = change(&react).unwrap();
+        assert_eq!(installer, Installer::Npm);
+        assert_eq!(
+            files,
+            [
+                (
+                    "package-lock.json".to_owned(),
+                    b"{\"packages\":{\"changed\":{}}}\n".to_vec()
+                ),
+                (
+                    "package.json".to_owned(),
+                    b"{\"install\":\"react@^18\"}\n".to_vec()
+                ),
+            ]
+        );
+        // The same answer again changes no file.
+        assert_eq!(change(&react).unwrap().1, []);
+        assert_eq!(
+            change(&asked(Npm, "react", "", Remove)).unwrap().1[0].1,
+            b"{\"uninstall\":\"react\"}\n"
+        );
+
+        // pip has no command for it: the manager writes the line.
+        machine.write("requirements.txt", "# ours\nPandas==1.5  # old\nattrs\n");
+        for (what, now) in [
+            (
+                asked(Pypi, "pandas", ">=2", Upgrade),
+                "# ours\nattrs\npandas>=2\n",
+            ),
+            (asked(Pypi, "attrs", "", Remove), "# ours\npandas>=2\n"),
+            (
+                asked(Pypi, "ruff", "0.9", Add),
+                "# ours\npandas>=2\nruff==0.9\n",
+            ),
+        ] {
+            let (installer, files) = change(&what).unwrap();
+            assert_eq!(installer, Installer::Pip);
+            let now = ("requirements.txt".to_owned(), now.as_bytes().to_vec());
+            assert_eq!(files, [now]);
+        }
+
+        let folder = machine.project();
+        let line = |installer, what: &MissingDependency| {
+            let steps = steps(installer, &folder, what);
+            let lines: Vec<_> = steps.iter().map(|args| args.join(" ")).collect();
+            lines.join("; ")
+        };
+        for (installer, what, args) in [
+            (
+                Installer::Uv,
+                asked(Pypi, "pandas[excel]", ">=2", Upgrade),
+                "add --no-sync --upgrade-package pandas pandas[excel]>=2",
+            ),
+            (
+                Installer::Uv,
+                asked(Pypi, "pandas", "", Remove),
+                "remove --no-sync pandas",
+            ),
+            (
+                Installer::Pnpm,
+                asked(Npm, "@scope/a", "", Upgrade),
+                "add --config.lockfile-only=true @scope/a@latest",
+            ),
+            (
+                Installer::Go,
+                asked(Go, "golang.org/x/text", "v0.20.0", Add),
+                "get golang.org/x/text@v0.20.0",
+            ),
+            (
+                Installer::Go,
+                asked(Go, "golang.org/x/text", "", Remove),
+                "get golang.org/x/text@none",
+            ),
+            (
+                Installer::Cargo,
+                asked(Crates, "serde", "1", Add),
+                "add serde@1; update --workspace",
+            ),
+            (
+                Installer::Cargo,
+                asked(Crates, "serde", "", Upgrade),
+                "update --package serde",
+            ),
+        ] {
+            assert_eq!(line(installer, &what), args);
+        }
     }
 
     /// A Python whose venv has the same script for its interpreter. pytest is not among the

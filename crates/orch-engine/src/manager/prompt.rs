@@ -28,6 +28,8 @@ const DONE: &str =
     r#"{"status":"done","claims":{"done":"","remaining":"","caution":"","ruled_out":[]}}"#;
 const BLOCKED: &str = r#"{"status":"blocked","blocked_reason":"missing_env","claims":{"done":"","remaining":"","caution":"","ruled_out":[]}}"#;
 
+const MISSING: &str = r#"{"status":"blocked","blocked_reason":"missing_dependency","missing_dependency":{"ecosystem":"pypi","name":"pandas","version_spec":">=2","change":"add","reason":""},"claims":{"done":"","remaining":"","caution":"","ruled_out":[]}}"#;
+
 pub(super) fn marker() -> String {
     let mut bytes = [0; 8];
     if std::fs::File::open("/dev/urandom")
@@ -284,6 +286,16 @@ pub(super) fn render(job: &Work<'_>, seed_reset: &[String]) -> String {
             BLOCKED_REASONS.join(", ")
         ),
         BLOCKED.into(),
+        "The manager alone changes dependency entries and lock files, such as package.json \
+         dependencies, pyproject.toml dependencies, requirements.txt, go.mod and Cargo.toml \
+         dependencies: a change that touches them fails with dependency_unmanaged. When you need \
+         a package added, upgraded or removed, do what you can without it and end with \
+         blocked_reason missing_dependency and one missing_dependency object. ecosystem is one \
+         of pypi, npm, crates, go and system, change is one of add, upgrade and remove, and \
+         version_spec can be empty. Name a package of the public registry, not an address or a \
+         path. The next attempt goes on from your files with the package installed."
+            .into(),
+        MISSING.into(),
         "Fill in done, remaining and caution with strings. List approaches you tried and \
          rejected in ruled_out as an array of strings."
             .into(),
@@ -325,9 +337,11 @@ mod tests {
 
     #[test]
     fn report_examples_match_the_worker_protocol() {
-        for sample in [DONE, BLOCKED] {
+        for sample in [DONE, BLOCKED, MISSING] {
             assert!(parse_worker_status(&json!(sample)).is_some());
         }
+        let asked = parse_worker_status(&json!(MISSING)).unwrap();
+        assert_eq!(asked.missing_dependency.unwrap().spec(), "pandas>=2");
     }
 
     #[test]

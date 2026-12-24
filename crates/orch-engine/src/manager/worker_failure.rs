@@ -181,6 +181,7 @@ impl Engine<'_> {
             result_tree: None,
             changed: false,
             claims: Value::Null,
+            package: None,
             at: now,
         };
         write(self.conn, |tx| {

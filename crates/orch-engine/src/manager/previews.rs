@@ -598,7 +598,7 @@ fn fingerprint(root: &Path, cancel: &AtomicBool) -> io::Result<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::cell::Cell;
     use std::ffi::OsStr;
     use std::time::{Duration, Instant};
@@ -632,12 +632,12 @@ mod tests {
         .unwrap()
     }
 
-    fn shows() -> ProofStep {
+    pub(in crate::manager) fn shows() -> ProofStep {
         step("p1", "success", &["/bin/cat", "app.txt"], None, 0)
     }
 
     /// The blueprint of the Mock's web scenario with `steps` as the proofs of M1.
-    fn blueprint(steps: Vec<ProofStep>) -> Test<Blueprint> {
+    pub(in crate::manager) fn blueprint(steps: Vec<ProofStep>) -> Test<Blueprint> {
         let scenario: Value =
             serde_json::from_str(include_str!("../../../orch-mock/scenarios/s1_web.json"))?;
         let stored = scenario["script"]

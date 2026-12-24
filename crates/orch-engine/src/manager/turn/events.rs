@@ -7,6 +7,7 @@ use std::path::Path;
 use std::process::ExitStatus;
 use std::time::{Duration, SystemTime};
 
+use orch_contract::{Ecosystem, PackageChange};
 use orch_harness::{
     ErrorKind, EventBody, Launch, RateStatus, ResultEvent, Role, ToolResult, ToolUse, WorkerAdapter,
 };
@@ -33,6 +34,13 @@ pub(super) fn schema(role: Role) -> String {
             "properties":{
                 "status":{"type":"string","enum":["done","blocked"]},
                 "blocked_reason":{"type":"string","enum":BLOCKED_REASONS},
+                "missing_dependency":{"type":"object","additionalProperties":false,
+                    "required":["ecosystem","name","change","reason"],
+                    "properties":{
+                        "ecosystem":{"type":"string","enum":Ecosystem::ALL},
+                        "name":string,"version_spec":string,
+                        "change":{"type":"string","enum":PackageChange::ALL},
+                        "reason":string}},
                 "claims":{"type":"object","additionalProperties":false,
                     "required":["done","remaining","caution","ruled_out"],
                     "properties":{"done":string,"remaining":string,"caution":string,
