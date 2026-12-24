@@ -735,14 +735,10 @@ pub(super) fn project(snapshot: &Snapshot) -> Board {
     let todos = decide_order(snapshot);
     let mut notes: Vec<_> = snapshot.todo.fyi.iter().collect();
     notes.sort_by(|a, b| b.created_at.total_cmp(&a.created_at));
+    let goals = goal_order(snapshot);
     let mut board = Board {
         run_id: Some(snapshot.run_id.clone()),
-        project: plain(
-            snapshot
-                .goals
-                .first()
-                .map_or(&snapshot.run_id, |g| &g.repo_id),
-        ),
+        project: plain(goals.first().map_or(&snapshot.run_id, |g| &g.repo_id)),
         status: status.into(),
         stopped,
         merged: snapshot.counters.merged_today,
@@ -753,8 +749,7 @@ pub(super) fn project(snapshot: &Snapshot) -> Board {
             .heartbeat_age_s
             .filter(|v| v.is_finite() && *v >= 0.)
             .map(|secs| secs as u64),
-        goals: snapshot
-            .goals
+        goals: goals
             .iter()
             .map(|g| Goal {
                 title: format!("{}  {}", plain(&g.goal_id), plain(&g.title.text)),
@@ -786,6 +781,15 @@ pub(super) fn project(snapshot: &Snapshot) -> Board {
     group_blockers(&mut board, &todos, snapshot, engine_blocked);
     place_constraints(&mut board, snapshot, engine_blocked);
     board
+}
+
+/// The goals that still run, the newest first, then the ended ones. The home has room for three,
+/// and an order by id does not move a row while the person reads it.
+fn goal_order(snapshot: &Snapshot) -> Vec<&GoalRow> {
+    use GoalPhase::*;
+    let mut goals: Vec<_> = snapshot.goals.iter().rev().collect();
+    goals.sort_by_key(|g| matches!(g.phase, Landed | Done | SeedOnly | Cancelled));
+    goals
 }
 
 /// What holds for this goal and not for every one (§26.1).
@@ -1026,6 +1030,29 @@ mod tests {
             let row = decision(item, &snapshot);
             assert_eq!((row.title.as_str(), row.detail.as_str()), (title, detail));
         }
+    }
+
+    #[test]
+    fn the_newest_running_goal_comes_first_on_the_home() {
+        let mock = MockEngine::load("home_running").unwrap();
+        let mut snapshot = mock.state().clone();
+        let goal = snapshot.goals[0].clone();
+        let row = |id: &str, phase| GoalRow {
+            goal_id: id.into(),
+            repo_id: format!("R-{id}"),
+            phase,
+            ..goal.clone()
+        };
+        snapshot.goals = vec![
+            row("G1", GoalPhase::Done),
+            row("G2", GoalPhase::Running),
+            row("G3", GoalPhase::Cancelled),
+            row("G4", GoalPhase::Blueprint),
+        ];
+        let board = project(&snapshot);
+        let ids = board.goals.iter().map(|g| &g.title[..2]);
+        assert_eq!(ids.collect::<Vec<_>>(), ["G4", "G2", "G3", "G1"]);
+        assert_eq!(board.project, "R-G4");
     }
 
     /// The row has no action of its own (§23.1), so its page says how to get a route.
