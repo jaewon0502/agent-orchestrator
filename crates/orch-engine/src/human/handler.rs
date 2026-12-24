@@ -57,7 +57,7 @@ use self::accepted::{Job, Refusal, Task, refuse_undo};
 use super::confirm::{Admit, Ask, ConfirmGate, Known, request_hash};
 use super::server::{EventSource, Handler, PeerContext};
 use super::wire::{ErrorCode, WireError};
-use crate::diff::{DiffError, diff_view, valid_relative_path};
+use crate::diff::{DiffError, diff_view, name_cards, valid_relative_path};
 use crate::feedback::{SubmitOutcome, submit_feedback};
 use crate::gitops::{Canonical, CollectOpts, Git, GitOptions, WIP_PREFIX, check_attempt_id};
 use crate::hold_actions::{
@@ -4966,7 +4966,9 @@ fn map_diff_error(err: DiffError) -> WireError {
         DiffError::Io(io_err) if io_err.kind() == std::io::ErrorKind::NotFound => {
             WireError::new(ErrorCode::NotFound)
         }
-        DiffError::GitFailed { .. } | DiffError::Io(_) => WireError::new(ErrorCode::Internal),
+        DiffError::GitFailed { .. } | DiffError::Io(_) | DiffError::Store(_) => {
+            WireError::new(ErrorCode::Internal)
+        }
     }
 }
 
@@ -5016,7 +5018,9 @@ fn query_diff(
             let (Some(base), Some(head)) = (first_base, last_head) else {
                 return Err(WireError::new(ErrorCode::NotFound));
             };
-            diff_view(&repo_path, &base, &head, path).map_err(map_diff_error)
+            let mut view = diff_view(&repo_path, &base, &head, path).map_err(map_diff_error)?;
+            name_cards(&ro, &repo_path, goal_id, &mut view).map_err(map_diff_error)?;
+            Ok(view)
         }
         DiffSelector::Card(card_id) => {
             let card = orch_store::read::get_card(&ro, card_id)

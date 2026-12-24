@@ -19,9 +19,13 @@ use std::process::{Child, ChildStdout, Command, Stdio};
 use std::thread::{self, JoinHandle};
 
 use orch_contract::{DiffFile, DiffView, DisplayText, TextOrigin};
+use orch_store::read::{self, CardRow};
+use orch_store::{Connection, StoreError};
 
 use crate::clean::strip_controls;
 use crate::gitops::TRANSPORT_ENV;
+use crate::model::parse_kind;
+use crate::protected;
 use crate::redact::redact;
 
 /// Maximum files included in a [`DiffView`].
@@ -68,6 +72,7 @@ pub enum DiffError {
     InvalidRevision(&'static str),
     GitFailed { op: &'static str, detail: String },
     Io(io::Error),
+    Store(StoreError),
 }
 
 impl fmt::Display for DiffError {
@@ -77,6 +82,7 @@ impl fmt::Display for DiffError {
             Self::InvalidRevision(msg) => f.write_str(msg),
             Self::GitFailed { op, detail } => write!(f, "git {op} failed: {detail}"),
             Self::Io(err) => err.fmt(f),
+            Self::Store(err) => err.fmt(f),
         }
     }
 }
@@ -85,8 +91,15 @@ impl std::error::Error for DiffError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Io(err) => Some(err),
+            Self::Store(err) => Some(err),
             _ => None,
         }
+    }
+}
+
+impl From<StoreError> for DiffError {
+    fn from(err: StoreError) -> Self {
+        Self::Store(err)
     }
 }
 
@@ -243,6 +256,96 @@ pub fn diff_view_with_limits(
         files,
         truncated: view_truncated,
     })
+}
+
+/// Name the cards of `goal_id` whose merges changed each file of `view`, and their kinds
+/// (§27.10 `DiffFile`). The tests of a pinned test card reach main with the build they are for.
+/// A file that none of these merges changed keeps no answer, and an undone merge counts nowhere.
+///
+/// # Errors
+/// A database failure, or [`DiffError`] when git fails.
+pub fn name_cards(
+    conn: &Connection,
+    repo: &Path,
+    goal_id: &str,
+    view: &mut DiffView,
+) -> Result<(), DiffError> {
+    let of_goal = read::CardFilter {
+        goal_id: Some(goal_id),
+        ..Default::default()
+    };
+    let cards = read::list_cards(conn, of_goal)?;
+    let card = |id: &str| cards.iter().find(|c| c.id == id);
+    let mut stmt = conn
+        .prepare(
+            "SELECT m.card_id, m.expected_old_sha, m.candidate_sha FROM merges m \
+             JOIN cards c ON c.id = m.card_id WHERE c.goal_id = ?1 AND m.status = 'merged' \
+               AND m.revert_of IS NULL AND NOT EXISTS (SELECT 1 FROM merges r \
+                   WHERE r.revert_of = m.id AND r.status = 'merged') \
+               AND m.expected_old_sha != '' AND m.candidate_sha != '' \
+             ORDER BY COALESCE(m.merged_at, m.updated_at), m.rowid",
+        )
+        .map_err(StoreError::from)?;
+    let merges = stmt
+        .query_map([goal_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .and_then(|rows| rows.collect::<Result<Vec<(String, String, String)>, _>>())
+        .map_err(StoreError::from)?;
+    let mut by_file: HashMap<String, Vec<&CardRow>> = HashMap::new();
+    for (id, base, head) in &merges {
+        let Some(merged) = card(id) else { continue };
+        let pinned = &merged.spec["acceptance"];
+        let tests = pinned["card"].as_str().and_then(card);
+        let globs: Vec<&str> = pinned["paths"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|p| p.as_str())
+            .collect();
+        for path in changed_paths(repo, base, head)? {
+            let by = tests
+                .filter(|_| protected::matches_any(&path, &globs, true))
+                .unwrap_or(merged);
+            let files = by_file.entry(path).or_default();
+            if !files.iter().any(|c| c.id == by.id) {
+                files.push(by);
+            }
+        }
+    }
+    for file in &mut view.files {
+        let Some(cards) = by_file.get(&file.path) else {
+            continue;
+        };
+        let mut kinds = Vec::new();
+        for kind in cards.iter().filter_map(|c| parse_kind(&c.kind)) {
+            if !kinds.contains(&kind) {
+                kinds.push(kind);
+            }
+        }
+        let ids = cards.iter().take(DiffFile::CARDS_MAX);
+        file.card_ids = Some(ids.map(|c| c.id.clone()).collect());
+        file.card_kinds = Some(kinds);
+    }
+    Ok(())
+}
+
+/// The paths that differ between two commits, a renamed file under both of its names.
+fn changed_paths(repo: &Path, base: &str, head: &str) -> Result<Vec<String>, DiffError> {
+    let (base, head) = (resolve_commit(repo, base)?, resolve_commit(repo, head)?);
+    let args = [
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-renames",
+        "--name-only",
+        "-z",
+        &base.full,
+        &head.full,
+    ];
+    let raw = run_git_bytes(repo, "diff --name-only", &args)?;
+    let paths = raw.split(|b| *b == 0).filter(|p| !p.is_empty());
+    Ok(paths
+        .filter_map(|p| String::from_utf8(p.to_vec()).ok())
+        .collect())
 }
 
 /// Summary diff statistics between commits `base` and `head`.

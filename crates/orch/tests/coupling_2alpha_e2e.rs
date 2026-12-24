@@ -89,7 +89,7 @@ use orch_engine::uxview::doctor::{DoctorInputs, doctor_report, save_last_report}
 use orch_engine::uxview::peek::PeekStore;
 use orch_engine::uxview::peek::harness_event::{Event, EventBody};
 use orch_store::write::kv_set;
-use orch_tui::link::{EngineLink, LinkAccess, LinkError, ProofTarget, Sync};
+use orch_tui::link::{DiffTarget, EngineLink, LinkAccess, LinkError, ProofTarget, Sync};
 use serde_json::Value;
 
 const NOW: f64 = 1_765_500_000.0;
@@ -1127,9 +1127,12 @@ fn full_2alpha_mvp_flow_screen0_to_screen5_proof_landing_undo_hold_settings_doct
     let brief = link.briefing(&brief_id).unwrap();
     assert_eq!(brief.goal_id.as_deref(), Some(goal_id.as_str()));
     assert_eq!(brief.stats.cards_done, 1);
-    // The worker wrote one line in one new file.
+    // The worker wrote one line in one new file, and the diff names its card.
     let size = brief.stats.change_size.expect("how much changed");
     assert_eq!((size.files, size.added, size.removed), (1, 1, 0));
+    let diff = link.diff(DiffTarget::Goal(&goal_id), None).unwrap();
+    let by: Vec<_> = diff.files.iter().map(|f| f.card_ids.as_deref()).collect();
+    assert_eq!(by, [Some(&[card_id.clone()][..])]);
     // The stored target is the applied policy's, as the snapshot shows it, not the default.
     assert_eq!(brief.verify_share.target, 0.57);
     let shown = link.snapshot().unwrap();
