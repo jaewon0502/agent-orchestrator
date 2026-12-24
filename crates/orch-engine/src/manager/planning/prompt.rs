@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use orch_contract::{Blueprint, Phase0Session, ProofBundle};
+use orch_contract::{Blueprint, Phase0Session, PlaybookKind, ProofBundle};
 use serde_json::json;
 
 use super::super::blind::{section, wrap};
@@ -28,6 +28,8 @@ const QUESTIONS: &str = "
 Task: decide what must be asked before this goal can be designed.
 - Ask only what changes the design and what neither the goal nor the repository answers. Ask \
 nothing when the goal is clear: an empty list is a good answer.
+- Ask first about what is hard to change later: how data is stored, what other programs call, \
+the format of files that stay. Decide what is easy to change yourself, and do not ask about it.
 - Each question has exactly three options that exclude each other. Put the one you recommend \
 first: it is taken when the person does not choose.
 ";
@@ -194,11 +196,20 @@ fn blueprint(out: &mut String, label: &str, bp: &Blueprint, marker: &str) {
 pub(super) fn questions(
     session: &Phase0Session,
     state_root: &Path,
+    playbook: PlaybookKind,
     limit: usize,
     drive: &Drive,
 ) -> String {
     let marker = marker();
-    let mut out = format!("{COMMON}{QUESTIONS}- Ask at most {limit}.\n");
+    let kind = playbook.as_str();
+    let mut out =
+        format!("{COMMON}{QUESTIONS}- The kind of work is \"{kind}\".\n- Ask at most {limit}.\n");
+    if playbook == PlaybookKind::Bugfix {
+        out.push_str(
+            "- When the goal does not say how to make the fault happen, ask that first, with \
+             the topic \"data\".\n",
+        );
+    }
     goal(&mut out, session, state_root, &marker);
     again(&mut out, drive, &marker);
     out

@@ -461,10 +461,14 @@ impl Planning {
         let mut state = drive::load(conn, &s.goal_id, step)?;
         let root = &cx.paths.root;
         let (schema, prompt) = match step {
-            Step::Questions => (
-                draft::questions_schema(),
-                prompt::questions(s, root, draft::question_limit(s.approval_mode), &state),
-            ),
+            Step::Questions => {
+                let limit = draft::question_limit(s.approval_mode);
+                let playbook = goal_playbook(conn, root, goal)?.0;
+                (
+                    draft::questions_schema(),
+                    prompt::questions(s, root, playbook, limit, &state),
+                )
+            }
             Step::Blueprint => {
                 let playbook = goal_playbook(conn, root, goal)?.0;
                 (

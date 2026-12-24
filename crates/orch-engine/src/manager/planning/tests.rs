@@ -1492,6 +1492,16 @@ fn an_attached_trace_makes_a_bug_fix_and_stays_the_reason() -> Test {
     let (kind, reason, auto) = goal_playbook(&room.db, &room.paths.root, &goal)?;
     assert_eq!((kind.as_str(), auto), ("bugfix", true));
     assert_eq!(reason.key, MessageKey::PlaybookSignalStackTrace);
+
+    // Its first question is how to make the fault happen; a new feature has no fault.
+    let script = Script::new(&[NO_QUESTIONS, NO_QUESTIONS]);
+    run_until_settled(&room, &script);
+    let asked = script.asked();
+    let of = |goal: &str| asked.iter().find(|p| p.contains(goal)).ok_or("not asked");
+    let (fault, feature) = (of("Look at this")?, of("Write a small notes tool")?);
+    assert!(fault.contains("how to make the fault happen"));
+    assert!(!feature.contains("how to make the fault happen"));
+    assert!(feature.contains("hard to change later"));
     Ok(())
 }
 
