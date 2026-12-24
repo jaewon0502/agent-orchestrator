@@ -2138,7 +2138,9 @@ impl<'a, P: Pool> Resident<'a, P> {
                 orch_store::write(&mut self.conn, |tx| {
                     if matches!(
                         failure,
-                        WorkerFailure::LimitReached | WorkerFailure::LimitUntil(_)
+                        WorkerFailure::LimitReached
+                            | WorkerFailure::LimitUntil(_)
+                            | WorkerFailure::ModelLimit(..)
                     ) {
                         failure.apply_route(tx, &route, config.workers.iter(), now)?;
                     }

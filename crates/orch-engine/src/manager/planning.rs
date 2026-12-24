@@ -364,6 +364,7 @@ impl Planning {
         match failure {
             WorkerFailure::LimitReached
             | WorkerFailure::LimitUntil(_)
+            | WorkerFailure::ModelLimit(..)
             | WorkerFailure::BillingBlocked
             | WorkerFailure::ModelUnavailable => {
                 let workers = applied::routes(conn, "plan")

@@ -17,6 +17,7 @@ use super::watch::call_cap;
 use super::{Drift, Failure, LoginRequired, Response, Timeout, Transient, WorkerFailure};
 use crate::gitops::glob_text;
 use crate::manager::cli::Usage;
+use crate::manager::ports::ModelWindow;
 use crate::manager::worker_status::{BLOCKED_REASONS, parse_worker_status};
 use crate::router::same_model;
 
@@ -594,6 +595,21 @@ impl Stream {
         Ok(())
     }
 
+    /// Every exhausted window must reset before a retry, so keep the latest valid reset
+    /// seen. A window without one adds none. The whole account's limit covers one model's.
+    fn exhausted(&mut self, window: Option<ModelWindow>, reset: Option<i64>) {
+        use WorkerFailure::{LimitReached, LimitUntil, ModelLimit};
+        self.limit = Some(match (self.limit, window) {
+            (Some(account @ LimitUntil(_)), Some(_)) => account,
+            (Some(ModelLimit(seen, until)), Some(window)) if seen == window => {
+                ModelLimit(window, until.max(reset))
+            }
+            (_, Some(window)) => ModelLimit(window, reset),
+            (Some(LimitUntil(seen)), None) => LimitUntil(reset.map_or(seen, |t| seen.max(t))),
+            (_, None) => reset.map_or(LimitReached, LimitUntil),
+        });
+    }
+
     fn signal(&mut self, event: EventBody) -> Result<(), WorkerFailure> {
         match event {
             EventBody::RateLimit(rate)
@@ -601,8 +617,6 @@ impl Stream {
                     || (rate.utilization.is_some_and(|u| u >= 1.)
                         && rate.using_overage != Some(true)) =>
             {
-                // Every exhausted window must reset before a retry, so keep
-                // the latest valid reset seen. A window without one adds none.
                 let now = SystemTime::now()
                     .duration_since(SystemTime::UNIX_EPOCH)
                     .unwrap_or_default();
@@ -612,14 +626,7 @@ impl Stream {
                         t.is_finite() && *t > 0. && *t <= (now + MAX_RESET_AHEAD).as_secs_f64()
                     })
                     .map(|t| t.ceil() as i64);
-                self.limit = Some(match (self.limit, reset) {
-                    (Some(WorkerFailure::LimitUntil(seen)), Some(t)) => {
-                        WorkerFailure::LimitUntil(seen.max(t))
-                    }
-                    (Some(until @ WorkerFailure::LimitUntil(_)), None) => until,
-                    (_, Some(t)) => WorkerFailure::LimitUntil(t),
-                    (_, None) => WorkerFailure::LimitReached,
-                });
+                self.exhausted(rate.window.as_deref().and_then(ModelWindow::new), reset);
             }
             EventBody::Error(error) => match error.kind {
                 ErrorKind::Harness => return Err(Drift),
@@ -742,7 +749,9 @@ impl Stream {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use WorkerFailure::{AgyQuotaLeft, LimitReached, LimitUntil, OutputCap, PolicyBlock};
+    use WorkerFailure::{
+        AgyQuotaLeft, LimitReached, LimitUntil, ModelLimit, OutputCap, PolicyBlock,
+    };
     use orch_harness::{ApiRetry, ErrorEvent, ErrorSource, RateLimit};
     use std::fs;
     use std::os::unix::fs::symlink;
@@ -1492,6 +1501,59 @@ mod tests {
             assert!(
                 matches!(classify(s, 1), Err(Failure::Infra(reason)) if reason == expected),
                 "{resets:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_full_window_of_one_model_is_told_from_the_account() {
+        let window = |name| ModelWindow::new(name).unwrap();
+        for (seen, expected) in [
+            (
+                vec![(Some("seven_day_opus"), Some(100.))],
+                ModelLimit(window("seven_day_opus"), Some(100)),
+            ),
+            (
+                vec![
+                    (Some("seven_day_opus"), Some(100.)),
+                    (Some("seven_day_opus"), None),
+                ],
+                ModelLimit(window("seven_day_opus"), Some(100)),
+            ),
+            (vec![(Some("seven_day"), Some(100.))], LimitUntil(100)),
+            (vec![(Some("Seven day!"), Some(100.))], LimitUntil(100)),
+            (
+                vec![
+                    (Some("five_hour"), Some(50.)),
+                    (Some("seven_day_opus"), Some(100.)),
+                ],
+                LimitUntil(50),
+            ),
+            (
+                vec![
+                    (Some("seven_day_opus"), Some(100.)),
+                    (Some("five_hour"), Some(50.)),
+                ],
+                LimitUntil(50),
+            ),
+        ] {
+            let mut s = stream();
+            // The CLI's error text names no window and hides none.
+            s.signal(error(ErrorKind::Quota, None)).unwrap();
+            for (window, resets_at) in &seen {
+                s.signal(EventBody::RateLimit(RateLimit {
+                    status: RateStatus::Rejected,
+                    utilization: None,
+                    using_overage: None,
+                    resets_at: *resets_at,
+                    window: window.map(str::to_owned),
+                    overage_enabled: None,
+                }))
+                .unwrap();
+            }
+            assert!(
+                matches!(classify(s, 1), Err(Failure::Infra(reason)) if reason == expected),
+                "{seen:?}"
             );
         }
     }

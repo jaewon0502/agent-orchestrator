@@ -576,6 +576,7 @@ impl Engine<'_> {
                     match failure {
                         WorkerFailure::LimitReached
                         | WorkerFailure::LimitUntil(_)
+                        | WorkerFailure::ModelLimit(..)
                         | WorkerFailure::BillingBlocked
                         | WorkerFailure::ModelUnavailable => {
                             failure.apply_route(tx, o, self.verifiers.iter(), now)?;

@@ -13,8 +13,8 @@ use std::collections::VecDeque;
 use orch_engine::gitops::{Canonical, Git, GitOptions, Run};
 use orch_engine::manager::codec::{spec_sha256, spec_to_value};
 use orch_engine::manager::ports::{
-    Check, CheckResult, Checker, Clock, Judge, Ports, Review, Verdict, Work, WorkResult, Worker,
-    WorkerFailure,
+    Check, CheckResult, Checker, Clock, Judge, ModelWindow, Ports, Review, Verdict, Work,
+    WorkResult, Worker, WorkerFailure,
 };
 use orch_engine::manager::{Engine, Error};
 use orch_engine::model::{Acceptance, CardKind, CardSpec, kind_str};
@@ -867,6 +867,10 @@ fn content_refusals_without_another_vendor_hold_only_the_card() {
     }
 }
 
+fn model_limit(window: &str) -> WorkerFailure {
+    WorkerFailure::ModelLimit(ModelWindow::new(window).unwrap(), None)
+}
+
 #[test]
 fn worker_login_and_quota_errors_change_routes_without_delaying_the_card() {
     for (failure, outcome, next_model) in [
@@ -874,6 +878,10 @@ fn worker_login_and_quota_errors_change_routes_without_delaying_the_card() {
         (WorkerFailure::ModelUnavailable, "model_unavailable", "blue"),
         (WorkerFailure::BillingBlocked, "billing_blocked", "cyan"),
         (WorkerFailure::LimitReached, "quota_exhausted", "cyan"),
+        // One model's own window leaves the account's other models on (§4.4). A window that
+        // does not name the model it stopped is the whole account's.
+        (model_limit("seven_day_amber"), "quota_exhausted", "blue"),
+        (model_limit("seven_day_green"), "quota_exhausted", "cyan"),
     ] {
         let mut f = Fixture::new(false);
         f.worker.results = [WorkResult::Infra(failure), blocked(None)].into();

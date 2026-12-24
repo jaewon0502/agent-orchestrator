@@ -60,32 +60,57 @@ pub fn disable(
     Ok(())
 }
 
-/// Allow again every offering that was disabled for exactly `reason`, and name them.
-///
-/// # Errors
-/// A database failure.
-pub fn enable(tx: &Transaction<'_>, reason: &str, now: f64) -> Result<Vec<String>, StoreError> {
-    let mut stmt = tx.prepare(
-        "UPDATE offerings SET disabled=0,disabled_reason=NULL,updated_at=?2 \
-         WHERE disabled=1 AND disabled_reason=?1 RETURNING id",
-    )?;
-    let ids = stmt.query_map(params![reason, now], |r| r.get(0))?;
-    Ok(ids.collect::<rusqlite::Result<_>>()?)
+/// `kv` key of the models a limit window covers, with the reset they belong to.
+fn models_key(owner: &str, window: &str) -> String {
+    format!("limit_models:{owner}:{window}")
 }
 
-/// Keep the later reset for an account-wide limit (the empty window, §4.4).
+/// Record a used-up limit of `owner` and keep the later reset. The empty window is the whole
+/// account's (§4.4).
 ///
 /// # Errors
 /// A database failure.
-pub fn exhaust(tx: &Transaction<'_>, owner: &str, until: f64, now: f64) -> Result<f64, StoreError> {
+pub fn exhaust(
+    tx: &Transaction<'_>,
+    owner: &str,
+    window: &str,
+    until: f64,
+    now: f64,
+) -> Result<f64, StoreError> {
     Ok(tx.query_row(
-        "INSERT INTO limit_state(limit_owner,window_name,exhausted_until,updated_at) VALUES (?,'',?,?) \
+        "INSERT INTO limit_state(limit_owner,window_name,exhausted_until,updated_at) VALUES (?,?,?,?) \
          ON CONFLICT(limit_owner,window_name) DO UPDATE SET \
          exhausted_until=MAX(COALESCE(exhausted_until,excluded.exhausted_until),excluded.exhausted_until), \
          updated_at=excluded.updated_at RETURNING exhausted_until",
-        params![owner,until,now],
+        params![owner, window, until, now],
         |r| r.get(0),
     )?)
+}
+
+/// As [`exhaust`], for a window that covers only `models`: the account's other models go on.
+/// Models seen on the window before stay on it until its reset.
+///
+/// # Errors
+/// A database failure.
+pub fn exhaust_models(
+    tx: &Transaction<'_>,
+    owner: &str,
+    window: &str,
+    mut models: BTreeSet<String>,
+    until: f64,
+    now: f64,
+) -> Result<f64, StoreError> {
+    let key = models_key(owner, window);
+    if let Some(saved) = read::kv_get(tx, &key)?
+        && saved["until"].as_f64().is_some_and(|t| t > now)
+        && let Some(seen) = saved["models"].as_array()
+    {
+        models.extend(seen.iter().filter_map(|m| m.as_str()).map(str::to_owned));
+    }
+    // A whole second, so that the time in the JSON is the one in the table.
+    let until = exhaust(tx, owner, window, until.ceil(), now)?;
+    write::kv_set(tx, &key, &json!({"until": until, "models": models}), now)?;
+    Ok(until)
 }
 
 /// What a breaker covers: every offering of one CLI, route and credential.
@@ -199,8 +224,7 @@ pub fn unavailable(conn: &Connection, now: f64) -> Result<Unavailable, StoreErro
         // Only trust a per-model list for this exact reset. Missing or stale
         // lists block the whole owner (manager.core._load_bundles).
         if !window.is_empty()
-            && let Some(saved) =
-                crate::read::kv_get(conn, &format!("limit_models:{owner}:{window}"))?
+            && let Some(saved) = read::kv_get(conn, &models_key(&owner, &window))?
             && saved["until"].as_f64() == Some(until)
             && let Some(models) = saved["models"].as_array()
         {
@@ -256,6 +280,27 @@ mod tests {
                     scoped
                 );
             }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn a_window_of_some_models_leaves_the_others_on() -> Result<(), StoreError> {
+        let mut db = Connection::open_in_memory()?;
+        migrate(&mut db)?;
+        let models = |names: &[&str]| names.iter().map(|n| (*n).to_owned()).collect();
+        write(&mut db, |tx| {
+            exhaust_models(tx, "pool", "week_a", models(&["a1"]), 29.5, 1.)?;
+            assert_eq!(
+                exhaust_models(tx, "pool", "week_a", models(&["a2"]), 20., 2.)?,
+                30.
+            );
+            let off = unavailable(tx, 3.)?;
+            assert!(off.exhausted.is_empty());
+            assert_eq!(off.models["pool"], models(&["a1", "a2"]));
+            // A new period starts with the models that reach it.
+            exhaust_models(tx, "pool", "week_a", models(&["a2"]), 60., 31.)?;
+            assert_eq!(unavailable(tx, 32.)?.models["pool"], models(&["a2"]));
             Ok(())
         })
     }
@@ -330,8 +375,8 @@ mod tests {
         write(&mut db, |tx| {
             disable(tx, &o, "login required", 1.)?;
             disable(tx, &o, "login required", 2.)?;
-            assert_eq!(exhaust(tx, "pool", 40., 2.)?, 40.);
-            assert_eq!(exhaust(tx, "pool", 20., 3.)?, 40.);
+            assert_eq!(exhaust(tx, "pool", "", 40., 2.)?, 40.);
+            assert_eq!(exhaust(tx, "pool", "", 20., 3.)?, 40.);
             Ok(())
         })?;
         drop(db);

@@ -42,6 +42,61 @@ impl Work<'_> {
     }
 }
 
+/// The provider's name of a limit window that one model has to itself, such as
+/// `seven_day_opus` (§4.4). Kept inline, so that a failure stays `Copy`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ModelWindow {
+    name: [u8; Self::MAX],
+    len: usize,
+    family: usize,
+}
+
+impl ModelWindow {
+    const MAX: usize = 48;
+
+    /// `None` for a window of the whole plan (`five_hour`, `seven_day`) and for a name this
+    /// does not know: those limit the account.
+    #[must_use]
+    pub fn new(name: &str) -> Option<Self> {
+        let family = ["five_hour_", "seven_day_", "weekly_"]
+            .into_iter()
+            .find(|plan| name.len() > plan.len() && name.starts_with(plan))?
+            .len();
+        let plain = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_';
+        if name.len() > Self::MAX || !name.bytes().all(plain) {
+            return None;
+        }
+        let mut kept = [0; Self::MAX];
+        kept[..name.len()].copy_from_slice(name.as_bytes());
+        Some(Self {
+            name: kept,
+            len: name.len(),
+            family,
+        })
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.name[..self.len]).unwrap_or_default()
+    }
+
+    /// Whether the window names the model of `o`: a name of another model, or of none, says
+    /// nothing about how far the limit reaches.
+    #[must_use]
+    pub fn covers(&self, o: &Offering) -> bool {
+        let family = &self.as_str()[self.family..];
+        [&o.model, &o.model_alias]
+            .iter()
+            .any(|m| m.to_ascii_lowercase().contains(family))
+    }
+}
+
+impl std::fmt::Debug for ModelWindow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// The adapter reports categories only. Never store raw CLI diagnostics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkerFailure {
@@ -64,6 +119,8 @@ pub enum WorkerFailure {
     LimitReached,
     /// Account-wide reset in seconds since the Unix epoch.
     LimitUntil(i64),
+    /// One model's own window is used up, until its reset where the CLI named one.
+    ModelLimit(ModelWindow, Option<i64>),
     /// A 429 with an affirmative quota probe. The manager counts prior
     /// worker and judge refusals for this card before choosing the retry.
     AgyQuotaLeft,

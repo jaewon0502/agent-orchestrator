@@ -100,7 +100,7 @@ impl WorkerFailure {
             Self::Drift => (Outcome::HarnessDrift, DRIFT_REASON),
             // A turn reports this as a task failure; a probe that hits it is retried.
             Self::OutputCap => (Outcome::Transient, "worker printed past the output cap"),
-            Self::LimitReached | Self::LimitUntil(_) => {
+            Self::LimitReached | Self::LimitUntil(_) | Self::ModelLimit(..) => {
                 (Outcome::QuotaExhausted, "worker quota exhausted")
             }
         }
@@ -115,18 +115,38 @@ impl WorkerFailure {
     ) -> std::result::Result<(), StoreError> {
         let (_, reason) = self.classification();
         match self {
-            Self::LimitReached | Self::LimitUntil(_) | Self::BillingBlocked => {
+            Self::LimitReached
+            | Self::LimitUntil(_)
+            | Self::ModelLimit(..)
+            | Self::BillingBlocked => {
                 let reset = match self {
-                    Self::LimitUntil(t) if t as f64 > now => t as f64,
+                    Self::LimitUntil(t) | Self::ModelLimit(_, Some(t)) if t as f64 > now => {
+                        t as f64
+                    }
                     _ => now + 3600.,
                 };
-                let until = routes::exhaust(tx, &used.limit_owner, reset, now)?;
+                let window = match &self {
+                    Self::ModelLimit(window, _) if window.covers(used) => Some(window),
+                    _ => None,
+                };
+                let until = match window {
+                    Some(window) => {
+                        let models: BTreeSet<_> = all
+                            .filter(|o| o.limit_owner == used.limit_owner && window.covers(o))
+                            .map(|o| o.model.clone())
+                            .chain([used.model.clone()])
+                            .collect();
+                        let name = window.as_str();
+                        routes::exhaust_models(tx, &used.limit_owner, name, models, reset, now)?
+                    }
+                    None => routes::exhaust(tx, &used.limit_owner, "", reset, now)?,
+                };
                 event(
                     tx,
                     "offering_exhausted",
                     Level::Warn,
                     &[("offering", &used.id), ("limit_owner", &used.limit_owner)],
-                    json!({"until":until,"window":null}),
+                    json!({"until":until,"window":window.map(super::ports::ModelWindow::as_str)}),
                     now,
                 )?;
             }
