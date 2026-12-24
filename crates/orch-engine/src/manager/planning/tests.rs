@@ -1861,6 +1861,41 @@ fn a_person_sets_where_the_goal_lands_and_what_stays_theirs() -> Test {
 }
 
 #[test]
+fn the_text_of_a_design_comes_back_from_the_editor_as_it_was() -> Test {
+    let body = "Run it:\n\n```sh\n# add a note\nnotes add TEXT\n```\n\n# Not a headline\n\
+                ## Nor a section\n\\# kept\n~~~~\n```\n## code\n~~~~\nDone";
+    let mut drawn: serde_json::Value = serde_json::from_str(&design("Notes"))?;
+    drawn["sections"] = json!([
+        {"title": "Use", "body": body},
+        {"title": "Open", "body": "```\n# never closed"},
+        {"title": "Last", "body": "The end"},
+    ]);
+    let script = Script::default();
+    let mut room = designed(&script, &drawn.to_string())?;
+    let texts = |room: &Room| -> Test<Vec<(String, String)>> {
+        let sections = room.goal().blueprint.ok_or("no design")?.summary.sections;
+        let pair = |s: orch_contract::FreeSection| (s.title.text, s.body.text);
+        Ok(sections.into_iter().map(pair).collect())
+    };
+    let mut before = texts(&room)?;
+    let (version, toml, markdown) = room.exported(None)?;
+    assert!(markdown.contains("\n# add a note\n"), "{markdown}");
+    let done = room.replaced(version, &toml, &markdown);
+    assert_eq!(done.status, ActionStatus::Done, "{done:?}");
+    // Only a block that nothing ended gets its end.
+    before[1].1.push_str("\n```");
+    assert_eq!(texts(&room)?, before);
+
+    // A person writes a comment in a block as anywhere else.
+    let (version, toml, markdown) = room.exported(None)?;
+    let more = markdown.replace("The end", "```sh\n# list them\nnotes list\n```");
+    let done = room.replaced(version, &toml, &more);
+    assert_eq!(done.status, ActionStatus::Done, "{done:?}");
+    assert_eq!(texts(&room)?[2].1, "```sh\n# list them\nnotes list\n```");
+    Ok(())
+}
+
+#[test]
 fn an_edited_design_keeps_what_it_does_not_name_and_refuses_what_it_does_not_know() -> Test {
     let script = Script::default();
     let mut room = designed(&script, &design("Notes"))?;
@@ -1897,7 +1932,17 @@ fn an_edited_design_keeps_what_it_does_not_name_and_refuses_what_it_does_not_kno
     );
     let outside = toml.replace("src/notes/**", "../elsewhere");
     assert_eq!(place(room.replaced(2, &outside, &markdown)), "toml");
-    assert_eq!(place(room.replaced(2, &toml, "no headline")), "markdown");
+    for (text, at) in [
+        ("## Use\n\nnotes", "markdown"),
+        ("no headline", "markdown:1"),
+        ("# One\n\n## Use\n\n# Two", "markdown:5"),
+        (
+            "# One\n\n## Use\n\n```sh\nnotes\n\n## More\n\nx",
+            "markdown:5",
+        ),
+    ] {
+        assert_eq!(place(room.replaced(2, &toml, text)), at, "{text}");
+    }
     assert_eq!(room.goal().blueprint.map(|b| b.version), Some(2));
 
     // A design that breaks a rule is on the screen with it.

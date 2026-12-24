@@ -520,40 +520,85 @@ pub(super) fn export(bp: &Blueprint) -> Result<(String, String), Malformed> {
     let mut markdown = format!("# {}\n", line(&bp.summary.headline.text));
     for s in &bp.summary.sections {
         markdown.push_str(&format!("\n## {}\n\n", line(&s.title.text)));
+        let mut block = None;
         for l in s.body.text.lines() {
-            // A heading inside the text would read as a section of its own.
-            if l.starts_with("# ") || l.starts_with("## ") {
-                markdown.push_str("##");
+            if block.is_none() && looks_like_heading(l) {
+                markdown.push('\\');
             }
+            block = block_after(block, l);
             markdown.push_str(l);
+            markdown.push('\n');
+        }
+        // An open block would take in the sections below it.
+        if let Some((mark, length)) = block {
+            markdown.extend(std::iter::repeat_n(mark, length));
             markdown.push('\n');
         }
     }
     Ok((toml, markdown))
 }
 
-/// The headline and the sections of the markdown.
-fn words(markdown: &str) -> Result<(String, Vec<SectionDraft>), Malformed> {
+/// The code block a line leaves open, by the mark that ends it and its length. The lines of a
+/// block are text, whatever they look like.
+fn block_after(block: Option<(char, usize)>, line: &str) -> Option<(char, usize)> {
+    let line = line.trim();
+    let Some(mark @ ('`' | '~')) = line.chars().next() else {
+        return block;
+    };
+    let rest = line.trim_start_matches(mark);
+    let length = line.len() - rest.len();
+    match block {
+        None if length >= 3 && !(mark == '`' && rest.contains('`')) => Some((mark, length)),
+        Some((end, least)) if mark == end && length >= least && rest.is_empty() => None,
+        _ => block,
+    }
+}
+
+/// Whether a line of a section's own text would read as the headline or a section. Markdown
+/// takes a `\` before it as "this is text", so a line that has one gets one more.
+fn looks_like_heading(line: &str) -> bool {
+    let line = line.trim_start_matches('\\');
+    line.starts_with("# ") || line.starts_with("## ")
+}
+
+/// The headline and the sections of the markdown, or what is wrong and in which line.
+fn words(markdown: &str) -> Result<(String, Vec<SectionDraft>), (Malformed, Option<usize>)> {
     let mut headline = None;
     let mut sections: Vec<SectionDraft> = Vec::new();
-    for line in markdown.lines() {
-        if let Some(title) = line.strip_prefix("## ") {
+    let mut block = None;
+    let mut block_at = 0;
+    for (line, at) in markdown.lines().zip(1..) {
+        let wrong = |why| Err((Malformed(why), Some(at)));
+        let in_block = block.is_some();
+        block = block_after(block, line);
+        if !in_block {
+            block_at = at;
+        }
+        if in_block && let Some(section) = sections.last_mut() {
+            section.body.push_str(line);
+            section.body.push('\n');
+        } else if let Some(title) = line.strip_prefix("## ") {
             sections.push(SectionDraft {
                 title: title.to_owned(),
                 body: String::new(),
             });
         } else if let Some(title) = line.strip_prefix("# ") {
             if headline.replace(title.to_owned()).is_some() {
-                return Err(Malformed("the markdown has two headlines"));
+                return wrong("the markdown has two headlines");
             }
         } else if let Some(section) = sections.last_mut() {
-            section.body.push_str(line);
+            let escaped = line.strip_prefix('\\').filter(|l| looks_like_heading(l));
+            section.body.push_str(escaped.unwrap_or(line));
             section.body.push('\n');
         } else if !line.trim().is_empty() {
-            return Err(Malformed("the markdown has text outside a section"));
+            return wrong("the markdown has text outside a section");
         }
     }
-    let headline = headline.ok_or(Malformed("the markdown has no headline"))?;
+    if block.is_some() {
+        let why = Malformed("the markdown has a code block without an end");
+        return Err((why, Some(block_at)));
+    }
+    let headline = headline.ok_or((Malformed("the markdown has no headline"), None))?;
     Ok((headline, sections))
 }
 
@@ -585,8 +630,13 @@ pub(super) fn edited(
         refused(format!("toml:{line}"), &format!("toml_line_{line}"))
     })?;
     let slug = |why: Malformed| why.0.replace(' ', "_");
-    let (headline, sections) =
-        words(markdown).map_err(|why| refused("markdown".to_owned(), &slug(why)))?;
+    let (headline, sections) = words(markdown).map_err(|(why, line)| match line {
+        Some(line) => {
+            let code = format!("{}_line_{line}", slug(why));
+            refused(format!("markdown:{line}"), &code)
+        }
+        None => refused("markdown".to_owned(), &slug(why)),
+    })?;
     let draft = BlueprintDraft {
         form: file.form,
         headline,
