@@ -1337,6 +1337,17 @@ mod tests {
         }
         assert_eq!(counts(&mut conn), (1, 0, 1, 0), "only the last run counts");
 
+        // The result of a card that worked weeks ago is deleted: it is not one that never ran.
+        conn.execute("DELETE FROM check_results WHERE card_id = 'C00001'", [])
+            .unwrap();
+        assert_eq!(counts(&mut conn), (0, 0, 1, 1));
+        conn.execute(
+            "UPDATE attempts SET ended_at = ?1 WHERE card_id = 'C00001'",
+            [NOW - 15.0 * 86_400.0],
+        )
+        .unwrap();
+        assert_eq!(goal_done(&mut conn).stats.check_counts, None);
+
         let refused = |conn: &mut Connection, payload: Value| {
             let subjects = BTreeMap::from([("card".to_owned(), "C00001".to_owned())]);
             orch_store::write(conn, |tx| {

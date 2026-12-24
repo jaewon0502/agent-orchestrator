@@ -54,7 +54,7 @@ pub mod sample;
 mod scope;
 mod seed;
 pub mod settings;
-mod setup;
+pub(crate) mod setup;
 pub mod setup_checks;
 mod snapshot;
 pub mod stall;

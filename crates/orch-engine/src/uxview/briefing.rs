@@ -20,6 +20,7 @@ use orch_store::{Connection, StoreError, read, v4};
 
 use super::verify_share_actual;
 use crate::gitops::Canonical;
+use crate::manager::setup::CHECK_RESULT_MAX_AGE_S;
 use crate::manager::undo::has_merged_revert;
 use crate::phase0::proof::{ProofSelector, load_bundle};
 
@@ -381,12 +382,12 @@ pub fn generate_goal_done_briefing(
     let ended = ended_checks(conn, Some(goal_id), 0.0, now)?;
     let kept = cards.iter().filter(|c| c.state != "cancelled").count();
     let kept = i64::try_from(kept).unwrap_or(i64::MAX);
-    let check_counts = CheckCounts {
+    let check_counts = (!checks_forgotten(conn, goal_id, now)?).then(|| CheckCounts {
         passed: ended.passed,
         failed: ended.failed,
         flaky: ended.flaky,
         not_run: kept - ended.passed - ended.failed - ended.flaky,
-    };
+    });
     // With every card skipped, proofs of what was there before say nothing about the result.
     let dropped = !cards.is_empty() && cards.iter().all(|c| c.state == "cancelled");
     let proof = load_bundle(conn, ProofSelector::Goal(goal_id, None))?
@@ -430,7 +431,7 @@ pub fn generate_goal_done_briefing(
                 limits,
                 api_usd_est,
                 models,
-                check_counts: Some(check_counts),
+                check_counts,
                 change_size: change.map(|c| c.size),
                 pairs,
             },
@@ -767,6 +768,19 @@ fn ended_checks(
                 flaky: r.get(2)?,
             })
         },
+    )?)
+}
+
+/// Whether a kept card of `goal_id` has no stored check, but worked so long ago that one may
+/// have been deleted since. Nobody can say then whether its checks ran.
+fn checks_forgotten(conn: &Connection, goal_id: &str, now: f64) -> Result<bool, StoreError> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM cards c JOIN attempts a ON a.card_id = c.id \
+             WHERE c.goal_id = ?1 AND c.state <> 'cancelled' AND a.ended_at < ?2 \
+               AND NOT EXISTS (SELECT 1 FROM check_results r WHERE r.card_id = c.id \
+                   AND r.purpose IN ('attempt', 'recheck')))",
+        (goal_id, now - CHECK_RESULT_MAX_AGE_S),
+        |r| r.get(0),
     )?)
 }
 

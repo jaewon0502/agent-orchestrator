@@ -16,7 +16,7 @@ use crate::state::StatePaths;
 
 pub(super) const PERIOD_S: f64 = 3600.0;
 /// How long a stored check result is kept (§14 P1a).
-const CHECK_RESULT_MAX_AGE_S: f64 = 14.0 * 86_400.0;
+pub(crate) const CHECK_RESULT_MAX_AGE_S: f64 = 14.0 * 86_400.0;
 const INSTRUCTIONS: &str = "state_root_instructions";
 const AHEAD: &str = "source_ahead";
 const FETCH: &str = "result_fetch";
