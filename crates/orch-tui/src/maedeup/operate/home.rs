@@ -5,7 +5,9 @@ use super::{
 };
 use crate::link::ForegroundFrame;
 use crate::maedeup::mapping::decide_order;
-use orch_contract::{GoalPhase, GoalRow, Snapshot, TargetRef, TodoItem, TodoKind, ids::Kind};
+use orch_contract::{
+    EngineState, GoalPhase, GoalRow, Snapshot, TargetRef, TodoItem, TodoKind, ids::Kind,
+};
 use ratatui::crossterm::event::KeyCode;
 use serde_json::{Value, json};
 use std::time::Instant;
@@ -210,7 +212,10 @@ impl Operate {
         if self.home.cards_focused() {
             if name == "enter" {
                 self.press(code, 0, now);
-                self.open_card(now);
+                match self.act_of_card() {
+                    Ok(act) => return self.run_act(act, code, now),
+                    Err(why) => self.tell(why),
+                }
             }
             return true;
         }
@@ -237,7 +242,16 @@ impl Operate {
         let Some(act) = self.act_of(s, row, &name) else {
             return false;
         };
+        if !self.home.names(&name) {
+            self.tell(T::Widen);
+            return true;
+        }
         self.press(code, self.home.selected, now);
+        self.run_act(act, code, now)
+    }
+
+    /// `false` leaves the key to the home itself.
+    fn run_act(&mut self, act: Act, code: KeyCode, now: Instant) -> bool {
         match act {
             Act::Read => return false,
             Act::Page { goal, row, press } => {
@@ -257,19 +271,38 @@ impl Operate {
         true
     }
 
-    /// What the selected card does. The home can be drawn from an older reading, so the card is
-    /// looked up again.
-    fn open_card(&mut self, now: Instant) {
+    /// What Enter does to the selected card: show the work of its attempt, or lead to what holds
+    /// it. The home can be drawn from an older reading, so the card is looked up again.
+    fn act_of_card(&self) -> Result<Act, T> {
         let (Some(s), Some(id)) = (self.snapshot(), self.home.selected_card()) else {
-            return self.tell(T::RowGone);
+            return Err(T::RowGone);
         };
-        let Some(card) = s.cards.iter().find(|c| c.card_id == id) else {
-            return self.tell(T::RowGone);
-        };
-        match peek::page_of(card) {
-            Some(page) => self.open_over(page, now),
-            None => self.tell(T::PeekNone),
+        let mut cards = s.cards.iter();
+        let card = cards.find(|c| c.card_id == id).ok_or(T::RowGone)?;
+        if let Some(page) = peek::page_of(card) {
+            return Ok(Act::Over(page));
         }
+        let holds = |i: &&TodoItem| {
+            let target = i.target.as_ref();
+            i.kind == TodoKind::Unhold && target.is_some_and(|t| t.kind == Kind::Card && t.id == id)
+        };
+        let row = s.todo.decide_now.iter().chain(&s.todo.fyi).find(holds);
+        let page = row.and_then(|row| self.page_of(s, row));
+        let (goal, row) = page.ok_or(T::PeekNone)?;
+        Ok(Act::Page {
+            goal,
+            row,
+            press: false,
+        })
+    }
+
+    fn enter_on_card(&self) -> Option<String> {
+        let l = self.locale();
+        let does = match self.act_of_card().ok()? {
+            Act::Over(_) => T::CardPeek,
+            _ => T::RowOpen,
+        };
+        Some(format!("Enter {}", does.text(l)))
     }
 
     /// Leave the pages over the home for its most urgent row. Nothing is sent: the person has not
@@ -295,23 +328,42 @@ impl Operate {
         if !self.home.cards_focused() {
             return T::HomeToCards.text(l).into();
         }
-        let enter = format!("Enter {}", T::CardPeek.text(l));
-        if self.home.has_rows() {
-            format!("{enter} · {}", T::HomeToRows.text(l))
-        } else {
-            enter
+        let rows = self.home.has_rows().then(|| T::HomeToRows.text(l).into());
+        let keys: Vec<String> = self.enter_on_card().into_iter().chain(rows).collect();
+        keys.join(" · ")
+    }
+
+    /// The keys of the home that work now, for its bottom row. The last ones get room first.
+    pub(super) fn quick_keys(&self) -> Vec<&'static str> {
+        let l = self.locale();
+        let Some(frame) = &self.frame else {
+            return Vec::new();
+        };
+        let mut keys = vec![T::HomeSummaries];
+        if frame.writable() {
+            keys.push(T::HomeStop);
+            let s = &frame.snapshot;
+            if matches!(running::pause(s), Step::Send(_)) {
+                keys.push(match s.engine.state {
+                    EngineState::Running => T::HomePause,
+                    _ => T::HomeResume,
+                });
+            }
         }
+        keys.push(T::HomeFind);
+        keys.into_iter().map(|key| key.text(l)).collect()
     }
 
     /// The keys of the selected row, for the home to draw. Only what a press here does.
-    pub(super) fn row_keys(&self) -> String {
+    pub(super) fn row_keys(&self) -> Vec<(&'static str, String)> {
         let l = self.locale();
         if self.home.cards_focused() {
-            return format!("Enter {}", T::CardPeek.text(l));
+            let enter = self.enter_on_card().into_iter();
+            return enter.map(|text| ("enter", text)).collect();
         }
         let writable = self.frame.as_ref().is_some_and(ForegroundFrame::writable);
         let (Some(s), Some(row)) = (self.snapshot(), self.home_row()) else {
-            return String::new();
+            return Vec::new();
         };
         let mut keys = Vec::new();
         let closes = self.home.closable().is_some();
@@ -329,9 +381,9 @@ impl Operate {
                 (_, Some(spec)) => label(l, &spec.label),
                 (_, None) => continue,
             };
-            let name = if name == "enter" { "Enter" } else { name };
-            keys.push(format!("{name} {text}"));
+            let shown = if name == "enter" { "Enter" } else { name };
+            keys.push((name, format!("{shown} {text}")));
         }
-        keys.join(" · ")
+        keys
     }
 }

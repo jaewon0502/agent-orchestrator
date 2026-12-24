@@ -176,3 +176,38 @@ fn u_offers_no_undo_page_of_a_goal_that_runs_again() {
         assert_eq!(r.screen.open_goal(), None);
     }
 }
+
+#[test]
+fn the_home_names_its_keys_where_they_fit() {
+    let data = answering("home_running", &[]);
+    let mut r = Rig::home(&data);
+    r.size = (120, 40);
+    let shown = r.draw();
+    for text in [T::HomeStop, T::HomePause, T::HomeSummaries, T::HomeFind] {
+        assert!(shown.contains(ko(text)), "{}\n{shown}", ko(text));
+    }
+    r.size = (80, 24);
+    assert!(r.draw().contains(ko(T::HomeFind)), "{}", r.draw());
+    // The page behind this key lists all of them.
+    r.size = (48, 15);
+    assert!(r.draw().contains("? "), "{}", r.draw());
+
+    let mut paused = scenario("s6_auto_resume_lease");
+    paused["script"] = json!([]);
+    let row = &paused["snapshot"]["todo"]["decide_now"];
+    assert!(row.as_array().is_some_and(|rows| !rows.is_empty()));
+    let mut r = Rig::home(&paused);
+    r.size = (120, 40);
+    let shown = r.draw();
+    assert!(!shown.contains(ko(T::HomePause)), "{shown}");
+
+    // Who may only read is offered neither.
+    let mut r = Rig::home_at(&data, 0.0, READ_ONLY);
+    r.size = (120, 40);
+    let shown = r.draw();
+    assert!(shown.contains(ko(T::HomeFind)), "{shown}");
+    assert!(
+        !shown.contains(ko(T::HomeStop)) && !shown.contains(ko(T::HomePause)),
+        "{shown}"
+    );
+}

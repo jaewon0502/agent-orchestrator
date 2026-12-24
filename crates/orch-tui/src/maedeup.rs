@@ -31,6 +31,7 @@ use ratatui::{
     buffer::Buffer,
     crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
     layout::Rect,
+    text::Line,
     widgets::Widget,
 };
 
@@ -195,9 +196,15 @@ pub struct Maedeup {
     celebration: Option<u64>,
     choices: Option<HashSet<String>>,
     /// The keys of the selected row, from the surrounding screen that runs them.
-    row_keys: String,
+    row_keys: Vec<(&'static str, String)>,
+    /// Which of them the last drawing named.
+    named: RefCell<Vec<&'static str>>,
     /// The keys of the card table, by its name.
     card_keys: String,
+    /// The keys of the surrounding screen that work on the home now. The last one matters most.
+    quick_keys: Vec<&'static str>,
+    /// How far the list of all keys is scrolled.
+    help: Cell<u16>,
     /// The surrounding screen may act on this engine now.
     writable: bool,
     /// The last reading put another row, or a newer version of it, where the selected one was.
@@ -235,8 +242,11 @@ impl Maedeup {
             tick: 0,
             celebration: None,
             choices: None,
-            row_keys: String::new(),
+            row_keys: Vec::new(),
+            named: RefCell::default(),
             card_keys: String::new(),
+            quick_keys: Vec::new(),
+            help: Cell::new(0),
             writable: false,
             moved: false,
             closed: None,
@@ -291,17 +301,47 @@ impl Maedeup {
     }
 
     /// What the keys do to the selected row.
-    fn set_row_keys(&mut self, keys: String, cards: String) {
-        self.row_keys = keys;
+    fn set_keys(
+        &mut self,
+        row: Vec<(&'static str, String)>,
+        cards: String,
+        quick: Vec<&'static str>,
+    ) {
+        self.row_keys = row;
         self.card_keys = cards;
+        self.quick_keys = quick;
     }
 
-    /// The first of them, which is Enter wherever the row has it.
+    /// What Enter does to the selection. A card can have nothing to open.
     fn enter_does(&self) -> &str {
-        match self.row_keys.split(" · ").next() {
-            Some(first) if !first.is_empty() => first,
-            _ => T::HomeReview.text(self.locale),
+        match self.row_keys.iter().find(|(key, _)| *key == "enter") {
+            Some((_, text)) => text,
+            None if self.cards_focused() => "",
+            None => T::HomeReview.text(self.locale),
         }
+    }
+
+    /// The keys of the selected row that are not on the screen yet, as many as fit.
+    fn name_keys(&self, room: usize) -> String {
+        let mut named = self.named.borrow_mut();
+        let mut text = String::new();
+        for (key, does) in &self.row_keys {
+            if named.contains(key) {
+                continue;
+            }
+            let longer = format!("{text}{}{does}", if text.is_empty() { "" } else { " · " });
+            if Line::from(longer.as_str()).width() > room {
+                break;
+            }
+            text = longer;
+            named.push(key);
+        }
+        text
+    }
+
+    /// Whether the person can read on the screen what this key does to the selected row.
+    fn names(&self, key: &str) -> bool {
+        self.named.borrow().contains(&key)
     }
 
     /// The item id and version of the selected row, as it is drawn.
@@ -557,6 +597,27 @@ impl Maedeup {
         });
     }
 
+    /// Move a long text by a line or a page.
+    fn read_on(&self, place: &Cell<u16>, code: KeyCode) {
+        use KeyCode::{Down, PageDown, PageUp};
+        let view = self.view.get();
+        let by = if matches!(code, PageDown | PageUp) {
+            view.page_rows.max(1)
+        } else {
+            1
+        };
+        let last = place.get().min(view.max_scroll);
+        place.set(if matches!(code, Down | PageDown) {
+            last.saturating_add(by).min(view.max_scroll)
+        } else {
+            last.saturating_sub(by)
+        });
+        self.view.set(View {
+            review_finished: false,
+            ..view
+        });
+    }
+
     fn select(&mut self, index: usize) {
         self.on_cards = false;
         self.selected = index.min(self.board.decisions.len().saturating_sub(1));
@@ -642,6 +703,8 @@ impl Maedeup {
                 self.page = self.previous;
             } else if self.page == Settings {
                 self.prefs.key(&mut self.option, key.code);
+            } else if matches!(key.code, Up | Down | PageDown | PageUp) {
+                self.read_on(&self.help, key.code);
             }
             return false;
         }
@@ -652,6 +715,7 @@ impl Maedeup {
                 self.page = if key.code == Char('o') {
                     Settings
                 } else {
+                    self.help.set(0);
                     Guide
                 };
                 self.view.set(View {
@@ -687,21 +751,7 @@ impl Maedeup {
                 self.page = Home;
             }
             Up | Down | PageDown | PageUp if matches!(self.page, Review | Bottlenecks) => {
-                let by = if matches!(key.code, PageDown | PageUp) {
-                    view.page_rows.max(1)
-                } else {
-                    1
-                };
-                let last = self.scroll.get().min(view.max_scroll);
-                self.scroll.set(if matches!(key.code, Down | PageDown) {
-                    last.saturating_add(by).min(view.max_scroll)
-                } else {
-                    last.saturating_sub(by)
-                });
-                self.view.set(View {
-                    review_finished: false,
-                    ..view
-                });
+                self.read_on(&self.scroll, key.code);
             }
             Tab if self.page == Home => {
                 self.on_cards = !self.cards_focused();
@@ -800,6 +850,7 @@ impl Maedeup {
             ..View::default()
         });
         self.hits.borrow_mut().clear();
+        self.named.borrow_mut().clear();
         if previous.width != area.width || previous.height != area.height || small {
             self.scroll.set(0);
         }

@@ -68,7 +68,7 @@ fn a_command_is_found_by_its_korean_name_and_runs_like_its_key() {
     words(&mut r, "실행 구");
     let shown = r.draw();
     assert!(
-        shown.contains(ko(T::CmdMakeup)) && !shown.contains(ko(T::CmdStop)),
+        shown.contains(ko(T::CmdMakeup)) && !shown.contains(&format!("{}  s", ko(T::CmdStop))),
         "{shown}"
     );
     r.enter();

@@ -153,3 +153,35 @@ fn a_key_meant_for_a_row_that_moved_runs_nothing() {
         }
     }
 }
+
+/// A key works only where the screen names it, whatever the width.
+#[test]
+fn a_narrow_window_names_the_keys_of_the_row_or_refuses_them() {
+    let mut data = scenario("s4_proof_failed");
+    data["responses"] = json!([{"match": {"action": "proof_rerun"},
+        "response": {"request_id": "", "status": "done"}}]);
+    let keys = [('d', "구동 증거 보기"), ('r', "구동 증거 다시 수집")];
+    for (size, named) in [((48, 15), 1), ((60, 20), 1), ((76, 24), 2), ((100, 30), 2)] {
+        let mut seen = 0;
+        for (key, label) in keys {
+            let mut r = Rig::home_at(&data, 60.0, OPERATE);
+            r.size = size;
+            r.settle();
+            let shown = r.draw();
+            r.key(key);
+            if !shown.contains(&format!("{key} {label}")) {
+                assert_eq!(r.screen.notice(), Some(T::Widen), "{size:?} {key}\n{shown}");
+                assert!(r.none_sent() && r.screen.open_goal().is_none());
+                continue;
+            }
+            seen += 1;
+            if key == 'd' {
+                assert_eq!(r.screen.open_goal(), Some("G1"));
+            } else {
+                r.idle();
+                assert_eq!(r.sent().len(), 1, "{size:?}\n{shown}");
+            }
+        }
+        assert_eq!(seen, named, "{size:?}");
+    }
+}

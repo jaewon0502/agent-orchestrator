@@ -186,13 +186,6 @@ pub(super) fn draw(ui: &Maedeup, outer: Rect, b: &mut Buffer) {
             MUTED,
         );
     }
-    let mut keys = Line::default();
-    if data.stopped && ui.source == Source::Demo {
-        keys.push_span(span("Enter 재개  ", GOLD));
-    } else if count > 0 {
-        let select = T::HomeSelect.text(l);
-        keys.push_span(span(format!("{select}  {}  ", ui.enter_does()), GOLD));
-    }
     let pages = if ui.job_offset == 0 {
         "PgDn"
     } else if ui.job_offset >= usize::from(ui.view.get().max_scroll) {
@@ -201,41 +194,72 @@ pub(super) fn draw(ui: &Maedeup, outer: Rect, b: &mut Buffer) {
         "PgUp/Dn"
     };
     let pages = T::HomeCardsKey.fill(l, &[("key", pages)]);
-    if a.width < 64 && tasks && ui.view.get().max_scroll > 0 {
-        keys = Line::from(vec![
-            span(
-                if data.stopped && ui.source == Source::Demo {
-                    "Enter 재개 ".into()
-                } else if count > 0 || ui.cards_focused() {
-                    format!("↑↓ {} ", ui.enter_does())
-                } else {
-                    String::new()
-                },
-                GOLD,
-            ),
-            span(format!("{pages} "), WHITE),
-            span(T::HomeKeysShort.text(l), TEXT),
-        ]);
-        row(b, a, a.height - 1, keys);
-        return;
-    }
-    for (key, color, show) in [
-        (&*pages, WHITE, ui.view.get().max_scroll > 0 && tasks),
-        (T::KeySettings.text(l), WHITE, true),
-        (T::KeyBlockers.text(l), TEXT, true),
-        (T::KeyHelp.text(l), TEXT, a.width >= 56),
-        (T::KeyQuit.text(l), TEXT, true),
-        (
-            "/ 맡기기",
-            CODEX,
-            ui.source == Source::Demo && !data.stopped,
-        ),
-        ("! 멈춤", RED, ui.source == Source::Demo && !data.stopped),
-    ] {
-        let s = span(format!("{key}  "), color);
-        if show && keys.width() + s.width() <= usize::from(a.width) {
-            keys.push_span(s);
+    let turns = tasks && ui.view.get().max_scroll > 0;
+    key_bar(ui, a, b, turns.then_some(&pages));
+}
+
+/// The bottom row: what acts on the selection, then the other keys that fit. The way to the list
+/// of all keys and the way out always have room.
+fn key_bar(ui: &Maedeup, a: Rect, b: &mut Buffer, pages: Option<&str>) {
+    let l = ui.locale;
+    let width = |text: &str| Line::from(text).width();
+    let size = usize::from(a.width);
+    let demo = ui.source == Source::Demo;
+    let narrow = a.width < 64 && pages.is_some();
+    let gap = if narrow { " " } else { "  " };
+    let [help, quit] = if narrow {
+        ["?", "q"]
+    } else {
+        [T::KeyHelp.text(l), T::KeyQuit.text(l)]
+    };
+    let free = size.saturating_sub(width(help) + width(quit) + 2 * gap.len());
+    let mut keys = Line::default();
+    if ui.board.stopped && demo {
+        keys.push_span(span(format!("Enter 재개{gap}"), GOLD));
+    } else if !ui.board.decisions.is_empty() || ui.cards_focused() {
+        ui.named.borrow_mut().push("enter");
+        let enter = ui.enter_does();
+        let rest = ui.row_keys.iter().filter(|(key, _)| !ui.names(key));
+        let rest: usize = rest.map(|(_, does)| width(does) + 3).sum();
+        let mut text = format!("{}  {enter}  ", T::HomeSelect.text(l));
+        if narrow || width(&text) + rest > free {
+            text = format!("↑↓ {enter} ");
         }
+        // What else acts on the row, unless the lines of the row name it.
+        let rest = ui.name_keys(free.saturating_sub(width(&text)));
+        if !rest.is_empty() {
+            text.push_str(&format!("{rest}{gap}"));
+        }
+        keys.push_span(span(text, GOLD));
+    }
+    // In the order they are drawn, each with its turn to get room.
+    let mut others = Vec::new();
+    others.extend(pages.map(|pages| (pages, WHITE, 1)));
+    // The search for a command leads to every other key, and `t` also stands in the row above.
+    let quick = ui.quick_keys.iter().rev().zip([3, 5, 6, 7]).rev();
+    others.extend(quick.map(|(key, turn)| (*key, TEXT, turn)));
+    others.push((T::KeySettings.text(l), WHITE, 2));
+    others.push((T::KeyBlockers.text(l), TEXT, 4));
+    others.push((help, TEXT, 0));
+    others.push((quit, TEXT, 0));
+    if demo && !ui.board.stopped {
+        others.push(("/ 맡기기", CODEX, 5));
+        others.push(("! 멈춤", RED, 6));
+    }
+    let mut free = size.saturating_sub(keys.width());
+    let mut fit: Vec<usize> = (0..others.len()).collect();
+    fit.sort_by_key(|&i| others[i].2);
+    fit.retain(|&i| {
+        let need = width(others[i].0);
+        let fits = need <= free;
+        if fits {
+            free = free.saturating_sub(need + gap.len());
+        }
+        fits
+    });
+    fit.sort_unstable();
+    for (key, color, _) in fit.into_iter().map(|i| others[i]) {
+        keys.push_span(span(format!("{key}{gap}"), color));
     }
     row(b, a, a.height - 1, keys);
 }
@@ -606,19 +630,19 @@ fn decisions(ui: &Maedeup, a: Rect, b: &mut Buffer) {
         clipped(b, r, 1, risk, GOLD);
     }
     if r.height >= 3 {
-        let hint = if ui.cards_focused() {
-            ""
+        let hint = if r.width < 73 || ui.cards_focused() {
+            String::new()
         } else if !ui.row_keys.is_empty() {
-            ui.row_keys.as_str()
+            ui.name_keys(usize::from(r.width / 2 - 2))
         } else if ui.board.stopped && ui.source == Source::Demo {
-            "Enter 재개"
+            "Enter 재개".into()
         } else if item.deferred {
-            "Enter 보류 검토"
+            "Enter 보류 검토".into()
         } else {
-            T::HomeReview.text(l)
+            T::HomeReview.text(l).into()
         };
         let w = if r.width >= 73 {
-            (Line::from(hint).width() as u16 + 2).clamp(17, r.width / 2)
+            (Line::from(hint.as_str()).width() as u16 + 2).clamp(17, r.width / 2)
         } else {
             0
         };

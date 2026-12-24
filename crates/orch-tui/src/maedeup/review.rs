@@ -8,6 +8,7 @@ use ratatui::{
     text::Line,
     widgets::{Paragraph, Widget, Wrap},
 };
+use std::cell::Cell;
 
 fn field<'a>(l: Locale, label: &'a str, value: &'a str) -> Line<'a> {
     let tint = match label {
@@ -24,13 +25,20 @@ fn field<'a>(l: Locale, label: &'a str, value: &'a str) -> Line<'a> {
     ])
 }
 
-fn body(ui: &Maedeup, r: Rect, b: &mut Buffer, lines: Vec<Line<'_>>, review: bool) -> bool {
+pub(super) fn body(
+    ui: &Maedeup,
+    place: &Cell<u16>,
+    r: Rect,
+    b: &mut Buffer,
+    lines: Vec<Line<'_>>,
+    review: bool,
+) -> bool {
     let p = Paragraph::new(lines).wrap(Wrap { trim: true });
     let len = p.line_count(r.width);
     let limit = len.saturating_sub(usize::from(r.height));
     let max_scroll = u16::try_from(limit).unwrap_or(u16::MAX);
-    let offset = ui.scroll.get().min(max_scroll);
-    ui.scroll.set(offset);
+    let offset = place.get().min(max_scroll);
+    place.set(offset);
     let finished = usize::from(offset) == limit;
     ui.view.set(super::View {
         max_scroll,
@@ -99,7 +107,14 @@ pub(super) fn decision(ui: &Maedeup, r: Rect, b: &mut Buffer) -> &'static str {
             lines.push(Line::from(span(s, CODEX)));
         }
     }
-    let done = body(ui, area(r, 0, 1, r.width, r.height - 3), b, lines, true);
+    let done = body(
+        ui,
+        &ui.scroll,
+        area(r, 0, 1, r.width, r.height - 3),
+        b,
+        lines,
+        true,
+    );
     let hint = if !done {
         if ui.show_diff {
             "↓ 더 보기 · 변경 내역 펼침 · d 접기"
@@ -289,7 +304,14 @@ pub(super) fn bottlenecks(ui: &Maedeup, r: Rect, b: &mut Buffer) -> &'static str
             lines.push(Line::from(span(T::BlockersNoLimits.text(l), MUTED)));
         }
     }
-    let done = body(ui, area(r, 0, 2, r.width, r.height - 3), b, lines, false);
+    let done = body(
+        ui,
+        &ui.scroll,
+        area(r, 0, 2, r.width, r.height - 3),
+        b,
+        lines,
+        false,
+    );
     if !done {
         line(b, r, r.height - 1, T::BlockersMore.text(l), GOLD);
     }

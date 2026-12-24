@@ -785,7 +785,8 @@ impl Operate {
         self.home.set_choices(Some(choices));
         let writable = self.frame.as_ref().is_some_and(ForegroundFrame::writable);
         self.home.set_writable(writable);
-        self.home.set_row_keys(self.row_keys(), self.card_keys());
+        self.home
+            .set_keys(self.row_keys(), self.card_keys(), self.quick_keys());
         self.see_rows(now);
         self.look_up(now);
         self.mark_read(now);

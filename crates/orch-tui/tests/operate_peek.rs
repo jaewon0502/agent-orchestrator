@@ -14,7 +14,7 @@ fn on_card(data: &Value, card: &str) -> Rig {
     let mut r = Rig::home(data);
     r.press(KeyCode::Tab);
     let shown = r.draw();
-    assert!(shown.contains(ko(T::CardPeek)), "{shown}");
+    assert!(shown.contains('▸'), "{shown}");
     let marked = format!("{card}▸");
     for _ in 0..12 {
         if r.draw().contains(&marked) {
@@ -189,6 +189,7 @@ fn a_card_without_an_attempt_says_so() {
     }
     data["script"] = json!([]);
     let mut r = on_card(&data, "C00012");
+    assert!(!r.draw().contains(ko(T::CardPeek)), "{}", r.draw());
     r.enter();
     assert_eq!(r.screen.notice(), Some(T::PeekNone));
 }
@@ -292,4 +293,45 @@ fn a_page_that_was_turned_stays_when_a_reading_comes_in_with_the_key() {
         r.press(KeyCode::Right);
         until(&mut r, "line-2-19");
     }
+}
+
+#[test]
+fn enter_on_a_card_without_an_attempt_leads_to_what_holds_it() {
+    let mut data = scenario("home_running");
+    data["script"] = json!([]);
+    let mut r = Rig::home(&data);
+    r.press(KeyCode::Tab);
+    let shown = r.draw();
+    let opens = format!("Enter {}", ko(T::RowOpen));
+    // Cards in trouble come first, and nobody works on this one.
+    assert!(shown.contains("C00014▸"), "{shown}");
+    assert!(
+        shown.contains(&opens) && !shown.contains(ko(T::CardPeek)),
+        "{shown}"
+    );
+    r.settle();
+    r.enter();
+    assert_eq!(r.screen.open_goal(), Some("G3"));
+    r.settle();
+    r.enter();
+    assert!(r.draw().contains("C00014"));
+    assert!(r.none_sent());
+
+    // A card that only waits has nothing to open, and no key says so.
+    let mut r = Rig::home(&data);
+    r.press(KeyCode::Tab);
+    for _ in 0..12 {
+        if r.draw().contains("C00018▸") {
+            break;
+        }
+        r.press(KeyCode::Down);
+    }
+    let shown = r.draw();
+    assert!(shown.contains("C00018▸"), "{shown}");
+    assert!(
+        !shown.contains(ko(T::CardPeek)) && !shown.contains(&opens),
+        "{shown}"
+    );
+    r.enter();
+    assert_eq!(r.screen.notice(), Some(T::PeekNone));
 }
