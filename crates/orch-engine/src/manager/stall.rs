@@ -35,14 +35,17 @@ pub(crate) fn build_routes(
 /// The note of a repository whose own tests cannot run on its main branch.
 pub(super) const BASELINE_UNUSABLE: &str = "baseline_unusable";
 
-/// The repositories whose baseline cannot run, and since when.
+/// The repositories whose baseline cannot run while a card waits to start in them, and since
+/// when. The manager looks at a baseline again only for such a card.
 ///
 /// # Errors
 /// A database failure.
 pub(crate) fn unusable_baselines(conn: &Connection) -> Result<Vec<(String, f64)>, StoreError> {
     let mut stmt = conn.prepare(
         "SELECT r.id, k.updated_at FROM repos r \
-         JOIN kv k ON k.key = 'repo:' || r.id || ':dispatch_block' WHERE k.value = ?1",
+         JOIN kv k ON k.key = 'repo:' || r.id || ':dispatch_block' WHERE k.value = ?1 \
+         AND EXISTS (SELECT 1 FROM cards c JOIN goals g ON g.id = c.goal_id \
+         WHERE c.repo_id = r.id AND c.state = 'ready' AND g.state = 'active')",
     )?;
     let rows = stmt.query_map([serde_json::json!(BASELINE_UNUSABLE).to_string()], |r| {
         Ok((r.get(0)?, r.get(1)?))
@@ -464,7 +467,8 @@ impl World<'_> {
             let build = card.spec.kind == CardKind::Build;
             let pinned = claim::pinned(self.conn, card)?;
             if pinned.is_none() {
-                applied::keep_shares(self.conn, &mut config, &self.unavailable, self.now)?;
+                let off = &self.unavailable;
+                applied::keep_shares(self.conn, &mut config.workers, &config.quota, off, self.now)?;
             }
             let routed = routed(card, &config.workers, &config.verifiers, retry, |o| {
                 self.available(o)

@@ -5562,18 +5562,36 @@ fn a_quota_reset_is_a_time_the_reasons_change() {
 /// or not.
 #[test]
 fn cards_that_waited_for_a_limit_start_one_after_another() {
-    let Some(python) = pytest::python() else {
-        return;
-    };
-    let f = competing_cards();
-    let reset = Fixed.now() + 600.;
-    f.conn
-        .execute(
+    start_one_after_another(|conn, reset| {
+        conn.execute(
             "INSERT INTO limit_state(limit_owner,window_name,exhausted_until,updated_at) \
              VALUES ('openai:subscription','',?,0)",
             [reset],
         )
         .unwrap();
+    });
+}
+
+/// §17.6: nor do the ones that the share kept of a window kept waiting.
+#[test]
+fn cards_that_waited_for_a_kept_share_start_one_after_another() {
+    start_one_after_another(|conn, reset| {
+        conn.execute(
+            "INSERT INTO quota_observations(account,window_name,used_frac,resets_at,\
+             observed_at,source) VALUES ('openai:subscription','seven_day',0.95,?,?,'passive')",
+            [reset, Fixed.now()],
+        )
+        .unwrap();
+    });
+}
+
+fn start_one_after_another(limit: impl Fn(&Connection, f64)) {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = competing_cards();
+    let reset = Fixed.now() + 600.;
+    limit(&f.conn, reset);
     let clock = Manual(Cell::new(Fixed.now()));
     let mut measure = || {
         Some(MacPoint {
@@ -5759,7 +5777,10 @@ fn new_work_follows_the_save_order_and_leaves_the_kept_share_alone() {
     assert_eq!(reason(&f, CARD, clock.now()), "environment:no_route");
     let next = orch_engine::manager::stall::next_retry(&f.conn, clock.now()).unwrap();
     assert_eq!(next, Some(Fixed.now() + 600.));
+    // The card gets a start of its own after the reset (§4.4).
     clock.0.set(Fixed.now() + 600.);
+    assert_eq!(started(2), None);
+    clock.0.set(Fixed.now() + 600. + 120.);
     assert_eq!(started(2).as_deref(), Some(WRITER));
 }
 

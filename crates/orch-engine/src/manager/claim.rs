@@ -119,8 +119,9 @@ impl Inputs {
     }
 }
 
-/// §4.4: the work that waited for a limit does not start all at once when the limit resets.
-/// Each card gets a start of its own, kept as its back-off so that a restart does not lose it.
+/// §4.4: the work that waited for a limit, or for the share kept of one, does not start all at
+/// once when the limit resets. Each card gets a start of its own, kept as its back-off so that
+/// a restart does not lose it.
 pub(super) fn release(conn: &mut Connection, cards: &[Card], now: f64) -> Result<()> {
     let Some(reset) = routes::first_reset(conn, now)? else {
         return Ok(());
@@ -134,13 +135,22 @@ pub(super) fn release(conn: &mut Connection, cards: &[Card], now: f64) -> Result
             continue;
         }
         let config = applied::routes(conn, kind_str(card.spec.kind))?;
+        let pinned = pinned(conn, card)?.is_some();
         let retry = work::get_card_retry(conn, &card.id)?.unwrap_or_default();
-        let routed = |off| {
-            stall::routed(card, &config.workers, &config.verifiers, &retry, |o| {
-                offering_available(o, &stops, off)
-            })
+        let routed = |off, at| -> Result<bool> {
+            let mut workers = config.workers.clone();
+            if !pinned {
+                applied::keep_shares(conn, &mut workers, &config.quota, off, at)?;
+            }
+            Ok(stall::routed(
+                card,
+                &workers,
+                &config.verifiers,
+                &retry,
+                |o| offering_available(o, &stops, off),
+            ))
         };
-        if !routed(&before) && routed(&after) {
+        if !routed(&before, reset - 1.0)? && routed(&after, now)? {
             waited.push((&card.id, retry));
         }
     }
@@ -168,7 +178,7 @@ pub(super) fn choose_workers(
         return Ok(());
     }
     let off = applied::unavailable(conn, now)?;
-    applied::keep_shares(conn, config, &off, now)?;
+    applied::keep_shares(conn, &mut config.workers, &config.quota, &off, now)?;
     if off.credits.is_empty() {
         return Ok(());
     }

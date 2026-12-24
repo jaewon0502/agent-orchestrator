@@ -1111,6 +1111,11 @@ fn a_stopped_cli_a_broken_baseline_and_a_refused_version_are_one_row_each() {
             [],
         )
         .expect("repo");
+    db.goal("G00001", "active", "x");
+    db.card("C00001", "G00001", "ready", None, 5.0);
+    db.conn
+        .execute_batch("UPDATE goals SET repo_id = 'R1'; UPDATE cards SET repo_id = 'R1';")
+        .expect("repo of the card");
     db.conn
         .execute(
             "INSERT INTO kv(key, value, updated_at) VALUES (?1, ?2, 40.0)",
@@ -1141,4 +1146,10 @@ fn a_stopped_cli_a_broken_baseline_and_a_refused_version_are_one_row_each() {
     );
     assert_eq!(ids(&st.todo.fyi), ["cli_refused:claude"]);
     assert_eq!(choices(&st.todo.fyi[0], ActionKind::CliRecheck), ["claude"]);
+    // Nothing looks at the baseline again once no card waits for it.
+    db.conn
+        .execute("UPDATE cards SET state = 'cancelled'", [])
+        .expect("card");
+    let st = uxview::snapshot(&db.conn, &f, NOW, &mut TodoVersions::new()).expect("snapshot");
+    assert_eq!(ids(&st.todo.decide_now), ["cli_stopped:codex"]);
 }

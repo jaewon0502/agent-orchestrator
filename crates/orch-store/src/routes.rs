@@ -18,6 +18,8 @@ const BREAKER_REST_S: f64 = 1800.0;
 const BREAKER: &str = "infra_breaker:";
 /// `kv` keys of the cards in a row whose content the provider of an offering refused.
 const REFUSED: &str = "content_refused:";
+/// `kv` key of the last [`forget_resets`]: the windows seen before it have had their turn.
+const RESETS_SEEN: &str = "limit_resets:seen";
 
 pub struct Offering<'a> {
     pub id: &'a str,
@@ -160,25 +162,37 @@ pub fn spends_credits(conn: &Connection, offering: &str, now: f64) -> Result<boo
         .unwrap_or(false))
 }
 
-/// The earliest reset that has passed and was not yet let go of ([`forget_resets`]).
+/// The earliest reset that has passed and was not yet let go of ([`forget_resets`]): of a
+/// used-up limit, or of a window whose use was seen (§17.6).
 ///
 /// # Errors
 /// A database failure.
 pub fn first_reset(conn: &Connection, now: f64) -> Result<Option<f64>, StoreError> {
-    Ok(conn.query_row(
+    let used_up: Option<f64> = conn.query_row(
         "SELECT MIN(exhausted_until) FROM limit_state WHERE exhausted_until <= ?1",
         [now],
         |r| r.get(0),
-    )?)
+    )?;
+    if crate::user_version(conn)? < 4 {
+        return Ok(used_up);
+    }
+    let seen = read::kv_get(conn, RESETS_SEEN)?.and_then(|v| v.as_f64());
+    let window: Option<f64> = conn.query_row(
+        "SELECT MIN(resets_at) FROM quota_observations WHERE resets_at > ?1 AND resets_at <= ?2",
+        [seen.unwrap_or(0.0), now],
+        |r| r.get(0),
+    )?;
+    Ok(used_up.into_iter().chain(window).reduce(f64::min))
 }
 
-/// Drop the limits that have reset, once the work they kept waiting has its turn.
+/// Let go of the limits and windows that have reset, once the work they kept waiting has its
+/// turn.
 ///
 /// # Errors
 /// A database failure.
 pub fn forget_resets(tx: &Transaction<'_>, now: f64) -> Result<(), StoreError> {
     tx.execute("DELETE FROM limit_state WHERE exhausted_until <= ?1", [now])?;
-    Ok(())
+    write::kv_set(tx, RESETS_SEEN, &json!(now), now)
 }
 
 /// What a breaker covers: every offering of one CLI, route and credential.

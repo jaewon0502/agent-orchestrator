@@ -253,27 +253,29 @@ pub(super) fn unavailable(
 /// their limits spent (U17). An account on bought credits has no share left to keep.
 pub(super) fn keep_shares(
     conn: &Connection,
-    config: &mut Config,
+    workers: &mut Vec<Offering>,
+    policy: &QuotaPolicy,
     off: &Unavailable,
     now: f64,
 ) -> std::result::Result<(), StoreError> {
-    let accounts = live::accounts_of(&config.workers);
-    let kept = u8::try_from(config.quota.human_reserve_pct).unwrap_or(100);
-    let kept = kept.max(if config.quota.reserve_at_90pct { 10 } else { 0 });
+    let accounts = live::accounts_of(workers);
+    let kept = u8::try_from(policy.human_reserve_pct).unwrap_or(100);
+    let kept = kept.max(if policy.reserve_at_90pct { 10 } else { 0 });
     if kept > 0 {
         let rows = quota::derive_limit_rows(conn, &accounts, now)?;
-        config.workers.retain(|o| {
+        workers.retain(|o| {
             let mut own = rows.clone();
             own.retain(|r| r.window.as_deref().is_none_or(|w| live::limits_it(w, o)));
             off.on_credits(&o.limit_owner, &o.model)
                 || quota::allows_auto_dispatch(&own, &o.limit_owner, kept)
         });
     }
-    let accounts: Vec<_> = accounts.iter().collect();
-    let order = quota::order_accounts_for_save(&accounts, &config.quota.save_order);
-    config
-        .workers
-        .sort_by_key(|o| order.iter().position(|a| a.account == o.limit_owner));
+    // With no order of the person's, the routes stay in the order they are listed in.
+    if !policy.save_order.is_empty() {
+        let accounts: Vec<_> = accounts.iter().collect();
+        let order = quota::order_accounts_for_save(&accounts, &policy.save_order);
+        workers.sort_by_key(|o| order.iter().position(|a| a.account == o.limit_owner));
+    }
     Ok(())
 }
 
@@ -429,6 +431,39 @@ r2_image = 'checks:1'
             snapshot(&db, &routes_toml(), "", &policy);
             assert_eq!(routes(&db, "test").unwrap().max_workers, want, "{text}");
         }
+    }
+
+    /// The person's order of routes is changed only for the order they want limits spent in.
+    #[test]
+    fn the_routes_stay_as_listed_without_a_save_order() {
+        let db = fixture();
+        let route = |id: &str, vendor: &str| Offering {
+            id: id.into(),
+            harness: "x".into(),
+            route: "plan".into(),
+            model_alias: id.into(),
+            model: id.into(),
+            effort: None,
+            model_vendor: vendor.into(),
+            limit_owner: format!("{vendor}:subscription"),
+        };
+        let listed = [
+            route("a", "openai"),
+            route("b", "google"),
+            route("c", "openai"),
+        ];
+        let order = |save_order: &[&str]| {
+            let policy = QuotaPolicy {
+                save_order: save_order.iter().map(|v| (*v).to_owned()).collect(),
+                ..QuotaPolicy::default()
+            };
+            let mut workers = listed.to_vec();
+            keep_shares(&db, &mut workers, &policy, &Unavailable::default(), 1.0).unwrap();
+            workers.iter().map(|o| o.id.clone()).collect::<String>()
+        };
+        assert_eq!(order(&[]), "abc");
+        assert_eq!(order(&["google"]), "bac");
+        assert_eq!(order(&["openai"]), "acb");
     }
 
     #[test]
