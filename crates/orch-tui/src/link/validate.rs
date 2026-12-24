@@ -3,8 +3,8 @@
 use super::{LinkError, decisions, diagnosis, id_number, workflow};
 use orch_contract::{
     ActionKind, ActionParams as P, ActionRequest, ActionResponse, ActionSpec, ActionStatus,
-    AnswerChoice, BlueprintRef, ConfirmChallenge, ConfirmNeed, ConfirmState, GoalPhase, ParamSpec,
-    Snapshot, TargetRef, TodoItem, TodoKind, UxEventBody as Event,
+    AnswerChoice, BlueprintRef, ConfirmChallenge, ConfirmNeed, ConfirmState, GoalPhase,
+    LandingTarget, ParamSpec, Snapshot, TargetRef, TodoItem, TodoKind, UxEventBody as Event,
     ids::{Kind, parse_id},
 };
 use std::collections::BTreeMap;
@@ -713,7 +713,7 @@ pub(super) fn check(
         P::LandingApply {
             goal_id,
             target,
-            branch: None,
+            branch,
         } => {
             let goal = s
                 .goals
@@ -734,6 +734,7 @@ pub(super) fn check(
                 pickers.all(|p| offers(p, target.as_str()))
             };
             available
+                && (branch.is_none() || *target == LandingTarget::Branch)
                 && (offered || (row.is_none() && context.is_some()))
                 && (matches!(goal.phase, GoalPhase::Briefing | GoalPhase::SeedOnly)
                     || (goal.phase == GoalPhase::Done && offered))

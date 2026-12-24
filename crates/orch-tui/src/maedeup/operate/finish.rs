@@ -11,14 +11,15 @@ use super::{
 use crate::{
     link::briefing,
     maedeup::{
-        mapping::{notice, plain},
+        mapping::{model_name, notice, plain},
         theme::*,
     },
 };
 use orch_contract::{
     ActionKind, ActionResult, ActionSpec, Banner, Briefing, CardRow, CardState, GoalPhase as Phase,
-    HoldKind, LandingStateKind, LandingTarget, Locale, MessageKey, MessageRef, OutputBlock,
-    PlainMessageRef, ProofArtifact, TargetRef, TodoItem, TodoKind, ids::Kind,
+    HoldKind, LandingStateKind, LandingTarget, Locale, MessageKey, MessageRef, ModelInfo,
+    NoteSeverity, OutputBlock, PlainMessageRef, ProofArtifact, Scalar, TargetRef, TodoItem,
+    TodoKind, ids::Kind,
 };
 use ratatui::{crossterm::event::KeyCode, style::Color, text::Line};
 use serde_json::{Value, json};
@@ -249,6 +250,15 @@ fn offer(b: &Briefing, action: ActionKind) -> Option<&ActionSpec> {
     offers.next().is_none().then_some(one)
 }
 
+/// The branch that the engine suggests in the place of its own, which somebody moved.
+fn other_branch(v: &View) -> Option<String> {
+    let moved = landing_banner(v).filter(|m| m.key == MessageKey::BriefLandingBranchMoved)?;
+    match moved.args.get("suggest")? {
+        Scalar::Str(name) => Some(name.clone()),
+        _ => None,
+    }
+}
+
 /// The destinations the row offers and the engine can carry out. It refuses a draft PR.
 fn landings(v: &View) -> Vec<LandingTarget> {
     let specs = landing_row(v).into_iter().flat_map(|i| &i.actions);
@@ -301,7 +311,7 @@ fn key(v: &View, code: KeyCode) -> Step {
                     P::LandingApply {
                         goal_id,
                         target,
-                        branch: None,
+                        branch: other_branch(v).filter(|_| target == LandingTarget::Branch),
                     },
                 );
                 // Name the row as it was drawn, so a newer one is refused.
@@ -415,8 +425,8 @@ fn draw(v: &View, out: &mut Lines) -> Focus {
             let all = undos(v, &b);
             for (n, action) in all.iter().enumerate() {
                 let (name, what) = if *action == ActionKind::UndoLastMerge {
-                    let merge = b.undo_merge_id.as_deref().unwrap_or("");
-                    (plain(merge), T::UndoLastWhat)
+                    // Its id reads like a milestone. The engine's question names the card.
+                    (T::UndoLast.text(l).to_owned(), T::UndoLastWhat)
                 } else {
                     let (goal, merges) = (plain(&v.goal.goal_id), b.stats.merges);
                     let name = format!("{goal} · {} {merges}", T::Merges.text(l));
@@ -456,10 +466,14 @@ fn landing_lines(v: &View, out: &mut Lines) {
     for (n, target) in landings(v).iter().enumerate() {
         // Only the engine knows which branch it will be. Its question names it.
         let (name, what) = match target {
-            LandingTarget::Main => (T::LandMain, T::LandMainWhat),
-            _ => (T::LandBranch, T::LandBranchWhat),
+            LandingTarget::Main => (T::LandMain.text(l).into(), T::LandMainWhat),
+            _ => {
+                let name = T::LandBranch.text(l).to_owned();
+                let other = other_branch(v).map(|other| format!("{name} · {}", plain(&other)));
+                (other.unwrap_or(name), T::LandBranchWhat)
+            }
         };
-        choice(l, n, name.text(l), what, out);
+        choice(l, n, &name, what, out);
     }
 }
 
@@ -564,6 +578,20 @@ fn briefing_lines(v: &View, b: &Briefing, out: &mut Lines) -> Focus {
     } else {
         not_given(l, out);
     }
+    if let Some(notes) = b.judge_notes.as_ref().filter(|notes| !notes.is_empty()) {
+        heading(l, T::Remarks, out);
+        for note in notes {
+            let severity = match note.severity {
+                NoteSeverity::High => T::RemarkHigh.text(l),
+                NoteSeverity::Medium => T::RemarkMedium.text(l),
+                NoteSeverity::Low => T::RemarkLow.text(l),
+                _ => note.severity.as_str(),
+            };
+            let text = labelled(l, &note.text);
+            let text = format!("  {severity} · {} · {text}", plain(&note.card_id));
+            out.push(Line::from(span(text, TEXT)));
+        }
+    }
     if !b.amendments.is_empty() {
         heading(l, T::Amendments, out);
         for a in &b.amendments {
@@ -587,6 +615,13 @@ fn briefing_lines(v: &View, b: &Briefing, out: &mut Lines) -> Focus {
             let rules = list(b.idle_rules.iter().cloned(), "");
             fact(l, T::IdleRules, rules, TEXT, out);
         }
+    }
+    if let Some(size) = &b.stats.change_size {
+        heading(l, T::ChangedCode, out);
+        let [files, added, removed] = [size.files, size.added, size.removed].map(|n| n.to_string());
+        let values = [("files", &*files), ("added", &added), ("removed", &removed)];
+        let text = T::ChangeSize.fill(l, &values);
+        out.push(Line::from(span(format!("  {text}"), TEXT)));
     }
     heading(l, T::MyRepo, out);
     refused_undo_line(v, out);
@@ -711,6 +746,14 @@ pub(super) fn results(l: Locale, b: &Briefing, undone: &[&str], out: &mut Lines)
         )
     });
     fact(l, T::ModelsUsed, list(models, none), TEXT, out);
+    if let Some(pairs) = &s.pairs {
+        let name = |m: &ModelInfo| model_name(m).unwrap_or_else(|| m.harness.clone());
+        let pairs = pairs.iter().map(|pair| {
+            let [maker, judge, n] = [name(&pair.maker), name(&pair.judge), pair.cards.to_string()];
+            T::Pair.fill(l, &[("maker", &maker), ("judge", &judge), ("n", &n)])
+        });
+        fact(l, T::Pairs, list(pairs, none), TEXT, out);
+    }
     let limits = s.limits.iter().map(|d| {
         let used = match d.used_pct_delta {
             None => T::NotKnown.text(l).to_owned(),

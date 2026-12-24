@@ -572,7 +572,7 @@ fn undoing_the_last_merge_pins_the_merge_that_was_drawn() {
     let mut r = Rig::open("s5_undo");
     r.menu('4', T::PickUndo);
     let shown = r.draw();
-    assert!(shown.contains("M9") && shown.contains(ko(T::UndoLastWhat)));
+    assert!(shown.contains(ko(T::UndoLast)) && shown.contains(ko(T::UndoLastWhat)));
     r.key('1');
     r.answer(KeyCode::Enter);
     r.idle();
@@ -612,6 +612,7 @@ fn a_new_last_merge_stops_the_undo_chosen_for_the_old_one() {
     r.menu('4', T::PickUndo);
     let mut next = data["queries"]["briefing"].clone();
     next["undo_merge_id"] = json!("M10");
+    next["stats"]["merges"] = json!(10);
     *r.wire.briefing.lock().unwrap() = Some(next);
     r.mock.lock().unwrap().advance(10.0).unwrap();
     r.polled();
@@ -621,7 +622,8 @@ fn a_new_last_merge_stops_the_undo_chosen_for_the_old_one() {
     assert_eq!(r.screen.notice(), Some(T::Changed));
     assert!(r.sent().is_empty());
 
-    r.until("the new merge", |_, shown| shown.contains("M10"));
+    let merges = format!("{} 10", ko(T::Merges));
+    r.until("the new merge", |_, shown| shown.contains(&merges));
     r.key('1');
     assert!(r.sent().is_empty(), "sent before it could be read");
     r.settle();

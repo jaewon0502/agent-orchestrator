@@ -227,7 +227,8 @@ fn the_reason_and_both_choices_fit_small_windows() {
             r.until_shown(T::PickUndo.text(text));
             r.settle();
             let shown = r.draw();
-            for part in [CHECK, "C00029", "1  M9", "2  G3"] {
+            let last = format!("1  {}", T::UndoLast.text(text));
+            for part in [CHECK, "C00029", &last, "2  G3"] {
                 assert!(shown.contains(part), "{size:?} {locale} {part}\n{shown}");
             }
         }
