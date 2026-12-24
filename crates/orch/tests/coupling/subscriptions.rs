@@ -714,7 +714,7 @@ fn live_redaction_allows_example_tokens_and_blocks_registered_secrets() {
 }
 
 #[test]
-fn agy_post_tool_timeout_with_sigint_login_prompt_reports_login_required() {
+fn what_agy_says_when_its_time_is_up_tells_the_reason_and_the_usage() {
     use orch_adapter_agy::{
         AgyAdapter, finish_home, prepare_home, quota_headroom, usage_auth_error, usage_ready,
     };
@@ -741,34 +741,42 @@ fn agy_post_tool_timeout_with_sigint_login_prompt_reports_login_required() {
         model_vendor: "google".into(),
         limit_owner: "google:subscription".into(),
     };
-    let mut sub = Subscription::bind(
-        &paths,
-        "C1",
-        &offering,
-        AgyAdapter,
-        &account,
-        Login::Google {
-            slots: 1,
-            adapter: Google {
-                prepare: prepare_home,
-                finish: finish_home,
-                usage_ready,
-                usage_auth_error,
-                quota_headroom,
+    let turn = |prompt| {
+        let mut sub = Subscription::bind(
+            &paths,
+            "C1",
+            &offering,
+            AgyAdapter,
+            &account,
+            Login::Google {
+                slots: 1,
+                adapter: Google {
+                    prepare: prepare_home,
+                    finish: finish_home,
+                    usage_ready,
+                    usage_auth_error,
+                    quota_headroom,
+                },
             },
-        },
-        observe,
-    )
-    .unwrap()
-    .unwrap();
-    let result = sub.invoke(Request {
-        workdir: &workdir,
-        offering: &offering,
-        effort: offering.effort.as_deref(),
-        prompt: "Write notes.txt SIGINT_AUTH_WAIT",
-        write_deny: &[],
-        // Time for a busy machine to start the CLI and see its tool call.
-        timeout: std::time::Duration::from_secs(4),
-    });
-    assert!(matches!(result, Err(Failure::Infra(LoginRequired))));
+            observe,
+        )
+        .unwrap()
+        .unwrap();
+        sub.invoke(Request {
+            workdir: &workdir,
+            offering: &offering,
+            effort: offering.effort.as_deref(),
+            prompt,
+            write_deny: &[],
+            // Time for a busy machine to start the CLI and see its tool call.
+            timeout: std::time::Duration::from_secs(4),
+        })
+    };
+    let refused = turn("Write notes.txt SIGINT_AUTH_WAIT");
+    assert!(matches!(refused, Err(Failure::Infra(LoginRequired))));
+    let Err(Failure::Spent(cut, usage)) = turn("Write notes.txt SIGINT_RESULT") else {
+        panic!("the usage of an interrupted turn is lost");
+    };
+    assert!(matches!(*cut, Failure::Task));
+    assert_eq!((usage.input, usage.output), (10112, 195));
 }

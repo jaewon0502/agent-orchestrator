@@ -469,6 +469,30 @@ impl Stream {
         !self.resumed && self.result.as_ref().is_some_and(answer)
     }
 
+    /// A line of a CLI that is being stopped. Of its result only what the turn used counts.
+    pub fn late(
+        &mut self,
+        adapter: &impl WorkerAdapter,
+        line: &str,
+        live: &crate::redact::Redactor,
+    ) {
+        if contains_registered_secret(line, live) {
+            return;
+        }
+        for event in adapter.parse_stdout_line(line) {
+            if let EventBody::Result(late) = event.body
+                && late.usage.is_some()
+            {
+                let result = self.result.get_or_insert_with(|| ResultEvent {
+                    is_error: true,
+                    ..Default::default()
+                });
+                result.usage = late.usage;
+                result.served_models = late.served_models;
+            }
+        }
+    }
+
     pub fn failure(&self, error: WorkerFailure) -> Failure {
         // Printing past a cap is a runaway turn, whatever it had done. An account
         // refusal it had already reported still explains it.
@@ -1703,6 +1727,30 @@ mod tests {
             let lines: Vec<_> = lines.into_iter().cloned().collect();
             let (s, ended) = run_of("claude", Role::R1, &lines);
             assert_eq!((ended, s.delivered()), (Ok(()), delivered), "{lines:?}");
+        }
+    }
+
+    #[test]
+    fn the_result_of_an_interrupted_turn_says_what_it_used_and_nothing_else() {
+        let none = crate::redact::Redactor::new([], []).unwrap();
+        let init = json!({"type":"init"});
+        let tool = json!({"type":"tool"});
+        let first = answer(4, Some("first"));
+        for (delivered, lines) in [
+            (false, vec![init.clone(), tool.clone()]),
+            (true, vec![init, tool, first]),
+        ] {
+            let (mut s, ended) = run_of("agy", Role::R1, &lines);
+            assert_eq!(ended, Ok(()));
+            let adapter = StubAdapter {
+                harness: "agy",
+                stderr_events: Vec::new(),
+                login_text: None,
+            };
+            s.late(&adapter, &answer(10112, Some("late")).to_string(), &none);
+            assert_eq!(s.spent("model").unwrap().input, 10112);
+            assert_eq!(s.delivered(), delivered);
+            assert!(matches!(s.failure(Timeout), Failure::Task));
         }
     }
 

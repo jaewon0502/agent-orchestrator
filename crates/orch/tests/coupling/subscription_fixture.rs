@@ -20,6 +20,15 @@ extern "C" fn on_sigint_auth_wait(_: i32) {
     }
 }
 
+extern "C" fn on_sigint_result(_: i32) {
+    let msg = b"{\"event\":\"result\",\"result\":{\"status\":\"ERROR\",\"error\":\"interrupted\",\"usage\":{\"input_tokens\":10112,\"output_tokens\":195}}}\n";
+    // SAFETY: POSIX async-signal-safe write(2) + _exit(2).
+    unsafe {
+        let _ = write(1, msg.as_ptr().cast(), msg.len());
+        _exit(1);
+    }
+}
+
 fn probe(mode: &Path) -> io::Result<()> {
     let (label, fraction) = match fs::read_to_string(mode)?.as_str() {
         "empty" => {
@@ -341,9 +350,9 @@ fn main() -> io::Result<()> {
         // Long enough for a rule that was hit to end this turn.
         std::thread::sleep(std::time::Duration::from_secs(if same { 60 } else { 3 }));
     }
-    if prompt.contains("SIGINT_AUTH_WAIT") {
+    if prompt.contains("SIGINT_") {
         // Emit a tool call so the turn has tool activity, then trap SIGINT and
-        // print only the login-prompt text on stderr when timed out.
+        // print only the login-prompt text on stderr, or the result, when timed out.
         if claude {
             println!(
                 r#"{{"type":"assistant","message":{{"content":[{{"type":"tool_use","id":"t1","name":"Read","input":{{"file_path":"notes.txt"}}}}]}}}}"#
@@ -356,7 +365,14 @@ fn main() -> io::Result<()> {
         io::stdout().flush()?;
         // SAFETY: SIGINT is 2 on Linux and macOS; handler calls only write/_exit.
         unsafe {
-            signal(2, on_sigint_auth_wait);
+            signal(
+                2,
+                if prompt.contains("SIGINT_AUTH_WAIT") {
+                    on_sigint_auth_wait
+                } else {
+                    on_sigint_result
+                },
+            );
         }
         std::thread::sleep(std::time::Duration::from_secs(120));
     }

@@ -325,7 +325,7 @@ impl<A: WorkerAdapter, G> Subscription<A, G> {
             let mut cmd = run.command(&launch);
             cmd.args(&launch.argv[1..]);
             let mut cmd = deadline::wrap(cmd, left).map_err(|_| Transient)?;
-            Ok(process::run(
+            Ok(process::run_turn(
                 &mut cmd,
                 input.as_bytes(),
                 left,
@@ -344,7 +344,11 @@ impl<A: WorkerAdapter, G> Subscription<A, G> {
                     };
                     (observed, entered)
                 },
-                |line| {
+                |line, late| {
+                    if late {
+                        stream.late(&run.adapter, line, &run.live);
+                        return Ok(());
+                    }
                     stream.line(&run.adapter, &launch, line, &run.live)?;
                     if let Some(heard) = &self.output {
                         let events = run.adapter.parse_stdout_line(line);
