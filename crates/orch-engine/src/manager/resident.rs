@@ -1993,6 +1993,7 @@ impl<'a, P: Pool> Resident<'a, P> {
             return Ok(false);
         }
         self.binding_retry.retain(|_, until| now < *until);
+        super::claim::release(&mut self.conn, cards, now)?;
         let mut checked = false;
         for card in cards.iter().filter(|c| c.state == CardState::Ready) {
             if self.delays.later.contains_key(&card.id)

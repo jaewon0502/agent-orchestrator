@@ -113,6 +113,27 @@ pub fn exhaust_models(
     Ok(until)
 }
 
+/// The earliest reset that has passed and was not yet let go of ([`forget_resets`]).
+///
+/// # Errors
+/// A database failure.
+pub fn first_reset(conn: &Connection, now: f64) -> Result<Option<f64>, StoreError> {
+    Ok(conn.query_row(
+        "SELECT MIN(exhausted_until) FROM limit_state WHERE exhausted_until <= ?1",
+        [now],
+        |r| r.get(0),
+    )?)
+}
+
+/// Drop the limits that have reset, once the work they kept waiting has its turn.
+///
+/// # Errors
+/// A database failure.
+pub fn forget_resets(tx: &Transaction<'_>, now: f64) -> Result<(), StoreError> {
+    tx.execute("DELETE FROM limit_state WHERE exhausted_until <= ?1", [now])?;
+    Ok(())
+}
+
 /// What a breaker covers: every offering of one CLI, route and credential.
 fn breaker(harness: &str, route: &str, limit_owner: &str) -> String {
     format!("{BREAKER}{harness}:{route}:{limit_owner}")

@@ -4,13 +4,16 @@
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use orch_store::{Connection, read, routes, work, write};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
+use super::engine::{Result, offering_available};
 use super::ports::Work;
-use super::scope::Scope;
+use super::{applied, rules, stall};
 use crate::gitops::Canonical;
-use crate::model::{Card, DoneCriterion};
-use crate::router::Offering;
+use crate::model::{Card, CardState, DoneCriterion, kind_str};
+use crate::router::{self, Offering};
 
 /// A committed attempt. The supervisor keeps its own reference until it
 /// applies the result, including when the worker thread could not start.
@@ -114,4 +117,46 @@ impl Inputs {
             scope: None,
         }
     }
+}
+
+/// §4.4: the work that waited for a limit does not start all at once when the limit resets.
+/// Each card gets a start of its own, kept as its back-off so that a restart does not lose it.
+pub(super) fn release(conn: &mut Connection, cards: &[Card], now: f64) -> Result<()> {
+    let Some(reset) = routes::first_reset(conn, now)? else {
+        return Ok(());
+    };
+    let stops = read::active_stops(conn)?;
+    let before = routes::unavailable(conn, reset - 1.0)?;
+    let after = routes::unavailable(conn, now)?;
+    let mut waited = Vec::new();
+    for card in cards {
+        if card.state != CardState::Ready || !rules::deps_ready(card, cards) {
+            continue;
+        }
+        let config = applied::routes(conn, kind_str(card.spec.kind))?;
+        let retry = work::get_card_retry(conn, &card.id)?.unwrap_or_default();
+        let routed = |off| {
+            stall::routed(card, &config, &retry, |o| {
+                offering_available(o, &stops, off)
+            })
+        };
+        if !routed(&before) && routed(&after) {
+            waited.push((&card.id, retry));
+        }
+    }
+    let starts = router::release_plan(waited.len(), now, |i| spread(waited[i].0, reset));
+    write(conn, |tx| {
+        for ((card, mut retry), at) in waited.into_iter().zip(starts) {
+            retry.not_before = retry.not_before.max(at);
+            work::save_card_retry(tx, card, &retry, now)?;
+        }
+        routes::forget_resets(tx, now)
+    })?;
+    Ok(())
+}
+
+/// A wait of 0 to 120 s that differs from card to card and from reset to reset.
+fn spread(card: &str, reset: f64) -> f64 {
+    let hash = Sha256::digest(format!("{card} {reset}"));
+    f64::from(u16::from_be_bytes([hash[0], hash[1]])) / f64::from(u16::MAX) * 120.0
 }

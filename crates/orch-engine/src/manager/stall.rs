@@ -425,15 +425,7 @@ impl World<'_> {
     ) -> Result<Option<Stall>, StoreError> {
         if let Ok(config) = applied::routes(self.conn, kind_str(card.spec.kind)) {
             let build = card.spec.kind == CardKind::Build;
-            let routed = config.workers.iter().any(|o| {
-                self.available(o)
-                    && !retry.blocked_vendors.contains(&o.model_vendor)
-                    && (!build
-                        || config
-                            .verifiers
-                            .iter()
-                            .any(|v| self.available(v) && !router::same_model(&o.model, &v.model)))
-            });
+            let routed = routed(card, &config, retry, |o| self.available(o));
             let pinned = if orch_store::user_version(self.conn)? >= 4 {
                 orch_store::v4::get_card_v4_fields(self.conn, &card.id)?
                     .and_then(|f| f.pinned_offering)
@@ -495,6 +487,25 @@ impl World<'_> {
     fn available(&self, o: &router::Offering) -> bool {
         engine::offering_available(o, &self.stops, &self.unavailable)
     }
+}
+
+/// Whether an `available` route would take the card: one whose vendor has not refused it and,
+/// for a build, whose work another model can judge (§8.4).
+pub(super) fn routed(
+    card: &Card,
+    config: &applied::Config,
+    retry: &work::CardRetry,
+    available: impl Fn(&router::Offering) -> bool,
+) -> bool {
+    config.workers.iter().any(|o| {
+        available(o)
+            && !retry.blocked_vendors.contains(&o.model_vendor)
+            && (card.spec.kind != CardKind::Build
+                || config
+                    .verifiers
+                    .iter()
+                    .any(|v| available(v) && !router::same_model(&o.model, &v.model)))
+    })
 }
 
 /// The card that keeps a ready card from its turn: one in work or review that shares its

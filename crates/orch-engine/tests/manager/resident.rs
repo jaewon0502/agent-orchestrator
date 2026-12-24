@@ -5553,6 +5553,72 @@ fn a_quota_reset_is_a_time_the_reasons_change() {
     assert_eq!(next(until), None);
 }
 
+/// §4.4: the cards a limit kept waiting do not all start when it resets, a restart in between
+/// or not.
+#[test]
+fn cards_that_waited_for_a_limit_start_one_after_another() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = competing_cards();
+    let reset = Fixed.now() + 600.;
+    f.conn
+        .execute(
+            "INSERT INTO limit_state(limit_owner,window_name,exhausted_until,updated_at) \
+             VALUES ('openai:subscription','',?,0)",
+            [reset],
+        )
+        .unwrap();
+    let clock = Manual(Cell::new(Fixed.now()));
+    let mut measure = || {
+        Some(MacPoint {
+            ts: clock.now(),
+            ..available().unwrap()
+        })
+    };
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    {
+        let mut resident =
+            Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &clock).unwrap();
+        resident.step(&mut judge).unwrap();
+        assert_eq!(reason(&f, CARD, clock.now()), "environment:no_route");
+        clock.0.set(reset);
+        resident.step(&mut judge).unwrap();
+        assert!(pool.starts.borrow().is_empty());
+    }
+    let mut starts: Vec<(f64, String)> = [CARD, SIBLING, "C00003", "C00004", "C00005"]
+        .into_iter()
+        .map(|id| {
+            let retry = work::get_card_retry(&f.conn, id).unwrap().unwrap();
+            assert!(retry.avoid.is_empty());
+            (retry.not_before, id.to_owned())
+        })
+        .collect();
+    starts.sort_by(|a, b| a.0.total_cmp(&b.0));
+    assert!(starts[0].0 >= reset && starts[4].0 <= reset + 120. + 4. * 60.);
+    for pair in starts.windows(2) {
+        assert!(pair[1].0 - pair[0].0 > 59.999, "{starts:?}");
+    }
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &clock).unwrap();
+    clock.0.set(starts[0].0);
+    resident.step(&mut judge).unwrap();
+    let begun: Vec<_> = pool
+        .starts
+        .borrow()
+        .iter()
+        .map(|c| c.work().card.id.clone())
+        .collect();
+    assert_eq!(begun, [starts[0].1.as_str()]);
+    // The next reset is a new one.
+    let left: i64 = f
+        .conn
+        .query_row("SELECT COUNT(*) FROM limit_state", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(left, 0);
+}
+
 /// A queue stopped because git cannot update main is why every queued card waits.
 #[test]
 fn a_queued_card_says_that_the_merge_queue_is_stopped() {
