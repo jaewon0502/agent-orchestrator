@@ -173,18 +173,19 @@ impl Platform {
     }
 
     /// Mask the person's kept values from now on in all this process writes and shows
-    /// (§6.4): those `orch cred add` stored and the webhook address `[alerts]` names. What
-    /// cannot be read is left out, and nothing uses it either.
-    pub fn mask_kept(&self, webhook: &str) {
+    /// (§6.4): those `orch cred add` stored and the webhook address `[alerts]` names. Whether
+    /// every one of them could be read.
+    pub fn mask_kept(&self, webhook: &str) -> bool {
         let secrets = self.secrets();
         let stored = setup_file::credentials(&self.paths);
-        let values: Vec<String> = stored
+        let read: Vec<_> = stored
             .iter()
             .map(|(kind, _)| kind.as_str())
             .chain((!webhook.is_empty()).then_some(webhook))
-            .filter_map(|account| secrets.read(account).ok())
+            .map(|account| secrets.read(account))
             .collect();
-        crate::redact::register(values.iter().map(String::as_str));
+        crate::redact::register(read.iter().flatten().map(String::as_str));
+        read.iter().all(Result::is_ok)
     }
 
     /// Whether a person finished the promotion and has not gone back since.

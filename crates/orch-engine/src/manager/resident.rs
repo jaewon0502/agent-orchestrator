@@ -180,6 +180,12 @@ const CHECKS_POLL: Duration = Duration::from_millis(50);
 /// the screen.
 const LOOK_EVERY: f64 = 5.0;
 
+/// The values the person stored, by their dates, and the name the webhook address is kept under.
+type Kept = (Vec<(String, f64)>, String);
+
+/// How soon a kept value that could not be read, as behind a locked keychain, is read again.
+const MASK_AGAIN: f64 = 600.0;
+
 /// Seconds between two heartbeats while a step waits for a check, a review or the baseline run.
 const BEAT_EVERY: f64 = 5.0;
 
@@ -254,8 +260,9 @@ pub struct Resident<'a, P> {
     /// When to look at the CLIs on PATH next, and the look that is on.
     clis_at: f64,
     clis: Option<JoinHandle<Vec<(String, Followed)>>>,
-    /// The kept values that are masked, by their dates, and the webhook's name.
-    masked: Option<(Vec<(String, f64)>, String)>,
+    /// The kept values that were last read to be masked, and when to read them again: never
+    /// once all of them were read.
+    masked: Option<(Kept, f64)>,
     /// When to look next for something to tell the person outside the screen.
     tell_at: f64,
     telling: Option<std::thread::JoinHandle<()>>,
@@ -1103,9 +1110,11 @@ impl<'a, P: Pool> Resident<'a, P> {
         })?)
     }
 
-    /// Mask the values the person stored, read again only when one was stored or renamed.
-    fn mask_kept(&mut self) {
-        let Some(platform) = self.board().and_then(Board::platform) else {
+    /// Mask the values the person stored, read again only when one was stored or renamed, or
+    /// after a while when one could not be read. The step waits for it: what starts next has to
+    /// be masked for them. People are answered meanwhile.
+    fn mask_kept(&mut self, now: f64) {
+        let Some(platform) = self.board().and_then(Board::platform).map(Arc::clone) else {
             return;
         };
         let webhook = crate::manager::apply::applied_policy(&self.conn)
@@ -1115,10 +1124,21 @@ impl<'a, P: Pool> Resident<'a, P> {
             crate::platform::setup_file::credentials(&platform.paths),
             webhook,
         );
-        if self.masked.as_ref() != Some(&kept) {
-            platform.mask_kept(&kept.1);
-            self.masked = Some(kept);
+        let known = self.masked.as_ref();
+        if known.is_some_and(|(read, again)| *read == kept && now < *again) {
+            return;
         }
+        let mut answering = self
+            .humans
+            .as_ref()
+            .map(|h| h.answering(&self.paths, self.clock, self.running.len() as i64));
+        let all = super::ports::aside(
+            answering.as_mut().map(|a| a as &mut dyn Pump),
+            &mut self.conn,
+            || platform.mask_kept(&kept.1),
+        );
+        let again = if all { f64::INFINITY } else { now + MASK_AGAIN };
+        self.masked = Some((kept, again));
     }
 
     /// Tell the person what is new since the last look, through the channels turned on in
@@ -1377,7 +1397,7 @@ impl<'a, P: Pool> Resident<'a, P> {
             self.logins_at = now + LOOK_EVERY;
             changed |= super::logins::sync(&mut self.conn, &self.paths, now)?;
             changed |= self.follow_clis()?;
-            self.mask_kept();
+            self.mask_kept(now);
         }
         let paused = crate::control::paused(&self.conn)? || self.lease_loss_pause_pending;
         changed |= self.plan(!paused)?;
@@ -3464,6 +3484,55 @@ pub(super) mod tests {
             crate::platform::setup_file::step(&paths, PromoteStep::Daemon),
             StepStatus::Pending
         );
+        Ok(())
+    }
+
+    /// §6.4: a keychain can be locked right after the login of the person.
+    #[test]
+    fn a_kept_value_that_cannot_be_read_yet_is_masked_later() -> Test {
+        use crate::platform::Ran;
+        use crate::platform::promote::tests::platform;
+        use crate::platform::setup_file::record_credential;
+        use crate::platform::tests::{Recorded, ok};
+        let tmp = tempfile::tempdir()?;
+        let (paths, _db) = without_work(tmp.path())?;
+        let clock = StepClock(Cell::new(100.0));
+        let mut measure = roomy;
+        let mut judge = Nothing::default();
+        let mut resident = resident_at(&paths, &clock, &mut measure)?;
+        let open = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let unlocked = Arc::clone(&open);
+        let tools = Arc::new(Recorded::new(move |argv| match argv {
+            [.., "hf-token", "-w"] => ok("first-kept-value"),
+            [.., "-w"] if unlocked.load(std::sync::atomic::Ordering::SeqCst) => {
+                ok("second-kept-value")
+            }
+            _ => Ran::default(),
+        }));
+        record_credential(&paths, "hf-token", 1.0)?;
+        let platform = Arc::new(platform(&paths.root, tools.clone()));
+        let board = Board::new().with_platform(platform);
+        resident.serve_humans_with_board(operator(), board)?;
+        let masked = |value: &str| crate::redact::current().has_registered(value);
+        resident.step(&mut judge)?;
+        assert!(masked("first-kept-value"));
+        record_credential(&paths, "openai-api", 2.0)?;
+        clock.0.set(100.0 + LOOK_EVERY);
+        resident.step(&mut judge)?;
+        assert!(masked("first-kept-value") && !masked("second-kept-value"));
+        // It is not asked for at every look: a locked keychain may ask the person.
+        tools.taken();
+        clock.0.set(100.0 + 2.0 * LOOK_EVERY);
+        resident.step(&mut judge)?;
+        assert!(tools.taken().is_empty());
+        open.store(true, std::sync::atomic::Ordering::SeqCst);
+        clock.0.set(200.0 + CLIS_SOON);
+        resident.step(&mut judge)?;
+        assert!(masked("first-kept-value") && masked("second-kept-value"));
+        tools.taken();
+        clock.0.set(300.0 + 2.0 * CLIS_SOON);
+        resident.step(&mut judge)?;
+        assert!(tools.taken().is_empty(), "all of them are masked");
         Ok(())
     }
 

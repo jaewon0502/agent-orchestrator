@@ -21,6 +21,7 @@
 //! Python does not. When masking makes two keys of a JSON object equal, `redact_obj` keeps
 //! the value the map's key order keeps, not the one of Python's insertion order.
 
+use std::collections::BTreeSet;
 use std::sync::{Arc, LazyLock, PoisonError, RwLock};
 
 use regex::{Captures, Regex};
@@ -646,27 +647,38 @@ impl std::fmt::Debug for Redactor {
 pub static DEFAULT: LazyLock<Redactor> =
     LazyLock::new(|| Redactor::new([], []).expect("no secrets"));
 
-/// What this process masks: the patterns and, once [`register`] was called, the person's kept
-/// values.
-static CURRENT: LazyLock<RwLock<Arc<Redactor>>> =
-    LazyLock::new(|| RwLock::new(Arc::new(Redactor::new([], []).expect("no secrets"))));
+/// What this process masks: the patterns and the person's kept values that [`register`] was
+/// given, with those values.
+static CURRENT: LazyLock<RwLock<(BTreeSet<String>, Arc<Redactor>)>> = LazyLock::new(|| {
+    let patterns = Redactor::new([], []).expect("no secrets");
+    RwLock::new((BTreeSet::new(), Arc::new(patterns)))
+});
 
-/// Mask `secrets` too from now on, in whatever this process writes or shows (§6.4). They
-/// replace those registered before. A value too short to be told from ordinary text is left
-/// out.
+/// Mask `secrets` too from now on, in whatever this process writes or shows (§6.4), beside
+/// those registered before: a value that was replaced can still be valid. One too short to be
+/// told from ordinary text is left out.
 pub fn register<'a>(secrets: impl IntoIterator<Item = &'a str>) {
-    let long = secrets
-        .into_iter()
-        .filter(|s| s.chars().count() >= MIN_SECRET_LEN);
-    if let Ok(redactor) = Redactor::new(long, []) {
-        *CURRENT.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(redactor);
+    let mut current = CURRENT.write().unwrap_or_else(PoisonError::into_inner);
+    let (kept, redactor) = &mut *current;
+    let before = kept.len();
+    kept.extend(
+        secrets
+            .into_iter()
+            .filter(|s| s.chars().count() >= MIN_SECRET_LEN)
+            .map(str::to_owned),
+    );
+    if kept.len() > before
+        && let Ok(all) = Redactor::new(kept.iter().map(String::as_str), [])
+    {
+        *redactor = Arc::new(all);
     }
 }
 
 /// The redactor in force now.
 #[must_use]
 pub fn current() -> Arc<Redactor> {
-    Arc::clone(&CURRENT.read().unwrap_or_else(PoisonError::into_inner))
+    let current = CURRENT.read().unwrap_or_else(PoisonError::into_inner);
+    Arc::clone(&current.1)
 }
 
 impl Redactor {
@@ -904,7 +916,7 @@ mod tests {
         assert_eq!(redact("AKIAABCDEFGHIJKLMNOPQ"), "AKIAABCDEFGHIJKLMNOPQ");
     }
 
-    /// The only test here that registers: the values are the process's.
+    /// The registered values are the process's, so no other test may use this one.
     #[test]
     fn a_registered_value_is_masked_wherever_text_is_cleaned() {
         let kept = "https://hooks.example/T0/only-in-this-test";
@@ -924,8 +936,9 @@ mod tests {
             raw.contains("REDACTED") && !raw.contains("only-in"),
             "{raw}"
         );
+        // A look that could not read it takes nothing away.
         register([]);
-        assert!(find(kept).is_empty());
+        assert_eq!(redact(kept), "[REDACTED:registered]");
     }
 
     #[test]

@@ -340,6 +340,7 @@ impl Notifier for Webhook {
         let Ok(address) = self.secrets.read(&self.account) else {
             return false;
         };
+        crate::redact::register([address.as_str()]);
         let Some(service) = service(&address) else {
             return false;
         };
@@ -616,6 +617,7 @@ mod tests {
         assert_eq!(argv[7], "orch");
         assert!(argv[8].contains("C00001") && argv[9].contains("unhold:C00001"));
         assert!(!argv.iter().any(|a| a.contains('\u{7}')));
+        assert!(crate::redact::current().has_registered(address));
         let (argv, input) = calls.last().unwrap();
         assert!(!argv.iter().any(|a| a.contains("private-part")));
         assert!(input.contains(address) && input.contains("\\\"level\\\":\\\"high\\\""));
