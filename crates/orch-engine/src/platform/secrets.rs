@@ -19,6 +19,8 @@ const SERVICE: &str = "agent-orchestrator";
 const SECURITY: &str = "/usr/bin/security";
 const TOOL: Duration = Duration::from_secs(10);
 const MAX_VALUE: usize = 16 << 10;
+/// What the prompt of macOS (getpass) takes. It drops the rest of a longer value silently.
+const PROMPT_MAX: usize = 128;
 
 /// The name the webhook address is kept under unless `[alerts]` names another.
 pub const WEBHOOK: &str = "webhook";
@@ -50,6 +52,15 @@ pub struct Secrets {
     folder: PathBuf,
 }
 
+/// Why a value the person typed is not kept.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotKept {
+    /// The person gave none, or the store did not take it.
+    Failed,
+    /// It has [`PROMPT_MAX`] characters or more, and macOS cut it off there.
+    TooLong,
+}
+
 /// Where this system keeps the person's keys.
 #[must_use]
 pub fn backend() -> SecretsBackend {
@@ -76,6 +87,60 @@ impl Secrets {
 
     fn file(&self, account: &str) -> PathBuf {
         self.folder.join(account)
+    }
+
+    /// Whether the value just typed for `account` fills the system's prompt and so was probably
+    /// cut off. It is then taken away again.
+    fn cut_off(&self, account: &str) -> bool {
+        let cut = self
+            .read(account)
+            .is_ok_and(|value| value.len() >= PROMPT_MAX);
+        if cut {
+            let delete = [
+                SECURITY,
+                "delete-generic-password",
+                "-s",
+                SERVICE,
+                "-a",
+                account,
+            ];
+            self.commands.run(&delete, "", TOOL);
+        }
+        cut
+    }
+
+    /// Ask for the value of `account` at this process's terminal and keep it. On macOS the
+    /// system's own tool asks.
+    ///
+    /// # Errors
+    /// Why nothing is kept.
+    pub fn ask(&mut self, account: &str) -> Result<(), NotKept> {
+        if !valid_account(account) {
+            return Err(NotKept::Failed);
+        }
+        let asked = match self.backend {
+            // `-w` last and without a value: the tool prompts and shows nothing.
+            SecretsBackend::Keychain => self.commands.ask(&[
+                SECURITY,
+                "add-generic-password",
+                "-s",
+                SERVICE,
+                "-a",
+                account,
+                "-U",
+                "-w",
+            ]),
+            _ => typed_unseen()
+                .and_then(|value| self.keep(account, &value))
+                .is_ok(),
+        };
+        if !asked {
+            Err(NotKept::Failed)
+        } else if self.backend == SecretsBackend::Keychain && self.cut_off(account) {
+            Err(NotKept::TooLong)
+        } else {
+            Ok(())
+        }
     }
 
     /// Keep `value` in the file of `account`.
@@ -117,28 +182,8 @@ impl SecretStore for Secrets {
         }
     }
 
-    /// Asks at this process's terminal. On macOS the system's own tool asks, so the value does
-    /// not pass through orch at all.
     fn put_interactive(&mut self, account: &str) -> bool {
-        if !valid_account(account) {
-            return false;
-        }
-        match self.backend {
-            // `-w` last and without a value: the tool prompts and shows nothing.
-            SecretsBackend::Keychain => self.commands.ask(&[
-                SECURITY,
-                "add-generic-password",
-                "-s",
-                SERVICE,
-                "-a",
-                account,
-                "-U",
-                "-w",
-            ]),
-            _ => typed_unseen()
-                .and_then(|value| self.keep(account, &value))
-                .is_ok(),
-        }
+        self.ask(account).is_ok()
     }
 
     fn read(&self, account: &str) -> Result<String, String> {
@@ -257,6 +302,29 @@ mod tests {
         assert!(tools.taken().is_empty());
     }
 
+    /// The tool's prompt takes 128 characters and drops the rest without a word.
+    #[test]
+    fn a_value_the_prompt_cut_off_is_not_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let typed = Arc::new(std::sync::Mutex::new(String::new()));
+        let kept = Arc::clone(&typed);
+        let tools = Arc::new(Recorded::new(move |argv| match argv {
+            [_, "find-generic-password", .., "-w"] => ok(&kept.lock().unwrap()),
+            [_, "delete-generic-password", ..] => {
+                kept.lock().unwrap().clear();
+                ok("")
+            }
+            _ => ok(""),
+        }));
+        let paths = StatePaths::new(dir.path());
+        let mut store = Secrets::with_backend(SecretsBackend::Keychain, &paths, tools);
+        *typed.lock().unwrap() = "k".repeat(127);
+        assert!(store.put_interactive("openai-api"));
+        *typed.lock().unwrap() = "k".repeat(128);
+        assert_eq!(store.ask("openai-api"), Err(NotKept::TooLong));
+        assert!(store.read("openai-api").is_err(), "half a key is no key");
+    }
+
     /// The value is typed at the keychain tool's own prompt, so no argument carries it.
     #[test]
     fn the_keychain_tool_asks_for_the_value_itself() {
@@ -280,8 +348,9 @@ mod tests {
             calls[0],
             "/usr/bin/security add-generic-password -s agent-orchestrator -a anthropic-api -U -w"
         );
+        assert!(calls[1].contains(" find-generic-password ") && calls[1].ends_with(" -w"));
         assert!(
-            !calls[1].ends_with(" -w"),
+            !calls[2].ends_with(" -w"),
             "looking for it asks for no value"
         );
         assert!(!store.put_interactive("a b"));
