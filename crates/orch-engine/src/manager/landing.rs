@@ -1346,7 +1346,7 @@ mod tests {
 #[cfg(test)]
 pub(crate) mod lures {
     use std::fs;
-    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
+    use std::os::unix::fs::{MetadataExt as _, symlink};
     use std::path::{Path, PathBuf};
     use std::time::{Duration, SystemTime};
 
@@ -1498,15 +1498,13 @@ pub(crate) mod lures {
     /// `<dir>/<name>.sh`: appends its arguments to `marker`, then runs `then`.
     fn program(dir: &Path, name: &str, marker: &Path, then: &str) -> String {
         let path = dir.join(format!("{name}.sh"));
-        fs::write(
+        crate::test_program::install(
             &path,
-            format!(
+            &format!(
                 "#!/bin/sh\necho \"$0 $*\" >> '{}'\n{then}\n",
                 marker.display()
             ),
-        )
-        .unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        );
         path.to_str().unwrap().to_owned()
     }
 
@@ -1643,15 +1641,13 @@ pub(crate) mod lures {
             }
             if lure == Lure::SignedTip {
                 let signer = bin.join("signer.sh");
-                fs::write(
+                crate::test_program::install(
                     &signer,
                     "#!/bin/sh\ncat > /dev/null\n\
                      printf '\\n[GNUPG:] SIG_CREATED D 1 8 00 1700000000 X\\n' >&2\n\
                      printf -- '-----BEGIN PGP SIGNATURE-----\\n\\nZmFrZQ==\\n\
                      -----END PGP SIGNATURE-----\\n'\n",
-                )
-                .unwrap();
-                fs::set_permissions(&signer, fs::Permissions::from_mode(0o755)).unwrap();
+                );
                 let gpg = format!("gpg.program={}", signer.display());
                 git(&work, &["-c", &gpg, "commit", "-q", "-S", "-m", "signed"]);
             } else {
