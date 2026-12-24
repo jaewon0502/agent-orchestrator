@@ -159,10 +159,12 @@ pub fn snapshot(
             snap_briefings.latest_goal_briefings.get(&g.id).cloned(),
         ));
     }
-    // A running goal can lose what its proofs showed: a person undoes a merge of M1.
+    // A goal can lose what its proofs showed: a person undoes a merge of M1. A finished goal
+    // then has a card that is not merged.
     if has_v4 {
         for goal in &mut goal_rows {
-            if goal.preview_ready && goal.phase == GoalPhase::Running {
+            let open = goal.phase == GoalPhase::Running || goal.cards_merged < goal.cards_total;
+            if goal.preview_ready && open {
                 goal.preview_ready = previews::stands(conn, &goal.goal_id)?;
             }
         }

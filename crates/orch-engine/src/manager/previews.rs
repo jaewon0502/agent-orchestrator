@@ -1035,6 +1035,23 @@ mod tests {
         Ok(())
     }
 
+    /// Undoing the last merge from the completion briefing leaves the goal finished.
+    #[test]
+    fn a_finished_goal_that_lost_a_card_has_no_preview() -> Test {
+        let room = Room::proved(vec![shows()])?;
+        room.db
+            .execute("UPDATE goals SET state = 'done', phase = 'briefing'", [])?;
+        assert!(room.ready()?);
+
+        room.db.execute(
+            "UPDATE cards SET state = 'held', hold_kind = 'human_undo' WHERE id = 'C00001'",
+            [],
+        )?;
+
+        assert!(!room.ready()?);
+        Ok(())
+    }
+
     /// A card that was undone and merged again is not proved by the proofs from before.
     #[test]
     fn a_first_milestone_merged_again_is_not_ready_until_it_is_proved_again() -> Test {
