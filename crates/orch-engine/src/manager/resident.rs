@@ -1832,6 +1832,12 @@ impl<'a, P: Pool> Resident<'a, P> {
                 if !current {
                     return Ok(false);
                 }
+                // The full test may have taken so long that every card would be refused for
+                // the age of the step's measurement.
+                let now = self.clock.now();
+                if self.places.due(now) {
+                    self.sample(now)?;
+                }
             }
             // Only a card that its claim would start by the last measurement pays for the
             // integrity check and a new one, which otherwise took most of a step whose Ready
@@ -2545,21 +2551,67 @@ pub(super) mod tests {
         commit_main(&git, "test_hook.py", &test)?;
         with_full_test(&mut db)?;
         card(&mut db, "C00003", "ready", 3.0)?;
+        // An earlier step noted a cause that is gone.
+        resident.note_dispatch_block(Some("environment_check_failed"))?;
         checks();
         for _ in 0..2 {
             assert_eq!(resident.step(&mut judge)?, Step::Idle);
             // The preflight got as far as the full test.
             assert_eq!(checks(), 1);
+            let noted = read::kv_get(&db, &stall::dispatch_block_key("R1"))?;
+            assert!(noted.is_none_or(|why| why.is_null()));
         }
-        // An earlier step noted a cause that is gone.
-        resident.note_dispatch_block(Some("environment_check_failed"))?;
         assert!(!hook.exists());
         assert_eq!(resident.active(), 1);
         Ok(())
     }
 
-            let noted = read::kv_get(&db, &stall::dispatch_block_key("R1"))?;
-            assert!(noted.is_none_or(|why| why.is_null()));
+    #[test]
+    fn a_card_starts_in_the_step_whose_full_test_outlasts_the_measurement() -> Test {
+        /// A minute later once the full test left its mark.
+        struct After(PathBuf);
+        impl Clock for After {
+            fn now(&self) -> f64 {
+                if self.0.exists() { 62.0 } else { 2.0 }
+            }
+        }
+        let Some(python) = local::test_python::python() else {
+            return Ok(());
+        };
+        let tmp = tempfile::tempdir()?;
+        let (paths, mut db) = startable(tmp.path())?;
+        let mark = paths.root.join("ran");
+        let test = format!(
+            "import pathlib\n\ndef test_mark():\n    pathlib.Path({:?}).touch()\n",
+            mark.to_str().ok_or("non-UTF-8 path")?
+        );
+        let git = runtime::registered(&paths, &db, "R1")?;
+        commit_main(&git, "test_mark.py", &test)?;
+        with_full_test(&mut db)?;
+        let clock = After(mark);
+        // Measured when it is asked for.
+        let mut measure = || {
+            roomy().map(|p| MacPoint {
+                ts: f64::INFINITY,
+                ..p
+            })
+        };
+        let mut resident = Resident::open(
+            &paths,
+            "R1",
+            &python,
+            Seats::default(),
+            &mut measure,
+            &clock,
+        )?;
+        assert_eq!(resident.step(&mut Nothing::default())?, Step::Progress);
+        assert!(clock.0.exists());
+        assert_eq!(resident.pool.started, ["C00002"]);
+        let refused = "SELECT count(*) FROM events WHERE kind = 'admission_blocked'";
+        assert_eq!(db.query_row(refused, [], |r| r.get::<_, i64>(0))?, 0);
+        Ok(())
+    }
+
     #[test]
     fn an_unusable_baseline_run_that_changes_the_repository_fails_the_step_too() -> Test {
         let Some(python) = local::test_python::python() else {
