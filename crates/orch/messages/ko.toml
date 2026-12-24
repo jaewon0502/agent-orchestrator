@@ -90,6 +90,7 @@ cred_free_tier = "무료 등급 키로 보낸 내용은 Google이 모델 개선�
 cred_value = "{kind} 값을 붙여 넣고 Enter를 누르세요. 입력한 글자는 화면에 보이지 않습니다."
 cred_stored = "{kind} 값을 저장했습니다."
 cred_not_stored = "{kind} 값을 저장하지 못했습니다. 다시 해 보세요."
+cred_too_long = "{kind} 값을 저장하지 않았습니다. macOS 입력 창은 128자 뒤를 잘라 내므로, 127자보다 긴 값은 아직 보관할 수 없습니다."
 cred_no_cli = "{harness} 를 찾지 못했습니다. 설치한 뒤 다시 하세요."
 cred_home_busy = "지금 {harness} 작업이 이 로그인을 쓰고 있습니다. 작업이 끝난 뒤 다시 하세요."
 cred_home = "{harness} 로그인을 둘 폴더를 쓸 수 없습니다. orch doctor 로 확인하세요."

@@ -117,6 +117,7 @@ messages! {
     CredValue = "cred_value",
     CredStored = "cred_stored",
     CredNotStored = "cred_not_stored",
+    CredTooLong = "cred_too_long",
     CredNoCli = "cred_no_cli",
     CredHomeBusy = "cred_home_busy",
     CredHome = "cred_home",

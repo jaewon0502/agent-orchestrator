@@ -90,6 +90,7 @@ cred_free_tier = "Google may use what a free tier key sends to improve its model
 cred_value = "Paste the value of {kind} and press Enter. What you type is not shown."
 cred_stored = "Stored the value of {kind}."
 cred_not_stored = "Could not store the value of {kind}. Try again."
+cred_too_long = "Did not store the value of {kind}. The macOS prompt cuts a value off after 128 characters, so one longer than 127 cannot be kept yet."
 cred_no_cli = "{harness} was not found. Install it, then try again."
 cred_home_busy = "Work of {harness} is using this login now. Try again when it has ended."
 cred_home = "The folder for the {harness} login cannot be used. Check with orch doctor."

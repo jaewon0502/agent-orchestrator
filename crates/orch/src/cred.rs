@@ -14,13 +14,11 @@ use orch::probe::Probe;
 use orch_adapter_agy::AgyAdapter;
 use orch_adapter_codex::{CodexAdapter, LoginLease};
 use orch_client::{EngineClient as _, SocketClient, human_socket};
-use orch_contract::{
-    ActionKind, ActionParams, ActionRequest, ActionResult, Expect, LoginState, SecretStore as _,
-};
+use orch_contract::{ActionKind, ActionParams, ActionRequest, ActionResult, Expect, LoginState};
 use orch_engine::manager::ports::Clock as _;
 use orch_engine::manager::turn::{Seat, google_seats};
 use orch_engine::manager::{pinned, runtime};
-use orch_engine::platform::secrets::{self, Secrets};
+use orch_engine::platform::secrets::{self, NotKept, Secrets};
 use orch_engine::platform::{System, setup_file};
 
 use crate::entry::{Place, agent_above, at_terminal, refuse, request_id, tell};
@@ -48,12 +46,12 @@ pub(crate) fn add(place: &Place, kind: &str) -> Reply {
         let commands = Arc::new(System);
         let mut store = Secrets::with_backend(secrets::backend(), &place.paths, commands);
         let now = runtime::WallClock.now();
-        return if store.put_interactive(kind)
-            && setup_file::record_credential(&place.paths, kind, now).is_ok()
-        {
-            Reply::out(0, line(L, Msg::CredStored, &named))
-        } else {
-            refuse(Msg::CredNotStored, &named)
+        return match store.ask(kind) {
+            Ok(()) if setup_file::record_credential(&place.paths, kind, now).is_ok() => {
+                Reply::out(0, line(L, Msg::CredStored, &named))
+            }
+            Err(NotKept::TooLong) => refuse(Msg::CredTooLong, &named),
+            _ => refuse(Msg::CredNotStored, &named),
         };
     }
     let started = match kind {
