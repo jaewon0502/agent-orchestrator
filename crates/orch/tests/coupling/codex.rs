@@ -157,7 +157,7 @@ fn codex_worker_snapshots_only_completed_turns() {
         );
         spec.owns_paths.push("notes.txt".into());
         let card = Card::new("C00001", "G1", "R1", "L1", spec, CardState::Running);
-        ending(worker.run(Work {
+        let result = worker.run(Work {
             git: &git,
             card: &card,
             cards: std::slice::from_ref(&card),
@@ -173,7 +173,9 @@ fn codex_worker_snapshots_only_completed_turns() {
             seed_tree: None,
             stop: None,
             scope: None,
-        }))
+        });
+        // The first run finds no seat.
+        ending(result, attempt_id != "A1")
     };
 
     assert!(matches!(

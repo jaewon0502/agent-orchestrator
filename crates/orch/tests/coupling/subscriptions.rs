@@ -251,7 +251,7 @@ fn exercise(harness: &str, version: &str, inside: &str, keychain: bool) {
             adapter: Observe(bound),
             worktrees: worktrees.clone(),
         };
-        ending(worker.run(Work {
+        let result = worker.run(Work {
             git: &git,
             card: &card,
             cards: std::slice::from_ref(&card),
@@ -267,7 +267,8 @@ fn exercise(harness: &str, version: &str, inside: &str, keychain: bool) {
             seed_tree: None,
             stop: None,
             scope: None,
-        }))
+        });
+        ending(result, true)
     };
     let wip = |attempt: &str| git.ref_value(&format!("{WIP_PREFIX}{attempt}")).unwrap();
     for (attempt, case) in [("A1", "DONE_CASE"), ("A2", "BLOCKED_CASE")] {

@@ -21,12 +21,14 @@ fn keep_deadlines() {
     let _ = orch_adapter_codex::install_turn_supervisor(deadline::wrap);
 }
 
-/// How a run ended, without what was seen of it besides (its usage, its paths).
-fn ending(result: WorkResult) -> WorkResult {
-    match result {
-        WorkResult::Observed(result, _) => *result,
-        result => result,
-    }
+/// How a run ended. A CLI that `started` has its row in the ledger, however its turn ended: a
+/// collected turn says itself what it used, and of any other the group tells the watch that
+/// it runs.
+fn ending(result: WorkResult, started: bool) -> WorkResult {
+    let (ended, facts) = result.split();
+    let booked = facts.usage.is_some() || matches!(ended, WorkResult::Collected(_));
+    assert_eq!(booked, started, "{ended:?}");
+    ended
 }
 
 /// Runs `run` while another thread notes every process group `groups` holds, and returns
