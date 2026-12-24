@@ -916,6 +916,67 @@ fn an_undo_refused_for_its_landed_branch_logs_why() {
     assert_eq!(eng.reverts(), 0);
 }
 
+/// Ask to undo M2, and then the whole goal, where `obstacle` stands in the way from the start:
+/// no check runs, and the event log says `why` as for an undo refused after its checks.
+fn refused_at_once(
+    tag: &str,
+    obstacle: impl FnOnce(&mut orch_store::Connection, &Path),
+    why: &str,
+) {
+    let eng = LiveEngine::start_with_board(
+        tag,
+        |conn, root| {
+            landed_on_a_branch(conn, root);
+            obstacle(conn, root);
+        },
+        |board| board.with_undo_check(|_wt, _scope| panic!("a check ran")),
+    );
+    let mut link = eng.connect();
+    let confirm = |link: &mut Screen, challenge: &str, id: &str| {
+        let answer = link.confirm(challenge, id.into(), NOW + 3.0).unwrap();
+        assert_eq!(answer.status, ActionStatus::Rejected);
+        assert_eq!(answer.error.unwrap().code, "conflict");
+        eng.refusals()
+    };
+    let last = ask_undo_last(&mut link);
+    assert_eq!(confirm(&mut link, &last, "undo-last-confirm"), [why]);
+
+    let whole = link
+        .act(&ActionRequest {
+            request_id: "undo-goal-at-once".to_owned(),
+            action: ActionKind::UndoGoal,
+            item_id: None,
+            target: Some(TargetRef {
+                kind: Kind::Goal,
+                id: "G1".to_owned(),
+            }),
+            params: ActionParams::UndoGoal {
+                goal_id: "G1".to_owned(),
+            },
+            expect: Expect {
+                snapshot_seq: None,
+                item_version: None,
+                blueprint: None,
+                merge_id: None,
+            },
+        })
+        .unwrap();
+    let whole = whole.challenge.unwrap().challenge_id;
+    assert_eq!(confirm(&mut link, &whole, "undo-goal-confirm"), [why, why]);
+    assert_eq!(eng.reverts(), 0);
+}
+
+#[test]
+fn an_undo_refused_at_once_for_its_landed_branch_logs_why() {
+    refused_at_once(
+        "undo-at-once",
+        |_, root| {
+            run_git(&root.join("src"), &["checkout", "-q", "orch/G1"]);
+        },
+        "undo refused: landed on orch/G1: BranchCheckedOut",
+    );
+}
+
 #[test]
 fn undo_without_check_hook_refuses_both_actions_and_preserves_refs_and_db() {
     let (tx_paths, rx_paths) = mpsc::channel();

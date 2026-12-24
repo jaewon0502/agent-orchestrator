@@ -52,7 +52,7 @@ use serde_json::{Map, Value};
 
 mod accepted;
 
-use self::accepted::{Job, Task};
+use self::accepted::{Job, Refusal, Task, refuse_undo};
 use super::confirm::{Admit, Ask, ConfirmGate, request_hash};
 use super::server::{EventSource, Handler, PeerContext};
 use super::wire::{ErrorCode, WireError};
@@ -71,9 +71,9 @@ use crate::manager::landing::{
     preview_commit_count as preview_landing_commit_count,
 };
 use crate::manager::undo::{
-    LandingBlockReason, RevertCheckScope, UndoError, UndoGoalOutcome, UndoGoalPlan,
-    UndoLastOutcome, UndoLastPlan, load_configured_undo_checks, plan_undo_goal,
-    plan_undo_last_merge, prepare_undo_goal, prepare_undo_last_merge,
+    RevertCheckScope, UndoError, UndoGoalOutcome, UndoGoalPlan, UndoLastOutcome, UndoLastPlan,
+    load_configured_undo_checks, plan_undo_goal, plan_undo_last_merge, prepare_undo_goal,
+    prepare_undo_last_merge,
 };
 use crate::phase0::blueprint::{
     BlueprintError, ConfirmBlueprintOutcome, UpdateBlueprintOutcome, confirm_blueprint,
@@ -1293,7 +1293,7 @@ impl Board {
         {
             return self.landing_apply_action(conn, req, goal_id, *target, now);
         }
-        if let Some(done) = self.undo_action(conn, req) {
+        if let Some(done) = self.undo_action(conn, req, now) {
             return done;
         }
         if let Some(done) = self.hold_action(conn, req, now) {
@@ -2225,20 +2225,24 @@ impl Board {
 
     fn undo_action(
         &self,
-        conn: &Connection,
+        conn: &mut Connection,
         req: &ActionRequest,
+        now: f64,
     ) -> Option<Result<(ActionResponse, Vec<UxEventBody>), ()>> {
         match &req.params {
-            ActionParams::UndoLastMerge { .. } => Some(self.undo_last_merge_action(conn, req)),
-            ActionParams::UndoGoal { goal_id } => Some(self.undo_goal_action(conn, req, goal_id)),
+            ActionParams::UndoLastMerge { .. } => Some(self.undo_last_merge_action(conn, req, now)),
+            ActionParams::UndoGoal { goal_id } => {
+                Some(self.undo_goal_action(conn, req, goal_id, now))
+            }
             _ => None,
         }
     }
 
     fn undo_last_merge_action(
         &self,
-        conn: &Connection,
+        conn: &mut Connection,
         req: &ActionRequest,
+        now: f64,
     ) -> Result<(ActionResponse, Vec<UxEventBody>), ()> {
         let (goal_id, expected_merge_id) = match resolve_undo_last_merge_target(conn, req)? {
             Ok(target) => target,
@@ -2283,8 +2287,9 @@ impl Board {
                     state: "conflict".to_owned(),
                 }],
             )),
-            Ok(Err(UndoLastOutcome::LandingBlocked { reason, .. })) => {
-                Ok((undo_blocked(req, reason), Vec::new()))
+            Ok(Err(UndoLastOutcome::LandingBlocked { branch, reason })) => {
+                let why = Refusal::Landed(branch, reason);
+                Ok(refuse_undo(conn, req, &goal_id, &goal.repo_id, &why, now))
             }
             Ok(Err(_)) => Ok((crate::control::stale(req.request_id.clone()), Vec::new())),
             Err(error) => undo_error(req, &error),
@@ -2293,9 +2298,10 @@ impl Board {
 
     fn undo_goal_action(
         &self,
-        conn: &Connection,
+        conn: &mut Connection,
         req: &ActionRequest,
         goal_id: &str,
+        now: f64,
     ) -> Result<(ActionResponse, Vec<UxEventBody>), ()> {
         if let Some(rejection) = self.undo_preflight_rejection(conn, req)? {
             return Ok((rejection, Vec::new()));
@@ -2323,8 +2329,9 @@ impl Board {
             Ok(Err(UndoGoalOutcome::Stale)) => {
                 Ok((crate::control::stale(req.request_id.clone()), Vec::new()))
             }
-            Ok(Err(UndoGoalOutcome::LandingBlocked { reason, .. })) => {
-                Ok((undo_blocked(req, reason), Vec::new()))
+            Ok(Err(UndoGoalOutcome::LandingBlocked { branch, reason })) => {
+                let why = Refusal::Landed(branch, reason);
+                Ok(refuse_undo(conn, req, goal_id, &goal.repo_id, &why, now))
             }
             Ok(Err(_)) => Ok((conflict_response(req), Vec::new())),
             Err(error) => undo_error(req, &error),
@@ -3519,16 +3526,6 @@ fn undo_error(
         UndoError::Invalid(_) => Ok((bad_request_response(req), Vec::new())),
         UndoError::GitFailed(_) => Ok((git_failed_response(req), Vec::new())),
         UndoError::Store(_) | UndoError::Io(_) => Err(()),
-    }
-}
-
-/// The answer to an undo that the landed branch cannot take. No contract message key says that
-/// the branch is checked out, moved, or the like yet, so only a git failure is named.
-fn undo_blocked(req: &ActionRequest, reason: LandingBlockReason) -> ActionResponse {
-    if reason == LandingBlockReason::GitFailed {
-        git_failed_response(req)
-    } else {
-        conflict_response(req)
     }
 }
 

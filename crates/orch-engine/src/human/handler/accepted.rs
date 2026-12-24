@@ -140,9 +140,9 @@ impl Drop for Running {
     }
 }
 
-/// Why an accepted action was not done after all.
+/// Why an accepted action was not done after all, or an undo not accepted.
 #[derive(Debug)]
-enum Refusal {
+pub(super) enum Refusal {
     /// This check did not pass.
     Check(String),
     /// Main, the goal or the card is not as it was.
@@ -599,6 +599,25 @@ fn undo_told(
             state: "failed".to_owned(),
         },
     ]
+}
+
+/// The answer to an undo that is refused for `why` before its checks, logged as one refused
+/// after them.
+pub(super) fn refuse_undo(
+    conn: &mut Connection,
+    req: &ActionRequest,
+    goal_id: &str,
+    repo_id: &str,
+    why: &Refusal,
+    now: f64,
+) -> (ActionResponse, Vec<UxEventBody>) {
+    log_undo(conn, goal_id, repo_id, &why.reason("undo"), now);
+    let answer = crate::control::rejected(
+        req.request_id.clone(),
+        ErrorCode::Conflict.as_str(),
+        why.message().key,
+    );
+    (answer, Vec::new())
 }
 
 /// Log `reason` for the undo of `goal_id`.
