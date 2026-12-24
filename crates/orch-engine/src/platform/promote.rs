@@ -194,6 +194,13 @@ impl Platform {
         setup_file::step(&self.paths, PromoteStep::Finish) == StepStatus::Ok
     }
 
+    /// Whether a person had the jobs registered, whatever came of it, and the promotion was not
+    /// taken back since.
+    #[must_use]
+    pub fn promoting(&self) -> bool {
+        setup_file::step(&self.paths, PromoteStep::Daemon) != StepStatus::Pending
+    }
+
     /// The last thing a manager does: a job that was taken away is not started again.
     pub fn leave(&self) {
         if let Some(prefix) = setup_file::stored_prefix(&self.paths)

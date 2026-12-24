@@ -253,8 +253,9 @@ pub struct Resident<'a, P> {
     source_guard: FolderGuard,
     /// When `ux:last_seen_at` was last written ([`Self::note_viewer`]).
     seen_at: f64,
-    /// The run mode the background jobs were last looked at in, and when to look again.
-    jobs_seen: Option<(orch_contract::RunMode, f64)>,
+    /// The run mode the background jobs were last looked at in, whether the screen had gone,
+    /// and when to look again.
+    jobs_seen: Option<(orch_contract::RunMode, bool, f64)>,
     /// When to look next for a login that was lost or came back.
     logins_at: f64,
     /// When to look at the CLIs on PATH next, and the look that is on.
@@ -1064,10 +1065,11 @@ impl<'a, P: Pool> Resident<'a, P> {
     }
 
     /// Keep the background jobs and the run mode together (§19.4, §23.2): in unattended mode a
-    /// job that is gone is a row, and going back to foreground takes the jobs away. Looked at
-    /// once an hour and when the mode changes.
+    /// job that is gone is a row, and going back to foreground takes the jobs away. So does
+    /// closing the screen between the promotion's first step and its last. Looked at once an
+    /// hour and when the mode changes or the screen goes.
     fn check_jobs(&mut self, now: f64) -> Result<bool> {
-        use orch_contract::RunMode;
+        use orch_contract::{LeaseState, RunMode};
         let Some(platform) = self.board().and_then(Board::platform).map(Arc::clone) else {
             return Ok(false);
         };
@@ -1076,16 +1078,20 @@ impl<'a, P: Pool> Resident<'a, P> {
             return Ok(false);
         };
         let mode = policy.run.mode;
+        let alone = self
+            .humans
+            .as_ref()
+            .is_some_and(|h| matches!(h.facts.lease, LeaseState::Lost | LeaseState::Released));
         if self
             .jobs_seen
-            .is_some_and(|(seen, next)| seen == mode && now < next)
+            .is_some_and(|(seen, left, next)| (seen, left) == (mode, alone) && now < next)
         {
             return Ok(false);
         }
-        self.jobs_seen = Some((mode, now + super::setup::PERIOD_S));
+        self.jobs_seen = Some((mode, alone, now + super::setup::PERIOD_S));
         let missing = mode == RunMode::Unattended && !platform.registered();
         if mode == RunMode::Foreground
-            && platform.promoted()
+            && (platform.promoted() || alone && platform.promoting())
             && let Err(why) = platform.demote()
         {
             eprintln!("background jobs: {why}");
@@ -1344,6 +1350,8 @@ impl<'a, P: Pool> Resident<'a, P> {
         let stopped = stopped? || collect_stopped;
         write_heartbeat(&self.paths.heartbeat(), std::process::id(), now)
             .map_err(|_| Error::Invalid("cannot write manager heartbeat"))?;
+        // Before the stopping path: a job that is kept alive would start this manager again.
+        changed |= self.check_jobs(now)?;
         if self.stopping() {
             self.planning.cancel();
             self.proofs.cancel();
@@ -1392,7 +1400,6 @@ impl<'a, P: Pool> Resident<'a, P> {
         if let Ok(wrote) = self.sync_lease() {
             changed |= wrote;
         }
-        changed |= self.check_jobs(now)?;
         if now >= self.logins_at {
             self.logins_at = now + LOOK_EVERY;
             changed |= super::logins::sync(&mut self.conn, &self.paths, now)?;
@@ -3484,6 +3491,67 @@ pub(super) mod tests {
             crate::platform::setup_file::step(&paths, PromoteStep::Daemon),
             StepStatus::Pending
         );
+        Ok(())
+    }
+
+    /// §23.2: a person who registered the jobs and closed the screen before the last step
+    /// stays in foreground mode, which has none. So does one who goes back during a full stop,
+    /// where the job that is kept alive would start the manager again.
+    #[test]
+    fn foreground_mode_keeps_no_background_jobs() -> Test {
+        use crate::platform::promote::tests::{launchctl, platform};
+        use orch_contract::LeaseState::{Held, Lost};
+        use orch_contract::PromoteStep;
+        let tmp = tempfile::tempdir()?;
+        let (paths, mut db) = without_work(tmp.path())?;
+        let policy = apply::tests::folder("[hosts.mac]\nkind = 'mac'\n", apply::tests::ROUTES);
+        let set_mode = |db: &mut Connection, mode: &str, now: f64| -> Test {
+            fs::write(
+                policy.path().join("policy.toml"),
+                format!("[run]\nmode = \"{mode}\"\n"),
+            )?;
+            let plan = apply::plan(db, policy.path())?;
+            apply::apply(db, policy.path(), &plan.hash, now)?;
+            Ok(())
+        };
+        set_mode(&mut db, "foreground", 2.0)?;
+        let clock = StepClock(Cell::new(100.0));
+        let mut measure = roomy;
+        let mut judge = Nothing::default();
+        let mut resident = resident_at(&paths, &clock, &mut measure)?;
+        let platform = Arc::new(platform(&paths.root, launchctl(true)));
+        let board =
+            Board::reading(policy.path().to_owned(), None).with_platform(Arc::clone(&platform));
+        resident.serve_humans_with_board(operator(), board)?;
+        resident.sync_lease_state(Held)?;
+        platform.run(PromoteStep::Daemon, false)?;
+        let mut at = 100.0;
+        let mut look = |resident: &mut Resident<'_, Seats>, lease| -> Test {
+            resident.sync_lease_state(lease)?;
+            at += super::super::setup::PERIOD_S;
+            resident.check_jobs(at)?;
+            Ok(())
+        };
+        look(&mut resident, Held)?;
+        assert!(platform.registered(), "the person is still at it");
+        look(&mut resident, Lost)?;
+        assert!(!platform.registered());
+
+        platform.run(PromoteStep::Daemon, false)?;
+        platform.run(PromoteStep::Finish, false)?;
+        set_mode(&mut db, "unattended", 20_000.0)?;
+        clock.0.set(20_001.0);
+        resident.step(&mut judge)?;
+        orch_store::write(&mut db, |tx| {
+            crate::control::stop(tx, "all", None, 0, 20_002.0)
+                .map(|_| ())
+                .map_err(|_| orch_store::StoreError::Invalid("stop"))
+        })?;
+        assert_eq!(resident.step(&mut judge)?, Step::Idle);
+        assert!(platform.registered());
+        set_mode(&mut db, "foreground", 20_003.0)?;
+        resident.step(&mut judge)?;
+        assert!(!platform.registered() && !platform.promoted());
         Ok(())
     }
 
