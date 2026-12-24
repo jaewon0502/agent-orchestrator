@@ -333,6 +333,7 @@ screen_text! {
     PickLanding = "finish.pick.landing",
     OnlySeed = "finish.only_seed",
     PickUndo = "finish.pick.undo",
+    LandAgainWhat = "finish.what.again",
     LandBranchWhat = "finish.what.branch",
     LandMainWhat = "finish.what.main",
     UndoLastWhat = "finish.what.undo_last",

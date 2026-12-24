@@ -83,6 +83,28 @@ fn a_moved_branch_is_replaced_by_the_suggested_one() {
     assert_eq!(r.sent().len(), 2);
 }
 
+/// The person can clear the moved branch out of the way and land on it as before.
+#[test]
+fn the_moved_branch_stays_on_the_menu() {
+    let mut r = page(|_| {});
+    r.key('2');
+    r.settle();
+    let shown = r.draw();
+    assert!(shown.contains(ko(T::LandAgainWhat)), "{shown}");
+    let name = format!("{} · orch/G3 ", ko(T::LandBranch));
+    let line = shown.lines().find(|l| l.contains(&name)).unwrap();
+    let digit = line.chars().find(char::is_ascii_digit).unwrap();
+    r.key(digit);
+    r.until("the request", |r| !r.sent().is_empty());
+    let (goal_id, target) = ("G3".to_owned(), LandingTarget::Branch);
+    let params = P::LandingApply {
+        goal_id,
+        target,
+        branch: None,
+    };
+    assert_eq!(r.sent()[0].params, params);
+}
+
 #[test]
 fn a_branch_that_nobody_moved_has_no_name_of_its_own() {
     let mut r = Rig::load("s5_landing_branch", 35.0);
@@ -92,6 +114,7 @@ fn a_branch_that_nobody_moved_has_no_name_of_its_own() {
     r.settle();
     r.key('2');
     r.settle();
+    assert!(!r.draw().contains(ko(T::LandAgainWhat)));
     r.key('1');
     r.until("the request", |r| !r.sent().is_empty());
     assert!(matches!(

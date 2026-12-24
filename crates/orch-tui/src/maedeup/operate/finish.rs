@@ -250,29 +250,44 @@ fn offer(b: &Briefing, action: ActionKind) -> Option<&ActionSpec> {
     offers.next().is_none().then_some(one)
 }
 
-/// The branch that the engine suggests in the place of its own, which somebody moved.
-fn other_branch(v: &View) -> Option<String> {
+/// Where the person can have the goal put.
+enum Landing {
+    Main,
+    /// The branch of the goal.
+    Branch,
+    /// The branch that the engine suggests, because somebody moved the one of the goal.
+    Other(String),
+    /// The moved branch, by its name. It is free again once the person renamed or deleted it.
+    Again(String),
+}
+
+/// A branch that the engine names in its word about the moved one.
+fn moved_branch(v: &View, name: &str) -> Option<String> {
     let moved = landing_banner(v).filter(|m| m.key == MessageKey::BriefLandingBranchMoved)?;
-    match moved.args.get("suggest")? {
+    match moved.args.get(name)? {
         Scalar::Str(name) => Some(name.clone()),
         _ => None,
     }
 }
 
 /// The destinations the row offers and the engine can carry out. It refuses a draft PR.
-fn landings(v: &View) -> Vec<LandingTarget> {
+fn landings(v: &View) -> Vec<Landing> {
     let specs = landing_row(v).into_iter().flat_map(|i| &i.actions);
-    specs
+    let mut all: Vec<_> = specs
         .filter(|a| a.action == Some(ActionKind::LandingApply))
         .flat_map(|a| &a.params)
         .filter(|p| p.name == "target")
         .flat_map(|p| &p.choices)
         .filter_map(|c| match c.value.as_str() {
-            "branch" => Some(LandingTarget::Branch),
-            "main" => Some(LandingTarget::Main),
+            "branch" => Some(moved_branch(v, "suggest").map_or(Landing::Branch, Landing::Other)),
+            "main" => Some(Landing::Main),
             _ => None,
         })
-        .collect()
+        .collect();
+    if all.iter().any(|to| matches!(to, Landing::Other(_))) {
+        all.extend(moved_branch(v, "ref").map(Landing::Again));
+    }
+    all
 }
 
 fn undos(v: &View, b: &Briefing) -> Vec<ActionKind> {
@@ -304,23 +319,30 @@ fn key(v: &View, code: KeyCode) -> Step {
     match (opened(v), code) {
         // Without the briefing the page shows its loss and none of the choices.
         (Open::Landing, Char(_)) if !seed_only(v) && read(v).is_none() => Step::Nothing,
-        (Open::Landing, Char(c @ '1'..='9')) => match (landings(v).get(pick(c)), landing_row(v)) {
-            (Some(&target), Some(row)) => {
-                let mut request = Request::about(
-                    &v.goal.goal_id,
-                    P::LandingApply {
-                        goal_id,
-                        target,
-                        branch: other_branch(v).filter(|_| target == LandingTarget::Branch),
-                    },
-                );
-                // Name the row as it was drawn, so a newer one is refused.
-                request.item_id = Some(row.item_id.clone());
-                request.expect.item_version = Some(row.version);
-                Step::Send(Box::new(request))
+        (Open::Landing, Char(c @ '1'..='9')) => {
+            match (landings(v).into_iter().nth(pick(c)), landing_row(v)) {
+                (Some(to), Some(row)) => {
+                    let (target, branch) = match to {
+                        Landing::Main => (LandingTarget::Main, None),
+                        Landing::Branch | Landing::Again(_) => (LandingTarget::Branch, None),
+                        Landing::Other(name) => (LandingTarget::Branch, Some(name)),
+                    };
+                    let mut request = Request::about(
+                        &v.goal.goal_id,
+                        P::LandingApply {
+                            goal_id,
+                            target,
+                            branch,
+                        },
+                    );
+                    // Name the row as it was drawn, so a newer one is refused.
+                    request.item_id = Some(row.item_id.clone());
+                    request.expect.item_version = Some(row.version);
+                    Step::Send(Box::new(request))
+                }
+                _ => Step::Nothing,
             }
-            _ => Step::Nothing,
-        },
+        }
         (Open::Undo, Char(c @ '1'..='9')) => {
             let Some(b) = read(v) else {
                 return Step::Nothing;
@@ -463,15 +485,14 @@ fn draw(v: &View, out: &mut Lines) -> Focus {
 fn landing_lines(v: &View, out: &mut Lines) {
     let l = v.locale;
     heading(l, T::PickLanding, out);
-    for (n, target) in landings(v).iter().enumerate() {
-        // Only the engine knows which branch it will be. Its question names it.
-        let (name, what) = match target {
-            LandingTarget::Main => (T::LandMain.text(l).into(), T::LandMainWhat),
-            _ => {
-                let name = T::LandBranch.text(l).to_owned();
-                let other = other_branch(v).map(|other| format!("{name} · {}", plain(&other)));
-                (other.unwrap_or(name), T::LandBranchWhat)
-            }
+    let branch = T::LandBranch.text(l);
+    for (n, to) in landings(v).iter().enumerate() {
+        let (name, what) = match to {
+            Landing::Main => (T::LandMain.text(l).into(), T::LandMainWhat),
+            // Only the engine knows which branch it will be. Its question names it.
+            Landing::Branch => (branch.into(), T::LandBranchWhat),
+            Landing::Other(name) => (format!("{branch} · {}", plain(name)), T::LandBranchWhat),
+            Landing::Again(name) => (format!("{branch} · {}", plain(name)), T::LandAgainWhat),
         };
         choice(l, n, &name, what, out);
     }
