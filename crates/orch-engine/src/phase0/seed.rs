@@ -1363,31 +1363,29 @@ mod tests {
         let req = git_request(&source, &canonical, &bp);
         let first = prepare_seed(&mut conn, &req, NOW, |_| Ok(true)).unwrap();
 
-        fs::write(source.join("theirs.txt"), "theirs\n").unwrap();
-        assert!(run_git(&source, false, WHOLE_REPO, &["add", "."]).is_some());
         let dev = Opts {
             limits: WHOLE_REPO,
             read_only: false,
             config: &["user.name=dev", "user.email=dev@local"],
             env: &[],
         };
+        // A card of the last goal was merged.
+        let tree = format!("{}^{{tree}}", first.seed_sha);
+        let card = ["commit-tree", &tree, "-p", &first.seed_sha, "-m", "card"];
+        let card = String::from_utf8(git::run(&canonical, &card, dev).unwrap()).unwrap();
+        let card = card.trim();
+        let merge = ["update-ref", "refs/heads/main", card];
+        assert!(run_git(&canonical, false, PLUMBING, &merge).is_some());
+
+        fs::write(source.join("theirs.txt"), "theirs\n").unwrap();
+        assert!(run_git(&source, false, WHOLE_REPO, &["add", "."]).is_some());
         assert!(git::run(&source, &["commit", "-q", "-m", "theirs"], dev).is_some());
         let planned = planning_commit(&canonical, &source, "main", &OPEN_GUARD).unwrap();
-        assert_eq!(planned, first.seed_sha);
-
-        let mut grown = scenario_blueprint();
-        grown.skeleton.push(SkeletonEntry {
-            path: "extra.py".into(),
-            kind: SkeletonKind::Stub,
-            purpose: DisplayText::new("extra", TextOrigin::Model),
-            layer: None,
-        });
-        let req = git_request(&source, &canonical, &grown);
+        assert_eq!(planned, card);
         let second = prepare_seed(&mut conn, &req, NOW + 10.0, |_| Ok(true)).unwrap();
-        assert_eq!(
-            rev_parse_commit(&canonical, &format!("{}^", second.seed_sha)),
-            Some(planned)
-        );
+        assert_eq!(second.seed_sha, card);
+        let main = rev_parse_commit(&canonical, "refs/heads/main");
+        assert_eq!(main.as_deref(), Some(card));
     }
 
     fn retry_under_a_failing_git(case: &str) {
