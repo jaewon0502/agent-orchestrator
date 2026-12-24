@@ -13,6 +13,25 @@ use crate::events::Level;
 use crate::model::Card;
 use crate::router::Offering;
 
+const LOGIN_REQUIRED: &str = "worker login required";
+
+/// Try the routes again that had no login: a person logs in outside orch, and only a new
+/// start of the manager tells it so. A route that still has none is disabled again by its
+/// first turn.
+pub(super) fn retry_logins(tx: &Transaction<'_>, now: f64) -> std::result::Result<(), StoreError> {
+    for id in routes::enable(tx, LOGIN_REQUIRED, now)? {
+        event(
+            tx,
+            "offering_enabled",
+            Level::Info,
+            &[("offering", &id)],
+            json!({"reason": "manager started"}),
+            now,
+        )?;
+    }
+    Ok(())
+}
+
 impl WorkerFailure {
     /// DN-12 counts earlier positive probes on this card, even if the
     /// earlier refusal came from the other role or another agy model.
@@ -44,7 +63,7 @@ impl WorkerFailure {
                 "verifier failed to produce a verdict",
             ),
             Self::Timeout => (Outcome::TimeoutInfra, "worker timed out"),
-            Self::LoginRequired => (Outcome::AuthInvalid, "worker login required"),
+            Self::LoginRequired => (Outcome::AuthInvalid, LOGIN_REQUIRED),
             Self::ModelUnavailable => (Outcome::ModelUnavailable, "requested model unavailable"),
             Self::BillingBlocked => (Outcome::BillingBlocked, "subscription billing blocked"),
             Self::Drift => (Outcome::HarnessDrift, "unexpected CLI behavior"),
