@@ -733,7 +733,7 @@ fn agy_turn(mode: &str) -> (Option<Failure>, Vec<String>) {
         AgyAdapter,
         &account,
         Login::Google {
-            slots: 1,
+            homes: 1..=1,
             adapter: Google {
                 prepare: prepare_home,
                 finish: finish_home,

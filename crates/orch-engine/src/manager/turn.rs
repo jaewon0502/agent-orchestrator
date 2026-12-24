@@ -91,10 +91,13 @@ pub fn google_seats(paths: &StatePaths) -> Result<u8> {
         .ok_or(Drift)
 }
 
-/// A trusted OS account or numbered Google subscription seats.
+/// A trusted OS account or numbered Google subscription seats, 1 to 8.
 pub enum Login {
     Claude,
-    Google { slots: u8, adapter: Google },
+    Google {
+        homes: std::ops::RangeInclusive<u8>,
+        adapter: Google,
+    },
 }
 
 struct Session<A> {
@@ -200,13 +203,15 @@ impl<A: WorkerAdapter, G> Subscription<A, G> {
                     "anthropic",
                     "anthropic:subscription"
                 ) | (
-                    Login::Google { slots: 1..=8, .. },
+                    Login::Google { .. },
                     "agy",
                     "google_plan",
                     "anthropic" | "google",
                     "google:subscription"
                 )
             )
+            || matches!(&login, Login::Google { homes, .. }
+                if homes.is_empty() || !(1..=8).contains(homes.start()) || *homes.end() > 8)
         {
             return Err(Drift);
         }
@@ -224,8 +229,10 @@ impl<A: WorkerAdapter, G> Subscription<A, G> {
         };
         let google = match login {
             Login::Claude => None,
-            Login::Google { slots, adapter } => {
-                let mut remaining = 1..=slots;
+            Login::Google {
+                homes: mut remaining,
+                adapter,
+            } => {
                 let mut busy = false;
                 let Some(seat) = session.reserve(&mut remaining, &mut busy)? else {
                     return Ok(None);
