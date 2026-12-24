@@ -82,21 +82,33 @@ mod linux {
         percent.is_finite().then_some(percent)
     }
 
-    /// `MemAvailable`. Inside a container that is the host's, so what the container's own
-    /// limit leaves counts too, with the file pages that go first when memory runs short.
+    /// `MemAvailable`, which knows no cgroup. The manager and its workers may run in one with
+    /// a limit (a container, a service, a slice), or in one below it: what each of those
+    /// leaves counts too, with the file pages that go first when memory runs short.
     fn available(root: &Path, meminfo: &str) -> Option<i64> {
-        let group = |file: &str| read(root, &format!("sys/fs/cgroup/{file}"));
-        let inside = || {
+        let left = |group: &Path| {
+            let file = |name: &str| read(root, group.join(name).to_str()?);
             // "max" is no limit.
-            let limit: i64 = group("memory.max")?.trim().parse().ok()?;
-            let used: i64 = group("memory.current")?.trim().parse().ok()?;
-            let cache = group("memory.stat").and_then(|stat| number(&stat, "inactive_file"));
+            let limit: i64 = file("memory.max")?.trim().parse().ok()?;
+            let used: i64 = file("memory.current")?.trim().parse().ok()?;
+            let cache = file("memory.stat").and_then(|stat| number(&stat, "inactive_file"));
             Some((limit - used + cache.unwrap_or(0)).clamp(0, limit.max(0)))
         };
-        match (number(meminfo, "MemAvailable"), inside()) {
-            (Some(host), Some(inside)) => Some(host.min(inside)),
-            (host, inside) => host.or(inside),
-        }
+        let mount = Path::new("sys/fs/cgroup");
+        let own = read(root, "proc/self/cgroup").unwrap_or_default();
+        // A container's own group is the root of its mount. One outside it shows with "..".
+        let own = own
+            .lines()
+            .find_map(|line| line.strip_prefix("0::/"))
+            .filter(|path| !path.split('/').any(|part| part == ".."))
+            .unwrap_or("");
+        mount
+            .join(own)
+            .ancestors()
+            .take_while(|group| group.starts_with(mount))
+            .filter_map(left)
+            .chain(number(meminfo, "MemAvailable"))
+            .min()
     }
 
     /// The threads of the processes of `uid`: the kernel's process limit counts those.
@@ -1106,6 +1118,40 @@ mod tests {
             ..LinuxPoint::default()
         };
         assert_eq!(nothing, only_time);
+    }
+
+    /// A service or a slice with a limit has no namespace of its own: its limit is not at the
+    /// root of the mount.
+    #[test]
+    fn linux_takes_the_smallest_limit_over_the_managers_own_group() {
+        let tmp = tempfile::tempdir().unwrap();
+        let write = |file: &str, text: &str| {
+            let path = tmp.path().join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        let left = || super::linux::point(tmp.path(), 1.0, u32::MAX).mem_available;
+        write("proc/meminfo", "MemAvailable: 8388608 kB\n");
+        let group = |dir: &str, limit: &str, used: i64, cache: i64| {
+            write(&format!("sys/fs/cgroup/{dir}/memory.max"), limit);
+            write(
+                &format!("sys/fs/cgroup/{dir}/memory.current"),
+                &format!("{used}\n"),
+            );
+            let stat = format!("anon 1\ninactive_file {cache}\n");
+            write(&format!("sys/fs/cgroup/{dir}/memory.stat"), &stat);
+        };
+        group("a.slice", "4294967296\n", 3 << 30, 1 << 29);
+        group("a.slice/orch.service", "max\n", 1 << 30, 0);
+        group("b.slice", "1000\n", 1000, 0);
+        assert_eq!(left(), Some(8 << 30), "no group is known");
+        write("proc/self/cgroup", "0::/a.slice/orch.service\n");
+        assert_eq!(left(), Some(3 << 29));
+        group("a.slice/orch.service", "1073741824\n", 1 << 29, 0);
+        assert_eq!(left(), Some(1 << 29));
+        // A group outside the namespace has no place under the mount.
+        write("proc/self/cgroup", "0::/../b.slice\n");
+        assert_eq!(left(), Some(8 << 30));
     }
 
     #[test]

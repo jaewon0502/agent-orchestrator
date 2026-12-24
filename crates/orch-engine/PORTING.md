@@ -14,7 +14,7 @@
 
 - CLI 따라가기와 되돌리기: `manager/pinned.rs`는 첫 사본을 고정하고 그 사본을 읽기만 한다.
 - 감시와 상주: `manager/watch.rs`는 판단만 있고 실제 `Runtime` 구현이 없다(6절 5번). `launchd` 등록도, 계약의 플랫폼 trait(`DaemonBackend`, `Notifier`, `SecretStore`) 구현도 없다.
-- 실제 Linux 확인: `manager/sample.rs`가 `/proc`, PSI, 자기 cgroup 상한, 디스크를 읽어 `admission.rs`의 Linux 규칙에 넘긴다. Linux에서는 가짜 CLI로 하는 시험만 했고, 실제 작업자로 압박이 걸린 때는 재지 못했다. 값이 없으면 새 작업자를 띄우지 않는다.
+- 실제 Linux 확인: `manager/sample.rs`가 `/proc`, PSI, 자기 cgroup과 그 위 묶음의 상한, 디스크를 읽어 `admission.rs`의 Linux 규칙에 넘긴다. Linux에서는 가짜 CLI로 하는 시험만 했고, 실제 작업자로 압박이 걸린 때는 재지 못했다. 값이 없으면 새 작업자를 띄우지 않는다.
 - 로컬 검사: `manager/local.rs`는 pytest만 돌린다.
 - 3·4절의 목표 가운데 R1의 하위 시스템 분리, R3의 작업 결과 메시지, O3의 메모리 투영. R1·R3·O4의 '지금 판'에 적었다.
 
