@@ -96,6 +96,8 @@ struct Resource {
     name: String,
     used_gib: Option<f64>,
     note: String,
+    /// The engine gave a fresh reading of this host and called its memory normal.
+    normal: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

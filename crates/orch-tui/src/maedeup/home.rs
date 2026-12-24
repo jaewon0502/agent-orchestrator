@@ -304,7 +304,9 @@ fn goal(b: &mut Buffer, r: Rect, goal: &Goal) {
         None => format!("{}/{}", goal.merged, goal.total),
     };
     let n = Line::from(count.as_str()).width() as u16;
-    let wide = r.width >= 32 && goal.total > 0 && state.is_none();
+    // A bar would vouch for a count that cannot be right; the engine's own numbers stay.
+    let sane = goal.total > 0 && (0..=goal.total).contains(&goal.merged);
+    let wide = r.width >= 32 && sane && state.is_none();
     let left = r.width.saturating_sub(n + 1 + if wide { 9 } else { 0 });
     clipped(b, area(r, 0, 0, left, 1), 0, &goal.title, TEXT);
     if wide {
@@ -757,7 +759,23 @@ fn resources(ui: &Maedeup, a: Rect, b: &mut Buffer) {
     let demo = ui.source == Source::Demo;
     let local = !ui.local.is_empty();
     let measured = ui.local.iter().filter(|item| item.bytes.is_some()).count();
-    let header = if local {
+    let host = local.then(|| unsure_host(ui)).flatten();
+    let header = if let Some(host) = &host {
+        let readings = if measured == 0 {
+            "작업자 측정 불가".to_owned()
+        } else {
+            format!("실측 {measured}/{}", ui.local.len())
+        };
+        let full = format!(
+            " 메모리 · {host} · {} · 하위 포함 · {readings} ",
+            metrics::METRIC
+        );
+        if Line::from(full.as_str()).width() + 2 <= usize::from(a.width) {
+            full
+        } else {
+            format!(" 메모리 · {host} · {readings} ")
+        }
+    } else if local {
         if measured == 0 {
             " 로컬 프로세스 · 메모리 측정 불가 ".into()
         } else {
@@ -780,6 +798,18 @@ fn resources(ui: &Maedeup, a: Rect, b: &mut Buffer) {
     };
     let r = if a.height >= 3 {
         panel(b, a, span(header, TEXT), EDGE)
+    } else if let Some(host) = &host {
+        let label = format!("메모리 · {host}  ");
+        let x = Line::from(label.as_str()).width() as u16;
+        bar(b, a, 0, Line::default());
+        // Room for the longest reading and the count of the others. Half a reading misleads,
+        // and the panel behind `t` has them all.
+        if a.width < x.saturating_add(18) {
+            clipped(b, a, 0, label.trim_end(), TEXT);
+            return;
+        }
+        line(b, a, 0, label, TEXT);
+        area(a, x, 0, a.width - x, 1)
     } else {
         let label = if local {
             if measured > 0 {
@@ -856,6 +886,28 @@ fn resources(ui: &Maedeup, a: Rect, b: &mut Buffer) {
             row(b, area(r, x, 0, width, 1), 0, label);
         }
     }
+}
+
+/// The first host whose memory is not known to be normal. The readings of the workers say
+/// nothing about it. Only a snapshot of the engine reports on hosts, and one that lists none
+/// has no state to correct.
+fn unsure_host(ui: &Maedeup) -> Option<String> {
+    if ui.source != Source::Snapshot || ui.board.single_turn || ui.board.partial {
+        return None;
+    }
+    let hosts = &ui.board.resources;
+    let host = hosts.iter().find(|h| !h.normal)?;
+    if hosts.len() == 1 && host.name == "local" {
+        return Some(format!("호스트 {}", host.note));
+    }
+    // A long name must not push out what is said about it.
+    let mut name = host.name.clone();
+    let long = Line::from(name.as_str()).width() > 16;
+    while Line::from(name.as_str()).width() > 15 && long {
+        name.pop();
+    }
+    let more = if long { "…" } else { "" };
+    Some(format!("{name}{more} {}", host.note))
 }
 
 // Prioritize the largest measured worker on the one-line summary. Preserve
