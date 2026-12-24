@@ -3,7 +3,7 @@
 //!
 //! The screen does not own the terminal. Its owner calls [`Operate::take_edit`] after each turn,
 //! lends the terminal to the program and gives the outcome to [`Operate::edited`].
-use super::{Notice, Operate, P, Phase, T};
+use super::{Notice, Operate, P, Phase, Purpose, T};
 use crate::{
     interaction::external,
     maedeup::{mapping::plain, terminal::AtKeyboard},
@@ -80,6 +80,8 @@ pub(super) struct Hand {
     sent: bool,
     /// The version to open once the engine has stopped its countdown.
     after_hold: Option<BlueprintRef>,
+    /// The goal whose plan gets an input line once the engine has stopped its countdown.
+    plan_after_hold: Option<String>,
     folder: Option<PathBuf>,
     command: Option<Vec<String>>,
     /// The command has the terminal.
@@ -102,6 +104,7 @@ impl Hand {
     /// The person no longer waits for the countdown to stop.
     pub fn stay(&mut self) {
         self.after_hold = None;
+        self.plan_after_hold = None;
     }
 }
 
@@ -121,10 +124,35 @@ impl Operate {
         }
     }
 
-    /// Open the design that waited for its countdown to stop. A countdown that still runs, or
-    /// another page, leaves it closed.
+    /// Write what the plan should do otherwise.
+    pub(super) fn revise_plan(&mut self, now: Instant) {
+        if self.launch_counts() == Some(false) {
+            return self.write(Purpose::Plan, now);
+        }
+        // The cards would start while the person writes, and the text could not go out any more.
+        if self.ready(now) && self.launch_counts() == Some(true) {
+            self.send(P::LaunchHold {}, None, false, now);
+            self.hand.plan_after_hold = self.goal.clone().filter(|_| self.sent.is_some());
+        }
+    }
+
+    /// Whether the plan on the page starts by itself.
+    fn launch_counts(&self) -> Option<bool> {
+        let session = self.session().filter(|s| s.phase == Phase::Launching)?;
+        Some(session.countdown_deadline.is_some())
+    }
+
+    /// Open the design or the input line that waited for its countdown to stop. A countdown that
+    /// still runs, or another page, leaves it closed.
     pub(super) fn open_held(&mut self, now: Instant) {
         if self.busy() {
+            return;
+        }
+        if let Some(goal) = self.hand.plan_after_hold.take() {
+            let here = self.goal_page && self.over.is_empty() && self.goal.as_ref() == Some(&goal);
+            if here && self.launch_counts() == Some(false) {
+                self.open_line(goal, Purpose::Plan);
+            }
             return;
         }
         let Some(base) = self.hand.after_hold.take() else {

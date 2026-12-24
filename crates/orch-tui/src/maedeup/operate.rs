@@ -1945,13 +1945,17 @@ impl Operate {
         if let Some(goal) = self.goal.clone()
             && self.ready(now)
         {
-            self.draft.replace(Some(Draft {
-                goal,
-                purpose,
-                editor: Editor::default(),
-            }));
-            self.notice = None;
+            self.open_line(goal, purpose);
         }
+    }
+
+    fn open_line(&mut self, goal: String, purpose: Purpose) {
+        self.draft.replace(Some(Draft {
+            goal,
+            purpose,
+            editor: Editor::default(),
+        }));
+        self.notice = None;
     }
 
     fn ask(&mut self, title: T, params: P, now: Instant) {
@@ -2090,7 +2094,7 @@ impl Operate {
                     self.send(P::LaunchHold {}, None, false, now);
                 }
             }
-            (Phase::Launching, Char('e')) => self.write(Purpose::Plan, now),
+            (Phase::Launching, Char('e')) => self.revise_plan(now),
             (Phase::Launching, Char('c')) => {
                 self.ask(T::AskSeedOnly, P::LaunchSeedOnly {}, now);
             }
