@@ -49,7 +49,8 @@ pub(crate) fn steps(
 }
 
 /// When the last card of a finished milestone was merged; `None` while one is open. A
-/// milestone without cards ends with the goal.
+/// milestone without cards ends with the goal. A dropped card holds nothing open, but the
+/// revert of one that was undone first changed main as a merge does.
 pub(crate) fn merged_at(
     conn: &Connection,
     goal_id: &str,
@@ -57,10 +58,11 @@ pub(crate) fn merged_at(
 ) -> Result<Option<f64>, StoreError> {
     let count = |of: Option<&str>| {
         conn.query_row(
-            "SELECT COUNT(*), COALESCE(SUM(c.state = 'merged'), 0), \
+            "SELECT COALESCE(SUM(c.state != 'cancelled'), 0), \
+                    COALESCE(SUM(c.state = 'merged'), 0), \
                     MAX((SELECT MAX(m.merged_at) FROM merges m \
                          WHERE m.card_id = c.id AND m.status = 'merged')) \
-             FROM cards c WHERE c.goal_id = ?1 AND c.state != 'cancelled' \
+             FROM cards c WHERE c.goal_id = ?1 \
                AND (?2 IS NULL OR c.milestone = ?2)",
             (goal_id, of),
             |r| {

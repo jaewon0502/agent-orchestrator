@@ -28,6 +28,12 @@ pub(crate) fn join(argv: &[String]) -> String {
 /// a terminal draws as it is, so line breaks and control characters are spelled for `printf`.
 pub(crate) fn line(run: &CommandSpec, stdin: Option<&str>) -> String {
     let quoted = |text: &str| join(&[text.to_owned()]);
+    // zsh reads `=` at the start of a word, and after `=` or `:` in a value, as the path of a
+    // command: such a word is quoted although `join` leaves it bare.
+    let kept = |text: &str, open: bool| match quoted(text) {
+        bare if open && bare == text => format!("'{text}'"),
+        done => done,
+    };
     let cd = if run.cwd == "." {
         String::new()
     } else {
@@ -39,9 +45,14 @@ pub(crate) fn line(run: &CommandSpec, stdin: Option<&str>) -> String {
     let env: String = run
         .env
         .iter()
-        .map(|v| format!("{}={} ", v.name, quoted(&v.value)))
+        .map(|v| format!("{}={} ", v.name, kept(&v.value, v.value.contains('='))))
         .collect();
-    let line = format!("{cd}{input}{env}{}", join(&run.argv));
+    let argv: Vec<_> = run
+        .argv
+        .iter()
+        .map(|arg| kept(arg, arg.starts_with('=')))
+        .collect();
+    let line = format!("{cd}{input}{env}{}", argv.join(" "));
     if line.chars().all(drawn) {
         return line;
     }
@@ -152,6 +163,34 @@ mod tests {
             assert_eq!(
                 String::from_utf8_lossy(&stdout),
                 "1\n2|a\nb|end\n|it's 100%!|3\n",
+                "{shell}: {pasted:?}"
+            );
+        }
+    }
+
+    /// zsh reads a word that starts with `=` as the path of a command, in a value after `=` or
+    /// `:` too.
+    #[test]
+    fn a_pasted_line_keeps_equals_signs_in_every_shell() {
+        let run = spec(
+            &[
+                "sh",
+                "-c",
+                "printf '%s|' \"$V\" \"$W\" \"$@\"",
+                "0",
+                "==",
+                "=ls",
+                "a=b",
+            ],
+            &[("V", "=ls"), ("W", "x:=ls")],
+        );
+
+        let pasted = line(&run, None);
+
+        for (shell, stdout) in output(&pasted) {
+            assert_eq!(
+                String::from_utf8_lossy(&stdout),
+                "=ls|x:=ls|==|=ls|a=b|",
                 "{shell}: {pasted:?}"
             );
         }
