@@ -9,7 +9,7 @@ use orch_contract::{AnswerChoice, Blueprint, ProofStep, Question};
 use orch_store::{Connection, read, v4};
 
 use super::super::engine::Result;
-use crate::phase0::blueprint::load_blueprint;
+use crate::phase0::blueprint::{load_blueprint, same_design};
 use crate::phase0::drive;
 
 /// The whole brief, in UTF-8 bytes. The worker's and the judge's goal blocks hold this much.
@@ -133,9 +133,8 @@ fn a_person_acted(conn: &Connection, goal_id: &str, bp: &Blueprint) -> Result<bo
     for version in 1..=bp.version {
         let loaded = load_blueprint(conn, goal_id, Some(version)).map_err(super::unreadable)?;
         if loaded.is_some_and(|b| {
-            b.hash == bp.hash
-                && b.summary == bp.summary
-                && b.confirmed.is_some_and(|c| c.by != "auto")
+            let by_person = b.confirmed.as_ref().is_some_and(|c| c.by != "auto");
+            by_person && same_design(&b, bp)
         }) {
             return Ok(true);
         }

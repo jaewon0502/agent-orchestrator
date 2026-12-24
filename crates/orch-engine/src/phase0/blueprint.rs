@@ -560,11 +560,8 @@ pub fn set_approval_mode(
         && bp.confirmed.is_none()
         && bp.approval_mode != mode
     {
-        let auto = mode == ApprovalMode::Auto;
         next_version(conn, goal_id, shown, now, |next| {
-            next.approval_mode = mode;
-            let landing = &mut next.contracts.work.landing;
-            landing.auto_apply = lands_alone(auto, landing.target);
+            set_mode(next, mode);
             Ok(())
         })?;
     }
@@ -602,6 +599,53 @@ pub fn set_approval_mode(
 /// Whether the goal lands without a person (§27.7 `auto_apply`): Auto, and not to a remote.
 pub(crate) fn lands_alone(auto: bool, target: LandingTarget) -> bool {
     auto && matches!(target, LandingTarget::Branch | LandingTarget::Main)
+}
+
+/// Say in the design who approves the steps of its goal, and so whether it lands by itself.
+fn set_mode(bp: &mut Blueprint, mode: ApprovalMode) {
+    bp.approval_mode = mode;
+    let landing = &mut bp.contracts.work.landing;
+    landing.auto_apply = lands_alone(mode == ApprovalMode::Auto, landing.target);
+}
+
+/// Whether two versions are the same design, whoever approves the steps of the goal.
+pub(crate) fn same_design(a: &Blueprint, b: &Blueprint) -> bool {
+    let mut a = a.clone();
+    if a.hash != b.hash {
+        set_mode(&mut a, b.approval_mode);
+        a.hash = canonical_blueprint_hash(&a).unwrap_or_default();
+    }
+    a.hash == b.hash && a.summary == b.summary
+}
+
+/// Give the goal its confirmed design again as the next version, open: a confirmed version
+/// never changes, and only an open one can be confirmed. It says the mode the goal has now,
+/// which a person may have changed since.
+pub(super) fn reopen(
+    tx: &orch_store::Transaction<'_>,
+    goal_id: &str,
+    now: f64,
+) -> Result<(), BlueprintError> {
+    let last = v4::latest_blueprint(tx, goal_id)?;
+    let Some(mut row) = last.filter(|b| b.confirmed_at.is_some()) else {
+        return Ok(());
+    };
+    row.version += 1;
+    row.confirmed_at = None;
+    row.confirmed_by = None;
+    row.created_at = now;
+    let mode = v4::get_goal_v4_meta(tx, goal_id)?.and_then(|m| m.approval_mode);
+    let mode = ApprovalMode::ALL
+        .into_iter()
+        .find(|m| mode.as_deref() == Some(m.as_str()) && row.approval_mode != m.as_str());
+    if let Some(mode) = mode
+        && let Some(mut bp) = row_to_blueprint(&row, derive_blueprint_eta(tx)?)
+    {
+        set_mode(&mut bp, mode);
+        bp.hash = canonical_blueprint_hash(&bp)?;
+        row = blueprint_to_row(&bp)?;
+    }
+    Ok(v4::insert_blueprint(tx, &row)?)
 }
 
 /// Save `change` of the latest unconfirmed blueprint as `version + 1`, with its own hash and

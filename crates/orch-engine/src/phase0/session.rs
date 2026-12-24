@@ -31,6 +31,7 @@ use crate::intake::{self, IntakeInput, LineageInfo};
 use crate::model::{CardSpec, Effect};
 use crate::redact::redact;
 
+use super::blueprint::{BlueprintError, reopen};
 use super::plan_cards::{self, DepsFault};
 
 /// Maximum UTF-8 bytes allowed for the Screen 0 prompt text.
@@ -976,17 +977,10 @@ pub fn prepare_back_to_blueprint(
         v4::upsert_phase0_session(tx, &row)?;
         tx.execute("DELETE FROM kv WHERE key = ?1", [&plan_bp_kv_key(goal_id)])?;
         drop_plan_specs(tx, goal_id)?;
-        // A confirmed version never changes again, and only an open one can be confirmed:
-        // the screen gets the same content as the next version.
-        if let Some(mut open) = v4::latest_blueprint(tx, goal_id)?
-            && open.confirmed_at.is_some()
-        {
-            open.version += 1;
-            open.confirmed_at = None;
-            open.confirmed_by = None;
-            open.created_at = now;
-            v4::insert_blueprint(tx, &open)?;
-        }
+        reopen(tx, goal_id, now).map_err(|err| match err {
+            BlueprintError::Store(err) => err,
+            BlueprintError::Invalid(why) => StoreError::Invalid(why),
+        })?;
         v4::set_goal_phase(tx, goal_id, "blueprint", now)?;
         Ok(())
     })

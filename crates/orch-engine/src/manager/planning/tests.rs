@@ -2303,6 +2303,28 @@ fn a_copy_of_a_design_a_person_confirmed_keeps_its_rank() -> Test {
     Ok(())
 }
 
+#[test]
+fn a_design_that_is_opened_again_says_the_mode_the_goal_has_now() -> Test {
+    let script = Script::default();
+    let mut room = Room::launched_with_an_answer(&script)?;
+    let id = room.goal.clone();
+    for mode in [ApprovalMode::Auto, ApprovalMode::ReviewImportant] {
+        crate::phase0::blueprint::set_approval_mode(&mut room.db, &id, None, mode, 15.0)
+            .map_err(|e| format!("{e:?}"))?;
+        room.back_to_the_design()?;
+        let bp = room.goal().blueprint.ok_or("no design")?;
+        assert_eq!((bp.approval_mode, bp.confirmed.as_ref()), (mode, None));
+        let alone = bp.contracts.work.landing.auto_apply;
+        assert_eq!(alone, mode == ApprovalMode::Auto);
+        let hash = crate::phase0::blueprint::canonical_blueprint_hash(&bp);
+        assert_eq!(hash.map_err(|e| format!("{e:?}"))?, bp.hash);
+        // The person confirmed all of it but the mode.
+        room.auto_confirms()?;
+        assert!(room.brief().contains(WINS), "{}", room.brief());
+    }
+    Ok(())
+}
+
 impl Room {
     fn answered_with(&mut self, text: &str) -> Test {
         self.db.execute(
