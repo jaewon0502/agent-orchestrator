@@ -3791,7 +3791,8 @@ class Phase0Session:
 ```
 
 - **설계안을 만들지 못했을 때(`menu="blueprint"`):** `phase`는 `blueprint`이고 `blueprint`는 `None`이다. 동작은 있던 것을 쓴다. 다시 만들기는 `blueprint_revise{text: ""}`(글을 적으면 그 말을 더해 다시 만든다), 직접 쓰기는 `blueprint_export`로 빈 틀(`version=0`)을 받아 `blueprint_replace{base_version: 0}`, 그만두기는 `blueprint_cancel`이다. 이 세 액션은 확정할 설계안이 없으므로 `expect.blueprint` 없이 받는다.
-- **계획 모델을 기다릴 때(`waiting`):** 목표의 단계는 그대로이고 `phase0_waiting` 행의 제목이 `todo.phase0_waiting.no_route.title`로 바뀐다. 경로가 돌아오면 엔진이 스스로 이어 가고 이 칸을 비운다. 질문을 만들지 못해 정해 둔 질문 목록을 쓰면 배너 `phase0.fixed_questions`를 한 번 보인다.
+- **아직 나오지 않은 설계안(코드로 강제):** 다시 만들기를 부탁한 뒤 새 판이 나올 때까지, 그리고 그 판을 만들지 못한 뒤에는 화면에 이전 판이나 엔진의 빈 틀이 남아 있어도 `blueprint_confirm`을 `conflict`로 거절한다. 다시 만들거나, 사람이 직접 쓴 판을 넣거나, 그만두면 풀린다. 예외는 사람의 저장소를 읽지 못해 모델을 부르지 않은 새 목표다. 이때는 엔진의 빈 틀을 확정할 수 있고, 준비 단계가 어디서 막혔는지 보인다.
+- **계획 모델을 기다릴 때(`waiting`):** 목표의 단계는 그대로이고 `phase0_waiting` 행의 제목이 `todo.phase0_waiting.no_route.title`로 바뀐다. 계정마다 건너뛴 이유(`waiting.skipped`)는 그 행에 함께 보인다. 경로가 돌아오면 엔진이 스스로 이어 가고 이 칸을 비운다. 질문을 만들지 못해 정해 둔 질문 목록을 쓰면 배너 `phase0.fixed_questions`를 한 번 보인다.
 - **요구사항(`Requirement`):** 설계안을 만들 때 사람의 말에서 뽑고, 사람이 화면 1에서 고칠 수 있다(`blueprint_revise`·`blueprint_replace`). 계획은 요구사항마다 덮는 카드(`PlanCard.requirement_ids`)를 적어야 하고, 완료 브리핑의 `requirements`(§27.10)가 하나씩 결과를 답한다. `requirements`가 없는 옛 설계안의 `hash`는 그대로다.
 
 **플레이북별 마일스톤 틀(`U53`, `playbooks`, §28.3):** 설계안과 Planner Lite는 이 틀로 `WorkPlan.milestones`를 채운다. 역할(`MilestoneRole`)과 증거 기본값은 틀이 정하고, 마일스톤 설명(`goal`)만 계획 모델이 쓴다.
