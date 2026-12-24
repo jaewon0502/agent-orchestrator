@@ -157,3 +157,22 @@ fn the_letters_of_later_pages_no_longer_switch_parts_of_the_home() {
     assert_eq!(r.screen.home_mut().preferences(), before);
     assert!(r.none_sent());
 }
+
+/// The engine takes a goal back to running when all its merges are undone, and keeps its briefing.
+#[test]
+fn u_offers_no_undo_page_of_a_goal_that_runs_again() {
+    let r = Rig::home_at(&scenario("s5_undo"), 35.0, OPERATE);
+    let state = serde_json::to_value(r.mock.lock().unwrap().state()).unwrap();
+    let mut data = scenario("s5_undo");
+    data["script"] = json!([]);
+    data["snapshot"] = state;
+    assert!(!data["snapshot"]["goals"][0]["briefing_id"].is_null());
+    data["snapshot"]["goals"][0]["phase"] = json!("running");
+    for (merged, told) in [(3, T::UndoRunning), (0, T::UndoNone)] {
+        data["snapshot"]["goals"][0]["cards_merged"] = json!(merged);
+        let mut r = Rig::home(&data);
+        r.key('u');
+        assert_eq!(r.screen.notice(), Some(told));
+        assert_eq!(r.screen.open_goal(), None);
+    }
+}

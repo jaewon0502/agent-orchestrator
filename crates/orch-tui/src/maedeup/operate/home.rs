@@ -5,7 +5,7 @@ use super::{
 };
 use crate::link::ForegroundFrame;
 use crate::maedeup::mapping::decide_order;
-use orch_contract::{GoalRow, Snapshot, TargetRef, TodoItem, TodoKind, ids::Kind};
+use orch_contract::{GoalPhase, GoalRow, Snapshot, TargetRef, TodoItem, TodoKind, ids::Kind};
 use ratatui::crossterm::event::KeyCode;
 use serde_json::{Value, json};
 use std::time::Instant;
@@ -27,11 +27,17 @@ enum Act {
     Read,
 }
 
+/// Whether the goal has its finish page. One whose merges were all undone runs again and keeps its
+/// old briefing.
+fn finished(g: &GoalRow) -> bool {
+    use GoalPhase::{Briefing, Done, Landed};
+    g.briefing_id.is_some() && matches!(g.phase, Briefing | Landed | Done)
+}
+
 /// The finished goal whose last merge `u` offers to undo. Only a briefing names a merge, so while
 /// a goal that already merged something goes on, which merge is the last one is not known here.
 fn last_undo(s: &Snapshot) -> Result<String, T> {
-    let (done, open): (Vec<&GoalRow>, Vec<_>) =
-        s.goals.iter().partition(|g| g.briefing_id.is_some());
+    let (done, open): (Vec<&GoalRow>, Vec<_>) = s.goals.iter().partition(|g| finished(g));
     if open.iter().any(|g| g.cards_merged > 0) {
         return Err(T::UndoRunning);
     }
