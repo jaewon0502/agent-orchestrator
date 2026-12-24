@@ -10,7 +10,7 @@ mod draft;
 mod prompt;
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
@@ -37,10 +37,10 @@ use crate::phase0::blueprint::{
     validate_blueprint,
 };
 use crate::phase0::drive::{self, COUNTDOWN_S, Drive, Step};
-use crate::phase0::folder::FolderGuard;
+use crate::phase0::folder::{self, FolderGuard};
 use crate::phase0::gate;
 use crate::phase0::proof::{ProofSelector, load_bundle};
-use crate::phase0::seed::{SeedError, SeedRequest, initial_steps, prepare_seed, set_step};
+use crate::phase0::seed::{self, SeedError, SeedRequest, initial_steps, prepare_seed, set_step};
 use crate::phase0::session::{self, LaunchMode, SessionError};
 use crate::router::{Offering, same_model};
 use crate::state::StatePaths;
@@ -54,6 +54,8 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(20 * 60);
 /// How long a route that failed is left out, and how long a goal waits after any failure.
 const ROUTE_REST_S: f64 = 900.0;
 const RETRY_S: f64 = 60.0;
+/// Failed readings of the person's repository before the goal goes on to where a person sees it.
+const SOURCE_TRIES: u32 = 3;
 
 /// One read-only model call.
 pub struct PlanCall {
@@ -147,7 +149,8 @@ fn run(
     Ok(response.message)
 }
 
-type Reply = (Box<dyn Planner>, PlanReply);
+/// No reply when the person's repository could not be read, and no model was asked.
+type Reply = (Box<dyn Planner>, Option<PlanReply>);
 
 struct Task {
     goal_id: String,
@@ -169,6 +172,8 @@ pub(super) struct Planning {
     connected: bool,
     /// When a goal may be tried again after a failure that was not its own.
     retry_at: BTreeMap<String, f64>,
+    /// How often in a row the person's repository could not be read, by goal.
+    unread: BTreeMap<String, u32>,
     /// Routes left out for a while, by offering.
     resting: BTreeMap<String, f64>,
 }
@@ -241,7 +246,11 @@ impl Planning {
         };
         self.planner = Some(planner);
         let now = cx.clock.now();
-        if let Some(usage) = reply.usage.as_ref().and_then(Usage::ledger) {
+        if let Some(usage) = reply
+            .as_ref()
+            .and_then(|r| r.usage.as_ref())
+            .and_then(Usage::ledger)
+        {
             let row = work::LedgerRow {
                 attempt_id: None,
                 offering_id: &task.offering.id,
@@ -258,6 +267,11 @@ impl Planning {
         {
             return Ok(true);
         }
+        let Some(reply) = reply else {
+            self.unreadable_source(conn, cx, &task.goal_id, task.step, now)?;
+            return Ok(true);
+        };
+        self.unread.remove(&task.goal_id);
         let answer = match reply.answer {
             Ok(answer) => answer,
             Err(failure) => {
@@ -306,17 +320,36 @@ impl Planning {
                 self.resting.insert(used.id.clone(), now + ROUTE_REST_S);
             }
         }
-        orch_store::write(conn, |tx| {
-            super::engine::event(
-                tx,
-                "admission_blocked",
-                crate::events::Level::Warn,
-                &[("host", "mac")],
-                json!({"reasons": ["planning call failed"]}),
-                now,
-            )
-        })?;
-        Ok(())
+        blocked(conn, "planning call failed", now)
+    }
+
+    /// The person's repository could not be read and there is no `main` to plan from. Try it
+    /// again a few times. After that the goal goes on without a model, by the engine's plain
+    /// design, to the preparation: that needs the same commit and shows which step fails.
+    fn unreadable_source(
+        &mut self,
+        conn: &mut Connection,
+        cx: &Context<'_>,
+        goal_id: &str,
+        step: Step,
+        now: f64,
+    ) -> Result<()> {
+        blocked(conn, "the repository could not be read", now)?;
+        let tries = self.unread.entry(goal_id.to_owned()).or_default();
+        *tries += 1;
+        if *tries < SOURCE_TRIES {
+            self.retry_at.insert(goal_id.to_owned(), now + RETRY_S);
+            return Ok(());
+        }
+        if step == Step::Questions {
+            session::set_questions(conn, goal_id, Vec::new(), now).map_err(refused)?;
+            return forget(conn, goal_id);
+        }
+        let Some(goal) = load(conn, goal_id)? else {
+            return Ok(());
+        };
+        let base = base(conn, cx, &goal, now)?;
+        stand_in(conn, &goal, &base)
     }
 
     /// Take every goal in screens 0 to 3 one step further where nothing waits for a person.
@@ -455,7 +488,12 @@ impl Planning {
             return Ok(false);
         };
         let cancel = Arc::new(AtomicBool::new(false));
-        let call = PlanCall {
+        // The cards run on `main`, so they are planned from it.
+        let source = match step {
+            Step::Questions | Step::Blueprint => Source::to_read(conn, cx, s)?,
+            Step::Cards | Step::Fix => None,
+        };
+        let mut call = PlanCall {
             git: Arc::clone(cx.git),
             tree: main_tree(cx.git),
             goal_id: s.goal_id.clone(),
@@ -470,8 +508,17 @@ impl Planning {
         let thread = std::thread::Builder::new()
             .name("orch-plan".to_owned())
             .spawn(move || {
+                if let Some(source) = source {
+                    // With a `main` already there the goal is planned from that, and the seed
+                    // says what is wrong with the person's branch.
+                    match source.tree(&call.git) {
+                        Some(tree) => call.tree = Some(tree),
+                        None if call.tree.is_none() => return (planner, None),
+                        None => {}
+                    }
+                }
                 let reply = planner.plan(&call);
-                (planner, reply)
+                (planner, Some(reply))
             })
             .map_err(|_| Error::Invalid("cannot start the planning thread"))?;
         self.task = Some(Task {
@@ -555,6 +602,53 @@ fn current(conn: &Connection, goal_id: &str, step: Step) -> Result<Option<String
     ))
 }
 
+/// The person's repository, while no other goal's work goes onto the canonical `main`.
+struct Source {
+    folder: PathBuf,
+    branch: String,
+    guard: FolderGuard,
+}
+
+impl Source {
+    /// Nothing for a new project, or while the merges of another goal go onto `main`.
+    fn to_read(
+        conn: &Connection,
+        cx: &Context<'_>,
+        session: &Phase0Session,
+    ) -> Result<Option<Self>> {
+        if session.folder.kind == orch_contract::FolderKind::Empty {
+            return Ok(None);
+        }
+        let taken: bool = conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM goals WHERE repo_id = ?1 AND id != ?2 \
+                 AND state = 'active' AND phase IN ('preparing', 'launching', 'running'))",
+                [cx.repo, &session.goal_id],
+                |r| r.get(0),
+            )
+            .map_err(orch_store::StoreError::from)?;
+        if taken {
+            return Ok(None);
+        }
+        let repo = work::get_repo(conn, cx.repo)?.ok_or(Error::Invalid("unknown repository"))?;
+        let folder = PathBuf::from(repo.source_path);
+        // A branch that is gone from a repository with commits is no new project.
+        let holds_code = folder.join(".git").exists() && !folder::has_no_commit(&folder);
+        Ok(holds_code.then(|| Self {
+            folder,
+            branch: repo.default_branch,
+            guard: cx.guard.clone(),
+        }))
+    }
+
+    /// What the goal is planned from. `main` stays where it is until the preparation.
+    fn tree(&self, git: &Canonical) -> Option<String> {
+        let commit =
+            seed::planning_commit(&git.path, &self.folder, &self.branch, &self.guard).ok()?;
+        git.tree_of(&commit).ok()
+    }
+}
+
 fn main_tree(git: &Canonical) -> Option<String> {
     let main = git.rev_parse("refs/heads/main").ok()?;
     git.tree_of(&main).ok()
@@ -575,6 +669,21 @@ fn goal_playbook(
         .find(|k| stored.as_deref() == Some(k.as_str()))
         .unwrap_or(picked.playbook);
     Ok((kind, picked.reason, true))
+}
+
+/// Say in the log why no planning call gave an answer.
+fn blocked(conn: &mut Connection, reason: &str, now: f64) -> Result<()> {
+    orch_store::write(conn, |tx| {
+        super::engine::event(
+            tx,
+            "admission_blocked",
+            crate::events::Level::Warn,
+            &[("host", "mac")],
+            json!({"reasons": [reason]}),
+            now,
+        )
+    })?;
+    Ok(())
 }
 
 /// Remember that an answer was refused and why.
@@ -628,6 +737,43 @@ fn take_questions(conn: &mut Connection, goal: &Goal, answer: &str, now: f64) ->
     forget(conn, &s.goal_id)
 }
 
+/// What every design of `goal` starts from.
+fn base<'a>(
+    conn: &Connection,
+    cx: &Context<'a>,
+    goal: &'a Goal,
+    now: f64,
+) -> Result<draft::Base<'a>> {
+    let (playbook, playbook_reason, playbook_auto) = goal_playbook(conn, goal)?;
+    Ok(draft::Base {
+        goal_id: &goal.session.goal_id,
+        version: goal.blueprint.as_ref().map_or(1, |b| b.version + 1),
+        approval_mode: goal.session.approval_mode,
+        playbook,
+        playbook_reason,
+        playbook_auto,
+        python: cx.python,
+        now,
+    })
+}
+
+/// The screen needs a design to act on. A person changes the one they have, or the engine's
+/// plain one; Auto does not confirm it (`tries`).
+fn stand_in(conn: &mut Connection, goal: &Goal, base: &draft::Base<'_>) -> Result<()> {
+    let s = &goal.session;
+    if goal.blueprint.is_none() {
+        let plain = draft::plain_blueprint(&s.input_text.text, base)
+            .map_err(|_| Error::Invalid("cannot assemble a plain design"))?;
+        save_blueprint(conn, &plain).map_err(unreadable)?;
+    }
+    let given_up = Drive {
+        tries: DRAFT_TRIES,
+        ..Drive::new(Step::Blueprint)
+    };
+    orch_store::write(conn, |tx| drive::save(tx, &s.goal_id, &given_up, base.now))?;
+    Ok(())
+}
+
 fn take_blueprint(
     conn: &mut Connection,
     cx: &Context<'_>,
@@ -636,17 +782,7 @@ fn take_blueprint(
     now: f64,
 ) -> Result<()> {
     let s = &goal.session;
-    let (playbook, playbook_reason, playbook_auto) = goal_playbook(conn, goal)?;
-    let base = draft::Base {
-        goal_id: &s.goal_id,
-        version: goal.blueprint.as_ref().map_or(1, |b| b.version + 1),
-        approval_mode: s.approval_mode,
-        playbook,
-        playbook_reason,
-        playbook_auto,
-        python: cx.python,
-        now,
-    };
+    let base = base(conn, cx, goal, now)?;
     let state = drive::load(conn, &s.goal_id, Step::Blueprint)?;
     let last_try = state.tries + 1 >= DRAFT_TRIES;
     let mut next = match draft::blueprint(answer, &base) {
@@ -654,21 +790,7 @@ fn take_blueprint(
         Err(why) if !last_try => {
             return note(conn, &s.goal_id, state, malformed(&why), now);
         }
-        Err(_) => {
-            // The screen needs a design to act on. A person changes the one they have, or the
-            // engine's plain one; Auto does not confirm it (`tries`).
-            if goal.blueprint.is_none() {
-                let plain = draft::plain_blueprint(&s.input_text.text, &base)
-                    .map_err(|_| Error::Invalid("cannot assemble a plain design"))?;
-                save_blueprint(conn, &plain).map_err(unreadable)?;
-            }
-            let given_up = Drive {
-                tries: DRAFT_TRIES,
-                ..Drive::new(Step::Blueprint)
-            };
-            orch_store::write(conn, |tx| drive::save(tx, &s.goal_id, &given_up, now))?;
-            return Ok(());
-        }
+        Err(_) => return stand_in(conn, goal, &base),
     };
     if let Some(last) = &goal.blueprint {
         // What the person set on screen 1 is not the model's to change.
