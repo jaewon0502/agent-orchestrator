@@ -1303,16 +1303,21 @@ impl<'a, P: Pool> Resident<'a, P> {
             .running
             .iter()
             .filter(|(_, r)| !r.claim.stop_requested())
-            .map(|(id, r)| ShedCandidate {
-                attempt_id: id.clone(),
-                started_at: r.claim.inputs.started_at,
-                priority: 0,
-                recent_progress: 0.0,
-                duplicate_suspect: false,
-                merging: false,
-                judge: false,
-                broker_action: false,
-                commander: false,
+            .map(|(id, r)| {
+                let card = r.claim.work().card;
+                ShedCandidate {
+                    attempt_id: id.clone(),
+                    started_at: r.claim.inputs.started_at,
+                    // The first milestone comes before the others (§25.4).
+                    priority: i64::from(card.spec.milestone.as_deref() == Some("M1")),
+                    recent_progress: self.live.recent_progress(&card.id, now),
+                    // Nothing looks for two workers doing the same thing yet.
+                    duplicate_suspect: false,
+                    merging: false,
+                    judge: false,
+                    broker_action: false,
+                    commander: false,
+                }
             })
             .collect();
         let Some(victim) = pick_victim(&candidates) else {

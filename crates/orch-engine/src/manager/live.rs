@@ -17,6 +17,8 @@ use crate::quota::AccountSpec;
 const MAX_WAITING_BYTES: usize = 4 * 1024 * 1024;
 /// Events [`Outbox`] keeps meanwhile.
 const MAX_WAITING: usize = 4096;
+/// How far back the tool calls of a worker count as its recent progress (§17.5).
+const RECENT_S: f64 = 300.0;
 /// A reset time this close to the last one is the same reset, rounded.
 const SAME_RESET_S: f64 = 60.0;
 /// Seconds a stored limit reading says where the account stands. One that has not changed is
@@ -127,6 +129,8 @@ type Told = (ActivityVerb, Option<DisplayText>, i64);
 #[derive(Debug, Default)]
 pub(super) struct Live {
     activity: ActivityTracker,
+    /// When each running card's worker called a tool, in the last [`RECENT_S`].
+    calls: HashMap<String, VecDeque<f64>>,
     told: HashMap<String, Told>,
     limits: HashMap<(String, String), LimitObservation>,
 }
@@ -134,11 +138,13 @@ pub(super) struct Live {
 impl Live {
     pub(super) fn start(&mut self, card: &str, attempt: &str, now: f64) {
         self.activity.start_attempt(card, attempt, now);
+        self.calls.remove(card);
         self.told.remove(card);
     }
 
     pub(super) fn finish(&mut self, card: &str) {
         self.activity.finish_card(card);
+        self.calls.remove(card);
         self.told.remove(card);
     }
 
@@ -146,7 +152,22 @@ impl Live {
         for event in &output.events {
             self.activity
                 .record_harness_event(card, attempt, event, output.at);
+            if matches!(event.body, EventBody::ToolUse(_)) {
+                let calls = self.calls.entry(card.to_owned()).or_default();
+                calls.push_back(output.at);
+                while calls.front().is_some_and(|at| output.at - at > RECENT_S) {
+                    calls.pop_front();
+                }
+            }
         }
+    }
+
+    /// How much the card's worker got done lately, in tool calls.
+    pub(super) fn recent_progress(&self, card: &str, now: f64) -> f64 {
+        self.calls.get(card).map_or(0.0, |calls| {
+            let recent = calls.iter().filter(|at| now - **at <= RECENT_S);
+            recent.map(|_| 1.0).sum()
+        })
     }
 
     /// The limits `output` reports for `account` that differ from the last ones.

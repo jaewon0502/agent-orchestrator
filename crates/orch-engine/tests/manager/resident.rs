@@ -4,10 +4,13 @@ use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use orch_engine::admission::{MAC_PERIOD_S, MAX_WAIT_S, Mode, STABLE_S, prior_peak};
+use orch_engine::admission::{
+    MAC_PERIOD_S, MAX_WAIT_S, Mode, SHED_INTERVAL_S, STABLE_S, prior_peak,
+};
 use orch_engine::criteria::{DoneCriterion, Expect};
 use orch_engine::manager::claim::Claim;
 use orch_engine::manager::cli::{CliWorker, Usage};
+use orch_engine::manager::live::Output;
 use orch_engine::manager::ports::Facts;
 use orch_engine::manager::resident::{Completion, Pool, Resident, Step};
 
@@ -27,6 +30,7 @@ struct Script {
     samples: RefCell<Vec<(String, i64)>>,
     groups: RefCell<Vec<(String, i64)>>,
     cancelled: RefCell<Vec<String>>,
+    heard: RefCell<Vec<(String, Output)>>,
     initialized: RefCell<Vec<String>>,
     stop_on_start: RefCell<Option<std::path::PathBuf>>,
     stop_on_join: RefCell<Option<std::path::PathBuf>>,
@@ -94,6 +98,10 @@ impl Pool for &Script {
 
     fn initialized(&mut self) -> Vec<String> {
         std::mem::take(&mut *self.initialized.borrow_mut())
+    }
+
+    fn heard(&mut self) -> Vec<(String, Output)> {
+        std::mem::take(&mut *self.heard.borrow_mut())
     }
 
     fn cancel(&mut self, attempt_id: &str) {
@@ -1529,6 +1537,80 @@ fn parallel_admission_accounts_for_unmeasured_peaks_and_drains_out_of_order() {
     pool.finish(0, blocked());
     assert_eq!(resident.step(&mut judge).unwrap(), Step::Stopped);
     assert!(read::list_running_attempts(&f.conn).unwrap().is_empty());
+}
+
+/// §17.5: the first milestone's worker goes last, and among the others the one that got the
+/// least done lately goes first, however old it is.
+#[test]
+fn shedding_spares_the_first_milestone_and_the_busiest_worker() {
+    use orch_harness::event::{Event, EventBody, ToolUse};
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = competing_cards();
+    f.conn
+        .execute(
+            "UPDATE cards SET spec = json_set(spec, '$.milestone', 'M1') WHERE id = 'C00004'",
+            [],
+        )
+        .unwrap();
+    let clock = Manual(Cell::new(Fixed.now()));
+    let critical = Cell::new(false);
+    let mut measure = || {
+        Some(MacPoint {
+            ts: clock.now(),
+            pressure: if critical.get() { "critical" } else { "normal" }.into(),
+            ..available().unwrap()
+        })
+    };
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &clock).unwrap();
+    resident.serve_humans(operate()).unwrap();
+    for _ in 0..3 {
+        resident.step(&mut judge).unwrap();
+        clock.0.set(clock.now() + MAX_WAIT_S);
+    }
+    let started: Vec<_> = pool
+        .starts
+        .borrow()
+        .iter()
+        .map(|c| (c.work().card.id.clone(), c.work().attempt_id.to_owned()))
+        .collect();
+    let attempt = |card: &str| {
+        let of_card = started.iter().find(|(id, _)| id == card);
+        of_card.expect("a running card").1.clone()
+    };
+    let (first, third, fourth) = (attempt(CARD), attempt("C00003"), attempt("C00004"));
+    let now = clock.now();
+    let call = |attempt: &str, at: f64| {
+        let tool = ToolUse {
+            id: None,
+            name: "Read".into(),
+            input: serde_json::json!({"file_path": "a.rs"}),
+        };
+        let output = Output {
+            at,
+            line: String::new(),
+            events: vec![Event::new("codex", EventBody::ToolUse(tool))],
+        };
+        (attempt.to_owned(), output)
+    };
+    // The oldest worker did the most in all, and the least lately.
+    let old = std::iter::repeat_n(now - 350., 9);
+    pool.heard
+        .borrow_mut()
+        .extend(old.chain([now - 9.]).map(|at| call(&first, at)));
+    pool.heard
+        .borrow_mut()
+        .extend([now - 30., now - 20.].map(|at| call(&third, at)));
+    critical.set(true);
+    for _ in 0..3 {
+        resident.step(&mut judge).unwrap();
+        clock.0.set(clock.now() + SHED_INTERVAL_S);
+    }
+    assert_eq!(*pool.cancelled.borrow(), [first, third, fourth]);
 }
 
 /// §7.4: up to the person's number, workers start where the forecast of their growth would
