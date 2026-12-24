@@ -3,10 +3,11 @@
 //! at the machine, runs a CLI's own login and starts the manager.
 use super::{
     mapping::{notice, plain},
+    operate::SETTLE,
     terminal::blank,
     theme::*,
 };
-use crate::{i18n::ScreenText as T, interaction::terminal::Terminal as Modes};
+use crate::{i18n::ScreenText as T, input::dubeolsik, interaction::terminal::Terminal as Modes};
 use orch_contract::{CliDetect, DetectReport, JudgeDiversity, Locale, LoginState};
 use ratatui::{
     backend::CrosstermBackend,
@@ -24,7 +25,7 @@ use std::{
     io::{self, IsTerminal},
     sync::mpsc::{self, Receiver, TryRecvError},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// The smallest terminal the page is drawn on.
@@ -77,6 +78,8 @@ struct Page {
     row: usize,
     left_out: Vec<String>,
     scroll: Cell<u16>,
+    /// When what Enter does last changed, or the last Enter came.
+    since: Instant,
 }
 
 fn usable(cli: &CliDetect) -> bool {
@@ -98,7 +101,13 @@ impl Page {
             row: 0,
             left_out: Vec::new(),
             scroll: Cell::new(0),
+            since: Instant::now(),
         }
+    }
+
+    fn show(&mut self, report: DetectReport, now: Instant) {
+        self.report = Some(report);
+        self.since = now;
     }
 
     /// Something a start cannot go on without. A missing login is not: the home opens and says
@@ -107,22 +116,40 @@ impl Page {
         report.blockers.iter().any(|b| b.code != "no_route")
     }
 
+    /// The CLI whose login `l` opens: the chosen one, or the first that needs it.
+    fn next_login<'a>(&self, report: &'a DetectReport) -> Option<&'a CliDetect> {
+        let chosen = report.clis.get(self.row).filter(|c| needs_login(c));
+        chosen.or_else(|| report.clis.iter().find(|c| needs_login(c)))
+    }
+
     /// What a key asks for, once the page itself took it.
-    fn key(&mut self, key: KeyEvent) -> Option<Act> {
-        if key.modifiers.contains(KeyModifiers::CONTROL) {
-            return matches!(key.code, KeyCode::Char('c' | 'd')).then_some(Act::Leave);
+    fn key(&mut self, key: KeyEvent, now: Instant) -> Option<Act> {
+        use KeyCode::{Char, Down, Enter, Esc, PageDown, PageUp, Up};
+        let code = match key.code {
+            Char(c) => Char(dubeolsik(c).unwrap_or(c)),
+            code => code,
+        };
+        if key.kind == KeyEventKind::Repeat && !matches!(code, Up | Down | PageUp | PageDown) {
+            return None;
         }
-        let leaves = matches!(key.code, KeyCode::Esc | KeyCode::Char('q'));
+        if key.modifiers.contains(KeyModifiers::CONTROL) {
+            return matches!(code, Char('c' | 'd')).then_some(Act::Leave);
+        }
+        // Many terminals report a held key as one press after another.
+        if code == Enter && now.duration_since(std::mem::replace(&mut self.since, now)) < SETTLE {
+            return None;
+        }
+        let leaves = matches!(code, Esc | Char('q'));
         let Some(report) = &self.report else {
             return leaves.then_some(Act::Leave);
         };
         let selected = report.clis.get(self.row);
-        match key.code {
-            KeyCode::Up => self.row = self.row.saturating_sub(1),
-            KeyCode::Down => self.row = (self.row + 1).min(report.clis.len().saturating_sub(1)),
-            KeyCode::PageUp => self.scroll.set(self.scroll.get().saturating_sub(5)),
-            KeyCode::PageDown => self.scroll.set(self.scroll.get().saturating_add(5)),
-            KeyCode::Char(' ') if self.choosing => {
+        match code {
+            Up => self.row = self.row.saturating_sub(1),
+            Down => self.row = (self.row + 1).min(report.clis.len().saturating_sub(1)),
+            PageUp => self.scroll.set(self.scroll.get().saturating_sub(5)),
+            PageDown => self.scroll.set(self.scroll.get().saturating_add(5)),
+            Char(' ') if self.choosing => {
                 let harness = &selected.filter(|c| usable(c))?.harness;
                 match self.left_out.iter().position(|out| out == harness) {
                     Some(at) => drop(self.left_out.remove(at)),
@@ -130,21 +157,19 @@ impl Page {
                 }
                 return Some(Act::Propose);
             }
-            KeyCode::Esc | KeyCode::Enter | KeyCode::Char('o' | 'q') if self.choosing => {
+            Esc | Enter | Char('o' | 'q') if self.choosing => {
                 self.choosing = false;
+                self.since = now;
             }
             _ if self.choosing => {}
             _ if leaves => return Some(Act::Leave),
-            KeyCode::Char('r') => return Some(Act::Look),
-            KeyCode::Char('l') => {
-                let cli = selected
-                    .filter(|c| needs_login(c))
-                    .or_else(|| report.clis.iter().find(|c| needs_login(c)))?;
-                return Some(Act::Login(cli.harness.clone()));
+            Char('r') => return Some(Act::Look),
+            Char('l') => {
+                return Some(Act::Login(self.next_login(report)?.harness.clone()));
             }
             _ if Self::blocked(report) => {}
-            KeyCode::Char('o') => self.choosing = true,
-            KeyCode::Enter => return Some(Act::Start),
+            Char('o') => self.choosing = true,
+            Enter => return Some(Act::Start),
             _ => {}
         }
         None
@@ -152,6 +177,7 @@ impl Page {
 
     fn found(&self, report: &DetectReport, out: &mut Vec<Line<'static>>) {
         let l = self.locale;
+        let next = self.next_login(report).filter(|_| !self.choosing);
         for (i, cli) in report.clis.iter().enumerate() {
             let left_out = self.left_out.contains(&cli.harness);
             let (state, color) = match cli.login {
@@ -175,6 +201,14 @@ impl Page {
                     if i == self.row { WHITE } else { TEXT },
                 ),
                 span(state.text(l), color),
+                span(
+                    if next.is_some_and(|c| c.harness == cli.harness) {
+                        " · l"
+                    } else {
+                        ""
+                    },
+                    GOLD,
+                ),
             ]));
         }
     }
@@ -291,7 +325,15 @@ impl Widget for &Page {
         background(r, b);
         line(b, r, 0, format!(" {}", T::FirstTitle.text(l)), WHITE);
         let (lines, keys) = self.lines();
-        let foot = Paragraph::new(span(keys.text(l), GOLD)).wrap(Wrap { trim: true });
+        let logins = self.report.iter().flat_map(|r| &r.clis);
+        let pick =
+            if !self.choosing && !self.starting && logins.filter(|c| needs_login(c)).count() > 1 {
+                format!("{} · ", T::FirstKeysPick.text(l))
+            } else {
+                String::new()
+            };
+        let keys = format!("{pick}{}", keys.text(l));
+        let foot = Paragraph::new(span(keys, GOLD)).wrap(Wrap { trim: true });
         let height = foot.line_count(r.width).clamp(1, 3) as u16;
         foot.render(
             area(r, 0, r.height.saturating_sub(height), r.width, height),
@@ -306,9 +348,12 @@ impl Widget for &Page {
         );
         let text = Paragraph::new(lines).wrap(Wrap { trim: false });
         let count = u16::try_from(text.line_count(body.width)).unwrap_or(u16::MAX);
-        let last = count.saturating_sub(body.height);
+        // What says that there is more has a row of its own.
+        let more = u16::from(count > body.height).min(body.height);
+        let shown = area(body, 0, 0, body.width, body.height - more);
+        let last = count.saturating_sub(shown.height);
         self.scroll.set(self.scroll.get().min(last));
-        text.scroll((self.scroll.get(), 0)).render(body, b);
+        text.scroll((self.scroll.get(), 0)).render(shown, b);
         if self.scroll.get() < last {
             line(
                 b,
@@ -343,7 +388,7 @@ pub fn open<S: Setup>(setup: &S, locale: Locale, places: Places) -> io::Result<O
         if found.is_none() {
             match looking.try_recv() {
                 Ok(seen) => {
-                    page.report = Some(setup.report(&seen, &page.left_out));
+                    page.show(setup.report(&seen, &page.left_out), Instant::now());
                     found = Some(seen);
                 }
                 Err(TryRecvError::Empty) => {}
@@ -357,7 +402,7 @@ pub fn open<S: Setup>(setup: &S, locale: Locale, places: Places) -> io::Result<O
             continue;
         }
         let act = match event::read()? {
-            Event::Key(key) if key.kind != KeyEventKind::Release => page.key(key),
+            Event::Key(key) if key.kind != KeyEventKind::Release => page.key(key, Instant::now()),
             _ => None,
         };
         match (act, &found) {
@@ -414,8 +459,14 @@ mod tests {
         page
     }
 
+    fn at(page: &mut Page, code: KeyCode, now: Instant) -> Option<Act> {
+        page.key(KeyEvent::new(code, KeyModifiers::NONE), now)
+    }
+
+    /// A key once the page was there long enough to be read.
     fn press(page: &mut Page, code: KeyCode) -> Option<Act> {
-        page.key(KeyEvent::new(code, KeyModifiers::NONE))
+        page.since -= SETTLE;
+        at(page, code, page.since + SETTLE)
     }
 
     fn drawn(page: &Page, width: u16, height: u16) -> String {
@@ -478,6 +529,95 @@ mod tests {
         assert_eq!(press(&mut page, KeyCode::Enter), Some(Act::Start));
     }
 
+    /// Two CLIs that need a login: `l` acts on one, and the page says which and how to choose.
+    #[test]
+    fn it_says_which_login_opens_and_how_to_choose_another() {
+        let mut page = page("onboard_two_clis", |r| {
+            for cli in &mut r.clis {
+                cli.login = LoginState::Missing;
+            }
+        });
+        assert_eq!(page.report.as_ref().unwrap().clis.len(), 2);
+        let marks = |page: &Page| {
+            let text = drawn(page, 120, 40);
+            text.matches(&format!(
+                "{}·l",
+                T::FirstLoginNeeded.text(Locale::Ko).replace(' ', "")
+            ))
+            .count()
+        };
+        assert!(says(&page, T::FirstKeysPick));
+        assert_eq!(marks(&page), 1);
+        page.report.as_mut().unwrap().clis[0].login = LoginState::Ok;
+        // The only one: `l` opens it whichever row is chosen.
+        assert!(!says(&page, T::FirstKeysPick));
+        assert_eq!(marks(&page), 1);
+        press(&mut page, KeyCode::Down);
+        assert_eq!(marks(&page), 1);
+    }
+
+    /// The keys are letters, and the person may have the Korean input source on.
+    #[test]
+    fn the_letters_work_with_the_korean_input_source() {
+        let mut page = page("onboard_two_clis", |r| {
+            r.clis[0].login = LoginState::Missing
+        });
+        let first = page.report.as_ref().unwrap().clis[0].harness.clone();
+        assert_eq!(
+            press(&mut page, KeyCode::Char('ㅣ')),
+            Some(Act::Login(first))
+        );
+        assert_eq!(press(&mut page, KeyCode::Char('ㄱ')), Some(Act::Look));
+        assert_eq!(press(&mut page, KeyCode::Char('ㅐ')), None);
+        assert!(page.choosing);
+        press(&mut page, KeyCode::Char('ㅐ'));
+        assert!(!page.choosing);
+        assert_eq!(press(&mut page, KeyCode::Char('ㅂ')), Some(Act::Leave));
+    }
+
+    /// A held Enter, as repeats or as presses, does one thing. So does one pressed before what
+    /// was found could be read.
+    #[test]
+    fn one_held_enter_closes_the_settings_and_starts_nothing() {
+        let mut page = page("onboard_two_clis", |_| {});
+        press(&mut page, KeyCode::Char('o'));
+        assert_eq!(press(&mut page, KeyCode::Enter), None);
+        assert!(!page.choosing);
+        let mut now = page.since;
+        let mut held = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        for _ in 0..40 {
+            now += Duration::from_millis(40);
+            assert_eq!(page.key(held, now), None);
+        }
+        held.kind = KeyEventKind::Repeat;
+        assert_eq!(page.key(held, now + SETTLE), None);
+        assert_eq!(press(&mut page, KeyCode::Enter), Some(Act::Start));
+
+        let report = page.report.take().unwrap();
+        let now = page.since + SETTLE;
+        page.show(report, now);
+        assert_eq!(
+            at(&mut page, KeyCode::Enter, now + Duration::from_millis(40)),
+            None
+        );
+        assert_eq!(press(&mut page, KeyCode::Enter), Some(Act::Start));
+    }
+
+    /// The hint has a row of its own: no line of the page shows through behind it.
+    #[test]
+    fn more_below_does_not_cover_a_line() {
+        let page = page("onboard_two_clis", |r| r.clis.push(r.clis[0].clone()));
+        let mut terminal = Terminal::new(TestBackend::new(MIN.0, MIN.1)).unwrap();
+        let frame = terminal.draw(|f| f.render_widget(&page, f.area())).unwrap();
+        let cells: Vec<_> = frame.buffer.content().iter().map(|c| c.symbol()).collect();
+        let rows = cells.chunks(usize::from(MIN.0)).map(|r| r.concat());
+        let text = |t: T| t.text(Locale::Ko).replace(' ', "");
+        let hint = rows
+            .map(|r| r.replace(' ', ""))
+            .find(|r| r.contains(&text(T::FirstMore)));
+        assert_eq!(hint, Some(text(T::FirstMore)));
+    }
+
     #[test]
     fn a_missing_program_takes_the_place_of_enter() {
         let mut page = page("onboard_no_cli", |_| {});
@@ -517,7 +657,7 @@ mod tests {
             assert_eq!(press(&mut page, code), None);
         }
         let end = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
-        assert_eq!(page.key(end), Some(Act::Leave));
+        assert_eq!(page.key(end, Instant::now()), Some(Act::Leave));
         page.starting = true;
         assert!(says(&page, T::FirstStarting));
     }

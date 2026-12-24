@@ -49,7 +49,7 @@ use std::{
 
 /// New content must have been on the screen this long before a key may act on it. It is also the
 /// shortest gap between two Enters, since many terminals report a held key as repeated presses.
-const SETTLE: Duration = Duration::from_millis(750);
+pub(super) const SETTLE: Duration = Duration::from_millis(750);
 const RETRY: Duration = Duration::from_secs(1);
 
 use page::{Found, Look, Module, Request, Step, View};
@@ -1285,8 +1285,17 @@ impl Operate {
         if self.dialog.is_some() {
             match key.code {
                 Enter if modifiers.is_empty() && self.ready(now) => {
-                    if let Some(dialog) = self.dialog.take() {
-                        self.submit_request(dialog.request, false, now);
+                    match self.dialog.take().map(|dialog| dialog.request) {
+                        // The link takes a full stop only as the one of `!`.
+                        Some(request) if matches!(request.params, P::Stop { target: None, .. }) => {
+                            self.close_compose(now);
+                            self.stop_all();
+                        }
+                        Some(request) => {
+                            let written = matches!(request.params, P::Phase0Start { .. });
+                            self.submit_request(request, written, now);
+                        }
+                        None => {}
                     }
                 }
                 Esc => self.back(now),

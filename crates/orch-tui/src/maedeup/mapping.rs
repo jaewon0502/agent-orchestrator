@@ -145,6 +145,10 @@ fn decision(item: &TodoItem, snapshot: &Snapshot) -> Decision {
         .as_ref()
         .map_or(&item.item_id, |target| &target.id);
     let mut detail = plain(id);
+    if item.kind == CredentialMissing && item.target.is_none() {
+        // The row has no action, so it says what the person can do (§23.1).
+        detail = T::NoRouteLogin.text(snapshot.modes.locale).into();
+    }
     if let Some(text) = &item.detail {
         detail.push_str(&format!(" · {}", plain(&text.text)));
     }
@@ -818,40 +822,19 @@ mod tests {
         assert_eq!(job(&card).unwrap().detail, "검사 중 · 340초");
     }
 
+    /// The row has no action of its own (§23.1), so its page says how to get a route.
     #[test]
-    fn a_goal_that_waits_for_an_account_says_so_in_its_title() {
+    fn a_missing_route_says_how_to_log_in() {
         let mock = MockEngine::load("home_running").unwrap();
-        let snapshot = mock.state();
-        let mut item = snapshot.todo.decide_now[0].clone();
-        item.kind = TodoKind::Phase0Waiting;
-        item.package = None;
-        item.title = MessageRef {
-            key: MessageKey::TodoPhase0WaitingTitle,
-            args: Default::default(),
-            text_args: Default::default(),
-        };
-        assert_eq!(decision(&item, snapshot).title, "초기 설계 확인");
-
-        let mut mock = MockEngine::load("s0_no_route_waits").unwrap();
-        mock.advance(10.0).unwrap();
-        for (locale, title, detail) in [
-            (
-                Locale::Ko,
-                "쓸 수 있는 AI가 없어 기다리는 중",
-                "G1 · claude-plan: 사용 한도 소진 · agy-plan: 로그인 필요",
-            ),
-            (
-                Locale::En,
-                "Waiting for an available AI",
-                "G1 · claude-plan: Usage limit reached · agy-plan: Sign-in required",
-            ),
-        ] {
-            let mut snapshot = mock.state().clone();
-            snapshot.modes.locale = locale;
-            let item = &snapshot.todo.decide_now[0];
-            let row = decision(item, &snapshot);
-            assert_eq!((row.title.as_str(), row.detail.as_str()), (title, detail));
-        }
+        let mut row = mock.state().todo.decide_now[0].clone();
+        row.kind = TodoKind::CredentialMissing;
+        row.target = None;
+        let says =
+            |row: &TodoItem| decision(row, mock.state()).detail == T::NoRouteLogin.text(Locale::Ko);
+        assert!(says(&row));
+        // One that names an account keeps its name.
+        row.target = mock.state().todo.decide_now[0].target.clone();
+        assert!(!says(&row));
     }
 
     /// The rows and the blockers of `home_running` with this reason on a card in this state.

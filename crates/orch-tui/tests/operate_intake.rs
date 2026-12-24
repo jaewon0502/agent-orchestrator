@@ -106,6 +106,59 @@ fn a_sentence_that_names_an_action_asks_first_and_starts_no_goal() {
     assert!(r.screen.cursor().is_none());
 }
 
+/// The link takes a full stop only as the one of `!`, so a confirmed sentence sends that one.
+#[test]
+fn a_confirmed_full_stop_goes_out_once() {
+    for text in ["전체 정지", "멈춰", "stop"] {
+        let mut r = home_at_work();
+        write(&mut r, text);
+        r.enter();
+        let shown = r.draw();
+        assert!(shown.contains(ko(T::AskStopAll)), "{shown}");
+        // It says how many workers it ends (§18.1).
+        assert!(
+            shown.contains(&format!("{} 4", ko(T::AskRunning))),
+            "{shown}"
+        );
+        assert!(r.none_sent());
+        r.settle();
+        r.enter();
+        assert_eq!(r.screen.notice(), Some(T::StopSent), "{text}");
+        r.until("the stop", |r| !r.sent().is_empty());
+        r.settle();
+        r.enter();
+        let stop = ActionParams::Stop {
+            scope: "all".into(),
+            target: None,
+        };
+        let sent: Vec<_> = r.sent().into_iter().map(|q| q.params).collect();
+        assert_eq!(sent, [stop], "{text}");
+        assert!(r.screen.cursor().is_none());
+    }
+}
+
+/// §18.1: what may have been meant as an action is no goal before the person says so.
+#[test]
+fn a_sentence_that_may_name_an_action_is_asked_about_before_it_starts_a_goal() {
+    for text in ["멈추지 마", "G3 멈춰", "보류 풀어 줘", "L19 승인"] {
+        let mut r = empty_home("git");
+        write(&mut r, text);
+        r.enter();
+        assert!(r.draw().contains(ko(T::AskNewGoal)), "{text}");
+        assert!(r.none_sent());
+        r.settle();
+        r.press(KeyCode::Esc);
+        assert_eq!(r.screen.notice(), Some(T::Cancelled));
+        // The sentence is still there.
+        r.settle();
+        r.enter();
+        r.settle();
+        r.enter();
+        r.until("the goal", |r| r.screen.open_goal() == Some("G1"));
+        assert_eq!(started(&r), [(text.into(), "here".into())]);
+    }
+}
+
 /// A hold has more than one way out, so its row opens with them and nothing is sent.
 #[test]
 fn a_sentence_about_a_hold_opens_its_row() {

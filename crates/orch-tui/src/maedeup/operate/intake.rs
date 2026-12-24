@@ -135,7 +135,14 @@ impl Operate {
         if draft.is_some_and(|d| !attach::sentence_fits(d.editor.text())) {
             return self.tell(T::TooLong);
         }
+        let unclear = draft.is_some_and(|d| intent::mentions(d.editor.text()));
         match self.folder().map(|f| f.kind) {
+            // What may have been meant as an action starts nothing by itself (§18.1).
+            Some(FolderKind::Empty | FolderKind::Git) if unclear => {
+                if let Some(request) = self.goal_request("here") {
+                    self.ask_first(T::AskNewGoal, None, request, now);
+                }
+            }
             Some(FolderKind::Empty | FolderKind::Git) => self.send_goal("here", now),
             Some(FolderKind::Plain) => {
                 if let Some(compose) = &mut self.compose {
@@ -178,6 +185,10 @@ impl Operate {
             _ => T::AskResume,
         };
         let detail = match &params {
+            P::Stop { target: None, .. } => self.snapshot().map(|s| {
+                let label = T::AskRunning.text(s.modes.locale);
+                format!("{label} {}", s.counters.running)
+            }),
             P::Stop { target, .. } | P::Resume { target, .. } => target.clone(),
             _ => None,
         };
@@ -210,29 +221,25 @@ impl Operate {
     }
 
     fn send_goal(&mut self, folder_choice: &str, now: Instant) {
-        let Some(text) = self
-            .draft
-            .get_mut()
-            .as_ref()
-            .map(|d| d.editor.text().trim().to_owned())
-        else {
-            return;
-        };
-        let Some(compose) = &self.compose else {
-            return;
-        };
+        if let Some(request) = self.goal_request(folder_choice) {
+            self.submit_request(request, true, now);
+        }
+    }
+
+    fn goal_request(&mut self, folder_choice: &str) -> Option<Request> {
+        let draft = self.draft.get_mut().as_ref()?;
+        let compose = self.compose.as_ref()?;
         let params = P::Phase0Start {
-            text,
+            text: draft.editor.text().trim().to_owned(),
             attachments: compose.files.iter().filter_map(Attached::input).collect(),
             folder_choice: folder_choice.into(),
             approval_mode: Some(compose.mode),
         };
         // The engine serves one repository. It names the goal in its answer.
-        let request = Request {
+        Some(Request {
             target: None,
             ..Request::about("", params)
-        };
-        self.submit_request(request, true, now);
+        })
     }
 
     /// Go on to the questions of the goal that was just started, once the feed has it.
