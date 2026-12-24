@@ -1,11 +1,11 @@
 //! A hard-to-undo change between its gates and its merge (DESIGN.md §25.5 U57).
 
 use orch_contract::{
-    ActionParams, ActionRequest, ActionResponse, ActionStatus, ApprovalMode, Expect, HoldKind,
-    MessageKey, OneWayFlag, OneWayKind, Snapshot, TodoItem, TodoKind,
+    ActionParams, ActionRequest, ActionResponse, ActionStatus, ApprovalMode, Briefing, Expect,
+    HoldKind, MessageKey, OneWayFlag, OneWayKind, Snapshot, TodoItem, TodoKind,
 };
 use orch_engine::human::handler::Board;
-use orch_engine::uxview::EngineFacts;
+use orch_engine::uxview::{EngineFacts, briefing};
 
 use super::*;
 
@@ -237,4 +237,29 @@ fn an_approval_holds_for_the_same_change_on_a_moved_main_and_not_for_a_new_attem
     assert_eq!(f.state(CARD), "queued");
     assert_eq!(flags(&f)[0].approval, None);
     assert!(row(&shown(&f, &board), TodoKind::OneWayReview).is_some());
+}
+
+#[test]
+fn the_briefings_name_every_such_change_and_who_let_it_in() {
+    let (mut f, board) = schema_card(2);
+    settle(&mut f);
+    shown(&f, &board);
+    press(&mut f, &board, "a", REVIEW, approve());
+    settle(&mut f);
+    let told = |b: Option<Briefing>| {
+        let flags = b.unwrap().one_way;
+        assert_eq!(flags.len(), 1);
+        (flags[0].kind, flags[0].approval.clone().unwrap().by)
+    };
+    let human = (OneWayKind::DbMigration, "human".to_owned());
+    let at = Fixed.now();
+    let goal = briefing::generate_goal_done_briefing(&mut f.conn, "G1", 0.7, at).unwrap();
+    assert_eq!(told(goal), human);
+    let away = briefing::generate_away_briefing(&mut f.conn, at - 1.0, 0.7, at).unwrap();
+    assert_eq!(told(away), human);
+    // An undone change is on main no longer.
+    let undone = "UPDATE cards SET state = 'held', hold_kind = 'human_undo'";
+    f.conn.execute(undone, []).unwrap();
+    let goal = briefing::generate_goal_done_briefing(&mut f.conn, "G1", 0.7, at).unwrap();
+    assert_eq!(goal.unwrap().one_way, []);
 }
