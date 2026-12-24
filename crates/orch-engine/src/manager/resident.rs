@@ -1830,12 +1830,12 @@ impl<'a, P: Pool> Resident<'a, P> {
                     return Ok(false);
                 }
             }
-            // Only a card that its claim would take to admission pays for the integrity
-            // check and the measurement, which otherwise took most of a step whose Ready
-            // cards wait on a busy lineage. The claim asks the same questions again after
-            // them, so a card that starts is checked after the decision that it may, and
-            // as close to its launch as before.
-            let may_start = step_engine(
+            // Only a card that its claim would start by the last measurement pays for the
+            // integrity check and a new one, which otherwise took most of a step whose Ready
+            // cards wait on a busy lineage or for memory. The claim asks the same questions
+            // again after them, so a card that starts is checked after the decision that it
+            // may, and as close to its launch as before.
+            let mut engine = step_engine(
                 &mut self.conn,
                 &self.repo,
                 &self.git,
@@ -1843,9 +1843,14 @@ impl<'a, P: Pool> Resident<'a, P> {
                 Some(&config),
                 &self.cards,
                 self.clock,
-            )
-            .may_claim(&self.git, &card.id);
-            if self.isolate(card, may_start, failed)? != Some(true) {
+            );
+            engine.admission = Some(&mut self.places);
+            let may_start = engine.may_claim(&self.git, &card.id);
+            let Some(Some(admitted)) = self.isolate(card, may_start, failed)? else {
+                continue;
+            };
+            if !admitted {
+                self.note_card_block(&card.id, Some("admission"))?;
                 continue;
             }
             let checked_environment =
@@ -2350,6 +2355,35 @@ pub(super) mod tests {
         assert_eq!(checks(), 1);
         // Each ready card's engine asks with the step's card read.
         assert_eq!(reads(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn cards_that_wait_for_memory_are_not_checked_either() -> Test {
+        let Some(python) = local::test_python::python() else {
+            return Ok(());
+        };
+        let tmp = tempfile::tempdir()?;
+        let (paths, mut db) = startable(tmp.path())?;
+        for id in ["C00003", "C00004"] {
+            card(&mut db, id, "ready", 3.0)?;
+        }
+        let mut measure = || roomy().map(|p| MacPoint { h: 0, ..p });
+        let mut resident =
+            Resident::open(&paths, "R1", &python, Seats::default(), &mut measure, &At)?;
+        let mut judge = Nothing::default();
+        for _ in 0..2 {
+            checks();
+            resident.pool.sampled.set(0);
+            assert_eq!(resident.step(&mut judge)?, Step::Idle);
+            // The preflight's check and the step's measurement, and none for a card.
+            assert_eq!((checks(), resident.pool.sampled.get()), (1, 1));
+        }
+        assert_eq!(resident.pool.binds, 0);
+        for id in ["C00002", "C00003", "C00004"] {
+            let why = read::kv_get(&db, &stall::card_block_key(id))?;
+            assert_eq!(why, Some(serde_json::json!("admission")), "{id}");
+        }
         Ok(())
     }
 

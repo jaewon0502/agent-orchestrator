@@ -102,18 +102,28 @@ impl Engine<'_> {
         })
     }
 
-    /// Whether [`Self::claim_worker`] would take `card` as far as admission now. It asks the
-    /// claim's own questions, in the same code, and stops before the two steps that may
-    /// write: admission, which also needs a fresh measurement, and the attempt's
-    /// preparation, which may hold the card. A resident asks first, so that only a card
-    /// that may start pays for the integrity check and the measurement before its claim;
-    /// the claim then asks again. True promises nothing: admission, a hold or a busy seat
-    /// may still keep the card waiting.
-    pub(super) fn may_claim(&mut self, git: &Arc<Canonical>, card: &str) -> Result<bool> {
+    /// Whether [`Self::claim_worker`] would take `card` as far as admission now, and then
+    /// whether admission lets it in by the last measurement. It asks the claim's own
+    /// questions, in the same code, and stops before the attempt's preparation, which may
+    /// hold the card. A resident asks first, so that only a card that may start pays for the
+    /// integrity check and the measurement before its claim; the claim then asks again. True
+    /// promises nothing: a fresh measurement, a hold or a busy seat may still keep the card
+    /// waiting.
+    pub(super) fn may_claim(&mut self, git: &Arc<Canonical>, card: &str) -> Result<Option<bool>> {
         let Some((cards, index)) = self.claimable(git, card)? else {
-            return Ok(false);
+            return Ok(None);
         };
-        Ok(self.route(&cards, &cards[index])?.is_some())
+        let Some((route, _)) = self.route(&cards, &cards[index])? else {
+            return Ok(None);
+        };
+        self.admits(&cards[index], &route).map(Some)
+    }
+
+    /// Whether admission lets in a worker on `card` with `route` now.
+    fn admits(&mut self, card: &Card, route: &Offering) -> Result<bool> {
+        let peak = super::peaks::expected(self.conn, &route.harness, card.spec.kind)?;
+        let alone = super::peaks::alone(peak, &route.harness, card.spec.kind);
+        self.may_start_worker(&card.id, peak, alone)
     }
 
     /// The claim's questions about `card` alone: the repository, the stops and the pause,
@@ -174,9 +184,7 @@ impl Engine<'_> {
             if expected.is_some_and(|id| id != o.id) {
                 return Ok(Scheduled::Idle);
             }
-            let peak = super::peaks::expected(self.conn, &o.harness, card.spec.kind)?;
-            let alone = super::peaks::alone(peak, &o.harness, card.spec.kind);
-            if !self.may_start_worker(&card.id, peak, alone)? {
+            if !self.admits(card, &o)? {
                 break;
             }
             match self.attempt(index, &cards, &o, effort.as_deref(), &mut bind)? {
