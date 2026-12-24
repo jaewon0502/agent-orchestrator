@@ -159,7 +159,6 @@ fn a_change_put_aside_is_no_failure_and_merges_once_the_person_confirms() {
     assert!(row(&seen, TodoKind::OneWayReview).is_none());
     let item = row(&seen, TodoKind::Unhold).unwrap();
     assert_eq!(item.title.key, MessageKey::TodoUnholdOneWayTitle);
-    assert_eq!(item.actions.len(), 1);
     assert!(item.actions[0].needs_confirm && !item.actions[0].human_only);
     // Auto takes nothing out of a hold.
     mode(&f, ApprovalMode::Auto);
@@ -181,6 +180,70 @@ fn a_change_put_aside_is_no_failure_and_merges_once_the_person_confirms() {
     settle(&mut f);
     assert!(main_has_it(&f));
     assert!(flags(&f)[0].approval.is_some());
+}
+
+/// A card whose change the person put aside.
+fn put_aside() -> (Fixture, Board) {
+    let (mut f, board) = schema_card(2);
+    settle(&mut f);
+    shown(&f, &board);
+    let hold = ActionParams::OneWayHold {
+        card_id: CARD.into(),
+    };
+    press(&mut f, &board, "x", REVIEW, hold);
+    let seen = shown(&f, &board);
+    let item = row(&seen, TodoKind::Unhold).unwrap();
+    let diagnosis = &item.actions[1];
+    let opens = (diagnosis.key.as_str(), diagnosis.query.as_deref());
+    assert_eq!(opens, ("d", Some("diagnosis")));
+    (f, board)
+}
+
+/// Give an answer of the diagnosis and confirm it.
+fn answer(f: &mut Fixture, board: &Board, params: ActionParams) {
+    let asked = press(f, board, "h", HELD, params);
+    assert_eq!(asked.status, ActionStatus::NeedsConfirm);
+    let confirm = ActionParams::Confirm {
+        challenge_id: asked.challenge.unwrap().challenge_id,
+    };
+    let done = press(f, board, "hc", "", confirm);
+    assert_eq!(done.status, ActionStatus::Done);
+}
+
+const HELD: &str = "unhold:C00001";
+
+#[test]
+fn a_change_put_aside_can_be_made_again_another_way() {
+    let (mut f, board) = put_aside();
+    let report = uxview::diagnosis::load_diagnosis(&f.conn, CARD, None, None, Vec::new());
+    let (why, ..) = report.unwrap().unwrap().summary;
+    assert_eq!(why.key, MessageKey::OneWayWaiting);
+
+    let hint = ActionParams::HoldRetryHint {
+        card_id: CARD.into(),
+        hint: "keep the schema as it is".into(),
+    };
+    answer(&mut f, &board, hint);
+    f.changed = one_file(&f.git, "due.sql", b"-- the date goes into the notes\n");
+    f.worker.results.push_back(f.success());
+    f.checker.results = [CheckResult::Pass, CheckResult::Pass].into();
+    f.judge.results.push_back(pass());
+    settle(&mut f);
+    // The new change is no change of a schema, so nobody is asked about it.
+    assert_eq!(flags(&f), []);
+    assert!(main_has_it(&f));
+}
+
+#[test]
+fn a_card_whose_change_is_put_aside_can_be_skipped() {
+    let (mut f, board) = put_aside();
+    let skip = ActionParams::HoldSkipCard {
+        card_id: CARD.into(),
+    };
+    answer(&mut f, &board, skip);
+    settle(&mut f);
+    assert_eq!(f.state(CARD), "cancelled");
+    assert!(!main_has_it(&f));
 }
 
 #[test]

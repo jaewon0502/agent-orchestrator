@@ -719,17 +719,7 @@ fn unhold_row(hold: &HoldRow<'_>) -> TodoItem {
         MessageKey::TodoUnholdTitle
     };
     let lineage = shown(&card.slug, TextOrigin::Model);
-    let diagnosis = ActionSpec {
-        action: None,
-        query: Some("diagnosis".to_owned()),
-        copy: None,
-        key: "enter".to_owned(),
-        label: plain(MessageKey::ViewDiagnosis),
-        human_only: false,
-        needs_confirm: false,
-        destructive: false,
-        params: Vec::new(),
-    };
+    let diagnosis = open_screen("diagnosis", MessageKey::ViewDiagnosis);
     let mut actions = if hold.one_way {
         let params = ActionParams::OneWayApprove {
             card_id: card.id.clone(),
@@ -738,11 +728,17 @@ fn unhold_row(hold: &HoldRow<'_>) -> TodoItem {
             releases_one_way_hold: true,
             ..ConfirmState::default()
         };
-        vec![action(
+        let approve = action(
             ActionKind::OneWayApprove,
             MessageKey::ActionOneWayApproveLabel,
             params.confirm_need(state),
-        )]
+        );
+        // The person who does not want the change as it is has the answers of any hold.
+        let diagnosis = ActionSpec {
+            key: "d".to_owned(),
+            ..diagnosis
+        };
+        vec![approve, diagnosis]
     } else {
         vec![diagnosis]
     };

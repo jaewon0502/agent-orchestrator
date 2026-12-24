@@ -2503,9 +2503,6 @@ impl Board {
         if card.state != "held" {
             return Ok(Some(crate::control::stale(req.request_id.clone())));
         }
-        if card.hold_kind.as_deref() == Some("one_way") {
-            return Ok(Some(refused(req)));
-        }
         match &req.params {
             ActionParams::HoldRetryRoute { offering_id, .. } => {
                 let row: Option<(String, i64, i64)> = conn
@@ -2782,7 +2779,7 @@ impl Board {
         let Some(card) = orch_store::read::get_card(conn, card_id).map_err(drop)? else {
             return Ok(Ok(HoldActionOutcome::NotFound));
         };
-        if card.state != "held" || card.hold_kind.as_deref() == Some("one_way") {
+        if card.state != "held" {
             return Ok(Ok(HoldActionOutcome::Stale));
         }
         let Some(repo) = orch_store::work::get_repo(conn, &card.repo_id).map_err(drop)? else {
@@ -2951,7 +2948,7 @@ impl Board {
         let Some(card) = orch_store::read::get_card(conn, card_id).map_err(drop)? else {
             return Ok(Finish::Now(Ok(HoldActionOutcome::NotFound)));
         };
-        if card.state != "held" || card.hold_kind.as_deref() == Some("one_way") {
+        if card.state != "held" {
             return Ok(Finish::Now(Ok(HoldActionOutcome::Stale)));
         }
         let opened = orch_store::read::kv_get(conn, &workspace_kv_key(card_id)).map_err(drop)?;

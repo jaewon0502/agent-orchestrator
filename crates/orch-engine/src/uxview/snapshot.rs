@@ -831,7 +831,7 @@ fn holds<'a>(
                 one_way: true,
                 strikes: 0,
                 premise_report: None,
-                refused: None,
+                refused: workspace_refusal(conn, c.row)?,
             }),
             HoldKind::Blocked | HoldKind::HumanUndo => rows.push(HoldRow {
                 card: c.row,
