@@ -1506,6 +1506,44 @@ fn an_attached_trace_makes_a_bug_fix_and_stays_the_reason() -> Test {
 }
 
 #[test]
+fn what_intake_notices_about_accepted_cards_is_in_the_log() -> Test {
+    let mut room = Room::new(ApprovalMode::ReviewImportant)?;
+    let mut drawn: serde_json::Value = serde_json::from_str(&design("Notes"))?;
+    drawn["skeleton"] = json!([
+        {"path": "src/notes/store.py", "kind": "stub", "purpose": "Keeps notes"},
+    ]);
+    let mut plan: serde_json::Value = serde_json::from_str(&cards())?;
+    plan["cards"][1]["instructions"] = json!("Keep notes as src/notes/store.py does.");
+    let script = Script::new(&[NO_QUESTIONS, &drawn.to_string(), &plan.to_string()]);
+    run_until_settled(&room, &script);
+    room.confirm();
+    run_until_settled(&room, &script);
+    assert_eq!(room.phase(), GoalPhase::Launching);
+    let noted = |db: &Connection, kind: &str, path: &str| -> Test<Vec<String>> {
+        let mut q = db.prepare(
+            "SELECT json_extract(payload, ?2) FROM events
+             WHERE kind = ?1 AND level = 'info' AND json_extract(payload, ?2) IS NOT NULL",
+        )?;
+        Ok(q.query_map([kind, path], |r| r.get(0))?
+            .collect::<std::result::Result<_, _>>()?)
+    };
+    let files = noted(&room.db, "goal_state", "$.cards.add")?;
+    assert_eq!(files, [r#"[{"instruction_outside":"src/notes/store.py"}]"#]);
+
+    // Two older lines of work own the file of the build card: it joins the first.
+    let own = ["src/notes/add.py".to_owned()];
+    orch_store::write(&mut room.db, |tx| {
+        work::insert_lineage(tx, "L901", "R1", &own, &[], 1.0)?;
+        work::insert_lineage(tx, "L902", "R1", &own, &[], 2.0)
+    })?;
+    session::launch_goal(&mut room.db, &room.goal, LaunchMode::Now, 11.0)
+        .map_err(|e| format!("{e:?}"))?;
+    let joined = noted(&room.db, "card_added", "$.notes")?;
+    assert_eq!(joined, [r#"[{"joined_oldest":["L901",["L902"]]}]"#]);
+    Ok(())
+}
+
+#[test]
 fn the_countdown_follows_the_mode_a_person_changes_the_goal_to() -> Test {
     let script = Script::default();
     let mut room = designed(&script, &design("Notes"))?;

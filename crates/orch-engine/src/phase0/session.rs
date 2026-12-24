@@ -25,7 +25,6 @@ use orch_store::write::{IdKind, kv_set};
 use orch_store::{Connection, StoreError, Transaction, read};
 use serde_json::Value;
 
-use crate::cards::IntakeError;
 use crate::clean::strip_controls;
 use crate::hex;
 use crate::intake::{self, IntakeInput, LineageInfo};
@@ -1372,18 +1371,18 @@ fn run_intake(
     Ok(intake::intake(specs, &input, issue))
 }
 
-/// What intake would refuse in `specs` if the goal launched now. Nothing is stored and no id
+/// What intake would say of `specs` if the goal launched now. Nothing is stored and no id
 /// is issued.
 ///
 /// # Errors
 /// Returns [`SessionError`] on a missing goal or SQLite error.
-pub(crate) fn plan_refusals(
+pub(crate) fn try_intake(
     conn: &Connection,
     goal_id: &str,
     specs: &[CardSpec],
     base_paths: Option<&[String]>,
     now: f64,
-) -> Result<Vec<IntakeError>, SessionError> {
+) -> Result<intake::IntakeResult, SessionError> {
     let mut goal = read::get_goal(conn, goal_id)?.ok_or(SessionError::NotFound)?;
     // Repair cards open a finished goal again ([`add_cards`]).
     if goal.state == "done"
@@ -1393,13 +1392,12 @@ pub(crate) fn plan_refusals(
     }
     // Far above any stored id, so that a trial id names nothing.
     let mut next = 1_i64 << 60;
-    let result = run_intake(conn, &goal, specs, base_paths, now, &mut |kind| {
+    run_intake(conn, &goal, specs, base_paths, now, &mut |kind| {
         next += 1;
         let letter = if kind == Kind::Card { 'C' } else { 'L' };
         format!("{letter}{next}")
     })
-    .map_err(map_store_err)?;
-    Ok(result.errors)
+    .map_err(map_store_err)
 }
 
 /// Whether `specs` are the cards of `plan`: the same slugs, each once, with the same kind and

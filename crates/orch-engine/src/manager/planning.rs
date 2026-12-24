@@ -37,6 +37,7 @@ use crate::cards::IntakeError;
 use crate::estimate;
 use crate::gitops::Canonical;
 use crate::human::handler::judge_diversity;
+use crate::intake::Note;
 use crate::model::{CardKind, CardSpec};
 use crate::phase0::blueprint::{
     BlueprintError, ConfirmBlueprintOutcome, confirm_blueprint, load_blueprint, save_blueprint,
@@ -1039,6 +1040,7 @@ fn take_cards(
     };
     let rounds = i64::from(round);
     if violations.is_empty() {
+        note_files(conn, cx, &s.goal_id, &specs, now)?;
         return offer(conn, cx, s, bp, &specs, rounds, now);
     }
     if round < PLAN_ROUNDS {
@@ -1141,31 +1143,60 @@ fn plan_violations(
     specs: &[CardSpec],
     now: f64,
 ) -> Result<Vec<Violation>> {
-    let (errors, more) = plan_errors(conn, git, goal_id, specs, now)?;
-    let mut violations = draft::violations(&errors);
-    violations.extend(more);
+    let paths = git.and_then(main_paths);
+    let intake =
+        session::try_intake(conn, goal_id, specs, paths.as_deref(), now).map_err(refused)?;
+    let mut violations = draft::violations(&intake.errors);
+    violations.extend(draft::milestone_problem(specs).map(plan_violation));
     Ok(violations)
 }
 
-/// What intake refuses in the cards, and what is wrong with the plan as a whole.
-fn plan_errors(
-    conn: &Connection,
-    git: Option<&Canonical>,
+fn main_paths(git: &Canonical) -> Option<Vec<String>> {
+    let entries = git.ls_tree(&main_tree(git)?).ok()?;
+    let paths = entries.keys().map(|p| p.to_string_lossy().into_owned());
+    Some(paths.collect())
+}
+
+/// Write down which files of main the instructions of accepted cards name outside what the
+/// card may use (§3.1). Only the planner knows main; the other notes are written when the
+/// cards are stored.
+fn note_files(
+    conn: &mut Connection,
+    cx: &Context<'_>,
     goal_id: &str,
     specs: &[CardSpec],
     now: f64,
-) -> Result<(Vec<IntakeError>, Option<Violation>)> {
-    let paths: Option<Vec<String>> =
-        git.and_then(|git| git.ls_tree(&main_tree(git)?).ok())
-            .map(|entries| {
-                entries
-                    .keys()
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .collect()
-            });
-    let errors =
-        session::plan_refusals(conn, goal_id, specs, paths.as_deref(), now).map_err(refused)?;
-    Ok((errors, draft::plan_problem(specs).map(plan_violation)))
+) -> Result<()> {
+    let paths = main_paths(cx.git);
+    let intake =
+        session::try_intake(conn, goal_id, specs, paths.as_deref(), now).map_err(refused)?;
+    let mut cards = serde_json::Map::new();
+    for a in &intake.cards {
+        let files: Vec<&Note> = (a.notes.iter())
+            .filter(|n| {
+                matches!(
+                    n,
+                    Note::InstructionTestFile(_) | Note::InstructionOutside(_)
+                )
+            })
+            .collect();
+        if !files.is_empty() {
+            cards.insert(a.card.spec.slug.clone(), json!(files));
+        }
+    }
+    if cards.is_empty() {
+        return Ok(());
+    }
+    Ok(orch_store::write(conn, |tx| {
+        super::engine::event(
+            tx,
+            "goal_state",
+            crate::events::Level::Info,
+            &[("goal", goal_id), ("repo", cx.repo)],
+            json!({"reason": "instructions name other files", "cards": cards}),
+            now,
+        )
+    })?)
 }
 
 /// Show an accepted plan on screen 3 and start its countdown (§25.4).

@@ -611,6 +611,16 @@ pub(crate) fn insert_batch(
         });
     }
     work::insert_cards(tx, &rows, now)?;
+    for a in result.cards.iter().filter(|a| !a.notes.is_empty()) {
+        event(
+            tx,
+            "card_added",
+            Level::Info,
+            &[("goal", &a.card.goal_id), ("card", &a.card.id)],
+            json!({"notes": a.notes}),
+            now,
+        )?;
+    }
     for a in result.cards.iter().filter(|a| a.blocked_by_hold) {
         let reason = format!("overlaps held lineages: {}", a.held_lineages.join(", "));
         work::hold_card(

@@ -43,8 +43,9 @@ pub struct LineageInfo {
     pub held: bool,
 }
 
-/// A note intake adds to an accepted card.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// A note intake adds to an accepted card. The event log holds it as JSON.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Note {
     /// A build card's instructions name a test file main has.
     InstructionTestFile(String),
