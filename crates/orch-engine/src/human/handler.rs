@@ -2068,7 +2068,8 @@ impl Board {
                 .map_err(drop)?;
                 let banner_msg = match reason {
                     FallbackReason::DirtyWorktree => {
-                        let dirty_files = count_dirty_files(Path::new(&repo.source_path));
+                        let dirty_files =
+                            count_dirty_files(Path::new(&repo.source_path), &self.folder_guard);
                         MessageRef {
                             key: MessageKey::BriefLandingFallbackDirty,
                             args: BTreeMap::from([
@@ -4246,8 +4247,8 @@ fn parse_raw_log_args(args: &Map<String, Value>) -> Result<(&str, i64), WireErro
 /// at least 1, as the banner says there are such files, and 1 when the count is unknown (git
 /// failed, or only a filter the folder names could tell whether a file changed): that is all the
 /// fallback itself claims, while a larger number would make files up.
-fn count_dirty_files(source_repo: &Path) -> i64 {
-    dirty_files(source_repo).map_or(1, |n| n.max(1))
+fn count_dirty_files(source_repo: &Path, guard: &FolderGuard) -> i64 {
+    dirty_files(source_repo, guard).map_or(1, |n| n.max(1))
 }
 
 fn parse_folder_path_arg(args: &Map<String, Value>) -> Result<&str, WireError> {
@@ -8770,7 +8771,13 @@ mod tests {
             let l = work_tree(lure);
             l.check_site(
                 // The status fails on the missing HEAD commit: an unknown count, said as one.
-                || assert_eq!(count_dirty_files(&l.repo), 1, "{lure:?}"),
+                || {
+                    assert_eq!(
+                        count_dirty_files(&l.repo, &FolderGuard::default()),
+                        1,
+                        "{lure:?}"
+                    )
+                },
                 // The count's git goes through phase0, which hands no `Command` out: this is
                 // the same status through the manager's runner, whose environment phase0's
                 // starts from, to show a status here reaches the promisor once that is gone.
@@ -8806,7 +8813,7 @@ mod tests {
             for name in ["n1.md", "n2.md"] {
                 std::fs::write(folder.source.join(name), "n\n").unwrap();
             }
-            let count = count_dirty_files(&folder.source);
+            let count = count_dirty_files(&folder.source, &folder.guard);
             wrong.extend(folder.trespasses("dirty count"));
             let unknown = matches!(
                 lure,
@@ -8826,7 +8833,7 @@ mod tests {
         assert!(wrong.is_empty(), "{wrong:#?}");
         // A clean work tree gives 1 too: the banner says there are uncommitted files.
         let folder = Folder::new(Lure::Fsmonitor);
-        assert_eq!(count_dirty_files(&folder.source), 1);
+        assert_eq!(count_dirty_files(&folder.source, &folder.guard), 1);
         assert_eq!(folder.trespasses("dirty count"), Vec::<String>::new());
     }
 }

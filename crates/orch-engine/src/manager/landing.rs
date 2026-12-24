@@ -340,6 +340,7 @@ pub fn land(req: &LandingRequest<'_>) -> Result<LandingOutcome, LandingError> {
             req.default_branch,
             &sha,
             req.last_landed_branch_sha,
+            req.guard,
         ),
         _ => Err(LandingError::UnsupportedTarget),
     }
@@ -429,6 +430,7 @@ fn land_main(
     default_branch: &str,
     sha: &str,
     last_landed_branch_sha: Option<&str>,
+    guard: &FolderGuard,
 ) -> Result<LandingOutcome, LandingError> {
     let full_ref = format!("refs/heads/{default_branch}");
     if is_symbolic_ref(source, &full_ref) {
@@ -453,7 +455,7 @@ fn land_main(
     let existing = resolve_ref_commit(source, &full_ref);
 
     if checked_out {
-        if worktree_is_dirty(source)? {
+        if worktree_is_dirty(source, guard)? {
             return land_branch(
                 source,
                 goal_id,
@@ -804,8 +806,8 @@ pub(super) fn symbolic_head(dir: &Path) -> Option<String> {
 /// count ([`folder::dirty_files`]), which runs none of the filters, fsmonitor or submodule
 /// statuses the folder names. An unknown count is dirty, so landing leaves the work tree alone
 /// and lands a branch. Never `Err`; the `Result` stays for its callers.
-pub(super) fn worktree_is_dirty(dir: &Path) -> Result<bool, LandingError> {
-    Ok(folder::dirty_files(dir).is_none_or(|n| n > 0))
+pub(super) fn worktree_is_dirty(dir: &Path, guard: &FolderGuard) -> Result<bool, LandingError> {
+    Ok(folder::dirty_files(dir, guard).is_none_or(|n| n > 0))
 }
 
 pub(super) fn is_ancestor(dir: &Path, ancestor: &str, descendant: &str) -> bool {
@@ -1029,6 +1031,43 @@ mod tests {
         );
         assert_ne!(human_sha, sha3);
         assert!(!repos.hook_marker.exists());
+    }
+
+    #[test]
+    fn a_file_the_person_ignores_everywhere_does_not_keep_a_landing_off_main() {
+        let repos = Repos::new("main");
+        let home = repos.guard.home.as_deref().unwrap();
+        fs::write(
+            home.join(".gitconfig"),
+            "[core]\n\texcludesFile = ~/ignored\n",
+        )
+        .unwrap();
+        fs::write(home.join("ignored"), ".DS_Store\n").unwrap();
+        fs::write(repos.source.join(".DS_Store"), "mine\n").unwrap();
+        let land_main = || {
+            land(&LandingRequest {
+                goal_id: "G3",
+                canonical_repo: &repos.canonical,
+                source_repo: &repos.source,
+                default_branch: "main",
+                target: LandingTarget::Main,
+                last_landed_branch_sha: None,
+                guard: &repos.guard,
+            })
+            .unwrap()
+        };
+        let sha = repos.add_canonical_commit("app.txt", "v2\n", "ship");
+        assert!(matches!(land_main(), LandingOutcome::Landed { .. }));
+        assert_eq!(git(&repos.source, &["rev-parse", "main"]), sha);
+
+        // A landing never writes over it.
+        repos.add_canonical_commit(".DS_Store", "theirs\n", "ship");
+        let out = land_main();
+        assert!(matches!(out, LandingOutcome::FellBackToBranch { .. }));
+        assert_eq!(
+            fs::read_to_string(repos.source.join(".DS_Store")).unwrap(),
+            "mine\n"
+        );
     }
 
     #[test]
@@ -1395,7 +1434,7 @@ mod tests {
 
         // Person has an ignored local.txt with "original" (git status is clean!).
         fs::write(repos.source.join("local.txt"), "original\n").unwrap();
-        assert!(!worktree_is_dirty(&repos.source).unwrap());
+        assert!(!worktree_is_dirty(&repos.source, &repos.guard).unwrap());
 
         let out = land(&LandingRequest {
             goal_id: "G8",
@@ -1425,7 +1464,7 @@ mod tests {
             resolve_ref_commit(&repos.source, "refs/heads/main").as_deref(),
             Some(base.as_str())
         );
-        assert!(!worktree_is_dirty(&repos.source).unwrap());
+        assert!(!worktree_is_dirty(&repos.source, &repos.guard).unwrap());
     }
 
     #[test]
@@ -1460,7 +1499,7 @@ mod tests {
             resolve_ref_commit(&repos.source, "refs/heads/main").as_deref(),
             Some(sha.as_str())
         );
-        assert!(!worktree_is_dirty(&repos.source).unwrap());
+        assert!(!worktree_is_dirty(&repos.source, &repos.guard).unwrap());
     }
 
     #[test]
@@ -1493,7 +1532,7 @@ mod tests {
             Some(base.as_str())
         );
         assert!(is_symbolic_ref(&repos.source, "refs/heads/orch/G10"));
-        assert!(!worktree_is_dirty(&repos.source).unwrap());
+        assert!(!worktree_is_dirty(&repos.source, &repos.guard).unwrap());
 
         // Symbolic ref passed as default_branch for Main landing must also be refused.
         git(
@@ -1519,7 +1558,7 @@ mod tests {
             Some(base.as_str())
         );
         assert!(is_symbolic_ref(&repos.source, "refs/heads/main-alias"));
-        assert!(!worktree_is_dirty(&repos.source).unwrap());
+        assert!(!worktree_is_dirty(&repos.source, &repos.guard).unwrap());
     }
 
     #[test]
@@ -1538,7 +1577,11 @@ mod tests {
                     let head = resolve_ref_commit(&l.repo, "refs/remotes/origin/HEAD");
                     assert_eq!(head, None, "{lure:?}");
                     // The count fails on the missing HEAD commit: unknown, so dirty.
-                    assert_eq!(worktree_is_dirty(&l.repo), Ok(true), "{lure:?}");
+                    assert_eq!(
+                        worktree_is_dirty(&l.repo, &FolderGuard::default()),
+                        Ok(true),
+                        "{lure:?}"
+                    );
                 },
                 || run_git_command(&l.repo, true, &read),
             );
@@ -1614,7 +1657,7 @@ mod tests {
         for lure in lures::ALL {
             let folder = Folder::new(lure);
             folder.stale();
-            let dirty = worktree_is_dirty(&folder.source);
+            let dirty = worktree_is_dirty(&folder.source, &folder.guard);
             wrong.extend(folder.trespasses("dirty check"));
             if dirty != Ok(expected(lure).0) {
                 wrong.push(format!("{lure:?} dirty check: {dirty:?}"));

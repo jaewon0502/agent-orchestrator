@@ -2187,7 +2187,7 @@ fn precheck_landed_target(
         }
         let is_head = landing::symbolic_head(&source_canon).as_deref() == Some(full_ref.as_str());
         if is_head
-            && (landing::worktree_is_dirty(&source_canon)
+            && (landing::worktree_is_dirty(&source_canon, guard)
                 .map_err(|_| LandingBlockReason::GitFailed)?
                 || !checkout_runs_no_filter(&source_canon))
         {
@@ -2256,7 +2256,7 @@ fn apply_landed_target_revert(
     }
 
     if prep.checked_out_main {
-        if landing::worktree_is_dirty(&prep.source_canon)
+        if landing::worktree_is_dirty(&prep.source_canon, guard)
             .map_err(|_| LandingBlockReason::GitFailed)?
             || !checkout_runs_no_filter(&prep.source_canon)
         {

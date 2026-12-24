@@ -251,7 +251,7 @@ pub fn inspect(raw_path: &str, guard: &FolderGuard) -> FolderInfo {
             return refused(display);
         }
         let default_branch = git_default_branch(&canon);
-        let dirty_files = git_dirty_files(&canon, git::STATUS);
+        let dirty_files = git_dirty_files(&canon, git::STATUS, guard.home.as_deref());
         let (manifests, languages) = scan_project(&canon);
         return FolderInfo {
             path_display: display,
@@ -912,8 +912,8 @@ pub(crate) fn make_subfolder(dir: &Path) -> std::io::Result<PathBuf> {
 /// The Screen 0 dirty count of the work tree at `dir` ([`git_dirty_files`] under
 /// [`git::STATUS`]), for everyone who counts the person's changes: it runs no program the
 /// folder names and writes nothing. `None` when unknown.
-pub(crate) fn dirty_files(dir: &Path) -> Option<i64> {
-    git_dirty_files(dir, git::STATUS)
+pub(crate) fn dirty_files(dir: &Path, guard: &FolderGuard) -> Option<i64> {
+    git_dirty_files(dir, git::STATUS, guard.home.as_deref())
 }
 
 /// Whether the config of the repository at `dir`, includes followed, defines any filter driver,
@@ -934,8 +934,15 @@ pub(crate) fn defines_filter_driver(dir: &Path) -> Option<bool> {
 /// the repository's `submodule.<name>.ignore` cannot override, keeps git from running a status
 /// inside each populated submodule, with that submodule's own filters: a submodule checked out
 /// at another commit still counts, changes inside one do not.
-fn git_dirty_files(dir: &Path, limits: Limits) -> Option<i64> {
-    let overrides = filter_overrides(dir)?;
+///
+/// What the ignore file of the person at `home` lists is no change to them (a `.DS_Store`), as
+/// in their own `git status`. It counts when that file cannot be found out.
+fn git_dirty_files(dir: &Path, limits: Limits, home: Option<&Path>) -> Option<i64> {
+    let mut overrides = filter_overrides(dir)?;
+    let excludes = home
+        .and_then(|home| global_excludes(dir, home, std::env::var_os("XDG_CONFIG_HOME")))
+        .and_then(|file| file.into_string().ok());
+    overrides.extend(excludes.map(|file| format!("core.excludesFile={file}")));
     let out = screen0_outcome(
         dir,
         &[
@@ -1598,6 +1605,27 @@ mod tests {
     }
 
     #[test]
+    fn dirty_count_leaves_out_what_the_person_ignores_everywhere() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, home) = (tmp.path().join("repo"), tmp.path().join("home"));
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&home).unwrap();
+        run_git(&repo, &["init", "-q", "-b", "main"]);
+        fs::write(repo.join(".DS_Store"), "x\n").unwrap();
+        fs::write(home.join("ignored"), ".DS_Store\n").unwrap();
+        let config = home.join(".gitconfig");
+        fs::write(&config, "[core]\n\texcludesFile = ~/ignored\n").unwrap();
+        let count = |home| git_dirty_files(&repo, git::STATUS, home);
+        assert_eq!(count(Some(&home)), Some(0));
+        assert_eq!(count(None), Some(1));
+        fs::write(repo.join("new.md"), "x\n").unwrap();
+        assert_eq!(count(Some(&home)), Some(1));
+        // A config git cannot read: which files are ignored is not known.
+        fs::write(&config, "[core\n").unwrap();
+        assert_eq!(count(Some(&home)), Some(2));
+    }
+
+    #[test]
     fn dirty_count_is_unknown_when_status_prints_past_its_cap_or_never_exits() {
         let tmp = tempfile::tempdir().unwrap();
         let repo = tmp.path().join("repo");
@@ -1607,13 +1635,13 @@ mod tests {
             fs::write(repo.join(format!("u{i:02}.txt")), "x\n").unwrap();
         }
         // Twenty `?? uNN.txt\0` records of 11 bytes: exactly 220 bytes fit, 219 do not.
-        assert_eq!(git_dirty_files(&repo, git::STATUS), Some(20));
+        assert_eq!(git_dirty_files(&repo, git::STATUS, None), Some(20));
         let cap = |max_stdout| Limits {
             max_stdout,
             ..git::STATUS
         };
-        assert_eq!(git_dirty_files(&repo, cap(220)), Some(20));
-        assert_eq!(git_dirty_files(&repo, cap(219)), None);
+        assert_eq!(git_dirty_files(&repo, cap(220), None), Some(20));
+        assert_eq!(git_dirty_files(&repo, cap(219), None), None);
 
         // A FIFO named .gitignore: git status blocks opening it, as no writer ever comes.
         let fifo = repo.join(".gitignore");
@@ -1624,7 +1652,7 @@ mod tests {
             ..git::STATUS
         };
         let started = Instant::now();
-        assert_eq!(git_dirty_files(&repo, limits), None);
+        assert_eq!(git_dirty_files(&repo, limits, None), None);
         let took = started.elapsed();
         assert!(
             took >= limits.timeout && took < limits.timeout + Duration::from_secs(8),
@@ -1991,7 +2019,7 @@ mod tests {
             let info = inspect(repo.to_str().unwrap(), &guard);
             assert_eq!(info.kind, FolderKind::Refused, "{name}: {info:?}");
             assert_eq!(git_default_branch(&repo).as_deref(), Some("main"), "{name}");
-            assert_eq!(git_dirty_files(&repo, git::STATUS), None, "{name}");
+            assert_eq!(git_dirty_files(&repo, git::STATUS, None), None, "{name}");
             if marker.exists() {
                 ran.push(name);
             }
