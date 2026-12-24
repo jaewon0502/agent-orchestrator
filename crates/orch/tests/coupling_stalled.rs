@@ -41,6 +41,12 @@ fn home_stalled_carries_the_engines_reason_codes() {
             },
         ),
         (
+            "C00025",
+            CardState::Held,
+            ActivityVerb::Idle,
+            Stall::DependencySkipped("C00026".into()),
+        ),
+        (
             "C00014",
             CardState::Held,
             ActivityVerb::Idle,
@@ -59,4 +65,8 @@ fn home_stalled_carries_the_engines_reason_codes() {
     assert!(snapshot.cards.iter().any(|c| c.card_id == "C00012"));
     let hold = card("C00014").hold.as_ref().unwrap();
     assert_eq!(hold.hold_kind, HoldKind::Strikes);
+    // Held as the engine holds it, although no worker reported anything.
+    let hold = card("C00025").hold.as_ref().unwrap();
+    assert_eq!(hold.hold_kind, HoldKind::Blocked);
+    assert_eq!(card("C00026").state, CardState::Cancelled);
 }

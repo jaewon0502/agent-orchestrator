@@ -135,6 +135,8 @@ enum Readiness {
     Ran,
     /// The full test just ran on main and is no usable baseline, or main moved meanwhile.
     Unusable,
+    /// A full stop ended the run of the full test, which therefore says nothing about main.
+    Stopped,
 }
 
 // Persist the human request before recovery or completion processing. Keep
@@ -958,6 +960,9 @@ impl<'a, P: Pool> Resident<'a, P> {
         // A drift disable lasts as long as the CLI version it was seen with (§5). Before the
         // stopping path, so that a drift just collected is noted with that version.
         changed |= crate::hold_actions::follow_drift(&mut self.conn, &self.paths.root, now)?;
+        // A failed ref update stops the queue, which this process alone remembers.
+        let stopped_queue = self.delays.probe_after.map(|_| "merge_queue_stopped");
+        self.note_block(stall::merge_block_key(&self.repo), stopped_queue)?;
         self.record_groups()?;
         self.share_groups();
         for id in self.pool.initialized() {
@@ -1489,15 +1494,20 @@ impl<'a, P: Pool> Resident<'a, P> {
             return Ok(Readiness::Known);
         }
         let git = &self.git;
-        let usable = super::ports::aside(
+        let (usable, stopped) = super::ports::aside(
             answering.as_mut().map(|a| a as &mut dyn Pump),
             &mut self.conn,
             || {
-                runner
+                let usable = runner
                     .run(git, &input.tree, &input.full, true)
-                    .is_ok_and(|run| run.usable_baseline())
+                    .is_ok_and(|run| run.usable_baseline());
+                // Asked at once, before the stop can be lifted again.
+                (usable, !usable && runner.interrupted())
             },
         );
+        if stopped {
+            return Ok(Readiness::Stopped);
+        }
         if !usable || self.git.tree_of(crate::mergeq::MAIN_REF)? != input.tree {
             return Ok(Readiness::Unusable);
         }
@@ -1584,12 +1594,17 @@ impl<'a, P: Pool> Resident<'a, P> {
                 if readiness != Readiness::Known && current {
                     runtime::validate_environment(&self.conn, &self.git, card, &config)?;
                 }
+                // Neither a reason nor a delay: the run is tried again once the stop is lifted.
+                if readiness == Readiness::Stopped {
+                    return Ok(false);
+                }
                 if readiness == Readiness::Unusable {
                     self.baseline_retry = Some(self.clock.now() + 30.0);
                     self.note_dispatch_block(Some("baseline_unusable"))?;
                     return Ok(false);
                 }
                 self.baseline_retry = None;
+                self.note_dispatch_block(None)?;
                 checked = true;
                 if !current {
                     return Ok(false);
@@ -1685,7 +1700,6 @@ impl<'a, P: Pool> Resident<'a, P> {
                 }
                 continue;
             };
-            self.note_dispatch_block(None)?;
             self.note_card_block(&card.id, None)?;
             let claim = Arc::new(claim);
             let job = claim.work();

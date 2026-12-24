@@ -22,6 +22,7 @@ use serde_json::{Map, Value, json};
 use crate::clean::clean_text;
 use crate::events::{self, EmitError, Level};
 use crate::manager::codec::enum_from;
+use crate::phase0::plan_cards::{self, DepsFault};
 
 /// Maximum character length accepted for a human retry hint (matches `ActionSpec` `max_len: 2000`).
 pub const MAX_HINT_CHARS: usize = 2_000;
@@ -999,7 +1000,7 @@ fn sync_and_validate_depends_on(
         if !visited.insert(node.clone()) {
             continue;
         }
-        for next in read::card_dependencies(tx, &node)? {
+        for next in waits_on(tx, &node)? {
             if next == card.id {
                 return Ok(Err("depends_on introduces a dependency cycle"));
             }
@@ -1132,32 +1133,16 @@ fn load_valid_premise_replan(
     Ok(Ok(plan))
 }
 
-fn next_unique_card_id(tx: &Transaction<'_>) -> Result<String, StoreError> {
-    loop {
-        let cid = work::issue_id(tx, IdKind::Card)?;
-        let exists = tx
-            .prepare("SELECT 1 FROM cards WHERE id = ?1 LIMIT 1")?
-            .query([&cid])?
-            .next()?
-            .is_some();
-        if !exists {
-            return Ok(cid);
-        }
+/// What a card waits for: its `depends_on` and, for a build, its test card, which
+/// `card_deps` does not list.
+fn waits_on(tx: &Transaction<'_>, card: &str) -> Result<Vec<String>, StoreError> {
+    let mut found = read::card_dependencies(tx, card)?;
+    if let Some(card) =
+        read::get_card(tx, card)?.and_then(|row| crate::manager::codec::card_from_row(&row).ok())
+    {
+        found.extend(crate::manager::rules::dependencies(&card).cloned());
     }
-}
-
-fn next_unique_lineage_id(tx: &Transaction<'_>) -> Result<String, StoreError> {
-    loop {
-        let lid = work::issue_id(tx, IdKind::Lineage)?;
-        let exists = tx
-            .prepare("SELECT 1 FROM lineages WHERE id = ?1 LIMIT 1")?
-            .query([&lid])?
-            .next()?
-            .is_some();
-        if !exists {
-            return Ok(lid);
-        }
-    }
+    Ok(found)
 }
 
 /// Move the cards that waited on a replaced card onto its replacements, all of them: which
@@ -1172,14 +1157,7 @@ fn rewire_dependents(
     let mut before_replacements = HashSet::new();
     let mut stack = replacements.to_vec();
     while let Some(node) = stack.pop() {
-        let mut waits_on = read::card_dependencies(tx, &node)?;
-        // A build also waits for its test card, which `card_deps` does not list.
-        if let Some(card) = read::get_card(tx, &node)?
-            .and_then(|row| crate::manager::codec::card_from_row(&row).ok())
-        {
-            waits_on.extend(crate::manager::rules::dependencies(&card).cloned());
-        }
-        for next in waits_on {
+        for next in waits_on(tx, &node)? {
             if before_replacements.insert(next.clone()) {
                 stack.push(next);
             }
@@ -1264,58 +1242,28 @@ fn materialize_replan_cards(
         existing_id_set.insert(row.id.as_str());
     }
 
-    let mut new_slug_to_idx: HashMap<&str, usize> = HashMap::with_capacity(plan.cards.len());
-    for (idx, pc) in plan.cards.iter().enumerate() {
+    for pc in &plan.cards {
         if pc.slug.trim().is_empty() || pc.title.text.trim().is_empty() {
             return Ok(Err("replacement card requires non-empty slug and title"));
         }
         if existing_slug_to_id.contains_key(pc.slug.as_str()) {
             return Ok(Err("replacement card slug collides with existing card"));
         }
-        if new_slug_to_idx.insert(pc.slug.as_str(), idx).is_some() {
-            return Ok(Err("duplicate replacement card slug"));
-        }
     }
-
-    // Validate replacement dependency references and check for cycles among replacement cards.
-    let mut internal_edges: Vec<Vec<usize>> = Vec::with_capacity(plan.cards.len());
-    for pc in &plan.cards {
-        let mut edges = Vec::new();
-        for dep in &pc.depends_on {
-            if dep == &pc.slug {
-                return Ok(Err("replacement card cannot depend on itself"));
-            }
-            if let Some(&dep_idx) = new_slug_to_idx.get(dep.as_str()) {
-                edges.push(dep_idx);
-            } else if existing_slug_to_id.contains_key(dep.as_str())
-                || existing_id_set.contains(dep.as_str())
-            {
-                // Valid prerequisite among existing non-cancelled cards in this goal.
-            } else {
-                return Ok(Err("replacement card depends_on references unknown card"));
-            }
-        }
-        internal_edges.push(edges);
-    }
-    fn visit(node: usize, edges: &[Vec<usize>], state: &mut [u8]) -> Result<(), &'static str> {
-        state[node] = 1;
-        for &next in &edges[node] {
-            match state[next] {
-                0 => visit(next, edges, state)?,
-                1 => return Err("replacement cards contain a dependency cycle"),
-                _ => {}
-            }
-        }
-        state[node] = 2;
-        Ok(())
-    }
-    let mut visit_state = vec![0u8; plan.cards.len()];
-    for idx in 0..plan.cards.len() {
-        if visit_state[idx] == 0
-            && let Err(reason) = visit(idx, &internal_edges, &mut visit_state)
-        {
-            return Ok(Err(reason));
-        }
+    // A replacement may wait for another card of this goal, named by its slug or its id.
+    let existing = |dep: &str| {
+        existing_slug_to_id
+            .get(dep)
+            .or_else(|| existing_id_set.get(dep))
+            .copied()
+    };
+    if let Err(fault) = plan_cards::check_deps(&plan.cards, |dep| existing(dep).is_some()) {
+        return Ok(Err(match fault {
+            DepsFault::DuplicateSlug => "duplicate replacement card slug",
+            DepsFault::OnItself => "replacement card cannot depend on itself",
+            DepsFault::Unknown => "replacement card depends_on references unknown card",
+            DepsFault::Cycle => "replacement cards contain a dependency cycle",
+        }));
     }
 
     let zone_owns = match crate::phase0::session::resolve_confirmed_zone_owns(
@@ -1328,109 +1276,19 @@ fn materialize_replan_cards(
         Err(reason) => return Ok(Err(reason)),
     };
 
-    let mut issued_ids = Vec::with_capacity(plan.cards.len());
-    let mut new_slug_to_id: HashMap<&str, String> = HashMap::with_capacity(plan.cards.len());
-    for pc in &plan.cards {
-        let cid = next_unique_card_id(tx)?;
-        new_slug_to_id.insert(pc.slug.as_str(), cid.clone());
-        issued_ids.push(cid);
-    }
-
-    struct ReplanCardRow {
-        id: String,
-        lineage_id: String,
-        slug: String,
-        spec: Value,
-        deps: Vec<String>,
-        state: &'static str,
-    }
-
-    let mut lineages_by_zone: HashMap<crate::phase0::session::LineageKey, String> = HashMap::new();
-    let mut card_storage: Vec<ReplanCardRow> = Vec::with_capacity(plan.cards.len());
-    for (pc, cid) in plan.cards.iter().zip(&issued_ids) {
-        let (zone_key, owns_paths) = match pc.zone_id.as_deref() {
-            Some(zone_id) => (
-                crate::phase0::session::LineageKey::Zone(zone_id.to_owned()),
-                zone_owns.get(zone_id).cloned().unwrap_or_default(),
-            ),
-            None => (
-                crate::phase0::session::LineageKey::CardSlug(pc.slug.clone()),
-                Vec::new(),
-            ),
-        };
-        let lid = if let Some(existing) = lineages_by_zone.get(&zone_key) {
-            existing.clone()
-        } else {
-            let id = next_unique_lineage_id(tx)?;
-            work::insert_lineage(tx, &id, &replaced.repo_id, &owns_paths, &[], now)?;
-            lineages_by_zone.insert(zone_key, id.clone());
-            id
-        };
-        let mut deps = Vec::with_capacity(pc.depends_on.len());
-        let mut seen_deps = HashSet::new();
-        for dep in &pc.depends_on {
-            let dep_id = new_slug_to_id
-                .get(dep.as_str())
-                .map(String::as_str)
-                .or_else(|| existing_slug_to_id.get(dep.as_str()).copied())
-                .or_else(|| existing_id_set.get(dep.as_str()).copied())
-                .expect("validated above");
-            if seen_deps.insert(dep_id) {
-                deps.push(dep_id.to_owned());
-            }
-        }
-        let mut card_spec =
-            crate::model::CardSpec::new(&pc.slug, pc.kind, &pc.title.text, &pc.title.text);
-        card_spec.depends_on = deps.clone();
-        card_spec.owns_paths = owns_paths;
-        card_spec.milestone = Some(pc.milestone.as_str().to_owned());
-        let spec = crate::manager::codec::spec_to_value(&card_spec);
-        let initial_state = if deps.is_empty() { "ready" } else { "waiting" };
-        card_storage.push(ReplanCardRow {
-            id: cid.clone(),
-            lineage_id: lid,
-            slug: pc.slug.clone(),
-            spec,
-            deps,
-            state: initial_state,
-        });
-    }
-
-    let new_cards: Vec<work::NewCard<'_>> = plan
+    let issued_ids = plan
         .cards
         .iter()
-        .zip(&card_storage)
-        .map(|(pc, row)| work::NewCard {
-            id: &row.id,
-            goal_id: &replaced.goal_id,
-            repo_id: &replaced.repo_id,
-            lineage_id: &row.lineage_id,
-            slug: &row.slug,
-            kind: crate::model::kind_str(pc.kind),
-            spec: &row.spec,
-            depends_on: &row.deps,
-            state: row.state,
-            acceptance_ref: None,
-            acceptance_hashes: &[],
-            hold_reason: None,
-            hold_kind: None,
-            created_at: Some(now),
-        })
-        .collect();
-    work::insert_cards(tx, &new_cards, now)?;
-    for (pc, cid) in plan.cards.iter().zip(&issued_ids) {
-        tx.execute(
-            "UPDATE cards SET milestone = ?1, zone_id = ?2, playbook = ?3, arena = ?4 \
-             WHERE id = ?5",
-            (
-                pc.milestone.as_str(),
-                pc.zone_id.as_deref(),
-                pc.playbook.as_str(),
-                i64::from(pc.arena),
-                cid,
-            ),
-        )?;
-    }
+        .map(|_| plan_cards::new_card_id(tx))
+        .collect::<Result<Vec<_>, _>>()?;
+    let place = plan_cards::Place {
+        goal_id: &replaced.goal_id,
+        repo_id: &replaced.repo_id,
+        held: false,
+        zone_owns: &zone_owns,
+    };
+    plan_cards::insert(tx, &place, &plan.cards, &issued_ids, existing, now)?;
+    plan_cards::mark(tx, &plan.cards, &issued_ids)?;
     Ok(Ok(issued_ids))
 }
 
@@ -1705,11 +1563,10 @@ mod tests {
         assert_eq!(card.state, "held");
     }
 
-    /// A build waits for its test card without naming it in `depends_on`.
-    #[test]
-    fn a_replan_that_waits_on_a_build_whose_test_waits_on_the_replaced_card_is_refused() {
-        let (_dir, mut conn) = setup_held_db();
-        orch_store::write(&mut conn, |tx| {
+    /// Tests that wait on the held card, and a build that waits for those tests without
+    /// naming them in `depends_on`.
+    fn insert_test_and_build(conn: &mut Connection) {
+        orch_store::write(conn, |tx| {
             work::insert_lineage(tx, "L8", "R1", &[], &[], NOW - 40.0)?;
             let mut test = crate::model::CardSpec::new(
                 "old-tests",
@@ -1763,11 +1620,28 @@ mod tests {
             Ok(())
         })
         .unwrap();
+    }
+
+    /// A build waits for its test card without naming it in `depends_on`.
+    #[test]
+    fn a_replan_that_waits_on_a_build_whose_test_waits_on_the_replaced_card_is_refused() {
+        let (_dir, mut conn) = setup_held_db();
+        insert_test_and_build(&mut conn);
         attach_two_card_replan(&mut conn, &["old-build"]);
         assert!(matches!(
             accept_replan(&mut conn, "C00014", NOW),
             Err(HoldActionError::Invalid(_))
         ));
+    }
+
+    #[test]
+    fn edit_card_refuses_a_wait_on_a_build_whose_test_waits_on_it() {
+        let (_dir, mut conn) = setup_held_db();
+        insert_test_and_build(&mut conn);
+        let edited = edit_card(&mut conn, "C00014", r#"{"depends_on":["old-build"]}"#, NOW);
+        assert!(matches!(edited, Err(HoldActionError::Invalid(_))));
+        let card = read::get_card(&conn, "C00014").unwrap().unwrap();
+        assert_eq!(card.state, "held");
     }
 
     #[test]
