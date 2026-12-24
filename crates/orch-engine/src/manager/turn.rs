@@ -1,6 +1,7 @@
 //! One managed subscription turn. The executable supplies adapter implementations.
 //! Worker threads receive neither a database handle nor a credential value.
 
+pub mod deadline;
 mod events;
 mod process;
 mod seat;
@@ -313,8 +314,6 @@ impl<A: WorkerAdapter, G> Subscription<A, G> {
             return Err(Failure::Infra(Drift));
         }
         input.push('\n');
-        let mut cmd = run.command(&launch);
-        cmd.args(&launch.argv[1..]);
         let mut stream = events::Stream::new(role, req.timeout);
         let seen = Cell::new(false);
         let result = run.supervise(&launch, google, || {
@@ -322,10 +321,14 @@ impl<A: WorkerAdapter, G> Subscription<A, G> {
             // handoff. Once spawned, drain this turn under its own deadline
             // unless the supervisor ends the group it entered.
             stop(&run.paths)?;
+            let left = req.timeout.saturating_sub(started.elapsed());
+            let mut cmd = run.command(&launch);
+            cmd.args(&launch.argv[1..]);
+            let mut cmd = deadline::wrap(cmd, left).map_err(|_| Transient)?;
             Ok(process::run(
                 &mut cmd,
                 input.as_bytes(),
-                req.timeout.saturating_sub(started.elapsed()),
+                left,
                 |pid| {
                     let entered = self.enter.as_ref().and_then(|enter| enter(pid));
                     let observed = if role == Role::R1 {
