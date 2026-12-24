@@ -30,7 +30,7 @@ use crate::model::{Card, CardKind, CardState, HoldKind, Size, kind_str};
 use crate::pystr::py_prefix;
 use crate::redact::redact;
 use crate::router::{self, Offering};
-use crate::{acceptance, cards, intake, sizing};
+use crate::{acceptance, intake, sizing};
 
 pub(super) const INFRA_LIMIT: u32 = 5;
 
@@ -280,10 +280,6 @@ impl Engine<'_> {
         bind: &mut impl FnMut(&Offering) -> bool,
     ) -> Result<Scheduled> {
         let c = &cards[index];
-        if cards::placement_problem(&c.spec, cards::WORKER_RUNNERS).is_some() {
-            self.hold(c, HoldKind::CardProblem, "no supported worker placement")?;
-            return Ok(Scheduled::Held);
-        }
         let pins = if c.spec.kind == CardKind::Build {
             match self.pins(c, cards) {
                 Ok(Some((_, own))) => vec![own],

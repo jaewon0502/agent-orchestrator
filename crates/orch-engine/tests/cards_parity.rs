@@ -15,6 +15,10 @@
 //! through, the entry is in `FLAG_DEPARTURES` with the engine's refusal; everything else is
 //! still compared with the reference.
 //!
+//! The reference refuses cards that read outside input and SE2 cards because it has no
+//! container runner. The engine runs them like the others (the isolation decision of
+//! 2026-12-09, DESIGN §6.1), so it has neither the runner classes nor `no_runner_for_card`.
+//!
 //! A missing `python3` or an unimportable reference fails the test with the reason: it never
 //! skips.
 
@@ -24,11 +28,11 @@ use std::sync::LazyLock;
 
 use orch_engine::cards::{self as c, Code, FlagRefusal, IntakeError, Why};
 use orch_engine::criteria::Refused;
-use orch_engine::model::{CardKind, CardSpec, Effect, Runner, kind_str};
+use orch_engine::model::{CardSpec, kind_str};
 use serde_json::{Value, json};
 
 mod cards_ko;
-use cards_ko::{flag_ko, ko, path_ko, placement_ko};
+use cards_ko::{flag_ko, ko, path_ko};
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -273,30 +277,10 @@ fn path_problems_match_python() {
 }
 
 #[test]
-fn placements_match_python() {
-    for case in arr(&REFERENCE["placements"]) {
-        let mut spec = CardSpec::new("a", CardKind::Build, "t", "i");
-        spec.effect_request = Effect::parse(s(&case["effect"])).expect("effect");
-        spec.untrusted_inputs = case["untrusted"].as_bool().expect("bool");
-        let runners: Vec<Runner> = strings(&case["runners"])
-            .iter()
-            .map(|r| {
-                *Runner::ALL
-                    .iter()
-                    .find(|x| x.as_str() == r)
-                    .expect("runner")
-            })
-            .collect();
-        assert_eq!(c::runner_for(&spec).as_str(), s(&case["need"]), "{case}");
-        let got = c::placement_problem(&spec, &runners).map(|p| placement_ko(&p));
-        assert_eq!(got.as_deref(), case["out"].as_str(), "{case}");
-    }
-}
-
-#[test]
 fn constants_match_python() {
     let k = &REFERENCE["constants"];
     let mut codes: Vec<&str> = Code::ALL.iter().map(|c| c.as_str()).collect();
+    codes.push("no_runner_for_card");
     codes.sort_unstable();
     assert_eq!(json!(codes), k["codes"]);
     let prefixes: serde_json::Map<String, Value> = c::RUNNER_PREFIXES
@@ -316,6 +300,4 @@ fn constants_match_python() {
         c::PATH_MAX_CHARS
     ]);
     assert_eq!(limits, k["limits"]);
-    let workers: Vec<&str> = c::WORKER_RUNNERS.iter().map(|r| r.as_str()).collect();
-    assert_eq!(json!(workers), k["worker_runners"]);
 }

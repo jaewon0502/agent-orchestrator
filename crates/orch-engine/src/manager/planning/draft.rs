@@ -775,6 +775,7 @@ struct CardDraft {
     end_to_end: bool,
     size: String,
     context_files: Vec<String>,
+    untrusted_inputs: bool,
 }
 
 #[derive(Deserialize)]
@@ -804,6 +805,7 @@ pub(super) fn cards_schema() -> String {
             "end_to_end": {"type": "boolean"},
             "size": choice(&["trivial", "small", "standard", "large"]),
             "context_files": list(text()),
+            "untrusted_inputs": {"type": "boolean"},
         }))),
     }))
     .to_string()
@@ -828,6 +830,7 @@ pub(super) fn cards(answer: &str) -> Result<Result<Vec<CardSpec>, Vec<IntakeErro
                 "owns_paths": c.owns_paths,
                 "size_planned": c.size,
                 "context_files": c.context_files,
+                "untrusted_inputs": c.untrusted_inputs,
                 "end_to_end": c.end_to_end,
             });
             if let Some(t) = &c.tests {

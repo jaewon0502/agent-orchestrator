@@ -1573,7 +1573,7 @@ fn assemble_session(
 /// What a goal of Screen 0 allows its cards, as a goal made any other way
 /// ([`crate::model::Goal::new`]). With an empty list intake refuses every card that writes.
 fn default_effects() -> Vec<String> {
-    [Effect::Se0, Effect::Se1]
+    [Effect::Se0, Effect::Se1, Effect::Se2]
         .iter()
         .map(|e| e.as_str().to_owned())
         .collect()

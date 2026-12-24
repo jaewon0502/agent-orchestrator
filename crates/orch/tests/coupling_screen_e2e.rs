@@ -173,7 +173,7 @@ fn cards(side: bool) -> String {
             "slug": slug, "kind": kind, "title": slug, "instructions": does,
             "milestone": milestone, "depends_on": after, "owns_paths": [owns],
             "tests": {"card": test, "paths": [file], "test_ids": [format!("{file}::test_it")]},
-            "end_to_end": slug == "whole-test", "size": "small", "context_files": [],
+            "end_to_end": slug == "whole-test", "size": "small", "context_files": [], "untrusted_inputs": false,
         })
     };
     let mut cards = vec![

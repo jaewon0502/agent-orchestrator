@@ -15,13 +15,10 @@ use orch_contract::ids::{Kind, parse_id};
 use regex::Regex;
 use std::sync::LazyLock;
 
-use crate::cards::{
-    Code, IntakeError, MAX_CARDS, WORKER_RUNNERS, Why, duplicate_slugs, norm_glob,
-    placement_problem, runner_for, validate_spec,
-};
+use crate::cards::{Code, IntakeError, MAX_CARDS, Why, duplicate_slugs, norm_glob, validate_spec};
 use crate::criteria::strip_params;
 use crate::model::{
-    Acceptance, Card, CardKind, CardSpec, CardState, Effect, Goal, GoalState, Runner, Size,
+    Acceptance, Card, CardKind, CardSpec, CardState, Effect, Goal, GoalState, Size,
 };
 use crate::protected::{
     self as prot, CONTROL, CONTROL_GLOBS, glob_covers, glob_match, globs_may_overlap, is_literal,
@@ -69,9 +66,6 @@ pub struct AcceptedCard {
     pub held_lineages: Vec<String>,
     /// Other lineages the card overlapped but did not join (it joined the oldest).
     pub also_overlapped: Vec<String>,
-    /// The card needs an R2 worker (`runner_for`). Never true before P1c: intake refuses
-    /// such cards (DN-05).
-    pub needs_r2: bool,
     pub notes: Vec<Note>,
 }
 
@@ -87,16 +81,6 @@ impl IntakeResult {
     #[must_use]
     pub fn ok(&self) -> bool {
         self.errors.is_empty()
-    }
-
-    /// Card ids that need R2 placement; empty before P1c.
-    #[must_use]
-    pub fn untrusted(&self) -> Vec<&str> {
-        self.cards
-            .iter()
-            .filter(|a| a.needs_r2)
-            .map(|a| a.card.id.as_str())
-            .collect()
     }
 
     fn refused(errors: Vec<IntakeError>) -> Self {
@@ -1047,9 +1031,6 @@ pub fn intake(
             err(&mut errors, Code::Se4, slug, Why::Se4);
         } else if eff == Effect::Se3 {
             err(&mut errors, Code::Se3, slug, Why::Se3);
-        } else if let Some(p) = placement_problem(s, WORKER_RUNNERS) {
-            // An SE2 card waits for R2 placement whatever the goal allows.
-            err(&mut errors, Code::Placement, slug, Why::Placement(p));
         } else if eff.rank() > ceiling {
             err(&mut errors, Code::Effect, slug, Why::EffectAboveGoal(eff));
         }
@@ -1220,7 +1201,6 @@ fn accept(
             blocked_by_hold: !held.is_empty(),
             held_lineages: held_ids,
             also_overlapped: others.iter().map(|o| lid(o)).collect(),
-            needs_r2: runner_for(s) == Runner::R2,
             notes: card_notes,
         });
     }

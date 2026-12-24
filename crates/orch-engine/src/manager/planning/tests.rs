@@ -49,7 +49,7 @@ fn card(slug: &str, kind: &str, milestone: &str, test: &str, end: bool) -> serde
         "depends_on": if kind == "build" { vec![test] } else { vec![] },
         "owns_paths": if kind == "build" { vec![format!("src/notes/{slug}.py")] } else { vec![file.clone()] },
         "tests": {"card": test, "paths": [file], "test_ids": [format!("{file}::test_it")]},
-        "end_to_end": end, "size": "small", "context_files": [],
+        "end_to_end": end, "size": "small", "context_files": [], "untrusted_inputs": false,
     })
 }
 
@@ -1540,6 +1540,29 @@ fn what_intake_notices_about_accepted_cards_is_in_the_log() -> Test {
         .map_err(|e| format!("{e:?}"))?;
     let joined = noted(&room.db, "card_added", "$.notes")?;
     assert_eq!(joined, [r#"[{"joined_oldest":["L901",["L902"]]}]"#]);
+    Ok(())
+}
+
+#[test]
+fn a_card_that_reads_outside_text_runs_like_the_others() -> Test {
+    let mut room = Room::new(ApprovalMode::ReviewImportant)?;
+    let mut plan: serde_json::Value = serde_json::from_str(&cards())?;
+    plan["cards"][1]["untrusted_inputs"] = json!(true);
+    let script = Script::new(&[NO_QUESTIONS, &design("Notes"), &plan.to_string()]);
+    run_until_settled(&room, &script);
+    room.confirm();
+    run_until_settled(&room, &script);
+    assert_eq!(room.phase(), GoalPhase::Launching);
+    session::launch_goal(&mut room.db, &room.goal, LaunchMode::Now, 11.0)
+        .map_err(|e| format!("{e:?}"))?;
+    let marked: Vec<String> = read::list_cards(&room.db, read::CardFilter::default())?
+        .into_iter()
+        .filter(|c| c.spec["untrusted_inputs"] == json!(true))
+        .map(|c| c.slug)
+        .collect();
+    assert_eq!(marked, ["add"]);
+    let goal = read::get_goal(&room.db, &room.goal)?.expect("the goal");
+    assert_eq!(goal.allowed_effects, ["SE0", "SE1", "SE2"]);
     Ok(())
 }
 

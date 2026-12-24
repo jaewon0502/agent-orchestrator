@@ -75,6 +75,8 @@ or depends on it. A build card of M3, such as one for the README, has a test car
 - Every card has its milestone. Put at least one test and one build card in M1.
 - \"instructions\" say all the agent needs: the behavior, names and formats that other cards rely \
 on, and what is out of scope. Never put passwords or keys in them.
+- \"untrusted_inputs\" is true for a card whose agent reads web pages, data from outside the \
+repository or the text of someone else's issue, and false for every other card.
 - A slug has lower case letters, digits and hyphens. Dependencies have no cycle. Prefer few cards \
 that each finish something.
 ";

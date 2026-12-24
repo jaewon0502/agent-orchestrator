@@ -2,7 +2,7 @@
 //! card parity tests. Each test uses part of it.
 #![allow(dead_code)]
 
-use orch_engine::cards::{self as c, FlagRefusal, PathProblem, Placement, TextProblem, Why};
+use orch_engine::cards::{self as c, FlagRefusal, PathProblem, TextProblem, Why};
 use orch_engine::criteria::Refused;
 use orch_engine::model::{CardKind, kind_str};
 
@@ -315,7 +315,6 @@ pub fn ko(why: &Why) -> String {
                 .to_owned()
         }
         Why::Se3 => "SE3(병합·push)는 작업자 카드가 아니라 관리 프로그램이 합니다".to_owned(),
-        Why::Placement(p) => placement_ko(p),
         Why::EffectAboveGoal(e) => {
             format!(
                 "effect_request {}가 목표의 허가 범위를 넘습니다",
@@ -323,17 +322,4 @@ pub fn ko(why: &Why) -> String {
             )
         }
     }
-}
-
-pub fn placement_ko(p: &Placement) -> String {
-    let need = p.need.as_str();
-    let what = if p.untrusted_inputs {
-        "외부 입력을 읽는 카드(untrusted_inputs)".to_owned()
-    } else {
-        format!("{} 카드", p.effect.as_str())
-    };
-    format!(
-        "{what}는 {need} 이상 작업자에서만 돌 수 있는데 {need} 작업자 배치는 P1c부터 있습니다(§6.1). \
-         지금은 받지 않으니 외부 입력이나 네트워크 없이 할 수 있게 나누세요"
-    )
 }

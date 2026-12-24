@@ -25,7 +25,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 
 use crate::criteria::{self, Refused};
-use crate::model::{Acceptance, CardKind, CardSpec, DoneCriterion, Effect, Expect, Runner, Size};
+use crate::model::{Acceptance, CardKind, CardSpec, DoneCriterion, Effect, Expect, Size};
 use crate::pyjson::{self, Json, JsonError};
 use crate::pystr::py_strip;
 use crate::{casefold, redact};
@@ -40,10 +40,6 @@ pub const LIST_MAX: usize = 64;
 pub const ARGV_MAX: usize = 64;
 pub const ARG_MAX_CHARS: usize = 1000;
 pub const PATH_MAX_CHARS: usize = 400;
-
-/// Worker runner classes the manager can place a card in now (§7.1). P1a-DEFAULT (owner
-/// decision 2026-12-07, DN-05): the Mac R1 only; R2 worker placement comes with P1c.
-pub const WORKER_RUNNERS: &[Runner] = &[Runner::R1];
 
 /// Python's `re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")`: `$` also matches before a
 /// final newline.
@@ -121,13 +117,12 @@ pub enum Code {
     Effect,
     Se3,
     Se4,
-    Placement,
     ContextMissing,
     NewStdlib,
 }
 
 impl Code {
-    pub const ALL: [Self; 46] = [
+    pub const ALL: [Self; 45] = [
         Self::Json,
         Self::Shape,
         Self::EmptyFile,
@@ -171,7 +166,6 @@ impl Code {
         Self::Effect,
         Self::Se3,
         Self::Se4,
-        Self::Placement,
         Self::ContextMissing,
         Self::NewStdlib,
     ];
@@ -222,7 +216,6 @@ impl Code {
             Self::Effect => "effect_not_allowed",
             Self::Se3 => "effect_se3",
             Self::Se4 => "effect_se4",
-            Self::Placement => "no_runner_for_card",
             Self::ContextMissing => "context_missing",
             Self::NewStdlib => "new_stdlib_module",
         }
@@ -413,7 +406,6 @@ pub enum Why {
     EndToEndDuplicate(Vec<String>),
     Se4,
     Se3,
-    Placement(Placement),
     /// The effect is above the goal's permission.
     EffectAboveGoal(Effect),
 }
@@ -432,40 +424,6 @@ fn ie(code: Code, slug: Option<&str>, why: Why) -> IntakeError {
         slug: slug.map(str::to_owned),
         why,
     }
-}
-
-// ---------------------------------------------------------------------------
-// Runner class (§6.1, §7.1)
-
-/// The lowest runner class a worker card may run in: R2 for `untrusted_inputs` and for
-/// SE2 and above; R1 otherwise (SE0 worker cards run in R1 like SE1).
-#[must_use]
-pub fn runner_for(spec: &CardSpec) -> Runner {
-    if spec.untrusted_inputs || spec.effect_request.rank() >= Effect::Se2.rank() {
-        Runner::R2
-    } else {
-        Runner::R1
-    }
-}
-
-/// Why no worker runner the manager has can take the card (DN-05).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Placement {
-    pub need: Runner,
-    pub effect: Effect,
-    pub untrusted_inputs: bool,
-}
-
-/// `None` when one of `runners` can take the card. Intake refuses a card that has a
-/// [`Placement`]; the scheduler holds one stored before this rule.
-#[must_use]
-pub fn placement_problem(spec: &CardSpec, runners: &[Runner]) -> Option<Placement> {
-    let need = runner_for(spec);
-    (!runners.contains(&need)).then_some(Placement {
-        need,
-        effect: spec.effect_request,
-        untrusted_inputs: spec.untrusted_inputs,
-    })
 }
 
 // ---------------------------------------------------------------------------
