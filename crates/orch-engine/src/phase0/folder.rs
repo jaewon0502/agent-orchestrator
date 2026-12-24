@@ -890,6 +890,23 @@ pub(crate) fn make_repository(dir: &Path, home: Option<&Path>) -> bool {
     made
 }
 
+/// Make the folder `dir` a repository without a commit, whose files stay as they are and
+/// untracked. `false` when git failed.
+pub(crate) fn begin_repository(dir: &Path, branch: &str) -> bool {
+    let args = ["init", "-q", "--template=", "-b", branch];
+    git::run(
+        dir,
+        &args,
+        Opts {
+            limits: git::PLUMBING,
+            read_only: false,
+            config: &[],
+            env: SCREEN0_ENV,
+        },
+    )
+    .is_some()
+}
+
 /// Make a new empty folder in the plain folder `dir` for the project (§25.1 `subdir`).
 ///
 /// # Errors

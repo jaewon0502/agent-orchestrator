@@ -214,6 +214,14 @@ pub fn preview_commit_count(req: &LandingRequest<'_>) -> Option<u64> {
     }
 }
 
+/// How many commits the first landing brings to a folder that is no repository yet.
+#[must_use]
+pub fn first_commit_count(canonical: &Path) -> Option<u64> {
+    let canonical = validate_owned_dir(canonical).ok()?;
+    let head = rev_parse_commit(&canonical, "refs/heads/main")?;
+    rev_count(&canonical, &[&head])
+}
+
 /// How far [`diverged_commit_count`] walks back from a source tip canonical lacks: the tip's
 /// newest ancestors, one window after another until the count is exact. It gives up past the
 /// last one.

@@ -6,7 +6,7 @@ use std::sync::Mutex;
 use orch_contract::ids::Kind;
 use orch_contract::{
     ActionKind, ActionParams, ActionRequest, ActionResponse, ActionResult, ActionStatus,
-    AnswerChoice, Expect, FolderInfo, Milestone, TargetRef, TodoKind, UxEventBody,
+    AnswerChoice, Expect, FolderInfo, LandingTarget, Milestone, TodoKind,
 };
 
 use super::*;
@@ -1307,6 +1307,44 @@ fn a_cancelled_preparation_keeps_the_main_another_goal_uses() -> Test {
 }
 
 #[test]
+fn a_result_lands_in_a_folder_that_filled_up_without_touching_its_files() -> Test {
+    for target in [LandingTarget::Branch, LandingTarget::Main] {
+        let mut room = Room::new(ApprovalMode::ReviewImportant)?;
+        let script = Script::new(&[NO_QUESTIONS, &design("Notes"), &cards()]);
+        run_until_settled(&room, &script);
+        let source = room.source()?;
+        fs::write(source.join("todo.txt"), "mine\n")?;
+        room.confirm();
+        run_until_settled(&room, &script);
+        let prepare = room.goal().session.prepare.ok_or("no preparation")?;
+        let why = prepare.failed_detail.ok_or("the person is not told")?;
+        assert_eq!(why.key, MessageKey::PrepareDetailFolderNotEmpty);
+        assert_eq!(fs::read_dir(&source)?.count(), 1);
+
+        room.db.execute(
+            "UPDATE goals SET phase = 'briefing' WHERE id = ?1",
+            [&room.goal],
+        )?;
+        let board = Board::new();
+        let goal_id = room.goal.clone();
+        let land = ActionParams::LandingApply { goal_id, target };
+        let asked = room.send(&board, "l-1", None, land);
+        let challenge_id = asked.challenge.ok_or("no confirmation")?.challenge_id;
+        // Nothing is made before the person confirms.
+        assert_eq!(fs::read_dir(&source)?.count(), 1);
+        let done = room.send(&board, "l-2", None, ActionParams::Confirm { challenge_id });
+        assert_eq!(done.status, ActionStatus::Done);
+        // With files of the person's own there, main gets a branch as well.
+        let branch = format!("orch/{}", room.goal);
+        assert!(crate::phase0::folder::has_branch(&source, &branch));
+        assert!(!crate::phase0::folder::has_branch(&source, "main"));
+        assert_eq!(fs::read_to_string(source.join("todo.txt"))?, "mine\n");
+        assert_eq!(fs::read_dir(&source)?.count(), 2, "only .git is new");
+    }
+    Ok(())
+}
+
+#[test]
 fn a_cancelled_goal_ends_its_call_and_drops_the_answer() -> Test {
     let mut room = Room::new(ApprovalMode::ReviewImportant)?;
     let script = Script {
@@ -2121,13 +2159,22 @@ impl Room {
 
     /// Answer the goal's `row`.
     fn answer(&mut self, id: &str, row: TodoKind, params: ActionParams) -> ActionResponse {
-        let board = Board::new();
+        self.send(&Board::new(), id, Some(row), params)
+    }
+
+    fn send(
+        &mut self,
+        board: &Board,
+        id: &str,
+        row: Option<TodoKind>,
+        params: ActionParams,
+    ) -> ActionResponse {
         let facts = EngineFacts::new("run", 1.0);
         let now = self.clock.now();
         let req = ActionRequest {
             request_id: id.into(),
             action: params.action(),
-            item_id: Some(format!("{}:{}", row.as_str(), self.goal)),
+            item_id: row.map(|row| format!("{}:{}", row.as_str(), self.goal)),
             target: orch_contract::TargetRef::new(orch_contract::ids::Kind::Goal, &self.goal).ok(),
             params,
             expect: Expect {

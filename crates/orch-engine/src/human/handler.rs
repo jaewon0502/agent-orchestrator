@@ -65,8 +65,10 @@ use crate::hold_actions::{
     workspace_kv_key,
 };
 use crate::manager::apply::ApplyFailure;
-use crate::manager::finish::{self, End, Start};
-use crate::manager::landing::{LandingError, preview_commit_count as preview_landing_commit_count};
+use crate::manager::landing::{
+    FallbackReason, LandingError, LandingOutcome, LandingRequest, first_commit_count,
+    land as run_landing, preview_commit_count as preview_landing_commit_count,
+};
 use crate::manager::undo::{
     RevertCheckScope, UndoError, UndoGoalOutcome, UndoGoalPlan, UndoLastOutcome, UndoLastPlan,
     load_configured_undo_checks, plan_undo_goal, plan_undo_last_merge, prepare_undo_goal,
@@ -80,8 +82,8 @@ use crate::phase0::detect::{
     DetectInputs, build_detect_report, detect_platform, detect_terminal, valid_detect_report,
 };
 use crate::phase0::folder::{
-    FolderGuard, dirty_files, has_branch, inspect as inspect_folder, make_repository,
-    make_subfolder,
+    FolderGuard, begin_repository, dirty_files, has_branch, inspect as inspect_folder,
+    make_repository, make_subfolder,
 };
 use crate::phase0::proof::{
     ProofSelector, ProofTextError, load_bundle as load_proof_bundle, load_proof_text,
@@ -1855,10 +1857,34 @@ impl Board {
         let start = Start::of(conn, goal_id, &self.folder_guard)
             .map_err(drop)?
             .ok_or(())?;
-        let Some(commits) =
-            preview_landing_commit_count(&start.request(target, &self.folder_guard))
-                .map(|n| i64::try_from(n).unwrap_or(i64::MAX))
-        else {
+        let repo = orch_store::work::get_repo(conn, &goal.repo_id)
+            .map_err(drop)?
+            .ok_or(())?;
+        let existing_landings = orch_store::v4::list_landings(conn, goal_id).map_err(drop)?;
+        let branch_ref = format!("orch/{goal_id}");
+        let last_landed_branch_sha = existing_landings
+            .iter()
+            .rev()
+            .find(|row| {
+                matches!(row.state.as_str(), "landed" | "reverted")
+                    && row.branch == branch_ref
+                    && row.sha.is_some()
+            })
+            .and_then(|row| row.sha.as_deref());
+        let count = if self.filled_up(conn, &repo)? {
+            first_commit_count(Path::new(&repo.canonical_path))
+        } else {
+            preview_landing_commit_count(&LandingRequest {
+                goal_id,
+                canonical_repo: Path::new(&repo.canonical_path),
+                source_repo: Path::new(&repo.source_path),
+                default_branch: &repo.default_branch,
+                target,
+                last_landed_branch_sha,
+                guard: &self.folder_guard,
+            })
+        };
+        let Some(commits) = count.map(|n| i64::try_from(n).unwrap_or(i64::MAX)) else {
             return Ok(None);
         };
         let mut args = BTreeMap::new();
@@ -1888,6 +1914,19 @@ impl Board {
         }
     }
 
+    /// Whether `repo` is a folder that was empty at the start and filled up before the Seed was
+    /// put there (§25.3 step 6). It is still no repository: landing makes it one.
+    fn filled_up(&self, conn: &Connection, repo: &orch_store::work::RepoRow) -> Result<bool, ()> {
+        let began_empty = orch_store::v4::get_repo_profile(conn, &repo.id)
+            .map_err(drop)?
+            .is_some_and(|p| p.source_kind == FolderKind::Empty.as_str());
+        Ok(began_empty
+            && matches!(
+                inspect_folder(&repo.source_path, &self.folder_guard).kind,
+                FolderKind::Empty | FolderKind::Plain
+            ))
+    }
+
     fn landing_apply_action(
         &self,
         conn: &mut Connection,
@@ -1907,11 +1946,90 @@ impl Board {
         let rejected = |code: ErrorCode, key| {
             crate::control::rejected(req.request_id.clone(), code.as_str(), key)
         };
-        let response = match end {
-            End::Landed => crate::control::done(req.request_id.clone()),
-            End::Refused(LandingError::UnsupportedTarget) => refused(req),
-            End::Refused(LandingError::InvalidGoalId | LandingError::InvalidDefaultBranch) => {
-                rejected(ErrorCode::BadRequest, MessageKey::ErrorBadRequest)
+        let existing_landings = orch_store::v4::list_landings(conn, goal_id).map_err(drop)?;
+        let branch_ref = format!("orch/{goal_id}");
+        let last_landed_branch_sha = existing_landings
+            .iter()
+            .rev()
+            .find(|row| {
+                matches!(row.state.as_str(), "landed" | "reverted")
+                    && row.branch == branch_ref
+                    && row.sha.is_some()
+            })
+            .and_then(|row| row.sha.as_deref());
+        let outcome = if self.filled_up(conn, &repo)?
+            && !begin_repository(Path::new(&repo.source_path), &repo.default_branch)
+        {
+            Err(LandingError::GitFailed("git init of the folder failed"))
+        } else {
+            run_landing(&LandingRequest {
+                goal_id,
+                canonical_repo: Path::new(&repo.canonical_path),
+                source_repo: Path::new(&repo.source_path),
+                default_branch: &repo.default_branch,
+                target,
+                last_landed_branch_sha,
+                guard: &self.folder_guard,
+            })
+        };
+        match outcome {
+            Ok(LandingOutcome::Landed { ref_name, sha, .. }) => {
+                let landing_seq = orch_store::write(conn, |tx| {
+                    orch_store::v4::insert_landing(
+                        tx,
+                        &orch_store::v4::NewLanding {
+                            goal_id,
+                            repo_id: &goal.repo_id,
+                            target: target.as_str(),
+                            branch: &ref_name,
+                            remote: None,
+                            sha: Some(&sha),
+                            state: "landed",
+                            undo_of_merge_id: None,
+                            now,
+                        },
+                    )?;
+                    orch_store::v4::set_goal_phase(tx, goal_id, "landed", now)?;
+                    let count: i64 = tx.query_row(
+                        "SELECT COUNT(*) FROM landings WHERE goal_id = ?1",
+                        [goal_id],
+                        |r| r.get(0),
+                    )?;
+                    Ok(count)
+                })
+                .map_err(drop)?;
+                let banner_msg = match target {
+                    LandingTarget::Main => MessageRef {
+                        key: MessageKey::BriefLandingDoneMain,
+                        args: BTreeMap::new(),
+                        text_args: BTreeMap::from([(
+                            "branch".to_owned(),
+                            DisplayText::new(&ref_name, TextOrigin::Engine),
+                        )]),
+                    },
+                    _ => MessageRef {
+                        key: MessageKey::BriefLandingDoneBranch,
+                        args: BTreeMap::from([("ref".to_owned(), Scalar::Str(ref_name))]),
+                        text_args: BTreeMap::new(),
+                    },
+                };
+                let events = vec![
+                    UxEventBody::Landing {
+                        goal_id: goal_id.to_owned(),
+                        landing_seq,
+                        target,
+                        state: LandingStateKind::Landed,
+                    },
+                    UxEventBody::Banner {
+                        banner: Banner {
+                            banner_id: format!("landing:{goal_id}"),
+                            kind: "landing".to_owned(),
+                            message: banner_msg,
+                            expires_at: None,
+                        },
+                    },
+                ];
+                Ok((crate::control::done(req.request_id.clone()), events))
             }
             End::BranchMoved
             | End::Refused(LandingError::InvalidRepository(_) | LandingError::GitFailed(_)) => {

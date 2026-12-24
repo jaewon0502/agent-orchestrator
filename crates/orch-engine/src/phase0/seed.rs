@@ -8,12 +8,13 @@
 //! alternates, or `git worktree`). Every git here runs through [`super::git::run`], with a
 //! deadline and a stdout cap.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
 use orch_contract::{
-    ArtifactForm, Blueprint, DisplayText, FolderKind, PrepareProgress, PrepareStep, SkeletonKind,
-    StepStatus, TextOrigin,
+    ArtifactForm, Blueprint, DisplayText, FolderKind, MessageKey, MessageRef, PrepareProgress,
+    PrepareStep, SkeletonKind, StepStatus, TextOrigin,
 };
 use orch_store::v4::{self, RepoProfileRow};
 use orch_store::{Connection, StoreError};
@@ -150,8 +151,23 @@ where
     {
         return Err(SeedError::GitFailed("git init bare canonical failed"));
     }
-    if req.source_kind == FolderKind::Git {
-        import_source(
+    // A folder that became a repository only when a result landed in it as a branch
+    // ([`folder::begin_repository`]) has no default branch yet: canonical main is its state.
+    if req.source_kind == FolderKind::Git
+        && (rev_parse_commit(req.canonical_repo, "refs/heads/main").is_none()
+            || folder::has_branch(req.source_repo, req.default_branch))
+    {
+        let source_str = req
+            .source_repo
+            .to_str()
+            .ok_or(SeedError::Invalid("source_repo path is not valid UTF-8"))?;
+        if !folder::repository_still_allowed(req.source_repo, req.guard) {
+            return Err(SeedError::Invalid(
+                "source_repo no longer passes the Screen 0 repository checks",
+            ));
+        }
+        let src_ref = format!("refs/heads/{}", req.default_branch);
+        if run_git(
             req.canonical_repo,
             req.source_repo,
             req.default_branch,
@@ -329,7 +345,9 @@ where
     orch_store::write(conn, |tx| v4::upsert_repo_profile(tx, &profile_row))?;
     set_step(&mut steps, PrepareStep::SeedCommit, StepStatus::Ok);
 
-    // 6. Land into empty source folder only if it is STILL empty (DESIGN.md §25.3 step 6).
+    // 6. Land into empty source folder only if it is STILL empty (DESIGN.md §25.3 step 6). One
+    //    that filled up meanwhile is left as it is, and the person is told: landing goes there.
+    let mut not_empty = None;
     let landed_empty_folder = if req.source_kind == FolderKind::Empty {
         if dir_is_empty(req.source_repo)? {
             set_step(&mut steps, PrepareStep::FolderLand, StepStatus::Running);
@@ -372,6 +390,11 @@ where
             true
         } else {
             set_step(&mut steps, PrepareStep::FolderLand, StepStatus::Skipped);
+            not_empty = Some(MessageRef {
+                key: MessageKey::PrepareDetailFolderNotEmpty,
+                args: BTreeMap::new(),
+                text_args: BTreeMap::new(),
+            });
             false
         }
     } else {
@@ -385,7 +408,7 @@ where
         landed_empty_folder,
         progress: PrepareProgress {
             steps,
-            failed_detail: None,
+            failed_detail: not_empty,
             log_tail: Vec::new(),
             skipped_detail: None,
         },
@@ -938,6 +961,37 @@ mod tests {
         let stored = v4::get_repo_profile(&conn, "R1").unwrap().unwrap();
         assert_eq!(stored.hash, out.profile_hash);
         assert_eq!(stored.languages, vec!["python"]);
+    }
+
+    #[test]
+    fn a_folder_that_filled_up_is_left_alone_and_named() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("project");
+        let canonical = tmp.path().join("canonical.git");
+        fs::create_dir_all(&source).unwrap();
+        let (_db_dir, mut conn) = setup_db(&source, &canonical);
+        let bp = scenario_blueprint();
+        let req = SeedRequest {
+            source_kind: FolderKind::Empty,
+            ..git_request(&source, &canonical, &bp)
+        };
+        let out = prepare_seed(&mut conn, &req, NOW, |_| {
+            fs::write(source.join("todo.txt"), "mine\n")?;
+            Ok(true)
+        })
+        .unwrap();
+        assert!(!out.landed_empty_folder);
+        let last = out.progress.steps.last().unwrap();
+        assert_eq!(*last, (PrepareStep::FolderLand, StepStatus::Skipped));
+        let told = out.progress.failed_detail.unwrap();
+        assert_eq!(told.key, MessageKey::PrepareDetailFolderNotEmpty);
+        assert_eq!(fs::read_dir(&source).unwrap().count(), 1);
+
+        // Once it is a repository without a commit, the next goal starts from canonical main.
+        assert!(folder::begin_repository(&source, "main"));
+        let req = git_request(&source, &canonical, &bp);
+        let next = prepare_seed(&mut conn, &req, NOW, |_| Ok(true)).unwrap();
+        assert_eq!(next.seed_sha, out.seed_sha);
     }
 
     #[test]
