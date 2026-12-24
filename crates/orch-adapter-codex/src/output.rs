@@ -364,6 +364,9 @@ impl Turn {
                 self.thread = Some(id.into());
             }
             "turn.started" if self.thread.is_some() && !self.started => self.started = true,
+            // A warning of the CLI, not work of the turn: those of its start come before
+            // `turn.started`.
+            "item.completed" if self.thread.is_some() && v["item"]["type"] == "error" => {}
             "item.started" | "item.updated" | "item.completed"
                 if self.started && !self.completed =>
             {
@@ -918,6 +921,40 @@ mod tests {
             Turn::default().feed(&vec![b'x'; 4 * 1024 * 1024 + 1], false),
             Err(Failure::OutputTooLarge)
         );
+    }
+
+    #[test]
+    fn a_warning_of_the_cli_before_the_turn_is_heard_and_changes_nothing() {
+        let (thread, started) = BEGIN.trim_end().split_once('\n').unwrap();
+        // 0.175.0 prints its startup and model warnings as items of the type `error`.
+        let warning = r#"{"type":"item.completed","item":{"id":"item_0","type":"error","message":"Model metadata for `test-model` not found."}}"#;
+        let answer = r#"{"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"done"}}"#;
+        let completed = r#"{"type":"turn.completed"}"#;
+        let lines = [thread, warning, started, warning, answer, completed];
+        let mut turn = Turn::default();
+        let mut heard = Vec::new();
+        turn.feed_heard(lines.join("\n").as_bytes(), true, &mut |line| {
+            heard.push(line.to_owned())
+        })
+        .unwrap();
+        assert_eq!(heard, lines);
+        assert_eq!(turn.text.as_deref(), Some("done"));
+        assert!(turn.completed && !turn.unclassified_error);
+        assert_eq!(turn.failure, None);
+
+        // Nothing comes before the thread, and work still waits for the turn.
+        let tool = r#"{"type":"item.started","item":{"type":"command_execution","command":"ls"}}"#;
+        for early in [
+            warning.to_owned(),
+            format!("{thread}\n{answer}"),
+            format!("{thread}\n{tool}"),
+        ] {
+            assert_eq!(
+                Turn::default().feed(early.as_bytes(), true),
+                Err(Failure::MalformedOutput),
+                "{early}"
+            );
+        }
     }
 
     #[test]
