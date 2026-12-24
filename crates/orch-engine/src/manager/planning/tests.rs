@@ -991,11 +991,15 @@ fn a_goal_without_a_free_account_says_why_and_goes_on_when_one_is_back() -> Test
     room.clock.0.set(100.0);
     run_until_settled(&room, &script);
     assert_eq!(room.reasons()?.len(), 1);
+    // A manager that starts tries a route without a login again, so this one is running by then.
+    let mut measure = || None;
+    let mut resident = open(&room, &mut measure, &script);
     room.db.execute(
         "UPDATE offerings SET disabled = 1, disabled_reason = 'worker login required'",
         [],
     )?;
-    run_until_settled(&room, &script);
+    settle(&mut resident);
+    drop(resident);
     assert_eq!(waits(&room), row(MessageKey::RouteSkipLoginNeeded));
     room.db
         .execute("UPDATE offerings SET disabled_reason = 'by hand'", [])?;

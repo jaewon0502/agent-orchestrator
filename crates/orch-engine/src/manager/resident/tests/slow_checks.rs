@@ -574,7 +574,7 @@ fn a_screen_lost_during_a_wait_ends_the_checks_of_an_undo() -> Test {
 }
 
 /// The revert is on main by then, so this is no refusal: nothing on the screens says that it
-/// was not done, and nothing of the kind is left once the branch has followed.
+/// was not done. Once the branch has followed, they say that it was taken back.
 #[test]
 fn an_undo_whose_landed_branch_follows_later_is_told_as_done() -> Test {
     let tmp = tempfile::tempdir()?;
@@ -626,7 +626,8 @@ fn an_undo_whose_landed_branch_follows_later_is_told_as_done() -> Test {
     resident.step(&mut judge)?;
     assert_eq!(undo_rows(&db)?, (1, 0));
     assert_eq!(told(&resident)?, [(revert, "done".to_owned())]);
-    assert_eq!(refusal(&resident)?, None);
+    let banner = refusal(&resident)?.ok_or("no banner")?;
+    assert_eq!(banner.message.key, MessageKey::BriefLandingRevertedBranch);
     Ok(())
 }
 

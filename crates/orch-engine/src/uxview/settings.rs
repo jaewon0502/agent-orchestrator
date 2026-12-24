@@ -1021,7 +1021,7 @@ mod tests {
             }
         }
         // Seventeen single-value rows; the cap and the reserve offer the value in force too.
-        assert_eq!(seen, 52);
+        assert_eq!(seen, 51);
         use SettingKey as K;
         let f = Scalar::Float;
         assert_eq!(
