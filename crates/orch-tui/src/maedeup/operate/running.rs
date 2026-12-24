@@ -21,8 +21,8 @@ use orch_contract::{
     ActionKind, ActionResult, ActionSpec, ActivityVerb, AttemptMode, CardRow, CardState, CauseAsk,
     CauseAskState, DisplayText, EngineState, Expect, FailureDiagnosis, HoldBrief, HoldKind,
     LeaseState, Locale, MessageKey, MessageRef, Milestone, Outcome, PlainMessageRef, PremiseReport,
-    ProofBundle, ProofFailedRef, RouteOption, RunMode, Scalar, Snapshot, TextOrigin, TodoItem,
-    TodoKind, Urgency, ids::Kind,
+    PromoteStep, ProofBundle, ProofFailedRef, RouteOption, RunMode, Scalar, Snapshot, TextOrigin,
+    TodoItem, TodoKind, Urgency, ids::Kind,
 };
 use ratatui::{crossterm::event::KeyCode, style::Color, text::Line};
 use serde_json::{Value, json};
@@ -302,6 +302,16 @@ fn untargeted_stop(s: &Snapshot) -> Option<P> {
     Some(resume(scope, Some(id.clone())))
 }
 
+/// The one value that a row's action leaves for the parameter `name`.
+fn only<'a>(item: &'a TodoItem, action: ActionKind, name: &str) -> Option<&'a str> {
+    let spec = item.actions.iter().find(|a| a.action == Some(action))?;
+    let param = spec.params.iter().find(|p| p.name == name)?;
+    match param.choices.as_slice() {
+        [choice] => Some(&choice.value),
+        _ => None,
+    }
+}
+
 /// The request behind a row's action, from typed fields alone. `None` for an action that this
 /// page does not run.
 fn row_params(s: &Snapshot, item: &TodoItem, action: ActionKind) -> Option<P> {
@@ -327,6 +337,16 @@ fn row_params(s: &Snapshot, item: &TodoItem, action: ActionKind) -> Option<P> {
                 goal_id: goal.id.clone(),
             }
         }
+        (_, ActionKind::CredConnect) => P::CredConnect {
+            harness: only(item, action, "harness")?.to_owned(),
+        },
+        (_, ActionKind::CliRecheck) => P::CliRecheck {
+            harness: only(item, action, "harness")?.to_owned(),
+        },
+        (TodoKind::DaemonMissing, ActionKind::SettingsPromote) => {
+            let step = PromoteStep::Daemon;
+            (only(item, action, "step")? == step.as_str()).then_some(P::SettingsPromote { step })?
+        }
         (TodoKind::Unhold, ActionKind::HoldAcceptReplan) => P::HoldAcceptReplan {
             card_id: item
                 .premise_report
@@ -349,7 +369,11 @@ pub(super) fn row_step(s: &Snapshot, row: &TodoItem, key: &str) -> Option<Step> 
         return Some(Step::Copy(text.into()));
     }
     let params = row_params(s, row, spec.action?)?;
-    Some(Step::Send(on_row(row, params)))
+    Some(Step::Send(match params {
+        // It looks at the CLI, whatever has become of the row (§27.5).
+        P::CliRecheck { .. } => Box::new(Request::alone(params)),
+        _ => on_row(row, params),
+    }))
 }
 
 /// A diagnosis exists for a held card, except for a hard-to-undo change a person held back.
@@ -502,6 +526,22 @@ fn routes<'a>(d: &'a FailureDiagnosis, spec: &ActionSpec) -> Vec<&'a RouteOption
 }
 
 /// A request about the row as it was drawn.
+/// A login or a step to unattended mode that a page other than the home asks for. Where a row
+/// offers the same, the request is about that row, so that its version is checked.
+pub(super) fn anywhere(s: &Snapshot, params: P) -> Box<Request> {
+    let (action, name, value) = match &params {
+        P::CredConnect { harness } => (ActionKind::CredConnect, "harness", harness.as_str()),
+        P::SettingsPromote { step } => (ActionKind::SettingsPromote, "step", step.as_str()),
+        _ => return Box::new(Request::alone(params)),
+    };
+    let mut rows = s.todo.decide_now.iter().chain(&s.todo.fyi);
+    let row = rows.find(|row| row.target.is_none() && only(row, action, name) == Some(value));
+    match row {
+        Some(row) => on_row(row, params),
+        None => Box::new(Request::alone(params)),
+    }
+}
+
 pub(super) fn on_row(row: &TodoItem, params: P) -> Box<Request> {
     Box::new(Request {
         params,

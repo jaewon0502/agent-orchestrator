@@ -1,28 +1,45 @@
-//! What the person changes in their own editor (DESIGN.md §25.2, §25.5).
+//! What the person does outside the screen: change something in their own editor (DESIGN.md
+//! §25.2, §25.5), or log in to a CLI and type a hidden value (§26.13).
 //!
 //! The screen does not own the terminal. Its owner calls [`Operate::take_edit`] after each turn,
-//! lends the terminal to the editor and gives the outcome to [`Operate::edited`].
+//! lends the terminal to the program and gives the outcome to [`Operate::edited`].
 use super::{Notice, Operate, P, Phase, T};
-use crate::{interaction::external, maedeup::mapping::plain};
+use crate::{
+    interaction::external,
+    maedeup::{mapping::plain, terminal::AtKeyboard},
+};
 use orch_contract::{ActionResult, Blueprint, BlueprintRef};
-use std::{collections::HashMap, io, mem, path::PathBuf, time::Instant};
+use std::{collections::HashMap, io, mem, path::PathBuf, process::Command, time::Instant};
 
 pub enum Job {
     /// Files by name. The first ones are read back and the rest are for reference.
     Files(Vec<(String, String)>),
     /// A folder that the engine made. The person says on the page when it is done.
     Folder(PathBuf),
+    /// A command that the engine gave out. `back` is what the person reads below it when it
+    /// fails, before the screen covers what it said.
+    Command { argv: Vec<String>, back: String },
 }
 
 impl Job {
-    /// Run the program in `EDITOR` and wait for it. The terminal has to be suspended.
-    pub fn run(&self) -> io::Result<Option<Vec<String>>> {
+    /// Run the program and wait for it. The terminal has to be suspended.
+    pub fn run(&self, at_keyboard: Option<AtKeyboard>) -> io::Result<Option<Vec<String>>> {
         match self {
             Self::Files(files) => {
                 let files = files.iter().map(|(name, text)| (&**name, &**text));
                 external::edit_files(&files.collect::<Vec<_>>())
             }
             Self::Folder(path) => Ok(external::open(path)?.then(Vec::new)),
+            Self::Command { argv, back } => {
+                let (program, args) = argv.split_first().ok_or(io::ErrorKind::InvalidInput)?;
+                let run = at_keyboard.unwrap_or(|command| command.status());
+                let done = run(Command::new(program).args(args))?.success();
+                if !done {
+                    println!("{back}");
+                    io::stdin().read_line(&mut String::new())?;
+                }
+                Ok(done.then(Vec::new))
+            }
         }
     }
 }
@@ -64,6 +81,9 @@ pub(super) struct Hand {
     /// The version to open once the engine has stopped its countdown.
     after_hold: Option<BlueprintRef>,
     folder: Option<PathBuf>,
+    command: Option<Vec<String>>,
+    /// The command has the terminal.
+    away: bool,
 }
 
 impl Hand {
@@ -142,6 +162,12 @@ impl Operate {
                 self.hand.folder = Some(path.into());
                 return;
             }
+            Some(ActionResult::SuspendCommand { argv, .. }) => {
+                self.hand.command = Some(argv.clone());
+                self.result = None;
+                self.notice = None;
+                return;
+            }
             _ => return,
         };
         let shown = self.displayed().filter(|b| b.version == version);
@@ -169,8 +195,13 @@ impl Operate {
         self.notice = None;
     }
 
-    /// Something for the person's editor. Give what came of it to [`Self::edited`].
+    /// Something for the person's terminal. Give what came of it to [`Self::edited`].
     pub fn take_edit(&mut self) -> Option<Job> {
+        if let Some(argv) = self.hand.command.take() {
+            self.hand.away = true;
+            let back = T::ConnectBack.text(self.locale()).into();
+            return Some(Job::Command { argv, back });
+        }
         if let Some(folder) = self.hand.folder.take() {
             if folder.is_dir() {
                 return Some(Job::Folder(folder));
@@ -202,6 +233,16 @@ impl Operate {
 
     /// `saved` is `None` if the editor said that it failed: nothing is sent then.
     pub fn edited(&mut self, saved: io::Result<Option<Vec<String>>>, now: Instant) {
+        if mem::take(&mut self.hand.away) {
+            // What the engine makes of it comes with the feed, but not to a page over the home.
+            if let Some(fetch) = &mut self.fetch {
+                fetch.again = true;
+            }
+            return self.tell(match saved {
+                Ok(Some(_)) => T::Connected,
+                _ => T::ConnectFailed,
+            });
+        }
         let mut files = match saved {
             Ok(Some(files)) if files.is_empty() => return self.tell(T::FolderClosed),
             Ok(Some(files)) => files.into_iter(),

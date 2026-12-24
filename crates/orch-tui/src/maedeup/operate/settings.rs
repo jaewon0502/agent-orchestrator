@@ -7,6 +7,7 @@ use super::{
     estimate,
     over::{Move, Page, Side, reload},
     page::{Lines, Look, Request, Step},
+    running,
 };
 use crate::{
     i18n,
@@ -16,10 +17,10 @@ use crate::{
     },
 };
 use orch_contract::{
-    CliDetect, Locale, MessageKey, MessageRef, Scalar, SettingKey as K, SettingRow, SettingShape,
-    SettingsView, Snapshot,
+    CliDetect, Locale, LoginState, MessageKey, MessageRef, PromoteStep, PromoteStepState, Scalar,
+    SettingKey as K, SettingRow, SettingShape, SettingsView, Snapshot, StepStatus,
 };
-use ratatui::{crossterm::event::KeyCode, text::Line};
+use ratatui::{crossterm::event::KeyCode, style::Color, text::Line};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
@@ -39,6 +40,9 @@ const ITEMS: [T; 9] = [
 /// The place of the limits in [`ITEMS`]. What is used of each account stands there too.
 const LIMITS: usize = 4;
 
+/// The place of the run mode, with the steps to unattended mode below it (§23.2).
+const RUN_MODE: usize = 3;
+
 /// Which item a setting belongs to, and what it does.
 fn item(key: K) -> (usize, Option<T>) {
     let (item, what) = match key {
@@ -47,7 +51,7 @@ fn item(key: K) -> (usize, Option<T>) {
         K::ParserEnabled => (1, T::WhatParser),
         K::ParserPins => (1, T::WhatPins),
         K::ApprovalDefault => (2, T::WhatApproval),
-        K::RunMode => (3, T::WhatRunMode),
+        K::RunMode => (RUN_MODE, T::WhatRunMode),
         K::HumanReservePct => (4, T::WhatReserve),
         K::QuotaSaveOrder => (4, T::WhatSaveOrder),
         K::AllowApiFallback => (4, T::WhatFallback),
@@ -72,6 +76,7 @@ enum Kind {
     /// A route, and why no work goes to it now.
     Route(String, Option<MessageRef>),
     Set(SettingRow),
+    Step(PromoteStepState),
     Doctor,
     Skills,
     Display,
@@ -126,7 +131,8 @@ fn table(v: &Side) -> Vec<Row> {
         return rows;
     }
     let view = read(v);
-    let (clis, settings) = view.map_or_else(Default::default, |view| (view.clis, view.rows));
+    let (clis, settings, steps) =
+        view.map_or_else(Default::default, |v| (v.clis, v.rows, v.promote));
     rows.extend(
         clis.into_iter()
             .map(|c| row(0, format!("cli:{}", c.harness), Kind::Cli(c))),
@@ -139,6 +145,10 @@ fn table(v: &Side) -> Vec<Row> {
     rows.extend(settings.into_iter().map(|set| {
         let name = format!("set:{}", set.key.as_str());
         row(item(set.key).0, name, Kind::Set(set))
+    }));
+    rows.extend(steps.into_iter().map(|step| {
+        let name = format!("step:{}", step.step.as_str());
+        row(RUN_MODE, name, Kind::Step(step))
     }));
     rows.push(row(0, "doctor".into(), Kind::Doctor));
     rows.push(row(5, "skills".into(), Kind::Skills));
@@ -182,6 +192,37 @@ fn value(l: Locale, row: &SettingRow) -> String {
     }
 }
 
+/// The value that a step can keep for the person, and what its key says.
+fn kept(step: PromoteStep) -> Option<(&'static str, T)> {
+    match step {
+        PromoteStep::SetupToken => Some(("claude-setup-token", T::PutToken)),
+        PromoteStep::Webhook => Some(("webhook", T::PutAddress)),
+        _ => None,
+    }
+}
+
+fn step(l: Locale, state: &PromoteStepState) -> (String, Color) {
+    let label = json!({ "key": format!("onboard.promote_step.{}", state.step.as_str()) });
+    let label = serde_json::from_value(label)
+        .map_or_else(|_| state.step.as_str().into(), |m| notice(l, &m));
+    let (status, color) = match state.status {
+        StepStatus::Pending => (T::StepPending, TEXT),
+        StepStatus::Running => (T::StepRunning, TEXT),
+        StepStatus::Ok => (T::StepOk, TEXT),
+        StepStatus::Failed => (T::StepFailed, RED),
+        StepStatus::Skipped => (T::StepSkipped, MUTED),
+        _ => (T::StepPending, MUTED),
+    };
+    let mut parts = vec![label, status.text(l).into()];
+    parts.extend(state.detail.as_ref().map(|m| notice(l, m)));
+    (parts.join(" · "), color)
+}
+
+/// Whether the person has to log in before anything can run on this CLI.
+fn signed_out(c: &CliDetect) -> bool {
+    c.login == LoginState::Missing && c.adapter == "available"
+}
+
 /// Why the engine takes no change of this setting now.
 fn locked(l: Locale, row: &SettingRow, out: &mut Lines) {
     if let Some(why) = &row.disabled_reason {
@@ -210,7 +251,16 @@ pub(super) fn list_sheet(v: &Side) -> Sheet {
         let (text, color, does) = match &row.kind {
             Kind::Cli(c) => {
                 let (text, color) = doctor::cli(l, c);
-                (text, color, T::Recheck)
+                let does = if signed_out(c) {
+                    T::Connect
+                } else {
+                    T::Recheck
+                };
+                (text, color, does)
+            }
+            Kind::Step(state) => {
+                let (text, color) = step(l, state);
+                (text, color, T::RunStep)
             }
             Kind::Route(id, why) => {
                 let state = match why {
@@ -241,6 +291,11 @@ pub(super) fn list_sheet(v: &Side) -> Sheet {
         let locks = matches!(&row.kind, Kind::Set(set) if set.disabled_reason.is_some());
         if picked && !locks && (v.writable || does == T::RowOpen) {
             spans.push(span(format!("  · Enter {}", does.text(l)), GOLD));
+            if let Kind::Step(state) = &row.kind
+                && let Some((_, put)) = kept(state.step)
+            {
+                spans.push(span(format!(" · c {}", put.text(l)), GOLD));
+            }
         }
         lines.push(Line::from(spans));
         if let Kind::Set(set) = &row.kind {
@@ -402,6 +457,10 @@ pub(super) fn sheet(v: &Side, key: K) -> Sheet {
     }
 }
 
+fn anywhere(v: &Side, params: P) -> Move {
+    Move::Step(Step::Send(running::anywhere(v.s, params)))
+}
+
 fn send(params: P) -> Move {
     Move::Step(Step::Send(Box::new(Request::alone(params))))
 }
@@ -417,8 +476,21 @@ pub(super) fn list_key(v: &Side, code: KeyCode) -> Move {
         return reload(v, code);
     }
     match (rows.swap_remove(v.row).kind, code) {
-        (_, KeyCode::Enter | KeyCode::Char(' ')) if !v.row_shown => Move::Step(Step::ShowRow),
+        (_, KeyCode::Enter | KeyCode::Char(' ' | 'c')) if !v.row_shown => Move::Step(Step::ShowRow),
+        (Kind::Cli(c), KeyCode::Enter) if signed_out(&c) => {
+            anywhere(v, P::CredConnect { harness: c.harness })
+        }
         (Kind::Cli(c), KeyCode::Enter) => send(P::CliRecheck { harness: c.harness }),
+        (Kind::Step(state), KeyCode::Enter) => anywhere(v, P::SettingsPromote { step: state.step }),
+        (Kind::Step(state), KeyCode::Char('c')) => match kept(state.step) {
+            Some((kind, _)) => anywhere(
+                v,
+                P::CredConnect {
+                    harness: kind.into(),
+                },
+            ),
+            None => reload(v, code),
+        },
         (Kind::Route(offering_id, why), KeyCode::Enter | KeyCode::Char(' ')) => {
             send(if turned_off(why.as_ref()) {
                 P::OfferingEnable { offering_id }

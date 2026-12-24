@@ -2505,7 +2505,7 @@ fn run_in(
             terminal = blank(CrosstermBackend::new(io::stdout()))?;
         }
         if let Some(job) = screen.take_edit() {
-            let saved = modes.safe_suspend(|| Ok(job.run()))?;
+            let saved = modes.safe_suspend(|| Ok(job.run(options.at_keyboard)))?;
             terminal = blank(CrosstermBackend::new(io::stdout()))?;
             screen.edited(saved, Instant::now());
         }

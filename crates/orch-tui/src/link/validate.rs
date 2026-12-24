@@ -542,13 +542,17 @@ pub(super) fn check(
             .map(|t| (t.kind, &t.id))
             .or(subject)
             .or_else(|| session.map(|p| (Kind::Goal, &p.goal_id)));
+        // The engine takes a look at a CLI without a row only (§27.5).
+        let anywhere = matches!(r.params, P::CliRecheck { .. });
         if r.expect.item_version.is_some()
-            || items(s).any(|i| {
-                (i.target == r.target || i.target.as_ref().map(|t| (t.kind, &t.id)) == effective)
-                    && i.actions.iter().any(|a| {
-                        a.action == Some(r.action) && super::providers::covers(a, &r.params)
-                    })
-            })
+            || !anywhere
+                && items(s).any(|i| {
+                    (i.target == r.target
+                        || i.target.as_ref().map(|t| (t.kind, &t.id)) == effective)
+                        && i.actions.iter().any(|a| {
+                            a.action == Some(r.action) && super::providers::covers(a, &r.params)
+                        })
+                })
         {
             return Err(invalid);
         }

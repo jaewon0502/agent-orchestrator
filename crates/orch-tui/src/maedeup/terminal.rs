@@ -22,7 +22,12 @@ pub struct Options {
     pub still: bool,
     /// `--mouse` or `--no-mouse`. Without either the setting `ui.mouse` decides (§26.13).
     pub mouse: Option<bool>,
+    /// Runs a command of the engine at this terminal and waits for it. `Ctrl+C` should end that
+    /// command alone. Without one the screen starts it by itself.
+    pub at_keyboard: Option<AtKeyboard>,
 }
+
+pub type AtKeyboard = fn(&mut std::process::Command) -> io::Result<std::process::ExitStatus>;
 
 /// An example can advance its own clock and return true when replay is finished.
 pub type Replay = Box<dyn FnMut(&mut Maedeup, f64) -> io::Result<bool>>;
@@ -214,8 +219,9 @@ pub fn run(
         dump: size,
         no_save,
         still,
-        // The read-only view has no mouse.
+        // The read-only view has no mouse, and runs nothing.
         mouse: _,
+        at_keyboard: _,
     } = options;
     if let Some(size) = size {
         if let Some(mut client) = observer {

@@ -157,12 +157,15 @@ impl Operate {
         if key == "enter" && row.kind == TodoKind::ModelPlanChanged {
             return Some(Act::Over(Page::Makeup));
         }
+        let step = running::row_step(s, row, key);
+        let writable = self.frame.as_ref().is_some_and(ForegroundFrame::writable);
         if key == "enter"
+            && !(writable && step.is_some())
             && let Some(page) = own_page(row)
         {
             return Some(Act::Over(page));
         }
-        if let Some(step) = running::row_step(s, row, key) {
+        if let Some(step) = step {
             return Some(Act::Run(step));
         }
         let looks = || {
