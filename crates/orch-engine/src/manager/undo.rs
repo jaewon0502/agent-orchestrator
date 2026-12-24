@@ -2054,15 +2054,22 @@ fn precheck_landing(
     guard: &FolderGuard,
     goal_id: &str,
 ) -> Result<Result<Option<PreparedSourceLanding>, (String, LandingBlockReason)>, StoreError> {
-    let Some(landed) = active_landing_for_goal(conn, goal_id)? else {
+    let Some(mut landed) = active_landing_for_goal(conn, goal_id)? else {
         return Ok(Ok(None));
     };
-    Ok(
-        match precheck_landed_target(canonical_repo, source_repo, guard, &landed) {
-            Ok(prep) => Ok(Some(prep)),
-            Err(reason) => Err((landed.branch, reason)),
-        },
-    )
+    let mut found = precheck_landed_target(canonical_repo, source_repo, guard, &landed);
+    // Another goal may have landed on the same branch since. At canonical `main` the branch
+    // takes the reverts as well.
+    if matches!(found, Err(LandingBlockReason::BranchDiverged)) {
+        landed.sha = rev_parse_commit(canonical_repo, "refs/heads/main");
+        if landed.sha.is_some() {
+            found = precheck_landed_target(canonical_repo, source_repo, guard, &landed);
+        }
+    }
+    Ok(match found {
+        Ok(prep) => Ok(Some(prep)),
+        Err(reason) => Err((landed.branch, reason)),
+    })
 }
 
 /// As [`precheck_landing`], for a revert that must bring nothing else along: `None` as well when
@@ -3135,6 +3142,36 @@ pub(super) mod tests {
         let landings = v4::list_landings(&f.conn, "G3").unwrap();
         assert_eq!(landings.len(), 2);
         assert_eq!(landings[1].sha.as_deref(), Some(new_main_sha.as_str()));
+    }
+
+    #[test]
+    fn undo_goal_follows_a_later_landing_of_another_goal_on_the_same_branch() {
+        let mut f = RepoFixture::new();
+        land_to_main(&mut f);
+        merge_on_canonical(&f, "other_goal.txt");
+        let canonical = f.canonical.to_str().unwrap().to_owned();
+        git_ok(&f.source, &["pull", "-q", "--ff-only", &canonical, "main"]);
+
+        let undo = |f: &mut RepoFixture, now| {
+            execute_undo_goal(&mut f.conn, &f.canonical, Some(&f.source), "G3", now).unwrap()
+        };
+        // Something the person has not got yet would come along.
+        merge_on_canonical(&f, "unfinished.txt");
+        let out = undo(&mut f, NOW + 5.0);
+        assert!(
+            matches!(out, UndoGoalOutcome::LandingBlocked { .. }),
+            "{out:?}"
+        );
+        git_ok(&f.source, &["pull", "-q", "--ff-only", &canonical, "main"]);
+
+        let out = undo(&mut f, NOW + 6.0);
+        assert!(matches!(out, UndoGoalOutcome::Undone { .. }), "{out:?}");
+        assert_eq!(
+            rev_parse_commit(&f.source, "refs/heads/main"),
+            Some(canonical_main(&f))
+        );
+        assert!(f.source.join("other_goal.txt").exists());
+        assert!(!f.source.join("feature_a.txt").exists());
     }
 
     #[test]
