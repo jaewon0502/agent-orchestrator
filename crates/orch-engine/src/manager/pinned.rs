@@ -23,6 +23,7 @@ use super::ports::WorkerFailure::{self, Drift, Transient};
 use crate::state::StatePaths;
 
 const MAX_STATE_BYTES: u64 = 1 << 20;
+const MAX_LINKS: usize = 8;
 const READ: i32 = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
 
 fn valid_name(name: &str) -> bool {
@@ -145,14 +146,36 @@ fn current(paths: &StatePaths, harness: &str, tested: &str) -> Result<PathBuf, W
         return Err(Drift);
     }
     let exe = Path::new(entry["exe"].as_str().ok_or(Drift)?);
-    let name = exe.file_name().and_then(|n| n.to_str()).ok_or(Drift)?;
-    let expected = paths.root.join("cli").join(harness).join(v).join(name);
-    if !valid_name(name) || exe.as_os_str() != expected.as_os_str() {
+    let copy = paths.root.join("cli").join(harness).join(v);
+    let parts = exe
+        .strip_prefix(&copy)
+        .ok()
+        .and_then(|inside| {
+            inside
+                .iter()
+                .map(|p| p.to_str())
+                .collect::<Option<Vec<_>>>()
+        })
+        .ok_or(Drift)?;
+    let (name, folders) = parts.split_last().ok_or(Drift)?;
+    let expected = parts.iter().fold(copy, |path, part| path.join(part));
+    if !(folders.is_empty() || in_bundle(folders))
+        || !parts.iter().all(|part| valid_name(part))
+        || exe.as_os_str() != expected.as_os_str()
+    {
         return Err(Drift);
     }
-    let version_dir = open_at(Some(&dir), v, true)?;
-    verify(open_at(Some(&version_dir), name, false)?, entry)?;
+    let mut folder = open_at(Some(&dir), v, true)?;
+    for part in folders {
+        folder = open_at(Some(&folder), part, true)?;
+    }
+    verify(open_at(Some(&folder), name, false)?, entry)?;
     Ok(expected)
+}
+
+/// Whether `folders` lead from an app bundle to its executables.
+fn in_bundle(folders: &[&str]) -> bool {
+    matches!(folders, [app, "Contents", "MacOS"] if app.ends_with(".app"))
 }
 
 /// Why [`pin`] made no copy.
@@ -169,6 +192,9 @@ pub enum NoPin {
 
 /// How long a CLI may take to print its version.
 const VERSION_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a copy made just now may take: macOS checks all of a new program before it runs
+/// it, some 300 MB of Claude Code.
+const FIRST_RUN: Duration = Duration::from_secs(60);
 
 /// The `X.Y.Z` that `exe --version` prints, with `env` set. `None` when it does not start,
 /// fails or takes too long.
@@ -347,7 +373,7 @@ fn pin_tested(
     let dir = paths.root.join("cli").join(harness);
     let state_path = dir.join("state.json");
     if let Ok(exe) = current(paths, harness, tested) {
-        let version = exe.parent().and_then(Path::file_name);
+        let version = exe.strip_prefix(&dir).ok().and_then(|p| p.iter().next());
         return Ok(version.ok_or(NoPin::Io)?.to_string_lossy().into_owned());
     }
     let installed = version_of(found, env).ok_or(NoPin::Unusable)?;
@@ -355,7 +381,7 @@ fn pin_tested(
     let is_tested = |v: &str| {
         version::version_in_range(version::parse_version(v), tested).is_ok_and(|inside| inside)
     };
-    let older = || older_builds(&real).into_iter().find(|(v, _)| is_tested(v));
+    let older = || older_builds(found).into_iter().find(|(v, _)| is_tested(v));
     let (version, source, how) = if is_tested(&installed) {
         (installed, real, "code_range")
     } else if let Some((version, build)) = older() {
@@ -391,10 +417,10 @@ fn pin_tested(
         .permissions(std::fs::Permissions::from_mode(0o700))
         .tempdir_in(&dir)
         .map_err(|_| NoPin::Io)?;
-    let staged = stage.path().join(name);
-    let sha256 = copy_exe(&source, &staged).map_err(|_| NoPin::Io)?;
+    let (inside, sha256) = copy_build(&source, name, stage.path()).map_err(|_| NoPin::Io)?;
+    let staged = stage.path().join(&inside);
     // The copy itself must run: a script that needs the files around it does not.
-    if version_of(&staged, env).as_deref() != Some(version.as_str()) {
+    if version_within(&staged, env, FIRST_RUN).as_deref() != Some(version.as_str()) {
         return Err(NoPin::Unusable);
     }
     // The bytes that are kept are the ones checked.
@@ -403,8 +429,14 @@ fn pin_tested(
     }
     let version_dir = dir.join(&version);
     make_private(&version_dir)?;
-    let exe = version_dir.join(name);
-    std::fs::rename(&staged, &exe).map_err(|_| NoPin::Io)?;
+    let top = inside.iter().next().ok_or(NoPin::Io)?;
+    let kept = version_dir.join(top);
+    // A bundle whose record was lost: a folder is not replaced by a rename as a file is.
+    if kept.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+        std::fs::rename(&kept, stage.path().join(".old")).map_err(|_| NoPin::Io)?;
+    }
+    std::fs::rename(stage.path().join(top), &kept).map_err(|_| NoPin::Io)?;
+    let exe = version_dir.join(&inside);
     let meta = exe.metadata().map_err(|_| NoPin::Io)?;
     state["previous"] = Value::Null;
     state["current"] = json!(version);
@@ -462,22 +494,28 @@ fn above(v: &str, tested: &str) -> bool {
     version::parse_version(v).is_some() && tested.split(',').all(newer)
 }
 
-/// The builds beside `real` when its installer names each file after its version, newest first.
-fn older_builds(real: &Path) -> Vec<(String, PathBuf)> {
+/// The other builds in the folder where Claude Code keeps them, each under its version, the
+/// newest first. `found` leads there through its links; a build is a file or a link into an
+/// app bundle.
+fn older_builds(found: &Path) -> Vec<(String, PathBuf)> {
     let named = |path: &Path| {
         let name = path.file_name()?.to_str()?;
         let version = version::parse_version(name)?;
         (version::version_text(version) == name).then_some(version)
     };
-    let (Some(_), Some(dir)) = (named(real), real.parent()) else {
+    let next = |path: &PathBuf| Some(path.parent()?.join(path.read_link().ok()?));
+    let installed = std::iter::successors(Some(found.to_owned()), next)
+        .take(MAX_LINKS)
+        .find(|path| named(path).is_some());
+    let Some((installed, dir)) = installed.as_deref().and_then(|p| Some((p, p.parent()?))) else {
         return Vec::new();
     };
     let mut builds: Vec<_> = std::fs::read_dir(dir)
         .into_iter()
         .flatten()
         .filter_map(|entry| entry.ok().map(|e| e.path()))
-        .filter(|path| path != real && path.is_file())
-        .filter_map(|path| Some((named(&path)?, path)))
+        .filter(|path| path != installed && path.is_file())
+        .filter_map(|path| Some((named(&path)?, path.canonicalize().ok()?)))
         .collect();
     builds.sort_by_key(|b| std::cmp::Reverse(b.0));
     builds
@@ -496,6 +534,43 @@ fn make_private(dir: &Path) -> Result<(), NoPin> {
         }
         Err(_) => Err(NoPin::Io),
     }
+}
+
+/// Copy the build whose executable is `source` into the folder `into`: the executable as
+/// `name`, or the whole app bundle it is in. macOS ends an executable at once that was signed
+/// with its bundle and runs without it. Gives where the executable is in `into`, and its hash.
+fn copy_build(source: &Path, name: &str, into: &Path) -> io::Result<(PathBuf, String)> {
+    let parts: Vec<&str> = source.iter().filter_map(|p| p.to_str()).collect();
+    let bundled = parts
+        .len()
+        .checked_sub(4)
+        .is_some_and(|i| in_bundle(&parts[i..i + 3]) && parts[i..].iter().all(|p| valid_name(p)));
+    let app = source.ancestors().nth(3).filter(|_| bundled);
+    let Some((app, folder)) = app.and_then(|app| Some((app, app.parent()?))) else {
+        return Ok((name.into(), copy_exe(source, &into.join(name))?));
+    };
+    let inside = |path: &Path| path.strip_prefix(folder).map(Path::to_owned);
+    let exe = inside(source).map_err(io::Error::other)?;
+    let mut hash = None;
+    let mut left = vec![app.to_owned()];
+    while let Some(path) = left.pop() {
+        let copy = into.join(inside(&path).map_err(io::Error::other)?);
+        let kind = path.symlink_metadata()?.file_type();
+        if kind.is_dir() {
+            std::fs::DirBuilder::new().mode(0o700).create(copy)?;
+            for entry in std::fs::read_dir(&path)? {
+                left.push(entry?.path());
+            }
+        } else if kind.is_symlink() {
+            std::os::unix::fs::symlink(path.read_link()?, copy)?;
+        } else {
+            let copied = copy_exe(&path, &copy)?;
+            if path == source {
+                hash = Some(copied);
+            }
+        }
+    }
+    Ok((exe, hash.ok_or(io::ErrorKind::NotFound)?))
 }
 
 /// Copy `source` to the new file `dest` (0700) and give the copy's `sha256:<hex>`.
@@ -728,6 +803,85 @@ mod tests {
         value["versions"]["1.2.3"]["rejected"] = json!("drift");
         fs::write(&state, value.to_string()).unwrap();
         assert_eq!(pin(TESTED), Err(NoPin::Untested("1.2.3".into())));
+    }
+
+    /// Claude Code 2.1.349 and later: macOS ends a copy of the executable alone.
+    #[test]
+    fn a_cli_in_an_app_bundle_is_copied_with_its_bundle() {
+        let root = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let base = root.path().canonicalize().unwrap();
+        let paths = StatePaths::new(&base);
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(base.join("cli"))
+            .unwrap();
+        let builds = base.join("versions");
+        let found = base.join("fake");
+        for v in ["1.2.3", "1.4.0"] {
+            let app = builds.join(format!("bundles/{v}@ab12/fake.app"));
+            let exe = app.join("Contents/MacOS/fake");
+            fs::create_dir_all(exe.parent().unwrap()).unwrap();
+            // As the signature does, it wants the files of its bundle.
+            let text = format!(
+                "#!/bin/sh\ncd \"$(dirname \"$(readlink -f \"$0\")\")/..\" && cat Info.plist Link >/dev/null && echo {v}\n"
+            );
+            fs::write(&exe, text).unwrap();
+            fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::write(app.join("Contents/Info.plist"), "plist").unwrap();
+            symlink("Info.plist", app.join("Contents/Link")).unwrap();
+            symlink(exe, builds.join(v)).unwrap();
+        }
+        symlink("versions/1.4.0", &found).unwrap();
+        let pin = || pin_tested(&paths, "fake", TESTED, &[], &[], &found);
+
+        // The installed build is not tested, so the older one beside it is taken.
+        assert_eq!(pin(), Ok("1.2.3".into()));
+        let copy = base.join("cli/fake/1.2.3/fake.app/Contents/MacOS/fake");
+        assert_eq!(current(&paths, "fake", TESTED), Ok(copy.clone()));
+        fs::remove_dir_all(&builds).unwrap();
+        assert_eq!(version_of(&copy, &[]).as_deref(), Some("1.2.3"));
+        assert_eq!(pin(), Ok("1.2.3".into()));
+
+        // No link on the way to the executable, and nothing but a bundle in between.
+        let macos = copy.parent().unwrap();
+        let moved = base.join("moved");
+        fs::rename(macos, &moved).unwrap();
+        symlink(&moved, macos).unwrap();
+        assert!(current(&paths, "fake", TESTED).is_err());
+        fs::remove_file(macos).unwrap();
+        fs::rename(&moved, macos).unwrap();
+        assert!(current(&paths, "fake", TESTED).is_ok());
+        let state = base.join("cli/fake/state.json");
+        let text = fs::read_to_string(&state).unwrap();
+        fs::write(&state, text.replace("fake.app/Contents", "fake.app/Other")).unwrap();
+        assert_eq!(current(&paths, "fake", TESTED), Err(Drift));
+    }
+
+    #[test]
+    fn a_bundle_whose_record_was_lost_is_pinned_again() {
+        let root = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let base = root.path().canonicalize().unwrap();
+        let paths = StatePaths::new(&base);
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(base.join("cli"))
+            .unwrap();
+        let found = base.join("fake.app/Contents/MacOS/fake");
+        fs::create_dir_all(found.parent().unwrap()).unwrap();
+        cli(&found, "1.2.3");
+        for _ in 0..2 {
+            let pinned = pin_tested(&paths, "fake", TESTED, &[], &[], &found);
+            assert_eq!(pinned, Ok("1.2.3".into()));
+            fs::remove_file(base.join("cli/fake/state.json")).unwrap();
+        }
+        let left = fs::read_dir(base.join("cli/fake")).unwrap().count();
+        assert_eq!(left, 1, "only the version folder");
     }
 
     #[test]
