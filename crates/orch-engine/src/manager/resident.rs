@@ -1483,6 +1483,9 @@ impl<'a, P: Pool> Resident<'a, P> {
                 memory_max: None,
             })
             .collect::<Vec<_>>();
+        if self.planning.busy() || self.proofs.busy() {
+            self.places.not_quiet();
+        }
         let state = self.places.sample(now, &reservations).cloned();
         if let Some(hours) = self.places.learned(now) {
             orch_store::write(&mut self.conn, |tx| kv_set(tx, SWAP_HOURS, &hours, now))?;

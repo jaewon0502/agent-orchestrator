@@ -1568,6 +1568,45 @@ fn a_cancelled_goal_ends_its_call_and_drops_the_answer() -> Test {
     Ok(())
 }
 
+/// §17.2: the Mac's own swapping is what it does while nothing of orch runs. A planning call
+/// holds no reservation that would show it.
+#[test]
+fn the_swapping_during_a_planning_call_is_not_taken_for_the_macs_own() -> Test {
+    use crate::admission::{MacPoint, Point};
+
+    let room = Room::new(ApprovalMode::ReviewImportant)?;
+    let script = Script {
+        waits: true,
+        ..Script::default()
+    };
+    let mut measure = || {
+        Some(Point::Mac(MacPoint {
+            ts: room.clock.now(),
+            h: 64 << 30,
+            pressure: "normal".into(),
+            swapin_bps: Some(30e6),
+            swapout_bps: Some(0.0),
+            ..MacPoint::default()
+        }))
+    };
+    let mut resident = open(&room, &mut measure, &script);
+    let learned_in_100_s = |resident: &mut Resident<'_, Nothing>| -> Test<bool> {
+        for _ in 0..50 {
+            room.clock.0.set(room.clock.now() + 2.0);
+            resident.step(&mut Nothing::default())?;
+        }
+        let sql = "SELECT count(*) FROM kv WHERE key LIKE '%swap_hours'";
+        Ok(room.db.query_row(sql, [], |r| r.get::<_, i64>(0))? > 0)
+    };
+    assert!(!learned_in_100_s(&mut resident)?);
+    assert!(resident.planning_busy());
+    let mut other = orch_store::open(room.paths.db())?;
+    session::cancel_session(&mut other, &room.goal, 11.0).map_err(|e| format!("{e:?}"))?;
+    settle(&mut resident);
+    assert!(learned_in_100_s(&mut resident)?);
+    Ok(())
+}
+
 #[test]
 fn a_stop_ends_the_running_call_before_the_manager_ends() -> Test {
     let room = Room::new(ApprovalMode::ReviewImportant)?;

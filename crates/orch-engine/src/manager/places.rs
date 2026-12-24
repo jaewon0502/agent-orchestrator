@@ -37,17 +37,20 @@ pub struct Places<'a> {
 /// What the Mac swaps by itself, for a manager that lives long enough to learn it (§17.2).
 struct Swap {
     hours: SwapHours,
-    /// Since when no worker runs.
+    /// Since when nothing of orch runs.
     quiet_since: Option<f64>,
     saved: Value,
     saved_at: f64,
 }
 
-/// Seconds without a worker before a point counts as the Mac's own: a worker that just ended
-/// leaves pages behind that the other apps bring back in.
+/// Seconds without work of orch before a point counts as the Mac's own: a worker that just
+/// ended leaves pages behind that the other apps bring back in.
 const SWAP_LEARN_AFTER_S: f64 = 60.0;
 /// Seconds between two writes of what was learned.
 const SWAP_SAVE_EVERY_S: f64 = 600.0;
+/// Seconds between two samples after which the manager is taken to have been in a check or a
+/// review in between, which hold no reservation. Otherwise it samples each [`MAC_PERIOD_S`].
+const OWN_WORK_GAP_S: f64 = 10.0;
 /// Seconds between two rows of the screens that differ only in what was measured. No event
 /// carries a row, so each new one makes every screen read everything anew.
 const ROW_EVERY_S: f64 = 300.0;
@@ -103,6 +106,14 @@ impl<'a> Places<'a> {
         swap.saved_at = now;
         swap.saved.clone_from(&hours);
         Some(hours)
+    }
+
+    /// Work of orch without a reservation runs: a planning call, a preparation or a proof.
+    /// What the Mac swaps now, and for a while after, is not its own.
+    pub(super) fn not_quiet(&mut self) {
+        if let Some(swap) = &mut self.swap {
+            swap.quiet_since = None;
+        }
     }
 
     fn follow_swap(&mut self, now: f64) {
@@ -171,6 +182,12 @@ impl<'a> Places<'a> {
     pub fn sample(&mut self, now: f64, reservations: &[Reservation]) -> Option<&ShedState> {
         reservations.clone_into(&mut self.reservations);
         if self.due(now) {
+            if self
+                .sampled_at
+                .is_some_and(|last| now - last > OWN_WORK_GAP_S)
+            {
+                self.not_quiet();
+            }
             self.sampled_at = Some(now);
             self.point = (self.measure)();
             self.follow_swap(now);
@@ -482,12 +499,10 @@ mod tests {
             places.sample(start + at, running);
             places.admit(start + at, running, 1 << 30)
         };
-        for at in [0.0, 30.0, 58.0] {
+        // Learned after a minute; the place opens a minute after the last reason went.
+        for at in (0..120).step_by(2).map(f64::from) {
             assert!(!admits(&mut places, at, &[]), "{at}");
         }
-        // Learned after a minute; the place opens a minute after the last reason went.
-        admits(&mut places, 60.0, &[]);
-        assert!(!admits(&mut places, 118.0, &[]));
         assert!(admits(&mut places, 122.0, &[]));
         let learned = places.learned(start + 122.0).expect("something to store");
         assert_eq!(learned[10][0], json!([30_000_000, 0, 0]));
@@ -503,6 +518,30 @@ mod tests {
             admits(&mut places, 4.0 * 3600.0 + f64::from(at) * 2.0, &[worker()]);
         }
         assert_eq!(places.learned(start + 5.0 * 3600.0), None);
+    }
+
+    #[test]
+    fn what_the_mac_swaps_while_orch_works_without_a_worker_is_not_learned() {
+        let start = day_start(1_800_000_000.0) + 10.0 * 3600.0;
+        let clock = std::cell::Cell::new(start);
+        let mut measure = || Some(Point::Mac(swapping(clock.get())));
+        let mut places = Places::new(&mut measure, Mode::Max);
+        places.learn_swap(Value::Null);
+        let mut learned = |at: i32, busy: bool| {
+            let now = start + f64::from(at);
+            clock.set(now);
+            if busy {
+                places.not_quiet();
+            }
+            places.sample(now, &[]);
+            places.learned(now).is_some()
+        };
+        // A preparation that runs beside the manager, and the time right after it.
+        assert!((0..200).step_by(2).all(|at| !learned(at, true)));
+        assert!((200..250).step_by(2).all(|at| !learned(at, false)));
+        // A check that keeps the manager from sampling, likewise.
+        assert!((350..410).step_by(2).all(|at| !learned(at, false)));
+        assert!(learned(410, false));
     }
 
     #[test]
