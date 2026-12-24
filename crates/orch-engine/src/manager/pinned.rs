@@ -173,6 +173,13 @@ fn current(paths: &StatePaths, harness: &str, tested: &str) -> Result<PathBuf, W
     Ok(expected)
 }
 
+/// The version whose copy `exe` is: the folder under the harness, however deep the executable
+/// is below it.
+pub(super) fn version_at<'a>(paths: &StatePaths, harness: &str, exe: &'a Path) -> Option<&'a str> {
+    let dir = paths.root.join("cli").join(harness);
+    exe.strip_prefix(dir).ok()?.iter().next()?.to_str()
+}
+
 /// Whether `folders` lead from an app bundle to its executables.
 fn in_bundle(folders: &[&str]) -> bool {
     matches!(folders, [app, "Contents", "MacOS"] if app.ends_with(".app"))
@@ -373,8 +380,8 @@ fn pin_tested(
     let dir = paths.root.join("cli").join(harness);
     let state_path = dir.join("state.json");
     if let Ok(exe) = current(paths, harness, tested) {
-        let version = exe.strip_prefix(&dir).ok().and_then(|p| p.iter().next());
-        return Ok(version.ok_or(NoPin::Io)?.to_string_lossy().into_owned());
+        let version = version_at(paths, harness, &exe).ok_or(NoPin::Io)?;
+        return Ok(version.to_owned());
     }
     let installed = version_of(found, env).ok_or(NoPin::Unusable)?;
     let real = found.canonicalize().map_err(|_| NoPin::Io)?;
