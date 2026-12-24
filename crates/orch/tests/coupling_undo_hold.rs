@@ -880,29 +880,32 @@ fn landed_on_a_branch(conn: &mut orch_store::Connection, root: &Path) -> PathBuf
     src
 }
 
+/// What a screen sends to undo M2 of G1.
+fn undo_last_request() -> ActionRequest {
+    ActionRequest {
+        request_id: "undo-wait".to_owned(),
+        action: ActionKind::UndoLastMerge,
+        item_id: None,
+        target: Some(TargetRef {
+            kind: Kind::Goal,
+            id: "G1".to_owned(),
+        }),
+        params: ActionParams::UndoLastMerge {
+            goal_id: Some("G1".to_owned()),
+            repo_id: None,
+        },
+        expect: Expect {
+            snapshot_seq: None,
+            item_version: None,
+            blueprint: None,
+            merge_id: Some("M2".to_owned()),
+        },
+    }
+}
+
 /// Ask to undo M2 of G1; the answer is the modal, whose id is returned.
 fn ask_undo_last(link: &mut Screen) -> String {
-    let asked = link
-        .act(&ActionRequest {
-            request_id: "undo-wait".to_owned(),
-            action: ActionKind::UndoLastMerge,
-            item_id: None,
-            target: Some(TargetRef {
-                kind: Kind::Goal,
-                id: "G1".to_owned(),
-            }),
-            params: ActionParams::UndoLastMerge {
-                goal_id: Some("G1".to_owned()),
-                repo_id: None,
-            },
-            expect: Expect {
-                snapshot_seq: None,
-                item_version: None,
-                blueprint: None,
-                merge_id: Some("M2".to_owned()),
-            },
-        })
-        .unwrap();
+    let asked = link.act(&undo_last_request()).unwrap();
     assert_eq!(asked.status, ActionStatus::NeedsConfirm);
     asked.challenge.unwrap().challenge_id
 }
@@ -1027,11 +1030,14 @@ fn an_undo_refused_at_once_for_its_landed_branch_logs_why() {
     );
 }
 
+/// A canonical main that somebody else moved is no longer the repository a person accepted: an
+/// undo is refused when it is asked for, before its question and its checks.
 #[test]
-fn an_undo_refused_for_a_main_that_somebody_else_moved_logs_why() {
-    refused_at_once(
+fn an_undo_on_a_main_that_somebody_else_moved_is_refused_when_asked_for() {
+    let eng = LiveEngine::start_with_board(
         "undo-moved",
         |conn, root| {
+            landed_on_a_branch(conn, root);
             let src = root.join("src");
             run_git(&src, &["checkout", "-q", "--detach", "orch/G1"]);
             run_git(&src, &["commit", "-q", "--allow-empty", "-m", "theirs"]);
@@ -1043,8 +1049,13 @@ fn an_undo_refused_for_a_main_that_somebody_else_moved_logs_why() {
             })
             .unwrap();
         },
-        "undo refused: canonical main was moved",
+        |board| board.with_undo_check(|_wt, _scope| panic!("a check ran")),
     );
+    let refused = eng.connect().act(&undo_last_request()).unwrap();
+    assert_eq!(refused.status, ActionStatus::Rejected);
+    assert_eq!(refused.error.unwrap().code, "conflict");
+    assert!(refused.challenge.is_none());
+    assert_eq!(eng.reverts(), 0);
 }
 
 #[test]
