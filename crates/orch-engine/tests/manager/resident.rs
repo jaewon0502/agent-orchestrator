@@ -5837,6 +5837,54 @@ fn a_lost_login_moves_the_work_to_another_account_until_it_is_back() {
     }
 }
 
+/// §8.4: a build route whose only judge of another model is off asks for that judge.
+#[test]
+fn a_judge_that_is_switched_off_is_asked_for_once() {
+    use orch_contract::{ActionKind, TodoKind};
+    use orch_engine::uxview::{EngineFacts, TodoVersions, snapshot};
+
+    let f = Registered::new();
+    let asked = || {
+        let facts = EngineFacts::new("run-1", Fixed.now());
+        let snap = snapshot(&f.conn, &facts, Fixed.now(), &mut TodoVersions::new()).unwrap();
+        let rows = snap.todo.decide_now.into_iter();
+        let mut rows = rows.filter(|i| i.kind == TodoKind::NoCrossVerifier);
+        let row = rows.next();
+        assert!(rows.next().is_none());
+        row
+    };
+    let off = |id: &str, reason: Option<&str>| {
+        f.conn
+            .execute(
+                "UPDATE offerings SET disabled = ?2 IS NOT NULL, disabled_reason = ?2 WHERE id = ?1",
+                (id, reason),
+            )
+            .unwrap();
+    };
+    assert!(asked().is_none());
+    off(CRITIC, Some("turned off by a person"));
+    let row = asked().unwrap();
+    assert_eq!(row.item_id, "no_cross_verifier:all");
+    assert_eq!(row.actions[0].action, Some(ActionKind::OfferingEnable));
+    assert_eq!(row.actions[0].params[0].choices[0].value, CRITIC);
+    // Without its worker the build has another trouble, and a login has its own row.
+    off(WRITER, Some("turned off by a person"));
+    assert!(asked().is_none());
+    off(WRITER, None);
+    off(CRITIC, Some(orch_engine::manager::logins::LOGIN_MISSING));
+    assert!(asked().is_none());
+    off(CRITIC, None);
+    f.conn
+        .execute(
+            "INSERT INTO stops(scope, target, created_at) VALUES ('vendor', 'anthropic', 5.0)",
+            [],
+        )
+        .unwrap();
+    let row = asked().unwrap();
+    assert!(row.actions.is_empty());
+    assert_eq!(row.created_at, 5.0);
+}
+
 /// A queue stopped because git cannot update main is why every queued card waits.
 #[test]
 fn a_queued_card_says_that_the_merge_queue_is_stopped() {

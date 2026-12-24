@@ -8,12 +8,13 @@ use orch_contract::{
     ActionKind, ActionSpec, ChoiceOption, ConfirmNeed, Level, MessageKey, ParamSpec,
     PlainMessageRef, Scalar, TargetRef, TodoItem, TodoKind, Urgency,
 };
-use orch_store::{Connection, StoreError};
+use orch_store::{Connection, StoreError, read};
 
 use super::{action, item_id, message, row};
 use crate::hold_actions::{DRIFT_REASON, leak_disabled};
 use crate::manager::logins::waits_for_login;
 use crate::manager::stall;
+use crate::router::{Offering, lacks_cross_verifier, same_model};
 
 /// A configured route that is off, and since when.
 struct Off {
@@ -21,9 +22,10 @@ struct Off {
     harness: String,
     reason: String,
     since: f64,
+    /// Off after a leak: neither a login nor a key of these rows turns it on.
+    leaked: bool,
 }
 
-/// One that is off after a leak is left out: neither a login nor this row's keys turn it on.
 fn routes_off(conn: &Connection) -> Result<Vec<Off>, StoreError> {
     let mut stmt = conn.prepare(
         "SELECT id, harness, COALESCE(disabled_reason, ''), updated_at FROM offerings \
@@ -35,14 +37,14 @@ fn routes_off(conn: &Connection) -> Result<Vec<Off>, StoreError> {
             harness: r.get(1)?,
             reason: r.get(2)?,
             since: r.get(3)?,
+            leaked: false,
         })
     })?;
     let mut off = Vec::new();
     for route in rows {
-        let route = route?;
-        if !leak_disabled(conn, &route.id)? {
-            off.push(route);
-        }
+        let mut route = route?;
+        route.leaked = leak_disabled(conn, &route.id)?;
+        off.push(route);
     }
     Ok(off)
 }
@@ -55,7 +57,7 @@ pub(in crate::uxview) fn rows(
     let off = routes_off(conn)?;
     let mut logins: BTreeMap<&str, f64> = BTreeMap::new();
     let mut stopped: BTreeMap<&str, (f64, Vec<&str>)> = BTreeMap::new();
-    for o in &off {
+    for o in off.iter().filter(|o| !o.leaked) {
         if waits_for_login(&o.reason) {
             let since = logins.entry(&o.harness).or_insert(o.since);
             *since = since.min(o.since);
@@ -91,7 +93,69 @@ pub(in crate::uxview) fn rows(
             fyi.push(refused_row(harness, *at));
         }
     }
-    Ok(logins.chain(stopped).chain(baselines).chain(fyi).collect())
+    Ok(logins
+        .chain(stopped)
+        .chain(judge_row(conn, &off)?)
+        .chain(baselines)
+        .chain(fyi)
+        .collect())
+}
+
+/// Some build has no judge of another model left (§8.4 decision 3), because a person stopped
+/// or switched it off or a fault did. A limit, a rest and a missing login pass by themselves
+/// or have their own row.
+fn judge_row(conn: &Connection, off: &[Off]) -> Result<Option<TodoItem>, StoreError> {
+    let stops = read::active_stops(conn)?;
+    if off.is_empty() && stops.is_empty() {
+        return Ok(None);
+    }
+    let gone_since = |o: &Offering| {
+        let off = off
+            .iter()
+            .find(|r| r.id == o.id && !waits_for_login(&r.reason))
+            .map(|r| r.since);
+        off.or_else(|| {
+            let stop = stops.iter().find(|s| match s.scope.as_str() {
+                "offering" => s.target.as_deref() == Some(&o.id),
+                "vendor" => s.target.as_deref() == Some(&o.model_vendor),
+                _ => false,
+            });
+            stop.map(|s| s.created_at)
+        })
+    };
+    let Some((workers, judges)) = stall::build_routes(conn) else {
+        return Ok(None);
+    };
+    let (gone, left): (Vec<_>, Vec<_>) = judges.into_iter().partition(|v| gone_since(v).is_some());
+    let alone: Vec<_> = workers
+        .iter()
+        .filter(|w| gone_since(w).is_none() && lacks_cross_verifier(w, &left))
+        .collect();
+    let wanted: Vec<_> = gone
+        .iter()
+        .filter(|v| alone.iter().any(|w| !same_model(&w.model, &v.model)))
+        .collect();
+    let Some(since) = wanted.iter().filter_map(|v| gone_since(v)).reduce(f64::max) else {
+        return Ok(None);
+    };
+    let routes: Vec<&str> = off
+        .iter()
+        .filter(|r| !r.leaked && wanted.iter().any(|v| v.id == r.id))
+        .map(|r| r.id.as_str())
+        .collect();
+    let mut actions = Vec::new();
+    if !routes.is_empty() {
+        actions.push(turn_on(&routes));
+    }
+    Ok(Some(row(
+        item_id(TodoKind::NoCrossVerifier, "all"),
+        TodoKind::NoCrossVerifier,
+        Level::Warn,
+        None,
+        message(MessageKey::TodoNoCrossVerifierTitle, &[], Vec::new()),
+        since,
+        actions,
+    )))
 }
 
 /// Nothing runs on this CLI since it did something unexpected (§5). Another version of it

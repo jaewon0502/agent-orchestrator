@@ -24,6 +24,14 @@ pub fn dispatch_block_key(repo: &str) -> String {
     format!("repo:{repo}:dispatch_block")
 }
 
+/// The applied workers of builds, and their judges.
+pub(crate) fn build_routes(
+    conn: &Connection,
+) -> Option<(Vec<router::Offering>, Vec<router::Offering>)> {
+    let config = applied::routes(conn, "build").ok()?;
+    Some((config.workers, config.verifiers))
+}
+
 /// The note of a repository whose own tests cannot run on its main branch.
 pub(super) const BASELINE_UNUSABLE: &str = "baseline_unusable";
 
