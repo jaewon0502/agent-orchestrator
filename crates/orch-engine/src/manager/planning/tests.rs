@@ -1166,7 +1166,8 @@ fn a_card_file_of_the_person_is_checked_before_it_replaces_the_plan() -> Test {
     let before = room.goal().session.plan;
     let (id, now) = (room.goal.clone(), room.clock.now());
     let bad = r#"[{"slug":"a","kind":"build","title":"t","instructions":"i"}]"#;
-    assert!(!replace_cards(&mut room.db, &id, bad, now)?.is_empty());
+    let git = super::super::runtime::registered(&room.paths, &room.db, "R1")?;
+    assert!(!replace_cards(&mut room.db, &git, &id, bad, now)?.is_empty());
     assert_eq!(room.goal().session.plan, before);
 
     let specs = session::load_plan_specs(&room.db, &id)?.ok_or("no cards")?;
@@ -1176,7 +1177,7 @@ fn a_card_file_of_the_person_is_checked_before_it_replaces_the_plan() -> Test {
         .collect();
     file[0]["title"] = json!("My own title");
     let file = serde_json::Value::Array(file).to_string();
-    let left = replace_cards(&mut room.db, &id, &file, now)?;
+    let left = replace_cards(&mut room.db, &git, &id, &file, now)?;
     assert!(left.is_empty(), "{left:?}");
     let s = room.goal().session;
     assert_eq!(s.phase, GoalPhase::Launching);
@@ -1554,7 +1555,23 @@ fn what_intake_notices_about_accepted_cards_is_in_the_log() -> Test {
             .collect::<std::result::Result<_, _>>()?)
     };
     let files = noted(&room.db, "goal_state", "$.cards.add")?;
-    assert_eq!(files, [r#"[{"instruction_outside":"src/notes/store.py"}]"#]);
+    let outside = r#"[{"instruction_outside":"src/notes/store.py"}]"#;
+    assert_eq!(files, [outside]);
+
+    // The person's own card file is looked at like the model's.
+    let specs = session::load_plan_specs(&room.db, &room.goal)?.ok_or("no cards")?;
+    let mut file: Vec<_> = specs
+        .iter()
+        .map(super::super::codec::spec_to_value)
+        .collect();
+    file[2]["instructions"] = json!("Test what src/notes/store.py keeps.");
+    let params = ActionParams::LaunchReplaceCards {
+        cards_json: serde_json::Value::Array(file).to_string(),
+    };
+    let done = room.send(None, params);
+    assert_eq!(done.status, ActionStatus::Done, "{done:?}");
+    let files = noted(&room.db, "goal_state", "$.cards.\"whole-test\"")?;
+    assert_eq!(files, [outside]);
 
     // Two older lines of work own the file of the build card: it joins the first.
     let own = ["src/notes/add.py".to_owned()];

@@ -1482,8 +1482,10 @@ impl Board {
                 &["planning", "launching"],
                 |conn, goal| drive::revise_plan(conn, goal, text, now),
             )),
-            ActionParams::LaunchReplaceCards { cards_json, .. } => {
-                Some(launch_replace_cards_action(conn, req, cards_json, now))
+            ActionParams::LaunchReplaceCards { cards_json } => {
+                Some(self.resolve_abs_state_root(conn).and_then(|root| {
+                    launch_replace_cards_action(conn, req, &root, cards_json, now)
+                }))
             }
             ActionParams::PrepareRetry {} => Some(prepare_retry_action(conn, req, now)),
             ActionParams::PrepareBackToBlueprint {} => {
@@ -2337,38 +2339,25 @@ impl Board {
             return Ok(Ok(HoldActionOutcome::NotFound));
         };
         let abs_root = self.resolve_abs_state_root(conn)?;
-        let git = Git::new(&abs_root.join("gitconfig"), GitOptions::default()).map_err(drop)?;
-        let canonical = Canonical::new(git, Path::new(&repo.canonical_path));
-        let last = orch_store::read::list_attempts_for_card(conn, card_id)
-            .map_err(drop)?
-            .pop();
-        let (base_sha, start_tree) = match &last {
-            Some(attempt) => (attempt.base_sha.clone(), attempt.start_tree.clone()),
-            None => {
-                let main_sha = canonical.rev_parse("refs/heads/main").map_err(drop)?;
-                let main_tree = canonical.tree_of(&main_sha).map_err(drop)?;
-                (main_sha, main_tree)
-            }
-        };
-        let submitted = last
-            .as_ref()
-            .and_then(|a| a.result_tree.as_deref())
-            .filter(|t| !t.trim().is_empty());
-        let record = orch_store::read::kv_get(conn, &workspace_kv_key(card_id)).map_err(drop)?;
-        let recorded = |name: &str| record.as_ref()?.get(name)?.as_str();
-        // An attempt by hand was made in the folder of the record. What a person changed still
-        // counts from the worker's tree that folder was first filled with.
-        let by_hand = last.as_ref().is_some_and(|a| a.offering_id == "human");
-        let mut source = WorkspaceSource {
-            base_sha: Some(&base_sha),
-            start_tree: Some(&start_tree),
-            source_tree: recorded("source_tree").filter(|_| by_hand),
-            attempt: if by_hand {
-                recorded("source_attempt")
-            } else {
-                last.as_ref().map(|a| a.id.as_str())
-            },
-        };
+        let canonical = canonical_of(&abs_root, &repo)?;
+        let (base_sha, start_tree, source_tree) =
+            match orch_store::read::list_attempts_for_card(conn, card_id)
+                .map_err(drop)?
+                .pop()
+            {
+                Some(attempt) => {
+                    let source = attempt
+                        .result_tree
+                        .filter(|t| !t.trim().is_empty())
+                        .unwrap_or_else(|| attempt.start_tree.clone());
+                    (attempt.base_sha, attempt.start_tree, source)
+                }
+                None => {
+                    let main_sha = canonical.rev_parse("refs/heads/main").map_err(drop)?;
+                    let main_tree = canonical.tree_of(&main_sha).map_err(drop)?;
+                    (main_sha, main_tree.clone(), main_tree)
+                }
+            };
 
         let human_root = abs_root.join("human");
         if human_root.exists() {
@@ -2491,8 +2480,7 @@ impl Board {
         let Some(repo) = orch_store::work::get_repo(conn, &card.repo_id).map_err(drop)? else {
             return Ok(Finish::Now(Ok(HoldActionOutcome::NotFound)));
         };
-        let git = Git::new(&abs_root.join("gitconfig"), GitOptions::default()).map_err(drop)?;
-        let canonical = Canonical::new(git, Path::new(&repo.canonical_path));
+        let canonical = canonical_of(&abs_root, &repo)?;
         let result_tree = canonical
             .collect_tree(
                 &ws_canon,
@@ -3960,9 +3948,15 @@ fn failed_proof_action(
     })
 }
 
+fn canonical_of(abs_root: &Path, repo: &orch_store::work::RepoRow) -> Result<Canonical, ()> {
+    let git = Git::new(&abs_root.join("gitconfig"), GitOptions::default()).map_err(drop)?;
+    Ok(Canonical::new(git, Path::new(&repo.canonical_path)))
+}
+
 fn launch_replace_cards_action(
     conn: &mut Connection,
     req: &ActionRequest,
+    abs_root: &Path,
     cards_json: &str,
     now: f64,
 ) -> Result<ActionResponse, ()> {
@@ -3970,7 +3964,13 @@ fn launch_replace_cards_action(
         Ok(gid) => gid,
         Err(resp) => return Ok(resp),
     };
-    match crate::manager::planning::replace_cards(conn, &goal_id, cards_json, now) {
+    let goal = orch_store::read::get_goal(conn, &goal_id).map_err(drop)?;
+    let repo = goal.map(|g| orch_store::work::get_repo(conn, &g.repo_id));
+    let Some(repo) = repo.transpose().map_err(drop)?.flatten() else {
+        return Ok(not_found_response(req));
+    };
+    let canonical = canonical_of(abs_root, &repo)?;
+    match crate::manager::planning::replace_cards(conn, &canonical, &goal_id, cards_json, now) {
         Ok(violations) if violations.is_empty() => Ok(done_with_goal_effect(req, goal_id)),
         Ok(violations) => Ok(violations_response(req, violations)),
         Err(crate::manager::engine::Error::Invalid(_)) => Ok(bad_request_response(req)),

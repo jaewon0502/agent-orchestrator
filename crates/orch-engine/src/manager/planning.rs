@@ -1098,7 +1098,7 @@ fn take_cards(
     };
     let rounds = i64::from(round);
     if violations.is_empty() {
-        note_files(conn, cx, &s.goal_id, &specs, now)?;
+        note_files(conn, cx.git, &s.goal_id, &specs, now)?;
         return offer(conn, cx, s, bp, &specs, rounds, now);
     }
     if round < PLAN_ROUNDS {
@@ -1216,16 +1216,15 @@ fn main_paths(git: &Canonical) -> Option<Vec<String>> {
 }
 
 /// Write down which files of main the instructions of accepted cards name outside what the
-/// card may use (§3.1). Only the planner knows main; the other notes are written when the
-/// cards are stored.
+/// card may use (§3.1). The other notes need no main and are written when the cards are stored.
 fn note_files(
     conn: &mut Connection,
-    cx: &Context<'_>,
+    git: &Canonical,
     goal_id: &str,
     specs: &[CardSpec],
     now: f64,
 ) -> Result<()> {
-    let paths = main_paths(cx.git);
+    let paths = main_paths(git);
     let intake =
         session::try_intake(conn, goal_id, specs, paths.as_deref(), now).map_err(refused)?;
     let mut cards = serde_json::Map::new();
@@ -1242,15 +1241,15 @@ fn note_files(
             cards.insert(a.card.spec.slug.clone(), json!(files));
         }
     }
-    if cards.is_empty() {
+    let Some(goal) = read::get_goal(conn, goal_id)?.filter(|_| !cards.is_empty()) else {
         return Ok(());
-    }
+    };
     Ok(orch_store::write(conn, |tx| {
         super::engine::event(
             tx,
             "goal_state",
             crate::events::Level::Info,
-            &[("goal", goal_id), ("repo", cx.repo)],
+            &[("goal", goal_id), ("repo", &goal.repo_id)],
             json!({"reason": "instructions name other files", "cards": cards}),
             now,
         )
@@ -1598,6 +1597,7 @@ pub(crate) fn replace_design(
 /// is wrong with it, and then nothing changed.
 pub(crate) fn replace_cards(
     conn: &mut Connection,
+    git: &Canonical,
     goal_id: &str,
     file: &str,
     now: f64,
@@ -1625,6 +1625,7 @@ pub(crate) fn replace_cards(
     // The person is at the screen and starts it (§25.4 `Enter`).
     session::set_plan_preview_with_specs(conn, goal_id, &plan, Some(&specs), None, None, now)
         .map_err(refused)?;
+    note_files(conn, git, goal_id, &specs, now)?;
     forget(conn, goal_id)?;
     Ok(Vec::new())
 }
