@@ -15,11 +15,16 @@ use super::daemon::{Jobs, Services, job_env};
 use super::notify::{Desktop, Render, Webhook};
 use super::secrets::Secrets;
 use super::{Commands, setup_file};
+use orch_harness::Capability;
+
 use crate::policy::schema::AlertsPolicy;
 use crate::state::StatePaths;
 
 /// The manager and the watchdog.
 const JOBS: i64 = 2;
+
+/// Finds a program of the person by its name.
+pub type Find = dyn Fn(&str) -> Option<PathBuf> + Send + Sync;
 
 /// The operating system around one manager.
 pub struct Platform {
@@ -37,6 +42,10 @@ pub struct Platform {
     pub connect: Vec<String>,
     /// The environment the jobs' own is taken from.
     pub env: Vec<(String, String)>,
+    /// The CLIs this program has an adapter for.
+    pub clis: Vec<Capability>,
+    /// Where the person's CLI of that name is.
+    pub find: Arc<Find>,
     /// Gives the text of a message for a notice.
     pub render: Arc<Render>,
 }
@@ -309,6 +318,8 @@ pub(crate) mod tests {
             watchdog: words(&["/opt/orch", "__manager", "--watch"]),
             connect: words(&["/opt/orch", "cred", "add"]),
             env: vec![("PATH".to_owned(), "/bin".to_owned())],
+            clis: Vec::new(),
+            find: Arc::new(|_| None),
             render: Arc::new(|m, _| m.key.as_str().to_owned()),
         }
     }

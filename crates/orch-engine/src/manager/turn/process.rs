@@ -162,7 +162,7 @@ impl<G> Group<G> {
     // retry that counts nothing. Keeping such a seat out of use is a
     // follow-up for supervise().
     fn fail(&mut self, failure: WorkerFailure, stderr: &mut Stderr) -> WorkerFailure {
-        if !matches!(failure, Drift | SensitiveOutput) {
+        if !failure.is_drift() && failure != SensitiveOutput {
             self.stop(failure == Timeout, stderr);
         }
         let _ = self.reap();

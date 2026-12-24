@@ -578,7 +578,7 @@ impl<A: WorkerAdapter> Session<A> {
         let (status, stderr) = match ended {
             Ok(Ok(done)) => done,
             Ok(Err((error, stderr))) => {
-                if error != Drift && self.has_registered_secret(&stderr) {
+                if !error.is_drift() && self.has_registered_secret(&stderr) {
                     return Err(Failure::Infra(WorkerFailure::SensitiveOutput));
                 }
                 return Err(stream.finish_error(&self.adapter, error, &stderr, headroom));
@@ -618,9 +618,11 @@ impl<A: WorkerAdapter> Session<A> {
         run: impl FnOnce() -> Result<T>,
     ) -> Result<T> {
         stop(&self.paths)?;
-        if pinned::resolve(&self.paths, &self.adapter)? != self.exe
-            || file_id(&self.exe)? != self.identity
-        {
+        if pinned::resolve(&self.paths, &self.adapter)? != self.exe {
+            // Another version was taken since this one was chosen; the next turn runs it.
+            return Err(Transient);
+        }
+        if file_id(&self.exe)? != self.identity {
             return Err(Drift);
         }
         files_intact(launch)?;

@@ -3,6 +3,7 @@
 //! first one, of a version this build was tested with or of a newer one that takes the flags the
 //! adapter needs.
 
+use std::collections::BTreeSet;
 use std::ffi::CString;
 use std::fs::{File, Metadata};
 use std::io::{self, Read, Write as _};
@@ -20,6 +21,8 @@ use sha2::{Digest, Sha256};
 
 use super::ports::WorkerFailure::{self, Drift, Transient};
 use crate::state::StatePaths;
+
+pub mod follow;
 
 const MAX_STATE_BYTES: u64 = 1 << 20;
 const MAX_LINKS: usize = 8;
@@ -109,15 +112,7 @@ pub fn resolve(paths: &StatePaths, adapter: &impl WorkerAdapter) -> Result<PathB
 }
 
 fn current(paths: &StatePaths, harness: &str, tested: &str) -> Result<PathBuf, WorkerFailure> {
-    if !valid_name(harness)
-        || !paths.root.is_absolute()
-        || paths.root.components().any(|c| c == Component::ParentDir)
-    {
-        return Err(Drift);
-    }
-    let root = open_at(None, paths.root.to_str().ok_or(Drift)?, true)?;
-    let cli = open_at(Some(&root), "cli", true)?;
-    let dir = open_at(Some(&cli), harness, true)?;
+    let dir = folder(paths, harness)?;
     let state = open_at(Some(&dir), "state.json", false)?;
     let mut bytes = Vec::new();
     state
@@ -128,9 +123,42 @@ fn current(paths: &StatePaths, harness: &str, tested: &str) -> Result<PathBuf, W
         return Err(Drift);
     }
     let st: Value = serde_json::from_slice(&bytes).map_err(|_| Drift)?;
-    let v = st["current"].as_str().ok_or(Drift)?;
+    if st["v"] != 1 || st["harness"] != harness {
+        return Err(Drift);
+    }
+    kept(
+        paths,
+        harness,
+        tested,
+        &st,
+        st["current"].as_str().ok_or(Drift)?,
+    )
+}
+
+/// The folder of this harness's copies, each step of the way checked.
+fn folder(paths: &StatePaths, harness: &str) -> Result<File, WorkerFailure> {
+    if !valid_name(harness)
+        || !paths.root.is_absolute()
+        || paths.root.components().any(|c| c == Component::ParentDir)
+    {
+        return Err(Drift);
+    }
+    let root = open_at(None, paths.root.to_str().ok_or(Drift)?, true)?;
+    let cli = open_at(Some(&root), "cli", true)?;
+    open_at(Some(&cli), harness, true)
+}
+
+/// The executable of the copy of `v`, when the record in `st` still allows it.
+fn kept(
+    paths: &StatePaths,
+    harness: &str,
+    tested: &str,
+    st: &Value,
+    v: &str,
+) -> Result<PathBuf, WorkerFailure> {
+    let dir = folder(paths, harness)?;
     let parsed = version::parse_version(v).ok_or(Drift)?;
-    if st["v"] != 1 || st["harness"] != harness || version::version_text(parsed) != v {
+    if version::version_text(parsed) != v {
         return Err(Drift);
     }
     let entry = &st["versions"][v];
@@ -214,32 +242,63 @@ fn version_within(exe: &Path, env: &[(&str, &str)], limit: Duration) -> Option<S
     Some(version::version_text(version))
 }
 
-/// The free command of `harness` that lists the options its adapter passes: Codex takes them
-/// after `exec`, and the help of a CLI does not list those of its commands.
-fn help_args(harness: &str) -> &'static [&'static str] {
+/// The free commands of `harness` whose help lists options. The first has those its adapter
+/// passes: Codex takes them after `exec`, and the help of a CLI does not list those of its
+/// commands.
+fn helps(harness: &str) -> &'static [&'static [&'static str]] {
     match harness {
-        "codex" => &["exec", "--help"],
-        _ => &["--help"],
+        "codex" => &[&["exec", "--help"]],
+        "agy" => &[
+            &["--help"],
+            &["usage", "--help"],
+            &["models", "--help"],
+            &["acp", "--help"],
+        ],
+        _ => &[&["--help"]],
     }
 }
 
-/// Whether the option column of the help that `exe args` prints lists every one of `flags`.
-fn takes_flags(exe: &Path, args: &[&str], flags: &[&str], env: &[(&str, &str)]) -> bool {
-    let help = printed(exe, args, env, VERSION_TIMEOUT).unwrap_or_default();
-    // A flag that a description only mentions is not one the CLI takes: an option's line
-    // starts with a dash, and its description comes after a gap.
-    let listed: Vec<&str> = help
-        .lines()
-        .map(str::trim)
-        .filter(|line| line.starts_with('-'))
-        .flat_map(|line| {
-            line.split("  ")
-                .next()
-                .unwrap_or_default()
-                .split([',', ' ', '=', '['])
-        })
-        .collect();
-    flags.iter().all(|flag| listed.contains(flag))
+/// The options that the help of `exe` lists, those of a further command after its name.
+/// `None` when its first help cannot be read.
+fn options(exe: &Path, harness: &str, env: &[(&str, &str)]) -> Option<BTreeSet<String>> {
+    let mut all = BTreeSet::new();
+    for (i, args) in helps(harness).iter().enumerate() {
+        let help = printed(exe, args, env, VERSION_TIMEOUT);
+        if i == 0 && help.is_none() {
+            return None;
+        }
+        let scope = if i == 0 {
+            String::new()
+        } else {
+            format!("{} ", args[0])
+        };
+        // A flag that a description only mentions is not one the CLI takes: an option's line
+        // starts with a dash, and its description comes after a gap.
+        all.extend(
+            help.unwrap_or_default()
+                .lines()
+                .map(str::trim)
+                .filter(|line| line.starts_with('-'))
+                .flat_map(|line| {
+                    line.split("  ")
+                        .next()
+                        .unwrap_or_default()
+                        .split([',', ' ', '=', '['])
+                })
+                .filter(|word| word.starts_with('-'))
+                .map(|flag| format!("{scope}{flag}")),
+        );
+    }
+    Some(all)
+}
+
+/// Those of `flags` that are not among `options`.
+fn lacks(options: Option<&BTreeSet<String>>, flags: &[&str]) -> Vec<String> {
+    flags
+        .iter()
+        .filter(|flag| !options.is_some_and(|all| all.contains(**flag)))
+        .map(|flag| (*flag).to_owned())
+        .collect()
 }
 
 /// What the free command `exe args` prints on either stream (agy's help goes to stderr).
@@ -266,6 +325,12 @@ pub struct Installed {
 #[must_use]
 pub fn tested_range(adapter: &impl WorkerAdapter) -> &'static str {
     adapter.capability().tested_versions
+}
+
+/// What this build knows of the adapter's CLI, for the manager that follows it.
+#[must_use]
+pub fn capability(adapter: &impl WorkerAdapter) -> orch_harness::Capability {
+    adapter.capability().clone()
 }
 
 /// The environment that keeps a CLI from updating itself (§4.7).
@@ -341,95 +406,194 @@ fn pin_tested(
     found: &Path,
 ) -> Result<String, NoPin> {
     let dir = paths.root.join("cli").join(harness);
-    let state_path = dir.join("state.json");
     if let Ok(exe) = current(paths, harness, tested) {
         let version = version_at(paths, harness, &exe).ok_or(NoPin::Io)?;
         return Ok(version.to_owned());
     }
     let installed = version_of(found, env).ok_or(NoPin::Unusable)?;
     let real = found.canonicalize().map_err(|_| NoPin::Io)?;
-    let is_tested = |v: &str| {
-        version::version_in_range(version::parse_version(v), tested).is_ok_and(|inside| inside)
-    };
-    let older = || older_builds(found).into_iter().find(|(v, _)| is_tested(v));
-    let (version, source, how) = if is_tested(&installed) {
+    let name = named(found, harness)?;
+    make_private(&dir)?;
+    let state = read_state(&dir, harness)?;
+    let was = state["current"].as_str().unwrap_or_default();
+    // The vendor turned the current one away: only a newer one helps.
+    let floor = (state["versions"][was]["stopped"]["why"] == "upgrade")
+        .then(|| version::parse_version(was))
+        .flatten();
+    let takes = |v: &str| !refused(&state, v, tested) && version::parse_version(v) > floor;
+    let previous = state["previous"].as_str().unwrap_or_default();
+    let (version, source, how) = if in_range(&installed, tested) && takes(&installed) {
         (installed, real, "code_range")
-    } else if let Some((version, build)) = older() {
+    } else if takes(previous) && kept(paths, harness, tested, &state, previous).is_ok() {
+        let previous = previous.to_owned();
+        let _lock = locked(&dir)?;
+        let mut state = read_state(&dir, harness)?;
+        state["current"] = json!(previous);
+        state["previous"] = Value::Null;
+        save_state(&dir, &state)?;
+        return Ok(previous);
+    } else if let Some((version, build)) = older_builds(found)
+        .into_iter()
+        .find(|(v, _)| in_range(v, tested) && takes(v))
+    {
         (version, build, "code_range")
-    } else if above(&installed, tested) {
+    } else if above(&installed, tested) && takes(&installed) {
         (installed, real, "auto_free_check")
     } else {
         return Err(NoPin::Untested(installed));
     };
-    let name = found
+    let staged = Staged::new(&dir, &source, name, &version, env)?;
+    let options = options(&staged.exe(), harness, env);
+    // The bytes that are kept are the ones checked.
+    if how == "auto_free_check" && !lacks(options.as_ref(), flags).is_empty() {
+        return Err(NoPin::Untested(version));
+    }
+    let _lock = locked(&dir)?;
+    let mut state = read_state(&dir, harness)?;
+    staged.keep(&dir, &mut state, &version, &source, how, options)?;
+    state["previous"] = Value::Null;
+    state["current"] = json!(version);
+    save_state(&dir, &state)?;
+    current(paths, harness, tested).map_err(|_| NoPin::Io)?;
+    Ok(version)
+}
+
+fn in_range(v: &str, tested: &str) -> bool {
+    version::version_in_range(version::parse_version(v), tested).is_ok_and(|inside| inside)
+}
+
+/// Whether the copy of `v` was turned away or stopped. A version rejected while it was not a
+/// tested one is taken again once this build was tested with it (§4.7).
+fn refused(state: &Value, v: &str, tested: &str) -> bool {
+    let entry = &state["versions"][v];
+    let since_tested = entry["rejected_in_range"] == false && in_range(v, tested);
+    (!entry["rejected"].is_null() && !since_tested) || !entry["stopped"].is_null()
+}
+
+/// The name the copy of `found` gets.
+fn named<'a>(found: &'a Path, harness: &str) -> Result<&'a str, NoPin> {
+    found
         .file_name()
         .and_then(|n| n.to_str())
         .filter(|n| valid_name(n) && valid_name(harness))
-        .ok_or(NoPin::Unusable)?;
-    make_private(&dir)?;
-    // A state this version cannot read, such as one another tool is writing, stays as it is.
-    let mut state = match std::fs::read(&state_path) {
+        .ok_or(NoPin::Unusable)
+}
+
+/// The pin state in `dir`. One this version cannot read, such as one another tool is writing,
+/// stays as it is.
+fn read_state(dir: &Path, harness: &str) -> Result<Value, NoPin> {
+    match std::fs::read(dir.join("state.json")) {
         Ok(bytes) => serde_json::from_slice::<Value>(&bytes)
             .ok()
             .filter(|s| s["v"] == 1 && s["harness"] == harness && s["versions"].is_object())
-            .ok_or(NoPin::Io)?,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            json!({"v": 1, "harness": harness, "current": null, "previous": null, "versions": {}})
-        }
-        Err(_) => return Err(NoPin::Io),
-    };
-    let known = &state["versions"][&version];
-    if !known["rejected"].is_null() || !known["stopped"].is_null() {
-        return Err(NoPin::Untested(version));
+            .ok_or(NoPin::Io),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(
+            json!({"v": 1, "harness": harness, "current": null, "previous": null, "versions": {}}),
+        ),
+        Err(_) => Err(NoPin::Io),
     }
-    let stage = tempfile::Builder::new()
-        .prefix(".stage-")
-        .permissions(std::fs::Permissions::from_mode(0o700))
-        .tempdir_in(&dir)
-        .map_err(|_| NoPin::Io)?;
-    let (inside, sha256) = copy_build(&source, name, stage.path()).map_err(|_| NoPin::Io)?;
-    let staged = stage.path().join(&inside);
-    // The copy itself must run: a script that needs the files around it does not.
-    if version_within(&staged, env, FIRST_RUN).as_deref() != Some(version.as_str()) {
-        return Err(NoPin::Unusable);
-    }
-    // The bytes that are kept are the ones checked.
-    if how == "auto_free_check" && !takes_flags(&staged, help_args(harness), flags, env) {
-        return Err(NoPin::Untested(version));
-    }
-    let version_dir = dir.join(&version);
-    make_private(&version_dir)?;
-    let top = inside.iter().next().ok_or(NoPin::Io)?;
-    let kept = version_dir.join(top);
-    // A bundle whose record was lost: a folder is not replaced by a rename as a file is.
-    if kept.symlink_metadata().is_ok_and(|m| m.is_dir()) {
-        std::fs::rename(&kept, stage.path().join(".old")).map_err(|_| NoPin::Io)?;
-    }
-    std::fs::rename(stage.path().join(top), &kept).map_err(|_| NoPin::Io)?;
-    let exe = version_dir.join(&inside);
-    let meta = exe.metadata().map_err(|_| NoPin::Io)?;
-    state["previous"] = Value::Null;
-    state["current"] = json!(version);
-    state["versions"][&version] = json!({
-        "mode": "copy",
-        "exe": exe.to_str().ok_or(NoPin::Io)?,
-        "source_path": source.to_str(),
-        "size": meta.len(),
-        "mtime_ns": mtime_ns(&meta).ok_or(NoPin::Io)?,
-        "sha256": sha256,
-        "how": how,
-        "promoted_at": utc_now().ok_or(NoPin::Io)?,
-        "rejected": null,
-        "stopped": null,
-        "attempts": 0,
-    });
-    let mut file = tempfile::NamedTempFile::new_in(&dir).map_err(|_| NoPin::Io)?;
+}
+
+fn save_state(dir: &Path, state: &Value) -> Result<(), NoPin> {
+    let mut file = tempfile::NamedTempFile::new_in(dir).map_err(|_| NoPin::Io)?;
     file.write_all(format!("{state:#}\n").as_bytes())
         .and_then(|()| file.as_file().sync_all())
         .map_err(|_| NoPin::Io)?;
-    file.persist(&state_path).map_err(|_| NoPin::Io)?;
-    current(paths, harness, tested).map_err(|_| NoPin::Io)?;
-    Ok(version)
+    file.persist(dir.join("state.json"))
+        .map_err(|_| NoPin::Io)?;
+    Ok(())
+}
+
+/// Hold the pin state of `dir`, as the reference does, until the result is dropped. Nobody
+/// runs a CLI or copies one while holding it.
+fn locked(dir: &Path) -> Result<File, NoPin> {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(dir.join(".lock"))
+        .map_err(|_| NoPin::Io)?;
+    file.lock().map_err(|_| NoPin::Io)?;
+    Ok(file)
+}
+
+/// A copy of a build that runs, not yet among the kept ones.
+struct Staged {
+    stage: tempfile::TempDir,
+    inside: PathBuf,
+    sha256: String,
+}
+
+impl Staged {
+    fn new(
+        dir: &Path,
+        source: &Path,
+        name: &str,
+        version: &str,
+        env: &[(&str, &str)],
+    ) -> Result<Self, NoPin> {
+        let stage = tempfile::Builder::new()
+            .prefix(".stage-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in(dir)
+            .map_err(|_| NoPin::Io)?;
+        let (inside, sha256) = copy_build(source, name, stage.path()).map_err(|_| NoPin::Io)?;
+        let staged = Self {
+            stage,
+            inside,
+            sha256,
+        };
+        // The copy itself must run: a script that needs the files around it does not.
+        if version_within(&staged.exe(), env, FIRST_RUN).as_deref() != Some(version) {
+            return Err(NoPin::Unusable);
+        }
+        Ok(staged)
+    }
+
+    fn exe(&self) -> PathBuf {
+        self.stage.path().join(&self.inside)
+    }
+
+    /// Move it to its place and record it in `state`.
+    fn keep(
+        self,
+        dir: &Path,
+        state: &mut Value,
+        version: &str,
+        source: &Path,
+        how: &str,
+        options: Option<BTreeSet<String>>,
+    ) -> Result<(), NoPin> {
+        let version_dir = dir.join(version);
+        make_private(&version_dir)?;
+        let top = self.inside.iter().next().ok_or(NoPin::Io)?;
+        let kept = version_dir.join(top);
+        // A bundle whose record was lost: a folder is not replaced by a rename as a file is.
+        if kept.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+            std::fs::rename(&kept, self.stage.path().join(".old")).map_err(|_| NoPin::Io)?;
+        }
+        std::fs::rename(self.stage.path().join(top), &kept).map_err(|_| NoPin::Io)?;
+        let exe = version_dir.join(&self.inside);
+        let meta = exe.metadata().map_err(|_| NoPin::Io)?;
+        state["versions"][version] = json!({
+            "mode": "copy",
+            "exe": exe.to_str().ok_or(NoPin::Io)?,
+            "source_path": source.to_str(),
+            "size": meta.len(),
+            "mtime_ns": mtime_ns(&meta).ok_or(NoPin::Io)?,
+            "sha256": self.sha256,
+            "how": how,
+            "promoted_at": utc_now().ok_or(NoPin::Io)?,
+            "rejected": null,
+            "stopped": null,
+            "attempts": 0,
+            "flags": options,
+        });
+        Ok(())
+    }
 }
 
 /// The time now as the reference records it, `2026-12-22T09:00:00Z`.
@@ -851,7 +1015,7 @@ mod tests {
             fs::remove_file(base.join("cli/fake/state.json")).unwrap();
         }
         let left = fs::read_dir(base.join("cli/fake")).unwrap().count();
-        assert_eq!(left, 1, "only the version folder");
+        assert_eq!(left, 2, "only the version folder and the lock");
     }
 
     #[test]

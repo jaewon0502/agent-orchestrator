@@ -10,6 +10,7 @@ pub mod blind;
 pub mod checker;
 pub mod claim;
 pub mod cli;
+mod clis;
 pub mod codec;
 mod commit;
 pub mod diff_view;

@@ -11,7 +11,7 @@ use super::end_mark::{EndMark, SNAPSHOT_FAILED, Source};
 use super::engine::{Engine, Result, event};
 use super::ports::WorkerFailure;
 use crate::events::Level;
-use crate::hold_actions::DRIFT_REASON;
+use crate::hold_actions::{DRIFT_REASON, UPGRADE_REASON};
 use crate::model::Card;
 use crate::router::Offering;
 
@@ -91,7 +91,8 @@ impl WorkerFailure {
             Self::LoginRequired => (Outcome::AuthInvalid, LOGIN_REQUIRED),
             Self::ModelUnavailable => (Outcome::ModelUnavailable, "requested model unavailable"),
             Self::BillingBlocked => (Outcome::BillingBlocked, "subscription billing blocked"),
-            Self::Drift => (Outcome::HarnessDrift, DRIFT_REASON),
+            Self::Drift | Self::WrongVersion => (Outcome::HarnessDrift, DRIFT_REASON),
+            Self::UpgradeRequired => (Outcome::HarnessDrift, UPGRADE_REASON),
             // A turn reports this as a task failure; a probe that hits it is retried.
             Self::OutputCap => (Outcome::Transient, "worker printed past the output cap"),
             Self::LimitReached | Self::LimitUntil(_) => {
@@ -124,14 +125,19 @@ impl WorkerFailure {
                     now,
                 )?;
             }
-            Self::LoginRequired | Self::ModelUnavailable | Self::Drift => {
+            Self::LoginRequired
+            | Self::ModelUnavailable
+            | Self::Drift
+            | Self::WrongVersion
+            | Self::UpgradeRequired => {
+                let whole_cli = self.is_drift() || self == Self::UpgradeRequired;
                 let mut seen = BTreeSet::new();
                 for o in all {
-                    if (o.id == used.id || (self == Self::Drift && o.harness == used.harness))
+                    if (o.id == used.id || (whole_cli && o.harness == used.harness))
                         && seen.insert(&o.id)
                         // One already off keeps its reason: a new CLI version turns back on
                         // only what this drift turned off.
-                        && !(self == Self::Drift && disabled(tx, &o.id)?)
+                        && !(whole_cli && disabled(tx, &o.id)?)
                     {
                         routes::disable(
                             tx,

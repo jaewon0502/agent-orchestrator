@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use orch_store::write::kv_set;
@@ -17,12 +18,13 @@ use super::claim::{Claim, StopKind};
 use super::end_mark::EndMark;
 use super::engine::{CardCache, Engine, Error, Result};
 use super::live::{Live, Output};
+use super::pinned::follow::{self, After, Followed};
 use super::places::Places;
 use super::planning::{self, Planner, Planning};
 use super::ports::{Clock, Facts, LiveJudge, Pressure, Pump, WorkResult, WorkerFailure};
 use super::proofs::Proofs;
 use super::runtime::{self, PhaseContext, ReviewMode, Turn};
-use super::{backpressure, holds, peaks, rules, stall};
+use super::{backpressure, clis, holds, peaks, rules, stall};
 use crate::admission::{MacPoint, Mode, Reservation, ShedCandidate, ShedState, pick_victim};
 use crate::criteria::DoneCriterion;
 use crate::gitops::Canonical;
@@ -117,6 +119,8 @@ struct Running {
     /// The most it was measured to take so far; 0 before the first measurement.
     seen: i64,
     pressure: Pressure,
+    /// The version of the CLI it runs.
+    cli: Option<String>,
 }
 
 // Only a collectable pre-dispatch baseline can be shared by waiting
@@ -176,6 +180,11 @@ const CHECKS_POLL: Duration = Duration::from_millis(50);
 /// the screen.
 const LOOK_EVERY: f64 = 5.0;
 
+/// How often the CLIs on PATH are looked at, and how soon again while one has no copy to run
+/// or was just followed (§4.7).
+const CLIS_EVERY: f64 = 6.0 * 3600.0;
+const CLIS_SOON: f64 = 600.0;
+
 /// Seconds a foreground manager without a screen or anything to do stays (§26.7).
 const UNWATCHED_END: f64 = 60.0;
 
@@ -232,6 +241,9 @@ pub struct Resident<'a, P> {
     jobs_seen: Option<(orch_contract::RunMode, f64)>,
     /// When to look next for a login that was lost or came back.
     logins_at: f64,
+    /// When to look at the CLIs on PATH next, and the look that is on.
+    clis_at: f64,
+    clis: Option<JoinHandle<Vec<(String, Followed)>>>,
     /// The kept values that are masked, by their dates, and the webhook's name.
     masked: Option<(Vec<(String, f64)>, String)>,
     /// When to look next for something to tell the person outside the screen.
@@ -574,6 +586,8 @@ impl<'a, P: Pool> Resident<'a, P> {
             source_guard,
             jobs_seen: None,
             logins_at: 0.0,
+            clis_at: 0.0,
+            clis: None,
             masked: None,
             tell_at: 0.0,
             telling: None,
@@ -1282,6 +1296,7 @@ impl<'a, P: Pool> Resident<'a, P> {
         if now >= self.logins_at {
             self.logins_at = now + LOOK_EVERY;
             changed |= super::logins::sync(&mut self.conn, &self.paths, now)?;
+            changed |= self.follow_clis()?;
             self.mask_kept();
         }
         let paused = crate::control::paused(&self.conn)? || self.lease_loss_pause_pending;
@@ -1621,6 +1636,13 @@ impl<'a, P: Pool> Resident<'a, P> {
         facts.pressure = running.pressure;
         // A failure that keeps no work brings no facts either.
         facts.scope = facts.scope.or_else(|| running.claim.take_scope());
+        let ended = match &result {
+            WorkResult::Infra(failure) => Some(*failure),
+            _ => None,
+        };
+        // A run that was stopped or that started no CLI tells nothing of it.
+        let told = facts.usage.is_some() && !matches!(result, WorkResult::Stopped { .. })
+            || matches!(result, WorkResult::Collected(ref turn) if !turn.stopped);
         step_engine(
             &mut self.conn,
             &self.repo,
@@ -1630,7 +1652,100 @@ impl<'a, P: Pool> Resident<'a, P> {
             &self.cards,
             self.clock,
         )
-        .finish_claim(&running.claim, result.observed(facts))
+        .finish_claim(&running.claim, result.observed(facts))?;
+        self.note_cli(running, ended, told)
+    }
+
+    /// What an ended run tells of the CLI version it ran (§4.7).
+    fn note_cli(
+        &mut self,
+        running: &Running,
+        ended: Option<WorkerFailure>,
+        told: bool,
+    ) -> Result<()> {
+        let platform = self.board().and_then(Board::platform);
+        let (Some(platform), Some(version)) = (platform, &running.cli) else {
+            return Ok(());
+        };
+        let job = running.claim.work();
+        let harness = &job.offering.harness;
+        let Some(cap) = platform.clis.iter().find(|c| c.harness == harness) else {
+            return Ok(());
+        };
+        let paths = &self.paths;
+        let after = match ended {
+            Some(failure) if failure.is_drift() => {
+                let sign = failure == WorkerFailure::WrongVersion;
+                follow::drifted(
+                    paths,
+                    harness,
+                    cap.tested_versions,
+                    version,
+                    &job.card.id,
+                    sign,
+                )
+            }
+            Some(WorkerFailure::UpgradeRequired) => follow::outdated(paths, harness, version),
+            _ => {
+                if told {
+                    follow::ran(paths, harness, version);
+                }
+                return Ok(());
+            }
+        };
+        if after == After::Stopped {
+            self.clis_at = 0.0;
+        }
+        clis::after(&mut self.conn, harness, version, &after, self.clock.now())
+    }
+
+    /// Look at the CLIs on PATH beside the steps, for those the routes use: at the start,
+    /// every six hours, and every ten minutes while one has no copy to run (§4.7).
+    fn follow_clis(&mut self) -> Result<bool> {
+        let now = self.clock.now();
+        if let Some(looking) = self.clis.take_if(|looking| looking.is_finished()) {
+            let looks = looking.join().unwrap_or_default();
+            let soon = looks
+                .iter()
+                .any(|(_, look)| matches!(look, Followed::Stopped { .. } | Followed::Now { .. }));
+            self.clis_at = now + if soon { CLIS_SOON } else { CLIS_EVERY };
+            return clis::record(&mut self.conn, &looks, now);
+        }
+        if self.clis.is_some() || now < self.clis_at {
+            return Ok(false);
+        }
+        let Some(platform) = self.board().and_then(Board::platform).map(Arc::clone) else {
+            return Ok(false);
+        };
+        self.clis_at = now + CLIS_SOON;
+        let used: Vec<String> = {
+            let mut routes = self
+                .conn
+                .prepare("SELECT DISTINCT harness FROM offerings WHERE in_config = 1")
+                .map_err(orch_store::StoreError::from)?;
+            let rows = routes
+                .query_map([], |row| row.get(0))
+                .map_err(orch_store::StoreError::from)?;
+            rows.collect::<std::result::Result<_, _>>()
+                .map_err(orch_store::StoreError::from)?
+        };
+        let mut ours = platform.clis.clone();
+        ours.retain(|cap| used.iter().any(|harness| harness == cap.harness));
+        if ours.is_empty() {
+            return Ok(false);
+        }
+        self.clis = std::thread::Builder::new()
+            .name("orch-clis".into())
+            .spawn(move || {
+                let look = |cap: orch_harness::Capability| {
+                    let found = (platform.find)(cap.harness);
+                    let look = follow::follow(&platform.paths, &cap, found.as_deref());
+                    (cap.harness.to_owned(), look)
+                };
+                ours.into_iter().map(look).collect()
+            })
+            .ok();
+        Ok(false)
     }
 
     fn resume(
@@ -2052,12 +2167,14 @@ impl<'a, P: Pool> Resident<'a, P> {
             let job = claim.work();
             let id = job.attempt_id.to_owned();
             let peak = peaks::expected(&self.conn, &job.offering.harness, card.spec.kind)?;
+            let cli = crate::hold_actions::pinned_version(&self.paths.root, &job.offering.harness);
             let running = Running {
                 claim,
                 config,
                 peak,
                 seen: 0,
                 pressure: Pressure::default(),
+                cli,
             };
             self.places.gate.record_admit(&id, self.clock.now());
             let seat = bound.ok_or(Error::Invalid("claim has no worker binding"))?;
@@ -3139,6 +3256,76 @@ pub(super) mod tests {
         Ok((paths, db))
     }
 
+    fn operator() -> ServerOptions {
+        ServerOptions::new(Arc::new(|_| {
+            crate::human::server::PeerContext::new(
+                None,
+                crate::peercheck::PeerVerdict {
+                    level: crate::peercheck::PeerLevel::Operate,
+                    reasons: Vec::new(),
+                    agent: None,
+                },
+            )
+        }))
+    }
+
+    #[test]
+    fn the_clis_on_path_are_looked_at_beside_the_steps() -> Test {
+        use crate::platform::promote::tests::{launchctl, platform};
+        let tmp = tempfile::tempdir()?;
+        let (paths, mut db) = without_work(tmp.path())?;
+        let policy = apply::tests::folder("[hosts.mac]\nkind = 'mac'\n", apply::tests::ROUTES);
+        let plan = apply::plan(&db, policy.path())?;
+        apply::apply(&mut db, policy.path(), &plan.hash, 2.0)?;
+        let clock = StepClock(Cell::new(100.0));
+        let mut measure = roomy;
+        let mut judge = Nothing::default();
+        let mut resident = resident_at(&paths, &clock, &mut measure)?;
+        let asked: Arc<Mutex<Vec<String>>> = Arc::default();
+        let mut platform = platform(&paths.root, launchctl(true));
+        platform.clis = ["claude", "never-in-a-route"]
+            .map(|harness| orch_harness::Capability {
+                harness,
+                ..follow::tests::CAP
+            })
+            .into();
+        let heard = Arc::clone(&asked);
+        platform.find = Arc::new(move |name| {
+            heard.lock().unwrap().push(name.to_owned());
+            None
+        });
+        let board =
+            Board::reading(policy.path().to_owned(), None).with_platform(Arc::new(platform));
+        resident.serve_humans_with_board(operator(), board)?;
+        let row = |db: &Connection| orch_store::notices::get(db, "cli_stopped:claude");
+
+        resident.step(&mut judge)?;
+        let looked = |resident: &Resident<'_, Seats>| {
+            for _ in 0..500 {
+                if resident.clis.as_ref().is_none_or(JoinHandle::is_finished) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("the look at the CLIs does not end");
+        };
+        looked(&resident);
+        assert_eq!(*asked.lock().unwrap(), ["claude"], "a route uses it");
+        assert!(row(&db)?.is_none());
+        clock.0.set(100.0 + LOOK_EVERY);
+        resident.step(&mut judge)?;
+        assert_eq!(row(&db)?.map(|n| n.level), Some("high".to_owned()));
+        // Without a copy to run it looks again after ten minutes.
+        clock.0.set(100.0 + CLIS_SOON);
+        resident.step(&mut judge)?;
+        assert!(resident.clis.is_none());
+        clock.0.set(110.0 + CLIS_SOON);
+        resident.step(&mut judge)?;
+        looked(&resident);
+        assert_eq!(asked.lock().unwrap().len(), 2);
+        Ok(())
+    }
+
     /// §19.4, §23.2: in unattended mode a job that is gone is a row, a full stop leaves the
     /// manager running, and going back to foreground takes the jobs away.
     #[test]
@@ -3164,19 +3351,9 @@ pub(super) mod tests {
         let mut resident = resident_at(&paths, &clock, &mut measure)?;
         let tools = launchctl(true);
         let platform = Arc::new(platform(&paths.root, tools.clone()));
-        let peer = ServerOptions::new(Arc::new(|_| {
-            crate::human::server::PeerContext::new(
-                None,
-                crate::peercheck::PeerVerdict {
-                    level: crate::peercheck::PeerLevel::Operate,
-                    reasons: Vec::new(),
-                    agent: None,
-                },
-            )
-        }));
         let board =
             Board::reading(policy.path().to_owned(), None).with_platform(Arc::clone(&platform));
-        resident.serve_humans_with_board(peer, board)?;
+        resident.serve_humans_with_board(operator(), board)?;
         let row = |db: &Connection| orch_store::notices::get(db, crate::manager::DAEMON_MISSING);
 
         assert_eq!(resident.step(&mut judge)?, Step::Progress);

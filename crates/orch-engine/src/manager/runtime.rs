@@ -387,7 +387,7 @@ pub fn worker_with_environment<A: Adapter>(
     let Some(adapter) = bind(selected).map_err(|e| {
         Error::Invalid(match e {
             WorkerFailure::LoginRequired => "managed login unavailable",
-            WorkerFailure::Drift => "managed CLI changed",
+            WorkerFailure::Drift | WorkerFailure::WrongVersion => "managed CLI changed",
             _ => "worker binding unavailable",
         })
     })?

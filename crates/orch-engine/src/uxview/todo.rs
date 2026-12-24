@@ -379,9 +379,12 @@ pub(super) fn board(inputs: &Inputs<'_>) -> TodoBoard {
     for hold in &inputs.holds {
         add(unhold_row(hold));
     }
+    let mut news = Vec::new();
     for notice in inputs.notices {
-        if let Some(item) = notice_row(notice) {
-            add(item);
+        match notice_row(notice) {
+            Some(item) if item.urgency == Urgency::Fyi => news.push(item),
+            Some(item) => add(item),
+            None => {}
         }
     }
     if let Some(pending) = inputs.pending_apply {
@@ -416,6 +419,9 @@ pub(super) fn board(inputs: &Inputs<'_>) -> TodoBoard {
     }
     if let Some(skills) = inputs.pending_skills {
         let item = skills_confirm_row(skills);
+        fyi_rows.entry(item.item_id.clone()).or_insert(item);
+    }
+    for item in news {
         fyi_rows.entry(item.item_id.clone()).or_insert(item);
     }
     let mut fyi: Vec<TodoItem> = fyi_rows.into_values().collect();
@@ -612,10 +618,22 @@ fn notice_row(n: &Notice) -> Option<TodoItem> {
             };
             (title, vec![connect])
         }
+        TodoKind::CliFollowed => (
+            MessageKey::TodoCliFollowedTitle,
+            vec![open_screen("detect", MessageKey::ViewDetect)],
+        ),
+        TodoKind::CliRefused => (
+            MessageKey::TodoCliRefusedTitle,
+            vec![open_screen("detect", MessageKey::ViewDetect)],
+        ),
+        TodoKind::CliStopped => (
+            MessageKey::TodoCliStoppedTitle,
+            vec![open_screen("detect", MessageKey::ViewDetect)],
+        ),
         _ => return None,
     };
     let level = serde_json::from_value(serde_json::Value::String(n.level.clone())).ok()?;
-    Some(row(
+    let mut item = row(
         n.key.clone(),
         kind,
         level,
@@ -623,7 +641,18 @@ fn notice_row(n: &Notice) -> Option<TodoItem> {
         message(key, &[], Vec::new()),
         n.created_at,
         actions,
-    ))
+    );
+    if matches!(kind, TodoKind::CliFollowed | TodoKind::CliRefused) {
+        item.urgency = Urgency::Fyi;
+    }
+    if matches!(
+        kind,
+        TodoKind::CliFollowed | TodoKind::CliRefused | TodoKind::CliStopped
+    ) {
+        // Names, versions and flags, the same in every language.
+        item.detail = Some(shown(&n.text_ko, TextOrigin::Engine));
+    }
+    Some(item)
 }
 
 fn skills_confirm_row(summary: PendingSkillsSummary) -> TodoItem {

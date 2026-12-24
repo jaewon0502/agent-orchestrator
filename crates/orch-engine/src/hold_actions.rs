@@ -35,6 +35,8 @@ pub const MAX_CARD_JSON_BYTES: usize = 64 * 1024;
 
 /// The reason [`crate::manager`] writes on the offerings a CLI drift turns off.
 pub(crate) const DRIFT_REASON: &str = "unexpected CLI behavior";
+/// `offerings.disabled_reason` when the vendor wants a newer CLI (§4.7).
+pub(crate) const UPGRADE_REASON: &str = "the CLI needs an update";
 const MAX_CLI_STATE: u64 = 1 << 20;
 
 /// Outcome of [`enable_offering`].
@@ -128,7 +130,7 @@ pub fn enable_offering(
 }
 
 /// The version of the copy the manager runs for `harness`, as its pin state records it.
-fn pinned_version(state_root: &Path, harness: &str) -> Option<String> {
+pub(crate) fn pinned_version(state_root: &Path, harness: &str) -> Option<String> {
     // The harness comes from the offerings table and names one folder.
     if harness.is_empty()
         || !harness
@@ -151,50 +153,63 @@ fn pinned_version(state_root: &Path, harness: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// Keep each drift disable to its CLI version (§5): note the pinned version on a new one, and
-/// turn on those noted with a version the manager no longer runs. One off after a leak stays
-/// off. Returns whether any came back.
+/// The offerings off for `reason` of a CLI, with their harness and the whole reason.
+fn off_for(conn: &Connection, reason: &str) -> Result<Vec<(String, String, String)>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT id, harness, disabled_reason FROM offerings \
+         WHERE disabled = 1 AND disabled_reason LIKE ?1 || '%'",
+    )?;
+    let rows = stmt.query_map([reason], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// Keep each disable for a CLI's behavior to its version (§4.7, §5): note the pinned version on
+/// a new one, and turn on those noted with a version the manager no longer runs. One off after
+/// a leak stays off. Returns whether any came back.
 pub(crate) fn follow_drift(
     conn: &mut Connection,
     state_root: &Path,
     now: f64,
 ) -> Result<bool, StoreError> {
-    let off = {
-        let mut stmt = conn.prepare(
-            "SELECT id, harness, disabled_reason FROM offerings \
-             WHERE disabled = 1 AND disabled_reason LIKE ?1 || '%'",
-        )?;
-        let rows = stmt.query_map([DRIFT_REASON], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-            ))
-        })?;
-        rows.collect::<Result<Vec<_>, _>>()?
-    };
     let mut back = false;
-    for (id, harness, reason) in off {
-        let Some(version) = pinned_version(state_root, &harness) else {
-            continue;
-        };
-        let noted = format!("{DRIFT_REASON} (cli {version})");
-        if reason == DRIFT_REASON {
-            orch_store::write(conn, |tx| {
-                tx.execute(
-                    "UPDATE offerings SET disabled_reason = ?2 WHERE id = ?1",
-                    (&id, &noted),
-                )?;
-                Ok(())
-            })?;
-        } else if reason != noted && !leak_disabled(conn, &id)? {
-            orch_store::write(conn, |tx| {
-                turn_on(tx, &id, "another CLI version is pinned", now)
-            })?;
-            back = true;
+    for base in [DRIFT_REASON, UPGRADE_REASON] {
+        for (id, harness, reason) in off_for(conn, base)? {
+            let Some(version) = pinned_version(state_root, &harness) else {
+                continue;
+            };
+            let noted = format!("{base} (cli {version})");
+            if reason == base {
+                orch_store::write(conn, |tx| {
+                    tx.execute(
+                        "UPDATE offerings SET disabled_reason = ?2 WHERE id = ?1",
+                        (&id, &noted),
+                    )?;
+                    Ok(())
+                })?;
+            } else if reason != noted && !leak_disabled(conn, &id)? {
+                orch_store::write(conn, |tx| {
+                    turn_on(tx, &id, "another CLI version is pinned", now)
+                })?;
+                back = true;
+            }
         }
     }
     Ok(back)
+}
+
+/// Turn on what the run that just ended turned off for its CLI: those [`follow_drift`] did not
+/// note a version on yet. Another version runs next.
+pub(crate) fn undo_drift(conn: &mut Connection, harness: &str, now: f64) -> Result<(), StoreError> {
+    for base in [DRIFT_REASON, UPGRADE_REASON] {
+        for (id, of, reason) in off_for(conn, base)? {
+            if of == harness && reason == base && !leak_disabled(conn, &id)? {
+                orch_store::write(conn, |tx| {
+                    turn_on(tx, &id, "another CLI version runs next", now)
+                })?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Outcome of a hold recovery mutation.

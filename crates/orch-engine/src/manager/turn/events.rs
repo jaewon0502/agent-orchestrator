@@ -18,6 +18,7 @@ use super::{Drift, Failure, LoginRequired, Response, Timeout, Transient, WorkerF
 use crate::gitops::glob_text;
 use crate::manager::cli::Usage;
 use crate::manager::worker_status::{BLOCKED_REASONS, parse_worker_status};
+use crate::problem_codes::MCP_NOT_CONNECTED;
 use crate::router::same_model;
 
 // The longest provider window is a month. A later reset (a millisecond
@@ -562,10 +563,15 @@ impl Stream {
         for event in adapter.parse_stdout_line(line) {
             match event.body {
                 EventBody::Init(init) => {
-                    if self.initialized
-                        || self.result.is_some()
-                        || !adapter.check_init(&init, launch).is_empty()
-                    {
+                    if self.initialized || self.result.is_some() {
+                        return Err(Drift);
+                    }
+                    // A server that did not come up is the run's own trouble.
+                    let problems = adapter.check_init(&init, launch);
+                    if problems.iter().any(|p| p.code != MCP_NOT_CONNECTED) {
+                        return Err(WorkerFailure::WrongVersion);
+                    }
+                    if !problems.is_empty() {
                         return Err(Drift);
                     }
                     self.initialized = true;
@@ -622,7 +628,7 @@ impl Stream {
                 });
             }
             EventBody::Error(error) => match error.kind {
-                ErrorKind::Harness => return Err(Drift),
+                ErrorKind::Harness => return Err(WorkerFailure::WrongVersion),
                 ErrorKind::Auth => self.auth = true,
                 ErrorKind::ModelNotFound => self.unavailable = true,
                 ErrorKind::Billing => self.billing = true,
@@ -680,7 +686,7 @@ impl Stream {
             && matches!(subtype, None | Some("success"));
         self.timed_out |= subtype == Some("print_timeout");
         if self.upgrade && !ok {
-            return Err(Failure::Infra(Transient));
+            return Err(Failure::Infra(WorkerFailure::UpgradeRequired));
         }
         if success && !self.initialized {
             return Err(Failure::Infra(Drift));
@@ -785,12 +791,18 @@ mod tests {
             error(ErrorKind::Server, None),
             error(ErrorKind::Overloaded, None),
             error(ErrorKind::Unknown, Some(529)),
-            error(ErrorKind::UpgradeRequired, None),
         ] {
             let mut s = Stream::default();
             s.signal(body).unwrap();
             assert!(matches!(classify(s, 1), Err(Failure::Infra(Transient))));
         }
+        // The vendor asks for another version of the CLI: no other run of this one helps.
+        let mut s = Stream::default();
+        s.signal(error(ErrorKind::UpgradeRequired, None)).unwrap();
+        assert!(matches!(
+            classify(s, 1),
+            Err(Failure::Infra(WorkerFailure::UpgradeRequired))
+        ));
         assert!(matches!(
             classify(Stream::default(), 143),
             Err(Failure::Infra(Transient))
@@ -861,7 +873,10 @@ mod tests {
             ),
             (vec![ErrorKind::Auth, ErrorKind::Quota], LoginRequired),
             (vec![ErrorKind::CreditsRequired], LimitReached),
-            (vec![ErrorKind::UpgradeRequired], Transient),
+            (
+                vec![ErrorKind::UpgradeRequired],
+                WorkerFailure::UpgradeRequired,
+            ),
         ] {
             let mut s = stream();
             s.result = Some(ResultEvent {
@@ -1627,12 +1642,17 @@ mod tests {
                 None,
                 LoginRequired,
             ),
-            (vec![ErrorKind::Harness], None, None, Drift),
+            (
+                vec![ErrorKind::Harness],
+                None,
+                None,
+                WorkerFailure::WrongVersion,
+            ),
             (
                 vec![ErrorKind::Harness],
                 Some("waiting for authentication"),
                 None,
-                Drift,
+                WorkerFailure::WrongVersion,
             ),
         ];
         // A turn cut for its output was as refused by its account as one cut for its time.

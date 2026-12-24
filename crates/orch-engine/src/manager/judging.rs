@@ -569,6 +569,8 @@ impl Engine<'_> {
                             failure.apply_route(tx, o, self.verifiers.iter(), now)?;
                         }
                         WorkerFailure::Drift
+                        | WorkerFailure::WrongVersion
+                        | WorkerFailure::UpgradeRequired
                         | WorkerFailure::LoginRequired
                         | WorkerFailure::Timeout
                         | WorkerFailure::SensitiveOutput
