@@ -51,6 +51,18 @@ struct Typed<'a> {
     keys: Option<ChildStdin>,
 }
 
+/// A test that fails leaves its command waiting for keys, so its terminal is closed here.
+impl Drop for Typed<'_> {
+    fn drop(&mut self) {
+        let pid = fs::read_to_string(self.out.with_extension("pid")).ok();
+        let pid = pid.and_then(|p| p.trim().parse::<libc::pid_t>().ok());
+        if let Some(pid) = pid.filter(|_| !self.out.with_extension("rc").exists()) {
+            // SAFETY: the command this test started, which has not ended.
+            unsafe { libc::kill(pid, libc::SIGHUP) };
+        }
+    }
+}
+
 impl Typed<'_> {
     fn text(&self) -> String {
         String::from_utf8_lossy(&fs::read(self.out.with_extension("out")).unwrap_or_default())
@@ -190,7 +202,9 @@ impl Home {
         // The terminal `script` makes has no size, and a screen draws nothing on that.
         script(
             &home.start(),
-            &format!("#!/bin/sh\nstty rows 30 cols 120\nexec '{ORCH}' \"$@\"\n"),
+            &format!(
+                "#!/bin/sh\necho $$ > \"$ENTRY_PID\"\nstty rows 30 cols 120\nexec '{ORCH}' \"$@\"\n"
+            ),
         );
         home
     }
@@ -249,7 +263,7 @@ impl Home {
         let plain = self.0.join("plain");
         script(
             &plain,
-            &format!("#!/bin/sh\nTERM=dumb exec '{ORCH}' \"$@\"\n"),
+            &format!("#!/bin/sh\necho $$ > \"$ENTRY_PID\"\nTERM=dumb exec '{ORCH}' \"$@\"\n"),
         );
         self.types_at(&plain, "work", args)
     }
@@ -270,7 +284,9 @@ impl Home {
             words.extend(args.iter().map(|a| (*a).to_owned()));
         }
         let mut shell = self.command("/bin/sh");
-        shell.current_dir(self.0.join(folder));
+        shell
+            .current_dir(self.0.join(folder))
+            .env("ENTRY_PID", out.with_extension("pid"));
         // SAFETY: setsid is async-signal-safe and touches no memory of this process.
         unsafe {
             shell.pre_exec(|| {
@@ -427,7 +443,7 @@ fn a_login_starts_from_the_page_and_a_home_without_one_says_so() {
     home.repository();
     script(
         &home.0.join("bin/claude"),
-        "#!/bin/sh\ncase \"$1 $2\" in\n'--version ') echo '2.1.337 (Claude Code)';;\n'auth status') test -e \"$HOME/in\";;\n'auth login') echo TYPE-HERE; read answer; test \"$answer\" = me && : > \"$HOME/in\";;\n*) exit 1;;\nesac\n",
+        "#!/bin/sh\ncase \"$1 $2\" in\n'--version ') echo '2.1.337 (Claude Code)';;\n'auth status') test -e \"$HOME/in\" || { echo '{\"loggedIn\":false}'; exit 1; };;\n'auth login') echo TYPE-HERE; read answer; test \"$answer\" = me && : > \"$HOME/in\";;\n*) exit 1;;\nesac\n",
     );
     let mut orch = home.types(&[]);
     orch.draws("ui.operate.first.login_needed");
@@ -481,7 +497,7 @@ fn a_managed_login_is_made_by_its_own_cli_and_can_be_asked_about() {
     script(
         &home.0.join("bin/codex"),
         &format!(
-            "#!/bin/sh\ncase \"$*\" in\n--version) echo 'codex-cli 0.175.0';;\n'login status') test -e \"$CODEX_HOME/in\" && echo 'Logged in using ChatGPT';;\n'debug models') echo '{{\"models\":[{{\"slug\":\"codex-test\",\"priority\":1,\"visibility\":\"list\"}}]}}';;\nlogin) cd \"$CODEX_HOME\"; {login};;\n*) exit 2;;\nesac\n"
+            "#!/bin/sh\ncase \"$*\" in\n--version) echo 'codex-cli 0.175.0';;\n'login status') if test -e \"$CODEX_HOME/in\"; then echo 'Logged in using ChatGPT'; else echo 'Not logged in'; exit 1; fi;;\n'debug models') echo '{{\"models\":[{{\"slug\":\"codex-test\",\"priority\":1,\"visibility\":\"list\"}}]}}';;\nlogin) cd \"$CODEX_HOME\"; {login};;\n*) exit 2;;\nesac\n"
         ),
     );
     script(
@@ -587,7 +603,7 @@ fn leaving_after_a_managed_login_says_what_stays() {
     let home = Home::new();
     script(
         &home.0.join("bin/codex"),
-        "#!/bin/sh\ncase \"$*\" in\n--version) echo 'codex-cli 0.175.0';;\n'login status') test -e \"$CODEX_HOME/in\" && echo 'Logged in using ChatGPT';;\nlogin) echo TYPE-HERE; read answer; : >\"$CODEX_HOME/in\";;\n*) exit 2;;\nesac\n",
+        "#!/bin/sh\ncase \"$*\" in\n--version) echo 'codex-cli 0.175.0';;\n'login status') if test -e \"$CODEX_HOME/in\"; then echo 'Logged in using ChatGPT'; else echo 'Not logged in'; exit 1; fi;;\nlogin) echo TYPE-HERE; read answer; : >\"$CODEX_HOME/in\";;\n*) exit 2;;\nesac\n",
     );
     let mut orch = home.types(&[]);
     orch.draws("ui.operate.first.login_needed");
@@ -651,7 +667,7 @@ fn a_full_stop_is_lifted_by_resume_and_without_a_login() {
     home.repository();
     script(
         &home.0.join("bin/claude"),
-        "#!/bin/sh\ncase \"$1\" in\n--version) echo '2.1.337 (Claude Code)';;\n*) exit 1;;\nesac\n",
+        "#!/bin/sh\ncase \"$1\" in\n--version) echo '2.1.337 (Claude Code)';;\nauth) echo '{\"loggedIn\":false}'; exit 1;;\n*) exit 1;;\nesac\n",
     );
     let stop = || {
         let (code, text) = home.types(&["stop"]).ends();

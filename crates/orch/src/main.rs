@@ -401,6 +401,7 @@ fn main() -> ExitCode {
         [cmd, opt] if cmd == "status" && opt == "--json" => light::status(true).emit(),
         [cmd] if cmd == "doctor" => placed(|place| entry::doctor(&place).emit()),
         [cmd, args @ ..] if cmd == "login" => login(args),
+        [cmd, args @ ..] if cmd == deadline::COMMAND => deadline::run(args),
         [cmd, action, repo, python] if cmd == "__manager" && action == "--resident-local" => {
             let Some(repo) = repo.to_str().filter(|s| !s.is_empty()) else {
                 return ExitCode::from(2);

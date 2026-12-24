@@ -6,7 +6,9 @@
 //! sentence of either language.
 
 use orch_client::{ClientError, StatusReport, StopOutcome};
-use orch_contract::{ActionParams, ActionResponse, ActionStatus, Locale, StatusJson, TodoItem};
+use orch_contract::{
+    ActionParams, ActionResponse, ActionStatus, EngineState, Locale, StatusJson, TodoItem,
+};
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::Path;

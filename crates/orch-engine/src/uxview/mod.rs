@@ -78,6 +78,9 @@ pub struct EngineFacts {
     /// Control files that differ from the applied snapshot and could be applied: the
     /// `control_apply` row (§27.4). `None` when they match, or cannot be applied as they are.
     pub pending_apply: Option<PendingApply>,
+    /// The applied routes of each role in their order (§4.3), which `Snapshot.orchestration`
+    /// shows with their models. Empty before anything is applied.
+    pub roles: Vec<RoleRouteView>,
     /// No settings were applied yet, so no work can run: the `credential_missing` row (§23.1).
     pub no_route: bool,
     /// Configured quota accounts projected into `Snapshot.limits` from schema 4
@@ -121,6 +124,7 @@ impl EngineFacts {
             engine_version: env!("CARGO_PKG_VERSION").to_owned(),
             verify_share_target: DEFAULT_VERIFY_SHARE_TARGET,
             pending_apply: None,
+            roles: Vec::new(),
             no_route: false,
             quota_accounts: Vec::new(),
             restarted_goals: BTreeSet::new(),

@@ -25,6 +25,7 @@ use super::{applied, pinned, runtime};
 use crate::router::Offering;
 use crate::state::StatePaths;
 pub(super) use seat::Seat;
+pub use watch::Watch;
 
 type Result<T> = std::result::Result<T, WorkerFailure>;
 type Observer<G> = fn(&Path, &str, &str, &Path, u32) -> Option<G>;

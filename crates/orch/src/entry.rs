@@ -21,8 +21,8 @@ use orch_adapter_codex::CodexAdapter;
 use orch_client::intent::{self, Intent};
 use orch_client::{ClientError, SocketAccess, SocketClient, human_socket};
 use orch_contract::{
-    ActionParams, ActionStatus, CliDetect, DetectReport, FolderInfo, FolderKind, GoalPhase,
-    LeaseState, Level, LoginState, MessageRef, RunMode, Snapshot,
+    ActionParams, ActionStatus, CliDetect, DetectReport, EngineState, FolderInfo, FolderKind,
+    GoalPhase, LeaseState, Level, LoginState, MessageRef, RunMode, Snapshot,
 };
 use orch_engine::manager::install::{self, Found, InstallError};
 use orch_engine::manager::ports::Clock as _;

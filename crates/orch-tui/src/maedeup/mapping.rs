@@ -65,6 +65,22 @@ fn affected_card(item: &TodoItem) -> Option<&str> {
         })
 }
 
+/// The CLI whose login is gone and the command that brings it back. The row of a manager that
+/// has no route at all asks about no single CLI.
+fn lost_login(item: &TodoItem) -> Option<(&'static str, &'static str)> {
+    if !matches!(item.kind, TodoKind::CredentialMissing | TodoKind::AgyLogin) {
+        return None;
+    }
+    let mut params = item.actions.iter().flat_map(|a| &a.params);
+    let harness = params.find(|p| p.name == "harness")?.choices.first()?;
+    Some(match harness.value.as_str() {
+        "claude" => ("Claude", "claude auth login"),
+        "agy" => ("agy", "orch login agy"),
+        "codex" => ("Codex", "orch login codex"),
+        _ => return None,
+    })
+}
+
 /// The accounts passed over for the design of a goal that waits for one (§27.7 `PlanningWait`).
 fn passed_over<'a>(item: &TodoItem, snapshot: &'a Snapshot) -> &'a [RouteSkip] {
     let goal = item
@@ -109,7 +125,8 @@ fn decision(item: &TodoItem, snapshot: &Snapshot) -> Decision {
         PrepFailed => "준비 실패",
         PlanFailed => "계획 실패",
         Se4Approval | Se4Unknown => "외부 실행 확인",
-        CredentialMissing => "실행 경로 없음 · 로그인 필요",
+        CredentialMissing if lost_login(item).is_none() => "실행 경로 없음 · 로그인 필요",
+        CredentialMissing => "계정 연결 확인",
         TokenAge | AgyLogin | OfferingToken => "계정 연결 확인",
         NoCrossVerifier => "교차 판정자 없음",
         BaselineBlocked => "기준 검사 막힘",
@@ -145,8 +162,11 @@ fn decision(item: &TodoItem, snapshot: &Snapshot) -> Decision {
         .as_ref()
         .map_or(&item.item_id, |target| &target.id);
     let mut detail = plain(id);
-    if item.kind == CredentialMissing && item.target.is_none() {
-        // The row has no action, so it says what the person can do (§23.1).
+    // A row about a login names no target, so it says what the person can do (§6.3, §23.1).
+    if let Some((cli, command)) = lost_login(item) {
+        let text = T::LostLogin.text(snapshot.modes.locale);
+        detail = text.replace("{cli}", cli).replace("{command}", command);
+    } else if item.kind == CredentialMissing && item.target.is_none() {
         detail = T::NoRouteLogin.text(snapshot.modes.locale).into();
     }
     if let Some(text) = &item.detail {
@@ -822,6 +842,42 @@ mod tests {
         assert_eq!(job(&card).unwrap().detail, "검사 중 · 340초");
     }
 
+    #[test]
+    fn a_goal_that_waits_for_an_account_says_so_in_its_title() {
+        let mock = MockEngine::load("home_running").unwrap();
+        let snapshot = mock.state();
+        let mut item = snapshot.todo.decide_now[0].clone();
+        item.kind = TodoKind::Phase0Waiting;
+        item.package = None;
+        item.title = MessageRef {
+            key: MessageKey::TodoPhase0WaitingTitle,
+            args: Default::default(),
+            text_args: Default::default(),
+        };
+        assert_eq!(decision(&item, snapshot).title, "초기 설계 확인");
+
+        let mut mock = MockEngine::load("s0_no_route_waits").unwrap();
+        mock.advance(10.0).unwrap();
+        for (locale, title, detail) in [
+            (
+                Locale::Ko,
+                "쓸 수 있는 AI가 없어 기다리는 중",
+                "G1 · claude-plan: 사용 한도 소진 · agy-plan: 로그인 필요",
+            ),
+            (
+                Locale::En,
+                "Waiting for an available AI",
+                "G1 · claude-plan: Usage limit reached · agy-plan: Sign-in required",
+            ),
+        ] {
+            let mut snapshot = mock.state().clone();
+            snapshot.modes.locale = locale;
+            let item = &snapshot.todo.decide_now[0];
+            let row = decision(item, &snapshot);
+            assert_eq!((row.title.as_str(), row.detail.as_str()), (title, detail));
+        }
+    }
+
     /// The row has no action of its own (§23.1), so its page says how to get a route.
     #[test]
     fn a_missing_route_says_how_to_log_in() {
@@ -832,6 +888,28 @@ mod tests {
         let says =
             |row: &TodoItem| decision(row, mock.state()).detail == T::NoRouteLogin.text(Locale::Ko);
         assert!(says(&row));
+        // One about a single CLI names it and the command for it.
+        for (harness, title, detail) in [
+            ("claude", "계정 연결 확인", "claude auth login"),
+            ("codex", "계정 연결 확인", "orch login codex"),
+        ] {
+            let mut recheck = row.clone();
+            let mut act = recheck.actions[0].clone();
+            act.params = vec![orch_contract::ParamSpec {
+                name: "harness".into(),
+                r#type: "choice".into(),
+                required: true,
+                max_len: None,
+                choices: vec![orch_contract::ChoiceOption {
+                    value: harness.into(),
+                    label: act.label.clone(),
+                }],
+            }];
+            recheck.actions = vec![act];
+            let shown = decision(&recheck, mock.state());
+            assert!(shown.title.starts_with(title), "{}", shown.title);
+            assert!(shown.detail.ends_with(detail), "{}", shown.detail);
+        }
         // One that names an account keeps its name.
         row.target = mock.state().todo.decide_now[0].target.clone();
         assert!(!says(&row));

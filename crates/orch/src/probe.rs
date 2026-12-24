@@ -246,12 +246,10 @@ impl Probe {
             _ => None,
         };
         let present = exe.is_some() || look.as_ref().is_some_and(|l| l.pinned);
-        let login = match (&exe, harness) {
-            (Some(exe), "claude") => self.claude_login(exe),
-            (_, "agy") if present => agy_login(&self.paths, self.offering("agy").as_ref(), home),
-            (_, "codex") if present => {
-                codex_login(&self.paths, self.offering("codex").as_ref(), home)
-            }
+        let login = match harness {
+            "claude" if present => self.claude_login(found),
+            "agy" if present => agy_login(&self.paths, self.offering("agy").as_ref(), home),
+            "codex" if present => codex_login(&self.paths, self.offering("codex").as_ref(), home),
             _ => LoginState::Unknown,
         };
         CliDetect {
@@ -431,7 +429,89 @@ impl Probe {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+    use std::hash::{BuildHasher as _, RandomState};
+    use std::os::unix::fs::DirBuilderExt as _;
+
     use super::*;
+
+    struct Machine {
+        root: PathBuf,
+        probe: Probe,
+    }
+
+    impl Machine {
+        fn new() -> Self {
+            let id = RandomState::new().hash_one(());
+            let root = std::env::temp_dir().join(format!("orch-probe-{id:016x}"));
+            let mut dir = fs::DirBuilder::new();
+            dir.mode(0o700).create(&root).unwrap();
+            let root = root.canonicalize().unwrap();
+            for name in ["bin", "state", "state/cli"] {
+                dir.create(root.join(name)).unwrap();
+            }
+            let probe = Probe {
+                paths: StatePaths::new(root.join("state")),
+                search: root.join("bin").into(),
+                home: None,
+            };
+            Self { root, probe }
+        }
+
+        /// The installed Claude Code, whose login check runs `check`.
+        fn claude(&self, check: &str) -> PathBuf {
+            let exe = self.root.join("bin/claude");
+            let text = format!(
+                "#!/bin/sh\ncase \"$1\" in\n--version) echo '2.1.337 (Claude Code)';;\n\
+                 auth) {check};;\nesac\n"
+            );
+            // A new file: the old one may still be running.
+            let _ = fs::remove_file(&exe);
+            fs::write(&exe, text).unwrap();
+            fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+            exe
+        }
+
+        fn login(&self) -> LoginState {
+            self.probe.cli("claude").login
+        }
+    }
+
+    impl Drop for Machine {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    /// §6.3: only a check that says so means that nobody is logged in.
+    #[test]
+    fn a_login_check_that_fails_for_another_reason_says_nothing() {
+        let machine = Machine::new();
+        for (check, want) in [
+            (r#"echo '{"loggedIn": true}'"#, LoginState::Ok),
+            (r#"echo '{"loggedIn": false}'; exit 1"#, LoginState::Missing),
+            (
+                "echo 'cannot read the settings' >&2; exit 1",
+                LoginState::Unknown,
+            ),
+            ("echo 'unknown command'; exit 1", LoginState::Unknown),
+        ] {
+            machine.claude(check);
+            assert_eq!(machine.login(), want, "{check}");
+        }
+    }
+
+    /// The workers run the manager's copy, so an installed CLI that broke since is not asked.
+    #[test]
+    fn the_managers_copy_says_whether_its_login_is_there() {
+        let machine = Machine::new();
+        let found = machine.claude("exit 0");
+        pinned::pin(&machine.probe.paths, &ClaudeAdapter, &found).unwrap();
+        machine.claude(r#"echo '{"loggedIn": false}'; exit 1"#);
+        assert_eq!(machine.login(), LoginState::Ok);
+        fs::remove_file(&found).unwrap();
+        assert_eq!(machine.login(), LoginState::Ok);
+    }
 
     fn models(main: &str, second: Option<&str>) -> Option<Models> {
         Some(Models {
