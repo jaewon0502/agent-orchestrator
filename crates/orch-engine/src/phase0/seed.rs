@@ -44,6 +44,9 @@ pub struct SeedRequest<'a> {
     /// source it applies the folder's repository checks again, since the folder may have
     /// changed since.
     pub guard: &'a FolderGuard,
+    /// Dependency files with the packages of the design, as the package manager wrote them
+    /// (§25.3 step 5).
+    pub dependencies: &'a [(String, Vec<u8>)],
 }
 
 /// Result of running Screen 2 preparation & deterministic Seed commit.
@@ -582,6 +585,10 @@ fn materialize_seed_tree(scratch: &Path, req: &SeedRequest<'_>) -> Result<(), Se
         }
     }
 
+    for (path, data) in req.dependencies {
+        fs::write(scratch.join(path), data)?;
+    }
+
     // 4. Skeleton entries (dirs and one-line comment stubs; never overwrite existing files).
     for entry in &req.blueprint.skeleton {
         if !valid_seed_rel_path(&entry.path) {
@@ -926,6 +933,7 @@ mod tests {
             languages: &[],
             manifests: &[],
             guard: &OPEN_GUARD,
+            dependencies: &[],
         }
     }
 
@@ -1014,6 +1022,7 @@ mod tests {
             languages: &[],
             manifests: &[],
             guard: &OPEN_GUARD,
+            dependencies: &[],
         };
         let status = |p: &PrepareProgress, step| {
             let (_, status) = p.steps.iter().find(|(s, _)| *s == step).unwrap();
@@ -1089,6 +1098,7 @@ mod tests {
             languages: &["python".to_owned()],
             manifests: &["pyproject.toml".to_owned()],
             guard: &OPEN_GUARD,
+            dependencies: &[],
         };
         let out = prepare_seed(&mut conn, &req, NOW, |scratch| {
             assert!(scratch.join(".orch/profile.toml").exists());
@@ -1157,6 +1167,7 @@ mod tests {
             languages: &[],
             manifests: &[],
             guard: &OPEN_GUARD,
+            dependencies: &[],
         };
         assert!(matches!(
             prepare_seed(&mut conn, &bad_req, NOW, |_| Ok(true)),
@@ -1209,6 +1220,7 @@ mod tests {
             languages: &["python".to_owned()],
             manifests: &[],
             guard: &OPEN_GUARD,
+            dependencies: &[],
         };
 
         // 1. Baseline check writes report.tmp AND mutates tracked app.txt before returning Ok(true).

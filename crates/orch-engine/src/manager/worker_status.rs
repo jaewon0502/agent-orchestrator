@@ -46,14 +46,20 @@ pub struct MissingDependency {
 }
 
 impl MissingDependency {
-    /// The request, when its name and versions are ones of the registry: no address, no path
-    /// and no option of the package manager (§27.9).
+    /// The request, when the manager can take it.
     fn read(value: &Value) -> Option<Self> {
         let mut asked: Self = serde_json::from_value(value.clone()).ok()?;
         asked.version_spec = asked.version_spec.filter(|v| !v.trim().is_empty());
         asked.reason = claim(&redact(&asked.reason), RULED_OUT_MAX_CHARS);
-        let spec = asked.version_spec.as_deref().unwrap_or("1");
-        (valid_name(asked.ecosystem, &asked.name) && valid_versions(spec)).then_some(asked)
+        asked.valid().then_some(asked)
+    }
+
+    /// Whether the name and versions are ones of the registry: no address, no path and no
+    /// option of the package manager (§27.9).
+    #[must_use]
+    pub fn valid(&self) -> bool {
+        valid_name(self.ecosystem, &self.name)
+            && valid_versions(self.version_spec.as_deref().unwrap_or("1"))
     }
 
     /// Name and versions as the package manager and the person read them, such as `pandas>=2`

@@ -245,7 +245,9 @@ fn open<'a>(
 /// Step until the goal waits: no call runs and nothing changes any more.
 fn settle(resident: &mut Resident<'_, Nothing>) {
     let mut idle = 0;
-    for _ in 0..2_000 {
+    // An installation of packages takes some seconds.
+    let end = Instant::now() + Duration::from_secs(120);
+    while Instant::now() < end {
         let step = resident.step(&mut Nothing::default()).unwrap();
         idle = if step == Tick::Idle && !resident.planning_busy() {
             idle + 1
@@ -1111,6 +1113,65 @@ fn packages_that_cannot_be_installed_stop_the_preparation() -> Test {
     assert_eq!(room.phase(), GoalPhase::Launching);
     let steps = room.goal().session.prepare.ok_or("no progress")?.steps;
     assert!(steps.contains(&(PrepareStep::Environment, StepStatus::Skipped)));
+    Ok(())
+}
+
+/// The packages a design names are in the first commit, installed before the work starts
+/// (§25.3). The one here comes from a folder and is called pytest, so that the installation
+/// needs no network for it either.
+#[test]
+fn the_packages_of_a_design_are_installed_and_go_into_the_seed_commit() -> Test {
+    let Some(python) = crate::manager::local::test_python::python() else {
+        return Ok(());
+    };
+    let mut room = Room::new(ApprovalMode::ReviewImportant)?;
+    room.python = python.to_path_buf();
+    room.speaks(&["python"])?;
+    let source = existing(&room)?;
+    let wheels = tempfile::tempdir()?;
+    let wheel = "
+import sys, zipfile
+with zipfile.ZipFile(sys.argv[1] + '/pytest-99-py3-none-any.whl', 'w') as z:
+    info = 'pytest-99.dist-info/'
+    z.writestr('pytest.py', '')
+    z.writestr(info + 'METADATA', 'Metadata-Version: 2.1\\nName: pytest\\nVersion: 99\\n')
+    z.writestr(info + 'WHEEL', 'Wheel-Version: 1.0\\nRoot-Is-Purelib: true\\nTag: py3-none-any\\n')
+    z.writestr(info + 'RECORD', '')
+";
+    let made = std::process::Command::new(&*python)
+        .args(["-I", "-c", wheel])
+        .arg(wheels.path())
+        .status()?;
+    assert!(made.success());
+    let own = format!("--no-index\n--find-links {}\n", wheels.path().display());
+    fs::write(source.join("notes.py"), "NOTES = []\n")?;
+    fs::write(source.join("requirements.txt"), &own)?;
+    git(&source, &["add", "-A"]);
+    git(&source, &["commit", "-q", "-m", "Start"]);
+
+    let mut answer: serde_json::Value = serde_json::from_str(&design("Notes"))?;
+    answer["packages"] = json!([{"name": "pytest", "versions": "==99"}]);
+    let script = Script::new(&[NO_QUESTIONS, &answer.to_string()]);
+    run_until_settled(&room, &script);
+    let bp = room.goal().blueprint.ok_or("no design")?;
+    let named = &bp.contracts.environment.packages;
+    assert_eq!(named.len(), 1);
+    assert_eq!(named[0].ecosystem, orch_contract::Ecosystem::Pypi);
+    assert_eq!(named[0].approved_by, "blueprint_confirm");
+    assert_eq!(validate_blueprint(&bp), []);
+
+    room.confirm();
+    script.say(&cards());
+    run_until_settled(&room, &script);
+    let prepared = room.goal().session.prepare.ok_or("no progress")?;
+    let ready = (PrepareStep::Environment, StepStatus::Ok);
+    assert!(prepared.steps.contains(&ready), "{prepared:?}");
+    let canonical = crate::manager::runtime::registered(&room.paths, &room.db, "R1")?;
+    let main = main_tree(&canonical).ok_or("no main")?;
+    let tree = canonical.ls_tree(&main)?;
+    let entry = &tree[std::ffi::OsStr::new("requirements.txt")];
+    let text = canonical.blob_text(&entry.oid, 4096)?.text;
+    assert_eq!(text, format!("{own}pytest==99\n"));
     Ok(())
 }
 
@@ -2588,6 +2649,10 @@ fn a_design_can_show_a_server_and_name_the_services_it_calls() -> Test {
             "{http} {outside}"
         );
     }
+    // Nor is an address a package of the registry.
+    let mut answer: serde_json::Value = serde_json::from_str(&design("Notes"))?;
+    answer["packages"] = json!([{"name": "a @ https://example.com/a.whl", "versions": null}]);
+    assert!(draft::blueprint(&answer.to_string(), &base).is_err());
     // A command that ends by itself stays what it was.
     let plain = served(json!(null), json!([]))?;
     let proof = &plain.contracts.verification.proofs[0];

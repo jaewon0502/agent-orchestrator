@@ -33,8 +33,9 @@ use super::blind::{Snapshot, refusal};
 use super::cli::{Failure, Request, Response, Usage, Workspace};
 use super::codec;
 use super::engine::{Engine, Error, Result};
-use super::envcache::{Cache, Failure as NotInstalled, Installer, Project, Recipe};
+use super::envcache::{Cache, Failure as NotInstalled, Installer, Project, Recipe, Written};
 use super::ports::{Clock, WorkerFailure};
+use super::worker_status::MissingDependency;
 use crate::cards::IntakeError;
 use crate::gitops::Canonical;
 use crate::model::{CardKind, CardSpec};
@@ -176,19 +177,27 @@ struct Task {
 
 /// An installation of the packages of a project that is being prepared (§25.3, step 3).
 struct Installation {
-    recipes: Vec<Recipe>,
     cancel: Arc<AtomicBool>,
     /// Nothing when it was stopped.
     thread: JoinHandle<Option<Installed>>,
 }
 
-type Installed = std::result::Result<(), (Installer, NotInstalled)>;
+/// How an installation went.
+struct Installed {
+    /// The packages the design brings in.
+    added: Vec<MissingDependency>,
+    /// The dependency files that differ with them, for the seed commit.
+    files: Written,
+    /// What the project is installed from, these files included.
+    recipes: Vec<Recipe>,
+    result: std::result::Result<(), (&'static str, NotInstalled)>,
+}
 
 impl Installation {
     fn start(
         cx: &Context<'_>,
         stack: Stack,
-        recipes: Vec<Recipe>,
+        added: Vec<MissingDependency>,
         dir: &Path,
     ) -> std::io::Result<Self> {
         let tmp = tempfile::tempdir()?;
@@ -196,35 +205,53 @@ impl Installation {
         std::fs::rename(dir, &folder)?;
         let cancel = Arc::new(AtomicBool::new(false));
         let (paths, python) = (cx.paths.clone(), cx.python.to_owned());
-        let (wanted, stop) = (recipes.clone(), Arc::clone(&cancel));
+        let stop = Arc::clone(&cancel);
         let run = move || {
             let _tmp = tmp;
+            let mut done = Installed {
+                recipes: Recipe::all(&folder),
+                files: Vec::new(),
+                result: Ok(()),
+                added,
+            };
+            let manager = || {
+                Installer::keeps(stack.ecosystem(), &folder).map_or(stack.runner(), Installer::name)
+            };
             let Ok(local) = super::runtime::runner(&paths, &python, Vec::new()) else {
-                let failure = NotInstalled { log: Vec::new() };
-                return Some(Err((wanted[0].installer(), failure)));
+                done.result = Err((manager(), NotInstalled { log: Vec::new() }));
+                return Some(done);
             };
             let stopped = || stop.load(Ordering::Relaxed) || local.interrupted();
             Cache::of(&paths).forget_failures();
-            let mut result = Ok(());
-            for recipe in &wanted {
+            let mut files = BTreeMap::new();
+            for asked in &done.added {
+                match local.change(asked, &folder, &stopped) {
+                    Ok((_, written)) => files.extend(written),
+                    Err(failure) => {
+                        done.result = Err((manager(), failure));
+                        return (!stopped()).then_some(done);
+                    }
+                }
+            }
+            if !files.is_empty() {
+                done.files = files.into_iter().collect();
+                done.recipes = Recipe::all(&folder);
+            }
+            for recipe in &done.recipes {
                 let made = local.install(recipe, &folder, &stopped);
                 // Another language of the project does without: no check needs its packages.
                 if let Err(failure) = made
                     && recipe.installer().serves(stack)
                 {
-                    result = Err((recipe.installer(), failure));
+                    done.result = Err((recipe.installer().name(), failure));
                 }
             }
-            (!stopped()).then_some(result)
+            (!stopped()).then_some(done)
         };
         let thread = std::thread::Builder::new()
             .name("orch-packages".to_owned())
             .spawn(run)?;
-        Ok(Self {
-            recipes,
-            cancel,
-            thread,
-        })
+        Ok(Self { cancel, thread })
     }
 }
 
@@ -235,8 +262,8 @@ pub(super) struct Planning {
     planner: Option<Box<dyn Planner>>,
     task: Option<Task>,
     installing: Option<Installation>,
-    /// What the last installation was for, and how it went.
-    installed: Option<(Vec<Recipe>, Installed)>,
+    /// The last installation, until the preparation goes on with it.
+    installed: Option<Installed>,
     connected: bool,
     /// When a goal may be tried again after a failure that was not its own.
     retry_at: BTreeMap<String, f64>,
@@ -526,6 +553,14 @@ impl Planning {
         if !stacks(conn, cx, &s.folder)?.contains(&stack) {
             return refuse_unchecked(conn, &s.goal_id, now);
         }
+        let packages = &bp.contracts.environment.packages;
+        let added: Vec<_> = packages
+            .iter()
+            .filter(|p| p.source == draft::FROM_DESIGN)
+            .map(draft::added)
+            .collect();
+        let done = self.installed.as_ref().filter(|i| i.added == added);
+        let dependencies = done.map_or_else(Vec::new, |i| i.files.clone());
         let request = SeedRequest {
             repo_id: cx.repo,
             // A plain folder became a repository when the person chose `git_init` (§25.1).
@@ -540,9 +575,10 @@ impl Planning {
             languages: &s.folder.languages,
             manifests: &s.folder.manifests,
             guard: cx.guard,
+            dependencies: &dependencies,
         };
         let spec = &bp.contracts.verification;
-        let environment = |dir: &Path| self.environment(cx, stack, dir);
+        let environment = |dir: &Path| self.environment(cx, stack, added, dir);
         let baseline = |dir: &Path| Ok(super::undo::run_seed_check(dir, spec));
         let progress = match prepare_seed_in(conn, &request, now, environment, baseline) {
             Ok(outcome) => {
@@ -594,31 +630,41 @@ impl Planning {
         Ok(true)
     }
 
-    /// The packages of the project in `dir`, a checkout of its own. Those that are missing are
-    /// installed on a thread, which takes the checkout with it (§24.2).
-    fn environment(&mut self, cx: &Context<'_>, stack: Stack, dir: &Path) -> seed::Environment {
+    /// The packages of the project in `dir`, a checkout of its own, and those the design adds
+    /// to them. What is missing is installed on a thread, which takes the checkout with it
+    /// (§24.2).
+    fn environment(
+        &mut self,
+        cx: &Context<'_>,
+        stack: Stack,
+        added: Vec<MissingDependency>,
+        dir: &Path,
+    ) -> seed::Environment {
         let recipes = Recipe::all(dir);
-        if recipes.is_empty() {
+        let own = added.is_empty();
+        if recipes.is_empty() && own {
             return seed::Environment::Unneeded;
         }
-        if let Some((of, result)) = self.installed.take()
-            && of == recipes
+        if let Some(done) = self.installed.take()
+            && done.added == added
+            && done.recipes == recipes
         {
-            return match result {
+            return match done.result {
                 Ok(()) => seed::Environment::Ready,
-                Err((manager, failure)) => seed::Environment::Failed {
-                    manager: manager.name(),
-                    log: failure.log,
-                },
+                Err((manager, NotInstalled { log })) => seed::Environment::Failed { manager, log },
             };
         }
-        match Installation::start(cx, stack, recipes, dir) {
+        match Installation::start(cx, stack, added, dir) {
             Ok(running) => {
                 self.installing = Some(running);
                 seed::Environment::Installing
             }
             // The first check tries again.
-            Err(_) => seed::Environment::Unneeded,
+            Err(_) if own => seed::Environment::Unneeded,
+            Err(_) => seed::Environment::Failed {
+                manager: stack.runner(),
+                log: Vec::new(),
+            },
         }
     }
 
@@ -632,9 +678,9 @@ impl Planning {
             return false;
         }
         if let Some(done) = self.installing.take()
-            && let Ok(Some(result)) = done.thread.join()
+            && let Ok(installed) = done.thread.join()
         {
-            self.installed = Some((done.recipes, result));
+            self.installed = installed;
         }
         true
     }

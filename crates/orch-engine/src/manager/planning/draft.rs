@@ -12,10 +12,10 @@ use orch_contract::{
     FeatureArea, FeatureMapChecks, FieldOrigin, FoldPlan, FreeDesign, FreeSection, GpuNeed,
     GpuPolicy, HttpProbe, Improvement, JUnitCheck, JunitExpect, LandingPlan, LandingTarget,
     LimitPlan, LimitPreset, LimitSafety, MessageKey, MessageRef, MetricCheck, MetricScoring,
-    Milestone, MilestonePlan, MockBoundary, NetworkNeed, NetworkPolicy, PlanCard, PlanPreview,
-    PlaybookKind, ProofExpect, ProofKind, ProofPath, ProofStep, Question, QuestionOption,
-    QuestionTopic, Scalar, SkeletonEntry, SkeletonKind, SmokeCliCheck, TextOrigin, Toolchain,
-    VerificationSpec, Violation, WorkPlan, WorkZone,
+    Milestone, MilestonePlan, MockBoundary, NetworkNeed, NetworkPolicy, PackageChange, PackageSpec,
+    PlanCard, PlanPreview, PlaybookKind, ProofExpect, ProofKind, ProofPath, ProofStep, Question,
+    QuestionOption, QuestionTopic, Scalar, SkeletonEntry, SkeletonKind, SmokeCliCheck, TextOrigin,
+    Toolchain, VerificationSpec, Violation, WorkPlan, WorkZone,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -24,6 +24,7 @@ use serde_json::{Value, json};
 use crate::cards::{Code, IntakeError, Why, parse_cards};
 use crate::diff::valid_relative_path;
 use crate::loopback::{valid_mock, valid_route};
+use crate::manager::worker_status::MissingDependency;
 use crate::model::CardSpec;
 use crate::phase0::proof::PROBES_MAX;
 use crate::phase0::proof::metric::{self, Datasets};
@@ -177,6 +178,16 @@ struct BlueprintDraft {
     milestones: Vec<MilestoneDraft>,
     #[serde(default)]
     outside: Vec<OutsideDraft>,
+    #[serde(default)]
+    packages: Vec<PackageDraft>,
+}
+
+/// A package of the public registry of the design's language.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PackageDraft {
+    name: String,
+    versions: Option<String>,
 }
 
 /// A service the product calls that is not part of it.
@@ -286,6 +297,7 @@ pub(super) fn blueprint_schema(stacks: &[Stack], datasets: &Datasets) -> String 
         "outside": list(object(json!({
             "name": text(), "variable": text(), "answers": text(),
         }))),
+        "packages": list(object(json!({"name": text(), "versions": optional(text())}))),
     });
     if stacks.len() > 1 {
         let runners: Vec<_> = stacks.iter().map(|s| s.runner()).collect();
@@ -433,6 +445,27 @@ pub(super) fn blueprint(answer: &str, base: &Base<'_>) -> Result<Blueprint, Malf
         })
         .collect::<Result<Vec<_>, _>>()?;
 
+    let packages = draft
+        .packages
+        .iter()
+        .map(|p| {
+            let spec = PackageSpec {
+                ecosystem: stack.ecosystem(),
+                name: p.name.clone(),
+                version_spec: p.versions.clone().filter(|v| !v.trim().is_empty()),
+                source: FROM_DESIGN.to_owned(),
+                approved_by: "blueprint_confirm".to_owned(),
+                request_id: None,
+            };
+            if !added(&spec).valid() {
+                return Err(Malformed(
+                    "a package is a name and versions of the registry",
+                ));
+            }
+            Ok(spec)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+
     let origins = [
         ("form", FieldOrigin::AiDecided),
         ("contracts.work.zones", FieldOrigin::AiDecided),
@@ -445,6 +478,10 @@ pub(super) fn blueprint(answer: &str, base: &Base<'_>) -> Result<Blueprint, Malf
         .collect();
     if base.playbook_auto {
         field_origins.insert("playbook".to_owned(), FieldOrigin::AiAuto);
+    }
+    if !packages.is_empty() {
+        let field = "contracts.environment.packages".to_owned();
+        field_origins.insert(field, FieldOrigin::AiDecided);
     }
     let mut summary = FreeDesign {
         headline: shown(&draft.headline)?,
@@ -469,7 +506,7 @@ pub(super) fn blueprint(answer: &str, base: &Base<'_>) -> Result<Blueprint, Malf
         summary,
         contracts: CommonContracts {
             verification: verification(&zones, proofs, metrics, template, stack, python),
-            environment: environment(base, stack, mocks),
+            environment: environment(base, stack, packages, mocks),
             work: WorkPlan {
                 zones,
                 milestones,
@@ -809,7 +846,26 @@ fn verification(
     }
 }
 
-fn environment(base: &Base<'_>, stack: Stack, mocks: Vec<MockBoundary>) -> EnvConfig {
+/// `PackageSpec.source` of a package the design brings in (§27.9).
+pub(super) const FROM_DESIGN: &str = "blueprint";
+
+/// A package of a design, as the change the package manager makes for it.
+pub(super) fn added(package: &PackageSpec) -> MissingDependency {
+    MissingDependency {
+        ecosystem: package.ecosystem,
+        name: package.name.clone(),
+        version_spec: package.version_spec.clone(),
+        change: PackageChange::Add,
+        reason: String::new(),
+    }
+}
+
+fn environment(
+    base: &Base<'_>,
+    stack: Stack,
+    packages: Vec<PackageSpec>,
+    mocks: Vec<MockBoundary>,
+) -> EnvConfig {
     EnvConfig {
         env_id: format!("env-{}", base.goal_id),
         toolchains: vec![Toolchain {
@@ -817,7 +873,7 @@ fn environment(base: &Base<'_>, stack: Stack, mocks: Vec<MockBoundary>) -> EnvCo
             version: None,
             manager: "system".to_owned(),
         }],
-        packages: Vec::new(),
+        packages,
         local_env: None,
         metric_docker: None,
         env_policy: EnvPolicy {

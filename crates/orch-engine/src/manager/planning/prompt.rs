@@ -55,6 +55,10 @@ at the port in the variable PORT, and says so in the design.
 proofs never reach them. \"variable\" is the environment variable the product reads the address of \
 the service from, such as WEATHER_URL, with the real address when it is not set; \"answers\" is the \
 folder in the repository with the answers a stand-in gives, such as tests/answers/weather.
+- \"packages\": the packages of the public registry of the language that the result needs and the \
+repository does not name yet, or an empty list. Take none for what the standard library does well. \
+\"versions\" is null or a range as the package manager writes it, such as >=2 for Python. The \
+manager adds them to the dependency files and installs them before the work starts.
 ";
 
 /// What the checks can run, and so what can be designed (§24.1).

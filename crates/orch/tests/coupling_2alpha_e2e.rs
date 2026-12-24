@@ -831,6 +831,7 @@ fn full_2alpha_mvp_flow_screen0_to_screen5_proof_landing_undo_hold_settings_doct
             languages: &langs,
             manifests: &manifests,
             guard: &guard,
+            dependencies: &[],
         };
         let seed_out = prepare_seed(conn, &req, NOW + 8.0, |_| Ok(true)).unwrap();
         assert!(!seed_out.seed_sha.is_empty());

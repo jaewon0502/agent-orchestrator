@@ -108,7 +108,7 @@ impl Installer {
     }
 
     /// The package manager that the project in `folder` keeps its packages of `ecosystem` with.
-    fn keeps(ecosystem: Ecosystem, folder: &Path) -> Option<Self> {
+    pub(super) fn keeps(ecosystem: Ecosystem, folder: &Path) -> Option<Self> {
         let has = |name: &str| folder.join(name).is_file();
         match ecosystem {
             Ecosystem::Pypi if has(Self::Uv.lock()) => Some(Self::Uv),
