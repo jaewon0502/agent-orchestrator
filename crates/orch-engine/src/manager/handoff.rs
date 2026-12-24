@@ -112,6 +112,17 @@ fn summary(prev: &Value) -> Value {
     line
 }
 
+/// The names of tests as they are kept: no secret, and none too long.
+pub(super) fn names(ids: &[String]) -> Vec<String> {
+    let name = |id: &String| {
+        clean_text(&redact(id))
+            .chars()
+            .take(NAME_MAX_CHARS)
+            .collect()
+    };
+    ids.iter().map(name).collect()
+}
+
 /// A person handed back the card's last attempt, made by hand (§25.5). The stored handoff
 /// told of the attempts before it in the words of their workers and judges. The next worker
 /// gets what git counts in the person's change and the person's own `note` instead, and no
@@ -240,18 +251,8 @@ impl Handoff {
         } else {
             "failed"
         };
-        let cleaned = |ids: &[String]| -> Vec<String> {
-            ids.iter()
-                .map(|t| {
-                    clean_text(&redact(t))
-                        .chars()
-                        .take(NAME_MAX_CHARS)
-                        .collect()
-                })
-                .collect()
-        };
-        let at_fault = cleaned(&failed.tests.at_fault);
-        let not_run = cleaned(&failed.tests.not_run);
+        let at_fault = names(&failed.tests.at_fault);
+        let not_run = names(&failed.tests.not_run);
         if failed.tests.load_error {
             entry["not_run_why"] = json!(NOT_LOADED);
         }

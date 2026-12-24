@@ -22,6 +22,7 @@ use crate::manager::resident::{Resident, Step as Tick};
 use crate::peercheck::{PeerLevel, PeerVerdict};
 use crate::phase0::session::StartSessionRequest;
 use crate::test_program::install;
+use crate::uxview::card_spec;
 
 const QUESTIONS: &str = r#"{"questions":[{"topic":"scope","prompt":"Where do notes live?","options":["A file","A database","Memory"]}]}"#;
 const NO_QUESTIONS: &str = r#"{"questions":[]}"#;
@@ -78,6 +79,8 @@ struct Script {
     trees: Arc<Mutex<Vec<Option<String>>>>,
     /// Without an answer left: wait for one until nobody wants it.
     waits: bool,
+    /// The limit its calls go past on bought credits.
+    past_limit: Option<WorkerFailure>,
 }
 
 impl Script {
@@ -112,6 +115,7 @@ impl Planner for Script {
             usage: Some(Usage {
                 input: 10,
                 output: 5,
+                past_limit: self.past_limit.map(Box::new),
                 ..Usage::default()
             }),
         }
@@ -724,6 +728,25 @@ fn a_goal_goes_from_its_text_to_a_plan_with_a_person_at_each_gate() -> Test {
         |r| r.get(0),
     )?;
     assert_eq!(calls, 3);
+    Ok(())
+}
+
+/// §12: a planning call on bought credits is told of though no worker reached the limit.
+#[test]
+fn a_planning_call_on_bought_credits_is_marked_as_paid() -> Test {
+    let room = Room::new(ApprovalMode::ReviewImportant)?;
+    let script = Script {
+        past_limit: Some(WorkerFailure::LimitUntil(9_000)),
+        ..Script::new(&[QUESTIONS])
+    };
+    run_until_settled(&room, &script);
+    assert_eq!(room.phase(), GoalPhase::Questioning);
+    let paid: i64 = room.db.query_row(
+        "SELECT count(*) FROM ledger WHERE role_tag = 'plan' AND paid = 1",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(paid, 1);
     Ok(())
 }
 
@@ -1538,9 +1561,18 @@ fn a_plan_refused_three_times_asks_a_person_who_can_have_it_made_again() -> Test
 
 /// The answer to the person's own card file for the goal of `room`.
 fn replaced(room: &mut Room, cards_json: String) -> Test<ActionResponse> {
+    replaced_from(room, cards_json, None)
+}
+
+/// As [`replaced`], for a file that was made from the cards with the hash `base_hash`.
+fn replaced_from(
+    room: &mut Room,
+    cards_json: String,
+    base_hash: Option<String>,
+) -> Test<ActionResponse> {
     let params = ActionParams::LaunchReplaceCards {
         cards_json,
-        base_hash: None,
+        base_hash,
     };
     let req = ActionRequest {
         request_id: "replace".into(),
@@ -1611,6 +1643,32 @@ fn a_card_file_of_the_person_is_checked_before_it_replaces_the_plan() -> Test {
     let s = room.goal().session;
     assert_eq!(s.phase, GoalPhase::Launching);
     assert_eq!(s.plan.ok_or("no plan")?.cards[0].title.text, "My own title");
+    Ok(())
+}
+
+/// The plan as the text a person edits (§27.10 `CardSpecView`), and back.
+#[test]
+fn an_edited_plan_replaces_only_the_plan_it_was_made_from() -> Test {
+    let mut room = Room::new(ApprovalMode::ReviewImportant)?;
+    let script = Script::new(&[NO_QUESTIONS, &design("Notes"), &cards()]);
+    run_until_settled(&room, &script);
+    let id = room.goal.clone();
+    assert_eq!(card_spec::plan(&room.db, &id)?, None);
+    room.confirm();
+    run_until_settled(&room, &script);
+    let shown = card_spec::plan(&room.db, &id)?.ok_or("no cards")?;
+    assert_eq!(shown.hash, crate::hex::sha256(&shown.cards_json));
+    assert_eq!(shown.card_id, None);
+
+    let mine = shown.cards_json.replacen("Do it", "Do it well", 1);
+    let answer = replaced_from(&mut room, mine.clone(), Some(shown.hash.clone()))?;
+    assert_eq!(answer.status, ActionStatus::Done, "{answer:?}");
+    let now = card_spec::plan(&room.db, &id)?.ok_or("no cards")?;
+    assert_eq!(now.cards_json, mine);
+    // The same edit again was made from the plan before this one.
+    let answer = replaced_from(&mut room, shown.cards_json, Some(shown.hash))?;
+    assert_eq!(answer.status, ActionStatus::Stale);
+    assert_eq!(card_spec::plan(&room.db, &id)?, Some(now));
     Ok(())
 }
 
@@ -2942,6 +3000,98 @@ fn a_choice_of_the_person_does_not_end_the_call_that_writes_the_design() -> Test
     let work = &bp.contracts.work;
     assert!(!work.landing.auto_apply);
     assert_eq!(work.limits.preset, LimitPreset::Reserve10);
+    Ok(())
+}
+
+/// §25.1, §26.13: a wait for a model or for the preparation says when it began, and how long
+/// that took before once enough of it was measured.
+#[test]
+fn the_step_that_runs_says_since_when_and_how_long_it_took_before() -> Test {
+    use crate::human::server::{PeerContext, ServerOptions};
+    use crate::peercheck::{PeerLevel, PeerVerdict};
+    let anyone = || {
+        let verdict = || PeerVerdict {
+            level: PeerLevel::Operate,
+            reasons: Vec::new(),
+            agent: None,
+        };
+        ServerOptions::new(Arc::new(move |_| PeerContext::new(None, verdict())))
+    };
+    let mut room = Room::new(ApprovalMode::ReviewImportant)?;
+    let script = Script {
+        waits: true,
+        ..Script::default()
+    };
+    let go = room.python.with_file_name("go");
+    room.python(&format!(
+        "while [ ! -e '{}' ]; do sleep 0.02; done",
+        go.display()
+    ))?;
+    let mut db = orch_store::open(room.paths.db())?;
+    let running = |resident: &Resident<'_, Nothing>| {
+        let snap = resident.shown()?;
+        assert!(snap.phase0.len() < 2);
+        let eta = |eta: orch_contract::EtaEstimate| (eta.stage, eta.min_s, eta.max_s);
+        let run = snap.phase0.into_iter().next()?.running?;
+        Some((run.started_at, run.eta.map(eta)))
+    };
+    let (id, clock) = (room.goal.clone(), room.clock.now());
+    {
+        let mut measure = || None;
+        let mut resident = open(&room, &mut measure, &script);
+        resident.serve_humans(anyone())?;
+        step_until_asked(&mut resident, &script, 1);
+        assert_eq!(
+            running(&resident),
+            Some((clock, None)),
+            "nothing measured yet"
+        );
+
+        script.say(QUESTIONS);
+        settle(&mut resident);
+        assert_eq!(room.phase(), GoalPhase::Questioning);
+        assert_eq!(running(&resident), None, "it waits for the person");
+        // §25.1: until there is a design, the first guess and what it came from.
+        let guess = |snap: orch_contract::Snapshot| snap.phase0[0].playbook_guess.clone();
+        let first = guess(resident.shown().ok_or("no screens")?).ok_or("no guess")?;
+        assert_eq!(first.playbook, orch_contract::PlaybookKind::Feature);
+        assert_eq!(first.reason.key, MessageKey::PlaybookSignalNone);
+
+        let model: String = db.query_row(
+            "SELECT model_key FROM duration_stats WHERE stage = 'questions'",
+            [],
+            |r| r.get(0),
+        )?;
+        orch_store::write(&mut db, |tx| {
+            for took in [30.0, 40.0, 50.0, 60.0, 70.0] {
+                v4::record_duration_stat(tx, "blueprint", Some(&model), None, took, 1.0)?;
+                v4::record_duration_stat(tx, "prepare", None, None, 2.0 * took, 1.0)?;
+            }
+            Ok(())
+        })?;
+        room.clock.0.set(50.0);
+        session::finish_questions(&mut db, &id, 50.0).map_err(|e| format!("{e:?}"))?;
+        step_until_asked(&mut resident, &script, 2);
+        let writing = ("blueprint".to_owned(), Some(40), Some(60));
+        assert_eq!(running(&resident), Some((50.0, Some(writing))));
+        script.say(&design("Notes"));
+        settle(&mut resident);
+        assert_eq!(guess(resident.shown().ok_or("no screens")?), None);
+    }
+    room.confirm();
+    let mut measure = || None;
+    let mut resident = open(&room, &mut measure, &script);
+    resident.serve_humans(anyone())?;
+    step_until(&mut resident, || {
+        status_of(&room, PrepareStep::Baseline) == Some(StepStatus::Running)
+    });
+    let prepare = ("prepare".to_owned(), Some(80), Some(120));
+    assert_eq!(running(&resident), Some((50.0, Some(prepare))));
+    fs::write(&go, "")?;
+    script.say(&cards());
+    settle(&mut resident);
+    assert_eq!(room.phase(), GoalPhase::Launching);
+    assert_eq!(running(&resident), None);
     Ok(())
 }
 

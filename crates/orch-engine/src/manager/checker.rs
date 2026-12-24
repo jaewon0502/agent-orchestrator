@@ -8,6 +8,9 @@ use std::path::Path;
 use std::sync::{Mutex, PoisonError};
 use std::time::Instant;
 
+use orch_contract::AttemptBrief;
+use sha2::{Digest, Sha256};
+
 use super::added::{self, MAX_SCAN_CHARS};
 use super::engine::{Error, Result};
 use super::ports::{Check, CheckResult};
@@ -22,6 +25,7 @@ use crate::gitops::{
 use crate::model::{CardKind, CardSpec, DoneCriterion};
 use crate::pystr::py_lines;
 use crate::sizing::Size;
+use crate::uxview::Turn;
 use crate::{acceptance, protected, testfiles};
 
 /// Longest path a link can hold on the systems orch runs on.
@@ -330,6 +334,8 @@ pub(super) struct Checks<'a> {
     pub full_test: Option<DoneCriterion>,
     pub paths: &'a crate::state::StatePaths,
     pub baselines: super::baseline::Baselines,
+    /// Where the screens read how far the checks are.
+    pub underway: crate::uxview::Shared,
     /// How long the last check that passed took, until it is stored. One that failed did not
     /// run every step.
     pub took: Mutex<Option<(Size, f64)>>,
@@ -345,6 +351,15 @@ pub(super) struct Tests {
     pub not_run: Vec<String>,
     /// A test file could not be loaded.
     pub load_error: bool,
+    /// Passed without the work they are for ([`false_test`]).
+    pub false_tests: BTreeSet<i64>,
+}
+
+/// A number for a test that passes without the work it is for. The event log counts such tests
+/// by it: their ids are the worker's own words, which it does not take.
+pub(super) fn false_test(id: &str) -> i64 {
+    let digest = Sha256::digest(crate::criteria::strip_params(id));
+    i64::from_be_bytes(digest[..8].try_into().expect("eight bytes"))
 }
 
 pub(super) struct Report {
@@ -352,7 +367,7 @@ pub(super) struct Report {
     pub stage: &'static str,
     pub failures: usize,
     pub flaky: usize,
-    pub tests: Tests,
+    pub tests: Box<Tests>,
 }
 
 impl Inspection {
@@ -368,7 +383,7 @@ impl Inspection {
                 stage: "nonexec",
                 flaky: 0,
                 failures: 0,
-                tests: Tests::default(),
+                tests: Box::default(),
             })
         })
     }
@@ -380,7 +395,7 @@ impl Inspection {
             stage: "nonexec",
             flaky: 0,
             failures: self.failures.len(),
-            tests: Tests::default(),
+            tests: Box::default(),
         })
     }
 }
@@ -456,7 +471,14 @@ impl Checks<'_> {
         builds: &[&crate::model::Card],
     ) -> Result<Option<Report>> {
         let started = Instant::now();
-        let report = self.stages(job, place, builds)?;
+        let card = &job.card.id;
+        let turn = if job.recheck {
+            self.underway.recheck(card)
+        } else {
+            let checks = all_checks(job, self.full_test.as_ref());
+            self.underway.check(card, checks.len())
+        };
+        let report = self.stages(job, place, builds, &turn)?;
         if matches!(&report, Some(r) if matches!(r.result, CheckResult::Pass)) {
             let took = started.elapsed().as_secs_f64();
             *self.took.lock().unwrap_or_else(PoisonError::into_inner) =
@@ -470,6 +492,7 @@ impl Checks<'_> {
         job: &Check<'_>,
         place: &Place,
         builds: &[&crate::model::Card],
+        turn: &Turn,
     ) -> Result<Option<Report>> {
         let spec = &job.card.spec;
         let git = job.git;
@@ -507,7 +530,7 @@ impl Checks<'_> {
                             stage: "acceptance",
                             flaky: 0,
                             failures: 0,
-                            tests: Tests::default(),
+                            tests: Box::default(),
                         }));
                     }
                 }
@@ -534,10 +557,11 @@ impl Checks<'_> {
                     stage: "acceptance",
                     flaky: 0,
                     failures: problems.len(),
-                    tests: Tests::default(),
+                    tests: Box::default(),
                 }));
             }
         }
+        turn.passed();
         if let Some(local) = &self.local {
             return Ok(Some(super::execution::run(
                 local,
@@ -545,6 +569,7 @@ impl Checks<'_> {
                 self.full_test.as_ref(),
                 builds,
                 &self.baselines,
+                turn,
             )));
         }
         // Only the reference's no-criteria, no-full-test case is complete
@@ -560,7 +585,7 @@ impl Checks<'_> {
             stage: "done",
             flaky: 0,
             failures: 0,
-            tests: Tests::default(),
+            tests: Box::default(),
         }))
     }
 }
@@ -586,7 +611,7 @@ pub(super) struct Evidence {
     pub stage: &'static str,
     pub failures: usize,
     pub flaky: usize,
-    pub tests: Tests,
+    pub tests: Box<Tests>,
 }
 
 /// Every check a change that passed went through, by the stage it would have failed at.
@@ -683,6 +708,14 @@ impl Evidence {
         });
         if !self.ran.is_empty() {
             report["ran"] = self.ran.clone().into();
+        }
+        // The other stages find fault with a test that did not fail, or with a proof.
+        if matches!(self.stage, "acceptance" | "full_test") {
+            let mut names = super::handoff::names(&self.tests.at_fault);
+            let left_out = names.len().saturating_sub(AttemptBrief::FAILED_TESTS_MAX);
+            names.truncate(AttemptBrief::FAILED_TESTS_MAX);
+            report["failed_tests"] = names.into();
+            report["failed_tests_left_out"] = left_out.into();
         }
         put_check_result(
             tx,

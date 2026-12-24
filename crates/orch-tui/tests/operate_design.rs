@@ -63,6 +63,33 @@ fn the_design_names_its_form_its_states_and_the_share_for_checking() {
 }
 
 #[test]
+fn checks_and_proofs_have_names_and_stand_once() {
+    let shown = designs(|bp, _| {
+        let spec = &mut bp["contracts"]["verification"];
+        spec["m1_checks"] = json!(["full_test", "lint"]);
+        spec["full_test"] = json!(["full_test"]);
+        let proof = |id: &str| {
+            json!({"proof_id": id, "kind": "cli_transcript", "path": "success", "area": null,
+                "command": null, "route": null, "ui": [], "stdin": null, "transitions": [],
+                "expect": {"http": [], "dom": [], "exit_code": 0, "stdout_contains": [],
+                    "metric_check": null, "limits": null},
+                "required": true})
+        };
+        spec["proofs"] = json!([proof("success"), proof("error")]);
+    })
+    .draw();
+    let checks = rows(&shown, T::Checks)[0];
+    assert_eq!(checks.matches(ko(T::WholeTest)).count(), 1, "{checks}");
+    assert!(
+        checks.contains("lint") && !shown.contains("full_test"),
+        "{shown}"
+    );
+    let proofs = rows(&shown, T::Proofs)[0];
+    assert_eq!(proofs.matches("CLI 실행 기록").count(), 1, "{proofs}");
+    assert!(!shown.contains("cli_transcript"), "{shown}");
+}
+
+#[test]
 fn a_new_version_marks_the_values_it_changed() {
     let mut r = designs(|_, v2| {
         v2["contracts"]["work"]["limits"]["preset"] = json!("reserve_0");

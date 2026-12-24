@@ -161,7 +161,7 @@ fn an_unsent_stop_is_told_in_full_on_every_page_of_the_home() {
                     None => oriented(&shown, locale),
                     Some('o') => {
                         has(&shown, "›");
-                        has(&shown, "o / Esc 닫기");
+                        has(&shown, T::LookKeysSmall.text(locale));
                     }
                     Some('t') if locale == Locale::Ko => has(&shown, "Esc 홈"),
                     Some('t') => has(&shown, "Esc home"),

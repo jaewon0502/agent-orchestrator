@@ -245,6 +245,16 @@ fn a_retry_counts_from_the_snapshot_and_a_past_one_promises_nothing() {
     }
 }
 
+/// The engine gives this reason also to a card whose judges are all set aside for a while: that
+/// card has not failed (`StallCode::RetryAt`).
+#[test]
+fn the_words_of_a_retry_claim_no_failure() {
+    for text in [T::StallRetry, T::StallRetryPast] {
+        assert!(!text.text(Locale::Ko).contains("실패"), "{text:?}");
+        assert!(!text.text(Locale::En).contains("fail"), "{text:?}");
+    }
+}
+
 #[test]
 fn an_unknown_reason_is_told_by_its_class_alone() {
     for (class, text) in [

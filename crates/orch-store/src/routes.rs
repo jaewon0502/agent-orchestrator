@@ -128,6 +128,42 @@ pub fn exhaust_models(
     Ok(until)
 }
 
+const GUESSED: &str = "limit_guessed:";
+
+/// Note that the reset `until` of a used-up limit is a guess, as the CLI named none. The note
+/// says nothing of another reset that takes its place.
+///
+/// # Errors
+/// A database failure.
+pub fn note_guess(
+    tx: &Transaction<'_>,
+    owner: &str,
+    window: &str,
+    until: f64,
+    now: f64,
+) -> Result<(), StoreError> {
+    write::kv_set(
+        tx,
+        &format!("{GUESSED}{owner}:{window}"),
+        &json!(until),
+        now,
+    )
+}
+
+/// Whether the reset of a used-up limit at `at` is one of [`note_guess`].
+///
+/// # Errors
+/// A database failure.
+pub fn guessed(conn: &Connection, at: f64) -> Result<bool, StoreError> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM limit_state JOIN kv \
+         ON key = ?1 || limit_owner || ':' || window_name \
+         WHERE exhausted_until = ?2 AND json_extract(value, '$') = ?2)",
+        params![GUESSED, at],
+        |r| r.get(0),
+    )?)
+}
+
 const CREDITS: &str = "limit_credits:";
 
 /// Note that `owner` goes on with bought credits past its used-up plan (§12), or, with
@@ -152,6 +188,18 @@ pub fn note_credits(
         |r| r.get(0),
     )?;
     write::kv_set(tx, &key, &json!({ "until": until }), now)
+}
+
+/// When the note of [`note_credits`] on `owner` was made.
+///
+/// # Errors
+/// A database failure.
+pub fn credits_since(conn: &Connection, owner: &str) -> Result<Option<f64>, StoreError> {
+    let key = format!("{CREDITS}{owner}");
+    let since = conn.query_row("SELECT updated_at FROM kv WHERE key = ?1", [key], |r| {
+        r.get(0)
+    });
+    Ok(since.optional()?)
 }
 
 /// Whether work on `offering` costs bought credits now (§12).

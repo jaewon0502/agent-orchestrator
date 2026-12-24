@@ -1459,11 +1459,8 @@ fn refused_fix(l: Locale, row: &TodoItem) -> Option<String> {
             MessageKey::PrepareDetailCheckFailed
         }),
     };
-    let done = PlainMessageRef {
-        key: MessageKey::ActionHoldWorkspaceDoneLabel,
-        args: BTreeMap::new(),
-    };
-    let mut text = format!("{} #{n} · {}", label(l, &done), T::Rejected.text(l));
+    // Not the name of the action: that one is a choice on the same page.
+    let mut text = format!("{} #{n} · {}", T::OwnFix.text(l), T::Rejected.text(l));
     if let Some(key) = key {
         text.push_str(&format!(" · {}", label(l, &PlainMessageRef { key, args })));
     }

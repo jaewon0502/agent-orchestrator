@@ -17,6 +17,7 @@ use super::line_checks;
 use super::ports::{Review, WorkerFailure};
 use super::readiness::Place;
 use super::rules;
+use super::worker_failure::CONTENT_REFUSED;
 use crate::acceptance::{self, PinError, PinInput};
 use crate::events::Level;
 use crate::gitops::{EXEC_MODE, FILE_MODE, WIP_PREFIX, content_id};
@@ -32,6 +33,8 @@ pub(super) mod single;
 
 /// judging.py: the second answer on one candidate that the same rule refuses holds the card.
 const JUDGE_RULE_ERRORS_HOLD: i64 = 2;
+/// What such a hold says of answers that let the change pass.
+pub(crate) const JUDGES_PASSED: &str = "judges passed this change";
 /// How long a verifier that failed on a card is passed over for it.
 const JUDGE_EXCLUDE_S: f64 = 900.0;
 
@@ -525,6 +528,7 @@ impl Engine<'_> {
             acceptance_paths: &acceptance_paths,
             fix: delta.as_ref(),
         };
+        let turn = self.local.map(|checks| checks.underway.judge(&c.id));
         let started = std::time::Instant::now();
         let before = crate::control::newest_event(self.conn)?;
         let (outcome, (findings, repro_tests), spend) =
@@ -542,6 +546,13 @@ impl Engine<'_> {
                 (Ok(judge.judge(review)), Default::default(), None)
             };
         let took = started.elapsed().as_secs_f64();
+        drop(turn);
+        if let Some(limit) = spend.as_ref().and_then(|used| used.past_limit.as_deref()) {
+            let all = self.verifiers.iter().chain(self.offerings);
+            let now = self.now();
+            let all = all.chain(self.all_offerings);
+            super::worker_failure::note_credits(self.conn, *limit, o, all, now)?;
+        }
         // As in the reference's `_record_judge_run`, every run whose CLI was spawned
         // (`jr.started`) has one ledger row, whatever happens next: the usage it reported, an
         // answer that was then refused included, or 0 tokens when it never answered. A run
@@ -550,13 +561,14 @@ impl Engine<'_> {
         // Its role tells it from the worker's own, so without that column it names none.
         if let Some(usage) = spend.as_ref().and_then(super::cli::Usage::ledger) {
             let tagged = orch_store::user_version(self.conn)? >= 4;
+            let now = self.now();
+            let paid = orch_store::routes::spends_credits(self.conn, &o.id, now)?;
             let row = work::LedgerRow {
                 attempt_id: tagged.then_some(a.id.as_str()),
                 offering_id: &o.id,
-                usage,
+                usage: super::end_mark::priced(usage, paid),
                 duration_s: Some(took),
             };
-            let now = self.now();
             write(self.conn, |tx| {
                 let ledger_id = work::ledger_append(tx, &row, now)?;
                 if tagged {
@@ -590,7 +602,7 @@ impl Engine<'_> {
                 write(self.conn, |tx| {
                     let classified = failure.for_card(tx, &c.id, None)?;
                     let (outcome, reason) = if classified == WorkerFailure::PolicyBlock {
-                        ("policy_block", "provider refused the content")
+                        ("policy_block", CONTENT_REFUSED)
                     } else {
                         ("transient", "agy 429 with quota left")
                     };
@@ -862,15 +874,15 @@ impl Engine<'_> {
             let (kind, what) = match problem.code.as_str() {
                 JUDGE_FIX_OUTSIDE_OWNS => (
                     HoldKind::CardProblem,
-                    "judges ask for fixes in files outside the card's owns_paths",
+                    "judges ask for fixes in files outside the card's owns_paths".to_owned(),
                 ),
                 JUDGE_PASS_WITH_HIGH => (
                     HoldKind::Infra,
-                    "judges passed this change while listing a high finding",
+                    format!("{JUDGES_PASSED} while listing a high finding"),
                 ),
                 JUDGE_DIFF_UNREAD => (
                     HoldKind::Infra,
-                    "judges passed this change without reading the files cut from their prompt",
+                    format!("{JUDGES_PASSED} without reading the files cut from their prompt"),
                 ),
                 _ => continue,
             };
@@ -926,11 +938,14 @@ impl Engine<'_> {
         };
         self.drop_orphan_pins(std::slice::from_ref(c));
         match acceptance::pin(self.git, &input) {
-            Ok(pin) => write(self.conn, |tx| {
-                work::set_acceptance(tx, &c.id, &pin.git_ref, &pin.hashes_record(), now)?;
-                reset_answered(tx, c, cards, now)?;
-                state(tx, c, "pinned", now)
-            })?,
+            Ok(pin) => {
+                write(self.conn, |tx| {
+                    work::set_acceptance(tx, &c.id, &pin.git_ref, &pin.hashes_record(), now)?;
+                    reset_answered(tx, c, cards, now)?;
+                    state(tx, c, "pinned", now)
+                })?;
+                crate::estimate::record_card(self.conn, &c.id, now);
+            }
             Err(PinError::Canonical(_) | PinError::Lock(_)) => {
                 self.retry_at.insert(c.id.clone(), now + 60.0);
             }

@@ -181,20 +181,21 @@ fn failed(place: &Place, error: &InstallError) -> Reply {
     }
 }
 
-const fn login(state: LoginState) -> &'static str {
-    match state {
-        LoginState::Ok => "ok",
-        LoginState::Missing => "missing",
-        LoginState::NotNeeded => "not_needed",
-        _ => "unknown",
-    }
+fn login(state: LoginState) -> String {
+    let word = match state {
+        LoginState::Ok => Msg::LoginOk,
+        LoginState::Missing => Msg::LoginMissing,
+        LoginState::NotNeeded => Msg::LoginNotNeeded,
+        _ => Msg::LoginUnknown,
+    };
+    say(locale(), word, &[])
 }
 
 fn cli_row(cli: &CliDetect, msg: Msg) -> String {
     let args = [
         ("harness", cli.harness.as_str()),
         ("version", cli.version.as_deref().unwrap_or("?")),
-        ("login", login(cli.login)),
+        ("login", &login(cli.login)),
     ];
     say(locale(), msg, &args)
 }
@@ -318,6 +319,11 @@ impl Place {
     fn folder(&self) -> Result<FolderInfo, Reply> {
         let info = inspect(&self.cwd.to_string_lossy(), &self.guard());
         match info.kind {
+            // Said before the person is asked anything and before a folder is made.
+            FolderKind::Git if self.known().is_none() => {
+                install::startable(&self.cwd, &self.guard()).map_err(|e| failed(self, &e))?;
+                Ok(info)
+            }
             FolderKind::Git | FolderKind::Plain | FolderKind::Empty => Ok(info),
             // Without a usable git every Git folder looks broken.
             _ if !self.probe().git_ok() => Err(refuse(Msg::OpenNoGit, &[])),
@@ -928,8 +934,8 @@ fn leave(watch: &ForegroundWatch, paths: &StatePaths) {
     );
 }
 
-/// `orch`: the screen, or the status without a terminal (§22.4).
-pub(crate) fn open(place: &Place) -> Reply {
+/// `orch`: the screen, or the status without a terminal (§22.4). `mouse` goes before the setting.
+pub(crate) fn open(place: &Place, mouse: Option<bool>) -> Reply {
     if !at_terminal() {
         return light::status(false);
     }
@@ -980,6 +986,7 @@ pub(crate) fn open(place: &Place) -> Reply {
         terminal::Options {
             no_save: !place.home.as_deref().is_some_and(display_settings_ok),
             at_keyboard: Some(at_the_keyboard),
+            mouse,
             ..terminal::Options::default()
         },
     );
@@ -1015,7 +1022,7 @@ pub(crate) fn resume(place: &Place) -> Reply {
     if !at_terminal() {
         return refuse(Msg::SayNoTerminal, &[]);
     }
-    open(place)
+    open(place, None)
 }
 
 /// `orch "<sentence>"` (§22.4), as typed in the screen's input. One bare ASCII word is a
@@ -1181,7 +1188,7 @@ pub(crate) fn log_in(place: &Place, harness: &str, number: Option<u8>) -> Reply 
         // The first one alone is what the row above says.
         for n in homes.iter().filter(|_| homes != [1]) {
             let state = login(probe.cli_in(harness, Some(*n)).login);
-            let args = [("number", n.to_string()), ("login", state.to_owned())];
+            let args = [("number", n.to_string()), ("login", state)];
             let args = args.each_ref().map(|(k, v)| (*k, v.as_str()));
             rows += &line(locale(), Msg::LoginHome, &args);
         }
@@ -1248,15 +1255,16 @@ pub(crate) fn doctor(place: &Place) -> Reply {
     let mut out = clis(&machine, Msg::DoctorCli);
     for finding in &report.findings {
         let level = match finding.level {
-            Level::High => "high",
-            Level::Warn => "warn",
-            _ => "info",
+            Level::High => Msg::LevelHigh,
+            Level::Warn => Msg::LevelWarn,
+            _ => Msg::LevelInfo,
         };
+        let level = say(locale(), level, &[]);
         let text = worded(&finding.message);
         out.push(say(
             locale(),
             Msg::DoctorFinding,
-            &[("level", level), ("text", &text)],
+            &[("level", &level), ("text", &text)],
         ));
         if let Some(fix) = &finding.fix {
             out.push(say(locale(), Msg::DoctorFix, &[("text", &worded(fix))]));

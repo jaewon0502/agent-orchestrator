@@ -12,13 +12,15 @@ use std::collections::{BTreeMap, HashSet};
 use orch_contract::ids::{Kind, parse_canonical_id, parse_id};
 use orch_contract::{
     ActionKind, ActionSpec, Banner, BriefItem, BriefItemKind, BriefStats, Briefing, BriefingScope,
-    ChoiceOption, CommandSpec, LandingState, LandingStateKind, LandingTarget, LessonCandidate,
-    MessageKey, MessageRef, Milestone, ParamSpec, PlainMessageRef, ProofBundle, Scalar, TargetRef,
-    TextOrigin, TodoKind, VerifyShare,
+    CheckCounts, ChoiceOption, CommandSpec, LandingState, LandingStateKind, LandingTarget,
+    LessonCandidate, MessageKey, MessageRef, Milestone, ParamSpec, PlainMessageRef, ProofBundle,
+    Scalar, TargetRef, TextOrigin, TodoKind, VerifyShare,
 };
 use orch_store::{Connection, StoreError, read, v4};
 
 use super::verify_share_actual;
+use crate::gitops::Canonical;
+use crate::manager::setup::CHECK_RESULT_MAX_AGE_S;
 use crate::manager::undo::has_merged_revert;
 use crate::phase0::proof::{ProofSelector, load_bundle};
 
@@ -337,12 +339,14 @@ pub fn save_briefing(
 /// counts, check passes, latest landed merge for undo, latest goal-level proof bundle, landing
 /// state, verify share, and standard Screen 5 actions (`landing_apply`, `goal_followup`,
 /// `undo_last_merge`, `undo_goal`). Moves the goal phase from `"running"` to `"briefing"`.
+/// Without `git` the size of the change is not counted.
 ///
 /// # Errors
 /// Returns [`StoreError::Invalid`] on invalid `goal_id`, non-finite timestamps, or schema < 4,
 /// or propagates SQLite errors.
 pub fn generate_goal_done_briefing(
     conn: &mut Connection,
+    git: Option<&Canonical>,
     goal_id: &str,
     verify_share_target: f64,
     now: f64,
@@ -375,7 +379,15 @@ pub fn generate_goal_done_briefing(
         i64::try_from(cards.iter().filter(|c| c.state == "held").count()).unwrap_or(i64::MAX);
     let (standing, undo_merge_id) = standing_merges(conn, goal_id)?;
     let merges = i64::try_from(standing).unwrap_or(i64::MAX);
-    let checks_passed = passed_checks(conn, Some(goal_id), 0.0, now)?;
+    let ended = ended_checks(conn, Some(goal_id), 0.0, now)?;
+    let kept = cards.iter().filter(|c| c.state != "cancelled").count();
+    let kept = i64::try_from(kept).unwrap_or(i64::MAX);
+    let check_counts = (!checks_forgotten(conn, goal_id, now)?).then(|| CheckCounts {
+        passed: ended.passed,
+        failed: ended.failed,
+        flaky: ended.flaky,
+        not_run: kept - ended.passed - ended.failed - ended.flaky,
+    });
     // With every card skipped, proofs of what was there before say nothing about the result.
     let dropped = !cards.is_empty() && cards.iter().all(|c| c.state == "cancelled");
     let proof = load_bundle(conn, ProofSelector::Goal(goal_id, None))?
@@ -392,7 +404,12 @@ pub fn generate_goal_done_briefing(
     let (models, limits) = facts::work(conn, Some(goal_id), period_from, period_to)?;
     let api_usd_est = facts::paid(conn, Some(goal_id), period_from, period_to)?;
     let outputs = facts::outputs(conn, goal_id)?;
-    let trusted_base = facts::trusted_base(conn, goal_id)?;
+    let change = match git {
+        Some(git) => facts::change(conn, git, goal_id)?,
+        None => None,
+    };
+    let trusted_base = facts::trusted_base(conn, goal_id, change.as_ref())?;
+    let judge_notes = facts::judge_notes(conn, goal_id)?;
     let amendments = facts::amendments(conn, goal_id)?;
     let pairs = facts::pairs(conn, goal_id)?;
 
@@ -407,15 +424,15 @@ pub fn generate_goal_done_briefing(
             stats: BriefStats {
                 cards_done,
                 cards_total,
-                checks_passed,
+                checks_passed: ended.passed,
                 merges,
                 holds_new,
                 duration_s,
                 limits,
                 api_usd_est,
                 models,
-                check_counts: None,
-                change_size: None,
+                check_counts,
+                change_size: change.map(|c| c.size),
                 pairs,
             },
             outputs,
@@ -431,7 +448,7 @@ pub fn generate_goal_done_briefing(
             idle_rules: Vec::new(),
             verify_share,
             requirements: None,
-            judge_notes: None,
+            judge_notes,
         };
         let payload = serde_json::to_value(&b)
             .map_err(|_| StoreError::Invalid("failed to serialize goal_done briefing"))?;
@@ -578,7 +595,7 @@ fn generate_since(
         .filter(|c| c.state == "held" && c.updated_at >= since_at && c.updated_at <= now)
         .collect();
     let holds_new = i64::try_from(new_holds.len()).unwrap_or(i64::MAX);
-    let checks_passed = passed_checks(conn, None, since_at, now)?;
+    let checks_passed = ended_checks(conn, None, since_at, now)?.passed;
 
     let mut items = Vec::new();
     for card in &new_holds {
@@ -717,25 +734,52 @@ fn next_briefing_id(tx: &orch_store::Transaction<'_>) -> Result<String, StoreErr
     Ok(format!("B{}", max_num + 1))
 }
 
-/// The cards, of `goal_id` or of every goal, whose last check from `since` to `now` passed. Each
-/// try and each recheck before a merge stores a run of its own, and only the last one counts
-/// (§27.10 `CheckCounts`). A cancelled card counts nowhere.
-fn passed_checks(
+/// How the last checks ended, a card once. One without a stored check is in none of them.
+struct Ended {
+    passed: i64,
+    failed: i64,
+    flaky: i64,
+}
+
+/// How the last check of each card, of `goal_id` or of every goal, from `since` to `now` ended.
+/// Each try and each recheck before a merge stores a run of its own, and only the last one
+/// counts (§27.10 `CheckCounts`). A cancelled card counts nowhere.
+fn ended_checks(
     conn: &Connection,
     goal_id: Option<&str>,
     since: f64,
     now: f64,
-) -> Result<i64, StoreError> {
+) -> Result<Ended, StoreError> {
     Ok(conn.query_row(
-        "SELECT COUNT(*) FROM ( \
+        "SELECT COALESCE(SUM(outcome = 'pass'), 0), COALESCE(SUM(outcome = 'fail'), 0), \
+             COALESCE(SUM(outcome = 'flaky'), 0) FROM ( \
              SELECT r.outcome, ROW_NUMBER() OVER ( \
                  PARTITION BY r.card_id ORDER BY r.checked_at DESC, r.id DESC) AS nth \
              FROM check_results r JOIN cards c ON c.id = r.card_id \
              WHERE (?1 IS NULL OR c.goal_id = ?1) AND c.state <> 'cancelled' \
                AND r.purpose IN ('attempt', 'recheck') \
                AND r.checked_at >= ?2 AND r.checked_at <= ?3) \
-         WHERE nth = 1 AND outcome = 'pass'",
+         WHERE nth = 1",
         (goal_id, since, now),
+        |r| {
+            Ok(Ended {
+                passed: r.get(0)?,
+                failed: r.get(1)?,
+                flaky: r.get(2)?,
+            })
+        },
+    )?)
+}
+
+/// Whether a kept card of `goal_id` has no stored check, but worked so long ago that one may
+/// have been deleted since. Nobody can say then whether its checks ran.
+fn checks_forgotten(conn: &Connection, goal_id: &str, now: f64) -> Result<bool, StoreError> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM cards c JOIN attempts a ON a.card_id = c.id \
+             WHERE c.goal_id = ?1 AND c.state <> 'cancelled' AND a.ended_at < ?2 \
+               AND NOT EXISTS (SELECT 1 FROM check_results r WHERE r.card_id = c.id \
+                   AND r.purpose IN ('attempt', 'recheck')))",
+        (goal_id, now - CHECK_RESULT_MAX_AGE_S),
         |r| r.get(0),
     )?)
 }
@@ -1009,7 +1053,7 @@ mod tests {
         let (_dir, mut conn) = setup_db();
 
         // 1. Goal-done briefing includes undo_merge_id, Screen 5 actions, and moves phase -> briefing.
-        let done = generate_goal_done_briefing(&mut conn, "G3", 0.7, NOW)
+        let done = generate_goal_done_briefing(&mut conn, None, "G3", 0.7, NOW)
             .unwrap()
             .expect("goal_done briefing");
         assert_eq!(done.briefing_id, "B1");
@@ -1089,7 +1133,7 @@ mod tests {
         .unwrap();
         check("C00003", "attempt", "pass", NOW - 40.0);
 
-        let done = generate_goal_done_briefing(&mut conn, "G3", 0.7, NOW).unwrap();
+        let done = generate_goal_done_briefing(&mut conn, None, "G3", 0.7, NOW).unwrap();
         assert_eq!(done.unwrap().stats.checks_passed, 1);
         let away = generate_away_briefing(&mut conn, NOW - 150.0, 0.7, NOW + 1.0).unwrap();
         assert_eq!(away.unwrap().stats.checks_passed, 1);
@@ -1109,13 +1153,13 @@ mod tests {
             .unwrap();
         };
         merged(&conn, "M2", Some("M1"), NOW - 40.0);
-        let undone = generate_goal_done_briefing(&mut conn, "G3", 0.7, NOW - 35.0)
+        let undone = generate_goal_done_briefing(&mut conn, None, "G3", 0.7, NOW - 35.0)
             .unwrap()
             .unwrap();
         assert_eq!((undone.stats.merges, undone.undo_merge_id), (0, None));
 
         merged(&conn, "M3", None, NOW - 30.0);
-        let again = generate_goal_done_briefing(&mut conn, "G3", 0.7, NOW)
+        let again = generate_goal_done_briefing(&mut conn, None, "G3", 0.7, NOW)
             .unwrap()
             .unwrap();
         assert_eq!(again.stats.merges, 1);
@@ -1134,7 +1178,7 @@ mod tests {
                     ('M3', 'R1', 'C00002', 'merged', 'c3', 'o', 'M2', 1, 1, 1765399970);",
         )
         .unwrap();
-        let done = generate_goal_done_briefing(&mut conn, "G3", 0.7, NOW)
+        let done = generate_goal_done_briefing(&mut conn, None, "G3", 0.7, NOW)
             .unwrap()
             .unwrap();
         assert_eq!((done.stats.merges, done.undo_merge_id), (1, None));
@@ -1184,7 +1228,7 @@ mod tests {
         // 1. Required artifact failed -> blocks M1Preview in away briefing AND blocks goal_done.
         insert_bundle(&mut conn, "PB1", &msg_json, NOW - 20.0, 1, "fail", 0);
         assert!(
-            generate_goal_done_briefing(&mut conn, "G3", 0.7, NOW)
+            generate_goal_done_briefing(&mut conn, None, "G3", 0.7, NOW)
                 .unwrap()
                 .is_none()
         );
@@ -1205,7 +1249,7 @@ mod tests {
         // 2. Required artifact flaky -> also blocks M1Preview and goal_done.
         insert_bundle(&mut conn, "PB2", &msg_json, NOW - 10.0, 1, "pass", 1);
         assert!(
-            generate_goal_done_briefing(&mut conn, "G3", 0.7, NOW + 1.0)
+            generate_goal_done_briefing(&mut conn, None, "G3", 0.7, NOW + 1.0)
                 .unwrap()
                 .is_none()
         );
@@ -1237,7 +1281,7 @@ mod tests {
                 .iter()
                 .any(|it| it.kind == BriefItemKind::Todo(TodoKind::M1Preview))
         );
-        let done_ok = generate_goal_done_briefing(&mut conn, "G3", 0.7, NOW + 4.0)
+        let done_ok = generate_goal_done_briefing(&mut conn, None, "G3", 0.7, NOW + 4.0)
             .unwrap()
             .expect("optional failure allows goal_done");
         assert!(done_ok.proof.is_some());

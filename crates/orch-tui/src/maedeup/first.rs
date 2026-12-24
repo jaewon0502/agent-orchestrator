@@ -223,6 +223,7 @@ impl Page {
         let judged = match proposal.judge_diversity {
             JudgeDiversity::CrossVendor => Some((T::FirstCross, GEMINI)),
             JudgeDiversity::SameVendorDiffModel => Some((T::FirstSameVendor, GOLD)),
+            JudgeDiversity::SingleModel => Some((T::JudgeSingle, RED)),
             _ => None,
         };
         if let Some((text, color)) = judged {
@@ -509,6 +510,7 @@ mod tests {
         for (diversity, text) in [
             (JudgeDiversity::SameVendorDiffModel, T::FirstSameVendor),
             (JudgeDiversity::CrossVendor, T::FirstCross),
+            (JudgeDiversity::SingleModel, T::JudgeSingle),
         ] {
             page.report.as_mut().unwrap().proposal.judge_diversity = diversity;
             assert!(says(&page, text));

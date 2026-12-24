@@ -95,10 +95,12 @@ impl Routes {
                 MessageKey::RouteSkipTurnedOff
             });
         }
-        // Bought credits carry the account on. A rest after infra failures has no key yet.
-        let spent =
-            off.used_up(&meta.limit_owner, &meta.model) && !off.credits.contains(&meta.limit_owner);
-        spent.then_some(MessageKey::RouteSkipLimitExhausted)
+        // Bought credits carry the account on.
+        if off.used_up(&meta.limit_owner, &meta.model) && !off.credits.contains(&meta.limit_owner) {
+            return Some(MessageKey::RouteSkipLimitExhausted);
+        }
+        off.rests(&meta.harness, &meta.route, &meta.limit_owner)
+            .map(|_| MessageKey::RouteSkipInfraRest)
     }
 }
 
@@ -594,6 +596,20 @@ mod tests {
         assert_eq!(routes.skipped("spent", &[], &off), spent);
         off.credits.insert("vendor-c:sub".into());
         assert_eq!(routes.skipped("spent", &[], &off), None);
+        // Infra failures on three cards in a row rest a route for a while (§5).
+        orch_store::write(&mut conn, |tx| {
+            for card in ["C1", "C2", "C3"] {
+                orch_store::routes::infra_failed(tx, "two", card, 30.0)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let resting = |now| {
+            let off = applied::unavailable(&conn, now).unwrap();
+            routes.skipped("two", &[], &off)
+        };
+        assert_eq!(resting(31.0), Some(MessageKey::RouteSkipInfraRest));
+        assert_eq!(resting(30.0 + 3600.0), None);
     }
 
     #[test]

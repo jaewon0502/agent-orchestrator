@@ -312,11 +312,15 @@ fn phase0_stage(phase: Phase) -> T {
     }
 }
 
-fn head(l: Locale, goal: &str, stage: &str, mode: ApprovalMode) -> String {
-    let mode = match mode {
+fn mode_name(l: Locale, mode: ApprovalMode) -> &'static str {
+    match mode {
         ApprovalMode::Auto => T::ModeAuto.text(l),
         _ => T::ModeReview.text(l),
-    };
+    }
+}
+
+fn head(l: Locale, goal: &str, stage: &str, mode: ApprovalMode) -> String {
+    let mode = mode_name(l, mode);
     format!("{} {} · {stage} · {mode}", T::Goal.text(l), plain(goal))
 }
 
@@ -383,6 +387,14 @@ impl Operate {
         let mut say = |text: String, color| lines.push(Line::from(span(text, color)));
         match self.folder() {
             Some(f) => {
+                // A small window has room for two lines, and the facts of the folder can fill them.
+                match f.dirty_files {
+                    Some(n) if n > 0 => say(format!("{} ({n})", T::FolderDirty.text(l)), GOLD),
+                    None if f.kind == FolderKind::Git => {
+                        say(T::FolderUncounted.text(l).into(), GOLD);
+                    }
+                    _ => {}
+                }
                 let (kind, color) = match f.kind {
                     FolderKind::Empty => (T::FolderEmpty, TEXT),
                     FolderKind::Git => (T::FolderGit, TEXT),
@@ -393,13 +405,6 @@ impl Operate {
                 facts.extend(f.default_branch.as_deref().map(plain));
                 facts.extend(f.languages.iter().map(|s| plain(s)));
                 say(facts.join(" · "), color);
-                match f.dirty_files {
-                    Some(n) if n > 0 => say(format!("{} ({n})", T::FolderDirty.text(l)), GOLD),
-                    None if f.kind == FolderKind::Git => {
-                        say(T::FolderUncounted.text(l).into(), GOLD);
-                    }
-                    _ => {}
-                }
             }
             None if self.looking() => say(T::Loading.text(l).into(), MUTED),
             None => say(T::LoadFailed.text(l).into(), RED),
@@ -449,7 +454,7 @@ impl Operate {
             }
         }
         Sheet {
-            head: T::NewGoal.text(l).into(),
+            head: format!("{} · {}", T::NewGoal.text(l), mode_name(l, compose.mode)),
             about: String::new(),
             note: None,
             keys: T::KeysPick,
@@ -628,6 +633,30 @@ impl Operate {
             parts.push(T::LeaseGone.text(l));
         }
         (!parts.is_empty()).then(|| (parts.join(" · "), RED))
+    }
+
+    /// What stays in view above the page, on one line of `width`. The page can say something else
+    /// below, as after a change, so that its content is old is told here.
+    fn above(&self, l: Locale, width: u16) -> Option<(String, Color)> {
+        let warning = self.warning(l);
+        if !self.outdated() {
+            return warning;
+        }
+        let asks = self.asking() || self.dialog.is_some() || self.leaving.is_some();
+        let how = if self.looking() || asks || self.palette.is_some() {
+            T::Old
+        } else if self.draft.borrow().is_some() {
+            T::OldEnter
+        } else {
+            T::OldAgain
+        };
+        let Some((warning, color)) = warning else {
+            return Some((how.text(l).into(), GOLD));
+        };
+        let both = |old: T| format!("{} · {warning}", old.text(l));
+        let text = both(how);
+        let fits = text.width() <= usize::from(width);
+        Some((if fits { text } else { both(T::Old) }, color))
     }
 
     fn countdown(&self, l: Locale, s: &Phase0Session) -> Option<(String, Color)> {
@@ -885,7 +914,7 @@ impl Operate {
             about = Self::status_height(&page.about, inner.width, 4);
             wrapped(b, area(inner, 0, 1, inner.width, about), &page.about, MUTED);
         }
-        if let Some((text, color)) = self.warning(l).or(page.note) {
+        if let Some((text, color)) = self.above(l, inner.width).or(page.note) {
             clipped(b, inner, 1 + about, &text, color);
         }
 

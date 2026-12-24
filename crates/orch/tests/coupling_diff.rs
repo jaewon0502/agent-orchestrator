@@ -17,6 +17,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use orch_client::{SocketAccess, SocketClient};
+use orch_contract::CardKind;
 use orch_engine::gitops::WIP_PREFIX;
 use orch_engine::human::handler::{Board, Desk};
 use orch_engine::human::server::{HumanServer, PeerContext, ServerOptions, Stopper};
@@ -202,6 +203,10 @@ impl LiveEngine {
                 orch_store::work::insert_lineage(tx, lid, "R1", &[], &[], NOW - 400.0)?;
             }
             let spec = serde_json::json!({});
+            // The tests of this pinned card reach main with the build that names them.
+            let tests = serde_json::json!({"acceptance": {
+                "card": "C00006", "paths": ["src/lib.rs"], "test_ids": [],
+            }});
             let cards = [
                 orch_store::work::NewCard {
                     id: "C00001",
@@ -226,7 +231,7 @@ impl LiveEngine {
                     lineage_id: "L2",
                     slug: "wire-lib",
                     kind: "build",
-                    spec: &spec,
+                    spec: &tests,
                     depends_on: &[],
                     state: "merged",
                     acceptance_ref: None,
@@ -282,6 +287,22 @@ impl LiveEngine {
                     hold_reason: None,
                     hold_kind: None,
                     created_at: Some(NOW - 80.0),
+                },
+                orch_store::work::NewCard {
+                    id: "C00006",
+                    goal_id: "G1",
+                    repo_id: "R1",
+                    lineage_id: "L5",
+                    slug: "lib-tests",
+                    kind: "test",
+                    spec: &spec,
+                    depends_on: &[],
+                    state: "merged",
+                    acceptance_ref: None,
+                    acceptance_hashes: &[],
+                    hold_reason: None,
+                    hold_kind: None,
+                    created_at: Some(NOW - 70.0),
                 },
             ];
             orch_store::work::insert_cards(tx, &cards, NOW - 300.0)?;
@@ -419,6 +440,14 @@ fn diff_queries_for_goal_card_rename_filter_and_wip_couple_over_real_socket() {
     assert_eq!(renamed.status, "renamed");
     assert_eq!(renamed.added, 1);
     assert_eq!(renamed.removed, 1);
+    // Each file names the cards whose merges changed it, and never one that was undone.
+    let by = |path: &str| {
+        let file = goal_diff.files.iter().find(|f| f.path == path).unwrap();
+        (file.card_ids.clone().unwrap(), file.card_kinds.clone())
+    };
+    let one = |id: &str, kind| (vec![id.to_owned()], Some(vec![kind]));
+    assert_eq!(by("src/renamed.rs"), one("C00001", CardKind::Build));
+    assert_eq!(by("src/lib.rs"), one("C00006", CardKind::Test));
 
     // 2. Single-path filter preserves rename detection over the full commit pair.
     let filtered = link

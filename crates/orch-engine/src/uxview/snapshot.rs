@@ -11,7 +11,7 @@ use orch_contract::{
     EngineHealth, EngineState, GoalPhase, GoalRow, HoldBrief, HoldKind, JudgeDiversity,
     LandingTarget, LeaseState, MessageRef, Milestone, MilestoneRow, OrchestrationView,
     Phase0Session, PlaybookKind, PremiseReport, RecoveryBanner, RunMode, Scalar, Snapshot,
-    StopState, TextOrigin, VerifyShare,
+    StageRun, StopState, TextOrigin, VerifyShare,
 };
 use orch_store::read::{self, AttemptRow, LineageRow, StopRow};
 use orch_store::{Connection, StoreError, notices, v4, work};
@@ -25,11 +25,15 @@ use super::{
 };
 use crate::activity::MAX_OBJECT_BYTES;
 use crate::control::PAUSE_KV_KEY;
-use crate::hold_actions::workspace_refusal;
+use crate::estimate::{self, GoesOn};
+use crate::hold_actions::{shared_cause, workspace_refusal};
 use crate::human::wire::MAX_MESSAGE_BYTES;
+use crate::manager::codec::enum_text;
 use crate::manager::previews;
 use crate::manager::stall::{self, Stall, Stalled};
 use crate::model::{GoalState, parse_kind};
+use crate::pystr::py_prefix;
+use crate::redact::redact;
 
 /// §27.1: a snapshot holds every unfinished card and the most recently merged ones.
 pub const RECENT_MERGED: usize = 20;
@@ -370,6 +374,17 @@ fn with_stalls(
             *since = since.min(stalled.since);
         }
     }
+    // Since when some work finds no route: a card, or the planning of a goal.
+    let waiting = listed_cards
+        .iter()
+        .filter_map(|c| stalls.get(&c.head.id))
+        .filter(|s| s.why == Stall::NoRoute)
+        .map(|s| s.since);
+    let planning = phase0_rows
+        .iter()
+        .filter(|r| r.no_route)
+        .map(|r| r.created_at);
+    let waits_since = waiting.chain(planning).reduce(f64::min);
     let todo = todo::board(&Inputs {
         stops: &stops,
         paused_since: human_paused_since,
@@ -385,7 +400,7 @@ fn with_stalls(
         phase0: phase0_rows,
         failed_proofs: todo::failed_proofs(conn, &goal_rows)?,
         previews: todo::m1_previews(conn, &goal_rows)?,
-        trouble: todo::trouble::rows(conn)?,
+        trouble: todo::trouble::rows(conn, waits_since, now)?,
         single_judge,
         packages: crate::manager::packages::shown(conn)?,
     });
@@ -805,7 +820,8 @@ fn load_latest_replan_premise(conn: &Connection, card_id: &str) -> Option<Premis
 
 /// The rows of the holds a person decides on: one per lineage held after three failures, on
 /// the card whose failure was the third (the other cards waited behind it and were held with
-/// it), and one per card held as blocked or human-undone.
+/// it), one per card held as blocked or human-undone, and one for all cards that a tool or a
+/// service holds in the same way (§27.4 `covers`).
 fn holds<'a>(
     conn: &Connection,
     cards: &[&Card<'a>],
@@ -822,12 +838,34 @@ fn holds<'a>(
             HoldKind::Strikes => struck.entry(&c.row.lineage_id).or_default().push(c.row),
             HoldKind::Blocked | HoldKind::HumanUndo => rows.push(HoldRow {
                 card: c.row,
+                covers: Vec::new(),
                 blocked: true,
                 strikes: 0,
                 premise_report: None,
                 refused: workspace_refusal(conn, c.row)?,
             }),
             _ => {}
+        }
+    }
+    let mut alike: BTreeMap<&str, Vec<&'a read::CardRow>> = BTreeMap::new();
+    for c in cards {
+        if let Some(cause) = shared_cause(c.row) {
+            alike.entry(cause).or_default().push(c.row);
+        }
+    }
+    for held in alike
+        .values()
+        .flat_map(|c| c.chunks(orch_contract::TodoItem::COVERS_MAX))
+    {
+        if let [first, _, ..] = held {
+            rows.push(HoldRow {
+                card: first,
+                covers: held.iter().map(|c| c.id.clone()).collect(),
+                blocked: false,
+                strikes: 0,
+                premise_report: None,
+                refused: None,
+            });
         }
     }
     let has_strikes = !struck.is_empty() && conn.table_exists(None, "lineage_strikes")?;
@@ -854,6 +892,7 @@ fn holds<'a>(
         };
         rows.push(HoldRow {
             card,
+            covers: Vec::new(),
             blocked: false,
             strikes,
             premise_report,
@@ -876,6 +915,17 @@ pub fn explained(
     now: f64,
     versions: &mut TodoVersions,
 ) -> Result<Snapshot, SnapshotError> {
+    explained_since(conn, facts, now, versions, &mut GoesOn::new())
+}
+
+/// [`explained`], which keeps in `since` what goes on between the calls of one manager run.
+pub(super) fn explained_since(
+    conn: &Connection,
+    facts: &EngineFacts,
+    now: f64,
+    versions: &mut TodoVersions,
+    since: &mut GoesOn,
+) -> Result<Snapshot, SnapshotError> {
     let stalls = stall::stalls(conn, now)?;
     let mut snap = with_stalls(conn, facts, now, &stalls)?;
     let routes = Routes::load(conn)?;
@@ -888,15 +938,61 @@ pub fn explained(
             .map(|(_, model)| model.clone());
     }
     let mut milestones = milestones(conn)?;
+    let mut goal_stages = stage::goals(conn, &facts.underway)?;
+    // No estimate of a wait for a person, for an account or for other work.
+    let mut moving: BTreeSet<&str> = BTreeSet::new();
+    for card in &snap.cards {
+        let stalled = stalls.get(&card.card_id);
+        if stalled.is_some_and(|stalled| stalled.why.goes_on(false)) {
+            moving.extend([card.card_id.as_str(), card.goal_id.as_str()]);
+        }
+    }
+    moving.extend(facts.underway.proofs.iter().map(|run| run.goal_id.as_str()));
+    since.retain(|id, _| moving.contains(id.as_str()));
+    for id in moving {
+        since.entry(id.to_owned()).or_insert(now);
+    }
+    let mut left = estimate::goals_left(conn, since, now)?;
     for goal in &mut snap.goals {
         goal.milestones = milestones.remove(&goal.goal_id).unwrap_or_default();
+        goal.stage = goal_stages.remove(&goal.goal_id);
+        goal.eta = left.remove(&goal.goal_id);
+    }
+    for session in &mut snap.phase0 {
+        let run = facts
+            .underway
+            .steps
+            .iter()
+            .find(|run| run.goal_id == session.goal_id);
+        if let Some(run) = run {
+            session.running = Some(StageRun {
+                started_at: run.started_at,
+                eta: estimate::step(conn, run)?,
+            });
+        }
     }
     for card in &mut snap.cards {
         let Some(stalled) = stalls.get(&card.card_id) else {
             continue;
         };
+        card.stall = stalled.why.reason();
+        if let Stall::Retry { until } = stalled.why {
+            card.retry_at = Some(until);
+        }
+        let works = matches!(
+            card.state,
+            CardState::Running
+                | CardState::Checking
+                | CardState::RedCheck
+                | CardState::Judging
+                | CardState::Queued
+                | CardState::Merging
+        );
+        if let Some(&since) = since.get(&card.card_id).filter(|_| works) {
+            card.eta = estimate::card_left(conn, &card.card_id, since, now)?;
+        }
         let step = match stalled.why {
-            Stall::Next | Stall::WaitingEnv => stage::step(conn, card)?,
+            Stall::Next | Stall::WaitingEnv => stage::step(conn, card, &facts.underway)?,
             _ => None,
         };
         let verb = match (&stalled.why, &step) {
@@ -914,7 +1010,10 @@ pub fn explained(
         );
         let stage = match step {
             Some((_, stage)) => Some(stage),
-            None if again => diagnosis::last_result(conn, &card.card_id, &routes.offerings)?,
+            None if again => match stage::conflict(conn, &card.card_id)? {
+                None => diagnosis::last_result(conn, &card.card_id, &routes.offerings)?,
+                met => met,
+            },
             None => None,
         };
         let object = match &stalled.why {
@@ -991,6 +1090,11 @@ fn card_row(
         strikes: lineage.map_or(0, |l| l.strikes),
         since: row.updated_at,
     });
+    // An undo leaves only the word of its kind, which `hold` says.
+    let hold_reason = row.hold_reason.as_deref().filter(|why| {
+        hold.as_ref()
+            .is_some_and(|hold| *why != enum_text(&hold.hold_kind))
+    });
     CardRow {
         card_id: row.id.clone(),
         goal_id: row.goal_id.clone(),
@@ -1011,13 +1115,22 @@ fn card_row(
         place: attempt.map(|a| a.host_id.clone()),
         elapsed_s: attempt.map(|a| elapsed(now, a.started_at)),
         hold,
-        hold_reason: None,
+        hold_reason: hold_reason.map(held_for),
         retry_at: None,
         stall: None,
         eta: None,
         size_raised: None,
         cause_ask: None,
     }
+}
+
+/// `CardRow.hold_reason` of what the store has.
+fn held_for(why: &str) -> DisplayText {
+    let why = redact(why);
+    let cut = py_prefix(&why, CardRow::HOLD_REASON_MAX_CHARS);
+    let mut shown = DisplayText::new(cut, TextOrigin::Worker);
+    shown.truncated = cut.len() < why.len();
+    shown
 }
 
 /// Whole seconds from `since` to `now`, never below zero.
@@ -1177,6 +1290,7 @@ fn collect_display_texts(snap: &mut Snapshot) -> Vec<&mut DisplayText> {
     for c in &mut snap.cards {
         out.push(&mut c.title);
         out.push(&mut c.lineage_name);
+        out.extend(&mut c.hold_reason);
         if let Some(stage) = c.activity.as_mut().and_then(|line| line.stage.as_mut()) {
             collect_message_texts(stage, &mut out);
         }

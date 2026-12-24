@@ -6,7 +6,7 @@ use super::{
     estimate,
 };
 use crate::maedeup::{
-    mapping::{notice, plain},
+    mapping::{check, notice, plain, proof_kind},
     theme::*,
 };
 use orch_contract::{
@@ -214,8 +214,13 @@ fn facts<'a>(l: Locale, bp: &'a Blueprint, before: Option<&'a Blueprint>) -> Vec
         limits,
     );
     let spec = &bp.contracts.verification;
-    let mut checks = spec.m1_checks.clone();
-    checks.extend(spec.full_test.iter().cloned());
+    let mut checks: Vec<String> = Vec::new();
+    for id in spec.m1_checks.iter().chain(&spec.full_test) {
+        let name = check(l, id);
+        if !checks.contains(&name) {
+            checks.push(name);
+        }
+    }
     f.add(
         T::Checks,
         "contracts.verification.checks",
@@ -225,7 +230,13 @@ fn facts<'a>(l: Locale, bp: &'a Blueprint, before: Option<&'a Blueprint>) -> Vec
         },
         format!("{} · {}", spec.checks.len(), list(checks, none)),
     );
-    let proofs = spec.proofs.iter().map(|p| p.kind.as_str().to_owned());
+    let mut proofs: Vec<String> = Vec::new();
+    for proof in &spec.proofs {
+        let name = proof_kind(l, proof.kind);
+        if !proofs.contains(&name) {
+            proofs.push(name);
+        }
+    }
     f.add(
         T::Proofs,
         "contracts.verification.proofs",
@@ -459,7 +470,7 @@ impl Operate {
             let proofs = &bp.contracts.verification.proofs;
             let steps = m.proofs.iter();
             for p in steps.filter_map(|id| proofs.iter().find(|p| p.proof_id == *id)) {
-                let mut text = format!("    {}", p.kind.as_str());
+                let mut text = format!("    {}", proof_kind(l, p.kind));
                 let command = p.command.as_ref().map(|c| &c.display);
                 for part in [command, p.stdin.as_ref()].into_iter().flatten() {
                     text.push_str(" · ");

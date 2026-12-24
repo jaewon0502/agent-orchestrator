@@ -402,7 +402,8 @@ fn parse_json_enum<T: serde::de::DeserializeOwned>(raw: &str) -> Option<T> {
 }
 
 pub(super) struct OfferingMeta {
-    harness: String,
+    pub harness: String,
+    pub route: String,
     model_alias: String,
     pub model: String,
     effort: Option<String>,
@@ -417,13 +418,14 @@ pub(super) fn load_offerings_map(
 ) -> Result<HashMap<String, OfferingMeta>, StoreError> {
     let mut stmt = conn.prepare(
         "SELECT id, harness, model_alias, model, effort, model_vendor, limit_owner, \
-         CASE WHEN disabled THEN COALESCE(disabled_reason, '') END FROM offerings",
+         CASE WHEN disabled THEN COALESCE(disabled_reason, '') END, route FROM offerings",
     )?;
     let rows = stmt.query_map([], |r| {
         Ok((
             r.get::<_, String>(0)?,
             OfferingMeta {
                 harness: r.get(1)?,
+                route: r.get(8)?,
                 model_alias: r.get(2)?,
                 model: r.get(3)?,
                 effort: r.get(4)?,
@@ -536,6 +538,7 @@ pub(super) fn model_info_for_attempt(
 pub(crate) fn model_info(offering: &Offering, served: Option<String>) -> ModelInfo {
     let meta = OfferingMeta {
         harness: offering.harness.clone(),
+        route: offering.route.clone(),
         model_alias: offering.model_alias.clone(),
         model: offering.model.clone(),
         effort: offering.effort.clone(),
@@ -580,8 +583,9 @@ struct Cause {
     struck: bool,
     /// The check that failed, unless the judge failed the change.
     stage: Option<String>,
-    /// The acceptance test that failed, when it can only have been that one.
-    test: Option<String>,
+    /// The tests that failed in it, and how many more did.
+    tests: Vec<String>,
+    left_out: i64,
     /// The FAIL verdict of the strike, which can be of an earlier attempt or another card.
     verdict: Option<String>,
     /// The strike's reason, unless a FAIL verdict says more.
@@ -622,13 +626,19 @@ fn cause(
             return Ok(Cause {
                 struck,
                 stage: None,
-                test: None,
+                tests: Vec::new(),
+                left_out: 0,
                 verdict,
                 reason: None,
             });
         }
     }
-    let mut stage = failed_check(conn, row, at_merge, reason.as_deref())?;
+    let failed = failed_check(conn, row, at_merge, reason.as_deref())?;
+    let FailedCheck {
+        mut stage,
+        tests: named,
+        left_out,
+    } = failed.unwrap_or_default();
     if stage.is_none() && struck {
         // These strikes can come without a stored check.
         let reason = reason.as_deref().unwrap_or_default();
@@ -658,19 +668,22 @@ fn cause(
             .and_then(|t| serde_json::from_value(t.clone()).ok())
             .unwrap_or_default();
     }
-    let test = match tests.as_slice() {
+    let tests = match tests.as_slice() {
+        _ if !named.is_empty() => named,
+        // An older check names none: then it can only have been the one there is.
         [id] if stage.as_deref() == Some("acceptance")
             && said.as_deref() == Some("acceptance criteria failed")
             && runs_only(&card.spec, id) =>
         {
-            Some(id.clone())
+            vec![id.clone()]
         }
-        _ => None,
+        _ => Vec::new(),
     };
     Ok(Cause {
         struck,
         stage,
-        test,
+        tests,
+        left_out,
         verdict: None,
         reason,
     })
@@ -688,13 +701,21 @@ fn runs_only(spec: &Value, id: &str) -> bool {
     })
 }
 
-/// The stage at which the last check of an attempt, or its recheck at merge, failed.
+#[derive(Default)]
+struct FailedCheck {
+    stage: Option<String>,
+    /// The tests it names, and how many more failed.
+    tests: Vec<String>,
+    left_out: i64,
+}
+
+/// How the last check of an attempt, or its recheck at merge, failed.
 fn failed_check(
     conn: &Connection,
     row: &AttemptRow,
     at_merge: bool,
     reason: Option<&str>,
-) -> Result<Option<String>, StoreError> {
+) -> Result<Option<FailedCheck>, StoreError> {
     // A later attempt that made the same tree takes over the stored row. The row still tells
     // what failed here when that attempt was struck for the same reason.
     let mut stmt = conn.prepare(
@@ -717,9 +738,18 @@ fn failed_check(
     if outcome != "fail" {
         return Ok(None);
     }
-    let report: Option<Value> = report.and_then(|r| serde_json::from_str(&r).ok());
-    let stage = report.as_ref().and_then(|r| r["stage"].as_str());
-    Ok(stage.filter(|s| !s.is_empty()).map(str::to_owned))
+    let report: Value = report
+        .and_then(|r| serde_json::from_str(&r).ok())
+        .unwrap_or_default();
+    let stage = report["stage"].as_str().filter(|s| !s.is_empty());
+    let tests = report["failed_tests"].as_array().into_iter().flatten();
+    let tests = tests.filter_map(|t| t.as_str().map(str::to_owned));
+    let left_out = report["failed_tests_left_out"].as_i64().unwrap_or(0);
+    Ok(Some(FailedCheck {
+        stage: stage.map(str::to_owned),
+        tests: tests.collect(),
+        left_out,
+    }))
 }
 
 struct VerdictSummary {
@@ -895,11 +925,11 @@ fn load_attempt(
         outcome,
         check_stage,
         failed_tests: cause
-            .test
+            .tests
             .iter()
             .map(|t| shown(t, TextOrigin::Worker))
             .collect(),
-        failed_tests_left_out: None,
+        failed_tests_left_out: (cause.left_out > 0).then_some(cause.left_out),
         verdict: verdict.as_ref().and_then(|v| v.verdict),
         verdict_model: verdict.as_ref().and_then(|v| v.verdict_model.clone()),
         diversity: verdict.as_ref().and_then(|v| v.diversity),
@@ -2080,6 +2110,31 @@ mod tests {
     }
 
     #[test]
+    fn a_hold_names_the_tests_its_check_says_failed_and_counts_the_rest() {
+        let rows = Rows::new("strikes", T1);
+        rows.attempt("C00001", 1, "one");
+        rows.check("attempt", 1, "one", "fail", "full_test");
+        rows.strike("C00001", 1, false, None, &[], "full suite regression");
+        rows.conn
+            .execute(
+                "UPDATE check_results SET report = json_set(report, '$.failed_tests', \
+                 json_array(?1, ?2), '$.failed_tests_left_out', 3)",
+                [T2, T1],
+            )
+            .unwrap();
+        let report = rows.load("C00001");
+        let [attempt] = &report.attempts[..] else {
+            panic!("{:?}", report.attempts);
+        };
+        let named: Vec<_> = attempt.failed_tests.iter().map(|t| t.text()).collect();
+        assert_eq!(named, [T2, T1]);
+        assert_eq!(attempt.failed_tests_left_out, Some(3));
+        let line = &report.summary.0;
+        assert_eq!(line.key, MessageKey::DiagnosisTestFailedFullTest);
+        assert_eq!(line.text_args["failed_test"].text, T2);
+    }
+
+    #[test]
     fn a_blocked_hold_says_what_its_worker_lacks() {
         let rows = Rows::new("blocked", T1);
         rows.attempt("C00001", 1, "one");
@@ -2315,6 +2370,7 @@ mod tests {
     fn mismatch_triggers_only_on_confirmed_served_model_not_cli_reported() {
         let offering = OfferingMeta {
             harness: "codex".into(),
+            route: "codex_chatgpt".into(),
             model_alias: "default".into(),
             model: "model-a".into(),
             effort: Some("high".into()),

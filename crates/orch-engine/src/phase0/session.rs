@@ -17,7 +17,8 @@ use orch_contract::ids::{Kind, parse_canonical_id};
 use orch_contract::{
     Answer, AnswerChoice, ApprovalMode, AttachmentIn, AttachmentRef, Blueprint, DisplayText,
     FailureMenu, FolderInfo, FolderKind, GoalPhase, LimitSafety, MessageKey, MessageRef,
-    Phase0Session, PlanPreview, PlaybookKind, PrepareProgress, Question, StepStatus, TextOrigin,
+    Phase0Session, PlanPreview, PlaybookGuess, PlaybookKind, PrepareProgress, Question, StepStatus,
+    TextOrigin,
 };
 use orch_store::v4::{self, GoalV4Update, Phase0SessionRow};
 use orch_store::work::issue_id;
@@ -47,6 +48,12 @@ pub const MAX_ATTACHMENTS: usize = 8;
 pub struct PlaybookSelection {
     pub playbook: PlaybookKind,
     pub reason: MessageRef,
+}
+
+/// Where the first guess of a goal is kept: its reason is found in the texts of the person,
+/// which a snapshot does not read again.
+fn guess_key(goal_id: &str) -> String {
+    format!("goal:{goal_id}:playbook_guess")
 }
 
 /// How to launch a goal from Screen 3 (`launching`, §25.4).
@@ -477,6 +484,11 @@ pub fn start_session(
         req.has_failing_tests,
     );
 
+    let guess = PlaybookGuess {
+        playbook: selection.playbook,
+        reason: selection.reason.clone(),
+    };
+
     // Reserve goal_id first via DB transaction after validating repo exists, or write attachments
     // after allocating goal_id. To avoid orphan files if DB fails, allocate goal_id and write
     // session atomically once attachments are prepared in memory? We need goal_id for the
@@ -561,7 +573,10 @@ pub fn start_session(
                 countdown_deadline: None,
                 updated_at: now,
             },
-        )
+        )?;
+        let kept = serde_json::to_value(&guess)
+            .map_err(|_| StoreError::Invalid("cannot encode a guess"))?;
+        kv_set(tx, &guess_key(&goal_id), &kept, now)
     })?;
 
     let session = Phase0Session {
@@ -577,7 +592,7 @@ pub fn start_session(
         plan: None,
         countdown_deadline: None,
         failure: None,
-        playbook_guess: None,
+        playbook_guess: Some(guess),
         waiting: None,
         running: None,
     };
@@ -1473,6 +1488,10 @@ pub fn load_session(
     let Some(mut session) = assemble_session(&goal.prompt, &meta, &row, blueprint) else {
         return Ok(None);
     };
+    if session.blueprint.is_none() {
+        session.playbook_guess = read::kv_get(conn, &guess_key(goal_id))?
+            .and_then(|kept| serde_json::from_value(kept).ok());
+    }
     session.waiting = drive::waiting(conn, goal_id, session.phase)?.map(|wait| wait.shown());
     if session.phase == GoalPhase::Blueprint && drive::empty_form(conn, goal_id)?.is_some() {
         session.failure = Some(drive::design_menu());
@@ -1952,6 +1971,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(q_sess.phase, GoalPhase::Questioning);
+        let guess = q_sess.playbook_guess.expect("the first guess");
+        assert_eq!(
+            (guess.playbook, guess.reason),
+            (selection.playbook, selection.reason)
+        );
 
         // Answer only q1, then finish_questions -> q2 auto-filled with AiDecide, phase -> Blueprint.
         let ans_sess = answer_question(
