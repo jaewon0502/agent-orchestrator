@@ -343,6 +343,7 @@ fn repository_allowed(dir: &Path, toplevel: &Path, guard: &FolderGuard) -> bool 
         && reaches_no_orch_root(&git_dir, &common_dir, guard, MAX_GIT_DIR_ENTRIES, deadline)
         && writes_in_place_stay_in_place(&git_dir, &common_dir, MAX_GIT_DIR_ENTRIES, deadline)
         && is_partial_clone(dir) == Some(false)
+        && is_shallow(dir) == Some(false)
 }
 
 /// Whether the files git writes in place, not through a lock file it renames over them, are
@@ -773,6 +774,13 @@ fn is_partial_clone(dir: &Path) -> Option<bool> {
     )
 }
 
+/// Whether the repository at `dir` is a shallow clone. git refuses to take its branch into the
+/// canonical repository, so nothing could be prepared from it. `None` when git fails.
+fn is_shallow(dir: &Path) -> Option<bool> {
+    let answer = git_lookup(dir, &["rev-parse", "--is-shallow-repository"])??;
+    Some(answer != "false")
+}
+
 /// The top of the work tree `dir` is in, for a folder [`inspect`] called a Git repository.
 pub(crate) fn toplevel(dir: &Path) -> Option<PathBuf> {
     git_toplevel(dir)?.canonicalize().ok()
@@ -783,6 +791,15 @@ pub(crate) fn has_branch(dir: &Path, branch: &str) -> bool {
     let commit = format!("refs/heads/{branch}^{{commit}}");
     let args = ["rev-parse", "--verify", "--quiet", &commit];
     git_lookup(dir, &args).flatten().is_some()
+}
+
+/// Whether git says that the repository at `dir` holds no commit, on its `HEAD` or on any
+/// branch. `false` when git fails: that is no sign of an empty project.
+pub(crate) fn has_no_commit(dir: &Path) -> bool {
+    let head = ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"];
+    let branches = ["for-each-ref", "--count=1", "refs/heads"];
+    git_lookup(dir, &head) == Some(None)
+        && git_lookup(dir, &branches).flatten().as_deref() == Some("")
 }
 
 /// The person's own ignore file, which `git add` by them would follow: the last
@@ -1897,6 +1914,25 @@ mod tests {
                 None,
                 "{case}"
             );
+        }
+    }
+
+    /// git takes no branch of a shallow clone into the canonical repository, and says so only
+    /// on a terminal: the goal would be planned for nothing.
+    #[test]
+    fn refuses_a_shallow_clone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let guard = guard_in(tmp.path());
+        let whole = tmp.path().join("whole");
+        committed_repo(&whole, &[("a.txt", "a\n")]);
+        fs::write(whole.join("a.txt"), "b\n").unwrap();
+        run_git(&whole, &["commit", "-q", "-a", "-m", "second"]);
+        let url = format!("file://{}", whole.display());
+        for (depth, kind) in [("1", FolderKind::Refused), ("9", FolderKind::Git)] {
+            let clone = tmp.path().join(depth);
+            let to = clone.to_str().unwrap();
+            run_git(tmp.path(), &["clone", "-q", "--depth", depth, &url, to]);
+            assert_eq!(inspect(to, &guard).kind, kind, "depth {depth}");
         }
     }
 
