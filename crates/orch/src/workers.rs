@@ -137,6 +137,7 @@ fn google(slots: u8) -> Login {
             usage_ready: orch_adapter_agy::usage_ready,
             usage_auth_error: orch_adapter_agy::usage_auth_error,
             quota_headroom: orch_adapter_agy::quota_headroom,
+            quota_windows: orch_adapter_agy::quota_windows,
         },
     }
 }
