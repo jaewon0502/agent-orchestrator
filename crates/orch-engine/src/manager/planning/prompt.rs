@@ -60,7 +60,10 @@ repeats the same card, paths and the ids it must make pass, and the build card d
 test card. Every card has \"tests\".
 - \"owns_paths\": what the card may change. For a test card its test files; for a build card \
 product files in one zone, never a test file.
-- Each test must fail before the build card is done, and test behavior a user can see.
+- Each test shows behavior a user can see that is missing today. The manager runs every id in \
+\"test_ids\" before the build card starts and refuses the test card if even one of them passes. \
+Never plan a test for what already works, also not as a guard against regressions: the manager \
+runs the tests of the repository again after each build.
 - Exactly one card is \"end_to_end\": a test card of M3 that shows the whole goal. Every other card \
 has false.
 - Every card has its milestone. Put at least one test and one build card in M1.

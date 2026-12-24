@@ -414,6 +414,9 @@ fn a_goal_goes_from_its_text_to_a_plan_with_a_person_at_each_gate() -> Test {
 
     room.confirm();
     run_until_settled(&room, &script);
+    // The red check refuses a test card for one listed test that passes, however often it is
+    // tried, so the planner has to know.
+    assert!(script.asked()[2].contains("refuses the test card if even one of them passes"));
     let goal = room.goal();
     assert_eq!(goal.session.phase, GoalPhase::Launching);
     let plan = goal.session.plan.ok_or("no plan")?;
