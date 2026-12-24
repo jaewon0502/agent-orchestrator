@@ -315,6 +315,17 @@ fn exercise(harness: &str, version: &str, inside: &str, keychain: bool) {
         draft[OsStr::new("notes.txt")].oid,
         git.blob_id(b"draft\n").unwrap()
     );
+    if claude {
+        // The rule for equal errors reads what Claude reported of each: three different ones
+        // are no loop.
+        let done = worker("A12", "OTHER_ERRORS_CASE");
+        assert!(matches!(done, WorkResult::Collected(_)), "{done:?}");
+        let looped = worker("A13", "SAME_ERRORS_CASE");
+        assert!(
+            matches!(&looped, WorkResult::Failed(why) if why.starts_with("stopped as a loop: the same error 3 times")),
+            "{looped:?}"
+        );
+    }
     // The Claude fixture reports a reset one hour after its own clock.
     let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs() as i64;
     let quota = worker("A6", "QUOTA");

@@ -193,3 +193,20 @@ fn stderr_classification_does_not_retain_untrusted_lines() {
             .is_empty()
     );
 }
+
+/// The error text of a failed call is what tells one failure from another; nothing else of
+/// the transcript is copied into the events.
+#[test]
+fn a_failed_call_keeps_its_own_result_block_and_a_good_one_does_not() {
+    let failed = r#"{"type":"tool_result","tool_use_id":"b","is_error":true,"content":"boom"}"#;
+    let line = format!(
+        r#"{{"type":"user","message":{{"content":[{{"type":"tool_result","tool_use_id":"a","content":"long"}},{failed}]}}}}"#
+    );
+    let events = ClaudeAdapter.parse_stdout_line(&line);
+    let raw: Vec<_> = events
+        .iter()
+        .map(|e| e.raw.as_ref().map(ToString::to_string))
+        .collect();
+    let block: serde_json::Value = serde_json::from_str(failed).unwrap();
+    assert_eq!(raw, [None, Some(block.to_string())]);
+}

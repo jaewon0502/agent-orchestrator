@@ -23,8 +23,8 @@ const REPEATS: u32 = 8;
 const ERRORS: u32 = 3;
 /// A call without a result: this long, or 80% of the time limit when that is longer.
 const TOOL_WAIT: Duration = Duration::from_secs(1800);
-/// The summed %CPU of the worker's group from which it is at work. macOS reports a decaying
-/// average over up to a minute, the collector's own interval.
+/// The summed %CPU of the worker's processes from which it is at work. macOS reports a
+/// decaying average over up to a minute, the collector's own interval.
 const BUSY_PERCENT: f64 = 10.0;
 /// How deep an error text is looked for in a vendor object.
 const MAX_DEPTH: usize = 8;
@@ -88,26 +88,25 @@ fn find<'a>(
 
 /// What tells one error from another: its text with numbers and spacing folded, so that a
 /// time or a count does not make the same error look new. The text is the result block of
-/// this call (Claude), its `error` (agy) or the command's output (Codex).
-fn error_key(raw: Option<&Value>, id: Option<&str>) -> u64 {
-    let text = raw.and_then(|raw| {
+/// this call (Claude), its `error` (agy) or the command's output (Codex). None when the event
+/// does not say it: two errors that are not known are not the same one.
+fn error_key(raw: Option<&Value>, id: Option<&str>) -> Option<u64> {
+    let raw = raw?;
+    let text = find(raw, 0, &|v| {
+        id.is_some_and(|id| v["tool_use_id"] == id)
+            .then(|| v.get("content"))
+            .flatten()
+    })
+    .or_else(|| {
         find(raw, 0, &|v| {
-            id.is_some_and(|id| v["tool_use_id"] == id)
-                .then(|| v.get("content"))
-                .flatten()
+            v.get("error")
+                .filter(|e| !matches!(e, Value::Null | Value::Bool(false)) && **e != "")
         })
-        .or_else(|| {
-            find(raw, 0, &|v| {
-                v.get("error")
-                    .filter(|e| !matches!(e, Value::Null | Value::Bool(false)) && **e != "")
-            })
-        })
-        .or_else(|| find(raw, 0, &|v| v.get("aggregated_output")))
-    });
+    })
+    .or_else(|| find(raw, 0, &|v| v.get("aggregated_output")))?;
     let text = match text {
-        Some(Value::String(text)) => text.clone(),
-        Some(other) => other.to_string(),
-        None => String::new(),
+        Value::String(text) => text.clone(),
+        other => other.to_string(),
     };
     let mut folded = String::with_capacity(text.len());
     for word in text.split_whitespace() {
@@ -122,7 +121,7 @@ fn error_key(raw: Option<&Value>, id: Option<&str>) -> u64 {
         }
         folded.push(' ');
     }
-    hashed(&folded)
+    Some(hashed(&folded))
 }
 
 /// Why a turn was ended. All but a stall before the first call are the task's own failure.
@@ -215,8 +214,13 @@ impl Rules {
         match &event.body {
             EventBody::ToolUse(tool) => self.call(tool, now),
             EventBody::ToolResult(done) => self.result(done, event.raw.as_ref(), now),
-            // The turn is over: nothing runs any more.
-            EventBody::Result(_) => self.pending.clear(),
+            // The turn is over: nothing runs any more, and nothing goes on repeating.
+            EventBody::Result(_) => {
+                self.pending.clear();
+                self.streak = None;
+                self.errors.clear();
+                self.error = None;
+            }
             _ => {}
         }
     }
@@ -259,8 +263,11 @@ impl Rules {
         if !done.is_error {
             return;
         }
+        let Some(error) = error_key(raw, id) else {
+            return;
+        };
         let (tool, call) = call.map_or_else(|| ("?".into(), 0), |(tool, key, _)| (tool, key));
-        let times = self.errors.entry((call, error_key(raw, id))).or_default();
+        let times = self.errors.entry((call, error)).or_default();
         *times += 1;
         if *times >= ERRORS && self.error.is_none() {
             self.error = Some((tool, *times, now));
@@ -493,6 +500,10 @@ impl Watch {
                 let busy = leader.is_some_and(busy);
                 let tree = snapshot();
                 state = self.lock();
+                // Meanwhile the CLI ended by itself, and no rule ends it any more.
+                if state.ended.is_some() {
+                    break;
+                }
                 if busy {
                     state.rules.active(now);
                 }
@@ -529,19 +540,45 @@ fn end(mut state: MutexGuard<'_, State>) {
     }
 }
 
-/// Whether the processes of this group use the CPU now. Unknown counts as no.
+/// Whether the worker's processes use the CPU now. Unknown counts as no.
 fn busy(leader: u32) -> bool {
-    let Ok(text) = crate::peercheck::run_ps(&["/bin/ps", "-A", "-o", "pgid=,pcpu="]) else {
+    let Ok(table) = crate::peercheck::run_ps(&["/bin/ps", "-A", "-o", "pid=,ppid=,pgid=,pcpu="])
+    else {
         return false;
     };
-    percent(&text, leader) >= BUSY_PERCENT
+    percent(&table, leader) >= BUSY_PERCENT
 }
 
-fn percent(text: &str, group: u32) -> f64 {
-    text.lines()
-        .filter_map(|line| line.trim().split_once(char::is_whitespace))
-        .filter(|(pgid, _)| pgid.parse() == Ok(group))
-        .filter_map(|(_, used)| used.trim().parse::<f64>().ok())
+/// The summed %CPU of the leader's group and of everything started from it: a tool may run
+/// in a group of its own. One whose parents in between have ended is not found.
+fn percent(table: &str, leader: u32) -> f64 {
+    let rows: Vec<_> = table
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let mut id = || fields.next()?.parse::<u32>().ok();
+            let (pid, parent, group) = (id()?, id()?, id()?);
+            Some((pid, parent, group, fields.next()?.parse::<f64>().ok()?))
+        })
+        .collect();
+    let mut ours: HashSet<u32> = rows
+        .iter()
+        .filter(|(pid, _, group, _)| *pid == leader || *group == leader)
+        .map(|(pid, ..)| *pid)
+        .collect();
+    // A child may stand before its parent, so until a pass finds nothing new.
+    let mut found = 0;
+    while found != ours.len() {
+        found = ours.len();
+        for (pid, parent, ..) in &rows {
+            if ours.contains(parent) {
+                ours.insert(*pid);
+            }
+        }
+    }
+    rows.iter()
+        .filter(|(pid, ..)| ours.contains(pid))
+        .map(|(.., used)| used)
         .sum()
 }
 
@@ -701,7 +738,7 @@ mod tests {
 
     #[test]
     fn an_error_is_read_from_each_vendors_object() {
-        let key = |raw| error_key(Some(&raw), Some("a"));
+        let key = |raw| error_key(Some(&raw), Some("a")).unwrap();
         let claude = |text| json!({"content":[{"tool_use_id":"b","content":"x"},{"tool_use_id":"a","content":text}]});
         assert_eq!(key(claude("boom 1")), key(claude("boom  22")));
         assert_ne!(key(claude("boom")), key(claude("bang")));
@@ -823,11 +860,102 @@ mod tests {
     }
 
     #[test]
-    fn cpu_use_is_the_sum_of_one_group() {
-        let text = "  10  4.5\n 77 99.0\n  10   7.0\nbad\n";
-        assert_eq!(percent(text, 10), 11.5);
-        assert_eq!(percent(text, 11), 0.0);
-        // Read from the real table: this group exists, whatever it uses.
-        assert!(crate::peercheck::run_ps(&["/bin/ps", "-A", "-o", "pgid=,pcpu="]).is_ok());
+    fn a_turn_that_gave_its_result_is_not_a_loop_any_more() {
+        let mut rules = Rules::new("start", HOUR);
+        for n in 1..=8 {
+            rules.event(&call(&n.to_string(), "Bash", "make"), Duration::ZERO);
+            rules.event(&failed(&n.to_string(), "boom"), Duration::ZERO);
+        }
+        assert!(rules.wants_snapshot());
+        rules.event(&result(), Duration::ZERO);
+        assert!(!rules.wants_snapshot());
+        rules.snapshot("start", Duration::from_secs(1));
+        assert_eq!(rules.hit, None);
+    }
+
+    /// The collector was still reading the worktree when the CLI had ended by itself.
+    #[test]
+    fn a_snapshot_that_is_ready_after_the_turn_ends_nothing() {
+        let watch = Watch::new("start", HOUR);
+        let (reading, read) = std::sync::mpsc::channel();
+        let snapshot = || {
+            reading.send(()).unwrap();
+            while watch.lock().ended.is_none() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Some("start".to_owned())
+        };
+        let ended = watch.during(snapshot, || {
+            for n in 0..8 {
+                watch.heard(&[call(&n.to_string(), "Bash", "make")]);
+            }
+            read.recv_timeout(Duration::from_secs(10)).unwrap();
+            Ok(())
+        });
+        assert!(watch.judge(ended).is_ok());
+        assert_eq!(watch.failure(), None);
+    }
+
+    #[test]
+    fn errors_whose_text_is_not_known_are_not_the_same_error() {
+        let mut rules = Rules::new("start", HOUR);
+        for n in 1..=5 {
+            let id = n.to_string();
+            rules.event(&call(&id, "Bash", "make"), Duration::ZERO);
+            let mut failed = failed(&id, "");
+            failed.raw = None;
+            rules.event(&failed, Duration::ZERO);
+        }
+        assert!(!rules.wants_snapshot());
+        // An error that is known to say nothing is one.
+        for n in 6..=7 {
+            let id = n.to_string();
+            rules.event(&call(&id, "Bash", "test"), Duration::ZERO);
+            rules.event(&failed(&id, ""), Duration::ZERO);
+        }
+        assert!(!rules.wants_snapshot());
+        rules.event(&call("8", "Bash", "test"), Duration::ZERO);
+        rules.event(&failed("8", ""), Duration::ZERO);
+        assert!(rules.wants_snapshot());
+    }
+
+    #[test]
+    fn cpu_use_is_the_sum_of_the_workers_group_and_of_all_it_started() {
+        // pid, parent, group, %CPU. A child may stand before its parent.
+        let table = " 32 31 31 3.0\n 10 1 10 4.5\n 11 10 10 7.0\nbad\n 77 1 77 99.0\n \
+                     31 11 31 20.0\n 12 1 10 0.5\n 40 12 40 1.0\n";
+        assert_eq!(percent(table, 10), 36.0);
+        assert_eq!(percent(table, 31), 23.0);
+        assert_eq!(percent(table, 99), 0.0);
+    }
+
+    /// A shell with job control gives a tool a group of its own, and the CLI only waits.
+    #[test]
+    fn a_tool_in_a_group_of_its_own_counts_as_the_workers() {
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::process::CommandExt;
+        let mut shell = std::process::Command::new("/bin/bash")
+            .args(["-c", "set -m; while :; do :; done & echo $!; wait"])
+            .process_group(0)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        BufReader::new(shell.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let tool: libc::pid_t = line.trim().parse().unwrap();
+        // SAFETY: getpgid and kill take ids of processes this test started and still holds.
+        let own_group = unsafe { libc::getpgid(tool) } == tool;
+        let until = Instant::now() + Duration::from_secs(30);
+        let mut seen = false;
+        while !seen && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(200));
+            seen = busy(shell.id());
+        }
+        unsafe { libc::kill(tool, libc::SIGKILL) };
+        shell.wait().unwrap();
+        assert!(own_group && seen);
     }
 }

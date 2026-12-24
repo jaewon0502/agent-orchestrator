@@ -307,6 +307,25 @@ fn main() -> io::Result<()> {
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
     }
+    if claude && prompt.contains("ERRORS_CASE") {
+        // One command that fails three times, each time for another reason or always the same.
+        let same = prompt.contains("SAME_ERRORS_CASE");
+        for (n, reason) in ["no such file", "permission denied", "disk is full"]
+            .into_iter()
+            .enumerate()
+        {
+            let reason = if same { "no such file" } else { reason };
+            println!(
+                r#"{{"type":"assistant","message":{{"content":[{{"type":"tool_use","id":"t{n}","name":"Bash","input":{{"command":"make"}}}}]}}}}"#
+            );
+            println!(
+                r#"{{"type":"user","message":{{"content":[{{"type":"tool_result","tool_use_id":"t{n}","is_error":true,"content":"{reason}"}}]}}}}"#
+            );
+            io::stdout().flush()?;
+        }
+        // Long enough for a rule that was hit to end this turn.
+        std::thread::sleep(std::time::Duration::from_secs(if same { 60 } else { 3 }));
+    }
     if prompt.contains("SIGINT_AUTH_WAIT") {
         // Emit a tool call so the turn has tool activity, then trap SIGINT and
         // print only the login-prompt text on stderr when timed out.
