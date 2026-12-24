@@ -5,9 +5,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use orch_contract::{
-    ActionParams, ActionRequest, ActionResponse, ActionResult, ActionStatus, DisplayText, Expect,
-    GoalPhase, MessageKey, MessageRef, Milestone, PlaybookKind, ProofArtifact, ProofBundle,
-    ProofKind, RunMode, Snapshot, TargetRef, TextOrigin, ids::Kind,
+    ActionParams, ActionRequest, ActionResponse, ActionResult, ActionStatus, ApprovalMode,
+    DisplayText, Expect, GoalPhase, MessageKey, MessageRef, Milestone, PlaybookKind, ProofArtifact,
+    ProofBundle, ProofKind, RunMode, Snapshot, TargetRef, TextOrigin, ids::Kind,
 };
 use orch_engine::human::handler::Board;
 use orch_engine::phase0::folder::FolderGuard;
@@ -161,6 +161,20 @@ fn a_followup_opens_one_draft_that_the_next_start_fills() {
     assert_eq!(snap.phase0[0].input_text.text, "add a login page");
     // The draft is filled: another start is a goal of its own.
     assert_ne!(goal_of(&db.act("s-2", start("another"), None)), draft);
+}
+
+/// A draft starts in the applied default, so that is what the screen shows for it.
+#[test]
+fn a_draft_shows_the_approval_mode_it_would_start_in() {
+    let mut db = Db::new("landed");
+    db.facts.modes.approval_default = ApprovalMode::Auto;
+
+    let draft = goal_of(&db.act("f-1", followup("G1"), None));
+
+    let snap = db.snapshot();
+    let goal = snap.goals.iter().find(|g| g.goal_id == draft).unwrap();
+    assert_eq!(goal.approval_mode, ApprovalMode::Auto);
+    assert_eq!(snap.phase0[0].approval_mode, ApprovalMode::Auto);
 }
 
 #[test]

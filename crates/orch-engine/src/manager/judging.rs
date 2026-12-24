@@ -552,14 +552,12 @@ impl Engine<'_> {
         };
         let id = write(self.conn, |tx| {
             let id = work::insert_verdict(tx, &verdict, now)?;
-            if v.pass && diversity == Diversity::SameModelFresh {
-                kv_set(
-                    tx,
-                    &format!("verdict:{id}:verifier"),
-                    &json!({"model_vendor":o.model_vendor, "model":o.model}),
-                    now,
-                )?;
-            }
+            kv_set(
+                tx,
+                &format!("verdict:{id}:verifier"),
+                &json!({"model_vendor":o.model_vendor, "model":o.model}),
+                now,
+            )?;
             event(
                 tx,
                 "verdict",
