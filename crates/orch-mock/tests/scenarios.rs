@@ -1791,12 +1791,7 @@ fn states_of(name: &str) -> Vec<Snapshot> {
 fn menu_kinds(menu: &str) -> Option<Vec<ActionKind>> {
     use ActionKind as K;
     Some(match menu {
-        "blueprint" => vec![
-            K::BlueprintRevise,
-            K::BlueprintExport,
-            K::BlueprintReplace,
-            K::BlueprintCancel,
-        ],
+        "blueprint" => vec![K::BlueprintRevise, K::BlueprintExport, K::BlueprintCancel],
         "prepare" => vec![
             K::PrepareFixAuto,
             K::PrepareBackToBlueprint,
@@ -1900,8 +1895,7 @@ fn every_preparation_and_failure_menu_follows_screen_2_and_3() {
                 }
                 // The decide-now item carries the same menu (§26.4 `prep_failed`, `plan_failed`).
                 let kind = match f.menu.as_str() {
-                    "blueprint" => TodoKind::Phase0Waiting,
-                    "plan" => TodoKind::PlanFailed,
+                    "blueprint" | "plan" => TodoKind::PlanFailed,
                     _ => TodoKind::PrepFailed,
                 };
                 if let Some(item) = st.todo.decide_now.iter().find(|i| i.kind == kind) {
@@ -12026,7 +12020,7 @@ mod final_contract {
     }
 
     #[test]
-    fn s1_design_failed_offers_four_ways_on_without_a_blueprint() {
+    fn s1_design_failed_offers_three_ways_on_without_a_blueprint() {
         let mut mock = play("s1_design_failed");
         let s = &mock.state().phase0[0];
         assert!(s.blueprint.is_none());

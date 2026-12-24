@@ -1,5 +1,5 @@
 {
-  "about": "Screen 1 when no blueprint could be made: the session has no blueprint but the four choices of the design step, the same as its decide-now row: try again with a word of the person or without, take an empty form (version 0) and send it back filled in, or give the goal up. None of them names a version, since there is nothing to confirm. Trying again makes the blueprint and the menu goes (DESIGN.md §25.2, §27.7 FailureMenu).",
+  "about": "Screen 1 when no blueprint could be made: the session has no blueprint but the three choices of the design step, the same as its decide-now row (`plan_failed`): try again with a word of the person or without, write the design by hand from an empty form (version 0), which goes back with blueprint_replace, or give the goal up. None of them names a version, since there is nothing to confirm. Trying again makes the blueprint and the menu goes (DESIGN.md §25.2, §27.7 FailureMenu).",
   "snapshot": {
     "contract_version": "current",
     "run_id": "run-1",
@@ -183,35 +183,8 @@
                 "params": []
               },
               {
-                "action": "blueprint_replace",
-                "key": "3",
-                "label": {
-                  "key": "action.blueprint_replace.label",
-                  "args": {}
-                },
-                "human_only": false,
-                "needs_confirm": false,
-                "destructive": false,
-                "params": [
-                  {
-                    "name": "toml",
-                    "type": "text",
-                    "required": true,
-                    "max_len": null,
-                    "choices": []
-                  },
-                  {
-                    "name": "markdown",
-                    "type": "text",
-                    "required": true,
-                    "max_len": null,
-                    "choices": []
-                  }
-                ]
-              },
-              {
                 "action": "blueprint_cancel",
-                "key": "4",
+                "key": "3",
                 "label": {
                   "key": "action.blueprint_cancel.label",
                   "args": {}
@@ -231,9 +204,9 @@
       "event": {
         "kind": "todo_upsert",
         "item": {
-          "item_id": "phase0_waiting:G1",
+          "item_id": "plan_failed:G1",
           "version": 1,
-          "kind": "phase0_waiting",
+          "kind": "plan_failed",
           "urgency": "decide_now",
           "level": "high",
           "target": {
@@ -241,7 +214,7 @@
             "id": "G1"
           },
           "title": {
-            "key": "todo.phase0_waiting.title",
+            "key": "todo.plan_failed.title",
             "args": {},
             "text_args": {}
           },
@@ -281,35 +254,8 @@
               "params": []
             },
             {
-              "action": "blueprint_replace",
-              "key": "3",
-              "label": {
-                "key": "action.blueprint_replace.label",
-                "args": {}
-              },
-              "human_only": false,
-              "needs_confirm": false,
-              "destructive": false,
-              "params": [
-                {
-                  "name": "toml",
-                  "type": "text",
-                  "required": true,
-                  "max_len": null,
-                  "choices": []
-                },
-                {
-                  "name": "markdown",
-                  "type": "text",
-                  "required": true,
-                  "max_len": null,
-                  "choices": []
-                }
-              ]
-            },
-            {
               "action": "blueprint_cancel",
-              "key": "4",
+              "key": "3",
               "label": {
                 "key": "action.blueprint_cancel.label",
                 "args": {}
@@ -609,7 +555,7 @@
         },
         {
           "kind": "todo_removed",
-          "item_id": "phase0_waiting:G1"
+          "item_id": "plan_failed:G1"
         },
         {
           "kind": "counters",
