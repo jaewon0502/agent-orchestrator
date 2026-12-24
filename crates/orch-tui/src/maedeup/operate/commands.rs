@@ -1,6 +1,6 @@
 //! `Ctrl+P`: find a command by its Korean or English name (DESIGN.md §26.8, §26.13). A result
 //! runs the same key as on the home. The typed words are never run themselves.
-use super::{HomePage, Operate, T, over};
+use super::{HomePage, Operate, T, over, running};
 use crate::{
     interaction::{Command, MISSING_PAGES, Palette, paste},
     maedeup::theme::*,
@@ -89,6 +89,16 @@ impl Operate {
             }
             Command::Quit => return self.quit(now),
             Command::RawLog => {}
+            // It is about the whole queue, so it needs no other page.
+            Command::PauseResume => {
+                match self.snapshot().map(running::pause) {
+                    Some(step) => self.run_step(step, now),
+                    None => self.tell(self.away),
+                }
+                // The Enter that chose it can still be held down.
+                self.repaint(now);
+                return false;
+            }
             _ => {
                 self.close_all_over();
                 if self.goal_page {

@@ -1750,9 +1750,13 @@ impl Operate {
             P::Phase0Answer { question_id, .. } => Some(question_id.clone()),
             _ => None,
         };
-        // The goal page answers these with new content. An answer can repeat the recorded one.
-        let settles =
-            matches!(before, Some(Content::Phase0(_))) && !matches!(params, P::Phase0Answer { .. });
+        // The goal page answers these with new content. An answer can repeat the recorded one, and
+        // a pause of the whole queue changes no page.
+        let settles = matches!(before, Some(Content::Phase0(_)))
+            && !matches!(
+                params,
+                P::Phase0Answer { .. } | P::Pause { .. } | P::Resume { .. }
+            );
         let goal = self.here();
         let starts = matches!(params, P::Phase0Start { .. });
         let basis = self.basis((!starts).then_some(goal.as_str()));

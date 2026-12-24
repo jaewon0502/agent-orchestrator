@@ -301,3 +301,30 @@ fn a_korean_letter_works_as_its_key_and_the_hint_comes_once() {
     assert!(r.draw().contains(ko(T::FocusText)));
     assert!(!r.sent().iter().any(|s| matches!(s.params, P::Stop { .. })));
 }
+
+#[test]
+fn pause_from_the_command_search_works_on_the_page_of_a_goal_too() {
+    let paused = json!([{"match": {"action": "pause"},
+        "response": {"request_id": "", "status": "done"}}]);
+    for (name, seconds) in [("home_running", 0.0), ("s1_web", 7.0)] {
+        let mut data = scenario(name);
+        data["responses"] = paused.clone();
+        if seconds == 0.0 {
+            data["script"] = json!([]);
+        }
+        let mut r = Rig::start(&data, seconds, OPERATE);
+        if r.screen.open_goal().is_none() {
+            r.key('g');
+        }
+        let goal = r.screen.open_goal().unwrap().to_owned();
+        r.settle();
+        ctrl(&mut r, 'p');
+        words(&mut r, "일시정지");
+        r.enter();
+        r.until("the pause", |r| r.sent().len() == 1);
+        // The pause is not about this goal, so its page waits for no change.
+        r.idle();
+        assert_eq!(r.screen.open_goal(), Some(goal.as_str()));
+        assert!(matches!(&r.sent()[0].params, P::Pause { scope, .. } if scope == "all"));
+    }
+}
