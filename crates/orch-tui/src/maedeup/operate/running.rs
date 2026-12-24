@@ -6,6 +6,7 @@
 use super::{
     P, T,
     draw::{block, label, labelled},
+    evidence,
     page::{Focus, Lines, Look, Module, Request, Step, View},
     peek,
 };
@@ -47,15 +48,19 @@ pub(super) static PAGE: Module = Module {
             && decidable(v.snapshot, item)
     },
     content,
-    rows: |v| match open_hold(v) {
-        None if open_proof(v).is_some() => 0,
-        None => entries(v).count(),
-        Some(row) => report(v).map_or(0, |d| answers(v, row, d).len()),
+    rows: |v| match (evidence::opened(v), open_hold(v)) {
+        (Some(page), _) => evidence::rows(v, page),
+        (_, Some(row)) => report(v).map_or(0, |d| answers(v, row, d).len()),
+        _ if open_proof(v).is_some() => bundle(v).map_or(0, |b| b.artifacts.len()),
+        _ => entries(v).count(),
     },
     row_name,
     query: |v| {
         if let Some(row) = open_hold(v) {
             return Some(Look::Diagnosis(Box::new(row.clone())));
+        }
+        if let Some(page) = evidence::opened(v) {
+            return Some(evidence::look(v, page));
         }
         let args = match open_proof(v)? {
             Proof::M1 => json!({"goal_id": v.goal.goal_id, "milestone": Milestone::M1}),
@@ -65,10 +70,11 @@ pub(super) static PAGE: Module = Module {
     },
     stage: |_| T::Running,
     draw,
-    keys: |v| match open_hold(v) {
-        None if open_proof(v).is_some() => T::KeysProof,
-        None => T::KeysRunning,
-        Some(_) => T::KeysHold,
+    keys: |v| match (evidence::opened(v), open_hold(v)) {
+        (Some(page), _) => evidence::keys(page),
+        (_, Some(_)) => T::KeysHold,
+        _ if open_proof(v).is_some() => T::KeysProof,
+        _ => T::KeysRunning,
     },
     key: |v, code| match key(v, code) {
         Step::Nothing => Step::Nothing,
@@ -79,7 +85,14 @@ pub(super) static PAGE: Module = Module {
 };
 
 fn row_name(v: &View, at: usize) -> Option<String> {
+    if let Some(page) = evidence::opened(v) {
+        return evidence::row_name(v, page, at);
+    }
     let Some(row) = open_hold(v) else {
+        if open_proof(v).is_some() {
+            let artifact = bundle(v)?.artifacts.into_iter().nth(at);
+            return artifact.map(|a| a.artifact_id);
+        }
         return Some(match entries(v).nth(at)? {
             Entry::Recovery(_) => "recovery".into(),
             Entry::Todo(row) | Entry::View(row) | Entry::Fyi(row) => row.item_id.clone(),
@@ -346,6 +359,7 @@ fn row_page<'a>(v: &View, item: &'a TodoItem, spec: &ActionSpec) -> Option<&'a s
         ("diagnosis", _) if diagnosable(v.snapshot, item) => Some(&item.item_id),
         ("proof", TodoKind::M1Preview) if v.goal.preview_ready => Some(PREVIEW),
         ("proof", TodoKind::ProofFailed) if item.proof.is_some() => Some(&item.item_id),
+        ("diff", TodoKind::M1Preview) if v.goal.preview_ready => Some(evidence::DIFF),
         _ => None,
     }
 }
@@ -474,7 +488,7 @@ fn routes<'a>(d: &'a FailureDiagnosis, spec: &ActionSpec) -> Vec<&'a RouteOption
 }
 
 /// A request about the row as it was drawn.
-fn on_row(row: &TodoItem, params: P) -> Box<Request> {
+pub(super) fn on_row(row: &TodoItem, params: P) -> Box<Request> {
     Box::new(Request {
         params,
         target: row.target.clone(),
@@ -503,23 +517,38 @@ fn on_queue(params: P) -> Box<Request> {
 }
 
 /// Whether what a key does depends on the selected row. In a diagnosis a number names its own
-/// answer, and a proof has no rows.
+/// answer.
 fn by_row(v: &View, code: KeyCode) -> bool {
     if open_hold(v).is_some() {
         return code == KeyCode::Enter;
+    }
+    if evidence::opened(v).is_some() || open_proof(v).is_some() {
+        let opens = matches!(code, KeyCode::Enter | KeyCode::Char('o'));
+        return opens && (PAGE.rows)(v) > 0;
     }
     !matches!(code, KeyCode::Char('p' | 'f'))
 }
 
 fn key(v: &View, code: KeyCode) -> Step {
+    if let Some(page) = evidence::opened(v) {
+        return evidence::key(v, page, code);
+    }
     let Some(row) = open_hold(v) else {
         let Some(proof) = open_proof(v) else {
             return list_key(v, code);
         };
-        let unread = v.failed || (v.found.is_some() && bundle(v).is_none());
+        let Some(shown) = bundle(v) else {
+            let unread = v.failed || v.found.is_some();
+            return if code == KeyCode::Enter && unread {
+                Step::Reload
+            } else {
+                Step::Nothing
+            };
+        };
         return match code {
-            KeyCode::Enter if unread => Step::Reload,
-            _ if matches!(proof, Proof::Failed(_)) || bundle(v).is_none() => Step::Nothing,
+            KeyCode::Enter | KeyCode::Char('o') => evidence::open(&shown, v.row),
+            _ if matches!(proof, Proof::Failed(_)) => Step::Nothing,
+            KeyCode::Char('d') => Step::Open(evidence::DIFF.into()),
             _ => {
                 let name = key_name(code);
                 let mut offered = preview_commands(v).filter(|s| Some(&s.key) == name.as_ref());
@@ -726,12 +755,14 @@ fn premise(l: Locale, p: &PremiseReport, out: &mut Lines) {
 }
 
 fn draw(v: &View, out: &mut Lines) -> Focus {
+    if let Some(page) = evidence::opened(v) {
+        return evidence::draw(v, page, out);
+    }
     let Some(row) = open_hold(v) else {
         let Some(proof) = open_proof(v) else {
             return draw_list(v, out);
         };
-        draw_proof(v, &proof, out);
-        return None;
+        return draw_proof(v, &proof, out);
     };
     let l = v.locale;
     out.push(Line::from(span(notice(l, &row.title), WHITE)));
@@ -1109,16 +1140,11 @@ fn feedback(v: &View, out: &mut Lines) {
 }
 
 /// The proof comes first (`U51`), then the command that the person runs in another terminal.
-fn draw_proof(v: &View, proof: &Proof, out: &mut Lines) {
+fn draw_proof(v: &View, proof: &Proof, out: &mut Lines) -> Focus {
     let l = v.locale;
     let Some(bundle) = bundle(v) else {
-        let (text, color) = if v.failed || v.found.is_some() {
-            (T::ProofUnread, RED)
-        } else {
-            (T::Loading, GOLD)
-        };
-        out.push(Line::from(span(text.text(l), color)));
-        return;
+        out.push(evidence::pending(v, T::ProofUnread));
+        return None;
     };
     let name = format!(
         "{} · {} · {}",
@@ -1130,22 +1156,12 @@ fn draw_proof(v: &View, proof: &Proof, out: &mut Lines) {
     if bundle.artifacts.is_empty() {
         out.push(Line::from(span(T::NoProof.text(l), GOLD)));
     }
-    for a in &bundle.artifacts {
-        // A flaky or unrun proof is not a pass, whatever else it says (§25.6).
-        let (mark, state, color) = match a.status.as_str() {
-            _ if a.flaky => ("⚠", T::ProofFlaky, GOLD),
-            "pass" => ("✓", T::ProofPass, GEMINI),
-            "fail" => ("✗", T::ProofFail, RED),
-            _ => ("–", T::ProofNotRun, GOLD),
-        };
-        let mut text = format!("{mark} {} · {}", notice(l, &a.title), state.text(l));
-        if a.required {
-            text.push_str(&format!(" · {}", T::ProofRequired.text(l)));
-        }
-        out.push(Line::from(span(text, color)));
-        out.push(Line::from(span(format!("  {}", notice(l, &a.how)), MUTED)));
-        if let Some(excerpt) = &a.excerpt {
-            block(l, excerpt, out);
+    let mut focus = None;
+    for (i, a) in bundle.artifacts.iter().enumerate() {
+        let start = out.len();
+        evidence::artifact(l, a, i == v.row, out);
+        if i == v.row {
+            focus = Some((start, out.len()));
         }
     }
     for transition in &bundle.unexercised_transitions {
@@ -1153,7 +1169,7 @@ fn draw_proof(v: &View, proof: &Proof, out: &mut Lines) {
         out.push(Line::from(span(text, GOLD)));
     }
     if matches!(proof, Proof::Failed(_)) {
-        return;
+        return focus;
     }
     for (n, spec) in preview_commands(v).enumerate() {
         if n == 0 {
@@ -1163,6 +1179,12 @@ fn draw_proof(v: &View, proof: &Proof, out: &mut Lines) {
         out.push(Line::from(span(text, WHITE)));
         out.push(choice(l, &spec.key, &spec.label, true));
     }
+    let changes = PlainMessageRef {
+        key: MessageKey::ViewDiff,
+        args: Default::default(),
+    };
+    out.push(choice(l, "d", &changes, true));
+    focus
 }
 
 /// A person's own fix that the engine did not take, which it tells after its checks as

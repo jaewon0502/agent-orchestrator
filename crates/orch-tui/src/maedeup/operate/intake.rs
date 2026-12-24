@@ -5,11 +5,14 @@
 use super::{
     Draft, Operate, P, Purpose, T,
     attach::{self, Attached},
+    find,
     page::{Found, Look, Request},
 };
 use crate::interaction::editor::Editor;
 use orch_client::intent::{self, Intent};
-use orch_contract::{ApprovalMode, FolderInfo, FolderKind, PlaybookKind};
+use orch_contract::{
+    ActionResult, ApprovalMode, FolderInfo, FolderKind, GoalPhase, Phase0Session, PlaybookKind,
+};
 use ratatui::crossterm::event::KeyCode;
 use serde_json::json;
 use std::{path::Path, time::Instant};
@@ -24,7 +27,7 @@ pub(super) const PLAYBOOKS: [(PlaybookKind, T); 5] = [
 ];
 
 pub(super) struct Compose {
-    /// Where this terminal is. The engine can run somewhere else.
+    /// Where this terminal is, or the folder of a draft. The engine can run somewhere else.
     path: String,
     /// The sentence is written, and this folder needs a choice before anything is made in it.
     pub choosing: bool,
@@ -40,8 +43,43 @@ impl Compose {
     }
 }
 
+/// A goal that a follow-up opened, and whose sentence nobody has written yet (§25.6).
+pub(super) fn draft(s: &Phase0Session) -> bool {
+    s.phase == GoalPhase::Intake && s.input_text.text.trim().is_empty()
+}
+
 impl Operate {
+    /// Write a new goal for the folder this terminal is in.
     pub(super) fn open_compose(&mut self, now: Instant) {
+        let here = std::env::current_dir().ok();
+        match here.and_then(|p| p.into_os_string().into_string().ok()) {
+            Some(path) => self.compose_in(path, now),
+            None => self.tell(T::FolderRefused),
+        }
+    }
+
+    /// Write the goal of a draft. The engine fills that draft when a goal of its folder starts.
+    pub(super) fn open_draft(&mut self, goal: &str, now: Instant) {
+        let s = self.snapshot().and_then(|s| find(s, goal));
+        let Some(shown) = s.filter(|s| draft(s)).map(|s| &s.folder.path_display) else {
+            return;
+        };
+        let home = std::env::var("HOME").ok();
+        let path = match (shown.strip_prefix("~/"), home) {
+            (Some(rest), Some(home)) => format!("{home}/{rest}"),
+            _ => shown.clone(),
+        };
+        self.compose_in(path, now);
+    }
+
+    /// Go on to write the follow-up that this page asked for, once the feed has it.
+    pub(super) fn show_draft(&mut self, now: Instant) {
+        if let (Some(ActionResult::Goal { goal_id }), None) = (&self.result, &self.compose) {
+            self.open_draft(&goal_id.clone(), now);
+        }
+    }
+
+    fn compose_in(&mut self, path: String, now: Instant) {
         if self.busy() {
             return;
         }
@@ -53,10 +91,6 @@ impl Operate {
         let mode = self
             .snapshot()
             .map_or(ApprovalMode::ReviewImportant, |s| s.modes.approval_default);
-        let here = std::env::current_dir().ok();
-        let Some(path) = here.and_then(|p| p.into_os_string().into_string().ok()) else {
-            return self.tell(T::FolderRefused);
-        };
         self.goal = None;
         self.fetch = None;
         self.result = None;

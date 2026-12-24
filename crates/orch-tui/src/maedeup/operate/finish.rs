@@ -4,21 +4,21 @@
 //! again whenever the goal changes or a menu opens, so a choice names what is true now.
 use super::{
     P, T,
-    draw::{block, label, labelled, list},
+    draw::{label, labelled, list},
+    evidence,
     page::{Focus, Lines, Look, Module, Request, Step, View},
 };
 use crate::{
-    link::{briefing, history},
+    link::briefing,
     maedeup::{
         mapping::{notice, plain},
         theme::*,
     },
 };
 use orch_contract::{
-    ActionKind, ActionResult, ActionSpec, Banner, Briefing, CardRow, CardState, DiffFile, DiffView,
-    DisplayText, GoalPhase as Phase, HoldKind, LandingStateKind, LandingTarget, Locale, MessageKey,
-    MessageRef, MetricValue, OutputBlock, PlainMessageRef, ProofArtifact, ProofKind, TargetRef,
-    TodoItem, TodoKind, ids::Kind,
+    ActionKind, ActionResult, ActionSpec, Banner, Briefing, CardRow, CardState, GoalPhase as Phase,
+    HoldKind, LandingStateKind, LandingTarget, Locale, MessageKey, MessageRef, OutputBlock,
+    PlainMessageRef, ProofArtifact, TargetRef, TodoItem, TodoKind, ids::Kind,
 };
 use ratatui::{crossterm::event::KeyCode, style::Color, text::Line};
 use serde_json::{Value, json};
@@ -29,12 +29,12 @@ pub(super) static PAGE: Module = Module {
     content,
     rows: |v| match opened(v) {
         Open::Briefing => read(v).map_or(0, |b| artifacts(&b).len()),
-        Open::Diff(None) => diff(v).map_or(0, |d| d.files.len()),
+        Open::Evidence(page) => evidence::rows(v, page),
         _ => 0,
     },
     row_name: |v, at| match opened(v) {
         Open::Briefing => artifacts(&read(v)?).get(at).map(|a| a.artifact_id.clone()),
-        Open::Diff(None) => diff(v)?.files.get(at).map(|f| f.path.clone()),
+        Open::Evidence(page) => evidence::row_name(v, page, at),
         _ => None,
     },
     query,
@@ -43,8 +43,7 @@ pub(super) static PAGE: Module = Module {
     keys: |v| match opened(v) {
         Open::Briefing if read(v).is_none() => T::KeysRead,
         Open::Briefing => T::KeysFinish,
-        Open::Diff(None) => T::KeysDiff,
-        Open::Proof(_) | Open::Diff(Some(_)) => T::KeysFullText,
+        Open::Evidence(page) => evidence::keys(page),
         Open::Landing | Open::Undo | Open::Copy => T::KeysPick,
     },
     key,
@@ -56,17 +55,11 @@ pub(super) const UNDO: &str = "undo";
 const COPY: &str = "copy";
 /// The kind of the banner that says why an undo was refused.
 const REFUSED_UNDO: &str = "undo";
-const PROOF: &str = "proof:";
-const DIFF: &str = "diff";
-const DIFF_FILE: &str = "diff:";
 
 /// What lies over the briefing.
 enum Open<'a> {
     Briefing,
-    /// The full text of one proof.
-    Proof(&'a str),
-    /// The goal's changes, or those of one file.
-    Diff(Option<&'a str>),
+    Evidence(evidence::Page<'a>),
     Landing,
     Undo,
     Copy,
@@ -77,18 +70,26 @@ fn opened<'a>(v: &View<'a>) -> Open<'a> {
         Some(LANDING) => Open::Landing,
         Some(UNDO) => Open::Undo,
         Some(COPY) => Open::Copy,
-        Some(DIFF) => Open::Diff(None),
-        Some(id) => match (id.strip_prefix(PROOF), id.strip_prefix(DIFF_FILE)) {
-            (Some(proof), _) => Open::Proof(proof),
-            (_, Some(path)) => Open::Diff(Some(path)),
-            _ => Open::Briefing,
-        },
-        None => Open::Briefing,
+        _ if seed_only(v) => Open::Landing,
+        _ => evidence::opened(v).map_or(Open::Briefing, Open::Evidence),
     }
+}
+
+/// A goal that ended with its Seed (§25.4) has no briefing. Its page is only the landing.
+fn seed_only(v: &View) -> bool {
+    v.goal.briefing_id.is_none() && matches!(v.goal.phase, Phase::SeedOnly | Phase::Landed)
 }
 
 /// A finished goal has this page once its briefing exists. An unread one asks for attention.
 fn claims(v: &View) -> Option<T> {
+    if seed_only(v) {
+        let landed = landing_banner(v).map(|_| T::InProgress);
+        return if landings(v).is_empty() {
+            landed
+        } else {
+            Some(T::WaitSeed)
+        };
+    }
     v.goal.briefing_id.as_ref()?;
     matches!(v.goal.phase, Phase::Briefing | Phase::Landed | Phase::Done).then(|| {
         if unread(v).is_some() {
@@ -196,18 +197,8 @@ fn follow_up<'a>(v: &View<'a>) -> Option<&'a str> {
 }
 
 fn query(v: &View) -> Option<Look> {
-    match opened(v) {
-        Open::Proof(id) => {
-            return Some(Look::Query("proof_text", json!({ "artifact_id": id })));
-        }
-        Open::Diff(path) => {
-            let mut args = json!({ "goal_id": v.goal.goal_id });
-            if let Some(path) = path {
-                args["path"] = json!(path);
-            }
-            return Some(Look::Query("diff", args));
-        }
-        _ => {}
+    if let Open::Evidence(page) = opened(v) {
+        return Some(evidence::look(v, page));
     }
     let id = v.goal.briefing_id.as_ref()?;
     Some(Look::Query("briefing", json!({ "briefing_id": id })))
@@ -217,29 +208,6 @@ fn query(v: &View) -> Option<Look> {
 fn read(v: &View) -> Option<Briefing> {
     briefing::decode(v.json()?, v.goal.briefing_id.as_deref()?)
         .filter(|b| b.goal_id.as_ref() == Some(&v.goal.goal_id))
-}
-
-/// The changes the open page asked for.
-fn diff(v: &View) -> Option<DiffView> {
-    let Open::Diff(path) = opened(v) else {
-        return None;
-    };
-    history::decode_diff(v.json()?, path)
-}
-
-/// The full text of the open proof.
-fn proof_text(v: &View) -> Option<DisplayText> {
-    serde_json::from_value(v.json()?.clone()).ok()
-}
-
-/// An answer came, but the page can show nothing of it.
-fn unusable(v: &View) -> bool {
-    v.found.is_some()
-        && match opened(v) {
-            Open::Proof(_) => proof_text(v).is_none(),
-            Open::Diff(_) => diff(v).is_none(),
-            _ => read(v).is_none(),
-        }
 }
 
 /// What the engine gave as a command or an address, never the text of a worker or a model
@@ -281,16 +249,6 @@ fn offer(b: &Briefing, action: ActionKind) -> Option<&ActionSpec> {
     offers.next().is_none().then_some(one)
 }
 
-fn readable(kind: ProofKind) -> bool {
-    matches!(
-        kind,
-        ProofKind::StateChart
-            | ProofKind::CliTranscript
-            | ProofKind::HttpCheck
-            | ProofKind::DomCheck
-    )
-}
-
 /// The destinations the row offers and the engine can carry out. It refuses a draft PR.
 fn landings(v: &View) -> Vec<LandingTarget> {
     let specs = landing_row(v).into_iter().flat_map(|i| &i.actions);
@@ -326,12 +284,16 @@ fn key(v: &View, code: KeyCode) -> Step {
     use KeyCode::{Char, Enter};
     let goal_id = v.goal.goal_id.clone();
     let pick = |c: char| (c as usize) - ('1' as usize);
-    if code == Char('r') && (v.failed || unusable(v)) {
+    if let Open::Evidence(page) = opened(v) {
+        return evidence::key(v, page, code);
+    }
+    // An answer came, but the page can show nothing of it.
+    if code == Char('r') && (v.failed || (v.found.is_some() && read(v).is_none())) {
         return Step::Reload;
     }
     match (opened(v), code) {
         // Without the briefing the page shows its loss and none of the choices.
-        (Open::Landing, Char(_)) if read(v).is_none() => Step::Nothing,
+        (Open::Landing, Char(_)) if !seed_only(v) && read(v).is_none() => Step::Nothing,
         (Open::Landing, Char(c @ '1'..='9')) => match (landings(v).get(pick(c)), landing_row(v)) {
             (Some(&target), Some(row)) => {
                 let mut request = Request::about(
@@ -382,16 +344,10 @@ fn key(v: &View, code: KeyCode) -> Step {
                 None => Step::Nothing,
             }
         }
-        // These act on the selected proof or file, which the person may have scrolled past.
-        (Open::Briefing, Enter | Char('o')) | (Open::Diff(None), Enter) if !v.row_shown => {
-            Step::ShowRow
-        }
-        (Open::Diff(None), Enter) => match diff(v).and_then(|d| d.files.into_iter().nth(v.row)) {
-            Some(file) => Step::Open(format!("{DIFF_FILE}{}", file.path)),
-            None => Step::Nothing,
-        },
+        // These act on the selected proof, which the person may have scrolled past.
+        (Open::Briefing, Enter | Char('o')) if !v.row_shown => Step::ShowRow,
         // Reading the changes does not need the briefing.
-        (Open::Briefing, Char('1' | 'd')) => Step::Open(DIFF.into()),
+        (Open::Briefing, Char('1' | 'd')) => Step::Open(evidence::DIFF.into()),
         (Open::Briefing, Char('x')) => match (unread(v), read(v)) {
             // Only what could be read can be marked as read. The row offers no such action, so
             // the request names just the briefing.
@@ -405,29 +361,21 @@ fn key(v: &View, code: KeyCode) -> Step {
             }
             _ => Step::Tell(T::NotNow),
         },
-        (Open::Briefing, Enter | Char('2'..='5' | 'c' | 'o')) => {
+        (Open::Briefing, Enter | Char('2'..='5' | 'c' | 'o' | 'u')) => {
             let Some(b) = read(v) else {
                 return Step::Nothing;
             };
             match code {
                 Char('5' | 'c') if !copies(&b).is_empty() => Step::Open(COPY.into()),
-                Enter | Char('o') => match artifacts(&b).get(v.row) {
-                    // The engine names the file. The page has only the proof's id (§31 I5).
-                    Some(a) if a.kind == ProofKind::Screenshot && a.file.is_some() => {
-                        match &b.proof {
-                            Some(p) => Step::Picture(Box::new(p.clone()), a.artifact_id.clone()),
-                            None => Step::Nothing,
-                        }
-                    }
-                    Some(a) if readable(a.kind) => Step::Open(format!("{PROOF}{}", a.artifact_id)),
-                    Some(_) => Step::Tell(T::NoFullText),
+                Enter | Char('o') => match &b.proof {
+                    Some(bundle) => evidence::open(bundle, v.row),
                     None => Step::Nothing,
                 },
                 Char('2') if !landings(v).is_empty() => Step::Open(LANDING.into()),
                 Char('3') if offer(&b, ActionKind::GoalFollowup).is_some() => Step::Send(Box::new(
                     Request::about(&v.goal.goal_id, P::GoalFollowup { goal_id }),
                 )),
-                Char('4') if !undos(v, &b).is_empty() => Step::Open(UNDO.into()),
+                Char('4' | 'u') if !undos(v, &b).is_empty() => Step::Open(UNDO.into()),
                 _ => Step::Tell(T::NotNow),
             }
         }
@@ -437,47 +385,27 @@ fn key(v: &View, code: KeyCode) -> Step {
 
 fn draw(v: &View, out: &mut Lines) -> Focus {
     let l = v.locale;
-    let pending = |failed: T| {
-        let (text, color) = if v.failed || v.found.is_some() {
-            (failed, RED)
-        } else {
-            (T::BriefLoading, GOLD)
-        };
-        Line::from(span(text.text(l), color))
-    };
-    if let Open::Proof(_) = opened(v) {
-        heading(l, T::FullText, out);
-        match proof_text(v) {
-            Some(text) => block(l, &text, out),
-            None => out.push(pending(T::TextFailed)),
+    if let Open::Evidence(page) = opened(v) {
+        return evidence::draw(v, page, out);
+    }
+    if seed_only(v) {
+        out.push(Line::from(span(T::OnlySeed.text(l), TEXT)));
+        if let Some(banner) = landing_banner(v) {
+            out.push(Line::from(span(notice(l, banner), WHITE)));
+        }
+        if !landings(v).is_empty() {
+            landing_lines(v, out);
         }
         return None;
     }
-    if let Open::Diff(path) = opened(v) {
-        heading(l, T::DiffTitle, out);
-        let Some(d) = diff(v) else {
-            out.push(pending(T::DiffFailed));
-            return None;
-        };
-        return changes(l, &d, v.row, path.is_some(), out);
-    }
     let Some(b) = read(v) else {
-        out.push(pending(T::BriefFailed));
+        out.push(evidence::pending(v, T::BriefFailed));
         return None;
     };
     match opened(v) {
         Open::Landing => {
-            heading(l, T::PickLanding, out);
-            let all = landings(v);
-            for (n, target) in all.iter().enumerate() {
-                // Only the engine knows which branch it will be. Its question names it.
-                let (name, what) = match target {
-                    LandingTarget::Main => (T::LandMain, T::LandMainWhat),
-                    _ => (T::LandBranch, T::LandBranchWhat),
-                };
-                choice(l, n, name.text(l), what, out);
-            }
-            none_left(l, all.is_empty(), out);
+            landing_lines(v, out);
+            none_left(l, landings(v).is_empty(), out);
             None
         }
         Open::Undo => {
@@ -522,62 +450,17 @@ fn draw(v: &View, out: &mut Lines) -> Focus {
     }
 }
 
-/// The files, and the text of the selected one. All of them at once would hide the list.
-fn changes(l: Locale, d: &DiffView, row: usize, single: bool, out: &mut Lines) -> Focus {
-    let sum = |of: fn(&DiffFile) -> i64| d.files.iter().map(of).sum::<i64>();
-    out.push(Line::from(span(
-        format!(
-            "  {} → {} · {} {} · +{} −{}",
-            plain(&d.base_short),
-            plain(&d.head_short),
-            T::DiffFiles.text(l),
-            d.files.len(),
-            sum(|f| f.added),
-            sum(|f| f.removed)
-        ),
-        MUTED,
-    )));
-    if d.truncated {
-        out.push(Line::from(span(format!("  {}", T::DiffCut.text(l)), GOLD)));
+fn landing_lines(v: &View, out: &mut Lines) {
+    let l = v.locale;
+    heading(l, T::PickLanding, out);
+    for (n, target) in landings(v).iter().enumerate() {
+        // Only the engine knows which branch it will be. Its question names it.
+        let (name, what) = match target {
+            LandingTarget::Main => (T::LandMain, T::LandMainWhat),
+            _ => (T::LandBranch, T::LandBranchWhat),
+        };
+        choice(l, n, name.text(l), what, out);
     }
-    if d.files.is_empty() {
-        out.push(Line::from(span(
-            format!("  {}", T::DiffEmpty.text(l)),
-            TEXT,
-        )));
-    }
-    let mut focus = None;
-    for (i, file) in d.files.iter().enumerate() {
-        let selected = i == row;
-        let start = out.len();
-        out.push(Line::from(span(
-            format!(
-                "{} {} · {} · +{} −{}",
-                if selected { "▸" } else { " " },
-                plain(&file.path),
-                plain(&file.status),
-                file.added,
-                file.removed
-            ),
-            if selected { WHITE } else { TEXT },
-        )));
-        if !selected {
-            continue;
-        }
-        focus = Some((start, out.len()));
-        if file.hunks.text.is_empty() {
-            let why = if file.truncated {
-                T::DiffCut
-            } else {
-                T::DiffNoText
-            };
-            out.push(Line::from(span(format!("  {}", why.text(l)), GOLD)));
-        } else {
-            block(l, &file.hunks, out);
-        }
-    }
-    // One file has no other row to select, so its text scrolls freely.
-    focus.filter(|_| !single)
 }
 
 /// The checks of an undo can end minutes after the engine took it, so its page says what came of
@@ -620,7 +503,7 @@ fn briefing_lines(v: &View, b: &Briefing, out: &mut Lines) -> Focus {
     }
     for (i, a) in artifacts(b).iter().enumerate() {
         let start = out.len();
-        artifact(l, a, i == v.row, out);
+        evidence::artifact(l, a, i == v.row, out);
         if i == v.row {
             focus = Some((start, out.len()));
         }
@@ -779,74 +662,6 @@ fn fact(l: Locale, title: T, value: String, color: Color, out: &mut Lines) {
 fn choice(l: Locale, n: usize, name: &str, what: T, out: &mut Lines) {
     out.push(Line::from(span(format!("  {}  {name}", n + 1), WHITE)));
     out.push(Line::from(span(format!("     {}", what.text(l)), TEXT)));
-}
-
-pub(super) fn artifact(l: Locale, a: &ProofArtifact, selected: bool, out: &mut Lines) {
-    // A flaky or unrun proof is not a pass, whatever else it says (§25.6).
-    let (mark, state, color) = match a.status.as_str() {
-        _ if a.flaky => ("⚠", T::ProofFlaky, GOLD),
-        "pass" => ("✓", T::ProofPass, GEMINI),
-        "fail" => ("✗", T::ProofFail, RED),
-        "skipped" => ("–", T::ProofNotRun, GOLD),
-        _ => ("?", T::ProofUnverified, GOLD),
-    };
-    let point = if selected { "▸" } else { " " };
-    let mut state = state.text(l).to_owned();
-    if a.required {
-        state.push_str(" · ");
-        state.push_str(T::ProofRequired.text(l));
-    }
-    out.push(Line::from(vec![
-        span(format!("{point} {mark} "), color),
-        span(notice(l, &a.title), if selected { WHITE } else { TEXT }),
-        span(format!("  · {state}"), color),
-    ]));
-    let (mut how, sha) = (notice(l, &a.how), plain(&a.sha));
-    if !how.contains(&sha) {
-        how = format!("{how} · {sha}");
-    }
-    out.push(Line::from(span(format!("     {how}"), MUTED)));
-    if let Some(m) = &a.metric {
-        metric(l, m, out);
-    }
-    if let Some(excerpt) = &a.excerpt {
-        let first = excerpt.text.lines().next().unwrap_or("");
-        let cut = excerpt.truncated || excerpt.text.lines().nth(1).is_some();
-        let shown = DisplayText {
-            text: first.to_owned(),
-            truncated: cut,
-            ..excerpt.clone()
-        };
-        out.push(Line::from(span(
-            format!("     {}", labelled(l, &shown)),
-            TEXT,
-        )));
-    }
-}
-
-fn metric(l: Locale, m: &MetricValue, out: &mut Lines) {
-    let mut text = format!("     {} {}", plain(&m.name), m.value);
-    if let Some(baseline) = m.baseline {
-        // The contract does not say which direction is better, so this is no "improved".
-        let beyond = (m.value - baseline).abs() > m.noise_band;
-        let verdict = if beyond {
-            T::BeyondNoise
-        } else {
-            T::WithinNoise
-        };
-        text.push_str(&format!(
-            " · {} {baseline} · {}",
-            T::Baseline.text(l),
-            verdict.text(l)
-        ));
-    }
-    text.push_str(&format!(
-        " · {} ±{} · {}",
-        T::NoiseBand.text(l),
-        m.noise_band,
-        plain(&m.fold)
-    ));
-    out.push(Line::from(span(text, TEXT)));
 }
 
 /// The briefing's own numbers, never corrected here.

@@ -246,6 +246,12 @@ impl Rig {
         text
     }
 
+    /// The page of the first goal, which nothing opened by itself.
+    pub fn draw_goal(&mut self) -> String {
+        self.key('g');
+        self.draw()
+    }
+
     /// Let the shown page stay long enough for a key to act on it.
     pub fn settle(&mut self) {
         self.draw();

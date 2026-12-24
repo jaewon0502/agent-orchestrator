@@ -10,7 +10,7 @@ use orch_contract::{
 };
 use ratatui::crossterm::event::KeyCode;
 use serde_json::{Value, json};
-use std::time::Instant;
+use std::{collections::BTreeSet, time::Instant};
 
 /// The keys a row may name (§26.11). The other letters belong to the home.
 const ROW_KEYS: [&str; 5] = ["enter", "x", "c", "d", "r"];
@@ -65,6 +65,25 @@ pub(super) fn goal_of(s: &Snapshot, target: &TargetRef) -> Option<String> {
         }
         _ => None,
     }
+}
+
+/// The page over the home that answers a row without a goal.
+fn own_page(row: &TodoItem) -> Option<Page> {
+    use TodoKind as K;
+    Some(match row.kind {
+        K::ControlApply => Page::Control(row.item_id.clone()),
+        K::SkillsConfirm => Page::Skills(BTreeSet::new()),
+        // The CLIs and the routes are the first part of the settings.
+        K::CredentialMissing
+        | K::TokenAge
+        | K::AgyLogin
+        | K::OfferingToken
+        | K::NoCrossVerifier
+        | K::CliStopped
+        | K::CliRefused
+        | K::CliFollowed => Page::Settings,
+        _ => return None,
+    })
 }
 
 impl Operate {
@@ -138,6 +157,11 @@ impl Operate {
         if key == "enter" && row.kind == TodoKind::ModelPlanChanged {
             return Some(Act::Over(Page::Makeup));
         }
+        if key == "enter"
+            && let Some(page) = own_page(row)
+        {
+            return Some(Act::Over(page));
+        }
         if let Some(step) = running::row_step(s, row, key) {
             return Some(Act::Run(step));
         }
@@ -157,9 +181,13 @@ impl Operate {
 
     /// The keys of the home itself (§26.11). No row of `todo` has one of these letters.
     pub(super) fn run_home_key(&mut self, code: KeyCode, now: Instant) -> bool {
-        let KeyCode::Char(key @ ('b' | 'p' | 's' | 'u' | 'w')) = code else {
+        let KeyCode::Char(key @ ('b' | 'o' | 'p' | 's' | 'u' | 'w')) = code else {
             return false;
         };
+        if key == 'o' && self.frame.is_none() {
+            // Without the engine only the settings of this screen are there.
+            return false;
+        }
         let Some(s) = self.snapshot() else {
             self.tell(self.away);
             return true;
@@ -167,6 +195,7 @@ impl Operate {
         match key {
             'b' => self.open_over(Page::Summaries, now),
             'w' => self.open_over(Page::Makeup, now),
+            'o' => self.open_over(Page::Settings, now),
             'p' => {
                 let step = running::pause(s);
                 self.press(code, self.home.selected, now);

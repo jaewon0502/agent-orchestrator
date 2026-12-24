@@ -14,7 +14,7 @@ use orch_tui::{
     i18n::ScreenText as T,
     interaction::terminal::CopyRoute,
     link::{EngineLink, LinkAccess},
-    maedeup::operate::Operate,
+    maedeup::operate::{Job, Operate},
 };
 use ratatui::{Terminal, backend::TestBackend};
 use serde_json::{Value, json};
@@ -365,7 +365,10 @@ fn skipping_a_card_can_be_declined_or_accepted_once() {
 
 #[test]
 fn a_person_repairs_the_card_in_the_folder_the_engine_opens() {
-    let mut r = Rig::load("hold_blocked", 16.0);
+    let here = tempfile::tempdir().unwrap();
+    let mut data = scenario("hold_blocked");
+    data["responses"][2]["response"]["result"]["path"] = json!(here.path());
+    let mut r = Rig::start(&data, 16.0, OPERATE);
     r.diagnose();
     r.key('4');
     assert_eq!(r.screen.notice(), Some(T::PickAnswer));
@@ -377,7 +380,13 @@ fn a_person_repairs_the_card_in_the_folder_the_engine_opens() {
     r.enter();
     r.idle();
     assert_eq!(r.kinds(), [ActionKind::HoldOpenWorkspace]);
-    assert!(r.draw().contains("/work/orch-state/human/C00012"));
+
+    // The person's editor opens it once.
+    let job = r.screen.take_edit().expect("nothing to open");
+    assert!(matches!(&job, Job::Folder(path) if path == here.path()));
+    assert!(r.screen.take_edit().is_none());
+    r.screen.edited(Ok(Some(vec![])), r.now);
+    assert_eq!(r.screen.notice(), Some(T::FolderClosed));
     r.press(KeyCode::Down);
     r.settle();
     r.enter();
@@ -394,6 +403,27 @@ fn a_person_repairs_the_card_in_the_folder_the_engine_opens() {
     );
     assert_eq!(card(&r.state(), "C00012"), CardState::Checking);
     r.until_shown(ko(T::NothingToDecide));
+}
+
+#[test]
+fn a_folder_on_another_computer_is_only_named() {
+    let mut r = Rig::load("hold_blocked", 16.0);
+    r.diagnose();
+    for _ in 0..5 {
+        r.press(KeyCode::Down);
+    }
+    r.settle();
+    r.enter();
+    r.idle();
+    // The terminal is not lent for it, and no editor is to blame.
+    assert!(r.screen.take_edit().is_none());
+    assert_eq!(r.screen.notice(), Some(T::FolderElsewhere));
+    let shown = r.draw();
+    assert_eq!(
+        shown.matches("/work/orch-state/human/C00012").count(),
+        2,
+        "{shown}"
+    );
 }
 
 #[test]
@@ -897,12 +927,42 @@ fn the_m1_preview_shows_its_proof_first_and_runs_nothing() {
         let proof = page.find("/api/places");
         let run = page.find("npm run dev");
         assert!(bare == run.is_none() && (bare || proof < run), "{page}");
-        r.settle();
-        r.enter();
         r.press(KeyCode::Esc);
         assert!(r.draw().contains(ko(T::DecideNow)));
         assert!(r.sent().is_empty());
     }
+}
+
+#[test]
+fn a_proof_and_the_changes_open_from_the_preview() {
+    let mut r = Rig::load("m1_preview_web", 26.0);
+    r.enter();
+    r.until_shown(ko(T::ProofFrom));
+    // The third proof is the answer of the API, whose text is longer than its line.
+    assert!(!r.draw().contains("골목 국수"));
+    r.press(KeyCode::Down);
+    r.press(KeyCode::Down);
+    r.settle();
+    r.enter();
+    r.until_shown("골목 국수");
+    assert!(r.draw().contains(ko(T::FullText)));
+    r.press(KeyCode::Esc);
+    r.until_shown(ko(T::ProofFrom));
+
+    // `d` reads the changes, one level at a time.
+    r.settle();
+    r.key('d');
+    r.until_shown("src/MapView.tsx");
+    r.press(KeyCode::Esc);
+    r.until_shown(ko(T::ProofFrom));
+    r.press(KeyCode::Esc);
+    // The row of the list has the same key.
+    r.settle();
+    r.key('d');
+    r.until_shown("src/MapView.tsx");
+    r.press(KeyCode::Esc);
+    assert!(r.draw().contains(ko(T::DecideNow)));
+    assert!(r.sent().is_empty());
 }
 
 #[test]
@@ -927,10 +987,14 @@ fn a_failed_proof_shows_which_check_failed_before_it_is_answered() {
     r.key('d');
     r.until_shown(ko(T::ProofFrom));
     assert!(r.draw().contains(ko(T::ProofFail)));
-    // The keys of the row do nothing on the page of its proof.
+    // The keys of the row do nothing on the page of its proof, but a proof opens in full.
     r.settle();
     r.key('r');
+    r.key('d');
+    r.press(KeyCode::Down);
+    r.settle();
     r.enter();
+    r.until_shown(ko(T::FullText));
     assert!(r.sent().is_empty());
 }
 

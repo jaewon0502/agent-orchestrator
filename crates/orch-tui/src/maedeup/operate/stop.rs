@@ -121,6 +121,9 @@ pub(super) fn key(v: &Side, code: KeyCode) -> Move {
     if target.scope == "all" {
         return Move::StopAll;
     }
+    if !v.row_shown {
+        return Move::Step(Step::ShowRow);
+    }
     let card = (target.scope == "card").then(|| TargetRef::new(Kind::Card, &target.id).ok());
     Move::Step(Step::Send(Box::new(Request {
         target: card.flatten(),

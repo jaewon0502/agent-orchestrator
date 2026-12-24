@@ -196,14 +196,15 @@ fn the_first_page_makes_room_for_a_stop_that_was_not_sent() {
     }
 }
 
-/// Settings show the option that a key would change, also with fewer rows than options.
+/// The settings of this screen, which `o` opens without the engine, show the option that a key
+/// would change, also with fewer rows than options.
 #[test]
 fn the_selected_setting_stays_in_view() {
     let mut r = Rig::start(&running("ko", &done()), 0.0, OPERATE);
     select_second(&mut r);
-    r.key('o');
     r.wire.down.store(true, SeqCst);
     r.until("the loss", |r| !r.screen.connected());
+    r.key('o');
     r.key('!');
     r.size = (48, 15);
     for _ in 0..12 {

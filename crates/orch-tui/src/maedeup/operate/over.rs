@@ -1,22 +1,35 @@
 //! Pages over the home that belong to no single goal (DESIGN.md §26). Each reads the newest
 //! frame and at most one lookup, and returns to what was below it.
 use super::{
-    Content, Operate, T,
+    Content, Operate, T, control, doctor,
     draw::Sheet,
     makeup,
     page::{Found, Look, Step},
-    peek, stop, summaries,
+    peek, settings, skills, stop, summaries,
 };
-use crate::link::ForegroundFrame;
-use orch_contract::{Locale, Snapshot};
-use ratatui::crossterm::event::KeyCode;
+use crate::{
+    link::ForegroundFrame,
+    maedeup::theme::{GOLD, RED, span},
+};
+use orch_contract::{Locale, SettingKey, Snapshot};
+use ratatui::{
+    crossterm::event::{KeyCode, KeyEvent, KeyModifiers},
+    text::Line,
+};
 use serde_json::{Value, json};
-use std::time::Instant;
+use std::{collections::BTreeSet, time::Instant};
 
 #[derive(Clone, PartialEq)]
 pub(super) enum Page {
     Summaries,
     Summary(String),
+    Settings,
+    Setting(SettingKey),
+    /// The row of `todo` about control files that were changed by hand.
+    Control(String),
+    /// The skills that the person took out of the choice to confirm.
+    Skills(BTreeSet<String>),
+    Doctor,
     /// What an attempt of a card does: the card, then the attempt.
     Peek(String, String),
     /// The cleaned log of the attempt below.
@@ -46,6 +59,8 @@ pub(super) struct Side<'a> {
     pub failed: bool,
     /// Whether this screen has the rights that a lookup needs too.
     pub writable: bool,
+    /// Whether the last drawing had the selected row in it.
+    pub row_shown: bool,
     pub peek: Option<&'a peek::Watched>,
 }
 
@@ -56,6 +71,18 @@ impl<'a> Side<'a> {
             Found::Diagnosis(_) => None,
         }
     }
+
+    /// What stands in for an answer that is not there, or that this version cannot read.
+    pub fn pending(&self, lost: T) -> Line<'static> {
+        let (text, color) = if self.failed && !self.writable {
+            (T::NoRights, RED)
+        } else if self.failed || self.found.is_some() {
+            (lost, RED)
+        } else {
+            (T::Loading, GOLD)
+        };
+        Line::from(span(text.text(self.l), color))
+    }
 }
 
 /// What a key of such a page asks for.
@@ -64,18 +91,36 @@ pub(super) enum Move {
     Open(Page),
     /// Show this page in the place of the open one.
     Turn(Page),
+    /// The same page after a change that is only on this screen.
+    Change(Page),
+    /// Select this row.
+    Row(usize),
+    /// The settings of this screen alone.
+    Display,
     LogPage(i64),
     /// Go to the most urgent row of the home.
     Urgent,
     StopAll,
 }
 
+/// `r` reads the page again once its first answer came.
+pub(super) fn reload(v: &Side, code: KeyCode) -> Move {
+    let asked = v.failed || v.found.is_some();
+    Move::Step(match code {
+        KeyCode::Char('r') if asked => Step::Reload,
+        _ => Step::Nothing,
+    })
+}
+
 impl Page {
     fn look(&self, s: &Snapshot) -> Option<Look> {
         match self {
             Self::Summaries | Self::Summary(_) => summaries::look(self),
+            Self::Settings | Self::Setting(_) => Some(settings::look()),
+            Self::Skills(_) => Some(skills::look()),
+            Self::Doctor => Some(doctor::look()),
             Self::Peek(_, attempt) => peek::look(s, attempt),
-            Self::Log | Self::Stop | Self::Makeup => None,
+            Self::Log | Self::Stop | Self::Makeup | Self::Control(_) => None,
         }
     }
 
@@ -83,6 +128,9 @@ impl Page {
     fn rows(&self, v: &Side) -> Vec<String> {
         match self {
             Self::Summaries => summaries::rows(v),
+            Self::Settings => settings::rows(v),
+            Self::Setting(key) => settings::choice_rows(v, *key),
+            Self::Skills(_) => skills::rows(v),
             Self::Stop => stop::rows(v),
             _ => Vec::new(),
         }
@@ -90,13 +138,23 @@ impl Page {
 
     /// Everything a request from this page depends on.
     fn content(&self, v: &Side) -> Value {
-        json!({ "found": v.json(), "failed": v.failed, "rows": self.rows(v) })
+        match self {
+            Self::Settings | Self::Setting(_) => settings::content(v),
+            Self::Control(id) => control::content(v, id),
+            Self::Skills(_) => skills::content(v),
+            _ => json!({ "found": v.json(), "failed": v.failed, "rows": self.rows(v) }),
+        }
     }
 
     fn sheet(&self, v: &Side) -> Option<Sheet> {
         match self {
             Self::Summaries => Some(summaries::list_sheet(v)),
             Self::Summary(id) => Some(summaries::sheet(v, id)),
+            Self::Settings => Some(settings::list_sheet(v)),
+            Self::Setting(key) => Some(settings::sheet(v, *key)),
+            Self::Control(id) => Some(control::sheet(v, id)),
+            Self::Skills(left_out) => Some(skills::sheet(v, left_out)),
+            Self::Doctor => Some(doctor::sheet(v)),
             Self::Peek(_, attempt) => peek::sheet(v, attempt),
             Self::Log => peek::log_sheet(v),
             Self::Stop => Some(stop::sheet(v)),
@@ -107,6 +165,11 @@ impl Page {
     fn key(&self, v: &Side, code: KeyCode) -> Move {
         match self {
             Self::Summaries | Self::Summary(_) => summaries::key(self, v, code),
+            Self::Settings => settings::list_key(v, code),
+            Self::Setting(key) => settings::key(v, *key, code),
+            Self::Control(id) => control::key(v, id, code),
+            Self::Skills(left_out) => skills::key(v, left_out, code),
+            Self::Doctor => reload(v, code),
             Self::Peek(_, attempt) => peek::key(v, attempt, code),
             Self::Log => peek::log_key(code),
             Self::Stop => stop::key(v, code),
@@ -125,6 +188,7 @@ impl Operate {
             found: answer.and_then(|a| a.as_ref().ok()),
             failed: matches!(answer, Some(Err(()))),
             writable: self.frame.as_ref().is_some_and(ForegroundFrame::writable),
+            row_shown: self.row_shown.get(),
             peek: self.peek.as_ref(),
         }
     }
@@ -205,6 +269,23 @@ impl Operate {
             Move::Turn(page) => {
                 self.close_over(now);
                 self.open_over(page, now);
+            }
+            Move::Change(page) => {
+                if let Some(over) = self.over.last_mut() {
+                    over.page = page;
+                }
+                self.repaint(now);
+            }
+            Move::Row(row) => {
+                self.row = row;
+                self.picked = None;
+                self.scroll.set(0);
+            }
+            Move::Display => {
+                self.close_all_over();
+                self.leave_page(now);
+                let o = KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE);
+                let _ = self.home.key(o);
             }
             Move::LogPage(by) => self.turn_log(by),
             Move::Urgent => self.go_urgent(now),

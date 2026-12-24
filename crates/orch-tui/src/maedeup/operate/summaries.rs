@@ -3,7 +3,8 @@
 use super::{
     Link, Operate, T,
     draw::{Sheet, labelled},
-    finish::{artifact, heading, results},
+    evidence::artifact,
+    finish::{heading, results},
     over::{Move, Page, Side},
     page::{Found, Lines, Look, Step},
 };
@@ -64,27 +65,15 @@ fn name(l: Locale, b: &Briefing) -> String {
     }
 }
 
-fn ago(l: Locale, seconds: f64) -> String {
+pub(super) fn ago(l: Locale, seconds: f64) -> String {
     T::TimeAgo.fill(l, &[("time", &duration(l, seconds))])
-}
-
-fn unavailable(v: &Side) -> Line<'static> {
-    // An answer that this version cannot read is no answer either.
-    let (text, color) = if v.failed && !v.writable {
-        (T::NoRights, RED)
-    } else if v.failed || v.found.is_some() {
-        (T::SummariesFailed, RED)
-    } else {
-        (T::Loading, GOLD)
-    };
-    Line::from(span(text.text(v.l), color))
 }
 
 pub(super) fn list_sheet(v: &Side) -> Sheet {
     let l = v.l;
     let (mut lines, mut focus) = (Lines::new(), None);
     match list(v) {
-        None => lines.push(unavailable(v)),
+        None => lines.push(v.pending(T::SummariesFailed)),
         Some(all) if all.is_empty() => {
             lines.push(Line::from(span(T::SummariesNone.text(l), MUTED)));
         }
@@ -146,7 +135,7 @@ pub(super) fn sheet(v: &Side, id: &str) -> Sheet {
         );
         body(v, &b, &mut lines);
     } else {
-        lines.push(unavailable(v));
+        lines.push(v.pending(T::SummariesFailed));
     }
     Sheet {
         head,

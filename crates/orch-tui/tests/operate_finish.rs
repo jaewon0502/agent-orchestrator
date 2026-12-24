@@ -86,7 +86,7 @@ impl EngineClient for Client {
         let mut asked = self.wire.asked.lock().unwrap();
         asked.push((name.to_owned(), args.clone()));
         // The engine answers about the one file it was asked for. The script holds only the list.
-        if let (Ok(Value::Object(all)), Some(path)) = (&reply, args.get("path")) {
+        if let ("diff", Ok(Value::Object(all)), Some(path)) = (name, &reply, args.get("path")) {
             let mut one = all.clone();
             let files = one["files"].as_array_mut().unwrap();
             files.retain(|f| f["path"] == *path);
@@ -505,6 +505,35 @@ fn a_refused_default_branch_says_where_the_result_went_instead() {
 }
 
 #[test]
+fn a_goal_that_only_made_its_seed_can_be_landed_without_a_briefing() {
+    let mut data = scenario("s5_landing_branch");
+    let goal = &mut data["snapshot"]["goals"][0];
+    goal["phase"] = json!("seed_only");
+    goal["briefing_id"] = json!(null);
+    data["responses"][1]["events"][3]["prev"] = json!("seed_only");
+    let mut r = Rig::home(&data, OPERATE);
+    r.key('g');
+    r.until_shown(T::PickLanding);
+    assert!(r.draw().contains(ko(T::OnlySeed)));
+    r.settle();
+    r.key('1');
+    r.until_shown(T::KeysDialog);
+    r.settle();
+    r.press(KeyCode::Enter);
+    r.idle();
+    assert_eq!(r.kinds(), [ActionKind::LandingApply, ActionKind::Confirm]);
+    assert_eq!(r.sent()[0].item_id.as_deref(), Some("landing_pending:G3"));
+    assert_eq!(r.phase(), GoalPhase::Landed);
+
+    // The page stays with the engine's word on it, and offers nothing more.
+    let shown = r.draw();
+    assert!(shown.contains("orch/G3") && !shown.contains(ko(T::PickLanding)));
+    r.key('1');
+    r.settle();
+    assert_eq!(r.sent().len(), 2);
+}
+
+#[test]
 fn declining_the_engines_question_lands_nothing() {
     let mut r = Rig::open("s5_landing_branch");
     r.menu('2', T::PickLanding);
@@ -695,7 +724,7 @@ fn a_lost_answer_is_unknown_and_the_landing_is_not_sent_again() {
 #[test]
 fn a_held_key_repeats_nothing() {
     let mut r = Rig::open("s5_undo");
-    r.menu('4', T::PickUndo);
+    r.menu('u', T::PickUndo);
     let held =
         KeyEvent::new_with_kind(KeyCode::Char('1'), KeyModifiers::NONE, KeyEventKind::Repeat);
     for _ in 0..10 {
@@ -728,6 +757,43 @@ fn a_follow_up_goal_is_requested_once_from_the_briefings_offer() {
     r.key('3');
     assert_eq!(r.screen.notice(), Some(T::NotNow));
     assert!(r.sent().is_empty());
+}
+
+#[test]
+fn a_follow_up_opens_where_its_goal_is_written() {
+    let mut data = scenario("s5_web");
+    let draft = data["responses"][1]["events"][1]["session"]["folder"].clone();
+    data["queries"]["folder"] = draft;
+    let mut r = Rig::start(&data, OPERATE);
+    r.key('3');
+    // The folder is that of the goal that was finished, wherever this terminal is.
+    r.until_shown(T::NewGoal);
+    r.until("the folder", |r, _| {
+        r.asked("folder") == [json!({"path": "/work/demo"})]
+    });
+
+    // Left alone, the draft says what is missing and leads back to it.
+    r.press(KeyCode::Esc);
+    r.settle();
+    r.key('g');
+    r.until_shown(T::NoGoalYet);
+    assert!(!r.draw().contains(ko(T::MakingQuestions)));
+    r.settle();
+    r.press(KeyCode::Enter);
+    r.until("the folder", |_, shown| {
+        shown.contains(ko(T::NewGoal)) && shown.contains("/work/demo")
+    });
+    r.settle();
+    for c in "마감일 정렬".chars() {
+        r.key(c);
+    }
+    r.press(KeyCode::Enter);
+    r.until("the goal", |r, _| r.sent().len() == 2);
+    assert!(matches!(
+        &r.sent()[1].params,
+        ActionParams::Phase0Start { text, folder_choice, .. }
+            if text == "마감일 정렬" && folder_choice == "here"
+    ));
 }
 
 #[test]

@@ -2160,17 +2160,18 @@ Claude는 세션 초반 한도 이벤트로 첫 응답에 사용률이 실려 �
 
 | 항목 | 값 | 기본 | 변경 보안 등급 | 저장 키(§19.2 확장) |
 |---|---|---|---|---|
-| 1 CLI·제공사 연결과 `doctor` | 구독 로그인·API 키 연결(§23.1, `U46`. API 키는 하루 상한 기본 `$5`·사용 시점), `doctor` 최근 점검 보고서 조회(새 점검은 `orch doctor`) | 감지 결과 | 끄기는 중립, API 상한 해제/인상은 약화 | `routes.toml`, `policy.toml [credits]`, offering 상태 |
+| 1 CLI·제공사 연결과 `doctor` | 구독 로그인·API 키 연결(§23.1, `U46`. API 키는 하루 상한 기본 `$5`·사용 시점), `doctor` 최근 점검 보고서 조회(새 점검은 orch가 시작할 때와 `orch doctor`. orch가 도는 동안 돌린 `orch doctor`는 출력만 하고 이 보고서를 바꾸지 않는다). CLI마다 버전·로그인 상태와 다시 확인(`cli_recheck`), 실행 경로마다 상태와 켜기·끄기(`offering_enable`·`offering_disable`) | 감지 결과 | 끄기는 중립, API 상한 해제/인상은 약화 | `routes.toml`, `policy.toml [credits]`, offering 상태 |
 | 2 모델 배치·파서 | 파서 자동 배치 보기, 역할별·세션별 `📌` 고정(`U6`, `U9`) | 파서 자동 | 중립 | `routes.toml`, `policy.toml [parser]` |
 | 3 승인 모드 기본값 | 중요한 것만 검토 / Auto | 중요한 것만 검토 | Auto로는 약화(사람 전용 확인) | `policy.toml [approval] default` |
 | 4 실행 방식 | 포그라운드 / 무인 상주(승격 마법사) | 포그라운드 | 양쪽 다 사람 전용 확인 | `[run] mode` |
-| 5 한도·아낄 순서 | 본인 몫 예약(0/10/20/30/50%), 한도 아낄 순서(`U17`), API 전환 허용, 계정별 사용률 관측 단계 보기(정확·하한·모름, `U44`) | 20%, 미설정(처음 고를 때 물음), 아니오 | 예약 축소·API 허용은 약화 | `[quota] human_reserve_pct`, `[quota] save_order`, `[credits] allow_api_fallback` |
+| 5 한도·아낄 순서 | 본인 몫 예약(0/10/20/30/50%), 한도 아낄 순서(`U17`), API 전환 허용, 동시에 돌릴 작업자 수(자동 또는 숫자, §7.4), 계정별 사용률 관측 단계 보기(정확·하한·모름, `U44`) | 20%, 미설정(처음 고를 때 물음), 아니오, 자동 | 예약 축소·API 허용은 약화 | `[quota] human_reserve_pct`, `[quota] save_order`, `[credits] allow_api_fallback`, `[memory] max_workers` |
 | 6 개인 스킬(`U42`) | 스캔한 로컬 개인 스킬 목록(확인됨·확인 대기·바뀜·끔), 새로 생기거나 바뀐 스킬을 `Enter` 한 번으로 확인, 끄기(다시 스캔은 `orch doctor`, §24.4) | 자동 스캔 켜짐. 비밀값 검사에 걸린 스킬은 자동 제외, 호스트 도구가 필요한 스킬은 "이 환경에서 못 씀"(자동으로 고르지 않음) | 중립(확인은 `Enter`) | `[skills] auto_scan`, `[skills] disabled` |
 | 7 기본 착지·알림 | `orch/<목표>` 브랜치 / Draft PR / `main`, 데스크톱 알림(첫 막힘 때 1회 물음, `U25`), 웹훅(2단) | 브랜치, 데스크톱 끔 | `main`으로는 약화 | `[landing] default`, `[alerts]` |
-| 8 UI 언어·마우스 | 한국어 / English, 마우스 켜기·끄기 기본값(`U3`). 작업 중 `Ctrl+T`는 이번 세션만 바로 바꾼다(`U47`, §26.13) | 시스템 언어(`LANG`, 모르면 English), 마우스 켜짐 | 중립 | `[ui] locale`, `[ui] mouse` |
+| 8 UI 언어·마우스 | 한국어 / English, 마우스 켜기·끄기 기본값(`U3`). 작업 중 `Ctrl+T`는 이번 세션만 바로 바꾼다(`U47`, §26.13). 이 화면의 표시 방식(캐릭터·간격·접힌 정보)은 엔진에 보내지 않는다. 엔진과 연결되지 않았을 때 `o`는 이것만 연다 | 시스템 언어(`LANG`, 모르면 English), 마우스 켜짐 | 중립 | `[ui] locale`, `[ui] mouse` |
 | 9 품질(`U49`, `U53`~`U56`) | 플레이북: 늘 자동(목표마다 파서가 고르고 화면 1에서 `k`로 바꾼다. 전역 키 없음, §25.2). 새 프로젝트 Seed 가드레일 강도: 강하게(`strict`)·가볍게(`light`)·끔(`off`)(§25.3). 전제 재점검: `2`(같은 관문 2번 연속 실패 뒤 다음 시도를 전제 재점검으로) 또는 `0`(끔)만 받는다(§25.5). 2안 비교(arena, `prototype`에서만): 물어보기·끔(§25.2). 검증 몫 목표(상한 아님, §26.12) | 자동, 강하게(`prototype`은 가볍게), 2, 물어보기, 0.7(약 70%) | 가드레일 강도 낮추기(`strict` → `light` → `off`)는 약화(사람 전용 확인). 전제 재점검 끄기, arena 끄기, 검증 몫 목표 낮추기는 중립(`Enter`) | `[seed] guardrails`, `[quality] premise_review_after`, `[quality] arena`, `[quality] verify_share_target` |
 
 - **보안 등급은 엔진이 코드로 정한다.** TUI는 키와 새 값만 보낸다(값 하나는 `settings_set`, 한도 아낄 순서 `quota.save_order`(`U17`)는 `settings_set_list`, 역할별 실행 경로 고정·풀기 `parser.pins`는 `settings_pin`, §27.5). 엔진이 전후를 비교해 `weaken`이면 사람 전용 확인 모달(`NEEDS_CONFIRM`, `ConfirmChallenge.human_only = true`, §27.5), `strengthen`·`neutral`이면 보통 확인 모달(`NEEDS_CONFIRM`, `human_only = false`)을 요구한다. 둘 다 `Enter`로 확인하고 확인 코드는 없다(1단·2단, macOS·Linux 모두 같음). TUI 밖 일반 터미널의 `orch unhold` 같은 명령은 tty에서 같은 확인을 `Enter`로 받는다. 해석 H의 "제어 파일 변경은 본인 확인"을 "약화는 사람 전용 확인"으로 좁혔다(§30 X8, X25).
+- 엔진이 지금 받지 않는 설정은 이유(`SettingRow.disabled_reason`)를 그 줄 아래에 보이고 아무것도 보내지 않는다. 바꾼 뒤에는 설정을 다시 읽어 엔진이 가진 값을 보인다.
 - 화면은 지금 값, 바뀔 값, 결과(예: "Auto: 목표가 끝나면 `orch/G3`에 저절로 반영")를 함께 보인다.
 - **품질 값(9번)은 다음 Seed와 새 목표부터 적용한다.** 도는 목표의 가드레일은 약하게 할 수 없다. 가드레일 설정 파일은 보호 파일이라 `kind=plan` 카드나 실수 구조화 루프(`U50`)로만 바뀌고(§24.3, §30 X30), 규칙 하나 끄기는 화면 1에서 설계안 확정 전에만 한다(§25.2).
 
@@ -2432,7 +2433,7 @@ briefing 또는 landed ─[4] ② 목표 전체 되돌리기─▶ running
 |---|---|---|---|
 | `Enter` | 확정 | `blueprint_confirm`(`expect.blueprint` 필수) | 지금 버전·해시와 다르면 엔진이 `stale`로 거절하고 TUI는 새 판을 보인다 |
 | `e` (`ㄷ`) | 문장으로 수정 요청 | `blueprint_revise{text}` | 모델을 다시 불러 새 버전. 바뀐 계약 필드를 강조 |
-| `v` (`ㅍ`) | `$EDITOR`로 직접 편집 | `blueprint_export` → 편집 → `blueprint_replace{base_version, toml, markdown}` | TOML 계약은 모르는 키나 틀린 값을 받지 않는다. 오류면 줄 번호와 함께 다시 열기 |
+| `v` (`ㅍ`) | `$EDITOR`로 직접 편집 | `blueprint_export` → 편집 → `blueprint_replace{base_version, toml, markdown}` | TOML 계약은 모르는 키나 틀린 값을 받지 않는다. 오류면 어긴 곳(줄 번호)을 이 화면에 보이고, 한 번 더 `v`를 누르면 쓰던 글이 그대로 열린다. 쓰는 사이에 새 판이 나왔으면 보내지 않고, 다음 `v`에 새 판과 쓰던 글을 함께 연다. 엔진이 받지 않은 글은 목표마다 따로, 이 화면을 닫을 때까지 남는다. `Auto`의 확정 카운트다운이 돌고 있으면 `blueprint_hold`로 먼저 멈추고, 멈춘 것을 본 뒤에만 편집기를 연다 |
 | `k` (`ㅏ`) | 플레이북 바꾸기 | `blueprint_set_playbook{playbook}` | 차례로 돌거나 목록에서 고름. 확인 없음. 새 판에서 바뀐 필드를 강조 |
 | `r` (`ㄱ`) | 가드레일 목록, 규칙별 끄기·켜기 | `blueprint_set{guardrails.<rule_id>.enabled}` | 새 프로젝트만. 목록 안에서 `Space`로 토글 |
 | `a` (`ㅁ`) | 2안 비교 끄기·켜기 | `blueprint_set{arena}` | `prototype`이고 핵심 선택이 있을 때만 보임 |
@@ -2642,7 +2643,7 @@ v4의 3연속 규칙(§5, 해석 C)과 계보 세기는 그대로이고, 바뀌�
 | `1` 힌트 적고 다시 | 보류 해제 + 사람 힌트를 다음 인계에 사람 지시로 넣음 | 예(보류 해제, 해석 H) |
 | `2` 다른 모델로 다시 (`U26`) | 목록 맨 위에 **이 카드에 아직 안 써 본 회사의 모델 1개를 추천 + 이유**와 함께 보이고, 고른 모델로 보류 해제. 이 카드의 어느 시도에서도 작업자로 쓰지 않은 회사가 아직 안 써 본 회사이고, 판정만 한 회사도 여기에 든다 | 예 |
 | `3` 카드 고치기·건너뛰기 | 카드 파일을 `$EDITOR`로 고쳐 다시 접수(§3.2 1~5번), 또는 카드 취소(의존 카드에 미치는 영향 목록을 먼저 보임) | 수정 뒤 재개는 예, 취소는 보통 확인 모달만 |
-| `4` 편집기로 직접 고치기 | 마지막 시도 트리로 사람용 작업 폴더(상태 디렉터리 `human/<card_id>/`)를 `Canonical.materialize`로 만든다. TUI가 `safe_suspend`(raw 모드와 대체 화면을 잠시 끄고 터미널을 넘긴 뒤 끝나면 늘 화면으로 돌아오는 래퍼, §22.2)로 편집기를 띄우거나(GUI 편집기면 경로만), 사람이 끝냈다고 하면 엔진이 그 트리를 사람 시도(`offering=human`)로 받아 v4 결정적 검사와 판정을 그대로 돌리고 재개한다 | 예 |
+| `4` 편집기로 직접 고치기 | 마지막 시도 트리로 사람용 작업 폴더(상태 디렉터리 `human/<card_id>/`)를 `Canonical.materialize`로 만든다. TUI가 `safe_suspend`(raw 모드와 대체 화면을 잠시 끄고 터미널을 넘긴 뒤 끝나면 늘 화면으로 돌아오는 래퍼, §22.2)로 그 폴더를 `$EDITOR`에 열고 경로도 화면에 남긴다(폴더가 이 컴퓨터에 없으면 경로만). 사람이 끝냈다고 하면 엔진이 그 트리를 사람 시도(`offering=human`)로 받아 v4 결정적 검사와 판정을 그대로 돌리고 재개한다 | 예 |
 | `5` AI에게 원인 물어보기 (`U27`, §30 X16) | 사람이 누를 때만 R0 읽기 전용 호출로 원인 요약·제안을 받는다(보기 전용). 힌트로 쓰면 `1` 칸에 `"AI 제안 바탕"`을 붙여 옮기고, **사람이 고친 뒤 `Enter`를 눌러야** 들어간다 | 힌트로 보낼 때 `1`과 같음(예) |
 
 - "사람 전용 확인: 예"인 선택은 엔진이 `NEEDS_CONFIRM`(`ConfirmChallenge.human_only = true`)으로 답하고(§27.5) 사람이 '사람 전용' 표시가 붙은 확인 모달에서 `Enter`를 눌러야 진행된다. 나머지는 보통 확인 모달(`human_only = false`)이다.

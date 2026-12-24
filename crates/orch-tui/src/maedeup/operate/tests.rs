@@ -325,6 +325,23 @@ fn a_query_runs_once_per_connection_and_blocks_keys_until_it_is_back() {
     assert_eq!(r.screen.notice(), Some(T::Loading));
 }
 
+#[test]
+fn a_stage_that_starts_again_after_a_failure_counts_from_there() {
+    let mut mock = MockEngine::load("s3_plan_failed").unwrap();
+    mock.advance(40.0).unwrap();
+    let failed = mock.state().clone();
+    assert!(failed.phase0[0].failure.is_some());
+    let mut history = design::History::default();
+    history.follow(&failed);
+    let mut again = failed.clone();
+    again.at += 300.0;
+    history.follow(&again);
+    assert_ne!(history.since(&again.phase0[0].goal_id), Some(again.at));
+    again.phase0[0].failure = None;
+    history.follow(&again);
+    assert_eq!(history.since(&again.phase0[0].goal_id), Some(again.at));
+}
+
 static HOLD: Module = Module {
     query: |v| {
         let mut rows = v.snapshot.todo.decide_now.iter();
@@ -793,7 +810,7 @@ fn a_request_that_failed_names_its_goal_unless_its_page_is_open() {
         (Expired, T::Expired),
         (NoConfirmation, T::Changed),
         (InvalidAction, T::NotNow),
-        (StaleSkills, T::NotNow),
+        (StaleSkills, T::Stale),
         (ReadOnly, T::NoRights),
         (NoAnswer, T::NoAnswer),
         (Offline, T::Unknown),

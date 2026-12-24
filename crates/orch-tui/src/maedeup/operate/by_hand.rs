@@ -1,0 +1,255 @@
+//! What the person changes in their own editor (DESIGN.md §25.2, §25.5).
+//!
+//! The screen does not own the terminal. Its owner calls [`Operate::take_edit`] after each turn,
+//! lends the terminal to the editor and gives the outcome to [`Operate::edited`].
+use super::{Notice, Operate, P, Phase, T};
+use crate::{interaction::external, maedeup::mapping::plain};
+use orch_contract::{ActionResult, Blueprint, BlueprintRef};
+use std::{collections::HashMap, io, mem, path::PathBuf, time::Instant};
+
+pub enum Job {
+    /// Files by name. The first ones are read back and the rest are for reference.
+    Files(Vec<(String, String)>),
+    /// A folder that the engine made. The person says on the page when it is done.
+    Folder(PathBuf),
+}
+
+impl Job {
+    /// Run the program in `EDITOR` and wait for it. The terminal has to be suspended.
+    pub fn run(&self) -> io::Result<Option<Vec<String>>> {
+        match self {
+            Self::Files(files) => {
+                let files = files.iter().map(|(name, text)| (&**name, &**text));
+                external::edit_files(&files.collect::<Vec<_>>())
+            }
+            Self::Folder(path) => Ok(external::open(path)?.then(Vec::new)),
+        }
+    }
+}
+
+/// The two files that the person writes a design in.
+#[derive(Clone, PartialEq)]
+struct Text {
+    toml: String,
+    markdown: String,
+}
+
+/// The design of one goal as the person left it, until the engine takes it.
+struct Design {
+    base: BlueprintRef,
+    text: Text,
+    /// The person changed it.
+    written: bool,
+    /// What the person wrote on versions that others replaced meanwhile, by their number.
+    earlier: Vec<(i64, Text)>,
+}
+
+impl Design {
+    /// Whether something that the person wrote is only here.
+    fn waits(&self) -> bool {
+        self.written || !self.earlier.is_empty()
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Hand {
+    /// By goal.
+    designs: HashMap<String, Design>,
+    /// The goal whose design was opened last.
+    goal: String,
+    /// The editor is still to open it.
+    due: bool,
+    /// It is on its way to the engine.
+    sent: bool,
+    /// The version to open once the engine has stopped its countdown.
+    after_hold: Option<BlueprintRef>,
+    folder: Option<PathBuf>,
+}
+
+impl Hand {
+    /// Whether the person's text about this design waits to be opened again.
+    pub fn keeps(&self, bp: &Blueprint) -> bool {
+        self.designs.get(&bp.goal_id).is_some_and(Design::waits)
+    }
+
+    /// The last request has its answer.
+    pub fn answered(&mut self, taken: bool) {
+        if mem::take(&mut self.sent) && taken {
+            self.designs.remove(&self.goal);
+        }
+    }
+
+    /// The person no longer waits for the countdown to stop.
+    pub fn stay(&mut self) {
+        self.after_hold = None;
+    }
+}
+
+impl Operate {
+    /// Ask for the design in its strict form, or go on with what the person wrote on it.
+    pub(super) fn open_design(&mut self, now: Instant) {
+        let Some(base) = self.displayed().filter(|_| self.ready(now)) else {
+            return;
+        };
+        if self.counting().is_some() {
+            // Auto would approve the design while the person writes on it.
+            let goal_id = base.goal_id.clone();
+            self.send(P::BlueprintHold { goal_id }, None, false, now);
+            self.hand.after_hold = self.sent.is_some().then_some(base);
+        } else {
+            self.give_out(base, now);
+        }
+    }
+
+    /// Open the design that waited for its countdown to stop. A countdown that still runs, or
+    /// another page, leaves it closed.
+    pub(super) fn open_held(&mut self, now: Instant) {
+        if self.busy() {
+            return;
+        }
+        let Some(base) = self.hand.after_hold.take() else {
+            return;
+        };
+        let here = self.goal_page && self.over.is_empty() && self.counting().is_none();
+        match self.changeable().filter(|_| here) {
+            Some(shown) if shown == base => self.give_out(base, now),
+            Some(_) => self.tell(T::Changed),
+            None => {}
+        }
+    }
+
+    /// The version on the page, while the person can still change it.
+    fn changeable(&self) -> Option<BlueprintRef> {
+        let session = self.session().filter(|s| s.phase == Phase::Blueprint)?;
+        let open = session.blueprint.as_ref()?.confirmed.is_none();
+        self.displayed().filter(|_| open)
+    }
+
+    fn give_out(&mut self, base: BlueprintRef, now: Instant) {
+        let kept = self.hand.designs.get(&base.goal_id);
+        if kept.is_some_and(|d| d.base == base && d.waits()) {
+            (self.hand.goal, self.hand.due) = (base.goal_id, true);
+        } else {
+            self.send(P::BlueprintExport {}, Some(base), false, now);
+        }
+    }
+
+    /// Open what the engine gave out for the editor, unless the person has left its page.
+    pub(super) fn open_result(&mut self) {
+        let version = match &self.result {
+            Some(ActionResult::BlueprintExport { version, .. }) => *version,
+            Some(ActionResult::WorkspacePath { path }) => {
+                self.hand.folder = Some(path.into());
+                return;
+            }
+            _ => return,
+        };
+        let shown = self.displayed().filter(|b| b.version == version);
+        let (Some(ActionResult::BlueprintExport { toml, markdown, .. }), Some(base), true) =
+            (self.result.take(), shown, self.goal_page)
+        else {
+            return self.tell(T::Changed);
+        };
+        let text = Text { toml, markdown };
+        let mut earlier = Vec::new();
+        if let Some(old) = self.hand.designs.remove(&base.goal_id) {
+            earlier = old.earlier;
+            if old.written && old.text != text {
+                earlier.push((old.base.version, old.text));
+            }
+        }
+        (self.hand.goal, self.hand.due) = (base.goal_id.clone(), true);
+        let design = Design {
+            base,
+            text,
+            written: false,
+            earlier,
+        };
+        self.hand.designs.insert(self.hand.goal.clone(), design);
+        self.notice = None;
+    }
+
+    /// Something for the person's editor. Give what came of it to [`Self::edited`].
+    pub fn take_edit(&mut self) -> Option<Job> {
+        if let Some(folder) = self.hand.folder.take() {
+            if folder.is_dir() {
+                return Some(Job::Folder(folder));
+            }
+            // The engine can be on another computer.
+            self.notice = Some(Notice {
+                text: T::FolderElsewhere,
+                detail: Some(plain(&folder.to_string_lossy())),
+                about: None,
+            });
+            return None;
+        }
+        if !mem::take(&mut self.hand.due) {
+            return None;
+        }
+        let design = self.hand.designs.get(&self.hand.goal)?;
+        let files = |name: &str, text: &Text| {
+            [
+                (format!("{name}.toml"), text.toml.clone()),
+                (format!("{name}.md"), text.markdown.clone()),
+            ]
+        };
+        let mut all = Vec::from(files("design", &design.text));
+        for (version, text) in &design.earlier {
+            all.extend(files(&format!("my-design-v{version}"), text));
+        }
+        Some(Job::Files(all))
+    }
+
+    /// `saved` is `None` if the editor said that it failed: nothing is sent then.
+    pub fn edited(&mut self, saved: io::Result<Option<Vec<String>>>, now: Instant) {
+        let mut files = match saved {
+            Ok(Some(files)) if files.is_empty() => return self.tell(T::FolderClosed),
+            Ok(Some(files)) => files.into_iter(),
+            Ok(None) => return self.tell(T::Cancelled),
+            Err(_) => return self.tell(T::EditorFailed),
+        };
+        let mut saved = || {
+            let (toml, markdown) = (files.next()?, files.next()?);
+            Some(Text { toml, markdown })
+        };
+        let (Some(text), Some(design)) = (saved(), self.hand.designs.get_mut(&self.hand.goal))
+        else {
+            return;
+        };
+        for (_, old) in &mut design.earlier {
+            // The person can go on writing in these too.
+            if let Some(text) = saved() {
+                *old = text;
+            }
+        }
+        if text != design.text {
+            design.text = text.clone();
+            design.written = true;
+        } else if !design.written {
+            return self.tell(T::NothingEdited);
+        }
+        if text.toml.trim().is_empty() {
+            return self.tell(T::Empty);
+        }
+        let base = design.base.clone();
+        // Looking takes in the newest frame, so the version is compared after it.
+        let ready = self.ready(now);
+        if self.frame.is_some() {
+            match self.changeable() {
+                None => return self.tell(T::DesignLeft),
+                Some(shown) if shown != base => return self.tell(T::DesignMoved),
+                Some(_) => {}
+            }
+        }
+        if !ready {
+            return;
+        }
+        let params = P::BlueprintReplace {
+            base_version: base.version,
+            toml: text.toml,
+            markdown: text.markdown,
+        };
+        self.send(params, Some(base), false, now);
+        self.hand.sent = self.sent.is_some();
+    }
+}

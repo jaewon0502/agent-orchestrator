@@ -4,8 +4,8 @@ use super::{
     Numbered, Operate, Purpose, T,
     attach::Body,
     chip::Folded,
-    find, first_page,
-    intake::{Compose, PLAYBOOKS},
+    estimate, find, first_page,
+    intake::{Compose, PLAYBOOKS, draft},
     mouse::cells,
 };
 use crate::{
@@ -13,14 +13,14 @@ use crate::{
     input::Focus,
     interaction::editor::Editor,
     maedeup::{
-        mapping::{notice, plain, playbook},
+        mapping::{notice, plain},
         theme::*,
     },
 };
 use orch_contract::{
-    AnswerChoice, ApprovalMode, Blueprint, DisplayText, EngineState, FieldOrigin, FolderKind,
-    GoalPhase as Phase, LandingTarget, LeaseState, Locale, Phase0Session, PlainMessageRef,
-    PrepareStep, Question, RunMode, StepStatus, Violation,
+    AnswerChoice, ApprovalMode, DisplayText, EngineState, FolderKind, GoalPhase as Phase,
+    LeaseState, LimitRow, Locale, MessageKey, MessageRef, Phase0Session, PlainMessageRef,
+    PlanningWait, PrepareStep, Question, RunMode, StepStatus, Violation,
 };
 use ratatui::{
     buffer::Buffer,
@@ -29,7 +29,7 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Paragraph, Widget, Wrap},
 };
-use std::time::Instant;
+use std::{collections::BTreeMap, time::Instant};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -161,134 +161,25 @@ fn question(
     out.push(Line::default());
 }
 
-fn blueprint(l: Locale, bp: &Blueprint, out: &mut Vec<Line<'static>>) {
-    violations(l, &bp.violations, out);
-    let origin = |field: &str| {
-        // A value can be recorded for the field or for a part of it.
-        let at = bp.field_origins.iter().find(|(path, _)| {
-            path.strip_prefix(field)
-                .is_some_and(|rest| rest.is_empty() || rest.starts_with(['.', '[']))
-        });
-        at.map_or("", |(_, origin)| match origin {
-            FieldOrigin::Human => T::OriginHuman.text(l),
-            FieldOrigin::AiDecided => T::OriginDecided.text(l),
-            FieldOrigin::AiAuto => T::OriginAuto.text(l),
-            _ => "",
-        })
+/// Why no route can take the next call of this goal, one row for each route (§27.7).
+fn route_wait(l: Locale, wait: &PlanningWait, out: &mut Vec<Line<'static>>) {
+    let title = MessageRef {
+        key: MessageKey::TodoPhase0WaitingNoRouteTitle,
+        args: BTreeMap::new(),
+        text_args: BTreeMap::new(),
     };
-    let none = T::None.text(l);
-    let mut fact = |title: T, field: &str, value: String| {
-        let mut spans = vec![
-            span(format!("{}  ", title.text(l)), MUTED),
-            span(value, TEXT),
-        ];
-        let from = origin(field);
-        if !from.is_empty() {
-            spans.push(span(format!("  ({from})"), CODEX));
-        }
-        out.push(Line::from(spans));
-    };
-    let ai = bp
-        .field_origins
-        .values()
-        .filter(|o| !matches!(o, FieldOrigin::Human))
-        .count();
-    fact(T::AiCount, "-", ai.to_string());
-    // The language is hard to change later, so it comes first (§25.2).
-    let env = &bp.contracts.environment;
-    let tools = env.toolchains.iter().map(|t| {
-        let version = t.version.as_deref().unwrap_or("");
-        format!("{} {version} · {}", t.lang, t.manager)
-    });
-    fact(
-        T::Toolchain,
-        "contracts.environment.toolchains",
-        list(tools, none),
-    );
-    let packages = env.packages.iter().map(|p| p.name.clone());
-    fact(
-        T::Packages,
-        "contracts.environment.packages",
-        list(packages, none),
-    );
-    let kind = playbook(l, bp.playbook);
-    fact(
-        T::Playbook,
-        "playbook",
-        format!("{kind} · {}", notice(l, &bp.playbook_reason)),
-    );
-    let work = &bp.contracts.work;
-    let target = match work.landing.target {
-        LandingTarget::Branch => T::LandBranch.text(l),
-        LandingTarget::DraftPr => T::LandDraft.text(l),
-        LandingTarget::Main => T::LandMain.text(l),
-        _ => work.landing.target.as_str(),
-    };
-    fact(
-        T::Landing,
-        "contracts.work.landing.target",
-        format!("{target} · {}", plain(&work.landing.branch)),
-    );
-    fact(
-        T::Reserve,
-        "contracts.work.limits.preset",
-        format!("{}%", work.limits.human_reserve_pct),
-    );
-    let spec = &bp.contracts.verification;
-    let mut checks = spec.m1_checks.clone();
-    checks.extend(spec.full_test.iter().cloned());
-    fact(
-        T::Checks,
-        "contracts.verification.checks",
-        format!("{} · {}", spec.checks.len(), list(checks, none)),
-    );
-    let proofs = spec.proofs.iter().map(|p| p.kind.as_str().to_owned());
-    fact(
-        T::Proofs,
-        "contracts.verification.proofs",
-        list(proofs, none),
-    );
-    let rules = bp.guardrails.iter().filter(|g| g.enabled);
-    fact(
-        T::Guardrails,
-        "guardrails",
-        list(rules.map(|g| g.rule_id.clone()), none),
-    );
-    fact(
-        T::Skills,
-        "applied_skills",
-        list(bp.applied_skills.iter().cloned(), none),
-    );
-    let zones = work
-        .zones
-        .iter()
-        .map(|z| format!("{} ({})", labelled(l, &z.name), z.owns_paths.join(" ")));
-    fact(T::Zones, "contracts.work.zones", list(zones, none));
-    if let Some(arena) = &bp.arena {
-        let (a, b) = &arena.options;
-        let text = format!(
-            "{} · {} / {}",
-            labelled(l, &arena.question),
-            labelled(l, a),
-            labelled(l, b)
+    out.push(Line::from(span(notice(l, &title), GOLD)));
+    for skip in &wait.skipped {
+        let row = format!(
+            "  {} · {}",
+            plain(&skip.offering_id),
+            notice(l, &skip.reason)
         );
-        fact(T::Arena, "arena", text);
-    }
-    out.push(Line::default());
-    out.push(Line::from(span(labelled(l, &bp.summary.headline), WHITE)));
-    for section in &bp.summary.sections {
-        out.push(Line::from(span(labelled(l, &section.title), GEMINI)));
-        block(l, &section.body, out);
-    }
-    for m in &work.milestones {
-        out.push(Line::from(vec![
-            span(format!("{}  ", m.milestone.as_str()), GEMINI),
-            span(labelled(l, &m.goal), TEXT),
-        ]));
+        out.push(Line::from(span(row, TEXT)));
     }
 }
 
-fn progress(l: Locale, s: &Phase0Session, out: &mut Vec<Line<'static>>) {
+fn progress(l: Locale, s: &Phase0Session, limits: &[LimitRow], out: &mut Vec<Line<'static>>) {
     if let Some(prepare) = &s.prepare {
         for (step, status) in &prepare.steps {
             let name = match step {
@@ -321,6 +212,10 @@ fn progress(l: Locale, s: &Phase0Session, out: &mut Vec<Line<'static>>) {
     }
     if let Some(plan) = &s.plan {
         violations(l, &plan.violations, out);
+        for (title, text, color) in estimate::plan(l, plan, limits) {
+            let title = span(format!("{}  ", title.text(l)), MUTED);
+            out.push(Line::from(vec![title, span(text, color)]));
+        }
         for card in &plan.cards {
             out.push(Line::from(vec![
                 span(format!("{}  ", card.milestone.as_str()), GEMINI),
@@ -388,7 +283,7 @@ pub(super) struct Sheet {
     pub focus: Option<(usize, usize)>,
 }
 
-fn size(bytes: usize) -> String {
+pub(super) fn size(bytes: usize) -> String {
     match bytes {
         0..1024 => format!("{bytes}B"),
         _ => format!("{}KB", bytes.div_ceil(1024)),
@@ -566,6 +461,9 @@ impl Operate {
             .unwrap_or_default();
         let mut lines = Vec::new();
         violations(l, &self.refusals, &mut lines);
+        if let Some(wait) = &s.waiting {
+            route_wait(l, wait, &mut lines);
+        }
         let mut focus = None;
         match s.phase {
             Phase::Questioning if self.at_input => Self::input_lines(l, s, &mut lines),
@@ -585,18 +483,25 @@ impl Operate {
                     )));
                 }
             }
+            Phase::Intake if draft(s) => {
+                lines.push(Line::from(span(T::NoGoalYet.text(l), GOLD)));
+            }
             Phase::Questioning | Phase::Intake => {
-                lines.push(Line::from(span(T::MakingQuestions.text(l), GOLD)));
+                lines.push(self.waiting(l, s, T::MakingQuestions));
             }
             Phase::Blueprint => match &s.blueprint {
-                Some(bp) => blueprint(l, bp, &mut lines),
-                None => lines.push(Line::from(span(T::MakingBlueprint.text(l), GOLD))),
+                Some(bp) => self.draw_design(l, bp, &mut lines),
+                None => lines.push(self.waiting(l, s, T::MakingBlueprint)),
             },
             _ => {
-                if s.phase == Phase::Planning && s.failure.is_none() {
-                    lines.push(Line::from(span(T::MakingPlan.text(l), GOLD)));
+                match s.phase {
+                    _ if s.failure.is_some() => {}
+                    Phase::Planning => lines.push(self.waiting(l, s, T::MakingPlan)),
+                    Phase::Preparing => lines.push(self.waiting(l, s, T::MakingReady)),
+                    _ => {}
                 }
-                progress(l, s, &mut lines);
+                let limits = self.snapshot().map_or(&[][..], |s| &s.limits);
+                progress(l, s, limits, &mut lines);
             }
         }
         Sheet {
@@ -635,6 +540,7 @@ impl Operate {
         match s.phase {
             Phase::Questioning if self.at_input => T::KeysInput,
             Phase::Questioning if !s.questions.is_empty() => T::KeysQuestions,
+            Phase::Intake if draft(s) => T::KeysDraft,
             Phase::Intake | Phase::Questioning => T::KeysWait,
             Phase::Blueprint if s.blueprint.as_ref().is_some_and(|b| b.confirmed.is_none()) => {
                 T::KeysBlueprint
@@ -909,9 +815,16 @@ impl Operate {
         head.push(span(format!("  {}", page.head), WHITE));
         bar(b, r, 0, Line::from(head));
         let inner = area(r, 1, 0, r.width - 2, r.height);
-        clipped(b, inner, 1, &page.about, MUTED);
+        // One line is enough to tell a goal. A page over the home explains itself here.
+        let mut about = 1;
+        if self.over.is_empty() {
+            clipped(b, inner, 1, &page.about, MUTED);
+        } else {
+            about = Self::status_height(&page.about, inner.width, 4);
+            wrapped(b, area(inner, 0, 1, inner.width, about), &page.about, MUTED);
+        }
         if let Some((text, color)) = self.warning(l).or(page.note) {
-            clipped(b, inner, 2, &text, color);
+            clipped(b, inner, 1 + about, &text, color);
         }
 
         let draft_height = match self.draft.borrow().as_ref().map(|d| &d.purpose) {
@@ -922,14 +835,15 @@ impl Operate {
         let status = self.status(l);
         let status_rows = status.as_ref().map_or(1, |(text, color)| {
             // The page keeps its head, a few lines and the mark that more follows.
-            let room = r.height.saturating_sub(foot + draft_height + 7);
+            let room = r.height.saturating_sub(foot + draft_height + 6 + about);
             let height = Self::status_height(text, inner.width, room.min(r.height / 3));
             let a = area(inner, 0, r.height - foot - height, inner.width, height);
             wrapped(b, a, text, *color);
             height
         });
         let below = foot + status_rows + draft_height;
-        let body = area(inner, 0, 3, inner.width, r.height.saturating_sub(below + 4));
+        let height = r.height.saturating_sub(below + 3 + about);
+        let body = area(inner, 0, 2 + about, inner.width, height);
 
         let (lines, focus) = (page.lines, page.focus);
         let end = count(&lines, body.width).saturating_sub(body.height.into());
@@ -1072,6 +986,9 @@ impl Operate {
         let challenge = self.frame.as_ref().and_then(|f| f.challenge());
         if let Some(c) = challenge {
             lines.push(Line::from(span(notice(l, &c.op_label), WHITE)));
+            if let Some(route) = &self.route {
+                lines.push(Line::from(span(route.clone(), TEXT)));
+            }
             if c.human_only {
                 lines.push(Line::from(badge(T::HumanOnly.text(l), GOLD)));
             }

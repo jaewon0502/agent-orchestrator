@@ -160,6 +160,37 @@ fn playbook_choice_is_independent_of_automatic_confirmation() {
 }
 
 #[test]
+fn a_hold_stops_the_countdown_of_the_goal_it_names() {
+    let hold = |goal: &str| {
+        request(P::BlueprintHold {
+            goal_id: goal.into(),
+        })
+    };
+    let mut link = connected(MockEngine::load("s1_auto_hold").unwrap());
+    // There is no design yet.
+    assert_eq!(link.act(&hold("G1")), Err(LinkError::InvalidAction));
+    link.client_mut().advance(6.0).unwrap();
+    poll(&mut link);
+    assert!(
+        link.snapshot().unwrap().phase0[0]
+            .countdown_deadline
+            .is_some()
+    );
+    assert_eq!(link.act(&hold("G2")), Err(LinkError::InvalidAction));
+    let mut other = hold("G1");
+    other.target = Some(TargetRef::new(Kind::Goal, "G2").unwrap());
+    assert_eq!(link.act(&other), Err(LinkError::InvalidAction));
+    assert!(link.client_mut().requests().is_empty());
+
+    let reply = link.act(&hold("G1")).unwrap();
+    assert_eq!(reply.status, ActionStatus::Done);
+    poll(&mut link);
+    let session = &link.snapshot().unwrap().phase0[0];
+    assert!(session.countdown_deadline.is_none());
+    assert!(bp(&link).confirmed.is_none());
+}
+
+#[test]
 fn countdown_uses_the_engine_clock_without_sending_an_action() {
     let mut link = connected(MockEngine::load("s1_auto_countdown").unwrap());
     assert_eq!(

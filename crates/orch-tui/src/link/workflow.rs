@@ -36,10 +36,16 @@ impl<C: EngineClient> EngineLink<C> {
     }
 }
 
-/// The contract permits an omitted target only when the session is unambiguous.
+/// The contract permits an omitted target only when the session is unambiguous. A hold names its
+/// goal itself (§27.5).
 fn session<'a>(s: &'a Snapshot, r: &ActionRequest, phases: &[Phase]) -> Option<&'a Phase0Session> {
+    let named = match &r.params {
+        P::BlueprintHold { goal_id } => Some(goal_id),
+        _ => None,
+    };
     let mut sessions = s.phase0.iter().filter(|p| {
         phases.contains(&p.phase)
+            && named.is_none_or(|id| *id == p.goal_id)
             && s.goals
                 .iter()
                 .any(|g| g.goal_id == p.goal_id && g.phase == p.phase)
@@ -141,6 +147,7 @@ pub(super) fn selected<'a>(
         | P::BlueprintSet { .. }
         | P::BlueprintExport {}
         | P::BlueprintSetPlaybook { .. }
+        | P::BlueprintHold { .. }
         | P::BlueprintCancel {} => &[Phase::Blueprint],
         P::PrepareBackToBlueprint {} => &[Phase::PrepFailed, Phase::Planning],
         P::PrepareRetry {} | P::PrepareFixAuto {} | P::PrepareCancel {} => &[Phase::PrepFailed],

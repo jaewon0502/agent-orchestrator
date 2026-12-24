@@ -4,9 +4,15 @@
 //! the exact session and revision that was drawn, and never again after an unclear outcome.
 //! `terminal::watch` remains the read-only entry; [`open`] is the operating one.
 mod attach;
+mod by_hand;
 mod chip;
 mod commands;
+mod control;
+mod design;
+mod doctor;
 mod draw;
+mod estimate;
+mod evidence;
 mod finish;
 mod home;
 mod intake;
@@ -18,8 +24,12 @@ mod page;
 mod peek;
 mod picture;
 mod running;
+mod settings;
+mod skills;
 mod stop;
 mod summaries;
+
+pub use by_hand::Job;
 
 use super::{Maedeup, Page as HomePage, mapping, terminal::Options};
 use crate::{
@@ -261,6 +271,8 @@ pub struct Operate {
     picking: bool,
     /// The version whose countdown a key has asked the engine to stop, and the last such key.
     hold_asked: Option<(BlueprintRef, Instant)>,
+    history: design::History,
+    hand: by_hand::Hand,
     scroll: Cell<u16>,
     /// Whether the last drawing had the selected row in it.
     row_shown: Cell<bool>,
@@ -291,6 +303,8 @@ pub struct Operate {
     asker: Option<String>,
     /// What that request was about, for the person's answer to the engine's question.
     asked: Option<String>,
+    /// The route that the last request turns on or off. The engine's question does not name it.
+    route: Option<String>,
     draft: RefCell<Option<Draft>>,
     dialog: Option<Dialog>,
     leaving: Option<leave::Leaving>,
@@ -378,6 +392,7 @@ fn find<'a>(s: &'a Snapshot, goal: &str) -> Option<&'a Phase0Session> {
 fn waits(s: &Phase0Session) -> Option<T> {
     match s.phase {
         Phase::Questioning if !s.questions.is_empty() => Some(T::WaitQuestions),
+        Phase::Intake if intake::draft(s) => Some(T::WaitGoal),
         Phase::Blueprint if s.blueprint.as_ref().is_some_and(|b| b.confirmed.is_none()) => {
             Some(T::WaitBlueprint)
         }
@@ -447,6 +462,8 @@ impl Operate {
             body: Cell::new((0, 0, 0)),
             picking: false,
             hold_asked: None,
+            history: design::History::default(),
+            hand: by_hand::Hand::default(),
             scroll: Cell::new(0),
             row_shown: Cell::new(true),
             last_questions: HashMap::new(),
@@ -465,6 +482,7 @@ impl Operate {
             held: false,
             asker: None,
             asked: None,
+            route: None,
             draft: RefCell::new(None),
             dialog: None,
             leaving: None,
@@ -707,7 +725,8 @@ impl Operate {
                     .as_ref()
                     .and_then(|t| find(s, &t.id))
                     .is_some_and(|session| waits(session).is_some());
-            phase0 || views.iter().any(|(m, view)| (m.answers)(view, item))
+            let on_page = views.iter().any(|(m, view)| (m.answers)(view, item));
+            phase0 || on_page || control::decidable(item)
         };
         let rows = s.todo.decide_now.iter().filter(|item| answered(item));
         rows.map(|item| item.item_id.clone()).collect()
@@ -781,6 +800,7 @@ impl Operate {
         }
         self.show_picture();
         self.follow(now);
+        self.open_held(now);
         let choices = self.choices();
         self.home.set_choices(Some(choices));
         let writable = self.frame.as_ref().is_some_and(ForegroundFrame::writable);
@@ -1007,6 +1027,7 @@ impl Operate {
         let restarted = self.run.as_ref().is_some_and(|old| old != run);
         self.run = Some(run.clone());
         self.locale = frame.snapshot.modes.locale;
+        self.history.follow(&frame.snapshot);
         if !self
             .notice
             .as_ref()
@@ -1081,6 +1102,7 @@ impl Operate {
             self.tell(T::MovedOn);
         }
         self.show_started(now);
+        self.show_draft(now);
         if restarted {
             // The new process may know nothing of what the old one had only taken.
             if let Some(waited) = self.settling.take().filter(|w| w.accepted) {
@@ -1193,15 +1215,25 @@ impl Operate {
         let about = sent.about;
         let same_goal = self.here() == sent.goal;
         let here = same_goal && self.opened() == sent.open;
+        let took =
+            |r: &ActionResponse| matches!(r.status, ActionStatus::Done | ActionStatus::Accepted);
+        self.hand.answered(result.as_ref().is_ok_and(took));
+        let asks = |r: &ActionResponse| r.status == ActionStatus::NeedsConfirm;
+        // What a page over the home lists does not come with the feed, so it is read again.
+        if !self.over.is_empty()
+            && !result.as_ref().is_ok_and(asks)
+            && let Some(fetch) = &mut self.fetch
+        {
+            fetch.again = true;
+        }
         let response = match result {
             Ok(response) => response,
             Err(error) => {
                 let live = matches!(&self.link, Link::Live(w) if w.latest_frame().is_ok());
                 match error {
                     LinkError::ReadOnly => self.report(T::NoRights, about),
-                    LinkError::InvalidAction | LinkError::StaleSkills => {
-                        self.report(T::NotNow, about);
-                    }
+                    LinkError::InvalidAction => self.report(T::NotNow, about),
+                    LinkError::StaleSkills => self.report(T::Stale, about),
                     LinkError::NoConfirmation => self.report(T::Changed, about),
                     LinkError::Expired => self.report(T::Expired, about),
                     LinkError::NoAnswer if live => self.doubt(T::NoAnswer, sent.basis, about),
@@ -1230,6 +1262,7 @@ impl Operate {
                 self.report(text, about.clone());
                 // Another goal or item can be on the page by now, and this says nothing about it.
                 self.result = response.result.filter(|_| here);
+                self.open_result();
                 if let (Some(ActionResult::Goal { goal_id }), true) =
                     (&self.result, self.compose.is_some())
                 {
@@ -1259,6 +1292,7 @@ impl Operate {
                     // The page below has its own meaning for Enter.
                     self.repaint(now);
                 }
+                self.show_draft(now);
             }
             ActionStatus::Stale => self.report(T::Stale, about),
             ActionStatus::NeedsConfirm => self.notice = None,
@@ -1497,7 +1531,9 @@ impl Operate {
             Esc if !self.over.is_empty() => self.close_over(now),
             BackTab if !self.over.is_empty() => {}
             Esc if self.settling.is_some() => {
+                // What it would have opened stays closed.
                 self.settling = None;
+                self.hand.stay();
                 self.notice = None;
             }
             Esc if self.answering() => {
@@ -1615,6 +1651,7 @@ impl Operate {
     fn leave_page(&mut self, now: Instant) {
         self.goal_page = false;
         self.at_input = false;
+        self.result = None;
         self.repaint(now);
         if self.home.page() == HomePage::Welcome {
             let _ = self
@@ -1756,7 +1793,7 @@ impl Operate {
         let settles = matches!(before, Some(Content::Phase0(_)))
             && !matches!(
                 params,
-                P::Phase0Answer { .. } | P::Pause { .. } | P::Resume { .. }
+                P::Phase0Answer { .. } | P::BlueprintExport {} | P::Pause { .. } | P::Resume { .. }
             );
         let goal = self.here();
         let starts = matches!(params, P::Phase0Start { .. });
@@ -1765,6 +1802,12 @@ impl Operate {
         let about = match (&target, self.snapshot()) {
             (Some(target), Some(s)) if self.at_home() => home::goal_of(s, target),
             _ => self.goal.clone().filter(|_| target.is_some()),
+        };
+        let route = match &params {
+            P::OfferingEnable { offering_id } | P::OfferingDisable { offering_id } => {
+                Some(mapping::plain(offering_id))
+            }
+            _ => None,
         };
         let request = ActionRequest::new(request_id(), params, item_id, target, expect);
         let sent = self.admitted(now, |watch, frame| match &shown {
@@ -1780,6 +1823,7 @@ impl Operate {
             Ok(reply) => {
                 self.asker = self.goal.clone().filter(|_| !self.at_home());
                 self.asked = about.clone();
+                self.route = route;
                 self.sent = Some(Sent {
                     reply,
                     goal,
@@ -1919,6 +1963,9 @@ impl Operate {
         let Some(s) = self.session() else {
             return self.act_on_page(code, now);
         };
+        if let (Phase::Blueprint, Char(key @ ('b' | 'l' | 'v'))) = (s.phase, code) {
+            return self.design_key(key, now);
+        }
         match (s.phase, code) {
             (Phase::Questioning, Char('1'..='4' | 's')) if !self.row_shown.get() => {
                 self.show_row(now);
@@ -1976,6 +2023,10 @@ impl Operate {
                     self.notice = None;
                     self.repaint(now);
                 }
+            }
+            (Phase::Intake, Enter) => {
+                let goal = s.goal_id.clone();
+                self.open_draft(&goal, now);
             }
             (Phase::Intake | Phase::Questioning, Char('c')) if !self.answering() => {
                 self.ask(T::AskDiscard, P::Phase0Cancel {}, now);
@@ -2216,7 +2267,14 @@ impl Operate {
         if self.busy() || !writable || !self.painted.get() {
             return false;
         }
-        let asks = matches!(code, KeyCode::Enter | KeyCode::Char('c' | 'e' | 'k'));
+        // `v` stops it by itself and opens the design once it has stopped.
+        if code == KeyCode::Char('v') {
+            return false;
+        }
+        let asks = matches!(
+            code,
+            KeyCode::Enter | KeyCode::Char('b' | 'c' | 'e' | 'k' | 'l')
+        );
         let last = self.hold_asked.take().filter(|(old, _)| *old == shown);
         let goal_id = shown.goal_id.clone();
         self.hold_asked = Some((shown, now));
@@ -2414,6 +2472,11 @@ fn run_in(
                 Ok(())
             })?;
             terminal = blank(CrosstermBackend::new(io::stdout()))?;
+        }
+        if let Some(job) = screen.take_edit() {
+            let saved = modes.safe_suspend(|| Ok(job.run()))?;
+            terminal = blank(CrosstermBackend::new(io::stdout()))?;
+            screen.edited(saved, Instant::now());
         }
         match feed.as_mut() {
             Some(feed) => feed.poll(&mut screen.home),

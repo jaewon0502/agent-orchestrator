@@ -1,0 +1,467 @@
+//! Screen 1, the design before it is approved: what is hard to undo, and what a new version
+//! changed (DESIGN.md §25.2).
+#[path = "support/operate.rs"]
+mod rig;
+
+use crossterm::event::KeyCode;
+use orch_contract::{ActionKind, ActionParams, Scalar};
+use orch_tui::{i18n::ScreenText as T, maedeup::operate::Job};
+use rig::*;
+use serde_json::{Value, json};
+use std::sync::atomic::Ordering::SeqCst;
+
+/// The rows of the page that say this.
+fn rows(shown: &str, text: T) -> Vec<&str> {
+    shown.lines().filter(|l| l.contains(ko(text))).collect()
+}
+
+/// `s1_stale_confirm`, whose script has v1 and then v2 of one design.
+fn designs(edit: impl Fn(&mut Value, &mut Value)) -> Rig {
+    let mut data = scenario("s1_stale_confirm");
+    let script = data["script"].as_array_mut().unwrap();
+    let (first, second) = script.split_at_mut(1);
+    edit(
+        &mut first[0]["event"]["session"]["blueprint"],
+        &mut second[0]["event"]["session"]["blueprint"],
+    );
+    Rig::start(&data, 7.0, OPERATE)
+}
+
+#[test]
+fn what_is_hard_to_undo_comes_first_unless_the_person_chose_it() {
+    for chosen in [false, true] {
+        let mut r = designs(|v1, _| {
+            if chosen {
+                v1["field_origins"]["contracts.environment.toolchains"] = json!("human");
+            }
+        });
+        let shown = r.draw();
+        let marked = rows(&shown, T::HardToUndo);
+        if chosen {
+            assert!(marked.is_empty(), "{shown}");
+            continue;
+        }
+        // The count above the values, and the language. There are no packages to undo.
+        assert_eq!(marked.len(), 2, "{shown}");
+        assert!(marked[0].contains(ko(T::AiCount)) && marked[1].contains("python"));
+        let language = shown.find(marked[1]).unwrap();
+        assert!(language < shown.find(rows(&shown, T::Form)[0]).unwrap());
+    }
+}
+
+#[test]
+fn the_design_names_its_form_its_states_and_the_share_for_checking() {
+    let mut r = Rig::load("s1_web", 7.0);
+    let shown = r.draw();
+    assert!(rows(&shown, T::Form)[0].contains(ko(T::FormWeb)));
+    assert!(rows(&shown, T::States)[0].contains("empty, loading, results, error"));
+    assert!(rows(&shown, T::Transitions)[0].contains("empty→loading"));
+    assert!(rows(&shown, T::VerifyShare)[0].contains("70%"));
+    // A design without states does not mention them.
+    let shown = Rig::load("s1_cli", 7.0).draw();
+    assert!(rows(&shown, T::States).is_empty() && rows(&shown, T::Transitions).is_empty());
+}
+
+#[test]
+fn a_new_version_marks_the_values_it_changed() {
+    let mut r = designs(|_, v2| {
+        v2["contracts"]["work"]["limits"]["preset"] = json!("reserve_0");
+        v2["contracts"]["work"]["limits"]["human_reserve_pct"] = json!(0);
+        // The text of this row stays the same.
+        v2["contracts"]["work"]["landing"]["auto_apply"] = json!(true);
+    });
+    let shown = r.draw();
+    assert!(!shown.contains('●') && rows(&shown, T::ChangedParts).is_empty());
+    r.advance(20.0);
+    r.until_shown("v2");
+    let shown = r.draw();
+    let marked: Vec<_> = shown.lines().filter(|l| l.contains('●')).collect();
+    assert_eq!(marked.len(), 4, "{shown}");
+    assert!(marked[0].contains(ko(T::ChangedParts)) && marked[0].contains("v1 → v2 · 2"));
+    assert!(marked[1].contains(ko(T::Landing)) && marked[2].contains("0%"));
+    // The new section of the person's summary; the old one stays plain.
+    assert!(marked[3].contains("입출력"));
+}
+
+#[test]
+fn one_key_each_moves_the_landing_and_the_reserve_on_from_the_shown_version() {
+    let answer = |key: char, available: Value, target: &str, preset: &str| {
+        let mut data = scenario("s1_stale_confirm");
+        let bp = &mut data["script"][0]["event"]["session"]["blueprint"];
+        bp["contracts"]["work"]["landing"]["available"] = available;
+        bp["contracts"]["work"]["landing"]["target"] = json!(target);
+        bp["contracts"]["work"]["limits"]["preset"] = json!(preset);
+        data["responses"] = json!([{
+            "match": {"action": "blueprint_set"},
+            "response": {"request_id": "", "status": "done"}
+        }]);
+        let mut r = Rig::start(&data, 7.0, OPERATE);
+        r.key(key);
+        r.settle();
+        let sent = r.sent();
+        let Some(request) = sent.first() else {
+            assert!(!r.screen.busy());
+            return Err(r.screen.notice());
+        };
+        assert_eq!(sent.len(), 1);
+        assert_eq!(request.expect.blueprint.as_ref().unwrap().version, 1);
+        match &request.params {
+            ActionParams::BlueprintSet {
+                field,
+                value: Scalar::Str(value),
+            } => Ok((field.clone(), value.clone())),
+            other => panic!("{other:?}"),
+        }
+    };
+    let sets = |field: &str, value: &str| Ok((field.to_owned(), value.to_owned()));
+    let ways = || json!(["main", "branch"]);
+    let (branch, all) = ("branch", "reserve_20");
+    assert_eq!(
+        answer('b', ways(), branch, all),
+        sets("landing.target", "main")
+    );
+    assert_eq!(
+        answer('ㅠ', ways(), "main", all),
+        sets("landing.target", branch)
+    );
+    // Nothing else is offered, so there is nothing to send.
+    let one = answer('b', json!([branch]), branch, all);
+    assert_eq!(one, Err(Some(T::OneLanding)));
+    for (now, then) in [
+        ("reserve_20", "reserve_10"),
+        ("reserve_10", "reserve_0"),
+        ("reserve_0", "reserve_20"),
+    ] {
+        assert_eq!(
+            answer('l', ways(), branch, now),
+            sets("limits.preset", then)
+        );
+    }
+}
+
+fn exported(version: i64) -> Value {
+    json!({
+        "match": {"action": "blueprint_export"},
+        "response": {"request_id": "", "status": "done", "result": {
+            "kind": "blueprint_export", "version": version,
+            "toml": format!("version = {version}\n"), "markdown": "# 설계안\n"
+        }}
+    })
+}
+
+/// v1 of a design, whose engine writes it out and then answers the replacement with this.
+fn by_hand(answer: Value) -> Rig {
+    let mut data = scenario("s1_stale_confirm");
+    let taken = answer["status"] == "done";
+    let next = data["script"][1]["event"].clone();
+    let events = if taken { vec![next] } else { vec![] };
+    let replace = json!({
+        "match": {"action": "blueprint_replace"}, "response": answer, "events": events
+    });
+    data["responses"] = json!([exported(1), replace, exported(2)]);
+    Rig::start(&data, 7.0, OPERATE)
+}
+
+/// The names and texts that the editor was given.
+fn opened(r: &mut Rig) -> Vec<(String, String)> {
+    r.key('v');
+    r.idle();
+    match r.screen.take_edit() {
+        Some(Job::Files(files)) => files,
+        _ => panic!("nothing to edit"),
+    }
+}
+
+fn save(r: &mut Rig, toml: &str) {
+    let files = vec![toml.to_owned(), "# 설계안\n".to_owned()];
+    r.screen.edited(Ok(Some(files)), r.now);
+}
+
+#[test]
+fn the_editor_gets_the_exported_design_and_its_result_replaces_that_version() {
+    let mut r = by_hand(json!({"request_id": "", "status": "done"}));
+    let files = opened(&mut r);
+    let names: Vec<_> = files.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(names, ["design.toml", "design.md"]);
+    assert_eq!(files[0].1, "version = 1\n");
+    // The terminal is lent once.
+    assert!(r.screen.take_edit().is_none());
+
+    // Neither a failed editor nor an unchanged file sends anything.
+    r.screen.edited(Ok(None), r.now);
+    assert_eq!(r.screen.notice(), Some(T::Cancelled));
+    r.screen
+        .edited(Err(std::io::ErrorKind::NotFound.into()), r.now);
+    assert_eq!(r.screen.notice(), Some(T::EditorFailed));
+    save(&mut r, "version = 1\n");
+    assert_eq!(r.screen.notice(), Some(T::NothingEdited));
+    assert_eq!(r.kinds(), [ActionKind::BlueprintExport]);
+
+    save(&mut r, "version = 1\nmine = true\n");
+    r.idle();
+    let sent = r.sent();
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[1].expect.blueprint.as_ref().unwrap().version, 1);
+    assert_eq!(
+        sent[1].params,
+        ActionParams::BlueprintReplace {
+            base_version: 1,
+            toml: "version = 1\nmine = true\n".into(),
+            markdown: "# 설계안\n".into(),
+        }
+    );
+    assert!(!r.draw().contains(ko(T::HandKept)));
+}
+
+#[test]
+fn a_refused_text_opens_again_as_it_was_written() {
+    let refused = scenario("s1_violations")["responses"][0]["response"].clone();
+    let mut r = by_hand(refused);
+    opened(&mut r);
+    save(&mut r, "mine = 1\n");
+    r.idle();
+    assert_eq!(r.screen.notice(), Some(T::Rejected));
+    let shown = r.draw();
+    assert!(shown.contains(ko(T::Violations)) && shown.contains(ko(T::HandKept)));
+    let files = opened(&mut r);
+    assert_eq!((files.len(), files[0].1.as_str()), (2, "mine = 1\n"));
+    // It was not asked for again.
+    let kinds = [ActionKind::BlueprintExport, ActionKind::BlueprintReplace];
+    assert_eq!(r.kinds(), kinds);
+}
+
+#[test]
+fn a_text_about_a_replaced_version_is_not_sent_and_not_lost() {
+    let mut r = by_hand(json!({"request_id": "", "status": "done"}));
+    opened(&mut r);
+    r.advance(20.0);
+    r.until_shown("v2");
+    r.settle();
+    save(&mut r, "mine = 1\n");
+    assert_eq!(r.screen.notice(), Some(T::DesignMoved));
+    assert_eq!(r.kinds(), [ActionKind::BlueprintExport]);
+
+    // The next version opens beside the text about the old one.
+    let files = opened(&mut r);
+    let names: Vec<_> = files.iter().map(|(name, _)| name.as_str()).collect();
+    let old = ["my-design-v1.toml", "my-design-v1.md"];
+    assert_eq!(
+        names,
+        [&["design.toml", "design.md"][..], &old[..]].concat()
+    );
+    assert_eq!(
+        (&*files[0].1, &*files[2].1),
+        ("version = 2\n", "mine = 1\n")
+    );
+}
+
+/// Close the editor after these texts were saved.
+fn close(r: &mut Rig, files: Vec<(String, String)>) {
+    let texts = files.into_iter().map(|(_, text)| text).collect();
+    r.screen.edited(Ok(Some(texts)), r.now);
+}
+
+#[test]
+fn a_text_that_was_not_sent_stays_however_often_it_is_looked_at() {
+    let mut r = by_hand(json!({"request_id": "", "status": "done"}));
+    opened(&mut r);
+    r.advance(20.0);
+    r.until_shown("v2");
+    r.settle();
+    // Only the description is new: the rest reads like the next version.
+    let mine = ["version = 2\n", "# 내 설명\n"].map(str::to_owned);
+    r.screen.edited(Ok(Some(mine.to_vec())), r.now);
+    assert_eq!(r.screen.notice(), Some(T::DesignMoved));
+    for _ in 0..2 {
+        assert!(r.draw().contains(ko(T::HandKept)));
+        let files = opened(&mut r);
+        assert_eq!(files.len(), 4);
+        assert_eq!(files[3].1, "# 내 설명\n");
+        close(&mut r, files);
+        assert_eq!(r.screen.notice(), Some(T::NothingEdited));
+    }
+    // It can also be written on in its own file.
+    let mut files = opened(&mut r);
+    files[2].1 = "mine = 2\n".into();
+    close(&mut r, files);
+    assert_eq!(opened(&mut r)[2].1, "mine = 2\n");
+    let exports = [ActionKind::BlueprintExport, ActionKind::BlueprintExport];
+    assert_eq!(r.kinds(), exports);
+}
+
+#[test]
+fn a_text_stays_while_the_design_of_another_goal_is_edited() {
+    let mut data = scenario("s1_stale_confirm");
+    let first = data["script"][0]["event"]["session"].clone();
+    data["snapshot"]["phase0"][0] = first;
+    for list in ["goals", "phase0"] {
+        let all = data["snapshot"][list].as_array_mut().unwrap();
+        let other = all[0].to_string().replace("\"G1\"", "\"G2\"");
+        all.push(serde_json::from_str(&other).unwrap());
+    }
+    data["script"] = json!([]);
+    data["responses"] = json!([exported(1), exported(1)]);
+    let mut r = Rig::start(&data, 0.0, OPERATE);
+    opened(&mut r);
+    r.wire.down.store(true, SeqCst);
+    r.until("the loss", |r| !r.screen.connected());
+    save(&mut r, "mine = 1\n");
+    r.wire.down.store(false, SeqCst);
+    r.until("the connection", |r| r.screen.connected());
+    r.press(KeyCode::Tab);
+    r.settle();
+    assert!(!r.draw().contains(ko(T::HandKept)));
+    assert_eq!(opened(&mut r)[0].1, "version = 1\n");
+    r.press(KeyCode::Tab);
+    r.settle();
+    assert!(r.draw().contains(ko(T::HandKept)));
+    assert_eq!(opened(&mut r)[0].1, "mine = 1\n");
+}
+
+#[test]
+fn a_text_that_never_left_goes_out_without_another_change() {
+    let mut r = by_hand(json!({"request_id": "", "status": "done"}));
+    opened(&mut r);
+    r.wire.down.store(true, SeqCst);
+    r.until("the loss", |r| !r.screen.connected());
+    save(&mut r, "mine = 1\n");
+    assert_eq!(r.kinds(), [ActionKind::BlueprintExport]);
+    r.wire.down.store(false, SeqCst);
+    r.until("the connection", |r| r.screen.connected());
+    r.settle();
+    let files = opened(&mut r);
+    assert_eq!(files[0].1, "mine = 1\n");
+    close(&mut r, files);
+    r.idle();
+    let kinds = [ActionKind::BlueprintExport, ActionKind::BlueprintReplace];
+    assert_eq!(r.kinds(), kinds);
+    assert!(!r.draw().contains(ko(T::HandKept)));
+}
+
+/// A design that Auto approves in 20 seconds, unless the engine stops that.
+fn counting(edit: impl Fn(&mut Value)) -> Rig {
+    let mut data = scenario("s1_auto_hold");
+    let answers = data["responses"].as_array_mut().unwrap();
+    answers.push(exported(1));
+    edit(&mut answers[0]);
+    let mut r = Rig::start(&data, 7.0, OPERATE);
+    assert!(r.draw().contains(ko(T::AutoConfirm)));
+    r
+}
+
+#[test]
+fn the_countdown_stops_before_the_design_opens_in_the_editor() {
+    let mut r = counting(|_| {});
+    let files = opened(&mut r);
+    assert_eq!(files[0].1, "version = 1\n");
+    let kinds = [ActionKind::BlueprintHold, ActionKind::BlueprintExport];
+    assert_eq!(r.kinds(), kinds);
+    let hold = ActionParams::BlueprintHold {
+        goal_id: "G1".into(),
+    };
+    assert_eq!(r.sent()[0].params, hold);
+    assert!(!r.draw().contains(ko(T::AutoConfirm)));
+}
+
+#[test]
+fn nothing_opens_while_the_countdown_still_runs() {
+    let no = json!({"request_id": "", "status": "rejected",
+        "error": {"code": "refused", "message": {"key": "error.busy"}}});
+    let mut r = counting(|hold| {
+        hold["response"] = no.clone();
+        hold["events"] = json!([]);
+    });
+    r.key('v');
+    r.idle();
+    assert_eq!(r.screen.notice(), Some(T::Rejected));
+    assert!(r.screen.take_edit().is_none());
+    assert_eq!(r.kinds(), [ActionKind::BlueprintHold]);
+    assert!(r.draw().contains(ko(T::AutoConfirm)));
+
+    // Esc takes the wish back while the engine is at it.
+    let mut r = counting(|_| {});
+    r.wire.hold_events.store(true, SeqCst);
+    r.key('v');
+    r.until_shown(ko(T::Settling));
+    r.press(KeyCode::Esc);
+    assert!(!r.screen.busy());
+    r.wire.hold_events.store(false, SeqCst);
+    r.until("the stop", |r| {
+        let state = r.mock.lock().unwrap().state().clone();
+        state.phase0[0].countdown_deadline.is_none()
+    });
+    r.settle();
+    r.settle();
+    assert!(r.screen.take_edit().is_none());
+    assert_eq!(r.kinds(), [ActionKind::BlueprintHold]);
+}
+
+#[test]
+fn a_text_about_a_design_that_was_approved_meanwhile_says_so() {
+    let mut data = scenario("s1_auto_countdown");
+    // Another screen approves it: no countdown runs here.
+    data["script"].as_array_mut().unwrap().remove(1);
+    data["responses"] = json!([exported(1)]);
+    let mut r = Rig::start(&data, 7.0, OPERATE);
+    opened(&mut r);
+    r.advance(20.0);
+    r.until_shown(ko(T::MakingReady));
+    save(&mut r, "mine = 1\n");
+    assert_eq!(r.screen.notice(), Some(T::DesignLeft));
+    assert_eq!(r.kinds(), [ActionKind::BlueprintExport]);
+}
+
+#[test]
+fn the_design_and_the_plan_say_how_long_they_take_and_what_is_left_of_the_limits() {
+    // Without a record on this computer there is a size but no time.
+    let mut r = Rig::load("s1_web", 7.0);
+    let shown = r.draw();
+    let line = rows(&shown, T::Estimate)[0];
+    assert!(line.contains(ko(T::TierMedium)) && line.contains(ko(T::FirstTime)));
+    assert!(line.contains(ko(T::Provisional)));
+    assert!(rows(&shown, T::LimitLine)[0].contains(ko(T::UsageUnknown)));
+
+    let mut data = scenario("s3_launch_countdown");
+    data["quota"] = scenario("home_quota_levels")["quota"].clone();
+    let plan = &mut data["script"][0]["event"]["session"]["plan"];
+    plan["m1_eta"]["min_s"] = json!(900);
+    plan["m1_eta"]["max_s"] = json!(1470);
+    plan["limit_safety"] = json!("may_spill_api");
+    let mut r = Rig::start(&data, 12.0, OPERATE);
+    let shown = r.draw();
+    let demo = format!("15~25 {}", ko(T::Mins));
+    assert!(rows(&shown, T::ToDemo)[0].contains(&demo), "{shown}");
+    assert!(rows(&shown, T::ToDone)[0].contains(ko(T::FirstTime)));
+    let limits = rows(&shown, T::LimitSpill)[0];
+    assert!(limits.contains('%') && limits.contains('≥'), "{limits}");
+}
+
+#[test]
+fn a_wait_shows_its_stage_and_the_time_since_it_began() {
+    // The engine had been planning for 300 seconds when this screen opened.
+    let mut data = scenario("s3_launch_countdown");
+    data["script"] = json!([]);
+    let shown = Rig::start(&data, 0.0, OPERATE).draw_goal();
+    assert!(rows(&shown, T::MakingPlan)[0].contains("5:0"), "{shown}");
+
+    // From a change that the screen saw, the time counts from there.
+    let mut data = scenario("s0_three_questions");
+    data["script"][1]["event"]["session"]["questions"] = json!([]);
+    let mut r = Rig::start(&data, 0.0, OPERATE);
+    r.advance(4.0);
+    let shown = r.draw_goal();
+    let line = rows(&shown, T::MakingQuestions)[0];
+    assert!(line.contains("0:0") && line.contains(ko(T::LeftUnknown)));
+}
+
+/// The goal waits for an account in its phase, and its page says why each route is passed over.
+#[test]
+fn a_goal_without_a_free_account_says_why_on_its_own_page() {
+    let mut r = Rig::start(&scenario("s0_no_route_waits"), 5.0, OPERATE);
+    let shown = r.draw_goal();
+    let title = "쓸 수 있는 AI가 없어 기다리는 중";
+    assert!(shown.contains(title), "{shown}");
+    for route in ["claude-plan · ", "agy-plan · "] {
+        assert!(shown.contains(route), "{shown}");
+    }
+}

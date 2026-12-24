@@ -77,6 +77,35 @@ fn the_stop_menu_stops_one_card_one_route_or_one_vendor() {
 }
 
 #[test]
+fn a_card_that_is_off_the_screen_is_not_stopped() {
+    let mut data = answering("home_running", &["stop"]);
+    let cards = data["snapshot"]["cards"].as_array_mut().unwrap();
+    let running = cards.iter().find(|c| !c["attempt_id"].is_null());
+    let mut more = running.unwrap().clone();
+    let id = more["card_id"].as_str().unwrap().to_owned();
+    for n in 90..99 {
+        more["card_id"] = json!(format!("C000{n}"));
+        cards.push(more.clone());
+    }
+    let mut r = Rig::home(&data);
+    r.size = (80, 15);
+    r.key('s');
+    pick(&mut r, &id);
+    for _ in 0..3 {
+        r.press(KeyCode::PageDown);
+        r.settle();
+    }
+    assert!(!r.draw().contains('▸'), "{}", r.draw());
+    r.enter();
+    assert_eq!(r.screen.notice(), Some(T::RowHidden));
+    assert!(r.none_sent());
+    pick(&mut r, &id);
+    r.enter();
+    r.idle();
+    assert_eq!(r.sent().len(), 1);
+}
+
+#[test]
 fn the_stop_menu_starts_at_the_selected_card() {
     let data = answering("home_running", &["stop"]);
     let mut r = Rig::home(&data);
