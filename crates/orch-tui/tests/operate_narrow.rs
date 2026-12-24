@@ -134,6 +134,8 @@ fn an_unsent_stop_is_told_in_full_on_every_page_of_the_home() {
             select_second(&mut r);
             r.wire.down.store(true, SeqCst);
             r.until("the loss", |r| !r.screen.connected());
+            // The loss draws the rows anew, and Enter waits until a new row can have been read.
+            r.settle();
             match page {
                 Some('\n') => r.enter(),
                 // The home's own question before it closes.
