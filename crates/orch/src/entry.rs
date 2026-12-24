@@ -19,8 +19,8 @@ use orch_adapter_claude::ClaudeAdapter;
 use orch_adapter_codex::CodexAdapter;
 use orch_client::{ClientError, SocketAccess, SocketClient, human_socket};
 use orch_contract::{
-    ActionStatus, FolderInfo, FolderKind, GoalPhase, LeaseState, Level, LoginState, MessageRef,
-    RunMode, Snapshot,
+    ActionStatus, EngineState, FolderInfo, FolderKind, GoalPhase, LeaseState, Level, LoginState,
+    MessageRef, RunMode, Snapshot,
 };
 use orch_engine::manager::install::{self, Found, InstallError};
 use orch_engine::manager::ports::Clock as _;
@@ -511,7 +511,7 @@ enum Left {
     Nothing,
     /// Goals that go on only with a choice.
     Goals(usize),
-    /// Workers that a person's own pause lets finish.
+    /// Workers that a pause lets finish.
     Workers(i64),
 }
 
@@ -523,7 +523,12 @@ fn left(snapshot: &Snapshot) -> Left {
     {
         return Left::Nothing;
     }
-    if engine.paused_reason.as_deref() == Some("human") {
+    // A stop for a changed repository has no reason: the contract has no word for it yet.
+    let lets_finish = match engine.paused_reason.as_deref() {
+        Some(reason) => reason == "human",
+        None => engine.state == EngineState::Paused,
+    };
+    if lets_finish {
         return match snapshot.counters.running {
             0 => Left::Nothing,
             running => Left::Workers(running),
@@ -788,6 +793,10 @@ mod tests {
     fn a_persons_own_pause_still_tells_of_the_workers_that_finish() {
         let mut s = picture();
         s.engine.paused_reason = Some("human".into());
+        assert_eq!(left(&s), Left::Workers(2));
+        // So does a stop that the engine names no reason for.
+        s.engine.paused_reason = None;
+        s.engine.state = EngineState::Paused;
         assert_eq!(left(&s), Left::Workers(2));
         s.counters.running = 0;
         assert_eq!(left(&s), Left::Nothing);

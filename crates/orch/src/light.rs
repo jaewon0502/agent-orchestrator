@@ -6,7 +6,7 @@
 //! sentence of either language.
 
 use orch_client::{ClientError, StatusReport, StopOutcome};
-use orch_contract::{ActionResponse, ActionStatus, Locale, StatusJson};
+use orch_contract::{ActionResponse, ActionStatus, EngineState, Locale, StatusJson};
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::process::ExitCode;
@@ -318,7 +318,8 @@ fn summary(s: &StatusJson, online: bool) -> String {
             }
         })
         .collect();
-    if s.engine.paused_reason.is_some() {
+    // The engine gives no reason for a pause that the contract has no word for.
+    if s.engine.paused_reason.is_some() || s.engine.state == EngineState::Paused {
         stops.push(say(l, Msg::SummaryPaused, &[]));
     }
     let stops = if stops.is_empty() {
@@ -525,6 +526,10 @@ mod tests {
         let text = summary(&paused, false);
         assert!(text.contains(&format!("\n{only}\n")), "{text}");
         assert!(!text.contains("secret") && !text.contains('\u{1b}'));
+        paused.engine.paused_reason = None;
+        assert!(!summary(&paused, false).contains(&format!("\n{only}\n")));
+        paused.engine.state = EngineState::Paused;
+        assert!(summary(&paused, false).contains(&format!("\n{only}\n")));
         let mut both = sample();
         both.engine.stops.truncate(1);
         both.engine.paused_reason = Some("human".into());
