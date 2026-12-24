@@ -114,7 +114,10 @@ impl Place {
         let mut inputs = json!({
             "spec": codec::spec_sha256(&job.card.spec),
             "phase": phase,
-            "base_tree": job.red_base_tree.unwrap_or(job.base_tree),
+            "base_tree": job
+                .red_base_tree
+                .filter(|_| job.card.spec.end_to_end)
+                .unwrap_or(job.base_tree),
             "pin": job.pin.map(|p| json!({
                 "commit": p.commit, "tree": p.tree, "paths": p.paths, "hashes": p.file_hashes,
             })),
@@ -124,6 +127,9 @@ impl Place {
             "place": self.parts(),
             "rules": CHECK_RULES_VERSION,
         });
+        if let Some(undone) = job.red_base_tree.filter(|_| !job.card.spec.end_to_end) {
+            inputs["without_builds"] = json!(undone);
+        }
         if self.is_local() && job.card.spec.kind == CardKind::Test {
             let mut previews: Vec<_> = builds
                 .iter()

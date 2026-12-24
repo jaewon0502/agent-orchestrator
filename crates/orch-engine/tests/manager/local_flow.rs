@@ -284,6 +284,114 @@ fn red_pin_build_acceptance_and_exact_candidate_recheck_reach_main() {
     assert!(work::open_strikes(&f.conn, "L1").unwrap().is_empty());
 }
 
+/// A second test card and build of the same goal, added once the first pair can merge.
+fn second_pair(f: &mut Registered, ids: &[&str]) {
+    let mut criterion = criterion();
+    criterion.argv[1] = "test_more.py".into();
+    criterion.expect.tests_min = i64::try_from(ids.len()).unwrap();
+    let mut test = CardSpec::new("C00003", CardKind::Test, "More tests", "Specify more");
+    test.size_planned = Size::Standard;
+    test.owns_paths = vec!["test_more.py".into()];
+    test.done_criteria.push(criterion.clone());
+    let mut build = CardSpec::new("C00004", CardKind::Build, "More", "Implement more");
+    build.size_planned = Size::Standard;
+    build.owns_paths = vec!["more.py".into()];
+    build.acceptance = Some(Acceptance {
+        card: "C00003".into(),
+        paths: test.owns_paths.clone(),
+        test_ids: ids.iter().map(|id| format!("test_more.py::{id}")).collect(),
+    });
+    build.done_criteria.push(criterion);
+    orch_store::write(&mut f.conn, |tx| {
+        for (id, spec) in [("C00003", &test), ("C00004", &build)] {
+            work::insert_cards(
+                tx,
+                &[work::NewCard {
+                    id,
+                    goal_id: "G1",
+                    repo_id: "R1",
+                    lineage_id: "L1",
+                    slug: &spec.slug,
+                    kind: kind_str(spec.kind),
+                    spec: &spec_to_value(spec),
+                    depends_on: &spec.depends_on,
+                    state: "waiting",
+                    acceptance_ref: None,
+                    acceptance_hashes: &[],
+                    hold_reason: None,
+                    hold_kind: None,
+                    created_at: None,
+                }],
+                Fixed.now(),
+            )?;
+        }
+        Ok(())
+    })
+    .unwrap();
+}
+
+/// The first build of the goal merges, then a test card asks for `tests`. Returns how its
+/// check ended.
+fn a_test_card_after_a_merged_build(python: &Path, ids: &[&str], tests: &'static str) -> Turn {
+    let mut f = pair();
+    second_pair(&mut f, ids);
+    let mut judge = ReviewScript {
+        calls: 0,
+        verdict: Some(true),
+    };
+    let code = "def add(a, b):\n    return a + b\n";
+    for (card, file, content, end) in [
+        (CARD, "test_calc.py", TEST, Turn::Pinned),
+        (SIBLING, "calc.py", code, Turn::Merged),
+    ] {
+        assert_eq!(
+            local_worker(&f, python, card, Action::Change(file, content, false)).unwrap(),
+            Turn::Checking
+        );
+        assert_eq!(finish(&f, python, card, &mut judge).unwrap(), end);
+    }
+    assert_eq!(
+        local_worker(
+            &f,
+            python,
+            "C00003",
+            Action::Change("test_more.py", tests, false)
+        )
+        .unwrap(),
+        Turn::Checking
+    );
+    let id = attempt(&f, "C00003");
+    check_local(&f.paths, "R1", "C00003", &id, python).unwrap()
+}
+
+#[test]
+fn a_test_an_earlier_build_of_the_goal_already_satisfies_does_not_fail_the_red_check() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    // `test_sum` passes since the first build merged and fails without it. `test_twice` is
+    // what the second build has to make pass.
+    let mixed = "def test_sum():\n    from calc import add\n    assert add(1, 1) == 2\n\n\
+                 def test_twice():\n    from more import twice\n    assert twice(2) == 4\n";
+    assert_eq!(
+        a_test_card_after_a_merged_build(&python, &["test_sum", "test_twice"], mixed),
+        Turn::Judging
+    );
+    // A test that passes with and without the build asserts nothing.
+    let vacuous = "def test_sum():\n    assert True\n\n\
+                   def test_twice():\n    from more import twice\n    assert twice(2) == 4\n";
+    assert_ne!(
+        a_test_card_after_a_merged_build(&python, &["test_sum", "test_twice"], vacuous),
+        Turn::Judging
+    );
+    // With every test passing already, nothing is left for the second build.
+    let done = "def test_sum():\n    from calc import add\n    assert add(1, 1) == 2\n";
+    assert_ne!(
+        a_test_card_after_a_merged_build(&python, &["test_sum"], done),
+        Turn::Judging
+    );
+}
+
 #[test]
 fn verifier_transport_failure_is_retryable_and_a_real_rejection_strikes_once() {
     let Some(python) = pytest::python() else {

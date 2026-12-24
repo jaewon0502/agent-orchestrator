@@ -155,7 +155,7 @@ fn codex_worker_snapshots_only_completed_turns() {
             goal_prompt: "Document the work",
             full_test: None,
             handoff: None,
-            e2e_after_build: false,
+            test_after_build: false,
             attempt_id,
             offering: &offering,
             effort: offering.effort.as_deref(),
