@@ -1030,7 +1030,7 @@ fn two_unreadable_designs_leave_a_plain_one_that_auto_does_not_confirm() -> Test
     let bp = goal.blueprint.ok_or("no design")?;
     assert_eq!(bp.summary.headline.text, "Write a small notes tool");
     assert!(goal.session.countdown_deadline.is_none());
-    assert_eq!(room.rows(), [TodoKind::Phase0Waiting]);
+    assert_eq!(room.rows(), [TodoKind::PlanFailed], "the failure shows");
     assert_eq!(script.asked().len(), 3, "it stops asking");
 
     // The person asks for another one, and Auto goes on with that.
@@ -1368,6 +1368,153 @@ fn a_recovery_choice_counts_only_for_the_row_on_screen() -> Test {
     assert_eq!(room.phase(), GoalPhase::Launching);
     let last = script.asked().pop().ok_or("not asked")?;
     assert!(last.contains("Start with M1"));
+    Ok(())
+}
+
+impl Room {
+    /// A person's action on this goal, from `item` when it is named.
+    fn send(&mut self, item: Option<&str>, params: ActionParams) -> ActionResponse {
+        let board = Board::new();
+        let req = ActionRequest {
+            request_id: "r-1".into(),
+            action: params.action(),
+            item_id: item.map(|kind| format!("{kind}:{}", self.goal)),
+            target: orch_contract::TargetRef::new(orch_contract::ids::Kind::Goal, &self.goal).ok(),
+            params,
+            expect: Expect {
+                snapshot_seq: None,
+                item_version: None,
+                blueprint: None,
+                merge_id: None,
+            },
+        };
+        let (facts, now) = (EngineFacts::new("run", 1.0), self.clock.now());
+        board.answer(&mut self.db, &facts, &req, 0, now).unwrap()
+    }
+
+    fn exported(&mut self, item: Option<&str>) -> Test<(i64, String, String)> {
+        match self.send(item, ActionParams::BlueprintExport {}).result {
+            Some(ActionResult::BlueprintExport {
+                version,
+                toml,
+                markdown,
+            }) => Ok((version, toml, markdown)),
+            other => Err(format!("{other:?}").into()),
+        }
+    }
+
+    fn replaced(&mut self, base_version: i64, toml: &str, markdown: &str) -> ActionResponse {
+        let params = ActionParams::BlueprintReplace {
+            base_version,
+            toml: toml.into(),
+            markdown: markdown.into(),
+        };
+        self.send(None, params)
+    }
+}
+
+#[test]
+fn a_failed_design_is_made_again_or_written_by_the_person() -> Test {
+    let mut room = Room::new(ApprovalMode::ReviewImportant)?;
+    let script = Script::new(&[NO_QUESTIONS, "nonsense", "{}"]);
+    run_until_settled(&room, &script);
+    let row = room.decide_now().pop().ok_or("no row")?;
+    let offered: Vec<_> = row.actions.iter().filter_map(|a| a.action).collect();
+    let menu = [
+        ActionKind::BlueprintRevise,
+        ActionKind::BlueprintExport,
+        ActionKind::BlueprintCancel,
+    ];
+    assert_eq!(
+        (row.kind, offered.as_slice()),
+        (TodoKind::PlanFailed, &menu[..])
+    );
+
+    // Again, without a word: this one fails too and the row stays.
+    let again = || ActionParams::BlueprintRevise {
+        text: String::new(),
+    };
+    assert_eq!(
+        room.send(Some("plan_failed"), again()).status,
+        ActionStatus::Done
+    );
+    script.say("nonsense");
+    script.say("nonsense");
+    run_until_settled(&room, &script);
+    assert_eq!(room.rows(), [TodoKind::PlanFailed]);
+
+    // The plain design is the empty form the person writes theirs in.
+    let (version, toml, markdown) = room.exported(Some("plan_failed"))?;
+    let toml = toml.replace("src/**", "src/notes/**");
+    let markdown = markdown.replace("Write a small notes tool", "Notes in a file");
+    assert_eq!(
+        room.replaced(version, &toml, &markdown).status,
+        ActionStatus::Done
+    );
+    let bp = room.goal().blueprint.ok_or("no design")?;
+    assert_eq!(
+        (bp.version, bp.origin),
+        (2, orch_contract::TextOrigin::Human)
+    );
+    assert_eq!(bp.summary.headline.text, "Notes in a file");
+    assert_eq!(bp.contracts.work.zones[0].owns_paths, ["src/notes/**"]);
+    assert_eq!(room.rows(), [TodoKind::Phase0Waiting]);
+    // A design that did not fail is made again only with a request.
+    assert_eq!(room.send(None, again()).status, ActionStatus::Rejected);
+    let cancel = room.send(None, ActionParams::BlueprintCancel {});
+    assert_eq!(cancel.status, ActionStatus::NeedsConfirm);
+    Ok(())
+}
+
+#[test]
+fn an_edited_design_keeps_what_it_does_not_name_and_refuses_what_it_does_not_know() -> Test {
+    let script = Script::default();
+    let mut room = designed(&script, &design("Notes"))?;
+    let before = room.goal().blueprint.ok_or("no design")?;
+    let (version, toml, markdown) = room.exported(None)?;
+    // Unchanged files give the same contract.
+    assert_eq!(
+        room.replaced(version, &toml, &markdown).status,
+        ActionStatus::Done
+    );
+    let same = room.goal().blueprint.ok_or("no design")?;
+    let theirs = serde_json::to_string(&before.contracts)?.replace(
+        r#""origin":"model","tainted":true"#,
+        r#""origin":"human","tainted":false"#,
+    );
+    assert_eq!(
+        (same.version, theirs),
+        (2, serde_json::to_string(&same.contracts)?)
+    );
+    assert_eq!(same.summary.sections.len(), before.summary.sections.len());
+
+    // The screen shows another version now.
+    let old = room.replaced(version, &toml, &markdown);
+    assert_eq!(old.status, ActionStatus::Stale);
+    let place = |answer: ActionResponse| match answer.result {
+        Some(ActionResult::Violations { violations }) => violations[0].field_path.clone(),
+        other => format!("{other:?}"),
+    };
+    let unknown = format!("{toml}\nlanguage = \"go\"\n");
+    let line = toml.lines().count() + 2;
+    assert_eq!(
+        place(room.replaced(2, &unknown, &markdown)),
+        format!("toml:{line}")
+    );
+    let outside = toml.replace("src/notes/**", "../elsewhere");
+    assert_eq!(place(room.replaced(2, &outside, &markdown)), "toml");
+    assert_eq!(place(room.replaced(2, &toml, "no headline")), "markdown");
+    assert_eq!(room.goal().blueprint.map(|b| b.version), Some(2));
+
+    // A design that breaks a rule is on the screen with it.
+    let twice = format!(
+        "{toml}\n[[zones]]\nid = \"other\"\nname = \"Other\"\npaths = [\"src/notes/a.py\"]\n"
+    );
+    let answer = room.replaced(2, &twice, &markdown);
+    assert_eq!(answer.status, ActionStatus::Done);
+    assert_eq!(place(answer), "contracts.work.zones[0].owns_paths");
+    let shown = room.goal().blueprint.ok_or("no design")?;
+    assert_eq!((shown.version, shown.violations.len()), (3, 1));
     Ok(())
 }
 

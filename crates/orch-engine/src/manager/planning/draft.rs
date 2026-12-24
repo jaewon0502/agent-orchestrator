@@ -16,8 +16,8 @@ use orch_contract::{
     QuestionOption, QuestionTopic, Scalar, SkeletonEntry, SkeletonKind, SmokeCliCheck, TextOrigin,
     Toolchain, VerificationSpec, Violation, WorkPlan, WorkZone,
 };
-use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::cards::{IntakeError, parse_cards};
@@ -41,15 +41,12 @@ fn read<T: DeserializeOwned>(text: &str) -> Result<T, Malformed> {
     serde_json::from_str(text).map_err(|_| Malformed("not the asked JSON"))
 }
 
-fn shown(text: &str) -> Result<DisplayText, Malformed> {
+fn shown(text: &str, origin: TextOrigin) -> Result<DisplayText, Malformed> {
     let text = text.trim();
     if text.is_empty() || text.chars().count() > TEXT_MAX {
         return Err(Malformed("a text is empty or too long"));
     }
-    Ok(DisplayText::new(
-        crate::redact::redact(text),
-        TextOrigin::Model,
-    ))
+    Ok(DisplayText::new(crate::redact::redact(text), origin))
 }
 
 fn object(properties: Value) -> Value {
@@ -132,7 +129,7 @@ pub(super) fn questions(answer: &str, limit: usize) -> Result<Vec<Question>, Mal
             Ok(Question {
                 question_id: format!("q{}", i + 1),
                 topic: q.topic,
-                prompt: shown(&q.prompt)?,
+                prompt: shown(&q.prompt, TextOrigin::Model)?,
                 options: q
                     .options
                     .iter()
@@ -140,7 +137,7 @@ pub(super) fn questions(answer: &str, limit: usize) -> Result<Vec<Question>, Mal
                     .map(|(option, n)| {
                         Ok(QuestionOption {
                             n,
-                            text: shown(option)?,
+                            text: shown(option, TextOrigin::Model)?,
                             recommended: n == 1,
                         })
                     })
@@ -164,14 +161,14 @@ struct BlueprintDraft {
     milestones: Vec<MilestoneDraft>,
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SectionDraft {
     title: String,
     body: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ZoneDraft {
     id: String,
@@ -179,7 +176,7 @@ struct ZoneDraft {
     paths: Vec<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SkeletonDraft {
     path: String,
@@ -187,7 +184,7 @@ struct SkeletonDraft {
     purpose: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct MilestoneDraft {
     milestone: Milestone,
@@ -195,7 +192,7 @@ struct MilestoneDraft {
     proofs: Vec<ProofDraft>,
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ProofDraft {
     path: ProofPath,
@@ -250,7 +247,15 @@ pub(super) struct Base<'a> {
 /// The blueprint of one draft. Its violations are left to `save_blueprint`, which shows them
 /// on screen 1.
 pub(super) fn blueprint(answer: &str, base: &Base<'_>) -> Result<Blueprint, Malformed> {
-    let draft: BlueprintDraft = read(answer)?;
+    assemble(&read(answer)?, base, TextOrigin::Model)
+}
+
+fn assemble(
+    draft: &BlueprintDraft,
+    base: &Base<'_>,
+    origin: TextOrigin,
+) -> Result<Blueprint, Malformed> {
+    let shown = |text: &str| shown(text, origin);
     let python = base
         .python
         .to_str()
@@ -322,9 +327,14 @@ pub(super) fn blueprint(answer: &str, base: &Base<'_>) -> Result<Blueprint, Malf
         });
     }
 
+    let written = if origin == TextOrigin::Human {
+        FieldOrigin::Human
+    } else {
+        FieldOrigin::AiDecided
+    };
     let origins = [
-        ("form", FieldOrigin::AiDecided),
-        ("contracts.work.zones", FieldOrigin::AiDecided),
+        ("form", written),
+        ("contracts.work.zones", written),
         ("contracts.work.landing.target", FieldOrigin::AiAuto),
         ("contracts.verification.checks", FieldOrigin::AiAuto),
     ];
@@ -387,7 +397,7 @@ pub(super) fn blueprint(answer: &str, base: &Base<'_>) -> Result<Blueprint, Malf
         layers: Vec::new(),
         states: Vec::new(),
         transitions: Vec::new(),
-        origin: TextOrigin::Model,
+        origin,
         made_by: None,
         created_at: base.now,
         confirmed: None,
@@ -442,6 +452,150 @@ pub(super) fn plain_blueprint(goal: &str, base: &Base<'_>) -> Result<Blueprint, 
         "milestones": stages,
     });
     blueprint(&draft.to_string(), base)
+}
+
+// ------------------------------------------------------------------------- a person's edit
+
+/// The TOML that `v` of screen 1 opens (§25.2): what a draft may choose, in its shape. The
+/// words are in the markdown beside it.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DesignFile {
+    form: ArtifactForm,
+    #[serde(default)]
+    skeleton: Vec<SkeletonDraft>,
+    zones: Vec<ZoneDraft>,
+    milestones: Vec<MilestoneDraft>,
+}
+
+/// The design as the two files a person edits. [`edited`] reads them back.
+pub(super) fn export(bp: &Blueprint) -> Result<(String, String), Malformed> {
+    let proofs = &bp.contracts.verification.proofs;
+    let proof = |id: &String| {
+        let step = proofs.iter().find(|p| p.proof_id == *id)?;
+        let command = step.command.as_ref()?;
+        let mut argv = command.argv.clone();
+        // The manager put its own interpreter there.
+        if let (Some(first), Some(python @ ("python" | "python3"))) =
+            (argv.first_mut(), command.display.split(' ').next())
+        {
+            python.clone_into(first);
+        }
+        Some(ProofDraft {
+            path: step.path,
+            argv,
+            stdin: step.stdin.clone(),
+            exit_code: step.expect.exit_code.unwrap_or(0),
+            stdout_contains: step.expect.stdout_contains.clone(),
+        })
+    };
+    let file = DesignFile {
+        form: bp.form,
+        skeleton: bp
+            .skeleton
+            .iter()
+            .map(|s| SkeletonDraft {
+                path: s.path.clone(),
+                kind: s.kind,
+                purpose: s.purpose.text.clone(),
+            })
+            .collect(),
+        zones: (bp.contracts.work.zones.iter())
+            .map(|z| ZoneDraft {
+                id: z.zone_id.clone(),
+                name: z.name.text.clone(),
+                paths: z.owns_paths.clone(),
+            })
+            .collect(),
+        milestones: (bp.contracts.work.milestones.iter())
+            .map(|m| MilestoneDraft {
+                milestone: m.milestone,
+                goal: m.goal.text.clone(),
+                proofs: m.proofs.iter().filter_map(proof).collect(),
+            })
+            .collect(),
+    };
+    let toml = toml::to_string_pretty(&file).map_err(|_| Malformed("the design has no TOML"))?;
+    let line = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut markdown = format!("# {}\n", line(&bp.summary.headline.text));
+    for s in &bp.summary.sections {
+        markdown.push_str(&format!("\n## {}\n\n", line(&s.title.text)));
+        for l in s.body.text.lines() {
+            // A heading inside the text would read as a section of its own.
+            if l.starts_with("# ") || l.starts_with("## ") {
+                markdown.push_str("##");
+            }
+            markdown.push_str(l);
+            markdown.push('\n');
+        }
+    }
+    Ok((toml, markdown))
+}
+
+/// The headline and the sections of the markdown.
+fn words(markdown: &str) -> Result<(String, Vec<SectionDraft>), Malformed> {
+    let mut headline = None;
+    let mut sections: Vec<SectionDraft> = Vec::new();
+    for line in markdown.lines() {
+        if let Some(title) = line.strip_prefix("## ") {
+            sections.push(SectionDraft {
+                title: title.to_owned(),
+                body: String::new(),
+            });
+        } else if let Some(title) = line.strip_prefix("# ") {
+            if headline.replace(title.to_owned()).is_some() {
+                return Err(Malformed("the markdown has two headlines"));
+            }
+        } else if let Some(section) = sections.last_mut() {
+            section.body.push_str(line);
+            section.body.push('\n');
+        } else if !line.trim().is_empty() {
+            return Err(Malformed("the markdown has text outside a section"));
+        }
+    }
+    let headline = headline.ok_or(Malformed("the markdown has no headline"))?;
+    Ok((headline, sections))
+}
+
+/// The design of the two files a person edited, or what is wrong with them. An unknown key or
+/// a wrong value is refused with its line (§25.2).
+pub(super) fn edited(
+    toml: &str,
+    markdown: &str,
+    base: &Base<'_>,
+) -> Result<Blueprint, Vec<Violation>> {
+    let refused = |place: String, code: &str| {
+        vec![Violation {
+            field_path: place,
+            code: code.to_owned(),
+            message: MessageRef {
+                key: MessageKey::ViolationIntake,
+                args: BTreeMap::from([("code".to_owned(), Scalar::Str(code.to_owned()))]),
+                text_args: BTreeMap::new(),
+            },
+        }]
+    };
+    let file: DesignFile = toml::from_str(toml).map_err(|e| {
+        let at = e.span().map_or(0, |s| s.start.min(toml.len()));
+        let line = toml.as_bytes()[..at]
+            .iter()
+            .filter(|b| **b == b'\n')
+            .count()
+            + 1;
+        refused(format!("toml:{line}"), &format!("toml_line_{line}"))
+    })?;
+    let slug = |why: Malformed| why.0.replace(' ', "_");
+    let (headline, sections) =
+        words(markdown).map_err(|why| refused("markdown".to_owned(), &slug(why)))?;
+    let draft = BlueprintDraft {
+        form: file.form,
+        headline,
+        sections,
+        zones: file.zones,
+        skeleton: file.skeleton,
+        milestones: file.milestones,
+    };
+    assemble(&draft, base, TextOrigin::Human).map_err(|why| refused("toml".to_owned(), &slug(why)))
 }
 
 /// A command the person can see the product work with. The interpreter is the manager's, and

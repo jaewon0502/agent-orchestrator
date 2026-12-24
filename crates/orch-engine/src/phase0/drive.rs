@@ -21,6 +21,8 @@ use crate::redact::redact;
 
 /// How long screens 1 and 3 count down before the engine goes on (§24.3, §25.4).
 pub(crate) const COUNTDOWN_S: f64 = 20.0;
+/// Answers of one step the engine refuses before it stops asking (§25.1, §25.2: a second one).
+pub(crate) const DRAFT_TRIES: u32 = 2;
 /// Longest request a person may write to have a design or a plan made again.
 const ASK_MAX: usize = 2_000;
 
@@ -167,12 +169,32 @@ pub(crate) fn revised_design(conn: &Connection, goal_id: &str) -> Result<Option<
     Ok(read::kv_get(conn, &revised_key(goal_id))?.and_then(|v| v.as_i64()))
 }
 
+/// Remember that a person changed the design from `version` on, once.
+pub(crate) fn mark_revised(
+    tx: &Transaction<'_>,
+    goal_id: &str,
+    version: i64,
+    now: f64,
+) -> Result<(), StoreError> {
+    let key = revised_key(goal_id);
+    if read::kv_get(tx, &key)?.is_none() {
+        kv_set(tx, &key, &version.into(), now)?;
+    }
+    Ok(())
+}
+
+/// Whether the model failed to give the design asked for last, so that the one on the screen
+/// is an older one or the engine's plain one (§25.2).
+pub(crate) fn design_failed(drive: &Drive) -> bool {
+    drive.step == Step::Blueprint && drive.tries >= DRAFT_TRIES && drive.ask.is_none()
+}
+
 /// `blueprint_revise`: have the design made again with `text` (§25.2). The version on the
-/// screen stays until the next one is ready.
+/// screen stays until the next one is ready. Without a text a failed design is tried again.
 ///
 /// # Errors
-/// Returns [`SessionError`] on an empty text, another phase, or a blueprint other than
-/// `expect`.
+/// Returns [`SessionError`] on an empty text for a design that did not fail, another phase, or
+/// a blueprint other than `expect`.
 pub(crate) fn revise_blueprint(
     conn: &mut Connection,
     goal_id: &str,
@@ -180,7 +202,10 @@ pub(crate) fn revise_blueprint(
     text: &str,
     now: f64,
 ) -> Result<(), SessionError> {
-    let ask = asked(text)?.ok_or(SessionError::Invalid("the request is empty"))?;
+    let request = asked(text)?;
+    if request.is_none() && !design_failed(&load(conn, goal_id, Step::Blueprint)?) {
+        return Err(SessionError::Invalid("the request is empty"));
+    }
     if let Some(expect) = expect {
         let latest = load_blueprint(conn, goal_id, None).map_err(|e| match e {
             BlueprintError::Invalid(m) => SessionError::Invalid(m),
@@ -192,19 +217,15 @@ pub(crate) fn revise_blueprint(
     }
     orch_store::write(conn, |tx| {
         in_phase(tx, goal_id, &["blueprint"])?;
-        // The next version starts a countdown of its own, unless the person stopped this one:
-        // then every version waits for them (`blueprint_hold`).
-        if v4::get_phase0_session(tx, goal_id)?.is_some_and(|r| r.countdown_deadline.is_some()) {
-            countdown_in(tx, goal_id, None)?;
-        }
-        let key = revised_key(goal_id);
-        if read::kv_get(tx, &key)?.is_none()
+        countdown_in(tx, goal_id, None, now)?;
+        if request.is_some()
             && let Some(shown) = v4::latest_blueprint(tx, goal_id)?
         {
-            kv_set(tx, &key, &shown.version.into(), now)?;
+            mark_revised(tx, goal_id, shown.version, now)?;
         }
+        let again = "The last answers could not be read. Write the whole design again.";
         let drive = Drive {
-            ask: Some(ask),
+            ask: Some(request.unwrap_or_else(|| again.to_owned())),
             ..Drive::new(Step::Blueprint)
         };
         save(tx, goal_id, &drive, now)
@@ -318,6 +339,35 @@ fn back() -> ActionSpec {
         "2",
         MessageKey::ActionPrepareBackToBlueprintLabel,
     )
+}
+
+/// What a person can do about a design that failed (§25.2): have it made again, write it from
+/// the plain one, or give the goal up. A [`FailureMenu`] has no name for it yet.
+pub(crate) fn design_actions() -> Vec<ActionSpec> {
+    vec![
+        ActionSpec {
+            params: vec![text_param("text", false, Some(ASK_MAX as i64))],
+            ..item(
+                ActionKind::BlueprintRevise,
+                "1",
+                MessageKey::ActionBlueprintReviseLabel,
+            )
+        },
+        item(
+            ActionKind::BlueprintExport,
+            "2",
+            MessageKey::ActionBlueprintExportLabel,
+        ),
+        ActionSpec {
+            needs_confirm: true,
+            destructive: true,
+            ..item(
+                ActionKind::BlueprintCancel,
+                "3",
+                MessageKey::ActionBlueprintCancelLabel,
+            )
+        },
+    ]
 }
 
 /// Screen 2's recovery menu (§25.3).

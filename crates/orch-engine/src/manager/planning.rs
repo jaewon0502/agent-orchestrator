@@ -41,7 +41,7 @@ use crate::phase0::blueprint::{
     BlueprintError, ConfirmBlueprintOutcome, confirm_blueprint, load_blueprint, save_blueprint,
     validate_blueprint,
 };
-use crate::phase0::drive::{self, COUNTDOWN_S, Drive, RouteGap, RouteWait, Step};
+use crate::phase0::drive::{self, COUNTDOWN_S, DRAFT_TRIES, Drive, RouteGap, RouteWait, Step};
 use crate::phase0::folder::FolderGuard;
 use crate::phase0::gate;
 use crate::phase0::proof::{ProofSelector, load_bundle};
@@ -51,8 +51,6 @@ use crate::router::{Offering, same_model};
 use crate::state::StatePaths;
 use crate::uxview::EngineFacts;
 
-/// Answers of one step the engine refuses before it stops asking (§25.1, §25.2: a second one).
-const DRAFT_TRIES: u32 = 2;
 /// Card files the engine refuses before a person is asked (§25.4).
 const PLAN_ROUNDS: u32 = 3;
 const CALL_TIMEOUT: Duration = Duration::from_secs(20 * 60);
@@ -943,14 +941,24 @@ fn take_blueprint(
         Err(why) if !last_try => {
             return note(conn, &s.goal_id, state, malformed(&why), now);
         }
-        Err(_) => return stand_in(conn, goal, &base),
+        Err(_) => {
+            // The screen needs a design to act on. A person changes the one they have, or the
+            // engine's plain one, from the row that says so; Auto does not confirm it (`tries`).
+            if goal.blueprint.is_none() {
+                let plain = draft::plain_blueprint(&s.input_text.text, &base)
+                    .map_err(|_| Error::Invalid("cannot assemble a plain design"))?;
+                save_blueprint(conn, &plain).map_err(unreadable)?;
+            }
+            let given_up = Drive {
+                tries: DRAFT_TRIES,
+                ..Drive::new(Step::Blueprint)
+            };
+            orch_store::write(conn, |tx| drive::save(tx, &s.goal_id, &given_up, now))?;
+            return Ok(());
+        }
     };
     if let Some(last) = &goal.blueprint {
-        // What the person set on screen 1 is not the model's to change.
-        next.contracts.work.landing = last.contracts.work.landing.clone();
-        next.contracts.work.limits = last.contracts.work.limits.clone();
-        next.guardrails.clone_from(&last.guardrails);
-        next.arena.clone_from(&last.arena);
+        keep_choices(&mut next, last);
     }
     let violations = validate_blueprint(&next);
     if !violations.is_empty() && !last_try {
@@ -960,6 +968,14 @@ fn take_blueprint(
     // A design that still breaks a rule is shown with it, and cannot be confirmed.
     save_blueprint(conn, &next).map_err(unreadable)?;
     forget(conn, &s.goal_id)
+}
+
+/// What the person set on screen 1 with a key of its own is no draft's to change.
+fn keep_choices(next: &mut Blueprint, last: &Blueprint) {
+    next.contracts.work.landing = last.contracts.work.landing.clone();
+    next.contracts.work.limits = last.contracts.work.limits.clone();
+    next.guardrails.clone_from(&last.guardrails);
+    next.arena.clone_from(&last.arena);
 }
 
 fn take_cards(
@@ -1405,6 +1421,55 @@ fn launch_in_time(conn: &mut Connection, cx: &Context<'_>, goal: &Goal, now: f64
             Ok(true)
         }
     }
+}
+
+/// `blueprint_export`: the version on screen 1 as the two files the editor opens (§25.2).
+pub(crate) fn export_design(bp: &Blueprint) -> Result<(String, String)> {
+    draft::export(bp).map_err(|why| Error::Invalid(why.0))
+}
+
+/// `blueprint_replace`: the edited files as the next version (§25.2). `None` when `base` is
+/// not the version on the screen. Files that cannot be read change nothing and give what is
+/// wrong; a design that breaks a rule is saved and shown with it, as the model's is.
+pub(crate) fn replace_design(
+    conn: &mut Connection,
+    goal_id: &str,
+    base: i64,
+    toml: &str,
+    markdown: &str,
+    now: f64,
+) -> Result<Option<std::result::Result<Blueprint, Vec<Violation>>>> {
+    let goal = load(conn, goal_id)?.ok_or(Error::Invalid("no such goal"))?;
+    let Some(last) = goal.blueprint.filter(|b| b.version == base) else {
+        return Ok(None);
+    };
+    let checks = &last.contracts.verification.checks;
+    let python = checks.iter().find_map(|c| match c {
+        orch_contract::Check::SmokeCliCheck(c) => c.command.argv.first(),
+        _ => None,
+    });
+    let base = draft::Base {
+        goal_id,
+        version: last.version + 1,
+        approval_mode: last.approval_mode,
+        playbook: last.playbook,
+        playbook_reason: last.playbook_reason.clone(),
+        playbook_auto: last.playbook_auto,
+        python: Path::new(python.ok_or(Error::Invalid("the design has no check"))?),
+        now,
+    };
+    let mut next = match draft::edited(toml, markdown, &base) {
+        Ok(next) => next,
+        Err(violations) => return Ok(Some(Err(violations))),
+    };
+    keep_choices(&mut next, &last);
+    let saved = save_blueprint(conn, &next).map_err(unreadable)?;
+    // The person's design takes the place of one still being made.
+    orch_store::write(conn, |tx| {
+        drive::mark_revised(tx, goal_id, last.version, now)?;
+        drive::clear(tx, goal_id)
+    })?;
+    Ok(Some(Ok(saved)))
 }
 
 /// `launch_replace_cards`: the person's own card file in place of the plan (§25.4). Gives what

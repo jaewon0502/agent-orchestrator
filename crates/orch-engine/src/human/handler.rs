@@ -40,7 +40,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use orch_contract::ids::{Kind, parse_canonical_id, parse_id};
 use orch_contract::{
     ActionParams, ActionRequest, ActionResponse, ActionResult, ActionStatus, AnswerChoice,
-    ApprovalMode, AttachmentIn, Banner, BlueprintRef, Briefing, CliDetect, ConfirmState,
+    ApprovalMode, AttachmentIn, Banner, Blueprint, BlueprintRef, Briefing, CliDetect, ConfirmState,
     DetectReport, DisplayText, DockerDetect, DoctorReport, FolderInfo, FolderKind, JudgeDiversity,
     LandingStateKind, LandingTarget, LeaseState, Locale, MessageKey, MessageRef, Milestone,
     PersonalSkill, PlanPreview, PlaybookKind, RoleRouteView, RouteOption, RunMode, Scalar,
@@ -1058,8 +1058,11 @@ impl Board {
             return Ok(lock(&self.gate).finish(req, response));
         }
         if matches!(req.params, ActionParams::BlueprintCancel {})
-            && let Err(response) = blueprint_cancel_preflight(conn, req)
-                .map_err(|()| WireError::new(ErrorCode::Internal))?
+            && let Err(response) = match self.recovery_row(req) {
+                Ok(plain) => blueprint_cancel_preflight(conn, plain.as_ref().unwrap_or(req))
+                    .map_err(|()| WireError::new(ErrorCode::Internal))?,
+                Err(refused) => Err(*refused),
+            }
         {
             let _ = self.publish(conn, facts, now);
             return Ok(lock(&self.gate).finish(req, response));
@@ -1206,6 +1209,8 @@ impl Board {
             | ActionParams::BlueprintConfirm {}
             | ActionParams::BlueprintSetPlaybook { .. }
             | ActionParams::BlueprintRevise { .. }
+            | ActionParams::BlueprintExport {}
+            | ActionParams::BlueprintReplace { .. }
             | ActionParams::BlueprintCancel {}
             | ActionParams::BlueprintHold { .. }
             | ActionParams::PrepareRetry {}
@@ -1341,7 +1346,10 @@ impl Board {
     ) -> Result<Option<ActionRequest>, Box<ActionResponse>> {
         if !matches!(
             req.params,
-            ActionParams::PrepareFixAuto {}
+            ActionParams::BlueprintRevise { .. }
+                | ActionParams::BlueprintExport {}
+                | ActionParams::BlueprintCancel {}
+                | ActionParams::PrepareFixAuto {}
                 | ActionParams::PrepareRetry {}
                 | ActionParams::PrepareBackToBlueprint {}
                 | ActionParams::PrepareCancel {}
@@ -1443,6 +1451,17 @@ impl Board {
             ActionParams::BlueprintRevise { text } => {
                 Some(blueprint_revise_action(conn, req, text, now))
             }
+            ActionParams::BlueprintExport {} => Some(blueprint_export_action(conn, req)),
+            ActionParams::BlueprintReplace {
+                base_version,
+                toml,
+                markdown,
+            } => Some(blueprint_replace_action(
+                conn,
+                req,
+                (*base_version, toml, markdown),
+                now,
+            )),
             ActionParams::BlueprintCancel {} => Some(blueprint_cancel_action(conn, req, now)),
             ActionParams::PrepareFixAuto {} => Some(phase0_step_action(
                 conn,
@@ -3968,6 +3987,73 @@ fn blueprint_revise_action(
     match drive::revise_blueprint(conn, &goal_id, expect, text, now) {
         Ok(()) => Ok(done_with_goal_effect(req, goal_id)),
         Err(err) => map_session_error(req, err),
+    }
+}
+
+/// The design on screen 1, if it is the one the request names.
+fn shown_blueprint(
+    conn: &Connection,
+    req: &ActionRequest,
+) -> Result<Result<Blueprint, ActionResponse>, ()> {
+    let goal_id = match resolve_phase0_goal(conn, req, &["blueprint"], true)? {
+        Ok(gid) => gid,
+        Err(resp) => return Ok(Err(resp)),
+    };
+    let latest = match load_blueprint(conn, &goal_id, None) {
+        Ok(bp) => bp,
+        Err(err) => return map_blueprint_error(req, err).map(Err),
+    };
+    let Some(shown) = latest else {
+        return Ok(Err(not_found_response(req)));
+    };
+    let named = req.expect.blueprint.as_ref();
+    if named.is_some_and(|e| e.version != shown.version || e.hash != shown.hash) {
+        return Ok(Err(crate::control::stale(req.request_id.clone())));
+    }
+    Ok(Ok(shown))
+}
+
+/// `blueprint_export`: the design as the files the editor opens (§25.2).
+fn blueprint_export_action(conn: &Connection, req: &ActionRequest) -> Result<ActionResponse, ()> {
+    let shown = match shown_blueprint(conn, req)? {
+        Ok(bp) => bp,
+        Err(resp) => return Ok(resp),
+    };
+    let (toml, markdown) = crate::manager::planning::export_design(&shown).map_err(drop)?;
+    Ok(ActionResponse {
+        result: Some(ActionResult::BlueprintExport {
+            version: shown.version,
+            toml,
+            markdown,
+        }),
+        ..done_with_goal_effect(req, shown.goal_id)
+    })
+}
+
+/// `blueprint_replace`: the edited files as the next version (§25.2).
+fn blueprint_replace_action(
+    conn: &mut Connection,
+    req: &ActionRequest,
+    (base, toml, markdown): (i64, &str, &str),
+    now: f64,
+) -> Result<ActionResponse, ()> {
+    let shown = match shown_blueprint(conn, req)? {
+        Ok(bp) => bp,
+        Err(resp) => return Ok(resp),
+    };
+    let id = shown.goal_id;
+    match crate::manager::planning::replace_design(conn, &id, base, toml, markdown, now) {
+        Ok(None) => Ok(crate::control::stale(req.request_id.clone())),
+        Ok(Some(Err(violations))) => Ok(violations_response(req, violations)),
+        // A saved design that breaks a rule shows it on screen 1 and cannot be confirmed.
+        Ok(Some(Ok(saved))) => Ok(ActionResponse {
+            result: (!saved.violations.is_empty()).then_some(ActionResult::Violations {
+                violations: saved.violations,
+            }),
+            ..done_with_goal_effect(req, id)
+        }),
+        Err(crate::manager::engine::Error::Invalid(_)) => Ok(bad_request_response(req)),
+        Err(_) => Err(()),
     }
 }
 
