@@ -22,7 +22,9 @@ use orch_store::{Connection, StoreError};
 
 use super::diff::{Unsent, diff};
 use super::signals::{self, Marks};
-use super::{EngineFacts, SnapshotError, TodoVersions, day_start, explained};
+use super::snapshot::explained_since;
+use super::{EngineFacts, SnapshotError, TodoVersions, day_start};
+use crate::estimate::GoesOn;
 use crate::manager::stall;
 
 /// §27.6: the events the engine keeps for a screen catching up; one further behind resyncs.
@@ -88,6 +90,8 @@ pub struct Feed {
     /// What the signals told of last.
     marks: Marks,
     quota_deadline: Option<QuotaDeadline>,
+    /// Since when the cards and goals that go on do so.
+    goes_on: GoesOn,
     /// When a card's reason changes with nothing written ([`stall::next_retry`]).
     retry_deadline: Option<f64>,
     last_checked_at: f64,
@@ -125,7 +129,12 @@ impl Feed {
     /// # Errors
     /// A database failure or [`SnapshotError::TooLarge`].
     pub fn start(conn: &Connection, facts: &EngineFacts, now: f64) -> Result<Self, SnapshotError> {
-        Self::start_with(conn, facts, now, explained)
+        let mut goes_on = GoesOn::new();
+        let mut feed = Self::start_with(conn, facts, now, |conn, facts, now, versions| {
+            explained_since(conn, facts, now, versions, &mut goes_on)
+        })?;
+        feed.goes_on = goes_on;
+        Ok(feed)
     }
 
     fn start_with(
@@ -158,6 +167,7 @@ impl Feed {
             seen,
             marks,
             quota_deadline,
+            goes_on: GoesOn::new(),
             retry_deadline,
             last_checked_at: now,
             live_banners: Vec::new(),
@@ -216,7 +226,8 @@ impl Feed {
         let marks = Marks::read(conn)?;
         let mut facts_seq = facts.clone();
         facts_seq.seq = self.current.seq;
-        let mut next = explained(conn, &facts_seq, now, &mut self.versions)?;
+        let (versions, goes_on) = (&mut self.versions, &mut self.goes_on);
+        let mut next = explained_since(conn, &facts_seq, now, versions, goes_on)?;
         self.live_banners
             .retain(|b| b.expires_at.is_none_or(|t| t > now));
         for banner in &self.live_banners {

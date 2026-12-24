@@ -85,15 +85,12 @@ struct Last {
     model: Option<String>,
     kind: String,
     size: Option<String>,
-    /// The attempts before it.
-    earlier: i64,
 }
 
 impl Last {
     fn of(conn: &Connection, card_id: &str) -> Result<Option<Self>, StoreError> {
         let mut stmt = conn.prepare_cached(
-            "SELECT a.started_at, a.ended_at, o.model, c.kind, json_extract(c.spec, '$.size_planned'), \
-                 (SELECT COUNT(*) FROM attempts b WHERE b.card_id = a.card_id) - 1 \
+            "SELECT a.started_at, a.ended_at, o.model, c.kind, json_extract(c.spec, '$.size_planned') \
              FROM attempts a JOIN cards c ON c.id = a.card_id \
              LEFT JOIN offerings o ON o.id = a.offering_id \
              WHERE a.card_id = ?1 ORDER BY a.started_at DESC, a.rowid DESC LIMIT 1",
@@ -108,7 +105,6 @@ impl Last {
             model: r.get(2)?,
             kind: r.get(3)?,
             size: r.get(4)?,
-            earlier: r.get(5)?,
         }))
     }
 
@@ -133,10 +129,17 @@ pub(crate) fn record_card(conn: &mut Connection, card_id: &str, now: f64) {
     }
 }
 
-/// What is left of a card whose worker runs, or that is in review.
+/// Since when each card and each goal goes on without a stop, by its id: one that waited for a
+/// person, an account or other work did nothing meanwhile. The manager that runs keeps it, so
+/// the time it was not there counts as a wait too.
+pub(crate) type GoesOn = HashMap<String, f64>;
+
+/// What is left of a card whose worker runs, or that is in review and goes on since `goes_on`.
+/// Only its last attempt is measured, so the ones before it never made it late.
 pub(crate) fn card_left(
     conn: &Connection,
     card_id: &str,
+    goes_on: f64,
     now: f64,
 ) -> Result<Option<EtaEstimate>, StoreError> {
     let Some(last) = Last::of(conn, card_id)? else {
@@ -150,39 +153,63 @@ pub(crate) fn card_left(
             let whole = range(conn, &to_end, model, size)?;
             (last.kind.as_str(), last.started_at, whole)
         }
-        Some(ended_at) => ("review", ended_at, range(conn, &review, None, size)?),
+        Some(ended_at) => {
+            let whole = range(conn, &review, None, size)?;
+            ("review", ended_at.max(goes_on), whole)
+        }
     };
-    Ok(whole.and_then(|whole| whole.left(stage, now - since, last.earlier)))
+    let elapsed = whole_minutes(now - since);
+    Ok(whole.and_then(|whole| whole.left(stage, elapsed, elapsed, 0)))
 }
 
-/// What is left of each goal that runs, by goal: the whole of as many cards, less the time
-/// since its launch. One that was done before and runs again after an undo is left out, as it is
-/// in [`record_goal`].
+/// What is left of each goal of `goes_on` that runs, by goal: as many cards as are not done
+/// yet, less the time since the last one was done or since the goal goes on. One that was done
+/// before and runs again after an undo is left out, as it is in [`record_goal`].
 pub(crate) fn goals_left(
     conn: &Connection,
+    goes_on: &GoesOn,
     now: f64,
 ) -> Result<HashMap<String, EtaEstimate>, StoreError> {
     let mut left = HashMap::new();
     let Some(card) = range(conn, GOAL_CARD, None, None)? else {
         return Ok(left);
     };
+    // A test card is done with its pin.
     let mut stmt = conn.prepare(
-        "SELECT g.id, MIN(c.created_at), COUNT(*), \
-             SUM(MAX((SELECT COUNT(*) FROM attempts a WHERE a.card_id = c.id) - 1, 0)) \
+        "SELECT g.id, MIN(c.created_at), SUM(c.state NOT IN ('merged', 'pinned')), \
+             MAX(CASE WHEN c.state IN ('merged', 'pinned') THEN c.updated_at END) \
          FROM goals g JOIN cards c ON c.goal_id = g.id \
          WHERE g.phase = 'running' AND c.state != 'cancelled' AND NOT EXISTS ( \
              SELECT 1 FROM briefings b WHERE b.goal_id = g.id AND b.scope = 'goal_done') \
          GROUP BY g.id",
     )?;
+    let mut again = conn.prepare(
+        "SELECT COUNT(*) FROM attempts a JOIN cards c ON c.id = a.card_id \
+         WHERE c.goal_id = ?1 AND a.started_at > ?2 AND EXISTS ( \
+             SELECT 1 FROM attempts b WHERE b.card_id = a.card_id AND b.started_at < a.started_at)",
+    )?;
     let mut rows = stmt.query([])?;
     while let Some(r) = rows.next()? {
-        let launched: f64 = r.get(1)?;
-        let whole = card.times(r.get(2)?);
-        if let Some(eta) = whole.left("run", now - launched, r.get(3)?) {
-            left.insert(r.get(0)?, eta);
+        let (goal_id, launched, open): (String, f64, f64) = (r.get(0)?, r.get(1)?, r.get(2)?);
+        let Some(&since) = goes_on.get(&goal_id).filter(|_| open > 0.0) else {
+            continue;
+        };
+        let since = r
+            .get::<_, Option<f64>>(3)?
+            .map_or(since, |at| since.max(at));
+        let elapsed = whole_minutes(now - launched);
+        let worked = (launched + elapsed - since).max(0.0);
+        let retries = again.query_row((&goal_id, since), |r| r.get(0))?;
+        if let Some(eta) = card.times(open).left("run", elapsed, worked, retries) {
+            left.insert(goal_id, eta);
         }
     }
     Ok(left)
+}
+
+/// Seconds in whole minutes, since each change of an estimate goes to every screen.
+fn whole_minutes(seconds: f64) -> f64 {
+    (seconds / 60.0).floor().max(0.0) * 60.0
 }
 
 /// How long the step `run` before a launch takes from its start to its end.
@@ -291,15 +318,14 @@ impl Range {
         }
     }
 
-    /// What is left of it `elapsed` seconds in. It counts whole minutes, since each change goes
-    /// to every screen. Past its end there is no range: only `retries`, when they are why.
-    fn left(&self, stage: &str, elapsed: f64, retries: i64) -> Option<EtaEstimate> {
-        let elapsed = (elapsed / 60.0).floor().max(0.0) * 60.0;
-        let late = self.max <= elapsed;
+    /// What is left of it after `worked` seconds, `elapsed` seconds after its start. Past its end
+    /// there is no range: only `retries`, when they are why.
+    fn left(&self, stage: &str, elapsed: f64, worked: f64, retries: i64) -> Option<EtaEstimate> {
+        let late = self.max <= worked;
         if late && retries == 0 {
             return None;
         }
-        let rest = |end: f64| (!late).then(|| (end - elapsed).max(0.0) as u64);
+        let rest = |end: f64| (!late).then(|| (end - worked).max(0.0) as u64);
         let retrying = || {
             message(
                 MessageKey::EtaOverrunRetrying,

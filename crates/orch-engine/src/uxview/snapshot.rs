@@ -25,7 +25,7 @@ use super::{
 };
 use crate::activity::MAX_OBJECT_BYTES;
 use crate::control::PAUSE_KV_KEY;
-use crate::estimate;
+use crate::estimate::{self, GoesOn};
 use crate::hold_actions::workspace_refusal;
 use crate::human::wire::MAX_MESSAGE_BYTES;
 use crate::manager::codec::enum_text;
@@ -880,6 +880,17 @@ pub fn explained(
     now: f64,
     versions: &mut TodoVersions,
 ) -> Result<Snapshot, SnapshotError> {
+    explained_since(conn, facts, now, versions, &mut GoesOn::new())
+}
+
+/// [`explained`], which keeps in `since` what goes on between the calls of one manager run.
+pub(super) fn explained_since(
+    conn: &Connection,
+    facts: &EngineFacts,
+    now: f64,
+    versions: &mut TodoVersions,
+    since: &mut GoesOn,
+) -> Result<Snapshot, SnapshotError> {
     let stalls = stall::stalls(conn, now)?;
     let mut snap = with_stalls(conn, facts, now, &stalls)?;
     let routes = Routes::load(conn)?;
@@ -893,25 +904,24 @@ pub fn explained(
     }
     let mut milestones = milestones(conn)?;
     let mut goal_stages = stage::goals(conn, &facts.underway)?;
-    let mut left = estimate::goals_left(conn, now)?;
     // No estimate of a wait for a person, for an account or for other work.
-    let goes_on = |card: &CardRow| {
+    let mut moving: BTreeSet<&str> = BTreeSet::new();
+    for card in &snap.cards {
         let stalled = stalls.get(&card.card_id);
-        stalled.is_some_and(|stalled| stalled.why.goes_on(false))
-    };
-    let mut moving: BTreeSet<&str> = snap
-        .cards
-        .iter()
-        .filter(|c| goes_on(c))
-        .map(|c| c.goal_id.as_str())
-        .collect();
+        if stalled.is_some_and(|stalled| stalled.why.goes_on(false)) {
+            moving.extend([card.card_id.as_str(), card.goal_id.as_str()]);
+        }
+    }
     moving.extend(facts.underway.proofs.iter().map(|run| run.goal_id.as_str()));
+    since.retain(|id, _| moving.contains(id.as_str()));
+    for id in moving {
+        since.entry(id.to_owned()).or_insert(now);
+    }
+    let mut left = estimate::goals_left(conn, since, now)?;
     for goal in &mut snap.goals {
         goal.milestones = milestones.remove(&goal.goal_id).unwrap_or_default();
         goal.stage = goal_stages.remove(&goal.goal_id);
-        goal.eta = left
-            .remove(&goal.goal_id)
-            .filter(|_| moving.contains(goal.goal_id.as_str()));
+        goal.eta = left.remove(&goal.goal_id);
     }
     for session in &mut snap.phase0 {
         let run = facts
@@ -943,8 +953,8 @@ pub fn explained(
                 | CardState::Queued
                 | CardState::Merging
         );
-        if works && stalled.why.goes_on(false) {
-            card.eta = estimate::card_left(conn, &card.card_id, now)?;
+        if let Some(&since) = since.get(&card.card_id).filter(|_| works) {
+            card.eta = estimate::card_left(conn, &card.card_id, since, now)?;
         }
         let step = match stalled.why {
             Stall::Next | Stall::WaitingEnv => stage::step(conn, card, &facts.underway)?,

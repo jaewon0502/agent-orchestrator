@@ -966,7 +966,8 @@ fn what_is_left_is_told_from_the_records_and_moves_once_a_minute() {
     records(&mut db, "goal_card", None, 5);
     records(&mut db, "chore_to_end", Some("small"), 5);
     step(&db, &mut feed, NOW);
-    let goal = Some((60, 540, 940));
+    // Two cards, of which the manager saw no work yet; the attempt began before it did.
+    let goal = Some((60, 600, 1000));
     assert_eq!(left(&feed), (goal, Some((60, 240, 440))));
     assert_eq!(feed.snapshot().cards[1].eta, None, "it did not begin");
 
@@ -978,7 +979,7 @@ fn what_is_left_is_told_from_the_records_and_moves_once_a_minute() {
     // With nothing written it goes on all the same.
     assert!(step(&db, &mut feed, NOW + 40.0).is_empty());
     step(&db, &mut feed, NOW + 70.0);
-    assert_eq!(left(&feed), (Some((120, 480, 880)), Some((120, 180, 380))));
+    assert_eq!(left(&feed), (Some((120, 570, 970)), Some((120, 180, 380))));
 
     // In review the time since the end of the attempt counts.
     records(&mut db, "chore_review", Some("small"), 5);
@@ -998,6 +999,15 @@ fn what_is_left_is_told_from_the_records_and_moves_once_a_minute() {
     assert_eq!(feed.snapshot().goals[0].eta, None);
     db.attempt("A00000", "C00001", 10.0, Some(20.0));
     step(&db, &mut feed, NOW + 2001.0);
+    assert_eq!(feed.snapshot().goals[0].eta, None, "tried before all that");
+    state(&db, "C00001", "running");
+    db.attempt("A00002", "C00001", NOW + 80.0, None);
+    step(&db, &mut feed, NOW + 2002.0);
+    assert_eq!(
+        feed.snapshot().cards[0].eta,
+        None,
+        "an attempt is not late because of the ones before it"
+    );
     let late = feed.snapshot().goals[0].eta.clone().expect("a reason");
     assert_eq!((late.min_s, late.max_s), (None, None));
     let why = late.overrun_reason.expect("why");
@@ -1011,6 +1021,73 @@ fn what_is_left_is_told_from_the_records_and_moves_once_a_minute() {
     );
     step(&db, &mut feed, NOW + 2003.0);
     assert_eq!(feed.snapshot().goals[0].eta, None);
+}
+
+/// §26.13: the time a goal waited is no work of it, and what is done is not left.
+#[test]
+fn a_wait_and_the_cards_that_are_done_are_not_in_what_is_left_of_a_goal() {
+    let mut db = db();
+    db.goal("G00001", "active", "Goal");
+    set(&db, "UPDATE goals SET phase = 'running'");
+    let chore = CardSpec::new("chore", CardKind::Chore, "t", "g");
+    for (id, at) in [
+        ("C00001", "ready"),
+        ("C00002", "ready"),
+        ("C00003", "waiting"),
+    ] {
+        db.card(id, "G00001", at, None, NOW);
+        spec(&db, id, &chore);
+    }
+    db.conn
+        .execute("UPDATE cards SET created_at = ?", [NOW])
+        .expect("launched");
+    orch_store::write(&mut db.conn, |tx| {
+        for took in [600.0; 5] {
+            orch_store::v4::record_duration_stat(tx, "goal_card", None, None, took, 1.0)?;
+            let small = Some("small");
+            orch_store::v4::record_duration_stat(tx, "chore_review", None, small, took, 1.0)?;
+        }
+        Ok(())
+    })
+    .expect("records");
+    let left = |feed: &Feed| {
+        let eta = feed.snapshot().goals[0].eta.clone()?;
+        Some((eta.elapsed_s, eta.max_s))
+    };
+    let mut feed = start(&db);
+    step(&db, &mut feed, NOW + 300.0);
+    assert_eq!(left(&feed), Some((300, Some(1500))));
+
+    // The person pauses for a night, with the first card in review.
+    db.attempt("A00001", "C00001", NOW, Some(NOW + 300.0));
+    state(&db, "C00001", "judging");
+    let pause = |value: &str| {
+        let sql = format!("INSERT OR REPLACE INTO kv VALUES ('paused', '{value}', 1.0)");
+        set(&db, &sql);
+    };
+    pause(r#"{"since": 1.0}"#);
+    step(&db, &mut feed, NOW + 360.0);
+    assert_eq!(left(&feed), None);
+    pause("false");
+    step(&db, &mut feed, NOW + 36_000.0);
+    assert_eq!(left(&feed), Some((36_000, Some(1800))));
+    let card = feed.snapshot().cards[0].eta.clone().expect("in review");
+    assert_eq!((card.elapsed_s, card.max_s), (0, Some(600)));
+
+    // One card is done four minutes later.
+    db.conn
+        .execute(
+            "UPDATE cards SET state = 'merged', updated_at = ? WHERE id = 'C00001'",
+            [NOW + 36_240.0],
+        )
+        .expect("merged");
+    step(&db, &mut feed, NOW + 36_300.0);
+    assert_eq!(left(&feed), Some((36_300, Some(1140))));
+
+    // With no card left there is nothing the records of a card could tell.
+    set(&db, "UPDATE cards SET state = 'merged'");
+    step(&db, &mut feed, NOW + 36_360.0);
+    assert_eq!(left(&feed), None);
 }
 
 /// §27.6: what finished is told once, by the refresh that first sees it.
