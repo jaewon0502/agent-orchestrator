@@ -659,7 +659,7 @@ fn fact(l: Locale, title: T, value: String, color: Color, out: &mut Lines) {
     ]));
 }
 
-fn choice(l: Locale, n: usize, name: &str, what: T, out: &mut Lines) {
+pub(super) fn choice(l: Locale, n: usize, name: &str, what: T, out: &mut Lines) {
     out.push(Line::from(span(format!("  {}  {name}", n + 1), WHITE)));
     out.push(Line::from(span(format!("     {}", what.text(l)), TEXT)));
 }

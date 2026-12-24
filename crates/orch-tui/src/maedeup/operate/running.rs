@@ -6,7 +6,10 @@
 use super::{
     P, T,
     draw::{block, label, labelled},
+    events::{self, Part},
     evidence,
+    finish::choice as numbered,
+    over::Page,
     page::{Focus, Lines, Look, Module, NEWS, Request, Step, View},
     peek,
 };
@@ -18,11 +21,11 @@ use crate::{
     },
 };
 use orch_contract::{
-    ActionKind, ActionResult, ActionSpec, ActivityVerb, AttemptMode, CardRow, CardState, CauseAsk,
-    CauseAskState, ChoiceOption, DisplayText, EngineState, Expect, FailureDiagnosis, HoldBrief,
-    HoldKind, LeaseState, Locale, MessageKey, MessageRef, Milestone, Outcome, PlainMessageRef,
-    PremiseReport, PromoteStep, ProofBundle, ProofFailedRef, RouteOption, RunMode, Scalar,
-    Snapshot, TextOrigin, TodoItem, TodoKind, Urgency, ids::Kind,
+    ActionKind, ActionResult, ActionSpec, ActivityVerb, ApprovalMode, AttemptMode, CardRow,
+    CardState, CauseAsk, CauseAskState, ChoiceOption, DisplayText, EngineState, Expect,
+    FailureDiagnosis, HoldBrief, HoldKind, LeaseState, Locale, MessageKey, MessageRef, Milestone,
+    Outcome, PlainMessageRef, PremiseReport, PromoteStep, ProofBundle, ProofFailedRef, RouteOption,
+    RunMode, Scalar, Snapshot, TextOrigin, TodoItem, TodoKind, Urgency, ids::Kind,
 };
 use ratatui::{crossterm::event::KeyCode, style::Color, text::Line};
 use serde_json::{Value, json};
@@ -34,6 +37,8 @@ const HINT: &str = "hint";
 const FEEDBACK: &str = "feedback";
 /// The page of the M1 proof. Row ids have a colon, so none is equal to it.
 const PREVIEW: &str = "m1_preview";
+/// What a person does with the goal itself (§24.3).
+const MENU: &str = "goal_menu";
 
 pub(super) static PAGE: Module = Module {
     claims: |v| {
@@ -52,6 +57,7 @@ pub(super) static PAGE: Module = Module {
     rows: |v| match (evidence::opened(v), open_hold(v)) {
         (Some(page), _) => evidence::rows(v, page),
         (_, Some(row)) => report(v).map_or(0, |d| answers(v, row, d).len()),
+        _ if v.open == Some(MENU) => 0,
         _ if open_proof(v).is_some() => bundle(v).map_or(0, |b| b.artifacts.len()),
         _ => entries(v).count(),
     },
@@ -74,6 +80,7 @@ pub(super) static PAGE: Module = Module {
     keys: |v| match (evidence::opened(v), open_hold(v)) {
         (Some(page), _) => evidence::keys(page),
         (_, Some(_)) => T::KeysHold,
+        _ if v.open == Some(MENU) => T::KeysPick,
         _ if open_proof(v).is_some() => T::KeysProof,
         _ => T::KeysRunning,
     },
@@ -276,7 +283,7 @@ fn content(v: &View) -> Value {
         "found": found,
         "proof": v.json(),
         "failed": v.failed,
-        NEWS: [json!(asks), json!(answer)],
+        NEWS: [json!(asks), json!(answer), json!(v.goal.approval_mode)],
     })
 }
 
@@ -438,7 +445,7 @@ fn decidable(s: &Snapshot, item: &TodoItem) -> bool {
 
 /// Keys of the list that mean the same whichever row is selected (§26.11).
 fn page_key(key: &str) -> bool {
-    matches!(key, "p" | "f" | "q" | "!")
+    matches!(key, "p" | "f" | "g" | "e" | "q" | "!")
 }
 
 /// Two actions on one key of a row name no single action, so that key does nothing. A key of
@@ -605,12 +612,15 @@ fn by_row(v: &View, code: KeyCode) -> bool {
         let opens = matches!(code, KeyCode::Enter | KeyCode::Char('o'));
         return opens && (PAGE.rows)(v) > 0;
     }
-    !matches!(code, KeyCode::Char('p' | 'f'))
+    v.open != Some(MENU) && !matches!(code, KeyCode::Char('p' | 'f' | 'g' | 'e'))
 }
 
 fn key(v: &View, code: KeyCode) -> Step {
     if let Some(page) = evidence::opened(v) {
         return evidence::key(v, page, code);
+    }
+    if v.open == Some(MENU) {
+        return menu_key(v, code);
     }
     let Some(row) = open_hold(v) else {
         let Some(proof) = open_proof(v) else {
@@ -649,6 +659,58 @@ fn key(v: &View, code: KeyCode) -> Step {
     hold_key(v, row, d, code)
 }
 
+/// What happened to this goal.
+fn log_of_goal(v: &View) -> Step {
+    Step::Over(Page::Events(Part {
+        goal: Some(v.goal.goal_id.clone()),
+        before: Vec::new(),
+    }))
+}
+
+/// The other approval mode of the goal.
+fn other_mode(v: &View) -> ApprovalMode {
+    match v.goal.approval_mode {
+        ApprovalMode::Auto => ApprovalMode::ReviewImportant,
+        _ => ApprovalMode::Auto,
+    }
+}
+
+/// The engine asks for its own confirmation of a mode and of giving a goal up (§27.5).
+fn menu_key(v: &View, code: KeyCode) -> Step {
+    let goal_id = v.goal.goal_id.clone();
+    let params = match code {
+        KeyCode::Char('1') => P::GoalSetApprovalMode {
+            goal_id,
+            mode: other_mode(v),
+        },
+        KeyCode::Char('2') => return log_of_goal(v),
+        KeyCode::Char('3') => P::GoalCancel { goal_id },
+        _ => return Step::Nothing,
+    };
+    Step::Send(Box::new(Request::about(&v.goal.goal_id, params)))
+}
+
+fn draw_menu(v: &View, out: &mut Lines) {
+    let l = v.locale;
+    out.push(Line::from(span(T::MenuTitle.text(l), GOLD)));
+    let (mode, asks) = match other_mode(v) {
+        ApprovalMode::Auto => (T::MenuAuto, T::MenuAutoWhat),
+        _ => (T::MenuReview, T::MenuReviewWhat),
+    };
+    let cancel = word(l, MessageKey::ActionGoalCancelLabel);
+    let events = word(l, MessageKey::ViewEvents);
+    for (n, (name, what)) in [
+        (mode.text(l), asks),
+        (&events, T::MenuEventsWhat),
+        (&cancel, T::MenuCancelWhat),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        numbered(l, n, name, what, out);
+    }
+}
+
 fn list_key(v: &View, code: KeyCode) -> Step {
     // `p` is always pause and resume, whichever row is selected (§26.11).
     if code == KeyCode::Char('p') {
@@ -662,6 +724,11 @@ fn list_key(v: &View, code: KeyCode) -> Step {
             // It names the goal alone: a card that moves on must not take the text away.
             pinned: false,
         };
+    }
+    match code {
+        KeyCode::Char('g') => return Step::Open(MENU.into()),
+        KeyCode::Char('e') => return log_of_goal(v),
+        _ => {}
     }
     let Some(name) = key_name(code) else {
         return Step::Nothing;
@@ -698,6 +765,10 @@ fn list_key(v: &View, code: KeyCode) -> Step {
 }
 
 fn hold_key(v: &View, row: &TodoItem, d: &FailureDiagnosis, code: KeyCode) -> Step {
+    if code == KeyCode::Char('r') {
+        let last = d.attempts.last();
+        return last.map_or(Step::Nothing, |a| Step::Over(events::log_of(&a.attempt_id)));
+    }
     let mut all = answers(v, row, d);
     let chosen = if code == KeyCode::Enter {
         if v.row >= all.len() {
@@ -858,6 +929,10 @@ fn premise(l: Locale, p: &PremiseReport, out: &mut Lines) {
 fn draw(v: &View, out: &mut Lines) -> Focus {
     if let Some(page) = evidence::opened(v) {
         return evidence::draw(v, page, out);
+    }
+    if v.open == Some(MENU) {
+        draw_menu(v, out);
+        return None;
     }
     let Some(row) = open_hold(v) else {
         let Some(proof) = open_proof(v) else {

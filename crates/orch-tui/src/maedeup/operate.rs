@@ -12,6 +12,7 @@ mod design;
 mod doctor;
 mod draw;
 mod estimate;
+mod events;
 mod evidence;
 mod finish;
 mod home;
@@ -275,6 +276,8 @@ pub struct Operate {
     /// The open pages that belong to no goal, the shown one last.
     over: Vec<over::Over>,
     peek: Option<peek::Watched>,
+    /// When the open log of events is read again.
+    events_due: Instant,
     /// Whether a page that grows shows its newest line (§26.3).
     follow: Cell<bool>,
     /// The summary that this screen last told the engine was read.
@@ -476,6 +479,7 @@ impl Operate {
             over: Vec::new(),
             marked: None,
             peek: None,
+            events_due: now,
             follow: Cell::new(true),
             compose: None,
             started: None,
@@ -829,6 +833,7 @@ impl Operate {
         self.home
             .set_keys(self.row_keys(), self.card_keys(), self.quick_keys());
         self.see_rows(now);
+        self.follow_events(now);
         self.look_up(now);
         self.mark_read(now);
         self.watch_attempt(now);
@@ -910,7 +915,9 @@ impl Operate {
                 .take_if(|n| n.text == T::Loading || late && n.text == T::LoadFailed);
             changed = fetch.answer.as_ref() != Some(&answer);
             self.fetch = Some(fetch);
-            if changed {
+            if changed && self.at_last_event() {
+                self.row = usize::MAX;
+            } else if changed {
                 name = self.row_name();
             }
             if let Some(fetch) = &mut self.fetch {
@@ -1572,6 +1579,13 @@ impl Operate {
         match code {
             Esc if !self.over.is_empty() => self.close_over(now),
             BackTab if !self.over.is_empty() => {}
+            End if self
+                .over
+                .last()
+                .is_some_and(|o| matches!(o.page, over::Page::Events(_))) =>
+            {
+                self.last_event(now);
+            }
             Esc if self.settling.is_some() => {
                 // What it would have opened stays closed.
                 self.settling = None;

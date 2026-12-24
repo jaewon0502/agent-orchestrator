@@ -268,7 +268,6 @@ fn chosen(r: &mut Rig) -> String {
 fn the_selection_stays_on_its_card_when_another_row_goes() {
     for lost in [false, true] {
         let mut r = Rig::start(&stopped("C00022"), 0.0, OPERATE);
-        r.key('g');
         r.press(KeyCode::Down);
         r.settle();
         let before = chosen(&mut r);
@@ -296,7 +295,6 @@ fn the_selection_stays_on_its_card_when_another_row_goes() {
 #[test]
 fn an_enter_for_a_row_that_is_gone_goes_to_no_other() {
     let mut r = Rig::start(&stopped("C00024"), 0.0, OPERATE);
-    r.key('g');
     r.press(KeyCode::Down);
     r.settle();
     r.advance(6.0);

@@ -46,7 +46,7 @@ mod doctor;
 mod feedback;
 mod folder;
 mod inspect;
-mod peek;
+pub(crate) mod peek;
 mod proof;
 mod proof_failure;
 mod screenshot;

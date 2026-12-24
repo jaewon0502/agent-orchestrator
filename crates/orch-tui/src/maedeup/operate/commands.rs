@@ -28,8 +28,9 @@ fn name(command: Command) -> T {
         Command::Input => T::CmdInput,
         Command::ToggleMouse => T::CmdMouse,
         Command::RawLog => T::CmdLog,
-        // These have no page yet, so the list never holds them.
-        Command::Messages | Command::Events => T::Unsupported,
+        Command::Events => T::CmdEvents,
+        // It has no page yet, so the list never holds it.
+        Command::Messages => T::Unsupported,
     }
 }
 
@@ -42,7 +43,7 @@ impl Operate {
         let watching = |o: &over::Over| matches!(o.page, over::Page::Peek(..));
         let watching = self.over.last().is_some_and(watching);
         let hidden = if watching {
-            &MISSING_PAGES[..2]
+            &MISSING_PAGES[..1]
         } else {
             &MISSING_PAGES[..]
         };
