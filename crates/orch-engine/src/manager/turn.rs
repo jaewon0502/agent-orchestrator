@@ -514,12 +514,8 @@ impl<A: WorkerAdapter> Session<A> {
         spec.stream_input = true;
         spec.write_deny = req.write_deny.to_vec();
         spec.json_schema = Some(schema.map_or_else(|| events::schema(role), str::to_owned));
-        let version = self
-            .exe
-            .parent()
-            .and_then(Path::file_name)
-            .and_then(|v| v.to_str())
-            .ok_or(Drift)?;
+        let version =
+            pinned::version_at(&self.paths, self.adapter.harness(), &self.exe).ok_or(Drift)?;
         spec.allowed_cli_versions.insert(version.into());
         for (key, path) in [
             ("HOME", &self.account),
