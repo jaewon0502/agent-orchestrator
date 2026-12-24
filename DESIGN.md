@@ -1869,7 +1869,7 @@ intent_enabled = true              # 입력 칸 모델 해석(§18.1, P1b). fals
 # ~/.config/agent-orchestrator/control/hosts.toml
 [hosts.mac]
 kind = "mac"
-enabled = true
+enabled = true                     # false면 새 작업자를 시작하지 않는다. 준비된 카드는 이유와 함께 기다리고, 돌던 작업자와 검토는 끝까지 간다
 
 [hosts.docker_local]
 kind = "docker_local"

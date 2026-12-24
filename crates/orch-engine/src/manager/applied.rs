@@ -62,6 +62,8 @@ pub(super) struct Config {
     pub mode: Mode,
     /// `[memory] max_workers`: the person's number, `None` for `"auto"` (§7.4).
     pub max_workers: Option<u32>,
+    /// `hosts.toml` `[hosts.mac] enabled`: whether this Mac takes new workers.
+    pub mac_enabled: bool,
     /// Bytes that the places inside this Mac may take together (§17.4).
     pub vm_size: i64,
     pub quota: QuotaPolicy,
@@ -178,14 +180,6 @@ fn applied(conn: &Connection, role: &str, recent: &Recent) -> Option<Config> {
     let (checked, applied_at) = recent.latest(conn)?;
     let snapshot = checked.snapshot(applied_at)?;
     let config = checked.control()?;
-    // hosts.toml `[hosts.mac] enabled = false` closes Mac admission.
-    if config
-        .hosts
-        .values()
-        .any(|h| h.kind == HostKind::Mac && !h.enabled)
-    {
-        return None;
-    }
     let configured = config.offerings();
     // The policy parser takes an alias as the reference does, a final line break too, but
     // an offering id holding one is no event subject: the failure handling of its run could
@@ -211,6 +205,10 @@ fn applied(conn: &Connection, role: &str, recent: &Recent) -> Option<Config> {
             MemoryMode::Normal => Mode::Normal,
         },
         max_workers: config.policy.memory.max_workers,
+        mac_enabled: config
+            .hosts
+            .values()
+            .all(|h| h.kind != HostKind::Mac || h.enabled),
         vm_size: vm_size(&config.hosts),
         quota: config.policy.quota.clone(),
         snapshot,
@@ -517,14 +515,14 @@ r2_image = 'checks:1'
     fn latest_snapshot_must_be_intact_and_consistent_with_active_rows() {
         let db = fixture();
         snapshot(&db, &routes_toml(), "", "");
-        assert!(routes(&db, "test").is_ok());
+        assert!(routes(&db, "test").unwrap().mac_enabled);
         snapshot(
             &db,
             &routes_toml(),
             "[hosts.mac]\nkind = \"mac\"\nenabled = false",
             "",
         );
-        assert!(routes(&db, "test").is_err());
+        assert!(!routes(&db, "test").unwrap().mac_enabled);
         snapshot(&db, &routes_toml(), "", "");
         db.execute("UPDATE policy_snapshots SET hash = 'bad' WHERE id = 3", [])
             .unwrap();

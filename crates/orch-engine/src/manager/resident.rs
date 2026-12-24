@@ -24,7 +24,7 @@ use super::logins::{LoginCheck, Logins};
 use super::pace::Pace;
 use super::packages::{self, Packages};
 use super::pinned::follow::{self, After, Followed};
-use super::places::Places;
+use super::places::{Admission as _, Places};
 use super::planning::{self, Planner, Planning};
 use super::ports::{Clock, Facts, LiveJudge, Pressure, Pump, WorkResult, WorkerFailure, aside};
 use super::proofs::Proofs;
@@ -2759,6 +2759,11 @@ impl<'a, P: Pool> Resident<'a, P> {
             // The policy's memory mode and number of workers reach the shed controller even
             // while this card waits: the next step's measurement uses them.
             self.places.follow(&config);
+            if !config.mac_enabled {
+                // Only the reason is wanted, not the checks of a card that may start.
+                self.places.check(&mut self.conn, now, &card.id, 0, 0)?;
+                continue;
+            }
             // As many run as the person set (§7.4): no other card starts before one ends, so
             // none of the checks below is worth its time. [`stall`] tells why they wait.
             if self.places.full(self.running.len()) {

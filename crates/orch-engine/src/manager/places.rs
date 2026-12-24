@@ -146,9 +146,10 @@ impl<'a> Places<'a> {
         places
     }
 
-    /// Take the memory mode, the number of workers and the size of the machines inside this
-    /// one of the applied policy.
+    /// Take the memory mode, the number of workers, the size of the machines inside this one
+    /// and whether it is on from the applied policy.
     pub(super) fn follow(&mut self, config: &Config) {
+        self.mac_enabled = config.mac_enabled;
         self.vm_size = config.vm_size;
         self.set_mode(config.mode);
         self.set_max_workers(config.max_workers);
