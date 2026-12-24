@@ -8,6 +8,7 @@ mod draw;
 mod finish;
 mod home;
 mod intake;
+mod leave;
 mod makeup;
 mod over;
 mod page;
@@ -26,7 +27,7 @@ use crate::{
         paste,
         terminal::{self, CopyRoute},
     },
-    link::{Diagnosis, ForegroundFrame, ForegroundWatch, LinkError},
+    link::{Diagnosis, ExitChoice, ForegroundFrame, ForegroundWatch, LinkError},
 };
 use orch_contract::{
     ActionKind, ActionParams as P, ActionRequest, ActionResponse, ActionResult, ActionStatus,
@@ -283,6 +284,10 @@ pub struct Operate {
     asked: Option<String>,
     draft: RefCell<Option<Draft>>,
     dialog: Option<Dialog>,
+    leaving: Option<leave::Leaving>,
+    left: Option<ExitChoice>,
+    /// The first of two presses of `Ctrl+C`.
+    interrupted: Option<Instant>,
     sent: Option<Sent>,
     stop: Option<Answer>,
     /// An accepted request whose effect has not reached the feed yet.
@@ -442,6 +447,9 @@ impl Operate {
             asked: None,
             draft: RefCell::new(None),
             dialog: None,
+            leaving: None,
+            left: None,
+            interrupted: None,
             sent: None,
             stop: None,
             settling: None,
@@ -736,6 +744,7 @@ impl Operate {
     }
 
     fn go_on(&mut self, now: Instant) {
+        self.forget_interrupt(now);
         self.show_picture();
         self.follow(now);
         let choices = self.choices();
@@ -1096,6 +1105,7 @@ impl Operate {
 
     fn receive(&mut self, now: Instant) {
         self.receive_stop();
+        self.receive_exit();
         self.keep_stop_notice(|screen| screen.receive_answer(now));
     }
 
@@ -1320,20 +1330,9 @@ impl Operate {
             return false;
         }
         if modifiers == KeyModifiers::CONTROL && matches!(key.code, Char('c' | 'q')) {
-            if self.asking() || self.dialog.is_some() || self.draft.get_mut().is_some() {
-                self.back(now);
-                return false;
-            }
-            if !self.over.is_empty() {
-                self.close_over(now);
-                return false;
-            }
-            if self.goal_page {
-                self.leave_page(now);
-                return false;
-            }
-            return self.home.key(key);
+            return self.interrupt(key.code == Char('c'), now);
         }
+        self.interrupted = None;
         if self.asking() {
             match key.code {
                 Enter if modifiers.is_empty() => self.confirm(now),
@@ -1363,6 +1362,10 @@ impl Operate {
             }
             return false;
         }
+        if self.leaving.is_some() {
+            self.choose_exit(key.code, now);
+            return false;
+        }
         let latin = match key.code {
             Char(c) => Char(dubeolsik(c).unwrap_or(c)),
             code => code,
@@ -1389,11 +1392,10 @@ impl Operate {
             return false;
         }
         let code = latin;
+        if code == Char('q') {
+            return self.quit(now);
+        }
         if !self.goal_page && self.over.is_empty() {
-            // Whoever holds the lease asks what happens to running goals. One question is enough.
-            if code == Char('q') {
-                return true;
-            }
             if matches!(code, Char('g' | '/'))
                 && matches!(self.home.page(), HomePage::Home | HomePage::Welcome)
             {
@@ -1459,7 +1461,6 @@ impl Operate {
                 }
             }
             Esc => self.leave_page(now),
-            Char('q') => return true,
             Tab | BackTab if self.over.is_empty() => self.switch(code == Tab, now),
             _ => {
                 let over = self.over_rows().map(|rows| rows.len());
@@ -1554,6 +1555,12 @@ impl Operate {
             self.tell(T::Cancelled);
         } else if self.dialog.take().is_some() {
             self.tell(T::Cancelled);
+        } else if let Some(leaving) = &self.leaving {
+            if leaving.waits() {
+                return;
+            }
+            self.leaving = None;
+            self.notice = None;
         } else if self.sent.is_none() && self.compose.is_some() {
             self.close_compose(now);
             self.tell(T::Cancelled);
@@ -1574,6 +1581,7 @@ impl Operate {
                 Ok(reply) => {
                     self.stop = Some(reply);
                     self.dialog = None;
+                    self.leaving = None;
                     self.tell(T::StopSent);
                 }
                 Err(_) => self.tell(T::StopUnsent),
@@ -2211,15 +2219,16 @@ impl Operate {
 
 /// Open the operating screen beside the terminal's own lease: a drop-in for
 /// [`super::terminal::watch`]. `root` and `socket` are the same as there. The connection takes
-/// no foreground lease, so the caller keeps holding it and asks how to leave (§22.3, §26.7).
+/// no foreground lease, so the caller keeps holding it. It returns how the person left if the
+/// engine took that here; without it the caller asks (§22.3, §26.7).
 #[cfg(unix)]
 pub fn open(
     root: std::path::PathBuf,
     socket: std::path::PathBuf,
     options: Options,
-) -> io::Result<()> {
+) -> io::Result<Option<ExitChoice>> {
     if options.dump.is_some() {
-        return super::terminal::watch(root, socket, options, false);
+        return super::terminal::watch(root, socket, options, false).map(|()| None);
     }
     let observer = super::live::Observer::installation(root.clone(), socket.clone());
     run_in(
@@ -2236,7 +2245,7 @@ pub fn run(
     connect: impl Fn() -> Result<ForegroundWatch, LinkError> + Send + Sync + 'static,
     options: Options,
     observer: Option<super::live::Observer>,
-) -> io::Result<()> {
+) -> io::Result<Option<ExitChoice>> {
     run_in(None, connect, options, observer)
 }
 
@@ -2245,7 +2254,7 @@ fn run_in(
     connect: impl Fn() -> Result<ForegroundWatch, LinkError> + Send + Sync + 'static,
     options: Options,
     observer: Option<super::live::Observer>,
-) -> io::Result<()> {
+) -> io::Result<Option<ExitChoice>> {
     use super::terminal::{Saved, blank};
     use crate::interaction::terminal::Terminal as Modes;
     use ratatui::{backend::CrosstermBackend, crossterm::event, layout::Size};
@@ -2269,6 +2278,9 @@ fn run_in(
     loop {
         let now = Instant::now();
         screen.update(now);
+        if screen.left().is_some() {
+            break;
+        }
         match feed.as_mut() {
             Some(feed) => feed.poll(&mut screen.home),
             None => {
@@ -2310,7 +2322,8 @@ fn run_in(
     if still {
         prefs.animate = saved.initial.animate;
     }
-    saved.store(prefs)
+    saved.store(prefs)?;
+    Ok(screen.left())
 }
 
 #[cfg(test)]

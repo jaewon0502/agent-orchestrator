@@ -175,18 +175,19 @@ fn a_row_without_a_key_is_not_called_a_decision() {
 }
 
 #[test]
-fn q_closes_the_screen_once_and_sends_nothing() {
+fn q_asks_once_while_work_waits_and_sends_nothing() {
     let quit = |r: &mut Rig| {
         let key = KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE);
         r.screen.handle(Event::Key(key), r.now)
     };
+    let asks = |r: &mut Rig| !quit(r) && r.draw().contains(ko(T::ExitTitle)) && r.none_sent();
     let mut r = Rig::load("s0_three_questions", 5.0);
     assert!(r.screen.open_goal().is_some());
-    assert!(quit(&mut r) && r.none_sent());
+    assert!(asks(&mut r));
 
     let mut r = Rig::load("home_running", 0.0);
     r.press(KeyCode::Esc);
-    assert!(quit(&mut r) && r.none_sent());
+    assert!(asks(&mut r));
 
     // In an input line it is a letter.
     let mut r = Rig::load("s0_empty_folder", 0.0);

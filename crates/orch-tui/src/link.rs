@@ -67,7 +67,7 @@ pub use feedback::{FeedbackState, FeedbackUpdate};
 pub use peek::LivePeek;
 pub use proof::ProofTarget;
 pub use proof_failure::ProofDecision;
-pub use session::ExitChoice;
+pub use session::{ExitChoice, Left, left};
 use validate::{Confirmation, Pending};
 pub use watch::{ForegroundFrame, ForegroundWatch};
 

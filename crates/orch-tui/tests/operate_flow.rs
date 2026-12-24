@@ -388,7 +388,7 @@ fn the_home_counts_the_rows_of_both_pages_as_decisions() {
 }
 
 #[test]
-fn q_closes_every_page_without_a_question() {
+fn q_asks_on_every_page_and_sends_nothing() {
     let ways: [fn(&mut Rig); 4] = [
         |_| (),
         |r| r.diagnose(),
@@ -402,7 +402,8 @@ fn q_closes_every_page_without_a_question() {
         let mut r = both(&two_goals());
         walk(&mut r);
         let q = KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE);
-        assert!(r.screen.handle(Event::Key(q), r.now));
+        assert!(!r.screen.handle(Event::Key(q), r.now));
+        assert!(r.draw().contains(ko(T::ExitTitle)));
         assert!(r.none_sent());
     }
 }

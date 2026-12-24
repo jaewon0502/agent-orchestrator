@@ -15,6 +15,48 @@ pub enum ExitChoice {
     StopAll,
 }
 
+/// What a screen leaves behind when it closes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Left {
+    /// Nothing to ask about.
+    Nothing,
+    /// Goals that go on only with a choice.
+    Goals(usize),
+    /// Workers that a person's own pause lets finish.
+    Workers(i64),
+}
+
+/// A full stop leaves nothing, and a goal that is briefed only waits for its landing.
+pub fn left(snapshot: &Snapshot) -> Left {
+    let engine = &snapshot.engine;
+    if snapshot.modes.run_mode != RunMode::Foreground
+        || engine.stops.iter().any(|s| s.scope == "all")
+    {
+        return Left::Nothing;
+    }
+    if engine.paused_reason.as_deref() == Some("human") {
+        return match snapshot.counters.running {
+            0 => Left::Nothing,
+            running => Left::Workers(running),
+        };
+    }
+    let waits_or_ended = |phase| {
+        matches!(
+            phase,
+            GoalPhase::Briefing
+                | GoalPhase::Landed
+                | GoalPhase::Done
+                | GoalPhase::SeedOnly
+                | GoalPhase::Cancelled
+        )
+    };
+    let goals = snapshot.goals.iter();
+    match goals.filter(|g| !waits_or_ended(g.phase)).count() {
+        0 => Left::Nothing,
+        count => Left::Goals(count),
+    }
+}
+
 impl<C: EngineClient> EngineLink<C> {
     pub(super) fn snapshot_action(
         &mut self,

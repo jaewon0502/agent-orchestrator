@@ -736,7 +736,7 @@ impl Operate {
             let calm = matches!(n.text, T::Done | T::Cancelled | T::StopDone | T::MovedOn);
             let color = match n.text {
                 _ if calm => GEMINI,
-                T::Received | T::FeedbackReceived | T::NewState => GOLD,
+                T::Received | T::FeedbackReceived | T::NewState | T::ExitHint => GOLD,
                 _ => RED,
             };
             return Some((text, color));
@@ -938,6 +938,8 @@ impl Operate {
     fn foot(&self, l: Locale, keys: T, r: Rect, b: &mut Buffer) -> u16 {
         let keys = if self.asking() || self.dialog.is_some() {
             T::KeysDialog
+        } else if self.leaving.is_some() {
+            T::KeysExit
         } else if self.picking || self.compose.as_ref().is_some_and(|c| c.choosing) {
             T::KeysPick
         } else if self.compose.is_some() {
@@ -974,6 +976,8 @@ impl Operate {
             if let Some(detail) = &dialog.detail {
                 lines.push(Line::from(span(detail.clone(), TEXT)));
             }
+        } else if let Some(leaving) = &self.leaving {
+            lines = leaving.lines(l);
         } else if self.picking {
             lines.push(Line::from(span(T::PickPlaybook.text(l), WHITE)));
             let blueprint = self.session().and_then(|s| s.blueprint.as_ref());
@@ -986,10 +990,11 @@ impl Operate {
         } else {
             return;
         }
-        let keys = if self.picking && challenge.is_none() {
-            T::KeysPick
-        } else {
-            T::KeysDialog
+        let keys = match &self.leaving {
+            _ if challenge.is_some() || self.dialog.is_some() => T::KeysDialog,
+            Some(leaving) if leaving.waits() => T::ExitWaits,
+            Some(_) => T::KeysExit,
+            None => T::KeysPick,
         };
         // The frame, its margin and the column that `spare` leaves free.
         let width = r.width.saturating_sub(5);
@@ -1048,7 +1053,7 @@ impl Operate {
             inner.x + (view.column.saturating_sub(view.left)) as u16,
             inner.y + (view.row.saturating_sub(view.top)) as u16,
         );
-        if inner.contains(at) && self.dialog.is_none() && !self.asking() {
+        if inner.contains(at) && self.dialog.is_none() && self.leaving.is_none() && !self.asking() {
             self.cursor.set(Some(at));
         }
     }

@@ -445,7 +445,10 @@ fn leaving_the_page_or_the_screen_sends_nothing() {
     assert_eq!(r.screen.open_goal(), Some("G1"));
     r.press(KeyCode::Esc);
     r.settle();
-    assert!(r.event(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)));
+    // The first press says how to leave, and the second one asks what becomes of the work.
+    let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+    assert!(!r.event(ctrl_c) && r.draw().contains(ko(T::ExitHint)));
+    assert!(!r.event(ctrl_c) && r.draw().contains(ko(T::ExitTitle)));
     assert!(r.none_sent());
 }
 
