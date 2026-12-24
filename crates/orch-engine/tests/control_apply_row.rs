@@ -337,6 +337,7 @@ fn a_plan_too_long_to_show_is_cut_and_still_carries_its_hash() {
         plan_hash: hash.clone(),
         diff: long.clone(),
         since: 5.0,
+        refused: Vec::new(),
     });
     let [row] = rows(&db, &facts, &mut versions).try_into().unwrap();
     assert_eq!(hash_of(&row), hash);
@@ -359,6 +360,7 @@ fn a_plan_is_waiting_only_while_it_changes_something() {
             plan_hash: first.hash.clone(),
             diff: first.review_text.clone(),
             since: 10.0,
+            refused: Vec::new(),
         })
     );
     // Gone, then found again: a new wait.

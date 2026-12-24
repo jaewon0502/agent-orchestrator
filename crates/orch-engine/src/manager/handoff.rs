@@ -114,11 +114,13 @@ fn summary(prev: &Value) -> Value {
 
 /// A person handed back the card's last attempt, made by hand (§25.5). The stored handoff
 /// told of the attempts before it in the words of their workers and judges. The next worker
-/// gets what git counts in the person's change instead, and no snapshot from before it.
+/// gets what git counts in the person's change and the person's own `note` instead, and no
+/// snapshot from before it.
 pub(crate) fn hand_back(
     tx: &Transaction<'_>,
     card_id: &str,
     change: &[NumStat],
+    note: Option<&str>,
     now: f64,
 ) -> std::result::Result<(), StoreError> {
     let n = read::list_attempts_for_card(tx, card_id)?.len();
@@ -141,6 +143,9 @@ pub(crate) fn hand_back(
     });
     if change.len() > NAMES_MAX {
         stats["paths_left_out"] = json!(change.len() - NAMES_MAX);
+    }
+    if let Some(note) = note {
+        stats["note"] = json!(note);
     }
     let data = json!({
         "card":card_id, "attempt":n, "human_change":stats,

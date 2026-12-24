@@ -18,7 +18,11 @@ use std::fmt;
 use std::io;
 use std::path::Path;
 
-use orch_contract::{ActionParams, ActionRequest, ActionResponse, MessageKey};
+use orch_contract::text::strip_terminal_controls;
+use orch_contract::{
+    ActionParams, ActionRequest, ActionResponse, DisplayText, MessageKey, MessageRef, Scalar,
+    TextOrigin, Violation,
+};
 use orch_store::policy::{self as records, Host};
 use orch_store::routes::Offering as OfferingRow;
 use orch_store::{Connection, StoreError};
@@ -124,6 +128,31 @@ pub fn plan(conn: &Connection, dir: &Path) -> Result<ApplyPlan, ApplyFailure> {
     } else {
         Err(ApplyFailure::Refused(problems))
     }
+}
+
+/// The problems of a refused bundle as a screen shows them: the file, the place in it and the
+/// code. Never a value from the file, which can be a secret.
+pub(crate) fn refusals(problems: &[Problem]) -> Vec<Violation> {
+    problems
+        .iter()
+        .map(|p| Violation {
+            field_path: match &p.at {
+                At::File => String::new(),
+                At::Table(path) | At::Key(path) => strip_terminal_controls(path).into_owned(),
+                At::Line(n) => format!("line {n}"),
+            },
+            code: p.kind.code().to_owned(),
+            message: MessageRef {
+                key: MessageKey::ViolationControlFile,
+                args: BTreeMap::from([("code".to_owned(), Scalar::Str(p.kind.code().to_owned()))]),
+                text_args: BTreeMap::from([(
+                    "file".to_owned(),
+                    DisplayText::new(&p.file, TextOrigin::Human),
+                )]),
+            },
+            reason: None,
+        })
+        .collect()
 }
 
 /// The policy parser takes an alias as the reference does, a final line break too, but an
@@ -281,7 +310,7 @@ fn host_order(files: &Files) -> Vec<String> {
 /// last (§27.5 gives the action no `result`), `rejected` with `conflict` when the folder's plan
 /// is no longer `plan_hash` (the files changed after the person looked), and `rejected` with
 /// `bad_request` when the bundle is refused. The refused bundle's problems are not in the
-/// answer: the reference put them in its sentence, and the contract has no keys for them yet.
+/// answer: the `control_apply` row names them ([`refusals`]).
 /// A request with a target is `bad_request` as well, since the action has none.
 ///
 /// # Errors

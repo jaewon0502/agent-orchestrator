@@ -100,6 +100,7 @@ const TABLE: &[(&str, ConfirmNeed, ConfirmNeed)] = &[
     ("goal_cancel", Enter, Enter),
     ("goal_accept_single_judge", Enter, Enter),
     ("hold_retry_group", HumanOnly, HumanOnly),
+    ("card_start", No, No),
 ];
 
 fn sample(kind: ActionKind) -> ActionParams {

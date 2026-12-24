@@ -235,6 +235,7 @@ mod tests {
             route: None,
             model: None,
             skills: None,
+            notes: None,
         }
     }
 

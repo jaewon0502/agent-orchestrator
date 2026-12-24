@@ -678,6 +678,14 @@ pub struct TrustedBase {
     pub checks: Vec<String>,
     pub judge_vendors: Vec<String>,
     pub stubs_assumptions: Vec<MessageRef>,
+    /// Protected files the merged cards changed. `None`: not counted; 0 only after a count, here
+    /// and in the next one. Added after the contract was fixed, as the next one is (§27.1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protected_changes: Option<i64>,
+    /// Tests the engine refused because they would have passed without the work, or because the
+    /// work had weakened them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub false_tests_blocked: Option<i64>,
 }
 
 /// DESIGN.md §27.10 `SpecAmendment`.
@@ -754,6 +762,25 @@ pub struct BriefStats {
     pub check_counts: Option<CheckCounts>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub change_size: Option<ChangeSize>,
+    /// Which model made and which one judged, by the judgments that let a card through: at most
+    /// `PAIRS_MAX`, the most cards first. `models` and `TrustedBase.judge_vendors` say nothing
+    /// about who judged whom.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pairs: Option<Vec<ModelPair>>,
+}
+
+impl BriefStats {
+    pub const PAIRS_MAX: usize = 20;
+}
+
+/// DESIGN.md §27.10 `ModelPair`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelPair {
+    pub maker: ModelInfo,
+    pub judge: ModelInfo,
+    /// The cards `maker` made and `judge` passed. One with two judges counts in both pairs.
+    pub cards: i64,
 }
 
 /// DESIGN.md §27.10 `CheckCounts`: each check once, by its last run. `checks_passed` counts the
@@ -1048,6 +1075,18 @@ pub struct DiffFile {
     pub removed: i64,
     pub hunks: DisplayText,
     pub truncated: bool,
+    /// The cards whose merges changed the file, at most `CARDS_MAX`, in merge order. `None`: not
+    /// known. Added after the contract was fixed, as `card_kinds` is (§27.1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card_ids: Option<Vec<String>>,
+    /// The kinds of all those cards, each once. The engine sorts
+    /// `files`; a screen never guesses a kind from the path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card_kinds: Option<Vec<CardKind>>,
+}
+
+impl DiffFile {
+    pub const CARDS_MAX: usize = 20;
 }
 
 /// DESIGN.md §27.10 `DiffView`.

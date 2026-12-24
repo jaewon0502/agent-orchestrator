@@ -391,6 +391,7 @@ pub fn generate_goal_done_briefing(
     let outputs = facts::outputs(conn, goal_id)?;
     let trusted_base = facts::trusted_base(conn, goal_id)?;
     let amendments = facts::amendments(conn, goal_id)?;
+    let pairs = facts::pairs(conn, goal_id)?;
 
     let briefing = orch_store::write(conn, |tx| {
         let briefing_id = next_briefing_id(tx)?;
@@ -412,6 +413,7 @@ pub fn generate_goal_done_briefing(
                 models,
                 check_counts: None,
                 change_size: None,
+                pairs,
             },
             outputs,
             landing: Some(landing),
@@ -625,6 +627,7 @@ pub fn generate_away_briefing(
                 models,
                 check_counts: None,
                 change_size: None,
+                pairs: None,
             },
             outputs: Vec::new(),
             landing: None,

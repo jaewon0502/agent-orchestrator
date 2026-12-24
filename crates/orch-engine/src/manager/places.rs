@@ -218,6 +218,12 @@ impl<'a> Places<'a> {
     /// at once, the numbers at most each [`ROW_EVERY_S`].
     pub(super) fn row(&mut self, now: f64) -> Option<&PlaceRow> {
         self.sampled_at?;
+        let gib = |bytes: i64| (bytes.max(0) as f64 / admission::GIB as f64 * 10.0).round() / 10.0;
+        let disk = match &self.point {
+            None => None,
+            Some(Point::Mac(p)) => p.disk_free,
+            Some(Point::Linux(p)) => p.disk_free,
+        };
         let (free, pressure) = match &self.point {
             None => (None, None),
             Some(Point::Mac(p)) => (
@@ -231,7 +237,8 @@ impl<'a> Places<'a> {
         let next = PlaceRow {
             place: "local".to_owned(),
             kind: "local".to_owned(),
-            free_gib: free.map(|b| (b.max(0) as f64 / admission::GIB as f64 * 10.0).round() / 10.0),
+            free_gib: free.map(gib),
+            free_disk_gib: disk.map(gib),
             pressure: pressure.map(str::to_owned),
             blocked_reason: self.blocked_by(now).map(|key| MessageRef {
                 key,
@@ -240,11 +247,13 @@ impl<'a> Places<'a> {
             }),
         };
         let stays = self.shown.as_ref().is_some_and(|(row, since)| {
+            let far = |before: Option<f64>, after: Option<f64>| match (before, after) {
+                (Some(before), Some(after)) => (before - after).abs() >= ROW_GIB,
+                (before, after) => before != after,
+            };
             let moved = row.pressure != next.pressure
-                || match (row.free_gib, next.free_gib) {
-                    (Some(before), Some(after)) => (before - after).abs() >= ROW_GIB,
-                    (before, after) => before != after,
-                };
+                || far(row.free_gib, next.free_gib)
+                || far(row.free_disk_gib, next.free_disk_gib);
             row.blocked_reason == next.blocked_reason && (!moved || now - since < ROW_EVERY_S)
         });
         if !stays {
@@ -348,7 +357,7 @@ fn short_of(why: &Why) -> Option<MessageKey> {
         | Why::MissingStage3 => Some(MessageKey::PlaceBlockedStaleSample),
         Why::MacDiskShort { .. } | Why::LinuxDiskShort { .. } => Some(MessageKey::PlaceBlockedDisk),
         Why::CpuBusy { .. } | Why::PsiCpuSome { .. } => Some(MessageKey::PlaceBlockedCpu),
-        Why::ProcsNearLimit { .. } => None,
+        Why::ProcsNearLimit { .. } => Some(MessageKey::PlaceBlockedProcesses),
         _ => Some(MessageKey::PlaceBlockedMemory),
     }
 }

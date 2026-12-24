@@ -7,9 +7,10 @@ use std::path::{Path, PathBuf};
 use orch_contract::{
     ActionParams, ActionRequest, ActionResponse, ActionResult, ActionStatus, ApprovalMode,
     DisplayText, Expect, GoalPhase, MessageKey, MessageRef, Milestone, PlaybookKind, ProofArtifact,
-    ProofBundle, ProofKind, RunMode, Snapshot, TargetRef, TextOrigin, ids::Kind,
+    ProofBundle, ProofKind, RunMode, Scalar, Snapshot, TargetRef, TextOrigin, ids::Kind,
 };
 use orch_engine::human::handler::Board;
+use orch_engine::human::wire::WireError;
 use orch_engine::manager::codec::spec_to_value;
 use orch_engine::model::{CardKind, CardSpec};
 use orch_engine::phase0::folder::FolderGuard;
@@ -77,6 +78,16 @@ impl Db {
         version: Option<i64>,
         target: Option<TargetRef>,
     ) -> ActionResponse {
+        self.try_act_on(id, params, version, target).unwrap()
+    }
+
+    fn try_act_on(
+        &mut self,
+        id: &str,
+        params: ActionParams,
+        version: Option<i64>,
+        target: Option<TargetRef>,
+    ) -> Result<ActionResponse, WireError> {
         let req = ActionRequest {
             request_id: id.into(),
             action: params.action(),
@@ -90,9 +101,7 @@ impl Db {
                 merge_id: None,
             },
         };
-        self.board
-            .answer(&mut self.conn, &self.facts, &req, 0, NOW)
-            .unwrap()
+        self.board.answer(&mut self.conn, &self.facts, &req, 0, NOW)
     }
 
     fn snapshot(&self) -> Snapshot {
@@ -547,20 +556,29 @@ fn hold_again(db: &Db) {
 }
 
 fn open_folder(db: &mut Db, id: &str) -> PathBuf {
+    let ActionResult::WorkspacePath { path, .. } = opened(db, id) else {
+        unreachable!()
+    };
+    path.into()
+}
+
+/// All that the answer to "open the folder" says.
+fn opened(db: &mut Db, id: &str) -> ActionResult {
     let open = ActionParams::HoldOpenWorkspace {
         card_id: CARD.into(),
     };
     let r = db.act(id, open, None);
-    let Some(ActionResult::WorkspacePath { path }) = r.result else {
-        panic!("no folder: {r:?}");
-    };
-    path.into()
+    match r.result {
+        Some(result @ ActionResult::WorkspacePath { .. }) => result,
+        _ => panic!("no folder: {r:?}"),
+    }
 }
 
 /// The person says they are done and confirms it.
 fn hand_in(db: &mut Db, id: &str) -> ActionResponse {
     let done = ActionParams::HoldWorkspaceDone {
         card_id: CARD.into(),
+        note: Some("By hand".into()),
     };
     let asked = db.act(id, done, None);
     assert_eq!(asked.status, ActionStatus::NeedsConfirm, "{asked:?}");
@@ -579,12 +597,14 @@ fn hand_back(db: &mut Db, id: &str) -> read::AttemptRow {
     row.filter(|a| a.offering_id == "human").unwrap()
 }
 
-fn hand_in_refused(db: &mut Db, id: &str) {
+fn hand_in_refused(db: &mut Db, id: &str) -> MessageRef {
     let r = hand_in(db, id);
     assert_eq!(r.status, ActionStatus::Rejected, "{r:?}");
-    assert_eq!(r.error.unwrap().code, "conflict");
+    let error = r.error.unwrap();
+    assert_eq!(error.code, "conflict");
     let card = read::get_card(&db.conn, CARD).unwrap().unwrap();
     assert_eq!(card.state, "held");
+    error.message
 }
 
 fn builder(db: &Db, attempt: &read::AttemptRow) -> Option<serde_json::Value> {
@@ -601,7 +621,19 @@ fn human_change(db: &Db) -> serde_json::Value {
 fn a_person_gets_the_workers_tree_without_the_protected_files_it_planted() {
     let mut db = Db::new("running");
     held_card(&mut db);
-    let folder = open_folder(&mut db, "o-1");
+    let ActionResult::WorkspacePath {
+        path,
+        put_back,
+        put_back_left_out,
+        moved_to,
+    } = opened(&mut db, "o-1")
+    else {
+        unreachable!()
+    };
+    let paths = [".envrc", ".vscode/tasks.json", "AGENTS.md", "docs"];
+    assert_eq!(put_back.unwrap(), paths);
+    assert_eq!((put_back_left_out, moved_to), (None, None));
+    let folder = PathBuf::from(path);
     let text = |name: &str| fs::read_to_string(folder.join(name)).unwrap();
     assert_eq!(
         (text("app.txt"), text("notes.txt")),
@@ -628,10 +660,27 @@ fn a_person_gets_the_workers_tree_without_the_protected_files_it_planted() {
     // `notes.txt` is the worker's alone.
     assert_eq!(
         human_change(&db),
-        json!({"files": 1, "added": 1, "deleted": 1, "paths": [
+        json!({"files": 1, "added": 1, "deleted": 1, "note": "By hand", "paths": [
             {"path": "app.txt", "added": 1, "deleted": 1},
         ]})
     );
+}
+
+#[test]
+fn a_note_longer_than_a_hint_may_be_is_refused_before_anything_is_asked() {
+    let mut db = Db::new("running");
+    held_card(&mut db);
+    open_folder(&mut db, "o-1");
+    let mut say = |id: &str, chars: usize| {
+        let done = ActionParams::HoldWorkspaceDone {
+            card_id: CARD.into(),
+            note: Some("가".repeat(chars)),
+        };
+        db.act(id, done, None).status
+    };
+    let max = ActionParams::WORKSPACE_NOTE_MAX_CHARS;
+    assert_eq!(say("d-1", max + 1), ActionStatus::Rejected);
+    assert_eq!(say("d-2", max), ActionStatus::NeedsConfirm);
 }
 
 #[test]
@@ -639,7 +688,8 @@ fn a_folder_handed_in_as_it_was_opened_is_not_a_persons_fix() {
     let mut db = Db::new("running");
     held_card(&mut db);
     let folder = open_folder(&mut db, "o-1");
-    hand_in_refused(&mut db, "d-1");
+    let why = hand_in_refused(&mut db, "d-1");
+    assert_eq!(why.key, MessageKey::HoldWorkspaceNoChanges);
     let attempts = read::list_attempts_for_card(&db.conn, CARD).unwrap();
     assert_eq!(attempts.len(), 1, "nobody made another attempt");
 
@@ -661,6 +711,82 @@ fn a_folder_handed_in_as_it_was_opened_is_not_a_persons_fix() {
     let third = hand_back(&mut db, "d-4");
     assert_eq!(first.result_tree, third.result_tree);
     assert_eq!(human_change(&db), change);
+}
+
+/// Pressing it again gives the same answer, so "the state changed" would send the person nowhere.
+#[test]
+fn a_fix_the_rules_refuse_names_the_rule_and_the_files() {
+    let mut db = Db::new("running");
+    held_card(&mut db);
+    let folder = open_folder(&mut db, "o-1");
+    fs::write(folder.join("app.txt"), "person\n").unwrap();
+    fs::write(folder.join("a\u{202e}.md"), "elsewhere\n").unwrap();
+    for n in 1..4 {
+        fs::write(folder.join(format!("b{n}.md")), "elsewhere\n").unwrap();
+    }
+    let told = hand_in_refused(&mut db, "d-1");
+    assert_eq!(told.key, MessageKey::HoldWorkspaceBrokenRule);
+    assert_eq!(told.args["code"], Scalar::Str("outside_owns".into()));
+    let paths = &told.text_args["paths"];
+    assert_eq!(paths.text(), "a.md, b1.md, b2.md");
+    assert!(paths.truncated, "there is one more");
+
+    // A rule about what was written, not where.
+    for name in ["a\u{202e}.md", "b1.md", "b2.md", "b3.md"] {
+        fs::remove_file(folder.join(name)).unwrap();
+    }
+    let secret = "token = ghp_abcdefghijklmnopqrstuvwxyz0123456789\n";
+    fs::write(folder.join("app.txt"), secret).unwrap();
+    let told = hand_in_refused(&mut db, "d-2");
+    assert_eq!(told.key, MessageKey::PrepareDetailCheckFailed);
+    assert_eq!(told.args["check_id"], Scalar::Str("secret".into()));
+}
+
+/// The folder a person wrote in is moved only for a new one that is there, and they hear where
+/// it went as often as they ask.
+#[test]
+fn a_folder_goes_back_when_the_new_one_cannot_be_made() {
+    let mut db = Db::new("running");
+    let shared = held_card(&mut db);
+    let folder = open_folder(&mut db, "o-1");
+    fs::write(folder.join("app.txt"), "draft\n").unwrap();
+    worker_attempt(&mut db, &shared, NOW + 1.0);
+    hold_again(&db);
+
+    // A file of the worker's tree cannot be read, and then the new folder cannot be recorded.
+    let blob = git(&shared, &["rev-parse", "worker:notes.txt"]);
+    let object = shared.join("objects").join(&blob[..2]).join(&blob[2..]);
+    let hidden = db.dir.path().join("hidden");
+    fs::rename(&object, &hidden).unwrap();
+    let aside = folder.with_file_name(format!("{CARD}.1"));
+    let draft = |folder: &Path| fs::read_to_string(folder.join("app.txt")).unwrap();
+    for id in ["o-2", "o-3"] {
+        let open = ActionParams::HoldOpenWorkspace {
+            card_id: CARD.into(),
+        };
+        assert!(db.try_act_on(id, open, None, None).is_err(), "{id}");
+        assert!(!aside.exists(), "{id}");
+        assert_eq!(draft(&folder), "draft\n", "{id}");
+        if hidden.exists() {
+            fs::rename(&hidden, &object).unwrap();
+            let refuse = "CREATE TRIGGER full BEFORE INSERT ON kv WHEN NEW.key LIKE '%workspace%' \
+                          BEGIN SELECT RAISE(ABORT, 'full'); END";
+            db.conn.execute_batch(refuse).unwrap();
+        }
+    }
+
+    db.conn.execute_batch("DROP TRIGGER full").unwrap();
+    for id in ["o-4", "o-5"] {
+        let ActionResult::WorkspacePath {
+            put_back, moved_to, ..
+        } = opened(&mut db, id)
+        else {
+            unreachable!()
+        };
+        assert_eq!(moved_to.as_deref(), aside.to_str(), "{id}");
+        assert_eq!(put_back.map(|p| p.len()), Some(4), "{id}");
+    }
+    assert_eq!(draft(&aside), "draft\n");
 }
 
 #[test]
@@ -705,9 +831,13 @@ fn an_open_folder_makes_way_for_the_attempt_of_a_worker_that_ran_since() {
     fs::write(&app, "draft\n").unwrap();
     worker_attempt(&mut db, &shared, NOW + 1.0);
     hold_again(&db);
-    assert_eq!(open_folder(&mut db, "o-2"), folder);
+    let ActionResult::WorkspacePath { path, moved_to, .. } = opened(&mut db, "o-2") else {
+        unreachable!()
+    };
+    assert_eq!(PathBuf::from(path), folder);
     assert_eq!(fs::read_to_string(&app).unwrap(), "worker\n");
     let aside = folder.with_file_name(format!("{CARD}.1"));
+    assert_eq!(moved_to.as_deref(), aside.to_str());
     assert_eq!(
         fs::read_to_string(aside.join("app.txt")).unwrap(),
         "draft\n"

@@ -382,6 +382,15 @@ pub struct OneWayFlag {
     pub undo: MessageRef,
     #[serde(deserialize_with = "crate::json::nullable")]
     pub judge_note: Option<DisplayText>,
+    /// Who approved this change and when. `None`: not known, which a screen must not show as
+    /// approved nor as waiting. Added after the contract was fixed (§27.1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval: Option<ConfirmInfo>,
+}
+
+impl OneWayFlag {
+    /// The most flags of one list, the most important first.
+    pub const LIST_MAX: usize = 20;
 }
 
 /// DESIGN.md §27.3 `Modes`.
@@ -606,6 +615,33 @@ pub struct GoalRow {
     /// (`goal_accept_single_judge`): who and when. It then lands on a branch at most (§23.1).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub single_judge: Option<ConfirmInfo>,
+    /// How the goal began. `None`: not recorded, as for every goal older than the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<GoalOrigin>,
+}
+
+/// DESIGN.md §27.3 `GoalOrigin`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum GoalOrigin {
+    /// A sentence on screen 0 (`phase0_start`).
+    #[serde(rename = "sentence")]
+    Sentence,
+    /// One card the person wrote (`card_start`): there were no questions, design or plan.
+    #[serde(rename = "single_card")]
+    SingleCard,
+}
+
+impl GoalOrigin {
+    pub const ALL: [GoalOrigin; 2] = [GoalOrigin::Sentence, GoalOrigin::SingleCard];
+
+    /// The JSON value.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            GoalOrigin::Sentence => "sentence",
+            GoalOrigin::SingleCard => "single_card",
+        }
+    }
 }
 
 /// DESIGN.md §27.3 `ActivityVerb`.
@@ -834,6 +870,11 @@ pub struct PlaceRow {
     pub pressure: Option<String>,
     #[serde(deserialize_with = "crate::json::nullable")]
     pub blocked_reason: Option<MessageRef>,
+    /// Free disk where the place keeps its work, as `free_gib` is free memory. `None`: not
+    /// measured. Added after the contract was fixed (§27.1).
+    #[serde(serialize_with = "crate::json::finite_opt")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub free_disk_gib: Option<f64>,
 }
 
 /// DESIGN.md §27.3 `ModelConfidence`.

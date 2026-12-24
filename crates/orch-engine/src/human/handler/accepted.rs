@@ -23,7 +23,7 @@ use orch_contract::{
 use orch_store::{Connection, StoreError, Transaction};
 use serde_json::{Map, Value, json};
 
-use super::{Board, ErrorCode, UndoCheck, lock, message, refused};
+use super::{Board, ErrorCode, UndoCheck, about_branch, blocked, lock, message, refused_for};
 use crate::events::{self, Level};
 use crate::gitops::{Canonical, NumStat};
 use crate::hold_actions::{
@@ -31,9 +31,9 @@ use crate::hold_actions::{
 };
 use crate::manager::finish;
 use crate::manager::undo::{
-    ConfiguredUndoChecks, FULL_TEST, ReadyGoalUndo, ReadyLastUndo, RevertCheckScope, UndoError,
-    UndoGoalOutcome, UndoLastOutcome, apply_undo_goal, apply_undo_last_merge,
-    load_configured_undo_checks,
+    ConfiguredUndoChecks, FULL_TEST, LandingBlockReason, ReadyGoalUndo, ReadyLastUndo,
+    RevertCheckScope, UndoError, UndoGoalOutcome, UndoLastOutcome, apply_undo_goal,
+    apply_undo_last_merge, load_configured_undo_checks,
 };
 use crate::uxview::EngineFacts;
 
@@ -79,6 +79,7 @@ pub(super) enum Job {
         card_id: String,
         tree: String,
         change: Vec<NumStat>,
+        note: Option<String>,
         opened: Value,
     },
 }
@@ -145,9 +146,18 @@ impl Drop for Running {
 enum Refusal {
     /// This check did not pass.
     Check(String),
-    /// Main, the goal, the card or the landed branch is not as it was.
+    /// Main, and with it what there is to undo, is not as it was.
+    MainChanged,
+    /// The landed `branch` of the person's repository no longer takes the undo.
+    LandingBlocked {
+        branch: String,
+        reason: LandingBlockReason,
+    },
+    /// The card or its folder is not as it was.
     Changed,
-    /// A full stop, a lost screen or the end of the manager ended the checks.
+    /// A full stop ended the checks, and none runs until it is lifted.
+    FullStop,
+    /// A lost screen or the end of the manager ended the checks.
     Stopped,
     Git,
     Internal,
@@ -163,8 +173,6 @@ impl From<UndoError> for Refusal {
 }
 
 impl Refusal {
-    /// The closest message there is. None says that a stop ended the checks, so that one too is
-    /// told as a state that changed.
     fn message(&self) -> MessageRef {
         match self {
             Self::Check(id) => {
@@ -173,7 +181,11 @@ impl Refusal {
                     .insert("check_id".to_owned(), Scalar::Str(id.clone()));
                 told
             }
-            Self::Changed | Self::Stopped => message(MessageKey::ErrorConflict),
+            Self::MainChanged => message(MessageKey::ChecksChanged),
+            Self::LandingBlocked { branch, reason } => blocked(branch, *reason),
+            Self::Changed => message(MessageKey::ErrorConflict),
+            Self::FullStop => message(MessageKey::ChecksFullStop),
+            Self::Stopped => message(MessageKey::ChecksStopped),
             Self::Git => message(MessageKey::PrepareDetailGitError),
             Self::Internal => message(MessageKey::ErrorInternal),
         }
@@ -183,8 +195,13 @@ impl Refusal {
     fn reason(&self, what: &str) -> String {
         match self {
             Self::Check(id) => format!("{what} refused: check {id} failed"),
-            Self::Changed => format!("{what} refused: state changed"),
-            Self::Stopped => format!("{what} refused: stopped while its checks ran"),
+            Self::MainChanged | Self::Changed => format!("{what} refused: state changed"),
+            Self::LandingBlocked { reason, .. } => {
+                format!("{what} refused: its landed branch cannot take it: {reason:?}")
+            }
+            Self::FullStop | Self::Stopped => {
+                format!("{what} refused: stopped while its checks ran")
+            }
             Self::Git => format!("{what} failed: git error"),
             Self::Internal => format!("{what} failed: internal error"),
         }
@@ -194,8 +211,9 @@ impl Refusal {
     fn code(&self) -> String {
         match self {
             Self::Check(id) => return format!("check_failed:{id}"),
-            Self::Changed => "changed",
-            Self::Stopped => "stopped",
+            Self::MainChanged | Self::Changed => "changed",
+            Self::LandingBlocked { .. } => "landing_blocked",
+            Self::FullStop | Self::Stopped => "stopped",
             Self::Git => "git_error",
             Self::Internal => "internal",
         }
@@ -254,7 +272,11 @@ impl Board {
             )));
         }
         if starts && crate::control::has_full_stop(conn).map_err(drop)? {
-            return Ok(Some(refused(req)));
+            return Ok(Some(refused_for(
+                req,
+                ErrorCode::Refused,
+                message(MessageKey::ChecksFullStop),
+            )));
         }
         Ok(None)
     }
@@ -351,7 +373,7 @@ impl Board {
                 ..
             }
             | ActionParams::UndoGoal { goal_id } => undo_banner(goal_id),
-            ActionParams::HoldWorkspaceDone { card_id } => hold_banner(card_id),
+            ActionParams::HoldWorkspaceDone { card_id, .. } => hold_banner(card_id),
             _ => return,
         };
         if let Some(event) = self.withdrawn(&told, &[UNDO, HOLD]) {
@@ -407,7 +429,7 @@ impl Board {
                 .is_some_and(|file| file.symlink_metadata().is_ok());
         let undo = !matches!(job, Job::Workspace { .. });
         let passed = if stopped {
-            Err(Refusal::Stopped)
+            Err(Refusal::FullStop)
         } else {
             // An undo works on the canonical repository, which may have been changed meanwhile.
             checks.result().and_then(|()| {
@@ -417,7 +439,10 @@ impl Board {
                 }
             })
         };
-        let events = match job {
+        // The landed branch that an undo which is done could not take along.
+        let mut behind = None;
+        let undone = goal_id.clone();
+        let mut events = match job {
             Job::UndoLast {
                 ready,
                 canonical,
@@ -434,14 +459,19 @@ impl Board {
                         // Done as well, as for a whole goal below.
                         UndoLastOutcome::LandingSyncFailed {
                             revert_merge_id,
+                            branch,
                             reason,
                             ..
                         } => {
                             let why = format!("undo done, its landed branch not yet: {reason:?}");
                             log_undo(conn, &goal_id, &repo_id, &why, now);
+                            behind = Some(branch);
                             Ok(revert_merge_id)
                         }
-                        _ => Err(Refusal::Changed),
+                        UndoLastOutcome::LandingBlocked { branch, reason } => {
+                            Err(Refusal::LandingBlocked { branch, reason })
+                        }
+                        _ => Err(Refusal::MainChanged),
                     }
                 });
                 let landed = self.withdrawn(&undo_banner(&goal_id), &[LANDING]);
@@ -457,7 +487,6 @@ impl Board {
                     .first()
                     .map_or_else(String::new, |t| t.merge_id.clone());
                 let guard = &self.folder_guard;
-                let mut taken = None;
                 let done = passed.and_then(|()| {
                     let mut reverts = match apply_undo_goal(
                         conn,
@@ -468,65 +497,87 @@ impl Board {
                         now,
                     )? {
                         UndoGoalOutcome::Undone {
-                            revert_merge_ids,
-                            reverted_branch,
-                            ..
-                        } => {
-                            taken = reverted_branch;
-                            revert_merge_ids
-                        }
+                            revert_merge_ids, ..
+                        } => revert_merge_ids,
                         // Done as well. The manager goes on trying to take the landed branch
                         // along (`recover_pending_reverts`).
                         UndoGoalOutcome::LandingSyncFailed {
                             revert_merge_ids,
+                            branch,
                             reason,
                             ..
                         } => {
                             let why = format!("undo done, its landed branch not yet: {reason:?}");
                             log_undo(conn, &goal_id, &repo_id, &why, now);
+                            behind = Some(branch);
                             revert_merge_ids
                         }
-                        _ => return Err(Refusal::Changed),
+                        UndoGoalOutcome::LandingBlocked { branch, reason } => {
+                            return Err(Refusal::LandingBlocked { branch, reason });
+                        }
+                        _ => return Err(Refusal::MainChanged),
                     };
                     reverts.pop().ok_or(Refusal::Internal)
                 });
                 let landed = self.withdrawn(&undo_banner(&goal_id), &[LANDING]);
-                // The undo is done, so a landing that cannot be read is only not announced.
-                let back =
-                    taken.and_then(|branch| finish::taken_back(conn, &goal_id, branch, now).ok());
-                let mut events = undo_told(conn, goal_id, &repo_id, target, done, landed, now);
-                events.extend(back.into_iter().flatten());
-                events
+                let followed = done.is_ok() && behind.is_none();
+                let mut told =
+                    undo_told(conn, goal_id.clone(), &repo_id, target, done, landed, now);
+                if followed {
+                    told.extend(finish::taken_back(conn, &goal_id));
+                }
+                told
             }
             Job::Workspace {
                 card_id,
                 tree,
                 change,
+                note,
                 opened,
             } => {
-                match passed
-                    .and_then(|()| finish_workspace(conn, &card_id, &tree, &change, &opened, now))
-                {
+                let note = note.as_deref();
+                match passed.and_then(|()| {
+                    finish_workspace(conn, &card_id, &tree, &change, note, &opened, now)
+                }) {
                     Ok(()) => Vec::new(),
                     Err(why) => {
                         if matches!(why, Refusal::Check(_)) {
                             let failed = ["verification_failed".to_owned()];
                             let _ = complete_workspace_fix_with_tree(
-                                conn, &card_id, &tree, &change, &failed, now,
+                                conn, &card_id, &tree, &change, note, &failed, now,
                             );
                         }
                         let _ = orch_store::write(conn, |tx| {
                             keep_held(tx, &card_id, &goal_id, &repo_id, &why, now)
                         });
-                        vec![banner(hold_banner(&card_id), HOLD, &why)]
+                        vec![banner(hold_banner(&card_id), HOLD, why.message())]
                     }
                 }
             }
         };
+        if let Some(branch) = behind {
+            events.push(banner(
+                undo_banner(&undone),
+                UNDO,
+                about_branch(MessageKey::UndoLandingBehind, &branch),
+            ));
+        }
         // A feed that cannot be read now is brought up to date after the step.
         let _ = self.publish(conn, facts, now);
         self.emit_events(events, now);
         true
+    }
+
+    /// The branches that `goals` had landed on have followed their undo at last.
+    pub(crate) fn landings_followed(&self, conn: &Connection, goals: &[String], now: f64) {
+        for goal_id in goals {
+            let mut events = finish::taken_back(conn, goal_id);
+            if events.is_empty() {
+                // The rest of the goal stays landed.
+                events.extend(self.withdrawn(&undo_banner(goal_id), &[UNDO]));
+            }
+            self.emit_events(events, now);
+        }
     }
 }
 
@@ -564,12 +615,12 @@ fn hold_banner(card_id: &str) -> String {
     format!("hold:{card_id}")
 }
 
-fn banner(banner_id: String, kind: &str, why: &Refusal) -> UxEventBody {
+fn banner(banner_id: String, kind: &str, message: MessageRef) -> UxEventBody {
     UxEventBody::Banner {
         banner: Banner {
             banner_id,
             kind: kind.to_owned(),
-            message: why.message(),
+            message,
             expires_at: None,
         },
     }
@@ -599,7 +650,7 @@ fn undo_told(
     };
     log_undo(conn, &goal_id, repo_id, &why.reason("undo"), now);
     vec![
-        banner(undo_banner(&goal_id), UNDO, &why),
+        banner(undo_banner(&goal_id), UNDO, why.message()),
         UxEventBody::Undo {
             goal_id,
             merge_id: target,
@@ -628,6 +679,7 @@ fn finish_workspace(
     card_id: &str,
     tree: &str,
     change: &[NumStat],
+    note: Option<&str>,
     opened: &Value,
     now: f64,
 ) -> Result<(), Refusal> {
@@ -636,7 +688,7 @@ fn finish_workspace(
     if recorded.as_ref() != Some(opened) {
         return Err(Refusal::Changed);
     }
-    match complete_workspace_fix_with_tree(conn, card_id, tree, change, &[], now) {
+    match complete_workspace_fix_with_tree(conn, card_id, tree, change, note, &[], now) {
         Ok(HoldActionOutcome::Applied { .. }) => Ok(()),
         Ok(_) => Err(Refusal::Changed),
         Err(_) => Err(Refusal::Internal),

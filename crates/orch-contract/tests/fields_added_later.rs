@@ -47,6 +47,8 @@ fn proof_row(proof: Option<ProofFailedRef>) -> TodoItem {
         control_apply: None,
         covers: None,
         repo_changes: None,
+        route_off: None,
+        violations: None,
         ..samples::todo_item()
     }
 }
@@ -192,6 +194,8 @@ fn apply_row(control_apply: Option<ControlApplyRef>) -> TodoItem {
         control_apply,
         covers: None,
         repo_changes: None,
+        route_off: None,
+        violations: None,
         ..samples::todo_item()
     }
 }

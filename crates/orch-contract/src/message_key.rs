@@ -1142,10 +1142,88 @@ pub enum MessageKey {
     ViewCardSpec,
     #[serde(rename = "view.events")]
     ViewEvents,
+    #[serde(rename = "hold.workspace.put_back")]
+    HoldWorkspacePutBack,
+    #[serde(rename = "hold.workspace.moved_aside")]
+    HoldWorkspaceMovedAside,
+    #[serde(rename = "hold.workspace.no_changes")]
+    HoldWorkspaceNoChanges,
+    #[serde(rename = "checks.stopped")]
+    ChecksStopped,
+    #[serde(rename = "checks.changed")]
+    ChecksChanged,
+    #[serde(rename = "checks.full_stop")]
+    ChecksFullStop,
+    #[serde(rename = "undo.landing_behind")]
+    UndoLandingBehind,
+    #[serde(rename = "undo.refused.no_checks")]
+    UndoRefusedNoChecks,
+    #[serde(rename = "undo.refused.conflict")]
+    UndoRefusedConflict,
+    #[serde(rename = "undo.refused.in_progress")]
+    UndoRefusedInProgress,
+    #[serde(rename = "undo.refused.repository")]
+    UndoRefusedRepository,
+    #[serde(rename = "undo.refused.branch_checked_out")]
+    UndoRefusedBranchCheckedOut,
+    #[serde(rename = "undo.refused.unsaved_changes")]
+    UndoRefusedUnsavedChanges,
+    #[serde(rename = "undo.refused.branch_missing")]
+    UndoRefusedBranchMissing,
+    #[serde(rename = "undo.refused.branch_moved")]
+    UndoRefusedBranchMoved,
+    #[serde(rename = "undo.refused.other_work")]
+    UndoRefusedOtherWork,
+    #[serde(rename = "brief.landing.reverted_main")]
+    BriefLandingRevertedMain,
+    #[serde(rename = "disabled.not_available_yet")]
+    DisabledNotAvailableYet,
+    #[serde(rename = "copy.show_files")]
+    CopyShowFiles,
+    #[serde(rename = "todo.offering_off.title")]
+    TodoOfferingOffTitle,
+    #[serde(rename = "todo.limits_exhausted.title")]
+    TodoLimitsExhaustedTitle,
+    #[serde(rename = "todo.limits_exhausted.unknown.title")]
+    TodoLimitsExhaustedUnknownTitle,
+    #[serde(rename = "todo.paid_credits.title")]
+    TodoPaidCreditsTitle,
+    #[serde(rename = "todo.credential_missing.cli.title")]
+    TodoCredentialMissingCliTitle,
+    #[serde(rename = "todo.cli_stopped.cli.title")]
+    TodoCliStoppedCliTitle,
+    #[serde(rename = "todo.cli_refused.cli.title")]
+    TodoCliRefusedCliTitle,
+    #[serde(rename = "todo.control_apply.refused.title")]
+    TodoControlApplyRefusedTitle,
+    #[serde(rename = "route.off.content_refused")]
+    RouteOffContentRefused,
+    #[serde(rename = "route.off.model_gone")]
+    RouteOffModelGone,
+    #[serde(rename = "route.off.cli_changed")]
+    RouteOffCliChanged,
+    #[serde(rename = "route.off.secret_leaked")]
+    RouteOffSecretLeaked,
+    #[serde(rename = "place.blocked.processes")]
+    PlaceBlockedProcesses,
+    #[serde(rename = "plan.note.size_raised")]
+    PlanNoteSizeRaised,
+    #[serde(rename = "plan.note.names_test_file")]
+    PlanNoteNamesTestFile,
+    #[serde(rename = "plan.note.names_outside_file")]
+    PlanNoteNamesOutsideFile,
+    #[serde(rename = "plan.note.joined_lineage")]
+    PlanNoteJoinedLineage,
+    #[serde(rename = "violation.control_file")]
+    ViolationControlFile,
+    #[serde(rename = "action.card_start.label")]
+    ActionCardStartLabel,
+    #[serde(rename = "hold.workspace.broken_rule")]
+    HoldWorkspaceBrokenRule,
 }
 
 impl MessageKey {
-    pub const ALL: [MessageKey; 563] = [
+    pub const ALL: [MessageKey; 602] = [
         MessageKey::TodoResumeAllTitle,
         MessageKey::TodoResumePauseTitle,
         MessageKey::TodoResumeScopeTitle,
@@ -1709,6 +1787,45 @@ impl MessageKey {
         MessageKey::ActionHoldRetryGroupLabel,
         MessageKey::ViewCardSpec,
         MessageKey::ViewEvents,
+        MessageKey::HoldWorkspacePutBack,
+        MessageKey::HoldWorkspaceMovedAside,
+        MessageKey::HoldWorkspaceNoChanges,
+        MessageKey::ChecksStopped,
+        MessageKey::ChecksChanged,
+        MessageKey::ChecksFullStop,
+        MessageKey::UndoLandingBehind,
+        MessageKey::UndoRefusedNoChecks,
+        MessageKey::UndoRefusedConflict,
+        MessageKey::UndoRefusedInProgress,
+        MessageKey::UndoRefusedRepository,
+        MessageKey::UndoRefusedBranchCheckedOut,
+        MessageKey::UndoRefusedUnsavedChanges,
+        MessageKey::UndoRefusedBranchMissing,
+        MessageKey::UndoRefusedBranchMoved,
+        MessageKey::UndoRefusedOtherWork,
+        MessageKey::BriefLandingRevertedMain,
+        MessageKey::DisabledNotAvailableYet,
+        MessageKey::CopyShowFiles,
+        MessageKey::TodoOfferingOffTitle,
+        MessageKey::TodoLimitsExhaustedTitle,
+        MessageKey::TodoLimitsExhaustedUnknownTitle,
+        MessageKey::TodoPaidCreditsTitle,
+        MessageKey::TodoCredentialMissingCliTitle,
+        MessageKey::TodoCliStoppedCliTitle,
+        MessageKey::TodoCliRefusedCliTitle,
+        MessageKey::TodoControlApplyRefusedTitle,
+        MessageKey::RouteOffContentRefused,
+        MessageKey::RouteOffModelGone,
+        MessageKey::RouteOffCliChanged,
+        MessageKey::RouteOffSecretLeaked,
+        MessageKey::PlaceBlockedProcesses,
+        MessageKey::PlanNoteSizeRaised,
+        MessageKey::PlanNoteNamesTestFile,
+        MessageKey::PlanNoteNamesOutsideFile,
+        MessageKey::PlanNoteJoinedLineage,
+        MessageKey::ViolationControlFile,
+        MessageKey::ActionCardStartLabel,
+        MessageKey::HoldWorkspaceBrokenRule,
     ];
 
     /// The JSON value.
@@ -2337,6 +2454,45 @@ impl MessageKey {
             MessageKey::ActionHoldRetryGroupLabel => "action.hold_retry_group.label",
             MessageKey::ViewCardSpec => "view.card_spec",
             MessageKey::ViewEvents => "view.events",
+            MessageKey::HoldWorkspacePutBack => "hold.workspace.put_back",
+            MessageKey::HoldWorkspaceMovedAside => "hold.workspace.moved_aside",
+            MessageKey::HoldWorkspaceNoChanges => "hold.workspace.no_changes",
+            MessageKey::ChecksStopped => "checks.stopped",
+            MessageKey::ChecksChanged => "checks.changed",
+            MessageKey::ChecksFullStop => "checks.full_stop",
+            MessageKey::UndoLandingBehind => "undo.landing_behind",
+            MessageKey::UndoRefusedNoChecks => "undo.refused.no_checks",
+            MessageKey::UndoRefusedConflict => "undo.refused.conflict",
+            MessageKey::UndoRefusedInProgress => "undo.refused.in_progress",
+            MessageKey::UndoRefusedRepository => "undo.refused.repository",
+            MessageKey::UndoRefusedBranchCheckedOut => "undo.refused.branch_checked_out",
+            MessageKey::UndoRefusedUnsavedChanges => "undo.refused.unsaved_changes",
+            MessageKey::UndoRefusedBranchMissing => "undo.refused.branch_missing",
+            MessageKey::UndoRefusedBranchMoved => "undo.refused.branch_moved",
+            MessageKey::UndoRefusedOtherWork => "undo.refused.other_work",
+            MessageKey::BriefLandingRevertedMain => "brief.landing.reverted_main",
+            MessageKey::DisabledNotAvailableYet => "disabled.not_available_yet",
+            MessageKey::CopyShowFiles => "copy.show_files",
+            MessageKey::TodoOfferingOffTitle => "todo.offering_off.title",
+            MessageKey::TodoLimitsExhaustedTitle => "todo.limits_exhausted.title",
+            MessageKey::TodoLimitsExhaustedUnknownTitle => "todo.limits_exhausted.unknown.title",
+            MessageKey::TodoPaidCreditsTitle => "todo.paid_credits.title",
+            MessageKey::TodoCredentialMissingCliTitle => "todo.credential_missing.cli.title",
+            MessageKey::TodoCliStoppedCliTitle => "todo.cli_stopped.cli.title",
+            MessageKey::TodoCliRefusedCliTitle => "todo.cli_refused.cli.title",
+            MessageKey::TodoControlApplyRefusedTitle => "todo.control_apply.refused.title",
+            MessageKey::RouteOffContentRefused => "route.off.content_refused",
+            MessageKey::RouteOffModelGone => "route.off.model_gone",
+            MessageKey::RouteOffCliChanged => "route.off.cli_changed",
+            MessageKey::RouteOffSecretLeaked => "route.off.secret_leaked",
+            MessageKey::PlaceBlockedProcesses => "place.blocked.processes",
+            MessageKey::PlanNoteSizeRaised => "plan.note.size_raised",
+            MessageKey::PlanNoteNamesTestFile => "plan.note.names_test_file",
+            MessageKey::PlanNoteNamesOutsideFile => "plan.note.names_outside_file",
+            MessageKey::PlanNoteJoinedLineage => "plan.note.joined_lineage",
+            MessageKey::ViolationControlFile => "violation.control_file",
+            MessageKey::ActionCardStartLabel => "action.card_start.label",
+            MessageKey::HoldWorkspaceBrokenRule => "hold.workspace.broken_rule",
         }
     }
 
@@ -2941,6 +3097,45 @@ impl MessageKey {
             MessageKey::ActionHoldRetryGroupLabel => &[],
             MessageKey::ViewCardSpec => &[],
             MessageKey::ViewEvents => &[],
+            MessageKey::HoldWorkspacePutBack => &["count"],
+            MessageKey::HoldWorkspaceMovedAside => &[],
+            MessageKey::HoldWorkspaceNoChanges => &[],
+            MessageKey::ChecksStopped => &[],
+            MessageKey::ChecksChanged => &[],
+            MessageKey::ChecksFullStop => &[],
+            MessageKey::UndoLandingBehind => &[],
+            MessageKey::UndoRefusedNoChecks => &[],
+            MessageKey::UndoRefusedConflict => &["card_id"],
+            MessageKey::UndoRefusedInProgress => &[],
+            MessageKey::UndoRefusedRepository => &[],
+            MessageKey::UndoRefusedBranchCheckedOut => &[],
+            MessageKey::UndoRefusedUnsavedChanges => &[],
+            MessageKey::UndoRefusedBranchMissing => &[],
+            MessageKey::UndoRefusedBranchMoved => &[],
+            MessageKey::UndoRefusedOtherWork => &[],
+            MessageKey::BriefLandingRevertedMain => &[],
+            MessageKey::DisabledNotAvailableYet => &[],
+            MessageKey::CopyShowFiles => &[],
+            MessageKey::TodoOfferingOffTitle => &["offering_id"],
+            MessageKey::TodoLimitsExhaustedTitle => &["resets_local"],
+            MessageKey::TodoLimitsExhaustedUnknownTitle => &[],
+            MessageKey::TodoPaidCreditsTitle => &["harness"],
+            MessageKey::TodoCredentialMissingCliTitle => &["harness"],
+            MessageKey::TodoCliStoppedCliTitle => &["harness"],
+            MessageKey::TodoCliRefusedCliTitle => &["harness"],
+            MessageKey::TodoControlApplyRefusedTitle => &["problems"],
+            MessageKey::RouteOffContentRefused => &[],
+            MessageKey::RouteOffModelGone => &[],
+            MessageKey::RouteOffCliChanged => &[],
+            MessageKey::RouteOffSecretLeaked => &[],
+            MessageKey::PlaceBlockedProcesses => &[],
+            MessageKey::PlanNoteSizeRaised => &[],
+            MessageKey::PlanNoteNamesTestFile => &[],
+            MessageKey::PlanNoteNamesOutsideFile => &[],
+            MessageKey::PlanNoteJoinedLineage => &[],
+            MessageKey::ViolationControlFile => &["code"],
+            MessageKey::ActionCardStartLabel => &[],
+            MessageKey::HoldWorkspaceBrokenRule => &["code"],
         }
     }
 
@@ -3512,6 +3707,45 @@ impl MessageKey {
             MessageKey::ActionHoldRetryGroupLabel => &[],
             MessageKey::ViewCardSpec => &[],
             MessageKey::ViewEvents => &[],
+            MessageKey::HoldWorkspacePutBack => &[],
+            MessageKey::HoldWorkspaceMovedAside => &["path"],
+            MessageKey::HoldWorkspaceNoChanges => &[],
+            MessageKey::ChecksStopped => &[],
+            MessageKey::ChecksChanged => &[],
+            MessageKey::ChecksFullStop => &[],
+            MessageKey::UndoLandingBehind => &["branch"],
+            MessageKey::UndoRefusedNoChecks => &[],
+            MessageKey::UndoRefusedConflict => &[],
+            MessageKey::UndoRefusedInProgress => &[],
+            MessageKey::UndoRefusedRepository => &[],
+            MessageKey::UndoRefusedBranchCheckedOut => &["branch"],
+            MessageKey::UndoRefusedUnsavedChanges => &["branch"],
+            MessageKey::UndoRefusedBranchMissing => &["branch"],
+            MessageKey::UndoRefusedBranchMoved => &["branch"],
+            MessageKey::UndoRefusedOtherWork => &["branch"],
+            MessageKey::BriefLandingRevertedMain => &["branch"],
+            MessageKey::DisabledNotAvailableYet => &[],
+            MessageKey::CopyShowFiles => &[],
+            MessageKey::TodoOfferingOffTitle => &[],
+            MessageKey::TodoLimitsExhaustedTitle => &[],
+            MessageKey::TodoLimitsExhaustedUnknownTitle => &[],
+            MessageKey::TodoPaidCreditsTitle => &[],
+            MessageKey::TodoCredentialMissingCliTitle => &[],
+            MessageKey::TodoCliStoppedCliTitle => &[],
+            MessageKey::TodoCliRefusedCliTitle => &[],
+            MessageKey::TodoControlApplyRefusedTitle => &[],
+            MessageKey::RouteOffContentRefused => &[],
+            MessageKey::RouteOffModelGone => &[],
+            MessageKey::RouteOffCliChanged => &[],
+            MessageKey::RouteOffSecretLeaked => &[],
+            MessageKey::PlaceBlockedProcesses => &[],
+            MessageKey::PlanNoteSizeRaised => &[],
+            MessageKey::PlanNoteNamesTestFile => &["path"],
+            MessageKey::PlanNoteNamesOutsideFile => &["path"],
+            MessageKey::PlanNoteJoinedLineage => &["lineage"],
+            MessageKey::ViolationControlFile => &["file"],
+            MessageKey::ActionCardStartLabel => &[],
+            MessageKey::HoldWorkspaceBrokenRule => &["paths"],
         }
     }
 }

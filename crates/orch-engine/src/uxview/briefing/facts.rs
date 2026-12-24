@@ -6,8 +6,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use orch_contract::ids::Kind;
 use orch_contract::{
-    CliBlock, LimitDelta, ModelUsage, OutputBlock, ProofKind, ProofPath, SpecAmendment, TargetRef,
-    TrustedBase,
+    BriefStats, CliBlock, LimitDelta, ModelConfidence, ModelInfo, ModelPair, ModelUsage,
+    OutputBlock, ProofKind, ProofPath, SpecAmendment, TargetRef, TrustedBase,
 };
 use orch_store::{Connection, StoreError, read, v4};
 use serde_json::Value;
@@ -23,6 +23,7 @@ const WEEKLY: [&str; 2] = ["seven_day", "weekly"];
 const SAME_RESET_S: f64 = 60.0;
 
 struct Offering {
+    harness: String,
     model: String,
     alias: String,
     vendor: String,
@@ -33,6 +34,8 @@ type Offerings = HashMap<String, Offering>;
 
 /// One attempt or verdict: the offering asked for and the model that answered, if known.
 struct Run {
+    /// The attempt, or the one the verdict is about.
+    attempt: String,
     offering: String,
     served: Option<String>,
     /// The vendor and model the run itself recorded. An alias can be pointed at another model
@@ -42,8 +45,9 @@ struct Run {
 }
 
 fn offerings(conn: &Connection) -> Result<Offerings, StoreError> {
-    let mut stmt =
-        conn.prepare("SELECT id, model, model_alias, model_vendor, limit_owner FROM offerings")?;
+    let mut stmt = conn.prepare(
+        "SELECT id, model, model_alias, model_vendor, limit_owner, harness FROM offerings",
+    )?;
     let rows = stmt.query_map([], |r| {
         Ok((
             r.get::<_, String>(0)?,
@@ -52,6 +56,7 @@ fn offerings(conn: &Connection) -> Result<Offerings, StoreError> {
                 alias: r.get(2)?,
                 vendor: r.get(3)?,
                 account: r.get(4)?,
+                harness: r.get(5)?,
             },
         ))
     })?;
@@ -67,14 +72,14 @@ fn runs(
     to: f64,
 ) -> Result<Vec<Run>, StoreError> {
     let mut stmt = conn.prepare(
-        "SELECT a.offering_id, a.served_model, k.value, 0 FROM attempts a \
+        "SELECT a.offering_id, a.served_model, k.value, 0, a.id FROM attempts a \
          JOIN cards c ON c.id = a.card_id \
          LEFT JOIN kv k ON k.key = 'attempt:' || a.id || ':builder' \
          WHERE a.host_id != 'human' \
            AND ((?1 IS NULL AND a.started_at <= ?3 AND COALESCE(a.ended_at, ?3) >= ?2) \
                 OR c.goal_id = ?1) \
          UNION ALL \
-         SELECT v.verifier_offering, v.served_model, k.value, 1 FROM verdicts v \
+         SELECT v.verifier_offering, v.served_model, k.value, 1, v.attempt_id FROM verdicts v \
          JOIN cards c ON c.id = v.card_id \
          LEFT JOIN kv k ON k.key = 'verdict:' || v.id || ':verifier' \
          WHERE (?1 IS NULL AND v.created_at BETWEEN ?2 AND ?3) OR c.goal_id = ?1",
@@ -89,6 +94,7 @@ fn runs(
                 .get::<_, Option<String>>(2)?
                 .and_then(|text| recorded(&text)),
             judged: r.get(3)?,
+            attempt: r.get(4)?,
         })
     })?;
     Ok(rows.collect::<Result<_, _>>()?)
@@ -296,13 +302,10 @@ pub(super) fn amendments(
     Ok(out)
 }
 
-/// The companies of the judges whose PASS counted: one that can open the merge gate, on the
-/// work of a card that was kept. A PASS on work that was done again afterwards did not count.
-fn judges(
-    conn: &Connection,
-    goal_id: &str,
-    offerings: &Offerings,
-) -> Result<Vec<String>, StoreError> {
+/// The card and the judge of each PASS of the goal that counted: one that can open the merge
+/// gate, on the work of a card that was kept. A PASS on work that was done again afterwards did
+/// not count.
+fn passes(conn: &Connection, goal_id: &str) -> Result<Vec<(String, Run)>, StoreError> {
     let mut stmt = conn.prepare(
         "SELECT v.card_id, v.attempt_id, v.verifier_offering, v.served_model, k.value \
          FROM verdicts v JOIN cards c ON c.id = v.card_id \
@@ -314,8 +317,8 @@ fn judges(
     let rows = stmt.query_map([goal_id], |r| {
         Ok((
             r.get::<_, String>(0)?,
-            r.get::<_, String>(1)?,
             Run {
+                attempt: r.get(1)?,
                 offering: r.get(2)?,
                 served: r
                     .get::<_, Option<String>>(3)?
@@ -327,15 +330,24 @@ fn judges(
             },
         ))
     })?;
-    let passes: Vec<_> = rows.collect::<Result<_, _>>()?;
-    let last: HashMap<&str, &str> = passes
+    let mut passes: Vec<(String, Run)> = rows.collect::<Result<_, _>>()?;
+    let last: HashMap<String, String> = passes
         .iter()
-        .map(|(card, attempt, _)| (card.as_str(), attempt.as_str()))
+        .map(|(card, run)| (card.clone(), run.attempt.clone()))
         .collect();
-    let vendors: BTreeSet<String> = passes
+    passes.retain(|(card, run)| last.get(card) == Some(&run.attempt));
+    Ok(passes)
+}
+
+/// The companies of the judges whose PASS counted.
+fn judges(
+    conn: &Connection,
+    goal_id: &str,
+    offerings: &Offerings,
+) -> Result<Vec<String>, StoreError> {
+    let vendors: BTreeSet<String> = passes(conn, goal_id)?
         .iter()
-        .filter(|(card, attempt, _)| last.get(card.as_str()) == Some(&attempt.as_str()))
-        .map(|(_, _, run)| vendor_of(run, offerings))
+        .map(|(_, run)| vendor_of(run, offerings))
         .filter(|v| !v.is_empty())
         .collect();
     Ok(vendors.into_iter().collect())
@@ -363,6 +375,76 @@ fn checks(conn: &Connection, goal_id: &str) -> Result<Vec<String>, StoreError> {
         }
     }
     Ok(out)
+}
+
+/// What the records say of the model of one run.
+fn info_of(run: &Run, offerings: &Offerings) -> ModelInfo {
+    let asked = offerings.get(&run.offering);
+    let named = |name: &String| (!name.trim().is_empty()).then(|| name.clone());
+    let requested = match &run.asked {
+        Some((_, model)) => Some(model.clone()),
+        None => asked.and_then(|o| named(&o.model)),
+    };
+    let mismatch = match (&requested, &run.served) {
+        (Some(requested), Some(served)) => !same_model(requested, served),
+        _ => false,
+    };
+    ModelInfo {
+        harness: asked.map(|o| o.harness.clone()).unwrap_or_default(),
+        cli_version: None,
+        vendor: vendor_of(run, offerings),
+        alias: asked.and_then(|o| named(&o.alias)),
+        confidence: match (&run.served, &requested) {
+            (Some(_), _) => ModelConfidence::ServedConfirmed,
+            (None, Some(_)) => ModelConfidence::Requested,
+            (None, None) => ModelConfidence::Unknown,
+        },
+        requested,
+        reported: None,
+        served: run.served.iter().cloned().collect(),
+        effort: None,
+        mismatch,
+    }
+}
+
+/// Which model made and which one judged the goal's cards, by the PASSes that counted. `None`
+/// when there are none. A person's own fix has no maker here.
+pub(super) fn pairs(
+    conn: &Connection,
+    goal_id: &str,
+) -> Result<Option<Vec<ModelPair>>, StoreError> {
+    let offerings = offerings(conn)?;
+    let makers: HashMap<String, Run> = runs(conn, Some(goal_id), 0.0, 0.0)?
+        .into_iter()
+        .filter(|r| !r.judged)
+        .map(|r| (r.attempt.clone(), r))
+        .collect();
+    let name = |run: &Run| (vendor_of(run, &offerings), label_of(run, &offerings));
+    let mut by_pair = BTreeMap::new();
+    for (card, judge) in passes(conn, goal_id)? {
+        let Some(maker) = makers.get(&judge.attempt) else {
+            continue;
+        };
+        let (_, cards) = by_pair
+            .entry((name(maker), name(&judge)))
+            .or_insert_with(|| {
+                let models = (info_of(maker, &offerings), info_of(&judge, &offerings));
+                (models, BTreeSet::new())
+            });
+        cards.insert(card);
+    }
+    let mut out: Vec<ModelPair> = by_pair
+        .into_values()
+        .map(|((maker, judge), cards)| ModelPair {
+            maker,
+            judge,
+            cards: i64::try_from(cards.len()).unwrap_or(i64::MAX),
+        })
+        .collect();
+    // Stable: ties keep the order of their names.
+    out.sort_by_key(|p| -p.cards);
+    out.truncate(BriefStats::PAIRS_MAX);
+    Ok((!out.is_empty()).then_some(out))
 }
 
 /// The pinned tests the goal's cards had to pass, the checks that ran, and who judged them.
@@ -407,6 +489,8 @@ pub(super) fn trusted_base(
         checks: checks(conn, goal_id)?,
         judge_vendors: judges(conn, goal_id, &offerings(conn)?)?,
         stubs_assumptions: Vec::new(),
+        protected_changes: None,
+        false_tests_blocked: None,
     }))
 }
 
@@ -440,8 +524,8 @@ pub(super) fn outputs(conn: &Connection, goal_id: &str) -> Result<Vec<OutputBloc
 #[cfg(test)]
 mod tests {
     use orch_contract::{
-        Blueprint, CommandSpec, EnvVar, LimitDelta, ModelUsage, OutputBlock, ProofKind, ProofPath,
-        ProofStep, TrustedBase,
+        Blueprint, CommandSpec, EnvVar, LimitDelta, ModelConfidence, ModelUsage, OutputBlock,
+        ProofKind, ProofPath, ProofStep, TrustedBase,
     };
     use orch_store::{Connection, v4};
     use serde_json::{Value, json};
@@ -751,6 +835,8 @@ mod tests {
                 checks: Vec::new(),
                 judge_vendors: vec!["google".to_owned()],
                 stubs_assumptions: Vec::new(),
+                protected_changes: None,
+                false_tests_blocked: None
             })
         );
         let away = generate_away_briefing(&mut conn, NOW - 250.0, 0.7, NOW + 1.0)
@@ -1095,6 +1181,59 @@ mod tests {
         let base = goal_done(&mut conn).trusted_base.expect("pinned tests");
 
         assert_eq!(base.judge_vendors, ["openai"]);
+    }
+
+    #[test]
+    fn a_pair_names_who_made_the_work_and_who_let_it_through() {
+        let (_dir, mut conn) = setup();
+        let served = Some("claude-sonnet-5-1");
+        attempt(&conn, "A1", "C00001", "claude-sonnet", served);
+        attempt(&conn, "A2", "C00002", "claude-sonnet", served);
+        // Done again by another model, which the same judge let through.
+        attempt(&conn, "A3", "C00002", "gemini-pro", None);
+        for (id, card, attempt, by, at) in [
+            ("V1", "C00001", "A1", "gemini-pro", 100.0),
+            ("V2", "C00002", "A2", "gemini-pro", 90.0),
+            ("V3", "C00002", "A3", "claude-sonnet", 80.0),
+        ] {
+            judged(
+                &conn,
+                id,
+                (card, attempt),
+                by,
+                "PASS",
+                "cross_vendor",
+                NOW - at,
+            );
+        }
+
+        let pairs = goal_done(&mut conn).stats.pairs.expect("pairs");
+
+        let told: Vec<_> = pairs
+            .iter()
+            .map(|p| {
+                (
+                    p.maker.vendor.as_str(),
+                    p.maker.served.as_slice(),
+                    p.judge.requested.as_deref(),
+                    p.cards,
+                )
+            })
+            .collect();
+        assert_eq!(
+            told,
+            [
+                (
+                    "anthropic",
+                    &["claude-sonnet-5-1".to_owned()][..],
+                    Some("gemini-pro"),
+                    1
+                ),
+                ("google", &[][..], Some("sonnet"), 1),
+            ]
+        );
+        assert_eq!(pairs[0].maker.confidence, ModelConfidence::ServedConfirmed);
+        assert_eq!(pairs[1].judge.confidence, ModelConfidence::Requested);
     }
 
     #[test]

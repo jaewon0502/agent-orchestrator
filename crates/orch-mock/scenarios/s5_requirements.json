@@ -1,5 +1,5 @@
 {
-  "about": "Screen 5 with the results the person asked for: every requirement of the blueprint with its cards, the tests that show it and whether it is met, one of them not checked by any test; the findings of the judges that stopped no merge, worst first; how the checks ended and how large the change is. Somebody moved the branch orch/G3, so the banner suggests another name and landing_apply sends exactly that name (DESIGN.md §25.6, §27.5 landing_apply, §27.10 RequirementResult, JudgeNote, CheckCounts, ChangeSize).",
+  "about": "Screen 5 with the results the person asked for: every requirement of the blueprint with its cards, the tests that show it and whether it is met, one of them not checked by any test; the findings of the judges that stopped no merge, worst first; how the checks ended and how large the change is. Somebody moved the branch orch/G3, so the banner suggests another name and landing_apply sends exactly that name (DESIGN.md §25.6, §27.5 landing_apply, §27.10 RequirementResult, JudgeNote, CheckCounts, ChangeSize). The briefing also says which model made and which judged how many cards (`BriefStats.pairs`), how many changes of protected files and how many false tests were stopped (`TrustedBase`), and who approved the hard-to-undo change (`OneWayFlag.approval`). The diff names the cards of each file and their kinds. Undoing the last merge is refused at once with its reason: the person has the landed branch open (`undo.refused.branch_checked_out`).",
   "snapshot": {
     "contract_version": "current",
     "run_id": "run-1",
@@ -632,6 +632,33 @@
           }
         }
       ]
+    },
+    {
+      "match": {
+        "action": "undo_last_merge",
+        "params": {
+          "goal_id": "G3"
+        }
+      },
+      "response": {
+        "request_id": "",
+        "status": "rejected",
+        "error": {
+          "code": "refused",
+          "message": {
+            "key": "undo.refused.branch_checked_out",
+            "args": {},
+            "text_args": {
+              "branch": {
+                "text": "orch/G3-2",
+                "origin": "human",
+                "tainted": false,
+                "truncated": false
+              }
+            }
+          }
+        }
+      }
     }
   ],
   "queries": {
@@ -666,14 +693,14 @@
             "label": "model-a",
             "vendor": "anthropic",
             "attempts": 7,
-            "verdicts": 0,
+            "verdicts": 2,
             "confirmed": true
           },
           {
             "label": "model-b",
             "vendor": "google",
             "attempts": 2,
-            "verdicts": 9,
+            "verdicts": 7,
             "confirmed": true
           }
         ],
@@ -687,7 +714,63 @@
           "files": 23,
           "added": 1184,
           "removed": 96
-        }
+        },
+        "pairs": [
+          {
+            "maker": {
+              "harness": "claude",
+              "cli_version": null,
+              "vendor": "anthropic",
+              "alias": null,
+              "requested": "model-a",
+              "reported": null,
+              "served": [],
+              "confidence": "requested",
+              "effort": null,
+              "mismatch": false
+            },
+            "judge": {
+              "harness": "agy",
+              "cli_version": null,
+              "vendor": "google",
+              "alias": null,
+              "requested": "model-b",
+              "reported": null,
+              "served": [],
+              "confidence": "requested",
+              "effort": null,
+              "mismatch": false
+            },
+            "cards": 7
+          },
+          {
+            "maker": {
+              "harness": "agy",
+              "cli_version": null,
+              "vendor": "google",
+              "alias": null,
+              "requested": "model-b",
+              "reported": null,
+              "served": [],
+              "confidence": "requested",
+              "effort": null,
+              "mismatch": false
+            },
+            "judge": {
+              "harness": "claude",
+              "cli_version": null,
+              "vendor": "anthropic",
+              "alias": null,
+              "requested": "model-a",
+              "reported": null,
+              "served": [],
+              "confidence": "requested",
+              "effort": null,
+              "mismatch": false
+            },
+            "cards": 2
+          }
+        ]
       },
       "outputs": [
         {
@@ -895,6 +978,7 @@
           "feature_map_format"
         ],
         "judge_vendors": [
+          "anthropic",
           "google"
         ],
         "stubs_assumptions": [
@@ -910,7 +994,9 @@
               }
             }
           }
-        ]
+        ],
+        "protected_changes": 0,
+        "false_tests_blocked": 1
       },
       "amendments": [],
       "one_way": [
@@ -949,6 +1035,10 @@
             "origin": "model",
             "tainted": true,
             "truncated": false
+          },
+          "approval": {
+            "at": 1765399400.0,
+            "by": "human"
           }
         }
       ],
@@ -1479,6 +1569,51 @@
       ],
       "unexercised_transitions": [],
       "created_at": 1765400030.0
+    },
+    "diff": {
+      "base_short": "5d6e7f8",
+      "head_short": "9c1e0b2",
+      "truncated": false,
+      "files": [
+        {
+          "path": "src/filter.ts",
+          "status": "modified",
+          "added": 18,
+          "removed": 4,
+          "hunks": {
+            "text": "@@ -12,6 +12,20 @@\n+export function byCategory(places, cat) {",
+            "origin": "worker",
+            "tainted": true,
+            "truncated": false
+          },
+          "truncated": false,
+          "card_ids": [
+            "C00017"
+          ],
+          "card_kinds": [
+            "build"
+          ]
+        },
+        {
+          "path": "tests/filter.spec.ts",
+          "status": "added",
+          "added": 26,
+          "removed": 0,
+          "hunks": {
+            "text": "@@ -0,0 +1,26 @@\n+test('keeps only the chosen category', async () => {",
+            "origin": "worker",
+            "tainted": true,
+            "truncated": false
+          },
+          "truncated": false,
+          "card_ids": [
+            "C00018"
+          ],
+          "card_kinds": [
+            "test"
+          ]
+        }
+      ]
     }
   }
 }

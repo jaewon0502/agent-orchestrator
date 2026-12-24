@@ -109,10 +109,19 @@ pub enum TodoKind {
     LessonSuggest,
     #[serde(rename = "arena_result")]
     ArenaResult,
+    // The engine switched a route off by itself; `TodoItem.route_off` says which and why.
+    #[serde(rename = "offering_off")]
+    OfferingOff,
+    // Every account the work could use has used up its limit.
+    #[serde(rename = "limits_exhausted")]
+    LimitsExhausted,
+    // The subscription is used up and the work goes on with bought credits.
+    #[serde(rename = "paid_credits")]
+    PaidCredits,
 }
 
 impl TodoKind {
-    pub const ALL: [TodoKind; 35] = [
+    pub const ALL: [TodoKind; 38] = [
         TodoKind::ResumeAll,
         TodoKind::ResumePause,
         TodoKind::ResumeScope,
@@ -148,6 +157,9 @@ impl TodoKind {
         TodoKind::ModelPlanChanged,
         TodoKind::LessonSuggest,
         TodoKind::ArenaResult,
+        TodoKind::OfferingOff,
+        TodoKind::LimitsExhausted,
+        TodoKind::PaidCredits,
     ];
 
     /// The JSON value.
@@ -188,6 +200,9 @@ impl TodoKind {
             TodoKind::ModelPlanChanged => "model_plan_changed",
             TodoKind::LessonSuggest => "lesson_suggest",
             TodoKind::ArenaResult => "arena_result",
+            TodoKind::OfferingOff => "offering_off",
+            TodoKind::LimitsExhausted => "limits_exhausted",
+            TodoKind::PaidCredits => "paid_credits",
         }
     }
 }
@@ -330,11 +345,23 @@ pub struct TodoItem {
     /// `repo_change.*` lines, each key once. Added after the contract was fixed, as `proof` is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repo_changes: Option<Vec<MessageRef>>,
+    /// The route an `offering_off` row is about and why it is off (`route.off.*` or
+    /// `route.skip.*`), so a screen sends `offering_enable{offering_id}` from the row alone. A
+    /// row without that action is one the person cannot switch on here. Added after the contract
+    /// was fixed, as `proof` is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_off: Option<RouteSkip>,
+    /// Why the changed control files are not applied, on a `control_apply` row without the
+    /// action: `violation.control_file` lines, at most `VIOLATIONS_MAX`; the title counts them
+    /// all. Added after the contract was fixed, as `proof` is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub violations: Option<Vec<Violation>>,
 }
 
 impl TodoItem {
     /// The most cards one row covers; the engine starts another row for more.
     pub const COVERS_MAX: usize = 50;
+    pub const VIOLATIONS_MAX: usize = 20;
 }
 
 /// DESIGN.md §27.4 `TodoBoard`.

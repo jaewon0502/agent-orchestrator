@@ -2,7 +2,7 @@
 //! Never materialize the candidate or interpret a command in this phase.
 //! An incomplete inspection can establish a failure but cannot establish a pass.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
 use std::sync::{Mutex, PoisonError};
@@ -34,6 +34,9 @@ const MAX_NAMES: usize = 1000;
 #[derive(Debug, PartialEq, Eq)]
 pub struct Inspection {
     pub failures: Vec<&'static str>,
+    /// The failures about where a file is, not what is in it, each with that path. They come
+    /// first in `failures`.
+    pub paths: Vec<(&'static str, String)>,
     /// False for paths that cannot be identified losslessly (PORTING.md §6).
     pub complete: bool,
 }
@@ -76,6 +79,7 @@ pub fn inspect(
 /// and submodules go wherever they are, since a link called `.vscode` turns any other folder
 /// into a protected one; a link of the start tree makes what it leads to protected in the same
 /// way. No other change is touched: a name the checks refuse is left for them to refuse.
+/// Returns the new tree and the paths that were put back, in order.
 ///
 /// # Errors
 /// Propagates Git failures.
@@ -86,7 +90,7 @@ pub fn put_back_protected(
     tree: &str,
     acceptance_paths: &[String],
     full_test: Option<&DoneCriterion>,
-) -> std::result::Result<String, CanonicalError> {
+) -> std::result::Result<(String, Vec<OsString>), CanonicalError> {
     let start = git.ls_tree(start_tree)?;
     let collect =
         pytest_collect::from_entries(git, &start, spec.done_criteria.iter().chain(full_test))?;
@@ -99,7 +103,7 @@ pub fn put_back_protected(
     any.owns_paths.push("**".into());
     let links = links(git, &start)?;
     let changes = git.changes::<&str>(start_tree, tree, &[])?;
-    let mut back = HashSet::new();
+    let mut back = BTreeSet::new();
     for change in &changes {
         for name in names(&glob_text(&change.path), &links) {
             // The characters that make a whole name refused say nothing of what it names.
@@ -115,7 +119,7 @@ pub fn put_back_protected(
         }
     }
     if back.is_empty() {
-        return Ok(tree.to_owned());
+        return Ok((tree.to_owned(), Vec::new()));
     }
     // A link or a file may stand where the start tree has a folder, and the other way round.
     let put_back = |path: &OsStr| Path::new(path).ancestors().any(|p| back.contains(p));
@@ -127,7 +131,11 @@ pub fn put_back_protected(
         .collect();
     entries.retain(|path, _| !put_back(path) && !folders.contains(Path::new(path)));
     entries.extend(restored.into_iter().map(|(p, e)| (p.clone(), e.clone())));
-    git.write_tree(&entries)
+    let paths = back
+        .iter()
+        .map(|path| path.as_os_str().to_owned())
+        .collect();
+    Ok((git.write_tree(&entries)?, paths))
 }
 
 /// The links in `entries` that lead to a place in the same tree, each with that place.
@@ -211,10 +219,8 @@ fn scan(
     shadows: Option<&[String]>,
 ) -> std::result::Result<Inspection, CanonicalError> {
     let changes = git.changes::<&str>(start, tree, &[])?;
-    let mut failures: Vec<_> = nonexec::check(git, &changes, spec, acceptance, collect, shadows)?
-        .into_iter()
-        .map(|(code, _)| code)
-        .collect();
+    let paths = nonexec::check(git, &changes, spec, acceptance, collect, shadows)?;
+    let mut failures: Vec<_> = paths.iter().map(|(code, _)| *code).collect();
     let lossless = changes.iter().all(|c| c.path.to_str().is_some());
     let mut patch = added::parse(&git.diff_text::<&str>(start, tree, &[])?);
     let mut omitted = Vec::new();
@@ -308,6 +314,7 @@ fn scan(
     }
     Ok(Inspection {
         failures,
+        paths,
         complete: lossless,
     })
 }
@@ -759,7 +766,9 @@ mod tests {
         let opened = |kind, start: &[(&str, &str)], after: &[(&str, &str)]| {
             let spec = CardSpec::new("check", kind, "Example", "Example");
             let acceptance = ["tests/acceptance/**".to_owned()];
-            put_back_protected(&git, &spec, &tree(start), &tree(after), &acceptance, None).unwrap()
+            put_back_protected(&git, &spec, &tree(start), &tree(after), &acceptance, None)
+                .unwrap()
+                .0
         };
         let start = [
             (".envrc", "a"),
@@ -832,7 +841,9 @@ mod tests {
         let opened = |start: &[(&str, &str)], after: &[(&str, &str)]| {
             let spec = CardSpec::new("check", CardKind::Build, "Example", "Example");
             let (start, after) = (tree_of(&git, start), tree_of(&git, after));
-            put_back_protected(&git, &spec, &start, &after, &[], None).unwrap()
+            put_back_protected(&git, &spec, &start, &after, &[], None)
+                .unwrap()
+                .0
         };
         let links = [
             // A folder, a file, and a link inside a linked folder.

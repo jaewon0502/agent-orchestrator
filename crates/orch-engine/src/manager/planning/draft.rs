@@ -21,7 +21,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::cards::{IntakeError, parse_cards};
+use crate::clean::clean_text;
 use crate::diff::valid_relative_path;
+use crate::intake::{IntakeResult, Note};
 use crate::junit::PYTEST;
 use crate::model::CardSpec;
 use crate::phase0::blueprint::lands_alone;
@@ -383,6 +385,7 @@ fn assemble(
                     remote: None,
                     auto_apply: lands_alone(base.approval_mode == ApprovalMode::Auto, base.landing),
                     available: base.available.clone(),
+                    remote_public: None,
                 },
                 limits: base.limits.clone(),
             },
@@ -408,6 +411,7 @@ fn assemble(
         applied_skills: Vec::new(),
         requirements: None,
         follows_goal: None,
+        one_way: None,
     })
 }
 
@@ -618,6 +622,7 @@ pub(super) fn edited(
                 args: BTreeMap::from([("code".to_owned(), Scalar::Str(code.to_owned()))]),
                 text_args: BTreeMap::new(),
             },
+            reason: None,
         }]
     };
     let file: DesignFile = toml::from_str(toml).map_err(|e| {
@@ -892,12 +897,21 @@ pub(super) fn cards(answer: &str) -> Result<Result<Vec<CardSpec>, Vec<IntakeErro
     Ok(parse_cards(&json!({"cards": file}).to_string()))
 }
 
-/// Intake refusals as the screen's violations: a code and the card, never a worker's text.
-pub(super) fn violations(errors: &[IntakeError]) -> Vec<Violation> {
+/// Intake refusals as the screen's violations: a code, the card, and as `reason` the names and
+/// paths the rule found in the file, which `origin` wrote.
+pub(super) fn violations(errors: &[IntakeError], origin: TextOrigin) -> Vec<Violation> {
     errors
         .iter()
         .map(|e| {
             let code = e.code.as_str();
+            let found = e.why.found().map(|text| {
+                let text = clean_text(&text);
+                let max = Violation::REASON_MAX_CHARS;
+                let mut reason =
+                    DisplayText::new(text.chars().take(max).collect::<String>(), origin);
+                reason.truncated = text.chars().count() > max;
+                reason
+            });
             Violation {
                 field_path: e
                     .slug
@@ -909,9 +923,41 @@ pub(super) fn violations(errors: &[IntakeError]) -> Vec<Violation> {
                     args: BTreeMap::from([("code".to_owned(), Scalar::Str(code.to_owned()))]),
                     text_args: BTreeMap::new(),
                 },
+                reason: found,
             }
         })
         .collect()
+}
+
+/// What intake noticed about the accepted card `slug` and its author may want to change.
+fn notes(tried: &IntakeResult, slug: &str) -> Option<Vec<MessageRef>> {
+    let card = tried.cards.iter().find(|a| a.card.spec.slug == slug)?;
+    let line = |key, text_args| MessageRef {
+        key,
+        args: BTreeMap::new(),
+        text_args,
+    };
+    let about = |key, path: &str| {
+        let path = DisplayText::new(clean_text(path), TextOrigin::Model);
+        line(key, BTreeMap::from([("path".to_owned(), path)]))
+    };
+    let notes: Vec<_> = card
+        .notes
+        .iter()
+        .filter_map(|note| match note {
+            Note::SizeRaised => Some(line(MessageKey::PlanNoteSizeRaised, BTreeMap::new())),
+            Note::InstructionTestFile(p) => Some(about(MessageKey::PlanNoteNamesTestFile, p)),
+            Note::InstructionOutside(p) => Some(about(MessageKey::PlanNoteNamesOutsideFile, p)),
+            Note::JoinedOldest(name, _) => {
+                let name = DisplayText::new(clean_text(name), TextOrigin::Model);
+                let args = BTreeMap::from([("lineage".to_owned(), name)]);
+                Some(line(MessageKey::PlanNoteJoinedLineage, args))
+            }
+            Note::HeldLineages(_) => None,
+        })
+        .take(PlanCard::NOTES_MAX)
+        .collect();
+    (!notes.is_empty()).then_some(notes)
 }
 
 pub(super) fn milestone_of(spec: &CardSpec) -> Option<Milestone> {
@@ -928,6 +974,7 @@ pub(super) fn preview(
     rounds: i64,
     violations: Vec<Violation>,
     limit_safety: LimitSafety,
+    tried: &IntakeResult,
 ) -> PlanPreview {
     let zone_of = |spec: &CardSpec| {
         bp.contracts
@@ -968,6 +1015,7 @@ pub(super) fn preview(
                 route: None,
                 model: None,
                 skills: None,
+                notes: notes(tried, &s.slug),
             })
             .collect(),
         review_rounds: rounds,
@@ -975,6 +1023,7 @@ pub(super) fn preview(
         m1_eta: eta("m1", Some(count(true))),
         total_eta: eta("total", Some(count(false))),
         limit_safety,
+        one_way: None,
     }
 }
 

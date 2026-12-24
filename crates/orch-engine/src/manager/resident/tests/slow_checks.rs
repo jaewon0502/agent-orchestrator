@@ -349,13 +349,165 @@ fn an_undo_is_refused_late_when_main_moved_meanwhile() -> Test {
         wait_until(&mut resident, |r| Ok(refusal(r)?.is_some()))?;
 
         let told = refusal(&resident)?.ok_or("no banner")?;
-        assert_eq!(told.message.key, MessageKey::ErrorConflict);
+        assert_eq!(told.message.key, MessageKey::ChecksChanged);
         let why = recorded(&db)?.ok_or("no event")?;
         assert_eq!(why["reason"], "undo refused: state changed");
         assert_eq!(git.rev_parse(MAIN_REF)?, moved);
         assert_eq!(goal(&db)?, ("done".into(), "briefing".into()));
         assert!(work::get_committing(&db, Some("R1"))?.is_empty());
         assert_eq!(pending_count(&db)?, 0);
+    }
+    Ok(())
+}
+
+/// What the person does in their own repository `src`.
+fn persons_git(src: &Path, args: &[&str]) -> Test {
+    let who = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
+    let mut run = std::process::Command::new("git");
+    let out = run.current_dir(src).args(who).args(args).output()?;
+    assert!(out.status.success(), "git {args:?}: {out:?}");
+    Ok(())
+}
+
+/// What the person did in their own repository while the checks ran is not a change of `main`,
+/// and trying again helps only once they have cleared it.
+#[test]
+fn an_undo_refused_late_names_the_landed_branch_that_cannot_take_it() -> Test {
+    for undo in [undo_goal(), undo_last()] {
+        let tmp = tempfile::tempdir()?;
+        let (paths, mut db) = startable(tmp.path())?;
+        let outside = tempfile::tempdir()?;
+        let src = outside.path().canonicalize()?.join("source-repo");
+        let (git, merged, lock) = landed_goal(&paths, &mut db, &src)?;
+        fs::remove_file(lock)?;
+        let clock = StepClock(Cell::new(100.0));
+        let mut measure = roomy;
+        let mut resident = resident_at(&paths, &clock, &mut measure)?;
+        let gate = Gate::default();
+        serve(&mut resident, gate.board())?;
+
+        let answer = confirmed(&mut resident, "undo", undo)?;
+        assert_eq!(answer.status, ActionStatus::Accepted, "{answer:?}");
+        persons_git(&src, &["checkout", "-q", "orch/G3"])?;
+        gate.open();
+        wait_until(&mut resident, |r| Ok(refusal(r)?.is_some()))?;
+
+        let told = refusal(&resident)?.ok_or("no banner")?.message;
+        assert_eq!(told.key, MessageKey::UndoRefusedBranchCheckedOut);
+        assert_eq!(told.text_args["branch"].text(), "orch/G3");
+        let why = recorded(&db)?.ok_or("no event")?;
+        assert_eq!(
+            why["reason"],
+            "undo refused: its landed branch cannot take it: BranchCheckedOut"
+        );
+        assert_eq!(git.rev_parse(MAIN_REF)?, merged);
+        assert_eq!(undo_rows(&db)?, (0, 0));
+    }
+    Ok(())
+}
+
+#[test]
+fn an_undo_refused_at_once_says_what_is_in_its_way() -> Test {
+    let tmp = tempfile::tempdir()?;
+    let (paths, mut db) = startable(tmp.path())?;
+    let outside = tempfile::tempdir()?;
+    let src = outside.path().canonicalize()?.join("source-repo");
+    let (canonical, _, lock) = landed_goal(&paths, &mut db, &src)?;
+    fs::remove_file(lock)?;
+    let clock = StepClock(Cell::new(100.0));
+    let mut measure = roomy;
+    let mut resident = resident_at(&paths, &clock, &mut measure)?;
+    serve(&mut resident, Gate::default().board())?;
+    let git = |args: &[&str]| persons_git(&src, args);
+    let mut asked = 0;
+    let goal = || vec![undo_goal()];
+    let both = || vec![undo_goal(), undo_last()];
+    let mut refused = |resident: &mut Resident<'_, Seats>, undos: Vec<_>, key: MessageKey| {
+        for undo in undos {
+            asked += 1;
+            let answer = confirmed(resident, &format!("undo-{asked}"), undo)?;
+            assert_eq!(answer.status, ActionStatus::Rejected, "{answer:?}");
+            let error = answer.error.ok_or("no reason")?;
+            assert_eq!(error.message.key, key);
+            let about = error.message.text_args.get("branch").map(|b| b.text());
+            assert!(matches!(about, None | Some("orch/G3")), "{about:?}");
+            assert_eq!(about.is_some(), !key.text_args().is_empty());
+        }
+        Test::Ok(())
+    };
+
+    git(&["checkout", "-q", "orch/G3"])?;
+    refused(
+        &mut resident,
+        both(),
+        MessageKey::UndoRefusedBranchCheckedOut,
+    )?;
+    db.execute("UPDATE landings SET target = 'main'", [])?;
+    fs::write(src.join("goal_feature.txt"), "not saved\n")?;
+    refused(&mut resident, both(), MessageKey::UndoRefusedUnsavedChanges)?;
+    // The undo of one merge leaves a landing alone that the person took somewhere else.
+    git(&["commit", "-q", "-a", "-m", "by hand"])?;
+    refused(&mut resident, goal(), MessageKey::UndoRefusedBranchMoved)?;
+    git(&["checkout", "-q", "--detach"])?;
+    git(&["branch", "-q", "-D", "orch/G3"])?;
+    refused(&mut resident, goal(), MessageKey::UndoRefusedBranchMissing)?;
+    fs::rename(&src, src.with_extension("gone"))?;
+    refused(&mut resident, goal(), MessageKey::UndoRefusedRepository)?;
+
+    // Never landed, and `main` changed the same lines since.
+    db.execute("DELETE FROM landings", [])?;
+    commit_main(&canonical, "goal_feature.txt", "changed again\n")?;
+    refused(&mut resident, both(), MessageKey::UndoRefusedConflict)?;
+    db.execute(
+        "INSERT INTO merges (id, card_id, repo_id, status, enqueued_at, updated_at, revert_of) \
+         VALUES ('M4', 'C00003', 'R1', 'queued', 99.0, 99.0, 'M3')",
+        [],
+    )?;
+    let answer = act(&mut resident, "undo-twice", undo_goal())?;
+    let error = answer.error.ok_or("no reason")?;
+    assert_eq!(error.message.key, MessageKey::UndoRefusedInProgress);
+    db.execute("DELETE FROM merges WHERE id = 'M4'", [])?;
+    // orch's own copy is gone. That is a stop with a row of its own (§7.1), and says nothing
+    // about the repository of the person.
+    fs::rename(&canonical.path, canonical.path.with_extension("gone"))?;
+    let answer = act(&mut resident, "undo-gone", undo_goal())?;
+    let error = answer.error.ok_or("no reason")?;
+    assert_eq!(error.message.key, MessageKey::ErrorConflict);
+    Ok(())
+}
+
+#[test]
+fn an_undo_tells_when_the_landed_branch_lags_and_when_it_followed() -> Test {
+    for undo in [undo_goal(), undo_last()] {
+        let tmp = tempfile::tempdir()?;
+        let (paths, mut db) = startable(tmp.path())?;
+        let outside = tempfile::tempdir()?;
+        let src = outside.path().canonicalize()?.join("source-repo");
+        let (git, merged, lock) = landed_goal(&paths, &mut db, &src)?;
+        let clock = StepClock(Cell::new(100.0));
+        let mut measure = roomy;
+        let mut resident = resident_at(&paths, &clock, &mut measure)?;
+        let gate = Gate::default();
+        gate.open();
+        serve(&mut resident, gate.board())?;
+
+        let answer = confirmed(&mut resident, "undo", undo.clone())?;
+        assert_eq!(answer.status, ActionStatus::Accepted, "{answer:?}");
+        wait_until(&mut resident, |r| Ok(refusal(r)?.is_some()))?;
+        let told = refusal(&resident)?.ok_or("no banner")?;
+        assert_eq!(told.message.key, MessageKey::UndoLandingBehind);
+        assert_eq!(told.message.text_args["branch"].text(), "orch/G3");
+        assert_ne!(git.rev_parse(MAIN_REF)?, merged);
+
+        fs::remove_file(&lock)?;
+        clock.0.set(100.0 + 2.0 * UNDO_LANDING_RETRY_INTERVAL);
+        resident.step(&mut Nothing::default())?;
+        assert_eq!(pending_count(&db)?, 0);
+        let told = refusal(&resident)?.map(|b| (b.kind, b.message.key));
+        // One card of the goal undone: the branch it landed on stays its own.
+        let whole = undo == undo_goal();
+        let want = whole.then(|| ("landing".into(), MessageKey::BriefLandingRevertedBranch));
+        assert_eq!(told, want);
     }
     Ok(())
 }
@@ -431,7 +583,7 @@ fn a_full_stop_ends_the_checks_of_an_undo() -> Test {
         assert!(asked.elapsed() < AT_ONCE);
         assert!(!alive(check), "the check outlived the stop");
         let told = refusal(&resident)?.ok_or("no banner")?;
-        assert_eq!(told.message.key, MessageKey::ErrorConflict);
+        assert_eq!(told.message.key, MessageKey::ChecksFullStop);
         let why = recorded(&db)?.ok_or("no event")?;
         assert_eq!(why["reason"], "undo refused: stopped while its checks ran");
         assert_eq!(git.rev_parse(MAIN_REF)?, merged);
@@ -440,6 +592,8 @@ fn a_full_stop_ends_the_checks_of_an_undo() -> Test {
         // Nothing new starts while the stop stands; lifted, the person can press it again.
         let stopped = act(&mut resident, &format!("again-{by_file}"), undo_goal())?;
         assert_eq!(stopped.status, ActionStatus::Rejected, "{stopped:?}");
+        let why = stopped.error.ok_or("no reason")?;
+        assert_eq!(why.message.key, MessageKey::ChecksFullStop);
         let resume = ActionParams::Resume {
             scope: "all".into(),
             target: None,
@@ -468,6 +622,8 @@ fn a_lost_screen_ends_the_checks_of_an_undo() -> Test {
     assert!(resident.sync_lease_state(orch_contract::LeaseState::Lost)?);
     wait_until(&mut resident, |r| Ok(refusal(r)?.is_some()))?;
     assert!(lost.elapsed() < AT_ONCE);
+    let told = refusal(&resident)?.ok_or("no banner")?;
+    assert_eq!(told.message.key, MessageKey::ChecksStopped);
     assert!(!alive(check));
     assert_eq!(git.rev_parse(MAIN_REF)?, merged);
     assert_eq!(undo_rows(&db)?, (0, 0));
@@ -573,8 +729,8 @@ fn a_screen_lost_during_a_wait_ends_the_checks_of_an_undo() -> Test {
     Ok(())
 }
 
-/// The revert is on main by then, so this is no refusal: nothing on the screens says that it
-/// was not done. Once the branch has followed, they say that it was taken back.
+/// The revert is on main by then, so this is no refusal: the screens hear that it is done and
+/// that the branch is behind, and once the branch has followed, that it was taken back there.
 #[test]
 fn an_undo_whose_landed_branch_follows_later_is_told_as_done() -> Test {
     let tmp = tempfile::tempdir()?;
@@ -612,7 +768,8 @@ fn an_undo_whose_landed_branch_follows_later_is_told_as_done() -> Test {
         Ok(sent.into_iter().filter_map(|e| undo(e.body)).collect())
     };
     assert_eq!(told(&resident)?, [(revert.clone(), "done".to_owned())]);
-    assert_eq!(refusal(&resident)?, None);
+    let line = |resident: &_| -> Test<_> { Ok(refusal(resident)?.map(|b| b.message.key)) };
+    assert_eq!(line(&resident)?, Some(MessageKey::UndoLandingBehind));
     // The event log says what is still missing.
     let why = recorded(&db)?.ok_or("no event")?;
     let why = why["reason"].as_str().unwrap_or_default().to_owned();
@@ -626,8 +783,8 @@ fn an_undo_whose_landed_branch_follows_later_is_told_as_done() -> Test {
     resident.step(&mut judge)?;
     assert_eq!(undo_rows(&db)?, (1, 0));
     assert_eq!(told(&resident)?, [(revert, "done".to_owned())]);
-    let banner = refusal(&resident)?.ok_or("no banner")?;
-    assert_eq!(banner.message.key, MessageKey::BriefLandingRevertedBranch);
+    let followed = Some(MessageKey::BriefLandingRevertedBranch);
+    assert_eq!(line(&resident)?, followed);
     Ok(())
 }
 
@@ -663,7 +820,7 @@ fn a_refused_manual_fix_tells_why_and_leaves_the_hold_as_old_as_it_was() -> Test
     let card_id = || "C00002".to_owned();
     let open = ActionParams::HoldOpenWorkspace { card_id: card_id() };
     let opened = act(&mut resident, "open", open)?;
-    let Some(ActionResult::WorkspacePath { path }) = opened.result else {
+    let Some(ActionResult::WorkspacePath { path, .. }) = opened.result else {
         return Err(format!("{opened:?}").into());
     };
     fs::write(Path::new(&path).join("t.txt"), "by hand\n")?;
@@ -673,7 +830,10 @@ fn a_refused_manual_fix_tells_why_and_leaves_the_hold_as_old_as_it_was() -> Test
     clock.0.set(1000.0);
     let mut version = before.version;
     for n in [1, 2] {
-        let done = ActionParams::HoldWorkspaceDone { card_id: card_id() };
+        let done = ActionParams::HoldWorkspaceDone {
+            card_id: card_id(),
+            note: None,
+        };
         let answer = confirmed(&mut resident, &format!("done-{n}"), done)?;
         assert_eq!(answer.status, ActionStatus::Accepted, "{answer:?}");
         assert_eq!(banner(&resident, "hold:C00002")?, None);
@@ -691,6 +851,22 @@ fn a_refused_manual_fix_tells_why_and_leaves_the_hold_as_old_as_it_was() -> Test
         assert_eq!(held.hold.as_ref().ok_or("no hold")?.since, 50.0);
         assert_eq!(held.activity.as_ref().ok_or("no reason")?.at, 50.0);
     }
+    // Passed, but the folder on record is no longer the one that was handed in: nothing that
+    // has to do with `main`.
+    smoke_profile(&mut db, "printf '{\"ok\":true}\\n'");
+    let done = ActionParams::HoldWorkspaceDone {
+        card_id: card_id(),
+        note: None,
+    };
+    let answer = confirmed(&mut resident, "done-3", done)?;
+    assert_eq!(answer.status, ActionStatus::Accepted, "{answer:?}");
+    let key = crate::hold_actions::workspace_kv_key("C00002");
+    let mut open = read::kv_get(&db, &key)?.ok_or("no folder")?;
+    open["opened_at"] = serde_json::json!(999.0);
+    orch_store::write(&mut db, |tx| kv_set(tx, &key, &open, 1000.0))?;
+    wait_until(&mut resident, |r| Ok(banner(r, "hold:C00002")?.is_some()))?;
+    let told = banner(&resident, "hold:C00002")?.ok_or("no banner")?;
+    assert_eq!(told.message.key, MessageKey::ErrorConflict);
     // A summary of what happened since 900 has no new hold in it.
     let away = crate::uxview::briefing::generate_away_briefing(&mut db, 900.0, 0.7, 1001.0)?;
     assert_eq!(away, None);

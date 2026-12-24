@@ -1015,6 +1015,7 @@ fn a_context_change_needs_a_second_named_turn_on_the_rebuilt_candidate() {
     let mut judge = Judges {
         results: [pass(), pass()].into(),
         concurrent_main: Some(newer.clone()),
+        ..Judges::default()
     };
     assert_eq!(f.dispatch().unwrap(), Turn::Checking);
     assert_eq!(

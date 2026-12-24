@@ -74,11 +74,14 @@ impl Checker for Checks {
 struct Judges {
     results: VecDeque<Verdict>,
     concurrent_main: Option<String>,
+    /// What each review was told of the goal.
+    briefs: Vec<String>,
 }
 
 impl Judge for Judges {
     fn judge(&mut self, job: Review<'_>) -> Verdict {
         assert!(!job.diff.is_empty());
+        self.briefs.push(job.goal_prompt.to_owned());
         if job.card.id == CARD
             && let Some(commit) = self.concurrent_main.take()
         {
@@ -2514,9 +2517,13 @@ fn open_by_hand(f: &mut Fixture, now: f64) {
         start_tree: Some(&last.start_tree),
         source_tree: last.result_tree.as_deref(),
         attempt: Some(&last.id),
+        ..WorkspaceSource::default()
     };
     record_workspace_opened_with_tree(&mut f.conn, CARD, "/tmp/by-hand", &source, now).unwrap();
 }
+
+const NOTE: Option<&str> =
+    Some("Kept the old format. My token is ghp_abcdefghijklmnopqrstuvwxyz0123456789");
 
 fn hand_in(f: &mut Fixture, tree: &str, now: f64) -> read::AttemptRow {
     use orch_engine::hold_actions::{
@@ -2528,7 +2535,7 @@ fn hand_in(f: &mut Fixture, tree: &str, now: f64) -> read::AttemptRow {
     let from = opened["source_tree"].as_str().unwrap();
     let change = f.git.numstat::<&str>(from, tree, &[]).unwrap();
     assert!(matches!(
-        complete_workspace_fix_with_tree(&mut f.conn, CARD, tree, &change, &[], now).unwrap(),
+        complete_workspace_fix_with_tree(&mut f.conn, CARD, tree, &change, NOTE, &[], now).unwrap(),
         HoldActionOutcome::Applied { .. }
     ));
     let row = read::list_attempts_for_card(&f.conn, CARD).unwrap().pop();
@@ -2585,6 +2592,11 @@ fn a_persons_fix_is_checked_judged_by_another_model_and_merged() {
     assert_eq!(verdict.verifier_offering, other[0].id);
     assert_eq!(verdict.diversity, "cross_vendor");
     assert_eq!(f.worker.steps.len(), 3, "no worker ran again");
+    let [brief] = &f.judge.briefs[..] else {
+        panic!("{:?}", f.judge.briefs);
+    };
+    assert!(brief.contains("Kept the old format."), "{brief}");
+    assert!(!brief.contains("ghp_"), "{brief}");
 }
 
 #[test]
@@ -2621,6 +2633,14 @@ fn after_a_persons_fix_the_next_worker_gets_its_diff_statistics_and_no_earlier_w
     let stats = serde_json::json!({"files": 1, "added": 1, "deleted": 1,
         "paths": [{"path": "notes.txt", "added": 1, "deleted": 1}]});
     let next = f.worker.handoffs[3].as_ref().unwrap();
+    let note = next["human_change"]["note"].clone();
+    let said = note.as_str().unwrap();
+    assert!(
+        said.starts_with("Kept the old format.") && !said.contains("ghp_"),
+        "{said}"
+    );
+    let mut stats = stats;
+    stats["note"] = note;
     assert_eq!(next["human_change"], stats);
     assert_eq!(next["human_hint"], HINT);
     assert!(f.worker.seeds[3].is_none());

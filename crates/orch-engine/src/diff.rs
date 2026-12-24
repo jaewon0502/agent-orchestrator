@@ -235,6 +235,8 @@ pub fn diff_view_with_limits(
             removed: stat.removed,
             hunks,
             truncated: file_truncated,
+            card_ids: None,
+            card_kinds: None,
         });
     }
 

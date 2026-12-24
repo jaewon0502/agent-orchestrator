@@ -138,7 +138,7 @@ impl Operate {
     pub(super) fn open_result(&mut self) {
         let version = match &self.result {
             Some(ActionResult::BlueprintExport { version, .. }) => *version,
-            Some(ActionResult::WorkspacePath { path }) => {
+            Some(ActionResult::WorkspacePath { path, .. }) => {
                 self.hand.folder = Some(path.into());
                 return;
             }

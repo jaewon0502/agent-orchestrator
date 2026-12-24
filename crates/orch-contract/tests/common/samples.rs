@@ -28,6 +28,7 @@ pub fn one_way_flag() -> OneWayFlag {
         why: message_ref(),
         undo: message_ref(),
         judge_note: Some(DisplayText::new("t", TextOrigin::Model)),
+        approval: Some(confirm_info()),
     }
 }
 
@@ -131,6 +132,7 @@ pub fn goal_row() -> GoalRow {
         eta: Some(eta_estimate()),
         stage: Some(message_ref()),
         single_judge: Some(confirm_info()),
+        origin: Some(GoalOrigin::ALL[0]),
     }
 }
 
@@ -215,6 +217,7 @@ pub fn place_row() -> PlaceRow {
         free_gib: Some(1.5),
         pressure: Some("s".to_owned()),
         blocked_reason: Some(message_ref()),
+        free_disk_gib: Some(1.5),
     }
 }
 
@@ -410,6 +413,8 @@ pub fn todo_item() -> TodoItem {
         control_apply: Some(control_apply_ref()),
         covers: Some(vec!["s".to_owned()]),
         repo_changes: Some(vec![message_ref()]),
+        route_off: Some(route_skip()),
+        violations: Some(vec![violation()]),
     }
 }
 
@@ -605,6 +610,7 @@ pub fn landing_plan() -> LandingPlan {
         remote: Some("s".to_owned()),
         auto_apply: true,
         available: vec![LandingTarget::ALL[0]],
+        remote_public: Some(true),
     }
 }
 
@@ -698,6 +704,7 @@ pub fn violation() -> Violation {
         field_path: "s".to_owned(),
         code: "s".to_owned(),
         message: message_ref(),
+        reason: Some(DisplayText::new("t", TextOrigin::Model)),
     }
 }
 
@@ -747,6 +754,7 @@ pub fn blueprint() -> Blueprint {
         applied_skills: vec!["s".to_owned()],
         requirements: Some(vec![requirement()]),
         follows_goal: Some("s".to_owned()),
+        one_way: Some(vec![one_way_flag()]),
     }
 }
 
@@ -782,6 +790,7 @@ pub fn plan_card() -> PlanCard {
         route: Some("s".to_owned()),
         model: Some(model_info()),
         skills: Some(vec!["s".to_owned()]),
+        notes: Some(vec![message_ref()]),
     }
 }
 
@@ -793,6 +802,7 @@ pub fn plan_preview() -> PlanPreview {
         m1_eta: eta_estimate(),
         total_eta: eta_estimate(),
         limit_safety: LimitSafety::ALL[0],
+        one_way: Some(vec![one_way_flag()]),
     }
 }
 
@@ -807,6 +817,13 @@ pub fn planning_wait() -> PlanningWait {
     PlanningWait {
         skipped: vec![route_skip()],
         retry_at: Some(1.5),
+    }
+}
+
+pub fn stage_run() -> StageRun {
+    StageRun {
+        started_at: 1.5,
+        eta: Some(eta_estimate()),
     }
 }
 
@@ -826,6 +843,7 @@ pub fn phase0_session() -> Phase0Session {
         failure: Some(failure_menu()),
         playbook_guess: Some(playbook_guess()),
         waiting: Some(planning_wait()),
+        running: Some(stage_run()),
     }
 }
 
@@ -1511,6 +1529,8 @@ pub fn trusted_base() -> TrustedBase {
         checks: vec!["s".to_owned()],
         judge_vendors: vec!["s".to_owned()],
         stubs_assumptions: vec![message_ref()],
+        protected_changes: Some(1),
+        false_tests_blocked: Some(1),
     }
 }
 
@@ -1566,6 +1586,15 @@ pub fn brief_stats() -> BriefStats {
         models: vec![model_usage()],
         check_counts: Some(check_counts()),
         change_size: Some(change_size()),
+        pairs: Some(vec![model_pair()]),
+    }
+}
+
+pub fn model_pair() -> ModelPair {
+    ModelPair {
+        maker: model_info(),
+        judge: model_info(),
+        cards: 1,
     }
 }
 
@@ -1672,6 +1701,8 @@ pub fn diff_file() -> DiffFile {
         removed: 1,
         hunks: DisplayText::new("t", TextOrigin::Model),
         truncated: true,
+        card_ids: Some(vec!["s".to_owned()]),
+        card_kinds: Some(vec![CardKind::Build]),
     }
 }
 
@@ -2138,6 +2169,7 @@ pub fn action_params_all() -> Vec<ActionParams> {
         },
         ActionParams::HoldWorkspaceDone {
             card_id: "s".to_owned(),
+            note: Some("s".to_owned()),
         },
         ActionParams::LandingApply {
             goal_id: "s".to_owned(),
@@ -2242,6 +2274,11 @@ pub fn action_params_all() -> Vec<ActionParams> {
         ActionParams::HoldRetryGroup {
             card_ids: vec!["s".to_owned()],
         },
+        ActionParams::CardStart {
+            card_json: "s".to_owned(),
+            folder_choice: "s".to_owned(),
+            approval_mode: Some(ApprovalMode::ALL[0]),
+        },
     ]
 }
 
@@ -2267,6 +2304,9 @@ pub fn action_result_all() -> Vec<ActionResult> {
         },
         ActionResult::WorkspacePath {
             path: "s".to_owned(),
+            put_back: Some(vec!["s".to_owned()]),
+            put_back_left_out: Some(1),
+            moved_to: Some("s".to_owned()),
         },
         ActionResult::SuspendCommand {
             argv: vec!["s".to_owned()],
@@ -2400,6 +2440,11 @@ pub fn check_every_number_field() {
     super::checks::refuses_to_encode("PlaceRow.free_gib", &{
         let mut v = place_row();
         v.free_gib = Some(f64::INFINITY);
+        v
+    });
+    super::checks::refuses_to_encode("PlaceRow.free_disk_gib", &{
+        let mut v = place_row();
+        v.free_disk_gib = Some(f64::INFINITY);
         v
     });
     super::checks::refuses_to_encode("CommanderView.context_pct", &{
@@ -2585,6 +2630,11 @@ pub fn check_every_number_field() {
         v.retry_at = Some(f64::INFINITY);
         v
     });
+    super::checks::refuses_to_encode("StageRun.started_at", &{
+        let mut v = stage_run();
+        v.started_at = f64::NAN;
+        v
+    });
     super::checks::refuses_to_encode("CauseAsk.asked_at", &{
         let mut v = cause_ask();
         v.asked_at = f64::NAN;
@@ -2616,7 +2666,7 @@ pub fn check_every_type() {
     super::checks::check_enum::<Locale>(&Locale::ALL.map(|v| (v, v.as_str())));
     super::checks::check_enum::<PlaybookKind>(&PlaybookKind::ALL.map(|v| (v, v.as_str())));
     super::checks::check_enum::<OneWayKind>(&OneWayKind::ALL.map(|v| (v, v.as_str())));
-    super::checks::check_struct::<OneWayFlag>(&one_way_flag(), &[]);
+    super::checks::check_struct::<OneWayFlag>(&one_way_flag(), &["approval"]);
     super::checks::check_struct::<Modes>(&modes(), &[]);
     super::checks::check_struct::<StopState>(&stop_state(), &[]);
     super::checks::check_struct::<EngineHealth>(&engine_health(), &[]);
@@ -2626,7 +2676,11 @@ pub fn check_every_type() {
     super::checks::check_struct::<LimitObservation>(&limit_observation(), &[]);
     super::checks::check_struct::<LimitRow>(&limit_row(), &[]);
     super::checks::check_struct::<MilestoneRow>(&milestone_row(), &[]);
-    super::checks::check_struct::<GoalRow>(&goal_row(), &["eta", "stage", "single_judge"]);
+    super::checks::check_enum::<GoalOrigin>(&GoalOrigin::ALL.map(|v| (v, v.as_str())));
+    super::checks::check_struct::<GoalRow>(
+        &goal_row(),
+        &["eta", "stage", "single_judge", "origin"],
+    );
     super::checks::check_enum::<ActivityVerb>(&ActivityVerb::ALL.map(|v| (v, v.as_str())));
     super::checks::check_struct::<ActivityLine>(&activity_line(), &[]);
     super::checks::check_struct::<HoldBrief>(&hold_brief(), &[]);
@@ -2647,7 +2701,7 @@ pub fn check_every_type() {
     super::checks::check_struct::<SizeRaise>(&size_raise(), &[]);
     super::checks::check_struct::<StallReason>(&stall_reason(), &[]);
     super::checks::check_struct::<StalledCard>(&stalled_card(), &[]);
-    super::checks::check_struct::<PlaceRow>(&place_row(), &[]);
+    super::checks::check_struct::<PlaceRow>(&place_row(), &["free_disk_gib"]);
     super::checks::check_enum::<ModelConfidence>(&ModelConfidence::ALL.map(|v| (v, v.as_str())));
     super::checks::check_struct::<ModelInfo>(&model_info(), &[]);
     super::checks::check_struct::<RouteSkip>(&route_skip(), &[]);
@@ -2680,6 +2734,8 @@ pub fn check_every_type() {
             "control_apply",
             "covers",
             "repo_changes",
+            "route_off",
+            "violations",
         ],
     );
     super::checks::check_struct::<TodoBoard>(&todo_board(), &[]);
@@ -2714,7 +2770,7 @@ pub fn check_every_type() {
     super::checks::check_enum::<SkeletonKind>(&SkeletonKind::ALL.map(|v| (v, v.as_str())));
     super::checks::check_struct::<SkeletonEntry>(&skeleton_entry(), &["layer"]);
     super::checks::check_enum::<LandingTarget>(&LandingTarget::ALL.map(|v| (v, v.as_str())));
-    super::checks::check_struct::<LandingPlan>(&landing_plan(), &[]);
+    super::checks::check_struct::<LandingPlan>(&landing_plan(), &["remote_public"]);
     super::checks::check_enum::<LimitPreset>(&LimitPreset::ALL.map(|v| (v, v.as_str())));
     super::checks::check_struct::<LimitPlan>(&limit_plan(), &[]);
     super::checks::check_struct::<WorkZone>(&work_zone(), &[]);
@@ -2727,10 +2783,13 @@ pub fn check_every_type() {
     super::checks::check_enum::<GuardrailKind>(&GuardrailKind::ALL.map(|v| (v, v.as_str())));
     super::checks::check_struct::<GuardrailSpec>(&guardrail_spec(), &["warn_until"]);
     super::checks::check_struct::<StateEdge>(&state_edge(), &["required"]);
-    super::checks::check_struct::<Violation>(&violation(), &[]);
+    super::checks::check_struct::<Violation>(&violation(), &["reason"]);
     super::checks::check_struct::<ConfirmInfo>(&confirm_info(), &[]);
     super::checks::check_struct::<Requirement>(&requirement(), &[]);
-    super::checks::check_struct::<Blueprint>(&blueprint(), &["requirements", "follows_goal"]);
+    super::checks::check_struct::<Blueprint>(
+        &blueprint(),
+        &["requirements", "follows_goal", "one_way"],
+    );
     super::checks::check_enum::<PrepareStep>(&PrepareStep::ALL.map(|v| (v, v.as_str())));
     super::checks::check_enum::<StepStatus>(&StepStatus::ALL.map(|v| (v, v.as_str())));
     super::checks::check_struct::<PrepareProgress>(&prepare_progress(), &["skipped_detail"]);
@@ -2744,12 +2803,17 @@ pub fn check_every_type() {
             "route",
             "model",
             "skills",
+            "notes",
         ],
     );
-    super::checks::check_struct::<PlanPreview>(&plan_preview(), &[]);
+    super::checks::check_struct::<PlanPreview>(&plan_preview(), &["one_way"]);
     super::checks::check_struct::<PlaybookGuess>(&playbook_guess(), &[]);
     super::checks::check_struct::<PlanningWait>(&planning_wait(), &[]);
-    super::checks::check_struct::<Phase0Session>(&phase0_session(), &["playbook_guess", "waiting"]);
+    super::checks::check_struct::<StageRun>(&stage_run(), &[]);
+    super::checks::check_struct::<Phase0Session>(
+        &phase0_session(),
+        &["playbook_guess", "waiting", "running"],
+    );
     super::checks::check_enum::<NetworkNeed>(&NetworkNeed::ALL.map(|v| (v, v.as_str())));
     super::checks::check_enum::<GpuNeed>(&GpuNeed::ALL.map(|v| (v, v.as_str())));
     super::checks::check_enum::<CheckScope>(&CheckScope::ALL.map(|v| (v, v.as_str())));
@@ -2840,12 +2904,19 @@ pub fn check_every_type() {
     super::checks::check_enum::<GuardKind>(&GuardKind::ALL.map(|v| (v, v.as_str())));
     super::checks::check_struct::<LessonCandidate>(&lesson_candidate(), &[]);
     super::checks::check_struct::<FeatureMapRef>(&feature_map_ref(), &[]);
-    super::checks::check_struct::<TrustedBase>(&trusted_base(), &[]);
+    super::checks::check_struct::<TrustedBase>(
+        &trusted_base(),
+        &["protected_changes", "false_tests_blocked"],
+    );
     super::checks::check_struct::<SpecAmendment>(&spec_amendment(), &[]);
     super::checks::check_struct::<PreviewInfo>(&preview_info(), &[]);
     super::checks::check_struct::<LimitDelta>(&limit_delta(), &[]);
     super::checks::check_struct::<ModelUsage>(&model_usage(), &[]);
-    super::checks::check_struct::<BriefStats>(&brief_stats(), &["check_counts", "change_size"]);
+    super::checks::check_struct::<BriefStats>(
+        &brief_stats(),
+        &["check_counts", "change_size", "pairs"],
+    );
+    super::checks::check_struct::<ModelPair>(&model_pair(), &[]);
     super::checks::check_struct::<CheckCounts>(&check_counts(), &[]);
     super::checks::check_struct::<ChangeSize>(&change_size(), &[]);
     super::checks::check_enum::<LandingStateKind>(&LandingStateKind::ALL.map(|v| (v, v.as_str())));
@@ -2868,7 +2939,7 @@ pub fn check_every_type() {
     super::checks::check_struct::<JudgeNote>(&judge_note(), &[]);
     super::checks::check_struct::<Briefing>(&briefing(), &["requirements", "judge_notes"]);
     super::checks::check_struct::<AttemptBrief>(&attempt_brief(), &["failed_tests_left_out"]);
-    super::checks::check_struct::<DiffFile>(&diff_file(), &[]);
+    super::checks::check_struct::<DiffFile>(&diff_file(), &["card_ids", "card_kinds"]);
     super::checks::check_struct::<DiffView>(&diff_view(), &[]);
     super::checks::check_struct::<RouteOption>(&route_option(), &[]);
     super::checks::check_enum::<CauseAskState>(&CauseAskState::ALL.map(|v| (v, v.as_str())));
@@ -2980,7 +3051,7 @@ pub fn check_every_type() {
             &[],
             &[],
             &[],
-            &[],
+            &["note"],
             &["branch"],
             &[],
             &[],
@@ -3011,11 +3082,22 @@ pub fn check_every_type() {
             &[],
             &[],
             &[],
+            &["approval_mode"],
         ],
     );
     super::checks::check_union::<ActionResult>(
         &action_result_all(),
-        &[&[], &[], &[], &[], &[], &[], &[], &[], &[]],
+        &[
+            &[],
+            &[],
+            &[],
+            &[],
+            &["put_back", "put_back_left_out", "moved_to"],
+            &[],
+            &[],
+            &[],
+            &[],
+        ],
     );
     super::checks::check_struct::<JunitExpect>(
         &junit_expect(),

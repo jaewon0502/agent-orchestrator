@@ -238,6 +238,7 @@ fn sample_plan(playbook: PlaybookKind) -> PlanPreview {
                 route: None,
                 model: None,
                 skills: None,
+                notes: None,
             },
             PlanCard {
                 card_id: None,
@@ -254,6 +255,7 @@ fn sample_plan(playbook: PlaybookKind) -> PlanPreview {
                 route: None,
                 model: None,
                 skills: None,
+                notes: None,
             },
         ],
         review_rounds: 1,
@@ -261,6 +263,7 @@ fn sample_plan(playbook: PlaybookKind) -> PlanPreview {
         m1_eta: sample_eta("m1"),
         total_eta: sample_eta("total"),
         limit_safety: LimitSafety::Ok,
+        one_way: None,
     }
 }
 

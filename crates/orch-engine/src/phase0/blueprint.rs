@@ -75,6 +75,7 @@ fn plain_violation(field_path: impl Into<String>, code: &str, key: MessageKey) -
             args: BTreeMap::new(),
             text_args: BTreeMap::new(),
         },
+        reason: None,
     }
 }
 
@@ -100,6 +101,7 @@ pub fn validate_blueprint(bp: &Blueprint) -> Vec<Violation> {
                     args,
                     text_args: BTreeMap::new(),
                 },
+                reason: None,
             });
         } else if !seen_zone_ids.insert(z.zone_id.as_str()) {
             violations.push(plain_violation(
@@ -217,6 +219,7 @@ pub fn validate_blueprint(bp: &Blueprint) -> Vec<Violation> {
                     args,
                     text_args: BTreeMap::new(),
                 },
+                reason: None,
             });
         }
     }
@@ -256,7 +259,8 @@ pub fn validate_blueprint(bp: &Blueprint) -> Vec<Violation> {
 /// of `bp` per DESIGN.md §27.7 (`contracts`, `skeleton`, `approval_mode`, `form`, `playbook`,
 /// `arena`, `guardrails`, `layers`, `states`, `transitions`) and, when there are any, its
 /// `requirements`, excluding free-form `summary`, `playbook_reason`, `playbook_auto`,
-/// `follows_goal`, metadata, and derived fields.
+/// `follows_goal`, `one_way`, metadata, and derived fields. `contracts.work.landing.remote_public`
+/// counts once it is filled; while it is not, the hash is what it was before that field.
 ///
 /// # Errors
 /// Returns [`BlueprintError::Invalid`] if the blueprint cannot be serialized to JSON.
@@ -894,6 +898,7 @@ fn row_to_blueprint(
         applied_skills,
         requirements: quality.requirements,
         follows_goal,
+        one_way: None,
     })
 }
 
@@ -1719,6 +1724,20 @@ mod tests {
         );
         assert!(bp.follows_goal.is_some());
         assert_eq!(whole, hash(&|b| b.follows_goal = None));
+        // What was found hard to undo is a judgment about the design, not a part of it.
+        assert_eq!(whole, hash(&|b| b.one_way = Some(Vec::new())));
+        // Whether the remote is public is part of it, once that is known.
+        let public = |known| {
+            hash(&move |b: &mut Blueprint| {
+                b.contracts.work.landing.remote_public = known;
+            })
+        };
+        assert_eq!(whole, public(None));
+        assert_ne!(whole, public(Some(false)));
+        assert_ne!(public(Some(false)), public(Some(true)));
+        // Not known, it leaves no trace in what is hashed below.
+        let contracts = serde_json::to_string(&bp.contracts).unwrap();
+        assert!(!contracts.contains("remote_public"));
         // Without requirements the hash is what it was before they existed: the ten fields alone.
         assert_eq!(without, hash(&|b| b.requirements = Some(Vec::new())));
         let json = |v: Result<String, serde_json::Error>| v.unwrap();

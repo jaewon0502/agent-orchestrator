@@ -309,18 +309,49 @@ fn git(dir: &Path, args: &[&str]) {
 /// (§25.1), although the canonical copy is only made later.
 #[test]
 fn the_first_goal_of_an_existing_repository_is_planned_from_its_code() -> Test {
-    let room = Room::new(ApprovalMode::Auto)?;
+    let mut room = Room::new(ApprovalMode::Auto)?;
     let source = existing(&room)?;
     fs::write(source.join("notes.py"), "NOTES = []\n")?;
     git(&source, &["add", "notes.py"]);
     git(&source, &["commit", "-q", "-m", "Start"]);
-    let script = Script::new(&[NO_QUESTIONS, &design("Notes"), &cards()]);
+    let plan = cards().replacen("Do it", "Read notes.py", 2);
+    let script = Script::new(&[NO_QUESTIONS, &design("Notes"), &plan]);
     let mut measure = || None;
     let mut resident = open(&room, &mut measure, &script);
     settle(&mut resident);
     room.clock.0.set(30.0);
     settle(&mut resident);
+    drop(resident);
     assert_eq!(room.phase(), GoalPhase::Launching);
+    // The person sees that a card is told of a file it may not change.
+    let told = |room: &Room| -> Test {
+        let plan = room.goal().session.plan.ok_or("no plan")?;
+        let note = |slug: &str| {
+            let card = plan.cards.iter().find(|c| c.slug == slug)?;
+            let [note] = &card.notes.as_ref()?[..] else {
+                return None;
+            };
+            Some((note.key, note.text_args["path"].text().to_owned()))
+        };
+        let outside = (MessageKey::PlanNoteNamesOutsideFile, "notes.py".to_owned());
+        assert_eq!(note("add-test"), Some(outside.clone()));
+        assert_eq!(note("add"), Some(outside));
+        assert_eq!(note("whole-test"), None);
+        Ok(())
+    };
+    told(&room)?;
+    // Another title in the person's own file changes nothing about that.
+    let specs = session::load_plan_specs(&room.db, &room.goal)?.ok_or("no cards")?;
+    let mut file: Vec<_> = specs
+        .iter()
+        .map(super::super::codec::spec_to_value)
+        .collect();
+    file[0]["title"] = json!("My own title");
+    let answer = replaced(&mut room, serde_json::Value::Array(file).to_string())?;
+    assert_eq!(answer.status, ActionStatus::Done, "{answer:?}");
+    let plan = room.goal().session.plan.ok_or("no plan")?;
+    assert_eq!(plan.cards[0].title.text, "My own title");
+    told(&room)?;
 
     let canonical = crate::manager::runtime::registered(&room.paths, &room.db, "R1")?;
     let trees = script.trees.lock().unwrap().clone();
@@ -1193,6 +1224,30 @@ fn a_plan_refused_three_times_asks_a_person_who_can_have_it_made_again() -> Test
     Ok(())
 }
 
+/// The answer to the person's own card file for the goal of `room`.
+fn replaced(room: &mut Room, cards_json: String) -> Test<ActionResponse> {
+    let params = ActionParams::LaunchReplaceCards {
+        cards_json,
+        base_hash: None,
+    };
+    let req = ActionRequest {
+        request_id: "replace".into(),
+        action: params.action(),
+        item_id: None,
+        target: None,
+        params,
+        expect: Expect {
+            snapshot_seq: None,
+            item_version: None,
+            blueprint: None,
+            merge_id: None,
+        },
+    };
+    let (facts, now) = (EngineFacts::new("run", 1.0), room.clock.now());
+    let answer = Board::new().answer(&mut room.db, &facts, &req, 0, now);
+    answer.map_err(|e| format!("{e:?}").into())
+}
+
 #[test]
 fn a_card_file_of_the_person_is_checked_before_it_replaces_the_plan() -> Test {
     let mut room = Room::new(ApprovalMode::ReviewImportant)?;
@@ -1201,10 +1256,35 @@ fn a_card_file_of_the_person_is_checked_before_it_replaces_the_plan() -> Test {
     room.confirm();
     run_until_settled(&room, &script);
     let before = room.goal().session.plan;
-    let (id, now) = (room.goal.clone(), room.clock.now());
+    let id = room.goal.clone();
+    let mut refused = |file: &str| -> Test<Vec<Violation>> {
+        match replaced(&mut room, file.to_owned())?.result {
+            Some(ActionResult::Violations { violations }) => Ok(violations),
+            other => Err(format!("{other:?}").into()),
+        }
+    };
     let bad = r#"[{"slug":"a","kind":"build","title":"t","instructions":"i"}]"#;
-    let git = super::super::runtime::registered(&room.paths, &room.db, "R1")?;
-    assert!(!replace_cards(&mut room.db, &git, &id, bad, now)?.is_empty());
+    assert!(!refused(bad)?.is_empty());
+    // What the JSON reader says of it is a sentence in English, not a name in the file.
+    let wrong = refused("[{")?;
+    assert_eq!(
+        (wrong[0].code.as_str(), &wrong[0].reason),
+        ("bad_json", &None)
+    );
+    let bad = cards().replacen("\"Do it\"", "\"Do it\", \"owner\": \"me\"", 1);
+    let wrong = refused(&bad)?;
+    let own = wrong[0].reason.as_ref().map(|r| r.origin);
+    assert_eq!(own, Some(TextOrigin::Human));
+    // Each line names the key it is about, not only what is wrong with it.
+    let found: Vec<_> = wrong
+        .iter()
+        .map(|v| (v.code.as_str(), v.reason.as_ref().map(|r| r.text())))
+        .collect();
+    assert_eq!(found[0], ("unknown_key", Some("owner")), "{wrong:?}");
+    assert!(
+        found.iter().all(|(_, reason)| reason.is_some()),
+        "{wrong:?}"
+    );
     assert_eq!(room.goal().session.plan, before);
 
     let specs = session::load_plan_specs(&room.db, &id)?.ok_or("no cards")?;
@@ -1214,8 +1294,8 @@ fn a_card_file_of_the_person_is_checked_before_it_replaces_the_plan() -> Test {
         .collect();
     file[0]["title"] = json!("My own title");
     let file = serde_json::Value::Array(file).to_string();
-    let left = replace_cards(&mut room.db, &git, &id, &file, now)?;
-    assert!(left.is_empty(), "{left:?}");
+    let answer = replaced(&mut room, file)?;
+    assert_eq!(answer.status, ActionStatus::Done, "{answer:?}");
     let s = room.goal().session;
     assert_eq!(s.phase, GoalPhase::Launching);
     assert_eq!(s.plan.ok_or("no plan")?.cards[0].title.text, "My own title");
