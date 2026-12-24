@@ -1832,8 +1832,19 @@ fn a_person_sets_where_the_goal_lands_and_what_stays_theirs() -> Test {
     run_until_settled(&room, &script);
     let next = room.goal().blueprint.ok_or("no design")?;
     assert_eq!(next.version, 4);
-    assert_eq!(next.contracts.work.landing, work.landing);
-    assert_eq!(next.contracts.work.limits, work.limits);
+    // So does the person's own text of it, and both still say who chose.
+    let (version, toml, markdown) = room.exported(None)?;
+    let done = room.replaced(version, &toml, &markdown);
+    assert_eq!(done.status, ActionStatus::Done);
+    let edited = room.goal().blueprint.ok_or("no design")?;
+    for later in [next, edited] {
+        assert_eq!(later.contracts.work.landing, work.landing);
+        assert_eq!(later.contracts.work.limits, work.limits);
+        for field in ["landing.target", "limits.preset"] {
+            let origin = later.field_origins.get(&format!("contracts.work.{field}"));
+            assert_eq!(origin, Some(&orch_contract::FieldOrigin::Human), "{field}");
+        }
+    }
     Ok(())
 }
 

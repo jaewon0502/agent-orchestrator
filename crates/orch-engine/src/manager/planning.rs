@@ -1050,10 +1050,19 @@ fn limit_choice(conn: &Connection) -> LimitPlan {
     }
 }
 
-/// What the person set on screen 1 with a key of its own is no draft's to change.
+/// What the person set on screen 1 with a key of its own is no draft's to change, and the
+/// screen goes on saying who chose it (`U12`).
 fn keep_choices(next: &mut Blueprint, last: &Blueprint) {
     next.contracts.work.landing = last.contracts.work.landing.clone();
     next.contracts.work.limits = last.contracts.work.limits.clone();
+    let kept = |field: &str| {
+        let work = field.strip_prefix("contracts.work.");
+        work.is_some_and(|f| f.starts_with("landing.") || f.starts_with("limits."))
+    };
+    next.field_origins.retain(|field, _| !kept(field));
+    let theirs = last.field_origins.iter().filter(|(field, _)| kept(field));
+    next.field_origins
+        .extend(theirs.map(|(field, origin)| (field.clone(), *origin)));
     next.guardrails.clone_from(&last.guardrails);
     next.arena.clone_from(&last.arena);
 }
