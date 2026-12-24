@@ -127,11 +127,29 @@ fn error_key(raw: Option<&Value>, id: Option<&str>) -> Option<u64> {
 /// Why a turn was ended. All but a stall before the first call are the task's own failure.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Hit {
-    Stall { minutes: u64 },
-    NoResult { tool: String, minutes: u64 },
-    Repeat { tool: String, times: u32 },
-    SameError { tool: String, times: u32 },
-    Calls { cap: u64 },
+    Stall {
+        minutes: u64,
+    },
+    NoResult {
+        tool: String,
+        minutes: u64,
+    },
+    Repeat {
+        tool: String,
+        times: u32,
+    },
+    /// [`Self::Repeat`] in a worktree that is refused as it is.
+    Uncollected {
+        tool: String,
+        times: u32,
+    },
+    SameError {
+        tool: String,
+        times: u32,
+    },
+    Calls {
+        cap: u64,
+    },
 }
 
 impl Hit {
@@ -147,6 +165,9 @@ impl Hit {
             }
             Self::Repeat { tool, times } => format!(
                 "stopped as a loop: the same tool call {times} times in a row with no file change ({tool})"
+            ),
+            Self::Uncollected { tool, times } => format!(
+                "stopped as a loop: the same tool call {times} times in a row in a worktree that cannot be collected ({tool})"
             ),
             Self::SameError { tool, times } => format!(
                 "stopped as a loop: the same error {times} times with no file change ({tool})"
@@ -296,6 +317,21 @@ impl Rules {
                 .and_then(|s| s.reached)
                 .is_some_and(stale)
                 || self.error.as_ref().is_some_and(|(_, _, at)| stale(*at)))
+    }
+
+    /// The worktree could not be read from `taken` on, which is not tried again before its
+    /// time. Refused as it is, it will be refused at the end too, so equal calls in a row
+    /// end the turn: whether they change a file makes no difference. Equal errors do not,
+    /// as edits may lie between them.
+    fn unread(&mut self, refused: bool, taken: Duration) {
+        self.snapshot_at = Some(taken);
+        if refused
+            && let Some(streak) = &self.streak
+            && streak.reached.is_some_and(|at| at <= taken)
+        {
+            let (tool, times) = (label(&streak.tool), streak.len);
+            self.hit(Hit::Uncollected { tool, times });
+        }
     }
 
     /// The worktree read from `taken` on.
@@ -470,10 +506,11 @@ impl Watch {
     }
 
     /// Runs the turn with the collector beside it. `snapshot` stores the worktree and
-    /// names its tree, or nothing when it could not be read this time.
+    /// names its tree. It fails as the task's when the tree is refused as it is, else for
+    /// this time only.
     pub(in crate::manager) fn during<T>(
         &self,
-        snapshot: impl FnMut() -> Option<String> + Send,
+        snapshot: impl FnMut() -> Result<String, Failure> + Send,
         run: impl FnOnce() -> T,
     ) -> T {
         self.during_at(PACE, snapshot, run)
@@ -482,7 +519,7 @@ impl Watch {
     fn during_at<T>(
         &self,
         pace: Pace,
-        mut snapshot: impl FnMut() -> Option<String> + Send,
+        mut snapshot: impl FnMut() -> Result<String, Failure> + Send,
         run: impl FnOnce() -> T,
     ) -> T {
         struct Done<'a>(&'a Watch);
@@ -502,7 +539,7 @@ impl Watch {
         })
     }
 
-    fn collect(&self, pace: Pace, snapshot: &mut impl FnMut() -> Option<String>) {
+    fn collect(&self, pace: Pace, snapshot: &mut impl FnMut() -> Result<String, Failure>) {
         let mut next = pace.every;
         let mut state = self.lock();
         while state.ended.is_none() && !state.rules.ends() {
@@ -521,8 +558,9 @@ impl Watch {
                 if busy {
                     state.rules.active(now);
                 }
-                if let Some(tree) = tree {
-                    state.rules.snapshot(&tree, now);
+                match tree {
+                    Ok(tree) => state.rules.snapshot(&tree, now),
+                    Err(e) => state.rules.unread(matches!(e, Failure::Task), now),
                 }
             }
             // Without its events a turn would always look stalled.
@@ -805,7 +843,7 @@ mod tests {
         });
         let snapshot = || {
             taken.fetch_add(1, Ordering::Relaxed);
-            Some("start".to_owned())
+            Ok("start".to_owned())
         };
         watch.during_at(pace, snapshot, || {
             while taken.load(Ordering::Relaxed) < 3 {
@@ -828,7 +866,7 @@ mod tests {
         let (stopped, stop) = std::sync::mpsc::channel();
         watch.on_hit(move || stopped.send(()).unwrap());
         watch.during(
-            || Some("start".to_owned()),
+            || Ok("start".to_owned()),
             || {
                 for n in 0..8 {
                     watch.heard(&[call(&n.to_string(), "Bash", "make")]);
@@ -836,6 +874,57 @@ mod tests {
                 stop.recv_timeout(Duration::from_secs(10)).unwrap();
             },
         );
+    }
+
+    #[test]
+    fn a_worktree_that_cannot_be_read_now_is_read_again_only_at_its_time() {
+        let watch = Watch::new("start", HOUR);
+        let pace = Pace {
+            tick: Duration::from_millis(1),
+            every: HOUR,
+        };
+        let reads = AtomicUsize::new(0);
+        let unread = || {
+            reads.fetch_add(1, Ordering::Relaxed);
+            Err(Failure::Infra(WorkerFailure::Snapshot))
+        };
+        watch.during_at(pace, unread, || {
+            for n in 0..8 {
+                watch.heard(&[call(&n.to_string(), "Bash", "make")]);
+            }
+            while reads.load(Ordering::Relaxed) == 0 {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            // Many ticks of the collector.
+            std::thread::sleep(Duration::from_millis(200));
+        });
+        assert_eq!(reads.load(Ordering::Relaxed), 1);
+        // Nobody knows whether the files moved.
+        assert_eq!(watch.failure(), None);
+    }
+
+    #[test]
+    fn equal_calls_in_a_refused_worktree_end_the_turn_and_equal_errors_do_not() {
+        let mut rules = Rules::new("start", HOUR);
+        for n in 0..3 {
+            let id = n.to_string();
+            rules.event(&call(&id, "Bash", "make"), Duration::ZERO);
+            rules.event(&failed(&id, "no rule"), Duration::ZERO);
+        }
+        assert!(rules.wants_snapshot());
+        rules.unread(true, Duration::from_secs(1));
+        assert!(!rules.wants_snapshot());
+        assert_eq!(rules.hit, None);
+        for n in 3..8 {
+            let at = Duration::from_secs(2);
+            rules.event(&call(&n.to_string(), "Bash", "make"), at);
+        }
+        assert!(rules.wants_snapshot());
+        rules.unread(false, Duration::from_secs(3));
+        assert_eq!(rules.hit, None);
+        rules.unread(true, Duration::from_secs(4));
+        let tool = "Bash".into();
+        assert_eq!(rules.hit, Some(Hit::Uncollected { tool, times: 8 }));
     }
 
     #[test]
@@ -923,7 +1012,7 @@ mod tests {
             while watch.lock().ended.is_none() {
                 std::thread::sleep(Duration::from_millis(1));
             }
-            Some("start".to_owned())
+            Ok("start".to_owned())
         };
         let ended = watch.during(snapshot, || {
             for n in 0..8 {

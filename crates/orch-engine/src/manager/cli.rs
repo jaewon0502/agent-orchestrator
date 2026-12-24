@@ -306,7 +306,7 @@ impl<A: Adapter> CliWorker<A> {
                 // The pool ended the process group for a full stop. Keep the partial work
                 // for the next attempt, as the reference takes a final snapshot (§11.2).
                 if !job.stop_requested() {
-                    files.partial();
+                    let _ = files.partial();
                     files.tell(facts);
                     return Err(e);
                 }
@@ -411,9 +411,9 @@ impl Files<'_> {
 
     /// The collector's snapshot of a turn that is not over (§7.3): what is there now, stored
     /// under the rules of the final one when it differs from the last one. A failure is
-    /// made up for by the next snapshot.
-    fn partial(&mut self) -> Option<String> {
-        let tree = self.read().ok()?;
+    /// made up for by the next snapshot, unless the tree is refused as it is.
+    fn partial(&mut self) -> Result<String, Failure> {
+        let tree = self.read()?;
         if tree != self.stored
             && self.safe(&tree, "").is_ok()
             && matches!(self.store(&tree, COLLECT_LOCK), Ok(Some(_)))
@@ -427,7 +427,7 @@ impl Files<'_> {
                     Some(self.rules.scope.clone());
             }
         }
-        Some(tree)
+        Ok(tree)
     }
 
     fn finish(&mut self, message: &str) -> Result<String, Failure> {
