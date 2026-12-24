@@ -12,6 +12,7 @@ use orch_contract::LoginState;
 use orch_engine::gitops::check_attempt_id;
 use orch_engine::manager::claim::Claim;
 use orch_engine::manager::cli::{Adapter, CliWorker, Failure, Request, Response, Workspace};
+use orch_engine::manager::envcache::Project;
 use orch_engine::manager::live::Output;
 use orch_engine::manager::ports::{Work, WorkResult, Worker, WorkerFailure};
 pub use orch_engine::manager::resident::Completion;
@@ -315,6 +316,11 @@ impl Adapter for Bound {
             return Err(Drift);
         }
         self.adapter.as_ref().ok_or(Drift)?.workspace(offering)
+    }
+
+    fn project(&self, workdir: &Path) -> Project {
+        let adapter = self.adapter.as_ref();
+        adapter.map(|a| a.project(workdir)).unwrap_or_default()
     }
 
     fn watch(&mut self, watch: &Arc<Watch>) {
