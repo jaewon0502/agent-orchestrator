@@ -23,21 +23,25 @@ fn disabled(tx: &Transaction<'_>, offering: &str) -> std::result::Result<bool, S
     )?)
 }
 
-const LOGIN_REQUIRED: &str = "worker login required";
-
-/// Try the routes again that had no login: a person logs in outside orch, and only a new
-/// start of the manager tells it so. A route that still has none is disabled again by its
-/// first turn.
-pub(super) fn retry_logins(tx: &Transaction<'_>, now: f64) -> std::result::Result<(), StoreError> {
-    for id in routes::enable(tx, LOGIN_REQUIRED, now)? {
-        event(
-            tx,
-            "offering_enabled",
-            Level::Info,
-            &[("offering", &id)],
-            json!({"reason": "manager started"}),
-            now,
-        )?;
+/// Try the routes again that had no login or no model. A person logs in or gets the model back
+/// outside orch, and only a new start of the manager tells it so. A route that still fails is
+/// turned off again by its first turn. One turned off for CLI drift stays off: the same CLI
+/// would drift again.
+pub(super) fn retry_routes(tx: &Transaction<'_>, now: f64) -> std::result::Result<(), StoreError> {
+    for failure in [
+        WorkerFailure::LoginRequired,
+        WorkerFailure::ModelUnavailable,
+    ] {
+        for id in routes::enable(tx, failure.classification().1, now)? {
+            event(
+                tx,
+                "offering_enabled",
+                Level::Info,
+                &[("offering", &id)],
+                json!({"reason": "manager started"}),
+                now,
+            )?;
+        }
     }
     Ok(())
 }
@@ -79,7 +83,7 @@ impl WorkerFailure {
             ),
             Self::Killed => (Outcome::Transient, "worker was killed from outside"),
             Self::NotStarted => (Outcome::Transient, "the CLI could not be started"),
-            Self::LoginRequired => (Outcome::AuthInvalid, LOGIN_REQUIRED),
+            Self::LoginRequired => (Outcome::AuthInvalid, "worker login required"),
             Self::ModelUnavailable => (Outcome::ModelUnavailable, "requested model unavailable"),
             Self::BillingBlocked => (Outcome::BillingBlocked, "subscription billing blocked"),
             Self::Drift => (Outcome::HarnessDrift, DRIFT_REASON),

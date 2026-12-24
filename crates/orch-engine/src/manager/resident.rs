@@ -525,7 +525,7 @@ impl<'a, P: Pool> Resident<'a, P> {
             }
         }
         orch_store::write(&mut conn, |tx| {
-            super::worker_failure::retry_logins(tx, clock.now())
+            super::worker_failure::retry_routes(tx, clock.now())
         })?;
         let mut engine = Engine::for_phase(&mut conn, repo, &git, &[], None, clock);
         engine.worktrees = Some(&worktrees);

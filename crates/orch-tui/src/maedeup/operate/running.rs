@@ -19,10 +19,11 @@ use orch_contract::{
     ActionKind, ActionResult, ActionSpec, ActivityVerb, AttemptMode, CardRow, CardState,
     EngineState, Expect, FailureDiagnosis, HoldBrief, HoldKind, LeaseState, Locale, MessageKey,
     Milestone, Outcome, PlainMessageRef, PremiseReport, ProofBundle, ProofFailedRef, RouteOption,
-    RunMode, Snapshot, TodoItem, TodoKind, Urgency, ids::Kind,
+    RunMode, Scalar, Snapshot, TextOrigin, TodoItem, TodoKind, Urgency, ids::Kind,
 };
 use ratatui::{crossterm::event::KeyCode, style::Color, text::Line};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 
 /// The engine's own limit for a hint (§27.10 `ParamSpec.max_len`).
 const HINT_MAX: usize = 2000;
@@ -814,6 +815,9 @@ fn draw_list(v: &View, out: &mut Lines) -> Focus {
                 if let Some(detail) = &row.detail {
                     block(l, detail, out);
                 }
+                if let Some(text) = refused_fix(l, row) {
+                    out.push(Line::from(span(format!("  {text}"), GOLD)));
+                }
                 if let Some(package) = &row.package {
                     block(l, &package.reason, out);
                 }
@@ -1096,12 +1100,48 @@ fn draw_proof(v: &View, proof: &Proof, out: &mut Lines) {
     }
 }
 
+/// A person's own fix that the engine did not take, which it tells after its checks as
+/// `manual_fix#<n>:<why>` in the detail of the hold (DESIGN.md §11.2). The words are those of the
+/// engine's own banner about it. A reason that this version does not know is left out.
+fn refused_fix(l: Locale, row: &TodoItem) -> Option<String> {
+    let detail = row.detail.as_ref()?;
+    if row.kind != TodoKind::Unhold || detail.origin != TextOrigin::Engine || detail.truncated {
+        return None;
+    }
+    let (n, why) = detail.text.strip_prefix("manual_fix#")?.split_once(':')?;
+    if n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let mut args = BTreeMap::new();
+    let key = match why {
+        "changed" | "stopped" => Some(MessageKey::ErrorConflict),
+        "git_error" => Some(MessageKey::PrepareDetailGitError),
+        "internal" => Some(MessageKey::ErrorInternal),
+        _ => why.strip_prefix("check_failed:").map(|id| {
+            args.insert("check_id".to_owned(), Scalar::Str(id.to_owned()));
+            MessageKey::PrepareDetailCheckFailed
+        }),
+    };
+    let done = PlainMessageRef {
+        key: MessageKey::ActionHoldWorkspaceDoneLabel,
+        args: BTreeMap::new(),
+    };
+    let mut text = format!("{} #{n} · {}", label(l, &done), T::Rejected.text(l));
+    if let Some(key) = key {
+        text.push_str(&format!(" · {}", label(l, &PlainMessageRef { key, args })));
+    }
+    Some(text)
+}
+
 fn draw_hold(v: &View, row: &TodoItem, d: &FailureDiagnosis, out: &mut Lines) -> Focus {
     let l = v.locale;
     out.push(Line::from(span(
         format!("{} {}", T::Dependents.text(l), d.blocked_dependents),
         MUTED,
     )));
+    if let Some(text) = refused_fix(l, row) {
+        out.push(Line::from(span(text, GOLD)));
+    }
     if let Some(report) = &d.premise_report {
         premise(l, report, out);
     }
