@@ -870,6 +870,7 @@ mod tests {
                 locale: Locale::Ko,
                 row: 0,
                 row_shown: true,
+                row_read: true,
                 open: None,
                 found: None,
                 failed: false,

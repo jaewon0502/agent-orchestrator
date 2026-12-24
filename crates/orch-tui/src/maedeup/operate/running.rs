@@ -87,6 +87,7 @@ pub(super) static PAGE: Module = Module {
     key: |v, code| match key(v, code) {
         Step::Nothing => Step::Nothing,
         _ if !v.row_shown && by_row(v, code) => Step::ShowRow,
+        Step::Send(_) if !v.row_read && code == KeyCode::Enter => Step::ReadOn,
         step => step,
     },
     write,
@@ -421,6 +422,13 @@ pub(super) fn row_step(s: &Snapshot, row: &TodoItem, key: &str) -> Option<Step> 
 /// A diagnosis exists for a held card.
 fn diagnosable(s: &Snapshot, item: &TodoItem) -> bool {
     item.kind == TodoKind::Unhold && card(s, item).is_some_and(|c| c.hold.is_some())
+}
+
+/// Whether Enter on this row lets a change or a package in, so all of the row has to be read.
+pub(super) fn lets_in(item: &TodoItem) -> bool {
+    use ActionKind::{OneWayApprove, PackageDecide};
+    let enter = item.actions.iter().find(|a| a.key == "enter");
+    enter.is_some_and(|a| matches!(a.action, Some(OneWayApprove | PackageDecide)))
 }
 
 /// The page a row's lookup opens.

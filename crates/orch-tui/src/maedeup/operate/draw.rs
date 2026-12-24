@@ -1,7 +1,7 @@
 //! Drawing for the operating screen. Every text from outside keeps its source label and loses
 //! its control characters; keys and targets never come from what is drawn here.
 use super::{
-    Numbered, Operate, Purpose, T,
+    Numbered, Operate, Purpose, Reading, T,
     attach::Body,
     cards::About,
     chip::Folded,
@@ -1029,6 +1029,14 @@ impl Operate {
                 .min(top)
                 .clamp(base, end.max(base));
         }
+        self.row_read.set(true);
+        if let Some(focus) = focus {
+            let text = || {
+                let spans = lines[focus.0..focus.1].iter().flat_map(|line| &line.spans);
+                spans.map(|s| s.content.as_ref()).collect()
+            };
+            offset = self.follow_reading(rows(focus), text, body.width, height, offset);
+        }
         self.unseen.borrow_mut().retain(|answer| {
             !answers.iter().any(|(shown, at)| {
                 let (top, bottom) = rows(*at);
@@ -1081,6 +1089,60 @@ impl Operate {
         self.draw_modal(l, body, area(inner, 0, 1, inner.width, most), b);
         self.draw_palette(l, body, b);
         self.painted.set(self.frame.is_some());
+    }
+
+    /// The selected row and its version, if its Enter lets a change in.
+    fn lets_in(&self) -> Option<(String, i64)> {
+        if self.at_home() || !self.over.is_empty() || !self.open.is_empty() {
+            return None;
+        }
+        let id = self.row_name()?;
+        let row = (self.snapshot()?.todo.decide_now.iter()).find(|row| row.item_id == id)?;
+        running::lets_in(row).then_some((id, row.version))
+    }
+
+    /// Note how much of the selected row this drawing shows, and go on in it when Enter asked for
+    /// the rest. Returns the first line of the page to show.
+    fn follow_reading(
+        &self,
+        (top, bottom): (usize, usize),
+        text: impl Fn() -> String,
+        width: u16,
+        height: usize,
+        mut offset: usize,
+    ) -> usize {
+        let on = self.read_on.take();
+        let Some(of) = self.lets_in() else {
+            return offset;
+        };
+        let text = text();
+        let mut reading = self.reading.borrow_mut();
+        let known = reading
+            .take()
+            .filter(|r| r.of == of && r.text == text && r.width == width);
+        let upto = known.map_or(0, |r| r.upto);
+        if on {
+            // One line of the last part stays, so that the reader finds the place.
+            let next = top + upto.saturating_sub(usize::from(height > 2));
+            offset = next.min(bottom.saturating_sub(height)).max(top);
+        }
+        let hidden = self.asking()
+            || self.dialog.is_some()
+            || self.leaving.is_some()
+            || self.palette.is_some();
+        let upto = if hidden || offset > top + upto {
+            upto
+        } else {
+            upto.max((offset + height).min(bottom).saturating_sub(top))
+        };
+        self.row_read.set(upto >= bottom - top);
+        *reading = Some(Reading {
+            of,
+            text,
+            width,
+            upto,
+        });
+        offset
     }
 
     /// Whether the next key is a command or a letter (§26.8).
@@ -1136,8 +1198,8 @@ impl Operate {
         let challenge = self.frame.as_ref().and_then(|f| f.challenge());
         if let Some(c) = challenge {
             lines.push(Line::from(span(notice(l, &c.op_label), WHITE)));
-            if let Some(route) = &self.route {
-                lines.push(Line::from(span(route.clone(), TEXT)));
+            if let Some(named) = &self.named {
+                lines.push(Line::from(span(named.clone(), TEXT)));
             }
             if c.human_only {
                 lines.push(Line::from(badge(T::HumanOnly.text(l), GOLD)));
