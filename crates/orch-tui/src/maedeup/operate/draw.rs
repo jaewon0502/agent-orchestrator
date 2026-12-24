@@ -659,13 +659,22 @@ impl Operate {
 
     fn countdown(&self, l: Locale, s: &Phase0Session) -> Option<(String, Color)> {
         let Some(deadline) = s.countdown_deadline.filter(|d| d.is_finite()) else {
-            let waits = s.phase == Phase::Blueprint
-                && s.approval_mode == ApprovalMode::Auto
-                && s.countdown_deadline.is_none()
-                && s.blueprint
+            let waits = match s.phase {
+                _ if s.countdown_deadline.is_some() => None,
+                Phase::Blueprint if s.approval_mode == ApprovalMode::Auto => s
+                    .blueprint
                     .as_ref()
-                    .is_some_and(|b| b.confirmed.is_none() && b.violations.is_empty());
-            return waits.then(|| (T::AutoWaits.text(l).into(), GOLD));
+                    .is_some_and(|b| b.confirmed.is_none() && b.violations.is_empty())
+                    .then_some(T::AutoWaits),
+                // Both modes count here, so no time means that a person has to start it (§25.4).
+                Phase::Launching => s
+                    .plan
+                    .as_ref()
+                    .is_some_and(|p| p.violations.is_empty())
+                    .then_some(T::LaunchWaits),
+                _ => None,
+            };
+            return waits.map(|text| (text.text(l).into(), GOLD));
         };
         let left = (deadline - self.engine_now(Instant::now())).ceil();
         if left <= 0.0 {
