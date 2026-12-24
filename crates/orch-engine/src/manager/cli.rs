@@ -11,7 +11,7 @@ use std::time::Duration;
 use serde_json::Value;
 
 use super::ports::{Facts, Work, WorkResult, Worker, WorkerFailure};
-use super::turn::Watch;
+use super::turn::{Watch, deadline};
 use super::worker_status::{WorkerStatus, parse_worker_status};
 use super::{prompt, scope, seed, snapshot};
 use crate::casefold::casefold;
@@ -275,6 +275,8 @@ impl<A: Adapter> CliWorker<A> {
                 })
             },
         );
+        // This manager saw the end, so the next one has nothing to learn from its report.
+        deadline::forget(workdir);
         let (ended, spent) = match ended {
             Ok(response) => {
                 let usage = response.usage.clone();

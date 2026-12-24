@@ -2322,6 +2322,58 @@ fn a_worker_group_left_by_a_crashed_manager_is_stopped_and_recovered() {
 }
 
 #[test]
+fn a_restart_tells_how_a_lost_turn_ended_and_clears_its_report() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    for (reason, told) in [
+        (
+            "deadline",
+            "manager restarted; the worker was ended at its own deadline",
+        ),
+        (
+            "parent_gone",
+            "manager restarted; the worker was ended because its manager was gone",
+        ),
+        // Its deadline process was killed too, so nobody knows more.
+        ("running", "manager restarted"),
+    ] {
+        let f = Registered::new();
+        let pool = Script::default();
+        let mut judge = Judges::default();
+        let mut measure = available;
+        let mut resident =
+            Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+        resident.step(&mut judge).unwrap();
+        let attempt = pool.starts.borrow()[0].work().attempt_id.to_owned();
+        drop(resident);
+        let report = f.paths.root.join("attempts").join(&attempt);
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&report)
+            .unwrap();
+        fs::write(
+            report.join("selfdeadline.json"),
+            json!({"version":2, "reason":reason}).to_string(),
+        )
+        .unwrap();
+
+        drop(Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap());
+        let old = read::get_attempt(&f.conn, &attempt).unwrap().unwrap();
+        assert_eq!(old.outcome.as_deref(), Some("superseded"));
+        assert_eq!(old.reason.as_deref(), Some(told));
+        let finished = read::list_events(&f.conn, None, None, 100)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.kind == "attempt_finished")
+            .unwrap();
+        assert_eq!(finished.payload["reason"], told);
+        assert!(!report.exists(), "{reason}");
+    }
+}
+
+#[test]
 fn a_reused_group_id_is_left_alone_and_does_not_block_recovery() {
     use std::os::unix::process::CommandExt;
 

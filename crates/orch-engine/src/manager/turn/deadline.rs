@@ -16,7 +16,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::gitops::check_attempt_id;
 
@@ -32,6 +32,11 @@ const TICK: Duration = Duration::from_secs(1);
 /// The status of a turn whose CLI did not start, as `env` and `docker` end when they fail
 /// themselves: nothing ran, so nothing says that the CLI, its login or the task is at fault.
 pub(super) const NOT_STARTED: u8 = 125;
+
+/// The file that says what became of a turn, and how one ended that no manager ended.
+const REPORT: &str = "selfdeadline.json";
+const DEADLINE: &str = "deadline";
+const PARENT_GONE: &str = "parent_gone";
 
 static ORCH: OnceLock<PathBuf> = OnceLock::new();
 
@@ -68,6 +73,27 @@ pub fn wrap(turn: Command, left: Duration) -> io::Result<Command> {
                 .filter_map(|(key, value)| Some((key, value?))),
         );
     Ok(own)
+}
+
+/// How the turn in `worktree` was ended by its own deadline process, as that one reported
+/// it. None when it did not end it, or did not live to say so.
+pub(in crate::manager) fn ended_by(worktree: &Path) -> Option<&'static str> {
+    let report = fs::read(reports(worktree)?.join(REPORT)).ok()?;
+    let report: Value = serde_json::from_slice(&report).ok()?;
+    match report["reason"].as_str()? {
+        DEADLINE => Some("the worker was ended at its own deadline"),
+        PARENT_GONE => Some("the worker was ended because its manager was gone"),
+        _ => None,
+    }
+}
+
+/// Remove the report on the turn in `worktree`, whose end is recorded. The folder goes with
+/// it, unless something else is in there.
+pub(in crate::manager) fn forget(worktree: &Path) {
+    if let Some(dir) = reports(worktree) {
+        let _ = fs::remove_file(dir.join(REPORT));
+        let _ = fs::remove_dir(dir);
+    }
 }
 
 /// `attempts/<id>` beside a worker's `worktrees/<id>`. A review's snapshot has none.
@@ -144,7 +170,7 @@ impl Turn {
         let reason = loop {
             if let Some(status) = child.try_wait()? {
                 if self.orphaned() {
-                    self.report(child, "parent_gone", Some(status));
+                    self.report(child, PARENT_GONE, Some(status));
                     end_group();
                 } else if let Some(dir) = &self.reports {
                     // The manager took the result: only a turn it lost leaves a report.
@@ -153,11 +179,11 @@ impl Turn {
                 return Ok(same_end(status));
             }
             if self.orphaned() {
-                break "parent_gone";
+                break PARENT_GONE;
             }
             let left = self.until.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                break "deadline";
+                break DEADLINE;
             }
             for signal in signals.wait(left.min(TICK)) {
                 if signal != libc::SIGCHLD {
@@ -220,7 +246,7 @@ impl Turn {
                     .to_string()
                     .as_bytes(),
                 )?;
-            fs::rename(next, dir.join("selfdeadline.json"))
+            fs::rename(next, dir.join(REPORT))
         };
         let _ = write();
     }

@@ -13,6 +13,7 @@ use super::codec::card_from_row;
 use super::end_mark::{EndMark, Source, charge};
 use super::engine::{Engine, Result, event, key, state};
 use super::snapshot::restart_seed;
+use super::turn::deadline;
 use crate::acceptance;
 use crate::events::Level;
 use crate::model::{Card, CardKind, CardState};
@@ -41,7 +42,12 @@ impl Engine<'_> {
             else {
                 continue;
             };
-            self.recover_attempt(&card_from_row(&row)?, &a, now)?;
+            let worktree = self.worktrees.map(|trees| trees.join(&a.id));
+            let ended = worktree.as_deref().and_then(deadline::ended_by);
+            self.recover_attempt(&card_from_row(&row)?, &a, ended, now)?;
+            if let Some(worktree) = &worktree {
+                deadline::forget(worktree);
+            }
             attempts.push(a.id);
         }
         let (mut changed, merges) = self.recover_merges()?;
@@ -85,7 +91,15 @@ impl Engine<'_> {
         Ok(())
     }
 
-    fn recover_attempt(&mut self, c: &Card, a: &AttemptRow, now: f64) -> Result<()> {
+    /// `ended` is how the attempt's worker ended while no manager was there to see it.
+    fn recover_attempt(
+        &mut self,
+        c: &Card,
+        a: &AttemptRow,
+        ended: Option<&str>,
+        now: f64,
+    ) -> Result<()> {
+        let reason = ended.map_or_else(|| RESTART.to_owned(), |how| format!("{RESTART}; {how}"));
         let running = c.state == CardState::Running;
         let stopped = self.stopped("card", &c.id);
         if running
@@ -117,7 +131,7 @@ impl Engine<'_> {
                 &a.id,
                 &Finish {
                     outcome: "superseded",
-                    reason: Some(RESTART),
+                    reason: Some(&reason),
                     result_tree: None,
                     counts_as_failure: false,
                     usage: None,
@@ -139,12 +153,12 @@ impl Engine<'_> {
                     ("card", &c.id),
                     ("lineage", &a.lineage_id),
                 ],
-                json!({"outcome":"superseded", "counts":false, "reason":RESTART}),
+                json!({"outcome":"superseded", "counts":false, "reason":reason}),
                 now,
             )?;
             if running {
                 if let Some(h) = handoff {
-                    h.save(tx, RESTART, now)?;
+                    h.save(tx, &reason, now)?;
                 }
                 if let Some(tree) = seed {
                     kv_set(

@@ -190,7 +190,7 @@ fn a_turn_does_not_outlive_its_manager() {
     until("the end of the group", || {
         (!signal(-group, 0)).then_some(())
     });
-    // The next manager can read what happened.
+    // The next manager puts this into the reason of the attempt it recovers.
     let ended = report(&root.0).unwrap();
     assert_eq!(ended["version"], 2);
     assert_eq!(ended["reason"], "parent_gone");

@@ -494,6 +494,26 @@ fn broken_path_rules_are_told_to_the_person_and_the_next_worker() {
     assert_eq!(h["scope_violations"], pairs);
 }
 
+/// Makes the same call until a rule ends the turn, and says how many calls that took.
+fn repeat_a_call(watch: &Watch, ended: &mpsc::Receiver<()>) -> usize {
+    let start = Instant::now();
+    let mut calls = 0;
+    while ended.try_recv().is_err() {
+        assert!(start.elapsed() < Duration::from_secs(60) && calls < 500);
+        calls += 1;
+        watch.heard(&[Event::new(
+            "claude",
+            EventBody::ToolUse(ToolUse {
+                id: Some(calls.to_string()),
+                name: "Bash".into(),
+                input: json!({"command":"make"}),
+            }),
+        )]);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    calls
+}
+
 /// A turn that writes a draft and then makes the same call until a rule ends it.
 struct Looping {
     ended: Option<(Arc<Watch>, mpsc::Receiver<()>)>,
@@ -517,22 +537,8 @@ impl Adapter for Looping {
     fn invoke(&mut self, req: Request<'_>) -> Result<Response, Failure> {
         let (watch, ended) = self.ended.take().unwrap();
         fs::write(req.workdir.join("notes.txt"), "draft").unwrap();
-        let start = Instant::now();
-        let mut calls = 0;
-        while ended.try_recv().is_err() {
-            assert!(start.elapsed() < Duration::from_secs(60) && calls < 500);
-            calls += 1;
-            watch.heard(&[Event::new(
-                "claude",
-                EventBody::ToolUse(ToolUse {
-                    id: Some(calls.to_string()),
-                    name: "Bash".into(),
-                    input: json!({"command":"make"}),
-                }),
-            )]);
-            std::thread::sleep(Duration::from_millis(50));
-        }
         // The first eight calls came with a new draft: that is progress, not a loop.
+        let calls = repeat_a_call(&watch, &ended);
         assert!(calls >= 16, "{calls}");
         fs::write(req.workdir.join("notes.txt"), "last words").unwrap();
         Err(Failure::Infra(self.left))
@@ -596,7 +602,14 @@ impl Adapter for Failing {
             watch.spawned(std::process::id());
         }
     }
-    fn invoke(&mut self, _: Request<'_>) -> Result<Response, Failure> {
+    fn invoke(&mut self, req: Request<'_>) -> Result<Response, Failure> {
+        if self.started {
+            // Its deadline process, killed with the group, could not clear its report.
+            let id = req.workdir.file_name().unwrap();
+            let reports = req.workdir.ancestors().nth(2).unwrap().join("attempts");
+            fs::create_dir_all(reports.join(id)).unwrap();
+            fs::write(reports.join(id).join("selfdeadline.json"), "{}").unwrap();
+        }
         Err(self.end.take().unwrap())
     }
 }
@@ -631,8 +644,10 @@ fn every_started_run_has_its_ledger_row_with_what_it_used() {
         ),
     ] {
         let mut f = fixture("");
+        let worktrees = f._dir.path().join("worktrees");
+        fs::create_dir(&worktrees).unwrap();
         let mut worker = CliWorker {
-            worktrees: f._dir.path().to_owned(),
+            worktrees,
             adapter: Failing {
                 started,
                 end: Some(end),
@@ -640,6 +655,8 @@ fn every_started_run_has_its_ledger_row_with_what_it_used() {
         };
         tick(&mut f, &mut worker);
         let a = f.recovered_attempt();
+        // The manager saw this end, so nothing is left for the next one to read.
+        assert!(!f._dir.path().join("attempts").join(&a.id).exists());
         assert_eq!(a.outcome.as_deref(), Some(outcome));
         let counts: Option<i64> = f
             .conn

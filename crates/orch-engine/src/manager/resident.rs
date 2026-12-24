@@ -525,6 +525,7 @@ impl<'a, P: Pool> Resident<'a, P> {
             }
         }
         let mut engine = Engine::for_phase(&mut conn, repo, &git, &[], None, clock);
+        engine.worktrees = Some(&worktrees);
         // No worker is left in these directories: keep them for inspection and sweep them
         // later, like a failed final snapshot's.
         for (card, id) in &left {
