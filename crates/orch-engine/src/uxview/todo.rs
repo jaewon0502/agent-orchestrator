@@ -544,9 +544,9 @@ pub(super) fn board(inputs: &Inputs<'_>) -> TodoBoard {
         if item.urgency == Urgency::DecideNow && !asked {
             let mut item = item.clone();
             // A CLI that stopped is a notice with its version too: one row, whose key turns its
-            // routes on again.
+            // routes on again. What the person has to do about it is told before the version.
             if let Some(told) = stopped.remove(&item.item_id) {
-                item.detail = told.detail;
+                item.detail = item.detail.or(told.detail);
             }
             add(item);
         }

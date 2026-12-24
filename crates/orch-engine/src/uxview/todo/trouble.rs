@@ -6,16 +6,17 @@ use std::collections::BTreeMap;
 use orch_contract::ids::Kind;
 use orch_contract::{
     ActionKind, ActionSpec, ChoiceOption, ConfirmNeed, Level, MessageKey, MessageRef, ParamSpec,
-    PlainMessageRef, RouteSkip, Scalar, TargetRef, TodoItem, TodoKind, Urgency,
+    PlainMessageRef, RouteSkip, Scalar, TargetRef, TextOrigin, TodoItem, TodoKind, Urgency,
 };
 use orch_store::{Connection, StoreError, read, work};
 
-use super::{action, copy_command, item_id, message, row};
+use super::{action, copy_command, item_id, message, open_screen, row};
 use crate::hold_actions::{DRIFT_REASON, UPGRADE_REASON, leak_disabled};
 use crate::manager::logins::waits_for_login;
 use crate::manager::worker_failure::{MODEL_GONE_REASON, REFUSED_REASON};
 use crate::manager::{applied, runtime, stall};
 use crate::router::{Offering, lacks_cross_verifier, same_model};
+use crate::uxview::shown;
 
 /// A configured route that is off, and since when.
 struct Off {
@@ -50,6 +51,14 @@ fn routes_off(conn: &Connection) -> Result<Vec<Off>, StoreError> {
     Ok(off)
 }
 
+/// A CLI that none of its routes uses any more.
+struct Stopped<'a> {
+    since: f64,
+    routes: Vec<&'a str>,
+    /// What its routes are off for when the vendor wants a newer version.
+    outdated: Option<&'a str>,
+}
+
 /// The rows at `now`. `waits_since`: since when some work finds no route that takes it.
 pub(in crate::uxview) fn rows(
     conn: &Connection,
@@ -58,15 +67,23 @@ pub(in crate::uxview) fn rows(
 ) -> Result<Vec<TodoItem>, StoreError> {
     let off = routes_off(conn)?;
     let mut logins: BTreeMap<&str, f64> = BTreeMap::new();
-    let mut stopped: BTreeMap<&str, (f64, Vec<&str>)> = BTreeMap::new();
+    let mut stopped: BTreeMap<&str, Stopped> = BTreeMap::new();
     for o in off.iter().filter(|o| !o.leaked) {
         if waits_for_login(&o.reason) {
             let since = logins.entry(&o.harness).or_insert(o.since);
             *since = since.min(o.since);
-        } else if o.reason.starts_with(DRIFT_REASON) {
-            let (since, routes) = stopped.entry(&o.harness).or_insert((o.since, Vec::new()));
-            *since = since.min(o.since);
-            routes.push(&o.id);
+            continue;
+        }
+        let outdated = o.reason.starts_with(UPGRADE_REASON);
+        if outdated || o.reason.starts_with(DRIFT_REASON) {
+            let cli = stopped.entry(&o.harness).or_insert(Stopped {
+                since: o.since,
+                routes: Vec::new(),
+                outdated: None,
+            });
+            cli.since = cli.since.min(o.since);
+            cli.routes.push(&o.id);
+            cli.outdated = cli.outdated.or(outdated.then_some(&o.reason));
         }
     }
     let logins = logins
@@ -74,7 +91,7 @@ pub(in crate::uxview) fn rows(
         .map(|(harness, since)| login_row(harness, since));
     let stopped = stopped
         .into_iter()
-        .map(|(harness, (since, routes))| stopped_row(harness, since, &routes));
+        .map(|(harness, cli)| stopped_row(harness, &cli));
     let baselines = stall::unusable_baselines(conn)?;
     let baselines = baselines
         .iter()
@@ -116,7 +133,6 @@ fn off_row(route: &Off) -> Option<TodoItem> {
         _ if route.leaked => MessageKey::RouteOffSecretLeaked,
         REFUSED_REASON => MessageKey::RouteOffContentRefused,
         MODEL_GONE_REASON => MessageKey::RouteOffModelGone,
-        reason if reason.starts_with(UPGRADE_REASON) => MessageKey::RouteOffCliChanged,
         _ => return None,
     };
     let id = route.id.as_str();
@@ -254,18 +270,25 @@ pub(super) fn about_cli(title: MessageKey, harness: &str) -> MessageRef {
     message(title, &[("harness", harness)], Vec::new())
 }
 
-/// Nothing runs on this CLI since it did something unexpected (§5). Another version of it
-/// brings its routes back; the person can turn one on before that.
-fn stopped_row(harness: &str, since: f64, routes: &[&str]) -> TodoItem {
-    row(
+/// Nothing runs on this CLI since it did something unexpected (§5) or its vendor turned the
+/// version away (§4.7). Another version of it brings its routes back. The person can turn one on
+/// before that, but not to run a version that is refused again.
+fn stopped_row(harness: &str, cli: &Stopped<'_>) -> TodoItem {
+    let act = match cli.outdated {
+        Some(_) => open_screen("detect", MessageKey::ViewDetect),
+        None => turn_on(&cli.routes),
+    };
+    let mut item = row(
         item_id(TodoKind::CliStopped, harness),
         TodoKind::CliStopped,
         Level::High,
         None,
         about_cli(MessageKey::TodoCliStoppedCliTitle, harness),
-        since,
-        vec![turn_on(routes)],
-    )
+        cli.since,
+        vec![act],
+    );
+    item.detail = cli.outdated.map(|why| shown(why, TextOrigin::Engine));
+    item
 }
 
 /// `Enter` opens the CLI's own login (§6.3); a person who logged in elsewhere has it asked again.

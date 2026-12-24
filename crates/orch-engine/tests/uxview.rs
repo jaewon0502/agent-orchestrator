@@ -1189,6 +1189,38 @@ fn a_lost_login_is_one_row_for_each_cli() {
     assert_eq!(codex.args["harness"], Scalar::Str("codex".into()));
 }
 
+/// §4.7: a version its vendor does not serve any more is one row that names the update. No key
+/// runs that version again.
+#[test]
+fn a_cli_its_vendor_calls_too_old_asks_for_an_update() {
+    let mut db = db();
+    const OLD: &str = "the CLI needs an update (cli 1.0.0)";
+    db.route_off("codex.a", "codex", OLD, 30.0);
+    db.route_off("codex.b", "codex", OLD, 20.0);
+    write(&mut db.conn, |tx| {
+        let told = NewNotice {
+            key: "cli_stopped:codex",
+            kind: "cli_stopped",
+            level: "high",
+            target_id: Some("codex"),
+            text_ko: "codex 1.0.0",
+            op: None,
+            args: None,
+        };
+        notices::set(tx, &told, 60.0)
+    })
+    .expect("notice");
+    let st = db.snap(&facts(), &mut TodoVersions::new());
+    assert_eq!(ids(&st.todo.decide_now), ["cli_stopped:codex"]);
+    assert!(st.todo.fyi.is_empty(), "{:?}", st.todo.fyi);
+    let row = item(&st, "cli_stopped:codex");
+    assert_eq!(row.title.key, MessageKey::TodoCliStoppedCliTitle);
+    assert_eq!(row.created_at, 20.0);
+    assert_eq!(row.detail.as_ref().map(|d| d.text.as_str()), Some(OLD));
+    let queries: Vec<_> = row.actions.iter().map(|a| a.query.as_deref()).collect();
+    assert_eq!(queries, [Some("detect")]);
+}
+
 /// A route the manager switched off by itself has a row with the reason; one the person switched
 /// off, or whose CLI has a row already, has none.
 #[test]
@@ -1242,7 +1274,6 @@ fn a_route_switched_off_by_itself_says_why() {
         [
             ("a.refused", MessageKey::RouteOffContentRefused, on, 10.0),
             ("b.gone", MessageKey::RouteOffModelGone, on, 20.0),
-            ("c.old", MessageKey::RouteOffCliChanged, on, 30.0),
             ("d.leaked", MessageKey::RouteOffSecretLeaked, None, 40.0),
         ]
     );
