@@ -182,7 +182,7 @@ pub(super) struct Phase0Row {
     created_at: f64,
     actions: Vec<ActionSpec>,
     /// The next step of the engine waits for an account (§25.1).
-    wait: Option<drive::RouteWait>,
+    no_route: bool,
 }
 
 fn open_screen(query: &str, label: MessageKey) -> ActionSpec {
@@ -253,9 +253,9 @@ pub(super) fn phase0_rows(
         rows.push(Phase0Row {
             kind,
             goal_id: s.goal_id.clone(),
-            created_at: turn.wait.map_or(goal.updated_at, |w| w.since),
+            created_at: turn.wait.as_ref().map_or(goal.updated_at, |w| w.since),
             actions,
-            wait: turn.wait,
+            no_route: turn.wait.is_some(),
         });
     }
     Ok(rows)
@@ -333,17 +333,9 @@ fn proof_failed_row(bundle: &ProofBundle) -> TodoItem {
 }
 
 fn phase0_row(waiting: &Phase0Row) -> TodoItem {
-    use drive::RouteGap;
     let (level, title) = match waiting.kind {
-        _ if let Some(wait) = waiting.wait => (
-            Level::High,
-            match wait.gap {
-                RouteGap::NoRoute => MessageKey::OnboardCheckNoRoute,
-                RouteGap::LimitExhausted => MessageKey::RouteSkipLimitExhausted,
-                RouteGap::LoginNeeded => MessageKey::RouteSkipLoginNeeded,
-                RouteGap::TurnedOff => MessageKey::RouteSkipTurnedOff,
-            },
-        ),
+        // Why each account is passed over is in the session (§27.7 `PlanningWait`).
+        _ if waiting.no_route => (Level::High, MessageKey::TodoPhase0WaitingNoRouteTitle),
         TodoKind::PrepFailed => (Level::High, MessageKey::TodoPrepFailedTitle),
         TodoKind::PlanFailed => (Level::High, MessageKey::TodoPlanFailedTitle),
         _ => (Level::Info, MessageKey::TodoPhase0WaitingTitle),

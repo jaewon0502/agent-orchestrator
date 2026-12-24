@@ -36,6 +36,9 @@ impl From<StoreError> for BlueprintError {
 pub enum ConfirmBlueprintOutcome {
     Confirmed(Box<Blueprint>),
     Stale,
+    /// The model still makes the design asked for last, or gave up on it: this one is an older
+    /// version or the engine's plain form (§25.2).
+    Due,
     Violations(Vec<Violation>),
     NotFound,
 }
@@ -393,8 +396,9 @@ pub fn load_blueprint(
     Ok(valid_blueprint(&bp).then_some(bp))
 }
 
-/// Confirm the latest blueprint version for `goal_id` after verifying `expect.blueprint` CAS and
-/// zero engine violations, transitioning the goal phase to `"preparing"`.
+/// Confirm the latest blueprint version for `goal_id` after verifying `expect.blueprint` CAS, that
+/// it is the design asked for last and zero engine violations, transitioning the goal phase to
+/// `"preparing"`.
 ///
 /// # Errors
 /// Returns [`BlueprintError`] on invalid inputs, schema < 4, or SQLite errors.
@@ -423,6 +427,9 @@ pub fn confirm_blueprint(
     };
     if latest.version != expect.version || latest.hash != expect.hash {
         return Ok(ConfirmBlueprintOutcome::Stale);
+    }
+    if latest.confirmed.is_none() && super::drive::design_is_due(conn, goal_id)? {
+        return Ok(ConfirmBlueprintOutcome::Due);
     }
     let violations = validate_blueprint(&latest);
     if !violations.is_empty() {

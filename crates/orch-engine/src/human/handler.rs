@@ -3628,6 +3628,7 @@ fn blueprint_confirm_action(
     match confirm_blueprint(conn, &goal_id, expect_bp, "human", now) {
         Ok(ConfirmBlueprintOutcome::Confirmed(_)) => Ok(done_with_goal_effect(req, goal_id)),
         Ok(ConfirmBlueprintOutcome::Stale) => Ok(crate::control::stale(req.request_id.clone())),
+        Ok(ConfirmBlueprintOutcome::Due) => Ok(conflict_response(req)),
         Ok(ConfirmBlueprintOutcome::NotFound) => Ok(not_found_response(req)),
         Ok(ConfirmBlueprintOutcome::Violations(violations)) => {
             Ok(violations_response(req, violations))
