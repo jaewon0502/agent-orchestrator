@@ -148,6 +148,22 @@ enum Content {
     Home(Value),
 }
 
+impl Content {
+    /// Whether text typed about `self` is still about `now`: only the page's news may differ.
+    fn keeps(&self, now: &Self) -> bool {
+        let subject = |content: &Self| {
+            let mut content = content.clone();
+            if let Self::Page { value, .. } = &mut content
+                && let Some(parts) = value.as_object_mut()
+            {
+                parts.remove(page::NEWS);
+            }
+            content
+        };
+        subject(self) == subject(now)
+    }
+}
+
 enum Reply {
     Json(Receiver<Result<Value, LinkError>>),
     Diagnosis(Receiver<Result<Diagnosis, LinkError>>),
@@ -1136,7 +1152,7 @@ impl Operate {
             if let Purpose::Page { about, .. } = &draft.purpose {
                 return self.goal.as_ref() == Some(&draft.goal)
                     && match about {
-                        Some(_) => *about == self.current(),
+                        Some(about) => self.current().is_some_and(|now| about.keeps(&now)),
                         None => self.page().is_some(),
                     };
             }

@@ -115,6 +115,10 @@ impl Request {
     }
 }
 
+/// The entry of [`Module::content`] for what a page shows beside its subject. A change there has
+/// to be read before a key acts, like any other, but no typed text is about it.
+pub(super) const NEWS: &str = "news";
+
 /// What a key asks for.
 pub(super) enum Step {
     Nothing,
@@ -173,6 +177,7 @@ pub(super) struct Module {
     pub answers: fn(&View, &TodoItem) -> bool,
     /// Everything a request from this page depends on, `found` included. A change blocks keys
     /// until it has been read and closes an open input line, so leave out clocks and progress.
+    /// Only a change of its [`NEWS`] leaves the input line open.
     pub content: fn(&View) -> Value,
     pub rows: fn(&View) -> usize,
     /// What a row is about, so that the selection stays on it when other rows come and go.
