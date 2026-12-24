@@ -818,6 +818,80 @@ fn refused_tree_is_kept_privately_without_anchoring_an_unsafe_link() {
     assert_eq!(engine.sweep_kept_worktrees(true).unwrap(), 0);
 }
 
+/// A worker whose tools leave a read-only directory behind.
+struct Sealing {
+    /// Where a link in the worktree leads, so that its tree is refused.
+    private: Option<PathBuf>,
+    /// Seal the directory of all worktrees too, so that no entry of it can be removed.
+    stuck: bool,
+}
+
+impl Adapter for Sealing {
+    fn workspace(&self, _: &Offering) -> Result<Workspace, WorkerFailure> {
+        Ok(Workspace {
+            rule_names: &[],
+            root_rule_names: &[],
+            refuse_links_into: self.private.iter().cloned().collect(),
+        })
+    }
+    fn invoke(&mut self, req: Request<'_>) -> Result<Response, Failure> {
+        let cache = req.workdir.join("cache");
+        fs::create_dir(&cache).unwrap();
+        fs::write(cache.join("module"), "x").unwrap();
+        fs::set_permissions(&cache, fs::Permissions::from_mode(0o555)).unwrap();
+        if let Some(private) = &self.private {
+            std::os::unix::fs::symlink(private, req.workdir.join("shortcut")).unwrap();
+        }
+        if self.stuck {
+            let all = req.workdir.parent().unwrap();
+            fs::set_permissions(all, fs::Permissions::from_mode(0o500)).unwrap();
+        }
+        Ok(Response {
+            message: json!({"status":"done","claims":{
+                "done":"notes","remaining":"","caution":"","ruled_out":[]
+            }})
+            .to_string(),
+            usage: Usage::default(),
+            files_read: Default::default(),
+        })
+    }
+}
+
+#[test]
+fn a_folder_with_a_read_only_directory_is_removed_now_or_by_a_later_sweep() {
+    let private = tempfile::tempdir().unwrap();
+    let linked = Some(private.path().canonicalize().unwrap());
+    for (private, stuck, swept) in [(None, false, 0), (linked, false, 1), (None, true, 1)] {
+        let mut f = fixture("");
+        let root = tempfile::tempdir().unwrap();
+        let mut worker = CliWorker {
+            worktrees: root.path().to_owned(),
+            adapter: Sealing { private, stuck },
+        };
+        f.checker.results = [CheckResult::Fail("red".into())].into();
+        tick(&mut f, &mut worker);
+        let a = f.recovered_attempt();
+        let folder = root.path().join(&a.id);
+        assert_eq!(folder.exists(), swept == 1);
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let mut engine = Engine::new(
+            &mut f.conn,
+            "R1",
+            &f.git,
+            &f.offerings,
+            Ports {
+                worker: &mut worker,
+                checker: &mut f.checker,
+                judge: &mut f.judge,
+                clock: &Fixed,
+            },
+        );
+        assert_eq!(engine.sweep_kept_worktrees(true).unwrap(), swept);
+        assert!(!folder.exists());
+    }
+    assert!(private.path().is_dir());
+}
+
 #[test]
 fn reclaim_ignores_paths_from_the_store_and_retries_inaccessible_directories() {
     let mut f = fixture("");

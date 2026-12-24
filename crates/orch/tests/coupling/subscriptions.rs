@@ -251,7 +251,7 @@ fn exercise(harness: &str, version: &str, inside: &str, keychain: bool) {
             adapter: Observe(bound),
             worktrees: worktrees.clone(),
         };
-        ending(worker.run(Work {
+        let result = worker.run(Work {
             git: &git,
             card: &card,
             cards: std::slice::from_ref(&card),
@@ -267,7 +267,8 @@ fn exercise(harness: &str, version: &str, inside: &str, keychain: bool) {
             seed_tree: None,
             stop: None,
             scope: None,
-        }))
+        });
+        ending(result, true)
     };
     let wip = |attempt: &str| git.ref_value(&format!("{WIP_PREFIX}{attempt}")).unwrap();
     for (attempt, case) in [("A1", "DONE_CASE"), ("A2", "BLOCKED_CASE")] {
@@ -298,8 +299,8 @@ fn exercise(harness: &str, version: &str, inside: &str, keychain: bool) {
         assert!(wip(attempt).is_none());
     }
     // A refused init never settles the gate: the turn fails instead, and the
-    // gate opens when it ends. A second init fails the turn; the first still
-    // settles it once.
+    // gate opens when it ends. A second init before any result fails the turn; the
+    // first still settles it once.
     for (attempt, case, settled) in [("A5", "BAD_INIT", false), ("A10", "DUPLICATE_INIT", true)] {
         assert_eq!(worker(attempt, case), WorkResult::Infra(Drift), "{case}");
         assert!(wip(attempt).is_none());
@@ -317,6 +318,26 @@ fn exercise(harness: &str, version: &str, inside: &str, keychain: bool) {
         git.blob_id(b"draft\n").unwrap()
     );
     if claude {
+        // The end of a background command starts another turn after the first result. The init
+        // of that turn settles nothing again, and its report and its files count.
+        let went_on = worker("A14", "BACKGROUND_CASE");
+        assert!(matches!(went_on, WorkResult::Collected(_)), "{went_on:?}");
+        assert_eq!(delivered(), (true, 1));
+        assert!(wip("A14").is_some());
+        // A CLI that does not end by itself after its answer takes nothing from it.
+        let killed = worker("A15", "KILLED_AFTER");
+        assert!(matches!(killed, WorkResult::Collected(_)), "{killed:?}");
+        let workdir = private_dir(paths.root.join("work/limit"));
+        let answered = Observe(reserve().unwrap().unwrap()).invoke(Request {
+            workdir: &workdir,
+            offering: &offering,
+            effort: offering.effort.as_deref(),
+            prompt: "Write notes.txt STAYS_AFTER",
+            write_deny: &[],
+            timeout: std::time::Duration::from_secs(4),
+        });
+        assert!(answered.is_ok());
+        fs::remove_dir_all(workdir).unwrap();
         // The rule for equal errors reads what Claude reported of each: three different ones
         // are no loop.
         let done = worker("A12", "OTHER_ERRORS_CASE");
@@ -693,9 +714,12 @@ fn live_redaction_allows_example_tokens_and_blocks_registered_secrets() {
     }
 }
 
-/// How an agy worker that waits for a login after its tools ends, with the fixture's quota
-/// in `mode`, and the limits it told.
-fn agy_turn(mode: &str) -> (Option<Failure>, Vec<String>) {
+/// A turn in which agy asks for a login once it is interrupted.
+const LOGIN_PROMPT: &str = "Write notes.txt SIGINT_AUTH_WAIT";
+
+/// How an agy worker that got `prompt` ends when its time is up, with the fixture's quota in
+/// `mode`, and the limits it told.
+fn agy_turn(mode: &str, prompt: &str) -> (Option<Failure>, Vec<String>) {
     use orch_adapter_agy::{
         AgyAdapter, finish_home, prepare_home, quota_headroom, quota_windows, usage_auth_error,
         usage_ready,
@@ -752,7 +776,7 @@ fn agy_turn(mode: &str) -> (Option<Failure>, Vec<String>) {
         workdir: &workdir,
         offering: &offering,
         effort: offering.effort.as_deref(),
-        prompt: "Write notes.txt SIGINT_AUTH_WAIT",
+        prompt,
         write_deny: &[],
         // Time for a busy machine to start the CLI and see its tool call.
         timeout: std::time::Duration::from_secs(4),
@@ -769,10 +793,16 @@ fn agy_turn(mode: &str) -> (Option<Failure>, Vec<String>) {
 }
 
 #[test]
-fn agy_post_tool_timeout_with_sigint_login_prompt_reports_login_required() {
-    let (result, limits) = agy_turn("ready");
-    assert!(matches!(result, Some(Failure::Infra(LoginRequired))));
+fn what_agy_says_when_its_time_is_up_tells_the_reason_and_the_usage() {
+    let (refused, limits) = agy_turn("ready", LOGIN_PROMPT);
+    assert!(matches!(refused, Some(Failure::Infra(LoginRequired))));
     assert!(limits.is_empty());
+    let (cut, _) = agy_turn("ready", "Write notes.txt SIGINT_RESULT");
+    let Some(Failure::Spent(cut, usage)) = cut else {
+        panic!("the usage of an interrupted turn is lost");
+    };
+    assert!(matches!(*cut, Failure::Task));
+    assert_eq!((usage.input, usage.output), (10112, 195));
 }
 
 /// What the login check read of the account's limits is told, and a used-up window of the
@@ -781,13 +811,13 @@ fn agy_post_tool_timeout_with_sigint_login_prompt_reports_login_required() {
 fn agy_tells_its_limits_and_stops_at_a_used_up_window() {
     use orch_engine::manager::ports::ModelWindow;
 
-    let (_, limits) = agy_turn("weekly-left");
+    let (_, limits) = agy_turn("weekly-left", LOGIN_PROMPT);
     assert!(
         matches!(&limits[..], [told] if told.contains(r#"window: Some("weekly")"#)
             && told.contains("utilization: Some(0.0)")),
         "{limits:?}"
     );
-    let (result, limits) = agy_turn("weekly-full");
+    let (result, limits) = agy_turn("weekly-full", LOGIN_PROMPT);
     let window = ModelWindow::new("weekly_google").unwrap();
     assert!(
         matches!(result, Some(Failure::Infra(WorkerFailure::ModelLimit(w, None))) if w == window)

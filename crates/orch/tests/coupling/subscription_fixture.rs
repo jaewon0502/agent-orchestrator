@@ -20,6 +20,15 @@ extern "C" fn on_sigint_auth_wait(_: i32) {
     }
 }
 
+extern "C" fn on_sigint_result(_: i32) {
+    let msg = b"{\"event\":\"result\",\"result\":{\"status\":\"ERROR\",\"error\":\"interrupted\",\"usage\":{\"input_tokens\":10112,\"output_tokens\":195}}}\n";
+    // SAFETY: POSIX async-signal-safe write(2) + _exit(2).
+    unsafe {
+        let _ = write(1, msg.as_ptr().cast(), msg.len());
+        _exit(1);
+    }
+}
+
 fn probe(mode: &Path) -> io::Result<()> {
     let mut window = "";
     let (label, fraction) = match fs::read_to_string(mode)?.as_str() {
@@ -72,7 +81,7 @@ fn init(claude: bool, judge: bool, bad: bool) -> io::Result<()> {
             r#""Bash","Read","Write","Edit","Glob","Grep""#
         };
         println!(
-            r#"{{"type":"system","subtype":"init","cwd":{cwd:?},"model":"test-model","claude_code_version":"{version}","permissionMode":"default","tools":[{tools},"StructuredOutput"],"apiKeySource":"{source}","mcp_servers":[]}}"#
+            r#"{{"type":"system","subtype":"init","session_id":"s1","cwd":{cwd:?},"model":"test-model","claude_code_version":"{version}","permissionMode":"default","tools":[{tools},"StructuredOutput"],"apiKeySource":"{source}","mcp_servers":[]}}"#
         );
     } else {
         let mode = if bad {
@@ -204,6 +213,7 @@ fn main() -> io::Result<()> {
         }
         assert!(home.starts_with(root) && !home.starts_with(root.join("account")));
         assert!(env::var("DISABLE_AUTOUPDATER").as_deref() == Ok("1"));
+        assert!(env::var("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS").as_deref() == Ok("1"));
     } else {
         assert!(cli == root.join("cli/agy"));
         let fallback = fs::read_to_string(&mode)? == "fallback";
@@ -290,6 +300,20 @@ fn main() -> io::Result<()> {
     if prompt.contains("DUPLICATE_INIT") {
         init(claude, judge, false)?;
     }
+    if prompt.contains("BACKGROUND_CASE") {
+        // An answer while a command still runs in the background; its end starts another turn.
+        println!(
+            r#"{{"type":"assistant","message":{{"content":[{{"type":"tool_use","id":"t0","name":"Bash","input":{{"command":"make test","run_in_background":true}}}}]}}}}"#
+        );
+        println!(
+            r#"{{"type":"result","subtype":"success","is_error":false,"structured_output":{{"status":"blocked","blocked_reason":"missing_env","claims":{{"done":"","remaining":"the tests still run","caution":"","ruled_out":[]}}}},"modelUsage":{{"test-model":{{"inputTokens":40,"outputTokens":5}}}}}}"#
+        );
+        println!(r#"{{"type":"system","subtype":"task_notification","status":"completed"}}"#);
+        init(claude, judge, false)?;
+        println!(
+            r#"{{"type":"assistant","message":{{"content":[{{"type":"tool_use","id":"t1","name":"Write","input":{{"file_path":"notes.txt"}}}}]}}}}"#
+        );
+    }
     if prompt.contains("HANG") {
         // Running: only a stop ends this turn before it answers.
         fs::write(root.join("hanging"), "")?;
@@ -331,9 +355,9 @@ fn main() -> io::Result<()> {
         // Long enough for a rule that was hit to end this turn.
         std::thread::sleep(std::time::Duration::from_secs(if same { 60 } else { 3 }));
     }
-    if prompt.contains("SIGINT_AUTH_WAIT") {
+    if prompt.contains("SIGINT_") {
         // Emit a tool call so the turn has tool activity, then trap SIGINT and
-        // print only the login-prompt text on stderr when timed out.
+        // print only the login-prompt text on stderr, or the result, when timed out.
         if claude {
             println!(
                 r#"{{"type":"assistant","message":{{"content":[{{"type":"tool_use","id":"t1","name":"Read","input":{{"file_path":"notes.txt"}}}}]}}}}"#
@@ -346,7 +370,14 @@ fn main() -> io::Result<()> {
         io::stdout().flush()?;
         // SAFETY: SIGINT is 2 on Linux and macOS; handler calls only write/_exit.
         unsafe {
-            signal(2, on_sigint_auth_wait);
+            signal(
+                2,
+                if prompt.contains("SIGINT_AUTH_WAIT") {
+                    on_sigint_auth_wait
+                } else {
+                    on_sigint_result
+                },
+            );
         }
         std::thread::sleep(std::time::Duration::from_secs(120));
     }
@@ -466,6 +497,13 @@ fn main() -> io::Result<()> {
         println!(
             r#"{{"event":"result","result":{{"status":"{status}",{answer},"usage":{{"input_tokens":100,"output_tokens":20,"cache_read_tokens":10}}}}}}"#
         );
+    }
+    io::stdout().flush()?;
+    if prompt.contains("STAYS_AFTER") {
+        std::thread::sleep(std::time::Duration::from_secs(120));
+    }
+    if prompt.contains("KILLED_AFTER") {
+        std::process::abort();
     }
     Ok(())
 }

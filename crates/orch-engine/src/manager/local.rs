@@ -10,8 +10,8 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
-use std::os::unix::process::CommandExt;
-use std::path::{Path, PathBuf};
+use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -81,6 +81,93 @@ try:
 except Exception:
     pass
 "#;
+/// The `sitecustomize` of a check. An editable install (`uv sync`, `pip install -e`) sends
+/// imports to the person's folder: here they go to the same place in the copy, for the test
+/// process and for each Python that it starts with this `PYTHONPATH`, and the environment
+/// stays as it is. A path keeps its rank, so nothing in the copy comes before the standard
+/// library. A module that git ignores (a version file, a built extension) is in no tree, so
+/// one that the copy lacks is taken from the person's folder. A finder it does not know can
+/// still load the person's code; the file `outside` then says so.
+const FROM_COPY: &str = r#"import atexit, os, sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path[:] = [p for p in sys.path if os.path.abspath(p) != HERE]
+
+
+def same(path, other):
+    try:
+        return os.path.samefile(path, other)
+    except OSError:
+        return False
+
+
+def moved(path):
+    at, rest = os.path.realpath(path), []
+    while at != os.path.dirname(at) and not same(at, sys.prefix):
+        if same(at, SOURCE):
+            return os.path.join(COPY, *rest)
+        rest.insert(0, os.path.basename(at))
+        at = os.path.dirname(at)
+    return path
+
+
+def ignored(files):
+    import subprocess
+
+    files = {os.fsencode(os.path.realpath(at)) for at in files}
+    ask = ["git", "-C", SOURCE, "check-ignore", "-z", "--stdin"]
+    try:
+        run = subprocess.run(
+            ask, input=b"\0".join(files), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
+        )
+    except OSError:
+        return False
+    return files <= set(run.stdout.split(b"\0"))
+
+
+class Ignored:
+    @staticmethod
+    def find_spec(name, path=None, target=None):
+        from importlib.machinery import PathFinder
+
+        places = []
+        for at in sys.path if path is None else path:
+            here = os.path.relpath(os.path.realpath(at), COPY)
+            if here.split(os.sep)[0] != os.pardir:
+                places.append(os.path.join(SOURCE, here))
+        spec = PathFinder.find_spec(name, places) if places else None
+        if spec and spec.has_location and ignored([spec.origin]):
+            return spec
+
+
+@atexit.register
+def look():
+    files = [getattr(m, "__dict__", {}).get("__file__") for m in list(sys.modules.values())]
+    files = [at for at in files if isinstance(at, str) and moved(at) != at]
+    if files and not ignored(files):
+        open(os.path.join(HERE, "outside"), "w").close()
+
+
+sys.path[:] = map(moved, sys.path)
+sys.meta_path.append(Ignored)
+tables = []
+for name, module in list(sys.modules.items()):
+    if name.startswith("__editable__"):  # setuptools
+        tables += [getattr(module, "MAPPING", {}), getattr(module, "NAMESPACES", {})]
+    elif name == "editables.redirector":  # hatchling, pdm-backend
+        tables.append(module.RedirectingFinder._redirections)
+for table in tables:
+    for name, at in table.items():
+        table[name] = moved(at) if isinstance(at, str) else [moved(p) for p in at]
+
+own = sys.modules.pop(__name__)
+try:
+    import sitecustomize  # the environment's own
+except ImportError as e:
+    if e.name != __name__:
+        raise
+    sys.modules[__name__] = own
+"#;
 const MAX_TREE_BYTES: u64 = 1024 * 1024 * 1024;
 
 #[derive(Clone)]
@@ -89,6 +176,9 @@ pub struct Local {
     identity: String,
     shadows: Vec<String>,
     stop: Option<StatePaths>,
+    source: Option<PathBuf>,
+    /// How long one run may take.
+    pub(super) timeout: Duration,
 }
 
 /// Only these categories cross the execution boundary. Discard raw diagnostics.
@@ -97,6 +187,10 @@ pub enum Problem {
     Infra,
     Invalid,
     Failed,
+    /// It ran past its time.
+    TimedOut,
+    /// This signal, which orch did not send, ended it.
+    Killed(i32),
 }
 
 impl From<io::Error> for Problem {
@@ -352,6 +446,49 @@ struct Output {
     stdout: Vec<u8>,
 }
 
+/// Name the tests of `report` from the top of the repository, as the cards do. pytest names
+/// files from its rootdir, which is a subfolder when the config it takes lies there. That
+/// stays as it is, because configs, conftests and tests count on it, and is found from the
+/// names: it is at or above a path of `args`, and from it they lead to files under those
+/// paths. A name that leads nowhere from there stays too, as do those of the other folders
+/// when several are given and only one of them has a config.
+fn name_from_top(work: &Path, args: &[String], report: &mut JunitReport) {
+    let paths: Vec<PathBuf> = super::pytest_collect::path_args(args)
+        .map(|arg| {
+            let path = Path::new(arg.split("::").next().unwrap_or_default());
+            (path.components().filter(|c| *c != Component::CurDir)).collect()
+        })
+        .collect();
+    let leads = |root: &Path, file: &str| {
+        let file = root.join(file);
+        paths.iter().any(|path| file.starts_with(path)) && work.join(file).exists()
+    };
+    let file = |id: &str| id.split("::").next().unwrap_or_default().to_owned();
+    let files: BTreeSet<String> = (report.cases.iter().map(|case| file(&case.id)))
+        .chain(report.collection_errors.iter().map(|id| file(id)))
+        .collect();
+    // Of equals the last is taken: the top of the repository, then the first path.
+    let Some(root) = (paths.iter().rev())
+        .flat_map(|path| path.ancestors())
+        .max_by_key(|root| files.iter().filter(|file| leads(root, file)).count())
+        .filter(|root| !root.as_os_str().is_empty())
+        .and_then(Path::to_str)
+    else {
+        return;
+    };
+    let rename = |id: &mut String| {
+        if leads(Path::new(root), &file(id)) {
+            *id = format!("{root}/{id}");
+        }
+    };
+    report.cases.iter_mut().for_each(|c| rename(&mut c.id));
+    report.cases.sort_by(|a, b| a.id.cmp(&b.id));
+    report.collection_errors.iter_mut().for_each(rename);
+    report.collection_errors.sort();
+    (report.collection_missing.iter_mut()).for_each(|(id, ..)| rename(id));
+    report.collection_missing.sort();
+}
+
 impl Local {
     /// Select a trusted Python environment and verify pytest, JUnit and the
     /// imports of the local test runner against synthetic files only.
@@ -377,6 +514,8 @@ impl Local {
             identity: String::new(),
             shadows: vec![],
             stop: None,
+            source: None,
+            timeout: CHECK_TIMEOUT,
         };
         local.probe().map_err(|_| Problem::Infra)?;
         Ok(local)
@@ -385,6 +524,14 @@ impl Local {
     #[must_use]
     pub fn with_stop(mut self, paths: &StatePaths) -> Self {
         self.stop = Some(paths.clone());
+        self
+    }
+
+    /// The person's folder: what the environment has installed from it is taken from the
+    /// checked tree instead.
+    #[must_use]
+    pub fn with_source(mut self, folder: Option<PathBuf>) -> Self {
+        self.source = folder;
         self
     }
 
@@ -425,8 +572,11 @@ impl Local {
         let start = Instant::now();
         let exited = (|| {
             loop {
-                if self.interrupted() || start.elapsed() >= timeout {
+                if self.interrupted() {
                     return Err(Problem::Infra);
+                }
+                if start.elapsed() >= timeout {
+                    return Err(Problem::TimedOut);
                 }
                 let busy = out.drain()? | err.drain()?;
                 if out.cut && limit > TAIL {
@@ -449,7 +599,11 @@ impl Local {
         }
         let status = child.wait()?;
         exited?;
-        let exit = status.code().ok_or(Problem::Infra)?;
+        let exit = match (status.code(), status.signal()) {
+            (Some(code), _) => code,
+            (None, Some(signal)) => return Err(Problem::Killed(signal)),
+            (None, None) => return Err(Problem::Infra),
+        };
         let drain_deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < drain_deadline {
             if !(out.drain()? | err.drain()?) {
@@ -472,7 +626,8 @@ impl Local {
     ///
     /// # Errors
     /// Malformed commands are refused. Infrastructure errors do not count as
-    /// worker failures. A missing or inconsistent candidate report does.
+    /// worker failures. A missing or inconsistent candidate report does. What the end by a
+    /// signal or by the time limit says is for the caller to judge.
     pub fn run(
         &self,
         git: &Canonical,
@@ -498,8 +653,23 @@ impl Local {
         cmd.args(["-B", "-m", "pytest"])
             .args(&plan.argv[prefix..])
             .envs(plan.env);
-        let output = self.execute(cmd, CHECK_TIMEOUT, TAIL)?;
-        let report = dir.report(&plan.junit_path, &output.stdout, baseline)?;
+        let site = dir.work.with_file_name("site");
+        if let Some(source) = &self.source {
+            let text = |path: &Path| {
+                let path = path.to_str().ok_or(Problem::Infra)?;
+                Ok::<_, Problem>(serde_json::json!(path))
+            };
+            let paths = format!("SOURCE, COPY = {}, {}\n", text(source)?, text(&dir.work)?);
+            fs::create_dir(&site)?;
+            fs::write(site.join("sitecustomize.py"), paths + FROM_COPY)?;
+            cmd.env("PYTHONPATH", &site);
+        }
+        let output = self.execute(cmd, self.timeout, TAIL)?;
+        if site.join("outside").exists() {
+            return Err(Problem::Infra);
+        }
+        let mut report = dir.report(&plan.junit_path, &output.stdout, baseline)?;
+        name_from_top(&dir.work, &plan.argv[prefix..], &mut report);
         Ok(Run {
             exit: output.exit,
             report,
@@ -512,7 +682,7 @@ impl Local {
         // sys.path. Keep built-in protections even on a narrower installation.
         let names: BTreeSet<String> = protected::builtin_shadow_names().into_iter().collect();
         let mut identity = Sha256::new();
-        identity.update(b"local-pytest-v1\0");
+        identity.update(b"local-pytest-v3\0");
         identity.update(self.python.as_os_str().as_encoded_bytes());
         let meta = self.python.metadata()?;
         identity.update(meta.dev().to_le_bytes());
@@ -820,13 +990,15 @@ mod tests {
             identity: String::new(),
             shadows: Vec::new(),
             stop: None,
+            source: None,
+            timeout: CHECK_TIMEOUT,
         };
         let mut command = dir.command(local.python()).unwrap();
         command.arg("30");
         let before = Instant::now();
         assert!(matches!(
             local.execute(command, Duration::from_millis(60), TAIL),
-            Err(Problem::Infra)
+            Err(Problem::TimedOut)
         ));
         assert!(before.elapsed() < Duration::from_secs(15));
     }
@@ -1169,6 +1341,241 @@ def test_red():
             local.run(&git, &tree, &check, false),
             Err(Problem::Infra)
         ));
+    }
+
+    #[test]
+    fn tests_under_a_config_of_a_subfolder_keep_their_repository_paths() {
+        let Some(local) = test_local() else { return };
+        let root = tempfile::tempdir().unwrap();
+        let bare = root.path().join("bare.git");
+        let git = Git::new(&root.path().join("gitconfig"), GitOptions::default()).unwrap();
+        git.run(
+            &["init", "--bare", "-q", bare.to_str().unwrap()],
+            &Default::default(),
+        )
+        .unwrap();
+        let git = Canonical::new(git, &bare);
+        let work = root.path().join("work");
+        let write = |path: &str, text: &str| {
+            let path = work.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        };
+        write("backend/lib/shop.py", "PRICE = 1\n");
+        write("backend/tests/data.txt", "2");
+        write(
+            "backend/tests/test_app.py",
+            r#"import shop
+
+def test_x(pytestconfig):
+    # What a config, a conftest and a test count on.
+    data = pytestconfig.rootpath / "tests/data.txt"
+    assert data.is_file()
+    assert shop.PRICE == int(data.read_text())
+
+def test_slow():
+    assert False
+"#,
+        );
+        write("frontend/tests/test_page.py", "def test_y(): pass\n");
+        let ids = |argv: &[&str]| {
+            let tree = git.collect_tree(&work, &CollectOpts::default()).unwrap();
+            let check = DoneCriterion {
+                runner: PYTEST.into(),
+                argv: argv.iter().map(|&arg| arg.to_owned()).collect(),
+                expect: Expect {
+                    tests_min: 1,
+                    failed: 0,
+                    skipped: 0,
+                },
+            };
+            let run = local.run(&git, &tree, &check, false).unwrap();
+            let failed = run.report.cases.iter().find(|c| c.id.ends_with("test_x"));
+            let failed = failed.map(|c| c.message.as_str()).unwrap_or_default();
+            assert!(failed.contains("1 == 2"), "{failed}");
+            let cases = run.report.cases.into_iter();
+            cases.map(|c| c.id).collect::<Vec<_>>()
+        };
+        for (name, config) in [
+            (
+                "pyproject.toml",
+                "[tool.pytest.ini_options]\npythonpath = [\"lib\"]\n\
+                 addopts = \"--deselect tests/test_app.py::test_slow\"\n",
+            ),
+            (
+                "setup.cfg",
+                "[tool:pytest]\npythonpath = lib\n\
+                 addopts = --deselect tests/test_app.py::test_slow\n",
+            ),
+            (
+                "tox.ini",
+                "[pytest]\npythonpath = lib\n\
+                 addopts = --deselect tests/test_app.py::test_slow\n",
+            ),
+        ] {
+            let name = format!("backend/{name}");
+            write(&name, config);
+            assert_eq!(
+                ids(&["pytest", "backend/tests/test_app.py"]),
+                ["backend/tests/test_app.py::test_x"],
+                "{name}"
+            );
+            // The config is below what these have in common, and pytest still has to find it.
+            let both = ids(&["pytest", "./backend/tests", "frontend/tests/"]);
+            assert_eq!(both.len(), 2, "{both:?}");
+            assert_eq!(both[0], "backend/tests/test_app.py::test_x", "{name}");
+            fs::remove_file(work.join(name)).unwrap();
+        }
+    }
+
+    #[test]
+    fn the_rootdir_of_a_report_is_told_by_the_files_it_names() {
+        let work = tempfile::tempdir().unwrap();
+        for path in ["a/t/test_a.py", "b/t/test_a.py", "t/test_a.py"] {
+            let path = work.path().join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "").unwrap();
+        }
+        for (args, named, want) in [
+            // From the top, from the folder with the config and from that of the tests.
+            (vec!["a/t"], vec!["a/t/test_a.py"], vec!["a/t/test_a.py"]),
+            (vec!["a/t"], vec!["t/test_a.py"], vec!["a/t/test_a.py"]),
+            (
+                vec!["a/t/test_a.py::test_x"],
+                vec!["test_a.py"],
+                vec!["a/t/test_a.py"],
+            ),
+            (vec!["t"], vec!["t/test_a.py"], vec!["t/test_a.py"]),
+            (vec![], vec!["a/t/test_a.py"], vec!["a/t/test_a.py"]),
+            // The config of the first folder is taken before that of the second.
+            (
+                vec!["a/t", "b/t"],
+                vec!["t/test_a.py"],
+                vec!["a/t/test_a.py"],
+            ),
+            (
+                vec!["a", "t"],
+                vec!["a/t/test_a.py", "t/test_a.py"],
+                vec!["a/t/test_a.py", "t/test_a.py"],
+            ),
+            // A name that leads nowhere stays.
+            (vec!["a/t"], vec!["x/test_b.py"], vec!["x/test_b.py"]),
+        ] {
+            let cases: String = (named.iter())
+                .map(|file| {
+                    let module = file.trim_end_matches(".py").replace('/', ".");
+                    format!(r#"<testcase classname="{module}" name="test_x" file="{file}"/>"#)
+                })
+                .collect();
+            let xml = format!(r#"<testsuite name="pytest">{cases}</testsuite>"#);
+            let mut report =
+                junit::parse_junit(xml.as_bytes(), Some(PYTEST), MAX_JUNIT_BYTES).unwrap();
+            let args: Vec<String> = args.into_iter().map(str::to_owned).collect();
+            name_from_top(work.path(), &args, &mut report);
+            let ids: Vec<_> = report.cases.iter().map(|c| c.id.clone()).collect();
+            let want: Vec<_> = want.iter().map(|file| format!("{file}::test_x")).collect();
+            assert_eq!(ids, want, "{args:?} {named:?}");
+        }
+    }
+
+    #[test]
+    fn an_editable_install_of_the_persons_folder_gives_way_to_the_checked_tree() {
+        let Some(venv) = private_venv() else { return };
+        let root = tempfile::tempdir().unwrap();
+        let bare = root.path().join("bare.git");
+        let git = Git::new(&root.path().join("gitconfig"), GitOptions::default()).unwrap();
+        git.run(
+            &["init", "--bare", "-q", bare.to_str().unwrap()],
+            &Default::default(),
+        )
+        .unwrap();
+        let source = root.path().join("source");
+        git.run(
+            &["init", "-q", source.to_str().unwrap()],
+            &Default::default(),
+        )
+        .unwrap();
+        let git = Canonical::new(git, &bare);
+        let write = |folder: &str, value: u32| {
+            let folder = root.path().join(folder);
+            fs::create_dir_all(folder.join("src/pkg")).unwrap();
+            fs::create_dir_all(folder.join("tests")).unwrap();
+            fs::write(
+                folder.join("src/pkg/__init__.py"),
+                format!("VALUE = {value}\n"),
+            )
+            .unwrap();
+            fs::write(
+                folder.join("tests/test_v.py"),
+                r#"import subprocess, sys
+import pkg
+
+def test_value():
+    assert pkg.VALUE == 2
+    code = "import pkg, sys; sys.exit(pkg.VALUE)"
+    assert subprocess.run([sys.executable, "-c", code]).returncode == 2
+"#,
+            )
+            .unwrap();
+            folder
+        };
+        let work = write("work", 2);
+        let tree = git.collect_tree(&work, &CollectOpts::default()).unwrap();
+        // The person's own files, with the same tests.
+        write("source", 1);
+        let src = source.join("src");
+        let check = DoneCriterion {
+            runner: PYTEST.into(),
+            argv: vec!["pytest".into(), "tests".into()],
+            expect: Expect {
+                tests_min: 1,
+                failed: 0,
+                skipped: 0,
+            },
+        };
+        let run = |tree: &str| {
+            let local = Local::new(&venv.python)
+                .unwrap()
+                .with_source(Some(source.clone()));
+            local.run(&git, tree, &check, false)
+        };
+        let pth = venv.site.join("project.pth");
+        // A path, as uv and hatchling write it, and then a finder, as setuptools does.
+        fs::write(&pth, format!("{}\n", src.display())).unwrap();
+        assert_eq!(run(&tree).ok().unwrap().report.passed(), 1);
+        let finder = |table: &str| {
+            format!(
+                "import sys\nfrom importlib.util import spec_from_file_location as spec\n\
+                 {table} = {{'pkg': {:?}}}\nclass Finder:\n    @staticmethod\n    \
+                 def find_spec(name, path=None, target=None):\n        \
+                 at = {table}.get(name)\n        \
+                 return at and spec(name, at + '/__init__.py')\n\
+                 sys.meta_path.append(Finder)\n",
+                src.join("pkg")
+            )
+        };
+        fs::write(&pth, "import __editable___project_finder\n").unwrap();
+        let module = venv.site.join("__editable___project_finder.py");
+        fs::write(&module, finder("MAPPING")).unwrap();
+        assert_eq!(run(&tree).ok().unwrap().report.passed(), 1);
+        // One that cannot be sent to the copy proves nothing about the checked tree.
+        fs::write(&module, finder("OTHER")).unwrap();
+        assert_eq!(run(&tree).err(), Some(Problem::Infra));
+
+        // What a build wrote is in no tree. The person's is taken only if git ignores it: a
+        // file that the checked tree should hold has to be missed.
+        fs::write(&pth, format!("{}\n", src.display())).unwrap();
+        fs::write(
+            work.join("src/pkg/__init__.py"),
+            "from ._version import VALUE\n",
+        )
+        .unwrap();
+        fs::write(src.join("pkg/_version.py"), "VALUE = 2\n").unwrap();
+        let tree = git.collect_tree(&work, &CollectOpts::default()).unwrap();
+        let passes = || run(&tree).is_ok_and(|run| run.report.passed() == 1);
+        assert!(!passes());
+        fs::write(source.join(".gitignore"), "_version.py\n").unwrap();
+        assert!(passes());
     }
 
     #[test]

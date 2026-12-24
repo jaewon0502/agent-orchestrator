@@ -127,11 +127,29 @@ fn error_key(raw: Option<&Value>, id: Option<&str>) -> Option<u64> {
 /// Why a turn was ended. All but a stall before the first call are the task's own failure.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Hit {
-    Stall { minutes: u64 },
-    NoResult { tool: String, minutes: u64 },
-    Repeat { tool: String, times: u32 },
-    SameError { tool: String, times: u32 },
-    Calls { cap: u64 },
+    Stall {
+        minutes: u64,
+    },
+    NoResult {
+        tool: String,
+        minutes: u64,
+    },
+    Repeat {
+        tool: String,
+        times: u32,
+    },
+    /// [`Self::Repeat`] in a worktree that was refused for [`STALL`].
+    Uncollected {
+        tool: String,
+        times: u32,
+    },
+    SameError {
+        tool: String,
+        times: u32,
+    },
+    Calls {
+        cap: u64,
+    },
 }
 
 impl Hit {
@@ -147,6 +165,9 @@ impl Hit {
             }
             Self::Repeat { tool, times } => format!(
                 "stopped as a loop: the same tool call {times} times in a row with no file change ({tool})"
+            ),
+            Self::Uncollected { tool, times } => format!(
+                "stopped as a loop: the same tool call {times} times in a row in a worktree that cannot be collected ({tool})"
             ),
             Self::SameError { tool, times } => format!(
                 "stopped as a loop: the same error {times} times with no file change ({tool})"
@@ -181,6 +202,10 @@ struct Rules {
     errors: HashMap<(u64, u64), u32>,
     error: Option<(String, u32, Duration)>,
     hit: Option<Hit>,
+    /// The turn gave its result and has called no tool since.
+    over: bool,
+    /// The CLI stayed for [`STALL`] after that: it is ended, and its result stands.
+    idle: bool,
 }
 
 impl Rules {
@@ -198,11 +223,17 @@ impl Rules {
             errors: HashMap::new(),
             error: None,
             hit: None,
+            over: false,
+            idle: false,
         }
     }
 
     fn hit(&mut self, hit: Hit) {
         self.hit.get_or_insert(hit);
+    }
+
+    fn ends(&self) -> bool {
+        self.hit.is_some() || self.idle
     }
 
     fn active(&mut self, now: Duration) {
@@ -220,6 +251,7 @@ impl Rules {
                 self.streak = None;
                 self.errors.clear();
                 self.error = None;
+                self.over = true;
             }
             _ => {}
         }
@@ -230,6 +262,7 @@ impl Rules {
         if id.is_some_and(|id| !self.seen.insert(id.clone())) {
             return;
         }
+        self.over = false;
         let key = call_key(tool);
         if let Some(id) = id {
             self.pending
@@ -286,6 +319,22 @@ impl Rules {
                 || self.error.as_ref().is_some_and(|(_, _, at)| stale(*at)))
     }
 
+    /// The worktree could not be read from `taken` on, which is not tried again before its
+    /// time. `refused` for what it holds, it says nothing about changes either: a worker may
+    /// ask again and again for the end of a build whose large file is gone later. A read that
+    /// succeeds settles that, so equal calls in a row end the turn only when none did for
+    /// [`STALL`]. Equal errors do not, as edits may lie between them.
+    fn unread(&mut self, refused: bool, taken: Duration) {
+        self.snapshot_at = Some(taken);
+        if refused
+            && let Some(streak) = &self.streak
+            && streak.reached.is_some_and(|at| at + STALL <= taken)
+        {
+            let (tool, times) = (label(&streak.tool), streak.len);
+            self.hit(Hit::Uncollected { tool, times });
+        }
+    }
+
     /// The worktree read from `taken` on.
     fn snapshot(&mut self, tree: &str, taken: Duration) {
         self.snapshot_at = Some(taken);
@@ -323,7 +372,9 @@ impl Rules {
             self.hit(Hit::NoResult { tool, minutes });
         }
         let quiet = now.saturating_sub(self.active);
-        if quiet >= STALL {
+        if quiet >= STALL && self.over {
+            self.idle = true;
+        } else if quiet >= STALL {
             let minutes = quiet.as_secs() / 60;
             self.hit(Hit::Stall { minutes });
         }
@@ -456,10 +507,11 @@ impl Watch {
     }
 
     /// Runs the turn with the collector beside it. `snapshot` stores the worktree and
-    /// names its tree, or nothing when it could not be read this time.
+    /// names its tree. It fails as the task's when the tree is refused as it is, else for
+    /// this time only.
     pub(in crate::manager) fn during<T>(
         &self,
-        snapshot: impl FnMut() -> Option<String> + Send,
+        snapshot: impl FnMut() -> Result<String, Failure> + Send,
         run: impl FnOnce() -> T,
     ) -> T {
         self.during_at(PACE, snapshot, run)
@@ -468,7 +520,7 @@ impl Watch {
     fn during_at<T>(
         &self,
         pace: Pace,
-        mut snapshot: impl FnMut() -> Option<String> + Send,
+        mut snapshot: impl FnMut() -> Result<String, Failure> + Send,
         run: impl FnOnce() -> T,
     ) -> T {
         struct Done<'a>(&'a Watch);
@@ -488,10 +540,10 @@ impl Watch {
         })
     }
 
-    fn collect(&self, pace: Pace, snapshot: &mut impl FnMut() -> Option<String>) {
+    fn collect(&self, pace: Pace, snapshot: &mut impl FnMut() -> Result<String, Failure>) {
         let mut next = pace.every;
         let mut state = self.lock();
-        while state.ended.is_none() && state.rules.hit.is_none() {
+        while state.ended.is_none() && !state.rules.ends() {
             let now = self.start.elapsed();
             if now >= next || state.rules.wants_snapshot() {
                 next = now + pace.every;
@@ -507,15 +559,16 @@ impl Watch {
                 if busy {
                     state.rules.active(now);
                 }
-                if let Some(tree) = tree {
-                    state.rules.snapshot(&tree, now);
+                match tree {
+                    Ok(tree) => state.rules.snapshot(&tree, now),
+                    Err(e) => state.rules.unread(matches!(e, Failure::Task), now),
                 }
             }
             // Without its events a turn would always look stalled.
             if state.stop.is_some() {
                 state.rules.tick(self.start.elapsed());
             }
-            if state.rules.hit.is_some() {
+            if state.rules.ends() {
                 break;
             }
             state = self
@@ -528,9 +581,10 @@ impl Watch {
     }
 }
 
-/// Ends the turn of a hit rule, without holding the lock while it does.
+/// Ends the turn of a hit rule, or a CLI that stays after its result, without holding the
+/// lock while it does.
 fn end(mut state: MutexGuard<'_, State>) {
-    if state.ended.is_some() || state.rules.hit.is_none() {
+    if state.ended.is_some() || !state.rules.ends() {
         return;
     }
     let stop = state.stop.take();
@@ -790,7 +844,7 @@ mod tests {
         });
         let snapshot = || {
             taken.fetch_add(1, Ordering::Relaxed);
-            Some("start".to_owned())
+            Ok("start".to_owned())
         };
         watch.during_at(pace, snapshot, || {
             while taken.load(Ordering::Relaxed) < 3 {
@@ -813,7 +867,7 @@ mod tests {
         let (stopped, stop) = std::sync::mpsc::channel();
         watch.on_hit(move || stopped.send(()).unwrap());
         watch.during(
-            || Some("start".to_owned()),
+            || Ok("start".to_owned()),
             || {
                 for n in 0..8 {
                     watch.heard(&[call(&n.to_string(), "Bash", "make")]);
@@ -821,6 +875,78 @@ mod tests {
                 stop.recv_timeout(Duration::from_secs(10)).unwrap();
             },
         );
+    }
+
+    #[test]
+    fn a_worktree_that_cannot_be_read_now_is_read_again_only_at_its_time() {
+        let watch = Watch::new("start", HOUR);
+        let pace = Pace {
+            tick: Duration::from_millis(1),
+            every: HOUR,
+        };
+        let reads = AtomicUsize::new(0);
+        let unread = || {
+            reads.fetch_add(1, Ordering::Relaxed);
+            Err(Failure::Infra(WorkerFailure::Snapshot))
+        };
+        watch.during_at(pace, unread, || {
+            for n in 0..8 {
+                watch.heard(&[call(&n.to_string(), "Bash", "make")]);
+            }
+            while reads.load(Ordering::Relaxed) == 0 {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            // Many ticks of the collector.
+            std::thread::sleep(Duration::from_millis(200));
+        });
+        assert_eq!(reads.load(Ordering::Relaxed), 1);
+        // Nobody knows whether the files moved.
+        assert_eq!(watch.failure(), None);
+    }
+
+    #[test]
+    fn equal_calls_end_the_turn_once_the_worktree_stays_refused_and_equal_errors_do_not() {
+        let mut rules = Rules::new("start", HOUR);
+        for n in 0..3 {
+            let id = n.to_string();
+            rules.event(&call(&id, "Bash", "make"), Duration::ZERO);
+            rules.event(&failed(&id, "no rule"), Duration::ZERO);
+        }
+        assert!(rules.wants_snapshot());
+        rules.unread(true, Duration::from_secs(1));
+        assert!(!rules.wants_snapshot());
+        assert_eq!(rules.hit, None);
+        for n in 3..8 {
+            let at = Duration::from_secs(2);
+            rules.event(&call(&n.to_string(), "Bash", "make"), at);
+        }
+        assert!(rules.wants_snapshot());
+        for minute in 1..=10 {
+            rules.unread(true, minutes(minute));
+            assert_eq!(rules.hit, None);
+        }
+        rules.unread(false, minutes(11));
+        assert_eq!(rules.hit, None);
+        rules.unread(true, minutes(12));
+        let tool = "Bash".into();
+        assert_eq!(rules.hit, Some(Hit::Uncollected { tool, times: 8 }));
+    }
+
+    #[test]
+    fn a_worker_that_polls_a_build_goes_on_once_its_large_file_is_gone() {
+        let mut rules = Rules::new("start", HOUR);
+        for n in 1..=8 {
+            rules.event(&call(&n.to_string(), "Bash", "tail build.log"), minutes(n));
+            rules.unread(true, minutes(n));
+        }
+        assert_eq!(rules.hit, None);
+        // The log has grown.
+        rules.snapshot("built", minutes(9));
+        for n in 9..16 {
+            rules.event(&call(&n.to_string(), "Bash", "tail build.log"), minutes(n));
+        }
+        rules.unread(true, minutes(30));
+        assert_eq!(rules.hit, None);
     }
 
     #[test]
@@ -873,6 +999,31 @@ mod tests {
         assert_eq!(rules.hit, None);
     }
 
+    #[test]
+    fn a_cli_that_stays_after_the_result_is_ended_and_the_result_stands() {
+        let watch = Watch::new("start", HOUR);
+        let (stopped, stop) = std::sync::mpsc::channel();
+        watch.on_hit(move || stopped.send(()).unwrap());
+        watch.heard(&[call("a", "Bash", "make"), result()]);
+        let tick = |quiet| {
+            let mut state = watch.lock();
+            let now = state.rules.active + minutes(quiet);
+            state.rules.tick(now);
+            end(state);
+        };
+        tick(9);
+        assert!(stop.try_recv().is_err());
+        tick(10);
+        assert!(stop.try_recv().is_ok());
+        assert!(watch.judge(Ok(())).is_ok() && watch.failure().is_none());
+        // A turn that went on after its result can stall like any other.
+        let mut rules = Rules::new("start", HOUR);
+        rules.event(&result(), Duration::ZERO);
+        rules.event(&call("b", "Bash", "make"), Duration::ZERO);
+        rules.tick(minutes(10));
+        assert_eq!(rules.hit, Some(Hit::Stall { minutes: 10 }));
+    }
+
     /// The collector was still reading the worktree when the CLI had ended by itself.
     #[test]
     fn a_snapshot_that_is_ready_after_the_turn_ends_nothing() {
@@ -883,7 +1034,7 @@ mod tests {
             while watch.lock().ended.is_none() {
                 std::thread::sleep(Duration::from_millis(1));
             }
-            Some("start".to_owned())
+            Ok("start".to_owned())
         };
         let ended = watch.during(snapshot, || {
             for n in 0..8 {

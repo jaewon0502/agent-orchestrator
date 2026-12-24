@@ -30,6 +30,8 @@ const FIXED: &[(&str, &str)] = &[
     ("CLAUDE_CODE_STARTUP_FAILURE_RESULTS", "1"),
     ("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "1"),
     ("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1"),
+    // A command left in the background holds the CLI open after its result.
+    ("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS", "1"),
 ];
 
 fn invalid() -> LaunchError {

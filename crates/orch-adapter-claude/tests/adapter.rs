@@ -139,6 +139,7 @@ fn subscription_inherits_no_environment_route_or_additional_settings() {
         ("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB", "env_scrub_off"),
         ("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "env_instructions_on"),
         ("DISABLE_AUTOUPDATER", "autoupdater_enabled"),
+        ("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS", "env_forbidden_key"),
         ("CLAUDE_CONFIG_DIR", "config_dir_missing"),
     ] {
         let mut changed = launch.clone();

@@ -499,7 +499,7 @@ fn local_ready(
     python: &Path,
     policy: &applied::Snapshot,
 ) -> Result<bool> {
-    let local = runner(paths, python)?;
+    let local = runner(paths, python, source(conn, repo)?)?;
     let Some(criterion) = full_test(conn, repo)? else {
         return Ok(true);
     };
@@ -530,9 +530,18 @@ fn local_ready(
     Ok(true)
 }
 
-pub(super) fn runner(paths: &StatePaths, python: &Path) -> Result<super::local::Local> {
+/// The person's folder of a repository.
+pub(super) fn source(conn: &orch_store::Connection, repo: &str) -> Result<Option<PathBuf>> {
+    Ok(work::get_repo(conn, repo)?.map(|r| r.source_path.into()))
+}
+
+pub(super) fn runner(
+    paths: &StatePaths,
+    python: &Path,
+    source: Option<PathBuf>,
+) -> Result<super::local::Local> {
     super::local::Local::new(python)
-        .map(|runner| runner.with_stop(paths))
+        .map(|runner| runner.with_stop(paths).with_source(source))
         .map_err(|_| Error::Invalid("local pytest preflight failed"))
 }
 
@@ -612,6 +621,11 @@ pub(super) struct Launched {
     /// Present when the recorded worker PID is alive with the exact birth time
     /// recorded by the launcher.
     pub live: Option<(i32, u64)>,
+}
+
+/// Where an attempt's worker may work.
+pub(super) fn worker_dirs(paths: &StatePaths, attempt: &str) -> [PathBuf; 2] {
+    ["attempts", "worktrees"].map(|dir| paths.root.join(dir).join(attempt))
 }
 
 pub(super) fn stop_orphan(
@@ -1160,7 +1174,10 @@ pub(super) fn advance(
     {
         return Err(Error::Invalid("inconsistent worker classification"));
     }
-    if a.pgid.is_some_and(|id| !group_gone(id)) || pending_stop(paths) {
+    // What is left of the worker could still write. Another program that has its group id by
+    // now, after a restart of the computer for example, is no reason to wait.
+    let left = |id| !stop_orphan(Some(id), a.started_at, &worker_dirs(paths, attempt), None);
+    if a.pgid.is_some_and(left) || pending_stop(paths) {
         return Ok(Turn::Idle);
     }
     if !matches!(c.state, CardState::Checking | CardState::RedCheck) && mark.blocked() {
@@ -1172,9 +1189,10 @@ pub(super) fn advance(
     let full_test = full_test(conn, repo)?;
     // The preflight starts Python, which a loaded host can hold for seconds: people are
     // answered meanwhile, as during the checks themselves.
+    let source = source(conn, repo)?;
     let local = match python {
         Some(path) => Some(super::ports::aside(pump.as_deref_mut(), conn, || {
-            runner(paths, path)
+            runner(paths, path, source)
         })?),
         None => None,
     };

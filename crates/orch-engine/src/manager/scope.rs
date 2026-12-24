@@ -163,7 +163,8 @@ impl Engine<'_> {
     }
 
     /// Store and report what is known of a run, always before its end is applied, so that
-    /// every handoff about this attempt finds it. A rule and a path are reported once.
+    /// every handoff about this attempt finds it. A rule and a path are reported once, and a
+    /// folder it left is noted for the sweep.
     pub(super) fn record_facts(
         &mut self,
         c: &Card,
@@ -171,6 +172,7 @@ impl Engine<'_> {
         offering: &str,
         facts: &Facts,
     ) -> Result<()> {
+        self.keep_left_worktree(c, id)?;
         if facts.scope.is_none() && facts.uncollected.is_none() {
             return Ok(());
         }

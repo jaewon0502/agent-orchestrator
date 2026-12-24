@@ -14,7 +14,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, ExitStatus};
 use std::time::{Duration, Instant};
 
 use orch_harness::{Credential, Launch, LaunchError, LaunchSpec, Role, Stdin, WorkerAdapter};
@@ -344,7 +344,7 @@ impl<A: WorkerAdapter, G> Subscription<A, G> {
             let mut cmd = run.command(&launch);
             cmd.args(&launch.argv[1..]);
             let mut cmd = deadline::wrap(cmd, left).map_err(|_| Transient)?;
-            Ok(process::run(
+            Ok(process::run_turn(
                 &mut cmd,
                 input.as_bytes(),
                 left,
@@ -363,14 +363,18 @@ impl<A: WorkerAdapter, G> Subscription<A, G> {
                     };
                     (observed, entered)
                 },
-                |line| {
+                |line, late| {
+                    if late {
+                        stream.late(&run.adapter, line, &run.live);
+                        return Ok(());
+                    }
                     stream.line(&run.adapter, &launch, line, &run.live)?;
                     if let Some(heard) = &self.output {
                         let events = run.adapter.parse_stdout_line(line);
                         heard(super::live::Output::now(line, events));
                     }
                     // Only an init that passed its check sets this (a failed
-                    // or second one fails the turn); `seen` reports it once.
+                    // one fails the turn); `seen` reports it once.
                     if stream.initialized
                         && !seen.replace(true)
                         && let Some(initialized) = &self.initialized
@@ -594,6 +598,12 @@ impl<A: WorkerAdapter> Session<A> {
             self.quota_after_limit(provider, seat)
         };
         let (status, stderr) = match ended {
+            // A delivered answer counts, whatever ended a CLI that did not end by itself
+            // after it: the time limit, the watch, another signal or a later turn that failed.
+            Ok(Err((Timeout, stderr))) if stream.delivered() => (ExitStatus::default(), stderr),
+            Ok(Ok((status, stderr))) if stream.delivered_before(status) => {
+                (ExitStatus::default(), stderr)
+            }
             Ok(Ok(done)) => done,
             Ok(Err((error, stderr))) => {
                 if error != Drift && self.has_registered_secret(&stderr) {

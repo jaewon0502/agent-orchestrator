@@ -136,7 +136,6 @@ struct Running {
 struct Baseline {
     tree: String,
     environment: String,
-    policy: String,
     full: DoneCriterion,
 }
 
@@ -145,8 +144,10 @@ struct Baseline {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Readiness {
     /// Ready without running the repository's code: there is no full test, or a usable
-    /// baseline of this main tree, interpreter and policy is already known.
+    /// baseline of this main tree and interpreter is already known.
     Known,
+    /// The full test has to run on main first, once no worker runs.
+    Waits,
     /// The full test just ran on main as a usable baseline.
     Ran,
     /// The full test just ran on main and is no usable baseline, or main moved meanwhile.
@@ -360,9 +361,9 @@ impl Drop for Humans {
     }
 }
 
-/// Answers people from inside a check, a verifier's wait or the baseline run before a
-/// dispatch. Checks and verifiers run only once every worker was collected; the baseline
-/// run may have workers running, counted in `running`.
+/// Answers people from inside a check, a verifier's wait or the preflight before a
+/// dispatch. Checks, verifiers and the baseline run start only once every worker was
+/// collected; the rest of the preflight may have workers running, counted in `running`.
 struct Answering<'b> {
     desk: &'b Desk,
     facts: &'b EngineFacts,
@@ -540,10 +541,7 @@ impl<'a, P: Pool> Resident<'a, P> {
             else {
                 return Err(unresolved());
             };
-            let dirs = [
-                paths.root.join("attempts").join(&attempt.id),
-                worktrees.join(&attempt.id),
-            ];
+            let dirs = runtime::worker_dirs(paths, &attempt.id);
             let present = !matches!(dirs[1].symlink_metadata(), Err(e) if e.kind()==std::io::ErrorKind::NotFound);
             // A worker starts only once its directory exists. Its group is the one the store
             // recorded, else the one the launcher recorded at the spawn. Without either, a
@@ -1389,6 +1387,7 @@ impl<'a, P: Pool> Resident<'a, P> {
         changed |= engine.promote(None)?;
         let cards = in_turn(engine.cards()?);
         self.delays.later.retain(|_, deadline| *deadline > now);
+        self.places.keep_waiting(&cards);
         self.sample(now)?;
         // One card's failure is reported after the others have had their turn.
         let mut failed = None;
@@ -1963,9 +1962,9 @@ impl<'a, P: Pool> Resident<'a, P> {
         Ok(())
     }
 
-    fn ready(&mut self, config: &Config) -> Result<Readiness> {
+    fn ready(&mut self) -> Result<Readiness> {
         // People are answered during the preflight and the baseline run. Workers may be
-        // running: a stop answered now reaches them at the next step.
+        // running during the preflight: a stop answered now reaches them at the next step.
         let mut answering = self.humans.as_ref().map(|h| Answering {
             desk: &h.desk,
             facts: &h.facts,
@@ -1974,10 +1973,11 @@ impl<'a, P: Pool> Resident<'a, P> {
             lease: h.facts.lease,
         });
         let (paths, python) = (&self.paths, &self.python);
+        let source = runtime::source(&self.conn, &self.repo)?;
         let runner = super::ports::aside(
             answering.as_mut().map(|a| a as &mut dyn Pump),
             &mut self.conn,
-            || runtime::runner(paths, python),
+            || runtime::runner(paths, python, source),
         )?;
         let Some(full) = runtime::full_test(&self.conn, &self.repo)? else {
             return Ok(Readiness::Known);
@@ -1985,11 +1985,15 @@ impl<'a, P: Pool> Resident<'a, P> {
         let input = Baseline {
             tree: self.git.tree_of(crate::mergeq::MAIN_REF)?,
             environment: runner.identity().to_owned(),
-            policy: config.snapshot.hash.clone(),
             full,
         };
         if self.baseline.as_ref() == Some(&input) {
             return Ok(Readiness::Known);
+        }
+        // It can take as long as a check. A stop of one worker would not reach it for that
+        // time, and nobody would watch the memory the workers and this run share (§17.5).
+        if !self.running.is_empty() {
+            return Ok(Readiness::Waits);
         }
         let git = &self.git;
         let (usable, stopped) = super::ports::aside(
@@ -2117,8 +2121,13 @@ impl<'a, P: Pool> Resident<'a, P> {
                 if !self.note_failed_check(unchanged)? {
                     return Ok(true);
                 }
-                let readiness = self.ready(&config);
+                let readiness = self.ready();
                 let readiness = self.note_failed_check(readiness)?;
+                if readiness == Readiness::Waits {
+                    // The environment is sound now, whatever was noted before.
+                    self.note_dispatch_block(None)?;
+                    return Ok(false);
+                }
                 // Applied while the preflight or the baseline ran: nothing starts with the
                 // policy read before, and the next step checks again with the new one.
                 let current = runtime::policy_current(&self.conn, &config.snapshot);
@@ -2144,13 +2153,19 @@ impl<'a, P: Pool> Resident<'a, P> {
                 if !current {
                     return Ok(false);
                 }
+                // The full test may have taken so long that every card would be refused for
+                // the age of the step's measurement.
+                let now = self.clock.now();
+                if self.places.aged(now) {
+                    self.sample(now)?;
+                }
             }
-            // Only a card that its claim would take to admission pays for the integrity
-            // check and the measurement, which otherwise took most of a step whose Ready
-            // cards wait on a busy lineage. The claim asks the same questions again after
-            // them, so a card that starts is checked after the decision that it may, and
-            // as close to its launch as before.
-            let may_start = step_engine(
+            // Only a card that its claim would start by the last measurement pays for the
+            // integrity check and a new one, which otherwise took most of a step whose Ready
+            // cards wait on a busy lineage or for memory. The claim asks the same questions
+            // again after them, so a card that starts is checked after the decision that it
+            // may, and as close to its launch as before.
+            let mut engine = step_engine(
                 &mut self.conn,
                 &self.repo,
                 &self.git,
@@ -2158,9 +2173,17 @@ impl<'a, P: Pool> Resident<'a, P> {
                 Some(&config),
                 &self.cards,
                 self.clock,
-            )
-            .may_claim(&self.git, &card.id);
-            if self.isolate(card, may_start, failed)? != Some(true) {
+            );
+            engine.admission = Some(&mut self.places);
+            let may_start = engine.may_claim(&self.git, &card.id);
+            let Some(Some(admitted)) = self.isolate(card, may_start, failed)? else {
+                continue;
+            };
+            if !admitted {
+                self.note_card_block(&card.id, Some("admission"))?;
+                if self.places.low_disk() {
+                    self.free_disk()?;
+                }
                 continue;
             }
             let unchanged = self.unchanged(card, &config);
@@ -2256,7 +2279,7 @@ impl<'a, P: Pool> Resident<'a, P> {
                 pressure: Pressure::default(),
                 refused: false,
             };
-            self.places.gate.record_admit(&id, self.clock.now());
+            self.places.started(&id, self.clock.now());
             let seat = bound.ok_or(Error::Invalid("claim has no worker binding"))?;
             match self.pool.start(seat, Arc::clone(&running.claim)) {
                 Ok(()) => {
@@ -2850,6 +2873,40 @@ pub(super) mod tests {
         Ok(())
     }
 
+    #[test]
+    fn cards_that_wait_for_memory_are_not_checked_either() -> Test {
+        let Some(python) = local::test_python::python() else {
+            return Ok(());
+        };
+        let tmp = tempfile::tempdir()?;
+        let (paths, mut db) = startable(tmp.path())?;
+        for id in ["C00003", "C00004"] {
+            card(&mut db, id, "ready", 3.0)?;
+        }
+        let mut measure = || {
+            Some(Point::Mac(MacPoint {
+                h: 0,
+                ..roomy_mac()
+            }))
+        };
+        let mut resident =
+            Resident::open(&paths, "R1", &python, Seats::default(), &mut measure, &At)?;
+        let mut judge = Nothing::default();
+        for _ in 0..2 {
+            checks();
+            resident.pool.sampled.set(0);
+            assert_eq!(resident.step(&mut judge)?, Step::Idle);
+            // The preflight's check and the step's measurement, and none for a card.
+            assert_eq!((checks(), resident.pool.sampled.get()), (1, 1));
+        }
+        assert_eq!(resident.pool.binds, 0);
+        for id in ["C00002", "C00003", "C00004"] {
+            let why = read::kv_get(&db, &stall::card_block_key(id))?;
+            assert_eq!(why, Some(serde_json::json!("admission")), "{id}");
+        }
+        Ok(())
+    }
+
     /// A full test of main, which the preflight runs as the baseline.
     fn with_full_test(db: &mut Connection) -> Test {
         orch_store::write(db, |tx| {
@@ -3031,6 +3088,88 @@ pub(super) mod tests {
         assert_eq!(checks(), 0);
         assert_eq!(resident.pool.binds, 0);
         assert!(read::list_attempts_for_card(&db, "C00002")?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn the_full_test_of_a_new_main_waits_for_the_running_workers() -> Test {
+        let Some(python) = local::test_python::python() else {
+            return Ok(());
+        };
+        let tmp = tempfile::tempdir()?;
+        let (paths, mut db) = startable(tmp.path())?;
+        let mut measure = roomy;
+        let mut resident =
+            Resident::open(&paths, "R1", &python, Seats::default(), &mut measure, &At)?;
+        let mut judge = Nothing::default();
+        assert_eq!(resident.step(&mut judge)?, Step::Progress);
+        assert_eq!(resident.pool.started, ["C00002"]);
+        // The next card need not wait for that worker to settle.
+        resident.places.gate = Default::default();
+        // The full test would leave a hook behind.
+        let (test, hook) = hooking_test(&paths, true)?;
+        let git = runtime::registered(&paths, &db, "R1")?;
+        commit_main(&git, "test_hook.py", &test)?;
+        with_full_test(&mut db)?;
+        card(&mut db, "C00003", "ready", 3.0)?;
+        // An earlier step noted a cause that is gone.
+        resident.note_dispatch_block(Some("environment_check_failed"))?;
+        checks();
+        for _ in 0..2 {
+            assert_eq!(resident.step(&mut judge)?, Step::Idle);
+            // The preflight got as far as the full test.
+            assert_eq!(checks(), 1);
+            let noted = read::kv_get(&db, &stall::dispatch_block_key("R1"))?;
+            assert!(noted.is_none_or(|why| why.is_null()));
+        }
+        assert!(!hook.exists());
+        assert_eq!(resident.active(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn a_card_starts_in_the_step_whose_full_test_outlasts_the_measurement() -> Test {
+        /// A minute later once the full test left its mark.
+        struct After(PathBuf);
+        impl Clock for After {
+            fn now(&self) -> f64 {
+                if self.0.exists() { 62.0 } else { 2.0 }
+            }
+        }
+        let Some(python) = local::test_python::python() else {
+            return Ok(());
+        };
+        let tmp = tempfile::tempdir()?;
+        let (paths, mut db) = startable(tmp.path())?;
+        let mark = paths.root.join("ran");
+        let test = format!(
+            "import pathlib\n\ndef test_mark():\n    pathlib.Path({:?}).touch()\n",
+            mark.to_str().ok_or("non-UTF-8 path")?
+        );
+        let git = runtime::registered(&paths, &db, "R1")?;
+        commit_main(&git, "test_mark.py", &test)?;
+        with_full_test(&mut db)?;
+        let clock = After(mark);
+        // Measured when it is asked for.
+        let mut measure = || {
+            Some(Point::Mac(MacPoint {
+                ts: f64::INFINITY,
+                ..roomy_mac()
+            }))
+        };
+        let mut resident = Resident::open(
+            &paths,
+            "R1",
+            &python,
+            Seats::default(),
+            &mut measure,
+            &clock,
+        )?;
+        assert_eq!(resident.step(&mut Nothing::default())?, Step::Progress);
+        assert!(clock.0.exists());
+        assert_eq!(resident.pool.started, ["C00002"]);
+        let refused = "SELECT count(*) FROM events WHERE kind = 'admission_blocked'";
+        assert_eq!(db.query_row(refused, [], |r| r.get::<_, i64>(0))?, 0);
         Ok(())
     }
 

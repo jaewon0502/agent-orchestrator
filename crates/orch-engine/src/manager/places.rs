@@ -1,6 +1,8 @@
 //! Sampling and admission for the single local R1 place (§17.2–17.5).
 //! The resident supervisor supplies outstanding reservations on each tick.
 
+use std::collections::HashMap;
+
 use orch_contract::{MessageKey, MessageRef, PlaceRow};
 use orch_store::write;
 use serde_json::{Value, json};
@@ -12,6 +14,7 @@ use crate::admission::{
     Point, Reservation, ShedController, ShedState, SwapHours, Why,
 };
 use crate::events::Level;
+use crate::model::{Card, CardState};
 use crate::uxview::day_start;
 
 pub struct Places<'a> {
@@ -25,7 +28,10 @@ pub struct Places<'a> {
     point: Option<Point>,
     state: Option<ShedState>,
     blocked: Vec<&'static str>,
-    reported: Vec<&'static str>,
+    /// The reasons of each card that waits, since the last start. All were reported.
+    reported: HashMap<String, Vec<&'static str>>,
+    /// The newest report.
+    latest: Vec<&'static str>,
     reservations: Vec<Reservation>,
     swap: Option<Swap>,
     /// When the sizes of a worker last did not fit, and what was short.
@@ -74,7 +80,8 @@ impl<'a> Places<'a> {
             point: None,
             state: None,
             blocked: Vec::new(),
-            reported: Vec::new(),
+            reported: HashMap::new(),
+            latest: Vec::new(),
             reservations: Vec::new(),
             swap: None,
             refused: None,
@@ -174,9 +181,13 @@ impl<'a> Places<'a> {
 
     #[must_use]
     pub fn due(&self, now: f64) -> bool {
+        self.state.is_none() || self.aged(now)
+    }
+
+    /// Whether the last measurement, also one that failed, is a period old.
+    pub(super) fn aged(&self, now: f64) -> bool {
         self.sampled_at
-            .is_none_or(|last| now - last >= MAC_PERIOD_S)
-            || self.state.is_none()
+            .is_some_and(|last| now - last >= MAC_PERIOD_S)
     }
 
     pub fn sample(&mut self, now: f64, reservations: &[Reservation]) -> Option<&ShedState> {
@@ -279,6 +290,21 @@ impl<'a> Places<'a> {
     #[must_use]
     pub fn blocked_reasons(&self) -> &[&'static str] {
         &self.blocked
+    }
+
+    /// A worker was let in. What keeps the others waiting now is news again.
+    pub(super) fn started(&mut self, attempt: &str, now: f64) {
+        self.gate.record_admit(attempt, now);
+        self.reported.clear();
+    }
+
+    /// Forget why cards waited that no longer wait for a worker or a verdict.
+    pub(super) fn keep_waiting(&mut self, cards: &[Card]) {
+        self.reported.retain(|id, _| {
+            cards.iter().any(|card| {
+                card.id == *id && matches!(card.state, CardState::Ready | CardState::Judging)
+            })
+        });
     }
 
     /// Forget the last refusal, so that a refusal seen afterwards is a new one.
@@ -407,16 +433,16 @@ impl<'a> Engine<'a> {
         self
     }
 
-    /// Whether a worker expected to take `peak` may start now, or `alone` when no other one
-    /// runs.
-    pub(super) fn may_start_worker(&mut self, peak: i64, alone: i64) -> Result<bool> {
+    /// Whether a worker expected to take `peak` may start on `card` now, or `alone` when no
+    /// other one runs.
+    pub(super) fn may_start_worker(&mut self, card: &str, peak: i64, alone: i64) -> Result<bool> {
         let now = self.now();
         let limits: &mut dyn Admission = match (&mut self.places, &mut self.admission) {
             (Some(p), _) => p,
             (_, Some(p)) => *p,
             _ => return Ok(true),
         };
-        let (allowed, low_disk) = limits.check(self.conn, now, peak, alone)?;
+        let (allowed, low_disk) = limits.check(self.conn, now, card, peak, alone)?;
         if low_disk {
             self.sweep_kept_worktrees(true)?;
         }
@@ -430,6 +456,7 @@ pub(super) trait Admission {
         &mut self,
         conn: &mut orch_store::Connection,
         now: f64,
+        card: &str,
         peak: i64,
         alone: i64,
     ) -> Result<(bool, bool)>;
@@ -440,6 +467,7 @@ impl Admission for Places<'_> {
         &mut self,
         conn: &mut orch_store::Connection,
         now: f64,
+        card: &str,
         peak: i64,
         alone: i64,
     ) -> Result<(bool, bool)> {
@@ -448,10 +476,16 @@ impl Admission for Places<'_> {
         let allowed = self.admit(now, &reservations, peak);
         self.reservations = reservations;
         if allowed {
-            self.reported.clear();
+            self.reported.remove(card);
             return Ok((true, false));
         }
-        if self.blocked != self.reported {
+        // Each waiting card has reasons of its own, as each asks for its own peak. Cards
+        // that wait for the same are told of once. A person is shown the newest report, so
+        // one that is true of no waiting card any more is followed by this one.
+        let known = self.reported.values().any(|told| *told == self.blocked);
+        let current = self.latest == self.blocked
+            || (self.reported.iter()).any(|(id, told)| id != card && *told == self.latest);
+        if !known || !current {
             let reasons = self.blocked.iter().take(5).collect::<Vec<_>>();
             write(conn, |tx| {
                 event(
@@ -463,8 +497,9 @@ impl Admission for Places<'_> {
                     now,
                 )
             })?;
-            self.reported.clone_from(&self.blocked);
+            self.latest.clone_from(&self.blocked);
         }
+        self.reported.insert(card.into(), self.blocked.clone());
         Ok((false, self.blocked.contains(&LOW_DISK)))
     }
 }
@@ -473,6 +508,8 @@ impl Admission for Places<'_> {
 mod tests {
     use super::*;
     use crate::admission::MacPoint;
+    use crate::manager::resident::tests::{Test, registered};
+    use crate::model::{CardKind, CardSpec};
 
     /// A Mac with room for a worker whose own apps read 30 MB/s from swap.
     fn swapping(ts: f64) -> MacPoint {
@@ -709,5 +746,67 @@ mod tests {
         assert_eq!(level(Some(5.0), Some(0.0)), Some("warn"));
         assert_eq!(level(Some(1.0), Some(0.5)), Some("warn"));
         assert_eq!(level(Some(9.0), Some(5.0)), Some("critical"));
+    }
+
+    #[test]
+    fn cards_refused_for_different_reasons_are_reported_once_each_until_a_start() -> Test {
+        let tmp = tempfile::tempdir()?;
+        let mut db = orch_store::open(registered(tmp.path())?.db())?;
+        let (small, large) = (1 << 30, 3 << 30);
+        // A busy CPU refuses both cards, and only the large one lacks memory too.
+        let mut measure = || {
+            Some(Point::Mac(MacPoint {
+                ts: 1.0,
+                h: Mode::Max.reserve() + (2 << 30),
+                pressure: "normal".into(),
+                disk_free: Some(120 << 30),
+                load1: Some(16.0),
+                ncpu: Some(8),
+                ..MacPoint::default()
+            }))
+        };
+        let mut places = Places::new(&mut measure, Mode::Max);
+        let running = Reservation {
+            attempt_id: "A00001".into(),
+            expected_peak: 0,
+            current: 0,
+            memory_max: None,
+        };
+        places.sample(1.0, &[running]);
+        let ids = ["C00002", "C00003", "C00004"];
+        // Asks for the last cards, one for each peak.
+        let mut round = |places: &mut Places<'_>, peaks: &[i64]| -> Test<i64> {
+            for (card, &peak) in ids[3 - peaks.len()..].iter().zip(peaks) {
+                let (allowed, _) = places.check(&mut db, 1.0, card, peak, peak)?;
+                assert!(!allowed);
+            }
+            let count = "SELECT count(*) FROM events WHERE kind = 'admission_blocked'";
+            Ok(db.query_row(count, [], |r| r.get(0))?)
+        };
+        for _ in 0..3 {
+            assert_eq!(round(&mut places, &[large, small, small])?, 2);
+        }
+        assert_eq!(places.blocked_reasons(), ["CPU busy"]);
+        places.started("A00002", 1.0);
+        places.gate.record_ended("A00002");
+        assert_eq!(round(&mut places, &[large, small, small])?, 4);
+
+        // The newest report, the CPU alone, is still true of the last card, then of none.
+        assert_eq!(round(&mut places, &[large, large, small])?, 4);
+        for _ in 0..2 {
+            assert_eq!(round(&mut places, &[large; 3])?, 5);
+        }
+        // What was told of a card that is held now says nothing about the others.
+        assert_eq!(round(&mut places, &[large, small, small])?, 6);
+        let cards = [CardState::Held, CardState::Ready, CardState::Judging];
+        let cards: Vec<_> = (ids.into_iter().zip(cards))
+            .map(|(id, state)| {
+                let spec = CardSpec::new(id, CardKind::Chore, "T", "I");
+                Card::new(id, "G1", "R1", "L1", spec, state)
+            })
+            .collect();
+        places.keep_waiting(&cards);
+        assert_eq!(round(&mut places, &[small, large])?, 7);
+        Ok(())
     }
 }

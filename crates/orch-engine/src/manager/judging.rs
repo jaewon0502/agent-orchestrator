@@ -384,7 +384,7 @@ impl Engine<'_> {
         if self.local.is_some() {
             let peak =
                 crate::admission::prior_peak(&o.harness, c.spec.kind, Some(false), Some(false));
-            if !self.may_start_worker(peak, peak)?
+            if !self.may_start_worker(&c.id, peak, peak)?
                 || self.interrupted()
                 || crate::control::paused(self.conn)?
             {

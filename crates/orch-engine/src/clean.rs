@@ -13,8 +13,11 @@ use unicode_normalization::UnicodeNormalization;
 
 use crate::redact::redact;
 
+/// Of an OSC sequence that does not end on its line only the introducer goes, as in
+/// `orch_contract::text`: the reference drops all that follows, up to the next ESC, which hid
+/// the rest of a changed file from the judge.
 static ANSI: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|\x1b[@-_]")
+    Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b\n]*(?:\x07|\x1b\\)|\x1b[@-_]")
         .expect("ANSI sequences")
 });
 static CONTROLS: LazyLock<Regex> =
@@ -60,5 +63,13 @@ mod tests {
             clean_text("제목\u{200b} <초안>\u{2028}\u{ff21}"),
             "제목 \u{2039}초안\u{203a}\nA"
         );
+    }
+
+    #[test]
+    fn an_unfinished_sequence_hides_nothing_after_it() {
+        assert_eq!(clean_text("a\x1b]0;title\x07b\x1b]8;;x\x1b\\c"), "abc");
+        assert_eq!(clean_text("a\x1b]0;title\nb\x07c"), "a0;title\nbc");
+        assert_eq!(clean_text("a\x1b]0;b\x1b[31mc"), "a0;bc");
+        assert_eq!(clean_text("a\x1b]"), "a");
     }
 }

@@ -178,18 +178,27 @@ impl<A: Adapter> Worker for CliWorker<A> {
     fn run(&mut self, job: Work<'_>) -> WorkResult {
         let mut watch = None;
         let mut facts = Facts::default();
-        let result = match self.collect(job, &mut watch, &mut facts) {
-            Ok(turn) if turn.stopped => WorkResult::Stopped { tree: turn.tree },
-            Ok(turn) => {
-                facts.usage = None;
-                WorkResult::Collected(Box::new(turn))
-            }
-            Err(e) => failed(e, watch.as_deref()),
-        };
-        facts.timed_out =
-            matches!(result, WorkResult::Failed(_)) && watch.is_some_and(|watch| watch.timed_out());
-        result.observed(facts)
+        let ended = self.collect(job, &mut watch, &mut facts);
+        observed(ended, watch.as_deref(), facts)
     }
+}
+
+fn observed(
+    ended: Result<Collected, Failure>,
+    watch: Option<&Watch>,
+    mut facts: Facts,
+) -> WorkResult {
+    let result = match ended {
+        Ok(turn) if turn.stopped => WorkResult::Stopped { tree: turn.tree },
+        Ok(turn) => {
+            facts.usage = None;
+            WorkResult::Collected(Box::new(turn))
+        }
+        Err(e) => failed(e, watch),
+    };
+    facts.timed_out =
+        matches!(result, WorkResult::Failed(_)) && watch.is_some_and(Watch::timed_out);
+    result.observed(facts)
 }
 
 fn failed(e: Failure, watch: Option<&Watch>) -> WorkResult {
@@ -227,7 +236,23 @@ impl<A: Adapter> CliWorker<A> {
             .permissions(std::fs::Permissions::from_mode(0o700))
             .tempdir_in(root)
             .map_err(|_| Failure::Infra(WorkerFailure::Snapshot))?;
-        let workdir = tmp.path();
+        let result = self.turn(job, &workspace, tmp.path(), watched, facts);
+        // Without a tree the folder is the only copy, kept until the manager can reclaim it.
+        let folder = tmp.keep();
+        if !matches!(&result, Ok(turn) if turn.tree.is_none()) {
+            super::kept::remove_tree(&folder);
+        }
+        result
+    }
+
+    fn turn(
+        &mut self,
+        job: Work<'_>,
+        workspace: &Workspace,
+        workdir: &Path,
+        watched: &mut Option<Arc<Watch>>,
+        facts: &mut Facts,
+    ) -> Result<Collected, Failure> {
         let hide = |path: &OsStr| workspace.hidden(path);
         let (seed, reset) = {
             // A worker thread waits as long as the reference does: the manager is not
@@ -258,7 +283,7 @@ impl<A: Adapter> CliWorker<A> {
             job,
             workdir,
             seed: &seed,
-            workspace: &workspace,
+            workspace,
             stored: job.start_tree.to_owned(),
             rules: scope::Rules::new(&job),
         };
@@ -306,7 +331,7 @@ impl<A: Adapter> CliWorker<A> {
                 // The pool ended the process group for a full stop. Keep the partial work
                 // for the next attempt, as the reference takes a final snapshot (§11.2).
                 if !job.stop_requested() {
-                    files.partial();
+                    let _ = files.partial();
                     files.tell(facts);
                     return Err(e);
                 }
@@ -333,10 +358,6 @@ impl<A: Adapter> CliWorker<A> {
             Err(_) if stopped => (None, false),
             Err(e) => return Err(e),
         };
-        if tree.is_none() {
-            // Keep the only copy until the manager can reclaim the attempt.
-            let _ = tmp.keep();
-        }
         Ok(Collected {
             tree,
             refused,
@@ -411,9 +432,9 @@ impl Files<'_> {
 
     /// The collector's snapshot of a turn that is not over (§7.3): what is there now, stored
     /// under the rules of the final one when it differs from the last one. A failure is
-    /// made up for by the next snapshot.
-    fn partial(&mut self) -> Option<String> {
-        let tree = self.read().ok()?;
+    /// made up for by the next snapshot, unless the tree is refused as it is.
+    fn partial(&mut self) -> Result<String, Failure> {
+        let tree = self.read()?;
         if tree != self.stored
             && self.safe(&tree, "").is_ok()
             && matches!(self.store(&tree, COLLECT_LOCK), Ok(Some(_)))
@@ -427,7 +448,7 @@ impl Files<'_> {
                     Some(self.rules.scope.clone());
             }
         }
-        Some(tree)
+        Ok(tree)
     }
 
     fn finish(&mut self, message: &str) -> Result<String, Failure> {
@@ -449,5 +470,47 @@ impl Files<'_> {
         facts.scope = (!scope.seen.is_empty()).then_some(scope);
         let job = &self.job;
         facts.uncollected = scope::uncollected(job.git, job.card, job.start_tree, self.workdir);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use orch_harness::{Event, EventBody, ToolUse};
+
+    /// The §5 rule for a machine under pressure reads this fact and nothing else.
+    #[test]
+    fn a_run_is_known_to_have_timed_out_when_the_limit_failed_the_task() {
+        let ran = |calls: usize, limit: Duration| {
+            let watch = Watch::new("start", limit);
+            for n in 0..calls {
+                watch.heard(&[Event::new(
+                    "claude",
+                    EventBody::ToolUse(ToolUse {
+                        id: Some(n.to_string()),
+                        name: "Bash".into(),
+                        input: serde_json::json!({"command": n}),
+                    }),
+                )]);
+            }
+            watch.during(|| Ok("start".into()), || ());
+            watch
+        };
+        let past = Duration::ZERO;
+        let hour = Duration::from_secs(3600);
+        let timeout = || Failure::Infra(WorkerFailure::Timeout);
+        for (calls, limit, ended, timed_out) in [
+            (1, past, timeout(), true),
+            // Stopped by the rule against runaway turns, just before its limit.
+            (501, past, timeout(), false),
+            (1, hour, Failure::Task, false),
+            // The login failed it, not the limit.
+            (1, past, Failure::Infra(WorkerFailure::LoginRequired), false),
+        ] {
+            let watch = ran(calls, limit);
+            let ended = watch.judge(Err(ended));
+            let (_, facts) = observed(ended, Some(&watch), Facts::default()).split();
+            assert_eq!(facts.timed_out, timed_out, "{calls} {limit:?}");
+        }
     }
 }
