@@ -395,6 +395,11 @@ fn goes_on(harness: &str, launch: &Launch) -> bool {
     harness == "claude" && launch.role == Some(Role::R1)
 }
 
+/// Whether the CLI calls its turn a success.
+fn succeeded(result: &ResultEvent) -> bool {
+    !result.is_error && matches!(result.subtype.as_deref(), None | Some("success"))
+}
+
 /// Whether the result carries a worker's report.
 fn reports(result: &ResultEvent) -> bool {
     let report = result.structured.as_ref();
@@ -409,6 +414,8 @@ pub(super) struct Stream {
     result: Option<ResultEvent>,
     /// A tool was called after the result: the run is at work again.
     resumed: bool,
+    /// A later turn failed before it called a tool, and the answer before it stands.
+    failed_later: bool,
     upgrade: bool,
     auth: bool,
     unavailable: bool,
@@ -461,12 +468,14 @@ impl Stream {
     /// Whether the CLI gave its answer and does nothing for this turn any more. What ends the
     /// CLI after that says nothing about the work.
     pub fn delivered(&self) -> bool {
-        let answer = |r: &ResultEvent| {
-            !r.is_error
-                && matches!(r.subtype.as_deref(), None | Some("success"))
-                && r.structured.is_some()
-        };
+        let answer = |r: &ResultEvent| succeeded(r) && r.structured.is_some();
         !self.resumed && self.result.as_ref().is_some_and(answer)
+    }
+
+    /// Whether this exit tells of what came after a delivered answer: of the signal that
+    /// ended the CLI, or of a later turn that failed.
+    pub fn delivered_before(&self, exit: ExitStatus) -> bool {
+        self.delivered() && (self.failed_later || signalled(exit))
     }
 
     /// A line of a CLI that is being stopped. Of its result only what the turn used counts.
@@ -648,12 +657,27 @@ impl Stream {
                         unambiguous(line, adapter.harness() == "agy")?;
                     }
                     // The last report counts: it is about the files as the run leaves them.
-                    // A later turn that only says a few words takes nothing back.
+                    // A later turn that only says a few words takes nothing back, nor does
+                    // one that failed before it could change a file.
+                    let delivered = self.delivered();
+                    self.failed_later = false;
                     if let Some(earlier) = self.result.take()
                         && again
-                        && !reports(&result)
                     {
-                        result.structured = earlier.structured;
+                        if delivered && !succeeded(&result) {
+                            self.failed_later = true;
+                            if result.usage.is_none() {
+                                (result.usage, result.served_models) =
+                                    (earlier.usage, earlier.served_models);
+                            }
+                            result = ResultEvent {
+                                usage: result.usage,
+                                served_models: result.served_models,
+                                ..earlier
+                            };
+                        } else if !reports(&result) {
+                            result.structured = earlier.structured;
+                        }
                     }
                     self.result = Some(result);
                     self.resumed = false;
@@ -749,8 +773,7 @@ impl Stream {
         let missing = self.result.is_none();
         let subtype = self.result.as_ref().and_then(|r| r.subtype.as_deref());
         let runaway = matches!(subtype, Some("error_max_turns" | "error_max_budget_usd"));
-        let ok = self.result.as_ref().is_some_and(|r| !r.is_error)
-            && matches!(subtype, None | Some("success"));
+        let ok = self.result.as_ref().is_some_and(succeeded);
         self.timed_out |= subtype == Some("print_timeout");
         if self.upgrade && !ok {
             return Err(Failure::Infra(Transient));
@@ -1710,6 +1733,32 @@ mod tests {
     }
 
     #[test]
+    fn a_later_turn_that_failed_before_it_called_a_tool_takes_no_report_back() {
+        let init = json!({"type":"init","session":"a"});
+        let mut failed = answer(8, None);
+        failed["is_error"] = json!(true);
+        let [clean, error] = [0, 1].map(|code| ExitStatus::from_raw(code << 8));
+        for (tool, kept) in [(false, true), (true, false)] {
+            let mut lines = vec![init.clone(), answer(4, Some("first")), init.clone()];
+            lines.extend(tool.then(|| json!({"type":"tool"})));
+            lines.push(failed.clone());
+            let (s, ended) = run_of("claude", Role::R1, &lines);
+            assert_eq!(ended, Ok(()));
+            // The CLI ends with the error of its last turn.
+            assert_eq!(s.delivered_before(error), kept);
+            let response = classify(s, 0);
+            assert_eq!(response.is_ok(), kept);
+            if let Ok(response) = response {
+                assert!(response.message.contains("first"), "{}", response.message);
+                assert_eq!(response.usage.input, 8);
+            }
+        }
+        // Without a later turn an error stays the CLI's own.
+        let (s, _) = run_of("claude", Role::R1, &[init, answer(4, Some("first"))]);
+        assert!(s.delivered() && !s.delivered_before(clean) && !s.delivered_before(error));
+    }
+
+    #[test]
     fn an_answer_is_delivered_until_the_run_calls_a_tool_again() {
         let init = json!({"type":"init","session":"a"});
         let tool = json!({"type":"tool"});
@@ -1722,7 +1771,8 @@ mod tests {
             (true, vec![&init, &first, &init]),
             (false, vec![&init, &first, &init, &tool]),
             (true, vec![&init, &first, &init, &tool, &first]),
-            (false, vec![&init, &first, &failed]),
+            (true, vec![&init, &first, &init, &failed]),
+            (false, vec![&init, &first, &init, &tool, &failed]),
         ] {
             let lines: Vec<_> = lines.into_iter().cloned().collect();
             let (s, ended) = run_of("claude", Role::R1, &lines);

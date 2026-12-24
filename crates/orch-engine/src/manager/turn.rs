@@ -580,9 +580,9 @@ impl<A: WorkerAdapter> Session<A> {
         };
         let (status, stderr) = match ended {
             // A delivered answer counts, whatever ended a CLI that did not end by itself
-            // after it: the time limit, the watch or another signal.
+            // after it: the time limit, the watch, another signal or a later turn that failed.
             Ok(Err((Timeout, stderr))) if stream.delivered() => (ExitStatus::default(), stderr),
-            Ok(Ok((status, stderr))) if stream.delivered() && events::signalled(status) => {
+            Ok(Ok((status, stderr))) if stream.delivered_before(status) => {
                 (ExitStatus::default(), stderr)
             }
             Ok(Ok(done)) => done,
