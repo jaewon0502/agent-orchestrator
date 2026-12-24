@@ -8,7 +8,7 @@
 //! select a row while [`Module::rows`] is not zero. Other letters arrive as their Latin key.
 // The modules of screens 4 and 5 use the rest once they land.
 #![allow(dead_code)]
-use super::{P, T, finish, running};
+use super::{P, T, finish, over, running};
 use crate::link::{Diagnosis, FeedbackUpdate};
 use orch_contract::{
     ActionResult, Expect, GoalPhase as Phase, GoalRow, Locale, ProofBundle, Snapshot, TargetRef,
@@ -141,6 +141,8 @@ pub(super) enum Step {
     Reload,
     /// Bring the selected row back into view instead of acting on it unseen.
     ShowRow,
+    /// Open a page that belongs to no goal. Esc returns to this one.
+    Over(over::Page),
 }
 
 pub(super) type Lines = Vec<Line<'static>>;

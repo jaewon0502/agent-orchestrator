@@ -175,10 +175,16 @@ pub struct Maedeup {
     choices: Option<HashSet<String>>,
     /// The keys of the selected row, from the surrounding screen that runs them.
     row_keys: String,
+    /// The keys of the card table, by its name.
+    card_keys: String,
     /// The surrounding screen may act on this engine now.
     writable: bool,
     /// The recovery banner that the person closed.
     closed: Option<String>,
+    /// ↑ and ↓ select a card and not a row (§26.11 `Tab`).
+    on_cards: bool,
+    /// The selected card. It can have left the table since.
+    card: Option<String>,
 }
 
 impl Maedeup {
@@ -204,8 +210,11 @@ impl Maedeup {
             celebration: None,
             choices: None,
             row_keys: String::new(),
+            card_keys: String::new(),
             writable: false,
             closed: None,
+            on_cards: false,
+            card: None,
         }
     }
 
@@ -254,8 +263,9 @@ impl Maedeup {
     }
 
     /// What the keys do to the selected row.
-    fn set_row_keys(&mut self, keys: String) {
+    fn set_row_keys(&mut self, keys: String, cards: String) {
         self.row_keys = keys;
+        self.card_keys = cards;
     }
 
     /// The first of them, which is Enter wherever the row has it.
@@ -277,6 +287,57 @@ impl Maedeup {
         if let Some(at) = self.board.decisions.iter().position(is) {
             self.select(at);
         }
+    }
+
+    fn has_rows(&self) -> bool {
+        !self.board.decisions.is_empty()
+    }
+
+    /// Whether a card can be selected. Only the operating screen, which says what its rows can
+    /// do, opens one.
+    fn has_cards(&self) -> bool {
+        self.choices.is_some()
+            && self.source == Source::Snapshot
+            && self.prefs.details
+            && !self.board.jobs.is_empty()
+    }
+
+    /// Whether the keys act on the card table. Without rows nothing else can be selected.
+    fn cards_focused(&self) -> bool {
+        self.has_cards() && (self.on_cards || !self.has_rows())
+    }
+
+    /// Where the selected card is now.
+    fn card_index(&self) -> Option<usize> {
+        let id = self.card.as_ref()?;
+        self.board.jobs.iter().position(|j| j.id == *id)
+    }
+
+    fn selected_card(&self) -> Option<&str> {
+        self.card_index().and(self.card.as_deref())
+    }
+
+    /// The first card in view, with the selected one in it while the keys act on cards.
+    fn first_card(&self, visible: usize) -> usize {
+        let start = self.job_offset;
+        match self.card_index().filter(|_| self.cards_focused()) {
+            Some(at) => start.clamp((at + 1).saturating_sub(visible), at),
+            None => start,
+        }
+        .min(self.board.jobs.len().saturating_sub(visible))
+    }
+
+    /// Move the selection. A card that is gone leaves it at the first one in view.
+    fn move_card(&mut self, by: isize) {
+        let visible = usize::from(self.view.get().page_rows.max(1));
+        let first = self.first_card(visible);
+        let last = self.board.jobs.len().saturating_sub(1);
+        let at = match self.card_index() {
+            Some(at) => at.saturating_add_signed(by).min(last),
+            None => first,
+        };
+        self.card = self.board.jobs.get(at).map(|j| j.id.clone());
+        self.job_offset = first.clamp((at + 1).saturating_sub(visible), at);
     }
 
     fn banners(&self) -> impl Iterator<Item = &Banner> {
@@ -331,6 +392,9 @@ impl Maedeup {
                     .position(|d| d.identity == prior.identity)
             });
         self.board = board;
+        if !same_run || self.card.is_none() {
+            self.card = self.board.jobs.first().map(|j| j.id.clone());
+        }
         self.celebration = None;
         self.selected = keep.unwrap_or(0);
         if !same_run {
@@ -442,6 +506,7 @@ impl Maedeup {
     }
 
     fn select(&mut self, index: usize) {
+        self.on_cards = false;
         self.selected = index.min(self.board.decisions.len().saturating_sub(1));
         self.reset_scroll();
     }
@@ -478,7 +543,7 @@ impl Maedeup {
 
     /// Returns true only when the terminal owner should exit.
     pub fn key(&mut self, key: KeyEvent) -> bool {
-        use KeyCode::{Backspace, Char, Down, Enter, Esc, Left, PageDown, PageUp, Right, Up};
+        use KeyCode::{Backspace, Char, Down, Enter, Esc, Left, PageDown, PageUp, Right, Tab, Up};
         use Page::*;
         if key.kind == KeyEventKind::Release {
             return false;
@@ -587,6 +652,21 @@ impl Maedeup {
                 self.view.set(View {
                     review_finished: false,
                     ..view
+                });
+            }
+            Tab if self.page == Home => {
+                self.on_cards = !self.cards_focused();
+                if self.cards_focused() && self.card_index().is_none() {
+                    self.move_card(0);
+                }
+            }
+            Up | Down | PageUp | PageDown if self.page == Home && self.cards_focused() => {
+                let page = isize::try_from(view.page_rows.max(1)).unwrap_or(1);
+                self.move_card(match key.code {
+                    Up => -1,
+                    Down => 1,
+                    PageUp => -page,
+                    _ => page,
                 });
             }
             Up | Down if self.page == Home => {

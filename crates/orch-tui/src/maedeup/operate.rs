@@ -10,6 +10,7 @@ mod home;
 mod intake;
 mod over;
 mod page;
+mod peek;
 mod picture;
 mod running;
 mod summaries;
@@ -233,6 +234,9 @@ pub struct Operate {
     modules: fn(Phase) -> Option<&'static Module>,
     /// The open pages that belong to no goal, the shown one last.
     over: Vec<over::Over>,
+    peek: Option<peek::Watched>,
+    /// Whether a page that grows shows its newest line (§26.3).
+    follow: Cell<bool>,
     /// The summary that this screen last told the engine was read.
     marked: Option<String>,
     /// A new goal being written. It takes the place of the goal page.
@@ -409,6 +413,8 @@ impl Operate {
             modules: page::module,
             over: Vec::new(),
             marked: None,
+            peek: None,
+            follow: Cell::new(true),
             compose: None,
             started: None,
             at_input: false,
@@ -734,9 +740,10 @@ impl Operate {
         self.home.set_choices(Some(choices));
         let writable = self.frame.as_ref().is_some_and(ForegroundFrame::writable);
         self.home.set_writable(writable);
-        self.home.set_row_keys(self.row_keys());
+        self.home.set_row_keys(self.row_keys(), self.card_keys());
         self.look_up(now);
         self.mark_read(now);
+        self.watch_attempt(now);
     }
 
     /// Run the open page's query, and again when the page or the connection changed.
@@ -1017,6 +1024,9 @@ impl Operate {
             }
             self.keep_row(name, now);
             self.keep_draft();
+        } else if name.is_some() && self.row_name() != name {
+            // Rows that no request depends on came or went above it.
+            self.keep_row(name, now);
         }
         self.note_questions(chosen);
         if self.goal_page && after.is_none() && asks.is_none() {
@@ -1409,7 +1419,7 @@ impl Operate {
         }
         match code {
             Esc if !self.over.is_empty() => self.close_over(now),
-            Tab | BackTab if !self.over.is_empty() => {}
+            BackTab if !self.over.is_empty() => {}
             Esc if self.settling.is_some() => {
                 self.settling = None;
                 self.notice = None;
@@ -1453,7 +1463,7 @@ impl Operate {
             }
             Esc => self.leave_page(now),
             Char('q') => return true,
-            Tab | BackTab => self.switch(code == Tab, now),
+            Tab | BackTab if self.over.is_empty() => self.switch(code == Tab, now),
             _ => {
                 let over = self.over_rows().map(|rows| rows.len());
                 let rows = match (self.session(), self.page()) {
@@ -1472,6 +1482,8 @@ impl Operate {
                     self.scroll.set(0);
                 } else if movement || code == End {
                     let at = self.scroll.get();
+                    // Drawing turns it on again at the last line.
+                    self.follow.set(code == End);
                     // Drawing clamps the offset to the text.
                     self.scroll.set(match code {
                         Up => at.saturating_sub(1),
@@ -1498,7 +1510,7 @@ impl Operate {
     fn show(&mut self, goal: String, now: Instant) {
         self.goal = Some(goal);
         self.goal_page = true;
-        self.over.clear();
+        self.close_all_over();
         self.row = 0;
         self.picked = None;
         self.at_input = false;
@@ -2003,6 +2015,7 @@ impl Operate {
                 self.notice = None;
             }
             Step::ShowRow => self.show_row(now),
+            Step::Over(page) => self.open_over(page, now),
             Step::Open(id) => {
                 let name = self.row_name();
                 self.open.push((id, self.row, name));

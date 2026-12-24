@@ -1,5 +1,5 @@
 //! The keys of the home: what the selected row of `todo` offers (DESIGN.md §26.4, §26.11).
-use super::{Content, Operate, T, draw::label, find, over::Page, page::Step, running};
+use super::{Content, Operate, T, draw::label, find, over::Page, page::Step, peek, running};
 use crate::link::ForegroundFrame;
 use crate::maedeup::mapping::decide_order;
 use orch_contract::{Snapshot, TargetRef, TodoItem, TodoKind, ids::Kind};
@@ -139,6 +139,13 @@ impl Operate {
             self.repaint(now);
             return true;
         }
+        if self.home.cards_focused() {
+            if name == "enter" {
+                self.press(code, 0, now);
+                self.open_card(now);
+            }
+            return true;
+        }
         let writable = self.frame.as_ref().is_some_and(ForegroundFrame::writable);
         if self.home.selected_row().is_none() || (!writable && name != "enter") {
             return false;
@@ -173,6 +180,21 @@ impl Operate {
         true
     }
 
+    /// What the selected card does. The home can be drawn from an older reading, so the card is
+    /// looked up again.
+    fn open_card(&mut self, now: Instant) {
+        let (Some(s), Some(id)) = (self.snapshot(), self.home.selected_card()) else {
+            return self.tell(T::RowGone);
+        };
+        let Some(card) = s.cards.iter().find(|c| c.card_id == id) else {
+            return self.tell(T::RowGone);
+        };
+        match peek::page_of(card) {
+            Some(page) => self.open_over(page, now),
+            None => self.tell(T::PeekNone),
+        }
+    }
+
     /// Leave the pages over the home for its most urgent row. Nothing is sent: the person has not
     /// read that row yet.
     pub(super) fn go_urgent(&mut self, now: Instant) {
@@ -180,20 +202,40 @@ impl Operate {
             .snapshot()
             .and_then(|s| Some(decide_order(s).first()?.item_id.clone()));
         let Some(id) = first else { return };
-        self.over.clear();
+        self.close_all_over();
         self.goal_page = false;
         self.home.select_item(&id);
         self.notice = None;
         self.repaint(now);
     }
 
+    /// The keys of the card table: `Tab` leads there and back.
+    pub(super) fn card_keys(&self) -> String {
+        let l = self.locale();
+        if !self.home.has_cards() {
+            return String::new();
+        }
+        if !self.home.cards_focused() {
+            return T::HomeToCards.text(l).into();
+        }
+        let enter = format!("Enter {}", T::CardPeek.text(l));
+        if self.home.has_rows() {
+            format!("{enter} · {}", T::HomeToRows.text(l))
+        } else {
+            enter
+        }
+    }
+
     /// The keys of the selected row, for the home to draw. Only what a press here does.
     pub(super) fn row_keys(&self) -> String {
+        let l = self.locale();
+        if self.home.cards_focused() {
+            return format!("Enter {}", T::CardPeek.text(l));
+        }
         let writable = self.frame.as_ref().is_some_and(ForegroundFrame::writable);
         let (Some(s), Some(row)) = (self.snapshot(), self.home_row()) else {
             return String::new();
         };
-        let l = self.locale();
         let mut keys = Vec::new();
         let closes = self.home.closable().is_some();
         for name in ROW_KEYS.into_iter().filter(|n| writable || *n == "enter") {

@@ -903,31 +903,14 @@ impl Operate {
             let bottom = count(&lines[..stop], body.width);
             bottom.saturating_sub(body.height.into()).min(top)
         });
+        let grows = self.follows();
         let mut offset = (base + usize::from(self.scroll.get())).min(end);
-        let height = usize::from(body.height);
-        let rows = |(first, last): (usize, usize)| {
-            let to = |line: usize| count(&lines[..line], body.width);
-            (to(first), to(last))
-        };
-        let answers = focus.map_or_else(Vec::new, |(start, _)| self.answer_lines(start));
-        if let Some(n) = self.wanted.take()
-            && let Some((_, at)) = answers.iter().find(|(answer, _)| answer.2 == n)
-        {
-            // At the bottom of the page nothing after it shows that the number could mean.
-            let (top, bottom) = rows(*at);
-            offset = bottom
-                .saturating_sub(height)
-                .min(top)
-                .clamp(base, end.max(base));
+        if grows {
+            if self.follow.get() {
+                offset = end;
+            }
+            self.follow.set(offset == end);
         }
-        self.unseen.borrow_mut().retain(|answer| {
-            !answers.iter().any(|(shown, at)| {
-                let (top, bottom) = rows(*at);
-                let below = offset + height;
-                shown == answer
-                    && ((top >= offset && bottom <= below) || (top <= offset && bottom >= below))
-            })
-        });
         self.scroll
             .set(u16::try_from(offset.saturating_sub(base)).unwrap_or(u16::MAX));
         // Its name tells which one it is. A row that is longer than the page may be read on past
@@ -944,7 +927,11 @@ impl Operate {
             .render(body, b);
         self.body.set((offset, body.width, body.height));
         if offset < end {
-            line(b, inner, body.bottom() - r.y, T::MoreBelow.text(l), GOLD);
+            let more = match self.fresh() {
+                n @ 1.. if grows => T::PeekFresh.fill(l, &[("n", &n.to_string())]),
+                _ => T::MoreBelow.text(l).into(),
+            };
+            line(b, inner, body.bottom() - r.y, more, GOLD);
         }
         if draft_height > 0 {
             let top = r.height - below;

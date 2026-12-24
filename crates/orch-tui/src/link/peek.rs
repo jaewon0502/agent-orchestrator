@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 const HISTORY: usize = 200;
 
 /// One attempt on one subscription. Log text is display-only, never a file path.
+#[derive(Clone)]
 pub struct LivePeek {
     stream: StreamId,
     view: PeekView,

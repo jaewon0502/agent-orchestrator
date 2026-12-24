@@ -8,7 +8,7 @@ use crate::state::StreamId;
 use orch_client::{ClientError, EngineClient};
 use orch_contract::{
     ActionKind, ActionParams, ActionRequest, ActionResponse, ActionStatus, ConfirmChallenge,
-    EngineState, ProofBundle, RunMode, Snapshot, TodoItem,
+    EngineState, ProofBundle, RawLogPage, RunMode, Snapshot, TodoItem,
 };
 use serde_json::Value;
 use std::collections::VecDeque;
@@ -53,6 +53,8 @@ enum Command {
         now: Instant,
         reply: Reply<LivePeek>,
     },
+    PollPeek(Box<LivePeek>, Instant, Reply<LivePeek>),
+    RawLog(Box<LivePeek>, i64, Reply<RawLogPage>),
     Diagnosis(Box<TodoItem>, Reply<Diagnosis>),
     ProofOpen {
         request_id: String,
@@ -73,7 +75,10 @@ impl Command {
             | Self::ActOnDiagnosis { reply, .. }
             | Self::Confirm { reply, .. } => drop(reply.send(Err(error))),
             Self::Query(_, _, reply) => drop(reply.send(Err(error))),
-            Self::Peek { reply, .. } => drop(reply.send(Err(error))),
+            Self::Peek { reply, .. } | Self::PollPeek(_, _, reply) => {
+                drop(reply.send(Err(error)));
+            }
+            Self::RawLog(_, _, reply) => drop(reply.send(Err(error))),
             Self::Diagnosis(_, reply) => drop(reply.send(Err(error))),
             Self::ProofOpen { reply, .. } => drop(reply.send(Err(error))),
             Self::Cancel => {}
@@ -523,6 +528,26 @@ impl ForegroundWatch {
         })
     }
 
+    /// `EngineLink::poll_peek`. The answer replaces `peek`.
+    pub fn poll_peek(
+        &self,
+        peek: &LivePeek,
+        now: Instant,
+    ) -> Result<mpsc::Receiver<Result<LivePeek, LinkError>>, LinkError> {
+        let peek = Box::new(peek.clone());
+        self.request(|reply| Command::PollPeek(peek, now, reply))
+    }
+
+    /// `EngineLink::raw_log` for the attempt of `peek`.
+    pub fn raw_log(
+        &self,
+        peek: &LivePeek,
+        page: i64,
+    ) -> Result<mpsc::Receiver<Result<RawLogPage, LinkError>>, LinkError> {
+        let peek = Box::new(peek.clone());
+        self.request(|reply| Command::RawLog(peek, page, reply))
+    }
+
     /// `EngineLink::diagnosis` for the displayed row.
     pub fn diagnosis(
         &self,
@@ -727,6 +752,11 @@ impl<C: EngineClient + Send + 'static> EngineLink<C> {
                 now,
                 reply,
             } => answer(reply, self.peek(&card, &attempt, now)),
+            Command::PollPeek(mut peek, now, reply) => {
+                let polled = self.poll_peek(&mut peek, now);
+                answer(reply, polled.map(|_| *peek))
+            }
+            Command::RawLog(peek, page, reply) => answer(reply, self.raw_log(&peek, page)),
             Command::Diagnosis(item, reply) => answer(reply, self.diagnosis(&item)),
         }
     }

@@ -4,18 +4,22 @@ use super::{
     Content, Operate, T,
     draw::Sheet,
     page::{Found, Look, Step},
-    summaries,
+    peek, summaries,
 };
 use crate::link::ForegroundFrame;
 use orch_contract::{Locale, Snapshot};
 use ratatui::crossterm::event::KeyCode;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::time::Instant;
 
 #[derive(Clone, PartialEq)]
 pub(super) enum Page {
     Summaries,
     Summary(String),
+    /// What an attempt of a card does: the card, then the attempt.
+    Peek(String, String),
+    /// The cleaned log of the attempt below.
+    Log,
 }
 
 /// An open page, and where the person was on the one below it.
@@ -24,6 +28,7 @@ pub(super) struct Over {
     row: usize,
     name: Option<String>,
     scroll: u16,
+    follow: bool,
 }
 
 /// What such a page is drawn from.
@@ -36,6 +41,7 @@ pub(super) struct Side<'a> {
     pub failed: bool,
     /// Whether this screen has the rights that a lookup needs too.
     pub writable: bool,
+    pub peek: Option<&'a peek::Watched>,
 }
 
 impl<'a> Side<'a> {
@@ -51,34 +57,50 @@ impl<'a> Side<'a> {
 pub(super) enum Move {
     Step(Step),
     Open(Page),
+    /// Show this page in the place of the open one.
+    Turn(Page),
+    LogPage(i64),
     /// Go to the most urgent row of the home.
     Urgent,
 }
 
 impl Page {
-    fn look(&self) -> Option<Look> {
-        summaries::look(self)
+    fn look(&self, s: &Snapshot) -> Option<Look> {
+        match self {
+            Self::Summaries | Self::Summary(_) => summaries::look(self),
+            Self::Peek(_, attempt) => peek::look(s, attempt),
+            Self::Log => None,
+        }
     }
 
     /// The names of the rows that ↑ and ↓ select.
     fn rows(&self, v: &Side) -> Vec<String> {
-        summaries::rows(self, v)
+        match self {
+            Self::Summaries => summaries::rows(v),
+            _ => Vec::new(),
+        }
     }
 
     /// Everything a request from this page depends on.
     fn content(&self, v: &Side) -> Value {
-        summaries::content(v)
+        json!({ "found": v.json(), "failed": v.failed })
     }
 
-    fn sheet(&self, v: &Side) -> Sheet {
+    fn sheet(&self, v: &Side) -> Option<Sheet> {
         match self {
-            Self::Summaries => summaries::list_sheet(v),
-            Self::Summary(id) => summaries::sheet(v, id),
+            Self::Summaries => Some(summaries::list_sheet(v)),
+            Self::Summary(id) => Some(summaries::sheet(v, id)),
+            Self::Peek(_, attempt) => peek::sheet(v, attempt),
+            Self::Log => peek::log_sheet(v),
         }
     }
 
     fn key(&self, v: &Side, code: KeyCode) -> Move {
-        summaries::key(self, v, code)
+        match self {
+            Self::Summaries | Self::Summary(_) => summaries::key(self, v, code),
+            Self::Peek(_, attempt) => peek::key(v, attempt, code),
+            Self::Log => peek::log_key(code),
+        }
     }
 }
 
@@ -92,11 +114,12 @@ impl Operate {
             found: answer.and_then(|a| a.as_ref().ok()),
             failed: matches!(answer, Some(Err(()))),
             writable: self.frame.as_ref().is_some_and(ForegroundFrame::writable),
+            peek: self.peek.as_ref(),
         }
     }
 
     pub(super) fn over_look(&self) -> Option<Look> {
-        self.over.last()?.page.look()
+        self.over.last()?.page.look(self.snapshot()?)
     }
 
     pub(super) fn over_rows(&self) -> Option<Vec<String>> {
@@ -111,7 +134,7 @@ impl Operate {
 
     pub(super) fn over_sheet(&self) -> Option<Sheet> {
         let over = self.over.last()?;
-        Some(over.page.sheet(&self.side(self.snapshot()?)))
+        over.page.sheet(&self.side(self.snapshot()?))
     }
 
     pub(super) fn open_over(&mut self, page: Page, now: Instant) {
@@ -120,7 +143,9 @@ impl Operate {
             row: self.row,
             name: self.row_name(),
             scroll: self.scroll.get(),
+            follow: self.follow.get(),
         });
+        self.start_watching(now);
         self.row = 0;
         self.scroll.set(0);
         self.turn_page(now);
@@ -129,6 +154,8 @@ impl Operate {
     /// Return to the page below, at the row it was left on.
     pub(super) fn close_over(&mut self, now: Instant) {
         let Some(over) = self.over.pop() else { return };
+        self.stop_watching(&over.page);
+        self.follow.set(over.follow);
         self.row = over.row;
         self.scroll.set(over.scroll);
         self.turn_page(now);
@@ -139,6 +166,12 @@ impl Operate {
             self.goal_page = false;
             self.tell(T::MovedOn);
         }
+    }
+
+    /// Close them without going back to a row of the page below.
+    pub(super) fn close_all_over(&mut self) {
+        self.over.clear();
+        self.peek = None;
     }
 
     fn turn_page(&mut self, now: Instant) {
@@ -158,6 +191,11 @@ impl Operate {
         match over.page.key(&self.side(s), code) {
             Move::Step(step) => self.run_step(step, now),
             Move::Open(page) => self.open_over(page, now),
+            Move::Turn(page) => {
+                self.close_over(now);
+                self.open_over(page, now);
+            }
+            Move::LogPage(by) => self.turn_log(by),
             Move::Urgent => self.go_urgent(now),
         }
     }

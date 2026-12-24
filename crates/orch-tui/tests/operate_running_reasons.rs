@@ -237,8 +237,10 @@ fn line(shown: &str, card: &str) -> String {
     let list = [Locale::Ko, Locale::En].map(|l| shown.find(T::CardsNow.text(l)));
     let from = list.into_iter().flatten().next().expect("the card list");
     let rest = &shown[from..];
-    let at = rest
-        .find(&format!("  {card} "))
+    // Without a row to act on, the first card is the selected one.
+    let at = [format!("  {card} "), format!("▸ {card} ")]
+        .iter()
+        .find_map(|name| rest.find(name))
         .unwrap_or_else(|| panic!("no {card}:\n{shown}"));
     rest[at..].lines().next().unwrap().to_owned()
 }

@@ -7,6 +7,7 @@ use super::{
     P, T,
     draw::{block, label, labelled},
     page::{Focus, Lines, Look, Module, Request, Step, View},
+    peek,
 };
 use crate::{
     link::{Diagnosis, FeedbackState},
@@ -83,6 +84,7 @@ fn row_name(v: &View, at: usize) -> Option<String> {
             Entry::Recovery(_) => "recovery".into(),
             Entry::Todo(row) | Entry::View(row) | Entry::Fyi(row) => row.item_id.clone(),
             Entry::Preview => PREVIEW.into(),
+            Entry::Card(card) => card.card_id.clone(),
         });
     };
     let all = answers(v, row, report(v)?);
@@ -100,6 +102,8 @@ enum Entry<'a> {
     /// The engine marks the goal but gives no row for the preview.
     Preview,
     Fyi(&'a TodoItem),
+    /// An unfinished card, to look at its work (§26.3).
+    Card(&'a CardRow),
 }
 
 impl Entry<'_> {
@@ -177,6 +181,18 @@ fn entries<'a>(v: &View<'a>) -> impl Iterator<Item = Entry<'a>> + use<'a> {
         )
         .chain(bare.then_some(Entry::Preview))
         .chain(notes().map(Entry::Fyi))
+        .chain(open_cards(v).map(Entry::Card))
+}
+
+fn open_cards<'a>(v: &View<'a>) -> impl Iterator<Item = &'a CardRow> + use<'a> {
+    let goal = v.goal;
+    v.snapshot.cards.iter().filter(move |c| {
+        c.goal_id == goal.goal_id
+            && !matches!(
+                c.state,
+                CardState::Merged | CardState::Pinned | CardState::Cancelled
+            )
+    })
 }
 
 fn open_proof<'a>(v: &View<'a>) -> Option<Proof<'a>> {
@@ -546,6 +562,9 @@ fn list_key(v: &View, code: KeyCode) -> Step {
     let row = match entries(v).nth(v.row) {
         Some(Entry::Todo(row) | Entry::View(row) | Entry::Fyi(row)) => row,
         Some(Entry::Preview) if code == KeyCode::Enter => return Step::Open(PREVIEW.into()),
+        Some(Entry::Card(card)) if code == KeyCode::Enter => {
+            return peek::page_of(card).map_or(Step::Tell(T::PeekNone), Step::Over);
+        }
         Some(Entry::Recovery(goals)) if code == KeyCode::Enter => {
             return Step::Send(on_queue(
                 v,
@@ -793,6 +812,8 @@ fn draw_list(v: &View, out: &mut Lines) -> Focus {
             Entry::Recovery(_) | Entry::Todo(_) => T::DecideNow,
             Entry::View(_) => T::ViewOnly,
             Entry::Preview | Entry::Fyi(_) => T::Fyi,
+            // The cards have a list of their own below.
+            Entry::Card(_) => break,
         };
         if of != group {
             group = of;
@@ -805,6 +826,7 @@ fn draw_list(v: &View, out: &mut Lines) -> Focus {
             }
             Entry::Todo(row) | Entry::View(row) | Entry::Fyi(row) => heading(v, row),
             Entry::Preview => T::Preview.text(l).to_owned(),
+            Entry::Card(card) => plain(&card.card_id),
         };
         let mark = if picked { "▸" } else { " " };
         out.push(Line::from(span(
@@ -824,6 +846,7 @@ fn draw_list(v: &View, out: &mut Lines) -> Focus {
         match entry {
             Entry::Recovery(_) => out.push(enter(MessageKey::ActionRecoveryResumeLabel)),
             Entry::Preview => out.push(enter(MessageKey::ViewProof)),
+            Entry::Card(_) => {}
             Entry::Todo(row) | Entry::View(row) | Entry::Fyi(row) => {
                 if let Some(detail) = &row.detail {
                     block(l, detail, out);
@@ -846,8 +869,7 @@ fn draw_list(v: &View, out: &mut Lines) -> Focus {
         }
         focus = Some((first, out.len()));
     }
-    cards(v, out);
-    focus
+    focus.or(cards(v, out))
 }
 
 /// Why the engine as a whole does not go on. Only a cause it names is a cause.
@@ -884,25 +906,19 @@ fn engine(v: &View, out: &mut Lines) {
 /// Each unfinished card: its state, the reason the engine gives, and whether it waits for the
 /// person. A reason is a statement, not a request: it adds no key and no decision, and nothing
 /// here promises that a card recovers.
-fn cards(v: &View, out: &mut Lines) {
+fn cards(v: &View, out: &mut Lines) -> Focus {
     let (l, s) = (v.locale, v.snapshot);
-    let open = s.cards.iter().filter(|c| {
-        c.goal_id == v.goal.goal_id
-            && !matches!(
-                c.state,
-                CardState::Merged | CardState::Pinned | CardState::Cancelled
-            )
-    });
-    for (n, card) in open.enumerate() {
+    let above = entries(v).count() - open_cards(v).count();
+    let mut focus = None;
+    for (n, card) in open_cards(v).enumerate() {
         if n == 0 {
             title(T::CardsNow, l, out);
         }
         let (state, why) = standing(s, card);
-        let stage = card.activity.as_ref().and_then(|line| line.stage.as_ref());
-        // A stage that counts stands for the state, one that only names it again is left out.
-        let counted = stage.filter(|stage| counts(card.state, stage.key));
+        let picked = above + n == v.row;
         let mut text = format!(
-            "  {} {} · {}",
+            "{} {} {} · {}",
+            if picked { "▸" } else { " " },
             plain(&card.card_id),
             labelled(l, &card.title),
             counted.map_or_else(|| state.text(l).to_owned(), |stage| notice(l, stage))
@@ -947,14 +963,15 @@ fn cards(v: &View, out: &mut Lines) {
             }
         });
         text.push_str(&format!(" · {}", next.text(l)));
-        out.push(Line::from(span(text, color)));
-        // The kind says what sort of hold it is, the stored words say what happened.
-        if card.state == CardState::Held
-            && let Some(reason) = &card.hold_reason
-        {
-            block(l, reason, out);
+        let first = out.len();
+        out.push(Line::from(span(text, if picked { WHITE } else { color })));
+        if picked {
+            let enter = format!("    Enter  {}", T::CardPeek.text(l));
+            out.push(Line::from(span(enter, TEXT)));
+            focus = Some((first, out.len()));
         }
     }
+    focus
 }
 
 fn concerns(row: &TodoItem, card: &CardRow) -> bool {

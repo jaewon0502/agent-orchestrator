@@ -17,6 +17,7 @@ use orch_tui::{
 use ratatui::{Terminal, backend::TestBackend};
 use serde_json::Value;
 use std::{
+    collections::BTreeMap,
     sync::{
         Arc, Mutex, MutexGuard,
         atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering::SeqCst},
@@ -56,6 +57,8 @@ pub struct Wire {
     pub hellos: AtomicUsize,
     pub level: AtomicU8,
     pub polls: AtomicUsize,
+    /// What a lookup answers from now on, in the place of the scenario's answer.
+    pub answers: Mutex<BTreeMap<String, Value>>,
 }
 
 pub struct Client {
@@ -127,7 +130,11 @@ impl EngineClient for Client {
         response
     }
     fn query(&mut self, name: &str, args: &Value) -> Result<Value, ClientError> {
-        self.mock()?.query(name, args)
+        let mut mock = self.mock()?;
+        let answers = self.wire.answers.lock().unwrap();
+        answers
+            .get(name)
+            .map_or_else(|| mock.query(name, args), |answer| Ok(answer.clone()))
     }
 }
 

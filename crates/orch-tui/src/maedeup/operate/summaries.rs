@@ -19,7 +19,7 @@ use orch_contract::{
     Snapshot, TargetRef, TodoItem, TodoKind, ids::Kind,
 };
 use ratatui::{crossterm::event::KeyCode, text::Line};
-use serde_json::{Value, json};
+use serde_json::json;
 use std::time::Instant;
 
 /// How many of them the list asks for.
@@ -27,8 +27,8 @@ const LIST: usize = 20;
 
 pub(super) fn look(page: &Page) -> Option<Look> {
     Some(match page {
-        Page::Summaries => Look::Query("briefings", json!({ "limit": LIST })),
         Page::Summary(id) => Look::Query("briefing", json!({ "briefing_id": id })),
+        _ => Look::Query("briefings", json!({ "limit": LIST })),
     })
 }
 
@@ -36,18 +36,9 @@ fn list(v: &Side) -> Option<Vec<Briefing>> {
     history::decode_briefings(v.json()?, LIST)
 }
 
-pub(super) fn rows(page: &Page, v: &Side) -> Vec<String> {
-    match page {
-        Page::Summaries => list(v).unwrap_or_default(),
-        Page::Summary(_) => Vec::new(),
-    }
-    .into_iter()
-    .map(|b| b.briefing_id)
-    .collect()
-}
-
-pub(super) fn content(v: &Side) -> Value {
-    json!({ "found": v.json(), "failed": v.failed })
+pub(super) fn rows(v: &Side) -> Vec<String> {
+    let list = list(v).unwrap_or_default().into_iter();
+    list.map(|b| b.briefing_id).collect()
 }
 
 /// The unread row of a summary, and whether anything marks the summary as unread.
@@ -210,7 +201,7 @@ fn body(v: &Side, b: &Briefing, out: &mut Lines) {
 pub(super) fn key(page: &Page, v: &Side, code: KeyCode) -> Move {
     match (page, code) {
         (_, KeyCode::Char('r')) if v.failed || v.found.is_some() => Move::Step(Step::Reload),
-        (Page::Summaries, KeyCode::Enter) => match rows(page, v).get(v.row) {
+        (Page::Summaries, KeyCode::Enter) => match rows(v).get(v.row) {
             Some(id) => Move::Open(Page::Summary(id.clone())),
             None => Move::Step(Step::Nothing),
         },

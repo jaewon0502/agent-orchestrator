@@ -191,7 +191,7 @@ pub(super) fn draw(ui: &Maedeup, outer: Rect, b: &mut Buffer) {
             span(
                 if data.stopped && ui.source == Source::Demo {
                     "Enter 재개 ".into()
-                } else if count > 0 {
+                } else if count > 0 || ui.cards_focused() {
                     format!("↑↓ {} ", ui.enter_does())
                 } else {
                     String::new()
@@ -545,7 +545,9 @@ fn decisions(ui: &Maedeup, a: Rect, b: &mut Buffer) {
         clipped(b, r, 1, risk, GOLD);
     }
     if r.height >= 3 {
-        let hint = if !ui.row_keys.is_empty() {
+        let hint = if ui.cards_focused() {
+            ""
+        } else if !ui.row_keys.is_empty() {
             ui.row_keys.as_str()
         } else if ui.board.stopped && ui.source == Source::Demo {
             "Enter 재개"
@@ -603,7 +605,8 @@ fn jobs(ui: &Maedeup, a: Rect, b: &mut Buffer, plan: Layout) {
     let visible = usize::from(plan.visible);
     let top = 1;
     let max = total.saturating_sub(visible);
-    let start = ui.job_offset.min(max);
+    let start = ui.first_card(visible);
+    let focused = ui.cards_focused();
     ui.view.set(View {
         max_scroll: u16::try_from(max).unwrap_or(u16::MAX),
         page_rows: plan.visible,
@@ -632,6 +635,12 @@ fn jobs(ui: &Maedeup, a: Rect, b: &mut Buffer, plan: Layout) {
     } else {
         a
     };
+    let keys = span(format!(" {} ", ui.card_keys), WHITE);
+    let free = usize::from(a.width).saturating_sub(40);
+    if framed && !ui.card_keys.is_empty() && keys.width() <= free {
+        let r = area(a, 1, 0, a.width - 2, 1);
+        row(b, r, 0, Line::from(keys).right_aligned());
+    }
     let w = inner.width;
     let timeline = plan.timeline_width(a.width + 2, ui.prefs);
     // Labels supplied by --agent-pid cannot contain the middle dot. Only a
@@ -715,7 +724,16 @@ fn jobs(ui: &Maedeup, a: Rect, b: &mut Buffer, plan: Layout) {
         }
         let paint =
             |b: &mut Buffer, x, width, s: &str, c| clipped(b, area(inner, x, y, width, 1), 0, s, c);
-        paint(b, 0, 7, &j.id, if j.issue { RED } else { MUTED });
+        let picked = focused && ui.card.as_ref() == Some(&j.id);
+        let color = match (picked, j.issue) {
+            (true, _) => WHITE,
+            (_, true) => RED,
+            _ => MUTED,
+        };
+        paint(b, 0, 7, &j.id, color);
+        if picked {
+            line(b, area(inner, 6, y, 1, 1), 0, "▸", WHITE);
+        }
         let color = agent_color(&j.agent);
         paint(b, 8, 3, &j.agent, color);
         paint(b, 12, title - 1, &j.title, TEXT);
