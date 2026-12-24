@@ -160,23 +160,13 @@ where
     {
         return Err(SeedError::GitFailed("git init bare canonical failed"));
     }
-    let mut tip = None;
     if req.source_kind == FolderKind::Git {
-        tip = Some(import_source(
-            req.canonical_repo,
-            req.source_repo,
-            req.default_branch,
-            req.guard,
-        )?);
-        let same = same_name_on_disk(req.canonical_repo)?;
-        if !same.is_empty() {
-            return Err(SeedError::SameNameOnDisk(same));
-        }
+        import_source(conn, req, now)?;
     }
     let initial_main = rev_parse_commit(req.canonical_repo, "refs/heads/main");
     if let Some(main) = &initial_main {
         // A commit of somebody else is not to become the start of a goal, and so a known one.
-        if tip.as_ref() != Some(main) && !main_is_known(conn, req.canonical_repo, req.repo_id)? {
+        if !main_is_known(conn, req.canonical_repo, req.repo_id)? {
             return Err(SeedError::MainMoved);
         }
         remember_main(conn, req.repo_id, &[main], now)?;
@@ -487,10 +477,10 @@ fn stage(scratch: &Path, written: &[&str]) -> Result<(), SeedError> {
     Ok(())
 }
 
-/// Two files of canonical `main` that the disk would take for one, as git found the disk to be
-/// when it made the repository: names that differ in letter case, or in their Unicode form. No
+/// Two files of `commit` that the disk would take for one, as git found the disk to be when it
+/// made the canonical repository: names that differ in letter case, or in their Unicode form. No
 /// work folder can hold both. Empty when there are none.
-fn same_name_on_disk(canonical: &Path) -> Result<Vec<String>, SeedError> {
+fn same_name_on_disk(canonical: &Path, commit: &str) -> Result<Vec<String>, SeedError> {
     let set = |key| {
         let args = ["config", "--type=bool", "--get", key];
         run_git(canonical, true, PLUMBING, &args).is_some_and(|out| out == b"true\n")
@@ -499,9 +489,9 @@ fn same_name_on_disk(canonical: &Path) -> Result<Vec<String>, SeedError> {
     if !case && !form {
         return Ok(Vec::new());
     }
-    let args = ["ls-tree", "-r", "-z", "--name-only", "refs/heads/main"];
+    let args = ["ls-tree", "-r", "-z", "--name-only", commit];
     let out = run_git(canonical, true, git::STATUS, &args)
-        .ok_or(SeedError::GitFailed("listing canonical main failed"))?;
+        .ok_or(SeedError::GitFailed("listing the source files failed"))?;
     let mut seen: HashMap<String, &str> = HashMap::new();
     // A name that is not UTF-8 cannot be on such a disk at all.
     for path in out
@@ -697,75 +687,72 @@ fn build_repo_profile_row(req: &SeedRequest<'_>, now: f64) -> Result<RepoProfile
     })
 }
 
-/// Bring `branch` of the person's repository into the canonical `main`: `main` starts there, or
-/// moves on to it while it holds nothing of its own.
+/// Bring the default branch of the person's repository into canonical `main`: `main` starts there,
+/// or moves on to it while it holds nothing of its own. It moves only once the commit has been
+/// checked and recorded: the person may still rewrite one that is refused, and another goal's
+/// merges stop on a `main` that is not recorded.
 ///
 /// # Errors
-/// When the folder no longer passes the Screen 0 checks, the branch cannot be fetched, or the
-/// two have diverged.
-///
-/// Returns the tip of the branch.
-pub(crate) fn import_source(
-    canonical: &Path,
-    source: &Path,
-    branch: &str,
-    guard: &FolderGuard,
-) -> Result<String, SeedError> {
-    fetch_source(canonical, source, branch, guard, &[])?;
-    let source_sha = rev_parse_commit(canonical, "FETCH_HEAD")
+/// When the folder no longer passes the Screen 0 checks, the branch cannot be fetched, the two
+/// have diverged, or the disk would take two of its files for one.
+fn import_source(conn: &mut Connection, req: &SeedRequest<'_>, now: f64) -> Result<(), SeedError> {
+    let canonical = req.canonical_repo;
+    fetch_source(
+        canonical,
+        req.source_repo,
+        req.default_branch,
+        req.guard,
+        &[],
+    )?;
+    let tip = rev_parse_commit(canonical, "FETCH_HEAD")
         .ok_or(SeedError::GitFailed("fetched source commit missing"))?;
-    match rev_parse_commit(canonical, "refs/heads/main") {
-        None => {
-            if run_git(
-                canonical,
-                false,
-                PLUMBING,
-                &[
-                    "update-ref",
-                    "--no-deref",
-                    "refs/heads/main",
-                    &source_sha,
-                    ZERO_OID,
-                ],
-            )
-            .is_none()
-            {
-                return Err(SeedError::GitFailed(
-                    "initialize canonical main from source failed",
-                ));
-            }
+    let main = rev_parse_commit(canonical, "refs/heads/main");
+    let known = main_is_known(conn, canonical, req.repo_id)?;
+    let own_work = match &main {
+        Some(main) if *main != tip && !is_ancestor(canonical, main, &tip)? => Some(main),
+        _ => None,
+    };
+    if let Some(main) = own_work {
+        if !known {
+            return Err(SeedError::MainMoved);
         }
-        Some(existing_main) if existing_main == source_sha => {}
-        Some(existing_main) => {
-            if is_ancestor(canonical, &source_sha, &existing_main)? {
-                // Canonical already includes source (e.g. retrying after an earlier Seed commit).
-            } else if is_ancestor(canonical, &existing_main, &source_sha)? {
-                if run_git(
-                    canonical,
-                    false,
-                    PLUMBING,
-                    &[
-                        "update-ref",
-                        "--no-deref",
-                        "refs/heads/main",
-                        &source_sha,
-                        &existing_main,
-                    ],
-                )
-                .is_none()
-                {
-                    return Err(SeedError::GitFailed(
-                        "fast-forward canonical main from source failed",
-                    ));
-                }
-            } else {
-                return Err(SeedError::GitFailed(
-                    "source default branch diverged from canonical main",
-                ));
-            }
+        // Canonical already includes source (e.g. retrying after an earlier Seed commit).
+        if !is_ancestor(canonical, &tip, main)? {
+            return Err(SeedError::GitFailed(
+                "source default branch diverged from canonical main",
+            ));
         }
     }
-    Ok(source_sha)
+    let same = same_name_on_disk(canonical, own_work.unwrap_or(&tip))?;
+    if !same.is_empty() {
+        return Err(SeedError::SameNameOnDisk(same));
+    }
+    if own_work.is_some() {
+        return Ok(());
+    }
+    // Where it is now stays known too, in case it does not move after all.
+    let commits: Vec<&String> = main.iter().filter(|_| known).chain([&tip]).collect();
+    remember_main(conn, req.repo_id, &commits, now)?;
+    if main.as_ref() != Some(&tip)
+        && run_git(
+            canonical,
+            false,
+            PLUMBING,
+            &[
+                "update-ref",
+                "--no-deref",
+                "refs/heads/main",
+                &tip,
+                main.as_deref().unwrap_or(ZERO_OID),
+            ],
+        )
+        .is_none()
+    {
+        return Err(SeedError::GitFailed(
+            "moving canonical main to the source commit failed",
+        ));
+    }
+    Ok(())
 }
 
 /// The commit a goal is planned from: the tip of `branch` in the person's repository, or the
@@ -775,7 +762,7 @@ pub(crate) fn import_source(
 /// collects none by itself here (`gc.auto=0`), and the next planning call brings them again.
 ///
 /// # Errors
-/// As [`import_source`], but two that have diverged are no failure here.
+/// When the folder no longer passes the Screen 0 checks or the branch cannot be fetched.
 pub(crate) fn planning_commit(
     canonical: &Path,
     source: &Path,
@@ -1342,6 +1329,73 @@ mod tests {
             commit_name(&source, "other.md");
             prepare_seed(&mut conn, &req, NOW, |_| Ok(true)).unwrap();
         }
+    }
+
+    /// The person may rewrite the commit instead of adding one, and the merges of another goal
+    /// go by the main they know.
+    #[test]
+    fn canonical_main_stays_until_the_persons_commit_is_checked_and_recorded() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = git_source(tmp.path());
+        let canonical = tmp.path().join("canonical.git");
+        fs::create_dir_all(&canonical).unwrap();
+        for args in [
+            &["init", "--bare", "-q", "-b", "main"][..],
+            &["config", "core.ignoreCase", "true"],
+        ] {
+            assert!(run_git(&canonical, false, PLUMBING, args).is_some());
+        }
+        let (_db_dir, mut conn) = setup_db(&source, &canonical);
+        let bp = scenario_blueprint();
+        let req = git_request(&source, &canonical, &bp);
+        let first = prepare_seed(&mut conn, &req, NOW, |_| Ok(true)).unwrap();
+        let main = || rev_parse_commit(&canonical, "refs/heads/main");
+        let unmoved = |conn: &Connection| {
+            assert_eq!(main().as_ref(), Some(&first.seed_sha));
+            assert!(main_is_known(conn, &canonical, "R1").unwrap());
+        };
+
+        // The goal lands, and the person goes on from there.
+        let landed = ["fetch", "-q", canonical.to_str().unwrap(), "main"];
+        assert!(run_git(&source, false, WHOLE_REPO, &landed).is_some());
+        let taken = ["merge", "-q", "--ff-only", "FETCH_HEAD"];
+        assert!(run_git(&source, false, WHOLE_REPO, &taken).is_some());
+        for name in ["README.md", "Readme.md"] {
+            commit_name(&source, name);
+        }
+        assert!(matches!(
+            prepare_seed(&mut conn, &req, NOW, |_| Ok(true)),
+            Err(SeedError::SameNameOnDisk(_))
+        ));
+        unmoved(&conn);
+
+        let gone = ["rm", "-q", "--cached", "--", "Readme.md"];
+        assert!(run_git(&source, false, PLUMBING, &gone).is_some());
+        let dev = Opts {
+            limits: WHOLE_REPO,
+            read_only: false,
+            config: &["user.name=dev", "user.email=dev@local"],
+            env: &[],
+        };
+        let amend = ["commit", "-q", "--amend", "--allow-empty", "-m", "one file"];
+        assert!(git::run(&source, &amend, dev).is_some());
+
+        conn.execute_batch(
+            "CREATE TEMP TRIGGER stop BEFORE INSERT ON main.kv \
+             BEGIN SELECT RAISE(ABORT, 'stopped'); END;",
+        )
+        .unwrap();
+        assert!(matches!(
+            prepare_seed(&mut conn, &req, NOW, |_| Ok(true)),
+            Err(SeedError::Store(_))
+        ));
+        conn.execute_batch("DROP TRIGGER temp.stop").unwrap();
+        unmoved(&conn);
+
+        prepare_seed(&mut conn, &req, NOW, |_| Ok(true)).unwrap();
+        let tip = rev_parse_commit(&source, "HEAD").unwrap();
+        assert!(is_ancestor(&canonical, &tip, &main().unwrap()).unwrap());
+        assert!(main_is_known(&conn, &canonical, "R1").unwrap());
     }
 
     /// A worker can reach the canonical repository, and nobody checked what it puts on main.

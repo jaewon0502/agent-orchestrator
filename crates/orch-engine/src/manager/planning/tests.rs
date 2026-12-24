@@ -481,8 +481,11 @@ fn second_goal(change: impl FnOnce(&Room, &Path) -> Test) -> Test<Vec<String>> {
     git(&source, &["add", "notes.py"]);
     git(&source, &["commit", "-q", "-m", "Start"]);
     let canonical = crate::manager::runtime::registered(&room.paths, &room.db, "R1")?;
-    seed::import_source(&canonical.path, &source, "trunk", &FolderGuard::default())
-        .map_err(|e| format!("{e:?}"))?;
+    let from = source.to_str().ok_or("path")?;
+    git(
+        &canonical.path,
+        &["fetch", "-q", from, "trunk:refs/heads/main"],
+    );
     change(&room, &canonical.path)?;
     fs::write(source.join("later.py"), "LATER = []\n")?;
     git(&source, &["add", "later.py"]);
