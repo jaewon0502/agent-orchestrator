@@ -926,6 +926,12 @@ fn cards(v: &View, out: &mut Lines) {
         });
         text.push_str(&format!(" · {}", next.text(l)));
         out.push(Line::from(span(text, color)));
+        // The kind says what sort of hold it is, the stored words say what happened.
+        if card.state == CardState::Held
+            && let Some(reason) = &card.hold_reason
+        {
+            block(l, reason, out);
+        }
     }
 }
 
