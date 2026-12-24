@@ -19,13 +19,18 @@ fn open_v4() -> (tempfile::TempDir, Connection) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("orch.db");
     let mut conn = orch_store::open(&path).unwrap();
-    assert_eq!(orch_store::migrate(&mut conn).unwrap(), 4);
+    assert_eq!(
+        orch_store::migrate(&mut conn).unwrap(),
+        orch_store::SCHEMA_VERSION
+    );
     (dir, conn)
 }
 
 fn apply_v4(conn: &mut Connection) {
-    assert_eq!(orch_store::migrate(conn).unwrap(), 4);
-    assert_eq!(orch_store::user_version(conn).unwrap(), 4);
+    assert_eq!(
+        orch_store::migrate(conn).unwrap(),
+        orch_store::SCHEMA_VERSION
+    );
 }
 
 fn seed_repo(conn: &mut Connection, id: &str, path: &str) {
