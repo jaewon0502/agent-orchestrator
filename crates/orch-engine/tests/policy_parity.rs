@@ -91,6 +91,12 @@ const WHY: &[(&str, &str)] = &[
          onboarding's 20% reserve where the reference's holds 0; a file without the key \
          still reads 0",
     ),
+    (
+        "GA-8",
+        "DESIGN.md §7.4 (owner decision 2026-12-24): policy.toml takes [memory] max_workers, \
+         \"auto\" or 1 to 64, the one place a person sets how many workers run at once; the v4 \
+         reference refuses it as a concurrency key, as both still refuse any other such key",
+    ),
 ];
 
 /// A routes.toml of the driver's good alias for every role, `test` with a Codex offering
@@ -525,7 +531,8 @@ fn type_name(t: Type) -> String {
         Type::Bool => "bool",
         Type::Int => "int",
         Type::Float => "float",
-        Type::Str => "str",
+        // No reference key takes one: its sentence is the string's.
+        Type::Str | Type::IntOrAuto => "str",
         Type::List => "list",
         Type::Table => "dict",
     };
@@ -533,7 +540,7 @@ fn type_name(t: Type) -> String {
 }
 
 /// The reference's sentence for a problem.
-/// The sections and keys of `policy.toml` that only v5 has (GA-7).
+/// The sections and keys of `policy.toml` that only v5 has (GA-7, GA-8).
 const V5_POLICY_NAMES: &[&str] = &[
     "approval",
     "run",
@@ -551,6 +558,7 @@ const V5_POLICY_NAMES: &[&str] = &[
     "api_use_when",
     "parser",
     "skills",
+    "max_workers",
 ];
 
 fn ko(p: &Problem) -> String {
@@ -573,7 +581,7 @@ fn ko(p: &Problem) -> String {
         ProblemKind::Secret { kind } => {
             format!("비밀값처럼 보이는 값({kind})이 있습니다. 비밀값은 키체인에 넣으세요")
         }
-        // The reference does not list the v5 policy keys (GA-7).
+        // The reference does not list the v5 policy keys (GA-7, GA-8).
         ProblemKind::UnknownKey { allowed } => format!(
             "모르는 키입니다. 쓸 수 있는 키: {}",
             allowed
@@ -760,6 +768,13 @@ fn sorted(mut v: Vec<String>) -> Vec<String> {
     v
 }
 
+/// Sentences but for those about the one place of the worker limit, which the reference
+/// refuses whatever it holds and the engine reads (GA-8).
+fn but_the_worker_limit(mut v: Vec<String>) -> Vec<String> {
+    v.retain(|line| !line.starts_with("policy.toml memory.max_workers: "));
+    v
+}
+
 fn check(text: &str) -> (Option<Policy>, Vec<Problem>) {
     let mut problems = Vec::new();
     let policy = sc::read_toml(sc::POLICY, text, &mut problems)
@@ -884,8 +899,9 @@ fn policy_files_match_the_reference() {
     for c in all {
         let text = s(&c["text"]);
         let (policy, problems) = check(text);
-        let want = sorted(strings(&c["errors"]));
-        assert_eq!(sorted(problems.iter().map(ko).collect()), want, "{text}");
+        let want = sorted(but_the_worker_limit(strings(&c["errors"])));
+        let got = sorted(but_the_worker_limit(problems.iter().map(ko).collect()));
+        assert_eq!(got, want, "{text}");
         let policy = policy.expect("the driver writes TOML both read");
         assert_eq!(policy_json(&policy), c["policy"], "{text}");
         seen.extend(problems.iter().map(|p| p.kind.code()));
@@ -1148,15 +1164,24 @@ fn bundles_match_the_reference() {
                     .map(|e| without_syntax_message(e))
                     .collect();
                 assert_eq!(
-                    sorted(problems.iter().map(ko).collect()),
-                    sorted(want),
+                    sorted(but_the_worker_limit(problems.iter().map(ko).collect())),
+                    sorted(but_the_worker_limit(want)),
                     "{case}"
                 );
                 assert!(c["config"].is_null(), "{case}");
                 seen.extend(problems.iter().map(|p| p.kind.code()));
             }
             Ok(config) => {
-                assert_eq!(c["errors"], json!([]), "{case}");
+                let errors = strings(&c["errors"]);
+                assert_eq!(
+                    but_the_worker_limit(errors.clone()),
+                    Vec::<String>::new(),
+                    "{case}"
+                );
+                // Refused by the reference for the worker limit alone: it has no config.
+                if !errors.is_empty() {
+                    continue;
+                }
                 assert_eq!(config_json(&config), c["config"], "{case}");
                 // Sorted files, so the pairs and roles come in the reference's order too.
                 let problems = ct::apply_problems(&config);

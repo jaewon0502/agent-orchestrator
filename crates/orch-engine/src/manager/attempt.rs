@@ -167,8 +167,9 @@ impl Engine<'_> {
             if expected.is_some_and(|id| id != o.id) {
                 return Ok(Scheduled::Idle);
             }
-            let peak = crate::admission::prior_peak(&o.harness, card.spec.kind, None, None);
-            if !self.may_start_worker(peak)? {
+            let peak = super::peaks::expected(self.conn, &o.harness, card.spec.kind)?;
+            let alone = super::peaks::alone(peak, &o.harness, card.spec.kind);
+            if !self.may_start_worker(peak, alone)? {
                 break;
             }
             match self.attempt(index, &cards, &o, effort.as_deref(), &mut bind)? {

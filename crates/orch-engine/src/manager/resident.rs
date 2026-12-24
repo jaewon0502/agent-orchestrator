@@ -21,8 +21,8 @@ use super::planning::{self, Planner, Planning};
 use super::ports::{Clock, LiveJudge, Pump, WorkResult, WorkerFailure};
 use super::proofs::Proofs;
 use super::runtime::{self, PhaseContext, ReviewMode, Turn};
-use super::{backpressure, holds, rules, stall};
-use crate::admission::{MacPoint, Mode, Reservation, ShedCandidate, pick_victim, prior_peak};
+use super::{backpressure, holds, peaks, rules, stall};
+use crate::admission::{MacPoint, Mode, Reservation, ShedCandidate, pick_victim};
 use crate::criteria::DoneCriterion;
 use crate::gitops::Canonical;
 use crate::human::handler::{Board, Desk, Ticket};
@@ -111,7 +111,10 @@ pub enum Step {
 struct Running {
     claim: Arc<Claim>,
     config: Config,
+    /// What admission set aside for it.
     peak: i64,
+    /// The most it was measured to take so far; 0 before the first measurement.
+    seen: i64,
 }
 
 // Only a collectable pre-dispatch baseline can be shared by waiting
@@ -1142,6 +1145,11 @@ impl<'a, P: Pool> Resident<'a, P> {
     // but its card is ready again and the attempt does not count.
     fn sample(&mut self, now: f64) -> Result<()> {
         let measured: BTreeMap<_, _> = self.pool.measurements().into_iter().collect();
+        for (id, bytes) in &measured {
+            if let Some(running) = self.running.get_mut(id) {
+                running.seen = running.seen.max(*bytes);
+            }
+        }
         let reservations = self
             .running
             .iter()
@@ -1282,7 +1290,18 @@ impl<'a, P: Pool> Resident<'a, P> {
                 first_error.get_or_insert(Error::Invalid("worker completion identity mismatch"));
                 continue;
             }
-            match self.finish(&running, done.result) {
+            let ran_out = done.result.ran_out() && !running.claim.stop_requested();
+            let mut finished = self.finish(&running, done.result);
+            if finished.is_ok() && ran_out && running.seen > 0 {
+                finished = peaks::record(
+                    &mut self.conn,
+                    &job.offering.harness,
+                    job.card.spec.kind,
+                    running.seen,
+                    self.clock.now(),
+                );
+            }
+            match finished {
                 Ok(()) => changed = true,
                 Err(e) => {
                     first_error.get_or_insert(e);
@@ -1320,7 +1339,7 @@ impl<'a, P: Pool> Resident<'a, P> {
                 .pop()
                 .ok_or(Error::Invalid("missing saved worker attempt"))?;
             let config = applied::routes(&self.conn, kind_str(card.spec.kind))?;
-            self.places.set_mode(config.mode);
+            self.places.follow(&config);
             runtime::validate_environment(&self.conn, &self.git, card, &config)?;
             let mut answering = self.humans.as_ref().map(|h| Answering {
                 desk: &h.desk,
@@ -1560,6 +1579,28 @@ impl<'a, P: Pool> Resident<'a, P> {
                 continue;
             }
             let mut config = applied::routes(&self.conn, kind_str(card.spec.kind))?;
+            // The policy's memory mode and number of workers reach the shed controller even
+            // while this card waits: the next step's measurement uses them.
+            self.places.follow(&config);
+            // As many run as the person set (§7.4): no other card starts before one ends, so
+            // none of the checks below is worth its time. [`stall`] tells why they wait.
+            if self.places.full(self.running.len()) {
+                // The one thing a refused admission would have done: free the disk that the
+                // workers still running need.
+                if self.places.low_disk() {
+                    step_engine(
+                        &mut self.conn,
+                        &self.repo,
+                        &self.git,
+                        &self.worktrees,
+                        Some(&config),
+                        &self.cards,
+                        self.clock,
+                    )
+                    .sweep_kept_worktrees(true)?;
+                }
+                return Ok(false);
+            }
             config
                 .workers
                 .retain(|o| !self.binding_retry.contains_key(&o.id));
@@ -1609,9 +1650,6 @@ impl<'a, P: Pool> Resident<'a, P> {
                     return Ok(false);
                 }
             }
-            // The policy's memory mode reaches the shed controller even while this card
-            // waits: the next step's measurement uses it.
-            self.places.set_mode(config.mode);
             // Only a card that its claim would take to admission pays for the integrity
             // check and the measurement, which otherwise took most of a step whose Ready
             // cards wait on a busy lineage. The claim asks the same questions again after
@@ -1703,11 +1741,12 @@ impl<'a, P: Pool> Resident<'a, P> {
             let claim = Arc::new(claim);
             let job = claim.work();
             let id = job.attempt_id.to_owned();
-            let peak = prior_peak(&job.offering.harness, card.spec.kind, None, None);
+            let peak = peaks::expected(&self.conn, &job.offering.harness, card.spec.kind)?;
             let running = Running {
                 claim,
                 config,
                 peak,
+                seen: 0,
             };
             self.places.gate.record_admit(&id, self.clock.now());
             let seat = bound.ok_or(Error::Invalid("claim has no worker binding"))?;

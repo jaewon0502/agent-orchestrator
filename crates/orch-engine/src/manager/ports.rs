@@ -92,6 +92,19 @@ pub enum WorkResult {
     Stopped { tree: Option<String> },
 }
 
+impl WorkResult {
+    /// Whether the worker came to its own end, rather than being stopped or cut short by its
+    /// time limit, its CLI, its login or the machine. A turn past its deadline or its output
+    /// cap is a [`Self::Failed`] like one whose CLI failed, so none of those counts.
+    pub(super) fn ran_out(&self) -> bool {
+        match self {
+            Self::Collected(turn) => !turn.stopped,
+            Self::Succeeded { .. } | Self::Blocked { .. } => true,
+            Self::Failed(_) | Self::Infra(_) | Self::Stopped { .. } => false,
+        }
+    }
+}
+
 pub trait Worker {
     /// The manager-owned directory for retained CLI attempts, if any.
     fn worktree_root(&self) -> Option<&std::path::Path> {

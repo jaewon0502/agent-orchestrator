@@ -27,6 +27,7 @@ pub mod live;
 pub mod local;
 mod merging;
 mod nonexec;
+mod peaks;
 pub mod pinned;
 pub mod places;
 pub mod planning;
