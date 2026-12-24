@@ -4,7 +4,7 @@
 //! again whenever the goal changes or a menu opens, so a choice names what is true now.
 use super::{
     P, T,
-    draw::{label, labelled, list},
+    draw::{label, labelled, list, one_line},
     evidence,
     page::{Focus, Lines, Look, Module, Request, Step, View},
 };
@@ -764,9 +764,7 @@ fn outputs(l: Locale, b: &Briefing, out: &mut Lines) {
                 let mut text = plain(&c.run.display);
                 for part in [&c.example_stdin, &c.expect].into_iter().flatten() {
                     text.push_str(" · ");
-                    // Without its line breaks two lines would read as one word.
-                    let lines: Vec<_> = part.lines().map(plain).collect();
-                    text.push_str(&lines.join(" ⏎ "));
+                    text.push_str(&one_line(part));
                 }
                 text
             }

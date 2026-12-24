@@ -88,6 +88,12 @@ pub(super) fn list(items: impl IntoIterator<Item = String>, none: &str) -> Strin
     }
 }
 
+/// `text` on one line. Without its line breaks two lines would read as one word.
+pub(super) fn one_line(text: &str) -> String {
+    let lines: Vec<_> = text.lines().map(plain).collect();
+    lines.join(" ⏎ ")
+}
+
 pub(super) fn violations(locale: Locale, rows: &[Violation], out: &mut Vec<Line<'static>>) {
     if rows.is_empty() {
         return;

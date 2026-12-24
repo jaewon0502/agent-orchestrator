@@ -2,7 +2,7 @@
 //! and what the newest version changed is marked.
 use super::{
     Operate, P, T,
-    draw::{block, labelled, list, violations},
+    draw::{block, labelled, list, one_line, violations},
     estimate,
 };
 use crate::maedeup::{
@@ -426,6 +426,18 @@ impl Operate {
                 span(format!("{mark}{}  ", m.milestone.as_str()), GEMINI),
                 span(labelled(l, &m.goal), TEXT),
             ]));
+            // The program runs these on this computer, so what a person confirms is the command.
+            let proofs = &bp.contracts.verification.proofs;
+            let steps = m.proofs.iter();
+            for p in steps.filter_map(|id| proofs.iter().find(|p| p.proof_id == *id)) {
+                let mut text = format!("    {}", p.kind.as_str());
+                let command = p.command.as_ref().map(|c| &c.display);
+                for part in [command, p.stdin.as_ref()].into_iter().flatten() {
+                    text.push_str(" · ");
+                    text.push_str(&one_line(part));
+                }
+                out.push(Line::from(span(text, MUTED)));
+            }
         }
     }
 }

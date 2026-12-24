@@ -224,6 +224,29 @@ fn discarding_a_goal_takes_a_second_enter() {
     assert_eq!(r.kinds(), [ActionKind::Phase0Cancel]);
 }
 
+/// The program runs each proof command on the person's computer, so they see it before they
+/// confirm the design, with what it reads.
+#[test]
+fn a_design_shows_the_exact_command_of_each_proof() {
+    let mut data = scenario("s1_ml");
+    let bp = &mut data["script"][0]["event"]["session"]["blueprint"];
+    let proofs = &mut bp["contracts"]["verification"]["proofs"];
+    let command = proofs[0]["command"]["display"].as_str().unwrap().to_owned();
+    proofs[0]["stdin"] = json!("first\nsecond\n");
+    let mut r = Rig::start(&data, 7.0, OPERATE);
+    assert_eq!(r.phase(), GoalPhase::Blueprint);
+    r.size = (110, 90);
+    let shown = r.draw();
+    let at = |text: &str| {
+        shown
+            .find(text)
+            .unwrap_or_else(|| panic!("{text}:\n{shown}"))
+    };
+    let (m3, metric) = (at("M3  "), at(&format!("{command} · first ⏎ second")));
+    assert!(m3 < metric, "under its milestone:\n{shown}");
+    assert_eq!(shown.matches(command.as_str()).count(), 2, "{shown}");
+}
+
 fn asks_to_confirm() -> Value {
     let mut data = scenario("s1_web");
     let modal = scenario("s3_arena");
