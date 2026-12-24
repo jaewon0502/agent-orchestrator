@@ -1596,12 +1596,12 @@ fn s1_auto_hold_stops_the_countdown_and_leaves_the_confirm_to_the_person() {
     };
     assert_ne!(
         act_ok(&mut mock, "other", ActionKind::BlueprintHold, hold("G2")),
-        ActionStatus::Accepted
+        ActionStatus::Done
     );
     assert_eq!(left(&mock), Some(15.0), "still counting");
     assert_eq!(
         act_ok(&mut mock, "hold", ActionKind::BlueprintHold, hold("G1")),
-        ActionStatus::Accepted
+        ActionStatus::Done
     );
     assert_eq!(left(&mock), None);
     mock.advance(60.0).unwrap();
