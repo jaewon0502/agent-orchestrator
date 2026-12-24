@@ -4453,13 +4453,17 @@ fn query_diff(
             if !repo_path.exists() {
                 return Err(WireError::new(ErrorCode::NotFound));
             }
+            // An undone merge is no longer the card's change, and its revert never was (§26.4).
             let merge_pair: Option<(String, String)> = {
                 let mut stmt = ro
                     .prepare(
                         "SELECT expected_old_sha, candidate_sha \
-                         FROM merges \
+                         FROM merges m \
                          WHERE card_id = ?1 \
                            AND status IN ('merged', 'committing') \
+                           AND revert_of IS NULL \
+                           AND NOT EXISTS (SELECT 1 FROM merges r \
+                                           WHERE r.revert_of = m.id AND r.status = 'merged') \
                            AND expected_old_sha IS NOT NULL AND expected_old_sha != '' \
                            AND candidate_sha IS NOT NULL AND candidate_sha != '' \
                          ORDER BY CASE WHEN status = 'merged' THEN 0 ELSE 1 END ASC, \
