@@ -912,8 +912,10 @@ fn cards(v: &View, out: &mut Lines) {
             if card.state == CardState::Running {
                 text.push_str(&format!(" · {}", doing(line.verb).text(l)));
             }
-            if let Some(stage) = &line.stage {
-                text.push_str(&format!(" · {}", notice(l, stage)));
+            // The stage of a check, a review or a merge can be the state in the same words.
+            let stage = line.stage.as_ref().map(|stage| notice(l, stage));
+            if let Some(stage) = stage.filter(|stage| stage != state.text(l)) {
+                text.push_str(&format!(" · {stage}"));
             }
         } else if card.state == CardState::Running {
             text.push_str(&format!(" · {}", T::NotGiven.text(l)));

@@ -278,6 +278,30 @@ fn each_card_says_its_state_its_reason_and_who_acts() {
 }
 
 #[test]
+fn a_stage_that_says_the_state_again_is_shown_once() {
+    let mut data = scenario("home_running");
+    mutate(&mut data["snapshot"], &mut |map| {
+        if map.get("state") == Some(&json!("checking")) && map.contains_key("lineage_id") {
+            let stage = json!({"key": "stage.checking", "args": {}});
+            map.insert(
+                "activity".into(),
+                json!({"at": 1.0, "verb": "checking", "object": null, "stage": stage,
+                    "idle_s": 0, "tool_calls": 0}),
+            );
+        }
+    });
+    let mut r = Rig::start(&data, 0.0);
+    r.size = (200, 80);
+    let (shown, s) = (r.draw(), r.state());
+    let goal = r.screen.open_goal().map(str::to_owned);
+    let card = s.cards.iter().find(|c| {
+        Some(c.goal_id.as_str()) == goal.as_deref() && c.state == orch_contract::CardState::Checking
+    });
+    let line = line(&shown, &card.expect("a card being checked").card_id);
+    assert_eq!(line.matches(ko(T::CardChecking)).count(), 1, "{line}");
+}
+
+#[test]
 fn a_reason_that_is_not_given_is_not_guessed() {
     let mut data = scenario("home_running");
     mutate(&mut data, &mut |map| {
