@@ -187,22 +187,12 @@ impl EngineFacts {
     }
 }
 
-/// `[ui] locale` as a screen shows it: `auto` is Korean when `lang` names Korean (`ko`,
-/// `ko_KR.UTF-8`) and English otherwise, unknown included (§32.2, U3).
+/// `[ui] locale` as a screen shows it: `auto` is the system's language (§32.2, U3).
 pub(crate) fn locale_of(setting: LocaleSetting, lang: Option<&str>) -> Locale {
     match setting {
         LocaleSetting::Ko => Locale::Ko,
         LocaleSetting::En => Locale::En,
-        LocaleSetting::Auto => {
-            let language = lang
-                .and_then(|l| l.split(['_', '-', '.', '@']).next())
-                .unwrap_or_default();
-            if language.eq_ignore_ascii_case("ko") {
-                Locale::Ko
-            } else {
-                Locale::En
-            }
-        }
+        LocaleSetting::Auto => Locale::of_system(lang),
     }
 }
 

@@ -14,7 +14,7 @@ use orch_engine::platform::secrets::{self, NotKept, Secrets};
 use orch_engine::platform::{System, setup_file};
 
 use crate::entry::{Place, at_terminal, refuse, request_id, tell, under_agent};
-use crate::light::{DEFAULT_LOCALE as L, Msg, Reply, line};
+use crate::light::{Msg, Reply, line, locale};
 
 pub(crate) fn add(place: &Place, kind: &str) -> Reply {
     if !at_terminal() {
@@ -37,7 +37,7 @@ pub(crate) fn add(place: &Place, kind: &str) -> Reply {
         let now = runtime::WallClock.now();
         return match store.ask(kind) {
             Ok(()) if setup_file::record_credential(&place.paths, kind, now).is_ok() => {
-                Reply::out(0, line(L, Msg::CredStored, &named))
+                Reply::out(0, line(locale(), Msg::CredStored, &named))
             }
             Err(NotKept::TooLong) => {
                 // Without the note only the date of a value that is gone stays behind.
@@ -70,7 +70,7 @@ pub(crate) fn add(place: &Place, kind: &str) -> Reply {
         Some(LoginState::Missing) => return refuse(Msg::CredNoLogin, &[("harness", kind)]),
         _ => Msg::CredUnchecked,
     };
-    Reply::out(0, line(L, msg, &[("harness", kind)]))
+    Reply::out(0, line(locale(), msg, &[("harness", kind)]))
 }
 
 /// What a person should know before giving the value: no route uses an API key yet (§4.5), and
