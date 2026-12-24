@@ -260,6 +260,16 @@ impl Operate {
         }
     }
 
+    /// Show this page in the place of the open one. Esc leads back to the same row below.
+    pub(super) fn turn_over(&mut self, page: Page, now: Instant) {
+        let Some(old) = self.over.pop() else { return };
+        self.stop_watching(&old.page);
+        self.open_over(page.clone(), now);
+        if let Some(new) = self.over.last_mut() {
+            *new = Over { page, ..old };
+        }
+    }
+
     /// Close them without going back to a row of the page below.
     pub(super) fn close_all_over(&mut self) {
         self.over.clear();
@@ -283,10 +293,7 @@ impl Operate {
         match over.page.key(&self.side(s), code) {
             Move::Step(step) => self.run_step(step, now),
             Move::Open(page) => self.open_over(page, now),
-            Move::Turn(page) => {
-                self.close_over(now);
-                self.open_over(page, now);
-            }
+            Move::Turn(page) => self.turn_over(page, now),
             Move::Change(page) => {
                 if let Some(over) = self.over.last_mut() {
                     over.page = page;

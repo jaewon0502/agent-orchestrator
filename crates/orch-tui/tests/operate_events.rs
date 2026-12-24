@@ -127,6 +127,64 @@ fn the_log_of_an_ended_attempt_opens_at_its_end() {
     assert!(picked(&mut r).contains("exit 1"));
 }
 
+/// Read the page before the last one of the open log, then go back.
+fn read_on(r: &mut Rig, attempt: &Value) {
+    let page = |r: &Rig, page: i64, line: &str| {
+        let mut log = page_of_log(page, line);
+        log["attempt_id"] = attempt.clone();
+        answer(r, "raw_log", log);
+    };
+    page(r, 0, "first page");
+    r.until_shown("first page");
+    page(r, 1, "last page");
+    r.until_shown("last page");
+    page(r, 0, "first page");
+    r.press(KeyCode::Left);
+    r.until_shown("first page");
+    r.press(KeyCode::Esc);
+}
+
+/// Reading on in a log changes nothing about the row that it was opened from.
+#[test]
+fn a_turned_page_of_a_log_leads_back_to_its_row() {
+    let mut more = log();
+    let rows = more["rows"].as_array_mut().unwrap();
+    for n in 9..12 {
+        rows.push(row(n, "merged", &json!([]), &format!("merge {n}")));
+    }
+    let mut r = events(more);
+    answer(&r, "raw_log", page_of_log(0, "first page"));
+    r.key('e');
+    r.until_shown("merge 11");
+    (0..3).for_each(|_| r.press(KeyCode::Up));
+    r.settle();
+    assert!(picked(&mut r).contains("exit 1"));
+    r.enter();
+    read_on(&mut r, &json!("A12"));
+    r.until_shown("merge 11");
+    assert!(picked(&mut r).contains("exit 1"), "{}", r.draw());
+
+    // The answers of a held card are such rows too.
+    let mut r = Rig::load("hold_blocked", 16.0);
+    let attempts = &scenario("hold_blocked")["queries"]["diagnosis"]["attempts"];
+    let attempt = &attempts.as_array().unwrap().last().unwrap()["attempt_id"];
+    let mut first = page_of_log(0, "first page");
+    first["attempt_id"] = attempt.clone();
+    answer(&r, "raw_log", first);
+    r.enter();
+    r.until_shown(ko(T::Tries));
+    r.settle();
+    let before = picked(&mut r);
+    (0..3).for_each(|_| r.press(KeyCode::Down));
+    r.settle();
+    let chosen = picked(&mut r);
+    assert_ne!(chosen, before);
+    r.key('r');
+    read_on(&mut r, attempt);
+    r.until_shown(ko(T::Tries));
+    assert_eq!(picked(&mut r), chosen);
+}
+
 #[test]
 fn left_reads_older_events_and_right_comes_back() {
     let mut r = events(log());

@@ -251,8 +251,7 @@ impl Operate {
         if let Some(Page::Events(part)) = self.over.last().map(|over| &over.page) {
             let goal = part.goal.clone();
             let before = Vec::new();
-            self.close_over(now);
-            self.open_over(Page::Events(Part { goal, before }), now);
+            self.turn_over(Page::Events(Part { goal, before }), now);
         }
     }
 
