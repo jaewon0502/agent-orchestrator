@@ -1075,7 +1075,11 @@ impl<'a, P: Pool> Resident<'a, P> {
             humans.facts.restarted_goals.clear();
         }
         let now = self.clock.now();
-        humans.facts.places = self.places.row(now).cloned().into_iter().collect();
+        // No event carries a changed row: the screens read everything anew, and drop the
+        // confirmation a person may be reading. The row waits for the answer.
+        if !humans.desk.board().confirming(now) {
+            humans.facts.places = self.places.row(now).cloned().into_iter().collect();
+        }
         // A feed that cannot be read now is brought up to date after the next step.
         let _ = humans.desk.board().publish(&self.conn, &humans.facts, now);
     }
@@ -3559,6 +3563,61 @@ pub(super) mod tests {
         let kept = names(&db)?.split_off(2);
         assert_eq!(kept.len(), REFUSALS_KEPT);
         assert_eq!(kept[0], "1", "the oldest goes first");
+        Ok(())
+    }
+
+    /// A changed row makes every screen read everything anew, which drops the confirmation a
+    /// person may be reading.
+    #[test]
+    fn the_row_of_the_machine_waits_for_an_open_confirmation() -> Test {
+        let tmp = tempfile::tempdir()?;
+        let (paths, mut db) = startable(tmp.path())?;
+        let clock = StepClock(Cell::new(100.0));
+        let disk = Cell::new(120i64 << 30);
+        let mut measure = || {
+            Some(Point::Mac(MacPoint {
+                ts: clock.now(),
+                disk_free: Some(disk.get()),
+                ..roomy_mac()
+            }))
+        };
+        let mut resident = resident_at(&paths, &clock, &mut measure)?;
+        resident.serve_humans(operating())?;
+        let blocked = |resident: &mut Resident<'_, Seats>, now: f64| {
+            clock.0.set(now);
+            resident.places.sample(now, &[]);
+            resident.publish();
+            let facts = &resident.humans.as_ref().unwrap().facts;
+            facts.places[0].blocked_reason.is_some()
+        };
+        assert!(!blocked(&mut resident, 100.0));
+        changed_repository(&mut db, 100.0)?;
+        let req = orch_contract::ActionRequest {
+            request_id: "r-1".into(),
+            action: orch_contract::ActionKind::Resume,
+            item_id: None,
+            target: None,
+            params: orch_contract::ActionParams::Resume {
+                scope: "all".into(),
+                target: None,
+            },
+            expect: orch_contract::Expect {
+                snapshot_seq: None,
+                item_version: None,
+                blueprint: None,
+                merge_id: None,
+            },
+        };
+        let humans = resident.humans.as_ref().ok_or("no screens")?;
+        let board = humans.desk.board();
+        let asked = board
+            .answer(&mut resident.conn, &humans.facts, &req, 0, 100.0)
+            .map_err(|_| "no answer")?;
+        assert!(asked.challenge.is_some());
+        disk.set(1 << 30);
+        assert!(!blocked(&mut resident, 110.0));
+        // It is answered, or too old to be.
+        assert!(blocked(&mut resident, 100.0 + crate::human::confirm::TTL_S));
         Ok(())
     }
 

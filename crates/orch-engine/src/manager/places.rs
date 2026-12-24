@@ -48,8 +48,9 @@ struct Swap {
 const SWAP_LEARN_AFTER_S: f64 = 60.0;
 /// Seconds between two writes of what was learned.
 const SWAP_SAVE_EVERY_S: f64 = 600.0;
-/// Seconds between two rows of the screens that differ only in what was measured.
-const ROW_EVERY_S: f64 = 30.0;
+/// Seconds between two rows of the screens that differ only in what was measured. No event
+/// carries a row, so each new one makes every screen read everything anew.
+const ROW_EVERY_S: f64 = 300.0;
 /// The least change of the free memory, in GiB, that makes another row.
 const ROW_GIB: f64 = 0.5;
 /// Seconds a refused worker counts as what blocks the machine: one that still waits asks
@@ -619,11 +620,12 @@ mod tests {
         assert_eq!(row(0.0, &|_| (), 0), (Some(5.0), normal.clone(), None));
         // Little, or too soon after the last change.
         let little = &|p: &mut MacPoint| p.h -= 200 << 20;
-        assert_eq!(row(40.0, little, 0).0, Some(5.0));
+        assert_eq!(row(310.0, little, 0).0, Some(5.0));
         let more = &|p: &mut MacPoint| p.h = 4 << 30;
         assert_eq!(row(2.0, more, 0).0, Some(4.0));
         assert_eq!(row(2.0, &|p| p.h = 6 << 30, 0).0, Some(4.0));
-        assert_eq!(row(30.0, &|_| (), 0).0, Some(6.0));
+        assert_eq!(row(290.0, &|_| (), 0).0, Some(4.0));
+        assert_eq!(row(10.0, &|_| (), 0).0, Some(6.0));
         // A worker that does not fit shows at once, for as long as one waits.
         let short = Some(MessageKey::PlaceBlockedMemory);
         assert_eq!(row(2.0, &|_| (), 20 << 30).2, short);

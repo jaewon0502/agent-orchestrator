@@ -1863,6 +1863,11 @@ impl Board {
         self.checks_refusal(conn, req, Some(&goal.repo_id))
     }
 
+    /// Whether a person may still be looking at a confirmation.
+    pub(crate) fn confirming(&self, now: f64) -> bool {
+        lock(&self.gate).open(now) > 0
+    }
+
     /// The version of the to-do row `item_id` in the snapshot the screens have.
     fn shown_version(&self, item_id: &str) -> Option<i64> {
         let feed = lock(&self.feed);
