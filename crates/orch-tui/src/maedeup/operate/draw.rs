@@ -599,6 +599,30 @@ impl Operate {
         (!parts.is_empty()).then(|| (parts.join(" · "), RED))
     }
 
+    /// What stays in view above the page, on one line of `width`. The page can say something else
+    /// below, as after a change, so that its content is old is told here.
+    fn above(&self, l: Locale, width: u16) -> Option<(String, Color)> {
+        let warning = self.warning(l);
+        if !self.outdated() {
+            return warning;
+        }
+        let asks = self.asking() || self.dialog.is_some() || self.leaving.is_some();
+        let how = if self.looking() || asks || self.palette.is_some() {
+            T::Old
+        } else if self.draft.borrow().is_some() {
+            T::OldEnter
+        } else {
+            T::OldAgain
+        };
+        let Some((warning, color)) = warning else {
+            return Some((how.text(l).into(), GOLD));
+        };
+        let both = |old: T| format!("{} · {warning}", old.text(l));
+        let text = both(how);
+        let fits = text.width() <= usize::from(width);
+        Some((if fits { text } else { both(T::Old) }, color))
+    }
+
     fn countdown(&self, l: Locale, s: &Phase0Session) -> Option<(String, Color)> {
         let Some(deadline) = s.countdown_deadline.filter(|d| d.is_finite()) else {
             let waits = match s.phase {
@@ -854,7 +878,7 @@ impl Operate {
             about = Self::status_height(&page.about, inner.width, 4);
             wrapped(b, area(inner, 0, 1, inner.width, about), &page.about, MUTED);
         }
-        if let Some((text, color)) = self.warning(l).or(page.note) {
+        if let Some((text, color)) = self.above(l, inner.width).or(page.note) {
             clipped(b, inner, 1 + about, &text, color);
         }
 
