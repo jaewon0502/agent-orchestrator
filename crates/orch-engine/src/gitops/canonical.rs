@@ -2012,16 +2012,14 @@ mod tests {
         let real = String::from_utf8(real.stdout).expect("utf8");
         let log = root.path().join("calls");
         let wrapper = root.path().join("git");
-        fs::write(
+        crate::test_program::install(
             &wrapper,
-            format!(
+            &format!(
                 "#!/bin/sh\necho \"$*\" >> '{}'\nexec '{}' \"$@\"\n",
                 log.display(),
                 real.trim()
             ),
-        )
-        .expect("wrapper");
-        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).expect("chmod");
+        );
         let git = Git::new(
             &root.path().join("gitconfig"),
             GitOptions {
