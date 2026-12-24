@@ -5444,6 +5444,8 @@ fn a_judge_refused_by_admission_is_the_cards_reason() {
     assert_eq!(reason(&f, CARD, clock.now()), "environment:admission");
     // Judges run beside workers: one that runs is not what this card waits for.
     f.conn
+    // The word given before does not count there, and giving it again is no answer either.
+    assert_eq!(error(act(&mut f.conn, accept())), "error.single_judge");
         .execute("UPDATE cards SET state='running' WHERE id=?", [SIBLING])
         .unwrap();
     assert_eq!(reason(&f, CARD, clock.now()), "environment:admission");

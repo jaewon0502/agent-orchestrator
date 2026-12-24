@@ -190,8 +190,8 @@ fn with_stalls(
             .map(|(at, by)| ConfirmInfo { at, by });
     }
     let mut modes = facts.modes.clone();
-    // Another model may still be set up, and only not be there: the badge is about the judge
-    // the running goals get (§23.1).
+    // The red badge of an accepted goal stays while it runs, as its limit to a branch does
+    // (§27.5): another model may be set up and not be there, or come back later.
     if goal_rows
         .iter()
         .any(|g| g.phase == GoalPhase::Running && g.single_judge.is_some())

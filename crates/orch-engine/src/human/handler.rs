@@ -1837,7 +1837,8 @@ impl Board {
                 MessageKey::ErrorBadRequest,
             )));
         }
-        // Work that one model wrote and judged goes to a branch, with a person there (§23.1).
+        // A goal that one model was let write and judge goes to a branch, with a person there,
+        // also when another model is back since (§23.1, §27.5).
         let alone = orch_store::v4::single_judges(conn).map_err(drop)?;
         if alone.contains_key(goal_id) && (target != LandingTarget::Branch || unattended(conn)) {
             return Ok(Some(crate::control::rejected(
@@ -1893,6 +1894,13 @@ impl Board {
         {
             return Ok(Some(bad_request_response(req)));
         }
+        if unattended(conn) {
+            return Ok(Some(crate::control::rejected(
+                req.request_id.clone(),
+                ErrorCode::Refused.as_str(),
+                MessageKey::ErrorSingleJudge,
+            )));
+        }
         let accepted = orch_store::v4::single_judges(conn).map_err(drop)?;
         if accepted.contains_key(goal_id) {
             return Ok(Some(done_response(req)));
@@ -1901,13 +1909,6 @@ impl Board {
             && req.expect.item_version != self.item_version(&expected_item)
         {
             return Ok(Some(crate::control::stale(req.request_id.clone())));
-        }
-        if unattended(conn) {
-            return Ok(Some(crate::control::rejected(
-                req.request_id.clone(),
-                ErrorCode::Refused.as_str(),
-                MessageKey::ErrorSingleJudge,
-            )));
         }
         let stalls = crate::manager::stall::stalls(conn, now).map_err(drop)?;
         let cards = orch_store::read::list_card_heads(conn).map_err(drop)?;
