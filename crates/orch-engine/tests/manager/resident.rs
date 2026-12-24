@@ -6482,6 +6482,48 @@ fn work_that_waits_for_the_limit_of_every_account_is_told_once() {
     assert!(told(&conn, now).is_empty());
 }
 
+/// §27.4: a CLI that names no reset leaves the time unknown, although its account is tried again
+/// after an hour.
+#[test]
+fn a_reset_that_no_cli_named_is_not_told_as_known() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = Registered::with_routes(TWO_ACCOUNTS);
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+    for i in 0..2 {
+        resident.step(&mut judge).unwrap();
+        pool.finish(i, WorkResult::Infra(WorkerFailure::LimitReached));
+        resident.step(&mut judge).unwrap();
+    }
+    assert_eq!(pool.starts.borrow().len(), 2);
+    let title = || {
+        let news = told(&f.conn, Fixed.now());
+        let row = news.iter().find(|i| i.item_id == "limits_exhausted:all");
+        row.expect("a row").title.key
+    };
+    assert_eq!(title(), MessageKey::TodoLimitsExhaustedUnknownTitle);
+    // The usage of an account says later when its window ends.
+    let mut conn = orch_store::open(f.paths.db()).unwrap();
+    orch_store::write(&mut conn, |tx| {
+        let owners = "SELECT limit_owner FROM limit_state";
+        let owners: Vec<String> = tx
+            .prepare(owners)?
+            .query_map([], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        for owner in owners {
+            orch_store::routes::exhaust(tx, &owner, "", Fixed.now() + 7200., Fixed.now())?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(title(), MessageKey::TodoLimitsExhaustedTitle);
+}
+
 /// §12: the run that uses up what the account had still spent bought credits.
 #[test]
 fn a_run_on_bought_credits_that_ends_at_the_limit_is_marked_as_paid() {

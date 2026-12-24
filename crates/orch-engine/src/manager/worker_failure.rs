@@ -189,10 +189,13 @@ impl WorkerFailure {
         all: impl Iterator<Item = &'a Offering>,
         now: f64,
     ) -> std::result::Result<Value, StoreError> {
-        let reset = match self {
-            Self::LimitUntil(t) | Self::ModelLimit(_, Some(t)) if t as f64 > now => t as f64,
-            _ => now + 3600.,
+        let known = match self {
+            Self::LimitUntil(t) | Self::ModelLimit(_, Some(t)) => Some(t as f64),
+            _ => None,
         };
+        let known = known.filter(|t| *t > now);
+        // A whole second, so that the note of a guess holds the time in the table.
+        let reset = known.unwrap_or_else(|| (now + 3600.).ceil());
         let owner = &used.limit_owner;
         let window = match &self {
             Self::ModelLimit(window, _) if window.covers(used) => Some(window.as_str()),
@@ -209,6 +212,9 @@ impl WorkerFailure {
             }
             _ => routes::exhaust(tx, owner, "", reset, now)?,
         };
+        if known.is_none() && until == reset {
+            routes::note_guess(tx, owner, window.unwrap_or_default(), until, now)?;
+        }
         Ok(json!({"until": until, "window": window}))
     }
 

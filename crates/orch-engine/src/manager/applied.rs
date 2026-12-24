@@ -249,7 +249,7 @@ pub(crate) fn unavailable(
 }
 
 /// `None` while an applied route that is on has some of its limit left for new work. Else when
-/// the first of them has again, if that is known.
+/// the first of them has again, if a CLI told that.
 pub(crate) fn limits_reached(
     conn: &Connection,
     now: f64,
@@ -285,7 +285,8 @@ pub(crate) fn limits_reached(
     let resets = resets.query_map([now], |r| r.get(0))?;
     for at in resets.collect::<std::result::Result<Vec<f64>, _>>()? {
         if !left(at)?.is_empty() {
-            return Ok(Some(Some(at)));
+            let known = !orch_store::routes::guessed(conn, at)?;
+            return Ok(Some(known.then_some(at)));
         }
     }
     Ok(Some(None))
