@@ -1,8 +1,9 @@
 //! Packages a worker asks for in the middle of a goal (DESIGN.md §25.5, U40): the request, who
 //! approves it, and the manager's own commit of the new dependency files.
 
+use std::cell::Cell;
 use std::collections::BTreeSet;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,9 +18,10 @@ use serde_json::{Value, json};
 
 use super::codec::card_from_row;
 use super::engine::{Error, LOCK, Result, key, state};
-use super::envcache::{Cache, Recipe, Written};
+use super::envcache::{Cache, Failure, Recipe, Written, requirement_names};
 use super::holds::hold;
 use super::ports::Clock;
+use super::seed::WAITED;
 use super::worker_status::{MISSING_DEPENDENCY, MissingDependency};
 use crate::gitops::{Canonical, CanonicalError, FILE_MODE, LockError, Run, TreeEntry};
 use crate::hold_actions::hint_kv_key;
@@ -34,6 +36,7 @@ const MAX_REQUESTS: usize = 5;
 const PENDING: &str = "pending";
 const APPROVED: &str = "approved";
 const REJECTED: &str = "rejected";
+const HUMAN: &str = "human";
 const AUTO_RULE: &str = "auto_rule";
 /// The state of a card whose worker asked for a package.
 const WAITING: &str = "waiting_env";
@@ -147,7 +150,7 @@ pub(crate) fn decide(
             return Ok(Decided::Stale);
         }
         let to = if approve { APPROVED } else { REJECTED };
-        v4::decide_package_request(tx, id, to, "human", now)?;
+        v4::decide_package_request(tx, id, to, HUMAN, now)?;
         if !approve && let Some(card) = waiting(tx, &row)? {
             let what = wanted(&row).map_or_else(String::new, |w| described(&w));
             let text = format!("Do the work without this package change: {what}.");
@@ -157,10 +160,21 @@ pub(crate) fn decide(
                 &json!({"text": text, "at": now}),
                 now,
             )?;
-            state(tx, &card, "ready", now)?;
+            go_on(tx, &card, now)?;
         }
         Ok(Decided::Done)
     })
+}
+
+/// Let a card that waited start again from the work of the attempt that asked, whatever `main`
+/// is by then ([`super::seed::tree`]).
+fn go_on(tx: &Transaction<'_>, card: &Card, now: f64) -> std::result::Result<(), StoreError> {
+    let seed = key(card, "resume_seed");
+    if let Some(mut work) = read::kv_get(tx, &seed)?.filter(Value::is_object) {
+        work[WAITED] = json!(true);
+        kv_set(tx, &seed, &work, now)?;
+    }
+    state(tx, card, "ready", now)
 }
 
 /// Such as `add pandas>=2 (pypi)`.
@@ -307,8 +321,13 @@ impl Job {
                 let recipes = Recipe::all(&folder);
                 match recipes.iter().find(|r| r.installer() == installer) {
                     Some(recipe) => local.install(recipe, &folder, &stopped).map(|_| files),
-                    // The last package went.
-                    None => Ok(files),
+                    // The last package went, or the person wrote down what they installed.
+                    None if files.is_empty() || self.asked.change == PackageChange::Remove => {
+                        Ok(files)
+                    }
+                    None => Err(Failure {
+                        log: vec![format!("{}: nothing to install from", installer.lock())],
+                    }),
                 }
             });
         (!stopped()).then(|| result.map_err(|failure| failure.log))
@@ -383,18 +402,25 @@ impl Packages {
         }
         let now = cx.clock.now();
         let mut changed = false;
-        for row in v4::list_package_requests(conn, Some(PENDING), None)? {
-            if self.asked.contains(&row.id) || waiting(conn, &row)?.is_none() {
+        let rows = v4::list_package_requests(conn, None, None)?;
+        for row in rows.iter().filter(|r| r.state == PENDING) {
+            if waiting(conn, row)?.is_none_or(|c| c.repo_id != cx.repo) {
                 continue;
             }
-            if allowed(conn, cx, &row)? {
-                orch_store::write(conn, |tx| {
-                    v4::decide_package_request(tx, &row.id, APPROVED, AUTO_RULE, now)
-                })?;
-                changed = true;
+            let by = if approved_before(&rows, row) {
+                HUMAN
+            } else if self.asked.contains(&row.id) {
+                continue;
+            } else if allowed(conn, cx, row)? {
+                AUTO_RULE
             } else {
-                self.asked.insert(row.id);
-            }
+                self.asked.insert(row.id.clone());
+                continue;
+            };
+            orch_store::write(conn, |tx| {
+                v4::decide_package_request(tx, &row.id, APPROVED, by, now)
+            })?;
+            changed = true;
         }
         for row in v4::list_package_requests(conn, Some(APPROVED), None)? {
             let Some(card) = waiting(conn, &row)?.filter(|c| c.repo_id == cx.repo) else {
@@ -434,8 +460,27 @@ impl Packages {
     }
 }
 
+/// Whether the person's last answer about the package of `row` in its goal approved the same
+/// change, for another card. They are not asked again.
+fn approved_before(rows: &[PackageRequestRow], row: &PackageRequestRow) -> bool {
+    let answers = rows.iter().filter(|r| {
+        r.decided_by.as_deref() == Some(HUMAN)
+            && r.goal_id == row.goal_id
+            && r.ecosystem == row.ecosystem
+            && r.name.eq_ignore_ascii_case(&row.name)
+    });
+    answers
+        .max_by(|a, b| a.updated_at.total_cmp(&b.updated_at))
+        .is_some_and(|last| {
+            last.state == APPROVED
+                && last.change == row.change
+                && last.version_spec == row.version_spec
+        })
+}
+
 /// Whether Auto takes the request without asking (§25.5 step 3): a package of the design's
-/// languages, from the public registry the tools use by themselves.
+/// languages, from the public registry the tools use by themselves. That step names a list of
+/// refused packages too, which no setting holds yet: nothing is refused by its name.
 fn allowed(conn: &Connection, cx: &Context<'_>, row: &PackageRequestRow) -> Result<bool> {
     let auto = v4::get_goal_v4_meta(conn, &row.goal_id)?
         .and_then(|m| m.approval_mode)
@@ -460,49 +505,76 @@ fn allowed(conn: &Connection, cx: &Context<'_>, row: &PackageRequestRow) -> Resu
     Ok(known && !other_registry(cx.git, ecosystem)?)
 }
 
-/// Whether the project's own settings name another place to fetch packages from.
+/// Whether the project's own settings name another place to fetch packages from, in the files
+/// that an installation reads. What cannot be read or told counts as one.
 fn other_registry(git: &Canonical, ecosystem: Ecosystem) -> Result<bool> {
-    let (files, marks): (&[&str], &[&str]) = match ecosystem {
-        Ecosystem::Pypi => (
-            &["pyproject.toml", "uv.toml", "pip.conf", "requirements.txt"],
-            &[
-                "[[tool.uv.index]]",
-                "[[tool.poetry.source]]",
-                "[[tool.pdm.source]]",
-                "[[index]]",
-                "index-url",
-                "extra-index-url",
-                "find-links",
-                "--index-url",
-                "--extra-index-url",
-                "--find-links",
-                "-i ",
-                "-f ",
-            ],
-        ),
-        // A line for one scope begins with its name.
-        Ecosystem::Npm => (&[".npmrc"], &["registry", "@"]),
-        Ecosystem::Crates => (
-            &[".cargo/config.toml", ".cargo/config"],
-            &["[source", "[registr"],
-        ),
-        _ => (&[], &[]),
-    };
     let tree = git.ls_tree(MAIN_REF)?;
-    for entry in files
-        .iter()
-        .filter_map(|f| tree.get(&OsString::from(f)))
-        .filter(|e| e.kind == "blob")
-    {
-        let text = git.blob_text(&entry.oid, 1024 * 1024)?.text;
-        if text
-            .lines()
-            .any(|l| marks.iter().any(|m| l.trim_start().starts_with(m)))
-        {
-            return Ok(true);
+    let unread = Cell::new(false);
+    let read = |name: &str| {
+        let entry = tree.get(OsStr::new(name)).filter(|e| e.kind == "blob")?;
+        let text = git.blob_text(&entry.oid, 1024 * 1024);
+        unread.set(unread.get() || text.is_err());
+        Some(text.ok()?.text)
+    };
+    let line = |name: &str, marks: &[&str]| {
+        read(name).is_some_and(|text| {
+            let mut lines = text.lines().map(str::trim_start);
+            lines.any(|l| marks.iter().any(|m| l.starts_with(m)))
+        })
+    };
+    let table = |name: &str, places: &[&str]| {
+        read(name).is_some_and(|text| {
+            text.parse()
+                .map_or(true, |doc| places.iter().any(|p| names_place(&doc, p)))
+        })
+    };
+    let other = match ecosystem {
+        Ecosystem::Pypi => {
+            let top = tree.keys().filter_map(|name| name.to_str());
+            let files = requirement_names(top, &|name| read(name).map(String::into_bytes));
+            files.is_none_or(|files| files.iter().any(|name| line(name, &PIP_PLACES)))
+                || line("pip.conf", &["index-url", "extra-index-url", "find-links"])
+                || table("pyproject.toml", &PYPROJECT_PLACES)
+                || table("uv.toml", &UV_PLACES)
         }
-    }
-    Ok(false)
+        // A line for one scope begins with its name.
+        Ecosystem::Npm => [".npmrc", "pnpm-workspace.yaml"]
+            .iter()
+            .any(|name| line(name, &["registr", "@"])),
+        Ecosystem::Crates => [".cargo/config.toml", ".cargo/config"]
+            .iter()
+            .any(|name| table(name, &["source", "registry", "registries"])),
+        _ => false,
+    };
+    Ok(other || unread.get())
+}
+
+/// Options of a requirements file. pip takes the beginning of a long name for all of it.
+const PIP_PLACES: [&str; 6] = ["-i", "-f", "--index", "--extra", "--find", "--no-index"];
+const UV_PLACES: [&str; 4] = ["index", "index-url", "extra-index-url", "find-links"];
+const PYPROJECT_PLACES: [&str; 7] = [
+    "tool.uv.index",
+    "tool.uv.index-url",
+    "tool.uv.extra-index-url",
+    "tool.uv.find-links",
+    "tool.uv.sources",
+    "tool.poetry.source",
+    "tool.pdm.source",
+];
+
+/// Whether `doc` has the entry `path`. A table of packages that all belong to the workspace of
+/// the project names no place.
+fn names_place(doc: &toml::Table, path: &str) -> bool {
+    let mut keys = path.split('.');
+    let first = keys.next().and_then(|key| doc.get(key));
+    let Some(found) = keys.fold(first, |at, key| at?.get(key)) else {
+        return false;
+    };
+    let own = |place: &toml::Value| place.get("workspace").is_some();
+    !(path.ends_with(".sources")
+        && found
+            .as_table()
+            .is_some_and(|packages| packages.values().all(own)))
 }
 
 /// Commit the changed files on `main` (§25.5 step 5). False when `main` is busy: try again.
@@ -558,25 +630,10 @@ fn settle(conn: &mut Connection, cx: &Context<'_>, ready: &Ready) -> Result<bool
     let message = format!("orch: {what}\n\nRequest {} of card {}", row.id, card.id);
     let tree = cx.git.write_tree(&tree)?;
     let commit = cx.git.commit_tree(&tree, &[&main], &message, None, None)?;
-    // The work of the attempt that asked goes on, on top of the new files.
-    let paths: Vec<_> = files.iter().map(|(path, _)| path.as_str()).collect();
-    let on_top = |tree: &Value| match tree.as_str() {
-        Some(tree) => cx.git.overlay(tree, &commit, &paths).map(Value::from),
-        None => Ok(Value::Null),
-    };
-    let seed = match read::kv_get(conn, &key(&card, "resume_seed"))? {
-        Some(mut seed) if seed.is_object() => {
-            for part in ["start_tree", "tree"] {
-                seed[part] = on_top(&seed[part])?;
-            }
-            Some(seed)
-        }
-        _ => None,
-    };
     if !cx.git.update_ref_cas(MAIN_REF, &commit, Some(&main))? {
         return Ok(false);
     }
-    finish(conn, row, &card, Some((&commit, seed)), now)?;
+    finish(conn, row, &card, Some(&commit), now)?;
     Ok(true)
 }
 
@@ -586,7 +643,7 @@ fn finish(
     conn: &mut Connection,
     row: &PackageRequestRow,
     card: &Card,
-    commit: Option<(&str, Option<Value>)>,
+    commit: Option<&str>,
     now: f64,
 ) -> Result<()> {
     let handoff = read::kv_get(conn, &key(card, "handoff"))?
@@ -604,15 +661,11 @@ fn finish(
             handoff
         });
     orch_store::write(conn, |tx| {
-        let sha = commit.as_ref().map(|(sha, _)| *sha);
-        kv_set(tx, &done_key(&row.id), &json!({"commit": sha}), now)?;
-        if let Some((_, Some(seed))) = &commit {
-            kv_set(tx, &key(card, "resume_seed"), seed, now)?;
-        }
+        kv_set(tx, &done_key(&row.id), &json!({"commit": commit}), now)?;
         if let Some(handoff) = &handoff {
             kv_set(tx, &key(card, "handoff"), handoff, now)?;
         }
-        state(tx, card, "ready", now)
+        go_on(tx, card, now)
     })?;
     Ok(())
 }
@@ -620,6 +673,7 @@ fn finish(
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
+    use std::fs;
     use std::time::{Duration, Instant};
 
     use orch_store::work::NewAttempt;
@@ -676,19 +730,17 @@ mod tests {
             })
         }
 
-        fn card(&self) -> Test<Card> {
-            Ok(card_from_row(
-                &read::get_card(&self.db, "C00002")?.ok_or("card")?,
-            )?)
-        }
-
         /// A new attempt of the card ends blocked and asks for `asked`.
         fn ask(&mut self, asked: &MissingDependency) -> Test<bool> {
-            let c = self.card()?;
+            self.ask_for("C00002", asked)
+        }
+
+        fn ask_for(&mut self, card: &str, asked: &MissingDependency) -> Test<bool> {
+            let c = card_from_row(&read::get_card(&self.db, card)?.ok_or("card")?)?;
             let main = self.git.rev_parse(MAIN_REF)?;
             let tree = self.git.tree_of(&main)?;
             let last = read::list_attempts_for_card(&self.db, &c.id)?.len();
-            let id = format!("A{:05}", last + 1);
+            let id = format!("A{}-{}", &card[1..], last + 1);
             Ok(orch_store::write(&mut self.db, |tx| {
                 work::insert_attempt(
                     tx,
@@ -730,6 +782,64 @@ mod tests {
             Ok(read::get_card(&self.db, "C00002")?.ok_or("card")?.state)
         }
 
+        /// Main with one more file, or with another text of it.
+        fn add_to_main(&self, name: &str, text: &str) -> Test {
+            let before = self.git.rev_parse(MAIN_REF)?;
+            let folder = tempfile::tempdir()?;
+            let file = folder.path().join(name);
+            fs::create_dir_all(file.parent().ok_or("folder")?)?;
+            fs::write(file, text)?;
+            let added = self.git.collect_tree(folder.path(), &Default::default())?;
+            let tree = self.git.overlay(&before, &added, &[name])?;
+            let commit = self.git.commit_for_tree(&tree, Some(&before))?;
+            Ok(self.git.set_ref(MAIN_REF, &commit)?)
+        }
+
+        /// The last attempt of `card`, on what main is now, left `files`.
+        fn leave(&mut self, card: &str, files: &[(&str, &str)]) -> Test {
+            let main = self.git.rev_parse(MAIN_REF)?;
+            for (name, text) in files {
+                self.add_to_main(name, text)?;
+            }
+            let left = self.git.tree_of(MAIN_REF)?;
+            self.git.set_ref(MAIN_REF, &main)?;
+            let start = self.git.tree_of(&main)?;
+            let seed = json!({"attempt": "A1", "start_tree": start, "tree": left});
+            orch_store::write(&mut self.db, |tx| {
+                kv_set(tx, &format!("card:{card}:resume_seed"), &seed, 11.0)
+            })?;
+            Ok(())
+        }
+
+        /// The files the next attempt of `card` starts from. Nothing when it starts over.
+        fn next(&self, card: &str) -> Test<Option<Vec<(String, String)>>> {
+            let start = self.git.tree_of(MAIN_REF)?;
+            let seed = read::kv_get(&self.db, &format!("card:{card}:resume_seed"))?;
+            let seed = seed.ok_or("seed")?;
+            let Some(tree) = crate::manager::seed::tree(&self.git, &seed, &start) else {
+                return Ok(None);
+            };
+            let mut files = Vec::new();
+            for (name, entry) in self.git.ls_tree(&tree)? {
+                let name = name.into_string().map_err(|_| "a name")?;
+                files.push((name, self.git.blob_text(&entry.oid, 1000)?.text));
+            }
+            Ok(Some(files))
+        }
+
+        /// The installation for the request `at` ended well and changed `files`.
+        fn installed(&mut self, at: usize, files: &[(&str, &str)]) -> Test {
+            let files = files.iter();
+            self.packages.ready = Some(Ready {
+                row: self.rows()?.remove(at),
+                from: self.git.rev_parse(MAIN_REF)?,
+                files: files
+                    .map(|(name, text)| ((*name).to_owned(), text.as_bytes().to_vec()))
+                    .collect(),
+            });
+            Ok(())
+        }
+
         fn main_file(&self, name: &str) -> Test<Option<String>> {
             let tree = self.git.ls_tree(MAIN_REF)?;
             let Some(entry) = tree.get(&OsString::from(name)) else {
@@ -751,10 +861,13 @@ mod tests {
         // The person has to decide: a goal that is not on Auto.
         assert!(!room.tick()?);
 
+        room.leave("C00002", &[("work.py", "x = 1\n")])?;
         assert_eq!(decide(&mut room.db, "D2", false, 11.0)?, Decided::NotFound);
         assert_eq!(decide(&mut room.db, "D1", false, 11.0)?, Decided::Done);
         assert_eq!(decide(&mut room.db, "D1", true, 12.0)?, Decided::Stale);
         assert_eq!(room.state()?, "ready");
+        room.add_to_main("other.py", "y = 1\n")?;
+        assert_eq!(room.next("C00002")?.ok_or("the work")?.len(), 3);
         assert!(shown(&room.db)?.0.is_empty());
         let hint = crate::hold_actions::pending_hint(&room.db, "C00002")?;
         assert_eq!(
@@ -778,25 +891,14 @@ mod tests {
         assert!(room.ask(&pandas())?);
         assert_eq!(decide(&mut room.db, "D1", true, 11.0)?, Decided::Done);
         assert_eq!(room.state()?, WAITING);
-        // What the attempt left: its own file, and its own idea of the requirements.
         let main = room.git.rev_parse(MAIN_REF)?;
-        let start = room.git.tree_of(&main)?;
-        commit_main(&room.git, "work.py", "x = 1\n")?;
-        let left = room.git.tree_of(MAIN_REF)?;
-        room.git.set_ref(MAIN_REF, &main)?;
+        // What the attempt left: its own file, and its own idea of the requirements.
+        let left = [("work.py", "x = 1\n"), ("requirements.txt", "pandas\n")];
+        room.leave("C00002", &left)?;
         orch_store::write(&mut room.db, |tx| {
-            let seed = json!({"attempt": "A1", "start_tree": start, "tree": left});
-            kv_set(tx, "card:C00002:resume_seed", &seed, 11.0)?;
             kv_set(tx, "card:C00002:handoff", &json!({"attempt": 1}), 11.0)
         })?;
-        room.packages.ready = Some(Ready {
-            row: room.rows()?.remove(0),
-            from: main.clone(),
-            files: vec![(
-                "requirements.txt".to_owned(),
-                b"attrs\npandas>=2\n".to_vec(),
-            )],
-        });
+        room.installed(0, &[("requirements.txt", "attrs\npandas>=2\n")])?;
 
         // Nothing moves main while a merge is on its way there.
         orch_store::write(&mut room.db, |tx| {
@@ -823,11 +925,14 @@ mod tests {
         );
         let kept = |name: &str| read::kv_get(&room.db, name);
         assert_eq!(kept("package:D1")?.ok_or("done")?["commit"], json!(new));
-        let seed = kept("card:C00002:resume_seed")?.ok_or("seed")?;
-        assert_eq!(seed["start_tree"], json!(room.git.tree_of(&new)?));
-        let tree = room.git.ls_tree(seed["tree"].as_str().ok_or("tree")?)?;
-        let names: Vec<_> = tree.keys().filter_map(|n| n.to_str()).collect();
-        assert_eq!(names, ["requirements.txt", "work.py"]);
+        let file = |name: &str, text: &str| (name.to_owned(), text.to_owned());
+        assert_eq!(
+            room.next("C00002")?,
+            Some(vec![
+                file("requirements.txt", "attrs\npandas>=2\n"),
+                file("work.py", "x = 1\n"),
+            ])
+        );
         assert_eq!(
             kept("card:C00002:handoff")?.ok_or("handoff")?["package_request"],
             "add pandas>=2 (pypi): done, the project has it now"
@@ -835,6 +940,170 @@ mod tests {
 
         // A worker that still misses it is not sent around in a circle.
         assert!(!room.ask(&pandas())?);
+        Ok(())
+    }
+
+    #[test]
+    fn the_work_of_a_card_that_waited_goes_on_on_top_of_what_main_is_by_then() -> Test {
+        let names = |files: Option<Vec<(String, String)>>| -> Vec<String> {
+            let files = files.into_iter().flatten();
+            files.map(|(name, _)| name).collect()
+        };
+        let mut room = Room::new(Path::new("/nowhere"))?;
+        card(&mut room.db, "C00003", "running", 3.0)?;
+        for (id, file) in [("C00002", "two.py"), ("C00003", "three.py")] {
+            assert!(room.ask_for(id, &pandas())?);
+            room.leave(id, &[(file, "x = 1\n")])?;
+        }
+        // Another card merged while the person thought about it.
+        room.add_to_main("other.py", "y = 1\n")?;
+        decide(&mut room.db, "D1", true, 11.0)?;
+        room.installed(0, &[("requirements.txt", "attrs\npandas>=2\n")])?;
+        assert!(room.tick()?);
+        let all = ["other.py", "requirements.txt", "two.py"];
+        assert_eq!(names(room.next("C00002")?), all);
+
+        // The package is there already: the other card asked for it too, or the manager
+        // stopped right after the commit.
+        decide(&mut room.db, "D2", true, 12.0)?;
+        room.installed(1, &[])?;
+        assert!(room.tick()?);
+        let all = ["other.py", "requirements.txt", "three.py"];
+        assert_eq!(names(room.next("C00003")?), all);
+
+        // Main goes on until the attempt starts. Only what does not fit is lost.
+        room.add_to_main("later.py", "z = 1\n")?;
+        assert_eq!(names(room.next("C00003")?).len(), 4);
+        room.add_to_main("two.py", "x = 2\n")?;
+        assert_eq!(room.next("C00002")?, None);
+        assert_eq!(names(room.next("C00003")?).len(), 5);
+        Ok(())
+    }
+
+    #[test]
+    fn one_answer_of_the_person_serves_every_card_that_asks_for_the_same() -> Test {
+        let mut room = Room::new(Path::new("/nowhere"))?;
+        for id in ["C00003", "C00004", "C00005"] {
+            card(&mut room.db, id, "running", 3.0)?;
+        }
+        let newer = MissingDependency {
+            version_spec: Some(">=3".to_owned()),
+            ..pandas()
+        };
+        for (id, asked) in [
+            ("C00002", &pandas()),
+            ("C00003", &pandas()),
+            ("C00004", &newer),
+        ] {
+            assert!(room.ask_for(id, asked)?);
+        }
+        let states = |room: &Room| -> Test<Vec<(String, Option<String>)>> {
+            let rows = room.rows()?.into_iter();
+            Ok(rows.map(|r| (r.state, r.decided_by)).collect())
+        };
+        assert!(!room.tick()?);
+        decide(&mut room.db, "D1", true, 11.0)?;
+        assert!(room.tick()?);
+        let answered = (APPROVED.to_owned(), Some("human".to_owned()));
+        let open = (PENDING.to_owned(), None);
+        assert_eq!(states(&room)?, [answered.clone(), answered, open.clone()]);
+
+        // A refusal is about one card, and the last answer about a package counts.
+        decide(&mut room.db, "D3", false, 12.0)?;
+        assert!(room.ask_for("C00005", &pandas())?);
+        room.tick()?;
+        assert_eq!(states(&room)?[3], open);
+        Ok(())
+    }
+
+    #[test]
+    fn a_package_that_only_the_python_of_orch_can_have_is_left_to_the_person() -> Test {
+        let Some(python) = crate::manager::local::test_python::python() else {
+            return Ok(());
+        };
+        let mut room = Room::new(&python)?;
+        commit_main(&room.git, "requirements.txt", "-e .\nattrs\n")?;
+        let main = room.git.rev_parse(MAIN_REF)?;
+        let run = |room: &mut Room| -> Test {
+            assert!(room.tick()?);
+            let end = Instant::now() + Duration::from_secs(60);
+            while (room.packages.busy() || room.packages.ready.is_some()) && Instant::now() < end {
+                room.tick()?;
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Ok(())
+        };
+        assert!(room.ask(&pandas())?);
+        decide(&mut room.db, "D1", true, 11.0)?;
+        run(&mut room)?;
+        let hold = read::card_hold(&room.db, "C00002")?.ok_or("hold")?;
+        let log = hold.facts.ok_or("facts")?["install_log"][0].clone();
+        assert!(log.as_str().ok_or("log")?.contains("pandas>=2"), "{log}");
+        assert_eq!(room.git.rev_parse(MAIN_REF)?, main, "nothing is committed");
+
+        // The person installed it there and wrote it down.
+        commit_main(&room.git, "requirements.txt", "-e .\npandas>=2\nattrs\n")?;
+        assert!(room.ask(&pandas())?);
+        run(&mut room)?;
+        assert_eq!(room.state()?, "ready");
+        Ok(())
+    }
+
+    #[test]
+    fn another_registry_is_looked_for_where_an_installation_reads() -> Test {
+        use Ecosystem::{Crates, Npm, Pypi};
+        let room = Room::new(Path::new("/nowhere"))?;
+        let empty = room.git.rev_parse(MAIN_REF)?;
+        let table = "[tool.uv]\nindex = [{ name = \"x\", url = \"https://x.example.com\" }]\n";
+        let member = "[tool.uv.sources]\nown = { workspace = true }\n";
+        let git = "[tool.uv.sources]\npandas = { git = \"https://x.example.com/p\" }\n";
+        let url = "--extra-index-url https://x.example.com\n";
+        for (ecosystem, files, other) in [
+            (Pypi, vec![("requirements-dev.txt", url)], true),
+            (
+                Pypi,
+                vec![("requirements-dev.txt", "ruff  # -i no\n")],
+                false,
+            ),
+            (
+                Pypi,
+                vec![
+                    ("requirements.txt", "-r requirements/base.txt\n"),
+                    ("requirements/base.txt", url),
+                ],
+                true,
+            ),
+            // No installation reads this one.
+            (Pypi, vec![("docs/requirements.txt", url)], false),
+            // What is installed cannot be told.
+            (Pypi, vec![("requirements.txt", "-e .\n")], true),
+            (Pypi, vec![("pyproject.toml", table)], true),
+            (Pypi, vec![("pyproject.toml", git)], true),
+            (Pypi, vec![("pyproject.toml", member)], false),
+            (Pypi, vec![("pyproject.toml", "not toml")], true),
+            (Pypi, vec![("uv.toml", "index-url = \"https://x\"\n")], true),
+            (Npm, vec![("pnpm-workspace.yaml", "registries:\n")], true),
+            (Npm, vec![("requirements-dev.txt", url)], false),
+            (
+                Crates,
+                vec![(
+                    ".cargo/config.toml",
+                    "source.crates-io.replace-with = \"x\"\n",
+                )],
+                true,
+            ),
+            (
+                Crates,
+                vec![(".cargo/config.toml", "[build]\njobs = 1\n")],
+                false,
+            ),
+        ] {
+            room.git.set_ref(MAIN_REF, &empty)?;
+            for (name, text) in &files {
+                room.add_to_main(name, text)?;
+            }
+            assert_eq!(other_registry(&room.git, ecosystem)?, other, "{files:?}");
+        }
         Ok(())
     }
 
@@ -904,6 +1173,17 @@ mod tests {
         assert!(!cx(&room, 0)?, "another registry");
         commit_main(&room.git, ".npmrc", "save-exact=true\n")?;
         assert!(cx(&room, 0)?);
+        // The manager of another repository cannot tell: it reads other files.
+        let elsewhere = Context {
+            git: &room.git,
+            paths: &room.paths,
+            repo: "R2",
+            python: &room.python,
+            clock: &room.clock,
+            undoing: false,
+        };
+        assert!(!room.packages.advance(&mut room.db, &elsewhere)?);
+        assert_eq!(room.rows()?[0].state, PENDING);
         orch_store::write(&mut room.db, |tx| {
             tx.execute("UPDATE goals SET approval_mode = 'review_important'", [])?;
             Ok(())

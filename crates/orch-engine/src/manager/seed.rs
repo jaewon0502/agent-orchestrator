@@ -3,15 +3,62 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ffi::OsString;
 
+use serde_json::Value;
+
 use super::attempt::goal_inputs;
 use super::nonexec;
 use super::ports::Work;
 use super::pytest_collect;
-use crate::gitops::{CanonicalError, TreeEntry, glob_text};
+use crate::gitops::{Canonical, CanonicalError, TreeEntry, glob_text};
 use crate::model::CardKind;
-use crate::{protected, testfiles};
+use crate::{dependencies, protected, testfiles};
 
 type Entries = BTreeMap<OsString, TreeEntry>;
+
+/// Set in the stored seed of a card that waited for the answer to a package request.
+pub(super) const WAITED: &str = "waited";
+
+/// What an attempt on the tree `start` goes on from, by the stored `seed` of an earlier one.
+/// Work on another start tree is dropped, unless its card waited for a package: the change of
+/// the packages moves `main` itself, and an answer can take long. That work goes on top of
+/// `start` (§25.5 step 5) when the two fit together.
+pub(super) fn tree(git: &Canonical, seed: &Value, start: &str) -> Option<String> {
+    let tree = git.tree_of(seed["tree"].as_str()?).ok()?;
+    let from = seed["start_tree"].as_str()?;
+    if from == start {
+        return Some(tree);
+    }
+    if seed[WAITED] != true {
+        return None;
+    }
+    on_top(git, from, tree, start).ok().flatten()
+}
+
+/// The change from the tree `from` to `tree`, made to `start`. `None` when both changed the
+/// same lines, except in the dependency files: those are the manager's (§9.3, X27).
+fn on_top(
+    git: &Canonical,
+    from: &str,
+    mut tree: String,
+    start: &str,
+) -> Result<Option<String>, CanonicalError> {
+    let base = git.commit_for_tree(from, None)?;
+    let ours = git.commit_for_tree(start, Some(&base))?;
+    for _ in 0..2 {
+        let theirs = git.commit_for_tree(&tree, Some(&base))?;
+        let merged = git.merge_trees(&base, &ours, &theirs)?;
+        if merged.tree.is_some() {
+            return Ok(merged.tree);
+        }
+        let names = merged.conflicts.iter().map(|p| glob_text(p).into_owned());
+        let names: Vec<String> = names.collect();
+        if !names.iter().all(|name| dependencies::watched(name)) {
+            break;
+        }
+        tree = git.overlay(&tree, from, &names)?;
+    }
+    Ok(None)
+}
 
 /// As in schedule._seed_without_denied, git trouble leaves the seed intact.
 /// Post-run checks still compare the result to the original start tree.

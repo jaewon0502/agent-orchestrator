@@ -250,11 +250,11 @@ impl<A: Adapter> CliWorker<A> {
                 .map_err(|_| Failure::Infra(WorkerFailure::Snapshot))?;
             seed
         };
-        // Without its packages a worker still can write; the checks have them in any case.
+        // Without all its packages a worker still can write; the checks have them in any case.
+        // The links that were made stay the manager's (see [`Files::packages`]).
         let project = self.adapter.project(workdir);
-        let project = project.attach(workdir).map(|()| project);
+        let _ = project.attach(workdir);
         let stubs = Stubs::start(job.mocks, workdir).ok();
-        let project = project.unwrap_or_default();
         let project = match &stubs {
             Some(stubs) => project.with_stubs(stubs),
             None => project,

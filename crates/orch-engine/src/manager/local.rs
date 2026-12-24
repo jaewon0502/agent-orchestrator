@@ -445,6 +445,24 @@ pub(super) fn execute(
     Err(Problem::Infra)
 }
 
+/// What a run says that lacked the packages of the lock file. With those of this machine it can
+/// show that the tests pass. Anything else may be for want of a package, which is no fault of
+/// the change, and another run may get them: the network, or a full disk.
+fn decided(
+    run: Result<Run, Problem>,
+    lacking: bool,
+    criterion: &DoneCriterion,
+) -> Result<Run, Problem> {
+    let passed = |run: &Run| {
+        criteria::evaluate(criterion, Some(&run.report), &[], Some(run.exit.into())).passed
+    };
+    match run {
+        Ok(run) if lacking && !passed(&run) => Err(Problem::Infra),
+        Err(Problem::Failed) if lacking => Err(Problem::Infra),
+        run => run,
+    }
+}
+
 impl Local {
     /// Select a trusted Python environment and verify pytest, JUnit and the
     /// imports of the local test runner against synthetic files only.
@@ -557,17 +575,17 @@ impl Local {
         let dir = CopyDir::new()?;
         if stack != Stack::Pytest {
             dir.export(git, tree)?;
-            let project = match self.packages(stack, &dir.work) {
-                // Another run may get them: the network, or a full disk.
-                Some(Err(_)) if matches!(stack, Stack::Vitest | Stack::Jest) => {
-                    return Err(Problem::Infra);
-                }
-                found => found.and_then(Result::ok),
-            };
+            let found = self.packages(stack, &dir.work);
+            let lacking = matches!(found, Some(Err(_)));
+            if lacking && matches!(stack, Stack::Vitest | Stack::Jest) {
+                // The runner is one of them.
+                return Err(Problem::Infra);
+            }
             let stubs = Stubs::start(&self.mocks, &dir.work)?;
-            let project = Project::from(project).with_stubs(&stubs);
+            let project = Project::from(found.and_then(Result::ok)).with_stubs(&stubs);
             let stopped = || self.interrupted();
-            return stacks::run(&dir, stack, &self.tools, &project, criterion, &stopped);
+            let run = stacks::run(&dir, stack, &self.tools, &project, criterion, &stopped);
+            return decided(run, lacking, criterion);
         }
         let plan =
             criteria::inject_junit(criterion, &dir.junit_path()?).map_err(|_| Problem::Invalid)?;
@@ -577,11 +595,13 @@ impl Local {
             _ => return Err(Problem::Invalid),
         };
         dir.export(git, tree)?;
-        // Where the packages of the lock file cannot be had, the person's Python may have them.
-        let python = self
+        let found = self
             .packages(stack, &dir.work)
-            .and_then(Result::ok)
-            .and_then(|e| Self::new(&e.python()?).ok())
+            .map(|made| Self::new(&made.ok()?.python()?).ok());
+        // Where the packages of the lock file cannot be had, the person's Python may have them.
+        let lacking = matches!(found, Some(None));
+        let python = found
+            .flatten()
             .map_or_else(|| self.python.clone(), |local| local.python);
         let stubs = Stubs::start(&self.mocks, &dir.work)?;
         let mut cmd = dir.command(&python)?;
@@ -589,16 +609,18 @@ impl Local {
             .args(["-B", "-m", "pytest"])
             .args(&plan.argv[prefix..])
             .envs(plan.env);
-        let output = self.execute(cmd, CHECK_TIMEOUT, TAIL)?;
-        let report = dir.report(&plan.junit_path, &output.stdout, baseline)?;
-        Ok(Run {
-            exit: output.exit,
-            report,
-        })
+        let run = self.execute(cmd, CHECK_TIMEOUT, TAIL).and_then(|output| {
+            Ok(Run {
+                exit: output.exit,
+                report: dir.report(&plan.junit_path, &output.stdout, baseline)?,
+            })
+        });
+        decided(run, lacking, criterion)
     }
 
     /// The installed packages of the project in `work`, made now when they are not there yet
-    /// (DESIGN.md §24.2). `None` for a project without a lock file.
+    /// (DESIGN.md §24.2). `None` for a project without a lock file, or with one of uv on a
+    /// machine without uv: its packages are those of the Python that runs orch.
     pub(super) fn packages(
         &self,
         stack: Stack,
@@ -606,6 +628,9 @@ impl Local {
     ) -> Option<Result<Environment, Failure>> {
         let recipe = Recipe::read(stack, work)?;
         self.cache.as_ref()?;
+        if recipe.installer() == Installer::Uv {
+            self.tools.find("uv")?;
+        }
         Some(self.install(&recipe, work, &|| self.interrupted()))
     }
 
@@ -1305,6 +1330,46 @@ def test_red():
             local.run(&git, &tree, &check, false),
             Err(Problem::Infra)
         ));
+    }
+
+    /// The packages of the lock file cannot be had, and the Python of orch has only some.
+    #[test]
+    fn a_failure_without_the_packages_of_the_project_is_not_the_workers() {
+        let Some(python) = test_python::python() else {
+            return;
+        };
+        let root = tempfile::tempdir().unwrap();
+        let bare = root.path().join("bare.git");
+        let git = Git::new(&root.path().join("gitconfig"), GitOptions::default()).unwrap();
+        git.run(
+            &["init", "--bare", "-q", bare.to_str().unwrap()],
+            &Default::default(),
+        )
+        .unwrap();
+        let git = Canonical::new(git, &bare);
+        let source = root.path().join("source");
+        fs::create_dir(&source).unwrap();
+        let state = StatePaths::new(root.path().join("state"));
+        let local = Local::new(&python).unwrap().with_stop(&state);
+        let criterion = Stack::Pytest.full_test();
+        let run = |test: &str| {
+            fs::write(source.join("test_a.py"), test).unwrap();
+            let tree = git.collect_tree(&source, &CollectOpts::default()).unwrap();
+            local.run(&git, &tree, &criterion, false)
+        };
+        let needs = "def test_needs_it():\n    import orch_no_such_package\n";
+        assert_eq!(run(needs).unwrap().report.failed(), 1);
+        // pip looks nowhere, so this needs no network.
+        let lines = "--no-index\norch-no-such-package==1\n";
+        fs::write(source.join("requirements.txt"), lines).unwrap();
+        assert!(matches!(run(needs), Err(Problem::Infra)));
+        let skips = "import pytest\n\ndef test_ok():\n    pass\n\n\
+                     def test_needs_it():\n    pytest.importorskip('orch_no_such_package')\n";
+        assert!(matches!(run(skips), Err(Problem::Infra)));
+        assert_eq!(
+            run("def test_ok():\n    pass\n").unwrap().report.passed(),
+            1
+        );
     }
 
     /// A Node project whose lock file asks for vitest: the check installs it and runs it.

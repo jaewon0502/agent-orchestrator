@@ -310,8 +310,7 @@ impl Engine<'_> {
                 acceptance::build_start_tree(self.git, &base, &pins, None)?
             };
             let seed = read::kv_get(self.conn, &key(c, "resume_seed"))?
-                .filter(|v| v["start_tree"] == start)
-                .and_then(|v| self.git.tree_of(v["tree"].as_str()?).ok());
+                .and_then(|seed| super::seed::tree(self.git, &seed, &start));
             (base, start, seed)
         };
         let problems = intake::base_tree_problems(&c.spec, &tree_paths(self.git, &start)?);

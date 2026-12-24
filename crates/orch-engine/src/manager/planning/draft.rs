@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 use crate::cards::{Code, IntakeError, Why, parse_cards};
 use crate::diff::valid_relative_path;
 use crate::loopback::{valid_mock, valid_route};
-use crate::manager::worker_status::MissingDependency;
+use crate::manager::worker_status::{MissingDependency, versions};
 use crate::model::CardSpec;
 use crate::phase0::proof::PROBES_MAX;
 use crate::phase0::proof::metric::{self, Datasets};
@@ -452,7 +452,7 @@ pub(super) fn blueprint(answer: &str, base: &Base<'_>) -> Result<Blueprint, Malf
             let spec = PackageSpec {
                 ecosystem: stack.ecosystem(),
                 name: p.name.clone(),
-                version_spec: p.versions.clone().filter(|v| !v.trim().is_empty()),
+                version_spec: versions(p.versions.clone()),
                 source: FROM_DESIGN.to_owned(),
                 approved_by: "blueprint_confirm".to_owned(),
                 request_id: None,

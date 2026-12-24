@@ -66,11 +66,12 @@ pub enum Installer {
 }
 
 impl Installer {
+    /// Of two for one language the first is used, as in [`Self::keeps`].
     const ALL: [Self; 6] = [
         Self::Uv,
         Self::Pip,
-        Self::Npm,
         Self::Pnpm,
+        Self::Npm,
         Self::Go,
         Self::Cargo,
     ];
@@ -257,13 +258,26 @@ fn contains(data: &[u8], text: &[u8]) -> bool {
 /// installs a folder of the project: such an environment holds code that a check is about.
 fn requirement_files(folder: &Path) -> Option<Vec<String>> {
     let entries = fs::read_dir(folder).into_iter().flatten().flatten();
-    let mut left: Vec<String> = entries
+    let names: Vec<String> = entries
         .filter_map(|e| e.file_name().into_string().ok())
-        .filter(|n| n.starts_with("requirements") && n.ends_with(".txt"))
+        .collect();
+    let read = |name: &str| read_file(&folder.join(name));
+    requirement_names(names.iter().map(String::as_str), &read)
+}
+
+/// [`requirement_files`] of a project with the files `top` in its first folder, which `read`
+/// reads by their path.
+pub(super) fn requirement_names<'a>(
+    top: impl Iterator<Item = &'a str>,
+    read: &dyn Fn(&str) -> Option<Vec<u8>>,
+) -> Option<Vec<String>> {
+    let mut left: Vec<String> = top
+        .filter(|n| n.starts_with("requirements") && n.ends_with(".txt") && !n.contains('/'))
+        .map(str::to_owned)
         .collect();
     let mut found = Vec::new();
     while let Some(name) = left.pop() {
-        let Some(data) = read_file(&folder.join(&name)).filter(|_| !found.contains(&name)) else {
+        let Some(data) = read(&name).filter(|_| !found.contains(&name)) else {
             continue;
         };
         for line in String::from_utf8_lossy(&data).lines() {
@@ -666,8 +680,20 @@ pub(super) fn change(
     let before = read();
     if installer == Installer::Pip {
         let text = String::from_utf8_lossy(before[0].as_deref().unwrap_or_default()).into_owned();
-        fs::write(folder.join(installer.lock()), requirements(&text, asked))
-            .map_err(|_| Failure { log: Vec::new() })?;
+        let now = requirements(&text, asked);
+        if now != text
+            && asked.change != PackageChange::Remove
+            && requirement_files(folder).is_none()
+        {
+            // There is no environment for such a file, so nothing would install the package.
+            return Err(refused(format!(
+                "requirements.txt installs the project itself or names a file outside of it, so \
+                 the packages are those of the Python that runs orch: install {0} there, add the \
+                 line {0} to requirements.txt and try again",
+                asked.spec()
+            )));
+        }
+        fs::write(folder.join(installer.lock()), now).map_err(|_| Failure { log: Vec::new() })?;
     }
     let private = tempfile::tempdir().map_err(|_| Failure { log: Vec::new() })?;
     for args in steps(installer, folder, asked) {
@@ -765,7 +791,7 @@ fn steps(installer: Installer, folder: &Path, asked: &MissingDependency) -> Vec<
 }
 
 /// `requirements.txt` after a change: the lines that name the package go, and what it is now
-/// comes last.
+/// comes last. Nothing changes when the one line for it says so already.
 fn requirements(text: &str, asked: &MissingDependency) -> String {
     let plain = |line: &str| -> String {
         let end = |c: char| !(c.is_ascii_alphanumeric() || "-_.".contains(c));
@@ -773,13 +799,14 @@ fn requirements(text: &str, asked: &MissingDependency) -> String {
         name.to_ascii_lowercase().replace(['_', '.'], "-")
     };
     let name = plain(&asked.name);
-    let mut lines: Vec<String> = text
-        .lines()
-        .filter(|line| plain(line) != name)
-        .map(str::to_owned)
-        .collect();
+    let (named, others): (Vec<&str>, Vec<&str>) = text.lines().partition(|l| plain(l) == name);
+    let spec = asked.spec();
+    let mut lines = others;
     if asked.change != PackageChange::Remove {
-        lines.push(asked.spec());
+        if named == [spec.as_str()] {
+            return text.to_owned();
+        }
+        lines.push(&spec);
     }
     lines.iter().map(|line| format!("{line}\n")).collect()
 }
@@ -1098,6 +1125,19 @@ ln -s ../packages/own node_modules/own
     }
 
     #[test]
+    fn a_change_and_the_installation_use_the_same_lock_file() {
+        let machine = Machine::new();
+        machine.write("package.json", "{}");
+        machine.write("package-lock.json", LOCK);
+        machine.write("pnpm-lock.yaml", "lockfileVersion: '9.0'\n");
+        let recipe = Recipe::read(Stack::Vitest, &machine.project()).unwrap();
+        assert_eq!(
+            Some(recipe.installer()),
+            Installer::keeps(Ecosystem::Npm, &machine.project())
+        );
+    }
+
+    #[test]
     fn a_failed_installation_says_why_and_rests() {
         let machine = Machine::new();
         machine.write("package.json", "{}");
@@ -1189,6 +1229,17 @@ ln -s ../packages/own node_modules/own
             let now = ("requirements.txt".to_owned(), now.as_bytes().to_vec());
             assert_eq!(files, [now]);
         }
+
+        // No environment is made from a file that installs the project itself: what it names comes
+        // from the Python that runs orch, and only the person installs there.
+        let pandas = asked(Pypi, "pandas", ">=2", Add);
+        machine.write("requirements.txt", "-e .\nattrs\n");
+        let why = change(&pandas).unwrap_err().log;
+        assert!(why[0].contains("pandas>=2"), "{why:?}");
+        assert!(change(&asked(Pypi, "attrs", "", Remove)).is_ok());
+        // A line that is there already stays where it is.
+        machine.write("requirements.txt", "-e .\npandas>=2\nattrs\n");
+        assert_eq!(change(&pandas).unwrap().1, []);
 
         let folder = machine.project();
         let line = |installer, what: &MissingDependency| {

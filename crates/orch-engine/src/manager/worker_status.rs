@@ -49,7 +49,7 @@ impl MissingDependency {
     /// The request, when the manager can take it.
     fn read(value: &Value) -> Option<Self> {
         let mut asked: Self = serde_json::from_value(value.clone()).ok()?;
-        asked.version_spec = asked.version_spec.filter(|v| !v.trim().is_empty());
+        asked.version_spec = versions(asked.version_spec);
         asked.reason = claim(&redact(&asked.reason), RULED_OUT_MAX_CHARS);
         asked.valid().then_some(asked)
     }
@@ -59,7 +59,7 @@ impl MissingDependency {
     #[must_use]
     pub fn valid(&self) -> bool {
         valid_name(self.ecosystem, &self.name)
-            && valid_versions(self.version_spec.as_deref().unwrap_or("1"))
+            && valid_versions(self.ecosystem, self.version_spec.as_deref().unwrap_or("1"))
     }
 
     /// Name and versions as the package manager and the person read them, such as `pandas>=2`
@@ -109,12 +109,31 @@ fn valid_name(ecosystem: Ecosystem, name: &str) -> bool {
     known && name.len() <= 200
 }
 
-fn valid_versions(spec: &str) -> bool {
+/// `text` unless it asks for no version of its own, in the words models use for that.
+pub(crate) fn versions(text: Option<String>) -> Option<String> {
+    text.filter(|v| !["", "*", "any", "latest"].contains(&&*v.trim().to_ascii_lowercase()))
+}
+
+fn valid_versions(ecosystem: Ecosystem, spec: &str) -> bool {
     spec.len() <= 100
         && !spec.starts_with('-')
         && spec
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || " .,*+-_^~<>=!|".contains(c))
+        && (ecosystem != Ecosystem::Pypi || conditions(spec))
+}
+
+/// Whether `spec` is one version, or conditions such as `>=2,<3`. pip and uv read the text right
+/// after the name, so anything else would be the name of another package.
+fn conditions(spec: &str) -> bool {
+    const SIGNS: [&str; 8] = ["===", "==", ">=", "<=", "~=", "!=", "<", ">"];
+    let number = |text: &str| text.trim_start().starts_with(|c: char| c.is_ascii_digit());
+    number(spec)
+        || spec.split(',').all(|part| {
+            let part = part.trim_start();
+            let version = SIGNS.iter().find_map(|sign| part.strip_prefix(sign));
+            version.is_some_and(number)
+        })
 }
 
 /// Accept either a structured object or one JSON encoding of that object.
@@ -212,6 +231,10 @@ mod tests {
             ("pypi", "ruff", "0.9.1", "ruff==0.9.1"),
             ("npm", "@types/node", "^24", "@types/node@^24"),
             ("npm", "react", " ", "react"),
+            // Words for no version of their own, which pip would read as a part of the name.
+            ("pypi", "pandas", "latest", "pandas"),
+            ("pypi", "pandas", " Any ", "pandas"),
+            ("npm", "react", "*", "react"),
             ("crates", "serde_json", "1", "serde_json@1"),
             (
                 "go",
@@ -230,6 +253,10 @@ mod tests {
             ("pypi", "../a", ""),
             ("pypi", "--index-url", ""),
             ("pypi", "a", "@ file:///tmp/a"),
+            ("pypi", "pandas", "stable"),
+            ("pypi", "pandas", "^2"),
+            ("pypi", "pandas", ">=2,extra"),
+            ("pypi", "pandas", "-dev"),
             ("npm", "a/b", ""),
             ("npm", "a", "npm:b@1"),
             ("npm", "a", "github:b/c"),
