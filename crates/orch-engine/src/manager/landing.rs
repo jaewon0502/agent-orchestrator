@@ -18,7 +18,9 @@
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs;
-use std::os::unix::fs::MetadataExt as _;
+use std::io::{ErrorKind, Read as _};
+use std::os::unix::ffi::OsStringExt as _;
+use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 
 use orch_contract::LandingTarget;
@@ -36,6 +38,9 @@ pub enum FallbackReason {
     DirtyWorktree,
     /// The person's default branch has commits not present on canonical `main` (not fast-forward).
     NotFastForward,
+    /// Another work tree or an unfinished rebase holds the person's default branch, the config
+    /// defines a filter driver a checkout would run, or git refused the merge.
+    NotMovable,
 }
 
 /// Result of a local landing attempt.
@@ -144,16 +149,17 @@ pub fn free_branch(
     (!ours).then(|| next_available_branch(&source, &format!("orch/{goal_id}")))
 }
 
-/// Whether orch may move the branch at `current`: no worktree has it checked out, and it is
-/// new or still where orch left it.
+/// Whether orch may move the branch at `current`: no worktree has it checked out or is in the
+/// middle of rebasing it, and it is new or still where orch left it.
 fn may_move(
     source: &Path,
     full_ref: &str,
     current: Option<&str>,
     last_landed_sha: Option<&str>,
 ) -> Result<bool, LandingError> {
-    Ok(checked_out_worktrees_for(source, full_ref)?.is_empty()
-        && (current.is_none() || current == last_landed_sha))
+    Ok((current.is_none() || current == last_landed_sha)
+        && checked_out_worktrees_for(source, full_ref)?.is_empty()
+        && !held_by_rebase(source, full_ref)?)
 }
 
 /// Read-only preview of how many commits will land for `req` without mutating either repository.
@@ -408,6 +414,7 @@ pub fn land(req: &LandingRequest<'_>) -> Result<LandingOutcome, LandingError> {
             req.default_branch,
             &sha,
             req.last_landed_branch_sha,
+            req.guard,
         ),
         _ => Err(LandingError::UnsupportedTarget),
     }
@@ -481,6 +488,7 @@ fn land_main(
     default_branch: &str,
     sha: &str,
     last_landed_branch_sha: Option<&str>,
+    guard: &FolderGuard,
 ) -> Result<LandingOutcome, LandingError> {
     let full_ref = format!("refs/heads/{default_branch}");
     if is_symbolic_ref(source, &full_ref) {
@@ -489,16 +497,16 @@ fn land_main(
         ));
     }
     let checked_out_in = checked_out_worktrees_for(source, &full_ref)?;
-    // If the default branch is checked out in another linked worktree, do not move its ref
-    // out from under that worktree; fall back to branch landing instead.
-    if checked_out_in.iter().any(|p| p != source) {
+    // If the default branch is checked out in another linked worktree, or a rebase of it is not
+    // finished, do not move its ref out from under that; fall back to branch landing instead.
+    if checked_out_in.iter().any(|p| p != source) || held_by_rebase(source, &full_ref)? {
         return land_branch(
             source,
             goal_id,
             branch,
             sha,
             last_landed_branch_sha,
-            Some((FallbackReason::DirtyWorktree, default_branch)),
+            Some((FallbackReason::NotMovable, default_branch)),
         );
     }
     let head_ref = symbolic_head(source);
@@ -506,7 +514,7 @@ fn land_main(
     let existing = resolve_ref_commit(source, &full_ref);
 
     if checked_out {
-        if worktree_is_dirty(source)? {
+        if worktree_is_dirty(source, guard)? {
             return land_branch(
                 source,
                 goal_id,
@@ -540,7 +548,7 @@ fn land_main(
                 branch,
                 sha,
                 last_landed_branch_sha,
-                Some((FallbackReason::DirtyWorktree, default_branch)),
+                Some((FallbackReason::NotMovable, default_branch)),
             );
         }
         let commits = count_commits(source, existing.as_deref(), sha);
@@ -571,7 +579,7 @@ fn land_main(
             {
                 FallbackReason::NotFastForward
             } else {
-                FallbackReason::DirtyWorktree
+                FallbackReason::NotMovable
             };
             return land_branch(
                 source,
@@ -699,6 +707,71 @@ pub(super) fn checked_out_worktrees_for(
     Ok(matched)
 }
 
+/// Whether an unfinished rebase in any work tree (main or linked) goes back to `full_ref` or
+/// moves it at its end. `HEAD` is detached meanwhile, so [`checked_out_worktrees_for`] does not
+/// see it, and `git rebase --abort` puts the branch back to its old commit whatever it holds by
+/// then. Fails closed: a state file that cannot be read counts.
+pub(super) fn held_by_rebase(dir: &Path, full_ref: &str) -> Result<bool, LandingError> {
+    let failed = LandingError::GitFailed("git directory lookup failed");
+    let args = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
+    let mut common = run_git(dir, true, &args).ok_or_else(|| failed.clone())?;
+    if common.pop() != Some(b'\n') {
+        return Err(failed);
+    }
+    let common = PathBuf::from(OsString::from_vec(common));
+    let mut git_dirs = Vec::new();
+    match fs::read_dir(common.join("worktrees")) {
+        Ok(linked) => {
+            for entry in linked {
+                git_dirs.push(entry.map_err(|_| failed.clone())?.path());
+            }
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(_) => return Err(failed),
+    }
+    git_dirs.push(common);
+    Ok(git_dirs.iter().any(|git_dir| {
+        REBASE_REFS
+            .iter()
+            .any(|file| may_name_ref(&git_dir.join(file), full_ref))
+    }))
+}
+
+/// Where a rebase that stopped keeps, in the git directory of its work tree, the branch it goes
+/// back to and, with `--update-refs`, the others it moves.
+const REBASE_REFS: [&str; 3] = [
+    "rebase-merge/head-name",
+    "rebase-merge/update-refs",
+    "rebase-apply/head-name",
+];
+/// Longest file of [`REBASE_REFS`] read.
+const MAX_REBASE_REFS_BYTES: u64 = 64 * 1024;
+
+/// Whether `file` has the line `full_ref`, or is there but cannot be read whole.
+fn may_name_ref(file: &Path, full_ref: &str) -> bool {
+    let mut text = Vec::new();
+    // Non-blocking, so a FIFO in its place cannot hold the open.
+    let opened = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(file);
+    let read = opened.and_then(|f| {
+        if !f.metadata()?.is_file() {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        f.take(MAX_REBASE_REFS_BYTES + 1).read_to_end(&mut text)
+    });
+    match read {
+        Ok(len) => {
+            len as u64 > MAX_REBASE_REFS_BYTES
+                || text
+                    .split(|&b| b == b'\n')
+                    .any(|line| line == full_ref.as_bytes())
+        }
+        Err(e) => !matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory),
+    }
+}
+
 pub(super) fn is_symbolic_ref(dir: &Path, full_ref: &str) -> bool {
     run_git(dir, true, &["symbolic-ref", "--quiet", "--", full_ref]).is_some()
 }
@@ -807,8 +880,8 @@ pub(super) fn symbolic_head(dir: &Path) -> Option<String> {
 /// count ([`folder::dirty_files`]), which runs none of the filters, fsmonitor or submodule
 /// statuses the folder names. An unknown count is dirty, so landing leaves the work tree alone
 /// and lands a branch. Never `Err`; the `Result` stays for its callers.
-pub(super) fn worktree_is_dirty(dir: &Path) -> Result<bool, LandingError> {
-    Ok(folder::dirty_files(dir).is_none_or(|n| n > 0))
+pub(super) fn worktree_is_dirty(dir: &Path, guard: &FolderGuard) -> Result<bool, LandingError> {
+    Ok(folder::dirty_files(dir, guard).is_none_or(|n| n > 0))
 }
 
 pub(super) fn is_ancestor(dir: &Path, ancestor: &str, descendant: &str) -> bool {
@@ -1040,6 +1113,44 @@ pub(super) mod tests {
         );
         assert_ne!(human_sha, sha3);
         assert!(!repos.hook_marker.exists());
+    }
+
+    #[test]
+    fn a_file_the_person_ignores_everywhere_does_not_keep_a_landing_off_main() {
+        let repos = Repos::new("main");
+        let home = repos.guard.home.as_deref().unwrap();
+        fs::write(
+            home.join(".gitconfig"),
+            "[core]\n\texcludesFile = ~/ignored\n",
+        )
+        .unwrap();
+        fs::write(home.join("ignored"), ".DS_Store\n").unwrap();
+        fs::write(repos.source.join(".DS_Store"), "mine\n").unwrap();
+        let land_main = || {
+            land(&LandingRequest {
+                goal_id: "G3",
+                canonical_repo: &repos.canonical,
+                source_repo: &repos.source,
+                default_branch: "main",
+                target: LandingTarget::Main,
+                branch: None,
+                last_landed_branch_sha: None,
+                guard: &repos.guard,
+            })
+            .unwrap()
+        };
+        let sha = repos.add_canonical_commit("app.txt", "v2\n", "ship");
+        assert!(matches!(land_main(), LandingOutcome::Landed { .. }));
+        assert_eq!(git(&repos.source, &["rev-parse", "main"]), sha);
+
+        // A landing never writes over it.
+        repos.add_canonical_commit(".DS_Store", "theirs\n", "ship");
+        let out = land_main();
+        assert!(matches!(out, LandingOutcome::FellBackToBranch { .. }));
+        assert_eq!(
+            fs::read_to_string(repos.source.join(".DS_Store")).unwrap(),
+            "mine\n"
+        );
     }
 
     #[test]
@@ -1289,7 +1400,7 @@ pub(super) mod tests {
         assert_eq!(
             out,
             LandingOutcome::FellBackToBranch {
-                reason: FallbackReason::DirtyWorktree,
+                reason: FallbackReason::NotMovable,
                 skipped_default: "main".into(),
                 ref_name: "orch/G7".into(),
                 sha,
@@ -1300,6 +1411,88 @@ pub(super) mod tests {
             resolve_ref_commit(&repos2.source, "refs/heads/main").as_deref(),
             Some(base.as_str())
         );
+    }
+
+    /// Start a rebase of the branch checked out in `dir` that stops at once, with a clean tree.
+    fn stop_in_a_rebase(dir: &Path) {
+        git(
+            dir,
+            &["-c", "sequence.editor=echo break >", "rebase", "-i", "HEAD"],
+        );
+        assert_eq!(symbolic_head(dir), None, "HEAD is detached meanwhile");
+    }
+
+    /// `git rebase --abort` puts the branch back to its old commit, whatever it holds by then.
+    #[test]
+    fn a_branch_in_the_middle_of_a_rebase_is_not_moved() {
+        let repos = Repos::new("main");
+        let source = &repos.source;
+        let tip = |branch: &str| resolve_ref_commit(source, &format!("refs/heads/{branch}"));
+        let land_on = |target, last: Option<&str>| {
+            land(&LandingRequest {
+                goal_id: "G3",
+                canonical_repo: &repos.canonical,
+                source_repo: source,
+                default_branch: "main",
+                target,
+                branch: None,
+                last_landed_branch_sha: last,
+                guard: &repos.guard,
+            })
+            .unwrap()
+        };
+        let base = tip("main").unwrap();
+        let sha1 = repos.add_canonical_commit("app.txt", "v2\n", "card 1");
+
+        // The default branch: the goal goes to its own branch.
+        stop_in_a_rebase(source);
+        let out = land_on(LandingTarget::Main, None);
+        assert!(
+            matches!(&out, LandingOutcome::FellBackToBranch { ref_name, .. } if ref_name == "orch/G3"),
+            "{out:?}"
+        );
+        assert_eq!(tip("main"), Some(base));
+        assert_eq!(tip("orch/G3"), Some(sha1.clone()));
+        git(source, &["rebase", "--abort"]);
+
+        // The goal's branch, in a linked work tree: nothing takes its place.
+        let linked = repos._tmp.path().join("linked");
+        git(
+            source,
+            &["worktree", "add", "-q", linked.to_str().unwrap(), "orch/G3"],
+        );
+        stop_in_a_rebase(&linked);
+        repos.add_canonical_commit("app.txt", "v3\n", "card 2");
+        let out = land_on(LandingTarget::Branch, Some(&sha1));
+        assert!(
+            matches!(out, LandingOutcome::BranchDiverged { .. }),
+            "{out:?}"
+        );
+        assert_eq!(tip("orch/G3"), Some(sha1.clone()));
+
+        // Once the rebase is over and the branch let go, the same landing works.
+        git(&linked, &["rebase", "--abort"]);
+        git(&linked, &["checkout", "-q", "--detach"]);
+        let out = land_on(LandingTarget::Branch, Some(&sha1));
+        assert!(matches!(out, LandingOutcome::Landed { .. }), "{out:?}");
+    }
+
+    /// A folder that came from somebody else can hold a FIFO there, and no writer ever comes.
+    #[test]
+    fn a_fifo_in_place_of_a_rebase_file_holds_the_branch_and_not_the_manager() {
+        let repos = Repos::new("main");
+        let state = repos.source.join(".git/rebase-merge");
+        fs::create_dir(&state).unwrap();
+        let made = std::process::Command::new("mkfifo")
+            .arg(state.join("head-name"))
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let source = repos.source.clone();
+        std::thread::spawn(move || tx.send(held_by_rebase(&source, "refs/heads/main")));
+        let held = rx.recv_timeout(std::time::Duration::from_secs(20));
+        assert!(matches!(held, Ok(Ok(true))), "{held:?}");
     }
 
     #[test]
@@ -1351,7 +1544,7 @@ pub(super) mod tests {
 
         // Person has an ignored local.txt with "original" (git status is clean!).
         fs::write(repos.source.join("local.txt"), "original\n").unwrap();
-        assert!(!worktree_is_dirty(&repos.source).unwrap());
+        assert!(!worktree_is_dirty(&repos.source, &repos.guard).unwrap());
 
         let out = land(&LandingRequest {
             goal_id: "G8",
@@ -1367,7 +1560,7 @@ pub(super) mod tests {
         assert_eq!(
             out,
             LandingOutcome::FellBackToBranch {
-                reason: FallbackReason::DirtyWorktree,
+                reason: FallbackReason::NotMovable,
                 skipped_default: "main".into(),
                 ref_name: "orch/G8".into(),
                 sha: incoming_sha,
@@ -1382,7 +1575,7 @@ pub(super) mod tests {
             resolve_ref_commit(&repos.source, "refs/heads/main").as_deref(),
             Some(base.as_str())
         );
-        assert!(!worktree_is_dirty(&repos.source).unwrap());
+        assert!(!worktree_is_dirty(&repos.source, &repos.guard).unwrap());
     }
 
     #[test]
@@ -1418,7 +1611,7 @@ pub(super) mod tests {
             resolve_ref_commit(&repos.source, "refs/heads/main").as_deref(),
             Some(sha.as_str())
         );
-        assert!(!worktree_is_dirty(&repos.source).unwrap());
+        assert!(!worktree_is_dirty(&repos.source, &repos.guard).unwrap());
     }
 
     #[test]
@@ -1452,7 +1645,7 @@ pub(super) mod tests {
             Some(base.as_str())
         );
         assert!(is_symbolic_ref(&repos.source, "refs/heads/orch/G10"));
-        assert!(!worktree_is_dirty(&repos.source).unwrap());
+        assert!(!worktree_is_dirty(&repos.source, &repos.guard).unwrap());
 
         // Symbolic ref passed as default_branch for Main landing must also be refused.
         git(
@@ -1479,7 +1672,7 @@ pub(super) mod tests {
             Some(base.as_str())
         );
         assert!(is_symbolic_ref(&repos.source, "refs/heads/main-alias"));
-        assert!(!worktree_is_dirty(&repos.source).unwrap());
+        assert!(!worktree_is_dirty(&repos.source, &repos.guard).unwrap());
     }
 
     #[test]
@@ -1498,7 +1691,11 @@ pub(super) mod tests {
                     let head = resolve_ref_commit(&l.repo, "refs/remotes/origin/HEAD");
                     assert_eq!(head, None, "{lure:?}");
                     // The count fails on the missing HEAD commit: unknown, so dirty.
-                    assert_eq!(worktree_is_dirty(&l.repo), Ok(true), "{lure:?}");
+                    assert_eq!(
+                        worktree_is_dirty(&l.repo, &FolderGuard::default()),
+                        Ok(true),
+                        "{lure:?}"
+                    );
                 },
                 || run_git_command(&l.repo, true, &read),
             );
@@ -1529,7 +1726,7 @@ pub(super) mod tests {
         match out {
             Ok(LandingOutcome::Landed { ref_name, .. }) => Ends::Landed(ref_name),
             Ok(LandingOutcome::FellBackToBranch {
-                reason: FallbackReason::DirtyWorktree,
+                reason: FallbackReason::DirtyWorktree | FallbackReason::NotMovable,
                 ref_name,
                 ..
             }) => Ends::FellBack(ref_name),
@@ -1575,7 +1772,7 @@ pub(super) mod tests {
         for lure in lures::ALL {
             let folder = Folder::new(lure);
             folder.stale();
-            let dirty = worktree_is_dirty(&folder.source);
+            let dirty = worktree_is_dirty(&folder.source, &folder.guard);
             wrong.extend(folder.trespasses("dirty check"));
             if dirty != Ok(expected(lure).0) {
                 wrong.push(format!("{lure:?} dirty check: {dirty:?}"));

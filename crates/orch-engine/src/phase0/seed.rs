@@ -8,7 +8,7 @@
 //! alternates, or `git worktree`). Every git here runs through [`super::git::run`], with a
 //! deadline and a stdout cap.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::Path;
 
@@ -16,10 +16,15 @@ use orch_contract::{
     ArtifactForm, Blueprint, FolderKind, MessageKey, MessageRef, PrepareProgress, PrepareStep,
     SkeletonKind, StepStatus,
 };
+use orch_store::read::kv_get;
 use orch_store::v4::RepoProfileRow;
+use orch_store::write::kv_set;
+use orch_store::{Connection, StoreError, Transaction};
+use unicode_normalization::UnicodeNormalization as _;
 
 use super::folder::{self, FolderGuard};
 use super::git::{self, Limits, Opts, PLUMBING, WHOLE_REPO};
+use crate::casefold::casefold;
 use crate::diff::valid_relative_path;
 use crate::hex;
 
@@ -58,6 +63,10 @@ pub struct SeedOutcome {
 pub enum SeedError {
     Invalid(&'static str),
     InvalidSkeletonPath(String),
+    /// Files of the person's repository that the disk takes for one.
+    SameNameOnDisk(Vec<String>),
+    /// Canonical `main` is on a commit the manager did not put there ([`is_known_main`]).
+    MainMoved,
     BaselineFailed,
     GitFailed(&'static str),
     /// The person's repository has commits, but none on this branch: canonical `main` could
@@ -110,10 +119,27 @@ impl<R: FnMut(&[(PrepareStep, StepStatus)]) -> bool> Progress<R> {
     }
 }
 
+/// Which commits canonical `main` may be on (§7.1), kept by the manager: the preparation runs
+/// beside it, without the database.
+pub trait KnownMain {
+    /// Whether `main` is on a commit the manager put there ([`is_known_main`]).
+    ///
+    /// # Errors
+    /// [`SeedError::Stopped`] when nobody answers any more.
+    fn knows(&mut self, main: &str) -> Result<bool, SeedError>;
+
+    /// Write down where `main` may be from now on ([`remember_main`]), before it moves there.
+    ///
+    /// # Errors
+    /// As [`Self::knows`]. Nothing may move then.
+    fn record(&mut self, mains: Vec<Option<String>>) -> Result<(), SeedError>;
+}
+
 /// Execute Screen 2 deterministic preparation (DESIGN.md §25.3): the git work, without the
 /// database, so that it can run beside the manager. `baseline_check` runs on the prepared Seed
 /// worktree before canonical `main` moves. `report` gets the steps whenever one changed, and
 /// ends the preparation with `false`. When a step fails it is the one last reported as running.
+/// `mains` hears where canonical `main` goes before it moves.
 ///
 /// # Errors
 /// Returns [`SeedError`] on invalid inputs/paths, baseline check failure, git failure, I/O error,
@@ -123,6 +149,7 @@ pub fn prepare_seed(
     now: f64,
     mut baseline_check: impl FnMut(&Path) -> Result<bool, SeedError>,
     report: impl FnMut(&[(PrepareStep, StepStatus)]) -> bool,
+    mains: &mut impl KnownMain,
 ) -> Result<SeedOutcome, SeedError> {
     if !now.is_finite() {
         return Err(SeedError::Invalid("now must be finite"));
@@ -173,15 +200,19 @@ pub fn prepare_seed(
             "source_repo no longer passes the Screen 0 repository checks",
         ));
     }
-    if req.source_kind == FolderKind::Git && has_default_branch(req)? {
-        import_source(
-            req.canonical_repo,
-            req.source_repo,
-            req.default_branch,
-            req.guard,
-        )?;
-    }
-    let initial_main = rev_parse_commit(req.canonical_repo, "refs/heads/main");
+    let main = rev_parse_commit(req.canonical_repo, "refs/heads/main");
+    let known = match &main {
+        Some(main) => mains.knows(main)?,
+        None => true,
+    };
+    let initial_main = if req.source_kind == FolderKind::Git && has_default_branch(req)? {
+        Some(import_source(req, main, known, mains)?)
+    } else if known {
+        main
+    } else {
+        // A commit of somebody else is not to become the start of a goal, and so a known one.
+        return Err(SeedError::MainMoved);
+    };
     progress.set(PrepareStep::Canonical, StepStatus::Ok)?;
 
     // 2. Materialize deterministic Seed tree in an isolated scratch repo and freeze the intended
@@ -332,6 +363,8 @@ pub fn prepare_seed(
                 "fetch seed commit into canonical failed",
             ));
         }
+        // Written first: a stop in between must not leave main where nobody knows it.
+        mains.record(vec![initial_main.clone(), Some(sha.clone())])?;
         move_main(
             req.canonical_repo,
             initial_main.as_deref(),
@@ -514,6 +547,43 @@ fn default_gitignore(form: ArtifactForm) -> &'static str {
     }
 }
 
+/// Two files of `commit` that the disk would take for one, as git found the disk to be when it
+/// made the canonical repository: names that differ in letter case, or in their Unicode form. No
+/// work folder can hold both. Empty when there are none.
+fn same_name_on_disk(canonical: &Path, commit: &str) -> Result<Vec<String>, SeedError> {
+    let set = |key| {
+        let args = ["config", "--type=bool", "--get", key];
+        run_git(canonical, true, PLUMBING, &args).is_some_and(|out| out == b"true\n")
+    };
+    let (case, form) = (set("core.ignoreCase"), set("core.precomposeUnicode"));
+    if !case && !form {
+        return Ok(Vec::new());
+    }
+    let args = ["ls-tree", "-r", "-z", "--name-only", commit];
+    let out = run_git(canonical, true, git::STATUS, &args)
+        .ok_or(SeedError::GitFailed("listing the source files failed"))?;
+    let mut seen: HashMap<String, &str> = HashMap::new();
+    // A name that is not UTF-8 cannot be on such a disk at all.
+    for path in out
+        .split(|&b| b == 0)
+        .filter_map(|p| std::str::from_utf8(p).ok())
+    {
+        let mut key = path.to_owned();
+        if form {
+            key = key.nfc().collect();
+        }
+        if case {
+            key = casefold(&key);
+        }
+        if let Some(other) = seen.insert(key, path)
+            && other != path
+        {
+            return Ok(vec![other.to_owned(), path.to_owned()]);
+        }
+    }
+    Ok(Vec::new())
+}
+
 fn materialize_seed_tree(scratch: &Path, req: &SeedRequest<'_>) -> Result<(), SeedError> {
     // 1. .gitignore (never overwrite an existing repo's .gitignore)
     let gitignore = scratch.join(".gitignore");
@@ -567,6 +637,60 @@ fn materialize_seed_tree(scratch: &Path, req: &SeedRequest<'_>) -> Result<(), Se
     }
 
     Ok(())
+}
+
+fn known_main_key(repo_id: &str) -> String {
+    format!("repo:{repo_id}:known_main")
+}
+
+/// Record where canonical `main` may be apart from the merges and undos made since, whose
+/// commits are in their `merges` rows. `None` is a repository without a `main` yet.
+pub(crate) fn remember_main(
+    tx: &Transaction<'_>,
+    repo_id: &str,
+    mains: &[Option<String>],
+    now: f64,
+) -> Result<(), StoreError> {
+    let value = serde_json::json!({"commits": mains, "at": now});
+    kv_set(tx, &known_main_key(repo_id), &value, now)
+}
+
+/// Whether canonical `main` is on a commit the manager put there, or a person accepted (§7.1):
+/// a recorded one, or that of a merge or an undo, as long as no later merge built on it. One
+/// that was interrupted after it moved `main` counts. A repository without a record passes.
+pub(crate) fn is_known_main(
+    conn: &Connection,
+    repo_id: &str,
+    main: Option<&str>,
+) -> Result<bool, StoreError> {
+    let Some(record) = kv_get(conn, &known_main_key(repo_id))? else {
+        return Ok(true);
+    };
+    let recorded = record["commits"]
+        .as_array()
+        .is_some_and(|mains| mains.contains(&serde_json::json!(main)));
+    let Some(main) = main else {
+        return Ok(recorded);
+    };
+    // A person can accept a main that went back to an older commit: only what was merged after
+    // the record leaves a recorded commit behind.
+    let since = if recorded {
+        record["at"].as_f64()
+    } else {
+        None
+    };
+    let (merged, left): (bool, bool) = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM merges \
+                        WHERE repo_id = ?1 AND status IN ('merged', 'committing') \
+                          AND candidate_sha = ?2), \
+                EXISTS (SELECT 1 FROM merges \
+                        WHERE repo_id = ?1 AND status = 'merged' AND expected_old_sha = ?2 \
+                          AND candidate_sha <> ?2 \
+                          AND (?3 IS NULL OR COALESCE(merged_at, updated_at) >= ?3))",
+        (repo_id, main, since),
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    Ok((recorded || merged) && !left)
 }
 
 fn build_repo_profile_row(req: &SeedRequest<'_>, now: f64) -> Result<RepoProfileRow, SeedError> {
@@ -633,35 +757,63 @@ fn build_repo_profile_row(req: &SeedRequest<'_>, now: f64) -> Result<RepoProfile
     })
 }
 
-/// Bring `branch` of the person's repository into the canonical `main`: `main` starts there, or
-/// moves on to it while it holds nothing of its own. A `main` with work of its own stays as it
+/// Bring the default branch of the person's repository into canonical `main`: `main` starts there,
+/// or moves on to it while it holds nothing of its own. A `main` with work of its own stays as it
 /// is, whatever the person committed since: the goal was planned from it ([`planning_commit`]).
+/// It moves only once the commit has been checked and recorded: the person may still rewrite one
+/// that is refused, and everything stops on a `main` that is not recorded. Returns where it is.
 ///
 /// # Errors
-/// When the folder no longer passes the Screen 0 checks or the branch cannot be fetched.
-pub(crate) fn import_source(
-    canonical: &Path,
-    source: &Path,
-    branch: &str,
-    guard: &FolderGuard,
-) -> Result<(), SeedError> {
-    fetch_source(canonical, source, branch, guard, &[])?;
-    let source_sha = rev_parse_commit(canonical, "FETCH_HEAD")
-        .ok_or(SeedError::GitFailed("fetched source commit missing"))?;
-    let main = rev_parse_commit(canonical, "refs/heads/main");
-    let old = match main.as_deref() {
-        None => None,
-        Some(main) if main != source_sha && is_ancestor(canonical, main, &source_sha)? => {
-            Some(main)
-        }
-        Some(_) => return Ok(()),
-    };
-    move_main(
+/// When the folder no longer passes the Screen 0 checks, the branch cannot be fetched, the disk
+/// would take two of its files for one, or `main` holds work that is not `known`.
+fn import_source(
+    req: &SeedRequest<'_>,
+    main: Option<String>,
+    known: bool,
+    mains: &mut impl KnownMain,
+) -> Result<String, SeedError> {
+    let canonical = req.canonical_repo;
+    fetch_source(
         canonical,
-        old,
-        &source_sha,
-        "move canonical main to the source failed",
-    )
+        req.source_repo,
+        req.default_branch,
+        req.guard,
+        &[],
+    )?;
+    let tip = rev_parse_commit(canonical, "FETCH_HEAD")
+        .ok_or(SeedError::GitFailed("fetched source commit missing"))?;
+    let next = match &main {
+        Some(main) if *main != tip && !is_ancestor(canonical, main, &tip)? => {
+            if !known {
+                return Err(SeedError::MainMoved);
+            }
+            main.clone()
+        }
+        _ => tip,
+    };
+    let same = same_name_on_disk(canonical, &next)?;
+    if !same.is_empty() {
+        return Err(SeedError::SameNameOnDisk(same));
+    }
+    let stays = main.as_ref() == Some(&next);
+    if stays && known {
+        return Ok(next);
+    }
+    // Where it is now stays known too, in case it does not move after all.
+    let mut commits = vec![Some(next.clone())];
+    if known {
+        commits.push(main.clone());
+    }
+    mains.record(commits)?;
+    if !stays {
+        move_main(
+            canonical,
+            main.as_deref(),
+            &next,
+            "move canonical main to the source failed",
+        )?;
+    }
+    Ok(next)
 }
 
 /// The commit a goal is planned from: the tip of `branch` in the person's repository, or the
@@ -671,7 +823,7 @@ pub(crate) fn import_source(
 /// collects none by itself here (`gc.auto=0`), and the next planning call brings them again.
 ///
 /// # Errors
-/// As [`import_source`].
+/// When the folder no longer passes the Screen 0 checks or the branch cannot be fetched.
 pub(crate) fn planning_commit(
     canonical: &Path,
     source: &Path,
@@ -776,7 +928,7 @@ fn run_git(dir: &Path, read_only: bool, limits: Limits, args: &[&str]) -> Option
 mod tests {
     use super::*;
     use orch_contract::{DisplayText, SkeletonEntry, TextOrigin};
-    use orch_store::{Connection, v4};
+    use orch_store::v4;
 
     /// A guard with no orch roots, for tests about something else.
     static OPEN_GUARD: FolderGuard = FolderGuard {
@@ -799,15 +951,40 @@ mod tests {
         panic!("no blueprint in s1_web.json");
     }
 
-    /// [`super::prepare_seed`] with its profile stored, as the manager does.
+    /// The manager's part, done at once. A database failure ends the preparation, as one of the
+    /// manager does.
+    struct Known<'a>(&'a mut Connection, &'a str);
+
+    impl KnownMain for Known<'_> {
+        fn knows(&mut self, main: &str) -> Result<bool, SeedError> {
+            is_known_main(self.0, self.1, Some(main)).map_err(|_| SeedError::Stopped)
+        }
+
+        fn record(&mut self, mains: Vec<Option<String>>) -> Result<(), SeedError> {
+            orch_store::write(self.0, |tx| remember_main(tx, self.1, &mains, NOW))
+                .map_err(|_| SeedError::Stopped)
+        }
+    }
+
+    fn main_is_known(conn: &Connection, canonical: &Path) -> bool {
+        let main = rev_parse_commit(canonical, "refs/heads/main");
+        is_known_main(conn, "R1", main.as_deref()).unwrap()
+    }
+
+    /// [`super::prepare_seed`] with what came of it stored, as the manager does.
     fn prepare_seed(
         conn: &mut Connection,
         req: &SeedRequest<'_>,
         now: f64,
         check: impl FnMut(&Path) -> Result<bool, SeedError>,
     ) -> Result<SeedOutcome, SeedError> {
-        let out = super::prepare_seed(req, now, check, |_| true)?;
-        orch_store::write(conn, |tx| v4::upsert_repo_profile(tx, &out.profile)).unwrap();
+        let mut known = Known(conn, req.repo_id);
+        let out = super::prepare_seed(req, now, check, |_| true, &mut known)?;
+        orch_store::write(conn, |tx| {
+            v4::upsert_repo_profile(tx, &out.profile)?;
+            remember_main(tx, req.repo_id, &[Some(out.seed_sha.clone())], NOW)
+        })
+        .unwrap();
         Ok(out)
     }
 
@@ -1311,6 +1488,200 @@ mod tests {
         assert_eq!(git::testing::running_with(tmp.path()), Vec::<String>::new());
     }
 
+    /// Commit `path` with the content of `app.txt` in `source`, without writing it to the disk.
+    fn commit_name(source: &Path, path: &str) {
+        let blob = run_git(source, true, PLUMBING, &["rev-parse", "HEAD:app.txt"]).unwrap();
+        let blob = String::from_utf8(blob).unwrap();
+        let entry = format!("100644,{},{path}", blob.trim());
+        let add = ["update-index", "--add", "--cacheinfo", &entry];
+        assert!(run_git(source, false, PLUMBING, &add).is_some());
+        let dev = Opts {
+            limits: WHOLE_REPO,
+            read_only: false,
+            config: &["user.name=dev", "user.email=dev@local"],
+            env: &[],
+        };
+        assert!(git::run(source, &["commit", "-q", "-m", path], dev).is_some());
+    }
+
+    /// As on macOS, where no work folder can hold both files.
+    #[test]
+    fn two_files_the_disk_takes_for_one_stop_seed_until_the_person_renames_one() {
+        for (key, names) in [
+            ("core.ignoreCase", ["README.md", "Readme.md"]),
+            (
+                "core.precomposeUnicode",
+                ["\u{1112}\u{1161}\u{11ab}.md", "\u{d55c}.md"],
+            ),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let source = git_source(tmp.path());
+            let canonical = tmp.path().join("canonical.git");
+            fs::create_dir_all(&canonical).unwrap();
+            assert!(run_git(&canonical, false, PLUMBING, &["init", "--bare", "-q"]).is_some());
+            assert!(run_git(&canonical, false, PLUMBING, &["config", key, "true"]).is_some());
+            let (_db_dir, mut conn) = setup_db(&source, &canonical);
+            let bp = scenario_blueprint();
+            let req = git_request(&source, &canonical, &bp);
+            for name in names {
+                commit_name(&source, name);
+            }
+            match prepare_seed(&mut conn, &req, NOW, |_| Ok(true)) {
+                Err(SeedError::SameNameOnDisk(two)) => assert_eq!(two, names),
+                other => panic!("{key}: {other:?}"),
+            }
+
+            let gone = ["rm", "-q", "--cached", "--", names[1]];
+            assert!(run_git(&source, false, PLUMBING, &gone).is_some());
+            commit_name(&source, "other.md");
+            prepare_seed(&mut conn, &req, NOW, |_| Ok(true)).unwrap();
+        }
+    }
+
+    /// The person may rewrite the commit instead of adding one, and the merges of another goal
+    /// go by the main they know.
+    #[test]
+    fn canonical_main_stays_until_the_persons_commit_is_checked_and_recorded() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = git_source(tmp.path());
+        let canonical = tmp.path().join("canonical.git");
+        fs::create_dir_all(&canonical).unwrap();
+        for args in [
+            &["init", "--bare", "-q", "-b", "main"][..],
+            &["config", "core.ignoreCase", "true"],
+        ] {
+            assert!(run_git(&canonical, false, PLUMBING, args).is_some());
+        }
+        let (_db_dir, mut conn) = setup_db(&source, &canonical);
+        let bp = scenario_blueprint();
+        let req = git_request(&source, &canonical, &bp);
+        let first = prepare_seed(&mut conn, &req, NOW, |_| Ok(true)).unwrap();
+        let main = || rev_parse_commit(&canonical, "refs/heads/main");
+        let unmoved = |conn: &Connection| {
+            assert_eq!(main().as_ref(), Some(&first.seed_sha));
+            assert!(main_is_known(conn, &canonical));
+        };
+
+        // The goal lands, and the person goes on from there.
+        let landed = ["fetch", "-q", canonical.to_str().unwrap(), "main"];
+        assert!(run_git(&source, false, WHOLE_REPO, &landed).is_some());
+        let taken = ["merge", "-q", "--ff-only", "FETCH_HEAD"];
+        assert!(run_git(&source, false, WHOLE_REPO, &taken).is_some());
+        for name in ["README.md", "Readme.md"] {
+            commit_name(&source, name);
+        }
+        assert!(matches!(
+            prepare_seed(&mut conn, &req, NOW, |_| Ok(true)),
+            Err(SeedError::SameNameOnDisk(_))
+        ));
+        unmoved(&conn);
+
+        let gone = ["rm", "-q", "--cached", "--", "Readme.md"];
+        assert!(run_git(&source, false, PLUMBING, &gone).is_some());
+        let dev = Opts {
+            limits: WHOLE_REPO,
+            read_only: false,
+            config: &["user.name=dev", "user.email=dev@local"],
+            env: &[],
+        };
+        let amend = ["commit", "-q", "--amend", "--allow-empty", "-m", "one file"];
+        assert!(git::run(&source, &amend, dev).is_some());
+
+        conn.execute_batch(
+            "CREATE TEMP TRIGGER stop BEFORE INSERT ON main.kv \
+             BEGIN SELECT RAISE(ABORT, 'stopped'); END;",
+        )
+        .unwrap();
+        assert!(matches!(
+            prepare_seed(&mut conn, &req, NOW, |_| Ok(true)),
+            Err(SeedError::Stopped)
+        ));
+        conn.execute_batch("DROP TRIGGER temp.stop").unwrap();
+        unmoved(&conn);
+
+        prepare_seed(&mut conn, &req, NOW, |_| Ok(true)).unwrap();
+        let tip = rev_parse_commit(&source, "HEAD").unwrap();
+        assert!(is_ancestor(&canonical, &tip, &main().unwrap()).unwrap());
+        assert!(main_is_known(&conn, &canonical));
+    }
+
+    /// A worker can reach the canonical repository, and nobody checked what it puts on main.
+    #[test]
+    fn a_commit_somebody_else_put_on_canonical_main_is_no_start_for_a_goal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = git_source(tmp.path());
+        let canonical = tmp.path().join("canonical.git");
+        let (_db_dir, mut conn) = setup_db(&source, &canonical);
+        let bp = scenario_blueprint();
+        let req = git_request(&source, &canonical, &bp);
+        let known = |conn: &Connection| main_is_known(conn, &canonical);
+        let move_main = |to: &str| {
+            let args = ["update-ref", "refs/heads/main", to];
+            assert!(run_git(&canonical, false, PLUMBING, &args).is_some());
+        };
+        let seed = prepare_seed(&mut conn, &req, NOW, |_| Ok(true)).unwrap();
+        let seed = seed.seed_sha;
+        assert!(known(&conn));
+
+        let tree = format!("{seed}^{{tree}}");
+        let commit = |parent: &str| {
+            let args = ["commit-tree", &tree, "-p", parent, "-m", "x"];
+            let made = git::run(
+                &canonical,
+                &args,
+                Opts {
+                    limits: PLUMBING,
+                    read_only: false,
+                    config: &["user.name=dev", "user.email=dev@local"],
+                    env: &[],
+                },
+            );
+            String::from_utf8(made.unwrap()).unwrap().trim().to_owned()
+        };
+        let theirs = commit(&seed);
+        move_main(&theirs);
+        assert!(!known(&conn));
+        assert!(matches!(
+            prepare_seed(&mut conn, &req, NOW, |_| Ok(true)),
+            Err(SeedError::MainMoved)
+        ));
+        assert!(!known(&conn));
+
+        // A merge is known by its row, and the commit it was built on is then the past.
+        orch_store::write(&mut conn, |tx| {
+            tx.execute_batch(
+                "INSERT INTO goals (id, repo_id, prompt, state, allowed_effects, created_at, \
+                                    updated_at) \
+                 VALUES ('G1', 'R1', 'p', 'running', '[]', 1, 1); \
+                 INSERT INTO lineages (id, repo_id, owns_paths, test_ids, created_at, updated_at) \
+                 VALUES ('L1', 'R1', '[]', '[]', 1, 1); \
+                 INSERT INTO cards (id, goal_id, repo_id, lineage_id, slug, kind, spec, state, \
+                                    created_at, updated_at) \
+                 VALUES ('C00001', 'G1', 'R1', 'L1', 's', 'build', '{}', 'merged', 1, 1);",
+            )?;
+            tx.execute(
+                "INSERT INTO merges (id, repo_id, card_id, status, candidate_sha, \
+                                     expected_old_sha, enqueued_at, updated_at, merged_at) \
+                 VALUES ('M1', 'R1', 'C00001', 'merged', ?1, ?2, ?3, ?3, ?3)",
+                (&theirs, &seed, NOW + 1.0),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        assert!(known(&conn));
+        // So is one that was interrupted before its row said so.
+        for status in ["committing", "merged"] {
+            conn.execute("UPDATE merges SET status = ?1", [status])
+                .unwrap();
+            assert!(known(&conn), "{status}");
+        }
+        move_main(&seed);
+        assert!(!known(&conn));
+        move_main(&theirs);
+        prepare_seed(&mut conn, &req, NOW, |_| Ok(true)).unwrap();
+        assert!(known(&conn));
+    }
+
     #[test]
     fn a_retry_with_new_seed_files_commits_them_on_top_of_canonical_main() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1376,6 +1747,8 @@ mod tests {
         let card = card.trim();
         let merge = ["update-ref", "refs/heads/main", card];
         assert!(run_git(&canonical, false, PLUMBING, &merge).is_some());
+        let merged = [Some(card.to_owned())];
+        orch_store::write(&mut conn, |tx| remember_main(tx, "R1", &merged, NOW)).unwrap();
 
         fs::write(source.join("theirs.txt"), "theirs\n").unwrap();
         assert!(run_git(&source, false, WHOLE_REPO, &["add", "."]).is_some());

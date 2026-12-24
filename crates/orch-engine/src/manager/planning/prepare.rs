@@ -22,26 +22,63 @@ use serde_json::json;
 use super::{Context, Goal, refused};
 use crate::estimate;
 use crate::manager::engine::{Error, Result};
+use crate::manager::integrity;
 use crate::manager::undo::run_seed_check;
 use crate::phase0::drive;
 use crate::phase0::folder::FolderGuard;
 use crate::phase0::seed::{
-    SeedError, SeedOutcome, SeedRequest, initial_steps, prepare_seed, set_step,
+    KnownMain, SeedError, SeedOutcome, SeedRequest, initial_steps, is_known_main, prepare_seed,
+    remember_main, set_step,
 };
 use crate::phase0::session;
 use crate::redact::redact;
 
 type Steps = Vec<(PrepareStep, StepStatus)>;
+type SeedResult<T> = std::result::Result<T, SeedError>;
 
 /// Lines of the failed check shown with the menu.
 const LOG_LINES: usize = 20;
 
+/// What the thread tells the manager's, which alone writes the database.
+enum News {
+    /// The steps, whenever one changed.
+    Steps(Steps),
+    /// Whether the manager put canonical `main` on this commit.
+    Known(String, Sender<bool>),
+    /// Where canonical `main` may be from now on. The thread waits until it is written down.
+    Record(Vec<Option<String>>, Sender<bool>),
+}
+
+/// The thread's side of the questions about canonical `main`.
+struct AskManager<'a>(&'a Sender<News>);
+
+impl AskManager<'_> {
+    fn ask(&self, question: impl FnOnce(Sender<bool>) -> News) -> SeedResult<bool> {
+        let (tell, answer) = mpsc::channel();
+        self.0
+            .send(question(tell))
+            .map_err(|_| SeedError::Stopped)?;
+        // One that was ended gets no answer.
+        answer.recv().map_err(|_| SeedError::Stopped)
+    }
+}
+
+impl KnownMain for AskManager<'_> {
+    fn knows(&mut self, main: &str) -> SeedResult<bool> {
+        self.ask(|tell| News::Known(main.to_owned(), tell))
+    }
+
+    fn record(&mut self, mains: Vec<Option<String>>) -> SeedResult<()> {
+        self.ask(|tell| News::Record(mains, tell)).map(drop)
+    }
+}
+
 /// The preparation in progress.
 pub(super) struct Preparation {
     goal_id: String,
+    repo_id: String,
     seed_check: String,
-    /// The steps, whenever one changed.
-    news: Receiver<Steps>,
+    news: Receiver<News>,
     steps: Steps,
     cancel: Arc<AtomicBool>,
     began: Instant,
@@ -49,7 +86,7 @@ pub(super) struct Preparation {
 }
 
 struct Ended {
-    result: std::result::Result<SeedOutcome, SeedError>,
+    result: SeedResult<SeedOutcome>,
     /// What the baseline check printed last.
     log: Vec<String>,
 }
@@ -64,7 +101,7 @@ struct Job {
 }
 
 impl Job {
-    fn run(&self, news: &Sender<Steps>) -> Ended {
+    fn run(&self, news: &Sender<News>) -> Ended {
         let request = SeedRequest {
             repo_id: &self.repo.id,
             // A plain folder became a repository when the person chose `git_init` (§25.1).
@@ -91,9 +128,10 @@ impl Job {
                 Ok(passed)
             },
             |steps| {
-                let _ = news.send(steps.to_vec());
+                let _ = news.send(News::Steps(steps.to_vec()));
                 !self.cancel.load(Ordering::Relaxed)
             },
+            &mut AskManager(news),
         );
         Ended { result, log }
     }
@@ -121,6 +159,7 @@ impl Preparation {
             refuse_unchecked(conn, &s.goal_id, now)?;
             return Ok((None, true));
         }
+        let repo_id = repo.id.clone();
         let cancel = Arc::new(AtomicBool::new(false));
         let job = Job {
             repo,
@@ -137,6 +176,7 @@ impl Preparation {
             .map_err(|_| Error::Invalid("cannot start the preparation thread"))?;
         let started = Self {
             goal_id: s.goal_id.clone(),
+            repo_id,
             seed_check: bp.contracts.verification.seed_check.clone(),
             news,
             steps: initial_steps(),
@@ -154,27 +194,47 @@ impl Preparation {
 
     pub(super) fn join(self) {
         self.cancel();
+        // Its last question gets no answer.
+        drop(self.news);
         let _ = self.thread.join();
     }
 
-    /// The new steps, if any. The last ones wait for the end, which stores all of it.
-    fn news(&mut self) -> Option<PrepareProgress> {
-        self.steps = self.news.try_iter().last()?;
+    /// Answer the thread, and take its new steps, if any. The last ones wait for the end, which
+    /// stores all of it. Returns whether anything was heard.
+    fn news(&mut self, conn: &mut Connection, now: f64) -> Result<(bool, Option<PrepareProgress>)> {
+        let (mut heard, mut changed) = (false, false);
+        for news in self.news.try_iter() {
+            heard = true;
+            match news {
+                News::Steps(steps) => {
+                    self.steps = steps;
+                    changed = true;
+                }
+                // Main must not move any more.
+                _ if self.cancel.load(Ordering::Relaxed) => {}
+                News::Known(main, tell) => {
+                    let _ = tell.send(is_known_main(conn, &self.repo_id, Some(&main))?);
+                }
+                News::Record(mains, tell) => {
+                    orch_store::write(conn, |tx| remember_main(tx, &self.repo_id, &mains, now))?;
+                    let _ = tell.send(true);
+                }
+            }
+        }
         let open = |s: &StepStatus| matches!(s, StepStatus::Pending | StepStatus::Running);
-        self.steps
-            .iter()
-            .any(|(_, s)| open(s))
-            .then(|| PrepareProgress {
-                steps: self.steps.clone(),
-                failed_detail: None,
-                log_tail: Vec::new(),
-                skipped_detail: None,
-            })
+        let shown = changed && self.steps.iter().any(|(_, s)| open(s));
+        let progress = shown.then(|| PrepareProgress {
+            steps: self.steps.clone(),
+            failed_detail: None,
+            log_tail: Vec::new(),
+            skipped_detail: None,
+        });
+        Ok((heard, progress))
     }
 
     /// Store what came of it.
-    fn finish(mut self, conn: &mut Connection, now: f64) -> Result<()> {
-        let _ = self.news();
+    fn finish(mut self, conn: &mut Connection, cx: &Context<'_>, now: f64) -> Result<()> {
+        self.news(conn, now)?;
         let took = self.began.elapsed().as_secs_f64();
         let Ended { result, log } = self
             .thread
@@ -184,7 +244,9 @@ impl Preparation {
             Ok(outcome) => {
                 orch_store::write(conn, |tx| {
                     v4::upsert_repo_profile(tx, &outcome.profile)?;
-                    let key = format!("repo:{}:full_test", outcome.profile.repo_id);
+                    let main = Some(outcome.seed_sha.clone());
+                    remember_main(tx, &self.repo_id, &[main], now)?;
+                    let key = format!("repo:{}:full_test", self.repo_id);
                     if read::kv_get(tx, &key)?.is_none() {
                         let full = json!({
                             "runner": "pytest",
@@ -202,6 +264,12 @@ impl Preparation {
                 return Ok(());
             }
             Err(_) if self.cancel.load(Ordering::Relaxed) => return Ok(()),
+            Err(SeedError::MainMoved) => {
+                // That stops the queue. The preparation starts again once a person resumes, or
+                // at once when it was a merge that moved main meanwhile.
+                integrity::intact(conn, cx.git, cx.repo, now)?;
+                return Ok(());
+            }
             Err(error) => error,
         };
         let Some((detail, log_tail)) = cause(&error, &self.seed_check, &log) else {
@@ -232,6 +300,7 @@ impl Preparation {
 pub(super) fn collect(
     slot: &mut Option<Preparation>,
     conn: &mut Connection,
+    cx: &Context<'_>,
     now: f64,
 ) -> Result<bool> {
     let Some(task) = slot else {
@@ -242,15 +311,15 @@ pub(super) fn collect(
         task.cancel();
     }
     if !task.thread.is_finished() {
-        let news = task.news().filter(|_| !task.cancel.load(Ordering::Relaxed));
-        if let Some(progress) = &news {
-            session::update_prepare(conn, &task.goal_id, progress, None, now).map_err(refused)?;
+        let (heard, progress) = task.news(conn, now)?;
+        if let Some(progress) = progress.filter(|_| !task.cancel.load(Ordering::Relaxed)) {
+            session::update_prepare(conn, &task.goal_id, &progress, None, now).map_err(refused)?;
         }
-        return Ok(news.is_some());
+        return Ok(heard);
     }
     if let Some(task) = slot.take() {
         if wanted {
-            task.finish(conn, now)?;
+            task.finish(conn, cx, now)?;
         } else {
             task.join();
         }
@@ -291,12 +360,18 @@ fn cause(
             detail.text_args.insert("path".to_owned(), path);
             return Some((detail, Vec::new()));
         }
+        SeedError::SameNameOnDisk(paths) => {
+            detail.key = MessageKey::PrepareDetailPathRule;
+            let paths = DisplayText::new(paths.join(", "), TextOrigin::Human);
+            detail.text_args.insert("path".to_owned(), paths);
+            return Some((detail, Vec::new()));
+        }
         SeedError::Invalid(what) | SeedError::GitFailed(what) => (*what).to_owned(),
         SeedError::BranchMissing(branch) => {
             format!("nothing to fetch: the repository has no branch {branch}")
         }
         SeedError::Io(e) => e.to_string(),
-        SeedError::Moved | SeedError::Stopped => return None,
+        SeedError::Moved | SeedError::MainMoved | SeedError::Stopped => return None,
     };
     Some((detail, vec![DisplayText::new(text, TextOrigin::Engine)]))
 }

@@ -304,6 +304,9 @@ fn accept_repository(tx: &Transaction<'_>, now: f64) -> Result<(), ControlError>
         return Ok(());
     };
     store::kv_set(tx, &integrity_key(repo), &pause["seen"], now)?;
+    if let Some(main) = pause["seen"]["main"].as_str() {
+        crate::phase0::seed::remember_main(tx, repo, &[Some(main.to_owned())], now)?;
+    }
     let payload = Map::from_iter([
         ("ok".to_owned(), json!(true)),
         ("note".to_owned(), json!("accepted by a person")),

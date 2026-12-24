@@ -230,18 +230,21 @@ pub(super) fn offline(conn: &Connection, at: f64) -> Result<StatusJson, ClientEr
         });
     }
     let paused = local::paused(conn)?;
-    let (merged_today, merge_queue, running, pause_event): (i64, i64, i64, bool) =
-        checked(conn.query_row(
-            "SELECT count(*) FILTER (WHERE status='merged' AND
-                   date(merged_at,'unixepoch','localtime')=date(?,'unixepoch','localtime')),
-                count(*) FILTER (WHERE status IN ('queued','committing')),
+    let day_start: f64 = checked(conn.query_row(
+        "SELECT CAST(strftime('%s',?,'unixepoch','localtime','start of day','utc') AS REAL)",
+        [at],
+        |r| r.get(0),
+    ))?;
+    let merged_today = checked(read::merged_since(conn, day_start))?;
+    let (merge_queue, running, pause_event): (i64, i64, bool) = checked(conn.query_row(
+        "SELECT count(*) FILTER (WHERE status IN ('queued','committing')),
                 (SELECT count(*) FROM attempts WHERE ended_at IS NULL),
                 EXISTS (SELECT 1 FROM (SELECT kind FROM events ORDER BY n DESC LIMIT 1000)
                           WHERE kind='paused')
          FROM merges",
-            [at],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        ))?;
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    ))?;
     if paused && pause_event {
         todo.push(decision(TodoKind::ResumePause, "all", None));
     }

@@ -848,6 +848,7 @@ fn run(conn: &mut orch_store::Connection, name: &str, a: &Value) -> Value {
                         candidate_sha: cand.as_deref(),
                         expected_old_sha: old.as_deref(),
                         reason: reason.as_deref(),
+                        no_commit: false,
                     },
                     now,
                 )?)

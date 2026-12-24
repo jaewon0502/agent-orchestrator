@@ -49,6 +49,7 @@ use crate::criteria::{self, DoneCriterion};
 use crate::gitops::{CommitIdentity, TRANSPORT_ENV};
 use crate::junit::{self, MAX_JUNIT_BYTES, PYTEST};
 use crate::phase0::folder::{self, FolderGuard};
+use crate::phase0::seed;
 use crate::uxview::briefing::refresh_landing;
 
 const PENDING_GOAL_UNDO_KV_PREFIX: &str = "undo_goal_pending:";
@@ -904,6 +905,9 @@ pub enum UndoLastOutcome {
         new_main_sha: String,
     },
     Stale,
+    /// Canonical `main` is on a commit the manager did not put there. A revert on top of it
+    /// would take it along, so nothing is undone.
+    MainMoved,
     ChecksFailed,
     Conflict {
         merge_id: String,
@@ -936,6 +940,8 @@ pub enum UndoGoalOutcome {
         reverted_branch: Option<String>,
     },
     Stale,
+    /// As [`UndoLastOutcome::MainMoved`].
+    MainMoved,
     ChecksFailed,
     /// Pre-check blocked updating the previously landed target before mutating canonical `main` or
     /// the database; the goal remains untouched and retryable once cleared.
@@ -1015,6 +1021,7 @@ enum PrepareResult {
     Ready(PreparedRevert),
     Conflict { merge_id: String, card_id: String },
     CasMismatch,
+    MainMoved,
 }
 
 /// Reconcile any `status = 'committing'` revert rows left by an interrupted process or DB write
@@ -1134,6 +1141,12 @@ pub fn recover_pending_reverts(
         let on_main = is_hex_sha(&intent.final_main_sha)
             && landing::is_ancestor(canonical_repo, &intent.final_main_sha, &main_sha);
         if on_main {
+            // The goal was landed anew on top of the reverts: that is its last landing.
+            let landed_since = active_landing_for_goal(conn, &intent.goal_id)?
+                .and_then(|landed| landed.sha)
+                .is_some_and(|sha| {
+                    landing::is_ancestor(canonical_repo, &intent.final_main_sha, &sha)
+                });
             let landing_state = match (
                 intent.landing_target.as_deref(),
                 intent.landing_branch.as_deref(),
@@ -1177,7 +1190,7 @@ pub fn recover_pending_reverts(
                 (None, None, None, None) => LandingRecovery::NoLanding,
                 _ => LandingRecovery::Blocked(LandingBlockReason::SourceRepoMissing),
             };
-            goal_undos_to_finalize.push((key, intent, landing_state));
+            goal_undos_to_finalize.push((key, intent, landing_state, landed_since));
         } else {
             goal_undo_keys_to_clear.push(key);
         }
@@ -1202,7 +1215,7 @@ pub fn recover_pending_reverts(
             )?;
             recovered.abandoned_merge_ids.push(merge_id.clone());
         }
-        for (key, intent, landing_state) in &goal_undos_to_finalize {
+        for (key, intent, landing_state, landed_since) in &goal_undos_to_finalize {
             if !intent.goal_restored {
                 v4::reopen_goal(tx, &intent.goal_id, now)?;
             }
@@ -1223,7 +1236,7 @@ pub fn recover_pending_reverts(
                         ))?
                         .next()?
                         .is_some();
-                    if !already_recorded {
+                    if !already_recorded && !landed_since {
                         intent.record_landing(tx, now)?;
                     }
                     recovered.synced_landing_goals.push(intent.goal_id.clone());
@@ -1400,8 +1413,9 @@ pub(crate) fn prepare_undo_last_merge(
     }
     let who = reverted_by(source_repo, guard);
     Ok(
-        match prepare_revert_commits(canonical_repo, slice::from_ref(&target), &who)? {
+        match prepare_revert_commits(conn, canonical_repo, slice::from_ref(&target), &who)? {
             PrepareResult::Ready(prepared) => Ok(ReadyLastUndo { target, prepared }),
+            PrepareResult::MainMoved => Err(UndoLastOutcome::MainMoved),
             PrepareResult::Conflict { merge_id, card_id } => {
                 Err(UndoLastOutcome::Conflict { merge_id, card_id })
             }
@@ -1677,20 +1691,20 @@ pub(crate) fn prepare_undo_goal(
         return Ok(Err(UndoGoalOutcome::LandingBlocked { branch, reason }));
     }
     let who = reverted_by(source_repo, guard);
-    Ok(
-        match prepare_revert_commits(canonical_repo, &targets, &who)? {
-            PrepareResult::Ready(prepared) => Ok(ReadyGoalUndo {
-                goal_id: goal_id.to_owned(),
-                targets,
-                prepared,
-            }),
-            PrepareResult::Conflict { merge_id, card_id } => Err(UndoGoalOutcome::Conflict {
-                merge_id: Some(merge_id),
-                card_id: Some(card_id),
-            }),
-            PrepareResult::CasMismatch => Err(UndoGoalOutcome::Stale),
-        },
-    )
+    let reverted = prepare_revert_commits(conn, canonical_repo, &targets, &who)?;
+    Ok(match reverted {
+        PrepareResult::Ready(prepared) => Ok(ReadyGoalUndo {
+            goal_id: goal_id.to_owned(),
+            targets,
+            prepared,
+        }),
+        PrepareResult::MainMoved => Err(UndoGoalOutcome::MainMoved),
+        PrepareResult::Conflict { merge_id, card_id } => Err(UndoGoalOutcome::Conflict {
+            merge_id: Some(merge_id),
+            card_id: Some(card_id),
+        }),
+        PrepareResult::CasMismatch => Err(UndoGoalOutcome::Stale),
+    })
 }
 
 /// Execute `undo_goal` with a deterministic check callback invoked on the prepared scratch worktree
@@ -2042,15 +2056,25 @@ fn source_still_allowed(source: &Path, guard: &FolderGuard) -> Result<(), Landin
     }
 }
 
+/// `Err(BranchCheckedOut)` while a rebase of `full_ref` is not finished: the person is as much
+/// on that branch as with it checked out.
+fn branch_not_in_a_rebase(source: &Path, full_ref: &str) -> Result<(), LandingBlockReason> {
+    match landing::held_by_rebase(source, full_ref) {
+        Ok(false) => Ok(()),
+        Ok(true) => Err(LandingBlockReason::BranchCheckedOut),
+        Err(_) => Err(LandingBlockReason::GitFailed),
+    }
+}
+
 /// Whether a merge may update the work tree of the source at `source`. Not when its config
 /// defines any filter driver, or the drivers cannot be listed, as checking files out runs their
 /// smudge and process filters: undo has no branch to fall back to, as landing has, and nothing
 /// the person saves or puts away helps. Not over changes that are not committed either.
-fn checkout_allowed(source: &Path) -> Result<(), LandingBlockReason> {
+fn checkout_allowed(source: &Path, guard: &FolderGuard) -> Result<(), LandingBlockReason> {
     if folder::defines_filter_driver(source) != Some(false) {
         return Err(LandingBlockReason::InvalidRepository);
     }
-    if landing::worktree_is_dirty(source).map_err(|_| LandingBlockReason::GitFailed)? {
+    if landing::worktree_is_dirty(source, guard).map_err(|_| LandingBlockReason::GitFailed)? {
         return Err(LandingBlockReason::DirtyWorktree);
     }
     Ok(())
@@ -2067,15 +2091,22 @@ fn precheck_landing(
     guard: &FolderGuard,
     goal_id: &str,
 ) -> Result<Result<Option<PreparedSourceLanding>, (String, LandingBlockReason)>, StoreError> {
-    let Some(landed) = active_landing_for_goal(conn, goal_id)? else {
+    let Some(mut landed) = active_landing_for_goal(conn, goal_id)? else {
         return Ok(Ok(None));
     };
-    Ok(
-        match precheck_landed_target(canonical_repo, source_repo, guard, &landed) {
-            Ok(prep) => Ok(Some(prep)),
-            Err(reason) => Err((landed.branch, reason)),
-        },
-    )
+    let mut found = precheck_landed_target(canonical_repo, source_repo, guard, &landed);
+    // Another goal may have landed on the same branch since. At canonical `main` the branch
+    // takes the reverts as well.
+    if matches!(found, Err(LandingBlockReason::BranchDiverged)) {
+        landed.sha = rev_parse_commit(canonical_repo, "refs/heads/main");
+        if landed.sha.is_some() {
+            found = precheck_landed_target(canonical_repo, source_repo, guard, &landed);
+        }
+    }
+    Ok(match found {
+        Ok(prep) => Ok(Some(prep)),
+        Err(reason) => Err((landed.branch, reason)),
+    })
 }
 
 /// As [`precheck_landing`], for a revert that must bring nothing else along: `None` as well when
@@ -2197,6 +2228,7 @@ fn precheck_landed_target(
         return Err(LandingBlockReason::BranchDiverged);
     }
 
+    branch_not_in_a_rebase(&source_canon, &full_ref)?;
     let checked_out_in = landing::checked_out_worktrees_for(&source_canon, &full_ref)
         .map_err(|_| LandingBlockReason::GitFailed)?;
     let checked_out_main = if landed.target == "main" {
@@ -2205,7 +2237,7 @@ fn precheck_landed_target(
         }
         let is_head = landing::symbolic_head(&source_canon).as_deref() == Some(full_ref.as_str());
         if is_head {
-            checkout_allowed(&source_canon)?;
+            checkout_allowed(&source_canon, guard)?;
         }
         is_head
     } else {
@@ -2237,6 +2269,7 @@ fn apply_landed_target_revert(
     if landing::is_symbolic_ref(&prep.source_canon, &prep.full_ref) {
         return Err(LandingBlockReason::SymbolicRef);
     }
+    branch_not_in_a_rebase(&prep.source_canon, &prep.full_ref)?;
     let checked_out_in = landing::checked_out_worktrees_for(&prep.source_canon, &prep.full_ref)
         .map_err(|_| LandingBlockReason::GitFailed)?;
     if prep.target == "branch" && !checked_out_in.is_empty() {
@@ -2269,7 +2302,7 @@ fn apply_landed_target_revert(
     }
 
     if prep.checked_out_main {
-        checkout_allowed(&prep.source_canon)?;
+        checkout_allowed(&prep.source_canon, guard)?;
         let clear_merge_opts = format!("branch.{}.mergeOptions=", prep.branch);
         if landing::run_git(
             &prep.source_canon,
@@ -2325,13 +2358,22 @@ fn apply_landed_target_revert(
     Ok(())
 }
 
+/// Revert `targets`, all of one repository, on top of canonical `main` in a scratch checkout.
+/// `main` moves to the result only from the very commit asked about here, so it needs no second
+/// look later.
 fn prepare_revert_commits(
+    conn: &Connection,
     canonical_repo: &Path,
     targets: &[UndoTarget],
     who: &CommitIdentity,
 ) -> Result<PrepareResult, UndoError> {
     let initial_main = rev_parse_commit(canonical_repo, "refs/heads/main")
         .ok_or(UndoError::GitFailed("canonical refs/heads/main missing"))?;
+    if let Some(target) = targets.first()
+        && !seed::is_known_main(conn, &target.repo_id, Some(&initial_main))?
+    {
+        return Ok(PrepareResult::MainMoved);
+    }
 
     let tmp = tempfile::tempdir()?;
     let scratch = tmp.path().join("revert");
@@ -2668,6 +2710,11 @@ pub(super) mod tests {
         }
 
         fn land_to_branch(&mut self) -> String {
+            self.land_to_branch_after(None, NOW - 5.0)
+        }
+
+        /// Land on `orch/G3`, which a landing left on `last`.
+        fn land_to_branch_after(&mut self, last: Option<&str>, now: f64) -> String {
             let landed = land(&LandingRequest {
                 goal_id: "G3",
                 canonical_repo: &self.canonical,
@@ -2675,7 +2722,7 @@ pub(super) mod tests {
                 default_branch: "main",
                 target: LandingTarget::Branch,
                 branch: None,
-                last_landed_branch_sha: None,
+                last_landed_branch_sha: last,
                 guard: &FolderGuard::default(),
             })
             .unwrap();
@@ -2695,10 +2742,10 @@ pub(super) mod tests {
                         sha: Some(&sha),
                         state: "landed",
                         undo_of_merge_id: None,
-                        now: NOW - 5.0,
+                        now,
                     },
                 )?;
-                v4::set_goal_phase(tx, "G3", "landed", NOW - 5.0)
+                v4::set_goal_phase(tx, "G3", "landed", now)
             })
             .unwrap();
             sha
@@ -2893,6 +2940,32 @@ pub(super) mod tests {
             undo_last(&mut f, NOW + 6.0).unwrap(),
             UndoLastOutcome::Undone { .. }
         ));
+    }
+
+    #[test]
+    fn an_undo_changes_nothing_while_the_landed_branch_is_being_rebased() {
+        let mut f = RepoFixture::new();
+        let landed = land_to_main(&mut f);
+        git_ok(
+            &f.source,
+            &["-c", "sequence.editor=echo break >", "rebase", "-i", "HEAD"],
+        );
+
+        let out =
+            execute_undo_goal(&mut f.conn, &f.canonical, Some(&f.source), "G3", NOW + 5.0).unwrap();
+        assert_eq!(
+            out,
+            UndoGoalOutcome::LandingBlocked {
+                branch: "main".to_owned(),
+                reason: LandingBlockReason::BranchCheckedOut,
+            }
+        );
+        assert_eq!(canonical_main(&f), landed);
+
+        git_ok(&f.source, &["rebase", "--abort"]);
+        let out =
+            execute_undo_goal(&mut f.conn, &f.canonical, Some(&f.source), "G3", NOW + 6.0).unwrap();
+        assert!(matches!(out, UndoGoalOutcome::Undone { .. }), "{out:?}");
     }
 
     #[test]
@@ -3109,6 +3182,72 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn undo_goal_follows_a_later_landing_of_another_goal_on_the_same_branch() {
+        let mut f = RepoFixture::new();
+        land_to_main(&mut f);
+        merge_on_canonical(&f, "other_goal.txt");
+        let canonical = f.canonical.to_str().unwrap().to_owned();
+        git_ok(&f.source, &["pull", "-q", "--ff-only", &canonical, "main"]);
+
+        let undo = |f: &mut RepoFixture, now| {
+            execute_undo_goal(&mut f.conn, &f.canonical, Some(&f.source), "G3", now).unwrap()
+        };
+        // Something the person has not got yet would come along.
+        merge_on_canonical(&f, "unfinished.txt");
+        let out = undo(&mut f, NOW + 5.0);
+        assert!(
+            matches!(out, UndoGoalOutcome::LandingBlocked { .. }),
+            "{out:?}"
+        );
+        git_ok(&f.source, &["pull", "-q", "--ff-only", &canonical, "main"]);
+
+        let out = undo(&mut f, NOW + 6.0);
+        assert!(matches!(out, UndoGoalOutcome::Undone { .. }), "{out:?}");
+        assert_eq!(
+            rev_parse_commit(&f.source, "refs/heads/main"),
+            Some(canonical_main(&f))
+        );
+        assert!(f.source.join("other_goal.txt").exists());
+        assert!(!f.source.join("feature_a.txt").exists());
+    }
+
+    /// A worker can reach the canonical repository. Nobody checked a commit it puts on main
+    /// there, and a revert on top would both pass it off as known and bring it to the person.
+    #[test]
+    fn nothing_is_undone_on_a_main_that_somebody_else_moved() {
+        let mut f = RepoFixture::new();
+        let landed = land_to_main(&mut f);
+        orch_store::write(&mut f.conn, |tx| {
+            seed::remember_main(tx, "R1", &[Some(landed.clone())], NOW)
+        })
+        .unwrap();
+        let theirs = merge_on_canonical(&f, "theirs.txt");
+
+        let last = undo_last(&mut f, NOW + 5.0).unwrap();
+        assert_eq!(last, UndoLastOutcome::MainMoved);
+        let goal =
+            execute_undo_goal(&mut f.conn, &f.canonical, Some(&f.source), "G3", NOW + 6.0).unwrap();
+        assert_eq!(goal, UndoGoalOutcome::MainMoved);
+        assert_eq!(canonical_main(&f), theirs);
+        let source_main = rev_parse_commit(&f.source, "refs/heads/main");
+        assert_eq!(source_main.as_ref(), Some(&landed));
+        let reverts: i64 = f
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM merges WHERE revert_of IS NOT NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(reverts, 0);
+
+        // Put back, the undo goes on.
+        git_ok(&f.canonical, &["update-ref", "refs/heads/main", &landed]);
+        let last = undo_last(&mut f, NOW + 7.0).unwrap();
+        assert!(matches!(last, UndoLastOutcome::Undone { .. }), "{last:?}");
+    }
+
+    #[test]
     fn undo_last_merge_leaves_a_deleted_or_moved_landed_branch_alone() {
         let mut deleted = RepoFixture::new();
         deleted.land_to_branch();
@@ -3131,6 +3270,47 @@ pub(super) mod tests {
         let out = undo_last(&mut moved, NOW + 5.0).unwrap();
         undone_on_canonical_only(&moved, &out);
         assert_eq!(landed_branch(&moved), theirs);
+    }
+
+    #[test]
+    fn a_late_undo_of_a_landed_branch_is_not_taken_for_newer_than_a_landing_after_it() {
+        for whole_goal in [true, false] {
+            let mut f = RepoFixture::new();
+            let old = f.land_to_branch();
+            let lock = f.source.join(".git/refs/heads/orch/G3.lock");
+            if whole_goal {
+                execute_undo_goal_with_check(
+                    &mut f.conn,
+                    &f.canonical,
+                    Some(&f.source),
+                    &FolderGuard::default(),
+                    "G3",
+                    NOW + 5.0,
+                    |_, _| {
+                        fs::write(&lock, "").unwrap();
+                        Ok(true)
+                    },
+                )
+                .unwrap();
+            } else {
+                undo_last_with_the_branch_locked(&mut f);
+            }
+            assert!(pending_undo(&f).is_some());
+            fs::remove_file(&lock).unwrap();
+
+            // The goal is built again and landed before recovery comes round.
+            let new = merge_on_canonical(&f, "again.txt");
+            assert_eq!(f.land_to_branch_after(Some(&old), NOW + 6.0), new);
+
+            recover_now(&mut f, NOW + 7.0);
+            assert!(pending_undo(&f).is_none());
+            assert_eq!(landed_branch(&f), new);
+            let last = v4::list_landings(&f.conn, "G3").unwrap().pop().unwrap();
+            assert_eq!(
+                (last.state.as_str(), last.sha.as_deref()),
+                ("landed", Some(new.as_str()))
+            );
+        }
     }
 
     /// Undo M2, with `meanwhile` done in the person's folder while the checks run.
@@ -3498,10 +3678,9 @@ pub(super) mod tests {
             UndoLastPlan::Ready(t) => t,
             other => panic!("expected Ready, got {other:?}"),
         };
+        let who = CommitIdentity::manager();
         let prepared =
-            match prepare_revert_commits(&f2.canonical, &[target], &CommitIdentity::manager())
-                .unwrap()
-            {
+            match prepare_revert_commits(&f2.conn, &f2.canonical, &[target], &who).unwrap() {
                 PrepareResult::Ready(p) => p,
                 _ => panic!("expected prepared revert"),
             };
@@ -4426,10 +4605,13 @@ pub(super) mod tests {
             let UndoGoalPlan::Ready(targets) = plan_undo_goal(&conn, "G1").unwrap() else {
                 panic!("{lure:?}: no undo plan");
             };
-            let PrepareResult::Ready(prepared) =
-                prepare_revert_commits(&folder.canonical, &targets, &CommitIdentity::manager())
-                    .unwrap()
-            else {
+            let PrepareResult::Ready(prepared) = prepare_revert_commits(
+                &conn,
+                &folder.canonical,
+                &targets,
+                &CommitIdentity::manager(),
+            )
+            .unwrap() else {
                 panic!("{lure:?}: no revert");
             };
             assert!(apply_prepared_to_canonical(&folder.canonical, &prepared).unwrap());

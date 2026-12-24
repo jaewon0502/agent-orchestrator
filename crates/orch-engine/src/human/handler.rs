@@ -52,7 +52,7 @@ use serde_json::{Map, Value};
 
 mod accepted;
 
-use self::accepted::{Job, Task};
+use self::accepted::{Job, Refusal, Task, refuse_undo};
 use super::confirm::{Admit, Ask, ConfirmGate, Known, request_hash};
 use super::server::{EventSource, Handler, PeerContext};
 use super::wire::{ErrorCode, WireError};
@@ -1356,7 +1356,7 @@ impl Board {
         {
             return self.landing_apply_action(conn, req, goal_id, *target, now);
         }
-        if let Some(done) = self.undo_action(conn, req) {
+        if let Some(done) = self.undo_action(conn, req, now) {
             return done;
         }
         if let Some(done) = self.hold_action(conn, req, now) {
@@ -2123,20 +2123,24 @@ impl Board {
 
     fn undo_action(
         &self,
-        conn: &Connection,
+        conn: &mut Connection,
         req: &ActionRequest,
+        now: f64,
     ) -> Option<Result<(ActionResponse, Vec<UxEventBody>), ()>> {
         match &req.params {
-            ActionParams::UndoLastMerge { .. } => Some(self.undo_last_merge_action(conn, req)),
-            ActionParams::UndoGoal { goal_id } => Some(self.undo_goal_action(conn, req, goal_id)),
+            ActionParams::UndoLastMerge { .. } => Some(self.undo_last_merge_action(conn, req, now)),
+            ActionParams::UndoGoal { goal_id } => {
+                Some(self.undo_goal_action(conn, req, goal_id, now))
+            }
             _ => None,
         }
     }
 
     fn undo_last_merge_action(
         &self,
-        conn: &Connection,
+        conn: &mut Connection,
         req: &ActionRequest,
+        now: f64,
     ) -> Result<(ActionResponse, Vec<UxEventBody>), ()> {
         let (goal_id, expected_merge_id) = match resolve_undo_last_merge_target(conn, req)? {
             Ok(target) => target,
@@ -2182,8 +2186,12 @@ impl Board {
                 }],
             )),
             Ok(Err(UndoLastOutcome::LandingBlocked { branch, reason })) => {
-                let why = blocked(&branch, reason);
-                Ok((refused_for(req, ErrorCode::Conflict, why), Vec::new()))
+                let why = Refusal::LandingBlocked { branch, reason };
+                Ok(refuse_undo(conn, req, &goal_id, &goal.repo_id, &why, now))
+            }
+            Ok(Err(UndoLastOutcome::MainMoved)) => {
+                let why = Refusal::MainMoved;
+                Ok(refuse_undo(conn, req, &goal_id, &goal.repo_id, &why, now))
             }
             Ok(Err(_)) => Ok((crate::control::stale(req.request_id.clone()), Vec::new())),
             Err(error) => undo_error(req, &error),
@@ -2192,9 +2200,10 @@ impl Board {
 
     fn undo_goal_action(
         &self,
-        conn: &Connection,
+        conn: &mut Connection,
         req: &ActionRequest,
         goal_id: &str,
+        now: f64,
     ) -> Result<(ActionResponse, Vec<UxEventBody>), ()> {
         if let Some(rejection) = self.undo_preflight_rejection(conn, req)? {
             return Ok((rejection, Vec::new()));
@@ -2223,8 +2232,12 @@ impl Board {
                 Ok((crate::control::stale(req.request_id.clone()), Vec::new()))
             }
             Ok(Err(UndoGoalOutcome::LandingBlocked { branch, reason })) => {
-                let why = blocked(&branch, reason);
-                Ok((refused_for(req, ErrorCode::Conflict, why), Vec::new()))
+                let why = Refusal::LandingBlocked { branch, reason };
+                Ok(refuse_undo(conn, req, goal_id, &goal.repo_id, &why, now))
+            }
+            Ok(Err(UndoGoalOutcome::MainMoved)) => {
+                let why = Refusal::MainMoved;
+                Ok(refuse_undo(conn, req, goal_id, &goal.repo_id, &why, now))
             }
             Ok(Err(UndoGoalOutcome::Conflict {
                 card_id: Some(card_id),
@@ -2646,32 +2659,47 @@ impl Board {
             .map(|path| path.to_string_lossy().into_owned())
             .collect();
         source.put_back = &put_back;
+        // Made beside the person's folder, which stays where it is unless this one is whole. A
+        // manager that ended in between leaves half a folder, which is nobody's work.
+        let new = human_root.join(format!("{card_id}.new"));
+        let _ = fs::remove_dir_all(&new);
+        let made = canonical
+            .materialize(&cleaned, &new, &format!("human-{card_id}"), None)
+            .map_err(drop)
+            .and_then(|_| {
+                fs::set_permissions(&new, fs::Permissions::from_mode(0o700)).map_err(drop)
+            });
+        if made.is_err() {
+            let _ = fs::remove_dir_all(&new);
+            return Err(());
+        }
         // What the person wrote in a folder of an older attempt stays beside the new one.
         let mut aside = None;
         if folder.is_some() {
             let free = (1u32..)
-                .map(|n| human_root.join(format!("{card_id}.{n}")))
-                .find(|path| fs::symlink_metadata(path).is_err())
+                .map(|n| format!("{card_id}.{n}"))
+                .find(|name| fs::symlink_metadata(human_root.join(name)).is_err())
                 .ok_or(())?;
-            fs::rename(&ws_dir, &free).map_err(drop)?;
+            fs::rename(&ws_dir, human_root.join(&free)).map_err(drop)?;
             aside = Some(free);
         }
-        let moved_to = aside.as_ref().map(|path| path.to_string_lossy());
+        let moved_to = aside
+            .as_ref()
+            .map(|name| human_root.join(name).to_string_lossy().into_owned());
         source.moved_to = moved_to.as_deref();
-        let made = canonical
-            .materialize(&cleaned, &ws_dir, &format!("human-{card_id}"), None)
+        let opened = fs::rename(&new, &ws_dir)
             .map_err(drop)
-            .and_then(|_| {
-                fs::set_permissions(&ws_dir, fs::Permissions::from_mode(0o700)).map_err(drop)
-            });
-        let opened =
-            made.map(|()| record_workspace_opened_with_tree(conn, card_id, ws_str, &source, now));
-        if !matches!(opened, Ok(Ok(HoldActionOutcome::WorkspaceOpened { .. }))) {
-            // Half a folder is nobody's work, and the person's own goes back to its place: they
-            // were not told of another.
+            .map(|()| record_workspace_opened_with_tree(conn, card_id, ws_str, &source, now));
+        if matches!(opened, Ok(Ok(HoldActionOutcome::WorkspaceOpened { .. }))) {
+            if let Some(aside) = &aside {
+                accepted::log_folder_kept(conn, &card, aside, now);
+            }
+        } else {
+            // The person's own folder goes back to its place: they were not told of another.
+            let _ = fs::remove_dir_all(&new);
             let _ = fs::remove_dir_all(&ws_dir);
             if let Some(aside) = &aside {
-                let _ = fs::rename(aside, &ws_dir);
+                let _ = fs::rename(human_root.join(aside), &ws_dir);
             }
         }
         opened
@@ -3593,17 +3621,17 @@ fn undo_error(
 ) -> Result<(ActionResponse, Vec<UxEventBody>), ()> {
     match error {
         UndoError::Invalid(_) => Ok((bad_request_response(req), Vec::new())),
-        UndoError::GitFailed(_) => Ok((
-            // All of it happens in orch's own copy, not in the repository of the person.
-            refused_for(
-                req,
-                ErrorCode::Conflict,
-                message(MessageKey::PrepareDetailGitError),
-            ),
-            Vec::new(),
-        )),
+        UndoError::GitFailed(_) => Ok((git_failed_response(req), Vec::new())),
         UndoError::Store(_) | UndoError::Io(_) => Err(()),
     }
+}
+
+fn git_failed_response(req: &ActionRequest) -> ActionResponse {
+    crate::control::rejected(
+        req.request_id.clone(),
+        ErrorCode::Conflict.as_str(),
+        MessageKey::PrepareDetailGitError,
+    )
 }
 
 fn bad_request_response(req: &ActionRequest) -> ActionResponse {
@@ -4488,8 +4516,8 @@ fn parse_raw_log_args(args: &Map<String, Value>) -> Result<(&str, i64), WireErro
 /// at least 1, as the banner says there are such files, and 1 when the count is unknown (git
 /// failed, or only a filter the folder names could tell whether a file changed): that is all the
 /// fallback itself claims, while a larger number would make files up.
-pub(crate) fn count_dirty_files(source_repo: &Path) -> i64 {
-    dirty_files(source_repo).map_or(1, |n| n.max(1))
+pub(crate) fn count_dirty_files(source_repo: &Path, guard: &FolderGuard) -> i64 {
+    dirty_files(source_repo, guard).map_or(1, |n| n.max(1))
 }
 
 fn parse_folder_path_arg(args: &Map<String, Value>) -> Result<&str, WireError> {
@@ -9223,7 +9251,13 @@ mod tests {
             let l = work_tree(lure);
             l.check_site(
                 // The status fails on the missing HEAD commit: an unknown count, said as one.
-                || assert_eq!(count_dirty_files(&l.repo), 1, "{lure:?}"),
+                || {
+                    assert_eq!(
+                        count_dirty_files(&l.repo, &FolderGuard::default()),
+                        1,
+                        "{lure:?}"
+                    )
+                },
                 // The count's git goes through phase0, which hands no `Command` out: this is
                 // the same status through the manager's runner, whose environment phase0's
                 // starts from, to show a status here reaches the promisor once that is gone.
@@ -9259,7 +9293,7 @@ mod tests {
             for name in ["n1.md", "n2.md"] {
                 std::fs::write(folder.source.join(name), "n\n").unwrap();
             }
-            let count = count_dirty_files(&folder.source);
+            let count = count_dirty_files(&folder.source, &folder.guard);
             wrong.extend(folder.trespasses("dirty count"));
             let unknown = matches!(
                 lure,
@@ -9279,7 +9313,7 @@ mod tests {
         assert!(wrong.is_empty(), "{wrong:#?}");
         // A clean work tree gives 1 too: the banner says there are uncommitted files.
         let folder = Folder::new(Lure::Fsmonitor);
-        assert_eq!(count_dirty_files(&folder.source), 1);
+        assert_eq!(count_dirty_files(&folder.source, &folder.guard), 1);
         assert_eq!(folder.trespasses("dirty count"), Vec::<String>::new());
     }
 }

@@ -451,6 +451,91 @@ fn a_repository_that_can_be_read_again_is_planned_from_its_code() -> Test {
     Ok(())
 }
 
+/// On macOS no work folder can hold both files, so nothing is prepared from such a repository.
+#[test]
+fn a_repository_with_two_files_the_disk_takes_for_one_names_them_when_preparing_fails() -> Test {
+    let mut room = Room::new(ApprovalMode::Auto)?;
+    let source = existing(&room)?;
+    fs::write(source.join("notes.py"), "NOTES = []\n")?;
+    git(&source, &["add", "notes.py"]);
+    git(&source, &["commit", "-q", "-m", "Start"]);
+    let blob = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&source)
+        .args(["rev-parse", "HEAD:notes.py"])
+        .output()?;
+    for name in ["Read.md", "read.md"] {
+        let blob = String::from_utf8(blob.stdout.clone())?;
+        let entry = format!("100644,{},{name}", blob.trim());
+        git(&source, &["update-index", "--add", "--cacheinfo", &entry]);
+    }
+    git(&source, &["commit", "-q", "-m", "Two files, one name"]);
+    let canonical = crate::manager::runtime::registered(&room.paths, &room.db, "R1")?;
+    git(&canonical.path, &["config", "core.ignoreCase", "true"]);
+    let baseline = canonical.integrity_baseline()?;
+    orch_store::write(&mut room.db, |tx| {
+        kv_set(tx, "repo:R1:integrity", &baseline, 1.0)
+    })?;
+    let script = Script::new(&[NO_QUESTIONS, &design("Notes"), &cards()]);
+    for at in [10.0, 30.0] {
+        room.clock.0.set(at);
+        run_until_settled(&room, &script);
+    }
+    let s = room.goal().session;
+    assert_eq!(s.phase, GoalPhase::PrepFailed);
+    let detail = s.prepare.and_then(|p| p.failed_detail).ok_or("no reason")?;
+    assert_eq!(detail.key, MessageKey::PrepareDetailPathRule);
+    assert_eq!(detail.text_args["path"].text, "Read.md, read.md");
+    Ok(())
+}
+
+/// A worker can reach the canonical repository, and nobody checked what it puts on main there.
+/// The queue stops before a goal starts from it, until the person accepts it.
+#[test]
+fn preparing_on_a_main_that_somebody_else_moved_waits_for_the_person() -> Test {
+    let mut room = Room::new(ApprovalMode::Auto)?;
+    let source = existing(&room)?;
+    fs::write(source.join("notes.py"), "NOTES = []\n")?;
+    git(&source, &["add", "notes.py"]);
+    git(&source, &["commit", "-q", "-m", "Start"]);
+    let canonical = crate::manager::runtime::registered(&room.paths, &room.db, "R1")?;
+    let to = canonical.path.to_str().ok_or("path")?;
+    git(&source, &["push", "-q", to, "trunk:refs/heads/main"]);
+    let start = canonical.rev_parse("refs/heads/main")?;
+    orch_store::write(&mut room.db, |tx| {
+        seed::remember_main(tx, "R1", &[Some(start)], 1.0)
+    })?;
+    let script = Script::new(&[NO_QUESTIONS, &design("Notes"), &cards()]);
+    let mut other = orch_store::open(room.paths.db())?;
+    let mut measure = || None;
+    let mut resident = open(&room, &mut measure, &script);
+    settle(&mut resident);
+    assert_eq!(room.phase(), GoalPhase::Blueprint);
+    assert!(!crate::control::repository_changed(&other)?);
+
+    git(&source, &["checkout", "-q", "-b", "theirs"]);
+    git(&source, &["commit", "-q", "--allow-empty", "-m", "Theirs"]);
+    git(&source, &["push", "-q", to, "theirs:refs/heads/main"]);
+    git(&source, &["checkout", "-q", "trunk"]);
+    let theirs = canonical.rev_parse("refs/heads/main")?;
+    room.clock.0.set(30.0);
+    settle(&mut resident);
+    let stop = crate::control::repository_stop(&other)?.ok_or("no stop")?;
+    assert_eq!(stop["changes"], json!(["main: moved"]));
+    assert_eq!(room.phase(), GoalPhase::Preparing);
+    assert_eq!(canonical.rev_parse("refs/heads/main")?, theirs);
+
+    orch_store::write(&mut other, |tx| {
+        crate::control::resume(tx, "all", None, 31.0)
+            .map_err(|_| orch_store::StoreError::Invalid("resume"))
+    })?;
+    settle(&mut resident);
+    assert!(!crate::control::repository_changed(&other)?);
+    assert_ne!(room.phase(), GoalPhase::Preparing);
+    assert_eq!(canonical.rev_parse("refs/heads/main")?, theirs);
+    Ok(())
+}
+
 /// An existing repository whose first commit is already the canonical `main`, and one with
 /// `later.py` that the person made after that. The files the next planning call is given.
 fn second_goal(change: impl FnOnce(&Room, &Path) -> Test) -> Test<Vec<String>> {
@@ -460,8 +545,11 @@ fn second_goal(change: impl FnOnce(&Room, &Path) -> Test) -> Test<Vec<String>> {
     git(&source, &["add", "notes.py"]);
     git(&source, &["commit", "-q", "-m", "Start"]);
     let canonical = crate::manager::runtime::registered(&room.paths, &room.db, "R1")?;
-    seed::import_source(&canonical.path, &source, "trunk", &FolderGuard::default())
-        .map_err(|e| format!("{e:?}"))?;
+    let from = source.to_str().ok_or("path")?;
+    git(
+        &canonical.path,
+        &["fetch", "-q", from, "trunk:refs/heads/main"],
+    );
     change(&room, &canonical.path)?;
     fs::write(source.join("later.py"), "LATER = []\n")?;
     git(&source, &["add", "later.py"]);

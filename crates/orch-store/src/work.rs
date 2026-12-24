@@ -1375,6 +1375,8 @@ pub struct MergeMove<'a> {
     pub expected_old_sha: Option<&'a str>,
     /// `None` keeps the stored reason.
     pub reason: Option<&'a str>,
+    /// The merge ends without a commit of its own: the SHAs of an earlier try go.
+    pub no_commit: bool,
 }
 
 /// Move a merge row. `committing` needs both SHAs: it is the record committed before the
@@ -1393,11 +1395,11 @@ pub fn set_merge_status(
         what: "merge",
         key: merge_id.to_string(),
     })?;
-    let cand = m.candidate_sha.map(str::to_string).or(cur.candidate_sha);
-    let old = m
-        .expected_old_sha
-        .map(str::to_string)
-        .or(cur.expected_old_sha);
+    let kept = |new: Option<&str>, stored: Option<String>| {
+        new.map(str::to_string).or(stored.filter(|_| !m.no_commit))
+    };
+    let cand = kept(m.candidate_sha, cur.candidate_sha);
+    let old = kept(m.expected_old_sha, cur.expected_old_sha);
     let empty = |s: &Option<String>| s.as_deref().is_none_or(str::is_empty);
     if m.status == "committing" && (empty(&cand) || empty(&old)) {
         return Err(StoreError::Invalid(

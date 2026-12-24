@@ -4,11 +4,13 @@
 //! reason of its own ([`crate::control::REPOSITORY_CHANGED_PAUSE_REASON`]).
 
 use orch_store::{Connection, read, write};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use super::engine::{Error, Result};
 use crate::control::{self, ControlError};
 use crate::gitops::Canonical;
+use crate::mergeq::MAIN_REF;
+use crate::phase0::seed;
 
 /// How long a stopped repository waits before the manager looks at it again, so that the
 /// person sees what it is like now. Looking never lifts the stop.
@@ -17,10 +19,12 @@ pub(super) const LOOK_AGAIN_S: f64 = 30.0;
 /// The repository as one look found it.
 pub(super) struct Look {
     /// How it differs from what was last accepted: short codes such as
-    /// `hooks: added pre-commit` ([`Canonical::check_integrity`]).
+    /// `hooks: added pre-commit` ([`Canonical::check_integrity`]), and `main: moved` for a
+    /// `main` on a commit the manager did not put there.
     pub changes: Vec<String>,
-    /// The fingerprint those were read from, which a person's resume accepts. None when the
-    /// repository could not be read: there is nothing to accept then.
+    /// The fingerprint those were read from, which a person's resume accepts, with the commit
+    /// of a `main` that was moved. None when the repository could not be read: there is
+    /// nothing to accept then.
     pub seen: Option<Value>,
 }
 
@@ -34,18 +38,25 @@ pub(super) fn look(conn: &Connection, git: &Canonical, repo: &str) -> Result<Loo
             Some(baseline) => git.integrity_problems(baseline, &seen)?,
             None => vec!["baseline: missing".to_owned()],
         };
-        Ok(Look {
-            changes,
-            seen: Some(seen),
-        })
+        Ok((changes, seen, git.ref_value(MAIN_REF)?))
     };
     // A busy machine can fail one look. A person is asked only when the second fails too.
-    Ok(compare()
-        .or_else(|_: crate::gitops::CanonicalError| compare())
-        .unwrap_or_else(|e| Look {
+    match compare().or_else(|_: crate::gitops::CanonicalError| compare()) {
+        Ok((mut changes, mut seen, main)) => {
+            if !seed::is_known_main(conn, repo, main.as_deref())? {
+                changes.push("main: moved".to_owned());
+                seen["main"] = json!(main);
+            }
+            Ok(Look {
+                changes,
+                seen: Some(seen),
+            })
+        }
+        Err(e) => Ok(Look {
             changes: vec![format!("unreadable: {}", one_line(&e.to_string()))],
             seen: None,
-        }))
+        }),
+    }
 }
 
 /// The first line of a git message, short enough for a row.

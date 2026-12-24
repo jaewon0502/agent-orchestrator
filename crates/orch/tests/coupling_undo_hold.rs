@@ -795,105 +795,93 @@ fn undo_last_merge_and_undo_goal_over_real_unix_socket() {
     assert!(!files_after_goal.lines().any(|l| l == "a.txt"));
 }
 
-/// Another git command holds the landed branch when an undo is applied: the merge is undone all
-/// the same, the event log says what is missing, and the branch follows later.
-#[test]
-fn an_undo_whose_landed_branch_must_wait_is_done() {
-    let source: Arc<Mutex<Option<PathBuf>>> = Arc::default();
-    let seen = Arc::clone(&source);
-    let eng = LiveEngine::start_with_board(
-        "undo-wait",
-        move |conn, root| {
-            let (src, can, base_sha, c1_sha, c2_sha) = setup_undo_repos(root);
-            run_git(
-                &src,
-                &[
-                    "fetch",
-                    can.to_str().unwrap(),
-                    "refs/heads/main:refs/heads/orch/G1",
-                ],
-            );
-            orch_store::write(conn, |tx| {
-                tx.execute(
-                    "INSERT INTO repos (id, source_path, canonical_path, default_branch, \
+/// A goal of two merged cards that landed on `orch/G1` of the person's repository, which is
+/// returned.
+fn landed_on_a_branch(conn: &mut orch_store::Connection, root: &Path) -> PathBuf {
+    let (src, can, base_sha, c1_sha, c2_sha) = setup_undo_repos(root);
+    run_git(
+        &src,
+        &[
+            "fetch",
+            can.to_str().unwrap(),
+            "refs/heads/main:refs/heads/orch/G1",
+        ],
+    );
+    orch_store::write(conn, |tx| {
+        tx.execute(
+            "INSERT INTO repos (id, source_path, canonical_path, default_branch, \
                      created_at) VALUES ('R1', ?1, ?2, 'main', ?3)",
-                    (src.to_str().unwrap(), can.to_str().unwrap(), NOW - 100.0),
-                )?;
-                orch_store::work::insert_goal(
-                    tx,
-                    &orch_store::work::NewGoal {
-                        id: "G1",
-                        repo_id: "R1",
-                        prompt: "undo while the branch is taken",
-                        state: "done",
-                        milestone: Some("M1"),
-                        allowed_effects: &[],
-                        created_at: Some(NOW - 90.0),
-                    },
-                    NOW - 90.0,
-                )?;
-                orch_store::v4::set_goal_phase(tx, "G1", "landed", NOW - 40.0)?;
-                orch_store::work::insert_lineage(tx, "L1", "R1", &[], &[], NOW - 90.0)?;
-                for (card, merge, new, old, at) in [
-                    ("C00001", "M1", &c1_sha, &base_sha, NOW - 60.0),
-                    ("C00002", "M2", &c2_sha, &c1_sha, NOW - 50.0),
-                ] {
-                    let spec = json!({"slug":card,"kind":"build","title":card,"instructions":"A"});
-                    orch_store::work::insert_cards(
-                        tx,
-                        &[orch_store::work::NewCard {
-                            id: card,
-                            goal_id: "G1",
-                            repo_id: "R1",
-                            lineage_id: "L1",
-                            slug: card,
-                            kind: "build",
-                            spec: &spec,
-                            depends_on: &[],
-                            state: "merged",
-                            acceptance_ref: None,
-                            acceptance_hashes: &[],
-                            hold_reason: None,
-                            hold_kind: None,
-                            created_at: Some(NOW - 80.0),
-                        }],
-                        NOW - 80.0,
-                    )?;
-                    tx.execute(
-                        "INSERT INTO merges (id, card_id, repo_id, candidate_sha, \
+            (src.to_str().unwrap(), can.to_str().unwrap(), NOW - 100.0),
+        )?;
+        orch_store::work::insert_goal(
+            tx,
+            &orch_store::work::NewGoal {
+                id: "G1",
+                repo_id: "R1",
+                prompt: "undo while the branch is taken",
+                state: "done",
+                milestone: Some("M1"),
+                allowed_effects: &[],
+                created_at: Some(NOW - 90.0),
+            },
+            NOW - 90.0,
+        )?;
+        orch_store::v4::set_goal_phase(tx, "G1", "landed", NOW - 40.0)?;
+        orch_store::work::insert_lineage(tx, "L1", "R1", &[], &[], NOW - 90.0)?;
+        for (card, merge, new, old, at) in [
+            ("C00001", "M1", &c1_sha, &base_sha, NOW - 60.0),
+            ("C00002", "M2", &c2_sha, &c1_sha, NOW - 50.0),
+        ] {
+            let spec = json!({"slug":card,"kind":"build","title":card,"instructions":"A"});
+            orch_store::work::insert_cards(
+                tx,
+                &[orch_store::work::NewCard {
+                    id: card,
+                    goal_id: "G1",
+                    repo_id: "R1",
+                    lineage_id: "L1",
+                    slug: card,
+                    kind: "build",
+                    spec: &spec,
+                    depends_on: &[],
+                    state: "merged",
+                    acceptance_ref: None,
+                    acceptance_hashes: &[],
+                    hold_reason: None,
+                    hold_kind: None,
+                    created_at: Some(NOW - 80.0),
+                }],
+                NOW - 80.0,
+            )?;
+            tx.execute(
+                "INSERT INTO merges (id, card_id, repo_id, candidate_sha, \
                          expected_old_sha, status, enqueued_at, updated_at, merged_at) \
                          VALUES (?1, ?2, 'R1', ?3, ?4, 'merged', ?5, ?5, ?5)",
-                        (merge, card, new, old, at),
-                    )?;
-                }
-                orch_store::v4::insert_landing(
-                    tx,
-                    &orch_store::v4::NewLanding {
-                        goal_id: "G1",
-                        repo_id: "R1",
-                        target: "branch",
-                        branch: "orch/G1",
-                        remote: None,
-                        sha: Some(&c2_sha),
-                        state: "landed",
-                        undo_of_merge_id: None,
-                        now: NOW - 40.0,
-                    },
-                )?;
-                Ok(())
-            })
-            .unwrap();
-            *source.lock().unwrap() = Some(src);
-        },
-        move |board| {
-            board.with_undo_check(move |_wt, _scope| {
-                let src = seen.lock().unwrap().clone().unwrap();
-                fs::write(src.join(".git/refs/heads/orch/G1.lock"), "").unwrap();
-                Ok(true)
-            })
-        },
-    );
-    let mut link = eng.connect();
+                (merge, card, new, old, at),
+            )?;
+        }
+        orch_store::v4::insert_landing(
+            tx,
+            &orch_store::v4::NewLanding {
+                goal_id: "G1",
+                repo_id: "R1",
+                target: "branch",
+                branch: "orch/G1",
+                remote: None,
+                sha: Some(&c2_sha),
+                state: "landed",
+                undo_of_merge_id: None,
+                now: NOW - 40.0,
+            },
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    src
+}
+
+/// Ask to undo M2 of G1; the answer is the modal, whose id is returned.
+fn ask_undo_last(link: &mut Screen) -> String {
     let asked = link
         .act(&ActionRequest {
             request_id: "undo-wait".to_owned(),
@@ -916,13 +904,31 @@ fn an_undo_whose_landed_branch_must_wait_is_done() {
         })
         .unwrap();
     assert_eq!(asked.status, ActionStatus::NeedsConfirm);
-    let challenge = asked.challenge.unwrap();
-    eng.undone(
-        &mut link,
-        &challenge.challenge_id,
-        "undo-wait-confirm",
-        NOW + 3.0,
+    asked.challenge.unwrap().challenge_id
+}
+
+/// Another git command holds the landed branch when an undo is applied: the merge is undone all
+/// the same, the event log says what is missing, and the branch follows later.
+#[test]
+fn an_undo_whose_landed_branch_must_wait_is_done() {
+    let source: Arc<Mutex<Option<PathBuf>>> = Arc::default();
+    let seen = Arc::clone(&source);
+    let eng = LiveEngine::start_with_board(
+        "undo-wait",
+        move |conn, root| {
+            *source.lock().unwrap() = Some(landed_on_a_branch(conn, root));
+        },
+        move |board| {
+            board.with_undo_check(move |_wt, _scope| {
+                let src = seen.lock().unwrap().clone().unwrap();
+                fs::write(src.join(".git/refs/heads/orch/G1.lock"), "").unwrap();
+                Ok(true)
+            })
+        },
     );
+    let mut link = eng.connect();
+    let challenge = ask_undo_last(&mut link);
+    eng.undone(&mut link, &challenge, "undo-wait-confirm", NOW + 3.0);
     wait_until(|| !eng.refusals().is_empty());
     let why = eng.refusals().pop().unwrap();
     assert!(
@@ -932,6 +938,113 @@ fn an_undo_whose_landed_branch_must_wait_is_done() {
     let ro = orch_store::open_read_only(&eng.db_path).unwrap();
     let card = orch_store::read::get_card(&ro, "C00002").unwrap().unwrap();
     assert_eq!(card.state, "held");
+}
+
+/// The person looks at the landed branch while the checks of an undo run. Nothing changes, and
+/// the event log says which branch is in the way and how.
+#[test]
+fn an_undo_refused_for_its_landed_branch_logs_why() {
+    let source: Arc<Mutex<Option<PathBuf>>> = Arc::default();
+    let seen = Arc::clone(&source);
+    let eng = LiveEngine::start_with_board(
+        "undo-blocked",
+        move |conn, root| {
+            *source.lock().unwrap() = Some(landed_on_a_branch(conn, root));
+        },
+        move |board| {
+            board.with_undo_check(move |_wt, _scope| {
+                let src = seen.lock().unwrap().clone().unwrap();
+                run_git(&src, &["checkout", "-q", "orch/G1"]);
+                Ok(true)
+            })
+        },
+    );
+    let mut link = eng.connect();
+    let challenge = ask_undo_last(&mut link);
+    let why = eng.refused(&mut link, &challenge, "undo-blocked-confirm", NOW + 3.0);
+    assert_eq!(why, "undo refused: landed on orch/G1: BranchCheckedOut");
+    assert_eq!(eng.reverts(), 0);
+}
+
+/// Ask to undo M2, and then the whole goal, where `obstacle` stands in the way from the start:
+/// no check runs, and the event log says `why` as for an undo refused after its checks.
+fn refused_at_once(
+    tag: &str,
+    obstacle: impl FnOnce(&mut orch_store::Connection, &Path),
+    why: &str,
+) {
+    let eng = LiveEngine::start_with_board(
+        tag,
+        |conn, root| {
+            landed_on_a_branch(conn, root);
+            obstacle(conn, root);
+        },
+        |board| board.with_undo_check(|_wt, _scope| panic!("a check ran")),
+    );
+    let mut link = eng.connect();
+    let confirm = |link: &mut Screen, challenge: &str, id: &str| {
+        let answer = link.confirm(challenge, id.into(), NOW + 3.0).unwrap();
+        assert_eq!(answer.status, ActionStatus::Rejected);
+        assert_eq!(answer.error.unwrap().code, "conflict");
+        eng.refusals()
+    };
+    let last = ask_undo_last(&mut link);
+    assert_eq!(confirm(&mut link, &last, "undo-last-confirm"), [why]);
+
+    let whole = link
+        .act(&ActionRequest {
+            request_id: "undo-goal-at-once".to_owned(),
+            action: ActionKind::UndoGoal,
+            item_id: None,
+            target: Some(TargetRef {
+                kind: Kind::Goal,
+                id: "G1".to_owned(),
+            }),
+            params: ActionParams::UndoGoal {
+                goal_id: "G1".to_owned(),
+            },
+            expect: Expect {
+                snapshot_seq: None,
+                item_version: None,
+                blueprint: None,
+                merge_id: None,
+            },
+        })
+        .unwrap();
+    let whole = whole.challenge.unwrap().challenge_id;
+    assert_eq!(confirm(&mut link, &whole, "undo-goal-confirm"), [why, why]);
+    assert_eq!(eng.reverts(), 0);
+}
+
+#[test]
+fn an_undo_refused_at_once_for_its_landed_branch_logs_why() {
+    refused_at_once(
+        "undo-at-once",
+        |_, root| {
+            run_git(&root.join("src"), &["checkout", "-q", "orch/G1"]);
+        },
+        "undo refused: landed on orch/G1: BranchCheckedOut",
+    );
+}
+
+#[test]
+fn an_undo_refused_for_a_main_that_somebody_else_moved_logs_why() {
+    refused_at_once(
+        "undo-moved",
+        |conn, root| {
+            let src = root.join("src");
+            run_git(&src, &["checkout", "-q", "--detach", "orch/G1"]);
+            run_git(&src, &["commit", "-q", "--allow-empty", "-m", "theirs"]);
+            run_git(&src, &["push", "-q", "../can.git", "HEAD:refs/heads/main"]);
+            run_git(&src, &["checkout", "-q", "main"]);
+            orch_store::write(conn, |tx| {
+                let none = json!({"commits": [], "at": NOW});
+                orch_store::write::kv_set(tx, "repo:R1:known_main", &none, NOW)
+            })
+            .unwrap();
+        },
+        "undo refused: canonical main was moved",
+    );
 }
 
 #[test]

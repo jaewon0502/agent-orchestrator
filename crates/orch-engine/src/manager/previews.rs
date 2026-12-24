@@ -428,10 +428,11 @@ fn make(
     git.materialize(sha, &new, "main", None)
         .map_err(|e| io::Error::other(e.to_string()))?;
     preview.made = fingerprint(&new, cancel)?;
-    // A manager that ended before the record leaves the fingerprint of what it put in place.
+    // A manager that ended before the record leaves the fingerprint of what it put in place, or
+    // was about to: then the recorded folder is still there.
     let made = beside(&preview.folder, MADE);
-    let old = old.or_else(|| fs::read_to_string(&made).ok());
-    clear(&preview.folder, old.as_deref(), cancel)?;
+    let ours: Vec<_> = old.into_iter().chain(fs::read_to_string(&made)).collect();
+    clear(&preview.folder, &ours, cancel)?;
     fs::write(made, &preview.made)?;
     fs::rename(&new, &preview.folder)?;
     Ok(Done::Made(preview))
@@ -522,10 +523,16 @@ fn put_back(aside: &Path, folder: &Path) -> io::Result<PathBuf> {
     Ok(place)
 }
 
-/// Free the place of a preview: delete what is there if it is as `made`, else leave it aside.
-fn clear(folder: &Path, made: Option<&str>, cancel: &AtomicBool) -> io::Result<()> {
+/// Free the place of a preview: delete what is there if it is as one of `made`, else leave it
+/// aside.
+fn clear(folder: &Path, made: &[String], cancel: &AtomicBool) -> io::Result<()> {
     let left = delete_if(folder, |at| {
-        made.map_or(Ok(false), |made| untouched(at, made, cancel))
+        for made in made {
+            if untouched(at, made, cancel)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     })?;
     if left.is_some_and(|at| at == folder) {
         fs::rename(folder, kept(folder))?;
@@ -1251,6 +1258,35 @@ mod tests {
         assert_eq!(room.rows()?.len(), 1);
         let left = fs::read_dir(room.paths.root.join("previews"))?.count();
         assert_eq!(left, 1, "nothing was set aside");
+        Ok(())
+    }
+
+    /// The manager ended after it put a folder in place, or right before, and the record is
+    /// still that of the folder before.
+    #[test]
+    fn a_folder_put_in_place_after_the_recorded_one_is_not_taken_for_a_persons() -> Test {
+        for put_in_place in [true, false] {
+            let mut room = Room::proved(vec![shows()])?;
+            let mut value = read::kv_get(&room.db, &key("G1"))?.ok_or("no record")?;
+            let there = value["made"].as_str().ok_or("no fingerprint")?.to_owned();
+            let left = room.paths.root.join("previews/G1.made");
+            if put_in_place {
+                fs::write(left, &there)?;
+                value["made"] = "of the folder before".into();
+            } else {
+                fs::write(left, "of the folder that never came")?;
+            }
+            // Another bundle than the one that is proved now.
+            value["bundle_id"] = "before".into();
+            orch_store::write(&mut room.db, |tx| kv_set(tx, &key("G1"), &value, 1.0))?;
+
+            room.proofs = Proofs::default();
+            room.rest()?;
+
+            assert_eq!(room.rows()?.len(), 1);
+            let left = fs::read_dir(room.paths.root.join("previews"))?.count();
+            assert_eq!(left, 1, "nothing was set aside");
+        }
         Ok(())
     }
 

@@ -225,6 +225,16 @@ fn offline_projection_is_read_only_and_counts_all_cards_but_one_decision_per_lin
         Ok(())
     })
     .unwrap();
+    // An undone merge does not count, and neither does its undo.
+    db.execute_batch(
+        "INSERT INTO merges(id,repo_id,card_id,status,revert_of,enqueued_at,updated_at,merged_at)
+         VALUES ('M3','R1','C00003','merged','M1',2,2,2);",
+    )
+    .unwrap();
+    let merged = local::read_transaction(root, |conn, _| {
+        Ok(status::offline(conn, 2.)?.counters.merged_today)
+    });
+    assert_eq!(merged.unwrap(), 0);
 }
 
 #[test]

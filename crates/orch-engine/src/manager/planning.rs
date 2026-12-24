@@ -274,7 +274,7 @@ impl Planning {
 
     /// Take the finished call's answer, if one finished, and what the preparation did.
     pub(super) fn collect(&mut self, conn: &mut Connection, cx: &Context<'_>) -> Result<bool> {
-        let prepared = prepare::collect(&mut self.preparation, conn, cx.clock.now())?;
+        let prepared = prepare::collect(&mut self.preparation, conn, cx, cx.clock.now())?;
         Ok(self.collect_call(conn, cx)? || prepared)
     }
 

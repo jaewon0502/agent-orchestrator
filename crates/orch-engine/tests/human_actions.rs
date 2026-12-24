@@ -960,6 +960,41 @@ fn an_open_folder_makes_way_for_the_attempt_of_a_worker_that_ran_since() {
 }
 
 #[test]
+fn a_new_folder_that_cannot_be_made_leaves_the_persons_folder_where_it_is() {
+    let mut db = Db::new("running");
+    let shared = held_card(&mut db);
+    let folder = open_folder(&mut db, "o-1");
+    let app = folder.join("app.txt");
+    fs::write(&app, "draft\n").unwrap();
+    worker_attempt(&mut db, &shared, NOW + 1.0);
+    hold_again(&db);
+    let last = read::list_attempts_for_card(&db.conn, CARD).unwrap().pop();
+    let last = last.unwrap();
+    let submit = |db: &Db, tree: &str| {
+        let sql = "UPDATE attempts SET result_tree = ?1 WHERE id = ?2";
+        db.conn.execute(sql, [tree, &last.id]).unwrap();
+    };
+    submit(&db, &"0123456789".repeat(4));
+    let open = ActionParams::HoldOpenWorkspace {
+        card_id: CARD.into(),
+    };
+    assert!(db.try_act_on("o-2", open, None, None).is_err());
+    assert_eq!(fs::read_to_string(&app).unwrap(), "draft\n");
+    let beside = || fs::read_dir(folder.parent().unwrap()).unwrap().count();
+    assert_eq!(beside(), 1);
+
+    submit(&db, last.result_tree.as_deref().unwrap());
+    assert_eq!(open_folder(&mut db, "o-3"), folder);
+    assert_eq!(fs::read_to_string(&app).unwrap(), "worker\n");
+    // The log says where the person's folder went.
+    let events = read::list_events(&db.conn, None, None, 20).unwrap();
+    let kept = format!("the earlier folder is kept as human/{CARD}.1");
+    assert!(events.iter().any(|e| e.payload["reason"] == kept.as_str()));
+    assert!(folder.with_file_name(format!("{CARD}.1")).is_dir());
+    assert_eq!(beside(), 2);
+}
+
+#[test]
 fn a_folder_a_person_wrote_in_is_never_thrown_away() {
     let mut db = Db::new("running");
     let shared = held_card(&mut db);

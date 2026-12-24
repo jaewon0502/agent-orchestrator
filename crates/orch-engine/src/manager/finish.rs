@@ -144,13 +144,15 @@ pub(crate) fn land(
             let fallback = ("fallback", Scalar::Str(ref_name.clone()));
             let message = match reason {
                 FallbackReason::DirtyWorktree => {
-                    let dirty = count_dirty_files(Path::new(&start.repo.source_path));
+                    let dirty = count_dirty_files(Path::new(&start.repo.source_path), guard);
                     said(
                         MessageKey::BriefLandingFallbackDirty,
                         [("dirty_files", Scalar::Int(dirty)), fallback],
                     )
                 }
-                FallbackReason::NotFastForward => {
+                // No message names the other causes yet. This one is true of them too, while the
+                // one above would have the person look for changes there are none of.
+                FallbackReason::NotFastForward | FallbackReason::NotMovable => {
                     said(MessageKey::BriefLandingFallbackNotFf, [fallback])
                 }
             };

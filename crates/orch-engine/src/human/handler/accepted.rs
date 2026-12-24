@@ -20,6 +20,7 @@ use orch_contract::{
     ActionParams, ActionRequest, ActionResponse, ActionStatus, Banner, CardState, MessageKey,
     MessageRef, Scalar, Snapshot, UxEventBody,
 };
+use orch_store::read::CardRow;
 use orch_store::{Connection, StoreError, Transaction};
 use serde_json::{Map, Value, json};
 
@@ -141,14 +142,16 @@ impl Drop for Running {
     }
 }
 
-/// Why an accepted action was not done after all.
+/// Why an accepted action was not done after all, or an undo not accepted.
 #[derive(Debug)]
-enum Refusal {
+pub(super) enum Refusal {
     /// This check did not pass.
     Check(String),
     /// Main, and with it what there is to undo, is not as it was.
     MainChanged,
-    /// The landed `branch` of the person's repository no longer takes the undo.
+    /// Canonical main is on a commit the manager did not put there.
+    MainMoved,
+    /// The landed `branch` of the person's repository cannot take the undo.
     LandingBlocked {
         branch: String,
         reason: LandingBlockReason,
@@ -183,7 +186,7 @@ impl Refusal {
             }
             Self::MainChanged => message(MessageKey::ChecksChanged),
             Self::LandingBlocked { branch, reason } => blocked(branch, *reason),
-            Self::Changed => message(MessageKey::ErrorConflict),
+            Self::Changed | Self::MainMoved => message(MessageKey::ErrorConflict),
             Self::FullStop => message(MessageKey::ChecksFullStop),
             Self::Stopped => message(MessageKey::ChecksStopped),
             Self::Git => message(MessageKey::PrepareDetailGitError),
@@ -196,8 +199,9 @@ impl Refusal {
         match self {
             Self::Check(id) => format!("{what} refused: check {id} failed"),
             Self::MainChanged | Self::Changed => format!("{what} refused: state changed"),
-            Self::LandingBlocked { reason, .. } => {
-                format!("{what} refused: its landed branch cannot take it: {reason:?}")
+            Self::MainMoved => format!("{what} refused: canonical main was moved"),
+            Self::LandingBlocked { branch, reason } => {
+                format!("{what} refused: landed on {branch}: {reason:?}")
             }
             Self::FullStop | Self::Stopped => {
                 format!("{what} refused: stopped while its checks ran")
@@ -211,7 +215,7 @@ impl Refusal {
     fn code(&self) -> String {
         match self {
             Self::Check(id) => return format!("check_failed:{id}"),
-            Self::MainChanged | Self::Changed => "changed",
+            Self::MainChanged | Self::MainMoved | Self::Changed => "changed",
             Self::LandingBlocked { .. } => "landing_blocked",
             Self::FullStop | Self::Stopped => "stopped",
             Self::Git => "git_error",
@@ -659,6 +663,21 @@ fn undo_told(
     ]
 }
 
+/// The answer to an undo that is refused for `why` before its checks, logged as one refused
+/// after them.
+pub(super) fn refuse_undo(
+    conn: &mut Connection,
+    req: &ActionRequest,
+    goal_id: &str,
+    repo_id: &str,
+    why: &Refusal,
+    now: f64,
+) -> (ActionResponse, Vec<UxEventBody>) {
+    log_undo(conn, goal_id, repo_id, &why.reason("undo"), now);
+    let answer = refused_for(req, ErrorCode::Conflict, why.message());
+    (answer, Vec::new())
+}
+
 /// Log `reason` for the undo of `goal_id`.
 fn log_undo(conn: &mut Connection, goal_id: &str, repo_id: &str, reason: &str, now: f64) {
     let _ = orch_store::write(conn, |tx| {
@@ -722,6 +741,28 @@ fn keep_held(
         json!({"state": card.state, "reason": why.reason("manual fix")}),
         now,
     )
+}
+
+/// Log that the folder a person was given for `card` before is `human/<kept>` now. It may hold
+/// work of theirs, and no answer names it.
+pub(super) fn log_folder_kept(conn: &mut Connection, card: &CardRow, kept: &str, now: f64) {
+    let _ = orch_store::write(conn, |tx| {
+        warn(
+            tx,
+            "card_state",
+            &[
+                ("card", &card.id),
+                ("goal", &card.goal_id),
+                ("repo", &card.repo_id),
+                ("lineage", &card.lineage_id),
+            ],
+            json!({
+                "state": card.state,
+                "reason": format!("the earlier folder is kept as human/{kept}"),
+            }),
+            now,
+        )
+    });
 }
 
 fn warn(

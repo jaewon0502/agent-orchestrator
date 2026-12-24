@@ -398,7 +398,7 @@ fn an_undo_refused_late_names_the_landed_branch_that_cannot_take_it() -> Test {
         let why = recorded(&db)?.ok_or("no event")?;
         assert_eq!(
             why["reason"],
-            "undo refused: its landed branch cannot take it: BranchCheckedOut"
+            "undo refused: landed on orch/G3: BranchCheckedOut"
         );
         assert_eq!(git.rev_parse(MAIN_REF)?, merged);
         assert_eq!(undo_rows(&db)?, (0, 0));

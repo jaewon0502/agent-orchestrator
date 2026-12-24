@@ -80,7 +80,7 @@ use orch_engine::phase0::detect::{
 };
 use orch_engine::phase0::folder::FolderGuard;
 use orch_engine::phase0::proof::{CliProofRunRequest, run_cli_proofs};
-use orch_engine::phase0::seed::{SeedRequest, prepare_seed};
+use orch_engine::phase0::seed::{KnownMain, SeedError, SeedRequest, prepare_seed};
 use orch_engine::phase0::session::{set_plan_preview, set_questions, update_prepare};
 use orch_engine::router::Offering;
 use orch_engine::state::StatePaths;
@@ -686,6 +686,19 @@ fn plain_req(id: &str, params: ActionParams) -> ActionRequest {
     }
 }
 
+/// Stands in for the manager, which answers a preparation where canonical `main` may be.
+struct AnyMain;
+
+impl KnownMain for AnyMain {
+    fn knows(&mut self, _main: &str) -> Result<bool, SeedError> {
+        Ok(true)
+    }
+
+    fn record(&mut self, _mains: Vec<Option<String>>) -> Result<(), SeedError> {
+        Ok(())
+    }
+}
+
 #[test]
 fn full_2alpha_mvp_flow_screen0_to_screen5_proof_landing_undo_hold_settings_doctor() {
     let eng = LiveHarness::start("mvp");
@@ -836,7 +849,7 @@ fn full_2alpha_mvp_flow_screen0_to_screen5_proof_landing_undo_hold_settings_doct
             manifests: &manifests,
             guard: &guard,
         };
-        let seed_out = prepare_seed(&req, NOW + 8.0, |_| Ok(true), |_| true).unwrap();
+        let seed_out = prepare_seed(&req, NOW + 8.0, |_| Ok(true), |_| true, &mut AnyMain).unwrap();
         orch_store::write(conn, |tx| {
             orch_store::v4::upsert_repo_profile(tx, &seed_out.profile)
         })
