@@ -1175,6 +1175,10 @@ fn draw_hold(v: &View, row: &TodoItem, d: &FailureDiagnosis, out: &mut Lines) ->
         for test in &attempt.failed_tests {
             text.push_str(&format!(" · {}", labelled(l, test)));
         }
+        // The engine names only the first ones, which would look like all of them.
+        if let Some(more) = attempt.failed_tests_left_out.filter(|n| *n > 0) {
+            text.push_str(&format!(" · … +{more}"));
+        }
         out.push(Line::from(span(text, color)));
     }
     missing(l, d.attempts.is_empty(), out);
