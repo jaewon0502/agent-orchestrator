@@ -86,11 +86,14 @@ fn usable(cli: &CliDetect) -> bool {
     cli.adapter == "available"
 }
 
-fn needs_login(cli: &CliDetect) -> bool {
-    usable(cli) && !matches!(cli.login, LoginState::Ok | LoginState::NotNeeded)
-}
-
 impl Page {
+    /// Whether a login of this CLI would help: a CLI that is left out needs none.
+    fn needs_login(&self, cli: &CliDetect) -> bool {
+        usable(cli)
+            && !self.left_out.contains(&cli.harness)
+            && !matches!(cli.login, LoginState::Ok | LoginState::NotNeeded)
+    }
+
     fn new(locale: Locale, places: Places) -> Self {
         Self {
             locale,
@@ -118,8 +121,8 @@ impl Page {
 
     /// The CLI whose login `l` opens: the chosen one, or the first that needs it.
     fn next_login<'a>(&self, report: &'a DetectReport) -> Option<&'a CliDetect> {
-        let chosen = report.clis.get(self.row).filter(|c| needs_login(c));
-        chosen.or_else(|| report.clis.iter().find(|c| needs_login(c)))
+        let chosen = report.clis.get(self.row).filter(|c| self.needs_login(c));
+        chosen.or_else(|| report.clis.iter().find(|c| self.needs_login(c)))
     }
 
     /// What a key asks for, once the page itself took it.
@@ -310,10 +313,12 @@ impl Page {
             ]));
         }
         out.push(Line::from(span(T::FirstPython.text(l), MUTED)));
-        let keys = if report.proposal.routes.is_empty() {
-            T::FirstKeysNoRoute
-        } else {
-            T::FirstKeys
+        let login = self.next_login(report).is_some();
+        let keys = match (report.proposal.routes.is_empty(), login) {
+            (true, true) => T::FirstKeysNoRoute,
+            (true, false) => T::FirstKeysNoCli,
+            (false, true) => T::FirstKeys,
+            (false, false) => T::FirstKeysReady,
         };
         (out, keys)
     }
@@ -326,12 +331,14 @@ impl Widget for &Page {
         line(b, r, 0, format!(" {}", T::FirstTitle.text(l)), WHITE);
         let (lines, keys) = self.lines();
         let logins = self.report.iter().flat_map(|r| &r.clis);
-        let pick =
-            if !self.choosing && !self.starting && logins.filter(|c| needs_login(c)).count() > 1 {
-                format!("{} · ", T::FirstKeysPick.text(l))
-            } else {
-                String::new()
-            };
+        let pick = if !self.choosing
+            && !self.starting
+            && logins.filter(|c| self.needs_login(c)).count() > 1
+        {
+            format!("{} · ", T::FirstKeysPick.text(l))
+        } else {
+            String::new()
+        };
         let keys = format!("{pick}{}", keys.text(l));
         let foot = Paragraph::new(span(keys, GOLD)).wrap(Wrap { trim: true });
         let height = foot.line_count(r.width).clamp(1, 3) as u16;
@@ -423,17 +430,24 @@ pub fn open<S: Setup>(setup: &S, locale: Locale, places: Places) -> io::Result<O
                     Ok(())
                 })?;
                 terminal = blank(CrosstermBackend::new(io::stdout()))?;
+                drain()?;
             }
             (Some(_), _) => {}
         }
         (page.report, found, looking) = (None, None, look(setup));
     };
     // Keys pressed while it started are not meant for the home that opens next.
+    drain()?;
+    modes.restore()?;
+    Ok(done)
+}
+
+/// Drop the keys that were pressed for something else, such as the end of a login.
+pub(super) fn drain() -> io::Result<()> {
     while event::poll(Duration::ZERO)? {
         event::read()?;
     }
-    modes.restore()?;
-    Ok(done)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -527,6 +541,23 @@ mod tests {
             Some(Act::Login(second))
         );
         assert_eq!(press(&mut page, KeyCode::Enter), Some(Act::Start));
+    }
+
+    /// Nothing to log in to: the page offers no key that would do nothing.
+    #[test]
+    fn a_login_is_offered_only_where_one_is_missing() {
+        let mut page = page("onboard_two_clis", |r| {
+            r.clis.iter_mut().for_each(|c| c.login = LoginState::Ok);
+        });
+        assert!(says(&page, T::FirstKeysReady) && !says(&page, T::FirstKeys));
+        assert_eq!(press(&mut page, KeyCode::Char('l')), None);
+        let report = page.report.as_mut().unwrap();
+        report.proposal.routes.clear();
+        // Left out, a CLI needs no login either.
+        report.clis[0].login = LoginState::Missing;
+        page.left_out = report.clis.iter().map(|c| c.harness.clone()).collect();
+        assert!(says(&page, T::FirstKeysNoCli) && !says(&page, T::FirstKeysNoRoute));
+        assert_eq!(press(&mut page, KeyCode::Char('l')), None);
     }
 
     /// Two CLIs that need a login: `l` acts on one, and the page says which and how to choose.

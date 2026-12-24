@@ -15,15 +15,29 @@ use std::collections::{HashMap, HashSet};
 
 // §27.2: sanitize again at the screen boundary, including identifiers and model fields.
 pub(super) fn plain(value: &str) -> String {
-    value
-        .chars()
-        .filter(|c| {
-            !c.is_control()
-                && !matches!(c, '\u{ad}' | '\u{61c}' | '\u{200b}'..='\u{200f}'
+    value.chars().filter(|&c| !unseen(c)).collect()
+}
+
+/// A character that a terminal would act on, or that a person could not see.
+fn unseen(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{ad}' | '\u{61c}' | '\u{200b}'..='\u{200f}'
             | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'
             | '\u{e0000}'..='\u{e007f}')
-        })
-        .collect()
+}
+
+/// As [`plain`], with a mark where it leaves a character out: a person confirms a command and its
+/// input as they are (§25.2).
+pub(super) fn marked(value: &str) -> String {
+    let mut out = String::new();
+    for c in value.chars() {
+        match c {
+            '\t' => out.push('⇥'),
+            c if unseen(c) => out.extend(c.escape_unicode()),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 // Expand only catalog placeholders. Untrusted text remains a labelled, single-line

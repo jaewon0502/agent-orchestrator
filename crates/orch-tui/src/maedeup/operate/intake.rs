@@ -7,11 +7,13 @@ use super::{
     attach::{self, Attached},
     find,
     page::{Found, Look, Request},
+    running,
 };
 use crate::interaction::editor::Editor;
 use orch_client::intent::{self, Intent};
 use orch_contract::{
-    ActionResult, ApprovalMode, FolderInfo, FolderKind, GoalPhase, Phase0Session, PlaybookKind,
+    ActionResult, ApprovalMode, EngineState, FolderInfo, FolderKind, GoalPhase, Phase0Session,
+    PlaybookKind, TodoKind,
 };
 use ratatui::crossterm::event::KeyCode;
 use serde_json::json;
@@ -211,6 +213,28 @@ impl Operate {
                 return self.keep_row(Some(row), now);
             }
         };
+        if matches!(params, P::Resume { target: None, .. })
+            && let Some(s) = self.snapshot()
+        {
+            let of = |kinds: &[TodoKind]| {
+                let mut rows = s.todo.decide_now.iter();
+                rows.find(|row| kinds.contains(&row.kind))
+            };
+            if let Some(row) = of(&[TodoKind::ResumeAll, TodoKind::ResumePause]) {
+                // The question says why it stands, and the request names the row that said so.
+                let why = row.detail.as_ref().map(|d| d.text.clone());
+                let request = *running::on_row(row, params);
+                return self.ask_first(T::AskResumeAll, why, request, now);
+            }
+            if s.engine.state == EngineState::Running {
+                let part = of(&[TodoKind::ResumeScope]).is_some();
+                return self.tell(if part {
+                    T::StoppedInPart
+                } else {
+                    T::NothingStopped
+                });
+            }
+        }
         let title = match &params {
             P::Stop { target: None, .. } => T::AskStopAll,
             P::Stop { .. } => T::AskStop,

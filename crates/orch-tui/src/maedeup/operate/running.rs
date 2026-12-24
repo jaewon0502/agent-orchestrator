@@ -1270,7 +1270,9 @@ fn refused_fix(l: Locale, row: &TodoItem) -> Option<String> {
     }
     let mut args = BTreeMap::new();
     let key = match why {
-        "changed" | "stopped" => Some(MessageKey::ErrorConflict),
+        "changed" => Some(MessageKey::ErrorConflict),
+        "stopped" => Some(MessageKey::ChecksStopped),
+        "full_stop" => Some(MessageKey::ChecksFullStop),
         "git_error" => Some(MessageKey::PrepareDetailGitError),
         "internal" => Some(MessageKey::ErrorInternal),
         "no_changes" => {

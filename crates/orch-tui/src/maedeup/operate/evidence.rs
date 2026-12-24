@@ -19,6 +19,8 @@ use ratatui::{crossterm::event::KeyCode, text::Line};
 use serde_json::json;
 
 const PROOF: &str = "proof:";
+/// How many lines of its output a proof that did not pass shows in the list.
+const WHY: usize = 4;
 pub const DIFF: &str = "diff";
 const DIFF_FILE: &str = "diff:";
 
@@ -251,17 +253,26 @@ pub fn artifact(l: Locale, a: &ProofArtifact, selected: bool, out: &mut Lines) {
         metric(l, m, out);
     }
     if let Some(excerpt) = &a.excerpt {
-        let first = excerpt.text.lines().next().unwrap_or("");
-        let cut = excerpt.truncated || excerpt.text.lines().nth(1).is_some();
+        let said: Vec<&str> = excerpt.text.lines().collect();
+        let passed = a.status == "pass" && !a.flaky;
+        // A pass needs one line. What went wrong stands in the last lines (§25.6).
+        let lines = if passed {
+            &said[..said.len().min(1)]
+        } else {
+            &said[said.len().saturating_sub(WHY)..]
+        };
         let shown = DisplayText {
-            text: first.to_owned(),
-            truncated: cut,
+            text: lines.first().copied().unwrap_or_default().to_owned(),
+            truncated: passed && (excerpt.truncated || said.len() > 1),
             ..excerpt.clone()
         };
         out.push(Line::from(span(
             format!("     {}", labelled(l, &shown)),
             TEXT,
         )));
+        for line in lines.iter().skip(1) {
+            out.push(Line::from(span(format!("     {}", plain(line)), TEXT)));
+        }
     }
 }
 

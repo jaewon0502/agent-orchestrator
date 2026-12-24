@@ -617,6 +617,32 @@ fn failed_proof_is_collected_again_and_then_gets_a_card() {
     r.until_shown(ko(T::NothingToDecide));
 }
 
+/// The list itself says why a proof failed. Its full text is one key away.
+#[test]
+fn a_failed_proof_shows_the_end_of_what_it_said() {
+    let mut data = scenario("s4_proof_failed");
+    let said = "listening on 8000\nGET /api/places\n[stderr]\nKeyError: 'lat'\n[exit 1]";
+    fn put(value: &mut serde_json::Value, said: &str) {
+        match value {
+            serde_json::Value::Object(map) => {
+                if map.get("status") == Some(&json!("fail")) && map.contains_key("excerpt") {
+                    map["excerpt"]["text"] = json!(said);
+                }
+                map.values_mut().for_each(|v| put(v, said));
+            }
+            serde_json::Value::Array(list) => list.iter_mut().for_each(|v| put(v, said)),
+            _ => {}
+        }
+    }
+    put(&mut data, said);
+    let mut r = Rig::start(&data, 21.0, OPERATE);
+    r.key('d');
+    r.until_shown("KeyError: 'lat'");
+    let page = r.draw();
+    assert!(page.contains("[exit 1]"), "{page}");
+    assert!(!page.contains("listening on 8000"), "{page}");
+}
+
 /// §23.1: a goal with one model waits for this answer, and only this row can give it.
 #[test]
 fn the_row_of_a_goal_with_one_model_lets_that_model_judge_it() {

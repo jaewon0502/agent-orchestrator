@@ -2507,6 +2507,7 @@ fn run_in(
         if let Some(job) = screen.take_edit() {
             let saved = modes.safe_suspend(|| Ok(job.run(options.at_keyboard)))?;
             terminal = blank(CrosstermBackend::new(io::stdout()))?;
+            super::first::drain()?;
             screen.edited(saved, Instant::now());
         }
         match feed.as_mut() {

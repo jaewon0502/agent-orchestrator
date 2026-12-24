@@ -13,7 +13,7 @@ use crate::{
     input::Focus,
     interaction::editor::Editor,
     maedeup::{
-        mapping::{notice, plain},
+        mapping::{marked, notice, plain},
         theme::*,
     },
 };
@@ -90,7 +90,7 @@ pub(super) fn list(items: impl IntoIterator<Item = String>, none: &str) -> Strin
 
 /// `text` on one line. Without its line breaks two lines would read as one word.
 pub(super) fn one_line(text: &str) -> String {
-    let lines: Vec<_> = text.lines().map(plain).collect();
+    let lines: Vec<_> = text.lines().map(marked).collect();
     lines.join(" ⏎ ")
 }
 

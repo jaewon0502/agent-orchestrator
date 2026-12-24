@@ -918,6 +918,8 @@ screen_text! {
     AskResume = "ask.resume",
     AskNewGoal = "ask.goal",
     NotHeld = "not_held",
+    NothingStopped = "nothing_stopped",
+    StoppedInPart = "stopped_in_part",
     NoRouteLogin = "no_route_login",
     LostLogin = "lost_login",
     StallEnvironment = "run.stall.environment",
@@ -979,6 +981,8 @@ screen_text! {
     FirstKeysPick = "first.keys.pick",
     FirstKeys = "first.keys.start",
     FirstKeysNoRoute = "first.keys.no_route",
+    FirstKeysReady = "first.keys.ready",
+    FirstKeysNoCli = "first.keys.no_cli",
     FirstKeysFix = "first.keys.fix",
     FirstKeysChoose = "first.keys.choose",
 }

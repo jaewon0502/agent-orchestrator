@@ -232,7 +232,7 @@ fn a_design_shows_the_exact_command_of_each_proof() {
     let bp = &mut data["script"][0]["event"]["session"]["blueprint"];
     let proofs = &mut bp["contracts"]["verification"]["proofs"];
     let command = proofs[0]["command"]["display"].as_str().unwrap().to_owned();
-    proofs[0]["stdin"] = json!("first\nsecond\n");
+    proofs[0]["stdin"] = json!("first\nse\tcond\u{200b}\n");
     let mut r = Rig::start(&data, 7.0, OPERATE);
     assert_eq!(r.phase(), GoalPhase::Blueprint);
     r.size = (110, 90);
@@ -242,7 +242,10 @@ fn a_design_shows_the_exact_command_of_each_proof() {
             .find(text)
             .unwrap_or_else(|| panic!("{text}:\n{shown}"))
     };
-    let (m3, metric) = (at("M3  "), at(&format!("{command} · first ⏎ second")));
+    let (m3, metric) = (
+        at("M3  "),
+        at(&format!("{command} · first ⏎ se⇥cond\\u{{200b}}")),
+    );
     assert!(m3 < metric, "under its milestone:\n{shown}");
     assert_eq!(shown.matches(command.as_str()).count(), 2, "{shown}");
 }

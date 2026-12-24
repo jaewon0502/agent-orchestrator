@@ -137,6 +137,57 @@ fn a_confirmed_full_stop_goes_out_once() {
     }
 }
 
+/// A pause for a repository that changed outside orch: the question shows what changed, and the
+/// request names the row that showed it, so the engine can tell when it changed again (§7.1).
+#[test]
+fn a_sentence_that_resumes_shows_what_changed_and_names_its_row() {
+    let mut data = scenario("home_running");
+    let stopped = scenario("home_stopped");
+    let mut row = stopped["responses"][3]["events"][1]["item"].clone();
+    assert_eq!(row["kind"], "resume_pause");
+    row["version"] = json!(7);
+    row["detail"] = json!({"text": "main: moved", "origin": "worker", "tainted": true,
+        "truncated": false});
+    data["snapshot"]["engine"]["state"] = json!("paused");
+    let rows = data["snapshot"]["todo"]["decide_now"]
+        .as_array_mut()
+        .unwrap();
+    rows.push(row);
+    data["responses"] = json!([{"match": {"action": "resume"},
+        "response": {"request_id": "", "status": "done"}}]);
+    let mut r = Rig::start(&data, 0.0, OPERATE);
+    r.press(KeyCode::Esc);
+    r.settle();
+    write(&mut r, "재개해 줘");
+    r.enter();
+    let shown = r.draw();
+    assert!(shown.contains(ko(T::AskResumeAll)), "{shown}");
+    assert!(shown.contains("main: moved"), "{shown}");
+    assert!(r.none_sent());
+    r.settle();
+    r.enter();
+    r.until("the resume", |r| !r.sent().is_empty());
+    let sent = &r.sent()[0];
+    assert_eq!(sent.item_id.as_deref(), Some("resume_pause:all"));
+    assert_eq!(sent.expect.item_version, Some(7));
+}
+
+/// Nothing to lift is not told as a resume that was done.
+#[test]
+fn a_sentence_that_resumes_what_runs_says_so() {
+    let mut r = home_at_work();
+    write(&mut r, "재개");
+    r.enter();
+    assert_eq!(r.screen.notice(), Some(T::NothingStopped));
+    let mut r = Rig::start(&scenario("home_stopped"), 0.0, OPERATE);
+    r.press(KeyCode::Esc);
+    r.settle();
+    write(&mut r, "재개");
+    r.enter();
+    assert_eq!(r.screen.notice(), Some(T::StoppedInPart));
+    assert!(r.none_sent());
+}
+
 /// §18.1: what may have been meant as an action is no goal before the person says so.
 #[test]
 fn a_sentence_that_may_name_an_action_is_asked_about_before_it_starts_a_goal() {

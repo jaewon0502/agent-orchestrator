@@ -67,7 +67,8 @@ fn a_fix_that_was_not_taken_says_so_and_why_on_both_pages() {
     for (code, why) in [
         ("check_failed:smoke", failed),
         ("changed", because(MessageKey::ErrorConflict)),
-        ("stopped", because(MessageKey::ErrorConflict)),
+        ("stopped", because(MessageKey::ChecksStopped)),
+        ("full_stop", because(MessageKey::ChecksFullStop)),
         ("git_error", because(MessageKey::PrepareDetailGitError)),
         ("internal", because(MessageKey::ErrorInternal)),
         ("no_changes", " · 바뀐 파일 0개".to_owned()),
