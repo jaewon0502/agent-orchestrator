@@ -1041,6 +1041,26 @@ fn a_question_about_a_held_card_is_asked_once_and_its_answer_changes_nothing() -
     Ok(())
 }
 
+/// §6.4: the change of a held card may be the very one its checks refused for a secret.
+#[test]
+fn a_question_about_a_held_card_shows_no_secret() -> Test {
+    let mut room = Room::new(ApprovalMode::ReviewImportant)?;
+    held_card(&mut room)?;
+    let key = format!("ghp_{}", "a1B2".repeat(9));
+    room.db.execute(
+        "UPDATE cards SET spec = json_set(spec, '$.instructions', ?1) WHERE id = 'C00009'",
+        [format!("Log in with {key}")],
+    )?;
+    let card = read::get_card(&room.db, "C00009")?.ok_or("no card")?;
+    let diff = format!(
+        "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -0,0 +1 @@\n+KEY = \"{key}\"\n"
+    );
+    let asked = prompt::cause(&card, None, Some(diff.as_bytes()));
+    assert!(!asked.contains(&key));
+    assert_eq!(asked.matches("[REDACTED:").count(), 2, "{asked}");
+    Ok(())
+}
+
 #[test]
 fn a_question_without_a_usable_answer_says_so_and_can_be_asked_again() -> Test {
     let mut room = Room::new(ApprovalMode::ReviewImportant)?;
@@ -2455,6 +2475,16 @@ fn the_tests_of_a_lock_milestone_must_pass_on_the_base_and_no_others() -> Test {
         changed,
         crate::phase0::blueprint::UpdateBlueprintOutcome::Updated(_)
     ));
+    // The planner has to know both ways: M3's end-to-end card is checked without the builds.
+    let goal = room.goal();
+    let bp = goal.blueprint.unwrap();
+    let asked = prompt::cards(&goal.session, &room.paths.root, &bp, &Default::default());
+    for said in [
+        "must pass on the code as it is",
+        "must still fail on that code",
+    ] {
+        assert!(asked.contains(said), "{said}");
+    }
     let polarity = |room: &Room, kind: CardKind, milestone: &str| {
         let mut spec = CardSpec::new("a", kind, "A", "Do it");
         spec.milestone = Some(milestone.to_owned());

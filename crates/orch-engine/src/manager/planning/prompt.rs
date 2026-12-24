@@ -297,7 +297,10 @@ pub(super) fn cards(
         out.push_str(
             "- This is a cleanup: the test cards of M1 hold how the code behaves today, before \
              anything is tidied. Their tests must pass on the code as it is, whatever is said \
-             above about tests that pass, and the build cards that tidy it name them.\n",
+             above about tests that pass, and the build cards that tidy it name them. The \
+             tests of the \"end_to_end\" card must still fail on that code: plan them for what \
+             only the tidied code shows, such as a module or an old way of calling that is \
+             gone, and never for behavior that stays the same.\n",
         );
     }
     goal(&mut out, session, state_root, &marker);
