@@ -30,6 +30,7 @@ use super::blind::{Snapshot, refusal};
 use super::cli::{Failure, Request, Response, Usage, Workspace};
 use super::engine::{Engine, Error, Result};
 use super::ports::{Clock, WorkerFailure};
+use crate::cards::IntakeError;
 use crate::gitops::Canonical;
 use crate::model::{CardKind, CardSpec};
 use crate::phase0::blueprint::{
@@ -603,6 +604,16 @@ fn malformed(why: &draft::Malformed) -> Vec<String> {
     vec![format!("the answer does not fit: {}", why.0)]
 }
 
+/// A card refusal as a repair hint: its code and place, and what the rule found. The planner's
+/// own names and paths are all it can quote.
+fn reason(e: &IntakeError) -> String {
+    let card = e
+        .slug
+        .as_ref()
+        .map_or_else(String::new, |s| format!(".{s}"));
+    format!("{} at cards{card}: {:?}", e.code.as_str(), e.why)
+}
+
 /// A violation as a repair hint: its code and place.
 fn hint(v: &Violation) -> String {
     format!("{} at {}", v.code, v.field_path)
@@ -704,12 +715,15 @@ fn take_cards(
         Err(why) => (Vec::new(), vec![plan_violation("shape")], malformed(&why)),
         Ok(Err(errors)) => {
             let violations = draft::violations(&errors);
-            let problems = violations.iter().map(hint).collect();
+            let problems = errors.iter().map(reason).collect();
             (Vec::new(), violations, problems)
         }
         Ok(Ok(specs)) => {
-            let violations = plan_violations(conn, Some(cx.git), &s.goal_id, &specs, now)?;
-            let problems = violations.iter().map(hint).collect();
+            let (errors, more) = plan_errors(conn, Some(cx.git), &s.goal_id, &specs, now)?;
+            let problems = errors.iter().map(reason).chain(more.iter().map(hint));
+            let problems = problems.collect();
+            let mut violations = draft::violations(&errors);
+            violations.extend(more);
             (specs, violations, problems)
         }
     };
@@ -758,7 +772,7 @@ fn take_fix(
     };
     let problems = match draft::cards(answer) {
         Err(why) => malformed(&why),
-        Ok(Err(errors)) => draft::violations(&errors).iter().map(hint).collect(),
+        Ok(Err(errors)) => errors.iter().map(reason).collect(),
         Ok(Ok(mut specs)) => {
             for spec in &mut specs {
                 spec.milestone = Some(failed.milestone.as_str().to_owned());
@@ -767,18 +781,13 @@ fn take_fix(
             }
             let has = |kind| specs.iter().any(|s| s.kind == kind);
             if has(CardKind::Test) && has(CardKind::Build) {
-                let violations = plan_violations(conn, Some(cx.git), id, &specs, now)?;
                 // The rules about a whole plan's milestones are not for a repair.
-                let violations: Vec<_> = violations
-                    .iter()
-                    .filter(|v| v.code != "m1_empty")
-                    .map(hint)
-                    .collect();
-                if violations.is_empty() {
+                let (errors, _) = plan_errors(conn, Some(cx.git), id, &specs, now)?;
+                if errors.is_empty() {
                     session::add_cards(conn, id, &specs, failed.milestone, now).map_err(refused)?;
                     return forget(conn, id);
                 }
-                violations
+                errors.iter().map(reason).collect()
             } else {
                 vec!["a repair needs a test card and a build card".to_owned()]
             }
@@ -812,7 +821,7 @@ fn plan_violation(code: &str) -> Violation {
     }
 }
 
-/// What keeps `specs` from launching: intake's rules, then the milestones'. Without `git` the
+/// What keeps `specs` from launching: intake's rules, then the plan's own. Without `git` the
 /// paths are left to the check before each card runs (DN-14).
 fn plan_violations(
     conn: &Connection,
@@ -821,6 +830,20 @@ fn plan_violations(
     specs: &[CardSpec],
     now: f64,
 ) -> Result<Vec<Violation>> {
+    let (errors, more) = plan_errors(conn, git, goal_id, specs, now)?;
+    let mut violations = draft::violations(&errors);
+    violations.extend(more);
+    Ok(violations)
+}
+
+/// What intake refuses in the cards, and what is wrong with the plan as a whole.
+fn plan_errors(
+    conn: &Connection,
+    git: Option<&Canonical>,
+    goal_id: &str,
+    specs: &[CardSpec],
+    now: f64,
+) -> Result<(Vec<IntakeError>, Option<Violation>)> {
     let paths: Option<Vec<String>> =
         git.and_then(|git| git.ls_tree(&main_tree(git)?).ok())
             .map(|entries| {
@@ -831,9 +854,7 @@ fn plan_violations(
             });
     let errors =
         session::plan_refusals(conn, goal_id, specs, paths.as_deref(), now).map_err(refused)?;
-    let mut violations = draft::violations(&errors);
-    violations.extend(draft::milestone_problem(specs).map(plan_violation));
-    Ok(violations)
+    Ok((errors, draft::plan_problem(specs).map(plan_violation)))
 }
 
 /// Show an accepted plan on screen 3 and start its countdown (§25.4).

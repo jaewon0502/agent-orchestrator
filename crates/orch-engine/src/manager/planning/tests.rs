@@ -377,6 +377,55 @@ fn two_unreadable_designs_leave_a_plain_one_that_auto_does_not_confirm() -> Test
 }
 
 #[test]
+fn a_refused_plan_goes_back_with_the_reason_of_each_problem() -> Test {
+    let mut room = Room::new(ApprovalMode::ReviewImportant)?;
+    // The build card of M3 names the end-to-end card as its test card.
+    let bad = json!({"cards": [
+        card("add-test", "test", "M1", "add-test", false),
+        card("add", "build", "M1", "add-test", false),
+        card("whole-test", "test", "M3", "whole-test", true),
+        card("docs", "build", "M3", "whole-test", false),
+    ]})
+    .to_string();
+    let script = Script::new(&[NO_QUESTIONS, &design("Notes"), &bad, &cards()]);
+    run_until_settled(&room, &script);
+    room.confirm();
+    run_until_settled(&room, &script);
+
+    let asked = script.asked();
+    assert!(asked[2].contains("no build card names it"), "{}", asked[2]);
+    assert!(
+        asked[3].contains("bad_acceptance_card at cards.docs: AcceptanceCardEndToEnd"),
+        "{}",
+        asked[3]
+    );
+    Ok(())
+}
+
+/// The end-to-end card waits for every build card, so a card that waits for it never starts.
+#[test]
+fn a_plan_with_a_card_that_waits_for_the_end_to_end_card_goes_back() -> Test {
+    let mut room = Room::new(ApprovalMode::ReviewImportant)?;
+    let mut docs = card("docs", "build", "M1", "add-test", false);
+    docs["depends_on"] = json!(["whole-test"]);
+    let bad = json!({"cards": [
+        card("add-test", "test", "M1", "add-test", false),
+        docs,
+        card("whole-test", "test", "M3", "whole-test", true),
+    ]})
+    .to_string();
+    let script = Script::new(&[NO_QUESTIONS, &design("Notes"), &bad, &cards()]);
+    run_until_settled(&room, &script);
+    room.confirm();
+    run_until_settled(&room, &script);
+
+    let asked = script.asked();
+    assert_eq!(asked.len(), 4, "the plan was taken");
+    assert!(asked[3].contains("depends_on_end_to_end"), "{}", asked[3]);
+    Ok(())
+}
+
+#[test]
 fn a_plan_refused_three_times_asks_a_person_who_can_have_it_made_again() -> Test {
     let mut room = Room::new(ApprovalMode::ReviewImportant)?;
     // Without an end-to-end card and a first milestone.
@@ -528,7 +577,7 @@ fn a_draft_becomes_a_design_and_cards_the_engine_accepts() -> Test {
     let specs = draft::cards(&cards())
         .map_err(|e| e.0)?
         .map_err(|e| format!("{e:?}"))?;
-    assert_eq!(draft::milestone_problem(&specs), None);
+    assert_eq!(draft::plan_problem(&specs), None);
     let criterion = &specs[1].done_criteria[0];
     assert_eq!(
         criterion.argv,
