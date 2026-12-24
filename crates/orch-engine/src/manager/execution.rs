@@ -20,6 +20,16 @@ use crate::{protected, testfiles};
 const RED: &str = "red_check";
 const ACCEPTANCE: &str = "acceptance";
 const FULL: &str = "full_test";
+/// The signals a program gets for its own fault.
+const CRASHES: [i32; 7] = [
+    libc::SIGILL,
+    libc::SIGTRAP,
+    libc::SIGABRT,
+    libc::SIGBUS,
+    libc::SIGFPE,
+    libc::SIGSEGV,
+    libc::SIGSYS,
+];
 
 // A check that cannot be decided (an undecidable preview, an unsupported runner) cannot be
 // credited as a pass. It is a card problem, distinct from a task failure and from transient
@@ -196,6 +206,24 @@ pub(super) fn run(
     }
 }
 
+/// One run of a criterion. A run of the work that stops at its time limit or is killed
+/// from outside may also be the machine's doing, so that is repeated once. The same again
+/// speaks of the work (§5, §27.8 rule 15), as a crash does at once.
+fn measure(
+    local: &Local,
+    git: &Canonical,
+    tree: &str,
+    criterion: &DoneCriterion,
+    baseline: bool,
+) -> Result<Run, Problem> {
+    let run = || local.run(git, tree, criterion, baseline);
+    match run() {
+        Err(Problem::TimedOut) if !baseline => run(),
+        Err(Problem::Killed(signal)) if !baseline && !CRASHES.contains(&signal) => run(),
+        other => other,
+    }
+}
+
 fn execute(
     local: &Local,
     git: &Canonical,
@@ -207,8 +235,7 @@ fn execute(
     if criterion.runner != PYTEST {
         return Err(unsupported(stage, &criterion.runner));
     }
-    local
-        .run(git, tree, criterion, baseline)
+    measure(local, git, tree, criterion, baseline)
         .and_then(|run| {
             if baseline && !run.usable_baseline() {
                 Err(Problem::Infra)
@@ -217,10 +244,16 @@ fn execute(
             }
         })
         .map_err(|error| match error {
-            Problem::Infra => infra(stage),
             Problem::Invalid => problem(stage, "invalid local test command"),
-            Problem::Failed if baseline => infra(stage),
+            Problem::Infra => infra(stage),
+            _ if baseline => infra(stage),
             Problem::Failed => failed(stage, "test command returned no trustworthy result", 1),
+            Problem::TimedOut => failed(stage, "the tests did not end within the time limit", 1),
+            Problem::Killed(signal) => failed(
+                stage,
+                &format!("the test process was ended by signal {signal}"),
+                1,
+            ),
         })
 }
 
@@ -605,7 +638,8 @@ fn check_removed(
     let mut measure = |baseline| match run(baseline) {
         Ok(run) => Ok(Some(run.report)),
         Err(Problem::Failed) => Ok(None),
-        Err(Problem::Infra) => Err(infra(RED)),
+        Err(Problem::TimedOut | Problem::Killed(_)) if !baseline => Ok(None),
+        Err(Problem::Infra | Problem::TimedOut | Problem::Killed(_)) => Err(infra(RED)),
         Err(Problem::Invalid) => Err(problem(RED, "invalid local test command")),
     };
     let Some(base) = measure(true)? else {
@@ -829,10 +863,10 @@ fn previews(local: &Local, job: &Check<'_>, builds: &[&Card], red: &Red<'_>) -> 
             if pytest_collect::stops_early(&c.argv, collected.stops_early) {
                 return Err(undecided("a build card's test command stops early"));
             }
-            match local.run(git, &tree, c, false) {
+            match measure(local, git, &tree, c, false) {
                 Ok(run) => preview.push(run),
                 Err(Problem::Infra) => return Err(infra(RED)),
-                Err(Problem::Invalid | Problem::Failed) => {
+                Err(_) => {
                     return Err(undecided(
                         "a build card's test command returned no trustworthy result",
                     ));
@@ -1170,13 +1204,23 @@ mod tests {
                 assert!(task_failure(result, RED));
             }
         }
-        assert!(matches!(
-            check_removed(&touched, |_| Err(Problem::Infra)),
-            Err(Stop::Report(Report {
-                result: CheckResult::Infra(_),
-                ..
-            }))
-        ));
+        // Neither does a candidate that never ends. Main's own tests do not depend on the card.
+        let hang = check_removed(&touched, |base| {
+            if base {
+                return Ok(sample(&[(id, Passed)]));
+            }
+            Err(Problem::TimedOut)
+        });
+        assert!(hang.is_ok());
+        for error in [Problem::Infra, Problem::TimedOut, Problem::Killed(9)] {
+            assert!(matches!(
+                check_removed(&touched, |_| Err(error)),
+                Err(Stop::Report(Report {
+                    result: CheckResult::Infra(_),
+                    ..
+                }))
+            ));
+        }
     }
 
     #[test]
@@ -1437,6 +1481,81 @@ mod tests {
         ];
         assert_eq!(required_among(&required, &ran), required);
         assert!(required_among(&required, &ran[1..]).is_empty());
+    }
+
+    #[test]
+    fn tests_that_crash_or_never_end_fail_the_card_and_a_kill_from_outside_is_tried_again() {
+        use crate::gitops::{CollectOpts, Git, GitOptions};
+
+        let Some(local) = super::super::local::test_local() else {
+            return;
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo.git");
+        let git = Git::new(&temp.path().join("gitconfig"), GitOptions::default()).unwrap();
+        git.run(
+            &["init", "--bare", "-q", repo.to_str().unwrap()],
+            &Default::default(),
+        )
+        .unwrap();
+        let git = Canonical::new(git, &repo);
+        let runs = temp.path().join("runs");
+        let mut target = criterion(1);
+        target.argv.push("test_run.py".into());
+        let mut spec = CardSpec::new("chore", CardKind::Chore, "Tidy", "Tidy up");
+        spec.done_criteria.push(target.clone());
+        let card = Card::new("C00001", "G1", "R1", "L1", spec, CardState::Checking);
+        let tree = |body: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            let text = format!(
+                "import os\n\ndef test_run():\n    with open({runs:?}, 'a') as f:\n        \
+                 f.write('x')\n        n = f.tell()\n    {body}\n"
+            );
+            std::fs::write(dir.path().join("test_run.py"), text).unwrap();
+            git.collect_tree(dir.path(), &CollectOpts::default())
+                .unwrap()
+        };
+        let check = |local: &Local, tree: &str| {
+            let _ = std::fs::remove_file(&runs);
+            let job = Check {
+                git: &git,
+                card: &card,
+                attempt_id: "A00001",
+                base_tree: tree,
+                red_base_tree: None,
+                pin: None,
+                from_tree: tree,
+                tree,
+                recheck: true,
+                acceptance_paths: &[],
+                test_ids: &[],
+                required_test_ids: &[],
+            };
+            let result = run(local, &job, None, &[], &Default::default()).result;
+            (result, std::fs::read(&runs).map_or(0, |r| r.len()))
+        };
+        let fails = |why: &str| CheckResult::Fail(why.into());
+        let crash = tree("os.abort()");
+        let aborted = fails("the test process was ended by signal 6");
+        assert_eq!(check(&local, &crash), (aborted, 1));
+        let killed = fails("the test process was ended by signal 9");
+        assert_eq!(check(&local, &tree("os.kill(os.getpid(), 9)")), (killed, 2));
+        let once = tree("n > 1 or os.kill(os.getpid(), 9)");
+        assert_eq!(check(&local, &once), (CheckResult::Pass, 2));
+        // Main's own tests say nothing about the card.
+        assert!(matches!(
+            execute(&local, &git, &crash, &target, FULL, true),
+            Err(Stop::Report(Report {
+                result: CheckResult::Infra(_),
+                ..
+            }))
+        ));
+        let mut short = local.clone();
+        short.timeout = std::time::Duration::from_secs(1);
+        assert_eq!(
+            check(&short, &tree("while True: pass")).0,
+            fails("the tests did not end within the time limit")
+        );
     }
 
     #[test]

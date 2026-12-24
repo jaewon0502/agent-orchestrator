@@ -10,7 +10,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
-use std::os::unix::process::CommandExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
@@ -146,6 +146,8 @@ pub struct Local {
     shadows: Vec<String>,
     stop: Option<StatePaths>,
     source: Option<PathBuf>,
+    /// How long one run may take.
+    pub(super) timeout: Duration,
 }
 
 /// Only these categories cross the execution boundary. Discard raw diagnostics.
@@ -154,6 +156,10 @@ pub enum Problem {
     Infra,
     Invalid,
     Failed,
+    /// It ran past its time.
+    TimedOut,
+    /// This signal, which orch did not send, ended it.
+    Killed(i32),
 }
 
 impl From<io::Error> for Problem {
@@ -435,6 +441,7 @@ impl Local {
             shadows: vec![],
             stop: None,
             source: None,
+            timeout: CHECK_TIMEOUT,
         };
         local.probe().map_err(|_| Problem::Infra)?;
         Ok(local)
@@ -491,8 +498,11 @@ impl Local {
         let start = Instant::now();
         let exited = (|| {
             loop {
-                if self.interrupted() || start.elapsed() >= timeout {
+                if self.interrupted() {
                     return Err(Problem::Infra);
+                }
+                if start.elapsed() >= timeout {
+                    return Err(Problem::TimedOut);
                 }
                 let busy = out.drain()? | err.drain()?;
                 if out.cut && limit > TAIL {
@@ -515,7 +525,11 @@ impl Local {
         }
         let status = child.wait()?;
         exited?;
-        let exit = status.code().ok_or(Problem::Infra)?;
+        let exit = match (status.code(), status.signal()) {
+            (Some(code), _) => code,
+            (None, Some(signal)) => return Err(Problem::Killed(signal)),
+            (None, None) => return Err(Problem::Infra),
+        };
         let drain_deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < drain_deadline {
             if !(out.drain()? | err.drain()?) {
@@ -538,7 +552,8 @@ impl Local {
     ///
     /// # Errors
     /// Malformed commands are refused. Infrastructure errors do not count as
-    /// worker failures. A missing or inconsistent candidate report does.
+    /// worker failures. A missing or inconsistent candidate report does. What the end by a
+    /// signal or by the time limit says is for the caller to judge.
     pub fn run(
         &self,
         git: &Canonical,
@@ -575,7 +590,7 @@ impl Local {
             fs::write(site.join("sitecustomize.py"), paths + FROM_COPY)?;
             cmd.env("PYTHONPATH", &site);
         }
-        let output = self.execute(cmd, CHECK_TIMEOUT, TAIL)?;
+        let output = self.execute(cmd, self.timeout, TAIL)?;
         if site.join("outside").exists() {
             return Err(Problem::Infra);
         }
@@ -901,13 +916,14 @@ mod tests {
             shadows: Vec::new(),
             stop: None,
             source: None,
+            timeout: CHECK_TIMEOUT,
         };
         let mut command = dir.command(local.python()).unwrap();
         command.arg("30");
         let before = Instant::now();
         assert!(matches!(
             local.execute(command, Duration::from_millis(60), TAIL),
-            Err(Problem::Infra)
+            Err(Problem::TimedOut)
         ));
         assert!(before.elapsed() < Duration::from_secs(15));
     }
