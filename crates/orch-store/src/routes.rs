@@ -51,6 +51,19 @@ pub fn disable(
     Ok(())
 }
 
+/// Allow again every offering that was disabled for exactly `reason`, and name them.
+///
+/// # Errors
+/// A database failure.
+pub fn enable(tx: &Transaction<'_>, reason: &str, now: f64) -> Result<Vec<String>, StoreError> {
+    let mut stmt = tx.prepare(
+        "UPDATE offerings SET disabled=0,disabled_reason=NULL,updated_at=?2 \
+         WHERE disabled=1 AND disabled_reason=?1 RETURNING id",
+    )?;
+    let ids = stmt.query_map(params![reason, now], |r| r.get(0))?;
+    Ok(ids.collect::<rusqlite::Result<_>>()?)
+}
+
 /// Keep the later reset for an account-wide limit (the empty window, §4.4).
 ///
 /// # Errors

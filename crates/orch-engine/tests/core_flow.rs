@@ -575,6 +575,20 @@ fn run_flow(late: bool) {
     assert_eq!(git.rev_parse("refs/heads/main~2").unwrap(), base);
     let build = git.rev_parse("refs/heads/main~1").unwrap();
     assert_eq!(git.ls_tree(&build).unwrap().len(), 3);
+    // Each commit names the verdict its change was judged with, the end-to-end card's too.
+    for (rev, card) in [(build.as_str(), &cards[1]), (MAIN_REF, &cards[2])] {
+        let verdict = work::latest_verdict_for_card(&conn, &card.id)
+            .unwrap()
+            .unwrap();
+        let log = git
+            .run(&["log", "-1", "--format=%B", rev], Run::default())
+            .unwrap();
+        let message = String::from_utf8(log.stdout).unwrap();
+        assert!(
+            message.contains(&format!("Orch-Verdict: {}\n", verdict.id)),
+            "{message}"
+        );
+    }
     for rev in [build.as_str(), MAIN_REF] {
         run_suite(&git, rev, "tests/acceptance", false);
     }

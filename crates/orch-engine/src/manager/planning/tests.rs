@@ -307,6 +307,91 @@ fn the_first_goal_of_an_existing_repository_is_planned_from_its_code() -> Test {
     Ok(())
 }
 
+/// Until the person confirms a design they may still rewrite the commit it was planned from:
+/// planning brings that commit in, but leaves `main` to the preparation.
+#[test]
+fn a_commit_amended_after_the_first_questions_can_still_be_prepared() -> Test {
+    let mut room = Room::new(ApprovalMode::ReviewImportant)?;
+    let source = existing(&room)?;
+    fs::write(source.join("notes.py"), "NOTES = []\n")?;
+    git(&source, &["add", "notes.py"]);
+    git(&source, &["commit", "-q", "-m", "Start"]);
+    let script = Script::new(&[NO_QUESTIONS, &design("Notes")]);
+    run_until_settled(&room, &script);
+    assert_eq!(room.phase(), GoalPhase::Blueprint);
+    assert!(script.trees.lock().unwrap().iter().all(Option::is_some));
+    let canonical = crate::manager::runtime::registered(&room.paths, &room.db, "R1")?;
+    assert!(canonical.rev_parse("refs/heads/main").is_err());
+    assert!(!canonical.path.join("FETCH_HEAD").exists());
+
+    git(&source, &["commit", "-q", "--amend", "-m", "Start again"]);
+    room.confirm();
+    script.say(&cards());
+    run_until_settled(&room, &script);
+    assert_eq!(room.phase(), GoalPhase::Launching);
+    Ok(())
+}
+
+/// The branch the repository was registered with is gone, but there is code: no model is paid
+/// to design a new project. After a few tries the person gets the engine's plain design, and
+/// the preparation shows them the step that fails.
+#[test]
+fn a_repository_that_cannot_be_read_is_never_planned_as_an_empty_one() -> Test {
+    let mut room = Room::new(ApprovalMode::Auto)?;
+    let source = existing(&room)?;
+    fs::write(source.join("notes.py"), "NOTES = []\n")?;
+    git(&source, &["add", "notes.py"]);
+    git(&source, &["commit", "-q", "-m", "Start"]);
+    git(&source, &["branch", "-m", "trunk", "renamed"]);
+    let script = Script::new(&[]);
+    let mut measure = || None;
+    let mut resident = open(&room, &mut measure, &script);
+    settle(&mut resident);
+    assert_eq!(room.phase(), GoalPhase::Intake, "it may pass by itself");
+    for at in [100.0, 200.0] {
+        room.clock.0.set(at);
+        settle(&mut resident);
+    }
+    drop(resident);
+    let goal = room.goal();
+    assert_eq!(goal.session.phase, GoalPhase::Blueprint);
+    assert!(goal.blueprint.is_some());
+    assert!(
+        goal.session.countdown_deadline.is_none(),
+        "a person reads it"
+    );
+    room.confirm();
+    run_until_settled(&room, &script);
+    let s = room.goal().session;
+    assert_eq!(s.phase, GoalPhase::PrepFailed);
+    let steps = s.prepare.ok_or("no progress")?.steps;
+    assert!(steps.contains(&(PrepareStep::Canonical, StepStatus::Failed)));
+    assert!(script.asked().is_empty(), "no call was paid for");
+    Ok(())
+}
+
+/// A failure that passes costs a wait, not the design.
+#[test]
+fn a_repository_that_can_be_read_again_is_planned_from_its_code() -> Test {
+    let room = Room::new(ApprovalMode::ReviewImportant)?;
+    let source = existing(&room)?;
+    fs::write(source.join("notes.py"), "NOTES = []\n")?;
+    git(&source, &["add", "notes.py"]);
+    git(&source, &["commit", "-q", "-m", "Start"]);
+    git(&source, &["branch", "-m", "trunk", "renamed"]);
+    let script = Script::new(&[QUESTIONS]);
+    let mut measure = || None;
+    let mut resident = open(&room, &mut measure, &script);
+    settle(&mut resident);
+    assert_eq!(room.phase(), GoalPhase::Intake);
+    git(&source, &["branch", "-m", "renamed", "trunk"]);
+    room.clock.0.set(100.0);
+    settle(&mut resident);
+    assert_eq!(room.phase(), GoalPhase::Questioning);
+    assert!(script.trees.lock().unwrap()[0].is_some());
+    Ok(())
+}
+
 /// An existing repository whose first commit is already the canonical `main`, and one with
 /// `later.py` that the person made after that. The files the next planning call is given.
 fn second_goal(change: impl FnOnce(&Room, &Path) -> Test) -> Test<Vec<String>> {
@@ -323,10 +408,13 @@ fn second_goal(change: impl FnOnce(&Room, &Path) -> Test) -> Test<Vec<String>> {
     git(&source, &["add", "later.py"]);
     git(&source, &["commit", "-q", "-m", "Later"]);
 
+    let main = canonical.rev_parse("refs/heads/main")?;
     let script = Script::new(&[QUESTIONS]);
     run_until_settled(&room, &script);
 
     assert_eq!(room.phase(), GoalPhase::Questioning);
+    // Another goal may be preparing from it at this moment.
+    assert_eq!(canonical.rev_parse("refs/heads/main")?, main);
     let tree = script.trees.lock().unwrap()[0].clone();
     let files = canonical.ls_tree(&tree.ok_or("an empty project")?)?;
     Ok(files
@@ -782,6 +870,29 @@ fn a_refused_plan_goes_back_with_the_reason_of_each_problem() -> Test {
     Ok(())
 }
 
+/// The end-to-end card waits for every build card, so a card that waits for it never starts.
+#[test]
+fn a_plan_with_a_card_that_waits_for_the_end_to_end_card_goes_back() -> Test {
+    let mut room = Room::new(ApprovalMode::ReviewImportant)?;
+    let mut docs = card("docs", "build", "M1", "add-test", false);
+    docs["depends_on"] = json!(["whole-test"]);
+    let bad = json!({"cards": [
+        card("add-test", "test", "M1", "add-test", false),
+        docs,
+        card("whole-test", "test", "M3", "whole-test", true),
+    ]})
+    .to_string();
+    let script = Script::new(&[NO_QUESTIONS, &design("Notes"), &bad, &cards()]);
+    run_until_settled(&room, &script);
+    room.confirm();
+    run_until_settled(&room, &script);
+
+    let asked = script.asked();
+    assert_eq!(asked.len(), 4, "the plan was taken");
+    assert!(asked[3].contains("depends_on_end_to_end"), "{}", asked[3]);
+    Ok(())
+}
+
 #[test]
 fn a_plan_refused_three_times_asks_a_person_who_can_have_it_made_again() -> Test {
     let mut room = Room::new(ApprovalMode::ReviewImportant)?;
@@ -973,7 +1084,7 @@ fn a_draft_becomes_a_design_and_cards_the_engine_accepts() -> Test {
     let specs = draft::cards(&cards())
         .map_err(|e| e.0)?
         .map_err(|e| format!("{e:?}"))?;
-    assert_eq!(draft::milestone_problem(&specs), None);
+    assert_eq!(draft::plan_problem(&specs), None);
     let criterion = &specs[1].done_criteria[0];
     assert_eq!(
         criterion.argv,
