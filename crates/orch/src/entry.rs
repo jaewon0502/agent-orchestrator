@@ -424,6 +424,13 @@ impl Place {
         if matches!(answering(&self.paths.root), Ok(true)) {
             return Ok(Vec::new());
         }
+        // The manager would end at once, with the reason only in its log.
+        if let Some(folder) =
+            install::unfinished_elsewhere(&self.paths, self.known().as_deref()).map_err(install)?
+        {
+            let folder = shown(&folder);
+            return Err(refuse(Msg::OpenUnfinished, &[("folder", &folder)]));
+        }
         if stopped {
             install::lift_full_stop(&self.paths, now()).map_err(install)?;
         }

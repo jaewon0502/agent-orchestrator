@@ -677,6 +677,45 @@ fn control_files_that_were_there_first_wait_for_the_person() {
     assert_eq!(after, routes);
 }
 
+/// A manager that was killed left a worker in another folder. Only a manager for that folder
+/// settles it, so the person is told which one it is.
+#[test]
+fn what_is_unfinished_in_another_folder_is_named() {
+    use orch_engine::manager::install;
+    use orch_engine::phase0::folder::FolderGuard;
+    let home = Home::new();
+    home.claude();
+    home.python();
+    let first = home.0.join("first");
+    fs::create_dir(&first).unwrap();
+    let paths = StatePaths::new(home.state());
+    let config = home.0.join("config");
+    install::prepare(&paths, &config).unwrap();
+    let guard = FolderGuard::new(paths.root.clone(), config, Some(home.0.clone()));
+    let repo = install::register(&paths, &first, &guard, 1.0).unwrap();
+    let db = orch_store::open(paths.db()).unwrap();
+    db.execute_batch(&format!(
+        "INSERT INTO goals (id, repo_id, prompt, state, allowed_effects, created_at, updated_at)
+           VALUES ('G1', '{repo}', 'x', 'active', '[]', 1, 1);
+         INSERT INTO lineages (id, repo_id, owns_paths, test_ids, created_at, updated_at)
+           VALUES ('L1', '{repo}', '[]', '[]', 1, 1);
+         INSERT INTO cards (id, goal_id, repo_id, lineage_id, slug, kind, spec, state,
+                            created_at, updated_at)
+           VALUES ('C00001', 'G1', '{repo}', 'L1', 'x', 'build', '{{}}', 'running', 1, 1);
+         INSERT INTO attempts (id, card_id, lineage_id, role, offering_id, host_id, base_sha,
+                               start_tree, started_at)
+           VALUES ('A1', 'C00001', 'L1', 'worker', 'o', 'local', 'b', 't', 1);"
+    ))
+    .unwrap();
+    drop(db);
+    let mut orch = home.types(&[]);
+    orch.shows("2.1.337");
+    orch.starts();
+    orch.shows(&about("open_unfinished", first.to_str().unwrap()));
+    assert_eq!(orch.ends().0, 1);
+    assert!(!home.state().join("manager.log").exists());
+}
+
 /// A full stop ends the manager, so lifting it starts one (§11.2), with a login or without.
 #[test]
 fn a_full_stop_is_lifted_by_resume_and_without_a_login() {

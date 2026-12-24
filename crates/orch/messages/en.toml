@@ -84,6 +84,7 @@ open_root = "The state or settings folder is not this user's, or cannot be made 
 open_control = "The settings files cannot be read or applied: {config}"
 open_failed = "Could not get ready ({code})."
 open_starting = "Starting the manager."
+open_unfinished = "The last manager ended before it finished its work in {folder}. Open orch in that folder first, so that it is settled, then open it here again."
 open_not_started = "The manager did not start. Its log: {log}"
 open_resumed = "Going on with the interrupted goals {goals}. Run orch stop to stop them."
 open_still_paused = "Could not go on with the interrupted goals {goals}. Close the screen and open orch again."

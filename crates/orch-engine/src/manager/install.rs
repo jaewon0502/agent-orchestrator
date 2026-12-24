@@ -864,6 +864,25 @@ pub fn folder_of(paths: &StatePaths, id: &str) -> Result<Option<PathBuf>> {
     Ok(work::get_repo(&conn, id)?.map(|r| PathBuf::from(r.source_path)))
 }
 
+/// The folder of another repository than `repo` where an earlier manager left a worker or a
+/// merge under way. Only a manager for that folder settles it, so none starts for `repo` before.
+///
+/// # Errors
+/// A database failure.
+pub fn unfinished_elsewhere(paths: &StatePaths, repo: Option<&str>) -> Result<Option<PathBuf>> {
+    let conn = orch_store::open_read_only(paths.db())?;
+    // The database may still be one of the earlier release.
+    let left = "SELECT source_path FROM repos r WHERE id <> ?1 AND (EXISTS (SELECT 1 \
+                FROM attempts a JOIN cards c ON c.id = a.card_id \
+                WHERE c.repo_id = r.id AND a.ended_at IS NULL) OR EXISTS (SELECT 1 \
+                FROM merges m WHERE m.repo_id = r.id AND m.status = 'committing')) LIMIT 1";
+    let folder = conn.prepare(left).and_then(|mut statement| {
+        let mut rows = statement.query([repo.unwrap_or_default()])?;
+        rows.next()?.map(|row| row.get::<_, String>(0)).transpose()
+    });
+    Ok(folder.map_err(StoreError::from)?.map(PathBuf::from))
+}
+
 /// The offerings of the policy in force, none before the first apply or without an
 /// installation. It takes no lock.
 ///
@@ -1364,6 +1383,81 @@ mod tests {
             id
         );
         assert_eq!(rows(&p.paths), 1);
+        Ok(())
+    }
+
+    /// `git clone -b develop` leaves the remote's default branch without a local one.
+    #[test]
+    fn a_clone_without_the_remotes_default_branch_starts_from_its_own() -> Test {
+        let p = place()?;
+        prepare(&p.paths, &p.config).map_err(|e| format!("{e:?}"))?;
+        let origin = p.base.join("origin");
+        fs::create_dir(&origin)?;
+        git(&origin, &["init", "-q", "-b", "main"]);
+        git(&origin, &["commit", "-q", "--allow-empty", "-m", "one"]);
+        git(&origin, &["branch", "develop"]);
+        git(&p.base, &["clone", "-q", "-b", "develop", "origin", "work"]);
+        let repo = p.base.join("work");
+        let id = register(&p.paths, &repo, &p.guard, 100.0).map_err(|e| format!("{e:?}"))?;
+        let conn = orch_store::open_read_only(p.paths.db())?;
+        let row = work::get_repo(&conn, &id)?.ok_or("no row")?;
+        assert_eq!(row.default_branch, "develop");
+
+        // One with commits and no branch at all is not told to make its first commit.
+        git(&p.base, &["clone", "-q", "origin", "tag"]);
+        let tag = p.base.join("tag");
+        git(&tag, &["checkout", "-q", "--detach"]);
+        git(&tag, &["branch", "-q", "-D", "main"]);
+        assert!(matches!(
+            register(&p.paths, &tag, &p.guard, 100.0),
+            Err(InstallError::NoBranch)
+        ));
+        assert_eq!(rows(&p.paths), 1);
+        Ok(())
+    }
+
+    /// A manager that died left a worker, then a merge, in another folder.
+    #[test]
+    fn what_a_dead_manager_left_in_another_folder_names_that_folder() -> Test {
+        let p = place()?;
+        prepare(&p.paths, &p.config).map_err(|e| format!("{e:?}"))?;
+        let [a, b] = ["a", "b"].map(|name| p.base.join(name));
+        let mut ids = Vec::new();
+        for folder in [&a, &b] {
+            fs::create_dir(folder)?;
+            let id = register(&p.paths, folder, &p.guard, 100.0);
+            ids.push(id.map_err(|e| format!("{e:?}"))?);
+        }
+        let left =
+            |repo: Option<&str>| unfinished_elsewhere(&p.paths, repo).map_err(|e| format!("{e:?}"));
+        let set = |sql: &str| -> Test {
+            let (_lock, conn) = runtime::lock_state(&p.paths)?;
+            conn.execute_batch(&sql.replace("?1", &format!("'{}'", ids[0])))?;
+            Ok(())
+        };
+        assert_eq!(left(Some(&ids[1]))?, None);
+        set(
+            "INSERT INTO goals (id, repo_id, prompt, state, allowed_effects, created_at, \
+             updated_at) VALUES ('G1', ?1, 'x', 'active', '[]', 1, 1);
+             INSERT INTO lineages (id, repo_id, owns_paths, test_ids, created_at, updated_at) \
+             VALUES ('L1', ?1, '[]', '[]', 1, 1);
+             INSERT INTO cards (id, goal_id, repo_id, lineage_id, slug, kind, spec, state, \
+             created_at, updated_at) VALUES ('C1', 'G1', ?1, 'L1', 'x', 'feature', '{}', \
+             'running', 1, 1);
+             INSERT INTO attempts (id, card_id, lineage_id, role, offering_id, host_id, \
+             base_sha, start_tree, started_at) VALUES ('A1', 'C1', 'L1', 'worker', 'o', 'h', \
+             'b', 't', 1);",
+        )?;
+        assert_eq!(left(Some(&ids[1]))?, Some(a.clone()));
+        assert_eq!(left(None)?, Some(a.clone()), "a folder not registered yet");
+        assert_eq!(left(Some(&ids[0]))?, None, "its own manager settles it");
+        set("UPDATE attempts SET ended_at = 2")?;
+        assert_eq!(left(Some(&ids[1]))?, None);
+        set(
+            "INSERT INTO merges (id, repo_id, card_id, status, enqueued_at, updated_at) \
+             VALUES ('M1', ?1, 'C1', 'committing', 1, 1)",
+        )?;
+        assert_eq!(left(Some(&ids[1]))?, Some(a));
         Ok(())
     }
 

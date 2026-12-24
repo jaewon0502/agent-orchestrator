@@ -122,6 +122,7 @@ messages! {
     OpenControl = "open_control",
     OpenFailed = "open_failed",
     OpenStarting = "open_starting",
+    OpenUnfinished = "open_unfinished",
     OpenNotStarted = "open_not_started",
     OpenResumed = "open_resumed",
     OpenStillPaused = "open_still_paused",

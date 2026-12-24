@@ -84,6 +84,7 @@ open_root = "상태 폴더나 설정 폴더가 이 사용자의 것이 아니거
 open_control = "설정 파일을 읽을 수 없거나 반영할 수 없습니다: {config}"
 open_failed = "준비하지 못했습니다({code})."
 open_starting = "관리 프로그램을 시작합니다."
+open_unfinished = "지난번 관리 프로그램이 {folder} 폴더의 작업을 마치지 못하고 꺼졌습니다. 먼저 그 폴더에서 orch를 열어 정리한 뒤 여기서 다시 여세요."
 open_not_started = "관리 프로그램이 시작되지 않았습니다. 기록: {log}"
 open_resumed = "중단된 목표 {goals} 을(를) 이어서 진행합니다. 멈추려면 orch stop 을 하세요."
 open_still_paused = "중단된 목표 {goals} 을(를) 이어서 진행하지 못했습니다. 화면을 닫고 orch를 다시 여세요."
