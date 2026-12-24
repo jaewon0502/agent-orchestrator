@@ -1835,7 +1835,7 @@ impl<'a, P: Pool> Resident<'a, P> {
                 // The full test may have taken so long that every card would be refused for
                 // the age of the step's measurement.
                 let now = self.clock.now();
-                if self.places.due(now) {
+                if self.places.aged(now) {
                     self.sample(now)?;
                 }
             }

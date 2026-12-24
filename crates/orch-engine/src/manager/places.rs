@@ -93,9 +93,13 @@ impl<'a> Places<'a> {
 
     #[must_use]
     pub fn due(&self, now: f64) -> bool {
+        self.state.is_none() || self.aged(now)
+    }
+
+    /// Whether the last measurement, also one that failed, is a period old.
+    pub(super) fn aged(&self, now: f64) -> bool {
         self.sampled_at
-            .is_none_or(|last| now - last >= MAC_PERIOD_S)
-            || self.state.is_none()
+            .is_some_and(|last| now - last >= MAC_PERIOD_S)
     }
 
     pub fn sample(&mut self, now: f64, reservations: &[Reservation]) -> Option<&ShedState> {
