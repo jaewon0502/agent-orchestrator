@@ -1261,7 +1261,7 @@ fn a_git_failure_shows_the_step_it_stopped_and_its_cause() -> Test {
     let why = shown.failed_detail.ok_or("no cause")?;
     assert_eq!(why.key, MessageKey::PrepareDetailGitError);
     let log = shown.log_tail.first().ok_or("no log")?;
-    assert!(log.text().contains("fetch"), "{}", log.text());
+    assert!(log.text().contains("no branch gone"), "{}", log.text());
     Ok(())
 }
 

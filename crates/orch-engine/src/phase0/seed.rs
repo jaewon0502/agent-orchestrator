@@ -60,6 +60,9 @@ pub enum SeedError {
     InvalidSkeletonPath(String),
     BaselineFailed,
     GitFailed(&'static str),
+    /// The person's repository has commits, but none on this branch: canonical `main` could
+    /// only be prepared without what is new there.
+    BranchMissing(String),
     /// A merge moved canonical `main` meanwhile. The same preparation starts again from there.
     Moved,
     /// The caller ended it.
@@ -163,28 +166,58 @@ pub fn prepare_seed(
     {
         return Err(SeedError::GitFailed("git init bare canonical failed"));
     }
-    // A folder that became a repository only when a result landed in it as a branch
-    // ([`folder::begin_repository`]) has no default branch yet: canonical main is its state.
     if req.source_kind == FolderKind::Git
-        && (rev_parse_commit(req.canonical_repo, "refs/heads/main").is_none()
-            || folder::has_branch(req.source_repo, req.default_branch))
+        && !folder::repository_still_allowed(req.source_repo, req.guard)
     {
+        return Err(SeedError::Invalid(
+            "source_repo no longer passes the Screen 0 repository checks",
+        ));
+    }
+    if req.source_kind == FolderKind::Git && has_default_branch(req)? {
         let source_str = req
             .source_repo
             .to_str()
             .ok_or(SeedError::Invalid("source_repo path is not valid UTF-8"))?;
-        if !folder::repository_still_allowed(req.source_repo, req.guard) {
-            return Err(SeedError::Invalid(
-                "source_repo no longer passes the Screen 0 repository checks",
-            ));
-        }
         let src_ref = format!("refs/heads/{}", req.default_branch);
         if run_git(
             req.canonical_repo,
-            req.source_repo,
-            req.default_branch,
-            req.guard,
-        )?;
+            false,
+            WHOLE_REPO,
+            &["fetch", "--no-tags", "-q", "--", source_str, &src_ref],
+        )
+        .is_none()
+        {
+            return Err(SeedError::GitFailed(
+                "fetch source default branch into canonical failed",
+            ));
+        }
+        let source_sha = rev_parse_commit(req.canonical_repo, "FETCH_HEAD")
+            .ok_or(SeedError::GitFailed("fetched source commit missing"))?;
+        match rev_parse_commit(req.canonical_repo, "refs/heads/main") {
+            None => move_main(
+                req.canonical_repo,
+                None,
+                &source_sha,
+                "initialize canonical main from source failed",
+            )?,
+            Some(existing_main) if existing_main == source_sha => {}
+            Some(existing_main) => {
+                if is_ancestor(req.canonical_repo, &source_sha, &existing_main)? {
+                    // Canonical already includes source (e.g. retrying after an earlier Seed commit).
+                } else if is_ancestor(req.canonical_repo, &existing_main, &source_sha)? {
+                    move_main(
+                        req.canonical_repo,
+                        Some(&existing_main),
+                        &source_sha,
+                        "fast-forward canonical main from source failed",
+                    )?;
+                } else {
+                    return Err(SeedError::GitFailed(
+                        "source default branch diverged from canonical main",
+                    ));
+                }
+            }
+        }
     }
     let initial_main = rev_parse_commit(req.canonical_repo, "refs/heads/main");
     progress.set(PrepareStep::Canonical, StepStatus::Ok)?;
@@ -337,28 +370,12 @@ pub fn prepare_seed(
                 "fetch seed commit into canonical failed",
             ));
         }
-        let expected_old = initial_main.as_deref().unwrap_or(ZERO_OID);
-        if run_git(
+        move_main(
             req.canonical_repo,
-            false,
-            PLUMBING,
-            &[
-                "update-ref",
-                "--no-deref",
-                "refs/heads/main",
-                &sha,
-                expected_old,
-            ],
-        )
-        .is_none()
-        {
-            let main = rev_parse_commit(req.canonical_repo, "refs/heads/main");
-            return Err(if main == initial_main {
-                SeedError::GitFailed("canonical main update-ref failed")
-            } else {
-                SeedError::Moved
-            });
-        }
+            initial_main.as_deref(),
+            &sha,
+            "canonical main update-ref failed",
+        )?;
         sha
     } else {
         initial_main.ok_or(SeedError::GitFailed("canonical main missing"))?
@@ -442,6 +459,54 @@ pub fn prepare_seed(
             log_tail: Vec::new(),
             skipped_detail: None,
         },
+    })
+}
+
+/// Whether the person's repository has the default branch to fetch. A folder that became a
+/// repository only when a result landed in it as a branch ([`folder::begin_repository`]) has
+/// none yet, and canonical main holds all of it. Any other commit without the branch is
+/// refused: the branch was renamed or removed, and what is new would silently be left out.
+fn has_default_branch(req: &SeedRequest<'_>) -> Result<bool, SeedError> {
+    if folder::has_branch(req.source_repo, req.default_branch) {
+        return Ok(true);
+    }
+    let main = rev_parse_commit(req.canonical_repo, "refs/heads/main");
+    let known = |sha: &str| {
+        rev_parse_commit(req.canonical_repo, sha).is_some()
+            && matches!(
+                is_ancestor(req.canonical_repo, sha, "refs/heads/main"),
+                Ok(true)
+            )
+    };
+    if main.is_some() && rev_parse_commit(req.source_repo, "HEAD").is_none_or(|sha| known(&sha)) {
+        return Ok(false);
+    }
+    Err(SeedError::BranchMissing(req.default_branch.to_owned()))
+}
+
+/// Move canonical `main` from `old` (`None`: there is none yet) to `new`. A merge that moved
+/// it first is [`SeedError::Moved`], any other failure `failed`.
+fn move_main(
+    canonical: &Path,
+    old: Option<&str>,
+    new: &str,
+    failed: &'static str,
+) -> Result<(), SeedError> {
+    let args = [
+        "update-ref",
+        "--no-deref",
+        "refs/heads/main",
+        new,
+        old.unwrap_or(ZERO_OID),
+    ];
+    if run_git(canonical, false, PLUMBING, &args).is_some() {
+        return Ok(());
+    }
+    let main = rev_parse_commit(canonical, "refs/heads/main");
+    Err(if main.as_deref() == old {
+        SeedError::GitFailed(failed)
+    } else {
+        SeedError::Moved
     })
 }
 
@@ -1201,6 +1266,75 @@ mod tests {
         assert_eq!(
             rev_parse_commit(&canonical, "refs/heads/main").as_deref(),
             Some(out1.seed_sha.as_str())
+        );
+    }
+
+    #[test]
+    fn a_renamed_default_branch_is_named_and_its_old_code_is_not_prepared() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = git_source(tmp.path());
+        let canonical = tmp.path().join("canonical.git");
+        let (_db_dir, mut conn) = setup_db(&source, &canonical);
+        let bp = scenario_blueprint();
+        let req = git_request(&source, &canonical, &bp);
+        let done = |dir: &Path, args: &[&str]| {
+            let dev = Opts {
+                limits: WHOLE_REPO,
+                read_only: false,
+                config: &["user.name=dev", "user.email=dev@local"],
+                env: &[],
+            };
+            assert!(git::run(dir, args, dev).is_some(), "{args:?}");
+        };
+        let first = prepare_seed(&mut conn, &req, NOW, |_| Ok(true)).unwrap();
+        done(&source, &["branch", "-m", "main", "trunk"]);
+        // Nothing is new there yet.
+        let same = prepare_seed(&mut conn, &req, NOW, |_| Ok(true)).unwrap();
+        assert_eq!(same.seed_sha, first.seed_sha);
+
+        fs::write(source.join("app.txt"), "new-content\n").unwrap();
+        done(&source, &["commit", "-q", "-a", "-m", "new"]);
+        let refused = prepare_seed(&mut conn, &req, NOW, |_| panic!("the old code is checked"));
+        assert!(
+            matches!(&refused, Err(SeedError::BranchMissing(b)) if b == "main"),
+            "{refused:?}"
+        );
+        done(&source, &["branch", "-m", "trunk", "main"]);
+        let read = |dir: &Path| Ok(fs::read_to_string(dir.join("app.txt"))? == "new-content\n");
+        prepare_seed(&mut conn, &req, NOW, read).unwrap();
+
+        // A folder that became a repository when a result landed there as a branch has no
+        // default branch, whether the person looks at the result or not.
+        let landed = tmp.path().join("landed");
+        fs::create_dir(&landed).unwrap();
+        assert!(folder::begin_repository(&landed, "main"));
+        let result = "refs/heads/main:refs/heads/orch/G1";
+        done(
+            &landed,
+            &["fetch", "-q", canonical.to_str().unwrap(), result],
+        );
+        let req = git_request(&landed, &canonical, &bp);
+        prepare_seed(&mut conn, &req, NOW, read).unwrap();
+        done(&landed, &["checkout", "-q", "orch/G1"]);
+        prepare_seed(&mut conn, &req, NOW, read).unwrap();
+    }
+
+    #[test]
+    fn a_main_that_a_merge_moved_first_is_no_git_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = git_source(tmp.path());
+        let main = rev_parse_commit(&repo, "refs/heads/main").unwrap();
+        let before = "1".repeat(40);
+        for old in [None, Some(before.as_str())] {
+            let moved = move_main(&repo, old, &main, "failed");
+            assert!(matches!(moved, Err(SeedError::Moved)), "{moved:?}");
+        }
+        move_main(&repo, Some(&main), &main, "failed").unwrap();
+        fs::write(repo.join(".git/refs/heads/main.lock"), "").unwrap();
+        let locked = move_main(&repo, Some(&main), &main, "failed");
+        assert!(
+            matches!(locked, Err(SeedError::GitFailed("failed"))),
+            "{locked:?}"
         );
     }
 

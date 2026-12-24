@@ -194,10 +194,11 @@ impl Preparation {
                     .map_err(refused)?;
                 return Ok(());
             }
-            // Nothing of it counts: the next step of the goal starts it again.
-            Err(SeedError::Stopped | SeedError::Moved) => return Ok(()),
             Err(_) if self.cancel.load(Ordering::Relaxed) => return Ok(()),
             Err(error) => error,
+        };
+        let Some((detail, log_tail)) = cause(&error, &self.seed_check, &log) else {
+            return Ok(());
         };
         let running = |(_, status): &&(PrepareStep, StepStatus)| *status == StepStatus::Running;
         let step = self
@@ -206,7 +207,6 @@ impl Preparation {
             .find(running)
             .map_or(PrepareStep::Canonical, |(step, _)| *step);
         set_step(&mut self.steps, step, StepStatus::Failed);
-        let (detail, log_tail) = cause(&error, &self.seed_check, &log);
         let progress = PrepareProgress {
             steps: self.steps,
             failed_detail: Some(detail),
@@ -250,8 +250,14 @@ pub(super) fn collect(
     Ok(true)
 }
 
-/// Why a step failed, and what is shown below that.
-fn cause(error: &SeedError, seed_check: &str, log: &[String]) -> (MessageRef, Vec<DisplayText>) {
+/// Why a step failed, and what is shown below that. `None` when none did: a preparation that
+/// was ended, or whose `main` a merge moved, does not count, and the goal's next step starts it
+/// again.
+fn cause(
+    error: &SeedError,
+    seed_check: &str,
+    log: &[String],
+) -> Option<(MessageRef, Vec<DisplayText>)> {
     let mut detail = MessageRef {
         key: MessageKey::PrepareDetailGitError,
         args: BTreeMap::new(),
@@ -264,24 +270,27 @@ fn cause(error: &SeedError, seed_check: &str, log: &[String]) -> (MessageRef, Ve
                 .args
                 .insert("check_id".to_owned(), Scalar::Str(seed_check.to_owned()));
             let last = &log[log.len().saturating_sub(LOG_LINES)..];
-            return (
+            return Some((
                 detail,
                 last.iter()
                     .map(|line| DisplayText::new(redact(line), TextOrigin::Worker))
                     .collect(),
-            );
+            ));
         }
         SeedError::InvalidSkeletonPath(path) => {
             detail.key = MessageKey::PrepareDetailPathRule;
             let path = DisplayText::new(path.as_str(), TextOrigin::Model);
             detail.text_args.insert("path".to_owned(), path);
-            return (detail, Vec::new());
+            return Some((detail, Vec::new()));
         }
         SeedError::Invalid(what) | SeedError::GitFailed(what) => (*what).to_owned(),
+        SeedError::BranchMissing(branch) => {
+            format!("nothing to fetch: the repository has no branch {branch}")
+        }
         SeedError::Io(e) => e.to_string(),
-        SeedError::Moved | SeedError::Stopped => return (detail, Vec::new()),
+        SeedError::Moved | SeedError::Stopped => return None,
     };
-    (detail, vec![DisplayText::new(text, TextOrigin::Engine)])
+    Some((detail, vec![DisplayText::new(text, TextOrigin::Engine)]))
 }
 
 /// Entries of a folder looked at for a Python file.
