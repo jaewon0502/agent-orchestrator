@@ -52,6 +52,7 @@ pub(super) const REF: Limits = Limits {
 /// untracked path, from a walk of the whole work tree. The gitops limits of the same walk
 /// (`ls-files --others` while a work tree is collected) apply: [`LIST_TIMEOUT`] and
 /// [`MAX_LIST_BYTES`], room for about a million paths. Past either the dirty count is unknown.
+/// Seed lists paths under them too.
 pub(super) const STATUS: Limits = Limits {
     timeout: LIST_TIMEOUT,
     max_stdout: MAX_LIST_BYTES,
@@ -65,9 +66,9 @@ pub(super) const PLUMBING: Limits = Limits {
     max_stdout: SMALL_STDOUT,
 };
 
-/// Seed work on a whole repository (`fetch` and `clone` of its history, `checkout` and `add -A`
-/// of every file, `commit`); the gitops deadline of whole-repository operations. All of them
-/// print nothing on stdout.
+/// Seed work on a whole repository (`fetch` and `clone` of its history, `checkout` of every file,
+/// `add`, `commit`); the gitops deadline of whole-repository operations. All of them print
+/// nothing on stdout.
 pub(super) const WHOLE_REPO: Limits = Limits {
     timeout: SLOW_TIMEOUT,
     max_stdout: SMALL_STDOUT,

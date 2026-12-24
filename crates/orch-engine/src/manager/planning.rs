@@ -20,9 +20,9 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use orch_contract::{
-    ActionKind, ApprovalMode, Blueprint, BlueprintRef, FolderInfo, GoalPhase, LimitSafety,
-    MessageKey, MessageRef, Phase0Session, PlanPreview, PrepareProgress, PrepareStep, ProofBundle,
-    Scalar, StepStatus, Violation,
+    ActionKind, ApprovalMode, Blueprint, BlueprintRef, DisplayText, FolderInfo, GoalPhase,
+    LimitSafety, MessageKey, MessageRef, Phase0Session, PlanPreview, PrepareProgress, PrepareStep,
+    ProofBundle, Scalar, StepStatus, TextOrigin, Violation,
 };
 use orch_store::write::kv_set;
 use orch_store::{Connection, read, v4, work};
@@ -1126,11 +1126,22 @@ fn prepare(conn: &mut Connection, cx: &Context<'_>, goal: &Goal, now: f64) -> Re
                 SeedError::InvalidSkeletonPath(_) => PrepareStep::SeedTree,
                 _ => PrepareStep::Canonical,
             };
+            let failed_detail = match error {
+                SeedError::SameNameOnDisk(paths) => Some(MessageRef {
+                    key: MessageKey::PrepareDetailPathRule,
+                    args: BTreeMap::new(),
+                    text_args: BTreeMap::from([(
+                        "path".to_owned(),
+                        DisplayText::new(paths.join(", "), TextOrigin::Human),
+                    )]),
+                }),
+                _ => None,
+            };
             let mut steps = initial_steps();
             set_step(&mut steps, step, StepStatus::Failed);
             PrepareProgress {
                 steps,
-                failed_detail: None,
+                failed_detail,
                 log_tail: Vec::new(),
                 skipped_detail: None,
             }

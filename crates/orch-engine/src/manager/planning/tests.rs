@@ -393,6 +393,44 @@ fn a_repository_that_can_be_read_again_is_planned_from_its_code() -> Test {
     Ok(())
 }
 
+/// On macOS no work folder can hold both files, so nothing is prepared from such a repository.
+#[test]
+fn a_repository_with_two_files_the_disk_takes_for_one_names_them_when_preparing_fails() -> Test {
+    let mut room = Room::new(ApprovalMode::Auto)?;
+    let source = existing(&room)?;
+    fs::write(source.join("notes.py"), "NOTES = []\n")?;
+    git(&source, &["add", "notes.py"]);
+    git(&source, &["commit", "-q", "-m", "Start"]);
+    let blob = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&source)
+        .args(["rev-parse", "HEAD:notes.py"])
+        .output()?;
+    for name in ["Read.md", "read.md"] {
+        let blob = String::from_utf8(blob.stdout.clone())?;
+        let entry = format!("100644,{},{name}", blob.trim());
+        git(&source, &["update-index", "--add", "--cacheinfo", &entry]);
+    }
+    git(&source, &["commit", "-q", "-m", "Two files, one name"]);
+    let canonical = crate::manager::runtime::registered(&room.paths, &room.db, "R1")?;
+    git(&canonical.path, &["config", "core.ignoreCase", "true"]);
+    let baseline = canonical.integrity_baseline()?;
+    orch_store::write(&mut room.db, |tx| {
+        kv_set(tx, "repo:R1:integrity", &baseline, 1.0)
+    })?;
+    let script = Script::new(&[NO_QUESTIONS, &design("Notes"), &cards()]);
+    for at in [10.0, 30.0] {
+        room.clock.0.set(at);
+        run_until_settled(&room, &script);
+    }
+    let s = room.goal().session;
+    assert_eq!(s.phase, GoalPhase::PrepFailed);
+    let detail = s.prepare.and_then(|p| p.failed_detail).ok_or("no reason")?;
+    assert_eq!(detail.key, MessageKey::PrepareDetailPathRule);
+    assert_eq!(detail.text_args["path"].text, "Read.md, read.md");
+    Ok(())
+}
+
 /// An existing repository whose first commit is already the canonical `main`, and one with
 /// `later.py` that the person made after that. The files the next planning call is given.
 fn second_goal(change: impl FnOnce(&Room, &Path) -> Test) -> Test<Vec<String>> {

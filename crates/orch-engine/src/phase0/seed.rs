@@ -8,6 +8,7 @@
 //! alternates, or `git worktree`). Every git here runs through [`super::git::run`], with a
 //! deadline and a stdout cap.
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
@@ -17,9 +18,11 @@ use orch_contract::{
 };
 use orch_store::v4::{self, RepoProfileRow};
 use orch_store::{Connection, StoreError};
+use unicode_normalization::UnicodeNormalization as _;
 
 use super::folder::{self, FolderGuard};
 use super::git::{self, Limits, Opts, PLUMBING, WHOLE_REPO};
+use crate::casefold::casefold;
 use crate::diff::valid_relative_path;
 use crate::hex;
 
@@ -58,6 +61,8 @@ pub struct SeedOutcome {
 pub enum SeedError {
     Invalid(&'static str),
     InvalidSkeletonPath(String),
+    /// Files of the person's repository that the disk takes for one.
+    SameNameOnDisk(Vec<String>),
     BaselineFailed(Box<PrepareProgress>),
     GitFailed(&'static str),
     Store(StoreError),
@@ -157,6 +162,10 @@ where
             req.default_branch,
             req.guard,
         )?;
+        let same = same_name_on_disk(req.canonical_repo)?;
+        if !same.is_empty() {
+            return Err(SeedError::SameNameOnDisk(same));
+        }
     }
     let initial_main = rev_parse_commit(req.canonical_repo, "refs/heads/main");
     set_step(&mut steps, PrepareStep::Canonical, StepStatus::Ok);
@@ -203,10 +212,8 @@ where
         }
     }
 
-    materialize_seed_tree(&scratch, req)?;
-    if run_git(&scratch, false, WHOLE_REPO, &["add", "-A"]).is_none() {
-        return Err(SeedError::GitFailed("git add seed files failed"));
-    }
+    let written = materialize_seed_tree(&scratch, req)?;
+    stage(&scratch, &written)?;
     // Exit 1 is "the index differs from HEAD". Any other failure stops here: taken for changes,
     // it would commit an empty Seed and move canonical main on a same-input retry.
     let has_staged = match git_exit_code(&scratch, PLUMBING, &["diff", "--cached", "--quiet"]) {
@@ -434,11 +441,84 @@ fn default_gitignore(form: ArtifactForm) -> &'static str {
     }
 }
 
-fn materialize_seed_tree(scratch: &Path, req: &SeedRequest<'_>) -> Result<(), SeedError> {
+/// Stage the files Seed `written` in `scratch`, less those a `.gitignore` leaves out. Never
+/// `add -A`: read back from the disk, a file of the person's repository can come out changed, or
+/// under a second name (a decomposed Hangul name on macOS).
+fn stage(scratch: &Path, written: &[&str]) -> Result<(), SeedError> {
+    if written.is_empty() {
+        return Ok(());
+    }
+    let failed = SeedError::GitFailed("git add seed files failed");
+    let paths_as_written = |limits, read_only| Opts {
+        limits,
+        read_only,
+        config: &[],
+        env: &[("GIT_LITERAL_PATHSPECS", "1")],
+    };
+    // `add` fails when it is given an ignored path.
+    let mut args = vec!["ls-files", "-z", "--others", "--exclude-standard", "--"];
+    args.extend_from_slice(written);
+    let listed = git::run(scratch, &args, paths_as_written(git::STATUS, true))
+        .and_then(|out| String::from_utf8(out).ok());
+    let Some(listed) = listed else {
+        return Err(failed);
+    };
+    let mut args = vec!["add", "--"];
+    args.extend(listed.split_terminator('\0'));
+    if args.len() > 2 && git::run(scratch, &args, paths_as_written(WHOLE_REPO, false)).is_none() {
+        return Err(failed);
+    }
+    Ok(())
+}
+
+/// Two files of canonical `main` that the disk would take for one, as git found the disk to be
+/// when it made the repository: names that differ in letter case, or in their Unicode form. No
+/// work folder can hold both. Empty when there are none.
+fn same_name_on_disk(canonical: &Path) -> Result<Vec<String>, SeedError> {
+    let set = |key| {
+        let args = ["config", "--type=bool", "--get", key];
+        run_git(canonical, true, PLUMBING, &args).is_some_and(|out| out == b"true\n")
+    };
+    let (case, form) = (set("core.ignoreCase"), set("core.precomposeUnicode"));
+    if !case && !form {
+        return Ok(Vec::new());
+    }
+    let args = ["ls-tree", "-r", "-z", "--name-only", "refs/heads/main"];
+    let out = run_git(canonical, true, git::STATUS, &args)
+        .ok_or(SeedError::GitFailed("listing canonical main failed"))?;
+    let mut seen: HashMap<String, &str> = HashMap::new();
+    // A name that is not UTF-8 cannot be on such a disk at all.
+    for path in out
+        .split(|&b| b == 0)
+        .filter_map(|p| std::str::from_utf8(p).ok())
+    {
+        let mut key = path.to_owned();
+        if form {
+            key = key.nfc().collect();
+        }
+        if case {
+            key = casefold(&key);
+        }
+        if let Some(other) = seen.insert(key, path)
+            && other != path
+        {
+            return Ok(vec![other.to_owned(), path.to_owned()]);
+        }
+    }
+    Ok(Vec::new())
+}
+
+/// Write what of the Seed tree is not there yet. Returns the files it wrote.
+fn materialize_seed_tree<'a>(
+    scratch: &Path,
+    req: &SeedRequest<'a>,
+) -> Result<Vec<&'a str>, SeedError> {
+    let mut written = Vec::new();
     // 1. .gitignore (never overwrite an existing repo's .gitignore)
     let gitignore = scratch.join(".gitignore");
     if !gitignore.exists() {
         fs::write(&gitignore, default_gitignore(req.blueprint.form))?;
+        written.push(".gitignore");
     }
 
     // 2. .orch/profile.toml and .orch/features/README.md (Feature Map skeleton)
@@ -454,6 +534,7 @@ fn materialize_seed_tree(scratch: &Path, req: &SeedRequest<'_>) -> Result<(), Se
             req.blueprint.contracts.work.landing.target.as_str(),
         );
         fs::write(&profile_toml, content)?;
+        written.push(".orch/profile.toml");
     }
     let feature_map = features_dir.join("README.md");
     if !feature_map.exists() {
@@ -462,6 +543,7 @@ fn materialize_seed_tree(scratch: &Path, req: &SeedRequest<'_>) -> Result<(), Se
             md.push_str(&format!("- `{}`: {}\n", zone.zone_id, zone.name.text));
         }
         fs::write(&feature_map, md)?;
+        written.push(".orch/features/README.md");
     }
 
     // 3. Skeleton entries (dirs and one-line comment stubs; never overwrite existing files).
@@ -480,13 +562,14 @@ fn materialize_seed_tree(scratch: &Path, req: &SeedRequest<'_>) -> Result<(), Se
                 }
                 if !target.exists() {
                     fs::write(&target, stub_comment_line(&entry.path, &entry.purpose.text))?;
+                    written.push(&entry.path);
                 }
             }
             _ => {}
         }
     }
 
-    Ok(())
+    Ok(written)
 }
 
 fn build_repo_profile_row(req: &SeedRequest<'_>, now: f64) -> Result<RepoProfileRow, SeedError> {
@@ -1111,6 +1194,91 @@ mod tests {
         );
         // Neither the fetch nor the upload-pack it started is left.
         assert_eq!(git::testing::running_with(tmp.path()), Vec::<String>::new());
+    }
+
+    /// Commit `path` with the content of `app.txt` in `source`, without writing it to the disk.
+    fn commit_name(source: &Path, path: &str) {
+        let blob = run_git(source, true, PLUMBING, &["rev-parse", "HEAD:app.txt"]).unwrap();
+        let blob = String::from_utf8(blob).unwrap();
+        let entry = format!("100644,{},{path}", blob.trim());
+        let add = ["update-index", "--add", "--cacheinfo", &entry];
+        assert!(run_git(source, false, PLUMBING, &add).is_some());
+        let dev = Opts {
+            limits: WHOLE_REPO,
+            read_only: false,
+            config: &["user.name=dev", "user.email=dev@local"],
+            env: &[],
+        };
+        assert!(git::run(source, &["commit", "-q", "-m", path], dev).is_some());
+    }
+
+    /// macOS git lists a decomposed name composed, so `add -A` would commit such a file twice.
+    #[test]
+    fn the_seed_commit_holds_only_what_seed_wrote_and_the_person_does_not_ignore() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = git_source(tmp.path());
+        commit_name(&source, "\u{1112}\u{1161}\u{11ab}.md");
+        fs::write(source.join(".gitignore"), "build/\n").unwrap();
+        assert!(run_git(&source, false, PLUMBING, &["add", ".gitignore"]).is_some());
+        commit_name(&source, "app copy.txt");
+        let canonical = tmp.path().join("canonical.git");
+        let (_db_dir, mut conn) = setup_db(&source, &canonical);
+        let mut bp = scenario_blueprint();
+        bp.skeleton = ["build/out.py", "docs", "src/app.py", "app.txt"]
+            .map(|path| SkeletonEntry {
+                path: path.into(),
+                kind: match path {
+                    "docs" => SkeletonKind::Dir,
+                    _ => SkeletonKind::Stub,
+                },
+                purpose: DisplayText::new("stub", TextOrigin::Model),
+                layer: None,
+            })
+            .to_vec();
+
+        let req = git_request(&source, &canonical, &bp);
+        let out = prepare_seed(&mut conn, &req, NOW, |_| Ok(true)).unwrap();
+        let range = format!("{0}^..{0}", out.seed_sha);
+        let diff = ["diff", "--name-only", "-z", &range];
+        let changed = run_git(&canonical, true, WHOLE_REPO, &diff).unwrap();
+        assert_eq!(
+            String::from_utf8(changed).unwrap(),
+            ".orch/features/README.md\0.orch/profile.toml\0src/app.py\0"
+        );
+    }
+
+    /// As on macOS, where no work folder can hold both files.
+    #[test]
+    fn two_files_the_disk_takes_for_one_stop_seed_until_the_person_renames_one() {
+        for (key, names) in [
+            ("core.ignoreCase", ["README.md", "Readme.md"]),
+            (
+                "core.precomposeUnicode",
+                ["\u{1112}\u{1161}\u{11ab}.md", "\u{d55c}.md"],
+            ),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let source = git_source(tmp.path());
+            let canonical = tmp.path().join("canonical.git");
+            fs::create_dir_all(&canonical).unwrap();
+            assert!(run_git(&canonical, false, PLUMBING, &["init", "--bare", "-q"]).is_some());
+            assert!(run_git(&canonical, false, PLUMBING, &["config", key, "true"]).is_some());
+            let (_db_dir, mut conn) = setup_db(&source, &canonical);
+            let bp = scenario_blueprint();
+            let req = git_request(&source, &canonical, &bp);
+            for name in names {
+                commit_name(&source, name);
+            }
+            match prepare_seed(&mut conn, &req, NOW, |_| Ok(true)) {
+                Err(SeedError::SameNameOnDisk(two)) => assert_eq!(two, names),
+                other => panic!("{key}: {other:?}"),
+            }
+
+            let gone = ["rm", "-q", "--cached", "--", names[1]];
+            assert!(run_git(&source, false, PLUMBING, &gone).is_some());
+            commit_name(&source, "other.md");
+            prepare_seed(&mut conn, &req, NOW, |_| Ok(true)).unwrap();
+        }
     }
 
     #[test]
