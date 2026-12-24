@@ -114,7 +114,11 @@ fn blocked(reason: Option<&str>) -> Option<String> {
         .filter(|v| {
             matches!(
                 *v,
-                "spec_conflict" | "needs_contract_change" | "missing_env" | "missing_subtask"
+                "spec_conflict"
+                    | "needs_contract_change"
+                    | "missing_env"
+                    | "missing_dependency"
+                    | "missing_subtask"
             )
         })
         .map(str::to_owned)
