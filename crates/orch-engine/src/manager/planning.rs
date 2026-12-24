@@ -31,9 +31,10 @@ use serde_json::json;
 use super::applied;
 use super::blind::{Snapshot, refusal};
 use super::cli::{Failure, Request, Response, Usage, Workspace};
-use super::engine::{Engine, Error, Result};
+use super::engine::{Engine, Error, Result, event};
 use super::ports::{Clock, WorkerFailure};
 use crate::cards::IntakeError;
+use crate::events::Level;
 use crate::gitops::Canonical;
 use crate::model::{CardKind, CardSpec};
 use crate::phase0::blueprint::{
@@ -1122,6 +1123,20 @@ fn prepare(conn: &mut Connection, cx: &Context<'_>, goal: &Goal, now: f64) -> Re
         Err(SeedError::Store(e)) => return Err(Error::Store(e)),
         Err(SeedError::BaselineFailed(progress)) => *progress,
         Err(error) => {
+            // The merge queue stops for it too, but only once a card is to be merged. No message
+            // key names it yet.
+            if matches!(error, SeedError::MainMoved) {
+                orch_store::write(conn, |tx| {
+                    event(
+                        tx,
+                        "integrity",
+                        Level::High,
+                        &[("repo", cx.repo)],
+                        json!({"ok": false, "note": "canonical main was moved"}),
+                        now,
+                    )
+                })?;
+            }
             let step = match error {
                 SeedError::InvalidSkeletonPath(_) => PrepareStep::SeedTree,
                 _ => PrepareStep::Canonical,

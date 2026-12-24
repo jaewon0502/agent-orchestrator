@@ -431,6 +431,47 @@ fn a_repository_with_two_files_the_disk_takes_for_one_names_them_when_preparing_
     Ok(())
 }
 
+/// A worker can reach the canonical repository, and nobody checked what it puts on main there.
+/// No message key names it yet, so the event log has to.
+#[test]
+fn preparing_on_a_main_that_somebody_else_moved_fails_and_logs_why() -> Test {
+    let mut room = Room::new(ApprovalMode::Auto)?;
+    let source = existing(&room)?;
+    fs::write(source.join("notes.py"), "NOTES = []\n")?;
+    git(&source, &["add", "notes.py"]);
+    git(&source, &["commit", "-q", "-m", "Start"]);
+    let canonical = crate::manager::runtime::registered(&room.paths, &room.db, "R1")?;
+    let to = canonical.path.to_str().ok_or("path")?;
+    git(&source, &["checkout", "-q", "-b", "theirs"]);
+    git(&source, &["commit", "-q", "--allow-empty", "-m", "Theirs"]);
+    git(&source, &["push", "-q", to, "theirs:refs/heads/main"]);
+    git(&source, &["checkout", "-q", "trunk"]);
+    let theirs = canonical.rev_parse("refs/heads/main")?;
+    let known = json!([canonical.rev_parse("refs/heads/main^")?]);
+    orch_store::write(&mut room.db, |tx| {
+        kv_set(tx, "repo:R1:known_main", &known, 1.0)
+    })?;
+    let script = Script::new(&[NO_QUESTIONS, &design("Notes"), &cards()]);
+    for at in [10.0, 30.0] {
+        room.clock.0.set(at);
+        run_until_settled(&room, &script);
+    }
+    assert_eq!(room.phase(), GoalPhase::PrepFailed);
+    assert_eq!(canonical.rev_parse("refs/heads/main")?, theirs);
+    let logged: Vec<(String, String)> = room
+        .db
+        .prepare("SELECT level, payload FROM events WHERE kind = 'integrity'")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<std::result::Result<_, _>>()?;
+    let [(level, payload)] = logged.as_slice() else {
+        return Err(format!("{logged:?}").into());
+    };
+    assert_eq!(level, "high");
+    let payload: serde_json::Value = serde_json::from_str(payload)?;
+    assert_eq!(payload["note"], "canonical main was moved");
+    Ok(())
+}
+
 /// An existing repository whose first commit is already the canonical `main`, and one with
 /// `later.py` that the person made after that. The files the next planning call is given.
 fn second_goal(change: impl FnOnce(&Room, &Path) -> Test) -> Test<Vec<String>> {

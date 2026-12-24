@@ -66,6 +66,8 @@ pub enum SeedError {
     InvalidSkeletonPath(String),
     /// Files of the person's repository that the disk takes for one.
     SameNameOnDisk(Vec<String>),
+    /// Canonical `main` is on a commit the manager did not put there ([`main_is_known`]).
+    MainMoved,
     BaselineFailed(Box<PrepareProgress>),
     GitFailed(&'static str),
     Store(StoreError),
@@ -175,7 +177,7 @@ where
     if let Some(main) = &initial_main {
         // A commit of somebody else is not to become the start of a goal, and so a known one.
         if tip.as_ref() != Some(main) && !main_is_known(conn, req.canonical_repo, req.repo_id)? {
-            return Err(SeedError::Invalid("canonical main was moved"));
+            return Err(SeedError::MainMoved);
         }
         remember_main(conn, req.repo_id, &[main], now)?;
     }
@@ -1380,7 +1382,7 @@ mod tests {
         assert!(!known(&conn));
         assert!(matches!(
             prepare_seed(&mut conn, &req, NOW, |_| Ok(true)),
-            Err(SeedError::Invalid("canonical main was moved"))
+            Err(SeedError::MainMoved)
         ));
         assert!(!known(&conn));
 
