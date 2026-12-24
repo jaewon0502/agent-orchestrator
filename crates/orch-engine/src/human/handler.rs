@@ -477,6 +477,9 @@ impl Control {
         let mut shown = lock(&self.shown);
         read.pending_apply = shown.take();
         read.note_plan(plan.as_ref(), now);
+        // Files that wait to be applied bring the routes: confirming them comes first, not a
+        // login.
+        read.no_route &= read.pending_apply.is_none();
         shown.clone_from(&read.pending_apply);
         let view = live.view();
         read.roles = live.roles;
@@ -5687,6 +5690,21 @@ mod tests {
         }
 
         #[test]
+        fn a_missing_route_is_named_until_files_wait_to_be_applied() {
+            let dir = folder(HOSTS, ROUTES);
+            let (routes, away) = (dir.path().join("routes.toml"), dir.path().join("away"));
+            fs::rename(&routes, &away).unwrap();
+            let board = Board::reading(dir.path().to_owned(), None);
+            let conn = db();
+            let facts = EngineFacts::new("run-1", NOW);
+            board.publish(&conn, &facts, NOW).unwrap();
+            assert!(no_route(&board) && shown(&board).is_none());
+            fs::rename(&away, &routes).unwrap();
+            board.publish(&conn, &facts, NOW + 1.0).unwrap();
+            assert!(!no_route(&board) && shown(&board).is_some());
+        }
+
+        #[test]
         fn a_plan_waits_for_a_person_and_is_applied_once_they_confirm_it() {
             let dir = folder(HOSTS, ROUTES);
             let board = Board::reading(dir.path().to_owned(), Some("ko_KR.UTF-8".into()));
@@ -5696,7 +5714,8 @@ mod tests {
             board.publish(&conn, &facts, NOW).unwrap();
             let hash = plan(&conn, dir.path()).unwrap().hash;
             assert_eq!(shown(&board).as_deref(), Some(hash.as_str()));
-            assert!(no_route(&board));
+            // The plan brings the routes, so it is the one thing to do.
+            assert!(!no_route(&board));
 
             let asked = board
                 .answer(&mut conn, &facts, &apply("r-1", &hash), 0, NOW)
