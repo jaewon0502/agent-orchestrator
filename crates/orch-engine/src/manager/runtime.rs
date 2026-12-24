@@ -1034,12 +1034,14 @@ pub(super) struct PhaseContext<'a> {
     pub clock: &'a dyn Clock,
 }
 
-/// Deadlines survive the short-lived engines used for different card roles.
+/// What survives the short-lived engines used for different card roles: deadlines, and the
+/// merge queue's order.
 #[derive(Default)]
 pub(super) struct Delays {
     pub later: std::collections::BTreeMap<String, f64>,
     git_failures: u32,
     pub probe_after: Option<f64>,
+    overlaps: super::merging::Overlaps,
     /// A review turn finished a goal: compare the source repository (DN-09).
     pub source_due: bool,
 }
@@ -1200,6 +1202,7 @@ pub(super) fn advance(
                 engine.admission = Some(places);
                 engine.git_failures = delays.git_failures;
                 engine.probe_after = delays.probe_after;
+                engine.overlaps = std::mem::take(&mut delays.overlaps);
                 deadlines = Some(delays);
             }
         }
@@ -1246,6 +1249,7 @@ pub(super) fn advance(
         if let Some(delays) = deadlines {
             delays.git_failures = engine.git_failures;
             delays.probe_after = engine.probe_after;
+            delays.overlaps = std::mem::take(&mut engine.overlaps);
             delays.later.append(&mut engine.retry_at);
             delays.source_due |= engine.setup.source_due();
         }

@@ -1460,6 +1460,69 @@ fn a_korean_title_merges_and_names_the_commit() {
     assert_eq!(merged, 1);
 }
 
+/// §9.1: of the changes that wait to merge, the one that overlaps the fewest others goes
+/// first, before an older one.
+#[test]
+fn the_change_that_overlaps_the_fewest_others_merges_first() {
+    let cards = [CARD, "C00003", "C00004"];
+    let mut f = Fixture::with_cards(&cards.map(|id| (id, chore(id))));
+    let (a, b) = (
+        one_file(
+            &f.git, "a.txt", b"a
+",
+        ),
+        one_file(
+            &f.git, "b.txt", b"b
+",
+        ),
+    );
+    let both = f.git.overlay(&a, &b, &["b.txt"]).unwrap();
+    let main = f.git.rev_parse(MAIN).unwrap();
+    let base = f.base.clone();
+    orch_store::write(&mut f.conn, |tx| {
+        for ((card, tree), now) in cards.into_iter().zip([&both, &a, &b]).zip([1., 2., 3.]) {
+            let id = format!("A-{card}");
+            work::insert_attempt(
+                tx,
+                &work::NewAttempt {
+                    id: &id,
+                    card_id: card,
+                    lineage_id: "L1",
+                    role: "chore",
+                    offering_id: "x",
+                    host_id: "mac",
+                    base_sha: &main,
+                    start_tree: &base,
+                    started_at: now,
+                    pgid: None,
+                },
+            )?;
+            work::finish_attempt(
+                tx,
+                &id,
+                &work::Finish {
+                    outcome: "succeeded",
+                    reason: None,
+                    result_tree: Some(tree),
+                    counts_as_failure: false,
+                    usage: None,
+                    ended_at: now,
+                },
+            )?;
+            work::set_card_state(tx, card, "queued", None, now)?;
+            work::enqueue_merge(tx, "R1", card, None, now)?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    f.checker.results = [CheckResult::Pass, CheckResult::Pass].into();
+    f.judge.results.push_back(pass());
+    f.engine().tick().unwrap();
+    assert_eq!(f.state(CARD), "queued");
+    assert_ne!(f.state("C00003"), "queued");
+    assert_eq!(f.state("C00004"), "queued");
+}
+
 #[test]
 fn restart_requeues_only_merges_that_still_have_a_queue_row() {
     let mut f = Fixture::new(true);

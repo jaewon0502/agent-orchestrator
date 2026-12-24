@@ -16,7 +16,7 @@ use super::holds::{hold, reset_answered, strike};
 use super::ports::{Check, CheckResult};
 use super::{commit, rules};
 use crate::events::Level;
-use crate::gitops::{LockError, Run};
+use crate::gitops::{Canonical, LockError, Run};
 use crate::mergeq::{
     self, BuildInput, Candidate, CandidateError, E2eInput, MAIN_REF, PassSeen, QueuedMerge,
     ReuseCode, Stamp, VerdictLookup,
@@ -83,6 +83,29 @@ enum Failure<'a> {
     MissingWork,
 }
 
+/// `(card, start tree, result tree)` of a queued change.
+type Change = (String, String, String);
+
+/// How many other queued changes each queued change overlaps (§9.1), kept until the queue or
+/// a tree in it changes.
+#[derive(Default)]
+pub(super) struct Overlaps {
+    of: Vec<Change>,
+    counts: HashMap<String, usize>,
+}
+
+impl Overlaps {
+    fn count(&mut self, git: &Canonical, changes: Vec<Change>) -> &HashMap<String, usize> {
+        if self.of != changes {
+            // They only order the queue. A change that git cannot read fails at its own merge.
+            let counts = mergeq::predict_conflicts(git, &changes).unwrap_or_default();
+            self.counts = counts.into_iter().collect();
+            self.of = changes;
+        }
+        &self.counts
+    }
+}
+
 impl Engine<'_> {
     /// Finish durable records and their follow-ups even under a pause or stop.
     /// Recovery never starts a merge or advances a git ref.
@@ -144,7 +167,17 @@ impl Engine<'_> {
                 enqueued_at: r.enqueued_at,
             })
             .collect();
-        for item in mergeq::order_queue(&queue, &by_id, &HashMap::new()) {
+        let mut changes = Vec::new();
+        // One change alone has nothing to go before.
+        for row in rows.iter().filter(|_| rows.len() > 1) {
+            if let Some(a) = last_success(self.conn, &row.card_id)?
+                && let Some(tree) = a.result_tree
+            {
+                changes.push((row.card_id.clone(), a.start_tree, tree));
+            }
+        }
+        let overlaps = self.overlaps.count(self.git, changes);
+        for item in mergeq::order_queue(&queue, &by_id, overlaps) {
             let row = rows
                 .iter()
                 .find(|r| r.id == item.id)
