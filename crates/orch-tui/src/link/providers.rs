@@ -188,7 +188,7 @@ fn valid_workflow_reply(op: ActionKind, response: &ActionResponse) -> bool {
         }
         A::HoldOpenWorkspace if response.status == ActionStatus::Done => {
             response.error.is_none()
-                && matches!(&response.result, Some(ActionResult::WorkspacePath { path, .. })
+                && matches!(&response.result, Some(ActionResult::WorkspacePath { path })
                     if path.strip_prefix('/').is_some_and(super::valid_relative_path))
         }
         A::HoldOpenWorkspace => valid_change_reply(response),

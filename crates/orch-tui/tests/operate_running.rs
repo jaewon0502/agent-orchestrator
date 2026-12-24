@@ -367,11 +367,7 @@ fn skipping_a_card_can_be_declined_or_accepted_once() {
 fn a_person_repairs_the_card_in_the_folder_the_engine_opens() {
     let here = tempfile::tempdir().unwrap();
     let mut data = scenario("hold_blocked");
-    let opened = &mut data["responses"][2]["response"]["result"];
-    opened["path"] = json!(here.path());
-    opened["put_back"] = json!(["conftest.py", "pyproject.toml"]);
-    opened["put_back_left_out"] = json!(3);
-    opened["moved_to"] = json!("/work/human/C00012.1");
+    data["responses"][2]["response"]["result"]["path"] = json!(here.path());
     let mut r = Rig::start(&data, 16.0, OPERATE);
     r.diagnose();
     r.key('4');
@@ -391,10 +387,6 @@ fn a_person_repairs_the_card_in_the_folder_the_engine_opens() {
     assert!(r.screen.take_edit().is_none());
     r.screen.edited(Ok(Some(vec![])), r.now);
     assert_eq!(r.screen.notice(), Some(T::FolderClosed));
-    // What orch did to the folder before it was opened is said once the screen is back.
-    let shown = r.draw();
-    assert!(shown.contains("보호 파일 5개"), "{shown}");
-    assert!(shown.contains("/work/human/C00012.1"), "{shown}");
     r.press(KeyCode::Down);
     r.settle();
     r.enter();

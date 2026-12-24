@@ -10,6 +10,8 @@ Reasons a person got as a bare "the state changed", or not at all:
   `put_back_left_out` and `moved_to`. `put_back` names protected files, not all files of the last
   work: those that the last work had changed and that are back as they were before it, because an
   editor runs some of them by itself. `moved_to` is where an earlier folder of the person is now.
+- `undo.refused.other_work` names the branch that has not got all merged work yet: a revert there
+  would take back what never arrived.
 - Keys `hold.workspace.*`, `checks.stopped`, `checks.changed`, `checks.full_stop`, `undo.refused.*`,
   `undo.landing_behind`, `brief.landing.reverted_main` (the branch form,
   `brief.landing.reverted_branch`, was there), `disabled.not_available_yet` and `copy.show_files`.
@@ -53,7 +55,7 @@ The UX plan:
   `ActionResult::Goal`, or with `Violations`; and `GoalRow.origin`, new type `GoalOrigin`
   (`sentence`, `single_card`).
 
-38 message keys, all at the end of the list.
+39 message keys, all at the end of the list.
 
 Database: `V6.sql` adds `goals.origin` and `ledger.quota_pct` (JSON text: how far the call moved each
 limit window, in percentage points). Both are null in the rows that exist, and null says "never
