@@ -8,7 +8,10 @@ use orch_mock::MockEngine;
 use orch_tui::{i18n::ScreenText as T, interaction::terminal::CopyRoute};
 use rig::*;
 use serde_json::{Value, json};
-use std::sync::{Arc, Mutex};
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 /// The script of `s5_undo` ends with the briefing before this time.
 const FINISHED: f64 = 35.0;
@@ -261,4 +264,39 @@ fn a_list_of_refusals_above_the_menu_does_not_shift_the_numbers() {
         if whole { seen += 1 } else { hidden += 1 }
     }
     assert!(seen > 0 && hidden > 0, "{seen} {hidden}");
+}
+
+/// A larger window shows commands that were not there to read: the whole menu after a window
+/// that was too small for it, or the entries that a smaller one had hidden.
+#[test]
+fn a_command_that_a_larger_window_shows_is_copied_only_once_it_could_be_read() {
+    for (before, after, n) in [
+        ((40, 10), (48, 15), 1),
+        ((40, 10), (100, 50), 9),
+        ((48, 15), (100, 50), 9),
+        ((60, 20), (100, 50), 9),
+    ] {
+        let at = format!("{before:?} {after:?} {n}");
+        let (mut r, _, copied) = long_menu(before);
+        r.settle();
+        assert!(!in_view(&r.draw(), OLD).contains(&n), "{at}");
+        r.size = after;
+        let shown = r.draw();
+        assert!(in_view(&shown, OLD).contains(&n), "{at}\n{shown}");
+        let digit = char::from_digit(n as u32, 10).unwrap();
+        for wait in [0, 749] {
+            r.now += Duration::from_millis(wait);
+            r.key(digit);
+            assert!(copied.lock().unwrap().is_empty(), "{at} {wait}: {copied:?}");
+            assert_eq!(r.screen.notice(), Some(T::Changed), "{at} {wait}");
+            let shown = r.draw();
+            assert!(in_view(&shown, OLD).contains(&n), "{at}\n{shown}");
+        }
+        r.now += Duration::from_millis(1);
+        r.key(digit);
+        let copied = copied.lock().unwrap();
+        assert_eq!(copied.len(), 1, "{at}");
+        assert!(copied[0].starts_with(OLD[n - 1]), "{at} {copied:?}");
+        assert!(r.none_sent());
+    }
 }
