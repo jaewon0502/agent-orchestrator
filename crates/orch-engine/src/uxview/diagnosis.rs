@@ -986,7 +986,7 @@ pub fn load_diagnosis(
     // A card that never ran has no attempt to summarize: what stopped it is its dependency.
     let facts = read::card_hold(conn, card_id)?
         .and_then(|h| h.facts)
-        .unwrap_or_default();
+        .map_or(serde_json::Value::Null, serde_json::Value::Object);
     let dependency_skipped = facts["blocker"] == crate::manager::rules::DEPENDENCY_CANCELLED;
     // Why the package its worker asked for could not be installed (§25.5).
     let install_log = facts["install_log"].as_array().into_iter().flatten();

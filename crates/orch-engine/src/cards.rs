@@ -1393,6 +1393,30 @@ mod tests {
     }
 
     #[test]
+    fn a_proof_of_the_design_is_named_once_by_a_card_with_a_product() {
+        let read = |kind: &str, criteria: &str| {
+            parse_cards(&format!(
+                r#"[{{"slug":"a","kind":"{kind}","title":"t","instructions":"i",
+                "owns_paths":["x"],"done_criteria":[
+                    {{"runner":"pytest","argv":["pytest","tests/a.py"]}},{criteria}]}}]"#
+            ))
+        };
+        let proof = r#"{"proof":"m1-cli-1"}"#;
+        let twice = format!("{proof},{proof}");
+        let spec = read("chore", &twice).unwrap().remove(0);
+        assert_eq!(spec.proofs, ["m1-cli-1"]);
+        assert_eq!(spec.done_criteria.len(), 1);
+        for (kind, criteria, why) in [
+            ("plan", proof, Why::ProofOnKind(CardKind::Plan)),
+            ("chore", r#"{"proof":" "}"#, Why::ProofNotId),
+            ("chore", r#"{"proof":"a","argv":[]}"#, Why::ProofNotId),
+        ] {
+            let errs = read(kind, criteria).unwrap_err();
+            assert!(errs.iter().any(|e| e.why == why), "{criteria}: {errs:?}");
+        }
+    }
+
+    #[test]
     fn jest_and_vitest_config_and_snapshot_options_are_refused_in_every_form() {
         for runner in ["jest", "vitest"] {
             for arg in [

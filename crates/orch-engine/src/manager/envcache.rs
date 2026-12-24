@@ -23,6 +23,10 @@ use crate::state::StatePaths;
 
 /// Part of every key: environments of another way to make them are not used.
 const BUILDER: &str = "1";
+/// Lets a project with a `src` folder import its own packages, which are not installed, from
+/// the copy a command runs in. They come last, as with an editable installation.
+const OWN_CODE: &str =
+    "import os, sys; sys.path += filter(os.path.isdir, [os.path.abspath('src')])\n";
 const INSTALL_TIMEOUT: Duration = Duration::from_secs(20 * 60);
 /// How long a failed installation is not tried again.
 const FAILED_REST: Duration = Duration::from_secs(10 * 60);
@@ -194,9 +198,7 @@ impl Recipe {
         }
         let mut names: Vec<String> = match installer {
             Installer::Uv => vec!["pyproject.toml".to_owned()],
-            Installer::Pip => top(folder, |n| {
-                n.starts_with("requirements") && n.ends_with(".txt")
-            }),
+            Installer::Pip => requirement_files(folder)?,
             Installer::Npm | Installer::Pnpm => {
                 let mut names = package_manifests(folder);
                 names.extend([".npmrc".to_owned(), "pnpm-workspace.yaml".to_owned()]);
@@ -251,12 +253,52 @@ fn contains(data: &[u8], text: &[u8]) -> bool {
     data.windows(text.len()).any(|w| w == text)
 }
 
-fn top(folder: &Path, wanted: impl Fn(&str) -> bool) -> Vec<String> {
+/// The `requirements*.txt` of the project and the files they name. `None` when one of them
+/// installs a folder of the project: such an environment holds code that a check is about.
+fn requirement_files(folder: &Path) -> Option<Vec<String>> {
     let entries = fs::read_dir(folder).into_iter().flatten().flatten();
-    entries
+    let mut left: Vec<String> = entries
         .filter_map(|e| e.file_name().into_string().ok())
-        .filter(|n| wanted(n))
-        .collect()
+        .filter(|n| n.starts_with("requirements") && n.ends_with(".txt"))
+        .collect();
+    let mut found = Vec::new();
+    while let Some(name) = left.pop() {
+        let Some(data) = read_file(&folder.join(&name)).filter(|_| !found.contains(&name)) else {
+            continue;
+        };
+        for line in String::from_utf8_lossy(&data).lines() {
+            let line = line.split(" #").next().unwrap_or_default().trim();
+            let option = |names: [&str; 2]| {
+                let value = names.iter().find_map(|n| line.strip_prefix(n))?;
+                Some(value.trim_start_matches([' ', '=']))
+            };
+            let named = option(["--requirement", "-r"]).or_else(|| option(["--constraint", "-c"]));
+            if let Some(named) = named {
+                left.push(beside(&name, named)?);
+            }
+            let folder = option(["--editable", "-e"]).is_some_and(|what| !what.contains("://"));
+            if folder || line.starts_with('.') || line.starts_with("file:.") {
+                return None;
+            }
+        }
+        found.push(name);
+    }
+    Some(found)
+}
+
+/// The path `named` in the file `name`, from the top of the project. `None` outside of it.
+fn beside(name: &str, named: &str) -> Option<String> {
+    let mut parts: Vec<&str> = name.split('/').collect();
+    parts.pop();
+    for part in named.split('/') {
+        match part {
+            "." => {}
+            ".." => drop(parts.pop()?),
+            "" => return None,
+            part => parts.push(part),
+        }
+    }
+    Some(parts.join("/"))
 }
 
 /// `package.json` of the project and of the packages of its workspace.
@@ -683,13 +725,13 @@ fn steps(installer: Installer, folder: &Path, asked: &MissingDependency) -> Vec<
             } else {
                 ("install", latest.as_str())
             };
-            vec![vec![
-                verb,
-                "--package-lock-only",
-                "--no-audit",
-                "--no-fund",
-                what,
-            ]]
+            let mut args = vec![verb, "--package-lock-only", "--no-audit", "--no-fund"];
+            if Stack::of(name).is_some() {
+                // A test runner is no part of the product.
+                args.push("--save-dev");
+            }
+            args.push(what);
+            vec![args]
         }
         Installer::Pnpm => {
             let (verb, what) = if remove {
@@ -780,7 +822,7 @@ impl Install<'_> {
         match self.recipe.installer {
             Installer::Uv => {
                 let mut sync = command(&tool("uv")?, &project);
-                sync.args(["sync", "--frozen", "--no-install-project"])
+                sync.args(["sync", "--frozen", "--no-install-workspace"])
                     .args(["--all-groups", "--all-extras", "--python"])
                     .arg(self.base.python)
                     .env("UV_PROJECT_ENVIRONMENT", &venv)
@@ -845,6 +887,12 @@ impl Install<'_> {
                     .args(["fetch", "--locked"])
                     .env("CARGO_HOME", self.dir.join("cargo"));
                 self.step(fetch)?;
+            }
+        }
+        for lib in fs::read_dir(venv.join("lib")).into_iter().flatten() {
+            let packages = lib?.path().join("site-packages");
+            if packages.is_dir() {
+                fs::write(packages.join("orch-project.pth"), OWN_CODE)?;
             }
         }
         read_only(self.dir)?;
@@ -1198,7 +1246,7 @@ ln -s ../packages/own node_modules/own
         let script = r#"#!/bin/sh
 echo "$*" >> "ROOT/python.log"
 case "$*" in
-  "-m venv "*) mkdir -p "$3/bin"; cp "$0" "$3/bin/python";;
+  "-m venv "*) mkdir -p "$3/bin" "$3/lib/python3.14/site-packages"; cp "$0" "$3/bin/python";;
   *"import pytest"*) [ -f "ROOT/has-pytest" ];;
   *" pytest") touch "ROOT/has-pytest";;
 esac
@@ -1219,12 +1267,67 @@ esac
         let project = machine.cache().project(&machine.project());
         let own = made.python().unwrap();
         assert!(own.is_file());
+        let packages = made.dir.join("venv/lib/python3.14/site-packages");
+        assert!(packages.join("orch-project.pth").is_file());
         assert_eq!(project.program("/opt/python3.14"), own);
         assert_eq!(project.program("pythonista"), Path::new("pythonista"));
         let vars = project.vars(OsStr::new("/usr/bin"));
         let path = &vars.iter().find(|(n, _)| n == "PATH").unwrap().1;
         let bin = own.parent().unwrap().to_str().unwrap();
         assert_eq!(path.to_str(), Some(&*format!("{bin}:/usr/bin")));
+    }
+
+    #[test]
+    fn requirements_go_with_the_files_they_name_unless_they_install_the_project() {
+        let machine = Machine::new();
+        let recipe = || Recipe::read(Stack::Pytest, &machine.project());
+        machine.write("requirements.txt", "-r requirements/dev.txt  # and more\n");
+        machine.write(
+            "requirements/dev.txt",
+            "--requirement=base.txt\n-c ../pins.txt\n",
+        );
+        machine.write("requirements/base.txt", "attrs==25.1.0\n-r dev.txt\n");
+        machine.write("pins.txt", "pluggy==1.6.0\n");
+        let first = recipe().unwrap();
+        let names: Vec<_> = first.files.keys().map(String::as_str).collect();
+        assert_eq!(
+            names,
+            [
+                "pins.txt",
+                "requirements.txt",
+                "requirements/base.txt",
+                "requirements/dev.txt",
+            ]
+        );
+        machine.write("requirements/base.txt", "attrs==25.2.0\n");
+        assert_ne!(recipe().unwrap().digest(), first.digest());
+
+        for line in ["-e .", ".[dev]", "--editable lib", "-r ../../other.txt"] {
+            machine.write("requirements/base.txt", &format!("attrs\n{line}\n"));
+            assert_eq!(recipe(), None, "{line}");
+        }
+    }
+
+    #[test]
+    fn a_project_imports_its_own_code_from_the_copy_it_runs_in() {
+        let Some(python) = crate::manager::local::test_python::python() else {
+            return;
+        };
+        let machine = Machine::new();
+        machine.write("src/own/__init__.py", "");
+        // Later than what is installed.
+        machine.write("src/json.py", "");
+        let code = format!("{OWN_CODE}import json, own; print(json.dumps(own.__file__))");
+        let run = |folder: PathBuf| {
+            let mut cmd = command(&python, &folder);
+            cmd.args(["-I", "-c", &code]);
+            execute(cmd, INSTALL_TIMEOUT, TAIL, true, &|| false).unwrap()
+        };
+        let out = run(machine.project());
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(out.exit, 0, "{said}");
+        assert!(said.contains("project/src/own/__init__.py"), "{said}");
+        assert_ne!(run(machine.root.path().to_owned()).exit, 0);
     }
 
     #[test]

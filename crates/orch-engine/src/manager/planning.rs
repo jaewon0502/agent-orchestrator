@@ -21,8 +21,8 @@ use std::time::{Duration, Instant};
 
 use orch_contract::{
     ActionKind, ApprovalMode, Blueprint, BlueprintRef, FolderInfo, GoalPhase, LimitSafety,
-    MessageKey, MessageRef, Phase0Session, PlanPreview, PlaybookKind, PrepareProgress, PrepareStep,
-    ProofBundle, Scalar, StepStatus, Violation,
+    MessageKey, MessageRef, PackageChange, Phase0Session, PlanPreview, PlaybookKind,
+    PrepareProgress, PrepareStep, ProofBundle, Scalar, StepStatus, Violation,
 };
 use orch_store::write::kv_set;
 use orch_store::{Connection, read, v4, work};
@@ -182,10 +182,49 @@ struct Installation {
     thread: JoinHandle<Option<Installed>>,
 }
 
+/// What a preparation adds to the packages of the project.
+#[derive(Clone, PartialEq)]
+struct Wanted {
+    stack: Stack,
+    /// The packages of the design.
+    packages: Vec<MissingDependency>,
+    /// The first goal of a repository chooses its test runner.
+    first: bool,
+}
+
+impl Wanted {
+    fn of(stack: Stack, bp: &Blueprint, first: bool) -> Self {
+        let packages = &bp.contracts.environment.packages;
+        Self {
+            stack,
+            packages: packages
+                .iter()
+                .filter(|p| p.source == draft::FROM_DESIGN)
+                .map(draft::added)
+                .collect(),
+            first,
+        }
+    }
+
+    /// The packages to add to the project in `folder`.
+    fn missing(&self, folder: &Path) -> Vec<MissingDependency> {
+        let mut missing = self.packages.clone();
+        if self.first && self.stack.lacks_runner(folder) {
+            missing.push(MissingDependency {
+                ecosystem: self.stack.ecosystem(),
+                name: self.stack.runner().to_owned(),
+                version_spec: None,
+                change: PackageChange::Add,
+                reason: String::new(),
+            });
+        }
+        missing
+    }
+}
+
 /// How an installation went.
 struct Installed {
-    /// The packages the design brings in.
-    added: Vec<MissingDependency>,
+    wanted: Wanted,
     /// The dependency files that differ with them, for the seed commit.
     files: Written,
     /// What the project is installed from, these files included.
@@ -194,25 +233,21 @@ struct Installed {
 }
 
 impl Installation {
-    fn start(
-        cx: &Context<'_>,
-        stack: Stack,
-        added: Vec<MissingDependency>,
-        dir: &Path,
-    ) -> std::io::Result<Self> {
+    fn start(cx: &Context<'_>, wanted: Wanted, dir: &Path) -> std::io::Result<Self> {
         let tmp = tempfile::tempdir()?;
         let folder = tmp.path().join("project");
         std::fs::rename(dir, &folder)?;
         let cancel = Arc::new(AtomicBool::new(false));
         let (paths, python) = (cx.paths.clone(), cx.python.to_owned());
-        let stop = Arc::clone(&cancel);
+        let (tools, stop) = (cx.tools.clone(), Arc::clone(&cancel));
+        let stack = wanted.stack;
         let run = move || {
             let _tmp = tmp;
             let mut done = Installed {
                 recipes: Recipe::all(&folder),
                 files: Vec::new(),
                 result: Ok(()),
-                added,
+                wanted,
             };
             let manager = || {
                 Installer::keeps(stack.ecosystem(), &folder).map_or(stack.runner(), Installer::name)
@@ -221,11 +256,12 @@ impl Installation {
                 done.result = Err((manager(), NotInstalled { log: Vec::new() }));
                 return Some(done);
             };
+            let local = local.with_tools(tools);
             let stopped = || stop.load(Ordering::Relaxed) || local.interrupted();
             Cache::of(&paths).forget_failures();
             let mut files = BTreeMap::new();
-            for asked in &done.added {
-                match local.change(asked, &folder, &stopped) {
+            for asked in done.wanted.missing(&folder) {
+                match local.change(&asked, &folder, &stopped) {
                     Ok((_, written)) => files.extend(written),
                     Err(failure) => {
                         done.result = Err((manager(), failure));
@@ -553,13 +589,9 @@ impl Planning {
         if !stacks(conn, cx, &s.folder)?.contains(&stack) {
             return refuse_unchecked(conn, &s.goal_id, now);
         }
-        let packages = &bp.contracts.environment.packages;
-        let added: Vec<_> = packages
-            .iter()
-            .filter(|p| p.source == draft::FROM_DESIGN)
-            .map(draft::added)
-            .collect();
-        let done = self.installed.as_ref().filter(|i| i.added == added);
+        let first = super::runtime::full_test(conn, cx.repo)?.is_none();
+        let wanted = Wanted::of(stack, bp, first);
+        let done = self.installed.as_ref().filter(|i| i.wanted == wanted);
         let dependencies = done.map_or_else(Vec::new, |i| i.files.clone());
         let request = SeedRequest {
             repo_id: cx.repo,
@@ -578,7 +610,7 @@ impl Planning {
             dependencies: &dependencies,
         };
         let spec = &bp.contracts.verification;
-        let environment = |dir: &Path| self.environment(cx, stack, added, dir);
+        let environment = |dir: &Path| self.environment(cx, wanted, dir);
         let baseline = |dir: &Path| Ok(super::undo::run_seed_check(dir, spec));
         let progress = match prepare_seed_in(conn, &request, now, environment, baseline) {
             Ok(outcome) => {
@@ -633,20 +665,14 @@ impl Planning {
     /// The packages of the project in `dir`, a checkout of its own, and those the design adds
     /// to them. What is missing is installed on a thread, which takes the checkout with it
     /// (§24.2).
-    fn environment(
-        &mut self,
-        cx: &Context<'_>,
-        stack: Stack,
-        added: Vec<MissingDependency>,
-        dir: &Path,
-    ) -> seed::Environment {
+    fn environment(&mut self, cx: &Context<'_>, wanted: Wanted, dir: &Path) -> seed::Environment {
         let recipes = Recipe::all(dir);
-        let own = added.is_empty();
+        let own = wanted.missing(dir).is_empty();
         if recipes.is_empty() && own {
             return seed::Environment::Unneeded;
         }
         if let Some(done) = self.installed.take()
-            && done.added == added
+            && done.wanted == wanted
             && done.recipes == recipes
         {
             return match done.result {
@@ -654,7 +680,8 @@ impl Planning {
                 Err((manager, NotInstalled { log })) => seed::Environment::Failed { manager, log },
             };
         }
-        match Installation::start(cx, stack, added, dir) {
+        let manager = wanted.stack.runner();
+        match Installation::start(cx, wanted, dir) {
             Ok(running) => {
                 self.installing = Some(running);
                 seed::Environment::Installing
@@ -662,7 +689,7 @@ impl Planning {
             // The first check tries again.
             Err(_) if own => seed::Environment::Unneeded,
             Err(_) => seed::Environment::Failed {
-                manager: stack.runner(),
+                manager,
                 log: Vec::new(),
             },
         }
@@ -1378,6 +1405,9 @@ fn stacks(conn: &Connection, cx: &Context<'_>, folder: &FolderInfo) -> Result<Ve
         // Nothing is there yet: the design chooses among the tools of this machine, and the
         // seed writes the first files.
         found.push(Stack::Pytest);
+        if cx.tools.find("npm").is_some() {
+            found.extend(Some(Stack::Vitest).filter(here));
+        }
         found.extend([Stack::Go, Stack::Cargo].into_iter().filter(here));
     } else if folder.languages.iter().any(|l| l == "python")
         || !new && found.is_empty() && holds_python(source)

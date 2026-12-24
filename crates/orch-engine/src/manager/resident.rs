@@ -802,6 +802,12 @@ impl<'a, P: Pool> Resident<'a, P> {
     }
 
     #[cfg(test)]
+    pub(super) fn with_tools(mut self, tools: Tools) -> Self {
+        self.tools = tools;
+        self
+    }
+
+    #[cfg(test)]
     pub(super) fn planning_busy(&self) -> bool {
         self.planning.busy()
     }

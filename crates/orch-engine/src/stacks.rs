@@ -82,11 +82,20 @@ impl Stack {
 
     /// The files a new project of this stack starts with: a manifest, since a worker may not
     /// write one, and the smallest program, so that a test from outside compiles before there
-    /// is anything to test. `name` is a word of small letters, digits and dashes.
+    /// is anything to test. `name` is a word of small letters, digits and dashes. A Node
+    /// project gets its test runner with the other packages.
     #[must_use]
     pub fn starter(self, name: &str) -> Vec<(&'static str, String)> {
         match self {
-            Self::Pytest | Self::Vitest | Self::Jest => Vec::new(),
+            Self::Pytest | Self::Jest => Vec::new(),
+            Self::Vitest => vec![(
+                "package.json",
+                format!(
+                    "{{\n  \"name\": \"{name}\",\n  \"version\": \"0.1.0\",\n  \
+                     \"private\": true,\n  \"type\": \"module\",\n  \
+                     \"scripts\": {{\n    \"test\": \"vitest run\"\n  }}\n}}\n"
+                ),
+            )],
             Self::Go => vec![
                 ("go.mod", format!("module {name}\n\ngo 1.21\n")),
                 ("main.go", "package main\n\nfunc main() {}\n".to_owned()),
@@ -111,6 +120,14 @@ impl Stack {
                 ("src/main.rs", "fn main() {}\n".to_owned()),
             ],
         }
+    }
+
+    /// Whether the project in `folder` keeps its test runner among its packages and does not
+    /// name it yet.
+    #[must_use]
+    pub fn lacks_runner(self, folder: &Path) -> bool {
+        self.ecosystem() == Ecosystem::Npm
+            && node_package(&folder.join("package.json")).is_some_and(|p| !asks(&p, self))
     }
 
     /// The language as `Toolchain::lang` names it.
@@ -267,20 +284,24 @@ pub fn named_by(folder: &Path) -> Vec<Stack> {
 /// vitest or jest, when `package.json` asks for it. vitest wins, as projects that move to it
 /// often keep the old entry.
 fn node_runner(manifest: &Path) -> Option<Stack> {
+    let package = node_package(manifest)?;
+    [Stack::Vitest, Stack::Jest]
+        .into_iter()
+        .find(|s| asks(&package, *s))
+}
+
+fn node_package(manifest: &Path) -> Option<Value> {
     let meta = manifest.symlink_metadata().ok()?;
     if !meta.is_file() || meta.len() > MANIFEST_MAX {
         return None;
     }
-    let text = std::fs::read_to_string(manifest).ok()?;
-    let package: Value = serde_json::from_str(&text).ok()?;
-    let asks = |name: &str| {
-        ["devDependencies", "dependencies"]
-            .iter()
-            .any(|group| package[*group].get(name).is_some())
-    };
-    [Stack::Vitest, Stack::Jest]
-        .into_iter()
-        .find(|s| asks(s.runner()))
+    serde_json::from_str(&std::fs::read_to_string(manifest).ok()?).ok()
+}
+
+fn asks(package: &Value, stack: Stack) -> bool {
+    ["devDependencies", "dependencies"]
+        .iter()
+        .any(|group| package[*group].get(stack.runner()).is_some())
 }
 
 /// What the tools have to be told where a command runs with an empty home of its own: the
@@ -454,8 +475,13 @@ mod tests {
         let package = |text: &str| std::fs::write(dir.path().join("package.json"), text).unwrap();
         package(r#"{"name": "a"}"#);
         assert_eq!(named_by(dir.path()), []);
+        // A new project gets its runner with the first packages.
+        package(&Stack::Vitest.starter("notes")[0].1);
+        assert!(Stack::Vitest.lacks_runner(dir.path()));
+        assert!(!Stack::Cargo.lacks_runner(dir.path()));
         package(r#"{"devDependencies": {"jest": "^30"}}"#);
         assert_eq!(named_by(dir.path()), [Stack::Jest]);
+        assert!(!Stack::Jest.lacks_runner(dir.path()));
         package(r#"{"devDependencies": {"jest": "^30", "vitest": "^4"}}"#);
         std::fs::write(dir.path().join("go.mod"), "module a\n").unwrap();
         assert_eq!(named_by(dir.path()), [Stack::Vitest, Stack::Go]);

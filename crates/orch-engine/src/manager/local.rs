@@ -487,6 +487,13 @@ impl Local {
         self
     }
 
+    /// Look for the programs of the other runners and package managers in `tools`.
+    #[must_use]
+    pub(super) fn with_tools(mut self, tools: Tools) -> Self {
+        self.tools = tools;
+        self
+    }
+
     /// Call the stand-ins of `mocks` in the place of the services they name. What the checks
     /// say then rests on them too.
     #[must_use]

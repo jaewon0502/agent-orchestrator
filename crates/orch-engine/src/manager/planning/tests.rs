@@ -1084,7 +1084,7 @@ fn packages_that_cannot_be_installed_stop_the_preparation() -> Test {
     room.speaks(&["python"])?;
     let source = existing(&room)?;
     fs::write(source.join("notes.py"), "NOTES = []\n")?;
-    fs::write(source.join("requirements.txt"), "./not-here\n")?;
+    fs::write(source.join("requirements.txt"), "--no-index\nnot-here==1\n")?;
     git(&source, &["add", "-A"]);
     git(&source, &["commit", "-q", "-m", "Start"]);
     let script = Script::new(&[NO_QUESTIONS, &design("Notes")]);
@@ -2551,6 +2551,62 @@ fn a_new_project_can_be_rust_and_starts_with_a_program_that_compiles() -> Test {
     let tree = git.ls_tree(&main_tree(&git).ok_or("no main")?)?;
     for file in ["Cargo.toml", "Cargo.lock", "src/main.rs"] {
         assert!(tree.contains_key(std::ffi::OsStr::new(file)), "{file}");
+    }
+    Ok(())
+}
+
+/// Its test runner is a package like any other, so the preparation installs it.
+#[test]
+fn a_new_project_can_be_javascript_and_gets_its_test_runner() -> Test {
+    let Some(python) = crate::manager::local::test_python::python() else {
+        return Ok(());
+    };
+    let mut room = Room::new(ApprovalMode::ReviewImportant)?;
+    room.python = python.to_path_buf();
+    let bin = tempfile::tempdir()?;
+    let npm = crate::manager::envcache::tests::NPM;
+    let npm = npm.replace("$HOME_OF_TEST", bin.path().to_str().ok_or("path")?);
+    install(&bin.path().join("npm"), &npm);
+    install(&bin.path().join("node"), "#!/bin/sh\necho v24.0.0\n");
+    let mut answer: serde_json::Value = serde_json::from_str(&design("Notes"))?;
+    answer["runner"] = json!("vitest");
+    answer["milestones"][0]["proofs"][0]["argv"] = json!(["node", "src/cli.js"]);
+    let script = Script::new(&[NO_QUESTIONS, &answer.to_string()]);
+    let run = |room: &Room| {
+        let mut measure = || None;
+        let tools = Tools::new(bin.path().into());
+        settle(&mut open(room, &mut measure, &script).with_tools(tools));
+    };
+    run(&room);
+    let asked = &script.asked()[1];
+    assert!(asked.contains("\"vitest\" (JavaScript"), "{asked}");
+    room.confirm();
+    run(&room);
+
+    let prepared = room.goal().session.prepare.ok_or("no progress")?;
+    let ready = (PrepareStep::Environment, StepStatus::Ok);
+    assert!(prepared.steps.contains(&ready), "{prepared:?}");
+    let log = fs::read_to_string(bin.path().join("npm.log"))?;
+    let lines: Vec<_> = log.lines().collect();
+    assert_eq!(
+        lines,
+        [
+            "run install --package-lock-only --no-audit --no-fund --save-dev vitest",
+            "run ci --no-audit --no-fund",
+        ]
+    );
+    // The step after it runs the node of this machine.
+    if Tools::from_env().find("node").is_some() {
+        assert_eq!(room.phase(), GoalPhase::Planning, "{prepared:?}");
+        let git = crate::manager::runtime::registered(&room.paths, &room.db, "R1")?;
+        let tree = git.ls_tree(&main_tree(&git).ok_or("no main")?)?;
+        for (file, text) in [
+            ("package.json", "{\"install\":\"vitest\"}\n"),
+            ("package-lock.json", "{\"packages\":{\"changed\":{}}}\n"),
+        ] {
+            let entry = &tree[std::ffi::OsStr::new(file)];
+            assert_eq!(git.blob_text(&entry.oid, 4096)?.text, text);
+        }
     }
     Ok(())
 }

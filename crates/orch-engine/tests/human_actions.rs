@@ -755,15 +755,16 @@ fn a_folder_a_person_wrote_in_is_never_thrown_away() {
 fn package_request(db: &mut Db, id: &str, card: &str, state: &str, by: Option<&str>) {
     let spec = CardSpec::new(card, CardKind::Build, "Read a table", "Read it");
     let pending = state == "pending";
+    let lineage = &format!("L{}", card.trim_start_matches(['C', '0']));
     orch_store::write(&mut db.conn, |tx| {
-        work::insert_lineage(tx, card, "R1", &[], &[], NOW - 80.0)?;
+        work::insert_lineage(tx, lineage, "R1", &[], &[], NOW - 80.0)?;
         work::insert_cards(
             tx,
             &[work::NewCard {
                 id: card,
                 goal_id: "G1",
                 repo_id: "R1",
-                lineage_id: card,
+                lineage_id: lineage,
                 slug: card,
                 kind: "build",
                 spec: &spec_to_value(&spec),
@@ -783,7 +784,7 @@ fn package_request(db: &mut Db, id: &str, card: &str, state: &str, by: Option<&s
             &work::NewAttempt {
                 id: &attempt,
                 card_id: card,
-                lineage_id: card,
+                lineage_id: lineage,
                 role: "build",
                 offering_id: "fake",
                 host_id: "local",
@@ -859,7 +860,8 @@ fn a_package_request_is_a_row_with_two_keys_that_counts_once() {
     // The installation starts now, so the change is not done yet.
     let taken = db.act("r-3", decide("D1", "approve"), None);
     assert_eq!(taken.status, ActionStatus::Accepted);
-    assert_eq!(code(&db.act("r-4", decide("D1", "reject"), None)), "stale");
+    let late = db.act("r-4", decide("D1", "reject"), None);
+    assert_eq!(late.status, ActionStatus::Stale);
     let state = |db: &Db, id: &str| read::get_card(&db.conn, id).unwrap().unwrap().state;
     assert_eq!(state(&db, "C00001"), "waiting_env");
     // A refused card goes on without the package.
@@ -890,6 +892,8 @@ fn a_package_the_rule_of_auto_took_is_news_once_the_project_has_it() {
         todo.fyi[0].title.key,
         MessageKey::TodoPackageAutoInstalledTitle
     );
+    db.board.publish(&db.conn, &db.facts, NOW).unwrap();
     let seen = db.act("d-1", dismiss("package_auto_installed:D1"), None);
     assert_eq!(seen.status, ActionStatus::Done);
+    assert!(db.snapshot().todo.fyi.is_empty());
 }

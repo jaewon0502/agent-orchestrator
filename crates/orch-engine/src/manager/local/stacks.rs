@@ -374,7 +374,7 @@ echo '{"Action":"pass","Package":"example/notes/store","Elapsed":0.1}'"#,
         );
     }
 
-    const VITEST: &str = r#"for a in "$@"; do case "$a" in --outputFile=*) out="${a#*=}";; esac; done
+    const VITEST: &str = r#"for a in "$@"; do case "$a" in --outputFile.junit=*) out="${a#*=}";; esac; done
 [ -f quiet ] && exit 1
 printf '<testsuites><testsuite name="src/a.test.ts" tests="1" failures="0" errors="0" skipped="0"><testcase classname="src/a.test.ts" name="store > adds" time="0"/></testsuite></testsuites>' > "$out""#;
 
