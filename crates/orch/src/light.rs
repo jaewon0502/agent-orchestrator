@@ -94,6 +94,7 @@ messages! {
     OpenElsewhere = "open_elsewhere",
     OpenFolderRefused = "open_folder_refused",
     OpenNoCommit = "open_no_commit",
+    OpenNoBranch = "open_no_branch",
     OpenNoCli = "open_no_cli",
     OpenNoLogin = "open_no_login",
     OpenNoGit = "open_no_git",

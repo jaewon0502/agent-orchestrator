@@ -63,6 +63,7 @@ open_unanswered = "관리 프로그램이 있지만 답을 읽을 수 없어 새
 open_elsewhere = "관리 프로그램은 지금 {folder} 폴더에서 일하고 있습니다. 한 번에 한 폴더만 맡습니다. 이 폴더에서 쓰려면 먼저 orch stop 을 하세요."
 open_folder_refused = "이 폴더에서는 시작할 수 없습니다: {folder}. 프로젝트 폴더 안에서 orch를 여세요."
 open_no_commit = "이 Git 저장소에는 아직 커밋이 없습니다. 첫 커밋을 만든 뒤 orch를 다시 여세요."
+open_no_branch = "이 Git 저장소에는 커밋이 있지만 시작할 브랜치를 찾지 못했습니다. 커밋이 있는 브랜치를 체크아웃한 뒤 orch를 다시 여세요."
 open_no_cli = "쓸 수 있는 CLI를 찾지 못했습니다. claude, agy, codex 가운데 하나를 설치하고 로그인한 뒤 orch를 다시 여세요."
 open_no_login = "찾은 CLI 가운데 로그인된 것이 없습니다. claude는 claude auth login, agy와 codex는 orch login agy, orch login codex 로 로그인한 뒤 orch를 다시 여세요."
 open_no_git = "쓸 수 있는 git이 없습니다. git을 설치하거나 새 판으로 올린 뒤 orch를 다시 여세요."

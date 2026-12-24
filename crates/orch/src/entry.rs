@@ -172,6 +172,7 @@ fn failed(place: &Place, error: &InstallError) -> Reply {
             refuse(Msg::OpenFolderRefused, &[("folder", &shown(&place.cwd))])
         }
         InstallError::NoCommit => refuse(Msg::OpenNoCommit, &[]),
+        InstallError::NoBranch => refuse(Msg::OpenNoBranch, &[]),
         InstallError::NoCli => refuse(Msg::OpenNoCli, &[]),
         InstallError::LoginBusy => refuse(Msg::LoginBusy, &[]),
         InstallError::Control => refuse(Msg::OpenControl, &[("config", &shown(&place.control))]),

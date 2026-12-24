@@ -46,8 +46,10 @@ pub enum InstallError {
     Root,
     /// Screen 0 refuses this folder (§25.1).
     FolderRefused,
-    /// The repository's default branch has no commit to start from.
+    /// The repository has no commit to start from.
     NoCommit,
+    /// The repository has commits, but no branch to start from can be told.
+    NoBranch,
     /// None of the CLIs found can fill the roles.
     NoCli,
     /// The control files are refused or cannot be read.
@@ -597,8 +599,9 @@ pub fn add_to_control(dir: &Path, found: &Found) -> Result<Vec<&'static str>> {
 }
 
 /// The folder a repository row names: the work tree's top for a Git folder, so that every
-/// folder in it is one repository, else the folder itself.
-fn source_of(folder: &Path, guard: &FolderGuard) -> Result<(PathBuf, FolderKind, String)> {
+/// folder in it is one repository, else the folder itself. With it the default branch, unless
+/// it cannot be told, as on a detached `HEAD`.
+fn source_of(folder: &Path, guard: &FolderGuard) -> Result<(PathBuf, FolderKind, Option<String>)> {
     let info = folder::inspect(folder.to_str().ok_or(InstallError::FolderRefused)?, guard);
     let real = folder
         .canonicalize()
@@ -606,10 +609,9 @@ fn source_of(folder: &Path, guard: &FolderGuard) -> Result<(PathBuf, FolderKind,
     match info.kind {
         FolderKind::Git => {
             let top = folder::toplevel(&real).ok_or(InstallError::FolderRefused)?;
-            let branch = info.default_branch.ok_or(InstallError::NoCommit)?;
-            Ok((top, info.kind, branch))
+            Ok((top, info.kind, info.default_branch))
         }
-        FolderKind::Empty | FolderKind::Plain => Ok((real, info.kind, "main".to_owned())),
+        FolderKind::Empty | FolderKind::Plain => Ok((real, info.kind, Some("main".to_owned()))),
         _ => Err(InstallError::FolderRefused),
     }
 }
@@ -713,8 +715,8 @@ pub(crate) fn follow_branch(
 /// the person's branch or the Seed in Screen 2. The person's folder is only read.
 ///
 /// # Errors
-/// A refused folder, a repository without a commit, a running manager, or a database or git
-/// failure. No row is left then.
+/// A refused folder, a repository without a commit or a branch to start from, a running
+/// manager, or a database or git failure. No row is left then.
 pub fn register(
     paths: &StatePaths,
     folder: &Path,
@@ -724,14 +726,19 @@ pub fn register(
     let (source, kind, branch) = source_of(folder, guard)?;
     let (_lock, mut conn) = runtime::lock_state(paths)?;
     if let Some(repo) = find(&conn, &source, kind)? {
-        if kind == FolderKind::Git {
-            follow_branch(&mut conn, &repo, &branch)?;
+        if let (FolderKind::Git, Some(branch)) = (kind, &branch) {
+            follow_branch(&mut conn, &repo, branch)?;
         }
         return Ok(repo.id);
     }
-    if kind == FolderKind::Git && !folder::has_branch(&source, &branch) {
-        return Err(InstallError::NoCommit);
-    }
+    let there = |b: &String| kind != FolderKind::Git || folder::has_branch(&source, b);
+    let Some(branch) = branch.filter(there) else {
+        return Err(if folder::has_no_commit(&source) {
+            InstallError::NoCommit
+        } else {
+            InstallError::NoBranch
+        });
+    };
     let source_path = source.to_str().ok_or(InstallError::FolderRefused)?;
     // An id is never given out twice, so what a failure below leaves is never reused.
     let id = orch_store::write(&mut conn, |tx| work::issue_id(tx, IdKind::Repo))?;
@@ -1346,6 +1353,16 @@ mod tests {
         assert!(orch_store::read::kv_get(&conn, &format!("repo:{id}:integrity"))?.is_some());
         let canonical = Path::new(&row.canonical_path);
         assert_eq!(canonical.metadata()?.mode() & 0o777, 0o700);
+        // On a detached `HEAD`, as in a rebase, no default branch can be told.
+        git(&repo, &["checkout", "-q", "--detach"]);
+        assert_eq!(
+            registered(&p.paths, &repo, &p.guard).map_err(|e| format!("{e:?}"))?,
+            Some(id.clone())
+        );
+        assert_eq!(
+            register(&p.paths, &repo, &p.guard, 102.0).map_err(|e| format!("{e:?}"))?,
+            id
+        );
         assert_eq!(rows(&p.paths), 1);
         Ok(())
     }

@@ -709,8 +709,8 @@ fn git_lookup(dir: &Path, args: &[&str]) -> Option<Option<String>> {
     }
 }
 
-/// What `origin/HEAD` names when it points at a commit, else the branch `HEAD` is on, else
-/// `main` or `master`. A ref git says is not there moves on to the next; a lookup that fails
+/// What `origin/HEAD` names when the repository has that branch itself, else the branch `HEAD` is
+/// on, else `main` or `master`. A ref git says is not there moves on to the next; a lookup that fails
 /// leaves the branch unknown (`None`), since moving on would name a lower-ranked branch.
 fn git_default_branch(dir: &Path) -> Option<String> {
     let origin_head = ["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"];
@@ -718,7 +718,9 @@ fn git_default_branch(dir: &Path) -> Option<String> {
         && let Some(branch) = full.strip_prefix("refs/remotes/origin/")
         && !branch.is_empty()
     {
-        let commit = format!("{full}^{{commit}}");
+        // The Seed and a landing use the branch itself: after `git clone -b develop` there is
+        // only the remote's `main`.
+        let commit = format!("refs/heads/{branch}^{{commit}}");
         if git_lookup(dir, &["rev-parse", "--verify", "--quiet", &commit])?.is_some() {
             return Some(branch.to_owned());
         }
@@ -1453,7 +1455,7 @@ mod tests {
         let tagged = inspect(repo.to_str().unwrap(), &guard);
         assert_eq!(tagged.default_branch.as_deref(), Some("master"));
 
-        // Dangling refs/remotes/origin/HEAD pointing to a nonexistent branch falls back to HEAD.
+        // refs/remotes/origin/HEAD naming a branch that is not here falls back to HEAD.
         run_git(
             &repo,
             &[
