@@ -31,7 +31,8 @@ Types, while a goal runs:
   stages of a card go on in `ActivityLine.stage`.
 - `GoalRow.single_judge: Option<ConfirmInfo>` and the action `goal_accept_single_judge { goal_id }`
   (Enter): the person accepts that one model writes and judges this goal. The red badge stays, and
-  a landing on `main` or an unattended landing stays refused (`error.single_judge`).
+  the goal lands on a branch at most (§34 item 2): a draft PR, a landing on `main` and an unattended
+  landing stay refused (`error.single_judge`).
 - `CardRow.size_raised`, new types `SizeRaise { from, to, reasons }` and `CardSize`: the change is
   larger than planned, so it is checked and judged as the larger size.
 - `CardRow.cause_ask: Option<CauseAskState>` and `FailureDiagnosis.cause_ask`, new type `CauseAsk
@@ -76,8 +77,12 @@ was fixed" and are listed in `ADDED_LATER`. An older peer refuses a whole messag
 message key, action or query it does not know, so the new pure function `trim_for_older(name, value)`
 leaves them out, and the engine runs every answer and event for such a peer through it: a list loses
 the entries that cannot be read (a row with `todo.unhold.group.title`, for example), an optional line
-becomes `null`, and a `places` event becomes `resync_required`. In the other direction a screen sends
-the new actions, parameters and queries only to an engine whose `contract_match` is true.
+becomes `null`, and a `places` event becomes `resync_required`. The answer to an action keeps its
+status: a refusal it cannot read is worded `error.refused`, a `receipt` or `result` it cannot read
+becomes `null`, and only a question the person could not read becomes a refusal. The function also
+knows `value.vendor.openai`, which an earlier note added after the contract was fixed. In the other
+direction a screen sends the new actions, parameters and queries only to an engine whose
+`contract_match` is true.
 
 Mock: nine new scenarios of the current version, `s0_no_route_waits`, `s1_requirements`,
 `s1_design_failed`, `s3_plan_facts`, `home_card_stages`, `home_repo_changed`,
@@ -86,6 +91,9 @@ Mock: nine new scenarios of the current version, `s0_no_route_waits`, `s1_requir
 Why additive: every message valid before is still valid and nothing valid before is refused. An
 empty field is not written, so rows, blueprints and their hashes, and `StatusJson` without the new
 facts are byte for byte what they were. `status_schema.json` only has the two new stall reasons.
+
+The engine already hashes, stores and reads back `Blueprint.requirements`, and reads
+`Blueprint.follows_goal` from the row of the goal, so that a blueprint that has them loses nothing.
 
 Not here: the engine that fills the fields and runs the actions and queries. Until it does, it answers
 the new actions, and the three actions with `branch` or `base_hash`, with `refused` and does not leave

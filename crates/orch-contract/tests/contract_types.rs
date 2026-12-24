@@ -399,6 +399,8 @@ fn an_older_peer_gets_no_line_action_query_or_setting_added_later() {
         ("key", line("todo.unhold.group.title"), false),
         ("key", line("view.events"), false),
         ("key", line("action.blueprint_hold.label"), false),
+        ("key", line("value.vendor.google"), true),
+        ("key", line("value.vendor.openai"), false),
         ("action", action(json!("settings_pin"), Value::Null), true),
         (
             "action",
@@ -410,6 +412,8 @@ fn an_older_peer_gets_no_line_action_query_or_setting_added_later() {
             action(json!("hold_retry_group"), Value::Null),
             false,
         ),
+        ("op", json!({"op": "resume"}), true),
+        ("op", json!({"op": "hold_retry_group"}), false),
         ("query", action(Value::Null, json!("feature_maps")), true),
         ("query", action(Value::Null, json!("card_spec")), false),
         ("query", action(Value::Null, json!("events")), false),
@@ -448,11 +452,25 @@ fn an_older_peer_gets_no_line_action_query_or_setting_added_later() {
     })
     .unwrap();
     assert!(!trim_for_older("places", &mut places));
-    // The settings answer loses the row of a key it does not know (§27.1).
+    // The settings answer loses the row of a key it does not know (§27.1), and a row loses the
+    // choice it cannot name.
     let mut view = samples::settings_view();
-    view.rows = vec![samples::setting_row(), samples::setting_row()];
+    view.rows = vec![
+        samples::setting_row(),
+        samples::setting_row(),
+        samples::setting_row_list(),
+    ];
     view.rows[0].key = SettingKey::UiMouse;
     view.rows[1].key = SettingKey::MemoryMaxWorkers;
+    let vendor = |key: MessageKey| {
+        let mut option = view.rows[2].options[0].clone();
+        option.label.key = key;
+        option
+    };
+    view.rows[2].options = vec![
+        vendor(MessageKey::ValueVendorGoogle),
+        vendor(MessageKey::ValueVendorOpenai),
+    ];
     let mut v = serde_json::to_value(&view).unwrap();
     assert!(trim_for_older("settings", &mut v));
     let keys: Vec<&Value> = v["rows"]
@@ -461,7 +479,10 @@ fn an_older_peer_gets_no_line_action_query_or_setting_added_later() {
         .iter()
         .map(|r| &r["key"])
         .collect();
-    assert_eq!(keys, ["ui.mouse"]);
+    assert_eq!(keys, ["ui.mouse", "quota.save_order"]);
+    let options = v["rows"][1]["options"].as_array().unwrap();
+    assert_eq!(options.len(), 1);
+    assert_eq!(options[0]["label"]["key"], "value.vendor.google");
 }
 
 #[test]

@@ -55,11 +55,13 @@ const LATER_FIELDS: &[(&str, &str, &[&str])] = &[
 ];
 
 /// The message keys, actions and queries added later: the ends of their lists, which only grow
-/// there, and the four message keys the card facts put among their families.
+/// there, and the message keys that later notes put among their families: one of
+/// `20261217-value-vendor-openai.md`, four of `20261224-card-facts.md`.
 const LATER_KEYS_FROM: usize = 520;
 const LATER_ACTIONS_FROM: usize = 67;
 const LATER_QUERIES_FROM: usize = 22;
-const LATER_KEYS_AMONG: [MessageKey; 4] = [
+const LATER_KEYS_AMONG: [MessageKey; 5] = [
+    MessageKey::ValueVendorOpenai,
     MessageKey::ActionBlueprintHoldLabel,
     MessageKey::SettingMemoryMaxWorkers,
     MessageKey::ValueMaxWorkersAuto,
@@ -127,6 +129,7 @@ fn readable(v: &mut Value) -> bool {
             let word = |k: &str| m.get(k).and_then(Value::as_str);
             if word("key").is_some_and(later_key)
                 || word("action").is_some_and(later_action)
+                || word("op").is_some_and(later_action)
                 || word("query").is_some_and(later_query)
             {
                 return false;
