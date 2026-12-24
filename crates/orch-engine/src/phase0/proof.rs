@@ -594,7 +594,7 @@ pub(crate) fn execute_cli_proofs(
         title_args.insert("exit".to_owned(), Scalar::Int(last.exit_code));
         let mut title_text_args = BTreeMap::new();
         let display = if cmd.display.trim().is_empty() {
-            cmd.argv.join(" ")
+            crate::pasted::join(&cmd.argv)
         } else {
             cmd.display.clone()
         };
