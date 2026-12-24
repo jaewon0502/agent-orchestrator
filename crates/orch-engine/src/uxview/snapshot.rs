@@ -17,7 +17,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use super::todo::{self, HoldRow, Inputs};
-use super::{EngineFacts, TodoVersions, day_start, shown};
+use super::{EngineFacts, TodoVersions, day_start, shown, verify_share_actual};
 use crate::control::PAUSE_KV_KEY;
 use crate::hold_actions::workspace_refusal;
 use crate::human::wire::MAX_MESSAGE_BYTES;
@@ -154,7 +154,14 @@ pub fn snapshot(
             g,
             state,
             metas.get(g.id.as_str()).copied(),
-            verify_share_actual(goal_v4.tokens.get(g.id.as_str())),
+            verify_share_actual(
+                goal_v4
+                    .tokens
+                    .get(g.id.as_str())
+                    .into_iter()
+                    .flatten()
+                    .map(|(role, tokens)| (role.as_deref(), *tokens)),
+            ),
             goal_v4.m1_proofs.get(&g.id).is_some_and(passing),
             lease_lost_recovery || (resumed && facts.restarted_goals.contains(&g.id)),
             counts.get(g.id.as_str()).copied().unwrap_or_default(),
@@ -521,31 +528,6 @@ fn engine(facts: &EngineFacts, stops: &[StopRow], pause: Option<PauseInfo>) -> E
             .flatten()
             .map(str::to_owned),
     }
-}
-
-fn verify_share_actual(by_role: Option<&BTreeMap<Option<String>, i64>>) -> Option<f64> {
-    let mut verify_tokens = 0i64;
-    let mut build_tokens = 0i64;
-    for (role, &tokens) in by_role.into_iter().flatten() {
-        if tokens <= 0 {
-            continue;
-        }
-        match role.as_deref() {
-            Some("verify" | "proof" | "sweep" | "premise" | "arena") => {
-                verify_tokens = verify_tokens.saturating_add(tokens);
-            }
-            Some("build" | "plan") => {
-                build_tokens = build_tokens.saturating_add(tokens);
-            }
-            _ => {}
-        }
-    }
-    let total = verify_tokens.saturating_add(build_tokens);
-    if total <= 0 {
-        return None;
-    }
-    #[allow(clippy::cast_precision_loss)]
-    Some((verify_tokens as f64) / (total as f64))
 }
 
 /// A goal's latest goal-level M1 bundle has artifacts and every required one passed, not

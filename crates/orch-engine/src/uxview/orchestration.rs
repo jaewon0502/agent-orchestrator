@@ -11,7 +11,7 @@ use orch_contract::{
 use orch_store::{Connection, read, v4};
 
 use super::snapshot::SnapshotError;
-use super::{DEFAULT_VERIFY_SHARE_TARGET, EngineFacts};
+use super::{DEFAULT_VERIFY_SHARE_TARGET, EngineFacts, verify_share_actual};
 
 /// Build an [`OrchestrationView`] from the live store, engine facts, and configured role routes.
 ///
@@ -112,30 +112,12 @@ fn compute_verify_share_actual(conn: &Connection) -> Result<Option<f64>, Snapsho
         .map(|(id, goal_id)| (id.as_str(), goal_id.as_str()))
         .collect();
     let by_goal = v4::ledger_tokens_by_group_and_role(conn, |card| card_goals.get(card).copied())?;
-    let mut verify: i64 = 0;
-    let mut build: i64 = 0;
-    for by_role in by_goal.values() {
-        for (role_tag, &tokens) in by_role {
-            if tokens <= 0 {
-                continue;
-            }
-            match role_tag.as_deref() {
-                Some("verify" | "proof" | "sweep" | "premise" | "arena") => {
-                    verify = verify.saturating_add(tokens);
-                }
-                Some("build" | "test" | "chore" | "plan") => {
-                    build = build.saturating_add(tokens);
-                }
-                _ => {}
-            }
-        }
-    }
-    let total = verify.saturating_add(build);
-    if total <= 0 {
-        return Ok(None);
-    }
-    #[allow(clippy::cast_precision_loss)]
-    Ok(Some(((verify as f64) / (total as f64)).clamp(0.0, 1.0)))
+    Ok(verify_share_actual(
+        by_goal
+            .values()
+            .flatten()
+            .map(|(role, tokens)| (role.as_deref(), *tokens)),
+    ))
 }
 
 fn infer_vendor(offering_id: &str, label: &str) -> String {

@@ -18,6 +18,7 @@ use orch_contract::{
 };
 use orch_store::{Connection, StoreError, read, v4};
 
+use super::verify_share_actual;
 use crate::manager::undo::has_merged_revert;
 use crate::phase0::proof::{ProofSelector, load_bundle};
 
@@ -699,25 +700,7 @@ fn compute_verify_share(
             out
         }
     };
-    let mut verify_tokens: i64 = 0;
-    let mut build_tokens: i64 = 0;
-    for (role_tag, tokens) in totals {
-        if tokens <= 0 {
-            continue;
-        }
-        match role_tag.as_deref() {
-            Some("verify" | "proof" | "sweep" | "premise" | "arena") => {
-                verify_tokens = verify_tokens.saturating_add(tokens);
-            }
-            Some("build" | "test" | "chore" | "plan") => {
-                build_tokens = build_tokens.saturating_add(tokens);
-            }
-            _ => {}
-        }
-    }
-    let total_tokens = verify_tokens.saturating_add(build_tokens);
-    #[allow(clippy::cast_precision_loss)]
-    let actual = (total_tokens > 0).then(|| (verify_tokens as f64) / (total_tokens as f64));
+    let actual = verify_share_actual(totals.iter().map(|(role, n)| (role.as_deref(), *n)));
     Ok(VerifyShare { target, actual })
 }
 

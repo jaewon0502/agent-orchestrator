@@ -87,7 +87,7 @@ fn reference_verify_share_actual(
             Some("verify" | "proof" | "sweep" | "premise" | "arena") => {
                 verify_tokens = verify_tokens.saturating_add(tokens);
             }
-            Some("build" | "plan") => {
+            Some("build" | "test" | "chore" | "plan") => {
                 build_tokens = build_tokens.saturating_add(tokens);
             }
             _ => {}
@@ -741,6 +741,8 @@ fn schema4_rows(conn: &mut Connection) {
         (Some("A5"), 5, 5, Some("premise")),
         (Some("A14"), 20, 10, Some("arena")),
         (Some("A23"), 40, 20, Some("build")),
+        (Some("A11"), 20, 10, Some("test")),
+        (Some("A11"), 10, 10, Some("chore")),
         (None, 1000, 1000, Some("verify")),
         (Some("A999"), 1000, 1000, Some("build")),
         (Some("A201"), 70, 0, Some("verify")),
@@ -913,7 +915,7 @@ fn bulk_reads_encode_the_same_snapshot_as_per_goal_reads() {
         let share = |id: &str| goal(id).verify_share.actual;
         assert_eq!(share("G1"), Some(1.0));
         assert!((share("G2").unwrap() - 750.0 / 1050.0).abs() < 1e-12);
-        assert!((share("G3").unwrap() - 150.0 / 550.0).abs() < 1e-12);
+        assert!((share("G3").unwrap() - 150.0 / 600.0).abs() < 1e-12);
         assert_eq!(share("G4"), Some(0.0));
         assert_eq!(share("G5"), None);
         assert!((share("G6").unwrap() - 0.4).abs() < 1e-12);

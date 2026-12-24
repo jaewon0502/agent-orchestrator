@@ -37,6 +37,25 @@ use crate::quota::AccountSpec;
 /// The verify-share target until settings are read (`[quality] verify_share_target`, §32.2).
 pub const DEFAULT_VERIFY_SHARE_TARGET: f64 = 0.7;
 
+/// The share of the tokens spent on checking, by the roles of the ledger (§12, §32.1). None
+/// before either side has used any.
+fn verify_share_actual<'a>(
+    by_role: impl IntoIterator<Item = (Option<&'a str>, i64)>,
+) -> Option<f64> {
+    let (mut verify, mut write) = (0i64, 0i64);
+    for (role, tokens) in by_role {
+        let side = match role {
+            Some("verify" | "proof" | "sweep" | "premise" | "arena") => &mut verify,
+            Some("build" | "test" | "chore" | "plan") => &mut write,
+            _ => continue,
+        };
+        *side = side.saturating_add(tokens.max(0));
+    }
+    let total = verify.saturating_add(write);
+    #[allow(clippy::cast_precision_loss)]
+    (total > 0).then(|| verify as f64 / total as f64)
+}
+
 /// What only the running manager knows, and the settings the snapshot shows until the control
 /// files are read (α30).
 #[derive(Clone, Debug, PartialEq)]
