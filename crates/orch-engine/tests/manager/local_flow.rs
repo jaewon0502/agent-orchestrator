@@ -104,6 +104,16 @@ fn review_usage() -> orch_engine::manager::cli::Usage {
     }
 }
 
+/// Keeps the rubric it was given and never answers.
+struct Reads(String);
+
+impl LiveJudge for Reads {
+    fn try_judge(&mut self, job: Review<'_>, _summary: &str) -> Result<Verdict, WorkerFailure> {
+        job.rubric.clone_into(&mut self.0);
+        Err(WorkerFailure::Transient)
+    }
+}
+
 /// A verifier that answered with a decision the engine refused (one that does not parse).
 struct Refused(usize);
 
@@ -451,6 +461,24 @@ fn a_pause_during_a_review_keeps_its_verdict_and_merges_nothing() {
         "judging"
     );
     assert_eq!(f.git.rev_parse(MAIN).unwrap(), start, "nothing merges");
+}
+
+#[test]
+fn the_judge_of_a_bug_fix_is_told_to_refuse_a_patch_over_the_symptom() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = Registered::new();
+    assert_eq!(f.dispatch().unwrap(), Turn::Checking);
+    let mut judge = Reads(String::new());
+    assert!(finish(&f, &python, CARD, &mut judge).is_err());
+    assert_eq!(judge.0, RUBRIC);
+    f.conn
+        .execute("UPDATE goals SET playbook = 'bugfix'", [])
+        .unwrap();
+    assert!(finish(&f, &python, CARD, &mut judge).is_err());
+    let added = judge.0.strip_prefix(RUBRIC).unwrap();
+    assert!(added.contains("증상"), "{added}");
 }
 
 #[test]

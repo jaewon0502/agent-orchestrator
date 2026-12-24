@@ -1,6 +1,7 @@
 //! Keep a verdict tied to the exact diff, including when main moved and the
 //! queue sent a candidate back for a fresh judgment.
 
+use orch_contract::PlaybookKind;
 use orch_store::read::{self, AttemptRow};
 use orch_store::work::{self, NewVerdict};
 use orch_store::{write, write::kv_set};
@@ -22,6 +23,21 @@ use crate::router::{self, Diversity};
 
 /// judging.py: the second self-contradicting verdict on one candidate holds the card.
 const JUDGE_RULE_ERRORS_HOLD: u64 = 2;
+
+/// What the rubric adds for a goal that fixes a bug (§25.4): a patch over the symptom is no
+/// fix. It is not in the template, so that it also holds for a rubric applied before it.
+const BUGFIX_RUBRIC: &str = "
+## 버그 고치기에서 더 볼 것
+
+원인을 그대로 두고 증상만 가리는 변경은 high 지적으로 막습니다.
+
+- 예외나 오류를 삼켜 증상만 안 보이게 한다.
+- 테스트나 재현에 쓴 입력만 따로 처리한다.
+- 허용 오차를 넓혀 통과시킨다.
+- 늘 똑같이 나는 버그를 재시도 루프로 감싼다.
+
+증상이 처음 어긋난 곳에서 고쳤는지 봅니다. 값을 확인하고 넘어가는 가드는 그 상태가 정상으로 생길 수 있을 때만 고침으로 칩니다.
+";
 
 struct Target {
     head: String,
@@ -387,8 +403,14 @@ impl Engine<'_> {
         let summary = summary.as_str();
         // judge.py: the judge reads the applied default rubric, and the
         // verdict records which one (control/schema.py `rubric_version`).
-        let rubric = super::applied::snapshot_of(self.conn)
+        let mut rubric = super::applied::snapshot_of(self.conn)
             .and_then(|s| s.files.get("rubrics/default.md").cloned());
+        if let Some(text) = &mut rubric
+            && orch_store::v4::get_goal_v4_meta(self.conn, &c.goal_id)?
+                .is_some_and(|goal| goal.playbook.as_deref() == Some(PlaybookKind::Bugfix.as_str()))
+        {
+            text.push_str(BUGFIX_RUBRIC);
+        }
         if self.live_judge.is_some() && rubric.is_none() {
             self.hold(
                 c,
