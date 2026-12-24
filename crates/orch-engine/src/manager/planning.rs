@@ -466,7 +466,7 @@ impl Planning {
                 prompt::questions(s, root, draft::question_limit(s.approval_mode), &state),
             ),
             Step::Blueprint => {
-                let playbook = goal_playbook(conn, goal)?.0;
+                let playbook = goal_playbook(conn, root, goal)?.0;
                 (
                     draft::blueprint_schema(),
                     prompt::design(s, root, playbook.as_str(), goal.blueprint.as_ref(), &state),
@@ -782,13 +782,16 @@ fn main_tree(git: &Canonical) -> Option<String> {
 
 fn goal_playbook(
     conn: &Connection,
+    state_root: &Path,
     goal: &Goal,
 ) -> Result<(orch_contract::PlaybookKind, MessageRef, bool)> {
     if let Some(bp) = &goal.blueprint {
         return Ok((bp.playbook, bp.playbook_reason.clone(), bp.playbook_auto));
     }
     let s = &goal.session;
-    let picked = session::select_playbook(&s.input_text.text, &[], s.folder.kind, false, false);
+    let attached = session::attachment_texts(state_root, s);
+    let attached: Vec<&str> = attached.iter().flatten().map(String::as_str).collect();
+    let picked = session::select_playbook(&s.input_text.text, &attached, s.folder.kind, false);
     let stored = v4::get_goal_v4_meta(conn, &s.goal_id)?.and_then(|m| m.playbook);
     let kind = orch_contract::PlaybookKind::ALL
         .into_iter()
@@ -934,7 +937,7 @@ fn take_blueprint(
     now: f64,
 ) -> Result<()> {
     let s = &goal.session;
-    let (playbook, playbook_reason, playbook_auto) = goal_playbook(conn, goal)?;
+    let (playbook, playbook_reason, playbook_auto) = goal_playbook(conn, &cx.paths.root, goal)?;
     let base = draft::Base {
         goal_id: &s.goal_id,
         version: goal.blueprint.as_ref().map_or(1, |b| b.version + 1),

@@ -9,6 +9,7 @@ use serde_json::json;
 use super::super::blind::{section, wrap};
 use super::super::prompt::marker;
 use crate::phase0::drive::Drive;
+use crate::phase0::session::attachment_texts;
 
 const GOAL_MAX: usize = 24_000;
 const ATTACHMENT_MAX: usize = 12_000;
@@ -114,14 +115,10 @@ fn goal(out: &mut String, session: &Phase0Session, state_root: &Path, marker: &s
         marker,
         section(&session.input_text.text, GOAL_MAX, marker).lines(),
     );
-    for a in &session.attachments {
-        let path = state_root
-            .join("attachments")
-            .join(&session.goal_id)
-            .join(&a.sha256);
+    let texts = attachment_texts(state_root, session);
+    for (a, text) in session.attachments.iter().zip(texts) {
         // An attachment that is gone is named, so that the design does not guess its content.
-        let body = std::fs::read_to_string(path)
-            .unwrap_or_else(|_| "(this attachment cannot be read)".to_owned());
+        let body = text.unwrap_or_else(|| "(this attachment cannot be read)".to_owned());
         let text = format!("{}\n{body}", a.name);
         wrap(
             out,

@@ -75,7 +75,6 @@ pub struct StartSessionRequest<'a> {
     pub folder: FolderInfo,
     pub approval_mode: ApprovalMode,
     pub has_failing_tests: bool,
-    pub has_metric_repo: bool,
 }
 
 /// Errors returned by Phase 0 session operations.
@@ -123,14 +122,29 @@ fn words_msg(key: MessageKey, matched: &[&str]) -> MessageRef {
     }
 }
 
-fn collect_matches<'a>(haystack_lower: &str, needles: &[(&'a str, &'a str)]) -> Vec<&'a str> {
-    let mut out = Vec::new();
-    for &(needle, display) in needles {
-        if haystack_lower.contains(needle) && !out.contains(&display) {
-            out.push(display);
-        }
-    }
-    out
+/// The signal words in a lower case text. An English one stands by itself or with a common
+/// ending, so that `demo` is not found in "democracy"; a Korean one takes any particle.
+fn collect_matches<'a>(text: &str, english: &[&'a str], korean: &[&'a str]) -> Vec<&'a str> {
+    let part = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let stands = |word: &str| {
+        text.match_indices(word).any(|(at, _)| {
+            let after = &text[at + word.len()..];
+            let ending = &after[..after.find(|c| !part(c)).unwrap_or(after.len())];
+            !text[..at].ends_with(part) && ["", "s", "es", "ed", "ing"].contains(&ending)
+        })
+    };
+    let english = english.iter().filter(|w| stands(w));
+    let korean = korean.iter().filter(|w| text.contains(**w));
+    english.chain(korean).copied().collect()
+}
+
+/// The texts of a session's attachments, in order. `None` for one that cannot be read.
+pub(crate) fn attachment_texts(state_root: &Path, session: &Phase0Session) -> Vec<Option<String>> {
+    let dir = state_root.join("attachments").join(&session.goal_id);
+    let texts = session.attachments.iter();
+    texts
+        .map(|a| fs::read_to_string(dir.join(&a.sha256)).ok())
+        .collect()
 }
 
 fn looks_like_stack_trace(text: &str) -> bool {
@@ -155,7 +169,6 @@ pub fn select_playbook(
     attachment_texts: &[&str],
     folder_kind: FolderKind,
     has_failing_tests: bool,
-    has_metric_repo: bool,
 ) -> PlaybookSelection {
     let mut combined = String::from(input_text);
     for att in attachment_texts {
@@ -182,15 +195,16 @@ pub fn select_playbook(
         let error_words = collect_matches(
             &lower,
             &[
-                ("bugfix", "bugfix"),
-                ("bug", "bug"),
-                ("broken", "broken"),
-                ("crash", "crash"),
-                ("regression", "regression"),
-                ("failing", "failing"),
-                ("error", "error"),
-                ("fix ", "fix"),
+                "bugfix",
+                "bug",
+                "broken",
+                "crash",
+                "regression",
+                "failing",
+                "error",
+                "fix",
             ],
+            &["안 돼요", "안돼요", "깨져", "에러"],
         );
         if !error_words.is_empty() {
             return PlaybookSelection {
@@ -204,14 +218,15 @@ pub fn select_playbook(
     let hurry_words = collect_matches(
         &lower,
         &[
-            ("hackathon", "hackathon"),
-            ("prototype", "prototype"),
-            ("demo", "demo"),
-            ("mvp", "mvp"),
-            ("poc", "poc"),
-            ("quick", "quick"),
-            ("weekend", "weekend"),
+            "hackathon",
+            "prototype",
+            "demo",
+            "mvp",
+            "poc",
+            "quick",
+            "weekend",
         ],
+        &["해커톤", "빨리", "데모", "일단 돌아가게"],
     );
     if !hurry_words.is_empty() {
         return PlaybookSelection {
@@ -220,54 +235,7 @@ pub fn select_playbook(
         };
     }
 
-    // 3. Hillclimb signals (ML metric repo or score optimization words).
-    if has_metric_repo {
-        return PlaybookSelection {
-            playbook: PlaybookKind::Hillclimb,
-            reason: plain_msg(MessageKey::PlaybookSignalMetricRepo),
-        };
-    }
-    let metric_words = collect_matches(
-        &lower,
-        &[
-            ("accuracy", "accuracy"),
-            ("benchmark", "benchmark"),
-            ("latency", "latency"),
-            ("auc", "auc"),
-            ("rmse", "rmse"),
-            ("f1 score", "f1"),
-            ("improve score", "score"),
-            ("optimize", "optimize"),
-        ],
-    );
-    if !metric_words.is_empty() {
-        return PlaybookSelection {
-            playbook: PlaybookKind::Hillclimb,
-            reason: words_msg(MessageKey::PlaybookSignalMetricWords, &metric_words),
-        };
-    }
-
-    // 4. Gardening signals (existing repo/folder only).
-    if allow_existing_only {
-        let cleanup_words = collect_matches(
-            &lower,
-            &[
-                ("refactor", "refactor"),
-                ("dead code", "dead code"),
-                ("cleanup", "cleanup"),
-                ("clean up", "clean up"),
-                ("tech debt", "tech debt"),
-                ("legacy", "legacy"),
-            ],
-        );
-        if !cleanup_words.is_empty() {
-            return PlaybookSelection {
-                playbook: PlaybookKind::Gardening,
-                reason: words_msg(MessageKey::PlaybookSignalCleanupWords, &cleanup_words),
-            };
-        }
-    }
-
+    // `hillclimb` and `gardening` have no backend yet: the person may still choose them.
     PlaybookSelection {
         playbook: PlaybookKind::Feature,
         reason: plain_msg(MessageKey::PlaybookSignalNone),
@@ -498,7 +466,6 @@ pub fn start_session(
         &att_slices,
         req.folder.kind,
         req.has_failing_tests,
-        req.has_metric_repo,
     );
 
     // Reserve goal_id first via DB transaction after validating repo exists, or write attachments
@@ -1821,55 +1788,73 @@ mod tests {
 
     #[test]
     fn playbook_auto_selection_respects_signals_and_empty_folder_rule() {
-        // Stack trace on Git repo -> Bugfix.
-        let sel = select_playbook(
-            "fix this crash",
-            &["Traceback (most recent call last):\n  File \"app.py\""],
-            FolderKind::Git,
-            false,
-            false,
-        );
-        assert_eq!(sel.playbook, PlaybookKind::Bugfix);
-        assert_eq!(sel.reason.key, MessageKey::PlaybookSignalStackTrace);
+        let pick = |text: &str, attached: &[&str], folder| {
+            let picked = select_playbook(text, attached, folder, false);
+            (picked.playbook, picked.reason)
+        };
+        // Stack trace on Git repo -> Bugfix, but nothing is broken in an empty folder.
+        let trace = ["Traceback (most recent call last):\n  File \"app.py\""];
+        let (kind, reason) = pick("fix this crash", &trace, FolderKind::Git);
+        assert_eq!(kind, PlaybookKind::Bugfix);
+        assert_eq!(reason.key, MessageKey::PlaybookSignalStackTrace);
+        let empty = pick("fix this crash", &trace, FolderKind::Empty);
+        assert_eq!(empty.0, PlaybookKind::Feature);
 
-        // Same crash prompt on Empty folder must NOT pick Bugfix (falls back to Feature).
-        let empty_sel = select_playbook(
-            "fix this crash",
-            &["Traceback (most recent call last):\n  File \"app.py\""],
-            FolderKind::Empty,
-            true,
-            false,
-        );
-        assert_eq!(empty_sel.playbook, PlaybookKind::Feature);
+        let words = |reason: MessageRef| {
+            let shown = reason.text_args.get("words").map(|w| w.text.clone());
+            (reason.key, shown.unwrap_or_default())
+        };
+        let hurry = MessageKey::PlaybookSignalHurryWords;
+        let broken = MessageKey::PlaybookSignalErrorWords;
+        for (text, kind, key, shown) in [
+            (
+                "weekend hackathon demo map app",
+                PlaybookKind::Prototype,
+                hurry,
+                "hackathon, demo, weekend",
+            ),
+            (
+                "해커톤에 낼 지도 앱, 빨리",
+                PlaybookKind::Prototype,
+                hurry,
+                "해커톤, 빨리",
+            ),
+            (
+                "일단 돌아가게만 해 줘",
+                PlaybookKind::Prototype,
+                hurry,
+                "일단 돌아가게",
+            ),
+            ("로그인이 안 돼요", PlaybookKind::Bugfix, broken, "안 돼요"),
+            (
+                "화면이 깨져요. 에러도 나요",
+                PlaybookKind::Bugfix,
+                broken,
+                "깨져, 에러",
+            ),
+            (
+                "The page crashes after two errors",
+                PlaybookKind::Bugfix,
+                broken,
+                "crash, error",
+            ),
+        ] {
+            let (picked, reason) = pick(text, &[], FolderKind::Git);
+            assert_eq!(picked, kind, "{text}");
+            assert_eq!(words(reason), (key, shown.to_owned()), "{text}");
+        }
 
-        // Hackathon/demo prompt on Empty folder -> Prototype.
-        let proto = select_playbook(
-            "weekend hackathon demo map app",
-            &[],
-            FolderKind::Empty,
-            false,
-            false,
-        );
-        assert_eq!(proto.playbook, PlaybookKind::Prototype);
-        assert_eq!(proto.reason.key, MessageKey::PlaybookSignalHurryWords);
-
-        // Refactor on Git repo -> Gardening; on Empty folder -> Feature.
-        let garden = select_playbook("refactor dead code", &[], FolderKind::Git, false, false);
-        assert_eq!(garden.playbook, PlaybookKind::Gardening);
-        let garden_empty =
-            select_playbook("refactor dead code", &[], FolderKind::Empty, false, false);
-        assert_eq!(garden_empty.playbook, PlaybookKind::Feature);
-
-        // Neutral prompt -> Feature.
-        let feat = select_playbook(
+        // A word inside another word says nothing, and nothing is chosen that has no backend.
+        for text in [
             "add user profile settings",
-            &[],
-            FolderKind::Git,
-            false,
-            false,
-        );
-        assert_eq!(feat.playbook, PlaybookKind::Feature);
-        assert_eq!(feat.reason.key, MessageKey::PlaybookSignalNone);
+            "A debugger for democracy fixtures",
+            "refactor dead code",
+            "optimize the accuracy",
+        ] {
+            let (picked, reason) = pick(text, &[], FolderKind::Git);
+            assert_eq!(picked, PlaybookKind::Feature, "{text}");
+            assert_eq!(reason.key, MessageKey::PlaybookSignalNone);
+        }
     }
 
     #[test]
@@ -1882,7 +1867,6 @@ mod tests {
             folder: sample_folder(FolderKind::Git),
             approval_mode: ApprovalMode::ReviewImportant,
             has_failing_tests: false,
-            has_metric_repo: false,
         };
         let (started, _) = start_session(&mut conn, dir.path(), &req, NOW).unwrap();
         let goal = started.goal_id;
@@ -1931,7 +1915,6 @@ mod tests {
             folder: sample_folder(FolderKind::Empty),
             approval_mode: ApprovalMode::ReviewImportant,
             has_failing_tests: false,
-            has_metric_repo: false,
         };
         let (started, selection) = start_session(&mut conn, dir.path(), &req, NOW).unwrap();
         assert_eq!(started.phase, GoalPhase::Intake);
@@ -2251,7 +2234,6 @@ mod tests {
                 folder: sample_folder(FolderKind::Git),
                 approval_mode: ApprovalMode::ReviewImportant,
                 has_failing_tests: false,
-                has_metric_repo: false,
             },
             NOW,
         )
@@ -2352,7 +2334,6 @@ mod tests {
                 folder: sample_folder(FolderKind::Git),
                 approval_mode: ApprovalMode::ReviewImportant,
                 has_failing_tests: false,
-                has_metric_repo: false,
             },
             NOW,
         )
@@ -2430,7 +2411,6 @@ mod tests {
                 folder: sample_folder(FolderKind::Git),
                 approval_mode: ApprovalMode::ReviewImportant,
                 has_failing_tests: false,
-                has_metric_repo: false,
             },
             NOW,
         )
@@ -2588,7 +2568,6 @@ mod tests {
             folder: sample_folder(FolderKind::Refused),
             approval_mode: ApprovalMode::ReviewImportant,
             has_failing_tests: false,
-            has_metric_repo: false,
         };
         assert!(matches!(
             start_session(&mut conn, dir.path(), &bad_req, NOW),
@@ -2616,7 +2595,6 @@ mod tests {
             folder: sample_folder(FolderKind::Git),
             approval_mode: ApprovalMode::ReviewImportant,
             has_failing_tests: false,
-            has_metric_repo: false,
         };
         let (started, _) = start_session(&mut conn, dir.path(), &req, NOW).unwrap();
         orch_store::write(&mut conn, |tx| {
@@ -2837,7 +2815,6 @@ mod tests {
                 folder: sample_folder(FolderKind::Git),
                 approval_mode: ApprovalMode::ReviewImportant,
                 has_failing_tests: false,
-                has_metric_repo: false,
             },
             NOW,
         )
@@ -2896,7 +2873,6 @@ mod tests {
                 folder: sample_folder(FolderKind::Git),
                 approval_mode: ApprovalMode::ReviewImportant,
                 has_failing_tests: false,
-                has_metric_repo: false,
             },
             NOW,
         )
@@ -2946,7 +2922,6 @@ mod tests {
                 folder: sample_folder(FolderKind::Git),
                 approval_mode: ApprovalMode::ReviewImportant,
                 has_failing_tests: false,
-                has_metric_repo: false,
             },
             NOW + 10.0,
         )
@@ -3012,7 +2987,6 @@ mod tests {
                 folder: sample_folder(FolderKind::Git),
                 approval_mode: ApprovalMode::ReviewImportant,
                 has_failing_tests: false,
-                has_metric_repo: false,
             },
             NOW,
         )
@@ -3062,7 +3036,6 @@ mod tests {
                 folder: sample_folder(FolderKind::Git),
                 approval_mode: ApprovalMode::ReviewImportant,
                 has_failing_tests: false,
-                has_metric_repo: false,
             },
             NOW + 10.0,
         )
@@ -3115,7 +3088,6 @@ mod tests {
                 folder: sample_folder(FolderKind::Git),
                 approval_mode: ApprovalMode::ReviewImportant,
                 has_failing_tests: false,
-                has_metric_repo: false,
             },
             NOW,
         )

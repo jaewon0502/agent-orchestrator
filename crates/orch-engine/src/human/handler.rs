@@ -1623,7 +1623,6 @@ impl Board {
                 folder,
                 approval_mode: approval_mode.unwrap_or(ApprovalMode::ReviewImportant),
                 has_failing_tests: false,
-                has_metric_repo: false,
             },
             now,
         ) {

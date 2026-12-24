@@ -169,7 +169,6 @@ impl Room {
                 },
                 approval_mode: mode,
                 has_failing_tests: false,
-                has_metric_repo: false,
             },
             1.0,
         )
@@ -1464,6 +1463,35 @@ fn a_failed_design_is_made_again_or_written_by_the_person() -> Test {
     assert_eq!(room.send(None, again()).status, ActionStatus::Rejected);
     let cancel = room.send(None, ActionParams::BlueprintCancel {});
     assert_eq!(cancel.status, ActionStatus::NeedsConfirm);
+    Ok(())
+}
+
+#[test]
+fn an_attached_trace_makes_a_bug_fix_and_stays_the_reason() -> Test {
+    let mut room = Room::new(ApprovalMode::ReviewImportant)?;
+    let mut folder = room.goal().session.folder;
+    folder.kind = orch_contract::FolderKind::Git;
+    let (s, _) = session::start_session(
+        &mut room.db,
+        &room.paths.root,
+        &StartSessionRequest {
+            repo_id: "R1",
+            text: "Look at this",
+            attachments: &[orch_contract::AttachmentIn {
+                name: "log.txt".into(),
+                text: "Traceback (most recent call last):".into(),
+            }],
+            folder,
+            approval_mode: ApprovalMode::ReviewImportant,
+            has_failing_tests: false,
+        },
+        1.0,
+    )
+    .map_err(|e| format!("{e:?}"))?;
+    let goal = load(&room.db, &s.goal_id)?.ok_or("no goal")?;
+    let (kind, reason, auto) = goal_playbook(&room.db, &room.paths.root, &goal)?;
+    assert_eq!((kind.as_str(), auto), ("bugfix", true));
+    assert_eq!(reason.key, MessageKey::PlaybookSignalStackTrace);
     Ok(())
 }
 
