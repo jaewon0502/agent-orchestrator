@@ -37,5 +37,7 @@ pub mod router;
 pub mod sizing;
 pub mod skills;
 pub mod state;
+#[cfg(test)]
+mod test_program;
 pub mod testfiles;
 pub mod uxview;

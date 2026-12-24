@@ -758,6 +758,7 @@ mod tests {
     use super::*;
     use crate::criteria::Expect;
     use crate::gitops::{CollectOpts, Git, GitOptions};
+    use crate::test_program::install;
     use std::os::unix::fs::symlink;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -826,23 +827,6 @@ mod tests {
             Err(Problem::Infra)
         ));
         assert!(before.elapsed() < Duration::from_secs(15));
-    }
-
-    // Writes an executable through `sh`, so this process never holds it open for writing.
-    // On Linux a file open for writing cannot be run (ETXTBSY), and a test thread that forks
-    // while `fs::write` has it open passes that descriptor to its child until the child execs.
-    fn install(path: &Path, text: &str) {
-        let status = Command::new("sh")
-            .args([
-                "-c",
-                r#"printf '%s' "$1" > "$2" && chmod 755 "$2""#,
-                "sh",
-                text,
-            ])
-            .arg(path)
-            .status()
-            .unwrap();
-        assert!(status.success());
     }
 
     #[test]

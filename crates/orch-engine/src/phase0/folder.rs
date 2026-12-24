@@ -1144,6 +1144,7 @@ fn scan_extensions(dir: &Path, languages: &mut BTreeSet<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_program::install;
     use std::os::unix::fs::symlink;
     use std::process::Command;
     use std::time::{Duration, Instant};
@@ -1617,8 +1618,6 @@ mod tests {
 
     #[test]
     fn inspect_never_runs_the_fsmonitor_or_hooks_the_folder_config_names() {
-        use std::os::unix::fs::PermissionsExt;
-
         let tmp = tempfile::tempdir().unwrap();
         let guard = guard_in(tmp.path());
         let repo = tmp.path().join("repo");
@@ -1630,12 +1629,10 @@ mod tests {
 
         let marker = tmp.path().join("ran.log");
         let program = tmp.path().join("program.sh");
-        fs::write(
+        install(
             &program,
-            format!("#!/bin/sh\necho \"$0\" >> '{}'\nexit 1\n", marker.display()),
-        )
-        .unwrap();
-        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+            &format!("#!/bin/sh\necho \"$0\" >> '{}'\nexit 1\n", marker.display()),
+        );
         let hooks = tmp.path().join("hooks");
         fs::create_dir_all(&hooks).unwrap();
         for hook in ["post-index-change", "reference-transaction"] {
@@ -1669,15 +1666,11 @@ mod tests {
     /// A program that appends its arguments to `marker`, then runs `then` (`exec cat` passes a
     /// filter's input through unchanged, so a git that runs it still answers).
     fn marker_program(dir: &Path, marker: &Path, then: &str) -> String {
-        use std::os::unix::fs::PermissionsExt;
-
         let path = dir.join("program.sh");
-        fs::write(
+        install(
             &path,
-            format!("#!/bin/sh\necho \"$*\" >> '{}'\n{then}\n", marker.display()),
-        )
-        .unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            &format!("#!/bin/sh\necho \"$*\" >> '{}'\n{then}\n", marker.display()),
+        );
         path.to_str().unwrap().to_owned()
     }
 
