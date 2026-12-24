@@ -64,6 +64,11 @@ pub(super) fn forget(
 }
 
 impl Engine<'_> {
+    /// Whether a conditional pass of the card still waits for its one fix.
+    pub(in crate::manager) fn fix_waits(&self, c: &Card) -> Result<bool> {
+        Ok(read::kv_get(self.conn, &key(c, MARK))?.is_some_and(|mark| mark.is_object()))
+    }
+
     /// The mark of the conditional pass that `a` is the one fix of: the first attempt after it
     /// that had a result or counted. One that a limit or an outage ended did not use it up.
     pub(super) fn conditional_fix(&self, c: &Card, a: &AttemptRow) -> Result<Option<Value>> {

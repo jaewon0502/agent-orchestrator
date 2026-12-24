@@ -555,6 +555,15 @@ impl Engine<'_> {
         if !mark.claims.is_null() {
             h.claims(&mark.claims);
         }
+        // An attempt that a limit or an outage ended did not use up the one fix of a
+        // conditional pass: the next one starts from the same tree and needs the same list.
+        if !mark.counts_as_failure && mark.result_tree.is_none() && self.fix_waits(card)? {
+            for name in ["fix_list", "last_verdict"] {
+                if let Some(kept) = prev.get(name).filter(|kept| !kept.is_null()) {
+                    h.data[name] = kept.clone();
+                }
+            }
+        }
         if recovered {
             if mark.result_tree.is_none() {
                 h.data["head_sha"] = Value::Null;

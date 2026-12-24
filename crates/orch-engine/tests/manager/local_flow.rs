@@ -865,6 +865,44 @@ fn a_conditional_pass_gets_one_fix_that_is_judged_on_what_it_changed() {
     assert!(work::open_strikes(&f.conn, "L1").unwrap().is_empty());
 }
 
+/// An outage does not use the one fix up: the next worker starts from the judged tree too, and
+/// has the numbered findings.
+#[test]
+fn a_fix_an_outage_ended_is_made_again_from_the_same_list() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = Registered::new();
+    let mut judge = Answers::new(&[CONDITIONAL, (VerdictValue::Pass, &[])]);
+    assert_eq!(f.dispatch().unwrap(), Turn::Checking);
+    assert_eq!(finish(&f, &python, CARD, &mut judge).unwrap(), Turn::Retry);
+    let handoff = || {
+        read::kv_get(&f.conn, &format!("card:{CARD}:handoff"))
+            .unwrap()
+            .unwrap()
+    };
+    let told = handoff();
+    assert_eq!(
+        f.run(WRITER, Action::Retry, &mut available).unwrap(),
+        Turn::Retry
+    );
+    assert_eq!(handoff()["attempt"], 2);
+    for name in ["fix_list", "last_verdict"] {
+        assert_eq!(handoff()[name], told[name], "{name}");
+    }
+    let mut conn = Connection::open(f.paths.db()).unwrap();
+    orch_store::write(&mut conn, |tx| {
+        work::save_card_retry(tx, CARD, &work::CardRetry::default(), Fixed.now())
+    })
+    .unwrap();
+
+    let fix = Action::Fix("notes.txt", "draft\n", "draft by Kim\n");
+    assert_eq!(f.run(WRITER, fix, &mut available).unwrap(), Turn::Checking);
+    assert_eq!(finish(&f, &python, CARD, &mut judge).unwrap(), Turn::Merged);
+    assert_eq!(judge.fixes[1].as_ref().unwrap().list.len(), 1);
+    assert!(work::open_strikes(&f.conn, "L1").unwrap().is_empty());
+}
+
 #[test]
 fn a_fix_that_does_not_settle_the_findings_counts_once() {
     let Some(python) = pytest::python() else {
