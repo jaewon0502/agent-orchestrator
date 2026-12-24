@@ -2087,7 +2087,7 @@ start ──▶ detecting ──▶ confirm ──[Enter]──▶ starting ─�
 | 대상 | 방법(무료) | 결과 | 확인 화면 표시 |
 |---|---|---|---|
 | 코딩 CLI | PATH에서 `claude`, `agy`, `codex`, `gemini`, `opencode`를 찾아 `--version`(3초 제한) | 경로, 버전, 시험한 범위인지, 어댑터 유무 | "Claude Code 2.1.x · 바로 씀", "Gemini CLI · 감지됨, 아직 지원 안 함" |
-| 로그인·자격증명(`U46`) | `claude`: 사람의 평소 로그인 상태(`claude auth status`, 값은 읽지 않음), 환경 변수 API 키 유무. `agy`: v4와 같은 `agy usage`를 orch 전용 로그인 홈에서. 무료 확인법이 없는 CLI는 '모름' | `LoginState` | "로그인 필요 [l]" |
+| 로그인·자격증명(`U46`) | `claude`: 사람의 평소 로그인 상태(`claude auth status`, 로그인이 있는지만 읽음), 환경 변수 API 키 유무. `agy`: v4와 같은 `agy usage`를 orch 전용 로그인 홈에서. 무료 확인법이 없는 CLI는 '모름' | `LoginState` | "로그인 필요 [l]" |
 | Docker | `docker info`(3초) | 설치, 실행 중, 메모리 | 정보만. 검사는 늘 로컬이고 Docker는 대회용 채점을 고를 때만 쓴다(§24.1) |
 | git | `git --version` | 하한 충족 | 막는 문제면 해결 안내 |
 | 플랫폼 | OS, 아키텍처, Apple Silicon(MPS), `nvidia-smi` 유무(CUDA) | `PlatformInfo` | 배지 재료 |

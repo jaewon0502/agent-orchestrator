@@ -229,6 +229,18 @@ fn main() {
                     fs::write(home.join("config.toml"), "# changed after output").unwrap();
                     return;
                 }
+                "signed-out" | "broken" => {
+                    eprintln!("WARNING: something else");
+                    eprintln!(
+                        "{}",
+                        if change == "broken" {
+                            "Error loading configuration"
+                        } else {
+                            "Not logged in"
+                        }
+                    );
+                    exit(1);
+                }
                 "reject-after-change" | "hang-after-change" => {
                     fs::write(home.join("config.toml"), "# changed during login").unwrap();
                     if change == "hang-after-change" {

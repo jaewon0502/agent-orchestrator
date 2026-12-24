@@ -711,6 +711,20 @@ fn login_requires_consistent_route_evidence_from_both_streams() {
     assert!(!f.login.join("worker-ran").exists());
 }
 
+/// DESIGN.md §6.3: a check that fails for another reason does not say that the login is gone.
+#[test]
+fn a_failed_login_probe_means_no_login_only_when_it_says_so() {
+    let f = Fixture::new();
+    let change = f.login.join("probe-change");
+    for (probe, reason) in [
+        ("signed-out", Failure::LoginRequired),
+        ("broken", Failure::Transient),
+    ] {
+        fs::write(&change, probe).unwrap();
+        assert_eq!(f.spec().check_login(TIME), Err(reason), "{probe}");
+    }
+}
+
 #[test]
 fn login_never_discards_conflicting_evidence_before_a_long_stderr_tail() {
     let f = Fixture::new();

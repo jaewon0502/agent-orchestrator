@@ -413,10 +413,18 @@ fn login(launch: &Prepared<'_>, until: Instant, cancel: &Cancel) -> Result<(), F
         && streams.contains(&expected)
         && streams.iter().all(|s| s.is_empty() || *s == expected)
     {
-        Ok(())
-    } else {
-        Err(Failure::LoginRequired)
+        return Ok(());
     }
+    // The probe also ends with an error for trouble that says nothing of the login.
+    let signed_out = streams
+        .iter()
+        .flat_map(|s| s.split(|b| *b == b'\n'))
+        .any(|line| line.trim_ascii() == b"Not logged in");
+    Err(if status.success() || signed_out {
+        Failure::LoginRequired
+    } else {
+        Failure::Transient
+    })
 }
 
 const OUTPUT_LIMIT: usize = 64 * 1024;
