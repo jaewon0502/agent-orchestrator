@@ -530,7 +530,8 @@ fn red(
     builds: &[&Card],
 ) -> Checked<()> {
     let spec = &job.card.spec;
-    let base = job.red_base_tree.unwrap_or(job.base_tree);
+    let undone = job.red_base_tree;
+    let base = undone.filter(|_| spec.end_to_end).unwrap_or(job.base_tree);
     let tree = job.git.overlay(base, job.tree, &spec.owns_paths)?;
     if tree == base || spec.owns_paths.is_empty() {
         return Err(failed(RED, "the test card did not change its own tests", 1));
@@ -538,12 +539,19 @@ fn red(
     if spec.done_criteria.is_empty() {
         return Err(failed(RED, "the test card has no red check", 1));
     }
-    let runs = spec
-        .done_criteria
-        .iter()
-        .map(|c| execute(local, job.git, &tree, c, RED, false))
-        .collect::<Checked<Vec<_>>>()?;
-    check_red(&spec.done_criteria, &runs, job.required_test_ids)?;
+    let run_on = |tree: &str| {
+        spec.done_criteria
+            .iter()
+            .map(|c| execute(local, job.git, tree, c, RED, false))
+            .collect::<Checked<Vec<_>>>()
+    };
+    let runs = run_on(&tree)?;
+    let delivered = check_red(&spec.done_criteria, &runs, job.required_test_ids, || {
+        let Some(undone) = undone.filter(|_| !spec.end_to_end) else {
+            return Ok(None);
+        };
+        run_on(&job.git.overlay(undone, job.tree, &spec.owns_paths)?).map(Some)
+    })?;
 
     let changes = job.git.changes::<&str>(base, &tree, &[])?;
     if builds.iter().any(|b| b.state != CardState::Cancelled) {
@@ -560,7 +568,12 @@ fn red(
         placement(&runs, &written, own, builds, |path| {
             entries.contains_key(OsStr::new(path))
         })?;
-        previews(local, job, builds, &runs, &written)?;
+        let red = Red {
+            runs: &runs,
+            written: &written,
+            delivered: &delivered,
+        };
+        previews(local, job, builds, &red)?;
     }
 
     if let Some(full) = full_test {
@@ -624,27 +637,71 @@ fn check_removed(
     Ok(())
 }
 
-fn check_red(criteria: &[DoneCriterion], runs: &[Run], required: &[String]) -> Checked<()> {
-    let mut failures = 0;
+/// Every required test must fail in its body before the work.
+///
+/// Builds of the goal that merged before this card started may have delivered what some of
+/// its tests ask for. Such a test is still a real one when it fails with those builds undone
+/// (`without_builds`, run only then), as long as another test is red now: with none, nothing
+/// is left to build. Returns the tests let through this way.
+fn check_red(
+    criteria: &[DoneCriterion],
+    runs: &[Run],
+    required: &[String],
+    without_builds: impl FnOnce() -> Checked<Option<Vec<Run>>>,
+) -> Checked<HashSet<String>> {
+    let mut reasons = Vec::new();
     let mut said = Spoken::default();
+    let mut asked = HashSet::new();
     for ((criterion, run), mut ids) in criteria.iter().zip(runs).zip(assign(required, runs)) {
         if ids.is_empty() {
             ids.extend(run.report.cases.iter().map(|c| c.id.clone()));
         }
-        let reasons = criteria::red_check(criterion, Some(&run.report), &ids).reasons;
-        failures += reasons.len();
-        said.add(&reasons, &run.report);
+        let found = criteria::red_check(criterion, Some(&run.report), &ids).reasons;
+        said.add(&found, &run.report);
+        reasons.extend(found);
+        asked.extend(
+            ids.iter()
+                .flat_map(|id| criteria::match_test_ids(id, &run.report))
+                .map(|c| c.id.clone()),
+        );
     }
-    if failures == 0 {
-        Ok(())
-    } else {
-        Err(failed_tests(
-            RED,
-            "required tests did not fail in their test bodies",
-            failures,
-            said.tests(required),
-        ))
+    if reasons.is_empty() {
+        return Ok(HashSet::new());
     }
+    let mut passing = HashSet::new();
+    let only_passing = reasons.iter().all(|r| match r {
+        Reason::Vacuous { ids } => {
+            passing.extend(ids.iter().cloned());
+            true
+        }
+        _ => false,
+    });
+    if only_passing && passing.len() < asked.len() {
+        let undone = match without_builds() {
+            // A run that says nothing there leaves the first answer as it is.
+            Err(Stop::Report(Report {
+                result: CheckResult::Fail(_),
+                ..
+            })) => None,
+            other => other?,
+        };
+        let red = |id: &String| {
+            undone
+                .iter()
+                .flatten()
+                .flat_map(|r| &r.report.cases)
+                .any(|c| c.id == *id && c.status == CaseStatus::Failed && !c.xpass_strict)
+        };
+        if passing.iter().all(red) {
+            return Ok(passing);
+        }
+    }
+    Err(failed_tests(
+        RED,
+        "required tests did not fail in their test bodies",
+        reasons.len(),
+        said.tests(required),
+    ))
 }
 
 fn placement(
@@ -722,13 +779,16 @@ fn placement(
 // with only the files that build would carry. Pending previews are never
 // credited as a red pass. An issue with the build's own criteria is not
 // a reason to give the test worker a strike.
-fn previews(
-    local: &Local,
-    job: &Check<'_>,
-    builds: &[&Card],
-    red_runs: &[Run],
-    written: &HashSet<String>,
-) -> Checked<()> {
+/// What the red check of a test card found.
+struct Red<'a> {
+    runs: &'a [Run],
+    /// The files the card wrote.
+    written: &'a HashSet<String>,
+    /// Tests that pass now because an earlier build of the goal delivered what they ask for.
+    delivered: &'a HashSet<String>,
+}
+
+fn previews(local: &Local, job: &Check<'_>, builds: &[&Card], red: &Red<'_>) -> Checked<()> {
     let cards: Vec<Card> = builds.iter().map(|b| (*b).clone()).collect();
     let paths = rules::test_card_paths(job.card, &cards);
     let git = job.git;
@@ -782,9 +842,8 @@ fn previews(
         preview_results(
             &preview,
             criteria,
-            red_runs,
+            red,
             &tests.test_ids,
-            written,
             &pin.paths,
             &build.spec.owns_paths,
         )?;
@@ -817,9 +876,8 @@ fn build_can_supply(module: &str, test: &str, owns: &[String]) -> bool {
 fn preview_results(
     preview: &[Run],
     criteria: &[DoneCriterion],
-    red_runs: &[Run],
+    red: &Red<'_>,
     listed: &[String],
-    written: &HashSet<String>,
     paths: &[String],
     owns: &[String],
 ) -> Checked<()> {
@@ -831,8 +889,8 @@ fn preview_results(
             .flat_map(|r| criteria::match_test_ids(id, &r.report))
         {
             found = true;
-            if written.contains(file(&case.id))
-                && (case.status == CaseStatus::Passed
+            if red.written.contains(file(&case.id))
+                && ((case.status == CaseStatus::Passed && !red.delivered.contains(&case.id))
                     || case.xpass_strict
                     || (matches!(case.status, CaseStatus::Skipped | CaseStatus::Error)
                         && junit::import_error(&case.message).is_none()))
@@ -848,7 +906,8 @@ fn preview_results(
             // The build may need another dependency or a revised command.
             return Err(undecided("a build card does not collect a listed test"));
         }
-        for case in red_runs
+        for case in red
+            .runs
             .iter()
             .flat_map(|r| criteria::match_test_ids(id, &r.report))
         {
@@ -875,10 +934,10 @@ fn preview_results(
         .flat_map(|r| &r.report.cases)
         .map(|c| file(&c.id))
         .collect();
-    for case in red_runs.iter().flat_map(|r| &r.report.cases) {
+    for case in red.runs.iter().flat_map(|r| &r.report.cases) {
         let f = file(&case.id);
         if matches!(case.status, CaseStatus::Failed | CaseStatus::Error)
-            && written.contains(f)
+            && red.written.contains(f)
             && protected::matches_any(f, paths, false)
             && !listed_files.contains(f)
             && !seen.contains(f)
@@ -1001,14 +1060,77 @@ mod tests {
             sample(&[("test_one", Failed)]),
             sample(&[("test_other", Failed)]),
         ];
-        assert!(check_red(&cs, &runs, &required).is_ok());
+        assert!(check_red(&cs, &runs, &required, || Ok(None)).is_ok());
         for status in [Passed, Skipped, Error] {
             runs[1] = sample(&[("test_other", status)]);
-            assert!(task_failure(check_red(&cs, &runs, &required), RED));
+            assert!(task_failure(
+                check_red(&cs, &runs, &required, || Ok(None)),
+                RED
+            ));
         }
         runs[1] = sample(&[("test_other", Failed)]);
         runs[1].report.cases[0].xpass_strict = true;
-        assert!(task_failure(check_red(&cs, &runs, &required), RED));
+        assert!(task_failure(
+            check_red(&cs, &runs, &required, || Ok(None)),
+            RED
+        ));
+    }
+
+    #[test]
+    fn a_test_an_earlier_build_already_satisfies_counts_when_it_is_red_without_that_build() {
+        let cs = [criterion(2)];
+        let required = ["test_old".into(), "test_new".into()];
+        let runs = [sample(&[("test_old", Passed), ("test_new", Failed)])];
+        let undone = |status| {
+            move || {
+                Ok(Some(vec![sample(&[
+                    ("test_old", status),
+                    ("test_new", Failed),
+                ])]))
+            }
+        };
+        assert_eq!(
+            check_red(&cs, &runs, &required, undone(Failed)).ok(),
+            Some(HashSet::from(["test_old".to_owned()]))
+        );
+        // It asserts nothing, does not run there, or no build of the goal came before it.
+        for status in [Passed, Skipped, Error] {
+            assert!(task_failure(
+                check_red(&cs, &runs, &required, undone(status)),
+                RED
+            ));
+        }
+        assert!(task_failure(
+            check_red(&cs, &runs, &required, || Ok(None)),
+            RED
+        ));
+        let silent = || {
+            Err(failed(
+                RED,
+                "test command returned no trustworthy result",
+                1,
+            ))
+        };
+        assert!(matches!(
+            check_red(&cs, &runs, &required, silent),
+            Err(Stop::Report(Report { result: CheckResult::Fail(why), .. }))
+                if why == "required tests did not fail in their test bodies"
+        ));
+        assert!(matches!(
+            check_red(&cs, &runs, &required, || Err(infra(RED))),
+            Err(Stop::Report(Report {
+                result: CheckResult::Infra(_),
+                ..
+            }))
+        ));
+        // With no red test left there is nothing to build, and another fault is not excused.
+        for (old, new) in [(Passed, Passed), (Passed, Error), (Passed, Skipped)] {
+            let runs = [sample(&[("test_old", old), ("test_new", new)])];
+            assert!(task_failure(
+                check_red(&cs, &runs, &required, undone(Failed)),
+                RED
+            ));
+        }
     }
 
     fn dependent(id: &str, path: &str, test: &str, state: CardState) -> Card {
@@ -1125,9 +1247,12 @@ mod tests {
             preview_results(
                 std::slice::from_ref(&run),
                 &[criterion(1)],
-                std::slice::from_ref(&run),
+                &Red {
+                    runs: std::slice::from_ref(&run),
+                    written: &HashSet::from(["test_a.py".into()]),
+                    delivered: &HashSet::new(),
+                },
                 &["test_one".into()],
-                &HashSet::from(["test_a.py".into()]),
                 &["test_a.py".into()],
                 &[owns.into()],
             )
@@ -1144,9 +1269,12 @@ mod tests {
             preview_results(
                 &[sample(cases)],
                 &[criterion(1)],
-                &red,
+                &Red {
+                    runs: &red,
+                    written: &written,
+                    delivered: &HashSet::new(),
+                },
                 &["test_one".into()],
-                &written,
                 &["test_a.py".into()],
                 &[],
             )
@@ -1157,6 +1285,31 @@ mod tests {
             preview(&[("test_a.py::test_one", Passed)]),
             RED
         ));
+    }
+
+    #[test]
+    fn a_preview_accepts_only_the_passing_tests_an_earlier_build_delivered() {
+        let red = [sample(&[
+            ("test_a.py::test_old", Passed),
+            ("test_a.py::test_new", Failed),
+        ])];
+        let preview = |delivered: &[&str]| {
+            preview_results(
+                &red,
+                &[criterion(2)],
+                &Red {
+                    runs: &red,
+                    written: &HashSet::from(["test_a.py".to_string()]),
+                    delivered: &delivered.iter().map(|id| (*id).to_owned()).collect(),
+                },
+                &["test_old".into(), "test_new".into()],
+                &["test_a.py".into()],
+                &[],
+            )
+        };
+        assert!(preview(&["test_a.py::test_old"]).is_ok());
+        assert!(task_failure(preview(&["test_a.py::test_new"]), RED));
+        assert!(task_failure(preview(&[]), RED));
     }
 
     #[test]

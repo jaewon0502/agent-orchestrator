@@ -1888,7 +1888,8 @@ fn has_any_revert(conn: &Connection, merge_id: &str) -> Result<bool, StoreError>
     Ok(rows.next()?.is_some())
 }
 
-fn has_merged_revert(conn: &Connection, merge_id: &str) -> Result<bool, StoreError> {
+/// Whether an undo of `merge_id` is on main.
+pub(crate) fn has_merged_revert(conn: &Connection, merge_id: &str) -> Result<bool, StoreError> {
     let mut stmt =
         conn.prepare("SELECT 1 FROM merges WHERE revert_of = ?1 AND status = 'merged' LIMIT 1")?;
     let mut rows = stmt.query([merge_id])?;
