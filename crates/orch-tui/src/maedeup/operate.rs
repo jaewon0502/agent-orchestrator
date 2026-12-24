@@ -60,7 +60,7 @@ use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
     hash::{BuildHasher, RandomState},
-    io,
+    io, mem,
     ops::Range,
     path::{Path, PathBuf},
     sync::{
@@ -202,6 +202,8 @@ struct Fetch {
     answer: Option<Result<Found, ()>>,
     /// The connection the answer came from is gone.
     again: bool,
+    /// The newest answer came too late, so `answer` is the one before it.
+    late: bool,
 }
 
 struct Sent {
@@ -866,14 +868,18 @@ impl Operate {
         });
         let mut fetch = match old {
             Some(old) if fresh => old,
-            old => Fetch {
-                reply: Reply::start(watch, &want),
-                want,
-                base,
-                // The last answer stays readable, but nothing is sent until the next one.
-                answer: old.filter(|_| same).and_then(|f| f.answer),
-                again: false,
-            },
+            old => {
+                let old = old.filter(|_| same);
+                Fetch {
+                    reply: Reply::start(watch, &want),
+                    want,
+                    base,
+                    late: old.as_ref().is_some_and(|f| f.late),
+                    // The last answer stays readable, but nothing is sent until the next one.
+                    answer: old.and_then(|f| f.answer),
+                    again: false,
+                }
+            }
         };
         let got = match fetch.reply.as_ref().and_then(Reply::poll) {
             None => None,
@@ -883,12 +889,25 @@ impl Operate {
                 fetch.again = true;
                 None
             }
+            // It says nothing about the content, so the text typed about it stays too.
+            Some(Err(LinkError::Late)) if matches!(fetch.answer, Some(Ok(_))) => {
+                fetch.reply = None;
+                fetch.late = true;
+                self.notice.take_if(|n| n.text == T::Loading);
+                if self.notice.is_none() {
+                    self.tell(T::LoadFailed);
+                }
+                None
+            }
             Some(Err(_)) => Some(Err(())),
         };
         let mut changed = false;
         let mut name = None;
         if let Some(answer) = got {
             fetch.reply = None;
+            let late = mem::take(&mut fetch.late);
+            self.notice
+                .take_if(|n| n.text == T::Loading || late && n.text == T::LoadFailed);
             changed = fetch.answer.as_ref() != Some(&answer);
             self.fetch = Some(fetch);
             if changed {
@@ -1742,6 +1761,9 @@ impl Operate {
             self.absorb(latest, now);
             self.tell(T::NoRights);
             return false;
+        }
+        if let Some(fetch) = self.fetch.as_mut().filter(|f| f.late) {
+            fetch.again = true;
         }
         if self.looking() {
             self.tell(T::Loading);

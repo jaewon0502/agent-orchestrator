@@ -18,7 +18,10 @@ use orch_tui::{
 use ratatui::{Terminal, backend::TestBackend};
 use serde_json::{Value, json};
 use std::{
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -28,9 +31,18 @@ const LIMIT: Duration = Duration::from_secs(20);
 /// The engine's diagnosis from now on, once a test has replaced the scenario's.
 type Report = Arc<Mutex<Option<Value>>>;
 
+/// How the engine takes a question for the diagnosis.
+#[derive(Default)]
+struct Asked {
+    /// The answer comes later than the client waits.
+    late: AtomicBool,
+    times: AtomicUsize,
+}
+
 struct Client {
     mock: Arc<Mutex<MockEngine>>,
     report: Report,
+    asked: Arc<Asked>,
 }
 
 impl Client {
@@ -53,6 +65,12 @@ impl EngineClient for Client {
         self.mock()?.act(request)
     }
     fn query(&mut self, name: &str, args: &Value) -> Result<Value, ClientError> {
+        if name == "diagnosis" {
+            self.asked.times.fetch_add(1, SeqCst);
+            if self.asked.late.load(SeqCst) {
+                return Err(ClientError::Offline("timed out".into()));
+            }
+        }
         let answer = self.mock()?.query(name, args)?;
         let report = self.report.lock().unwrap().clone();
         Ok(report.filter(|_| name == "diagnosis").unwrap_or(answer))
@@ -63,6 +81,7 @@ struct Rig {
     screen: Operate,
     mock: Arc<Mutex<MockEngine>>,
     report: Report,
+    asked: Arc<Asked>,
     now: Instant,
     size: (u16, u16),
 }
@@ -78,13 +97,15 @@ impl Rig {
         mock.advance(seconds).unwrap();
         let mock = Arc::new(Mutex::new(mock));
         let report = Report::default();
-        let shared = (Arc::clone(&mock), Arc::clone(&report));
+        let asked = Arc::<Asked>::default();
+        let shared = (Arc::clone(&mock), Arc::clone(&report), Arc::clone(&asked));
         let now = Instant::now();
         let screen = Operate::new(
             move || {
                 let client = Client {
                     mock: Arc::clone(&shared.0),
                     report: Arc::clone(&shared.1),
+                    asked: Arc::clone(&shared.2),
                 };
                 let mut link =
                     EngineLink::new(client).with_access(|_| LinkAccess::Operate { leased: false });
@@ -97,6 +118,7 @@ impl Rig {
             screen,
             mock,
             report,
+            asked,
             now,
             size: (200, 80),
         };
@@ -306,6 +328,42 @@ fn a_typed_hint_stays_when_the_ai_answers_or_fails() {
         };
         assert_eq!((card_id.as_str(), hint.as_str()), ("C00012", TYPED));
     }
+}
+
+/// A diagnosis that comes too late says nothing about the hold, so the text stays. It goes out
+/// only once the engine has answered again.
+#[test]
+fn a_typed_hint_stays_when_the_diagnosis_comes_too_late() {
+    let (data, report) = asked(|event| vec![told(event, "answered")]);
+    let mut r = typing(&data);
+    let requests = r.sent().len();
+    let times = r.asked.times.load(SeqCst);
+    r.asked.late.store(true, SeqCst);
+    r.news(&report);
+    r.until_shown(ko(T::LoadFailed));
+    for _ in 0..5 {
+        r.settle();
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(r.draw().contains(TYPED), "{}", r.draw());
+    assert_eq!(r.asked.times.load(SeqCst), times + 1);
+
+    r.enter();
+    assert_eq!(r.screen.notice(), Some(T::Loading));
+    r.until_shown(ko(T::LoadFailed));
+    assert_eq!(r.asked.times.load(SeqCst), times + 2);
+
+    r.asked.late.store(false, SeqCst);
+    r.settle();
+    r.enter();
+    r.until_shown(ko(T::AiHint));
+    assert_eq!(r.screen.notice(), None);
+    assert!(r.draw().contains(TYPED), "{}", r.draw());
+    assert_eq!(r.sent().len(), requests);
+    r.settle();
+    r.enter();
+    r.until_shown(ko(T::HumanOnly));
+    assert_eq!(r.sent().len(), requests + 1);
 }
 
 /// The answer about another hold of the goal is news to its own page alone.

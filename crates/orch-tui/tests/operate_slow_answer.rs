@@ -261,8 +261,10 @@ fn a_late_lookup_is_shown_as_failed_and_asked_again_only_by_the_person() {
     assert!(r.none_sent());
 
     r.enter();
+    assert_eq!(r.screen.notice(), Some(T::Loading));
     r.until("the second try", |r| folder_lookups(r) == 2);
-    r.until_shown(ko(T::LoadFailed));
+    r.until("its end", |r| r.screen.notice().is_none());
+    assert!(r.draw().contains(ko(T::LoadFailed)));
     r.settle();
     assert_eq!(folder_lookups(&r), 2);
     assert!(r.none_sent());
@@ -270,6 +272,7 @@ fn a_late_lookup_is_shown_as_failed_and_asked_again_only_by_the_person() {
     *r.wire.slow.lock().unwrap() = None;
     r.enter();
     r.until_shown(ko(T::FolderGit));
+    assert_eq!(r.screen.notice(), None);
     r.settle();
     r.enter();
     r.until("the goal", |r| writes(r) == 1);
