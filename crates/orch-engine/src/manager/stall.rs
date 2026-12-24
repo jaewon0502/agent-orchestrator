@@ -7,6 +7,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use orch_contract::{StallClass, StallCode, StallReason};
 use orch_store::read::{self, CardFilter, CardRow, StopRow};
 use orch_store::routes::Unavailable;
 use orch_store::{Connection, StoreError, work};
@@ -167,6 +168,69 @@ impl Stall {
 }
 
 impl Stall {
+    /// [`Self::code`] as `CardRow.stall` has it (DESIGN.md §27.3). `None` for a card that a
+    /// worker is on or whose turn is next.
+    #[must_use]
+    pub fn reason(&self) -> Option<StallReason> {
+        let other = |word: &str| StallCode::Other(word.to_owned());
+        let reason = match self {
+            Self::Running | Self::Next => return None,
+            Self::Held(kind) => match kind {
+                HoldKind::Strikes => StallCode::HeldStrikes,
+                HoldKind::Infra => StallCode::HeldInfra,
+                HoldKind::Overlap => StallCode::HeldOverlap,
+                HoldKind::HumanUndo => StallCode::HeldHumanUndo,
+                HoldKind::OneWay => StallCode::HeldOneWay,
+                HoldKind::Blocked => StallCode::HeldBlocked,
+                _ => StallCode::HeldCardProblem,
+            },
+            Self::DependencySkipped(_) => StallCode::DependencySkipped,
+            Self::Stopped => StallCode::Stopped,
+            Self::Paused => StallCode::Paused,
+            Self::LeaseLost => StallCode::LeaseLost,
+            Self::GoalNotActive => StallCode::GoalNotActive,
+            Self::Retry { .. } => StallCode::RetryAt,
+            Self::Dependency(_) => StallCode::Dependency,
+            Self::AwaitsBuild(Some(_)) => StallCode::AwaitsBuild,
+            Self::AwaitsBuild(None) => StallCode::NoBuild,
+            Self::LineageHeld => StallCode::LineageHeld,
+            Self::Behind(_) => StallCode::Behind,
+            Self::NoRoute => StallCode::NoRoute,
+            Self::NoCrossVerifier => StallCode::NoCrossVerifier,
+            Self::MergeQueueFull => StallCode::MergeQueueFull,
+            Self::WorkerLimit => StallCode::WorkerLimit,
+            Self::UndoChecks => other(UNDO_CHECKS),
+            Self::WaitingEnv => StallCode::WaitingEnv,
+            Self::Dispatch(why) => match why.as_str() {
+                "environment_check_failed" => StallCode::EnvironmentCheckFailed,
+                BASELINE_UNUSABLE => StallCode::BaselineUnusable,
+                "worker_unavailable" => StallCode::WorkerUnavailable,
+                "admission" => StallCode::Admission,
+                "merge_queue_stopped" => StallCode::MergeQueueStopped,
+                crate::control::REPOSITORY_CHANGED_REASON => StallCode::RepoChanged,
+                why => other(why),
+            },
+            Self::Unreadable => StallCode::Unreadable,
+        };
+        let blocked_by = match self {
+            Self::DependencySkipped(id)
+            | Self::Dependency(id)
+            | Self::AwaitsBuild(Some(id))
+            | Self::Behind(id) => Some(id.clone()),
+            _ => None,
+        };
+        // Its own words name what the contract has none for: an undo's checks, or the machine.
+        let class = reason.class().unwrap_or(match self {
+            Self::UndoChecks => StallClass::Order,
+            _ => StallClass::Environment,
+        });
+        Some(StallReason {
+            class,
+            reason,
+            blocked_by,
+        })
+    }
+
     /// Whether the manager takes the card on without a person, now or later. One that waits
     /// for another card does not count: that other card does if it goes on. `limit_ends`:
     /// an account's limit that is used up now has a reset ahead.

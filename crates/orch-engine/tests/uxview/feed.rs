@@ -860,6 +860,67 @@ fn a_card_in_review_says_how_far_it_is() {
     assert_eq!(line("running", None).1, MessageKey::StageMergeConflict);
 }
 
+/// §27.3: a card says why it stands and when it goes on in the contract's own words, and a held
+/// one what the manager wrote down.
+#[test]
+fn a_card_that_stands_says_why_in_the_words_of_the_contract() {
+    let db = db();
+    db.goal("G00001", "active", "Goal");
+    for (id, state, hold) in [
+        ("C00001", "ready", None),
+        ("C00002", "waiting", None),
+        ("C00003", "held", Some("strikes")),
+        ("C00004", "held", Some("human_undo")),
+    ] {
+        db.card(id, "G00001", state, hold, 50.0);
+        let mut chore = CardSpec::new(id, CardKind::Chore, "t", "g");
+        if id == "C00002" {
+            chore.depends_on = vec!["C00001".to_owned()];
+        }
+        spec(&db, id, &chore);
+    }
+    let until = NOW + 40.0;
+    db.conn
+        .execute(
+            "INSERT INTO card_retry (card_id, not_before, judge_excluded, blocked_vendors, \
+             updated_at) VALUES ('C00001', ?, '{}', '[]', 50.0)",
+            [until],
+        )
+        .expect("retry");
+    let long = format!("three failures: {}", "x".repeat(400));
+    db.conn
+        .execute(
+            "UPDATE cards SET hold_reason = ? WHERE id = 'C00003'",
+            [&long],
+        )
+        .expect("reason");
+    set(
+        &db,
+        "UPDATE cards SET hold_reason = 'human_undo' WHERE id = 'C00004'",
+    );
+    let feed = start(&db);
+    let cards = &feed.snapshot().cards;
+    let why = |n: usize| {
+        let stall = cards[n].stall.clone().expect("a reason");
+        (stall.reason, stall.class, stall.blocked_by)
+    };
+    use orch_contract::{StallClass, StallCode};
+    assert_eq!(why(0), (StallCode::RetryAt, StallClass::Environment, None));
+    assert_eq!(cards[0].retry_at, Some(until));
+    let first = Some("C00001".to_owned());
+    assert_eq!(why(1), (StallCode::Dependency, StallClass::Order, first));
+    assert_eq!(
+        why(2),
+        (StallCode::HeldStrikes, StallClass::Implementation, None)
+    );
+    let told = cards[2].hold_reason.clone().expect("the reason");
+    assert_eq!((told.text.as_str(), told.truncated), (&long[..300], true));
+    assert_eq!(told.origin, TextOrigin::Worker);
+    assert_eq!(why(3).0, StallCode::HeldHumanUndo);
+    assert_eq!(cards[3].hold_reason, None, "its kind says all there is");
+    assert_eq!(cards[1].retry_at, None);
+}
+
 /// §26.13: what is left of a goal and of its cards comes from what they took before, and moves
 /// on once a minute, not with every write.
 #[test]

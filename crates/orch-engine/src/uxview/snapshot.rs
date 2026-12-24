@@ -28,9 +28,12 @@ use crate::control::PAUSE_KV_KEY;
 use crate::estimate;
 use crate::hold_actions::workspace_refusal;
 use crate::human::wire::MAX_MESSAGE_BYTES;
+use crate::manager::codec::enum_text;
 use crate::manager::previews;
 use crate::manager::stall::{self, Stall, Stalled};
 use crate::model::{GoalState, parse_kind};
+use crate::pystr::py_prefix;
+use crate::redact::redact;
 
 /// §27.1: a snapshot holds every unfinished card and the most recently merged ones.
 pub const RECENT_MERGED: usize = 20;
@@ -927,6 +930,10 @@ pub fn explained(
         let Some(stalled) = stalls.get(&card.card_id) else {
             continue;
         };
+        card.stall = stalled.why.reason();
+        if let Stall::Retry { until } = stalled.why {
+            card.retry_at = Some(until);
+        }
         let works = matches!(
             card.state,
             CardState::Running
@@ -1038,6 +1045,11 @@ fn card_row(
         strikes: lineage.map_or(0, |l| l.strikes),
         since: row.updated_at,
     });
+    // An undo leaves only the word of its kind, which `hold` says.
+    let hold_reason = row.hold_reason.as_deref().filter(|why| {
+        hold.as_ref()
+            .is_some_and(|hold| *why != enum_text(&hold.hold_kind))
+    });
     CardRow {
         card_id: row.id.clone(),
         goal_id: row.goal_id.clone(),
@@ -1058,13 +1070,22 @@ fn card_row(
         place: attempt.map(|a| a.host_id.clone()),
         elapsed_s: attempt.map(|a| elapsed(now, a.started_at)),
         hold,
-        hold_reason: None,
+        hold_reason: hold_reason.map(held_for),
         retry_at: None,
         stall: None,
         eta: None,
         size_raised: None,
         cause_ask: None,
     }
+}
+
+/// `CardRow.hold_reason` of what the store has.
+fn held_for(why: &str) -> DisplayText {
+    let why = redact(why);
+    let cut = py_prefix(&why, CardRow::HOLD_REASON_MAX_CHARS);
+    let mut shown = DisplayText::new(cut, TextOrigin::Worker);
+    shown.truncated = cut.len() < why.len();
+    shown
 }
 
 /// Whole seconds from `since` to `now`, never below zero.
@@ -1224,6 +1245,7 @@ fn collect_display_texts(snap: &mut Snapshot) -> Vec<&mut DisplayText> {
     for c in &mut snap.cards {
         out.push(&mut c.title);
         out.push(&mut c.lineage_name);
+        out.extend(&mut c.hold_reason);
         if let Some(stage) = c.activity.as_mut().and_then(|line| line.stage.as_mut()) {
             collect_message_texts(stage, &mut out);
         }
