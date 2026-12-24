@@ -56,14 +56,15 @@ use self::accepted::{Job, Task};
 use super::confirm::{Admit, Ask, ConfirmGate, request_hash};
 use super::server::{EventSource, Handler, PeerContext};
 use super::wire::{ErrorCode, WireError};
+use crate::clean::clean_text;
 use crate::diff::{DiffError, diff_view, valid_relative_path};
 use crate::feedback::{SubmitOutcome, submit_feedback};
 use crate::gitops::{Canonical, CollectOpts, Git, GitOptions, WIP_PREFIX, check_attempt_id};
 use crate::hold_actions::{
     EnableOutcome, HoldActionError, HoldActionOutcome, MAX_CARD_JSON_BYTES, MAX_HINT_CHARS,
     WorkspaceSource, accept_replan, complete_workspace_fix_with_tree, edit_card,
-    record_workspace_opened_with_tree, retry_with_hint, retry_with_route, skip_card,
-    workspace_kv_key,
+    record_workspace_opened_with_tree, refuse_workspace, retry_with_hint, retry_with_route,
+    skip_card, workspace_kv_key,
 };
 use crate::manager::apply::ApplyFailure;
 use crate::manager::landing::{
@@ -114,7 +115,7 @@ use crate::uxview::settings::{
     SettingsInputs, op_label as setting_op_label, promote_pending, refusal as setting_refusal,
     setting_change, settings_view, subscription_vendors,
 };
-use crate::uxview::{Catchup, EngineFacts, Feed, HEARTBEAT_S, PendingApply, SnapshotError};
+use crate::uxview::{Catchup, EngineFacts, Feed, HEARTBEAT_S, PendingApply, SnapshotError, shown};
 
 /// How long an action waits for the manager thread (the reference's `HUMAN_TIMEOUT_S`).
 pub const HUMAN_WAIT: Duration = Duration::from_secs(4);
@@ -2511,7 +2512,7 @@ impl Board {
         }
         match self.finish_human_workspace(conn, req, card_id, now)? {
             Finish::Now(outcome) => Ok((hold_answer(req, outcome)?, Vec::new())),
-            Finish::Accepted(answer) => Ok(*answer),
+            Finish::Answered(answer) => Ok(*answer),
         }
     }
 
@@ -2728,6 +2729,7 @@ impl Board {
             None,
         )
         .map_err(drop)?;
+        let refused_path = inspection.path;
         let mut failures: Vec<String> =
             inspection.failures.into_iter().map(str::to_owned).collect();
         if !inspection.complete {
@@ -2748,16 +2750,26 @@ impl Board {
             let of = (card.goal_id, card.repo_id);
             return self
                 .accept_workspace(req, job, of, canonical, checks)
-                .map(|answer| Finish::Accepted(Box::new(answer)));
+                .map(|answer| Finish::Answered(Box::new(answer)));
         }
-        Ok(Finish::Now(complete_workspace_fix_with_tree(
-            conn,
-            card_id,
-            &result_tree,
-            &change,
-            &failures,
-            now,
-        )))
+        let outcome =
+            complete_workspace_fix_with_tree(conn, card_id, &result_tree, &change, &failures, now);
+        // The hold's row keeps why, as it does for a fix refused after its checks.
+        let why = match &outcome {
+            Ok(HoldActionOutcome::CheckFailed { failures, .. }) => failures
+                .first()
+                .map(|check| format!("check_failed:{check}")),
+            Ok(HoldActionOutcome::NoChanges { .. }) => Some("no_changes".to_owned()),
+            _ => None,
+        };
+        if let Some(why) = why {
+            orch_store::write(conn, |tx| refuse_workspace(tx, card_id, &why, now)).map_err(drop)?;
+        }
+        if let (Ok(HoldActionOutcome::CheckFailed { .. }), Some(path)) = (&outcome, &refused_path) {
+            let answer = path_refused_response(req, path);
+            return Ok(Finish::Answered(Box::new((answer, Vec::new()))));
+        }
+        Ok(Finish::Now(outcome))
     }
 
     fn confirm_skills_action(
@@ -3450,8 +3462,8 @@ fn parse_plan_args(args: &Map<String, Value>) -> Result<&str, WireError> {
 enum Finish {
     /// Decided without running the repository's checks.
     Now(Result<HoldActionOutcome, HoldActionError>),
-    /// Its checks run aside.
-    Accepted(Box<(ActionResponse, Vec<UxEventBody>)>),
+    /// Its checks run aside, or a changed path breaks a rule.
+    Answered(Box<(ActionResponse, Vec<UxEventBody>)>),
 }
 
 /// The answer to a hold action that is decided at once.
@@ -3489,11 +3501,20 @@ fn hold_answer(
                 path: workspace_path,
             }),
         }),
-        // No contract message key says "nothing changed" yet; until one exists both
-        // refusals reach the screen as a plain conflict.
-        Ok(HoldActionOutcome::CheckFailed { .. } | HoldActionOutcome::NoChanges { .. }) => {
-            Ok(conflict_response(req))
+        // The closest messages there are; none says that a fix changed nothing.
+        Ok(HoldActionOutcome::CheckFailed { failures, .. }) => {
+            let check = failures.into_iter().next().unwrap_or_default();
+            Ok(refused_response(
+                req,
+                MessageKey::PrepareDetailCheckFailed,
+                ("check_id", Scalar::Str(check)),
+            ))
         }
+        Ok(HoldActionOutcome::NoChanges { .. }) => Ok(refused_response(
+            req,
+            MessageKey::SizeFiles,
+            ("count", Scalar::Int(0)),
+        )),
         Ok(HoldActionOutcome::Stale) => Ok(crate::control::stale(req.request_id.clone())),
         Ok(HoldActionOutcome::NotFound) => Ok(not_found_response(req)),
         Err(HoldActionError::Invalid(_)) => Ok(bad_request_response(req)),
@@ -3535,6 +3556,33 @@ fn conflict_response(req: &ActionRequest) -> ActionResponse {
         ErrorCode::Conflict.as_str(),
         MessageKey::ErrorConflict,
     )
+}
+
+/// A conflict that says why with `key` and its one argument.
+fn refused_response(
+    req: &ActionRequest,
+    key: MessageKey,
+    (name, value): (&str, Scalar),
+) -> ActionResponse {
+    let mut response = conflict_response(req);
+    if let Some(error) = &mut response.error {
+        error.message.key = key;
+        error.message.args.insert(name.to_owned(), value);
+    }
+    response
+}
+
+/// A conflict over the file at `path` that a person's fix may not change.
+fn path_refused_response(req: &ActionRequest, path: &str) -> ActionResponse {
+    let mut response = conflict_response(req);
+    if let Some(error) = &mut response.error {
+        error.message.key = MessageKey::PrepareDetailPathRule;
+        error.message.text_args.insert(
+            "path".to_owned(),
+            shown(&clean_text(path), TextOrigin::Human),
+        );
+    }
+    response
 }
 
 /// What the modal of an action other than `landing_apply` and the settings says it does

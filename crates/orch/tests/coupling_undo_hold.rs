@@ -1610,6 +1610,33 @@ fn hold_diagnosis_and_all_seven_recovery_actions_over_real_unix_socket() {
         fs::read_to_string(Path::new(&ws_path).join("a.txt")).unwrap(),
         "feature a\n"
     );
+    // Handed back as it was filled, it is refused, and both the answer and the hold's row say
+    // that nothing was changed.
+    let unchanged = link
+        .act_on_diagnosis(
+            "h-ws-done-unchanged".into(),
+            &diag4,
+            ActionParams::HoldWorkspaceDone {
+                card_id: "C00004".into(),
+            },
+        )
+        .unwrap();
+    let challenge = unchanged.challenge.unwrap().challenge_id;
+    let unchanged = link
+        .confirm(&challenge, "h-ws-done-unchanged-ok".into(), NOW + 4.2)
+        .unwrap();
+    assert_eq!(unchanged.status, ActionStatus::Rejected);
+    let error = unchanged.error.unwrap();
+    assert_eq!(error.code, "conflict");
+    assert_eq!(error.message.key, MessageKey::SizeFiles);
+    assert_eq!(error.message.args["count"], Scalar::Int(0));
+    let refused = |s: &orch_contract::Snapshot| find_unhold(s, "C00004").detail.map(|d| d.text);
+    poll_until(&mut link, |s| {
+        refused(s).as_deref() == Some("manual_fix#1:no_changes")
+    });
+    let diag4 = link
+        .diagnosis(&find_unhold(link.snapshot().unwrap(), "C00004"))
+        .unwrap();
     // Re-opening an already-open workspace must preserve unsaved human edits (no confirmation modal).
     fs::write(Path::new(&ws_path).join("a.txt"), "unsaved human draft\n").unwrap();
     let ws_resp_again = link
@@ -1662,7 +1689,14 @@ fn hold_diagnosis_and_all_seven_recovery_actions_over_real_unix_socket() {
         .confirm(&ch4_bad.challenge_id, "h-ws-done-bad-ok".into(), NOW + 4.5)
         .unwrap();
     assert_eq!(bad_resp.status, ActionStatus::Rejected);
-    assert_eq!(bad_resp.error.unwrap().code, "conflict");
+    // The answer names the file, and the hold's row the rule.
+    let error = bad_resp.error.unwrap();
+    assert_eq!(error.code, "conflict");
+    assert_eq!(error.message.key, MessageKey::PrepareDetailPathRule);
+    assert_eq!(error.message.text_args["path"].text(), "pyproject.toml");
+    poll_until(&mut link, |s| {
+        refused(s).as_deref() == Some("manual_fix#2:check_failed:outside_owns")
+    });
     assert_eq!(
         orch_store::read::get_card(&ro, "C00004")
             .unwrap()

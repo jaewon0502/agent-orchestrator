@@ -196,7 +196,7 @@ pub fn default_modes() -> Modes {
 const TEXT_MAX: usize = 2_000;
 
 /// Text for a screen, cut to [`TEXT_MAX`] characters with `truncated` set when it was longer.
-fn shown(text: &str, origin: TextOrigin) -> DisplayText {
+pub(crate) fn shown(text: &str, origin: TextOrigin) -> DisplayText {
     let mut chars = text.char_indices();
     match chars.nth(TEXT_MAX) {
         None => DisplayText::new(text, origin),

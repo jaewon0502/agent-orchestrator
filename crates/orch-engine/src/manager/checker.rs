@@ -31,6 +31,8 @@ const MAX_NAMES: usize = 1000;
 #[derive(Debug, PartialEq, Eq)]
 pub struct Inspection {
     pub failures: Vec<&'static str>,
+    /// The changed path the first failure is about, if a rule about paths found it.
+    pub path: Option<String>,
     /// False for paths that cannot be identified losslessly (PORTING.md §6).
     pub complete: bool,
 }
@@ -208,10 +210,9 @@ fn scan(
     shadows: Option<&[String]>,
 ) -> std::result::Result<Inspection, CanonicalError> {
     let changes = git.changes::<&str>(start, tree, &[])?;
-    let mut failures: Vec<_> = nonexec::check(git, &changes, spec, acceptance, collect, shadows)?
-        .into_iter()
-        .map(|(code, _)| code)
-        .collect();
+    let hits = nonexec::check(git, &changes, spec, acceptance, collect, shadows)?;
+    let refused_path = hits.first().map(|(_, path)| path.clone());
+    let mut failures: Vec<_> = hits.into_iter().map(|(code, _)| code).collect();
     let lossless = changes.iter().all(|c| c.path.to_str().is_some());
     let mut patch = added::parse(&git.diff_text::<&str>(start, tree, &[])?);
     let mut omitted = Vec::new();
@@ -305,6 +306,7 @@ fn scan(
     }
     Ok(Inspection {
         failures,
+        path: refused_path,
         complete: lossless,
     })
 }
