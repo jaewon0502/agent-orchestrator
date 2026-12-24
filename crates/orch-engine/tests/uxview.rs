@@ -297,7 +297,15 @@ fn assert_could_send(st: &Snapshot) {
             c.card_id
         );
     }
-    assert!(st.todo.fyi.is_empty());
+    // Only a goal with a first demo or a briefing has rows here in these tests.
+    let made = |i: &TodoItem| match i.kind {
+        TodoKind::M1Preview => st.goals.iter().any(|g| g.preview_ready),
+        TodoKind::BriefingUnread | TodoKind::LandingPending => {
+            st.goals.iter().any(|g| g.briefing_id.is_some())
+        }
+        _ => false,
+    };
+    assert!(st.todo.fyi.iter().all(made), "{:?}", st.todo.fyi);
     let rank = |l: Level| match l {
         Level::High => 0,
         Level::Warn => 1,
@@ -312,8 +320,13 @@ fn assert_could_send(st: &Snapshot) {
             pair[1].item_id
         );
     }
+    for i in &st.todo.fyi {
+        assert_eq!(i.urgency, Urgency::Fyi, "{}", i.item_id);
+    }
     for i in &st.todo.decide_now {
         assert_eq!(i.urgency, Urgency::DecideNow, "{}", i.item_id);
+    }
+    for i in st.todo.decide_now.iter().chain(&st.todo.fyi) {
         assert!(i.version >= 1, "{}", i.item_id);
         assert!(i.item_id.starts_with(i.kind.as_str()), "{}", i.item_id);
         assert_eq!(names(&i.title.args), i.title.key.args(), "{}", i.item_id);
@@ -329,7 +342,10 @@ fn assert_could_send(st: &Snapshot) {
         }
         if let Some(t) = &i.target {
             assert!(
-                st.cards.iter().any(|c| c.card_id == t.id()),
+                st.cards.iter().any(|c| c.card_id == t.id())
+                    || st.goals.iter().any(|g| {
+                        g.goal_id == t.id() || g.briefing_id.as_deref() == Some(t.id())
+                    }),
                 "{}",
                 i.item_id
             );

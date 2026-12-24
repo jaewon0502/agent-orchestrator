@@ -36,7 +36,7 @@ pub(crate) struct Preview {
     pub(crate) bundle_id: String,
     pub(crate) run: CommandSpec,
     pub(crate) created_at: f64,
-    folder: PathBuf,
+    pub(crate) folder: PathBuf,
     /// [`fingerprint`] of the folder as it was made.
     made: String,
 }

@@ -17,6 +17,7 @@ mod feed;
 mod orchestration;
 pub mod peek;
 pub mod settings;
+mod signals;
 mod snapshot;
 mod stage;
 mod todo;

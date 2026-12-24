@@ -256,22 +256,30 @@ pub fn unread_count(unread: &[UnreadBriefingEntry]) -> i64 {
     i64::try_from(unread.len()).unwrap_or(i64::MAX)
 }
 
-/// Active `morning` / `away` banners for unread briefings, newest-first.
+/// The banner of every unread briefing, newest-first.
 #[must_use]
 pub fn unread_banners(unread: &[UnreadBriefingEntry]) -> Vec<Banner> {
     let mut banners = Vec::new();
     for entry in unread {
-        let (kind, key) = match entry.briefing.scope {
-            BriefingScope::Morning => ("morning", MessageKey::BriefBannerMorning),
-            BriefingScope::Away => ("away", MessageKey::BriefBannerAway),
+        let (id, kind, key) = match entry.briefing.scope {
+            BriefingScope::Morning => ("morning", "morning", MessageKey::BriefBannerMorning),
+            BriefingScope::Away => ("away", "away", MessageKey::BriefBannerAway),
+            BriefingScope::GoalDone => (
+                "briefing",
+                "briefing_ready",
+                MessageKey::BriefBannerGoalDone,
+            ),
             _ => continue,
         };
+        let goal = entry.briefing.goal_id.iter();
         banners.push(Banner {
-            banner_id: format!("{kind}:{}", entry.briefing.briefing_id),
+            banner_id: format!("{id}:{}", entry.briefing.briefing_id),
             kind: kind.to_owned(),
             message: MessageRef {
                 key,
-                args: BTreeMap::new(),
+                args: goal
+                    .map(|goal| ("goal_id".to_owned(), Scalar::Str(goal.clone())))
+                    .collect(),
                 text_args: BTreeMap::new(),
             },
             expires_at: None,
@@ -918,8 +926,13 @@ mod tests {
             Some("B1")
         );
         let banners = unread_banners(&snap.unread);
-        assert_eq!(banners.len(), 1);
-        assert_eq!(banners[0].banner_id, "away:B2");
+        let ids: Vec<_> = banners.iter().map(|b| b.banner_id.as_str()).collect();
+        assert_eq!(ids, ["away:B2", "briefing:B1"]);
+        assert_eq!(banners[1].message.key, MessageKey::BriefBannerGoalDone);
+        assert_eq!(
+            banners[1].message.args["goal_id"],
+            Scalar::Str("G3".to_owned())
+        );
 
         // 4. Empty away window produces None (no noisy empty briefings).
         assert!(

@@ -671,3 +671,152 @@ fn a_card_that_goes_again_says_what_its_last_check_failed() {
     step(&db, &mut feed, NOW + 4.0);
     assert_eq!(feed.snapshot().cards[0].activity, Some(line));
 }
+
+/// §27.6: what finished is told once, by the refresh that first sees it.
+#[test]
+fn a_merge_a_proof_a_preview_and_a_briefing_are_each_told_once() {
+    let mut db = db();
+    db.goal("G1", "active", "Goal");
+    db.card("C00001", "G1", "merging", None, 50.0);
+    set(&db, "UPDATE cards SET milestone = 'M1' WHERE id = 'C00001'");
+    set(&db, "UPDATE goals SET phase = 'running' WHERE id = 'G1'");
+    let mut feed = start(&db);
+    let told = |events: &[UxEvent]| -> Vec<String> {
+        let signal = |k: &String| {
+            [
+                "merged",
+                "proof_ready",
+                "m1_preview_ready",
+                "briefing_ready",
+                "banner",
+            ]
+            .contains(&k.as_str())
+        };
+        kinds(events).into_iter().filter(signal).collect()
+    };
+
+    db.merge("M1", "C00001", 60.0);
+    set(&db, "UPDATE merges SET candidate_sha = '3f2a1c9e4b7d'");
+    state(&db, "C00001", "merged");
+    let events = step(&db, &mut feed, NOW + 1.0);
+    assert_eq!(told(&events), ["merged"]);
+    let merged = UxEventBody::Merged {
+        merge_id: "M1".to_owned(),
+        card_id: "C00001".to_owned(),
+        goal_id: "G1".to_owned(),
+        repo_id: "R00001".to_owned(),
+        short_sha: "3f2a1c9".to_owned(),
+    };
+    assert_eq!(events[0].body, merged);
+
+    set(
+        &db,
+        "INSERT INTO proof_bundles (id, goal_id, milestone, sha, playbook, created_at) \
+         VALUES ('G1-M1-1', 'G1', 'M1', '3f2a1c9e4b7d', 'feature', 70.0)",
+    );
+    let message = r#"{"key":"brief.item.m1_preview","args":{},"text_args":{}}"#;
+    db.conn
+        .execute(
+            "INSERT INTO proof_artifacts (bundle_id, proof_id, kind, title_json, how_json, \
+             required, status, flaky, sha, created_at) VALUES ('G1-M1-1', 'p1', \
+             'cli_transcript', ?1, ?1, 1, 'pass', 0, '3f2a1c9e4b7d', 70.0)",
+            [message],
+        )
+        .expect("artifact");
+    let events = step(&db, &mut feed, NOW + 2.0);
+    assert_eq!(told(&events), ["proof_ready"]);
+
+    let folder = tempfile::tempdir().expect("tempdir");
+    let preview = serde_json::json!({
+        "bundle_id": "G1-M1-1", "created_at": 80.0, "folder": folder.path(), "made": "",
+        "run": {"argv": ["python", "-m", "notes"], "cwd": ".", "env": [], "timeout_s": 60,
+            "display": "python -m notes"},
+    });
+    db.conn
+        .execute(
+            "INSERT INTO kv (key, value, updated_at) VALUES ('goal:G1:m1_preview', ?, 80.0)",
+            [preview.to_string()],
+        )
+        .expect("preview");
+    let events = step(&db, &mut feed, NOW + 3.0);
+    assert_eq!(told(&events), ["m1_preview_ready"]);
+    let UxEventBody::M1PreviewReady { preview, .. } = &events[0].body else {
+        panic!("{:?}", events[0].body)
+    };
+    assert_eq!(preview.path_display, folder.path().to_str().unwrap());
+    let proof = preview.proof.as_ref().expect("its proof");
+    assert_eq!(proof.bundle_id, "G1-M1-1");
+
+    uxview::briefing::generate_goal_done_briefing(&mut db.conn, "G1", 0.7, NOW + 4.0)
+        .expect("briefing")
+        .expect("a briefing");
+    let events = step(&db, &mut feed, NOW + 4.0);
+    assert_eq!(told(&events), ["briefing_ready", "banner"]);
+    assert_eq!(feed.snapshot().unread_briefings, 1);
+    assert_eq!(feed.snapshot().banners[0].banner_id, "briefing:B1");
+
+    // Nothing is told again, by this feed or by the one of the next manager.
+    db.goal("G00002", "active", "Other");
+    assert_eq!(told(&step(&db, &mut feed, NOW + 5.0)), [""; 0]);
+    let mut feed = start(&db);
+    db.goal("G00003", "active", "Other");
+    assert_eq!(told(&step(&db, &mut feed, NOW + 6.0)), [""; 0]);
+}
+
+/// What no event carries asks for a new snapshot, after what finished was told.
+#[test]
+fn a_merge_beside_a_change_no_event_carries_is_still_told() {
+    let db = db();
+    for (id, card) in [("G1", "C00001"), ("G2", "C00002")] {
+        db.goal(id, "active", "Goal");
+        db.card(card, id, "merging", None, 50.0);
+    }
+    let mut feed = start(&db);
+    db.merge("M1", "C00001", 60.0);
+    set(&db, "UPDATE merges SET candidate_sha = '3f2a1c9e4b7d'");
+    state(&db, "C00001", "merged");
+    set(&db, "UPDATE goals SET state = 'someday' WHERE id = 'G2'");
+    feed.refresh(&db.conn, &facts(), NOW + 1.0)
+        .expect("refresh");
+    let Catchup::Events(events) = feed.since(0) else {
+        panic!("one refresh behind")
+    };
+    assert_eq!(kinds(&events), ["merged", "resync_required"]);
+    assert_eq!(feed.seq(), 2);
+}
+
+/// A new banner goes last on the screens, so the feed keeps the ones they have in their places,
+/// and one that is gone leaves without a new snapshot.
+#[test]
+fn banners_come_and_go_as_events() {
+    let mut db = db();
+    db.goal("G1", "active", "Goal");
+    db.card("C00001", "G1", "merged", None, 50.0);
+    set(&db, "UPDATE goals SET phase = 'running' WHERE id = 'G1'");
+    let mut feed = start(&db);
+    let ids = |feed: &Feed| -> Vec<String> {
+        let banners = feed.snapshot().banners.iter();
+        banners.map(|b| b.banner_id.clone()).collect()
+    };
+    let receipt = orch_contract::Banner {
+        banner_id: "receipt:1".to_owned(),
+        kind: "receipt".to_owned(),
+        message: orch_contract::MessageRef {
+            key: MessageKey::BriefBannerAway,
+            args: Default::default(),
+            text_args: Default::default(),
+        },
+        expires_at: Some(NOW + 10.0),
+    };
+    feed.emit(vec![UxEventBody::Banner { banner: receipt }], NOW + 1.0);
+    uxview::briefing::generate_goal_done_briefing(&mut db.conn, "G1", 0.7, NOW + 2.0)
+        .expect("briefing")
+        .expect("a briefing");
+    step(&db, &mut feed, NOW + 2.0);
+    assert_eq!(ids(&feed), ["receipt:1", "briefing:B1"]);
+
+    // The receipt ends at its time, beside a change of something else.
+    db.goal("G00002", "active", "Other");
+    step(&db, &mut feed, NOW + 11.0);
+    assert_eq!(ids(&feed), ["briefing:B1"]);
+}

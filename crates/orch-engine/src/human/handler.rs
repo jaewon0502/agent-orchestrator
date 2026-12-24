@@ -8077,7 +8077,10 @@ mod tests {
                 .unwrap();
         assert_eq!(snap.unread_briefings, 1);
         assert_eq!(snap.goals[0].briefing_id.as_deref(), Some("B1"));
-        assert!(snap.banners.is_empty());
+        let [banner] = &snap.banners[..] else {
+            panic!("{:?}", snap.banners)
+        };
+        assert_eq!(banner.banner_id, "briefing:B1");
 
         let got_b1: Briefing = serde_json::from_value(
             handler

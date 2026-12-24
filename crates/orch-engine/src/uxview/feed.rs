@@ -21,6 +21,7 @@ use orch_contract::{
 use orch_store::{Connection, StoreError};
 
 use super::diff::{Unsent, diff};
+use super::signals::{self, Marks};
 use super::{EngineFacts, SnapshotError, TodoVersions, day_start, explained};
 use crate::manager::stall;
 
@@ -82,6 +83,8 @@ pub struct Feed {
     versions: TodoVersions,
     ring: VecDeque<UxEvent>,
     seen: Seen,
+    /// What the signals told of last.
+    marks: Marks,
     quota_deadline: Option<QuotaDeadline>,
     /// When a card's reason changes with nothing written ([`stall::next_retry`]).
     retry_deadline: Option<f64>,
@@ -141,6 +144,7 @@ impl Feed {
         // `refresh`, so any concurrent write committed during `start` advances `data_version`
         // past `self.seen` and is picked up by the next `refresh`.
         let seen = Seen::of(conn, facts, now)?;
+        let marks = Marks::read(conn)?;
         let mut current = build(conn, &first, now, &mut versions)?;
         prune_expired_banners(&mut current, now);
         let quota_deadline = next_quota_deadline(conn, facts, &current.limits, now)?;
@@ -150,6 +154,7 @@ impl Feed {
             versions,
             ring: VecDeque::new(),
             seen,
+            marks,
             quota_deadline,
             retry_deadline,
             last_checked_at: now,
@@ -198,6 +203,7 @@ impl Feed {
         if seen == self.seen && !self.quota_due(facts, now) && !retry_due {
             return Ok(0);
         }
+        let marks = Marks::read(conn)?;
         let mut facts_seq = facts.clone();
         facts_seq.seq = self.current.seq;
         let mut next = explained(conn, &facts_seq, now, &mut self.versions)?;
@@ -208,6 +214,14 @@ impl Feed {
                 next.banners.push(banner.clone());
             }
         }
+        // A screen keeps the banners it has in their places and puts a new one last.
+        let place = |b: &Banner| {
+            let mut shown = self.current.banners.iter();
+            shown
+                .position(|a| a.banner_id == b.banner_id)
+                .unwrap_or(usize::MAX)
+        };
+        next.banners.sort_by_key(place);
         // The database holds nothing a worker told: its last line stays while the attempt does.
         for card in next.cards.iter_mut().filter(|c| c.attempt_id.is_some()) {
             let shown = self
@@ -222,7 +236,7 @@ impl Feed {
         }
         let quota_deadline = next_quota_deadline(conn, facts, &next.limits, now)?;
         let retry_deadline = stall::next_retry(conn, now)?;
-        let bodies = diff(&self.current, &next);
+        let signals = signals::between(conn, &self.current, &next, (self.marks, marks))?;
         let mut seq = self.current.seq;
         let mut stamp = |body| {
             seq += 1;
@@ -233,11 +247,19 @@ impl Feed {
                 body,
             }
         };
-        let events: Vec<UxEvent> = match bodies {
-            Ok(bodies) => bodies.into_iter().map(&mut stamp).collect(),
-            Err(Unsent(reason)) => vec![stamp(resync(reason))],
-        };
+        let mut events: Vec<UxEvent> = signals.into_iter().map(&mut stamp).collect();
+        // What the signals leave to say.
+        let told = reduce_all(&self.current, &events).map_err(|_| Unsent("engine_diff"));
+        let rest = told.and_then(|mut told| {
+            prune_expired_banners(&mut told, now);
+            diff(&told, &next)
+        });
+        match rest {
+            Ok(bodies) => events.extend(bodies.into_iter().map(&mut stamp)),
+            Err(Unsent(reason)) => events.push(stamp(resync(reason))),
+        }
         self.seen = seen;
+        self.marks = marks;
         self.quota_deadline = quota_deadline;
         self.retry_deadline = retry_deadline;
         self.last_checked_at = now;
@@ -420,7 +442,7 @@ fn next_quota_deadline(
 /// `current` to `next`, the screens get one `resync_required` instead of drifting.
 fn checked(current: &Snapshot, events: Vec<UxEvent>, next: &mut Snapshot) -> Vec<UxEvent> {
     let asked = events
-        .first()
+        .last()
         .is_some_and(|e| matches!(e.body, UxEventBody::ResyncRequired { .. }));
     if asked || reduce_all(current, &events).is_ok_and(|r| &r == next) {
         return events;

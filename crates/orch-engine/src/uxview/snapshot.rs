@@ -433,7 +433,7 @@ struct GoalV4Facts<'a> {
 }
 
 /// A contract enum from the text the store keeps.
-fn text_enum<T: DeserializeOwned>(text: &str) -> Option<T> {
+pub(super) fn text_enum<T: DeserializeOwned>(text: &str) -> Option<T> {
     serde_json::from_value(Value::String(text.to_owned())).ok()
 }
 
