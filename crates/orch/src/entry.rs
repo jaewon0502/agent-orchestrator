@@ -19,7 +19,7 @@ use orch_adapter_claude::ClaudeAdapter;
 use orch_adapter_codex::CodexAdapter;
 use orch_client::{ClientError, SocketAccess, SocketClient, human_socket};
 use orch_contract::{
-    ActionStatus, EngineState, FolderInfo, FolderKind, GoalPhase, LeaseState, Level, LoginState,
+    ActionStatus, DetectReport, FolderInfo, FolderKind, GoalPhase, LeaseState, Level, LoginState,
     MessageRef, RunMode, Snapshot,
 };
 use orch_engine::manager::install::{self, Found, InstallError};
@@ -31,6 +31,7 @@ use orch_engine::state::StatePaths;
 use orch_engine::uxview::doctor::DoctorInputs;
 use orch_tui::i18n::{self, Part};
 use orch_tui::link::{EngineLink, ExitChoice, ForegroundWatch, LinkAccess};
+use orch_tui::maedeup::first::{self, Places};
 use orch_tui::maedeup::{operate, terminal};
 
 use crate::light::{self, DEFAULT_LOCALE as L, Msg, Reply, line, say, why};
@@ -119,6 +120,37 @@ pub(crate) fn note_serving(paths: &StatePaths, repo: &str) {
     let _ = std::fs::write(paths.root.join(SERVING), repo);
 }
 
+fn cancelled() -> Reply {
+    Reply::out(1, line(L, Msg::OpenCancelled, &[]))
+}
+
+/// Run `command` on this terminal and wait for it. `Ctrl+C` ends the command only: it is how a
+/// person leaves agy.
+fn at_the_keyboard(command: &mut Command) -> std::io::Result<std::process::ExitStatus> {
+    extern "C" fn nothing(_: libc::c_int) {}
+    // SAFETY: the handler does nothing, and a program started meanwhile gets the default back.
+    let before = unsafe {
+        libc::signal(
+            libc::SIGINT,
+            nothing as extern "C" fn(libc::c_int) as libc::sighandler_t,
+        )
+    };
+    let status = command.status();
+    // SAFETY: `before` is what was there.
+    unsafe { libc::signal(libc::SIGINT, before) };
+    status
+}
+
+/// Whether an agent CLI runs this terminal, or that cannot be told. The peer check would keep
+/// such a caller from everything but reading (§2.1).
+fn under_agent() -> bool {
+    let agent = peercheck::process_table().map(|table| {
+        let own = i64::from(std::process::id());
+        peercheck::agent_cli_above(own, &table, peercheck::own_home().as_deref())
+    });
+    !matches!(agent, Ok(None))
+}
+
 fn failed(place: &Place, error: &InstallError) -> Reply {
     match error {
         InstallError::Root => refuse(Msg::OpenRoot, &[]),
@@ -127,6 +159,7 @@ fn failed(place: &Place, error: &InstallError) -> Reply {
         }
         InstallError::NoCommit => refuse(Msg::OpenNoCommit, &[]),
         InstallError::NoCli => refuse(Msg::OpenNoCli, &[]),
+        InstallError::LoginBusy => refuse(Msg::LoginBusy, &[]),
         InstallError::Control => refuse(Msg::OpenControl, &[("config", &shown(&place.control))]),
         InstallError::Manager(e) => refuse(Msg::OpenFailed, &[("code", crate::diagnostic(e))]),
     }
@@ -209,16 +242,55 @@ impl Place {
         Some(shown(&folder))
     }
 
+    /// Whether Screen 0 takes this folder (§25.1).
+    fn folder(&self) -> Result<FolderInfo, Reply> {
+        let info = inspect(&self.cwd.to_string_lossy(), &self.guard());
+        match info.kind {
+            FolderKind::Git | FolderKind::Plain | FolderKind::Empty => Ok(info),
+            _ => Err(failed(self, &InstallError::FolderRefused)),
+        }
+    }
+
+    /// The first-run page (§23.1). `None` where it cannot do the work: no route is missing, the
+    /// screen cannot be drawn, or a question about an earlier installation comes first.
+    fn first_run(&self) -> Option<Result<(), Reply>> {
+        let new = install::offerings(&self.paths)
+            .unwrap_or_default()
+            .is_empty()
+            && matches!(install::needs_upgrade(&self.paths), Ok(false))
+            && matches!(install::fully_stopped(&self.paths), Ok(false));
+        if !new || !first::fits() {
+            return None;
+        }
+        let folder = match self.folder() {
+            Ok(folder) => folder,
+            Err(reply) => return Some(Err(reply)),
+        };
+        let places = Places {
+            state: shown(&self.paths.root),
+            config: shown(self.config()),
+            folder: shown(&self.cwd),
+        };
+        let setup = FirstRun {
+            place: self,
+            probe: self.probe(),
+            folder,
+        };
+        Some(match first::open(&setup, L, places) {
+            Ok(Some(started)) => started.map(|notes| {
+                for note in notes {
+                    let _ = note.emit();
+                }
+            }),
+            Ok(None) => Err(cancelled()),
+            Err(_) => Err(refuse(Msg::OpenScreen, &[])),
+        })
+    }
+
     /// Get this folder ready and start its manager, asking with `ask` before anything is made.
     fn start(&self, ask: &mut dyn FnMut(&str) -> Option<String>) -> Result<(), Reply> {
         let install = |e: InstallError| failed(self, &e);
-        let info: FolderInfo = inspect(&self.cwd.to_string_lossy(), &self.guard());
-        if !matches!(
-            info.kind,
-            FolderKind::Git | FolderKind::Plain | FolderKind::Empty
-        ) {
-            return Err(install(InstallError::FolderRefused));
-        }
+        self.folder()?;
         tell(Msg::OpenChecking, &[]);
         let probe = self.probe();
         let machine = probe.look();
@@ -227,12 +299,8 @@ impl Place {
         }
         let applied = install::offerings(&self.paths).unwrap_or_default();
         // The first control files name every CLI that is logged in; later ones are the person's.
-        let found = if applied.is_empty() {
-            probe.found(&machine)
-        } else {
-            Found::default()
-        };
-        if applied.is_empty() && found.harnesses().is_empty() {
+        let found = applied.is_empty().then(|| probe.found(&machine));
+        if found.as_ref().is_some_and(|f| f.harnesses().is_empty()) {
             let any = machine.clis.iter().any(|c| c.adapter == "available");
             let msg = if any {
                 Msg::OpenNoLogin
@@ -241,14 +309,13 @@ impl Place {
             };
             return Err(refuse(msg, &[]));
         }
-        let cancelled = || Reply::out(1, line(L, Msg::OpenCancelled, &[]));
         if install::needs_upgrade(&self.paths).map_err(install)?
             && ask(&say(L, Msg::OpenUpgrade, &[])).as_deref() != Some("yes")
         {
             return Err(cancelled());
         }
         let folder = shown(&self.cwd);
-        let question = if applied.is_empty() {
+        let question = if let Some(found) = &found {
             let args = [
                 ("found", clis(&machine, Msg::OpenFound).join("\n")),
                 ("used", found.harnesses().join(", ")),
@@ -276,56 +343,141 @@ impl Place {
         if stopped && ask(&say(L, Msg::OpenStopped, &[])).is_none_or(|a| !a.is_empty()) {
             return Err(cancelled());
         }
-        if !applied.is_empty() {
+        if found.is_none() {
             self.offer(&probe, &machine, ask);
         }
-        // This runs the folder's own Python, so only after the questions.
+        tell(Msg::OpenStarting, &[]);
+        for note in self.make(&probe, found.as_ref(), stopped)? {
+            let _ = note.emit();
+        }
+        Ok(())
+    }
+
+    /// What the person agreed to: the folders, the first control files for `first` when nothing
+    /// was applied before, the pinned CLIs and the manager. Gives what is worth telling though
+    /// the manager started.
+    fn make(
+        &self,
+        probe: &Probe,
+        first: Option<&Found>,
+        stopped: bool,
+    ) -> Result<Vec<Reply>, Reply> {
+        let install = |e: InstallError| failed(self, &e);
+        let first = first.filter(|found| !found.harnesses().is_empty());
+        // A manager that runs without a route shows new control files as a change to confirm.
+        if matches!(answering(&self.paths.root), Ok(true)) {
+            if let Some(found) = first {
+                install::write_control(&self.control, found).map_err(install)?;
+                return Ok(self.pins(probe, &found.harnesses()).0);
+            }
+            return Ok(Vec::new());
+        }
+        // This runs the folder's own Python, so only once the person agreed.
         let Some(python) = probe.python(&self.cwd) else {
             return Err(refuse(Msg::OpenNoPython, &[]));
         };
-
         let now = || runtime::WallClock.now();
         install::prepare(&self.paths, self.config()).map_err(install)?;
         // One start at a time: a second one finds the first one's manager answering.
         let _starting = self.starting()?;
         if matches!(answering(&self.paths.root), Ok(true)) {
-            return Ok(());
+            return Ok(Vec::new());
         }
         if stopped {
             install::lift_full_stop(&self.paths, now()).map_err(install)?;
         }
-        if applied.is_empty() {
-            install::write_control(&self.control, &found).map_err(install)?;
+        if let Some(found) = first {
+            install::write_control(&self.control, found).map_err(install)?;
             install::apply_first(&self.paths, &self.control, now()).map_err(install)?;
         }
         let offerings = install::offerings(&self.paths).map_err(install)?;
         let mut harnesses: Vec<&str> = offerings.iter().map(|o| o.harness.as_str()).collect();
         harnesses.sort_unstable();
         harnesses.dedup();
-        let missing: Vec<&str> = harnesses
-            .iter()
-            .copied()
-            .filter(|h| !pin(&probe, h))
-            .collect();
-        for harness in &missing {
-            let reply = refuse(Msg::OpenNotPinned, &[("harness", harness)]);
-            if missing.len() == harnesses.len() {
-                return Err(reply);
-            }
-            // The router passes over a route whose CLI is not there.
-            let _ = reply.emit();
+        let (mut notes, pinned) = self.pins(probe, &harnesses);
+        if pinned == 0
+            && let Some(note) = notes.pop()
+        {
+            return Err(note);
         }
         let repo =
             install::register(&self.paths, &self.cwd, &self.guard(), now()).map_err(install)?;
-        tell(Msg::OpenStarting, &[]);
-        self.spawn(&repo, &python)
+        self.spawn(&repo, &python)?;
+        Ok(notes)
+    }
+
+    /// Pin each CLI of `harnesses`: how many are, and what to say of the others. The router
+    /// passes over a route whose CLI is not there.
+    fn pins(&self, probe: &Probe, harnesses: &[&str]) -> (Vec<Reply>, usize) {
+        let missing: Vec<_> = harnesses
+            .iter()
+            .filter(|h| !pin(probe, h))
+            .map(|h| refuse(Msg::OpenNotPinned, &[("harness", h)]))
+            .collect();
+        let pinned = harnesses.len() - missing.len();
+        (missing, pinned)
+    }
+
+    /// Start the CLI's own login (§6.3, §23.1): Claude Code's for the person, the others' in
+    /// the managed folder `number`, made when it is missing. The person types, and nothing that
+    /// is typed or stored there is read.
+    fn login(&self, harness: &str, number: u8) -> Result<(), Reply> {
+        let probe = self.probe();
+        let not_found = || refuse(Msg::OpenNotPinned, &[("harness", harness)]);
+        let mut command;
+        let mut held = None;
+        if harness == "claude" {
+            command = Command::new(probe.find(harness).ok_or_else(not_found)?);
+            command.args(["auth", "login"]);
+        } else {
+            let install = |e: InstallError| failed(self, &e);
+            install::prepare(&self.paths, self.config()).map_err(install)?;
+            // The turns run this copy, so it is the one that logs in.
+            if !pin(&probe, harness) {
+                return Err(not_found());
+            }
+            let home = install::login_home(&self.paths, harness, number).map_err(install)?;
+            let exe = match harness {
+                "agy" => pinned::resolve(&self.paths, &AgyAdapter),
+                _ => pinned::resolve(&self.paths, &CodexAdapter),
+            };
+            command = Command::new(exe.map_err(|_| not_found())?);
+            command.current_dir(&home.path);
+            if harness == "agy" {
+                // Its login belongs to a HOME, and it asks for one when it starts.
+                let keep = |name: &str| std::env::var_os(name).unwrap_or_default();
+                command
+                    .env_clear()
+                    .env("PATH", keep("PATH"))
+                    .env("TERM", keep("TERM"))
+                    .env("LANG", "en_US.UTF-8")
+                    .env("HOME", &home.path)
+                    .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
+            } else {
+                let config = home.path.join("config.toml");
+                orch_engine::policy::init::write_new(&config, CodexAdapter::MANAGED_CONFIG)
+                    .map_err(|_| refuse(Msg::OpenRoot, &[]))?;
+                command.arg("login").env("CODEX_HOME", &home.path);
+            }
+            tell(
+                match harness {
+                    "agy" => Msg::LoginAgy,
+                    _ => Msg::LoginCodex,
+                },
+                &[("home", &shown(&home.path))],
+            );
+            held = Some(home);
+        }
+        let ran = at_the_keyboard(&mut command);
+        drop(held);
+        // The state of the login is asked for afterwards; an exit code says little of it.
+        ran.map(drop).map_err(|_| not_found())
     }
 
     /// Offer each CLI a person logged in to since the control files were made, once. Taken, it
     /// becomes a change of those files, which the screen shows and asks about (§23.3).
     fn offer(&self, probe: &Probe, machine: &Machine, ask: &mut dyn FnMut(&str) -> Option<String>) {
-        let left_out = self.paths.root.join(LEFT_OUT);
-        let mut declined = std::fs::read_to_string(&left_out).unwrap_or_default();
+        let declined = std::fs::read_to_string(self.paths.root.join(LEFT_OUT)).unwrap_or_default();
         let new = |cli: &&orch_contract::CliDetect| {
             cli.adapter == "available"
                 && cli.login == LoginState::Ok
@@ -347,11 +499,22 @@ impl Place {
                 };
                 tell(msg, &harness);
             } else {
-                declined.push_str(&cli.harness);
-                declined.push('\n');
-                // Not kept, it is asked about again.
-                let _ = std::fs::write(&left_out, &declined);
+                self.leave_out(&[cli.harness]);
             }
+        }
+    }
+
+    /// Keep that the person left `harnesses` out of the control files.
+    fn leave_out(&self, harnesses: &[String]) {
+        let file = self.paths.root.join(LEFT_OUT);
+        let mut names = std::fs::read_to_string(&file).unwrap_or_default();
+        for harness in harnesses {
+            names.push_str(harness);
+            names.push('\n');
+        }
+        if !harnesses.is_empty() {
+            // Not kept, they are asked about again.
+            let _ = std::fs::write(file, names);
         }
     }
 
@@ -416,6 +579,53 @@ impl Place {
             unsafe { libc::kill(pid, libc::SIGTERM) };
         }
         Err(not_started())
+    }
+}
+
+/// The machine as the first-run page asks about it.
+struct FirstRun<'a> {
+    place: &'a Place,
+    probe: Probe,
+    folder: FolderInfo,
+}
+
+impl first::Setup for FirstRun<'_> {
+    type Found = (Machine, Found);
+    type Done = Result<Vec<Reply>, Reply>;
+
+    fn look(&self) -> impl FnOnce() -> Self::Found + Send + 'static {
+        let probe = self.probe.clone();
+        move || {
+            let machine = probe.look();
+            let found = probe.found(&machine);
+            (machine, found)
+        }
+    }
+
+    fn report(&self, (machine, found): &Self::Found, left_out: &[String]) -> DetectReport {
+        let now = runtime::WallClock.now();
+        let folder = self.folder.clone();
+        // The folder's Python runs only after Enter, so nothing is said of it here.
+        let mut report = self
+            .probe
+            .detect(machine.clone(), folder, true, L, false, now);
+        install::propose(&mut report, &found.clone().without(left_out));
+        report
+    }
+
+    fn login(&self, harness: &str) {
+        if let Err(reply) = self.place.login(harness, 1) {
+            let _ = reply.emit();
+            ask(&say(L, Msg::LoginBack, &[]));
+        }
+    }
+
+    fn start(&self, (_, found): &Self::Found, left_out: &[String]) -> Self::Done {
+        let notes = self
+            .place
+            .make(&self.probe, Some(&found.clone().without(left_out)), false)?;
+        self.place.leave_out(left_out);
+        Ok(notes)
     }
 }
 
@@ -644,17 +854,21 @@ pub(crate) fn open(place: Place) -> ExitCode {
             if let Some(folder) = place.elsewhere() {
                 return refuse(Msg::OpenElsewhere, &[("folder", &folder)]).emit();
             }
+            // It may run without a route: the person can have logged in since. Files that wait
+            // to be applied are the home's to show.
+            if !place.control.join("routes.toml").exists()
+                && !under_agent()
+                && let Some(Err(reply)) = place.first_run()
+            {
+                return reply.emit();
+            }
         }
         Ok(false) => {
-            // The peer check would keep such a caller from everything but reading (§2.1).
-            let agent = peercheck::process_table().map(|table| {
-                let own = i64::from(std::process::id());
-                peercheck::agent_cli_above(own, &table, peercheck::own_home().as_deref())
-            });
-            if !matches!(agent, Ok(None)) {
+            if under_agent() {
                 return refuse(Msg::OpenAgentCli, &[]).emit();
             }
-            if let Err(reply) = place.start(&mut ask) {
+            let started = place.first_run().unwrap_or_else(|| place.start(&mut ask));
+            if let Err(reply) = started {
                 return reply.emit();
             }
             // Another terminal can have started one for its folder meanwhile.

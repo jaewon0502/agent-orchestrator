@@ -24,6 +24,16 @@ fn ko(key: &str) -> String {
     text.split('{').next().unwrap().to_owned()
 }
 
+/// A text of the screens in Korean, without its spaces.
+fn on_screen(key: &str) -> String {
+    let texts = include_str!("../../orch-tui/locales/ko.toml");
+    let line = texts
+        .lines()
+        .find_map(|l| l.strip_prefix(key)?.strip_prefix(" = "));
+    let text: String = serde_json::from_str(line.unwrap()).unwrap();
+    text.replace(' ', "")
+}
+
 struct Home(PathBuf);
 
 /// A command at a terminal, with what it wrote so far and a way to type.
@@ -66,6 +76,22 @@ impl Typed<'_> {
         let status = status.map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
         let log = fs::read_to_string(home.state().join("manager.log"));
         format!("ended: {ended}\nstatus: {status:?}\nmanager.log: {log:?}")
+    }
+
+    /// The screen drew the text `key`. It skips over the cells that were blank before, so the
+    /// moves between them and the spaces do not count.
+    fn draws(&mut self, key: &str) {
+        let want = on_screen(key);
+        self.until(key, |t| {
+            let text = t.text();
+            let mut parts = text.split('\u{1b}');
+            let mut drawn = parts.next().unwrap_or_default().to_owned();
+            for part in parts {
+                let end = part.find(|c: char| c.is_ascii_alphabetic());
+                drawn.push_str(end.map_or("", |i| &part[i + 1..]));
+            }
+            drawn.replace(' ', "").contains(&want)
+        });
     }
 
     fn shows(&mut self, text: &str) {
@@ -190,9 +216,23 @@ impl Home {
     /// `orch` with `args` at a terminal of its own, out of this test's ancestry: the shell that
     /// starts it exits, so an agent CLI that runs the tests is not above it (§2.1).
     fn types_in(&self, folder: &str, args: &[&str]) -> Typed<'_> {
+        self.types_at(&self.start(), folder, args)
+    }
+
+    /// The same at a terminal that cannot draw a screen.
+    fn types_plain(&self, args: &[&str]) -> Typed<'_> {
+        let plain = self.0.join("plain");
+        script(
+            &plain,
+            &format!("#!/bin/sh\nTERM=dumb exec '{ORCH}' \"$@\"\n"),
+        );
+        self.types_at(&plain, "work", args)
+    }
+
+    fn types_at(&self, start: &Path, folder: &str, args: &[&str]) -> Typed<'_> {
         let id = RandomState::new().hash_one(());
         let out = self.0.join(format!("ran/{id:016x}"));
-        let start = self.start().to_str().unwrap().to_owned();
+        let start = start.to_str().unwrap().to_owned();
         let mut words = vec!["script".to_owned()];
         if cfg!(target_os = "linux") {
             let line: Vec<String> = std::iter::once(&start.as_str())
@@ -308,7 +348,15 @@ fn nothing_is_made_until_the_machine_is_ready_and_the_person_agrees() {
     assert_eq!(out.status.code(), Some(2));
     assert!(home.untouched());
 
-    let (code, text) = home.types(&[]).ends();
+    // The first-run page says what is missing in place of Enter (§23.1).
+    let mut orch = home.types(&[]);
+    orch.draws("ui.operate.first.keys.fix");
+    orch.types("\r\u{1b}");
+    let (code, text) = orch.ends();
+    assert_eq!(code, 1);
+    assert!(text.contains(&ko("open_cancelled")), "{text}");
+    // Where no page can be drawn, the same is said in plain text.
+    let (code, text) = home.types_plain(&[]).ends();
     assert_eq!(code, 1);
     assert!(text.contains(&ko("open_no_cli")), "{text}");
     home.claude();
@@ -324,6 +372,12 @@ fn nothing_is_made_until_the_machine_is_ready_and_the_person_agrees() {
 
     home.python();
     let mut orch = home.types(&[]);
+    orch.draws("ui.operate.first.same_vendor");
+    orch.types("\u{1b}");
+    let (code, text) = orch.ends();
+    assert_eq!(code, 1);
+    assert!(text.contains(&ko("open_cancelled")), "{text}");
+    let mut orch = home.types_plain(&[]);
     orch.shows("2.1.337");
     orch.types("q\r");
     let (code, text) = orch.ends();
@@ -336,6 +390,57 @@ fn nothing_is_made_until_the_machine_is_ready_and_the_person_agrees() {
     let text = String::from_utf8(out.stdout).unwrap();
     assert!(text.contains("claude 2.1.337"), "{text}");
     assert!(home.untouched());
+}
+
+/// §23.1: the CLI's own login runs on the person's terminal and the page comes back. Without a
+/// login the home still opens and says that no route exists; one made since is offered there
+/// as a change of the settings.
+#[test]
+fn a_login_starts_from_the_page_and_a_home_without_one_says_so() {
+    let home = Home::new();
+    home.python();
+    home.repository();
+    script(
+        &home.0.join("bin/claude"),
+        "#!/bin/sh\ncase \"$1 $2\" in\n'--version ') echo '2.1.337 (Claude Code)';;\n'auth status') test -e \"$HOME/in\";;\n'auth login') echo TYPE-HERE; read answer; test \"$answer\" = me && : > \"$HOME/in\";;\n*) exit 1;;\nesac\n",
+    );
+    let mut orch = home.types(&[]);
+    orch.draws("ui.operate.first.login_needed");
+    orch.draws("ui.operate.first.no_roles");
+    orch.types("l");
+    orch.shows("TYPE-HERE");
+    orch.types("me\r");
+    orch.draws("ui.operate.first.logged_in");
+    assert!(home.untouched());
+    fs::remove_file(home.0.join("in")).unwrap();
+    orch.types("\u{1b}");
+    assert_eq!(orch.ends().0, 1);
+
+    let mut orch = home.types(&[]);
+    orch.draws("ui.operate.first.no_roles");
+    orch.types("\r");
+    orch.opens();
+    orch.draws("todo.credential_missing.title");
+    orch.types("q");
+    assert_eq!(orch.ends().0, 0);
+    assert!(!home.0.join("config/control/routes.toml").exists());
+
+    fs::write(home.0.join("in"), "").unwrap();
+    let mut orch = home.types(&[]);
+    orch.draws("ui.operate.first.same_vendor");
+    orch.types("\r");
+    orch.opens();
+    // Nothing is applied until the person confirms it there.
+    orch.draws("todo.credential_missing.title");
+    orch.types("q");
+    assert_eq!(orch.ends().0, 0);
+    assert!(home.0.join("config/control/routes.toml").exists());
+    let paths = StatePaths::new(home.state());
+    assert!(
+        orch_engine::manager::install::offerings(&paths)
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[test]
