@@ -837,6 +837,8 @@ pub enum LandingBlockReason {
     GitFailed,
     /// An earlier undo of the goal has yet to reach the landed target.
     EarlierUndoWaits,
+    /// Canonical `main` holds work of another goal that the landed target does not have.
+    OtherWorkNotLanded,
 }
 
 impl LandingBlockReason {
@@ -1758,6 +1760,14 @@ pub(crate) fn apply_undo_goal(
             Ok(landing) => landing,
             Err((branch, reason)) => return Ok(UndoGoalOutcome::LandingBlocked { branch, reason }),
         };
+    if let Some(prep) = &prepared_landing
+        && other_work_not_landed(conn, canonical_repo, goal_id, &prep.old_sha)?
+    {
+        return Ok(UndoGoalOutcome::LandingBlocked {
+            branch: prep.branch.clone(),
+            reason: LandingBlockReason::OtherWorkNotLanded,
+        });
+    }
 
     // Write-ahead durable `committing` revert rows + goal-undo intent BEFORE mutating canonical
     // refs/heads/main so restart recovery can complete goal restoration and landing history.
@@ -2080,6 +2090,28 @@ fn precheck_landing_at_main(
             Err(reason) => Err((landed.branch, reason)),
         },
     )
+}
+
+/// Whether canonical `main` holds a merge of another goal that `landed_sha` does not. The reverts
+/// of an undo go on top of canonical `main`, so they would bring that work to the person too.
+fn other_work_not_landed(
+    conn: &Connection,
+    canonical_repo: &Path,
+    goal_id: &str,
+    landed_sha: &str,
+) -> Result<bool, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT m.candidate_sha FROM merges m JOIN cards c ON c.id = m.card_id \
+         WHERE m.status = 'merged' AND m.candidate_sha IS NOT NULL AND c.goal_id <> ?1 \
+         AND m.repo_id = (SELECT repo_id FROM goals WHERE id = ?1) \
+         ORDER BY m.merged_at DESC",
+    )?;
+    let commits = stmt
+        .query_map([goal_id], |r| r.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(commits
+        .iter()
+        .any(|sha| !landing::is_ancestor(canonical_repo, sha, landed_sha)))
 }
 
 /// The landed branch that an earlier undo of the goal has yet to reach. Its recorded intent
@@ -3010,6 +3042,35 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn undo_goal_never_brings_unlanded_work_of_another_goal_to_the_person() {
+        let mut f = RepoFixture::new();
+        let landed = land_to_main(&mut f);
+        let theirs = merge_on_canonical(&f, "unfinished.txt");
+        f.conn
+            .execute_batch(&format!(
+                "CREATE TEMP TABLE g AS SELECT * FROM goals WHERE id = 'G3';
+                 UPDATE g SET id = 'G4', state = 'active', phase = 'running';
+                 INSERT INTO goals SELECT * FROM g;
+                 CREATE TEMP TABLE c AS SELECT * FROM cards WHERE id = 'C00002';
+                 UPDATE c SET id = 'C00009', goal_id = 'G4', state = 'merged';
+                 INSERT INTO cards SELECT * FROM c;
+                 INSERT INTO merges (id, repo_id, card_id, status, candidate_sha, enqueued_at, \
+                 updated_at, merged_at) VALUES ('M9', 'R1', 'C00009', 'merged', '{theirs}', 1, 1, 1);"
+            ))
+            .unwrap();
+
+        let out =
+            execute_undo_goal(&mut f.conn, &f.canonical, Some(&f.source), "G3", NOW + 5.0).unwrap();
+        assert!(
+            matches!(&out, UndoGoalOutcome::LandingBlocked { branch, .. } if branch == "main"),
+            "{out:?}"
+        );
+        assert_eq!(canonical_main(&f), theirs, "nothing is undone");
+        assert_eq!(rev_parse_commit(&f.source, "refs/heads/main"), Some(landed));
+        assert!(!f.source.join("unfinished.txt").exists());
+    }
+
+    #[test]
     fn undo_last_merge_follows_a_later_landing_of_another_goal_on_the_same_branch() {
         let mut f = RepoFixture::new();
         land_to_main(&mut f);
@@ -3067,8 +3128,8 @@ pub(super) mod tests {
         assert_eq!(landed_branch(&moved), theirs);
     }
 
-    /// Undo M2 while the person switches to the landed branch during the checks.
-    fn undo_last_with_the_branch_taken(f: &mut RepoFixture) -> UndoLastOutcome {
+    /// Undo M2, with `meanwhile` done in the person's folder while the checks run.
+    fn undo_last_while(f: &mut RepoFixture, meanwhile: impl Fn(&Path)) -> UndoLastOutcome {
         let source = f.source.clone();
         execute_undo_last_merge_with_check(
             &mut f.conn,
@@ -3079,11 +3140,42 @@ pub(super) mod tests {
             "M2",
             NOW + 5.0,
             move |_, _| {
-                git_ok(&source, &["switch", "-q", "orch/G3"]);
+                meanwhile(&source);
                 Ok(true)
             },
         )
         .unwrap()
+    }
+
+    /// Undo M2 while another git command holds the landed branch, which only moving it shows.
+    fn undo_last_with_the_branch_locked(f: &mut RepoFixture) -> PathBuf {
+        let lock = f.source.join(".git/refs/heads/orch/G3.lock");
+        let held = lock.clone();
+        let out = undo_last_while(f, move |_| fs::write(&held, "").unwrap());
+        assert!(
+            matches!(out, UndoLastOutcome::LandingSyncFailed { .. }),
+            "{out:?}"
+        );
+        lock
+    }
+
+    #[test]
+    fn an_undo_changes_nothing_when_the_landed_branch_was_checked_out_during_the_checks() {
+        let mut f = RepoFixture::new();
+        f.land_to_branch();
+        let (main, landed) = (canonical_main(&f), landed_branch(&f));
+        let out = undo_last_while(&mut f, |source| {
+            git_ok(source, &["switch", "-q", "orch/G3"]);
+        });
+        assert_eq!(
+            out,
+            UndoLastOutcome::LandingBlocked {
+                branch: "orch/G3".to_owned(),
+                reason: LandingBlockReason::BranchCheckedOut,
+            }
+        );
+        assert_eq!((canonical_main(&f), landed_branch(&f)), (main, landed));
+        assert!(pending_undo(&f).is_none());
     }
 
     fn recover_now(f: &mut RepoFixture, now: f64) -> RecoveredReverts {
@@ -3101,15 +3193,11 @@ pub(super) mod tests {
     fn a_second_undo_waits_until_the_landed_branch_has_the_first_one() {
         let mut f = RepoFixture::new();
         f.land_to_branch();
-        let out = undo_last_with_the_branch_taken(&mut f);
-        assert!(
-            matches!(out, UndoLastOutcome::LandingSyncFailed { .. }),
-            "{out:?}"
-        );
+        let lock = undo_last_with_the_branch_locked(&mut f);
         let first = canonical_main(&f);
         let intent = pending_undo(&f);
         assert!(intent.is_some());
-        git_ok(&f.source, &["switch", "-q", "main"]);
+        fs::remove_file(lock).unwrap();
 
         // The branch is free again, but recovery has not run yet.
         let rest =
@@ -3157,17 +3245,15 @@ pub(super) mod tests {
     fn recovery_stops_waiting_for_a_landed_branch_the_person_moved_on() {
         let mut f = RepoFixture::new();
         f.land_to_branch();
-        let out = undo_last_with_the_branch_taken(&mut f);
-        assert!(
-            matches!(out, UndoLastOutcome::LandingSyncFailed { .. }),
-            "{out:?}"
-        );
+        let lock = undo_last_with_the_branch_locked(&mut f);
         assert_eq!(
             recover_now(&mut f, NOW + 15.0)
                 .blocked_landing_sync_goals
                 .len(),
             1
         );
+        fs::remove_file(lock).unwrap();
+        git_ok(&f.source, &["switch", "-q", "orch/G3"]);
         fs::write(f.source.join("human.txt"), "extra\n").unwrap();
         git_ok(&f.source, &["add", "."]);
         git_ok(&f.source, &["commit", "-q", "-m", "human commit"]);

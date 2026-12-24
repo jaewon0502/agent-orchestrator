@@ -104,3 +104,24 @@ fn r_reads_again_what_could_not_be_shown() {
     r.until_shown("read at last");
     assert!(r.none_sent());
 }
+
+/// The engine keeps the banner of a landing only while it runs, and writes the briefing before
+/// the landing.
+#[test]
+fn a_landed_goal_is_not_called_unlanded_once_its_banner_is_gone() {
+    let mut data = scenario("s5_undo_goal");
+    assert_eq!(data["snapshot"]["goals"][0]["phase"], "landed");
+    data["snapshot"]["banners"] = json!([]);
+    let before = json!({"target": "branch", "state": "not_landed",
+        "ref": null, "sha_short": null, "at": null});
+    for landing in [before, Value::Null] {
+        data["queries"]["briefing"]["landing"] = landing;
+        let mut r = Rig::start(&data, 0.0, OPERATE);
+        r.size = (110, 80);
+        r.key('g');
+        r.until_shown(ko(T::MyRepo));
+        let shown = r.draw();
+        assert!(shown.contains(ko(T::Landed)), "{shown}");
+        assert!(!shown.contains(ko(T::NotLanded)), "{shown}");
+    }
+}
