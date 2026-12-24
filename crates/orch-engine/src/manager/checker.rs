@@ -8,6 +8,7 @@ use std::path::Path;
 use std::sync::{Mutex, PoisonError};
 use std::time::Instant;
 
+use orch_contract::AttemptBrief;
 use sha2::{Digest, Sha256};
 
 use super::added::{self, MAX_SCAN_CHARS};
@@ -707,6 +708,14 @@ impl Evidence {
         });
         if !self.ran.is_empty() {
             report["ran"] = self.ran.clone().into();
+        }
+        // The other stages find fault with a test that did not fail, or with a proof.
+        if matches!(self.stage, "acceptance" | "full_test") {
+            let mut names = super::handoff::names(&self.tests.at_fault);
+            let left_out = names.len().saturating_sub(AttemptBrief::FAILED_TESTS_MAX);
+            names.truncate(AttemptBrief::FAILED_TESTS_MAX);
+            report["failed_tests"] = names.into();
+            report["failed_tests_left_out"] = left_out.into();
         }
         put_check_result(
             tx,
