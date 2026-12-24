@@ -28,6 +28,14 @@ use crate::{cards, protected};
 const CHECK_TIMEOUT: Duration = Duration::from_secs(1800);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(60);
 const TAIL: usize = 8 * 1024;
+/// The files that end pytest's search for a config, whatever they hold.
+const CONFIGS: [&str; 5] = [
+    "pytest.toml",
+    ".pytest.toml",
+    "pytest.ini",
+    ".pytest.ini",
+    "pyproject.toml",
+];
 /// Preflight results by the hash of the interpreter and its installed
 /// modules, so that a manager does not repeat the pytest runs every tick.
 type Probe = (Vec<String>, String);
@@ -415,6 +423,36 @@ struct Output {
     stdout: Vec<u8>,
 }
 
+/// Whether pytest finds a config at or above every path named in `args`. It then names test
+/// files from that config's folder, though the cards name them from the root of the
+/// repository. Only then does `--rootdir` change those names and nothing else: without such
+/// a config, pytest would also stop looking for one in the folders below.
+fn finds_config(work: &Path, args: &[String]) -> bool {
+    let mut above: Option<PathBuf> = None;
+    for arg in super::pytest_collect::path_args(args) {
+        let path = work.join(arg.split("::").next().unwrap_or_default());
+        let dir = if path.is_dir() {
+            path.as_path()
+        } else {
+            path.parent().unwrap_or(work)
+        };
+        above = Some(match above {
+            Some(all) => all
+                .components()
+                .zip(dir.components())
+                .take_while(|(a, b)| a == b)
+                .map(|(a, _)| a)
+                .collect(),
+            None => dir.to_owned(),
+        });
+    }
+    above.is_some_and(|dir| {
+        dir.ancestors()
+            .take_while(|dir| dir.starts_with(work))
+            .any(|dir| CONFIGS.iter().any(|name| dir.join(name).is_file()))
+    })
+}
+
 impl Local {
     /// Select a trusted Python environment and verify pytest, JUnit and the
     /// imports of the local test runner against synthetic files only.
@@ -576,9 +614,11 @@ impl Local {
         };
         dir.export(git, tree)?;
         let mut cmd = dir.command(&self.python)?;
-        cmd.args(["-B", "-m", "pytest"])
-            .args(&plan.argv[prefix..])
-            .envs(plan.env);
+        cmd.args(["-B", "-m", "pytest"]);
+        if finds_config(&dir.work, &plan.argv[prefix..]) {
+            cmd.arg("--rootdir=.");
+        }
+        cmd.args(&plan.argv[prefix..]).envs(plan.env);
         let site = dir.work.with_file_name("site");
         if let Some(source) = &self.source {
             let text = |path: &Path| {
@@ -607,7 +647,7 @@ impl Local {
         // sys.path. Keep built-in protections even on a narrower installation.
         let names: BTreeSet<String> = protected::builtin_shadow_names().into_iter().collect();
         let mut identity = Sha256::new();
-        identity.update(b"local-pytest-v2\0");
+        identity.update(b"local-pytest-v3\0");
         identity.update(self.python.as_os_str().as_encoded_bytes());
         let meta = self.python.metadata()?;
         identity.update(meta.dev().to_le_bytes());
@@ -1266,6 +1306,57 @@ def test_red():
             local.run(&git, &tree, &check, false),
             Err(Problem::Infra)
         ));
+    }
+
+    #[test]
+    fn tests_under_a_config_of_a_subfolder_keep_their_repository_paths() {
+        let Some(local) = test_local() else { return };
+        let root = tempfile::tempdir().unwrap();
+        let bare = root.path().join("bare.git");
+        let git = Git::new(&root.path().join("gitconfig"), GitOptions::default()).unwrap();
+        git.run(
+            &["init", "--bare", "-q", bare.to_str().unwrap()],
+            &Default::default(),
+        )
+        .unwrap();
+        let git = Canonical::new(git, &bare);
+        let work = root.path().join("work");
+        for (path, text) in [
+            (
+                "backend/pyproject.toml",
+                "[tool.pytest.ini_options]\npythonpath = [\"lib\"]\n",
+            ),
+            ("backend/lib/shop.py", "PRICE = 1\n"),
+            (
+                "backend/tests/test_app.py",
+                "import shop\n\ndef test_x():\n    assert shop.PRICE == 2\n",
+            ),
+            ("frontend/tests/test_page.py", "def test_y(): pass\n"),
+        ] {
+            let path = work.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+        let tree = git.collect_tree(&work, &CollectOpts::default()).unwrap();
+        let mut check = DoneCriterion {
+            runner: PYTEST.into(),
+            argv: vec!["pytest".into(), "backend/tests/test_app.py".into()],
+            expect: Expect {
+                tests_min: 1,
+                failed: 0,
+                skipped: 0,
+            },
+        };
+        let ids = |check: &DoneCriterion| {
+            let run = local.run(&git, &tree, check, false).unwrap();
+            assert_eq!(run.report.failed(), 1);
+            let cases = run.report.cases.into_iter();
+            cases.map(|c| c.id).collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&check), ["backend/tests/test_app.py::test_x"]);
+        // The config is below what these have in common, and pytest still has to find it.
+        check.argv.push("frontend/tests".into());
+        assert_eq!(ids(&check).len(), 2);
     }
 
     #[test]
