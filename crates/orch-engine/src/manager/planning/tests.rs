@@ -1676,13 +1676,25 @@ fn the_countdown_follows_the_mode_a_person_changes_the_goal_to() -> Test {
     let _ = open(&room, &mut measure, &script).step(&mut Nothing::default());
     assert_eq!(room.phase(), GoalPhase::Running);
 
-    room.db
-        .execute("UPDATE goals SET phase = 'landed' WHERE id = 'G2'", [])?;
-    let late = ActionParams::GoalSetApprovalMode {
-        goal_id: room.goal.clone(),
-        mode: ApprovalMode::Auto,
-    };
-    assert_eq!(room.send(None, late).status, ActionStatus::Rejected);
+    // A finished goal has only its landing left. Auto would land it at once, and the question
+    // does not say where. Taking Auto back is always possible.
+    for (phase, mode, status) in [
+        ("briefing", ApprovalMode::Auto, ActionStatus::Rejected),
+        (
+            "briefing",
+            ApprovalMode::ReviewImportant,
+            ActionStatus::NeedsConfirm,
+        ),
+        ("landed", ApprovalMode::Auto, ActionStatus::Rejected),
+    ] {
+        room.db
+            .execute("UPDATE goals SET phase = ?1 WHERE id = 'G2'", [phase])?;
+        let params = ActionParams::GoalSetApprovalMode {
+            goal_id: room.goal.clone(),
+            mode,
+        };
+        assert_eq!(room.send(None, params).status, status, "{phase} {mode:?}");
+    }
     Ok(())
 }
 

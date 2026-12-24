@@ -1069,8 +1069,8 @@ impl Board {
             let _ = self.publish(conn, facts, now);
             return Ok(lock(&self.gate).finish(req, response));
         }
-        if let ActionParams::GoalSetApprovalMode { goal_id, .. } = &req.params
-            && let Some(response) = approval_mode_rejection(conn, req, goal_id)
+        if let ActionParams::GoalSetApprovalMode { goal_id, mode } = &req.params
+            && let Some(response) = approval_mode_rejection(conn, req, goal_id, *mode)
                 .map_err(|()| WireError::new(ErrorCode::Internal))?
         {
             let _ = self.publish(conn, facts, now);
@@ -3783,11 +3783,13 @@ fn blueprint_revise_action(
 }
 
 /// The answer of a `goal_set_approval_mode` that does nothing: a malformed request, an unknown
-/// goal, or one that is over.
+/// goal, or one with no step left for the mode. A finished goal has only its landing left: Auto
+/// would do that at once, and the question before it does not say so.
 fn approval_mode_rejection(
     conn: &Connection,
     req: &ActionRequest,
     goal_id: &str,
+    mode: ApprovalMode,
 ) -> Result<Option<ActionResponse>, ()> {
     if parse_canonical_id(goal_id, Some(Kind::Goal)).is_err()
         || req.item_id.is_some()
@@ -3806,17 +3808,12 @@ fn approval_mode_rejection(
     let Some(meta) = orch_store::v4::get_goal_v4_meta(conn, goal_id).map_err(drop)? else {
         return Ok(Some(not_found_response(req)));
     };
-    let over = matches!(
-        meta.phase.as_str(),
-        "cancelled" | "done" | "landed" | "seed_only"
-    );
-    Ok(over.then(|| {
-        crate::control::rejected(
-            req.request_id.clone(),
-            ErrorCode::Conflict.as_str(),
-            MessageKey::ErrorConflict,
-        )
-    }))
+    let over = match meta.phase.as_str() {
+        "cancelled" | "done" | "landed" | "seed_only" => true,
+        "briefing" => mode == ApprovalMode::Auto,
+        _ => false,
+    };
+    Ok(over.then(|| conflict_response(req)))
 }
 
 /// `goal_set_approval_mode` (§24.3): who approves the steps of this goal from here on.
@@ -3827,7 +3824,7 @@ fn goal_set_approval_mode_action(
     mode: ApprovalMode,
     now: f64,
 ) -> Result<ActionResponse, ()> {
-    if let Some(rejection) = approval_mode_rejection(conn, req, goal_id)? {
+    if let Some(rejection) = approval_mode_rejection(conn, req, goal_id, mode)? {
         return Ok(rejection);
     }
     match set_approval_mode(conn, goal_id, req.expect.blueprint.as_ref(), mode, now) {
