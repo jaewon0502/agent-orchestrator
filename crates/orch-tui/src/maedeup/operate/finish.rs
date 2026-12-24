@@ -470,14 +470,12 @@ fn draw(v: &View, out: &mut Lines) -> Focus {
             heading(l, T::PickLanding, out);
             let all = landings(v);
             for (n, target) in all.iter().enumerate() {
+                // Only the engine knows which branch it will be. Its question names it.
                 let (name, what) = match target {
-                    LandingTarget::Main => (T::LandMain.text(l).to_owned(), T::LandMainWhat),
-                    _ => (
-                        format!("{} orch/{}", T::LandBranch.text(l), plain(&v.goal.goal_id)),
-                        T::LandBranchWhat,
-                    ),
+                    LandingTarget::Main => (T::LandMain, T::LandMainWhat),
+                    _ => (T::LandBranch, T::LandBranchWhat),
                 };
-                choice(l, n, &name, what, out);
+                choice(l, n, name.text(l), what, out);
             }
             none_left(l, all.is_empty(), out);
             None

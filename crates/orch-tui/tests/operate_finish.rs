@@ -434,7 +434,9 @@ fn landing_asks_for_a_place_and_the_engines_question_before_it_happens_once() {
     r.menu('2', T::PickLanding);
     assert!(r.sent().is_empty());
     let shown = r.draw();
-    assert!(shown.contains(ko(T::LandBranchWhat)) && shown.contains("orch/G3"));
+    assert!(shown.contains(ko(T::LandBranchWhat)));
+    // The branch can be another one by now, and only the engine knows it.
+    assert!(!shown.contains("orch/G3"), "{shown}");
     // Not one of the offered places.
     r.key('3');
     assert!(!r.screen.busy());
