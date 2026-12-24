@@ -700,9 +700,15 @@ fn a_decision_the_engine_does_not_run_is_shown_without_a_request() {
     r.enter();
     assert_eq!(r.screen.notice(), Some(T::Unsupported));
 
-    let mut r = Rig::load("hold_blocked", 16.0);
+    // Only the choice that this page cannot do stands behind the key.
+    let mut data = scenario("hold_blocked");
+    data["queries"]["diagnosis"]["actions"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|a| a["key"] != "3" || a["action"] == "hold_edit_card");
+    let mut r = Rig::start(&data, 16.0, OPERATE);
     r.diagnose();
-    r.key('5');
+    r.key('3');
     assert_eq!(r.screen.notice(), Some(T::Unsupported));
     assert!(r.sent().is_empty());
 }

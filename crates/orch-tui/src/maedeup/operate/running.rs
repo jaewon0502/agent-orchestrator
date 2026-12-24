@@ -16,10 +16,10 @@ use crate::{
     },
 };
 use orch_contract::{
-    ActionKind, ActionResult, ActionSpec, ActivityVerb, AttemptMode, CardRow, CardState,
-    EngineState, Expect, FailureDiagnosis, HoldBrief, HoldKind, LeaseState, Locale, MessageKey,
-    Milestone, Outcome, PlainMessageRef, PremiseReport, ProofBundle, ProofFailedRef, RouteOption,
-    RunMode, Snapshot, TodoItem, TodoKind, Urgency, ids::Kind,
+    ActionKind, ActionResult, ActionSpec, ActivityVerb, AttemptMode, CardRow, CardState, CauseAsk,
+    CauseAskState, EngineState, Expect, FailureDiagnosis, HoldBrief, HoldKind, LeaseState, Locale,
+    MessageKey, Milestone, Outcome, PlainMessageRef, PremiseReport, ProofBundle, ProofFailedRef,
+    RouteOption, RunMode, Snapshot, TodoItem, TodoKind, Urgency, ids::Kind,
 };
 use ratatui::{crossterm::event::KeyCode, style::Color, text::Line};
 use serde_json::{Value, json};
@@ -219,11 +219,11 @@ fn report<'a>(v: &View<'a>) -> Option<&'a FailureDiagnosis> {
 /// request depends on them.
 fn content(v: &View) -> Value {
     let s = v.snapshot;
-    let holds: Vec<(&str, &Option<HoldBrief>)> = s
+    let holds: Vec<(&str, &Option<HoldBrief>, Option<CauseAskState>)> = s
         .cards
         .iter()
         .filter(|c| c.goal_id == v.goal.goal_id && c.state == CardState::Held)
-        .map(|c| (c.card_id.as_str(), &c.hold))
+        .map(|c| (c.card_id.as_str(), &c.hold, c.cause_ask))
         .collect();
     json!({
         "rows": rows(s, &v.goal.goal_id).collect::<Vec<_>>(),
@@ -376,7 +376,7 @@ struct Answer<'a> {
 
 /// The answers to a hold in the engine's order, one row each. The engine puts two actions on
 /// `3` and on `4`, and `2` has one answer for each route. Editing a card needs its current
-/// file, which no query returns, and the engine does not run `hold_ask_ai`: neither is one.
+/// file, which no query returns, so it is none.
 fn answers<'a>(v: &View, row: &TodoItem, d: &'a FailureDiagnosis) -> Vec<Answer<'a>> {
     let mut all = Vec::new();
     for spec in &d.actions {
@@ -409,6 +409,7 @@ fn answers<'a>(v: &View, row: &TodoItem, d: &'a FailureDiagnosis) -> Vec<Answer<
             ActionKind::HoldSkipCard => add(None, Some(P::HoldSkipCard { card_id })),
             ActionKind::HoldOpenWorkspace => add(None, Some(P::HoldOpenWorkspace { card_id })),
             ActionKind::HoldWorkspaceDone => add(None, Some(P::HoldWorkspaceDone { card_id })),
+            ActionKind::HoldAskAi => add(None, Some(P::HoldAskAi { card_id })),
             _ => {}
         }
     }
@@ -1158,6 +1159,9 @@ fn draw_hold(v: &View, row: &TodoItem, d: &FailureDiagnosis, out: &mut Lines) ->
     if let Some(gate) = &d.same_gate {
         out.push(Line::from(span(notice(l, gate), GOLD)));
     }
+    if let Some(ask) = &d.cause_ask {
+        guess(l, ask, out);
+    }
     title(T::Tries, l, out);
     for (n, attempt) in d.attempts.iter().enumerate() {
         let model = &attempt.model;
@@ -1206,6 +1210,23 @@ fn draw_hold(v: &View, row: &TodoItem, d: &FailureDiagnosis, out: &mut Lines) ->
     }
     missing(l, d.log_tail.is_empty(), out);
     focus
+}
+
+/// What the AI said that the person asked about this hold. It stands under a title that calls
+/// it a guess, and its hint is only text here: the person sends one with the hint of the hold.
+fn guess(l: Locale, ask: &CauseAsk, out: &mut Lines) {
+    title(T::AiGuess, l, out);
+    if ask.state == CauseAskState::Asked {
+        out.push(Line::from(span(T::AiAsked.text(l), MUTED)));
+    }
+    if let Some(failed) = &ask.failed {
+        out.push(Line::from(span(notice(l, failed), GOLD)));
+    }
+    if let Some(explain) = &ask.explain {
+        block(l, &explain.summary, out);
+        out.push(Line::from(span(T::AiHint.text(l), MUTED)));
+        block(l, &explain.suggested_hint, out);
+    }
 }
 
 /// An empty part can mean that there was nothing or that it was not read.
