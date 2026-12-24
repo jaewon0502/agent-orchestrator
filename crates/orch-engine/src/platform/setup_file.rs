@@ -43,8 +43,20 @@ fn read(paths: &StatePaths) -> Map<String, Value> {
         .unwrap_or_else(|| Map::from_iter([("v".to_owned(), json!(1))]))
 }
 
-fn write(paths: &StatePaths, fields: Map<String, Value>) -> io::Result<()> {
-    write_file(&path(paths), &format!("{}\n", Value::Object(fields)), 0o600)
+/// Change the fields with `edit`, which says whether it did. No other process changes them in
+/// between: `orch cred add` writes here while a manager runs.
+fn change(
+    paths: &StatePaths,
+    edit: impl FnOnce(&mut Map<String, Value>) -> bool,
+) -> io::Result<()> {
+    // The folder is locked and not the file, which each change replaces. Dropped, it is free.
+    let folder = std::fs::File::open(&paths.root)?;
+    folder.lock()?;
+    let mut fields = read(paths);
+    if edit(&mut fields) {
+        write_file(&path(paths), &format!("{}\n", Value::Object(fields)), 0o600)?;
+    }
+    Ok(())
 }
 
 /// What the promotion recorded of each step, in the wizard's order: `ok`, `failed` or
@@ -86,11 +98,7 @@ pub fn record_step(paths: &StatePaths, step: PromoteStep, status: StepStatus) ->
 /// # Errors
 /// The file cannot be written.
 pub fn forget_steps(paths: &StatePaths) -> io::Result<()> {
-    let mut fields = read(paths);
-    if fields.remove("promote").is_none() {
-        return Ok(());
-    }
-    write(paths, fields)
+    change(paths, |fields| fields.remove("promote").is_some())
 }
 
 /// When the person last stored a value of each kind (`orch cred add`). The values themselves
@@ -131,13 +139,14 @@ pub fn record_channel(paths: &StatePaths, channel: &str) -> io::Result<()> {
 
 /// Set `name` of the object `part`.
 fn put(paths: &StatePaths, part: &str, name: &str, value: Value) -> io::Result<()> {
-    let mut fields = read(paths);
-    let inner = fields.entry(part).or_insert_with(|| json!({}));
-    if !inner.is_object() {
-        *inner = json!({});
-    }
-    inner[name] = value;
-    write(paths, fields)
+    change(paths, |fields| {
+        let inner = fields.entry(part).or_insert_with(|| json!({}));
+        if !inner.is_object() {
+            *inner = json!({});
+        }
+        inner[name] = value;
+        true
+    })
 }
 
 fn valid_prefix(prefix: &str) -> bool {
@@ -176,12 +185,11 @@ pub fn label_prefix(paths: &StatePaths, commands: &dyn Commands) -> io::Result<S
             ("computer", name, prefix)
         }
     };
-    let mut fields = read(paths);
-    fields.insert(
-        "names".to_owned(),
-        json!({"kind": kind, "name": name, "label_prefix": prefix}),
-    );
-    write(paths, fields)?;
+    let names = json!({"kind": kind, "name": name, "label_prefix": prefix});
+    change(paths, |fields| {
+        fields.insert("names".to_owned(), names);
+        true
+    })?;
     Ok(prefix)
 }
 
@@ -300,6 +308,24 @@ mod tests {
             let paths = StatePaths::new(dir.path());
             assert_eq!(label_prefix(&paths, &tools).unwrap(), prefix);
         }
+    }
+
+    /// `orch cred add` notes a value while the manager records a step.
+    #[test]
+    fn changes_made_at_the_same_time_are_all_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = StatePaths::new(dir.path());
+        std::thread::scope(|s| {
+            for writer in 0..4 {
+                let paths = &paths;
+                s.spawn(move || {
+                    for n in 0..10 {
+                        record_credential(paths, &format!("k{writer}-{n}"), 1.0).unwrap();
+                    }
+                });
+            }
+        });
+        assert_eq!(credentials(&paths).len(), 40);
     }
 
     #[test]
