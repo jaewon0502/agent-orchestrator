@@ -1000,7 +1000,7 @@ fn offer(
     rounds: i64,
     now: f64,
 ) -> Result<()> {
-    let safety = limit_safety(conn, cx, bp, now)?;
+    let safety = limit_safety(conn, cx, bp, specs.len(), now)?;
     let plan = draft::preview(specs, bp, rounds, Vec::new(), safety);
     let deadline = goes_on(cx, s).then_some(now + COUNTDOWN_S);
     session::set_plan_preview_with_specs(conn, &s.goal_id, &plan, Some(specs), None, deadline, now)
@@ -1013,17 +1013,20 @@ fn goes_on(cx: &Context<'_>, s: &Phase0Session) -> bool {
     cx.watched || s.approval_mode == ApprovalMode::Auto
 }
 
-/// The plan may use any account, so it spills only when every one of them would (`U20`, `U44`).
+/// The plan may use any account, so it spills only when every one of them would (`U20`, `U44`)
+/// with what the `cards` of the plan are expected to take (§26.13).
 fn limit_safety(
     conn: &Connection,
     cx: &Context<'_>,
     bp: &Blueprint,
+    cards: usize,
     now: f64,
 ) -> Result<LimitSafety> {
     let Some(facts) = cx.facts.filter(|f| !f.quota_accounts.is_empty()) else {
         return Ok(LimitSafety::Unknown);
     };
     let rows = crate::quota::derive_limit_rows(conn, &facts.quota_accounts, now)?;
+    let rise = crate::quota::expected_rise(conn, &rows, cards, now)?;
     let reserve = u8::try_from(bp.contracts.work.limits.human_reserve_pct).unwrap_or(100);
     let rank = |s: &LimitSafety| match s {
         LimitSafety::Ok => 0,
@@ -1034,7 +1037,7 @@ fn limit_safety(
     Ok(facts
         .quota_accounts
         .iter()
-        .map(|a| crate::quota::account_safety(&rows, &a.account, reserve, 0.0))
+        .map(|a| crate::quota::account_safety(&rows, &rise, &a.account, reserve))
         .min_by_key(rank)
         .unwrap_or(LimitSafety::Unknown))
 }

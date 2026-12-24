@@ -17,12 +17,8 @@ use serde_json::Value;
 use crate::manager::live::READING_HOLDS_S;
 use crate::pasted;
 use crate::phase0::gate;
+use crate::quota::{SAME_RESET_S, WEEKLY};
 use crate::router::same_model;
-
-/// The names the CLIs give their weekly plan window.
-const WEEKLY: [&str; 2] = ["seven_day", "weekly"];
-/// Two readings belong to one window when their reset times are this close.
-const SAME_RESET_S: f64 = 60.0;
 
 struct Offering {
     model: String,

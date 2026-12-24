@@ -10,6 +10,16 @@ use orch_contract::limits::{LimitAccount, derive_limit_row, safety_from_knowledg
 use orch_contract::{LimitObservation, LimitRow, LimitSafety, QuotaKnowledge, QuotaSource};
 use orch_store::{Connection, StoreError, v4};
 
+/// The names the CLIs give their weekly plan window.
+pub(crate) const WEEKLY: [&str; 2] = ["seven_day", "weekly"];
+/// Two readings belong to one window when their reset times are this close.
+pub(crate) const SAME_RESET_S: f64 = 60.0;
+
+/// Pairs of readings a forecast needs before it says anything (§26.13).
+const FORECAST_PAIRS: usize = 3;
+/// How far back the work is read that says what one card takes.
+const CARD_HISTORY_S: f64 = 30.0 * 86_400.0;
+
 /// Percentage margin below the reserve ceiling that raises [`LimitSafety::Caution`].
 pub const CAUTION_MARGIN_PCT: f64 = 10.0;
 
@@ -190,17 +200,25 @@ pub fn forecast_safety(
 
 /// Aggregate [`LimitSafety`] across all rows belonging to `account`: the strictest known
 /// verdict (`MaySpillApi > Caution > Ok`), or [`LimitSafety::Unknown`] when no window of
-/// `account` is known.
+/// `account` is known. `projected_add_pct` goes by the place in `rows`; a row past its end
+/// has nothing added.
 #[must_use]
 pub fn account_safety(
     rows: &[LimitRow],
+    projected_add_pct: &[f64],
     account: &str,
     human_reserve_pct: u8,
-    projected_add_pct: f64,
 ) -> LimitSafety {
     let mut best: Option<LimitSafety> = None;
-    for row in rows.iter().filter(|r| r.account == account) {
-        let s = forecast_safety(row, human_reserve_pct, projected_add_pct);
+    let added = projected_add_pct
+        .iter()
+        .copied()
+        .chain(std::iter::repeat(0.0));
+    for (row, add) in rows.iter().zip(added) {
+        if row.account != account {
+            continue;
+        }
+        let s = forecast_safety(row, human_reserve_pct, add);
         if s == LimitSafety::Unknown {
             continue;
         }
@@ -210,6 +228,82 @@ pub fn account_safety(
         });
     }
     best.unwrap_or(LimitSafety::Unknown)
+}
+
+/// How many percentage points each window of `rows` is expected to rise if its account did
+/// `cards` more cards alone (§26.13). It stays 0 where the records do not say, and for a window
+/// shorter than a week: work that fills one waits for its reset.
+///
+/// # Errors
+/// Returns [`StoreError`] on SQLite failure.
+pub fn expected_rise(
+    conn: &Connection,
+    rows: &[LimitRow],
+    cards: usize,
+    now: f64,
+) -> Result<Vec<f64>, StoreError> {
+    let history = orch_store::slop::report(conn, Some(now - CARD_HISTORY_S))?;
+    if history.merged_cards == 0 {
+        return Ok(Vec::new());
+    }
+    #[allow(clippy::cast_precision_loss)]
+    let ahead = (history.merged_card_spend.tokens + history.judge.tokens) as f64
+        / history.merged_cards as f64
+        * cards as f64;
+    rows.iter()
+        .map(|row| match row.window.as_deref() {
+            Some(window) if WEEKLY.contains(&window) => {
+                Ok(rise_per_token(conn, &row.account, window)?.map_or(0.0, |rise| rise * ahead))
+            }
+            _ => Ok(0.0),
+        })
+        .collect()
+}
+
+/// The percentage points a window rises for each token orch spends on the account: the median
+/// over the pairs of readings between which it rose, `None` with too few of them. Readings that
+/// say the same are one: a CLI rounds what it tells.
+fn rise_per_token(
+    conn: &Connection,
+    account: &str,
+    window: &str,
+) -> Result<Option<f64>, StoreError> {
+    let read = v4::list_quota_observations(conn, account, window)?;
+    let mut spent = conn.prepare(
+        "SELECT COALESCE(SUM(l.tokens_in + l.tokens_out + l.cache_write_tokens), 0) \
+         FROM ledger l JOIN offerings o ON o.id = l.offering_id \
+         WHERE o.limit_owner = ?1 AND l.ts > ?2 AND l.ts <= ?3 AND l.paid IS NOT 1",
+    )?;
+    let mut rises = Vec::new();
+    let mut from: Option<&v4::QuotaObservationRow> = None;
+    for seen in &read {
+        let one_window = |a: &v4::QuotaObservationRow| match (a.resets_at, seen.resets_at) {
+            (Some(a), Some(b)) => (a - b).abs() < SAME_RESET_S,
+            (a, b) => a == b,
+        };
+        let Some(first) = from.filter(|a| one_window(a) && a.used_frac <= seen.used_frac) else {
+            from = Some(seen);
+            continue;
+        };
+        if seen.used_frac > first.used_frac {
+            let tokens: f64 =
+                spent.query_row((account, first.observed_at, seen.observed_at), |r| r.get(0))?;
+            if tokens > 0.0 {
+                rises.push((seen.used_frac - first.used_frac) * 100.0 / tokens);
+            }
+            from = Some(seen);
+        }
+    }
+    if rises.len() < FORECAST_PAIRS {
+        return Ok(None);
+    }
+    rises.sort_by(f64::total_cmp);
+    let mid = rises.len() / 2;
+    Ok(Some(if rises.len() % 2 == 1 {
+        rises[mid]
+    } else {
+        f64::midpoint(rises[mid - 1], rises[mid])
+    }))
 }
 
 fn stricter_safety(a: LimitSafety, b: LimitSafety) -> LimitSafety {
@@ -344,6 +438,106 @@ mod tests {
         assert_eq!(after_reset[1].used_pct, None);
     }
 
+    /// Four cards took 250,000 tokens each, and the weekly window rose 10 points for a million.
+    #[test]
+    fn a_plan_is_expected_to_take_what_the_cards_before_it_took() {
+        let (_dir, mut conn) = v4_db();
+        let now = 2_000_000.0;
+        conn.execute_batch(
+            "INSERT INTO repos(id, source_path, canonical_path, default_branch, created_at)
+                 VALUES ('R1', 'src', 'r.git', 'main', 1);
+             INSERT INTO goals(id, repo_id, prompt, state, allowed_effects, created_at, updated_at)
+                 VALUES ('G1', 'R1', 'goal', 'active', '[]', 1, 1);
+             INSERT INTO lineages(id, repo_id, owns_paths, test_ids, created_at, updated_at)
+                 VALUES ('L1', 'R1', '[]', '[]', 1, 1);
+             INSERT INTO offerings(id, harness, route, model_alias, model, model_vendor,
+                                   limit_owner, updated_at)
+                 VALUES ('o1', 'claude', 'claude_plan', 'a', 'm', 'anthropic', 'anthropic:me', 1),
+                        ('o2', 'agy', 'google_plan', 'b', 'n', 'google', 'google:me', 1);",
+        )
+        .unwrap();
+        let read = |conn: &mut Connection, at: f64, used_frac: f64, resets_at: f64| {
+            let account = "anthropic:me".to_owned();
+            for window in ["seven_day", "five_hour"] {
+                record_observation(
+                    conn,
+                    &LimitObservation {
+                        account: account.clone(),
+                        window: window.into(),
+                        used_frac,
+                        resets_at: Some(resets_at),
+                        observed_at: at,
+                        source: QuotaSource::Passive,
+                    },
+                )
+                .unwrap();
+            }
+        };
+        let work = |conn: &Connection, card: &str, at: f64| {
+            conn.execute_batch(&format!(
+                "INSERT INTO cards(id, goal_id, repo_id, lineage_id, slug, kind, spec, state,
+                                   created_at, updated_at)
+                     VALUES ('{card}', 'G1', 'R1', 'L1', '{card}', 'build', '{{}}', 'merged', 1, 1);
+                 INSERT INTO attempts(id, card_id, lineage_id, role, offering_id, host_id, base_sha,
+                                      start_tree, started_at, ended_at, outcome, tokens_in,
+                                      tokens_out)
+                     VALUES ('A{card}', '{card}', 'L1', 'build', 'o1', 'h', 'b', 't', {at}, {at},
+                             'succeeded', 200000, 50000);
+                 INSERT INTO ledger(ts, attempt_id, offering_id, tokens_in, tokens_out, role_tag)
+                     VALUES ({at}, 'A{card}', 'o1', 200000, 50000, 'build'),
+                            ({at}, NULL, 'o2', 9000000, 0, 'plan');"
+            ))
+            .unwrap();
+        };
+        let accounts = [AccountSpec {
+            account: "anthropic:me".into(),
+            vendor: "anthropic".into(),
+            unobserved_source: QuotaSource::Passive,
+            concurrency_cap: None,
+        }];
+        let rise = |conn: &Connection, cards: usize| {
+            let rows = derive_limit_rows(conn, &accounts, now).unwrap();
+            let rise = expected_rise(conn, &rows, cards, now).unwrap();
+            let of = |window: &str| {
+                let at = rows
+                    .iter()
+                    .position(|r| r.window.as_deref() == Some(window));
+                at.and_then(|at| rise.get(at)).map(|r| r.round())
+            };
+            (of("seven_day"), of("five_hour"))
+        };
+        // The week before ended at 90 %. Its reset is no fall in use.
+        read(&mut conn, now - 9_000.0, 0.90, now - 8_000.0);
+        let reset = now + 86_400.0;
+        read(&mut conn, now - 7_000.0, 0.10, reset);
+        work(&conn, "C1", now - 6_500.0);
+        read(&mut conn, now - 6_400.0, 0.10, reset);
+        read(&mut conn, now - 6_000.0, 0.125, reset);
+        work(&conn, "C2", now - 5_500.0);
+        read(&mut conn, now - 5_000.0, 0.15, reset);
+        assert_eq!(
+            rise(&conn, 8),
+            (Some(0.0), Some(0.0)),
+            "two pairs say nothing"
+        );
+
+        // The person used the account too: one pair that is far off moves no median.
+        work(&conn, "C3", now - 4_500.0);
+        read(&mut conn, now - 4_000.0, 0.45, reset);
+        work(&conn, "C4", now - 3_500.0);
+        read(&mut conn, now - 100.0, 0.475, reset);
+        assert_eq!(rise(&conn, 8), (Some(20.0), Some(0.0)));
+
+        let rows = derive_limit_rows(&conn, &accounts, now).unwrap();
+        let safety = |cards: usize| {
+            let rise = expected_rise(&conn, &rows, cards, now).unwrap();
+            account_safety(&rows, &rise, "anthropic:me", 20)
+        };
+        assert_eq!(safety(4), LimitSafety::Ok);
+        assert_eq!(safety(14), LimitSafety::Caution);
+        assert_eq!(safety(24), LimitSafety::MaySpillApi);
+    }
+
     #[test]
     fn safety_human_reserve_and_u17_save_order_hold() {
         let (_dir, mut conn) = v4_db();
@@ -417,26 +611,26 @@ mod tests {
         assert!(allows_auto_dispatch(&rows, "openai-plus", 20)); // Unknown does not hard-block.
 
         assert_eq!(
-            account_safety(&rows, "anthropic-pro", 20, 0.0),
+            account_safety(&rows, &[], "anthropic-pro", 20),
             LimitSafety::MaySpillApi
         );
         assert_eq!(
-            account_safety(&rows, "google-pro", 20, 0.0),
+            account_safety(&rows, &[], "google-pro", 20),
             LimitSafety::Ok
         );
         assert_eq!(
-            account_safety(&rows, "google-pro", 20, 15.0),
+            account_safety(&rows, &[15.0; 4], "google-pro", 20),
             LimitSafety::Caution
         );
         assert_eq!(
-            account_safety(&rows, "google-pro", 20, 40.0),
+            account_safety(&rows, &[40.0; 4], "google-pro", 20),
             LimitSafety::MaySpillApi
         );
         assert_eq!(
-            account_safety(&rows, "openai-plus", 20, 50.0),
+            account_safety(&rows, &[50.0; 4], "openai-plus", 20),
             LimitSafety::Unknown
         );
-        assert!(!account_safety(&rows, "openai-plus", 20, 50.0).pauses_countdown());
+        assert!(!account_safety(&rows, &[50.0; 4], "openai-plus", 20).pauses_countdown());
 
         // U17 save_order: earlier entries spent first, later entries saved for last.
         let refs: Vec<&AccountSpec> = accounts.iter().collect();
