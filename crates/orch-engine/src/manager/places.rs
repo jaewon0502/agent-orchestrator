@@ -314,13 +314,18 @@ impl<'a> Places<'a> {
     }
 
     pub fn admit(&mut self, now: f64, reservations: &[Reservation], new_peak: i64) -> bool {
+        if !self.mac_enabled {
+            self.blocked = vec!["Mac workers are disabled"];
+            return false;
+        }
         let settled = self.gate.may_decide(now);
         self.decide(now, reservations, new_peak, settled)
     }
 
     /// Whether a review, a check or a judge, may take `peak` beside the workers that hold
     /// `reservations`, and whether the disk is short. All it may take is set aside from its
-    /// start, so it neither waits for the last worker to settle nor makes the next one wait.
+    /// start, so it neither waits for the last worker to settle nor makes the next one wait. It
+    /// goes on where the person switched the Mac off for new workers.
     pub(super) fn admit_review(
         &mut self,
         conn: &mut orch_store::Connection,
@@ -341,9 +346,7 @@ impl<'a> Places<'a> {
         settled: bool,
     ) -> bool {
         self.blocked.clear();
-        if !self.mac_enabled {
-            self.blocked.push("Mac workers are disabled");
-        } else if let (Some(state), Some(point)) = (&self.state, &self.point) {
+        if let (Some(state), Some(point)) = (&self.state, &self.point) {
             if state.admit_stopped {
                 self.blocked.extend(state.reasons.iter().map(reason));
                 if self.blocked.is_empty() {

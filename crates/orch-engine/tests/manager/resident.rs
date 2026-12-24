@@ -6782,6 +6782,23 @@ fn a_judge_that_is_switched_off_is_asked_for_once() {
     assert_eq!(row.created_at, 5.0);
 }
 
+/// Apply the first policy again at `at`, with `[hosts.mac] enabled = on`.
+fn switch_mac(f: &Registered, on: bool, at: i64) {
+    let files: String = f
+        .conn
+        .query_row(
+            "SELECT files FROM policy_snapshots ORDER BY applied_at LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let mut files: std::collections::BTreeMap<String, String> =
+        serde_json::from_str(&files).unwrap();
+    let hosts = files.get_mut("hosts.toml").unwrap();
+    *hosts = hosts.replacen("enabled = true", &format!("enabled = {on}"), 1);
+    keep_snapshot(&f.conn, &files, at);
+}
+
 /// `[hosts.mac] enabled = false` starts no worker: the cards wait and say why, a worker that runs
 /// ends as ever, and work goes on once the Mac is on again.
 #[test]
@@ -6790,21 +6807,6 @@ fn a_mac_switched_off_in_the_hosts_file_only_starts_nothing() {
         return;
     };
     let f = competing_cards();
-    let switch = |on: bool, at: i64| {
-        let files: String = f
-            .conn
-            .query_row(
-                "SELECT files FROM policy_snapshots ORDER BY applied_at LIMIT 1",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        let mut files: std::collections::BTreeMap<String, String> =
-            serde_json::from_str(&files).unwrap();
-        let hosts = files.get_mut("hosts.toml").unwrap();
-        *hosts = hosts.replacen("enabled = true", &format!("enabled = {on}"), 1);
-        keep_snapshot(&f.conn, &files, at);
-    };
     let clock = Manual(Cell::new(Fixed.now()));
     let mut measure = || {
         Some(Point::Mac(MacPoint {
@@ -6818,7 +6820,7 @@ fn a_mac_switched_off_in_the_hosts_file_only_starts_nothing() {
         Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &clock).unwrap();
     resident.step(&mut judge).unwrap();
     assert_eq!(resident.active(), 1);
-    switch(false, 2);
+    switch_mac(&f, false, 2);
     for wait in [0., MAX_WAIT_S, 2. * MAX_WAIT_S] {
         clock.0.set(Fixed.now() + wait);
         resident.step(&mut judge).unwrap();
@@ -6840,10 +6842,47 @@ fn a_mac_switched_off_in_the_hosts_file_only_starts_nothing() {
         )
         .unwrap();
     assert_eq!(told, 1);
-    switch(true, 3);
+    switch_mac(&f, true, 3);
     clock.0.set(clock.now() + MAX_WAIT_S);
     resident.step(&mut judge).unwrap();
     assert_eq!(resident.active(), 1);
+}
+
+/// Switched off, the Mac still checks, judges and merges what its workers did, also beside one
+/// that runs on.
+#[test]
+fn a_mac_switched_off_still_reviews_what_its_workers_did() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = competing_cards();
+    let clock = Manual(Cell::new(Fixed.now()));
+    let mut measure = || {
+        Some(Point::Mac(MacPoint {
+            ts: clock.now(),
+            ..roomy_mac()
+        }))
+    };
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    judge.results.push_back(pass());
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &clock).unwrap();
+    for _ in 0..2 {
+        resident.step(&mut judge).unwrap();
+        clock.0.set(clock.now() + MAX_WAIT_S);
+    }
+    assert_eq!(resident.active(), 2);
+    switch_mac(&f, false, 2);
+    resident.step(&mut judge).unwrap();
+    pool.finish(0, pool.run(0, &f, Action::Write));
+    for _ in 0..4 {
+        resident.step(&mut judge).unwrap();
+        clock.0.set(clock.now() + MAX_WAIT_S);
+    }
+    assert_eq!(row(&f, CARD).state, "merged");
+    assert_eq!(resident.active(), 1);
+    assert_eq!(pool.starts.borrow().len(), 2);
 }
 
 /// A queue stopped because git cannot update main is why every queued card waits.
