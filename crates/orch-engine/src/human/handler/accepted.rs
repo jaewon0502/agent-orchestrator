@@ -30,9 +30,9 @@ use crate::hold_actions::{
     HoldActionOutcome, complete_workspace_fix_with_tree, refuse_workspace, workspace_kv_key,
 };
 use crate::manager::undo::{
-    ConfiguredUndoChecks, FULL_TEST, ReadyGoalUndo, ReadyLastUndo, RevertCheckScope, UndoError,
-    UndoGoalOutcome, UndoLastOutcome, apply_undo_goal, apply_undo_last_merge,
-    load_configured_undo_checks,
+    ConfiguredUndoChecks, FULL_TEST, LandingBlockReason, ReadyGoalUndo, ReadyLastUndo,
+    RevertCheckScope, UndoError, UndoGoalOutcome, UndoLastOutcome, apply_undo_goal,
+    apply_undo_last_merge, load_configured_undo_checks,
 };
 use crate::uxview::EngineFacts;
 
@@ -144,8 +144,10 @@ impl Drop for Running {
 enum Refusal {
     /// This check did not pass.
     Check(String),
-    /// Main, the goal, the card or the landed branch is not as it was.
+    /// Main, the goal or the card is not as it was.
     Changed,
+    /// The landed branch of this name cannot take the undo.
+    Landed(String, LandingBlockReason),
     /// A full stop, a lost screen or the end of the manager ended the checks.
     Stopped,
     Git,
@@ -162,8 +164,8 @@ impl From<UndoError> for Refusal {
 }
 
 impl Refusal {
-    /// The closest message there is. None says that a stop ended the checks, so that one too is
-    /// told as a state that changed.
+    /// The closest message there is. None says that a stop ended the checks, or what is wrong
+    /// with the landed branch, so these too are told as a state that changed.
     fn message(&self) -> MessageRef {
         match self {
             Self::Check(id) => {
@@ -172,8 +174,10 @@ impl Refusal {
                     .insert("check_id".to_owned(), Scalar::Str(id.clone()));
                 told
             }
-            Self::Changed | Self::Stopped => message(MessageKey::ErrorConflict),
-            Self::Git => message(MessageKey::PrepareDetailGitError),
+            Self::Git | Self::Landed(_, LandingBlockReason::GitFailed) => {
+                message(MessageKey::PrepareDetailGitError)
+            }
+            Self::Changed | Self::Landed(..) | Self::Stopped => message(MessageKey::ErrorConflict),
             Self::Internal => message(MessageKey::ErrorInternal),
         }
     }
@@ -183,6 +187,7 @@ impl Refusal {
         match self {
             Self::Check(id) => format!("{what} refused: check {id} failed"),
             Self::Changed => format!("{what} refused: state changed"),
+            Self::Landed(branch, why) => format!("{what} refused: landed on {branch}: {why:?}"),
             Self::Stopped => format!("{what} refused: stopped while its checks ran"),
             Self::Git => format!("{what} failed: git error"),
             Self::Internal => format!("{what} failed: internal error"),
@@ -193,7 +198,7 @@ impl Refusal {
     fn code(&self) -> String {
         match self {
             Self::Check(id) => return format!("check_failed:{id}"),
-            Self::Changed => "changed",
+            Self::Changed | Self::Landed(..) => "changed",
             Self::Stopped => "stopped",
             Self::Git => "git_error",
             Self::Internal => "internal",
@@ -433,6 +438,9 @@ impl Board {
                             log_undo(conn, &goal_id, &repo_id, &why, now);
                             Ok(revert_merge_id)
                         }
+                        UndoLastOutcome::LandingBlocked { branch, reason } => {
+                            Err(Refusal::Landed(branch, reason))
+                        }
                         _ => Err(Refusal::Changed),
                     }
                 });
@@ -471,6 +479,9 @@ impl Board {
                             let why = format!("undo done, its landed branch not yet: {reason:?}");
                             log_undo(conn, &goal_id, &repo_id, &why, now);
                             revert_merge_ids
+                        }
+                        UndoGoalOutcome::LandingBlocked { branch, reason } => {
+                            return Err(Refusal::Landed(branch, reason));
                         }
                         _ => return Err(Refusal::Changed),
                     };

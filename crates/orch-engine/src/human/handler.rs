@@ -71,9 +71,9 @@ use crate::manager::landing::{
     preview_commit_count as preview_landing_commit_count,
 };
 use crate::manager::undo::{
-    RevertCheckScope, UndoError, UndoGoalOutcome, UndoGoalPlan, UndoLastOutcome, UndoLastPlan,
-    load_configured_undo_checks, plan_undo_goal, plan_undo_last_merge, prepare_undo_goal,
-    prepare_undo_last_merge,
+    LandingBlockReason, RevertCheckScope, UndoError, UndoGoalOutcome, UndoGoalPlan,
+    UndoLastOutcome, UndoLastPlan, load_configured_undo_checks, plan_undo_goal,
+    plan_undo_last_merge, prepare_undo_goal, prepare_undo_last_merge,
 };
 use crate::phase0::blueprint::{
     BlueprintError, ConfirmBlueprintOutcome, UpdateBlueprintOutcome, confirm_blueprint,
@@ -2281,8 +2281,8 @@ impl Board {
                     state: "conflict".to_owned(),
                 }],
             )),
-            Ok(Err(UndoLastOutcome::LandingBlocked { .. })) => {
-                Ok((conflict_response(req), Vec::new()))
+            Ok(Err(UndoLastOutcome::LandingBlocked { reason, .. })) => {
+                Ok((undo_blocked(req, reason), Vec::new()))
             }
             Ok(Err(_)) => Ok((crate::control::stale(req.request_id.clone()), Vec::new())),
             Err(error) => undo_error(req, &error),
@@ -2320,6 +2320,9 @@ impl Board {
             }
             Ok(Err(UndoGoalOutcome::Stale)) => {
                 Ok((crate::control::stale(req.request_id.clone()), Vec::new()))
+            }
+            Ok(Err(UndoGoalOutcome::LandingBlocked { reason, .. })) => {
+                Ok((undo_blocked(req, reason), Vec::new()))
             }
             Ok(Err(_)) => Ok((conflict_response(req), Vec::new())),
             Err(error) => undo_error(req, &error),
@@ -3507,9 +3510,27 @@ fn undo_error(
 ) -> Result<(ActionResponse, Vec<UxEventBody>), ()> {
     match error {
         UndoError::Invalid(_) => Ok((bad_request_response(req), Vec::new())),
-        UndoError::GitFailed(_) => Ok((conflict_response(req), Vec::new())),
+        UndoError::GitFailed(_) => Ok((git_failed_response(req), Vec::new())),
         UndoError::Store(_) | UndoError::Io(_) => Err(()),
     }
+}
+
+/// The answer to an undo that the landed branch cannot take. No contract message key says that
+/// the branch is checked out, moved, or the like yet, so only a git failure is named.
+fn undo_blocked(req: &ActionRequest, reason: LandingBlockReason) -> ActionResponse {
+    if reason == LandingBlockReason::GitFailed {
+        git_failed_response(req)
+    } else {
+        conflict_response(req)
+    }
+}
+
+fn git_failed_response(req: &ActionRequest) -> ActionResponse {
+    crate::control::rejected(
+        req.request_id.clone(),
+        ErrorCode::Conflict.as_str(),
+        MessageKey::PrepareDetailGitError,
+    )
 }
 
 fn bad_request_response(req: &ActionRequest) -> ActionResponse {
