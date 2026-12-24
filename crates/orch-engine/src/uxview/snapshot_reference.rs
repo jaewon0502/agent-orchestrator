@@ -222,6 +222,9 @@ fn reference_snapshot(
             snap_briefings.latest_goal_briefings.get(&g.id).cloned(),
         ));
     }
+    if has_v4 {
+        drop_undone_previews(conn, &mut goal_rows)?;
+    }
     let goal_playbooks: HashMap<&str, PlaybookKind> = goal_rows
         .iter()
         .map(|g| (g.goal_id.as_str(), g.playbook))
