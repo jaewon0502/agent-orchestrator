@@ -597,7 +597,7 @@ impl Engine<'_> {
                 proofs.store(self.conn)?;
             }
             let report = outcome.expect("checked above");
-            ran = Some((report.stage, report.failures, report.tests.clone()));
+            ran = Some((report.stage, report.failures, (*report.tests).clone()));
             if let Some(from_attempt) = reused {
                 // merging.py `_on_recheck_reused`: the same inputs passed
                 // before, so this recheck did not run them again (DN-13).
@@ -1023,6 +1023,7 @@ impl Engine<'_> {
             }
             match crate::uxview::briefing::generate_goal_done_briefing(
                 self.conn,
+                Some(self.git),
                 goal_id,
                 share_target,
                 now,

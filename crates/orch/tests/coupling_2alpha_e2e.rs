@@ -1127,6 +1127,9 @@ fn full_2alpha_mvp_flow_screen0_to_screen5_proof_landing_undo_hold_settings_doct
     let brief = link.briefing(&brief_id).unwrap();
     assert_eq!(brief.goal_id.as_deref(), Some(goal_id.as_str()));
     assert_eq!(brief.stats.cards_done, 1);
+    // The worker wrote one line in one new file.
+    let size = brief.stats.change_size.expect("how much changed");
+    assert_eq!((size.files, size.added, size.removed), (1, 1, 0));
     // The stored target is the applied policy's, as the snapshot shows it, not the default.
     assert_eq!(brief.verify_share.target, 0.57);
     let shown = link.snapshot().unwrap();

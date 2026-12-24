@@ -8,7 +8,7 @@ use std::ffi::OsStr;
 use orch_contract::BasePolarity;
 
 use super::added::MAX_SCAN_CHARS;
-use super::checker::{Report, Tests};
+use super::checker::{Report, Tests, false_test};
 use super::local::{Local, Problem, Run};
 use super::ports::{Check, CheckResult};
 use super::proofs::Proved;
@@ -60,7 +60,7 @@ fn failed(stage: &'static str, reason: &str, failures: usize) -> Stop {
         stage,
         failures,
         flaky: 0,
-        tests: Tests::default(),
+        tests: Box::default(),
     })
 }
 
@@ -70,14 +70,14 @@ fn problem(stage: &'static str, reason: &str) -> Stop {
         stage,
         failures: 0,
         flaky: 0,
-        tests: Tests::default(),
+        tests: Box::default(),
     })
 }
 
 /// A failure that names tests.
 fn failed_tests(stage: &'static str, reason: &str, failures: usize, tests: Tests) -> Stop {
     let Stop::Report(mut report) = failed(stage, reason, failures);
-    report.tests = tests;
+    *report.tests = tests;
     Stop::Report(report)
 }
 
@@ -153,6 +153,7 @@ impl Spoken {
             at_fault,
             not_run,
             load_error: self.load_error,
+            ..Tests::default()
         }
     }
 }
@@ -186,7 +187,7 @@ fn infra(stage: &'static str) -> Stop {
         stage,
         failures: 0,
         flaky: 0,
-        tests: Tests::default(),
+        tests: Box::default(),
     })
 }
 
@@ -222,7 +223,7 @@ pub(super) fn run(
             stage: "done",
             failures: 0,
             flaky,
-            tests: Tests::default(),
+            tests: Box::default(),
         },
         Err(Stop::Report(report)) => report,
     }
@@ -645,11 +646,11 @@ fn compare_full(
             ),
             failures: 1,
             flaky,
-            tests: Tests {
+            tests: Box::new(Tests {
                 at_fault,
                 not_run,
-                load_error: false,
-            },
+                ..Tests::default()
+            }),
         }))
     } else {
         Ok(flaky)
@@ -878,6 +879,11 @@ fn tests_on_base(
     };
     let tests = Tests {
         at_fault: required_among(job.required_test_ids, &ids),
+        false_tests: ids
+            .iter()
+            .filter(|_| !must_pass)
+            .map(|id| false_test(id))
+            .collect(),
         ..Tests::default()
     };
     Err(failed_tests(stage, &reason, wrong, tests))
@@ -1063,14 +1069,16 @@ fn check_red(
     if reasons.is_empty() {
         return Ok(HashSet::new());
     }
-    let mut passing = HashSet::new();
-    let only_passing = reasons.iter().all(|r| match r {
-        Reason::Vacuous { ids } => {
-            passing.extend(ids.iter().cloned());
-            true
-        }
-        _ => false,
-    });
+    let passing: HashSet<String> = reasons
+        .iter()
+        .filter_map(|r| match r {
+            Reason::Vacuous { ids } => Some(ids.iter().cloned()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    let mut fake = passing.clone();
+    let only_passing = reasons.iter().all(|r| matches!(r, Reason::Vacuous { .. }));
     if only_passing && passing.len() < asked.len() {
         let undone = match without_builds() {
             // A run that says nothing there leaves the first answer as it is.
@@ -1090,12 +1098,17 @@ fn check_red(
         if passing.iter().all(red) {
             return Ok(passing);
         }
+        fake.retain(|id| !red(id));
     }
+    let tests = Tests {
+        false_tests: fake.iter().map(|id| false_test(id)).collect(),
+        ..said.tests(required)
+    };
     Err(failed_tests(
         RED,
         "required tests did not fail in their test bodies",
         reasons.len(),
-        said.tests(required),
+        tests,
     ))
 }
 

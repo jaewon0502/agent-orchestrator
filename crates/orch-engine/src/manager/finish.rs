@@ -532,7 +532,7 @@ mod tests {
             repos.add_canonical_commit("app.txt", "v2\n", "card 1");
             let (_dir, mut conn) = finished(&repos);
             apply_policy(&mut conn, "[hosts.mac]\nkind = 'mac'\n").unwrap();
-            generate_goal_done_briefing(&mut conn, "G3", 0.7, 2.0).unwrap();
+            generate_goal_done_briefing(&mut conn, None, "G3", 0.7, 2.0).unwrap();
             in_mode(&conn, "auto", target);
             if gone {
                 std::fs::remove_dir_all(&repos.source).unwrap();
@@ -650,7 +650,7 @@ mod tests {
         let repos = Repos::new("main");
         repos.add_canonical_commit("app.txt", "v2\n", "card 1");
         let (_dir, mut conn) = finished(&repos);
-        generate_goal_done_briefing(&mut conn, "G3", 0.7, 2.0).unwrap();
+        generate_goal_done_briefing(&mut conn, None, "G3", 0.7, 2.0).unwrap();
         assert_eq!(briefed(&conn), (LandingStateKind::NotLanded, None, true));
         to_branch(&mut conn, &repos);
         let switch = Some("git switch orch/G3".to_owned());
@@ -658,7 +658,7 @@ mod tests {
 
         // On `main` there is nothing to switch to.
         let (_dir, mut conn) = finished(&repos);
-        generate_goal_done_briefing(&mut conn, "G3", 0.7, 2.0).unwrap();
+        generate_goal_done_briefing(&mut conn, None, "G3", 0.7, 2.0).unwrap();
         let start = Start::of(&conn, "G3", &repos.guard).unwrap().unwrap();
         land(&mut conn, &start, LandingTarget::Main, &repos.guard, 3.0).unwrap();
         assert_eq!(briefed(&conn), (LandingStateKind::Landed, None, false));

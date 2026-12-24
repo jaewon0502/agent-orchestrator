@@ -1088,7 +1088,7 @@ fn a_merge_a_proof_a_preview_and_a_briefing_are_each_told_once() {
     let proof = preview.proof.as_ref().expect("its proof");
     assert_eq!(proof.bundle_id, "G1-M1-1");
 
-    uxview::briefing::generate_goal_done_briefing(&mut db.conn, "G1", 0.7, NOW + 4.0)
+    uxview::briefing::generate_goal_done_briefing(&mut db.conn, None, "G1", 0.7, NOW + 4.0)
         .expect("briefing")
         .expect("a briefing");
     let events = step(&db, &mut feed, NOW + 4.0);
@@ -1150,7 +1150,7 @@ fn banners_come_and_go_as_events() {
         expires_at: Some(NOW + 10.0),
     };
     feed.emit(vec![UxEventBody::Banner { banner: receipt }], NOW + 1.0);
-    uxview::briefing::generate_goal_done_briefing(&mut db.conn, "G1", 0.7, NOW + 2.0)
+    uxview::briefing::generate_goal_done_briefing(&mut db.conn, None, "G1", 0.7, NOW + 2.0)
         .expect("briefing")
         .expect("a briefing");
     step(&db, &mut feed, NOW + 2.0);

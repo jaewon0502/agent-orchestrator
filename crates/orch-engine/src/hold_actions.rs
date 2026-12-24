@@ -2292,8 +2292,13 @@ mod tests {
     fn the_finish_briefing_lists_what_an_edit_or_a_skip_changed_of_the_request() {
         let (_dir, mut conn) = setup_held_db();
         let listed = |conn: &mut Connection| {
-            let made =
-                crate::uxview::briefing::generate_goal_done_briefing(conn, "G1", 0.7, NOW + 9.0);
+            let made = crate::uxview::briefing::generate_goal_done_briefing(
+                conn,
+                None,
+                "G1",
+                0.7,
+                NOW + 9.0,
+            );
             let rows = made.unwrap().unwrap().amendments;
             rows.into_iter()
                 .map(|a| (a.kind, a.tests.join(" "), a.decided_by))

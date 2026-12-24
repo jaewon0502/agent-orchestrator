@@ -1498,6 +1498,17 @@ fn red_checked(source: &'static str) -> Option<Value> {
         .unwrap()
         .unwrap();
     assert_eq!(handoff["checks"][0]["stage"], "red_check", "{handoff}");
+    // How many tests were refused because they pass without the work, for the briefing.
+    let counted: i64 = f
+        .conn
+        .query_row(
+            "SELECT json_array_length(payload, '$.false_tests') FROM events
+                WHERE kind = 'check_failed'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(counted, i64::from(source.contains("assert True")));
     Some(handoff["checks"][0].clone())
 }
 

@@ -8,6 +8,8 @@ use std::path::Path;
 use std::sync::{Mutex, PoisonError};
 use std::time::Instant;
 
+use sha2::{Digest, Sha256};
+
 use super::added::{self, MAX_SCAN_CHARS};
 use super::engine::{Error, Result};
 use super::ports::{Check, CheckResult};
@@ -348,6 +350,15 @@ pub(super) struct Tests {
     pub not_run: Vec<String>,
     /// A test file could not be loaded.
     pub load_error: bool,
+    /// Passed without the work they are for ([`false_test`]).
+    pub false_tests: BTreeSet<i64>,
+}
+
+/// A number for a test that passes without the work it is for. The event log counts such tests
+/// by it: their ids are the worker's own words, which it does not take.
+pub(super) fn false_test(id: &str) -> i64 {
+    let digest = Sha256::digest(crate::criteria::strip_params(id));
+    i64::from_be_bytes(digest[..8].try_into().expect("eight bytes"))
 }
 
 pub(super) struct Report {
@@ -355,7 +366,7 @@ pub(super) struct Report {
     pub stage: &'static str,
     pub failures: usize,
     pub flaky: usize,
-    pub tests: Tests,
+    pub tests: Box<Tests>,
 }
 
 impl Inspection {
@@ -371,7 +382,7 @@ impl Inspection {
                 stage: "nonexec",
                 flaky: 0,
                 failures: 0,
-                tests: Tests::default(),
+                tests: Box::default(),
             })
         })
     }
@@ -383,7 +394,7 @@ impl Inspection {
             stage: "nonexec",
             flaky: 0,
             failures: self.failures.len(),
-            tests: Tests::default(),
+            tests: Box::default(),
         })
     }
 }
@@ -518,7 +529,7 @@ impl Checks<'_> {
                             stage: "acceptance",
                             flaky: 0,
                             failures: 0,
-                            tests: Tests::default(),
+                            tests: Box::default(),
                         }));
                     }
                 }
@@ -545,7 +556,7 @@ impl Checks<'_> {
                     stage: "acceptance",
                     flaky: 0,
                     failures: problems.len(),
-                    tests: Tests::default(),
+                    tests: Box::default(),
                 }));
             }
         }
@@ -573,7 +584,7 @@ impl Checks<'_> {
             stage: "done",
             flaky: 0,
             failures: 0,
-            tests: Tests::default(),
+            tests: Box::default(),
         }))
     }
 }
@@ -599,7 +610,7 @@ pub(super) struct Evidence {
     pub stage: &'static str,
     pub failures: usize,
     pub flaky: usize,
-    pub tests: Tests,
+    pub tests: Box<Tests>,
 }
 
 /// Every check a change that passed went through, by the stage it would have failed at.
