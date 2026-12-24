@@ -5,7 +5,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use orch_contract::{
-    CliBlock, LimitDelta, ModelUsage, OutputBlock, ProofKind, ProofPath, TrustedBase,
+    CliBlock, DisplayText, LimitDelta, MessageKey, MessageRef, ModelUsage, OutputBlock, ProofKind,
+    ProofPath, TextOrigin, TrustedBase, WebBlock,
 };
 use orch_store::{Connection, StoreError, read, v4};
 use serde_json::Value;
@@ -13,6 +14,7 @@ use serde_json::Value;
 use crate::manager::live::READING_HOLDS_S;
 use crate::pasted;
 use crate::phase0::gate;
+use crate::phase0::proof::{ProofSelector, address_to_try, load_bundle, to_try};
 use crate::router::same_model;
 
 /// The names the CLIs give their weekly plan window.
@@ -298,8 +300,8 @@ fn judges(
     Ok(vendors.into_iter().collect())
 }
 
-/// The pinned tests the goal's cards had to pass, and who judged them. `None` when the goal
-/// pinned none. Which checks ran and what was stubbed are not recorded, so both stay empty.
+/// The pinned tests the goal's cards had to pass, who judged them and which services were
+/// replaced. `None` when the goal pinned none. Which checks ran is not recorded.
 pub(super) fn trusted_base(
     conn: &Connection,
     goal_id: &str,
@@ -339,27 +341,61 @@ pub(super) fn trusted_base(
         acceptance_count: i64::try_from(tests.len()).unwrap_or(i64::MAX),
         checks: Vec::new(),
         judge_vendors: judges(conn, goal_id, &offerings(conn)?)?,
-        stubs_assumptions: Vec::new(),
+        stubs_assumptions: stand_ins(conn, goal_id)?,
     }))
 }
 
+/// The services of the goal's design that the checks and proofs did not call.
+fn stand_ins(conn: &Connection, goal_id: &str) -> Result<Vec<MessageRef>, StoreError> {
+    let design = gate::design(conn, goal_id)?;
+    let mocks = design.map(|bp| bp.contracts.environment.external_api_mocks);
+    Ok(mocks
+        .into_iter()
+        .flatten()
+        .map(|mock| MessageRef {
+            key: MessageKey::BriefStubLoopback,
+            args: BTreeMap::new(),
+            text_args: BTreeMap::from([(
+                "stub".to_owned(),
+                DisplayText::new(mock.name, TextOrigin::Model),
+            )]),
+        })
+        .collect())
+}
+
 /// The commands the plan shows the result works with, each once, as lines that run when
-/// pasted. A step that is meant to fail or be cancelled is no way to try the result. A web
-/// address is not recorded anywhere, so there is no web block to fill.
+/// pasted. A step that is meant to fail or be cancelled is no way to try the result.
 pub(super) fn outputs(conn: &Connection, goal_id: &str) -> Result<Vec<OutputBlock>, StoreError> {
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
-    for step in gate::steps(conn, goal_id)?.into_iter().flat_map(|(_, s)| s) {
-        if step.kind != ProofKind::CliTranscript || step.path != ProofPath::Success {
+    let steps = gate::steps(conn, goal_id)?.into_iter();
+    for (milestone, step) in steps.flat_map(|(m, s)| s.into_iter().map(move |s| (m, s))) {
+        let served = step.kind == ProofKind::HttpCheck;
+        if !(served || step.kind == ProofKind::CliTranscript) || step.path != ProofPath::Success {
             continue;
         }
-        let Some(mut run) = step.command else {
+        let Some(mut run) = to_try(&step) else {
             continue;
         };
         if !seen.insert((run.argv.clone(), step.stdin.clone())) {
             continue;
         }
         run.display = pasted::line(&run, step.stdin.as_deref());
+        if served {
+            let shown = load_bundle(conn, ProofSelector::Goal(goal_id, Some(milestone)))?;
+            out.push(OutputBlock::WebBlock(WebBlock {
+                run,
+                url: address_to_try(&step),
+                smoke_ok: shown.is_some_and(|b| {
+                    b.artifacts.iter().any(|a| {
+                        a.proof_id.as_ref() == Some(&step.proof_id)
+                            && a.status == "pass"
+                            && !a.flaky
+                    })
+                }),
+            }));
+            continue;
+        }
         let expect = step.expect.stdout_contains.join(", ");
         out.push(OutputBlock::CliBlock(CliBlock {
             run,
@@ -372,9 +408,11 @@ pub(super) fn outputs(conn: &Connection, goal_id: &str) -> Result<Vec<OutputBloc
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use orch_contract::{
-        Blueprint, CommandSpec, EnvVar, LimitDelta, ModelUsage, OutputBlock, ProofKind, ProofPath,
-        ProofStep, TrustedBase,
+        Blueprint, CommandSpec, EnvVar, LimitDelta, MessageKey, MessageRef, ModelUsage,
+        OutputBlock, ProofKind, ProofPath, ProofStep, TrustedBase,
     };
     use orch_store::{Connection, v4};
     use serde_json::{Value, json};
@@ -1031,5 +1069,70 @@ mod tests {
                 "printf 'oat milk' | todo add",
             ]
         );
+    }
+
+    /// A web program is started by hand on a fixed port. What its proof showed, and the
+    /// services that were replaced for it, are said beside it.
+    #[test]
+    fn a_web_result_has_an_address_and_names_its_stand_ins() {
+        let (_dir, mut conn) = setup();
+        worked_and_judged(&conn);
+        let mut server = cli_step("m1-http-1", &["python3", "-m", "todo"], None, &[]);
+        server.kind = ProofKind::HttpCheck;
+        server.route = Some("/list".to_owned());
+        let mut bp = blueprint_with(vec![server]);
+        bp.contracts.environment.external_api_mocks = vec![orch_contract::MockBoundary {
+            name: "Weather".to_owned(),
+            base_url_env: "WEATHER_URL".to_owned(),
+            fixture_dir: "tests/weather".to_owned(),
+        }];
+        save_blueprint(&mut conn, &bp).unwrap();
+
+        let web = |conn: &mut Connection| match &goal_done(conn).outputs[..] {
+            [OutputBlock::WebBlock(web)] => web.clone(),
+            other => panic!("one page to open: {other:?}"),
+        };
+        let shown = web(&mut conn);
+        assert_eq!(shown.url, "http://127.0.0.1:8000/list");
+        assert_eq!(shown.run.display, "PORT=8000 python3 -m todo");
+        assert!(!shown.smoke_ok, "nothing was proved yet");
+
+        let text = MessageRef {
+            key: MessageKey::ProofTitleHttpCheck,
+            args: BTreeMap::new(),
+            text_args: BTreeMap::new(),
+        };
+        let bundle = orch_contract::ProofBundle {
+            bundle_id: "PB1".to_owned(),
+            goal_id: "G3".to_owned(),
+            milestone: orch_contract::Milestone::M1,
+            card_id: None,
+            sha: "5d21c8a".to_owned(),
+            playbook: orch_contract::PlaybookKind::Feature,
+            artifacts: vec![orch_contract::ProofArtifact {
+                artifact_id: "pa-1".to_owned(),
+                proof_id: Some("m1-http-1".to_owned()),
+                kind: ProofKind::HttpCheck,
+                title: text.clone(),
+                path: Some(ProofPath::Success),
+                status: "pass".to_owned(),
+                required: true,
+                flaky: false,
+                sha: "5d21c8a".to_owned(),
+                how: text,
+                command: None,
+                file: None,
+                excerpt: None,
+                metric: None,
+            }],
+            unexercised_transitions: Vec::new(),
+            created_at: NOW - 40.0,
+        };
+        crate::phase0::proof::store_bundle(&mut conn, &bundle).unwrap();
+        assert!(web(&mut conn).smoke_ok);
+
+        let rests = goal_done(&mut conn).trusted_base.unwrap().stubs_assumptions;
+        assert_eq!(rests[0].key, MessageKey::BriefStubLoopback);
+        assert_eq!(rests[0].text_args["stub"].text, "Weather");
     }
 }

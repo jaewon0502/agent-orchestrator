@@ -10,11 +10,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::cli::{Adapter, CliWorker, Failure, Request, Response, Workspace};
 use super::engine::{Engine, Error, Result};
+use super::envcache::Project;
 use super::places::Places;
 use super::ports::{Clock, WorkerFailure};
 use super::{applied, backpressure, codec, readiness, rules};
 use crate::admission::MacPoint;
 use crate::gitops::{Canonical, Git, GitOptions, check_oid};
+use crate::loopback;
 use crate::model::{CardKind, CardState, kind_str};
 use crate::router::Offering;
 use crate::state::{ManagerLock, StatePaths, epoch_now};
@@ -97,6 +99,10 @@ struct Guarded<'a, A> {
 impl<A: Adapter> Adapter for Guarded<'_, A> {
     fn workspace(&self, offering: &Offering) -> std::result::Result<Workspace, WorkerFailure> {
         self.adapter.workspace(offering)
+    }
+
+    fn project(&self, workdir: &Path) -> Project {
+        self.adapter.project(workdir)
     }
 
     fn watch(&mut self, watch: &std::sync::Arc<super::turn::Watch>) {
@@ -479,7 +485,7 @@ fn local_ready(
     python: &Path,
     policy: &applied::Snapshot,
 ) -> Result<bool> {
-    let local = runner(paths, python)?;
+    let local = runner(paths, python, loopback::mocks(conn, repo)?)?;
     let Some(criterion) = full_test(conn, repo)? else {
         return Ok(true);
     };
@@ -510,9 +516,13 @@ fn local_ready(
     Ok(true)
 }
 
-pub(super) fn runner(paths: &StatePaths, python: &Path) -> Result<super::local::Local> {
+pub(super) fn runner(
+    paths: &StatePaths,
+    python: &Path,
+    mocks: Vec<orch_contract::MockBoundary>,
+) -> Result<super::local::Local> {
     super::local::Local::new(python)
-        .map(|runner| runner.with_stop(paths))
+        .map(|runner| runner.with_stop(paths).with_mocks(mocks))
         .map_err(|_| Error::Invalid("local pytest preflight failed"))
 }
 
@@ -1151,9 +1161,12 @@ pub(super) fn advance(
     // The preflight starts Python, which a loaded host can hold for seconds: people are
     // answered meanwhile, as during the checks themselves.
     let local = match python {
-        Some(path) => Some(super::ports::aside(pump.as_deref_mut(), conn, || {
-            runner(paths, path)
-        })?),
+        Some(path) => {
+            let mocks = loopback::mocks(conn, repo)?;
+            Some(super::ports::aside(pump.as_deref_mut(), conn, || {
+                runner(paths, path, mocks)
+            })?)
+        }
         None => None,
     };
     let place = match (&local, &config) {

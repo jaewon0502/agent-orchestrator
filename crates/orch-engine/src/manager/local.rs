@@ -1,6 +1,6 @@
-//! Local pytest on a fresh copy of one immutable tree (§7.2, §8.1, §24.2).
-//! The interpreter is operator-selected. No executable, environment, or output
-//! path comes from a worker. The copy is disposable, not an OS sandbox.
+//! Local tests on a fresh copy of one immutable tree (§7.2, §8.1, §24.2): pytest here, the
+//! other runners in [`stacks`]. The interpreter is operator-selected. No executable,
+//! environment, or output path comes from a worker. The copy is disposable, not an OS sandbox.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{CString, OsStr};
@@ -16,18 +16,26 @@ use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use orch_contract::MockBoundary;
+use serde_json::json;
 use sha2::{Digest, Sha256};
 
+use super::envcache::{Base, Cache, Environment, Failure, Project, Recipe};
 use crate::criteria::{self, DoneCriterion};
 use crate::gitops::{Canonical, check_oid};
 use crate::junit::{self, JunitReport, MAX_JUNIT_BYTES, PYTEST};
+use crate::loopback::Stubs;
 use crate::model::CardKind;
+use crate::stacks::{Stack, Tools};
 use crate::state::StatePaths;
 use crate::{cards, protected};
 
+mod stacks;
+pub(super) use stacks::run_in_worktree;
+
 const CHECK_TIMEOUT: Duration = Duration::from_secs(1800);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(60);
-const TAIL: usize = 8 * 1024;
+pub(super) const TAIL: usize = 8 * 1024;
 /// Preflight results by the hash of the interpreter and its installed
 /// modules, so that a manager does not repeat the pytest runs every tick.
 type Probe = (Vec<String>, String);
@@ -88,7 +96,13 @@ pub struct Local {
     python: PathBuf,
     identity: String,
     shadows: Vec<String>,
+    tools: Tools,
     stop: Option<StatePaths>,
+    /// Without one the checks see the packages of this machine.
+    cache: Option<Cache>,
+    /// `identity` without the services: what the packages are installed with.
+    interpreter: String,
+    mocks: Vec<MockBoundary>,
 }
 
 /// Only these categories cross the execution boundary. Discard raw diagnostics.
@@ -97,6 +111,8 @@ pub enum Problem {
     Infra,
     Invalid,
     Failed,
+    /// The runner is not on this machine, or not among the repository's packages.
+    NoRunner,
 }
 
 impl From<io::Error> for Problem {
@@ -120,6 +136,8 @@ impl Run {
 
 struct CopyDir {
     _root: tempfile::TempDir,
+    /// Holds `home`, `tmp` and `out`, beside the copy.
+    private: PathBuf,
     work: PathBuf,
     out: File,
 }
@@ -140,6 +158,7 @@ impl CopyDir {
             _root: root,
             work: private.join("work"),
             out: File::open(private.join("out"))?,
+            private,
         })
     }
 
@@ -175,28 +194,24 @@ impl CopyDir {
     }
 
     fn junit_path(&self) -> Result<String, Problem> {
-        criteria::random_junit_path(
-            self.work
-                .with_file_name("out")
-                .to_str()
-                .ok_or(Problem::Infra)?,
-        )
-        .ok_or(Problem::Infra)
+        criteria::random_junit_path(self.private.join("out").to_str().ok_or(Problem::Infra)?)
+            .ok_or(Problem::Infra)
     }
 
-    fn command(&self, python: &Path) -> Result<Command, Problem> {
+    /// `program` in the copy, with its own directory first on the search path.
+    fn command(&self, program: &Path) -> Result<Command, Problem> {
         let path = std::env::join_paths([
-            python.parent().ok_or(Problem::Invalid)?,
+            program.parent().ok_or(Problem::Invalid)?,
             Path::new("/usr/bin"),
             Path::new("/bin"),
         ])
         .map_err(|_| Problem::Invalid)?;
-        let mut cmd = Command::new(python);
+        let mut cmd = Command::new(program);
         cmd.current_dir(&self.work)
             .env_clear()
             .env("PATH", path)
-            .env("HOME", self.work.with_file_name("home"))
-            .env("TMPDIR", self.work.with_file_name("tmp"))
+            .env("HOME", self.private.join("home"))
+            .env("TMPDIR", self.private.join("tmp"))
             .env("LANG", "C.UTF-8")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -208,7 +223,8 @@ impl CopyDir {
         Ok(cmd)
     }
 
-    fn report(&self, path: &str, stdout: &[u8], baseline: bool) -> Result<JunitReport, Problem> {
+    /// What the run wrote to `path` in `out`. `None` without such a file.
+    fn written(&self, path: &str) -> Result<Option<Vec<u8>>, Problem> {
         let file = Path::new(path)
             .file_name()
             .and_then(|v| v.to_str())
@@ -224,7 +240,11 @@ impl CopyDir {
             )
         };
         if fd < 0 {
-            return Err(Problem::Failed);
+            return if io::Error::last_os_error().kind() == io::ErrorKind::NotFound {
+                Ok(None)
+            } else {
+                Err(Problem::Failed)
+            };
         }
         // SAFETY: openat returned a valid new fd and transfers ownership here.
         let file = unsafe { File::from_raw_fd(fd) };
@@ -235,6 +255,11 @@ impl CopyDir {
         let mut data = Vec::new();
         file.take(MAX_JUNIT_BYTES as u64 + 1)
             .read_to_end(&mut data)?;
+        Ok(Some(data))
+    }
+
+    fn report(&self, path: &str, stdout: &[u8], baseline: bool) -> Result<JunitReport, Problem> {
+        let data = self.written(path)?.ok_or(Problem::Failed)?;
         let mut report = junit::parse_junit(&data, Some(PYTEST), MAX_JUNIT_BYTES)
             .map_err(|_| Problem::Failed)?;
         let output = String::from_utf8_lossy(stdout);
@@ -257,7 +282,7 @@ struct Pipe {
 }
 
 impl Pipe {
-    fn new(limit: usize) -> io::Result<(Self, Stdio)> {
+    fn new(limit: usize) -> io::Result<(Self, OwnedFd)> {
         let (read, write) = UnixStream::pair()?;
         read.set_nonblocking(true)?;
         Ok((
@@ -267,7 +292,7 @@ impl Pipe {
                 limit,
                 cut: false,
             },
-            Stdio::from(OwnedFd::from(write)),
+            OwnedFd::from(write),
         ))
     }
 
@@ -347,9 +372,74 @@ fn mark(path: &Path) -> Option<Mark> {
     ))
 }
 
-struct Output {
-    exit: i32,
-    stdout: Vec<u8>,
+pub(super) struct Output {
+    pub exit: i32,
+    pub stdout: Vec<u8>,
+}
+
+/// Run `cmd` in its own process group until it ends, `timeout` passes or `stopped` answers yes.
+/// `limit` bounds what it may print: above [`TAIL`] a longer answer is no answer. With
+/// `merged`, standard error is part of that, in the order it was written.
+pub(super) fn execute(
+    mut cmd: Command,
+    timeout: Duration,
+    limit: usize,
+    merged: bool,
+    stopped: &dyn Fn() -> bool,
+) -> Result<Output, Problem> {
+    let (mut out, stdout) = Pipe::new(limit)?;
+    let (mut err, stderr) = Pipe::new(TAIL)?;
+    if stopped() {
+        return Err(Problem::Infra);
+    }
+    let stderr = if merged { stdout.try_clone()? } else { stderr };
+    let mut child = cmd.stdout(stdout).stderr(stderr).spawn()?;
+    let pgid = child.id() as libc::pid_t;
+    drop(cmd);
+    let start = Instant::now();
+    let exited = (|| {
+        loop {
+            if stopped() || start.elapsed() >= timeout {
+                return Err(Problem::Infra);
+            }
+            let busy = out.drain()? | err.drain()?;
+            if out.cut && limit > TAIL {
+                return Err(Problem::Failed);
+            }
+            if child_exited(child.id())? {
+                return Ok(());
+            }
+            if !busy {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    })();
+    // SAFETY: process_group(0) assigned this child its own process group, and
+    // child_exited used WNOWAIT so the leader PID cannot have been reused yet.
+    if pgid > 1 {
+        unsafe {
+            libc::killpg(pgid, libc::SIGKILL);
+        }
+    }
+    let status = child.wait()?;
+    exited?;
+    let exit = status.code().ok_or(Problem::Infra)?;
+    let drain_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < drain_deadline {
+        if !(out.drain()? | err.drain()?) {
+            if out.cut && limit > TAIL {
+                return Err(Problem::Failed);
+            }
+            return Ok(Output {
+                exit,
+                stdout: out.buf,
+            });
+        }
+        if out.cut && limit > TAIL {
+            break;
+        }
+    }
+    Err(Problem::Infra)
 }
 
 impl Local {
@@ -376,15 +466,35 @@ impl Local {
             python,
             identity: String::new(),
             shadows: vec![],
+            tools: Tools::from_env(),
             stop: None,
+            cache: None,
+            interpreter: String::new(),
+            mocks: Vec::new(),
         };
         local.probe().map_err(|_| Problem::Infra)?;
+        local.interpreter = local.identity.clone();
         Ok(local)
     }
 
     #[must_use]
     pub fn with_stop(mut self, paths: &StatePaths) -> Self {
         self.stop = Some(paths.clone());
+        self.cache = Some(Cache::of(paths));
+        self
+    }
+
+    /// Call the stand-ins of `mocks` in the place of the services they name. What the checks
+    /// say then rests on them too.
+    #[must_use]
+    pub fn with_mocks(mut self, mocks: Vec<MockBoundary>) -> Self {
+        if !mocks.is_empty() {
+            let mut identity = Sha256::new();
+            identity.update(self.identity.as_bytes());
+            identity.update(json!(mocks).to_string().as_bytes());
+            self.identity = crate::hex::encode(&identity.finalize());
+        }
+        self.mocks = mocks;
         self
     }
 
@@ -408,67 +518,17 @@ impl Local {
         &self.python
     }
 
-    fn execute(
-        &self,
-        mut cmd: Command,
-        timeout: Duration,
-        limit: usize,
-    ) -> Result<Output, Problem> {
-        let (mut out, stdout) = Pipe::new(limit)?;
-        let (mut err, stderr) = Pipe::new(TAIL)?;
-        if self.interrupted() {
-            return Err(Problem::Infra);
-        }
-        let mut child = cmd.stdout(stdout).stderr(stderr).spawn()?;
-        let pgid = child.id() as libc::pid_t;
-        drop(cmd);
-        let start = Instant::now();
-        let exited = (|| {
-            loop {
-                if self.interrupted() || start.elapsed() >= timeout {
-                    return Err(Problem::Infra);
-                }
-                let busy = out.drain()? | err.drain()?;
-                if out.cut && limit > TAIL {
-                    return Err(Problem::Infra);
-                }
-                if child_exited(child.id())? {
-                    return Ok(());
-                }
-                if !busy {
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-            }
-        })();
-        // SAFETY: process_group(0) assigned this child its own process group, and
-        // child_exited used WNOWAIT so the leader PID cannot have been reused yet.
-        if pgid > 1 {
-            unsafe {
-                libc::killpg(pgid, libc::SIGKILL);
-            }
-        }
-        let status = child.wait()?;
-        exited?;
-        let exit = status.code().ok_or(Problem::Infra)?;
-        let drain_deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < drain_deadline {
-            if !(out.drain()? | err.drain()?) {
-                if out.cut && limit > TAIL {
-                    break;
-                }
-                return Ok(Output {
-                    exit,
-                    stdout: out.buf,
-                });
-            }
-            if out.cut && limit > TAIL {
-                break;
-            }
-        }
-        Err(Problem::Infra)
+    /// Where the runners other than pytest are looked for.
+    #[must_use]
+    pub fn tools(&self) -> &Tools {
+        &self.tools
     }
 
-    /// Execute exactly one pytest criterion on a fresh copy of the checked tree.
+    fn execute(&self, cmd: Command, timeout: Duration, limit: usize) -> Result<Output, Problem> {
+        execute(cmd, timeout, limit, false, &|| self.interrupted())
+    }
+
+    /// Execute exactly one criterion on a fresh copy of the checked tree.
     ///
     /// # Errors
     /// Malformed commands are refused. Infrastructure errors do not count as
@@ -480,12 +540,25 @@ impl Local {
         criterion: &DoneCriterion,
         baseline: bool,
     ) -> Result<Run, Problem> {
-        if criterion.runner != PYTEST
-            || !cards::criterion_problems(criterion, CardKind::Chore).is_empty()
-        {
+        let stack = Stack::of(&criterion.runner).ok_or(Problem::Invalid)?;
+        if !cards::criterion_problems(criterion, CardKind::Chore).is_empty() {
             return Err(Problem::Invalid);
         }
         let dir = CopyDir::new()?;
+        if stack != Stack::Pytest {
+            dir.export(git, tree)?;
+            let project = match self.packages(stack, &dir.work) {
+                // Another run may get them: the network, or a full disk.
+                Some(Err(_)) if matches!(stack, Stack::Vitest | Stack::Jest) => {
+                    return Err(Problem::Infra);
+                }
+                found => found.and_then(Result::ok),
+            };
+            let stubs = Stubs::start(&self.mocks, &dir.work)?;
+            let project = Project::from(project).with_stubs(&stubs);
+            let stopped = || self.interrupted();
+            return stacks::run(&dir, stack, &self.tools, &project, criterion, &stopped);
+        }
         let plan =
             criteria::inject_junit(criterion, &dir.junit_path()?).map_err(|_| Problem::Invalid)?;
         let prefix = match plan.argv.first().map(String::as_str) {
@@ -494,8 +567,16 @@ impl Local {
             _ => return Err(Problem::Invalid),
         };
         dir.export(git, tree)?;
-        let mut cmd = dir.command(&self.python)?;
-        cmd.args(["-B", "-m", "pytest"])
+        // Where the packages of the lock file cannot be had, the person's Python may have them.
+        let python = self
+            .packages(stack, &dir.work)
+            .and_then(Result::ok)
+            .and_then(|e| Self::new(&e.python()?).ok())
+            .map_or_else(|| self.python.clone(), |local| local.python);
+        let stubs = Stubs::start(&self.mocks, &dir.work)?;
+        let mut cmd = dir.command(&python)?;
+        cmd.envs(stubs.vars().iter().cloned())
+            .args(["-B", "-m", "pytest"])
             .args(&plan.argv[prefix..])
             .envs(plan.env);
         let output = self.execute(cmd, CHECK_TIMEOUT, TAIL)?;
@@ -504,6 +585,34 @@ impl Local {
             exit: output.exit,
             report,
         })
+    }
+
+    /// The installed packages of the project in `work`, made now when they are not there yet
+    /// (DESIGN.md §24.2). `None` for a project without a lock file.
+    pub(super) fn packages(
+        &self,
+        stack: Stack,
+        work: &Path,
+    ) -> Option<Result<Environment, Failure>> {
+        let recipe = Recipe::read(stack, work)?;
+        self.cache.as_ref()?;
+        Some(self.install(&recipe, work, &|| self.interrupted()))
+    }
+
+    /// Make the environment of `recipe`, read from `folder`, when there is none.
+    pub(super) fn install(
+        &self,
+        recipe: &Recipe,
+        folder: &Path,
+        stopped: &dyn Fn() -> bool,
+    ) -> Result<Environment, Failure> {
+        let cache = self.cache.as_ref().ok_or(Failure { log: Vec::new() })?;
+        let base = Base {
+            python: &self.python,
+            identity: &self.interpreter,
+            tools: &self.tools,
+        };
+        cache.get(recipe, folder, base, stopped)
     }
 
     fn probe(&mut self) -> Result<(), Problem> {
@@ -819,7 +928,11 @@ mod tests {
             python: "/bin/sleep".into(),
             identity: String::new(),
             shadows: Vec::new(),
+            tools: Tools::from_env(),
             stop: None,
+            cache: None,
+            interpreter: String::new(),
+            mocks: Vec::new(),
         };
         let mut command = dir.command(local.python()).unwrap();
         command.arg("30");
@@ -1169,6 +1282,62 @@ def test_red():
             local.run(&git, &tree, &check, false),
             Err(Problem::Infra)
         ));
+    }
+
+    /// A Node project whose lock file asks for vitest: the check installs it and runs it.
+    #[test]
+    fn a_node_project_is_checked_with_the_packages_of_its_lock_file() {
+        let root = tempfile::tempdir().unwrap();
+        let bin = root.path().join("bin");
+        fs::create_dir(&bin).unwrap();
+        install(&bin.join("node"), "#!/bin/sh\nexec /bin/sh \"$@\"\n");
+        let vitest = r#"for a in "$@"; do case "$a" in --outputFile.junit=*) out="${a#*=}";; esac; done
+printf '<testsuites><testsuite name="a.test.js" tests="1" failures="0" errors="0" skipped="0"><testcase classname="a.test.js" name="adds" time="0"/></testsuite></testsuites>' > "$out""#;
+        install(
+            &bin.join("npm"),
+            &crate::manager::envcache::tests::NPM
+                .replace("$HOME_OF_TEST", root.path().to_str().unwrap())
+                .replace(
+                    "echo \"$VITEST\"",
+                    &format!("cat {}", root.path().join("vitest").display()),
+                ),
+        );
+        fs::write(root.path().join("vitest"), vitest).unwrap();
+        let bare = root.path().join("bare.git");
+        let git = Git::new(&root.path().join("gitconfig"), GitOptions::default()).unwrap();
+        git.run(
+            &["init", "--bare", "-q", bare.to_str().unwrap()],
+            &Default::default(),
+        )
+        .unwrap();
+        let git = Canonical::new(git, &bare);
+        let source = root.path().join("source");
+        fs::create_dir(&source).unwrap();
+        for (name, text) in [("package.json", "{}"), ("a.test.js", "test()\n")] {
+            fs::write(source.join(name), text).unwrap();
+        }
+        let local = Local {
+            python: "/nowhere/python".into(),
+            identity: String::new(),
+            shadows: Vec::new(),
+            tools: Tools::new(bin.into()),
+            stop: None,
+            cache: None,
+            interpreter: String::new(),
+            mocks: Vec::new(),
+        }
+        .with_stop(&StatePaths::new(root.path().join("state")));
+        let criterion = Stack::Vitest.full_test();
+        let run = || {
+            let tree = git.collect_tree(&source, &CollectOpts::default()).unwrap();
+            local.run(&git, &tree, &criterion, false)
+        };
+        assert!(matches!(run(), Err(Problem::NoRunner)));
+        // Without its packages the project is not checked, which is no fault of the change.
+        fs::write(source.join("package-lock.json"), "broken").unwrap();
+        assert!(matches!(run(), Err(Problem::Infra)));
+        fs::write(source.join("package-lock.json"), "{}").unwrap();
+        assert_eq!(run().unwrap().report.passed(), 1);
     }
 
     #[test]

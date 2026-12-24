@@ -151,6 +151,7 @@ fn google_admission(paths: &StatePaths, offering: &Offering) {
             effort: offering.effort.as_deref(),
             prompt: "must not reach a worker",
             write_deny: &[],
+            project: &Default::default(),
             timeout: std::time::Duration::from_secs(60),
         })
     };
@@ -257,6 +258,7 @@ fn exercise(harness: &str, version: &str, inside: &str, keychain: bool) {
             cards: std::slice::from_ref(&card),
             goal_prompt: "Document the work",
             full_test: None,
+            mocks: &[],
             handoff: None,
             test_after_build: false,
             attempt_id: attempt,
@@ -632,6 +634,7 @@ fn live_redaction_allows_example_tokens_and_blocks_registered_secrets() {
             effort: offering.effort.as_deref(),
             prompt,
             write_deny: &[],
+            project: &Default::default(),
             timeout: std::time::Duration::from_secs(30),
         })
     };
@@ -674,6 +677,7 @@ fn live_redaction_allows_example_tokens_and_blocks_registered_secrets() {
             effort: offering.effort.as_deref(),
             prompt,
             write_deny: &[],
+            project: &Default::default(),
             timeout: std::time::Duration::from_secs(30),
         })
     };
@@ -747,6 +751,7 @@ fn agy_post_tool_timeout_with_sigint_login_prompt_reports_login_required() {
         effort: offering.effort.as_deref(),
         prompt: "Write notes.txt SIGINT_AUTH_WAIT",
         write_deny: &[],
+        project: &Default::default(),
         // Time for a busy machine to start the CLI and see its tool call.
         timeout: std::time::Duration::from_secs(4),
     });

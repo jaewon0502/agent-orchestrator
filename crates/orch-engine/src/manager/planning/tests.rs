@@ -177,6 +177,16 @@ impl Room {
         Ok(s.goal_id)
     }
 
+    /// Screen 0 found these languages in the folder.
+    fn speaks(&self, languages: &[&str]) -> Test {
+        self.db.execute(
+            "UPDATE phase0_sessions SET folder_json =
+                 json_set(folder_json, '$.languages', json(?1))",
+            [serde_json::to_string(languages)?],
+        )?;
+        Ok(())
+    }
+
     fn python_exits(&self, code: i32) -> Test {
         install(&self.python, &format!("#!/bin/sh\nexit {code}\n"));
         Ok(())
@@ -1060,6 +1070,50 @@ fn a_card_file_of_the_person_is_checked_before_it_replaces_the_plan() -> Test {
     Ok(())
 }
 
+/// The packages of an existing project are installed on screen 2. What the installer said is
+/// shown, and the person can try again after a change (§25.3).
+#[test]
+fn packages_that_cannot_be_installed_stop_the_preparation() -> Test {
+    let Some(python) = crate::manager::local::test_python::python() else {
+        return Ok(());
+    };
+    let mut room = Room::new(ApprovalMode::ReviewImportant)?;
+    room.python = python.to_path_buf();
+    room.speaks(&["python"])?;
+    let source = existing(&room)?;
+    fs::write(source.join("notes.py"), "NOTES = []\n")?;
+    fs::write(source.join("requirements.txt"), "./not-here\n")?;
+    git(&source, &["add", "-A"]);
+    git(&source, &["commit", "-q", "-m", "Start"]);
+    let script = Script::new(&[NO_QUESTIONS, &design("Notes")]);
+    run_until_settled(&room, &script);
+    room.confirm();
+    run_until_settled(&room, &script);
+    let s = room.goal().session;
+    assert_eq!(s.phase, GoalPhase::PrepFailed);
+    let shown = s.prepare.ok_or("no progress")?;
+    assert!(
+        shown
+            .steps
+            .contains(&(PrepareStep::Environment, StepStatus::Failed))
+    );
+    let detail = shown.failed_detail.ok_or("no detail")?;
+    assert_eq!(detail.key, MessageKey::PrepareDetailInstallFailed);
+    let log: String = shown.log_tail.iter().map(|l| l.text.as_str()).collect();
+    assert!(log.contains("not-here"), "{log}");
+
+    fs::remove_file(source.join("requirements.txt"))?;
+    git(&source, &["commit", "-q", "-a", "-m", "Need nothing"]);
+    let (id, now) = (room.goal.clone(), room.clock.now());
+    session::prepare_retry(&mut room.db, &id, now).map_err(|e| format!("{e:?}"))?;
+    script.say(&cards());
+    run_until_settled(&room, &script);
+    assert_eq!(room.phase(), GoalPhase::Launching);
+    let steps = room.goal().session.prepare.ok_or("no progress")?.steps;
+    assert!(steps.contains(&(PrepareStep::Environment, StepStatus::Skipped)));
+    Ok(())
+}
+
 #[test]
 fn a_failed_baseline_offers_the_repair_which_makes_a_new_design() -> Test {
     let mut room = Room::new(ApprovalMode::ReviewImportant)?;
@@ -1176,6 +1230,7 @@ fn a_draft_becomes_a_design_and_cards_the_engine_accepts() -> Test {
         playbook_reason: plan_violation("x").message,
         playbook_auto: true,
         python: Path::new("/opt/python"),
+        stacks: vec![Stack::Pytest],
         now: 1.0,
     };
     let bp = draft::blueprint(&design("Notes"), &base).map_err(|e| e.0)?;
@@ -1193,7 +1248,7 @@ fn a_draft_becomes_a_design_and_cards_the_engine_accepts() -> Test {
         r#"python -c 'print(1); print('"'"'added'"'"')'"#
     );
 
-    let specs = draft::cards(&cards())
+    let specs = draft::cards(&cards(), Stack::designed(&bp))
         .map_err(|e| e.0)?
         .map_err(|e| format!("{e:?}"))?;
     assert_eq!(draft::plan_problem(&specs), None);
@@ -1351,6 +1406,7 @@ fn prove(room: &mut Room, script: &Script) {
             paths: &room.paths,
             repo: "R1",
             python: &room.python,
+            tools: &crate::stacks::Tools::from_env(),
             guard: &guard,
             clock: &room.clock,
             watched: false,
@@ -1783,6 +1839,7 @@ fn the_planner_is_asked_to_say_what_the_goal_leaves_out() -> Test {
 #[test]
 fn the_planner_is_asked_to_say_in_words_that_the_result_is_python() -> Test {
     let room = Room::new(ApprovalMode::ReviewImportant)?;
+    room.speaks(&["python"])?;
     let script = Script::new(&[NO_QUESTIONS, &design("Notes")]);
     run_until_settled(&room, &script);
     let asked = &script.asked()[1];
@@ -2229,11 +2286,7 @@ impl Room {
     fn prepared_over(languages: &[&str], file: &str) -> Test<Self> {
         let script = Script::default();
         let mut room = designed(&script, &design("Notes"))?;
-        room.db.execute(
-            "UPDATE phase0_sessions SET folder_json =
-                 json_set(folder_json, '$.languages', json(?1))",
-            [serde_json::to_string(languages)?],
-        )?;
+        room.speaks(languages)?;
         let source = room
             .db
             .query_row("SELECT source_path FROM repos", [], |r| {
@@ -2258,7 +2311,7 @@ fn a_repository_the_checks_cannot_read_is_refused_before_anything_is_made() -> T
         .and_then(|p| p.failed_detail)
         .ok_or("no reason")?;
     assert_eq!(why.key, MessageKey::PrepareDetailCheckFailed);
-    assert_eq!(why.args["check_id"], Scalar::Str("python-pytest".into()));
+    assert_eq!(why.args["check_id"], Scalar::Str("test-runner".into()));
     let actions: Vec<_> = session
         .failure
         .ok_or("no menu")?
@@ -2279,6 +2332,10 @@ fn a_repository_the_checks_cannot_read_is_refused_before_anything_is_made() -> T
     let room = Room::prepared_over(&["javascript"], "node_modules/dep/build.py")?;
     assert_eq!(room.phase(), GoalPhase::PrepFailed);
 
+    // The design has pytest, from before the folder was a Rust project.
+    let room = Room::prepared_over(&["rust"], "Cargo.toml")?;
+    assert_eq!(room.phase(), GoalPhase::PrepFailed);
+
     for (languages, file) in [
         (&["javascript"][..], "lib/tool.py"),
         // A helper script does not make another language's project.
@@ -2288,6 +2345,151 @@ fn a_repository_the_checks_cannot_read_is_refused_before_anything_is_made() -> T
         let room = Room::prepared_over(languages, file)?;
         assert_ne!(room.phase(), GoalPhase::PrepFailed, "{languages:?} {file}");
     }
+    Ok(())
+}
+
+/// A design in Rust: `design` with the runner of the choice.
+fn rust_design() -> String {
+    let mut bp: serde_json::Value = serde_json::from_str(&design("Notes")).unwrap();
+    bp["runner"] = json!("cargo");
+    bp["milestones"][0]["proofs"][0]["argv"] = json!(["cargo", "run", "--quiet"]);
+    bp.to_string()
+}
+
+#[test]
+fn a_new_project_can_be_rust_and_starts_with_a_program_that_compiles() -> Test {
+    let script = Script::default();
+    let mut room = designed(&script, &rust_design())?;
+    let asked = &script.asked()[1];
+    assert!(asked.contains("\"pytest\" (Python with pytest)"), "{asked}");
+    assert!(
+        asked.contains("\"cargo\" (Rust with cargo test)"),
+        "{asked}"
+    );
+    let bp = room.goal().blueprint.ok_or("no design")?;
+    let last = bp.summary.sections.last().ok_or("no section")?;
+    assert_eq!(
+        (last.title.text.as_str(), last.body.text.as_str()),
+        ("Rust", "cargo test --workspace")
+    );
+    let proof = bp.contracts.verification.proofs[0].command.as_ref();
+    assert_eq!(proof.ok_or("no command")?.env, []);
+
+    room.confirm();
+    run_until_settled(&room, &script);
+    assert_eq!(
+        room.phase(),
+        GoalPhase::Planning,
+        "{:?}",
+        room.goal().session.prepare
+    );
+    let full = read::kv_get(&room.db, "repo:R1:full_test")?.ok_or("no test command")?;
+    assert_eq!(full["runner"], "cargo");
+    assert_eq!(full["argv"], json!(["cargo", "test", "--workspace"]));
+    let git = crate::manager::runtime::registered(&room.paths, &room.db, "R1")?;
+    let tree = git.ls_tree(&main_tree(&git).ok_or("no main")?)?;
+    for file in ["Cargo.toml", "Cargo.lock", "src/main.rs"] {
+        assert!(tree.contains_key(std::ffi::OsStr::new(file)), "{file}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_design_names_a_runner_of_the_choices_and_its_cards_run_with_it() -> Test {
+    let base = |stacks| draft::Base {
+        goal_id: "G1",
+        version: 1,
+        approval_mode: ApprovalMode::Auto,
+        playbook: orch_contract::PlaybookKind::Feature,
+        playbook_reason: plan_violation("x").message,
+        playbook_auto: true,
+        python: Path::new("/opt/python"),
+        stacks,
+        now: 1.0,
+    };
+    let refused = draft::blueprint(&rust_design(), &base(vec![Stack::Pytest]));
+    assert!(refused.is_err());
+    let both = base(vec![Stack::Pytest, Stack::Cargo]);
+    let bp = draft::blueprint(&rust_design(), &both).map_err(|e| e.0)?;
+    assert_eq!(validate_blueprint(&bp), []);
+    assert_eq!(Stack::designed(&bp), Stack::Cargo);
+
+    let answer = cards().replace("tests/test_add_test.py", "tests/add_test.rs");
+    let specs = draft::cards(&answer, Stack::Cargo)
+        .map_err(|e| e.0)?
+        .map_err(|e| format!("{e:?}"))?;
+    let criterion = &specs[1].done_criteria[0];
+    assert_eq!(criterion.runner, "cargo");
+    assert_eq!(
+        criterion.argv,
+        ["cargo", "test", "--workspace", "--test", "add_test"]
+    );
+    Ok(())
+}
+
+#[test]
+fn a_design_can_show_a_server_and_name_the_services_it_calls() -> Test {
+    let base = draft::Base {
+        goal_id: "G1",
+        version: 1,
+        approval_mode: ApprovalMode::Auto,
+        playbook: orch_contract::PlaybookKind::Feature,
+        playbook_reason: plan_violation("x").message,
+        playbook_auto: true,
+        python: Path::new("/opt/python"),
+        stacks: vec![Stack::Pytest],
+        now: 1.0,
+    };
+    let served = |http: serde_json::Value, outside: serde_json::Value| {
+        let mut answer: serde_json::Value = serde_json::from_str(&design("Notes")).unwrap();
+        answer["milestones"][0]["proofs"][0]["http"] = http;
+        answer["outside"] = outside;
+        draft::blueprint(&answer.to_string(), &base).map_err(|e| e.0)
+    };
+    let asked = json!([{"path": "/notes", "status": 200, "contains": "milk"}]);
+    let weather = json!([{
+        "name": "Weather", "variable": "WEATHER_URL", "answers": "tests/answers/weather/",
+    }]);
+    let bp = served(asked, weather)?;
+    assert_eq!(validate_blueprint(&bp), []);
+    let proof = &bp.contracts.verification.proofs[0];
+    assert_eq!(proof.proof_id, "m1-http-1");
+    assert_eq!(proof.kind, orch_contract::ProofKind::HttpCheck);
+    assert_eq!(proof.route.as_deref(), Some("/notes"));
+    assert_eq!(proof.expect.http[0].body_contains.as_deref(), Some("milk"));
+    assert_eq!((proof.expect.exit_code, &proof.stdin), (None, &None));
+    let mocks = &bp.contracts.environment.external_api_mocks;
+    assert_eq!(mocks[0].base_url_env, "WEATHER_URL");
+    assert_eq!(mocks[0].fixture_dir, "tests/answers/weather");
+
+    // Neither a request to another host nor a variable that is no address is taken.
+    for (http, outside) in [
+        (
+            json!([{"path": "//example.com/", "status": 200, "contains": null}]),
+            json!([]),
+        ),
+        (
+            json!([{"path": "/", "status": 20, "contains": null}]),
+            json!([]),
+        ),
+        (
+            json!(null),
+            json!([{"name": "x", "variable": "PATH", "answers": "tests"}]),
+        ),
+        (
+            json!(null),
+            json!([{"name": "x", "variable": "X_URL", "answers": "../x"}]),
+        ),
+    ] {
+        assert!(
+            served(http.clone(), outside.clone()).is_err(),
+            "{http} {outside}"
+        );
+    }
+    // A command that ends by itself stays what it was.
+    let plain = served(json!(null), json!([]))?;
+    let proof = &plain.contracts.verification.proofs[0];
+    assert_eq!(proof.kind, orch_contract::ProofKind::CliTranscript);
     Ok(())
 }
 
@@ -2313,6 +2515,7 @@ fn the_first_commit_of_a_goal_waits_for_the_checks_of_an_undo() -> Test {
                 paths: &room.paths,
                 repo: "R1",
                 python: &room.python,
+                tools: &crate::stacks::Tools::from_env(),
                 guard: &guard,
                 clock: &room.clock,
                 watched: false,

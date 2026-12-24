@@ -486,7 +486,7 @@ pub const RUNNER_PREFIXES: &[(&str, &[&[&str]])] = &[
     ("vitest", &[&["vitest"], &["npx", "vitest"]]),
     ("jest", &[&["jest"], &["npx", "jest"]]),
     ("go", &[&["go", "test"], &["gotestsum"]]),
-    ("cargo", &[&["cargo", "nextest"]]),
+    ("cargo", &[&["cargo", "nextest"], &["cargo", "test"]]),
 ];
 
 /// The prefixes of a runner the reference knows.
@@ -917,8 +917,8 @@ pub(crate) fn criterion_problems(crit: &DoneCriterion, kind: CardKind) -> Vec<(C
         }
     }
     // The same check R2 makes at run time, so a card is never accepted and then refused.
-    match criteria::inject_junit(crit, "/out/intake-dry-run.xml") {
-        Ok(_) => {}
+    match criteria::checked(crit) {
+        Ok(()) => {}
         Err(r @ Refused::Invalid(_)) => out.push((Code::Argv, Why::Junit(r))),
         Err(r) => out.push((Code::Runner, Why::Junit(r))),
     }

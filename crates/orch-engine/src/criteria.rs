@@ -47,7 +47,8 @@ pub enum Refused {
     EmptyArgv,
     /// The card names the JUnit output itself: the argv entry, cut to 60 characters.
     OutputFlag(String),
-    /// Plain `go test` writes no JUnit; `gotestsum -- <go test args>` is required.
+    /// Plain `go test` writes no JUnit. The manager reads what it prints instead
+    /// ([`prints_report`]), so [`checked`] never answers this.
     GoTestWithoutGotestsum,
     /// cargo nextest takes the JUnit path only from a config file.
     Nextest,
@@ -317,6 +318,64 @@ pub fn inject_junit(criterion: &DoneCriterion, junit_path: &str) -> Result<Comma
         Some(NEXTEST) => Err(Refused::Nextest),
         _ => Err(Refused::UnsupportedRunner(cut(&criterion.runner, 40))),
     }
+}
+
+/// Whether the manager reads what the runner itself prints (§3.1): `go test` and `cargo test`
+/// write no JUnit file.
+#[must_use]
+pub fn prints_report(criterion: &DoneCriterion) -> bool {
+    matches!(
+        (
+            criterion.runner.as_str(),
+            criterion.argv.first().map(String::as_str),
+            criterion.argv.get(1).map(String::as_str)
+        ),
+        ("go", Some("go"), Some("test")) | ("cargo", Some("cargo"), Some("test"))
+    )
+}
+
+/// Whether the manager can run the criterion as written and read its report.
+///
+/// # Errors
+///
+/// [`Refused`], as from [`inject_junit`]; an option that changes what a [`prints_report`]
+/// runner prints counts as an output the card names itself.
+pub fn checked(criterion: &DoneCriterion) -> Result<(), Refused> {
+    if !prints_report(criterion) {
+        return inject_junit(criterion, "/out/intake-dry-run.xml").map(drop);
+    }
+    let argv = &criterion.argv;
+    if argv.iter().any(|a| a.is_empty()) {
+        return Err(Refused::Invalid(
+            "argv must be a non-empty sequence of non-empty strings without NUL",
+        ));
+    }
+    const CARGO: &[&str] = &[
+        "--quiet",
+        "--format",
+        "--color",
+        "--logfile",
+        "--nocapture",
+        "--no-capture",
+        "--list",
+        "--no-run",
+        "--target-dir",
+        "--no-fail-fast",
+    ];
+    let changes = |arg: &&String| {
+        let name = arg.split('=').next().unwrap_or(arg);
+        match criterion.runner.as_str() {
+            "cargo" => {
+                CARGO.contains(&name)
+                    || arg
+                        .strip_prefix('-')
+                        .is_some_and(|short| short.trim_start_matches('v').starts_with('q'))
+            }
+            // `-args` hands the rest to the test program, where `-test.v=false` ends the report.
+            _ => matches!(name, "-c" | "-o" | "-list" | "--list" | "-args" | "--args"),
+        }
+    };
+    refuse_output(argv.iter().skip(2).find(changes).map(String::as_str))
 }
 
 // ---------------------------------------------------------------------------

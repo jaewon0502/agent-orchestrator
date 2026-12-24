@@ -15,6 +15,7 @@ use crate::gitops::{self, Canonical, CanonicalError, glob_text};
 use crate::junit::{self, CaseStatus, JunitReport, PYTEST};
 use crate::model::{Card, CardKind, CardState};
 use crate::pystr::py_strip;
+use crate::stacks::Stack;
 use crate::{protected, testfiles};
 
 const RED: &str = "red_check";
@@ -146,7 +147,7 @@ fn required_among(required: &[String], ids: &[String]) -> Vec<String> {
 fn unsupported(stage: &'static str, runner: &str) -> Stop {
     problem(
         stage,
-        &format!("the engine cannot run the {runner} test runner yet"),
+        &format!("the {runner} test runner is not here for this repository"),
     )
 }
 
@@ -204,9 +205,6 @@ fn execute(
     stage: &'static str,
     baseline: bool,
 ) -> Checked<Run> {
-    if criterion.runner != PYTEST {
-        return Err(unsupported(stage, &criterion.runner));
-    }
     local
         .run(git, tree, criterion, baseline)
         .and_then(|run| {
@@ -219,6 +217,7 @@ fn execute(
         .map_err(|error| match error {
             Problem::Infra => infra(stage),
             Problem::Invalid => problem(stage, "invalid local test command"),
+            Problem::NoRunner => unsupported(stage, &criterion.runner),
             Problem::Failed if baseline => infra(stage),
             Problem::Failed => failed(stage, "test command returned no trustworthy result", 1),
         })
@@ -585,10 +584,7 @@ fn red(
             .map(|c| glob_text(&c.path).into_owned())
             .collect();
         if !touched.is_empty() {
-            if full.runner != PYTEST {
-                return Err(unsupported(RED, &full.runner));
-            }
-            check_removed(&touched, |baseline| {
+            check_removed(&full.runner, &touched, |baseline| {
                 local.run(job.git, if baseline { base } else { &tree }, full, baseline)
             })?;
         }
@@ -599,6 +595,7 @@ fn red(
 // pipeline._removed_base_tests. Only this auxiliary comparison can be
 // unmeasurable. A build must still pass the mandatory full suite.
 fn check_removed(
+    runner: &str,
     touched: &HashSet<String>,
     mut run: impl FnMut(bool) -> Result<Run, Problem>,
 ) -> Checked<()> {
@@ -607,6 +604,7 @@ fn check_removed(
         Err(Problem::Failed) => Ok(None),
         Err(Problem::Infra) => Err(infra(RED)),
         Err(Problem::Invalid) => Err(problem(RED, "invalid local test command")),
+        Err(Problem::NoRunner) => Err(unsupported(RED, runner)),
     };
     let Some(base) = measure(true)? else {
         return Ok(());
@@ -823,15 +821,19 @@ fn previews(local: &Local, job: &Check<'_>, builds: &[&Card], red: &Red<'_>) -> 
         let collected = pytest_collect::pytest_collect(git, &tree, criteria)?;
         let mut preview = Vec::new();
         for c in criteria {
-            if c.runner != PYTEST {
-                return Err(unsupported(RED, &c.runner));
-            }
-            if pytest_collect::stops_early(&c.argv, collected.stops_early) {
+            let stops = match Stack::of(&c.runner) {
+                Some(Stack::Pytest) | None => {
+                    pytest_collect::stops_early(&c.argv, collected.stops_early)
+                }
+                Some(stack) => stack.stops_early(&c.argv),
+            };
+            if stops {
                 return Err(undecided("a build card's test command stops early"));
             }
             match local.run(git, &tree, c, false) {
                 Ok(run) => preview.push(run),
                 Err(Problem::Infra) => return Err(infra(RED)),
+                Err(Problem::NoRunner) => return Err(unsupported(RED, &c.runner)),
                 Err(Problem::Invalid | Problem::Failed) => {
                     return Err(undecided(
                         "a build card's test command returned no trustworthy result",
@@ -1148,7 +1150,7 @@ mod tests {
         let touched = HashSet::from(["test_calc.py".into()]);
         let id = "test_calc.py::test_add";
         for missing_base in [true, false] {
-            let result = check_removed(&touched, |base| {
+            let result = check_removed(PYTEST, &touched, |base| {
                 if base == missing_base {
                     Err(Problem::Failed)
                 } else {
@@ -1158,7 +1160,7 @@ mod tests {
             assert!(result.is_ok());
         }
         for status in [None, Some(Skipped), Some(Failed)] {
-            let result = check_removed(&touched, |base| {
+            let result = check_removed(PYTEST, &touched, |base| {
                 if base {
                     return Ok(sample(&[(id, Passed)]));
                 }
@@ -1171,7 +1173,7 @@ mod tests {
             }
         }
         assert!(matches!(
-            check_removed(&touched, |_| Err(Problem::Infra)),
+            check_removed(PYTEST, &touched, |_| Err(Problem::Infra)),
             Err(Stop::Report(Report {
                 result: CheckResult::Infra(_),
                 ..

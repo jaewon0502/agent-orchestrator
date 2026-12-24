@@ -1,0 +1,942 @@
+//! The packages of a project (DESIGN.md §24.2): one environment per lock file, outside the
+//! repository, made once and then read by the checks and the workers. An approved change of
+//! the packages is a new lock file, and so a new environment.
+
+use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
+use std::fs::{self, File};
+use std::io::{self, Read};
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+use sha2::{Digest, Sha256};
+
+use super::local::{Problem, TAIL, execute};
+use crate::loopback::Stubs;
+use crate::stacks::{Stack, Tools, toolchain_env};
+use crate::state::StatePaths;
+
+/// Part of every key: environments of another way to make them are not used.
+const BUILDER: &str = "1";
+const INSTALL_TIMEOUT: Duration = Duration::from_secs(20 * 60);
+/// How long a failed installation is not tried again.
+const FAILED_REST: Duration = Duration::from_secs(10 * 60);
+const MANIFEST_MAX: u64 = 32 * 1024 * 1024;
+/// Entries of a folder looked at for the manifests of its workspace packages.
+const WALK_MAX: usize = 20_000;
+/// What an installation sees of the manager's environment: its programs, the person's own
+/// package settings under HOME, and the way out to the network. No credential (§24.2).
+const PASSED: [&str; 16] = [
+    "PATH",
+    "HOME",
+    "USER",
+    "LANG",
+    "LC_ALL",
+    "TMPDIR",
+    "XDG_CACHE_HOME",
+    "XDG_CONFIG_HOME",
+    "HTTPS_PROXY",
+    "HTTP_PROXY",
+    "NO_PROXY",
+    "https_proxy",
+    "http_proxy",
+    "no_proxy",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+];
+
+/// The package manager that reads a lock file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Installer {
+    Uv,
+    Pip,
+    Npm,
+    Pnpm,
+    Go,
+    Cargo,
+}
+
+impl Installer {
+    const ALL: [Self; 6] = [
+        Self::Uv,
+        Self::Pip,
+        Self::Npm,
+        Self::Pnpm,
+        Self::Go,
+        Self::Cargo,
+    ];
+
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Uv => "uv",
+            Self::Pip => "pip",
+            Self::Npm => "npm",
+            Self::Pnpm => "pnpm",
+            Self::Go => "go",
+            Self::Cargo => "cargo",
+        }
+    }
+
+    /// The file that says which packages, at the top of the repository.
+    pub fn lock(self) -> &'static str {
+        match self {
+            Self::Uv => "uv.lock",
+            Self::Pip => "requirements.txt",
+            Self::Npm => "package-lock.json",
+            Self::Pnpm => "pnpm-lock.yaml",
+            Self::Go => "go.sum",
+            Self::Cargo => "Cargo.lock",
+        }
+    }
+
+    pub(super) fn serves(self, stack: Stack) -> bool {
+        matches!(
+            (self, stack),
+            (Self::Uv | Self::Pip, Stack::Pytest)
+                | (Self::Npm | Self::Pnpm, Stack::Vitest | Stack::Jest)
+                | (Self::Go, Stack::Go)
+                | (Self::Cargo, Stack::Cargo)
+        )
+    }
+
+    /// The programs whose version decides what an installation gives.
+    fn programs(self) -> &'static [&'static str] {
+        match self {
+            Self::Uv => &["uv"],
+            Self::Pip => &[],
+            Self::Npm => &["node", "npm"],
+            Self::Pnpm => &["node", "pnpm"],
+            Self::Go => &["go"],
+            Self::Cargo => &["cargo"],
+        }
+    }
+}
+
+/// What an environment is made from: the lock file and the manifests it goes with.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Recipe {
+    installer: Installer,
+    files: BTreeMap<String, Vec<u8>>,
+}
+
+impl Recipe {
+    /// What the checks of `stack` need installed for the project in `folder`. `None` without a
+    /// lock file, or with one that names no package.
+    #[must_use]
+    pub fn read(stack: Stack, folder: &Path) -> Option<Self> {
+        let mut found = Self::all(folder);
+        found.retain(|r| r.installer.serves(stack));
+        found.into_iter().next()
+    }
+
+    /// Every environment of `folder`. A repository can hold two languages.
+    #[must_use]
+    pub fn all(folder: &Path) -> Vec<Self> {
+        let mut found: Vec<Self> = Vec::new();
+        for installer in Installer::ALL {
+            let Some(recipe) = Self::of(installer, folder) else {
+                continue;
+            };
+            // uv.lock before an exported requirements.txt, and so on.
+            let taken = Stack::ALL
+                .iter()
+                .any(|s| installer.serves(*s) && found.iter().any(|r| r.installer.serves(*s)));
+            if !taken {
+                found.push(recipe);
+            }
+        }
+        found
+    }
+
+    fn of(installer: Installer, folder: &Path) -> Option<Self> {
+        let lock = read_file(&folder.join(installer.lock()))?;
+        if installer == Installer::Cargo && !contains(&lock, b"\nsource = ") {
+            return None;
+        }
+        let mut names: Vec<String> = match installer {
+            Installer::Uv => vec!["pyproject.toml".to_owned()],
+            Installer::Pip => top(folder, |n| {
+                n.starts_with("requirements") && n.ends_with(".txt")
+            }),
+            Installer::Npm | Installer::Pnpm => {
+                let mut names = package_manifests(folder);
+                names.extend([".npmrc".to_owned(), "pnpm-workspace.yaml".to_owned()]);
+                names
+            }
+            Installer::Go => vec!["go.mod".to_owned()],
+            Installer::Cargo => vec![".cargo/config.toml".to_owned()],
+        };
+        names.sort_unstable();
+        let mut files: BTreeMap<String, Vec<u8>> = names
+            .into_iter()
+            .filter_map(|n| Some((n.clone(), read_file(&folder.join(n))?)))
+            .collect();
+        files.insert(installer.lock().to_owned(), lock);
+        Some(Self { installer, files })
+    }
+
+    #[must_use]
+    pub fn installer(&self) -> Installer {
+        self.installer
+    }
+
+    fn digest(&self) -> String {
+        let mut hash = Sha256::new();
+        for part in [BUILDER.as_bytes(), self.installer.name().as_bytes()]
+            .into_iter()
+            .chain(self.files.iter().flat_map(|(n, d)| [n.as_bytes(), &d[..]]))
+        {
+            hash.update((part.len() as u64).to_le_bytes());
+            hash.update(part);
+        }
+        crate::hex::encode(&hash.finalize())
+    }
+}
+
+/// A plain file of the project, not a link out of it.
+fn read_file(path: &Path) -> Option<Vec<u8>> {
+    let meta = path.symlink_metadata().ok()?;
+    if !meta.is_file() || meta.len() > MANIFEST_MAX {
+        return None;
+    }
+    let mut data = Vec::new();
+    File::open(path)
+        .ok()?
+        .take(MANIFEST_MAX)
+        .read_to_end(&mut data)
+        .ok()?;
+    Some(data)
+}
+
+fn contains(data: &[u8], text: &[u8]) -> bool {
+    data.windows(text.len()).any(|w| w == text)
+}
+
+fn top(folder: &Path, wanted: impl Fn(&str) -> bool) -> Vec<String> {
+    let entries = fs::read_dir(folder).into_iter().flatten().flatten();
+    entries
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| wanted(n))
+        .collect()
+}
+
+/// `package.json` of the project and of the packages of its workspace.
+fn package_manifests(folder: &Path) -> Vec<String> {
+    let (mut found, mut left) = (Vec::new(), WALK_MAX);
+    let mut dirs = vec![String::new()];
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(folder.join(&dir))
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            if left == 0 {
+                return found;
+            }
+            left -= 1;
+            let (Ok(kind), Ok(name)) = (entry.file_type(), entry.file_name().into_string()) else {
+                continue;
+            };
+            let path = if dir.is_empty() {
+                name.clone()
+            } else {
+                format!("{dir}/{name}")
+            };
+            if kind.is_dir() && name != "node_modules" && !name.starts_with('.') {
+                dirs.push(path);
+            } else if kind.is_file() && name == "package.json" {
+                found.push(path);
+            }
+        }
+    }
+    found
+}
+
+/// What makes an environment: the manager's Python, and where the other programs are.
+#[derive(Clone, Copy)]
+pub struct Base<'a> {
+    pub python: &'a Path,
+    /// Changes with that Python's version and packages.
+    pub identity: &'a str,
+    pub tools: &'a Tools,
+}
+
+/// An installed environment. Its files are read-only.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Environment {
+    installer: Installer,
+    dir: PathBuf,
+    /// The folders of the project that hold a `package.json`.
+    packages: Vec<String>,
+}
+
+impl Environment {
+    /// The interpreter that sees the packages.
+    #[must_use]
+    pub fn python(&self) -> Option<PathBuf> {
+        matches!(self.installer, Installer::Uv | Installer::Pip)
+            .then(|| self.dir.join("venv/bin/python"))
+    }
+
+    /// The folder of programs to look in first.
+    #[must_use]
+    pub fn programs(&self) -> Option<PathBuf> {
+        self.python().and_then(|p| Some(p.parent()?.to_owned()))
+    }
+
+    /// What tells the tools where the packages are, and that they fetch no other.
+    #[must_use]
+    pub fn vars(&self) -> Vec<(&'static str, OsString)> {
+        match self.installer {
+            Installer::Uv | Installer::Pip => vec![("VIRTUAL_ENV", self.dir.join("venv").into())],
+            Installer::Npm | Installer::Pnpm => Vec::new(),
+            Installer::Go => vec![
+                ("GOMODCACHE", self.dir.join("mod").into()),
+                ("GOPROXY", "off".into()),
+            ],
+            Installer::Cargo => vec![
+                ("CARGO_HOME", self.dir.join("cargo").into()),
+                ("CARGO_NET_OFFLINE", "true".into()),
+            ],
+        }
+    }
+
+    /// Whether [`Self::attach`] puts `node_modules` into the project.
+    #[must_use]
+    pub fn links(&self) -> bool {
+        matches!(self.installer, Installer::Npm | Installer::Pnpm)
+    }
+
+    /// Give a copy of the project its `node_modules`. The folder is the copy's own, as the
+    /// test runners keep their caches in it; the packages in it are links.
+    ///
+    /// # Errors
+    /// When a link cannot be made.
+    pub fn attach(&self, work: &Path) -> io::Result<()> {
+        if !self.links() {
+            return Ok(());
+        }
+        for package in &self.packages {
+            let from = self.dir.join("project").join(package).join("node_modules");
+            let to = work.join(package).join("node_modules");
+            if from.is_dir() && !to.exists() && work.join(package).is_dir() {
+                link_packages(&from, &to)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn link_packages(from: &Path, to: &Path) -> io::Result<()> {
+    fs::create_dir(to)?;
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        let (name, kind) = (entry.file_name(), entry.file_type()?);
+        let at = to.join(&name);
+        if kind.is_symlink() {
+            // A package of the workspace: the link leads to its folder in the copy.
+            symlink(fs::read_link(entry.path())?, at)?;
+        } else if kind.is_dir() && name.as_encoded_bytes().starts_with(b"@") {
+            link_packages(&entry.path(), &at)?;
+        } else {
+            symlink(entry.path(), at)?;
+        }
+    }
+    Ok(())
+}
+
+/// What the commands run in a copy of a project find there (§24.2): its installed packages, of
+/// every language it has, and the stand-ins of the services it calls.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Project {
+    packages: Vec<Environment>,
+    addresses: Vec<(String, String)>,
+}
+
+impl Project {
+    /// See [`Environment::attach`].
+    ///
+    /// # Errors
+    /// When a link cannot be made.
+    pub fn attach(&self, work: &Path) -> io::Result<()> {
+        self.packages.iter().try_for_each(|e| e.attach(work))
+    }
+
+    #[must_use]
+    pub fn links(&self) -> bool {
+        self.packages.iter().any(Environment::links)
+    }
+
+    /// With the address variables of `stubs`, which end when it does.
+    #[must_use]
+    pub fn with_stubs(mut self, stubs: &Stubs) -> Self {
+        self.addresses = stubs.vars().to_vec();
+        self
+    }
+
+    /// The variables of a command that would search `path`.
+    #[must_use]
+    pub fn vars(&self, path: &OsStr) -> Vec<(String, OsString)> {
+        let programs = self.packages.iter().filter_map(Environment::programs);
+        let search = std::env::join_paths(programs.chain(std::env::split_paths(path)));
+        let of_packages = self.packages.iter().flat_map(Environment::vars);
+        let addresses = self.addresses.iter().cloned();
+        let mut vars: Vec<_> = of_packages
+            .map(|(name, value)| (name.to_owned(), value))
+            .chain(addresses.map(|(name, value)| (name, value.into())))
+            .collect();
+        let search = search.unwrap_or_else(|_| path.to_owned());
+        vars.push(("PATH".to_owned(), search));
+        vars
+    }
+
+    /// The program of a command: the project's own Python in the place of the manager's.
+    #[must_use]
+    pub fn program(&self, program: &str) -> PathBuf {
+        let name = Path::new(program).file_name().and_then(OsStr::to_str);
+        let version = |n: &str| n.chars().all(|c| c.is_ascii_digit() || c == '.');
+        name.filter(|n| n.strip_prefix("python").is_some_and(version))
+            .and_then(|_| self.packages.iter().find_map(Environment::python))
+            .unwrap_or_else(|| program.into())
+    }
+}
+
+impl From<Option<Environment>> for Project {
+    fn from(one: Option<Environment>) -> Self {
+        Self {
+            packages: one.into_iter().collect(),
+            addresses: Vec::new(),
+        }
+    }
+}
+
+/// Why there is no environment.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Failure {
+    /// The end of what the installer said, or nothing when it could not run.
+    pub log: Vec<String>,
+}
+
+/// The folder of all environments.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Cache {
+    root: PathBuf,
+}
+
+impl Cache {
+    #[must_use]
+    pub fn of(paths: &StatePaths) -> Self {
+        Self {
+            root: paths.cache().join("envs"),
+        }
+    }
+
+    fn environment(&self, recipe: &Recipe, dir: PathBuf) -> Environment {
+        let packages = recipe.files.keys().filter_map(|n| {
+            let dir = n.strip_suffix("package.json")?;
+            Some(dir.trim_end_matches('/').to_owned())
+        });
+        Environment {
+            installer: recipe.installer,
+            dir,
+            packages: packages.collect(),
+        }
+    }
+
+    /// The environment last made for `recipe`, for a reader that makes none itself.
+    #[must_use]
+    pub fn known(&self, recipe: &Recipe) -> Option<Environment> {
+        let dir = self.root.join(self.last(recipe)).canonicalize().ok()?;
+        dir.join("ready")
+            .is_file()
+            .then(|| self.environment(recipe, dir))
+    }
+
+    /// Let an installation that failed shortly before be tried again: a person asked for it.
+    pub fn forget_failures(&self) {
+        for entry in fs::read_dir(&self.root).into_iter().flatten().flatten() {
+            let _ = fs::remove_file(entry.path().join("failed"));
+        }
+    }
+
+    /// What was installed for the project in `folder`.
+    #[must_use]
+    pub fn project(&self, folder: &Path) -> Project {
+        let recipes = Recipe::all(folder);
+        Project {
+            packages: recipes.iter().filter_map(|r| self.known(r)).collect(),
+            addresses: Vec::new(),
+        }
+    }
+
+    fn last(&self, recipe: &Recipe) -> String {
+        format!("last-{}", recipe.digest())
+    }
+
+    /// The environment of `recipe`, installed now when there is none. `folder` is a copy of
+    /// the project, which an installation leaves as it is.
+    ///
+    /// # Errors
+    /// When the installation fails, or did shortly before.
+    pub fn get(
+        &self,
+        recipe: &Recipe,
+        folder: &Path,
+        base: Base<'_>,
+        stopped: &dyn Fn() -> bool,
+    ) -> Result<Environment, Failure> {
+        let none = |_| Failure { log: Vec::new() };
+        let key = self.key(recipe, base).ok_or(Failure { log: Vec::new() })?;
+        fs::create_dir_all(&self.root).map_err(none)?;
+        let dir = self.root.join(&key);
+        if !dir.join("ready").is_file() {
+            let lock = File::create(self.root.join(format!("{key}.lock"))).map_err(none)?;
+            // Another check may be installing the same packages.
+            while lock.try_lock().is_err() {
+                if stopped() {
+                    return Err(Failure { log: Vec::new() });
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            if !dir.join("ready").is_file() {
+                let rests = dir
+                    .join("failed")
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .is_ok_and(|at| at.elapsed().is_ok_and(|age| age < FAILED_REST));
+                if rests {
+                    return Err(Failure { log: log(&dir) });
+                }
+                let made = Install {
+                    recipe,
+                    folder,
+                    base,
+                    dir: &dir,
+                    stopped,
+                }
+                .run();
+                if let Err(problem) = made {
+                    if problem == Problem::Failed {
+                        let _ = fs::write(dir.join("failed"), "");
+                    }
+                    return Err(Failure { log: log(&dir) });
+                }
+            }
+        }
+        let last = self.root.join(self.last(recipe));
+        if fs::read_link(&last).ok().as_deref() != Some(Path::new(&key)) {
+            // A new link takes the place of the old one in one step.
+            let new = self.root.join(format!("{key}.link"));
+            let _ = fs::remove_file(&new);
+            symlink(&key, &new)
+                .and_then(|()| fs::rename(&new, &last))
+                .map_err(none)?;
+        }
+        Ok(self.environment(recipe, dir))
+    }
+
+    /// The lock file, the versions of what reads it, and this machine's kind.
+    fn key(&self, recipe: &Recipe, base: Base<'_>) -> Option<String> {
+        let mut parts = vec![
+            recipe.digest(),
+            std::env::consts::OS.to_owned(),
+            std::env::consts::ARCH.to_owned(),
+        ];
+        if recipe.installer.serves(Stack::Pytest) {
+            parts.push(base.identity.to_owned());
+        }
+        for program in recipe.installer.programs() {
+            parts.push(base.tools.version(program)?);
+        }
+        Some(crate::hex::sha256(parts.join("\n")))
+    }
+}
+
+fn log(dir: &Path) -> Vec<String> {
+    let text = fs::read(dir.join("install.log")).unwrap_or_default();
+    let text = crate::redact::redact(&String::from_utf8_lossy(&text)).to_string();
+    let lines: Vec<_> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    let from = lines.len().saturating_sub(8);
+    lines[from..].iter().map(|l| (*l).to_owned()).collect()
+}
+
+struct Install<'a> {
+    recipe: &'a Recipe,
+    folder: &'a Path,
+    base: Base<'a>,
+    dir: &'a Path,
+    stopped: &'a dyn Fn() -> bool,
+}
+
+impl Install<'_> {
+    fn run(&self) -> Result<(), Problem> {
+        if self.dir.exists() {
+            writable(self.dir)?;
+            fs::remove_dir_all(self.dir)?;
+        }
+        let project = self.dir.join("project");
+        for (name, data) in &self.recipe.files {
+            let file = project.join(name);
+            fs::create_dir_all(file.parent().ok_or(Problem::Infra)?)?;
+            fs::write(file, data)?;
+        }
+        let venv = self.dir.join("venv");
+        let python = venv.join("bin/python");
+        let tool = |name: &str| self.base.tools.find(name).ok_or(Problem::NoRunner);
+        match self.recipe.installer {
+            Installer::Uv => {
+                let mut sync = self.command(&tool("uv")?, &project);
+                sync.args(["sync", "--frozen", "--no-install-project"])
+                    .args(["--all-groups", "--all-extras", "--python"])
+                    .arg(self.base.python)
+                    .env("UV_PROJECT_ENVIRONMENT", &venv)
+                    .env("UV_LINK_MODE", "copy");
+                self.step(sync)?;
+                if !self.has_pytest(&python)? {
+                    let mut add = self.command(&tool("uv")?, &project);
+                    add.args(["pip", "install", "--python"])
+                        .arg(&python)
+                        .arg("pytest")
+                        .env("UV_LINK_MODE", "copy");
+                    self.step(add)?;
+                }
+            }
+            Installer::Pip => {
+                let mut make = self.command(self.base.python, &project);
+                make.args(["-m", "venv"]).arg(&venv);
+                self.step(make)?;
+                let pip = || {
+                    let mut cmd = self.command(&python, &project);
+                    cmd.args(["-m", "pip", "install", "--no-input"])
+                        .arg("--disable-pip-version-check");
+                    cmd
+                };
+                let mut install = pip();
+                for name in ["requirements.txt", "requirements-dev.txt"] {
+                    if self.recipe.files.contains_key(name) {
+                        install.args(["-r", name]);
+                    }
+                }
+                self.step(install)?;
+                if !self.has_pytest(&python)? {
+                    let mut add = pip();
+                    add.arg("pytest");
+                    self.step(add)?;
+                }
+            }
+            Installer::Npm => {
+                let mut ci = self.command(&tool("npm")?, &project);
+                ci.args(["ci", "--no-audit", "--no-fund"]);
+                self.step(ci)?;
+            }
+            Installer::Pnpm => {
+                let mut install = self.command(&tool("pnpm")?, &project);
+                install.args(["install", "--frozen-lockfile"]).args([
+                    "--config.package-import-method=copy",
+                    "--config.confirm-modules-purge=false",
+                ]);
+                self.step(install)?;
+            }
+            Installer::Go => {
+                let mut download = self.command(&tool("go")?, self.folder);
+                download
+                    .args(["mod", "download"])
+                    .env("GOMODCACHE", self.dir.join("mod"));
+                self.step(download)?;
+            }
+            Installer::Cargo => {
+                // Cargo wants the targets of the manifests too, so it reads the copy.
+                let mut fetch = self.command(&tool("cargo")?, self.folder);
+                fetch
+                    .args(["fetch", "--locked"])
+                    .env("CARGO_HOME", self.dir.join("cargo"));
+                self.step(fetch)?;
+            }
+        }
+        read_only(self.dir)?;
+        fs::write(self.dir.join("ready"), "")?;
+        fs::set_permissions(self.dir.join("ready"), fs::Permissions::from_mode(0o444))?;
+        Ok(())
+    }
+
+    fn command(&self, program: &Path, cwd: &Path) -> Command {
+        let mut cmd = Command::new(program);
+        cmd.current_dir(cwd).env_clear().stdin(Stdio::null());
+        cmd.process_group(0).envs(toolchain_env());
+        for name in PASSED {
+            if let Some(value) = std::env::var_os(name) {
+                cmd.env(name, value);
+            }
+        }
+        cmd
+    }
+
+    /// One command of the installation. What it says goes to `install.log`.
+    fn step(&self, cmd: Command) -> Result<(), Problem> {
+        let output = execute(cmd, INSTALL_TIMEOUT, TAIL, true, self.stopped)?;
+        fs::write(self.dir.join("install.log"), &output.stdout)?;
+        if output.exit == 0 {
+            Ok(())
+        } else {
+            Err(Problem::Failed)
+        }
+    }
+
+    fn has_pytest(&self, python: &Path) -> Result<bool, Problem> {
+        let mut cmd = self.command(python, self.dir);
+        cmd.args(["-I", "-c", "import pytest"]);
+        Ok(execute(cmd, INSTALL_TIMEOUT, TAIL, true, self.stopped)?.exit == 0)
+    }
+}
+
+/// Take the write permission from everything under `dir`, but not from `dir` itself.
+fn read_only(dir: &Path) -> io::Result<()> {
+    each(dir, &|path, mode| {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode & !0o222))
+    })
+}
+
+fn writable(dir: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            let mode = entry.metadata()?.permissions().mode();
+            fs::set_permissions(entry.path(), fs::Permissions::from_mode(mode | 0o700))?;
+            writable(&entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+fn each(dir: &Path, change: &dyn Fn(&Path, u32) -> io::Result<()>) -> io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        if kind.is_symlink() {
+            continue;
+        }
+        if kind.is_dir() {
+            each(&entry.path(), change)?;
+        }
+        change(
+            &entry.path(),
+            entry.metadata()?.permissions().mode() & 0o7777,
+        )?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::*;
+    use crate::test_program::install;
+
+    /// A machine with fake package managers, and a project.
+    struct Machine {
+        root: tempfile::TempDir,
+        tools: Tools,
+    }
+
+    const LOCK: &str = r#"{"packages":{"node_modules/vitest":{"version":"3.0.0"}}}"#;
+    /// Installs the way npm lays packages out: a program, a scoped package and a link to a
+    /// package of the workspace.
+    pub(in crate::manager) const NPM: &str = r#"#!/bin/sh
+[ "$1" = --version ] && { echo 10.0.0; exit 0; }
+echo "run $*" >> "$HOME_OF_TEST/npm.log"
+[ -n "$GITHUB_TOKEN" ] && exit 9
+grep -q broken package-lock.json && { echo 'npm error 404 no such package'; exit 1; }
+mkdir -p node_modules/.bin node_modules/vitest node_modules/@scope/a
+echo "$VITEST" > node_modules/vitest/vitest.mjs
+ln -s ../vitest/vitest.mjs node_modules/.bin/vitest
+echo a > node_modules/@scope/a/index.js
+ln -s ../packages/own node_modules/own
+"#;
+
+    impl Machine {
+        fn new() -> Self {
+            let root = tempfile::tempdir().unwrap();
+            let bin = root.path().join("bin");
+            fs::create_dir(&bin).unwrap();
+            fs::create_dir(root.path().join("project")).unwrap();
+            install(&bin.join("node"), "#!/bin/sh\necho v24.0.0\n");
+            let npm = NPM.replace("$HOME_OF_TEST", root.path().to_str().unwrap());
+            install(&bin.join("npm"), &npm);
+            let tools = Tools::new(bin.into());
+            Self { root, tools }
+        }
+
+        fn project(&self) -> PathBuf {
+            self.root.path().join("project")
+        }
+
+        fn write(&self, name: &str, text: &str) {
+            let file = self.project().join(name);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, text).unwrap();
+        }
+
+        fn cache(&self) -> Cache {
+            Cache::of(&StatePaths::new(self.root.path().join("state")))
+        }
+
+        fn get(&self, python: &Path) -> Result<Environment, Failure> {
+            let stack = if self.project().join("requirements.txt").exists() {
+                Stack::Pytest
+            } else {
+                Stack::Vitest
+            };
+            let recipe = Recipe::read(stack, &self.project()).expect("a lock file");
+            let base = Base {
+                python,
+                identity: "one",
+                tools: &self.tools,
+            };
+            self.cache().get(&recipe, &self.project(), base, &|| false)
+        }
+
+        fn runs(&self, log: &str) -> usize {
+            let text = fs::read_to_string(self.root.path().join(log)).unwrap_or_default();
+            text.lines().count()
+        }
+    }
+
+    #[test]
+    fn one_environment_is_made_for_a_lock_file_and_a_new_one_for_the_next() {
+        let machine = Machine::new();
+        assert_eq!(Recipe::read(Stack::Vitest, &machine.project()), None);
+        machine.write("package.json", "{}");
+        machine.write("package-lock.json", LOCK);
+        machine.write("packages/own/package.json", "{}");
+        assert_eq!(Recipe::read(Stack::Go, &machine.project()), None);
+
+        let none = Path::new("/nowhere/python");
+        let first = machine.get(none).unwrap();
+        assert_eq!(machine.get(none).unwrap(), first);
+        assert_eq!(machine.runs("npm.log"), 1);
+        assert_eq!(
+            machine.cache().project(&machine.project()),
+            Some(first.clone()).into()
+        );
+        // Nothing in it can be changed by mistake.
+        let package = first.dir.join("project/node_modules/vitest");
+        for path in [package.clone(), package.join("vitest.mjs")] {
+            let mode = path.metadata().unwrap().permissions().mode();
+            assert_eq!(mode & 0o222, 0, "{}", path.display());
+        }
+
+        machine.write("package-lock.json", &LOCK.replace("3.0.0", "3.1.0"));
+        assert_eq!(
+            machine.cache().project(&machine.project()),
+            Project::default()
+        );
+        assert_ne!(machine.get(none).unwrap().dir, first.dir);
+        assert_eq!(machine.runs("npm.log"), 2);
+        assert!(first.dir.join("ready").is_file());
+    }
+
+    #[test]
+    fn a_copy_gets_a_folder_of_its_own_with_links_to_the_packages() {
+        let machine = Machine::new();
+        machine.write("package.json", "{}");
+        machine.write("package-lock.json", LOCK);
+        machine.write("packages/own/package.json", "{\"name\":\"own\"}");
+        let made = machine.get(Path::new("/nowhere/python")).unwrap();
+        made.attach(&machine.project()).unwrap();
+
+        let modules = machine.project().join("node_modules");
+        fs::create_dir(modules.join(".vite")).unwrap();
+        assert!(!made.dir.join("project/node_modules/.vite").exists());
+        assert!(modules.join(".bin/vitest").is_file());
+        assert!(modules.join("@scope/a/index.js").is_file());
+        // A package of the workspace is the copy's, not the one there was at installation.
+        assert_eq!(
+            modules.join("own").canonicalize().unwrap(),
+            machine
+                .project()
+                .join("packages/own")
+                .canonicalize()
+                .unwrap()
+        );
+        // A folder that is there already stays.
+        made.attach(&machine.project()).unwrap();
+    }
+
+    #[test]
+    fn a_failed_installation_says_why_and_rests() {
+        let machine = Machine::new();
+        machine.write("package.json", "{}");
+        machine.write("package-lock.json", "broken");
+        let none = Path::new("/nowhere/python");
+        for _ in 0..2 {
+            let failed = machine.get(none).unwrap_err();
+            assert_eq!(failed.log, ["npm error 404 no such package"]);
+        }
+        assert_eq!(machine.runs("npm.log"), 1);
+        assert_eq!(
+            machine.cache().project(&machine.project()),
+            Project::default()
+        );
+        // A person who tries again does not have to wait.
+        machine.cache().forget_failures();
+        assert!(machine.get(none).is_err());
+        assert_eq!(machine.runs("npm.log"), 2);
+    }
+
+    /// A Python whose venv has the same script for its interpreter. pytest is not among the
+    /// requirements, so it comes after them.
+    #[test]
+    fn a_python_project_gets_an_interpreter_with_its_packages_and_pytest() {
+        let machine = Machine::new();
+        let python = machine.root.path().join("bin/python3");
+        let script = r#"#!/bin/sh
+echo "$*" >> "ROOT/python.log"
+case "$*" in
+  "-m venv "*) mkdir -p "$3/bin"; cp "$0" "$3/bin/python";;
+  *"import pytest"*) [ -f "ROOT/has-pytest" ];;
+  *" pytest") touch "ROOT/has-pytest";;
+esac
+"#;
+        install(
+            &python,
+            &script.replace("ROOT", machine.root.path().to_str().unwrap()),
+        );
+        machine.write("requirements.txt", "attrs==25.1.0\n");
+        let made = machine.get(&python).unwrap();
+        let log = fs::read_to_string(machine.root.path().join("python.log")).unwrap();
+        let lines: Vec<_> = log.lines().collect();
+        assert!(lines[0].starts_with("-m venv "), "{log}");
+        assert!(lines[1].ends_with("-r requirements.txt"), "{log}");
+        assert!(lines[3].ends_with(" pytest"), "{log}");
+        assert_eq!(lines.len(), 4);
+
+        let project = machine.cache().project(&machine.project());
+        let own = made.python().unwrap();
+        assert!(own.is_file());
+        assert_eq!(project.program("/opt/python3.14"), own);
+        assert_eq!(project.program("pythonista"), Path::new("pythonista"));
+        let vars = project.vars(OsStr::new("/usr/bin"));
+        let path = &vars.iter().find(|(n, _)| n == "PATH").unwrap().1;
+        let bin = own.parent().unwrap().to_str().unwrap();
+        assert_eq!(path.to_str(), Some(&*format!("{bin}:/usr/bin")));
+    }
+
+    #[test]
+    fn a_lock_file_without_packages_needs_no_environment() {
+        let machine = Machine::new();
+        machine.write("Cargo.lock", "version = 3\n\n[[package]]\nname = \"a\"\n");
+        assert_eq!(Recipe::read(Stack::Cargo, &machine.project()), None);
+        machine.write(
+            "Cargo.lock",
+            "version = 3\n\n[[package]]\nname = \"b\"\nsource = \"registry+x\"\n",
+        );
+        assert!(Recipe::read(Stack::Cargo, &machine.project()).is_some());
+        // A link could lead anywhere.
+        fs::remove_file(machine.project().join("Cargo.lock")).unwrap();
+        symlink("/etc/hosts", machine.project().join("Cargo.lock")).unwrap();
+        assert_eq!(Recipe::read(Stack::Cargo, &machine.project()), None);
+    }
+}

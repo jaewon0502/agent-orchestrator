@@ -100,6 +100,8 @@ pub fn prefix_ko(runner: &str) -> String {
     let allowed: Vec<String> = c::runner_prefixes(runner)
         .expect("a known runner")
         .iter()
+        // The reference does not read what `cargo test` prints.
+        .filter(|p| **p != ["cargo", "test"])
         .map(|p| p.join(" "))
         .collect();
     format!(

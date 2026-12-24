@@ -10,11 +10,12 @@ use orch_contract::{
     ApprovalMode, ArtifactForm, Blueprint, CardKind, Check, CheckScope, CommandSpec,
     CommonContracts, DisplayText, EnvConfig, EnvPolicy, EnvVar, EstimateTier, EtaEstimate,
     FeatureArea, FeatureMapChecks, FieldOrigin, FreeDesign, FreeSection, GpuNeed, GpuPolicy,
-    JUnitCheck, JunitExpect, LandingPlan, LandingTarget, LimitPlan, LimitPreset, LimitSafety,
-    MessageKey, MessageRef, MetricScoring, Milestone, MilestonePlan, NetworkNeed, NetworkPolicy,
-    PlanCard, PlanPreview, PlaybookKind, ProofExpect, ProofKind, ProofPath, ProofStep, Question,
-    QuestionOption, QuestionTopic, Scalar, SkeletonEntry, SkeletonKind, SmokeCliCheck, TextOrigin,
-    Toolchain, VerificationSpec, Violation, WorkPlan, WorkZone,
+    HttpProbe, JUnitCheck, JunitExpect, LandingPlan, LandingTarget, LimitPlan, LimitPreset,
+    LimitSafety, MessageKey, MessageRef, MetricScoring, Milestone, MilestonePlan, MockBoundary,
+    NetworkNeed, NetworkPolicy, PlanCard, PlanPreview, PlaybookKind, ProofExpect, ProofKind,
+    ProofPath, ProofStep, Question, QuestionOption, QuestionTopic, Scalar, SkeletonEntry,
+    SkeletonKind, SmokeCliCheck, TextOrigin, Toolchain, VerificationSpec, Violation, WorkPlan,
+    WorkZone,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -22,16 +23,19 @@ use serde_json::{Value, json};
 
 use crate::cards::{IntakeError, parse_cards};
 use crate::diff::valid_relative_path;
-use crate::junit::PYTEST;
+use crate::loopback::{valid_mock, valid_route};
 use crate::model::CardSpec;
+use crate::phase0::proof::PROBES_MAX;
+use crate::stacks::{FULL_CHECK, Stack};
 use crate::{pasted, playbooks, protected};
 
 /// The check ids the engine gives every blueprint it assembles.
 const SEED_CHECK: &str = "test_tool";
-const FULL_CHECK: &str = "full_test";
 /// Longest text a draft may put into one field shown on a screen.
 const TEXT_MAX: usize = 4_000;
 const PROOF_TIMEOUT_S: u64 = 60;
+/// Go and Rust build the program first.
+const PROOF_BUILD_TIMEOUT_S: u64 = 300;
 
 /// A draft that is not the asked JSON, or says something the contract cannot hold.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -156,12 +160,26 @@ pub(super) fn questions(answer: &str, limit: usize) -> Result<Vec<Question>, Mal
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct BlueprintDraft {
+    /// Asked for only when there is a choice.
+    #[serde(default)]
+    runner: Option<String>,
     form: ArtifactForm,
     headline: String,
     sections: Vec<SectionDraft>,
     zones: Vec<ZoneDraft>,
     skeleton: Vec<SkeletonDraft>,
     milestones: Vec<MilestoneDraft>,
+    #[serde(default)]
+    outside: Vec<OutsideDraft>,
+}
+
+/// A service the product calls that is not part of it.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OutsideDraft {
+    name: String,
+    variable: String,
+    answers: String,
 }
 
 #[derive(Deserialize)]
@@ -203,15 +221,27 @@ struct ProofDraft {
     stdin: Option<String>,
     exit_code: i64,
     stdout_contains: Vec<String>,
+    /// What to ask of a program that serves HTTP; without it the program runs and ends.
+    #[serde(default)]
+    http: Option<Vec<RequestDraft>>,
 }
 
-pub(super) fn blueprint_schema() -> String {
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RequestDraft {
+    path: String,
+    status: i64,
+    contains: Option<String>,
+}
+
+/// `stacks` are the test runners the design may choose from.
+pub(super) fn blueprint_schema(stacks: &[Stack]) -> String {
     let names = |all: &[&'static str]| choice(all);
     let forms: Vec<_> = ArtifactForm::ALL.iter().map(|f| f.as_str()).collect();
     let kinds: Vec<_> = SkeletonKind::ALL.iter().map(|k| k.as_str()).collect();
     let stages: Vec<_> = Milestone::ALL.iter().map(|m| m.as_str()).collect();
     let paths: Vec<_> = ProofPath::ALL.iter().map(|p| p.as_str()).collect();
-    object(json!({
+    let mut draft = json!({
         "form": names(&forms),
         "headline": text(),
         "sections": list(object(json!({"title": text(), "body": text()}))),
@@ -228,10 +258,22 @@ pub(super) fn blueprint_schema() -> String {
                 "stdin": optional(text()),
                 "exit_code": {"type": "integer"},
                 "stdout_contains": list(text()),
+                "http": optional(list(object(json!({
+                    "path": text(),
+                    "status": {"type": "integer"},
+                    "contains": optional(text()),
+                })))),
             }))),
         }))),
-    }))
-    .to_string()
+        "outside": list(object(json!({
+            "name": text(), "variable": text(), "answers": text(),
+        }))),
+    });
+    if stacks.len() > 1 {
+        let runners: Vec<_> = stacks.iter().map(|s| s.runner()).collect();
+        draft["runner"] = names(&runners);
+    }
+    object(draft).to_string()
 }
 
 /// What the engine already knows when it assembles a blueprint.
@@ -244,6 +286,8 @@ pub(super) struct Base<'a> {
     pub playbook_auto: bool,
     /// The interpreter the manager runs checks with.
     pub python: &'a Path,
+    /// The test runners to choose from, the usual one first. Never empty.
+    pub stacks: Vec<Stack>,
     pub now: f64,
 }
 
@@ -251,6 +295,11 @@ pub(super) struct Base<'a> {
 /// on screen 1.
 pub(super) fn blueprint(answer: &str, base: &Base<'_>) -> Result<Blueprint, Malformed> {
     let draft: BlueprintDraft = read(answer)?;
+    let stack = match &draft.runner {
+        Some(name) => Stack::of(name).filter(|s| base.stacks.contains(s)),
+        None => base.stacks.first().copied(),
+    }
+    .ok_or(Malformed("the test runner is none of the choices"))?;
     let python = base
         .python
         .to_str()
@@ -306,8 +355,9 @@ pub(super) fn blueprint(answer: &str, base: &Base<'_>) -> Result<Blueprint, Malf
         };
         let mut ids = Vec::new();
         for (p, n) in m.proofs.iter().zip(1..) {
-            let id = format!("{}-cli-{n}", stage.as_str().to_ascii_lowercase());
-            proofs.push(proof(p, &id, python)?);
+            let kind = if serves(p) { "http" } else { "cli" };
+            let id = format!("{}-{kind}-{n}", stage.as_str().to_ascii_lowercase());
+            proofs.push(proof(p, &id, stack, python)?);
             ids.push(id);
         }
         milestones.push(MilestonePlan {
@@ -321,6 +371,24 @@ pub(super) fn blueprint(answer: &str, base: &Base<'_>) -> Result<Blueprint, Malf
             hillclimb: None,
         });
     }
+
+    let mocks = draft
+        .outside
+        .iter()
+        .map(|service| {
+            let mock = MockBoundary {
+                name: crate::redact::redact(&service.name),
+                base_url_env: service.variable.clone(),
+                fixture_dir: service.answers.trim_end_matches('/').to_owned(),
+            };
+            if mock.name.trim().is_empty() || !valid_mock(&mock) {
+                return Err(Malformed(
+                    "an outside service needs a name, a variable that ends in _URL and a folder",
+                ));
+            }
+            Ok(mock)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
 
     let origins = [
         ("form", FieldOrigin::AiDecided),
@@ -348,7 +416,7 @@ pub(super) fn blueprint(answer: &str, base: &Base<'_>) -> Result<Blueprint, Malf
             })
             .collect::<Result<_, _>>()?,
     };
-    say_python(&mut summary);
+    say_language(&mut summary, stack);
     Ok(Blueprint {
         goal_id: base.goal_id.to_owned(),
         version: base.version,
@@ -357,8 +425,8 @@ pub(super) fn blueprint(answer: &str, base: &Base<'_>) -> Result<Blueprint, Malf
         form_label: None,
         summary,
         contracts: CommonContracts {
-            verification: verification(&zones, proofs, template, python),
-            environment: environment(base),
+            verification: verification(&zones, proofs, template, stack, python),
+            environment: environment(base, stack, mocks),
             work: WorkPlan {
                 zones,
                 milestones,
@@ -401,21 +469,30 @@ pub(super) fn blueprint(answer: &str, base: &Base<'_>) -> Result<Blueprint, Malf
     })
 }
 
-/// The planner is asked to say in the person's words that the result is a Python program,
-/// since the checks run nothing else. This section is there whether it did or not: that a
-/// design names Python says nothing about what it builds. A sentence of the manager's own
-/// would need a message key.
-fn say_python(design: &mut FreeDesign) {
+/// The command of the whole suite as a person types it.
+fn suite_line(stack: Stack) -> String {
+    match stack {
+        Stack::Pytest => "python -m pytest".to_owned(),
+        _ => stack.suite().join(" "),
+    }
+}
+
+/// The planner is asked to say in the person's words what language the result is in, since the
+/// checks run nothing else. This section is there whether it did or not: that a design names a
+/// language says nothing about what it builds. A sentence of the manager's own would need a
+/// message key.
+fn say_language(design: &mut FreeDesign, stack: Stack) {
     let own = |text| DisplayText::new(text, TextOrigin::Engine);
-    let notice = FreeSection {
-        title: own("Python"),
-        body: own("python -m pytest"),
-    };
     // A redraft may copy the one before.
-    design
-        .sections
-        .retain(|s| s.title.text != notice.title.text || s.body.text != notice.body.text);
-    design.sections.push(notice);
+    design.sections.retain(|s| {
+        !Stack::ALL
+            .iter()
+            .any(|known| s.title.text == known.title() && s.body.text == suite_line(*known))
+    });
+    design.sections.push(FreeSection {
+        title: own(stack.title()),
+        body: own(&suite_line(stack)),
+    });
 }
 
 /// The design shown when no draft could be read: the goal's own words and one zone. A person
@@ -444,42 +521,85 @@ pub(super) fn plain_blueprint(goal: &str, base: &Base<'_>) -> Result<Blueprint, 
     blueprint(&draft.to_string(), base)
 }
 
-/// A command the person can see the product work with. The interpreter is the manager's, and
-/// both usual source layouts import, as in the seeded pytest settings.
-fn proof(draft: &ProofDraft, id: &str, python: &str) -> Result<ProofStep, Malformed> {
+/// Whether the command of a proof starts a server.
+fn serves(draft: &ProofDraft) -> bool {
+    draft.http.as_ref().is_some_and(|asked| !asked.is_empty())
+}
+
+/// A command the person can see the product work with. A Python project gets the manager's
+/// interpreter, and both usual source layouts import, as in the seeded pytest settings.
+fn proof(draft: &ProofDraft, id: &str, stack: Stack, python: &str) -> Result<ProofStep, Malformed> {
     let mut argv = draft.argv.clone();
     match argv.first().map(String::as_str) {
         None | Some("") => return Err(Malformed("a proof needs a command")),
-        Some("python" | "python3") => python.clone_into(&mut argv[0]),
+        Some("python" | "python3") if stack == Stack::Pytest => python.clone_into(&mut argv[0]),
         Some(_) => {}
     }
     if draft.stdout_contains.iter().any(|s| s.is_empty()) {
         return Err(Malformed("an expected output is empty"));
     }
+    let http = draft
+        .http
+        .iter()
+        .flatten()
+        .map(|asked| {
+            if !valid_route(&asked.path) || !(100..600).contains(&asked.status) {
+                return Err(Malformed(
+                    "a request needs a path from / and an HTTP status",
+                ));
+            }
+            Ok(HttpProbe {
+                method: "GET".to_owned(),
+                path: asked.path.clone(),
+                expect_status: asked.status,
+                body_contains: asked.contains.clone().filter(|text| !text.is_empty()),
+                json_keys: Vec::new(),
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if http.len() > PROBES_MAX {
+        return Err(Malformed("a proof asks too much of one server"));
+    }
+    let served = !http.is_empty();
     Ok(ProofStep {
         proof_id: id.to_owned(),
-        kind: ProofKind::CliTranscript,
+        kind: if served {
+            ProofKind::HttpCheck
+        } else {
+            ProofKind::CliTranscript
+        },
         path: draft.path,
         area: None,
         command: Some(CommandSpec {
             argv,
             cwd: ".".to_owned(),
-            env: vec![EnvVar {
-                name: "PYTHONPATH".to_owned(),
-                value: "src:.".to_owned(),
-            }],
-            timeout_s: PROOF_TIMEOUT_S,
+            env: if stack == Stack::Pytest {
+                vec![EnvVar {
+                    name: "PYTHONPATH".to_owned(),
+                    value: "src:.".to_owned(),
+                }]
+            } else {
+                Vec::new()
+            },
+            timeout_s: match stack {
+                Stack::Go | Stack::Cargo => PROOF_BUILD_TIMEOUT_S,
+                _ => PROOF_TIMEOUT_S,
+            },
             display: pasted::join(&draft.argv),
         }),
-        route: None,
+        route: http.first().map(|asked| asked.path.clone()),
         ui: Vec::new(),
-        stdin: draft.stdin.clone(),
+        stdin: draft.stdin.clone().filter(|_| !served),
         transitions: Vec::new(),
         expect: ProofExpect {
-            http: Vec::new(),
+            http,
             dom: Vec::new(),
-            exit_code: Some(draft.exit_code),
-            stdout_contains: draft.stdout_contains.clone(),
+            exit_code: (!served).then_some(draft.exit_code),
+            stdout_contains: if served {
+                Vec::new()
+            } else {
+                draft.stdout_contains.clone()
+            },
             metric_check: None,
             limits: None,
         },
@@ -487,19 +607,28 @@ fn proof(draft: &ProofDraft, id: &str, python: &str) -> Result<ProofStep, Malfor
     })
 }
 
-/// The checks of every assembled blueprint: the test tool runs, and the whole test suite.
-/// Local checks run pytest only (§8.1), so there is nothing here for a draft to choose.
+/// The checks of every assembled blueprint: the test tool runs, and the whole test suite. The
+/// commands follow from the runner, so there is nothing else here for a draft to choose.
 fn verification(
     zones: &[WorkZone],
     proofs: Vec<ProofStep>,
     template: &playbooks::Template,
+    stack: Stack,
     python: &str,
 ) -> VerificationSpec {
-    let command = |args: &[&str]| -> Vec<String> {
-        std::iter::once(python)
-            .chain(args.iter().copied())
-            .map(str::to_owned)
-            .collect()
+    let owned = |args: &[&str]| args.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>();
+    let (tool, display) = match stack {
+        Stack::Pytest => (
+            owned(&[python, "-m", "pytest", "--version"]),
+            "pytest --version",
+        ),
+        Stack::Vitest | Stack::Jest => (owned(&["node", "--version"]), "node --version"),
+        Stack::Go => (owned(&["go", "version"]), "go version"),
+        Stack::Cargo => (owned(&["cargo", "--version"]), "cargo --version"),
+    };
+    let suite = match stack {
+        Stack::Pytest => owned(&[python, "-m", "pytest"]),
+        _ => owned(stack.suite()),
     };
     VerificationSpec {
         spec_version: 1,
@@ -507,11 +636,11 @@ fn verification(
             Check::SmokeCliCheck(SmokeCliCheck {
                 check_id: SEED_CHECK.to_owned(),
                 command: CommandSpec {
-                    argv: command(&["-m", "pytest", "--version"]),
+                    argv: tool,
                     cwd: ".".to_owned(),
                     env: Vec::new(),
                     timeout_s: 60,
-                    display: "pytest --version".to_owned(),
+                    display: display.to_owned(),
                 },
                 stdin: None,
                 expect_exit: 0,
@@ -520,8 +649,8 @@ fn verification(
             }),
             Check::JUnitCheck(JUnitCheck {
                 check_id: FULL_CHECK.to_owned(),
-                runner: PYTEST.to_owned(),
-                argv: command(&["-m", "pytest"]),
+                runner: stack.runner().to_owned(),
+                argv: suite,
                 expect: JunitExpect {
                     tests_min: 1,
                     failed: 0,
@@ -555,15 +684,15 @@ fn verification(
             max_bytes: 4096,
         },
         ratchet: None,
-        hash: "engine-pytest-1".to_owned(),
+        hash: format!("engine-{}-1", stack.runner()),
     }
 }
 
-fn environment(base: &Base<'_>) -> EnvConfig {
+fn environment(base: &Base<'_>, stack: Stack, mocks: Vec<MockBoundary>) -> EnvConfig {
     EnvConfig {
         env_id: format!("env-{}", base.goal_id),
         toolchains: vec![Toolchain {
-            lang: "python".to_owned(),
+            lang: stack.language().to_owned(),
             version: None,
             manager: "system".to_owned(),
         }],
@@ -583,9 +712,9 @@ fn environment(base: &Base<'_>) -> EnvConfig {
             mps: false,
             cuda: false,
         },
-        external_api_mocks: Vec::new(),
+        external_api_mocks: mocks,
         lockfiles: Vec::new(),
-        hash: "engine-python-1".to_owned(),
+        hash: format!("engine-{}-1", stack.language()),
     }
 }
 
@@ -646,9 +775,12 @@ pub(super) fn cards_schema() -> String {
 }
 
 /// The cards of a draft, through the same reader as a card file a person writes (§3.1). The
-/// engine writes `done_criteria`: pytest on the card's own test files, one passing test for
-/// each named one.
-pub(super) fn cards(answer: &str) -> Result<Result<Vec<CardSpec>, Vec<IntakeError>>, Malformed> {
+/// engine writes `done_criteria`: the design's runner on the card's own test files, one passing
+/// test for each named one.
+pub(super) fn cards(
+    answer: &str,
+    stack: Stack,
+) -> Result<Result<Vec<CardSpec>, Vec<IntakeError>>, Malformed> {
     let draft: CardsDraft = read(answer)?;
     let file: Vec<Value> = draft
         .cards
@@ -667,15 +799,11 @@ pub(super) fn cards(answer: &str) -> Result<Result<Vec<CardSpec>, Vec<IntakeErro
                 "end_to_end": c.end_to_end,
             });
             if let Some(t) = &c.tests {
-                let argv: Vec<&str> = ["python", "-m", "pytest"]
-                    .into_iter()
-                    .chain(t.paths.iter().map(String::as_str))
-                    .collect();
                 card["acceptance"] =
                     json!({"card": t.card, "paths": t.paths, "test_ids": t.test_ids});
                 card["done_criteria"] = json!([{
-                    "runner": PYTEST,
-                    "argv": argv,
+                    "runner": stack.runner(),
+                    "argv": stack.on_files(&t.paths),
                     "expect": {"tests_min": t.test_ids.len().max(1), "failed": 0, "skipped": 0},
                 }]);
             }

@@ -14,6 +14,7 @@ use sha2::{Digest, Sha256};
 
 use super::cli::{Failure, Request, Response, Workspace};
 use super::diff_view::{self, DiffView};
+use super::envcache::Project;
 use super::ports::{Review, Verdict, WorkerFailure};
 use super::worker_status::clean_text;
 use crate::gitops::Canonical;
@@ -428,6 +429,7 @@ pub fn run(
         effort: job.offering.effort.as_deref(),
         prompt: &prompt,
         write_deny: &[],
+        project: &Project::default(),
         timeout: Duration::from_secs(20 * 60),
     });
     if snapshot.fingerprint(false).map_err(|_| Drift)? != before {

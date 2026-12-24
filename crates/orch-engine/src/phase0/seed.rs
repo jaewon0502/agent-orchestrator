@@ -8,12 +8,13 @@
 //! alternates, or `git worktree`). Every git here runs through [`super::git::run`], with a
 //! deadline and a stdout cap.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
 use orch_contract::{
-    ArtifactForm, Blueprint, DisplayText, FolderKind, PrepareProgress, PrepareStep, SkeletonKind,
-    StepStatus, TextOrigin,
+    ArtifactForm, Blueprint, DisplayText, FolderKind, MessageKey, MessageRef, PrepareProgress,
+    PrepareStep, SkeletonKind, StepStatus, TextOrigin,
 };
 use orch_store::v4::{self, RepoProfileRow};
 use orch_store::{Connection, StoreError};
@@ -22,6 +23,7 @@ use super::folder::{self, FolderGuard};
 use super::git::{self, Limits, Opts, PLUMBING, WHOLE_REPO};
 use crate::diff::valid_relative_path;
 use crate::hex;
+use crate::stacks::Stack;
 
 const ZERO_OID: &str = "0000000000000000000000000000000000000000";
 /// Author and committer of the Seed commit, as `-c` options.
@@ -58,6 +60,9 @@ pub struct SeedOutcome {
 pub enum SeedError {
     Invalid(&'static str),
     InvalidSkeletonPath(String),
+    /// The packages are being installed: the preparation is done again when they are there.
+    Installing(Box<PrepareProgress>),
+    EnvironmentFailed(Box<PrepareProgress>),
     BaselineFailed(Box<PrepareProgress>),
     GitFailed(&'static str),
     Store(StoreError),
@@ -93,19 +98,53 @@ pub(crate) fn set_step(
     }
 }
 
-/// Execute Screen 2 deterministic preparation (DESIGN.md §25.3) with an optional `baseline_check`
-/// hook invoked on the prepared Seed worktree before committing to canonical `main`.
+/// What step 3 of the preparation (§25.3) found for a checkout of the Seed commit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Environment {
+    /// The project names no packages.
+    Unneeded,
+    Ready,
+    Installing,
+    /// `log` is the end of what the installer said.
+    Failed {
+        manager: &'static str,
+        log: Vec<String>,
+    },
+}
+
+/// [`prepare_seed_in`] for a project that needs no packages.
 ///
 /// # Errors
-/// Returns [`SeedError`] on invalid inputs/paths, baseline check failure, git failure, I/O error,
-/// or SQLite error.
+/// See [`prepare_seed_in`].
 pub fn prepare_seed<F>(
     conn: &mut Connection,
     req: &SeedRequest<'_>,
     now: f64,
+    baseline_check: F,
+) -> Result<SeedOutcome, SeedError>
+where
+    F: FnMut(&Path) -> Result<bool, SeedError>,
+{
+    prepare_seed_in(conn, req, now, |_| Environment::Unneeded, baseline_check)
+}
+
+/// Execute Screen 2 deterministic preparation (DESIGN.md §25.3) with an optional `baseline_check`
+/// hook invoked on the prepared Seed worktree before committing to canonical `main`.
+/// `environment` sees the same worktree first. It may move it away when it says
+/// [`Environment::Installing`]: the preparation then ends there.
+///
+/// # Errors
+/// Returns [`SeedError`] on invalid inputs/paths, missing packages, baseline check failure, git
+/// failure, I/O error, or SQLite error.
+pub fn prepare_seed_in<E, F>(
+    conn: &mut Connection,
+    req: &SeedRequest<'_>,
+    now: f64,
+    environment: E,
     mut baseline_check: F,
 ) -> Result<SeedOutcome, SeedError>
 where
+    E: FnOnce(&Path) -> Environment,
     F: FnMut(&Path) -> Result<bool, SeedError>,
 {
     if !now.is_finite() {
@@ -241,12 +280,8 @@ where
     };
     set_step(&mut steps, PrepareStep::SeedTree, StepStatus::Ok);
 
-    // 3. Environment preparation (local deterministic hook; skipped when no install step).
-    set_step(&mut steps, PrepareStep::Environment, StepStatus::Skipped);
-
-    // 4. Baseline deterministic check (e.g. smoke_seed) runs on a separate checkout of the frozen
-    //    Seed commit so report files or accidental edits during checks never leak into canonical.
-    set_step(&mut steps, PrepareStep::Baseline, StepStatus::Running);
+    // Steps 3 and 4 work on a separate checkout of the frozen Seed commit so report files or
+    // accidental edits during checks never leak into canonical.
     let check_dir = tmp.path().join("baseline_check");
     let scratch_str = scratch
         .to_str()
@@ -273,6 +308,46 @@ where
             "clone frozen seed commit for baseline check failed",
         ));
     }
+
+    // 3. Environment preparation.
+    let environment = environment(&check_dir);
+    let status = match environment {
+        Environment::Unneeded => StepStatus::Skipped,
+        Environment::Ready => StepStatus::Ok,
+        Environment::Installing => StepStatus::Running,
+        Environment::Failed { .. } => StepStatus::Failed,
+    };
+    set_step(&mut steps, PrepareStep::Environment, status);
+    match environment {
+        Environment::Unneeded | Environment::Ready => {}
+        Environment::Installing => {
+            return Err(SeedError::Installing(Box::new(PrepareProgress {
+                steps,
+                failed_detail: None,
+                log_tail: Vec::new(),
+                skipped_detail: None,
+            })));
+        }
+        Environment::Failed { manager, log } => {
+            let manager = DisplayText::new(manager, TextOrigin::Engine);
+            return Err(SeedError::EnvironmentFailed(Box::new(PrepareProgress {
+                steps,
+                failed_detail: Some(MessageRef {
+                    key: MessageKey::PrepareDetailInstallFailed,
+                    args: BTreeMap::new(),
+                    text_args: BTreeMap::from([("manager".to_owned(), manager)]),
+                }),
+                log_tail: log
+                    .into_iter()
+                    .map(|line| DisplayText::new(line, TextOrigin::External))
+                    .collect(),
+                skipped_detail: None,
+            })));
+        }
+    }
+
+    // 4. Baseline deterministic check (e.g. smoke_seed).
+    set_step(&mut steps, PrepareStep::Baseline, StepStatus::Running);
     if !baseline_check(&check_dir)? {
         set_step(&mut steps, PrepareStep::Baseline, StepStatus::Failed);
         return Err(SeedError::BaselineFailed(Box::new(PrepareProgress {
@@ -434,6 +509,33 @@ fn default_gitignore(form: ArtifactForm) -> &'static str {
     }
 }
 
+/// The folder's name as a package name every tool takes, or `app`.
+fn package_name(folder: &Path) -> String {
+    let name = folder.file_name().unwrap_or_default().to_string_lossy();
+    let words: Vec<String> = name
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect();
+    let name = words.join("-");
+    // Cargo refuses the names of its own crates and of its build folders.
+    let taken = [
+        "test",
+        "core",
+        "std",
+        "alloc",
+        "proc-macro",
+        "build",
+        "deps",
+        "examples",
+    ];
+    if name.starts_with(|c: char| c.is_ascii_lowercase()) && !taken.contains(&&*name) {
+        name
+    } else {
+        "app".to_owned()
+    }
+}
+
 fn materialize_seed_tree(scratch: &Path, req: &SeedRequest<'_>) -> Result<(), SeedError> {
     // 1. .gitignore (never overwrite an existing repo's .gitignore)
     let gitignore = scratch.join(".gitignore");
@@ -464,7 +566,23 @@ fn materialize_seed_tree(scratch: &Path, req: &SeedRequest<'_>) -> Result<(), Se
         fs::write(&feature_map, md)?;
     }
 
-    // 3. Skeleton entries (dirs and one-line comment stubs; never overwrite existing files).
+    // 3. The first files of a new project (§24.1). A repository that has its manifest has a
+    //    program too.
+    let starter = Stack::designed(req.blueprint).starter(&package_name(req.source_repo));
+    if starter
+        .first()
+        .is_some_and(|(manifest, _)| !scratch.join(manifest).exists())
+    {
+        for (path, text) in starter {
+            let target = scratch.join(path);
+            if !target.exists() {
+                fs::create_dir_all(target.parent().unwrap_or(scratch))?;
+                fs::write(&target, text)?;
+            }
+        }
+    }
+
+    // 4. Skeleton entries (dirs and one-line comment stubs; never overwrite existing files).
     for entry in &req.blueprint.skeleton {
         if !valid_seed_rel_path(&entry.path) {
             return Err(SeedError::InvalidSkeletonPath(entry.path.clone()));
@@ -862,6 +980,79 @@ mod tests {
             rev_parse_commit(&canonical, "refs/heads/main").as_deref(),
             Some(out.seed_sha.as_str())
         );
+    }
+
+    #[test]
+    fn a_package_name_is_one_every_tool_takes() {
+        for (folder, name) in [
+            ("/x/Ledger Tool", "ledger-tool"),
+            ("/x/notes_2", "notes-2"),
+            ("/x/2024 plan", "app"),
+            ("/x/가계부", "app"),
+            ("/x/test", "app"),
+            ("/", "app"),
+        ] {
+            assert_eq!(package_name(Path::new(folder)), name, "{folder}");
+        }
+    }
+
+    #[test]
+    fn packages_come_before_the_baseline_and_without_them_nothing_is_committed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("project");
+        let canonical = tmp.path().join("canonical.git");
+        fs::create_dir_all(&source).unwrap();
+        let (_db_dir, mut conn) = setup_db(&source, &canonical);
+        let bp = scenario_blueprint();
+        let req = SeedRequest {
+            repo_id: "R1",
+            source_kind: FolderKind::Empty,
+            source_repo: &source,
+            canonical_repo: &canonical,
+            default_branch: "main",
+            blueprint: &bp,
+            languages: &[],
+            manifests: &[],
+            guard: &OPEN_GUARD,
+        };
+        let status = |p: &PrepareProgress, step| {
+            let (_, status) = p.steps.iter().find(|(s, _)| *s == step).unwrap();
+            *status
+        };
+        let mut prepare = |found| {
+            let environment = |dir: &Path| {
+                assert!(dir.join(".orch/profile.toml").exists());
+                found
+            };
+            prepare_seed_in(&mut conn, &req, NOW, environment, |_| Ok(true))
+        };
+        let Err(SeedError::Installing(waits)) = prepare(Environment::Installing) else {
+            panic!("it waits for the packages");
+        };
+        assert_eq!(
+            status(&waits, PrepareStep::Environment),
+            StepStatus::Running
+        );
+        assert_eq!(status(&waits, PrepareStep::Baseline), StepStatus::Pending);
+        let failed = Environment::Failed {
+            manager: "npm",
+            log: vec!["npm error 404".to_owned()],
+        };
+        let Err(SeedError::EnvironmentFailed(failed)) = prepare(failed) else {
+            panic!("a person is asked");
+        };
+        assert_eq!(
+            status(&failed, PrepareStep::Environment),
+            StepStatus::Failed
+        );
+        let detail = failed.failed_detail.unwrap();
+        assert_eq!(detail.key, MessageKey::PrepareDetailInstallFailed);
+        assert_eq!(detail.text_args["manager"].text, "npm");
+        assert_eq!(failed.log_tail[0].text, "npm error 404");
+        assert_eq!(rev_parse_commit(&canonical, "refs/heads/main"), None);
+
+        let done = prepare(Environment::Ready).unwrap().progress;
+        assert_eq!(status(&done, PrepareStep::Environment), StepStatus::Ok);
     }
 
     #[test]

@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 
-use orch_contract::{Milestone, PlaybookKind, ProofBundle, ProofStep};
+use orch_contract::{Milestone, MockBoundary, PlaybookKind, ProofBundle, ProofStep};
 use orch_store::{Connection, v4};
 use serde_json::json;
 
@@ -17,6 +17,7 @@ use super::ports::Clock;
 use super::previews::Previews;
 use crate::events::Level;
 use crate::gitops::Canonical;
+use crate::loopback;
 use crate::phase0::gate;
 use crate::phase0::proof::{CliProofRunRequest, execute_cli_proofs, store_bundle};
 use crate::state::StatePaths;
@@ -49,6 +50,7 @@ struct Job {
     sha: String,
     playbook: PlaybookKind,
     steps: Vec<ProofStep>,
+    mocks: Vec<MockBoundary>,
     now: f64,
     cancel: Arc<AtomicBool>,
 }
@@ -75,6 +77,7 @@ impl Job {
                 state_root: &self.state_root,
                 work_dir: &work_dir,
                 steps: &self.steps,
+                mocks: &self.mocks,
                 now: self.now,
             },
             &self.cancel,
@@ -192,6 +195,7 @@ impl Proofs {
                     sha,
                     playbook,
                     steps,
+                    mocks: loopback::mocks(conn, repo)?,
                     now,
                     cancel: Arc::clone(&cancel),
                 };

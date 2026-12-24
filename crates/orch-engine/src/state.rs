@@ -153,6 +153,30 @@ impl StatePaths {
     pub fn logs(&self) -> PathBuf {
         self.root.join("logs")
     }
+
+    /// The folder of what can be made again (§24.2): the system's place for such files, and
+    /// for a state root of its own a folder in that root.
+    #[must_use]
+    pub fn cache(&self) -> PathBuf {
+        self.cache_in(
+            std::env::home_dir().as_deref(),
+            std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from),
+        )
+    }
+
+    fn cache_in(&self, home: Option<&Path>, xdg: Option<PathBuf>) -> PathBuf {
+        let usual = home.filter(|h| self.root == h.join(".local/state/agent-orchestrator"));
+        let Some(home) = usual else {
+            return self.root.join("cache");
+        };
+        let base = if cfg!(target_os = "macos") {
+            home.join("Library/Caches")
+        } else {
+            xdg.filter(|p| p.is_absolute())
+                .unwrap_or_else(|| home.join(".cache"))
+        };
+        base.join("agent-orchestrator")
+    }
 }
 
 /// Why the manager lock was not taken.
@@ -262,6 +286,21 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     use super::*;
+
+    #[test]
+    fn only_the_usual_state_root_caches_in_the_systems_place() {
+        let home = Path::new("/home/ada");
+        let usual = StatePaths::new("/home/ada/.local/state/agent-orchestrator");
+        let xdg = Some(PathBuf::from("/caches"));
+        let place = if cfg!(target_os = "macos") {
+            "/home/ada/Library/Caches/agent-orchestrator"
+        } else {
+            "/caches/agent-orchestrator"
+        };
+        assert_eq!(usual.cache_in(Some(home), xdg.clone()), Path::new(place));
+        let own = StatePaths::new("/tmp/orch");
+        assert_eq!(own.cache_in(Some(home), xdg), Path::new("/tmp/orch/cache"));
+    }
 
     #[test]
     fn the_second_lock_is_refused_until_the_first_drops() {

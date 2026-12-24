@@ -20,6 +20,7 @@ pub mod hold_actions;
 pub mod human;
 pub mod intake;
 pub mod junit;
+pub mod loopback;
 pub mod manager;
 pub mod mergeq;
 pub mod model;
@@ -37,6 +38,7 @@ pub mod redact;
 pub mod router;
 pub mod sizing;
 pub mod skills;
+pub mod stacks;
 pub mod state;
 #[cfg(test)]
 mod test_program;

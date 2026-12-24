@@ -4,6 +4,7 @@
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use orch_contract::MockBoundary;
 use serde_json::Value;
 
 use super::ports::Work;
@@ -83,6 +84,7 @@ pub(super) struct Inputs {
     pub index: usize,
     pub goal_prompt: String,
     pub full_test: Option<DoneCriterion>,
+    pub mocks: Vec<MockBoundary>,
     pub handoff: Option<Value>,
     pub test_after_build: bool,
     pub attempt_id: String,
@@ -102,6 +104,7 @@ impl Inputs {
             cards: &self.cards,
             goal_prompt: &self.goal_prompt,
             full_test: self.full_test.as_ref(),
+            mocks: &self.mocks,
             handoff: self.handoff.as_ref(),
             test_after_build: self.test_after_build,
             attempt_id: &self.attempt_id,

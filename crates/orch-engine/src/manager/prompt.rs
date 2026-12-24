@@ -433,6 +433,7 @@ mod tests {
                 cards: &cards,
                 goal_prompt: "Fix auth",
                 full_test: None,
+                mocks: &[],
                 handoff: Some(&handoff),
                 test_after_build: false,
                 attempt_id: "A00001",

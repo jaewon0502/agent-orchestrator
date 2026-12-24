@@ -245,6 +245,7 @@ mod tests {
             cards: std::slice::from_ref(&card),
             goal_prompt: "Build",
             full_test: Some(&criterion("full")),
+            mocks: &[],
             handoff: None,
             test_after_build: false,
             attempt_id: "A1",

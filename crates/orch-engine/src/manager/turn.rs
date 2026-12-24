@@ -10,6 +10,7 @@ mod tests;
 mod watch;
 
 use std::cell::Cell;
+use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt, symlink};
@@ -20,6 +21,7 @@ use std::time::{Duration, Instant};
 use orch_harness::{Credential, Launch, LaunchError, LaunchSpec, Role, Stdin, WorkerAdapter};
 
 use super::cli::{Adapter, Failure, Request, Response, Workspace, workspace_for};
+use super::envcache::{Cache, Project};
 use super::ports::WorkerFailure::{self, Drift, LoginRequired, Timeout, Transient};
 use super::{applied, pinned, runtime};
 use crate::router::Offering;
@@ -398,6 +400,10 @@ impl<A: WorkerAdapter, G> Adapter for Subscription<A, G> {
         workspace_for(&self.session.adapter, offering, guard)
     }
 
+    fn project(&self, workdir: &Path) -> Project {
+        Cache::of(&self.session.paths).project(workdir)
+    }
+
     fn invoke(&mut self, req: Request<'_>) -> std::result::Result<Response, Failure> {
         self.invoke_role(req, Role::R1, None)
     }
@@ -533,7 +539,7 @@ impl<A: WorkerAdapter> Session<A> {
                 spec.source_env.insert("USER".into(), user);
             }
         }
-        let launch = self.adapter.build_launch(&spec).map_err(|_| Drift)?;
+        let mut launch = self.adapter.build_launch(&spec).map_err(|_| Drift)?;
         if launch.argv.first().map(Path::new) != Some(self.exe.as_path())
             || launch.cwd != req.workdir
             || launch.stdin != Stdin::Pipe
@@ -552,6 +558,17 @@ impl<A: WorkerAdapter> Session<A> {
                 return Err(Drift);
             }
             create(path, text.as_bytes())?;
+        }
+        if role == Role::R1 {
+            let search = launch.env.get("PATH").cloned().unwrap_or_default();
+            let vars = req.project.vars(OsStr::new(&search));
+            let tools = crate::stacks::toolchain_env().into_iter();
+            launch.env.extend(
+                tools
+                    .map(|(name, value)| (name.to_owned(), value))
+                    .chain(vars)
+                    .filter_map(|(name, value)| Some((name, value.into_string().ok()?))),
+            );
         }
         Ok(launch)
     }
@@ -712,6 +729,7 @@ impl<A: WorkerAdapter> Session<A> {
             effort: self.offering.effort.as_deref(),
             prompt: "",
             write_deny: &[],
+            project: &Project::default(),
             timeout,
         };
         let launch = self.launch(&req, Role::R0, None, temp.path(), Some(seat))?;

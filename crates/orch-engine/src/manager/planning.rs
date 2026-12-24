@@ -31,7 +31,9 @@ use serde_json::json;
 use super::applied;
 use super::blind::{Snapshot, refusal};
 use super::cli::{Failure, Request, Response, Usage, Workspace};
+use super::codec;
 use super::engine::{Engine, Error, Result};
+use super::envcache::{Cache, Failure as NotInstalled, Installer, Project, Recipe};
 use super::ports::{Clock, WorkerFailure};
 use crate::cards::IntakeError;
 use crate::gitops::Canonical;
@@ -44,9 +46,10 @@ use crate::phase0::drive::{self, COUNTDOWN_S, Drive, Step};
 use crate::phase0::folder::{self, FolderGuard};
 use crate::phase0::gate;
 use crate::phase0::proof::{ProofSelector, load_bundle};
-use crate::phase0::seed::{self, SeedError, SeedRequest, initial_steps, prepare_seed, set_step};
+use crate::phase0::seed::{self, SeedError, SeedRequest, initial_steps, prepare_seed_in, set_step};
 use crate::phase0::session::{self, LaunchMode, SessionError};
 use crate::router::{Offering, same_model};
+use crate::stacks::{Stack, Tools};
 use crate::state::StatePaths;
 use crate::uxview::EngineFacts;
 
@@ -130,6 +133,7 @@ fn run(
             effort: call.offering.effort.as_deref(),
             prompt: &call.prompt,
             write_deny: &[],
+            project: &Project::default(),
             timeout: CALL_TIMEOUT,
         },
         &call.schema,
@@ -169,12 +173,69 @@ struct Task {
     thread: JoinHandle<Reply>,
 }
 
+/// An installation of the packages of a project that is being prepared (§25.3, step 3).
+struct Installation {
+    recipes: Vec<Recipe>,
+    cancel: Arc<AtomicBool>,
+    /// Nothing when it was stopped.
+    thread: JoinHandle<Option<Installed>>,
+}
+
+type Installed = std::result::Result<(), (Installer, NotInstalled)>;
+
+impl Installation {
+    fn start(
+        cx: &Context<'_>,
+        stack: Stack,
+        recipes: Vec<Recipe>,
+        dir: &Path,
+    ) -> std::io::Result<Self> {
+        let tmp = tempfile::tempdir()?;
+        let folder = tmp.path().join("project");
+        std::fs::rename(dir, &folder)?;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (paths, python) = (cx.paths.clone(), cx.python.to_owned());
+        let (wanted, stop) = (recipes.clone(), Arc::clone(&cancel));
+        let run = move || {
+            let _tmp = tmp;
+            let Ok(local) = super::runtime::runner(&paths, &python, Vec::new()) else {
+                let failure = NotInstalled { log: Vec::new() };
+                return Some(Err((wanted[0].installer(), failure)));
+            };
+            let stopped = || stop.load(Ordering::Relaxed) || local.interrupted();
+            Cache::of(&paths).forget_failures();
+            let mut result = Ok(());
+            for recipe in &wanted {
+                let made = local.install(recipe, &folder, &stopped);
+                // Another language of the project does without: no check needs its packages.
+                if let Err(failure) = made
+                    && recipe.installer().serves(stack)
+                {
+                    result = Err((recipe.installer(), failure));
+                }
+            }
+            (!stopped()).then_some(result)
+        };
+        let thread = std::thread::Builder::new()
+            .name("orch-packages".to_owned())
+            .spawn(run)?;
+        Ok(Self {
+            recipes,
+            cancel,
+            thread,
+        })
+    }
+}
+
 /// The manager's planner and what it works on. Empty until one is connected: a manager
 /// without a planner leaves screens 0 to 3 to the person, as before.
 #[derive(Default)]
 pub(super) struct Planning {
     planner: Option<Box<dyn Planner>>,
     task: Option<Task>,
+    installing: Option<Installation>,
+    /// What the last installation was for, and how it went.
+    installed: Option<(Vec<Recipe>, Installed)>,
     connected: bool,
     /// When a goal may be tried again after a failure that was not its own.
     retry_at: BTreeMap<String, f64>,
@@ -190,6 +251,8 @@ pub(super) struct Context<'a> {
     pub paths: &'a StatePaths,
     pub repo: &'a str,
     pub python: &'a Path,
+    /// Where the test runners other than pytest are looked for.
+    pub tools: &'a Tools,
     pub guard: &'a FolderGuard,
     pub clock: &'a dyn Clock,
     /// Whether a screen holds the lease: without one only Auto goes on by itself (§24.3).
@@ -212,6 +275,10 @@ impl Drop for Planning {
             task.cancel.store(true, Ordering::Relaxed);
             let _ = task.thread.join();
         }
+        if let Some(running) = self.installing.take() {
+            running.cancel.store(true, Ordering::Relaxed);
+            let _ = running.thread.join();
+        }
     }
 }
 
@@ -222,7 +289,7 @@ impl Planning {
     }
 
     pub(super) fn busy(&self) -> bool {
-        self.task.is_some()
+        self.task.is_some() || self.installing.is_some()
     }
 
     /// End the running call; [`Self::collect`] still joins it.
@@ -230,10 +297,14 @@ impl Planning {
         if let Some(task) = &self.task {
             task.cancel.store(true, Ordering::Relaxed);
         }
+        if let Some(running) = &self.installing {
+            running.cancel.store(true, Ordering::Relaxed);
+        }
     }
 
     /// Take the finished call's answer, if one finished.
     pub(super) fn collect(&mut self, conn: &mut Connection, cx: &Context<'_>) -> Result<bool> {
+        let installed = self.collect_packages();
         if !self.task.as_ref().is_some_and(|t| t.thread.is_finished()) {
             // A call whose goal went away or changed is paid for nothing: end it.
             if let Some(task) = &self.task
@@ -242,10 +313,10 @@ impl Planning {
             {
                 task.cancel.store(true, Ordering::Relaxed);
             }
-            return Ok(false);
+            return Ok(installed);
         }
         let Some(task) = self.task.take() else {
-            return Ok(false);
+            return Ok(installed);
         };
         let elapsed = task.started.elapsed().as_secs_f64();
         let Ok((planner, reply)) = task.thread.join() else {
@@ -421,13 +492,150 @@ impl Planning {
                 }
             }
             GoalPhase::Preparing if self.waiting(&s.goal_id) => Ok(false),
-            GoalPhase::Preparing => prepare(conn, cx, goal, now),
+            GoalPhase::Preparing => self.prepare(conn, cx, goal, now),
             GoalPhase::Planning if s.failure.is_none() => {
                 self.call(conn, cx, goal, Step::Cards, now)
             }
             GoalPhase::Launching => launch_in_time(conn, cx, goal, now),
             _ => Ok(false),
         }
+    }
+
+    /// Screen 2 (§25.3): the seed commit and the baseline check.
+    fn prepare(
+        &mut self,
+        conn: &mut Connection,
+        cx: &Context<'_>,
+        goal: &Goal,
+        now: f64,
+    ) -> Result<bool> {
+        let s = &goal.session;
+        // The next commit on main is made from the main this one, or an undo, leaves.
+        if self.installing.is_some()
+            || cx.undoing
+            || !work::get_committing(conn, Some(cx.repo))?.is_empty()
+        {
+            return Ok(false);
+        }
+        let Some(bp) = goal.blueprint.as_ref().filter(|b| b.confirmed.is_some()) else {
+            return Ok(false);
+        };
+        let repo = work::get_repo(conn, cx.repo)?.ok_or(Error::Invalid("unknown repository"))?;
+        let stack = Stack::designed(bp);
+        if !stacks(conn, cx, &s.folder)?.contains(&stack) {
+            return refuse_unchecked(conn, &s.goal_id, now);
+        }
+        let request = SeedRequest {
+            repo_id: cx.repo,
+            // A plain folder became a repository when the person chose `git_init` (§25.1).
+            source_kind: match s.folder.kind {
+                orch_contract::FolderKind::Plain => orch_contract::FolderKind::Git,
+                kind => kind,
+            },
+            source_repo: Path::new(&repo.source_path),
+            canonical_repo: Path::new(&repo.canonical_path),
+            default_branch: &repo.default_branch,
+            blueprint: bp,
+            languages: &s.folder.languages,
+            manifests: &s.folder.manifests,
+            guard: cx.guard,
+        };
+        let spec = &bp.contracts.verification;
+        let environment = |dir: &Path| self.environment(cx, stack, dir);
+        let baseline = |dir: &Path| Ok(super::undo::run_seed_check(dir, spec));
+        let progress = match prepare_seed_in(conn, &request, now, environment, baseline) {
+            Ok(outcome) => {
+                let progress = finished(outcome.progress);
+                let key = format!("repo:{}:full_test", cx.repo);
+                let known = read::kv_get(conn, &key)?.is_some();
+                let mocks = &bp.contracts.environment.external_api_mocks;
+                orch_store::write(conn, |tx| {
+                    if !known {
+                        let full = codec::criterion_value(&stack.full_test());
+                        kv_set(tx, &key, &full, now)?;
+                    }
+                    crate::loopback::keep_mocks(tx, cx.repo, mocks, now)
+                })?;
+                session::update_prepare(conn, &s.goal_id, &progress, None, now).map_err(refused)?;
+                return Ok(true);
+            }
+            Err(SeedError::Store(e)) => return Err(Error::Store(e)),
+            Err(SeedError::Installing(progress)) => {
+                session::update_prepare(conn, &s.goal_id, &progress, None, now).map_err(refused)?;
+                return Ok(true);
+            }
+            Err(SeedError::EnvironmentFailed(progress) | SeedError::BaselineFailed(progress)) => {
+                *progress
+            }
+            Err(error) => {
+                let step = match error {
+                    SeedError::InvalidSkeletonPath(_) => PrepareStep::SeedTree,
+                    _ => PrepareStep::Canonical,
+                };
+                let mut steps = initial_steps();
+                set_step(&mut steps, step, StepStatus::Failed);
+                PrepareProgress {
+                    steps,
+                    failed_detail: None,
+                    log_tail: Vec::new(),
+                    skipped_detail: None,
+                }
+            }
+        };
+        session::update_prepare(
+            conn,
+            &s.goal_id,
+            &progress,
+            Some(&drive::prepare_menu()),
+            now,
+        )
+        .map_err(refused)?;
+        Ok(true)
+    }
+
+    /// The packages of the project in `dir`, a checkout of its own. Those that are missing are
+    /// installed on a thread, which takes the checkout with it (§24.2).
+    fn environment(&mut self, cx: &Context<'_>, stack: Stack, dir: &Path) -> seed::Environment {
+        let recipes = Recipe::all(dir);
+        if recipes.is_empty() {
+            return seed::Environment::Unneeded;
+        }
+        if let Some((of, result)) = self.installed.take()
+            && of == recipes
+        {
+            return match result {
+                Ok(()) => seed::Environment::Ready,
+                Err((manager, failure)) => seed::Environment::Failed {
+                    manager: manager.name(),
+                    log: failure.log,
+                },
+            };
+        }
+        match Installation::start(cx, stack, recipes, dir) {
+            Ok(running) => {
+                self.installing = Some(running);
+                seed::Environment::Installing
+            }
+            // The first check tries again.
+            Err(_) => seed::Environment::Unneeded,
+        }
+    }
+
+    /// Take the result of a finished installation.
+    fn collect_packages(&mut self) -> bool {
+        if !self
+            .installing
+            .as_ref()
+            .is_some_and(|i| i.thread.is_finished())
+        {
+            return false;
+        }
+        if let Some(done) = self.installing.take()
+            && let Ok(Some(result)) = done.thread.join()
+        {
+            self.installed = Some((done.recipes, result));
+        }
+        true
     }
 
     fn waiting(&self, goal_id: &str) -> bool {
@@ -459,9 +667,11 @@ impl Planning {
             ),
             Step::Blueprint => {
                 let playbook = goal_playbook(conn, goal)?.0;
+                let stacks = design_stacks(conn, cx, &s.folder)?;
+                let last = goal.blueprint.as_ref();
                 (
-                    draft::blueprint_schema(),
-                    prompt::design(s, root, playbook.as_str(), goal.blueprint.as_ref(), &state),
+                    draft::blueprint_schema(&stacks),
+                    prompt::design(s, root, playbook.as_str(), &stacks, last, &state),
                 )
             }
             Step::Cards => {
@@ -775,6 +985,7 @@ fn base<'a>(
         playbook_reason,
         playbook_auto,
         python: cx.python,
+        stacks: design_stacks(conn, cx, &goal.session.folder)?,
         now,
     })
 }
@@ -844,7 +1055,7 @@ fn take_cards(
     };
     let state = drive::load(conn, &s.goal_id, Step::Cards)?;
     let round = state.tries + 1;
-    let (specs, violations, problems) = match draft::cards(answer) {
+    let (specs, violations, problems) = match draft::cards(answer, Stack::designed(bp)) {
         Err(why) => (Vec::new(), vec![plan_violation("shape")], malformed(&why)),
         Ok(Err(errors)) => {
             let violations = draft::violations(&errors);
@@ -900,10 +1111,10 @@ fn take_fix(
 ) -> Result<()> {
     let id = &goal.session.goal_id;
     let state = drive::load(conn, id, Step::Fix)?;
-    let Some(failed) = failed_bundle(conn, &state)? else {
+    let (Some(failed), Some(bp)) = (failed_bundle(conn, &state)?, &goal.blueprint) else {
         return forget(conn, id);
     };
-    let problems = match draft::cards(answer) {
+    let problems = match draft::cards(answer, Stack::designed(bp)) {
         Err(why) => malformed(&why),
         Ok(Err(errors)) => errors.iter().map(reason).collect(),
         Ok(Ok(mut specs)) => {
@@ -1072,94 +1283,51 @@ fn confirm_in_time(
     }
 }
 
-/// Screen 2 (§25.3): the seed commit and the baseline check.
-fn prepare(conn: &mut Connection, cx: &Context<'_>, goal: &Goal, now: f64) -> Result<bool> {
-    let s = &goal.session;
-    // The next commit on main is made from the main this one, or an undo, leaves.
-    if cx.undoing || !work::get_committing(conn, Some(cx.repo))?.is_empty() {
-        return Ok(false);
-    }
-    let Some(bp) = goal.blueprint.as_ref().filter(|b| b.confirmed.is_some()) else {
-        return Ok(false);
-    };
-    let repo = work::get_repo(conn, cx.repo)?.ok_or(Error::Invalid("unknown repository"))?;
-    if !checkable(Path::new(&repo.source_path), &s.folder) {
-        return refuse_unchecked(conn, &s.goal_id, now);
-    }
-    let request = SeedRequest {
-        repo_id: cx.repo,
-        // A plain folder became a repository when the person chose `git_init` (§25.1).
-        source_kind: match s.folder.kind {
-            orch_contract::FolderKind::Plain => orch_contract::FolderKind::Git,
-            kind => kind,
-        },
-        source_repo: Path::new(&repo.source_path),
-        canonical_repo: Path::new(&repo.canonical_path),
-        default_branch: &repo.default_branch,
-        blueprint: bp,
-        languages: &s.folder.languages,
-        manifests: &s.folder.manifests,
-        guard: cx.guard,
-    };
-    let spec = &bp.contracts.verification;
-    let progress = match prepare_seed(conn, &request, now, |dir| {
-        Ok(super::undo::run_seed_check(dir, spec))
-    }) {
-        Ok(outcome) => {
-            let progress = finished(outcome.progress);
-            let key = format!("repo:{}:full_test", cx.repo);
-            if read::kv_get(conn, &key)?.is_none() {
-                let full = json!({
-                    "runner": "pytest",
-                    "argv": ["pytest"],
-                    "expect": {"tests_min": 1, "failed": 0, "skipped": 0},
-                });
-                orch_store::write(conn, |tx| kv_set(tx, &key, &full, now))?;
-            }
-            session::update_prepare(conn, &s.goal_id, &progress, None, now).map_err(refused)?;
-            return Ok(true);
-        }
-        Err(SeedError::Store(e)) => return Err(Error::Store(e)),
-        Err(SeedError::BaselineFailed(progress)) => *progress,
-        Err(error) => {
-            let step = match error {
-                SeedError::InvalidSkeletonPath(_) => PrepareStep::SeedTree,
-                _ => PrepareStep::Canonical,
-            };
-            let mut steps = initial_steps();
-            set_step(&mut steps, step, StepStatus::Failed);
-            PrepareProgress {
-                steps,
-                failed_detail: None,
-                log_tail: Vec::new(),
-                skipped_detail: None,
-            }
-        }
-    };
-    session::update_prepare(
-        conn,
-        &s.goal_id,
-        &progress,
-        Some(&drive::prepare_menu()),
-        now,
-    )
-    .map_err(refused)?;
-    Ok(true)
-}
-
 /// Entries of a folder looked at for a Python file.
 const PYTHON_SEARCH: usize = 20_000;
 
-/// The checks run Python with pytest only. A folder that holds code of other languages and no
-/// Python, in its manifests or its files, has nothing they could show to work. The person's
-/// folder is read: the canonical main is made from it later.
-fn checkable(source: &Path, folder: &FolderInfo) -> bool {
-    // A shell script helps a project of any language: alone it names none.
-    if folder.languages.iter().all(|l| l == "shell")
-        || folder.languages.iter().any(|l| l == "python")
-    {
-        return true;
+/// The test runners that can show the work on this repository, the usual one first (§24.1).
+/// A repository with a test command keeps its runner; before that the person's folder is read,
+/// as the canonical main is made from it later. Empty when the folder holds code that nothing
+/// on this machine can check.
+fn stacks(conn: &Connection, cx: &Context<'_>, folder: &FolderInfo) -> Result<Vec<Stack>> {
+    if let Some(full) = super::runtime::full_test(conn, cx.repo)? {
+        return Ok(Stack::of(&full.runner).into_iter().collect());
     }
+    let repo = work::get_repo(conn, cx.repo)?.ok_or(Error::Invalid("unknown repository"))?;
+    let source = Path::new(&repo.source_path);
+    let named = crate::stacks::named_by(source);
+    let here = |s: &Stack| cx.tools.program(*s).is_some();
+    // The runner of a Node project is one of its packages, installed from its lock file.
+    let node = |s: &Stack| matches!(s, Stack::Vitest | Stack::Jest);
+    let mut found: Vec<Stack> = named.iter().copied().filter(here).collect();
+    found.retain(|s| !node(s) || Recipe::read(*s, source).is_some());
+    // A shell script helps a project of any language: alone it names none.
+    let new = named.is_empty() && folder.languages.iter().all(|l| l == "shell");
+    if new {
+        // Nothing is there yet: the design chooses among the tools of this machine, and the
+        // seed writes the first files.
+        found.push(Stack::Pytest);
+        found.extend([Stack::Go, Stack::Cargo].into_iter().filter(here));
+    } else if folder.languages.iter().any(|l| l == "python")
+        || !new && found.is_empty() && holds_python(source)
+    {
+        found.insert(0, Stack::Pytest);
+    }
+    Ok(found)
+}
+
+/// The runners a design may choose from. A folder nothing can check still gets a design; the
+/// preparation then says so.
+fn design_stacks(conn: &Connection, cx: &Context<'_>, folder: &FolderInfo) -> Result<Vec<Stack>> {
+    let mut found = stacks(conn, cx, folder)?;
+    if found.is_empty() {
+        found.push(Stack::Pytest);
+    }
+    Ok(found)
+}
+
+fn holds_python(source: &Path) -> bool {
     let mut left = PYTHON_SEARCH;
     let mut dirs = vec![source.to_path_buf()];
     while let Some(dir) = dirs.pop() {
@@ -1198,7 +1366,7 @@ fn refuse_unchecked(conn: &mut Connection, goal_id: &str, now: f64) -> Result<bo
         steps,
         failed_detail: Some(MessageRef {
             key: MessageKey::PrepareDetailCheckFailed,
-            args: BTreeMap::from([("check_id".to_owned(), Scalar::Str("python-pytest".into()))]),
+            args: BTreeMap::from([("check_id".to_owned(), Scalar::Str("test-runner".into()))]),
             text_args: BTreeMap::new(),
         }),
         log_tail: Vec::new(),

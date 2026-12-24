@@ -15,6 +15,7 @@ mod commit;
 pub mod diff_view;
 mod end_mark;
 pub(crate) mod engine;
+pub mod envcache;
 mod execution;
 pub(crate) mod handoff;
 mod holds;

@@ -1060,6 +1060,7 @@ fn full_2alpha_mvp_flow_screen0_to_screen5_proof_landing_undo_hold_settings_doct
                 sha: &proof_sha,
                 playbook: PlaybookKind::Feature,
                 steps: &[step],
+                mocks: &[],
                 now: NOW + 25.0,
             },
         )

@@ -24,7 +24,7 @@ use crate::events::Level;
 use crate::gitops::Canonical;
 use crate::pasted;
 use crate::phase0::gate;
-use crate::phase0::proof::{ProofSelector, bundle_gate_passed, load_bundle};
+use crate::phase0::proof::{ProofSelector, bundle_gate_passed, load_bundle, to_try};
 use crate::state::StatePaths;
 
 /// How long a folder that could not be made or removed waits for another try.
@@ -334,7 +334,7 @@ fn tried(steps: &[(Milestone, Vec<ProofStep>)]) -> Option<&ProofStep> {
         .filter(|(milestone, _)| *milestone == Milestone::M1)
         .flat_map(|(_, steps)| steps)
         .filter(|s| {
-            s.kind == ProofKind::CliTranscript
+            matches!(s.kind, ProofKind::CliTranscript | ProofKind::HttpCheck)
                 && s.path == ProofPath::Success
                 && s.command.is_some()
         })
@@ -343,7 +343,7 @@ fn tried(steps: &[(Milestone, Vec<ProofStep>)]) -> Option<&ProofStep> {
 
 /// The command of `step` as run in `folder`. `display` is what a person pastes into a shell.
 fn command_in(folder: &Path, step: &ProofStep) -> CommandSpec {
-    let mut run = step.command.clone().expect("a tried step has a command");
+    let mut run = to_try(step).expect("a tried step has a command");
     let cwd = if run.cwd == "." {
         folder.to_path_buf()
     } else {
@@ -883,6 +883,15 @@ mod tests {
             "cd '/a b/previews/G1' && PYTHONPATH=src:. PYTHONDONTWRITEBYTECODE=1 python3 -m notes \
              'it'\"'\"'s two words'"
         );
+    }
+
+    #[test]
+    fn a_server_is_offered_with_the_port_it_listens_on() {
+        let mut step = step("m1-http-1", "success", &["python3", "app.py"], None, 0);
+        step.kind = ProofKind::HttpCheck;
+        let run = command_in(Path::new("/p"), &step);
+        assert!(run.display.contains(" PORT=8000 "), "{}", run.display);
+        assert!(tried(&[(Milestone::M1, vec![step])]).is_some());
     }
 
     #[test]

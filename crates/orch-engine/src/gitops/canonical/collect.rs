@@ -45,6 +45,8 @@ pub struct CollectOpts<'a> {
     /// `base_tree`) that is missing from the work tree keeps that tree's entry.
     pub keep_hidden: Option<PathFilter<'a>>,
     pub hidden_tree: Option<&'a str>,
+    /// New files that are not the worker's: they are left out of the tree.
+    pub leave_out: Option<PathFilter<'a>>,
     /// Dirs the worker's file tools may not read: a new or changed symlink into one of
     /// them, and not into the work tree, refuses the tree.
     pub refuse_links_into: &'a [PathBuf],
@@ -60,6 +62,7 @@ impl Default for CollectOpts<'_> {
             max_read_bytes: DEFAULT_MAX_READ_BYTES,
             keep_hidden: None,
             hidden_tree: None,
+            leave_out: None,
             refuse_links_into: &[],
         }
     }
@@ -516,7 +519,10 @@ impl Canonical {
             .into());
         }
         let more = self.untracked(&root, base.as_deref(), opts.max_files - candidates.len())?;
-        candidates.extend(more);
+        candidates.extend(
+            more.into_iter()
+                .filter(|p| opts.leave_out.is_none_or(|out| !out(p))),
+        );
         let mut pass = Pass {
             root: &root,
             root_fd: root_fd.as_raw_fd(),

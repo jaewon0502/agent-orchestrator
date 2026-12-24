@@ -32,6 +32,7 @@ use crate::model::{Card, CardKind, CardState, HoldKind, kind_str};
 use crate::peercheck::HumanCheck;
 use crate::phase0::folder::FolderGuard;
 use crate::router::Offering;
+use crate::stacks::Tools;
 use crate::state::{ManagerLock, StatePaths, epoch_now, write_heartbeat};
 use crate::uxview::EngineFacts;
 use crate::uxview::peek::PeekStore;
@@ -194,6 +195,7 @@ pub struct Resident<'a, P> {
     paths: StatePaths,
     repo: String,
     python: PathBuf,
+    tools: Tools,
     worktrees: PathBuf,
     clock: &'a dyn Clock,
     places: Places<'a>,
@@ -543,6 +545,7 @@ impl<'a, P: Pool> Resident<'a, P> {
             paths: paths.clone(),
             repo: repo.into(),
             python: python.into(),
+            tools: Tools::from_env(),
             worktrees,
             clock,
             places: Places::new(measure, Mode::Max),
@@ -809,6 +812,7 @@ impl<'a, P: Pool> Resident<'a, P> {
             paths: &self.paths,
             repo: &self.repo,
             python: &self.python,
+            tools: &self.tools,
             guard: &self.source_guard,
             clock: self.clock,
             watched: facts.is_some_and(|f| f.lease == orch_contract::LeaseState::Held),
@@ -1668,10 +1672,11 @@ impl<'a, P: Pool> Resident<'a, P> {
             lease: h.facts.lease,
         });
         let (paths, python) = (&self.paths, &self.python);
+        let mocks = crate::loopback::mocks(&self.conn, &self.repo)?;
         let runner = super::ports::aside(
             answering.as_mut().map(|a| a as &mut dyn Pump),
             &mut self.conn,
-            || runtime::runner(paths, python),
+            || runtime::runner(paths, python, mocks),
         )?;
         let Some(full) = runtime::full_test(&self.conn, &self.repo)? else {
             return Ok(Readiness::Known);

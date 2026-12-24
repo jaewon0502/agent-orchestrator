@@ -15,6 +15,9 @@
 //! through, the entry is in `FLAG_DEPARTURES` with the engine's refusal; everything else is
 //! still compared with the reference.
 //!
+//! The engine also reads what `go test` and `cargo test` print, which the reference refuses
+//! (DESIGN.md §3.1): a file with such a criterion (`own_report`) is not compared.
+//!
 //! A missing `python3` or an unimportable reference fails the test with the reason: it never
 //! skips.
 
@@ -112,6 +115,26 @@ fn departed_refusal(e: &IntakeError) -> bool {
             .any(|(_, arg, engine)| e.why == Why::Flag(engine((*arg).to_owned())))
 }
 
+/// Whether the file has a criterion only the engine can run: plain `go test` or `cargo test`.
+fn own_report(file: &Value) -> bool {
+    match file {
+        Value::Array(items) => items.iter().any(own_report),
+        Value::Object(map) => {
+            let starts = |runner: &str, argv: [&str; 2]| {
+                map.get("runner").and_then(Value::as_str) == Some(runner)
+                    && map
+                        .get("argv")
+                        .and_then(Value::as_array)
+                        .is_some_and(|a| a.len() > 1 && a[0] == argv[0] && a[1] == argv[1])
+            };
+            starts("go", ["go", "test"])
+                || starts("cargo", ["cargo", "test"])
+                || map.values().any(own_report)
+        }
+        _ => false,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Comparison
 
@@ -194,10 +217,21 @@ fn as_python_312(e: Value, text: &str) -> Value {
 fn card_files_match_python() {
     let python_312 = REFERENCE["python"] == json!([3, 12]);
     let files = arr(&REFERENCE["files"]);
-    let (mut ok, mut refused, mut crashed, mut departed) = (0, 0, 0, 0);
+    let (mut ok, mut refused, mut crashed, mut departed, mut own) = (0, 0, 0, 0, 0);
     for (n, case) in files.iter().enumerate() {
         let text = s(&case["text"]);
         let got = c::parse_cards(text);
+        if serde_json::from_str(text).is_ok_and(|file: Value| own_report(&file)) {
+            let refusals = got.err().unwrap_or_default();
+            assert!(
+                !refusals
+                    .iter()
+                    .any(|e| matches!(e.why, Why::Junit(Refused::GoTestWithoutGotestsum))),
+                "case {n}: {text:?} -> {refusals:?}"
+            );
+            own += 1;
+            continue;
+        }
         if let Some(crash) = case.get("crash") {
             assert_eq!(
                 s(crash),
@@ -232,8 +266,8 @@ fn card_files_match_python() {
         }
     }
     assert!(
-        ok > 1000 && refused > 2000 && crashed > 0 && departed > 0,
-        "{ok} {refused} {crashed} {departed}"
+        ok > 1000 && refused > 2000 && crashed > 0 && departed > 0 && own > 0,
+        "{ok} {refused} {crashed} {departed} {own}"
     );
 }
 
@@ -301,7 +335,11 @@ fn constants_match_python() {
     assert_eq!(json!(codes), k["codes"]);
     let prefixes: serde_json::Map<String, Value> = c::RUNNER_PREFIXES
         .iter()
-        .map(|(name, p)| ((*name).to_owned(), json!(p)))
+        .map(|(name, p)| {
+            // The engine reads what `cargo test` prints; the reference has no such reader.
+            let shared: Vec<_> = p.iter().filter(|p| **p != ["cargo", "test"]).collect();
+            ((*name).to_owned(), json!(shared))
+        })
         .collect();
     assert_eq!(Value::Object(prefixes), k["prefixes"]);
     let limits = json!([

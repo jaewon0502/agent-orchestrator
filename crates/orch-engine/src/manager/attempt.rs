@@ -400,6 +400,7 @@ impl Engine<'_> {
             index,
             goal_prompt: super::planning::goal_brief(self.conn, &goal)?,
             full_test,
+            mocks: crate::loopback::mocks(self.conn, self.repo)?,
             handoff,
             test_after_build,
             attempt_id: id,
