@@ -255,7 +255,7 @@ impl<A: WorkerAdapter, G> Subscription<A, G> {
     /// model is called. The operating system's Claude login has no such check: always `Ok`.
     ///
     /// # Errors
-    /// `LoginRequired` when no seat is logged in; `LimitReached` is a login without quota.
+    /// `LoginRequired` when no seat is logged in; a limit is a login without quota.
     pub fn check_login(mut self) -> Result<()> {
         match self.google.as_mut() {
             Some(reserved) => self

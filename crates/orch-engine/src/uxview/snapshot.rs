@@ -314,6 +314,7 @@ pub fn snapshot(
         phase0: phase0_rows,
         failed_proofs: todo::failed_proofs(conn, &goal_rows)?,
         previews: todo::m1_previews(conn, &goal_rows)?,
+        trouble: todo::trouble::rows(conn)?,
     });
     let count = |states: &[CardState]| {
         i64::try_from(shown.iter().filter(|c| states.contains(&c.state)).count())

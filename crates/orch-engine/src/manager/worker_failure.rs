@@ -17,6 +17,8 @@ use crate::router::Offering;
 
 /// The reason of an offering that refused the content of several cards in a row (§4.4).
 pub const REFUSED_REASON: &str = "the provider refused the content of several cards";
+/// The reason of an offering whose worker found no login.
+pub(super) const LOGIN_REQUIRED: &str = "worker login required";
 /// A 429 while the plan has something left: the content is suspected, not the route (§4.4).
 const QUOTA_LEFT: &str = "agy 429 with quota left";
 
@@ -144,13 +146,7 @@ impl WorkerFailure {
                 "verifier failed to produce a verdict",
             ),
             Self::Timeout => (Outcome::TimeoutInfra, "worker timed out"),
-            Self::Overloaded => (
-                Outcome::TimeoutInfra,
-                "time limit reached on a machine under memory or CPU pressure (not counted)",
-            ),
-            Self::Killed => (Outcome::Transient, "worker was killed from outside"),
-            Self::NotStarted => (Outcome::Transient, "the CLI could not be started"),
-            Self::LoginRequired => (Outcome::AuthInvalid, LOGIN_REASON),
+            Self::LoginRequired => (Outcome::AuthInvalid, LOGIN_REQUIRED),
             Self::ModelUnavailable => (Outcome::ModelUnavailable, "requested model unavailable"),
             Self::BillingBlocked => (Outcome::BillingBlocked, "subscription billing blocked"),
             Self::Drift => (Outcome::HarnessDrift, DRIFT_REASON),

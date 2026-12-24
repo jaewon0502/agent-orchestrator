@@ -1,0 +1,307 @@
+//! The logins of the routes (§6.3). Each CLI's free check runs beside the manager: at start,
+//! when a route is turned on, after a run that needed a login, and from time to time. A login
+//! that is missing switches off every route of the CLI; once it is back they come on again.
+
+use std::collections::BTreeMap;
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
+
+use orch_contract::LoginState;
+use orch_store::{Connection, StoreError};
+
+use super::worker_failure::LOGIN_REQUIRED;
+use crate::events::Level;
+use crate::hold_actions::{leak_disabled, turn_off, turn_on};
+
+/// The free login check of one CLI, by its harness name. It calls no model.
+pub type LoginCheck = std::sync::Arc<dyn Fn(&str) -> LoginState + Send + Sync>;
+
+/// How often a login is checked, and how often while it is missing.
+const EVERY_S: f64 = 6.0 * 3600.0;
+const MISSING_EVERY_S: f64 = 900.0;
+/// The reason of a route that a check switched off.
+pub const LOGIN_MISSING: &str = "login missing";
+
+/// Whether a route that is off for `reason` only waits for a login.
+pub(crate) fn waits_for_login(reason: &str) -> bool {
+    [LOGIN_MISSING, LOGIN_REQUIRED].contains(&reason)
+}
+
+#[derive(Default)]
+pub(super) struct Logins {
+    check: Option<LoginCheck>,
+    /// The last check of each CLI: as of when it knows the routes, and when the next is due.
+    checked: BTreeMap<String, (f64, f64)>,
+    running: Option<(String, f64, Receiver<LoginState>)>,
+}
+
+impl Logins {
+    pub(super) fn new(check: LoginCheck) -> Self {
+        Self {
+            check: Some(check),
+            ..Self::default()
+        }
+    }
+
+    /// A worker could not start for want of a login: ask again soon, whatever the last check
+    /// said.
+    pub(super) fn doubt(&mut self, harness: &str) {
+        if let Some((at, next)) = self.checked.get_mut(harness) {
+            *next = next.min(*at + MISSING_EVERY_S);
+        }
+    }
+
+    /// Take the answer of a check that ended and start the next one that is due, one at a
+    /// time. Never waits for a CLI. Returns whether a route changed.
+    pub(super) fn step(&mut self, conn: &mut Connection, now: f64) -> Result<bool, StoreError> {
+        let Some(check) = &self.check else {
+            return Ok(false);
+        };
+        let mut changed = false;
+        if let Some((harness, started, answer)) = &self.running {
+            let state = match answer.try_recv() {
+                Err(TryRecvError::Empty) => return Ok(false),
+                answer => answer.unwrap_or(LoginState::Unknown),
+            };
+            let (harness, started) = (harness.clone(), *started);
+            self.running = None;
+            // What the check itself changes is no news for the next one.
+            changed = settle(conn, &harness, state, false, now)?;
+            let at = if changed { now } else { started };
+            let every = if waiting(conn, &harness)? {
+                MISSING_EVERY_S
+            } else {
+                EVERY_S
+            };
+            self.checked.insert(harness, (at, now + every));
+        }
+        let due = routes(conn)?.into_iter().find(|(harness, changed)| {
+            self.checked
+                .get(harness)
+                .is_none_or(|(at, next)| changed > at || now >= *next)
+        });
+        if let Some((harness, _)) = due {
+            let (sent, answer) = channel();
+            let (check, asked) = (check.clone(), harness.clone());
+            std::thread::spawn(move || sent.send(check(&asked)));
+            self.running = Some((harness, now, answer));
+        }
+        Ok(changed)
+    }
+}
+
+/// The routes that a login of their CLI carries, not a key.
+const BY_LOGIN: &str = "in_config = 1 AND limit_owner LIKE '%:subscription'";
+
+/// The CLIs with a route that is on or waits for a login, and when one of these last changed.
+fn routes(conn: &Connection) -> Result<Vec<(String, f64)>, StoreError> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT harness, MAX(updated_at) FROM offerings \
+         WHERE {BY_LOGIN} AND (disabled = 0 OR disabled_reason IN (?1, ?2)) \
+         GROUP BY harness ORDER BY harness",
+    ))?;
+    let rows = stmt.query_map([LOGIN_MISSING, LOGIN_REQUIRED], |r| {
+        Ok((r.get(0)?, r.get(1)?))
+    })?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+fn waiting(conn: &Connection, harness: &str) -> Result<bool, StoreError> {
+    Ok(conn.query_row(
+        &format!(
+            "SELECT EXISTS (SELECT 1 FROM offerings WHERE {BY_LOGIN} AND disabled = 1 \
+             AND harness = ?1 AND disabled_reason IN (?2, ?3))"
+        ),
+        [harness, LOGIN_MISSING, LOGIN_REQUIRED],
+        |r| r.get(0),
+    )?)
+}
+
+/// Apply what a login check of `harness` found. Missing: every route of it goes off. There:
+/// the routes that went off for the login come back, but one that a run found without a login
+/// only when a person asked for the check or after a while, because that run and the check
+/// disagree. Unknown changes nothing. Returns whether a route changed.
+pub(crate) fn settle(
+    conn: &mut Connection,
+    harness: &str,
+    state: LoginState,
+    asked: bool,
+    now: f64,
+) -> Result<bool, StoreError> {
+    if !matches!(state, LoginState::Missing | LoginState::Ok) {
+        return Ok(false);
+    }
+    orch_store::write(conn, |tx| {
+        let rows: Vec<(String, Option<String>, f64)> = tx
+            .prepare(&format!(
+                "SELECT id, CASE disabled WHEN 1 THEN COALESCE(disabled_reason, '') END, updated_at \
+                 FROM offerings WHERE {BY_LOGIN} AND harness = ?1 ORDER BY id",
+            ))?
+            .query_map([harness], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<Result<_, _>>()?;
+        let mut changed = false;
+        for (id, off, since) in rows {
+            let wanted = match (state, off.as_deref()) {
+                (LoginState::Missing, None | Some(LOGIN_REQUIRED)) => true,
+                (LoginState::Ok, Some(LOGIN_MISSING)) => true,
+                (LoginState::Ok, Some(LOGIN_REQUIRED)) => asked || now >= since + MISSING_EVERY_S,
+                _ => false,
+            };
+            // One that is off after a leak waits for the person, whatever its reason says.
+            if !wanted || (off.is_some() && leak_disabled(tx, &id)?) {
+                continue;
+            }
+            if state == LoginState::Ok {
+                turn_on(tx, &id, "the login is back", now)?;
+            } else {
+                turn_off(tx, &id, LOGIN_MISSING, Level::High, now)?;
+            }
+            changed = true;
+        }
+        Ok(changed)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::manager::engine::event;
+
+    fn db() -> Connection {
+        let mut conn = Connection::open_in_memory().unwrap();
+        orch_store::migrate(&mut conn).unwrap();
+        for (id, harness, off) in [
+            ("agy.a", "agy", None),
+            ("agy.api", "agy", None),
+            ("agy.b", "agy", None),
+            ("agy.leaked", "agy", Some(LOGIN_REQUIRED)),
+            ("agy.off", "agy", Some("turned off by a person")),
+            ("claude.c", "claude", None),
+        ] {
+            conn.execute(
+                "INSERT INTO offerings (id, harness, route, model_alias, model, model_vendor, \
+                 limit_owner, disabled, disabled_reason, updated_at) \
+                 VALUES (?1, ?2, 'r', 'm', 'm', 'v', \
+                 CASE ?1 WHEN 'agy.api' THEN '' ELSE 'v:subscription' END, ?3 IS NOT NULL, ?3, 1)",
+                (id, harness, off),
+            )
+            .unwrap();
+        }
+        orch_store::write(&mut conn, |tx| {
+            event(
+                tx,
+                "leak_detected",
+                Level::High,
+                &[("offering", "agy.leaked")],
+                json!({"registered": true}),
+                1.0,
+            )
+        })
+        .unwrap();
+        conn
+    }
+
+    fn off(conn: &Connection) -> Vec<String> {
+        let mut stmt = conn
+            .prepare("SELECT id FROM offerings WHERE disabled = 1 ORDER BY id")
+            .unwrap();
+        stmt.query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn a_missing_login_switches_its_routes_off_until_it_is_back() {
+        let mut conn = db();
+        let before = off(&conn);
+        assert!(!settle(&mut conn, "agy", LoginState::Unknown, false, 2.0).unwrap());
+        assert_eq!(off(&conn), before);
+        assert!(settle(&mut conn, "agy", LoginState::Missing, false, 3.0).unwrap());
+        assert!(!settle(&mut conn, "agy", LoginState::Missing, false, 4.0).unwrap());
+        assert_eq!(off(&conn), ["agy.a", "agy.b", "agy.leaked", "agy.off"]);
+        let told: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM events WHERE kind = 'offering_disabled' AND level = 'high'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(told, 2);
+        // Neither the leaked route nor the person's own choice follows the login, and a route
+        // on a key needs none.
+        assert!(settle(&mut conn, "agy", LoginState::Ok, false, 5.0).unwrap());
+        assert_eq!(off(&conn), before);
+    }
+
+    #[test]
+    fn a_run_that_disagrees_with_the_check_is_tried_again_only_after_a_while() {
+        let mut conn = db();
+        conn.execute(
+            "UPDATE offerings SET disabled = 1, disabled_reason = ?1, updated_at = 100 \
+             WHERE id = 'agy.a'",
+            [LOGIN_REQUIRED],
+        )
+        .unwrap();
+        let mut back = |asked, now| settle(&mut conn, "agy", LoginState::Ok, asked, now).unwrap();
+        assert!(!back(false, 101.0));
+        assert!(back(false, 100.0 + MISSING_EVERY_S));
+        conn.execute(
+            "UPDATE offerings SET disabled = 1, disabled_reason = ?1, updated_at = 2000 \
+             WHERE id = 'agy.a'",
+            [LOGIN_REQUIRED],
+        )
+        .unwrap();
+        assert!(settle(&mut conn, "agy", LoginState::Ok, true, 2001.0).unwrap());
+    }
+
+    #[test]
+    fn a_login_is_checked_at_start_after_a_change_and_from_time_to_time() {
+        let mut conn = db();
+        let (sent, asked) = channel();
+        let state = std::sync::Arc::new(std::sync::Mutex::new(LoginState::Ok));
+        let answer = std::sync::Arc::clone(&state);
+        let mut logins = Logins::new(std::sync::Arc::new(move |harness: &str| {
+            sent.send(harness.to_owned()).unwrap();
+            *answer.lock().unwrap()
+        }));
+        // Steps until no check is left to run, and names the CLIs that were asked.
+        let run = |logins: &mut Logins, conn: &mut Connection, now: f64| -> Vec<String> {
+            loop {
+                logins.step(conn, now).unwrap();
+                if logins.running.is_none() {
+                    return asked.try_iter().collect();
+                }
+                std::thread::yield_now();
+            }
+        };
+        assert_eq!(run(&mut logins, &mut conn, 10.0), ["agy", "claude"]);
+        assert!(run(&mut logins, &mut conn, 11.0).is_empty());
+        // A run needed a login, and the check says so too.
+        *state.lock().unwrap() = LoginState::Missing;
+        conn.execute(
+            "UPDATE offerings SET disabled = 1, disabled_reason = ?1, updated_at = 12 \
+             WHERE id = 'agy.a'",
+            [LOGIN_REQUIRED],
+        )
+        .unwrap();
+        assert_eq!(run(&mut logins, &mut conn, 13.0), ["agy"]);
+        assert_eq!(off(&conn), ["agy.a", "agy.b", "agy.leaked", "agy.off"]);
+        assert!(run(&mut logins, &mut conn, 13.0 + MISSING_EVERY_S - 1.0).is_empty());
+        *state.lock().unwrap() = LoginState::Ok;
+        assert_eq!(run(&mut logins, &mut conn, 13.0 + MISSING_EVERY_S), ["agy"]);
+        assert_eq!(off(&conn), ["agy.leaked", "agy.off"]);
+        // The leaked route still says that it needs a login, so agy is asked sooner.
+        assert_eq!(
+            run(&mut logins, &mut conn, 10.0 + EVERY_S),
+            ["agy", "claude"]
+        );
+        // A worker that finds no login has the next check moved up.
+        logins.doubt("claude");
+        assert_eq!(
+            run(&mut logins, &mut conn, 11.0 + EVERY_S + MISSING_EVERY_S),
+            ["agy", "claude"]
+        );
+    }
+}

@@ -27,6 +27,8 @@ use crate::pasted;
 use crate::phase0::{drive, gate};
 use crate::skills::PendingSkillsSummary;
 
+pub(super) mod trouble;
+
 /// The versions of the rows a manager run has shown (§27.4 `TodoItem.version`).
 ///
 /// A row gets version 1 the first time its id is seen and one more each time its content
@@ -122,6 +124,8 @@ pub(super) struct Inputs<'a> {
     pub phase0: Vec<Phase0Row>,
     pub failed_proofs: Vec<ProofBundle>,
     pub previews: Vec<(String, Preview)>,
+    /// What keeps work from its routes ([`trouble::rows`]).
+    pub trouble: Vec<TodoItem>,
 }
 
 /// The M1 previews of the running goals among `goals` (§25.5).
@@ -421,6 +425,9 @@ pub(super) fn board(inputs: &Inputs<'_>) -> TodoBoard {
     }
     for bundle in &inputs.failed_proofs {
         add(proof_failed_row(bundle));
+    }
+    for item in &inputs.trouble {
+        add(item.clone());
     }
     let mut decide_now: Vec<TodoItem> = rows.into_values().collect();
     // §26.4: the higher level first, then the older.

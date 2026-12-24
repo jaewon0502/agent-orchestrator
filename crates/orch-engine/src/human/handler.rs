@@ -1361,7 +1361,10 @@ impl Board {
             return submit_feedback_action(conn, req, goal_id, text, now);
         }
         if let ActionParams::CliRecheck { harness } = &req.params {
-            return Ok((self.cli_recheck_action(req, harness, now), Vec::new()));
+            return Ok((
+                self.cli_recheck_action(conn, req, harness, now)?,
+                Vec::new(),
+            ));
         }
         if let Some(dir) = self.control() {
             if let Some(done) = crate::manager::apply::act(conn, dir, req, now) {
@@ -2751,7 +2754,14 @@ impl Board {
         }
     }
 
-    fn cli_recheck_action(&self, req: &ActionRequest, harness: &str, now: f64) -> ActionResponse {
+    /// `cli_recheck`: look at one CLI again. Its login counts at once for its routes (§6.3).
+    fn cli_recheck_action(
+        &self,
+        conn: &mut Connection,
+        req: &ActionRequest,
+        harness: &str,
+        now: f64,
+    ) -> Result<ActionResponse, ()> {
         if !valid_harness_name(harness)
             || req.target.is_some()
             || req.item_id.is_some()
@@ -2759,16 +2769,13 @@ impl Board {
             || req.expect.blueprint.is_some()
             || req.expect.merge_id.is_some()
         {
-            return crate::control::rejected(
-                req.request_id.clone(),
-                ErrorCode::BadRequest.as_str(),
-                MessageKey::ErrorBadRequest,
-            );
+            return Ok(bad_request_response(req));
         }
         let Some(probe) = &self.cli_probe else {
-            return refused(req);
+            return Ok(refused(req));
         };
         let mut detect = probe(harness);
+        crate::manager::logins::settle(conn, harness, detect.login, true, now).map_err(drop)?;
         detect.harness = harness.to_owned();
         if detect.model_tiers.is_some_and(|n| n < 0) {
             detect.model_tiers = None;
@@ -2781,7 +2788,7 @@ impl Board {
             report.clis.push(detect.clone());
         }
         report.at = now;
-        ActionResponse {
+        Ok(ActionResponse {
             request_id: req.request_id.clone(),
             status: ActionStatus::Done,
             receipt: None,
@@ -2789,7 +2796,7 @@ impl Board {
             challenge: None,
             effects: Vec::new(),
             result: Some(ActionResult::CliDetect { detect }),
-        }
+        })
     }
 
     /// What a request gets before it does anything (§27.5). The same request gets the answer

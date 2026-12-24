@@ -28,6 +28,7 @@ pub mod landing;
 mod line_checks;
 pub mod live;
 pub mod local;
+pub mod logins;
 mod merging;
 mod nonexec;
 mod peaks;

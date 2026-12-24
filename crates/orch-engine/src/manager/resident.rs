@@ -19,13 +19,15 @@ use super::claim::{Claim, StopKind};
 use super::end_mark::EndMark;
 use super::engine::{CardCache, Engine, Error, Result};
 use super::live::{Live, Output};
+use super::logins::{LoginCheck, Logins};
 use super::places::Places;
 use super::planning::{self, Planner, Planning};
 use super::ports::{Clock, Facts, LiveJudge, Pressure, Pump, WorkResult, WorkerFailure};
 use super::proofs::Proofs;
 use super::runtime::{self, PhaseContext, ReviewMode, Turn};
-use super::{backpressure, holds, integrity, kept, peaks, rules, stall};
-use crate::admission::{Mode, Point, Reservation, ShedCandidate, ShedState, pick_victim};
+use super::worker_failure::LOGIN_REQUIRED;
+use super::{backpressure, holds, peaks, rules, stall};
+use crate::admission::{MacPoint, Mode, Reservation, ShedCandidate, pick_victim};
 use crate::criteria::DoneCriterion;
 use crate::estimate;
 use crate::gitops::Canonical;
@@ -258,6 +260,7 @@ pub struct Resident<'a, P> {
     /// joined before the lock goes.
     planning: Planning,
     proofs: Proofs,
+    logins: Logins,
     live: Live,
     _lock: ManagerLock,
 }
@@ -619,6 +622,7 @@ impl<'a, P: Pool> Resident<'a, P> {
             awake: None,
             planning: Planning::default(),
             proofs: Proofs::default(),
+            logins: Logins::default(),
             live: Live::default(),
             _lock: lock,
         })
@@ -632,29 +636,11 @@ impl<'a, P: Pool> Resident<'a, P> {
         self
     }
 
-    /// Keep the computer awake with `awake` while something goes on without a person.
+    /// Watch the logins of the routes with `check` (§6.3).
     #[must_use]
-    pub fn with_awake(mut self, awake: Box<dyn KeepAwake>) -> Self {
-        self.awake = Some((awake, f64::NEG_INFINITY));
+    pub fn with_login_check(mut self, check: LoginCheck) -> Self {
+        self.logins = Logins::new(check);
         self
-    }
-
-    /// Before each step, so that one with a long check does not sleep in it.
-    fn keep_awake(&mut self) -> Result<()> {
-        let now = self.clock.now();
-        let Some((awake, next)) = &mut self.awake else {
-            return Ok(());
-        };
-        if now < *next {
-            return Ok(());
-        }
-        *next = now + LOOK_S;
-        let needed = !self.running.is_empty()
-            || self.proofs.busy()
-            || self.planning.goes_on(&self.conn, &self.repo)?
-            || cards_go_on(&self.conn, &self.repo, now)?;
-        awake.keep(needed, now);
-        Ok(())
     }
 
     /// The running workers' process groups, kept current after each step.
@@ -1286,6 +1272,7 @@ impl<'a, P: Pool> Resident<'a, P> {
         if let Ok(wrote) = self.sync_lease() {
             changed |= wrote;
         }
+        changed |= self.logins.step(&mut self.conn, now)?;
         let paused = crate::control::paused(&self.conn)? || self.lease_loss_pause_pending;
         if repository_changed || self.board().is_some_and(Board::undoing) {
             // It moves the repository's main at its end.
@@ -2142,7 +2129,10 @@ impl<'a, P: Pool> Resident<'a, P> {
             if let Some((failure, route)) = unavailable {
                 let now = self.clock.now();
                 let (reason, delay) = match failure {
-                    WorkerFailure::LoginRequired => ("worker login required", 60.0),
+                    WorkerFailure::LoginRequired => {
+                        self.logins.doubt(&route.harness);
+                        (LOGIN_REQUIRED, 60.0)
+                    }
                     WorkerFailure::Drift => ("worker binding unavailable", 60.0),
                     _ => ("temporary worker binding failure", 30.0),
                 };

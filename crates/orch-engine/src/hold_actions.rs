@@ -88,22 +88,49 @@ fn disabled_reason(
     }))
 }
 
-fn turn_on(tx: &Transaction<'_>, offering: &str, why: &str, now: f64) -> Result<(), StoreError> {
+pub(crate) fn turn_on(
+    tx: &Transaction<'_>,
+    offering: &str,
+    why: &str,
+    now: f64,
+) -> Result<(), StoreError> {
     tx.execute(
         "UPDATE offerings SET disabled = 0, disabled_reason = NULL, updated_at = ?2 WHERE id = ?1",
         (offering, now),
     )?;
+    switched(tx, "offering_enabled", Level::Info, offering, why, now)
+}
+
+/// Turn `offering` off for `why`. One already off takes the new reason, with no new event.
+pub(crate) fn turn_off(
+    tx: &Transaction<'_>,
+    offering: &str,
+    why: &str,
+    level: Level,
+    now: f64,
+) -> Result<(), StoreError> {
+    let was_off = disabled_reason(tx, offering)?.flatten().is_some();
+    tx.execute(
+        "UPDATE offerings SET disabled = 1, disabled_reason = ?2, updated_at = ?3 WHERE id = ?1",
+        (offering, why, now),
+    )?;
+    if was_off {
+        return Ok(());
+    }
+    switched(tx, "offering_disabled", level, offering, why, now)
+}
+
+fn switched(
+    tx: &Transaction<'_>,
+    kind: &str,
+    level: Level,
+    offering: &str,
+    why: &str,
+    now: f64,
+) -> Result<(), StoreError> {
     let subjects = BTreeMap::from([("offering".to_owned(), offering.to_owned())]);
     let payload = Map::from_iter([("reason".to_owned(), Value::from(why))]);
-    events::emit(
-        tx,
-        "offering_enabled",
-        Level::Info,
-        &subjects,
-        &payload,
-        now,
-    )
-    .map_err(|e| match e {
+    events::emit(tx, kind, level, &subjects, &payload, now).map_err(|e| match e {
         EmitError::Store(e) => e,
         _ => StoreError::Invalid("offering event"),
     })?;

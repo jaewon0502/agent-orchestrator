@@ -8,6 +8,7 @@ use orch_contract::{
 };
 use orch_engine::control;
 use orch_engine::human::wire;
+use orch_engine::manager::logins::LOGIN_MISSING;
 use orch_engine::uxview::{self, EngineFacts, RECENT_MERGED, SnapshotError, TodoVersions};
 use orch_store::db::MIGRATIONS;
 use orch_store::notices::{self, NewNotice};
@@ -1048,4 +1049,47 @@ fn a_hold_is_dated_from_the_event_that_began_it() {
         since,
         [("C00001", 300.0), ("C00002", 500.0), ("C00004", 700.0)]
     );
+}
+
+impl Db {
+    /// A configured route of `harness` that went off at `at` for `reason`.
+    fn route_off(&self, id: &str, harness: &str, reason: &str, at: f64) {
+        self.conn
+            .execute(
+                "INSERT INTO offerings(id, harness, route, model_alias, model, model_vendor, \
+                 limit_owner, disabled, disabled_reason, updated_at) \
+                 VALUES (?1, ?2, 'subscription', ?1, ?1, ?2, ?2, 1, ?3, ?4)",
+                (id, harness, reason, at),
+            )
+            .expect("offering");
+    }
+}
+
+/// The values the row's one parameter offers for `action`.
+fn choices(row: &TodoItem, action: ActionKind) -> Vec<&str> {
+    let [spec] = row.actions.as_slice() else {
+        panic!("{}: one action", row.item_id);
+    };
+    assert_eq!(spec.action, Some(action));
+    let [param] = spec.params.as_slice() else {
+        panic!("{}: one parameter", row.item_id);
+    };
+    param.choices.iter().map(|c| c.value.as_str()).collect()
+}
+
+#[test]
+fn a_lost_login_is_one_row_for_each_cli() {
+    let db = db();
+    db.route_off("agy.a", "agy", LOGIN_MISSING, 30.0);
+    db.route_off("agy.b", "agy", LOGIN_MISSING, 20.0);
+    db.route_off("codex.a", "codex", LOGIN_MISSING, 40.0);
+    db.route_off("codex.b", "codex", "turned off by a person", 10.0);
+    let st = db.snap(&facts(), &mut TodoVersions::new());
+    assert_eq!(
+        ids(&st.todo.decide_now),
+        ["agy_login:agy", "credential_missing:codex"]
+    );
+    let agy = item(&st, "agy_login:agy");
+    assert_eq!((agy.level, agy.created_at), (Level::High, 20.0));
+    assert_eq!(choices(agy, ActionKind::CliRecheck), ["agy"]);
 }

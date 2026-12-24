@@ -4,9 +4,8 @@ use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use orch_engine::admission::{
-    MAC_PERIOD_S, MAX_WAIT_S, Mode, SHED_INTERVAL_S, STABLE_S, prior_peak,
-};
+use orch_engine::admission::{MAC_PERIOD_S, MAX_WAIT_S, Mode, STABLE_S, prior_peak};
+use orch_engine::control::PAUSE_KV_KEY;
 use orch_engine::criteria::{DoneCriterion, Expect};
 use orch_engine::manager::claim::Claim;
 use orch_engine::manager::cli::CliWorker;
@@ -5762,6 +5761,80 @@ fn new_work_follows_the_save_order_and_leaves_the_kept_share_alone() {
     assert_eq!(next, Some(Fixed.now() + 600.));
     clock.0.set(Fixed.now() + 600.);
     assert_eq!(started(2).as_deref(), Some(WRITER));
+}
+
+/// §6.3: a login that is gone switches off its own routes, and they come on again with it.
+#[test]
+fn a_lost_login_moves_the_work_to_another_account_until_it_is_back() {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = Registered::with_routes(TWO_ACCOUNTS);
+    let mut conn = orch_store::open(f.paths.db()).unwrap();
+    let harness = |id: &str| -> String {
+        f.conn
+            .query_row("SELECT harness FROM offerings WHERE id = ?1", [id], |r| {
+                r.get(0)
+            })
+            .unwrap()
+    };
+    let lost = Arc::new(Mutex::new(Some(harness(CRITIC))));
+    assert_ne!(harness(CRITIC), harness(WRITER));
+    let clock = Manual(Cell::new(Fixed.now()));
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    let mut measure = || {
+        Some(MacPoint {
+            ts: clock.now(),
+            ..available().unwrap()
+        })
+    };
+    let answer = Arc::clone(&lost);
+    let mut resident = Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &clock)
+        .unwrap()
+        .with_login_check(Arc::new(move |harness| {
+            if answer.lock().unwrap().as_deref() == Some(harness) {
+                orch_contract::LoginState::Missing
+            } else {
+                orch_contract::LoginState::Ok
+            }
+        }));
+    let off = |id: &str| -> bool {
+        f.conn
+            .query_row("SELECT disabled FROM offerings WHERE id = ?1", [id], |r| {
+                r.get(0)
+            })
+            .unwrap()
+    };
+    let deadline = Instant::now() + Duration::from_secs(20);
+    // Paused, so that no card starts before the first answer.
+    let mut paused = |on: bool| {
+        orch_store::write(&mut conn, |tx| {
+            orch_store::write::kv_set(tx, PAUSE_KV_KEY, &serde_json::json!(on), clock.now())
+        })
+        .unwrap();
+    };
+    paused(true);
+    while !off(CRITIC) {
+        assert!(Instant::now() < deadline);
+        resident.step(&mut judge).unwrap();
+    }
+    assert!(!off(WRITER));
+    paused(false);
+    while pool.starts.borrow().is_empty() {
+        assert!(Instant::now() < deadline);
+        resident.step(&mut judge).unwrap();
+    }
+    assert_eq!(pool.starts.borrow()[0].work().offering.id, WRITER);
+    *lost.lock().unwrap() = None;
+    clock.0.set(clock.now() + 900.);
+    while off(CRITIC) {
+        assert!(Instant::now() < deadline);
+        resident.step(&mut judge).unwrap();
+    }
 }
 
 /// A queue stopped because git cannot update main is why every queued card waits.
