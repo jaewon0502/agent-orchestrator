@@ -3,14 +3,62 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ffi::OsString;
 
+use serde_json::Value;
+
 use super::attempt::goal_inputs;
+use super::nonexec;
 use super::ports::Work;
 use super::pytest_collect;
-use crate::gitops::{CanonicalError, TreeEntry, glob_text};
+use crate::gitops::{Canonical, CanonicalError, TreeEntry, glob_text};
 use crate::model::CardKind;
-use crate::{protected, testfiles};
+use crate::{dependencies, protected, testfiles};
 
 type Entries = BTreeMap<OsString, TreeEntry>;
+
+/// Set in the stored seed of a card that waited for the answer to a package request.
+pub(super) const WAITED: &str = "waited";
+
+/// What an attempt on the tree `start` goes on from, by the stored `seed` of an earlier one.
+/// Work on another start tree is dropped, unless its card waited for a package: the change of
+/// the packages moves `main` itself, and an answer can take long. That work goes on top of
+/// `start` (§25.5 step 5) when the two fit together.
+pub(super) fn tree(git: &Canonical, seed: &Value, start: &str) -> Option<String> {
+    let tree = git.tree_of(seed["tree"].as_str()?).ok()?;
+    let from = seed["start_tree"].as_str()?;
+    if from == start {
+        return Some(tree);
+    }
+    if seed[WAITED] != true {
+        return None;
+    }
+    on_top(git, from, tree, start).ok().flatten()
+}
+
+/// The change from the tree `from` to `tree`, made to `start`. `None` when both changed the
+/// same lines, except in the dependency files: those are the manager's (§9.3, X27).
+fn on_top(
+    git: &Canonical,
+    from: &str,
+    mut tree: String,
+    start: &str,
+) -> Result<Option<String>, CanonicalError> {
+    let base = git.commit_for_tree(from, None)?;
+    let ours = git.commit_for_tree(start, Some(&base))?;
+    for _ in 0..2 {
+        let theirs = git.commit_for_tree(&tree, Some(&base))?;
+        let merged = git.merge_trees(&base, &ours, &theirs)?;
+        if merged.tree.is_some() {
+            return Ok(merged.tree);
+        }
+        let names = merged.conflicts.iter().map(|p| glob_text(p).into_owned());
+        let names: Vec<String> = names.collect();
+        if !names.iter().all(|name| dependencies::watched(name)) {
+            break;
+        }
+        tree = git.overlay(&tree, from, &names)?;
+    }
+    Ok(None)
+}
 
 /// As in schedule._seed_without_denied, git trouble leaves the seed intact.
 /// Post-run checks still compare the result to the original start tree.
@@ -24,7 +72,10 @@ pub(super) fn prepare(job: &Work<'_>) -> (String, Vec<String>) {
 fn prepare_seed(job: &Work<'_>, seed: &str) -> Result<(String, Vec<String>), CanonicalError> {
     let mut entries = job.git.ls_tree(seed)?;
     let start = job.git.ls_tree(job.start_tree)?;
-    let globs = restrictions(job, Some(&start));
+    let mut globs = restrictions(job, Some(&start));
+    // The manager alone changes these, and may have by now (§9.3, X27).
+    let changes = job.git.changes::<&str>(job.start_tree, seed, &[])?;
+    globs.extend(nonexec::dependencies(job.git, &changes)?);
     let reset = restore(&mut entries, &start, &globs);
     if reset.is_empty() {
         return Ok((seed.to_owned(), reset));
@@ -214,6 +265,8 @@ mod tests {
             files.join("pytest.ini"),
             "[pytest]\ntestpaths=qa/./unit\npython_files=check_*.py\naddopts=--doctest-glob=*.rst\n",
         )?;
+        fs::write(files.join("requirements.txt"), "attrs\n")?;
+        fs::write(files.join("package.json"), "{\"scripts\": {}}")?;
         let snapshot = || git.collect_tree(&files, &CollectOpts::default());
         let start = snapshot()?;
 
@@ -221,8 +274,11 @@ mod tests {
         // doctest plugin would inspect the prose for examples.
         fs::write(files.join("src/myfw/test/client.py"), "product")?;
         fs::write(files.join("qa/unit/guide.rst"), "documentation")?;
+        fs::write(files.join("package.json"), "{\"scripts\": {\"a\": \"b\"}}")?;
         let expected = snapshot()?;
         fs::write(files.join("pytest.ini"), "[pytest]\n")?;
+        // A package the last worker added by itself is asked for, and not carried on (§25.5).
+        fs::write(files.join("requirements.txt"), "attrs\npandas\n")?;
         for dir in ["qa/unit", "card", "full"] {
             fs::write(files.join(dir).join("check_x.py"), "changed")?;
         }
@@ -245,6 +301,7 @@ mod tests {
             cards: std::slice::from_ref(&card),
             goal_prompt: "Build",
             full_test: Some(&criterion("full")),
+            mocks: &[],
             handoff: None,
             test_after_build: false,
             on_base: orch_contract::BasePolarity::MustFail,
@@ -273,7 +330,8 @@ mod tests {
                 "card/check_x.py",
                 "full/check_x.py",
                 "pytest.ini",
-                "qa/unit/check_x.py"
+                "qa/unit/check_x.py",
+                "requirements.txt"
             ]
         );
         assert_eq!(tree, expected);

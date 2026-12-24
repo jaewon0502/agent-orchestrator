@@ -71,6 +71,7 @@ use crate::manager::install::{follow_branch, move_into};
 use crate::manager::landing::{
     LandingError, first_commit_count, preview_commit_count as preview_landing_commit_count,
 };
+use crate::manager::packages::{self, Decided};
 use crate::manager::stall::Stall;
 use crate::manager::undo::{
     LandingBlockReason, RevertCheckScope, UndoError, UndoGoalOutcome, UndoGoalPlan,
@@ -105,6 +106,7 @@ use crate::router::Diversity;
 use crate::skills::{
     ConfirmOutcome, confirm_skills, list_catalog as load_skills_catalog, set_skill_excluded,
 };
+use crate::state::StatePaths;
 use crate::uxview::briefing::{
     DEFAULT_BRIEFINGS_LIMIT, MAX_CACHED_BRIEFINGS, decode_raw_briefing, load_recent_briefings,
 };
@@ -1294,6 +1296,7 @@ impl Board {
             | ActionParams::PrepareRetry {}
             | ActionParams::ProofRerun { .. }
             | ActionParams::ProofFixCard { .. }
+            | ActionParams::PackageDecide { .. }
             | ActionParams::PrepareFixAuto {}
             | ActionParams::PrepareBackToBlueprint {}
             | ActionParams::PrepareCancel {}
@@ -1438,7 +1441,7 @@ impl Board {
 
     /// A recovery choice made on its to-do row (§26.4), as the same choice without the row.
     /// `None` if the request names no row of a recovery menu. The row must be the one on
-    /// screen now, for the goal the request names.
+    /// screen now, for the goal or package request that `req` names.
     fn recovery_row(
         &self,
         req: &ActionRequest,
@@ -1456,25 +1459,29 @@ impl Board {
                 | ActionParams::LaunchReplaceCards { .. }
                 | ActionParams::ProofRerun { .. }
                 | ActionParams::ProofFixCard { .. }
+                | ActionParams::PackageDecide { .. }
         ) {
             return Ok(None);
         }
         let Some(item_id) = &req.item_id else {
             return Ok(None);
         };
-        let kinds: &[_] = match req.params {
+        let (subject, kinds): (_, &[_]) = match req.params {
             ActionParams::ProofRerun { .. } | ActionParams::ProofFixCard { .. } => {
-                &[TodoKind::ProofFailed]
+                (Kind::Goal, &[TodoKind::ProofFailed])
             }
-            _ => &[TodoKind::PrepFailed, TodoKind::PlanFailed],
+            ActionParams::PackageDecide { .. } => {
+                (Kind::PackageRequest, &[TodoKind::PackageRequest])
+            }
+            _ => (Kind::Goal, &[TodoKind::PrepFailed, TodoKind::PlanFailed]),
         };
-        let of_goal = req.target.as_ref().is_some_and(|t| {
-            t.kind == Kind::Goal
+        let of_row = req.target.as_ref().is_some_and(|t| {
+            t.kind == subject
                 && kinds
                     .iter()
                     .any(|k| *item_id == format!("{}:{}", k.as_str(), t.id))
         });
-        if !of_goal {
+        if !of_row {
             return Err(Box::new(bad_request_response(req)));
         }
         if let Some(version) = req.expect.item_version {
@@ -1560,12 +1567,9 @@ impl Board {
                 base_version,
                 toml,
                 markdown,
-            } => Some(blueprint_replace_action(
-                conn,
-                req,
-                (*base_version, toml, markdown),
-                now,
-            )),
+            } => {
+                Some(self.blueprint_replace_action(conn, req, (*base_version, toml, markdown), now))
+            }
             ActionParams::BlueprintCancel {} => Some(self.blueprint_cancel_action(conn, req, now)),
             ActionParams::PrepareFixAuto {} => Some(phase0_step_action(
                 conn,
@@ -1599,6 +1603,10 @@ impl Board {
                     gate::request_fix(tx, bundle, now)
                 }))
             }
+            ActionParams::PackageDecide {
+                request_id,
+                decision,
+            } => Some(package_decide_action(conn, req, request_id, decision, now)),
             ActionParams::LaunchNow {} => {
                 Some(phase0_launch_action(conn, req, LaunchMode::Now, now))
             }
@@ -2573,6 +2581,36 @@ impl Board {
         match resolve_phase0_goal(conn, req, allowed_phases, false)? {
             Ok(goal_id) => self.cancel_goal(conn, req, goal_id, now),
             Err(resp) => Ok(resp),
+        }
+    }
+
+    /// `blueprint_replace`: the edited files as the next version (§25.2).
+    fn blueprint_replace_action(
+        &self,
+        conn: &mut Connection,
+        req: &ActionRequest,
+        (base, toml, markdown): (i64, &str, &str),
+        now: f64,
+    ) -> Result<ActionResponse, ()> {
+        let shown = match shown_blueprint(conn, req)? {
+            Ok(bp) => bp,
+            Err(resp) => return Ok(resp),
+        };
+        let id = shown.goal_id;
+        let paths = StatePaths::new(self.resolve_abs_state_root(conn)?);
+        match crate::manager::planning::replace_design(conn, &paths, &id, base, toml, markdown, now)
+        {
+            Ok(None) => Ok(crate::control::stale(req.request_id.clone())),
+            Ok(Some(Err(violations))) => Ok(violations_response(req, violations)),
+            // A saved design that breaks a rule shows it on screen 1 and cannot be confirmed.
+            Ok(Some(Ok(saved))) => Ok(ActionResponse {
+                result: (!saved.violations.is_empty()).then_some(ActionResult::Violations {
+                    violations: saved.violations,
+                }),
+                ..done_with_goal_effect(req, id)
+            }),
+            Err(crate::manager::engine::Error::Invalid(_)) => Ok(bad_request_response(req)),
+            Err(_) => Err(()),
         }
     }
 
@@ -4393,33 +4431,6 @@ fn blueprint_export_action(conn: &Connection, req: &ActionRequest) -> Result<Act
     })
 }
 
-/// `blueprint_replace`: the edited files as the next version (§25.2).
-fn blueprint_replace_action(
-    conn: &mut Connection,
-    req: &ActionRequest,
-    (base, toml, markdown): (i64, &str, &str),
-    now: f64,
-) -> Result<ActionResponse, ()> {
-    let shown = match shown_blueprint(conn, req)? {
-        Ok(bp) => bp,
-        Err(resp) => return Ok(resp),
-    };
-    let id = shown.goal_id;
-    match crate::manager::planning::replace_design(conn, &id, base, toml, markdown, now) {
-        Ok(None) => Ok(crate::control::stale(req.request_id.clone())),
-        Ok(Some(Err(violations))) => Ok(violations_response(req, violations)),
-        // A saved design that breaks a rule shows it on screen 1 and cannot be confirmed.
-        Ok(Some(Ok(saved))) => Ok(ActionResponse {
-            result: (!saved.violations.is_empty()).then_some(ActionResult::Violations {
-                violations: saved.violations,
-            }),
-            ..done_with_goal_effect(req, id)
-        }),
-        Err(crate::manager::engine::Error::Invalid(_)) => Ok(bad_request_response(req)),
-        Err(_) => Err(()),
-    }
-}
-
 /// An action of screens 2 and 3 that only sends the goal to another step.
 fn phase0_step_action(
     conn: &mut Connection,
@@ -4477,6 +4488,43 @@ fn failed_proof_action(
         status: ActionStatus::Accepted,
         ..crate::control::done(req.request_id.clone())
     })
+}
+
+/// Take or refuse the package change a worker asked for (§25.5).
+fn package_decide_action(
+    conn: &mut Connection,
+    req: &ActionRequest,
+    request_id: &str,
+    decision: &str,
+    now: f64,
+) -> Result<ActionResponse, ()> {
+    let approve = match decision {
+        "approve" => true,
+        "reject" => false,
+        _ => return Ok(bad_request_response(req)),
+    };
+    if req.expect.merge_id.is_some()
+        || req.expect.blueprint.is_some()
+        || parse_id(request_id, Some(Kind::PackageRequest)).is_err()
+        || req
+            .target
+            .as_ref()
+            .is_some_and(|t| t.kind != Kind::PackageRequest || t.id != request_id)
+    {
+        return Ok(bad_request_response(req));
+    }
+    Ok(
+        match packages::decide(conn, request_id, approve, now).map_err(drop)? {
+            Decided::Done if approve => ActionResponse {
+                // The installation comes now.
+                status: ActionStatus::Accepted,
+                ..crate::control::done(req.request_id.clone())
+            },
+            Decided::Done => crate::control::done(req.request_id.clone()),
+            Decided::NotFound => not_found_response(req),
+            Decided::Stale => crate::control::stale(req.request_id.clone()),
+        },
+    )
 }
 
 /// A key of screen 1 that saves the design on it as its next version.

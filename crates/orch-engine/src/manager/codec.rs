@@ -52,7 +52,13 @@ pub fn spec_to_value(spec: &CardSpec) -> Value {
         Value::Null,
         |a| json!({"card": a.card, "paths": strs(&a.paths), "test_ids": strs(&a.test_ids)}),
     );
-    let criteria: Vec<Value> = spec.done_criteria.iter().map(criterion_value).collect();
+    let proofs = spec.proofs.iter().map(|id| json!({"proof": id}));
+    let criteria: Vec<Value> = spec
+        .done_criteria
+        .iter()
+        .map(criterion_value)
+        .chain(proofs)
+        .collect();
     json!({
         "slug": spec.slug,
         "kind": kind_str(spec.kind),
@@ -156,12 +162,12 @@ pub fn spec_from_value(v: &Value) -> Result<CardSpec, String> {
                 });
             }
             "done_criteria" => {
-                spec.done_criteria = val
-                    .as_array()
-                    .ok_or("done_criteria: not a list")?
-                    .iter()
-                    .map(criterion)
-                    .collect::<Result<_, _>>()?;
+                for item in val.as_array().ok_or("done_criteria: not a list")? {
+                    match item.get("proof") {
+                        Some(id) => spec.proofs.push(text(id, key)?),
+                        None => spec.done_criteria.push(criterion(item)?),
+                    }
+                }
             }
             "size_planned" => {
                 let t = text(val, key)?;
@@ -275,6 +281,7 @@ mod tests {
                 skipped: 1,
             },
         }];
+        spec.proofs = vec!["m1-cli-1".into()];
         spec.artifact_out_est_gb = Some(1.5);
         spec.milestone = Some("m1".into());
         let back = spec_from_value(&spec_to_value(&spec)).expect("reads back");

@@ -361,6 +361,7 @@ fn reference_snapshot(
         previews: todo::m1_previews(conn, &goal_rows)?,
         trouble: todo::trouble::rows(conn, &facts.refused_clis)?,
         single_judge: BTreeMap::new(),
+        packages: crate::manager::packages::shown(conn)?,
     });
     let count = |states: &[CardState]| {
         i64::try_from(shown.iter().filter(|c| states.contains(&c.state)).count())

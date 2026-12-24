@@ -461,6 +461,7 @@ fn classify(err: RunFailure) -> Failure {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use orch_engine::manager::envcache::Project;
     use std::fs;
     use std::hash::{BuildHasher, RandomState};
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
@@ -472,6 +473,7 @@ mod tests {
         work: PathBuf,
         seats: [PathBuf; 2],
         route: Offering,
+        project: Project,
     }
 
     impl Fixture {
@@ -508,6 +510,7 @@ mod tests {
                 work,
                 seats,
                 route,
+                project: Project::default(),
             }
         }
 
@@ -522,6 +525,7 @@ mod tests {
                 effort: Some("medium"),
                 prompt: "task",
                 write_deny: &[],
+                project: &self.project,
                 timeout: Duration::from_secs(10),
             }
         }
@@ -934,6 +938,7 @@ mod tests {
                     effort: Some("medium"),
                     prompt: "task",
                     write_deny: &[],
+                    project: &Default::default(),
                     timeout: Duration::from_secs(4),
                 })
             });

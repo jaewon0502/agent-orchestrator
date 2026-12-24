@@ -9,9 +9,10 @@ use std::path::Path;
 use orch_contract::{
     ApprovalMode, ArtifactForm, Blueprint, CardKind, Check, CheckScope, CommandSpec,
     CommonContracts, DisplayText, EnvConfig, EnvPolicy, EnvVar, EstimateTier, EtaEstimate,
-    FeatureArea, FeatureMapChecks, FieldOrigin, FreeDesign, FreeSection, GpuNeed, GpuPolicy,
-    JUnitCheck, JunitExpect, LandingPlan, LandingTarget, LimitPlan, LimitSafety, MessageKey,
-    MessageRef, MetricScoring, Milestone, MilestonePlan, NetworkNeed, NetworkPolicy, PlanCard,
+    FeatureArea, FeatureMapChecks, FieldOrigin, FoldPlan, FreeDesign, FreeSection, GpuNeed,
+    GpuPolicy, HttpProbe, Improvement, JUnitCheck, JunitExpect, LandingPlan, LandingTarget,
+    LimitPlan, LimitSafety, MessageKey, MessageRef, MetricCheck, MetricScoring, Milestone,
+    MilestonePlan, MockBoundary, NetworkNeed, NetworkPolicy, PackageChange, PackageSpec, PlanCard,
     PlanPreview, PlaybookKind, ProofExpect, ProofKind, ProofPath, ProofStep, Question,
     QuestionOption, QuestionTopic, Scalar, SkeletonEntry, SkeletonKind, SmokeCliCheck, TextOrigin,
     Toolchain, VerificationSpec, Violation, WorkPlan, WorkZone,
@@ -20,22 +21,32 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::cards::{IntakeError, norm_glob, parse_cards};
+use crate::cards::{Code, IntakeError, Why, norm_glob, parse_cards};
 use crate::clean::clean_text;
 use crate::diff::valid_relative_path;
 use crate::hold_actions::MAX_HINT_CHARS;
 use crate::intake::{IntakeResult, Note};
-use crate::junit::PYTEST;
+use crate::loopback::{valid_mock, valid_route};
+use crate::manager::worker_status::{MissingDependency, versions};
 use crate::model::CardSpec;
 use crate::phase0::blueprint::lands_alone;
+use crate::phase0::proof::PROBES_MAX;
+use crate::phase0::proof::metric::{self, Datasets};
+use crate::stacks::{FULL_CHECK, Stack};
 use crate::{pasted, playbooks, protected};
 
 /// The check ids the engine gives every blueprint it assembles.
 const SEED_CHECK: &str = "test_tool";
-const FULL_CHECK: &str = "full_test";
 /// Longest text a draft may put into one field shown on a screen.
 const TEXT_MAX: usize = 4_000;
 const PROOF_TIMEOUT_S: u64 = 60;
+/// Go and Rust build the program first.
+const PROOF_BUILD_TIMEOUT_S: u64 = 300;
+/// How often a metric is taken, each time with another seed (§8.7).
+const METRIC_SEEDS: i64 = 3;
+/// A gain counts beyond this many standard deviations of the seeds.
+const METRIC_NOISE: f64 = 2.0;
+const METRIC_NAME_MAX: usize = 60;
 
 /// A draft that is not the asked JSON, or says something the contract cannot hold.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -181,12 +192,36 @@ pub(super) fn cause(answer: &str) -> Result<(DisplayText, DisplayText), Malforme
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct BlueprintDraft {
+    /// Asked for only when there is a choice.
+    #[serde(default)]
+    runner: Option<String>,
     form: ArtifactForm,
     headline: String,
     sections: Vec<SectionDraft>,
     zones: Vec<ZoneDraft>,
     skeleton: Vec<SkeletonDraft>,
     milestones: Vec<MilestoneDraft>,
+    #[serde(default)]
+    outside: Vec<OutsideDraft>,
+    #[serde(default)]
+    packages: Vec<PackageDraft>,
+}
+
+/// A package of the public registry of the design's language.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PackageDraft {
+    name: String,
+    versions: Option<String>,
+}
+
+/// A service the product calls that is not part of it.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OutsideDraft {
+    name: String,
+    variable: String,
+    answers: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -228,15 +263,39 @@ struct ProofDraft {
     stdin: Option<String>,
     exit_code: i64,
     stdout_contains: Vec<String>,
+    /// What to ask of a program that serves HTTP; without it the program runs and ends.
+    #[serde(default)]
+    http: Option<Vec<RequestDraft>>,
+    /// The number its predictions are scored by. Asked for only when there is a script.
+    #[serde(default)]
+    metric: Option<MetricDraft>,
 }
 
-pub(super) fn blueprint_schema() -> String {
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MetricDraft {
+    name: String,
+    direction: String,
+    scorer: String,
+    holdout: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RequestDraft {
+    path: String,
+    status: i64,
+    contains: Option<String>,
+}
+
+/// `stacks` are the test runners the design may choose from.
+pub(super) fn blueprint_schema(stacks: &[Stack], datasets: &Datasets) -> String {
     let names = |all: &[&'static str]| choice(all);
     let forms: Vec<_> = ArtifactForm::ALL.iter().map(|f| f.as_str()).collect();
     let kinds: Vec<_> = SkeletonKind::ALL.iter().map(|k| k.as_str()).collect();
     let stages: Vec<_> = Milestone::ALL.iter().map(|m| m.as_str()).collect();
     let paths: Vec<_> = ProofPath::ALL.iter().map(|p| p.as_str()).collect();
-    object(json!({
+    let mut draft = json!({
         "form": names(&forms),
         "headline": text(),
         "sections": list(object(json!({"title": text(), "body": text()}))),
@@ -253,10 +312,37 @@ pub(super) fn blueprint_schema() -> String {
                 "stdin": optional(text()),
                 "exit_code": {"type": "integer"},
                 "stdout_contains": list(text()),
+                "http": optional(list(object(json!({
+                    "path": text(),
+                    "status": {"type": "integer"},
+                    "contains": optional(text()),
+                })))),
             }))),
         }))),
-    }))
-    .to_string()
+        "outside": list(object(json!({
+            "name": text(), "variable": text(), "answers": text(),
+        }))),
+        "packages": list(object(json!({"name": text(), "versions": optional(text())}))),
+    });
+    if stacks.len() > 1 {
+        let runners: Vec<_> = stacks.iter().map(|s| s.runner()).collect();
+        draft["runner"] = names(&runners);
+    }
+    if datasets.complete() {
+        let known = |all: &[String]| choice(&all.iter().map(String::as_str).collect::<Vec<_>>());
+        let metric = optional(object(json!({
+            "name": text(),
+            "direction": names(&["maximize", "minimize"]),
+            "scorer": known(&datasets.scorers),
+            "holdout": known(&datasets.holdouts),
+        })));
+        let proof = &mut draft["milestones"]["items"]["properties"]["proofs"]["items"];
+        proof["properties"]["metric"] = metric;
+        if let Some(required) = proof["required"].as_array_mut() {
+            required.push(json!("metric"));
+        }
+    }
+    object(draft).to_string()
 }
 
 /// What the engine already knows when it assembles a blueprint.
@@ -275,6 +361,10 @@ pub(super) struct Base<'a> {
     pub limits: LimitPlan,
     /// Files of the person's folder that hold secrets and are not in its first commit.
     pub left_out: Vec<String>,
+    /// The test runners to choose from, the usual one first. Never empty.
+    pub stacks: Vec<Stack>,
+    /// What a metric can be scored with. Empty for a playbook without one.
+    pub datasets: Datasets,
     pub now: f64,
 }
 
@@ -290,6 +380,11 @@ fn assemble(
     origin: TextOrigin,
 ) -> Result<Blueprint, Malformed> {
     let shown = |text: &str| shown(text, origin);
+    let stack = match &draft.runner {
+        Some(name) => Stack::of(name).filter(|s| base.stacks.contains(s)),
+        None => base.stacks.first().copied(),
+    }
+    .ok_or(Malformed("the test runner is none of the choices"))?;
     let python = base
         .python
         .to_str()
@@ -337,6 +432,7 @@ fn assemble(
         .collect::<Result<Vec<_>, _>>()?;
 
     let mut proofs = Vec::new();
+    let mut metrics = Vec::new();
     let mut milestones = Vec::new();
     for stage in Milestone::ALL {
         let mut found = draft.milestones.iter().filter(|m| m.milestone == stage);
@@ -345,8 +441,17 @@ fn assemble(
         };
         let mut ids = Vec::new();
         for (p, n) in m.proofs.iter().zip(1..) {
-            let id = format!("{}-cli-{n}", stage.as_str().to_ascii_lowercase());
-            proofs.push(proof(p, &id, python)?);
+            let kind = match &p.metric {
+                Some(_) => "metric",
+                None if serves(p) => "http",
+                None => "cli",
+            };
+            let id = format!("{}-{kind}-{n}", stage.as_str().to_ascii_lowercase());
+            let step = proof(p, &id, stack, python)?;
+            proofs.push(match &p.metric {
+                Some(asked) => scored(asked, step, &mut metrics, &base.datasets)?,
+                None => step,
+            });
             ids.push(id);
         }
         milestones.push(MilestonePlan {
@@ -366,6 +471,46 @@ fn assemble(
     } else {
         FieldOrigin::AiDecided
     };
+
+    let mocks = draft
+        .outside
+        .iter()
+        .map(|service| {
+            let mock = MockBoundary {
+                name: crate::redact::redact(&service.name),
+                base_url_env: service.variable.clone(),
+                fixture_dir: service.answers.trim_end_matches('/').to_owned(),
+            };
+            if mock.name.trim().is_empty() || !valid_mock(&mock) {
+                return Err(Malformed(
+                    "an outside service needs a name, a variable that ends in _URL and a folder",
+                ));
+            }
+            Ok(mock)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let packages = draft
+        .packages
+        .iter()
+        .map(|p| {
+            let spec = PackageSpec {
+                ecosystem: stack.ecosystem(),
+                name: p.name.clone(),
+                version_spec: versions(p.versions.clone()),
+                source: FROM_DESIGN.to_owned(),
+                approved_by: "blueprint_confirm".to_owned(),
+                request_id: None,
+            };
+            if !added(&spec).valid() {
+                return Err(Malformed(
+                    "a package is a name and versions of the registry",
+                ));
+            }
+            Ok(spec)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+
     let origins = [
         ("form", written),
         ("contracts.work.zones", written),
@@ -378,6 +523,10 @@ fn assemble(
         .collect();
     if base.playbook_auto {
         field_origins.insert("playbook".to_owned(), FieldOrigin::AiAuto);
+    }
+    if !packages.is_empty() {
+        let field = "contracts.environment.packages".to_owned();
+        field_origins.insert(field, written);
     }
     let mut summary = FreeDesign {
         headline: shown(&draft.headline)?,
@@ -392,7 +541,7 @@ fn assemble(
             })
             .collect::<Result<_, _>>()?,
     };
-    own_sections(&mut summary, &base.left_out);
+    own_sections(&mut summary, &base.left_out, stack);
     Ok(Blueprint {
         goal_id: base.goal_id.to_owned(),
         version: base.version,
@@ -401,8 +550,8 @@ fn assemble(
         form_label: None,
         summary,
         contracts: CommonContracts {
-            verification: verification(&zones, proofs, template, python),
-            environment: environment(base),
+            verification: verification(&zones, proofs, metrics, template, stack, python),
+            environment: environment(base, stack, packages, mocks),
             work: WorkPlan {
                 zones,
                 milestones,
@@ -442,36 +591,46 @@ fn assemble(
     })
 }
 
+/// The command of the whole suite as a person types it.
+fn suite_line(stack: Stack) -> String {
+    match stack {
+        Stack::Pytest => "python -m pytest".to_owned(),
+        _ => stack.suite().join(" "),
+    }
+}
+
 /// Longest list of left out files a design names.
 const LEFT_OUT_MAX: usize = 20;
 
 /// What the engine itself tells about every design, in words that need no language: a sentence
 /// of the manager's own would need a message key.
 ///
-/// The planner is asked to say in the person's words that the result is a Python program,
-/// since the checks run nothing else. That section is there whether it did or not: that a
-/// design names Python says nothing about what it builds. The files `git_init` left out are
-/// there as the command that lists them in the person's folder, and its answer.
-fn own_sections(design: &mut FreeDesign, left_out: &[String]) {
-    let mut own = vec![("Python", "python -m pytest".to_owned())];
+/// The planner is asked to say in the person's words what language the result is in, since the
+/// checks run nothing else. That section is there whether it did or not: that a design names a
+/// language says nothing about what it builds. The files `git_init` left out are there as the
+/// command that lists them in the person's folder, and its answer.
+fn own_sections(design: &mut FreeDesign, left_out: &[String], stack: Stack) {
+    let own = |title: &str, body: String| FreeSection {
+        title: DisplayText::new(title, TextOrigin::Engine),
+        body: DisplayText::new(body, TextOrigin::Engine),
+    };
+    let mut notices = vec![own(stack.title(), suite_line(stack))];
     if !left_out.is_empty() {
         let mut files = left_out[..left_out.len().min(LEFT_OUT_MAX)].join("\n");
         if left_out.len() > LEFT_OUT_MAX {
             files.push_str(&format!("\n+{}", left_out.len() - LEFT_OUT_MAX));
         }
-        own.push(("git status --ignored", crate::redact::redact(&files)));
+        notices.push(own("git status --ignored", crate::redact::redact(&files)));
     }
-    for (title, body) in own {
-        let notice = FreeSection {
-            title: DisplayText::new(title, TextOrigin::Engine),
-            body: DisplayText::new(body, TextOrigin::Engine),
-        };
-        // A redraft may copy the one before.
-        design
-            .sections
-            .retain(|s| s.title.text != notice.title.text || s.body.text != notice.body.text);
-        design.sections.push(notice);
-    }
+    // A redraft may copy the ones before, also for another language.
+    let languages = Stack::ALL.map(|known| own(known.title(), suite_line(known)));
+    design.sections.retain(|s| {
+        !languages
+            .iter()
+            .chain(&notices)
+            .any(|n| s.title.text == n.title.text && s.body.text == n.body.text)
+    });
+    design.sections.extend(notices);
 }
 
 /// The design shown when no draft could be read: the goal's own words and one zone. A person
@@ -514,11 +673,31 @@ struct DesignFile {
     skeleton: Vec<SkeletonDraft>,
     zones: Vec<ZoneDraft>,
     milestones: Vec<MilestoneDraft>,
+    #[serde(default)]
+    outside: Vec<OutsideDraft>,
+    #[serde(default)]
+    packages: Vec<PackageDraft>,
 }
 
 /// The design as the two files a person edits. [`edited`] reads them back.
 pub(super) fn export(bp: &Blueprint) -> Result<(String, String), Malformed> {
-    let proofs = &bp.contracts.verification.proofs;
+    let VerificationSpec { checks, proofs, .. } = &bp.contracts.verification;
+    let metric = |id: &String| {
+        checks.iter().find_map(|c| match c {
+            Check::MetricCheck(c) if c.check_id == *id => Some(MetricDraft {
+                name: c.metric_name.clone(),
+                direction: c.direction.clone(),
+                scorer: c.scorer.scorer_id.clone(),
+                holdout: c.holdout.dataset_id.clone(),
+            }),
+            _ => None,
+        })
+    };
+    let request = |asked: &HttpProbe| RequestDraft {
+        path: asked.path.clone(),
+        status: asked.expect_status,
+        contains: asked.body_contains.clone(),
+    };
     let proof = |id: &String| {
         let step = proofs.iter().find(|p| p.proof_id == *id)?;
         let command = step.command.as_ref()?;
@@ -535,8 +714,12 @@ pub(super) fn export(bp: &Blueprint) -> Result<(String, String), Malformed> {
             stdin: step.stdin.clone(),
             exit_code: step.expect.exit_code.unwrap_or(0),
             stdout_contains: step.expect.stdout_contains.clone(),
+            http: (!step.expect.http.is_empty())
+                .then(|| step.expect.http.iter().map(request).collect()),
+            metric: step.expect.metric_check.as_ref().and_then(metric),
         })
     };
+    let environment = &bp.contracts.environment;
     let file = DesignFile {
         form: bp.form,
         skeleton: bp
@@ -560,6 +743,20 @@ pub(super) fn export(bp: &Blueprint) -> Result<(String, String), Malformed> {
                 milestone: m.milestone,
                 goal: m.goal.text.clone(),
                 proofs: m.proofs.iter().filter_map(proof).collect(),
+            })
+            .collect(),
+        outside: (environment.external_api_mocks.iter())
+            .map(|m| OutsideDraft {
+                name: m.name.clone(),
+                variable: m.base_url_env.clone(),
+                answers: m.fixture_dir.clone(),
+            })
+            .collect(),
+        packages: (environment.packages.iter())
+            .filter(|p| p.source == FROM_DESIGN)
+            .map(|p| PackageDraft {
+                name: p.name.clone(),
+                versions: p.version_spec.clone(),
             })
             .collect(),
     };
@@ -687,52 +884,99 @@ pub(super) fn edited(
         None => refused("markdown".to_owned(), &slug(why)),
     })?;
     let draft = BlueprintDraft {
+        // The checks of the design stay those of its language: another one is another design.
+        runner: None,
         form: file.form,
         headline,
         sections,
         zones: file.zones,
         skeleton: file.skeleton,
         milestones: file.milestones,
+        outside: file.outside,
+        packages: file.packages,
     };
     assemble(&draft, base, TextOrigin::Human).map_err(|why| refused("toml".to_owned(), &slug(why)))
 }
 
-/// A command the person can see the product work with. The interpreter is the manager's, and
-/// both usual source layouts import, as in the seeded pytest settings.
-fn proof(draft: &ProofDraft, id: &str, python: &str) -> Result<ProofStep, Malformed> {
+/// Whether the command of a proof starts a server.
+fn serves(draft: &ProofDraft) -> bool {
+    draft.http.as_ref().is_some_and(|asked| !asked.is_empty())
+}
+
+/// A command the person can see the product work with. A Python project gets the manager's
+/// interpreter, and both usual source layouts import, as in the seeded pytest settings.
+fn proof(draft: &ProofDraft, id: &str, stack: Stack, python: &str) -> Result<ProofStep, Malformed> {
     let mut argv = draft.argv.clone();
     match argv.first().map(String::as_str) {
         None | Some("") => return Err(Malformed("a proof needs a command")),
-        Some("python" | "python3") => python.clone_into(&mut argv[0]),
+        Some("python" | "python3") if stack == Stack::Pytest => python.clone_into(&mut argv[0]),
         Some(_) => {}
     }
     if draft.stdout_contains.iter().any(|s| s.is_empty()) {
         return Err(Malformed("an expected output is empty"));
     }
+    let http = draft
+        .http
+        .iter()
+        .flatten()
+        .map(|asked| {
+            if !valid_route(&asked.path) || !(100..600).contains(&asked.status) {
+                return Err(Malformed(
+                    "a request needs a path from / and an HTTP status",
+                ));
+            }
+            Ok(HttpProbe {
+                method: "GET".to_owned(),
+                path: asked.path.clone(),
+                expect_status: asked.status,
+                body_contains: asked.contains.clone().filter(|text| !text.is_empty()),
+                json_keys: Vec::new(),
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if http.len() > PROBES_MAX {
+        return Err(Malformed("a proof asks too much of one server"));
+    }
+    let served = !http.is_empty();
     Ok(ProofStep {
         proof_id: id.to_owned(),
-        kind: ProofKind::CliTranscript,
+        kind: if served {
+            ProofKind::HttpCheck
+        } else {
+            ProofKind::CliTranscript
+        },
         path: draft.path,
         area: None,
         command: Some(CommandSpec {
             argv,
             cwd: ".".to_owned(),
-            env: vec![EnvVar {
-                name: "PYTHONPATH".to_owned(),
-                value: "src:.".to_owned(),
-            }],
-            timeout_s: PROOF_TIMEOUT_S,
+            env: if stack == Stack::Pytest {
+                vec![EnvVar {
+                    name: "PYTHONPATH".to_owned(),
+                    value: "src:.".to_owned(),
+                }]
+            } else {
+                Vec::new()
+            },
+            timeout_s: match stack {
+                Stack::Go | Stack::Cargo => PROOF_BUILD_TIMEOUT_S,
+                _ => PROOF_TIMEOUT_S,
+            },
             display: pasted::join(&draft.argv),
         }),
-        route: None,
+        route: http.first().map(|asked| asked.path.clone()),
         ui: Vec::new(),
-        stdin: draft.stdin.clone(),
+        stdin: draft.stdin.clone().filter(|_| !served),
         transitions: Vec::new(),
         expect: ProofExpect {
-            http: Vec::new(),
+            http,
             dom: Vec::new(),
-            exit_code: Some(draft.exit_code),
-            stdout_contains: draft.stdout_contains.clone(),
+            exit_code: (!served).then_some(draft.exit_code),
+            stdout_contains: if served {
+                Vec::new()
+            } else {
+                draft.stdout_contains.clone()
+            },
             metric_check: None,
             limits: None,
         },
@@ -740,31 +984,115 @@ fn proof(draft: &ProofDraft, id: &str, python: &str) -> Result<ProofStep, Malfor
     })
 }
 
-/// The checks of every assembled blueprint: the test tool runs, and the whole test suite.
-/// Local checks run pytest only (§8.1), so there is nothing here for a draft to choose.
+/// The proof whose command writes predictions, with its check among `checks`: the milestones
+/// that take the same score share one, and so its baseline.
+fn scored(
+    draft: &MetricDraft,
+    mut step: ProofStep,
+    checks: &mut Vec<MetricCheck>,
+    datasets: &Datasets,
+) -> Result<ProofStep, Malformed> {
+    let name = crate::redact::redact(draft.name.trim());
+    if name.is_empty()
+        || name.chars().count() > METRIC_NAME_MAX
+        || name.chars().any(char::is_control)
+        || !matches!(draft.direction.as_str(), "maximize" | "minimize")
+    {
+        return Err(Malformed("a metric needs a short name and a direction"));
+    }
+    let (scorer, holdout) = datasets
+        .pin(&draft.scorer, &draft.holdout)
+        .ok_or(Malformed(
+            "a metric needs a scoring script and a holdout of the lists",
+        ))?;
+    let mut predict = step
+        .command
+        .take()
+        .filter(|_| step.kind == ProofKind::CliTranscript)
+        .ok_or(Malformed("a metric needs a command that ends by itself"))?;
+    predict.timeout_s = metric::TIMEOUT_S;
+    let check = MetricCheck {
+        check_id: format!("metric-{}", checks.len() + 1),
+        predict: predict.clone(),
+        scorer,
+        holdout,
+        metric_name: name,
+        direction: draft.direction.clone(),
+        baseline: None,
+        improvement: Improvement {
+            mode: "seed_std_k".to_owned(),
+            k: METRIC_NOISE,
+        },
+        seeds: METRIC_SEEDS,
+        folds: FoldPlan {
+            select: vec![0, 1, 2, 3],
+            confirm: vec![4],
+        },
+    };
+    let same = |c: &&MetricCheck| {
+        MetricCheck {
+            check_id: c.check_id.clone(),
+            ..check.clone()
+        } == **c
+    };
+    let id = match checks.iter().find(same) {
+        Some(known) => known.check_id.clone(),
+        None => {
+            let id = check.check_id.clone();
+            checks.push(check);
+            id
+        }
+    };
+    step.kind = ProofKind::Metric;
+    step.command = Some(predict);
+    step.stdin = None;
+    step.expect = ProofExpect {
+        http: Vec::new(),
+        dom: Vec::new(),
+        exit_code: None,
+        stdout_contains: Vec::new(),
+        metric_check: Some(id),
+        limits: None,
+    };
+    Ok(step)
+}
+
+/// The checks of every assembled blueprint: the test tool runs, and the whole test suite, with
+/// the scores its proofs take. The commands follow from the runner, so there is nothing else
+/// here for a draft to choose.
 fn verification(
     zones: &[WorkZone],
     proofs: Vec<ProofStep>,
+    metrics: Vec<MetricCheck>,
     template: &playbooks::Template,
+    stack: Stack,
     python: &str,
 ) -> VerificationSpec {
-    let command = |args: &[&str]| -> Vec<String> {
-        std::iter::once(python)
-            .chain(args.iter().copied())
-            .map(str::to_owned)
-            .collect()
+    let owned = |args: &[&str]| args.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>();
+    let (tool, display) = match stack {
+        Stack::Pytest => (
+            owned(&[python, "-m", "pytest", "--version"]),
+            "pytest --version",
+        ),
+        Stack::Vitest | Stack::Jest => (owned(&["node", "--version"]), "node --version"),
+        Stack::Go => (owned(&["go", "version"]), "go version"),
+        Stack::Cargo => (owned(&["cargo", "--version"]), "cargo --version"),
+    };
+    let suite = match stack {
+        Stack::Pytest => owned(&[python, "-m", "pytest"]),
+        _ => owned(stack.suite()),
     };
     VerificationSpec {
         spec_version: 1,
-        checks: vec![
+        checks: [
             Check::SmokeCliCheck(SmokeCliCheck {
                 check_id: SEED_CHECK.to_owned(),
                 command: CommandSpec {
-                    argv: command(&["-m", "pytest", "--version"]),
+                    argv: tool,
                     cwd: ".".to_owned(),
                     env: Vec::new(),
                     timeout_s: 60,
-                    display: "pytest --version".to_owned(),
+                    display: display.to_owned(),
                 },
                 stdin: None,
                 expect_exit: 0,
@@ -773,8 +1101,8 @@ fn verification(
             }),
             Check::JUnitCheck(JUnitCheck {
                 check_id: FULL_CHECK.to_owned(),
-                runner: PYTEST.to_owned(),
-                argv: command(&["-m", "pytest"]),
+                runner: stack.runner().to_owned(),
+                argv: suite,
                 expect: JunitExpect {
                     tests_min: 1,
                     failed: 0,
@@ -782,7 +1110,10 @@ fn verification(
                 },
                 scope: CheckScope::Full,
             }),
-        ],
+        ]
+        .into_iter()
+        .chain(metrics.into_iter().map(Check::MetricCheck))
+        .collect(),
         seed_check: SEED_CHECK.to_owned(),
         full_test: vec![FULL_CHECK.to_owned()],
         m1_checks: vec![FULL_CHECK.to_owned()],
@@ -808,19 +1139,38 @@ fn verification(
             max_bytes: 4096,
         },
         ratchet: None,
-        hash: "engine-pytest-1".to_owned(),
+        hash: format!("engine-{}-1", stack.runner()),
     }
 }
 
-fn environment(base: &Base<'_>) -> EnvConfig {
+/// `PackageSpec.source` of a package the design brings in (§27.9).
+pub(super) const FROM_DESIGN: &str = "blueprint";
+
+/// A package of a design, as the change the package manager makes for it.
+pub(super) fn added(package: &PackageSpec) -> MissingDependency {
+    MissingDependency {
+        ecosystem: package.ecosystem,
+        name: package.name.clone(),
+        version_spec: package.version_spec.clone(),
+        change: PackageChange::Add,
+        reason: String::new(),
+    }
+}
+
+fn environment(
+    base: &Base<'_>,
+    stack: Stack,
+    packages: Vec<PackageSpec>,
+    mocks: Vec<MockBoundary>,
+) -> EnvConfig {
     EnvConfig {
         env_id: format!("env-{}", base.goal_id),
         toolchains: vec![Toolchain {
-            lang: "python".to_owned(),
+            lang: stack.language().to_owned(),
             version: None,
             manager: "system".to_owned(),
         }],
-        packages: Vec::new(),
+        packages,
         local_env: None,
         metric_docker: None,
         env_policy: EnvPolicy {
@@ -836,9 +1186,9 @@ fn environment(base: &Base<'_>) -> EnvConfig {
             mps: false,
             cuda: false,
         },
-        external_api_mocks: Vec::new(),
+        external_api_mocks: mocks,
         lockfiles: Vec::new(),
-        hash: "engine-python-1".to_owned(),
+        hash: format!("engine-{}-1", stack.language()),
     }
 }
 
@@ -865,6 +1215,8 @@ struct CardDraft {
     size: String,
     context_files: Vec<String>,
     untrusted_inputs: bool,
+    #[serde(default)]
+    proofs: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -895,15 +1247,20 @@ pub(super) fn cards_schema() -> String {
             "size": choice(&["trivial", "small", "standard", "large"]),
             "context_files": list(text()),
             "untrusted_inputs": {"type": "boolean"},
+            "proofs": list(text()),
         }))),
     }))
     .to_string()
 }
 
 /// The cards of a draft, through the same reader as a card file a person writes (§3.1). The
-/// engine writes `done_criteria`: pytest on the card's own test files, one passing test for
-/// each named one.
-pub(super) fn cards(answer: &str) -> Result<Result<Vec<CardSpec>, Vec<IntakeError>>, Malformed> {
+/// engine writes `done_criteria`: the design's runner on the card's own test files, one passing
+/// test for each named one, and the driving proofs of the design the card is to pass by itself.
+pub(super) fn cards(
+    answer: &str,
+    stack: Stack,
+    proofs: &[ProofStep],
+) -> Result<Result<Vec<CardSpec>, Vec<IntakeError>>, Malformed> {
     let draft: CardsDraft = read(answer)?;
     let file: Vec<Value> = draft
         .cards
@@ -923,20 +1280,42 @@ pub(super) fn cards(answer: &str) -> Result<Result<Vec<CardSpec>, Vec<IntakeErro
                 "end_to_end": c.end_to_end,
             });
             if let Some(t) = &c.tests {
-                let mut argv = ["python", "-m", "pytest"].map(str::to_owned).to_vec();
-                argv.extend(pytest_args(t)?);
                 card["acceptance"] =
                     json!({"card": t.card, "paths": t.paths, "test_ids": t.test_ids});
-                card["done_criteria"] = json!([{
-                    "runner": PYTEST,
-                    "argv": argv,
+                let files = match stack {
+                    Stack::Pytest => pytest_args(t)?,
+                    _ => t.paths.clone(),
+                };
+                let mut criteria = vec![json!({
+                    "runner": stack.runner(),
+                    "argv": stack.on_files(&files),
                     "expect": {"tests_min": t.test_ids.len().max(1), "failed": 0, "skipped": 0},
-                }]);
+                })];
+                criteria.extend(c.proofs.iter().map(|id| json!({"proof": id})));
+                card["done_criteria"] = json!(criteria);
             }
             Ok(card)
         })
         .collect::<Result<_, _>>()?;
-    Ok(parse_cards(&json!({"cards": file}).to_string()))
+    let read = parse_cards(&json!({"cards": file}).to_string());
+    Ok(read.and_then(|specs| {
+        let known = |id: &String| proofs.iter().any(|p| p.proof_id == *id);
+        let unknown: Vec<_> = specs
+            .iter()
+            .flat_map(|s| s.proofs.iter().map(move |id| (s, id)))
+            .filter(|(_, id)| !known(id))
+            .map(|(s, id)| IntakeError {
+                code: Code::Ref,
+                slug: Some(s.slug.clone()),
+                why: Why::UnknownProof(id.clone()),
+            })
+            .collect();
+        if unknown.is_empty() {
+            Ok(specs)
+        } else {
+            Err(unknown)
+        }
+    }))
 }
 
 /// The files and folders pytest is given for a card's test paths. Those may also be globs and

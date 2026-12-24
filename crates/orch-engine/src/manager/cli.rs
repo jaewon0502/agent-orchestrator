@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 
+use super::envcache::Project;
 use super::ports::{Facts, Work, WorkResult, Worker, WorkerFailure};
 use super::turn::{Watch, deadline};
 use super::worker_status::{WorkerStatus, parse_worker_status};
@@ -18,6 +19,7 @@ use crate::casefold::casefold;
 use crate::gitops::{
     CanonicalError, CollectOpts, DEFAULT_LOCK_TIMEOUT, LockError, check_attempt_id, glob_text,
 };
+use crate::loopback::Stubs;
 use crate::router::Offering;
 
 /// How long the collector waits for the repository. The next minute brings another turn.
@@ -71,6 +73,8 @@ pub struct Request<'a> {
     pub prompt: &'a str,
     /// Restrictions derived from the card and the original start tree (DN-33).
     pub write_deny: &'a [String],
+    /// The installed packages the worker's own test runs use (§24.2).
+    pub project: &'a Project,
     pub timeout: Duration,
 }
 
@@ -130,6 +134,10 @@ pub trait Adapter {
     /// # Errors
     /// An unavailable route must refuse before starting a process.
     fn workspace(&self, offering: &Offering) -> Result<Workspace, WorkerFailure>;
+    /// The packages the checks installed for the project in `workdir`.
+    fn project(&self, _workdir: &Path) -> Project {
+        Project::default()
+    }
     /// Before a worker's turn: tell `watch` when its CLI was spawned and what it prints,
     /// and let a rule that is hit end the turn (§7.3, §12).
     fn watch(&mut self, _watch: &Arc<Watch>) {}
@@ -267,6 +275,15 @@ impl<A: Adapter> CliWorker<A> {
                 .map_err(|_| Failure::Infra(WorkerFailure::Snapshot))?;
             seed
         };
+        // Without all its packages a worker still can write; the checks have them in any case.
+        // The links that were made stay the manager's (see [`Files::packages`]).
+        let project = self.adapter.project(workdir);
+        let _ = project.attach(workdir);
+        let stubs = Stubs::start(job.mocks, workdir).ok();
+        let project = match &stubs {
+            Some(stubs) => project.with_stubs(stubs),
+            None => project,
+        };
         let minutes = u64::try_from(job.card.spec.timeout_min)
             .ok()
             .filter(|m| *m > 0)
@@ -284,6 +301,7 @@ impl<A: Adapter> CliWorker<A> {
             workdir,
             seed: &seed,
             workspace,
+            packages: project.links(),
             stored: job.start_tree.to_owned(),
             rules: scope::Rules::new(&job),
         };
@@ -296,6 +314,7 @@ impl<A: Adapter> CliWorker<A> {
                     effort: job.effort,
                     prompt: &prompt::render(&job, &reset),
                     write_deny: &denied,
+                    project: &project,
                     timeout,
                 })
             },
@@ -374,6 +393,8 @@ struct Files<'a> {
     workdir: &'a Path,
     seed: &'a str,
     workspace: &'a Workspace,
+    /// Whether `node_modules` is the manager's, and no work of the worker's.
+    packages: bool,
     /// The last tree a snapshot stored, or the start.
     stored: String,
     rules: scope::Rules,
@@ -384,6 +405,11 @@ impl Files<'_> {
     // even on a resume. Missing workspace rules come back from the seed.
     fn read(&self) -> Result<String, Failure> {
         let hide = |path: &OsStr| self.workspace.hidden(path);
+        let packages = |path: &OsStr| {
+            Path::new(path)
+                .components()
+                .any(|part| part.as_os_str() == "node_modules")
+        };
         self.job
             .git
             .collect_tree(
@@ -392,6 +418,7 @@ impl Files<'_> {
                     base_tree: Some(self.job.start_tree),
                     keep_hidden: Some(&hide),
                     hidden_tree: Some(self.seed),
+                    leave_out: self.packages.then_some(&packages),
                     refuse_links_into: &self.workspace.refuse_links_into,
                     ..Default::default()
                 },

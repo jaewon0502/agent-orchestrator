@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 
 use super::{applied::Snapshot, codec, ports::Check};
 use crate::model::{CardKind, CardState, DoneCriterion};
+use crate::stacks::{Stack, Tools};
 use crate::{gitops::Canonical, mergeq::MAIN_REF};
 
 fn digest(s: &str) -> String {
@@ -19,6 +20,8 @@ pub(super) struct Place {
     image: String,
     image_id: String,
     local_policy: Option<String>,
+    /// Where the runners other than pytest come from, for local checks.
+    tools: Option<Tools>,
     pub shadows: Vec<String>,
 }
 
@@ -59,6 +62,7 @@ pub(super) fn place(conn: &Connection, config: &Snapshot, now: f64) -> Option<Pl
             image: image.into(),
             image_id: row.get(3).ok()?,
             local_policy: None,
+            tools: None,
             shadows: serde_json::from_str(&row.get::<_, String>(4).ok()?).ok()?,
         });
     }
@@ -74,6 +78,7 @@ impl Place {
             image: String::new(),
             image_id: runner.identity().into(),
             local_policy: Some(policy.hash.clone()),
+            tools: Some(runner.tools().clone()),
             shadows: runner.shadows().to_vec(),
         }
     }
@@ -97,6 +102,16 @@ impl Place {
             "memory_mb": 2048, "cpus": 2.0, "pids": 512, "timeout_s": 1800.0,
             "workdir": "/work", "junit_dir": "/out", "shadows": digest(&shadows.join("\n"))
         })
+    }
+
+    /// The programs that run `criteria` here, apart from pytest: that one is in `parts`.
+    fn programs<'a>(&self, criteria: impl Iterator<Item = &'a DoneCriterion>) -> Option<Value> {
+        let tools = self.tools.as_ref()?;
+        let found: serde_json::Map<_, _> = criteria
+            .filter_map(|c| Stack::of(&c.runner).filter(|s| *s != Stack::Pytest))
+            .map(|s| (s.runner().to_owned(), json!(tools.identity(s))))
+            .collect();
+        (!found.is_empty()).then_some(Value::Object(found))
     }
 
     // r2places.check_key: red checks of a test card and candidate rechecks
@@ -128,6 +143,9 @@ impl Place {
             "place": self.parts(),
             "rules": CHECK_RULES_VERSION,
         });
+        if let Some(proofs) = job.proofs {
+            inputs["proofs"] = proofs.inputs();
+        }
         // A chore's result is also read before its merge, which knows no undone tree.
         let test = job.card.spec.kind == CardKind::Test;
         if let Some(undone) = job
@@ -153,6 +171,16 @@ impl Place {
             previews.sort_unstable();
             inputs["build_previews"] = json!(previews);
         }
+        if let Some(programs) = self.programs(
+            job.card
+                .spec
+                .done_criteria
+                .iter()
+                .chain(full)
+                .chain(builds.iter().flat_map(|b| &b.spec.done_criteria)),
+        ) {
+            inputs["programs"] = programs;
+        }
         format!("ck1:{}", digest(&dumps(&inputs)))
     }
 }
@@ -164,11 +192,14 @@ fn baseline_key(place: Place, criterion: &Value) -> Option<String> {
 
 /// r2places `_baseline_key`: the stored baseline's config key.
 pub(super) fn full_test_key(place: &Place, c: &DoneCriterion) -> String {
-    let inputs = json!({
+    let mut inputs = json!({
         "full_test": codec::criterion_value(c),
         "place": place.parts(),
         "rules": CHECK_RULES_VERSION,
     });
+    if let Some(programs) = place.programs(std::iter::once(c)) {
+        inputs["programs"] = programs;
+    }
     format!("ck1:{}", digest(&dumps(&inputs)))
 }
 

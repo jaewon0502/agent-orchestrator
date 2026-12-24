@@ -9,23 +9,30 @@ use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write as _};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use orch_contract::ids::{Kind, parse_id};
 use orch_contract::{
-    CommandSpec, DisplayText, MessageKey, MessageRef, MetricValue, Milestone, PlaybookKind,
-    ProofArtifact, ProofBundle, ProofKind, ProofPath, ProofStep, Scalar, TextOrigin,
+    CommandSpec, DisplayText, EnvVar, MessageKey, MessageRef, MetricValue, Milestone, MockBoundary,
+    PlaybookKind, ProofArtifact, ProofBundle, ProofKind, ProofPath, ProofStep, Scalar, TextOrigin,
 };
 use orch_store::{Connection, StoreError, v4};
 
 use crate::clean::strip_controls;
 use crate::diff::valid_relative_path;
+use crate::loopback::Stubs;
+use crate::manager::envcache::{Cache, Project};
 use crate::redact::redact;
+use crate::state::StatePaths;
+
+mod http;
+pub(crate) mod metric;
 
 /// Maximum UTF-8 bytes allowed in `ProofArtifact::excerpt` (`orch-tui` `link::proof`).
 pub const MAX_EXCERPT_BYTES: usize = 4096;
@@ -37,6 +44,30 @@ pub const CLI_PROOF_RERUNS: i64 = 2;
 pub const MAX_CLI_CAPTURE_BYTES: usize = 64 * 1024;
 /// Maximum timeout honored for a single CLI proof command.
 pub const MAX_CLI_TIMEOUT_S: u64 = 300;
+
+/// The most requests one HTTP step makes (§27.8 `SmokeHttpCheck`).
+pub(crate) const PROBES_MAX: usize = 10;
+
+/// The port a person's own run of a server listens on. A proof uses a free one.
+const PORT_TO_TRY: u16 = 8000;
+
+/// The command of `step` for a person, who has no port to choose.
+pub(crate) fn to_try(step: &ProofStep) -> Option<CommandSpec> {
+    let mut run = step.command.clone()?;
+    if step.kind == ProofKind::HttpCheck {
+        run.env.push(EnvVar {
+            name: "PORT".to_owned(),
+            value: PORT_TO_TRY.to_string(),
+        });
+    }
+    Some(run)
+}
+
+/// Where the server of an HTTP step answers when [`to_try`] is run.
+pub(crate) fn address_to_try(step: &ProofStep) -> String {
+    let route = step.route.as_deref().unwrap_or("/");
+    format!("http://127.0.0.1:{PORT_TO_TRY}{route}")
+}
 
 /// Target selector for `ux_query("proof", ...)` (matches `orch-tui` `link::proof::ProofTarget`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -475,6 +506,10 @@ pub struct CliProofRunRequest<'a> {
     pub state_root: &'a Path,
     pub work_dir: &'a Path,
     pub steps: &'a [ProofStep],
+    /// The services the product does not call here (§24.2).
+    pub mocks: &'a [MockBoundary],
+    /// The scores of the metric steps.
+    pub scores: &'a [metric::Score],
     pub now: f64,
 }
 
@@ -517,7 +552,7 @@ pub fn run_cli_proofs(
     if !req.steps.iter().any(|s| s.kind == ProofKind::CliTranscript) {
         return Err(CliProofError::Invalid("no cli_transcript steps to run"));
     }
-    let mut bundle = execute_cli_proofs(req, &AtomicBool::new(false))?;
+    let mut bundle = execute_cli_proofs(req, &|| false)?;
     let issued_ids = store_bundle(conn, &bundle)?;
     for (artifact, id) in bundle.artifacts.iter_mut().zip(issued_ids) {
         artifact.artifact_id = id;
@@ -528,14 +563,14 @@ pub fn run_cli_proofs(
 
 /// The part of [`run_cli_proofs`] that needs no database, for a thread of its own: run the
 /// steps and write their transcripts. The artifacts have no stored id yet. A step this engine
-/// cannot run is in the bundle as not run, which is no pass (§27.8 rule 15). Once `cancel` is
-/// set the commands end, and the bundle says nothing.
+/// cannot run is in the bundle as not run, which is no pass (§27.8 rule 15). Once `stopped`
+/// says so the commands end, and the bundle says nothing.
 ///
 /// # Errors
 /// Returns [`CliProofError`] on invalid inputs or an I/O error.
 pub(crate) fn execute_cli_proofs(
     req: &CliProofRunRequest<'_>,
-    cancel: &AtomicBool,
+    stopped: &dyn Fn() -> bool,
 ) -> Result<ProofBundle, CliProofError> {
     if !valid_id(req.bundle_id)
         || parse_id(req.goal_id, Some(Kind::Goal)).is_err()
@@ -555,20 +590,29 @@ pub(crate) fn execute_cli_proofs(
         if !valid_id(&step.proof_id) {
             return Err(CliProofError::Invalid("invalid proof_id"));
         }
-        if step.kind == ProofKind::CliTranscript && step.command.is_none() {
-            return Err(CliProofError::Invalid(
-                "cli_transcript step missing command",
-            ));
+        if drives(step.kind) && step.command.is_none() {
+            return Err(CliProofError::Invalid("proof step missing command"));
         }
     }
-    let first = run_round(req, cancel)?;
-    let second = run_round(req, cancel)?;
+    let first = run_round(req, stopped)?;
+    let second = run_round(req, stopped)?;
 
     let mut artifacts = Vec::with_capacity(req.steps.len());
     let mut used_filenames = HashSet::new();
     let run_nonce = next_proof_run_nonce();
     for (idx, step) in req.steps.iter().enumerate() {
-        let Some(cmd) = cli_command(step) else {
+        let safe_name = unique_proof_filename(
+            req.bundle_id,
+            run_nonce,
+            &step.proof_id,
+            idx,
+            &mut used_filenames,
+        );
+        if step.kind == ProofKind::Metric {
+            artifacts.extend(metric::prove(req, step, idx, &safe_name, stopped)?);
+            continue;
+        }
+        let Some(cmd) = driven_command(step) else {
             artifacts.push(not_run(req, step, idx));
             continue;
         };
@@ -578,30 +622,16 @@ pub(crate) fn execute_cli_proofs(
         let last = if !run2.passed { run2 } else { run1 };
         let status = if passed { "pass" } else { "fail" }.to_owned();
 
-        let safe_name = unique_proof_filename(
-            req.bundle_id,
-            run_nonce,
-            &step.proof_id,
-            idx,
-            &mut used_filenames,
-        );
         let rel_file = format!("proofs/{}/{safe_name}.txt", req.goal_id);
         let cleaned_transcript = format_cleaned_transcript(last);
         write_safe_proof_file(req.state_root, req.goal_id, &safe_name, &cleaned_transcript)?;
 
-        let excerpt_text = build_cli_excerpt(&cleaned_transcript, last.exit_code);
-        let mut title_args = BTreeMap::new();
-        title_args.insert("exit".to_owned(), Scalar::Int(last.exit_code));
-        let mut title_text_args = BTreeMap::new();
+        let excerpt_text = build_excerpt(&cleaned_transcript);
         let display = if cmd.display.trim().is_empty() {
             crate::pasted::join(&cmd.argv)
         } else {
             cmd.display.clone()
         };
-        title_text_args.insert(
-            "step".to_owned(),
-            bounded_display_text(&display, TextOrigin::Model, 240, false),
-        );
 
         let mut how_args = BTreeMap::new();
         how_args.insert("runs".to_owned(), Scalar::Int(CLI_PROOF_RERUNS));
@@ -610,12 +640,8 @@ pub(crate) fn execute_cli_proofs(
         artifacts.push(ProofArtifact {
             artifact_id: format!("pa-tmp-{}", idx + 1),
             proof_id: Some(step.proof_id.clone()),
-            kind: ProofKind::CliTranscript,
-            title: MessageRef {
-                key: MessageKey::ProofTitleCliTranscript,
-                args: title_args,
-                text_args: title_text_args,
-            },
+            kind: step.kind,
+            title: title(last, &display),
             path: Some(step.path),
             status,
             required: step.required,
@@ -655,10 +681,41 @@ pub(crate) fn execute_cli_proofs(
     })
 }
 
-fn cli_command(step: &ProofStep) -> Option<&CommandSpec> {
-    step.command
-        .as_ref()
-        .filter(|_| step.kind == ProofKind::CliTranscript)
+fn title(run: &CliExecution, display: &str) -> MessageRef {
+    let shown = |text: &str| bounded_display_text(text, TextOrigin::Model, 240, false);
+    let mut args = BTreeMap::new();
+    let mut text_args = BTreeMap::from([("step".to_owned(), shown(display))]);
+    let key = match &run.http {
+        None => {
+            args.insert("exit".to_owned(), Scalar::Int(run.exit_code));
+            MessageKey::ProofTitleCliTranscript
+        }
+        Some(asked) => {
+            args.insert("method".to_owned(), Scalar::Str(asked.method.clone()));
+            text_args.insert("route".to_owned(), shown(&asked.route));
+            match asked.status {
+                Some(status) => {
+                    args.insert("status".to_owned(), Scalar::Int(status));
+                    MessageKey::ProofTitleHttpCheck
+                }
+                None => MessageKey::ProofTitleHttpNoResponse,
+            }
+        }
+    };
+    MessageRef {
+        key,
+        args,
+        text_args,
+    }
+}
+
+/// The kinds this engine can run.
+const fn drives(kind: ProofKind) -> bool {
+    matches!(kind, ProofKind::CliTranscript | ProofKind::HttpCheck)
+}
+
+fn driven_command(step: &ProofStep) -> Option<&CommandSpec> {
+    step.command.as_ref().filter(|_| drives(step.kind))
 }
 
 /// Run every CLI step once, in order, in a fresh copy of the tree with a HOME and TMPDIR of
@@ -666,26 +723,31 @@ fn cli_command(step: &ProofStep) -> Option<&CommandSpec> {
 /// two rounds that differ mean the product does. A step that is not run has an empty result.
 fn run_round(
     req: &CliProofRunRequest<'_>,
-    cancel: &AtomicBool,
+    stopped: &dyn Fn() -> bool,
 ) -> Result<Vec<CliExecution>, CliProofError> {
     let scratch = tempfile::Builder::new()
         .prefix("orch-proof-run-")
         .tempdir()?;
-    let round = Round {
-        tree: scratch.path().join("tree"),
-        home: scratch.path().join("home"),
-        tmp: scratch.path().join("tmp"),
-    };
-    copy_tree(req.work_dir, &round.tree)?;
-    fs::create_dir(&round.home)?;
-    fs::create_dir(&round.tmp)?;
+    let stubs = Stubs::start(req.mocks, req.work_dir)?;
+    let round = Round::new(req, scratch.path(), &stubs)?;
     Ok(req
         .steps
         .iter()
         .map(|step| {
-            cli_command(step).map_or_else(CliExecution::default, |cmd| {
-                run_one_cli_step(&round, cmd, step.stdin.as_deref(), &step.expect, cancel)
-            })
+            let Some(cmd) = driven_command(step) else {
+                return CliExecution::default();
+            };
+            if step.kind == ProofKind::HttpCheck {
+                return http::run(&round, step, cmd, stopped);
+            }
+            run_one_cli_step(
+                &round,
+                cmd,
+                step.stdin.as_deref(),
+                &step.expect,
+                MAX_CLI_TIMEOUT_S,
+                stopped,
+            )
         })
         .collect())
 }
@@ -773,6 +835,8 @@ struct CliExecution {
     stderr: String,
     timed_out: bool,
     passed: bool,
+    /// The request an HTTP step is shown by.
+    http: Option<http::Asked>,
 }
 
 /// The folders one round of the steps runs in.
@@ -780,59 +844,52 @@ struct Round {
     tree: PathBuf,
     home: PathBuf,
     tmp: PathBuf,
+    /// The packages the checks of this tree installed.
+    project: Project,
 }
 
-fn run_one_cli_step(
-    round: &Round,
-    cmd: &CommandSpec,
-    stdin_text: Option<&str>,
-    expect: &orch_contract::ProofExpect,
-    cancel: &AtomicBool,
-) -> CliExecution {
-    let Some(program) = cmd.argv.first().filter(|p| !p.trim().is_empty()) else {
-        return CliExecution {
-            exit_code: -1,
-            stdout: String::new(),
-            stderr: "empty command argv".to_owned(),
-            timed_out: false,
-            passed: false,
+impl Round {
+    /// A copy of the tree of `req` in the empty folder `scratch`.
+    fn new(req: &CliProofRunRequest<'_>, scratch: &Path, stubs: &Stubs) -> std::io::Result<Self> {
+        let round = Self {
+            tree: scratch.join("tree"),
+            home: scratch.join("home"),
+            tmp: scratch.join("tmp"),
+            project: Cache::of(&StatePaths::new(req.state_root))
+                .project(req.work_dir)
+                .with_stubs(stubs),
         };
+        copy_tree(req.work_dir, &round.tree)?;
+        round.project.attach(&round.tree)?;
+        fs::create_dir(&round.home)?;
+        fs::create_dir(&round.tmp)?;
+        Ok(round)
+    }
+}
+
+/// A command of the design, ready to start in the tree of the round. It leads a process group
+/// of its own, which [`end`] ends.
+fn command(round: &Round, cmd: &CommandSpec) -> Result<Command, String> {
+    let Some(program) = cmd.argv.first().filter(|p| !p.trim().is_empty()) else {
+        return Err("empty command argv".to_owned());
     };
     if cmd.argv.iter().any(|a| a.contains('\0')) {
-        return CliExecution {
-            exit_code: -1,
-            stdout: String::new(),
-            stderr: "invalid NUL in command argv".to_owned(),
-            timed_out: false,
-            passed: false,
-        };
+        return Err("invalid NUL in command argv".to_owned());
     }
     let Some(cwd) = resolve_proof_cwd(&round.tree, &cmd.cwd) else {
-        return CliExecution {
-            exit_code: -1,
-            stdout: String::new(),
-            stderr: "invalid proof cwd".to_owned(),
-            timed_out: false,
-            passed: false,
-        };
+        return Err("invalid proof cwd".to_owned());
     };
-
     let path_env = std::env::var_os("PATH").unwrap_or_else(|| OsString::from("/usr/bin:/bin"));
-    let mut proc = Command::new(program);
+    let mut proc = Command::new(round.project.program(program));
     proc.args(&cmd.argv[1..])
         .current_dir(&cwd)
+        .process_group(0)
         .env_clear()
-        .env("PATH", path_env)
         .env("HOME", &round.home)
         .env("TMPDIR", &round.tmp)
         .env("LC_ALL", "C")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .stdin(if stdin_text.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        });
+        .envs(crate::stacks::toolchain_env())
+        .envs(round.project.vars(&path_env));
     for env_var in &cmd.env {
         if !env_var.name.is_empty()
             && !env_var.name.contains('=')
@@ -842,21 +899,61 @@ fn run_one_cli_step(
             proc.env(&env_var.name, &env_var.value);
         }
     }
+    Ok(proc)
+}
+
+/// End a command and all it started: `go run` and `npm start` are not the product themselves.
+fn end(child: &mut Child) {
+    if let Ok(group) = libc::pid_t::try_from(child.id()) {
+        // SAFETY: the child was started with process_group(0) and is not waited for yet, or was
+        // reaped while members of its group are left, so the id is not another group's.
+        unsafe {
+            libc::killpg(group, libc::SIGKILL);
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// `longest` is the most seconds the command may ask for.
+fn run_one_cli_step(
+    round: &Round,
+    cmd: &CommandSpec,
+    stdin_text: Option<&str>,
+    expect: &orch_contract::ProofExpect,
+    longest: u64,
+    stopped: &dyn Fn() -> bool,
+) -> CliExecution {
+    let mut proc = match command(round, cmd) {
+        Ok(proc) => proc,
+        Err(why) => {
+            return CliExecution {
+                exit_code: -1,
+                stderr: why,
+                ..CliExecution::default()
+            };
+        }
+    };
+    proc.stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .stdin(if stdin_text.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        });
 
     let mut child = match proc.spawn() {
         Ok(c) => c,
         Err(err) => {
             return CliExecution {
                 exit_code: -1,
-                stdout: String::new(),
                 stderr: format!("spawn failed: {err}"),
-                timed_out: false,
-                passed: false,
+                ..CliExecution::default()
             };
         }
     };
 
-    let timeout = Duration::from_secs(cmd.timeout_s.clamp(1, MAX_CLI_TIMEOUT_S));
+    let timeout = Duration::from_secs(cmd.timeout_s.clamp(1, longest));
     let deadline = Instant::now() + timeout;
 
     if let Some(input) = stdin_text.map(str::to_owned)
@@ -895,10 +992,10 @@ fn run_one_cli_step(
         match child.try_wait() {
             Ok(Some(st)) => break Some(st),
             Ok(None) => {
-                if Instant::now() >= deadline || cancel.load(Ordering::Relaxed) {
+                if Instant::now() >= deadline || stopped() {
                     timed_out = true;
-                    let _ = child.kill();
-                    break child.wait().ok();
+                    end(&mut child);
+                    break None;
                 }
                 thread::sleep(Duration::from_millis(10));
             }
@@ -931,6 +1028,7 @@ fn run_one_cli_step(
         stderr,
         timed_out,
         passed,
+        http: None,
     }
 }
 
@@ -1035,18 +1133,21 @@ fn format_cleaned_transcript(exec: &CliExecution) -> String {
     if exec.timed_out {
         body.push_str("[timeout]\n");
     }
-    body.push_str(&format!("[exit {}]\n", exec.exit_code));
+    if exec.http.is_none() {
+        body.push_str(&format!("[exit {}]\n", exec.exit_code));
+    }
     body
 }
 
-fn build_cli_excerpt(transcript: &str, exit_code: i64) -> String {
+/// The first lines of a transcript and its last one, which says how a command ended.
+fn build_excerpt(transcript: &str) -> String {
     let lines: Vec<&str> = transcript.lines().collect();
     if lines.len() <= 8 {
         return transcript.trim_end_matches('\n').to_owned();
     }
     let mut excerpt = lines[..6].join("\n");
     excerpt.push_str("\n...\n");
-    excerpt.push_str(&format!("[exit {exit_code}]"));
+    excerpt.push_str(lines[lines.len() - 1]);
     excerpt
 }
 
@@ -1699,6 +1800,8 @@ mod tests {
                 state_root: &state_root,
                 work_dir: &work_dir,
                 steps: &steps,
+                mocks: &[],
+                scores: &[],
                 now: 500.0,
             },
         )
@@ -1772,6 +1875,8 @@ mod tests {
                 state_root: &state_root,
                 work_dir: &work_dir,
                 steps: &flaky_steps,
+                mocks: &[],
+                scores: &[],
                 now: 501.0,
             },
         )
@@ -1838,9 +1943,11 @@ mod tests {
                 state_root: &tmp.path().join("state"),
                 work_dir: &work_dir,
                 steps: &steps,
+                mocks: &[],
+                scores: &[],
                 now: 500.0,
             },
-            &AtomicBool::new(false),
+            &|| false,
         )
         .unwrap();
         assert!(bundle_gate_passed(&bundle), "{:?}", bundle.artifacts);
@@ -1899,6 +2006,8 @@ mod tests {
                 state_root: &state_root,
                 work_dir: &work_dir,
                 steps: &make_step("FIRST_OUTPUT"),
+                mocks: &[],
+                scores: &[],
                 now: 100.0,
             },
         )
@@ -1915,6 +2024,8 @@ mod tests {
                 state_root: &state_root,
                 work_dir: &work_dir,
                 steps: &make_step("SECOND_OUTPUT"),
+                mocks: &[],
+                scores: &[],
                 now: 200.0,
             },
         )
@@ -1945,6 +2056,7 @@ mod tests {
             tree: work_dir.clone(),
             home: tmp.path().to_path_buf(),
             tmp: tmp.path().to_path_buf(),
+            project: Project::default(),
         };
 
         // 1. Large stdin (>256 KiB) sent to a command that ignores stdin must time out promptly.
@@ -1970,7 +2082,8 @@ mod tests {
             &cmd_ignore,
             Some(&big_stdin),
             &expect,
-            &AtomicBool::new(false),
+            MAX_CLI_TIMEOUT_S,
+            &|| false,
         );
         assert!(exec.timed_out);
         assert!(!exec.passed);
@@ -2002,7 +2115,14 @@ mod tests {
             limits: None,
         };
         let started2 = Instant::now();
-        let exec2 = run_one_cli_step(&round, &cmd_bg, None, &expect_bg, &AtomicBool::new(false));
+        let exec2 = run_one_cli_step(
+            &round,
+            &cmd_bg,
+            None,
+            &expect_bg,
+            MAX_CLI_TIMEOUT_S,
+            &|| false,
+        );
         assert!(!exec2.timed_out);
         assert!(
             exec2.passed,
@@ -2068,6 +2188,8 @@ mod tests {
                 state_root: &state_root,
                 work_dir: &work_dir,
                 steps: &steps_bg,
+                mocks: &[],
+                scores: &[],
                 now: 300.0,
             },
         )

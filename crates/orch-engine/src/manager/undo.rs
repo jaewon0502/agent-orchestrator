@@ -37,19 +37,23 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use orch_contract::ids::{Kind, parse_canonical_id};
-use orch_contract::{Check, CheckScope, CommandSpec, EnvVar, VerificationSpec};
+use orch_contract::{Check, CheckScope, CommandSpec, EnvVar, MockBoundary, VerificationSpec};
 use orch_store::v4::{self, NewLanding, NewRevertMerge};
 use orch_store::work::issue_id;
 use orch_store::write::{IdKind, kv_set};
 use orch_store::{Connection, StoreError, read};
 use serde::{Deserialize, Serialize};
 
-use super::landing;
+use super::envcache::{Cache, Project};
+use super::{landing, local};
 use crate::criteria::{self, DoneCriterion};
 use crate::gitops::{CommitIdentity, TRANSPORT_ENV};
 use crate::junit::{self, MAX_JUNIT_BYTES, PYTEST};
+use crate::loopback::Stubs;
 use crate::phase0::folder::{self, FolderGuard};
 use crate::phase0::seed;
+use crate::stacks::{Stack, toolchain_env};
+use crate::state::StatePaths;
 use crate::uxview::briefing::refresh_landing;
 
 const PENDING_GOAL_UNDO_KV_PREFIX: &str = "undo_goal_pending:";
@@ -184,6 +188,10 @@ enum UndoCheckKind {
 #[derive(Clone, Debug)]
 pub struct ConfiguredUndoChecks {
     checks: Vec<UndoCheckItem>,
+    /// Where the packages of the repository are; none for a database in memory.
+    cache: Option<Cache>,
+    /// The services the checks do not call.
+    mocks: Vec<MockBoundary>,
 }
 
 impl ConfiguredUndoChecks {
@@ -225,8 +233,16 @@ impl ConfiguredUndoChecks {
         if selected.is_empty() {
             return Ok(Some(FULL_TEST.to_owned()));
         }
+        let project = self.cache.as_ref().map(|c| c.project(worktree));
+        let Ok(stubs) = Stubs::start(&self.mocks, worktree) else {
+            return Ok(Some(selected[0].check_id.clone()));
+        };
+        let project = project.unwrap_or_default().with_stubs(&stubs);
+        if project.attach(worktree).is_err() {
+            return Ok(Some(selected[0].check_id.clone()));
+        }
         for item in selected {
-            if !run_undo_check_item(worktree, item, cancel)? {
+            if !run_undo_check_item(worktree, &project, item, cancel)? {
                 return Ok(Some(item.check_id.clone()));
             }
         }
@@ -335,15 +351,8 @@ pub fn load_configured_undo_checks(
                             kind: UndoCheckKind::Unsupported,
                         });
                     }
-                    Check::MetricCheck(m) => {
-                        seen_ids.insert(m.check_id.clone());
-                        let is_full_only = full_ids.contains(m.check_id.as_str());
-                        checks.push(UndoCheckItem {
-                            check_id: m.check_id,
-                            is_full_only,
-                            kind: UndoCheckKind::Unsupported,
-                        });
-                    }
+                    // A lower score is what undoing an improvement means, and no fault.
+                    Check::MetricCheck(_) => {}
                     _ => {
                         checks.push(UndoCheckItem {
                             check_id: "unknown".to_owned(),
@@ -398,7 +407,12 @@ pub fn load_configured_undo_checks(
     if checks.is_empty() {
         Ok(None)
     } else {
-        Ok(Some(ConfiguredUndoChecks { checks }))
+        let root = conn.path().and_then(|db| Path::new(db).parent());
+        Ok(Some(ConfiguredUndoChecks {
+            checks,
+            cache: root.map(|root| Cache::of(&StatePaths::new(root))),
+            mocks: crate::loopback::mocks(conn, repo_id)?,
+        }))
     }
 }
 
@@ -530,6 +544,7 @@ struct UndoCommandOutput {
 
 fn run_undo_check_command(
     worktree: &Path,
+    project: &Project,
     command: &CommandSpec,
     stdin: Option<&str>,
     cancel: &AtomicBool,
@@ -543,13 +558,14 @@ fn run_undo_check_command(
     }
     let dir = safe_worktree_subdir(worktree, &command.cwd)?;
     let path_env = std::env::var_os("PATH").unwrap_or_else(|| OsString::from("/usr/bin:/bin"));
-    let mut process = Command::new(prog);
+    let mut process = Command::new(project.program(prog));
     process
         .args(args)
         .current_dir(&dir)
         .env_clear()
-        .env("PATH", path_env)
         .env("LC_ALL", "C")
+        .envs(toolchain_env())
+        .envs(project.vars(&path_env))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     if stdin.is_some() {
@@ -694,10 +710,19 @@ fn read_junit_report_file(path: &Path) -> Option<Vec<u8>> {
 
 fn run_undo_junit_check(
     worktree: &Path,
+    project: &Project,
     criterion: &DoneCriterion,
     display: &str,
     cancel: &AtomicBool,
 ) -> bool {
+    if Stack::of(&criterion.runner).is_some_and(|s| s != Stack::Pytest) {
+        let run = local::run_in_worktree(worktree, project, criterion, &|| {
+            cancel.load(Ordering::Relaxed)
+        });
+        return run.is_ok_and(|run| {
+            criteria::evaluate(criterion, Some(&run.report), &[], Some(run.exit.into())).passed
+        });
+    }
     let Ok(junit_dir) = create_junit_temp_dir() else {
         return false;
     };
@@ -721,7 +746,7 @@ fn run_undo_junit_check(
         timeout_s: 300,
         display: display.to_owned(),
     };
-    let Some(out) = run_undo_check_command(worktree, &command, None, cancel) else {
+    let Some(out) = run_undo_check_command(worktree, project, &command, None, cancel) else {
         return false;
     };
     let Some(bytes) = read_junit_report_file(Path::new(&plan.junit_path)) else {
@@ -753,6 +778,7 @@ fn run_undo_junit_check(
 /// run fails, and so does one that `cancel` ended.
 pub(super) fn run_seed_check(
     worktree: &Path,
+    project: &Project,
     spec: &VerificationSpec,
     cancel: &AtomicBool,
 ) -> (bool, Vec<String>) {
@@ -761,7 +787,8 @@ pub(super) fn run_seed_check(
         _ => None,
     });
     let ran = smoke.and_then(|s| {
-        let out = run_undo_check_command(worktree, &s.command, s.stdin.as_deref(), cancel)?;
+        let stdin = s.stdin.as_deref();
+        let out = run_undo_check_command(worktree, project, &s.command, stdin, cancel)?;
         Some((s, out))
     });
     let Some((s, out)) = ran else {
@@ -807,13 +834,14 @@ fn smoke_passed(
 
 fn run_undo_check_item(
     worktree: &Path,
+    project: &Project,
     item: &UndoCheckItem,
     cancel: &AtomicBool,
 ) -> Result<bool, UndoError> {
     match &item.kind {
-        UndoCheckKind::JUnit { criterion, display } => {
-            Ok(run_undo_junit_check(worktree, criterion, display, cancel))
-        }
+        UndoCheckKind::JUnit { criterion, display } => Ok(run_undo_junit_check(
+            worktree, project, criterion, display, cancel,
+        )),
         UndoCheckKind::SmokeCli {
             command,
             stdin,
@@ -821,13 +849,14 @@ fn run_undo_check_item(
             stdout_contains,
             stdout_json_keys,
         } => {
-            let out = run_undo_check_command(worktree, command, stdin.as_deref(), cancel);
+            let stdin = stdin.as_deref();
+            let out = run_undo_check_command(worktree, project, command, stdin, cancel);
             Ok(out.is_some_and(|out| {
                 smoke_passed(&out, *expect_exit, stdout_contains, stdout_json_keys)
             }))
         }
         UndoCheckKind::Guardrail { command } => {
-            let Some(out) = run_undo_check_command(worktree, command, None, cancel) else {
+            let Some(out) = run_undo_check_command(worktree, project, command, None, cancel) else {
                 return Ok(false);
             };
             Ok(out.exit_code == 0)
@@ -4686,7 +4715,13 @@ pub(super) mod tests {
             },
         };
         let started = Instant::now();
-        let passed = run_undo_check_item(dir.path(), &item, &AtomicBool::new(false)).unwrap();
+        let passed = run_undo_check_item(
+            dir.path(),
+            &Project::default(),
+            &item,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
         assert!(!passed);
         assert!(
             started.elapsed() < Duration::from_secs(5),
@@ -4751,7 +4786,15 @@ pub(super) mod tests {
                 stdout_json_keys: Vec::new(),
             },
         };
-        assert!(run_undo_check_item(dir.path(), &item, &AtomicBool::new(false)).unwrap());
+        assert!(
+            run_undo_check_item(
+                dir.path(),
+                &Project::default(),
+                &item,
+                &AtomicBool::new(false)
+            )
+            .unwrap()
+        );
     }
 
     #[cfg(unix)]

@@ -2,7 +2,7 @@
 //! done when its cards are merged and its required proofs pass on `main`. Until then the goal
 //! has no M1 preview and no completion briefing, and a person gets the `proof_failed` row.
 
-use orch_contract::{Milestone, ProofBundle, ProofStep};
+use orch_contract::{Blueprint, Milestone, ProofBundle, ProofStep};
 use orch_store::write::kv_set;
 use orch_store::{Connection, StoreError, Transaction, read};
 use serde_json::json;
@@ -23,16 +23,21 @@ pub(crate) fn running_goals(conn: &Connection, repo: &str) -> Result<Vec<String>
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
+/// The goal's design, when it has one.
+pub(crate) fn design(conn: &Connection, goal_id: &str) -> Result<Option<Blueprint>, StoreError> {
+    load_blueprint(conn, goal_id, None).map_err(|e| match e {
+        BlueprintError::Store(e) => e,
+        BlueprintError::Invalid(m) => StoreError::Invalid(m),
+    })
+}
+
 /// The proof steps of each milestone of the goal's design that has any.
 pub(crate) fn steps(
     conn: &Connection,
     goal_id: &str,
 ) -> Result<Vec<(Milestone, Vec<ProofStep>)>, StoreError> {
-    let bp = match load_blueprint(conn, goal_id, None) {
-        Ok(Some(bp)) => bp,
-        Ok(None) => return Ok(Vec::new()),
-        Err(BlueprintError::Store(e)) => return Err(e),
-        Err(BlueprintError::Invalid(m)) => return Err(StoreError::Invalid(m)),
+    let Some(bp) = design(conn, goal_id)? else {
+        return Ok(Vec::new());
     };
     let proofs = &bp.contracts.verification.proofs;
     Ok(bp

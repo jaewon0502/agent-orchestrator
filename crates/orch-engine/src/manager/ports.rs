@@ -17,6 +17,8 @@ pub struct Work<'a> {
     pub cards: &'a [Card],
     pub goal_prompt: &'a str,
     pub full_test: Option<&'a crate::model::DoneCriterion>,
+    /// The services with a stand-in, for the tests a worker runs itself (§24.2).
+    pub mocks: &'a [orch_contract::MockBoundary],
     pub handoff: Option<&'a serde_json::Value>,
     /// A test card that starts after a build of its goal merged.
     pub test_after_build: bool,
@@ -262,6 +264,8 @@ pub struct Check<'a> {
     pub acceptance_paths: &'a [String],
     pub test_ids: &'a [String],
     pub required_test_ids: &'a [String],
+    /// The driving proofs the card names, to be shown on `tree` once its tests pass.
+    pub proofs: Option<&'a super::proofs::CardProofs>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

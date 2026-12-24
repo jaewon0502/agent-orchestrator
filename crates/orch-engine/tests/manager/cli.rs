@@ -11,8 +11,11 @@ use std::time::{Duration, Instant};
 
 use orch_engine::gitops::WIP_PREFIX;
 use orch_engine::manager::cli::{Adapter, CliWorker, Failure, Request, Response, Usage, Workspace};
+use orch_engine::manager::envcache::{Base, Cache, Project, Recipe};
 use orch_engine::manager::turn::Watch;
 use orch_engine::model::Size;
+use orch_engine::stacks::{Stack, Tools};
+use orch_engine::state::StatePaths;
 use orch_harness::{Event, EventBody, ToolUse};
 use serde_json::{Value, json};
 
@@ -308,6 +311,95 @@ impl Adapter for Answer {
             files_read: Default::default(),
         })
     }
+}
+
+/// Works in a copy that got the packages of `project`.
+struct Linked {
+    project: Project,
+    answer: Answer,
+}
+
+impl Adapter for Linked {
+    fn workspace(&self, offering: &Offering) -> Result<Workspace, WorkerFailure> {
+        self.answer.workspace(offering)
+    }
+    fn project(&self, _: &Path) -> Project {
+        self.project.clone()
+    }
+    fn invoke(&mut self, req: Request<'_>) -> Result<Response, Failure> {
+        assert!(req.workdir.join("node_modules/a/index.js").is_file());
+        self.answer.invoke(req)
+    }
+}
+
+/// The second `node_modules` cannot be made: something that is no folder has its name.
+#[test]
+fn packages_that_could_be_linked_only_in_part_are_no_work_of_the_worker() {
+    let mut f = fixture("");
+    let files = f._dir.path().join("base");
+    for (name, text) in [
+        ("package.json", "{}"),
+        ("package-lock.json", "{}"),
+        ("web/package.json", "{}"),
+    ] {
+        fs::create_dir_all(files.join(name).parent().unwrap()).unwrap();
+        fs::write(files.join(name), text).unwrap();
+    }
+    std::os::unix::fs::symlink("gone", files.join("web/node_modules")).unwrap();
+    f.base = f.git.collect_tree(&files, &Default::default()).unwrap();
+    f.git.set_ref(MAIN, &f.next_commit(&f.base)).unwrap();
+
+    let bin = tempfile::tempdir().unwrap();
+    for (name, script) in [
+        ("node", "echo v24.0.0"),
+        (
+            "npm",
+            "[ \"$1\" = --version ] && { echo 10.0.0; exit 0; }\n\
+             mkdir -p node_modules/a web/node_modules/b\necho a > node_modules/a/index.js",
+        ),
+    ] {
+        // Through a shell: a program this process has open for writing cannot be run.
+        let done = Command::new("sh")
+            .args([
+                "-c",
+                "printf '#!/bin/sh\\n%s\\n' \"$1\" > \"$2\" && chmod 755 \"$2\"",
+            ])
+            .args(["sh", script])
+            .arg(bin.path().join(name))
+            .status();
+        assert!(done.unwrap().success());
+    }
+    let base = Base {
+        python: Path::new("/nowhere/python"),
+        identity: "one",
+        tools: &Tools::new(bin.path().into()),
+    };
+    let state = StatePaths::new(f._dir.path().join("state"));
+    let recipe = Recipe::read(Stack::Vitest, &files).unwrap();
+    let made = Cache::of(&state)
+        .get(&recipe, &files, base, &|| false)
+        .unwrap();
+    let project = Project::from(Some(made));
+    assert!(project.links());
+
+    f.checker.results.push_back(CheckResult::Pass);
+    let mut worker = CliWorker {
+        worktrees: f._dir.path().to_owned(),
+        adapter: Linked {
+            project,
+            answer: Answer {
+                change: Some("work".into()),
+                message: String::new(),
+            },
+        },
+    };
+    tick(&mut f, &mut worker);
+    let tree = f.recovered_attempt().result_tree.expect("the work");
+    let mut want = f.git.ls_tree(&f.base).unwrap();
+    let mut got = f.git.ls_tree(&tree).unwrap();
+    assert!(got.remove(OsStr::new("notes.txt")).is_some());
+    want.remove(OsStr::new("notes.txt"));
+    assert_eq!(got, want);
 }
 
 #[test]

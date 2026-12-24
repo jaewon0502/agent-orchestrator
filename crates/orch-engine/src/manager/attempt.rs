@@ -21,6 +21,7 @@ use super::engine::{
 use super::holds::{hold, strike};
 use super::judging::single::{self, Judged};
 use super::ports::{Check, CheckResult, Facts, Work, WorkResult, WorkerFailure};
+use super::proofs::CardProofs;
 use super::snapshot::restart_seed;
 use super::stopped::KILLED;
 use super::{integrity, rules};
@@ -319,8 +320,7 @@ impl Engine<'_> {
                 acceptance::build_start_tree(self.git, &base, &pins, None)?
             };
             let seed = read::kv_get(self.conn, &key(c, "resume_seed"))?
-                .filter(|v| v["start_tree"] == start)
-                .and_then(|v| self.git.tree_of(v["tree"].as_str()?).ok());
+                .and_then(|seed| super::seed::tree(self.git, &seed, &start));
             (base, start, seed)
         };
         let problems = intake::base_tree_problems(&c.spec, &tree_paths(self.git, &start)?);
@@ -411,6 +411,7 @@ impl Engine<'_> {
             index,
             goal_prompt: super::planning::goal_brief(self.conn, &goal)?,
             full_test,
+            mocks: crate::loopback::mocks(self.conn, self.repo)?,
             handoff,
             test_after_build,
             on_base,
@@ -539,6 +540,7 @@ impl Engine<'_> {
         let mut status = None;
         let mut claims = Value::Null;
         let mut blocked = None;
+        let mut package = None;
         let mut failed = None;
         let anchored = matches!(result, WorkResult::Collected(_));
         let tree = match result {
@@ -578,6 +580,7 @@ impl Engine<'_> {
                     status = Some(report.status);
                     claims = report.claims;
                     blocked = report.blocked_reason;
+                    package = report.missing_dependency;
                 }
                 if turn.tree.is_none() && blocked.is_none() {
                     if turn.refused {
@@ -649,6 +652,7 @@ impl Engine<'_> {
             result_tree: tree,
             changed,
             claims,
+            package,
             at: now,
         };
         // DN-15: the mark must survive a rollback of the second transaction.
@@ -802,6 +806,13 @@ impl Engine<'_> {
         } else {
             None
         };
+        let proofs = match local {
+            Some(checks) => {
+                let from = (tree, a.base_sha.as_str());
+                CardProofs::of(self.conn, self.git, checks.paths, c, from, now)?
+            }
+            None => None,
+        };
         let job = Check {
             git: self.git,
             card: c,
@@ -816,6 +827,7 @@ impl Engine<'_> {
             acceptance_paths: &paths,
             test_ids: &ids,
             required_test_ids: &required,
+            proofs: proofs.as_ref(),
         };
         let (result, evidence) = if let Some(checks) = local {
             let Some(place) = checks.place.as_ref() else {
@@ -843,6 +855,9 @@ impl Engine<'_> {
                     .is_some_and(|policy| !super::runtime::policy_current(self.conn, policy))
             {
                 return Ok(());
+            }
+            if let Some(proofs) = &proofs {
+                proofs.store(self.conn)?;
             }
             match outcome {
                 Ok(None) | Err(Error::Pin(acceptance::PinError::Lock(LockError::Busy(_)))) => {
@@ -943,6 +958,12 @@ impl Engine<'_> {
         } else {
             None
         };
+        let tree = a
+            .result_tree
+            .as_deref()
+            .ok_or(Error::Invalid("missing result tree"))?;
+        let from = (tree, a.base_sha.as_str());
+        let proofs = CardProofs::of(self.conn, self.git, checks.paths, c, from, self.now())?;
         let job = Check {
             git: self.git,
             card: c,
@@ -952,14 +973,12 @@ impl Engine<'_> {
             on_base: super::planning::on_base(self.conn, c)?,
             pin: pins.as_ref().map(|(_, own)| own),
             from_tree: &a.start_tree,
-            tree: a
-                .result_tree
-                .as_deref()
-                .ok_or(Error::Invalid("missing result tree"))?,
+            tree,
             recheck: false,
             acceptance_paths: &paths,
             test_ids: &ids,
             required_test_ids: test_ids(c),
+            proofs: proofs.as_ref(),
         };
         let key = place.check_key(
             &job,
@@ -1124,6 +1143,9 @@ impl Engine<'_> {
                         Some(&facts),
                         now,
                     );
+                }
+                if mark.waits_for_package(tx, c, &a.id, now)? {
+                    return Ok(());
                 }
                 return hold(
                     tx,

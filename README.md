@@ -89,7 +89,7 @@ flowchart LR
     A["목표 · 설계안 · 카드<br/>(역질문과 계획)"] --> B["수락 테스트 고정<br/>(refs/orch/acceptance)"]
     B --> C["작업자 구현<br/>(claude / agy / codex)"]
     C --> D["비실행 검사<br/>(경로 · 정적 · 보호파일)"]
-    D --> E["결정적 검사<br/>(이 컴퓨터에서 pytest)"]
+    D --> E["결정적 검사<br/>(이 컴퓨터에서 저장소의 시험 도구)"]
     E --> F["다른 모델의 블라인드 판정<br/>(읽기만)"]
     F --> G["직렬 병합 큐<br/>(merge-tree + CAS)"]
     G --> H[("정본 main")] --> I["완료 브리핑<br/>(반영 · 되돌리기)"]
@@ -207,7 +207,9 @@ cargo build --release --locked -p orch   # target/release/orch
 <summary>현재 기술적 한계와 미측정 항목 자세히 보기</summary>
 
 - **실제 CLI로 완주한 적 없음**: 끝까지 이어지는 시험은 모두 가짜 CLI로 했습니다. Python 판의 어댑터는 유료 적합성 시험을 통과했지만([USAGE.md](USAGE.md) 7절), Rust 판을 실제 CLI로 끝까지 돌리는 일은 남아 있습니다.
-- **로컬 검사는 pytest만**: 결정적 검사가 돌릴 수 있는 시험은 지금 pytest뿐이라, Python이 아닌 저장소는 아직 맡길 수 없습니다.
+- **시험 도구는 다섯 가지**: 결정적 검사는 저장소를 보고 pytest, vitest, jest, `go test`, `cargo test` 가운데 하나를 고릅니다. 패키지는 잠금 파일(`uv.lock`, `requirements.txt`, `package-lock.json`, `pnpm-lock.yaml`, `go.sum`, `Cargo.lock`)대로 저장소 밖에 한 번 설치해 함께 씁니다. yarn·bun·poetry 잠금 파일은 아직 읽지 못합니다. `requirements.txt`가 저장소 자신을 설치하면(`-e .`) 그 파일은 쓰지 않고 orch를 띄운 Python으로 검사합니다. 이런 저장소에 필요한 새 패키지는 사람이 그 Python에 설치하고 `requirements.txt`에 적어야 합니다. 패키지를 설치하지 못한 동안 떨어진 검사는 작업자의 실패로 세지 않습니다. 빈 폴더에서 시작하는 새 프로젝트는 Python, JavaScript(vitest), Go, Rust 가운데 이 컴퓨터에 도구가 있는 것으로 만듭니다. 어느 언어든 처음 열 때는 pytest가 있는 Python이 필요합니다.
+- **브라우저 증거 없음**: 구동 증거는 명령 실행과 HTTP 요청까지입니다. 화면을 눌러 보거나 그림을 남기는 증거는 아직 없습니다.
+- **지표 채점은 이 컴퓨터에서만**: '수치 올리기' 목표는 상태 폴더의 `datasets/`(보통 `~/.local/state/agent-orchestrator/datasets/`)에 사람이 넣어 둔 채점 스크립트(`<이름>.py`)와 정답 파일로 점수를 잽니다. 작업자에게 알려 주지 않을 뿐 읽지 못하게 막지는 않습니다([DESIGN.md](DESIGN.md) §8.7).
 - **숫자 실측 전**: 맥 메모리 기준값과 작업자의 실제 점유는 24시간 실측으로 보정해야 합니다.
 - **보안 격리 없음**: 작업자와 검사는 이 컴퓨터에서 사람 계정으로 돌고, orch가 따로 치는 샌드박스는 없습니다. `agy`와 `codex` 작업자는 각 CLI에 든 샌드박스를 켜고 띄우고, `claude` 작업자와 검사는 샌드박스 없이 돕니다. orch는 작업 폴더 밖에 쓰는 것을 막지 않고, 정본 저장소가 어긋나면 병합 큐를 멈춥니다. push·배포용 환경 변수는 넘겨주지 않지만, 작업자가 사람의 SSH 키로 push하는 것까지 막지는 못합니다([결정 기록](docs/DECISIONS_2026-12-09.md) 2절, 6절).
 - **비용 자동 상한 없음**: 목표를 시작할 때 구독 한도에 여유가 있는지 보고, 한도를 다 쓴 경로는 풀릴 때까지 쉽니다. 하지만 돌고 있는 작업을 쓴 양 때문에 멈추지는 않습니다.

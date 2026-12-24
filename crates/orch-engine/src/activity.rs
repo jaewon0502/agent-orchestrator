@@ -277,7 +277,6 @@ fn segment_matches_test_runner(segment: &str) -> bool {
     }
 
     const EXTRA_PREFIXES: &[&[&str]] = &[
-        &["cargo", "test"],
         &["python", "-m", "unittest"],
         &["python3", "-m", "unittest"],
         &["npm", "test"],

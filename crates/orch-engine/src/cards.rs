@@ -26,6 +26,7 @@ use regex::Regex;
 
 use crate::criteria::{self, Refused};
 use crate::model::{Acceptance, CardKind, CardSpec, DoneCriterion, Effect, Expect, Size};
+use crate::phase0::proof::valid_id;
 use crate::pyjson::{self, Json, JsonError};
 use crate::pystr::py_strip;
 use crate::{casefold, redact};
@@ -300,6 +301,11 @@ pub enum Why {
     AcceptanceCardNotText,
     CriteriaNotArray,
     CriterionNotObject,
+    /// A `{"proof": …}` entry with something else, or without an id.
+    ProofNotId,
+    ProofOnKind(CardKind),
+    /// The design has no such proof.
+    UnknownProof(String),
     CriterionRunnerNotText,
     CriterionArgvNotList,
     ExpectNotObject,
@@ -499,7 +505,7 @@ pub const RUNNER_PREFIXES: &[(&str, &[&[&str]])] = &[
     ("vitest", &[&["vitest"], &["npx", "vitest"]]),
     ("jest", &[&["jest"], &["npx", "jest"]]),
     ("go", &[&["go", "test"], &["gotestsum"]]),
-    ("cargo", &[&["cargo", "nextest"]]),
+    ("cargo", &[&["cargo", "nextest"], &["cargo", "test"]]),
 ];
 
 /// The prefixes of a runner the reference knows.
@@ -877,8 +883,12 @@ pub fn validate_spec(spec: &CardSpec) -> Vec<IntakeError> {
             err(Code::NoTestIds, Why::EndToEndNeedsTests);
         }
     }
-    if spec.done_criteria.len() > LIST_MAX {
+    if spec.done_criteria.len() + spec.proofs.len() > LIST_MAX {
         err(Code::Shape, Why::TooManyCriteria);
+    }
+    // A test card's own result has nothing of the product, and a plan card changes none of it.
+    if !spec.proofs.is_empty() && !matches!(kind, CardKind::Build | CardKind::Chore) {
+        err(Code::KindField, Why::ProofOnKind(kind));
     }
     for crit in &spec.done_criteria {
         for (code, why) in criterion_problems(crit, kind) {
@@ -930,8 +940,8 @@ pub(crate) fn criterion_problems(crit: &DoneCriterion, kind: CardKind) -> Vec<(C
         }
     }
     // The same check R2 makes at run time, so a card is never accepted and then refused.
-    match criteria::inject_junit(crit, "/out/intake-dry-run.xml") {
-        Ok(_) => {}
+    match criteria::checked(crit) {
+        Ok(()) => {}
         Err(r @ Refused::Invalid(_)) => out.push((Code::Argv, Why::Junit(r))),
         Err(r) => out.push((Code::Runner, Why::Junit(r))),
     }
@@ -1200,10 +1210,22 @@ fn parse_one(obj: &Json, index: usize, col: &mut Collector) -> Option<CardSpec> 
     match obj.get("done_criteria") {
         None | Some(Json::Null) => {}
         Some(Json::Array(items)) => {
-            spec.done_criteria = items
-                .iter()
-                .filter_map(|c| parse_criterion(c, label, col))
-                .collect();
+            for item in items {
+                if let Json::Object(fields) = item
+                    && fields.iter().any(|(k, _)| k == "proof")
+                {
+                    match &fields[..] {
+                        [(_, Json::Str(id))] if valid_id(id) => {
+                            if !spec.proofs.contains(id) {
+                                spec.proofs.push(id.clone());
+                            }
+                        }
+                        _ => col.add(Code::Type, label, Why::ProofNotId),
+                    }
+                } else {
+                    spec.done_criteria.extend(parse_criterion(item, label, col));
+                }
+            }
         }
         Some(_) => col.add(Code::Type, label, Why::CriteriaNotArray),
     }
@@ -1381,6 +1403,30 @@ mod tests {
             errs.iter()
                 .any(|e| e.code == Code::Argv && matches!(e.why, Why::Junit(Refused::Invalid(_))))
         );
+    }
+
+    #[test]
+    fn a_proof_of_the_design_is_named_once_by_a_card_with_a_product() {
+        let read = |kind: &str, criteria: &str| {
+            parse_cards(&format!(
+                r#"[{{"slug":"a","kind":"{kind}","title":"t","instructions":"i",
+                "owns_paths":["x"],"done_criteria":[
+                    {{"runner":"pytest","argv":["pytest","tests/a.py"]}},{criteria}]}}]"#
+            ))
+        };
+        let proof = r#"{"proof":"m1-cli-1"}"#;
+        let twice = format!("{proof},{proof}");
+        let spec = read("chore", &twice).unwrap().remove(0);
+        assert_eq!(spec.proofs, ["m1-cli-1"]);
+        assert_eq!(spec.done_criteria.len(), 1);
+        for (kind, criteria, why) in [
+            ("plan", proof, Why::ProofOnKind(CardKind::Plan)),
+            ("chore", r#"{"proof":" "}"#, Why::ProofNotId),
+            ("chore", r#"{"proof":"a","argv":[]}"#, Why::ProofNotId),
+        ] {
+            let errs = read(kind, criteria).unwrap_err();
+            assert!(errs.iter().any(|e| e.why == why), "{criteria}: {errs:?}");
+        }
     }
 
     #[test]

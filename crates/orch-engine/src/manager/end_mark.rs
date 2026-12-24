@@ -12,6 +12,7 @@ use super::codec::enum_text;
 use super::engine::{event, key, state};
 use super::handoff::Handoff;
 use super::holds::{hold, strike};
+use super::worker_status::MissingDependency;
 use crate::events::Level;
 use crate::model::{Card, HoldKind};
 use crate::pystr::py_prefix;
@@ -37,6 +38,9 @@ pub(super) struct EndMark {
     pub result_tree: Option<String>,
     pub changed: bool,
     pub claims: Value,
+    /// The package change a blocked worker asks for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package: Option<MissingDependency>,
     pub at: f64,
 }
 
@@ -92,6 +96,20 @@ impl EndMark {
 
     pub fn blocked(&self) -> bool {
         self.outcome == Outcome::Succeeded && self.worker_status.as_deref() == Some("blocked")
+    }
+
+    /// Whether the card now waits for the package its worker asked for (§25.5).
+    pub fn waits_for_package(
+        &self,
+        tx: &Transaction<'_>,
+        c: &Card,
+        id: &str,
+        now: f64,
+    ) -> Result<bool, StoreError> {
+        match &self.package {
+            Some(wanted) => super::packages::request(tx, c, id, wanted, now),
+            None => Ok(false),
+        }
     }
 
     pub fn replayable(&self) -> bool {
@@ -217,6 +235,9 @@ impl EndMark {
         }
         super::engine::reset_infra(tx, c, now)?;
         if self.blocked() {
+            if self.waits_for_package(tx, c, id, now)? {
+                return Ok(());
+            }
             let reason = self.blocked_reason.as_deref().unwrap_or_default();
             hold(
                 tx,

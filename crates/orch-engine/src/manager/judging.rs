@@ -462,8 +462,12 @@ impl Engine<'_> {
                 return Err(Error::Invalid("missing check summary"));
             }
         }
+        let shown = match c.spec.proofs[..] {
+            [] => String::new(),
+            _ => super::proofs::facts(self.conn, self.git, &c.id, &t.tree)?,
+        };
         let summary = format!(
-            "{summary}{}{}",
+            "{summary}{}{}{shown}",
             self.proved_line(c, a, t)?,
             comment_density(&t.diff)
         );

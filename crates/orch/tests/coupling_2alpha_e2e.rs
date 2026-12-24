@@ -846,7 +846,15 @@ fn full_2alpha_mvp_flow_screen0_to_screen5_proof_landing_undo_hold_settings_doct
             manifests: &manifests,
             guard: &guard,
         };
-        let seed_out = prepare_seed(&req, NOW + 8.0, |_| Ok(true), |_| true, &mut AnyMain).unwrap();
+        let seed_out = prepare_seed(
+            &req,
+            NOW + 8.0,
+            |_| Ok(None),
+            |_| Ok(true),
+            |_| true,
+            &mut AnyMain,
+        )
+        .unwrap();
         orch_store::write(conn, |tx| {
             orch_store::v4::upsert_repo_profile(tx, &seed_out.profile)
         })
@@ -1078,6 +1086,8 @@ fn full_2alpha_mvp_flow_screen0_to_screen5_proof_landing_undo_hold_settings_doct
                 sha: &proof_sha,
                 playbook: PlaybookKind::Feature,
                 steps: &[step],
+                mocks: &[],
+                scores: &[],
                 now: NOW + 25.0,
             },
         )

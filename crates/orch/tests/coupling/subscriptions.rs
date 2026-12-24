@@ -152,6 +152,7 @@ fn google_admission(paths: &StatePaths, offering: &Offering) {
             effort: offering.effort.as_deref(),
             prompt: "must not reach a worker",
             write_deny: &[],
+            project: &Default::default(),
             timeout: std::time::Duration::from_secs(60),
         })
     };
@@ -258,6 +259,7 @@ fn exercise(harness: &str, version: &str, inside: &str, keychain: bool) {
             cards: std::slice::from_ref(&card),
             goal_prompt: "Document the work",
             full_test: None,
+            mocks: &[],
             handoff: None,
             test_after_build: false,
             on_base: orch_contract::BasePolarity::MustFail,
@@ -336,6 +338,7 @@ fn exercise(harness: &str, version: &str, inside: &str, keychain: bool) {
             effort: offering.effort.as_deref(),
             prompt: "Write notes.txt STAYS_AFTER",
             write_deny: &[],
+            project: &Default::default(),
             timeout: std::time::Duration::from_secs(4),
         });
         assert!(answered.is_ok());
@@ -651,6 +654,7 @@ fn live_redaction_allows_example_tokens_and_blocks_registered_secrets() {
             effort: offering.effort.as_deref(),
             prompt,
             write_deny: &[],
+            project: &Default::default(),
             timeout: std::time::Duration::from_secs(30),
         })
     };
@@ -693,6 +697,7 @@ fn live_redaction_allows_example_tokens_and_blocks_registered_secrets() {
             effort: offering.effort.as_deref(),
             prompt,
             write_deny: &[],
+            project: &Default::default(),
             timeout: std::time::Duration::from_secs(30),
         })
     };
@@ -776,6 +781,7 @@ fn agy_turn(mode: &str, prompt: &str) -> (Option<Failure>, Vec<String>) {
         effort: offering.effort.as_deref(),
         prompt,
         write_deny: &[],
+        project: &Default::default(),
         // Time for a busy machine to start the CLI and see its tool call.
         timeout: std::time::Duration::from_secs(4),
     });

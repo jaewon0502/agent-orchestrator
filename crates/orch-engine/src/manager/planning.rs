@@ -23,9 +23,9 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use orch_contract::{
-    ApprovalMode, Blueprint, BlueprintRef, GoalPhase, LandingTarget, LimitPlan, LimitPreset,
-    LimitSafety, MessageKey, MessageRef, Phase0Session, PlanPreview, ProofBundle, Scalar,
-    TextOrigin, Violation,
+    ApprovalMode, Blueprint, BlueprintRef, FolderInfo, GoalPhase, LandingTarget, LimitPlan,
+    LimitPreset, LimitSafety, MessageKey, MessageRef, Phase0Session, PlanPreview, PlaybookKind,
+    ProofBundle, Scalar, TextOrigin, Violation,
 };
 use orch_store::routes::Unavailable;
 use orch_store::{Connection, read, v4, work};
@@ -35,6 +35,7 @@ use super::applied;
 use super::blind::{Snapshot, refusal};
 use super::cli::{Failure, Request, Response, Usage, Workspace};
 use super::engine::{Error, Result, offering_available};
+use super::envcache::{Project, Recipe};
 use super::finish;
 use super::logins::waits_for_login;
 use super::ports::{Clock, WorkerFailure};
@@ -50,10 +51,12 @@ use crate::phase0::blueprint::{
 use crate::phase0::drive::{self, COUNTDOWN_S, DRAFT_TRIES, Drive, RouteGap, RouteWait, Step};
 use crate::phase0::folder::{self, FolderGuard};
 use crate::phase0::gate;
+use crate::phase0::proof::metric::Datasets;
 use crate::phase0::proof::{ProofSelector, load_bundle};
 use crate::phase0::seed;
 use crate::phase0::session::{self, LaunchMode, SessionError};
 use crate::router::{Offering, same_model};
+use crate::stacks::{Stack, Tools};
 use crate::state::StatePaths;
 use crate::uxview::EngineFacts;
 
@@ -135,6 +138,7 @@ fn run(
             effort: call.offering.effort.as_deref(),
             prompt: &call.prompt,
             write_deny: &[],
+            project: &Project::default(),
             timeout: CALL_TIMEOUT,
         },
         &call.schema,
@@ -202,6 +206,8 @@ pub(super) struct Context<'a> {
     pub paths: &'a StatePaths,
     pub repo: &'a str,
     pub python: &'a Path,
+    /// Where the test runners other than pytest are looked for.
+    pub tools: &'a Tools,
     pub guard: &'a FolderGuard,
     pub clock: &'a dyn Clock,
     /// Whether a screen holds the lease: without one only Auto goes on by itself (§24.3).
@@ -543,9 +549,13 @@ impl Planning {
             }
             Step::Blueprint => {
                 let playbook = goal_playbook(conn, root, goal)?.0;
+                let stacks = design_stacks(conn, cx, &s.folder)?;
+                let datasets = datasets(cx.paths, playbook);
+                let last = goal.blueprint.as_ref();
+                let kind = playbook.as_str();
                 (
-                    draft::blueprint_schema(),
-                    prompt::design(s, root, playbook.as_str(), goal.blueprint.as_ref(), &state),
+                    draft::blueprint_schema(&stacks, &datasets),
+                    prompt::design(s, root, kind, &stacks, &datasets, last, &state),
                 )
             }
             Step::Cards => {
@@ -1050,8 +1060,18 @@ fn base<'a>(
         available,
         limits: limit_choice(conn),
         left_out: drive::left_out(conn, &goal.session.goal_id)?,
+        stacks: design_stacks(conn, cx, &goal.session.folder)?,
+        datasets: datasets(cx.paths, playbook),
         now,
     })
+}
+
+/// What a metric of the design can be scored with (§8.7).
+fn datasets(paths: &StatePaths, playbook: PlaybookKind) -> Datasets {
+    match playbook {
+        PlaybookKind::Hillclimb => Datasets::of(paths),
+        _ => Datasets::default(),
+    }
 }
 
 /// The screen needs a design to act on. A person changes the one they have, or the engine's
@@ -1092,7 +1112,12 @@ fn take_blueprint(
     if let Some(last) = &goal.blueprint {
         keep_choices(&mut next, last);
     }
-    let problems: Vec<String> = validate_blueprint(&next).iter().map(hint).collect();
+    let mut violations = validate_blueprint(&next);
+    if !base.datasets.complete() {
+        // Another draft cannot name a script that is not there; the person can add one.
+        violations.retain(|v| v.message.key != MessageKey::ViolationHillclimbNeedsMetric);
+    }
+    let problems: Vec<String> = violations.iter().map(hint).collect();
     if !problems.is_empty() && !last_try {
         return note(conn, &s.goal_id, state, problems, now);
     }
@@ -1175,7 +1200,11 @@ fn take_cards(
     let state = drive::load(conn, &s.goal_id, Step::Cards)?;
     let round = state.tries + 1;
     let mut tried = IntakeResult::default();
-    let (specs, violations, problems) = match draft::cards(answer) {
+    let (specs, violations, problems) = match draft::cards(
+        answer,
+        Stack::designed(bp),
+        &bp.contracts.verification.proofs,
+    ) {
         Err(why) => (Vec::new(), vec![plan_violation("shape")], malformed(&why)),
         Ok(Err(errors)) => {
             let violations = draft::violations(&errors, TextOrigin::Model);
@@ -1238,10 +1267,14 @@ fn take_fix(
 ) -> Result<()> {
     let id = &goal.session.goal_id;
     let state = drive::load(conn, id, Step::Fix)?;
-    let Some(failed) = failed_bundle(conn, &state)? else {
+    let (Some(failed), Some(bp)) = (failed_bundle(conn, &state)?, &goal.blueprint) else {
         return forget(conn, id);
     };
-    let problems = match draft::cards(answer) {
+    let problems = match draft::cards(
+        answer,
+        Stack::designed(bp),
+        &bp.contracts.verification.proofs,
+    ) {
         Err(why) => malformed(&why),
         Ok(Err(errors)) => errors.iter().map(reason).collect(),
         Ok(Ok(mut specs)) => {
@@ -1461,6 +1494,84 @@ fn confirm_in_time(
     }
 }
 
+/// Entries of a folder looked at for a Python file.
+const PYTHON_SEARCH: usize = 20_000;
+
+/// The test runners that can show the work on this repository, the usual one first (§24.1).
+/// A repository with a test command keeps its runner; before that the person's folder is read,
+/// as the canonical main is made from it later. Empty when the folder holds code that nothing
+/// on this machine can check.
+fn stacks(conn: &Connection, cx: &Context<'_>, folder: &FolderInfo) -> Result<Vec<Stack>> {
+    if let Some(full) = super::runtime::full_test(conn, cx.repo)? {
+        return Ok(Stack::of(&full.runner).into_iter().collect());
+    }
+    let repo = work::get_repo(conn, cx.repo)?.ok_or(Error::Invalid("unknown repository"))?;
+    let source = Path::new(&repo.source_path);
+    let named = crate::stacks::named_by(source);
+    let here = |s: &Stack| cx.tools.program(*s).is_some();
+    // The runner of a Node project is one of its packages, installed from its lock file.
+    let node = |s: &Stack| matches!(s, Stack::Vitest | Stack::Jest);
+    let mut found: Vec<Stack> = named.iter().copied().filter(here).collect();
+    found.retain(|s| !node(s) || Recipe::read(*s, source).is_some());
+    // A shell script helps a project of any language: alone it names none.
+    let new = named.is_empty() && folder.languages.iter().all(|l| l == "shell");
+    if new {
+        // Nothing is there yet: the design chooses among the tools of this machine, and the
+        // seed writes the first files.
+        found.push(Stack::Pytest);
+        if cx.tools.find("npm").is_some() {
+            found.extend(Some(Stack::Vitest).filter(here));
+        }
+        found.extend([Stack::Go, Stack::Cargo].into_iter().filter(here));
+    } else if folder.languages.iter().any(|l| l == "python")
+        || !new && found.is_empty() && holds_python(source)
+    {
+        found.insert(0, Stack::Pytest);
+    }
+    Ok(found)
+}
+
+/// The runners a design may choose from. A folder nothing can check still gets a design; the
+/// preparation then says so.
+fn design_stacks(conn: &Connection, cx: &Context<'_>, folder: &FolderInfo) -> Result<Vec<Stack>> {
+    let mut found = stacks(conn, cx, folder)?;
+    if found.is_empty() {
+        found.push(Stack::Pytest);
+    }
+    Ok(found)
+}
+
+fn holds_python(source: &Path) -> bool {
+    let mut left = PYTHON_SEARCH;
+    let mut dirs = vec![source.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if left == 0 {
+                // Too large to say there is none.
+                return true;
+            }
+            left -= 1;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            // A link is neither: what it points to may lie outside the folder.
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_file() && name.ends_with(".py") {
+                return true;
+            }
+            let other = matches!(&*name, "node_modules" | "vendor" | "target");
+            if kind.is_dir() && !name.starts_with('.') && !other {
+                dirs.push(entry.path());
+            }
+        }
+    }
+    false
+}
+
 /// Launch when the countdown of screen 3 ran out (§25.4). One that nobody sees was stopped
 /// before this ([`drive::stop_unseen_launches`]).
 fn launch_in_time(conn: &mut Connection, cx: &Context<'_>, goal: &Goal, now: f64) -> Result<bool> {
@@ -1519,6 +1630,7 @@ pub(crate) fn export_design(bp: &Blueprint) -> Result<(String, String)> {
 /// wrong; a design that breaks a rule is saved and shown with it, as the model's is.
 pub(crate) fn replace_design(
     conn: &mut Connection,
+    paths: &StatePaths,
     goal_id: &str,
     base: i64,
     toml: &str,
@@ -1546,6 +1658,8 @@ pub(crate) fn replace_design(
         available: last.contracts.work.landing.available.clone(),
         limits: last.contracts.work.limits.clone(),
         left_out: drive::left_out(conn, goal_id)?,
+        stacks: vec![Stack::designed(&last)],
+        datasets: datasets(paths, last.playbook),
         now,
     };
     let mut next = match draft::edited(toml, markdown, &base) {

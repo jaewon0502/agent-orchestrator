@@ -4,7 +4,7 @@
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use orch_contract::BasePolarity;
+use orch_contract::{BasePolarity, MockBoundary};
 use orch_store::{Connection, StoreError, read, routes, work, write};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -88,6 +88,7 @@ pub(super) struct Inputs {
     pub index: usize,
     pub goal_prompt: String,
     pub full_test: Option<DoneCriterion>,
+    pub mocks: Vec<MockBoundary>,
     pub handoff: Option<Value>,
     pub test_after_build: bool,
     pub on_base: BasePolarity,
@@ -108,6 +109,7 @@ impl Inputs {
             cards: &self.cards,
             goal_prompt: &self.goal_prompt,
             full_test: self.full_test.as_ref(),
+            mocks: &self.mocks,
             handoff: self.handoff.as_ref(),
             test_after_build: self.test_after_build,
             on_base: self.on_base,

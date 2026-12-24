@@ -560,6 +560,38 @@ fn blocked_changes_are_checked_then_held_with_their_resume_seed() {
     }
 }
 
+/// Main moved between the two attempts. That ends the work of the first, unless its card waited
+/// for a package (DESIGN.md §25.5 step 5) and it still fits.
+#[test]
+fn only_work_that_waited_for_a_package_goes_on_on_another_main() {
+    for (waited, moved, goes_on) in [
+        (false, "other.txt", false),
+        (true, "other.txt", true),
+        (true, "notes.txt", false),
+    ] {
+        let mut f = Fixture::new(false);
+        let main = f.next_commit(&one_file(&f.git, moved, b"main\n"));
+        f.git.set_ref(MAIN, &main).unwrap();
+        let mut seed =
+            serde_json::json!({"attempt": "A1", "start_tree": f.base, "tree": f.changed});
+        if waited {
+            seed["waited"] = true.into();
+        }
+        orch_store::write(&mut f.conn, |tx| {
+            orch_store::write::kv_set(tx, &format!("card:{CARD}:resume_seed"), &seed, 1.0)
+        })
+        .unwrap();
+        f.worker.results.push_back(blocked(None));
+        assert!(f.engine().tick().unwrap());
+        let start = f.worker.seeds[0].as_ref();
+        assert_eq!(start.is_some(), goes_on, "{waited} {moved}");
+        if let Some(tree) = start {
+            let files = f.git.ls_tree(tree).unwrap();
+            assert!(files.keys().eq(["notes.txt", "other.txt"]));
+        }
+    }
+}
+
 #[test]
 fn a_card_problem_compares_main_trees_not_commit_ids() {
     let mut f = Fixture::new(false);

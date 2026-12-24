@@ -21,6 +21,7 @@ use super::engine::{CardCache, Engine, Error, Result};
 use super::live::{Live, Output};
 use super::logins::{LoginCheck, Logins};
 use super::pace::Pace;
+use super::packages::{self, Packages};
 use super::places::Places;
 use super::planning::{self, Planner, Planning};
 use super::ports::{Clock, Facts, LiveJudge, Pressure, Pump, WorkResult, WorkerFailure, aside};
@@ -42,6 +43,7 @@ use crate::model::{Card, CardKind, CardState, HoldKind, kind_str};
 use crate::peercheck::{HumanCheck, PeerLevel};
 use crate::phase0::folder::FolderGuard;
 use crate::router::Offering;
+use crate::stacks::Tools;
 use crate::state::{ManagerLock, StatePaths, epoch_now, write_heartbeat};
 use crate::uxview::EngineFacts;
 use crate::uxview::diagnosis::model_name;
@@ -222,6 +224,7 @@ pub struct Resident<'a, P> {
     paths: StatePaths,
     repo: String,
     python: PathBuf,
+    tools: Tools,
     worktrees: PathBuf,
     clock: &'a dyn Clock,
     places: Places<'a>,
@@ -274,6 +277,7 @@ pub struct Resident<'a, P> {
     planning: Planning,
     proofs: Proofs,
     logins: Logins,
+    packages: Packages,
     live: Live,
     _lock: ManagerLock,
 }
@@ -728,6 +732,7 @@ impl<'a, P: Pool> Resident<'a, P> {
             paths: paths.clone(),
             repo: repo.into(),
             python: python.into(),
+            tools: Tools::from_env(),
             worktrees,
             clock,
             places,
@@ -755,6 +760,7 @@ impl<'a, P: Pool> Resident<'a, P> {
             planning: Planning::default(),
             proofs: Proofs::default(),
             logins: Logins::default(),
+            packages: Packages::default(),
             live: Live::default(),
             _lock: lock,
         })
@@ -1026,6 +1032,12 @@ impl<'a, P: Pool> Resident<'a, P> {
     }
 
     #[cfg(test)]
+    pub(super) fn with_tools(mut self, tools: Tools) -> Self {
+        self.tools = tools;
+        self
+    }
+
+    #[cfg(test)]
     pub(super) fn planning_busy(&self) -> bool {
         self.planning.busy()
     }
@@ -1040,6 +1052,7 @@ impl<'a, P: Pool> Resident<'a, P> {
             paths: &self.paths,
             repo: &self.repo,
             python: &self.python,
+            tools: &self.tools,
             guard: &self.source_guard,
             clock: self.clock,
             watched,
@@ -1076,6 +1089,23 @@ impl<'a, P: Pool> Resident<'a, P> {
                 &self.repo,
                 self.clock,
             )?;
+        }
+        Ok(changed)
+    }
+
+    /// Take the package change in progress further and, when `go_on`, start the next (§25.5).
+    fn install_packages(&mut self, go_on: bool) -> Result<bool> {
+        let mut changed = self.packages.collect(&mut self.conn, self.clock)?;
+        if go_on {
+            let cx = packages::Context {
+                git: &self.git,
+                paths: &self.paths,
+                repo: &self.repo,
+                python: &self.python,
+                clock: self.clock,
+                undoing: self.board().is_some_and(Board::undoing),
+            };
+            changed |= self.packages.advance(&mut self.conn, &cx)?;
         }
         Ok(changed)
     }
@@ -1265,6 +1295,7 @@ impl<'a, P: Pool> Resident<'a, P> {
             && self.running.is_empty()
             && !self.planning.busy()
             && !self.proofs.busy()
+            && !self.packages.busy()
             && !self.board().is_some_and(Board::checking)
             && (crate::control::paused(&self.conn)? || !has_active_goal(&self.conn)?);
         if !quiet {
@@ -1383,10 +1414,13 @@ impl<'a, P: Pool> Resident<'a, P> {
         if self.stopping() {
             self.planning.cancel();
             self.proofs.cancel();
+            self.packages.cancel();
             self.plan(false)?;
             self.prove(false)?;
+            self.install_packages(false)?;
             let idle = !self.planning.busy()
                 && !self.proofs.busy()
+                && !self.packages.busy()
                 && !self.board().is_some_and(Board::checking);
             return Ok(if self.running.is_empty() && idle {
                 if stopped {
@@ -1437,6 +1471,7 @@ impl<'a, P: Pool> Resident<'a, P> {
         }
         changed |= self.plan(!paused)?;
         changed |= self.prove(!paused)?;
+        changed |= self.install_packages(!paused)?;
         if repository_changed {
             // Checks, repairs and merges all use the repository: none goes on before a
             // person resumes. Workers that still run are measured and shed as ever.
@@ -2254,9 +2289,10 @@ impl<'a, P: Pool> Resident<'a, P> {
     fn ready(&mut self) -> Result<Readiness> {
         let (paths, python) = (self.paths.clone(), self.python.clone());
         let source = runtime::source(&self.conn, &self.repo)?;
+        let mocks = crate::loopback::mocks(&self.conn, &self.repo)?;
         let (runner, _, failed) = self.beside(false, |conn, pump| {
             aside(Some(pump), conn, || {
-                runtime::runner(&paths, &python, source)
+                runtime::runner(&paths, &python, source, mocks)
             })
         })?;
         let runner = runner?;
@@ -2878,7 +2914,7 @@ pub(super) mod tests {
     }
 
     /// Make main one commit of one file.
-    fn commit_main(git: &Canonical, path: &str, text: &str) -> Test {
+    pub(in crate::manager) fn commit_main(git: &Canonical, path: &str, text: &str) -> Test {
         let write = |args: &[&str], data: &[u8]| -> Test<String> {
             let out = git.run(
                 args,
@@ -2898,7 +2934,12 @@ pub(super) mod tests {
         Ok(())
     }
 
-    fn card(conn: &mut Connection, id: &str, state: &str, created_at: f64) -> Test {
+    pub(in crate::manager) fn card(
+        conn: &mut Connection,
+        id: &str,
+        state: &str,
+        created_at: f64,
+    ) -> Test {
         orch_store::write(conn, |tx| {
             tx.execute(
                 "INSERT INTO cards

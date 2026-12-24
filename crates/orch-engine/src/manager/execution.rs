@@ -11,6 +11,7 @@ use super::added::MAX_SCAN_CHARS;
 use super::checker::{Report, Tests};
 use super::local::{Local, Problem, Run};
 use super::ports::{Check, CheckResult};
+use super::proofs::Proved;
 use super::pytest_collect::PytestCollect;
 use super::python::functions;
 use super::{nonexec, pytest_collect, rules};
@@ -20,6 +21,7 @@ use crate::gitops::{self, Canonical, CanonicalError, glob_text};
 use crate::junit::{self, CaseResult, CaseStatus, JunitReport, PYTEST};
 use crate::model::{Card, CardKind, CardState};
 use crate::pystr::py_strip;
+use crate::stacks::Stack;
 use crate::{protected, testfiles};
 
 const RED: &str = "red_check";
@@ -40,6 +42,7 @@ const CRASHES: [i32; 7] = [
 const PASSES_ON_BASE: &str = "test_passes_on_base";
 /// A test that is to hold today's behaviour does not pass on it.
 const FAILS_ON_BASE: &str = "test_fails_on_base";
+const PROOF: &str = "proof";
 
 // A check that cannot be decided (an undecidable preview, an unsupported runner) cannot be
 // credited as a pass. It is a card problem, distinct from a task failure and from transient
@@ -166,7 +169,7 @@ fn required_among(required: &[String], ids: &[String]) -> Vec<String> {
 fn unsupported(stage: &'static str, runner: &str) -> Stop {
     problem(
         stage,
-        &format!("the checks run pytest only, so they cannot run the {runner} test runner yet"),
+        &format!("the {runner} test runner is not here for this repository"),
     )
 }
 
@@ -204,7 +207,8 @@ pub(super) fn run(
         CardKind::Chore if !job.recheck => acceptance_and_full(local, job, full_test, baselines)
             .and_then(|flaky| chore_tests(local, job, full_test).map(|()| flaky)),
         _ => acceptance_and_full(local, job, full_test, baselines),
-    };
+    }
+    .and_then(|flaky| prove(local, job).map(|()| flaky));
     match result {
         Ok(flaky) => Report {
             result: CheckResult::Pass,
@@ -237,8 +241,9 @@ fn measure(
 
 /// What a run without a result says of the card at `stage`. One of the `baseline` never
 /// speaks of it.
-fn stopped(error: Problem, stage: &'static str, baseline: bool) -> Stop {
+fn stopped(error: Problem, stage: &'static str, runner: &str, baseline: bool) -> Stop {
     match error {
+        Problem::NoRunner => unsupported(stage, runner),
         Problem::Invalid => problem(stage, "invalid local test command"),
         Problem::Infra => infra(stage),
         _ if baseline => infra(stage),
@@ -252,6 +257,33 @@ fn stopped(error: Problem, stage: &'static str, baseline: bool) -> Stop {
     }
 }
 
+/// The driving proofs come last: the tests passed on this tree (§27.8 rules 8 to 10).
+fn prove(local: &Local, job: &Check<'_>) -> Checked<()> {
+    let Some(proofs) = job.proofs else {
+        return Ok(());
+    };
+    match proofs.run(job.git, &|| local.interrupted()) {
+        Ok(Proved::Shown) => Ok(()),
+        Ok(Proved::Failed(failed)) => {
+            let named: Vec<_> = failed
+                .iter()
+                .map(|(id, cmd)| format!("{id} ({cmd})"))
+                .collect();
+            let why = format!(
+                "driving proofs failed in one of their two runs: {}",
+                named.join(", ")
+            );
+            let tests = Tests {
+                at_fault: failed.into_iter().map(|(id, _)| id).collect(),
+                ..Tests::default()
+            };
+            Err(failed_tests(PROOF, &why, named.len(), tests))
+        }
+        Ok(Proved::Undecided(why)) => Err(problem(PROOF, why)),
+        Err(_) => Err(infra(PROOF)),
+    }
+}
+
 fn execute(
     local: &Local,
     git: &Canonical,
@@ -260,9 +292,6 @@ fn execute(
     stage: &'static str,
     baseline: bool,
 ) -> Checked<Run> {
-    if criterion.runner != PYTEST {
-        return Err(unsupported(stage, &criterion.runner));
-    }
     measure(local, git, tree, criterion, baseline)
         .and_then(|run| {
             if baseline && !run.usable_baseline() {
@@ -271,7 +300,7 @@ fn execute(
                 Ok(run)
             }
         })
-        .map_err(|error| stopped(error, stage, baseline))
+        .map_err(|error| stopped(error, stage, &criterion.runner, baseline))
 }
 
 // A required ID applies to every criterion which collected it. Charge an
@@ -707,10 +736,7 @@ fn red(
             .map(|c| glob_text(&c.path).into_owned())
             .collect();
         if !touched.is_empty() {
-            if full.runner != PYTEST {
-                return Err(unsupported(RED, &full.runner));
-            }
-            check_removed(&touched, |baseline| {
+            check_removed(&full.runner, &touched, |baseline| {
                 local.run(job.git, if baseline { base } else { &tree }, full, baseline)
             })?;
         }
@@ -858,7 +884,7 @@ fn without_the_work(run: Result<Run, Problem>, must_pass: bool) -> Checked<Optio
                 Err(infra(RED))
             }
         }
-        Err(error) => Err(stopped(error, RED, false)),
+        Err(error) => Err(stopped(error, RED, PYTEST, false)),
     }
 }
 
@@ -954,6 +980,7 @@ fn written_tests(
 // pipeline._removed_base_tests. Only this auxiliary comparison can be
 // unmeasurable. A build must still pass the mandatory full suite.
 fn check_removed(
+    runner: &str,
     touched: &HashSet<String>,
     mut run: impl FnMut(bool) -> Result<Run, Problem>,
 ) -> Checked<()> {
@@ -961,7 +988,7 @@ fn check_removed(
         Ok(run) => Ok(Some(run.report)),
         Err(Problem::Failed) => Ok(None),
         Err(Problem::TimedOut | Problem::Killed(_)) if !baseline => Ok(None),
-        Err(error) => Err(stopped(error, RED, baseline)),
+        Err(error) => Err(stopped(error, RED, runner, baseline)),
     };
     let Some(base) = measure(true)? else {
         return Ok(());
@@ -1179,15 +1206,19 @@ fn previews(local: &Local, job: &Check<'_>, builds: &[&Card], red: &Red<'_>) -> 
         let collected = pytest_collect::pytest_collect(git, &tree, criteria)?;
         let mut preview = Vec::new();
         for c in criteria {
-            if c.runner != PYTEST {
-                return Err(unsupported(RED, &c.runner));
-            }
-            if pytest_collect::stops_early(&c.argv, collected.stops_early) {
+            let stops = match Stack::of(&c.runner) {
+                Some(Stack::Pytest) | None => {
+                    pytest_collect::stops_early(&c.argv, collected.stops_early)
+                }
+                Some(stack) => stack.stops_early(&c.argv),
+            };
+            if stops {
                 return Err(undecided("a build card's test command stops early"));
             }
             match measure(local, git, &tree, c, false) {
                 Ok(run) => preview.push(run),
                 Err(Problem::Infra) => return Err(infra(RED)),
+                Err(Problem::NoRunner) => return Err(unsupported(RED, &c.runner)),
                 Err(_) => {
                     return Err(undecided(
                         "a build card's test command returned no trustworthy result",
@@ -1204,6 +1235,7 @@ fn previews(local: &Local, job: &Check<'_>, builds: &[&Card], red: &Red<'_>) -> 
             &build.spec.owns_paths,
             |c| match local.run(git, job.base_tree, c, true) {
                 Ok(run) => Ok(Some(run.report)),
+                Err(Problem::NoRunner) => Err(unsupported(RED, &c.runner)),
                 Err(Problem::Invalid | Problem::Failed) => Ok(None),
                 // The base has nothing of the card in it.
                 Err(Problem::Infra | Problem::TimedOut | Problem::Killed(_)) => Err(infra(RED)),
@@ -1546,7 +1578,7 @@ mod tests {
         let touched = HashSet::from(["test_calc.py".into()]);
         let id = "test_calc.py::test_add";
         for missing_base in [true, false] {
-            let result = check_removed(&touched, |base| {
+            let result = check_removed(PYTEST, &touched, |base| {
                 if base == missing_base {
                     Err(Problem::Failed)
                 } else {
@@ -1556,7 +1588,7 @@ mod tests {
             assert!(result.is_ok());
         }
         for status in [None, Some(Skipped), Some(Failed)] {
-            let result = check_removed(&touched, |base| {
+            let result = check_removed(PYTEST, &touched, |base| {
                 if base {
                     return Ok(sample(&[(id, Passed)]));
                 }
@@ -1569,7 +1601,7 @@ mod tests {
             }
         }
         // Neither does a candidate that never ends. Main's own tests do not depend on the card.
-        let hang = check_removed(&touched, |base| {
+        let hang = check_removed(PYTEST, &touched, |base| {
             if base {
                 return Ok(sample(&[(id, Passed)]));
             }
@@ -1578,7 +1610,7 @@ mod tests {
         assert!(hang.is_ok());
         for error in [Problem::Infra, Problem::TimedOut, Problem::Killed(9)] {
             assert!(matches!(
-                check_removed(&touched, |_| Err(error)),
+                check_removed(PYTEST, &touched, |_| Err(error)),
                 Err(Stop::Report(Report {
                     result: CheckResult::Infra(_),
                     ..
@@ -2048,6 +2080,7 @@ mod tests {
             acceptance_paths: &[],
             test_ids: &ids,
             required_test_ids: &ids,
+            proofs: None,
         };
         let report = run(local, &job, None, &[], &Default::default());
         match report.result {
@@ -2253,6 +2286,7 @@ mod tests {
                 acceptance_paths: &[],
                 test_ids: &[],
                 required_test_ids: &[],
+                proofs: None,
             };
             let result = run(local, &job, None, &[], &Default::default()).result;
             (result, std::fs::read(&runs).map_or(0, |r| r.len()))
@@ -2360,6 +2394,7 @@ mod tests {
                 acceptance_paths: &paths,
                 test_ids: &ids,
                 required_test_ids: &ids,
+                proofs: None,
             };
             run(&local, &job, Some(&criterion(1)), &[], &Default::default())
         };

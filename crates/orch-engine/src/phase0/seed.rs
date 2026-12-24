@@ -27,6 +27,7 @@ use super::git::{self, Limits, Opts, PLUMBING, WHOLE_REPO};
 use crate::casefold::casefold;
 use crate::diff::valid_relative_path;
 use crate::hex;
+use crate::stacks::Stack;
 
 const ZERO_OID: &str = "0000000000000000000000000000000000000000";
 /// Inputs for Screen 2 deterministic repository seeding.
@@ -67,6 +68,11 @@ pub enum SeedError {
     SameNameOnDisk(Vec<String>),
     /// Canonical `main` is on a commit the manager did not put there ([`is_known_main`]).
     MainMoved,
+    /// The packages cannot be installed. `log` is the end of what the package manager said.
+    EnvironmentFailed {
+        manager: &'static str,
+        log: Vec<String>,
+    },
     BaselineFailed,
     GitFailed(&'static str),
     /// The person's repository has commits, but none on this branch: canonical `main` could
@@ -135,18 +141,24 @@ pub trait KnownMain {
     fn record(&mut self, mains: Vec<Option<String>>) -> Result<(), SeedError>;
 }
 
+/// Files by their path in the repository, with what is in them.
+pub type Files = Vec<(String, Vec<u8>)>;
+
 /// Execute Screen 2 deterministic preparation (DESIGN.md §25.3): the git work, without the
-/// database, so that it can run beside the manager. `baseline_check` runs on the prepared Seed
-/// worktree before canonical `main` moves. `report` gets the steps whenever one changed, and
+/// database, so that it can run beside the manager. `environment` installs the packages of the
+/// prepared worktree and gives the dependency files it changed for those of the design, or
+/// `None` when there is nothing to install. `baseline_check` runs on the worktree with these
+/// files before canonical `main` moves. `report` gets the steps whenever one changed, and
 /// ends the preparation with `false`. When a step fails it is the one last reported as running.
 /// `mains` hears where canonical `main` goes before it moves.
 ///
 /// # Errors
-/// Returns [`SeedError`] on invalid inputs/paths, baseline check failure, git failure, I/O error,
-/// or when `report` ended it.
+/// Returns [`SeedError`] on invalid inputs/paths, missing packages, baseline check failure, git
+/// failure, I/O error, or when `report` ended it.
 pub fn prepare_seed(
     req: &SeedRequest<'_>,
     now: f64,
+    environment: impl FnOnce(&Path) -> Result<Option<Files>, SeedError>,
     mut baseline_check: impl FnMut(&Path) -> Result<bool, SeedError>,
     report: impl FnMut(&[(PrepareStep, StepStatus)]) -> bool,
     mains: &mut impl KnownMain,
@@ -274,33 +286,9 @@ pub fn prepare_seed(
             Some(1) => true,
             _ => return Err(SeedError::GitFailed("diff of staged seed files failed")),
         };
-    let candidate_seed_sha = if has_staged || (seeds && initial_main.is_none()) {
-        let who = folder::person_identity(req.source_repo, req.guard.home.as_deref()).env(None);
-        let who: Vec<_> = who
-            .iter()
-            .map(|(key, value)| (*key, value.as_str()))
-            .collect();
-        let commit_ok = git::run(
-            &scratch,
-            &[
-                "commit",
-                "-q",
-                "--allow-empty",
-                "-m",
-                "orch: seed repository",
-            ],
-            Opts {
-                limits: WHOLE_REPO,
-                read_only: false,
-                config: &[],
-                env: &who,
-            },
-        )
-        .is_some();
-        if !commit_ok {
-            return Err(SeedError::GitFailed("git commit seed tree failed"));
-        }
-        Some(rev_parse_commit(&scratch, "HEAD").ok_or(SeedError::GitFailed("seed HEAD missing"))?)
+    let mut candidate_seed_sha = if has_staged || (seeds && initial_main.is_none()) {
+        let args = ["--allow-empty", "-m", "orch: seed repository"];
+        Some(commit_staged(&scratch, req, &args)?)
     } else {
         None
     };
@@ -311,38 +299,31 @@ pub fn prepare_seed(
     };
     progress.set(PrepareStep::SeedTree, seeded)?;
 
-    // 3. Environment preparation (local deterministic hook; skipped when no install step).
-    progress.set(PrepareStep::Environment, StepStatus::Skipped)?;
-
-    // 4. Baseline deterministic check (e.g. smoke_seed) runs on a separate checkout of the frozen
-    //    Seed commit so report files or accidental edits during checks never leak into canonical.
-    progress.set(PrepareStep::Baseline, StepStatus::Running)?;
-    let check_dir = tmp.path().join("baseline_check");
-    let scratch_str = scratch
-        .to_str()
-        .ok_or(SeedError::Invalid("scratch path is not valid UTF-8"))?;
-    let check_str = check_dir
-        .to_str()
-        .ok_or(SeedError::Invalid("check path is not valid UTF-8"))?;
-    if run_git(
-        tmp.path(),
-        false,
-        WHOLE_REPO,
-        &[
-            "clone",
-            "-q",
-            "--no-hardlinks",
-            "--",
-            scratch_str,
-            check_str,
-        ],
-    )
-    .is_none()
-    {
-        return Err(SeedError::GitFailed(
-            "clone frozen seed commit for baseline check failed",
-        ));
+    // 3. Environment preparation. This and step 4 work on a separate checkout of the frozen Seed
+    //    commit so report files or accidental edits during checks never leak into canonical.
+    progress.set(PrepareStep::Environment, StepStatus::Running)?;
+    let mut check_dir = tmp.path().join("baseline_check");
+    clone_frozen(&scratch, &check_dir)?;
+    let changed = environment(&check_dir)?;
+    let installed = match changed {
+        Some(_) => StepStatus::Ok,
+        None => StepStatus::Skipped,
+    };
+    if let Some(files) = changed.filter(|files| !files.is_empty()) {
+        candidate_seed_sha = Some(commit_dependencies(
+            &scratch,
+            req,
+            &files,
+            candidate_seed_sha.is_some(),
+        )?);
+        // Whatever else the package manager left in its checkout is no part of the commit.
+        check_dir = tmp.path().join("baseline_with_packages");
+        clone_frozen(&scratch, &check_dir)?;
     }
+    progress.set(PrepareStep::Environment, installed)?;
+
+    // 4. Baseline deterministic check (e.g. smoke_seed).
+    progress.set(PrepareStep::Baseline, StepStatus::Running)?;
     if !baseline_check(&check_dir)? {
         return Err(SeedError::BaselineFailed);
     }
@@ -350,7 +331,15 @@ pub fn prepare_seed(
 
     // 5. CAS-advance canonical refs/heads/main to the frozen Seed commit, then make its RepoProfile.
     progress.set(PrepareStep::SeedCommit, StepStatus::Running)?;
+    let committed = if seeds || candidate_seed_sha.is_some() {
+        StepStatus::Ok
+    } else {
+        StepStatus::Skipped
+    };
     let seed_sha = if let Some(sha) = candidate_seed_sha {
+        let scratch_str = scratch
+            .to_str()
+            .ok_or(SeedError::Invalid("scratch path is not valid UTF-8"))?;
         if run_git(
             req.canonical_repo,
             false,
@@ -377,7 +366,7 @@ pub fn prepare_seed(
     };
 
     let profile = build_repo_profile_row(req, now)?;
-    progress.set(PrepareStep::SeedCommit, seeded)?;
+    progress.set(PrepareStep::SeedCommit, committed)?;
 
     // 6. Land into empty source folder only if it is STILL empty (DESIGN.md §25.3 step 6). One
     //    that filled up meanwhile is left as it is, and the person is told: landing goes there.
@@ -455,6 +444,73 @@ pub fn prepare_seed(
             skipped_detail: not_empty,
         },
     })
+}
+
+/// Commit what is staged in `scratch` in the person's name, and name the commit.
+fn commit_staged(
+    scratch: &Path,
+    req: &SeedRequest<'_>,
+    args: &[&str],
+) -> Result<String, SeedError> {
+    let who = folder::person_identity(req.source_repo, req.guard.home.as_deref()).env(None);
+    let who: Vec<_> = who
+        .iter()
+        .map(|(key, value)| (*key, value.as_str()))
+        .collect();
+    let args = [&["commit", "-q"][..], args].concat();
+    let opts = Opts {
+        limits: WHOLE_REPO,
+        read_only: false,
+        config: &[],
+        env: &who,
+    };
+    git::run(scratch, &args, opts).ok_or(SeedError::GitFailed("git commit seed tree failed"))?;
+    rev_parse_commit(scratch, "HEAD").ok_or(SeedError::GitFailed("seed HEAD missing"))
+}
+
+/// Commit the dependency files with the packages of the design (§25.3 step 5): in the Seed
+/// commit when there is one, else in one of their own on top of the person's `main`.
+fn commit_dependencies(
+    scratch: &Path,
+    req: &SeedRequest<'_>,
+    files: &[(String, Vec<u8>)],
+    seeded: bool,
+) -> Result<String, SeedError> {
+    // The project may ignore its lock file. The checks are made with it all the same.
+    let mut add = vec!["add", "-f", "--"];
+    for (path, data) in files {
+        let file = scratch.join(path);
+        if file.symlink_metadata().is_ok() {
+            // Writing through a link would change what it points to.
+            fs::remove_file(&file)?;
+        }
+        fs::write(&file, data)?;
+        add.push(path);
+    }
+    if run_git(scratch, false, WHOLE_REPO, &add).is_none() {
+        return Err(SeedError::GitFailed("git add dependency files failed"));
+    }
+    let args: &[&str] = if seeded {
+        &["--amend", "--no-edit"]
+    } else {
+        &["-m", "orch: add the packages of the design"]
+    };
+    commit_staged(scratch, req, &[&["--allow-empty"][..], args].concat())
+}
+
+/// A checkout of its own of what `scratch` has committed.
+fn clone_frozen(scratch: &Path, to: &Path) -> Result<(), SeedError> {
+    let text = |path: &Path| path.to_str().map(str::to_owned);
+    let (Some(from), Some(dir)) = (text(scratch), text(to)) else {
+        return Err(SeedError::Invalid("scratch path is not valid UTF-8"));
+    };
+    let args = ["clone", "-q", "--no-hardlinks", "--", &from, &dir];
+    if run_git(scratch, false, WHOLE_REPO, &args).is_none() {
+        return Err(SeedError::GitFailed(
+            "clone frozen seed commit for baseline check failed",
+        ));
+    }
+    Ok(())
 }
 
 /// Whether the person's repository has the default branch to fetch. A folder that became a
@@ -584,6 +640,33 @@ fn same_name_on_disk(canonical: &Path, commit: &str) -> Result<Vec<String>, Seed
     Ok(Vec::new())
 }
 
+/// The folder's name as a package name every tool takes, or `app`.
+fn package_name(folder: &Path) -> String {
+    let name = folder.file_name().unwrap_or_default().to_string_lossy();
+    let words: Vec<String> = name
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect();
+    let name = words.join("-");
+    // Cargo refuses the names of its own crates and of its build folders.
+    let taken = [
+        "test",
+        "core",
+        "std",
+        "alloc",
+        "proc-macro",
+        "build",
+        "deps",
+        "examples",
+    ];
+    if name.starts_with(|c: char| c.is_ascii_lowercase()) && !taken.contains(&&*name) {
+        name
+    } else {
+        "app".to_owned()
+    }
+}
+
 fn materialize_seed_tree(scratch: &Path, req: &SeedRequest<'_>) -> Result<(), SeedError> {
     // 1. .gitignore (never overwrite an existing repo's .gitignore)
     let gitignore = scratch.join(".gitignore");
@@ -614,7 +697,23 @@ fn materialize_seed_tree(scratch: &Path, req: &SeedRequest<'_>) -> Result<(), Se
         fs::write(&feature_map, md)?;
     }
 
-    // 3. Skeleton entries (dirs and one-line comment stubs; never overwrite existing files).
+    // 3. The first files of a new project (§24.1). A repository that has its manifest has a
+    //    program too.
+    let starter = Stack::designed(req.blueprint).starter(&package_name(req.source_repo));
+    if starter
+        .first()
+        .is_some_and(|(manifest, _)| !scratch.join(manifest).exists())
+    {
+        for (path, text) in starter {
+            let target = scratch.join(path);
+            if !target.exists() {
+                fs::create_dir_all(target.parent().unwrap_or(scratch))?;
+                fs::write(&target, text)?;
+            }
+        }
+    }
+
+    // 4. Skeleton entries (dirs and one-line comment stubs; never overwrite existing files).
     for entry in &req.blueprint.skeleton {
         if !valid_seed_rel_path(&entry.path) {
             return Err(SeedError::InvalidSkeletonPath(entry.path.clone()));
@@ -979,7 +1078,7 @@ mod tests {
         check: impl FnMut(&Path) -> Result<bool, SeedError>,
     ) -> Result<SeedOutcome, SeedError> {
         let mut known = Known(conn, req.repo_id);
-        let out = super::prepare_seed(req, now, check, |_| true, &mut known)?;
+        let out = super::prepare_seed(req, now, |_| Ok(None), check, |_| true, &mut known)?;
         orch_store::write(conn, |tx| {
             v4::upsert_repo_profile(tx, &out.profile)?;
             remember_main(tx, req.repo_id, &[Some(out.seed_sha.clone())], NOW)
@@ -1094,6 +1193,135 @@ mod tests {
             rev_parse_commit(&canonical, "refs/heads/main").as_deref(),
             Some(out.seed_sha.as_str())
         );
+    }
+
+    #[test]
+    fn a_package_name_is_one_every_tool_takes() {
+        for (folder, name) in [
+            ("/x/Ledger Tool", "ledger-tool"),
+            ("/x/notes_2", "notes-2"),
+            ("/x/2024 plan", "app"),
+            ("/x/가계부", "app"),
+            ("/x/test", "app"),
+            ("/", "app"),
+        ] {
+            assert_eq!(package_name(Path::new(folder)), name, "{folder}");
+        }
+    }
+
+    /// What `git <args>` prints in `dir`.
+    fn says(dir: &Path, args: &[&str]) -> String {
+        let out = run_git(dir, true, PLUMBING, args).unwrap();
+        String::from_utf8(out).unwrap().trim().to_owned()
+    }
+
+    #[test]
+    fn packages_come_before_the_baseline_and_without_them_nothing_is_committed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("project");
+        let canonical = tmp.path().join("canonical.git");
+        fs::create_dir_all(&source).unwrap();
+        let (_db_dir, mut conn) = setup_db(&source, &canonical);
+        let bp = scenario_blueprint();
+        let req = SeedRequest {
+            repo_id: "R1",
+            source_kind: FolderKind::Empty,
+            source_repo: &source,
+            canonical_repo: &canonical,
+            default_branch: "main",
+            blueprint: &bp,
+            languages: &[],
+            manifests: &[],
+            guard: &OPEN_GUARD,
+        };
+        let mut prepare = |found: Result<Option<Files>, SeedError>| {
+            let mut steps = Vec::new();
+            let out = super::prepare_seed(
+                &req,
+                NOW,
+                |dir| {
+                    assert!(dir.join(".orch/profile.toml").exists());
+                    // An installer leaves things behind.
+                    fs::write(dir.join("debug.log"), "x")?;
+                    found
+                },
+                |dir| {
+                    assert!(!dir.join("debug.log").exists());
+                    Ok(fs::read(dir.join("requirements.txt")).is_ok_and(|t| t == b"attrs\n"))
+                },
+                |now| {
+                    steps = now.to_vec();
+                    true
+                },
+                &mut Known(&mut conn, "R1"),
+            );
+            (out, steps)
+        };
+        let (failed, steps) = prepare(Err(SeedError::EnvironmentFailed {
+            manager: "npm",
+            log: vec!["npm error 404".to_owned()],
+        }));
+        assert!(matches!(failed, Err(SeedError::EnvironmentFailed { .. })));
+        assert!(steps.contains(&(PrepareStep::Environment, StepStatus::Running)));
+        assert!(steps.contains(&(PrepareStep::Baseline, StepStatus::Pending)));
+        assert_eq!(rev_parse_commit(&canonical, "refs/heads/main"), None);
+
+        let files = vec![("requirements.txt".to_owned(), b"attrs\n".to_vec())];
+        let (done, steps) = prepare(Ok(Some(files)));
+        assert_eq!(done.unwrap().progress.steps, steps);
+        assert!(steps.contains(&(PrepareStep::Environment, StepStatus::Ok)));
+        // They are part of the first commit, and nothing else of the installation is.
+        assert_eq!(says(&canonical, &["rev-list", "--count", "main"]), "1");
+        let shown = says(&canonical, &["show", "main:requirements.txt"]);
+        assert_eq!(shown, "attrs");
+        let names = says(&canonical, &["ls-tree", "-r", "--name-only", "main"]);
+        assert!(!names.contains("debug.log"), "{names}");
+    }
+
+    #[test]
+    fn an_existing_repository_gets_the_packages_of_the_design_and_nothing_else() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = git_source(tmp.path());
+        let canonical = tmp.path().join("canonical.git");
+        let (_db_dir, mut conn) = setup_db(&source, &canonical);
+        let bp = scenario_blueprint();
+        let req = SeedRequest {
+            repo_id: "R1",
+            source_kind: FolderKind::Git,
+            source_repo: &source,
+            canonical_repo: &canonical,
+            default_branch: "main",
+            blueprint: &bp,
+            languages: &[],
+            manifests: &[],
+            guard: &OPEN_GUARD,
+        };
+        let mut prepare = |files: Files| {
+            let mut known = Known(&mut conn, "R1");
+            super::prepare_seed(
+                &req,
+                NOW,
+                |_| Ok(Some(files)),
+                |dir| Ok(dir.join("requirements.txt").exists()),
+                |_| true,
+                &mut known,
+            )
+            .unwrap()
+        };
+        let files = vec![("requirements.txt".to_owned(), b"attrs\n".to_vec())];
+        let out = prepare(files);
+        let steps = out.progress.steps;
+        assert!(steps.contains(&(PrepareStep::SeedTree, StepStatus::Skipped)));
+        assert!(steps.contains(&(PrepareStep::SeedCommit, StepStatus::Ok)));
+        let own = rev_parse_commit(&source, "main").unwrap();
+        assert_eq!(says(&canonical, &["rev-parse", "main^"]), own);
+        let changed = says(&canonical, &["diff", "--name-only", "main^", "main"]);
+        assert_eq!(changed, "requirements.txt");
+
+        // The manager stopped before it stored that: the packages are there by now.
+        let again = prepare(Vec::new());
+        assert_eq!(again.seed_sha, out.seed_sha);
+        assert!(main_is_known(&conn, &canonical));
     }
 
     #[test]

@@ -24,7 +24,7 @@ use crate::events::Level;
 use crate::gitops::Canonical;
 use crate::pasted;
 use crate::phase0::gate;
-use crate::phase0::proof::{ProofSelector, bundle_gate_passed, load_bundle};
+use crate::phase0::proof::{ProofSelector, bundle_gate_passed, load_bundle, to_try};
 use crate::state::StatePaths;
 
 /// How long a folder that could not be made or removed waits for another try.
@@ -334,7 +334,7 @@ fn tried(steps: &[(Milestone, Vec<ProofStep>)]) -> Option<&ProofStep> {
         .filter(|(milestone, _)| *milestone == Milestone::M1)
         .flat_map(|(_, steps)| steps)
         .filter(|s| {
-            s.kind == ProofKind::CliTranscript
+            matches!(s.kind, ProofKind::CliTranscript | ProofKind::HttpCheck)
                 && s.path == ProofPath::Success
                 && s.command.is_some()
         })
@@ -343,7 +343,7 @@ fn tried(steps: &[(Milestone, Vec<ProofStep>)]) -> Option<&ProofStep> {
 
 /// The command of `step` as run in `folder`. `display` is what a person pastes into a shell.
 fn command_in(folder: &Path, step: &ProofStep) -> CommandSpec {
-    let mut run = step.command.clone().expect("a tried step has a command");
+    let mut run = to_try(step).expect("a tried step has a command");
     let cwd = if run.cwd == "." {
         folder.to_path_buf()
     } else {
@@ -605,7 +605,7 @@ fn fingerprint(root: &Path, cancel: &AtomicBool) -> io::Result<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::cell::Cell;
     use std::ffi::OsStr;
     use std::time::{Duration, Instant};
@@ -621,7 +621,13 @@ mod tests {
     use crate::phase0::blueprint::save_blueprint;
     use crate::uxview::{EngineFacts, TodoVersions};
 
-    fn step(id: &str, path: &str, argv: &[&str], stdin: Option<&str>, exit: i64) -> ProofStep {
+    pub(in crate::manager) fn step(
+        id: &str,
+        path: &str,
+        argv: &[&str],
+        stdin: Option<&str>,
+        exit: i64,
+    ) -> ProofStep {
         serde_json::from_value(json!({
             "proof_id": id, "kind": "cli_transcript", "path": path, "area": null,
             "command": {
@@ -639,12 +645,12 @@ mod tests {
         .unwrap()
     }
 
-    fn shows() -> ProofStep {
+    pub(in crate::manager) fn shows() -> ProofStep {
         step("p1", "success", &["/bin/cat", "app.txt"], None, 0)
     }
 
     /// The blueprint of the Mock's web scenario with `steps` as the proofs of M1.
-    fn blueprint(steps: Vec<ProofStep>) -> Test<Blueprint> {
+    pub(in crate::manager) fn blueprint(steps: Vec<ProofStep>) -> Test<Blueprint> {
         let scenario: Value =
             serde_json::from_str(include_str!("../../../orch-mock/scenarios/s1_web.json"))?;
         let stored = scenario["script"]
@@ -890,6 +896,15 @@ mod tests {
             "cd '/a b/previews/G1' && PYTHONPATH=src:. PYTHONDONTWRITEBYTECODE=1 python3 -m notes \
              'it'\"'\"'s two words'"
         );
+    }
+
+    #[test]
+    fn a_server_is_offered_with_the_port_it_listens_on() {
+        let mut step = step("m1-http-1", "success", &["python3", "app.py"], None, 0);
+        step.kind = ProofKind::HttpCheck;
+        let run = command_in(Path::new("/p"), &step);
+        assert!(run.display.contains(" PORT=8000 "), "{}", run.display);
+        assert!(tried(&[(Milestone::M1, vec![step])]).is_some());
     }
 
     #[test]

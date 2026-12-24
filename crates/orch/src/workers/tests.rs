@@ -80,6 +80,7 @@ fn invoke(worker: &mut Bound, offering: &Offering) -> Result<Response, Failure> 
         effort: Some("low"),
         prompt: "fixture",
         write_deny: &[],
+        project: &Default::default(),
         timeout: LIMIT,
     })
 }

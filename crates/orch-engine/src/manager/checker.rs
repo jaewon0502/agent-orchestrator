@@ -221,6 +221,9 @@ fn scan(
     let changes = git.changes::<&str>(start, tree, &[])?;
     let paths = nonexec::check(git, &changes, spec, acceptance, collect, shadows)?;
     let mut failures: Vec<_> = paths.iter().map(|(code, _)| *code).collect();
+    if !nonexec::dependencies(git, &changes)?.is_empty() {
+        failures.push("dependency_unmanaged");
+    }
     let lossless = changes.iter().all(|c| c.path.to_str().is_some());
     let mut patch = added::parse(&git.diff_text::<&str>(start, tree, &[])?);
     let mut omitted = Vec::new();
