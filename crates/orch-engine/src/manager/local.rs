@@ -11,7 +11,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -28,14 +28,6 @@ use crate::{cards, protected};
 const CHECK_TIMEOUT: Duration = Duration::from_secs(1800);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(60);
 const TAIL: usize = 8 * 1024;
-/// The files that end pytest's search for a config, whatever they hold.
-const CONFIGS: [&str; 5] = [
-    "pytest.toml",
-    ".pytest.toml",
-    "pytest.ini",
-    ".pytest.ini",
-    "pyproject.toml",
-];
 /// Preflight results by the hash of the interpreter and its installed
 /// modules, so that a manager does not repeat the pytest runs every tick.
 type Probe = (Vec<String>, String);
@@ -423,34 +415,47 @@ struct Output {
     stdout: Vec<u8>,
 }
 
-/// Whether pytest finds a config at or above every path named in `args`. It then names test
-/// files from that config's folder, though the cards name them from the root of the
-/// repository. Only then does `--rootdir` change those names and nothing else: without such
-/// a config, pytest would also stop looking for one in the folders below.
-fn finds_config(work: &Path, args: &[String]) -> bool {
-    let mut above: Option<PathBuf> = None;
-    for arg in super::pytest_collect::path_args(args) {
-        let path = work.join(arg.split("::").next().unwrap_or_default());
-        let dir = if path.is_dir() {
-            path.as_path()
-        } else {
-            path.parent().unwrap_or(work)
-        };
-        above = Some(match above {
-            Some(all) => all
-                .components()
-                .zip(dir.components())
-                .take_while(|(a, b)| a == b)
-                .map(|(a, _)| a)
-                .collect(),
-            None => dir.to_owned(),
-        });
-    }
-    above.is_some_and(|dir| {
-        dir.ancestors()
-            .take_while(|dir| dir.starts_with(work))
-            .any(|dir| CONFIGS.iter().any(|name| dir.join(name).is_file()))
-    })
+/// Name the tests of `report` from the top of the repository, as the cards do. pytest names
+/// files from its rootdir, which is a subfolder when the config it takes lies there. That
+/// stays as it is, because configs, conftests and tests count on it, and is found from the
+/// names: it is at or above a path of `args`, and from it they lead to files under those
+/// paths. A name that leads nowhere from there stays too, as do those of the other folders
+/// when several are given and only one of them has a config.
+fn name_from_top(work: &Path, args: &[String], report: &mut JunitReport) {
+    let paths: Vec<PathBuf> = super::pytest_collect::path_args(args)
+        .map(|arg| {
+            let path = Path::new(arg.split("::").next().unwrap_or_default());
+            (path.components().filter(|c| *c != Component::CurDir)).collect()
+        })
+        .collect();
+    let leads = |root: &Path, file: &str| {
+        let file = root.join(file);
+        paths.iter().any(|path| file.starts_with(path)) && work.join(file).exists()
+    };
+    let file = |id: &str| id.split("::").next().unwrap_or_default().to_owned();
+    let files: BTreeSet<String> = (report.cases.iter().map(|case| file(&case.id)))
+        .chain(report.collection_errors.iter().map(|id| file(id)))
+        .collect();
+    // Of equals the last is taken: the top of the repository, then the first path.
+    let Some(root) = (paths.iter().rev())
+        .flat_map(|path| path.ancestors())
+        .max_by_key(|root| files.iter().filter(|file| leads(root, file)).count())
+        .filter(|root| !root.as_os_str().is_empty())
+        .and_then(Path::to_str)
+    else {
+        return;
+    };
+    let rename = |id: &mut String| {
+        if leads(Path::new(root), &file(id)) {
+            *id = format!("{root}/{id}");
+        }
+    };
+    report.cases.iter_mut().for_each(|c| rename(&mut c.id));
+    report.cases.sort_by(|a, b| a.id.cmp(&b.id));
+    report.collection_errors.iter_mut().for_each(rename);
+    report.collection_errors.sort();
+    (report.collection_missing.iter_mut()).for_each(|(id, ..)| rename(id));
+    report.collection_missing.sort();
 }
 
 impl Local {
@@ -614,11 +619,9 @@ impl Local {
         };
         dir.export(git, tree)?;
         let mut cmd = dir.command(&self.python)?;
-        cmd.args(["-B", "-m", "pytest"]);
-        if finds_config(&dir.work, &plan.argv[prefix..]) {
-            cmd.arg("--rootdir=.");
-        }
-        cmd.args(&plan.argv[prefix..]).envs(plan.env);
+        cmd.args(["-B", "-m", "pytest"])
+            .args(&plan.argv[prefix..])
+            .envs(plan.env);
         let site = dir.work.with_file_name("site");
         if let Some(source) = &self.source {
             let text = |path: &Path| {
@@ -634,7 +637,8 @@ impl Local {
         if site.join("outside").exists() {
             return Err(Problem::Infra);
         }
-        let report = dir.report(&plan.junit_path, &output.stdout, baseline)?;
+        let mut report = dir.report(&plan.junit_path, &output.stdout, baseline)?;
+        name_from_top(&dir.work, &plan.argv[prefix..], &mut report);
         Ok(Run {
             exit: output.exit,
             report,
@@ -1321,42 +1325,126 @@ def test_red():
         .unwrap();
         let git = Canonical::new(git, &bare);
         let work = root.path().join("work");
-        for (path, text) in [
-            (
-                "backend/pyproject.toml",
-                "[tool.pytest.ini_options]\npythonpath = [\"lib\"]\n",
-            ),
-            ("backend/lib/shop.py", "PRICE = 1\n"),
-            (
-                "backend/tests/test_app.py",
-                "import shop\n\ndef test_x():\n    assert shop.PRICE == 2\n",
-            ),
-            ("frontend/tests/test_page.py", "def test_y(): pass\n"),
-        ] {
+        let write = |path: &str, text: &str| {
             let path = work.join(path);
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(path, text).unwrap();
-        }
-        let tree = git.collect_tree(&work, &CollectOpts::default()).unwrap();
-        let mut check = DoneCriterion {
-            runner: PYTEST.into(),
-            argv: vec!["pytest".into(), "backend/tests/test_app.py".into()],
-            expect: Expect {
-                tests_min: 1,
-                failed: 0,
-                skipped: 0,
-            },
         };
-        let ids = |check: &DoneCriterion| {
-            let run = local.run(&git, &tree, check, false).unwrap();
-            assert_eq!(run.report.failed(), 1);
+        write("backend/lib/shop.py", "PRICE = 1\n");
+        write("backend/tests/data.txt", "2");
+        write(
+            "backend/tests/test_app.py",
+            r#"import shop
+
+def test_x(pytestconfig):
+    # What a config, a conftest and a test count on.
+    data = pytestconfig.rootpath / "tests/data.txt"
+    assert data.is_file()
+    assert shop.PRICE == int(data.read_text())
+
+def test_slow():
+    assert False
+"#,
+        );
+        write("frontend/tests/test_page.py", "def test_y(): pass\n");
+        let ids = |argv: &[&str]| {
+            let tree = git.collect_tree(&work, &CollectOpts::default()).unwrap();
+            let check = DoneCriterion {
+                runner: PYTEST.into(),
+                argv: argv.iter().map(|&arg| arg.to_owned()).collect(),
+                expect: Expect {
+                    tests_min: 1,
+                    failed: 0,
+                    skipped: 0,
+                },
+            };
+            let run = local.run(&git, &tree, &check, false).unwrap();
+            let failed = run.report.cases.iter().find(|c| c.id.ends_with("test_x"));
+            let failed = failed.map(|c| c.message.as_str()).unwrap_or_default();
+            assert!(failed.contains("1 == 2"), "{failed}");
             let cases = run.report.cases.into_iter();
             cases.map(|c| c.id).collect::<Vec<_>>()
         };
-        assert_eq!(ids(&check), ["backend/tests/test_app.py::test_x"]);
-        // The config is below what these have in common, and pytest still has to find it.
-        check.argv.push("frontend/tests".into());
-        assert_eq!(ids(&check).len(), 2);
+        for (name, config) in [
+            (
+                "pyproject.toml",
+                "[tool.pytest.ini_options]\npythonpath = [\"lib\"]\n\
+                 addopts = \"--deselect tests/test_app.py::test_slow\"\n",
+            ),
+            (
+                "setup.cfg",
+                "[tool:pytest]\npythonpath = lib\n\
+                 addopts = --deselect tests/test_app.py::test_slow\n",
+            ),
+            (
+                "tox.ini",
+                "[pytest]\npythonpath = lib\n\
+                 addopts = --deselect tests/test_app.py::test_slow\n",
+            ),
+        ] {
+            let name = format!("backend/{name}");
+            write(&name, config);
+            assert_eq!(
+                ids(&["pytest", "backend/tests/test_app.py"]),
+                ["backend/tests/test_app.py::test_x"],
+                "{name}"
+            );
+            // The config is below what these have in common, and pytest still has to find it.
+            let both = ids(&["pytest", "./backend/tests", "frontend/tests/"]);
+            assert_eq!(both.len(), 2, "{both:?}");
+            assert_eq!(both[0], "backend/tests/test_app.py::test_x", "{name}");
+            fs::remove_file(work.join(name)).unwrap();
+        }
+    }
+
+    #[test]
+    fn the_rootdir_of_a_report_is_told_by_the_files_it_names() {
+        let work = tempfile::tempdir().unwrap();
+        for path in ["a/t/test_a.py", "b/t/test_a.py", "t/test_a.py"] {
+            let path = work.path().join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "").unwrap();
+        }
+        for (args, named, want) in [
+            // From the top, from the folder with the config and from that of the tests.
+            (vec!["a/t"], vec!["a/t/test_a.py"], vec!["a/t/test_a.py"]),
+            (vec!["a/t"], vec!["t/test_a.py"], vec!["a/t/test_a.py"]),
+            (
+                vec!["a/t/test_a.py::test_x"],
+                vec!["test_a.py"],
+                vec!["a/t/test_a.py"],
+            ),
+            (vec!["t"], vec!["t/test_a.py"], vec!["t/test_a.py"]),
+            (vec![], vec!["a/t/test_a.py"], vec!["a/t/test_a.py"]),
+            // The config of the first folder is taken before that of the second.
+            (
+                vec!["a/t", "b/t"],
+                vec!["t/test_a.py"],
+                vec!["a/t/test_a.py"],
+            ),
+            (
+                vec!["a", "t"],
+                vec!["a/t/test_a.py", "t/test_a.py"],
+                vec!["a/t/test_a.py", "t/test_a.py"],
+            ),
+            // A name that leads nowhere stays.
+            (vec!["a/t"], vec!["x/test_b.py"], vec!["x/test_b.py"]),
+        ] {
+            let cases: String = (named.iter())
+                .map(|file| {
+                    let module = file.trim_end_matches(".py").replace('/', ".");
+                    format!(r#"<testcase classname="{module}" name="test_x" file="{file}"/>"#)
+                })
+                .collect();
+            let xml = format!(r#"<testsuite name="pytest">{cases}</testsuite>"#);
+            let mut report =
+                junit::parse_junit(xml.as_bytes(), Some(PYTEST), MAX_JUNIT_BYTES).unwrap();
+            let args: Vec<String> = args.into_iter().map(str::to_owned).collect();
+            name_from_top(work.path(), &args, &mut report);
+            let ids: Vec<_> = report.cases.iter().map(|c| c.id.clone()).collect();
+            let want: Vec<_> = want.iter().map(|file| format!("{file}::test_x")).collect();
+            assert_eq!(ids, want, "{args:?} {named:?}");
+        }
     }
 
     #[test]
