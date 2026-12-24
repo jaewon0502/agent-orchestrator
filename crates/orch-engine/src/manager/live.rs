@@ -7,7 +7,7 @@ use std::sync::{Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use orch_contract::{ActivityVerb, DisplayText, LimitObservation, QuotaSource, UxEventBody};
-use orch_harness::event::{Event, EventBody, RateLimit, RateStatus};
+use orch_harness::event::{ErrorKind, Event, EventBody, RateLimit, RateStatus};
 
 use super::ports::{ModelWindow, WorkerFailure};
 use crate::activity::ActivityTracker;
@@ -104,6 +104,16 @@ pub(super) fn past_limit(output: &Output) -> Option<WorkerFailure> {
             (None, Some(reset)) => WorkerFailure::LimitUntil(reset),
             (None, None) => WorkerFailure::LimitReached,
         })
+    })
+}
+
+/// Whether a CLI told that its provider refused a request for now (§4.4), other than one the
+/// CLI sends again by itself.
+pub(super) fn refused_for_now(output: &Output) -> bool {
+    output.events.iter().any(|event| {
+        matches!(&event.body, EventBody::Error(e)
+            if matches!(e.kind, ErrorKind::RateLimit | ErrorKind::Overloaded)
+                || matches!(e.http_status, Some(429 | 529)))
     })
 }
 
@@ -334,7 +344,7 @@ impl Live {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use orch_harness::event::{RateLimit, RateStatus, ToolUse};
+    use orch_harness::event::{ApiRetry, ErrorEvent, ErrorSource, RateLimit, RateStatus, ToolUse};
 
     fn output(at: f64, body: EventBody) -> Output {
         Output {
@@ -353,6 +363,36 @@ mod tests {
             overage_enabled: None,
             using_overage: None,
         })
+    }
+
+    #[test]
+    fn a_refusal_for_now_is_one_the_cli_did_not_retry_itself() {
+        let error = |kind, http_status| {
+            EventBody::Error(ErrorEvent {
+                kind,
+                source: ErrorSource::Stream,
+                http_status,
+                message: String::new(),
+            })
+        };
+        for (body, want) in [
+            (error(ErrorKind::RateLimit, None), true),
+            (error(ErrorKind::Overloaded, None), true),
+            (error(ErrorKind::Unknown, Some(529)), true),
+            (error(ErrorKind::Network, None), false),
+            (error(ErrorKind::Quota, None), false),
+            (
+                EventBody::ApiRetry(ApiRetry {
+                    error_kind: ErrorKind::RateLimit,
+                    ..ApiRetry::default()
+                }),
+                false,
+            ),
+            (rate(0.99, 9.0), false),
+        ] {
+            let told = output(1.0, body);
+            assert_eq!(refused_for_now(&told), want, "{told:?}");
+        }
     }
 
     #[test]

@@ -20,6 +20,7 @@ use super::end_mark::EndMark;
 use super::engine::{CardCache, Engine, Error, Result};
 use super::live::{Live, Output};
 use super::logins::{LoginCheck, Logins};
+use super::pace::Pace;
 use super::places::Places;
 use super::planning::{self, Planner, Planning};
 use super::ports::{Clock, Facts, LiveJudge, Pressure, Pump, WorkResult, WorkerFailure};
@@ -124,7 +125,8 @@ struct Running {
     peak: i64,
     /// The most it was measured to take so far; 0 before the first measurement.
     seen: i64,
-    pressure: Pressure,
+    /// Whether its provider refused a request for now.
+    refused: bool,
 }
 
 // Only a collectable pre-dispatch baseline can be shared by waiting
@@ -225,6 +227,8 @@ pub struct Resident<'a, P> {
     /// When git last gave up what it kept for finished cards ([`Self::free_disk`]).
     disk_freed: Option<f64>,
     binding_retry: BTreeMap<String, f64>,
+    /// How many workers each account takes after its provider refused some for now (§17.6).
+    pace: Pace,
     /// It ends for good: asked to by the program, or after an error a step cannot recover from.
     ending: bool,
     /// A person's full stop stands. It ends the manager too, unless the person lifts it first.
@@ -607,6 +611,7 @@ impl<'a, P: Pool> Resident<'a, P> {
             baseline_retry: None,
             disk_freed: None,
             binding_retry: BTreeMap::new(),
+            pace: Pace::default(),
             ending: false,
             full_stop,
             lease_loss_pause_pending: false,
@@ -1387,9 +1392,11 @@ impl<'a, P: Pool> Resident<'a, P> {
     fn hear(&mut self, now: f64) {
         let outputs = self.pool.heard();
         for (id, output) in &outputs {
-            if let Some(running) = self.running.get(id)
-                && let Some(limit) = super::live::past_limit(output)
-            {
+            let Some(running) = self.running.get_mut(id) else {
+                continue;
+            };
+            running.refused |= super::live::refused_for_now(output);
+            if let Some(limit) = super::live::past_limit(output) {
                 let (used, all) = (running.claim.work().offering, &running.config.all);
                 let _ = super::worker_failure::note_credits(&mut self.conn, limit, used, all, now);
             }
@@ -1654,6 +1661,16 @@ impl<'a, P: Pool> Resident<'a, P> {
                 first_error.get_or_insert(Error::Invalid("worker completion identity mismatch"));
                 continue;
             }
+            let refused = match &done.result {
+                WorkResult::Infra(WorkerFailure::AgyQuotaLeft) => true,
+                WorkResult::Infra(WorkerFailure::Transient) => running.refused,
+                _ => false,
+            };
+            if refused {
+                let owner = &job.offering.limit_owner;
+                let others = self.running_on(owner);
+                self.pace.refused(owner, others, self.clock.now());
+            }
             let ran_out = done.result.ran_out() && !running.claim.stop_requested();
             let mut finished = self.finish(&running, done.result);
             if finished.is_ok() && ran_out && running.seen > 0 {
@@ -1677,6 +1694,12 @@ impl<'a, P: Pool> Resident<'a, P> {
             }
         }
         first_error.map_or(Ok((changed, recorded_stop)), Err)
+    }
+
+    /// How many workers run on the account `owner`.
+    fn running_on(&self, owner: &str) -> usize {
+        let owners = self.running.values().map(|r| r.claim.work().offering);
+        owners.filter(|o| o.limit_owner == owner).count()
     }
 
     fn finish(&mut self, running: &Running, result: WorkResult) -> Result<()> {
@@ -2035,6 +2058,13 @@ impl<'a, P: Pool> Resident<'a, P> {
                 self.note_card_block(&card.id, Some("worker_unavailable"))?;
                 continue;
             }
+            // Something runs on an account that takes no more, so its end lets the card go on.
+            if config.quota.aimd_enabled {
+                config.workers.retain(|o| {
+                    let running = self.running_on(&o.limit_owner);
+                    !self.pace.full(&o.limit_owner, running, now)
+                });
+            }
             super::claim::choose_workers(&self.conn, card, &mut config, now)?;
             if config.workers.is_empty() {
                 continue;
@@ -2190,7 +2220,7 @@ impl<'a, P: Pool> Resident<'a, P> {
                 config,
                 peak,
                 seen: 0,
-                pressure: Pressure::default(),
+                refused: false,
             };
             self.places.gate.record_admit(&id, self.clock.now());
             let seat = bound.ok_or(Error::Invalid("claim has no worker binding"))?;

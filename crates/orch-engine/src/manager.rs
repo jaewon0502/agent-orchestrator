@@ -31,6 +31,7 @@ pub mod local;
 pub mod logins;
 mod merging;
 mod nonexec;
+mod pace;
 mod peaks;
 pub mod pinned;
 pub mod places;

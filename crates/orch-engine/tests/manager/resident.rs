@@ -11,7 +11,9 @@ use orch_engine::manager::claim::Claim;
 use orch_engine::manager::cli::CliWorker;
 use orch_engine::manager::live::Output;
 use orch_engine::manager::resident::{Completion, Pool, Resident, Step};
-use orch_harness::event::{Event, EventBody, RateLimit, RateStatus};
+use orch_harness::event::{
+    ErrorEvent, ErrorKind, ErrorSource, Event, EventBody, RateLimit, RateStatus,
+};
 
 use super::cli::{Straying, ledger};
 use super::*;
@@ -5640,6 +5642,74 @@ fn start_one_after_another(limit: impl Fn(&Connection, f64)) {
         .query_row("SELECT COUNT(*) FROM limit_state", [], |r| r.get(0))
         .unwrap();
     assert_eq!(left, 0);
+}
+
+/// §17.6: a worker that its provider refused for now halves the workers of its account, and
+/// one more may start after ten minutes. A run that failed for another reason, or the
+/// person's setting, leaves them as they are.
+#[test]
+fn an_account_that_refused_a_worker_takes_fewer_for_a_while() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let refusal = Event::new(
+        "codex",
+        EventBody::Error(ErrorEvent {
+            kind: ErrorKind::RateLimit,
+            source: ErrorSource::Stream,
+            http_status: Some(429),
+            message: String::new(),
+        }),
+    );
+    for (policy, told, failure, slower) in [
+        ("", true, WorkerFailure::Transient, true),
+        ("", false, WorkerFailure::AgyQuotaLeft, true),
+        ("", false, WorkerFailure::Transient, false),
+        ("", true, WorkerFailure::Timeout, false),
+        (
+            "[quota]\naimd_enabled = false\n",
+            true,
+            WorkerFailure::Transient,
+            false,
+        ),
+    ] {
+        let f = competing_cards();
+        apply_policy(&f.conn, policy, 2);
+        let clock = Manual(Cell::new(Fixed.now()));
+        let mut measure = || {
+            Some(MacPoint {
+                ts: clock.now(),
+                ..available().unwrap()
+            })
+        };
+        let pool = Script::default();
+        let mut judge = Judges::default();
+        let mut resident =
+            Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &clock).unwrap();
+        for _ in 0..3 {
+            resident.step(&mut judge).unwrap();
+            clock.0.set(clock.now() + MAX_WAIT_S);
+        }
+        assert_eq!(resident.active(), 3);
+        if told {
+            let id = pool.starts.borrow()[0].work().attempt_id.to_owned();
+            let output = Output::now("", vec![refusal.clone()]);
+            pool.outputs.borrow_mut().push((id, output));
+        }
+        pool.finish(0, WorkResult::Infra(failure));
+        let refused = clock.now();
+        resident.step(&mut judge).unwrap();
+        pool.finish(1, blocked());
+        for wait in [0., 200., 400., 599.] {
+            clock.0.set(refused + wait);
+            resident.step(&mut judge).unwrap();
+        }
+        let case = format!("{policy} {told} {failure:?}");
+        assert_eq!(resident.active() == 1, slower, "{case}");
+        clock.0.set(refused + 600.);
+        resident.step(&mut judge).unwrap();
+        assert!(resident.active() > 1, "{case}");
+    }
 }
 
 /// Two routes of two accounts for chores, the critic's first.
