@@ -743,22 +743,29 @@ fn accepts_replan(s: &Snapshot, row: &TodoItem) -> Option<P> {
     row_params(s, row, ActionKind::HoldAcceptReplan)
 }
 
-fn write(v: &View, id: &str, text: String) -> Option<Request> {
+fn write(v: &View, id: &str, text: String) -> Result<Request, T> {
     if id == FEEDBACK {
         let goal_id = v.goal.goal_id.clone();
         let params = P::FeedbackSubmit { goal_id, text };
-        return Some(Request::about(&v.goal.goal_id, params));
+        return Ok(Request::about(&v.goal.goal_id, params));
     }
-    let (row, d) = (open_hold(v)?, report(v)?);
+    let Some((row, d)) = open_hold(v).zip(report(v)) else {
+        return Err(T::NotNow);
+    };
     let offered = answers(v, row, d)
         .iter()
         .any(|a| a.action == ActionKind::HoldRetryHint);
+    if id != HINT || !offered {
+        return Err(T::NotNow);
+    }
+    if text.chars().count() > HINT_MAX {
+        return Err(T::TooLong);
+    }
     let params = P::HoldRetryHint {
         card_id: d.card_id.clone(),
         hint: text,
     };
-    let fits = matches!(&params, P::HoldRetryHint { hint, .. } if hint.chars().count() <= HINT_MAX);
-    (id == HINT && offered && fits).then(|| *on_hold(row, params))
+    Ok(*on_hold(row, params))
 }
 
 pub(super) fn key_name(code: KeyCode) -> Option<String> {

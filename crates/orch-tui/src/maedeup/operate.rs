@@ -2420,11 +2420,10 @@ impl Operate {
                 if given.is_some_and(|given| given.trim() == text) {
                     return self.tell(T::EditFirst);
                 }
-                let request = self
-                    .page()
-                    .and_then(|(m, view)| (m.write)(&view, &id, text));
+                let request = self.page().map(|(m, view)| (m.write)(&view, &id, text));
                 return match request {
-                    Some(request) => self.submit_request(request, true, now),
+                    Some(Ok(request)) => self.submit_request(request, true, now),
+                    Some(Err(why)) => self.tell(why),
                     None => self.tell(T::NotNow),
                 };
             }
