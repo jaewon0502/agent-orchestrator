@@ -698,6 +698,17 @@ pub(super) fn offering_available(
             .is_some_and(|m| m.contains(&o.model))
 }
 
+/// The route a person picked for a card: it takes no other.
+pub(super) fn pinned_offering(
+    conn: &Connection,
+    card: &str,
+) -> std::result::Result<Option<String>, StoreError> {
+    if orch_store::user_version(conn)? < 4 {
+        return Ok(None);
+    }
+    Ok(orch_store::v4::get_card_v4_fields(conn, card)?.and_then(|f| f.pinned_offering))
+}
+
 pub(super) fn event(
     tx: &Transaction<'_>,
     kind: &str,

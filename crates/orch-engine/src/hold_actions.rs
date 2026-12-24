@@ -2417,7 +2417,7 @@ mod tests {
 
     #[test]
     fn retry_with_route_clears_retry_backoff_and_rejects_disabled_or_stopped_routes() {
-        let (_dir, mut conn) = setup_held_db();
+        let (dir, mut conn) = setup_held_db();
         // Seed a disabled offering and a stale CardRetry blocking `google` for 1 hour.
         let mut blocked_vendors = std::collections::BTreeSet::new();
         blocked_vendors.insert("google".to_owned());
@@ -2519,47 +2519,107 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        let can_dir = _dir.path().join("can.git");
+        assert_eq!(
+            planned(&dir, &mut conn, NOW + 2.0).as_deref(),
+            Some("offering-b")
+        );
+    }
+
+    /// The route the scheduler gives C00014 at `now`, with `offering-a` ahead of `offering-b`.
+    fn planned(dir: &tempfile::TempDir, conn: &mut Connection, now: f64) -> Option<String> {
         let git_runner = crate::gitops::Git::new(
-            &_dir.path().join("gitconfig"),
+            &dir.path().join("gitconfig"),
             crate::gitops::GitOptions::default(),
         )
         .unwrap();
-        let git = crate::gitops::Canonical::new(git_runner, &can_dir);
-        let offering_a = crate::router::Offering {
-            id: "offering-a".into(),
-            harness: "claude".into(),
+        let git = crate::gitops::Canonical::new(git_runner, &dir.path().join("can.git"));
+        let offering = |id: &str, vendor: &str| crate::router::Offering {
+            id: id.into(),
+            harness: "fake".into(),
             route: "sub".into(),
-            model_alias: "sonnet".into(),
-            model: "claude-sonnet".into(),
+            model_alias: vendor.into(),
+            model: format!("{vendor}-model"),
             effort: None,
-            model_vendor: "anthropic".into(),
-            limit_owner: "acct-a".into(),
+            model_vendor: vendor.into(),
+            limit_owner: id.into(),
         };
-        let offering_b = crate::router::Offering {
-            id: "offering-b".into(),
-            harness: "agy".into(),
-            route: "sub".into(),
-            model_alias: "gemini".into(),
-            model: "gemini-pro".into(),
-            effort: None,
-            model_vendor: "google".into(),
-            limit_owner: "acct-b".into(),
-        };
-        let offerings = vec![offering_a.clone(), offering_b.clone()];
-        let verifiers = vec![offering_a];
-        let card_row = read::get_card(&conn, "C00014").unwrap().unwrap();
-        let card = crate::manager::codec::card_from_row(&card_row).unwrap();
-        let cards = vec![card.clone()];
-        let clock = FixedClock(NOW + 2.0);
+        let offerings = [
+            offering("offering-a", "anthropic"),
+            offering("offering-b", "google"),
+        ];
+        let row = read::get_card(conn, "C00014").unwrap().unwrap();
+        let card = crate::manager::codec::card_from_row(&row).unwrap();
+        let clock = FixedClock(now);
         let engine = crate::manager::Engine::for_phase_test(
-            &mut conn, "R1", &git, &offerings, &verifiers, &clock,
+            conn, "R1", &git, &offerings, &offerings, &clock,
         );
         let picked = engine
-            .planned_route_for_test(&cards, &card)
-            .unwrap()
-            .expect("pinned offering-b must be dispatchable after retry_with_route");
-        assert_eq!(picked.0.id, "offering-b");
+            .planned_route_for_test(std::slice::from_ref(&card), &card)
+            .unwrap();
+        picked.map(|(offering, _)| offering.id)
+    }
+
+    /// The scheduler keeps a build away from the author of its tests and from a route that
+    /// just failed. Neither stands in the way of the route a person picked.
+    #[test]
+    fn a_picked_route_wins_over_the_tests_author_and_a_transient_failure() {
+        let (dir, mut conn) = setup_held_db();
+        orch_store::write(&mut conn, |tx| {
+            tx.execute(
+                "INSERT INTO cards (id, goal_id, repo_id, lineage_id, slug, kind, spec, state, \
+                 created_at, updated_at) \
+                 SELECT 'C00013', goal_id, repo_id, lineage_id, 'test-401', 'test', '{}', \
+                 'pinned', 1, 1 FROM cards WHERE id = 'C00014'",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO attempts (id, card_id, lineage_id, role, offering_id, host_id, \
+                 base_sha, start_tree, started_at, ended_at, outcome, result_tree) \
+                 VALUES ('A00001', 'C00013', 'L1', 'test', 'offering-b', 'local', 'b', 's', 1, \
+                 2, 'succeeded', 't')",
+                [],
+            )?;
+            tx.execute(
+                "UPDATE cards SET spec = json_set(spec, '$.acceptance', json( \
+                 '{\"card\":\"C00013\",\"paths\":[\"tests/**\"],\"test_ids\":[\"test_401\"]}')) \
+                 WHERE id = 'C00014'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let ready = |conn: &Connection| {
+            conn.execute("UPDATE cards SET state = 'ready' WHERE id = 'C00014'", [])
+                .unwrap()
+        };
+        retry_with_hint(&mut conn, "C00014", "Return 401", NOW).unwrap();
+        ready(&conn);
+        assert_eq!(
+            planned(&dir, &mut conn, NOW).as_deref(),
+            Some("offering-a"),
+            "without a pick the author of the tests stays out"
+        );
+
+        conn.execute("UPDATE cards SET state = 'held' WHERE id = 'C00014'", [])
+            .unwrap();
+        retry_with_route(&mut conn, "C00014", "offering-b", NOW).unwrap();
+        ready(&conn);
+        assert_eq!(planned(&dir, &mut conn, NOW).as_deref(), Some("offering-b"));
+
+        orch_store::write(&mut conn, |tx| {
+            let retry = work::CardRetry {
+                not_before: NOW + 30.0,
+                avoid: ["offering-b".to_owned()].into(),
+                ..work::CardRetry::default()
+            };
+            work::save_card_retry(tx, "C00014", &retry, NOW)
+        })
+        .unwrap();
+        assert_eq!(planned(&dir, &mut conn, NOW), None);
+        assert_eq!(
+            planned(&dir, &mut conn, NOW + 30.0).as_deref(),
+            Some("offering-b")
+        );
     }
 
     struct FixedClock(f64);

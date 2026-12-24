@@ -16,7 +16,8 @@ use super::claim::{Claim, Inputs, StopKind};
 use super::cli::Usage;
 use super::end_mark::{EndMark, Source};
 use super::engine::{
-    Engine, Error, LOCK, Result, event, key, last_success, state, test_ids, tree_paths,
+    Engine, Error, LOCK, Result, event, key, last_success, pinned_offering, state, test_ids,
+    tree_paths,
 };
 use super::holds::{hold, strike};
 use super::ports::{Check, CheckResult, Facts, Work, WorkResult, WorkerFailure};
@@ -224,11 +225,14 @@ impl Engine<'_> {
         if retry.not_before > self.now() {
             return Ok(None);
         }
+        // The route a person picked for the card stands over the two preferences below.
+        let pin = pinned_offering(self.conn, &card.id)?;
         let mut routes: Vec<_> =
             self.offerings
                 .iter()
                 .filter(|o| {
-                    self.available(o)
+                    pin.as_ref().is_none_or(|id| *id == o.id)
+                        && self.available(o)
                         && !retry.blocked_vendors.contains(&o.model_vendor)
                         && (card.spec.kind != CardKind::Build
                             || self.verifiers.iter().any(|v| {
@@ -247,16 +251,6 @@ impl Engine<'_> {
         // When both preferences cannot hold, avoid the test author first.
         if routes.iter().any(|o| !retry.avoid.contains(&o.id)) {
             routes.retain(|o| !retry.avoid.contains(&o.id));
-        }
-        if orch_store::user_version(self.conn)? >= 4
-            && let Some(pin_id) = orch_store::v4::get_card_v4_fields(self.conn, &card.id)?
-                .and_then(|f| f.pinned_offering)
-        {
-            if routes.iter().any(|o| o.id == pin_id) {
-                routes.retain(|o| o.id == pin_id);
-            } else {
-                return Ok(None);
-            }
         }
         let ladder = router::effort_ladder(&routes, card.spec.size_planned);
         Ok(router::ladder_step(&ladder, lin.strikes as usize).cloned())

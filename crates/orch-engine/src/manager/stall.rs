@@ -395,8 +395,10 @@ impl World<'_> {
     ) -> Result<Option<Stall>, StoreError> {
         if let Ok(config) = applied::routes(self.conn, kind_str(card.spec.kind)) {
             let build = card.spec.kind == CardKind::Build;
+            let pin = engine::pinned_offering(self.conn, &card.id)?;
             let routed = config.workers.iter().any(|o| {
-                self.available(o)
+                pin.as_ref().is_none_or(|id| *id == o.id)
+                    && self.available(o)
                     && !retry.blocked_vendors.contains(&o.model_vendor)
                     && (!build
                         || config
@@ -404,19 +406,7 @@ impl World<'_> {
                             .iter()
                             .any(|v| self.available(v) && !router::same_model(&o.model, &v.model)))
             });
-            let pinned = if orch_store::user_version(self.conn)? >= 4 {
-                orch_store::v4::get_card_v4_fields(self.conn, &card.id)?
-                    .and_then(|f| f.pinned_offering)
-            } else {
-                None
-            };
-            let pin_gone = pinned.is_some_and(|id| {
-                !config
-                    .workers
-                    .iter()
-                    .any(|o| o.id == id && self.available(o))
-            });
-            if !routed || pin_gone {
+            if !routed {
                 return Ok(Some(Stall::NoRoute));
             }
             let policy = config

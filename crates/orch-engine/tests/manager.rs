@@ -891,6 +891,24 @@ fn content_refusals_without_another_vendor_hold_only_the_card() {
     }
 }
 
+/// Another vendor is there, but the person picked this one: the choice goes back to them.
+#[test]
+fn a_content_refusal_of_the_picked_route_holds_the_card() {
+    let mut f = Fixture::new(false);
+    let picked = &f.offerings[0].id;
+    f.conn
+        .execute(
+            "UPDATE cards SET pinned_offering = ?1 WHERE id = ?2",
+            [picked.as_str(), CARD],
+        )
+        .unwrap();
+    let refused = WorkResult::Infra(WorkerFailure::PolicyBlock);
+    f.worker.results.push_back(refused);
+    assert!(f.engine().tick().unwrap());
+    let hold = read::card_hold(&f.conn, CARD).unwrap().unwrap();
+    assert_eq!(hold.kind.as_deref(), Some("infra"));
+}
+
 #[test]
 fn worker_login_and_quota_errors_change_routes_without_delaying_the_card() {
     for (failure, outcome, next_model) in [
