@@ -759,6 +759,39 @@ pub fn record_workspace_opened_with_tree(
     .map_err(Into::into)
 }
 
+/// Keep with the open workspace of `card_id` why the fix in it was not taken, as a code. The
+/// refusals of one workspace are counted: the same reason twice does not read the same.
+pub(crate) fn refuse_workspace(
+    tx: &Transaction<'_>,
+    card_id: &str,
+    why: &str,
+    now: f64,
+) -> Result<(), StoreError> {
+    let key = workspace_kv_key(card_id);
+    let Some(Value::Object(mut ws)) = read::kv_get(tx, &key)? else {
+        return Ok(());
+    };
+    let before = ws.get("refused").and_then(|r| r.get("n"));
+    let n = before.and_then(Value::as_u64).unwrap_or(0) + 1;
+    ws.insert("refused".to_owned(), json!({"n": n, "why": why, "at": now}));
+    kv_set(tx, &key, &Value::Object(ws), now)
+}
+
+/// `manual_fix#<n>:<why>` for the last refusal of a fix of the held `card`, if there was one
+/// since the hold began.
+pub(crate) fn workspace_refusal(
+    conn: &Connection,
+    card: &read::CardRow,
+) -> Result<Option<String>, StoreError> {
+    let ws = read::kv_get(conn, &workspace_kv_key(&card.id))?;
+    let told = ws.as_ref().and_then(|ws| {
+        let refused = ws.get("refused")?;
+        let (n, why) = (refused.get("n")?.as_u64()?, refused.get("why")?.as_str()?);
+        (refused.get("at")?.as_f64()? >= card.updated_at).then(|| format!("manual_fix#{n}:{why}"))
+    });
+    Ok(told)
+}
+
 /// Record a collected human workspace tree as an `offering_id = "human"` worker attempt
 /// (DESIGN.md:2618).
 ///

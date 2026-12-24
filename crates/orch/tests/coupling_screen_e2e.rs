@@ -5,6 +5,7 @@
 //! are written below, so no login, network or paid call is used.
 #![cfg(unix)]
 
+use std::cmp::Ordering;
 use std::fs;
 use std::hash::{BuildHasher, RandomState};
 use std::io::Write as _;
@@ -550,6 +551,43 @@ impl Screen<'_> {
         }
     }
 
+    /// Choose an answer of the open hold by its row, for answers that share a key, until the
+    /// page is the `next` one. The arrows follow the drawn mark, which goes back to the top when
+    /// the page reads its answers again.
+    #[track_caller]
+    fn picks(&mut self, answer: &str, next: impl Fn(&str) -> bool) -> String {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let page = self.page();
+            if next(&page) {
+                return page;
+            }
+            if Instant::now() >= deadline {
+                self.fails(answer, &page);
+            }
+            let line = |is: &dyn Fn(&str) -> bool| page.lines().position(is);
+            let (at, to) = (line(&|l| l.starts_with(" ▸")), line(&|l| has(l, answer)));
+            let (Some(at), Some(to)) = (at, to) else {
+                thread::sleep(Duration::from_millis(50));
+                continue;
+            };
+            match at.cmp(&to) {
+                // The mark was back at the top when Enter came: that asks for a hint.
+                _ if has(&page, "ui.operate.ask.hint") => self.press("\u{1b}"),
+                Ordering::Less => self.press("\u{1b}[B"),
+                Ordering::Greater => self.press("\u{1b}[A"),
+                Ordering::Equal => {
+                    self.press("\r");
+                    let slow = Instant::now() + Duration::from_secs(5);
+                    while Instant::now() < slow && !next(&self.page()) {
+                        thread::sleep(Duration::from_millis(50));
+                    }
+                }
+            }
+            thread::sleep(Duration::from_millis(300));
+        }
+    }
+
     /// The completion briefing, which opens by itself unless a person is on another page.
     #[track_caller]
     fn briefed(&mut self) {
@@ -1077,6 +1115,45 @@ fn a_blocked_card_is_held_alone_and_goes_on_once_a_person_says_so() {
         ["build", "judge", "whole-test", "judge"]
     );
     assert_eq!(home.status()["goals"][0]["cards_merged"], 5);
+}
+
+/// A person's own fix is checked while the screen waits. One that fails says why on the card's
+/// row, and the same folder can be handed in again.
+#[test]
+fn a_persons_own_fix_that_fails_says_why_and_is_taken_once_it_passes() {
+    let home = Home::new();
+    home.mark("blocks-build");
+    let mut orch = home.running();
+    home.until("the hold", |s| s["goals"][0]["held"] == 1);
+    orch.goes("\r", "action.hold_workspace_done.label");
+    // The page tells the folder.
+    let told = |p: &str| p.contains("/human/C00002");
+    let page = orch.picks("action.hold_open_workspace.label", told);
+    let mut words = page.split_whitespace();
+    let folder = Path::new(words.find(|w| w.ends_with("/human/C00002")).unwrap());
+    fs::create_dir_all(folder.join("src/notes")).unwrap();
+    fs::write(folder.join("src/notes/add.py"), "whole\n").unwrap();
+
+    let asks = |p: &str| has(p, "ui.operate.keys.dialog");
+    home.mark("fails-tests");
+    orch.picks("action.hold_workspace_done.label", asks);
+    orch.press("\r");
+    let waits = [
+        "ui.operate.keys.dialog",
+        "ui.operate.sending",
+        "ui.operate.settling",
+    ];
+    orch.until("the end of the wait", |p| !waits.iter().any(|k| has(p, k)));
+    orch.press("\u{1b}");
+    orch.until("why", |p| p.contains("manual_fix#1:check_failed:"));
+    assert_eq!(home.status()["goals"][0]["held"], 1);
+
+    home.unmark("fails-tests");
+    orch.goes("\r", "action.hold_workspace_done.label");
+    orch.picks("action.hold_workspace_done.label", asks);
+    orch.press("\r");
+    home.until("the end of the hold", |s| s["goals"][0]["held"] == 0);
+    orch.until("a row without the reason", |p| !p.contains("manual_fix#"));
 }
 
 /// Nothing is there yet: orch makes the repository, and its own first commit.

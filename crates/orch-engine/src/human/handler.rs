@@ -923,7 +923,10 @@ impl Board {
         };
         let mut feed = lock(&self.feed);
         let sent = match feed.as_mut() {
-            Some(feed) => feed.refresh(conn, facts, now)?,
+            Some(feed) => {
+                let sent = feed.refresh(conn, facts, now)?;
+                sent + feed.emit(accepted::past_holds(feed.snapshot()), now)
+            }
             None => {
                 *feed = Some(Feed::start(conn, facts, now)?);
                 *lock(&self.sent) = Instant::now();
@@ -1184,7 +1187,7 @@ impl Board {
 
     /// The run mode in force: the applied policy's when a control folder is read, since the
     /// facts of this step were built before a policy applied during it.
-    fn live_run_mode(&self, conn: &Connection, facts: &EngineFacts) -> RunMode {
+    pub(crate) fn live_run_mode(&self, conn: &Connection, facts: &EngineFacts) -> RunMode {
         self.control
             .as_ref()
             .and_then(|_| crate::manager::apply::applied_policy(conn))
@@ -2938,6 +2941,15 @@ impl Board {
     #[cfg(test)]
     pub(crate) fn shown(&self) -> Option<orch_contract::Snapshot> {
         lock(&self.feed).as_ref().map(|f| f.snapshot().clone())
+    }
+
+    /// The events the screens were sent after `seq`.
+    #[cfg(test)]
+    pub(crate) fn sent_after(&self, seq: i64) -> Vec<orch_contract::UxEvent> {
+        match lock(&self.feed).as_ref().map(|f| f.since(seq)) {
+            Some(Catchup::Events(events)) => events,
+            _ => Vec::new(),
+        }
     }
 
     /// The lease in the feed the screens read.

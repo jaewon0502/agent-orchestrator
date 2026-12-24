@@ -86,6 +86,8 @@ pub(super) struct HoldRow<'a> {
     pub blocked: bool,
     pub strikes: i64,
     pub premise_report: Option<PremiseReport>,
+    /// Why the person's own fix was not taken, as a code.
+    pub refused: Option<String>,
 }
 
 /// An unread completion briefing that gets an `fyi` row (`briefing_unread:<id>`).
@@ -524,6 +526,10 @@ fn unhold_row(hold: &HoldRow<'_>) -> TodoItem {
         actions,
     );
     item.premise_report = hold.premise_report.clone();
+    item.detail = hold
+        .refused
+        .as_ref()
+        .map(|why| shown(why, TextOrigin::Engine));
     item
 }
 

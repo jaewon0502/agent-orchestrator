@@ -17,8 +17,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{Builder, JoinHandle};
 
 use orch_contract::{
-    ActionParams, ActionRequest, ActionResponse, ActionStatus, Banner, MessageKey, MessageRef,
-    Scalar, UxEventBody,
+    ActionParams, ActionRequest, ActionResponse, ActionStatus, Banner, CardState, MessageKey,
+    MessageRef, Scalar, Snapshot, UxEventBody,
 };
 use orch_store::{Connection, StoreError, Transaction};
 use serde_json::{Map, Value, json};
@@ -26,11 +26,13 @@ use serde_json::{Map, Value, json};
 use super::{Board, ErrorCode, UndoCheck, lock, message, refused};
 use crate::events::{self, Level};
 use crate::gitops::Canonical;
-use crate::hold_actions::{HoldActionOutcome, complete_workspace_fix_with_tree, workspace_kv_key};
+use crate::hold_actions::{
+    HoldActionOutcome, complete_workspace_fix_with_tree, refuse_workspace, workspace_kv_key,
+};
 use crate::manager::undo::{
-    ConfiguredUndoChecks, FULL_TEST, LandingBlockReason, ReadyGoalUndo, ReadyLastUndo,
-    RevertCheckScope, UndoError, UndoGoalOutcome, UndoLastOutcome, apply_undo_goal,
-    apply_undo_last_merge, load_configured_undo_checks,
+    ConfiguredUndoChecks, FULL_TEST, ReadyGoalUndo, ReadyLastUndo, RevertCheckScope, UndoError,
+    UndoGoalOutcome, UndoLastOutcome, apply_undo_goal, apply_undo_last_merge,
+    load_configured_undo_checks,
 };
 use crate::uxview::EngineFacts;
 
@@ -141,8 +143,6 @@ enum Refusal {
     Check(String),
     /// Main, the goal, the card or the landed branch is not as it was.
     Changed,
-    /// The undo is done, but the branch it had landed on could not follow yet.
-    Unsynced(LandingBlockReason),
     /// A full stop, a lost screen or the end of the manager ended the checks.
     Stopped,
     Git,
@@ -169,7 +169,7 @@ impl Refusal {
                     .insert("check_id".to_owned(), Scalar::Str(id.clone()));
                 told
             }
-            Self::Changed | Self::Unsynced(_) | Self::Stopped => message(MessageKey::ErrorConflict),
+            Self::Changed | Self::Stopped => message(MessageKey::ErrorConflict),
             Self::Git => message(MessageKey::PrepareDetailGitError),
             Self::Internal => message(MessageKey::ErrorInternal),
         }
@@ -180,11 +180,22 @@ impl Refusal {
         match self {
             Self::Check(id) => format!("{what} refused: check {id} failed"),
             Self::Changed => format!("{what} refused: state changed"),
-            Self::Unsynced(why) => format!("{what} done, its landed branch not yet: {why:?}"),
             Self::Stopped => format!("{what} refused: stopped while its checks ran"),
             Self::Git => format!("{what} failed: git error"),
             Self::Internal => format!("{what} failed: internal error"),
         }
+    }
+
+    /// The same as a code, for a row of the to-do board.
+    fn code(&self) -> String {
+        match self {
+            Self::Check(id) => return format!("check_failed:{id}"),
+            Self::Changed => "changed",
+            Self::Stopped => "stopped",
+            Self::Git => "git_error",
+            Self::Internal => "internal",
+        }
+        .to_owned()
     }
 }
 
@@ -319,13 +330,8 @@ impl Board {
         let feed = lock(&self.feed);
         let shown = feed.as_ref()?.snapshot();
         let refusal = |b: &&Banner| b.banner_id == told && matches!(b.kind.as_str(), UNDO | HOLD);
-        let banner = shown.banners.iter().find(refusal)?.clone();
-        Some(UxEventBody::Banner {
-            banner: Banner {
-                expires_at: Some(shown.at),
-                ..banner
-            },
-        })
+        let banner = shown.banners.iter().find(refusal)?;
+        Some(expired(banner, shown.at))
     }
 
     /// The person is asked to confirm such an action again: what the last try told goes now. A
@@ -437,16 +443,31 @@ impl Board {
                     .map_or_else(String::new, |t| t.merge_id.clone());
                 let guard = &self.folder_guard;
                 let done = passed.and_then(|()| {
-                    match apply_undo_goal(conn, &canonical, Some(&source), guard, ready, now)? {
+                    let mut reverts = match apply_undo_goal(
+                        conn,
+                        &canonical,
+                        Some(&source),
+                        guard,
+                        ready,
+                        now,
+                    )? {
                         UndoGoalOutcome::Undone {
-                            mut revert_merge_ids,
+                            revert_merge_ids, ..
+                        } => revert_merge_ids,
+                        // Done as well. The manager goes on trying to take the landed branch
+                        // along (`recover_pending_reverts`).
+                        UndoGoalOutcome::LandingSyncFailed {
+                            revert_merge_ids,
+                            reason,
                             ..
-                        } => revert_merge_ids.pop().ok_or(Refusal::Internal),
-                        UndoGoalOutcome::LandingSyncFailed { reason, .. } => {
-                            Err(Refusal::Unsynced(reason))
+                        } => {
+                            let why = format!("undo done, its landed branch not yet: {reason:?}");
+                            log_undo(conn, &goal_id, &repo_id, &why, now);
+                            revert_merge_ids
                         }
-                        _ => Err(Refusal::Changed),
-                    }
+                        _ => return Err(Refusal::Changed),
+                    };
+                    reverts.pop().ok_or(Refusal::Internal)
                 });
                 undo_told(conn, goal_id, &repo_id, target, done, now)
             }
@@ -476,6 +497,32 @@ impl Board {
         let _ = self.publish(conn, facts, now);
         self.emit_events(events, now);
         true
+    }
+}
+
+/// Take the refusals back whose card is held no more: another way out of the hold was found.
+pub(super) fn past_holds(shown: &Snapshot) -> Vec<UxEventBody> {
+    let held = |told: &str| {
+        shown
+            .cards
+            .iter()
+            .any(|c| c.state == CardState::Held && hold_banner(&c.card_id) == told)
+    };
+    shown
+        .banners
+        .iter()
+        .filter(|b| b.kind == HOLD && !held(&b.banner_id))
+        .map(|b| expired(b, shown.at))
+        .collect()
+}
+
+/// The event that takes `banner` back: it is over at `at`.
+fn expired(banner: &Banner, at: f64) -> UxEventBody {
+    UxEventBody::Banner {
+        banner: Banner {
+            expires_at: Some(at),
+            ..banner.clone()
+        },
     }
 }
 
@@ -518,25 +565,29 @@ fn undo_told(
         }
         Err(why) => why,
     };
-    let _ = orch_store::write(conn, |tx| {
-        let state = orch_store::read::get_goal(tx, &goal_id)?.map(|g| g.state);
-        warn(
-            tx,
-            "goal_state",
-            &[("goal", &goal_id), ("repo", repo_id)],
-            json!({"state": state, "reason": why.reason("undo")}),
-            now,
-        )
-    });
-    let mut told = vec![banner(undo_banner(&goal_id), UNDO, &why)];
-    if !matches!(why, Refusal::Unsynced(_)) {
-        told.push(UxEventBody::Undo {
+    log_undo(conn, &goal_id, repo_id, &why.reason("undo"), now);
+    vec![
+        banner(undo_banner(&goal_id), UNDO, &why),
+        UxEventBody::Undo {
             goal_id,
             merge_id: target,
             state: "failed".to_owned(),
-        });
-    }
-    told
+        },
+    ]
+}
+
+/// Log `reason` for the undo of `goal_id`.
+fn log_undo(conn: &mut Connection, goal_id: &str, repo_id: &str, reason: &str, now: f64) {
+    let _ = orch_store::write(conn, |tx| {
+        let state = orch_store::read::get_goal(tx, goal_id)?.map(|g| g.state);
+        warn(
+            tx,
+            "goal_state",
+            &[("goal", goal_id), ("repo", repo_id)],
+            json!({"state": state, "reason": reason}),
+            now,
+        )
+    });
 }
 
 /// Record the person's checked fix, if the card still waits for the one they said is done.
@@ -559,8 +610,9 @@ fn finish_workspace(
     }
 }
 
-/// Log why the card stays held. Its row changes too: a screen that waits for the accepted
-/// action goes on once what it shows of the card is no longer the same.
+/// Log why the card stays held, and keep it for the hold's row: a screen that waits for the
+/// accepted action goes on once what it shows of the card is no longer the same. The card itself
+/// does not change, which would make the hold look new.
 fn keep_held(
     tx: &Transaction<'_>,
     card_id: &str,
@@ -572,10 +624,7 @@ fn keep_held(
     let Some(card) = orch_store::read::get_card(tx, card_id)? else {
         return Ok(());
     };
-    tx.execute(
-        "UPDATE cards SET updated_at = ?2 WHERE id = ?1 AND state = 'held'",
-        (card_id, now),
-    )?;
+    refuse_workspace(tx, card_id, &why.code(), now)?;
     warn(
         tx,
         "card_state",

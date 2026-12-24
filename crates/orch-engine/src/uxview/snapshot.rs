@@ -19,6 +19,7 @@ use serde_json::Value;
 use super::todo::{self, HoldRow, Inputs};
 use super::{EngineFacts, TodoVersions, day_start, shown};
 use crate::control::PAUSE_KV_KEY;
+use crate::hold_actions::workspace_refusal;
 use crate::human::wire::MAX_MESSAGE_BYTES;
 use crate::manager::stall::{self, Stall};
 use crate::model::{GoalState, parse_kind};
@@ -726,6 +727,7 @@ fn holds<'a>(
                 blocked: true,
                 strikes: 0,
                 premise_report: None,
+                refused: workspace_refusal(conn, c.row)?,
             }),
             _ => {}
         }
@@ -757,6 +759,7 @@ fn holds<'a>(
             blocked: false,
             strikes,
             premise_report,
+            refused: workspace_refusal(conn, card)?,
         });
     }
     Ok(rows)

@@ -3,8 +3,8 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use orch_contract::{
-    ActionParams, ActionRequest, ActionResponse, ActionStatus, Banner, Expect, LandingTarget,
-    MessageKey, Snapshot,
+    ActionParams, ActionRequest, ActionResponse, ActionResult, ActionStatus, Banner, Expect,
+    LandingTarget, LeaseState, MessageKey, RunMode, Snapshot, TodoItem, UxEventBody,
 };
 
 use super::*;
@@ -69,7 +69,15 @@ fn serve(resident: &mut Resident<'_, Seats>, board: Board) -> Test {
     Ok(())
 }
 
-fn act(resident: &mut Resident<'_, Seats>, id: &str, params: ActionParams) -> Test<ActionResponse> {
+/// Ask `board` for `params` on the manager's connection.
+fn ask(
+    board: &Board,
+    conn: &mut Connection,
+    facts: &EngineFacts,
+    now: f64,
+    id: &str,
+    params: ActionParams,
+) -> Test<ActionResponse> {
     let merge_id = matches!(params, ActionParams::UndoLastMerge { .. }).then(|| "M3".to_owned());
     let req = ActionRequest {
         request_id: id.to_owned(),
@@ -84,27 +92,39 @@ fn act(resident: &mut Resident<'_, Seats>, id: &str, params: ActionParams) -> Te
             merge_id,
         },
     };
-    let now = resident.clock.now();
-    let humans = resident.humans.as_ref().ok_or("no screens")?;
-    let board = humans.desk.board();
     board
-        .answer(&mut resident.conn, &humans.facts, &req, 0, now)
+        .answer(conn, facts, &req, 0, now)
         .map_err(|e| format!("{e:?}").into())
 }
 
 /// The answer to `params` once the person said yes to its modal.
-fn confirmed(
-    resident: &mut Resident<'_, Seats>,
+fn agreed(
+    mut ask: impl FnMut(&str, ActionParams) -> Test<ActionResponse>,
     id: &str,
     params: ActionParams,
 ) -> Test<ActionResponse> {
-    let asked = act(resident, id, params)?;
+    let asked = ask(id, params)?;
     let said = format!("{asked:?}");
     let challenge = asked.challenge.ok_or(said)?;
     let yes = ActionParams::Confirm {
         challenge_id: challenge.challenge_id,
     };
-    act(resident, &format!("{id}-yes"), yes)
+    ask(&format!("{id}-yes"), yes)
+}
+
+fn act(resident: &mut Resident<'_, Seats>, id: &str, params: ActionParams) -> Test<ActionResponse> {
+    let now = resident.clock.now();
+    let humans = resident.humans.as_ref().ok_or("no screens")?;
+    let board = humans.desk.board();
+    ask(board, &mut resident.conn, &humans.facts, now, id, params)
+}
+
+fn confirmed(
+    resident: &mut Resident<'_, Seats>,
+    id: &str,
+    params: ActionParams,
+) -> Test<ActionResponse> {
+    agreed(|id, params| act(resident, id, params), id, params)
 }
 
 fn undo_goal() -> ActionParams {
@@ -126,8 +146,12 @@ fn shown(resident: &Resident<'_, Seats>) -> Test<Snapshot> {
 }
 
 fn refusal(resident: &Resident<'_, Seats>) -> Test<Option<Banner>> {
+    banner(resident, "landing:G3")
+}
+
+fn banner(resident: &Resident<'_, Seats>, id: &str) -> Test<Option<Banner>> {
     let mut banners = shown(resident)?.banners;
-    banners.retain(|b| b.banner_id == "landing:G3");
+    banners.retain(|b| b.banner_id == id);
     Ok(banners.pop())
 }
 
@@ -413,6 +437,273 @@ fn a_lost_screen_ends_the_checks_of_an_undo() -> Test {
     Ok(())
 }
 
+/// A recheck, a review or a baseline run keeps the manager inside one step for longer than a
+/// lease lasts. A lease lost then ends the checks as one lost between steps does, also when
+/// they have passed by then.
+#[test]
+fn a_screen_lost_in_the_middle_of_a_step_ends_the_checks_of_an_undo() -> Test {
+    for (passes, run_mode) in [
+        (false, RunMode::Foreground),
+        (true, RunMode::Foreground),
+        (true, RunMode::Unattended),
+    ] {
+        let tmp = tempfile::tempdir()?;
+        let (paths, mut db) = startable(tmp.path())?;
+        let (git, merged) = merged_goal(&paths, &mut db)?;
+        let clock = StepClock(Cell::new(100.0));
+        let mut measure = roomy;
+        let ran = tmp.path().join("pid");
+        if passes {
+            smoke_profile(&mut db, "printf '{\"ok\":true}\\n'");
+        } else {
+            endless(&mut db, &ran);
+        }
+        let mut resident = resident_at(&paths, &clock, &mut measure)?;
+        serve(
+            &mut resident,
+            Board::new().with_lease_ttl(Duration::from_millis(50)),
+        )?;
+        let humans = resident.humans.as_mut().ok_or("no screens")?;
+        humans.facts.modes.run_mode = run_mode;
+        let taken = humans.desk.board().take_lease();
+        taken.map_err(|e| format!("{e:?}"))?;
+        resident.sync_lease_state(LeaseState::Held)?;
+        let answer = confirmed(&mut resident, "undo", undo_goal())?;
+        assert_eq!(answer.status, ActionStatus::Accepted, "{answer:?}");
+        let check = if passes { None } else { Some(pid(&ran)?) };
+
+        let humans = resident.humans.as_ref().ok_or("no screens")?;
+        let board = humans.desk.board();
+        while board.lease_state() != LeaseState::Lost {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let mut answering = Answering {
+            desk: &humans.desk,
+            facts: &humans.facts,
+            clock: &clock,
+            running: 0,
+            lease: humans.facts.lease,
+        };
+        let lost = Instant::now();
+        while board.checking() {
+            assert!(
+                lost.elapsed() < AT_ONCE,
+                "the checks go on without a screen"
+            );
+            answering.serve(&mut resident.conn, Duration::from_millis(10));
+        }
+        // Settling it told the screens about the undo, not about an older lease.
+        assert_eq!(board.shown_lease(), Some(LeaseState::Lost));
+        if run_mode == RunMode::Unattended {
+            assert_ne!(git.rev_parse(MAIN_REF)?, merged);
+            assert_eq!(undo_rows(&db)?, (1, 0));
+            continue;
+        }
+        assert!(!check.is_some_and(alive));
+        assert_eq!(git.rev_parse(MAIN_REF)?, merged);
+        assert_eq!(undo_rows(&db)?, (0, 0));
+        let why = recorded(&db)?.ok_or("no event")?;
+        assert_eq!(why["reason"], "undo refused: stopped while its checks ran");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_screen_lost_during_a_wait_ends_the_checks_of_an_undo() -> Test {
+    let tmp = tempfile::tempdir()?;
+    let (paths, mut db) = startable(tmp.path())?;
+    let (git, merged) = merged_goal(&paths, &mut db)?;
+    let clock = StepClock(Cell::new(100.0));
+    let mut measure = roomy;
+    let ran = tmp.path().join("pid");
+    endless(&mut db, &ran);
+    let mut resident = resident_at(&paths, &clock, &mut measure)?;
+    let ttl = Duration::from_millis(200);
+    serve(&mut resident, Board::new().with_lease_ttl(ttl))?;
+    resident.sync_lease_state(LeaseState::Held)?;
+    let answer = confirmed(&mut resident, "undo", undo_goal())?;
+    assert_eq!(answer.status, ActionStatus::Accepted, "{answer:?}");
+    let check = pid(&ran)?;
+    let board = resident.board().ok_or("no screens")?;
+    board.take_lease().map_err(|e| format!("{e:?}"))?;
+    let waited = Instant::now();
+    resident.wait(HELD);
+    assert!(waited.elapsed() < AT_ONCE);
+    assert!(!alive(check));
+    assert_eq!(git.rev_parse(MAIN_REF)?, merged);
+    let why = recorded(&db)?.ok_or("no event")?;
+    assert_eq!(why["reason"], "undo refused: stopped while its checks ran");
+    Ok(())
+}
+
+/// The revert is on main by then, so this is no refusal: nothing on the screens says that it
+/// was not done, and nothing of the kind is left once the branch has followed.
+#[test]
+fn an_undo_whose_landed_branch_follows_later_is_told_as_done() -> Test {
+    let tmp = tempfile::tempdir()?;
+    let (paths, mut db) = startable(tmp.path())?;
+    // Outside the state root, where an undo refuses a source.
+    let outside = tempfile::tempdir()?;
+    let src = outside.path().canonicalize()?.join("source");
+    let (git, merged, branch_lock) = landed_goal(&paths, &mut db, &src)?;
+    let clock = StepClock(Cell::new(100.0));
+    let mut measure = roomy;
+    let mut resident = resident_at(&paths, &clock, &mut measure)?;
+    let gate = Gate::default();
+    serve(&mut resident, gate.board())?;
+    let seq = shown(&resident)?.seq;
+    let answer = confirmed(&mut resident, "undo", undo_goal())?;
+    assert_eq!(answer.status, ActionStatus::Accepted, "{answer:?}");
+    gate.open();
+    wait_until(&mut resident, |_| Ok(goal(&db)?.0 == "active"))?;
+
+    assert_ne!(git.rev_parse(MAIN_REF)?, merged);
+    assert_eq!(undo_rows(&db)?, (1, 1));
+    let revert: String = db.query_row(
+        "SELECT id FROM merges WHERE revert_of IS NOT NULL",
+        [],
+        |r| r.get(0),
+    )?;
+    let told = |resident: &Resident<'_, Seats>| -> Test<Vec<(String, String)>> {
+        let sent = resident.board().ok_or("no screens")?.sent_after(seq);
+        let undo = |body| match body {
+            UxEventBody::Undo {
+                merge_id, state, ..
+            } => Some((merge_id, state)),
+            _ => None,
+        };
+        Ok(sent.into_iter().filter_map(|e| undo(e.body)).collect())
+    };
+    assert_eq!(told(&resident)?, [(revert.clone(), "done".to_owned())]);
+    assert_eq!(refusal(&resident)?, None);
+    // The event log says what is still missing.
+    let why = recorded(&db)?.ok_or("no event")?;
+    let why = why["reason"].as_str().unwrap_or_default().to_owned();
+    assert!(
+        why.starts_with("undo done, its landed branch not yet: "),
+        "{why}"
+    );
+
+    fs::remove_file(branch_lock)?;
+    let mut judge = Nothing::default();
+    resident.step(&mut judge)?;
+    assert_eq!(undo_rows(&db)?, (1, 0));
+    assert_eq!(told(&resident)?, [(revert, "done".to_owned())]);
+    assert_eq!(refusal(&resident)?, None);
+    Ok(())
+}
+
+fn unhold_row(resident: &Resident<'_, Seats>, card: &str) -> Test<(usize, TodoItem)> {
+    let id = format!("unhold:{card}");
+    let rows = shown(resident)?.todo.decide_now;
+    let mut rows = rows.into_iter().enumerate();
+    Ok(rows.find(|(_, row)| row.item_id == id).ok_or(id)?)
+}
+
+/// A hold is as old as it was after a fix of it was refused. What changes is its row, which
+/// says why: a screen that waits for the accepted fix goes on when its page changes, the
+/// second time as well as the first.
+#[test]
+fn a_refused_manual_fix_tells_why_and_leaves_the_hold_as_old_as_it_was() -> Test {
+    let tmp = tempfile::tempdir()?;
+    let (paths, mut db) = startable(tmp.path())?;
+    let git = runtime::registered(&paths, &db, "R1")?;
+    commit_main(&git, "t.txt", "before\n")?;
+    card(&mut db, "C00005", "ready", 3.0)?;
+    for (id, since) in [("C00002", 50.0), ("C00005", 60.0)] {
+        db.execute(
+            "UPDATE cards SET spec = json_set(spec, '$.owns_paths', json('[\"t.txt\"]')), \
+             state = 'held', hold_kind = 'blocked', updated_at = ?2 WHERE id = ?1",
+            (id, since),
+        )?;
+    }
+    smoke_profile(&mut db, "exit 1");
+    let clock = StepClock(Cell::new(100.0));
+    let mut measure = roomy;
+    let mut resident = resident_at(&paths, &clock, &mut measure)?;
+    serve(&mut resident, Board::new())?;
+    let card_id = || "C00002".to_owned();
+    let open = ActionParams::HoldOpenWorkspace { card_id: card_id() };
+    let opened = act(&mut resident, "open", open)?;
+    let Some(ActionResult::WorkspacePath { path }) = opened.result else {
+        return Err(format!("{opened:?}").into());
+    };
+    fs::write(Path::new(&path).join("t.txt"), "by hand\n")?;
+    let (at, before) = unhold_row(&resident, "C00002")?;
+    assert_eq!((at, before.created_at, &before.detail), (0, 50.0, &None));
+
+    clock.0.set(1000.0);
+    let mut version = before.version;
+    for n in [1, 2] {
+        let done = ActionParams::HoldWorkspaceDone { card_id: card_id() };
+        let answer = confirmed(&mut resident, &format!("done-{n}"), done)?;
+        assert_eq!(answer.status, ActionStatus::Accepted, "{answer:?}");
+        assert_eq!(banner(&resident, "hold:C00002")?, None);
+        // Nothing of the page changes before the checks have ended.
+        assert_eq!(unhold_row(&resident, "C00002")?.1.version, version);
+        wait_until(&mut resident, |r| Ok(banner(r, "hold:C00002")?.is_some()))?;
+        let (at, row) = unhold_row(&resident, "C00002")?;
+        assert_eq!((at, row.created_at), (0, 50.0));
+        assert!(row.version > version);
+        version = row.version;
+        let detail = row.detail.ok_or("no reason")?;
+        assert_eq!(detail.text, format!("manual_fix#{n}:check_failed:smoke"));
+        let cards = shown(&resident)?.cards;
+        let held = cards.iter().find(|c| c.card_id == "C00002").ok_or("card")?;
+        assert_eq!(held.hold.as_ref().ok_or("no hold")?.since, 50.0);
+        assert_eq!(held.activity.as_ref().ok_or("no reason")?.at, 50.0);
+    }
+    // A summary of what happened since 900 has no new hold in it.
+    let away = crate::uxview::briefing::generate_away_briefing(&mut db, 900.0, 0.7, 1001.0)?;
+    assert_eq!(away, None);
+
+    // Settled in another way, the card has no refusal left to tell.
+    let skip = ActionParams::HoldSkipCard { card_id: card_id() };
+    let skipped = confirmed(&mut resident, "skip", skip)?;
+    assert_eq!(skipped.status, ActionStatus::Done, "{skipped:?}");
+    assert_eq!(banner(&resident, "hold:C00002")?, None);
+    Ok(())
+}
+
+/// The reason belongs to the hold it was told in: a card held again later starts without it.
+#[test]
+fn a_new_hold_does_not_show_why_an_earlier_fix_was_refused() -> Test {
+    let tmp = tempfile::tempdir()?;
+    let (paths, mut db) = startable(tmp.path())?;
+    let held = |db: &Connection, at: f64| -> Test {
+        db.execute(
+            "UPDATE cards SET state = 'held', hold_kind = 'blocked', updated_at = ?1 \
+             WHERE id = 'C00002'",
+            [at],
+        )?;
+        Ok(())
+    };
+    held(&db, 50.0)?;
+    orch_store::write(&mut db, |tx| {
+        let refused = serde_json::json!({"n": 1, "why": "check_failed:smoke", "at": 70.0});
+        let open = serde_json::json!({"path": "/w", "completed_at": null, "refused": refused});
+        kv_set(
+            tx,
+            &crate::hold_actions::workspace_kv_key("C00002"),
+            &open,
+            70.0,
+        )
+    })?;
+    let clock = StepClock(Cell::new(100.0));
+    let mut measure = roomy;
+    let mut resident = resident_at(&paths, &clock, &mut measure)?;
+    serve(&mut resident, Board::new())?;
+    let detail = unhold_row(&resident, "C00002")?.1.detail;
+    assert_eq!(
+        detail.ok_or("no reason")?.text,
+        "manual_fix#1:check_failed:smoke"
+    );
+    held(&db, 80.0)?;
+    resident.publish();
+    assert_eq!(unhold_row(&resident, "C00002")?.1.detail, None);
+    Ok(())
+}
+
 #[test]
 fn a_restart_in_the_middle_of_an_undo_leaves_nothing_of_it() -> Test {
     let tmp = tempfile::tempdir()?;
@@ -532,29 +823,18 @@ impl crate::manager::ports::Checker for Easy {
     }
 }
 
-/// A person's undo that came while a merge was checked, for as long as its cell says.
-struct Undoing<'a>(&'a Cell<bool>);
-
-impl Pump for Undoing<'_> {
-    fn begin(&mut self, _: &mut Connection) {}
-
-    fn serve(&mut self, _: &mut Connection, _: Duration) {}
-
-    fn needs_main(&self) -> bool {
-        self.0.get()
-    }
-}
-
+/// Driven through [`Answering`], which is how a merge hears of an undo that came during its
+/// recheck.
 #[test]
 fn a_checked_merge_goes_back_to_the_queue_for_an_undo() -> Test {
     let tmp = tempfile::tempdir()?;
     let (paths, mut db) = startable(tmp.path())?;
-    let git = runtime::registered(&paths, &db, "R1")?;
-    commit_main(&git, "t.txt", "before\n")?;
-    let before = git.rev_parse(MAIN_REF)?;
+    let (git, before) = merged_goal(&paths, &mut db)?;
     // The worker's tree, made as a commit that main then goes back from.
+    let mut files = git.ls_tree(&git.tree_of(&before)?)?;
     commit_main(&git, "t.txt", "after\n")?;
-    let tree = git.tree_of(MAIN_REF)?;
+    files.extend(git.ls_tree(&git.tree_of(MAIN_REF)?)?);
+    let tree = git.write_tree(&files)?;
     git.set_ref(MAIN_REF, &before)?;
 
     let offered = |vendor: &str| Offering {
@@ -570,8 +850,29 @@ fn a_checked_merge_goes_back_to_the_queue_for_an_undo() -> Test {
     let offerings = [offered("one"), offered("two")];
     let (mut worker, mut judge, mut checker) =
         (Easy(tree), Easy(String::new()), Easy(String::new()));
-    let undoing = Cell::new(true);
-    let mut pump = Undoing(&undoing);
+
+    let gate = Gate::default();
+    let board = gate.board().with_state_root(paths.root.clone());
+    let (_handler, desk) = Desk::pair_with(paths.stop_request(), epoch_now, board);
+    let facts = EngineFacts::new("run", 2.0);
+    desk.board()
+        .publish(&db, &facts, 2.0)
+        .map_err(|e| format!("{e:?}"))?;
+    let answer = agreed(
+        |id, params| ask(desk.board(), &mut db, &facts, 100.0, id, params),
+        "undo",
+        undo_goal(),
+    )?;
+    assert_eq!(answer.status, ActionStatus::Accepted, "{answer:?}");
+    let mut pump = Answering {
+        desk: &desk,
+        facts: &facts,
+        clock: &At,
+        running: 0,
+        lease: facts.lease,
+    };
+    assert!(pump.needs_main());
+
     let mut engine = crate::manager::engine::Engine::new(
         &mut db,
         "R1",
@@ -594,9 +895,20 @@ fn a_checked_merge_goes_back_to_the_queue_for_an_undo() -> Test {
     assert_eq!(row(engine.conn)?, "queued");
     assert_eq!(git.rev_parse(MAIN_REF)?, before);
 
-    undoing.set(false);
+    gate.open();
+    let since = Instant::now();
+    while desk.board().checking() {
+        assert!(since.elapsed() < AT_ONCE, "the undo was never settled");
+        let pump = engine.pump.as_mut().ok_or("no pump")?;
+        pump.serve(engine.conn, Duration::from_millis(5));
+    }
+    assert!(!engine.pump.as_ref().ok_or("no pump")?.needs_main());
+    let undone = git.rev_parse(MAIN_REF)?;
+    assert_ne!(undone, before);
     engine.tick()?;
     assert_eq!(row(engine.conn)?, "merged");
-    assert_ne!(git.rev_parse(MAIN_REF)?, before);
+    let files = git.ls_tree(&git.tree_of(MAIN_REF)?)?;
+    let names: Vec<_> = files.keys().filter_map(|f| f.to_str()).collect();
+    assert_eq!(names, ["t.txt"]);
     Ok(())
 }

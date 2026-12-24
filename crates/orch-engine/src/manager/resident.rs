@@ -1,6 +1,7 @@
 //! One installation lock, one database writer, and owned claims for local
 //! workers. Only the manager thread may apply a completion or advance main.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -334,6 +335,19 @@ struct Answering<'b> {
     lease: orch_contract::LeaseState,
 }
 
+impl<'b> Answering<'b> {
+    /// The step's facts with `lease` in place of the one it started with.
+    fn facts_with(&self, lease: orch_contract::LeaseState) -> Cow<'b, EngineFacts> {
+        if lease == self.facts.lease {
+            return Cow::Borrowed(self.facts);
+        }
+        Cow::Owned(EngineFacts {
+            lease,
+            ..self.facts.clone()
+        })
+    }
+}
+
 impl Pump for Answering<'_> {
     fn begin(&mut self, conn: &mut Connection) {
         // A feed that cannot be read now is brought up to date after the step.
@@ -344,26 +358,30 @@ impl Pump for Answering<'_> {
     }
 
     fn serve(&mut self, conn: &mut Connection, wait: Duration) {
+        use orch_contract::{LeaseState, RunMode};
+        let board = self.desk.board();
         // A screen renews its lease only once the feed shows it, and this step can take longer
         // than a lease lasts. The pause for a lost one is recorded after the step.
-        let lease = self.desk.board().lease_state();
-        if lease != self.lease && lease != orch_contract::LeaseState::NotUsed {
-            let facts = EngineFacts {
-                lease,
-                ..self.facts.clone()
-            };
-            let now = self.clock.now();
-            if self.desk.board().publish(conn, &facts, now).is_ok() {
+        let lease = board.lease_state();
+        if lease != self.lease && lease != LeaseState::NotUsed {
+            // Before anything is settled: checks that have passed are not applied either.
+            if lease == LeaseState::Lost
+                && board.live_run_mode(conn, self.facts) == RunMode::Foreground
+            {
+                board.end_checks();
+            }
+            let facts = self.facts_with(lease);
+            if board.publish(conn, &facts, self.clock.now()).is_ok() {
                 self.lease = lease;
             }
         }
+        // What follows brings the feed up to date too, and must not take that lease back.
+        let facts = self.facts_with(self.lease);
         if let Some(ticket) = self.desk.next(wait) {
             let now = self.clock.now();
-            reply(self.desk, self.facts, conn, ticket, self.running, now);
+            reply(self.desk, &facts, conn, ticket, self.running, now);
         }
-        self.desk
-            .board()
-            .settle_action(conn, self.facts, self.clock.now());
+        board.settle_action(conn, &facts, self.clock.now());
     }
 
     fn needs_main(&self) -> bool {
@@ -682,8 +700,9 @@ impl<'a, P: Pool> Resident<'a, P> {
         let deadline = Instant::now() + wait;
         let running = self.running.len() as i64;
         loop {
-            let _ = self.sync_lease();
             let (left, ticket) = loop {
+                // A lease lost meanwhile ends the checks before they are settled.
+                let _ = self.sync_lease();
                 if self.settle_action() {
                     return;
                 }
@@ -3123,16 +3142,12 @@ pub(super) mod tests {
         Ok((git, goal_sha))
     }
 
-    /// The goal undo of a goal G3 landed as branch `orch/G3` in the clone `src` of canonical,
-    /// interrupted before the landing sync: canonical's revert committed, `undo_goal_pending:G3`
-    /// recorded, and the clone's `orch/G3` still at the goal commit (returned with canonical), as
-    /// a lock on it (whose path this returns, still there) blocked the sync. The undo checks the
-    /// clone against `guard`.
-    fn pending_branch_undo(
+    /// A goal G3 landed as branch `orch/G3` in the clone `src` of canonical, which a lock keeps
+    /// from moving. Returns canonical, the goal's commit and the lock's path.
+    fn landed_goal(
         paths: &StatePaths,
         db: &mut Connection,
         src: &Path,
-        guard: &FolderGuard,
     ) -> Test<(Canonical, String, PathBuf)> {
         let (git, goal_sha) = merged_goal(paths, db)?;
 
@@ -3175,13 +3190,25 @@ pub(super) mod tests {
             Ok(())
         })?;
 
-        // Lock `refs/heads/orch/G3.lock` so `execute_undo_goal_with_check` commits the canonical
-        // revert (leaving 0 committing rows) and records `undo_goal_pending:G3` in `kv`.
+        // With `refs/heads/orch/G3.lock` there, an undo commits the canonical revert (leaving 0
+        // committing rows) and records `undo_goal_pending:G3` in `kv`.
         let lock_dir = src.join(".git/refs/heads/orch");
         std::fs::create_dir_all(&lock_dir)?;
         let lock_path = lock_dir.join("G3.lock");
         std::fs::write(&lock_path, "locked\n")?;
+        Ok((git, goal_sha, lock_path))
+    }
 
+    /// The goal undo of [`landed_goal`], interrupted before the landing sync: canonical's revert
+    /// committed, `undo_goal_pending:G3` recorded, and the clone's `orch/G3` still at the goal
+    /// commit, as the lock blocked the sync. The undo checks the clone against `guard`.
+    fn pending_branch_undo(
+        paths: &StatePaths,
+        db: &mut Connection,
+        src: &Path,
+        guard: &FolderGuard,
+    ) -> Test<(Canonical, String, PathBuf)> {
+        let (git, goal_sha, lock_path) = landed_goal(paths, db, src)?;
         let undo_res = crate::manager::undo::execute_undo_goal_with_check(
             db,
             &git.path,

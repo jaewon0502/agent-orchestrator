@@ -2488,10 +2488,14 @@ fn accepted_checks_run_on_while_the_screen_is_answered_and_say_what_came_of_them
         fs::write(eng.root.join("how"), format!("{how}\n")).unwrap();
         fs::rename(eng.root.join("how"), &go).unwrap();
         if how == "no" {
-            // The row is not the one the person acted on, so a screen that waits goes on.
+            // The row is not the one the person acted on, so a screen that waits goes on. It
+            // says why, and the hold is no newer than it was.
             poll_until(&mut link, |s| {
                 banner(s, "hold:C00002") == failed && held(s).is_some_and(|row| row != before)
             });
+            let row = held(link.snapshot().unwrap()).unwrap();
+            assert_eq!(row.detail.unwrap().text, "manual_fix#1:check_failed:smoke");
+            assert_eq!(row.created_at, before.created_at);
         }
     }
     poll_until(&mut link, |s| {
