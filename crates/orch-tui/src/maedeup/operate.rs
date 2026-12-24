@@ -302,6 +302,11 @@ pub struct Operate {
     scroll: Cell<u16>,
     /// Whether the last drawing had the selected row in it.
     row_shown: Cell<bool>,
+    /// Whether all of the selected row was on the screen, if its Enter lets a change in.
+    row_read: Cell<bool>,
+    reading: RefCell<Option<Reading>>,
+    /// The next drawing goes on where the reading of the row stopped.
+    read_on: Cell<bool>,
     /// The questions of each goal as they last came, without their recorded answers.
     last_questions: HashMap<String, Vec<Question>>,
     /// Answers whose number changed its meaning and that have not been on the screen since.
@@ -330,8 +335,8 @@ pub struct Operate {
     asker: Option<String>,
     /// What that request was about, for the person's answer to the engine's question.
     asked: Option<String>,
-    /// The route that the last request turns on or off. The engine's question does not name it.
-    route: Option<String>,
+    /// The route or the held change of the last request. The engine's question does not name it.
+    named: Option<String>,
     draft: RefCell<Option<Draft>>,
     dialog: Option<Dialog>,
     leaving: Option<leave::Leaving>,
@@ -375,6 +380,16 @@ fn request_id() -> String {
     format!("{:016x}{:016x}", half(), half())
 }
 
+/// How far a row whose Enter lets a change in was on the screen, from its first line on.
+struct Reading {
+    /// The row and its version, its text and the width it is folded to. Another one is unread.
+    of: (String, i64),
+    text: String,
+    width: u16,
+    /// The folded lines seen without a gap.
+    upto: usize,
+}
+
 /// A key that did not open its input line, while the person may be typing the text already.
 struct Ahead {
     opens: KeyCode,
@@ -385,6 +400,8 @@ struct Ahead {
     /// The text was pasted or its line closed. People read such a text before its Enter, so that
     /// Enter belongs to it however late it comes.
     enter: bool,
+    /// The text was pasted, which can happen over a question too.
+    pasted: bool,
     /// The last letter and how often it came in a row without haste.
     row: (KeyCode, u8),
 }
@@ -396,6 +413,7 @@ impl Ahead {
             at: now,
             typed: false,
             enter: false,
+            pasted: false,
             row: (opens, 0),
         }
     }
@@ -531,6 +549,9 @@ impl Operate {
             cards: cards::Cards::default(),
             scroll: Cell::new(0),
             row_shown: Cell::new(true),
+            row_read: Cell::new(true),
+            reading: RefCell::default(),
+            read_on: Cell::new(false),
             last_questions: HashMap::new(),
             unseen: RefCell::default(),
             wanted: Cell::new(None),
@@ -548,7 +569,7 @@ impl Operate {
             held: false,
             asker: None,
             asked: None,
-            route: None,
+            named: None,
             draft: RefCell::new(None),
             dialog: None,
             leaving: None,
@@ -657,6 +678,7 @@ impl Operate {
             locale: s.modes.locale,
             row: self.row,
             row_shown: self.row_shown.get(),
+            row_read: self.row_read.get(),
             open: self
                 .open
                 .last()
@@ -1481,15 +1503,11 @@ impl Operate {
             return self.paste_in_palette(text);
         }
         let choosing = self.compose.as_ref().is_some_and(|c| c.choosing);
-        if choosing || self.dialog.is_some() || self.asking() {
+        if choosing {
             return;
         }
-        if self.draft.get_mut().is_none()
-            && let Some(ahead) = &mut self.ahead
-        {
-            (ahead.typed, ahead.enter, ahead.at) = (true, true, now);
-            self.drop_typed();
-            return;
+        if self.dialog.is_some() || self.asking() || self.draft.get_mut().is_none() {
+            return self.drop_paste(text, now);
         }
         if self.busy() {
             return;
@@ -1510,6 +1528,26 @@ impl Operate {
         }
         if self.find_files(false) {
             self.repaint(now);
+        }
+    }
+
+    /// A paste that no line takes is told, and the Enter after it runs nothing.
+    fn drop_paste(&mut self, text: &str, now: Instant) {
+        let writable = self.frame.as_ref().is_some_and(ForegroundFrame::writable);
+        if !writable || paste::plain(text).trim().is_empty() {
+            return;
+        }
+        let waited = self.ahead.is_some();
+        let asks = self.dialog.is_some() || self.asking();
+        let ahead = self
+            .ahead
+            .get_or_insert_with(|| Ahead::new(KeyCode::Null, now));
+        (ahead.typed, ahead.enter, ahead.at) = (true, true, now);
+        ahead.pasted = true;
+        if waited && !asks {
+            self.drop_typed();
+        } else {
+            self.tell(T::PasteDropped);
         }
     }
 
@@ -1557,6 +1595,15 @@ impl Operate {
         }
         if key.code == Esc && self.mouse.get_mut().clear_selection() {
             self.notice = None;
+            return false;
+        }
+        if (self.asking() || self.dialog.is_some())
+            && matches!(key.code, Enter | Esc)
+            && self.ahead.take_if(|a| a.pasted).is_some()
+            && key.code == Enter
+        {
+            // It ends a text that was pasted, and does not answer the question.
+            self.tell(T::PasteDropped);
             return false;
         }
         if self.asking() {
@@ -1954,10 +2001,16 @@ impl Operate {
             (Some(target), Some(s)) if self.at_home() => home::goal_of(s, target),
             _ => self.goal.clone().filter(|_| target.is_some()),
         };
-        let route = match &params {
+        let named = match &params {
             P::OfferingEnable { offering_id } | P::OfferingDisable { offering_id } => {
                 Some(mapping::plain(offering_id))
             }
+            // Only the release of a hold is asked about, and another row may be selected by then.
+            P::OneWayApprove { .. } => self.snapshot().and_then(|s| {
+                let mut rows = s.todo.decide_now.iter();
+                let row = rows.find(|row| Some(&row.item_id) == item_id.as_ref())?;
+                Some(mapping::notice(s.modes.locale, &row.title))
+            }),
             _ => None,
         };
         let request = ActionRequest::new(request_id(), params, item_id, target, expect);
@@ -1974,7 +2027,7 @@ impl Operate {
             Ok(reply) => {
                 self.asker = self.goal.clone().filter(|_| !self.at_home());
                 self.asked = about.clone();
-                self.route = route;
+                self.named = named;
                 self.sent = Some(Sent {
                     reply,
                     goal,
@@ -2378,6 +2431,20 @@ impl Operate {
         self.tell(T::RowHidden);
     }
 
+    /// Show the next part of a row that is longer than the page. A key that is held, or that came
+    /// before this part could be read, does not go on.
+    fn read_on(&mut self, now: Instant) {
+        if self.busy() || self.held {
+            return;
+        }
+        if !self.painted.get() || !self.read(now) {
+            return self.tell(T::Changed);
+        }
+        self.read_on.set(true);
+        self.repaint(now);
+        self.tell(T::RowUnread);
+    }
+
     /// A page module names what a key asks for. Sending it follows the same rules everywhere.
     fn act_on_page(&mut self, code: KeyCode, now: Instant) {
         let Some(step) = self.page().map(|(m, view)| (m.key)(&view, code)) else {
@@ -2414,6 +2481,7 @@ impl Operate {
                 self.notice = None;
             }
             Step::ShowRow => self.show_row(now),
+            Step::ReadOn => self.read_on(now),
             Step::Over(page) => self.open_over(page, now),
             Step::Open(id) => {
                 let name = self.row_name();

@@ -26,6 +26,9 @@ pub(super) struct View<'a> {
     pub row: usize,
     /// Whether the person sees which row is selected. Paging can move it out of view.
     pub row_shown: bool,
+    /// Whether all of the selected row was on the screen, if its Enter lets a change in. True for
+    /// any other row.
+    pub row_read: bool,
     /// The item that [`Step::Open`] opened. It may have left the snapshot since.
     pub open: Option<&'a str>,
     /// The answer to [`Module::query`]. An old one stays until the next arrives.
@@ -162,6 +165,8 @@ pub(super) enum Step {
     Reload,
     /// Bring the selected row back into view instead of acting on it unseen.
     ShowRow,
+    /// Show the rest of the selected row instead of letting in what was not read.
+    ReadOn,
     /// Open a page that belongs to no goal. Esc returns to this one.
     Over(over::Page),
 }

@@ -972,6 +972,8 @@ screen_text! {
     TypedAhead = "result.typed_ahead",
     LineWaits = "result.line_waits",
     RowHidden = "result.row_hidden",
+    RowUnread = "result.row_unread",
+    PasteDropped = "result.paste_dropped",
     NotNow = "result.not_now",
     Expired = "result.expired",
     Cancelled = "result.cancelled",
