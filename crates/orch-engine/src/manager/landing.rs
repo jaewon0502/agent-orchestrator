@@ -62,7 +62,7 @@ pub enum LandingOutcome {
         /// Number of commits newly reachable compared to the previous tip, when known.
         commits: u64,
     },
-    /// `orch/<goal_id>` already exists with commits not landed by orch; untouched.
+    /// The branch already exists with commits not landed by orch; untouched.
     BranchDiverged {
         /// Existing branch that was left untouched (`"orch/G3"`).
         ref_name: String,
@@ -95,16 +95,58 @@ pub struct LandingRequest<'a> {
     pub default_branch: &'a str,
     /// Requested landing target (`Branch` or `Main`).
     pub target: LandingTarget,
-    /// Commit SHA orch last landed onto `refs/heads/orch/<goal_id>`, if any, for CAS updates.
+    /// The branch of a branch landing, when it is not `orch/<goal_id>` ([`free_branch`]).
+    pub branch: Option<&'a str>,
+    /// Commit SHA orch last landed onto that branch, if any, for CAS updates.
     pub last_landed_branch_sha: Option<&'a str>,
     /// The Screen 0 guard (orch roots and home) the source must still pass.
     pub guard: &'a FolderGuard,
 }
 
+impl LandingRequest<'_> {
+    fn branch(&self, goal_id: &str) -> String {
+        self.branch
+            .map_or_else(|| format!("orch/{goal_id}"), str::to_owned)
+    }
+}
+
+/// The name for the goal's next branch landing once `branch` is the person's to move: they
+/// committed to it, or have it checked out. `None` while orch may still move it, and when the
+/// source cannot be read safely, which the landing itself then says.
+#[must_use]
+pub fn free_branch(
+    source: &Path,
+    guard: &FolderGuard,
+    goal_id: &str,
+    branch: &str,
+    last_landed_sha: Option<&str>,
+) -> Option<String> {
+    let source = validate_owned_dir(source).ok()?;
+    if !folder::repository_still_allowed(&source, guard) || !is_work_tree(&source) {
+        return None;
+    }
+    let full_ref = format!("refs/heads/{branch}");
+    let current = resolve_ref_commit(&source, &full_ref);
+    let ours = may_move(&source, &full_ref, current.as_deref(), last_landed_sha).ok()?;
+    (!ours).then(|| next_available_branch(&source, &format!("orch/{goal_id}")))
+}
+
+/// Whether orch may move the branch at `current`: no worktree has it checked out, and it is
+/// new or still where orch left it.
+fn may_move(
+    source: &Path,
+    full_ref: &str,
+    current: Option<&str>,
+    last_landed_sha: Option<&str>,
+) -> Result<bool, LandingError> {
+    Ok(checked_out_worktrees_for(source, full_ref)?.is_empty()
+        && (current.is_none() || current == last_landed_sha))
+}
+
 /// Read-only preview of how many commits will land for `req` without mutating either repository.
 ///
 /// Counts commits reachable from canonical `refs/heads/main` since:
-/// - for [`LandingTarget::Branch`]: existing `refs/heads/orch/<goal_id>` when it matches
+/// - for [`LandingTarget::Branch`]: the existing branch of the landing when it matches
 ///   `req.last_landed_branch_sha`, otherwise `refs/heads/<default_branch>` in `source`,
 /// - for [`LandingTarget::Main`]: `refs/heads/<default_branch>` in `source`.
 ///
@@ -132,7 +174,7 @@ pub fn preview_commit_count(req: &LandingRequest<'_>) -> Option<u64> {
     let default_ref = format!("refs/heads/{}", req.default_branch);
     let base_sha = match req.target {
         LandingTarget::Branch => {
-            let branch_ref = format!("refs/heads/orch/{goal_id}");
+            let branch_ref = format!("refs/heads/{}", req.branch(&goal_id));
             match resolve_ref_commit(&source, &branch_ref) {
                 Some(current) if req.last_landed_branch_sha == Some(current.as_str()) => {
                     Some(current)
@@ -328,13 +370,20 @@ pub fn land(req: &LandingRequest<'_>) -> Result<LandingOutcome, LandingError> {
     let sha = rev_parse_commit(&source, "FETCH_HEAD")
         .ok_or(LandingError::GitFailed("missing fetched commit"))?;
 
+    let branch = req.branch(&goal_id);
     match req.target {
-        LandingTarget::Branch => {
-            land_branch(&source, &goal_id, &sha, req.last_landed_branch_sha, None)
-        }
+        LandingTarget::Branch => land_branch(
+            &source,
+            &goal_id,
+            &branch,
+            &sha,
+            req.last_landed_branch_sha,
+            None,
+        ),
         LandingTarget::Main => land_main(
             &source,
             &goal_id,
+            &branch,
             req.default_branch,
             &sha,
             req.last_landed_branch_sha,
@@ -346,11 +395,12 @@ pub fn land(req: &LandingRequest<'_>) -> Result<LandingOutcome, LandingError> {
 fn land_branch(
     source: &Path,
     goal_id: &str,
+    branch: &str,
     sha: &str,
     last_landed_sha: Option<&str>,
     fallback_from_main: Option<(FallbackReason, &str)>,
 ) -> Result<LandingOutcome, LandingError> {
-    let ref_name = format!("orch/{goal_id}");
+    let ref_name = branch.to_owned();
     let full_ref = format!("refs/heads/{ref_name}");
     if is_symbolic_ref(source, &full_ref) {
         return Err(LandingError::InvalidRepository(
@@ -359,36 +409,15 @@ fn land_branch(
     }
     let existing = resolve_ref_commit(source, &full_ref);
 
-    // Never rewrite `orch/<goal_id>` while it is checked out in this or any linked worktree.
-    if !checked_out_worktrees_for(source, &full_ref)?.is_empty() {
-        let suggested_ref = next_available_branch(source, &ref_name);
+    if !may_move(source, &full_ref, existing.as_deref(), last_landed_sha)? {
         return Ok(LandingOutcome::BranchDiverged {
             ref_name,
-            suggested_ref,
+            suggested_ref: next_available_branch(source, &format!("orch/{goal_id}")),
             fallback_from_main: fallback_from_main.map(|(r, _)| r),
         });
     }
-
-    let (old_oid, commits) = match existing {
-        None => {
-            let count = count_commits(source, None, sha);
-            (ZERO_OID.to_owned(), count)
-        }
-        Some(current) => {
-            // Already at `sha`: an earlier landing moved it, but was not recorded.
-            if last_landed_sha == Some(current.as_str()) || current == sha {
-                let count = count_commits(source, Some(&current), sha);
-                (current, count)
-            } else {
-                let suggested_ref = next_available_branch(source, &ref_name);
-                return Ok(LandingOutcome::BranchDiverged {
-                    ref_name,
-                    suggested_ref,
-                    fallback_from_main: fallback_from_main.map(|(r, _)| r),
-                });
-            }
-        }
-    };
+    let commits = count_commits(source, existing.as_deref(), sha);
+    let old_oid = existing.unwrap_or_else(|| ZERO_OID.to_owned());
 
     run_git(
         source,
@@ -421,6 +450,7 @@ fn land_branch(
 fn land_main(
     source: &Path,
     goal_id: &str,
+    branch: &str,
     default_branch: &str,
     sha: &str,
     last_landed_branch_sha: Option<&str>,
@@ -438,6 +468,7 @@ fn land_main(
         return land_branch(
             source,
             goal_id,
+            branch,
             sha,
             last_landed_branch_sha,
             Some((FallbackReason::DirtyWorktree, default_branch)),
@@ -452,6 +483,7 @@ fn land_main(
             return land_branch(
                 source,
                 goal_id,
+                branch,
                 sha,
                 last_landed_branch_sha,
                 Some((FallbackReason::DirtyWorktree, default_branch)),
@@ -463,6 +495,7 @@ fn land_main(
             return land_branch(
                 source,
                 goal_id,
+                branch,
                 sha,
                 last_landed_branch_sha,
                 Some((FallbackReason::NotFastForward, default_branch)),
@@ -477,6 +510,7 @@ fn land_main(
             return land_branch(
                 source,
                 goal_id,
+                branch,
                 sha,
                 last_landed_branch_sha,
                 Some((FallbackReason::DirtyWorktree, default_branch)),
@@ -515,6 +549,7 @@ fn land_main(
             return land_branch(
                 source,
                 goal_id,
+                branch,
                 sha,
                 last_landed_branch_sha,
                 Some((reason, default_branch)),
@@ -539,6 +574,7 @@ fn land_main(
                 return land_branch(
                     source,
                     goal_id,
+                    branch,
                     sha,
                     last_landed_branch_sha,
                     Some((FallbackReason::NotFastForward, default_branch)),
@@ -559,6 +595,7 @@ fn land_main(
         return land_branch(
             source,
             goal_id,
+            branch,
             sha,
             last_landed_branch_sha,
             Some((FallbackReason::NotFastForward, default_branch)),
@@ -779,22 +816,22 @@ fn next_available_branch(dir: &Path, base: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::lures::{Folder, Lure, git};
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
-    struct Repos {
+    pub(in crate::manager) struct Repos {
         _tmp: tempfile::TempDir,
-        source: PathBuf,
-        canonical: PathBuf,
+        pub source: PathBuf,
+        pub canonical: PathBuf,
         hook_marker: PathBuf,
         /// Orch roots and a home elsewhere: an ordinary source passes it.
-        guard: FolderGuard,
+        pub guard: FolderGuard,
     }
 
     impl Repos {
-        fn new(default_branch: &str) -> Self {
+        pub(in crate::manager) fn new(default_branch: &str) -> Self {
             let tmp = tempfile::tempdir().unwrap();
             let root = tmp.path().canonicalize().unwrap();
             let source = root.join("source");
@@ -851,7 +888,12 @@ mod tests {
         }
 
         /// Add a new commit on canonical `refs/heads/main` using a temporary scratch clone.
-        fn add_canonical_commit(&self, file: &str, body: &str, msg: &str) -> String {
+        pub(in crate::manager) fn add_canonical_commit(
+            &self,
+            file: &str,
+            body: &str,
+            msg: &str,
+        ) -> String {
             let scratch = tempfile::tempdir().unwrap();
             let work = scratch.path().join("w");
             fs::create_dir_all(&work).unwrap();
@@ -895,6 +937,7 @@ mod tests {
             source_repo: &repos.source,
             default_branch: "main",
             target: LandingTarget::Branch,
+            branch: None,
             last_landed_branch_sha: None,
             guard: &repos.guard,
         })
@@ -921,6 +964,7 @@ mod tests {
             source_repo: &repos.source,
             default_branch: "main",
             target: LandingTarget::Branch,
+            branch: None,
             last_landed_branch_sha: Some(&sha1),
             guard: &repos.guard,
         })
@@ -949,6 +993,7 @@ mod tests {
             source_repo: &repos.source,
             default_branch: "main",
             target: LandingTarget::Branch,
+            branch: None,
             last_landed_branch_sha: Some(&sha2),
             guard: &repos.guard,
         })
@@ -981,6 +1026,7 @@ mod tests {
             source_repo: &repos.source,
             default_branch: "master",
             target: LandingTarget::Main,
+            branch: None,
             last_landed_branch_sha: None,
             guard: &repos.guard,
         })
@@ -1018,6 +1064,7 @@ mod tests {
             source_repo: &repos.source,
             default_branch: "master",
             target: LandingTarget::Main,
+            branch: None,
             last_landed_branch_sha: None,
             guard: &repos.guard,
         })
@@ -1056,6 +1103,7 @@ mod tests {
             source_repo: &repos2.source,
             default_branch: "main",
             target: LandingTarget::Main,
+            branch: None,
             last_landed_branch_sha: None,
             guard: &repos2.guard,
         })
@@ -1090,6 +1138,7 @@ mod tests {
             source_repo: &repos.source,
             default_branch: "master",
             target: LandingTarget::Main,
+            branch: None,
             last_landed_branch_sha: None,
             guard: &repos.guard,
         })
@@ -1156,6 +1205,7 @@ mod tests {
             source_repo: &repos.source,
             default_branch: "main",
             target: LandingTarget::Branch,
+            branch: None,
             last_landed_branch_sha: None,
             guard: &repos.guard,
         })
@@ -1169,6 +1219,7 @@ mod tests {
             source_repo: &repos.source,
             default_branch: "main",
             target: LandingTarget::Branch,
+            branch: None,
             last_landed_branch_sha: Some(&sha1),
             guard: &repos.guard,
         })
@@ -1202,6 +1253,7 @@ mod tests {
             source_repo: &repos2.source,
             default_branch: "main",
             target: LandingTarget::Main,
+            branch: None,
             last_landed_branch_sha: None,
             guard: &repos2.guard,
         })
@@ -1279,6 +1331,7 @@ mod tests {
             source_repo: &repos.source,
             default_branch: "main",
             target: LandingTarget::Main,
+            branch: None,
             last_landed_branch_sha: None,
             guard: &repos.guard,
         })
@@ -1319,6 +1372,7 @@ mod tests {
             source_repo: &repos.source,
             default_branch: "main",
             target: LandingTarget::Main,
+            branch: None,
             last_landed_branch_sha: None,
             guard: &repos.guard,
         })
@@ -1356,6 +1410,7 @@ mod tests {
             source_repo: &repos.source,
             default_branch: "main",
             target: LandingTarget::Branch,
+            branch: None,
             last_landed_branch_sha: Some(&base),
             guard: &repos.guard,
         })
@@ -1382,6 +1437,7 @@ mod tests {
             source_repo: &repos.source,
             default_branch: "main-alias",
             target: LandingTarget::Main,
+            branch: None,
             last_landed_branch_sha: None,
             guard: &repos.guard,
         })
@@ -1438,6 +1494,7 @@ mod tests {
             source_repo: &folder.source,
             default_branch: "main",
             target,
+            branch: None,
             last_landed_branch_sha: None,
             guard: &folder.guard,
         });
@@ -1569,6 +1626,7 @@ mod tests {
             source_repo: &repos.source,
             default_branch: "trunk",
             target: LandingTarget::Branch,
+            branch: None,
             last_landed_branch_sha: None,
             guard: &repos.guard,
         };
@@ -1591,6 +1649,7 @@ mod tests {
         assert_ne!(landed_sha, sha1);
         let _sha3 = repos.add_canonical_commit("c.txt", "3\n", "third");
         let reland_req = LandingRequest {
+            branch: None,
             last_landed_branch_sha: Some(&landed_sha),
             ..branch_req
         };
@@ -1667,6 +1726,7 @@ mod tests {
             source_repo: &repos.source,
             default_branch: "trunk",
             target: LandingTarget::Main,
+            branch: None,
             last_landed_branch_sha: None,
             guard: &repos.guard,
         };
@@ -1746,6 +1806,7 @@ mod tests {
             source_repo: src,
             default_branch: "trunk",
             target: LandingTarget::Branch,
+            branch: None,
             last_landed_branch_sha: None,
             guard: &repos.guard,
         };
@@ -1825,6 +1886,7 @@ mod tests {
                 source_repo: src,
                 default_branch: "trunk",
                 target: LandingTarget::Main,
+                branch: None,
                 last_landed_branch_sha: None,
                 guard: &repos.guard,
             };
@@ -1863,6 +1925,7 @@ mod tests {
             source_repo: src,
             default_branch: "trunk",
             target: LandingTarget::Branch,
+            branch: None,
             last_landed_branch_sha: None,
             guard: &repos.guard,
         };

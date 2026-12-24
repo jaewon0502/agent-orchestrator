@@ -1390,6 +1390,7 @@ fn landing_confirm_still_offers_a_landing_after_the_source_pulled_many_commits()
         source_repo: &src_repo,
         default_branch: "trunk",
         target: LandingTarget::Branch,
+        branch: None,
         last_landed_branch_sha: None,
         guard: &guard,
     })

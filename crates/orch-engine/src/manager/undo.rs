@@ -2656,6 +2656,7 @@ pub(super) mod tests {
                 source_repo: &self.source,
                 default_branch: "main",
                 target: LandingTarget::Branch,
+                branch: None,
                 last_landed_branch_sha: None,
                 guard: &FolderGuard::default(),
             })
@@ -3331,6 +3332,7 @@ pub(super) mod tests {
             source_repo: &f.source,
             default_branch: "main",
             target: LandingTarget::Main,
+            branch: None,
             last_landed_branch_sha: None,
             guard: &FolderGuard::default(),
         })
@@ -3901,6 +3903,7 @@ pub(super) mod tests {
             source_repo: &f.source,
             default_branch: "main",
             target: orch_contract::LandingTarget::Branch,
+            branch: None,
             last_landed_branch_sha: None,
             guard: &FolderGuard::default(),
         })
@@ -4029,6 +4032,7 @@ pub(super) mod tests {
             source_repo: &f.source,
             default_branch: "main",
             target: orch_contract::LandingTarget::Branch,
+            branch: None,
             last_landed_branch_sha: None,
             guard: &FolderGuard::default(),
         })
