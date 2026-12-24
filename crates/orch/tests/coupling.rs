@@ -11,6 +11,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use orch_engine::manager::resident::Groups;
+use orch_engine::manager::turn::deadline;
+
+/// Every turn of this test process runs under the orch binary's own deadline, as the turns of
+/// a real manager do.
+fn keep_deadlines() {
+    deadline::install(env!("CARGO_BIN_EXE_orch").into());
+    let _ = orch_adapter_codex::install_turn_supervisor(deadline::wrap);
+}
 
 /// Runs `run` while another thread notes every process group `groups` holds, and returns
 /// what `run` returned with the groups seen. The watch ends with `run`, also when `run`

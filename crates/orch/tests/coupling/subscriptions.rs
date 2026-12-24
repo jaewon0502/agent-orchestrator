@@ -174,6 +174,7 @@ fn google_admission(paths: &StatePaths, offering: &Offering) {
 }
 
 fn exercise(harness: &str, version: &str, inside: &str, keychain: bool) {
+    crate::keep_deadlines();
     let id = RandomState::new().hash_one(());
     let root = Scratch(private_dir(
         std::env::temp_dir().join(format!("orch-turn-{id:016x}")),
@@ -576,6 +577,7 @@ fn live_redaction_allows_example_tokens_and_blocks_registered_secrets() {
     use orch_engine::manager::turn::{Login, Subscription};
     use orch_engine::redact::Redactor;
 
+    crate::keep_deadlines();
     let id = RandomState::new().hash_one(());
     let root = Scratch(private_dir(
         std::env::temp_dir().join(format!("orch-redact-{id:016x}")),
@@ -685,6 +687,7 @@ fn agy_post_tool_timeout_with_sigint_login_prompt_reports_login_required() {
     };
     use orch_engine::manager::turn::{Google, Login, Subscription};
 
+    crate::keep_deadlines();
     let id = RandomState::new().hash_one(());
     let root = Scratch(private_dir(
         std::env::temp_dir().join(format!("orch-agy-sigint-{id:016x}")),
@@ -731,7 +734,8 @@ fn agy_post_tool_timeout_with_sigint_login_prompt_reports_login_required() {
         effort: offering.effort.as_deref(),
         prompt: "Write notes.txt SIGINT_AUTH_WAIT",
         write_deny: &[],
-        timeout: std::time::Duration::from_millis(1500),
+        // Time for a busy machine to start the CLI and see its tool call.
+        timeout: std::time::Duration::from_secs(4),
     });
     assert!(matches!(result, Err(Failure::Infra(LoginRequired))));
 }

@@ -111,6 +111,7 @@ impl Adapter for Observe {
 
 #[test]
 fn codex_worker_snapshots_only_completed_turns() {
+    crate::keep_deadlines();
     let id = RandomState::new().hash_one(());
     let root = Scratch(private_dir(
         std::env::temp_dir().join(format!("orch-coupling-{id:016x}")),
@@ -264,6 +265,7 @@ fn codex_reviews_only_the_archived_tree_and_drops_stale_details() {
     use orch_engine::manager::ports::{LiveJudge, Review, Verdict};
     use std::os::unix::fs::symlink;
 
+    crate::keep_deadlines();
     let id = RandomState::new().hash_one(());
     let root = Scratch(private_dir(
         std::env::temp_dir().join(format!("orch-review-{id:016x}")),
