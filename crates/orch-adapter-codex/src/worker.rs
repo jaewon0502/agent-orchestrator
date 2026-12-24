@@ -62,10 +62,12 @@ fn role(role: WorkerRole) -> Option<Role> {
 
 pub(crate) const SCHEMA_FILE: &str = "codex-output-schema.json";
 
-/// Features turned off for this invocation only (`codex exec --disable <FEATURE>`, checked
-/// offline against 0.175.0 feature metadata). The managed `config.toml` stays unchanged, so
-/// the standalone runner and existing login homes are unaffected.
-const DISABLED_FEATURES: [&str; 3] = ["apps", "memories", "multi_agent"];
+/// Features turned off for every turn (`codex exec --disable <FEATURE>`, checked against the
+/// source of 0.175.0). `apps` gives a ChatGPT login the MCP server `codex_apps` with the
+/// account's connectors, and a Codex worker has no MCP (DESIGN.md §7.2). `memories` would keep
+/// what a worker's session learned in the login home that a judge uses next. The managed
+/// `config.toml` stays unchanged, so existing login homes remain valid.
+const DISABLED_FEATURES: [&str; 2] = ["apps", "memories"];
 
 /// `worker_args`, the per-invocation `--disable` flags and `--output-schema <file>`, all
 /// before the stdin marker. `precheck` requires exactly this argv.

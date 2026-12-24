@@ -444,10 +444,11 @@ impl Prepared<'_> {
     pub fn worker(&self) -> Result<(Command, Option<TempDir>), Failure> {
         let mut cmd = self.command();
         let Some(schema) = &self.schema else {
-            cmd.args(worker_args(
+            cmd.args(worker::exec_args(
                 self.spec.role,
                 self.spec.model,
                 self.spec.effort,
+                None,
             ));
             return Ok((cmd, None));
         };
@@ -710,5 +711,51 @@ mod tests {
         let (cmd, schema) = launch.worker().unwrap();
         assert!(schema.is_none());
         assert_eq!(cmd.get_program(), expected.as_os_str());
+    }
+
+    #[test]
+    fn every_turn_starts_without_connectors_and_memories() {
+        let root = tempfile::tempdir().unwrap();
+        let work = root.path().join("work");
+        let login = root.path().join("seat");
+        let program = root.path().join("synthetic-worker");
+        fs::create_dir(&work).unwrap();
+        fs::create_dir(&login).unwrap();
+        fs::set_permissions(&login, fs::Permissions::from_mode(0o700)).unwrap();
+        File::create_new(&program).unwrap();
+        for role in [Role::ReadOnly, Role::WorkspaceWrite] {
+            let spec = LaunchSpec {
+                executable: &program,
+                workdir: &work,
+                login_home: &login,
+                role,
+                model: "test-model",
+                effort: "high",
+            };
+            for schema in [None, Some("{}")] {
+                let admission = match schema {
+                    None => Admission::Standalone(None),
+                    Some(schema) => {
+                        let meta = login.metadata().unwrap();
+                        let lease = LoginLease::try_reserve(&login, (meta.dev(), meta.ino()));
+                        Admission::Structured {
+                            lease: lease.unwrap(),
+                            schema,
+                            role,
+                        }
+                    }
+                };
+                let launch = spec.prepare_with_lease(admission).unwrap();
+                let (cmd, _dir) = launch.worker().unwrap();
+                let args: Vec<_> = cmd.get_args().map(|a| a.to_str().unwrap()).collect();
+                let off: Vec<_> = args
+                    .windows(2)
+                    .filter(|pair| pair[0] == "--disable")
+                    .map(|pair| pair[1])
+                    .collect();
+                assert_eq!(off, ["apps", "memories"], "{schema:?}");
+                assert_eq!(args.last(), Some(&"-"));
+            }
+        }
     }
 }

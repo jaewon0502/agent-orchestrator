@@ -201,7 +201,7 @@ fn exec_has_no_input_stream_and_takes_the_prompt_verbatim() {
 }
 
 #[test]
-fn apps_memories_and_multi_agent_are_disabled_per_invocation() {
+fn apps_and_memories_are_disabled_per_invocation() {
     let launch = ADAPTER.build_launch(&spec()).unwrap();
     assert!(ADAPTER.precheck(&launch).is_empty());
     assert_eq!(
@@ -222,8 +222,6 @@ fn apps_memories_and_multi_agent_are_disabled_per_invocation() {
             "apps",
             "--disable",
             "memories",
-            "--disable",
-            "multi_agent",
             "-",
         ]
     );
@@ -240,7 +238,7 @@ fn apps_memories_and_multi_agent_are_disabled_per_invocation() {
             l.argv.drain(i - 1..=i);
         },
         |l| {
-            let i = at(l, "multi_agent");
+            let i = at(l, "memories");
             l.argv.drain(i - 1..=i);
         },
         // Replaced by another feature.

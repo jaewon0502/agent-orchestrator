@@ -113,8 +113,6 @@ fn check_managed_worker(home: &Path, args: &[String], plan: bool) {
         "apps",
         "--disable",
         "memories",
-        "--disable",
-        "multi_agent",
         "--output-schema",
         path,
         "-",
@@ -303,6 +301,9 @@ fn main() {
         args.windows(2)
             .any(|p| p == ["-c", "model_reasoning_effort=\"high\""])
     );
+    for feature in ["apps", "memories"] {
+        assert!(args.windows(2).any(|p| p == ["--disable", feature]));
+    }
 
     let schema = args.windows(2).find(|pair| pair[0] == "--output-schema");
     if let Some(prompt) = expected_prompt {
@@ -314,9 +315,6 @@ fn main() {
             fs::read_to_string(&pair[1]).unwrap(),
             r#"{"type":"object"}"#
         );
-        for feature in ["apps", "memories", "multi_agent"] {
-            assert!(args.windows(2).any(|p| p == ["--disable", feature]));
-        }
     }
     if mode == "timeout" {
         std::thread::sleep(std::time::Duration::from_secs(30));
