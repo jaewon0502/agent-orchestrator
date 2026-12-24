@@ -218,6 +218,208 @@ fn a_public_name_that_goes_is_flagged() {
     }
 }
 
+const ROUTER: &str = "router = APIRouter(prefix=\"/orders\")\n@router.get(\"/\")\n";
+
+#[test]
+fn the_front_part_of_an_address_that_goes_is_flagged() {
+    for (path, old, new) in [
+        ("api/orders.py", ROUTER, ROUTER.replace("/orders", "/sales")),
+        (
+            "api/main.py",
+            "app.include_router(orders.router, tags=[\"a\"], prefix=\"/orders\")\n",
+            "app.include_router(orders.router, tags=[\"a\"])\n".into(),
+        ),
+        (
+            "api/__main__.py",
+            "app.register_blueprint(orders, url_prefix='/orders')\n",
+            "app.register_blueprint(orders, url_prefix='/sales')\n".into(),
+        ),
+        (
+            "shop/urls.py",
+            "router.register(r'orders', OrderViewSet)\n",
+            "router.register(r'sales', OrderViewSet)\n".into(),
+        ),
+        (
+            "src/app.ts",
+            "app.use('/api/orders', orders)\n",
+            "app.use('/api/sales', orders)\n".into(),
+        ),
+        (
+            "src/app.ts",
+            "app.register(import('./orders'), { prefix: '/orders' })\n",
+            "app.register(import('./orders'), { prefix: '/sales' })\n".into(),
+        ),
+        (
+            "main.go",
+            "r.Group(\"/orders\")\n",
+            "r.Group(\"/sales\")\n".into(),
+        ),
+        (
+            "src/web.rs",
+            ".nest(\"/orders\", orders())\n",
+            ".nest(\"/sales\", orders())\n".into(),
+        ),
+    ] {
+        assert_eq!(one(path, old, &new), [K::PublicApi], "{path}: {new}");
+    }
+    let get = "export async function GET() {}\nexport const POST = f\n";
+    let page = "export default function handler(req, res) {}\n";
+    for (from, to, text) in [
+        ("app/api/orders/route.ts", "app/api/sales/route.ts", get),
+        (
+            "web/src/app/api/[id]/route.js",
+            "web/src/app/api/[id]/x/route.js",
+            get,
+        ),
+        ("pages/api/orders.ts", "pages/api/sales.ts", page),
+        (
+            "src/pages/api/orders/index.ts",
+            "src/pages/api/sales/index.ts",
+            page,
+        ),
+    ] {
+        let moved = [file(from, text, ""), file(to, "", text)];
+        let flags = classify(&moved);
+        assert_eq!(flags.len(), 1, "{from}");
+        assert_eq!(
+            (flags[0].kind, &flags[0].paths[..]),
+            (K::PublicApi, &[from.to_owned()][..])
+        );
+    }
+    // One verb of a file that stays.
+    let left = "export async function GET() {}\n";
+    assert_eq!(one("app/api/orders/route.ts", get, left), [K::PublicApi]);
+}
+
+#[test]
+fn an_address_put_together_another_way_is_not_flagged() {
+    let whole = "@app.get(\"/orders\")\n@app.get(\"/orders/{id}\")\n";
+    let parts =
+        "router = APIRouter(prefix=\"/orders\")\n@router.get(\"\")\n@router.get(\"/{order}\")\n";
+    for (old, new) in [(whole, parts), (parts, whole)] {
+        let moved = [file("api/main.py", old, ""), file("api/orders.py", "", new)];
+        assert_eq!(kinds(&moved), [], "{new}");
+    }
+    // The front part is said where the router is used, not where it is made.
+    let moved = [
+        file(
+            "api/orders.py",
+            ROUTER,
+            "router = APIRouter()\n@router.get(\"/\")\n",
+        ),
+        file(
+            "api/main.py",
+            "",
+            "app.include_router(orders, prefix=\"/orders\")\n",
+        ),
+    ];
+    assert_eq!(kinds(&moved), []);
+    let get = "export async function GET() {}\n";
+    let page = "export default function Page() {}\n";
+    for (from, to, text) in [
+        // A folder in brackets is no part of the address, nor is the name of a parameter.
+        (
+            "app/api/orders/[id]/route.ts",
+            "app/(shop)/api/orders/[orderId]/route.ts",
+            get,
+        ),
+        ("pages/api/orders.ts", "app/api/orders/route.ts", get),
+        ("app/orders/page.tsx", "app/sales/page.tsx", page),
+        ("src/pages/Orders.tsx", "src/pages/Sales.tsx", page),
+        // A helper that lies beside the addresses.
+        (
+            "src/pages/api/client.ts",
+            "src/api/client.ts",
+            "export const get = f\n",
+        ),
+        ("src/orders/route.ts", "src/sales/route.ts", get),
+    ] {
+        let moved = [file(from, text, ""), file(to, "", text)];
+        assert_eq!(kinds(&moved), [], "{from}");
+    }
+    let more = "app.use('/api', api)\n";
+    assert_eq!(
+        one("src/app.ts", more, &format!("{more}app.use('/b', b)\n")),
+        []
+    );
+    assert_eq!(
+        one("src/app.ts", "app.use(cors())\n", "app.use(helmet())\n"),
+        []
+    );
+}
+
+const ARGS: &str = "#[derive(Parser)]
+struct Args {
+    /// Where the result goes.
+    #[arg(short, long, value_parser = [\"a\", \"b\"])]
+    out_dir: PathBuf,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Clone, Subcommand)]
+enum Command {
+    /// Every note.
+    ShowAll {
+        #[arg(long)]
+        // Newest first.
+        newest: bool,
+    },
+    #[command(name = \"rm\")]
+    Remove(Remove),
+}
+";
+
+#[test]
+fn an_option_or_a_subcommand_that_clap_names_after_the_code_is_flagged_when_it_goes() {
+    for (from, to) in [
+        ("out_dir", "output"),
+        ("newest", "latest"),
+        ("ShowAll", "List"),
+        ("\"rm\"", "\"remove\""),
+        ("short, long", "short"),
+    ] {
+        let new = ARGS.replace(from, to);
+        assert_eq!(one("src/main.rs", ARGS, &new), [K::PublicApi], "{from}");
+    }
+}
+
+#[test]
+fn an_option_that_keeps_its_name_and_one_that_never_had_a_name_are_not() {
+    for (from, to) in [
+        // Said by hand now, or kept beside the new name.
+        ("long, value", "long = \"out-dir\", value"),
+        (
+            "long, value_parser = [\"a\", \"b\"])]\n    out_dir",
+            "long, alias = \"out-dir\")]\n    output",
+        ),
+        ("Remove(Remove)", "Delete(Remove)"),
+        ("command: Command", "todo: Command"),
+        ("ShowAll {", "Export,\n    ShowAll {"),
+        (
+            "#[arg(long)]\n        // Newest first.\n        newest: bool",
+            "#[arg(long)]\n        newest: bool,\n        #[arg(long)]\n        all: bool",
+        ),
+    ] {
+        assert!(ARGS.contains(from), "{from}");
+        assert_eq!(
+            one("src/main.rs", ARGS, &ARGS.replace(from, to)),
+            [],
+            "{to}"
+        );
+    }
+    let place = "#[arg(help = \"what\")]\nfile: PathBuf,\n";
+    assert_eq!(
+        one("src/main.rs", place, &place.replace("file", "path")),
+        []
+    );
+    let inner = "#[derive(Debug)]\nenum State {\n    Open,\n}\n";
+    assert_eq!(
+        one("src/main.rs", inner, &inner.replace("Open", "Shut")),
+        []
+    );
+}
+
 #[test]
 fn a_public_name_that_comes_or_moves_and_a_private_one_that_goes_are_not() {
     for (path, old, new) in [

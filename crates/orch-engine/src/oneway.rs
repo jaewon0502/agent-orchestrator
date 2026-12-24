@@ -253,10 +253,17 @@ fn renamed_field(old: &str, new: &str) -> Option<(String, String)> {
 
 pattern! {
     PY_ROUTE = r#"(?m)^\s*@\w[\w.]*\.(get|post|put|patch|delete|route|api_route|websocket)\(\s*(?:path\s*=\s*|rule\s*=\s*)?["'](/[^"']*|)["']"#;
-    PY_URL = r#"\b(?:re_)?path\(\s*r?["']([^"']*)["']\s*,"#;
+    PY_URL = r#"(?:\b(?:re_)?path|\.register)\(\s*r?["']([^"']*)["']\s*,"#;
     JS_ROUTE = r#"\b(?:app|router|server|fastify|\w+Router)\.(get|post|put|patch|delete|all|route)\(\s*["'`](/[^"'`]*)["'`]"#;
     GO_ROUTE = r#"\.(HandleFunc|Handle|GET|POST|PUT|PATCH|DELETE)\(\s*"([^"]*/[^"]*)"\s*,"#;
     RUST_ROUTE = r#"(?:\.(route)\(\s*|#\[(get|post|put|patch|delete)\()"(/[^"]*)""#;
+    // The front part of the addresses that another router answers.
+    PY_MOUNT = r#"\b(?:url_)?prefix\s*=\s*["'](/[^"']*)["']"#;
+    JS_MOUNT = r#"\b(?:app|router|server|\w+Router)\.use\(\s*["'`](/[^"'`]*)["'`]\s*,|\.register\([^;]{0,200}?\bprefix:\s*["'`](/[^"'`]*)["'`]"#;
+    GO_MOUNT = r#"\.(?:Group|Route|Mount|PathPrefix)\(\s*"(/[^"]*)""#;
+    RUST_MOUNT = r#"\.nest(?:_service)?\(\s*"(/[^"]*)"|\bscope\(\s*"(/[^"]*)""#;
+    VERB = r"\b(?:GET|POST|PUT|PATCH|DELETE)\b";
+    FOLDER_PARAMETER = r"^\[.*\]$";
     PARAMETER = r"\{[^}]*\}|<[^>]*>|:\w+";
 
     PY_FLAGS = r"\b(?:add_argument|option)\(([^)]{0,300})";
@@ -264,6 +271,12 @@ pattern! {
     PY_COMMAND = r#"\badd_parser\(\s*["']([\w-]+)["']|@\w+\.command\(\s*["']([\w-]+)["']"#;
     JS_FLAG = r#"\.(?:option|requiredOption)\(\s*["'`][^"'`]*?(--[\w-]+)"#;
     RUST_FLAG = r#"\blong\s*=\s*"([\w-]+)"|\.long\("([\w-]+)"\)"#;
+    // An option that clap names after its field, and the enum whose variants are subcommands.
+    RUST_ARG = r"#\[(?:arg|clap)\(([^#]*?)\)\]\s*(?:(?://[^\n]*|#\[[^\]]*\])\s*)*(?:pub(?:\([^)]*\))?\s+)?(\w+)\s*:";
+    RUST_LONG = r"(?:^|,)\s*long\s*(?:,|$)";
+    RUST_ALIAS = r#"\b(?:visible_)?alias\s*=\s*"([\w-]+)""#;
+    RUST_COMMANDS = r"#\[derive\([^\]]*\bSubcommand\b[^\]]*\)\][^{;]*\benum\s+\w+\s*\{([^\n]*\n(?:[ \t]+[^\n]*\n|\n)*)";
+    RUST_VARIANT = r#"(?m)^(?:    |\t)(?:([A-Z]\w*)\s*(?:[,({]|$)|#\[(?:command|clap)\([^\n]*\bname\s*=\s*"([\w-]+)")"#;
     GO_FLAG = r#"\b(?:flag|[Ff]lags\(\))\.\w+\(\s*(?:&[\w.]+,\s*)?"([\w-]+)""#;
 
     PY_ALL = r"(?s)\b__all__\s*(?::[^=]+)?=\s*[\[(](.*?)[\])]";
@@ -287,14 +300,51 @@ fn listed(text: &str) -> impl Iterator<Item = String> + '_ {
         .map(|name| name[1].to_owned())
 }
 
+/// The verb of the front part of an address, which another router answers.
+const MOUNT: &str = "mount";
+
+/// The address a file of Next.js answers by its place alone.
+fn file_route(path: &str) -> Option<String> {
+    let (stem, _) = path.rsplit_once('.')?;
+    let mut parts: Vec<&str> = stem.split('/').collect();
+    let api = parts.windows(2).position(|d| d == ["pages", "api"]);
+    let parts = if let Some(pages) = api {
+        if parts.last() == Some(&"index") {
+            parts.pop();
+        }
+        parts.split_off(pages + 1)
+    } else {
+        parts.pop().filter(|name| *name == "route")?;
+        let app = parts.iter().position(|d| *d == "app")?;
+        parts.split_off(app + 1)
+    };
+    // `(shop)` only sorts files, and `[id]` is a parameter.
+    let parts = parts.iter().filter(|d| !d.starts_with('('));
+    let at: Vec<_> = parts
+        .map(|d| FOLDER_PARAMETER.replace(d, "{}").into_owned())
+        .collect();
+    Some(format!("/{}", at.join("/")))
+}
+
 /// The HTTP addresses `text` answers, as (verb, address). The name of a parameter is no part
 /// of an address.
 fn routes(path: &str, text: &str) -> BTreeSet<(String, String)> {
     let mut found = BTreeSet::new();
+    let mounts = match testfiles::language(path) {
+        Some("python") => Some(&PY_MOUNT),
+        Some("js") => Some(&JS_MOUNT),
+        Some("go") => Some(&GO_MOUNT),
+        Some("rust") => Some(&RUST_MOUNT),
+        _ => None,
+    };
     let mut add = |verb: &str, at: &str| {
         let at = PARAMETER.replace_all(at, "{}");
         found.insert((verb.to_lowercase(), at.trim_end_matches('/').to_owned()));
     };
+    for c in mounts.iter().flat_map(|m| m.captures_iter(text)) {
+        let at = c.iter().skip(1).flatten().map(|m| m.as_str());
+        at.filter(|at| *at != "/").for_each(|at| add(MOUNT, at));
+    }
     match testfiles::language(path) {
         Some("python") => {
             for c in PY_ROUTE.captures_iter(text) {
@@ -309,6 +359,16 @@ fn routes(path: &str, text: &str) -> BTreeSet<(String, String)> {
         Some("js") => {
             for c in JS_ROUTE.captures_iter(text) {
                 add(&c[1], &c[2]);
+            }
+            if let Some(at) = file_route(path) {
+                let exports = text.lines().filter(|l| l.starts_with("export "));
+                for line in exports {
+                    let name = line.split(['=', '(']).next().unwrap_or(line);
+                    VERB.find_iter(name).for_each(|v| add(v.as_str(), &at));
+                    if at.starts_with("/api") && line.starts_with("export default") {
+                        add("route", &at);
+                    }
+                }
             }
         }
         Some("go") => {
@@ -331,6 +391,18 @@ fn routes(path: &str, text: &str) -> BTreeSet<(String, String)> {
     found
 }
 
+/// `ShowAll` as a program is asked for it: `show-all`.
+fn kebab(name: &str) -> String {
+    let mut out = String::new();
+    for c in name.chars() {
+        if c.is_uppercase() && !out.is_empty() {
+            out.push('-');
+        }
+        out.extend(c.to_lowercase());
+    }
+    out
+}
+
 /// The options and subcommands a program takes.
 fn flags(path: &str, text: &str) -> BTreeSet<String> {
     let mut found = BTreeSet::new();
@@ -347,7 +419,26 @@ fn flags(path: &str, text: &str) -> BTreeSet<String> {
             }
         }
         Some("js") => all(&JS_FLAG),
-        Some("rust") => all(&RUST_FLAG),
+        Some("rust") => {
+            all(&RUST_FLAG);
+            for arg in RUST_ARG.captures_iter(text) {
+                if RUST_LONG.is_match(&arg[1]) {
+                    found.insert(arg[2].replace('_', "-"));
+                }
+                let kept = RUST_ALIAS.captures_iter(&arg[1]);
+                found.extend(kept.map(|c| c[1].to_owned()));
+            }
+            for commands in RUST_COMMANDS.captures_iter(text) {
+                let mut named = None;
+                for c in RUST_VARIANT.captures_iter(&commands[1]) {
+                    if let Some(name) = c.get(2) {
+                        named = Some(name.as_str().to_owned());
+                    } else {
+                        found.insert(named.take().unwrap_or_else(|| kebab(&c[1])));
+                    }
+                }
+            }
+        }
         Some("go") => all(&GO_FLAG),
         _ => {}
     }
@@ -431,16 +522,38 @@ struct After {
     tables: BTreeMap<String, String>,
     columns: BTreeSet<String>,
     routes: BTreeSet<(String, String)>,
+    /// The front parts of addresses that there were before the change.
+    fronts: BTreeSet<String>,
     flags: BTreeSet<String>,
 }
 
 impl After {
-    /// A verb that is gone still answers when the address now takes any verb.
-    fn answers(&self, (verb, at): &(String, String)) -> bool {
+    /// Whether `verb` still answers at `at`, which can be written whole or as the front part of
+    /// a router and the rest. A verb that is gone answers when the address takes any verb.
+    fn takes(&self, verb: &str, at: &str) -> bool {
         let any = |v: &str| matches!(v, "route" | "all" | "api_route");
-        self.routes
-            .iter()
-            .any(|(v, a)| a == at && (v == verb || any(v) || any(verb)))
+        let there = |at: &str| {
+            self.routes
+                .iter()
+                .any(|(v, a)| a == at && v != MOUNT && (v == verb || any(v) || any(verb)))
+        };
+        there(at)
+            || self.routes.iter().any(|(v, front)| {
+                let rest = at.strip_prefix(front.as_str());
+                v == MOUNT && rest.is_some_and(|r| (r.is_empty() || r.starts_with('/')) && there(r))
+            })
+    }
+
+    fn answers(&self, (verb, at): &(String, String)) -> bool {
+        if verb == MOUNT {
+            let under = |a: &str| {
+                a.strip_prefix(at.as_str())
+                    .is_some_and(|r| r.starts_with('/'))
+            };
+            return self.routes.iter().any(|(_, a)| a == at || under(a));
+        }
+        let whole = |front: &String| self.takes(verb, &format!("{front}{at}"));
+        self.takes(verb, at) || self.fronts.iter().any(whole)
     }
 }
 
@@ -551,12 +664,15 @@ pub fn classify(files: &[Changed]) -> Vec<OneWayFlag> {
     };
     let mut after = After::default();
     for file in files.iter().filter(|f| product(&f.path)) {
-        let (_, new) = sides(file);
+        let (old, new) = sides(file);
         if !is_migration(&file.path) {
             after.tables.extend(tables(&new));
             after.columns.extend(columns(&new));
         }
         after.routes.extend(routes(&file.path, &new));
+        let fronts = routes(&file.path, &old).into_iter();
+        let fronts = fronts.filter(|(verb, _)| verb == MOUNT);
+        after.fronts.extend(fronts.map(|(_, at)| at));
         after.flags.extend(flags(&file.path, &new));
     }
     let mut found: BTreeMap<OneWayKind, Vec<&str>> = BTreeMap::new();
