@@ -24,6 +24,13 @@ fn ko(key: &str) -> String {
     text.split('{').next().unwrap().to_owned()
 }
 
+/// A message about `harness`, as printed in Korean, up to its next placeholder.
+fn about(key: &str, harness: &str) -> String {
+    let table: toml::Table = include_str!("../messages/ko.toml").parse().unwrap();
+    let text = table[key].as_str().unwrap().replace("{harness}", harness);
+    text.split('{').next().unwrap().to_owned()
+}
+
 /// A text of the screens in Korean, without its spaces.
 fn on_screen(key: &str) -> String {
     let texts = include_str!("../../orch-tui/locales/ko.toml");
@@ -441,6 +448,90 @@ fn a_login_starts_from_the_page_and_a_home_without_one_says_so() {
             .unwrap()
             .is_empty()
     );
+}
+
+/// §6.3: `orch login` runs the CLI's own login in the managed folder, which only its owner can
+/// open, and says whether it is logged in. A CLI the settings do not name yet is offered.
+#[test]
+fn a_managed_login_is_made_by_its_own_cli_and_can_be_asked_about() {
+    let home = Home::new();
+    home.claude();
+    home.python();
+    home.repository();
+    // Each writes the homes it was started with, and takes what the person types.
+    let login = "echo \"$HOME $CODEX_HOME\" >TYPED; echo TYPE-HERE; read answer; test \"$answer\" = me && : >in";
+    script(
+        &home.0.join("bin/codex"),
+        &format!(
+            "#!/bin/sh\ncase \"$*\" in\n--version) echo 'codex-cli 0.175.0';;\n'login status') test -e \"$CODEX_HOME/in\" && echo 'Logged in using ChatGPT';;\n'debug models') echo '{{\"models\":[{{\"slug\":\"codex-test\",\"priority\":1,\"visibility\":\"list\"}}]}}';;\nlogin) cd \"$CODEX_HOME\"; {login};;\n*) exit 2;;\nesac\n"
+        ),
+    );
+    script(
+        &home.0.join("bin/agy"),
+        &format!(
+            "#!/bin/sh\ncase \"$1\" in\n--version) echo '1.5.25';;\nusage) test -e \"$HOME/in\" || exit 1; echo '{{\"status\":\"SUCCESS\",\"command\":{{\"name\":\"usage\",\"data\":{{\"groups\":[{{\"displayName\":\"G\",\"buckets\":[{{\"displayName\":\"B\",\"remainingFraction\":1}}]}}]}}}}}}';;\n'') {login};;\n*) exit 2;;\nesac\n"
+        ),
+    );
+    let mut orch = home.types(&[]);
+    orch.draws("ui.operate.first.same_vendor");
+    orch.types("\r");
+    orch.opens();
+    orch.types("q");
+    assert_eq!(orch.ends().0, 0);
+
+    for args in [
+        &["login"][..],
+        &["login", "claude"],
+        &["login", "agy", "--home", "9"],
+        &["login", "agy", "--status", "1"],
+    ] {
+        let out = home.command(ORCH).args(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+    }
+    // Nobody is there to type.
+    let out = home.command(ORCH).args(["login", "agy"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(!home.state().join("agy-homes/1/TYPED").exists());
+
+    for (harness, args) in [
+        ("codex", &["login", "codex"][..]),
+        ("agy", &["login", "agy"]),
+    ] {
+        let status = || {
+            let mut asked = home.command(ORCH);
+            let asked = asked.args(["login", harness, "--status"]).output().unwrap();
+            asked.status.code()
+        };
+        assert_eq!(status(), Some(1), "{harness}");
+        let mut orch = home.types(args);
+        orch.shows(&ko(&format!("login_{harness}")));
+        orch.shows("TYPE-HERE");
+        orch.types("me\r");
+        orch.shows(&about("open_found_more", harness));
+        if harness == "codex" {
+            orch.types("y\r");
+            orch.shows(&about("open_added", harness));
+        } else {
+            orch.types("\r");
+        }
+        let (code, text) = orch.ends();
+        assert_eq!(code, 0, "{text}");
+        assert_eq!(status(), Some(0), "{harness}");
+        let folder = home.state().join(format!("{harness}-homes/1"));
+        assert_eq!(
+            folder.metadata().unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        let typed = fs::read_to_string(folder.join("TYPED")).unwrap();
+        assert!(typed.contains(folder.to_str().unwrap()), "{typed}");
+    }
+    let routes = fs::read_to_string(home.0.join("config/control/routes.toml")).unwrap();
+    let used = |harness: &str| {
+        let named = format!("harness = \"{harness}\"");
+        let mut lines = routes.lines().filter(|l| !l.trim_start().starts_with('#'));
+        lines.any(|l| l.contains(&named))
+    };
+    assert!(used("codex") && !used("agy"), "{routes}");
 }
 
 #[test]

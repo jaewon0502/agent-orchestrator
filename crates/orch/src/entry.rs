@@ -19,11 +19,12 @@ use orch_adapter_claude::ClaudeAdapter;
 use orch_adapter_codex::CodexAdapter;
 use orch_client::{ClientError, SocketAccess, SocketClient, human_socket};
 use orch_contract::{
-    ActionStatus, DetectReport, FolderInfo, FolderKind, GoalPhase, LeaseState, Level, LoginState,
-    MessageRef, RunMode, Snapshot,
+    ActionStatus, CliDetect, DetectReport, FolderInfo, FolderKind, GoalPhase, LeaseState, Level,
+    LoginState, MessageRef, RunMode, Snapshot,
 };
 use orch_engine::manager::install::{self, Found, InstallError};
 use orch_engine::manager::ports::Clock as _;
+use orch_engine::manager::turn::google_seats;
 use orch_engine::manager::{pinned, runtime};
 use orch_engine::peercheck;
 use orch_engine::phase0::folder::{FolderGuard, inspect};
@@ -174,17 +175,17 @@ const fn login(state: LoginState) -> &'static str {
     }
 }
 
+fn cli_row(cli: &CliDetect, msg: Msg) -> String {
+    let args = [
+        ("harness", cli.harness.as_str()),
+        ("version", cli.version.as_deref().unwrap_or("?")),
+        ("login", login(cli.login)),
+    ];
+    say(L, msg, &args)
+}
+
 fn clis(machine: &Machine, msg: Msg) -> Vec<String> {
-    let row = |c: &orch_contract::CliDetect| {
-        let version = c.version.as_deref().unwrap_or("?");
-        let args = [
-            ("harness", c.harness.as_str()),
-            ("version", version),
-            ("login", login(c.login)),
-        ];
-        say(L, msg, &args)
-    };
-    machine.clis.iter().map(row).collect()
+    machine.clis.iter().map(|c| cli_row(c, msg)).collect()
 }
 
 /// Pin the CLI of one route. An installed copy that is there already is kept.
@@ -299,7 +300,7 @@ impl Place {
         }
         let applied = install::offerings(&self.paths).unwrap_or_default();
         // The first control files name every CLI that is logged in; later ones are the person's.
-        let found = applied.is_empty().then(|| probe.found(&machine));
+        let found = applied.is_empty().then(|| probe.found(&machine.clis));
         if found.as_ref().is_some_and(|f| f.harnesses().is_empty()) {
             let any = machine.clis.iter().any(|c| c.adapter == "available");
             let msg = if any {
@@ -344,7 +345,7 @@ impl Place {
             return Err(cancelled());
         }
         if found.is_none() {
-            self.offer(&probe, &machine, ask);
+            self.offer(&probe, &machine.clis, ask);
         }
         tell(Msg::OpenStarting, &[]);
         for note in self.make(&probe, found.as_ref(), stopped)? {
@@ -476,30 +477,31 @@ impl Place {
 
     /// Offer each CLI a person logged in to since the control files were made, once. Taken, it
     /// becomes a change of those files, which the screen shows and asks about (§23.3).
-    fn offer(&self, probe: &Probe, machine: &Machine, ask: &mut dyn FnMut(&str) -> Option<String>) {
+    fn offer(
+        &self,
+        probe: &Probe,
+        clis: &[CliDetect],
+        ask: &mut dyn FnMut(&str) -> Option<String>,
+    ) {
         let declined = std::fs::read_to_string(self.paths.root.join(LEFT_OUT)).unwrap_or_default();
-        let new = |cli: &&orch_contract::CliDetect| {
+        let new = |cli: &&CliDetect| {
             cli.adapter == "available"
                 && cli.login == LoginState::Ok
                 && install::names(&self.control, &cli.harness) == Some(false)
                 && !declined.lines().any(|name| name == cli.harness)
         };
-        let new: Vec<_> = machine.clis.iter().filter(new).cloned().collect();
-        for cli in new {
+        for cli in clis.iter().filter(new) {
             let harness = [("harness", cli.harness.as_str())];
             if ask(&say(L, Msg::OpenFoundMore, &harness)).as_deref() == Some("y") {
-                let one = Machine {
-                    clis: vec![cli.clone()],
-                    ..machine.clone()
-                };
-                let added = install::add_to_control(&self.control, &probe.found(&one));
+                let found = probe.found(std::slice::from_ref(cli));
+                let added = install::add_to_control(&self.control, &found);
                 let msg = match added {
                     Ok(names) if !names.is_empty() => Msg::OpenAdded,
                     _ => Msg::OpenNotAdded,
                 };
                 tell(msg, &harness);
             } else {
-                self.leave_out(&[cli.harness]);
+                self.leave_out(std::slice::from_ref(&cli.harness));
             }
         }
     }
@@ -597,7 +599,7 @@ impl first::Setup for FirstRun<'_> {
         let probe = self.probe.clone();
         move || {
             let machine = probe.look();
-            let found = probe.found(&machine);
+            let found = probe.found(&machine.clis);
             (machine, found)
         }
     }
@@ -957,6 +959,41 @@ fn worded(message: &MessageRef) -> String {
         .collect()
 }
 
+/// `orch login agy|codex` (§6.3): the CLI's own login in its managed folder `number`, or,
+/// without one, only whether it is logged in. Exit code 0 when it is.
+pub(crate) fn log_in(place: &Place, harness: &str, number: Option<u8>) -> Reply {
+    if let Some(number) = number {
+        if !at_terminal() {
+            return refuse(Msg::SayNoTerminal, &[]);
+        }
+        if under_agent() {
+            return refuse(Msg::LoginAgentCli, &[]);
+        }
+        if let Err(reply) = place.login(harness, number) {
+            return reply;
+        }
+        let used = google_seats(&place.paths).unwrap_or(1);
+        if harness == "agy" && number > used {
+            let (number, used) = (number.to_string(), used.to_string());
+            let config = shown(&place.control.join("policy.toml"));
+            let args = [
+                ("used", used.as_str()),
+                ("config", &config),
+                ("number", &number),
+            ];
+            tell(Msg::LoginUnusedHome, &args);
+        }
+    }
+    let probe = place.probe();
+    let cli = probe.cli(harness);
+    let _ = Reply::out(0, cli_row(&cli, Msg::DoctorCli) + "\n").emit();
+    let code = u8::from(cli.login != LoginState::Ok);
+    if number.is_some() {
+        place.offer(&probe, &[cli], &mut ask);
+    }
+    Reply::out(code, String::new())
+}
+
 /// What [`install::doctor`] is given: the limits, skills and rules come from the store.
 pub(crate) fn inputs(machine: &Machine, at: f64) -> DoctorInputs {
     DoctorInputs {
@@ -1063,24 +1100,15 @@ mod tests {
         let before = routes();
 
         let probe = place.probe();
-        let row = |harness: &str| orch_contract::CliDetect {
+        let row = |harness: &str| CliDetect {
             adapter: "available".into(),
             login: LoginState::Ok,
             ..probe.cli(harness)
         };
-        let machine = Machine {
-            clis: vec![row("claude"), row("codex")],
-            docker: orch_contract::DockerDetect {
-                installed: false,
-                running: false,
-                version: None,
-                memory_gib: None,
-            },
-            git_ok: true,
-        };
+        let clis = [row("claude"), row("codex")];
         let mut asked = Vec::new();
         for _ in 0..2 {
-            place.offer(&probe, &machine, &mut |question| {
+            place.offer(&probe, &clis, &mut |question| {
                 asked.push(question.to_owned());
                 Some(String::new())
             });

@@ -74,6 +74,40 @@ fn place() -> Result<entry::Place, Error> {
     })
 }
 
+/// Run `f` on the installation this terminal is about.
+fn placed(f: impl FnOnce(entry::Place) -> ExitCode) -> ExitCode {
+    match place() {
+        Ok(place) => f(place),
+        Err(error) => {
+            eprintln!("{}", diagnostic(&error));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn mistaken() -> ExitCode {
+    eprintln!("Unsupported command or invalid arguments");
+    ExitCode::from(2)
+}
+
+/// `orch login agy|codex [--home N | --status]` (DESIGN.md §6.3).
+fn login(args: &[OsString]) -> ExitCode {
+    let words: Vec<_> = args.iter().map(|a| a.to_str().unwrap_or("")).collect();
+    let (harness, home) = match words[..] {
+        [harness] => (harness, Some(1)),
+        [harness, "--home", n] => match n.parse() {
+            Ok(n @ 1..=8) => (harness, Some(n)),
+            _ => return mistaken(),
+        },
+        [harness, "--status"] => (harness, None),
+        _ => return mistaken(),
+    };
+    if !matches!(harness, "agy" | "codex") {
+        return mistaken();
+    }
+    placed(|place| entry::log_in(&place, harness, home).emit())
+}
+
 fn dispatch(
     action: &str,
     repo: &str,
@@ -318,13 +352,7 @@ fn maedeup(args: &[OsString]) -> ExitCode {
 fn main() -> ExitCode {
     let args: Vec<_> = env::args_os().skip(1).collect();
     match args.as_slice() {
-        [] => match place() {
-            Ok(place) => entry::open(place),
-            Err(error) => {
-                eprintln!("{}", diagnostic(&error));
-                ExitCode::FAILURE
-            }
-        },
+        [] => placed(entry::open),
         [command, args @ ..] if command == "maedeup" => maedeup(args),
         [opt] if opt == "--help" || opt == "-h" => {
             println!(
@@ -338,14 +366,8 @@ fn main() -> ExitCode {
         [cmd] if cmd == "stop" => light::stop().emit(),
         [cmd] if cmd == "status" => light::status(false).emit(),
         [cmd, opt] if cmd == "status" && opt == "--json" => light::status(true).emit(),
-        [cmd] if cmd == "doctor" => match place() {
-            Ok(place) => entry::doctor(&place).emit(),
-            Err(error) => {
-                eprintln!("{}", diagnostic(&error));
-                ExitCode::FAILURE
-            }
-        },
-        [cmd, args @ ..] if cmd == deadline::COMMAND => deadline::run(args),
+        [cmd] if cmd == "doctor" => placed(|place| entry::doctor(&place).emit()),
+        [cmd, args @ ..] if cmd == "login" => login(args),
         [cmd, action, repo, python] if cmd == "__manager" && action == "--resident-local" => {
             let Some(repo) = repo.to_str().filter(|s| !s.is_empty()) else {
                 return ExitCode::from(2);
@@ -417,8 +439,7 @@ fn main() -> ExitCode {
                 .iter()
                 .any(|known| cmd == known) =>
         {
-            eprintln!("Unsupported command or invalid arguments");
-            ExitCode::from(2)
+            mistaken()
         }
         words => {
             let text: Option<Vec<String>> = words
@@ -427,10 +448,7 @@ fn main() -> ExitCode {
                 .collect();
             match (text, place()) {
                 (Some(text), Ok(place)) => entry::sentence(&place, &text).emit(),
-                _ => {
-                    eprintln!("Unsupported command or invalid arguments");
-                    ExitCode::from(2)
-                }
+                _ => mistaken(),
             }
         }
     }

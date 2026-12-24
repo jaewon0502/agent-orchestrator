@@ -157,12 +157,12 @@ fn catalog(mut cmd: Command, home: &Path) -> Option<String> {
 }
 
 impl Probe {
-    /// The CLIs of `machine` that the control files can name: the ones a person is logged in
+    /// Those of `clis` that the control files can name: the ones a person is logged in
     /// to, with the models their managed home lists. No model is called.
     #[must_use]
-    pub fn found(&self, machine: &Machine) -> Found {
+    pub fn found(&self, clis: &[CliDetect]) -> Found {
         let login = |harness: &str| {
-            let row = machine.clis.iter().find(|c| c.harness == harness);
+            let row = clis.iter().find(|c| c.harness == harness);
             row.filter(|c| c.adapter == "available").map(|c| c.login)
         };
         let managed = |harness: &str| login(harness) == Some(LoginState::Ok);

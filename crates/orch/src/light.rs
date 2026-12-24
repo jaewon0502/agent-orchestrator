@@ -12,8 +12,7 @@ use std::io::Write;
 use std::process::ExitCode;
 use std::sync::LazyLock;
 
-pub(crate) const USAGE: &str =
-    "orch\norch \"<sentence>\"\norch doctor\norch status [--json]\norch stop";
+pub(crate) const USAGE: &str = "orch\norch \"<sentence>\"\norch doctor\norch login agy|codex [--home <n> | --status]\norch status [--json]\norch stop";
 
 /// The settings' default (§32.2), for what is said before any status is read.
 pub(crate) const DEFAULT_LOCALE: Locale = Locale::Ko;
@@ -85,6 +84,8 @@ messages! {
     LoginCodex = "login_codex",
     LoginBusy = "login_busy",
     LoginBack = "login_back",
+    LoginAgentCli = "login_agent_cli",
+    LoginUnusedHome = "login_unused_home",
     OpenStopped = "open_stopped",
     OpenCancelled = "open_cancelled",
     OpenNotPinned = "open_not_pinned",
