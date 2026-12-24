@@ -359,6 +359,7 @@ screen_text! {
     AutoStops = "auto_stops",
     AutoWaits = "auto_waits",
     AutoLaunch = "auto_launch",
+    LaunchWaits = "launch_waits",
     EngineTurn = "engine_turn",
     MoreBelow = "more_below",
     Unsupported = "unsupported",
