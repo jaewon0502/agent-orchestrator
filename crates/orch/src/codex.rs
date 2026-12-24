@@ -314,9 +314,6 @@ impl Codex {
                 // HomeBusy precedes any process launch. Never replay a turn
                 // on another seat after an execution failure.
                 Err(e) if e.reason == Refusal::HomeBusy && selected.is_none() => continue,
-                // The worker matches the failure before saving a stopped turn's
-                // partial tree. Only judge refusals carry usage to the ledger.
-                Err(e) if matches!(role, Role::WorkspaceWrite) => return Err(classify(e)),
                 Err(e) => return Err(refused(e)),
             }
         }
@@ -398,10 +395,10 @@ fn response(report: Report) -> Result<Response, Failure> {
 }
 
 // RunFailure.usage is only stdout's turn.completed, never rollout totals.
-// Take it before classifying so a refused judge run's ledger row has the
-// tokens, as judge.py keeps `final.usage` on every started outcome. Counts
-// that cannot be measured leave the plain refusal, so a started judge run
-// still gets its one 0-token row (verifier.rs `spent`).
+// Take it before classifying so a refused run's ledger row has the tokens, as
+// judge.py keeps `final.usage` on every started outcome. Counts that cannot be
+// measured leave the plain refusal, so a started run still gets its one
+// 0-token row (verifier.rs `spent` for a judge).
 fn refused(err: RunFailure) -> Failure {
     let usage = err.usage.and_then(counts);
     let failure = classify(err);
@@ -714,7 +711,8 @@ mod tests {
         };
         assert!(matches!(
             refuse(Role::WorkspaceWrite, Refusal::Timeout, counts),
-            Err(Failure::Infra(Timeout))
+            Err(Failure::Spent(failure, usage))
+                if usage == spent && matches!(*failure, Failure::Infra(Timeout))
         ));
         assert!(matches!(
             refuse(Role::ReadOnly, Refusal::Timeout, counts),
