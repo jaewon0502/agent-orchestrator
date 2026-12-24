@@ -633,6 +633,7 @@ fn a_full_stop_reaches_a_manager_of_another_contract_major() {
     for readable in [true, false] {
         let dir = installation();
         let root = dir.path();
+        fs::write(root.join("orch.db"), b"").unwrap();
         let mut hello = fixture::hello();
         hello["result"]["contract_version"] = json!("999.9");
         hello["result"]["contract_match"] = json!(false);
@@ -732,6 +733,7 @@ fn stop_keeps_the_checked_fallback_for_internal_failures_but_not_oversized_repli
     for (code, allowed) in [("internal", true), ("internal", false), ("too_large", true)] {
         let dir = installation();
         let root = dir.path();
+        fs::write(root.join("orch.db"), b"").unwrap();
         let mut hello = fixture::hello();
         hello["result"]["level"] = json!("operate");
         let result = serve(
@@ -780,7 +782,12 @@ fn busy_or_offline_stop_checks_the_caller_then_preserves_one_private_file() {
         || Ok(1.),
     );
     assert!(denied.is_err());
+    // Without an installation there is nothing to stop, and the first manager must not find a
+    // request.
+    assert!(matches!(offline_stop(&root), Ok(StopOutcome::Nothing)));
     assert!(!root.exists());
+    fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+    fs::write(root.join("orch.db"), b"").unwrap();
     assert!(matches!(offline_stop(&root), Ok(StopOutcome::Requested)));
     let file = root.join("stop-request");
     assert_eq!(file.metadata().unwrap().mode() & 0o777, 0o600);
@@ -797,7 +804,6 @@ fn busy_or_offline_stop_checks_the_caller_then_preserves_one_private_file() {
     );
     assert!(matches!(outcome, Ok(StopOutcome::AlreadyRequested)));
     assert_eq!(fs::read(&file).unwrap(), b"pending");
-    assert!(!root.join("orch.db").exists());
 }
 
 #[test]

@@ -54,6 +54,7 @@ messages! {
     StopRequested = "stop_requested",
     StopAlreadyRequested = "stop_already_requested",
     StopNoFile = "stop_no_file",
+    StopNothing = "stop_nothing",
     StopAgentCli = "stop_agent_cli",
     StopFailed = "stop_failed",
     ActAskStopAll = "act_ask_stop_all",
@@ -152,6 +153,13 @@ messages! {
     SayNotSent = "say_not_sent",
     SayBadText = "say_bad_text",
     SayFailed = "say_failed",
+    LoginOk = "login_ok",
+    LoginMissing = "login_missing",
+    LoginNotNeeded = "login_not_needed",
+    LoginUnknown = "login_unknown",
+    LevelHigh = "level_high",
+    LevelWarn = "level_warn",
+    LevelInfo = "level_info",
     DoctorCli = "doctor_cli",
     DoctorClear = "doctor_clear",
     DoctorFinding = "doctor_finding",
@@ -293,6 +301,7 @@ fn stop_reply(outcome: Result<StopOutcome, ClientError>) -> Reply {
             answered(&reply, line(l, Msg::StopDone, &[]), said)
         }
         Ok(StopOutcome::Requested) => Reply::err(3, line(l, Msg::StopRequested, &[])),
+        Ok(StopOutcome::Nothing) => Reply::out(0, line(l, Msg::StopNothing, &[])),
         Ok(StopOutcome::AlreadyRequested) => Reply::err(3, line(l, Msg::StopAlreadyRequested, &[])),
         Err(ClientError::Offline(_)) => Reply::err(3, line(l, Msg::StopNoFile, &[])),
         // The caller check refuses a stop from under an agent CLI (§2.1) with

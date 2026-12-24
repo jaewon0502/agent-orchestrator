@@ -405,6 +405,10 @@ fn nothing_is_made_until_the_machine_is_ready_and_the_person_agrees() {
     assert_eq!(out.status.code(), Some(1));
     let out = home.command(ORCH).arg("statsu").output().unwrap();
     assert_eq!(out.status.code(), Some(2));
+    // There is nothing to stop, so no request waits for the first manager.
+    let (code, text) = home.types(&["stop"]).ends();
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains(&ko("stop_nothing")), "{text}");
     assert!(home.untouched());
 
     // The first-run page says what is missing in place of Enter (§23.1).
@@ -591,7 +595,7 @@ fn a_managed_login_is_made_by_its_own_cli_and_can_be_asked_about() {
     orch.types("someone else\r");
     let (code, text) = orch.ends();
     assert_eq!(code, 1, "{text}");
-    assert!(text.contains("missing"), "{text}");
+    assert!(text.contains(&ko("login_missing")), "{text}");
     let out = home
         .command(ORCH)
         .args(["login", "codex", "--status"])
@@ -601,7 +605,7 @@ fn a_managed_login_is_made_by_its_own_cli_and_can_be_asked_about() {
     assert_eq!(out.status.code(), Some(0), "{text}");
     let row = |number: &str, login: &str| about("login_home", number) + login;
     assert!(
-        text.contains(&row("1", "ok")) && text.contains(&row("2", "missing")),
+        text.contains(&row("1", &ko("login_ok"))) && text.contains(&row("2", &ko("login_missing"))),
         "{text}"
     );
 
@@ -1018,4 +1022,20 @@ fn a_terminated_screen_gives_the_terminal_back() {
     assert!(text.rfind(up) < text.rfind(down), "{text}");
     // The manager goes on without the screen.
     assert_eq!(home.types(&["status"]).ends().0, 0);
+}
+
+#[test]
+fn a_repository_without_a_commit_is_named_before_anything_is_made() {
+    let home = Home::new();
+    home.claude();
+    home.python();
+    let init = home.command("git").args(["init", "-q"]).output().unwrap();
+    assert!(init.status.success());
+    let mut orch = home.types(&[]);
+    orch.shows(&ko("open_no_commit"));
+    assert_eq!(orch.ends().0, 1);
+    let (code, text) = home.types_plain(&[]).ends();
+    assert_eq!(code, 1);
+    assert!(text.contains(&ko("open_no_commit")), "{text}");
+    assert!(home.untouched());
 }
