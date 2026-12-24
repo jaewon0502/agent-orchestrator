@@ -418,6 +418,7 @@ fn classify(err: RunFailure) -> Failure {
         | Refusal::MalformedOutput
         | Refusal::OutputTooLarge => Drift,
         Refusal::Timeout => Timeout,
+        Refusal::TaskFailed if err.killed => WorkerFailure::Killed,
         Refusal::TaskFailed => return Failure::Task,
         Refusal::LimitReached => err
             .limits
@@ -834,6 +835,14 @@ mod tests {
         assert!(matches!(
             classify(Refusal::TaskFailed.into()),
             Failure::Task
+        ));
+        let killed = RunFailure {
+            killed: true,
+            ..Refusal::TaskFailed.into()
+        };
+        assert!(matches!(
+            classify(killed),
+            Failure::Infra(WorkerFailure::Killed)
         ));
         // DESIGN.md §5: an unavailable model blocks the offering, not the task.
         assert!(matches!(
