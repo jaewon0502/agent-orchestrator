@@ -36,13 +36,14 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use orch_contract::ids::{Kind, parse_canonical_id};
-use orch_contract::{Check, CheckScope, CommandSpec, EnvVar, VerificationSpec};
+use orch_contract::{Check, CheckScope, CommandSpec, EnvVar, UxEventBody, VerificationSpec};
 use orch_store::v4::{self, NewLanding, NewRevertMerge};
 use orch_store::work::issue_id;
 use orch_store::write::{IdKind, kv_set};
 use orch_store::{Connection, StoreError, read};
 use serde::{Deserialize, Serialize};
 
+use super::finish::taken_back;
 use super::landing;
 use crate::criteria::{self, DoneCriterion};
 use crate::gitops::TRANSPORT_ENV;
@@ -853,7 +854,7 @@ impl LandingBlockReason {
 }
 
 /// Summary of pending `committing` revert rows reconciled on restart.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct RecoveredReverts {
     /// Revert merge IDs already present on canonical `main`, finalized to `merged`.
     pub finalized_merge_ids: Vec<String>,
@@ -865,6 +866,8 @@ pub struct RecoveredReverts {
     /// Goal IDs whose canonical revert succeeded but whose previously landed source target could
     /// not yet be synced; their pending recovery intent stays recorded so recovery can retry.
     pub blocked_landing_sync_goals: Vec<(String, LandingBlockReason)>,
+    /// What the screens hear about the landings that were taken back only now.
+    pub landing_events: Vec<UxEventBody>,
 }
 
 /// Result of planning `undo_last_merge` before asking for confirmation.
@@ -1231,6 +1234,8 @@ pub fn recover_pending_reverts(
                                 },
                             )?;
                             refresh_landing(tx, &intent.goal_id)?;
+                            let back = taken_back(tx, &intent.goal_id, branch.to_owned(), now)?;
+                            recovered.landing_events.extend(back);
                         }
                     }
                     recovered.synced_landing_goals.push(intent.goal_id.clone());
@@ -4159,6 +4164,7 @@ pub(super) mod tests {
         .unwrap();
         assert_eq!(rec1.finalized_merge_ids.len(), 2);
         assert!(rec1.synced_landing_goals.is_empty());
+        assert!(rec1.landing_events.is_empty());
         assert_eq!(rec1.blocked_landing_sync_goals.len(), 1);
         assert_eq!(rec1.blocked_landing_sync_goals[0].0, "G3");
         assert!(
@@ -4190,6 +4196,19 @@ pub(super) mod tests {
         assert!(rec2.finalized_merge_ids.is_empty());
         assert_eq!(rec2.synced_landing_goals, vec!["G3"]);
         assert!(rec2.blocked_landing_sync_goals.is_empty());
+        // Whoever undid the goal saw nothing move then, and is told now.
+        let [
+            UxEventBody::Landing { state, .. },
+            UxEventBody::Banner { banner },
+        ] = &rec2.landing_events[..]
+        else {
+            panic!("{:?}", rec2.landing_events);
+        };
+        assert_eq!(*state, orch_contract::LandingStateKind::Reverted);
+        assert_eq!(
+            banner.message.key,
+            orch_contract::MessageKey::BriefLandingRevertedBranch
+        );
         assert_eq!(
             rev_parse_commit(&f.source, "refs/heads/orch/G3").as_deref(),
             Some(new_main.as_str())
