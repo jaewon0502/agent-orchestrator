@@ -97,6 +97,7 @@ use crate::phase0::session::{
 };
 use crate::phase0::{drive, gate};
 use crate::platform::promote::Platform;
+use crate::platform::secrets::{self, WEBHOOK};
 use crate::policy::control::{ControlConfig, JUDGED_ROLES, RUBRIC_DIR};
 use crate::policy::schema::Policy;
 use crate::policy::snapshot::ApplyPlan;
@@ -1235,7 +1236,7 @@ impl Board {
     /// Whether this manager runs `params`: control actions (`stop`, `pause`, `resume`,
     /// `recovery_resume`, `exit_choice`), Phase 0 Screen 0–3 actions, `landing_apply`,
     /// `goal_followup`, `proof_open`, `todo_dismiss`, `briefing_mark_read`, `skills_confirm`, `skill_set_excluded`, `feedback_submit`,
-    /// `cli_recheck`, and `control_apply` or `settings_*` with a control folder.
+    /// `cli_recheck`, `cred_connect`, and `control_apply` or `settings_*` with a control folder.
     ///
     /// `landing_apply` with a branch and card files with a `base_hash` are refused: the engine
     /// does not obey those two parameters, and to leave them out would do something else than
@@ -1289,6 +1290,7 @@ impl Board {
             | ActionParams::SkillSetExcluded { .. }
             | ActionParams::FeedbackSubmit { .. }
             | ActionParams::CliRecheck { .. }
+            | ActionParams::CredConnect { .. }
             | ActionParams::OfferingEnable { .. } => true,
             ActionParams::ControlApply { .. }
             | ActionParams::SettingsSet { .. }
@@ -1368,7 +1370,16 @@ impl Board {
             return submit_feedback_action(conn, req, goal_id, text, now);
         }
         if let ActionParams::CliRecheck { harness } = &req.params {
-            return Ok((self.cli_recheck_action(req, harness, now), Vec::new()));
+            let answer = self.cli_recheck_action(req, harness, now);
+            if let Some(ActionResult::CliDetect { detect }) = &answer.result
+                && detect.login == LoginState::Ok
+            {
+                self.login_found(conn, harness, now)?;
+            }
+            return Ok((answer, Vec::new()));
+        }
+        if let ActionParams::CredConnect { harness } = &req.params {
+            return Ok((self.cred_connect_action(req, harness), Vec::new()));
         }
         if let Some(dir) = self.control() {
             if let ActionParams::SettingsPromote { step } = &req.params {
@@ -2912,24 +2923,87 @@ impl Board {
                 return Ok(applied);
             }
         }
-        let login = step == PromoteStep::SetupToken
-            && self
+        let found = match step {
+            PromoteStep::SetupToken => self
                 .cli_probe
                 .as_ref()
-                .is_some_and(|probe| probe("claude").login == LoginState::Ok);
-        platform.run(step, login).map_err(drop)?;
+                .is_some_and(|probe| probe("claude").login == LoginState::Ok),
+            PromoteStep::Webhook => {
+                let policy = crate::manager::apply::applied_policy(conn).ok_or(())?;
+                let named = &policy.alerts.webhook_url_keychain_ref;
+                let account = if named.is_empty() { WEBHOOK } else { named };
+                let locale = crate::uxview::locale_of(policy.ui.locale, self.lang());
+                let Some(sent) = platform.try_webhook(account, locale).map_err(drop)? else {
+                    // Nothing is kept yet: the step waits and says what comes first.
+                    return Ok(guide(req, platform));
+                };
+                if sent && named.is_empty() {
+                    let id = req.request_id.clone();
+                    let applied =
+                        crate::manager::settings::set_webhook(conn, dir, id, account, now)
+                            .map_err(drop)?;
+                    if applied.status != ActionStatus::Done {
+                        return Ok(applied);
+                    }
+                }
+                sent
+            }
+            _ => false,
+        };
+        platform.run(step, found).map_err(drop)?;
         if step == PromoteStep::Daemon && platform.registered() {
             orch_store::write(conn, |tx| {
                 orch_store::notices::clear(tx, crate::manager::DAEMON_MISSING)
             })
             .map_err(drop)?;
         }
-        Ok(ActionResponse {
-            result: Some(ActionResult::PromoteGuide {
-                steps: platform.steps(),
-            }),
+        Ok(guide(req, platform))
+    }
+
+    /// The command that logs a CLI in or asks for a value at the person's own terminal, which
+    /// the screen steps aside for (§26.13). The manager runs none of it and sees no value.
+    fn cred_connect_action(&self, req: &ActionRequest, harness: &str) -> ActionResponse {
+        let known = CONNECTS.contains(&harness) || secrets::KINDS.contains(&harness);
+        if !known
+            || req.target.is_some()
+            || req.expect.blueprint.is_some()
+            || req.expect.merge_id.is_some()
+        {
+            return bad_request_response(req);
+        }
+        let Some(platform) = &self.platform else {
+            return refused(req);
+        };
+        if let Some(id) = &req.item_id {
+            let rows = self.decide_now();
+            let row = rows.iter().find(|r| &r.item_id == id);
+            if req.expect.item_version.is_none()
+                || row.map(|r| r.version) != req.expect.item_version
+            {
+                return crate::control::stale(req.request_id.clone());
+            }
+        }
+        let mut hint = message(MessageKey::OnboardSuspendLogin);
+        hint.args
+            .insert("harness".to_owned(), Scalar::Str(harness.to_owned()));
+        let mut argv = platform.connect.clone();
+        argv.push(harness.to_owned());
+        ActionResponse {
+            result: Some(ActionResult::SuspendCommand { argv, hint }),
             ..done_response(req)
+        }
+    }
+
+    /// A login the recheck found lets the routes that lost it run again.
+    fn login_found(&self, conn: &mut Connection, harness: &str, now: f64) -> Result<(), ()> {
+        orch_store::write(conn, |tx| {
+            crate::manager::login_found(tx, Some(harness), now)
         })
+        .map_err(drop)?;
+        if let Some(platform) = &self.platform {
+            crate::manager::logins::sync(conn, &platform.paths, now).map_err(drop)?;
+        }
+        Ok(())
     }
 
     fn cli_recheck_action(&self, req: &ActionRequest, harness: &str, now: f64) -> ActionResponse {
@@ -3735,6 +3809,18 @@ fn offering_enable_action(
             EnableOutcome::NotFound => not_found_response(req),
         },
     )
+}
+
+/// The CLIs `orch cred add` logs in; it asks for the value of every other name.
+const CONNECTS: [&str; 3] = ["claude", "agy", "codex"];
+
+fn guide(req: &ActionRequest, platform: &Platform) -> ActionResponse {
+    ActionResponse {
+        result: Some(ActionResult::PromoteGuide {
+            steps: platform.steps(),
+        }),
+        ..done_response(req)
+    }
 }
 
 fn done_response(req: &ActionRequest) -> ActionResponse {
@@ -6480,6 +6566,63 @@ mod tests {
             let refused = step(&mut conn, PromoteStep::Finish);
             assert_eq!(code(&refused), Some("conflict"));
             assert!(!steps.iter().any(|s| s.status == Pending));
+        }
+
+        /// The manager names the command and runs nothing: the person logs in at their own
+        /// terminal, and the free check afterwards lets the routes run again.
+        #[test]
+        fn a_login_is_a_command_for_the_terminal_and_the_recheck_brings_its_routes_back() {
+            use crate::platform::promote::tests::{launchctl, platform};
+            let state = tempfile::tempdir().unwrap();
+            let tools = launchctl(true);
+            let board = Board::reading(folder(HOSTS, ROUTES).path().to_owned(), None)
+                .with_cli_probe(|harness| CliDetect {
+                    harness: harness.to_owned(),
+                    path_display: None,
+                    version: None,
+                    tested: true,
+                    adapter: "available".to_owned(),
+                    login: LoginState::Ok,
+                    credential: "cli_login".to_owned(),
+                    model_tiers: None,
+                    quota_source: orch_contract::QuotaSource::None,
+                    catalog_source: "none".to_owned(),
+                })
+                .with_platform(Arc::new(platform(state.path(), tools.clone())));
+            let mut conn = db();
+            let facts = EngineFacts::new("run-1", NOW);
+            let connect = |conn: &mut Connection, id: &str, harness: &str| {
+                let harness = harness.to_owned();
+                let req = act(id, ActionParams::CredConnect { harness });
+                board.answer(conn, &facts, &req, 0, NOW).unwrap()
+            };
+            let done = connect(&mut conn, "c-1", "agy");
+            let Some(ActionResult::SuspendCommand { argv, hint }) = done.result else {
+                panic!("no command: {done:?}");
+            };
+            assert_eq!(argv, ["/opt/orch", "cred", "add", "agy"]);
+            assert_eq!(hint.key, MessageKey::OnboardSuspendLogin);
+            assert_eq!(hint.args["harness"], Scalar::Str("agy".to_owned()));
+            let refused = connect(&mut conn, "c-2", "/bin/sh");
+            assert_eq!(code(&refused), Some("bad_request"));
+            assert!(tools.taken().is_empty());
+
+            conn.execute(
+                "INSERT INTO offerings (id, harness, route, model_alias, model, model_vendor, \
+                 limit_owner, disabled, disabled_reason, updated_at) \
+                 VALUES ('a1', 'agy', 'r', 'm', 'm', 'v', 'o', 1, ?1, 0)",
+                [crate::manager::LOGIN_REQUIRED],
+            )
+            .unwrap();
+            let harness = "agy".to_owned();
+            let req = act("c-3", ActionParams::CliRecheck { harness });
+            board.answer(&mut conn, &facts, &req, 0, NOW).unwrap();
+            let off: bool = conn
+                .query_row("SELECT disabled FROM offerings WHERE id = 'a1'", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            assert!(!off);
         }
 
         #[test]

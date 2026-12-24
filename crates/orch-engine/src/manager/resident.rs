@@ -172,8 +172,9 @@ const UNDO_LANDING_RETRY_INTERVAL: f64 = 10.0;
 /// How soon a waiting manager sees that the checks of an accepted action have ended.
 const CHECKS_POLL: Duration = Duration::from_millis(50);
 
-/// Seconds between two looks for something to tell the person outside the screen.
-const TELL_EVERY: f64 = 5.0;
+/// Seconds between two looks for lost logins, and for something to tell the person outside
+/// the screen.
+const LOOK_EVERY: f64 = 5.0;
 
 /// Seconds a foreground manager without a screen or anything to do stays (§26.7).
 const UNWATCHED_END: f64 = 60.0;
@@ -229,6 +230,8 @@ pub struct Resident<'a, P> {
     source_guard: FolderGuard,
     /// The run mode the background jobs were last looked at in, and when to look again.
     jobs_seen: Option<(orch_contract::RunMode, f64)>,
+    /// When to look next for a login that was lost or came back.
+    logins_at: f64,
     /// When to look next for something to tell the person outside the screen.
     tell_at: f64,
     telling: Option<std::thread::JoinHandle<()>>,
@@ -533,7 +536,7 @@ impl<'a, P: Pool> Resident<'a, P> {
             }
         }
         orch_store::write(&mut conn, |tx| {
-            super::worker_failure::retry_logins(tx, clock.now())
+            super::worker_failure::login_found(tx, None, clock.now())
         })?;
         let mut engine = Engine::for_phase(&mut conn, repo, &git, &[], None, clock);
         engine.worktrees = Some(&worktrees);
@@ -568,6 +571,7 @@ impl<'a, P: Pool> Resident<'a, P> {
             undo_landing_retry_after,
             source_guard,
             jobs_seen: None,
+            logins_at: 0.0,
             tell_at: 0.0,
             telling: None,
             humans: None,
@@ -1011,7 +1015,7 @@ impl<'a, P: Pool> Resident<'a, P> {
         if sending || now < self.tell_at {
             return Ok(());
         }
-        self.tell_at = now + TELL_EVERY;
+        self.tell_at = now + LOOK_EVERY;
         let Some(humans) = &self.humans else {
             return Ok(());
         };
@@ -1254,6 +1258,10 @@ impl<'a, P: Pool> Resident<'a, P> {
             changed |= wrote;
         }
         changed |= self.check_jobs(now)?;
+        if now >= self.logins_at {
+            self.logins_at = now + LOOK_EVERY;
+            changed |= super::logins::sync(&mut self.conn, &self.paths, now)?;
+        }
         let paused = crate::control::paused(&self.conn)? || self.lease_loss_pause_pending;
         changed |= self.plan(!paused)?;
         changed |= self.prove(!paused)?;

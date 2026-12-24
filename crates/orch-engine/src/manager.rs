@@ -25,6 +25,7 @@ pub mod landing;
 mod line_checks;
 pub mod live;
 pub mod local;
+pub(crate) mod logins;
 mod merging;
 mod nonexec;
 mod peaks;
@@ -60,7 +61,8 @@ pub mod worker_status;
 /// The key and the kind of the notice that a background job of unattended mode is gone.
 pub(crate) const DAEMON_MISSING: &str = "daemon_missing";
 
-pub(crate) use worker_failure::LOGIN_REQUIRED;
+pub(crate) use logins::SETUP_TOKEN;
+pub(crate) use worker_failure::{LOGIN_REQUIRED, login_found};
 
 pub use commit::CommitError;
 pub use engine::{Engine, Error};

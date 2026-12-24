@@ -287,6 +287,40 @@ pub fn set_unattended(
     id: String,
     now: f64,
 ) -> Result<ActionResponse, ApplyFailure> {
+    let place = place(&ActionParams::SettingsSet {
+        key: SettingKey::RunMode,
+        value: Scalar::Str("unattended".to_owned()),
+    });
+    set_at(conn, dir, id, place.flatten(), now)
+}
+
+/// Names the kept webhook address in `[alerts]` and applies it (step 4 of the promotion).
+/// Answers as [`act`] does.
+///
+/// # Errors
+/// As [`act`].
+pub fn set_webhook(
+    conn: &mut Connection,
+    dir: &Path,
+    id: String,
+    account: &str,
+    now: f64,
+) -> Result<ActionResponse, ApplyFailure> {
+    let place = Place {
+        tables: vec!["alerts".to_owned()],
+        key: "webhook_url_keychain_ref".to_owned(),
+        value: Some(account.into()),
+    };
+    set_at(conn, dir, id, Some(place), now)
+}
+
+fn set_at(
+    conn: &mut Connection,
+    dir: &Path,
+    id: String,
+    place: Option<Place>,
+    now: f64,
+) -> Result<ActionResponse, ApplyFailure> {
     let before = match plan(conn, dir) {
         Ok(p) if p.changed => return Ok(conflict(id)),
         Ok(p) => p,
@@ -295,12 +329,7 @@ pub fn set_unattended(
         }
         Err(e) => return Err(e),
     };
-    let mode = Scalar::Str("unattended".to_owned());
-    let place = place(&ActionParams::SettingsSet {
-        key: SettingKey::RunMode,
-        value: mode,
-    });
-    match rewrite(id, before.files, place.flatten()) {
+    match rewrite(id, before.files, place) {
         Next::Answer(r) => Ok(*r),
         Next::Write(staged) => write(conn, dir, staged, now),
     }

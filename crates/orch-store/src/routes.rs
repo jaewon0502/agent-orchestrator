@@ -51,16 +51,22 @@ pub fn disable(
     Ok(())
 }
 
-/// Allow again every offering that was disabled for exactly `reason`, and name them.
+/// Allow again every offering, of `harness` or of all, that was disabled for exactly
+/// `reason`, and name them.
 ///
 /// # Errors
 /// A database failure.
-pub fn enable(tx: &Transaction<'_>, reason: &str, now: f64) -> Result<Vec<String>, StoreError> {
+pub fn enable(
+    tx: &Transaction<'_>,
+    reason: &str,
+    harness: Option<&str>,
+    now: f64,
+) -> Result<Vec<String>, StoreError> {
     let mut stmt = tx.prepare(
         "UPDATE offerings SET disabled=0,disabled_reason=NULL,updated_at=?2 \
-         WHERE disabled=1 AND disabled_reason=?1 RETURNING id",
+         WHERE disabled=1 AND disabled_reason=?1 AND (?3 IS NULL OR harness=?3) RETURNING id",
     )?;
-    let ids = stmt.query_map(params![reason, now], |r| r.get(0))?;
+    let ids = stmt.query_map(params![reason, now, harness], |r| r.get(0))?;
     Ok(ids.collect::<rusqlite::Result<_>>()?)
 }
 

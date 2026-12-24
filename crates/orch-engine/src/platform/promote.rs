@@ -8,7 +8,7 @@ use std::thread::JoinHandle;
 
 use orch_contract::{
     DaemonBackend as _, Locale, MessageKey, MessageRef, Notification, Notifier, PromoteStep,
-    PromoteStepState, Scalar, StepStatus,
+    PromoteStepState, Scalar, SecretStore as _, SecretsBackend, StepStatus,
 };
 
 use super::daemon::{Jobs, Services, job_env};
@@ -27,10 +27,14 @@ pub struct Platform {
     pub home: PathBuf,
     pub services: Services,
     pub commands: Arc<dyn Commands>,
+    /// Where this system keeps the person's keys.
+    pub backend: SecretsBackend,
     /// What starts this manager.
     pub manager: Vec<String>,
     /// What starts one look of the watchdog.
     pub watchdog: Vec<String>,
+    /// `orch cred add`, which asks for a login or a value at the person's terminal.
+    pub connect: Vec<String>,
     /// The environment the jobs' own is taken from.
     pub env: Vec<(String, String)>,
     /// Gives the text of a message for a notice.
@@ -102,7 +106,9 @@ impl Platform {
             }));
         }
         if !policy.webhook_url_keychain_ref.is_empty() {
-            channels.push(Box::new(self.webhook(policy, locale)));
+            channels.push(Box::new(
+                self.webhook(&policy.webhook_url_keychain_ref, locale),
+            ));
         }
         if told.is_empty() || channels.is_empty() {
             return None;
@@ -119,20 +125,42 @@ impl Platform {
         }))
     }
 
-    fn webhook(&self, policy: &AlertsPolicy, locale: Locale) -> Webhook {
+    fn webhook(&self, account: &str, locale: Locale) -> Webhook {
         Webhook {
             commands: Arc::clone(&self.commands),
             secrets: self.secrets(),
-            account: policy.webhook_url_keychain_ref.clone(),
+            account: account.to_owned(),
             render: Arc::clone(&self.render),
             locale,
         }
     }
 
+    /// Send one notice to the address kept under `account` (step 4), and whether it arrived.
+    /// `None` when none is kept.
+    ///
+    /// # Errors
+    /// `setup.json` cannot be written.
+    pub fn try_webhook(&self, account: &str, locale: Locale) -> std::io::Result<Option<bool>> {
+        let mut hook = self.webhook(account, locale);
+        let Some(channel) = hook.channel() else {
+            return Ok(None);
+        };
+        let test = Notification {
+            title: message(MessageKey::OnboardPromoteStepWebhook, &[]),
+            item_id: String::new(),
+            level: orch_contract::Level::Info,
+        };
+        let sent = hook.send(&test);
+        if sent {
+            setup_file::record_channel(&self.paths, channel)?;
+        }
+        Ok(Some(sent))
+    }
+
     /// Where the person's keys are kept.
     #[must_use]
     pub fn secrets(&self) -> Secrets {
-        Secrets::new(&self.paths, Arc::clone(&self.commands))
+        Secrets::with_backend(self.backend, &self.paths, Arc::clone(&self.commands))
     }
 
     /// Whether a person finished the promotion and has not gone back since.
@@ -150,13 +178,14 @@ impl Platform {
         }
     }
 
-    /// Run `step`, which a person confirmed, and keep what it came to. `login` is whether the
-    /// person's Claude login works. [`PromoteStep::Finish`] only closes the list: the caller
-    /// has changed the run mode.
+    /// Run `step`, which a person confirmed, and keep what it came to. `found` is what the
+    /// caller saw of it: whether the person's Claude login works, or whether the test notice
+    /// arrived. [`PromoteStep::Finish`] only closes the list: the caller has changed the run
+    /// mode.
     ///
     /// # Errors
     /// `setup.json` cannot be written.
-    pub fn run(&self, step: PromoteStep, login: bool) -> std::io::Result<()> {
+    pub fn run(&self, step: PromoteStep, found: bool) -> std::io::Result<()> {
         let status = match step {
             PromoteStep::Daemon => match self.register() {
                 Ok(()) => StepStatus::Ok,
@@ -166,8 +195,9 @@ impl Platform {
                 }
             },
             // A login that works needs no token (§23.2 step 2).
-            PromoteStep::SetupToken if login => StepStatus::Skipped,
-            PromoteStep::SetupToken => StepStatus::Failed,
+            PromoteStep::SetupToken if found => StepStatus::Skipped,
+            PromoteStep::Webhook if found => StepStatus::Ok,
+            PromoteStep::SetupToken | PromoteStep::Webhook => StepStatus::Failed,
             PromoteStep::Finish => {
                 for (other, status) in setup_file::steps(&self.paths) {
                     if status == StepStatus::Pending {
@@ -195,14 +225,6 @@ impl Platform {
     }
 
     fn detail(&self, step: PromoteStep, status: StepStatus) -> Option<MessageRef> {
-        let message = |key, args: &[(&str, Scalar)]| MessageRef {
-            key,
-            args: args
-                .iter()
-                .map(|(k, v)| ((*k).to_owned(), v.clone()))
-                .collect(),
-            text_args: std::collections::BTreeMap::new(),
-        };
         match (step, status) {
             (PromoteStep::Daemon, _) => {
                 let key = match self.services {
@@ -218,11 +240,38 @@ impl Platform {
             (PromoteStep::Remote, StepStatus::Skipped) => {
                 Some(message(MessageKey::OnboardPromoteRemoteLater, &[]))
             }
+            (PromoteStep::Webhook, StepStatus::Ok) => {
+                let key = match self.secrets().kind() {
+                    SecretsBackend::Keychain => MessageKey::OnboardPromoteWebhookTestedKeychain,
+                    _ => MessageKey::OnboardPromoteWebhookTestedFile,
+                };
+                let channel = setup_file::channel(&self.paths)?;
+                Some(message(key, &[("channel", Scalar::Str(channel))]))
+            }
+            // `orch cred add webhook` comes first.
+            (PromoteStep::Webhook, StepStatus::Pending) => {
+                let key = match self.secrets().kind() {
+                    SecretsBackend::Keychain => MessageKey::OnboardPromoteWebhookKeychain,
+                    _ => MessageKey::OnboardPromoteWebhookFile,
+                };
+                Some(message(key, &[]))
+            }
             (PromoteStep::Finish, StepStatus::Ok) => {
                 Some(message(MessageKey::OnboardPromoteFinishUnattended, &[]))
             }
             _ => None,
         }
+    }
+}
+
+fn message(key: MessageKey, args: &[(&str, Scalar)]) -> MessageRef {
+    MessageRef {
+        key,
+        args: args
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), v.clone()))
+            .collect(),
+        text_args: std::collections::BTreeMap::new(),
     }
 }
 
@@ -240,8 +289,10 @@ pub(crate) mod tests {
             home: root.join("home"),
             services: Services::Launchd,
             commands,
+            backend: SecretsBackend::Keychain,
             manager: words(&["/opt/orch", "__manager", "--resident-local", "R1", "/py"]),
             watchdog: words(&["/opt/orch", "__manager", "--watch"]),
+            connect: words(&["/opt/orch", "cred", "add"]),
             env: vec![("PATH".to_owned(), "/bin".to_owned())],
             render: Arc::new(|m, _| m.key.as_str().to_owned()),
         }
@@ -282,6 +333,35 @@ pub(crate) mod tests {
         platform.demote().unwrap();
         assert_eq!(status(&platform), [Pending; 5]);
         assert!(!platform.registered());
+    }
+
+    /// The address is a secret: neither the file of the steps nor an argument has it.
+    #[test]
+    fn a_webhook_is_tested_and_its_service_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let kept = std::sync::Arc::new(std::sync::Mutex::new(None::<&str>));
+        let value = Arc::clone(&kept);
+        let tools = Arc::new(Recorded::new(move |argv| match argv {
+            ["/usr/bin/security", ..] => value.lock().unwrap().map_or(Ran::default(), ok),
+            ["/usr/bin/curl", ..] => ok(""),
+            _ => Ran::default(),
+        }));
+        let platform = platform(dir.path(), tools.clone());
+        assert_eq!(platform.try_webhook("webhook", Locale::En).unwrap(), None);
+        *kept.lock().unwrap() = Some("https://discord.com/api/webhooks/1/private-part");
+        assert_eq!(
+            platform.try_webhook("webhook", Locale::En).unwrap(),
+            Some(true)
+        );
+        platform.run(PromoteStep::Webhook, true).unwrap();
+        let step = &platform.steps()[3];
+        assert_eq!(step.status, StepStatus::Ok);
+        let detail = step.detail.as_ref().unwrap();
+        assert_eq!(detail.key, MessageKey::OnboardPromoteWebhookTestedKeychain);
+        assert_eq!(detail.args["channel"], Scalar::Str("discord".to_owned()));
+        assert!(tools.taken().iter().all(|c| !c.contains("private-part")));
+        let file = std::fs::read_to_string(dir.path().join("setup.json")).unwrap();
+        assert!(!file.contains("private-part"));
     }
 
     #[test]

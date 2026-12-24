@@ -268,6 +268,11 @@ pub fn tested_range(adapter: &impl WorkerAdapter) -> &'static str {
     adapter.capability().tested_versions
 }
 
+/// The environment that keeps a CLI from updating itself (§4.7).
+pub fn no_update_env(adapter: &impl WorkerAdapter) -> &'static [(&'static str, &'static str)] {
+    adapter.capability().autoupdate_env
+}
+
 /// Look at the CLI `found` of `adapter` and at the manager's copy. Nothing is written.
 #[must_use]
 pub fn installed(

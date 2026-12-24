@@ -20,6 +20,19 @@ const SECURITY: &str = "/usr/bin/security";
 const TOOL: Duration = Duration::from_secs(10);
 const MAX_VALUE: usize = 16 << 10;
 
+/// The name the webhook address is kept under unless `[alerts]` names another.
+pub const WEBHOOK: &str = "webhook";
+
+/// The kinds of value `orch cred add` asks for (§19.3), each kept under its own name.
+pub const KINDS: [&str; 6] = [
+    crate::manager::SETUP_TOKEN,
+    "anthropic-api",
+    "gemini-api",
+    "openai-api",
+    "hf-token",
+    WEBHOOK,
+];
+
 /// Whether `account` can name a kept value: it is part of a file name and of an argument.
 #[must_use]
 pub fn valid_account(account: &str) -> bool {
@@ -37,18 +50,17 @@ pub struct Secrets {
     folder: PathBuf,
 }
 
-impl Secrets {
-    /// This system's store, for the installation of `paths`.
-    #[must_use]
-    pub fn new(paths: &StatePaths, commands: Arc<dyn Commands>) -> Self {
-        let backend = if cfg!(target_os = "macos") {
-            SecretsBackend::Keychain
-        } else {
-            SecretsBackend::File0600
-        };
-        Self::with_backend(backend, paths, commands)
+/// Where this system keeps the person's keys.
+#[must_use]
+pub fn backend() -> SecretsBackend {
+    if cfg!(target_os = "macos") {
+        SecretsBackend::Keychain
+    } else {
+        SecretsBackend::File0600
     }
+}
 
+impl Secrets {
     #[must_use]
     pub fn with_backend(
         backend: SecretsBackend,

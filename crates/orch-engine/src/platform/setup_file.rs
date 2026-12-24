@@ -78,13 +78,7 @@ pub fn step(paths: &StatePaths, step: PromoteStep) -> StepStatus {
 /// # Errors
 /// The file cannot be written.
 pub fn record_step(paths: &StatePaths, step: PromoteStep, status: StepStatus) -> io::Result<()> {
-    let mut fields = read(paths);
-    let steps = fields.entry("promote").or_insert_with(|| json!({}));
-    if !steps.is_object() {
-        *steps = json!({});
-    }
-    steps[step.as_str()] = json!(status.as_str());
-    write(paths, fields)
+    put(paths, "promote", step.as_str(), json!(status.as_str()))
 }
 
 /// Forget how far the promotion went.
@@ -96,6 +90,53 @@ pub fn forget_steps(paths: &StatePaths) -> io::Result<()> {
     if fields.remove("promote").is_none() {
         return Ok(());
     }
+    write(paths, fields)
+}
+
+/// When the person last stored a value of each kind (`orch cred add`). The values themselves
+/// are in the secret store.
+#[must_use]
+pub fn credentials(paths: &StatePaths) -> Vec<(String, f64)> {
+    read(paths)
+        .get("credentials")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter_map(|(kind, at)| Some((kind.clone(), at.as_f64()?)))
+        .collect()
+}
+
+/// Note that the person stored a value of `kind` at `at`.
+///
+/// # Errors
+/// The file cannot be written.
+pub fn record_credential(paths: &StatePaths, kind: &str, at: f64) -> io::Result<()> {
+    put(paths, "credentials", kind, json!(at))
+}
+
+/// The service behind the webhook, as the last test of it found.
+#[must_use]
+pub fn channel(paths: &StatePaths) -> Option<String> {
+    let fields = read(paths);
+    Some(fields.get("webhook")?.get("channel")?.as_str()?.to_owned())
+}
+
+/// Note the service behind the webhook.
+///
+/// # Errors
+/// The file cannot be written.
+pub fn record_channel(paths: &StatePaths, channel: &str) -> io::Result<()> {
+    put(paths, "webhook", "channel", json!(channel))
+}
+
+/// Set `name` of the object `part`.
+fn put(paths: &StatePaths, part: &str, name: &str, value: Value) -> io::Result<()> {
+    let mut fields = read(paths);
+    let inner = fields.entry(part).or_insert_with(|| json!({}));
+    if !inner.is_object() {
+        *inner = json!({});
+    }
+    inner[name] = value;
     write(paths, fields)
 }
 

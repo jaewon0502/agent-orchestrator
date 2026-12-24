@@ -593,6 +593,25 @@ fn notice_row(n: &Notice) -> Option<TodoItem> {
             )];
             (MessageKey::TodoDaemonMissingTitle, vec![register])
         }
+        TodoKind::AgyLogin | TodoKind::CredentialMissing | TodoKind::TokenAge => {
+            let harness = n.target_id.as_deref()?;
+            let mut connect = action(
+                ActionKind::CredConnect,
+                MessageKey::ActionCredConnectLabel,
+                ConfirmNeed::None,
+            );
+            let mut label = plain(MessageKey::ValueConnect);
+            label
+                .args
+                .insert("harness".to_owned(), Scalar::Str(harness.to_owned()));
+            connect.params = vec![only_choice("harness", harness, label)];
+            let title = match kind {
+                TodoKind::AgyLogin => MessageKey::TodoAgyLoginTitle,
+                TodoKind::TokenAge => MessageKey::TodoTokenAgeTitle,
+                _ => MessageKey::TodoCredentialMissingTitle,
+            };
+            (title, vec![connect])
+        }
         _ => return None,
     };
     let level = serde_json::from_value(serde_json::Value::String(n.level.clone())).ok()?;

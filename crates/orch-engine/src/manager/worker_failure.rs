@@ -25,17 +25,26 @@ fn disabled(tx: &Transaction<'_>, offering: &str) -> std::result::Result<bool, S
 
 pub(crate) const LOGIN_REQUIRED: &str = "worker login required";
 
-/// Try the routes again that had no login: a person logs in outside orch, and only a new
-/// start of the manager tells it so. A route that still has none is disabled again by its
-/// first turn.
-pub(super) fn retry_logins(tx: &Transaction<'_>, now: f64) -> std::result::Result<(), StoreError> {
-    for id in routes::enable(tx, LOGIN_REQUIRED, now)? {
+/// Try the routes again that had no login, those of one harness or all: a person can log in
+/// outside orch, and then only a new start of the manager tells it so. A route that still has
+/// none is disabled again by its first turn.
+pub(crate) fn login_found(
+    tx: &Transaction<'_>,
+    harness: Option<&str>,
+    now: f64,
+) -> std::result::Result<(), StoreError> {
+    let reason = if harness.is_some() {
+        "logged in"
+    } else {
+        "manager started"
+    };
+    for id in routes::enable(tx, LOGIN_REQUIRED, harness, now)? {
         event(
             tx,
             "offering_enabled",
             Level::Info,
             &[("offering", &id)],
-            json!({"reason": "manager started"}),
+            json!({"reason": reason}),
             now,
         )?;
     }

@@ -24,7 +24,7 @@ use super::ports::WorkerFailure::{self, Drift, LoginRequired, Timeout, Transient
 use super::{applied, pinned, runtime};
 use crate::router::Offering;
 use crate::state::StatePaths;
-use seat::Seat;
+pub use seat::Seat;
 pub(crate) use watch::RUNAWAY;
 pub use watch::Watch;
 

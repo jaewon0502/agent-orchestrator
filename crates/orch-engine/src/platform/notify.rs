@@ -313,6 +313,35 @@ impl Notifier for Desktop {
     }
 }
 
+/// What a webhook's service wants in the body. `None` for an address that is not a plain
+/// `https` one.
+fn service(address: &str) -> Option<&'static str> {
+    let rest = address.strip_prefix("https://")?;
+    if address
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || c == '"' || c == '\\')
+    {
+        return None;
+    }
+    let host = rest.split(['/', '?', '#', ':']).next()?;
+    Some(match host {
+        "" => return None,
+        "hooks.slack.com" => "slack",
+        "discord.com" | "discordapp.com" => "discord",
+        "api.telegram.org" => "telegram",
+        _ if host.starts_with("ntfy.") => "ntfy",
+        _ => "webhook",
+    })
+}
+
+impl Webhook {
+    /// The service behind the kept address, `None` when there is no usable one.
+    #[must_use]
+    pub fn channel(&self) -> Option<&'static str> {
+        service(&self.secrets.read(&self.account).ok()?)
+    }
+}
+
 impl Notifier for Webhook {
     fn kind(&self) -> &str {
         "webhook"
@@ -324,19 +353,30 @@ impl Notifier for Webhook {
         let Ok(address) = self.secrets.read(&self.account) else {
             return false;
         };
-        if !address.starts_with("https://") || address.chars().any(char::is_whitespace) {
+        let Some(service) = service(&address) else {
             return false;
-        }
+        };
         let [title, body] = texts(n, &*self.render, self.locale);
         let text = if body.is_empty() {
             title
         } else {
             format!("{title}\n{body}")
         };
-        let data = json!({"text": text, "item_id": n.item_id, "level": n.level}).to_string();
-        let quote = |s: &str| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""));
+        let (kind, data) = match service {
+            "ntfy" => ("text/plain; charset=utf-8", text),
+            "slack" | "telegram" => ("application/json", json!({"text": text}).to_string()),
+            "discord" => ("application/json", json!({"content": text}).to_string()),
+            _ => (
+                "application/json",
+                json!({"text": text, "item_id": n.item_id, "level": n.level}).to_string(),
+            ),
+        };
+        let quote = |s: &str| {
+            let s = s.replace('\\', "\\\\").replace('"', "\\\"");
+            format!("\"{}\"", s.replace('\n', "\\n"))
+        };
         let config = format!(
-            "url = {}\nheader = \"Content-Type: application/json\"\ndata-raw = {}\n",
+            "url = {}\nheader = \"Content-Type: {kind}\"\ndata-raw = {}\n",
             quote(&address),
             quote(&data)
         );
@@ -345,7 +385,7 @@ impl Notifier for Webhook {
             "--silent",
             "--fail",
             "--max-time",
-            "10",
+            "5",
             "--proto",
             "=https",
             "--config",
@@ -568,5 +608,24 @@ mod tests {
         assert!(!argv.iter().any(|a| a.contains("private-part")));
         assert!(input.contains(address) && input.contains("\\\"level\\\":\\\"high\\\""));
         assert_eq!(input.lines().count(), 3, "{input}");
+    }
+
+    #[test]
+    fn the_body_is_what_the_service_takes() {
+        for (address, want) in [
+            ("https://hooks.slack.com/services/x", Some("slack")),
+            ("https://discord.com/api/webhooks/1/x", Some("discord")),
+            (
+                "https://api.telegram.org/bot1:x/sendMessage?chat_id=2",
+                Some("telegram"),
+            ),
+            ("https://ntfy.sh/topic", Some("ntfy")),
+            ("https://example.test:8443/x", Some("webhook")),
+            ("http://ntfy.sh/topic", None),
+            ("https://example.test/\"\noutput = /etc/x", None),
+            ("https:///x", None),
+        ] {
+            assert_eq!(service(address), want, "{address}");
+        }
     }
 }

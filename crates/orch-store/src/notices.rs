@@ -25,6 +25,11 @@ const KINDS: &[&str] = &[
     "no_cross_verifier",
     "cli_stopped",
     "daemon_missing",
+    "agy_login",
+    "credential_missing",
+    "cli_followed",
+    "cli_refused",
+    "model_plan_changed",
 ];
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
