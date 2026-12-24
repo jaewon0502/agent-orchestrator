@@ -425,7 +425,6 @@ pub fn open_draft(
             None,
             &default_effects(),
             &GoalV4Update {
-                approval_mode: Some(ApprovalMode::ReviewImportant.as_str()),
                 playbook: Some(PlaybookKind::Feature.as_str()),
                 ..GoalV4Update::default()
             },

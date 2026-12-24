@@ -272,6 +272,13 @@ pub fn snapshot(
             Ok(sessions) => sessions
                 .into_iter()
                 .filter(|s| listed.contains(s.goal_id.as_str()))
+                .map(|mut s| {
+                    // A draft has no mode of its own yet: it shows the one its goal row shows.
+                    if let Some(goal) = goal_rows.iter().find(|g| g.goal_id == s.goal_id) {
+                        s.approval_mode = goal.approval_mode;
+                    }
+                    s
+                })
                 .collect(),
             Err(crate::phase0::session::SessionError::Store(e)) => return Err(e.into()),
             Err(_) => Vec::new(),

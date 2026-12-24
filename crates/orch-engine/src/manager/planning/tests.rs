@@ -693,6 +693,14 @@ fn a_draft_becomes_a_design_and_cards_the_engine_accepts() -> Test {
     let command = proof.command.as_ref().ok_or("no command")?;
     assert_eq!(command.argv, ["/opt/python", "-m", "notes"]);
     assert_eq!(bp.contracts.work.milestones[0].proofs, ["m1-cli-1"]);
+    // The text of a proof's command is copied from the screen into a shell (DESIGN.md §27.8).
+    let inline = design("Notes").replace(r#""-m","notes""#, r#""-c","print(1); print('added')""#);
+    let bp = draft::blueprint(&inline, &base).map_err(|e| e.0)?;
+    let command = bp.contracts.verification.proofs[0].command.as_ref();
+    assert_eq!(
+        command.ok_or("no command")?.display,
+        r#"python -c 'print(1); print('"'"'added'"'"')'"#
+    );
 
     let specs = draft::cards(&cards())
         .map_err(|e| e.0)?

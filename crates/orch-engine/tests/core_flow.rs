@@ -468,6 +468,14 @@ fn run_flow(late: bool) {
         assert_eq!(verdict.verdict, "PASS");
         assert_eq!(verdict.verifier_offering, routes[1].id);
         assert_eq!(verdict.served_model.as_deref(), Some("reviewer-1"));
+        // The alias may point at another model later.
+        let asked = read::kv_get(&conn, &format!("verdict:{}:verifier", verdict.id)).unwrap();
+        assert_eq!(
+            asked,
+            Some(serde_json::json!({
+                "model_vendor": routes[1].model_vendor, "model": routes[1].model,
+            }))
+        );
         assert_eq!(verdict.diversity, "cross_vendor");
         assert_eq!(verdict.rubric_version, rubric);
     }

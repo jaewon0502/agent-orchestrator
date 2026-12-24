@@ -24,7 +24,7 @@ use crate::cards::{IntakeError, parse_cards};
 use crate::diff::valid_relative_path;
 use crate::junit::PYTEST;
 use crate::model::CardSpec;
-use crate::{playbooks, protected};
+use crate::{pasted, playbooks, protected};
 
 /// The check ids the engine gives every blueprint it assembles.
 const SEED_CHECK: &str = "test_tool";
@@ -467,7 +467,7 @@ fn proof(draft: &ProofDraft, id: &str, python: &str) -> Result<ProofStep, Malfor
                 value: "src:.".to_owned(),
             }],
             timeout_s: PROOF_TIMEOUT_S,
-            display: draft.argv.join(" "),
+            display: pasted::join(&draft.argv),
         }),
         route: None,
         ui: Vec::new(),

@@ -19,6 +19,9 @@ const MAX_WAITING_BYTES: usize = 4 * 1024 * 1024;
 const MAX_WAITING: usize = 4096;
 /// A reset time this close to the last one is the same reset, rounded.
 const SAME_RESET_S: f64 = 60.0;
+/// Seconds a stored limit reading says where the account stands. One that has not changed is
+/// stored again after that.
+pub(crate) const READING_HOLDS_S: f64 = 30.0 * 60.0;
 
 /// One line a CLI printed, after the turn's own checks took it, and what it says.
 #[derive(Clone, Debug)]
@@ -170,6 +173,7 @@ impl Live {
             let key = (seen.account.clone(), seen.window.clone());
             let same = self.limits.get(&key).is_some_and(|last| {
                 last.used_frac == seen.used_frac
+                    && seen.observed_at - last.observed_at <= READING_HOLDS_S
                     && match (last.resets_at, seen.resets_at) {
                         (Some(a), Some(b)) => (a - b).abs() < SAME_RESET_S,
                         (a, b) => a == b,
@@ -261,6 +265,17 @@ mod tests {
         assert_eq!(live.limits("a:subscription", &more)[0].used_frac, 1.0);
         let next = output(13.0, rate(1.2, 9000.0));
         assert_eq!(live.limits("a:subscription", &next).len(), 1);
+    }
+
+    /// A period that begins after a quiet time needs a reading of its own to start from.
+    #[test]
+    fn an_unchanged_limit_is_reported_again_once_the_last_report_is_old() {
+        let mut live = Live::default();
+        let at = |t| output(t, rate(0.5, 90_000.0));
+        assert_eq!(live.limits("a", &at(10.0)).len(), 1);
+        assert!(live.limits("a", &at(10.0 + READING_HOLDS_S)).is_empty());
+        assert_eq!(live.limits("a", &at(11.0 + READING_HOLDS_S)).len(), 1);
+        assert!(live.limits("a", &at(12.0 + READING_HOLDS_S)).is_empty());
     }
 
     #[test]

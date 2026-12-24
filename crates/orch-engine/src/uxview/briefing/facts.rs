@@ -10,6 +10,7 @@ use orch_contract::{
 use orch_store::{Connection, StoreError, read, v4};
 use serde_json::Value;
 
+use crate::manager::live::READING_HOLDS_S;
 use crate::pasted;
 use crate::phase0::gate;
 use crate::router::same_model;
@@ -32,8 +33,8 @@ type Offerings = HashMap<String, Offering>;
 struct Run {
     offering: String,
     served: Option<String>,
-    /// The vendor and model the attempt itself recorded when it started. An alias can be
-    /// pointed at another model later.
+    /// The vendor and model the run itself recorded. An alias can be pointed at another model
+    /// later.
     asked: Option<(String, String)>,
     judged: bool,
 }
@@ -71,8 +72,9 @@ fn runs(
            AND ((?1 IS NULL AND a.started_at <= ?3 AND COALESCE(a.ended_at, ?3) >= ?2) \
                 OR c.goal_id = ?1) \
          UNION ALL \
-         SELECT v.verifier_offering, v.served_model, NULL, 1 FROM verdicts v \
+         SELECT v.verifier_offering, v.served_model, k.value, 1 FROM verdicts v \
          JOIN cards c ON c.id = v.card_id \
+         LEFT JOIN kv k ON k.key = 'verdict:' || v.id || ':verifier' \
          WHERE (?1 IS NULL AND v.created_at BETWEEN ?2 AND ?3) OR c.goal_id = ?1",
     )?;
     let rows = stmt.query_map((goal_id, from, to), |r| {
@@ -90,7 +92,7 @@ fn runs(
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
-/// The vendor and model of an `attempt:<id>:builder` record.
+/// The vendor and model of an `attempt:<id>:builder` or `verdict:<id>:verifier` record.
 fn recorded(text: &str) -> Option<(String, String)> {
     let value: Value = serde_json::from_str(text).ok()?;
     let field = |name: &str| value[name].as_str().filter(|s| !s.trim().is_empty());
@@ -187,7 +189,8 @@ fn models(runs: &[Run], offerings: &Offerings) -> Vec<ModelUsage> {
 }
 
 /// How many percent points the account's weekly window rose from the last reading before the
-/// period (or else the first one in it) to the last one in it.
+/// period (or else the first one in it) to the last one in it. A reading from long before the
+/// period is not where it began: others may have used the account since.
 fn weekly_rise(
     conn: &Connection,
     account: &str,
@@ -201,9 +204,11 @@ fn weekly_rise(
             continue;
         };
         // A window that had ended before the period began says nothing about it.
-        let before = read
-            .iter()
-            .rposition(|o| o.observed_at <= from && o.resets_at.is_none_or(|end| end > from));
+        let before = read.iter().rposition(|o| {
+            o.observed_at <= from
+                && from - o.observed_at <= READING_HOLDS_S
+                && o.resets_at.is_none_or(|end| end > from)
+        });
         let Some(first) = before.or_else(|| read.iter().position(|o| o.observed_at > from)) else {
             continue;
         };
@@ -256,8 +261,9 @@ fn judges(
     offerings: &Offerings,
 ) -> Result<Vec<String>, StoreError> {
     let mut stmt = conn.prepare(
-        "SELECT v.card_id, v.attempt_id, v.verifier_offering, v.served_model FROM verdicts v \
-         JOIN cards c ON c.id = v.card_id \
+        "SELECT v.card_id, v.attempt_id, v.verifier_offering, v.served_model, k.value \
+         FROM verdicts v JOIN cards c ON c.id = v.card_id \
+         LEFT JOIN kv k ON k.key = 'verdict:' || v.id || ':verifier' \
          WHERE c.goal_id = ?1 AND c.state != 'cancelled' AND v.verdict = 'PASS' \
            AND v.diversity != 'same_model_fresh' \
          ORDER BY v.created_at, v.rowid",
@@ -271,7 +277,9 @@ fn judges(
                 served: r
                     .get::<_, Option<String>>(3)?
                     .filter(|s| !s.trim().is_empty()),
-                asked: None,
+                asked: r
+                    .get::<_, Option<String>>(4)?
+                    .and_then(|text| recorded(&text)),
                 judged: true,
             },
         ))
@@ -643,6 +651,26 @@ mod tests {
         );
     }
 
+    /// What others used since a reading of hours ago is not this work's.
+    #[test]
+    fn a_limit_delta_does_not_start_from_an_old_reading() {
+        let (_dir, mut conn) = setup();
+        attempt(&conn, "A1", "C00002", "claude-sonnet", None);
+        let claude = "anthropic:main";
+        observe(&mut conn, claude, "seven_day", 0.10, NOW - 9000.0, WEEK_END);
+        observe(&mut conn, claude, "seven_day", 0.47, NOW - 200.0, WEEK_END);
+        assert_eq!(
+            goal_done(&mut conn).stats.limits,
+            vec![delta("anthropic:main", "anthropic", None)]
+        );
+
+        observe(&mut conn, claude, "seven_day", 0.58, NOW - 60.0, WEEK_END);
+        assert_eq!(
+            super::work(&conn, Some("G3"), NOW - 300.0, NOW).unwrap().1,
+            vec![delta("anthropic:main", "anthropic", Some(11.0))]
+        );
+    }
+
     #[test]
     fn only_the_goal_done_briefing_says_what_the_result_rests_on() {
         let (_dir, mut conn) = setup();
@@ -831,6 +859,38 @@ mod tests {
             goal_done(&mut conn).stats.models,
             vec![usage("opus", "anthropic", (1, 0), false)]
         );
+    }
+
+    #[test]
+    fn a_verdict_keeps_the_model_it_asked_for_when_its_alias_moves() {
+        let (_dir, mut conn) = setup();
+        attempt(&conn, "A1", "C00002", "claude-sonnet", None);
+        verdict(&conn, "V1", "A1", "gemini-pro", NOW - 100.0);
+        orch_store::write(&mut conn, |tx| {
+            orch_store::write::kv_set(
+                tx,
+                "verdict:V1:verifier",
+                &json!({"model_vendor": "google", "model": "gemini-pro"}),
+                NOW - 100.0,
+            )?;
+            tx.execute(
+                "UPDATE offerings SET model = 'gpt-5', model_vendor = 'openai' \
+                 WHERE id = 'gemini-pro'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        let briefing = goal_done(&mut conn);
+        assert_eq!(
+            briefing.stats.models,
+            vec![
+                usage("sonnet", "anthropic", (1, 0), false),
+                usage("gemini-pro", "google", (0, 1), false),
+            ]
+        );
+        assert_eq!(briefing.trusted_base.unwrap().judge_vendors, ["google"]);
     }
 
     #[test]
