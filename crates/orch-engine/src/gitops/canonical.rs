@@ -2027,7 +2027,7 @@ mod tests {
         let real = String::from_utf8(real.stdout).expect("utf8");
         let log = root.path().join("calls");
         let wrapper = root.path().join("git");
-        crate::test_program::install(
+        install(
             &wrapper,
             &format!(
                 "#!/bin/sh\necho \"$*\" >> '{}'\nexec '{}' \"$@\"\n",

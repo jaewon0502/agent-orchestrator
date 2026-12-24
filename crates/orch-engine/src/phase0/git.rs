@@ -216,7 +216,7 @@ pub(super) mod testing {
         let bin = dir.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         let (fault, hang) = (dir.join("fault"), dir.join("hang"));
-        crate::test_program::install(
+        install(
             &bin.join("git"),
             &format!(
                 "#!/bin/sh\n\
@@ -351,7 +351,7 @@ mod tests {
     /// A git that answers `version` like a real one and runs `body` for any other command.
     fn fake_git(dir: &Path, body: &str) -> Git {
         let path = dir.join("git");
-        crate::test_program::install(
+        install(
             &path,
             &format!(
                 "#!/bin/sh\nfor a in \"$@\"; do last=$a; done\n\

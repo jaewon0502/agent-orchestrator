@@ -846,7 +846,7 @@ mod tests {
                 python.display()
             )
         };
-        crate::test_program::install(&wrapper, &script("first"));
+        install(&wrapper, &script("first"));
         let calls = || fs::read_to_string(&log).unwrap().lines().count();
         let started = Instant::now();
         let first = Local::new(&wrapper).unwrap();
@@ -864,7 +864,7 @@ mod tests {
         assert_eq!(calls(), 6);
         // A changed interpreter file is measured again in full.
         std::thread::sleep(Duration::from_millis(20));
-        crate::test_program::install(&wrapper, &script("second"));
+        install(&wrapper, &script("second"));
         Local::new(&wrapper).unwrap();
         assert_eq!(calls(), 10);
     }

@@ -332,7 +332,7 @@ mod tests {
         let file = tmp.path().join("stderr");
         fs::write(&file, &stderr).unwrap();
         let fake = tmp.path().join("git");
-        crate::test_program::install(
+        install(
             &fake,
             &format!(
                 "#!/bin/sh\nfor a in \"$@\"; do last=$a; done\n\
@@ -365,7 +365,7 @@ mod tests {
     fn stream_env_replaces_a_runner_variable_and_adds_its_own() {
         let tmp = tempfile::tempdir().unwrap();
         let fake = tmp.path().join("git");
-        crate::test_program::install(
+        install(
             &fake,
             "#!/bin/sh\nfor a in \"$@\"; do last=$a; done\n\
              if [ \"$last\" = version ]; then echo 'git version 2.45.0'; exit 0; fi\n\

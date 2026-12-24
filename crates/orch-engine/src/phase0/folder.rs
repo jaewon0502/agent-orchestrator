@@ -1667,7 +1667,7 @@ mod tests {
     /// filter's input through unchanged, so a git that runs it still answers).
     fn marker_program(dir: &Path, marker: &Path, then: &str) -> String {
         let path = dir.join("program.sh");
-        crate::test_program::install(
+        install(
             &path,
             &format!("#!/bin/sh\necho \"$*\" >> '{}'\n{then}\n", marker.display()),
         );
