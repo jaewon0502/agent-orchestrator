@@ -129,7 +129,9 @@ inject_cases = [inject_case() for _ in range(4000)]
 
 FILES = ["tests/test_a.py", "tests/test_b.py", "pkg/x.test.ts", "a"]
 NAMES = ["test_a", "test_b", "test_rank_order", "TestX::test_y", "describe > it works", "t"]
-PARAMS = ["", "", "", "[1-2]", "[x]", "[a::b]", "[", "]"]
+# No parameter with "::" in it: the reference does not cut such a one off, the engine does on purpose
+# (criteria.rs, strip_params, has its own test for that).
+PARAMS = ["", "", "", "[1-2]", "[x]", "[", "]"]
 STATUSES = list(CaseStatus)
 
 
