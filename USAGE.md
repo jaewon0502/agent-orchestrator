@@ -46,14 +46,14 @@
 
 2026-12-04 결정에 따라 `agy`는 맥과 원격 VM 모두 사용자의 Google 구독 로그인으로 돌아가고, 유료 Gemini API 키 경로는 키를 등록했을 때만 씁니다. Codex는 꺼져 있습니다.
 
-원격 Linux 호스트는 있는 사람만 씁니다(2026-12-06 결정). 클라우드 VM이든 집에 둔 개인 서버든 SSH와 docker가 되는 Linux면 됩니다. 없으면 맥 하나로 돌아가고, 아래 원격 항목은 모두 건너뜁니다.
+원격 Linux 호스트는 있는 사람만 씁니다(2026-12-06 결정). 클라우드 VM이든 집에 둔 개인 서버든 SSH가 되는 Linux면 됩니다. docker는 Python 판에서 그 호스트를 R2 검사 장소(`docker_remote`)로 쓸 때만 필요합니다. 없으면 맥 하나로 돌아가고, 아래 원격 항목은 모두 건너뜁니다.
 
 **P0 시험 전에.** P0는 어댑터와 측정을 시험하는 단계라 사람이 쓰는 `orch` 명령은 없지만, 시험을 돌리려면 다음이 있어야 합니다. P0 뒤에 처음 설치할 때도 유료 시험 승인과 24시간 측정을 뺀 나머지는 `orch`를 처음 치기 전에 해 둡니다(원격 호스트는 쓸 때만).
 - 구독 확인: Ultra 계정이 Anthropic 확인(verification)을 마쳤는지(사용량 화면에 '현재 세션' 막대가 없으면 마친 것), Gemini Pro가 개인 계정의 유료 구독인지(Workspace 계정에는 Antigravity 요금제가 없고, 체험판에는 Claude 모델이 없습니다).
 - 유료 턴이 드는 시험의 승인: 기본은 막혀 있습니다(dry-run). 돌리려면 터미널에서 `--confirm-paid-tests`를 붙이고, 보여 주는 예상 호출 수와 경로를 확인한 뒤 승인합니다(DESIGN.md §19.4). 코드에는 모델 이름이 없으므로 모델은 `--model claude=<모델 이름>`처럼 하네스마다 주거나, 주지 않으면 `aliases.toml`의 `default` 별칭에서 읽습니다. 둘 다 없으면 묻기 전에 멈춥니다.
 - agy 유료 시험은 orch 전용 로그인 홈에서 돕니다. 로그인이 없으면 돈이 드는 실행을 띄우기 전에 'agy 로그인 필요: orch-p0 agy-login'으로 바로 실패합니다. 먼저 `orch-p0 agy-login`과 `orch-p0 agy-status`를 마친 뒤 `orch-p0 checks run --kind paid --only <시험 id> [<시험 id> ...] --confirm-paid-tests --record-fixtures --model agy=<모델 이름>`으로 돌립니다(시험 id는 쉼표 없이 띄어 씁니다). 녹화에 남는 Google OAuth 주소는 `<oauth-url>`로 가려지고, 이미 녹화한 파일은 `orch-p0 fixtures redact`로 다시 가립니다.
 - 맥에서 관리 프로그램 전용 설정 디렉터리(`~/.local/state/agent-orchestrator/claude-usage-config/`)에 `/login` 한 번. 주간 사용률과 사용 크레딧 사용액을 `/usage`로 읽는 데만 쓰고, 작업자와 지휘관에게는 주지 않습니다.
-- 맥에서 `claude setup-token`으로 토큰 만들기. 1년마다 다시 만들고, 필요하면 VM마다 따로 만듭니다. 맥과 원격 VM의 Claude 구독 작업자와 헤드리스 구독 지휘관이 모두 이 토큰을 씁니다. `orch`가 생기는 P1a부터는 설정 안내에서 이 토큰을 붙여 넣으면 키체인에 등록됩니다(DESIGN.md §6.3, §18.1).
+- 맥에서 `claude setup-token`으로 토큰 만들기. 1년마다 다시 만듭니다. Python 판의 Claude 구독 작업자와 헤드리스 구독 지휘관이 이 토큰을 씁니다. Rust 판은 평소 Claude 로그인을 그대로 씁니다. 원격 호스트에서도 그 호스트에서 평소처럼 로그인하고, 로그인 창을 열 수 없을 때만 토큰을 만듭니다(아래 '원격 Linux 호스트'). `orch`가 생기는 P1a부터는 설정 안내에서 이 토큰을 붙여 넣으면 키체인에 등록됩니다(DESIGN.md §6.3, §18.1).
 - 맥에서 orch 전용 agy 로그인 홈에 한 번 로그인: 터미널에서 `orch-p0 agy-login`(저장소에서는 `PYTHONPATH=src .venv/bin/python -m orch.dev agy-login`). agy 1.5.25는 로그인을 HOME마다 두므로, orch는 사람의 `~/.gemini`도 시도마다 새로 만드는 HOME도 아닌 `~/.local/state/agent-orchestrator/agy-homes/<n>/`(0700)를 agy의 HOME으로 씁니다. 명령은 할 일을 먼저 보여 주고 그 홈에서 agy를 띄웁니다. 안내대로 브라우저에서 Google 계정으로 로그인하고 코드를 붙여 넣은 뒤, 프롬프트는 입력하지 말고(한도가 듭니다) Ctrl+C로 닫습니다. orch는 토큰을 읽지 않습니다. 로그인됐는지는 무료 `agy usage`로 `orch-p0 agy-status`가 홈마다 보여 줍니다. 홈 수는 `policy.toml`의 `[agy] login_homes`(기본 1)이고, 늘리면 `orch-p0 agy-login --home 2`처럼 홈마다 한 번씩 로그인합니다. 한 홈에는 agy가 하나씩만 돌므로 홈 수가 맥에서 동시에 도는 agy 수입니다.
 - (선택) 원격 Linux 호스트가 있으면 메모리·PSI 값을 작업자와 다른 계정(`orch-metrics`)으로 24시간 기록합니다. 이때 필요한 것은 아래 원격 호스트 준비 가운데 P0 몫(측정 전용 계정과 기록 서비스)뿐입니다. 작업자별 cgroup 값과 agy의 Linux 로그인 조건, 토큰 위치는 P1c 전에 봅니다. R2 컨테이너 토큰 마운트와 샌드박스 확인은 Python 판에만 필요합니다.
 
@@ -79,7 +79,7 @@
 
 제어 파일(`~/.config/agent-orchestrator/control/` 아래 `policy.toml`, `routes.toml`, `hosts.toml`, `aliases.toml`, `rubrics/`, `commander_prompt.md`, `commander.toml`)은 작업자가 쓸 수 있는 어떤 저장소에도 두지 않습니다. 파일을 고치면 홈 화면 '지금 할 일'에 설정 변경 항목이 뜨고, 고르면 바뀐 내용을 보여 준 뒤 본인 확인(Python 판은 짧은 코드, Rust 판은 확인창의 `Enter`)을 거쳐 DB에 반영합니다. 이 확인을 거치지 않은 변경은 반영하지 않고 알립니다. 관리 프로그램 자신의 레지스트리 자동 갱신(P4)만 예외입니다.
 
-P1a의 R2 검사는 맥 Docker(`docker_local`)에서 돌리기를 권합니다. `hosts.toml`의 `[hosts.docker_local]`에 `enabled = true`를 직접 적어 켭니다. 쓰는 순간 Docker VM(기본 8GiB)이 켜지므로 Docker 메모리는 2GiB 정도로 낮추기를 권합니다(DESIGN.md §17.4, §19.2). 원격 호스트가 있으면 그 호스트 1대를 `hosts.toml`에 직접 적어 `docker_remote`로 쓸 수도 있습니다. 다만 P1a는 `ssh_target` 계정으로 docker를 부르므로, rootful docker라면 그 계정이 그 호스트의 root와 같은 권한을 갖습니다. 그래서 맥 Docker를 권합니다. 다만 맥 `docker_local`은 Linux VM 안에서 돌아 macOS 키체인에 있는 `agy` 로그인을 쓰지 못합니다. 그래서 R2에서 `agy`를 구독 로그인으로 돌리는 일은 Linux `docker_remote`에서만 됩니다(DESIGN.md §6.3). 이 R2 검사 장소는 Python 판에만 있습니다. Rust 판은 검사를 이 컴퓨터에서 바로 돌리고, Docker는 대회용 채점을 고른 목표에만 씁니다(DESIGN.md §17.1).
+P1a의 R2 검사는 맥 Docker(`docker_local`)에서 돌리기를 권합니다. `hosts.toml`의 `[hosts.docker_local]`에 `enabled = true`를 직접 적어 켭니다. 쓰는 순간 Docker VM(기본 8GiB)이 켜지므로 Docker 메모리는 2GiB 정도로 낮추기를 권합니다(DESIGN.md §17.4, §19.2). 원격 호스트가 있으면 그 호스트 1대를 `hosts.toml`에 직접 적어 `docker_remote`로 쓸 수도 있습니다. 다만 P1a는 `ssh_target` 계정으로 docker를 부르므로, rootful docker라면 그 계정이 그 호스트의 root와 같은 권한을 갖습니다. 그래서 맥 Docker를 권합니다. 다만 맥 `docker_local`은 Linux VM 안에서 돌아 macOS 키체인에 있는 `agy` 로그인을 쓰지 못합니다. 그래서 R2에서 `agy`를 구독 로그인으로 돌리는 일은 Linux `docker_remote`에서만 됩니다(DESIGN.md §6.3). 이 R2 검사 장소는 Python 판에만 있습니다. Rust 판은 검사를 이 컴퓨터에서 바로 돌립니다. Docker는 대회용 채점에만 쓸 계획이고 Rust 판에는 아직 없습니다(DESIGN.md §17.1).
 
 **R2 검사 이미지 (P1a).** R2 결정적 검사는 `hosts.toml`의 `r2_image`에 적은 Docker 이미지 안에서 돕니다. 관리 프로그램은 이미지를 내려받지 않으므로(`--pull=never`) 검사를 돌릴 곳(맥 Docker나 원격 호스트)에 미리 만들어 둡니다. 컨테이너는 망이 끊긴 채 읽기 전용 루트와 일반 사용자로 돌아서 검사 중에는 아무것도 설치할 수 없습니다. 그래서 카드의 `done_criteria`가 부르는 도구와 저장소의 테스트가 쓰는 라이브러리를 모두 이미지에 넣어 둡니다. Python 저장소라면 `python3`와 `pytest` 명령이 있어야 합니다. pytest는 플러그인 자동 로드를 끈 채(`PYTEST_DISABLE_PLUGIN_AUTOLOAD=1`) 돌기 때문에, 이미지에 넣은 플러그인을 쓰려면 저장소의 pytest 설정 `addopts`에 `-p 플러그인이름`을 적습니다.
 

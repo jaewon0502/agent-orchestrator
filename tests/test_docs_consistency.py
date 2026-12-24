@@ -7,7 +7,9 @@ full-test command (§3.1, §9.1), the fixed ``main`` branch, the agy commander d
 list (§16.8), section references and the synthetic Claude fixture ids. The owner
 decisions of 2026-12-06 add: the setup guide's step order (§18.1), the agent-app
 terminal limits and refusal events (§2.1), the CLI follow-up (§4.7), the agy login
-check (§6.3), the watchdog time (§19.4) and the manual Linux checks (§14 P1c).
+check (§6.3), the watchdog time (§19.4) and the manual Linux checks (§14 P1c). For the
+Rust version: where git is started, the shedding order (§17.5), CLI sandboxes and Docker
+scoring (§17.1), read from the Rust sources as text.
 """
 
 from __future__ import annotations
@@ -42,6 +44,9 @@ PUBLIC_DOCS = (
 CLAUDE_FIXTURES = REPO / "tests" / "fixtures" / "claude"
 README = REPO / "README.md"
 VERIFY = REPO / "verify.sh"
+CRATES = REPO / "crates"
+ENGINE_SRC = CRATES / "orch-engine" / "src"
+PORTING = CRATES / "orch-engine" / "PORTING.md"
 
 #: Well-known addresses and ranges the design names (metadata, resolver, loopback,
 #: private and CGNAT ranges for egress rules). Anything else may be someone's host.
@@ -297,6 +302,65 @@ def test_readme_names_the_rust_toolchain_verify_needs() -> None:
     section = _readme_section("## 검증")
     assert "Rust 도구 체인" in section and "`cargo`" in section
     assert "rust-toolchain.toml" in section and "Python 3.12" in section
+
+
+def _rust_code(path: Path) -> str:
+    """The file up to its ``mod tests``."""
+    return re.split(r"^#\[cfg\(test\)\]\nmod tests\b", _text(path), maxsplit=1, flags=re.M)[0]
+
+
+def _engine_files() -> list[Path]:
+    return [p for p in sorted(ENGINE_SRC.rglob("*.rs")) if p.name != "tests.rs"]
+
+
+def _line_with(path: Path, marker: str) -> str:
+    lines = [line for line in _text(path).splitlines() if marker in line]
+    assert len(lines) == 1, marker
+    return lines[0]
+
+
+def test_porting_names_every_engine_file_that_starts_git_itself() -> None:
+    """O5 says where git calls are counted or replaced: ``Git::run`` and ``Git::stream``. A
+    file that starts git past them has to be named there, or its calls are missed."""
+    own = [p for p in _engine_files() if 'Command::new("git")' in _rust_code(p)]
+    rule = _line_with(PORTING, "**O5. ")
+    assert [str(p) for p in own if f"`{p.relative_to(ENGINE_SRC)}`" not in rule] == []
+
+
+def test_porting_says_whether_single_blob_reads_still_start_git_each() -> None:
+    """O5 names the move of ``cat-file -s`` into ``--batch`` as a reduction still to do."""
+    single = '"cat-file", "-s"' in _rust_code(ENGINE_SRC / "gitops" / "canonical.rs")
+    today = _line_with(PORTING, "지금 판(`gitops/canonical.rs`)")
+    assert ("`cat-file -s`" in today) is single
+
+
+def test_readme_does_not_promise_a_shedding_order_the_manager_lacks() -> None:
+    """While the manager gives every worker the same priority and progress, memory shedding
+    stops the one started last (§17.5)."""
+    resident = _rust_code(ENGINE_SRC / "manager" / "resident.rs")
+    if "priority: 0," in resident and "recent_progress: 0.0," in resident:
+        readme = _text(README)
+        assert "우선순위가 낮고" not in readme
+        assert "가장 늦게 시작한 작업자부터" in readme
+
+
+def test_readme_names_every_cli_started_with_its_own_sandbox() -> None:
+    rule = _line_with(README, "- **보안 격리 없음**")
+    launches = sorted(CRATES.glob("orch-adapter-*/src/launch.rs"))
+    assert launches
+    for launch in launches:
+        if '"--sandbox"' in _rust_code(launch):
+            assert f"`{launch.parents[1].name.removeprefix('orch-adapter-')}`" in rule
+
+
+def test_docs_call_docker_scoring_a_plan_until_the_engine_has_it() -> None:
+    """Contest scoring in Docker (§17.1): no engine code acts on ``MetricScoring::Docker``."""
+    if any("MetricScoring::Docker" in _rust_code(p) for p in _engine_files()):
+        return
+    for doc in (README, USAGE):
+        said = [s for s in re.split(r"(?<=다)\. |\n", _text(doc)) if "대회용 채점" in s]
+        assert said, doc.name
+        assert [s for s in said if "계획" not in s] == [], doc.name
 
 
 def test_there_are_manual_linux_checks() -> None:
