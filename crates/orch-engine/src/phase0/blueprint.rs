@@ -689,57 +689,19 @@ fn row_to_blueprint(
     })
 }
 
+/// How long the whole goal will take, before its cards are known (§25.2).
 fn derive_blueprint_eta(conn: &Connection) -> Result<EtaEstimate, BlueprintError> {
-    let stats = v4::list_duration_stats(conn, "blueprint", None, None)?;
-    let mut durations: Vec<f64> = stats
-        .into_iter()
-        .map(|s| s.duration_s)
-        .filter(|d| d.is_finite() && *d >= 0.0)
-        .collect();
-    if durations.is_empty() {
-        return Ok(EtaEstimate {
-            stage: "blueprint".to_owned(),
-            elapsed_s: 0,
-            min_s: None,
-            max_s: None,
-            tier: Some(EstimateTier::Medium),
-            provisional: true,
-            overrun_reason: None,
-            from_history: false,
-        });
-    }
-    durations.sort_by(f64::total_cmp);
-    let n = durations.len();
-    let median = durations[n / 2];
-    let (min_f, max_f) = if n == 1 {
-        ((durations[0] * 0.8).floor(), (durations[0] * 1.2).ceil())
-    } else {
-        (
-            durations[n / 4].floor(),
-            durations[(3 * (n - 1)) / 4].ceil(),
-        )
-    };
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let min_s = min_f.max(0.0) as u64;
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let max_s = (max_f.max(0.0) as u64).max(min_s);
-    let tier = if median < 1200.0 {
-        EstimateTier::Short
-    } else if median <= 2400.0 {
-        EstimateTier::Medium
-    } else {
-        EstimateTier::Long
-    };
-    Ok(EtaEstimate {
+    let first = EtaEstimate {
         stage: "blueprint".to_owned(),
         elapsed_s: 0,
-        min_s: Some(min_s),
-        max_s: Some(max_s),
-        tier: Some(tier),
+        min_s: None,
+        max_s: None,
+        tier: Some(EstimateTier::Medium),
         provisional: true,
         overrun_reason: None,
-        from_history: true,
-    })
+        from_history: false,
+    };
+    Ok(crate::estimate::goal(conn, first)?)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1602,9 +1564,9 @@ mod tests {
 
         // Populate duration_stats and verify load_blueprint derives eta from history.
         orch_store::write(&mut conn, |tx| {
-            v4::record_duration_stat(tx, "blueprint", None, None, 600.0, NOW - 30.0)?;
-            v4::record_duration_stat(tx, "blueprint", None, None, 900.0, NOW - 20.0)?;
-            v4::record_duration_stat(tx, "blueprint", None, None, 1000.0, NOW - 10.0)?;
+            v4::record_duration_stat(tx, "goal", None, None, 600.0, NOW - 30.0)?;
+            v4::record_duration_stat(tx, "goal", None, None, 900.0, NOW - 20.0)?;
+            v4::record_duration_stat(tx, "goal", None, None, 1000.0, NOW - 10.0)?;
             Ok(())
         })
         .unwrap();

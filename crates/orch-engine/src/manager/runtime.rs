@@ -1170,6 +1170,7 @@ pub(super) fn advance(
         full_test,
         local,
         baselines: super::baseline::Baselines::default(),
+        took: Default::default(),
     };
     let workers = config.as_ref().map_or(&[][..], |c| &c.workers);
     let mut engine = Engine::for_phase(conn, repo, canonical, workers, None, clock);

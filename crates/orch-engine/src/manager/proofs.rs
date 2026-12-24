@@ -126,6 +126,8 @@ impl Proofs {
         match result {
             Ok(bundle) => {
                 store_bundle(conn, &bundle)?;
+                let took = now - bundle.created_at;
+                crate::estimate::record(conn, "proof", None, None, took, now)?;
                 orch_store::write(conn, |tx| {
                     gate::clear_rerun(tx, &task.goal_id, task.milestone)
                 })?;

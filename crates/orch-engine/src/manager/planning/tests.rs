@@ -511,6 +511,13 @@ fn a_goal_goes_from_its_text_to_a_plan_with_a_person_at_each_gate() -> Test {
     // A person reads and copies the command of a proof, so it is written as they would type it.
     assert!(script.asked()[1].contains("already on the import path"));
 
+    // What the cards of earlier goals took.
+    orch_store::write(&mut room.db, |tx| {
+        for took in [60.0, 70.0, 90.0] {
+            v4::record_duration_stat(tx, "goal_card", None, None, took, now)?;
+        }
+        Ok(())
+    })?;
     room.confirm();
     run_until_settled(&room, &script);
     // The red check refuses a test card for one listed test that passes, however often it is
@@ -520,6 +527,17 @@ fn a_goal_goes_from_its_text_to_a_plan_with_a_person_at_each_gate() -> Test {
     assert_eq!(goal.session.phase, GoalPhase::Launching);
     let plan = goal.session.plan.ok_or("no plan")?;
     assert_eq!((plan.cards.len(), plan.review_rounds), (3, 1));
+    let known = plan.cards.iter().filter(|c| c.milestone == Milestone::M1);
+    let demo = known.count() as u64;
+    assert_eq!(
+        (plan.m1_eta.min_s, plan.m1_eta.max_s),
+        (Some(demo * 60), Some(demo * 90))
+    );
+    assert_eq!(
+        (plan.total_eta.min_s, plan.total_eta.max_s),
+        (Some(180), Some(270))
+    );
+    assert!(plan.total_eta.from_history && !plan.total_eta.provisional);
     assert!(
         goal.session.countdown_deadline.is_none(),
         "nobody is watching"

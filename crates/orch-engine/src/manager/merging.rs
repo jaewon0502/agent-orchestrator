@@ -1011,7 +1011,11 @@ impl Engine<'_> {
                 share_target,
                 now,
             ) {
-                Ok(briefing) => changed |= briefing.is_some(),
+                Ok(Some(_)) => {
+                    crate::estimate::record_goal(self.conn, goal_id, now)?;
+                    changed = true;
+                }
+                Ok(None) => {}
                 Err(err) => {
                     let reason = py_prefix(&redact(&err.to_string()), 300).to_owned();
                     let _ = write(self.conn, |tx| {

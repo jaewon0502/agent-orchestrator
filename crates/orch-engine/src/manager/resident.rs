@@ -26,6 +26,7 @@ use super::runtime::{self, PhaseContext, ReviewMode, Turn};
 use super::{backpressure, holds, peaks, rules, stall};
 use crate::admission::{MacPoint, Mode, Reservation, ShedCandidate, ShedState, pick_victim};
 use crate::criteria::DoneCriterion;
+use crate::estimate;
 use crate::gitops::Canonical;
 use crate::human::handler::{Board, Desk, Ticket};
 use crate::human::server::{HumanServer, PeerCheck, ServerOptions, Stopper, live_peer_check};
@@ -1481,6 +1482,11 @@ impl<'a, P: Pool> Resident<'a, P> {
                     running.seen,
                     self.clock.now(),
                 );
+            }
+            if finished.is_ok() && ran_out {
+                let (spec, model) = (&job.card.spec, &job.offering.model);
+                finished = estimate::record_attempt(&mut self.conn, &done.attempt_id, spec, model)
+                    .map_err(Error::from);
             }
             match finished {
                 Ok(()) => changed = true,

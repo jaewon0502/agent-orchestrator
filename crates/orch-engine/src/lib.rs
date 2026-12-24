@@ -12,6 +12,7 @@ mod clean;
 pub mod control;
 pub mod criteria;
 pub mod diff;
+mod estimate;
 pub mod events;
 pub mod feedback;
 pub mod gitops;

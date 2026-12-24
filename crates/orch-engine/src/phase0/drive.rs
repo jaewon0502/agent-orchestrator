@@ -35,6 +35,18 @@ pub(crate) enum Step {
     Fix,
 }
 
+impl Step {
+    /// The stage its calls are timed under.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Questions => "questions",
+            Self::Blueprint => "blueprint",
+            Self::Cards => "plan",
+            Self::Fix => "fix",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Drive {
     pub step: Step,

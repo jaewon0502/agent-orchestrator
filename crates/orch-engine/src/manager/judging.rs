@@ -428,6 +428,7 @@ impl Engine<'_> {
                     .ok_or(Error::Invalid("judge is not connected"))?;
                 (Ok(judge.judge(review)), Default::default(), None)
             };
+        let took = started.elapsed().as_secs_f64();
         // As in the reference's `_record_judge_run`, every run whose CLI was spawned
         // (`jr.started`) has one ledger row, whatever happens next: the usage it reported, an
         // answer that was then refused included, or 0 tokens when it never answered. A run
@@ -440,7 +441,7 @@ impl Engine<'_> {
                 attempt_id: tagged.then_some(a.id.as_str()),
                 offering_id: &o.id,
                 usage,
-                duration_s: Some(started.elapsed().as_secs_f64()),
+                duration_s: Some(took),
             };
             let now = self.now();
             write(self.conn, |tx| {
@@ -618,6 +619,8 @@ impl Engine<'_> {
         let diversity = router::least_diversity(&builds, (vendor, served))
             .ok_or(Error::Invalid("missing worker identity"))?;
         let now = self.now();
+        let size = Some(c.spec.size_planned);
+        crate::estimate::record(self.conn, "judge", Some(&o.model), size, took, now)?;
         let digest: String = Sha256::digest(&t.diff)
             .iter()
             .map(|b| format!("{b:02x}"))

@@ -5,6 +5,8 @@
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
+use std::sync::{Mutex, PoisonError};
+use std::time::Instant;
 
 use super::added::{self, MAX_SCAN_CHARS};
 use super::engine::{Error, Result};
@@ -19,6 +21,7 @@ use crate::gitops::{
 };
 use crate::model::{CardKind, CardSpec, DoneCriterion};
 use crate::pystr::py_lines;
+use crate::sizing::Size;
 use crate::{acceptance, protected, testfiles};
 
 /// Longest path a link can hold on the systems orch runs on.
@@ -317,6 +320,9 @@ pub(super) struct Checks<'a> {
     pub full_test: Option<DoneCriterion>,
     pub paths: &'a crate::state::StatePaths,
     pub baselines: super::baseline::Baselines,
+    /// How long the last check that passed took, until it is stored. One that failed did not
+    /// run every step.
+    pub took: Mutex<Option<(Size, f64)>>,
 }
 
 /// What a failed check says about tests, in ids the manager already holds: required ids and
@@ -398,6 +404,14 @@ impl Checks<'_> {
         repo: &str,
         now: f64,
     ) -> std::result::Result<(), orch_store::StoreError> {
+        let took = self
+            .took
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some((size, took)) = took {
+            crate::estimate::record(conn, "check", None, Some(size), took, now)?;
+        }
         match self.baseline_key() {
             Some(key) => self.baselines.save(conn, repo, &key, now),
             None => Ok(()),
@@ -426,6 +440,22 @@ impl Checks<'_> {
     }
 
     pub fn run(
+        &self,
+        job: &Check<'_>,
+        place: &Place,
+        builds: &[&crate::model::Card],
+    ) -> Result<Option<Report>> {
+        let started = Instant::now();
+        let report = self.stages(job, place, builds)?;
+        if matches!(&report, Some(r) if matches!(r.result, CheckResult::Pass)) {
+            let took = started.elapsed().as_secs_f64();
+            *self.took.lock().unwrap_or_else(PoisonError::into_inner) =
+                Some((job.card.spec.size_planned, took));
+        }
+        Ok(report)
+    }
+
+    fn stages(
         &self,
         job: &Check<'_>,
         place: &Place,

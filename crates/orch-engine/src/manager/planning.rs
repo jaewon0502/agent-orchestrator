@@ -34,6 +34,7 @@ use super::cli::{Failure, Request, Response, Usage, Workspace};
 use super::engine::{Engine, Error, Result};
 use super::ports::{Clock, WorkerFailure};
 use crate::cards::IntakeError;
+use crate::estimate;
 use crate::gitops::Canonical;
 use crate::model::{CardKind, CardSpec};
 use crate::phase0::blueprint::{
@@ -289,6 +290,14 @@ impl Planning {
                 return Ok(true);
             }
         };
+        estimate::record(
+            conn,
+            task.step.as_str(),
+            Some(&task.offering.model),
+            None,
+            elapsed,
+            now,
+        )?;
         let Some(goal) = load(conn, &task.goal_id)? else {
             return Ok(true);
         };
@@ -867,7 +876,8 @@ fn take_cards(
     if round < PLAN_ROUNDS {
         return note(conn, &s.goal_id, state, problems, now);
     }
-    let plan = draft::preview(&specs, bp, rounds, violations, LimitSafety::Unknown);
+    let mut plan = draft::preview(&specs, bp, rounds, violations, LimitSafety::Unknown);
+    estimate::plan(conn, &mut plan)?;
     session::set_plan_preview_with_specs(
         conn,
         &s.goal_id,
@@ -1001,7 +1011,8 @@ fn offer(
     now: f64,
 ) -> Result<()> {
     let safety = limit_safety(conn, cx, bp, now)?;
-    let plan = draft::preview(specs, bp, rounds, Vec::new(), safety);
+    let mut plan = draft::preview(specs, bp, rounds, Vec::new(), safety);
+    estimate::plan(conn, &mut plan)?;
     let deadline = goes_on(cx, s).then_some(now + COUNTDOWN_S);
     session::set_plan_preview_with_specs(conn, &s.goal_id, &plan, Some(specs), None, deadline, now)
         .map_err(refused)?;
@@ -1102,10 +1113,13 @@ fn prepare(conn: &mut Connection, cx: &Context<'_>, goal: &Goal, now: f64) -> Re
         guard: cx.guard,
     };
     let spec = &bp.contracts.verification;
+    let started = Instant::now();
     let progress = match prepare_seed(conn, &request, now, |dir| {
         Ok(super::undo::run_seed_check(dir, spec))
     }) {
         Ok(outcome) => {
+            let took = started.elapsed().as_secs_f64();
+            estimate::record(conn, "prepare", None, None, took, now)?;
             let progress = finished(outcome.progress);
             let key = format!("repo:{}:full_test", cx.repo);
             if read::kv_get(conn, &key)?.is_none() {
@@ -1297,7 +1311,8 @@ pub(crate) fn replace_cards(
         .plan
         .as_ref()
         .map_or(LimitSafety::Unknown, |p| p.limit_safety);
-    let plan = draft::preview(&specs, bp, rounds, Vec::new(), safety);
+    let mut plan = draft::preview(&specs, bp, rounds, Vec::new(), safety);
+    estimate::plan(conn, &mut plan)?;
     // The person is at the screen and starts it (§25.4 `Enter`).
     session::set_plan_preview_with_specs(conn, goal_id, &plan, Some(&specs), None, None, now)
         .map_err(refused)?;

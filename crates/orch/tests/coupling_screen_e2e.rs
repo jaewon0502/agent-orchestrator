@@ -359,6 +359,15 @@ impl Home {
         cmd
     }
 
+    /// The stages this computer has durations of.
+    fn timed(&self) -> Vec<String> {
+        let db = orch_store::open_read_only(self.0.join("state/orch.db")).unwrap();
+        let sql = "SELECT DISTINCT stage FROM duration_stats ORDER BY stage";
+        let mut stages = db.prepare(sql).unwrap();
+        let rows = stages.query_map([], |row| row.get(0)).unwrap();
+        rows.collect::<Result<_, _>>().unwrap()
+    }
+
     fn calls(&self) -> Vec<String> {
         let text = fs::read_to_string(self.0.join("ran/calls")).unwrap_or_default();
         text.lines().map(str::to_owned).collect()
@@ -779,6 +788,21 @@ fn a_goal_goes_from_a_sentence_to_its_landing_and_back_on_the_real_screen() {
     let mut orch = home.running();
     orch.briefed();
     assert_eq!(home.calls(), CALLS);
+    // Every step was timed, for the estimates of the next goal.
+    let steps = [
+        "blueprint",
+        "build",
+        "check",
+        "goal",
+        "goal_card",
+        "judge",
+        "plan",
+        "prepare",
+        "proof",
+        "questions",
+        "test",
+    ];
+    assert_eq!(home.timed(), steps);
     // The briefing shows the success and the error path, and all that a proof printed.
     let page = orch.page();
     for proof in ["python -m notes ", "python -m notes --bad "] {
