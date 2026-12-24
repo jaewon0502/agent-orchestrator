@@ -740,6 +740,26 @@ fn the_state_root_notice_is_a_row_and_the_source_notices_wait_for_landing() {
     assert!(row.actions.is_empty());
 }
 
+/// §26.4: `Enter` on missing background jobs registers them, after a person confirms.
+#[test]
+fn missing_background_jobs_are_a_row_that_registers_them() {
+    let mut db = db();
+    db.notice("daemon_missing", "high", NOW - 400.0);
+    let st = db.snap(&facts(), &mut TodoVersions::new());
+    let row = &st.todo.decide_now[0];
+    assert_eq!(
+        (row.kind, row.level),
+        (TodoKind::DaemonMissing, Level::High)
+    );
+    let [enter] = row.actions.as_slice() else {
+        panic!("{:?}", row.actions);
+    };
+    assert_eq!(enter.action, Some(ActionKind::SettingsPromote));
+    assert!(enter.human_only && enter.key == "enter");
+    assert_eq!(enter.params[0].name, "step");
+    assert_eq!(enter.params[0].choices[0].value, "daemon");
+}
+
 #[test]
 fn a_card_or_goal_this_program_cannot_read_is_left_out_of_rows_and_counts() {
     let mut db = db();

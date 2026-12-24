@@ -13,8 +13,8 @@ use orch_contract::ids::Kind;
 use orch_contract::{
     ActionKind, ActionParams, ActionSpec, ChoiceOption, ConfirmNeed, ConfirmState, ControlApplyRef,
     DisplayText, GoalPhase, GoalRow, Level, MessageKey, MessageRef, ParamSpec, Phase0Session,
-    PlainMessageRef, PremiseReport, ProofBundle, ProofFailedRef, Scalar, TargetRef, TextOrigin,
-    TodoBoard, TodoItem, TodoKind, Urgency,
+    PlainMessageRef, PremiseReport, PromoteStep, ProofBundle, ProofFailedRef, Scalar, TargetRef,
+    TextOrigin, TodoBoard, TodoItem, TodoKind, Urgency,
 };
 use orch_store::notices::Notice;
 use orch_store::read::{CardRow, StopRow};
@@ -578,8 +578,21 @@ fn apply_row(pending: &PendingApply) -> TodoItem {
 /// no action.
 fn notice_row(n: &Notice) -> Option<TodoItem> {
     let kind: TodoKind = serde_json::from_value(serde_json::Value::String(n.kind.clone())).ok()?;
-    let key = match kind {
-        TodoKind::StateRootInstructions => MessageKey::TodoStateRootInstructionsTitle,
+    let (key, actions) = match kind {
+        TodoKind::StateRootInstructions => (MessageKey::TodoStateRootInstructionsTitle, Vec::new()),
+        TodoKind::DaemonMissing => {
+            let mut register = action(
+                ActionKind::SettingsPromote,
+                MessageKey::ActionSettingsPromoteLabel,
+                ConfirmNeed::HumanOnly,
+            );
+            register.params = vec![only_choice(
+                "step",
+                PromoteStep::Daemon.as_str(),
+                plain(MessageKey::OnboardPromoteStepDaemon),
+            )];
+            (MessageKey::TodoDaemonMissingTitle, vec![register])
+        }
         _ => return None,
     };
     let level = serde_json::from_value(serde_json::Value::String(n.level.clone())).ok()?;
@@ -590,7 +603,7 @@ fn notice_row(n: &Notice) -> Option<TodoItem> {
         None,
         message(key, &[], Vec::new()),
         n.created_at,
-        Vec::new(),
+        actions,
     ))
 }
 
@@ -757,6 +770,20 @@ fn action(kind: ActionKind, label: MessageKey, need: ConfirmNeed) -> ActionSpec 
         needs_confirm: need != ConfirmNeed::None,
         destructive: false,
         params: Vec::new(),
+    }
+}
+
+/// A parameter the row leaves no choice in.
+fn only_choice(name: &str, value: &str, label: PlainMessageRef) -> ParamSpec {
+    ParamSpec {
+        name: name.to_owned(),
+        r#type: "choice".to_owned(),
+        required: true,
+        max_len: None,
+        choices: vec![ChoiceOption {
+            value: value.to_owned(),
+            label,
+        }],
     }
 }
 

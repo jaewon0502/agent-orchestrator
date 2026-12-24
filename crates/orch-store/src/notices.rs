@@ -24,6 +24,7 @@ const KINDS: &[&str] = &[
     "setup_r2_exe_missing",
     "no_cross_verifier",
     "cli_stopped",
+    "daemon_missing",
 ];
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

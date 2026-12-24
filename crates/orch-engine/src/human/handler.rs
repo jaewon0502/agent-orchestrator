@@ -42,10 +42,10 @@ use orch_contract::{
     ActionParams, ActionRequest, ActionResponse, ActionResult, ActionStatus, AnswerChoice,
     ApprovalMode, AttachmentIn, Banner, BlueprintRef, Briefing, CliDetect, ConfirmState,
     DetectReport, DisplayText, DockerDetect, DoctorReport, FolderInfo, FolderKind, JudgeDiversity,
-    LandingStateKind, LandingTarget, LeaseState, Locale, MessageKey, MessageRef, Milestone,
-    OrchestrationView, PersonalSkill, PlanPreview, PlaybookKind, RoleRouteView, RouteOption,
-    RunMode, Scalar, SettingChange, SettingsView, TargetRef, TextOrigin, TodoKind, UxEvent,
-    UxEventBody, Violation,
+    LandingStateKind, LandingTarget, LeaseState, Locale, LoginState, MessageKey, MessageRef,
+    Milestone, OrchestrationView, PersonalSkill, PlanPreview, PlaybookKind, PromoteStep,
+    RoleRouteView, RouteOption, RunMode, Scalar, SettingChange, SettingsView, TargetRef,
+    TextOrigin, TodoKind, UxEvent, UxEventBody, Violation,
 };
 use orch_store::Connection;
 use serde_json::{Map, Value};
@@ -96,6 +96,7 @@ use crate::phase0::session::{
     start_prompt, start_session,
 };
 use crate::phase0::{drive, gate};
+use crate::platform::promote::Platform;
 use crate::policy::control::{ControlConfig, JUDGED_ROLES, RUBRIC_DIR};
 use crate::policy::schema::Policy;
 use crate::policy::snapshot::ApplyPlan;
@@ -261,6 +262,7 @@ pub struct Board {
     detect: Mutex<Option<DetectReport>>,
     /// Optional explicit CLI probe invoked on `cli_recheck` actions.
     cli_probe: Option<CliProbe>,
+    platform: Option<Arc<Platform>>,
     /// Optional deterministic check hook invoked during `undo_last_merge` / `undo_goal`.
     undo_check: Option<UndoCheck>,
     /// The accepted undo or finished workspace whose checks run aside, one at a time.
@@ -703,6 +705,7 @@ impl Default for Board {
             orchestration: Mutex::default(),
             detect: Mutex::default(),
             cli_probe: None,
+            platform: None,
             undo_check: None,
             checks: Mutex::default(),
             loaded: Mutex::default(),
@@ -841,6 +844,18 @@ impl Board {
         self
     }
 
+    /// The operating system around this manager, which the promotion to unattended mode
+    /// registers its background jobs with (§23.2).
+    #[must_use]
+    pub fn with_platform(mut self, platform: Arc<Platform>) -> Self {
+        self.platform = Some(platform);
+        self
+    }
+
+    pub(crate) fn platform(&self) -> Option<&Arc<Platform>> {
+        self.platform.as_ref()
+    }
+
     /// Override the screen-lease renewal TTL (defaults to [`LEASE_TTL`]).
     #[must_use]
     pub fn with_lease_ttl(mut self, ttl: Duration) -> Self {
@@ -900,8 +915,11 @@ impl Board {
         let mut live_roles = Vec::new();
         let facts = match &self.control {
             Some(control) => {
-                let (next_facts, next_view, roles) =
+                let (next_facts, mut next_view, roles) =
                     control.read(conn, written.as_ref(), facts, now);
+                if let Some(platform) = &self.platform {
+                    next_view.promote = platform.steps();
+                }
                 read = next_facts;
                 view = Some(next_view);
                 live_roles = roles;
@@ -1054,6 +1072,8 @@ impl Board {
         }
         if matches!(req.params, ActionParams::Resume { .. })
             && !crate::control::resume_request_valid(req)
+            || matches!(req.params, ActionParams::SettingsPromote { .. })
+                && (req.target.is_some() || req.item_id.is_some())
         {
             let response = crate::control::rejected(
                 req.request_id.clone(),
@@ -1262,6 +1282,9 @@ impl Board {
             | ActionParams::SettingsSet { .. }
             | ActionParams::SettingsSetList { .. }
             | ActionParams::SettingsPin { .. } => self.control.is_some(),
+            ActionParams::SettingsPromote { .. } => {
+                self.control.is_some() && self.platform.is_some()
+            }
             _ => false,
         }
     }
@@ -1336,6 +1359,11 @@ impl Board {
             return Ok((self.cli_recheck_action(req, harness, now), Vec::new()));
         }
         if let Some(dir) = self.control() {
+            if let ActionParams::SettingsPromote { step } = &req.params {
+                return self
+                    .promote_action(conn, dir, req, *step, now)
+                    .map(|r| (r, Vec::new()));
+            }
             if let Some(done) = crate::manager::apply::act(conn, dir, req, now) {
                 return done.map(|r| (r, Vec::new())).map_err(drop);
             }
@@ -2850,6 +2878,48 @@ impl Board {
         }
     }
 
+    /// One step of the promotion (§23.2), which the person has just confirmed. The run mode
+    /// changes before the last step is recorded, so that a policy that cannot be written
+    /// leaves the list open.
+    fn promote_action(
+        &self,
+        conn: &mut Connection,
+        dir: &Path,
+        req: &ActionRequest,
+        step: PromoteStep,
+        now: f64,
+    ) -> Result<ActionResponse, ()> {
+        let Some(platform) = &self.platform else {
+            return Ok(refused(req));
+        };
+        if step == PromoteStep::Finish {
+            let id = req.request_id.clone();
+            let applied =
+                crate::manager::settings::set_unattended(conn, dir, id, now).map_err(drop)?;
+            if applied.status != ActionStatus::Done {
+                return Ok(applied);
+            }
+        }
+        let login = step == PromoteStep::SetupToken
+            && self
+                .cli_probe
+                .as_ref()
+                .is_some_and(|probe| probe("claude").login == LoginState::Ok);
+        platform.run(step, login).map_err(drop)?;
+        if step == PromoteStep::Daemon && platform.registered() {
+            orch_store::write(conn, |tx| {
+                orch_store::notices::clear(tx, crate::manager::DAEMON_MISSING)
+            })
+            .map_err(drop)?;
+        }
+        Ok(ActionResponse {
+            result: Some(ActionResult::PromoteGuide {
+                steps: platform.steps(),
+            }),
+            ..done_response(req)
+        })
+    }
+
     fn cli_recheck_action(&self, req: &ActionRequest, harness: &str, now: f64) -> ActionResponse {
         if !valid_harness_name(harness)
             || req.target.is_some()
@@ -3586,6 +3656,14 @@ fn confirm_label(
             Err(_) => return Err(()),
         },
         ActionParams::HoldSkipCard { .. } => message(MessageKey::ActionHoldSkipCardLabel),
+        ActionParams::SettingsPromote { step } => message(match step {
+            PromoteStep::Daemon => MessageKey::OnboardPromoteStepDaemon,
+            PromoteStep::SetupToken => MessageKey::OnboardPromoteStepSetupToken,
+            PromoteStep::Remote => MessageKey::OnboardPromoteStepRemote,
+            PromoteStep::Webhook => MessageKey::OnboardPromoteStepWebhook,
+            PromoteStep::Finish => MessageKey::OnboardPromoteStepFinish,
+            _ => MessageKey::ActionSettingsPromoteLabel,
+        }),
         ActionParams::OfferingEnable { .. } => message(MessageKey::ActionOfferingEnableLabel),
         other => match hold_card_id(other) {
             Some(card_id) => with(
@@ -6307,6 +6385,89 @@ mod tests {
                     .unwrap()
                     .contains("human_reserve_pct = 30")
             );
+        }
+
+        /// §23.2: each step asks the person first, does its work once and shows in the settings;
+        /// the last one changes the run mode, which no other action can.
+        #[test]
+        fn the_promotion_registers_the_jobs_and_ends_in_unattended_mode() {
+            use crate::platform::promote::tests::{launchctl, platform};
+            use orch_contract::StepStatus::{Ok as Done, Pending, Skipped};
+            let state = tempfile::tempdir().unwrap();
+            let tools = launchctl(true);
+            let dir = folder(HOSTS, ROUTES);
+            let login = |harness: &str| CliDetect {
+                harness: harness.to_owned(),
+                path_display: None,
+                version: None,
+                tested: true,
+                adapter: "available".to_owned(),
+                login: LoginState::Ok,
+                credential: "cli_login".to_owned(),
+                model_tiers: None,
+                quota_source: orch_contract::QuotaSource::None,
+                catalog_source: "none".to_owned(),
+            };
+            let board = Board::reading(dir.path().to_owned(), None)
+                .with_cli_probe(login)
+                .with_platform(Arc::new(platform(state.path(), tools.clone())));
+            let mut conn = db();
+            let facts = EngineFacts::new("run-1", NOW);
+            apply_now(&mut conn, &board, dir.path(), &facts, NOW);
+            orch_store::write(&mut conn, |tx| {
+                let notice = orch_store::notices::NewNotice {
+                    key: crate::manager::DAEMON_MISSING,
+                    kind: crate::manager::DAEMON_MISSING,
+                    level: "high",
+                    target_id: None,
+                    text_ko: "",
+                    op: None,
+                    args: None,
+                };
+                orch_store::notices::set(tx, &notice, NOW)
+            })
+            .unwrap();
+            let mut n = 0;
+            let mut step = |conn: &mut Connection, step: PromoteStep| -> ActionResponse {
+                n += 1;
+                let req = act(&format!("p-{n}"), ActionParams::SettingsPromote { step });
+                let at = NOW + f64::from(n);
+                let asked = board.answer(conn, &facts, &req, 0, at).unwrap();
+                let ch = asked.challenge.expect("a challenge");
+                assert!(ch.human_only);
+                let yes = confirm(&format!("p-{n}c"), &ch.challenge_id);
+                board.answer(conn, &facts, &yes, 0, at + 0.1).unwrap()
+            };
+            let done = step(&mut conn, PromoteStep::Daemon);
+            assert_eq!(done.status, ActionStatus::Done, "{done:?}");
+            assert!(tools.taken().iter().any(|c| c.contains("launchctl")));
+            assert_eq!(
+                orch_store::notices::get(&conn, crate::manager::DAEMON_MISSING).unwrap(),
+                None
+            );
+            step(&mut conn, PromoteStep::SetupToken);
+            let mode = |conn: &Connection| {
+                crate::manager::apply::applied_policy(conn)
+                    .unwrap()
+                    .run
+                    .mode
+            };
+            assert_eq!(mode(&conn), RunMode::Foreground);
+            let done = step(&mut conn, PromoteStep::Finish);
+            let Some(ActionResult::PromoteGuide { steps }) = done.result else {
+                panic!("no guide: {done:?}");
+            };
+            let states: Vec<_> = steps.iter().map(|s| s.status).collect();
+            assert_eq!(states, [Done, Skipped, Skipped, Skipped, Done]);
+            assert_eq!(mode(&conn), RunMode::Unattended);
+            let shown = lock(&board.control.as_ref().unwrap().settings).clone();
+            assert_eq!(shown.unwrap().promote, steps);
+
+            // A folder with another change waiting is not applied along with the mode.
+            fs::write(dir.path().join("policy.toml"), "# mine\n").unwrap();
+            let refused = step(&mut conn, PromoteStep::Finish);
+            assert_eq!(code(&refused), Some("conflict"));
+            assert!(!steps.iter().any(|s| s.status == Pending));
         }
 
         #[test]

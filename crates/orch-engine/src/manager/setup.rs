@@ -13,7 +13,7 @@ use super::setup_checks::{SourceCompare, compare_source, instruction_files};
 use crate::events::Level;
 use crate::state::StatePaths;
 
-const PERIOD_S: f64 = 3600.0;
+pub(super) const PERIOD_S: f64 = 3600.0;
 const INSTRUCTIONS: &str = "state_root_instructions";
 const AHEAD: &str = "source_ahead";
 const FETCH: &str = "result_fetch";

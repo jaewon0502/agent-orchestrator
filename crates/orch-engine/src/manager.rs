@@ -57,5 +57,8 @@ pub mod watch;
 mod worker_failure;
 pub mod worker_status;
 
+/// The key and the kind of the notice that a background job of unattended mode is gone.
+pub(crate) const DAEMON_MISSING: &str = "daemon_missing";
+
 pub use commit::CommitError;
 pub use engine::{Engine, Error};

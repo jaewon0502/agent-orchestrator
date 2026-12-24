@@ -224,6 +224,8 @@ pub struct Resident<'a, P> {
     /// there, as landing does ([`source_guard`]): the human board's guard once
     /// [`Resident::serve_humans`] bound the socket.
     source_guard: FolderGuard,
+    /// The run mode the background jobs were last looked at in, and when to look again.
+    jobs_seen: Option<(orch_contract::RunMode, f64)>,
     /// The human socket, once [`Resident::serve_humans`] bound it. Stopped before the lock
     /// goes.
     humans: Option<Humans>,
@@ -559,6 +561,7 @@ impl<'a, P: Pool> Resident<'a, P> {
             unwatched: false,
             undo_landing_retry_after,
             source_guard,
+            jobs_seen: None,
             humans: None,
             pgids: BTreeMap::new(),
             groups: Groups::default(),
@@ -944,6 +947,64 @@ impl<'a, P: Pool> Resident<'a, P> {
         }
     }
 
+    /// Keep the background jobs and the run mode together (§19.4, §23.2): in unattended mode a
+    /// job that is gone is a row, and going back to foreground takes the jobs away. Looked at
+    /// once an hour and when the mode changes.
+    fn check_jobs(&mut self, now: f64) -> Result<bool> {
+        use orch_contract::RunMode;
+        let Some(platform) = self.board().and_then(Board::platform).map(Arc::clone) else {
+            return Ok(false);
+        };
+        // An unreadable policy says nothing about the mode the person chose.
+        let Some(policy) = crate::manager::apply::applied_policy(&self.conn) else {
+            return Ok(false);
+        };
+        let mode = policy.run.mode;
+        if self
+            .jobs_seen
+            .is_some_and(|(seen, next)| seen == mode && now < next)
+        {
+            return Ok(false);
+        }
+        self.jobs_seen = Some((mode, now + super::setup::PERIOD_S));
+        let missing = mode == RunMode::Unattended && !platform.registered();
+        if mode == RunMode::Foreground
+            && platform.promoted()
+            && let Err(why) = platform.demote()
+        {
+            eprintln!("background jobs: {why}");
+        }
+        Ok(orch_store::write(&mut self.conn, |tx| {
+            if !missing {
+                return orch_store::notices::clear(tx, super::DAEMON_MISSING);
+            }
+            orch_store::notices::set(
+                tx,
+                &orch_store::notices::NewNotice {
+                    key: super::DAEMON_MISSING,
+                    kind: super::DAEMON_MISSING,
+                    level: "high",
+                    target_id: None,
+                    text_ko: "The background jobs of unattended mode are not registered. Register them again.",
+                    op: None,
+                    args: None,
+                },
+                now,
+            )
+        })?)
+    }
+
+    /// Whether a full stop leaves this manager running with nothing to do: the system would
+    /// start an unattended one again at once.
+    fn stays_stopped(&self) -> bool {
+        !self.ending
+            && !runtime::signalled()
+            && self
+                .humans
+                .as_ref()
+                .is_some_and(|h| h.facts.modes.run_mode == orch_contract::RunMode::Unattended)
+    }
+
     /// Bring the screens' feed up to date after a step. A recorded stop or pause already
     /// shows as `paused` (`EngineFacts::state`).
     fn publish(&mut self) {
@@ -1116,7 +1177,11 @@ impl<'a, P: Pool> Resident<'a, P> {
                 if stopped {
                     remove_stop_request(&self.paths.stop_request());
                 }
-                Step::Stopped
+                if self.stays_stopped() {
+                    Step::Idle
+                } else {
+                    Step::Stopped
+                }
             } else {
                 Step::Draining
             });
@@ -1148,6 +1213,7 @@ impl<'a, P: Pool> Resident<'a, P> {
         if let Ok(wrote) = self.sync_lease() {
             changed |= wrote;
         }
+        changed |= self.check_jobs(now)?;
         let paused = crate::control::paused(&self.conn)? || self.lease_loss_pause_pending;
         changed |= self.plan(!paused)?;
         changed |= self.prove(!paused)?;
@@ -2992,6 +3058,89 @@ pub(super) mod tests {
                 orch_contract::EngineState::Paused,
                 Some("lease_lost".to_owned())
             )
+        );
+        Ok(())
+    }
+
+    /// Nothing to start, so that a step needs no Python with pytest.
+    fn without_work(root: &Path) -> Test<(StatePaths, Connection)> {
+        let (paths, db) = startable(root)?;
+        db.execute("UPDATE cards SET state = 'cancelled'", [])?;
+        Ok((paths, db))
+    }
+
+    /// §19.4, §23.2: in unattended mode a job that is gone is a row, a full stop leaves the
+    /// manager running, and going back to foreground takes the jobs away.
+    #[test]
+    fn the_background_jobs_follow_the_run_mode() -> Test {
+        use crate::platform::promote::tests::{launchctl, platform};
+        use orch_contract::{PromoteStep, StepStatus};
+        let tmp = tempfile::tempdir()?;
+        let (paths, mut db) = without_work(tmp.path())?;
+        let policy = apply::tests::folder("[hosts.mac]\nkind = 'mac'\n", apply::tests::ROUTES);
+        let set_mode = |db: &mut Connection, mode: &str, now: f64| -> Test {
+            fs::write(
+                policy.path().join("policy.toml"),
+                format!("[run]\nmode = \"{mode}\"\n"),
+            )?;
+            let plan = apply::plan(db, policy.path())?;
+            apply::apply(db, policy.path(), &plan.hash, now)?;
+            Ok(())
+        };
+        set_mode(&mut db, "unattended", 2.0)?;
+        let clock = StepClock(Cell::new(100.0));
+        let mut measure = roomy;
+        let mut judge = Nothing::default();
+        let mut resident = resident_at(&paths, &clock, &mut measure)?;
+        let tools = launchctl(true);
+        let platform = Arc::new(platform(&paths.root, tools.clone()));
+        let peer = ServerOptions::new(Arc::new(|_| {
+            crate::human::server::PeerContext::new(
+                None,
+                crate::peercheck::PeerVerdict {
+                    level: crate::peercheck::PeerLevel::Operate,
+                    reasons: Vec::new(),
+                    agent: None,
+                },
+            )
+        }));
+        let board =
+            Board::reading(policy.path().to_owned(), None).with_platform(Arc::clone(&platform));
+        resident.serve_humans_with_board(peer, board)?;
+        let row = |db: &Connection| orch_store::notices::get(db, crate::manager::DAEMON_MISSING);
+
+        assert_eq!(resident.step(&mut judge)?, Step::Progress);
+        assert!(row(&db)?.is_some());
+        // Looked at once an hour, not at every step.
+        platform.run(PromoteStep::Daemon, true)?;
+        platform.run(PromoteStep::Finish, true)?;
+        tools.taken();
+        resident.step(&mut judge)?;
+        assert!(row(&db)?.is_some() && tools.taken().is_empty());
+        clock.0.set(100.0 + super::super::setup::PERIOD_S);
+        resident.step(&mut judge)?;
+        assert!(row(&db)?.is_none());
+
+        // The system would start a manager that ends on the stop at once.
+        orch_store::write(&mut db, |tx| {
+            crate::control::stop(tx, "all", None, 0, 200.0)
+                .map(|_| ())
+                .map_err(|_| orch_store::StoreError::Invalid("stop"))
+        })?;
+        assert_eq!(resident.step(&mut judge)?, Step::Idle);
+        assert!(resident.stopping());
+        orch_store::write(&mut db, |tx| {
+            crate::control::resume(tx, "all", None, 300.0)
+                .map(|_| ())
+                .map_err(|_| orch_store::StoreError::Invalid("resume"))
+        })?;
+
+        set_mode(&mut db, "foreground", 4000.0)?;
+        resident.step(&mut judge)?;
+        assert!(!platform.registered() && !platform.promoted());
+        assert_eq!(
+            crate::platform::setup_file::step(&paths, PromoteStep::Daemon),
+            StepStatus::Pending
         );
         Ok(())
     }

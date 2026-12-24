@@ -26,6 +26,7 @@ pub mod model;
 mod pasted;
 pub mod peercheck;
 pub mod phase0;
+pub mod platform;
 pub mod playbooks;
 pub mod policy;
 pub mod problem_codes;

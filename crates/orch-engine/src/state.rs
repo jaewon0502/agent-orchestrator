@@ -228,6 +228,21 @@ impl ManagerLock {
         Ok(guard)
     }
 
+    /// Whether nobody holds the lock at `path`. The file is not written.
+    #[must_use]
+    pub fn free(path: &Path) -> bool {
+        let file = match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path)
+        {
+            Ok(file) => file,
+            Err(e) => return e.kind() == io::ErrorKind::NotFound,
+        };
+        // SAFETY: `file` owns a valid descriptor for the call, and closing it lets go again.
+        unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) == 0 }
+    }
+
     /// The open lock file, for a caller that must keep it out of child processes (it is
     /// already close-on-exec).
     #[must_use]
@@ -267,7 +282,9 @@ mod tests {
     fn the_second_lock_is_refused_until_the_first_drops() {
         let tmp = tempfile::tempdir().unwrap();
         let p = StatePaths::new(tmp.path());
+        assert!(ManagerLock::free(&p.manager_lock()));
         let first = ManagerLock::acquire(&p.manager_lock(), 41).unwrap();
+        assert!(!ManagerLock::free(&p.manager_lock()));
         assert!(matches!(
             ManagerLock::acquire(&p.manager_lock(), 42),
             Err(LockError::Held)
@@ -280,6 +297,7 @@ mod tests {
             .mode();
         assert_eq!(mode & 0o777, 0o600);
         drop(first);
+        assert!(ManagerLock::free(&p.manager_lock()));
         let _second = ManagerLock::acquire(&p.manager_lock(), 42).unwrap();
         assert_eq!(std::fs::read_to_string(p.manager_lock()).unwrap(), "42\n");
     }

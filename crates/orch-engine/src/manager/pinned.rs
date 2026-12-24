@@ -5,15 +5,14 @@
 
 use std::ffi::CString;
 use std::fs::{File, Metadata};
-use std::io::{self, Read, Seek as _, Write as _};
+use std::io::{self, Read, Write as _};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::{
     DirBuilderExt as _, MetadataExt, OpenOptionsExt as _, PermissionsExt as _,
 };
-use std::os::unix::process::CommandExt as _;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::time::Duration;
 
 use orch_harness::{WorkerAdapter, version};
 use serde_json::{Value, json};
@@ -246,51 +245,10 @@ fn takes_flags(exe: &Path, args: &[&str], flags: &[&str], env: &[(&str, &str)]) 
 /// What the free command `exe args` prints on either stream (agy's help goes to stderr).
 /// `None` when it does not start, fails or takes too long.
 fn printed(exe: &Path, args: &[&str], env: &[(&str, &str)], limit: Duration) -> Option<String> {
-    // A file, not a pipe: a long answer never blocks the CLI, and a process it leaves behind
-    // holds nothing open that is waited for.
-    let mut out = tempfile::tempfile().ok()?;
     let mut command = Command::new(exe);
-    command
-        .args(args)
-        .envs(env.iter().copied())
-        .stdin(Stdio::null())
-        .stdout(out.try_clone().ok()?)
-        .stderr(out.try_clone().ok()?)
-        .process_group(0);
-    let deadline = Instant::now() + limit;
-    let mut child = loop {
-        match command.spawn() {
-            Ok(child) => break child,
-            // Linux runs no file that is open for writing (ETXTBSY). A copy made just now can
-            // still be open in a child that another thread forked and that has yet to exec.
-            Err(e)
-                if e.kind() == io::ErrorKind::ExecutableFileBusy && Instant::now() < deadline =>
-            {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            Err(_) => return None,
-        }
-    };
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
-            _ => {
-                if let Ok(group) = i32::try_from(child.id()) {
-                    // SAFETY: the child leads this group and was not reaped, so the id is its.
-                    unsafe { libc::killpg(group, libc::SIGKILL) };
-                }
-                let _ = child.wait();
-                return None;
-            }
-        }
-    };
-    let mut bytes = Vec::new();
-    out.rewind().ok()?;
-    out.take(MAX_STATE_BYTES).read_to_end(&mut bytes).ok()?;
-    status
-        .success()
-        .then(|| String::from_utf8_lossy(&bytes).into_owned())
+    command.args(args).envs(env.iter().copied());
+    let (ok, bytes) = crate::platform::outcome(&mut command, "", limit).ok()?;
+    ok.then(|| String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// What the first screen and `orch doctor` say of one adapter's CLI (§23.1).

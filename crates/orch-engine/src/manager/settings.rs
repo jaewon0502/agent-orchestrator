@@ -276,6 +276,36 @@ fn set(
     }
 }
 
+/// Sets `run.mode = "unattended"` and applies it: the last step of the promotion (§23.2), the
+/// one way into that mode. Answers as [`act`] does.
+///
+/// # Errors
+/// As [`act`].
+pub fn set_unattended(
+    conn: &mut Connection,
+    dir: &Path,
+    id: String,
+    now: f64,
+) -> Result<ActionResponse, ApplyFailure> {
+    let before = match plan(conn, dir) {
+        Ok(p) if p.changed => return Ok(conflict(id)),
+        Ok(p) => p,
+        Err(ApplyFailure::Refused(_)) => {
+            return Ok(rejected(id, "bad_request", MessageKey::ErrorBadRequest));
+        }
+        Err(e) => return Err(e),
+    };
+    let mode = Scalar::Str("unattended".to_owned());
+    let place = place(&ActionParams::SettingsSet {
+        key: SettingKey::RunMode,
+        value: mode,
+    });
+    match rewrite(id, before.files, place.flatten()) {
+        Next::Answer(r) => Ok(*r),
+        Next::Write(staged) => write(conn, dir, staged, now),
+    }
+}
+
 /// A `policy.toml` text to write over the one the plan read.
 #[derive(Debug)]
 struct Staged {
@@ -334,32 +364,37 @@ fn stage(
     if let Some(down) = refusal(&inputs, live.judge, req) {
         return Ok(Next::answer(rejected(id, down.code(), down.message())));
     }
-    let Some(place) = place else {
-        return bad(id);
-    };
     if already_applied(&inputs, &req.params) {
         return Ok(Next::answer(done(id)));
     }
-    let old = before.files.get(POLICY).cloned().unwrap_or_default();
+    Ok(rewrite(id, before.files, place))
+}
+
+/// The folder's `files` with `place` changed in `policy.toml`, or the answer when there is
+/// nothing to write or the change cannot be made.
+fn rewrite(id: String, mut files: BTreeMap<String, String>, place: Option<Place>) -> Next {
+    let bad = |id| Next::answer(rejected(id, "bad_request", MessageKey::ErrorBadRequest));
+    let Some(place) = place else {
+        return bad(id);
+    };
+    let old = files.get(POLICY).cloned().unwrap_or_default();
     let tables: Vec<&str> = place.tables.iter().map(String::as_str).collect();
     let Ok(edited) = edit::set_in(&old, &tables, &place.key, place.value.as_ref()) else {
         return bad(id);
     };
     if edited.text == old {
-        return Ok(Next::answer(done(id)));
+        return Next::answer(done(id));
     }
     if !edited.kept_layout {
-        let refused = rejected(id, "refused", MessageKey::ErrorRefused);
-        return Ok(Next::answer(refused));
+        return Next::answer(rejected(id, "refused", MessageKey::ErrorRefused));
     }
-    let mut files = before.files;
     files.insert(POLICY.to_owned(), edited.text.clone());
-    Ok(Next::Write(Staged {
+    Next::Write(Staged {
         id,
         files,
         old,
         new: edited.text,
-    }))
+    })
 }
 
 /// Writes `staged` and applies the folder, unless the file is no longer the text the plan read.
