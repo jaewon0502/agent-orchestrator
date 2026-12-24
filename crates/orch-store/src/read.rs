@@ -606,17 +606,21 @@ pub fn list_events(
 
 // ------------------------------------------------------------------------------------ merges
 
-/// Merges that reached main at or after `since` (`Counters.merged_today`, DESIGN.md §27.3).
+/// Merges that reached main at or after `since` and still stand (`Counters.merged_today`,
+/// DESIGN.md §27.3): an undone merge does not count, and neither does its undo.
 ///
 /// # Errors
 /// A database failure.
 pub fn merged_since(conn: &Connection, since: f64) -> Result<i64, StoreError> {
-    let n = query_one(
-        conn,
-        "SELECT COUNT(*) FROM merges WHERE status = 'merged' AND merged_at >= ?",
-        &[&since],
-        |row| Ok(row.get::<_, i64>(0)?),
-    )?;
+    // Older databases have no undo.
+    let sql = if crate::user_version(conn)? >= 4 {
+        "SELECT COUNT(*) FROM merges m WHERE status = 'merged' AND merged_at >= ? \
+         AND revert_of IS NULL AND NOT EXISTS \
+         (SELECT 1 FROM merges r WHERE r.revert_of = m.id AND r.status = 'merged')"
+    } else {
+        "SELECT COUNT(*) FROM merges WHERE status = 'merged' AND merged_at >= ?"
+    };
+    let n = query_one(conn, sql, &[&since], |row| Ok(row.get::<_, i64>(0)?))?;
     Ok(n.unwrap_or(0))
 }
 
