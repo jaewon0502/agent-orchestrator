@@ -400,13 +400,30 @@ fn whole_goal_undo_requires_a_reviewable_goal_and_a_confirmation() {
     }
 }
 
-/// The stop of the Auto countdown names its goal in the parameters (§27.5).
+/// The stop of the Auto countdown names its goal in the parameters (§27.5). An engine can answer
+/// that it took the request or that it is done; the deadline tells what became of it.
 #[test]
 fn a_countdown_is_stopped_only_for_the_goal_it_names() {
-    let auto = || {
-        let mut link = connected(MockEngine::load("s1_auto_hold").unwrap());
+    let auto = |status: ActionStatus| {
+        let path = orch_mock::scenario_dir().join("s1_auto_hold.json");
+        let text = std::fs::read_to_string(path).unwrap();
+        let mut data: serde_json::Value = serde_json::from_str(&text).unwrap();
+        for response in data["responses"].as_array_mut().unwrap() {
+            if response["match"]["action"] == "blueprint_hold" {
+                response["response"]["status"] = json!(status);
+            }
+        }
+        for at in ["/snapshot/goals", "/snapshot/phase0", "/script"] {
+            let rows = data.pointer_mut(at).unwrap().as_array_mut().unwrap();
+            let other = json!(rows).to_string().replace("\"G1\"", "\"G2\"");
+            rows.extend(serde_json::from_str::<Vec<_>>(&other).unwrap());
+        }
+        let mut link = connected(MockEngine::from_json(&data.to_string()).unwrap());
         link.client_mut().advance(7.0).unwrap();
         poll(&mut link);
+        let counting = &link.snapshot().unwrap().phase0;
+        assert_eq!(counting.len(), 2);
+        assert!(counting.iter().all(|p| p.countdown_deadline.is_some()));
         link
     };
     let hold = |goal: &str| {
@@ -415,26 +432,27 @@ fn a_countdown_is_stopped_only_for_the_goal_it_names() {
         })
     };
     let goal = |id: &str| Some(TargetRef::new(Kind::Goal, id).unwrap());
+    let shown = displayed(&auto(ActionStatus::Done));
     let mut other_target = hold("G1");
     other_target.target = goal("G2");
     let mut other_revision = hold("G1");
     other_revision.expect.blueprint = Some(BlueprintRef {
         goal_id: "G2".into(),
-        ..displayed(&auto())
+        ..shown.clone()
     });
     let mut old_revision = hold("G1");
     old_revision.expect.blueprint = Some(BlueprintRef {
         version: 99,
-        ..displayed(&auto())
+        ..shown.clone()
     });
     for wrong in [
-        hold("G2"),
+        hold("G3"),
         hold(""),
         other_target,
         other_revision,
         old_revision,
     ] {
-        let mut link = auto();
+        let mut link = auto(ActionStatus::Done);
         assert_eq!(link.act(&wrong), Err(LinkError::InvalidAction), "{wrong:?}");
         assert!(link.client_mut().requests().is_empty());
     }
@@ -442,14 +460,17 @@ fn a_countdown_is_stopped_only_for_the_goal_it_names() {
     assert_eq!(review.act(&hold("G1")), Err(LinkError::InvalidAction));
     let mut named = hold("G1");
     named.target = goal("G1");
-    for right in [hold("G1"), named] {
-        let mut link = auto();
-        assert_eq!(link.act(&right).unwrap().status, ActionStatus::Accepted);
-        poll(&mut link);
-        let after = link.snapshot().unwrap();
-        assert_eq!(after.phase0[0].countdown_deadline, None);
-        let shown = displayed(&link);
-        let reply = link.confirm_blueprint("enter".into(), &shown).unwrap();
-        assert_eq!(reply.status, ActionStatus::Accepted);
+    for status in [ActionStatus::Accepted, ActionStatus::Done] {
+        for right in [&hold("G1"), &named] {
+            let mut link = auto(status);
+            let mut expected = link.snapshot().unwrap().phase0.clone();
+            assert_eq!(link.act(right).unwrap().status, status);
+            poll(&mut link);
+            expected[0].countdown_deadline = None;
+            assert_eq!(link.snapshot().unwrap().phase0, expected);
+            // Only the stop is over: the person still approves this version.
+            let reply = link.confirm_blueprint("enter".into(), &shown).unwrap();
+            assert_eq!(reply.status, ActionStatus::Accepted);
+        }
     }
 }

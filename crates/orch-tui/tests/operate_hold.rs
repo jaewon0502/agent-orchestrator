@@ -72,6 +72,8 @@ fn any_key_stops_the_countdown_and_the_person_approves() {
             r.until("the approval", |r| r.sent().len() == 2);
             assert_eq!(r.kinds()[1], ActionKind::BlueprintConfirm);
             assert_eq!(r.phase(), GoalPhase::Preparing);
+            r.idle();
+            assert!(!r.draw().contains(ko(T::AutoWaits)));
         }
     }
 }
@@ -140,12 +142,21 @@ fn nothing_is_stopped_where_no_countdown_runs_or_the_right_is_missing() {
     // Review mode, and a design that waits for the person already.
     let mut waits = scenario(AUTO);
     waits["script"].as_array_mut().unwrap().truncate(1);
-    for data in [scenario("s1_web"), waits] {
+    let review = scenario(AUTO).to_string().replace(
+        r#""approval_mode":"auto""#,
+        r#""approval_mode":"review_important""#,
+    );
+    let review = serde_json::from_str(&review).unwrap();
+    for (data, auto) in [(scenario("s1_web"), false), (review, false), (waits, true)] {
         let mut r = Rig::start(&data, 7.0, OPERATE);
+        let shown = r.draw();
+        assert_eq!(shown.contains(ko(T::AutoWaits)), auto, "{shown}");
+        assert!(!shown.contains(ko(T::AutoStops)), "{shown}");
         r.press(KeyCode::Down);
         r.key('z');
         r.settle();
         assert!(r.none_sent());
+        assert_eq!(r.screen.notice(), None);
     }
     for level in [READ_ONLY, STOP_ONLY] {
         let mut r = Rig::start(&scenario(AUTO), 7.0, level);
@@ -153,6 +164,7 @@ fn nothing_is_stopped_where_no_countdown_runs_or_the_right_is_missing() {
         r.press(KeyCode::Down);
         r.settle();
         assert!(r.none_sent(), "{level}");
+        assert_eq!(r.screen.notice(), None, "{level}");
         assert!(counting(&mut r));
     }
     // The emergency stop is that and nothing else.
@@ -189,7 +201,8 @@ fn only_the_goal_on_the_page_is_stopped() {
     let left = |r: &Rig, i: usize| r.mock.lock().unwrap().state().phase0[i].countdown_deadline;
     assert_eq!((left(&r, 0), left(&r, 1).is_some()), (None, true));
     assert!(counting(&mut r));
-    r.press(KeyCode::Down);
+    // The stop of the other goal does not make this Enter an approval.
+    r.enter();
     stopped(&mut r);
     assert_eq!(left(&r, 1), None);
     let goals: Vec<_> = r.sent().into_iter().map(|a| a.params).collect();
