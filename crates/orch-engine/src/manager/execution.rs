@@ -8,7 +8,7 @@ use std::ffi::OsStr;
 use orch_contract::BasePolarity;
 
 use super::added::MAX_SCAN_CHARS;
-use super::checker::{Report, Tests};
+use super::checker::{Report, Tests, false_test};
 use super::local::{Local, Problem, Run};
 use super::ports::{Check, CheckResult};
 use super::proofs::Proved;
@@ -22,6 +22,7 @@ use crate::junit::{self, CaseResult, CaseStatus, JunitReport, PYTEST};
 use crate::model::{Card, CardKind, CardState};
 use crate::pystr::py_strip;
 use crate::stacks::Stack;
+use crate::uxview::Turn;
 use crate::{protected, testfiles};
 
 const RED: &str = "red_check";
@@ -59,7 +60,7 @@ fn failed(stage: &'static str, reason: &str, failures: usize) -> Stop {
         stage,
         failures,
         flaky: 0,
-        tests: Tests::default(),
+        tests: Box::default(),
     })
 }
 
@@ -69,14 +70,14 @@ fn problem(stage: &'static str, reason: &str) -> Stop {
         stage,
         failures: 0,
         flaky: 0,
-        tests: Tests::default(),
+        tests: Box::default(),
     })
 }
 
 /// A failure that names tests.
 fn failed_tests(stage: &'static str, reason: &str, failures: usize, tests: Tests) -> Stop {
     let Stop::Report(mut report) = failed(stage, reason, failures);
-    report.tests = tests;
+    *report.tests = tests;
     Stop::Report(report)
 }
 
@@ -152,6 +153,7 @@ impl Spoken {
             at_fault,
             not_run,
             load_error: self.load_error,
+            ..Tests::default()
         }
     }
 }
@@ -185,7 +187,7 @@ fn infra(stage: &'static str) -> Stop {
         stage,
         failures: 0,
         flaky: 0,
-        tests: Tests::default(),
+        tests: Box::default(),
     })
 }
 
@@ -201,21 +203,27 @@ pub(super) fn run(
     full_test: Option<&DoneCriterion>,
     builds: &[&Card],
     baselines: &super::baseline::Baselines,
+    turn: &Turn,
 ) -> Report {
     let result = match job.card.spec.kind {
-        CardKind::Test if !job.recheck => red(local, job, full_test, builds).map(|()| 0),
-        CardKind::Chore if !job.recheck => acceptance_and_full(local, job, full_test, baselines)
-            .and_then(|flaky| chore_tests(local, job, full_test).map(|()| flaky)),
-        _ => acceptance_and_full(local, job, full_test, baselines),
+        CardKind::Test if !job.recheck => red(local, job, full_test, builds).map(|()| {
+            turn.passed();
+            0
+        }),
+        CardKind::Chore if !job.recheck => {
+            acceptance_and_full(local, job, full_test, baselines, turn)
+                .and_then(|flaky| chore_tests(local, job, full_test).map(|()| flaky))
+        }
+        _ => acceptance_and_full(local, job, full_test, baselines, turn),
     }
-    .and_then(|flaky| prove(local, job).map(|()| flaky));
+    .and_then(|flaky| prove(local, job, turn).map(|()| flaky));
     match result {
         Ok(flaky) => Report {
             result: CheckResult::Pass,
             stage: "done",
             failures: 0,
             flaky,
-            tests: Tests::default(),
+            tests: Box::default(),
         },
         Err(Stop::Report(report)) => report,
     }
@@ -258,11 +266,11 @@ fn stopped(error: Problem, stage: &'static str, runner: &str, baseline: bool) ->
 }
 
 /// The driving proofs come last: the tests passed on this tree (§27.8 rules 8 to 10).
-fn prove(local: &Local, job: &Check<'_>) -> Checked<()> {
+fn prove(local: &Local, job: &Check<'_>, turn: &Turn) -> Checked<()> {
     let Some(proofs) = job.proofs else {
         return Ok(());
     };
-    match proofs.run(job.git, &|| local.interrupted()) {
+    match proofs.run(job.git, &|| local.interrupted(), turn) {
         Ok(Proved::Shown) => Ok(()),
         Ok(Proved::Failed(failed)) => {
             let named: Vec<_> = failed
@@ -327,6 +335,7 @@ fn acceptance_and_full(
     job: &Check<'_>,
     full_test: Option<&DoneCriterion>,
     baselines: &super::baseline::Baselines,
+    turn: &Turn,
 ) -> Checked<usize> {
     let spec = &job.card.spec;
     let git = job.git;
@@ -362,6 +371,9 @@ fn acceptance_and_full(
             .map(|pin| pin.file_hashes.keys().cloned().collect())
             .as_ref(),
     )?;
+    if !runs.is_empty() {
+        turn.passed();
+    }
     if let Some(full) = full_test {
         let paths = job.pin.map_or(&[][..], |pin| pin.paths.as_slice());
         let mut pinned = HashSet::new();
@@ -391,6 +403,7 @@ fn acceptance_and_full(
                 Ok(run.report)
             }
         })?;
+        turn.passed();
         // Merged, this tree is the next base, and what it does is known already.
         if let (0, Some(report)) = (flaky, first) {
             baselines.run(&tree, 0, || Ok::<_, Stop>(report))?;
@@ -642,11 +655,11 @@ fn compare_full(
             ),
             failures: 1,
             flaky,
-            tests: Tests {
+            tests: Box::new(Tests {
                 at_fault,
                 not_run,
-                load_error: false,
-            },
+                ..Tests::default()
+            }),
         }))
     } else {
         Ok(flaky)
@@ -875,6 +888,11 @@ fn tests_on_base(
     };
     let tests = Tests {
         at_fault: required_among(job.required_test_ids, &ids),
+        false_tests: ids
+            .iter()
+            .filter(|_| !must_pass)
+            .map(|id| false_test(id))
+            .collect(),
         ..Tests::default()
     };
     Err(failed_tests(stage, &reason, wrong, tests))
@@ -1034,7 +1052,8 @@ fn check_removed(
 /// Builds of the goal that merged before this card started may have delivered what some of
 /// its tests ask for. Such a test is still a real one when it fails with those builds undone
 /// (`without_builds`, run only then), as long as another test is red now: with none, nothing
-/// is left to build. Returns the tests let through this way.
+/// is left to build. Returns the tests let through this way. A refusal counts as fake only the
+/// tests that pass there too.
 fn check_red(
     criteria: &[DoneCriterion],
     runs: &[Run],
@@ -1060,39 +1079,55 @@ fn check_red(
     if reasons.is_empty() {
         return Ok(HashSet::new());
     }
-    let mut passing = HashSet::new();
-    let only_passing = reasons.iter().all(|r| match r {
-        Reason::Vacuous { ids } => {
-            passing.extend(ids.iter().cloned());
-            true
+    let passing: HashSet<String> = reasons
+        .iter()
+        .filter_map(|r| match r {
+            Reason::Vacuous { ids } => Some(ids.iter().cloned()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    let only_passing = reasons.iter().all(|r| matches!(r, Reason::Vacuous { .. }));
+    let excused = only_passing && passing.len() < asked.len();
+    let undone = if passing.is_empty() {
+        Ok(None)
+    } else {
+        without_builds()
+    };
+    let fake: HashSet<String> = match undone {
+        // No build of the goal came before.
+        Ok(None) => passing,
+        Ok(Some(undone)) => {
+            let there = |id: &String, did: fn(&junit::CaseResult) -> bool| {
+                let mut cases = undone.iter().flat_map(|r| &r.report.cases);
+                cases.any(|c| c.id == *id && did(c))
+            };
+            let red = |c: &junit::CaseResult| c.status == CaseStatus::Failed && !c.xpass_strict;
+            if excused && passing.iter().all(|id| there(id, red)) {
+                return Ok(passing);
+            }
+            let passes = |c: &junit::CaseResult| c.status == CaseStatus::Passed || c.xpass_strict;
+            let fake = passing.into_iter().filter(|id| there(id, passes));
+            fake.collect()
         }
-        _ => false,
-    });
-    if only_passing && passing.len() < asked.len() {
-        let undone = match without_builds() {
-            // A run that says nothing there leaves the first answer as it is.
-            Err(Stop::Report(Report {
-                result: CheckResult::Fail(_),
-                ..
-            })) => None,
-            other => other?,
-        };
-        let red = |id: &String| {
-            undone
-                .iter()
-                .flatten()
-                .flat_map(|r| &r.report.cases)
-                .any(|c| c.id == *id && c.status == CaseStatus::Failed && !c.xpass_strict)
-        };
-        if passing.iter().all(red) {
-            return Ok(passing);
+        // A run that says nothing there leaves the refusal, and shows no test to be fake.
+        Err(stop) => {
+            let Stop::Report(report) = &stop;
+            if excused && !matches!(report.result, CheckResult::Fail(_)) {
+                return Err(stop);
+            }
+            HashSet::new()
         }
-    }
+    };
+    let tests = Tests {
+        false_tests: fake.iter().map(|id| false_test(id)).collect(),
+        ..said.tests(required)
+    };
     Err(failed_tests(
         RED,
         "required tests did not fail in their test bodies",
         reasons.len(),
-        said.tests(required),
+        tests,
     ))
 }
 
@@ -1387,6 +1422,10 @@ mod tests {
     use crate::junit::CaseStatus::{Error, Failed, Passed, Skipped};
     use crate::model::{Acceptance, CardSpec};
 
+    fn turn() -> Turn {
+        crate::uxview::Shared::default().check("C00001", 3)
+    }
+
     fn criterion(min: i64) -> DoneCriterion {
         DoneCriterion {
             runner: PYTEST.into(),
@@ -1571,6 +1610,34 @@ mod tests {
                 RED
             ));
         }
+    }
+
+    #[test]
+    fn a_refusal_counts_as_fake_only_the_tests_that_pass_without_the_earlier_builds() {
+        let cs = [criterion(2)];
+        let required = ["test_old".into(), "test_new".into()];
+        let fakes = |new, undone: Checked<Option<CaseStatus>>| {
+            let runs = [sample(&[("test_old", Passed), ("test_new", new)])];
+            let undone = undone.map(|old| old.map(|old| vec![sample(&[("test_old", old)])]));
+            let Err(Stop::Report(report)) = check_red(&cs, &runs, &required, || undone) else {
+                panic!("not refused")
+            };
+            assert!(matches!(report.result, CheckResult::Fail(_)));
+            report.tests.false_tests.len()
+        };
+        // Another test does not get as far as its body, or nothing is left to build.
+        for new in [Error, Skipped] {
+            assert_eq!(fakes(new, Ok(None)), 1, "no build came before");
+            assert_eq!(
+                fakes(new, Ok(Some(Failed))),
+                0,
+                "an earlier build delivered it"
+            );
+            assert_eq!(fakes(new, Ok(Some(Passed))), 1);
+            assert_eq!(fakes(new, Err(infra(RED))), 0, "nobody knows");
+        }
+        assert_eq!(fakes(Passed, Ok(Some(Failed))), 0);
+        assert_eq!(fakes(Failed, Ok(Some(Error))), 0, "it did not run there");
     }
 
     fn dependent(id: &str, path: &str, test: &str, state: CardState) -> Card {
@@ -2092,7 +2159,7 @@ mod tests {
             required_test_ids: &ids,
             proofs: None,
         };
-        let report = run(local, &job, None, &[], &Default::default());
+        let report = run(local, &job, None, &[], &Default::default(), &turn());
         match report.result {
             CheckResult::Pass => None,
             CheckResult::Fail(why) => {
@@ -2144,7 +2211,7 @@ mod tests {
                 proofs: None,
             };
             let baselines = super::super::baseline::Baselines::default();
-            let report = run(&local, &job, Some(&criterion(1)), &[], &baselines);
+            let report = run(&local, &job, Some(&criterion(1)), &[], &baselines, &turn());
             assert_eq!(report.result == CheckResult::Pass, !broken);
             let known = baselines.run(&after, 0, || Err("not measured"));
             assert_eq!(known.is_ok(), !broken);
@@ -2344,7 +2411,7 @@ mod tests {
                 required_test_ids: &[],
                 proofs: None,
             };
-            let result = run(local, &job, None, &[], &Default::default()).result;
+            let result = run(local, &job, None, &[], &Default::default(), &turn()).result;
             (result, std::fs::read(&runs).map_or(0, |r| r.len()))
         };
         let fails = |why: &str| CheckResult::Fail(why.into());
@@ -2452,7 +2519,14 @@ mod tests {
                 required_test_ids: &ids,
                 proofs: None,
             };
-            run(&local, &job, Some(&criterion(1)), &[], &Default::default())
+            run(
+                &local,
+                &job,
+                Some(&criterion(1)),
+                &[],
+                &Default::default(),
+                &turn(),
+            )
         };
         let missing_fix = check(&snapshot("a", "a - b"));
         assert_eq!(missing_fix.stage, ACCEPTANCE);

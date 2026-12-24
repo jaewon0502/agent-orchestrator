@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use orch_store::routes::Unavailable;
 use orch_store::{Connection, StoreError};
 
-use super::engine::{Error, Result};
+use super::engine::{Error, Result, stopped};
 use super::live;
 use crate::admission::{GIB, Mode};
 use crate::events;
@@ -62,6 +62,8 @@ pub(super) struct Config {
     pub mode: Mode,
     /// `[memory] max_workers`: the person's number, `None` for `"auto"` (§7.4).
     pub max_workers: Option<u32>,
+    /// `hosts.toml` `[hosts.mac] enabled`: whether this Mac takes new workers.
+    pub mac_enabled: bool,
     /// Bytes that the places inside this Mac may take together (§17.4).
     pub vm_size: i64,
     pub quota: QuotaPolicy,
@@ -178,14 +180,6 @@ fn applied(conn: &Connection, role: &str, recent: &Recent) -> Option<Config> {
     let (checked, applied_at) = recent.latest(conn)?;
     let snapshot = checked.snapshot(applied_at)?;
     let config = checked.control()?;
-    // hosts.toml `[hosts.mac] enabled = false` closes Mac admission.
-    if config
-        .hosts
-        .values()
-        .any(|h| h.kind == HostKind::Mac && !h.enabled)
-    {
-        return None;
-    }
     let configured = config.offerings();
     // The policy parser takes an alias as the reference does, a final line break too, but
     // an offering id holding one is no event subject: the failure handling of its run could
@@ -211,6 +205,10 @@ fn applied(conn: &Connection, role: &str, recent: &Recent) -> Option<Config> {
             MemoryMode::Normal => Mode::Normal,
         },
         max_workers: config.policy.memory.max_workers,
+        mac_enabled: config
+            .hosts
+            .values()
+            .all(|h| h.kind != HostKind::Mac || h.enabled),
         vm_size: vm_size(&config.hosts),
         quota: config.policy.quota.clone(),
         snapshot,
@@ -250,6 +248,71 @@ pub(crate) fn unavailable(
     Ok(off)
 }
 
+/// `None` while an applied route that is on has some of its limit left for new work. Else when
+/// the first of them has again, if a CLI told that.
+pub(crate) fn limits_reached(
+    conn: &Connection,
+    now: f64,
+) -> std::result::Result<Option<Option<f64>>, StoreError> {
+    let Ok(config) = routes(conn, "build") else {
+        return Ok(None);
+    };
+    let stops = orch_store::read::active_stops(conn)?;
+    let on = |o: &Offering, off: &Unavailable| {
+        !off.disabled.contains(&o.id)
+            && !stopped(&stops, "offering", &o.id)
+            && !stopped(&stops, "vendor", &o.model_vendor)
+    };
+    let left = |at: f64| -> std::result::Result<Vec<Offering>, StoreError> {
+        let off = unavailable(conn, at)?;
+        let mut routes = config.all.clone();
+        routes.retain(|o| {
+            on(o, &off)
+                && (off.credits.contains(&o.limit_owner) || !off.used_up(&o.limit_owner, &o.model))
+        });
+        keep_shares(conn, None, &mut routes, &config.quota, &off, at)?;
+        Ok(routes)
+    };
+    let off = unavailable(conn, now)?;
+    if !config.all.iter().any(|o| on(o, &off)) || !left(now)?.is_empty() {
+        return Ok(None);
+    }
+    let mut resets = "SELECT exhausted_until AS at FROM limit_state WHERE at > ?1".to_owned();
+    if orch_store::user_version(conn)? >= 4 {
+        resets += " UNION SELECT resets_at AS at FROM quota_observations WHERE at > ?1";
+    }
+    let mut resets = conn.prepare(&format!("{resets} ORDER BY at"))?;
+    let resets = resets.query_map([now], |r| r.get(0))?;
+    for at in resets.collect::<std::result::Result<Vec<f64>, _>>()? {
+        if !left(at)?.is_empty() {
+            let known = !orch_store::routes::guessed(conn, at)?;
+            return Ok(Some(known.then_some(at)));
+        }
+    }
+    Ok(Some(None))
+}
+
+/// The CLIs of the applied routes that go on with bought credits past their plan (§12), and
+/// since when.
+pub(crate) fn on_credits(
+    conn: &Connection,
+    now: f64,
+) -> std::result::Result<Vec<(String, f64)>, StoreError> {
+    let off = unavailable(conn, now)?;
+    let mut found = Vec::new();
+    if off.credits.is_empty() {
+        return Ok(found);
+    }
+    for o in active_offerings(conn).unwrap_or_default().into_values() {
+        if off.on_credits(&o.limit_owner, &o.model)
+            && let Some(since) = orch_store::routes::credits_since(conn, &o.limit_owner)?
+        {
+            found.push((o.harness, since));
+        }
+    }
+    Ok(found)
+}
+
 /// Leave the workers whose account may take new work, by what was last seen of its limits
 /// (§17.6): one that has reached the person's own share gets none, nor one with a tenth left,
 /// so that judges and merges can go on. The rest come in the order in which the person wants
@@ -257,14 +320,15 @@ pub(crate) fn unavailable(
 /// person set for `goal` alone (§25.2 `l`) goes before the one of the settings.
 pub(super) fn keep_shares(
     conn: &Connection,
-    goal: &str,
+    goal: Option<&str>,
     workers: &mut Vec<Offering>,
     policy: &QuotaPolicy,
     off: &Unavailable,
     now: f64,
 ) -> std::result::Result<(), StoreError> {
     let accounts = live::accounts_of(workers);
-    let kept = share_of(conn, goal)?.unwrap_or(policy.human_reserve_pct);
+    let own = goal.map(|g| share_of(conn, g)).transpose()?.flatten();
+    let kept = own.unwrap_or(policy.human_reserve_pct);
     let kept = u8::try_from(kept).unwrap_or(100);
     let kept = kept.max(if policy.reserve_at_90pct { 10 } else { 0 });
     if kept > 0 {
@@ -480,7 +544,7 @@ r2_image = 'checks:1'
             let mut workers = listed.to_vec();
             keep_shares(
                 &db,
-                "G1",
+                None,
                 &mut workers,
                 &policy,
                 &Unavailable::default(),
@@ -542,14 +606,14 @@ r2_image = 'checks:1'
     fn latest_snapshot_must_be_intact_and_consistent_with_active_rows() {
         let db = fixture();
         snapshot(&db, &routes_toml(), "", "");
-        assert!(routes(&db, "test").is_ok());
+        assert!(routes(&db, "test").unwrap().mac_enabled);
         snapshot(
             &db,
             &routes_toml(),
             "[hosts.mac]\nkind = \"mac\"\nenabled = false",
             "",
         );
-        assert!(routes(&db, "test").is_err());
+        assert!(!routes(&db, "test").unwrap().mac_enabled);
         snapshot(&db, &routes_toml(), "", "");
         db.execute("UPDATE policy_snapshots SET hash = 'bad' WHERE id = 3", [])
             .unwrap();

@@ -58,7 +58,7 @@ use crate::phase0::session::{self, LaunchMode, SessionError};
 use crate::router::{Offering, same_model};
 use crate::stacks::{Stack, Tools};
 use crate::state::StatePaths;
-use crate::uxview::EngineFacts;
+use crate::uxview::{EngineFacts, StepRun};
 
 /// Card files the engine refuses before a person is asked (§25.4).
 const PLAN_ROUNDS: u32 = 3;
@@ -173,6 +173,7 @@ struct Task {
     offering: Offering,
     cancel: Arc<AtomicBool>,
     started: Instant,
+    began_at: f64,
     /// The newest event when the call started.
     since: i64,
     thread: JoinHandle<Reply>,
@@ -243,6 +244,19 @@ impl Planning {
     pub(super) fn connect(&mut self, planner: Box<dyn Planner>) {
         self.planner = Some(planner);
         self.connected = true;
+    }
+
+    /// The steps before a launch that go on now. A repair is planned after it.
+    pub(super) fn steps(&self) -> Vec<StepRun> {
+        let call = self.task.as_ref().filter(|t| t.step != Step::Fix);
+        let call = call.map(|t| StepRun {
+            goal_id: t.goal_id.clone(),
+            stage: t.step.as_str(),
+            model: Some(t.offering.model.clone()),
+            started_at: t.began_at,
+        });
+        let prepared = self.preparation.as_ref().map(Preparation::step);
+        call.into_iter().chain(prepared).collect()
     }
 
     pub(super) fn busy(&self) -> bool {
@@ -649,6 +663,7 @@ impl Planning {
             offering,
             cancel,
             started: Instant::now(),
+            began_at: now,
             since,
             thread,
         });
@@ -939,11 +954,16 @@ fn spent(
     elapsed: f64,
     now: f64,
 ) -> Result<()> {
+    if let Some(limit) = usage.and_then(|used| used.past_limit.as_deref()) {
+        let all = applied::routes(conn, "plan").map_or_else(|_| Vec::new(), |c| c.all);
+        super::worker_failure::note_credits(conn, *limit, offering, all.iter(), now)?;
+    }
     if let Some(usage) = usage.and_then(Usage::ledger) {
+        let paid = orch_store::routes::spends_credits(conn, &offering.id, now)?;
         let row = work::LedgerRow {
             attempt_id: None,
             offering_id: &offering.id,
-            usage,
+            usage: super::end_mark::priced(usage, paid),
             duration_s: Some(elapsed),
         };
         orch_store::write(conn, |tx| {

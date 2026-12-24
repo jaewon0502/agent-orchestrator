@@ -151,15 +151,13 @@ fn a_limit_is_shown_as_it_was_reported_or_as_unknown() {
 #[test]
 fn a_row_without_a_key_is_not_called_a_decision() {
     let mut data = scenario("home_running");
-    // Only rows that no page can answer: a package request, for which this screen sends
-    // nothing, and a hold that offers no action at all.
+    // Only rows that no page can answer: a package request and a hold that offer no action.
     let rows = data["snapshot"]["todo"]["decide_now"]
         .as_array_mut()
         .unwrap();
     rows.retain(|row| row["kind"] == "package_request" || row["target"]["id"] == "C00014");
     assert_eq!(rows.len(), 2);
-    let hold = rows.iter_mut().find(|row| row["kind"] == "unhold").unwrap();
-    hold["actions"] = json!([]);
+    rows.iter_mut().for_each(|row| row["actions"] = json!([]));
     let mut r = Rig::start(&data, 0.0, OPERATE);
     r.enter();
     let snapshot = r.mock.lock().unwrap().state().clone();

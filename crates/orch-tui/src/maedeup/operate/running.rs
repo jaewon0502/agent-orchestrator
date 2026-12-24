@@ -6,23 +6,26 @@
 use super::{
     P, T,
     draw::{block, label, labelled, one_way},
+    events::{self, Part},
     evidence,
+    finish::choice as numbered,
+    over::Page,
     page::{Focus, Lines, Look, Module, NEWS, Request, Step, View},
     peek,
 };
 use crate::{
     link::{Diagnosis, FeedbackState},
     maedeup::{
-        mapping::{model_name, notice, plain, skipped, stall},
+        mapping::{ecosystem_label, left, model_name, notice, plain, skipped, stall, word},
         theme::*,
     },
 };
 use orch_contract::{
-    ActionKind, ActionResult, ActionSpec, ActivityVerb, AttemptMode, CardRow, CardState, CauseAsk,
-    CauseAskState, DisplayText, EngineState, Expect, FailureDiagnosis, HoldBrief, HoldKind,
-    LeaseState, Locale, MessageKey, MessageRef, Milestone, Outcome, PlainMessageRef, PremiseReport,
-    PromoteStep, ProofBundle, ProofFailedRef, RouteOption, RunMode, Scalar, Snapshot, TextOrigin,
-    TodoItem, TodoKind, Urgency, ids::Kind,
+    ActionKind, ActionResult, ActionSpec, ActivityVerb, ApprovalMode, AttemptMode, CardRow,
+    CardSize, CardState, CauseAsk, CauseAskState, ChoiceOption, DisplayText, EngineState, Expect,
+    FailureDiagnosis, HoldBrief, HoldKind, LeaseState, Locale, MessageKey, MessageRef, Milestone,
+    Outcome, PlainMessageRef, PremiseReport, PromoteStep, ProofBundle, ProofFailedRef, RouteOption,
+    RunMode, Scalar, SizeRaise, Snapshot, TextOrigin, TodoItem, TodoKind, Urgency, ids::Kind,
 };
 use ratatui::{crossterm::event::KeyCode, style::Color, text::Line};
 use serde_json::{Value, json};
@@ -34,6 +37,8 @@ const HINT: &str = "hint";
 const FEEDBACK: &str = "feedback";
 /// The page of the M1 proof. Row ids have a colon, so none is equal to it.
 const PREVIEW: &str = "m1_preview";
+/// What a person does with the goal itself (§24.3).
+const MENU: &str = "goal_menu";
 
 pub(super) static PAGE: Module = Module {
     claims: |v| {
@@ -52,6 +57,7 @@ pub(super) static PAGE: Module = Module {
     rows: |v| match (evidence::opened(v), open_hold(v)) {
         (Some(page), _) => evidence::rows(v, page),
         (_, Some(row)) => report(v).map_or(0, |d| answers(v, row, d).len()),
+        _ if v.open == Some(MENU) => 0,
         _ if open_proof(v).is_some() => bundle(v).map_or(0, |b| b.artifacts.len()),
         _ => entries(v).count(),
     },
@@ -74,6 +80,7 @@ pub(super) static PAGE: Module = Module {
     keys: |v| match (evidence::opened(v), open_hold(v)) {
         (Some(page), _) => evidence::keys(page),
         (_, Some(_)) => T::KeysHold,
+        _ if v.open == Some(MENU) => T::KeysPick,
         _ if open_proof(v).is_some() => T::KeysProof,
         _ => T::KeysRunning,
     },
@@ -276,7 +283,7 @@ fn content(v: &View) -> Value {
         "found": found,
         "proof": v.json(),
         "failed": v.failed,
-        NEWS: [json!(asks), json!(answer)],
+        NEWS: [json!(asks), json!(answer), json!(v.goal.approval_mode)],
     })
 }
 
@@ -309,20 +316,29 @@ fn untargeted_stop(s: &Snapshot) -> Option<P> {
     Some(resume(scope, Some(id.clone())))
 }
 
-/// The one value that a row's action leaves for the parameter `name`.
-fn only<'a>(item: &'a TodoItem, action: ActionKind, name: &str) -> Option<&'a str> {
-    let spec = item.actions.iter().find(|a| a.action == Some(action))?;
+/// The one choice that a row's action leaves for the parameter `name`.
+fn only<'a>(spec: &'a ActionSpec, name: &str) -> Option<&'a ChoiceOption> {
     let param = spec.params.iter().find(|p| p.name == name)?;
     match param.choices.as_slice() {
-        [choice] => Some(&choice.value),
+        [choice] => Some(choice),
         _ => None,
     }
 }
 
+/// What a row's action does, in words. Yes and no to a package are one action with one name, and
+/// only their choice tells them apart.
+pub(super) fn act_name(l: Locale, spec: &ActionSpec) -> String {
+    let choice = (spec.action == Some(ActionKind::PackageDecide))
+        .then(|| only(spec, "decision"))
+        .flatten();
+    label(l, choice.map_or(&spec.label, |choice| &choice.label))
+}
+
 /// The request behind a row's action, from typed fields alone. `None` for an action that this
 /// page does not run.
-fn row_params(s: &Snapshot, item: &TodoItem, action: ActionKind) -> Option<P> {
-    Some(match (item.kind, action) {
+fn row_params(s: &Snapshot, item: &TodoItem, spec: &ActionSpec) -> Option<P> {
+    let value = |name| Some(only(spec, name)?.value.clone());
+    Some(match (item.kind, spec.action?) {
         (_, ActionKind::TodoDismiss) if item.urgency == Urgency::Fyi => P::TodoDismiss {
             item_id: item.item_id.clone(),
         },
@@ -346,14 +362,14 @@ fn row_params(s: &Snapshot, item: &TodoItem, action: ActionKind) -> Option<P> {
             }
         }
         (_, ActionKind::CredConnect) => P::CredConnect {
-            harness: only(item, action, "harness")?.to_owned(),
+            harness: value("harness")?,
         },
         (_, ActionKind::CliRecheck) => P::CliRecheck {
-            harness: only(item, action, "harness")?.to_owned(),
+            harness: value("harness")?,
         },
         (TodoKind::DaemonMissing, ActionKind::SettingsPromote) => {
             let step = PromoteStep::Daemon;
-            (only(item, action, "step")? == step.as_str()).then_some(P::SettingsPromote { step })?
+            (value("step")? == step.as_str()).then_some(P::SettingsPromote { step })?
         }
         (TodoKind::OneWayReview | TodoKind::Unhold, ActionKind::OneWayApprove) => {
             P::OneWayApprove {
@@ -371,6 +387,16 @@ fn row_params(s: &Snapshot, item: &TodoItem, action: ActionKind) -> Option<P> {
                 .card_id
                 .clone(),
         },
+        (TodoKind::Unhold, ActionKind::HoldRetryGroup) => P::HoldRetryGroup {
+            card_ids: item.covers.clone()?,
+        },
+        (TodoKind::OfferingOff, ActionKind::OfferingEnable) => P::OfferingEnable {
+            offering_id: item.route_off.as_ref()?.offering_id.clone(),
+        },
+        (TodoKind::PackageRequest, ActionKind::PackageDecide) => P::PackageDecide {
+            request_id: item.package.as_ref()?.request_id.clone(),
+            decision: value("decision")?,
+        },
         _ => return None,
     })
 }
@@ -384,10 +410,10 @@ pub(super) fn row_step(s: &Snapshot, row: &TodoItem, key: &str) -> Option<Step> 
     if let Some(text) = command(spec) {
         return Some(Step::Copy(text.into()));
     }
-    let params = row_params(s, row, spec.action?)?;
+    let params = row_params(s, row, spec)?;
     Some(Step::Send(match params {
-        // It looks at the CLI, whatever has become of the row (§27.5).
-        P::CliRecheck { .. } => Box::new(Request::alone(params)),
+        // These are about the CLI or the route, whatever has become of the row (§27.5).
+        P::CliRecheck { .. } | P::OfferingEnable { .. } => Box::new(Request::alone(params)),
         _ => on_row(row, params),
     }))
 }
@@ -417,7 +443,7 @@ fn runs_row(v: &View, item: &TodoItem, spec: &ActionSpec) -> bool {
         return false;
     }
     match spec.action {
-        Some(action) => row_params(v.snapshot, item, action).is_some(),
+        Some(_) => row_params(v.snapshot, item, spec).is_some(),
         None => row_page(v, item, spec).is_some() || command(spec).is_some(),
     }
 }
@@ -427,14 +453,14 @@ fn runs_row(v: &View, item: &TodoItem, spec: &ActionSpec) -> bool {
 fn decidable(s: &Snapshot, item: &TodoItem) -> bool {
     let mut specs = item.actions.iter().filter(|spec| sole_key(item, spec));
     specs.any(|spec| match spec.action {
-        Some(action) => row_params(s, item, action).is_some(),
+        Some(_) => row_params(s, item, spec).is_some(),
         None => spec.query.as_deref() == Some("diagnosis") && diagnosable(s, item),
     })
 }
 
 /// Keys of the list that mean the same whichever row is selected (§26.11).
 fn page_key(key: &str) -> bool {
-    matches!(key, "p" | "f" | "q" | "!")
+    matches!(key, "p" | "f" | "g" | "e" | "q" | "!")
 }
 
 /// Two actions on one key of a row name no single action, so that key does nothing. A key of
@@ -464,21 +490,25 @@ struct Answer<'a> {
     action: ActionKind,
     /// The route a retry takes.
     route: Option<&'a RouteOption>,
-    /// `None` for the hint, which is typed first.
+    /// `None` for the hint and the card, which are written first.
     params: Option<P>,
 }
 
 /// The answers to a hold in the engine's order, one row each. The engine puts two actions on
-/// `3` and on `4`, and `2` has one answer for each route. Editing a card needs its current
-/// file, which no query returns, so it is none.
+/// `3` and on `4`, and `2` has one answer for each route. The editor opens with `v` here as on
+/// the pages before the start, which leaves `3` to skipping the card.
 fn answers<'a>(v: &View, row: &TodoItem, d: &'a FailureDiagnosis) -> Vec<Answer<'a>> {
     let mut all = Vec::new();
     for spec in &d.actions {
         let Some(action) = spec.action else { continue };
         let card_id = d.card_id.clone();
+        let key = match action {
+            ActionKind::HoldEditCard => "v",
+            _ => &spec.key,
+        };
         let mut add = |route, params| {
             all.push(Answer {
-                key: &spec.key,
+                key,
                 action,
                 route,
                 params,
@@ -490,7 +520,7 @@ fn answers<'a>(v: &View, row: &TodoItem, d: &'a FailureDiagnosis) -> Vec<Answer<
                     add(None, Some(params));
                 }
             }
-            ActionKind::HoldRetryHint => add(None, None),
+            ActionKind::HoldRetryHint | ActionKind::HoldEditCard => add(None, None),
             ActionKind::HoldRetryRoute => {
                 for route in routes(d, spec) {
                     let params = P::HoldRetryRoute {
@@ -552,7 +582,11 @@ pub(super) fn anywhere(s: &Snapshot, params: P) -> Box<Request> {
         _ => return Box::new(Request::alone(params)),
     };
     let mut rows = s.todo.decide_now.iter().chain(&s.todo.fyi);
-    let row = rows.find(|row| row.target.is_none() && only(row, action, name) == Some(value));
+    let row = rows.find(|row| {
+        let mut specs = row.actions.iter().filter(|a| a.action == Some(action));
+        let offered = specs.next().and_then(|spec| only(spec, name));
+        row.target.is_none() && offered.is_some_and(|choice| choice.value == value)
+    });
     match row {
         Some(row) => on_row(row, params),
         None => Box::new(Request::alone(params)),
@@ -597,12 +631,15 @@ fn by_row(v: &View, code: KeyCode) -> bool {
         let opens = matches!(code, KeyCode::Enter | KeyCode::Char('o'));
         return opens && (PAGE.rows)(v) > 0;
     }
-    !matches!(code, KeyCode::Char('p' | 'f'))
+    v.open != Some(MENU) && !matches!(code, KeyCode::Char('p' | 'f' | 'g' | 'e'))
 }
 
 fn key(v: &View, code: KeyCode) -> Step {
     if let Some(page) = evidence::opened(v) {
         return evidence::key(v, page, code);
+    }
+    if v.open == Some(MENU) {
+        return menu_key(v, code);
     }
     let Some(row) = open_hold(v) else {
         let Some(proof) = open_proof(v) else {
@@ -641,6 +678,60 @@ fn key(v: &View, code: KeyCode) -> Step {
     hold_key(v, row, d, code)
 }
 
+/// What happened to this goal.
+fn log_of_goal(v: &View) -> Step {
+    Step::Over(Page::Events(Part {
+        goal: Some(v.goal.goal_id.clone()),
+        before: Vec::new(),
+    }))
+}
+
+/// The other approval mode of the goal.
+fn other_mode(v: &View) -> ApprovalMode {
+    match v.goal.approval_mode {
+        ApprovalMode::Auto => ApprovalMode::ReviewImportant,
+        _ => ApprovalMode::Auto,
+    }
+}
+
+/// The engine asks for its own confirmation of a mode and of giving a goal up (§27.5).
+fn menu_key(v: &View, code: KeyCode) -> Step {
+    let goal_id = v.goal.goal_id.clone();
+    let params = match code {
+        KeyCode::Char('1') => P::GoalSetApprovalMode {
+            goal_id,
+            mode: other_mode(v),
+        },
+        KeyCode::Char('2') => return log_of_goal(v),
+        KeyCode::Char('3') => P::GoalCancel { goal_id },
+        // These mean the same wherever they are pressed on the page (§26.11).
+        KeyCode::Char('p' | 'f' | 'e') => return list_key(v, code),
+        _ => return Step::Nothing,
+    };
+    Step::Send(Box::new(Request::about(&v.goal.goal_id, params)))
+}
+
+fn draw_menu(v: &View, out: &mut Lines) {
+    let l = v.locale;
+    out.push(Line::from(span(T::MenuTitle.text(l), GOLD)));
+    let (mode, asks) = match other_mode(v) {
+        ApprovalMode::Auto => (T::MenuAuto, T::MenuAutoWhat),
+        _ => (T::MenuReview, T::MenuReviewWhat),
+    };
+    let cancel = word(l, MessageKey::ActionGoalCancelLabel);
+    let events = word(l, MessageKey::ViewEvents);
+    for (n, (name, what)) in [
+        (mode.text(l), asks),
+        (&events, T::MenuEventsWhat),
+        (&cancel, T::MenuCancelWhat),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        numbered(l, n, name, what, out);
+    }
+}
+
 fn list_key(v: &View, code: KeyCode) -> Step {
     // `p` is always pause and resume, whichever row is selected (§26.11).
     if code == KeyCode::Char('p') {
@@ -654,6 +745,11 @@ fn list_key(v: &View, code: KeyCode) -> Step {
             // It names the goal alone: a card that moves on must not take the text away.
             pinned: false,
         };
+    }
+    match code {
+        KeyCode::Char('g') => return Step::Open(MENU.into()),
+        KeyCode::Char('e') => return log_of_goal(v),
+        _ => {}
     }
     let Some(name) = key_name(code) else {
         return Step::Nothing;
@@ -683,13 +779,17 @@ fn list_key(v: &View, code: KeyCode) -> Step {
     if let Some(text) = command(spec) {
         return Step::Copy(text.into());
     }
-    match spec.action.and_then(|a| row_params(v.snapshot, row, a)) {
+    match row_params(v.snapshot, row, spec) {
         Some(params) => Step::Send(on_row(row, params)),
         None => Step::Tell(T::Unsupported),
     }
 }
 
 fn hold_key(v: &View, row: &TodoItem, d: &FailureDiagnosis, code: KeyCode) -> Step {
+    if code == KeyCode::Char('r') {
+        let last = d.attempts.last();
+        return last.map_or(Step::Nothing, |a| Step::Over(events::log_of(&a.attempt_id)));
+    }
     let mut all = answers(v, row, d);
     let chosen = if code == KeyCode::Enter {
         if v.row >= all.len() {
@@ -700,10 +800,11 @@ fn hold_key(v: &View, row: &TodoItem, d: &FailureDiagnosis, code: KeyCode) -> St
         let Some(name) = key_name(code) else {
             return Step::Nothing;
         };
-        if !d.actions.iter().any(|a| a.key == name) {
+        all.retain(|a| a.key == name);
+        let other = |a: &ActionSpec| a.key == name && a.action != Some(ActionKind::HoldEditCard);
+        if all.is_empty() && !d.actions.iter().any(other) {
             return Step::Nothing;
         }
-        all.retain(|a| a.key == name);
         match all.len() {
             0 => return Step::Tell(T::Unsupported),
             1 => all.swap_remove(0),
@@ -711,6 +812,7 @@ fn hold_key(v: &View, row: &TodoItem, d: &FailureDiagnosis, code: KeyCode) -> St
         }
     };
     match chosen.params {
+        None if chosen.action == ActionKind::HoldEditCard => Step::EditCard(d.card_id.clone()),
         None => match suggested(v.locale, d) {
             Some(text) => Step::Edit {
                 id: HINT.into(),
@@ -733,6 +835,30 @@ fn hold_key(v: &View, row: &TodoItem, d: &FailureDiagnosis, code: KeyCode) -> St
     }
 }
 
+/// The held card on the page, if the engine takes another specification for it.
+pub(super) fn held_card<'a>(v: &View<'a>) -> Option<&'a String> {
+    open_hold(v)?;
+    let d = report(v)?;
+    let mut actions = d.actions.iter();
+    actions
+        .any(|a| a.action == Some(ActionKind::HoldEditCard))
+        .then_some(&d.card_id)
+}
+
+pub(super) fn replace_card(
+    v: &View,
+    card_json: String,
+    base_hash: Option<String>,
+) -> Option<Request> {
+    let card_id = held_card(v)?.clone();
+    let params = P::HoldEditCard {
+        card_id,
+        card_json,
+        base_hash,
+    };
+    Some(*on_hold(open_hold(v)?, params))
+}
+
 /// The hint an AI suggested for this hold, marked as such, for the person to change (§25.5).
 fn suggested(l: Locale, d: &FailureDiagnosis) -> Option<String> {
     let explain = d.cause_ask.as_ref()?.explain.as_ref()?;
@@ -746,10 +872,10 @@ fn accepts_replan(s: &Snapshot, row: &TodoItem) -> Option<P> {
         .actions
         .iter()
         .filter(|a| a.action == Some(ActionKind::HoldAcceptReplan));
-    let (Some(_), None) = (offers.next(), offers.next()) else {
+    let (Some(offer), None) = (offers.next(), offers.next()) else {
         return None;
     };
-    row_params(s, row, ActionKind::HoldAcceptReplan)
+    row_params(s, row, offer)
 }
 
 fn write(v: &View, id: &str, text: String) -> Result<Request, T> {
@@ -811,8 +937,8 @@ pub(super) fn pause(s: &Snapshot) -> Step {
     }
 }
 
-fn choice(l: Locale, key: &str, spec: &PlainMessageRef, runs: bool) -> Line<'static> {
-    let mut text = format!("  {}  {}", plain(key), label(l, spec));
+fn choice(l: Locale, key: &str, name: &str, runs: bool) -> Line<'static> {
+    let mut text = format!("  {}  {name}", plain(key));
     if !runs {
         text.push_str(" · ");
         text.push_str(T::Unsupported.text(l));
@@ -851,6 +977,10 @@ fn draw(v: &View, out: &mut Lines) -> Focus {
     if let Some(page) = evidence::opened(v) {
         return evidence::draw(v, page, out);
     }
+    if v.open == Some(MENU) {
+        draw_menu(v, out);
+        return None;
+    }
     let Some(row) = open_hold(v) else {
         let Some(proof) = open_proof(v) else {
             return draw_list(v, out);
@@ -888,9 +1018,10 @@ fn heading(v: &View, row: &TodoItem) -> String {
     let mut text = notice(v.locale, &row.title);
     if row.kind == TodoKind::ResumeScope
         && row.repo_changes.is_none()
+        && let Some(spec) = (row.actions.iter()).find(|a| a.action == Some(ActionKind::Resume))
         && let Some(P::Resume {
             target: Some(id), ..
-        }) = row_params(v.snapshot, row, ActionKind::Resume)
+        }) = row_params(v.snapshot, row, spec)
     {
         text.push_str(&format!(" · {}", plain(&id)));
     }
@@ -914,6 +1045,12 @@ fn draw_list(v: &View, out: &mut Lines) -> Focus {
             ),
             if m.held > 0 { GOLD } else { TEXT },
         )));
+    }
+    let stage = v.goal.stage.as_ref().map(|stage| notice(l, stage));
+    let left = v.goal.eta.as_ref().and_then(|eta| left(l, eta));
+    let now: Vec<String> = stage.into_iter().chain(left).collect();
+    if !now.is_empty() {
+        out.push(Line::from(span(now.join(" · "), CODEX)));
     }
     // The engine already went on by itself (§26.6): this only says so.
     if let Some(banner) = s
@@ -964,13 +1101,7 @@ fn draw_list(v: &View, out: &mut Lines) -> Focus {
         if !picked {
             continue;
         }
-        let enter = |key| {
-            let label = PlainMessageRef {
-                key,
-                args: Default::default(),
-            };
-            choice(l, "enter", &label, true)
-        };
+        let enter = |key| choice(l, "enter", &word(l, key), true);
         match entry {
             Entry::Recovery(_) => out.push(enter(MessageKey::ActionRecoveryResumeLabel)),
             Entry::Preview => out.push(enter(MessageKey::ViewProof)),
@@ -986,6 +1117,8 @@ fn draw_list(v: &View, out: &mut Lines) -> Focus {
                     out.push(Line::from(span(format!("  {text}"), GOLD)));
                 }
                 if let Some(package) = &row.package {
+                    let from = ecosystem_label(l, package.ecosystem);
+                    out.push(Line::from(span(format!("  {from}"), TEXT)));
                     block(l, &package.reason, out);
                 }
                 if let Some(report) = &row.premise_report {
@@ -997,7 +1130,7 @@ fn draw_list(v: &View, out: &mut Lines) -> Focus {
                 for spec in &row.actions {
                     // Beside a choice it would promise that choice and do something else.
                     let key = if page_key(&spec.key) { " " } else { &spec.key };
-                    out.push(choice(l, key, &spec.label, runs_row(v, row, spec)));
+                    out.push(choice(l, key, &act_name(l, spec), runs_row(v, row, spec)));
                 }
             }
         }
@@ -1092,6 +1225,9 @@ fn cards(v: &View, out: &mut Lines) -> Focus {
         } else if card.state == CardState::Running {
             text.push_str(&format!(" · {}", T::NotGiven.text(l)));
         }
+        if let Some(left) = card.eta.as_ref().and_then(|eta| left(l, eta)) {
+            text.push_str(&format!(" · {left}"));
+        }
         let asks = rows(s, &v.goal.goal_id).filter(|row| concerns(row, card));
         let (next, color) = asks.fold((T::NoAsk, TEXT), |next, row| {
             if decidable(s, row) {
@@ -1114,6 +1250,9 @@ fn cards(v: &View, out: &mut Lines) -> Focus {
         {
             block(l, reason, out);
         }
+        if let Some(raise) = &card.size_raised {
+            out.push(Line::from(span(format!("    {}", raised(l, raise)), TEXT)));
+        }
         if picked {
             let enter = format!("    Enter  {}", T::CardPeek.text(l));
             out.push(Line::from(span(enter, TEXT)));
@@ -1121,6 +1260,22 @@ fn cards(v: &View, out: &mut Lines) -> Focus {
         }
     }
     focus
+}
+
+/// Why a card is checked and judged as a larger one than it was planned (§8.3).
+fn raised(l: Locale, raise: &SizeRaise) -> String {
+    let [from, to] = [raise.from, raise.to].map(|size| match size {
+        CardSize::Trivial => T::SizeTrivial.text(l),
+        CardSize::Small => T::SizeSmall.text(l),
+        CardSize::Standard => T::SizeStandard.text(l),
+        CardSize::Large => T::SizeLarge.text(l),
+        _ => size.as_str(),
+    });
+    let mut text = T::SizeRaised.fill(l, &[("from", from), ("to", to)]);
+    for why in &raise.reasons {
+        text.push_str(&format!(" · {}", notice(l, why)));
+    }
+    text
 }
 
 fn concerns(row: &TodoItem, card: &CardRow) -> bool {
@@ -1288,13 +1443,9 @@ fn draw_proof(v: &View, proof: &Proof, out: &mut Lines) -> Focus {
         }
         let text = format!("  {}", command(spec).unwrap_or_default());
         out.push(Line::from(span(text, WHITE)));
-        out.push(choice(l, &spec.key, &spec.label, true));
+        out.push(choice(l, &spec.key, &label(l, &spec.label), true));
     }
-    let changes = PlainMessageRef {
-        key: MessageKey::ViewDiff,
-        args: Default::default(),
-    };
-    out.push(choice(l, "d", &changes, true));
+    out.push(choice(l, "d", &word(l, MessageKey::ViewDiff), true));
     focus
 }
 
@@ -1383,7 +1534,7 @@ fn draw_hold(v: &View, row: &TodoItem, d: &FailureDiagnosis, out: &mut Lines) ->
         }
         if !runs {
             let key = shown_key(d, &all, &spec.key, false);
-            out.push(choice(l, key, &spec.label, false));
+            out.push(choice(l, key, &label(l, &spec.label), false));
         }
     }
     if let Some(ActionResult::WorkspacePath {

@@ -29,7 +29,7 @@ fn both_groups_share_one_numbering_with_the_newest_word_first() {
     }
     // They ask for nothing, so the head still counts the decisions alone.
     let head = r.draw().replace(' ', "");
-    assert!(head.contains("결정2건·볼수만있음1건"), "{head}");
+    assert!(head.contains("결정3건이기다리고"), "{head}");
 }
 
 #[test]

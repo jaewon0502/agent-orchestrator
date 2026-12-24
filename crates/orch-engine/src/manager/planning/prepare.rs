@@ -36,6 +36,7 @@ use crate::phase0::session;
 use crate::redact::redact;
 use crate::stacks::{Stack, Tools};
 use crate::state::StatePaths;
+use crate::uxview::StepRun;
 
 type Steps = Vec<(PrepareStep, StepStatus)>;
 type SeedResult<T> = std::result::Result<T, SeedError>;
@@ -77,6 +78,9 @@ impl KnownMain for AskManager<'_> {
     }
 }
 
+/// The stage a preparation is timed under.
+const PREPARE: &str = "prepare";
+
 /// The preparation in progress.
 pub(super) struct Preparation {
     goal_id: String,
@@ -88,6 +92,7 @@ pub(super) struct Preparation {
     steps: Steps,
     cancel: Arc<AtomicBool>,
     began: Instant,
+    began_at: f64,
     thread: JoinHandle<Ended>,
 }
 
@@ -301,9 +306,19 @@ impl Preparation {
             steps: initial_steps(),
             cancel,
             began: Instant::now(),
+            began_at: now,
             thread,
         };
         Ok((Some(started), true))
+    }
+
+    pub(super) fn step(&self) -> StepRun {
+        StepRun {
+            goal_id: self.goal_id.clone(),
+            stage: PREPARE,
+            model: None,
+            started_at: self.began_at,
+        }
     }
 
     /// End it; [`collect`] still joins it.
@@ -372,7 +387,7 @@ impl Preparation {
                     }
                     crate::loopback::keep_mocks(tx, &self.repo_id, &self.mocks, now)
                 })?;
-                estimate::record(conn, "prepare", None, None, took, now);
+                estimate::record(conn, PREPARE, None, None, took, now);
                 let progress = finished(outcome.progress);
                 session::update_prepare(conn, &self.goal_id, &progress, None, now)
                     .map_err(refused)?;

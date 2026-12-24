@@ -24,7 +24,7 @@ use super::logins::{LoginCheck, Logins};
 use super::pace::Pace;
 use super::packages::{self, Packages};
 use super::pinned::follow::{self, After, Followed};
-use super::places::Places;
+use super::places::{Admission as _, Places};
 use super::planning::{self, Planner, Planning};
 use super::ports::{Clock, Facts, LiveJudge, Pressure, Pump, WorkResult, WorkerFailure, aside};
 use super::proofs::Proofs;
@@ -47,9 +47,9 @@ use crate::phase0::folder::FolderGuard;
 use crate::router::Offering;
 use crate::stacks::Tools;
 use crate::state::{ManagerLock, StatePaths, epoch_now, write_heartbeat};
-use crate::uxview::EngineFacts;
 use crate::uxview::diagnosis::model_name;
 use crate::uxview::peek::PeekStore;
+use crate::uxview::{EngineFacts, Shared};
 
 /// Identifiers are copied from the issued claim by the supervisor.
 #[must_use]
@@ -319,6 +319,8 @@ pub struct Resident<'a, P> {
     logins: Logins,
     packages: Packages,
     live: Live,
+    /// What goes on beside this thread, for the screens.
+    underway: Shared,
     _lock: ManagerLock,
 }
 
@@ -388,6 +390,7 @@ struct Humans {
     since: Instant,
     desk: Desk,
     facts: EngineFacts,
+    underway: Shared,
     /// Requests the socket refused, from its threads, until the manager writes them down.
     refusals: mpsc::Receiver<Refusal>,
     /// Those of them the database has not taken yet, the newest [`REFUSALS_KEPT`].
@@ -419,6 +422,7 @@ impl Drop for Humans {
 struct Answering<'b> {
     desk: &'b Desk,
     facts: &'b EngineFacts,
+    underway: &'b Shared,
     clock: &'b dyn Clock,
     running: i64,
     /// The lease the feed shows.
@@ -426,13 +430,15 @@ struct Answering<'b> {
 }
 
 impl<'b> Answering<'b> {
-    /// The step's facts with `lease` in place of the one it started with.
+    /// The step's facts with `lease` in place of the one it started with, and what goes on now.
     fn facts_with(&self, lease: orch_contract::LeaseState) -> Cow<'b, EngineFacts> {
-        if lease == self.facts.lease {
+        let underway = self.underway.now();
+        if lease == self.facts.lease && underway == self.facts.underway {
             return Cow::Borrowed(self.facts);
         }
         Cow::Owned(EngineFacts {
             lease,
+            underway,
             ..self.facts.clone()
         })
     }
@@ -522,6 +528,7 @@ impl Humans {
         Answering {
             desk: &self.desk,
             facts: &self.facts,
+            underway: &self.underway,
             clock,
             running: running as i64,
             lease,
@@ -793,6 +800,7 @@ impl<'a, P: Pool> Resident<'a, P> {
         }
         let mut places = Places::new(measure, Mode::Max);
         places.learn_swap(read::kv_get(&conn, SWAP_HOURS)?.unwrap_or_default());
+        let underway = Shared::default();
         Ok(Self {
             pool,
             running: BTreeMap::new(),
@@ -836,10 +844,11 @@ impl<'a, P: Pool> Resident<'a, P> {
             groups: Groups::default(),
             awake: None,
             planning: Planning::default(),
-            proofs: Proofs::default(),
+            proofs: Proofs::telling(underway.clone()),
             logins: Logins::default(),
             packages: Packages::default(),
             live: Live::default(),
+            underway,
             _lock: lock,
         })
     }
@@ -1001,6 +1010,7 @@ impl<'a, P: Pool> Resident<'a, P> {
             since: Instant::now(),
             desk,
             facts,
+            underway: self.underway.clone(),
             refusals,
             unwritten: Vec::new(),
             stale: false,
@@ -1117,6 +1127,12 @@ impl<'a, P: Pool> Resident<'a, P> {
         self
     }
 
+    /// What the screens show, once [`Self::serve_humans`] bound the socket.
+    #[cfg(test)]
+    pub(super) fn shown(&self) -> Option<orch_contract::Snapshot> {
+        self.board()?.shown()
+    }
+
     #[cfg(test)]
     pub(super) fn planning_busy(&self) -> bool {
         self.planning.busy()
@@ -1155,6 +1171,7 @@ impl<'a, P: Pool> Resident<'a, P> {
         if go_on {
             changed |= self.planning.advance(&mut self.conn, &cx)?;
         }
+        self.underway.set_steps(self.planning.steps());
         Ok(changed)
     }
 
@@ -1486,7 +1503,7 @@ impl<'a, P: Pool> Resident<'a, P> {
         if !notify::wanted(&policy.alerts) {
             return Ok(notify::forget(&mut self.conn, now)?);
         }
-        let rows = board.decide_now();
+        let rows = board.rows();
         let locale = crate::uxview::locale_of(policy.ui.locale, board.lang());
         let told = notify::due(&mut self.conn, &policy.alerts, &rows, now)?;
         self.telling = platform.tell(&policy.alerts, locale, told);
@@ -1522,6 +1539,7 @@ impl<'a, P: Pool> Resident<'a, P> {
         if !humans.desk.board().confirming(now) {
             humans.facts.places = self.places.row(now).cloned().into_iter().collect();
         }
+        humans.facts.underway = self.underway.now();
         // A feed that cannot be read now is brought up to date after the next step.
         let sent = humans.desk.board().publish(&self.conn, &humans.facts, now);
         note_feed(&mut self.conn, &mut humans.stale, sent.as_ref().err(), now);
@@ -1654,6 +1672,7 @@ impl<'a, P: Pool> Resident<'a, P> {
         // A drift disable lasts as long as the CLI version it was seen with (§5). Before the
         // stopping path, so that a drift just collected is noted with that version.
         changed |= crate::hold_actions::follow_drift(&mut self.conn, &self.paths.root, now)?;
+        changed |= super::cancel::end_left(&mut self.conn, &self.git, &self.repo, now)?;
         // A failed ref update stops the queue, which this process alone remembers.
         let undoing = self.board().is_some_and(Board::undoing);
         let stopped_queue = match self.delays.probe_after {
@@ -1949,7 +1968,7 @@ impl<'a, P: Pool> Resident<'a, P> {
             };
             running.refused |= super::live::refused_for_now(output);
             if let Some(limit) = super::live::past_limit(output) {
-                let (used, all) = (running.claim.work().offering, &running.config.all);
+                let (used, all) = (running.claim.work().offering, running.config.all.iter());
                 let _ = super::worker_failure::note_credits(&mut self.conn, limit, used, all, now);
             }
         }
@@ -2150,7 +2169,8 @@ impl<'a, P: Pool> Resident<'a, P> {
     }
 
     /// §11.2: a person's card, offering or vendor stop ends the running attempts it names, as
-    /// a full stop ends them all. The stop is in the store once it was answered.
+    /// a full stop ends them all, and the end of a goal those of its cards. Each is in the
+    /// store once it was answered.
     fn stop_scoped(&mut self) -> Result<()> {
         if self.running.is_empty() {
             return Ok(());
@@ -2170,7 +2190,7 @@ impl<'a, P: Pool> Resident<'a, P> {
                     _ => false,
                 }
             });
-            if named {
+            if named || super::cancel::cancelled(&self.conn, &job.card.goal_id)? {
                 running.claim.request_stop(StopKind::Scoped);
                 self.pool.cancel(id);
             }
@@ -2439,6 +2459,7 @@ impl<'a, P: Pool> Resident<'a, P> {
             );
             let clock = self.clock;
             let mut delays = self.delays.lend();
+            let underway = self.underway.clone();
             let admit = !self.review_waits(cards, &card.id, paused)?;
             self.review = peak;
             let beside = self.beside(admit, |conn, pump| {
@@ -2456,6 +2477,7 @@ impl<'a, P: Pool> Resident<'a, P> {
                         judge: &mut *judge,
                         home: home.as_deref(),
                         delays: &mut delays,
+                        underway: &underway,
                         pump: Some(pump),
                     }),
                 )
@@ -2782,6 +2804,11 @@ impl<'a, P: Pool> Resident<'a, P> {
             // The policy's memory mode and number of workers reach the shed controller even
             // while this card waits: the next step's measurement uses them.
             self.places.follow(&config);
+            if !config.mac_enabled {
+                // Only the reason is wanted, not the checks of a card that may start.
+                self.places.check(&mut self.conn, now, &card.id, 0, 0)?;
+                continue;
+            }
             // As many run as the person set (§7.4): no other card starts before one ends, so
             // none of the checks below is worth its time. [`stall`] tells why they wait.
             if self.places.full(self.running.len()) {

@@ -359,7 +359,7 @@ fn reference_snapshot(
         phase0: phase0_rows,
         failed_proofs: todo::failed_proofs(conn, &goal_rows)?,
         previews: todo::m1_previews(conn, &goal_rows)?,
-        trouble: todo::trouble::rows(conn)?,
+        trouble: todo::trouble::rows(conn, None, now)?,
         single_judge: BTreeMap::new(),
         packages: crate::manager::packages::shown(conn)?,
         one_way: Vec::new(),
@@ -846,7 +846,7 @@ fn schema4_rows(conn: &mut Connection) {
         ("G10", 5010.0),
     ] {
         assert!(
-            crate::uxview::briefing::generate_goal_done_briefing(conn, goal, 0.7, at)
+            crate::uxview::briefing::generate_goal_done_briefing(conn, None, goal, 0.7, at)
                 .unwrap()
                 .is_some(),
             "goal_done briefing of {goal}"

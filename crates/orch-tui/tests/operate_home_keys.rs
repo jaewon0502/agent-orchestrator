@@ -212,7 +212,13 @@ fn the_home_names_its_keys_where_they_fit() {
     let mut r = Rig::home(&data);
     r.size = (120, 40);
     let shown = r.draw();
-    for text in [T::HomeStop, T::HomePause, T::HomeSummaries, T::HomeFind] {
+    for text in [
+        T::HomeEvents,
+        T::HomeSummaries,
+        T::HomeStop,
+        T::HomePause,
+        T::HomeFind,
+    ] {
         assert!(shown.contains(ko(text)), "{}\n{shown}", ko(text));
     }
     r.size = (80, 24);

@@ -607,7 +607,7 @@ impl Engine<'_> {
                 proofs.store(self.conn)?;
             }
             let report = outcome.expect("checked above");
-            ran = Some((report.stage, report.failures, report.tests.clone()));
+            ran = Some((report.stage, report.failures, (*report.tests).clone()));
             if let Some(from_attempt) = reused {
                 // merging.py `_on_recheck_reused`: the same inputs passed
                 // before, so this recheck did not run them again (DN-13).
@@ -671,6 +671,7 @@ impl Engine<'_> {
         self.stops = read::active_stops(self.conn)?;
         // An undo a person asked for during the recheck is made for the main there is now.
         if self.stopped("card", &c.id)
+            || super::cancel::cancelled(self.conn, &c.goal_id)?
             || self.interrupted()
             || crate::control::paused(self.conn)?
             || self.pump.as_ref().is_some_and(|pump| pump.needs_main())
@@ -693,6 +694,10 @@ impl Engine<'_> {
         match outcome {
             CommitOutcome::Merged => {
                 self.after_merge(&c.id)?;
+                // A test card came to its end when it was pinned.
+                if c.spec.kind != CardKind::Test {
+                    crate::estimate::record_card(self.conn, &c.id, now);
+                }
                 self.settle_goals(true, self.local.map(|_| c.goal_id.as_str()))?;
             }
             CommitOutcome::Requeued => {}
@@ -1031,6 +1036,7 @@ impl Engine<'_> {
             }
             match crate::uxview::briefing::generate_goal_done_briefing(
                 self.conn,
+                Some(self.git),
                 goal_id,
                 share_target,
                 now,

@@ -6,22 +6,28 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use orch_contract::ids::Kind;
 use orch_contract::{
-    BriefItem, BriefItemKind, BriefStats, CliBlock, DisplayText, LimitDelta, MessageKey,
-    MessageRef, ModelConfidence, ModelInfo, ModelPair, ModelUsage, OneWayFlag, OutputBlock,
-    ProofArtifact, ProofBundle, ProofKind, ProofPath, Scalar, SpecAmendment, TargetRef, TextOrigin,
-    TodoKind, TrustedBase, WebBlock,
+    BriefItem, BriefItemKind, BriefStats, Briefing, ChangeSize, CliBlock, DisplayText, JudgeNote,
+    LimitDelta, MessageKey, MessageRef, ModelConfidence, ModelInfo, ModelPair, ModelUsage,
+    NoteSeverity, OneWayFlag, OutputBlock, ProofArtifact, ProofBundle, ProofKind, ProofPath,
+    Scalar, SpecAmendment, TargetRef, TextOrigin, TodoKind, TrustedBase, WebBlock,
 };
 use orch_store::read::{CardRow, GoalRow};
 use orch_store::{Connection, StoreError, read, v4};
+use serde::Deserialize as _;
 use serde_json::Value;
 
+use crate::diff::diff_stats;
+use crate::gitops::Canonical;
 use crate::manager::live::READING_HOLDS_S;
-use crate::manager::{oneway, packages};
+use crate::manager::{nonexec, oneway, packages};
+use crate::model::CardKind;
 use crate::pasted;
 use crate::phase0::gate;
 use crate::phase0::proof::{ProofSelector, address_to_try, load_bundle, to_try};
+use crate::pystr::py_prefix;
 use crate::quota::{SAME_RESET_S, WEEKLY};
 use crate::router::same_model;
+use crate::uxview::message;
 
 struct Offering {
     harness: String,
@@ -594,11 +600,122 @@ pub(super) fn pairs(
     Ok((!out.is_empty()).then_some(out))
 }
 
+/// What the goal's merges changed, against where they started.
+pub(super) struct Change {
+    pub(super) size: ChangeSize,
+    protected: i64,
+}
+
+/// `None` when somebody else moved main between two merges of the goal, so that no comparison of
+/// two commits shows the goal alone, and when git cannot say.
+pub(super) fn change(
+    conn: &Connection,
+    git: &Canonical,
+    goal_id: &str,
+) -> Result<Option<Change>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT m.expected_old_sha, m.candidate_sha FROM merges m \
+         JOIN cards c ON c.id = m.card_id WHERE c.goal_id = ?1 AND m.status = 'merged' \
+           AND m.expected_old_sha != '' AND m.candidate_sha != '' \
+         ORDER BY COALESCE(m.merged_at, m.updated_at), m.rowid",
+    )?;
+    let mut rows = stmt.query([goal_id])?;
+    let mut range: Option<(String, String)> = None;
+    while let Some(row) = rows.next()? {
+        let (old, new): (String, String) = (row.get(0)?, row.get(1)?);
+        range = match range {
+            None => Some((old, new)),
+            Some((base, head)) if head == old => Some((base, new)),
+            Some(_) => return Ok(None),
+        };
+    }
+    let Some((base, head)) = range else {
+        return Ok(None);
+    };
+    let Ok(stat) = diff_stats(&git.path, &base, &head) else {
+        return Ok(None);
+    };
+    // As for a build, whose every protected file counts.
+    let protected = git
+        .changes::<&str>(&base, &head, &[])
+        .and_then(|changes| nonexec::protected_edits(git, &changes, CardKind::Build));
+    let Ok(protected) = protected else {
+        return Ok(None);
+    };
+    let count = |n: usize| i64::try_from(n).unwrap_or(i64::MAX);
+    Ok(Some(Change {
+        size: ChangeSize {
+            files: count(stat.files_changed),
+            added: stat.added,
+            removed: stat.removed,
+        },
+        protected: count(protected),
+    }))
+}
+
+/// What the judges remarked on the merged work and let through, the worst first. `None` when
+/// none of it was judged.
+pub(super) fn judge_notes(
+    conn: &Connection,
+    goal_id: &str,
+) -> Result<Option<Vec<JudgeNote>>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT v.card_id, v.findings FROM verdicts v JOIN cards c ON c.id = v.card_id \
+         WHERE c.goal_id = ?1 AND c.state = 'merged' AND v.verdict = 'PASS' \
+           AND v.attempt_id = (SELECT l.attempt_id FROM verdicts l WHERE l.card_id = c.id \
+               AND l.verdict = 'PASS' ORDER BY l.created_at DESC, l.rowid DESC LIMIT 1) \
+         ORDER BY v.created_at, v.rowid",
+    )?;
+    let mut rows = stmt.query([goal_id])?;
+    let mut notes: Option<Vec<JudgeNote>> = None;
+    while let Some(row) = rows.next()? {
+        let notes = notes.get_or_insert_default();
+        let findings: Value = serde_json::from_str(&row.get::<_, String>(1)?).unwrap_or_default();
+        for finding in findings.as_array().into_iter().flatten() {
+            let severity = NoteSeverity::deserialize(&finding["severity"]);
+            let (Ok(severity), Some(text)) = (severity, finding["text"].as_str()) else {
+                continue;
+            };
+            let cut = py_prefix(text, JudgeNote::TEXT_MAX_CHARS);
+            let mut shown = DisplayText::new(cut, TextOrigin::Model);
+            shown.truncated = cut.len() < text.len();
+            notes.push(JudgeNote {
+                card_id: row.get(0)?,
+                severity,
+                text: shown,
+            });
+        }
+    }
+    if let Some(notes) = &mut notes {
+        // Stable: notes as bad as each other keep the order of the judgments.
+        notes.sort_by_key(|n| n.severity);
+        notes.truncate(Briefing::JUDGE_NOTES_MAX);
+    }
+    Ok(notes)
+}
+
+/// How many tests of the goal were refused because they pass without the work they are for
+/// (§27.8 rule 11). `None` when a refusal was written down before they were counted.
+fn false_tests(conn: &Connection, goal_id: &str) -> Result<Option<i64>, StoreError> {
+    let (uncounted, tests) = conn.query_row(
+        "SELECT COALESCE(SUM(json_type(e.payload, '$.false_tests') IS NULL), 0), \
+             COUNT(DISTINCT t.value) \
+         FROM events e JOIN cards c ON c.id = json_extract(e.subject_ids, '$.card') \
+         LEFT JOIN json_each(e.payload, '$.false_tests') t \
+         WHERE e.kind = 'check_failed' AND c.goal_id = ?1 \
+           AND json_extract(e.payload, '$.stage') = 'red_check'",
+        [goal_id],
+        |r| Ok((r.get::<_, i64>(0)?, r.get(1)?)),
+    )?;
+    Ok((uncounted == 0).then_some(tests))
+}
+
 /// The pinned tests the goal's cards had to pass, the checks that ran, who judged them and which
 /// services were replaced. `None` when the goal pinned none.
 pub(super) fn trusted_base(
     conn: &Connection,
     goal_id: &str,
+    change: Option<&Change>,
 ) -> Result<Option<TrustedBase>, StoreError> {
     let of_goal = read::CardFilter {
         goal_id: Some(goal_id),
@@ -635,10 +752,27 @@ pub(super) fn trusted_base(
         acceptance_count: i64::try_from(tests.len()).unwrap_or(i64::MAX),
         checks: checks(conn, goal_id)?,
         judge_vendors: judges(conn, goal_id, &offerings(conn)?)?,
-        stubs_assumptions: stand_ins(conn, goal_id)?,
-        protected_changes: None,
-        false_tests_blocked: None,
+        stubs_assumptions: assumptions(conn, goal_id)?,
+        protected_changes: change.map(|c| c.protected),
+        false_tests_blocked: false_tests(conn, goal_id)?,
     }))
+}
+
+/// The services that were replaced, and that a metric was scored on this machine beside the work
+/// (§27.8 rule 3).
+fn assumptions(conn: &Connection, goal_id: &str) -> Result<Vec<MessageRef>, StoreError> {
+    let mut out = stand_ins(conn, goal_id)?;
+    let scored: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM goals g JOIN proof_bundles b ON b.goal_id = g.id \
+             JOIN proof_artifacts a ON a.bundle_id = b.id \
+             WHERE g.id = ?1 AND g.metric_scoring = 'local' AND a.metric_json IS NOT NULL)",
+        [goal_id],
+        |r| r.get(0),
+    )?;
+    if scored {
+        out.push(message(MessageKey::BriefAssumeLocalScoring, &[]));
+    }
+    Ok(out)
 }
 
 /// The services of the goal's design that the checks and proofs did not call.
@@ -887,7 +1021,7 @@ mod tests {
     }
 
     fn goal_done(conn: &mut Connection) -> orch_contract::Briefing {
-        generate_goal_done_briefing(conn, "G3", 0.7, NOW)
+        generate_goal_done_briefing(conn, None, "G3", 0.7, NOW)
             .unwrap()
             .expect("goal_done briefing")
     }
@@ -1092,13 +1226,210 @@ mod tests {
                 judge_vendors: vec!["google".to_owned()],
                 stubs_assumptions: Vec::new(),
                 protected_changes: None,
-                false_tests_blocked: None
+                false_tests_blocked: Some(0)
             })
         );
         let away = generate_away_briefing(&mut conn, NOW - 250.0, 0.7, NOW + 1.0)
             .unwrap()
             .expect("away briefing");
         assert_eq!(away.trusted_base, None);
+    }
+
+    #[test]
+    fn a_briefing_says_how_much_changed_and_which_of_it_was_protected() {
+        use crate::gitops::{Canonical, Git, GitOptions, Run};
+        let (dir, mut conn) = setup();
+        let git = Git::new(&dir.path().join("gitconfig"), GitOptions::default()).unwrap();
+        let repo = dir.path().join("repo.git");
+        let bare = ["init", "--bare", "-q", repo.to_str().unwrap()];
+        git.run(&bare, &Run::default()).unwrap();
+        let git = Canonical::new(git, &repo);
+        let commit = |files: &[(&str, &str)], parent: Option<&str>| {
+            let folder = tempfile::tempdir().unwrap();
+            let mut listing = String::new();
+            for (n, (name, text)) in files.iter().enumerate() {
+                let file = folder.path().join(n.to_string());
+                std::fs::write(&file, text).unwrap();
+                let args = ["hash-object", "-w", file.to_str().unwrap()];
+                let blob = git.run(&args, Run::default()).unwrap().stdout;
+                let blob = String::from_utf8(blob).unwrap();
+                listing.push_str(&format!("100644 blob {}\t{name}\n", blob.trim()));
+            }
+            let input = Run {
+                input: Some(listing.as_bytes()),
+                ..Run::default()
+            };
+            let tree = git.run(&["mktree"], input).unwrap().stdout;
+            let tree = String::from_utf8(tree).unwrap();
+            git.commit_for_tree(tree.trim(), parent).unwrap()
+        };
+        let start = commit(&[("a.py", "x = 1\n")], None);
+        let first = commit(&[("a.py", "x = 2\ny = 3\n")], Some(&start));
+        let files = [("a.py", "x = 2\ny = 3\n"), ("AGENTS.md", "Read me\n")];
+        let last = commit(&files, Some(&first));
+        let merged = |conn: &Connection, id: &str, (old, new): (&str, &str), at: f64| {
+            conn.execute(
+                "INSERT OR REPLACE INTO merges (id, repo_id, card_id, status, candidate_sha, \
+                 expected_old_sha, enqueued_at, updated_at, merged_at) \
+                 VALUES (?1, 'R1', 'C00002', 'merged', ?3, ?2, ?4, ?4, ?4)",
+                (id, old, new, at),
+            )
+            .unwrap();
+        };
+        merged(&conn, "M1", (&start, &first), NOW - 50.0);
+        merged(&conn, "M2", (&first, &last), NOW - 40.0);
+        let made = |conn: &mut Connection| {
+            let made = generate_goal_done_briefing(conn, Some(&git), "G3", 0.7, NOW);
+            let made = made.unwrap().expect("goal_done briefing");
+            let size = made
+                .stats
+                .change_size
+                .map(|s| (s.files, s.added, s.removed));
+            (size, made.trusted_base.unwrap().protected_changes)
+        };
+        assert_eq!(made(&mut conn), (Some((2, 3, 1)), Some(1)));
+
+        // Main moved between them by something that is not of this goal.
+        merged(&conn, "M2", (&start, &last), NOW - 40.0);
+        assert_eq!(made(&mut conn), (None, None));
+    }
+
+    #[test]
+    fn a_briefing_has_the_remarks_that_stopped_no_merge_the_worst_first() {
+        let (_dir, mut conn) = setup();
+        assert_eq!(goal_done(&mut conn).judge_notes, None, "nothing was judged");
+        worked_and_judged(&conn);
+        let found = |id: &str, verdict: &str, findings: Value, at: f64| {
+            conn.execute(
+                "INSERT INTO verdicts (id, card_id, attempt_id, head_sha, patch_id, \
+                 diff_sha256, verifier_offering, diversity, rubric_version, verdict, findings, \
+                 repro_tests, created_at) VALUES (?1, 'C00002', 'A2', 'h', 'p', 'd', \
+                 'gemini-pro', 'cross_vendor', 'v1', ?2, ?3, '[]', ?4)",
+                (id, verdict, findings.to_string(), at),
+            )
+            .unwrap();
+        };
+        let long = "x".repeat(400);
+        found(
+            "V2",
+            "PASS_CONDITIONAL",
+            json!([{"text": "had to be fixed", "severity": "high"}]),
+            NOW - 95.0,
+        );
+        found(
+            "V3",
+            "PASS",
+            json!([
+                {"text": "a name is unclear", "severity": "low"},
+                {"text": long, "severity": "medium"},
+            ]),
+            NOW - 90.0,
+        );
+        let notes = goal_done(&mut conn).judge_notes.expect("the remarks");
+        let told: Vec<_> = notes
+            .iter()
+            .map(|n| {
+                (
+                    n.card_id.as_str(),
+                    n.severity.as_str(),
+                    n.text.text.as_str(),
+                )
+            })
+            .collect();
+        let low = ("C00002", "low", "a name is unclear");
+        assert_eq!(told, [("C00002", "medium", &long[..300]), low]);
+        assert!(notes[0].text.truncated && !notes[1].text.truncated);
+    }
+
+    #[test]
+    fn a_briefing_counts_how_the_checks_ended_and_the_fake_tests_that_were_refused() {
+        let (_dir, mut conn) = setup();
+        worked_and_judged(&conn);
+        let counts = |conn: &mut Connection| {
+            let made = goal_done(conn);
+            let n = made.stats.check_counts.expect("counted");
+            assert_eq!(n.passed, made.stats.checks_passed);
+            (n.passed, n.failed, n.flaky, n.not_run)
+        };
+        assert_eq!(counts(&mut conn), (0, 0, 0, 2));
+        for (card, tree, outcome, at) in [
+            ("C00001", "t1", "pass", 60.0),
+            ("C00002", "t2", "fail", 50.0),
+            ("C00002", "t3", "flaky", 40.0),
+        ] {
+            conn.execute(
+                "INSERT INTO check_results (repo_id, purpose, tree, config_key, outcome, card_id, \
+                 checked_at) VALUES ('R1', 'attempt', ?2, 'k', ?3, ?1, ?4)",
+                (card, tree, outcome, NOW - at),
+            )
+            .unwrap();
+        }
+        assert_eq!(counts(&mut conn), (1, 0, 1, 0), "only the last run counts");
+
+        // The result of a card that worked weeks ago is deleted: it is not one that never ran.
+        conn.execute("DELETE FROM check_results WHERE card_id = 'C00001'", [])
+            .unwrap();
+        assert_eq!(counts(&mut conn), (0, 0, 1, 1));
+        conn.execute(
+            "UPDATE attempts SET ended_at = ?1 WHERE card_id = 'C00001'",
+            [NOW - 15.0 * 86_400.0],
+        )
+        .unwrap();
+        assert_eq!(goal_done(&mut conn).stats.check_counts, None);
+
+        let refused = |conn: &mut Connection, payload: Value| {
+            let subjects = BTreeMap::from([("card".to_owned(), "C00001".to_owned())]);
+            orch_store::write(conn, |tx| {
+                crate::events::emit(
+                    tx,
+                    "check_failed",
+                    crate::events::Level::Info,
+                    &subjects,
+                    payload.as_object().unwrap(),
+                    NOW - 100.0,
+                )
+                .map_err(|_| orch_store::StoreError::Invalid("event"))
+            })
+            .unwrap();
+        };
+        let blocked =
+            |conn: &mut Connection| goal_done(conn).trusted_base.unwrap().false_tests_blocked;
+        // The same test refused again is no second one.
+        for tests in [json!([7, 8]), json!([7]), json!([])] {
+            refused(
+                &mut conn,
+                json!({"stage": "red_check", "false_tests": tests}),
+            );
+        }
+        refused(&mut conn, json!({"stage": "acceptance"}));
+        assert_eq!(blocked(&mut conn), Some(2));
+        // An older manager did not write down how many.
+        refused(&mut conn, json!({"stage": "red_check", "failures": 3}));
+        assert_eq!(blocked(&mut conn), None);
+    }
+
+    #[test]
+    fn a_metric_that_was_scored_on_this_machine_is_named_as_an_assumption() {
+        let (_dir, conn) = setup();
+        worked_and_judged(&conn);
+        conn.execute_batch(
+            "UPDATE goals SET metric_scoring = 'local';
+             INSERT INTO proof_bundles (id, goal_id, milestone, sha, playbook, created_at)
+                 VALUES ('B1', 'G3', 'M1', 'abc', 'hillclimb', 1);",
+        )
+        .unwrap();
+        let named = |conn: &Connection| {
+            let named = super::assumptions(conn, "G3").unwrap();
+            named.iter().map(|m| m.key).collect::<Vec<_>>()
+        };
+        assert_eq!(named(&conn), [], "nothing was scored yet");
+        conn.execute(
+            "INSERT INTO proof_artifacts (bundle_id, kind, title_json, how_json, status, sha, \
+             metric_json, created_at) VALUES ('B1', 'metric', '{}', '{}', 'pass', 'abc', '{}', 1)",
+            [],
+        )
+        .unwrap();
+        assert_eq!(named(&conn), [MessageKey::BriefAssumeLocalScoring]);
     }
 
     #[test]

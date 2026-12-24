@@ -42,8 +42,8 @@ const COMMANDS: &[(Command, char, &str)] = &[
     (RawLog, 'r', "원본 로그 raw log"),
 ];
 
-/// The commands without a page of their own, and the log, which only an open attempt has.
-pub(crate) const MISSING_PAGES: [Command; 3] = [Messages, Events, RawLog];
+/// The command without a page of its own, and the log, which only an open attempt has.
+pub(crate) const MISSING_PAGES: [Command; 2] = [Messages, RawLog];
 
 impl Command {
     /// The key that does the same on the home.

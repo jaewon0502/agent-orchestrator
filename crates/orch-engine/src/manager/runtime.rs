@@ -20,6 +20,7 @@ use crate::loopback;
 use crate::model::{CardKind, CardState, kind_str};
 use crate::router::Offering;
 use crate::state::{ManagerLock, StatePaths, epoch_now};
+use crate::uxview::Shared;
 use orch_contract::ids::{Kind, parse_id};
 use orch_store::{read, work};
 
@@ -568,7 +569,7 @@ pub(super) fn runner(
         .map_err(|_| Error::Invalid("local pytest preflight failed"))
 }
 
-pub(super) fn full_test(
+pub(crate) fn full_test(
     conn: &orch_store::Connection,
     repo: &str,
 ) -> Result<Option<crate::criteria::DoneCriterion>> {
@@ -1139,6 +1140,7 @@ pub(super) enum ReviewMode<'a> {
         judge: &'a mut dyn super::ports::LiveJudge,
         home: Option<&'a Path>,
         delays: &'a mut Delays,
+        underway: &'a Shared,
         pump: Option<&'a mut dyn super::ports::Pump>,
     },
 }
@@ -1249,6 +1251,10 @@ pub(super) fn advance(
         full_test,
         local,
         baselines: super::baseline::Baselines::default(),
+        underway: match &finish {
+            Some(ReviewMode::Resident { underway, .. }) => (*underway).clone(),
+            _ => Shared::default(),
+        },
         took: Default::default(),
     };
     let workers = config.as_ref().map_or(&[][..], |c| &c.workers);

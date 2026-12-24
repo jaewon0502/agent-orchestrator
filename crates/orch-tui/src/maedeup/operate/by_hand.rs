@@ -3,7 +3,7 @@
 //!
 //! The screen does not own the terminal. Its owner calls [`Operate::take_edit`] after each turn,
 //! lends the terminal to the program and gives the outcome to [`Operate::edited`].
-use super::{Notice, Operate, P, Phase, Purpose, T};
+use super::{Notice, Operate, P, Phase, Purpose, T, cards::About};
 use crate::{
     interaction::external,
     maedeup::{mapping::plain, terminal::AtKeyboard},
@@ -80,8 +80,9 @@ pub(super) struct Hand {
     sent: bool,
     /// The version to open once the engine has stopped its countdown.
     after_hold: Option<BlueprintRef>,
-    /// The goal whose plan gets an input line once the engine has stopped its countdown.
-    plan_after_hold: Option<String>,
+    /// The goal whose plan the person changes once the engine has stopped its countdown, and
+    /// whether in the editor or in the input line.
+    plan_after_hold: Option<(String, bool)>,
     folder: Option<PathBuf>,
     command: Option<Vec<String>>,
     /// The command has the terminal.
@@ -129,15 +130,24 @@ impl Operate {
         }
     }
 
-    /// Write what the plan should do otherwise.
-    pub(super) fn revise_plan(&mut self, now: Instant) {
+    /// Write what the plan should do otherwise, or its cards themselves in the editor.
+    pub(super) fn revise_plan(&mut self, in_editor: bool, now: Instant) {
         if self.launch_counts() == Some(false) {
-            return self.write(Purpose::Plan, now);
+            match self.goal.clone().filter(|_| in_editor) {
+                Some(goal) if self.ready(now) => self.ask_cards(About::Plan(goal)),
+                Some(_) => {}
+                None => self.write(Purpose::Plan, now),
+            }
+            return;
         }
         // The cards would start while the person writes, and the text could not go out any more.
         if self.ready(now) && self.launch_counts() == Some(true) {
             self.send(P::LaunchHold {}, None, false, now);
-            self.hand.plan_after_hold = self.goal.clone().filter(|_| self.sent.is_some());
+            let goal = self.goal.clone().filter(|_| self.sent.is_some());
+            self.hand.plan_after_hold = goal.map(|goal| (goal, in_editor));
+        }
+        if !in_editor {
+            self.expect_text(now);
         }
     }
 
@@ -153,10 +163,14 @@ impl Operate {
         if self.busy() {
             return;
         }
-        if let Some(goal) = self.hand.plan_after_hold.take() {
+        if let Some((goal, in_editor)) = self.hand.plan_after_hold.take() {
             let here = self.goal_page && self.over.is_empty() && self.goal.as_ref() == Some(&goal);
             if here && self.launch_counts() == Some(false) {
-                self.open_line(goal, Purpose::Plan);
+                if in_editor {
+                    self.ask_cards(About::Plan(goal));
+                } else {
+                    self.open_line(goal, Purpose::Plan);
+                }
             }
             return;
         }
@@ -254,6 +268,9 @@ impl Operate {
             });
             return None;
         }
+        if let Some(files) = self.cards.take() {
+            return Some(Job::Files(files));
+        }
         if !mem::take(&mut self.hand.due) {
             return None;
         }
@@ -282,6 +299,9 @@ impl Operate {
                 Ok(Some(_)) => T::Connected,
                 _ => T::ConnectFailed,
             });
+        }
+        if self.cards.back() {
+            return self.cards_edited(saved, now);
         }
         let mut files = match saved {
             Ok(Some(files)) if files.is_empty() => return self.tell(T::FolderClosed),

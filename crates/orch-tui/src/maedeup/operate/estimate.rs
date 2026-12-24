@@ -2,7 +2,7 @@
 //! Only what the engine measured is shown as a time. The rest is named as not known.
 use super::T;
 use crate::maedeup::{
-    mapping::{notice, plain},
+    mapping::{left, minutes, notice, plain},
     theme::{GOLD, TEXT},
 };
 use orch_contract::{
@@ -18,17 +18,31 @@ pub(super) fn duration(l: Locale, eta: &EtaEstimate) -> String {
         EstimateTier::Long => Some(T::TierLong.text(l)),
         _ => None,
     });
-    let minutes = |s: u64| s.div_ceil(60);
-    let time = match (eta.min_s, eta.max_s) {
-        (Some(min), Some(max)) if minutes(min) < minutes(max) => {
-            format!("{}~{} {}", minutes(min), minutes(max), T::Mins.text(l))
-        }
-        (Some(s), _) | (_, Some(s)) => format!("~{} {}", minutes(s), T::Mins.text(l)),
-        (None, None) => T::FirstTime.text(l).to_owned(),
-    };
+    let time = minutes(eta).map_or_else(
+        || T::FirstTime.text(l).to_owned(),
+        |m| format!("{m} {}", T::Mins.text(l)),
+    );
     let late = eta.overrun_reason.as_ref().map(|why| notice(l, why));
     let parts = tier.map(str::to_owned).into_iter().chain([time]);
     parts.chain(late).collect::<Vec<_>>().join(" · ")
+}
+
+/// What is left of a step that takes this long and began `passed` seconds ago.
+pub(super) fn rest(l: Locale, eta: &EtaEstimate, passed: f64) -> Option<String> {
+    let passed = passed.max(0.0) as u64;
+    if (eta.max_s.or(eta.min_s)).is_some_and(|most| most <= passed) {
+        let why = eta.overrun_reason.as_ref();
+        return Some(why.map_or_else(|| T::Overdue.text(l).into(), |why| notice(l, why)));
+    }
+    let less = |s: Option<u64>| s.map(|s| s.saturating_sub(passed));
+    left(
+        l,
+        &EtaEstimate {
+            min_s: less(eta.min_s),
+            max_s: less(eta.max_s),
+            ..eta.clone()
+        },
+    )
 }
 
 fn safety(l: Locale, safety: LimitSafety) -> (&'static str, Color) {

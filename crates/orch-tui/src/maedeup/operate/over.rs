@@ -3,7 +3,7 @@
 use super::{
     Content, Operate, T, control, doctor,
     draw::Sheet,
-    makeup,
+    events, makeup,
     page::{Found, Look, Step},
     peek, settings, skills, stop, summaries,
 };
@@ -34,6 +34,10 @@ pub(super) enum Page {
     Peek(String, String),
     /// The cleaned log of the attempt below.
     Log,
+    /// What happened, newest last.
+    Events(events::Part),
+    /// The cleaned log of an attempt that ended.
+    Ended(events::Ended),
     /// What to stop.
     Stop,
     /// Who works, and with which model.
@@ -120,6 +124,8 @@ impl Page {
             Self::Skills(_) => Some(skills::look()),
             Self::Doctor => Some(doctor::look()),
             Self::Peek(_, attempt) => peek::look(s, attempt),
+            Self::Events(part) => Some(events::look(part)),
+            Self::Ended(ended) => Some(events::log_look(ended)),
             Self::Log | Self::Stop | Self::Makeup | Self::Control(_) => None,
         }
     }
@@ -132,6 +138,7 @@ impl Page {
             Self::Setting(key) => settings::choice_rows(v, *key),
             Self::Skills(_) => skills::rows(v),
             Self::Stop => stop::rows(v),
+            Self::Events(_) => events::rows(v),
             _ => Vec::new(),
         }
     }
@@ -157,6 +164,8 @@ impl Page {
             Self::Doctor => Some(doctor::sheet(v)),
             Self::Peek(_, attempt) => peek::sheet(v, attempt),
             Self::Log => peek::log_sheet(v),
+            Self::Events(part) => Some(events::sheet(v, part)),
+            Self::Ended(ended) => Some(events::log_sheet(v, ended)),
             Self::Stop => Some(stop::sheet(v)),
             Self::Makeup => Some(makeup::sheet(v)),
         }
@@ -172,6 +181,8 @@ impl Page {
             Self::Doctor => reload(v, code),
             Self::Peek(_, attempt) => peek::key(v, attempt, code),
             Self::Log => peek::log_key(code),
+            Self::Events(part) => events::key(v, part, code),
+            Self::Ended(ended) => events::log_key(v, ended, code),
             Self::Stop => stop::key(v, code),
             Self::Makeup => Move::Step(Step::Nothing),
         }
@@ -179,7 +190,7 @@ impl Page {
 }
 
 impl Operate {
-    fn side<'a>(&'a self, s: &'a Snapshot) -> Side<'a> {
+    pub(super) fn side<'a>(&'a self, s: &'a Snapshot) -> Side<'a> {
         let answer = self.fetch.as_ref().and_then(|f| f.answer.as_ref());
         Side {
             s,
@@ -213,6 +224,12 @@ impl Operate {
     }
 
     pub(super) fn open_over(&mut self, page: Page, now: Instant) {
+        // The rows of the log are not read yet. The first answer brings this to its last one.
+        let row = if matches!(page, Page::Events(_)) {
+            usize::MAX
+        } else {
+            0
+        };
         self.over.push(Over {
             page,
             row: self.row,
@@ -221,7 +238,7 @@ impl Operate {
             follow: self.follow.get(),
         });
         self.start_watching(now);
-        self.row = 0;
+        self.row = row;
         self.scroll.set(0);
         self.turn_page(now);
     }
@@ -240,6 +257,16 @@ impl Operate {
             // The goal below left the feed meanwhile.
             self.goal_page = false;
             self.tell(T::MovedOn);
+        }
+    }
+
+    /// Show this page in the place of the open one. Esc leads back to the same row below.
+    pub(super) fn turn_over(&mut self, page: Page, now: Instant) {
+        let Some(old) = self.over.pop() else { return };
+        self.stop_watching(&old.page);
+        self.open_over(page.clone(), now);
+        if let Some(new) = self.over.last_mut() {
+            *new = Over { page, ..old };
         }
     }
 
@@ -266,10 +293,7 @@ impl Operate {
         match over.page.key(&self.side(s), code) {
             Move::Step(step) => self.run_step(step, now),
             Move::Open(page) => self.open_over(page, now),
-            Move::Turn(page) => {
-                self.close_over(now);
-                self.open_over(page, now);
-            }
+            Move::Turn(page) => self.turn_over(page, now),
             Move::Change(page) => {
                 if let Some(over) = self.over.last_mut() {
                     over.page = page;

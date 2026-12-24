@@ -5,6 +5,7 @@
 //! `terminal::watch` remains the read-only entry; [`open`] is the operating one.
 mod attach;
 mod by_hand;
+mod cards;
 mod chip;
 mod commands;
 mod control;
@@ -12,6 +13,7 @@ mod design;
 mod doctor;
 mod draw;
 mod estimate;
+mod events;
 mod evidence;
 mod finish;
 mod home;
@@ -76,6 +78,7 @@ use std::{
 pub(super) const SETTLE: Duration = Duration::from_millis(750);
 const RETRY: Duration = Duration::from_secs(1);
 
+use cards::About;
 use page::{Found, Look, Module, Request, Step, View};
 use picture::{Picture, Viewer};
 
@@ -275,6 +278,8 @@ pub struct Operate {
     /// The open pages that belong to no goal, the shown one last.
     over: Vec<over::Over>,
     peek: Option<peek::Watched>,
+    /// When the open log of events is read again.
+    events_due: Instant,
     /// Whether a page that grows shows its newest line (§26.3).
     follow: Cell<bool>,
     /// The summary that this screen last told the engine was read.
@@ -293,6 +298,7 @@ pub struct Operate {
     hold_asked: Option<(BlueprintRef, Instant)>,
     history: design::History,
     hand: by_hand::Hand,
+    cards: cards::Cards,
     scroll: Cell<u16>,
     /// Whether the last drawing had the selected row in it.
     row_shown: Cell<bool>,
@@ -318,6 +324,7 @@ pub struct Operate {
     last_enter: Option<Instant>,
     /// The last key that asked a page for something, to tell a held key from a new press.
     last_act: Option<(KeyCode, usize, Instant)>,
+    ahead: Option<Ahead>,
     held: bool,
     /// The goal of the last request. The engine's question about it names no goal.
     asker: Option<String>,
@@ -368,6 +375,15 @@ fn request_id() -> String {
     format!("{:016x}{:016x}", half(), half())
 }
 
+/// A key that did not open its input line, while the person may be typing the text already.
+struct Ahead {
+    opens: KeyCode,
+    /// When its last key came.
+    at: Instant,
+    /// Whether a part of the text was dropped. The line must not open for the rest of it.
+    typed: bool,
+}
+
 /// What the person decides about. Progress, clocks and recorded answers do not change it.
 fn subject(s: &Phase0Session) -> Phase0Session {
     let mut s = Phase0Session {
@@ -385,6 +401,7 @@ fn subject(s: &Phase0Session) -> Phase0Session {
 fn content(s: &Phase0Session) -> Phase0Session {
     Phase0Session {
         prepare: None,
+        running: None,
         countdown_deadline: s.countdown_deadline.map(|_| 0.0),
         ..s.clone()
     }
@@ -476,6 +493,7 @@ impl Operate {
             over: Vec::new(),
             marked: None,
             peek: None,
+            events_due: now,
             follow: Cell::new(true),
             compose: None,
             started: None,
@@ -485,6 +503,7 @@ impl Operate {
             hold_asked: None,
             history: design::History::default(),
             hand: by_hand::Hand::default(),
+            cards: cards::Cards::default(),
             scroll: Cell::new(0),
             row_shown: Cell::new(true),
             last_questions: HashMap::new(),
@@ -500,6 +519,7 @@ impl Operate {
             row_since: None,
             last_enter: None,
             last_act: None,
+            ahead: None,
             held: false,
             asker: None,
             asked: None,
@@ -822,6 +842,7 @@ impl Operate {
         self.show_picture();
         self.follow(now);
         self.open_held(now);
+        self.receive_cards();
         let choices = self.choices();
         self.home.set_choices(Some(choices));
         let writable = self.frame.as_ref().is_some_and(ForegroundFrame::writable);
@@ -829,6 +850,7 @@ impl Operate {
         self.home
             .set_keys(self.row_keys(), self.card_keys(), self.quick_keys());
         self.see_rows(now);
+        self.follow_events(now);
         self.look_up(now);
         self.mark_read(now);
         self.watch_attempt(now);
@@ -910,7 +932,9 @@ impl Operate {
                 .take_if(|n| n.text == T::Loading || late && n.text == T::LoadFailed);
             changed = fetch.answer.as_ref() != Some(&answer);
             self.fetch = Some(fetch);
-            if changed {
+            if changed && self.at_last_event() {
+                self.row = usize::MAX;
+            } else if changed {
                 name = self.row_name();
             }
             if let Some(fetch) = &mut self.fetch {
@@ -1275,6 +1299,9 @@ impl Operate {
             |r: &ActionResponse| matches!(r.status, ActionStatus::Done | ActionStatus::Accepted);
         self.hand.answered(result.as_ref().is_ok_and(took));
         let asks = |r: &ActionResponse| r.status == ActionStatus::NeedsConfirm;
+        if !result.as_ref().is_ok_and(asks) {
+            self.cards.answered(result.as_ref().is_ok_and(took));
+        }
         // What a page over the home lists does not come with the feed, so it is read again.
         if !self.over.is_empty()
             && !result.as_ref().is_ok_and(asks)
@@ -1351,7 +1378,13 @@ impl Operate {
                 }
                 self.show_draft(now);
             }
-            ActionStatus::Stale => self.report(T::Stale, about),
+            ActionStatus::Stale => {
+                self.report(T::Stale, about);
+                // The link connected again, and takes no choice of what it answered before.
+                if let Some(fetch) = &mut self.fetch {
+                    fetch.again = true;
+                }
+            }
             ActionStatus::NeedsConfirm => self.notice = None,
             _ => {
                 let locale = self.locale();
@@ -1560,6 +1593,9 @@ impl Operate {
             return false;
         }
         let code = latin;
+        if self.typed_ahead(code, modifiers == key.modifiers, now) {
+            return false;
+        }
         if code == Char('q') {
             return self.quit(now);
         }
@@ -1587,6 +1623,13 @@ impl Operate {
         match code {
             Esc if !self.over.is_empty() => self.close_over(now),
             BackTab if !self.over.is_empty() => {}
+            End if self
+                .over
+                .last()
+                .is_some_and(|o| matches!(o.page, over::Page::Events(_))) =>
+            {
+                self.last_event(now);
+            }
             Esc if self.settling.is_some() => {
                 // What it would have opened stays closed.
                 self.settling = None;
@@ -1832,6 +1875,8 @@ impl Operate {
 
     fn submit_request(&mut self, request: Request, from_draft: bool, now: Instant) {
         let before = self.current();
+        // Whatever the person did not confirm is over.
+        self.cards.sent = false;
         let Request {
             params,
             target,
@@ -1983,11 +2028,52 @@ impl Operate {
     }
 
     fn write(&mut self, purpose: Purpose, now: Instant) {
-        if let Some(goal) = self.goal.clone()
-            && self.ready(now)
-        {
+        let Some(goal) = self.goal.clone() else {
+            return;
+        };
+        if self.ready(now) {
             self.open_line(goal, purpose);
+        } else {
+            self.expect_text(now);
         }
+    }
+
+    /// The last key opened no input line. Without the rights nothing typed after it is sent.
+    fn expect_text(&mut self, now: Instant) {
+        let writable = self.frame.as_ref().is_some_and(ForegroundFrame::writable);
+        let opens = self.last_act.filter(|_| writable).map(|(code, ..)| code);
+        self.ahead = opens.map(|opens| Ahead {
+            opens,
+            at: now,
+            typed: false,
+        });
+    }
+
+    /// Whether this key belongs to a text that the person began to type before its input line
+    /// could open. Its letters would run other keys, and its Enter would approve the page.
+    fn typed_ahead(&mut self, code: KeyCode, plain: bool, now: Instant) -> bool {
+        use KeyCode::{Backspace, Char, Enter};
+        let Some(mut ahead) = self.ahead.take() else {
+            return false;
+        };
+        let passed = now.saturating_duration_since(ahead.at);
+        // The same key asks for the line again, unless it is held or a letter of the text.
+        let again = code == ahead.opens && !ahead.typed;
+        let text = matches!(code, Char(_) | Enter | Backspace);
+        if !text || passed > 2 * SETTLE || again && passed >= SETTLE {
+            return false;
+        }
+        ahead.at = now;
+        if !again {
+            ahead.typed = true;
+            self.hand.stay();
+            self.tell(T::TypedAhead);
+        }
+        // Enter ends the text, and with Shift it is a new line in it.
+        if code != Enter || !plain {
+            self.ahead = Some(ahead);
+        }
+        true
     }
 
     fn open_line(&mut self, goal: String, purpose: Purpose) {
@@ -1996,6 +2082,7 @@ impl Operate {
             purpose,
             editor: Editor::default(),
         }));
+        self.ahead = None;
         self.notice = None;
     }
 
@@ -2040,6 +2127,9 @@ impl Operate {
         match (s.phase, code) {
             (Phase::Questioning, Char('1'..='4' | 's')) if !self.row_shown.get() => {
                 self.show_row(now);
+                if code == Char('4') {
+                    self.expect_text(now);
+                }
             }
             (Phase::Questioning, Char(c @ '1'..='3'))
                 if self.unseen_answer(s, i64::from(c as u8 - b'0')) =>
@@ -2138,7 +2228,8 @@ impl Operate {
                     self.send(P::LaunchHold {}, None, false, now);
                 }
             }
-            (Phase::Launching, Char('e')) => self.revise_plan(now),
+            (Phase::Launching, Char('e')) => self.revise_plan(false, now),
+            (Phase::Launching, Char('v')) => self.revise_plan(true, now),
             (Phase::Launching, Char('c')) => {
                 self.ask(T::AskSeedOnly, P::LaunchSeedOnly {}, now);
             }
@@ -2155,6 +2246,12 @@ impl Operate {
                 let (action, destructive) = (row.action, row.destructive);
                 match action.map(|a| (a, menu_params(a))) {
                     Some((ActionKind::LaunchRevise, _)) => self.write(Purpose::Plan, now),
+                    Some((ActionKind::LaunchReplaceCards, _)) => {
+                        let about = About::Plan(s.goal_id.clone());
+                        if self.ready(now) {
+                            self.ask_cards(about);
+                        }
+                    }
                     Some((_, Some(params))) if destructive => {
                         self.ask(T::AskCancel, params, now);
                     }
@@ -2275,6 +2372,11 @@ impl Operate {
                     self.submit_request(*request, false, now);
                 }
             }
+            Step::EditCard(card) => {
+                if self.ready(now) {
+                    self.ask_cards(About::Held(card));
+                }
+            }
             Step::Ask {
                 title,
                 detail,
@@ -2371,6 +2473,13 @@ impl Operate {
             return false;
         }
         self.send(P::BlueprintHold { goal_id }, None, false, now);
+        if code == KeyCode::Char('e') {
+            self.ahead = Some(Ahead {
+                opens: code,
+                at: now,
+                typed: false,
+            });
+        }
         asks
     }
 

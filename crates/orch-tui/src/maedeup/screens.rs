@@ -193,6 +193,7 @@ fn help(ui: &Maedeup, r: Rect, b: &mut Buffer) -> &'static str {
         ("p", T::CmdPause),
         ("u", T::CmdUndo),
         ("b", T::CmdSummaries),
+        ("e", T::CmdEvents),
         ("w", T::CmdMakeup),
         ("t", T::BlockersPage),
         ("o", T::CmdSettings),

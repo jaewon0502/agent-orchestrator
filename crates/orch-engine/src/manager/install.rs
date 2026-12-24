@@ -141,7 +141,17 @@ fn private_dir(path: &Path) -> Result<()> {
 pub struct LoginHome {
     pub path: PathBuf,
     _seat: Option<super::turn::Seat>,
-    _folder: Option<fs::File>,
+    folder: Option<fs::File>,
+}
+
+impl Drop for LoginHome {
+    fn drop(&mut self) {
+        // A program started meanwhile holds a copy of the descriptor until it runs, and with it
+        // the lock.
+        if let Some(folder) = &self.folder {
+            let _ = folder.unlock();
+        }
+    }
 }
 
 /// Make the managed login folder `number` of `harness` when it is missing, open to its owner
@@ -172,7 +182,7 @@ pub fn login_home(paths: &StatePaths, harness: &str, number: u8) -> Result<Login
     Ok(LoginHome {
         path,
         _seat: seat,
-        _folder: folder,
+        folder,
     })
 }
 

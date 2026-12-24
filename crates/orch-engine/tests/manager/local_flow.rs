@@ -107,6 +107,8 @@ fn review_usage() -> orch_engine::manager::cli::Usage {
         output: 4,
         cache_read: 0,
         cache_write: 0,
+        usd_micros: None,
+        past_limit: None,
     }
 }
 
@@ -1383,6 +1385,18 @@ fn the_next_worker_is_told_which_required_test_failed() {
         json!(["test_calc.py::test_add"]),
         "{check}"
     );
+    // So is the person who looks at the card.
+    let facts = orch_engine::uxview::EngineFacts::new("run", 1.0);
+    let mut versions = orch_engine::uxview::TodoVersions::new();
+    let now = Fixed.now();
+    let shown = orch_engine::uxview::explained(&f.conn, &facts, now, &mut versions).unwrap();
+    let card = shown.cards.iter().find(|c| c.card_id == SIBLING).unwrap();
+    let said = card.activity.clone().unwrap().stage.unwrap();
+    assert_eq!(
+        said.key,
+        orch_contract::MessageKey::DiagnosisTestFailedAcceptance
+    );
+    assert_eq!(said.text_args["failed_test"].text, "test_calc.py::test_add");
     let told = Action::Told(&["from=handoff", "\"failed\": ["]);
     local_worker(&f, &python, SIBLING, told).unwrap();
 }
@@ -1439,6 +1453,33 @@ fn an_attempt_check_names_the_base_test_that_the_change_broke() {
         json!(["test_zero.py::test_zero"]),
         "{check}"
     );
+}
+
+#[test]
+fn a_failed_check_keeps_twenty_names_and_the_number_of_the_others() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let many: String = (0..23)
+        .map(|n| format!("def test_{n}():\n    assert add(0, 0) == 0\n\n"))
+        .collect();
+    let many = format!("from calc import add\n\n{many}");
+    let f = pinned(&python, &[("test_many.py", &many)], true);
+    let code = Action::Change("calc.py", BREAKS_ZERO, false);
+    local_worker(&f, &python, SIBLING, code).unwrap();
+    let build = attempt(&f, SIBLING);
+    check_local(&f.paths, "R1", SIBLING, &build, &python).unwrap();
+    let (named, left_out): (i64, i64) = f
+        .conn
+        .query_row(
+            "SELECT json_array_length(report, '$.failed_tests'),
+                json_extract(report, '$.failed_tests_left_out')
+                FROM check_results WHERE attempt_id = ? AND outcome = 'fail'",
+            [&build],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((named, left_out), (20, 3));
 }
 
 /// What the handoff says of tests that a file which did not load kept from running.
@@ -1498,6 +1539,17 @@ fn red_checked(source: &'static str) -> Option<Value> {
         .unwrap()
         .unwrap();
     assert_eq!(handoff["checks"][0]["stage"], "red_check", "{handoff}");
+    // How many tests were refused because they pass without the work, for the briefing.
+    let counted: i64 = f
+        .conn
+        .query_row(
+            "SELECT json_array_length(payload, '$.false_tests') FROM events
+                WHERE kind = 'check_failed'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(counted, i64::from(source.contains("assert True")));
     Some(handoff["checks"][0].clone())
 }
 

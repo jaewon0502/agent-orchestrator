@@ -10,7 +10,7 @@ use orch_contract::{
 use orch_engine::human::wire;
 use orch_engine::manager::codec::spec_to_value;
 use orch_engine::model::{Acceptance, CardKind, CardSpec};
-use orch_engine::uxview::{self, Catchup, EngineFacts, Feed, RING, TodoVersions};
+use orch_engine::uxview::{self, Catchup, Count, EngineFacts, Feed, RING, Review, TodoVersions};
 
 use super::{DAY, Db, NOW, assert_could_send, db, facts, ids};
 
@@ -768,6 +768,328 @@ fn a_card_that_goes_again_says_what_its_last_check_failed() {
     assert_eq!(feed.snapshot().cards[0].activity, Some(line));
 }
 
+/// §27.12: a card in review says how far its checks, its proofs, its judge and its merge are.
+#[test]
+fn a_card_in_review_says_how_far_it_is() {
+    let db = db();
+    db.goal("G00001", "active", "Goal");
+    db.card("C00001", "G00001", "checking", None, 50.0);
+    spec(
+        &db,
+        "C00001",
+        &CardSpec::new("chore", CardKind::Chore, "t", "g"),
+    );
+    db.attempt("A00001", "C00001", 60.0, Some(90.0));
+    set(&db, "UPDATE attempts SET result_tree = 'r'");
+    let line = |state_now: &str, review: Option<Review>| {
+        state(&db, "C00001", state_now);
+        let mut facts = facts();
+        facts.underway.review = review.map(|review| ("C00001".to_owned(), review));
+        let mut versions = TodoVersions::new();
+        let snap = uxview::explained(&db.conn, &facts, NOW, &mut versions).expect("snapshot");
+        let line = snap.cards[0].activity.clone().expect("a line");
+        let stage = line.stage.expect("a stage");
+        let args = stage.args.into_values().collect::<Vec<_>>();
+        (line.verb, stage.key, args)
+    };
+    let count = |done, total| vec![Scalar::Int(done), Scalar::Int(total)];
+    use ActivityVerb::{Checking, Judging, Merging, Proving};
+    let some = Count { done: 1, total: 3 };
+    for (at, review, shown) in [
+        (
+            "checking",
+            Some(Review::Check(some)),
+            (Checking, MessageKey::StageCheckProgress, count(1, 3)),
+        ),
+        // Another card has its turn.
+        (
+            "checking",
+            None,
+            (Checking, MessageKey::StageChecking, vec![]),
+        ),
+        (
+            "checking",
+            Some(Review::Prove(some)),
+            (Proving, MessageKey::ProofProgress, count(1, 3)),
+        ),
+        (
+            "judging",
+            Some(Review::Judge),
+            (Judging, MessageKey::StageJudging, vec![]),
+        ),
+        (
+            "merging",
+            Some(Review::Recheck),
+            (Merging, MessageKey::StageMergeRecheck, vec![]),
+        ),
+        ("merging", None, (Merging, MessageKey::StageMerging, vec![])),
+    ] {
+        assert_eq!(line(at, review), shown, "{at} {review:?}");
+    }
+
+    // Until a judge takes it, the last result stays (§26.2).
+    set(
+        &db,
+        "INSERT INTO check_results (repo_id, purpose, from_tree, tree, config_key, outcome, \
+         report, card_id, attempt_id, checked_at) VALUES ('R00001', 'attempt', 't', 'r', 'k', \
+         'pass', '{\"ran\": [\"nonexec\", \"full_test\"]}', 'C00001', 'A00001', 91.0)",
+    );
+    let passed = MessageKey::StageChecksPassed;
+    assert_eq!(
+        line("judging", None),
+        (Judging, passed, vec![Scalar::Int(2)])
+    );
+    set(
+        &db,
+        "INSERT INTO verdicts (id, card_id, attempt_id, head_sha, patch_id, diff_sha256, \
+         verifier_offering, diversity, rubric_version, verdict, findings, repro_tests, \
+         created_at) VALUES ('V1', 'C00001', 'A00001', 'h', 'p', 'd', 'v', 'cross_vendor', \
+         'r', 'ERROR', '[]', '[]', 92.0)",
+    );
+    let error = MessageKey::StageJudgeError;
+    assert_eq!(line("judging", None), (Judging, error, vec![]));
+
+    // A conflict sends it back to a worker, until that one ends.
+    db.merge("M1", "C00001", 95.0);
+    set(
+        &db,
+        "UPDATE merges SET status = 'conflict', merged_at = NULL",
+    );
+    assert_eq!(line("ready", None).1, MessageKey::StageMergeConflict);
+    db.attempt("A00002", "C00001", 96.0, None);
+    assert_eq!(line("running", None).1, MessageKey::StageMergeConflict);
+}
+
+/// §27.3: a card says why it stands and when it goes on in the contract's own words, and a held
+/// one what the manager wrote down.
+#[test]
+fn a_card_that_stands_says_why_in_the_words_of_the_contract() {
+    let db = db();
+    db.goal("G00001", "active", "Goal");
+    for (id, state, hold) in [
+        ("C00001", "ready", None),
+        ("C00002", "waiting", None),
+        ("C00003", "held", Some("strikes")),
+        ("C00004", "held", Some("human_undo")),
+    ] {
+        db.card(id, "G00001", state, hold, 50.0);
+        let mut chore = CardSpec::new(id, CardKind::Chore, "t", "g");
+        if id == "C00002" {
+            chore.depends_on = vec!["C00001".to_owned()];
+        }
+        spec(&db, id, &chore);
+    }
+    let until = NOW + 40.0;
+    db.conn
+        .execute(
+            "INSERT INTO card_retry (card_id, not_before, judge_excluded, blocked_vendors, \
+             updated_at) VALUES ('C00001', ?, '{}', '[]', 50.0)",
+            [until],
+        )
+        .expect("retry");
+    let long = format!("three failures: {}", "x".repeat(400));
+    db.conn
+        .execute(
+            "UPDATE cards SET hold_reason = ? WHERE id = 'C00003'",
+            [&long],
+        )
+        .expect("reason");
+    set(
+        &db,
+        "UPDATE cards SET hold_reason = 'human_undo' WHERE id = 'C00004'",
+    );
+    let feed = start(&db);
+    let cards = &feed.snapshot().cards;
+    let why = |n: usize| {
+        let stall = cards[n].stall.clone().expect("a reason");
+        (stall.reason, stall.class, stall.blocked_by)
+    };
+    use orch_contract::{StallClass, StallCode};
+    assert_eq!(why(0), (StallCode::RetryAt, StallClass::Environment, None));
+    assert_eq!(cards[0].retry_at, Some(until));
+    let first = Some("C00001".to_owned());
+    assert_eq!(why(1), (StallCode::Dependency, StallClass::Order, first));
+    assert_eq!(
+        why(2),
+        (StallCode::HeldStrikes, StallClass::Implementation, None)
+    );
+    let told = cards[2].hold_reason.clone().expect("the reason");
+    assert_eq!((told.text.as_str(), told.truncated), (&long[..300], true));
+    assert_eq!(told.origin, TextOrigin::Worker);
+    assert_eq!(why(3).0, StallCode::HeldHumanUndo);
+    assert_eq!(cards[3].hold_reason, None, "its kind says all there is");
+    assert_eq!(cards[1].retry_at, None);
+}
+
+/// §26.13: what is left of a goal and of its cards comes from what they took before, and moves
+/// on once a minute, not with every write.
+#[test]
+fn what_is_left_is_told_from_the_records_and_moves_once_a_minute() {
+    let mut db = db();
+    db.goal("G00001", "active", "Goal");
+    set(&db, "UPDATE goals SET phase = 'running'");
+    let chore = CardSpec::new("chore", CardKind::Chore, "t", "g");
+    for (id, card) in [("C00001", "running"), ("C00002", "waiting")] {
+        db.card(id, "G00001", card, None, 50.0);
+        spec(&db, id, &chore);
+    }
+    db.conn
+        .execute("UPDATE cards SET created_at = ?", [NOW - 90.0])
+        .expect("launched");
+    db.attempt("A00001", "C00001", NOW - 70.0, None);
+    let left = |feed: &Feed| {
+        let snap = feed.snapshot();
+        let of = |eta: Option<orch_contract::EtaEstimate>| {
+            let eta = eta?;
+            assert!(eta.from_history && !eta.provisional);
+            Some((eta.elapsed_s, eta.min_s?, eta.max_s?))
+        };
+        (of(snap.goals[0].eta.clone()), of(snap.cards[0].eta.clone()))
+    };
+    let mut feed = start(&db);
+    assert_eq!(left(&feed), (None, None), "nothing was measured");
+
+    let records = |db: &mut Db, stage: &str, size: Option<&str>, n: usize| {
+        orch_store::write(&mut db.conn, |tx| {
+            let model = (stage == "chore_to_end").then_some("claude-opus");
+            for took in [100.0, 300.0, 400.0, 500.0, 9000.0].into_iter().take(n) {
+                orch_store::v4::record_duration_stat(tx, stage, model, size, took, 1.0)?;
+            }
+            Ok(())
+        })
+        .expect("records");
+    };
+    records(&mut db, "goal_card", None, 4);
+    step(&db, &mut feed, NOW);
+    assert_eq!(left(&feed).0, None, "four are too few");
+    set(&db, "DELETE FROM duration_stats");
+    records(&mut db, "goal_card", None, 5);
+    records(&mut db, "chore_to_end", Some("small"), 5);
+    step(&db, &mut feed, NOW);
+    // Two cards, of which the manager saw no work yet; the attempt began before it did.
+    let goal = Some((60, 600, 1000));
+    assert_eq!(left(&feed), (goal, Some((60, 240, 440))));
+    assert_eq!(feed.snapshot().cards[1].eta, None, "it did not begin");
+
+    // A write in between tells nothing new of the goal.
+    db.goal("G00002", "active", "Other");
+    let sent = step(&db, &mut feed, NOW + 5.0);
+    let of_goal = |e: &&UxEvent| matches!(&e.body, UxEventBody::GoalUpsert { goal } if goal.goal_id == "G00001");
+    assert_eq!(sent.iter().filter(of_goal).count(), 0);
+    // With nothing written it goes on all the same.
+    assert!(step(&db, &mut feed, NOW + 40.0).is_empty());
+    step(&db, &mut feed, NOW + 70.0);
+    assert_eq!(left(&feed), (Some((120, 570, 970)), Some((120, 180, 380))));
+
+    // In review the time since the end of the attempt counts.
+    records(&mut db, "chore_review", Some("small"), 5);
+    db.conn
+        .execute("UPDATE attempts SET ended_at = ?", [NOW + 70.0])
+        .expect("ended");
+    state(&db, "C00001", "checking");
+    step(&db, &mut feed, NOW + 71.0);
+    let eta = feed.snapshot().cards[0].eta.clone().expect("an estimate");
+    assert_eq!(
+        (eta.stage.as_str(), eta.elapsed_s, eta.min_s, eta.max_s),
+        ("review", 0, Some(300), Some(500))
+    );
+
+    // Past the range only a reason is left, when there is one.
+    step(&db, &mut feed, NOW + 2000.0);
+    assert_eq!(feed.snapshot().goals[0].eta, None);
+    db.attempt("A00000", "C00001", 10.0, Some(20.0));
+    step(&db, &mut feed, NOW + 2001.0);
+    assert_eq!(feed.snapshot().goals[0].eta, None, "tried before all that");
+    state(&db, "C00001", "running");
+    db.attempt("A00002", "C00001", NOW + 80.0, None);
+    step(&db, &mut feed, NOW + 2002.0);
+    assert_eq!(
+        feed.snapshot().cards[0].eta,
+        None,
+        "an attempt is not late because of the ones before it"
+    );
+    let late = feed.snapshot().goals[0].eta.clone().expect("a reason");
+    assert_eq!((late.min_s, late.max_s), (None, None));
+    let why = late.overrun_reason.expect("why");
+    assert_eq!(why.key, MessageKey::EtaOverrunRetrying);
+    assert_eq!(why.args["retries"], Scalar::Int(1));
+
+    // A person decides: how long that takes is nothing the records know.
+    set(
+        &db,
+        "UPDATE cards SET state = 'held', hold_kind = 'card_problem'",
+    );
+    step(&db, &mut feed, NOW + 2003.0);
+    assert_eq!(feed.snapshot().goals[0].eta, None);
+}
+
+/// §26.13: the time a goal waited is no work of it, and what is done is not left.
+#[test]
+fn a_wait_and_the_cards_that_are_done_are_not_in_what_is_left_of_a_goal() {
+    let mut db = db();
+    db.goal("G00001", "active", "Goal");
+    set(&db, "UPDATE goals SET phase = 'running'");
+    let chore = CardSpec::new("chore", CardKind::Chore, "t", "g");
+    for (id, at) in [
+        ("C00001", "ready"),
+        ("C00002", "ready"),
+        ("C00003", "waiting"),
+    ] {
+        db.card(id, "G00001", at, None, NOW);
+        spec(&db, id, &chore);
+    }
+    db.conn
+        .execute("UPDATE cards SET created_at = ?", [NOW])
+        .expect("launched");
+    orch_store::write(&mut db.conn, |tx| {
+        for took in [600.0; 5] {
+            orch_store::v4::record_duration_stat(tx, "goal_card", None, None, took, 1.0)?;
+            let small = Some("small");
+            orch_store::v4::record_duration_stat(tx, "chore_review", None, small, took, 1.0)?;
+        }
+        Ok(())
+    })
+    .expect("records");
+    let left = |feed: &Feed| {
+        let eta = feed.snapshot().goals[0].eta.clone()?;
+        Some((eta.elapsed_s, eta.max_s))
+    };
+    let mut feed = start(&db);
+    step(&db, &mut feed, NOW + 300.0);
+    assert_eq!(left(&feed), Some((300, Some(1500))));
+
+    // The person pauses for a night, with the first card in review.
+    db.attempt("A00001", "C00001", NOW, Some(NOW + 300.0));
+    state(&db, "C00001", "judging");
+    let pause = |value: &str| {
+        let sql = format!("INSERT OR REPLACE INTO kv VALUES ('paused', '{value}', 1.0)");
+        set(&db, &sql);
+    };
+    pause(r#"{"since": 1.0}"#);
+    step(&db, &mut feed, NOW + 360.0);
+    assert_eq!(left(&feed), None);
+    pause("false");
+    step(&db, &mut feed, NOW + 36_000.0);
+    assert_eq!(left(&feed), Some((36_000, Some(1800))));
+    let card = feed.snapshot().cards[0].eta.clone().expect("in review");
+    assert_eq!((card.elapsed_s, card.max_s), (0, Some(600)));
+
+    // One card is done four minutes later.
+    db.conn
+        .execute(
+            "UPDATE cards SET state = 'merged', updated_at = ? WHERE id = 'C00001'",
+            [NOW + 36_240.0],
+        )
+        .expect("merged");
+    step(&db, &mut feed, NOW + 36_300.0);
+    assert_eq!(left(&feed), Some((36_300, Some(1140))));
+
+    // With no card left there is nothing the records of a card could tell.
+    set(&db, "UPDATE cards SET state = 'merged'");
+    step(&db, &mut feed, NOW + 36_360.0);
+    assert_eq!(left(&feed), None);
+}
+
 /// §27.6: what finished is told once, by the refresh that first sees it.
 #[test]
 fn a_merge_a_proof_a_preview_and_a_briefing_are_each_told_once() {
@@ -843,7 +1165,7 @@ fn a_merge_a_proof_a_preview_and_a_briefing_are_each_told_once() {
     let proof = preview.proof.as_ref().expect("its proof");
     assert_eq!(proof.bundle_id, "G1-M1-1");
 
-    uxview::briefing::generate_goal_done_briefing(&mut db.conn, "G1", 0.7, NOW + 4.0)
+    uxview::briefing::generate_goal_done_briefing(&mut db.conn, None, "G1", 0.7, NOW + 4.0)
         .expect("briefing")
         .expect("a briefing");
     let events = step(&db, &mut feed, NOW + 4.0);
@@ -905,7 +1227,7 @@ fn banners_come_and_go_as_events() {
         expires_at: Some(NOW + 10.0),
     };
     feed.emit(vec![UxEventBody::Banner { banner: receipt }], NOW + 1.0);
-    uxview::briefing::generate_goal_done_briefing(&mut db.conn, "G1", 0.7, NOW + 2.0)
+    uxview::briefing::generate_goal_done_briefing(&mut db.conn, None, "G1", 0.7, NOW + 2.0)
         .expect("briefing")
         .expect("a briefing");
     step(&db, &mut feed, NOW + 2.0);

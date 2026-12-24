@@ -325,6 +325,14 @@ pub(super) fn sheet(v: &Side, attempt: &str) -> Option<Sheet> {
     })
 }
 
+pub(super) fn log_lines(page: &RawLogPage, out: &mut Lines) {
+    for text in &page.lines {
+        let more = if text.truncated { "…" } else { "" };
+        let text = plain(&text.text.replace('\t', "    "));
+        out.push(Line::from(span(format!("{text}{more}"), TEXT)));
+    }
+}
+
 pub(super) fn log_sheet(v: &Side) -> Option<Sheet> {
     let (l, watched) = (v.l, v.peek?);
     let log = watched.log.as_ref()?;
@@ -340,10 +348,8 @@ pub(super) fn log_sheet(v: &Side) -> Option<Sheet> {
     );
     let mut lines = Lines::new();
     let shown = log.shown.as_ref().filter(|p| p.page == log.page);
-    for text in shown.map_or(&[][..], |p| &p.lines) {
-        let more = if text.truncated { "…" } else { "" };
-        let text = plain(&text.text.replace('\t', "    "));
-        lines.push(Line::from(span(format!("{text}{more}"), TEXT)));
+    if let Some(page) = shown {
+        log_lines(page, &mut lines);
     }
     if log.failed {
         lines.push(Line::from(span(T::LogFailed.text(l), RED)));
@@ -389,7 +395,7 @@ impl Operate {
     /// Whether the page follows its newest line (§26.3).
     pub(super) fn follows(&self) -> bool {
         let page = self.over.last().map(|o| &o.page);
-        matches!(page, Some(Page::Peek(..) | Page::Log))
+        matches!(page, Some(Page::Peek(..) | Page::Log | Page::Ended(_)))
     }
 
     pub(super) fn fresh(&self) -> usize {
@@ -415,6 +421,7 @@ impl Operate {
                     watched.open_log();
                 }
             }
+            Some(Page::Ended(_)) => {}
             _ => return,
         }
         self.follow.set(true);

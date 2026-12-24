@@ -308,13 +308,16 @@ impl Operate {
     /// What the engine is making, and how long it has been at it.
     pub(super) fn waiting(&self, l: Locale, s: &Phase0Session, what: T) -> Line<'static> {
         let mut text = what.text(l).to_owned();
-        if let Some(since) = self.history.since(&s.goal_id) {
+        let run = s.running.as_ref();
+        let since = run.map(|run| run.started_at);
+        if let Some(since) = since.or_else(|| self.history.since(&s.goal_id)) {
             let passed = self.engine_now(Instant::now()) - since;
+            let left = run.and_then(|run| estimate::rest(l, run.eta.as_ref()?, passed));
             text = format!(
                 "{text} {} {} · {}",
                 T::Elapsed.text(l),
                 estimate::clock(passed),
-                T::LeftUnknown.text(l)
+                left.as_deref().unwrap_or(T::LeftUnknown.text(l))
             );
         }
         Line::from(span(text, GOLD))

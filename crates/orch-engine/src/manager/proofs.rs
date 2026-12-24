@@ -30,6 +30,7 @@ use crate::phase0::proof::{
     store_bundle,
 };
 use crate::state::StatePaths;
+use crate::uxview::{Count, ProofRun, Shared, Turn};
 
 /// How long a milestone waits after its proofs could not be started at all.
 const RETRY_S: f64 = 60.0;
@@ -48,6 +49,8 @@ pub(super) struct Proofs {
     retry_at: BTreeMap<(String, &'static str), f64>,
     /// The folders of the M1 previews, made from those proofs.
     previews: Previews,
+    /// Where the screens read how far the run is.
+    underway: Shared,
 }
 
 struct Job {
@@ -69,6 +72,7 @@ impl Job {
         &self,
         git: &Canonical,
         stopped: &dyn Fn() -> bool,
+        told: &dyn Fn(usize, usize),
     ) -> std::result::Result<ProofBundle, &'static str> {
         let dir = tempfile::Builder::new()
             .prefix("orch-proof-")
@@ -94,6 +98,7 @@ impl Job {
                 now: self.now,
             },
             stopped,
+            told,
         )
         .map_err(|_| "the proofs could not be recorded")
     }
@@ -179,18 +184,20 @@ impl CardProofs {
         json!([self.named, self.job.steps, scores])
     }
 
-    /// Run them. An error is trouble of this machine.
+    /// Run them, and tell `turn` how many are done. An error is trouble of this machine.
     pub(super) fn run(
         &self,
         git: &Canonical,
         stopped: &dyn Fn() -> bool,
+        turn: &Turn,
     ) -> std::result::Result<Proved, &'static str> {
         if self.job.steps.len() < self.named {
             return Ok(Proved::Undecided(
                 "the card names a driving proof the design does not have",
             ));
         }
-        let bundle = self.job.run(git, stopped)?;
+        let told = |done, total| turn.proved(done, total);
+        let bundle = self.job.run(git, stopped, &told)?;
         let bundle = self.made.get_or_init(|| bundle);
         let required = || bundle.artifacts.iter().filter(|a| a.required);
         if bundle_gate_passed(bundle) {
@@ -349,6 +356,15 @@ impl Drop for Proofs {
 }
 
 impl Proofs {
+    pub(super) fn telling(underway: Shared) -> Self {
+        Self {
+            task: None,
+            retry_at: BTreeMap::new(),
+            previews: Previews::default(),
+            underway,
+        }
+    }
+
     pub(super) fn busy(&self) -> bool {
         self.task.is_some() || self.previews.busy()
     }
@@ -368,6 +384,7 @@ impl Proofs {
         let Some(task) = self.task.take_if(|t| t.thread.is_finished()) else {
             return Ok(shown);
         };
+        self.underway.set_proofs(None);
         let result = task
             .thread
             .join()
@@ -453,9 +470,17 @@ impl Proofs {
                     now,
                 };
                 let (git, stop) = (Arc::clone(git), Arc::clone(&cancel));
+                let (goal, underway) = (goal_id.clone(), self.underway.clone());
+                let told = move |done, total| {
+                    underway.set_proofs(Some(ProofRun {
+                        goal_id: goal.clone(),
+                        milestone,
+                        count: Count { done, total },
+                    }));
+                };
                 let thread = std::thread::Builder::new()
                     .name("orch-proof".to_owned())
-                    .spawn(move || job.run(&git, &|| stop.load(Ordering::Relaxed)))
+                    .spawn(move || job.run(&git, &|| stop.load(Ordering::Relaxed), &told))
                     .map_err(|_| Error::Invalid("cannot start the proof thread"))?;
                 self.task = Some(Task {
                     goal_id,
@@ -550,7 +575,14 @@ mod tests {
                 on_base: BasePolarity::MustFail,
                 proofs: proofs.as_ref(),
             };
-            let report = execution::run(&local, &job, None, &[], &Baselines::default());
+            let report = execution::run(
+                &local,
+                &job,
+                None,
+                &[],
+                &Baselines::default(),
+                &Shared::default().check(&card.id, 2),
+            );
             if let Some(proofs) = &proofs {
                 proofs.store(&mut db)?;
             }
@@ -606,7 +638,10 @@ mod tests {
         card.spec.proofs = vec!["p9".to_owned()];
         let main = git.rev_parse(MAIN_REF)?;
         let proofs = CardProofs::of(&db, &git, &paths, &card, (&main, &main), 5.0)?;
-        let proved = proofs.ok_or("proofs")?.run(&git, &|| false)?;
+        let proved =
+            proofs
+                .ok_or("proofs")?
+                .run(&git, &|| false, &Shared::default().recheck("C1"))?;
         assert!(matches!(proved, Proved::Undecided(_)));
         Ok(())
     }

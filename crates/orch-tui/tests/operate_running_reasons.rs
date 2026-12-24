@@ -267,7 +267,7 @@ fn each_card_says_its_state_its_reason_and_who_acts() {
     let mut seen = 0;
     for (state, texts) in [
         ("held", &[T::CardHeld, T::Why, T::YouDecide][..]),
-        ("waiting_env", &[T::CardEnv, T::SeeOnly]),
+        ("waiting_env", &[T::CardEnv, T::YouDecide]),
         ("judging", &[T::CardJudging, T::NoAsk]),
         ("waiting", &[T::CardWaiting, T::NotGiven, T::NoAsk]),
         ("running", &[T::CardRunning, T::NoAsk]),
@@ -464,9 +464,14 @@ fn a_hold_without_a_row_is_still_explained_and_answers_nothing() {
 
 #[test]
 fn a_decision_this_page_cannot_send_is_not_one_that_waits_here() {
-    // The only row is a package request, which the engine does not run yet.
+    // The only rows are package requests that do not say what a yes or a no is.
     let mut data = scenario("package_request_review");
     data["responses"] = json!([]);
+    mutate(&mut data, &mut |map| {
+        if map.get("action") == Some(&json!("package_decide")) {
+            map.insert("params".into(), json!([]));
+        }
+    });
     let mut mock = MockEngine::from_json(&data.to_string()).unwrap();
     mock.play_to_end().unwrap();
     let rows = mock.state().todo.decide_now.len();
@@ -846,17 +851,17 @@ fn a_number_stands_beside_the_one_choice_of_a_hold_that_it_runs() {
     keys.dedup();
     assert_eq!(keys.len(), all, "a number twice: {rows:?}");
     let key_of = |label: K| rows.iter().find(|(l, _)| *l == label).unwrap().1;
-    // The engine gives `3` to editing too, which this page cannot do: `3` runs the other.
+    // The engine gives `3` to editing too, which has the key of the editor: `3` runs the other.
     assert_eq!(key_of(K::ActionHoldEditCardLabel), None);
+    let edit = format!("v  {}", wording(K::ActionHoldEditCardLabel));
+    assert!(r.draw().contains(&edit), "{}", r.draw());
     assert_eq!(key_of(K::ActionHoldSkipCardLabel), Some('3'));
     // `4` means two choices that both run here, so it picks neither.
     assert_eq!(key_of(K::ActionHoldOpenWorkspaceLabel), None);
     assert_eq!(key_of(K::ActionHoldWorkspaceDoneLabel), None);
-    // The page says that editing is not possible here, and how to pick a row with no number.
+    // The page says how to pick a row with no number.
     let shown = r.draw();
-    let edit = wording(K::ActionHoldEditCardLabel);
-    let edit = shown.lines().find(|l| l.contains(&edit)).unwrap();
-    assert!(edit.contains(ko(T::Unsupported)), "{edit}");
+    assert!(!shown.contains(ko(T::Unsupported)), "{shown}");
     assert!(shown.contains(ko(T::KeysHold)), "{shown}");
     r.key('4');
     assert_eq!(r.screen.notice(), Some(T::PickAnswer));
@@ -1012,7 +1017,7 @@ fn a_number_runs_its_own_choice_in_any_order_and_with_any_choice_missing() {
             assert!(numbered.len() <= 1, "{sent:?}: {rows:?}");
             r.key(key);
             r.settle();
-            // Editing alone keeps its number, and says that it cannot run here.
+            // Editing has no number: `v` opens the editor.
             let named = numbered.first().map(|(label, _)| *label);
             assert_eq!(
                 runs(&r),

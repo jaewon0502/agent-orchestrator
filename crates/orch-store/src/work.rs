@@ -924,7 +924,7 @@ pub struct LedgerRow<'a> {
     pub duration_s: Option<f64>,
 }
 
-/// Append a ledger row; returns its id.
+/// Append a ledger row, which says whether bought credits paid for the call (§12); returns its id.
 ///
 /// # Errors
 /// A database failure.
@@ -951,7 +951,15 @@ pub fn ledger_append(
             row.duration_s
         ],
     )?;
-    Ok(tx.last_insert_rowid())
+    let id = tx.last_insert_rowid();
+    if crate::user_version(tx)? >= 5 {
+        let paid = crate::routes::spends_credits(tx, row.offering_id, ts)?;
+        tx.execute(
+            "UPDATE ledger SET paid = ?1 WHERE id = ?2",
+            params![paid, id],
+        )?;
+    }
+    Ok(id)
 }
 
 /// Record the attempt's `content_id` (an empty id is stored as NULL).

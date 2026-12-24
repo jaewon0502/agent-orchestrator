@@ -1113,7 +1113,10 @@ impl Engine<'_> {
                     &[("card", &c.id), ("attempt", &a.id)],
                     evidence.as_ref().map_or_else(
                         || json!({"stage":checks,"infra":checks=="infra"}),
-                        |ev| json!({"stage":ev.stage,"infra":false,"failures":ev.failures}),
+                        |ev| {
+                            json!({"stage":ev.stage,"infra":false,"failures":ev.failures,
+                            "false_tests":ev.tests.false_tests})
+                        },
                     ),
                     now,
                 )?;

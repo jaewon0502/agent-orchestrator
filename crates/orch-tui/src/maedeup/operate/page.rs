@@ -154,6 +154,8 @@ pub(super) enum Step {
     /// The same for one entry of a menu: the lines of the page that show it, as [`Module::draw`]
     /// adds them. An entry that is out of view is shown instead.
     CopyEntry(String, (usize, usize)),
+    /// Open the specification of this held card in the person's editor.
+    EditCard(String),
     /// Open the screenshot with this id once the engine has checked its file.
     Picture(Box<ProofBundle>, String),
     /// Run the page's lookup again.

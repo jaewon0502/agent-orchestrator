@@ -102,6 +102,12 @@ fn apply_files_with_routes(
     if !with_rubric {
         files.remove("rubrics/default.md");
     }
+    let files = files.into_iter().map(|(k, v)| (k.into(), v.into()));
+    keep_snapshot(conn, &files.collect(), at);
+}
+
+/// Store the applied bundle `files` as `orch policy apply` does.
+fn keep_snapshot(conn: &Connection, files: &std::collections::BTreeMap<String, String>, at: i64) {
     let pairs = serde_json::to_vec(&files.iter().collect::<Vec<_>>()).unwrap();
     let hash: String = Sha256::digest(pairs)
         .iter()
@@ -109,7 +115,7 @@ fn apply_files_with_routes(
         .collect();
     conn.execute(
         "INSERT INTO policy_snapshots(hash, files, applied_at) VALUES (?, ?, ?)",
-        (hash, serde_json::to_string(&files).unwrap(), at),
+        (hash, serde_json::to_string(files).unwrap(), at),
     )
     .unwrap();
 }
@@ -373,6 +379,8 @@ impl Adapter for Fake<'_> {
                 output: 20,
                 cache_read: 5,
                 cache_write: 0,
+                usd_micros: None,
+                past_limit: None,
             }
         } else {
             Usage::default()

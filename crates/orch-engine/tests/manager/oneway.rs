@@ -316,13 +316,13 @@ fn the_briefings_name_every_such_change_and_who_let_it_in() {
     };
     let human = (OneWayKind::DbMigration, "human".to_owned());
     let at = Fixed.now();
-    let goal = briefing::generate_goal_done_briefing(&mut f.conn, "G1", 0.7, at).unwrap();
+    let goal = briefing::generate_goal_done_briefing(&mut f.conn, None, "G1", 0.7, at).unwrap();
     assert_eq!(told(goal), human);
     let away = briefing::generate_away_briefing(&mut f.conn, at - 1.0, 0.7, at).unwrap();
     assert_eq!(told(away), human);
     // An undone change is on main no longer.
     let undone = "UPDATE cards SET state = 'held', hold_kind = 'human_undo'";
     f.conn.execute(undone, []).unwrap();
-    let goal = briefing::generate_goal_done_briefing(&mut f.conn, "G1", 0.7, at).unwrap();
+    let goal = briefing::generate_goal_done_briefing(&mut f.conn, None, "G1", 0.7, at).unwrap();
     assert_eq!(goal.unwrap().one_way, []);
 }

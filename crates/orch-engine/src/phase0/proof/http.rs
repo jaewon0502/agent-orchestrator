@@ -286,6 +286,7 @@ http.server.HTTPServer((os.environ["HOST"], int(os.environ["PORT"])), App).serve
                 now: 500.0,
             },
             &|| false,
+            &|_, _| {},
         )
         .unwrap();
         let [works, wrong, missing] = &bundle.artifacts[..] else {

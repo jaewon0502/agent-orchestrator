@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use orch_contract::{MessageKey, Scalar};
 use orch_engine::admission::{
     H_WINDOW_S, MAC_PERIOD_S, MAX_WAIT_S, Mode, SHED_INTERVAL_S, STABLE_S, prior_peak,
 };
@@ -273,6 +274,19 @@ fn resident_runs_red_pin_build_review_and_merge_without_named_commands() {
     assert_eq!(f.calls.get(), 2);
     assert_eq!(judge.calls, 2);
     assert_eq!(f.records(), 2);
+    // How long each card took to its end teaches what is left of the next one (§26.13).
+    let mut taught = f
+        .conn
+        .prepare(
+            "SELECT stage FROM duration_stats WHERE stage LIKE '%_to_end' \
+             OR stage LIKE '%_review' ORDER BY stage",
+        )
+        .unwrap();
+    let taught = taught.query_map([], |r| r.get::<_, String>(0)).unwrap();
+    assert_eq!(
+        taught.collect::<Result<Vec<_>, _>>().unwrap(),
+        ["build_review", "build_to_end", "test_review", "test_to_end"]
+    );
     assert_eq!(f.git.rev_parse("refs/heads/main^").unwrap(), initial);
     // The commit is by the person whose repository it reaches.
     let args = ["log", "-1", "--format=%an <%ae>|%cn <%ce>", "main"];
@@ -3223,6 +3237,21 @@ fn answers(socket: &std::path::Path, lines: &[&str]) -> Vec<serde_json::Value> {
     lines.iter().map(one).collect()
 }
 
+/// Ask for the snapshot until the first card's line is at the stage `key`. Its arguments.
+fn at_stage(socket: &std::path::Path, key: &str, done: Option<i64>) -> serde_json::Value {
+    let started = std::time::Instant::now();
+    loop {
+        let snapshot = ask(socket, SNAPSHOT);
+        let stage = &snapshot["result"]["cards"][0]["activity"]["stage"];
+        let args = &stage["args"];
+        if stage["key"] == key && done.is_none_or(|n| args["done"] == n) {
+            return args.clone();
+        }
+        assert!(started.elapsed().as_secs() < 30, "never at {key}: {stage}");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 const SNAPSHOT: &str = r#"{"v":1,"id":"q-1","op":"ux_query","args":{"name":"snapshot"}}"#;
 
 fn act_line(action: &str) -> String {
@@ -3617,6 +3646,9 @@ fn a_person_is_answered_while_a_check_runs() {
             assert!(Instant::now() < deadline, "the check never started");
             std::thread::sleep(Duration::from_millis(10));
         }
+        // The change was inspected, and its one criterion runs.
+        let args = at_stage(&socket, "stage.check_progress", Some(1));
+        assert_eq!(args["total"], 2);
         // An action, unlike a query, is answered on the manager thread only.
         let started = Instant::now();
         (ask(&socket, &act_line("pause")), started.elapsed())
@@ -3635,6 +3667,37 @@ fn a_person_is_answered_while_a_check_runs() {
 
 #[test]
 fn a_person_is_answered_while_a_merge_recheck_runs() {
+    let Some((f, initial, pause)) = during_a_recheck(|socket| ask(socket, &act_line("pause")))
+    else {
+        return;
+    };
+    assert_eq!(pause["result"]["status"], "done", "{pause}");
+    // The pause, seen once the recheck returned, keeps the change off main.
+    assert_eq!(row(&f, CARD).state, "queued");
+    assert_eq!(f.git.rev_parse(MAIN).unwrap(), initial);
+}
+
+#[test]
+fn a_goal_cancelled_while_its_merge_is_rechecked_stays_off_main() {
+    let Some((f, initial, answer)) = during_a_recheck(|socket| {
+        let line = act_params("r-1", "goal_cancel", "null", r#""goal_id":"G1""#);
+        let asked = ask(socket, &line);
+        ask(socket, &confirm_line("r-2", &asked))
+    }) else {
+        return;
+    };
+    assert_eq!(answer["result"]["status"], "accepted", "{answer}");
+    assert_eq!(f.git.rev_parse(MAIN).unwrap(), initial);
+    let (cards, snapshots) = left_over(&f);
+    assert_eq!((cards[CARD].as_str(), snapshots), ("cancelled", 0));
+    assert!(work::list_queued_merges(&f.conn, "R1").unwrap().is_empty());
+}
+
+/// What `person` hears over the socket while the recheck of the card's merge runs, with `main`
+/// as it was before that step and the one after it.
+fn during_a_recheck(
+    person: impl FnOnce(&Path) -> serde_json::Value + Send + 'static,
+) -> Option<(Registered, String, serde_json::Value)> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
@@ -3660,9 +3723,7 @@ fn a_person_is_answered_while_a_merge_recheck_runs() {
         }
     }
 
-    let Some(python) = pytest::python() else {
-        return;
-    };
+    let python = pytest::python()?;
     let mut spec = chore(CARD);
     spec.done_criteria.push(DoneCriterion {
         runner: "pytest".into(),
@@ -3674,7 +3735,7 @@ fn a_person_is_answered_while_a_merge_recheck_runs() {
         },
     });
     let f = Registered::with_card(spec);
-    // The pause goes once the recheck's own process runs.
+    // The person asks once the recheck's own process runs.
     let runs = f.paths.root.join("test-runs");
     let test = format!(
         "import time\n\ndef test_slow():\n    with open({:?}, 'a') as runs:\n        runs.write('run\\n')\n    time.sleep(2)\n",
@@ -3695,7 +3756,7 @@ fn a_person_is_answered_while_a_merge_recheck_runs() {
     let db = f.paths.db();
     let judged = Arc::new(AtomicUsize::new(0));
     let mut flaky = Flaky(f.paths.db(), runs.clone(), Arc::clone(&judged));
-    let person = std::thread::spawn(move || {
+    let asks = std::thread::spawn(move || {
         let conn = orch_store::open(&db).unwrap();
         let deadline = Instant::now() + Duration::from_secs(60);
         while read::get_card(&conn, CARD).unwrap().unwrap().state != "merging" {
@@ -3706,16 +3767,16 @@ fn a_person_is_answered_while_a_merge_recheck_runs() {
             assert!(Instant::now() < deadline, "the recheck never started");
             std::thread::sleep(Duration::from_millis(10));
         }
+        at_stage(&socket, "stage.merge_recheck", None);
         let started = Instant::now();
-        (ask(&socket, &act_line("pause")), started.elapsed())
+        (person(&socket), started.elapsed())
     });
     resident.step(&mut flaky).unwrap();
-    let (pause, took) = person.join().unwrap();
-    assert_eq!(pause["result"]["status"], "done", "{pause}");
+    let (answer, took) = asks.join().unwrap();
     assert!(took < Duration::from_secs(1), "{took:?}");
-    // The pause, seen once the recheck returned, keeps the change off main.
-    assert_eq!(row(&f, CARD).state, "queued");
-    assert_eq!(f.git.rev_parse(MAIN).unwrap(), initial);
+    resident.step(&mut flaky).unwrap();
+    drop(resident);
+    Some((f, initial, answer))
 }
 
 #[test]
@@ -4049,6 +4110,106 @@ fn shows_plan(answer: &serde_json::Value) -> bool {
             .iter()
             .any(|i| i["item_id"] == "control_apply:all")
     })
+}
+
+/// `goal_cancel` of G1, and the answer once the person confirmed it.
+fn cancel_goal(resident: &mut Resident<'_, &Script>, socket: &Path) -> serde_json::Value {
+    let line = act_params("r-cancel", "goal_cancel", "null", r#""goal_id":"G1""#);
+    let asked = answer_while_waiting(resident, socket, line);
+    let challenge = &asked["result"]["challenge"];
+    assert_eq!(challenge["human_only"], false, "{asked}");
+    assert_eq!(challenge["op_label"]["key"], "confirm.goal_cancel");
+    answer_while_waiting(resident, socket, confirm_line("r-cancel-yes", &asked))
+}
+
+/// The card states, and the snapshots git keeps.
+fn left_over(f: &Registered) -> (std::collections::BTreeMap<String, String>, usize) {
+    let filter = read::CardFilter::default();
+    let cards = read::list_cards(&f.conn, filter).unwrap();
+    let refs = f.git.list_refs("refs/orch/wip").unwrap();
+    (
+        cards.into_iter().map(|c| (c.id, c.state)).collect(),
+        refs.len(),
+    )
+}
+
+#[test]
+fn a_cancelled_goal_ends_its_worker_and_its_cards_and_keeps_what_merged() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    for restart in [false, true] {
+        let mut f = competing_cards();
+        orch_store::write(&mut f.conn, |tx| {
+            work::set_card_state(tx, "C00004", "merged", None, Fixed.now())?;
+            let hold = work::Hold {
+                kind: Some("strikes"),
+                fingerprint: None,
+                facts: None,
+            };
+            work::hold_card(tx, "C00005", "three strikes", &hold, Fixed.now())?;
+            work::hold_lineage(tx, "L5", "three strikes", Fixed.now())?;
+            // Cards a person stopped, one of them while its worker runs.
+            work::set_card_state(tx, "C00003", "stopped", None, Fixed.now())?;
+            let card = orch_store::write::StopScope::Card;
+            orch_store::write::add_stop(tx, card, Some("C00003"), Fixed.now()).map(|_| ())
+        })
+        .unwrap();
+        let pool = Script::default();
+        let mut judge = Judges::default();
+        let mut measure = available;
+        let mut resident =
+            Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+        resident.serve_humans(operate()).unwrap();
+        let socket = f.paths.human_socket();
+        resident.step(&mut judge).unwrap();
+        assert_eq!(row(&f, CARD).state, "running");
+        // What the worker had done when it is killed, in a snapshot of its own.
+        let killed = pool.run(0, &f, Action::Killed("notes.txt", "partial\n"));
+
+        let answer = cancel_goal(&mut resident, &socket);
+        assert_eq!(answer["result"]["status"], "accepted", "{answer}");
+        assert_eq!(answer["result"]["effects"][0]["id"], "G1");
+        // The goal and what nobody works on end at once.
+        let goal = read::get_goal(&f.conn, "G1").unwrap().unwrap();
+        assert_eq!(goal.state, "cancelled");
+        let (cards, _) = left_over(&f);
+        assert_eq!(cards[CARD], "running");
+        assert_eq!(cards["C00004"], "merged");
+        for id in [SIBLING, "C00003", "C00005"] {
+            assert_eq!(cards[id], "cancelled", "{id}");
+        }
+        let lineage = read::get_lineage(&f.conn, "L5").unwrap().unwrap();
+        assert!(!lineage.held);
+        if restart {
+            drop(resident);
+            resident =
+                Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+            resident.serve_humans(operate()).unwrap();
+        } else {
+            resident.step(&mut judge).unwrap();
+            assert_eq!(pool.cancelled.borrow().len(), 1);
+            pool.finish(0, killed);
+        }
+        resident.step(&mut judge).unwrap();
+        resident.step(&mut judge).unwrap();
+        let (cards, snapshots) = left_over(&f);
+        assert_eq!(cards[CARD], "cancelled");
+        assert_eq!(cards["C00004"], "merged");
+        assert_eq!(snapshots, 0);
+        assert_eq!(pool.starts.borrow().len(), 1);
+        assert!(read::list_running_attempts(&f.conn).unwrap().is_empty());
+        let goal = orch_store::v4::get_goal_v4_meta(&f.conn, "G1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(goal.phase, "cancelled");
+        // Nobody is asked to resume a card of it.
+        assert!(read::active_stops(&f.conn).unwrap().is_empty());
+        // There is nothing left to give up.
+        let line = act_params("r-again", "goal_cancel", "null", r#""goal_id":"G1""#);
+        let again = answer_while_waiting(&mut resident, &socket, line);
+        assert_eq!(again["result"]["status"], "rejected", "{again}");
+    }
 }
 
 fn act_params(id: &str, action: &str, item: &str, params: &str) -> String {
@@ -5363,7 +5524,7 @@ fn a_card_whose_pin_fails_backs_off_alone_and_is_then_held() {
         }
     });
     let edited =
-        orch_engine::hold_actions::edit_card(&mut f.conn, "C00003", &patch.to_string(), at)
+        orch_engine::hold_actions::edit_card(&mut f.conn, "C00003", &patch.to_string(), false, at)
             .unwrap();
     assert!(
         matches!(
@@ -5463,9 +5624,14 @@ fn a_card_whose_runner_cannot_run_is_held_with_the_runner_as_the_reason() {
     let patch = serde_json::json!({
         "done_criteria": spec_to_value(&edited)["done_criteria"].clone()
     });
-    let outcome =
-        orch_engine::hold_actions::edit_card(&mut f.conn, CARD, &patch.to_string(), clock.now())
-            .unwrap();
+    let outcome = orch_engine::hold_actions::edit_card(
+        &mut f.conn,
+        CARD,
+        &patch.to_string(),
+        false,
+        clock.now(),
+    )
+    .unwrap();
     assert!(
         matches!(
             outcome,
@@ -6259,14 +6425,186 @@ fn bought_credits_are_spent_only_when_no_other_account_can_take_the_card() {
     // The plan of the other account is there, so nothing is bought.
     resident.step(&mut judge).unwrap();
     assert_eq!(on(1), WRITER);
-    pool.finish(1, WorkResult::Infra(WorkerFailure::LimitReached));
+    let cost = |result: WorkResult| {
+        let usage = Usage {
+            output: 7,
+            usd_micros: Some(1_250_000),
+            ..Usage::default()
+        };
+        let facts = Facts {
+            usage: Some(usage),
+            ..Facts::default()
+        };
+        WorkResult::Observed(Box::new(result), Box::new(facts))
+    };
+    pool.finish(1, cost(WorkResult::Infra(WorkerFailure::LimitReached)));
     resident.step(&mut judge).unwrap();
     resident.step(&mut judge).unwrap();
     assert_eq!(on(2), CRITIC);
     assert_eq!(paid("attempt_finished"), [Some(true), None]);
-    pool.finish(2, blocked());
+    // The person is told as long as it lasts, and no work waits for a limit.
+    let news = told(&f.conn, Fixed.now());
+    assert_eq!(news.len(), 1, "{news:?}");
+    assert_eq!(news[0].item_id, "paid_credits:claude");
+    assert_eq!(news[0].title.key, MessageKey::TodoPaidCreditsTitle);
+    assert!(told(&f.conn, Fixed.now() + 9001.).is_empty());
+    pool.finish(2, cost(WorkResult::Infra(WorkerFailure::Transient)));
     resident.step(&mut judge).unwrap();
     assert_eq!(paid("attempt_finished"), [Some(true), None, Some(true)]);
+    // Only what credits paid for has a price, in the ledger and on the attempt.
+    let rows = |sql: &str| -> Vec<(Option<bool>, Option<f64>)> {
+        let mut q = f.conn.prepare(sql).unwrap();
+        q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    assert_eq!(
+        rows("SELECT paid, usd_est FROM ledger WHERE tokens_out = 7 ORDER BY id"),
+        [(Some(false), None), (Some(true), Some(1.25))]
+    );
+    assert_eq!(
+        rows("SELECT NULL, usd_est FROM attempts WHERE tokens_out = 7 ORDER BY started_at, id"),
+        [(None, None), (None, Some(1.25))]
+    );
+}
+
+/// §12: a judge that goes on with bought credits is told of and paid for as a worker is, though
+/// no worker has reached the limit.
+#[test]
+fn a_judge_on_bought_credits_is_marked_as_paid() {
+    struct Buys;
+    impl orch_engine::manager::ports::LiveJudge for Buys {
+        fn try_judge(&mut self, _: Review<'_>, _: &str) -> Result<Verdict, WorkerFailure> {
+            Ok(pass())
+        }
+
+        fn spend(&self) -> Option<Usage> {
+            #[allow(clippy::cast_possible_truncation)]
+            let reset = Fixed.now() as i64 + 9000;
+            Some(Usage {
+                output: 7,
+                usd_micros: Some(1_250_000),
+                past_limit: Some(Box::new(WorkerFailure::LimitUntil(reset))),
+                ..Usage::default()
+            })
+        }
+    }
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = Registered::new();
+    let pool = Script::default();
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+    resident.step(&mut Buys).unwrap();
+    pool.finish(0, pool.run(0, &f, Action::Write));
+    resident.step(&mut Buys).unwrap();
+    assert_eq!(row(&f, CARD).state, "merged");
+    let paid: (bool, f64) = f
+        .conn
+        .query_row(
+            "SELECT paid, usd_est FROM ledger WHERE role_tag = 'verify'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(paid, (true, 1.25));
+    let news = told(&f.conn, Fixed.now());
+    assert!(news.iter().any(|i| i.item_id == "paid_credits:claude"));
+}
+
+/// The rows a screen shows only to tell something, at `now`.
+fn told(conn: &Connection, now: f64) -> Vec<orch_contract::TodoItem> {
+    use orch_engine::uxview::{EngineFacts, TodoVersions, explained};
+    let facts = EngineFacts::new("run-1", now);
+    let snap = explained(conn, &facts, now, &mut TodoVersions::new()).unwrap();
+    snap.todo.fyi
+}
+
+/// §27.4 `limits_exhausted`: one row while work waits and no account has any limit left, with the
+/// time the first one has again.
+#[test]
+fn work_that_waits_for_the_limit_of_every_account_is_told_once() {
+    let mut f = Registered::with_routes(TWO_ACCOUNTS);
+    let now = Fixed.now();
+    f.conn
+        .execute("UPDATE cards SET state = 'ready', updated_at = 5.0", [])
+        .unwrap();
+    let owner = |id: &str| -> String {
+        let sql = "SELECT limit_owner FROM offerings WHERE id = ?1";
+        f.conn.query_row(sql, [id], |r| r.get(0)).unwrap()
+    };
+    let owners = [owner(CRITIC), owner("codex.codex_chatgpt.writer.high")];
+    let mut spent = |owner: &str, until: f64| {
+        orch_store::write(&mut f.conn, |tx| {
+            orch_store::routes::exhaust(tx, owner, "", until, now)
+        })
+        .unwrap();
+    };
+    spent(&owners[0], now + 7200.);
+    let db = f.paths.db();
+    let conn = orch_store::open(&db).unwrap();
+    assert!(told(&conn, now).is_empty());
+    spent(&owners[1], now + 60.);
+    let news = told(&conn, now);
+    assert_eq!(news.len(), 1, "{news:?}");
+    assert_eq!(news[0].item_id, "limits_exhausted:all");
+    assert_eq!((news[0].created_at, news[0].actions.len()), (5.0, 0));
+    assert_eq!(news[0].title.key, MessageKey::TodoLimitsExhaustedTitle);
+    let Scalar::Str(at) = &news[0].title.args["resets_local"] else {
+        panic!("no time: {:?}", news[0].title);
+    };
+    assert!(at.contains(':'), "{at}");
+    // One account is back.
+    assert!(told(&conn, now + 61.).is_empty());
+    // Nothing waits.
+    conn.execute("UPDATE cards SET state = 'cancelled'", [])
+        .unwrap();
+    assert!(told(&conn, now).is_empty());
+}
+
+/// §27.4: a CLI that names no reset leaves the time unknown, although its account is tried again
+/// after an hour.
+#[test]
+fn a_reset_that_no_cli_named_is_not_told_as_known() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = Registered::with_routes(TWO_ACCOUNTS);
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+    for i in 0..2 {
+        resident.step(&mut judge).unwrap();
+        pool.finish(i, WorkResult::Infra(WorkerFailure::LimitReached));
+        resident.step(&mut judge).unwrap();
+    }
+    assert_eq!(pool.starts.borrow().len(), 2);
+    let title = || {
+        let news = told(&f.conn, Fixed.now());
+        let row = news.iter().find(|i| i.item_id == "limits_exhausted:all");
+        row.expect("a row").title.key
+    };
+    assert_eq!(title(), MessageKey::TodoLimitsExhaustedUnknownTitle);
+    // The usage of an account says later when its window ends.
+    let mut conn = orch_store::open(f.paths.db()).unwrap();
+    orch_store::write(&mut conn, |tx| {
+        let owners = "SELECT limit_owner FROM limit_state";
+        let owners: Vec<String> = tx
+            .prepare(owners)?
+            .query_map([], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        for owner in owners {
+            orch_store::routes::exhaust(tx, &owner, "", Fixed.now() + 7200., Fixed.now())?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(title(), MessageKey::TodoLimitsExhaustedTitle);
 }
 
 /// §12: the run that uses up what the account had still spent bought credits.
@@ -6593,6 +6931,109 @@ fn a_judge_that_is_switched_off_is_asked_for_once() {
     let row = asked().unwrap();
     assert!(row.actions.is_empty());
     assert_eq!(row.created_at, 5.0);
+}
+
+/// Apply the first policy again at `at`, with `[hosts.mac] enabled = on`.
+fn switch_mac(f: &Registered, on: bool, at: i64) {
+    let files: String = f
+        .conn
+        .query_row(
+            "SELECT files FROM policy_snapshots ORDER BY applied_at LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let mut files: std::collections::BTreeMap<String, String> =
+        serde_json::from_str(&files).unwrap();
+    let hosts = files.get_mut("hosts.toml").unwrap();
+    *hosts = hosts.replacen("enabled = true", &format!("enabled = {on}"), 1);
+    keep_snapshot(&f.conn, &files, at);
+}
+
+/// `[hosts.mac] enabled = false` starts no worker: the cards wait and say why, a worker that runs
+/// ends as ever, and work goes on once the Mac is on again.
+#[test]
+fn a_mac_switched_off_in_the_hosts_file_only_starts_nothing() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = competing_cards();
+    let clock = Manual(Cell::new(Fixed.now()));
+    let mut measure = || {
+        Some(Point::Mac(MacPoint {
+            ts: clock.now(),
+            ..roomy_mac()
+        }))
+    };
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &clock).unwrap();
+    resident.step(&mut judge).unwrap();
+    assert_eq!(resident.active(), 1);
+    switch_mac(&f, false, 2);
+    for wait in [0., MAX_WAIT_S, 2. * MAX_WAIT_S] {
+        clock.0.set(Fixed.now() + wait);
+        resident.step(&mut judge).unwrap();
+    }
+    pool.finish(0, blocked());
+    resident.step(&mut judge).unwrap();
+    assert_eq!(resident.active(), 0);
+    clock.0.set(clock.now() + MAX_WAIT_S);
+    resident.step(&mut judge).unwrap();
+    assert_eq!(pool.starts.borrow().len(), 1);
+    assert_eq!(reason(&f, SIBLING, clock.now()), "person:mac_off");
+    let told: i64 = f
+        .conn
+        .query_row(
+            "SELECT COUNT(*) FROM events WHERE kind = 'admission_blocked' \
+             AND payload LIKE '%Mac workers are disabled%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(told, 1);
+    switch_mac(&f, true, 3);
+    clock.0.set(clock.now() + MAX_WAIT_S);
+    resident.step(&mut judge).unwrap();
+    assert_eq!(resident.active(), 1);
+}
+
+/// Switched off, the Mac still checks, judges and merges what its workers did, also beside one
+/// that runs on.
+#[test]
+fn a_mac_switched_off_still_reviews_what_its_workers_did() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = competing_cards();
+    let clock = Manual(Cell::new(Fixed.now()));
+    let mut measure = || {
+        Some(Point::Mac(MacPoint {
+            ts: clock.now(),
+            ..roomy_mac()
+        }))
+    };
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    judge.results.push_back(pass());
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &clock).unwrap();
+    for _ in 0..2 {
+        resident.step(&mut judge).unwrap();
+        clock.0.set(clock.now() + MAX_WAIT_S);
+    }
+    assert_eq!(resident.active(), 2);
+    switch_mac(&f, false, 2);
+    resident.step(&mut judge).unwrap();
+    pool.finish(0, pool.run(0, &f, Action::Write));
+    for _ in 0..4 {
+        resident.step(&mut judge).unwrap();
+        clock.0.set(clock.now() + MAX_WAIT_S);
+    }
+    assert_eq!(row(&f, CARD).state, "merged");
+    assert_eq!(resident.active(), 1);
+    assert_eq!(pool.starts.borrow().len(), 2);
 }
 
 /// A queue stopped because git cannot update main is why every queued card waits.

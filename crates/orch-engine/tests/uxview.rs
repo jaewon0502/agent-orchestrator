@@ -304,6 +304,7 @@ fn assert_could_send(st: &Snapshot) {
         TodoKind::BriefingUnread | TodoKind::LandingPending => {
             st.goals.iter().any(|g| g.briefing_id.is_some())
         }
+        TodoKind::OfferingOff => i.route_off.is_some(),
         _ => false,
     };
     assert!(st.todo.fyi.iter().all(made), "{:?}", st.todo.fyi);
@@ -1183,6 +1184,102 @@ fn a_lost_login_is_one_row_for_each_cli() {
     assert_eq!((agy.level, agy.created_at), (Level::High, 20.0));
     assert_eq!(choices(agy, ActionKind::CredConnect), ["agy"]);
     assert_eq!(choices(agy, ActionKind::CliRecheck), ["agy"]);
+    let codex = &item(&st, "credential_missing:codex").title;
+    assert_eq!(codex.key, MessageKey::TodoCredentialMissingCliTitle);
+    assert_eq!(codex.args["harness"], Scalar::Str("codex".into()));
+}
+
+/// §4.7: a version its vendor does not serve any more is one row that names the update. No key
+/// runs that version again.
+#[test]
+fn a_cli_its_vendor_calls_too_old_asks_for_an_update() {
+    let mut db = db();
+    const OLD: &str = "the CLI needs an update (cli 1.0.0)";
+    db.route_off("codex.a", "codex", OLD, 30.0);
+    db.route_off("codex.b", "codex", OLD, 20.0);
+    write(&mut db.conn, |tx| {
+        let told = NewNotice {
+            key: "cli_stopped:codex",
+            kind: "cli_stopped",
+            level: "high",
+            target_id: Some("codex"),
+            text_ko: "codex 1.0.0",
+            op: None,
+            args: None,
+        };
+        notices::set(tx, &told, 60.0)
+    })
+    .expect("notice");
+    let st = db.snap(&facts(), &mut TodoVersions::new());
+    assert_eq!(ids(&st.todo.decide_now), ["cli_stopped:codex"]);
+    assert!(st.todo.fyi.is_empty(), "{:?}", st.todo.fyi);
+    let row = item(&st, "cli_stopped:codex");
+    assert_eq!(row.title.key, MessageKey::TodoCliStoppedCliTitle);
+    assert_eq!(row.created_at, 20.0);
+    assert_eq!(row.detail.as_ref().map(|d| d.text.as_str()), Some(OLD));
+    let queries: Vec<_> = row.actions.iter().map(|a| a.query.as_deref()).collect();
+    assert_eq!(queries, [Some("detect")]);
+}
+
+/// A route the manager switched off by itself has a row with the reason; one the person switched
+/// off, or whose CLI has a row already, has none.
+#[test]
+fn a_route_switched_off_by_itself_says_why() {
+    let mut db = db();
+    db.route_off(
+        "a.refused",
+        "claude",
+        "the provider refused the content of several cards",
+        10.0,
+    );
+    db.route_off("b.gone", "claude", "requested model unavailable", 20.0);
+    db.route_off(
+        "c.old",
+        "codex",
+        "the CLI needs an update (cli 1.0.0)",
+        30.0,
+    );
+    db.route_off("d.leaked", "claude", "worker output held a secret", 40.0);
+    db.route_off("e.person", "claude", "turned off by a person", 50.0);
+    db.route_off("f.login", "codex", LOGIN_MISSING, 60.0);
+    db.route_off("g.drift", "codex", "unexpected CLI behavior", 70.0);
+    write(&mut db.conn, |tx| {
+        let leak = serde_json::json!({"registered": true});
+        let subjects = std::collections::BTreeMap::from([("offering".into(), "d.leaked".into())]);
+        let event = orch_store::write::NewEvent {
+            kind: "leak_detected",
+            level: "high",
+            subject_ids: &subjects,
+            payload: &leak,
+            ts: 40.0,
+        };
+        orch_store::write::insert_event(tx, &event)
+    })
+    .expect("event");
+    let st = db.snap(&facts(), &mut TodoVersions::new());
+    let rows: Vec<_> = st
+        .todo
+        .fyi
+        .iter()
+        .map(|i| {
+            assert_eq!(i.kind, TodoKind::OfferingOff);
+            let off = i.route_off.as_ref().expect("a reason");
+            let can = i.actions.first().and_then(|a| a.action);
+            (off.offering_id.as_str(), off.reason.key, can, i.created_at)
+        })
+        .collect();
+    let on = Some(ActionKind::OfferingEnable);
+    assert_eq!(
+        rows,
+        [
+            ("a.refused", MessageKey::RouteOffContentRefused, on, 10.0),
+            ("b.gone", MessageKey::RouteOffModelGone, on, 20.0),
+            ("d.leaked", MessageKey::RouteOffSecretLeaked, None, 40.0),
+        ]
+    );
+    let refused = &st.todo.fyi[0];
+    assert_eq!(refused.item_id, "offering_off:a.refused");
+    assert_eq!(choices(refused, ActionKind::OfferingEnable), ["a.refused"]);
 }
 
 #[test]
@@ -1216,6 +1313,12 @@ fn a_stopped_cli_and_a_broken_baseline_are_one_row_each() {
             ),
         )
         .expect("block");
+    db.conn
+        .execute(
+            "INSERT INTO kv(key, value, updated_at) VALUES ('repo:R1:full_test', ?1, 1.0)",
+            [r#"{"runner":"pytest","argv":["pytest","-q"],"expect":{}}"#],
+        )
+        .expect("full test");
     // The manager tells of the stopped version too, in a notice of the same name.
     write(&mut db.conn, |tx| {
         let told = NewNotice {
@@ -1248,6 +1351,12 @@ fn a_stopped_cli_and_a_broken_baseline_are_one_row_each() {
         baseline.target.as_ref().map(orch_contract::TargetRef::id),
         Some("R1")
     );
+    let [run] = baseline.actions.as_slice() else {
+        panic!("one action: {:?}", baseline.actions);
+    };
+    let run = run.copy.as_ref().expect("a command");
+    assert_eq!(run.display, "cd /other && pytest -q");
+    assert_eq!(stopped.title.key, MessageKey::TodoCliStoppedCliTitle);
     // Nothing looks at the baseline again once no card waits for it.
     db.conn
         .execute("UPDATE cards SET state = 'cancelled'", [])

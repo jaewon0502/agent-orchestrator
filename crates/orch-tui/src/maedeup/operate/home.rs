@@ -1,6 +1,6 @@
 //! The keys of the home: what the selected row of `todo` offers (DESIGN.md §26.4, §26.11).
 use super::{
-    Content, Operate, SETTLE, T, draw::label, find, finish, over::Page, page::Step, peek, running,
+    Content, Operate, SETTLE, T, events::Part, find, finish, over::Page, page::Step, peek, running,
     stop,
 };
 use crate::link::ForegroundFrame;
@@ -184,7 +184,7 @@ impl Operate {
 
     /// The keys of the home itself (§26.11). No row of `todo` has one of these letters.
     pub(super) fn run_home_key(&mut self, code: KeyCode, now: Instant) -> bool {
-        let KeyCode::Char(key @ ('b' | 'o' | 'p' | 's' | 'u' | 'w')) = code else {
+        let KeyCode::Char(key @ ('b' | 'e' | 'o' | 'p' | 's' | 'u' | 'w')) = code else {
             return false;
         };
         if key == 'o' && self.frame.is_none() {
@@ -197,6 +197,7 @@ impl Operate {
         };
         match key {
             'b' => self.open_over(Page::Summaries, now),
+            'e' => self.open_over(Page::Events(Part::default()), now),
             'w' => self.open_over(Page::Makeup, now),
             'o' => self.open_over(Page::Settings, now),
             'p' => {
@@ -371,7 +372,7 @@ impl Operate {
         let Some(frame) = &self.frame else {
             return Vec::new();
         };
-        let mut keys = vec![T::HomeSummaries];
+        let mut keys = vec![T::HomeEvents, T::HomeSummaries];
         if frame.writable() {
             keys.push(T::HomeStop);
             let s = &frame.snapshot;
@@ -410,7 +411,7 @@ impl Operate {
             let text = match (&act, spec) {
                 (Act::Read, _) => T::RowRead.text(l).into(),
                 (Act::Page { press: false, .. } | Act::Over(_), _) => T::RowOpen.text(l).into(),
-                (_, Some(spec)) => label(l, &spec.label),
+                (_, Some(spec)) => running::act_name(l, spec),
                 (_, None) => continue,
             };
             let shown = if name == "enter" { "Enter" } else { name };
