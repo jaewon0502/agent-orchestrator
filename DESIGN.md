@@ -2524,6 +2524,7 @@ briefing 또는 landed ─[4] ② 목표 전체 되돌리기─▶ running
 | `e` (`ㄷ`) | 조정: 문장(계획 다시) 또는 `$EDITOR`로 카드 파일 | `launch_revise{text}` / `launch_replace_cards{cards_json}` |
 | `c` (`ㅊ`) | Seed만 남기고 끝내기 | `launch_seed_only` |
 
+- `p`는 카운트다운만 멈춘다. 카드를 만들거나 목표를 시작하지 않고, 화면에는 `countdown`의 `deadline_at: null`로 보인다. 그 뒤에는 사람이 `Enter`(`launch_now`)를 눌러야 시작한다. 관리 프로그램을 다시 켜거나 `e`로 계획을 고쳐 다시 만들어도 카운트다운을 다시 걸지 않는다(화면 1의 `blueprint_hold`와 같다). 카운트다운 없이 사람을 기다리는 계획은 '지금 결정 필요'에 `phase0_waiting`으로 뜬다.
 - 카운트다운은 20초(엔진 `deadline_at`)이고 두 승인 모드가 같다. 검토 모드에서 TUI 임대가 끊기면 멈춘다(§24.3). `seed_only`로 끝내면 목표가 끝나고, 기존 저장소라면 화면 5와 같은 착지 메뉴로 Seed만 반영할 수 있다.
 
 ### 25.5 화면 4: 실행 중 비차단 확인과 최소 개입
@@ -2844,7 +2845,7 @@ ML 목표의 구동 증거 블록 예:
 | `one_way_review`(되돌리기 어려운 변경, '중요한 것만 검토'에서만) | 지금 결정 | `Enter` 병합 허락(`one_way_approve{card_id}`, 보통 확인), `x` 붙잡아 두기(`one_way_hold{card_id}`), `d` diff | 새 항목(`U57`, §30 X35) |
 | `proof_failed`(필수 마일스톤 증거가 `main`에서 떨어지거나 못 돎) | 지금 결정. 필수가 아닌 증거 실패·미검증 전이는 참고·정리 메모(`Enter` 증거 보기) | `Enter` 고칠 카드 더하기(`proof_fix_card{bundle_id}`), `r` 다시 돌리기(`proof_rerun{bundle_id}`), `d` 증거 보기 | 새 항목(`U51`) |
 | `hillclimb_decision`(목표치에 못 닿은 채 실험 예산을 다 씀) | 지금 결정 | `Enter` 고르기 모달: `1` 실험 더 하기(Planner Lite가 지난 기록으로 새 가설 카드), `2` 지금 결과로 M3 | 새 항목(`U53`, §30 X36) |
-| `phase0_waiting`(답할 역질문, 확정할 설계안) | 지금 결정 | `Enter` 그 화면 열기 | 새 항목(v4 `card_file` 대체) |
+| `phase0_waiting`(답할 역질문, 확정할 설계안, 카운트다운이 멈춘 계획) | 지금 결정 | `Enter` 그 화면 열기 | 새 항목(v4 `card_file` 대체) |
 | `prep_failed`, `plan_failed` | 지금 결정 | `Enter` 복구 메뉴 | 새 항목 |
 | `se4_approval`, `se4_unknown`(P1b 창구, P3 브로커) | 지금 결정 | `Enter` 대상·해시 보기(승인은 사람 전용 확인) | v4 같음 |
 | `credential_missing`, `token_age`, `agy_login`, `offering_token` | 지금 결정 | `Enter` 연결 단계 | v4 `token_*`, `agy_login`, `offering_token` |
