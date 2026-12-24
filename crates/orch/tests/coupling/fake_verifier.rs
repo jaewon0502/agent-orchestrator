@@ -30,6 +30,10 @@ fn main() -> io::Result<()> {
             "-c",
             r#"model_reasoning_effort="high""#,
             "--skip-git-repo-check",
+            "--disable",
+            "apps",
+            "--disable",
+            "memories",
             "-",
         ]
     );

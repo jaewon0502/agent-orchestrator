@@ -86,6 +86,10 @@ impl Adapter for Fake {
                 &req.offering.model,
                 "-c",
                 &format!("model_reasoning_effort=\"{}\"", req.effort.unwrap()),
+                "--disable",
+                "apps",
+                "--disable",
+                "memories",
                 "-",
             ])
             .stdin(Stdio::piped())

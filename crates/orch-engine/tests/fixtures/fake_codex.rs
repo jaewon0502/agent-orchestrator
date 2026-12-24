@@ -69,6 +69,10 @@ fn main() -> io::Result<()> {
             "test-model",
             "-c",
             r#"model_reasoning_effort="high""#,
+            "--disable",
+            "apps",
+            "--disable",
+            "memories",
             "-",
         ]
     );
