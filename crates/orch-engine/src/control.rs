@@ -49,7 +49,7 @@ pub const STOP_ANSWER_S: f64 = 2.0;
 pub enum ControlError {
     /// An unknown scope, a full stop with a target or a partial stop without one.
     BadRequest(&'static str),
-    /// The card or offering to stop is not there.
+    /// The card or offering to stop is not there, or what to resume is not stopped.
     NotFound,
     Emit(EmitError),
     Store(StoreError),
@@ -59,7 +59,7 @@ impl std::fmt::Display for ControlError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::BadRequest(why) => f.write_str(why),
-            Self::NotFound => f.write_str("no such stop target"),
+            Self::NotFound => f.write_str("no such stop"),
             Self::Emit(e) => write!(f, "{e}"),
             Self::Store(e) => write!(f, "{e}"),
         }
@@ -330,10 +330,12 @@ impl Resumed {
 
 /// Let the cards whose attempt a stop ended go on from their snapshot and handoff (§11.2):
 /// all of them, or only `card`. One that a full stop or a stop of its own still covers stays.
-fn wake_stopped(tx: &Transaction<'_>, card: Option<&str>, now: f64) -> Result<(), ControlError> {
+/// Returns whether any does.
+fn wake_stopped(tx: &Transaction<'_>, card: Option<&str>, now: f64) -> Result<bool, ControlError> {
+    let mut woke = false;
     let stops = read::active_stops(tx)?;
     if stops.iter().any(|s| s.scope == "all") {
-        return Ok(());
+        return Ok(woke);
     }
     let mut query = tx
         .prepare("SELECT id, goal_id, repo_id, lineage_id FROM cards WHERE state = 'stopped'")
@@ -355,8 +357,9 @@ fn wake_stopped(tx: &Transaction<'_>, card: Option<&str>, now: f64) -> Result<()
         orch_store::work::set_card_state(tx, id, "waiting", Some(&["stopped"]), now)?;
         let payload = Map::from_iter([("state".to_owned(), json!("waiting"))]);
         events::emit(tx, "card_state", Level::Info, &subjects, &payload, now)?;
+        woke = true;
     }
-    Ok(())
+    Ok(woke)
 }
 
 /// Lift an active stop or queue pause (`ActionParams::Resume`, DESIGN.md §26.4, §27.5).
@@ -369,8 +372,9 @@ fn wake_stopped(tx: &Transaction<'_>, card: Option<&str>, now: f64) -> Result<()
 ///   only.
 ///
 /// # Errors
-/// [`ControlError::BadRequest`] on invalid scope/target combinations or non-finite `now`, or a
-/// database failure.
+/// [`ControlError::BadRequest`] on invalid scope/target combinations or non-finite `now`,
+/// [`ControlError::NotFound`] when the card, vendor or offering is not stopped, or a database
+/// failure.
 pub fn resume(
     tx: &Transaction<'_>,
     scope: &str,
@@ -422,8 +426,9 @@ pub fn resume(
                 return Err(ControlError::BadRequest("resume target must not be empty"));
             }
             let cleared_stops = store::clear_stop(tx, other, Some(t), now)?;
-            if other == StopScope::Card {
-                wake_stopped(tx, Some(t), now)?;
+            let woke = other == StopScope::Card && wake_stopped(tx, Some(t), now)?;
+            if cleared_stops == 0 && !woke {
+                return Err(ControlError::NotFound);
             }
             if cleared_stops > 0 {
                 let mut payload = Map::new();
@@ -1156,6 +1161,52 @@ mod tests {
             })
             .expect("counter");
         assert_eq!(last, 4);
+    }
+
+    /// A resume that had nothing to lift does not read as one that did (§11.2).
+    #[test]
+    fn a_scoped_resume_without_its_stop_is_not_found() {
+        let (_d, mut conn) = db();
+        seed_goal_and_card(&mut conn);
+        add_offering(&conn, "claude-opus");
+        let answer = |conn: &mut Connection, params: ActionParams| {
+            let out = act(conn, &request(params), 0, 7.0);
+            let out = out.expect("handled").expect("answered");
+            (out.status, out.error.map(|e| e.code))
+        };
+        let resume = |scope: &str, target: Option<&str>| ActionParams::Resume {
+            scope: scope.into(),
+            target: target.map(str::to_owned),
+        };
+        let done = (ActionStatus::Done, None);
+        let not_found = (ActionStatus::Rejected, Some("not_found".to_owned()));
+        for (scope, target) in [
+            ("card", "C00001"),
+            ("card", "C99999"),
+            ("offering", "claude-opus"),
+            ("offering", "nothing"),
+            ("vendor", "openai"),
+        ] {
+            let out = answer(&mut conn, resume(scope, Some(target)));
+            assert_eq!(out, not_found, "{scope} {target}");
+        }
+        let stop = stop_req("vendor", Some("openai")).params;
+        assert_eq!(answer(&mut conn, stop), done);
+        assert_eq!(answer(&mut conn, resume("vendor", Some("openai"))), done);
+        assert_eq!(
+            answer(&mut conn, resume("vendor", Some("openai"))),
+            not_found
+        );
+        // A card that another stop ended waits again though no stop names it.
+        conn.execute("UPDATE cards SET state = 'stopped'", [])
+            .unwrap();
+        assert_eq!(answer(&mut conn, resume("card", Some("C00001"))), done);
+        let state: String = conn
+            .query_row("SELECT state FROM cards", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(state, "waiting");
+        // The whole queue goes on, whatever held it.
+        assert_eq!(answer(&mut conn, resume("all", None)), done);
     }
 
     #[test]
