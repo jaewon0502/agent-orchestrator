@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use orch_adapter_codex::{
-    Cancel, CodexAdapter, Failure as Refusal, LaunchSpec, Limit, LoginLease, Report, Role,
-    RunFailure, Stop as CodexStop, Usage as Counts,
+    Cancel, CodexAdapter, Failure as Refusal, LaunchSpec, Limit, LiveTurn, LoginLease, Report,
+    Role, RunFailure, Stop as CodexStop, Usage as Counts,
 };
 use orch_engine::manager::cli::{
     Adapter, Failure, Request, Response, Usage, Workspace, workspace_for,
@@ -214,7 +214,15 @@ impl Codex {
             role,
             || start.elapsed(),
             |spec, lease, prompt, remaining| {
-                spec.run_reserved_controlled(lease, prompt, remaining, &cancel, stop, |pid| {
+                // Only a worker's lines go to its card. They are untrusted: `PeekStore`
+                // redacts and cleans them before a screen reads them.
+                let heard = &mut |line: &str, events| {
+                    if let (Some(group), Role::WorkspaceWrite) = (&self.group, role) {
+                        group.outbox().put(Output::now(line, events));
+                    }
+                };
+                let turn = LiveTurn { prompt, heard };
+                spec.run_reserved_live(lease, turn, remaining, &cancel, stop, |pid| {
                     // The leader leads its own group (process_group(0)), so its
                     // pid is the group id. Both guards drop before it is reaped.
                     // The adapter owns cancellation. Only the worker spawn after

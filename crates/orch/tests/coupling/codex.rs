@@ -17,6 +17,7 @@ use orch_engine::manager::worker_status::parse_worker_status;
 use orch_engine::mergeq::MAIN_REF;
 use orch_engine::model::{Card, CardKind, CardSpec, CardState};
 use orch_engine::router::Offering;
+use orch_engine::uxview::peek::harness_event::EventBody;
 
 const RULES: [&str; 3] = ["AGENTS.md", "nested/AgEntS.md", ".codex/config.toml"];
 
@@ -178,8 +179,33 @@ fn codex_worker_snapshots_only_completed_turns() {
         ("A3", "FAKE_BLOCK", Some("blocked\n")),
         ("A4", "FAKE_NO_CHANGE", None),
     ] {
+        let _ = group.outbox().take();
         assert!(
             matches!(run(attempt, mode), WorkResult::Collected(_)),
+            "{attempt}"
+        );
+        // Every line the worker printed is there for its card's activity and log.
+        let heard = group.outbox().take();
+        let kinds: Vec<_> = heard
+            .iter()
+            .map(|o| serde_json::from_str::<serde_json::Value>(&o.line).unwrap())
+            .map(|line| line["type"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                "thread.started",
+                "turn.started",
+                "item.completed",
+                "turn.completed"
+            ],
+            "{attempt}"
+        );
+        assert!(
+            heard
+                .iter()
+                .flat_map(|o| &o.events)
+                .any(|e| matches!(e.body, EventBody::Text(_))),
             "{attempt}"
         );
         let mut entries = git.ls_tree(&format!("{WIP_PREFIX}{attempt}")).unwrap();
