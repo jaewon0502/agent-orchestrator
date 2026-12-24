@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -196,14 +196,18 @@ impl Room {
         self.goal().session.phase
     }
 
-    fn confirm(&mut self) {
+    /// The design on the screen.
+    fn shown(&self) -> BlueprintRef {
         let bp = self.goal().blueprint.unwrap();
-        let shown = BlueprintRef {
+        BlueprintRef {
             goal_id: bp.goal_id,
             version: bp.version,
             hash: bp.hash,
-        };
-        let now = self.clock.now();
+        }
+    }
+
+    fn confirm(&mut self) {
+        let (shown, now) = (self.shown(), self.clock.now());
         let done = confirm_blueprint(&mut self.db, &self.goal, &shown, "human", now).unwrap();
         assert!(matches!(done, ConfirmBlueprintOutcome::Confirmed(_)));
     }
@@ -980,15 +984,29 @@ fn a_goal_without_a_free_account_says_why_and_goes_on_when_one_is_back() -> Test
          SELECT DISTINCT limit_owner, '', 500.0, 1.0 FROM offerings",
         [],
     )?;
+    // The row, and why each account is passed over and until when.
     let waits = |room: &Room| {
         let rows = room.decide_now();
         let shown = rows.iter().map(|i| (i.kind, i.title.key, i.created_at));
-        shown.collect::<Vec<_>>()
+        assert_eq!(
+            shown.collect::<Vec<_>>(),
+            [(
+                TodoKind::Phase0Waiting,
+                MessageKey::TodoPhase0WaitingNoRouteTitle,
+                10.0
+            )]
+        );
+        let wait = room.goal().session.waiting.unwrap();
+        assert!(!wait.skipped.is_empty());
+        let reasons: BTreeSet<_> = wait.skipped.iter().map(|s| s.reason.key.as_str()).collect();
+        (reasons.into_iter().collect::<Vec<_>>(), wait.retry_at)
     };
     run_until_settled(&room, &script);
     assert_eq!(room.phase(), GoalPhase::Intake);
-    let row = |key| [(TodoKind::Phase0Waiting, key, 10.0)];
-    assert_eq!(waits(&room), row(MessageKey::RouteSkipLimitExhausted));
+    assert_eq!(
+        waits(&room),
+        (vec!["route.skip.limit_exhausted"], Some(500.0))
+    );
     let wait = drive::load(&room.db, &room.goal, Step::Questions)?.wait;
     assert_eq!(wait.and_then(|w| w.until), Some(500.0));
 
@@ -1005,17 +1023,18 @@ fn a_goal_without_a_free_account_says_why_and_goes_on_when_one_is_back() -> Test
     )?;
     settle(&mut resident);
     drop(resident);
-    assert_eq!(waits(&room), row(MessageKey::RouteSkipLoginNeeded));
+    assert_eq!(waits(&room), (vec!["route.skip.login_needed"], None));
     room.db
         .execute("UPDATE offerings SET disabled_reason = 'by hand'", [])?;
     run_until_settled(&room, &script);
-    assert_eq!(waits(&room), row(MessageKey::RouteSkipTurnedOff));
+    assert_eq!(waits(&room), (vec!["route.skip.turned_off"], None));
     assert!(script.asked().is_empty());
 
     room.db.execute("UPDATE offerings SET disabled = 0", [])?;
     room.clock.0.set(500.0);
     run_until_settled(&room, &script);
     assert_eq!(room.phase(), GoalPhase::Questioning);
+    assert_eq!(room.goal().session.waiting, None);
     let title = MessageKey::TodoPhase0WaitingTitle;
     assert_eq!(room.decide_now()[0].title.key, title);
     Ok(())
@@ -1035,7 +1054,9 @@ fn a_goal_whose_first_call_finds_no_login_asks_for_one() -> Test {
     }
     assert_eq!(script.asked().len(), 1);
     let row = room.decide_now().pop().ok_or("no row")?;
-    assert_eq!(row.title.key, MessageKey::RouteSkipLoginNeeded);
+    assert_eq!(row.title.key, MessageKey::TodoPhase0WaitingNoRouteTitle);
+    let skipped = room.goal().session.waiting.ok_or("no wait")?.skipped;
+    assert_eq!(skipped[0].reason.key, MessageKey::RouteSkipLoginNeeded);
     let wait = drive::load(&room.db, &room.goal, Step::Questions)?.wait;
     assert_eq!(wait.and_then(|w| w.until), Some(10.0 + ROUTE_REST_S));
 
@@ -1813,6 +1834,7 @@ impl Room {
     /// A person's action on this goal, from `item` when it is named.
     fn send(&mut self, item: Option<&str>, params: ActionParams) -> ActionResponse {
         let board = Board::new();
+        let confirms = matches!(params, ActionParams::BlueprintConfirm {});
         let req = ActionRequest {
             request_id: "r-1".into(),
             action: params.action(),
@@ -1822,7 +1844,7 @@ impl Room {
             expect: Expect {
                 snapshot_seq: None,
                 item_version: None,
-                blueprint: None,
+                blueprint: confirms.then(|| self.shown()),
                 merge_id: None,
             },
         };
@@ -1851,6 +1873,41 @@ impl Room {
     }
 }
 
+/// DESIGN.md §25.2: Enter confirms the design the person asked for last, never the version it
+/// was to replace.
+#[test]
+fn an_older_design_is_not_confirmed_while_or_after_another_one_is_made() -> Test {
+    let mut room = Room::new(ApprovalMode::ReviewImportant)?;
+    let script = Script::new(&[NO_QUESTIONS, &design("Notes")]);
+    run_until_settled(&room, &script);
+    let enter = || ActionParams::BlueprintConfirm {};
+    let another = || ActionParams::BlueprintRevise {
+        text: "Keep notes in JSON".into(),
+    };
+    assert_eq!(room.send(None, another()).status, ActionStatus::Done);
+    let refused = room.send(None, enter());
+    assert_eq!(refused.status, ActionStatus::Rejected);
+    assert_eq!(refused.error.ok_or("no reason")?.code, "conflict");
+
+    // Two answers cannot be read: the engine gives up and the first version stays.
+    script.say("nonsense");
+    script.say("nonsense");
+    run_until_settled(&room, &script);
+    assert_eq!(room.rows(), [TodoKind::PlanFailed]);
+    assert_eq!(room.shown().version, 1);
+    assert_eq!(room.send(None, enter()).status, ActionStatus::Rejected);
+    assert_eq!(room.phase(), GoalPhase::Blueprint);
+    assert!(room.goal().blueprint.is_some_and(|b| b.confirmed.is_none()));
+
+    assert_eq!(room.send(None, another()).status, ActionStatus::Done);
+    script.say(&design("Notes in JSON"));
+    run_until_settled(&room, &script);
+    assert_eq!(room.shown().version, 2);
+    assert_eq!(room.send(None, enter()).status, ActionStatus::Done);
+    assert_eq!(room.phase(), GoalPhase::Preparing);
+    Ok(())
+}
+
 #[test]
 fn a_failed_design_is_made_again_or_written_by_the_person() -> Test {
     let mut room = Room::new(ApprovalMode::ReviewImportant)?;
@@ -1867,6 +1924,11 @@ fn a_failed_design_is_made_again_or_written_by_the_person() -> Test {
         (row.kind, offered.as_slice()),
         (TodoKind::PlanFailed, &menu[..])
     );
+
+    // Enter does not take the engine's plain design for the one that failed.
+    let enter = room.send(None, ActionParams::BlueprintConfirm {});
+    assert_eq!(enter.status, ActionStatus::Rejected);
+    assert_eq!(room.phase(), GoalPhase::Blueprint);
 
     // Again, without a word: this one fails too and the row stays.
     let again = || ActionParams::BlueprintRevise {

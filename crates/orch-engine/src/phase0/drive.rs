@@ -7,7 +7,8 @@
 use std::collections::BTreeMap;
 
 use orch_contract::{
-    ActionKind, ActionSpec, BlueprintRef, FailureMenu, MessageKey, ParamSpec, PlainMessageRef,
+    ActionKind, ActionSpec, BlueprintRef, FailureMenu, GoalPhase, MessageKey, MessageRef,
+    ParamSpec, PlainMessageRef, PlanningWait, RouteSkip,
 };
 use orch_store::v4;
 use orch_store::write::kv_set;
@@ -60,10 +61,24 @@ pub(crate) enum RouteGap {
     TurnedOff,
 }
 
+impl RouteGap {
+    fn reason(self) -> Option<MessageKey> {
+        match self {
+            Self::NoRoute => None,
+            Self::LimitExhausted => Some(MessageKey::RouteSkipLimitExhausted),
+            Self::LoginNeeded => Some(MessageKey::RouteSkipLoginNeeded),
+            Self::TurnedOff => Some(MessageKey::RouteSkipTurnedOff),
+        }
+    }
+}
+
 /// The step waits for an account.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct RouteWait {
     pub gap: RouteGap,
+    /// The offerings of the planning role, and why each is passed over.
+    #[serde(default)]
+    pub skipped: Vec<(String, RouteGap)>,
     /// When a route comes back by itself; none when a person has to act.
     pub until: Option<f64>,
     pub since: f64,
@@ -81,6 +96,31 @@ pub(crate) struct Drive {
     /// Set while no route can take the step's next call.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait: Option<RouteWait>,
+    /// No model was asked, because the person's repository could not be read. The engine's
+    /// plain design may go on to the preparation, which shows the step that fails (§25.2).
+    #[serde(default)]
+    pub unread: bool,
+}
+
+impl RouteWait {
+    /// §27.7 `PlanningWait`. An offering that only rests after a failed call has no reason with
+    /// a text of its own, so it is not named.
+    pub(crate) fn shown(&self) -> PlanningWait {
+        let skip = |(id, gap): &(String, RouteGap)| {
+            Some(RouteSkip {
+                offering_id: id.clone(),
+                reason: MessageRef {
+                    key: gap.reason()?,
+                    args: BTreeMap::new(),
+                    text_args: BTreeMap::new(),
+                },
+            })
+        };
+        PlanningWait {
+            skipped: self.skipped.iter().filter_map(skip).collect(),
+            retry_at: self.until.filter(|_| self.gap == RouteGap::LimitExhausted),
+        }
+    }
 }
 
 impl Drive {
@@ -193,6 +233,28 @@ pub(crate) fn mark_revised(
         kv_set(tx, &key, &version.into(), now)?;
     }
     Ok(())
+}
+
+/// Why the goal waits for an account in `phase`, if it does.
+pub(crate) fn waiting(
+    conn: &Connection,
+    goal_id: &str,
+    phase: GoalPhase,
+) -> Result<Option<RouteWait>, StoreError> {
+    let step = match phase {
+        GoalPhase::Intake => Step::Questions,
+        GoalPhase::Blueprint => Step::Blueprint,
+        GoalPhase::Planning => Step::Cards,
+        _ => return Ok(None),
+    };
+    Ok(load(conn, goal_id, step)?.wait)
+}
+
+/// Whether the design on the screen is not the one asked for last: the model still makes that
+/// one, or gave up on it (§25.2). Nobody confirms it then.
+pub(crate) fn design_is_due(conn: &Connection, goal_id: &str) -> Result<bool, StoreError> {
+    let drive = load(conn, goal_id, Step::Blueprint)?;
+    Ok(drive.ask.is_some() || (drive.tries > 0 && !drive.unread))
 }
 
 /// Whether the model failed to give the design asked for last, so that the one on the screen

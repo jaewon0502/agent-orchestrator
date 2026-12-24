@@ -3,8 +3,8 @@ use super::{Board, Decision, Goal, Job, Resource, metrics};
 use crate::i18n::{self, Part, ScreenText as T};
 use orch_contract::{
     ActivityVerb, CardKind, CardRow, CardState, Ecosystem, EngineState, GoalPhase, GoalRow, Level,
-    LimitRow, Locale, MessageKey, MessageRef, PackageChange, QuotaKnowledge, Snapshot, TextOrigin,
-    TodoItem, TodoKind, ids::Kind,
+    LimitRow, Locale, MessageKey, MessageRef, PackageChange, QuotaKnowledge, RouteSkip, Snapshot,
+    TextOrigin, TodoItem, TodoKind, ids::Kind,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -65,6 +65,17 @@ fn affected_card(item: &TodoItem) -> Option<&str> {
         })
 }
 
+/// The accounts passed over for the design of a goal that waits for one (§27.7 `PlanningWait`).
+fn passed_over<'a>(item: &TodoItem, snapshot: &'a Snapshot) -> &'a [RouteSkip] {
+    let goal = item
+        .target
+        .as_ref()
+        .filter(|_| item.title.key == MessageKey::TodoPhase0WaitingNoRouteTitle);
+    goal.and_then(|goal| snapshot.phase0.iter().find(|s| s.goal_id == goal.id))
+        .and_then(|session| session.waiting.as_ref())
+        .map_or(&[], |wait| &wait.skipped)
+}
+
 fn ecosystem_label(ecosystem: Ecosystem) -> &'static str {
     match ecosystem {
         Ecosystem::Pypi => "PyPI",
@@ -93,7 +104,7 @@ fn decision(item: &TodoItem, snapshot: &Snapshot) -> Decision {
         OneWayReview => "되돌리기 어려운 변경 검토",
         ProofFailed => "구동 증거 실패",
         HillclimbDecision => "실험 예산 결정",
-        // Any other title says why no account can design the goal now.
+        // The other title says that no account can design the goal now.
         Phase0Waiting if item.title.key == MessageKey::TodoPhase0WaitingTitle => "초기 설계 확인",
         PrepFailed => "준비 실패",
         PlanFailed => "계획 실패",
@@ -135,6 +146,10 @@ fn decision(item: &TodoItem, snapshot: &Snapshot) -> Decision {
     let mut detail = plain(id);
     if let Some(text) = &item.detail {
         detail.push_str(&format!(" · {}", plain(&text.text)));
+    }
+    for skip in passed_over(item, snapshot) {
+        let why = notice(snapshot.modes.locale, &skip.reason);
+        detail.push_str(&format!(" · {}: {why}", plain(&skip.offering_id)));
     }
     let mut fields = vec![];
     for flag in &item.one_way {
@@ -815,8 +830,27 @@ mod tests {
             text_args: Default::default(),
         };
         assert_eq!(decision(&item, snapshot).title, "초기 설계 확인");
-        item.title.key = MessageKey::RouteSkipLimitExhausted;
-        assert_eq!(decision(&item, snapshot).title, "사용 한도 소진");
+
+        let mut mock = MockEngine::load("s0_no_route_waits").unwrap();
+        mock.advance(10.0).unwrap();
+        for (locale, title, detail) in [
+            (
+                Locale::Ko,
+                "쓸 수 있는 AI가 없어 기다리는 중",
+                "G1 · claude-plan: 사용 한도 소진 · agy-plan: 로그인 필요",
+            ),
+            (
+                Locale::En,
+                "Waiting for an available AI",
+                "G1 · claude-plan: Usage limit reached · agy-plan: Sign-in required",
+            ),
+        ] {
+            let mut snapshot = mock.state().clone();
+            snapshot.modes.locale = locale;
+            let item = &snapshot.todo.decide_now[0];
+            let row = decision(item, &snapshot);
+            assert_eq!((row.title.as_str(), row.detail.as_str()), (title, detail));
+        }
     }
 
     /// The rows and the blockers of `home_running` with this reason on a card in this state.

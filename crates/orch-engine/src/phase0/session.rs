@@ -32,6 +32,7 @@ use crate::model::{CardSpec, Effect};
 use crate::redact::redact;
 
 use super::blueprint::{BlueprintError, reopen};
+use super::drive;
 use super::plan_cards::{self, DepsFault};
 
 /// Maximum UTF-8 bytes allowed for the Screen 0 prompt text.
@@ -1466,7 +1467,11 @@ pub fn load_session(
     let Some(row) = v4::get_phase0_session(conn, goal_id)? else {
         return Ok(None);
     };
-    Ok(assemble_session(&goal.prompt, &meta, &row, blueprint))
+    let Some(mut session) = assemble_session(&goal.prompt, &meta, &row, blueprint) else {
+        return Ok(None);
+    };
+    session.waiting = drive::waiting(conn, goal_id, session.phase)?.map(|wait| wait.shown());
+    Ok(Some(session))
 }
 
 /// List all active Phase 0 sessions (`phase IN ('intake', 'questioning', 'blueprint', 'preparing',

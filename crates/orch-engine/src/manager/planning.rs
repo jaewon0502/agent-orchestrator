@@ -14,7 +14,7 @@ mod prompt;
 pub(super) use brief::{BRIEF_MAX, goal_brief};
 use prepare::Preparation;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -26,6 +26,7 @@ use orch_contract::{
     LimitSafety, MessageKey, MessageRef, Phase0Session, PlanPreview, ProofBundle, Scalar,
     Violation,
 };
+use orch_store::routes::Unavailable;
 use orch_store::{Connection, read, v4, work};
 use serde_json::json;
 
@@ -413,8 +414,15 @@ impl Planning {
         let Some(goal) = load(conn, goal_id)? else {
             return Ok(());
         };
+        let unread = goal.blueprint.is_none();
         let base = base(conn, cx, &goal, now)?;
-        stand_in(conn, &goal, &base)
+        stand_in(conn, &goal, &base)?;
+        let state = Drive {
+            unread,
+            ..drive::load(conn, goal_id, Step::Blueprint)?
+        };
+        orch_store::write(conn, |tx| drive::save(tx, goal_id, &state, now))?;
+        Ok(())
     }
 
     /// Take every goal in screens 0 to 3 one step further where nothing waits for a person.
@@ -558,10 +566,10 @@ impl Planning {
         };
         let offering = match self.route(conn, now)? {
             Ok(offering) => offering,
-            Err((gap, until)) => {
-                let again = until.map_or(now + RETRY_S, |at| at.min(now + RETRY_S));
+            Err(wait) => {
+                let again = (wait.until).map_or(now + RETRY_S, |at| at.min(now + RETRY_S));
                 self.retry_at.insert(s.goal_id.clone(), again);
-                return wait_for_route(conn, cx, s, state, (gap, until), now);
+                return wait_for_route(conn, cx, s, state, wait, now);
             }
         };
         if state.wait.take().is_some() {
@@ -623,9 +631,15 @@ impl Planning {
         &self,
         conn: &Connection,
         now: f64,
-    ) -> Result<std::result::Result<Offering, (RouteGap, Option<f64>)>> {
+    ) -> Result<std::result::Result<Offering, RouteWait>> {
+        let wait = |gap, until, skipped| RouteWait {
+            gap,
+            skipped,
+            until,
+            since: now,
+        };
         let Ok(config) = applied::routes(conn, "plan") else {
-            return Ok(Err((RouteGap::NoRoute, None)));
+            return Ok(Err(wait(RouteGap::NoRoute, None, Vec::new())));
         };
         let stops = read::active_stops(conn)?;
         let rests =
@@ -638,11 +652,30 @@ impl Planning {
         if let Some(offering) = free(now)? {
             return Ok(Ok(offering.clone()));
         }
-        let limited = |o: &Offering| -> Result<bool> {
-            let off = orch_store::routes::unavailable(conn, now)?;
-            Ok(off.exhausted.contains(&o.limit_owner)
-                || (off.models.get(&o.limit_owner)).is_some_and(|m| m.contains(&o.model)))
+        let off = orch_store::routes::unavailable(conn, now)?;
+        let limited = |o: &Offering| {
+            off.exhausted.contains(&o.limit_owner)
+                || (off.models.get(&o.limit_owner)).is_some_and(|m| m.contains(&o.model))
         };
+        let switched = Unavailable {
+            disabled: off.disabled.clone(),
+            ..Unavailable::default()
+        };
+        let mut skipped = Vec::new();
+        for o in &config.workers {
+            let gap = if needs_login(conn, &o.id)? {
+                RouteGap::LoginNeeded
+            } else if !offering_available(o, &stops, &switched) {
+                RouteGap::TurnedOff
+            } else if limited(o) {
+                RouteGap::LimitExhausted
+            } else if let Some((_, gap)) = self.resting.get(&o.id) {
+                *gap
+            } else {
+                RouteGap::TurnedOff
+            };
+            skipped.push((o.id.clone(), gap));
+        }
         let mut ends: Vec<f64> = Vec::new();
         {
             let sql = "SELECT exhausted_until FROM limit_state WHERE exhausted_until > ?1";
@@ -656,26 +689,21 @@ impl Planning {
         ends.sort_by(f64::total_cmp);
         for at in ends {
             if let Some(first) = free(at)? {
-                let gap = if limited(first)? {
+                let gap = if limited(first) {
                     RouteGap::LimitExhausted
                 } else {
                     let rest = self.resting.get(&first.id);
                     rest.map_or(RouteGap::NoRoute, |(_, gap)| *gap)
                 };
-                return Ok(Err((gap, Some(at))));
+                return Ok(Err(wait(gap, Some(at), skipped)));
             }
         }
         // None comes back by itself: name the reason when they share one.
-        let mut gaps = BTreeSet::new();
-        for o in &config.workers {
-            gaps.insert(if needs_login(conn, &o.id)? {
-                RouteGap::LoginNeeded
-            } else {
-                RouteGap::TurnedOff
-            });
-        }
-        let one = (gaps.len() == 1).then(|| gaps.pop_first()).flatten();
-        Ok(Err((one.unwrap_or(RouteGap::NoRoute), None)))
+        let one = match &skipped[..] {
+            [(_, first), rest @ ..] if rest.iter().all(|(_, gap)| gap == first) => *first,
+            _ => RouteGap::NoRoute,
+        };
+        Ok(Err(wait(one, None, skipped)))
     }
 }
 
@@ -699,19 +727,26 @@ fn wait_for_route(
     cx: &Context<'_>,
     s: &Phase0Session,
     state: Drive,
-    (gap, until): (RouteGap, Option<f64>),
+    mut wait: RouteWait,
     now: f64,
 ) -> Result<bool> {
-    if state.wait.is_some_and(|w| w.gap == gap && w.until == until) {
-        return Ok(false);
+    let (gap, until) = (wait.gap, wait.until);
+    if let Some(last) = &state.wait {
+        wait.since = last.since;
+        if *last == wait {
+            return Ok(false);
+        }
     }
-    let since = state.wait.map_or(now, |w| w.since);
+    let same = (state.wait.as_ref()).is_some_and(|w| w.gap == gap && w.until == until);
     let next = Drive {
-        wait: Some(RouteWait { gap, until, since }),
+        wait: Some(wait),
         ..state
     };
     orch_store::write(conn, |tx| {
         drive::save(tx, &s.goal_id, &next, now)?;
+        if same {
+            return Ok(());
+        }
         super::engine::event(
             tx,
             "goal_state",
