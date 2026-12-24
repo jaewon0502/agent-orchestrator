@@ -565,8 +565,11 @@ impl Screen<'_> {
             if Instant::now() >= deadline {
                 self.fails(answer, &page);
             }
-            let line = |is: &dyn Fn(&str) -> bool| page.lines().position(is);
-            let (at, to) = (line(&|l| l.starts_with(" ▸")), line(&|l| has(l, answer)));
+            let mut lines = page.lines();
+            let at = lines.position(|l| l.starts_with(" ▸"));
+            // The last one: above the answers, the result of an earlier request has the same name.
+            let to = page.lines().enumerate().filter(|(_, l)| has(l, answer));
+            let to = to.last().map(|(i, _)| i);
             let (Some(at), Some(to)) = (at, to) else {
                 thread::sleep(Duration::from_millis(50));
                 continue;
