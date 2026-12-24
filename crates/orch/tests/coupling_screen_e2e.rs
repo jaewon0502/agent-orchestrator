@@ -739,6 +739,8 @@ impl Home {
     fn blueprint(&self, asked: &str) -> Screen<'_> {
         let mut orch = self.orch();
         orch.until("the CLI", |page| page.contains("2.1.337"));
+        // The page takes no Enter before it could be read.
+        thread::sleep(Duration::from_millis(900));
         orch.types("\r");
         orch.opens();
         orch.goes("/", "ui.operate.new.ask");
