@@ -100,6 +100,123 @@ pub struct LandingRequest<'a> {
     pub guard: &'a FolderGuard,
 }
 
+/// Read-only preview of how many commits will land for `req` without mutating either repository.
+///
+/// Counts commits reachable from canonical `refs/heads/main` since:
+/// - for [`LandingTarget::Branch`]: existing `refs/heads/orch/<goal_id>` when it matches
+///   `req.last_landed_branch_sha`, otherwise `refs/heads/<default_branch>` in `source`,
+/// - for [`LandingTarget::Main`]: `refs/heads/<default_branch>` in `source`.
+///
+/// Returns `None` if either repository fails safety validation, canonical `refs/heads/main` is
+/// missing, or the source baseline commit is not present in canonical.
+#[must_use]
+pub fn preview_commit_count(req: &LandingRequest<'_>) -> Option<u64> {
+    let (_, num) = parse_id(req.goal_id, Some(Kind::Goal)).ok()?;
+    let goal_id = format_id(Kind::Goal, num)?;
+    if !matches!(req.target, LandingTarget::Branch | LandingTarget::Main) {
+        return None;
+    }
+
+    let source = validate_owned_dir(req.source_repo).ok()?;
+    let canonical = validate_owned_dir(req.canonical_repo).ok()?;
+    if source == canonical {
+        return None;
+    }
+    if !folder::repository_still_allowed(&source, req.guard) || !is_work_tree(&source) {
+        return None;
+    }
+    validate_branch_name(&source, req.default_branch).ok()?;
+
+    let default_ref = format!("refs/heads/{}", req.default_branch);
+    let base_sha = match req.target {
+        LandingTarget::Branch => {
+            let branch_ref = format!("refs/heads/orch/{goal_id}");
+            match resolve_ref_commit(&source, &branch_ref) {
+                Some(current) if req.last_landed_branch_sha == Some(current.as_str()) => {
+                    Some(current)
+                }
+                _ => resolve_ref_commit(&source, &default_ref),
+            }
+        }
+        LandingTarget::Main => resolve_ref_commit(&source, &default_ref),
+        _ => return None,
+    };
+
+    let canonical_head = rev_parse_commit(&canonical, "refs/heads/main")?;
+    match base_sha {
+        Some(base) => {
+            if rev_parse_commit(&canonical, &base).is_some()
+                && is_ancestor(&canonical, &base, &canonical_head)
+            {
+                rev_count(&canonical, &[&canonical_head, "--not", &base])
+            } else {
+                diverged_commit_count(&source, &canonical, &base, &canonical_head)
+            }
+        }
+        None => rev_count(&canonical, &[&canonical_head]),
+    }
+}
+
+/// Most source-only commits [`diverged_commit_count`] looks through before it gives up.
+const DIVERGED_WALK: usize = 512;
+
+fn rev_count(dir: &Path, revs: &[&str]) -> Option<u64> {
+    let args: Vec<&str> = ["rev-list", "--count"]
+        .into_iter()
+        .chain(revs.iter().copied())
+        .collect();
+    run_git(dir, true, &args)
+        .and_then(|out| String::from_utf8(out).ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+}
+
+/// The listed commits of `shas` that exist in `dir`, in one read-only git run.
+fn present_commits(dir: &Path, shas: &[String]) -> Option<Vec<String>> {
+    if shas.is_empty() {
+        return Some(Vec::new());
+    }
+    let args: Vec<&str> = ["rev-list", "--no-walk", "--ignore-missing"]
+        .into_iter()
+        .chain(shas.iter().map(String::as_str))
+        .collect();
+    commit_lines(&run_git(dir, true, &args)?)
+}
+
+fn commit_lines(out: &[u8]) -> Option<Vec<String>> {
+    let text = std::str::from_utf8(out).ok()?;
+    let shas: Vec<String> = text.lines().map(str::trim).map(str::to_owned).collect();
+    shas.iter()
+        .all(|sha| sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then_some(shas)
+}
+
+/// Commits `land` would bring from canonical `head` onto a source `base` that canonical does
+/// not hold (the source moved on by itself). Exact for any history, merges with several
+/// common ancestors included: it excludes every ancestor of `base` that canonical holds.
+/// `None` (fail closed) when there is no common history or the source-only part is longer
+/// than [`DIVERGED_WALK`] commits.
+fn diverged_commit_count(source: &Path, canonical: &Path, base: &str, head: &str) -> Option<u64> {
+    let max = format!("--max-count={DIVERGED_WALK}");
+    let walked = commit_lines(&run_git(source, true, &["rev-list", &max, base])?)?;
+    // The walked ancestors of `base` that canonical holds.
+    let shared = present_commits(canonical, &walked)?;
+    if shared.is_empty() {
+        return None;
+    }
+    // Every source-only commit must be outside canonical, or an ancestor of `base` that
+    // canonical holds was left out of `shared` and would be counted again.
+    let limit = format!("--max-count={}", DIVERGED_WALK + 1);
+    let mut args = vec!["rev-list", limit.as_str(), base, "--not"];
+    args.extend(shared.iter().map(String::as_str));
+    let own = commit_lines(&run_git(source, true, &args)?)?;
+    if own.len() > DIVERGED_WALK || !present_commits(canonical, &own)?.is_empty() {
+        return None;
+    }
+    let mut revs = vec![head, "--not"];
+    revs.extend(shared.iter().map(String::as_str));
+    rev_count(canonical, &revs)
+}
+
 /// Land canonical `refs/heads/main` into the person's source repository according to
 /// `DESIGN.md` §25.6.
 ///
@@ -1337,6 +1454,128 @@ mod tests {
         let folder = Folder::new(Lure::PartialClone);
         assert_eq!(run_git(&folder.source, true, &["ls-tree", "HEAD"]), None);
         assert_eq!(folder.trespasses("ls-tree"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn preview_commit_count_tracks_branch_default_and_reland_without_mutating_source() {
+        let repos = Repos::new("trunk");
+        let sha1 = repos.add_canonical_commit("a.txt", "1\n", "first");
+        let _sha2 = repos.add_canonical_commit("b.txt", "2\n", "second");
+
+        // Before landing, both Branch and Main targets report 2 commits ahead of `trunk`.
+        let branch_req = LandingRequest {
+            goal_id: "G3",
+            canonical_repo: &repos.canonical,
+            source_repo: &repos.source,
+            default_branch: "trunk",
+            target: LandingTarget::Branch,
+            last_landed_branch_sha: None,
+            guard: &repos.guard,
+        };
+        assert_eq!(preview_commit_count(&branch_req), Some(2));
+        let main_req = LandingRequest {
+            target: LandingTarget::Main,
+            ..branch_req
+        };
+        assert_eq!(preview_commit_count(&main_req), Some(2));
+        // Preview never creates refs or runs hooks in the source repository.
+        assert!(resolve_ref_commit(&repos.source, "refs/heads/orch/G3").is_none());
+        assert!(!repos.hook_marker.exists());
+
+        // Land onto `orch/G3`, then add 1 more commit in canonical: incremental preview reports 1.
+        let landed = land(&branch_req).unwrap();
+        let landed_sha = match landed {
+            LandingOutcome::Landed { sha, .. } => sha,
+            other => panic!("expected Landed, got {other:?}"),
+        };
+        assert_ne!(landed_sha, sha1);
+        let _sha3 = repos.add_canonical_commit("c.txt", "3\n", "third");
+        let reland_req = LandingRequest {
+            last_landed_branch_sha: Some(&landed_sha),
+            ..branch_req
+        };
+        assert_eq!(preview_commit_count(&reland_req), Some(1));
+        assert_eq!(preview_commit_count(&main_req), Some(3));
+
+        // Add a local commit ONLY on source `trunk` (not in canonical): preview must still find
+        // the exact common ancestor and report 3 commits for a fresh goal branch and for `trunk`.
+        git(
+            &repos.source,
+            &["commit", "-q", "--allow-empty", "-m", "local trunk work"],
+        );
+        let diverged_branch_req = LandingRequest {
+            goal_id: "G4",
+            ..branch_req
+        };
+        assert_eq!(preview_commit_count(&diverged_branch_req), Some(3));
+        assert_eq!(preview_commit_count(&main_req), Some(3));
+
+        // Completely unrelated orphan history on source `trunk` has no common ancestor: fail closed.
+        git(&repos.source, &["checkout", "-q", "--orphan", "orphan-tmp"]);
+        git(
+            &repos.source,
+            &["commit", "-q", "--allow-empty", "-m", "unrelated root"],
+        );
+        git(&repos.source, &["branch", "-M", "trunk"]);
+        assert_eq!(preview_commit_count(&diverged_branch_req), None);
+        assert_eq!(preview_commit_count(&main_req), None);
+    }
+
+    #[test]
+    fn preview_commit_count_excludes_every_common_ancestor_of_a_source_merge() {
+        // A, then L and R on top of it. Canonical main is M1 = merge(L, R) plus T; the source
+        // `trunk` merged the same two by itself (M2 = merge(R, L)), which canonical lacks.
+        let repos = Repos::new("trunk");
+        let src = &repos.source;
+        // Fixture setup only: the source's hostile hooks would refuse these merges.
+        let g = |args: &[&str]| {
+            let mut argv = vec!["-c", "core.hooksPath=/dev/null"];
+            argv.extend_from_slice(args);
+            git(src, &argv)
+        };
+        for (branch, file) in [("l", "l.txt"), ("r", "r.txt")] {
+            g(&["checkout", "-q", "-b", branch, "trunk"]);
+            fs::write(src.join(file), "x\n").unwrap();
+            g(&["add", file]);
+            g(&["commit", "-q", "-m", branch]);
+        }
+        g(&["checkout", "-q", "-b", "m1", "l"]);
+        g(&["merge", "-q", "--no-ff", "-m", "m1", "r"]);
+        fs::write(src.join("t.txt"), "t\n").unwrap();
+        g(&["add", "t.txt"]);
+        g(&["commit", "-q", "-m", "t"]);
+        let t = g(&["rev-parse", "HEAD"]);
+        git(
+            &repos.canonical,
+            &[
+                "fetch",
+                "-q",
+                "--no-tags",
+                src.to_str().unwrap(),
+                &format!("+{t}:refs/heads/main"),
+            ],
+        );
+        g(&["checkout", "-q", "-B", "trunk", "r"]);
+        g(&["merge", "-q", "--no-ff", "-m", "m2", "l"]);
+        g(&["branch", "-q", "-D", "l", "r", "m1"]);
+        let m2 = git(src, &["rev-parse", "trunk"]);
+        assert!(rev_parse_commit(&repos.canonical, &m2).is_none());
+        // `git rev-list --count trunk..main` on a repository holding both histories: M1, T.
+        let main_req = LandingRequest {
+            goal_id: "G5",
+            canonical_repo: &repos.canonical,
+            source_repo: &repos.source,
+            default_branch: "trunk",
+            target: LandingTarget::Main,
+            last_landed_branch_sha: None,
+            guard: &repos.guard,
+        };
+        assert_eq!(preview_commit_count(&main_req), Some(2));
+        let branch_req = LandingRequest {
+            target: LandingTarget::Branch,
+            ..main_req
+        };
+        assert_eq!(preview_commit_count(&branch_req), Some(2));
     }
 }
 

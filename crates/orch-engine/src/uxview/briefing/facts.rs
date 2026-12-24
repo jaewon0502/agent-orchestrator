@@ -1,0 +1,1035 @@
+//! What a briefing says beyond its counts (DESIGN.md §26.6, §27.10): who did the work, how
+//! far it moved each plan limit, how to try the result and what it rests on. Everything is
+//! read from stored records; a value without a record behind it is left empty.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use orch_contract::{
+    CliBlock, LimitDelta, ModelUsage, OutputBlock, ProofKind, ProofPath, TrustedBase,
+};
+use orch_store::{Connection, StoreError, read, v4};
+use serde_json::Value;
+
+use crate::manager::live::READING_HOLDS_S;
+use crate::pasted;
+use crate::phase0::gate;
+use crate::router::same_model;
+
+/// The names the CLIs give their weekly plan window.
+const WEEKLY: [&str; 2] = ["seven_day", "weekly"];
+/// Two readings belong to one window when their reset times are this close.
+const SAME_RESET_S: f64 = 60.0;
+
+struct Offering {
+    model: String,
+    alias: String,
+    vendor: String,
+    account: String,
+}
+
+type Offerings = HashMap<String, Offering>;
+
+/// One attempt or verdict: the offering asked for and the model that answered, if known.
+struct Run {
+    offering: String,
+    served: Option<String>,
+    /// The vendor and model the run itself recorded. An alias can be pointed at another model
+    /// later.
+    asked: Option<(String, String)>,
+    judged: bool,
+}
+
+fn offerings(conn: &Connection) -> Result<Offerings, StoreError> {
+    let mut stmt =
+        conn.prepare("SELECT id, model, model_alias, model_vendor, limit_owner FROM offerings")?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            Offering {
+                model: r.get(1)?,
+                alias: r.get(2)?,
+                vendor: r.get(3)?,
+                account: r.get(4)?,
+            },
+        ))
+    })?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// The work of one goal, or with no goal the work that overlaps `from..=to`. A person's own
+/// fix is an attempt row but no model's work.
+fn runs(
+    conn: &Connection,
+    goal_id: Option<&str>,
+    from: f64,
+    to: f64,
+) -> Result<Vec<Run>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT a.offering_id, a.served_model, k.value, 0 FROM attempts a \
+         JOIN cards c ON c.id = a.card_id \
+         LEFT JOIN kv k ON k.key = 'attempt:' || a.id || ':builder' \
+         WHERE a.host_id != 'human' \
+           AND ((?1 IS NULL AND a.started_at <= ?3 AND COALESCE(a.ended_at, ?3) >= ?2) \
+                OR c.goal_id = ?1) \
+         UNION ALL \
+         SELECT v.verifier_offering, v.served_model, k.value, 1 FROM verdicts v \
+         JOIN cards c ON c.id = v.card_id \
+         LEFT JOIN kv k ON k.key = 'verdict:' || v.id || ':verifier' \
+         WHERE (?1 IS NULL AND v.created_at BETWEEN ?2 AND ?3) OR c.goal_id = ?1",
+    )?;
+    let rows = stmt.query_map((goal_id, from, to), |r| {
+        Ok(Run {
+            offering: r.get(0)?,
+            served: r
+                .get::<_, Option<String>>(1)?
+                .filter(|s| !s.trim().is_empty()),
+            asked: r
+                .get::<_, Option<String>>(2)?
+                .and_then(|text| recorded(&text)),
+            judged: r.get(3)?,
+        })
+    })?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// The vendor and model of an `attempt:<id>:builder` or `verdict:<id>:verifier` record.
+fn recorded(text: &str) -> Option<(String, String)> {
+    let value: Value = serde_json::from_str(text).ok()?;
+    let field = |name: &str| value[name].as_str().filter(|s| !s.trim().is_empty());
+    Some((
+        field("model_vendor")?.to_owned(),
+        field("model")?.to_owned(),
+    ))
+}
+
+/// The company of the model that answered. Empty when the records do not say: a served model
+/// that is not the one asked for is not credited to the company of the one asked for.
+fn vendor_of(run: &Run, offerings: &Offerings) -> String {
+    let asked = offerings.get(&run.offering);
+    let Some(served) = run.served.as_deref() else {
+        return match &run.asked {
+            Some((vendor, _)) => vendor.clone(),
+            None => asked.map(|o| o.vendor.clone()).unwrap_or_default(),
+        };
+    };
+    if let Some((vendor, _)) = run.asked.as_ref().filter(|(_, m)| same_model(m, served)) {
+        return vendor.clone();
+    }
+    let matches = |o: &&Offering| !o.model.is_empty() && same_model(&o.model, served);
+    if let Some(o) = asked.filter(matches) {
+        return o.vendor.clone();
+    }
+    let vendors: BTreeSet<&str> = offerings
+        .values()
+        .filter(matches)
+        .map(|o| o.vendor.as_str())
+        .collect();
+    match vendors.len() {
+        1 => vendors.into_iter().collect(),
+        _ => String::new(),
+    }
+}
+
+/// The served model when the CLI reported it, else the name of the one asked for.
+fn label_of(run: &Run, offerings: &Offerings) -> String {
+    if let Some(served) = &run.served {
+        return served.clone();
+    }
+    if let Some((_, model)) = &run.asked {
+        return model.clone();
+    }
+    offerings
+        .get(&run.offering)
+        .and_then(|o| {
+            [&o.model, &o.alias]
+                .into_iter()
+                .find(|n| !n.trim().is_empty())
+        })
+        .unwrap_or(&run.offering)
+        .clone()
+}
+
+fn models(runs: &[Run], offerings: &Offerings) -> Vec<ModelUsage> {
+    let mut by_model: BTreeMap<(String, String), ModelUsage> = BTreeMap::new();
+    let served: BTreeSet<(&str, String)> = runs
+        .iter()
+        .filter_map(|r| Some((r.served.as_deref()?, vendor_of(r, offerings))))
+        .collect();
+    for run in runs {
+        let (mut label, vendor) = (label_of(run, offerings), vendor_of(run, offerings));
+        // A run that reported no model joins the line of the one model it can have been.
+        if run.served.is_none() {
+            let mut alike = served
+                .iter()
+                .filter(|(s, v)| *v == vendor && same_model(&label, s));
+            if let (Some((only, _)), None) = (alike.next(), alike.next()) {
+                label = (*only).to_owned();
+            }
+        }
+        let usage = by_model
+            .entry((label.clone(), vendor.clone()))
+            .or_insert(ModelUsage {
+                label,
+                vendor,
+                attempts: 0,
+                verdicts: 0,
+                confirmed: true,
+            });
+        if run.judged {
+            usage.verdicts += 1;
+        } else {
+            usage.attempts += 1;
+        }
+        usage.confirmed &= run.served.is_some();
+    }
+    let mut out: Vec<ModelUsage> = by_model.into_values().collect();
+    // Stable: ties keep the order of their names.
+    out.sort_by_key(|m| (-m.attempts, -m.verdicts));
+    out
+}
+
+/// How many percent points the account's weekly window rose from the last reading before the
+/// period (or else the first one in it) to the last one in it. A reading from long before the
+/// period is not where it began: others may have used the account since.
+fn weekly_rise(
+    conn: &Connection,
+    account: &str,
+    from: f64,
+    to: f64,
+) -> Result<Option<f64>, StoreError> {
+    for window in WEEKLY {
+        let mut read = v4::list_quota_observations(conn, account, window)?;
+        read.retain(|o| o.observed_at <= to);
+        let Some(last) = read.last().filter(|o| o.observed_at > from) else {
+            continue;
+        };
+        // A window that had ended before the period began says nothing about it.
+        let before = read.iter().rposition(|o| {
+            o.observed_at <= from
+                && from - o.observed_at <= READING_HOLDS_S
+                && o.resets_at.is_none_or(|end| end > from)
+        });
+        let Some(first) = before.or_else(|| read.iter().position(|o| o.observed_at > from)) else {
+            continue;
+        };
+        let span = &read[first..];
+        let one_window = span.iter().all(|o| match (o.resets_at, last.resets_at) {
+            (Some(a), Some(b)) => (a - b).abs() < SAME_RESET_S,
+            (a, b) => a == b,
+        });
+        let rise = last.used_frac - span[0].used_frac;
+        if span.len() > 1 && one_window && rise >= 0.0 {
+            return Ok(Some((rise * 10_000.0).round() / 100.0));
+        }
+    }
+    Ok(None)
+}
+
+/// The models that worked and judged, and what that moved on each account they used.
+pub(super) fn work(
+    conn: &Connection,
+    goal_id: Option<&str>,
+    from: f64,
+    to: f64,
+) -> Result<(Vec<ModelUsage>, Vec<LimitDelta>), StoreError> {
+    let offerings = offerings(conn)?;
+    let runs = runs(conn, goal_id, from, to)?;
+    let accounts: BTreeSet<&str> = runs
+        .iter()
+        .filter_map(|r| offerings.get(&r.offering))
+        .map(|o| o.account.as_str())
+        .filter(|a| !a.is_empty())
+        .collect();
+    let limits = accounts
+        .into_iter()
+        .map(|account| {
+            Ok(LimitDelta {
+                account: account.to_owned(),
+                vendor: account.split(':').next().unwrap_or_default().to_owned(),
+                used_pct_delta: weekly_rise(conn, account, from, to)?,
+            })
+        })
+        .collect::<Result<_, StoreError>>()?;
+    Ok((models(&runs, &offerings), limits))
+}
+
+/// The companies of the judges whose PASS counted: one that can open the merge gate, on the
+/// work of a card that was kept. A PASS on work that was done again afterwards did not count.
+fn judges(
+    conn: &Connection,
+    goal_id: &str,
+    offerings: &Offerings,
+) -> Result<Vec<String>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT v.card_id, v.attempt_id, v.verifier_offering, v.served_model, k.value \
+         FROM verdicts v JOIN cards c ON c.id = v.card_id \
+         LEFT JOIN kv k ON k.key = 'verdict:' || v.id || ':verifier' \
+         WHERE c.goal_id = ?1 AND c.state != 'cancelled' AND v.verdict = 'PASS' \
+           AND v.diversity != 'same_model_fresh' \
+         ORDER BY v.created_at, v.rowid",
+    )?;
+    let rows = stmt.query_map([goal_id], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            Run {
+                offering: r.get(2)?,
+                served: r
+                    .get::<_, Option<String>>(3)?
+                    .filter(|s| !s.trim().is_empty()),
+                asked: r
+                    .get::<_, Option<String>>(4)?
+                    .and_then(|text| recorded(&text)),
+                judged: true,
+            },
+        ))
+    })?;
+    let passes: Vec<_> = rows.collect::<Result<_, _>>()?;
+    let last: HashMap<&str, &str> = passes
+        .iter()
+        .map(|(card, attempt, _)| (card.as_str(), attempt.as_str()))
+        .collect();
+    let vendors: BTreeSet<String> = passes
+        .iter()
+        .filter(|(card, attempt, _)| last.get(card.as_str()) == Some(&attempt.as_str()))
+        .map(|(_, _, run)| vendor_of(run, offerings))
+        .filter(|v| !v.is_empty())
+        .collect();
+    Ok(vendors.into_iter().collect())
+}
+
+/// The pinned tests the goal's cards had to pass, and who judged them. `None` when the goal
+/// pinned none. Which checks ran and what was stubbed are not recorded, so both stay empty.
+pub(super) fn trusted_base(
+    conn: &Connection,
+    goal_id: &str,
+) -> Result<Option<TrustedBase>, StoreError> {
+    let of_goal = read::CardFilter {
+        goal_id: Some(goal_id),
+        ..Default::default()
+    };
+    let cards: Vec<read::CardRow> = read::list_cards(conn, of_goal)?
+        .into_iter()
+        .filter(|c| c.state != "cancelled")
+        .collect();
+    let pins: HashMap<&str, &str> = cards
+        .iter()
+        .filter_map(|c| Some((c.id.as_str(), c.acceptance_ref.as_deref()?)))
+        .filter(|(_, pin)| !pin.is_empty())
+        .collect();
+    let mut refs = BTreeSet::new();
+    let mut tests = BTreeSet::new();
+    for card in &cards {
+        let named = &card.spec["acceptance"];
+        let Some(pin) = named["card"].as_str().and_then(|id| pins.get(id)) else {
+            continue;
+        };
+        for test in named["test_ids"].as_array().into_iter().flatten() {
+            if let Some(test) = test.as_str() {
+                refs.insert(*pin);
+                tests.insert(test);
+            }
+        }
+    }
+    if tests.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(TrustedBase {
+        acceptance_ref: refs.into_iter().collect::<Vec<_>>().join(", "),
+        acceptance_count: i64::try_from(tests.len()).unwrap_or(i64::MAX),
+        checks: Vec::new(),
+        judge_vendors: judges(conn, goal_id, &offerings(conn)?)?,
+        stubs_assumptions: Vec::new(),
+    }))
+}
+
+/// The commands the plan shows the result works with, each once, as lines that run when
+/// pasted. A step that is meant to fail or be cancelled is no way to try the result. A web
+/// address is not recorded anywhere, so there is no web block to fill.
+pub(super) fn outputs(conn: &Connection, goal_id: &str) -> Result<Vec<OutputBlock>, StoreError> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for step in gate::steps(conn, goal_id)?.into_iter().flat_map(|(_, s)| s) {
+        if step.kind != ProofKind::CliTranscript || step.path != ProofPath::Success {
+            continue;
+        }
+        let Some(mut run) = step.command else {
+            continue;
+        };
+        if !seen.insert((run.argv.clone(), step.stdin.clone())) {
+            continue;
+        }
+        run.display = pasted::line(&run, step.stdin.as_deref());
+        let expect = step.expect.stdout_contains.join(", ");
+        out.push(OutputBlock::CliBlock(CliBlock {
+            run,
+            example_stdin: step.stdin,
+            expect: (!expect.is_empty()).then_some(expect),
+        }));
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use orch_contract::{
+        Blueprint, CommandSpec, EnvVar, LimitDelta, ModelUsage, OutputBlock, ProofKind, ProofPath,
+        ProofStep, TrustedBase,
+    };
+    use orch_store::{Connection, v4};
+    use serde_json::{Value, json};
+
+    use crate::phase0::blueprint::save_blueprint;
+    use crate::uxview::briefing::{generate_away_briefing, generate_goal_done_briefing};
+
+    const NOW: f64 = 1_765_400_000.0;
+    const WEEK_END: f64 = NOW + 400_000.0;
+    const PIN: &str = "refs/orch/acceptance/C00001";
+
+    /// A goal with a merged test card (pinned) and a merged build card naming two of its tests.
+    fn setup() -> (tempfile::TempDir, Connection) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = orch_store::open(dir.path().join("orch.db")).unwrap();
+        orch_store::migrate(&mut conn).unwrap();
+        orch_store::write(&mut conn, |tx| {
+            tx.execute(
+                "INSERT INTO repos (id, source_path, canonical_path, default_branch, created_at) \
+                 VALUES ('R1', '/tmp/src', '/tmp/can', 'main', ?1)",
+                [NOW - 500.0],
+            )?;
+            orch_store::work::insert_goal(
+                tx,
+                &orch_store::work::NewGoal {
+                    id: "G3",
+                    repo_id: "R1",
+                    prompt: "demo",
+                    state: "active",
+                    milestone: None,
+                    allowed_effects: &[],
+                    created_at: Some(NOW - 300.0),
+                },
+                NOW - 300.0,
+            )?;
+            v4::set_goal_phase(tx, "G3", "running", NOW - 300.0)?;
+            orch_store::work::insert_lineage(tx, "L1", "R1", &[], &[], NOW - 300.0)?;
+            let test_spec = json!({});
+            let build_spec = json!({"acceptance": {
+                "card": "C00001",
+                "paths": ["tests/test_a.py"],
+                "test_ids": ["tests/test_a.py::test_one", "tests/test_a.py::test_two"],
+            }});
+            let card = |id, slug, kind, spec, acceptance_ref| orch_store::work::NewCard {
+                id,
+                goal_id: "G3",
+                repo_id: "R1",
+                lineage_id: "L1",
+                slug,
+                kind,
+                spec,
+                depends_on: &[],
+                state: "merged",
+                acceptance_ref,
+                acceptance_hashes: &[],
+                hold_reason: None,
+                hold_kind: None,
+                created_at: Some(NOW - 200.0),
+            };
+            orch_store::work::insert_cards(
+                tx,
+                &[
+                    card("C00001", "tests", "test", &test_spec, Some(PIN)),
+                    card("C00002", "build", "build", &build_spec, None),
+                ],
+                NOW - 200.0,
+            )?;
+            tx.execute(
+                "INSERT INTO merges (id, repo_id, card_id, status, candidate_sha, \
+                 expected_old_sha, enqueued_at, updated_at, merged_at) \
+                 VALUES ('M1', 'R1', 'C00002', 'merged', \
+                 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', \
+                 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', ?1, ?1, ?1)",
+                [NOW - 50.0],
+            )?;
+            for (id, model, vendor, owner) in [
+                ("claude-sonnet", "sonnet", "anthropic", "anthropic:main"),
+                ("gemini-pro", "gemini-pro", "google", "google:main"),
+            ] {
+                tx.execute(
+                    "INSERT INTO offerings (id, harness, route, model_alias, model, effort, \
+                     model_vendor, limit_owner, in_config, disabled, disabled_reason, updated_at) \
+                     VALUES (?1, 'h', 'r', '', ?2, NULL, ?3, ?4, 1, 0, NULL, ?5)",
+                    (id, model, vendor, owner, NOW - 400.0),
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        (dir, conn)
+    }
+
+    fn attempt(conn: &Connection, id: &str, card: &str, offering: &str, served: Option<&str>) {
+        attempt_at(conn, id, card, offering, served, (NOW - 150.0, NOW - 120.0));
+    }
+
+    fn attempt_at(
+        conn: &Connection,
+        id: &str,
+        card: &str,
+        offering: &str,
+        served: Option<&str>,
+        (started_at, ended_at): (f64, f64),
+    ) {
+        conn.execute(
+            "INSERT INTO attempts (id, card_id, lineage_id, role, offering_id, host_id, \
+             base_sha, start_tree, started_at, ended_at, counts_as_failure, served_model) \
+             VALUES (?1, ?2, 'L1', 'build', ?3, 'local', 'b', 't', ?4, ?5, 0, ?6)",
+            (id, card, offering, started_at, ended_at, served),
+        )
+        .unwrap();
+    }
+
+    fn judged(
+        conn: &Connection,
+        id: &str,
+        (card, attempt): (&str, &str),
+        offering: &str,
+        verdict: &str,
+        diversity: &str,
+        at: f64,
+    ) {
+        conn.execute(
+            "INSERT INTO verdicts (id, card_id, attempt_id, head_sha, patch_id, diff_sha256, \
+             verifier_offering, served_model, diversity, rubric_version, verdict, findings, \
+             repro_tests, cost_usd, created_at) \
+             VALUES (?1, ?2, ?3, 'h', 'p', 'd', ?4, NULL, ?5, 'v1', ?6, '[]', '[]', NULL, ?7)",
+            (id, card, attempt, offering, diversity, verdict, at),
+        )
+        .unwrap();
+    }
+
+    fn verdict(conn: &Connection, id: &str, attempt: &str, offering: &str, at: f64) {
+        conn.execute(
+            "INSERT INTO verdicts (id, card_id, attempt_id, head_sha, patch_id, diff_sha256, \
+             verifier_offering, served_model, diversity, rubric_version, verdict, findings, \
+             repro_tests, cost_usd, created_at) \
+             VALUES (?1, 'C00002', ?2, 'h', 'p', 'd', ?3, NULL, 'cross_vendor', 'v1', 'PASS', \
+             '[]', '[]', NULL, ?4)",
+            (id, attempt, offering, at),
+        )
+        .unwrap();
+    }
+
+    fn observe(conn: &mut Connection, account: &str, window: &str, used: f64, at: f64, end: f64) {
+        orch_store::write(conn, |tx| {
+            v4::record_quota_observation(tx, account, window, used, Some(end), at, "passive")
+        })
+        .unwrap();
+    }
+
+    fn usage(label: &str, vendor: &str, runs: (i64, i64), confirmed: bool) -> ModelUsage {
+        ModelUsage {
+            label: label.to_owned(),
+            vendor: vendor.to_owned(),
+            attempts: runs.0,
+            verdicts: runs.1,
+            confirmed,
+        }
+    }
+
+    fn delta(account: &str, vendor: &str, used_pct_delta: Option<f64>) -> LimitDelta {
+        LimitDelta {
+            account: account.to_owned(),
+            vendor: vendor.to_owned(),
+            used_pct_delta,
+        }
+    }
+
+    fn worked_and_judged(conn: &Connection) {
+        let served = Some("claude-sonnet-5-1");
+        attempt(conn, "A1", "C00001", "claude-sonnet", served);
+        attempt(conn, "A2", "C00002", "claude-sonnet", served);
+        attempt(conn, "A3", "C00002", "gemini-pro", None);
+        verdict(conn, "V1", "A2", "gemini-pro", NOW - 100.0);
+    }
+
+    fn goal_done(conn: &mut Connection) -> orch_contract::Briefing {
+        generate_goal_done_briefing(conn, "G3", 0.7, NOW)
+            .unwrap()
+            .expect("goal_done briefing")
+    }
+
+    #[test]
+    fn a_briefing_counts_the_attempts_and_verdicts_of_each_model() {
+        let (_dir, mut conn) = setup();
+        worked_and_judged(&conn);
+
+        assert_eq!(
+            goal_done(&mut conn).stats.models,
+            vec![
+                usage("claude-sonnet-5-1", "anthropic", (2, 0), true),
+                usage("gemini-pro", "google", (1, 1), false),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_served_model_is_credited_to_its_own_vendor_or_to_none() {
+        let (_dir, mut conn) = setup();
+        attempt(&conn, "A1", "C00002", "claude-sonnet", Some("gemini-pro"));
+        attempt(&conn, "A2", "C00002", "claude-sonnet", Some("mystery-1"));
+
+        assert_eq!(
+            goal_done(&mut conn).stats.models,
+            vec![
+                usage("gemini-pro", "google", (1, 0), true),
+                usage("mystery-1", "", (1, 0), true),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_limit_delta_is_the_rise_of_the_weekly_window_over_the_period() {
+        let (_dir, mut conn) = setup();
+        worked_and_judged(&conn);
+        let claude = "anthropic:main";
+        observe(&mut conn, claude, "seven_day", 0.40, NOW - 400.0, WEEK_END);
+        observe(&mut conn, claude, "seven_day", 0.47, NOW - 200.0, WEEK_END);
+        observe(&mut conn, claude, "seven_day", 0.58, NOW - 60.0, WEEK_END);
+        observe(
+            &mut conn,
+            claude,
+            "five_hour",
+            0.10,
+            NOW - 200.0,
+            NOW + 100.0,
+        );
+        observe(
+            &mut conn,
+            claude,
+            "five_hour",
+            0.90,
+            NOW - 60.0,
+            NOW + 100.0,
+        );
+        // One reading says where the account stands, not how much this work used.
+        observe(
+            &mut conn,
+            "google:main",
+            "weekly",
+            0.30,
+            NOW - 60.0,
+            WEEK_END,
+        );
+
+        assert_eq!(
+            goal_done(&mut conn).stats.limits,
+            vec![
+                delta("anthropic:main", "anthropic", Some(18.0)),
+                delta("google:main", "google", None),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_weekly_window_that_reset_during_the_period_has_no_delta() {
+        let (_dir, mut conn) = setup();
+        attempt(&conn, "A1", "C00002", "claude-sonnet", None);
+        let claude = "anthropic:main";
+        observe(
+            &mut conn,
+            claude,
+            "seven_day",
+            0.90,
+            NOW - 400.0,
+            NOW - 90.0,
+        );
+        observe(&mut conn, claude, "seven_day", 0.05, NOW - 60.0, WEEK_END);
+
+        assert_eq!(
+            goal_done(&mut conn).stats.limits,
+            vec![delta("anthropic:main", "anthropic", None)]
+        );
+    }
+
+    /// What others used since a reading of hours ago is not this work's.
+    #[test]
+    fn a_limit_delta_does_not_start_from_an_old_reading() {
+        let (_dir, mut conn) = setup();
+        attempt(&conn, "A1", "C00002", "claude-sonnet", None);
+        let claude = "anthropic:main";
+        observe(&mut conn, claude, "seven_day", 0.10, NOW - 9000.0, WEEK_END);
+        observe(&mut conn, claude, "seven_day", 0.47, NOW - 200.0, WEEK_END);
+        assert_eq!(
+            goal_done(&mut conn).stats.limits,
+            vec![delta("anthropic:main", "anthropic", None)]
+        );
+
+        observe(&mut conn, claude, "seven_day", 0.58, NOW - 60.0, WEEK_END);
+        assert_eq!(
+            super::work(&conn, Some("G3"), NOW - 300.0, NOW).unwrap().1,
+            vec![delta("anthropic:main", "anthropic", Some(11.0))]
+        );
+    }
+
+    #[test]
+    fn only_the_goal_done_briefing_says_what_the_result_rests_on() {
+        let (_dir, mut conn) = setup();
+        worked_and_judged(&conn);
+
+        assert_eq!(
+            goal_done(&mut conn).trusted_base,
+            Some(TrustedBase {
+                acceptance_ref: PIN.to_owned(),
+                acceptance_count: 2,
+                checks: Vec::new(),
+                judge_vendors: vec!["google".to_owned()],
+                stubs_assumptions: Vec::new(),
+            })
+        );
+        let away = generate_away_briefing(&mut conn, NOW - 250.0, 0.7, NOW + 1.0)
+            .unwrap()
+            .expect("away briefing");
+        assert_eq!(away.trusted_base, None);
+    }
+
+    #[test]
+    fn a_goal_without_pinned_tests_claims_no_trusted_base() {
+        let (_dir, mut conn) = setup();
+        worked_and_judged(&conn);
+        conn.execute("UPDATE cards SET acceptance_ref = NULL", [])
+            .unwrap();
+
+        assert_eq!(goal_done(&mut conn).trusted_base, None);
+    }
+
+    #[test]
+    fn an_away_briefing_reports_only_the_work_of_its_window() {
+        let (_dir, mut conn) = setup();
+        let before = (NOW - 250.0, NOW - 200.0);
+        attempt_at(&conn, "A1", "C00001", "gemini-pro", None, before);
+        attempt(&conn, "A2", "C00002", "claude-sonnet", None);
+        verdict(&conn, "V1", "A1", "gemini-pro", NOW - 210.0);
+
+        let away = generate_away_briefing(&mut conn, NOW - 180.0, 0.7, NOW)
+            .unwrap()
+            .expect("away briefing");
+
+        assert_eq!(
+            away.stats.models,
+            vec![usage("sonnet", "anthropic", (1, 0), false)]
+        );
+        assert_eq!(
+            away.stats.limits,
+            vec![delta("anthropic:main", "anthropic", None)]
+        );
+    }
+
+    fn cli_step(id: &str, argv: &[&str], stdin: Option<&str>, contains: &[&str]) -> ProofStep {
+        let mut step: ProofStep = serde_json::from_value(json!({
+            "proof_id": id,
+            "kind": "cli_transcript",
+            "path": "success",
+            "area": null,
+            "command": {
+                "argv": argv, "cwd": ".", "env": [], "timeout_s": 60,
+                "display": argv.join(" "),
+            },
+            "route": null,
+            "ui": [],
+            "stdin": stdin,
+            "transitions": [],
+            "expect": {
+                "http": [], "dom": [], "exit_code": 0, "stdout_contains": contains,
+                "metric_check": null, "limits": null,
+            },
+            "required": true,
+        }))
+        .unwrap();
+        step.kind = ProofKind::CliTranscript;
+        step
+    }
+
+    /// The blueprint of the Mock's web scenario, with `steps` as every milestone's proofs.
+    fn blueprint_with(steps: Vec<ProofStep>) -> Blueprint {
+        let scenario: Value =
+            serde_json::from_str(include_str!("../../../../orch-mock/scenarios/s1_web.json"))
+                .unwrap();
+        let stored = scenario["script"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find_map(|item| {
+                item["event"]["session"]
+                    .get("blueprint")
+                    .filter(|bp| !bp.is_null())
+            })
+            .unwrap()
+            .clone();
+        let mut bp: Blueprint = serde_json::from_value(stored).unwrap();
+        bp.goal_id = "G3".to_owned();
+        bp.version = 1;
+        bp.hash.clear();
+        bp.confirmed = None;
+        for milestone in &mut bp.contracts.work.milestones {
+            milestone.proofs = steps.iter().map(|s| s.proof_id.clone()).collect();
+        }
+        bp.contracts.verification.proofs = steps;
+        bp
+    }
+
+    #[test]
+    fn a_goal_done_briefing_shows_each_planned_command_once() {
+        let (_dir, mut conn) = setup();
+        let bp = blueprint_with(vec![
+            cli_step("p1", &["todo", "list"], None, &["milk", "eggs"]),
+            cli_step("p2", &["todo", "add"], Some("bread"), &[]),
+        ]);
+        save_blueprint(&mut conn, &bp).unwrap();
+
+        let outputs = goal_done(&mut conn).outputs;
+
+        let shown: Vec<(CommandSpec, Option<String>, Option<String>)> = outputs
+            .into_iter()
+            .map(|block| match block {
+                OutputBlock::CliBlock(c) => (c.run, c.example_stdin, c.expect),
+                other => panic!("only commands have a stored source: {other:?}"),
+            })
+            .collect();
+        assert_eq!(shown.len(), 2);
+        assert_eq!(shown[0].0.display, "todo list");
+        assert_eq!(shown[0].2.as_deref(), Some("milk, eggs"));
+        assert_eq!(shown[1].0.display, "printf 'bread' | todo add");
+        assert_eq!(shown[1].1.as_deref(), Some("bread"));
+        assert_eq!(shown[1].2, None);
+    }
+
+    #[test]
+    fn a_persons_own_fix_is_not_a_model() {
+        let (_dir, mut conn) = setup();
+        attempt(&conn, "A1", "C00002", "claude-sonnet", None);
+        attempt(&conn, "A2", "C00002", "human", None);
+        conn.execute("UPDATE attempts SET host_id = 'human' WHERE id = 'A2'", [])
+            .unwrap();
+
+        assert_eq!(
+            goal_done(&mut conn).stats.models,
+            vec![usage("sonnet", "anthropic", (1, 0), false)]
+        );
+    }
+
+    #[test]
+    fn an_attempt_without_a_served_model_joins_its_models_line() {
+        let (_dir, mut conn) = setup();
+        attempt(
+            &conn,
+            "A1",
+            "C00002",
+            "claude-sonnet",
+            Some("claude-sonnet-5-1"),
+        );
+        attempt(&conn, "A2", "C00002", "claude-sonnet", None);
+
+        assert_eq!(
+            goal_done(&mut conn).stats.models,
+            vec![usage("claude-sonnet-5-1", "anthropic", (2, 0), false)]
+        );
+    }
+
+    #[test]
+    fn an_attempt_keeps_the_model_it_asked_for_when_its_alias_moves() {
+        let (_dir, mut conn) = setup();
+        attempt(&conn, "A1", "C00002", "claude-sonnet", None);
+        orch_store::write(&mut conn, |tx| {
+            orch_store::write::kv_set(
+                tx,
+                "attempt:A1:builder",
+                &json!({"model_vendor": "anthropic", "model": "opus"}),
+                NOW - 150.0,
+            )?;
+            tx.execute(
+                "UPDATE offerings SET model = 'gemini-flash', model_vendor = 'google' \
+                 WHERE id = 'claude-sonnet'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        assert_eq!(
+            goal_done(&mut conn).stats.models,
+            vec![usage("opus", "anthropic", (1, 0), false)]
+        );
+    }
+
+    #[test]
+    fn a_verdict_keeps_the_model_it_asked_for_when_its_alias_moves() {
+        let (_dir, mut conn) = setup();
+        attempt(&conn, "A1", "C00002", "claude-sonnet", None);
+        verdict(&conn, "V1", "A1", "gemini-pro", NOW - 100.0);
+        orch_store::write(&mut conn, |tx| {
+            orch_store::write::kv_set(
+                tx,
+                "verdict:V1:verifier",
+                &json!({"model_vendor": "google", "model": "gemini-pro"}),
+                NOW - 100.0,
+            )?;
+            tx.execute(
+                "UPDATE offerings SET model = 'gpt-5', model_vendor = 'openai' \
+                 WHERE id = 'gemini-pro'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        let briefing = goal_done(&mut conn);
+        assert_eq!(
+            briefing.stats.models,
+            vec![
+                usage("sonnet", "anthropic", (1, 0), false),
+                usage("gemini-pro", "google", (0, 1), false),
+            ]
+        );
+        assert_eq!(briefing.trusted_base.unwrap().judge_vendors, ["google"]);
+    }
+
+    #[test]
+    fn only_a_pass_that_counted_puts_a_judge_in_the_trusted_base() {
+        let (_dir, mut conn) = setup();
+        conn.execute(
+            "INSERT INTO offerings (id, harness, route, model_alias, model, effort, \
+             model_vendor, limit_owner, in_config, disabled, disabled_reason, updated_at) \
+             VALUES ('codex-gpt', 'h', 'r', '', 'gpt', NULL, 'openai', 'openai:main', 1, 0, \
+             NULL, 1)",
+            [],
+        )
+        .unwrap();
+        attempt(&conn, "A1", "C00002", "claude-sonnet", None);
+        attempt_at(
+            &conn,
+            "A2",
+            "C00002",
+            "claude-sonnet",
+            None,
+            (NOW - 110.0, NOW - 90.0),
+        );
+        // A rejection, a PASS on work that was then redone, and a PASS that opens no gate.
+        judged(
+            &conn,
+            "V1",
+            ("C00002", "A1"),
+            "gemini-pro",
+            "FAIL",
+            "cross_vendor",
+            NOW - 118.0,
+        );
+        judged(
+            &conn,
+            "V2",
+            ("C00002", "A1"),
+            "gemini-pro",
+            "PASS",
+            "cross_vendor",
+            NOW - 115.0,
+        );
+        judged(
+            &conn,
+            "V3",
+            ("C00002", "A2"),
+            "codex-gpt",
+            "PASS",
+            "cross_vendor",
+            NOW - 80.0,
+        );
+        judged(
+            &conn,
+            "V4",
+            ("C00002", "A2"),
+            "claude-sonnet",
+            "PASS",
+            "same_model_fresh",
+            NOW - 85.0,
+        );
+        // A PASS on a card that was cancelled afterwards.
+        orch_store::write(&mut conn, |tx| {
+            tx.execute(
+                "INSERT INTO cards (id, goal_id, repo_id, lineage_id, slug, kind, spec, state, \
+                 created_at, updated_at) \
+                 VALUES ('C00003', 'G3', 'R1', 'L1', 'dropped', 'build', '{}', 'cancelled', 1, 1)",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        attempt(&conn, "A3", "C00003", "claude-sonnet", None);
+        judged(
+            &conn,
+            "V5",
+            ("C00003", "A3"),
+            "gemini-pro",
+            "PASS",
+            "cross_vendor",
+            NOW - 70.0,
+        );
+
+        let base = goal_done(&mut conn).trusted_base.expect("pinned tests");
+
+        assert_eq!(base.judge_vendors, ["openai"]);
+    }
+
+    #[test]
+    fn an_unreadable_card_of_another_goal_costs_no_briefing() {
+        let (_dir, mut conn) = setup();
+        worked_and_judged(&conn);
+        orch_store::write(&mut conn, |tx| {
+            tx.execute_batch(
+                "INSERT INTO goals (id, repo_id, prompt, state, allowed_effects, created_at, \
+                     updated_at) VALUES ('G9', 'R1', 'old', 'done', '[]', 1, 1);
+                 INSERT INTO cards (id, goal_id, repo_id, lineage_id, slug, kind, spec, state, \
+                     created_at, updated_at) \
+                     VALUES ('C00009', 'G9', 'R1', 'L1', 'old', 'build', 'not json', 'merged', 1, 1);",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        assert!(goal_done(&mut conn).trusted_base.is_some());
+    }
+
+    #[test]
+    fn outputs_offer_only_success_paths_as_lines_that_run_when_pasted() {
+        let (_dir, mut conn) = setup();
+        let mut error = cli_step("p1", &["todo", "add", ""], None, &[]);
+        error.path = ProofPath::Error;
+        error.expect.exit_code = Some(2);
+        let mut quoted = cli_step(
+            "p2",
+            &["python3", "-m", "todo", "it's two words"],
+            None,
+            &[],
+        );
+        quoted.command.as_mut().unwrap().env = vec![EnvVar {
+            name: "PYTHONPATH".to_owned(),
+            value: "src:.".to_owned(),
+        }];
+        let fed = cli_step("p3", &["todo", "add"], Some("oat milk"), &[]);
+        save_blueprint(&mut conn, &blueprint_with(vec![error, quoted, fed])).unwrap();
+
+        let lines: Vec<String> = goal_done(&mut conn)
+            .outputs
+            .into_iter()
+            .map(|block| match block {
+                OutputBlock::CliBlock(c) => c.run.display,
+                other => panic!("only commands have a stored source: {other:?}"),
+            })
+            .collect();
+
+        assert_eq!(
+            lines,
+            [
+                "PYTHONPATH=src:. python3 -m todo 'it'\"'\"'s two words'",
+                "printf 'oat milk' | todo add",
+            ]
+        );
+    }
+}

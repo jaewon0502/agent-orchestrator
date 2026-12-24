@@ -13,8 +13,11 @@ use super::applied::{self, Config};
 use super::claim::{Claim, StopKind};
 use super::end_mark::EndMark;
 use super::engine::{CardCache, Engine, Error, Result};
+use super::live::{Live, Output};
 use super::places::Places;
+use super::planning::{self, Planner, Planning};
 use super::ports::{Clock, LiveJudge, Pump, WorkResult, WorkerFailure};
+use super::proofs::Proofs;
 use super::runtime::{self, PhaseContext, ReviewMode, Turn};
 use super::{backpressure, rules};
 use crate::admission::{MacPoint, Mode, Reservation, ShedCandidate, pick_victim, prior_peak};
@@ -79,6 +82,12 @@ pub trait Pool {
     /// §17.3 "stable" signal. Until a new worker is stable for 30 s (or 2 minutes
     /// passed), the next admission waits.
     fn initialized(&mut self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// What the CLIs printed since the last call, by attempt and in order. A completion
+    /// [`Self::try_join`] gave has all of its output here at the next call.
+    fn heard(&mut self) -> Vec<(String, Output)> {
         Vec::new()
     }
 
@@ -151,6 +160,9 @@ fn record_stop(paths: &StatePaths, conn: &mut Connection, now: f64) -> Result<bo
 /// does not spawn git on every step.
 const UNDO_LANDING_RETRY_INTERVAL: f64 = 10.0;
 
+/// Seconds a foreground manager without a screen or anything to do stays (§26.7).
+const UNWATCHED_END: f64 = 60.0;
+
 /// The guard of undo recovery before the human socket is bound: the state root, as the human
 /// board's own guard holds it, so recovery runs no git in a source repository inside it.
 fn source_guard(paths: &StatePaths) -> FolderGuard {
@@ -187,6 +199,8 @@ pub struct Resident<'a, P> {
     /// While set, dispatch stays blocked and subsequent `sync_lease` calls retry the pause
     /// write before advancing `facts.lease` to `LeaseState::Lost`.
     lease_loss_pause_pending: bool,
+    /// Since when no screen was there and nothing went on ([`Self::end_unwatched`]).
+    unwatched_since: Option<f64>,
     /// Earliest timestamp to retry a blocked `undo_goal_pending` landing-branch sync on ticks.
     undo_landing_retry_after: Option<f64>,
     /// What undo recovery checks the person's source repository against before it runs git
@@ -199,6 +213,11 @@ pub struct Resident<'a, P> {
     /// The process group of each running attempt whose worker reported one.
     pgids: BTreeMap<String, i64>,
     groups: Groups,
+    /// Screens 0 to 3, once [`Resident::with_planner`] connected a planner. Its thread is
+    /// joined before the lock goes.
+    planning: Planning,
+    proofs: Proofs,
+    live: Live,
     _lock: ManagerLock,
 }
 
@@ -264,6 +283,8 @@ impl Drop for Member {
 
 /// A resident's human socket: the server thread and the manager thread's end of its inbox.
 struct Humans {
+    /// When the socket opened: a screen is expected within a lease's time.
+    since: Instant,
     desk: Desk,
     facts: EngineFacts,
     stopper: Stopper,
@@ -291,6 +312,8 @@ struct Answering<'b> {
     facts: &'b EngineFacts,
     clock: &'b dyn Clock,
     running: i64,
+    /// The lease the feed shows.
+    lease: orch_contract::LeaseState,
 }
 
 impl Pump for Answering<'_> {
@@ -303,6 +326,19 @@ impl Pump for Answering<'_> {
     }
 
     fn serve(&mut self, conn: &mut Connection, wait: Duration) {
+        // A screen renews its lease only once the feed shows it, and this step can take longer
+        // than a lease lasts. The pause for a lost one is recorded after the step.
+        let lease = self.desk.board().lease_state();
+        if lease != self.lease && lease != orch_contract::LeaseState::NotUsed {
+            let facts = EngineFacts {
+                lease,
+                ..self.facts.clone()
+            };
+            let now = self.clock.now();
+            if self.desk.board().publish(conn, &facts, now).is_ok() {
+                self.lease = lease;
+            }
+        }
         if let Some(ticket) = self.desk.next(wait) {
             let now = self.clock.now();
             reply(self.desk, self.facts, conn, ticket, self.running, now);
@@ -452,13 +488,25 @@ impl<'a, P: Pool> Resident<'a, P> {
             binding_retry: BTreeMap::new(),
             stopping,
             lease_loss_pause_pending: false,
+            unwatched_since: None,
             undo_landing_retry_after,
             source_guard,
             humans: None,
             pgids: BTreeMap::new(),
             groups: Groups::default(),
+            planning: Planning::default(),
+            proofs: Proofs::default(),
+            live: Live::default(),
             _lock: lock,
         })
+    }
+
+    /// Let the manager take new goals through screens 0 to 3 by itself (§25.1-§25.4), with
+    /// `planner` for the model calls.
+    #[must_use]
+    pub fn with_planner(mut self, planner: Box<dyn Planner>) -> Self {
+        self.planning.connect(planner);
+        self
     }
 
     /// The running workers' process groups, kept current after each step.
@@ -519,6 +567,21 @@ impl<'a, P: Pool> Resident<'a, P> {
         self.serve(opts, board)
     }
 
+    /// Make and keep the report of `orch doctor` (§22.4) for what was `found` on the machine,
+    /// as [`super::install::doctor`] does without a manager.
+    ///
+    /// # Errors
+    /// A database failure.
+    pub fn record_doctor(
+        &mut self,
+        found: crate::uxview::doctor::DoctorInputs,
+        home: Option<&Path>,
+    ) -> Result<()> {
+        let now = self.clock.now();
+        super::install::record_doctor(&mut self.conn, found, home, now)?;
+        Ok(())
+    }
+
     /// Return the live [`PeekStore`] attached to the human socket board, if serving.
     #[must_use]
     pub fn peek_store(&self) -> Option<Arc<Mutex<PeekStore>>> {
@@ -533,11 +596,16 @@ impl<'a, P: Pool> Resident<'a, P> {
     }
 
     fn serve(&mut self, opts: ServerOptions, board: Board) -> Result<()> {
-        let board = board.with_state_root(self.paths.root.clone());
+        let board = board
+            .with_state_root(self.paths.root.clone())
+            .with_repo(&self.repo);
         self.source_guard = board.folder_guard().clone();
         let now = self.clock.now();
         let (handler, desk) = Desk::pair_with(self.paths.stop_request(), epoch_now, board);
-        let facts = EngineFacts::new(format!("run-{}-{now:.0}", std::process::id()), now);
+        let mut facts = EngineFacts::new(format!("run-{}-{now:.0}", std::process::id()), now);
+        if !held_back(&self.conn) {
+            facts.restarted_goals = under_way(&self.conn, &self.repo)?;
+        }
         desk.board()
             .publish(&self.conn, &facts, now)
             .map_err(|_| Error::Invalid("cannot read the human feed"))?;
@@ -549,6 +617,7 @@ impl<'a, P: Pool> Resident<'a, P> {
             .spawn(move || server.serve())
             .map_err(|_| Error::Invalid("cannot start the human socket"))?;
         self.humans = Some(Humans {
+            since: Instant::now(),
             desk,
             facts,
             stopper,
@@ -629,6 +698,47 @@ impl<'a, P: Pool> Resident<'a, P> {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn planning_busy(&self) -> bool {
+        self.planning.busy()
+    }
+
+    /// Collect the finished planning call and, when `go_on`, take goals in screens 0 to 3 a
+    /// step further.
+    fn plan(&mut self, go_on: bool) -> Result<bool> {
+        let facts = self.humans.as_ref().map(|h| &h.facts);
+        let cx = planning::Context {
+            git: &self.git,
+            paths: &self.paths,
+            repo: &self.repo,
+            python: &self.python,
+            guard: &self.source_guard,
+            clock: self.clock,
+            watched: facts.is_some_and(|f| f.lease == orch_contract::LeaseState::Held),
+            facts,
+        };
+        let mut changed = self.planning.collect(&mut self.conn, &cx)?;
+        if go_on {
+            changed |= self.planning.advance(&mut self.conn, &cx)?;
+        }
+        Ok(changed)
+    }
+
+    /// Store the finished milestone proofs and, when `go_on`, start the next.
+    fn prove(&mut self, go_on: bool) -> Result<bool> {
+        let mut changed = self.proofs.collect(&mut self.conn, self.clock)?;
+        if go_on {
+            changed |= self.proofs.advance(
+                &mut self.conn,
+                &self.git,
+                &self.paths,
+                &self.repo,
+                self.clock,
+            )?;
+        }
+        Ok(changed)
+    }
+
     /// Observe foreground screen-lease expiry (`LeaseState::Lost` transition) and durably pause
     /// the queue for recovery (`RecoveryBanner`) before dispatching more work (DESIGN.md §27.6).
     fn sync_lease(&mut self) -> Result<bool> {
@@ -644,15 +754,52 @@ impl<'a, P: Pool> Resident<'a, P> {
         };
         let prev = humans.facts.lease;
         let run_mode = if humans.desk.board().control().is_some() {
-            crate::manager::apply::applied_config(&self.conn)
-                .map_or(humans.facts.modes.run_mode, |c| c.policy.run.mode)
+            crate::manager::apply::applied_config(&self.conn).map_or(
+                humans.facts.modes.run_mode,
+                |c| {
+                    humans.facts.quota_accounts = super::live::accounts(&c);
+                    c.policy.run.mode
+                },
+            )
         } else {
             humans.facts.modes.run_mode
+        };
+        // A lease lost while its rules were off pauses the work once they are in force.
+        let prev = if run_mode == orch_contract::RunMode::Foreground
+            && humans.facts.modes.run_mode != run_mode
+            && prev == orch_contract::LeaseState::Lost
+        {
+            orch_contract::LeaseState::NotUsed
+        } else {
+            prev
+        };
+        // The screens show the mode in force and send `exit_choice` by it.
+        humans.facts.modes.run_mode = run_mode;
+        // The terminal that started this manager can go before its screen takes the lease.
+        let next = if run_mode == orch_contract::RunMode::Foreground
+            && next == orch_contract::LeaseState::NotUsed
+            && humans.since.elapsed() >= crate::human::handler::LEASE_TTL
+        {
+            orch_contract::LeaseState::Lost
+        } else {
+            next
         };
         if run_mode != orch_contract::RunMode::Foreground || next == orch_contract::LeaseState::Held
         {
             self.lease_loss_pause_pending = false;
             humans.facts.lease = next;
+            // Goals that were under way wait for the screen to send `recovery_resume`.
+            if next == orch_contract::LeaseState::Held
+                && prev != next
+                && under_way(&self.conn, &self.repo)?.is_empty()
+            {
+                let now = self.clock.now();
+                return Ok(orch_store::write(&mut self.conn, |tx| {
+                    crate::control::lift_lease_loss_pause(tx, now).map_err(|_| {
+                        orch_store::StoreError::Invalid("cannot lift the lease-loss pause")
+                    })
+                })?);
+            }
             return Ok(false);
         }
         let needs_pause = self.lease_loss_pause_pending
@@ -666,16 +813,28 @@ impl<'a, P: Pool> Resident<'a, P> {
         } else {
             prev
         };
+        let now = self.clock.now();
         match pause_on_foreground_lease_loss(
             &mut self.conn,
             effective_prev,
             orch_contract::LeaseState::Lost,
             run_mode,
-            self.clock.now(),
+            now,
         ) {
             Ok(wrote) => {
                 self.lease_loss_pause_pending = false;
                 humans.facts.lease = orch_contract::LeaseState::Lost;
+                humans.facts.restarted_goals.clear();
+                if wrote && orch_store::user_version(&self.conn).unwrap_or(0) >= 4 {
+                    let since_at = (now - 86_400.0).max(0.0);
+                    let share_target = crate::manager::apply::verify_share_target(&self.conn);
+                    let _ = crate::uxview::briefing::generate_away_briefing(
+                        &mut self.conn,
+                        since_at,
+                        share_target,
+                        now,
+                    );
+                }
                 Ok(wrote)
             }
             Err(err) => {
@@ -692,6 +851,10 @@ impl<'a, P: Pool> Resident<'a, P> {
         let Some(humans) = self.humans.as_mut() else {
             return;
         };
+        // A person's own resume is no news about a restart.
+        if !humans.facts.restarted_goals.is_empty() && held_back(&self.conn) {
+            humans.facts.restarted_goals.clear();
+        }
         // A feed that cannot be read now is brought up to date after the next step.
         let _ = humans
             .desk
@@ -702,6 +865,29 @@ impl<'a, P: Pool> Resident<'a, P> {
     #[must_use]
     pub fn active(&self) -> usize {
         self.running.len()
+    }
+
+    /// A manager that a screen started ends by itself when no screen is there and nothing goes
+    /// on, for [`UNWATCHED_END`] seconds (§26.7). The next `orch` starts one that carries on.
+    fn end_unwatched(&mut self) -> Result<()> {
+        use orch_contract::{LeaseState, RunMode};
+        let left = self.humans.as_ref().is_some_and(|h| {
+            h.facts.modes.run_mode == RunMode::Foreground
+                && matches!(h.facts.lease, LeaseState::Lost | LeaseState::Released)
+        });
+        let quiet = left
+            && self.running.is_empty()
+            && !self.planning.busy()
+            && !self.proofs.busy()
+            && (crate::control::paused(&self.conn)? || !has_active_goal(&self.conn)?);
+        if !quiet {
+            self.unwatched_since = None;
+            return Ok(());
+        }
+        let now = self.clock.now();
+        let since = *self.unwatched_since.get_or_insert(now);
+        self.stopping |= now - since >= UNWATCHED_END;
+        Ok(())
     }
 
     /// Stop admitting work and finish collecting already issued claims.
@@ -731,6 +917,12 @@ impl<'a, P: Pool> Resident<'a, P> {
         if result.as_ref().is_err_and(|e| !recoverable(e)) {
             self.stopping = true;
         }
+        if matches!(result, Ok(Step::Progress)) {
+            // Checks of finished cards go on while the queue is paused.
+            self.unwatched_since = None;
+        }
+        // Unknown now is asked again after the next step.
+        let _ = self.end_unwatched();
         self.share_groups();
         // Asked during the step: answered now, before an executable whose manager stopped
         // ends and takes the socket with it.
@@ -759,6 +951,7 @@ impl<'a, P: Pool> Resident<'a, P> {
             self.mark_full_stop();
         }
         self.stop_scoped()?;
+        self.hear(now);
         let (mut changed, collect_stopped) = self.collect()?;
         self.record_groups()?;
         self.share_groups();
@@ -771,7 +964,12 @@ impl<'a, P: Pool> Resident<'a, P> {
         write_heartbeat(&self.paths.heartbeat(), std::process::id(), now)
             .map_err(|_| Error::Invalid("cannot write manager heartbeat"))?;
         if self.stopping {
-            return Ok(if self.running.is_empty() {
+            self.planning.cancel();
+            self.proofs.cancel();
+            self.plan(false)?;
+            self.prove(false)?;
+            let idle = !self.planning.busy() && !self.proofs.busy();
+            return Ok(if self.running.is_empty() && idle {
                 if stopped {
                     let path = self.paths.stop_request();
                     if path.symlink_metadata().is_ok_and(|m| m.is_file()) {
@@ -811,6 +1009,8 @@ impl<'a, P: Pool> Resident<'a, P> {
             changed |= wrote;
         }
         let paused = crate::control::paused(&self.conn)? || self.lease_loss_pause_pending;
+        changed |= self.plan(!paused)?;
+        changed |= self.prove(!paused)?;
         let mut engine = step_engine(
             &mut self.conn,
             &self.repo,
@@ -868,6 +1068,45 @@ impl<'a, P: Pool> Resident<'a, P> {
             self.share_groups();
         }
         Ok(if changed { Step::Progress } else { Step::Idle })
+    }
+
+    /// Pass on what the workers printed: their timeline, their activity and the limits they
+    /// report. None of it is needed to go on, so a failure here never stops a step.
+    fn hear(&mut self, now: f64) {
+        let outputs = self.pool.heard();
+        let Some(humans) = &self.humans else {
+            return;
+        };
+        let board = humans.desk.board();
+        let peek = board.peek_store();
+        for (id, output) in outputs {
+            let Some(work) = self.running.get(&id).map(|r| r.claim.work()) else {
+                continue;
+            };
+            {
+                let mut peek = peek.lock().unwrap_or_else(PoisonError::into_inner);
+                for event in &output.events {
+                    peek.record_event(&id, output.at, event);
+                }
+                if !output.line.is_empty() {
+                    peek.record_raw_chunk(&id, &output.line);
+                    peek.record_raw_chunk(&id, "\n");
+                }
+            }
+            self.live.heard(&work.card.id, &id, &output);
+            for seen in self.live.limits(&work.offering.limit_owner, &output) {
+                let _ = crate::quota::record_observation(&mut self.conn, &seen);
+            }
+        }
+        let running: Vec<_> = self
+            .running
+            .iter()
+            .map(|(id, r)| (r.claim.work(), id))
+            .collect();
+        let pairs = running
+            .iter()
+            .map(|(w, id)| (w.card.id.as_str(), id.as_str()));
+        board.emit_events(self.live.changes(pairs, now), now);
     }
 
     fn record_groups(&mut self) -> Result<()> {
@@ -1011,11 +1250,14 @@ impl<'a, P: Pool> Resident<'a, P> {
                     }
                 }
             }
+            // Its last lines, before the screens' timeline of it closes.
+            self.hear(self.clock.now());
             // A completed earlier generation cannot consume a current claim.
             let Some(running) = self.running.remove(&done.attempt_id) else {
                 continue;
             };
             self.places.gate.record_ended(&done.attempt_id);
+            self.live.finish(&done.card_id);
             if let Some(humans) = &self.humans {
                 humans
                     .desk
@@ -1082,6 +1324,7 @@ impl<'a, P: Pool> Resident<'a, P> {
                 facts: &h.facts,
                 clock: self.clock,
                 running: 0,
+                lease: h.facts.lease,
             });
             let turn = runtime::advance(
                 PhaseContext {
@@ -1138,6 +1381,7 @@ impl<'a, P: Pool> Resident<'a, P> {
             facts: &h.facts,
             clock: self.clock,
             running: self.running.len() as i64,
+            lease: h.facts.lease,
         });
         let (paths, python) = (&self.paths, &self.python);
         let runner = super::ports::aside(
@@ -1322,6 +1566,7 @@ impl<'a, P: Pool> Resident<'a, P> {
                             .lock()
                             .unwrap_or_else(PoisonError::into_inner)
                             .start_attempt(&id, &card.id, None);
+                        self.live.start(&card.id, &id, self.clock.now());
                     }
                     self.running.insert(id, running);
                 }
@@ -1357,6 +1602,36 @@ fn by_creation(cards: Arc<[Card]>) -> Arc<[Card]> {
     sorted.into()
 }
 
+/// Whether a stop or a pause keeps the manager from going on by itself.
+fn held_back(conn: &Connection) -> bool {
+    crate::control::paused(conn).unwrap_or(true)
+        || read::active_stops(conn).map_or(true, |stops| stops.iter().any(|s| s.scope == "all"))
+}
+
+fn has_active_goal(conn: &Connection) -> std::result::Result<bool, orch_store::StoreError> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM goals WHERE state = 'active')",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
+/// The goals of `repo` that an earlier manager left between launch and their last merge.
+fn under_way(
+    conn: &Connection,
+    repo: &str,
+) -> std::result::Result<BTreeSet<String>, orch_store::StoreError> {
+    if orch_store::user_version(conn)? < 4 {
+        return Ok(BTreeSet::new());
+    }
+    let mut stmt = conn.prepare(
+        "SELECT id FROM goals WHERE repo_id = ?1 AND state = 'active' \
+         AND phase IN ('preparing', 'launching', 'running')",
+    )?;
+    let ids = stmt.query_map([repo], |r| r.get(0))?;
+    Ok(ids.collect::<std::result::Result<_, _>>()?)
+}
+
 /// A tick failure that concerns one card's git work, which the next tick retries or has
 /// already held, rather than the manager's own state.
 fn recoverable(error: &Error) -> bool {
@@ -1390,7 +1665,7 @@ fn step_engine<'a>(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::cell::Cell;
     use std::convert::Infallible;
     use std::fs;
@@ -1406,7 +1681,7 @@ mod tests {
     use crate::manager::{apply, local};
     use crate::mergeq::MAIN_REF;
 
-    type Test<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
+    pub(in crate::manager) type Test<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 
     struct At;
     impl Clock for At {
@@ -1417,7 +1692,7 @@ mod tests {
 
     /// No card ever starts or is reviewed, so nothing is bound, started or judged.
     #[derive(Default)]
-    struct Nothing {
+    pub(in crate::manager) struct Nothing {
         sampled: Cell<usize>,
     }
 
@@ -1508,7 +1783,7 @@ mod tests {
 
     /// A registered repo with one merged card in a done goal, in a file database so that
     /// another connection's commits show.
-    fn registered(root: &Path) -> Test<StatePaths> {
+    pub(in crate::manager) fn registered(root: &Path) -> Test<StatePaths> {
         let paths = StatePaths::new(root.canonicalize()?);
         fs::set_permissions(&paths.root, fs::Permissions::from_mode(0o700))?;
         for name in ["repos", "worktrees", "repos/R1.git"] {
@@ -1541,7 +1816,7 @@ mod tests {
         Ok(paths)
     }
 
-    fn apply_policy(db: &mut Connection, hosts: &str) -> Test {
+    pub(in crate::manager) fn apply_policy(db: &mut Connection, hosts: &str) -> Test {
         let policy = apply::tests::folder(hosts, apply::tests::ROUTES);
         let plan = apply::plan(db, policy.path())?;
         apply::apply(db, policy.path(), &plan.hash, 1.0)?;
@@ -2025,6 +2300,269 @@ mod tests {
         Ok(())
     }
 
+    /// U34: a goal the last manager left goes on by itself, and the screen says so. A pause
+    /// of a person is no restart to report.
+    #[test]
+    fn a_restart_names_the_goals_it_goes_on_with() -> Test {
+        let tmp = tempfile::tempdir()?;
+        let (paths, mut db) = startable(tmp.path())?;
+        orch_store::write(&mut db, |tx| {
+            orch_store::v4::set_goal_phase(tx, "G1", "running", 90.0)
+        })?;
+        let mut measure = roomy;
+        let mut resident = Resident::open(
+            &paths,
+            "R1",
+            Path::new("/usr/bin/python3"),
+            Seats::default(),
+            &mut measure,
+            &At,
+        )?;
+        resident.serve_humans(ServerOptions::new(Arc::new(|_| {
+            crate::human::server::PeerContext::new(
+                None,
+                crate::peercheck::PeerVerdict {
+                    level: crate::peercheck::PeerLevel::Operate,
+                    reasons: Vec::new(),
+                    agent: None,
+                },
+            )
+        })))?;
+        let facts = resident.humans.as_ref().ok_or("no screens")?.facts.clone();
+        let shown =
+            |db: &Connection| crate::uxview::snapshot(db, &facts, 100.0, &mut Default::default());
+        let snap = shown(&db)?;
+        let banner = snap.recovery.ok_or("no banner")?;
+        assert_eq!(
+            (banner.cause.as_str(), banner.goal_ids),
+            ("restart", vec!["G1".to_owned()])
+        );
+        assert!(
+            snap.goals
+                .iter()
+                .all(|g| g.interrupted == (g.goal_id == "G1"))
+        );
+        orch_store::write(&mut db, |tx| {
+            orch_store::write::kv_set(tx, "paused", &serde_json::json!({"since": 95.0}), 95.0)
+        })?;
+        assert_eq!(shown(&db)?.recovery, None);
+        // Once the person resumes, the restart is old news.
+        resident.publish();
+        let facts = &resident.humans.as_ref().ok_or("no screens")?.facts;
+        assert!(facts.restarted_goals.is_empty());
+        Ok(())
+    }
+
+    /// §26.7: with no screen, a manager whose queue is paused or that has no goal ends after a
+    /// minute. A lost screen's pause goes when one is back and no goal was interrupted.
+    #[test]
+    fn a_manager_no_screen_watches_ends_once_nothing_goes_on() -> Test {
+        use orch_contract::LeaseState::{Held, Lost, Released};
+        struct Later(Cell<f64>);
+        impl Clock for Later {
+            fn now(&self) -> f64 {
+                self.0.get()
+            }
+        }
+        let tmp = tempfile::tempdir()?;
+        let (paths, mut db) = startable(tmp.path())?;
+        orch_store::write(&mut db, |tx| {
+            orch_store::v4::set_goal_phase(tx, "G1", "intake", 90.0)
+        })?;
+        let clock = Later(Cell::new(100.0));
+        let mut measure = roomy;
+        let mut resident = Resident::open(
+            &paths,
+            "R1",
+            Path::new("/usr/bin/python3"),
+            Seats::default(),
+            &mut measure,
+            &clock,
+        )?;
+        resident.serve_humans(ServerOptions::new(Arc::new(|_| {
+            crate::human::server::PeerContext::new(
+                None,
+                crate::peercheck::PeerVerdict {
+                    level: crate::peercheck::PeerLevel::Operate,
+                    reasons: Vec::new(),
+                    agent: None,
+                },
+            )
+        })))?;
+        let ends = |resident: &mut Resident<'_, _>, lease| -> std::result::Result<bool, Error> {
+            resident.sync_lease_state(lease)?;
+            for wait in [0.0, 59.0, 2.0] {
+                clock.0.set(clock.0.get() + wait);
+                assert!(!resident.stopping());
+                resident.end_unwatched()?;
+            }
+            // The next one starts as a new manager would.
+            resident.unwatched_since = None;
+            Ok(std::mem::take(&mut resident.stopping))
+        };
+        // G1 is active and goes on in the background; a lost screen pauses the queue.
+        assert!(!ends(&mut resident, Held)?);
+        assert!(!ends(&mut resident, Released)?);
+        assert!(ends(&mut resident, Lost)?);
+        assert!(crate::control::paused(&db)?);
+        // G1 was not under way, so no banner could ask to resume it.
+        assert!(!ends(&mut resident, Held)?);
+        assert!(!crate::control::paused(&db)?);
+        assert!(!ends(&mut resident, Released)?);
+        orch_store::write(&mut db, |tx| {
+            tx.execute("UPDATE goals SET state = 'done'", [])?;
+            Ok(())
+        })?;
+        assert!(ends(&mut resident, Released)?);
+
+        // No screen came at all: the same as a lost one, once a lease's time is over.
+        let humans = resident.humans.as_mut().ok_or("no screens")?;
+        humans.facts.lease = orch_contract::LeaseState::NotUsed;
+        resident.sync_lease()?;
+        assert!(!ends(&mut resident, orch_contract::LeaseState::NotUsed)?);
+        let humans = resident.humans.as_mut().ok_or("no screens")?;
+        humans.since = Instant::now()
+            .checked_sub(crate::human::handler::LEASE_TTL)
+            .ok_or("clock")?;
+        assert!(ends(&mut resident, orch_contract::LeaseState::NotUsed)?);
+
+        // A screen that came during a long step is shown before the step ends, so it renews.
+        let humans = resident.humans.as_ref().ok_or("no screens")?;
+        let board = humans.desk.board();
+        board.take_lease().map_err(|_| "the lease is free")?;
+        let mut answering = Answering {
+            desk: &humans.desk,
+            facts: &humans.facts,
+            clock: &clock,
+            running: 0,
+            lease: humans.facts.lease,
+        };
+        answering.begin(&mut db);
+        assert_eq!(board.shown_lease(), Some(Lost));
+        answering.serve(&mut db, Duration::ZERO);
+        assert_eq!(board.shown_lease(), Some(Held));
+
+        // A goal that was under way keeps the pause until the screen resumes it.
+        orch_store::write(&mut db, |tx| {
+            tx.execute("UPDATE goals SET state = 'active'", [])?;
+            orch_store::v4::set_goal_phase(tx, "G1", "running", 90.0)
+        })?;
+        assert!(ends(&mut resident, Lost)?);
+        resident.sync_lease_state(Held)?;
+        assert!(crate::control::paused(&db)?);
+        Ok(())
+    }
+
+    /// §22.3: the lease rules are off in unattended mode. A screen that never came, or one that
+    /// went without an exit choice, pauses nothing there, so `orch status` (the live snapshot)
+    /// must not call the engine paused while work goes on.
+    #[test]
+    fn an_unattended_manager_without_a_screen_reads_as_running() -> Test {
+        let tmp = tempfile::tempdir()?;
+        let (paths, _db) = startable(tmp.path())?;
+        let python = PathBuf::from("/usr/bin/python3");
+        let mut measure = roomy;
+        let mut resident =
+            Resident::open(&paths, "R1", &python, Seats::default(), &mut measure, &At)?;
+        resident.serve_humans(ServerOptions::new(Arc::new(|_| {
+            crate::human::server::PeerContext::new(
+                None,
+                crate::peercheck::PeerVerdict {
+                    level: crate::peercheck::PeerLevel::Operate,
+                    reasons: Vec::new(),
+                    agent: None,
+                },
+            )
+        })))?;
+        resident.set_run_mode(orch_contract::RunMode::Unattended);
+        // No screen took the lease within a lease's time.
+        let humans = resident.humans.as_mut().ok_or("no screens")?;
+        humans.since = Instant::now()
+            .checked_sub(crate::human::handler::LEASE_TTL)
+            .ok_or("clock")?;
+        resident.sync_lease()?;
+        assert!(!crate::control::paused(&resident.conn)?);
+        let facts = &resident.humans.as_ref().ok_or("no screens")?.facts;
+        let snap = crate::uxview::snapshot(
+            &resident.conn,
+            facts,
+            200.0,
+            &mut crate::uxview::TodoVersions::new(),
+        )
+        .map_err(|_| Error::Invalid("snapshot"))?;
+        assert_eq!(snap.engine.paused_reason, None);
+        assert_eq!(snap.engine.state, orch_contract::EngineState::Running);
+        Ok(())
+    }
+
+    /// A lease lost in unattended mode stops nothing; once a person applies foreground mode,
+    /// the manager without a screen pauses as any foreground one does.
+    #[test]
+    fn a_lease_lost_unattended_pauses_only_once_foreground_is_applied() -> Test {
+        use orch_contract::LeaseState::{Held, Lost};
+        let tmp = tempfile::tempdir()?;
+        let (paths, mut db) = startable(tmp.path())?;
+        let policy = apply::tests::folder("[hosts.mac]\nkind = 'mac'\n", apply::tests::ROUTES);
+        let set_mode = |db: &mut Connection, mode: &str, now: f64| -> Test {
+            fs::write(
+                policy.path().join("policy.toml"),
+                format!("[run]\nmode = \"{mode}\"\n"),
+            )?;
+            let plan = apply::plan(db, policy.path())?;
+            apply::apply(db, policy.path(), &plan.hash, now)?;
+            Ok(())
+        };
+        set_mode(&mut db, "unattended", 2.0)?;
+        let python = PathBuf::from("/usr/bin/python3");
+        let mut measure = roomy;
+        let mut resident =
+            Resident::open(&paths, "R1", &python, Seats::default(), &mut measure, &At)?;
+        resident.serve_humans_with_control(
+            ServerOptions::new(Arc::new(|_| {
+                crate::human::server::PeerContext::new(
+                    None,
+                    crate::peercheck::PeerVerdict {
+                        level: crate::peercheck::PeerLevel::Operate,
+                        reasons: Vec::new(),
+                        agent: None,
+                    },
+                )
+            })),
+            policy.path().to_owned(),
+            None,
+        )?;
+        let shown = |resident: &Resident<'_, Seats>| -> std::result::Result<_, Error> {
+            let facts = &resident
+                .humans
+                .as_ref()
+                .ok_or(Error::Invalid("screens"))?
+                .facts;
+            let mut versions = crate::uxview::TodoVersions::new();
+            let snap = crate::uxview::snapshot(&resident.conn, facts, 200.0, &mut versions)
+                .map_err(|_| Error::Invalid("snapshot"))?;
+            Ok((snap.engine.state, snap.engine.paused_reason))
+        };
+        resident.sync_lease_state(Held)?;
+        resident.sync_lease_state(Lost)?;
+        assert!(!crate::control::paused(&db)?);
+        assert_eq!(
+            shown(&resident)?,
+            (orch_contract::EngineState::Running, None)
+        );
+
+        set_mode(&mut db, "foreground", 3.0)?;
+        assert!(resident.sync_lease_state(Lost)?);
+        assert!(crate::control::paused(&db)?);
+        assert_eq!(
+            shown(&resident)?,
+            (
+                orch_contract::EngineState::Paused,
+                Some("lease_lost".to_owned())
+            )
+        );
+        Ok(())
+    }
+
     #[test]
     fn serve_humans_wires_state_root_and_peek_store() -> Test {
         let tmp = tempfile::tempdir()?;
@@ -2059,6 +2597,49 @@ mod tests {
                     .iter()
                     .any(|l| l.text.contains("hello from resident worker")))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn the_away_briefing_after_a_lost_lease_keeps_the_applied_verify_share_target() -> Test {
+        for (share, target) in [(None, 0.7), (Some("0.57"), 0.57)] {
+            let tmp = tempfile::tempdir()?;
+            let (paths, mut db) = startable(tmp.path())?;
+            if let Some(share) = share {
+                let policy =
+                    apply::tests::folder("[hosts.mac]\nkind = 'mac'\n", apply::tests::ROUTES);
+                fs::write(
+                    policy.path().join("policy.toml"),
+                    format!("[quality]\nverify_share_target = {share}\n"),
+                )?;
+                let plan = apply::plan(&db, policy.path())?;
+                apply::apply(&mut db, policy.path(), &plan.hash, 2.0)?;
+            }
+            // A new hold gives the briefing something to tell.
+            card(&mut db, "C00003", "held", 2.0)?;
+            let python = PathBuf::from("/usr/bin/python3");
+            let mut measure = roomy;
+            let mut resident =
+                Resident::open(&paths, "R1", &python, Seats::default(), &mut measure, &At)?;
+            resident.serve_humans(ServerOptions::new(Arc::new(|_| {
+                crate::human::server::PeerContext::new(
+                    None,
+                    crate::peercheck::PeerVerdict {
+                        level: crate::peercheck::PeerLevel::Operate,
+                        reasons: Vec::new(),
+                        agent: None,
+                    },
+                )
+            })))?;
+            assert!(resident.sync_lease_state(orch_contract::LeaseState::Lost)?);
+            let payload: String =
+                resident
+                    .conn
+                    .query_row("SELECT payload_json FROM briefings", [], |r| r.get(0))?;
+            let payload: serde_json::Value = serde_json::from_str(&payload)?;
+            assert_eq!(payload["scope"], "away");
+            assert_eq!(payload["verify_share"]["target"], target);
+        }
         Ok(())
     }
 
@@ -2259,7 +2840,7 @@ mod tests {
         )?)
     }
 
-    struct StepClock(std::cell::Cell<f64>);
+    pub(in crate::manager) struct StepClock(pub(in crate::manager) std::cell::Cell<f64>);
 
     impl Clock for StepClock {
         fn now(&self) -> f64 {

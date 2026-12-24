@@ -15,12 +15,12 @@
 //! payload in, which a [`Map`] here does not keep. [`emit`] refuses such a payload
 //! ([`EmitError::KeyCollision`]) rather than store a value the reference might not have.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 
-use orch_store::StoreError;
 use orch_store::Transaction;
 use orch_store::write::{self, IdKind, NewEvent};
+use orch_store::{Connection, StoreError};
 use serde_json::{Map, Value};
 
 use crate::clean::clean_text;
@@ -276,6 +276,42 @@ pub fn emit(
             ts: now,
         },
     )?)
+}
+
+/// When each held card's hold began: the time of its first `held` event since the last
+/// `unheld` one. A lineage hold lists its cards in the payload. A card absent here was held
+/// without an event.
+///
+/// # Errors
+/// A database failure or an unreadable event.
+pub fn held_since(conn: &Connection) -> Result<HashMap<String, f64>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT kind, ts, subject_ids, payload FROM events \
+         WHERE kind IN ('held', 'unheld') ORDER BY n",
+    )?;
+    let mut rows = stmt.query([])?;
+    let mut since = HashMap::new();
+    while let Some(row) = rows.next()? {
+        let held = row.get::<_, String>(0)? == "held";
+        let at: f64 = row.get(1)?;
+        let read = |column| -> Result<Value, StoreError> {
+            serde_json::from_str(&row.get::<_, String>(column)?)
+                .map_err(|_| StoreError::Invalid("an event is not JSON"))
+        };
+        let (subjects, payload) = (read(2)?, read(3)?);
+        let listed = payload["cards"].as_array().into_iter().flatten();
+        for card in listed
+            .chain(std::iter::once(&subjects["card"]))
+            .filter_map(Value::as_str)
+        {
+            if held {
+                since.entry(card.to_owned()).or_insert(at);
+            } else {
+                since.remove(card);
+            }
+        }
+    }
+    Ok(since)
 }
 
 #[cfg(test)]

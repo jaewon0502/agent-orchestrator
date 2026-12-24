@@ -20,11 +20,17 @@ use orch_store::{Connection, StoreError, read, v4};
 
 use crate::phase0::proof::{ProofSelector, load_bundle};
 
+mod facts;
+
 /// Upper bound on briefings kept in the in-memory `ux_query("briefings")` list cache.
 pub const MAX_CACHED_BRIEFINGS: usize = 512;
 
 /// Default page size when `ux_query("briefings")` omits `limit`.
 pub const DEFAULT_BRIEFINGS_LIMIT: usize = 20;
+
+/// Default verification share target when no `[quality] verify_share_target` override is active
+/// (DESIGN.md §26.12).
+pub const DEFAULT_VERIFY_SHARE_TARGET: f64 = 0.7;
 
 /// One validated unread briefing row, preserving creation time for `todo.fyi`.
 #[derive(Clone, Debug, PartialEq)]
@@ -372,6 +378,9 @@ pub fn generate_goal_done_briefing(
     let duration_s = (period_to - period_from).max(0.0).round() as u64;
 
     let actions = goal_done_actions(undo_merge_id.is_some());
+    let (models, limits) = facts::work(conn, Some(goal_id), period_from, period_to)?;
+    let outputs = facts::outputs(conn, goal_id)?;
+    let trusted_base = facts::trusted_base(conn, goal_id)?;
 
     let briefing = orch_store::write(conn, |tx| {
         let briefing_id = next_briefing_id(tx)?;
@@ -388,17 +397,17 @@ pub fn generate_goal_done_briefing(
                 merges,
                 holds_new,
                 duration_s,
-                limits: Vec::new(),
+                limits,
                 api_usd_est: None,
-                models: Vec::new(),
+                models,
             },
-            outputs: Vec::new(),
+            outputs,
             landing: Some(landing),
             undo_merge_id,
             items: Vec::new(),
             actions,
             proof,
-            trusted_base: None,
+            trusted_base,
             amendments: Vec::new(),
             one_way: Vec::new(),
             lessons: Vec::new(),
@@ -539,6 +548,8 @@ pub fn generate_away_briefing(
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let duration_s = (now - since_at).max(0.0).round() as u64;
 
+    let (models, limits) = facts::work(conn, None, since_at, now)?;
+
     let briefing = orch_store::write(conn, |tx| {
         let briefing_id = next_briefing_id(tx)?;
         let b = Briefing {
@@ -554,9 +565,9 @@ pub fn generate_away_briefing(
                 merges,
                 holds_new,
                 duration_s,
-                limits: Vec::new(),
+                limits,
                 api_usd_est: None,
-                models: Vec::new(),
+                models,
             },
             outputs: Vec::new(),
             landing: None,

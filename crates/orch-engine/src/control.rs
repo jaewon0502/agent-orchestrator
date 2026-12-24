@@ -279,6 +279,18 @@ pub fn resume(
     }
 }
 
+/// Lift a lease-loss pause that interrupted no goal, once a screen is back: there is nothing
+/// a recovery banner could name. `false` when another pause or a full stop is in force.
+///
+/// # Errors
+/// As [`resume`].
+pub(crate) fn lift_lease_loss_pause(tx: &Transaction<'_>, now: f64) -> Result<bool, ControlError> {
+    if has_full_stop(tx)? || pause_reason(tx)?.as_deref() != Some(LEASE_LOST_PAUSE_REASON) {
+        return Ok(false);
+    }
+    resume(tx, "all", None, now).map(|r| r.cleared_pause)
+}
+
 /// Outcome of [`recovery_resume`] (`ActionParams::RecoveryResume`, DESIGN.md §26.6, §27.5).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RecoveryResumeOutcome {

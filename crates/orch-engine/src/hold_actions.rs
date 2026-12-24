@@ -12,13 +12,14 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use orch_contract::ids::{Kind, parse_canonical_id};
-use orch_contract::{PlanPreview, PremiseReport};
+use orch_contract::{Outcome, PlanPreview, PremiseReport};
 use orch_store::write::{IdKind, kv_set};
 use orch_store::{Connection, StoreError, Transaction, read, v4, work};
 use serde_json::{Map, Value, json};
 
 use crate::clean::clean_text;
 use crate::events::{self, EmitError, Level};
+use crate::manager::codec::enum_from;
 
 /// Maximum character length accepted for a human retry hint (matches `ActionSpec` `max_len: 2000`).
 pub const MAX_HINT_CHARS: usize = 2_000;
@@ -46,6 +47,9 @@ pub enum HoldActionOutcome {
         attempt_id: String,
         failures: Vec<String>,
     },
+    /// Human workspace submission changed nothing (`result_tree == start_tree`). No attempt is
+    /// recorded or issued; the card stays `held` and the workspace stays open for a resubmit.
+    NoChanges { card_id: String },
     /// Card is no longer in an actionable `held` state (or no open workspace exists for
     /// `hold_workspace_done`).
     Stale,
@@ -76,10 +80,72 @@ impl From<EmitError> for HoldActionError {
     }
 }
 
-/// `kv` key holding the latest human hint attached via `hold_retry_hint`.
+/// `kv` key holding the latest human hint attached via `hold_retry_hint`: `{"text", "at"}`,
+/// plus `"attempt"`, the attempt that last carried it (see [`pending_hint`]).
 #[must_use]
 pub fn hint_kv_key(card_id: &str) -> String {
     format!("card:{card_id}:human_hint")
+}
+
+/// Attempt ends in which the worker had its turn with the hint: a success (a `blocked`
+/// report included) or a failure of the work itself.
+const HINT_DELIVERED: [Outcome; 4] = [
+    Outcome::Succeeded,
+    Outcome::TaskFail,
+    Outcome::VerifierFail,
+    Outcome::CommanderCheckFail,
+];
+
+/// The human hint the next attempt of `card_id` carries, or `None`. Hold choice `1` puts the
+/// hint into the next handoff as a human instruction (DESIGN.md §25.5), once.
+///
+/// Until the attempt that carried it ended in one of [`HINT_DELIVERED`], every new attempt
+/// carries it again: an attempt that ended on its route or infrastructure (quota, billing,
+/// login, model, drift, transient, timeout), a stop, memory shedding or a manager restart did
+/// not give the model its turn, and the hint must not be lost. A new `hold_retry_hint` stores
+/// a value without `"attempt"`, so its text goes out again.
+pub(crate) fn pending_hint(conn: &Connection, card_id: &str) -> Result<Option<String>, StoreError> {
+    let Some(stored) = read::kv_get(conn, &hint_kv_key(card_id))? else {
+        return Ok(None);
+    };
+    let Some(text) = stored
+        .get("text")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    else {
+        return Ok(None);
+    };
+    if let Some(carrier) = stored.get("attempt").and_then(Value::as_str) {
+        let outcome = read::get_attempt(conn, carrier)?.and_then(|a| a.outcome);
+        if outcome
+            .as_deref()
+            .and_then(enum_from::<Outcome>)
+            .is_some_and(|o| HINT_DELIVERED.contains(&o))
+        {
+            return Ok(None);
+        }
+    }
+    Ok(Some(text.to_owned()))
+}
+
+/// Record `attempt_id` as the attempt that carries the pending hint `text`. Called in the
+/// transaction that inserts the attempt, so the two cannot come apart.
+pub(crate) fn record_hint_carrier(
+    tx: &Transaction<'_>,
+    card_id: &str,
+    text: &str,
+    attempt_id: &str,
+    now: f64,
+) -> Result<(), StoreError> {
+    let key = hint_kv_key(card_id);
+    let Some(Value::Object(mut stored)) = read::kv_get(tx, &key)? else {
+        return Ok(());
+    };
+    if stored.get("text").and_then(Value::as_str) != Some(text) {
+        return Ok(());
+    }
+    stored.insert("attempt".to_owned(), json!(attempt_id));
+    kv_set(tx, &key, &Value::Object(stored), now)
 }
 
 /// `kv` key holding the active human repair workspace recorded by `hold_open_workspace`.
@@ -279,7 +345,7 @@ pub fn edit_card(
             }
             merged.insert(k.clone(), v.clone());
         }
-        let merged_val = Value::Object(merged);
+        let mut merged_val = Value::Object(merged);
         let parsed = match crate::manager::codec::spec_from_value(&merged_val) {
             Ok(spec) => spec,
             Err(_) => {
@@ -298,11 +364,18 @@ pub fn edit_card(
                 "card_json violates CardSpec invariants",
             ));
         }
-        if patch.contains_key("depends_on")
-            && let Err(reason) = sync_and_validate_depends_on(tx, &card, &parsed.depends_on)?
-        {
-            invalid_err = Some(reason);
-            return Err(StoreError::Invalid(reason));
+        if patch.contains_key("depends_on") {
+            match sync_and_validate_depends_on(tx, &card, &parsed.depends_on)? {
+                Ok(resolved) => {
+                    if let Value::Object(obj) = &mut merged_val {
+                        obj.insert("depends_on".to_owned(), json!(resolved));
+                    }
+                }
+                Err(reason) => {
+                    invalid_err = Some(reason);
+                    return Err(StoreError::Invalid(reason));
+                }
+            }
         }
         let encoded = serde_json::to_string(&merged_val)
             .map_err(|_| StoreError::Invalid("failed to encode spec"))?;
@@ -517,9 +590,9 @@ pub fn record_workspace_opened_with_tree(
 ///
 /// - When `check_failures` is non-empty, records the attempt with `outcome = "failed"` and keeps
 ///   the card `held` (workspace remains open so the human can fix and resubmit).
-/// - When `check_failures` is empty, records the attempt with `outcome = "ok"`, marks the
-///   workspace complete, transitions the card `held -> checking` so deterministic checks and
-///   judging run on the collected tree, and emits an `"unheld"` event.
+/// - When `check_failures` is empty, records the attempt with `role = card.kind`,
+///   `outcome = "succeeded"`, and a matching `EndMark` so `Resident` / `Engine` can advance it,
+///   marks the workspace complete, transitions the card `held -> checking`, and emits `"unheld"`.
 ///
 /// # Errors
 /// Returns [`HoldActionError::Invalid`] on invalid arguments or propagates SQLite/event errors.
@@ -562,19 +635,20 @@ pub fn complete_workspace_fix_with_tree(
             return Ok(HoldActionOutcome::Stale);
         };
         let opened_at = ws.get("opened_at").and_then(Value::as_f64).unwrap_or(now);
-        let attempt_id = work::issue_id(tx, IdKind::Attempt)?;
         if !check_failures.is_empty() {
+            let attempt_id = work::issue_id(tx, IdKind::Attempt)?;
             let reason = check_failures.join(",");
             tx.execute(
                 "INSERT INTO attempts \
                  (id, card_id, lineage_id, role, offering_id, host_id, base_sha, start_tree, \
                   started_at, ended_at, outcome, reason, result_tree, counts_as_failure) \
-                 VALUES (?1, ?2, ?3, 'worker', 'human', 'human', ?4, ?5, ?6, ?7, 'failed', ?8, \
-                  ?9, 0)",
+                 VALUES (?1, ?2, ?3, ?4, 'human', 'human', ?5, ?6, ?7, ?8, 'failed', ?9, \
+                  ?10, 0)",
                 (
                     &attempt_id,
                     &card.id,
                     &card.lineage_id,
+                    &card.kind,
                     &base_sha,
                     &start_tree,
                     opened_at,
@@ -590,15 +664,21 @@ pub fn complete_workspace_fix_with_tree(
             });
         }
 
+        if result_tree == start_tree {
+            return Ok(HoldActionOutcome::NoChanges { card_id: card.id });
+        }
+        let attempt_id = work::issue_id(tx, IdKind::Attempt)?;
+
         tx.execute(
             "INSERT INTO attempts \
              (id, card_id, lineage_id, role, offering_id, host_id, base_sha, start_tree, \
               started_at, ended_at, outcome, result_tree, counts_as_failure) \
-             VALUES (?1, ?2, ?3, 'worker', 'human', 'human', ?4, ?5, ?6, ?7, 'ok', ?8, 0)",
+             VALUES (?1, ?2, ?3, ?4, 'human', 'human', ?5, ?6, ?7, ?8, 'succeeded', ?9, 0)",
             (
                 &attempt_id,
                 &card.id,
                 &card.lineage_id,
+                &card.kind,
                 &base_sha,
                 &start_tree,
                 opened_at,
@@ -606,6 +686,19 @@ pub fn complete_workspace_fix_with_tree(
                 result_tree,
             ),
         )?;
+        let end_mark = json!({
+            "outcome": "succeeded",
+            "reason": Value::Null,
+            "counts_as_failure": false,
+            "worker_status": "done",
+            "blocked_reason": Value::Null,
+            "leaked": false,
+            "result_tree": result_tree,
+            "changed": true,
+            "claims": Value::Null,
+            "at": now,
+        });
+        work::set_attempt_end_mark(tx, &attempt_id, &end_mark)?;
         ws.insert("completed_at".to_owned(), json!(now));
         ws.insert("attempt_id".to_owned(), json!(&attempt_id));
         ws.insert("result_tree".to_owned(), json!(result_tree));
@@ -691,7 +784,7 @@ fn sync_and_validate_depends_on(
     tx: &Transaction<'_>,
     card: &orch_store::read::CardRow,
     deps: &[String],
-) -> Result<Result<(), &'static str>, StoreError> {
+) -> Result<Result<Vec<String>, &'static str>, StoreError> {
     let goal_cards = read::list_cards(
         tx,
         read::CardFilter {
@@ -750,7 +843,7 @@ fn sync_and_validate_depends_on(
             (&card.id, dep_id),
         )?;
     }
-    Ok(Ok(()))
+    Ok(Ok(resolved))
 }
 
 fn require_actionable_held(
@@ -1319,6 +1412,44 @@ mod tests {
     }
 
     #[test]
+    fn an_unchanged_workspace_submission_records_no_attempt_and_keeps_the_workspace_open() {
+        let (_d, mut conn) = setup_held_db();
+        let start = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+        record_workspace_opened_with_tree(
+            &mut conn,
+            "C00014",
+            "/tmp/ws/C00014",
+            Some("1111111111111111111111111111111111111111"),
+            Some(start),
+            None,
+            NOW,
+        )
+        .unwrap();
+        let attempts = |conn: &Connection| -> i64 {
+            conn.query_row("SELECT COUNT(*) FROM attempts", [], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(
+            complete_workspace_fix_with_tree(&mut conn, "C00014", start, &[], NOW + 1.0).unwrap(),
+            HoldActionOutcome::NoChanges {
+                card_id: "C00014".into()
+            }
+        );
+        assert_eq!(attempts(&conn), 0);
+        assert_eq!(
+            read::get_card(&conn, "C00014").unwrap().unwrap().state,
+            "held"
+        );
+        // The workspace is still open, so a real change can be submitted afterwards.
+        let changed = "2222222222222222222222222222222222222222";
+        assert!(matches!(
+            complete_workspace_fix_with_tree(&mut conn, "C00014", changed, &[], NOW + 2.0).unwrap(),
+            HoldActionOutcome::Applied { .. }
+        ));
+        assert_eq!(attempts(&conn), 1);
+    }
+
+    #[test]
     fn accept_replan_skip_card_and_workspace_roundtrip_work_atomically() {
         // 1. Workspace open + done lifecycle.
         let (_d1, mut c1) = setup_held_db();
@@ -1650,11 +1781,23 @@ mod tests {
         );
         let after_ok = read::get_card(&conn, "C00014").unwrap().unwrap();
         assert_eq!(after_ok.state, "waiting");
-        assert_eq!(after_ok.spec["depends_on"], json!(["prereq"]));
+        assert_eq!(after_ok.spec["depends_on"], json!(["C00016"]));
         assert_eq!(
             read::card_dependencies(&conn, "C00014").unwrap(),
             vec!["C00016".to_owned()]
         );
+        let decoded_target = crate::manager::codec::card_from_row(&after_ok).unwrap();
+        let prereq_row = read::get_card(&conn, "C00016").unwrap().unwrap();
+        let mut prereq_card = crate::manager::codec::card_from_row(&prereq_row).unwrap();
+        assert!(!crate::manager::rules::deps_ready(
+            &decoded_target,
+            &[prereq_card.clone(), decoded_target.clone()]
+        ));
+        prereq_card.state = crate::model::CardState::Merged;
+        assert!(crate::manager::rules::deps_ready(
+            &decoded_target,
+            &[prereq_card, decoded_target.clone()]
+        ));
     }
 
     #[test]
