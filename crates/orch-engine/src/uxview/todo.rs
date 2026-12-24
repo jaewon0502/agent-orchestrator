@@ -11,10 +11,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use orch_contract::ids::Kind;
 use orch_contract::{
-    ActionKind, ActionParams, ActionSpec, ChoiceOption, ConfirmNeed, ConfirmState, ControlApplyRef,
-    DisplayText, GoalPhase, GoalRow, Level, MessageKey, MessageRef, ParamSpec, Phase0Session,
-    PlainMessageRef, PremiseReport, ProofBundle, ProofFailedRef, Scalar, TargetRef, TextOrigin,
-    TodoBoard, TodoItem, TodoKind, Urgency,
+    ActionKind, ActionParams, ActionSpec, ChoiceOption, CommandSpec, ConfirmNeed, ConfirmState,
+    ControlApplyRef, DisplayText, GoalPhase, GoalRow, Level, MessageKey, MessageRef, ParamSpec,
+    Phase0Session, PlainMessageRef, PremiseReport, ProofBundle, ProofFailedRef, Scalar, TargetRef,
+    TextOrigin, TodoBoard, TodoItem, TodoKind, Urgency,
 };
 use orch_store::notices::Notice;
 use orch_store::read::{CardRow, StopRow};
@@ -23,6 +23,7 @@ use sha2::{Digest, Sha256};
 
 use super::{PendingApply, shown};
 use crate::manager::previews::{self, Preview};
+use crate::pasted;
 use crate::phase0::{drive, gate};
 use crate::skills::PendingSkillsSummary;
 
@@ -573,9 +574,9 @@ fn apply_row(pending: &PendingApply) -> TodoItem {
     item
 }
 
-/// A notice whose kind is a to-do kind this version shows. §26.4 opens a guide with `Enter`
-/// for `state_root_instructions`, but no query or copy target names one yet, so the row has
-/// no action.
+/// A notice whose kind is a to-do kind this version shows. The title of
+/// `state_root_instructions` says what to do, and `Enter` (§26.4) copies the command that
+/// lists the files it is about.
 fn notice_row(n: &Notice) -> Option<TodoItem> {
     let kind: TodoKind = serde_json::from_value(serde_json::Value::String(n.kind.clone())).ok()?;
     let key = match kind {
@@ -583,6 +584,8 @@ fn notice_row(n: &Notice) -> Option<TodoItem> {
         _ => return None,
     };
     let level = serde_json::from_value(serde_json::Value::String(n.level.clone())).ok()?;
+    let files = n.args["files"].as_array().into_iter().flatten();
+    let files: Vec<_> = files.filter_map(|f| f.as_str()).collect();
     Some(row(
         n.key.clone(),
         kind,
@@ -590,8 +593,34 @@ fn notice_row(n: &Notice) -> Option<TodoItem> {
         None,
         message(key, &[], Vec::new()),
         n.created_at,
-        Vec::new(),
+        (!files.is_empty())
+            .then(|| list_files(&files))
+            .into_iter()
+            .collect(),
     ))
+}
+
+fn list_files(files: &[&str]) -> ActionSpec {
+    let argv = ["ls", "-ld"].iter().chain(files);
+    let mut run = CommandSpec {
+        argv: argv.map(|&arg| arg.to_owned()).collect(),
+        cwd: ".".to_owned(),
+        env: Vec::new(),
+        timeout_s: 10,
+        display: String::new(),
+    };
+    run.display = pasted::line(&run, None);
+    ActionSpec {
+        action: None,
+        query: None,
+        copy: Some(run),
+        key: "enter".to_owned(),
+        label: plain(MessageKey::CopyRunCommand),
+        human_only: false,
+        needs_confirm: false,
+        destructive: false,
+        params: Vec::new(),
+    }
 }
 
 fn skills_confirm_row(summary: PendingSkillsSummary) -> TodoItem {

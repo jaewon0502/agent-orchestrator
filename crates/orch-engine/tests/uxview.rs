@@ -753,7 +753,25 @@ fn the_state_root_notice_is_a_row_and_the_source_notices_wait_for_landing() {
         )
     );
     assert_eq!(row.title.key, MessageKey::TodoStateRootInstructionsTitle);
+    // A notice of an older manager does not say which files it found.
     assert!(row.actions.is_empty());
+
+    let args = serde_json::json!({"files": ["/home/a b/CLAUDE.md", "/home/AGENTS.md"]});
+    db.conn
+        .execute(
+            "UPDATE notices SET args = ? WHERE key = 'state_root_instructions'",
+            [args.to_string()],
+        )
+        .expect("args");
+    let st = db.snap(&facts(), &mut TodoVersions::new());
+    let [show] = &st.todo.decide_now[0].actions[..] else {
+        panic!("{:?}", st.todo.decide_now[0].actions)
+    };
+    assert_eq!(show.key, "enter");
+    assert_eq!(
+        show.copy().map(|c| c.display.as_str()),
+        Some("ls -ld '/home/a b/CLAUDE.md' /home/AGENTS.md")
+    );
 }
 
 #[test]

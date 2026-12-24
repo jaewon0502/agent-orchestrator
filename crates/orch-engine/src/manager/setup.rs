@@ -64,6 +64,8 @@ impl Engine<'_> {
                     "Found {} inherited instruction files. Workers may read them. Move the state directory to a location without inherited instructions.",
                     found.len()
                 );
+                let files: Vec<_> = found.iter().filter_map(|path| path.to_str()).collect();
+                let args = json!({"files": files});
                 changed |= write(self.conn, |tx| {
                     if found.is_empty() {
                         return notices::clear(tx, INSTRUCTIONS);
@@ -77,7 +79,7 @@ impl Engine<'_> {
                             target_id: None,
                             text_ko: &text,
                             op: None,
-                            args: None,
+                            args: Some(&args),
                         },
                         now,
                     )

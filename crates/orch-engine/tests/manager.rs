@@ -2006,6 +2006,8 @@ fn setup_warnings_are_advisory_and_only_changed_results_emit_events() {
     let warning = board(&engine, "state_root_instructions").unwrap();
     assert_eq!(warning.level, "warn");
     assert!(!warning.text_ko.contains("board record"));
+    let named = warning.args["files"].as_array().unwrap();
+    assert!(named.iter().any(|f| f.as_str() == marker.to_str()));
     assert_eq!(
         read::get_goal(engine.connection(), "G1")
             .unwrap()
