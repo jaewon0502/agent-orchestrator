@@ -435,7 +435,7 @@ fn nothing_is_merged_on_a_main_that_somebody_else_moved() {
     assert_eq!(changes(&conn), Some(serde_json::json!([])));
     assert_ne!(goal(&conn), "done");
     orch_store::write(&mut conn, |tx| {
-        control::resume(tx, "all", None, 2.0).unwrap();
+        control::resume(tx, "repo", Some("R1"), 2.0).unwrap();
         Ok(())
     })
     .unwrap();
