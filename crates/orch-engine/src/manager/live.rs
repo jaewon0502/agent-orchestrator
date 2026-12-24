@@ -107,6 +107,10 @@ pub(super) fn past_limit(output: &Output) -> Option<WorkerFailure> {
     })
 }
 
+/// What the windows of the models that are not the plan's own vendor's end in: they share one
+/// quota group, whichever vendor each is from.
+pub(super) const OTHER_VENDORS: &str = "other_vendors";
+
 /// The windows of the account of `o` by names that keep the quota groups of a shared plan
 /// apart: Google's has one for its own models and one for the other vendors' (§4.4).
 pub(super) fn by_vendor(
@@ -115,13 +119,13 @@ pub(super) fn by_vendor(
 ) -> Vec<(String, f64, Option<f64>)> {
     if other_vendor(o) {
         for (window, ..) in &mut windows {
-            *window = format!("{window}_{}", o.model_vendor);
+            *window = format!("{window}_{OTHER_VENDORS}");
         }
     }
     windows
 }
 
-fn other_vendor(o: &Offering) -> bool {
+pub(super) fn other_vendor(o: &Offering) -> bool {
     o.harness == "agy" && !o.limit_owner.starts_with(&format!("{}:", o.model_vendor))
 }
 
@@ -145,10 +149,12 @@ pub(super) fn used_up(o: &Offering, windows: &[(String, f64, Option<f64>)]) -> W
     let Some((until, window)) = last else {
         return WorkerFailure::LimitReached;
     };
-    match (
-        ModelWindow::new(&format!("{window}_{}", o.model_vendor)),
-        until,
-    ) {
+    let group = if other_vendor(o) {
+        OTHER_VENDORS
+    } else {
+        &o.model_vendor
+    };
+    match (ModelWindow::new(&format!("{window}_{group}")), until) {
         (Some(window), until) => WorkerFailure::ModelLimit(window, until),
         (None, Some(until)) => WorkerFailure::LimitUntil(until),
         (None, None) => WorkerFailure::LimitReached,
@@ -415,14 +421,16 @@ mod tests {
             by_vendor(&o(vendor), windows).remove(0).0
         };
         assert_eq!(names("google"), "weekly");
-        assert_eq!(names("anthropic"), "weekly_anthropic");
-        for (window, google, anthropic) in [
+        assert_eq!(names("anthropic"), "weekly_other_vendors");
+        for (window, google, others) in [
             ("weekly", true, false),
-            ("weekly_anthropic", false, true),
+            ("weekly_other_vendors", false, true),
             ("overage", false, false),
         ] {
             assert_eq!(limits_it(window, &o("google")), google, "{window}");
-            assert_eq!(limits_it(window, &o("anthropic")), anthropic, "{window}");
+            for vendor in ["anthropic", "openai"] {
+                assert_eq!(limits_it(window, &o(vendor)), others, "{window} {vendor}");
+            }
         }
 
         let soon = epoch_now().ceil() + 600.0;
@@ -439,6 +447,13 @@ mod tests {
             WorkerFailure::ModelLimit(window, until)
         );
         assert!(window.covers(&o("google")) && !window.covers(&o("anthropic")));
+        // Claude and GPT models of the plan use up the same window.
+        let window = ModelWindow::new("weekly_other_vendors").unwrap();
+        assert_eq!(
+            used_up(&o("anthropic"), &windows),
+            WorkerFailure::ModelLimit(window, until)
+        );
+        assert!(window.covers(&o("openai")) && !window.covers(&o("google")));
         assert_eq!(used_up(&o("google"), &[]), WorkerFailure::LimitReached);
     }
 

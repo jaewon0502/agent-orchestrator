@@ -5653,6 +5653,21 @@ const TWO_ACCOUNTS: &str = r#"
 "#;
 const CRITIC: &str = "claude.claude_plan.critic.none";
 
+/// A worker of an account whose plan is used up goes on with bought credits.
+fn on_credits() -> Event {
+    Event::new(
+        "claude",
+        EventBody::RateLimit(RateLimit {
+            status: RateStatus::Allowed,
+            window: Some("seven_day".into()),
+            resets_at: Some(Fixed.now() + 9000.),
+            utilization: Some(1.0),
+            overage_enabled: Some(true),
+            using_overage: None,
+        }),
+    )
+}
+
 /// §12: an account past its plan and on bought credits gets work only once no other account
 /// can take it, and that work is marked as paid.
 #[test]
@@ -5671,23 +5686,9 @@ fn bought_credits_are_spent_only_when_no_other_account_can_take_the_card() {
     assert_eq!(on(0), CRITIC);
     let attempt = pool.starts.borrow()[0].work().attempt_id.to_owned();
     for _ in 0..2 {
-        pool.outputs.borrow_mut().push((
-            attempt.clone(),
-            Output::now(
-                "",
-                vec![Event::new(
-                    "claude",
-                    EventBody::RateLimit(RateLimit {
-                        status: RateStatus::Allowed,
-                        window: Some("seven_day".into()),
-                        resets_at: Some(Fixed.now() + 9000.),
-                        utilization: Some(1.0),
-                        overage_enabled: Some(true),
-                        using_overage: None,
-                    }),
-                )],
-            ),
-        ));
+        pool.outputs
+            .borrow_mut()
+            .push((attempt.clone(), Output::now("", vec![on_credits()])));
     }
     resident.step(&mut judge).unwrap();
     let paid = |kind: &str| -> Vec<Option<bool>> {
@@ -5717,6 +5718,37 @@ fn bought_credits_are_spent_only_when_no_other_account_can_take_the_card() {
     pool.finish(2, blocked());
     resident.step(&mut judge).unwrap();
     assert_eq!(paid("attempt_finished"), [Some(true), None, Some(true)]);
+}
+
+/// §12: the run that uses up what the account had still spent bought credits.
+#[test]
+fn a_run_on_bought_credits_that_ends_at_the_limit_is_marked_as_paid() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = Registered::with_routes(TWO_ACCOUNTS);
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+    resident.step(&mut judge).unwrap();
+    let attempt = pool.starts.borrow()[0].work().attempt_id.to_owned();
+    pool.outputs
+        .borrow_mut()
+        .push((attempt, Output::now("", vec![on_credits()])));
+    resident.step(&mut judge).unwrap();
+    pool.finish(0, WorkResult::Infra(WorkerFailure::LimitReached));
+    resident.step(&mut judge).unwrap();
+    let paid: Option<bool> = f
+        .conn
+        .query_row(
+            "SELECT json_extract(payload,'$.paid') FROM events WHERE kind='attempt_finished'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(paid, Some(true));
 }
 
 /// §17.6: new work goes to the account the person wants spent first, passes by one that has

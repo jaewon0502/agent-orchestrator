@@ -288,13 +288,14 @@ impl Engine<'_> {
             .chain(self.verifiers)
             .chain(self.all_offerings);
         write(self.conn, |tx| {
-            failure.apply_route(tx, used, all, now)?;
             let source = if failure == WorkerFailure::PolicyBlock {
                 Source::PolicyBlock(&used.model_vendor, self.offerings, spent.clone())
             } else {
                 Source::Worker(spent.clone())
             };
             mark.apply(tx, c, cards, id, source, handoff, now)?;
+            // After the end, which still sees the credits that this limit forgets.
+            failure.apply_route(tx, used, all, now)?;
             if mark.leaked {
                 // `_on_leak`: any secret in the output is a high event. The engine
                 // registers no credential values, so `registered` is always false
