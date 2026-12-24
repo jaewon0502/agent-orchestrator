@@ -55,8 +55,17 @@ pub(crate) struct Place {
     pub(crate) home: Option<PathBuf>,
 }
 
-fn at_terminal() -> bool {
+pub(crate) fn at_terminal() -> bool {
     std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
+}
+
+/// Whether an agent CLI runs above this process, or that cannot be told.
+pub(crate) fn agent_above() -> bool {
+    let agent = peercheck::process_table().map(|table| {
+        let own = i64::from(std::process::id());
+        peercheck::agent_cli_above(own, &table, peercheck::own_home().as_deref())
+    });
+    !matches!(agent, Ok(None))
 }
 
 /// One line the person typed after `prompt`; `None` when the input ended.
@@ -72,11 +81,11 @@ fn ask(prompt: &str) -> Option<String> {
     (read > 0).then(|| text.trim().to_owned())
 }
 
-fn tell(msg: Msg, args: &[(&str, &str)]) {
+pub(crate) fn tell(msg: Msg, args: &[(&str, &str)]) {
     let _ = std::io::stdout().write_all(line(L, msg, args).as_bytes());
 }
 
-fn refuse(msg: Msg, args: &[(&str, &str)]) -> Reply {
+pub(crate) fn refuse(msg: Msg, args: &[(&str, &str)]) -> Reply {
     Reply::err(1, line(L, msg, args))
 }
 
@@ -88,7 +97,7 @@ fn shown(path: &Path) -> String {
         .collect()
 }
 
-fn request_id() -> Option<String> {
+pub(crate) fn request_id() -> Option<String> {
     let mut bytes = [0_u8; 16];
     let mut random = std::fs::File::open("/dev/urandom").ok()?;
     random.read_exact(&mut bytes).ok()?;
@@ -603,11 +612,7 @@ pub(crate) fn open(place: Place) -> ExitCode {
         }
         Ok(false) => {
             // The peer check would keep such a caller from everything but reading (§2.1).
-            let agent = peercheck::process_table().map(|table| {
-                let own = i64::from(std::process::id());
-                peercheck::agent_cli_above(own, &table, peercheck::own_home().as_deref())
-            });
-            if !matches!(agent, Ok(None)) {
+            if agent_above() {
                 return refuse(Msg::OpenAgentCli, &[]).emit();
             }
             if let Err(reply) = place.start(&mut ask) {

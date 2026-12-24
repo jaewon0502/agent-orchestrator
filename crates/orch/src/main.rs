@@ -20,11 +20,12 @@ use orch_engine::manager::{Error, sample, watch};
 use orch_engine::phase0::folder::{FolderGuard, inspect};
 use orch_engine::platform::daemon::{self, Services};
 use orch_engine::platform::promote::Platform;
-use orch_engine::platform::{System, process};
+use orch_engine::platform::{System, process, secrets};
 use orch_engine::state::StatePaths;
 use orch_tui::i18n;
 use orch_tui::maedeup::terminal;
 
+mod cred;
 mod entry;
 mod light;
 use std::path::{Path, PathBuf};
@@ -217,7 +218,6 @@ fn platform(
     let orch = text(&orch)?;
     let command = |args: &[&str]| -> Vec<String> {
         std::iter::once(orch.as_str())
-            .chain(["__manager"])
             .chain(args.iter().copied())
             .map(str::to_owned)
             .collect()
@@ -227,8 +227,10 @@ fn platform(
         home,
         services: Services::here(),
         commands: Arc::new(System),
-        manager: command(&["--resident-local", repo, &text(python)?]),
-        watchdog: command(&["--watch"]),
+        backend: secrets::backend(),
+        manager: command(&["__manager", "--resident-local", repo, &text(python)?]),
+        watchdog: command(&["__manager", "--watch"]),
+        connect: command(&["cred", "add"]),
         env: env::vars_os()
             .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
             .collect(),
@@ -425,6 +427,13 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        [cmd, verb, kind] if cmd == "cred" && verb == "add" => match place() {
+            Ok(place) => cred::add(&place, &kind.to_string_lossy()).emit(),
+            Err(error) => {
+                eprintln!("{}", diagnostic(&error));
+                ExitCode::FAILURE
+            }
+        },
         [cmd, args @ ..] if cmd == deadline::COMMAND => deadline::run(args),
         [cmd, action, repo, python] if cmd == "__manager" && action == "--resident-local" => {
             let Some(repo) = repo.to_str().filter(|s| !s.is_empty()) else {
@@ -500,7 +509,7 @@ fn main() -> ExitCode {
         }
         // The other forms of the commands above are mistakes, not sentences.
         [cmd, ..]
-            if ["__manager", "status", "stop", "doctor"]
+            if ["__manager", "status", "stop", "doctor", "cred"]
                 .iter()
                 .any(|known| cmd == known) =>
         {
