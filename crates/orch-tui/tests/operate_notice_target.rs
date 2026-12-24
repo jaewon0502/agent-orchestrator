@@ -287,8 +287,8 @@ fn a_result_does_not_cover_a_full_stop_on_the_home() {
     r.screen.home_mut().refresh(Some(&state));
     let quiet = r.draw();
     // The row that says why nothing runs, and the row of keys below it.
-    let before: Vec<_> = quiet.lines().skip(12).take(2).collect();
-    assert!(before[0].contains("전체 멈춤"), "{quiet}");
+    let why = quiet.lines().position(|l| l.contains("병목  전체 멈춤"));
+    let before: Vec<_> = quiet.lines().skip(why.unwrap()).take(2).collect();
     r.key('g');
     let goal = r.screen.open_goal().unwrap().to_owned();
     r.settle();

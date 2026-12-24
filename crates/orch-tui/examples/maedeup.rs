@@ -144,6 +144,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             dump: size,
             no_save: !save,
             still,
+            ..Default::default()
         },
         replay,
         observer,

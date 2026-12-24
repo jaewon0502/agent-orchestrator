@@ -13,7 +13,10 @@ mod review;
 mod settings;
 pub mod terminal;
 pub use settings::{Density, Preferences};
-use std::{cell::Cell, collections::HashSet};
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashSet,
+};
 mod mapping;
 pub mod nuri;
 pub mod operate;
@@ -159,6 +162,13 @@ struct View {
     review_finished: bool,
 }
 
+/// What a click on the home selects.
+#[derive(Clone)]
+enum Hit {
+    Row(usize),
+    Card(String),
+}
+
 /// The owner supplies a monotonic, decisecond clock. Input cannot send
 /// requests to the manager or turn preview text into an action target.
 pub struct Maedeup {
@@ -193,6 +203,8 @@ pub struct Maedeup {
     on_cards: bool,
     /// The selected card. It can have left the table since.
     card: Option<String>,
+    /// Where the last drawing put each row and card.
+    hits: RefCell<Vec<(Rect, Hit)>>,
 }
 
 impl Maedeup {
@@ -223,6 +235,7 @@ impl Maedeup {
             closed: None,
             on_cards: false,
             card: None,
+            hits: RefCell::default(),
         }
     }
 
@@ -308,6 +321,21 @@ impl Maedeup {
             && self.source == Source::Snapshot
             && self.prefs.details
             && !self.board.jobs.is_empty()
+    }
+
+    /// Select what was drawn at this place. A click never runs anything (§26.13).
+    fn click(&mut self, x: u16, y: u16) {
+        let at = ratatui::layout::Position::new(x, y);
+        let hits = self.hits.get_mut();
+        let hit = hits.iter().find(|(r, _)| r.contains(at)).map(|(_, h)| h);
+        match hit.cloned().filter(|_| self.page == Page::Home) {
+            Some(Hit::Row(index)) => self.select(index),
+            Some(Hit::Card(id)) => {
+                self.on_cards = true;
+                self.card = Some(id);
+            }
+            None => {}
+        }
     }
 
     /// Whether the keys act on the card table. Without rows nothing else can be selected.
@@ -755,6 +783,7 @@ impl Maedeup {
             height: area.height,
             ..View::default()
         });
+        self.hits.borrow_mut().clear();
         if previous.width != area.width || previous.height != area.height || small {
             self.scroll.set(0);
         }

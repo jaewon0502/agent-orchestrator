@@ -20,6 +20,8 @@ pub struct Options {
     pub dump: Option<(u16, u16)>,
     pub no_save: bool,
     pub still: bool,
+    /// `--mouse` or `--no-mouse`. Without either the setting `ui.mouse` decides (§26.13).
+    pub mouse: Option<bool>,
 }
 
 /// An example can advance its own clock and return true when replay is finished.
@@ -212,6 +214,8 @@ pub fn run(
         dump: size,
         no_save,
         still,
+        // The read-only view has no mouse.
+        mouse: _,
     } = options;
     if let Some(size) = size {
         if let Some(mut client) = observer {

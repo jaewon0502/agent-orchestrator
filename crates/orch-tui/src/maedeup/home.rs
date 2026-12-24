@@ -1,6 +1,6 @@
 //! Responsive home. Allocate space for decisions and status before optional rows.
 use super::{
-    Goal, Maedeup, Source, View, layout::Layout, mapping::RUNNING, metrics, nuri::Nuri,
+    Goal, Hit, Maedeup, Source, View, layout::Layout, mapping::RUNNING, metrics, nuri::Nuri,
     review::measurement, theme::*,
 };
 use ratatui::{
@@ -560,6 +560,9 @@ fn decisions(ui: &Maedeup, a: Rect, b: &mut Buffer) {
         area(r, 0, 0, r.width, r.height.min(3)),
         Style::new().bg(Color::from_u32(0x211e16)),
     );
+    ui.hits
+        .borrow_mut()
+        .push((area(r, 0, 0, r.width, 3), Hit::Row(ui.selected)));
     row(b, r, 0, mark);
     clipped(
         b,
@@ -621,6 +624,9 @@ fn decisions(ui: &Maedeup, a: Rect, b: &mut Buffer) {
             d.title
         );
         let y = i as u16 + 3;
+        ui.hits
+            .borrow_mut()
+            .push((area(r, 0, y, r.width, 1), Hit::Row(index)));
         let tone = if d.fyi { MUTED } else { TEXT };
         clipped(b, area(r, 0, y, r.width - 12, 1), 0, &title, tone);
         row(
@@ -754,6 +760,9 @@ fn jobs(ui: &Maedeup, a: Rect, b: &mut Buffer, plan: Layout) {
     }
     for (i, j) in jobs.iter().skip(start).take(visible).enumerate() {
         let y = top + i as u16 * stride;
+        ui.hits
+            .borrow_mut()
+            .push((area(inner, 0, y, w, 1), Hit::Card(j.id.clone())));
         if j.issue {
             b.set_style(
                 area(inner, 0, y, w, 1),

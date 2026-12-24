@@ -66,7 +66,18 @@ impl Operate {
     /// page, then leave. `Ctrl+C` leaves only when pressed twice, and it never stops any work.
     pub(super) fn interrupt(&mut self, ctrl_c: bool, now: Instant) -> bool {
         let first = self.interrupted.take();
+        if ctrl_c && self.copy_selection() {
+            return false;
+        }
         let over = self.asking() || self.dialog.is_some() || self.leaving.is_some();
+        if !over && let Some(palette) = &self.palette {
+            let typed = ctrl_c && !palette.query().text().is_empty();
+            self.palette = None;
+            if typed {
+                self.open_palette();
+            }
+            return false;
+        }
         if !over && let Some(draft) = self.draft.get_mut() {
             if ctrl_c && self.sent.is_none() && !draft.editor.text().is_empty() {
                 draft.editor.clear();

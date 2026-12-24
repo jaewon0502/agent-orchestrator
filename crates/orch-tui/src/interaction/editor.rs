@@ -101,7 +101,7 @@ impl Editor {
     }
 
     /// Use grapheme distance in a gap. The left chip owns a shared boundary or tie.
-    pub(super) fn current_paste(&self) -> Option<Range<usize>> {
+    pub(crate) fn current_paste(&self) -> Option<Range<usize>> {
         let index = self
             .chips
             .partition_point(|chip| chip.bytes.end < self.cursor);
@@ -124,7 +124,7 @@ impl Editor {
 
     /// Replace one chip after a successful external edit. Report both changes
     /// and masking so the caller can preserve its viewport after an unchanged save.
-    pub(super) fn edit_paste(
+    pub(crate) fn edit_paste(
         &mut self,
         range: Range<usize>,
         saved: &str,
@@ -384,6 +384,18 @@ impl Editor {
         }
         self.preferred_column = None;
         true
+    }
+
+    /// Take the caret out of a paste that is drawn as one chip.
+    pub(crate) fn leave_chip(&mut self, forward: bool) {
+        let inside = |c: &&PasteChip| c.bytes.start < self.cursor && self.cursor < c.bytes.end;
+        if let Some(chip) = self.chips.iter().find(inside) {
+            self.set_cursor(if forward {
+                chip.bytes.end
+            } else {
+                chip.bytes.start
+            });
+        }
     }
 
     /// Keep a cell for the caret. Never start the visible line inside a wide glyph.

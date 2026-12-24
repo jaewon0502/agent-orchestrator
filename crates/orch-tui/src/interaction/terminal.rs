@@ -10,6 +10,7 @@ use crossterm::{
     execute,
     terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
 };
+use orch_contract::MessageKey;
 use std::{
     env,
     io::{self, IsTerminal, Write, stdout},
@@ -161,6 +162,37 @@ pub enum CopyRoute {
     Xclip,
     /// Keep the selection available for the terminal's native drag gesture.
     Manual,
+}
+
+/// Whether this terminal is known to take OSC 52 (§26.9). iTerm2 asks for a setting first and
+/// Terminal.app has none, so neither is in the list. SSH hands on TERM but not TERM_PROGRAM.
+pub fn takes_osc52(var: impl Fn(&str) -> Option<String>) -> bool {
+    let is = |name, known: &[&str]| var(name).is_some_and(|v| known.contains(&v.as_str()));
+    is(
+        "TERM_PROGRAM",
+        &["WezTerm", "ghostty", "kitty", "Alacritty", "vscode"],
+    ) || is(
+        "TERM",
+        &[
+            "wezterm",
+            "xterm-ghostty",
+            "xterm-kitty",
+            "alacritty",
+            "foot",
+        ],
+    )
+}
+
+/// How to drag past the mouse mode in this terminal (§26.13).
+pub fn select_bypass() -> MessageKey {
+    match env::var("TERM_PROGRAM").as_deref() {
+        Ok("Apple_Terminal") => MessageKey::OnboardSelectBypassTerminalApp,
+        Ok("iTerm.app") => MessageKey::OnboardSelectBypassIterm2,
+        Ok("WezTerm" | "ghostty" | "kitty" | "Alacritty" | "vscode" | "tmux") => {
+            MessageKey::OnboardSelectBypassShiftDrag
+        }
+        _ => MessageKey::OnboardSelectBypassUnknown,
+    }
 }
 
 /// Only for an explicit selected-text copy or a validated command/URL copy (§26.9).
@@ -511,5 +543,24 @@ mod tests {
             });
             assert_eq!(route, if success { Osc52 } else { Manual });
         }
+    }
+
+    #[test]
+    fn only_a_terminal_known_to_take_osc_52_gets_it() {
+        let with = |name: &'static str, value: &'static str| {
+            takes_osc52(move |asked| (asked == name).then(|| value.to_owned()))
+        };
+        assert!(with("TERM_PROGRAM", "ghostty") && with("TERM_PROGRAM", "WezTerm"));
+        // Over SSH only TERM arrives.
+        assert!(with("TERM", "xterm-kitty"));
+        for (name, value) in [
+            ("TERM_PROGRAM", "Apple_Terminal"),
+            ("TERM_PROGRAM", "iTerm.app"),
+            ("TERM", "xterm-256color"),
+            ("TERM", "tmux-256color"),
+        ] {
+            assert!(!with(name, value), "{value}");
+        }
+        assert!(!takes_osc52(|_| None));
     }
 }

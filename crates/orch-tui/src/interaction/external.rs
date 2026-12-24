@@ -2,7 +2,7 @@
 use std::io;
 
 #[cfg(unix)]
-pub(super) fn edit(text: &str) -> io::Result<Option<String>> {
+pub(crate) fn edit(text: &str) -> io::Result<Option<String>> {
     let editor = match std::env::var("EDITOR") {
         Ok(value) => value,
         Err(std::env::VarError::NotPresent) => "vi".into(),
@@ -12,7 +12,7 @@ pub(super) fn edit(text: &str) -> io::Result<Option<String>> {
 }
 
 #[cfg(not(unix))]
-pub(super) fn edit(_: &str) -> io::Result<Option<String>> {
+pub(crate) fn edit(_: &str) -> io::Result<Option<String>> {
     Err(io::ErrorKind::Unsupported.into())
 }
 

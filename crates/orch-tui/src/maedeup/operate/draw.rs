@@ -3,11 +3,15 @@
 use super::{
     Numbered, Operate, Purpose, T,
     attach::Body,
+    chip::Folded,
     find, first_page,
     intake::{Compose, PLAYBOOKS},
+    mouse::cells,
 };
 use crate::{
     i18n::{self, Part, source_label},
+    input::Focus,
+    interaction::editor::Editor,
     maedeup::{
         mapping::{notice, plain, playbook},
         theme::*,
@@ -21,7 +25,7 @@ use orch_contract::{
 use ratatui::{
     buffer::Buffer,
     layout::{Position, Rect},
-    style::{Color, Style},
+    style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Paragraph, Widget, Wrap},
 };
@@ -733,10 +737,20 @@ impl Operate {
                 }
                 text.push_str(T::Settling.text(l));
             }
-            let calm = matches!(n.text, T::Done | T::Cancelled | T::StopDone | T::MovedOn);
+            let calm = matches!(
+                n.text,
+                T::Done
+                    | T::Cancelled
+                    | T::StopDone
+                    | T::MovedOn
+                    | T::Copied
+                    | T::MouseOn
+                    | T::MouseOff
+            );
             let color = match n.text {
                 _ if calm => GEMINI,
-                T::Received | T::FeedbackReceived | T::NewState | T::ExitHint => GOLD,
+                T::Received | T::FeedbackReceived | T::NewState => GOLD,
+                T::ExitHint | T::AliasHint | T::PaletteBusy | T::EditorCancelled => GOLD,
                 _ => RED,
             };
             return Some((text, color));
@@ -768,6 +782,9 @@ impl Operate {
         let l = self.locale();
         let stop = span(format!("{} ", T::StopKey.text(l)), GOLD);
         let mut text = Vec::new();
+        if !self.mouse_on {
+            text.push(span(format!("· {} ", T::MouseIsOff.text(l)), MUTED));
+        }
         if self.frame.is_none() {
             let away = format!("· {}", self.away.text(l));
             text.push(span(away, self.away_color()));
@@ -812,12 +829,16 @@ impl Operate {
         let width = |spans: &[Span]| spans.iter().map(Span::width).sum::<usize>();
         let status = self.status(l);
         let told = status.as_ref().map(|(s, c)| span(format!("· {s} "), *c));
-        let used = stop.width() + told.as_ref().map_or(0, Span::width) + width(&text);
+        let used = self.focus_mark(l).width()
+            + stop.width()
+            + told.as_ref().map_or(0, Span::width)
+            + width(&text);
         // What the one row of the bar would cut off gets rows of its own, and the home gives
         // them up: a result covers neither the selection nor a full stop.
         let above = status.filter(|_| used > r.width.into());
         text.splice(0..0, told.filter(|_| above.is_none()));
         text.insert(0, stop);
+        text.insert(0, self.focus_mark(l));
         let rows = Paragraph::new(Line::from(text)).wrap(Wrap { trim: true });
         let most = if self.frame.is_some() { 2 } else { 3 };
         let height = rows.line_count(spare(r).width).clamp(1, most) as u16;
@@ -834,7 +855,13 @@ impl Operate {
         b.set_style(a, Style::new().bg(PANEL));
         rows.render(a, b);
         let room = r.height.saturating_sub(4 + height);
-        self.draw_modal(l, area(r, 2, 3, r.width - 4, room), b);
+        let room = area(r, 2, 3, r.width - 4, room);
+        self.draw_modal(l, room, b);
+        self.draw_palette(l, room, b);
+        // Nothing of a closed page stays selected.
+        let mut mouse = self.mouse.borrow_mut();
+        mouse.remove_region(Focus::LivePeek);
+        mouse.remove_region(Focus::Input);
         self.painted.set(self.frame.is_some());
     }
 
@@ -859,7 +886,9 @@ impl Operate {
             }
             let foot = self.foot(l, T::KeysRead, r, b);
             let height = r.height.saturating_sub(top + foot);
-            self.draw_modal(l, area(r, 2, top, r.width - 4, height), b);
+            let room = area(r, 2, top, r.width - 4, height);
+            self.draw_modal(l, room, b);
+            self.draw_palette(l, room, b);
             return;
         };
         head.push(span(format!("  {}", page.head), WHITE));
@@ -896,6 +925,8 @@ impl Operate {
             let bottom = count(&lines[..stop], body.width);
             bottom.saturating_sub(body.height.into()).min(top)
         });
+        // A double click takes this text as it is, without the line breaks of the window.
+        let whole = self.mouse_on.then(|| whole_text(&lines));
         let grows = self.follows();
         let mut offset = (base + usize::from(self.scroll.get())).min(end);
         if grows {
@@ -919,6 +950,19 @@ impl Operate {
             .scroll((u16::try_from(offset).unwrap_or(u16::MAX), 0))
             .render(body, b);
         self.body.set((offset, body.width, body.height));
+        if let Some(text) = whole {
+            let mut mouse = self.mouse.borrow_mut();
+            mouse.set_region(Focus::LivePeek, cells(body), &text, false);
+            if draft_height == 0 {
+                mouse.remove_region(Focus::Input);
+            }
+            if mouse
+                .selection()
+                .is_some_and(|(pane, _)| pane == Focus::LivePeek)
+            {
+                b.set_style(body, Modifier::REVERSED);
+            }
+        }
         if offset < end {
             let more = match self.fresh() {
                 n @ 1.. if grows => T::PeekFresh.fill(l, &[("n", &n.to_string())]),
@@ -931,7 +975,20 @@ impl Operate {
             self.draw_draft(l, area(inner, 0, top, inner.width, draft_height), b);
         }
         self.draw_modal(l, body, b);
+        self.draw_palette(l, body, b);
         self.painted.set(self.frame.is_some());
+    }
+
+    /// Whether the next key is a command or a letter (§26.8).
+    fn focus_mark(&self, l: Locale) -> Span<'static> {
+        let asks = self.asking() || self.dialog.is_some() || self.leaving.is_some();
+        let writes = self.palette.is_some() || self.draft.borrow().is_some();
+        let (mark, color) = if writes && !asks {
+            (T::FocusText, GOLD)
+        } else {
+            (T::FocusKeys, MUTED)
+        };
+        span(format!("{} ", mark.text(l)), color)
     }
 
     /// The emergency stop is always the first key named (§26.11). Returns the rows used.
@@ -940,6 +997,8 @@ impl Operate {
             T::KeysDialog
         } else if self.leaving.is_some() {
             T::KeysExit
+        } else if self.palette.is_some() {
+            T::KeysPalette
         } else if self.picking || self.compose.as_ref().is_some_and(|c| c.choosing) {
             T::KeysPick
         } else if self.compose.is_some() {
@@ -950,9 +1009,13 @@ impl Operate {
             keys
         };
         let mut text = vec![
+            self.focus_mark(l),
             span(T::StopKey.text(l), GOLD),
             span(format!(" · {}", keys.text(l)), MUTED),
         ];
+        if !self.mouse_on {
+            text.push(span(format!(" · {}", T::MouseIsOff.text(l)), MUTED));
+        }
         if self.over.is_empty() && self.pages().len() > 1 {
             text.push(span(format!(" · {}", T::SwitchGoal.text(l)), MUTED));
         }
@@ -1034,20 +1097,50 @@ impl Operate {
             Purpose::Goal => T::AskGoal,
             _ => T::AskRevise,
         };
-        let inner = panel(b, r, title.text(l), GOLD);
-        let view = draft
-            .editor
-            .viewport(inner.width.into(), inner.height.into());
-        let rows = draft.editor.text().split('\n').skip(view.top);
-        for (y, row) in rows.take(inner.height.into()).enumerate() {
-            let (mut column, mut shown) = (0, String::new());
-            for g in row.graphemes(true) {
+        let folded = Folded::new(l, &draft.editor);
+        let title = match folded.labels.is_empty() {
+            true => title.text(l).to_owned(),
+            false => format!("{} · {}", title.text(l), T::ChipKeys.text(l)),
+        };
+        let inner = panel(b, r, title, GOLD);
+        let (width, height) = (inner.width.into(), inner.height.into());
+        let view = if folded.labels.is_empty() {
+            draft.editor.viewport(width, height)
+        } else {
+            let mut short = Editor::default();
+            short.insert(&folded.text);
+            short.set_cursor(folded.shown(draft.editor.cursor()));
+            short.viewport(width, height)
+        };
+        let mut mouse = self.mouse.borrow_mut();
+        if self.mouse_on {
+            mouse.set_editor(cells(inner), &folded.text, view.top, view.left);
+        }
+        let selected = mouse.selection().filter(|(pane, _)| *pane == Focus::Input);
+        let mut start = 0;
+        for (n, text) in folded.text.split('\n').enumerate() {
+            let mut shown = Line::default();
+            let mut column = 0;
+            for (at, g) in text.grapheme_indices(true) {
+                let at = start + at;
                 if column >= view.left {
-                    shown.push_str(g);
+                    let label = folded.labels.iter().find(|(r, _)| r.contains(&at));
+                    let color = match label {
+                        Some((_, masked)) => [GEMINI, GOLD][usize::from(*masked)],
+                        None => WHITE,
+                    };
+                    let mut glyph = span(g, color);
+                    if selected.as_ref().is_some_and(|(_, r)| r.contains(&at)) {
+                        glyph.style = glyph.style.add_modifier(Modifier::REVERSED);
+                    }
+                    shown.push_span(glyph);
                 }
                 column += g.width();
             }
-            line(b, inner, y as u16, shown, WHITE);
+            start += text.len() + 1;
+            if (view.top..view.top + height).contains(&n) {
+                row(b, inner, (n - view.top) as u16, shown);
+            }
         }
         let at = Position::new(
             inner.x + (view.column.saturating_sub(view.left)) as u16,
@@ -1057,6 +1150,13 @@ impl Operate {
             self.cursor.set(Some(at));
         }
     }
+}
+
+/// The text of a page as it can be copied: whole lines, without spaces at their ends.
+fn whole_text(lines: &[Line]) -> String {
+    let line = |l: &Line| -> String { l.spans.iter().map(|s| s.content.as_ref()).collect() };
+    let lines: Vec<String> = lines.iter().map(|l| line(l).trim_end().into()).collect();
+    lines.join("\n")
 }
 
 impl Widget for &Operate {

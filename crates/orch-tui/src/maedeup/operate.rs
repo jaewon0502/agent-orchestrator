@@ -4,12 +4,15 @@
 //! the exact session and revision that was drawn, and never again after an unclear outcome.
 //! `terminal::watch` remains the read-only entry; [`open`] is the operating one.
 mod attach;
+mod chip;
+mod commands;
 mod draw;
 mod finish;
 mod home;
 mod intake;
 mod leave;
 mod makeup;
+mod mouse;
 mod over;
 mod page;
 mod peek;
@@ -21,9 +24,12 @@ mod summaries;
 use super::{Maedeup, Page as HomePage, mapping, terminal::Options};
 use crate::{
     i18n::ScreenText as T,
-    input::dubeolsik,
+    input::{Focus, dubeolsik},
     interaction::{
+        Palette,
         editor::Editor,
+        external,
+        mouse::Mouse,
         paste,
         terminal::{self, CopyRoute},
     },
@@ -45,6 +51,7 @@ use std::{
     collections::{HashMap, HashSet},
     hash::{BuildHasher, RandomState},
     io,
+    ops::Range,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -288,6 +295,16 @@ pub struct Operate {
     left: Option<ExitChoice>,
     /// The first of two presses of `Ctrl+C`.
     interrupted: Option<Instant>,
+    palette: Option<Palette>,
+    mouse: RefCell<Mouse>,
+    mouse_on: bool,
+    mouse_choice: mouse::Choice,
+    /// Where the button went down last.
+    pressed: Option<Focus>,
+    /// The paste that waits for the person's editor.
+    editing: Option<Range<usize>>,
+    /// A first Korean letter in the place of a key, and whether its hint still waits (§26.8).
+    alias: Option<bool>,
     sent: Option<Sent>,
     stop: Option<Answer>,
     /// An accepted request whose effect has not reached the feed yet.
@@ -450,6 +467,13 @@ impl Operate {
             leaving: None,
             left: None,
             interrupted: None,
+            palette: None,
+            mouse: RefCell::default(),
+            mouse_on: true,
+            mouse_choice: mouse::Choice::default(),
+            pressed: None,
+            editing: None,
+            alias: None,
             sent: None,
             stop: None,
             settling: None,
@@ -457,8 +481,10 @@ impl Operate {
             run: None,
             locale: Locale::Ko,
             state_dir: None,
-            // The screen does not know whether this terminal takes OSC 52.
-            copier: Box::new(|text| terminal::copy(text, false)),
+            // Without a clipboard of its own, a machine behind SSH hands the text to the terminal.
+            copier: Box::new(|text| {
+                terminal::copy(text, terminal::takes_osc52(|name| std::env::var(name).ok()))
+            }),
             viewer: Arc::new(picture::open),
             picture: None,
             refusals: Vec::new(),
@@ -745,6 +771,11 @@ impl Operate {
 
     fn go_on(&mut self, now: Instant) {
         self.forget_interrupt(now);
+        self.follow_mouse_setting();
+        if self.alias == Some(true) && self.notice.is_none() && self.sent.is_none() {
+            self.alias = Some(false);
+            self.tell(T::AliasHint);
+        }
         self.show_picture();
         self.follow(now);
         let choices = self.choices();
@@ -1269,11 +1300,26 @@ impl Operate {
                 self.paste(&text, now);
                 false
             }
+            Event::Mouse(event) => {
+                self.pointer(event, now);
+                false
+            }
+            Event::Resize(width, height) => {
+                self.mouse.get_mut().resize(width, height);
+                false
+            }
+            Event::FocusLost => {
+                self.mouse.get_mut().cancel_gesture();
+                false
+            }
             _ => false,
         }
     }
 
     fn paste(&mut self, text: &str, now: Instant) {
+        if self.palette.is_some() {
+            return self.paste_in_palette(text);
+        }
         let choosing = self.compose.as_ref().is_some_and(|c| c.choosing);
         if self.busy() || choosing || self.dialog.is_some() || self.asking() {
             return;
@@ -1281,10 +1327,11 @@ impl Operate {
         let mut result = None;
         if let Some(draft) = self.draft.get_mut() {
             let mut clean = paste::plain(text).replace('\t', " ");
-            if draft.purpose.one_line() {
+            let one_line = draft.purpose.one_line();
+            if one_line {
                 clean = clean.trim_end().replace('\n', " ");
             }
-            result = Some(draft.editor.insert_paste(&clean, false));
+            result = Some(draft.editor.insert_paste(&clean, !one_line));
         }
         match result {
             Some(Ok(true)) => self.tell(T::Masked),
@@ -1317,7 +1364,8 @@ impl Operate {
             return false;
         }
         let movement = matches!(key.code, Up | Down | PageUp | PageDown);
-        if key.kind == KeyEventKind::Repeat && !movement && !(typing && key.code != Enter) {
+        let writes = typing || self.palette.is_some();
+        if key.kind == KeyEventKind::Repeat && !movement && !(writes && key.code != Enter) {
             return false;
         }
         // A held Enter must not run on into whatever its first press opened.
@@ -1333,6 +1381,14 @@ impl Operate {
             return self.interrupt(key.code == Char('c'), now);
         }
         self.interrupted = None;
+        if modifiers == KeyModifiers::CONTROL && key.code == Char('t') {
+            self.toggle_mouse();
+            return false;
+        }
+        if key.code == Esc && self.mouse.get_mut().clear_selection() {
+            self.notice = None;
+            return false;
+        }
         if self.asking() {
             match key.code {
                 Enter if modifiers.is_empty() => self.confirm(now),
@@ -1366,10 +1422,26 @@ impl Operate {
             self.choose_exit(key.code, now);
             return false;
         }
+        if modifiers == KeyModifiers::CONTROL && key.code == Char('p') {
+            if self.palette.take().is_none() {
+                self.open_palette();
+            }
+            return false;
+        }
+        if self.palette.is_some() {
+            return self.palette_key(key, now);
+        }
+        if typing && modifiers == KeyModifiers::CONTROL && key.code == Char('e') {
+            self.edit_paste();
+            return false;
+        }
         let latin = match key.code {
             Char(c) => Char(dubeolsik(c).unwrap_or(c)),
             code => code,
         };
+        if latin != key.code && !typing && self.alias.is_none() {
+            self.alias = Some(true);
+        }
         if self.compose.as_ref().is_some_and(|c| c.choosing) {
             self.choose_folder(latin, now);
             return false;
@@ -2159,6 +2231,8 @@ impl Operate {
             Char(_) | Tab => true,
             code if plain => {
                 draft.editor.key(code, 1);
+                let back = matches!(code, KeyCode::Left | KeyCode::Up | KeyCode::Home);
+                draft.editor.leave_chip(!back);
                 true
             }
             _ => true,
@@ -2272,7 +2346,11 @@ fn run_in(
         .home
         .key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     let mut still = options.still;
-    let mut modes = Modes::enter(false)?;
+    match options.mouse {
+        Some(on) => screen.set_mouse(on),
+        None => screen.ask_mouse_setting(),
+    }
+    let mut modes = Modes::enter(screen.mouse_on())?;
     let mut terminal = blank(CrosstermBackend::new(io::stdout()))?;
     let mut shown = None;
     loop {
@@ -2280,6 +2358,17 @@ fn run_in(
         screen.update(now);
         if screen.left().is_some() {
             break;
+        }
+        if modes.mouse() != screen.mouse_on() && modes.set_mouse(screen.mouse_on()).is_err() {
+            screen.mouse_failed();
+        }
+        if let Some(text) = screen.take_paste() {
+            // The connection has its own thread, so the lease goes on meanwhile (§26.13).
+            modes.safe_suspend(|| {
+                screen.paste_edited(external::edit(&text), Instant::now());
+                Ok(())
+            })?;
+            terminal = blank(CrosstermBackend::new(io::stdout()))?;
         }
         match feed.as_mut() {
             Some(feed) => feed.poll(&mut screen.home),

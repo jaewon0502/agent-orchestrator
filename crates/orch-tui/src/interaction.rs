@@ -1,7 +1,7 @@
 //! Terminal events in, local state and at most one typed intent out (§26.7–13).
 //! Only the screen knows which contract row or challenge it actually displayed.
 pub mod editor;
-mod external;
+pub(crate) mod external;
 pub mod mouse;
 mod palette;
 pub mod paste;
@@ -18,6 +18,7 @@ use editor::{Editor, MAX_BYTES, Viewport};
 use mouse::{Mouse, Rect};
 use orch_client::EngineClient;
 use orch_contract::{ActionSpec, TerminalInfo, TodoItem};
+pub(crate) use palette::MISSING_PAGES;
 pub use palette::{Command, Palette};
 use std::{
     io,
