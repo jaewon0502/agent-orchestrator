@@ -315,7 +315,8 @@ fn land_branch(
             (ZERO_OID.to_owned(), count)
         }
         Some(current) => {
-            if last_landed_sha == Some(current.as_str()) {
+            // Already at `sha`: an earlier landing moved it, but was not recorded.
+            if last_landed_sha == Some(current.as_str()) || current == sha {
                 let count = count_commits(source, Some(&current), sha);
                 (current, count)
             } else {
@@ -1042,6 +1043,34 @@ mod tests {
         assert_eq!(
             fs::read_to_string(repos.source.join("wip.txt")).unwrap(),
             "dirty\n"
+        );
+    }
+
+    /// The branch moved, but orch stopped before it recorded the landing.
+    #[test]
+    fn a_landing_that_was_not_recorded_can_be_done_again() {
+        let repos = Repos::new("main");
+        let sha = repos.add_canonical_commit("app.txt", "v2\n", "card 1");
+        let request = LandingRequest {
+            goal_id: "G6",
+            canonical_repo: &repos.canonical,
+            source_repo: &repos.source,
+            default_branch: "main",
+            target: LandingTarget::Branch,
+            last_landed_branch_sha: None,
+            guard: &repos.guard,
+        };
+        assert!(matches!(
+            land(&request).unwrap(),
+            LandingOutcome::Landed { .. }
+        ));
+        assert_eq!(
+            land(&request).unwrap(),
+            LandingOutcome::Landed {
+                ref_name: "orch/G6".into(),
+                sha,
+                commits: 0,
+            }
         );
     }
 
