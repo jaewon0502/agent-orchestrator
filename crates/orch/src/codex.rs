@@ -218,7 +218,7 @@ impl Codex {
                 // redacts and cleans them before a screen reads them.
                 let heard = &mut |line: &str, events| {
                     if let (Some(group), Role::WorkspaceWrite) = (&self.group, role) {
-                        group.outbox().put(Output::now(line, events));
+                        group.hear(Output::now(line, events));
                     }
                 };
                 let turn = LiveTurn { prompt, heard };

@@ -11,8 +11,9 @@ use std::time::{Duration, Instant};
 
 use orch_adapter_codex::{Cancel, Stop as CodexStop};
 use orch_client::process::{Stop, signal_worker};
-use orch_engine::manager::live::Outbox;
+use orch_engine::manager::live::{Outbox, Output};
 use orch_engine::manager::resident::{Groups, Member};
+use orch_engine::manager::turn::Watch;
 
 /// The reference's stop sequence (proc.terminate): SIGINT to the leader and
 /// 30 s, SIGTERM to the group and 10 s, then SIGKILL to the group.
@@ -41,6 +42,8 @@ pub struct Group {
     counted: Mutex<Option<Groups>>,
     /// What the turn's CLI printed and the manager has not taken yet.
     outbox: Outbox,
+    /// The collector and the runaway rules of a worker's turn; a judge's has none.
+    watch: Mutex<Option<Arc<Watch>>>,
 }
 
 impl Default for Group {
@@ -78,7 +81,31 @@ impl Group {
             cancel: Cancel::new(),
             counted: Mutex::default(),
             outbox: Outbox::default(),
+            watch: Mutex::default(),
         }
+    }
+
+    /// Let `watch` follow the turn and end it, as [`Self::stop`], when a rule is hit.
+    pub fn watch(self: &Arc<Self>, watch: &Arc<Watch>) {
+        let group = Arc::downgrade(self);
+        watch.on_hit(move || {
+            if let Some(group) = group.upgrade() {
+                group.stop();
+            }
+        });
+        *self.watched() = Some(Arc::clone(watch));
+    }
+
+    fn watched(&self) -> MutexGuard<'_, Option<Arc<Watch>>> {
+        self.watch.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Take a line of the turn, for the rules that watch it and for the manager.
+    pub(crate) fn hear(&self, output: Output) {
+        if let Some(watch) = &*self.watched() {
+            watch.heard(&output.events);
+        }
+        self.outbox.put(output);
     }
 
     #[must_use]
@@ -123,6 +150,7 @@ impl Group {
     /// A stop requested earlier starts at once.
     #[must_use]
     pub fn enter(self: &Arc<Self>, leader: u32) -> Option<Entered> {
+        self.spawned(leader);
         let leader = i32::try_from(leader).ok().filter(|&id| id > 1)?;
         let mut state = self.lock();
         state.leader = Some(leader);
@@ -140,10 +168,17 @@ impl Group {
         })
     }
 
+    fn spawned(&self, leader: u32) {
+        if let Some(watch) = &*self.watched() {
+            watch.spawned(leader);
+        }
+    }
+
     /// Record a leader whose adapter drives the stop sequence cooperatively via
     /// [`Self::cancel_handle`], so [`Self::stop`] does not send duplicate signals.
     #[must_use]
     pub fn enter_controlled(self: &Arc<Self>, leader: u32) -> Option<Entered> {
+        self.spawned(leader);
         let leader = i32::try_from(leader).ok().filter(|&id| id > 1)?;
         let mut state = self.lock();
         state.leader = Some(leader);

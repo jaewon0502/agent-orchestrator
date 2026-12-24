@@ -16,7 +16,7 @@ use orch_engine::manager::live::Output;
 use orch_engine::manager::ports::{Work, WorkResult, Worker, WorkerFailure};
 pub use orch_engine::manager::resident::Completion;
 use orch_engine::manager::resident::Pool;
-use orch_engine::manager::turn::{Google, Login, Subscription, google_seats};
+use orch_engine::manager::turn::{Google, Login, Subscription, Watch, google_seats};
 use orch_engine::manager::{pinned, runtime};
 use orch_engine::router::Offering;
 use orch_engine::state::StatePaths;
@@ -80,7 +80,7 @@ fn initialized(group: &Arc<Group>) -> impl Fn() + Send + 'static {
 /// Claude and agy turns pass on each line their checks took; Codex tells its limits at the end.
 fn output(group: &Arc<Group>) -> impl Fn(Output) + Send + 'static {
     let group = Arc::clone(group);
-    move |output| group.outbox().put(output)
+    move |output| group.hear(output)
 }
 
 /// Registers a turn's leader for memory sampling until it is reaped.
@@ -315,6 +315,10 @@ impl Adapter for Bound {
             return Err(Drift);
         }
         self.adapter.as_ref().ok_or(Drift)?.workspace(offering)
+    }
+
+    fn watch(&mut self, watch: &Arc<Watch>) {
+        self.group.watch(watch);
     }
 
     fn invoke(&mut self, request: Request<'_>) -> Result<Response, Failure> {
