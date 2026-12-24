@@ -180,6 +180,9 @@ const CHECKS_POLL: Duration = Duration::from_millis(50);
 /// the screen.
 const LOOK_EVERY: f64 = 5.0;
 
+/// Seconds between two heartbeats while a step waits for a check, a review or the baseline run.
+const BEAT_EVERY: f64 = 5.0;
+
 /// How often the CLIs on PATH are looked at, and how soon again while one has no copy to run
 /// or was just followed (§4.7).
 const CLIS_EVERY: f64 = 6.0 * 3600.0;
@@ -340,6 +343,26 @@ struct Humans {
     thread: Option<std::thread::JoinHandle<std::io::Result<()>>>,
 }
 
+impl Humans {
+    /// What answers people while a step of the manager of `paths` waits.
+    fn answering<'b>(
+        &'b self,
+        paths: &StatePaths,
+        clock: &'b dyn Clock,
+        running: i64,
+    ) -> Answering<'b> {
+        Answering {
+            desk: &self.desk,
+            facts: &self.facts,
+            clock,
+            running,
+            lease: self.facts.lease,
+            heartbeat: paths.heartbeat(),
+            beat_at: f64::NEG_INFINITY,
+        }
+    }
+}
+
 impl Drop for Humans {
     fn drop(&mut self) {
         // Their processes end while the socket closes.
@@ -366,6 +389,10 @@ struct Answering<'b> {
     running: i64,
     /// The lease the feed shows.
     lease: orch_contract::LeaseState,
+    /// The file that says the manager is alive, and when it said so last: the wait can be far
+    /// longer than the watchdog's patience.
+    heartbeat: PathBuf,
+    beat_at: f64,
 }
 
 impl<'b> Answering<'b> {
@@ -392,6 +419,12 @@ impl Pump for Answering<'_> {
 
     fn serve(&mut self, conn: &mut Connection, wait: Duration) {
         use orch_contract::{LeaseState, RunMode};
+        let now = self.clock.now();
+        if (now - self.beat_at).abs() >= BEAT_EVERY {
+            self.beat_at = now;
+            // One that cannot be written now is written again in a moment.
+            let _ = write_heartbeat(&self.heartbeat, std::process::id(), now);
+        }
         let board = self.desk.board();
         // A screen renews its lease only once the feed shows it, and this step can take longer
         // than a lease lasts. The pause for a lost one is recorded after the step.
@@ -1817,13 +1850,10 @@ impl<'a, P: Pool> Resident<'a, P> {
             let config = applied::routes(&self.conn, kind_str(card.spec.kind))?;
             self.places.follow(&config);
             runtime::validate_environment(&self.conn, &self.git, card, &config)?;
-            let mut answering = self.humans.as_ref().map(|h| Answering {
-                desk: &h.desk,
-                facts: &h.facts,
-                clock: self.clock,
-                running: 0,
-                lease: h.facts.lease,
-            });
+            let mut answering = self
+                .humans
+                .as_ref()
+                .map(|h| h.answering(&self.paths, self.clock, 0));
             self.places.clear_blocked();
             let advanced = runtime::advance(
                 PhaseContext {
@@ -1963,13 +1993,10 @@ impl<'a, P: Pool> Resident<'a, P> {
     fn ready(&mut self, config: &Config) -> Result<Readiness> {
         // People are answered during the preflight and the baseline run. Workers may be
         // running: a stop answered now reaches them at the next step.
-        let mut answering = self.humans.as_ref().map(|h| Answering {
-            desk: &h.desk,
-            facts: &h.facts,
-            clock: self.clock,
-            running: self.running.len() as i64,
-            lease: h.facts.lease,
-        });
+        let mut answering = self
+            .humans
+            .as_ref()
+            .map(|h| h.answering(&self.paths, self.clock, self.running.len() as i64));
         let (paths, python) = (&self.paths, &self.python);
         let runner = super::ports::aside(
             answering.as_mut().map(|a| a as &mut dyn Pump),
@@ -3111,13 +3138,7 @@ pub(super) mod tests {
         let humans = resident.humans.as_ref().ok_or("no screens")?;
         let board = humans.desk.board();
         board.take_lease().map_err(|_| "the lease is free")?;
-        let mut answering = Answering {
-            desk: &humans.desk,
-            facts: &humans.facts,
-            clock: &clock,
-            running: 0,
-            lease: humans.facts.lease,
-        };
+        let mut answering = humans.answering(&paths, &clock, 0);
         answering.begin(&mut db);
         assert_eq!(board.shown_lease(), Some(Lost));
         answering.serve(&mut db, Duration::ZERO);

@@ -293,6 +293,45 @@ fn a_slow_undo_is_accepted_at_once_and_the_manager_goes_on() -> Test {
     Ok(())
 }
 
+/// §2.1: a check, a review or the baseline run may take far longer than the watchdog waits.
+#[test]
+fn a_manager_that_waits_for_a_long_check_is_not_taken_for_dead() -> Test {
+    use crate::manager::watch::{STALE_S, decide, read_heartbeat};
+    struct Shared(std::sync::atomic::AtomicU64);
+    impl Clock for Shared {
+        fn now(&self) -> f64 {
+            self.0.load(Ordering::SeqCst) as f64
+        }
+    }
+    let tmp = tempfile::tempdir()?;
+    let (paths, mut db) = startable(tmp.path())?;
+    let clock = Shared(100.into());
+    let opened = StepClock(Cell::new(100.0));
+    let mut measure = roomy;
+    let mut resident = resident_at(&paths, &opened, &mut measure)?;
+    serve(&mut resident, Board::new())?;
+    let humans = resident.humans.as_ref().ok_or("no screens")?;
+    let mut answering = humans.answering(&paths, &clock, 0);
+    let seen = crate::manager::ports::aside(Some(&mut answering), &mut db, || {
+        [200, 100 + 2 * STALE_S as u64, 1900].map(|at| {
+            clock.0.store(at, Ordering::SeqCst);
+            let since = Instant::now();
+            loop {
+                let beat = read_heartbeat(&paths.heartbeat());
+                let seen = decide(at as f64, beat, Some(100.0), Some(7), true, STALE_S);
+                if beat == Some(at as f64) || since.elapsed() > AT_ONCE {
+                    return seen;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        })
+    });
+    for seen in seen {
+        assert!(!seen.kill, "{}", seen.reason);
+    }
+    Ok(())
+}
+
 #[test]
 fn an_undo_takes_back_the_word_that_the_goal_landed() -> Test {
     for undo in [undo_goal(), undo_last()] {
@@ -514,13 +553,7 @@ fn a_screen_lost_in_the_middle_of_a_step_ends_the_checks_of_an_undo() -> Test {
         while board.lease_state() != LeaseState::Lost {
             std::thread::sleep(Duration::from_millis(5));
         }
-        let mut answering = Answering {
-            desk: &humans.desk,
-            facts: &humans.facts,
-            clock: &clock,
-            running: 0,
-            lease: humans.facts.lease,
-        };
+        let mut answering = humans.answering(&paths, &clock, 0);
         let lost = Instant::now();
         while board.checking() {
             assert!(
@@ -908,6 +941,8 @@ fn a_checked_merge_goes_back_to_the_queue_for_an_undo() -> Test {
         clock: &At,
         running: 0,
         lease: facts.lease,
+        heartbeat: paths.heartbeat(),
+        beat_at: 0.0,
     };
     assert!(pump.needs_main());
 
