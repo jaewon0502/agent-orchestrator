@@ -2212,6 +2212,8 @@ impl Board {
         match execute_undo_last_merge_with_check(
             conn,
             Path::new(&repo.canonical_path),
+            Some(Path::new(&repo.source_path)),
+            &self.folder_guard,
             &goal_id,
             &expected_merge_id,
             now,
@@ -2276,6 +2278,9 @@ impl Board {
                     state: "conflict".to_owned(),
                 }],
             )),
+            Ok(
+                UndoLastOutcome::LandingBlocked { .. } | UndoLastOutcome::LandingSyncFailed { .. },
+            ) => Ok((conflict_response(req), Vec::new())),
             Err(UndoError::Invalid(_)) => Ok((bad_request_response(req), Vec::new())),
             Err(UndoError::GitFailed(_)) => Ok((conflict_response(req), Vec::new())),
             Err(UndoError::Store(_) | UndoError::Io(_)) => Err(()),

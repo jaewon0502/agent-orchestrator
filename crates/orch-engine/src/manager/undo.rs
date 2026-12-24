@@ -63,6 +63,63 @@ struct PendingGoalUndo {
     landing_old_sha: Option<String>,
     #[serde(default)]
     goal_restored: bool,
+    /// Only the last merge is undone: the rest of the goal stays landed.
+    #[serde(default)]
+    last_merge_only: bool,
+}
+
+impl PendingGoalUndo {
+    /// What is to be done once the reverts of `targets` are on canonical `main` as `final_main`.
+    fn new(
+        targets: &[UndoTarget],
+        final_main: &str,
+        landed: Option<&PreparedSourceLanding>,
+    ) -> Self {
+        Self {
+            goal_id: targets[0].goal_id.clone(),
+            repo_id: targets[0].repo_id.clone(),
+            first_undone_merge_id: targets[0].merge_id.clone(),
+            final_main_sha: final_main.to_owned(),
+            landing_target: landed.map(|p| p.target.clone()),
+            landing_branch: landed.map(|p| p.branch.clone()),
+            landing_full_ref: landed.map(|p| p.full_ref.clone()),
+            landing_source_repo: landed.and_then(|p| p.source_canon.to_str().map(str::to_owned)),
+            landing_old_sha: landed.map(|p| p.old_sha.clone()),
+            goal_restored: false,
+            last_merge_only: false,
+        }
+    }
+
+    /// The state of the landing row that names the undone merge.
+    fn landing_state(&self) -> &'static str {
+        if self.last_merge_only {
+            "landed"
+        } else {
+            "reverted"
+        }
+    }
+
+    /// Record that the landed target is on the reverts now.
+    fn record_landing(&self, tx: &orch_store::Transaction<'_>, now: f64) -> Result<(), StoreError> {
+        let (Some(target), Some(branch)) = (&self.landing_target, &self.landing_branch) else {
+            return Ok(());
+        };
+        v4::insert_landing(
+            tx,
+            &NewLanding {
+                goal_id: &self.goal_id,
+                repo_id: &self.repo_id,
+                target,
+                branch,
+                remote: None,
+                sha: Some(&self.final_main_sha),
+                state: self.landing_state(),
+                undo_of_merge_id: Some(&self.first_undone_merge_id),
+                now,
+            },
+        )?;
+        Ok(())
+    }
 }
 
 fn pending_goal_undo_key(goal_id: &str) -> String {
@@ -795,6 +852,17 @@ pub enum UndoLastOutcome {
         merge_id: String,
         card_id: String,
     },
+    /// As [`UndoGoalOutcome::LandingBlocked`].
+    LandingBlocked {
+        branch: String,
+        reason: LandingBlockReason,
+    },
+    /// The merge is undone on canonical `main`, but the landed target did not move; recovery
+    /// brings it there.
+    LandingSyncFailed {
+        branch: String,
+        reason: LandingBlockReason,
+    },
 }
 
 /// Outcome of executing `undo_goal`.
@@ -1093,40 +1161,23 @@ pub fn recover_pending_reverts(
             }
             match landing_state {
                 LandingRecovery::Synced => {
-                    if let (Some(target), Some(branch)) = (
-                        intent.landing_target.as_deref(),
-                        intent.landing_branch.as_deref(),
-                    ) {
-                        let already_recorded = tx
-                            .prepare(
-                                "SELECT 1 FROM landings \
-                                 WHERE goal_id = ?1 AND state = 'reverted' \
-                                   AND undo_of_merge_id = ?2 AND sha = ?3 \
-                                 LIMIT 1",
-                            )?
-                            .query((
-                                &intent.goal_id,
-                                &intent.first_undone_merge_id,
-                                &intent.final_main_sha,
-                            ))?
-                            .next()?
-                            .is_some();
-                        if !already_recorded {
-                            v4::insert_landing(
-                                tx,
-                                &NewLanding {
-                                    goal_id: &intent.goal_id,
-                                    repo_id: &intent.repo_id,
-                                    target,
-                                    branch,
-                                    remote: None,
-                                    sha: Some(&intent.final_main_sha),
-                                    state: "reverted",
-                                    undo_of_merge_id: Some(&intent.first_undone_merge_id),
-                                    now,
-                                },
-                            )?;
-                        }
+                    let already_recorded = tx
+                        .prepare(
+                            "SELECT 1 FROM landings \
+                             WHERE goal_id = ?1 AND state = ?2 \
+                               AND undo_of_merge_id = ?3 AND sha = ?4 \
+                             LIMIT 1",
+                        )?
+                        .query((
+                            &intent.goal_id,
+                            intent.landing_state(),
+                            &intent.first_undone_merge_id,
+                            &intent.final_main_sha,
+                        ))?
+                        .next()?
+                        .is_some();
+                    if !already_recorded {
+                        intent.record_landing(tx, now)?;
                     }
                     recovered.synced_landing_goals.push(intent.goal_id.clone());
                     tx.execute("DELETE FROM kv WHERE key = ?1", [key])?;
@@ -1242,6 +1293,8 @@ fn execute_undo_last_merge(
     execute_undo_last_merge_with_check(
         conn,
         canonical_repo,
+        None,
+        &FolderGuard::default(),
         goal_id,
         expected_merge_id,
         now,
@@ -1252,12 +1305,18 @@ fn execute_undo_last_merge(
 /// Execute `undo_last_merge` with a deterministic check callback invoked on the prepared scratch
 /// worktree before any database write or canonical `refs/heads/main` mutation (DESIGN.md §25.6).
 ///
+/// A goal that has landed gets the revert commit on the same target in `source_repo`, under the
+/// same conditions as [`execute_undo_goal_with_check`], and stays landed.
+///
 /// # Errors
 /// Returns [`UndoError`] on invalid inputs, schema < 4, git failure, check error, or SQLite
 /// failure.
+#[allow(clippy::too_many_arguments)]
 pub fn execute_undo_last_merge_with_check<F>(
     conn: &mut Connection,
     canonical_repo: &Path,
+    source_repo: Option<&Path>,
+    guard: &FolderGuard,
     goal_id: &str,
     expected_merge_id: &str,
     now: f64,
@@ -1272,6 +1331,11 @@ where
     let target = match plan_undo_last_merge(conn, goal_id, expected_merge_id)? {
         UndoLastPlan::Ready(t) => t,
         UndoLastPlan::Stale => return Ok(UndoLastOutcome::Stale),
+    };
+    // Before canonical `main` and the store change, as for a whole goal.
+    let landed = match precheck_landing(conn, canonical_repo, source_repo, guard, goal_id)? {
+        Ok(prep) => prep,
+        Err((branch, reason)) => return Ok(UndoLastOutcome::LandingBlocked { branch, reason }),
     };
 
     let prepared = match prepare_revert_commits(canonical_repo, std::slice::from_ref(&target))? {
@@ -1288,6 +1352,22 @@ where
 
     // Write-ahead durable `committing` record BEFORE mutating canonical refs/heads/main.
     let step = &prepared.steps[0];
+    let pending_key = pending_goal_undo_key(goal_id);
+    // The goal itself does not go back to `running`, so there is nothing to restore.
+    let pending = landed.as_ref().map(|landed| PendingGoalUndo {
+        goal_restored: true,
+        last_merge_only: true,
+        ..PendingGoalUndo::new(
+            std::slice::from_ref(&target),
+            &prepared.final_main,
+            Some(landed),
+        )
+    });
+    let pending_value = pending
+        .as_ref()
+        .map(serde_json::to_value)
+        .transpose()
+        .map_err(|_| UndoError::Invalid("failed to encode pending undo"))?;
     let revert_merge_id = orch_store::write(conn, |tx| {
         let rev_id = next_revert_merge_id(tx)?;
         v4::insert_revert_merge(
@@ -1307,6 +1387,9 @@ where
              WHERE id = ?4",
             (&step.old_sha, &step.new_sha, now, &rev_id),
         )?;
+        if let Some(value) = &pending_value {
+            kv_set(tx, &pending_key, value, now)?;
+        }
         Ok(rev_id)
     })?;
 
@@ -1315,13 +1398,21 @@ where
         Ok(true) => {}
         Ok(false) => {
             mark_reverts_failed(conn, std::slice::from_ref(&revert_merge_id), now)?;
+            if pending.is_some() {
+                let _ = clear_pending_goal_undo(conn, &pending_key);
+            }
             return Ok(UndoLastOutcome::Stale);
         }
         Err(err) => {
             let _ = mark_reverts_failed(conn, std::slice::from_ref(&revert_merge_id), now);
+            if pending.is_some() {
+                let _ = clear_pending_goal_undo(conn, &pending_key);
+            }
             return Err(err);
         }
     }
+
+    let landing_sync = sync_landing(landed.as_ref(), canonical_repo, guard, &prepared.final_main);
 
     // Finalize durable `merged` state and `human_undo` hold.
     orch_store::write(conn, |tx| {
@@ -1337,8 +1428,16 @@ where
              WHERE id = ?2",
             (now, &target.card_id),
         )?;
+        if let (Some(pending), Ok(_)) = (&pending, &landing_sync) {
+            pending.record_landing(tx, now)?;
+            tx.execute("DELETE FROM kv WHERE key = ?1", [&pending_key])?;
+        }
         Ok(())
     })?;
+
+    if let Err((branch, reason)) = landing_sync {
+        return Ok(UndoLastOutcome::LandingSyncFailed { branch, reason });
+    }
 
     Ok(UndoLastOutcome::Undone {
         revert_merge_id,
@@ -1407,19 +1506,11 @@ where
     // Pre-check any active landed target BEFORE touching canonical main or SQLite so blocked
     // checkouts (e.g. `git switch orch/G3`), symbolic refs, or diverged branches never leave
     // canonical and source out of sync or turn retries into Stale.
-    let active_landing = active_landing_for_goal(conn, goal_id)?;
-    let prepared_landing = match active_landing {
-        Some(landed) => match precheck_landed_target(canonical_repo, source_repo, guard, &landed) {
-            Ok(prep) => Some(prep),
-            Err(reason) => {
-                return Ok(UndoGoalOutcome::LandingBlocked {
-                    branch: landed.branch,
-                    reason,
-                });
-            }
-        },
-        None => None,
-    };
+    let prepared_landing =
+        match precheck_landing(conn, canonical_repo, source_repo, guard, goal_id)? {
+            Ok(prep) => prep,
+            Err((branch, reason)) => return Ok(UndoGoalOutcome::LandingBlocked { branch, reason }),
+        };
 
     let prepared = match prepare_revert_commits(canonical_repo, &targets)? {
         PrepareResult::Ready(p) => p,
@@ -1439,20 +1530,8 @@ where
     // Write-ahead durable `committing` revert rows + goal-undo intent BEFORE mutating canonical
     // refs/heads/main so restart recovery can complete goal restoration and landing history.
     let pending_intent_key = pending_goal_undo_key(goal_id);
-    let pending_intent = PendingGoalUndo {
-        goal_id: goal_id.to_owned(),
-        repo_id: targets[0].repo_id.clone(),
-        first_undone_merge_id: targets[0].merge_id.clone(),
-        final_main_sha: prepared.final_main.clone(),
-        landing_target: prepared_landing.as_ref().map(|p| p.target.clone()),
-        landing_branch: prepared_landing.as_ref().map(|p| p.branch.clone()),
-        landing_full_ref: prepared_landing.as_ref().map(|p| p.full_ref.clone()),
-        landing_source_repo: prepared_landing
-            .as_ref()
-            .and_then(|p| p.source_canon.to_str().map(str::to_owned)),
-        landing_old_sha: prepared_landing.as_ref().map(|p| p.old_sha.clone()),
-        goal_restored: false,
-    };
+    let pending_intent =
+        PendingGoalUndo::new(&targets, &prepared.final_main, prepared_landing.as_ref());
     let pending_intent_val = serde_json::to_value(&pending_intent)
         .map_err(|_| UndoError::Invalid("failed to encode pending goal undo"))?;
     let revert_merge_ids = orch_store::write(conn, |tx| {
@@ -1498,19 +1577,12 @@ where
     }
 
     // Fast-forward the same previously landed target in `source_repo`, if any.
-    let landing_sync = match &prepared_landing {
-        Some(prep) => {
-            match apply_landed_target_revert(prep, canonical_repo, guard, &prepared.final_main) {
-                Ok(()) => Ok(Some((prep.target.clone(), prep.branch.clone()))),
-                Err(reason) => Err((prep.branch.clone(), reason)),
-            }
-        }
-        None => Ok(None),
-    };
-
-    let first_undone_merge = targets[0].merge_id.clone();
-    let repo_id = targets[0].repo_id.clone();
-    let recorded_landing = landing_sync.as_ref().ok().and_then(|opt| opt.as_ref());
+    let landing_sync = sync_landing(
+        prepared_landing.as_ref(),
+        canonical_repo,
+        guard,
+        &prepared.final_main,
+    );
 
     let held_card_ids = orch_store::write(conn, |tx| {
         let mut held_seen = HashSet::new();
@@ -1537,23 +1609,8 @@ where
             (now, goal_id),
         )?;
         v4::set_goal_phase(tx, goal_id, "running", now)?;
-        if let Some((target, branch)) = recorded_landing {
-            v4::insert_landing(
-                tx,
-                &NewLanding {
-                    goal_id,
-                    repo_id: &repo_id,
-                    target,
-                    branch,
-                    remote: None,
-                    sha: Some(&prepared.final_main),
-                    state: "reverted",
-                    undo_of_merge_id: Some(&first_undone_merge),
-                    now,
-                },
-            )?;
-        }
         if landing_sync.is_ok() {
+            pending_intent.record_landing(tx, now)?;
             tx.execute("DELETE FROM kv WHERE key = ?1", [&pending_intent_key])?;
         } else {
             let mut restored = pending_intent.clone();
@@ -1573,7 +1630,7 @@ where
             held_card_ids,
             old_main_sha: prepared.initial_main,
             new_main_sha: prepared.final_main,
-            reverted_branch: reverted.map(|(_, branch)| branch),
+            reverted_branch: reverted,
         }),
         Err((branch, reason)) => Ok(UndoGoalOutcome::LandingSyncFailed {
             revert_merge_ids,
@@ -1740,6 +1797,42 @@ fn source_still_allowed(source: &Path, guard: &FolderGuard) -> Result<(), Landin
 /// fallback says: with a dirty work tree.
 fn checkout_runs_no_filter(source: &Path) -> bool {
     folder::defines_filter_driver(source) == Some(false)
+}
+
+/// The landed target of `goal_id` when it can take a revert, `None` when the goal has none, or
+/// the branch and why it cannot.
+fn precheck_landing(
+    conn: &Connection,
+    canonical_repo: &Path,
+    source_repo: Option<&Path>,
+    guard: &FolderGuard,
+    goal_id: &str,
+) -> Result<Result<Option<PreparedSourceLanding>, (String, LandingBlockReason)>, StoreError> {
+    let Some(landed) = active_landing_for_goal(conn, goal_id)? else {
+        return Ok(Ok(None));
+    };
+    Ok(
+        match precheck_landed_target(canonical_repo, source_repo, guard, &landed) {
+            Ok(prep) => Ok(Some(prep)),
+            Err(reason) => Err((landed.branch, reason)),
+        },
+    )
+}
+
+/// Move the landed target to `new_sha`: its branch, or the branch and why it stayed.
+fn sync_landing(
+    prepared: Option<&PreparedSourceLanding>,
+    canonical_repo: &Path,
+    guard: &FolderGuard,
+    new_sha: &str,
+) -> Result<Option<String>, (String, LandingBlockReason)> {
+    let Some(prep) = prepared else {
+        return Ok(None);
+    };
+    match apply_landed_target_revert(prep, canonical_repo, guard, new_sha) {
+        Ok(()) => Ok(Some(prep.branch.clone())),
+        Err(reason) => Err((prep.branch.clone(), reason)),
+    }
 }
 
 fn precheck_landed_target(
@@ -2306,6 +2399,8 @@ mod tests {
         let out = execute_undo_last_merge_with_check(
             &mut f.conn,
             &f.canonical,
+            None,
+            &FolderGuard::default(),
             "G3",
             "M2",
             NOW + 1.0,
@@ -2387,6 +2482,154 @@ mod tests {
             execute_undo_last_merge(&mut f.conn, &f.canonical, "G3", "M1", NOW + 3.0).unwrap(),
             UndoLastOutcome::Stale
         );
+    }
+
+    fn undo_last(f: &mut RepoFixture, now: f64) -> Result<UndoLastOutcome, UndoError> {
+        execute_undo_last_merge_with_check(
+            &mut f.conn,
+            &f.canonical,
+            Some(&f.source),
+            &FolderGuard::default(),
+            "G3",
+            "M2",
+            now,
+            |_, _| Ok(true),
+        )
+    }
+
+    /// The commit the person's `orch/G3` is on.
+    fn landed_branch(f: &RepoFixture) -> String {
+        rev_parse_commit(&f.source, "refs/heads/orch/G3").unwrap()
+    }
+
+    #[test]
+    fn undo_last_merge_adds_the_revert_to_the_landed_branch_and_keeps_the_goal_landed() {
+        let mut f = RepoFixture::new();
+        f.land_to_branch();
+
+        let out = undo_last(&mut f, NOW + 5.0).unwrap();
+        let UndoLastOutcome::Undone { new_main_sha, .. } = out else {
+            panic!("expected Undone, got {out:?}");
+        };
+        assert_eq!(landed_branch(&f), new_main_sha);
+        let show = |path: &str| {
+            run_git(
+                &f.source,
+                true,
+                &["cat-file", "-e", &format!("refs/heads/orch/G3:{path}")],
+            )
+        };
+        assert!(show("feature_a.txt").is_some());
+        assert!(show("feature_b.txt").is_none());
+
+        // The other card is still landed there, and the goal still done.
+        let goal = orch_store::read::get_goal(&f.conn, "G3").unwrap().unwrap();
+        assert_eq!(goal.state, "done");
+        let meta = v4::get_goal_v4_meta(&f.conn, "G3").unwrap().unwrap();
+        assert_eq!(meta.phase, "landed");
+        let landings = v4::list_landings(&f.conn, "G3").unwrap();
+        assert_eq!(landings.len(), 2);
+        assert_eq!(landings[1].state, "landed");
+        assert_eq!(landings[1].branch, "orch/G3");
+        assert_eq!(landings[1].sha.as_deref(), Some(new_main_sha.as_str()));
+        assert_eq!(landings[1].undo_of_merge_id.as_deref(), Some("M2"));
+
+        // Undoing the rest of the goal then goes on from there.
+        let rest =
+            execute_undo_goal(&mut f.conn, &f.canonical, Some(&f.source), "G3", NOW + 6.0).unwrap();
+        let UndoGoalOutcome::Undone { new_main_sha, .. } = rest else {
+            panic!("expected Undone, got {rest:?}");
+        };
+        assert_eq!(landed_branch(&f), new_main_sha);
+    }
+
+    #[test]
+    fn undo_last_merge_changes_nothing_while_the_landed_branch_is_checked_out() {
+        let mut f = RepoFixture::new();
+        let landed = f.land_to_branch();
+        git_ok(&f.source, &["switch", "-q", "orch/G3"]);
+
+        assert_eq!(
+            undo_last(&mut f, NOW + 5.0).unwrap(),
+            UndoLastOutcome::LandingBlocked {
+                branch: "orch/G3".to_owned(),
+                reason: LandingBlockReason::BranchCheckedOut,
+            }
+        );
+        assert_eq!(landed_branch(&f), landed);
+        assert_eq!(
+            rev_parse_commit(&f.canonical, "refs/heads/main"),
+            Some(landed)
+        );
+        let card = orch_store::read::get_card(&f.conn, "C00002")
+            .unwrap()
+            .unwrap();
+        assert_eq!(card.state, "merged");
+
+        // Back on their own branch the same undo works.
+        git_ok(&f.source, &["switch", "-q", "main"]);
+        assert!(matches!(
+            undo_last(&mut f, NOW + 6.0).unwrap(),
+            UndoLastOutcome::Undone { .. }
+        ));
+    }
+
+    #[test]
+    fn recovery_brings_an_interrupted_undo_of_the_last_merge_to_the_landed_branch() {
+        let mut f = RepoFixture::new();
+        let landed = f.land_to_branch();
+        f.conn
+            .execute_batch(
+                "CREATE TRIGGER fail_hold BEFORE UPDATE ON cards WHEN NEW.state = 'held' \
+                 BEGIN SELECT RAISE(ABORT, 'injected'); END",
+            )
+            .unwrap();
+        let lock = f.source.join(".git/refs/heads/orch/G3.lock");
+        let lock_in_check = lock.clone();
+        let out = execute_undo_last_merge_with_check(
+            &mut f.conn,
+            &f.canonical,
+            Some(&f.source),
+            &FolderGuard::default(),
+            "G3",
+            "M2",
+            NOW + 5.0,
+            move |_, _| {
+                fs::write(&lock_in_check, b"locked").unwrap();
+                Ok(true)
+            },
+        );
+        assert!(matches!(out, Err(UndoError::Store(_))));
+        assert_eq!(landed_branch(&f), landed);
+        f.conn.execute_batch("DROP TRIGGER fail_hold").unwrap();
+
+        let recover = |f: &mut RepoFixture, now| {
+            recover_pending_reverts(
+                &mut f.conn,
+                "R1",
+                &f.canonical,
+                &FolderGuard::default(),
+                now,
+            )
+            .unwrap()
+        };
+        // Still locked: the card is held, the branch waits.
+        let first = recover(&mut f, NOW + 10.0);
+        assert_eq!(first.finalized_merge_ids.len(), 1);
+        assert_eq!(first.blocked_landing_sync_goals.len(), 1);
+        fs::remove_file(&lock).unwrap();
+        assert_eq!(recover(&mut f, NOW + 20.0).synced_landing_goals, ["G3"]);
+
+        let main = rev_parse_commit(&f.canonical, "refs/heads/main").unwrap();
+        assert_ne!(main, landed);
+        assert_eq!(landed_branch(&f), main);
+        let goal = orch_store::read::get_goal(&f.conn, "G3").unwrap().unwrap();
+        assert_eq!(goal.state, "done");
+        let landings = v4::list_landings(&f.conn, "G3").unwrap();
+        assert_eq!(landings.len(), 2);
+        assert_eq!(landings[1].state, "landed");
+        assert_eq!(landings[1].sha.as_deref(), Some(main.as_str()));
+        assert_eq!(recover(&mut f, NOW + 30.0), RecoveredReverts::default());
     }
 
     #[test]
@@ -2817,6 +3060,8 @@ mod tests {
         let out = execute_undo_last_merge_with_check(
             &mut f.conn,
             &f.canonical,
+            None,
+            &FolderGuard::default(),
             "G3",
             "M2",
             NOW + 1.0,
@@ -3500,6 +3745,7 @@ mod tests {
                 landing_source_repo: Some(folder.source.to_str().unwrap().to_owned()),
                 landing_old_sha: landed.clone(),
                 goal_restored: false,
+                last_merge_only: false,
             };
             let value = serde_json::to_value(&intent).unwrap();
             orch_store::write(&mut conn, |tx| {
