@@ -952,7 +952,7 @@ fn plan_violation(code: &str) -> Violation {
     }
 }
 
-/// What keeps `specs` from launching: intake's rules, then the milestones'. Without `git` the
+/// What keeps `specs` from launching: intake's rules, then the plan's own. Without `git` the
 /// paths are left to the check before each card runs (DN-14).
 fn plan_violations(
     conn: &Connection,
@@ -967,7 +967,7 @@ fn plan_violations(
     Ok(violations)
 }
 
-/// What intake refuses in the cards, and what is wrong with the milestones of the plan.
+/// What intake refuses in the cards, and what is wrong with the plan as a whole.
 fn plan_errors(
     conn: &Connection,
     git: Option<&Canonical>,
@@ -985,7 +985,7 @@ fn plan_errors(
             });
     let errors =
         session::plan_refusals(conn, goal_id, specs, paths.as_deref(), now).map_err(refused)?;
-    Ok((errors, draft::milestone_problem(specs).map(plan_violation)))
+    Ok((errors, draft::plan_problem(specs).map(plan_violation)))
 }
 
 /// Show an accepted plan on screen 3 and start its countdown (§25.4).

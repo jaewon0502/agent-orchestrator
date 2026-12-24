@@ -782,8 +782,9 @@ fn eta(stage: &str, cards: Option<usize>) -> EtaEstimate {
     }
 }
 
-/// What a plan needs beyond intake (§25.4): every card in a milestone, and a first demo.
-pub(super) fn milestone_problem(specs: &[CardSpec]) -> Option<&'static str> {
+/// What a plan needs beyond intake (§25.4): every card in a milestone, a first demo, and no
+/// card that waits for the end-to-end one, which itself waits for every build card.
+pub(super) fn plan_problem(specs: &[CardSpec]) -> Option<&'static str> {
     if specs.iter().any(|s| milestone_of(s).is_none()) {
         return Some("milestone_missing");
     }
@@ -792,6 +793,17 @@ pub(super) fn milestone_problem(specs: &[CardSpec]) -> Option<&'static str> {
         .any(|s| s.kind != CardKind::Plan && milestone_of(s) == Some(Milestone::M1))
     {
         return Some("m1_empty");
+    }
+    let last: Vec<_> = specs
+        .iter()
+        .filter(|s| s.end_to_end)
+        .map(|s| &s.slug)
+        .collect();
+    if specs
+        .iter()
+        .any(|s| s.depends_on.iter().any(|on| last.contains(&on)))
+    {
+        return Some("depends_on_end_to_end");
     }
     None
 }

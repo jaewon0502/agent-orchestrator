@@ -632,6 +632,29 @@ fn a_refused_plan_goes_back_with_the_reason_of_each_problem() -> Test {
     Ok(())
 }
 
+/// The end-to-end card waits for every build card, so a card that waits for it never starts.
+#[test]
+fn a_plan_with_a_card_that_waits_for_the_end_to_end_card_goes_back() -> Test {
+    let mut room = Room::new(ApprovalMode::ReviewImportant)?;
+    let mut docs = card("docs", "build", "M1", "add-test", false);
+    docs["depends_on"] = json!(["whole-test"]);
+    let bad = json!({"cards": [
+        card("add-test", "test", "M1", "add-test", false),
+        docs,
+        card("whole-test", "test", "M3", "whole-test", true),
+    ]})
+    .to_string();
+    let script = Script::new(&[NO_QUESTIONS, &design("Notes"), &bad, &cards()]);
+    run_until_settled(&room, &script);
+    room.confirm();
+    run_until_settled(&room, &script);
+
+    let asked = script.asked();
+    assert_eq!(asked.len(), 4, "the plan was taken");
+    assert!(asked[3].contains("depends_on_end_to_end"), "{}", asked[3]);
+    Ok(())
+}
+
 #[test]
 fn a_plan_refused_three_times_asks_a_person_who_can_have_it_made_again() -> Test {
     let mut room = Room::new(ApprovalMode::ReviewImportant)?;
@@ -823,7 +846,7 @@ fn a_draft_becomes_a_design_and_cards_the_engine_accepts() -> Test {
     let specs = draft::cards(&cards())
         .map_err(|e| e.0)?
         .map_err(|e| format!("{e:?}"))?;
-    assert_eq!(draft::milestone_problem(&specs), None);
+    assert_eq!(draft::plan_problem(&specs), None);
     let criterion = &specs[1].done_criteria[0];
     assert_eq!(
         criterion.argv,
