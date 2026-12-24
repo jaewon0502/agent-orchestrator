@@ -5,17 +5,19 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use rusqlite::{OptionalExtension, params};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::{Connection, StoreError, Transaction, read, write};
 
-/// Infra failures in a row, each on another card, that switch a route off (§5).
+/// Cards in a row that failed at a route for the same cause and switch it off (§4.4, §5).
 const BREAKER_CARDS: usize = 3;
 /// How long the route then rests before it is tried again.
 const BREAKER_REST_S: f64 = 1800.0;
 /// `kv` keys of the infra breakers. The value names the cards of the streak and, once the
 /// route is off, until when.
 const BREAKER: &str = "infra_breaker:";
+/// `kv` keys of the cards in a row whose content the provider of an offering refused.
+const REFUSED: &str = "content_refused:";
 
 pub struct Offering<'a> {
     pub id: &'a str,
@@ -221,21 +223,54 @@ pub fn infra_failed(
         // It was already running when the route went off.
         return Ok(None);
     }
-    let mut cards: Vec<_> = saved["cards"].as_array().cloned().unwrap_or_default();
-    if !cards.iter().any(|c| c == card) {
-        cards.push(card.into());
-    }
+    let cards = with_card(&saved, card);
     let off = (until.is_some() || cards.len() >= BREAKER_CARDS).then_some(now + BREAKER_REST_S);
     write::kv_set(tx, &key, &json!({"cards": cards, "until": off}), now)?;
     Ok(off)
 }
 
-/// The route of `offering` did its part of an attempt: its streak ends, and its rest too.
+fn with_card(saved: &Value, card: &str) -> Vec<Value> {
+    let mut cards = saved["cards"].as_array().cloned().unwrap_or_default();
+    if !cards.iter().any(|c| c == card) {
+        cards.push(card.into());
+    }
+    cards
+}
+
+/// Count a refusal of `card`'s content against `offering` (§4.4). The third card in a row
+/// switches the offering off for `reason`, until a person turns it on: true when it did.
 ///
 /// # Errors
 /// A database failure.
-pub fn infra_worked(tx: &Transaction<'_>, offering: &str) -> Result<(), StoreError> {
-    if let Some(key) = breaker_of(tx, offering)? {
+pub fn content_refused(
+    tx: &Transaction<'_>,
+    offering: &str,
+    card: &str,
+    reason: &str,
+    now: f64,
+) -> Result<bool, StoreError> {
+    let key = format!("{REFUSED}{offering}");
+    let cards = with_card(&read::kv_get(tx, &key)?.unwrap_or_default(), card);
+    if cards.len() < BREAKER_CARDS {
+        write::kv_set(tx, &key, &json!({ "cards": cards }), now)?;
+        return Ok(false);
+    }
+    tx.execute("DELETE FROM kv WHERE key = ?1", [key])?;
+    let off = tx.execute(
+        "UPDATE offerings SET disabled = 1, disabled_reason = ?2, updated_at = ?3 \
+         WHERE id = ?1 AND disabled = 0",
+        params![offering, reason, now],
+    )?;
+    Ok(off > 0)
+}
+
+/// `offering` did its part of an attempt: its streaks end, and the rest of its route too.
+///
+/// # Errors
+/// A database failure.
+pub fn worked(tx: &Transaction<'_>, offering: &str) -> Result<(), StoreError> {
+    let breaker = breaker_of(tx, offering)?;
+    for key in breaker.into_iter().chain([format!("{REFUSED}{offering}")]) {
         tx.execute("DELETE FROM kv WHERE key = ?1", [key])?;
     }
     Ok(())
@@ -459,7 +494,7 @@ mod tests {
             // Then one more try: a failure rests it at once, and work ends the streak.
             assert_eq!(rests(tx, "pool", 1804.)?, None);
             assert_eq!(infra_failed(tx, "one", "C5", 1810.)?, Some(3610.));
-            infra_worked(tx, "two")?;
+            worked(tx, "two")?;
             assert_eq!(rests(tx, "pool", 1811.)?, None);
             assert_eq!(infra_failed(tx, "one", "C6", 1812.)?, None);
             // A route the config never named has no breaker.

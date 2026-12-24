@@ -15,6 +15,11 @@ use crate::hold_actions::{DRIFT_REASON, LOGIN_REASON};
 use crate::model::Card;
 use crate::router::Offering;
 
+/// The reason of an offering that refused the content of several cards in a row (§4.4).
+pub const REFUSED_REASON: &str = "the provider refused the content of several cards";
+/// A 429 while the plan has something left: the content is suspected, not the route (§4.4).
+const QUOTA_LEFT: &str = "agy 429 with quota left";
+
 fn disabled(tx: &Transaction<'_>, offering: &str) -> std::result::Result<bool, StoreError> {
     Ok(tx.query_row(
         "SELECT EXISTS (SELECT 1 FROM offerings WHERE id = ?1 AND disabled = 1)",
@@ -24,8 +29,9 @@ fn disabled(tx: &Transaction<'_>, offering: &str) -> std::result::Result<bool, S
 }
 
 /// §5: what the end of an attempt says of its route, whichever card it was. Infra failures on
-/// several cards in a row rest the route; an attempt it carried through ends the streak.
-/// A leak and a result the manager could not collect say nothing of it.
+/// several cards in a row rest the route, content refusals switch the offering off (§4.4); an
+/// attempt it carried through ends both streaks. A leak, a result the manager could not
+/// collect and the first 429 of a card with quota left say nothing of it.
 pub(super) fn note_route(
     tx: &Transaction<'_>,
     card: &str,
@@ -38,7 +44,8 @@ pub(super) fn note_route(
     };
     match mark.outcome {
         Outcome::Transient | Outcome::TimeoutInfra
-            if !mark.leaked && mark.reason.as_deref() != Some(SNAPSHOT_FAILED) =>
+            if !mark.leaked
+                && !matches!(mark.reason.as_deref(), Some(SNAPSHOT_FAILED | QUOTA_LEFT)) =>
         {
             if let Some(until) = routes::infra_failed(tx, &a.offering_id, card, now)? {
                 event(
@@ -52,7 +59,19 @@ pub(super) fn note_route(
             }
             Ok(())
         }
-        Outcome::Succeeded | Outcome::TaskFail => routes::infra_worked(tx, &a.offering_id),
+        Outcome::PolicyBlock
+            if routes::content_refused(tx, &a.offering_id, card, REFUSED_REASON, now)? =>
+        {
+            event(
+                tx,
+                "offering_disabled",
+                Level::High,
+                &[("offering", &a.offering_id)],
+                json!({"reason":REFUSED_REASON}),
+                now,
+            )
+        }
+        Outcome::Succeeded | Outcome::TaskFail => routes::worked(tx, &a.offering_id),
         _ => Ok(()),
     }
 }
@@ -114,7 +133,7 @@ impl WorkerFailure {
     pub(super) fn classification(self) -> (Outcome, &'static str) {
         match self {
             Self::Transient => (Outcome::Transient, "temporary worker failure"),
-            Self::AgyQuotaLeft => (Outcome::Transient, "agy 429 with quota left"),
+            Self::AgyQuotaLeft => (Outcome::Transient, QUOTA_LEFT),
             Self::PolicyBlock => (Outcome::PolicyBlock, "provider refused the content"),
             Self::Snapshot => (Outcome::Transient, SNAPSHOT_FAILED),
             Self::SensitiveOutput => (Outcome::Transient, "sensitive output discarded"),

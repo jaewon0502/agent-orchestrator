@@ -950,6 +950,43 @@ fn infra_failures_on_several_cards_move_work_to_another_route() {
     assert_eq!(left, 0);
 }
 
+/// §4.4: a third card in a row whose content the provider refuses switches the offering off
+/// for every card and says so; the suspicion before it does not count against the route.
+#[test]
+fn an_offering_that_refuses_the_content_of_every_card_is_switched_off() {
+    let mut f = Fixture::new(false);
+    f.offerings_on_record();
+    let first = f.offerings[0].id.clone();
+    let refuse = |conn: &mut Connection, card: &str| {
+        orch_store::write(conn, |tx| {
+            orch_store::routes::content_refused(tx, &first, card, "refused", 1.)
+        })
+        .unwrap()
+    };
+    // An attempt that got through ends the streak.
+    assert!(!refuse(&mut f.conn, "C00007"));
+    assert!(!refuse(&mut f.conn, "C00008"));
+    orch_store::write(&mut f.conn, |tx| orch_store::routes::worked(tx, &first)).unwrap();
+    assert!(!refuse(&mut f.conn, "C00008"));
+    assert!(!refuse(&mut f.conn, "C00008"));
+    assert!(!refuse(&mut f.conn, "C00009"));
+    f.worker.results = [WorkResult::Infra(WorkerFailure::PolicyBlock)].into();
+    assert!(f.engine().tick().unwrap());
+    let off = orch_store::routes::unavailable(&f.conn, Fixed.now()).unwrap();
+    assert_eq!(off.disabled, [first.clone()].into());
+    assert!(off.next_try().is_none());
+    let told: (String, String) = f
+        .conn
+        .query_row(
+            "SELECT level, json_extract(subject_ids, '$.offering') FROM events \
+             WHERE kind = 'offering_disabled'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(told, ("high".into(), first));
+}
+
 #[test]
 fn only_repeated_drift_backs_off_the_card() {
     let mut f = Fixture::new(false);
