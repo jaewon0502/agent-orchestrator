@@ -934,6 +934,21 @@ impl Operate {
             .is_some_and(|f| f.reply.is_some() || f.again)
     }
 
+    /// Run the open page's lookup again, unless one is on its way. Its answer would be dropped,
+    /// and the lookups run one after another. Every one ends, if only as too late.
+    fn read_again(&mut self) {
+        if let Some(fetch) = self.fetch.as_mut().filter(|f| f.reply.is_none()) {
+            fetch.again = true;
+        }
+    }
+
+    /// Whether the page shows the answer before one that came too late. The live view of a
+    /// worker comes from elsewhere, and `r` is its log.
+    fn outdated(&self) -> bool {
+        self.fetch.as_ref().is_some_and(|f| f.late)
+            && !matches!(self.over.last(), Some(over) if matches!(over.page, over::Page::Peek(..)))
+    }
+
     fn row_name(&self) -> Option<String> {
         if let Some(rows) = self.over_rows() {
             return rows.get(self.row).cloned();
@@ -1762,8 +1777,8 @@ impl Operate {
             self.tell(T::NoRights);
             return false;
         }
-        if let Some(fetch) = self.fetch.as_mut().filter(|f| f.late) {
-            fetch.again = true;
+        if self.fetch.as_ref().is_some_and(|f| f.late) {
+            self.read_again();
         }
         if self.looking() {
             self.tell(T::Loading);
@@ -2006,6 +2021,9 @@ impl Operate {
             // The questions are out of view, so no key answers them.
             return;
         }
+        if code == Char('r') && self.outdated() {
+            return self.run_step(Step::Reload, now);
+        }
         if !self.over.is_empty() {
             return self.act_over(code, now);
         }
@@ -2233,9 +2251,7 @@ impl Operate {
                 }
             }
             Step::Reload => {
-                if let Some(fetch) = &mut self.fetch {
-                    fetch.again = true;
-                }
+                self.read_again();
                 self.notice = None;
             }
             Step::ShowRow => self.show_row(now),
