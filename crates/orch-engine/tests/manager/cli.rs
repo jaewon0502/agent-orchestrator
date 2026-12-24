@@ -118,7 +118,12 @@ impl Adapter for Fake {
 }
 
 fn fixture(mode: &str) -> Fixture {
+    fixture_owning(mode, chore(CARD).owns_paths)
+}
+
+fn fixture_owning(mode: &str, owns: Vec<String>) -> Fixture {
     let mut spec = chore(CARD);
+    spec.owns_paths = owns;
     spec.instructions = format!("Write notes.txt {mode}");
     spec.size_planned = Size::Standard;
     let mut f = Fixture::with_cards(&[(CARD, spec)]);
@@ -348,6 +353,135 @@ fn unsafe_results_do_not_become_wip_or_claims() {
                 .is_none()
         );
     }
+}
+
+/// Writes these files and reports the card done.
+struct Files(&'static [&'static str]);
+
+impl Adapter for Files {
+    fn workspace(&self, _: &Offering) -> Result<Workspace, WorkerFailure> {
+        Ok(Workspace {
+            rule_names: &[],
+            root_rule_names: &[],
+            refuse_links_into: vec![],
+        })
+    }
+    fn invoke(&mut self, req: Request<'_>) -> Result<Response, Failure> {
+        for file in self.0 {
+            let path = req.workdir.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "work\n").unwrap();
+        }
+        Ok(Response {
+            message: json!({"status":"done","claims":{
+                "done":"wrote it", "remaining":"", "caution":"", "ruled_out":[],
+            }})
+            .to_string(),
+            usage: Usage::default(),
+            files_read: Default::default(),
+        })
+    }
+}
+
+/// A repository that ignores `dist/` and `*.log`, with a card that may change `owns`.
+fn ignoring(owns: &[&str]) -> Fixture {
+    let mut f = fixture_owning("", owns.iter().map(|g| (*g).to_owned()).collect());
+    let files = f._dir.path().join("base");
+    fs::write(files.join(".gitignore"), "dist/\n*.log\n").unwrap();
+    f.base = f.git.collect_tree(&files, &Default::default()).unwrap();
+    f.git.set_ref(MAIN, &f.next_commit(&f.base)).unwrap();
+    f
+}
+
+fn events(f: &Fixture, kind: &str) -> Vec<(String, Value)> {
+    read::list_events(&f.conn, None, None, 100)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == kind)
+        .map(|e| (e.level, e.payload))
+        .collect()
+}
+
+#[test]
+fn files_that_git_ignores_are_told_to_the_person_and_the_next_worker() {
+    let mut f = ignoring(&["dist/**", "notes.txt"]);
+    // The last one is ignored too, but is none of the card's.
+    let written = &["dist/app.js", "dist/lib/a.js", "other/run.log"];
+    let mut worker = CliWorker {
+        worktrees: f._dir.path().to_owned(),
+        adapter: Files(written),
+    };
+    tick(&mut f, &mut worker);
+    let a = f.recovered_attempt();
+    assert!(a.counts_as_failure);
+    let reason = a.reason.unwrap();
+    assert!(
+        reason.starts_with("no change, but git ignores files") && reason.ends_with("(1: dist/)"),
+        "{reason}"
+    );
+    let told = events(&f, "uncollected_files");
+    assert_eq!(told, [("warn".to_owned(), json!({"count":1, "bytes":10}))]);
+    let h = read::kv_get(&f.conn, &format!("card:{CARD}:handoff"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        h["uncollected_files"],
+        json!({"paths":["dist/"], "more":0, "bytes":10})
+    );
+    assert!(h.get("scope_violations").is_none());
+    assert!(events(&f, "scope_violation").is_empty());
+}
+
+#[test]
+fn a_card_whose_files_git_ignores_is_held_before_its_worker_runs() {
+    let mut f = ignoring(&["dist/**", "dist/app.js"]);
+    let mut worker = CliWorker {
+        worktrees: f._dir.path().to_owned(),
+        adapter: Files(&[]),
+    };
+    tick(&mut f, &mut worker);
+    assert_eq!(f.state(CARD), "held");
+    assert!(
+        read::list_attempts_for_card(&f.conn, CARD)
+            .unwrap()
+            .is_empty()
+    );
+    let held = events(&f, "held");
+    assert_eq!(held.len(), 1);
+    assert!(held[0].1.to_string().contains("git ignores every path"));
+}
+
+#[test]
+fn broken_path_rules_are_told_to_the_person_and_the_next_worker() {
+    let mut f = ignoring(&["notes.txt"]);
+    let mut worker = CliWorker {
+        worktrees: f._dir.path().to_owned(),
+        adapter: Files(&["notes.txt", "other/b.txt", "other/a.txt"]),
+    };
+    f.checker
+        .results
+        .push_back(CheckResult::Fail("nonexec: outside_owns".into()));
+    tick(&mut f, &mut worker);
+    let a = f.recovered_attempt();
+    let pairs = json!([
+        ["outside_owns", "other/a.txt"],
+        ["outside_owns", "other/b.txt"]
+    ]);
+    let told = events(&f, "scope_violation");
+    assert_eq!(told.len(), 2);
+    for (level, payload) in &told {
+        assert_eq!(level, "high");
+        assert_eq!(payload["rule"], "outside_owns");
+    }
+    let stored = work::attempt_scope_facts(&f.conn, &a.id).unwrap().unwrap();
+    assert_eq!(stored["violations"], pairs);
+    assert_eq!(stored["violations_total"], 2);
+    assert_eq!(stored["tree"], json!(a.result_tree));
+    // The check failed, and its handoff has them.
+    let h = read::kv_get(&f.conn, &format!("card:{CARD}:handoff"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(h["scope_violations"], pairs);
 }
 
 /// A turn that writes a draft and then makes the same call until a rule ends it.

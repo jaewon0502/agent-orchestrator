@@ -1609,6 +1609,41 @@ pub fn set_attempt_end_mark(
     require(n, "attempt", attempt_id)
 }
 
+/// Keep what the snapshots of an attempt showed about the path rules (DN-03).
+///
+/// # Errors
+/// A missing attempt or a database failure.
+pub fn set_attempt_scope_facts(
+    tx: &Transaction<'_>,
+    attempt_id: &str,
+    facts: &Value,
+) -> Result<(), StoreError> {
+    let n = tx.execute(
+        "UPDATE attempts SET scope_facts=? WHERE id=?",
+        params![dumps(facts), attempt_id],
+    )?;
+    require(n, "attempt", attempt_id)
+}
+
+/// # Errors
+/// A database failure or unreadable facts.
+pub fn attempt_scope_facts(
+    conn: &rusqlite::Connection,
+    attempt_id: &str,
+) -> Result<Option<Value>, StoreError> {
+    let facts: Option<String> = conn
+        .query_row(
+            "SELECT scope_facts FROM attempts WHERE id=?",
+            [attempt_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    facts
+        .map(|s| json(&s, "attempts", "scope_facts", attempt_id))
+        .transpose()
+}
+
 /// # Errors
 /// A database failure or unreadable end mark.
 pub fn attempt_end_mark(

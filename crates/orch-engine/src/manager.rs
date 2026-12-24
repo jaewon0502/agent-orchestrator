@@ -43,6 +43,7 @@ pub mod resident;
 pub mod rules;
 pub mod runtime;
 pub mod sample;
+mod scope;
 mod seed;
 pub mod settings;
 mod setup;

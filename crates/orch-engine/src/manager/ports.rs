@@ -91,14 +91,43 @@ pub enum WorkResult {
     /// final snapshot of the partial work, if one could be taken; the next attempt
     /// continues from it.
     Stopped { tree: Option<String> },
+    /// Any of the above, with what its run left beside it.
+    Observed(Box<WorkResult>, Box<Facts>),
+}
+
+/// What the snapshots of a run showed, whatever its result is (§7.3).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Facts {
+    /// The path rules they broke, if any.
+    pub scope: Option<super::scope::Scope>,
+    /// Files under the card's paths that the last one left out, if any.
+    pub uncollected: Option<crate::gitops::Uncollected>,
 }
 
 impl WorkResult {
+    pub(super) fn observed(self, facts: Facts) -> Self {
+        if facts == Facts::default() {
+            self
+        } else {
+            Self::Observed(Box::new(self), Box::new(facts))
+        }
+    }
+
+    /// The result itself, and the facts of its run.
+    #[must_use]
+    pub fn split(self) -> (Self, Facts) {
+        match self {
+            Self::Observed(result, facts) => (*result, *facts),
+            result => (result, Facts::default()),
+        }
+    }
+
     /// Whether the worker came to its own end, rather than being stopped or cut short by its
     /// time limit, its CLI, its login or the machine. A turn past its deadline or its output
     /// cap is a [`Self::Failed`] like one whose CLI failed, so none of those counts.
     pub(super) fn ran_out(&self) -> bool {
         match self {
+            Self::Observed(result, _) => result.ran_out(),
             Self::Collected(turn) => !turn.stopped,
             Self::Succeeded { .. } | Self::Blocked { .. } => true,
             Self::Failed(_) | Self::Infra(_) | Self::Stopped { .. } => false,

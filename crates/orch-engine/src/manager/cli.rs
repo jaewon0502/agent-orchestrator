@@ -10,10 +10,10 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use super::ports::{Work, WorkResult, Worker, WorkerFailure};
+use super::ports::{Facts, Work, WorkResult, Worker, WorkerFailure};
 use super::turn::Watch;
 use super::worker_status::{WorkerStatus, parse_worker_status};
-use super::{prompt, seed, snapshot};
+use super::{prompt, scope, seed, snapshot};
 use crate::casefold::casefold;
 use crate::gitops::{
     CanonicalError, CollectOpts, DEFAULT_LOCK_TIMEOUT, LockError, check_attempt_id, glob_text,
@@ -178,11 +178,13 @@ impl<A: Adapter> Worker for CliWorker<A> {
 
     fn run(&mut self, job: Work<'_>) -> WorkResult {
         let mut watch = None;
-        match self.collect(job, &mut watch) {
+        let mut facts = Facts::default();
+        let result = match self.collect(job, &mut watch, &mut facts) {
             Ok(turn) if turn.stopped => WorkResult::Stopped { tree: turn.tree },
             Ok(turn) => WorkResult::Collected(Box::new(turn)),
             Err(e) => failed(e, watch.as_deref()),
-        }
+        };
+        result.observed(facts)
     }
 }
 
@@ -205,6 +207,7 @@ impl<A: Adapter> CliWorker<A> {
         &mut self,
         job: Work<'_>,
         watched: &mut Option<Arc<Watch>>,
+        facts: &mut Facts,
     ) -> Result<Collected, Failure> {
         let workspace = self
             .adapter
@@ -249,15 +252,16 @@ impl<A: Adapter> CliWorker<A> {
         let timeout = Duration::from_secs(minutes.saturating_mul(60));
         let watch = Arc::clone(watched.insert(Arc::new(Watch::new(&seed, timeout))));
         self.adapter.watch(&watch);
-        let files = Files {
+        let mut files = Files {
             job,
             workdir,
             seed: &seed,
             workspace: &workspace,
+            stored: job.start_tree.to_owned(),
+            rules: scope::Rules::new(&job),
         };
-        let mut stored = job.start_tree.to_owned();
         let ended = watch.during(
-            || files.partial(&mut stored),
+            || files.partial(),
             || {
                 self.adapter.invoke(Request {
                     workdir,
@@ -282,7 +286,8 @@ impl<A: Adapter> CliWorker<A> {
                 // The pool ended the process group for a full stop. Keep the partial work
                 // for the next attempt, as the reference takes a final snapshot (§11.2).
                 if !job.stop_requested() {
-                    files.partial(&mut stored);
+                    files.partial();
+                    *facts = files.facts();
                     return Err(e);
                 }
                 (
@@ -299,7 +304,9 @@ impl<A: Adapter> CliWorker<A> {
         if response.usage.ledger().is_none() && !stopped {
             return Err(Failure::Infra(WorkerFailure::Drift));
         }
-        let (tree, refused) = match files.finish(&response.message) {
+        let finished = files.finish(&response.message);
+        *facts = files.facts();
+        let (tree, refused) = match finished {
             Ok(tree) => (Some(tree), false),
             Err(Failure::Task) => (None, true),
             Err(Failure::Infra(WorkerFailure::Snapshot)) => (None, false),
@@ -326,6 +333,9 @@ struct Files<'a> {
     workdir: &'a Path,
     seed: &'a str,
     workspace: &'a Workspace,
+    /// The last tree a snapshot stored, or the start.
+    stored: String,
+    rules: scope::Rules,
 }
 
 impl Files<'_> {
@@ -380,28 +390,39 @@ impl Files<'_> {
     }
 
     /// The collector's snapshot of a turn that is not over (§7.3): what is there now, stored
-    /// under the rules of the final one when it differs from the last `stored`. A failure
-    /// is made up for by the next snapshot.
-    fn partial(&self, stored: &mut String) -> Option<String> {
+    /// under the rules of the final one when it differs from the last one. A failure is
+    /// made up for by the next snapshot.
+    fn partial(&mut self) -> Option<String> {
         let tree = self.read().ok()?;
-        if tree != *stored
+        if tree != self.stored
             && self.safe(&tree, "").is_ok()
             && matches!(self.store(&tree, COLLECT_LOCK), Ok(Some(_)))
         {
-            stored.clone_from(&tree);
+            self.stored.clone_from(&tree);
+            self.rules.read(&self.job, &tree);
         }
         Some(tree)
     }
 
-    fn finish(&self, message: &str) -> Result<String, Failure> {
+    fn finish(&mut self, message: &str) -> Result<String, Failure> {
         let tree = self.read()?;
         self.safe(&tree, message)?;
         // A busy lock is retried without re-reading a potentially large tree.
         for _ in 0..5 {
             if let Some(tree) = self.store(&tree, DEFAULT_LOCK_TIMEOUT)? {
+                self.rules.read(&self.job, &tree);
                 return Ok(tree);
             }
         }
         Err(Failure::Infra(WorkerFailure::Snapshot))
+    }
+
+    /// What the snapshots showed, for the next worker and the person. The last one was taken.
+    fn facts(&mut self) -> Facts {
+        let scope = std::mem::take(&mut self.rules.scope);
+        Facts {
+            scope: (!scope.seen.is_empty()).then_some(scope),
+            uncollected: scope::uncollected(&self.job, self.workdir),
+        }
     }
 }

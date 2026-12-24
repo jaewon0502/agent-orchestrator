@@ -472,6 +472,9 @@ impl Engine<'_> {
         {
             data["human_change"] = own["human_change"].clone();
         }
+        for (name, fact) in self.facts_of(card, id)? {
+            data[name] = fact;
+        }
         let past = history(prev.as_ref(), n);
         if !past.is_empty() {
             data["history"] = json!(past);

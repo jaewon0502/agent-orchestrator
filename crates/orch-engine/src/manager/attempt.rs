@@ -19,7 +19,7 @@ use super::engine::{
     Engine, Error, LOCK, Result, event, key, last_success, state, test_ids, tree_paths,
 };
 use super::holds::{hold, strike};
-use super::ports::{Check, CheckResult, Work, WorkResult, WorkerFailure};
+use super::ports::{Check, CheckResult, Facts, Work, WorkResult, WorkerFailure};
 use super::rules;
 use crate::events::Level;
 use crate::gitops::{Canonical, LockError, WIP_PREFIX, content_id, glob_text};
@@ -66,7 +66,11 @@ impl Engine<'_> {
         if let Some(places) = &mut self.places {
             places.gate.record_ended(job.attempt_id);
         }
-        if let Err(e) = self.finish(job, result) {
+        let (result, facts) = result.split();
+        if let Err(e) = self
+            .record_facts(job.card, job.attempt_id, job.offering, &facts)
+            .and_then(|()| self.finish(job, result, &facts))
+        {
             // A failed store write may leave a live row even without a process restart.
             self.recovered = false;
             return Err(e);
@@ -315,6 +319,14 @@ impl Engine<'_> {
             )?;
             return Ok(Scheduled::Held);
         }
+        if self.owns_only_ignored(c, &start) {
+            self.hold(
+                c,
+                HoldKind::CardProblem,
+                "git ignores every path the card may change, so its work could not be collected",
+            )?;
+            return Ok(Scheduled::Held);
+        }
         let goal = read::get_goal(self.conn, &c.goal_id)?.ok_or(Error::Invalid("missing goal"))?;
         let full_test = read::kv_get(self.conn, &format!("repo:{}:full_test", self.repo))?
             .filter(Value::is_object)
@@ -431,6 +443,8 @@ impl Engine<'_> {
         {
             return Err(stale());
         }
+        let (result, facts) = result.split();
+        self.record_facts(card, &a.id, job.offering, &facts)?;
         // A worker the manager ended may report the kill as a failure; it is never the
         // card's fault (§11.2, §17.5), as the reference treats an external stop.
         // Preserve critical/route failures (leaks, auth, drift, quota) that a stop
@@ -458,10 +472,11 @@ impl Engine<'_> {
                 ..job
             },
             result,
+            &facts,
         )
     }
 
-    fn finish(&mut self, job: Work<'_>, result: WorkResult) -> Result<()> {
+    fn finish(&mut self, job: Work<'_>, result: WorkResult, facts: &Facts) -> Result<()> {
         let Work {
             card: c,
             cards,
@@ -495,6 +510,7 @@ impl Engine<'_> {
                 None
             }
             WorkResult::Infra(failure) => return infra(self, failure),
+            WorkResult::Observed(..) => return Err(Error::Invalid("nested worker result")),
             WorkResult::Stopped { tree } => {
                 return self.finish_stopped(c, id, base, tree, StopKind::All);
             }
@@ -559,7 +575,7 @@ impl Engine<'_> {
                     failed = Some("missing worker report".into());
                 }
             } else if !changed {
-                failed = Some("no change".into());
+                failed = Some(super::scope::no_change(facts));
             }
         }
         let now = self.now();
