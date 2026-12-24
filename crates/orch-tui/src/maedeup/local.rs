@@ -213,6 +213,7 @@ impl Maedeup {
                 stage,
                 issue,
                 detail,
+                ..Default::default()
             });
         }
         board.unconfirmed = status

@@ -16,6 +16,7 @@ pub(super) const TEXT: Color = Color::from_u32(0xd7dce5);
 pub(super) const WHITE: Color = Color::from_u32(0xf4f6f9);
 pub(super) const GOLD: Color = Color::from_u32(0xffd75f);
 pub(super) const RED: Color = Color::from_u32(0xff6675);
+pub(super) const GREEN: Color = Color::from_u32(0x7fd4a0);
 pub(super) const CLAUDE: Color = Color::from_u32(0xe08a62);
 pub(super) const CODEX: Color = Color::from_u32(0xd5b8ff);
 pub(super) const GEMINI: Color = Color::from_u32(0x4c8df6);

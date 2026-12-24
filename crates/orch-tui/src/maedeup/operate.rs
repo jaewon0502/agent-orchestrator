@@ -8,6 +8,7 @@ mod draw;
 mod finish;
 mod home;
 mod intake;
+mod makeup;
 mod over;
 mod page;
 mod peek;

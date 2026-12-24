@@ -9,14 +9,14 @@ use super::{
 use crate::{
     i18n::{self, Part, source_label},
     maedeup::{
-        mapping::{notice, plain},
+        mapping::{notice, plain, playbook},
         theme::*,
     },
 };
 use orch_contract::{
     AnswerChoice, ApprovalMode, Blueprint, DisplayText, EngineState, FieldOrigin, FolderKind,
     GoalPhase as Phase, LandingTarget, LeaseState, Locale, Phase0Session, PlainMessageRef,
-    PlaybookKind, PrepareStep, Question, RunMode, StepStatus, Violation,
+    PrepareStep, Question, RunMode, StepStatus, Violation,
 };
 use ratatui::{
     buffer::Buffer,
@@ -205,14 +205,7 @@ fn blueprint(l: Locale, bp: &Blueprint, out: &mut Vec<Line<'static>>) {
         "contracts.environment.packages",
         list(packages, none),
     );
-    let kind = match bp.playbook {
-        PlaybookKind::Feature => T::Feature.text(l),
-        PlaybookKind::Prototype => T::Prototype.text(l),
-        PlaybookKind::Bugfix => T::Bugfix.text(l),
-        PlaybookKind::Hillclimb => T::Hillclimb.text(l),
-        PlaybookKind::Gardening => T::Gardening.text(l),
-        _ => bp.playbook.as_str(),
-    };
+    let kind = playbook(l, bp.playbook);
     fact(
         T::Playbook,
         "playbook",

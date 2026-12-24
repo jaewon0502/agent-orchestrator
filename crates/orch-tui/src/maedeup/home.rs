@@ -10,6 +10,7 @@ use ratatui::{
     text::Line,
     widgets::Widget,
 };
+use std::iter::once;
 
 pub(super) fn draw(ui: &Maedeup, outer: Rect, b: &mut Buffer) {
     let data = &ui.board;
@@ -81,10 +82,19 @@ pub(super) fn draw(ui: &Maedeup, outer: Rect, b: &mut Buffer) {
     let bottom = 1 + u16::from(p.blockers || data.stopped);
     let count = data.decisions.len();
     let plan = Layout::home(ui, a.height);
-    let top = 1 + plan.banners;
+    if let Some(facts) = &data.facts {
+        let r = area(a, 1, 1, a.width - 2, plan.facts);
+        if plan.facts > 0 {
+            row(b, r, 0, facts.badges(r.width));
+        }
+        if plan.facts > 1 {
+            clipped(b, r, 1, &facts.makeup(r.width), MUTED);
+        }
+    }
+    let top = 1 + plan.facts + plan.banners;
     let body = area(a, 1, top, a.width - 2, a.height - top - bottom);
     for (i, banner) in ui.banners().take(plan.banners.into()).enumerate() {
-        let r = area(a, 1, 1 + i as u16, a.width - 2, 1);
+        let r = area(a, 1, 1 + plan.facts + i as u16, a.width - 2, 1);
         let key = match banner.key {
             "" => Line::default(),
             key => Line::from(span(format!(" · {key}"), WHITE)),
@@ -316,16 +326,45 @@ fn goal(b: &mut Buffer, r: Rect, goal: &Goal) {
     // already tells a goal that simply runs.
     let state = goal.states.get(1).or(goal.states.first());
     let state = state.filter(|s| **s != RUNNING);
-    let count = match state {
+    let mut count = match state {
         Some(state) => format!("{state} {}/{}", goal.merged, goal.total),
         None => format!("{}/{}", goal.merged, goal.total),
     };
+    if let Some(step) = goal.step.as_ref().filter(|_| r.width >= 44) {
+        count = format!("{step} · {count}");
+    }
     let n = Line::from(count.as_str()).width() as u16;
-    // A bar would vouch for a count that cannot be right; the engine's own numbers stay.
-    let sane = goal.total > 0 && (0..=goal.total).contains(&goal.merged);
-    let wide = r.width >= 32 && sane && state.is_none();
-    let left = r.width.saturating_sub(n + 1 + if wide { 9 } else { 0 });
-    clipped(b, area(r, 0, 0, left, 1), 0, &goal.title, TEXT);
+    // What kind of work it is, and what holds for this goal alone, come before the progress bar.
+    // They leave the title its first words, and one that does not fit is left out whole.
+    let room = r.width.saturating_sub(n + 1);
+    let most = usize::from(room.saturating_sub(11));
+    let flags = goal
+        .flags
+        .iter()
+        .map(|(text, color)| (text.as_str(), *color));
+    let mut chips = Line::default();
+    for (text, color) in once((goal.playbook, CODEX)).chain(flags) {
+        let chip = span(text, color);
+        let gap = usize::from(!chips.spans.is_empty());
+        if text.is_empty() || chips.width() + gap + chip.width() > most {
+            continue;
+        }
+        if gap > 0 {
+            chips.push_span(span(" ", TEXT));
+        }
+        chips.push_span(chip);
+    }
+    let taken = (chips.width() as u16 + 1).min(room);
+    let wide = room >= taken + 25 && goal.total > 0 && state.is_none();
+    let left = room - if wide { 9 } else { 0 };
+    let title = left.saturating_sub(taken);
+    clipped(b, area(r, 0, 0, title, 1), 0, &goal.title, TEXT);
+    row(
+        b,
+        area(r, title + 1, 0, left.saturating_sub(title + 1), 1),
+        0,
+        chips,
+    );
     if wide {
         let filled = if goal.merged == goal.total {
             7
@@ -361,10 +400,12 @@ fn summary(ui: &Maedeup, a: Rect, b: &mut Buffer) {
     let goals = ui.prefs.goals && !data.goals.is_empty();
     let tracks = if !goals {
         0
+    } else if a.width >= 118 {
+        56
     } else if a.width >= 96 {
-        34
+        40
     } else if a.width >= 75 {
-        24
+        30
     } else {
         0
     };
@@ -809,7 +850,24 @@ fn jobs(ui: &Maedeup, a: Rect, b: &mut Buffer, plan: Layout) {
         } else {
             status
         };
-        paint(b, flow + timeline, available, status, tint);
+        let x = flow + timeline;
+        let object = j
+            .object
+            .as_ref()
+            .filter(|_| available >= 16 && !ui.board.stopped);
+        let mut text = status.to_owned();
+        if let Some(object) = object {
+            text.push_str(&format!(" · {object}"));
+        }
+        paint(b, x, available, &text, tint);
+        // The name of the model is the first thing to go in a narrow window (§26.12).
+        let used = Line::from(text).width() as u16;
+        if let Some(model) = &j.model {
+            let model = format!(" · {model}");
+            if used + Line::from(model.as_str()).width() as u16 <= available {
+                paint(b, x + used, available - used, &model, MUTED);
+            }
+        }
     }
 }
 

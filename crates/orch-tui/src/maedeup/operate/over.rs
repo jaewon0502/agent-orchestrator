@@ -3,6 +3,7 @@
 use super::{
     Content, Operate, T,
     draw::Sheet,
+    makeup,
     page::{Found, Look, Step},
     peek, stop, summaries,
 };
@@ -22,6 +23,8 @@ pub(super) enum Page {
     Log,
     /// What to stop.
     Stop,
+    /// Who works, and with which model.
+    Makeup,
 }
 
 /// An open page, and where the person was on the one below it.
@@ -72,7 +75,7 @@ impl Page {
         match self {
             Self::Summaries | Self::Summary(_) => summaries::look(self),
             Self::Peek(_, attempt) => peek::look(s, attempt),
-            Self::Log | Self::Stop => None,
+            Self::Log | Self::Stop | Self::Makeup => None,
         }
     }
 
@@ -97,6 +100,7 @@ impl Page {
             Self::Peek(_, attempt) => peek::sheet(v, attempt),
             Self::Log => peek::log_sheet(v),
             Self::Stop => Some(stop::sheet(v)),
+            Self::Makeup => Some(makeup::sheet(v)),
         }
     }
 
@@ -106,6 +110,7 @@ impl Page {
             Self::Peek(_, attempt) => peek::key(v, attempt, code),
             Self::Log => peek::log_key(code),
             Self::Stop => stop::key(v, code),
+            Self::Makeup => Move::Step(Step::Nothing),
         }
     }
 }

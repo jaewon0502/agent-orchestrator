@@ -59,7 +59,7 @@ fn the_largest_worker_survives_clipping_and_the_panel_retains_every_reading() {
         narrow.contains("X·C00016 1.50 GiB") && narrow.contains("+3 t"),
         "{narrow}"
     );
-    let wide = screen(&ui, 100, 30);
+    let wide = screen(&ui, 100, 34);
     assert!(wide.contains("실측 3/4") && wide.contains("X·C00015 —"));
     assert!(wide.contains("병목 3건"));
     press(&mut ui, KeyCode::Char('t'));

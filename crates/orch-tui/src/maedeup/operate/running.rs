@@ -12,7 +12,7 @@ use super::{
 use crate::{
     link::{Diagnosis, FeedbackState},
     maedeup::{
-        mapping::{notice, plain, skipped, stall},
+        mapping::{model_name, notice, plain, skipped, stall},
         theme::*,
     },
 };
@@ -935,6 +935,9 @@ fn cards(v: &View, out: &mut Lines) -> Focus {
         if let Some(line) = &card.activity {
             if card.state == CardState::Running {
                 text.push_str(&format!(" · {}", doing(line.verb).text(l)));
+                if let Some(object) = &line.object {
+                    text.push_str(&format!(" {}", labelled(l, object)));
+                }
             }
             if counted.is_none()
                 && let Some(stage) = stage.filter(|stage| !repeats(card.state, stage.key))
@@ -955,6 +958,9 @@ fn cards(v: &View, out: &mut Lines) -> Focus {
             }
         });
         text.push_str(&format!(" · {}", next.text(l)));
+        if let Some(name) = card.model.as_ref().and_then(model_name) {
+            text.push_str(&format!(" · {name}"));
+        }
         let first = out.len();
         out.push(Line::from(span(text, if picked { WHITE } else { color })));
         if picked {

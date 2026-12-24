@@ -9,8 +9,12 @@ use orch_tui::i18n::ScreenText as T;
 use rig::*;
 use serde_json::{Value, json};
 
+/// The banner, which stands below the badges and the line that says who works.
 fn banner_row(shown: &str) -> &str {
-    shown.lines().nth(1).unwrap()
+    let closes = [Locale::Ko, Locale::En].map(|l| T::BannerClose.text(l));
+    let mut rows = shown.lines();
+    rows.find(|l| l.trim_end().ends_with("· b") || closes.iter().any(|c| l.contains(c)))
+        .unwrap_or_default()
 }
 
 /// A summary behind the banner of `brief_away`.

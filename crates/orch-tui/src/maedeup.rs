@@ -2,7 +2,7 @@
 //!
 //! Rendering and navigation never perform I/O. Real snapshots are read-only;
 //! the simulated approval and pause paths are confined to the design preview.
-pub mod first;
+mod facts;
 mod home;
 mod layout;
 mod live;
@@ -52,6 +52,7 @@ struct Board {
     blockers: Vec<String>,
     /// What happened without the person, the recovery of a goal first (§26.6).
     banners: Vec<Banner>,
+    facts: Option<facts::Facts>,
 }
 #[derive(Default, Clone, Debug)]
 struct Banner {
@@ -68,6 +69,10 @@ struct Goal {
     states: Vec<&'static str>,
     merged: i64,
     total: i64,
+    playbook: &'static str,
+    flags: Vec<facts::Badge>,
+    /// How far the milestone it works on is.
+    step: Option<String>,
 }
 
 #[derive(Default, Clone, Debug)]
@@ -79,6 +84,9 @@ struct Job {
     stage: usize,
     issue: bool,
     detail: String,
+    /// The path or the command it works on (§26.2).
+    object: Option<String>,
+    model: Option<String>,
 }
 #[derive(Default, Clone, Debug)]
 struct Decision {

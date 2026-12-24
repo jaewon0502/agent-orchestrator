@@ -9,7 +9,7 @@ use super::{
 use crate::{
     link::{ForegroundWatch, LinkError, LivePeek},
     maedeup::{
-        mapping::{duration, plain},
+        mapping::{duration, model_name, plain},
         theme::*,
     },
 };
@@ -205,8 +205,6 @@ pub(super) fn model(l: Locale, m: &ModelInfo) -> String {
     if let Some(version) = &m.cli_version {
         cli.push_str(&format!(" {}", plain(version)));
     }
-    let name = m.served.last().or(m.reported.as_ref());
-    let name = name.or(m.requested.as_ref()).or(m.alias.as_ref());
     let sure = match m.confidence {
         _ if m.mismatch => T::ModelMismatch,
         ModelConfidence::Requested => T::ModelRequested,
@@ -215,8 +213,8 @@ pub(super) fn model(l: Locale, m: &ModelInfo) -> String {
         _ => T::ModelUnsure,
     };
     let mut text = cli;
-    if let Some(name) = name {
-        text.push_str(&format!(" · {}", plain(name)));
+    if let Some(name) = model_name(m) {
+        text.push_str(&format!(" · {name}"));
     }
     text.push_str(&format!(" ({})", sure.text(l)));
     if let Some(effort) = &m.effort {

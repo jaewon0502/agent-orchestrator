@@ -1,10 +1,15 @@
 //! Read-only projection of the current contract snapshot. No display string is an action.
-use super::{Banner, Board, Decision, Goal, Job, Resource, metrics};
+use super::{
+    Banner, Board, Decision, Goal, Job, Resource,
+    facts::{self, Badge, Facts},
+    metrics,
+    theme::GOLD,
+};
 use crate::i18n::{self, Part, ScreenText as T};
 use orch_contract::{
     ActivityVerb, CardKind, CardRow, CardState, Ecosystem, EngineState, GoalPhase, GoalRow, Level,
-    LimitRow, Locale, MessageKey, MessageRef, PackageChange, QuotaKnowledge, RouteSkip, Snapshot,
-    TextOrigin, TodoItem, TodoKind, ids::Kind,
+    LimitRow, Locale, MessageKey, MessageRef, MetricScoring, ModelInfo, PackageChange,
+    PlaybookKind, QuotaKnowledge, Snapshot, TextOrigin, TodoItem, TodoKind, ids::Kind,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -44,6 +49,34 @@ pub(super) fn notice(locale: Locale, message: &MessageRef) -> String {
         }
     }
     out
+}
+
+/// The text of a key without arguments.
+pub(super) fn word(l: Locale, key: MessageKey) -> String {
+    let message = MessageRef {
+        key,
+        args: Default::default(),
+        text_args: Default::default(),
+    };
+    notice(l, &message)
+}
+
+pub(super) fn playbook(l: Locale, kind: PlaybookKind) -> &'static str {
+    match kind {
+        PlaybookKind::Feature => T::Feature.text(l),
+        PlaybookKind::Prototype => T::Prototype.text(l),
+        PlaybookKind::Bugfix => T::Bugfix.text(l),
+        PlaybookKind::Hillclimb => T::Hillclimb.text(l),
+        PlaybookKind::Gardening => T::Gardening.text(l),
+        _ => kind.as_str(),
+    }
+}
+
+/// The name of a model: the one that answered, else the one the CLI names, else the one asked for.
+pub(super) fn model_name(m: &ModelInfo) -> Option<String> {
+    let name = m.served.last().or(m.reported.as_ref());
+    let name = name.or(m.requested.as_ref()).or(m.alias.as_ref());
+    name.map(|name| plain(name))
 }
 
 // A package request targets a D id, not the card waiting for the package.
@@ -445,7 +478,7 @@ fn retry(now: f64, at: f64) -> (T, Option<u64>) {
     }
 }
 
-fn job(card: &CardRow) -> Option<Job> {
+fn job(locale: Locale, card: &CardRow) -> Option<Job> {
     use CardState::*;
     let verb = card.activity.as_ref().map(|a| a.verb);
     // Sentinel 7 suppresses the timeline when the current phase is unknown.
@@ -485,6 +518,13 @@ fn job(card: &CardRow) -> Option<Job> {
         Merging => (6, "병합 중"),
         _ => (7, "단계 미상"),
     };
+    // The engine names the step of a check, a judgement or a merge itself (§26.2).
+    let step = card.activity.as_ref().and_then(|a| a.stage.as_ref());
+    let step = step.map(|stage| notice(locale, stage));
+    let action = step.as_deref().unwrap_or(action);
+    // On a card that does not run it is the engine's reason (see `stall`), not what it works on.
+    let line = card.activity.as_ref().filter(|_| card.state == Running);
+    let object = line.and_then(|a| a.object.as_ref());
     let agent = card
         .model
         .as_ref()
@@ -514,6 +554,8 @@ fn job(card: &CardRow) -> Option<Job> {
         issue: matches!(card.state, Held | WaitingEnv | Stopped)
             || (card.state == Running && verb == Some(ActivityVerb::WaitingLimit)),
         detail: seconds.map_or_else(|| action.into(), |s| format!("{action} · {s}초")),
+        object: object.map(|o| plain(&o.text)),
+        model: card.model.as_ref().and_then(model_name),
     })
 }
 
@@ -570,7 +612,9 @@ fn group_blockers(
         }
     }
     for card in &snapshot.cards {
-        let Some(mut row) = job(card) else { continue };
+        let Some(mut row) = job(snapshot.modes.locale, card) else {
+            continue;
+        };
         // Last, so that a narrow row loses the reason before the state.
         if let Some(why) = stall(snapshot, card) {
             let why = why.text(snapshot.modes.locale);
@@ -706,6 +750,9 @@ pub(super) fn project(snapshot: &Snapshot) -> Board {
                 states: goal_states(g, snapshot),
                 merged: g.cards_merged,
                 total: g.cards_total,
+                playbook: playbook(snapshot.modes.locale, g.playbook),
+                flags: goal_flags(g, snapshot),
+                step: milestone(g),
             })
             .collect(),
         decisions: todos
@@ -722,11 +769,34 @@ pub(super) fn project(snapshot: &Snapshot) -> Board {
             .map(|l| limit(snapshot.modes.locale, l, snapshot.at))
             .collect(),
         banners: banners(snapshot),
+        facts: Some(Facts::new(snapshot)),
         ..Board::default()
     };
     group_blockers(&mut board, &todos, snapshot, engine_blocked);
     place_constraints(&mut board, snapshot, engine_blocked);
     board
+}
+
+/// What holds for this goal and not for every one (§26.1).
+fn goal_flags(goal: &GoalRow, snapshot: &Snapshot) -> Vec<Badge> {
+    let l = snapshot.modes.locale;
+    let mut flags = Vec::new();
+    if goal.approval_mode != snapshot.modes.approval_default {
+        flags.push(facts::approval(l, goal.approval_mode));
+    }
+    if goal.metric_scoring == Some(MetricScoring::Local) {
+        flags.push((T::BadgeMetricOpen.text(l).into(), GOLD));
+    }
+    flags
+}
+
+/// The milestone the goal works on: the first that is not merged yet, else the last one.
+fn milestone(goal: &GoalRow) -> Option<String> {
+    let mut rows = goal.milestones.iter().filter(|m| m.total > 0);
+    let row = rows.find(|m| m.merged < m.total);
+    let row = row.or_else(|| goal.milestones.iter().rfind(|m| m.total > 0))?;
+    let name = row.milestone.as_str();
+    Some(format!("{name} {}/{}", row.merged, row.total))
 }
 
 pub(super) const RUNNING: &str = "실행 중";
@@ -898,13 +968,13 @@ mod tests {
             line.verb = verb;
             line.idle_s = 65;
             card.elapsed_s = elapsed;
-            let row = job(&card).unwrap();
+            let row = job(Locale::Ko, &card).unwrap();
             assert_eq!(row.detail, expected);
             assert!(!row.issue);
         }
         card.activity.as_mut().unwrap().verb = ActivityVerb::Idle;
         card.state = CardState::Checking;
-        assert_eq!(job(&card).unwrap().detail, "검사 중 · 340초");
+        assert_eq!(job(Locale::Ko, &card).unwrap().detail, "검사 중 · 340초");
     }
 
     #[test]
@@ -1118,9 +1188,9 @@ mod tests {
             .unwrap()
             .clone();
         card.elapsed_s = Some(300);
-        assert_eq!(job(&card).unwrap().detail, "명령 · 300초");
+        assert_eq!(job(Locale::Ko, &card).unwrap().detail, "명령 · 300초");
         card.activity = None;
-        assert_eq!(job(&card).unwrap().detail, "실행 중 · 300초");
+        assert_eq!(job(Locale::Ko, &card).unwrap().detail, "실행 중 · 300초");
     }
 
     #[test]

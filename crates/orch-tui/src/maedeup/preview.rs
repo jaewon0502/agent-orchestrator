@@ -61,12 +61,12 @@ pub(super) fn sample() -> Board {
         ]
         .map(|(id, agent, title, stage, issue, detail)| Job {
             id: id.into(),
-            memory_key: None,
             agent: agent.into(),
             title: title.into(),
             stage,
             issue,
             detail: detail.into(),
+            ..Default::default()
         })
         .into(),
         decisions: vec![
@@ -148,12 +148,11 @@ impl Maedeup {
             ] {
                 board.jobs.push(Job {
                     id: id.into(),
-                    memory_key: None,
                     agent: agent.into(),
                     title: title.into(),
                     stage,
                     detail: detail.into(),
-                    issue: false,
+                    ..Default::default()
                 });
             }
         }

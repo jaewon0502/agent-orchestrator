@@ -6,6 +6,8 @@ use super::{Density, Maedeup, Preferences};
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Layout {
     pub banners: u16,
+    /// The badges, then the line that says who works.
+    pub facts: u16,
     pub hero: u16,
     pub decision: u16,
     pub memory: u16,
@@ -25,6 +27,7 @@ impl Layout {
             ui.board.decisions.len(),
             ui.board.jobs.len(),
             ui.banners().count(),
+            ui.board.facts.is_some(),
         )
     }
 
@@ -35,6 +38,7 @@ impl Layout {
         decisions: usize,
         jobs: usize,
         banners: usize,
+        facts: bool,
     ) -> Self {
         let compact = p.density == Density::Compact;
         let roomy = p.density == Density::Roomy;
@@ -50,6 +54,7 @@ impl Layout {
                 12.. => 1,
                 _ => 0,
             }) as u16,
+            facts: 0,
             hero: 2,
             decision: if decisions == 0 { 0 } else { 4 },
             memory: u16::from(p.memory),
@@ -91,7 +96,9 @@ impl Layout {
             spare -= n;
             n
         };
+        plan.facts += take(facts.into());
         plan.visible += take(jobs.min(if compact { 7 } else { 4 }) - plan.visible);
+        plan.facts += take(facts.into());
         if p.expanded && decisions != 0 {
             plan.decision += take(1);
         }
@@ -190,10 +197,16 @@ mod tests {
                 };
                 let stopped = bits & 64 != 0;
                 for jobs in [1, 3, 7, 10, 50, 200] {
-                    for (decisions, banners) in [(0, 0), (1, 0), (3, 1), (7, 0), (7, 3)] {
+                    for (decisions, banners, facts) in [
+                        (0, 0, true),
+                        (1, 0, false),
+                        (3, 1, true),
+                        (7, 0, false),
+                        (7, 3, true),
+                    ] {
                         let mut previous = 0;
                         for h in 9..14 {
-                            let q = Layout::new(p, h, stopped, decisions, jobs, banners);
+                            let q = Layout::new(p, h, stopped, decisions, jobs, banners, facts);
                             assert!(q.visible >= previous, "{p:?} at {h}");
                             let table = q.visible + u16::from(q.visible > 0);
                             let fixed = 2 + q.banners + u16::from(p.blockers || stopped);
@@ -203,13 +216,14 @@ mod tests {
                             previous = q.visible;
                         }
                         for h in 14..=70 {
-                            let q = Layout::new(p, h, stopped, decisions, jobs, banners);
+                            let q = Layout::new(p, h, stopped, decisions, jobs, banners, facts);
                             assert!(
                                 q.visible >= previous && usize::from(q.visible) <= jobs,
                                 "{p:?} at {h}"
                             );
                             let used = 3
                                 + q.banners
+                                + q.facts
                                 + u16::from(p.blockers || stopped)
                                 + q.hero
                                 + q.memory

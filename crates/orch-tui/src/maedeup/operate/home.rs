@@ -126,6 +126,9 @@ impl Operate {
         {
             return Some(Act::Over(Page::Summary(target.id.clone())));
         }
+        if key == "enter" && row.kind == TodoKind::ModelPlanChanged {
+            return Some(Act::Over(Page::Makeup));
+        }
         if let Some(step) = running::row_step(s, row, key) {
             return Some(Act::Run(step));
         }
@@ -145,7 +148,7 @@ impl Operate {
 
     /// The keys of the home itself (§26.11). No row of `todo` has one of these letters.
     pub(super) fn run_home_key(&mut self, code: KeyCode, now: Instant) -> bool {
-        let KeyCode::Char(key @ ('b' | 'p' | 's' | 'u')) = code else {
+        let KeyCode::Char(key @ ('b' | 'p' | 's' | 'u' | 'w')) = code else {
             return false;
         };
         let Some(s) = self.snapshot() else {
@@ -154,6 +157,7 @@ impl Operate {
         };
         match key {
             'b' => self.open_over(Page::Summaries, now),
+            'w' => self.open_over(Page::Makeup, now),
             'p' => {
                 let step = running::pause(s);
                 self.press(code, self.home.selected, now);
