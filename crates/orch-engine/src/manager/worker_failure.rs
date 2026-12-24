@@ -19,6 +19,8 @@ use crate::router::Offering;
 pub const REFUSED_REASON: &str = "the provider refused the content of several cards";
 /// The reason of an offering whose model the provider does not have for this account (§4.4).
 pub(crate) const MODEL_GONE_REASON: &str = "requested model unavailable";
+/// What an attempt or a hold says when the provider would not work on the content of the card.
+pub(crate) const CONTENT_REFUSED: &str = "provider refused the content";
 /// A 429 while the plan has something left: the content is suspected, not the route (§4.4).
 const QUOTA_LEFT: &str = "agy 429 with quota left";
 
@@ -154,7 +156,7 @@ impl WorkerFailure {
         match self {
             Self::Transient => (Outcome::Transient, "temporary worker failure"),
             Self::AgyQuotaLeft => (Outcome::Transient, QUOTA_LEFT),
-            Self::PolicyBlock => (Outcome::PolicyBlock, "provider refused the content"),
+            Self::PolicyBlock => (Outcome::PolicyBlock, CONTENT_REFUSED),
             Self::Snapshot => (Outcome::Transient, SNAPSHOT_FAILED),
             Self::SensitiveOutput => (Outcome::Transient, "sensitive output discarded"),
             Self::VerifierError => (

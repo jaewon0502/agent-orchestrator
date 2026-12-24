@@ -25,7 +25,7 @@ pub(crate) mod handoff;
 mod holds;
 pub mod install;
 mod integrity;
-mod judging;
+pub(crate) mod judging;
 mod kept;
 pub mod landing;
 mod line_checks;

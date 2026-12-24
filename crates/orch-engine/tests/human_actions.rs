@@ -1177,6 +1177,10 @@ fn a_package_the_rule_of_auto_took_is_news_once_the_project_has_it() {
 #[test]
 fn cards_held_by_the_same_failure_are_tried_again_together_or_not_at_all() {
     const BROKEN: &str = "repeated infrastructure failure: the test runner could not start";
+    // The same words about the content of each card.
+    const NO_VENDOR: &str = "provider refused the content and no other route is left for this card";
+    const REFUSED_OFTEN: &str = "repeated infrastructure failure: provider refused the content";
+    const PASSED: &str = "judges passed this change while listing a high finding: 1 high findings";
     let mut db = Db::new("running");
     orch_store::write(&mut db.conn, |tx| {
         for (n, kind, why) in [
@@ -1189,6 +1193,12 @@ fn cards_held_by_the_same_failure_are_tried_again_together_or_not_at_all() {
             (3, "infra", BROKEN),
             (4, "blocked", BROKEN),
             (5, "infra", BROKEN),
+            (6, "infra", NO_VENDOR),
+            (7, "infra", NO_VENDOR),
+            (8, "infra", REFUSED_OFTEN),
+            (9, "infra", REFUSED_OFTEN),
+            (10, "infra", PASSED),
+            (11, "infra", PASSED),
         ] {
             let (id, lineage) = (format!("C{n:05}"), format!("L{n}"));
             let mut spec = CardSpec::new(&format!("card-{n}"), CardKind::Chore, "t", "i");

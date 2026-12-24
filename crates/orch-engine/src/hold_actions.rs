@@ -23,6 +23,8 @@ use crate::clean::clean_text;
 use crate::events::{self, EmitError, Level};
 use crate::gitops::NumStat;
 use crate::manager::codec::enum_from;
+use crate::manager::judging::JUDGES_PASSED;
+use crate::manager::worker_failure::CONTENT_REFUSED;
 use crate::model::CardSpec;
 use crate::phase0::plan_cards::{self, DepsFault};
 
@@ -444,12 +446,15 @@ pub fn retry_with_hint(
 }
 
 /// What stopped the held `card`, where other cards stop for the very same thing: a tool or a
-/// service that failed. A failure of the work, or what a worker lacks, is each card's own.
+/// service that failed. A failure of the work, what a worker lacks, and content that a provider
+/// or a rule of the judges refused are each card's own.
 pub(crate) fn shared_cause(card: &read::CardRow) -> Option<&str> {
     (card.state == "held" && card.hold_kind.as_deref() == Some("infra"))
         .then_some(card.hold_reason.as_deref())
         .flatten()
-        .filter(|why| !why.is_empty())
+        .filter(|why| {
+            !why.is_empty() && !why.contains(CONTENT_REFUSED) && !why.starts_with(JUDGES_PASSED)
+        })
 }
 
 /// Release cards held for the same cause (`ActionParams::HoldRetryGroup`), all of them or none.

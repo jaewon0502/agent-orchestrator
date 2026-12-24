@@ -12,6 +12,7 @@ use super::codec::enum_text;
 use super::engine::{event, key, state};
 use super::handoff::Handoff;
 use super::holds::{hold, strike};
+use super::worker_failure::CONTENT_REFUSED;
 use super::worker_status::MissingDependency;
 use crate::events::Level;
 use crate::model::{Card, HoldKind};
@@ -232,7 +233,7 @@ impl EndMark {
                     tx,
                     c,
                     HoldKind::Infra,
-                    "provider refused the content and no other route is left for this card",
+                    &format!("{CONTENT_REFUSED} and no other route is left for this card"),
                     None,
                     None,
                     now,
