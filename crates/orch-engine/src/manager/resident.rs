@@ -23,7 +23,7 @@ use super::ports::{Clock, LiveJudge, Pressure, Pump, WorkResult, WorkerFailure};
 use super::proofs::Proofs;
 use super::runtime::{self, PhaseContext, ReviewMode, Turn};
 use super::{backpressure, holds, peaks, rules, stall};
-use crate::admission::{MacPoint, Mode, Reservation, ShedCandidate, pick_victim};
+use crate::admission::{MacPoint, Mode, Reservation, ShedCandidate, ShedState, pick_victim};
 use crate::criteria::DoneCriterion;
 use crate::gitops::Canonical;
 use crate::human::handler::{Board, Desk, Ticket};
@@ -1287,7 +1287,7 @@ impl<'a, P: Pool> Resident<'a, P> {
         let state = self.places.sample(now, &reservations).cloned();
         if due {
             // A place that cannot be measured is taken as under pressure.
-            let memory = state.as_ref().is_none_or(|s| s.pressured);
+            let memory = state.as_ref().is_none_or(ShedState::memory_pressed);
             let cpu = self.places.cpu_busy();
             for running in self.running.values_mut() {
                 running.pressure.sampled(memory, cpu);

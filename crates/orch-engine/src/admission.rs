@@ -989,9 +989,27 @@ pub struct ShedState {
     pub rest_until: Option<f64>,
     /// Average workers to hold back on re-admission after a shed, else 0.
     pub readmit_gap_workers: i64,
-    /// Under real pressure for the §5 timeout rule: a stage-3 signal or a stage-1 reason
-    /// other than the reservation margin alone.
+    /// The reference's word for real pressure: a stage-3 signal or a stage-1 reason other
+    /// than the reservation margin alone. [`Self::memory_pressed`] is the §5 rule.
     pub pressured: bool,
+}
+
+impl ShedState {
+    /// Whether the memory of the place is under real pressure (§5): neither the margin of
+    /// the reservations nor a full disk slows or kills what runs.
+    #[must_use]
+    pub fn memory_pressed(&self) -> bool {
+        self.pressured
+            && self.reasons.iter().any(|why| {
+                !matches!(
+                    why,
+                    Why::MemoryShort { .. }
+                        | Why::MacDiskShort { .. }
+                        | Why::LinuxDiskShort { .. }
+                        | Why::Resting { .. }
+                )
+            })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]

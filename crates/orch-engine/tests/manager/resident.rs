@@ -1286,7 +1286,7 @@ fn a_failed_run_is_weighed_by_the_pressure_the_machine_was_under() {
     };
     let failed = || WorkResult::Failed("the CLI gave up".into());
     let killed = || WorkResult::Infra(WorkerFailure::Killed);
-    // Each letter is one measurement: memory pressure, an overloaded CPU, or neither.
+    // Each letter is one measurement: memory pressure, an overloaded CPU, a full disk, or none.
     for (seen, result, outcome, counts, waits) in [
         ("mm--", late(), "timeout_infra", false, true),
         ("cc--", late(), "timeout_infra", false, true),
@@ -1296,6 +1296,9 @@ fn a_failed_run_is_weighed_by_the_pressure_the_machine_was_under() {
         ("---m", killed(), "resource_pressure", false, false),
         ("mmm-", killed(), "transient", false, true),
         ("---c", killed(), "transient", false, true),
+        // A full disk stops new workers, and slows or kills none that run.
+        ("dddd", late(), "task_fail", true, false),
+        ("dddd", killed(), "transient", false, true),
     ] {
         let f = Registered::new();
         let clock = Manual(Cell::new(Fixed.now()));
@@ -1307,6 +1310,7 @@ fn a_failed_run_is_weighed_by_the_pressure_the_machine_was_under() {
                 compressor_ratio: (now.get() == 'm').then_some(0.75),
                 load1: Some(if now.get() == 'c' { 16. } else { 1. }),
                 ncpu: Some(8),
+                disk_free: Some(if now.get() == 'd' { 1 << 30 } else { 120 << 30 }),
                 ..available().unwrap()
             })
         };
