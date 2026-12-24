@@ -263,10 +263,10 @@ fn concurrent_manager_binds_only_live_supervisors_and_never_needs_a_database() {
           {"kind":"judge_waiting","target_id":"C00003"}]
     }}});
     let report = root.join("attempts/A1/selfdeadline.json");
-    let write_report = |pid: i32| {
+    let write_report = |version: u8, pid: i32| {
         fs::write(
             &report,
-            json!({"version":1,"reason":"running","wrapper_pid":leader.id(),"child_pid":pid,
+            json!({"version":version,"reason":"running","wrapper_pid":leader.id(),"child_pid":pid,
               "child_exit":null,"signal":null})
             .to_string(),
         )
@@ -274,10 +274,13 @@ fn concurrent_manager_binds_only_live_supervisors_and_never_needs_a_database() {
         fs::set_permissions(&report, fs::Permissions::from_mode(0o600)).unwrap();
     };
     let bytes = |s: &super::Status| s.cards[0].worker.as_ref().unwrap().bytes;
-    write_report(child + 1);
+    write_report(1, child + 1);
     assert!(!super::has_p0_worker(&root));
     assert!(bytes(&reply(data.clone()).unwrap()).is_none());
-    write_report(child);
+    // The Rust manager's own report: its socket does not speak the P0 protocol.
+    write_report(2, child);
+    assert!(!super::has_p0_worker(&root));
+    write_report(1, child);
     assert!(super::has_p0_worker(&root));
     let s = reply(data.clone()).unwrap();
     assert!(bytes(&s).is_some());

@@ -15,6 +15,7 @@ use orch_engine::manager::install;
 use orch_engine::manager::ports::{Clock as _, LiveJudge};
 use orch_engine::manager::resident::{Resident, Step};
 use orch_engine::manager::runtime::{self, Turn};
+use orch_engine::manager::turn::deadline;
 use orch_engine::manager::{Error, sample};
 use orch_engine::phase0::folder::{FolderGuard, inspect};
 use orch_engine::state::StatePaths;
@@ -79,6 +80,7 @@ fn dispatch(
     extra: &[OsString],
 ) -> Result<Turn, Error> {
     runtime::install_stop_handlers()?;
+    keep_deadlines()?;
     let paths = state_paths()?;
     if action == "--check-once" {
         return runtime::check_once(&paths, repo, card, expected);
@@ -119,6 +121,7 @@ fn dispatch(
 
 fn resident(repo: &str, python: &Path) -> Result<(), Error> {
     runtime::install_stop_handlers()?;
+    keep_deadlines()?;
     let paths = state_paths()?;
     let control = control_dir()?;
     let home = env::var_os("HOME")
@@ -168,6 +171,15 @@ fn resident(repo: &str, python: &Path) -> Result<(), Error> {
         judge: &mut judge,
     };
     drive(&mut ticks)
+}
+
+/// Every turn this process starts keeps a deadline of its own, also when this process ends
+/// first (DESIGN.md §2.1, §7.3).
+fn keep_deadlines() -> Result<(), Error> {
+    let orch = env::current_exe().map_err(|_| Error::Invalid("orch executable unavailable"))?;
+    deadline::install(orch);
+    let _ = orch_adapter_codex::install_turn_supervisor(deadline::wrap);
+    Ok(())
 }
 
 /// What the resident loop needs from the manager. A trait so the loop's
@@ -325,6 +337,7 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        [cmd, args @ ..] if cmd == deadline::COMMAND => deadline::run(args),
         [cmd, action, repo, python] if cmd == "__manager" && action == "--resident-local" => {
             let Some(repo) = repo.to_str().filter(|s| !s.is_empty()) else {
                 return ExitCode::from(2);
