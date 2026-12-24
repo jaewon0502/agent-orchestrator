@@ -64,8 +64,8 @@ use crate::gitops::{Canonical, CollectOpts, Git, GitOptions, WIP_PREFIX, check_a
 use crate::hold_actions::{
     EnableOutcome, HoldActionError, HoldActionOutcome, MAX_CARD_JSON_BYTES, MAX_HINT_CHARS,
     WorkspaceSource, accept_replan, complete_workspace_fix_with_tree, edit_card,
-    record_workspace_opened_with_tree, refuse_workspace, retry_with_hint, retry_with_route,
-    skip_card, workspace_kv_key,
+    record_workspace_opened_with_tree, refuse_workspace, retry_group, retry_with_hint,
+    retry_with_route, skip_card, workspace_kv_key,
 };
 use crate::manager::apply::ApplyFailure;
 use crate::manager::cancel;
@@ -1182,6 +1182,12 @@ impl Board {
             let _ = self.publish(conn, facts, now);
             return Ok(lock(&self.gate).finish(req, response));
         }
+        if let ActionParams::HoldRetryGroup { card_ids } = &req.params
+            && let Some(response) = self.hold_group_rejection(req, card_ids)
+        {
+            let _ = self.publish(conn, facts, now);
+            return Ok(lock(&self.gate).finish(req, response));
+        }
         if is_hold_action(&req.params)
             && let Some(response) = self
                 .hold_preflight_rejection(conn, req)
@@ -1361,6 +1367,7 @@ impl Board {
             | ActionParams::HoldOpenWorkspace { .. }
             | ActionParams::HoldWorkspaceDone { .. }
             | ActionParams::HoldAskAi { .. }
+            | ActionParams::HoldRetryGroup { .. }
             | ActionParams::GoalFollowup { .. }
             | ActionParams::GoalSetApprovalMode { .. }
             | ActionParams::GoalCancel { .. }
@@ -2461,6 +2468,35 @@ impl Board {
         }
     }
 
+    /// The answer of a `hold_retry_group` that does nothing. The cards are those of the row the
+    /// person saw, still held for its cause (§27.5).
+    fn hold_group_rejection(
+        &self,
+        req: &ActionRequest,
+        card_ids: &[String],
+    ) -> Option<ActionResponse> {
+        let named = card_ids.first().is_some_and(|first| {
+            req.item_id.as_ref() == Some(&format!("{}:{first}", TodoKind::Unhold.as_str()))
+                && req
+                    .target
+                    .as_ref()
+                    .is_none_or(|t| t.kind == Kind::Card && t.id == *first)
+        });
+        if !named
+            || req.expect.item_version.is_none()
+            || req.expect.blueprint.is_some()
+            || req.expect.merge_id.is_some()
+        {
+            return Some(bad_request_response(req));
+        }
+        let shown = self.decide_now().into_iter().any(|row| {
+            Some(&row.item_id) == req.item_id.as_ref()
+                && Some(row.version) == req.expect.item_version
+                && row.covers.as_deref() == Some(card_ids)
+        });
+        (!shown).then(|| crate::control::stale(req.request_id.clone()))
+    }
+
     fn hold_preflight_rejection(
         &self,
         conn: &Connection,
@@ -2609,6 +2645,17 @@ impl Board {
     ) -> Option<Result<(ActionResponse, Vec<UxEventBody>), ()>> {
         if !is_hold_action(&req.params) {
             return None;
+        }
+        if let ActionParams::HoldRetryGroup { card_ids } = &req.params {
+            let answer = match self.hold_group_rejection(req, card_ids) {
+                Some(rejection) => Ok(rejection),
+                None => match retry_group(conn, card_ids, now) {
+                    Ok(true) => Ok(done_response(req)),
+                    Ok(false) => Ok(crate::control::stale(req.request_id.clone())),
+                    Err(_) => Err(()),
+                },
+            };
+            return Some(answer.map(|r| (r, Vec::new())));
         }
         if let ActionParams::HoldWorkspaceDone { card_id, note } = &req.params {
             return Some(self.workspace_done_action(conn, req, card_id, note.as_deref(), now));
@@ -3702,6 +3749,7 @@ fn is_hold_action(params: &ActionParams) -> bool {
             | ActionParams::HoldOpenWorkspace { .. }
             | ActionParams::HoldWorkspaceDone { .. }
             | ActionParams::HoldAskAi { .. }
+            | ActionParams::HoldRetryGroup { .. }
     )
 }
 
@@ -4228,6 +4276,13 @@ fn confirm_label(
             Ok(_) => message(MessageKey::ActionUndoGoalLabel),
             Err(_) => return Err(()),
         },
+        ActionParams::HoldRetryGroup { card_ids } => with(
+            MessageKey::ConfirmUnholdGroup,
+            vec![(
+                "count",
+                Scalar::Int(i64::try_from(card_ids.len()).unwrap_or(i64::MAX)),
+            )],
+        ),
         ActionParams::HoldSkipCard { .. } => message(MessageKey::ActionHoldSkipCardLabel),
         ActionParams::SettingsPromote { step } => message(match step {
             PromoteStep::Daemon => MessageKey::OnboardPromoteStepDaemon,

@@ -2,9 +2,10 @@
 //! the queue pause, a hold row for each lineage held after three failures and each card held
 //! as blocked, and the manager's notices that are to-do kinds.
 //!
-//! Holds of the other kinds (`card_problem`, `infra`, `overlap`) show on their card row only:
-//! §26.4 gives `unhold` rows to the three-strike, `blocked`, `human_undo` and `one_way` holds,
-//! and the last two come with schema 4 (α15).
+//! Holds of the other kinds (`card_problem`, `infra`, `overlap`) show on their card row only, but
+//! for several cards that the same failure of a tool holds (`covers`): §26.4 gives `unhold` rows
+//! to the three-strike, `blocked`, `human_undo` and `one_way` holds, and the last two come with
+//! schema 4 (α15).
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -87,6 +88,8 @@ pub(super) fn stamp_board(
 /// A held card that gets a row, with what its title says.
 pub(super) struct HoldRow<'a> {
     pub card: &'a CardRow,
+    /// The cards the row stands for, `card` first, when they are held for the same cause.
+    pub covers: Vec<String>,
     pub blocked: bool,
     pub strikes: i64,
     pub premise_report: Option<PremiseReport>,
@@ -497,7 +500,11 @@ pub(super) fn board(inputs: &Inputs<'_>) -> TodoBoard {
         }
     }
     for hold in &inputs.holds {
-        add(unhold_row(hold));
+        add(if hold.covers.is_empty() {
+            unhold_row(hold)
+        } else {
+            group_row(hold)
+        });
     }
     let (mut news, mut stopped) = (Vec::new(), BTreeMap::new());
     for notice in inputs.notices {
@@ -696,6 +703,46 @@ fn repo_change(code: &str) -> Option<MessageKey> {
     })
 }
 
+/// Opens the diagnosis of the row's card.
+fn diagnosis(key: &str) -> ActionSpec {
+    ActionSpec {
+        action: None,
+        query: Some("diagnosis".to_owned()),
+        copy: None,
+        key: key.to_owned(),
+        label: plain(MessageKey::ViewDiagnosis),
+        human_only: false,
+        needs_confirm: false,
+        destructive: false,
+        params: Vec::new(),
+    }
+}
+
+/// The cards held for the same cause (§27.4 `covers`): `Enter` tries all of them again.
+fn group_row(hold: &HoldRow<'_>) -> TodoItem {
+    let count = i64::try_from(hold.covers.len()).unwrap_or(i64::MAX);
+    let retry = action(
+        ActionKind::HoldRetryGroup,
+        MessageKey::ActionHoldRetryGroupLabel,
+        ConfirmNeed::HumanOnly,
+    );
+    let mut item = row(
+        item_id(TodoKind::Unhold, &hold.card.id),
+        TodoKind::Unhold,
+        Level::High,
+        TargetRef::new(Kind::Card, &hold.card.id).ok(),
+        message(
+            MessageKey::TodoUnholdGroupTitle,
+            &[("count", Scalar::Int(count))],
+            Vec::new(),
+        ),
+        hold.card.updated_at,
+        vec![retry, diagnosis("d")],
+    );
+    item.covers = Some(hold.covers.clone());
+    item
+}
+
 fn unhold_row(hold: &HoldRow<'_>) -> TodoItem {
     let card = hold.card;
     let mut args = vec![
@@ -709,18 +756,7 @@ fn unhold_row(hold: &HoldRow<'_>) -> TodoItem {
         MessageKey::TodoUnholdTitle
     };
     let lineage = shown(&card.slug, TextOrigin::Model);
-    let diagnosis = ActionSpec {
-        action: None,
-        query: Some("diagnosis".to_owned()),
-        copy: None,
-        key: "enter".to_owned(),
-        label: plain(MessageKey::ViewDiagnosis),
-        human_only: false,
-        needs_confirm: false,
-        destructive: false,
-        params: Vec::new(),
-    };
-    let mut actions = vec![diagnosis];
+    let mut actions = vec![diagnosis("enter")];
     if hold
         .premise_report
         .as_ref()

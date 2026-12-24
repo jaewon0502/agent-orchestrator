@@ -443,6 +443,46 @@ pub fn retry_with_hint(
     res.map_err(Into::into)
 }
 
+/// What stopped the held `card`, where other cards stop for the very same thing: a tool or a
+/// service that failed. A failure of the work, or what a worker lacks, is each card's own.
+pub(crate) fn shared_cause(card: &read::CardRow) -> Option<&str> {
+    (card.state == "held" && card.hold_kind.as_deref() == Some("infra"))
+        .then_some(card.hold_reason.as_deref())
+        .flatten()
+        .filter(|why| !why.is_empty())
+}
+
+/// Release cards held for the same cause (`ActionParams::HoldRetryGroup`), all of them or none.
+/// `false` when one of them is not held for it any more.
+///
+/// # Errors
+/// Propagates SQLite/event errors.
+pub(crate) fn retry_group(
+    conn: &mut Connection,
+    card_ids: &[String],
+    now: f64,
+) -> Result<bool, HoldActionError> {
+    let mut emit_err: Option<EmitError> = None;
+    let res = orch_store::write(conn, |tx| {
+        let mut cards = Vec::new();
+        for id in card_ids {
+            cards.extend(read::get_card(tx, id)?);
+        }
+        let causes: HashSet<_> = cards.iter().map(shared_cause).collect();
+        if cards.len() != card_ids.len() || causes.len() != 1 || causes.contains(&None) {
+            return Ok(false);
+        }
+        for card in &cards {
+            release_for_retry(tx, card, "retry_group", json!({}), now, &mut emit_err)?;
+        }
+        Ok(true)
+    });
+    if let Some(err) = emit_err {
+        return Err(err.into());
+    }
+    res.map_err(Into::into)
+}
+
 /// Release a held card pinned to an alternative route (`ActionParams::HoldRetryRoute`).
 ///
 /// # Errors
