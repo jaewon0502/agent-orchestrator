@@ -90,6 +90,7 @@ login_unused_home = "The settings use only {used} agy login folders. To use this
 leave_ask = "{count} goals are under way. Press Enter to pause and leave, b to go on in the background, s to stop everything: "
 leave_paused = "No new work is started after at most 15 seconds. Work under way finishes, and opening orch again goes on."
 leave_background = "Going on in the background. See orch status, and stop with orch stop."
+login_home = "  login folder {number} - login {login}"
 leave_unclear = "Could not switch to the background. The work pauses shortly."
 leave_ask_paused = "Paused, but {count} started tasks still run to their end. Press Enter to leave them, s to stop everything: "
 leave_still_paused = "No new work is started. Open orch again and lift the pause to go on."

@@ -570,6 +570,15 @@ impl Place {
             .stderr(log);
         // SAFETY: setsid is async-signal-safe and touches no memory of this process.
         unsafe {
+    /// Forget that the person left `harness` out: a new login to it asks again.
+    fn take_back(&self, harness: &str) {
+        let file = self.paths.root.join(LEFT_OUT);
+        if let Ok(names) = std::fs::read_to_string(&file) {
+            let others = names.lines().filter(|name| *name != harness);
+            let _ = std::fs::write(file, others.map(|n| format!("{n}\n")).collect::<String>());
+        }
+    }
+
             command.pre_exec(|| {
                 if libc::setsid() == -1 {
                     return Err(std::io::Error::last_os_error());
@@ -1002,7 +1011,8 @@ fn worded(message: &MessageRef) -> String {
 }
 
 /// `orch login agy|codex` (§6.3): the CLI's own login in its managed folder `number`, or,
-/// without one, only whether it is logged in. Exit code 0 when it is.
+/// without one, only which folders are logged in. Exit code 0 when that folder, or one that the
+/// turns use, is.
 pub(crate) fn log_in(place: &Place, harness: &str, number: Option<u8>) -> Reply {
     if let Some(number) = number {
         if !at_terminal() {
@@ -1014,12 +1024,13 @@ pub(crate) fn log_in(place: &Place, harness: &str, number: Option<u8>) -> Reply 
         if let Err(reply) = place.login(harness, number) {
             return reply;
         }
-        let used = google_seats(&place.paths).unwrap_or(1);
-        if harness == "agy" && number > used {
-            let (number, used) = (number.to_string(), used.to_string());
+        let homes = google_seats(&place.paths).unwrap_or(1);
+        used = harness != "agy" || number <= homes;
+        if !used {
+            let (number, homes) = (number.to_string(), homes.to_string());
             let config = shown(&place.control.join("policy.toml"));
             let args = [
-                ("used", used.as_str()),
+                ("used", homes.as_str()),
                 ("config", &config),
                 ("number", &number),
             ];
@@ -1027,13 +1038,32 @@ pub(crate) fn log_in(place: &Place, harness: &str, number: Option<u8>) -> Reply 
         }
     }
     let probe = place.probe();
-    let cli = probe.cli(harness);
-    let _ = Reply::out(0, cli_row(&cli, Msg::DoctorCli) + "\n").emit();
-    let code = u8::from(cli.login != LoginState::Ok);
-    if number.is_some() {
+    let cli = probe.cli_in(harness, number);
+    let mut rows = cli_row(&cli, Msg::DoctorCli) + "\n";
+    if number.is_none() {
+        let there = |n: &u8| {
+            place
+                .paths
+                .root
+                .join(format!("{harness}-homes/{n}"))
+                .is_dir()
+        };
+        let homes: Vec<u8> = (1..=8).filter(there).collect();
+        // The first one alone is what the row above says.
+        for n in homes.iter().filter(|_| homes != [1]) {
+            let state = login(probe.cli_in(harness, Some(*n)).login);
+            let args = [("number", n.to_string()), ("login", state.to_owned())];
+            let args = args.each_ref().map(|(k, v)| (*k, v.as_str()));
+            rows += &line(L, Msg::LoginHome, &args);
+        }
+    }
+    let _ = Reply::out(0, rows).emit();
+    let ok = cli.login == LoginState::Ok;
+    if number.is_some() && ok && used {
+        place.take_back(harness);
         place.offer(&probe, &[cli], &mut ask);
     }
-    Reply::out(code, String::new())
+    Reply::out(u8::from(!ok), String::new())
 }
 
 /// What [`install::doctor`] is given: the limits, skills and rules come from the store.
@@ -1073,6 +1103,7 @@ pub(crate) fn doctor(place: &Place) -> Reply {
         out.push(say(
             L,
             Msg::DoctorFinding,
+    let mut used = true;
             &[("level", level), ("text", &text)],
         ));
         if let Some(fix) = &finding.fix {

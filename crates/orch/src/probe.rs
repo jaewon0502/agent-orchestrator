@@ -22,6 +22,7 @@ use orch_contract::{
 use orch_engine::gitops::{MIN_GIT_VERSION, parse_git_version};
 use orch_engine::manager::install::{self, Found, Models};
 use orch_engine::manager::local::Local;
+use orch_engine::manager::turn::google_seats;
 use orch_engine::manager::{pinned, runtime};
 use orch_engine::phase0::detect::{
     DetectInputs, build_detect_report, detect_platform, detect_terminal,
@@ -172,13 +173,16 @@ impl Probe {
             agy: managed("agy")
                 .then(|| {
                     let exe = pinned::resolve(&self.paths, &AgyAdapter).ok()?;
-                    let home = self.paths.root.join("agy-homes/1");
-                    let mut cmd = Command::new(exe);
-                    cmd.arg("models")
-                        .env_clear()
-                        .env("HOME", &home)
-                        .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
-                    agy_models(&catalog(cmd, &home)?)
+                    let mut homes = 1..=google_seats(&self.paths).unwrap_or(1);
+                    homes.find_map(|n| {
+                        let home = self.paths.root.join(format!("agy-homes/{n}"));
+                        let mut cmd = Command::new(&exe);
+                        cmd.arg("models")
+                            .env_clear()
+                            .env("HOME", &home)
+                            .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
+                        agy_models(&catalog(cmd, &home)?)
+                    })
                 })
                 .flatten(),
             codex: managed("codex")
@@ -226,6 +230,12 @@ impl Probe {
     /// One CLI's row (§27.10). A check that fails or takes too long reads as unknown.
     #[must_use]
     pub fn cli(&self, harness: &str) -> CliDetect {
+        self.cli_in(harness, None)
+    }
+
+    /// As [`Probe::cli`], with the login of the managed folder `home` only.
+    #[must_use]
+    pub fn cli_in(&self, harness: &str, home: Option<u8>) -> CliDetect {
         let exe = self.find(harness);
         let found = exe.as_deref();
         // Without an adapter only the path is shown.
@@ -236,10 +246,12 @@ impl Probe {
             _ => None,
         };
         let present = exe.is_some() || look.as_ref().is_some_and(|l| l.pinned);
-        let login = match harness {
-            "claude" if present => self.claude_login(found),
-            "agy" if present => agy_login(&self.paths, self.offering("agy").as_ref()),
-            "codex" if present => codex_login(&self.paths, self.offering("codex").as_ref()),
+        let login = match (&exe, harness) {
+            (Some(exe), "claude") => self.claude_login(exe),
+            (_, "agy") if present => agy_login(&self.paths, self.offering("agy").as_ref(), home),
+            (_, "codex") if present => {
+                codex_login(&self.paths, self.offering("codex").as_ref(), home)
+            }
             _ => LoginState::Unknown,
         };
         CliDetect {

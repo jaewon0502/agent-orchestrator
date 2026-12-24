@@ -107,6 +107,7 @@ messages! {
     OpenStopped = "open_stopped",
     OpenCancelled = "open_cancelled",
     OpenNotPinned = "open_not_pinned",
+    LoginHome = "login_home",
     OpenRoot = "open_root",
     OpenControl = "open_control",
     OpenFailed = "open_failed",

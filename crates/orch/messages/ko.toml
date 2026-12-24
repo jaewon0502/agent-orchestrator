@@ -90,6 +90,7 @@ login_unused_home = "지금 설정은 agy 로그인 폴더를 {used}개만 씁�
 leave_ask = "진행 중인 목표가 {count}개 있습니다. Enter는 일시정지하고 나가기, b는 백그라운드로 계속, s는 모두 멈추기: "
 leave_paused = "15초 안에 새 작업을 그만 띄웁니다. 돌던 작업은 끝까지 하고, orch를 다시 열면 이어서 진행합니다."
 leave_background = "백그라운드에서 계속합니다. 상태는 orch status, 정지는 orch stop 입니다."
+login_home = "  {number}번 로그인 폴더 · 로그인 {login}"
 leave_unclear = "백그라운드로 계속하도록 바꾸지 못했습니다. 곧 일시정지됩니다."
 leave_ask_paused = "일시정지했지만 이미 시작한 작업 {count}개는 끝까지 돕니다. Enter는 그대로 나가기, s는 모두 멈추기: "
 leave_still_paused = "새 작업은 시작하지 않습니다. orch를 다시 열어 일시정지를 풀면 이어서 진행합니다."

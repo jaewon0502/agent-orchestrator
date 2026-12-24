@@ -2,6 +2,7 @@
 //! selects routes, claims attempts, budgets memory and persists outcomes.
 //! No database connection or manager lock crosses the thread boundary.
 
+use std::ops::RangeInclusive;
 use std::path::Path;
 use std::sync::Arc;
 use std::thread::{Builder, JoinHandle};
@@ -128,9 +129,9 @@ fn agy(paths: &StatePaths, card: &str, offering: &Offering, group: &Arc<Group>) 
     agy_with(paths, card, offering, group, slots, &account()?, observe)
 }
 
-fn google(slots: u8) -> Login {
+fn google(homes: RangeInclusive<u8>) -> Login {
     Login::Google {
-        slots,
+        homes,
         adapter: Google {
             prepare: orch_adapter_agy::prepare_home,
             finish: orch_adapter_agy::finish_home,
@@ -157,10 +158,19 @@ fn any_model(harness: &str, route: &str, vendor: &str) -> Offering {
     }
 }
 
-/// Whether a managed agy home is logged in, by the check its turns start with (§23.1). It
-/// needs the pinned CLI; without it only a missing home is certain.
-pub(crate) fn agy_login(paths: &StatePaths, offering: Option<&Offering>) -> LoginState {
-    if !paths.root.join("agy-homes/1").is_dir() {
+/// Whether a managed agy home is logged in, by the check its turns start with (§23.1): the one
+/// numbered `home`, or any that they use. It needs the pinned CLI; without it only a missing
+/// home is certain.
+pub(crate) fn agy_login(
+    paths: &StatePaths,
+    offering: Option<&Offering>,
+    home: Option<u8>,
+) -> LoginState {
+    // Without an applied policy there is one home, the default.
+    let used = || 1..=google_seats(paths).unwrap_or(1);
+    let homes = home.map_or_else(used, |n| n..=n);
+    let there = |n| paths.root.join(format!("agy-homes/{n}")).is_dir();
+    if !homes.clone().any(there) {
         return LoginState::Missing;
     }
     let any = any_model("agy", "google_plan", "google");
@@ -171,8 +181,7 @@ pub(crate) fn agy_login(paths: &StatePaths, offering: Option<&Offering>) -> Logi
             offering.unwrap_or(&any),
             orch_adapter_agy::AgyAdapter,
             &account()?,
-            // Without an applied policy there is one home, the default.
-            google(google_seats(paths).unwrap_or(1)),
+            google(homes.clone()),
             |_, _, _, _, _| None::<()>,
         )?;
         // Every home is in use by a turn: nothing is known of them now.
@@ -195,9 +204,14 @@ fn login_state(checked: Result<(), WorkerFailure>) -> LoginState {
     }
 }
 
-/// As [`agy_login`] for the managed Codex homes: one that is logged in is enough.
-pub(crate) fn codex_login(paths: &StatePaths, offering: Option<&Offering>) -> LoginState {
-    let homes = runtime::codex_homes(paths).unwrap_or_default();
+/// As [`agy_login`] for the managed Codex homes, which the turns use all.
+pub(crate) fn codex_login(
+    paths: &StatePaths,
+    offering: Option<&Offering>,
+    home: Option<u8>,
+) -> LoginState {
+    let mut homes = runtime::codex_homes(paths).unwrap_or_default();
+    homes.retain(|path| home.is_none_or(|n| path.ends_with(n.to_string())));
     if homes.is_empty() {
         return LoginState::Missing;
     }
@@ -249,7 +263,7 @@ pub fn agy_with<G: 'static>(
         offering,
         orch_adapter_agy::AgyAdapter,
         account,
-        google(slots),
+        google(1..=slots),
         observe,
     )?
     .map(|worker| {
