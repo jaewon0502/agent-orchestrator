@@ -148,6 +148,8 @@ fn row_notice(row: &TodoItem) -> Notification {
     }
 }
 
+/// The events that no row tells of. A login that is lost is a row (`agy_login`), and an event
+/// for each route it turns off.
 fn event_notice(
     conn: &Connection,
     policy: &AlertsPolicy,
@@ -185,21 +187,6 @@ fn event_notice(
                 MessageKey::NotifyLowDiversityMerge,
                 ("card_id", card),
                 Level::Info,
-            )
-        }
-        "offering_disabled"
-            if e.payload["reason"] == crate::manager::LOGIN_REQUIRED
-                && one(
-                    "SELECT harness FROM offerings WHERE id = ?1",
-                    subject("offering"),
-                )?
-                .as_deref()
-                    == Some("agy") =>
-        {
-            (
-                MessageKey::NotifyAgyLoginLost,
-                ("offering_id", subject("offering")),
-                Level::Warn,
             )
         }
         "attempt_finished" if e.payload["outcome"] == "policy_block" => (
@@ -527,6 +514,31 @@ mod tests {
             json!({"state": "done"}),
         );
         assert!(due(&mut conn, &policy, &[], NOW).unwrap().is_empty());
+    }
+
+    /// The login belongs to the CLI, and each of its routes that runs into it is turned off by
+    /// an event of its own.
+    #[test]
+    fn a_lost_login_is_told_once_however_many_routes_it_turns_off() {
+        let mut conn = db();
+        let policy = AlertsPolicy::default();
+        due(&mut conn, &policy, &[], NOW).unwrap();
+        for id in ["a1", "a2"] {
+            conn.execute(
+                "INSERT INTO offerings (id, harness, route, model_alias, model, model_vendor, \
+                 limit_owner, updated_at) VALUES (?1, 'agy', 'r', ?1, 'm', 'v', 'o', 0)",
+                [id],
+            )
+            .unwrap();
+            let why = json!({"reason": crate::manager::LOGIN_REQUIRED});
+            emit(&mut conn, "offering_disabled", ("offering", id), why);
+        }
+        let rows = [row(
+            "agy_login:agy",
+            message(MessageKey::TodoAgyLoginTitle, &[]),
+        )];
+        let told = due(&mut conn, &policy, &rows, NOW).unwrap();
+        assert_eq!(keys(&told), [MessageKey::TodoAgyLoginTitle]);
     }
 
     #[test]
