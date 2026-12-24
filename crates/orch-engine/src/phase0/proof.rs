@@ -594,7 +594,7 @@ pub(crate) fn execute_cli_proofs(
         title_args.insert("exit".to_owned(), Scalar::Int(last.exit_code));
         let mut title_text_args = BTreeMap::new();
         let display = if cmd.display.trim().is_empty() {
-            cmd.argv.join(" ")
+            crate::pasted::join(&cmd.argv)
         } else {
             cmd.display.clone()
         };
@@ -626,7 +626,11 @@ pub(crate) fn execute_cli_proofs(
                 args: how_args,
                 text_args: BTreeMap::new(),
             },
-            command: Some(cmd.clone()),
+            // The line a person pastes: with the environment and the input it was proved with.
+            command: Some(CommandSpec {
+                display: crate::pasted::line(cmd, step.stdin.as_deref()),
+                ..cmd.clone()
+            }),
             file: Some(rel_file),
             excerpt: Some(bounded_display_text(
                 &excerpt_text,
@@ -1660,13 +1664,16 @@ mod tests {
                         "echo bad input >&2; exit 2".into(),
                     ],
                     cwd: ".".into(),
-                    env: Vec::new(),
+                    env: vec![orch_contract::EnvVar {
+                        name: "PYTHONPATH".into(),
+                        value: "src:.".into(),
+                    }],
                     timeout_s: 10,
                     display: "demo bad-arg".into(),
                 }),
                 route: None,
                 ui: Vec::new(),
-                stdin: None,
+                stdin: Some("no".into()),
                 transitions: Vec::new(),
                 expect: orch_contract::ProofExpect {
                     http: Vec::new(),
@@ -1702,6 +1709,12 @@ mod tests {
         assert_eq!(outcome.bundle.artifacts.len(), 2);
         assert_eq!(outcome.bundle.artifacts[0].status, "pass");
         assert_eq!(outcome.bundle.artifacts[1].status, "pass");
+        // A person gets the command with the environment and the input it was proved with.
+        let shown = outcome.bundle.artifacts[1].command.as_ref().unwrap();
+        assert_eq!(
+            shown.display,
+            "printf 'no' | PYTHONPATH=src:. sh -c 'echo bad input >&2; exit 2'"
+        );
 
         // Secret was redacted before writing the transcript file and loading via proof_text.
         let full_text =
