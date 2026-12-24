@@ -237,8 +237,12 @@ pub(crate) fn revise_plan(
         let mut row = v4::get_phase0_session(tx, goal_id)?.ok_or_else(|| missing(goal_id))?;
         row.plan = None;
         row.failure = None;
-        row.countdown_purpose = None;
-        row.countdown_deadline = None;
+        // The next plan starts a countdown of its own, unless this one was stopped
+        // (`launch_hold`).
+        if !session::launch_stopped(&row) {
+            row.countdown_purpose = None;
+            row.countdown_deadline = None;
+        }
         row.updated_at = now;
         v4::upsert_phase0_session(tx, &row)?;
         session::drop_plan_specs(tx, goal_id)?;

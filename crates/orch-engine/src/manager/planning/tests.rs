@@ -3,9 +3,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use orch_contract::ids::Kind;
 use orch_contract::{
     ActionKind, ActionParams, ActionRequest, ActionResponse, ActionResult, ActionStatus,
-    AnswerChoice, Expect, FolderInfo, Milestone, TodoKind, UxEventBody,
+    AnswerChoice, Expect, FolderInfo, Milestone, TargetRef, TodoKind, UxEventBody,
 };
 
 use super::*;
@@ -573,15 +574,34 @@ fn hold(room: &mut Room, goal: &str) -> ActionResponse {
 }
 
 fn hold_on(board: &Board, db: &mut Connection, goal: &str, now: f64) -> ActionResponse {
-    let facts = EngineFacts::new("run", 1.0);
     let params = ActionParams::BlueprintHold {
         goal_id: goal.to_owned(),
     };
+    answer(board, db, None, params, now)
+}
+
+/// `launch_hold` as the screen sends it.
+fn hold_launch(board: &Board, room: &mut Room) -> ActionResponse {
+    let (goal, now) = (Some(room.goal.clone()), room.clock.now());
+    answer(board, &mut room.db, goal, ActionParams::LaunchHold {}, now)
+}
+
+fn answer(
+    board: &Board,
+    db: &mut Connection,
+    goal: Option<String>,
+    params: ActionParams,
+    now: f64,
+) -> ActionResponse {
+    let facts = EngineFacts::new("run", 1.0);
     let request = ActionRequest {
-        request_id: format!("hold-{goal}-{now}"),
+        request_id: format!("hold-{now}"),
         action: params.action(),
         item_id: None,
-        target: None,
+        target: goal.map(|id| TargetRef {
+            kind: Kind::Goal,
+            id,
+        }),
         params,
         expect: Expect {
             snapshot_seq: None,
@@ -691,6 +711,97 @@ fn a_hold_while_the_design_is_made_again_covers_the_next_version() -> Test {
     let bp = goal.blueprint.ok_or("no design")?;
     assert_eq!((goal.session.phase, bp.version), (GoalPhase::Blueprint, 2));
     assert!(goal.session.countdown_deadline.is_none() && bp.confirmed.is_none());
+    Ok(())
+}
+
+/// §25.4 `p`: the countdown stops and the plan stays on screen 3. No card is made before the
+/// person starts the goal, and then the cards run as in any launch.
+#[test]
+fn a_held_launch_keeps_the_plan_until_the_person_starts_it() -> Test {
+    let mut room = Room::new(ApprovalMode::Auto)?;
+    let script = Script::new(&[NO_QUESTIONS, &design("Notes"), &cards()]);
+    run_until_settled(&room, &script);
+    assert_eq!(
+        hold_launch(&Board::new(), &mut room).status,
+        ActionStatus::Stale
+    );
+    room.clock.0.set(30.0);
+    run_until_settled(&room, &script);
+    assert_eq!(room.goal().session.countdown_deadline, Some(50.0));
+    assert!(room.rows().is_empty(), "it counts down");
+
+    let (handler, desk) = Desk::pair(room.paths.root.join("stop"), || 10.0);
+    let facts = EngineFacts::new("run", 1.0);
+    desk.board().publish(&room.db, &facts, 30.0)?;
+    let peer = PeerContext::new(
+        None,
+        PeerVerdict {
+            level: PeerLevel::Operate,
+            reasons: Vec::new(),
+            agent: None,
+        },
+    );
+    let mut events = handler
+        .subscribe(None, false, &peer)
+        .map_err(|e| format!("{e:?}"))?;
+    room.clock.0.set(49.0);
+    let done = hold_launch(desk.board(), &mut room);
+    assert_eq!(done.status, ActionStatus::Done, "{done:?}");
+    let sent: Vec<_> = std::iter::from_fn(|| events.next(Duration::ZERO).map(|e| e.body)).collect();
+    let stop = UxEventBody::Countdown {
+        goal_id: room.goal.clone(),
+        purpose: "launch".to_owned(),
+        deadline_at: None,
+    };
+    assert!(sent.contains(&stop), "{sent:?}");
+
+    let cards_made = |room: &Room| -> Test<i64> {
+        Ok(room.db.query_row(
+            "SELECT count(*) FROM cards WHERE goal_id = ?1",
+            [&room.goal],
+            |r| r.get(0),
+        )?)
+    };
+    let waits = |room: &Room| {
+        let s = room.goal().session;
+        assert_eq!(
+            (s.phase, s.countdown_deadline),
+            (GoalPhase::Launching, None)
+        );
+        assert!(s.plan.is_some());
+        assert_eq!(room.rows(), [TodoKind::Phase0Waiting]);
+    };
+    // Each round is an engine that started again.
+    for now in [50.0, 10_000.0] {
+        room.clock.0.set(now);
+        run_until_settled(&room, &script);
+        waits(&room);
+    }
+    assert_eq!(
+        hold_launch(&Board::new(), &mut room).status,
+        ActionStatus::Done
+    );
+    assert_eq!(cards_made(&room)?, 0);
+
+    // A plan made again after the stop does not start by itself either.
+    let (id, now) = (room.goal.clone(), room.clock.now());
+    drive::revise_plan(&mut room.db, &id, "Fewer cards", now).map_err(|e| format!("{e:?}"))?;
+    assert!(room.rows().is_empty(), "the engine's turn");
+    script.say(&cards());
+    run_until_settled(&room, &script);
+    room.clock.0.set(20_000.0);
+    run_until_settled(&room, &script);
+    waits(&room);
+
+    session::launch_goal(&mut room.db, &id, LaunchMode::Now, 20_000.0)
+        .map_err(|e| format!("{e:?}"))?;
+    assert_eq!(room.phase(), GoalPhase::Running);
+    let held: i64 =
+        room.db
+            .query_row("SELECT count(*) FROM cards WHERE state = 'held'", [], |r| {
+                r.get(0)
+            })?;
+    assert_eq!((cards_made(&room)?, held), (3, 0));
     Ok(())
 }
 
@@ -916,7 +1027,8 @@ fn a_plan_refused_three_times_asks_a_person_who_can_have_it_made_again() -> Test
     script.say(&cards());
     run_until_settled(&room, &script);
     assert_eq!(room.phase(), GoalPhase::Launching);
-    assert!(room.rows().is_empty());
+    // Nobody looks at the screen, so nothing counts down and a person starts the goal.
+    assert_eq!(room.rows(), [TodoKind::Phase0Waiting]);
     Ok(())
 }
 
