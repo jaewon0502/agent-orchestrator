@@ -724,7 +724,8 @@ fn current(conn: &Connection, goal_id: &str, step: Step) -> Result<Option<String
         json!([
             row.updated_at,
             meta.playbook,
-            meta.approval_mode,
+            // It decides how many questions are asked. A design or a plan under way stays good.
+            (step == Step::Questions).then_some(meta.approval_mode),
             blueprint,
             state
         ])

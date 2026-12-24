@@ -7,14 +7,15 @@ use orch_contract::ids::{Kind, parse_canonical_id};
 use orch_contract::{
     ApprovalMode, ArenaSpec, ArtifactForm, Blueprint, BlueprintRef, Check, CommonContracts,
     ConfirmInfo, DisplayText, EstimateTier, EtaEstimate, FieldOrigin, FreeDesign, GuardrailKind,
-    GuardrailSpec, LandingTarget, LimitPreset, MessageKey, MessageRef, ModelInfo, PlaybookKind,
-    Scalar, SkeletonEntry, StateEdge, TextOrigin, Violation,
+    GuardrailSpec, LandingTarget, LimitPreset, LimitSafety, MessageKey, MessageRef, ModelInfo,
+    PlaybookKind, Scalar, SkeletonEntry, StateEdge, TextOrigin, Violation,
 };
 use orch_store::v4::{self, BlueprintRow};
 use orch_store::{Connection, StoreError};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::phase0::drive::COUNTDOWN_S;
 use crate::{hex, playbooks};
 
 /// Errors raised when validating, storing, or mutating a Phase 0 blueprint.
@@ -530,6 +531,74 @@ pub fn set_field(
     })
 }
 
+/// Change who approves the steps of a goal (`ActionParams::GoalSetApprovalMode`, §24.3).
+///
+/// A design that waits for its confirmation says the mode, so it becomes a new version. A
+/// countdown follows the mode: Auto counts from here on, and a design that a person confirms
+/// has none. Gives `false` when `expect` is not the design of the goal.
+///
+/// # Errors
+/// Returns [`BlueprintError`] on an unknown goal, schema < 4, or SQLite errors.
+pub fn set_approval_mode(
+    conn: &mut Connection,
+    goal_id: &str,
+    expect: Option<&BlueprintRef>,
+    mode: ApprovalMode,
+    now: f64,
+) -> Result<bool, BlueprintError> {
+    let meta = v4::get_goal_v4_meta(conn, goal_id)?.ok_or(BlueprintError::Invalid("no goal"))?;
+    let latest = load_blueprint(conn, goal_id, None)?;
+    let shown = latest.as_ref().map(|bp| BlueprintRef {
+        goal_id: bp.goal_id.clone(),
+        version: bp.version,
+        hash: bp.hash.clone(),
+    });
+    if expect.is_some_and(|e| shown.as_ref() != Some(e)) {
+        return Ok(false);
+    }
+    if let (Some(shown), Some(bp)) = (&shown, &latest)
+        && bp.confirmed.is_none()
+        && bp.approval_mode != mode
+    {
+        let auto = mode == ApprovalMode::Auto;
+        next_version(conn, goal_id, shown, now, |next| {
+            next.approval_mode = mode;
+            let landing = &mut next.contracts.work.landing;
+            landing.auto_apply = lands_alone(auto, landing.target);
+            Ok(())
+        })?;
+    }
+    orch_store::write(conn, |tx| {
+        tx.execute(
+            "UPDATE goals SET approval_mode = ?1, updated_at = ?2 WHERE id = ?3",
+            (mode.as_str(), now, goal_id),
+        )?;
+        let Some(mut row) = v4::get_phase0_session(tx, goal_id)? else {
+            return Ok(());
+        };
+        let may_count = |plan: &Value| plan["limit_safety"] != LimitSafety::MaySpillApi.as_str();
+        match meta.phase.as_str() {
+            // The manager starts the countdown of an Auto goal that has none.
+            "blueprint" => {
+                row.countdown_purpose = None;
+                row.countdown_deadline = None;
+            }
+            "launching"
+                if mode == ApprovalMode::Auto
+                    && row.countdown_deadline.is_none()
+                    && row.plan.as_ref().is_some_and(may_count) =>
+            {
+                row.countdown_purpose = Some("launch".to_owned());
+                row.countdown_deadline = Some(now + COUNTDOWN_S);
+            }
+            _ => return Ok(()),
+        }
+        row.updated_at = now;
+        v4::upsert_phase0_session(tx, &row)
+    })?;
+    Ok(true)
+}
+
 /// Whether the goal lands without a person (§27.7 `auto_apply`): Auto, and not to a remote.
 pub(crate) fn lands_alone(auto: bool, target: LandingTarget) -> bool {
     auto && matches!(target, LandingTarget::Branch | LandingTarget::Main)
@@ -575,8 +644,13 @@ fn next_version(
     orch_store::write(conn, |tx| {
         v4::insert_blueprint(tx, &row)?;
         tx.execute(
-            "UPDATE goals SET playbook = ?1, updated_at = ?2 WHERE id = ?3",
-            (next.playbook.as_str(), now, goal_id),
+            "UPDATE goals SET playbook = ?1, approval_mode = ?2, updated_at = ?3 WHERE id = ?4",
+            (
+                next.playbook.as_str(),
+                next.approval_mode.as_str(),
+                now,
+                goal_id,
+            ),
         )?;
         keep_target(tx, &next)?;
         hold_countdown(tx, goal_id, now)

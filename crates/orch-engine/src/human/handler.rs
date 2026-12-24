@@ -76,7 +76,7 @@ use crate::manager::undo::{
 };
 use crate::phase0::blueprint::{
     BlueprintError, ConfirmBlueprintOutcome, UpdateBlueprintOutcome, confirm_blueprint,
-    load_blueprint, set_field, set_playbook,
+    load_blueprint, set_approval_mode, set_field, set_playbook,
 };
 use crate::phase0::detect::{
     DetectInputs, build_detect_report, detect_platform, detect_terminal, valid_detect_report,
@@ -1084,6 +1084,13 @@ impl Board {
             let _ = self.publish(conn, facts, now);
             return Ok(lock(&self.gate).finish(req, response));
         }
+        if let ActionParams::GoalSetApprovalMode { goal_id, .. } = &req.params
+            && let Some(response) = approval_mode_rejection(conn, req, goal_id)
+                .map_err(|()| WireError::new(ErrorCode::Internal))?
+        {
+            let _ = self.publish(conn, facts, now);
+            return Ok(lock(&self.gate).finish(req, response));
+        }
         if is_hold_action(&req.params)
             && let Some(response) = self
                 .hold_preflight_rejection(conn, req)
@@ -1240,6 +1247,7 @@ impl Board {
             | ActionParams::HoldOpenWorkspace { .. }
             | ActionParams::HoldWorkspaceDone { .. }
             | ActionParams::GoalFollowup { .. }
+            | ActionParams::GoalSetApprovalMode { .. }
             | ActionParams::ProofOpen { .. }
             | ActionParams::TodoDismiss { .. }
             | ActionParams::BriefingMarkRead { .. }
@@ -1296,6 +1304,10 @@ impl Board {
             let mode = live.map_or(ApprovalMode::ReviewImportant, |l| l.policy.approval.default);
             return self
                 .goal_followup_action(conn, req, goal_id, mode, now)
+                .map(|r| (r, Vec::new()));
+        }
+        if let ActionParams::GoalSetApprovalMode { goal_id, mode } = &req.params {
+            return goal_set_approval_mode_action(conn, req, goal_id, *mode, now)
                 .map(|r| (r, Vec::new()));
         }
         if let ActionParams::ProofOpen { artifact_id } = &req.params {
@@ -3567,6 +3579,9 @@ fn confirm_label(
         }
         ActionParams::Resume { .. } => message(MessageKey::ActionResumeLabel),
         ActionParams::BlueprintCancel {} => message(MessageKey::ActionBlueprintCancelLabel),
+        ActionParams::GoalSetApprovalMode { .. } => {
+            message(MessageKey::ActionGoalSetApprovalModeLabel)
+        }
         ActionParams::UndoLastMerge { .. } => {
             let merge_id = req.expect.merge_id.as_deref().ok_or(())?;
             let card_id: String = conn
@@ -3997,6 +4012,61 @@ fn blueprint_revise_action(
     match drive::revise_blueprint(conn, &goal_id, expect, text, now) {
         Ok(()) => Ok(done_with_goal_effect(req, goal_id)),
         Err(err) => map_session_error(req, err),
+    }
+}
+
+/// The answer of a `goal_set_approval_mode` that does nothing: a malformed request, an unknown
+/// goal, or one that is over.
+fn approval_mode_rejection(
+    conn: &Connection,
+    req: &ActionRequest,
+    goal_id: &str,
+) -> Result<Option<ActionResponse>, ()> {
+    if parse_canonical_id(goal_id, Some(Kind::Goal)).is_err()
+        || req.item_id.is_some()
+        || req.expect.item_version.is_some()
+        || req.expect.merge_id.is_some()
+        || req
+            .target
+            .as_ref()
+            .is_some_and(|t| t.kind != Kind::Goal || t.id != goal_id)
+    {
+        return Ok(Some(bad_request_response(req)));
+    }
+    if orch_store::user_version(conn).map_err(drop)? < 4 {
+        return Ok(Some(refused(req)));
+    }
+    let Some(meta) = orch_store::v4::get_goal_v4_meta(conn, goal_id).map_err(drop)? else {
+        return Ok(Some(not_found_response(req)));
+    };
+    let over = matches!(
+        meta.phase.as_str(),
+        "cancelled" | "done" | "landed" | "seed_only"
+    );
+    Ok(over.then(|| {
+        crate::control::rejected(
+            req.request_id.clone(),
+            ErrorCode::Conflict.as_str(),
+            MessageKey::ErrorConflict,
+        )
+    }))
+}
+
+/// `goal_set_approval_mode` (§24.3): who approves the steps of this goal from here on.
+fn goal_set_approval_mode_action(
+    conn: &mut Connection,
+    req: &ActionRequest,
+    goal_id: &str,
+    mode: ApprovalMode,
+    now: f64,
+) -> Result<ActionResponse, ()> {
+    if let Some(rejection) = approval_mode_rejection(conn, req, goal_id)? {
+        return Ok(rejection);
+    }
+    match set_approval_mode(conn, goal_id, req.expect.blueprint.as_ref(), mode, now) {
+        Ok(true) => Ok(done_with_goal_effect(req, goal_id.to_owned())),
+        Ok(false) => Ok(crate::control::stale(req.request_id.clone())),
+        Err(err) => map_blueprint_error(req, err),
     }
 }
 

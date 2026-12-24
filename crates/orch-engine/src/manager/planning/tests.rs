@@ -1506,6 +1506,100 @@ fn an_attached_trace_makes_a_bug_fix_and_stays_the_reason() -> Test {
 }
 
 #[test]
+fn the_countdown_follows_the_mode_a_person_changes_the_goal_to() -> Test {
+    let script = Script::default();
+    let mut room = designed(&script, &design("Notes"))?;
+    let set = |room: &mut Room, mode: ApprovalMode| -> Test {
+        let board = Board::new();
+        let goal = room.goal.clone();
+        let mut act = |id: &str, params: ActionParams| {
+            let req = ActionRequest {
+                request_id: id.into(),
+                action: params.action(),
+                item_id: None,
+                target: None,
+                params,
+                expect: Expect {
+                    snapshot_seq: None,
+                    item_version: None,
+                    blueprint: None,
+                    merge_id: None,
+                },
+            };
+            let (facts, now) = (EngineFacts::new("run", 1.0), room.clock.now());
+            board.answer(&mut room.db, &facts, &req, 0, now).unwrap()
+        };
+        let asked = act(
+            "a",
+            ActionParams::GoalSetApprovalMode {
+                goal_id: goal,
+                mode,
+            },
+        );
+        let challenge = asked.challenge.ok_or("no question")?;
+        assert_eq!(
+            challenge.op_label.key,
+            MessageKey::ActionGoalSetApprovalModeLabel
+        );
+        let challenge_id = challenge.challenge_id;
+        let done = act("b", ActionParams::Confirm { challenge_id });
+        assert_eq!(done.status, ActionStatus::Done);
+        Ok(())
+    };
+    let first = room.goal().blueprint.ok_or("no design")?;
+
+    // Auto: the design is a new version that lands by itself, and it is confirmed in time.
+    set(&mut room, ApprovalMode::Auto)?;
+    let auto = room.goal().blueprint.ok_or("no design")?;
+    assert_eq!((auto.version, auto.approval_mode), (2, ApprovalMode::Auto));
+    assert!(auto.contracts.work.landing.auto_apply && auto.hash != first.hash);
+    run_until_settled(&room, &script);
+    assert_eq!(room.goal().session.countdown_deadline, Some(30.0));
+
+    // Back again: nothing goes on without the person.
+    set(&mut room, ApprovalMode::ReviewImportant)?;
+    room.clock.0.set(40.0);
+    run_until_settled(&room, &script);
+    let goal = room.goal();
+    assert_eq!(goal.session.phase, GoalPhase::Blueprint);
+    assert_eq!(goal.session.countdown_deadline, None);
+    assert!(
+        !goal
+            .blueprint
+            .ok_or("no design")?
+            .contracts
+            .work
+            .landing
+            .auto_apply
+    );
+
+    // On screen 3 nobody watched the plan, so it had no countdown.
+    room.confirm();
+    script.say(&cards());
+    run_until_settled(&room, &script);
+    assert_eq!(room.phase(), GoalPhase::Launching);
+    assert_eq!(room.goal().session.countdown_deadline, None);
+    let confirmed = room.goal().blueprint.map(|b| b.version);
+    set(&mut room, ApprovalMode::Auto)?;
+    assert_eq!(room.goal().session.countdown_deadline, Some(60.0));
+    assert_eq!(room.goal().blueprint.map(|b| b.version), confirmed);
+    room.clock.0.set(60.0);
+    // The launch, and then the cards need a real pytest, which this interpreter is not.
+    let mut measure = || None;
+    let _ = open(&room, &mut measure, &script).step(&mut Nothing::default());
+    assert_eq!(room.phase(), GoalPhase::Running);
+
+    room.db
+        .execute("UPDATE goals SET phase = 'landed' WHERE id = 'G2'", [])?;
+    let late = ActionParams::GoalSetApprovalMode {
+        goal_id: room.goal.clone(),
+        mode: ApprovalMode::Auto,
+    };
+    assert_eq!(room.send(None, late).status, ActionStatus::Rejected);
+    Ok(())
+}
+
+#[test]
 fn a_person_sets_where_the_goal_lands_and_what_stays_theirs() -> Test {
     let script = Script::default();
     let mut room = designed(&script, &design("Notes"))?;
