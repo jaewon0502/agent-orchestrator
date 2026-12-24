@@ -10,7 +10,7 @@ mod tests;
 use std::cell::Cell;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -118,6 +118,12 @@ struct Reservation {
     seat: Seat,
     remaining: std::ops::RangeInclusive<u8>,
     busy: bool,
+}
+
+/// Where macOS keeps the login of `account`, unless Claude keeps it in a file.
+fn keychains(account: &Path) -> Option<PathBuf> {
+    let dir = account.join("Library/Keychains");
+    (dir.is_dir() && !account.join(".claude/.credentials.json").exists()).then_some(dir)
 }
 
 // Match the manager's protected roots, including a non-default configuration
@@ -514,12 +520,8 @@ impl<A: WorkerAdapter> Session<A> {
         spec.stream_input = true;
         spec.write_deny = req.write_deny.to_vec();
         spec.json_schema = Some(schema.map_or_else(|| events::schema(role), str::to_owned));
-        let version = self
-            .exe
-            .parent()
-            .and_then(Path::file_name)
-            .and_then(|v| v.to_str())
-            .ok_or(Drift)?;
+        let version =
+            pinned::version_at(&self.paths, self.adapter.harness(), &self.exe).ok_or(Drift)?;
         spec.allowed_cli_versions.insert(version.into());
         for (key, path) in [
             ("HOME", &self.account),
@@ -532,6 +534,22 @@ impl<A: WorkerAdapter> Session<A> {
         for key in ["LANG", "LC_ALL", "LC_CTYPE", "PATH"] {
             if let Ok(value) = std::env::var(key) {
                 spec.source_env.insert(key.into(), value);
+            }
+        }
+        if seat.is_none()
+            && let Some(keychains) = keychains(&self.account)
+        {
+            // The CLI looks for the login's keychain under HOME.
+            let library = spec.home.join("Library");
+            fs::create_dir(&library)
+                .and_then(|()| symlink(&keychains, library.join("Keychains")))
+                .map_err(|_| Transient)?;
+            spec.source_env.insert(
+                "ORCH_LOGIN_KEYCHAINS".into(),
+                keychains.to_str().ok_or(Drift)?.into(),
+            );
+            if let Ok(user) = std::env::var("USER") {
+                spec.source_env.insert("USER".into(), user);
             }
         }
         let launch = self.adapter.build_launch(&spec).map_err(|_| Drift)?;

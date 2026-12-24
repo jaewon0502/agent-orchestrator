@@ -46,8 +46,19 @@ fn probe(mode: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// `<root>/cli/<harness>` of this copy, however deep an app bundle puts the executable, and
+/// the version it is pinned as.
+fn pinned(exe: &Path) -> (&Path, &str) {
+    let under_cli = |at: &&Path| at.parent().is_some_and(|p| p.ends_with("cli"));
+    let cli = exe.ancestors().find(under_cli).unwrap();
+    let version = exe.strip_prefix(cli).unwrap().iter().next().unwrap();
+    (cli, version.to_str().unwrap())
+}
+
 fn init(claude: bool, judge: bool, bad: bool) -> io::Result<()> {
     let cwd = env::current_dir()?;
+    let exe = env::current_exe()?;
+    let (_, version) = pinned(&exe);
     if claude {
         let source = if bad { "unexpected" } else { "none" };
         let tools = if judge {
@@ -56,7 +67,7 @@ fn init(claude: bool, judge: bool, bad: bool) -> io::Result<()> {
             r#""Bash","Read","Write","Edit","Glob","Grep""#
         };
         println!(
-            r#"{{"type":"system","subtype":"init","cwd":{cwd:?},"model":"test-model","claude_code_version":"2.1.337","permissionMode":"default","tools":[{tools},"StructuredOutput"],"apiKeySource":"{source}","mcp_servers":[]}}"#
+            r#"{{"type":"system","subtype":"init","cwd":{cwd:?},"model":"test-model","claude_code_version":"{version}","permissionMode":"default","tools":[{tools},"StructuredOutput"],"apiKeySource":"{source}","mcp_servers":[]}}"#
         );
     } else {
         let mode = if bad {
@@ -159,8 +170,8 @@ fn review(claude: bool, prompt: &str) -> io::Result<&'static str> {
 
 fn main() -> io::Result<()> {
     let exe = env::current_exe()?;
-    let root = exe.ancestors().nth(4).unwrap();
-    let cli = exe.ancestors().nth(2).unwrap();
+    let (cli, _) = pinned(&exe);
+    let root = cli.ancestors().nth(2).unwrap();
     let claude = cli == root.join("cli/claude");
     let home = PathBuf::from(env::var_os("HOME").unwrap());
     let mode = root.join("fixture-mode");
@@ -176,10 +187,16 @@ fn main() -> io::Result<()> {
     }
     let args: Vec<_> = env::args().skip(1).collect();
     if claude {
-        assert!(
-            env::var_os("CLAUDE_CONFIG_DIR")
-                .is_some_and(|s| Path::new(&s) == root.join("account/.claude"))
-        );
+        let config = env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from);
+        let keychains = root.join("account/Library/Keychains");
+        if keychains.is_dir() {
+            assert!(config.is_none());
+            let found = fs::canonicalize(home.join("Library/Keychains"))?;
+            assert!(found == fs::canonicalize(keychains)?);
+        } else {
+            assert!(config == Some(root.join("account/.claude")));
+            assert!(!home.join("Library").exists());
+        }
         assert!(home.starts_with(root) && !home.starts_with(root.join("account")));
         assert!(env::var("DISABLE_AUTOUPDATER").as_deref() == Ok("1"));
     } else {

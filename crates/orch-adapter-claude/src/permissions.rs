@@ -187,7 +187,7 @@ fn denied_state(deny: &mut Vec<String>, root: &Path, workdir: &Path) -> Result<(
 pub(super) fn settings(
     role: Role,
     workdir: &Path,
-    state: &Path,
+    private: &[PathBuf],
     login: &Path,
     control: &[PathBuf],
     roots: &[PathBuf],
@@ -200,7 +200,7 @@ pub(super) fn settings(
         "Edit(**/.git/**)".to_owned(),
     ];
     let resolved = paths::realpath(workdir);
-    for path in paths::home_secret_paths(login, &[], &[state.to_owned()]) {
+    for path in paths::home_secret_paths(login, &[], private) {
         if !workdir.starts_with(&path) && !resolved.starts_with(&path) {
             denied_reads(&mut deny, &path, &[String::new()])?;
         }

@@ -28,10 +28,15 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 
-fn install(paths: &StatePaths, harness: &str, version: &str) -> PathBuf {
+/// `inside` is the folder of the executable below its version, as in an app bundle.
+fn install(paths: &StatePaths, harness: &str, version: &str, inside: &str) -> PathBuf {
     let cli = private_dir(paths.root.join("cli"));
     let directory = private_dir(cli.join(harness));
-    let bin = private_dir(directory.join(version));
+    let bin = inside
+        .split_terminator('/')
+        .fold(private_dir(directory.join(version)), |at, part| {
+            private_dir(at.join(part))
+        });
     let exe = compile_fake(&bin, "tests/coupling/subscription_fixture.rs");
     fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
     let stat = exe.metadata().unwrap();
@@ -50,7 +55,7 @@ fn install(paths: &StatePaths, harness: &str, version: &str) -> PathBuf {
     let output = String::from_utf8(result.stdout).unwrap();
     let hash = output.split_whitespace().next().unwrap();
     let state = format!(
-        r#"{{"v":1,"harness":"{harness}","current":"{version}","versions":{{"{version}":{{"mode":"copy","exe":{exe:?},"size":{},"mtime_ns":{modified},"sha256":"sha256:{hash}"}}}}}}"#,
+        r#"{{"v":1,"harness":"{harness}","current":"{version}","versions":{{"{version}":{{"how":"auto_free_check","promoted_at":"2026-12-24T00:00:00Z","mode":"copy","exe":{exe:?},"size":{},"mtime_ns":{modified},"sha256":"sha256:{hash}"}}}}}}"#,
         stat.len()
     );
     let pin = directory.join("state.json");
@@ -163,20 +168,24 @@ fn google_admission(paths: &StatePaths, offering: &Offering) {
     assert!(!paths.root.join("observed").exists());
 }
 
-fn exercise(harness: &str) {
+fn exercise(harness: &str, version: &str, inside: &str, keychain: bool) {
     let id = RandomState::new().hash_one(());
     let root = Scratch(private_dir(
         std::env::temp_dir().join(format!("orch-turn-{id:016x}")),
     ));
     let paths = StatePaths::new(private_dir(root.0.join("state")));
-    private_dir(private_dir(paths.root.join("account")).join(".claude"));
+    let account = private_dir(paths.root.join("account"));
+    private_dir(account.join(".claude"));
+    if keychain {
+        private_dir(private_dir(account.join("Library")).join("Keychains"));
+    }
     let mode = paths.root.join("fixture-mode");
     fs::write(&mode, "ready").unwrap();
     let claude = harness == "claude";
-    let (version, route, vendor) = if claude {
-        ("2.1.337", "claude_plan", "anthropic")
+    let (route, vendor) = if claude {
+        ("claude_plan", "anthropic")
     } else {
-        ("1.5.25", "google_plan", "google")
+        ("google_plan", "google")
     };
     let offering = Offering {
         id: Offering::make_id(harness, route, "writer", Some("high")),
@@ -195,7 +204,7 @@ fn exercise(harness: &str) {
     };
     let reserve = || bindings.bind(&paths, "C1", &offering);
     assert!(matches!(reserve(), Err(Transient)));
-    let exe = install(&paths, harness, version);
+    let exe = install(&paths, harness, version, inside);
     let mut other = offering.clone();
     other.limit_owner = "other:subscription".into();
     assert!(matches!(
@@ -524,12 +533,25 @@ fn exercise(harness: &str) {
 
 #[test]
 fn claude_managed_worker_and_blind_review() {
-    exercise("claude");
+    exercise("claude", "2.1.337", "", false);
+}
+
+/// macOS keeps the login in the keychain and not in a file of the config directory.
+#[test]
+fn claude_with_its_login_in_the_keychain_works_and_reviews() {
+    exercise("claude", "2.1.337", "", true);
+}
+
+/// A version above the tested ones is taken by its pin alone, so the turn must read the pin's
+/// version and not the folder the executable is in.
+#[test]
+fn a_newer_claude_in_an_app_bundle_works_and_reviews() {
+    exercise("claude", "2.1.353", "claude.app/Contents/MacOS", false);
 }
 
 #[test]
 fn gemini_managed_worker_and_blind_review() {
-    exercise("agy");
+    exercise("agy", "1.5.25", "", false);
 }
 
 #[test]
@@ -546,7 +568,7 @@ fn live_redaction_allows_example_tokens_and_blocks_registered_secrets() {
     let account = private_dir(paths.root.join("account"));
     private_dir(account.join(".claude"));
     fs::write(paths.root.join("fixture-mode"), "ready").unwrap();
-    install(&paths, "claude", "2.1.337");
+    install(&paths, "claude", "2.1.337", "");
     let workdir = private_dir(paths.root.join("work"));
     let offering = Offering {
         id: "claude.claude_plan.default.high".into(),
@@ -655,7 +677,7 @@ fn agy_post_tool_timeout_with_sigint_login_prompt_reports_login_required() {
     let account = private_dir(paths.root.join("account"));
     private_dir(private_dir(paths.root.join("agy-homes")).join("1"));
     fs::write(paths.root.join("fixture-mode"), "ready").unwrap();
-    install(&paths, "agy", "1.5.25");
+    install(&paths, "agy", "1.5.25", "");
     let workdir = private_dir(paths.root.join("work"));
     let offering = Offering {
         id: "agy.google_plan.default.high".into(),
