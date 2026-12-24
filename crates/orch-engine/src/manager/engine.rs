@@ -518,8 +518,19 @@ impl<'a> Engine<'a> {
             );
             let facts = json!({ "blocker": rules::DEPENDENCY_CANCELLED, "card": gone });
             let now = self.now();
+            let queued = work::list_queued_merges(self.conn, self.repo)?;
             write(self.conn, |tx| {
-                holds::hold(tx, c, HoldKind::Blocked, &why, None, Some(&facts), now)
+                holds::hold(tx, c, HoldKind::Blocked, &why, None, Some(&facts), now)?;
+                // The queue is asked about one card at a time and would keep this row.
+                for row in queued.iter().filter(|m| m.card_id == c.id) {
+                    let left = work::MergeMove {
+                        status: "failed",
+                        reason: Some(rules::DEPENDENCY_CANCELLED),
+                        ..work::MergeMove::default()
+                    };
+                    work::set_merge_status(tx, &row.id, &left, now)?;
+                }
+                Ok(())
             })?;
             held = true;
         }

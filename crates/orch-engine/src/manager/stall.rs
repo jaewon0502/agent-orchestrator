@@ -30,6 +30,12 @@ pub fn card_block_key(card: &str) -> String {
     format!("card:{card}:dispatch_block")
 }
 
+/// The `kv` key under which the manager keeps that the repository's merge queue is stopped.
+#[must_use]
+pub fn merge_block_key(repo: &str) -> String {
+    format!("repo:{repo}:merge_block")
+}
+
 /// The reason a card is where it is.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Stall {
@@ -37,6 +43,9 @@ pub enum Stall {
     Running,
     /// A person decides; the card's hold keeps the reason.
     Held(HoldKind),
+    /// Held for a person because this card, which it waited for, was skipped. No worker
+    /// reported anything.
+    DependencySkipped(String),
     /// A full stop or a stop of this card.
     Stopped,
     /// The person paused the queue.
@@ -61,8 +70,9 @@ pub enum Stall {
     MergeQueueFull,
     /// It asked for a package and waits for the environment.
     WaitingEnv,
-    /// The manager could not start it: `environment_check_failed`, `baseline_unusable`,
-    /// `worker_unavailable` or `admission` (memory or disk).
+    /// What the manager noted: `environment_check_failed`, `baseline_unusable`,
+    /// `worker_unavailable` or `admission` (memory or disk) keep it from starting or
+    /// judging, and `merge_queue_stopped` keeps it from merging until main can be updated.
     Dispatch(String),
     /// Its stored definition cannot be read.
     Unreadable,
@@ -89,6 +99,7 @@ impl Stall {
                 };
                 format!("{class}:held_{}", enum_text(kind))
             }
+            Self::DependencySkipped(id) => format!("card:dependency_skipped {id}"),
             Self::Stopped => "person:stopped".into(),
             Self::Paused => "person:paused".into(),
             Self::LeaseLost => "environment:lease_lost".into(),
@@ -116,8 +127,8 @@ pub struct Stalled {
     pub since: f64,
 }
 
-/// The next time a reason changes with nothing written: a card's back-off or a verifier's
-/// exclusion running out.
+/// The next time a reason changes with nothing written: a card's back-off, a verifier's
+/// exclusion or a quota block running out.
 ///
 /// # Errors
 /// A database failure.
@@ -134,7 +145,12 @@ pub fn next_retry(conn: &Connection, now: f64) -> Result<Option<f64>, StoreError
             .filter(|at| *at > now)
             .reduce(f64::min);
     }
-    Ok(next)
+    let reset: Option<f64> = conn.query_row(
+        "SELECT MIN(exhausted_until) FROM limit_state WHERE exhausted_until > ?",
+        [now],
+        |r| r.get(0),
+    )?;
+    Ok(next.into_iter().chain(reset).reduce(f64::min))
 }
 
 struct World<'a> {
@@ -218,6 +234,11 @@ impl World<'_> {
                         HoldKind::CardProblem
                     }
                 });
+                if kind == HoldKind::Blocked
+                    && let Some(gone) = self.skipped_dependency(&card.id)?
+                {
+                    return Ok(Stall::DependencySkipped(gone));
+                }
                 return Ok(Stall::Held(kind));
             }
             _ => {}
@@ -260,17 +281,21 @@ impl World<'_> {
                 }
             }
             CardState::Pinned => awaits_build(card, cards),
-            CardState::Judging => self.judging(card, &retry)?,
+            CardState::Judging => self.judging(card, cards, &retry)?,
             CardState::Queued | CardState::Merging => {
                 let goal: Vec<Card> = cards
                     .iter()
                     .filter(|c| c.goal_id == card.goal_id)
                     .cloned()
                     .collect();
-                mergeq::merge_blockers(card, &goal)
-                    .into_iter()
-                    .next()
-                    .map(Stall::Dependency)
+                // Nothing merges while main cannot be updated, whatever else it waits for.
+                match self.noted(&merge_block_key(&card.repo_id))? {
+                    Some(why) => Some(why),
+                    None => mergeq::merge_blockers(card, &goal)
+                        .into_iter()
+                        .next()
+                        .map(Stall::Dependency),
+                }
             }
             CardState::WaitingEnv => Some(Stall::WaitingEnv),
             _ => None,
@@ -280,7 +305,12 @@ impl World<'_> {
 
     /// The judge's own choice of verifier (judging.rs, `review`), asked without judging: one
     /// that is on, not set aside and not the model that built the card.
-    fn judging(&self, card: &Card, retry: &work::CardRetry) -> Result<Option<Stall>, StoreError> {
+    fn judging(
+        &self,
+        card: &Card,
+        cards: &[Card],
+        retry: &work::CardRetry,
+    ) -> Result<Option<Stall>, StoreError> {
         let Ok(config) = applied::routes(self.conn, kind_str(card.spec.kind)) else {
             return Ok(None);
         };
@@ -325,7 +355,14 @@ impl World<'_> {
         };
         let usable: Vec<_> = on.iter().copied().filter(|v| aside(v).is_none()).collect();
         if independent(&usable) {
-            return self.noted(&card_block_key(&card.id));
+            // A refusal for want of memory or disk is stale once a worker has started since:
+            // the judge then waits for that worker.
+            let working = cards
+                .iter()
+                .any(|c| c.repo_id == card.repo_id && c.state == CardState::Running);
+            return Ok(self
+                .noted(&card_block_key(&card.id))?
+                .filter(|why| !(working && *why == Stall::Dispatch("admission".into()))));
         }
         Ok(Some(
             match on.iter().filter_map(|v| aside(v)).reduce(f64::min) {
@@ -371,11 +408,22 @@ impl World<'_> {
                 return Ok(Some(Stall::MergeQueueFull));
             }
         }
-        // What stopped this card alone, else what stops every card of the repository.
-        match self.noted(&card_block_key(&card.id))? {
+        // What stops every card of the repository, else what stopped this card alone. The
+        // manager clears the first once its checks pass; a card's own note lasts until the
+        // card starts.
+        match self.noted(&dispatch_block_key(&card.repo_id))? {
             Some(why) => Ok(Some(why)),
-            None => self.noted(&dispatch_block_key(&card.repo_id)),
+            None => self.noted(&card_block_key(&card.id)),
         }
+    }
+
+    fn skipped_dependency(&self, card: &str) -> Result<Option<String>, StoreError> {
+        Ok(read::card_hold(self.conn, card)?
+            .and_then(|h| h.facts)
+            .filter(|f| {
+                f.get("blocker").and_then(|v| v.as_str()) == Some(rules::DEPENDENCY_CANCELLED)
+            })
+            .and_then(|f| f.get("card").and_then(|v| v.as_str()).map(str::to_owned)))
     }
 
     fn noted(&self, key: &str) -> Result<Option<Stall>, StoreError> {
