@@ -163,6 +163,27 @@ impl LiveJudge for Measured {
     }
 }
 
+/// The person pauses the queue while the verifier works.
+struct PausedMeanwhile(ReviewScript, orch_store::Connection);
+
+impl LiveJudge for PausedMeanwhile {
+    fn try_judge(&mut self, job: Review<'_>, summary: &str) -> Result<Verdict, WorkerFailure> {
+        let changed = orch_store::write(&mut self.1, |tx| {
+            Ok(orch_engine::control::pause(tx, 5.0).unwrap())
+        });
+        assert!(changed.unwrap());
+        self.0.try_judge(job, summary)
+    }
+
+    fn details(&self) -> (Vec<serde_json::Value>, Vec<String>) {
+        self.0.details()
+    }
+
+    fn spend(&self) -> Option<orch_engine::manager::cli::Usage> {
+        self.0.spend()
+    }
+}
+
 fn judge_runs(f: &Registered) -> Vec<(String, i64)> {
     f.conn
         .prepare("SELECT offering_id, tokens_in FROM ledger WHERE role_tag = 'verify'")
@@ -390,6 +411,34 @@ fn a_test_an_earlier_build_of_the_goal_already_satisfies_does_not_fail_the_red_c
         a_test_card_after_a_merged_build(&python, &["test_sum"], done),
         Turn::Judging
     );
+}
+
+/// A pause lets what already runs finish (§11.2), so the verdict that was paid for stays.
+#[test]
+fn a_pause_during_a_review_keeps_its_verdict_and_merges_nothing() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = Registered::new();
+    let start = f.git.rev_parse(MAIN).unwrap();
+    assert_eq!(f.dispatch().unwrap(), Turn::Checking);
+    let script = ReviewScript {
+        calls: 0,
+        verdict: Some(true),
+    };
+    let mut judge = PausedMeanwhile(script, orch_store::open(f.paths.db()).unwrap());
+    let _ = finish(&f, &python, CARD, &mut judge);
+    assert_eq!(judge.0.calls, 1);
+    assert!(
+        work::latest_verdict_for_card(&f.conn, CARD)
+            .unwrap()
+            .is_some()
+    );
+    assert_ne!(
+        read::get_card(&f.conn, CARD).unwrap().unwrap().state,
+        "judging"
+    );
+    assert_eq!(f.git.rev_parse(MAIN).unwrap(), start, "nothing merges");
 }
 
 #[test]
