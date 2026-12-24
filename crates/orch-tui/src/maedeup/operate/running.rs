@@ -379,6 +379,12 @@ fn row_params(s: &Snapshot, item: &TodoItem, spec: &ActionSpec) -> Option<P> {
                 .card_id
                 .clone(),
         },
+        (TodoKind::Unhold, ActionKind::HoldRetryGroup) => P::HoldRetryGroup {
+            card_ids: item.covers.clone()?,
+        },
+        (TodoKind::OfferingOff, ActionKind::OfferingEnable) => P::OfferingEnable {
+            offering_id: item.route_off.as_ref()?.offering_id.clone(),
+        },
         (TodoKind::PackageRequest, ActionKind::PackageDecide) => P::PackageDecide {
             request_id: item.package.as_ref()?.request_id.clone(),
             decision: value("decision")?,
@@ -398,8 +404,8 @@ pub(super) fn row_step(s: &Snapshot, row: &TodoItem, key: &str) -> Option<Step> 
     }
     let params = row_params(s, row, spec)?;
     Some(Step::Send(match params {
-        // It looks at the CLI, whatever has become of the row (§27.5).
-        P::CliRecheck { .. } => Box::new(Request::alone(params)),
+        // These are about the CLI or the route, whatever has become of the row (§27.5).
+        P::CliRecheck { .. } | P::OfferingEnable { .. } => Box::new(Request::alone(params)),
         _ => on_row(row, params),
     }))
 }

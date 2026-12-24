@@ -550,6 +550,8 @@ fn told<'a>(
         ("order", "lineage_held") => T::StallLineage,
         ("order", "merge_queue_full") => T::StallQueueFull,
         ("person" | "order", "worker_limit") => T::StallWorkerLimit,
+        ("person", "mac_off") => T::StallMacOff,
+        ("order", "undo_checks") => T::StallUndoChecks,
         ("card", "no_build") => T::StallNoBuild,
         ("card", "unreadable") => T::StallUnreadable,
         ("environment", "no_route") => T::StallNoRoute,

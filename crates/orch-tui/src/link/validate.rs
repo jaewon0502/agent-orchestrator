@@ -550,8 +550,9 @@ pub(super) fn check(
             .map(|t| (t.kind, &t.id))
             .or(subject)
             .or_else(|| session.map(|p| (Kind::Goal, &p.goal_id)));
-        // The engine takes a look at a CLI without a row only (§27.5).
-        let anywhere = matches!(r.params, P::CliRecheck { .. });
+        // The engine takes a look at a CLI without a row only (§27.5). A route is also turned on in
+        // the settings, whatever row there is about it or another one.
+        let anywhere = matches!(r.params, P::CliRecheck { .. } | P::OfferingEnable { .. });
         if r.expect.item_version.is_some()
             || !anywhere
                 && items(s).any(|i| {
@@ -705,6 +706,10 @@ pub(super) fn check(
             let (item, _) = row.ok_or(invalid)?;
             decisions::pending_package(s, item, request_id)
                 && matches!(decision.as_str(), "approve" | "reject")
+        }
+        P::HoldRetryGroup { card_ids } => {
+            let (item, _) = row.ok_or(invalid)?;
+            item.kind == TodoKind::Unhold && item.covers.as_ref() == Some(card_ids)
         }
         _ if diagnosis_card.is_some() => {
             let (item, spec) = row.ok_or(invalid)?;

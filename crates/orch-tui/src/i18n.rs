@@ -1015,6 +1015,8 @@ screen_text! {
     StallNoRoute = "run.stall.no_route",
     StallQueueFull = "run.stall.merge_queue_full",
     StallWorkerLimit = "run.stall.worker_limit",
+    StallMacOff = "run.stall.mac_off",
+    StallUndoChecks = "run.stall.undo_checks",
     StallCheck = "run.stall.environment_check_failed",
     StallBaseline = "run.stall.baseline_unusable",
     StallWorker = "run.stall.worker_unavailable",
