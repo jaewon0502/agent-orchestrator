@@ -10,9 +10,9 @@ use orch_contract::{
     ApprovalMode, ArtifactForm, Blueprint, CardKind, Check, CheckScope, CommandSpec,
     CommonContracts, DisplayText, EnvConfig, EnvPolicy, EnvVar, EstimateTier, EtaEstimate,
     FeatureArea, FeatureMapChecks, FieldOrigin, FreeDesign, FreeSection, GpuNeed, GpuPolicy,
-    JUnitCheck, JunitExpect, LandingPlan, LandingTarget, LimitPlan, LimitPreset, LimitSafety,
-    MessageKey, MessageRef, MetricScoring, Milestone, MilestonePlan, NetworkNeed, NetworkPolicy,
-    PlanCard, PlanPreview, PlaybookKind, ProofExpect, ProofKind, ProofPath, ProofStep, Question,
+    JUnitCheck, JunitExpect, LandingPlan, LandingTarget, LimitPlan, LimitSafety, MessageKey,
+    MessageRef, MetricScoring, Milestone, MilestonePlan, NetworkNeed, NetworkPolicy, PlanCard,
+    PlanPreview, PlaybookKind, ProofExpect, ProofKind, ProofPath, ProofStep, Question,
     QuestionOption, QuestionTopic, Scalar, SkeletonEntry, SkeletonKind, SmokeCliCheck, TextOrigin,
     Toolchain, VerificationSpec, Violation, WorkPlan, WorkZone,
 };
@@ -245,6 +245,7 @@ pub(super) struct Base<'a> {
     /// Where the goal lands, and every place it may.
     pub landing: LandingTarget,
     pub available: Vec<LandingTarget>,
+    pub limits: LimitPlan,
     pub now: f64,
 }
 
@@ -383,12 +384,7 @@ fn assemble(
                     auto_apply: lands_alone(base.approval_mode == ApprovalMode::Auto, base.landing),
                     available: base.available.clone(),
                 },
-                limits: LimitPlan {
-                    preset: LimitPreset::Reserve20,
-                    human_reserve_pct: 20,
-                    allow_api_fallback: false,
-                    time_box_min: None,
-                },
+                limits: base.limits.clone(),
             },
         },
         skeleton,

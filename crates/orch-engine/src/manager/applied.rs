@@ -194,8 +194,8 @@ fn applied(conn: &Connection, role: &str, recent: &Recent) -> Option<Config> {
         return None;
     }
     Some(Config {
-        workers: config.role(role).to_vec(),
-        verifiers: config.role("verify").to_vec(),
+        workers: config.selectable(role).cloned().collect(),
+        verifiers: config.selectable("verify").cloned().collect(),
         all: active.into_values().collect(),
         mode: match config.policy.memory.mode {
             MemoryMode::Max => Mode::Max,
@@ -293,6 +293,26 @@ mod tests {
             );
             assert_eq!(routes(&db, "test").ok().map(|c| c.mode), want, "{mode}");
         }
+    }
+
+    #[test]
+    fn a_pinned_role_runs_the_pinned_model_only() {
+        let db = fixture();
+        let (agy, critic) = {
+            snapshot(&db, &routes_toml(), "", "");
+            let free = routes(&db, "test").unwrap();
+            assert_eq!((free.workers.len(), free.verifiers.len()), (2, 2));
+            (free.workers[1].clone(), free.verifiers[1].clone())
+        };
+        let pins = format!(
+            "[parser.pins]\ntest = '{}'\nverify = '{}'\n",
+            agy.id, critic.id
+        );
+        snapshot(&db, &routes_toml(), "", &pins);
+        let pinned = routes(&db, "test").unwrap();
+        assert_eq!(pinned.workers, [agy]);
+        assert_eq!(pinned.verifiers, std::slice::from_ref(&critic));
+        assert_eq!(routes(&db, "build").unwrap().workers, [critic]);
     }
 
     #[test]

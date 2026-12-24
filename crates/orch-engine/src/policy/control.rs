@@ -64,6 +64,15 @@ impl ControlConfig {
             .map_or(&[], |(_, items)| items.as_slice())
     }
 
+    /// The offerings that may run for a role: only the pinned one where `[parser.pins]` names
+    /// it (§23.3).
+    pub fn selectable(&self, role: &str) -> impl Iterator<Item = &Offering> {
+        let pin = self.policy.parser.pins.get(role);
+        self.role(role)
+            .iter()
+            .filter(move |o| pin.is_none_or(|id| o.id == *id))
+    }
+
     /// Every distinct offering, the first of each id, in `routes.toml` order: the routing
     /// roles, then the commander roles.
     #[must_use]

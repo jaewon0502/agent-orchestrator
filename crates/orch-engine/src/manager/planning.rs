@@ -21,8 +21,8 @@ use std::time::{Duration, Instant};
 
 use orch_contract::{
     ActionKind, ApprovalMode, Blueprint, BlueprintRef, FolderInfo, GoalPhase, LandingTarget,
-    LimitSafety, MessageKey, MessageRef, Phase0Session, PlanPreview, PrepareProgress, PrepareStep,
-    ProofBundle, Scalar, StepStatus, Violation,
+    LimitPlan, LimitPreset, LimitSafety, MessageKey, MessageRef, Phase0Session, PlanPreview,
+    PrepareProgress, PrepareStep, ProofBundle, Scalar, StepStatus, Violation,
 };
 use orch_store::write::kv_set;
 use orch_store::{Connection, read, v4, work};
@@ -40,8 +40,8 @@ use crate::gitops::Canonical;
 use crate::intake::Note;
 use crate::model::{CardKind, CardSpec};
 use crate::phase0::blueprint::{
-    BlueprintError, ConfirmBlueprintOutcome, confirm_blueprint, load_blueprint, save_blueprint,
-    validate_blueprint,
+    BlueprintError, ConfirmBlueprintOutcome, LIMIT_PRESETS, confirm_blueprint, load_blueprint,
+    save_blueprint, validate_blueprint,
 };
 use crate::phase0::drive::{self, COUNTDOWN_S, DRAFT_TRIES, Drive, RouteGap, RouteWait, Step};
 use crate::phase0::folder::FolderGuard;
@@ -955,6 +955,7 @@ fn take_blueprint(
         python: cx.python,
         landing,
         available,
+        limits: limit_choice(conn),
         now,
     };
     let state = drive::load(conn, &s.goal_id, Step::Blueprint)?;
@@ -1012,6 +1013,28 @@ fn landing_choice(conn: &Connection) -> (LandingTarget, Vec<LandingTarget>) {
         LandingTarget::Branch
     };
     (landing, available)
+}
+
+/// How much of the limits a new design leaves to the person by the settings (§23.3 `[quota]`,
+/// `[credits]`): the exact share, under the preset it reaches.
+fn limit_choice(conn: &Connection) -> LimitPlan {
+    let (human_reserve_pct, allow_api_fallback) =
+        applied::control_of(conn).map_or((20, false), |c| {
+            let policy = &c.policy;
+            (
+                policy.quota.human_reserve_pct,
+                policy.credits.allow_api_fallback,
+            )
+        });
+    let preset = LIMIT_PRESETS
+        .iter()
+        .find(|(_, least)| human_reserve_pct >= *least);
+    LimitPlan {
+        preset: preset.map_or(LimitPreset::Reserve0, |(preset, _)| *preset),
+        human_reserve_pct,
+        allow_api_fallback,
+        time_box_min: None,
+    }
 }
 
 /// What the person set on screen 1 with a key of its own is no draft's to change.
@@ -1532,6 +1555,7 @@ pub(crate) fn replace_design(
         python: Path::new(python.ok_or(Error::Invalid("the design has no check"))?),
         landing: last.contracts.work.landing.target,
         available: last.contracts.work.landing.available.clone(),
+        limits: last.contracts.work.limits.clone(),
         now,
     };
     let mut next = match draft::edited(toml, markdown, &base) {

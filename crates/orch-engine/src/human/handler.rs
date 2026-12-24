@@ -347,30 +347,17 @@ impl LiveSettings {
     }
 }
 
-/// The offerings that can actually run for `role`, accounting for `[parser.pins]`.
-/// When `role` is pinned, only the matching offering is selectable.
-fn effective_role_offerings<'a>(
-    config: &'a ControlConfig,
-    role: &str,
-) -> Vec<&'a crate::router::Offering> {
-    let all = config.role(role);
-    match config.policy.parser.pins.get(role) {
-        Some(pin_id) => all.iter().filter(|o| o.id == *pin_id).collect(),
-        None => all.iter().collect(),
-    }
-}
-
 /// The least best-case judge diversity over every judged worker offering (§8.4, §23.1),
 /// respecting `[parser.pins]` on both judged worker roles and `verify`.
 pub(crate) fn judge_diversity(config: &ControlConfig) -> JudgeDiversity {
-    let verifiers = effective_role_offerings(config, "verify");
+    let verifiers: Vec<_> = config.selectable("verify").collect();
     if verifiers.is_empty() {
         return JudgeDiversity::None;
     }
     let mut best: Option<Diversity> = None;
     for role in JUDGED_ROLES {
         let configured = config.role(role);
-        let workers = effective_role_offerings(config, role);
+        let workers: Vec<_> = config.selectable(role).collect();
         if !configured.is_empty() && workers.is_empty() {
             return JudgeDiversity::None;
         }

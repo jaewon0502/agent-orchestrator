@@ -1279,6 +1279,7 @@ fn a_draft_becomes_a_design_and_cards_the_engine_accepts() -> Test {
         python: Path::new("/opt/python"),
         landing: LandingTarget::Branch,
         available: vec![LandingTarget::Branch],
+        limits: super::limit_choice(&Connection::open_in_memory()?),
         now: 1.0,
     };
     let bp = draft::blueprint(&design("Notes"), &base).map_err(|e| e.0)?;
@@ -1672,6 +1673,24 @@ fn apply_settings(db: &mut Connection, policy: &str) -> Test {
 }
 
 #[test]
+fn a_new_goal_leaves_the_person_the_share_the_settings_say() -> Test {
+    for (pct, preset) in [
+        (30, LimitPreset::Reserve20),
+        (20, LimitPreset::Reserve20),
+        (15, LimitPreset::Reserve10),
+        (5, LimitPreset::Reserve0),
+    ] {
+        let mut room = Room::new(ApprovalMode::ReviewImportant)?;
+        let policy = format!("[quota]\nhuman_reserve_pct = {pct}\n");
+        apply_settings(&mut room.db, &policy)?;
+        let limits = super::limit_choice(&room.db);
+        assert_eq!((limits.preset, limits.human_reserve_pct), (preset, pct));
+        assert!(!limits.allow_api_fallback);
+    }
+    Ok(())
+}
+
+#[test]
 fn a_new_goal_lands_where_the_settings_say() -> Test {
     // A draft PR cannot be made yet, so a policy file that asks for one gives a branch.
     for (wanted, lands) in [
@@ -1680,11 +1699,13 @@ fn a_new_goal_lands_where_the_settings_say() -> Test {
         ("branch", "branch"),
     ] {
         let mut room = Room::new(ApprovalMode::ReviewImportant)?;
-        apply_settings(&mut room.db, &format!("[landing]\ndefault = '{wanted}'\n"))?;
+        let policy = format!("[landing]\ndefault = '{wanted}'\n[quota]\nhuman_reserve_pct = 15\n");
+        apply_settings(&mut room.db, &policy)?;
         let script = Script::new(&[NO_QUESTIONS, &design("Notes")]);
         run_until_settled(&room, &script);
         let landing = room.goal().blueprint.ok_or("no design")?.contracts.work;
         assert_eq!(landing.landing.target.as_str(), lands, "{wanted}");
+        assert_eq!(landing.limits.human_reserve_pct, 15);
         let stored: String = room.db.query_row(
             "SELECT landing_target FROM goals WHERE id = ?1",
             [&room.goal],
