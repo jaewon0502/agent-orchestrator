@@ -235,7 +235,7 @@ fn key_bar(ui: &Maedeup, a: Rect, b: &mut Buffer, pages: Option<&str>) {
     let mut others = Vec::new();
     others.extend(pages.map(|pages| (pages, WHITE, 1)));
     // The search for a command leads to every other key, and `t` also stands in the row above.
-    let quick = ui.quick_keys.iter().rev().zip([3, 5, 6, 7]).rev();
+    let quick = ui.quick_keys.iter().rev().zip([3, 5, 6, 7, 8]).rev();
     others.extend(quick.map(|(key, turn)| (*key, TEXT, turn)));
     others.push((T::KeySettings.text(l), WHITE, 2));
     others.push((T::KeyBlockers.text(l), TEXT, 4));
