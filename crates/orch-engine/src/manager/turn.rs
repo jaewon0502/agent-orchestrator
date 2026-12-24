@@ -99,6 +99,8 @@ struct Session<A> {
     paths: StatePaths,
     config: PathBuf,
     exe: PathBuf,
+    /// Keeps the copy `exe` in its place.
+    _copy: fs::File,
     identity: (u64, u64),
     account: PathBuf,
     offering: Offering,
@@ -214,6 +216,7 @@ impl<A: WorkerAdapter, G> Subscription<A, G> {
             paths: paths.clone(),
             config: config_root(account)?,
             identity: file_id(&exe)?,
+            _copy: pinned::hold(&exe)?,
             exe,
             account: account.to_owned(),
             offering: o.clone(),

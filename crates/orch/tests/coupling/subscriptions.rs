@@ -12,6 +12,7 @@ use orch::workers::group::Group;
 use orch::workers::{BindingResult, Bindings, Bound, agy_with, claude_with};
 use orch_engine::gitops::{CollectOpts, WIP_PREFIX};
 use orch_engine::manager::cli::{Adapter, CliWorker, Failure, Request, Response, Usage, Workspace};
+use orch_engine::manager::pinned;
 use orch_engine::manager::ports::{
     LiveJudge, Review, Verdict, Work, WorkResult, Worker, WorkerFailure,
 };
@@ -626,6 +627,10 @@ fn live_redaction_allows_example_tokens_and_blocks_registered_secrets() {
         )
         .unwrap()
         .unwrap();
+        // The copy it runs stays, also when another version is taken meanwhile (§4.7).
+        let copy = pinned::resolve(&paths, &ClaudeAdapter).unwrap();
+        let removal = fs::File::open(copy).unwrap().try_lock();
+        assert!(matches!(removal, Err(fs::TryLockError::WouldBlock)));
         if let Some(redactor) = live {
             sub = sub.with_redactor(redactor);
         }

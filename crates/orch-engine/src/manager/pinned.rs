@@ -111,6 +111,19 @@ pub fn resolve(paths: &StatePaths, adapter: &impl WorkerAdapter) -> Result<PathB
     current(paths, cap.harness, cap.tested_versions)
 }
 
+/// Keep the copy `exe` from being removed as long as the result lives: a run keeps the version
+/// it was started with to its end (§4.7).
+///
+/// # Errors
+/// [`Transient`] when the copy is gone: another version was taken meanwhile.
+pub fn hold(exe: &Path) -> Result<File, WorkerFailure> {
+    let copy = File::open(exe).map_err(|_| Transient)?;
+    copy.lock_shared().map_err(|_| Transient)?;
+    // It may have been removed while this waited for the lock.
+    exe.symlink_metadata().map_err(|_| Transient)?;
+    Ok(copy)
+}
+
 fn current(paths: &StatePaths, harness: &str, tested: &str) -> Result<PathBuf, WorkerFailure> {
     let dir = folder(paths, harness)?;
     let state = open_at(Some(&dir), "state.json", false)?;

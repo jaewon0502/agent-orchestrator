@@ -3,6 +3,7 @@
 //! that is on keeps the copy it was started with. [`follow`] runs CLIs and copies them, so it
 //! belongs beside the manager's steps; the rest only edits the pin state.
 
+use std::fs::{File, TryLockError};
 use std::time::SystemTime;
 
 use orch_harness::Capability;
@@ -60,6 +61,8 @@ pub fn follow(paths: &StatePaths, cap: &Capability, found: Option<&Path>) -> Fol
     let (harness, tested) = (cap.harness, cap.tested_versions);
     let dir = paths.root.join("cli").join(harness);
     remove_stale(&dir);
+    // One that cannot be removed now is tried again at the next look.
+    let _ = remove_left(&dir, harness);
     if current(paths, harness, tested).is_ok() {
         let judged = found.map(|found| judge(paths, cap, found));
         return judged.and_then(Result::ok).unwrap_or(Followed::Nothing);
@@ -157,8 +160,9 @@ fn judge(paths: &StatePaths, cap: &Capability, found: &Path) -> Result<Followed,
     })
 }
 
-/// Drop every copy but the one in use and the one to go back to. What is known of a version
-/// that was turned away stays.
+/// Drop every copy but the one in use and the one to go back to. One that a run still has
+/// ([`super::hold`]) goes at a later look ([`remove_left`]). What is known of a version that was
+/// turned away stays.
 fn prune(dir: &Path, state: &mut Value) {
     let stay = [state["current"].clone(), state["previous"].clone()];
     let Some(versions) = state["versions"].as_object_mut() else {
@@ -169,10 +173,35 @@ fn prune(dir: &Path, state: &mut Value) {
             return true;
         }
         if version::parse_version(v).is_some_and(|parsed| version::version_text(parsed) == *v) {
+            let copy = entry["exe"].as_str().and_then(|exe| File::open(exe).ok());
+            let runs = copy.as_ref().map(File::try_lock);
+            if matches!(runs, Some(Err(TryLockError::WouldBlock))) {
+                return true;
+            }
             let _ = std::fs::remove_dir_all(dir.join(v));
         }
         !entry["rejected"].is_null()
     });
+}
+
+/// Remove the copies that a run still had when their version was left.
+fn remove_left(dir: &Path, harness: &str) -> Result<(), NoPin> {
+    let left = |state: &Value| {
+        let stay = [state["current"].as_str(), state["previous"].as_str()];
+        let mut known = state["versions"].as_object().into_iter().flatten();
+        stay[0].is_some()
+            && known.any(|(v, _)| !stay.contains(&Some(v.as_str())) && dir.join(v).exists())
+    };
+    if !left(&read_state(dir, harness)?) {
+        return Ok(());
+    }
+    let _lock = locked(dir)?;
+    let mut state = read_state(dir, harness)?;
+    if left(&state) {
+        prune(dir, &mut state);
+        save_state(dir, &state)?;
+    }
+    Ok(())
 }
 
 fn remove_stale(dir: &Path) {
@@ -496,6 +525,30 @@ pub(crate) mod tests {
             follow(&place.paths, &tested, Some(&place.found)),
             now(Some("1.2.0"), "1.4.0")
         );
+    }
+
+    /// §4.7: a run keeps its copy to its end, also when that version is turned away meanwhile.
+    #[test]
+    fn a_copy_that_a_run_still_has_goes_at_a_later_look() {
+        let place = Place::followed();
+        let left = place.in_use().unwrap();
+        let run = super::super::hold(&left).unwrap();
+        assert_eq!(place.drift("1.4.0", "C1", true), back("1.2.0"));
+        assert!(left.exists());
+        assert!(matches!(place.follow(), Followed::Refused { .. }));
+        assert!(left.exists());
+        drop(run);
+        // A process another test starts right now can have it open a moment longer.
+        for _ in 0..100 {
+            assert_eq!(place.follow(), Followed::Nothing);
+            if !left.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!left.exists());
+        assert_eq!(place.state()["versions"]["1.4.0"]["rejected"], "drift");
+        assert!(place.in_use().unwrap().ends_with("1.2.0/fake"));
     }
 
     #[test]
