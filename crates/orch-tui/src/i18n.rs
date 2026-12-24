@@ -357,6 +357,7 @@ screen_text! {
     Packages = "packages",
     Playbook = "playbook",
     Checks = "checks",
+    WholeTest = "checks_full_test",
     Proofs = "proofs",
     Zones = "zones",
     Landing = "landing",

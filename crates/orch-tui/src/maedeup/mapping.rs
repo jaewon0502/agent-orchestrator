@@ -9,7 +9,8 @@ use crate::i18n::{self, Part, ScreenText as T};
 use orch_contract::{
     ActivityVerb, CardKind, CardRow, CardState, Ecosystem, EngineState, GoalPhase, GoalRow, Level,
     LimitRow, Locale, MessageKey, MessageRef, MetricScoring, ModelInfo, PackageChange,
-    PlaybookKind, QuotaKnowledge, RouteSkip, Snapshot, TextOrigin, TodoItem, TodoKind, ids::Kind,
+    PlaybookKind, ProofKind, QuotaKnowledge, RouteSkip, Snapshot, TextOrigin, TodoItem, TodoKind,
+    ids::Kind,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -84,6 +85,20 @@ pub(super) fn playbook(l: Locale, kind: PlaybookKind) -> &'static str {
         PlaybookKind::Gardening => T::Gardening.text(l),
         _ => kind.as_str(),
     }
+}
+
+pub(super) fn proof_kind(l: Locale, kind: ProofKind) -> String {
+    let key = match kind {
+        ProofKind::Screenshot => MessageKey::ProofScreenshot,
+        ProofKind::StateChart => MessageKey::ProofStateChart,
+        ProofKind::HttpCheck => MessageKey::ProofHttpCheck,
+        ProofKind::DomCheck => MessageKey::ProofDomCheck,
+        ProofKind::CliTranscript => MessageKey::ProofCliTranscript,
+        ProofKind::Metric => MessageKey::ProofMetric,
+        ProofKind::LimitCheck => MessageKey::ProofLimitCheck,
+        _ => return kind.as_str().to_owned(),
+    };
+    word(l, key)
 }
 
 /// The name of a model: the one that answered, else the one the CLI names, else the one asked for.
