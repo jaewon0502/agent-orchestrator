@@ -2079,7 +2079,9 @@ impl Board {
                             text_args: BTreeMap::new(),
                         }
                     }
-                    FallbackReason::NotFastForward => MessageRef {
+                    // No message names the other causes yet. This one is true of them too, while
+                    // the one above would have the person look for changes there are none of.
+                    FallbackReason::NotFastForward | FallbackReason::NotMovable => MessageRef {
                         key: MessageKey::BriefLandingFallbackNotFf,
                         args: BTreeMap::from([("fallback".to_owned(), Scalar::Str(ref_name))]),
                         text_args: BTreeMap::new(),

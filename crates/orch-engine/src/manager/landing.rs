@@ -38,6 +38,9 @@ pub enum FallbackReason {
     DirtyWorktree,
     /// The person's default branch has commits not present on canonical `main` (not fast-forward).
     NotFastForward,
+    /// Another work tree or an unfinished rebase holds the person's default branch, the config
+    /// defines a filter driver a checkout would run, or git refused the merge.
+    NotMovable,
 }
 
 /// Result of a local landing attempt.
@@ -447,7 +450,7 @@ fn land_main(
             goal_id,
             sha,
             last_landed_branch_sha,
-            Some((FallbackReason::DirtyWorktree, default_branch)),
+            Some((FallbackReason::NotMovable, default_branch)),
         );
     }
     let head_ref = symbolic_head(source);
@@ -486,7 +489,7 @@ fn land_main(
                 goal_id,
                 sha,
                 last_landed_branch_sha,
-                Some((FallbackReason::DirtyWorktree, default_branch)),
+                Some((FallbackReason::NotMovable, default_branch)),
             );
         }
         let commits = count_commits(source, existing.as_deref(), sha);
@@ -517,7 +520,7 @@ fn land_main(
             {
                 FallbackReason::NotFastForward
             } else {
-                FallbackReason::DirtyWorktree
+                FallbackReason::NotMovable
             };
             return land_branch(
                 source,
@@ -1309,7 +1312,7 @@ mod tests {
         assert_eq!(
             out,
             LandingOutcome::FellBackToBranch {
-                reason: FallbackReason::DirtyWorktree,
+                reason: FallbackReason::NotMovable,
                 skipped_default: "main".into(),
                 ref_name: "orch/G7".into(),
                 sha,
@@ -1449,7 +1452,7 @@ mod tests {
         assert_eq!(
             out,
             LandingOutcome::FellBackToBranch {
-                reason: FallbackReason::DirtyWorktree,
+                reason: FallbackReason::NotMovable,
                 skipped_default: "main".into(),
                 ref_name: "orch/G8".into(),
                 sha: incoming_sha,
@@ -1611,7 +1614,7 @@ mod tests {
         match out {
             Ok(LandingOutcome::Landed { ref_name, .. }) => Ends::Landed(ref_name),
             Ok(LandingOutcome::FellBackToBranch {
-                reason: FallbackReason::DirtyWorktree,
+                reason: FallbackReason::DirtyWorktree | FallbackReason::NotMovable,
                 ref_name,
                 ..
             }) => Ends::FellBack(ref_name),
