@@ -308,6 +308,7 @@ pub fn snapshot(
         notices: &notices,
         cards: &shown_ids,
         pending_apply: facts.pending_apply.as_ref(),
+        no_route_since: facts.no_route.then_some(facts.started_at.unwrap_or(0.0)),
         unread_briefings: unread_goal_briefings,
         pending_landings,
         pending_skills,

@@ -118,6 +118,8 @@ pub(super) struct Inputs<'a> {
     /// The ids of the cards in the snapshot: a row names only those.
     pub cards: &'a BTreeSet<&'a str>,
     pub pending_apply: Option<&'a PendingApply>,
+    /// When the manager started without any applied route.
+    pub no_route_since: Option<f64>,
     pub unread_briefings: Vec<UnreadBriefing<'a>>,
     pub pending_landings: Vec<PendingLanding<'a>>,
     pub pending_skills: Option<PendingSkillsSummary>,
@@ -419,6 +421,18 @@ pub(super) fn board(inputs: &Inputs<'_>) -> TodoBoard {
     }
     if let Some(pending) = inputs.pending_apply {
         add(apply_row(pending));
+    }
+    if let Some(since) = inputs.no_route_since {
+        // Connecting is a step of the first-run page (§23.1), not an action of this row.
+        add(row(
+            item_id(TodoKind::CredentialMissing, "all"),
+            TodoKind::CredentialMissing,
+            Level::High,
+            None,
+            message(MessageKey::TodoCredentialMissingTitle, &[], Vec::new()),
+            since,
+            Vec::new(),
+        ));
     }
     for waiting in &inputs.phase0 {
         add(phase0_row(waiting));

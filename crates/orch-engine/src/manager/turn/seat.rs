@@ -9,7 +9,8 @@ use super::{Drift, LoginRequired, Transient, WorkerFailure};
 use crate::manager::runtime::owned;
 use crate::state::StatePaths;
 
-pub(super) struct Seat {
+#[derive(Debug)]
+pub(in crate::manager) struct Seat {
     pub path: PathBuf,
     identity: (u64, u64),
     lock: File,

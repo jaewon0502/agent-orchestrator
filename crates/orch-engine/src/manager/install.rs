@@ -5,12 +5,16 @@
 //!
 //! Nothing here overwrites a file, and a folder Screen 0 refuses leaves nothing behind.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, DirBuilder};
 use std::io;
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 
-use orch_contract::{DoctorReport, FolderKind, PersonalSkill};
+use orch_contract::{
+    DetectReport, DoctorReport, FolderKind, JudgeDiversity, MessageKey, MessageRef, PersonalSkill,
+    RouteProposal,
+};
 use orch_store::read;
 use orch_store::work::{self, RepoRow};
 use orch_store::write::{IdKind, kv_set};
@@ -47,6 +51,8 @@ pub enum InstallError {
     NoCli,
     /// The control files are refused or cannot be read.
     Control,
+    /// A turn or another login uses this managed login.
+    LoginBusy,
     Manager(Error),
 }
 
@@ -126,6 +132,34 @@ fn private_dir(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The folder of one managed login (§6.3), kept from the turns of an agy home while this lives.
+#[derive(Debug)]
+pub struct LoginHome {
+    pub path: PathBuf,
+    _seat: Option<super::turn::Seat>,
+}
+
+/// Make the managed login folder `number` of `harness` when it is missing, open to its owner
+/// only. The person logs in there, and nothing in it is ever read.
+///
+/// # Errors
+/// [`InstallError::Root`] for a folder that cannot be made private, or a number out of 1 to 8;
+/// [`InstallError::LoginBusy`] while a turn uses it.
+pub fn login_home(paths: &StatePaths, harness: &str, number: u8) -> Result<LoginHome> {
+    if !(1..=8).contains(&number) {
+        return Err(InstallError::Root);
+    }
+    let path = paths.root.join(format!("{harness}-homes/{number}"));
+    private_dir(&path)?;
+    let seat = if harness == "agy" {
+        let seat = super::turn::Seat::acquire(paths, number).map_err(|_| InstallError::Root)?;
+        Some(seat.ok_or(InstallError::LoginBusy)?)
+    } else {
+        None
+    };
+    Ok(LoginHome { path, _seat: seat })
+}
+
 /// The CLIs the control files may name. Claude Code takes its tier names as model names; the
 /// others need the names of models their login can call.
 #[derive(Clone, Debug, Default)]
@@ -142,6 +176,16 @@ impl Found {
     pub fn harnesses(&self) -> Vec<&'static str> {
         let chosen = self.chosen().unwrap_or_default();
         chosen.iter().map(|(cli, _)| cli.harness).collect()
+    }
+
+    /// The same without the CLIs named in `left_out`.
+    #[must_use]
+    pub fn without(mut self, left_out: &[String]) -> Self {
+        let out = |harness: &str| left_out.iter().any(|name| name == harness);
+        self.claude &= !out("claude");
+        self.agy.take_if(|_| out("agy"));
+        self.codex.take_if(|_| out("codex"));
+        self
     }
 
     /// The CLIs that fill the roles together, the first of them in the lead. A single model
@@ -246,13 +290,16 @@ impl Cli {
     /// Its offerings beside another CLI: first where it checks the other's work (§3.1, §8.4),
     /// last where it works.
     fn beside(&self) -> Vec<(&'static str, &'static str, End)> {
-        vec![
+        let mut all = vec![
             ("plan", "high", End::Last),
             ("test", "high", End::First),
             ("build", "high", End::Last),
             ("verify", "high", End::First),
             ("chore", "medium", End::Last),
-        ]
+        ];
+        // Codex takes no planning call yet.
+        all.retain(|(role, ..)| self.harness != "codex" || *role != "plan");
+        all
     }
 
     fn offering(&self, alias: &str, effort: &str) -> toml::Table {
@@ -271,8 +318,6 @@ impl Cli {
     fn routed(&self, routes: String) -> Option<String> {
         self.beside()
             .into_iter()
-            // Codex takes no planning call yet.
-            .filter(|(role, ..)| self.harness != "codex" || *role != "plan")
             .try_fold(routes, |text, (role, effort, end)| {
                 with_offering(&text, role, &self.offering(self.main.0, effort), end)
             })
@@ -349,6 +394,85 @@ fn in_place(routes: &str, role: &str, line: &str, end: End) -> Option<String> {
     Some(format!("{head}{line}{tail}"))
 }
 
+/// Whether the first control files name the second model of a CLI too: the shipped aliases name
+/// two of Claude Code, and the others need theirs only to judge themselves.
+fn two(models: &Option<Models>, alone: bool) -> bool {
+    models.as_ref().is_none_or(|m| alone && m.second.is_some())
+}
+
+type Offered = (&'static Cli, &'static str, &'static str);
+
+/// The offerings of every role in the first control files, in the order they are tried: the
+/// lead CLI's, and those of the others around them.
+fn first_roles(clis: &[(&'static Cli, Option<Models>)]) -> Vec<(&'static str, Vec<Offered>)> {
+    let Some(((lead, models), others)) = clis.split_first() else {
+        return Vec::new();
+    };
+    let alone = others.is_empty();
+    let mut roles = ["plan", "test", "build", "verify", "chore"].map(|r| (r, Vec::new()));
+    let mut put = |name: &str, offered: Offered, end: End| {
+        if let Some((_, list)) = roles.iter_mut().find(|(role, _)| *role == name) {
+            let at = if end == End::First { 0 } else { list.len() };
+            list.insert(at, offered);
+        }
+    };
+    for (role, alias, effort) in lead.lead(two(models, alone), alone) {
+        put(role, (*lead, alias, effort), End::Last);
+    }
+    for (cli, _) in others {
+        for (role, effort, end) in cli.beside() {
+            put(role, (*cli, cli.main.0, effort), end);
+        }
+    }
+    roles.into()
+}
+
+/// Put what [`write_control`] would write for `found` into the proposal of the first-run page
+/// (§23.1): the roles, how the judge differs from the writer and the warning that follows.
+pub fn propose(report: &mut DetectReport, found: &Found) {
+    let clis = found.chosen().unwrap_or_default();
+    let alone = clis.len() == 1;
+    let vendors: BTreeSet<&str> = clis
+        .iter()
+        .flat_map(|(cli, models)| {
+            let second = alone && two(models, alone);
+            [Some(cli.main.1), second.then_some(cli.second.1)]
+        })
+        .flatten()
+        .collect();
+    let proposal = &mut report.proposal;
+    proposal.judge_diversity = match vendors.len() {
+        0 => JudgeDiversity::None,
+        1 => JudgeDiversity::SameVendorDiffModel,
+        _ => JudgeDiversity::CrossVendor,
+    };
+    proposal.routes = first_roles(&clis)
+        .into_iter()
+        .map(|(role, offered)| RouteProposal {
+            role: role.to_owned(),
+            offering_ids: offered
+                .into_iter()
+                .map(|(cli, alias, effort)| {
+                    Offering::make_id(cli.harness, cli.route, alias, Some(effort))
+                })
+                .collect(),
+        })
+        .collect();
+    proposal.warnings.retain(|w| {
+        !matches!(
+            w.key,
+            MessageKey::OnboardWarnSameVendorJudge | MessageKey::OnboardWarnSingleJudge
+        )
+    });
+    if proposal.judge_diversity == JudgeDiversity::SameVendorDiffModel {
+        proposal.warnings.push(MessageRef {
+            key: MessageKey::OnboardWarnSameVendorJudge,
+            args: BTreeMap::new(),
+            text_args: BTreeMap::new(),
+        });
+    }
+}
+
 /// Write the first control files (§23.1) into the control folder `dir`: the shipped ones
 /// ([`init`]) for the CLIs in `found`, with a verifier of another model for every writer where
 /// there is one (§8.4). They take effect when the person confirms them (`control_apply`).
@@ -362,9 +486,6 @@ pub fn write_control(dir: &Path, found: &Found) -> Result<bool> {
         return Ok(false);
     }
     let clis = found.chosen().ok_or(InstallError::NoCli)?;
-    let Some(((lead, models), others)) = clis.split_first() else {
-        return Err(InstallError::NoCli);
-    };
     let shipped = |file| init::template_text(file).unwrap_or_default();
     let codex = clis.iter().any(|(cli, _)| cli.harness == "codex");
     let mut routes: String = shipped("routes.toml")
@@ -380,22 +501,16 @@ pub fn write_control(dir: &Path, found: &Found) -> Result<bool> {
             .collect::<Vec<_>>()
             .join("\n\n");
     }
-    let alone = others.is_empty();
-    let two = |models: &Option<Models>| {
-        // The shipped aliases name two models of Claude Code.
-        models.as_ref().is_none_or(|m| alone && m.second.is_some())
-    };
+    let alone = clis.len() == 1;
     let mut fill = || -> Option<()> {
-        for (role, alias, effort) in lead.lead(two(models), alone) {
-            let offering = lead.offering(alias, effort);
-            routes = with_offering(&routes, role, &offering, End::Last)?;
-        }
-        for (cli, _) in others {
-            routes = cli.routed(std::mem::take(&mut routes))?;
+        for (role, offerings) in first_roles(&clis) {
+            for (cli, alias, effort) in offerings {
+                routes = with_offering(&routes, role, &cli.offering(alias, effort), End::Last)?;
+            }
         }
         for (cli, models) in &clis {
             if let Some(m) = models {
-                aliases = cli.aliased(std::mem::take(&mut aliases), m, two(models))?;
+                aliases = cli.aliased(std::mem::take(&mut aliases), m, two(models, alone))?;
             }
         }
         Some(())
@@ -973,6 +1088,78 @@ mod tests {
         assert_eq!(order(&config, "test"), ["agy.default", "claude.alt_tier"]);
         assert_eq!(order(&config, "verify")[0], "agy.default");
         assert_eq!(order(&config, "build"), ["claude.default", "agy.default"]);
+        Ok(())
+    }
+
+    /// §23.1: what the first page shows is what Enter writes, role by role.
+    #[test]
+    fn the_proposal_shows_what_the_first_control_files_say() -> Test {
+        let gemini = models("gemini-test", Some("claude-test"));
+        let codex = models("codex-test", None);
+        for (found, diversity) in [
+            (true, None, None, JudgeDiversity::SameVendorDiffModel),
+            (false, gemini.clone(), None, JudgeDiversity::CrossVendor),
+            (true, gemini, codex, JudgeDiversity::CrossVendor),
+            (
+                false,
+                models("gemini-test", None),
+                None,
+                JudgeDiversity::None,
+            ),
+        ]
+        .map(|(claude, agy, codex, diversity)| (Found { claude, agy, codex }, diversity))
+        {
+            let mut report: DetectReport = serde_json::from_str::<serde_json::Value>(include_str!(
+                "../../../orch-mock/scenarios/onboard_two_clis.json"
+            ))
+            .and_then(|s| serde_json::from_value(s["queries"]["detect"].clone()))?;
+            propose(&mut report, &found);
+            let proposal = &report.proposal;
+            assert_eq!(proposal.judge_diversity, diversity);
+            let warned = proposal
+                .warnings
+                .iter()
+                .any(|w| w.key == MessageKey::OnboardWarnSameVendorJudge);
+            assert_eq!(warned, diversity == JudgeDiversity::SameVendorDiffModel);
+            if found.harnesses().is_empty() {
+                assert!(proposal.routes.is_empty());
+                continue;
+            }
+            let p = place()?;
+            prepare(&p.paths, &p.config).unwrap();
+            write_control(&p.config.join("control"), &found).unwrap();
+            let config = applied(&p);
+            assert_eq!(proposal.routes.len(), 5);
+            for route in &proposal.routes {
+                let ids: Vec<_> = config.role(&route.role).iter().map(|o| &o.id).collect();
+                assert_eq!(ids, route.offering_ids.iter().collect::<Vec<_>>());
+            }
+            // Left out, a CLI is in neither.
+            let less = found.without(&["claude".into()]);
+            propose(&mut report, &less);
+            let routes = report.proposal.routes.iter();
+            let mut ids = routes.flat_map(|r| &r.offering_ids);
+            assert!(!ids.any(|id| id.starts_with("claude.")));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_login_home_is_private_and_not_taken_from_a_turn() -> Test {
+        let p = place()?;
+        prepare(&p.paths, &p.config).unwrap();
+        let held = login_home(&p.paths, "agy", 2).unwrap();
+        assert_eq!(held.path, p.paths.root.join("agy-homes/2"));
+        assert_eq!(held.path.metadata()?.permissions().mode() & 0o777, 0o700);
+        assert!(matches!(
+            login_home(&p.paths, "agy", 2),
+            Err(InstallError::LoginBusy)
+        ));
+        drop(held);
+        assert!(login_home(&p.paths, "agy", 2).is_ok());
+        let codex = login_home(&p.paths, "codex", 1).unwrap();
+        assert_eq!(runtime::codex_homes(&p.paths).unwrap(), [codex.path]);
+        assert!(login_home(&p.paths, "agy", 9).is_err());
         Ok(())
     }
 

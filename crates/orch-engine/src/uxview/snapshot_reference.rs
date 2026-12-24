@@ -352,6 +352,7 @@ fn reference_snapshot(
         notices: &notices,
         cards: &shown_ids,
         pending_apply: facts.pending_apply.as_ref(),
+        no_route_since: None,
         unread_briefings: unread_goal_briefings,
         pending_landings,
         pending_skills,

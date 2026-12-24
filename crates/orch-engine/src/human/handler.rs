@@ -461,7 +461,10 @@ impl Control {
                     f
                 }
                 // Nothing applied yet: the defaults, the language as `auto` gives it.
-                None => facts.clone().with_language(self.lang.as_deref()),
+                None => EngineFacts {
+                    no_route: true,
+                    ..facts.clone().with_language(self.lang.as_deref())
+                },
             };
             (live, read)
         });
@@ -5670,6 +5673,15 @@ mod tests {
             })
         }
 
+        /// Whether the board's feed says that no route exists (§23.1).
+        fn no_route(board: &Board) -> bool {
+            let feed = lock(&board.feed);
+            let todo = &feed.as_ref().expect("a feed").snapshot().todo;
+            todo.decide_now
+                .iter()
+                .any(|i| i.kind == orch_contract::TodoKind::CredentialMissing)
+        }
+
         fn code(r: &ActionResponse) -> Option<&str> {
             r.error.as_ref().map(|e| e.code.as_str())
         }
@@ -5684,6 +5696,7 @@ mod tests {
             board.publish(&conn, &facts, NOW).unwrap();
             let hash = plan(&conn, dir.path()).unwrap().hash;
             assert_eq!(shown(&board).as_deref(), Some(hash.as_str()));
+            assert!(no_route(&board));
 
             let asked = board
                 .answer(&mut conn, &facts, &apply("r-1", &hash), 0, NOW)
@@ -5725,6 +5738,7 @@ mod tests {
             assert!(!plan(&conn, dir.path()).unwrap().changed);
             // The answer is given once the feed no longer shows the plan.
             assert_eq!(shown(&board), None);
+            assert!(!no_route(&board));
             // A challenge is spent once.
             let late = board
                 .answer(
