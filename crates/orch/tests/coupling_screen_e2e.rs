@@ -308,6 +308,9 @@ impl Home {
             dirs.create(home.0.join(dir)).unwrap();
         }
         let at = home.0.to_str().unwrap();
+        // It would keep the machine awake; this one only says that it was asked to.
+        let awake = format!("#!/bin/sh\necho \"$@\" >> '{at}/awake'\n");
+        script(&home.0.join("bin/caffeinate"), &awake);
         let person = "[user]\n\tname = 김하나\n\temail = hana@example.invalid\n";
         fs::write(home.0.join(".gitconfig"), person).unwrap();
         for name in ["python3", "python"] {
@@ -843,6 +846,10 @@ fn a_goal_goes_from_a_sentence_to_its_landing_and_back_on_the_real_screen() {
         by.lines().all(|l| l == "김하나 <hana@example.invalid>"),
         "{by}"
     );
+    if cfg!(target_os = "macos") {
+        let awake = fs::read_to_string(home.0.join("awake")).unwrap();
+        assert!(awake.starts_with("-i -w "), "{awake}");
+    }
     let landed = home.git(&["rev-list", "--count", "main..orch/G1"]);
 
     // Undo all merges of the goal: number 2 in the list, after the last merge alone. With tests
