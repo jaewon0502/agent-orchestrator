@@ -261,8 +261,9 @@ pub(super) fn judged_by_another(config: &ControlConfig) -> bool {
     )
 }
 
-/// Land the finished goals of `repo` that are in Auto where their design says (§24.3). One that
-/// is refused stays with the person: its failed row keeps this from trying it again.
+/// Land the finished goals of `repo` that are in Auto where their design says (§24.3), and on a
+/// branch instead of `main` when no other model is left to judge (§32.2). One that is refused
+/// stays with the person: its failed row keeps this from trying it again.
 pub(super) fn land_alone(
     conn: &mut Connection,
     repo: &str,
@@ -270,45 +271,59 @@ pub(super) fn land_alone(
     now: f64,
 ) -> Result<Vec<UxEventBody>, StoreError> {
     let mut events = Vec::new();
-    for (goal_id, target) in waiting_in_auto(conn, repo)? {
-        let to_main = target == LandingTarget::Main;
-        if to_main && !applied::control_of(conn).is_some_and(|c| judged_by_another(&c)) {
-            continue;
-        }
+    for (goal_id, mut target) in waiting_in_auto(conn, repo)? {
         let Some(start) = Start::of(conn, &goal_id, guard)? else {
             continue;
         };
+        let warn = |tx: &Transaction<'_>, said| {
+            let ids = [("goal", goal_id.as_str()), ("repo", repo)];
+            event(tx, "goal_state", Level::Warn, &ids, said, now)
+        };
+        let to_main = target == LandingTarget::Main;
+        if to_main && !applied::control_of(conn).is_some_and(|c| judged_by_another(&c)) {
+            target = LandingTarget::Branch;
+            let said = json!({"state": "done", "landing": "branch", "reason": "one_judge_model"});
+            orch_store::write(conn, |tx| warn(tx, said))?;
+        }
         let (end, landed) = land(conn, &start, target, guard, now)?;
         events.extend(landed);
         let End::Refused(why) = end else {
             continue;
         };
+        let (reason, detail) = why.reason();
+        let said =
+            json!({"state": "done", "landing": "failed", "reason": reason, "detail": detail});
+        let tried = if target == LandingTarget::Main {
+            &start.repo.default_branch
+        } else {
+            &start.branch
+        };
         events.extend(orch_store::write(conn, |tx| {
-            event(
-                tx,
-                "goal_state",
-                Level::Warn,
-                &[("goal", &goal_id), ("repo", repo)],
-                json!({"state": "done", "landing": "failed", "reason": format!("{why:?}")}),
-                now,
-            )?;
-            record(tx, &start, &[(target, start.branch.clone(), None)], now)
+            warn(tx, said)?;
+            record(tx, &start, &[(target, tried.clone(), None)], now)
         })?);
     }
     Ok(events)
 }
 
 /// The finished goals in Auto that nobody tried to land yet. A draft PR is always the person's.
+/// The row of an older goal has no target; its confirmed design has.
 fn waiting_in_auto(
     conn: &Connection,
     repo: &str,
 ) -> Result<Vec<(String, LandingTarget)>, StoreError> {
     let mut goals = conn.prepare(
-        "SELECT id, landing_target = 'main' FROM goals \
-         WHERE repo_id = ?1 AND state = 'done' AND phase = 'briefing' \
-           AND approval_mode = 'auto' AND landing_target IN ('branch', 'main') \
-           AND NOT EXISTS (SELECT 1 FROM landings l WHERE l.goal_id = goals.id) \
-         ORDER BY id",
+        "WITH waiting AS ( \
+           SELECT id, COALESCE(landing_target, ( \
+             SELECT json_extract(b.contracts_json, '$.work.landing.target') FROM blueprints b \
+             WHERE b.goal_id = goals.id AND b.confirmed_at IS NOT NULL \
+             ORDER BY b.version DESC LIMIT 1)) AS target \
+           FROM goals \
+           WHERE repo_id = ?1 AND state = 'done' AND phase = 'briefing' \
+             AND approval_mode = 'auto' \
+             AND NOT EXISTS (SELECT 1 FROM landings l WHERE l.goal_id = goals.id)) \
+         SELECT id, target = 'main' FROM waiting \
+         WHERE target IN ('branch', 'main') ORDER BY id",
     )?;
     let rows = goals.query_map([repo], |r| {
         let to_main: bool = r.get(1)?;
@@ -459,14 +474,29 @@ mod tests {
         assert!(alone(&mut conn).is_empty());
     }
 
+    /// What the event log says about the landings of Auto.
+    fn reasons(conn: &Connection) -> Vec<(String, String)> {
+        let sql = "SELECT json_extract(payload, '$.landing'), json_extract(payload, '$.reason') \
+                   FROM events WHERE kind = 'goal_state' ORDER BY id";
+        let mut q = conn.prepare(sql).unwrap();
+        let rows = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        rows.collect::<Result<_, _>>().unwrap()
+    }
+
     #[test]
     fn a_landing_of_auto_that_is_refused_waits_for_the_person() {
         // The person's own branch, and a folder that is gone.
-        for gone in [false, true] {
+        for (target, gone, tried) in [
+            ("branch", false, "orch/G3"),
+            ("branch", true, "orch/G3"),
+            ("main", true, "main"),
+        ] {
             let repos = Repos::new("main");
             repos.add_canonical_commit("app.txt", "v2\n", "card 1");
             let (_dir, mut conn) = finished(&repos);
-            in_mode(&conn, "auto", "branch");
+            apply_policy(&mut conn, "[hosts.mac]\nkind = 'mac'\n").unwrap();
+            generate_goal_done_briefing(&mut conn, "G3", 0.7, 2.0).unwrap();
+            in_mode(&conn, "auto", target);
             if gone {
                 std::fs::remove_dir_all(&repos.source).unwrap();
             } else {
@@ -474,7 +504,13 @@ mod tests {
             }
             let events = land_alone(&mut conn, "R1", &repos.guard, 4.0).unwrap();
             assert!(!events.is_empty());
-            assert_eq!(landings(&conn), [row("branch", "orch/G3", "failed")]);
+            assert_eq!(landings(&conn), [row(target, tried, "failed")]);
+            assert_eq!(
+                (landing(&conn).state, landing(&conn).r#ref.as_deref()),
+                (LandingStateKind::Failed, Some(tried))
+            );
+            let why = ("failed".to_owned(), "invalid_repository".to_owned());
+            assert_eq!(reasons(&conn), if gone { vec![why] } else { vec![] });
             assert!(
                 land_alone(&mut conn, "R1", &repos.guard, 5.0)
                     .unwrap()
@@ -487,30 +523,73 @@ mod tests {
 
     #[test]
     fn auto_lands_on_main_only_past_another_judge() {
+        for judged in [false, true] {
+            let repos = Repos::new("main");
+            let sha = repos.add_canonical_commit("app.txt", "v2\n", "card 1");
+            let (_dir, mut conn) = finished(&repos);
+            in_mode(&conn, "auto", "main");
+            if judged {
+                apply_policy(&mut conn, "[hosts.mac]\nkind = 'mac'\n").unwrap();
+            }
+            land_alone(&mut conn, "R1", &repos.guard, 5.0).unwrap();
+            let on_main = git(&repos.source, &["rev-parse", "main"]) == sha;
+            assert_eq!(on_main, judged);
+            if judged {
+                assert_eq!(landings(&conn), [row("main", "main", "landed")]);
+                assert!(reasons(&conn).is_empty());
+            } else {
+                // With one model left the goal lands where a new one would, and the log says why.
+                assert_eq!(landings(&conn), [row("branch", "orch/G3", "landed")]);
+                assert_eq!(git(&repos.source, &["rev-parse", "orch/G3"]), sha);
+                let why = ("branch".to_owned(), "one_judge_model".to_owned());
+                assert_eq!(reasons(&conn), [why]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_goal_from_before_its_target_was_stored_lands_where_its_design_says() {
         let repos = Repos::new("main");
         let sha = repos.add_canonical_commit("app.txt", "v2\n", "card 1");
         let (_dir, mut conn) = finished(&repos);
-        in_mode(&conn, "auto", "main");
-        assert!(
-            land_alone(&mut conn, "R1", &repos.guard, 4.0)
-                .unwrap()
-                .is_empty()
-        );
-        apply_policy(&mut conn, "[hosts.mac]\nkind = 'mac'\n").unwrap();
-        land_alone(&mut conn, "R1", &repos.guard, 5.0).unwrap();
-        assert_eq!(landings(&conn), [row("main", "main", "landed")]);
-        assert_eq!(git(&repos.source, &["rev-parse", "main"]), sha);
+        conn.execute("UPDATE goals SET approval_mode = 'auto'", [])
+            .unwrap();
+        let alone = |conn: &mut Connection| land_alone(conn, "R1", &repos.guard, 4.0).unwrap();
+        assert!(alone(&mut conn).is_empty(), "nothing says where");
+        for (version, target, confirmed) in [(1, "branch", Some(1.0)), (2, "main", None)] {
+            let contracts = json!({"work": {"landing": {"target": target}}}).to_string();
+            conn.execute(
+                "INSERT INTO blueprints (goal_id, version, hash, form, approval_mode, \
+                 summary_json, contracts_json, skeleton_json, field_origins_json, quality_json, \
+                 violations_json, applied_skills_json, origin, confirmed_at, confirmed_by, \
+                 created_at) VALUES ('G3', ?1, 'h', 'cli', 'auto', '{}', ?2, '[]', '{}', '{}', \
+                 '[]', '[]', 'model', ?3, iif(?3 IS NULL, NULL, 'auto'), 1.0)",
+                (version, contracts, confirmed),
+            )
+            .unwrap();
+        }
+        assert!(!alone(&mut conn).is_empty());
+        assert_eq!(landings(&conn), [row("branch", "orch/G3", "landed")]);
+        assert_eq!(git(&repos.source, &["rev-parse", "orch/G3"]), sha);
+    }
+
+    fn briefing(conn: &Connection) -> orch_contract::Briefing {
+        let id = v4::latest_goal_briefing_id(conn, "G3").unwrap().unwrap();
+        let raw = v4::get_raw_briefing(conn, &id).unwrap().unwrap();
+        decode_raw_briefing(&raw).unwrap()
+    }
+
+    fn landing(conn: &Connection) -> orch_contract::LandingState {
+        briefing(conn).landing.unwrap()
     }
 
     /// The landing state of the finish briefing, the command to copy and whether it can land.
     fn briefed(conn: &Connection) -> (LandingStateKind, Option<String>, bool) {
-        let id = v4::latest_goal_briefing_id(conn, "G3").unwrap().unwrap();
-        let raw = v4::get_raw_briefing(conn, &id).unwrap().unwrap();
-        let briefing = decode_raw_briefing(&raw).unwrap();
+        let briefing = briefing(conn);
         let actions = &briefing.actions;
         let copy = actions.iter().find_map(|a| a.copy.as_ref());
         (
-            briefing.landing.unwrap().state,
+            landing(conn).state,
             copy.map(|c| c.display.clone()),
             actions
                 .iter()

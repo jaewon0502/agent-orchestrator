@@ -83,6 +83,19 @@ pub enum LandingError {
     GitFailed(&'static str),
 }
 
+impl LandingError {
+    /// A stable word for the event log, and what exactly was wrong.
+    pub(super) fn reason(&self) -> (&'static str, Option<&'static str>) {
+        match self {
+            Self::InvalidGoalId => ("invalid_goal_id", None),
+            Self::InvalidDefaultBranch => ("invalid_default_branch", None),
+            Self::InvalidRepository(why) => ("invalid_repository", Some(why)),
+            Self::UnsupportedTarget => ("unsupported_target", None),
+            Self::GitFailed(why) => ("git_failed", Some(why)),
+        }
+    }
+}
+
 /// Inputs for one local landing operation.
 #[derive(Clone, Copy, Debug)]
 pub struct LandingRequest<'a> {
