@@ -383,9 +383,24 @@ fn killed(status: ExitStatus) -> bool {
     status.signal() == Some(libc::SIGKILL) || status.code() == Some(128 + libc::SIGKILL)
 }
 
+/// Whether one run of this CLI may take another turn after its result. A Claude worker's does
+/// when a command that it left in the background ends: the same session starts again, with an
+/// init and a result of its own.
+fn goes_on(harness: &str, launch: &Launch) -> bool {
+    harness == "claude" && launch.role == Some(Role::R1)
+}
+
+/// Whether the result carries a worker's report.
+fn reports(result: &ResultEvent) -> bool {
+    let report = result.structured.as_ref();
+    report.is_some_and(|report| parse_worker_status(report).is_some())
+}
+
 #[derive(Default)]
 pub(super) struct Stream {
     pub initialized: bool,
+    /// The session of the accepted init.
+    session: Option<String>,
     result: Option<ResultEvent>,
     upgrade: bool,
     auth: bool,
@@ -488,10 +503,7 @@ impl Stream {
     }
 
     fn tool(&mut self, launch: &Launch, tool: &ToolUse) -> Result<(), WorkerFailure> {
-        if !self.initialized
-            || self.result.is_some()
-            || (launch.role == Some(Role::R0) && !read_only(launch, tool))
-        {
+        if !self.initialized || (launch.role == Some(Role::R0) && !read_only(launch, tool)) {
             return Err(Drift);
         }
         let reads = launch.role == Some(Role::R0) && READS.contains(&tool.name.as_str());
@@ -560,19 +572,25 @@ impl Stream {
             return Err(WorkerFailure::SensitiveOutput);
         }
         for event in adapter.parse_stdout_line(line) {
+            let over = self.result.is_some();
+            let again = over && self.initialized && goes_on(adapter.harness(), launch);
             match event.body {
                 EventBody::Init(init) => {
-                    if self.initialized
-                        || self.result.is_some()
-                        || !adapter.check_init(&init, launch).is_empty()
-                    {
+                    let expected = if again {
+                        init.session_id == self.session
+                    } else {
+                        !self.initialized && !over
+                    };
+                    if !expected || !adapter.check_init(&init, launch).is_empty() {
                         return Err(Drift);
                     }
                     self.initialized = true;
+                    self.session = init.session_id;
                 }
+                EventBody::ToolUse(_) if over && !again => return Err(Drift),
                 EventBody::ToolUse(tool) => self.tool(launch, &tool)?,
                 EventBody::ToolResult(done) => self.done(done)?,
-                EventBody::Result(result) => {
+                EventBody::Result(mut result) => {
                     if live.has_secrets()
                         && result
                             .structured
@@ -584,7 +602,16 @@ impl Stream {
                     if result.structured.is_some() {
                         unambiguous(line, adapter.harness() == "agy")?;
                     }
-                    if self.result.replace(result).is_some() {
+                    // The last report counts: it is about the files as the run leaves them.
+                    // A later turn that only says a few words takes nothing back.
+                    if let Some(earlier) = self.result.take()
+                        && again
+                        && !reports(&result)
+                    {
+                        result.structured = earlier.structured;
+                    }
+                    self.result = Some(result);
+                    if over && !again {
                         return Err(Drift);
                     }
                 }
@@ -1526,8 +1553,26 @@ mod tests {
             Vec::new()
         }
 
-        fn parse_stdout_line(&self, _: &str) -> Vec<orch_harness::Event> {
-            Vec::new()
+        fn parse_stdout_line(&self, line: &str) -> Vec<orch_harness::Event> {
+            let line: Value = serde_json::from_str(line).unwrap_or_default();
+            let body = match line["type"].as_str() {
+                Some("init") => EventBody::Init(orch_harness::Init {
+                    session_id: line["session"].as_str().map(str::to_owned),
+                    ..Default::default()
+                }),
+                Some("tool") => EventBody::ToolUse(read(json!({}))),
+                Some("result") => EventBody::Result(ResultEvent {
+                    structured: line.get("structured_output").cloned(),
+                    is_error: line["is_error"] == true,
+                    usage: Some(orch_harness::Usage {
+                        input_tokens: line["used"].as_u64().unwrap_or_default(),
+                        ..Default::default()
+                    }),
+                    ..ResultEvent::default()
+                }),
+                _ => return Vec::new(),
+            };
+            vec![orch_harness::Event::new(self.harness, body)]
         }
 
         fn parse_stderr(&self, stderr: &str) -> Vec<orch_harness::Event> {
@@ -1555,6 +1600,87 @@ mod tests {
 
         fn check_init(&self, _: &orch_harness::Init, _: &Launch) -> Vec<orch_harness::Problem> {
             Vec::new()
+        }
+    }
+
+    /// The lines of a run, as the engine takes them, up to the first refusal.
+    fn run_of(
+        harness: &'static str,
+        role: Role,
+        lines: &[Value],
+    ) -> (Stream, Result<(), WorkerFailure>) {
+        let adapter = StubAdapter {
+            harness,
+            stderr_events: Vec::new(),
+            login_text: None,
+        };
+        let launch = launch(role);
+        let none = crate::redact::Redactor::new([], []).unwrap();
+        let mut s = Stream::new(role, Duration::from_secs(600));
+        let ended = lines
+            .iter()
+            .try_for_each(|line| s.line(&adapter, &launch, &line.to_string(), &none));
+        (s, ended)
+    }
+
+    fn answer(used: u64, done: Option<&str>) -> Value {
+        let mut line = json!({"type":"result","used":used});
+        if let Some(done) = done {
+            line["structured_output"] = json!({"status":"done",
+                "claims":{"done":done,"remaining":"","caution":"","ruled_out":[]}});
+        }
+        line
+    }
+
+    /// The order a real run printed its lines in when a command in the background ended after
+    /// the first result (Claude Code 2.1.353).
+    #[test]
+    fn a_claude_worker_may_go_on_after_its_result_and_its_last_report_counts() {
+        let init = json!({"type":"init","session":"a"});
+        let tool = json!({"type":"tool"});
+        let run = |last: Value| {
+            let first = answer(4, Some("first"));
+            let lines = [
+                init.clone(),
+                tool.clone(),
+                first,
+                init.clone(),
+                tool.clone(),
+                last,
+            ];
+            let (s, ended) = run_of("claude", Role::R1, &lines);
+            assert_eq!(ended, Ok(()));
+            classify(s, 0)
+        };
+        for (last, report) in [(Some("last"), "last"), (None, "first")] {
+            let response = run(answer(8, last)).ok().unwrap();
+            assert!(response.message.contains(report), "{}", response.message);
+            // The CLI counts over all turns of the run.
+            assert_eq!(response.usage.input, 8);
+        }
+        let mut failed = answer(8, None);
+        failed["is_error"] = json!(true);
+        assert!(run(failed).is_err());
+    }
+
+    #[test]
+    fn only_the_same_session_of_a_claude_worker_goes_on_after_a_result() {
+        let init = json!({"type":"init","session":"a"});
+        let other = json!({"type":"init","session":"b"});
+        let tool = json!({"type":"tool"});
+        let first = answer(4, Some("first"));
+        for (harness, role, lines) in [
+            ("claude", Role::R1, vec![&init, &init]),
+            ("claude", Role::R1, vec![&init, &first, &other]),
+            ("claude", Role::R0, vec![&init, &first, &init]),
+            ("claude", Role::R0, vec![&init, &first, &first]),
+            ("agy", Role::R1, vec![&init, &first, &init]),
+            ("agy", Role::R1, vec![&init, &first, &tool]),
+            ("agy", Role::R1, vec![&init, &first, &first]),
+        ] {
+            let lines: Vec<_> = lines.into_iter().cloned().collect();
+            let (_, ended) = run_of(harness, role, &lines);
+            assert_eq!(ended, Err(Drift), "{harness} {role:?} {lines:?}");
         }
     }
 

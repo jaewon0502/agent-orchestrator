@@ -67,7 +67,7 @@ fn init(claude: bool, judge: bool, bad: bool) -> io::Result<()> {
             r#""Bash","Read","Write","Edit","Glob","Grep""#
         };
         println!(
-            r#"{{"type":"system","subtype":"init","cwd":{cwd:?},"model":"test-model","claude_code_version":"{version}","permissionMode":"default","tools":[{tools},"StructuredOutput"],"apiKeySource":"{source}","mcp_servers":[]}}"#
+            r#"{{"type":"system","subtype":"init","session_id":"s1","cwd":{cwd:?},"model":"test-model","claude_code_version":"{version}","permissionMode":"default","tools":[{tools},"StructuredOutput"],"apiKeySource":"{source}","mcp_servers":[]}}"#
         );
     } else {
         let mode = if bad {
@@ -199,6 +199,7 @@ fn main() -> io::Result<()> {
         }
         assert!(home.starts_with(root) && !home.starts_with(root.join("account")));
         assert!(env::var("DISABLE_AUTOUPDATER").as_deref() == Ok("1"));
+        assert!(env::var("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS").as_deref() == Ok("1"));
     } else {
         assert!(cli == root.join("cli/agy"));
         let fallback = fs::read_to_string(&mode)? == "fallback";
@@ -284,6 +285,20 @@ fn main() -> io::Result<()> {
     init(claude, judge, prompt.contains("BAD_INIT"))?;
     if prompt.contains("DUPLICATE_INIT") {
         init(claude, judge, false)?;
+    }
+    if prompt.contains("BACKGROUND_CASE") {
+        // An answer while a command still runs in the background; its end starts another turn.
+        println!(
+            r#"{{"type":"assistant","message":{{"content":[{{"type":"tool_use","id":"t0","name":"Bash","input":{{"command":"make test","run_in_background":true}}}}]}}}}"#
+        );
+        println!(
+            r#"{{"type":"result","subtype":"success","is_error":false,"structured_output":{{"status":"blocked","blocked_reason":"missing_env","claims":{{"done":"","remaining":"the tests still run","caution":"","ruled_out":[]}}}},"modelUsage":{{"test-model":{{"inputTokens":40,"outputTokens":5}}}}}}"#
+        );
+        println!(r#"{{"type":"system","subtype":"task_notification","status":"completed"}}"#);
+        init(claude, judge, false)?;
+        println!(
+            r#"{{"type":"assistant","message":{{"content":[{{"type":"tool_use","id":"t1","name":"Write","input":{{"file_path":"notes.txt"}}}}]}}}}"#
+        );
     }
     if prompt.contains("HANG") {
         // Running: only a stop ends this turn before it answers.

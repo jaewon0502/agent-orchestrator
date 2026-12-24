@@ -298,8 +298,8 @@ fn exercise(harness: &str, version: &str, inside: &str, keychain: bool) {
         assert!(wip(attempt).is_none());
     }
     // A refused init never settles the gate: the turn fails instead, and the
-    // gate opens when it ends. A second init fails the turn; the first still
-    // settles it once.
+    // gate opens when it ends. A second init before any result fails the turn; the
+    // first still settles it once.
     for (attempt, case, settled) in [("A5", "BAD_INIT", false), ("A10", "DUPLICATE_INIT", true)] {
         assert_eq!(worker(attempt, case), WorkResult::Infra(Drift), "{case}");
         assert!(wip(attempt).is_none());
@@ -317,6 +317,12 @@ fn exercise(harness: &str, version: &str, inside: &str, keychain: bool) {
         git.blob_id(b"draft\n").unwrap()
     );
     if claude {
+        // The end of a background command starts another turn after the first result. The init
+        // of that turn settles nothing again, and its report and its files count.
+        let went_on = worker("A14", "BACKGROUND_CASE");
+        assert!(matches!(went_on, WorkResult::Collected(_)), "{went_on:?}");
+        assert_eq!(delivered(), (true, 1));
+        assert!(wip("A14").is_some());
         // The rule for equal errors reads what Claude reported of each: three different ones
         // are no loop.
         let done = worker("A12", "OTHER_ERRORS_CASE");

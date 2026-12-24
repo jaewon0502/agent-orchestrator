@@ -351,7 +351,7 @@ impl<A: WorkerAdapter, G> Subscription<A, G> {
                         heard(super::live::Output::now(line, events));
                     }
                     // Only an init that passed its check sets this (a failed
-                    // or second one fails the turn); `seen` reports it once.
+                    // one fails the turn); `seen` reports it once.
                     if stream.initialized
                         && !seen.replace(true)
                         && let Some(initialized) = &self.initialized
