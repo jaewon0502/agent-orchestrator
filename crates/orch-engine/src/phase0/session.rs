@@ -122,9 +122,13 @@ fn words_msg(key: MessageKey, matched: &[&str]) -> MessageRef {
     }
 }
 
-/// The signal words in a lower case text. An English one stands by itself or with a common
-/// ending, so that `demo` is not found in "democracy"; a Korean one takes any particle.
-fn collect_matches<'a>(text: &str, english: &[&'a str], korean: &[&'a str]) -> Vec<&'a str> {
+/// The Korean signal words, each on a line after the playbook it speaks for.
+const KOREAN_WORDS: &str = include_str!("playbook_words.txt");
+
+/// The signal words for `playbook` in a lower case text. An English one stands by itself or
+/// with a common ending, so that `demo` is not found in "democracy"; a Korean one takes any
+/// particle.
+fn collect_matches<'a>(text: &str, english: &[&'a str], playbook: PlaybookKind) -> Vec<&'a str> {
     let part = |c: char| c.is_ascii_alphanumeric() || c == '_';
     let stands = |word: &str| {
         text.match_indices(word).any(|(at, _)| {
@@ -134,8 +138,11 @@ fn collect_matches<'a>(text: &str, english: &[&'a str], korean: &[&'a str]) -> V
         })
     };
     let english = english.iter().filter(|w| stands(w));
-    let korean = korean.iter().filter(|w| text.contains(**w));
-    english.chain(korean).copied().collect()
+    let korean = KOREAN_WORDS.lines().filter_map(|line| {
+        let word = line.strip_prefix(playbook.as_str())?.trim_start();
+        text.contains(word).then_some(word)
+    });
+    english.copied().chain(korean).collect()
 }
 
 /// The texts of a session's attachments, in order. `None` for one that cannot be read.
@@ -204,7 +211,7 @@ pub fn select_playbook(
                 "error",
                 "fix",
             ],
-            &["안 돼요", "안돼요", "깨져", "에러"],
+            PlaybookKind::Bugfix,
         );
         if !error_words.is_empty() {
             return PlaybookSelection {
@@ -226,7 +233,7 @@ pub fn select_playbook(
             "quick",
             "weekend",
         ],
-        &["해커톤", "빨리", "데모", "일단 돌아가게"],
+        PlaybookKind::Prototype,
     );
     if !hurry_words.is_empty() {
         return PlaybookSelection {
