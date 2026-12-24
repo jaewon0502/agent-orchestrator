@@ -18,6 +18,8 @@
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs;
+use std::io::{ErrorKind, Read as _};
+use std::os::unix::ffi::OsStringExt as _;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
@@ -359,8 +361,11 @@ fn land_branch(
     }
     let existing = resolve_ref_commit(source, &full_ref);
 
-    // Never rewrite `orch/<goal_id>` while it is checked out in this or any linked worktree.
-    if !checked_out_worktrees_for(source, &full_ref)?.is_empty() {
+    // Never rewrite `orch/<goal_id>` while it is checked out, or being rebased, in this or any
+    // linked worktree.
+    if !checked_out_worktrees_for(source, &full_ref)?.is_empty()
+        || held_by_rebase(source, &full_ref)?
+    {
         let suggested_ref = next_available_branch(source, &ref_name);
         return Ok(LandingOutcome::BranchDiverged {
             ref_name,
@@ -432,9 +437,9 @@ fn land_main(
         ));
     }
     let checked_out_in = checked_out_worktrees_for(source, &full_ref)?;
-    // If the default branch is checked out in another linked worktree, do not move its ref
-    // out from under that worktree; fall back to branch landing instead.
-    if checked_out_in.iter().any(|p| p != source) {
+    // If the default branch is checked out in another linked worktree, or a rebase of it is not
+    // finished, do not move its ref out from under that; fall back to branch landing instead.
+    if checked_out_in.iter().any(|p| p != source) || held_by_rebase(source, &full_ref)? {
         return land_branch(
             source,
             goal_id,
@@ -633,6 +638,62 @@ pub(super) fn checked_out_worktrees_for(
         }
     }
     Ok(matched)
+}
+
+/// Whether an unfinished rebase in any work tree (main or linked) goes back to `full_ref` or
+/// moves it at its end. `HEAD` is detached meanwhile, so [`checked_out_worktrees_for`] does not
+/// see it, and `git rebase --abort` puts the branch back to its old commit whatever it holds by
+/// then. Fails closed: a state file that cannot be read counts.
+pub(super) fn held_by_rebase(dir: &Path, full_ref: &str) -> Result<bool, LandingError> {
+    let failed = LandingError::GitFailed("git directory lookup failed");
+    let args = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
+    let mut common = run_git(dir, true, &args).ok_or_else(|| failed.clone())?;
+    if common.pop() != Some(b'\n') {
+        return Err(failed);
+    }
+    let common = PathBuf::from(OsString::from_vec(common));
+    let mut git_dirs = Vec::new();
+    match fs::read_dir(common.join("worktrees")) {
+        Ok(linked) => {
+            for entry in linked {
+                git_dirs.push(entry.map_err(|_| failed.clone())?.path());
+            }
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(_) => return Err(failed),
+    }
+    git_dirs.push(common);
+    Ok(git_dirs.iter().any(|git_dir| {
+        REBASE_REFS
+            .iter()
+            .any(|file| may_name_ref(&git_dir.join(file), full_ref))
+    }))
+}
+
+/// Where a rebase that stopped keeps, in the git directory of its work tree, the branch it goes
+/// back to and, with `--update-refs`, the others it moves.
+const REBASE_REFS: [&str; 3] = [
+    "rebase-merge/head-name",
+    "rebase-merge/update-refs",
+    "rebase-apply/head-name",
+];
+/// Longest file of [`REBASE_REFS`] read.
+const MAX_REBASE_REFS_BYTES: u64 = 64 * 1024;
+
+/// Whether `file` has the line `full_ref`, or is there but cannot be read whole.
+fn may_name_ref(file: &Path, full_ref: &str) -> bool {
+    let mut text = Vec::new();
+    let read =
+        fs::File::open(file).and_then(|f| f.take(MAX_REBASE_REFS_BYTES + 1).read_to_end(&mut text));
+    match read {
+        Ok(len) => {
+            len as u64 > MAX_REBASE_REFS_BYTES
+                || text
+                    .split(|&b| b == b'\n')
+                    .any(|line| line == full_ref.as_bytes())
+        }
+        Err(e) => !matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory),
+    }
 }
 
 pub(super) fn is_symbolic_ref(dir: &Path, full_ref: &str) -> bool {
@@ -1220,6 +1281,69 @@ mod tests {
             resolve_ref_commit(&repos2.source, "refs/heads/main").as_deref(),
             Some(base.as_str())
         );
+    }
+
+    /// Start a rebase of the branch checked out in `dir` that stops at once, with a clean tree.
+    fn stop_in_a_rebase(dir: &Path) {
+        git(
+            dir,
+            &["-c", "sequence.editor=echo break >", "rebase", "-i", "HEAD"],
+        );
+        assert_eq!(symbolic_head(dir), None, "HEAD is detached meanwhile");
+    }
+
+    /// `git rebase --abort` puts the branch back to its old commit, whatever it holds by then.
+    #[test]
+    fn a_branch_in_the_middle_of_a_rebase_is_not_moved() {
+        let repos = Repos::new("main");
+        let source = &repos.source;
+        let tip = |branch: &str| resolve_ref_commit(source, &format!("refs/heads/{branch}"));
+        let land_on = |target, last: Option<&str>| {
+            land(&LandingRequest {
+                goal_id: "G3",
+                canonical_repo: &repos.canonical,
+                source_repo: source,
+                default_branch: "main",
+                target,
+                last_landed_branch_sha: last,
+                guard: &repos.guard,
+            })
+            .unwrap()
+        };
+        let base = tip("main").unwrap();
+        let sha1 = repos.add_canonical_commit("app.txt", "v2\n", "card 1");
+
+        // The default branch: the goal goes to its own branch.
+        stop_in_a_rebase(source);
+        let out = land_on(LandingTarget::Main, None);
+        assert!(
+            matches!(&out, LandingOutcome::FellBackToBranch { ref_name, .. } if ref_name == "orch/G3"),
+            "{out:?}"
+        );
+        assert_eq!(tip("main"), Some(base));
+        assert_eq!(tip("orch/G3"), Some(sha1.clone()));
+        git(source, &["rebase", "--abort"]);
+
+        // The goal's branch, in a linked work tree: nothing takes its place.
+        let linked = repos._tmp.path().join("linked");
+        git(
+            source,
+            &["worktree", "add", "-q", linked.to_str().unwrap(), "orch/G3"],
+        );
+        stop_in_a_rebase(&linked);
+        repos.add_canonical_commit("app.txt", "v3\n", "card 2");
+        let out = land_on(LandingTarget::Branch, Some(&sha1));
+        assert!(
+            matches!(out, LandingOutcome::BranchDiverged { .. }),
+            "{out:?}"
+        );
+        assert_eq!(tip("orch/G3"), Some(sha1.clone()));
+
+        // Once the rebase is over and the branch let go, the same landing works.
+        git(&linked, &["rebase", "--abort"]);
+        git(&linked, &["checkout", "-q", "--detach"]);
+        let out = land_on(LandingTarget::Branch, Some(&sha1));
+        assert!(matches!(out, LandingOutcome::Landed { .. }), "{out:?}");
     }
 
     #[test]

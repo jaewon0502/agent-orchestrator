@@ -2019,6 +2019,16 @@ fn source_still_allowed(source: &Path, guard: &FolderGuard) -> Result<(), Landin
     }
 }
 
+/// `Err(BranchCheckedOut)` while a rebase of `full_ref` is not finished: the person is as much
+/// on that branch as with it checked out.
+fn branch_not_in_a_rebase(source: &Path, full_ref: &str) -> Result<(), LandingBlockReason> {
+    match landing::held_by_rebase(source, full_ref) {
+        Ok(false) => Ok(()),
+        Ok(true) => Err(LandingBlockReason::BranchCheckedOut),
+        Err(_) => Err(LandingBlockReason::GitFailed),
+    }
+}
+
 /// Whether a merge may update the work tree of the source at `source`: `false` when its config
 /// defines any filter driver, or the drivers cannot be listed, as checking files out runs their
 /// smudge and process filters. Undo has no branch to fall back to, so it blocks as landing's
@@ -2168,6 +2178,7 @@ fn precheck_landed_target(
         return Err(LandingBlockReason::BranchDiverged);
     }
 
+    branch_not_in_a_rebase(&source_canon, &full_ref)?;
     let checked_out_in = landing::checked_out_worktrees_for(&source_canon, &full_ref)
         .map_err(|_| LandingBlockReason::GitFailed)?;
     let checked_out_main = if landed.target == "main" {
@@ -2212,6 +2223,7 @@ fn apply_landed_target_revert(
     if landing::is_symbolic_ref(&prep.source_canon, &prep.full_ref) {
         return Err(LandingBlockReason::SymbolicRef);
     }
+    branch_not_in_a_rebase(&prep.source_canon, &prep.full_ref)?;
     let checked_out_in = landing::checked_out_worktrees_for(&prep.source_canon, &prep.full_ref)
         .map_err(|_| LandingBlockReason::GitFailed)?;
     if prep.target == "branch" && !checked_out_in.is_empty() {
@@ -2874,6 +2886,32 @@ pub(super) mod tests {
             undo_last(&mut f, NOW + 6.0).unwrap(),
             UndoLastOutcome::Undone { .. }
         ));
+    }
+
+    #[test]
+    fn an_undo_changes_nothing_while_the_landed_branch_is_being_rebased() {
+        let mut f = RepoFixture::new();
+        let landed = land_to_main(&mut f);
+        git_ok(
+            &f.source,
+            &["-c", "sequence.editor=echo break >", "rebase", "-i", "HEAD"],
+        );
+
+        let out =
+            execute_undo_goal(&mut f.conn, &f.canonical, Some(&f.source), "G3", NOW + 5.0).unwrap();
+        assert_eq!(
+            out,
+            UndoGoalOutcome::LandingBlocked {
+                branch: "main".to_owned(),
+                reason: LandingBlockReason::BranchCheckedOut,
+            }
+        );
+        assert_eq!(canonical_main(&f), landed);
+
+        git_ok(&f.source, &["rebase", "--abort"]);
+        let out =
+            execute_undo_goal(&mut f.conn, &f.canonical, Some(&f.source), "G3", NOW + 6.0).unwrap();
+        assert!(matches!(out, UndoGoalOutcome::Undone { .. }), "{out:?}");
     }
 
     #[test]
