@@ -34,6 +34,8 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 const MIN: (u16, u16) = (48, 15);
+/// From this width on, the work of a card stands beside the home (§26, §26.3).
+const BESIDE: u16 = 120;
 
 pub(super) fn labelled(locale: Locale, text: &DisplayText) -> String {
     let more = if text.truncated { "…" } else { "" };
@@ -892,6 +894,18 @@ impl Operate {
             self.draw_palette(l, room, b);
             return;
         };
+        let foot = self.foot(l, page.keys, r, b);
+        let r = if self.follows() && !self.goal_page && r.width >= BESIDE {
+            let left = r.width / 2;
+            let home = area(r, 0, 0, left, r.height - foot);
+            self.home.draw_behind(home, b);
+            for y in 0..home.height {
+                line(b, area(r, left, y, 1, 1), 0, "│", EDGE);
+            }
+            area(r, left + 1, 0, r.width, r.height)
+        } else {
+            r
+        };
         head.push(span(format!("  {}", page.head), WHITE));
         bar(b, r, 0, Line::from(head));
         let inner = area(r, 1, 0, r.width - 2, r.height);
@@ -905,7 +919,6 @@ impl Operate {
             Some(purpose) if purpose.one_line() => 3,
             Some(_) => 5,
         };
-        let foot = self.foot(l, page.keys, r, b);
         let status = self.status(l);
         let status_rows = status.as_ref().map_or(1, |(text, color)| {
             // The page keeps its head, a few lines and the mark that more follows.

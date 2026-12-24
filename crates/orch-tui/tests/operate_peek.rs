@@ -335,3 +335,44 @@ fn enter_on_a_card_without_an_attempt_leads_to_what_holds_it() {
     r.enter();
     assert_eq!(r.screen.notice(), Some(T::PeekNone));
 }
+
+/// In a wide window the work stands beside the home, so the cards stay in view (§26.3).
+#[test]
+fn a_wide_window_shows_the_work_beside_the_home() {
+    let mut r = on_card(&scenario("peek_testing"), "C00012");
+    r.size = (120, 40);
+    r.settle();
+    r.enter();
+    r.until_shown("npx vitest run");
+    let shown = r.draw();
+    let marked = shown.lines().find(|l| l.contains("C00012▸")).unwrap();
+    assert!(marked.contains('│'), "{shown}");
+    let title = ko_with(T::PeekTitle, &[("card", "C00012"), ("attempt", "A31")]);
+    assert!(shown.contains(&title), "{shown}");
+    // The keys belong to the work now, so the home names none of its own.
+    let enter = format!("Enter {}", ko(T::CardPeek));
+    for text in [&*enter, ko(T::SeeKey), ko(T::HomeSelect), ko(T::HomeFind)] {
+        assert!(!shown.contains(text), "{text}\n{shown}");
+    }
+    let foot = shown.lines().last().unwrap();
+    assert!(foot.contains(ko(T::StopKey)) && foot.contains(ko(T::KeysPeek)));
+    r.press(KeyCode::Down);
+    assert!(r.draw().contains("C00012▸"), "{}", r.draw());
+
+    // The log of the attempt takes the same place.
+    log_page(&r, 2, 3, 5);
+    r.key('r');
+    r.until_shown("line-2-4");
+    assert!(r.draw().contains("C00012▸"), "{}", r.draw());
+    r.press(KeyCode::Esc);
+    r.press(KeyCode::Esc);
+    let shown = r.draw();
+    assert!(shown.contains(&enter) && !shown.contains(&title), "{shown}");
+
+    // One column less, and the work takes the whole window.
+    r.size = (119, 40);
+    r.settle();
+    r.enter();
+    r.until_shown("npx vitest run");
+    assert!(!r.draw().contains("C00012▸"), "{}", r.draw());
+}

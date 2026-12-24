@@ -203,6 +203,8 @@ pub struct Maedeup {
     card_keys: String,
     /// The keys of the surrounding screen that work on the home now. The last one matters most.
     quick_keys: Vec<&'static str>,
+    /// Something beside the home has the keys, so the home names none of its own.
+    behind: Cell<bool>,
     /// How far the list of all keys is scrolled.
     help: Cell<u16>,
     /// The surrounding screen may act on this engine now.
@@ -246,6 +248,7 @@ impl Maedeup {
             named: RefCell::default(),
             card_keys: String::new(),
             quick_keys: Vec::new(),
+            behind: Cell::new(false),
             help: Cell::new(0),
             writable: false,
             moved: false,
@@ -838,6 +841,13 @@ impl Maedeup {
 }
 
 impl Maedeup {
+    /// Draw the home while a panel beside it has the keys.
+    fn draw_behind(&self, area: Rect, buf: &mut Buffer) {
+        self.behind.set(true);
+        self.draw_above(area, 0, buf);
+        self.behind.set(false);
+    }
+
     /// Draw in `area` without its last `taken` rows. The window did not change its size, so the
     /// place in a long text stays.
     fn draw_above(&self, area: Rect, taken: u16, buf: &mut Buffer) {

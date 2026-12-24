@@ -178,13 +178,10 @@ pub(super) fn draw(ui: &Maedeup, outer: Rect, b: &mut Buffer) {
                 GOLD
             },
         );
-        line(
-            b,
-            area(r, a.width - 6, 0, 6, 1),
-            0,
-            T::SeeKey.text(l),
-            MUTED,
-        );
+        if !ui.behind.get() {
+            let see = area(r, a.width - 6, 0, 6, 1);
+            line(b, see, 0, T::SeeKey.text(l), MUTED);
+        }
     }
     let pages = if ui.job_offset == 0 {
         "PgDn"
@@ -195,7 +192,9 @@ pub(super) fn draw(ui: &Maedeup, outer: Rect, b: &mut Buffer) {
     };
     let pages = T::HomeCardsKey.fill(l, &[("key", pages)]);
     let turns = tasks && ui.view.get().max_scroll > 0;
-    key_bar(ui, a, b, turns.then_some(&pages));
+    if !ui.behind.get() {
+        key_bar(ui, a, b, turns.then_some(&pages));
+    }
 }
 
 /// The bottom row: what acts on the selection, then the other keys that fit. The way to the list
@@ -630,7 +629,7 @@ fn decisions(ui: &Maedeup, a: Rect, b: &mut Buffer) {
         clipped(b, r, 1, risk, GOLD);
     }
     if r.height >= 3 {
-        let hint = if r.width < 73 || ui.cards_focused() {
+        let hint = if r.width < 73 || ui.cards_focused() || ui.behind.get() {
             String::new()
         } else if !ui.row_keys.is_empty() {
             ui.name_keys(usize::from(r.width / 2 - 2))
@@ -710,7 +709,7 @@ fn jobs(ui: &Maedeup, a: Rect, b: &mut Buffer, plan: Layout) {
     };
     let keys = span(format!(" {} ", ui.card_keys), WHITE);
     let free = usize::from(a.width).saturating_sub(40);
-    if framed && !ui.card_keys.is_empty() && keys.width() <= free {
+    if framed && !ui.card_keys.is_empty() && keys.width() <= free && !ui.behind.get() {
         let r = area(a, 1, 0, a.width - 2, 1);
         row(b, r, 0, Line::from(keys).right_aligned());
     }
