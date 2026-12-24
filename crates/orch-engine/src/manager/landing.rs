@@ -20,7 +20,7 @@ use std::ffi::OsString;
 use std::fs;
 use std::io::{ErrorKind, Read as _};
 use std::os::unix::ffi::OsStringExt as _;
-use std::os::unix::fs::MetadataExt as _;
+use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 
 use orch_contract::LandingTarget;
@@ -688,8 +688,17 @@ const MAX_REBASE_REFS_BYTES: u64 = 64 * 1024;
 /// Whether `file` has the line `full_ref`, or is there but cannot be read whole.
 fn may_name_ref(file: &Path, full_ref: &str) -> bool {
     let mut text = Vec::new();
-    let read =
-        fs::File::open(file).and_then(|f| f.take(MAX_REBASE_REFS_BYTES + 1).read_to_end(&mut text));
+    // Non-blocking, so a FIFO in its place cannot hold the open.
+    let opened = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(file);
+    let read = opened.and_then(|f| {
+        if !f.metadata()?.is_file() {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        f.take(MAX_REBASE_REFS_BYTES + 1).read_to_end(&mut text)
+    });
     match read {
         Ok(len) => {
             len as u64 > MAX_REBASE_REFS_BYTES
@@ -1386,6 +1395,24 @@ mod tests {
         git(&linked, &["checkout", "-q", "--detach"]);
         let out = land_on(LandingTarget::Branch, Some(&sha1));
         assert!(matches!(out, LandingOutcome::Landed { .. }), "{out:?}");
+    }
+
+    /// A folder that came from somebody else can hold a FIFO there, and no writer ever comes.
+    #[test]
+    fn a_fifo_in_place_of_a_rebase_file_holds_the_branch_and_not_the_manager() {
+        let repos = Repos::new("main");
+        let state = repos.source.join(".git/rebase-merge");
+        fs::create_dir(&state).unwrap();
+        let made = std::process::Command::new("mkfifo")
+            .arg(state.join("head-name"))
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let source = repos.source.clone();
+        std::thread::spawn(move || tx.send(held_by_rebase(&source, "refs/heads/main")));
+        let held = rx.recv_timeout(std::time::Duration::from_secs(20));
+        assert!(matches!(held, Ok(Ok(true))), "{held:?}");
     }
 
     #[test]
