@@ -969,6 +969,7 @@ screen_text! {
     FeedbackReceived = "result.feedback_received",
     Changed = "result.changed",
     TypedAhead = "result.typed_ahead",
+    LineWaits = "result.line_waits",
     RowHidden = "result.row_hidden",
     NotNow = "result.not_now",
     Expired = "result.expired",
