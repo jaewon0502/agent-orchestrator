@@ -8,15 +8,18 @@ use orch::planner::ManagedPlanner;
 use orch::probe::Probe;
 use orch::verifier::ManagedJudge;
 use orch::workers::{Bindings, ManagedPool};
+use orch_adapter_agy::AgyAdapter;
+use orch_adapter_claude::ClaudeAdapter;
+use orch_adapter_codex::CodexAdapter;
 use orch_contract::{Locale, MessageRef};
 use orch_engine::human::handler::Board;
 use orch_engine::human::server::ServerOptions;
-use orch_engine::manager::install;
 use orch_engine::manager::ports::{Clock as _, LiveJudge};
 use orch_engine::manager::resident::{Resident, Step};
 use orch_engine::manager::runtime::{self, Turn};
 use orch_engine::manager::turn::deadline;
 use orch_engine::manager::{Error, sample, watch};
+use orch_engine::manager::{install, pinned};
 use orch_engine::phase0::folder::{FolderGuard, inspect};
 use orch_engine::platform::daemon::{self, Services};
 use orch_engine::platform::promote::Platform;
@@ -222,6 +225,11 @@ fn platform(
             .map(str::to_owned)
             .collect()
     };
+    let probe = Probe {
+        paths: paths.clone(),
+        search: env::var_os("PATH").unwrap_or_default(),
+        home: Some(home.clone()),
+    };
     Ok(Arc::new(Platform {
         paths: paths.clone(),
         home,
@@ -234,6 +242,12 @@ fn platform(
         env: env::vars_os()
             .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
             .collect(),
+        clis: vec![
+            pinned::capability(&ClaudeAdapter),
+            pinned::capability(&AgyAdapter),
+            pinned::capability(&CodexAdapter),
+        ],
+        find: Arc::new(move |name| probe.find(name)),
         render: Arc::new(notice_text),
     }))
 }
