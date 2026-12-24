@@ -499,6 +499,9 @@ impl Operate {
                 let failed = self.design_failed(s);
                 if failed {
                     lines.push(Line::from(span(T::DesignFailed.text(l), RED)));
+                    if s.blueprint.is_some() {
+                        lines.push(Line::from(span(T::DesignBelow.text(l), RED)));
+                    }
                     lines.push(Line::from(span(T::DesignAgain.text(l), TEXT)));
                 }
                 match &s.blueprint {

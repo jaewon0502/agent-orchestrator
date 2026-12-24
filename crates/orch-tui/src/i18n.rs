@@ -324,6 +324,7 @@ screen_text! {
     NoGoalYet = "no_goal_yet",
     MakingBlueprint = "making_blueprint",
     DesignFailed = "design_failed",
+    DesignBelow = "design_below",
     DesignAgain = "design_again",
     MakingPlan = "making_plan",
     MakingReady = "making_ready",

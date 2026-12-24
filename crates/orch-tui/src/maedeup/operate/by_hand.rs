@@ -105,10 +105,15 @@ impl Hand {
     }
 }
 
+/// How a request names `base`: the empty form is no design that could change.
+fn named(base: BlueprintRef) -> Option<BlueprintRef> {
+    Some(base).filter(|b| b.version > 0)
+}
+
 impl Operate {
     /// Ask for the design in its strict form, or go on with what the person wrote on it.
     pub(super) fn open_design(&mut self, now: Instant) {
-        let Some(base) = self.displayed().filter(|_| self.ready(now)) else {
+        let Some(base) = self.changeable().filter(|_| self.ready(now)) else {
             return;
         };
         if self.counting().is_some() {
@@ -138,11 +143,18 @@ impl Operate {
         }
     }
 
-    /// The version on the page, while the person can still change it.
+    /// The version on the page, while the person can still change it. A design that could not be
+    /// made is an empty form, version 0.
     fn changeable(&self) -> Option<BlueprintRef> {
         let session = self.session().filter(|s| s.phase == Phase::Blueprint)?;
-        let open = session.blueprint.as_ref()?.confirmed.is_none();
-        self.displayed().filter(|_| open)
+        match &session.blueprint {
+            Some(bp) => self.displayed().filter(|_| bp.confirmed.is_none()),
+            None => self.design_failed(session).then(|| BlueprintRef {
+                goal_id: session.goal_id.clone(),
+                version: 0,
+                hash: String::new(),
+            }),
+        }
     }
 
     fn give_out(&mut self, base: BlueprintRef, now: Instant) {
@@ -150,7 +162,7 @@ impl Operate {
         if kept.is_some_and(|d| d.base == base && d.waits()) {
             (self.hand.goal, self.hand.due) = (base.goal_id, true);
         } else {
-            self.send(P::BlueprintExport {}, Some(base), false, now);
+            self.send(P::BlueprintExport {}, named(base), false, now);
         }
     }
 
@@ -170,7 +182,7 @@ impl Operate {
             }
             _ => return,
         };
-        let shown = self.displayed().filter(|b| b.version == version);
+        let shown = self.changeable().filter(|b| b.version == version);
         let (Some(ActionResult::BlueprintExport { toml, markdown, .. }), Some(base), true) =
             (self.result.take(), shown, self.goal_page)
         else {
@@ -290,7 +302,7 @@ impl Operate {
             toml: text.toml,
             markdown: text.markdown,
         };
-        self.send(params, Some(base), false, now);
+        self.send(params, named(base), false, now);
         self.hand.sent = self.sent.is_some();
     }
 }
