@@ -192,6 +192,7 @@ pub(crate) fn diagnostic(message: &str) -> ErrorKind {
         "error while reading the server response:",
         "request timed out",
         "failed to refresh token:",
+        "error sending request",
         "reconnecting",
     ]) {
         ErrorKind::Network
@@ -734,6 +735,11 @@ mod tests {
             ),
             (
                 "Failed to refresh token: 503 Service Unavailable",
+                Failure::Transient,
+            ),
+            // The login server could not be reached: the HTTP client's own text, without a prefix.
+            (
+                "error sending request for url (https://auth.openai.com/oauth/token)",
                 Failure::Transient,
             ),
             // The server's refusals, as core/tests/suite/compact.rs quotes them.
