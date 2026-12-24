@@ -19,8 +19,8 @@ orch-client = { workspace = true }
 orch-contract = { workspace = true }
 orch-engine = { workspace = true }
 orch-tui = { workspace = true }
+serde_json = { workspace = true }
 toml = { workspace = true }
 
 [dev-dependencies]
 orch-store = { workspace = true }
-serde_json = { workspace = true }

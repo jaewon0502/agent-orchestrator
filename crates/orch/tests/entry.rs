@@ -310,7 +310,7 @@ fn nothing_is_made_until_the_machine_is_ready_and_the_person_agrees() {
 
     let (code, text) = home.types(&[]).ends();
     assert_eq!(code, 1);
-    assert!(text.contains(&ko("open_no_claude")), "{text}");
+    assert!(text.contains(&ko("open_no_cli")), "{text}");
     home.claude();
     let (code, text) = home.types(&["make a page"]).ends();
     assert_eq!(code, 1);

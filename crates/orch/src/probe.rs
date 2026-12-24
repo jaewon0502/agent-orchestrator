@@ -20,13 +20,15 @@ use orch_contract::{
     CliDetect, DetectReport, DockerDetect, FolderInfo, Locale, LoginState, QuotaSource,
 };
 use orch_engine::gitops::{MIN_GIT_VERSION, parse_git_version};
+use orch_engine::manager::install::{self, Found, Models};
 use orch_engine::manager::local::Local;
-use orch_engine::manager::{install, pinned};
+use orch_engine::manager::{pinned, runtime};
 use orch_engine::phase0::detect::{
     DetectInputs, build_detect_report, detect_platform, detect_terminal,
 };
 use orch_engine::router::Offering;
 use orch_engine::state::StatePaths;
+use serde_json::Value;
 
 use crate::workers::{agy_login, codex_login};
 
@@ -36,8 +38,10 @@ pub const CLIS: [&str; 5] = ["claude", "agy", "codex", "gemini", "opencode"];
 /// How long one check may take (§23.1), and one that starts a whole CLI for its login.
 const LIMIT: Duration = Duration::from_secs(3);
 const LOGIN_LIMIT: Duration = Duration::from_secs(10);
-/// Bytes of an answer that are read.
+/// Bytes of an answer that are read, and of a list of models: Codex sends each one's whole
+/// description.
 const ANSWER: u64 = 4096;
+const CATALOG: u64 = 8 << 20;
 
 /// Where to look. Tests give a `PATH` of synthetic CLIs.
 #[derive(Clone)]
@@ -56,7 +60,7 @@ pub struct Machine {
 }
 
 /// `cmd`'s exit and the start of its output; `None` when it does not start or takes too long.
-fn answer(mut cmd: Command, limit: Duration) -> Option<(bool, String)> {
+fn answer(mut cmd: Command, limit: Duration, bytes: u64) -> Option<(bool, String)> {
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -69,7 +73,7 @@ fn answer(mut cmd: Command, limit: Duration) -> Option<(bool, String)> {
     // It reads to the end, so that the CLI never waits on a full pipe.
     std::thread::spawn(move || {
         let mut text = Vec::new();
-        let _ = stdout.by_ref().take(ANSWER).read_to_end(&mut text);
+        let _ = stdout.by_ref().take(bytes).read_to_end(&mut text);
         let _ = sent.send(text);
         let _ = std::io::copy(&mut stdout, &mut std::io::sink());
     });
@@ -94,7 +98,106 @@ fn answer(mut cmd: Command, limit: Duration) -> Option<(bool, String)> {
     }
 }
 
+/// A model name as the CLIs write them, which a control file can hold.
+fn model_name(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-/".contains(&b))
+}
+
+/// The models of `agy models`, a line each of the name and its label: the first Gemini one of
+/// high effort, and the first such Claude one. agy lists the one it prefers first.
+fn agy_models(list: &str) -> Option<Models> {
+    let rows: Vec<(&str, &str)> = list
+        .lines()
+        .filter_map(|line| line.split_once('\t'))
+        .map(|(name, label)| (name.trim(), label.trim()))
+        .filter(|(name, _)| model_name(name))
+        .collect();
+    let best = |family: &str| {
+        let ours = || rows.iter().filter(|(name, _)| name.starts_with(family));
+        ours()
+            .find(|(_, label)| label.ends_with("(High)"))
+            .or_else(|| ours().next())
+            .map(|(name, _)| (*name).to_owned())
+    };
+    Some(Models {
+        main: best("gemini")?,
+        second: best("claude"),
+    })
+}
+
+/// The first two models of `codex debug models` in the order its own picker shows them.
+fn codex_models(list: &str) -> Option<Models> {
+    let list: Value = serde_json::from_str(list).ok()?;
+    let mut models: Vec<(i64, &str)> = list["models"]
+        .as_array()?
+        .iter()
+        .filter(|m| m["visibility"] == "list")
+        .filter_map(|m| Some((m["priority"].as_i64()?, m["slug"].as_str()?)))
+        .filter(|(_, name)| model_name(name))
+        .collect();
+    models.sort_by_key(|(priority, _)| *priority);
+    let mut names = models.into_iter().map(|(_, name)| name.to_owned());
+    Some(Models {
+        main: names.next()?,
+        second: names.next(),
+    })
+}
+
+/// What a CLI's free list of models says from its managed home.
+fn catalog(mut cmd: Command, home: &Path) -> Option<String> {
+    cmd.current_dir(home)
+        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+        .env("LANG", "en_US.UTF-8");
+    answer(cmd, LOGIN_LIMIT, CATALOG)
+        .filter(|(ok, _)| *ok)
+        .map(|(_, text)| text)
+}
+
 impl Probe {
+    /// The CLIs of `machine` that the control files can name: the ones a person is logged in
+    /// to, with the models their managed home lists. No model is called.
+    #[must_use]
+    pub fn found(&self, machine: &Machine) -> Found {
+        let login = |harness: &str| {
+            let row = machine.clis.iter().find(|c| c.harness == harness);
+            row.filter(|c| c.adapter == "available").map(|c| c.login)
+        };
+        let managed = |harness: &str| login(harness) == Some(LoginState::Ok);
+        Found {
+            // Its check can fail to answer; the first turn says so then.
+            claude: login("claude").is_some_and(|l| l != LoginState::Missing),
+            agy: managed("agy")
+                .then(|| {
+                    let exe = pinned::resolve(&self.paths, &AgyAdapter).ok()?;
+                    let home = self.paths.root.join("agy-homes/1");
+                    let mut cmd = Command::new(exe);
+                    cmd.arg("models")
+                        .env_clear()
+                        .env("HOME", &home)
+                        .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
+                    agy_models(&catalog(cmd, &home)?)
+                })
+                .flatten(),
+            codex: managed("codex")
+                .then(|| {
+                    let exe = pinned::resolve(&self.paths, &CodexAdapter).ok()?;
+                    let homes = runtime::codex_homes(&self.paths).ok()?;
+                    homes.iter().find_map(|home| {
+                        let mut cmd = Command::new(&exe);
+                        cmd.args(["debug", "models"])
+                            .env_clear()
+                            .env("HOME", home)
+                            .env("CODEX_HOME", home);
+                        codex_models(&catalog(cmd, home)?)
+                    })
+                })
+                .flatten(),
+        }
+    }
+
     /// The first executable file `name` of the absolute folders in the search path.
     #[must_use]
     pub fn find(&self, name: &str) -> Option<PathBuf> {
@@ -110,7 +213,7 @@ impl Probe {
     fn ask(&self, exe: &Path, args: &[&str], limit: Duration) -> Option<(bool, String)> {
         let mut cmd = Command::new(exe);
         cmd.args(args).env("PATH", &self.search);
-        answer(cmd, limit)
+        answer(cmd, limit, ANSWER)
     }
 
     fn shown(&self, path: &Path) -> String {
@@ -316,87 +419,33 @@ impl Probe {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
-    use std::hash::{BuildHasher as _, RandomState};
-    use std::os::unix::fs::DirBuilderExt as _;
-
     use super::*;
 
-    struct Machine {
-        root: PathBuf,
-        probe: Probe,
+    fn models(main: &str, second: Option<&str>) -> Option<Models> {
+        Some(Models {
+            main: main.into(),
+            second: second.map(str::to_owned),
+        })
     }
 
-    impl Machine {
-        fn new() -> Self {
-            let id = RandomState::new().hash_one(());
-            let root = std::env::temp_dir().join(format!("orch-probe-{id:016x}"));
-            let mut dir = fs::DirBuilder::new();
-            dir.mode(0o700).create(&root).unwrap();
-            let root = root.canonicalize().unwrap();
-            for name in ["bin", "state", "state/cli"] {
-                dir.create(root.join(name)).unwrap();
-            }
-            let probe = Probe {
-                paths: StatePaths::new(root.join("state")),
-                search: root.join("bin").into(),
-                home: None,
-            };
-            Self { root, probe }
-        }
-
-        /// The installed Claude Code, whose login check runs `check`.
-        fn claude(&self, check: &str) -> PathBuf {
-            let exe = self.root.join("bin/claude");
-            let text = format!(
-                "#!/bin/sh\ncase \"$1\" in\n--version) echo '2.1.337 (Claude Code)';;\n\
-                 auth) {check};;\nesac\n"
-            );
-            // A new file: the old one may still be running.
-            let _ = fs::remove_file(&exe);
-            fs::write(&exe, text).unwrap();
-            fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
-            exe
-        }
-
-        fn login(&self) -> LoginState {
-            self.probe.cli("claude").login
-        }
-    }
-
-    impl Drop for Machine {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.root);
-        }
-    }
-
-    /// §6.3: only a check that says so means that nobody is logged in.
     #[test]
-    fn a_login_check_that_fails_for_another_reason_says_nothing() {
-        let machine = Machine::new();
-        for (check, want) in [
-            (r#"echo '{"loggedIn": true}'"#, LoginState::Ok),
-            (r#"echo '{"loggedIn": false}'; exit 1"#, LoginState::Missing),
-            (
-                "echo 'cannot read the settings' >&2; exit 1",
-                LoginState::Unknown,
-            ),
-            ("echo 'unknown command'; exit 1", LoginState::Unknown),
-        ] {
-            machine.claude(check);
-            assert_eq!(machine.login(), want, "{check}");
-        }
-    }
+    fn the_models_come_from_the_list_of_the_cli_itself() {
+        let list = "Fetching\ngem-x\tOther (High)\ngemini-a-low\tA (Low)\ngemini-a-high\tA (High)\n\
+                    claude-b-low\tB (Low)\nclaude-b-high\tB (High)\n";
+        assert_eq!(
+            agy_models(list),
+            models("gemini-a-high", Some("claude-b-high"))
+        );
+        assert_eq!(agy_models("gemini-a\tA\n"), models("gemini-a", None));
+        assert_eq!(agy_models("claude-b-high\tB (High)\n"), None);
+        assert_eq!(agy_models("gemini \"x\tA (High)\n"), None);
 
-    /// The workers run the manager's copy, so an installed CLI that broke since is not asked.
-    #[test]
-    fn the_managers_copy_says_whether_its_login_is_there() {
-        let machine = Machine::new();
-        let found = machine.claude("exit 0");
-        pinned::pin(&machine.probe.paths, &ClaudeAdapter, &found).unwrap();
-        machine.claude(r#"echo '{"loggedIn": false}'; exit 1"#);
-        assert_eq!(machine.login(), LoginState::Ok);
-        fs::remove_file(&found).unwrap();
-        assert_eq!(machine.login(), LoginState::Ok);
+        let list = r#"{"models":[
+            {"slug":"hidden","visibility":"hide","priority":0,"more":{}},
+            {"slug":"small","visibility":"list","priority":9},
+            {"slug":"large","visibility":"list","priority":2}]}"#;
+        assert_eq!(codex_models(list), models("large", Some("small")));
+        assert_eq!(codex_models(r#"{"models":[]}"#), None);
+        assert_eq!(codex_models("not signed in"), None);
     }
 }

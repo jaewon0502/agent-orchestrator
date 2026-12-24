@@ -142,20 +142,37 @@ fn google(slots: u8) -> Login {
     }
 }
 
+/// What a login check names before a route is applied (§23.1): no model is called, so any
+/// name does.
+fn any_model(harness: &str, route: &str, vendor: &str) -> Offering {
+    Offering {
+        id: Offering::make_id(harness, route, "default", Some("medium")),
+        harness: harness.into(),
+        route: route.into(),
+        model_alias: "default".into(),
+        model: "default".into(),
+        effort: Some("medium".into()),
+        model_vendor: vendor.into(),
+        limit_owner: format!("{vendor}:subscription"),
+    }
+}
+
 /// Whether a managed agy home is logged in, by the check its turns start with (§23.1). It
-/// needs the pinned CLI and an applied route; without them only a missing home is certain.
+/// needs the pinned CLI; without it only a missing home is certain.
 pub(crate) fn agy_login(paths: &StatePaths, offering: Option<&Offering>) -> LoginState {
     if !paths.root.join("agy-homes/1").is_dir() {
         return LoginState::Missing;
     }
+    let any = any_model("agy", "google_plan", "google");
     let check = || {
         let worker = Subscription::bind(
             paths,
             "doctor",
-            offering.ok_or(Transient)?,
+            offering.unwrap_or(&any),
             orch_adapter_agy::AgyAdapter,
             &account()?,
-            google(google_seats(paths)?),
+            // Without an applied policy there is one home, the default.
+            google(google_seats(paths).unwrap_or(1)),
             |_, _, _, _, _| None::<()>,
         )?;
         // Every home is in use by a turn: nothing is known of them now.
@@ -184,9 +201,11 @@ pub(crate) fn codex_login(paths: &StatePaths, offering: Option<&Offering>) -> Lo
     if homes.is_empty() {
         return LoginState::Missing;
     }
-    let (Some(offering), Ok(exe)) = (offering, pinned::resolve(paths, &CodexAdapter)) else {
+    let Ok(exe) = pinned::resolve(paths, &CodexAdapter) else {
         return LoginState::Unknown;
     };
+    let any = any_model("codex", "codex_chatgpt", "openai");
+    let offering = offering.unwrap_or(&any);
     let states: Vec<_> = homes
         .iter()
         .map(|home| {

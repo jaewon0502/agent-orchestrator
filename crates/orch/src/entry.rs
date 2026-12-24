@@ -45,6 +45,8 @@ const SHOWN: Duration = Duration::from_secs(10);
 const RETAKE: Duration = Duration::from_secs(1);
 /// The file under the state root that names the repository the manager serves.
 const SERVING: &str = "serving";
+/// The file under the state root that names the CLIs the person left out of the control files.
+const LEFT_OUT: &str = "left-out-clis";
 
 /// The installation, this folder and where to look for programs.
 pub(crate) struct Place {
@@ -124,7 +126,7 @@ fn failed(place: &Place, error: &InstallError) -> Reply {
             refuse(Msg::OpenFolderRefused, &[("folder", &shown(&place.cwd))])
         }
         InstallError::NoCommit => refuse(Msg::OpenNoCommit, &[]),
-        InstallError::NoCli => refuse(Msg::OpenNoClaude, &[]),
+        InstallError::NoCli => refuse(Msg::OpenNoCli, &[]),
         InstallError::Control => refuse(Msg::OpenControl, &[("config", &shown(&place.control))]),
         InstallError::Manager(e) => refuse(Msg::OpenFailed, &[("code", crate::diagnostic(e))]),
     }
@@ -223,18 +225,21 @@ impl Place {
         if !machine.git_ok {
             return Err(refuse(Msg::OpenNoGit, &[]));
         }
-        let ready = |harness: &str| {
-            let found = machine.clis.iter().find(|c| c.harness == harness);
-            found.map(|c| (c.adapter == "available", c.login))
-        };
         let applied = install::offerings(&self.paths).unwrap_or_default();
-        // The first control files name Claude Code only; later ones are the person's.
-        if applied.is_empty() {
-            match ready("claude") {
-                Some((true, LoginState::Missing)) => return Err(refuse(Msg::OpenNoLogin, &[])),
-                Some((true, _)) => {}
-                _ => return Err(refuse(Msg::OpenNoClaude, &[])),
-            }
+        // The first control files name every CLI that is logged in; later ones are the person's.
+        let found = if applied.is_empty() {
+            probe.found(&machine)
+        } else {
+            Found::default()
+        };
+        if applied.is_empty() && found.harnesses().is_empty() {
+            let any = machine.clis.iter().any(|c| c.adapter == "available");
+            let msg = if any {
+                Msg::OpenNoLogin
+            } else {
+                Msg::OpenNoCli
+            };
+            return Err(refuse(msg, &[]));
         }
         let cancelled = || Reply::out(1, line(L, Msg::OpenCancelled, &[]));
         if install::needs_upgrade(&self.paths).map_err(install)?
@@ -246,6 +251,7 @@ impl Place {
         let question = if applied.is_empty() {
             let args = [
                 ("found", clis(&machine, Msg::OpenFound).join("\n")),
+                ("used", found.harnesses().join(", ")),
                 ("state", shown(&self.paths.root)),
                 ("config", shown(self.config())),
                 ("folder", folder),
@@ -270,6 +276,9 @@ impl Place {
         if stopped && ask(&say(L, Msg::OpenStopped, &[])).is_none_or(|a| !a.is_empty()) {
             return Err(cancelled());
         }
+        if !applied.is_empty() {
+            self.offer(&probe, &machine, ask);
+        }
         // This runs the folder's own Python, so only after the questions.
         let Some(python) = probe.python(&self.cwd) else {
             return Err(refuse(Msg::OpenNoPython, &[]));
@@ -286,10 +295,6 @@ impl Place {
             install::lift_full_stop(&self.paths, now()).map_err(install)?;
         }
         if applied.is_empty() {
-            let found = Found {
-                claude: true,
-                ..Found::default()
-            };
             install::write_control(&self.control, &found).map_err(install)?;
             install::apply_first(&self.paths, &self.control, now()).map_err(install)?;
         }
@@ -314,6 +319,40 @@ impl Place {
             install::register(&self.paths, &self.cwd, &self.guard(), now()).map_err(install)?;
         tell(Msg::OpenStarting, &[]);
         self.spawn(&repo, &python)
+    }
+
+    /// Offer each CLI a person logged in to since the control files were made, once. Taken, it
+    /// becomes a change of those files, which the screen shows and asks about (§23.3).
+    fn offer(&self, probe: &Probe, machine: &Machine, ask: &mut dyn FnMut(&str) -> Option<String>) {
+        let left_out = self.paths.root.join(LEFT_OUT);
+        let mut declined = std::fs::read_to_string(&left_out).unwrap_or_default();
+        let new = |cli: &&orch_contract::CliDetect| {
+            cli.adapter == "available"
+                && cli.login == LoginState::Ok
+                && install::names(&self.control, &cli.harness) == Some(false)
+                && !declined.lines().any(|name| name == cli.harness)
+        };
+        let new: Vec<_> = machine.clis.iter().filter(new).cloned().collect();
+        for cli in new {
+            let harness = [("harness", cli.harness.as_str())];
+            if ask(&say(L, Msg::OpenFoundMore, &harness)).as_deref() == Some("y") {
+                let one = Machine {
+                    clis: vec![cli.clone()],
+                    ..machine.clone()
+                };
+                let added = install::add_to_control(&self.control, &probe.found(&one));
+                let msg = match added {
+                    Ok(names) if !names.is_empty() => Msg::OpenAdded,
+                    _ => Msg::OpenNotAdded,
+                };
+                tell(msg, &harness);
+            } else {
+                declined.push_str(&cli.harness);
+                declined.push('\n');
+                // Not kept, it is asked about again.
+                let _ = std::fs::write(&left_out, &declined);
+            }
+        }
     }
 
     /// Wait for the lock that a start holds until its manager answers.
@@ -787,6 +826,56 @@ mod tests {
             since: 0.0,
         });
         assert_eq!(left(&s), Left::Nothing);
+    }
+
+    /// The person's no is kept, and a CLI the files name is not asked about.
+    #[test]
+    fn a_cli_found_later_is_asked_about_once() {
+        let id = std::process::id();
+        let base = Path::new("/tmp").join(format!("orch-offer-{id}"));
+        let place = Place {
+            paths: StatePaths::new(base.join("state")),
+            control: base.join("config/control"),
+            cwd: base.clone(),
+            home: None,
+        };
+        install::prepare(&place.paths, place.config()).unwrap();
+        let found = Found {
+            claude: true,
+            ..Found::default()
+        };
+        install::write_control(&place.control, &found).unwrap();
+        let routes = || std::fs::read_to_string(place.control.join("routes.toml")).unwrap();
+        let before = routes();
+
+        let probe = place.probe();
+        let row = |harness: &str| orch_contract::CliDetect {
+            adapter: "available".into(),
+            login: LoginState::Ok,
+            ..probe.cli(harness)
+        };
+        let machine = Machine {
+            clis: vec![row("claude"), row("codex")],
+            docker: orch_contract::DockerDetect {
+                installed: false,
+                running: false,
+                version: None,
+                memory_gib: None,
+            },
+            git_ok: true,
+        };
+        let mut asked = Vec::new();
+        for _ in 0..2 {
+            place.offer(&probe, &machine, &mut |question| {
+                asked.push(question.to_owned());
+                Some(String::new())
+            });
+        }
+        let after = routes();
+        std::fs::remove_dir_all(&base).unwrap();
+        assert_eq!(asked.len(), 1, "{asked:?}");
+        assert!(asked[0].contains("codex"), "{asked:?}");
+        assert_eq!(after, before);
     }
 
     #[test]
