@@ -324,6 +324,9 @@ pub struct Operate {
     last_enter: Option<Instant>,
     /// The last key that asked a page for something, to tell a held key from a new press.
     last_act: Option<(KeyCode, usize, Instant)>,
+    /// The key that did not open the input line because its page was new, and when the last
+    /// letter after it came: the person may be typing the text already.
+    ahead: Option<(KeyCode, Instant)>,
     held: bool,
     /// The goal of the last request. The engine's question about it names no goal.
     asker: Option<String>,
@@ -509,6 +512,7 @@ impl Operate {
             row_since: None,
             last_enter: None,
             last_act: None,
+            ahead: None,
             held: false,
             asker: None,
             asked: None,
@@ -1567,6 +1571,9 @@ impl Operate {
             return false;
         }
         let code = latin;
+        if self.typed_ahead(code, now) {
+            return false;
+        }
         if code == Char('q') {
             return self.quit(now);
         }
@@ -1999,11 +2006,30 @@ impl Operate {
     }
 
     fn write(&mut self, purpose: Purpose, now: Instant) {
-        if let Some(goal) = self.goal.clone()
-            && self.ready(now)
-        {
+        let Some(goal) = self.goal.clone() else {
+            return;
+        };
+        if self.ready(now) {
             self.open_line(goal, purpose);
+        } else if self.notice() == Some(T::Changed) {
+            self.ahead = self.last_act.map(|(code, ..)| (code, now));
         }
+    }
+
+    /// Whether this key belongs to a text that the person began to type before its input line
+    /// could open. Its letters would run other keys, and its Enter would approve the page.
+    fn typed_ahead(&mut self, code: KeyCode, now: Instant) -> bool {
+        let Some((opens, at)) = self.ahead.take() else {
+            return false;
+        };
+        let text = matches!(code, KeyCode::Char(_) | KeyCode::Enter);
+        if !text || code == opens || now.saturating_duration_since(at) > 2 * SETTLE {
+            return false;
+        }
+        // The Enter ends the text.
+        self.ahead = (code != KeyCode::Enter).then_some((opens, now));
+        self.tell(T::TypedAhead);
+        true
     }
 
     fn open_line(&mut self, goal: String, purpose: Purpose) {
@@ -2398,6 +2424,9 @@ impl Operate {
             return false;
         }
         self.send(P::BlueprintHold { goal_id }, None, false, now);
+        if code == KeyCode::Char('e') {
+            self.ahead = Some((code, now));
+        }
         asks
     }
 

@@ -15,14 +15,14 @@ use crate::{
     input::Focus,
     interaction::editor::Editor,
     maedeup::{
-        mapping::{marked, notice, plain},
+        mapping::{marked, notice, plain, playbook},
         theme::*,
     },
 };
 use orch_contract::{
     ActionKind, AnswerChoice, ApprovalMode, DisplayText, EngineState, FolderKind,
     GoalPhase as Phase, LeaseState, LimitRow, Locale, MessageKey, MessageRef, Phase0Session,
-    PlainMessageRef, PlanningWait, PrepareStep, Question, RunMode, StepStatus, Violation,
+    PlainMessageRef, PlanningWait, PrepareStep, Question, RunMode, Scalar, StepStatus, Violation,
 };
 use ratatui::{
     buffer::Buffer,
@@ -229,6 +229,9 @@ fn progress(l: Locale, s: &Phase0Session, limits: &[LimitRow], out: &mut Vec<Lin
                 span(format!("{}  ", card.milestone.as_str()), GEMINI),
                 span(labelled(l, &card.title), TEXT),
             ]));
+            for note in card.notes.iter().flatten() {
+                out.push(Line::from(span(format!("      {}", notice(l, note)), GOLD)));
+            }
         }
     }
     for action in s.failure.iter().flat_map(|menu| &menu.actions) {
@@ -482,6 +485,9 @@ impl Operate {
             route_wait(l, wait, &mut lines);
         }
         let mut focus = None;
+        if matches!(s.phase, Phase::Intake | Phase::Questioning) {
+            self.guess(l, s, &mut lines);
+        }
         match s.phase {
             Phase::Questioning if self.at_input => Self::input_lines(l, s, &mut lines),
             Phase::Questioning if !s.questions.is_empty() => {
@@ -551,6 +557,26 @@ impl Operate {
             keys: self.keys(s),
             lines,
             focus,
+        }
+    }
+
+    /// Why the questions may not fit the goal, and which kind of work orch takes it for (§25.1).
+    fn guess(&self, l: Locale, s: &Phase0Session, out: &mut Vec<Line<'static>>) {
+        let banners = self.snapshot().into_iter().flat_map(|s| &s.banners);
+        let goal = Scalar::Str(s.goal_id.clone());
+        let fixed = banners.map(|b| &b.message).find(|m| {
+            m.key == MessageKey::Phase0FixedQuestions && m.args.get("goal_id") == Some(&goal)
+        });
+        if let Some(fixed) = fixed {
+            out.push(Line::from(span(notice(l, fixed), GOLD)));
+        }
+        if let Some(guess) = &s.playbook_guess {
+            let values = [
+                ("playbook", playbook(l, guess.playbook)),
+                ("why", &notice(l, &guess.reason)),
+            ];
+            let text = T::PlaybookGuess.fill(l, &values);
+            out.push(Line::from(span(text, MUTED)));
         }
     }
 
