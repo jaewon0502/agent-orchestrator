@@ -8,6 +8,7 @@ use super::{
     page::{Found, Look, Request},
 };
 use crate::interaction::editor::Editor;
+use orch_client::intent::{self, Intent};
 use orch_contract::{ApprovalMode, FolderInfo, FolderKind, PlaybookKind};
 use ratatui::crossterm::event::KeyCode;
 use serde_json::json;
@@ -128,6 +129,9 @@ impl Operate {
             return self.tell(T::FilesChanged);
         }
         let draft = self.draft.get_mut().as_ref();
+        if let Some(intent) = draft.and_then(|d| intent::read(d.editor.text())) {
+            return self.propose(intent, now);
+        }
         if draft.is_some_and(|d| !attach::sentence_fits(d.editor.text())) {
             return self.tell(T::TooLong);
         }
@@ -143,6 +147,45 @@ impl Operate {
             Some(FolderKind::Refused) => self.tell(T::FolderRefused),
             _ => self.tell(T::LoadFailed),
         }
+    }
+
+    /// The sentence names something orch already does (§18.1). It is shown first, like every
+    /// other action, and a hold is lifted on its own row, where its choices are.
+    fn propose(&mut self, intent: Intent, now: Instant) {
+        let params = match intent {
+            Intent::Act(params) => params,
+            Intent::Release(id) => {
+                let row = self.snapshot().and_then(|s| {
+                    let row = intent::held(s, &id)?;
+                    let target = row.target.as_ref()?;
+                    let card = s.cards.iter().find(|c| c.card_id == target.id)?;
+                    Some((card.goal_id.clone(), row.item_id.clone()))
+                });
+                let Some((goal, row)) = row else {
+                    return self.tell(T::NotHeld);
+                };
+                self.compose = None;
+                self.draft.replace(None);
+                self.show(goal, now);
+                return self.keep_row(Some(row), now);
+            }
+        };
+        let title = match &params {
+            P::Stop { target: None, .. } => T::AskStopAll,
+            P::Stop { .. } => T::AskStop,
+            P::Pause { .. } => T::AskPause,
+            P::Resume { target: None, .. } => T::AskResumeAll,
+            _ => T::AskResume,
+        };
+        let detail = match &params {
+            P::Stop { target, .. } | P::Resume { target, .. } => target.clone(),
+            _ => None,
+        };
+        let request = Request {
+            target: None,
+            ..Request::about("", params)
+        };
+        self.ask_first(title, detail, request, now);
     }
 
     pub(super) fn choose_folder(&mut self, code: KeyCode, now: Instant) {

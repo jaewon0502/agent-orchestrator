@@ -19,6 +19,20 @@ fn empty_home(kind: &str) -> Rig {
     Rig::start(&data, 0.0, OPERATE)
 }
 
+/// The home of a folder with a goal at work, whose page would open first.
+fn home_at_work() -> Rig {
+    let mut data = scenario("home_running");
+    data["queries"]["folder"] = scenario("s0_plain_folder")["queries"]["folder"].clone();
+    data["queries"]["folder"]["kind"] = json!("git");
+    data["responses"] = json!([{"match": {"action": "stop"},
+        "response": {"request_id": "", "status": "done"}}]);
+    let mut r = Rig::start(&data, 0.0, OPERATE);
+    r.press(KeyCode::Esc);
+    assert_eq!(r.screen.open_goal(), None);
+    r.settle();
+    r
+}
+
 fn write(r: &mut Rig, text: &str) {
     r.key('/');
     for c in text.chars() {
@@ -62,6 +76,54 @@ fn a_sentence_starts_a_goal_and_its_page_opens() {
         assert!(!r.screen.busy());
         assert_eq!(r.phase(), GoalPhase::Blueprint);
     }
+}
+
+/// §18.1: a sentence that names something orch already does is shown as that and waits for
+/// Enter. It starts no goal.
+#[test]
+fn a_sentence_that_names_an_action_asks_first_and_starts_no_goal() {
+    let mut r = home_at_work();
+    write(&mut r, "C00012 멈춰 줘");
+    r.enter();
+    let shown = r.draw();
+    assert!(shown.contains(ko(T::AskStop)) && shown.contains("C00012"));
+    r.settle();
+    r.press(KeyCode::Esc);
+    assert_eq!(r.screen.notice(), Some(T::Cancelled));
+    assert!(r.none_sent());
+    // The sentence is still there.
+    r.settle();
+    r.enter();
+    r.settle();
+    r.enter();
+    r.until("the stop", |r| !r.sent().is_empty() && !r.screen.busy());
+    let stop = ActionParams::Stop {
+        scope: "card".into(),
+        target: Some("C00012".into()),
+    };
+    assert_eq!(r.sent().len(), 1);
+    assert_eq!(r.sent()[0].params, stop);
+    assert!(r.screen.cursor().is_none());
+}
+
+/// A hold has more than one way out, so its row opens with them and nothing is sent.
+#[test]
+fn a_sentence_about_a_hold_opens_its_row() {
+    let mut r = home_at_work();
+    write(&mut r, "L99 보류 풀어 줘");
+    r.enter();
+    assert_eq!(r.screen.notice(), Some(T::NotHeld));
+    r.press(KeyCode::Esc);
+    r.settle();
+    write(&mut r, "L19 보류 풀어 줘");
+    r.enter();
+    assert_eq!(r.screen.open_goal(), Some("G3"));
+    r.settle();
+    assert!(r.screen.cursor().is_none());
+    assert!(r.none_sent());
+    let shown = r.draw();
+    let picked = |line: &str| line.contains('▸') && line.contains("장소 사진 가져오기");
+    assert!(shown.lines().any(picked), "{shown}");
 }
 
 #[test]

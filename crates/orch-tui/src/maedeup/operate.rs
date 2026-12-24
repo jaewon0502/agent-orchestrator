@@ -1112,6 +1112,9 @@ impl Operate {
             ActionStatus::Done | ActionStatus::Accepted => {
                 if sent.from_draft {
                     self.draft.replace(None);
+                } else if self.compose.is_some() {
+                    // The sentence named an action, so it starts no goal (§18.1).
+                    self.close_compose(now);
                 }
                 let accepted = response.status == ActionStatus::Accepted;
                 // The engine calls feedback done once it is stored. Only a later receipt event
