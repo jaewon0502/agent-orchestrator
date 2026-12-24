@@ -24,9 +24,9 @@ use std::time::{Duration, Instant};
 use orch_client::{EngineClient as _, SocketAccess, SocketClient};
 use orch_contract::{
     ActionKind, ActionParams, ActionRequest, ActionResponse, ActionResult, ActionStatus, CardKind,
-    CardState, DisplayText, EstimateTier, EtaEstimate, Expect, GoalPhase, LandingTarget,
-    LimitSafety, MessageKey, MessageRef, Milestone, PlanCard, PlanPreview, PlaybookKind,
-    PremiseReport, Scalar, TargetRef, TextOrigin, TodoKind, ids::Kind,
+    CardSpecView, CardState, DisplayText, EstimateTier, EtaEstimate, Expect, GoalPhase,
+    LandingTarget, LimitSafety, MessageKey, MessageRef, Milestone, PlanCard, PlanPreview,
+    PlaybookKind, PremiseReport, Scalar, TargetRef, TextOrigin, TodoKind, ids::Kind,
 };
 use orch_engine::hold_actions::{hint_kv_key, workspace_kv_key};
 use orch_engine::human::handler::{Board, Desk};
@@ -1728,19 +1728,40 @@ fn hold_diagnosis_and_all_seven_recovery_actions_over_real_unix_socket() {
         .unwrap();
     assert_eq!(pinned.as_deref(), Some("offering-b"));
 
-    // 3. HoldEditCard via Diagnosis (human_only modal).
+    // 3. HoldEditCard via Diagnosis (human_only modal), with the text the card_spec query gives.
+    let item3 = find_unhold(link.snapshot().unwrap(), "C00003");
+    let diag3 = link.diagnosis(&item3).unwrap();
+    let mut direct = SocketClient::foreground(eng.sock.clone());
+    direct.hello().unwrap();
+    let mut card_spec = |args| direct.query("card_spec", &args);
+    let spec = card_spec(json!({"card_id": "C00003"})).unwrap();
+    let spec: CardSpecView = serde_json::from_value(spec).unwrap();
+    assert_eq!(
+        (spec.goal_id.as_str(), spec.card_id.as_deref()),
+        ("G1", Some("C00003"))
+    );
+    for args in [
+        json!({}),
+        json!({"card_id": "G1"}),
+        json!({"goal_id": "G1", "card_id": "C00003"}),
+    ] {
+        assert!(card_spec(args.clone()).is_err(), "{args}");
+    }
+    let mut edited: serde_json::Value = serde_json::from_str(&spec.cards_json).unwrap();
+    edited["instructions"] = json!("Updated instructions");
+    let edit = |base: &str| ActionParams::HoldEditCard {
+        card_id: "C00003".into(),
+        card_json: edited.to_string(),
+        base_hash: Some(base.into()),
+    };
+    // The card is not the one that was edited.
+    let other = edit(&"0".repeat(64));
+    let other = link.act_on_diagnosis("h-edit-old".into(), &diag3, other);
+    assert_eq!(other.unwrap().status, ActionStatus::Stale);
     let item3 = find_unhold(link.snapshot().unwrap(), "C00003");
     let diag3 = link.diagnosis(&item3).unwrap();
     let m3 = link
-        .act_on_diagnosis(
-            "h-edit".into(),
-            &diag3,
-            ActionParams::HoldEditCard {
-                card_id: "C00003".into(),
-                card_json: json!({"instructions": "Updated instructions"}).to_string(),
-                base_hash: None,
-            },
-        )
+        .act_on_diagnosis("h-edit".into(), &diag3, edit(&spec.hash))
         .unwrap();
     assert_eq!(m3.status, ActionStatus::NeedsConfirm);
     let ch3 = m3.challenge.unwrap();

@@ -22,6 +22,7 @@ use crate::manager::resident::{Resident, Step as Tick};
 use crate::peercheck::{PeerLevel, PeerVerdict};
 use crate::phase0::session::StartSessionRequest;
 use crate::test_program::install;
+use crate::uxview::card_spec;
 
 const QUESTIONS: &str = r#"{"questions":[{"topic":"scope","prompt":"Where do notes live?","options":["A file","A database","Memory"]}]}"#;
 const NO_QUESTIONS: &str = r#"{"questions":[]}"#;
@@ -1538,9 +1539,18 @@ fn a_plan_refused_three_times_asks_a_person_who_can_have_it_made_again() -> Test
 
 /// The answer to the person's own card file for the goal of `room`.
 fn replaced(room: &mut Room, cards_json: String) -> Test<ActionResponse> {
+    replaced_from(room, cards_json, None)
+}
+
+/// As [`replaced`], for a file that was made from the cards with the hash `base_hash`.
+fn replaced_from(
+    room: &mut Room,
+    cards_json: String,
+    base_hash: Option<String>,
+) -> Test<ActionResponse> {
     let params = ActionParams::LaunchReplaceCards {
         cards_json,
-        base_hash: None,
+        base_hash,
     };
     let req = ActionRequest {
         request_id: "replace".into(),
@@ -1611,6 +1621,32 @@ fn a_card_file_of_the_person_is_checked_before_it_replaces_the_plan() -> Test {
     let s = room.goal().session;
     assert_eq!(s.phase, GoalPhase::Launching);
     assert_eq!(s.plan.ok_or("no plan")?.cards[0].title.text, "My own title");
+    Ok(())
+}
+
+/// The plan as the text a person edits (§27.10 `CardSpecView`), and back.
+#[test]
+fn an_edited_plan_replaces_only_the_plan_it_was_made_from() -> Test {
+    let mut room = Room::new(ApprovalMode::ReviewImportant)?;
+    let script = Script::new(&[NO_QUESTIONS, &design("Notes"), &cards()]);
+    run_until_settled(&room, &script);
+    let id = room.goal.clone();
+    assert_eq!(card_spec::plan(&room.db, &id)?, None);
+    room.confirm();
+    run_until_settled(&room, &script);
+    let shown = card_spec::plan(&room.db, &id)?.ok_or("no cards")?;
+    assert_eq!(shown.hash, crate::hex::sha256(&shown.cards_json));
+    assert_eq!(shown.card_id, None);
+
+    let mine = shown.cards_json.replacen("Do it", "Do it well", 1);
+    let answer = replaced_from(&mut room, mine.clone(), Some(shown.hash.clone()))?;
+    assert_eq!(answer.status, ActionStatus::Done, "{answer:?}");
+    let now = card_spec::plan(&room.db, &id)?.ok_or("no cards")?;
+    assert_eq!(now.cards_json, mine);
+    // The same edit again was made from the plan before this one.
+    let answer = replaced_from(&mut room, shown.cards_json, Some(shown.hash))?;
+    assert_eq!(answer.status, ActionStatus::Stale);
+    assert_eq!(card_spec::plan(&room.db, &id)?, Some(now));
     Ok(())
 }
 

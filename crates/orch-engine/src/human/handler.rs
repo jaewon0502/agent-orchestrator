@@ -56,7 +56,7 @@ mod accepted;
 use self::accepted::{Job, Refusal, Task, refuse_undo};
 use super::confirm::{Admit, Ask, ConfirmGate, Known, request_hash};
 use super::server::{EventSource, Handler, PeerContext};
-use super::wire::{ErrorCode, WireError};
+use super::wire::{ErrorCode, MAX_MESSAGE_BYTES, WireError};
 use crate::diff::{DiffError, diff_view, valid_relative_path};
 use crate::feedback::{SubmitOutcome, submit_feedback};
 use crate::gitops::{Canonical, CollectOpts, Git, GitOptions, WIP_PREFIX, check_attempt_id};
@@ -116,6 +116,7 @@ use crate::state::StatePaths;
 use crate::uxview::briefing::{
     DEFAULT_BRIEFINGS_LIMIT, MAX_CACHED_BRIEFINGS, decode_raw_briefing, load_recent_briefings,
 };
+use crate::uxview::card_spec;
 use crate::uxview::diagnosis::{load_diagnosis, route_option};
 use crate::uxview::doctor::load_last_report as load_doctor_report;
 use crate::uxview::peek::PeekStore;
@@ -137,6 +138,10 @@ pub const HEARTBEAT: Duration = Duration::from_millis((HEARTBEAT_S * 1000.0) as 
 /// A finished answer is kept by the gate instead, the newest
 /// [`ANSWERS_KEPT`](crate::human::confirm::ANSWERS_KEPT).
 const TAKEN_KEPT: usize = 256;
+
+/// The longest text of `card_spec`, as it is written in a message: more could neither be answered
+/// nor come back in the action that takes it.
+const MAX_CARD_SPEC_BYTES: usize = MAX_MESSAGE_BYTES - 4096;
 
 /// What the manager thread receives besides worker completions.
 pub enum Inbox {
@@ -1309,9 +1314,8 @@ impl Board {
     /// `cli_recheck`, `cred_connect`, `offering_enable`, `offering_disable`, and `control_apply` or
     /// `settings_*` with a control folder.
     ///
-    /// `landing_apply` with a branch and card files with a `base_hash` are refused: the engine
-    /// does not obey those two parameters, and to leave them out would do something else than
-    /// the person asked for.
+    /// `landing_apply` with a branch is refused: the engine does not obey it, and to leave it out
+    /// would do something else than the person asked for.
     fn runs(&self, params: &ActionParams) -> bool {
         match params {
             ActionParams::Stop { .. }
@@ -1340,9 +1344,7 @@ impl Board {
             | ActionParams::PrepareCancel {}
             | ActionParams::LaunchNow {}
             | ActionParams::LaunchRevise { .. }
-            | ActionParams::LaunchReplaceCards {
-                base_hash: None, ..
-            }
+            | ActionParams::LaunchReplaceCards { .. }
             | ActionParams::LaunchHold {}
             | ActionParams::LaunchSeedOnly {}
             | ActionParams::LandingApply { branch: None, .. }
@@ -1350,9 +1352,7 @@ impl Board {
             | ActionParams::UndoGoal { .. }
             | ActionParams::HoldRetryHint { .. }
             | ActionParams::HoldRetryRoute { .. }
-            | ActionParams::HoldEditCard {
-                base_hash: None, ..
-            }
+            | ActionParams::HoldEditCard { .. }
             | ActionParams::HoldAcceptReplan { .. }
             | ActionParams::HoldSkipCard { .. }
             | ActionParams::HoldOpenWorkspace { .. }
@@ -1639,8 +1639,12 @@ impl Board {
                 &["planning", "launching"],
                 |conn, goal| drive::revise_plan(conn, goal, text, now),
             )),
-            ActionParams::LaunchReplaceCards { cards_json, .. } => {
-                Some(self.launch_replace_cards_action(conn, req, cards_json, now))
+            ActionParams::LaunchReplaceCards {
+                cards_json,
+                base_hash,
+            } => {
+                let base = base_hash.as_deref();
+                Some(self.launch_replace_cards_action(conn, req, cards_json, base, now))
             }
             ActionParams::PrepareRetry {} => Some(prepare_retry_action(conn, req, now)),
             ActionParams::PrepareBackToBlueprint {} => {
@@ -1678,12 +1682,19 @@ impl Board {
         conn: &mut Connection,
         req: &ActionRequest,
         cards_json: &str,
+        base_hash: Option<&str>,
         now: f64,
     ) -> Result<ActionResponse, ()> {
         let goal_id = match resolve_phase0_goal(conn, req, &["planning", "launching"], false)? {
             Ok(gid) => gid,
             Err(resp) => return Ok(resp),
         };
+        if base_hash.is_some() {
+            let shown = card_spec::plan(conn, &goal_id).map_err(drop)?;
+            if shown.as_ref().map(|s| s.hash.as_str()) != base_hash {
+                return Ok(crate::control::stale(req.request_id.clone()));
+            }
+        }
         let Some(goal) = orch_store::read::get_goal(conn, &goal_id).map_err(drop)? else {
             return Ok(not_found_response(req));
         };
@@ -2520,6 +2531,15 @@ impl Board {
                     .is_some_and(|routes| routes.iter().all(|o| o.id != *offering_id));
                 if stopped || other_role {
                     return Ok(Some(bad_request_response(req)));
+                }
+            }
+            ActionParams::HoldEditCard {
+                base_hash: Some(base),
+                ..
+            } => {
+                let shown = card_spec::card(conn, card_id).map_err(drop)?;
+                if shown.is_none_or(|s| s.hash != *base) {
+                    return Ok(Some(crate::control::stale(req.request_id.clone())));
                 }
             }
             ActionParams::HoldAcceptReplan { .. } => {
@@ -3483,6 +3503,19 @@ impl EngineHandler {
         }
     }
 
+    /// The database of the snapshot on screen, to read only.
+    fn read_only(&self) -> Result<Connection, WireError> {
+        let cache = lock(&self.board.briefings);
+        let cache = cache
+            .as_ref()
+            .ok_or_else(|| WireError::new(ErrorCode::Busy))?;
+        let db_path = cache
+            .db_path
+            .as_ref()
+            .ok_or_else(|| WireError::new(ErrorCode::NotFound))?;
+        orch_store::open_read_only(db_path).map_err(|_| WireError::new(ErrorCode::Internal))
+    }
+
     fn forward(
         &self,
         req: ActionRequest,
@@ -3843,6 +3876,22 @@ fn parse_plan_args(args: &Map<String, Value>) -> Result<&str, WireError> {
     parse_canonical_id(goal_id, Some(Kind::Goal))
         .map_err(|_| WireError::new(ErrorCode::BadRequest))?;
     Ok(goal_id.as_str())
+}
+
+/// The one goal or card of `card_spec{goal_id | card_id}`.
+fn parse_card_spec_args(args: &Map<String, Value>) -> Result<(Kind, &str), WireError> {
+    let bad = || WireError::new(ErrorCode::BadRequest);
+    let mut args = args.iter();
+    let (Some((key, Value::String(id))), None) = (args.next(), args.next()) else {
+        return Err(bad());
+    };
+    let kind = match key.as_str() {
+        "goal_id" => Kind::Goal,
+        "card_id" => Kind::Card,
+        _ => return Err(bad()),
+    };
+    parse_canonical_id(id, Some(kind)).map_err(|_| bad())?;
+    Ok((kind, id))
 }
 
 /// What became of a manual fix the person said is done.
@@ -5863,6 +5912,27 @@ impl Handler for EngineHandler {
                     return Err(WireError::new(ErrorCode::NotFound));
                 }
                 serde_json::to_value(plan).map_err(|_| WireError::new(ErrorCode::Internal))
+            }
+            "card_spec" => {
+                let subject = parse_card_spec_args(args)?;
+                if feed.is_none() {
+                    return Err(WireError::new(ErrorCode::Busy));
+                }
+                drop(feed);
+                let ro = self.read_only()?;
+                let view = match subject {
+                    (Kind::Card, id) => card_spec::card(&ro, id),
+                    (_, id) => card_spec::plan(&ro, id),
+                }
+                .map_err(|_| WireError::new(ErrorCode::Internal))?
+                .ok_or_else(|| WireError::new(ErrorCode::NotFound))?;
+                let sent = Value::from(view.cards_json.as_str()).to_string();
+                if sent.len() > MAX_CARD_SPEC_BYTES
+                    || view.card_id.is_some() && view.cards_json.len() > MAX_CARD_JSON_BYTES
+                {
+                    return Err(WireError::new(ErrorCode::Refused));
+                }
+                serde_json::to_value(view).map_err(|_| WireError::new(ErrorCode::Internal))
             }
             _ => Err(WireError::new(ErrorCode::NotFound)),
         }
@@ -8229,24 +8299,6 @@ mod tests {
         let response = answer(&mut conn, &Board::new(), &req, 0, 2_000.0).unwrap();
         assert_eq!(response.error.expect("an error").code, "refused");
         assert!(response.challenge.is_none());
-    }
-
-    #[test]
-    fn a_parameter_the_engine_does_not_obey_yet_refuses_the_action() {
-        // To leave `base_hash` out would replace cards the person has not seen.
-        for (base_hash, refused) in [(None, false), (Some("sha".to_owned()), true)] {
-            let mut conn = Fixture::new().conn();
-            let req = request(
-                ActionKind::LaunchReplaceCards,
-                ActionParams::LaunchReplaceCards {
-                    cards_json: "[]".into(),
-                    base_hash,
-                },
-            );
-            let response = answer(&mut conn, &Board::new(), &req, 0, 2_000.0).unwrap();
-            assert_eq!(response.status, ActionStatus::Rejected);
-            assert_eq!(response.error.unwrap().code == "refused", refused);
-        }
     }
 
     #[test]

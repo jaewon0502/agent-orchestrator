@@ -10,6 +10,7 @@
 //! the orchestration view, why a card waits) is added by [`explained`].
 
 pub mod briefing;
+pub(crate) mod card_spec;
 pub mod diagnosis;
 mod diff;
 pub mod doctor;
