@@ -1571,7 +1571,10 @@ fn draw_hold(v: &View, row: &TodoItem, d: &FailureDiagnosis, out: &mut Lines) ->
     }
     out.push(Line::default());
     let (first, second, third) = &d.summary;
-    for (n, text) in [first, second, third].into_iter().enumerate() {
+    // The engine repeats a line where it has nothing else to say of the hold.
+    let mut summary = vec![first, second, third];
+    summary.dedup();
+    for (n, text) in summary.into_iter().enumerate() {
         let text = format!("{}. {}", n + 1, notice(l, text));
         out.push(Line::from(span(text, TEXT)));
     }
