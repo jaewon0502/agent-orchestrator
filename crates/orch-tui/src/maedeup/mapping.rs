@@ -369,6 +369,17 @@ impl Stall<'_> {
     fn blocks(&self, s: &Snapshot, engine_blocked: bool) -> bool {
         let asked = |kind| s.todo.decide_now.iter().any(|item| item.kind == kind);
         match self.why {
+            T::StallNoRoute => {
+                // A limit that is used up has no row of its own.
+                let mut skipped = s.orchestration.roles.iter().flat_map(|role| &role.skipped);
+                let mut stops = s.engine.stops.iter();
+                skipped.any(|route| route.reason.key == MessageKey::RouteSkipLimitExhausted)
+                    || !(asked(TodoKind::CredentialMissing)
+                        || asked(TodoKind::AgyLogin)
+                        || asked(TodoKind::CliStopped)
+                        || asked(TodoKind::ResumeScope)
+                            && stops.any(|s| matches!(s.scope.as_str(), "vendor" | "offering")))
+            }
             T::StallLease => !engine_blocked,
             T::StallAdmission => s.places.iter().all(|p| p.blocked_reason.is_none()),
             T::StallRepoChanged => s.todo.decide_now.iter().all(|i| i.repo_changes.is_none()),
@@ -376,7 +387,6 @@ impl Stall<'_> {
             T::StallBaseline => !asked(TodoKind::BaselineBlocked),
             T::StallEnvironment
             | T::StallCard
-            | T::StallNoRoute
             | T::StallQueueStopped
             | T::StallCheck
             | T::StallWorker
@@ -1604,6 +1614,57 @@ mod tests {
             let row = decision(item, mock.state());
             assert_eq!((&*row.detail, &*row.subject), ("", title));
         }
+    }
+
+    #[test]
+    fn a_row_about_the_routes_already_says_why_no_card_has_one() {
+        let mock = MockEngine::load("home_running").unwrap();
+        let mut snap = mock.state().clone();
+        let mut line = (snap.cards.iter().find_map(|c| c.activity.clone())).unwrap();
+        line.stage = None;
+        line.object = Some(orch_contract::DisplayText::new(
+            "environment:no_route",
+            TextOrigin::Engine,
+        ));
+        snap.cards.truncate(1);
+        let card = &mut snap.cards[0];
+        (card.state, card.hold, card.activity) = (CardState::Ready, None, Some(line));
+        let mut row = snap.todo.decide_now[0].clone();
+        row.target = None;
+        let blockers = |snap: &Snapshot| project(snap).blockers.len();
+        for (kind, scope, count) in [
+            (TodoKind::CredentialMissing, None, 1),
+            (TodoKind::AgyLogin, None, 1),
+            (TodoKind::CliStopped, None, 1),
+            (TodoKind::ResumeScope, Some("vendor"), 1),
+            (TodoKind::ResumeScope, Some("offering"), 1),
+            // Another cause.
+            (TodoKind::ResumeScope, Some("card"), 2),
+            (TodoKind::PackageRequest, None, 2),
+        ] {
+            row.kind = kind;
+            snap.todo.decide_now = vec![row.clone()];
+            snap.engine.stops = Vec::from_iter(scope.map(|scope| orch_contract::StopState {
+                scope: scope.into(),
+                targets: vec!["one".into()],
+                since: snap.at,
+            }));
+            assert_eq!(blockers(&snap), count, "{kind:?} {scope:?}");
+        }
+        // A used-up limit is a cause of its own beside the login.
+        row.kind = TodoKind::AgyLogin;
+        (snap.todo.decide_now, snap.engine.stops) = (vec![row], Vec::new());
+        snap.orchestration.roles[0]
+            .skipped
+            .push(orch_contract::RouteSkip {
+                offering_id: "claude-build".into(),
+                reason: MessageRef {
+                    key: MessageKey::RouteSkipLimitExhausted,
+                    args: Default::default(),
+                    text_args: Default::default(),
+                },
+            });
+        assert_eq!(blockers(&snap), 2);
     }
 
     #[test]
