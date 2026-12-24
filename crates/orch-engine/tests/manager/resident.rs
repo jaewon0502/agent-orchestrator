@@ -2534,6 +2534,45 @@ fn a_reused_group_id_is_left_alone_and_does_not_block_recovery() {
 }
 
 #[test]
+fn a_program_under_the_group_id_of_an_ended_worker_does_not_hold_its_card() {
+    use std::os::unix::process::CommandExt;
+
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = Registered::new();
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    judge.results.push_back(pass());
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+    let mut stranger = std::process::Command::new("/bin/sh")
+        .args(["-c", "sleep 300"])
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    pool.start_group.set(Some(stranger.id().into()));
+    resident.step(&mut judge).unwrap();
+    pool.finish(
+        0,
+        pool.run(0, &f, Action::Change("notes.txt", "draft\n", false)),
+    );
+    pool.busy.set(true);
+    for _ in 0..6 {
+        resident.step(&mut judge).unwrap();
+    }
+    let alive = stranger.try_wait().unwrap().is_none();
+    stranger.kill().unwrap();
+    stranger.wait().unwrap();
+    assert!(alive);
+    let attempt = pool.starts.borrow()[0].work().attempt_id.to_owned();
+    let ended = read::get_attempt(&f.conn, &attempt).unwrap().unwrap();
+    assert_eq!(ended.pgid, Some(stranger.id().into()));
+    assert_eq!(row(&f, CARD).state, "merged");
+}
+
+#[test]
 fn restart_holds_reassignment_when_a_trusted_live_worker_changed_cwd_outside_its_worktree() {
     let Some(python) = pytest::python() else {
         return;

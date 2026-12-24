@@ -481,10 +481,7 @@ impl<'a, P: Pool> Resident<'a, P> {
             else {
                 return Err(unresolved());
             };
-            let dirs = [
-                paths.root.join("attempts").join(&attempt.id),
-                worktrees.join(&attempt.id),
-            ];
+            let dirs = runtime::worker_dirs(paths, &attempt.id);
             let present = !matches!(dirs[1].symlink_metadata(), Err(e) if e.kind()==std::io::ErrorKind::NotFound);
             // A worker starts only once its directory exists. Its group is the one the store
             // recorded, else the one the launcher recorded at the spawn. Without either, a

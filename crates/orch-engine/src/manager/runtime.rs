@@ -604,6 +604,11 @@ pub(super) struct Launched {
     pub live: Option<(i32, u64)>,
 }
 
+/// Where an attempt's worker may work.
+pub(super) fn worker_dirs(paths: &StatePaths, attempt: &str) -> [PathBuf; 2] {
+    ["attempts", "worktrees"].map(|dir| paths.root.join(dir).join(attempt))
+}
+
 pub(super) fn stop_orphan(
     pgid: Option<i64>,
     started_at: f64,
@@ -1147,7 +1152,10 @@ pub(super) fn advance(
     {
         return Err(Error::Invalid("inconsistent worker classification"));
     }
-    if a.pgid.is_some_and(|id| !group_gone(id)) || pending_stop(paths) {
+    // What is left of the worker could still write. Another program that has its group id by
+    // now, after a restart of the computer for example, is no reason to wait.
+    let left = |id| !stop_orphan(Some(id), a.started_at, &worker_dirs(paths, attempt), None);
+    if a.pgid.is_some_and(left) || pending_stop(paths) {
         return Ok(Turn::Idle);
     }
     if !matches!(c.state, CardState::Checking | CardState::RedCheck) && mark.blocked() {
