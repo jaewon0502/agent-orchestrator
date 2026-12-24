@@ -5492,7 +5492,7 @@ fn a_card_whose_pin_fails_backs_off_alone_and_is_then_held() {
         }
     });
     let edited =
-        orch_engine::hold_actions::edit_card(&mut f.conn, "C00003", &patch.to_string(), at)
+        orch_engine::hold_actions::edit_card(&mut f.conn, "C00003", &patch.to_string(), false, at)
             .unwrap();
     assert!(
         matches!(
@@ -5592,9 +5592,14 @@ fn a_card_whose_runner_cannot_run_is_held_with_the_runner_as_the_reason() {
     let patch = serde_json::json!({
         "done_criteria": spec_to_value(&edited)["done_criteria"].clone()
     });
-    let outcome =
-        orch_engine::hold_actions::edit_card(&mut f.conn, CARD, &patch.to_string(), clock.now())
-            .unwrap();
+    let outcome = orch_engine::hold_actions::edit_card(
+        &mut f.conn,
+        CARD,
+        &patch.to_string(),
+        false,
+        clock.now(),
+    )
+    .unwrap();
     assert!(
         matches!(
             outcome,

@@ -1598,7 +1598,8 @@ fn hold_diagnosis_and_all_seven_recovery_actions_over_real_unix_socket() {
                     "kind": "build",
                     "title": format!("Held card {i}"),
                     "instructions": "Fix it",
-                    "owns_paths": [format!("src/c{i}.rs"), "a.txt"]
+                    "owns_paths": [format!("src/c{i}.rs"), "a.txt"],
+                    "context_files": ["README.md"]
                 });
                 orch_store::work::insert_cards(
                     tx,
@@ -1749,6 +1750,14 @@ fn hold_diagnosis_and_all_seven_recovery_actions_over_real_unix_socket() {
     }
     let mut edited: serde_json::Value = serde_json::from_str(&spec.cards_json).unwrap();
     edited["instructions"] = json!("Updated instructions");
+    // What the person takes out of the text is out of the card.
+    assert!(
+        edited
+            .as_object_mut()
+            .unwrap()
+            .remove("context_files")
+            .is_some()
+    );
     let edit = |base: &str| ActionParams::HoldEditCard {
         card_id: "C00003".into(),
         card_json: edited.to_string(),
@@ -1778,13 +1787,12 @@ fn hold_diagnosis_and_all_seven_recovery_actions_over_real_unix_socket() {
             .iter()
             .any(|c| c.card_id == "C00003" && c.state == CardState::Waiting)
     });
-    assert_eq!(
-        orch_store::read::get_card(&ro, "C00003")
-            .unwrap()
-            .unwrap()
-            .spec["instructions"],
-        "Updated instructions"
-    );
+    let stored = orch_store::read::get_card(&ro, "C00003")
+        .unwrap()
+        .unwrap()
+        .spec;
+    assert_eq!(stored["instructions"], "Updated instructions");
+    assert!(stored.get("context_files").is_none(), "{stored}");
 
     // 4. HoldOpenWorkspace (materializes last attempt tree into <state_root>/human/<card_id>, 0700)
     //    + HoldWorkspaceDone (records offering="human" attempt + runs deterministic checks).

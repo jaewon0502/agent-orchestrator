@@ -2710,8 +2710,10 @@ impl Board {
                 offering_id,
             } => retry_with_route(conn, card_id, offering_id, now),
             ActionParams::HoldEditCard {
-                card_id, card_json, ..
-            } => edit_card(conn, card_id, card_json, now),
+                card_id,
+                card_json,
+                base_hash,
+            } => edit_card(conn, card_id, card_json, base_hash.is_some(), now),
             ActionParams::HoldAcceptReplan { card_id } => accept_replan(conn, card_id, now),
             ActionParams::HoldSkipCard { card_id } => skip_card(conn, card_id, now),
             ActionParams::HoldOpenWorkspace { card_id } => {
