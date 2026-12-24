@@ -6,7 +6,7 @@ use super::{
     estimate,
 };
 use crate::maedeup::{
-    mapping::{notice, plain, proof_kind},
+    mapping::{check, notice, plain, proof_kind},
     theme::*,
 };
 use orch_contract::{
@@ -216,10 +216,7 @@ fn facts<'a>(l: Locale, bp: &'a Blueprint, before: Option<&'a Blueprint>) -> Vec
     let spec = &bp.contracts.verification;
     let mut checks: Vec<String> = Vec::new();
     for id in spec.m1_checks.iter().chain(&spec.full_test) {
-        let name = match id.as_str() {
-            "full_test" => T::WholeTest.text(l).to_owned(),
-            other => other.to_owned(),
-        };
+        let name = check(l, id);
         if !checks.contains(&name) {
             checks.push(name);
         }
