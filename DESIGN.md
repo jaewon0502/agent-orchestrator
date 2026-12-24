@@ -4455,13 +4455,13 @@ Rust 크레이트([RUST_ARCHITECTURE.md](docs/RUST_ARCHITECTURE.md) 3절)와 Pyt
 
 ## 29. Track A(엔진) · Track B(TUI) 파일 소유권 경계
 
-두 사람이 각자 브랜치에서 동시에 개발해도 머지 충돌이 나지 않도록 소유권을 크레이트 단위로 겹침 없이 가른다. 담당은 2026-12-10에 확정했다(엔진 팀 A, 화면 팀 B). 협업 규칙 전체는 [CONTRIBUTING.md](CONTRIBUTING.md)에 있고, 경로는 `.github/lanes.toml`에 예약돼 있다. 어댑터는 유료 시험을 자기 계정으로만 돌리는 규칙 때문에 계정을 따른다([RUST_ARCHITECTURE.md](docs/RUST_ARCHITECTURE.md) 3절).
+두 사람이 각자 브랜치에서 동시에 개발해도 머지 충돌이 나지 않도록 소유권을 크레이트 단위로 겹침 없이 가른다. Track은 코드의 갈래 이름이고, 어느 팀의 어느 레인이 맡는지는 `.github/lanes.toml`이 정한다. 화면은 팀 B가 맡는다(`b3`, 2026-12-10 확정). 엔진은 팀 A가 2-alpha까지 짓고 #94로 팀 B의 `b4`에 넘겼다([DECISIONS_2026-12-09.md](docs/DECISIONS_2026-12-09.md) 6절 1번, 7절). Claude·agy 어댑터 코드도 `b4`에 들고 Codex 어댑터는 `b2`다. 유료 시험은 어댑터 레인과 상관없이 자기 계정으로만 돌린다. 이 설계서의 절 담당은 그대로다. 협업 규칙 전체는 [CONTRIBUTING.md](CONTRIBUTING.md)에, 크레이트별 담당은 [RUST_ARCHITECTURE.md](docs/RUST_ARCHITECTURE.md) 3절에 있다.
 
 | 영역 | 소유 | 경로 | 규칙 |
 |---|---|---|---|
 | **공유(계약·기반)** | 0-B에서 고정 · 변경 시 양측 합의 PR(`c/` 브랜치) | `crates/orch-contract/**`, `crates/orch-harness/**`, `crates/orch-store/migrations/**`, `crates/orch-client/**`, `crates/orch-mock/**`(시나리오 빼고), `crates/orch/**`(결합 시험 빼고), `xtask/**`, workspace `Cargo.toml` | 계약 변경 PR은 `MockEngine` 시나리오(와 바뀌었으면 `StatusJson` 스키마)를 함께 갱신해 `main`에 먼저 머지한다 |
-| **Track A** | 엔진 담당 | `crates/orch-engine/**`, `crates/orch-store/**`(이전 제외), `crates/orch-mergeq/**`, `crates/orch-mergeq-model/**`, `crates/orch-adapter-claude/**`, `crates/orch-adapter-agy/**`, `crates/orch-mock/scenarios/**`, `crates/orch/tests/coupling*` | `orch-tui`에 의존하지 않는다. 어댑터는 `orch-engine`·`orch-store`에 의존하지 않는다. 엔진 동작을 바꾸는 PR은 그 동작을 보여 주는 Mock 시나리오를 같은 PR에서 고친다 |
-| **Track B** | TUI 담당 | `crates/orch-tui/**`, `crates/orch-adapter-codex/**` | `orch-tui`는 `orch-contract`와 `orch-client`만 의존한다(`orch-mock`은 시험 의존으로만) |
+| **Track A** | 엔진 담당(팀 B, `b4`) | `crates/orch-engine/**`, `crates/orch-store/**`(이전 제외), `crates/orch-mergeq/**`, `crates/orch-mergeq-model/**`, `crates/orch-adapter-claude/**`, `crates/orch-adapter-agy/**`, `crates/orch-mock/scenarios/**`, `crates/orch/tests/coupling*` | `orch-tui`에 의존하지 않는다. 어댑터는 `orch-engine`·`orch-store`에 의존하지 않는다. 엔진 동작을 바꾸는 PR은 그 동작을 보여 주는 Mock 시나리오를 같은 PR에서 고친다 |
+| **Track B** | TUI 담당(팀 B, `b3`). Codex 어댑터는 `b2` | `crates/orch-tui/**`, `crates/orch-adapter-codex/**` | `orch-tui`는 `orch-contract`와 `orch-client`만 의존한다(`orch-mock`은 시험 의존으로만) |
 
 **Track B가 가진 실행 구조:** `orch-tui`의 실행 구조, 엔진 구독(`ux_subscribe{lease=true}`)과 5초마다 `ux_lease` 임대 심장 박동을 보내는 EngineLink 작업(§27.6), 모든 터미널 넘기기를 감싸는 `safe_suspend` 래퍼, `Ctrl+T` 마우스 전환(§26.13)은 Track B 소유다. EngineLink는 `EngineClient` trait만 쓰므로 의존 규칙을 지키고, 터미널을 넘긴 동안에도 15초 임대가 끊기지 않는다(§22.3).
 

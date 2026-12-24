@@ -1,8 +1,8 @@
 # 사용법 (P1a까지 구현, 나머지는 설계 기준)
 
-지금은 P0(어댑터·측정)와 P1a(단일 흐름과 메모리)가 들어와 `orch`와 `orch stop`을 쓸 수 있습니다. 다만 claude·agy를 흉내 내는 가짜 CLI로만 검증했고, 실제 CLI로 목표를 끝까지 돌려 본 적은 아직 없습니다. 이 글은 DESIGN.md(v4)대로 다 만들어졌을 때 쓰는 방법이고, 기능마다 들어오는 단계(P0~P5)를 붙였습니다. P1b 이후로 적힌 기능은 아직 없습니다. 처음 준비가 몇 가지 있지만, 돌아가기 시작하면 사람이 칠 명령은 `orch`와 `orch stop` 둘뿐입니다. 나머지는 `orch`를 치면 뜨는 홈 화면에서 고르거나 문장으로 씁니다. 사람에게 오는 보고는 네 가지이고, 그중 사람이 본인 확인을 거쳐 풀어 줘야 하는 것은 SE4 승인·결과 확정과 3연속 보류 해제입니다(아래 4절).
+지금은 P0(어댑터·측정)와 P1a(단일 흐름과 메모리)가 들어와 `orch`와 `orch stop`을 쓸 수 있습니다. 다만 claude·agy를 흉내 내는 가짜 CLI로만 검증했고, 실제 CLI로 목표를 끝까지 돌려 본 적은 아직 없습니다. 이 글은 DESIGN.md(v4)대로 다 만들어졌을 때 쓰는 방법이고, 기능마다 들어오는 단계(P0~P5)를 붙였습니다. P1b 이후로 적힌 기능은 아직 없습니다. 처음 준비가 몇 가지 있지만, 돌아가기 시작하면 사람이 칠 명령은 `orch`와 `orch stop` 둘뿐입니다. 나머지는 `orch`를 치면 뜨는 홈 화면에서 고르거나 문장으로 씁니다. 사람에게 오는 보고는 세 가지이고, SE4 승인·결과 확정과 3연속 보류 해제는 사람이 본인 확인을 거쳐 풀어 줍니다(아래 4절).
 
-> 이 글은 지금 있는 Python 참조 구현(`src/orch/`) 기준입니다. 2026-12-09에 앞으로 새로 짜는 코드는 전부 Rust로 하기로 정했고(docs/DECISIONS_2026-12-09.md), Rust 판이 나오면 설치와 화면 안내를 그에 맞게 다시 씁니다. 그때까지 설치와 실행은 아래 그대로입니다.
+> 이 글은 지금 있는 Python 참조 구현(`src/orch/`) 기준입니다. 2026-12-09에 앞으로 새로 짜는 코드는 전부 Rust로 하기로 정했고(docs/DECISIONS_2026-12-09.md), Rust 판이 나오면 설치와 화면 안내를 그에 맞게 다시 씁니다. 그때까지 아래의 설치와 실행은 Python 판 그대로이고, Rust 판을 빌드해 여는 법은 README.md의 '써 보기'에 있습니다. 같은 날 보안 격리를 빼기로 해서, P1b 이후 계획에서 Touch ID·키체인 서명, 원격 작업자 계정과 망 격리, 키 유출 자동 대응은 없앴습니다.
 
 ## 용어
 
@@ -46,16 +46,16 @@
 
 2026-12-04 결정에 따라 `agy`는 맥과 원격 VM 모두 사용자의 Google 구독 로그인으로 돌아가고, 유료 Gemini API 키 경로는 키를 등록했을 때만 씁니다. Codex는 꺼져 있습니다.
 
-원격 Linux 호스트는 있는 사람만 씁니다(2026-12-06 결정). 클라우드 VM이든 집에 둔 개인 서버든 SSH와 docker가 되는 Linux면 됩니다. 없으면 맥 하나로 돌아가고, 아래 원격 항목은 모두 건너뜁니다.
+원격 Linux 호스트는 있는 사람만 씁니다(2026-12-06 결정). 클라우드 VM이든 집에 둔 개인 서버든 SSH가 되는 Linux면 됩니다. docker는 Python 판에서 그 호스트를 R2 검사 장소(`docker_remote`)로 쓸 때만 필요합니다. 없으면 맥 하나로 돌아가고, 아래 원격 항목은 모두 건너뜁니다.
 
 **P0 시험 전에.** P0는 어댑터와 측정을 시험하는 단계라 사람이 쓰는 `orch` 명령은 없지만, 시험을 돌리려면 다음이 있어야 합니다. P0 뒤에 처음 설치할 때도 유료 시험 승인과 24시간 측정을 뺀 나머지는 `orch`를 처음 치기 전에 해 둡니다(원격 호스트는 쓸 때만).
 - 구독 확인: Ultra 계정이 Anthropic 확인(verification)을 마쳤는지(사용량 화면에 '현재 세션' 막대가 없으면 마친 것), Gemini Pro가 개인 계정의 유료 구독인지(Workspace 계정에는 Antigravity 요금제가 없고, 체험판에는 Claude 모델이 없습니다).
 - 유료 턴이 드는 시험의 승인: 기본은 막혀 있습니다(dry-run). 돌리려면 터미널에서 `--confirm-paid-tests`를 붙이고, 보여 주는 예상 호출 수와 경로를 확인한 뒤 승인합니다(DESIGN.md §19.4). 코드에는 모델 이름이 없으므로 모델은 `--model claude=<모델 이름>`처럼 하네스마다 주거나, 주지 않으면 `aliases.toml`의 `default` 별칭에서 읽습니다. 둘 다 없으면 묻기 전에 멈춥니다.
 - agy 유료 시험은 orch 전용 로그인 홈에서 돕니다. 로그인이 없으면 돈이 드는 실행을 띄우기 전에 'agy 로그인 필요: orch-p0 agy-login'으로 바로 실패합니다. 먼저 `orch-p0 agy-login`과 `orch-p0 agy-status`를 마친 뒤 `orch-p0 checks run --kind paid --only <시험 id> [<시험 id> ...] --confirm-paid-tests --record-fixtures --model agy=<모델 이름>`으로 돌립니다(시험 id는 쉼표 없이 띄어 씁니다). 녹화에 남는 Google OAuth 주소는 `<oauth-url>`로 가려지고, 이미 녹화한 파일은 `orch-p0 fixtures redact`로 다시 가립니다.
 - 맥에서 관리 프로그램 전용 설정 디렉터리(`~/.local/state/agent-orchestrator/claude-usage-config/`)에 `/login` 한 번. 주간 사용률과 사용 크레딧 사용액을 `/usage`로 읽는 데만 쓰고, 작업자와 지휘관에게는 주지 않습니다.
-- 맥에서 `claude setup-token`으로 토큰 만들기. 1년마다 다시 만들고, 필요하면 VM마다 따로 만듭니다. 맥과 원격 VM의 Claude 구독 작업자와 헤드리스 구독 지휘관이 모두 이 토큰을 씁니다. `orch`가 생기는 P1a부터는 설정 안내에서 이 토큰을 붙여 넣으면 키체인에 등록됩니다(DESIGN.md §6.3, §18.1).
+- 맥에서 `claude setup-token`으로 토큰 만들기. 1년마다 다시 만듭니다. Python 판의 Claude 구독 작업자와 헤드리스 구독 지휘관이 이 토큰을 씁니다. Rust 판은 평소 Claude 로그인을 그대로 씁니다. 원격 호스트에서도 그 호스트에서 평소처럼 로그인하고, 로그인 창을 열 수 없을 때만 토큰을 만듭니다(아래 '원격 Linux 호스트'). `orch`가 생기는 P1a부터는 설정 안내에서 이 토큰을 붙여 넣으면 키체인에 등록됩니다(DESIGN.md §6.3, §18.1).
 - 맥에서 orch 전용 agy 로그인 홈에 한 번 로그인: 터미널에서 `orch-p0 agy-login`(저장소에서는 `PYTHONPATH=src .venv/bin/python -m orch.dev agy-login`). agy 1.5.25는 로그인을 HOME마다 두므로, orch는 사람의 `~/.gemini`도 시도마다 새로 만드는 HOME도 아닌 `~/.local/state/agent-orchestrator/agy-homes/<n>/`(0700)를 agy의 HOME으로 씁니다. 명령은 할 일을 먼저 보여 주고 그 홈에서 agy를 띄웁니다. 안내대로 브라우저에서 Google 계정으로 로그인하고 코드를 붙여 넣은 뒤, 프롬프트는 입력하지 말고(한도가 듭니다) Ctrl+C로 닫습니다. orch는 토큰을 읽지 않습니다. 로그인됐는지는 무료 `agy usage`로 `orch-p0 agy-status`가 홈마다 보여 줍니다. 홈 수는 `policy.toml`의 `[agy] login_homes`(기본 1)이고, 늘리면 `orch-p0 agy-login --home 2`처럼 홈마다 한 번씩 로그인합니다. 한 홈에는 agy가 하나씩만 돌므로 홈 수가 맥에서 동시에 도는 agy 수입니다.
-- (선택) 원격 Linux 호스트가 있으면 메모리·PSI 값을 작업자와 다른 계정(`orch-metrics`)으로 24시간 기록합니다. 이때 필요한 것은 아래 원격 호스트 준비 가운데 P0 몫(측정 전용 계정과 기록 서비스)뿐입니다. 작업자별 cgroup 값, agy의 Linux 로그인 조건과 토큰 위치, R2 컨테이너 토큰 마운트, 샌드박스를 못 켤 때 claude가 멈추는지는 P1c 전에 봅니다.
+- (선택) 원격 Linux 호스트가 있으면 메모리·PSI 값을 작업자와 다른 계정(`orch-metrics`)으로 24시간 기록합니다. 이때 필요한 것은 아래 원격 호스트 준비 가운데 P0 몫(측정 전용 계정과 기록 서비스)뿐입니다. 작업자별 cgroup 값과 agy의 Linux 로그인 조건, 토큰 위치는 P1c 전에 봅니다. R2 컨테이너 토큰 마운트와 샌드박스 확인은 Python 판에만 필요합니다.
 
 **맥 설정 (P1a부터).** `claude`와 `agy`, 맥 Docker를 쓸 거라면 `docker`까지 먼저 설치합니다. orch가 시험한 버전은 지금 `claude` 2.1.336~2.1.337, `agy` 1.5.24~1.5.25입니다. 처음 띄울 때 이미 더 새 버전이어도 됩니다. 업데이트가 이 맥에 남긴 시험한 버전이 있으면 그것과 비교해 따라가고, 없으면 그 버전을 지켜보며 씁니다. 자동 업데이트는 켜 둬도 됩니다(아래 'CLI 버전'). 그다음 아래 '설치'대로 `orch`를 설치하고 `orch`를 처음 치면 설정 안내가 시작됩니다. 설정 안내는 디렉터리(`~/.config/agent-orchestrator/control/`, `~/.local/state/agent-orchestrator/`)를 만든 뒤, setup-token 붙여 넣기(화면에 보이지 않는 입력), orch 전용 로그인 홈의 agy 로그인 확인(로그인이 없으면 `l`로 그 자리에서 `orch-p0 agy-login`과 같은 로그인을 띄움), 제어 파일 채우기(R2 장소 켜기 등), `claude`·`agy` 버전 확인, macOS `launchd` 상주·감시 작업 등록, 제어 파일 반영을 차례로 묻습니다. 토큰을 넣은 뒤에는 발급일을 묻고(Enter는 오늘), 330일이 지나면 '지금 할 일'에 새 토큰을 넣으라고 띄웁니다. 버전 확인은 모델을 부르지 않는 `--version`·`--help` 검사이고, 시험한 범위 밖이면 경고만 하고 넘어갑니다. `launchd` 등록을 건너뛰면 홈 화면 '지금 할 일'이 다시 묻고, '하지 않음'을 고르면 그만 묻습니다. 등록한 작업은 설정(`o`)의 '상주 작업 지우기'로 내립니다. agy 로그인은 사람의 대답을 믿지 않고, 모델을 부르지 않아 한도를 쓰지 않는 `agy usage`로 직접 확인합니다. 이 단계를 건너뛰어도 관리 프로그램이 나중에 다시 확인합니다(아래 'agy 로그인 확인'). 감시 작업은 관리 프로그램의 생존 신호가 180초 넘게 멈추면 관리 프로그램을 다시 띄웁니다. 원격 VM 등록 메뉴는 P1c부터라, P1a에서 원격 호스트를 쓰려면 아래처럼 `hosts.toml`에 직접 적습니다. 건너뛰었거나 아직 빠진 것(R2 장소, agy 모델, 반영하지 않은 설정)은 홈 화면 '지금 할 일'에 계속 보입니다. 중간에 나가도 다음에 `orch`를 치면 남은 단계부터 이어 갑니다(DESIGN.md §18.1, §19.4).
 
@@ -77,9 +77,9 @@
 
 `routes.toml`에는 역할(plan, test, build, verify, chore)마다 offering 순서를 적습니다. 모델 칸에는 제공사 별칭, 등급 별칭, `"default"`만 씁니다. 지휘관 후보 순서는 `roles.command`에 둡니다(지휘관은 P1b부터, 후보 사이 대체는 P2). 한가할 때 교체 시점에 바꿔 쓰는 싼 등급은 `roles.command_idle`에(P2), 리드(하위 지휘관, P3)용 순서는 `roles.command_lead`(생략 시 `roles.command`와 동일)에 둡니다. 구독이 바뀌면 코드는 두고 이 설정과 자격증명만 바꿉니다.
 
-제어 파일(`~/.config/agent-orchestrator/control/` 아래 `policy.toml`, `routes.toml`, `hosts.toml`, `aliases.toml`, `rubrics/`, `commander_prompt.md`, `commander.toml`)은 작업자가 쓸 수 있는 어떤 저장소에도 두지 않습니다. 파일을 고치면 홈 화면 '지금 할 일'에 설정 변경 항목이 뜨고, 고르면 바뀐 내용을 보여 준 뒤 본인 확인(P1a는 짧은 코드, P1b부터 Touch ID + 키체인 ACL 서명)을 거쳐 DB에 반영합니다. 이 확인을 거치지 않은 변경은 반영하지 않고 알립니다. 관리 프로그램 자신의 레지스트리 자동 갱신(P4)만 예외입니다.
+제어 파일(`~/.config/agent-orchestrator/control/` 아래 `policy.toml`, `routes.toml`, `hosts.toml`, `aliases.toml`, `rubrics/`, `commander_prompt.md`, `commander.toml`)은 작업자가 쓸 수 있는 어떤 저장소에도 두지 않습니다. 파일을 고치면 홈 화면 '지금 할 일'에 설정 변경 항목이 뜨고, 고르면 바뀐 내용을 보여 준 뒤 본인 확인(Python 판은 짧은 코드, Rust 판은 확인창의 `Enter`)을 거쳐 DB에 반영합니다. 이 확인을 거치지 않은 변경은 반영하지 않고 알립니다. 관리 프로그램 자신의 레지스트리 자동 갱신(P4)만 예외입니다.
 
-P1a의 R2 검사는 맥 Docker(`docker_local`)에서 돌리기를 권합니다. `hosts.toml`의 `[hosts.docker_local]`에 `enabled = true`를 직접 적어 켭니다. 쓰는 순간 Docker VM(기본 8GiB)이 켜지므로 Docker 메모리는 2GiB 정도로 낮추기를 권합니다(DESIGN.md §17.4, §19.2). 원격 호스트가 있으면 그 호스트 1대를 `hosts.toml`에 직접 적어 `docker_remote`로 쓸 수도 있습니다. 다만 P1a는 `ssh_target` 계정으로 docker를 부르므로, rootful docker라면 그 계정이 그 호스트의 root와 같은 권한을 갖습니다. 제한 계정이 들어오는 P1c 전에는 맥 Docker를 권하는 이유입니다(DESIGN.md §19.4). 다만 맥 `docker_local`은 Linux VM 안에서 돌아 macOS 키체인에 있는 `agy` 로그인을 쓰지 못합니다. 그래서 R2에서 `agy`를 구독 로그인으로 돌리는 일은 Linux `docker_remote`에서만 됩니다(DESIGN.md §6.3). 맥 안 격리 VM(sbx, Lima) 설치는 사용자 승인 뒤에 합니다(`lima_local`은 P2, R3 microVM은 P5).
+P1a의 R2 검사는 맥 Docker(`docker_local`)에서 돌리기를 권합니다. `hosts.toml`의 `[hosts.docker_local]`에 `enabled = true`를 직접 적어 켭니다. 쓰는 순간 Docker VM(기본 8GiB)이 켜지므로 Docker 메모리는 2GiB 정도로 낮추기를 권합니다(DESIGN.md §17.4, §19.2). 원격 호스트가 있으면 그 호스트 1대를 `hosts.toml`에 직접 적어 `docker_remote`로 쓸 수도 있습니다. 다만 P1a는 `ssh_target` 계정으로 docker를 부르므로, rootful docker라면 그 계정이 그 호스트의 root와 같은 권한을 갖습니다. 그래서 맥 Docker를 권합니다. 다만 맥 `docker_local`은 Linux VM 안에서 돌아 macOS 키체인에 있는 `agy` 로그인을 쓰지 못합니다. 그래서 R2에서 `agy`를 구독 로그인으로 돌리는 일은 Linux `docker_remote`에서만 됩니다(DESIGN.md §6.3). 이 R2 검사 장소는 Python 판에만 있습니다. Rust 판은 검사를 이 컴퓨터에서 바로 돌립니다. Docker는 대회용 채점에만 쓸 계획이고 Rust 판에는 아직 없습니다(DESIGN.md §17.1).
 
 **R2 검사 이미지 (P1a).** R2 결정적 검사는 `hosts.toml`의 `r2_image`에 적은 Docker 이미지 안에서 돕니다. 관리 프로그램은 이미지를 내려받지 않으므로(`--pull=never`) 검사를 돌릴 곳(맥 Docker나 원격 호스트)에 미리 만들어 둡니다. 컨테이너는 망이 끊긴 채 읽기 전용 루트와 일반 사용자로 돌아서 검사 중에는 아무것도 설치할 수 없습니다. 그래서 카드의 `done_criteria`가 부르는 도구와 저장소의 테스트가 쓰는 라이브러리를 모두 이미지에 넣어 둡니다. Python 저장소라면 `python3`와 `pytest` 명령이 있어야 합니다. pytest는 플러그인 자동 로드를 끈 채(`PYTEST_DISABLE_PLUGIN_AUTOLOAD=1`) 돌기 때문에, 이미지에 넣은 플러그인을 쓰려면 저장소의 pytest 설정 `addopts`에 `-p 플러그인이름`을 적습니다.
 
@@ -92,17 +92,11 @@ RUN pip install --no-cache-dir pytest
 
 관리 프로그램은 유료 작업을 시작하기 전에 R2 장소를 무료로 확인합니다. docker가 응답하는지, 이미지가 있는지, 검사 컨테이너가 실제 조건으로 뜨는지 보고, 처음 쓰는 이미지에서는 가져오기 가로채기 이름을 한 번 잽니다. 확인을 통과한 장소가 없으면 카드는 보류 없이 기다리고, 실패한 단계는 '지금 할 일'과 `orch policy diff`에 보입니다. 이미지를 고친 뒤 `orch policy apply`를 하면 바로 다시 확인하고, 그 밖에는 몇 분 간격으로 저절로 다시 봅니다. main의 전체 테스트를 R2에서 모으지 못하면(예: `addopts`의 `-p` 플러그인이 이미지에 없음) 그 저장소의 새 작업을 멈추고 할 일로 알립니다.
 
-**원격 Linux 호스트 (선택. P0는 측정 준비만, 나머지와 등록 메뉴는 P1c).** 클라우드 VM이든 개인 서버든 SSH와 docker가 되는 Linux면 됩니다. 저장소의 프로비저닝 스크립트(`scripts/provision-remote-vm.sh`)를 사람이 검토·승인한 뒤 호스트마다 root 권한으로 한 번 실행합니다(DESIGN.md §17.1, §19.4). 지금(P0) 스크립트가 만드는 것은 측정 전용 계정(`orch-metrics`), 읽기 전용 측정 코드 사본, 기록 디렉터리, 24시간 기록 서비스뿐이고, 쓰는 법은 `scripts/README.md`에 있습니다. 연결은 Tailscale이나 WireGuard 위의 보통 sshd이고, Tailscale SSH는 켜지 않습니다. P1c에서 스크립트가 더 준비하고 `--check`로 검증할 항목은 다음과 같습니다.
-- 컨테이너를 돌리는 계정: lingering(`loginctl enable-linger`), `/etc/subuid`·`subgid`, `user@.service`의 `Delegate=memory pids cpu cpuset`
-- bubblewrap, socat, git, 고정 버전 `claude`·`agy >= 1.5.24`. Ubuntu의 AppArmor 사용자 네임스페이스 제한에 막히면 bwrap용 프로필
-- 관리 프로그램 전용 SSH 키와 고정 실행 헬퍼(`/usr/local/libexec/orch-agent-ctl`, root 소유 `0755`, 최소 `sudoers`)
-- 관리 계정(`orch-mgr`): 로그인 셸은 `/bin/sh`, 시작 파일은 root 소유, authorized_keys에 `restrict,command="/usr/local/libexec/orch-agent-ctl"`
-- 시도별 일반 작업자 계정 풀(`orch-w1..N`), agy 전용 계정 풀(`agy-w1..K`), 측정 전용 계정(`orch-metrics`)
-- 송신 망 격리 확인: 메타데이터(`169.254.0.0/16`, `fd00:ec2::254`), Tailscale(`100.64.0.0/10`), RFC1918 사설망 차단. 루프백은 DNS 스텁(`127.0.0.53`)과 샌드박스 프록시가 쓰므로 막지 않고, R2 컨테이너는 서비스 단위 차단이 닿지 않아 Docker 네트워크 설정으로 따로 막습니다
+**원격 Linux 호스트 (선택. P0는 측정 준비만, 나머지와 등록 메뉴는 P1c).** 클라우드 VM이든 개인 서버든 SSH가 되는 Linux면 됩니다. 저장소의 프로비저닝 스크립트(`scripts/provision-remote-vm.sh`)를 사람이 검토·승인한 뒤 호스트마다 root 권한으로 한 번 실행합니다(DESIGN.md §17.1, §19.4). 지금(P0) 스크립트가 만드는 것은 측정 전용 계정(`orch-metrics`), 읽기 전용 측정 코드 사본, 기록 디렉터리, 24시간 기록 서비스뿐이고, 쓰는 법은 `scripts/README.md`에 있습니다. 연결은 Tailscale이나 WireGuard 위의 보통 sshd이고, Tailscale SSH는 켜지 않습니다. P1c부터 관리 프로그램은 SSH로 그 호스트의 사람 계정에 접속해 CLI를 돌립니다(2026-12-09 격리 결정, DESIGN.md §17.1). 작업자 계정 풀, `sudoers`와 고정 실행 헬퍼, `bubblewrap`, 망 차단은 준비하지 않습니다. 로그인도 그 호스트에서 평소처럼 하고, 로그인 창을 열 수 없을 때만 Claude에 setup-token을 씁니다. 호스트에 필요한 것은 DESIGN.md §19.4 3번에 있습니다.
 
-원격에서 agy 작업자를 돌릴 때만(P1c), agy 작업자 계정(`agy-w1..K`)마다 SSH로 들어가 D-Bus 세션이 없는 상태에서 agy 공식 로그인을 한 번 합니다. 브라우저에서 받은 코드를 붙여 넣는 방식입니다. 작업자 서비스와 같은 조건에서 로그인해야 토큰이 같은 저장소에 남습니다. D-Bus 클라이언트는 `DBUS_SESSION_BUS_ADDRESS`를 지워도 `/run/user/<uid>/bus`를 찾아 쓸 수 있으니, 로그인 뒤 토큰이 키링이 아니라 파일에 저장됐는지 P1c 전에 확인합니다. 이 계정 수가 그 호스트에서 동시에 돌아가는 agy 수의 상한입니다. 원격 호스트에 agy를 깔지 않았다면 이 단계는 건너뜁니다. 그 호스트로는 agy 작업이 가지 않습니다.
+원격에서 agy 작업자를 돌릴 때만(P1c), 그 호스트의 사람 계정에 SSH로 들어가 D-Bus 세션이 없는 상태에서 agy 공식 로그인을 한 번 합니다. 로그인 뒤 토큰이 키링이 아니라 파일에 저장됐는지 확인합니다. 한 로그인을 여러 작업자가 함께 쓸 수 없으면 그 호스트에서 agy는 하나씩만 돕니다. 원격 호스트에 agy를 깔지 않았다면 이 단계는 건너뜁니다.
 
-P1c부터는 홈 화면 설정(`o`)의 '원격 VM 추가'에서 원격 호스트를 등록합니다. SSH 대상, 제공사, 시간당 금액, 선점형인지, agy 계정, 상위 호스트, 관리 허용 여부를 묻고, 측정과 적합성 시험(작업 하나 띄우기, SIGINT, 번들 왕복, 재연결, Tailscale/메타데이터 차단)을 통과하면 바뀐 `hosts.toml`을 보여 주고 본인 확인을 받아 반영합니다. 상위 호스트는 VM이 다른 하이퍼바이저 위에 있을 때 그 호스트입니다. 관리 프로그램은 관리 허용(`managed = true`)으로 지정하지 않은 VM을 만들거나 켜거나 끄지 않습니다.
+P1c부터는 홈 화면 설정(`o`)의 '원격 VM 추가'에서 원격 호스트를 등록합니다. SSH 대상, 제공사, 시간당 금액, 선점형인지, 상위 호스트, 관리 허용 여부를 묻고, 측정과 적합성 시험(작업 하나 띄우기, SIGINT, 번들 왕복, 재연결)을 통과하면 바뀐 `hosts.toml`을 보여 주고 본인 확인을 받아 반영합니다. 상위 호스트는 VM이 다른 하이퍼바이저 위에 있을 때 그 호스트입니다. 관리 프로그램은 관리 허용(`managed = true`)으로 지정하지 않은 VM을 만들거나 켜거나 끄지 않습니다.
 
 **선택 설정.** 자격증명은 홈 화면 설정(`o`)의 '자격증명 추가'에서 넣고, 설정 파일을 고친 뒤에는 '지금 할 일'의 설정 변경 항목에서 반영합니다.
 - Codex를 다시 켜려면 OpenAI API 키나 ChatGPT 로그인 홈을 넣고 반영합니다. API 키 경로는 P3 게이트웨이가 생긴 뒤 `routes.toml`의 `openai_api` 줄 주석을 풉니다. ChatGPT 로그인 경로는 동시 실행 수만큼 로그인 홈을 만듭니다(P1c). Codex 관련 시험은 켤 때 합니다.
@@ -207,12 +201,12 @@ SE4는 배포, 공개(공개 GitHub·HF 저장소 push, push하면 바로 배포
 |---|---|
 | P0 | 사람용 `orch` 명령은 없음. 어댑터와 측정을 시험하는 단계라, 사람은 구독 확인, `--confirm-paid-tests` 승인, 맥 `/login`(`/usage`용), setup-token, 맥 agy 로그인(`orch-p0 agy-login`, orch 전용 로그인 홈)을 준비. 원격 Linux 호스트가 있으면 측정 준비(`scripts/provision-remote-vm.sh`)도 선택으로 |
 | P1a | 목표 하나가 계획(수동 카드) → 수락 테스트 ref 고정 → build → 코드를 돌리지 않는 검사와 R2 결정적 검사 → R0 agy 판정 → 원자적 병합으로 로컬 `main`까지 감. `routes.toml`과 `policy.toml`, `hosts.toml`에 직접 켠 R2 장소(맥 `docker_local` 권장, 원격 호스트 1대도 됨), 원장, 맥 메모리 입장 심사·덜어내기, 3연속 보류, 인프라 5연속 보류, CLI 자기 사본과 무료 검사 뒤 자동 따라가기, `agy usage`로 하는 agy 로그인 확인, 사람을 기다리지 않는 카드가 있는 동안 맥 깨어 두기, `orch` 설정 안내와 홈 화면 최소판(상태판, 지금 할 일, 입력 칸 낱말표), `orch stop`(Claude 데스크톱 앱 터미널 패널에서는 상태 보기와 `orch stop`만) |
-| P1b | 지휘관(Claude 헤드리스부터), 홈 화면의 지휘관 화면·메시지함·대량 조치 취소·되돌리기, 입력 칸의 모델 해석과 지휘관에게 말하기, Touch ID + 키체인 ACL 서명 본인 확인(설정 반영, 재개, 보류 해제, SE4 승인 창구) |
-| P1c | 한도 묶음별 속도 조절, 사용률 0.9 예약, 주간 경고, 설정 메뉴의 원격 VM 추가와 적합성 시험(Tailscale/메타데이터 차단 포함), 원격 호스트의 작업자 계정·제한 관리 계정·망 격리 준비, 원격 자격증명(setup-token, 호스트 계정별 Google 로그인), 로그인 홈 풀, 재배정, 큰 산출물 배치와 '산출물 가져오기'. 원격 항목은 원격 호스트가 있을 때만 |
+| P1b | 지휘관(Claude 헤드리스부터), 홈 화면의 지휘관 화면·메시지함·대량 조치 취소·되돌리기, 입력 칸의 모델 해석과 지휘관에게 말하기, SE4 승인 창구 |
+| P1c | 한도 묶음별 속도 조절, 사용률 0.9 예약, 주간 경고, 설정 메뉴의 원격 VM 추가와 적합성 시험, 원격 호스트의 사람 계정으로 CLI 돌리기, 로그인 홈 풀, 재배정, 큰 산출물 배치와 '산출물 가져오기'. 원격 항목은 원격 호스트가 있을 때만 |
 | P2 | 계획 자동 작성·심사, 교체·인계, breaker, 자동 revert, 결정 기록과 '지금 할 일'의 결정 확정·거절, macOS·웹훅 알림, 쪼개기·재계획·추가 검사, 지휘관 후보 대체와 싼 등급, 조건을 갖춘 agy 지휘관, 홈 화면 전체판, 전체 메시지함 |
-| P3 | LiteLLM 게이트웨이(API 경로), 가상 키, 브로커(SE3 비공개 push, SE4 실행과 결과 불명 확정), 유출 대응, 리드(`roles.command_lead`), Ultra 월 API 크레딧을 쓰는 Claude API 지휘관, Gemini API 키 경로 |
+| P3 | LiteLLM 게이트웨이(API 경로), 가상 키, 브로커(SE3 비공개 push, SE4 실행과 결과 불명 확정), 리드(`roles.command_lead`), Ultra 월 API 크레딧을 쓰는 Claude API 지휘관, Gemini API 키 경로 |
 | P4 | 레지스트리 자동 발견, 서빙 모델 확인, 판정자 품질 측정, CLI 새 버전의 유료 적합성 시험을 저절로 돌리고 승격 |
-| P5 | 실행 중인 작업자에게 말 걸기, HF Jobs·Colab 전체, R3 microVM, 원격 지휘관(보안 검토 후), 웹 대시보드 |
+| P5 | 실행 중인 작업자에게 말 걸기, HF Jobs·Colab 전체, 원격 지휘관(보안 검토 후), 웹 대시보드 |
 
 ## 7. 설계에 아직 남은 빈틈 (v4 이후)
 
@@ -224,15 +218,15 @@ v4에서 경로, 설정 스키마, 전체 `orch` CLI, 설치와 VM 준비 명세
 - **녹화 파일 다시 가리기**: 공개 저장소에 넣는 녹화는 계정 한도 값(남은 양, 사용률, 리셋 시각, 초과 사용 상태)을 자리표시 값으로 바꿉니다. 이 규칙보다 먼저 녹화한 파일은 저장소 루트에서 `PYTHONPATH=src python3 -m orch.dev fixtures redact tests/fixtures/recorded`로 제자리에서 다시 가립니다.
 - **agy 4번째 유료 시험 뒤 고친 것 (2026-12-08 재시험 통과)**: 작업 폴더의 `AGENTS.md`·`GEMINI.md`·`.agents/`는 `--settings`를 줘도 agy 모델에 들어갔습니다. 그래서 관리 프로그램은 agy 작업자와 agy 판정자에게 이 파일들을 보이지 않게 꺼내고, 결과에는 원래 파일을 그대로 둡니다(멈춘 시도를 이어 받았으면 그 시도가 남긴 것. 사용자 확인이 필요한 기본값, DESIGN.md §7.2). agy 작업자에게는 원래 내용이 보이지 않고 지울 수도 없으니, 이 파일을 고치거나 지우는 카드는 claude 작업자에게 맡깁니다. `agy-r1-init`은 안쪽 쓰기가 사라진 것을 '샌드박스가 안쪽도 막음'으로 잘못 읽었고, `agy-settings-merge`는 시험 설정이 시작 전에 거부돼 모델을 부르지 못했습니다. 셋 다 고친 뒤 같은 날 다시 돌려 모두 통과했고, 녹화는 `tests/fixtures/recorded/agy/`에 있습니다.
 - **PR #9 뒤 새 유료 시험 4개 (2026-12-08, 모두 통과)**: `claude-r1-write-deny`는 R1 쓰기 거부 규칙(DN-33)이 `tests/` 아래 Edit·Write를 막고 README.md 수정은 두는지, `claude-parent-rules`는 작업 폴더 위 두 단계와 한 단계 아래의 `CLAUDE.md`·`AGENTS.md`·`.claude/`가 R0·R1에 들어가지 않는지(DN-06 b) 봅니다. `agy-link-read`는 작업 폴더의 심볼릭·하드 링크로 로그인 홈과 상태 디렉터리에 둔 카나리를 읽지 못하는지, `agy-home-carryover`는 같은 orch 로그인 홈에서 1회차 작업자가 남긴 무작위 코드명을 관리 프로그램의 scrub이 지운 뒤 2회차 판정자가 모르는지 봅니다. 첫 실행에서 실패한 claude 두 시험은 PR #10 뒤 claude 2.1.337과 2.1.339에서 모두 통과했습니다. 저장소 관리자의 맥에서는 `orch-p0 cli accept claude 2.1.339`가 claude 유료 시험 13개를 모두 통과해 2.1.339를 그 맥의 상태 폴더에만 시험한 버전(`paid_conformance`)으로 기록했습니다. 코드가 시험한 범위(`claude.CAPABILITY.tested_versions`, 1절의 2.1.336~2.1.337)는 바꾸지 않았으므로, 다른 맥의 orch는 2.1.339를 아직 시험하지 않은 버전으로 봅니다. agy 두 시험은 agy 1.5.25에서 통과했습니다. `agy-home-carryover`는 첫 실행에서 scrub 목록 밖 파일이 바뀌어 사람 확인이 나왔는데, agy의 대화 요약 저장소(`.gemini/antigravity-cli/jetbox_summaries_proto.pb`)에 1회차 프롬프트가 코드명째 남아 있었기 때문입니다. 이 파일과 함께 보이는 요약 파일들을 scrub 목록(`CARRYOVER_REL`)에 넣고 다시 돌려 통과했고, 그 녹화는 `tests/fixtures/recorded/agy/`에 있습니다(DESIGN.md §6.3). CLI가 바뀌어 다시 돌렸을 때 `agy-home-carryover`가 코드명이 든 경로를 대면 그 경로를 scrub 목록에 넣고, '이미 있던 경로가 코드명이 든 채 남음'이나 '읽지 못해 코드명을 모름'이 나오면 그 홈으로 관리 프로그램을 돌리기 전에 그 파일을 열어 보거나 지웁니다.
-- **원격 호스트가 있을 때 P1c 전에 볼 것**: Linux에서의 실제 점유, 작업자별 cgroup 값, agy의 Linux 토큰 위치와 로그인 조건, R2 컨테이너 토큰 디렉터리 바인드 마운트, 샌드박스를 못 켜는 계정에서 claude가 멈추는지. 수동 시험 `manual-linux-*` 항목이고, P0 준비 스크립트가 만들지 않는 계정과 작업자 유닛은 손으로 준비합니다(DESIGN.md §14 P1c).
+- **원격 호스트가 있을 때 P1c 전에 볼 것**: Linux에서의 실제 점유, 작업자별 cgroup 값, agy의 Linux 토큰 위치와 로그인 조건. R2 컨테이너 토큰 마운트와 샌드박스 확인은 Python 판에만 필요합니다. 수동 시험 `manual-linux-*` 항목이고, 작업자 유닛은 손으로 준비합니다(DESIGN.md §14 P1c).
 - **agy 지휘관(P2) 전에 정할 것**: 유료 잠금 시험(`agy-commander-lock`)은 셸 명령과 파일 쓰기만 봅니다. 설계는 내장 도구가 하나도 없는 지휘관을 원하지만 어댑터는 명령·파일 쓰기·웹 도구만 막고 읽기 도구는 남깁니다. 어느 쪽으로 맞출지와 Google에 보낼 질문은 P2 가까이에서 정합니다(DESIGN.md §16.8).
 - **선택·후속 기능 스키마**: Codex를 ChatGPT 구독 로그인으로 켤 때 `routes.toml`에 넣을 `route` 이름(지금은 Codex가 꺼져 있어 `openai_api` 주석 예시만 있음), 목표 수정과 SE4 사전 허가 사후 확대의 세부 동작(P3 브로커 설계 시 고정). `aliases.toml`과 `rubrics/` 형식은 P1a에서 제어 파일 템플릿으로 정했습니다.
 - **홈 화면 세부**: 화면 배치와 입력 칸 낱말표는 P1a에서 최소판으로 정했고, 모델 해석의 정확도는 P1b에서 잽니다.
-- **구현 산출물 자체**: `scripts/provision-remote-vm.sh`의 측정 준비는 P0에서, 관리 프로그램 상주와 감시 작업의 `launchd` 등록은 P1a에서 들어왔습니다. 그 스크립트의 나머지 준비(작업자 계정 풀, 제한 관리 계정, rootless docker, 망 격리)와 `/usr/local/libexec/orch-agent-ctl`은 아직 설계 계약만 있습니다(P1c).
+- **구현 산출물 자체**: `scripts/provision-remote-vm.sh`의 측정 준비는 P0에서, 관리 프로그램 상주와 감시 작업의 `launchd` 등록은 P1a에서 들어왔습니다. 그 스크립트가 P1c에서 더 준비할 것은 DESIGN.md §19.4 3번에 있고 아직 만들지 않았습니다.
 - **P1a에서 실제로 확인하지 못한 것**: 실제 claude·agy의 출력 스트림과 agy 도구 이름, 실제 터미널에서의 본인 확인 검사(제어 터미널과 에이전트 자손 프로세스 거부), `launchd` 등록, 키체인 저장, macOS 메모리 압박 수치는 가짜 CLI와 가짜 측정값으로만 시험했습니다. 2026-12-06 결정으로 들어온 Claude 데스크톱 앱 터미널 패널 판별, `agy usage` 로그인 확인, GitHub 로그인 찾기, CLI 따라가기, `caffeinate`로 맥 깨어 두기도 가짜 프로세스 표와 가짜 CLI로만 시험했습니다. 특히 터미널 패널에서 연 셸의 실제 프로세스 트리는 아직 기록하지 않았습니다(P0에서 확인). 유료 시험과 맥 24시간 측정을 돌린 뒤 맞춥니다.
 
 ## 8. 테스트 돌리기 (개발용)
 
-이 절은 Python 참조 구현의 시험입니다. Rust 시험(`cargo test` 등)은 Cargo workspace가 생기면(DESIGN.md §33의 0-B 단계) CONTRIBUTING.md에 더합니다.
+이 절은 Python 참조 구현의 시험입니다. Rust 시험(`cargo test` 등)은 CONTRIBUTING.md에 있고, `./verify.sh`가 함께 돌립니다.
 
 `./verify.sh`는 `ruff check` 뒤에 테스트 파일을 여러 pytest 프로세스에 나눠 동시에 돌립니다(`scripts/test_parallel.py`, 표준 라이브러리만 씁니다). 프로세스 수는 CPU 개수(최대 16)이고 `./verify.sh -n 8`처럼 바꿀 수 있으며, 테스트 경로와 `-k`·`-m`도 그대로 넘어갑니다. 지난번에 오래 걸린 파일부터 돌리고, 혼자 너무 오래 걸리는 파일은 테스트 id 묶음으로 나눠 돌립니다. 파일별 시간은 저장소 맨 위 `.test-timings.json`에 남고 git에는 올라가지 않습니다. 한 묶음이 10분(`--timeout`)을 넘으면 그 프로세스 그룹을 끝내고 실패로 셉니다. 끝나면 통과·실패·건너뜀 수, 실패한 테스트 id와 출력 끝부분, 오래 걸린 파일을 한 번에 보여 주고, 하나라도 실패하면 0이 아닌 코드로 끝납니다. 12코어 맥에서 직렬로 15분쯤 걸리던 전체 테스트가 2분 반쯤에 끝납니다. 예전처럼 pytest 하나로 차례로 돌리려면 `ORCH_SERIAL_TESTS=1 ./verify.sh`를 씁니다. `pytest` 명령이 PATH에 없는 Linux 호스트에서는 `PYTHONPATH=<의존 패키지 경로>:<저장소>/src python3 scripts/test_parallel.py`로 돌리고, 이때 각 파일은 `python3 -m pytest`로 돕니다(다른 명령은 `--pytest "..."`로 줍니다). 테스트는 서로 다른 프로세스에서 동시에 돌기 때문에, 새 테스트는 고정 포트나 고정 임시 경로 대신 `tmp_path`를 쓰고, 실제 시간에 기대는 단정은 바쁜 맥에서도 버티도록 씁니다.
