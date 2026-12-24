@@ -218,8 +218,11 @@ impl Saved {
 
 /// A cleared full screen to draw on. `Terminal::clear` would first ask the terminal where its
 /// cursor is and wait for the answer; the first frame places the cursor anyway.
-pub(super) fn blank<B: Backend>(backend: B) -> Result<Terminal<B>, B::Error> {
-    let mut terminal = Terminal::new(backend)?;
+///
+/// It is never dropped: its drop reports a cursor that it cannot show, which panics once the
+/// terminal is gone. Whoever leaves the screen shows the cursor.
+pub(super) fn blank<B: Backend>(backend: B) -> Result<ManuallyDrop<Terminal<B>>, B::Error> {
+    let mut terminal = ManuallyDrop::new(Terminal::new(backend)?);
     terminal.backend_mut().clear()?;
     Ok(terminal)
 }
@@ -365,7 +368,7 @@ pub fn run(
 }
 
 #[cfg(all(test, unix))]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
     use std::{
@@ -381,13 +384,13 @@ mod tests {
 
     const CHILD: &str = "ORCH_TEST_READ_ONLY_VIEW";
     /// How the process below ends when the view returns to it.
-    const DONE: i32 = 20;
-    const FAILED: i32 = 21;
+    pub(in crate::maedeup) const DONE: i32 = 20;
+    pub(in crate::maedeup) const FAILED: i32 = 21;
     /// A test may close the terminal now.
-    const READY: &[u8] = b"ready to close";
+    pub(in crate::maedeup) const READY: &[u8] = b"ready to close";
 
     /// Return once the terminal of this process is gone, so that nothing depends on the timing.
-    fn gone() {
+    pub(in crate::maedeup) fn gone() {
         let mut out = io::stdout();
         out.write_all(READY).and_then(|()| out.flush()).unwrap();
         while out.write_all(b" ").and_then(|()| out.flush()).is_ok() {
@@ -442,8 +445,18 @@ mod tests {
         std::process::exit(if ended.is_ok() { DONE } else { FAILED });
     }
 
-    /// The view at a terminal of its own, once its first frame is up, and that terminal.
     fn view(what: &str) -> (Child, File) {
+        let test = "maedeup::terminal::tests::child_with_the_read_only_view";
+        // The cursor is hidden after the first frame.
+        at_a_terminal(test, &[(CHILD, what)], HIDE)
+    }
+
+    /// This test with a screen at a terminal of its own, once it wrote `mark`, and that terminal.
+    pub(in crate::maedeup) fn at_a_terminal(
+        test: &str,
+        vars: &[(&str, &str)],
+        mark: &[u8],
+    ) -> (Child, File) {
         let terminal = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
         // Another test may start a program meanwhile, which must not keep this terminal open.
         rustix::io::fcntl_setfd(&terminal, rustix::io::FdFlags::CLOEXEC).unwrap();
@@ -458,25 +471,20 @@ mod tests {
             .unwrap();
         let end = || Stdio::from(end.try_clone().unwrap());
         let child = Command::new(env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "maedeup::terminal::tests::child_with_the_read_only_view",
-                "--nocapture",
-            ])
-            .env(CHILD, what)
+            .args(["--exact", test, "--nocapture"])
+            .envs(vars.iter().copied())
             .stdin(end())
             .stdout(end())
             .stderr(end())
             .spawn()
             .unwrap();
         let mut terminal = File::from(terminal);
-        // The cursor is hidden after the first frame.
-        let seen = read_to(&mut terminal, HIDE);
+        let seen = read_to(&mut terminal, mark);
         assert!(seen.windows(UP.len()).any(|w| w == UP));
         (child, terminal)
     }
 
-    fn read_to(terminal: &mut File, mark: &[u8]) -> Vec<u8> {
+    pub(in crate::maedeup) fn read_to(terminal: &mut File, mark: &[u8]) -> Vec<u8> {
         let (mut seen, mut byte) = (Vec::new(), [0]);
         while !seen.ends_with(mark) {
             terminal.read_exact(&mut byte).unwrap();
@@ -486,15 +494,15 @@ mod tests {
     }
 
     const UP: &[u8] = b"\x1b[?1049h";
-    const HIDE: &[u8] = b"\x1b[?25l";
+    pub(in crate::maedeup) const HIDE: &[u8] = b"\x1b[?25l";
 
-    fn signal(child: &Child, name: &str) {
+    pub(in crate::maedeup) fn signal(child: &Child, name: &str) {
         let kill = [format!("-{name}"), child.id().to_string()];
         assert!(Command::new("kill").args(kill).status().unwrap().success());
     }
 
     /// Wait for the end without waiting for ever.
-    fn end(mut child: Child) -> Option<ExitStatus> {
+    pub(in crate::maedeup) fn end(mut child: Child) -> Option<ExitStatus> {
         let deadline = Instant::now() + Duration::from_secs(30);
         while Instant::now() < deadline {
             if let Some(status) = child.try_wait().unwrap() {
