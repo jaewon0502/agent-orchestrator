@@ -19,8 +19,9 @@
 //! What was added to the contract after it was fixed (DESIGN.md §27.1) goes only to a connection
 //! whose `ux_hello` gave this contract version (`contract_match: true`). A peer of another
 //! version, or one that has not said hello, refuses a word it does not know, so every query
-//! answer and event it is sent goes through [`trim_for_older`] first. An event that cannot be
-//! made readable is sent as `resync_required` under the same `seq`.
+//! answer, action answer and event it is sent goes through [`trim_for_older`] first. An event that
+//! cannot be made readable is sent as `resync_required` under the same `seq`, and a refusal of an
+//! action keeps its code and is worded `error.refused`.
 //!
 //! Difference from the reference: a refusal sends its `error.*` key alone, since §27.12 gives
 //! those keys no arguments. A `readonly` or `stop_only` peer still learns the reason and the
@@ -1057,6 +1058,16 @@ impl Greeted {
         }
     }
 
+    /// The answer to an action as this peer may read it.
+    fn acted(self, resp: ActionResponse) -> Result<Value, WireError> {
+        let resp = if self.current {
+            serde_json::to_value(resp)
+        } else {
+            older_response(resp)
+        };
+        resp.map_err(|_| internal())
+    }
+
     /// An event as this peer may read it.
     fn event(self, ev: &mut UxEvent) -> &UxEvent {
         if !self.current {
@@ -1066,6 +1077,33 @@ impl Greeted {
         }
         ev
     }
+}
+
+/// `resp` for a peer of another contract version. The action has been answered, so the status
+/// stays and only what cannot be read goes. The exception is a question the person could not
+/// read: nobody may confirm it, so it becomes a refusal.
+fn older_response(resp: ActionResponse) -> serde_json::Result<Value> {
+    let refused = crate::control::rejected(
+        resp.request_id.clone(),
+        ErrorCode::Refused.as_str(),
+        ErrorCode::Refused.key(),
+    );
+    let mut v = serde_json::to_value(resp)?;
+    let mut unreadable = |part: &str| !trim_for_older("ux_act", &mut v[part]);
+    if unreadable("challenge") {
+        return serde_json::to_value(refused);
+    }
+    let [error, receipt, result] = ["error", "receipt", "result"].map(&mut unreadable);
+    if error {
+        v["error"]["message"] = serde_json::to_value(WireError::new(ErrorCode::Refused).message)?;
+    }
+    if receipt {
+        v["receipt"] = Value::Null;
+    }
+    if result {
+        v["result"] = Value::Null;
+    }
+    Ok(v)
 }
 
 /// `body` for a peer of another contract version, `None` when nothing it can read is left.
@@ -1196,7 +1234,7 @@ fn dispatch(shared: &Shared, req: &Request, peer: &PeerContext, greeted: &mut Gr
             let result = call(&|| {
                 let mut resp = shared.handler.act(action.clone(), peer)?;
                 resp.request_id.clone_from(&request_id);
-                serde_json::to_value(resp).map_err(|_| internal())
+                greeted.acted(resp)
             });
             Outcome::Line(reply(id, result))
         }
@@ -1397,6 +1435,8 @@ mod tests {
         moved: Condvar,
         /// The snapshot's to-do board, when a test gives one.
         todo: Mutex<Option<Value>>,
+        /// The answer to every action, when a test gives one.
+        answer: Mutex<Option<ActionResponse>>,
     }
 
     impl Fake {
@@ -1455,6 +1495,9 @@ mod tests {
                     .wait_timeout_while(held, Duration::from_secs(10), |h| *h == Some(true))
                     .unwrap();
                 assert!(!waited.timed_out(), "the held action was never let go");
+            }
+            if let Some(answer) = &*self.answer.lock().unwrap() {
+                return Ok(answer.clone());
             }
             Ok(ActionResponse {
                 request_id: "whatever".into(),
@@ -1823,6 +1866,98 @@ mod tests {
         );
         let v = ask(&mut c, &mut r, settings);
         assert_eq!(v["result"]["rows"].as_array().unwrap().len(), 2);
+        s.stop();
+    }
+
+    #[test]
+    fn an_older_peer_gets_an_action_answer_it_can_read() {
+        let line = |key: &str| json!({"key": key, "args": {}, "text_args": {}});
+        let answer = |status: &str, part: &str, value: Value| {
+            let mut v = json!({
+                "request_id": "r-1", "status": status, "receipt": null, "error": null,
+                "challenge": null, "effects": [], "result": null,
+            });
+            v[part] = value;
+            v
+        };
+        let error = |code: &str, key: &str| {
+            answer(
+                "rejected",
+                "error",
+                json!({"code": code, "message": line(key)}),
+            )
+        };
+        let question = |op: &str, key: &str| {
+            let challenge = json!({
+                "challenge_id": "c-1", "op": op, "op_label": line(key), "human_only": true,
+                "expires_at": 1_765_400_060.0,
+            });
+            answer("needs_confirm", "challenge", challenge)
+        };
+        let violations = |keys: &[&str]| {
+            let list: Vec<Value> = keys
+                .iter()
+                .map(|k| json!({"field_path": "a", "code": "b", "message": line(k)}))
+                .collect();
+            answer(
+                "rejected",
+                "result",
+                json!({"kind": "violations", "violations": list}),
+            )
+        };
+        let command = |key: &str| {
+            let result = json!({"kind": "suspend_command", "argv": ["x"], "hint": line(key)});
+            answer("done", "result", result)
+        };
+        let receipt = |key: &str| {
+            let receipt = json!({"receipt_id": "f1", "message": line(key)});
+            answer("accepted", "receipt", receipt)
+        };
+        let refused = error("refused", "error.refused");
+        let cases = [
+            // The refusal stays, in words this peer has.
+            (error("refused", "error.single_judge"), refused.clone()),
+            (
+                error("conflict", "error.conflict"),
+                error("conflict", "error.conflict"),
+            ),
+            // Nobody may confirm a question they could not read.
+            (question("resume", "confirm.resume_repo"), refused.clone()),
+            (question("goal_cancel", "confirm.resume_all"), refused),
+            (
+                question("resume", "confirm.resume_all"),
+                question("resume", "confirm.resume_all"),
+            ),
+            // The action has run: its status stays, and what cannot be read goes.
+            (
+                violations(&["violation.intake", "size.files"]),
+                violations(&["violation.intake"]),
+            ),
+            (command("size.files"), answer("done", "result", Value::Null)),
+            (command("receipt.received"), command("receipt.received")),
+            (
+                receipt("size.files"),
+                answer("accepted", "receipt", Value::Null),
+            ),
+        ];
+        let s = Running::start(PeerLevel::Operate, 4);
+        let hello = |version: &str| {
+            format!(
+                r#"{{"v":1,"id":"h","op":"ux_hello","args":{{"contract_version":"{version}"}}}}"#
+            )
+        };
+        let (mut same, mut same_r) = s.connect();
+        ask(&mut same, &mut same_r, &hello(CONTRACT_VERSION));
+        let (mut older, mut older_r) = s.connect();
+        ask(&mut older, &mut older_r, &hello("2.0"));
+        let (mut silent, mut silent_r) = s.connect();
+        for (given, left) in cases {
+            *s.fake.answer.lock().unwrap() = Some(serde_json::from_value(given.clone()).unwrap());
+            let act = act_line("a", "pause");
+            assert_eq!(ask(&mut same, &mut same_r, &act)["result"], given);
+            assert_eq!(ask(&mut older, &mut older_r, &act)["result"], left);
+            assert_eq!(ask(&mut silent, &mut silent_r, &act)["result"], left);
+        }
         s.stop();
     }
 

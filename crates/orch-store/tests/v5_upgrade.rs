@@ -58,6 +58,8 @@ fn a_version_4_database_keeps_its_rows_and_gets_empty_new_columns() {
         .map(|(t, c)| rows(&conn, t, c))
         .collect();
 
+    let follows = |conn: &Connection| orch_store::read::follows_goal(conn, "G2").unwrap();
+    assert_eq!(follows(&conn), None, "no such column yet");
     let outcome = orch_store::migrate_with_report(&mut conn).unwrap();
     assert_eq!((outcome.from, outcome.to), (4, orch_store::SCHEMA_VERSION));
     // The backup belongs to the step from version 3, which the Python program cannot undo.
@@ -84,6 +86,7 @@ fn a_version_4_database_keeps_its_rows_and_gets_empty_new_columns() {
             .unwrap();
         assert_eq!(set, 0, "{table}.{column}");
     }
+    assert_eq!(follows(&conn), None);
 
     conn.execute_batch(
         "UPDATE goals SET follows_goal = 'G1', single_judge_at = 4.0, single_judge_by = 'human'
@@ -92,6 +95,7 @@ fn a_version_4_database_keeps_its_rows_and_gets_empty_new_columns() {
          UPDATE ledger SET goal_id = 'G1', paid = 1 WHERE attempt_id IS NULL;",
     )
     .unwrap();
+    assert_eq!(follows(&conn).as_deref(), Some("G1"));
     let planning: i64 = conn
         .query_row(
             "SELECT SUM(tokens_in) FROM ledger WHERE goal_id = 'G1' AND role_tag = 'plan'",
