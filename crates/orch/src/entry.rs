@@ -25,9 +25,10 @@ use orch_contract::{
     LoginState, MessageRef, RunMode, Snapshot,
 };
 use orch_engine::manager::install::{self, Found, InstallError};
+use orch_engine::manager::pinned::{self, NoPin};
 use orch_engine::manager::ports::Clock as _;
+use orch_engine::manager::runtime;
 use orch_engine::manager::turn::google_seats;
-use orch_engine::manager::{pinned, runtime};
 use orch_engine::peercheck;
 use orch_engine::phase0::folder::{FolderGuard, inspect};
 use orch_engine::state::StatePaths;
@@ -202,22 +203,37 @@ fn clis(machine: &Machine, msg: Msg) -> Vec<String> {
     machine.clis.iter().map(|c| cli_row(c, msg)).collect()
 }
 
-/// Pin the CLI of one route. An installed copy that is there already is kept.
-fn pin(probe: &Probe, harness: &str) -> bool {
+/// Pin the CLI of one route; else why there is no copy. An installed copy that is there already
+/// is kept.
+fn pin(probe: &Probe, harness: &str) -> Result<(), String> {
     let found = probe.find(harness);
     macro_rules! with {
         ($adapter:expr) => {{
-            let look = pinned::installed(&probe.paths, &$adapter, found.as_deref());
-            look.pinned
-                || found.is_some_and(|exe| pinned::pin(&probe.paths, &$adapter, &exe).is_ok())
+            if pinned::installed(&probe.paths, &$adapter, found.as_deref()).pinned {
+                return Ok(());
+            }
+            found.map(|exe| pinned::pin(&probe.paths, &$adapter, &exe))
         }};
     }
-    match harness {
+    let made = match harness {
         "claude" => with!(ClaudeAdapter),
         "agy" => with!(AgyAdapter),
         "codex" => with!(CodexAdapter),
-        _ => false,
+        _ => None,
+    };
+    match made {
+        Some(Ok(_)) => Ok(()),
+        None => Err(say(L, Msg::PinNotFound, &[])),
+        Some(Err(NoPin::Unusable)) => Err(say(L, Msg::PinUnusable, &[])),
+        Some(Err(NoPin::Untested(version))) => {
+            Err(say(L, Msg::PinUntested, &[("version", &version)]))
+        }
+        Some(Err(NoPin::Io)) => Err(say(L, Msg::PinIo, &[])),
     }
+}
+
+fn not_pinned(harness: &str, why: &str) -> Reply {
+    refuse(Msg::OpenNotPinned, &[("harness", harness), ("why", why)])
 }
 
 impl Place {
@@ -472,8 +488,7 @@ impl Place {
     fn pins(&self, probe: &Probe, harnesses: &[&str]) -> (Vec<Reply>, usize) {
         let missing: Vec<_> = harnesses
             .iter()
-            .filter(|h| !pin(probe, h))
-            .map(|h| refuse(Msg::OpenNotPinned, &[("harness", h)]))
+            .filter_map(|h| Some(not_pinned(h, &pin(probe, h).err()?)))
             .collect();
         let pinned = harnesses.len() - missing.len();
         (missing, pinned)
@@ -484,25 +499,27 @@ impl Place {
     /// is typed or stored there is read.
     pub(crate) fn login(&self, harness: &str, number: u8) -> Result<(), Reply> {
         let probe = self.probe();
-        let not_found = || refuse(Msg::OpenNotPinned, &[("harness", harness)]);
+        let not_ready = |why: Msg| not_pinned(harness, &say(L, why, &[]));
         let mut command;
         let mut held = None;
         if harness == "claude" {
-            command = Command::new(probe.find(harness).ok_or_else(not_found)?);
+            command = Command::new(
+                probe
+                    .find(harness)
+                    .ok_or_else(|| not_ready(Msg::PinNotFound))?,
+            );
             command.args(["auth", "login"]);
         } else {
             let install = |e: InstallError| failed(self, &e);
             install::prepare(&self.paths, self.config()).map_err(install)?;
             // The turns run this copy, so it is the one that logs in.
-            if !pin(&probe, harness) {
-                return Err(not_found());
-            }
+            pin(&probe, harness).map_err(|why| not_pinned(harness, &why))?;
             let home = install::login_home(&self.paths, harness, number).map_err(install)?;
             let exe = match harness {
                 "agy" => pinned::resolve(&self.paths, &AgyAdapter),
                 _ => pinned::resolve(&self.paths, &CodexAdapter),
             };
-            command = Command::new(exe.map_err(|_| not_found())?);
+            command = Command::new(exe.map_err(|_| not_ready(Msg::PinUnusable))?);
             command.current_dir(&home.path);
             if harness == "agy" {
                 // Its login belongs to a HOME, and it asks for one when it starts.
@@ -532,7 +549,7 @@ impl Place {
         let ran = at_the_keyboard(&mut command);
         drop(held);
         // The state of the login is asked for afterwards; an exit code says little of it.
-        ran.map(drop).map_err(|_| not_found())
+        ran.map(drop).map_err(|_| not_ready(Msg::PinUnusable))
     }
 
     /// Offer each CLI a person logged in to since the control files were made, once. Taken, it

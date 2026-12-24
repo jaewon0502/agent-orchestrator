@@ -709,6 +709,22 @@ fn an_old_git_is_named_and_not_the_folder() {
     assert!(home.untouched());
 }
 
+#[test]
+fn a_cli_that_cannot_be_copied_says_why() {
+    let home = Home::new();
+    home.python();
+    home.repository();
+    script(
+        &home.0.join("bin/claude"),
+        "#!/bin/sh\ncase \"$0\" in */bin/claude) ;; *) exit 1;; esac\ncase \"$1\" in\n--version) echo '2.1.337 (Claude Code)';;\nauth) exit 0;;\n*) exit 1;;\nesac\n",
+    );
+    let mut orch = home.types(&[]);
+    orch.shows("2.1.337");
+    orch.starts();
+    orch.shows(&ko("pin_unusable"));
+    assert_eq!(orch.ends().0, 1);
+}
+
 /// A manager that was killed left a worker in another folder. Only a manager for that folder
 /// settles it, so the person is told which one it is.
 #[test]
