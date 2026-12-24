@@ -363,6 +363,12 @@ fn codex_reviews_only_the_archived_tree_and_drops_stale_details() {
     );
     assert_eq!(judge.details(), Default::default());
     assert_eq!(judge.spend(), Some(Usage::default()));
+    // The process that keeps the deadline ran but could not start the CLI: no run, no row.
+    assert_eq!(
+        judge.try_judge(job(), "passed NOT_STARTED"),
+        Err(WorkerFailure::NotStarted)
+    );
+    assert_eq!(judge.spend(), None);
     // A CLI that reports no usage is recorded as 0 tokens, as the reference records it
     // (judging.py `_record_judge_run`, `u.input_tokens if u else 0`): the ledger's token
     // columns are NOT NULL and cannot say "not reported".
