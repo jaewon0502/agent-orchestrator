@@ -2,9 +2,9 @@
 use super::{EngineLink, LinkError};
 use orch_client::EngineClient;
 use orch_contract::{
-    ActionKind, ActionParams as P, ActionRequest, ActionResponse, ActionSpec, Blueprint,
-    BlueprintRef, Expect, GoalPhase as Phase, LimitPreset, Phase0Session, Scalar, Snapshot,
-    TargetRef,
+    ActionKind, ActionParams as P, ActionRequest, ActionResponse, ActionSpec, ApprovalMode,
+    Blueprint, BlueprintRef, Expect, GoalPhase as Phase, LimitPreset, Phase0Session, Scalar,
+    Snapshot, TargetRef,
     ids::{Kind, parse_id},
 };
 
@@ -109,6 +109,7 @@ fn check_blueprint(s: &Snapshot, p: &Phase0Session, r: &ActionRequest) -> bool {
         } => *base_version == bp.version && !toml.trim().is_empty(),
         P::BlueprintSet { field, value } => setting(s, bp, field, value),
         P::BlueprintExport {} | P::BlueprintSetPlaybook { .. } | P::BlueprintCancel {} => true,
+        P::BlueprintHold { .. } => p.approval_mode == ApprovalMode::Auto,
         _ => false,
     }
 }
@@ -117,6 +118,20 @@ pub(super) fn selected<'a>(
     s: &'a Snapshot,
     r: &ActionRequest,
 ) -> Result<Option<&'a Phase0Session>, LinkError> {
+    if let P::BlueprintHold { goal_id } = &r.params {
+        // The one action here that names its goal itself (§27.5), so two designs are no doubt.
+        let named = TargetRef::new(Kind::Goal, goal_id).map_err(|_| InvalidAction)?;
+        if r.target.as_ref().is_some_and(|t| *t != named) {
+            return Err(InvalidAction);
+        }
+        let named = ActionRequest {
+            target: Some(named),
+            ..r.clone()
+        };
+        return session(s, &named, &[Phase::Blueprint])
+            .map(Some)
+            .ok_or(InvalidAction);
+    }
     let phases: &[Phase] = match &r.params {
         P::Phase0Cancel {} => &[Phase::Intake, Phase::Questioning],
         P::Phase0QuestionsDone {} | P::Phase0Answer { .. } => &[Phase::Questioning],
