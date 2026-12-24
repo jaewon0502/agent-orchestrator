@@ -329,6 +329,7 @@ pub(super) fn stall<'a>(s: &'a Snapshot, card: &CardRow) -> Option<Stall<'a>> {
         ("order", "goal_not_active") => T::StallGoal,
         ("order", "lineage_held") => T::StallLineage,
         ("order", "merge_queue_full") => T::StallQueueFull,
+        ("order", "worker_limit") => T::StallWorkerLimit,
         ("card", "no_build") => T::StallNoBuild,
         ("card", "unreadable") => T::StallUnreadable,
         ("environment", "no_route") => T::StallNoRoute,

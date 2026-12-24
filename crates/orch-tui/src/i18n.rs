@@ -389,6 +389,7 @@ screen_text! {
     StallBehind = "run.stall.behind",
     StallNoRoute = "run.stall.no_route",
     StallQueueFull = "run.stall.merge_queue_full",
+    StallWorkerLimit = "run.stall.worker_limit",
     StallCheck = "run.stall.environment_check_failed",
     StallBaseline = "run.stall.baseline_unusable",
     StallWorker = "run.stall.worker_unavailable",
