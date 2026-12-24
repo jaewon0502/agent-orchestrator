@@ -118,30 +118,23 @@ impl Typed<'_> {
         self.until(text, |t| t.text().contains(text));
     }
 
-    /// `kind` is the one thing the manager behind this screen has for the person to decide.
-    fn waits_for(&mut self, kind: &str) {
-        self.until(kind, |t| {
-            let out = t.home.command(ORCH).args(["status", "--json"]).output();
-            let doc: serde_json::Value =
-                serde_json::from_slice(&out.unwrap().stdout).unwrap_or_default();
-            let rows = doc["todo"].as_array();
-            rows.is_some_and(|rows| rows.len() == 1 && rows[0]["kind"] == kind)
-        });
+    /// What came since the screen took the terminal.
+    fn screen(&self) -> String {
+        let text = self.text();
+        text.split_once("\u{1b}[?1049h")
+            .map_or_else(String::new, |s| s.1.to_owned())
     }
 
     /// The screen is there: it switched to the alternate screen and drew its first page, which
     /// names the key of a full stop. One that first asks where the cursor is gets a terminal's
     /// answer.
     fn opens(&mut self) {
-        let screen = |t: &Self| {
-            let text = t.text();
-            text.split_once("\u{1b}[?1049h").map(|s| s.1.to_owned())
-        };
         let asks = |s: &str| s.contains("\u{1b}[6n");
         self.until("screen", |t| {
-            screen(t).is_some_and(|s| asks(&s) || s.contains('!'))
+            let screen = t.screen();
+            asks(&screen) || screen.contains('!')
         });
-        if screen(self).is_some_and(|s| asks(&s)) {
+        if asks(&self.screen()) {
             self.types("\u{1b}[1;1R");
         }
     }
@@ -151,10 +144,17 @@ impl Typed<'_> {
         to.write_all(keys.as_bytes()).unwrap();
     }
 
-    /// Enter on the first-run page, once it was there long enough to be read.
-    fn starts(&mut self) {
-        thread::sleep(Duration::from_millis(900));
-        self.types("\r");
+    /// Leave with `q` and answer the question of the screen, which comes once the screen shows
+    /// what is under way.
+    fn leaves(mut self, choice: &str, said: &str) {
+        self.until("the goal", |t| t.screen().contains("G1"));
+        self.types("q");
+        self.shows("[1]");
+        self.types(choice);
+        self.shows(said);
+        let (code, text) = self.ends();
+        assert_eq!(code, 0, "{text}");
+        assert!(!text.contains(&ko("leave_ask")), "{text}");
     }
 
     fn ends(mut self) -> (i32, String) {
@@ -778,27 +778,17 @@ fn enter_starts_a_manager_that_outlives_the_screen_and_takes_a_sentence() {
     assert_eq!(code, 1, "{text}");
     assert!(text.contains(&about("act_not_stopped", "openai")), "{text}");
 
-    // With a goal under way, leaving asks; `b` lets it go on without a screen.
-    for (key, said) in [("b\r", "leave_background"), ("\r", "leave_paused")] {
-        let mut orch = home.types(&[]);
-        orch.opens();
-        orch.types("q");
-        orch.shows(&ko("leave_ask"));
-        orch.types(key);
-        orch.shows(&ko(said));
-        assert_eq!(orch.ends().0, 0);
-    }
+    // With a goal under way, leaving asks; `1` lets it go on without a screen.
+    let mut orch = home.types(&[]);
+    orch.opens();
+    orch.leaves("1", &ko("leave_background"));
     // A screen opened while another held the lease asks too, once that one has let go.
     let mut first = home.types(&[]);
     first.opens();
     let mut second = home.types(&[]);
     second.opens();
-    for mut orch in [first, second] {
-        orch.types("q");
-        orch.shows(&ko("leave_ask"));
-        orch.types("b\r");
-        orch.shows(&ko("leave_background"));
-        assert_eq!(orch.ends().0, 0);
+    for orch in [first, second] {
+        orch.leaves("1", &ko("leave_background"));
         // The server sees that screen's end on a thread of its own.
         thread::sleep(Duration::from_millis(200));
     }
@@ -824,11 +814,7 @@ fn enter_starts_a_manager_that_outlives_the_screen_and_takes_a_sentence() {
     orch.shows(&ko("open_stopped"));
     orch.types("\r");
     orch.opens();
-    orch.types("q");
-    orch.shows(&ko("leave_ask"));
-    orch.types("b\r");
-    orch.shows(&ko("leave_background"));
-    assert_eq!(orch.ends().0, 0);
+    orch.leaves("1", &ko("leave_background"));
 
     // A goal that the loss of a screen interrupted goes on with the next manager (§26.6).
     let paths = StatePaths::new(home.state());
@@ -852,10 +838,6 @@ fn enter_starts_a_manager_that_outlives_the_screen_and_takes_a_sentence() {
     let mut orch = home.types(&[]);
     orch.shows(&ko("open_resumed"));
     orch.opens();
-    orch.types("q");
-    orch.shows(&ko("leave_ask"));
-    orch.types("s\r");
-    orch.shows("전체 정지");
-    assert_eq!(orch.ends().0, 0);
+    orch.leaves("3", &ko("stop_accepted"));
     home.no_manager();
 }

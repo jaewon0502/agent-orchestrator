@@ -21,8 +21,8 @@ use orch_adapter_codex::CodexAdapter;
 use orch_client::intent::{self, Intent};
 use orch_client::{ClientError, SocketAccess, SocketClient, human_socket};
 use orch_contract::{
-    ActionParams, ActionStatus, CliDetect, DetectReport, EngineState, FolderInfo, FolderKind,
-    GoalPhase, LeaseState, Level, LoginState, MessageRef, RunMode, Snapshot,
+    ActionStatus, FolderInfo, FolderKind, LeaseState, Level, LoginState, MessageRef, RunMode,
+    Snapshot,
 };
 use orch_engine::manager::install::{self, Found, InstallError};
 use orch_engine::manager::ports::Clock as _;
@@ -33,8 +33,7 @@ use orch_engine::phase0::folder::{FolderGuard, inspect};
 use orch_engine::state::StatePaths;
 use orch_engine::uxview::doctor::DoctorInputs;
 use orch_tui::i18n::{self, Part};
-use orch_tui::link::{EngineLink, ExitChoice, ForegroundWatch, LinkAccess};
-use orch_tui::maedeup::first::{self, Places};
+use orch_tui::link::{EngineLink, ExitChoice, ForegroundWatch, Left, LinkAccess, left};
 use orch_tui::maedeup::{operate, terminal};
 
 use crate::light::{self, DEFAULT_LOCALE as L, Msg, Reply, line, say, why};
@@ -819,54 +818,8 @@ impl Keeper {
     }
 }
 
-/// What the screen's last picture leaves behind when it closes.
-#[derive(Debug, PartialEq)]
-enum Left {
-    /// Nothing to ask about.
-    Nothing,
-    /// Goals that go on only with a choice.
-    Goals(usize),
-    /// Workers that a pause lets finish.
-    Workers(i64),
-}
-
-/// A full stop leaves nothing, and a goal that is briefed only waits for its landing.
-fn left(snapshot: &Snapshot) -> Left {
-    let engine = &snapshot.engine;
-    if snapshot.modes.run_mode != RunMode::Foreground
-        || engine.stops.iter().any(|s| s.scope == "all")
-    {
-        return Left::Nothing;
-    }
-    // A stop for a changed repository has no reason: the contract has no word for it yet.
-    let lets_finish = match engine.paused_reason.as_deref() {
-        Some(reason) => reason == "human",
-        None => engine.state == EngineState::Paused,
-    };
-    if lets_finish {
-        return match snapshot.counters.running {
-            0 => Left::Nothing,
-            running => Left::Workers(running),
-        };
-    }
-    let waits_or_ended = |phase| {
-        matches!(
-            phase,
-            GoalPhase::Briefing
-                | GoalPhase::Landed
-                | GoalPhase::Done
-                | GoalPhase::SeedOnly
-                | GoalPhase::Cancelled
-        )
-    };
-    let goals = snapshot.goals.iter();
-    match goals.filter(|g| !waits_or_ended(g.phase)).count() {
-        0 => Left::Nothing,
-        count => Left::Goals(count),
-    }
-}
-
-/// The exit choice of §26.7. Without one the lease runs out and the manager pauses.
+/// The exit choice of §26.7, for a screen that closed without one. Without an answer the lease
+/// runs out and the manager pauses.
 fn leave(watch: &ForegroundWatch, paths: &StatePaths) {
     // A stop pressed just before may not be in the last picture yet.
     if matches!(install::fully_stopped(paths), Ok(true)) {
@@ -876,7 +829,14 @@ fn leave(watch: &ForegroundWatch, paths: &StatePaths) {
         let answer = ask(&say(L, msg, &[("count", &count)]));
         answer.unwrap_or_default().to_ascii_lowercase()
     };
-    let choice = match watch.latest().map_or(Left::Nothing, |s| left(&s)) {
+    let last = watch.latest().ok();
+    if last
+        .as_ref()
+        .is_some_and(|s| s.modes.run_mode == RunMode::Unattended)
+    {
+        return tell(Msg::LeaveBackground, &[]);
+    }
+    let choice = match last.map_or(Left::Nothing, |s| left(&s)) {
         Left::Nothing => return,
         Left::Goals(count) => choose(Msg::LeaveAsk, count.to_string()),
         Left::Workers(count) => {
@@ -951,25 +911,29 @@ pub(crate) fn open(place: &Place) -> Reply {
     let had = first.is_some();
     let keeper = Keeper::new(place.paths.root.clone(), first);
     let socket = human_socket(&place.paths.root);
-    // The screen works beside the lease held here, so only this terminal asks how to leave.
+    // The screen works beside the lease held here. It asks how to leave, and this terminal asks
+    // when the screen closed without an answer.
     let opened = operate::open(
         place.paths.root.clone(),
         socket,
         terminal::Options::default(),
     );
-    match keeper.end() {
-        Some(held) => {
-            tell_news(held.news);
-            leave(&held.watch, &place.paths);
-        }
-        None if had && matches!(answering(&place.paths.root), Ok(true)) => {
+    let mut held = keeper.end();
+    tell_news(held.as_mut().and_then(|h| h.news.take()));
+    match (&opened, held) {
+        // After a full stop the manager can be gone by now.
+        (Ok(Some(ExitChoice::StopAll)), _) => tell(Msg::StopAccepted, &[]),
+        (Ok(Some(ExitChoice::Background)), _) => tell(Msg::LeaveBackground, &[]),
+        (Ok(Some(ExitChoice::Pause)), _) => tell(Msg::LeaveStillPaused, &[]),
+        (_, Some(held)) => leave(&held.watch, &place.paths),
+        (_, None) if had && matches!(answering(&place.paths.root), Ok(true)) => {
             tell(Msg::LeaveUnknown, &[]);
         }
-        None => {}
+        (_, None) => {}
     }
     match opened {
-        Ok(()) => Reply::out(0, String::new()),
-        Err(_) => refuse(Msg::OpenScreen, &[]),
+        Ok(_) => ExitCode::SUCCESS,
+        Err(_) => refuse(Msg::OpenScreen, &[]).emit(),
     }
 }
 
@@ -1189,6 +1153,7 @@ pub(crate) fn doctor(place: &Place) -> Reply {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use orch_contract::GoalPhase;
 
     fn picture() -> Snapshot {
         let text = include_str!("../../orch-mock/scenarios/exit_foreground_busy.json");
