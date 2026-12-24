@@ -575,21 +575,13 @@ impl Engine<'_> {
                     claims = report.claims;
                     blocked = report.blocked_reason;
                 }
-                if turn.tree.is_none() {
-                    if self.worktrees.is_none_or(|root| {
-                        root.symlink_metadata().is_ok_and(|m| m.is_dir())
-                            && root.join(id).symlink_metadata().is_ok_and(|m| m.is_dir())
-                    }) {
-                        self.record_kept_worktree(c, id)?;
-                    }
-                    if blocked.is_none() {
-                        if turn.refused {
-                            failed = Some("worker tree refused".into());
-                        } else if status.is_none() {
-                            failed = Some("missing worker report".into());
-                        } else {
-                            return infra(self, WorkerFailure::Snapshot, spent.as_ref());
-                        }
+                if turn.tree.is_none() && blocked.is_none() {
+                    if turn.refused {
+                        failed = Some("worker tree refused".into());
+                    } else if status.is_none() {
+                        failed = Some("missing worker report".into());
+                    } else {
+                        return infra(self, WorkerFailure::Snapshot, spent.as_ref());
                     }
                 }
                 turn.tree
@@ -658,19 +650,6 @@ impl Engine<'_> {
         write(self.conn, |tx| {
             let source = Source::Worker(used.flatten());
             mark.apply(tx, c, cards, id, source, handoff, now)
-        })?;
-        Ok(())
-    }
-
-    pub(super) fn record_kept_worktree(&mut self, card: &Card, id: &str) -> Result<()> {
-        use super::kept::KEPT;
-        let now = self.now();
-        write(self.conn, |tx| {
-            let mut entries = read::kv_get(tx, KEPT)?
-                .filter(Value::is_object)
-                .unwrap_or_else(|| json!({}));
-            entries[id] = json!({"card":card.id,"at":now});
-            kv_set(tx, KEPT, &entries, now)
         })?;
         Ok(())
     }

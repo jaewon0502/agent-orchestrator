@@ -54,14 +54,6 @@ impl Engine<'_> {
         // A stop must not fail on its snapshot: without one, the earlier snapshot is
         // still the work to continue from.
         let tree = tree.and_then(|tree| self.anchor(id, base, &tree).ok());
-        if tree.is_none()
-            && self.worktrees.is_none_or(|root| {
-                root.symlink_metadata().is_ok_and(|m| m.is_dir())
-                    && root.join(id).symlink_metadata().is_ok_and(|m| m.is_dir())
-            })
-        {
-            self.record_kept_worktree(c, id)?;
-        }
         let changed = tree.as_deref().is_some_and(|t| t != a.start_tree);
         let mut handoff = self.handoff(c, &a, outcome)?;
         if let Some(prev) = read::kv_get(self.conn, &key(c, "handoff"))? {

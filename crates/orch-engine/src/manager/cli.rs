@@ -227,7 +227,23 @@ impl<A: Adapter> CliWorker<A> {
             .permissions(std::fs::Permissions::from_mode(0o700))
             .tempdir_in(root)
             .map_err(|_| Failure::Infra(WorkerFailure::Snapshot))?;
-        let workdir = tmp.path();
+        let result = self.turn(job, &workspace, tmp.path(), watched, facts);
+        // Without a tree the folder is the only copy, kept until the manager can reclaim it.
+        let folder = tmp.keep();
+        if !matches!(&result, Ok(turn) if turn.tree.is_none()) {
+            super::kept::remove_tree(&folder);
+        }
+        result
+    }
+
+    fn turn(
+        &mut self,
+        job: Work<'_>,
+        workspace: &Workspace,
+        workdir: &Path,
+        watched: &mut Option<Arc<Watch>>,
+        facts: &mut Facts,
+    ) -> Result<Collected, Failure> {
         let hide = |path: &OsStr| workspace.hidden(path);
         let (seed, reset) = {
             // A worker thread waits as long as the reference does: the manager is not
@@ -258,7 +274,7 @@ impl<A: Adapter> CliWorker<A> {
             job,
             workdir,
             seed: &seed,
-            workspace: &workspace,
+            workspace,
             stored: job.start_tree.to_owned(),
             rules: scope::Rules::new(&job),
         };
@@ -333,10 +349,6 @@ impl<A: Adapter> CliWorker<A> {
             Err(_) if stopped => (None, false),
             Err(e) => return Err(e),
         };
-        if tree.is_none() {
-            // Keep the only copy until the manager can reclaim the attempt.
-            let _ = tmp.keep();
-        }
         Ok(Collected {
             tree,
             refused,

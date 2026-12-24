@@ -377,24 +377,8 @@ impl Snapshot {
 
 impl Drop for Snapshot {
     fn drop(&mut self) {
-        // Return directory write permission for TempDir cleanup, including
-        // after an interrupted launch. Never chmod symlink targets.
-        let mut dirs = vec![self.0.path().to_owned()];
-        while let Some(path) = dirs.pop() {
-            let Ok(dir) = open(&path) else { continue };
-            if !dir.metadata().is_ok_and(|m| m.is_dir()) {
-                continue;
-            }
-            let _ = dir.set_permissions(Permissions::from_mode(0o700));
-            if let Ok(entries) = fs::read_dir(path) {
-                dirs.extend(
-                    entries
-                        .flatten()
-                        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-                        .map(|e| e.path()),
-                );
-            }
-        }
+        // For TempDir's cleanup, also after an interrupted launch.
+        super::kept::unlock(self.0.path());
     }
 }
 
