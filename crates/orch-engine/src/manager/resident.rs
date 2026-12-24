@@ -19,11 +19,14 @@ use super::engine::{CardCache, Engine, Error, Result};
 use super::live::{Live, Output};
 use super::places::Places;
 use super::planning::{self, Planner, Planning};
-use super::ports::{Clock, Facts, LiveJudge, Pressure, Pump, WorkResult, WorkerFailure};
+use super::ports::{Clock, Facts, LiveJudge, Pressure, Pump, WorkResult, WorkerFailure, aside};
 use super::proofs::Proofs;
 use super::runtime::{self, PhaseContext, ReviewMode, Turn};
 use super::{backpressure, holds, peaks, rules, stall};
-use crate::admission::{MacPoint, Mode, Reservation, ShedCandidate, ShedState, pick_victim};
+use crate::admission::{
+    MacPoint, Mode, PRIOR_TEST_EXTRA, Reservation, ShedCandidate, ShedState, pick_victim,
+    prior_peak,
+};
 use crate::criteria::DoneCriterion;
 use crate::gitops::Canonical;
 use crate::human::handler::{Board, Desk, Ticket};
@@ -172,6 +175,9 @@ const UNDO_LANDING_RETRY_INTERVAL: f64 = 10.0;
 /// How soon a waiting manager sees that the checks of an accepted action have ended.
 const CHECKS_POLL: Duration = Duration::from_millis(50);
 
+/// How often the workers are looked after while something slow goes on beside them.
+const BESIDE: Duration = Duration::from_millis(250);
+
 /// Seconds a foreground manager without a screen or anything to do stays (§26.7).
 const UNWATCHED_END: f64 = 60.0;
 
@@ -189,6 +195,8 @@ fn source_guard(paths: &StatePaths) -> FolderGuard {
 pub struct Resident<'a, P> {
     pool: P,
     running: BTreeMap<String, Running>,
+    /// What the review going on beside the workers may take; 0 without one.
+    review: i64,
     conn: Connection,
     git: Arc<Canonical>,
     paths: StatePaths,
@@ -325,8 +333,7 @@ impl Drop for Humans {
 }
 
 /// Answers people from inside a check, a verifier's wait or the baseline run before a
-/// dispatch. Checks and verifiers run only once every worker was collected; the baseline
-/// run may have workers running, counted in `running`.
+/// dispatch. `running` workers go on meanwhile.
 struct Answering<'b> {
     desk: &'b Desk,
     facts: &'b EngineFacts,
@@ -347,15 +354,20 @@ impl<'b> Answering<'b> {
             ..self.facts.clone()
         })
     }
+
+    /// Whether the screen of a foreground manager is lost, which the next step records.
+    fn lost(&self, conn: &Connection) -> bool {
+        self.lease == orch_contract::LeaseState::Lost
+            && self.desk.board().live_run_mode(conn, self.facts)
+                == orch_contract::RunMode::Foreground
+    }
 }
 
 impl Pump for Answering<'_> {
     fn begin(&mut self, conn: &mut Connection) {
+        let facts = self.facts_with(self.lease);
         // A feed that cannot be read now is brought up to date after the step.
-        let _ = self
-            .desk
-            .board()
-            .publish(conn, self.facts, self.clock.now());
+        let _ = self.desk.board().publish(conn, &facts, self.clock.now());
     }
 
     fn serve(&mut self, conn: &mut Connection, wait: Duration) {
@@ -388,6 +400,114 @@ impl Pump for Answering<'_> {
     fn needs_main(&self) -> bool {
         self.desk.board().undoing()
     }
+}
+
+impl Humans {
+    fn answering<'b>(
+        &'b self,
+        clock: &'b dyn Clock,
+        running: usize,
+        lease: orch_contract::LeaseState,
+    ) -> Answering<'b> {
+        Answering {
+            desk: &self.desk,
+            facts: &self.facts,
+            clock,
+            running: running as i64,
+            lease,
+        }
+    }
+}
+
+/// Goes on with the manager's step while a check, a judge or the baseline run works on a
+/// helper thread: people are answered, and the workers are looked after as between two steps.
+struct Beside<'r, 'a, P: Pool> {
+    resident: &'r mut Resident<'a, P>,
+    /// Whether more workers may start meanwhile.
+    admit: bool,
+    /// The lease the feed shows.
+    lease: orch_contract::LeaseState,
+    /// When the workers were last looked after.
+    at: Option<Instant>,
+    /// The memory rules refused the judge.
+    refused: bool,
+    /// The first error of looking after the workers. The step ends with it.
+    failed: Option<Error>,
+}
+
+impl<P: Pool> Beside<'_, '_, P> {
+    fn look_after(&mut self, conn: &mut Connection) {
+        if self.at.is_some_and(|at| at.elapsed() < BESIDE) {
+            return;
+        }
+        std::mem::swap(&mut self.resident.conn, conn);
+        let done = self
+            .resident
+            .go_on(self.admit && self.failed.is_none(), self.lease);
+        std::mem::swap(&mut self.resident.conn, conn);
+        if let Err(error) = done {
+            self.failed.get_or_insert(error);
+        }
+        self.at = Some(Instant::now());
+    }
+}
+
+impl<P: Pool> Pump for Beside<'_, '_, P> {
+    fn begin(&mut self, conn: &mut Connection) {
+        let r = &*self.resident;
+        if let Some(humans) = &r.humans {
+            humans
+                .answering(r.clock, r.running.len(), self.lease)
+                .begin(conn);
+        }
+        self.look_after(conn);
+    }
+
+    fn serve(&mut self, conn: &mut Connection, wait: Duration) {
+        let r = &*self.resident;
+        if let Some(humans) = &r.humans {
+            let mut answering = humans.answering(r.clock, r.running.len(), self.lease);
+            answering.serve(conn, wait);
+            self.lease = answering.lease;
+        } else {
+            std::thread::sleep(wait);
+        }
+        self.look_after(conn);
+    }
+
+    fn needs_main(&self) -> bool {
+        self.resident.board().is_some_and(Board::undoing)
+    }
+
+    fn admit(&mut self, conn: &mut Connection, now: f64, peak: i64) -> Result<(bool, bool)> {
+        let r = &mut *self.resident;
+        // Its own place is already set aside: only the workers count against it.
+        let workers = r.reservations(&r.measured());
+        let admitted = r.places.admit_review(conn, now, &workers, peak)?;
+        self.refused = !admitted.0;
+        Ok(admitted)
+    }
+}
+
+/// What the turn of the cards in review came to.
+enum Reviewed {
+    /// A card went on: the next step starts from there.
+    Progress,
+    Idle,
+    /// A card waits for memory that the workers hold.
+    Waits,
+}
+
+/// What the review of a card may take from this turn on: its tests, and the judge that
+/// follows them (§17.3).
+fn review_peak(turn: &Turn, kind: CardKind, config: &Config) -> i64 {
+    let judge = config
+        .verifiers
+        .iter()
+        .map(|o| prior_peak(&o.harness, kind, Some(false), Some(false)))
+        .max()
+        .filter(|_| *turn != Turn::Queued);
+    judge.unwrap_or(0).max(PRIOR_TEST_EXTRA)
 }
 
 /// Record a durable lease-loss pause when a foreground screen transitions into `LeaseState::Lost`
@@ -538,6 +658,7 @@ impl<'a, P: Pool> Resident<'a, P> {
         Ok(Self {
             pool,
             running: BTreeMap::new(),
+            review: 0,
             conn,
             git,
             paths: paths.clone(),
@@ -1079,9 +1200,7 @@ impl<'a, P: Pool> Resident<'a, P> {
             board.end_checks();
         }
         let settled = self.settle_action();
-        self.stop_scoped()?;
-        self.hear(now);
-        let (mut changed, collect_stopped) = self.collect()?;
+        let (mut changed, collect_stopped) = self.look_after(now)?;
         changed |= settled;
         // A drift disable lasts as long as the CLI version it was seen with (§5). Before the
         // stopping path, so that a drift just collected is noted with that version.
@@ -1093,17 +1212,7 @@ impl<'a, P: Pool> Resident<'a, P> {
             None => undoing.then_some(stall::UNDO_CHECKS),
         };
         self.note_block(stall::merge_block_key(&self.repo), stopped_queue)?;
-        self.record_groups()?;
-        self.record_scopes()?;
-        self.share_groups();
-        for id in self.pool.initialized() {
-            if self.running.contains_key(&id) {
-                self.places.gate.record_stable(&id, now);
-            }
-        }
         let stopped = stopped? || collect_stopped;
-        write_heartbeat(&self.paths.heartbeat(), std::process::id(), now)
-            .map_err(|_| Error::Invalid("cannot write manager heartbeat"))?;
         if self.stopping() {
             self.planning.cancel();
             self.proofs.cancel();
@@ -1183,23 +1292,19 @@ impl<'a, P: Pool> Resident<'a, P> {
         self.sample(now)?;
         // One card's failure is reported after the others have had their turn.
         let mut failed = None;
-        // Local pytest and blind reviews are synchronous. Prioritize draining
-        // parallel workers over blocking their completion on a long check.
-        if self.running.is_empty() {
-            if self.resume(&cards, judge, paused, &mut failed)? {
-                return failed.map_or(Ok(Step::Progress), Err);
-            }
-        } else {
-            // Finish the current batch before admitting more. A steady backlog must not
-            // prevent a completed card from being reviewed. Only a card that resume()
-            // would act on counts: one it passes over would hold the workers to one.
-            for card in cards.iter() {
-                if self.due(card, paused)?.is_some() {
-                    return Ok(if changed { Step::Progress } else { Step::Idle });
-                }
-            }
+        // One review at a time goes on beside the workers, and more of them start meanwhile
+        // ([`Beside`]).
+        let reviewed = self.resume(&cards, judge, paused, &mut failed)?;
+        if matches!(reviewed, Reviewed::Progress) {
+            return failed.map_or(Ok(Step::Progress), Err);
         }
-        if !paused && !runtime::pending_stop(&self.paths) && self.places.gate.may_decide(now) {
+        // A steady backlog must not keep a completed card from its review: what the workers
+        // give back is for it first.
+        if !matches!(reviewed, Reviewed::Waits)
+            && !paused
+            && !runtime::pending_stop(&self.paths)
+            && self.places.gate.may_decide(now)
+        {
             changed |= self.dispatch(&cards, &mut failed)?;
             // A worker that reported its group at its start is known before the next step.
             self.record_groups()?;
@@ -1209,6 +1314,108 @@ impl<'a, P: Pool> Resident<'a, P> {
             return Err(error);
         }
         Ok(if changed { Step::Progress } else { Step::Idle })
+    }
+
+    /// What every step does for the workers that run, and says that the manager is alive.
+    /// Returns whether a completion was applied, and whether a stop was recorded with it.
+    fn look_after(&mut self, now: f64) -> Result<(bool, bool)> {
+        self.stop_scoped()?;
+        self.hear(now);
+        let collected = self.collect()?;
+        self.record_groups()?;
+        self.record_scopes()?;
+        self.share_groups();
+        for id in self.pool.initialized() {
+            if self.running.contains_key(&id) {
+                self.places.gate.record_stable(&id, now);
+            }
+        }
+        write_heartbeat(&self.paths.heartbeat(), std::process::id(), now)
+            .map_err(|_| Error::Invalid("cannot write manager heartbeat"))?;
+        Ok(collected)
+    }
+
+    /// The part of a step that does not wait for a check, a judge or the baseline run
+    /// ([`Beside`]): the workers are looked after and, when `admit`, the next one starts.
+    fn go_on(&mut self, admit: bool, lease: orch_contract::LeaseState) -> Result<()> {
+        if runtime::pending_stop(&self.paths) {
+            // What runs beside the workers ends on this request too. The next step records it.
+            self.mark_full_stop();
+            return Ok(());
+        }
+        let now = self.clock.now();
+        self.look_after(now)?;
+        // Without a worker there is nothing to shed, and one starts only on a fresh measure.
+        if admit || !self.running.is_empty() {
+            self.sample(now)?;
+        }
+        let lost = self.lease_loss_pause_pending
+            || self.humans.as_ref().is_some_and(|humans| {
+                humans
+                    .answering(self.clock, self.running.len(), lease)
+                    .lost(&self.conn)
+            });
+        let mut failed = None;
+        if admit
+            && !lost
+            && !crate::control::paused(&self.conn)?
+            && self.places.gate.may_decide(now)
+        {
+            let cards = step_engine(
+                &mut self.conn,
+                &self.repo,
+                &self.git,
+                &self.worktrees,
+                None,
+                &self.cards,
+                self.clock,
+            )
+            .cards()?;
+            self.dispatch(&by_creation(cards), &mut failed)?;
+            self.record_groups()?;
+            self.share_groups();
+        }
+        if let Some(humans) = &self.humans {
+            humans
+                .answering(self.clock, self.running.len(), lease)
+                .begin(&mut self.conn);
+        }
+        failed.map_or(Ok(()), Err)
+    }
+
+    /// Run `work`, which has something slow in it, with a pump that goes on with the rest of
+    /// the manager's step meanwhile. Returns with its result whether the memory rules refused
+    /// a judge, and what went wrong beside it.
+    ///
+    /// There is one connection, and it is the only writer: `work` holds it, and lends it back
+    /// for each look at the workers. A stand-in without tables keeps its place here, so a use
+    /// at any other time fails instead of writing beside `work`.
+    fn beside<T>(
+        &mut self,
+        admit: bool,
+        work: impl FnOnce(&mut Connection, &mut (dyn Pump + '_)) -> T,
+    ) -> Result<(T, bool, Option<Error>)> {
+        let stand_in = Connection::open_in_memory()
+            .map_err(|_| Error::Invalid("cannot open a stand-in database"))?;
+        let mut conn = std::mem::replace(&mut self.conn, stand_in);
+        let lease = self
+            .humans
+            .as_ref()
+            .map_or(orch_contract::LeaseState::NotUsed, |h| h.facts.lease);
+        let mut pump = Beside {
+            resident: self,
+            admit,
+            lease,
+            at: None,
+            refused: false,
+            failed: None,
+        };
+        let done = work(&mut conn, &mut pump);
+        let Beside {
+            refused, failed, ..
+        } = pump;
+        self.conn = conn;
+        Ok((done, refused, failed))
     }
 
     /// Pass on what the workers printed: their timeline, their activity and the limits they
@@ -1295,17 +1502,13 @@ impl<'a, P: Pool> Resident<'a, P> {
         Ok(())
     }
 
-    // §17.5: at stage 3, shed one attempt every 20 s. It is stopped like a full stop,
-    // but its card is ready again and the attempt does not count.
-    fn sample(&mut self, now: f64) -> Result<()> {
-        let measured: BTreeMap<_, _> = self.pool.measurements().into_iter().collect();
-        for (id, bytes) in &measured {
-            if let Some(running) = self.running.get_mut(id) {
-                running.seen = running.seen.max(*bytes);
-            }
-        }
-        let reservations = self
-            .running
+    /// What each worker takes now, as far as it was measured.
+    fn measured(&self) -> BTreeMap<String, i64> {
+        self.pool.measurements().into_iter().collect()
+    }
+
+    fn reservations(&self, measured: &BTreeMap<String, i64>) -> Vec<Reservation> {
+        self.running
             .iter()
             .map(|(id, running)| Reservation {
                 attempt_id: id.clone(),
@@ -1313,7 +1516,27 @@ impl<'a, P: Pool> Resident<'a, P> {
                 current: measured.get(id).copied().unwrap_or(0).max(0),
                 memory_max: None,
             })
-            .collect::<Vec<_>>();
+            .collect()
+    }
+
+    // §17.5: at stage 3, shed one attempt every 20 s. It is stopped like a full stop,
+    // but its card is ready again and the attempt does not count.
+    fn sample(&mut self, now: f64) -> Result<()> {
+        let measured = self.measured();
+        for (id, bytes) in &measured {
+            if let Some(running) = self.running.get_mut(id) {
+                running.seen = running.seen.max(*bytes);
+            }
+        }
+        let mut reservations = self.reservations(&measured);
+        if self.review > 0 {
+            reservations.push(Reservation {
+                attempt_id: "review".into(),
+                expected_peak: self.review,
+                current: 0,
+                memory_max: None,
+            });
+        }
         let due = self.places.due(now);
         let state = self.places.sample(now, &reservations).cloned();
         if due {
@@ -1497,13 +1720,16 @@ impl<'a, P: Pool> Resident<'a, P> {
         .finish_claim(&running.claim, result.observed(facts))
     }
 
+    /// Take the first card in review that can go on a turn further: its check, its judge, its
+    /// merge. Beside workers it needs room of its own; alone it goes on as it always did.
     fn resume(
         &mut self,
         cards: &[Card],
         judge: &mut dyn LiveJudge,
         paused: bool,
         failed: &mut Option<Error>,
-    ) -> Result<bool> {
+    ) -> Result<Reviewed> {
+        let mut waits = false;
         for card in cards {
             let Some(previous) = self.due(card, paused)? else {
                 continue;
@@ -1513,47 +1739,64 @@ impl<'a, P: Pool> Resident<'a, P> {
                 .ok_or(Error::Invalid("missing saved worker attempt"))?;
             let config = applied::routes(&self.conn, kind_str(card.spec.kind))?;
             self.places.follow(&config);
+            let peak = review_peak(&previous, card.spec.kind, &config);
+            if !self.running.is_empty() && !self.review_fits(peak)? {
+                self.note_card_block(&card.id, Some("admission"))?;
+                waits = true;
+                continue;
+            }
             runtime::validate_environment(&self.conn, &self.git, card, &config)?;
-            let mut answering = self.humans.as_ref().map(|h| Answering {
-                desk: &h.desk,
-                facts: &h.facts,
-                clock: self.clock,
-                running: 0,
-                lease: h.facts.lease,
-            });
-            self.places.clear_blocked();
-            let advanced = runtime::advance(
-                PhaseContext {
-                    paths: &self.paths,
-                    conn: &mut self.conn,
-                    canonical: &self.git,
-                    clock: self.clock,
-                },
-                card,
-                &attempt.id,
-                Some(&self.python),
-                Some(ReviewMode::Resident {
-                    judge,
-                    places: &mut self.places,
-                    delays: &mut self.delays,
-                    pump: answering.as_mut().map(|a| a as &mut dyn Pump),
-                }),
+            let (paths, git, python) = (
+                self.paths.clone(),
+                Arc::clone(&self.git),
+                self.python.clone(),
             );
-            let Some(turn) = self.isolate(card, advanced, failed)? else {
+            let clock = self.clock;
+            let mut delays = self.delays.lend();
+            self.review = peak;
+            let beside = self.beside(true, |conn, pump| {
+                runtime::advance(
+                    PhaseContext {
+                        paths: &paths,
+                        conn,
+                        canonical: &git,
+                        clock,
+                    },
+                    card,
+                    &attempt.id,
+                    Some(&python),
+                    Some(ReviewMode::Resident {
+                        judge: &mut *judge,
+                        delays: &mut delays,
+                        pump: Some(pump),
+                    }),
+                )
+            });
+            self.review = 0;
+            self.delays = delays;
+            let (advanced, refused, beside_failed) = beside?;
+            let turn = self.isolate(card, advanced, failed)?;
+            if let Some(error) = beside_failed {
+                if !recoverable(&error) {
+                    return Err(error);
+                }
+                failed.get_or_insert(error);
+            }
+            let Some(turn) = turn else {
                 continue;
             };
             // A verdict that admission refused leaves the card judging.
-            let refused = !self.places.blocked_reasons().is_empty()
+            let refused = refused
                 && read::get_card(&self.conn, &card.id)?.is_some_and(|r| r.state == "judging");
             self.note_card_block(&card.id, refused.then_some("admission"))?;
             self.clear_step_errors(card)?;
             // Applied from the socket during this turn: the next step goes on with the new
             // policy, without the wait an unchanged turn gets.
             if !runtime::policy_current(&self.conn, &config.snapshot) {
-                return Ok(true);
+                return Ok(Reviewed::Progress);
             }
             if turn != previous && turn != Turn::Idle {
-                return Ok(true);
+                return Ok(Reviewed::Progress);
             }
             // Temporary verifier failures and unfinished checks leave the original
             // result in place. Do not spin or starve independent work.
@@ -1563,7 +1806,33 @@ impl<'a, P: Pool> Resident<'a, P> {
                 .entry(card.id.clone())
                 .or_insert(self.clock.now() + delay);
         }
-        Ok(false)
+        Ok(if waits {
+            Reviewed::Waits
+        } else {
+            Reviewed::Idle
+        })
+    }
+
+    /// Whether the memory rules let a review that may take `peak` go on beside the workers.
+    fn review_fits(&mut self, peak: i64) -> Result<bool> {
+        let workers = self.reservations(&self.measured());
+        let now = self.clock.now();
+        let (allowed, low_disk) = self
+            .places
+            .admit_review(&mut self.conn, now, &workers, peak)?;
+        if low_disk {
+            step_engine(
+                &mut self.conn,
+                &self.repo,
+                &self.git,
+                &self.worktrees,
+                None,
+                &self.cards,
+                self.clock,
+            )
+            .sweep_kept_worktrees(true)?;
+        }
+        Ok(allowed)
     }
 
     /// The turn [`Self::resume`] gives this card now. None for a card that is not in review,
@@ -1658,21 +1927,14 @@ impl<'a, P: Pool> Resident<'a, P> {
     }
 
     fn ready(&mut self, config: &Config) -> Result<Readiness> {
-        // People are answered during the preflight and the baseline run. Workers may be
-        // running: a stop answered now reaches them at the next step.
-        let mut answering = self.humans.as_ref().map(|h| Answering {
-            desk: &h.desk,
-            facts: &h.facts,
-            clock: self.clock,
-            running: self.running.len() as i64,
-            lease: h.facts.lease,
-        });
-        let (paths, python) = (&self.paths, &self.python);
-        let runner = super::ports::aside(
-            answering.as_mut().map(|a| a as &mut dyn Pump),
-            &mut self.conn,
-            || runtime::runner(paths, python),
-        )?;
+        let (paths, python) = (self.paths.clone(), self.python.clone());
+        let (runner, _, failed) = self.beside(false, |conn, pump| {
+            aside(Some(pump), conn, || runtime::runner(&paths, &python))
+        })?;
+        let runner = runner?;
+        if let Some(error) = failed {
+            return Err(error);
+        }
         let Some(full) = runtime::full_test(&self.conn, &self.repo)? else {
             return Ok(Readiness::Known);
         };
@@ -1685,18 +1947,19 @@ impl<'a, P: Pool> Resident<'a, P> {
         if self.baseline.as_ref() == Some(&input) {
             return Ok(Readiness::Known);
         }
-        let git = &self.git;
-        let (usable, stopped) = super::ports::aside(
-            answering.as_mut().map(|a| a as &mut dyn Pump),
-            &mut self.conn,
-            || {
+        let git = Arc::clone(&self.git);
+        let ((usable, stopped), _, failed) = self.beside(false, |conn, pump| {
+            aside(Some(pump), conn, || {
                 let usable = runner
-                    .run(git, &input.tree, &input.full, true)
+                    .run(&git, &input.tree, &input.full, true)
                     .is_ok_and(|run| run.usable_baseline());
                 // Asked at once, before the stop can be lifted again.
                 (usable, !usable && runner.interrupted())
-            },
-        );
+            })
+        })?;
+        if let Some(error) = failed {
+            return Err(error);
+        }
         if stopped {
             return Ok(Readiness::Stopped);
         }
@@ -1855,6 +2118,7 @@ impl<'a, P: Pool> Resident<'a, P> {
                 &self.cards,
                 self.clock,
             );
+            self.places.clear_blocked();
             engine.admission = Some(&mut self.places);
             let mut bound = None;
             let mut unavailable = None;

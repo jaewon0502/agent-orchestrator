@@ -1061,11 +1061,24 @@ pub(super) struct Delays {
     pub source_due: bool,
 }
 
+impl Delays {
+    /// All of it for a review. What stays here is only what tells other cards to wait.
+    pub fn lend(&mut self) -> Self {
+        let later = self.later.clone();
+        std::mem::replace(
+            self,
+            Self {
+                later,
+                ..Self::default()
+            },
+        )
+    }
+}
+
 pub(super) enum ReviewMode<'a> {
     Named(Finish<'a>),
     Resident {
         judge: &'a mut dyn super::ports::LiveJudge,
-        places: &'a mut dyn super::places::Admission,
         delays: &'a mut Delays,
         pump: Option<&'a mut dyn super::ports::Pump>,
     },
@@ -1207,14 +1220,8 @@ pub(super) fn advance(
                 places.sample(engine.now(), &[]);
                 engine.places = Some(places);
             }
-            ReviewMode::Resident {
-                judge,
-                places,
-                delays,
-                pump: _,
-            } => {
+            ReviewMode::Resident { judge, delays, .. } => {
                 engine.live_judge = Some(judge);
-                engine.admission = Some(places);
                 engine.git_failures = delays.git_failures;
                 engine.probe_after = delays.probe_after;
                 engine.overlaps = std::mem::take(&mut delays.overlaps);

@@ -455,7 +455,10 @@ impl Engine<'_> {
             self.refresh_routes()?;
             if self.interrupted()
                 || !self.due(&c.id)
-                || !self.available(o)
+                || self.stopped("offering", &o.id)
+                || self.stopped("vendor", &o.model_vendor)
+                // An answer stands also when a worker beside it used up the account.
+                || (outcome.is_err() && !self.available(o))
                 || crate::control::paused(self.conn)?
                 // A person may have lifted the stop that ended this review.
                 || (outcome.is_err() && crate::control::full_stop_since(self.conn, before)?)
@@ -557,7 +560,7 @@ impl Engine<'_> {
                 )?;
                 return Ok(true);
             }
-            Err(failure) if self.admission.is_some() => {
+            Err(failure) if self.pump.is_some() => {
                 let now = self.now();
                 let mut retry = retry;
                 write(self.conn, |tx| {

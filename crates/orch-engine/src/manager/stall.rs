@@ -79,8 +79,8 @@ pub enum Stall {
     /// It asked for a package and waits for the environment.
     WaitingEnv,
     /// What the manager noted: `environment_check_failed`, `baseline_unusable`,
-    /// `worker_unavailable` or `admission` (memory or disk) keep it from starting or
-    /// judging, and `merge_queue_stopped` keeps it from merging until main can be updated.
+    /// `worker_unavailable` or `admission` (memory or disk) keep it from starting, its checks
+    /// or its judge, and `merge_queue_stopped` keeps it from merging until main can be updated.
     Dispatch(String),
     /// Its stored definition cannot be read.
     Unreadable,
@@ -291,7 +291,7 @@ impl World<'_> {
                 }
             }
             CardState::Pinned => awaits_build(card, cards),
-            CardState::Judging => self.judging(card, cards, &retry)?,
+            CardState::Judging => self.judging(card, &retry)?,
             CardState::Queued | CardState::Merging => {
                 let goal: Vec<Card> = cards
                     .iter()
@@ -302,12 +302,13 @@ impl World<'_> {
                 match self.noted(&merge_block_key(&card.repo_id))? {
                     Some(Stall::Dispatch(why)) if why == UNDO_CHECKS => Some(Stall::UndoChecks),
                     Some(why) => Some(why),
-                    None => mergeq::merge_blockers(card, &goal)
-                        .into_iter()
-                        .next()
-                        .map(Stall::Dependency),
+                    None => match mergeq::merge_blockers(card, &goal).into_iter().next() {
+                        Some(id) => Some(Stall::Dependency(id)),
+                        None => self.noted(&card_block_key(&card.id))?,
+                    },
                 }
             }
+            CardState::Checking | CardState::RedCheck => self.noted(&card_block_key(&card.id))?,
             CardState::WaitingEnv => Some(Stall::WaitingEnv),
             _ => None,
         };
@@ -316,12 +317,7 @@ impl World<'_> {
 
     /// The judge's own choice of verifier (judging.rs, `review`), asked without judging: one
     /// that is on, not set aside and not the model that built the card.
-    fn judging(
-        &self,
-        card: &Card,
-        cards: &[Card],
-        retry: &work::CardRetry,
-    ) -> Result<Option<Stall>, StoreError> {
+    fn judging(&self, card: &Card, retry: &work::CardRetry) -> Result<Option<Stall>, StoreError> {
         let Ok(config) = applied::routes(self.conn, kind_str(card.spec.kind)) else {
             return Ok(None);
         };
@@ -370,14 +366,7 @@ impl World<'_> {
         };
         let usable: Vec<_> = on.iter().copied().filter(|v| aside(v).is_none()).collect();
         if independent(&usable) {
-            // A refusal for want of memory or disk is stale once a worker has started since:
-            // the judge then waits for that worker.
-            let working = cards
-                .iter()
-                .any(|c| c.repo_id == card.repo_id && c.state == CardState::Running);
-            return Ok(self
-                .noted(&card_block_key(&card.id))?
-                .filter(|why| !(working && *why == Stall::Dispatch("admission".into()))));
+            return self.noted(&card_block_key(&card.id));
         }
         Ok(Some(
             match on.iter().filter_map(|v| aside(v)).reduce(f64::min) {

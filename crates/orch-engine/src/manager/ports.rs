@@ -283,10 +283,10 @@ pub struct Ports<'a> {
     pub clock: &'a dyn Clock,
 }
 
-/// Answers people while the manager thread waits for a check or a verifier (PORTING.md R3,
-/// decision 29 of the S5b plan): the slow part runs on a helper thread, the manager thread
-/// keeps the only database writer and serves the human inbox until it returns.
-pub trait Pump {
+/// Goes on with the manager's work while a check or a verifier runs (PORTING.md R3, decision
+/// 29 of the S5b plan): the slow part runs on a helper thread, the manager thread keeps the
+/// only database writer, serves the human inbox and looks after the workers until it returns.
+pub(super) trait Pump {
     /// Before the slow part starts: show the screens the state it runs in.
     fn begin(&mut self, conn: &mut orch_store::Connection);
     /// Answer what arrives within `wait`, on `conn`. No transaction is open.
@@ -294,6 +294,16 @@ pub trait Pump {
     /// Whether what a person asked for meanwhile needs main to stay as it is for now.
     fn needs_main(&self) -> bool {
         false
+    }
+    /// Whether the memory rules let a judge that may take `peak` start now, and whether the
+    /// disk is short.
+    fn admit(
+        &mut self,
+        _conn: &mut orch_store::Connection,
+        _now: f64,
+        _peak: i64,
+    ) -> super::engine::Result<(bool, bool)> {
+        Ok((true, false))
     }
 }
 

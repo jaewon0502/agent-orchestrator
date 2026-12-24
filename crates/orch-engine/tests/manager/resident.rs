@@ -3,9 +3,10 @@
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use orch_engine::admission::{
-    MAC_PERIOD_S, MAX_WAIT_S, Mode, SHED_INTERVAL_S, STABLE_S, prior_peak,
+    H_WINDOW_S, MAC_PERIOD_S, MAX_WAIT_S, Mode, SHED_INTERVAL_S, STABLE_S, prior_peak,
 };
 use orch_engine::criteria::{DoneCriterion, Expect};
 use orch_engine::manager::claim::Claim;
@@ -38,6 +39,8 @@ struct Script {
     on_join: RefCell<Option<Box<dyn FnOnce()>>>,
     /// The group each started worker reports at its start.
     start_group: Cell<Option<i64>>,
+    /// Set by any thread: the newest worker ends, blocked.
+    end_newest: Arc<AtomicBool>,
 }
 
 impl Pool for &Script {
@@ -76,6 +79,9 @@ impl Pool for &Script {
     }
 
     fn try_join(&mut self) -> Option<Completion> {
+        if self.end_newest.swap(false, Ordering::SeqCst) {
+            self.finish(self.starts.borrow().len() - 1, blocked());
+        }
         if let Some(happens) = self.on_join.take() {
             happens();
         }
@@ -1541,6 +1547,188 @@ fn parallel_admission_accounts_for_unmeasured_peaks_and_drains_out_of_order() {
     pool.finish(0, blocked());
     assert_eq!(resident.step(&mut judge).unwrap(), Step::Stopped);
     assert!(read::list_running_attempts(&f.conn).unwrap().is_empty());
+}
+
+/// A verifier that does something before it passes the change.
+struct During<F>(F);
+
+impl<F: FnMut() + Send> orch_engine::manager::ports::LiveJudge for During<F> {
+    fn try_judge(&mut self, _: Review<'_>, _: &str) -> Result<Verdict, WorkerFailure> {
+        (self.0)();
+        Ok(pass())
+    }
+}
+
+/// A clock that any thread can move.
+#[derive(Default)]
+struct Shared(AtomicU64);
+
+impl Clock for Shared {
+    fn now(&self) -> f64 {
+        Fixed.now() + self.0.load(Ordering::SeqCst) as f64
+    }
+}
+
+/// Wait, on a verifier's thread, until the manager has written what `count` counts.
+fn written(db: &Path, count: &str) {
+    let conn = Connection::open(db).unwrap();
+    let started = std::time::Instant::now();
+    while conn
+        .query_row(count, [], |row| row.get::<_, i64>(0))
+        .unwrap()
+        == 0
+    {
+        assert!(started.elapsed().as_secs() < 30, "never: {count}");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+const THIRD_RUNS: &str = "SELECT count(*) FROM cards WHERE id='C00003' AND state='running'";
+
+/// Step until the first card has a verdict.
+fn judged<P: Pool>(
+    f: &Registered,
+    resident: &mut Resident<'_, P>,
+    judge: &mut dyn orch_engine::manager::ports::LiveJudge,
+) -> String {
+    for _ in 0..4 {
+        resident.step(judge).unwrap();
+        if let Some(verdict) = work::latest_verdict_for_card(&f.conn, CARD).unwrap() {
+            return verdict.verdict;
+        }
+    }
+    panic!("no verdict: {}", row(f, CARD).state);
+}
+
+/// §17.3: a judge runs beside the workers. More of them start, and end, before it answers.
+#[test]
+fn workers_start_and_end_while_a_judge_runs() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = competing_cards();
+    let pool = Script::default();
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+    resident.step(&mut Judges::default()).unwrap();
+    pool.finish(0, pool.run(0, &f, Action::Write));
+    let (db, end) = (f.paths.db(), Arc::clone(&pool.end_newest));
+    let mut judge = During(move || {
+        written(&db, THIRD_RUNS);
+        end.store(true, Ordering::SeqCst);
+        written(
+            &db,
+            "SELECT count(*) FROM cards WHERE id='C00003' AND state='held'",
+        );
+    });
+    assert_eq!(judged(&f, &mut resident, &mut judge), "PASS");
+    assert_eq!(row(&f, "C00003").hold_kind.as_deref(), Some("blocked"));
+}
+
+/// §17.5: a worker is shed while a judge runs, and the judge goes on.
+#[test]
+fn a_worker_is_shed_while_a_judge_runs() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = competing_cards();
+    let clock = Shared::default();
+    let critical = AtomicBool::new(false);
+    let mut measure = || {
+        let pressure = if critical.load(Ordering::SeqCst) {
+            "critical"
+        } else {
+            "normal"
+        };
+        Some(MacPoint {
+            ts: clock.now(),
+            pressure: pressure.into(),
+            ..available().unwrap()
+        })
+    };
+    let pool = Script::default();
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &clock).unwrap();
+    resident.step(&mut Judges::default()).unwrap();
+    pool.finish(0, pool.run(0, &f, Action::Write));
+    let db = f.paths.db();
+    let mut judge = During(|| {
+        written(&db, THIRD_RUNS);
+        critical.store(true, Ordering::SeqCst);
+        clock.0.fetch_add(MAC_PERIOD_S as u64, Ordering::SeqCst);
+        written(&db, "SELECT count(*) FROM events WHERE kind='shed'");
+    });
+    assert_eq!(judged(&f, &mut resident, &mut judge), "PASS");
+    let starts = pool.starts.borrow();
+    assert_eq!(starts[1].work().card.id, "C00003");
+    assert_eq!(*pool.cancelled.borrow(), [starts[1].work().attempt_id]);
+}
+
+/// A card in review takes memory of its own beside the workers: without it the card waits
+/// with that reason, and it goes on once there is room, before the worker ends.
+#[test]
+fn a_review_beside_a_worker_waits_for_its_own_memory() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = competing_cards();
+    let clock = Manual(Cell::new(Fixed.now()));
+    let peak = prior_peak("codex", CardKind::Chore, None, None);
+    let room = Cell::new(2 * peak);
+    let mut measure = || {
+        Some(MacPoint {
+            ts: clock.now(),
+            h: room.get() + Mode::Max.reserve(),
+            ..available().unwrap()
+        })
+    };
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    judge.results.push_back(pass());
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &clock).unwrap();
+    resident.step(&mut judge).unwrap();
+    clock.0.set(clock.now() + MAX_WAIT_S);
+    resident.step(&mut judge).unwrap();
+    assert_eq!(resident.active(), 2);
+    // Room for the worker that goes on, and for nothing else.
+    room.set(peak);
+    pool.finish(0, pool.run(0, &f, Action::Write));
+    clock.0.set(clock.now() + MAX_WAIT_S);
+    resident.step(&mut judge).unwrap();
+    assert_eq!(resident.active(), 1);
+    assert_eq!(row(&f, CARD).state, "checking");
+    assert_eq!(reason(&f, CARD, clock.now()), "environment:admission");
+    room.set(4 * peak);
+    // The low point leaves the window that a decision looks back on.
+    clock.0.set(clock.now() + H_WINDOW_S + MAC_PERIOD_S);
+    assert_eq!(judged(&f, &mut resident, &mut judge), "PASS");
+    assert_eq!(row(&f, "C00003").state, "running");
+}
+
+/// The answer of a judge is not thrown away because a worker beside it used up the account.
+#[test]
+fn a_verdict_stands_when_a_worker_used_up_the_account_meanwhile() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = competing_cards();
+    let pool = Script::default();
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+    resident.step(&mut Judges::default()).unwrap();
+    pool.finish(0, pool.run(0, &f, Action::Write));
+    let db = f.paths.db();
+    let mut judge = During(move || {
+        let mut conn = Connection::open(&db).unwrap();
+        orch_store::write(&mut conn, |tx| {
+            orch_store::routes::exhaust(tx, "anthropic:subscription", 9_999., Fixed.now())
+        })
+        .unwrap();
+    });
+    assert_eq!(judged(&f, &mut resident, &mut judge), "PASS");
 }
 
 /// §17.5: the first milestone's worker goes last, and among the others the one that got the
@@ -5149,11 +5337,11 @@ fn a_judge_refused_by_admission_is_the_cards_reason() {
     }
     assert_eq!(row(&f, CARD).state, "judging");
     assert_eq!(reason(&f, CARD, clock.now()), "environment:admission");
-    // A worker that started since got its memory: the judge now waits for the worker.
+    // Judges run beside workers: one that runs is not what this card waits for.
     f.conn
         .execute("UPDATE cards SET state='running' WHERE id=?", [SIBLING])
         .unwrap();
-    assert_eq!(reason(&f, CARD, clock.now()), "order:next_step");
+    assert_eq!(reason(&f, CARD, clock.now()), "environment:admission");
 }
 
 /// What stops every card of the repository is the reason while it lasts, also for a card that
