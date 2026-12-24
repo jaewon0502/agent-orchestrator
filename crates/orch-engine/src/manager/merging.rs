@@ -22,6 +22,7 @@ use crate::mergeq::{
     ReuseCode, Stamp, VerdictLookup,
 };
 use crate::model::{Card, CardKind, CardState, HoldKind};
+use crate::phase0::seed;
 use crate::pystr::py_prefix;
 use crate::redact::redact;
 use crate::sizing::effective_size;
@@ -644,10 +645,7 @@ impl Engine<'_> {
             write(self.conn, |tx| state(tx, c, "queued", now))?;
             return Ok(false);
         }
-        let baseline = read::kv_get(self.conn, &format!("repo:{}:integrity", self.repo))?
-            .filter(|v| v.is_object())
-            .ok_or(Error::Invalid("missing repository integrity baseline"))?;
-        if !self.git.check_integrity(&baseline)?.is_empty() {
+        if !self.intact()? {
             write(self.conn, |tx| {
                 state(tx, c, "queued", now)?;
                 event(
@@ -704,6 +702,15 @@ impl Engine<'_> {
         Ok(true)
     }
 
+    /// The canonical repository is as the manager left it, and so is its main (§7.1).
+    fn intact(&self) -> Result<bool> {
+        let baseline = read::kv_get(self.conn, &format!("repo:{}:integrity", self.repo))?
+            .filter(|v| v.is_object())
+            .ok_or(Error::Invalid("missing repository integrity baseline"))?;
+        Ok(self.git.check_integrity(&baseline)?.is_empty()
+            && seed::main_is_known(self.conn, &self.git.path, self.repo)?)
+    }
+
     fn probe_delay(&self) -> f64 {
         (30.0 * f64::from(1 << self.git_failures.saturating_sub(1).min(6))).min(1800.0)
     }
@@ -716,10 +723,7 @@ impl Engine<'_> {
             return Ok(false);
         }
         self.probe_after = Some(now + self.probe_delay());
-        let baseline = read::kv_get(self.conn, &format!("repo:{}:integrity", self.repo))?
-            .filter(|v| v.is_object())
-            .ok_or(Error::Invalid("missing repository integrity baseline"))?;
-        if !self.git.check_integrity(&baseline)?.is_empty() {
+        if !self.intact()? {
             return Ok(false);
         }
         let Ok(_lock) = self.git.lock(std::time::Duration::from_secs(1)) else {

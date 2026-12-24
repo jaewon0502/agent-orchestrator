@@ -360,6 +360,68 @@ fn end_to_end_after_build() {
     run_flow(true);
 }
 
+/// Add the cards `new` and let the engine work until it has nothing to do.
+fn run_until_idle(git: &Canonical, conn: &mut Connection, checks: &mut Checks, new: &[CardSpec]) {
+    let routes = [offering("one", "writer"), offering("two", "reviewer")];
+    let worktrees = tempdir().unwrap();
+    let mut worker = CliWorker {
+        adapter: Fake,
+        worktrees: worktrees.path().to_owned(),
+    };
+    let ports = Ports {
+        worker: &mut worker,
+        checker: checks,
+        judge: &mut Fake,
+        clock: &Fake,
+    };
+    let mut engine = Engine::new(conn, "R1", git, &routes[..1], ports).with_verifiers(&routes[1..]);
+    if !new.is_empty() {
+        assert!(engine.add_cards("G1", new).unwrap().ok());
+    }
+    for n in 0..32 {
+        if !engine.tick().unwrap() {
+            break;
+        }
+        assert!(n < 31, "engine did not become idle");
+    }
+}
+
+/// A worker can reach the canonical repository. Nobody checked a commit it puts on main there,
+/// so nothing is merged on top of it (§7.1).
+#[test]
+fn nothing_is_merged_on_a_main_that_somebody_else_moved() {
+    let root = tempdir().unwrap();
+    let (git, mut conn, base) = setup(root.path());
+    orch_store::write(&mut conn, |tx| {
+        let seeds = serde_json::json!([base]);
+        orch_store::write::kv_set(tx, "repo:R1:known_main", &seeds, 1.0)
+    })
+    .unwrap();
+    let source = root.path().join("source");
+    fs::write(source.join("theirs.py"), "x = 1\n").unwrap();
+    let tree = git.collect_tree(&source, &CollectOpts::default()).unwrap();
+    let theirs = git.commit_for_tree(&tree, Some(&base)).unwrap();
+    git.set_ref(MAIN_REF, &theirs).unwrap();
+
+    let mut checks = Checks::default();
+    let cards = parse_cards(CARDS).unwrap();
+    run_until_idle(&git, &mut conn, &mut checks, &cards);
+    let refused = |conn: &Connection| -> i64 {
+        let sql = "SELECT COUNT(*) FROM events WHERE kind = 'integrity'";
+        conn.query_row(sql, [], |r| r.get(0)).unwrap()
+    };
+    let goal = |conn: &Connection| read::get_goal(conn, "G1").unwrap().unwrap().state;
+    assert_eq!(git.ref_value(MAIN_REF).unwrap(), Some(theirs));
+    assert_eq!(refused(&conn), 1);
+    assert_ne!(goal(&conn), "done");
+
+    // Put back, the queue goes on, and each merge knows the main the one before it left.
+    git.set_ref(MAIN_REF, &base).unwrap();
+    run_until_idle(&git, &mut conn, &mut checks, &[]);
+    assert_eq!(refused(&conn), 1);
+    assert_eq!(goal(&conn), "done");
+}
+
 /// A person undid the end-to-end card and asked for it again: a worker writes its tests anew,
 /// and those are pinned and merged. The pin of the undone ones neither merges by itself nor
 /// refuses the new ones.
@@ -367,32 +429,9 @@ fn end_to_end_after_build() {
 fn an_undone_end_to_end_card_is_written_again() {
     let root = tempdir().unwrap();
     let (git, mut conn, _) = setup(root.path());
-    let routes = [offering("one", "writer"), offering("two", "reviewer")];
-    let worktrees = tempdir().unwrap();
-    let mut worker = CliWorker {
-        adapter: Fake,
-        worktrees: worktrees.path().to_owned(),
-    };
     let mut checks = Checks::default();
-    let mut run = |conn: &mut Connection, new: &[CardSpec]| {
-        let ports = Ports {
-            worker: &mut worker,
-            checker: &mut checks,
-            judge: &mut Fake,
-            clock: &Fake,
-        };
-        let mut engine =
-            Engine::new(conn, "R1", &git, &routes[..1], ports).with_verifiers(&routes[1..]);
-        if !new.is_empty() {
-            assert!(engine.add_cards("G1", new).unwrap().ok());
-        }
-        for n in 0..32 {
-            if !engine.tick().unwrap() {
-                break;
-            }
-            assert!(n < 31, "engine did not become idle");
-        }
-    };
+    let mut run =
+        |conn: &mut Connection, new: &[CardSpec]| run_until_idle(&git, conn, &mut checks, new);
     let mut cards = parse_cards(CARDS).unwrap();
     cards[2].depends_on.push("B1".into());
     run(&mut conn, &cards);
