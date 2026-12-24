@@ -2718,12 +2718,14 @@ impl Board {
         // Nothing to check, nothing to wait for: an unchanged tree is refused as it is.
         if failures.is_empty()
             && result_tree != start_tree
+            && source_tree != Some(result_tree.as_str())
             && let Some(checks) = load_configured_undo_checks(conn, &card.repo_id).map_err(drop)?
         {
             let job = Job::Workspace {
                 card_id: card_id.to_owned(),
                 tree: result_tree,
-                opened: opened.unwrap_or_default(),
+                change,
+                opened: opened.clone().unwrap_or_default(),
             };
             let of = (card.goal_id, card.repo_id);
             return self

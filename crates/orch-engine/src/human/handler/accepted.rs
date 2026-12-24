@@ -25,7 +25,7 @@ use serde_json::{Map, Value, json};
 
 use super::{Board, ErrorCode, UndoCheck, lock, message, refused};
 use crate::events::{self, Level};
-use crate::gitops::Canonical;
+use crate::gitops::{Canonical, NumStat};
 use crate::hold_actions::{
     HoldActionOutcome, complete_workspace_fix_with_tree, refuse_workspace, workspace_kv_key,
 };
@@ -70,11 +70,12 @@ pub(super) enum Job {
         canonical: PathBuf,
         source: PathBuf,
     },
-    /// The person's own fix of a held card: the tree they made, and the workspace as it was
-    /// recorded when they said it is done.
+    /// The person's own fix of a held card: the tree they made, what git counts in it since the
+    /// folder was filled, and the workspace as it was recorded when they said it is done.
     Workspace {
         card_id: String,
         tree: String,
+        change: Vec<NumStat>,
         opened: Value,
     },
 }
@@ -474,15 +475,18 @@ impl Board {
             Job::Workspace {
                 card_id,
                 tree,
+                change,
                 opened,
             } => {
-                match passed.and_then(|()| finish_workspace(conn, &card_id, &tree, &opened, now)) {
+                match passed
+                    .and_then(|()| finish_workspace(conn, &card_id, &tree, &change, &opened, now))
+                {
                     Ok(()) => Vec::new(),
                     Err(why) => {
                         if matches!(why, Refusal::Check(_)) {
                             let failed = ["verification_failed".to_owned()];
                             let _ = complete_workspace_fix_with_tree(
-                                conn, &card_id, &tree, &failed, now,
+                                conn, &card_id, &tree, &change, &failed, now,
                             );
                         }
                         let _ = orch_store::write(conn, |tx| {
@@ -595,6 +599,7 @@ fn finish_workspace(
     conn: &mut Connection,
     card_id: &str,
     tree: &str,
+    change: &[NumStat],
     opened: &Value,
     now: f64,
 ) -> Result<(), Refusal> {
@@ -603,7 +608,7 @@ fn finish_workspace(
     if recorded.as_ref() != Some(opened) {
         return Err(Refusal::Changed);
     }
-    match complete_workspace_fix_with_tree(conn, card_id, tree, &[], now) {
+    match complete_workspace_fix_with_tree(conn, card_id, tree, change, &[], now) {
         Ok(HoldActionOutcome::Applied { .. }) => Ok(()),
         Ok(_) => Err(Refusal::Changed),
         Err(_) => Err(Refusal::Internal),
