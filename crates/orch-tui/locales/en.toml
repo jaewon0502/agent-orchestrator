@@ -704,6 +704,7 @@ ui.operate.edit.kept = "What you wrote in the editor is not in the design yet ·
 ui.operate.edit.failed = "The editor did not open, or its file could not be read. Check the EDITOR variable."
 ui.operate.edit.nothing = "Nothing changed, so nothing was sent. An editor with its own window has to wait until you close it, such as EDITOR='code --wait'."
 ui.operate.edit.moved = "A new version came while you were writing, so nothing was sent. v opens it together with your text."
+ui.operate.edit.making = "The design is being made again, so nothing was sent. Your text stays until you close this screen, and v opens it again once that is done."
 ui.operate.edit.left = "The goal left the design stage while you were writing, so nothing was sent. Your text stays until you close this screen. If the goal returns to its design, v opens it again."
 ui.operate.edit.folder_closed = "Back from the editor. When you are done, say so on this page."
 ui.operate.connect.done = "The connect command is done. What the check finds shows here soon."

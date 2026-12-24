@@ -366,6 +366,7 @@ screen_text! {
     EditorFailed = "edit.failed",
     NothingEdited = "edit.nothing",
     DesignMoved = "edit.moved",
+    DesignMaking = "edit.making",
     DesignLeft = "edit.left",
     FolderClosed = "edit.folder_closed",
     Connected = "connect.done",
