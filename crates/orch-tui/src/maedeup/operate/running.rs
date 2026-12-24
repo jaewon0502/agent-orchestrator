@@ -288,6 +288,12 @@ fn row_params(s: &Snapshot, item: &TodoItem, action: ActionKind) -> Option<P> {
         (TodoKind::ProofFailed, ActionKind::ProofFixCard) => P::ProofFixCard {
             bundle_id: item.proof.as_ref()?.bundle_id.clone(),
         },
+        (TodoKind::NoCrossVerifier, ActionKind::GoalAcceptSingleJudge) => {
+            let goal = item.target.as_ref().filter(|t| t.kind == Kind::Goal)?;
+            P::GoalAcceptSingleJudge {
+                goal_id: goal.id.clone(),
+            }
+        }
         (TodoKind::Unhold, ActionKind::HoldAcceptReplan) => P::HoldAcceptReplan {
             card_id: item
                 .premise_report

@@ -579,6 +579,32 @@ fn failed_proof_is_collected_again_and_then_gets_a_card() {
     r.until_shown(ko(T::NothingToDecide));
 }
 
+/// §23.1: a goal with one model waits for this answer, and only this row can give it.
+#[test]
+fn the_row_of_a_goal_with_one_model_lets_that_model_judge_it() {
+    let mut r = Rig::load("home_single_judge_accepted", 0.0);
+    assert_eq!(r.screen.open_goal(), Some("G1"));
+    r.key('a');
+    r.asked();
+    assert!(!r.draw().contains(ko(T::HumanOnly)));
+    r.enter();
+    r.idle();
+    assert_eq!(
+        r.kinds(),
+        [ActionKind::GoalAcceptSingleJudge, ActionKind::Confirm]
+    );
+    let sent = r.sent();
+    assert_eq!(
+        sent[0].params,
+        P::GoalAcceptSingleJudge {
+            goal_id: "G1".into()
+        }
+    );
+    bound(&sent[0], "no_cross_verifier:G1", 1);
+    assert!(r.state().goals[0].single_judge.is_some());
+    r.until_shown(ko(T::NothingToDecide));
+}
+
 #[test]
 fn a_failed_proof_without_its_bundle_offers_no_decision() {
     let mut data = scenario("s4_proof_failed");
