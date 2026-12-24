@@ -402,6 +402,7 @@ pub fn generate_goal_done_briefing(
     let (models, limits) = facts::work(conn, Some(goal_id), period_from, period_to)?;
     let outputs = facts::outputs(conn, goal_id)?;
     let trusted_base = facts::trusted_base(conn, goal_id)?;
+    let amendments = facts::amendments(conn, goal_id)?;
 
     let briefing = orch_store::write(conn, |tx| {
         let briefing_id = next_briefing_id(tx)?;
@@ -431,7 +432,7 @@ pub fn generate_goal_done_briefing(
             actions,
             proof,
             trusted_base,
-            amendments: Vec::new(),
+            amendments,
             one_way: Vec::new(),
             lessons: Vec::new(),
             idle_rules: Vec::new(),

@@ -4,8 +4,10 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use orch_contract::ids::Kind;
 use orch_contract::{
-    CliBlock, LimitDelta, ModelUsage, OutputBlock, ProofKind, ProofPath, TrustedBase,
+    CliBlock, LimitDelta, ModelUsage, OutputBlock, ProofKind, ProofPath, SpecAmendment, TargetRef,
+    TrustedBase,
 };
 use orch_store::{Connection, StoreError, read, v4};
 use serde_json::Value;
@@ -251,6 +253,47 @@ pub(super) fn work(
         })
         .collect::<Result<_, StoreError>>()?;
     Ok((models(&runs, &offerings), limits))
+}
+
+/// What changed on the way from what was asked (§25.6): the held cards a person edited, skipped
+/// or replaced by the new plan of a premise review. The weakened ones first.
+pub(super) fn amendments(
+    conn: &Connection,
+    goal_id: &str,
+) -> Result<Vec<SpecAmendment>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT c.id, json_extract(e.payload, '$.change') FROM events e \
+         JOIN cards c ON c.id = json_extract(e.subject_ids, '$.card') \
+         WHERE e.kind = 'unheld' AND c.goal_id = ?1 \
+           AND json_type(e.payload, '$.change') = 'object' ORDER BY e.n",
+    )?;
+    let rows = stmt.query_map([goal_id], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (card_id, change) = row?;
+        let change: Value = serde_json::from_str(&change)
+            .map_err(|_| StoreError::Invalid("an event is not JSON"))?;
+        let attempt = change["attempt"].as_str();
+        out.push(SpecAmendment {
+            card_id,
+            kind: change["kind"].as_str().unwrap_or("neutral").to_owned(),
+            tests: change["tests"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|t| t.as_str().map(str::to_owned))
+                .collect(),
+            evidence: attempt
+                .and_then(|id| TargetRef::new(Kind::Attempt, id).ok())
+                .into_iter()
+                .collect(),
+            decided_by: "human".to_owned(),
+        });
+    }
+    out.sort_by_key(|a| a.kind != "weaken");
+    Ok(out)
 }
 
 /// The companies of the judges whose PASS counted: one that can open the merge gate, on the

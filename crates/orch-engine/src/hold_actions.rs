@@ -23,6 +23,7 @@ use crate::clean::clean_text;
 use crate::events::{self, EmitError, Level};
 use crate::gitops::NumStat;
 use crate::manager::codec::enum_from;
+use crate::model::CardSpec;
 use crate::phase0::plan_cards::{self, DepsFault};
 
 /// Maximum character length accepted for a human retry hint (matches `ActionSpec` `max_len: 2000`).
@@ -557,7 +558,8 @@ pub fn edit_card(
             "UPDATE cards SET spec = ?1, updated_at = ?2 WHERE id = ?3",
             (&encoded, now, card_id),
         )?;
-        let next_state = release_for_retry(tx, &card, "edit_card", json!({}), now, &mut emit_err)?;
+        let extra = asked_change(&card, Some(&parsed));
+        let next_state = release_for_retry(tx, &card, "edit_card", extra, now, &mut emit_err)?;
         Ok(HoldActionOutcome::Applied {
             card_id: card.id,
             lineage_id: card.lineage_id,
@@ -606,8 +608,8 @@ pub fn accept_replan(
         let Some(card) = require_actionable_held(tx, card_id)? else {
             return missing_or_stale(tx, card_id);
         };
-        let plan = match load_valid_premise_replan(tx, &card)? {
-            Ok(plan) => plan,
+        let (plan, attempt, weakens) = match load_valid_premise_replan(tx, &card)? {
+            Ok(found) => found,
             Err(reason) => {
                 invalid_err = Some(reason);
                 return Err(StoreError::Invalid(reason));
@@ -633,12 +635,16 @@ pub fn accept_replan(
         let _ = work::unhold_card(tx, card_id, Some("cancelled"), now)?;
         // §25.5 U54: preserve the original lineage's strike history when accepting a replan.
         clear_lineage_hold_preserving_strikes(tx, &card.lineage_id, now)?;
-        reopen_goal(tx, &card.goal_id, now)?;
+        let tests = spec_of(&card).map(|s| tests_of(&s)).unwrap_or_default();
+        let kind = if weakens { "weaken" } else { "neutral" };
         emit_unheld(
             tx,
             &card,
             "accept_replan",
-            json!({ "replacement_card_ids": created_ids }),
+            json!({
+                "replacement_card_ids": created_ids,
+                "change": {"kind": kind, "tests": tests, "attempt": attempt},
+            }),
             now,
             &mut emit_err,
         )?;
@@ -680,7 +686,8 @@ pub fn skip_card(
         };
         let _ = work::unhold_card(tx, card_id, Some("cancelled"), now)?;
         release_lineage_if_clear(tx, &card.lineage_id, now)?;
-        emit_unheld(tx, &card, "skip_card", json!({}), now, &mut emit_err)?;
+        let extra = asked_change(&card, None);
+        emit_unheld(tx, &card, "skip_card", extra, now, &mut emit_err)?;
         Ok(HoldActionOutcome::Applied {
             card_id: card.id,
             lineage_id: card.lineage_id,
@@ -1210,10 +1217,12 @@ fn clear_lineage_hold_preserving_strikes(
     Ok(())
 }
 
+/// The new plan of the card's latest premise review, the attempt that reviewed it and whether
+/// the plan weakens the acceptance.
 fn load_valid_premise_replan(
     tx: &Transaction<'_>,
     card: &orch_store::read::CardRow,
-) -> Result<Result<PlanPreview, &'static str>, StoreError> {
+) -> Result<Result<(PlanPreview, String, bool), &'static str>, StoreError> {
     let raw: Option<String> = {
         let mut stmt = tx.prepare(
             "SELECT premise_json FROM attempts \
@@ -1244,7 +1253,43 @@ fn load_valid_premise_replan(
     if plan.cards.is_empty() {
         return Ok(Err("premise replan contains no replacement cards"));
     }
-    Ok(Ok(plan))
+    Ok(Ok((plan, report.attempt_id, report.weakens_acceptance)))
+}
+
+fn spec_of(card: &read::CardRow) -> Option<CardSpec> {
+    crate::manager::codec::spec_from_value(&card.spec).ok()
+}
+
+fn tests_of(spec: &CardSpec) -> Vec<String> {
+    let acceptance = spec.acceptance.as_ref();
+    acceptance.map(|a| a.test_ids.clone()).unwrap_or_default()
+}
+
+/// What an edit of `card` (`new`), or skipping it, changes of what was asked: the `change` of
+/// the event, which the finish briefing lists (§25.6). Weaker once a test or criterion it had
+/// is gone. Empty when only how it runs changed, such as its time limit.
+fn asked_change(card: &read::CardRow, new: Option<&CardSpec>) -> Value {
+    let Some(old) = spec_of(card) else {
+        return json!({});
+    };
+    let (had, has) = (tests_of(&old), new.map(tests_of).unwrap_or_default());
+    let criteria = new.map_or(&[][..], |n| &n.done_criteria);
+    let mut tests: Vec<&String> = had.iter().filter(|t| !has.contains(t)).collect();
+    let weaker = !tests.is_empty() || old.done_criteria.iter().any(|c| !criteria.contains(c));
+    tests.extend(has.iter().filter(|t| !had.contains(t)));
+    let kind = if weaker {
+        "weaken"
+    } else if !tests.is_empty() || criteria.len() > old.done_criteria.len() {
+        "strengthen"
+    } else if new.is_none_or(|n| (&n.title, &n.instructions) != (&old.title, &old.instructions)) {
+        "neutral"
+    } else {
+        return json!({});
+    };
+    if tests.is_empty() {
+        tests = had.iter().collect();
+    }
+    json!({"change": {"kind": kind, "tests": tests}})
 }
 
 /// What a card waits for: its `depends_on` and, for a build, its test card, which
@@ -1867,6 +1912,44 @@ mod tests {
         assert_eq!(card.spec["title"], "Fix 401 login");
         assert_eq!(card.spec["instructions"], "Handle unknown user as 401.");
         assert_eq!(card.spec["owns_paths"], json!(["src/auth.rs"]));
+    }
+
+    #[test]
+    fn the_finish_briefing_lists_what_an_edit_or_a_skip_changed_of_the_request() {
+        let (_dir, mut conn) = setup_held_db();
+        let listed = |conn: &mut Connection| {
+            let made =
+                crate::uxview::briefing::generate_goal_done_briefing(conn, "G1", 0.7, NOW + 9.0);
+            let rows = made.unwrap().unwrap().amendments;
+            rows.into_iter()
+                .map(|a| (a.kind, a.tests.join(" "), a.decided_by))
+                .collect::<Vec<_>>()
+        };
+        let row = |kind: &str, tests: &str| (kind.to_owned(), tests.to_owned(), "human".to_owned());
+        let edit = |conn: &mut Connection, patch: &str| {
+            conn.execute("UPDATE cards SET state = 'held'", []).unwrap();
+            edit_card(conn, "C00014", patch, NOW + 1.0).unwrap();
+        };
+        let tests = |ids: &str| {
+            format!(r#"{{"acceptance":{{"card":"C1","paths":["tests/*"],"test_ids":{ids}}}}}"#)
+        };
+        edit(&mut conn, r#"{"timeout_min":60}"#);
+        assert_eq!(listed(&mut conn), [], "it only runs longer");
+        edit(&mut conn, &tests(r#"["t::a","t::b"]"#));
+        edit(&mut conn, r#"{"instructions":"Unknown users get 401."}"#);
+        edit(&mut conn, &tests(r#"["t::a"]"#));
+        assert_eq!(
+            listed(&mut conn),
+            [
+                row("weaken", "t::b"),
+                row("strengthen", "t::a t::b"),
+                row("neutral", "t::a t::b"),
+            ]
+        );
+        conn.execute("UPDATE cards SET state = 'held'", []).unwrap();
+        skip_card(&mut conn, "C00014", NOW + 2.0).unwrap();
+        let skipped = listed(&mut conn);
+        assert_eq!(skipped[..2], [row("weaken", "t::b"), row("weaken", "t::a")]);
     }
 
     #[test]
