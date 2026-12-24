@@ -616,16 +616,17 @@ impl Screen<'_> {
         }
     }
 
-    /// Leave with `q` and answer the question that must come once.
+    /// Leave with `q` and answer the question of the screen, which the terminal does not repeat.
     #[track_caller]
     fn leaves(mut self, answer: &str, told: &str) {
-        self.press("q");
-        let asked = ko("leave_ask");
-        self.until("the question", |_| self.said(&asked) == 1);
-        self.types(answer);
+        self.goes("q", "ui.operate.exit.title");
+        self.press(answer);
         let told = ko(told);
         self.until("the answer", |_| self.said(&told) == 1);
-        assert_eq!(self.ends().matches(&asked).count(), 1);
+        let all = self.ends();
+        for asked in ["leave_ask", "leave_ask_paused"] {
+            assert!(!all.contains(&ko(asked)));
+        }
     }
 
     /// Leave with `q`, which must ask nothing.
@@ -908,7 +909,7 @@ fn a_goal_goes_on_in_the_background_after_one_question() {
     home.mark("hold-build");
     let orch = home.running();
     home.called("build");
-    orch.leaves("b\r", "leave_background");
+    orch.leaves("1", "leave_background");
     home.unmark("hold-build");
     home.until("the end", |s| s["goals"][0]["cards_merged"] == 3);
     let mut orch = home.orch();
@@ -922,41 +923,23 @@ fn paused(status: &serde_json::Value) -> bool {
     status["engine"]["paused_reason"] == "lease_lost"
 }
 
-#[test]
-fn a_paused_goal_starts_nothing_until_orch_is_opened_again() {
-    let home = Home::new();
-    home.mark("hold-build");
-    let orch = home.running();
-    home.called("build");
-    orch.leaves("\r", "leave_paused");
-    home.until("the pause", paused);
-    home.unmark("hold-build");
-    thread::sleep(Duration::from_secs(4));
-    // The build that ran finishes; not even its judge starts.
-    assert_eq!(home.calls(), CALLS[..6]);
-    home.goes_on();
-}
-
-/// `p` is the person's own pause: opening `orch` again does not lift it.
-#[test]
-fn a_persons_pause_stays_and_leaving_tells_of_the_worker_that_still_runs() {
+/// A pause on the way out, and one before it, are the person's own: opening `orch` again does not
+/// lift them.
+fn a_persons_pause_stays(before: bool) {
     let home = Home::new();
     home.mark("hold-build");
     let mut orch = home.running();
     home.called("build");
     let by_person = |s: &serde_json::Value| s["engine"]["paused_reason"] == "human";
-    orch.press("p");
-    home.until("the pause", by_person);
-    orch.press("q");
-    let asked = ko("leave_ask_paused");
-    orch.until("the question", |_| orch.said(&asked) == 1);
-    assert_eq!(orch.said(&ko("leave_ask")), 0);
-    orch.types("\r");
-    let told = ko("leave_still_paused");
-    orch.until("the answer", |_| orch.said(&told) == 1);
-    orch.ends();
+    if before {
+        orch.press("p");
+        home.until("the pause", by_person);
+    }
+    orch.leaves("2", "leave_still_paused");
+    assert!(by_person(&home.status()));
     home.unmark("hold-build");
     thread::sleep(Duration::from_secs(4));
+    // The build that ran finishes; not even its judge starts.
     assert_eq!(home.calls(), CALLS[..6]);
     assert!(by_person(&home.status()));
 
@@ -967,6 +950,16 @@ fn a_persons_pause_stays_and_leaving_tells_of_the_worker_that_still_runs() {
     orch.press("p");
     orch.briefed();
     assert_eq!(home.calls(), CALLS);
+}
+
+#[test]
+fn a_goal_paused_on_the_way_out_starts_nothing_until_the_person_lifts_it() {
+    a_persons_pause_stays(false);
+}
+
+#[test]
+fn a_pause_before_leaving_stays_and_the_worker_that_still_runs_is_asked_about() {
+    a_persons_pause_stays(true);
 }
 
 #[test]
@@ -1209,21 +1202,16 @@ fn a_goal_starts_in_an_empty_folder() {
     assert!(!home.0.join("work/src").exists());
 }
 
-/// `s` at the question on the way out stops the worker that runs.
+/// The third choice on the way out stops the worker that runs.
 #[test]
 fn leaving_can_stop_everything_while_a_worker_runs() {
     let home = Home::new();
     home.mark("hold-build");
-    let mut orch = home.running();
+    let orch = home.running();
     home.called("build");
-    orch.press("q");
-    let asked = ko("leave_ask");
-    orch.until("the question", |_| orch.said(&asked) == 1);
-    orch.types("s\r");
+    orch.leaves("3", "stop_accepted");
     // The worker would wait for ever: the manager ends only because it ended the worker.
     home.until("the stop", |s| s["engine"]["state"] == "offline");
-    // Not before: `script` can pass on the end of its input ahead of the keys.
-    orch.ends();
     assert_eq!(home.status()["engine"]["stops"][0]["scope"], "all");
     assert_eq!(home.calls(), CALLS[..6]);
 }
