@@ -146,6 +146,9 @@ impl Operate {
             let goal = self.goal.clone().filter(|_| self.sent.is_some());
             self.hand.plan_after_hold = goal.map(|goal| (goal, in_editor));
         }
+        if !in_editor {
+            self.expect_text(now);
+        }
     }
 
     /// Whether the plan on the page starts by itself.

@@ -4,12 +4,12 @@
 #[path = "support/operate.rs"]
 mod rig;
 
-use crossterm::event::KeyCode;
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use orch_contract::{ActionKind, GoalPhase};
 use orch_tui::i18n::ScreenText as T;
 use rig::*;
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::{sync::atomic::Ordering::SeqCst, time::Duration};
 
 const FIXED: &str = "정해 둔 질문";
 
@@ -89,42 +89,121 @@ fn wait(r: &mut Rig, ms: u64) {
     r.draw();
 }
 
+/// Type at an even speed, and check that no line opens in the middle of the text.
+fn type_text(r: &mut Rig, text: &str) {
+    for c in text.chars() {
+        wait(r, 150);
+        r.key(c);
+        let shown = r.draw();
+        assert!(r.screen.cursor().is_none(), "{c} opened a line:\n{shown}");
+    }
+}
+
 #[test]
 fn a_text_typed_before_its_line_opens_approves_nothing() {
-    let mut r = new_page();
+    // Among the letters are the keys that change, cancel and leave the page, and the one that
+    // opens the line: soon after the first press, and long after it.
+    for text in [
+        "use argon",
+        "make q better",
+        "add a dark theme switch",
+        "ㅇ이름을 ㄷ 바꿔 줘",
+    ] {
+        let mut r = new_page();
+        r.key('e');
+        assert_eq!(r.screen.notice(), Some(T::Changed));
+        type_text(&mut r, text);
+        assert_eq!(r.screen.notice(), Some(T::TypedAhead), "{text}");
+        // A correction and a new line belong to the text too.
+        wait(&mut r, 150);
+        r.press(KeyCode::Backspace);
+        wait(&mut r, 150);
+        assert!(!r.event(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT)));
+        type_text(&mut r, "k more");
+        wait(&mut r, 150);
+        r.enter();
+        r.settle();
+        assert!(r.none_sent(), "{text}");
+        assert_eq!(r.phase(), GoalPhase::Blueprint);
+        assert_eq!(r.screen.notice(), Some(T::TypedAhead));
+
+        // An Enter that is meant approves the design.
+        r.enter();
+        r.until("the approval", |r| !r.sent().is_empty());
+        assert_eq!(r.kinds(), [ActionKind::BlueprintConfirm]);
+    }
+}
+
+/// Screen 3 with a countdown, whose stop shows after the engine took it.
+fn launch(seconds: f64) -> Rig {
+    let mut data = scenario("s3_launch_countdown");
+    let script = data["script"].as_array_mut().unwrap();
+    script.retain(|step| step["after_s"].as_f64().unwrap() < 30.0);
+    data["responses"] = json!([
+        {"match": {"action": "launch_hold"},
+         "response": {"request_id": "", "status": "accepted"},
+         "events": [{"kind": "countdown", "goal_id": "G1", "purpose": "launch",
+            "deadline_at": null}]},
+        {"match": {"action": "launch_now"},
+         "response": {"request_id": "", "status": "accepted"}}]);
+    Rig::start(&data, seconds, OPERATE)
+}
+
+#[test]
+fn a_text_typed_on_a_plan_that_has_just_come_starts_nothing() {
+    let mut r = launch(1.0);
+    r.draw_goal();
+    r.advance(16.0);
+    r.until_shown(ko(T::AutoLaunch));
     r.key('e');
     assert_eq!(r.screen.notice(), Some(T::Changed));
-    // Among the letters are the keys that change, cancel and leave the page.
-    for c in "make q better".chars() {
-        wait(&mut r, 120);
-        r.key(c);
-        if c == 'm' {
-            assert_eq!(r.screen.notice(), Some(T::TypedAhead));
-        }
-        // The key that opens the line does so as soon as the page may be acted on.
-        if r.draw().contains(ko(T::AskRevise)) {
-            break;
-        }
-    }
-    assert!(r.none_sent());
-
-    let mut r = new_page();
-    r.key('e');
-    for c in "이름을 바꿔 줘".chars().filter(|c| *c != 'ㄷ') {
-        wait(&mut r, 100);
-        r.key(c);
-    }
-    wait(&mut r, 100);
+    type_text(&mut r, "add cache tests");
+    wait(&mut r, 150);
     r.enter();
     r.settle();
     assert!(r.none_sent());
-    assert_eq!(r.phase(), GoalPhase::Blueprint);
     assert_eq!(r.screen.notice(), Some(T::TypedAhead));
-
-    // An Enter that is meant approves the design.
     r.enter();
-    r.until("the approval", |r| !r.sent().is_empty());
-    assert_eq!(r.kinds(), [ActionKind::BlueprintConfirm]);
+    r.until("the start", |r| !r.sent().is_empty());
+    assert_eq!(r.kinds(), [ActionKind::LaunchNow]);
+}
+
+/// The line that waits for the countdown to stop does not open for the rest of the text.
+#[test]
+fn a_text_typed_while_the_plan_stops_counting_is_not_cut_in_two() {
+    let mut r = launch(17.0);
+    r.wire.hold_answer.store(true, SeqCst);
+    r.key('e');
+    type_text(&mut r, "add ");
+    r.wire.hold_answer.store(false, SeqCst);
+    r.until_shown(ko(T::LaunchWaits));
+    type_text(&mut r, "e2e tests");
+    wait(&mut r, 150);
+    r.enter();
+    r.settle();
+    assert_eq!(r.kinds(), [ActionKind::LaunchHold]);
+    assert!(r.screen.cursor().is_none());
+    r.key('e');
+    let shown = r.draw();
+    assert!(r.screen.cursor().is_some(), "{shown}");
+}
+
+/// `4` for a question that is out of view only brings it back.
+#[test]
+fn a_text_typed_for_a_hidden_question_ends_no_questions() {
+    let mut r = Rig::load("s0_three_questions", 5.0);
+    r.size = (48, 15);
+    r.settle();
+    r.press(KeyCode::End);
+    r.settle();
+    r.key('4');
+    assert_eq!(r.screen.notice(), Some(T::RowHidden), "{}", r.draw());
+    type_text(&mut r, "1 day");
+    wait(&mut r, 800);
+    r.enter();
+    r.settle();
+    assert!(r.none_sent());
+    assert_eq!(r.phase(), GoalPhase::Questioning);
 }
 
 /// While Auto counts down, `e` only stops the countdown.

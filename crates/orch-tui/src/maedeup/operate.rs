@@ -324,9 +324,7 @@ pub struct Operate {
     last_enter: Option<Instant>,
     /// The last key that asked a page for something, to tell a held key from a new press.
     last_act: Option<(KeyCode, usize, Instant)>,
-    /// The key that did not open the input line because its page was new, and when the last
-    /// letter after it came: the person may be typing the text already.
-    ahead: Option<(KeyCode, Instant)>,
+    ahead: Option<Ahead>,
     held: bool,
     /// The goal of the last request. The engine's question about it names no goal.
     asker: Option<String>,
@@ -375,6 +373,15 @@ fn request_id() -> String {
     // Unique per request, not secret: the engine uses it to recognize a duplicate.
     let half = || RandomState::new().hash_one(Instant::now());
     format!("{:016x}{:016x}", half(), half())
+}
+
+/// A key that did not open its input line, while the person may be typing the text already.
+struct Ahead {
+    opens: KeyCode,
+    /// When its last key came.
+    at: Instant,
+    /// Whether a part of the text was dropped. The line must not open for the rest of it.
+    typed: bool,
 }
 
 /// What the person decides about. Progress, clocks and recorded answers do not change it.
@@ -1571,7 +1578,7 @@ impl Operate {
             return false;
         }
         let code = latin;
-        if self.typed_ahead(code, now) {
+        if self.typed_ahead(code, modifiers == key.modifiers, now) {
             return false;
         }
         if code == Char('q') {
@@ -2011,24 +2018,46 @@ impl Operate {
         };
         if self.ready(now) {
             self.open_line(goal, purpose);
-        } else if self.notice() == Some(T::Changed) {
-            self.ahead = self.last_act.map(|(code, ..)| (code, now));
+        } else {
+            self.expect_text(now);
         }
+    }
+
+    /// The last key opened no input line. Without the rights nothing typed after it is sent.
+    fn expect_text(&mut self, now: Instant) {
+        let writable = self.frame.as_ref().is_some_and(ForegroundFrame::writable);
+        let opens = self.last_act.filter(|_| writable).map(|(code, ..)| code);
+        self.ahead = opens.map(|opens| Ahead {
+            opens,
+            at: now,
+            typed: false,
+        });
     }
 
     /// Whether this key belongs to a text that the person began to type before its input line
     /// could open. Its letters would run other keys, and its Enter would approve the page.
-    fn typed_ahead(&mut self, code: KeyCode, now: Instant) -> bool {
-        let Some((opens, at)) = self.ahead.take() else {
+    fn typed_ahead(&mut self, code: KeyCode, plain: bool, now: Instant) -> bool {
+        use KeyCode::{Backspace, Char, Enter};
+        let Some(mut ahead) = self.ahead.take() else {
             return false;
         };
-        let text = matches!(code, KeyCode::Char(_) | KeyCode::Enter);
-        if !text || code == opens || now.saturating_duration_since(at) > 2 * SETTLE {
+        let passed = now.saturating_duration_since(ahead.at);
+        // The same key asks for the line again, unless it is held or a letter of the text.
+        let again = code == ahead.opens && !ahead.typed;
+        let text = matches!(code, Char(_) | Enter | Backspace);
+        if !text || passed > 2 * SETTLE || again && passed >= SETTLE {
             return false;
         }
-        // The Enter ends the text.
-        self.ahead = (code != KeyCode::Enter).then_some((opens, now));
-        self.tell(T::TypedAhead);
+        ahead.at = now;
+        if !again {
+            ahead.typed = true;
+            self.hand.stay();
+            self.tell(T::TypedAhead);
+        }
+        // Enter ends the text, and with Shift it is a new line in it.
+        if code != Enter || !plain {
+            self.ahead = Some(ahead);
+        }
         true
     }
 
@@ -2038,6 +2067,7 @@ impl Operate {
             purpose,
             editor: Editor::default(),
         }));
+        self.ahead = None;
         self.notice = None;
     }
 
@@ -2079,6 +2109,9 @@ impl Operate {
         match (s.phase, code) {
             (Phase::Questioning, Char('1'..='4' | 's')) if !self.row_shown.get() => {
                 self.show_row(now);
+                if code == Char('4') {
+                    self.expect_text(now);
+                }
             }
             (Phase::Questioning, Char(c @ '1'..='3'))
                 if self.unseen_answer(s, i64::from(c as u8 - b'0')) =>
@@ -2425,7 +2458,11 @@ impl Operate {
         }
         self.send(P::BlueprintHold { goal_id }, None, false, now);
         if code == KeyCode::Char('e') {
-            self.ahead = Some((code, now));
+            self.ahead = Some(Ahead {
+                opens: code,
+                at: now,
+                typed: false,
+            });
         }
         asks
     }
