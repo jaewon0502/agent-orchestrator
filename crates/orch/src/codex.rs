@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use orch_adapter_codex::{
-    Cancel, CodexAdapter, Failure as Refusal, LaunchSpec, Limit, LiveTurn, LoginLease, Report,
-    Role, RunFailure, Stop as CodexStop, Usage as Counts,
+    Cancel, CodexAdapter, Failure as Refusal, LaunchSpec, Limit, LiveTurn, LoginLease, PlanTurn,
+    Report, Role, RunFailure, Stop as CodexStop, UntrustedText, Usage as Counts,
 };
 use orch_engine::manager::cli::{
     Adapter, Failure, Request, Response, Usage, Workspace, workspace_for,
@@ -18,7 +18,7 @@ use orch_engine::manager::live::Output;
 use orch_engine::manager::ports::WorkerFailure;
 use orch_engine::router::Offering;
 
-use crate::workers::group::Group;
+use crate::workers::group::{Entered, Group};
 use WorkerFailure::{Drift, LoginRequired, Timeout, Transient};
 
 /// The trusted manager selects the pinned executable and provisions these seats
@@ -203,12 +203,27 @@ impl Codex {
         Ok(false)
     }
 
-    fn invoke_role(&self, req: Request<'_>, role: Role) -> Result<Response, Failure> {
-        let start = Instant::now();
-        let (cancel, stop) = match &self.group {
+    fn control(&self) -> (Cancel, CodexStop) {
+        match &self.group {
             Some(group) => (group.cancel_handle(), group.stop_policy()),
             None => (Cancel::new(), CodexStop::default()),
-        };
+        }
+    }
+
+    /// Register the group of a turn that began. The leader leads its own group
+    /// (process_group(0)), so its pid is the group id, and the guard drops before it is reaped.
+    /// The adapter owns cancellation. Only the spawn after the login checks counts as
+    /// initialization for admission.
+    fn enter(&self, pid: u32) -> Option<Entered> {
+        let group = self.group.as_ref()?;
+        let entered = group.enter_controlled(pid)?;
+        group.mark_initialized();
+        Some(entered)
+    }
+
+    fn invoke_role(&self, req: Request<'_>, role: Role) -> Result<Response, Failure> {
+        let start = Instant::now();
+        let (cancel, stop) = self.control();
         self.run(
             req,
             role,
@@ -223,15 +238,7 @@ impl Codex {
                 };
                 let turn = LiveTurn { prompt, heard };
                 spec.run_reserved_live(lease, turn, remaining, &cancel, stop, |pid| {
-                    // The leader leads its own group (process_group(0)), so its
-                    // pid is the group id. Both guards drop before it is reaped.
-                    // The adapter owns cancellation. Only the worker spawn after
-                    // the login checks counts as initialization for admission.
-                    let entered = self.group.as_ref().and_then(|g| {
-                        let entered = g.enter_controlled(pid)?;
-                        g.mark_initialized();
-                        Some(entered)
-                    });
+                    let entered = self.enter(pid);
                     let observed = match role {
                         Role::ReadOnly => None,
                         Role::WorkspaceWrite => self.monitor.as_ref().and_then(|(root, card)| {
@@ -242,13 +249,7 @@ impl Codex {
                 })
                 .inspect(|report| self.tell_limits(role, &report.limits))
                 .inspect_err(|failure| self.tell_limits(role, &failure.limits))
-                .map(|report| Report {
-                    text: report.text.into_untrusted(),
-                    usage: report.usage,
-                    rollout_usage: report.rollout_usage,
-                    limits: report.limits,
-                    rollout_reports_chatgpt: report.rollout_reports_chatgpt,
-                })
+                .map(answered)
             },
         )
     }
@@ -339,6 +340,32 @@ impl Adapter for Codex {
 
     fn invoke_verifier(&mut self, req: Request<'_>) -> Result<Response, Failure> {
         self.invoke_role(req, Role::ReadOnly)
+    }
+
+    fn invoke_plan(&mut self, req: Request<'_>, schema: &str) -> Result<Response, Failure> {
+        let start = Instant::now();
+        let (cancel, stop) = self.control();
+        self.run(
+            req,
+            Role::ReadOnly,
+            || start.elapsed(),
+            |spec, lease, prompt, remaining| {
+                let plan = PlanTurn { prompt, schema };
+                spec.run_reserved_plan(lease, plan, remaining, &cancel, stop, |pid| self.enter(pid))
+                    .map(answered)
+            },
+        )
+    }
+}
+
+/// The caller checks the text of an answer, whatever the role.
+fn answered(report: Report<UntrustedText>) -> Report {
+    Report {
+        text: report.text.into_untrusted(),
+        usage: report.usage,
+        rollout_usage: report.rollout_usage,
+        limits: report.limits,
+        rollout_reports_chatgpt: report.rollout_reports_chatgpt,
     }
 }
 
