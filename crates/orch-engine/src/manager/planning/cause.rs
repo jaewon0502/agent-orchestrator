@@ -22,6 +22,7 @@ use crate::uxview::diagnosis::model_info;
 /// The question that runs now.
 pub(super) struct Task {
     card_id: String,
+    goal_id: String,
     asked_at: f64,
     offering: Offering,
     cancel: Arc<AtomicBool>,
@@ -132,6 +133,7 @@ impl Planning {
             .map_err(|_| Error::Invalid("cannot start the planning thread"))?;
         self.cause = Some(Task {
             card_id: card.id.clone(),
+            goal_id: card.goal_id.clone(),
             asked_at,
             offering,
             cancel,
@@ -168,7 +170,8 @@ impl Planning {
         self.planner = Some(planner);
         let now = cx.clock.now();
         let elapsed = task.started.elapsed().as_secs_f64();
-        spent(conn, &task.offering, reply.usage.as_ref(), elapsed, now)?;
+        let usage = reply.usage.as_ref();
+        spent(conn, &task.goal_id, &task.offering, usage, elapsed, now)?;
         if !wanted || task.cancel.load(Ordering::Relaxed) {
             return Ok(true);
         }

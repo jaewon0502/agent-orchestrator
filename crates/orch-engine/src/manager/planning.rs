@@ -317,7 +317,7 @@ impl Planning {
         self.planner = Some(planner);
         let now = cx.clock.now();
         let usage = reply.as_ref().and_then(|r| r.usage.as_ref());
-        spent(conn, &task.offering, usage, elapsed, now)?;
+        spent(conn, &task.goal_id, &task.offering, usage, elapsed, now)?;
         if task.cancel.load(Ordering::Relaxed)
             || current(conn, &task.goal_id, task.step)?.is_none_or(|s| s != task.stamp)
         {
@@ -927,6 +927,7 @@ fn goal_playbook(
 /// Keep what a call used, whether or not anybody wants its answer (§12).
 fn spent(
     conn: &mut Connection,
+    goal_id: &str,
     offering: &Offering,
     usage: Option<&Usage>,
     elapsed: f64,
@@ -941,6 +942,7 @@ fn spent(
         };
         orch_store::write(conn, |tx| {
             let id = work::ledger_append(tx, &row, now)?;
+            v4::set_ledger_goal(tx, id, goal_id)?;
             v4::set_ledger_role_tag(tx, id, Some("plan")).map(|_| ())
         })?;
     }

@@ -716,8 +716,8 @@ fn a_goal_goes_from_its_text_to_a_plan_with_a_person_at_each_gate() -> Test {
     session::launch_goal(&mut room.db, &id, LaunchMode::Now, now).map_err(|e| format!("{e:?}"))?;
     assert_eq!(room.phase(), GoalPhase::Running);
     let calls: i64 = room.db.query_row(
-        "SELECT count(*) FROM ledger WHERE role_tag = 'plan'",
-        [],
+        "SELECT count(*) FROM ledger WHERE role_tag = 'plan' AND goal_id = ?",
+        [&id],
         |r| r.get(0),
     )?;
     assert_eq!(calls, 3);
@@ -1213,7 +1213,8 @@ fn a_question_about_a_held_card_is_asked_once_and_its_answer_changes_nothing() -
     // The card and what its next worker reads are as they were.
     assert_eq!(room.card(), before);
     let calls: i64 = room.db.query_row(
-        "SELECT count(*) FROM ledger WHERE attempt_id IS NULL AND role_tag = 'plan'",
+        "SELECT count(*) FROM ledger WHERE attempt_id IS NULL AND role_tag = 'plan' \
+         AND goal_id = (SELECT goal_id FROM cards WHERE id = 'C00009')",
         [],
         |r| r.get(0),
     )?;

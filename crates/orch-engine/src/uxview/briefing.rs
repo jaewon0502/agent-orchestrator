@@ -1253,5 +1253,17 @@ mod tests {
         assert!((goal_share.actual.unwrap() - 0.7).abs() < 1e-9);
         let global_share = compute_verify_share(&conn, None, 0.7).unwrap();
         assert!((global_share.actual.unwrap() - 0.7).abs() < 1e-9);
+
+        // Planning has no attempt and counts for the goal it names: 70 / (70 + 30 + 40).
+        conn.execute(
+            "INSERT INTO ledger (ts, goal_id, offering_id, tokens_in, tokens_out, role_tag) \
+             VALUES (?1, 'G3', 'claude', 30, 10, 'plan')",
+            [NOW - 58.0],
+        )
+        .unwrap();
+        for goal in [Some("G3"), None] {
+            let share = compute_verify_share(&conn, goal, 0.7).unwrap();
+            assert!((share.actual.unwrap() - 0.5).abs() < 1e-9, "{goal:?}");
+        }
     }
 }

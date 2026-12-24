@@ -151,9 +151,11 @@ fn with_stalls(
             .collect();
         GoalV4Facts {
             meta: v4::list_goal_v4_meta(conn, |g| readable_ids.contains(g))?,
-            tokens: v4::ledger_tokens_by_group_and_role(conn, |card| {
-                card_goals.get(card).copied()
-            })?,
+            tokens: v4::ledger_tokens_by_group_and_role(
+                conn,
+                |card| card_goals.get(card).copied(),
+                |goal| readable_ids.get(goal).copied(),
+            )?,
             m1_proofs: v4::latest_goal_bundle_counts(conn, "M1", |g| readable_ids.contains(g))?,
         }
     } else {
