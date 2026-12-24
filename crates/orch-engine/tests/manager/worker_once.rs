@@ -1327,6 +1327,17 @@ fn harness_drift_disables_same_harness_offerings_across_roles_while_login_stays_
 
 /// What the settings screen sends for `offering_enable`, with its confirmation answered.
 fn enable_offering(conn: &mut Connection, offering: &str) -> orch_contract::ActionResponse {
+    let offering_id = offering.into();
+    switch(
+        conn,
+        orch_contract::ActionParams::OfferingEnable { offering_id },
+    )
+}
+
+fn switch(
+    conn: &mut Connection,
+    params: orch_contract::ActionParams,
+) -> orch_contract::ActionResponse {
     use orch_contract::{ActionKind, ActionParams, ActionRequest, ActionStatus, Expect};
     let request = |id: &str, action: ActionKind, params: ActionParams| ActionRequest {
         request_id: id.into(),
@@ -1344,14 +1355,8 @@ fn enable_offering(conn: &mut Connection, offering: &str) -> orch_contract::Acti
     let board = orch_engine::human::handler::Board::new();
     let now = epoch_now();
     let facts = orch_engine::uxview::EngineFacts::new("run-1", now);
-    let enable = request(
-        "r-enable",
-        ActionKind::OfferingEnable,
-        ActionParams::OfferingEnable {
-            offering_id: offering.into(),
-        },
-    );
-    let answer = board.answer(conn, &facts, &enable, 0, now).unwrap();
+    let first = request("r-switch", params.action(), params);
+    let answer = board.answer(conn, &facts, &first, 0, now).unwrap();
     if answer.status != ActionStatus::NeedsConfirm {
         return answer;
     }
@@ -1371,6 +1376,67 @@ fn disabled_reason(conn: &Connection, offering: &str) -> Option<String> {
         |r| r.get(0),
     )
     .ok()
+}
+
+#[test]
+fn an_offering_the_person_turns_off_stays_off_until_the_person_turns_it_on() {
+    use orch_contract::{ActionParams, ActionStatus, LoginState};
+    use orch_engine::human::handler::Board;
+
+    let mut f = Registered::new();
+    // Off for a login first: the person's word outlasts the login's return.
+    f.conn
+        .execute(
+            "UPDATE offerings SET disabled = 1, disabled_reason = ?1",
+            [orch_engine::manager::logins::LOGIN_MISSING],
+        )
+        .unwrap();
+    let off = |conn: &mut Connection, id: &str| {
+        let offering_id = id.into();
+        switch(conn, ActionParams::OfferingDisable { offering_id })
+    };
+    let answer = off(&mut f.conn, WRITER);
+    assert_eq!(answer.status, ActionStatus::Done, "{:?}", answer.error);
+    let recheck = orch_contract::ActionRequest {
+        request_id: "r-recheck".into(),
+        action: orch_contract::ActionKind::CliRecheck,
+        item_id: None,
+        target: None,
+        params: ActionParams::CliRecheck {
+            harness: "codex".into(),
+        },
+        expect: orch_contract::Expect {
+            snapshot_seq: None,
+            item_version: None,
+            blueprint: None,
+            merge_id: None,
+        },
+    };
+    let board = Board::new().with_cli_probe(|harness| orch_contract::CliDetect {
+        harness: harness.into(),
+        path_display: None,
+        version: None,
+        tested: true,
+        adapter: "available".into(),
+        login: LoginState::Ok,
+        credential: "ok".into(),
+        model_tiers: None,
+        quota_source: orch_contract::QuotaSource::Passive,
+        catalog_source: "observed".into(),
+    });
+    let now = epoch_now();
+    let facts = orch_engine::uxview::EngineFacts::new("run-1", now);
+    let answer = board.answer(&mut f.conn, &facts, &recheck, 0, now).unwrap();
+    assert_eq!(answer.status, ActionStatus::Done, "{:?}", answer.error);
+    assert_eq!(disabled_reason(&f.conn, SECOND), None);
+    assert!(disabled_reason(&f.conn, WRITER).is_some());
+    assert_eq!(
+        enable_offering(&mut f.conn, WRITER).status,
+        ActionStatus::Done
+    );
+    assert_eq!(disabled_reason(&f.conn, WRITER), None);
+    let unknown = off(&mut f.conn, "codex.codex_chatgpt.nope.high");
+    assert_eq!(unknown.error.unwrap().code, "not_found");
 }
 
 #[test]

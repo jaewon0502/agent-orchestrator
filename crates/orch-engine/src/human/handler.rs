@@ -1083,15 +1083,9 @@ impl Board {
             let _ = self.publish(conn, facts, now);
             return Ok(lock(&self.gate).finish(req, response));
         }
-        if !self
-            .repository_intact(conn, req, now)
-            .map_err(|()| WireError::new(ErrorCode::Internal))?
-        {
-            let _ = self.publish(conn, facts, now);
-            return Ok(lock(&self.gate).finish(req, conflict_response(req)));
-        }
-        if let ActionParams::OfferingEnable { offering_id } = &req.params
-            && let Some(response) = offering_enable_rejection(conn, req, offering_id)
+        if let ActionParams::OfferingEnable { offering_id }
+        | ActionParams::OfferingDisable { offering_id } = &req.params
+            && let Some(response) = offering_rejection(conn, req, offering_id)
                 .map_err(|()| WireError::new(ErrorCode::Internal))?
         {
             let _ = self.publish(conn, facts, now);
@@ -1239,11 +1233,8 @@ impl Board {
     /// Whether this manager runs `params`: control actions (`stop`, `pause`, `resume`,
     /// `recovery_resume`, `exit_choice`), Phase 0 Screen 0–3 actions, `landing_apply`,
     /// `goal_followup`, `proof_open`, `todo_dismiss`, `briefing_mark_read`, `skills_confirm`, `skill_set_excluded`, `feedback_submit`,
-    /// `cli_recheck`, and `control_apply` or `settings_*` with a control folder.
-    ///
-    /// `landing_apply` with a branch and card files with a `base_hash` are refused: the engine
-    /// does not obey those two parameters, and to leave them out would do something else than
-    /// the person asked for.
+    /// `cli_recheck`, `offering_enable`, `offering_disable`, and `control_apply` or
+    /// `settings_*` with a control folder.
     fn runs(&self, params: &ActionParams) -> bool {
         match params {
             ActionParams::Stop { .. }
@@ -1297,7 +1288,8 @@ impl Board {
             | ActionParams::SkillSetExcluded { .. }
             | ActionParams::FeedbackSubmit { .. }
             | ActionParams::CliRecheck { .. }
-            | ActionParams::OfferingEnable { .. } => true,
+            | ActionParams::OfferingEnable { .. }
+            | ActionParams::OfferingDisable { .. } => true,
             ActionParams::ControlApply { .. }
             | ActionParams::SettingsSet { .. }
             | ActionParams::SettingsSetList { .. }
@@ -1342,8 +1334,10 @@ impl Board {
         if let Some(done) = self.hold_action(conn, req, now) {
             return done;
         }
-        if let ActionParams::OfferingEnable { offering_id } = &req.params {
-            return offering_enable_action(conn, req, offering_id, now).map(|r| (r, Vec::new()));
+        if let ActionParams::OfferingEnable { offering_id }
+        | ActionParams::OfferingDisable { offering_id } = &req.params
+        {
+            return offering_action(conn, req, offering_id, now).map(|r| (r, Vec::new()));
         }
         if let ActionParams::GoalFollowup { goal_id } = &req.params {
             return self
@@ -3517,6 +3511,7 @@ fn confirm_label(
         },
         ActionParams::HoldSkipCard { .. } => message(MessageKey::ActionHoldSkipCardLabel),
         ActionParams::OfferingEnable { .. } => message(MessageKey::ActionOfferingEnableLabel),
+        ActionParams::OfferingDisable { .. } => message(MessageKey::ActionOfferingDisableLabel),
         other => match hold_card_id(other) {
             Some(card_id) => with(
                 MessageKey::ConfirmUnhold,
@@ -3527,9 +3522,10 @@ fn confirm_label(
     }))
 }
 
-/// The answer of an `offering_enable` that does nothing: a malformed request, an unknown
-/// offering, or one off after a leak, which needs an identity this socket cannot verify.
-fn offering_enable_rejection(
+/// The answer of an `offering_enable` or `offering_disable` that does nothing: a malformed
+/// request, an unknown offering, or turning on one that is off after a leak, which needs an
+/// identity this socket cannot verify.
+fn offering_rejection(
     conn: &Connection,
     req: &ActionRequest,
     offering_id: &str,
@@ -3552,21 +3548,32 @@ fn offering_enable_rejection(
         .map_err(drop)?;
     Ok(match off {
         None => Some(not_found_response(req)),
-        Some(true) if crate::hold_actions::leak_disabled(conn, offering_id).map_err(drop)? => {
+        Some(true)
+            if matches!(req.params, ActionParams::OfferingEnable { .. })
+                && crate::hold_actions::leak_disabled(conn, offering_id).map_err(drop)? =>
+        {
             Some(refused(req))
         }
         Some(_) => None,
     })
 }
 
-fn offering_enable_action(
+fn offering_action(
     conn: &mut Connection,
     req: &ActionRequest,
     offering_id: &str,
     now: f64,
 ) -> Result<ActionResponse, ()> {
-    if let Some(rejection) = offering_enable_rejection(conn, req, offering_id)? {
+    if let Some(rejection) = offering_rejection(conn, req, offering_id)? {
         return Ok(rejection);
+    }
+    if matches!(req.params, ActionParams::OfferingDisable { .. }) {
+        let off = crate::hold_actions::disable_offering(conn, offering_id, now).map_err(drop)?;
+        return Ok(if off {
+            done_response(req)
+        } else {
+            not_found_response(req)
+        });
     }
     Ok(
         match crate::hold_actions::enable_offering(conn, offering_id, now).map_err(drop)? {

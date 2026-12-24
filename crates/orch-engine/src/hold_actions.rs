@@ -157,6 +157,25 @@ pub fn enable_offering(
     })
 }
 
+/// `offering_disable`: the person turns an offering off. It takes no new work, and nothing but
+/// the person turns it on again, whatever it was off for before. Returns whether it exists.
+///
+/// # Errors
+/// A database failure.
+pub fn disable_offering(
+    conn: &mut Connection,
+    offering: &str,
+    now: f64,
+) -> Result<bool, StoreError> {
+    orch_store::write(conn, |tx| {
+        if disabled_reason(tx, offering)?.is_none() {
+            return Ok(false);
+        }
+        turn_off(tx, offering, "turned off by a person", Level::Info, now)?;
+        Ok(true)
+    })
+}
+
 /// The version of the copy the manager runs for `harness`, as its pin state records it.
 fn pinned_version(state_root: &Path, harness: &str) -> Option<String> {
     // The harness comes from the offerings table and names one folder.
