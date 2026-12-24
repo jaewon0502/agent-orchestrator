@@ -10,6 +10,7 @@ mod worker_once;
 
 use std::collections::VecDeque;
 
+use orch_contract::{CardRow, CardState, GoalPhase};
 use orch_engine::gitops::{Canonical, Git, GitOptions, Run};
 use orch_engine::manager::codec::{spec_sha256, spec_to_value};
 use orch_engine::manager::ports::{
@@ -19,6 +20,7 @@ use orch_engine::manager::ports::{
 use orch_engine::manager::{Engine, Error};
 use orch_engine::model::{Acceptance, CardKind, CardSpec, kind_str};
 use orch_engine::router::Offering;
+use orch_engine::uxview;
 use orch_store::{Connection, read, work};
 use tempfile::TempDir;
 
@@ -400,6 +402,13 @@ fn a_pinned_test_card_ends_when_its_only_build_is_skipped() {
         states(&f),
         ("cancelled".into(), "merged".into(), "done".into())
     );
+    // Home shows a finished goal and no card left to work on.
+    let facts = uxview::EngineFacts::new("run-1", 0.0);
+    let mut versions = uxview::TodoVersions::default();
+    let home = uxview::snapshot(&f.conn, &facts, Fixed.now(), &mut versions).unwrap();
+    assert_eq!(home.goals[0].phase, GoalPhase::Done);
+    let ended = |c: &CardRow| matches!(c.state, CardState::Merged | CardState::Cancelled);
+    assert!(home.cards.iter().all(ended), "{:?}", home.cards);
 }
 
 /// A person can drop a goal by skipping its last card. It is finished then: it gets its
