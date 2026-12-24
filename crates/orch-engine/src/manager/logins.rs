@@ -10,9 +10,8 @@ use orch_store::{Connection, StoreError};
 use serde_json::json;
 
 use super::engine::event;
-use super::worker_failure::LOGIN_REQUIRED;
 use crate::events::Level;
-use crate::hold_actions::{leak_disabled, turn_off, turn_on};
+use crate::hold_actions::{LOGIN_REASON, leak_disabled, turn_off, turn_on};
 
 /// The free login check of one CLI, by its harness name. It calls no model.
 pub type LoginCheck = std::sync::Arc<dyn Fn(&str) -> LoginState + Send + Sync>;
@@ -25,7 +24,7 @@ pub const LOGIN_MISSING: &str = "login missing";
 
 /// Whether a route that is off for `reason` only waits for a login.
 pub(crate) fn waits_for_login(reason: &str) -> bool {
-    [LOGIN_MISSING, LOGIN_REQUIRED].contains(&reason)
+    [LOGIN_MISSING, LOGIN_REASON].contains(&reason)
 }
 
 #[derive(Default)]
@@ -128,7 +127,7 @@ fn routes(conn: &Connection) -> Result<Vec<(String, f64)>, StoreError> {
          WHERE {BY_LOGIN} AND (disabled = 0 OR disabled_reason IN (?1, ?2)) \
          GROUP BY harness ORDER BY harness",
     ))?;
-    let rows = stmt.query_map([LOGIN_MISSING, LOGIN_REQUIRED], |r| {
+    let rows = stmt.query_map([LOGIN_MISSING, LOGIN_REASON], |r| {
         Ok((r.get(0)?, r.get(1)?))
     })?;
     Ok(rows.collect::<Result<_, _>>()?)
@@ -140,7 +139,7 @@ fn waiting(conn: &Connection, harness: &str) -> Result<bool, StoreError> {
             "SELECT EXISTS (SELECT 1 FROM offerings WHERE {BY_LOGIN} AND disabled = 1 \
              AND harness = ?1 AND disabled_reason IN (?2, ?3))"
         ),
-        [harness, LOGIN_MISSING, LOGIN_REQUIRED],
+        [harness, LOGIN_MISSING, LOGIN_REASON],
         |r| r.get(0),
     )?)
 }
@@ -170,9 +169,9 @@ pub(crate) fn settle(
         let mut changed = false;
         for (id, off, since) in rows {
             let wanted = match (state, off.as_deref()) {
-                (LoginState::Missing, None | Some(LOGIN_REQUIRED)) => true,
+                (LoginState::Missing, None | Some(LOGIN_REASON)) => true,
                 (LoginState::Ok, Some(LOGIN_MISSING)) => true,
-                (LoginState::Ok, Some(LOGIN_REQUIRED)) => asked || now >= since + MISSING_EVERY_S,
+                (LoginState::Ok, Some(LOGIN_REASON)) => asked || now >= since + MISSING_EVERY_S,
                 _ => false,
             };
             // One that is off after a leak waits for the person, whatever its reason says.
@@ -201,7 +200,7 @@ mod tests {
             ("agy.a", "agy", None),
             ("agy.api", "agy", None),
             ("agy.b", "agy", None),
-            ("agy.leaked", "agy", Some(LOGIN_REQUIRED)),
+            ("agy.leaked", "agy", Some(LOGIN_REASON)),
             ("agy.off", "agy", Some("turned off by a person")),
             ("claude.c", "claude", None),
         ] {
@@ -269,7 +268,7 @@ mod tests {
         let mut conn = db();
         conn.execute(
             "UPDATE offerings SET disabled = 1, disabled_reason = ?1 WHERE id = 'claude.c'",
-            [LOGIN_REQUIRED],
+            [LOGIN_REASON],
         )
         .unwrap();
         for now in [3.0, 4.0] {
@@ -284,7 +283,7 @@ mod tests {
         conn.execute(
             "UPDATE offerings SET disabled = 1, disabled_reason = ?1, updated_at = 100 \
              WHERE id = 'agy.a'",
-            [LOGIN_REQUIRED],
+            [LOGIN_REASON],
         )
         .unwrap();
         let mut back = |asked, now| settle(&mut conn, "agy", LoginState::Ok, asked, now).unwrap();
@@ -293,7 +292,7 @@ mod tests {
         conn.execute(
             "UPDATE offerings SET disabled = 1, disabled_reason = ?1, updated_at = 2000 \
              WHERE id = 'agy.a'",
-            [LOGIN_REQUIRED],
+            [LOGIN_REASON],
         )
         .unwrap();
         assert!(settle(&mut conn, "agy", LoginState::Ok, true, 2001.0).unwrap());
@@ -326,7 +325,7 @@ mod tests {
         conn.execute(
             "UPDATE offerings SET disabled = 1, disabled_reason = ?1, updated_at = 12 \
              WHERE id = 'agy.a'",
-            [LOGIN_REQUIRED],
+            [LOGIN_REASON],
         )
         .unwrap();
         assert_eq!(run(&mut logins, &mut conn, 13.0), ["agy"]);

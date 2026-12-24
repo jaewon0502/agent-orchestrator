@@ -10,14 +10,15 @@ use orch_contract::{
     RoleRouteView, RouteSkip, VerifyShare,
 };
 use orch_store::read::{self, AttemptRow, StopRow};
-use orch_store::routes::{self, Unavailable};
+use orch_store::routes::Unavailable;
 use orch_store::{Connection, StoreError, v4};
 
 use super::diagnosis::{OfferingMeta, load_offerings_map, model_info_for_attempt};
 use super::settings::message;
 use super::snapshot::SnapshotError;
 use super::{DEFAULT_VERIFY_SHARE_TARGET, EngineFacts, verify_share_actual};
-use crate::hold_actions::LOGIN_REASON;
+use crate::manager::applied;
+use crate::manager::logins::waits_for_login;
 
 /// The routes the store knows and the attempts that run on them, read once for the card rows
 /// and the orchestration view of one snapshot.
@@ -88,18 +89,16 @@ impl Routes {
             return Some(MessageKey::RouteSkipTurnedOff);
         }
         if let Some(reason) = &meta.disabled {
-            return Some(if reason == LOGIN_REASON {
+            return Some(if waits_for_login(reason) {
                 MessageKey::RouteSkipLoginNeeded
             } else {
                 MessageKey::RouteSkipTurnedOff
             });
         }
-        let exhausted = off.exhausted.contains(&meta.limit_owner)
-            || off
-                .models
-                .get(&meta.limit_owner)
-                .is_some_and(|models| models.contains(&meta.model));
-        exhausted.then_some(MessageKey::RouteSkipLimitExhausted)
+        // Bought credits carry the account on. A rest after infra failures has no key yet.
+        let spent =
+            off.used_up(&meta.limit_owner, &meta.model) && !off.credits.contains(&meta.limit_owner);
+        spent.then_some(MessageKey::RouteSkipLimitExhausted)
     }
 }
 
@@ -144,7 +143,7 @@ pub(super) fn build_orchestration_view(
     }
 
     let stops = read::active_stops(conn)?;
-    let off = routes::unavailable(conn, now)?;
+    let off = applied::unavailable(conn, now)?;
     let served = last_served(conn)?;
     let mut seen_roles = BTreeSet::new();
     let mut roles: Vec<RoleRouteView> = Vec::with_capacity(facts.roles.len());
@@ -246,6 +245,7 @@ mod tests {
     use orch_contract::ModelConfidence;
 
     use super::*;
+    use crate::hold_actions::LOGIN_REASON;
 
     fn build(conn: &Connection, facts: &EngineFacts) -> Result<OrchestrationView, SnapshotError> {
         build_orchestration_view(conn, facts, &Routes::load(conn)?, 30.0)
@@ -573,6 +573,14 @@ mod tests {
         // The limit is over: the route can be picked again with nothing written.
         let later = build_orchestration_view(&conn, &facts, &Routes::load(&conn).unwrap(), 90.0);
         assert_eq!(later.unwrap().roles[0].active, ["one", "spent", "two"]);
+        // Bought credits carry the account on past its limit.
+        let routes = Routes::load(&conn).unwrap();
+        let mut off = Unavailable::default();
+        off.exhausted.insert("vendor-c:sub".into());
+        let spent = Some(MessageKey::RouteSkipLimitExhausted);
+        assert_eq!(routes.skipped("spent", &[], &off), spent);
+        off.credits.insert("vendor-c:sub".into());
+        assert_eq!(routes.skipped("spent", &[], &off), None);
     }
 
     #[test]

@@ -4,12 +4,15 @@ use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use orch_engine::admission::{MAC_PERIOD_S, MAX_WAIT_S, Mode, STABLE_S, prior_peak};
+use orch_engine::admission::{
+    MAC_PERIOD_S, MAX_WAIT_S, Mode, SHED_INTERVAL_S, STABLE_S, prior_peak,
+};
 use orch_engine::control::PAUSE_KV_KEY;
 use orch_engine::criteria::{DoneCriterion, Expect};
 use orch_engine::manager::claim::Claim;
-use orch_engine::manager::cli::CliWorker;
+use orch_engine::manager::cli::{CliWorker, Usage};
 use orch_engine::manager::live::Output;
+use orch_engine::manager::ports::Facts;
 use orch_engine::manager::resident::{Completion, Pool, Resident, Step};
 use orch_harness::event::{
     ErrorEvent, ErrorKind, ErrorSource, Event, EventBody, RateLimit, RateStatus,
@@ -39,8 +42,6 @@ struct Script {
     on_join: RefCell<Option<Box<dyn FnOnce()>>>,
     /// The group each started worker reports at its start.
     start_group: Cell<Option<i64>>,
-    /// What running workers print.
-    outputs: RefCell<Vec<(String, Output)>>,
 }
 
 impl Pool for &Script {
@@ -97,10 +98,6 @@ impl Pool for &Script {
 
     fn spawned(&mut self) -> Vec<(String, i64)> {
         std::mem::take(&mut *self.groups.borrow_mut())
-    }
-
-    fn heard(&mut self) -> Vec<(String, Output)> {
-        std::mem::take(&mut *self.outputs.borrow_mut())
     }
 
     fn initialized(&mut self) -> Vec<String> {
@@ -5596,10 +5593,10 @@ fn start_one_after_another(limit: impl Fn(&Connection, f64)) {
     limit(&f.conn, reset);
     let clock = Manual(Cell::new(Fixed.now()));
     let mut measure = || {
-        Some(MacPoint {
+        Some(Point::Mac(MacPoint {
             ts: clock.now(),
-            ..available().unwrap()
-        })
+            ..roomy_mac()
+        }))
     };
     let pool = Script::default();
     let mut judge = Judges::default();
@@ -5677,10 +5674,10 @@ fn an_account_that_refused_a_worker_takes_fewer_for_a_while() {
         apply_policy(&f.conn, policy, 2);
         let clock = Manual(Cell::new(Fixed.now()));
         let mut measure = || {
-            Some(MacPoint {
+            Some(Point::Mac(MacPoint {
                 ts: clock.now(),
-                ..available().unwrap()
-            })
+                ..roomy_mac()
+            }))
         };
         let pool = Script::default();
         let mut judge = Judges::default();
@@ -5694,7 +5691,7 @@ fn an_account_that_refused_a_worker_takes_fewer_for_a_while() {
         if told {
             let id = pool.starts.borrow()[0].work().attempt_id.to_owned();
             let output = Output::now("", vec![refusal.clone()]);
-            pool.outputs.borrow_mut().push((id, output));
+            pool.heard.borrow_mut().push((id, output));
         }
         pool.finish(0, WorkResult::Infra(failure));
         let refused = clock.now();
@@ -5756,7 +5753,7 @@ fn bought_credits_are_spent_only_when_no_other_account_can_take_the_card() {
     assert_eq!(on(0), CRITIC);
     let attempt = pool.starts.borrow()[0].work().attempt_id.to_owned();
     for _ in 0..2 {
-        pool.outputs
+        pool.heard
             .borrow_mut()
             .push((attempt.clone(), Output::now("", vec![on_credits()])));
     }
@@ -5804,7 +5801,7 @@ fn a_run_on_bought_credits_that_ends_at_the_limit_is_marked_as_paid() {
         Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
     resident.step(&mut judge).unwrap();
     let attempt = pool.starts.borrow()[0].work().attempt_id.to_owned();
-    pool.outputs
+    pool.heard
         .borrow_mut()
         .push((attempt, Output::now("", vec![on_credits()])));
     resident.step(&mut judge).unwrap();
@@ -5847,10 +5844,10 @@ fn new_work_follows_the_save_order_and_leaves_the_kept_share_alone() {
     let pool = Script::default();
     let mut judge = Judges::default();
     let mut measure = || {
-        Some(MacPoint {
+        Some(Point::Mac(MacPoint {
             ts: clock.now(),
-            ..available().unwrap()
-        })
+            ..roomy_mac()
+        }))
     };
     let mut resident =
         Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &clock).unwrap();
@@ -5910,10 +5907,10 @@ fn a_lost_login_moves_the_work_to_another_account_until_it_is_back() {
     let pool = Script::default();
     let mut judge = Judges::default();
     let mut measure = || {
-        Some(MacPoint {
+        Some(Point::Mac(MacPoint {
             ts: clock.now(),
-            ..available().unwrap()
-        })
+            ..roomy_mac()
+        }))
     };
     let answer = Arc::clone(&lost);
     let mut resident = Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &clock)
@@ -5979,10 +5976,10 @@ fn a_judge_without_a_login_has_it_checked_soon() {
     let clock = Manual(Cell::new(Fixed.now()));
     let pool = Script::default();
     let mut measure = || {
-        Some(MacPoint {
+        Some(Point::Mac(MacPoint {
             ts: clock.now(),
-            ..available().unwrap()
-        })
+            ..roomy_mac()
+        }))
     };
     let asked: Arc<Mutex<Vec<String>>> = Arc::default();
     let heard = Arc::clone(&asked);

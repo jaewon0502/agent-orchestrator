@@ -711,7 +711,7 @@ fn agy_turn(mode: &str) -> (Option<Failure>, Vec<String>) {
     let paths = StatePaths::new(private_dir(root.0.join("state")));
     let account = private_dir(paths.root.join("account"));
     private_dir(private_dir(paths.root.join("agy-homes")).join("1"));
-    install(&paths, "agy", "1.5.25");
+    install(&paths, "agy", "1.5.25", "");
     let workdir = private_dir(paths.root.join("work"));
     let offering = Offering {
         id: "agy.google_plan.default.high".into(),

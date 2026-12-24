@@ -87,6 +87,8 @@ pub struct EngineFacts {
     /// The goals an earlier manager left under way, which this one went on with: the
     /// `"restart"` banner (§26.6, U34).
     pub restarted_goals: BTreeSet<String>,
+    /// The machines workers run on, as they were last measured (§18).
+    pub places: Vec<PlaceRow>,
     /// The CLIs whose installed version the manager does not run, with none of its own, and
     /// when they were looked at.
     pub refused_clis: Vec<(String, f64)>,
@@ -123,6 +125,7 @@ impl EngineFacts {
             roles: Vec::new(),
             quota_accounts: Vec::new(),
             restarted_goals: BTreeSet::new(),
+            places: Vec::new(),
             refused_clis: Vec::new(),
         }
     }

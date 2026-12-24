@@ -10,6 +10,7 @@ use sha2::{Digest, Sha256};
 
 use super::engine::{Result, offering_available};
 use super::ports::Work;
+use super::scope::Scope;
 use super::{applied, rules, stall};
 use crate::gitops::Canonical;
 use crate::model::{Card, CardState, DoneCriterion, kind_str};

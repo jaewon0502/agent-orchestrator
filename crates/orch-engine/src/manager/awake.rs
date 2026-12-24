@@ -100,7 +100,9 @@ pub(super) fn cards_go_on(conn: &Connection, repo: &str, now: f64) -> Result<boo
         ..CardFilter::default()
     };
     let limits = routes::unavailable(conn, now)?;
-    let limit_ends = !limits.exhausted.is_empty() || !limits.models.is_empty();
+    // A route that rests after infra failures is tried again by itself, as one is after a reset.
+    let limit_ends =
+        !limits.exhausted.is_empty() || !limits.models.is_empty() || limits.next_try().is_some();
     let stalls = stall::stalls(conn, now)?;
     Ok(read::list_cards(conn, filter)?
         .iter()

@@ -64,6 +64,17 @@ pub fn disable(
     Ok(())
 }
 
+/// The offerings that are disabled for exactly `reason`.
+///
+/// # Errors
+/// A database failure.
+pub fn off_for(conn: &Connection, reason: &str) -> Result<Vec<String>, StoreError> {
+    let mut stmt =
+        conn.prepare("SELECT id FROM offerings WHERE disabled=1 AND disabled_reason=?1")?;
+    let ids = stmt.query_map([reason], |r| r.get(0))?;
+    Ok(ids.collect::<rusqlite::Result<_>>()?)
+}
+
 /// `kv` key of the models a limit window covers, with the reset they belong to.
 fn models_key(owner: &str, window: &str) -> String {
     format!("limit_models:{owner}:{window}")
@@ -327,10 +338,15 @@ impl Unavailable {
             .copied()
     }
 
-    /// When the first resting route is tried again.
+    /// When the resting routes are tried again.
+    pub fn tries(&self) -> impl Iterator<Item = f64> {
+        self.resting.values().copied()
+    }
+
+    /// When the first of them is.
     #[must_use]
     pub fn next_try(&self) -> Option<f64> {
-        self.resting.values().copied().reduce(f64::min)
+        self.tries().reduce(f64::min)
     }
 }
 

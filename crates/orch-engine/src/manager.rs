@@ -1,7 +1,7 @@
 //! Synchronous P1a manager loop, from card intake to a durable main merge.
 
 mod added;
-mod applied;
+pub(crate) mod applied;
 pub mod apply;
 pub(crate) mod attempt;
 pub mod awake;

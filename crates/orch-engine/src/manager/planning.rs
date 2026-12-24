@@ -35,6 +35,7 @@ use super::blind::{Snapshot, refusal};
 use super::cli::{Failure, Request, Response, Usage, Workspace};
 use super::engine::{Error, Result, offering_available};
 use super::finish;
+use super::logins::waits_for_login;
 use super::ports::{Clock, WorkerFailure};
 use crate::cards::IntakeError;
 use crate::estimate;
@@ -182,8 +183,11 @@ pub(super) struct Planning {
     connected: bool,
     /// When a goal may be tried again after a failure that was not its own.
     retry_at: BTreeMap<String, f64>,
-    /// Routes left out for a while, by offering.
-    resting: BTreeMap<String, f64>,
+    /// How often in a row the person's repository could not be read, by goal.
+    unread: BTreeMap<String, u32>,
+    /// Routes left out for a while, by offering: until when, and what a goal that waits for one
+    /// says of it.
+    resting: BTreeMap<String, (f64, RouteGap)>,
     /// The CLI of a call that could not start for want of a login.
     pub(super) no_login: Option<String>,
 }
@@ -377,10 +381,14 @@ impl Planning {
             // As for a verifier: the failure may repeat, but says nothing about the workers
             // on the same route.
             _ => {
-                if failure == WorkerFailure::LoginRequired {
+                let gap = if failure == WorkerFailure::LoginRequired {
                     self.no_login = Some(used.harness.clone());
-                }
-                self.resting.insert(used.id.clone(), now + ROUTE_REST_S);
+                    RouteGap::LoginNeeded
+                } else {
+                    RouteGap::NoRoute
+                };
+                let rest = (now + ROUTE_REST_S, gap);
+                self.resting.insert(used.id.clone(), rest);
             }
         }
         blocked(conn, "planning call failed", now)
@@ -635,27 +643,86 @@ impl Planning {
             until,
             since: now,
         };
-        let mut engine = Engine::for_phase(conn, cx.repo, cx.git, &[], None, cx.clock);
-        engine.refresh_routes()?;
-        Ok(config
-            .workers
-            .into_iter()
-            .filter(|o| !self.resting.contains_key(&o.id) && engine.available(o))
-            .min_by_key(|o| engine.on_credits(o)))
+        let Ok(config) = applied::routes(conn, "plan") else {
+            return Ok(Err(wait(RouteGap::NoRoute, None, Vec::new())));
+        };
+        let stops = read::active_stops(conn)?;
+        let rests =
+            |o: &Offering, at: f64| self.resting.get(&o.id).is_some_and(|(end, _)| *end > at);
+        let free = |at: f64| -> Result<Option<&Offering>> {
+            let off = applied::unavailable(conn, at)?;
+            let workers = config.workers.iter();
+            Ok(workers
+                .filter(|o| !rests(o, at) && offering_available(o, &stops, &off))
+                .min_by_key(|o| off.on_credits(&o.limit_owner, &o.model)))
+        };
+        if let Some(offering) = free(now)? {
+            return Ok(Ok(offering.clone()));
+        }
+        let off = orch_store::routes::unavailable(conn, now)?;
+        let limited = |o: &Offering| off.used_up(&o.limit_owner, &o.model);
+        let mut switched = Unavailable::default();
+        switched.disabled.clone_from(&off.disabled);
+        let mut skipped = Vec::new();
+        for o in &config.workers {
+            let gap = if needs_login(conn, &o.id)? {
+                RouteGap::LoginNeeded
+            } else if !offering_available(o, &stops, &switched) {
+                RouteGap::TurnedOff
+            } else if limited(o) {
+                RouteGap::LimitExhausted
+            } else if let Some((_, gap)) = self.resting.get(&o.id) {
+                *gap
+            } else {
+                RouteGap::NoRoute
+            };
+            skipped.push((o.id.clone(), gap));
+        }
+        let mut ends: Vec<f64> = Vec::new();
+        {
+            let sql = "SELECT exhausted_until FROM limit_state WHERE exhausted_until > ?1";
+            let mut q = conn.prepare(sql).map_err(orch_store::StoreError::from)?;
+            let mut rows = q.query([now]).map_err(orch_store::StoreError::from)?;
+            while let Some(row) = rows.next().map_err(orch_store::StoreError::from)? {
+                ends.push(row.get(0).map_err(orch_store::StoreError::from)?);
+            }
+        }
+        ends.extend(self.resting.values().map(|(end, _)| end));
+        ends.extend(off.tries());
+        ends.sort_by(f64::total_cmp);
+        for at in ends {
+            if let Some(first) = free(at)? {
+                let gap = if limited(first) {
+                    RouteGap::LimitExhausted
+                } else {
+                    let rest = self.resting.get(&first.id);
+                    rest.map_or(RouteGap::NoRoute, |(_, gap)| *gap)
+                };
+                return Ok(Err(wait(gap, Some(at), skipped)));
+            }
+        }
+        // None comes back by itself: name the reason when they share one.
+        let one = match &skipped[..] {
+            [(_, first), rest @ ..] if rest.iter().all(|(_, gap)| gap == first) => *first,
+            _ => RouteGap::NoRoute,
+        };
+        Ok(Err(wait(one, None, skipped)))
     }
 }
 
-/// Whether a call on this offering found no login.
+/// Whether this offering is off until a login is back.
 fn needs_login(conn: &Connection, offering: &str) -> Result<bool> {
-    let (_, reason) = WorkerFailure::LoginRequired.classification();
-    Ok(conn
-        .query_row(
-            "SELECT EXISTS (SELECT 1 FROM offerings
-             WHERE id = ?1 AND disabled = 1 AND disabled_reason = ?2)",
-            [offering, reason],
-            |r| r.get(0),
-        )
-        .map_err(orch_store::StoreError::from)?)
+    let mut stmt = conn
+        .prepare("SELECT disabled_reason FROM offerings WHERE id = ?1 AND disabled = 1")
+        .map_err(orch_store::StoreError::from)?;
+    let mut rows = stmt
+        .query([offering])
+        .map_err(orch_store::StoreError::from)?;
+    let Some(row) = rows.next().map_err(orch_store::StoreError::from)? else {
+        return Ok(false);
+    };
+    let reason: Option<String> = row.get(0).map_err(orch_store::StoreError::from)?;
+    Ok(reason.is_some_and(|r| waits_for_login(&r)))
 }
 
 /// Keep why the goal waits for an account and until when, for its row and the event log

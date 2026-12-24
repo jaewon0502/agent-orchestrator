@@ -26,12 +26,12 @@ use super::planning::{self, Planner, Planning};
 use super::ports::{Clock, Facts, LiveJudge, Pressure, Pump, WorkResult, WorkerFailure};
 use super::proofs::Proofs;
 use super::runtime::{self, PhaseContext, ReviewMode, Turn};
-use super::worker_failure::LOGIN_REQUIRED;
-use super::{backpressure, holds, peaks, rules, stall};
-use crate::admission::{MacPoint, Mode, Reservation, ShedCandidate, pick_victim};
+use super::{backpressure, holds, integrity, kept, peaks, rules, stall};
+use crate::admission::{Mode, Point, Reservation, ShedCandidate, ShedState, pick_victim};
 use crate::criteria::DoneCriterion;
 use crate::estimate;
 use crate::gitops::Canonical;
+use crate::hold_actions::LOGIN_REASON;
 use crate::human::handler::{Board, Desk, Ticket};
 use crate::human::server::{
     HumanServer, PeerCheck, Refusal, ServerOptions, Stopper, live_peer_check,
@@ -125,6 +125,7 @@ struct Running {
     peak: i64,
     /// The most it was measured to take so far; 0 before the first measurement.
     seen: i64,
+    pressure: Pressure,
     /// Whether its provider refused a request for now.
     refused: bool,
 }
@@ -639,6 +640,31 @@ impl<'a, P: Pool> Resident<'a, P> {
     pub fn with_planner(mut self, planner: Box<dyn Planner>) -> Self {
         self.planning.connect(planner);
         self
+    }
+
+    /// Keep the computer awake with `awake` while something goes on without a person.
+    #[must_use]
+    pub fn with_awake(mut self, awake: Box<dyn KeepAwake>) -> Self {
+        self.awake = Some((awake, f64::NEG_INFINITY));
+        self
+    }
+
+    /// Before each step, so that one with a long check does not sleep in it.
+    fn keep_awake(&mut self) -> Result<()> {
+        let now = self.clock.now();
+        let Some((awake, next)) = &mut self.awake else {
+            return Ok(());
+        };
+        if now < *next {
+            return Ok(());
+        }
+        *next = now + LOOK_S;
+        let needed = !self.running.is_empty()
+            || self.proofs.busy()
+            || self.planning.goes_on(&self.conn, &self.repo)?
+            || cards_go_on(&self.conn, &self.repo, now)?;
+        awake.keep(needed, now);
+        Ok(())
     }
 
     /// Watch the logins of the routes with `check` (§6.3).
@@ -2167,7 +2193,7 @@ impl<'a, P: Pool> Resident<'a, P> {
                 let (reason, delay) = match failure {
                     WorkerFailure::LoginRequired => {
                         self.logins.doubt(&route.harness);
-                        (LOGIN_REQUIRED, 60.0)
+                        (LOGIN_REASON, 60.0)
                     }
                     WorkerFailure::Drift => ("worker binding unavailable", 60.0),
                     _ => ("temporary worker binding failure", 30.0),
@@ -2220,6 +2246,7 @@ impl<'a, P: Pool> Resident<'a, P> {
                 config,
                 peak,
                 seen: 0,
+                pressure: Pressure::default(),
                 refused: false,
             };
             self.places.gate.record_admit(&id, self.clock.now());

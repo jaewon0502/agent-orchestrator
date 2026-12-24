@@ -120,6 +120,7 @@ pub struct Engine<'a> {
     pub(super) recovered: bool,
     pub(super) git_failures: u32,
     pub(super) probe_after: Option<f64>,
+    pub(super) overlaps: super::merging::Overlaps,
     /// See [`super::runtime::Delays`].
     pub(super) no_login: Option<String>,
     /// A resident lends its own so that the read outlives this engine.
@@ -175,6 +176,7 @@ impl<'a> Engine<'a> {
             recovered: false,
             git_failures: 0,
             probe_after: None,
+            overlaps: super::merging::Overlaps::default(),
             no_login: None,
             read_cards: CardCache::default(),
         }

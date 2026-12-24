@@ -11,14 +11,12 @@ use super::end_mark::{EndMark, SNAPSHOT_FAILED, Source};
 use super::engine::{Engine, Result, event};
 use super::ports::WorkerFailure;
 use crate::events::Level;
-use crate::hold_actions::{DRIFT_REASON, LOGIN_REASON};
+use crate::hold_actions::{DRIFT_REASON, LOGIN_REASON, leak_disabled, turn_on};
 use crate::model::Card;
 use crate::router::Offering;
 
 /// The reason of an offering that refused the content of several cards in a row (§4.4).
 pub const REFUSED_REASON: &str = "the provider refused the content of several cards";
-/// The reason of an offering whose worker found no login.
-pub(super) const LOGIN_REQUIRED: &str = "worker login required";
 /// A 429 while the plan has something left: the content is suspected, not the route (§4.4).
 const QUOTA_LEFT: &str = "agy 429 with quota left";
 
@@ -28,6 +26,24 @@ fn disabled(tx: &Transaction<'_>, offering: &str) -> std::result::Result<bool, S
         [offering],
         |r| r.get(0),
     )?)
+}
+
+/// Try the routes again that had no login or no model. A person logs in or gets the model back
+/// outside orch, and only a new start of the manager tells it so. A route that still fails is
+/// turned off again by its first turn. One turned off for CLI drift stays off: the same CLI
+/// would drift again. So does one that is off after a leak: it waits for the person.
+pub(super) fn retry_routes(tx: &Transaction<'_>, now: f64) -> std::result::Result<(), StoreError> {
+    for failure in [
+        WorkerFailure::LoginRequired,
+        WorkerFailure::ModelUnavailable,
+    ] {
+        for id in routes::off_for(tx, failure.classification().1)? {
+            if !leak_disabled(tx, &id)? {
+                turn_on(tx, &id, "manager started", now)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// §5: what the end of an attempt says of its route, whichever card it was. Infra failures on
@@ -146,7 +162,13 @@ impl WorkerFailure {
                 "verifier failed to produce a verdict",
             ),
             Self::Timeout => (Outcome::TimeoutInfra, "worker timed out"),
-            Self::LoginRequired => (Outcome::AuthInvalid, LOGIN_REQUIRED),
+            Self::Overloaded => (
+                Outcome::TimeoutInfra,
+                "time limit reached on a machine under memory or CPU pressure (not counted)",
+            ),
+            Self::Killed => (Outcome::Transient, "worker was killed from outside"),
+            Self::NotStarted => (Outcome::Transient, "the CLI could not be started"),
+            Self::LoginRequired => (Outcome::AuthInvalid, LOGIN_REASON),
             Self::ModelUnavailable => (Outcome::ModelUnavailable, "requested model unavailable"),
             Self::BillingBlocked => (Outcome::BillingBlocked, "subscription billing blocked"),
             Self::Drift => (Outcome::HarnessDrift, DRIFT_REASON),

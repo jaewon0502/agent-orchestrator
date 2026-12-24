@@ -16,10 +16,10 @@ use orch_store::{Connection, StoreError};
 
 use super::engine::{Error, Result};
 use super::live;
-use crate::admission::Mode;
+use crate::admission::{GIB, Mode};
 use crate::events;
 use crate::policy::control::{ControlConfig, parse_control};
-use crate::policy::hosts::HostKind;
+use crate::policy::hosts::{HostConfig, HostKind};
 use crate::policy::schema::{MemoryMode, QuotaPolicy};
 use crate::policy::snapshot::{Files, bundle_hash};
 use crate::quota;
@@ -62,6 +62,8 @@ pub(super) struct Config {
     pub mode: Mode,
     /// `[memory] max_workers`: the person's number, `None` for `"auto"` (§7.4).
     pub max_workers: Option<u32>,
+    /// Bytes that the places inside this Mac may take together (§17.4).
+    pub vm_size: i64,
     pub quota: QuotaPolicy,
     pub snapshot: Snapshot,
 }
@@ -209,6 +211,7 @@ fn applied(conn: &Connection, role: &str, recent: &Recent) -> Option<Config> {
             MemoryMode::Normal => Mode::Normal,
         },
         max_workers: config.policy.memory.max_workers,
+        vm_size: vm_size(&config.hosts),
         quota: config.policy.quota.clone(),
         snapshot,
     })
@@ -234,7 +237,7 @@ pub(super) fn routes(conn: &Connection, role: &str) -> Result<Config> {
 
 /// What may not take work now (§4.4). An account that can go on with bought credits past its
 /// plan may, where the applied policy allows that (§12); it is then still in `credits`.
-pub(super) fn unavailable(
+pub(crate) fn unavailable(
     conn: &Connection,
     now: f64,
 ) -> std::result::Result<Unavailable, StoreError> {

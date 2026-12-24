@@ -1083,6 +1083,13 @@ impl Board {
             let _ = self.publish(conn, facts, now);
             return Ok(lock(&self.gate).finish(req, response));
         }
+        if !self
+            .repository_intact(conn, req, now)
+            .map_err(|()| WireError::new(ErrorCode::Internal))?
+        {
+            let _ = self.publish(conn, facts, now);
+            return Ok(lock(&self.gate).finish(req, conflict_response(req)));
+        }
         if let ActionParams::OfferingEnable { offering_id }
         | ActionParams::OfferingDisable { offering_id } = &req.params
             && let Some(response) = offering_rejection(conn, req, offering_id)
@@ -1235,6 +1242,10 @@ impl Board {
     /// `goal_followup`, `proof_open`, `todo_dismiss`, `briefing_mark_read`, `skills_confirm`, `skill_set_excluded`, `feedback_submit`,
     /// `cli_recheck`, `offering_enable`, `offering_disable`, and `control_apply` or
     /// `settings_*` with a control folder.
+    ///
+    /// `landing_apply` with a branch and card files with a `base_hash` are refused: the engine
+    /// does not obey those two parameters, and to leave them out would do something else than
+    /// the person asked for.
     fn runs(&self, params: &ActionParams) -> bool {
         match params {
             ActionParams::Stop { .. }

@@ -987,7 +987,10 @@ fn a_goal_without_a_free_account_says_why_and_goes_on_when_one_is_back() -> Test
     // The row, and why each account is passed over and until when.
     let waits = |room: &Room| {
         let rows = room.decide_now();
-        let shown = rows.iter().map(|i| (i.kind, i.title.key, i.created_at));
+        // An account without a login has a row of its own beside the goal's.
+        let login = |k| matches!(k, TodoKind::AgyLogin | TodoKind::CredentialMissing);
+        let shown = rows.iter().filter(|i| !login(i.kind));
+        let shown = shown.map(|i| (i.kind, i.title.key, i.created_at));
         assert_eq!(
             shown.collect::<Vec<_>>(),
             [(
