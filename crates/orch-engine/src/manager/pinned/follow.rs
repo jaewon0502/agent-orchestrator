@@ -598,8 +598,11 @@ pub(crate) mod tests {
         // Going back to 1.2.0 would not help.
         assert!(matches!(place.follow(), Followed::Stopped { .. }));
         assert_eq!(place.in_use(), None);
+        // It has to keep what the dropped one had (§4.7).
         place.install("1.6.0", HELP);
-        assert_eq!(place.follow(), now(Some("1.4.0"), "1.6.0"));
+        assert!(matches!(place.follow(), Followed::Stopped { .. }));
+        place.install("1.6.1", &format!("{HELP}\n  --new   One more"));
+        assert_eq!(place.follow(), now(Some("1.4.0"), "1.6.1"));
         assert_eq!(outdated(&place.paths, "fake", "1.4.0"), After::Again);
     }
 }

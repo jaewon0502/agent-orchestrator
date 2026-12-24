@@ -458,8 +458,12 @@ fn pin_tested(
     let staged = Staged::new(&dir, &source, name, &version, env)?;
     let options = options(&staged.exe(), harness, env);
     // The bytes that are kept are the ones checked.
-    if how == "auto_free_check" && !lacks(options.as_ref(), flags).is_empty() {
-        return Err(NoPin::Untested(version));
+    if how == "auto_free_check" {
+        let had = noted(&state, &version).unwrap_or_default();
+        let keeps = options.as_ref().is_some_and(|takes| had.is_subset(takes));
+        if !keeps || !lacks(options.as_ref(), flags).is_empty() {
+            return Err(NoPin::Untested(version));
+        }
     }
     let _lock = locked(&dir)?;
     let mut state = read_state(&dir, harness)?;
@@ -469,6 +473,20 @@ fn pin_tested(
     save_state(&dir, &state)?;
     current(paths, harness, tested).map_err(|_| NoPin::Io)?;
     Ok(version)
+}
+
+/// The options noted of the newest copy up to `version` that was not turned away.
+fn noted(state: &Value, version: &str) -> Option<BTreeSet<String>> {
+    let upto = version::parse_version(version);
+    let flags = |entry: &Value| serde_json::from_value(entry["flags"].clone()).ok();
+    let known = state["versions"].as_object()?.iter();
+    known
+        .filter(|(_, entry)| entry["rejected"].is_null())
+        .map(|(v, entry)| (version::parse_version(v), entry))
+        .filter(|(v, _)| v.is_some() && *v <= upto)
+        .filter_map(|(v, entry)| Some((v, flags(entry)?)))
+        .max_by_key(|(v, _)| *v)
+        .map(|(_, flags)| flags)
 }
 
 fn in_range(v: &str, tested: &str) -> bool {
@@ -1071,8 +1089,23 @@ mod tests {
             current(&paths, "fake", TESTED).unwrap(),
             base.join("cli/fake/1.4.0/fake")
         );
+        // With its copy lost, another build is compared with what was noted of it.
+        fs::remove_dir_all(base.join("cli/fake/1.4.0")).unwrap();
+        install("1.5.0", help);
+        assert_eq!(pin(), Ok("1.5.0".into()));
+        fs::remove_dir_all(base.join("cli/fake/1.5.0")).unwrap();
+        let more = format!("{help}\n  --new   One more");
+        install("1.5.0", &more);
+        assert_eq!(pin(), Ok("1.5.0".into()));
+        fs::remove_dir_all(base.join("cli/fake/1.5.0")).unwrap();
+        for version in ["1.5.0", "1.6.0"] {
+            install(version, help);
+            assert_eq!(pin(), Err(NoPin::Untested(version.into())), "--new is gone");
+        }
+        install("1.6.0", &more);
+        assert_eq!(pin(), Ok("1.6.0".into()));
         let value: Value = serde_json::from_slice(&fs::read(&state).unwrap()).unwrap();
-        let entry = &value["versions"]["1.4.0"];
+        let entry = &value["versions"]["1.6.0"];
         assert_eq!(entry["how"], "auto_free_check");
         assert_eq!(entry["promoted_at"].as_str().unwrap().len(), 20);
     }
