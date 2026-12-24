@@ -85,6 +85,8 @@ doctor_unread = "Could not make the report ({code})."
 # What `orch cred add` prints. The value itself is asked for by the system's own tool on macOS.
 cred_agent_cli = "Logins and keys are not taken under an agent CLI. Use your own terminal."
 cred_unknown = "Name what to connect: {kinds}"
+cred_kept_only = "No work runs on an API key yet, so the key is only kept for now."
+cred_free_tier = "Google may use what a free tier key sends to improve its models. Check the terms first for a private repository."
 cred_value = "Paste the value of {kind} and press Enter. What you type is not shown."
 cred_stored = "Stored the value of {kind}."
 cred_not_stored = "Could not store the value of {kind}. Try again."

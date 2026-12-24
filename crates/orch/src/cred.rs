@@ -41,6 +41,9 @@ pub(crate) fn add(place: &Place, kind: &str) -> Reply {
     }
     let named = [("kind", kind)];
     if secrets::KINDS.contains(&kind) {
+        for note in notes(kind) {
+            tell(note, &[]);
+        }
         tell(Msg::CredValue, &named);
         let commands = Arc::new(System);
         let mut store = Secrets::with_backend(secrets::backend(), &place.paths, commands);
@@ -76,6 +79,19 @@ pub(crate) fn add(place: &Place, kind: &str) -> Reply {
         _ => Msg::CredUnchecked,
     };
     Reply::out(0, line(L, msg, &[("harness", kind)]))
+}
+
+/// What a person should know before giving the value: no route uses an API key yet (§4.5), and
+/// Google may learn from what a key of its free tier sends (`U18`).
+fn notes(kind: &str) -> Vec<Msg> {
+    let mut notes = Vec::new();
+    if kind.ends_with("-api") {
+        notes.push(Msg::CredKeptOnly);
+    }
+    if kind == "gemini-api" {
+        notes.push(Msg::CredFreeTier);
+    }
+    notes
 }
 
 /// What can follow `orch cred add`.
@@ -232,6 +248,13 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn a_person_reads_what_an_api_key_does_before_giving_it() {
+        assert!(notes("webhook").is_empty() && notes("setup-token").is_empty());
+        assert_eq!(notes("anthropic-api").len(), 1);
+        assert_eq!(notes("gemini-api").len(), 2);
     }
 
     #[test]
