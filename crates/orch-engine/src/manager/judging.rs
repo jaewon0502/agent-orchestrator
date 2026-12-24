@@ -448,10 +448,10 @@ impl Engine<'_> {
         }
         if self.local.is_some() {
             self.refresh_routes()?;
+            // A pause lets this review finish: its verdict is kept, and the next step waits.
             if self.interrupted()
                 || !self.due(&c.id)
                 || !self.available(o)
-                || crate::control::paused(self.conn)?
                 // A person may have lifted the stop that ended this review.
                 || (outcome.is_err() && crate::control::full_stop_since(self.conn, before)?)
             {
