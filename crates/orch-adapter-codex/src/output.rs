@@ -121,44 +121,79 @@ fn temporary_http_refusal(text: &str) -> Option<ErrorKind> {
             ) {
                 return None;
             }
-            match status.trim_end_matches([':', ',', '.', ')', ']']) {
-                "429" => Some(ErrorKind::RateLimit),
-                "529" => Some(ErrorKind::Overloaded),
+            match status.trim_end_matches([':', ',', '.', ')', ']']).parse() {
+                Ok(429) => Some(ErrorKind::RateLimit),
+                Ok(529) => Some(ErrorKind::Overloaded),
+                Ok(500..=599) => Some(ErrorKind::Server),
                 _ => None,
             }
         })
 }
 
+/// What a sentence of the CLI says about a failure. Its `error` and `turn.failed` events carry
+/// nothing else, so the sentences of 0.175.0 are listed here (`codex-rs/protocol/src/error.rs`
+/// and `login/src/auth/manager.rs`; for a model, the server's answers in
+/// `core/tests/suite/compact.rs`). One that is not listed stays unknown.
 pub(crate) fn diagnostic(message: &str) -> ErrorKind {
     let text = message.to_ascii_lowercase();
-    if text.contains("billing_error") {
+    let says = |sentences: &[&str]| sentences.iter().any(|s| text.contains(s));
+    if says(&[
+        "billing_error",
+        "workspace is out of credits",
+        "you hit your spend cap",
+        "to use codex with your chatgpt plan, upgrade",
+    ]) {
         ErrorKind::Billing
-    } else if ["usagelimitreached", "usage_limit_reached", "usage limit"]
-        .iter()
-        .any(|s| text.contains(s))
-    {
+    } else if says(&[
+        "usagelimitreached",
+        "usage_limit_reached",
+        "usage limit",
+        "quota exceeded. check your plan",
+    ]) {
         ErrorKind::Quota
-    } else if [
+    } else if says(&[
         "not logged in",
         "unauthorized",
         "authentication_error",
         "invalid_api_key",
         "refresh_token_reused",
-    ]
-    .iter()
-    .any(|s| text.contains(s))
-    {
+        "access token could not be refreshed",
+    ]) {
         ErrorKind::Auth
+    } else if says(&[
+        "model_not_found",
+        "404 not found: model not found",
+        "model is not supported when using codex",
+    ]) {
+        ErrorKind::ModelNotFound
     } else if let Some(kind) = temporary_http_refusal(&text) {
         kind
-    } else if text.contains("rate_limit_exceeded") || text.contains("rate limit reached") {
+    } else if says(&[
+        "rate_limit_exceeded",
+        "rate limit reached",
+        "rate limit exceeded",
+    ]) {
         ErrorKind::RateLimit
-    } else if text.contains("server_error") || text.contains("temporarily unavailable") {
+    } else if says(&[
+        "model is at capacity",
+        "policy-restricted capacity is unavailable",
+    ]) {
+        ErrorKind::Overloaded
+    } else if says(&[
+        "server_error",
+        "temporarily unavailable",
+        "experiencing high demand",
+    ]) {
         ErrorKind::Server
-    } else if ["connection reset", "stream disconnected", "reconnecting"]
-        .iter()
-        .any(|s| text.contains(s))
-    {
+    } else if says(&[
+        "connection reset",
+        "connection failed:",
+        "stream disconnected",
+        "error while reading the server response:",
+        "request timed out",
+        "failed to refresh token:",
+        "reconnecting",
+    ]) {
         ErrorKind::Network
     } else {
         ErrorKind::Unknown
@@ -302,7 +337,15 @@ impl Turn {
         match v["type"].as_str().ok_or(bad)? {
             "error" | "turn.failed" => {
                 let kind = stream_error(&v).0;
-                let reason = failure(kind);
+                // The CLI goes on after this notice, so the refusal it quotes is not the end.
+                let retrying = v["message"]
+                    .as_str()
+                    .is_some_and(|m| m.starts_with("Reconnecting..."));
+                let reason = if retrying {
+                    Failure::Transient
+                } else {
+                    failure(kind)
+                };
                 if v["type"] == "error" && !self.completed && kind == ErrorKind::Unknown {
                     // A generic failure can precede the precise turn.failed reason.
                     // Keep it as a fallback even if a completion follows.
@@ -600,6 +643,130 @@ mod tests {
         }
     }
 
+    /// `codex exec --json` 0.175.0 explains a failure in one sentence, never with a code or a
+    /// status (`ThreadErrorEvent` in its `exec_events.rs`). It prints the sentence twice: as an
+    /// `error` and as the `turn.failed` after it.
+    #[test]
+    fn the_clis_own_sentences_tell_the_provider_the_login_and_the_model_from_the_task() {
+        for (message, expected) in [
+            // protocol/src/error.rs
+            (
+                "unexpected status 503 Service Unavailable: upstream error, request id: r1",
+                Failure::Transient,
+            ),
+            (
+                "unexpected status 502 Bad Gateway: Unknown error",
+                Failure::Transient,
+            ),
+            (
+                "exceeded retry limit, last status: 500 Internal Server Error",
+                Failure::Transient,
+            ),
+            (
+                "exceeded retry limit, last status: 429 Too Many Requests",
+                Failure::Transient,
+            ),
+            (
+                "We’re currently experiencing high demand, which may cause temporary errors.",
+                Failure::Transient,
+            ),
+            (
+                "Selected model is at capacity. Please try a different model.",
+                Failure::Transient,
+            ),
+            (
+                "Policy-restricted capacity is unavailable. Please try again later.",
+                Failure::Transient,
+            ),
+            ("rate limit exceeded: Temporary limit.", Failure::Transient),
+            ("request timed out", Failure::Transient),
+            (
+                "Connection failed: error sending request",
+                Failure::Transient,
+            ),
+            (
+                "Error while reading the server response: error decoding response body",
+                Failure::Transient,
+            ),
+            (
+                "Quota exceeded. Check your plan and billing details.",
+                Failure::LimitReached,
+            ),
+            (
+                "Your workspace is out of credits. Add credits to continue.",
+                Failure::LimitReached,
+            ),
+            (
+                "You hit your spend cap set in your workspace. Increase your spend cap to continue.",
+                Failure::LimitReached,
+            ),
+            (
+                "To use Codex with your ChatGPT plan, upgrade to Plus: https://chatgpt.com/explore/plus.",
+                Failure::LimitReached,
+            ),
+            // login/src/auth/manager.rs
+            (
+                "Your access token could not be refreshed because your refresh token has expired. Please log out and sign in again.",
+                Failure::LoginRequired,
+            ),
+            (
+                "Your access token could not be refreshed because your refresh token was already used. Please log out and sign in again.",
+                Failure::LoginRequired,
+            ),
+            (
+                "Your access token could not be refreshed because your refresh token was revoked. Please log out and sign in again.",
+                Failure::LoginRequired,
+            ),
+            (
+                "Your access token could not be refreshed. Please log out and sign in again.",
+                Failure::LoginRequired,
+            ),
+            (
+                "Your access token could not be refreshed because you have since logged out or signed in to another account. Please sign in again.",
+                Failure::LoginRequired,
+            ),
+            (
+                "Failed to refresh token: 503 Service Unavailable",
+                Failure::Transient,
+            ),
+            // The server's refusals, as core/tests/suite/compact.rs quotes them.
+            (
+                "unexpected status 404 Not Found: Model not found test-model, request id: r1",
+                Failure::ModelUnavailable,
+            ),
+            (
+                r#"{"detail":"The 'test-model' model is not supported when using Codex with a ChatGPT account."}"#,
+                Failure::ModelUnavailable,
+            ),
+            // codex-api/src/error.rs: the code stands in for a missing message.
+            ("model_not_found", Failure::ModelUnavailable),
+            // What the task itself caused, and what this adapter does not know.
+            (
+                "Codex ran out of room in the model's context window. Start a new thread or clear earlier history before retrying.",
+                Failure::TaskFailed,
+            ),
+            (
+                "unexpected status 400 Bad Request: unknown parameter",
+                Failure::TaskFailed,
+            ),
+            ("turn failed", Failure::TaskFailed),
+        ] {
+            let error = serde_json::json!({"type": "error", "message": message});
+            let failed = serde_json::json!({"type": "turn.failed", "error": {"message": message}});
+            let retry = r#"{"type":"error","message":"Reconnecting... 1/5 (request timed out)"}"#;
+            for before in ["", retry] {
+                let mut turn = Turn::default();
+                turn.feed(
+                    format!("{BEGIN}{before}\n{error}\n{failed}").as_bytes(),
+                    true,
+                )
+                .unwrap();
+                let refusal = turn.finish(false, b"", Rollout::default()).err().unwrap();
+                assert_eq!(refusal.reason, expected, "{message}");
+            }
+        }
+    }
+
     #[test]
     fn diagnostic_http_statuses_require_a_complete_status_code() {
         for message in [
@@ -611,7 +778,15 @@ mod tests {
         ] {
             assert_eq!(classify(message), Failure::Transient, "{message}");
         }
-        for message in ["request 429", "HTTP 4290", "status 1529", "HTTP 529abc"] {
+        for message in [
+            "request 429",
+            "HTTP 4290",
+            "status 1529",
+            "HTTP 529abc",
+            "request 503",
+            "HTTP 5030",
+            "status 503abc",
+        ] {
             assert_eq!(classify(message), Failure::TaskFailed, "{message}");
         }
     }
@@ -706,6 +881,23 @@ mod tests {
         assert!(turn.completed);
         assert_eq!(turn.failure, None);
         assert_eq!(turn.text.as_deref(), Some("HTTP 529 UsageLimitReached"));
+    }
+
+    #[test]
+    fn a_refusal_quoted_in_a_retry_notice_does_not_end_the_turn() {
+        for refusal in [
+            "unexpected status 401 Unauthorized: Unknown error",
+            "unexpected status 404 Not Found: Model not found test-model",
+        ] {
+            let notice =
+                format!(r#"{{"type":"error","message":"Reconnecting... 1/5 ({refusal})"}}"#);
+            let mut turn = Turn::default();
+            turn.feed(format!("{BEGIN}{notice}\n").as_bytes(), false)
+                .unwrap();
+            assert!(turn.reconnecting, "{refusal}");
+            turn.feed(br#"{"type":"turn.completed"}"#, true).unwrap();
+            assert_eq!(turn.failure, None, "{refusal}");
+        }
     }
 
     #[test]
