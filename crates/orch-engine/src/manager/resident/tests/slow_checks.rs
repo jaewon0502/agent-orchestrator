@@ -1,10 +1,11 @@
 //! A person's action whose checks are slow is accepted at once, and the manager goes on.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use orch_contract::{
     ActionParams, ActionRequest, ActionResponse, ActionResult, ActionStatus, Banner, Expect,
-    LandingTarget, LeaseState, MessageKey, RunMode, Snapshot, TodoItem, UxEventBody,
+    LandingTarget, LeaseState, MessageKey, MessageRef, RunMode, Snapshot, TodoItem, UxEventBody,
 };
 
 use super::*;
@@ -288,6 +289,42 @@ fn a_slow_undo_is_accepted_at_once_and_the_manager_goes_on() -> Test {
         let told = shown(&resident)?.cards;
         let told = told.iter().find(|c| c.card_id == "C00003").ok_or("card")?;
         assert_eq!(told.state, orch_contract::CardState::Held);
+    }
+    Ok(())
+}
+
+#[test]
+fn an_undo_takes_back_the_word_that_the_goal_landed() -> Test {
+    for undo in [undo_goal(), undo_last()] {
+        let tmp = tempfile::tempdir()?;
+        let (paths, mut db) = startable(tmp.path())?;
+        merged_goal(&paths, &mut db)?;
+        let clock = StepClock(Cell::new(100.0));
+        let mut measure = roomy;
+        let mut resident = resident_at(&paths, &clock, &mut measure)?;
+        let gate = Gate::default();
+        serve(&mut resident, gate.board())?;
+        let landed = UxEventBody::Banner {
+            banner: Banner {
+                banner_id: "landing:G3".to_owned(),
+                kind: "landing".to_owned(),
+                message: MessageRef {
+                    key: MessageKey::BriefLandingDoneMain,
+                    args: BTreeMap::new(),
+                    text_args: BTreeMap::new(),
+                },
+                expires_at: None,
+            },
+        };
+        let humans = resident.humans.as_ref().ok_or("no screens")?;
+        assert_eq!(humans.desk.board().emit_events(vec![landed], 100.0), 1);
+
+        let answer = confirmed(&mut resident, "undo", undo)?;
+        assert_eq!(answer.status, ActionStatus::Accepted, "{answer:?}");
+        assert!(banner(&resident, "landing:G3")?.is_some(), "still landed");
+        gate.open();
+        wait_until(&mut resident, |_| Ok(undo_rows(&db)? == (1, 0)))?;
+        assert_eq!(banner(&resident, "landing:G3")?, None);
     }
     Ok(())
 }

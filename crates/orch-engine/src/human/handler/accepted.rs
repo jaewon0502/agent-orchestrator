@@ -39,6 +39,8 @@ use crate::uxview::EngineFacts;
 /// The banner kind of a refused undo, which stands where the goal's landing banner does.
 const UNDO: &str = "undo";
 const HOLD: &str = "hold";
+/// The kind of the banner that says where a goal landed.
+const LANDING: &str = "landing";
 
 /// `None` when every check passed, else the id of the first that did not.
 type Checked = Result<Option<String>, UndoError>;
@@ -323,15 +325,18 @@ impl Board {
             status: ActionStatus::Accepted,
             ..crate::control::done(req.request_id.clone())
         };
-        (answer, self.withdrawn(told).into_iter().collect())
+        (
+            answer,
+            self.withdrawn(told, &[UNDO, HOLD]).into_iter().collect(),
+        )
     }
 
-    /// Take the banner `told` back if it says why such an action was refused.
-    fn withdrawn(&self, told: &str) -> Option<UxEventBody> {
+    /// Take the banner `told` back if it is of one of `kinds`.
+    fn withdrawn(&self, told: &str, kinds: &[&str]) -> Option<UxEventBody> {
         let feed = lock(&self.feed);
         let shown = feed.as_ref()?.snapshot();
-        let refusal = |b: &&Banner| b.banner_id == told && matches!(b.kind.as_str(), UNDO | HOLD);
-        let banner = shown.banners.iter().find(refusal)?;
+        let meant = |b: &&Banner| b.banner_id == told && kinds.contains(&b.kind.as_str());
+        let banner = shown.banners.iter().find(meant)?;
         Some(expired(banner, shown.at))
     }
 
@@ -348,7 +353,7 @@ impl Board {
             ActionParams::HoldWorkspaceDone { card_id } => hold_banner(card_id),
             _ => return,
         };
-        if let Some(event) = self.withdrawn(&told) {
+        if let Some(event) = self.withdrawn(&told, &[UNDO, HOLD]) {
             self.emit_events(vec![event], now);
         }
     }
@@ -431,7 +436,8 @@ impl Board {
                         _ => Err(Refusal::Changed),
                     }
                 });
-                undo_told(conn, goal_id, &repo_id, target, done, now)
+                let landed = self.withdrawn(&undo_banner(&goal_id), &[LANDING]);
+                undo_told(conn, goal_id, &repo_id, target, done, landed, now)
             }
             Job::UndoGoal {
                 ready,
@@ -470,7 +476,8 @@ impl Board {
                     };
                     reverts.pop().ok_or(Refusal::Internal)
                 });
-                undo_told(conn, goal_id, &repo_id, target, done, now)
+                let landed = self.withdrawn(&undo_banner(&goal_id), &[LANDING]);
+                undo_told(conn, goal_id, &repo_id, target, done, landed, now)
             }
             Job::Workspace {
                 card_id,
@@ -550,22 +557,24 @@ fn banner(banner_id: String, kind: &str, why: &Refusal) -> UxEventBody {
 }
 
 /// What the screens hear about an undo that is `done`, as its revert, or not. `target` is the
-/// merge it was about.
+/// merge it was about. `landed` takes back that the goal landed, which an undo makes untrue.
 fn undo_told(
     conn: &mut Connection,
     goal_id: String,
     repo_id: &str,
     target: String,
     done: Result<String, Refusal>,
+    landed: Option<UxEventBody>,
     now: f64,
 ) -> Vec<UxEventBody> {
     let why = match done {
         Ok(revert) => {
-            return vec![UxEventBody::Undo {
+            let undone = UxEventBody::Undo {
                 goal_id,
                 merge_id: revert,
                 state: "done".to_owned(),
-            }];
+            };
+            return landed.into_iter().chain([undone]).collect();
         }
         Err(why) => why,
     };
