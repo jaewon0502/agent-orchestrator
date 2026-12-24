@@ -420,7 +420,7 @@ fn a_blocked_card_opens_the_workspace_from_its_diagnosis() {
         .unwrap();
     assert_eq!(reply.status, ActionStatus::Done);
     assert!(
-        matches!(reply.result, Some(orch_contract::ActionResult::WorkspacePath { path })
+        matches!(reply.result, Some(orch_contract::ActionResult::WorkspacePath { path, .. })
         if path == "/work/orch-state/human/C00012")
     );
 }
@@ -499,6 +499,7 @@ fn violations_belong_to_card_edits_but_not_workspace_completion() {
             "hold_workspace_done",
             P::HoldWorkspaceDone {
                 card_id: CARD.into(),
+                note: None,
             },
         ),
     ] {

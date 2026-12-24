@@ -19,9 +19,10 @@ use crate::{
 };
 use orch_contract::{
     ActionKind, ActionResult, ActionSpec, ActivityVerb, AttemptMode, CardRow, CardState,
-    EngineState, Expect, FailureDiagnosis, HoldBrief, HoldKind, LeaseState, Locale, MessageKey,
-    Milestone, Outcome, PlainMessageRef, PremiseReport, ProofBundle, ProofFailedRef, RouteOption,
-    RunMode, Scalar, Snapshot, TextOrigin, TodoItem, TodoKind, Urgency, ids::Kind,
+    DisplayText, EngineState, Expect, FailureDiagnosis, HoldBrief, HoldKind, LeaseState, Locale,
+    MessageKey, MessageRef, Milestone, Outcome, PlainMessageRef, PremiseReport, ProofBundle,
+    ProofFailedRef, RouteOption, RunMode, Scalar, Snapshot, TextOrigin, TodoItem, TodoKind,
+    Urgency, ids::Kind,
 };
 use ratatui::{crossterm::event::KeyCode, style::Color, text::Line};
 use serde_json::{Value, json};
@@ -454,7 +455,13 @@ fn answers<'a>(v: &View, row: &TodoItem, d: &'a FailureDiagnosis) -> Vec<Answer<
             }
             ActionKind::HoldSkipCard => add(None, Some(P::HoldSkipCard { card_id })),
             ActionKind::HoldOpenWorkspace => add(None, Some(P::HoldOpenWorkspace { card_id })),
-            ActionKind::HoldWorkspaceDone => add(None, Some(P::HoldWorkspaceDone { card_id })),
+            ActionKind::HoldWorkspaceDone => add(
+                None,
+                Some(P::HoldWorkspaceDone {
+                    card_id,
+                    note: None,
+                }),
+            ),
             _ => {}
         }
     }
@@ -1272,9 +1279,37 @@ fn draw_hold(v: &View, row: &TodoItem, d: &FailureDiagnosis, out: &mut Lines) ->
             out.push(choice(l, key, &spec.label, false));
         }
     }
-    if let Some(ActionResult::WorkspacePath { path }) = v.result {
+    if let Some(ActionResult::WorkspacePath {
+        path,
+        put_back,
+        put_back_left_out,
+        moved_to,
+    }) = v.result
+    {
         let text = format!("{}: {}", T::Workspace.text(l), plain(path));
         out.push(Line::from(span(text, GEMINI)));
+        // What orch did to it before the person could look.
+        let mut told = |key, count: Option<i64>, path: Option<&String>| {
+            let line = MessageRef {
+                key,
+                args: (count.into_iter())
+                    .map(|n| ("count".to_owned(), Scalar::Int(n)))
+                    .collect(),
+                text_args: (path.into_iter())
+                    .map(|p| DisplayText::new(p.as_str(), TextOrigin::Engine))
+                    .map(|p| ("path".to_owned(), p))
+                    .collect(),
+            };
+            out.push(Line::from(span(notice(l, &line), TEXT)));
+        };
+        let named = put_back.as_ref().map_or(0, |files| files.len() as i64);
+        let count = named + put_back_left_out.unwrap_or(0).max(0);
+        if count > 0 {
+            told(MessageKey::HoldWorkspacePutBack, Some(count), None);
+        }
+        if moved_to.is_some() {
+            told(MessageKey::HoldWorkspaceMovedAside, None, moved_to.as_ref());
+        }
     }
     out.push(Line::default());
     let (first, second, third) = &d.summary;

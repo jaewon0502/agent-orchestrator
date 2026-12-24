@@ -60,7 +60,7 @@ pub(super) fn action_card(params: &P) -> Option<&str> {
         | P::HoldEditCard { card_id, .. }
         | P::HoldSkipCard { card_id }
         | P::HoldOpenWorkspace { card_id }
-        | P::HoldWorkspaceDone { card_id }
+        | P::HoldWorkspaceDone { card_id, .. }
         | P::HoldAskAi { card_id } => Some(card_id),
         _ => None,
     }
