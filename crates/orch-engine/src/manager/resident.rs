@@ -523,6 +523,9 @@ impl<'a, P: Pool> Resident<'a, P> {
                 undo_landing_retry_after = Some(now + UNDO_LANDING_RETRY_INTERVAL);
             }
         }
+        orch_store::write(&mut conn, |tx| {
+            super::worker_failure::retry_logins(tx, clock.now())
+        })?;
         let mut engine = Engine::for_phase(&mut conn, repo, &git, &[], None, clock);
         // No worker is left in these directories: keep them for inspection and sweep them
         // later, like a failed final snapshot's.
