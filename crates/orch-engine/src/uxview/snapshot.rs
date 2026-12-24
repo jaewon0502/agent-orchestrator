@@ -8,7 +8,7 @@ use orch_contract::{
     ArtifactForm, AttemptMode, BriefingScope, CONTRACT_VERSION, CardRow, CardState, CommanderState,
     CommanderView, Counters, DisplayText, EngineHealth, EngineState, GoalPhase, GoalRow, HoldBrief,
     HoldKind, LandingTarget, LeaseState, MessageRef, Milestone, OrchestrationView, PlaybookKind,
-    PremiseReport, RecoveryBanner, Snapshot, StopState, TextOrigin, VerifyShare,
+    PremiseReport, RecoveryBanner, RunMode, Snapshot, StopState, TextOrigin, VerifyShare,
 };
 use orch_store::read::{self, AttemptRow, LineageRow, StopRow};
 use orch_store::{Connection, StoreError, notices, v4, work};
@@ -94,6 +94,9 @@ pub fn snapshot(
     let lease_lost_recovery = pause_info.is_some_and(|p| p.lease_lost)
         && engine_health.state == EngineState::Paused
         && engine_health.paused_reason.as_deref() == Some("lease_lost");
+    // A new manager goes on by itself with what the last one left (§26.6 U34); a stop or a
+    // pause has its own rows.
+    let resumed = engine_health.state == EngineState::Running;
     let has_v4 = orch_store::user_version(conn)? >= 4;
     // Every card's head, not its spec: counts and the merged window need no more, and only
     // the cards shown are read whole below.
@@ -149,7 +152,7 @@ pub fn snapshot(
             metas.get(g.id.as_str()).copied(),
             verify_share_actual(goal_v4.tokens.get(g.id.as_str())),
             goal_v4.m1_proofs.get(&g.id).is_some_and(passing),
-            lease_lost_recovery,
+            lease_lost_recovery || (resumed && facts.restarted_goals.contains(&g.id)),
             counts.get(g.id.as_str()).copied().unwrap_or_default(),
             facts,
             snap_briefings.latest_goal_briefings.get(&g.id).cloned(),
@@ -248,6 +251,23 @@ pub fn snapshot(
     }
     let pending_skills = crate::skills::pending_summary(conn)?;
     let human_paused_since = pause_info.filter(|p| !p.lease_lost).map(|p| p.since);
+    let phase0 = if has_v4 {
+        match crate::phase0::session::list_active_sessions(conn, |goal_id| {
+            crate::phase0::blueprint::load_blueprint(conn, goal_id, None)
+                .ok()
+                .flatten()
+        }) {
+            Ok(sessions) => sessions
+                .into_iter()
+                .filter(|s| listed.contains(s.goal_id.as_str()))
+                .collect(),
+            Err(crate::phase0::session::SessionError::Store(e)) => return Err(e.into()),
+            Err(_) => Vec::new(),
+        }
+    } else {
+        Vec::new()
+    };
+    let phase0_rows = todo::phase0_rows(conn, &phase0, &goal_rows)?;
     let todo = todo::board(&Inputs {
         stops: &stops,
         paused_since: human_paused_since,
@@ -258,6 +278,9 @@ pub fn snapshot(
         unread_briefings: unread_goal_briefings,
         pending_landings,
         pending_skills,
+        phase0: phase0_rows,
+        failed_proofs: todo::failed_proofs(conn, &goal_rows)?,
+        previews: todo::m1_previews(conn, &goal_rows)?,
     });
     let count = |states: &[CardState]| {
         i64::try_from(shown.iter().filter(|c| states.contains(&c.state)).count())
@@ -271,7 +294,7 @@ pub fn snapshot(
         held: count(&[CardState::Held]),
         waiting_human: i64::try_from(todo.decide_now.len()).unwrap_or(i64::MAX),
     };
-    let recovery = if lease_lost_recovery {
+    let recovery = if lease_lost_recovery || resumed {
         let interrupted_goals: Vec<String> = goal_rows
             .iter()
             .filter(|g| g.interrupted)
@@ -292,27 +315,11 @@ pub fn snapshot(
             Some(RecoveryBanner {
                 goal_ids: interrupted_goals,
                 cards_left,
-                cause: "lease_lost".to_owned(),
+                cause: if resumed { "restart" } else { "lease_lost" }.to_owned(),
             })
         }
     } else {
         None
-    };
-    let phase0 = if has_v4 {
-        match crate::phase0::session::list_active_sessions(conn, |goal_id| {
-            crate::phase0::blueprint::load_blueprint(conn, goal_id, None)
-                .ok()
-                .flatten()
-        }) {
-            Ok(sessions) => sessions
-                .into_iter()
-                .filter(|s| listed.contains(s.goal_id.as_str()))
-                .collect(),
-            Err(crate::phase0::session::SessionError::Store(e)) => return Err(e.into()),
-            Err(_) => Vec::new(),
-        }
-    } else {
-        Vec::new()
     };
     let mut snap = Snapshot {
         contract_version: CONTRACT_VERSION.to_owned(),
@@ -334,7 +341,7 @@ pub fn snapshot(
         unread_briefings: super::briefing::unread_count(&snap_briefings.unread),
     };
     fit_wire_limit(&mut snap)?;
-    todo::stamp_board(&mut snap.todo, versions);
+    todo::stamp_board(conn, &mut snap.todo, versions)?;
     Ok(snap)
 }
 
@@ -448,13 +455,16 @@ fn pause_info(conn: &Connection, facts: &EngineFacts) -> Result<Option<PauseInfo
 }
 
 /// §27.3 `EngineHealth`: a full stop or a human queue pause reads as `"human"`, while a
-/// foreground lease loss (either in `kv` or `facts.lease == LeaseState::Lost`) reads as
+/// foreground lease loss (either in `kv` or `facts.lease == LeaseState::Lost`, which pauses
+/// nothing in unattended mode) reads as
 /// `"lease_lost"` (Mock rules D2, `recovery_lease_lost.json`).
 fn engine(facts: &EngineFacts, stops: &[StopRow], pause: Option<PauseInfo>) -> EngineHealth {
     let human = pause.is_some_and(|p| !p.lease_lost) || stops.iter().any(|s| s.scope == "all");
     let reason = if human {
         Some("human")
-    } else if pause.is_some_and(|p| p.lease_lost) || facts.lease == LeaseState::Lost {
+    } else if pause.is_some_and(|p| p.lease_lost)
+        || (facts.lease == LeaseState::Lost && facts.modes.run_mode == RunMode::Foreground)
+    {
         Some("lease_lost")
     } else {
         None
@@ -594,7 +604,7 @@ fn goal_row(
     meta: Option<&v4::GoalV4Meta>,
     actual_verify_share: Option<f64>,
     preview_ready: bool,
-    lease_lost_recovery: bool,
+    left_under_way: bool,
     cards: GoalCardCounts,
     facts: &EngineFacts,
     briefing_id: Option<String>,
@@ -615,7 +625,7 @@ fn goal_row(
         .and_then(|m| m.playbook.as_deref())
         .and_then(text_enum)
         .unwrap_or(PlaybookKind::Feature);
-    let interrupted = lease_lost_recovery
+    let interrupted = left_under_way
         && matches!(
             goal_phase,
             GoalPhase::Preparing | GoalPhase::Launching | GoalPhase::Running

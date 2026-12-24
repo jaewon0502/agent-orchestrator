@@ -5,11 +5,14 @@
 use std::path::Path;
 use std::sync::Arc;
 use std::thread::{Builder, JoinHandle};
+use std::time::Duration;
 
-use orch_adapter_codex::CodexAdapter;
+use orch_adapter_codex::{CodexAdapter, Failure as CodexFailure, LaunchSpec, Role};
+use orch_contract::LoginState;
 use orch_engine::gitops::check_attempt_id;
 use orch_engine::manager::claim::Claim;
 use orch_engine::manager::cli::{Adapter, CliWorker, Failure, Request, Response, Workspace};
+use orch_engine::manager::live::Output;
 use orch_engine::manager::ports::{Work, WorkResult, Worker, WorkerFailure};
 pub use orch_engine::manager::resident::Completion;
 use orch_engine::manager::resident::Pool;
@@ -23,6 +26,9 @@ use crate::codex::Codex;
 pub mod group;
 use WorkerFailure::{Drift, LoginRequired, Transient};
 use group::Group;
+
+/// How long one free login check of a managed home may take.
+const LOGIN_LIMIT: Duration = Duration::from_secs(10);
 
 /// A busy seat defers a claim. Missing implementations and invalid pins are
 /// errors. A factory never launches a process just to check capacity.
@@ -71,6 +77,12 @@ fn initialized(group: &Arc<Group>) -> impl Fn() + Send + 'static {
     move || group.mark_initialized()
 }
 
+/// Claude and agy turns pass on each line their checks took; Codex tells its limits at the end.
+fn output(group: &Arc<Group>) -> impl Fn(Output) + Send + 'static {
+    let group = Arc::clone(group);
+    move |output| group.outbox().put(output)
+}
+
 /// Registers a turn's leader for memory sampling until it is reaped.
 type Observer<G> = fn(&Path, &str, &str, &Path, u32) -> Option<G>;
 
@@ -104,13 +116,90 @@ pub fn claude_with<G: 'static>(
         Login::Claude,
         observe,
     )?
-    .map(|worker| Box::new(worker.with_group(entry(group), initialized(group))) as _))
+    .map(|worker| {
+        let worker = worker.with_group(entry(group), initialized(group));
+        Box::new(worker.with_output(output(group))) as _
+    }))
 }
 
 fn agy(paths: &StatePaths, card: &str, offering: &Offering, group: &Arc<Group>) -> BindingResult {
     let slots = google_seats(paths)?;
     let observe = orch_client::local::observe_agent;
     agy_with(paths, card, offering, group, slots, &account()?, observe)
+}
+
+fn google(slots: u8) -> Login {
+    Login::Google {
+        slots,
+        adapter: Google {
+            prepare: orch_adapter_agy::prepare_home,
+            finish: orch_adapter_agy::finish_home,
+            usage_ready: orch_adapter_agy::usage_ready,
+            usage_auth_error: orch_adapter_agy::usage_auth_error,
+            quota_headroom: orch_adapter_agy::quota_headroom,
+        },
+    }
+}
+
+/// Whether a managed agy home is logged in, by the check its turns start with (§23.1). It
+/// needs the pinned CLI and an applied route; without them only a missing home is certain.
+pub(crate) fn agy_login(paths: &StatePaths, offering: Option<&Offering>) -> LoginState {
+    if !paths.root.join("agy-homes/1").is_dir() {
+        return LoginState::Missing;
+    }
+    let check = || {
+        let worker = Subscription::bind(
+            paths,
+            "doctor",
+            offering.ok_or(Transient)?,
+            orch_adapter_agy::AgyAdapter,
+            &account()?,
+            google(google_seats(paths)?),
+            |_, _, _, _, _| None::<()>,
+        )?;
+        // Every home is in use by a turn: nothing is known of them now.
+        worker.ok_or(Transient)?.check_login()
+    };
+    match check() {
+        Ok(()) | Err(WorkerFailure::LimitReached) => LoginState::Ok,
+        Err(LoginRequired) => LoginState::Missing,
+        Err(_) => LoginState::Unknown,
+    }
+}
+
+/// As [`agy_login`] for the managed Codex homes: one that is logged in is enough.
+pub(crate) fn codex_login(paths: &StatePaths, offering: Option<&Offering>) -> LoginState {
+    let homes = runtime::codex_homes(paths).unwrap_or_default();
+    if homes.is_empty() {
+        return LoginState::Missing;
+    }
+    let (Some(offering), Ok(exe)) = (offering, pinned::resolve(paths, &CodexAdapter)) else {
+        return LoginState::Unknown;
+    };
+    let states: Vec<_> = homes
+        .iter()
+        .map(|home| {
+            LaunchSpec {
+                executable: &exe,
+                workdir: &paths.root.join("artifacts"),
+                login_home: home,
+                role: Role::ReadOnly,
+                model: &offering.model,
+                effort: offering.effort.as_deref().unwrap_or("medium"),
+            }
+            .check_login(LOGIN_LIMIT)
+        })
+        .collect();
+    if states.iter().any(Result::is_ok) {
+        LoginState::Ok
+    } else if states
+        .iter()
+        .all(|s| matches!(s, Err(CodexFailure::LoginRequired)))
+    {
+        LoginState::Missing
+    } else {
+        LoginState::Unknown
+    }
 }
 
 /// The agy factory once its seat count, account and observer are chosen
@@ -124,26 +213,19 @@ pub fn agy_with<G: 'static>(
     account: &Path,
     observe: Observer<G>,
 ) -> BindingResult {
-    let login = Login::Google {
-        slots,
-        adapter: Google {
-            prepare: orch_adapter_agy::prepare_home,
-            finish: orch_adapter_agy::finish_home,
-            usage_ready: orch_adapter_agy::usage_ready,
-            usage_auth_error: orch_adapter_agy::usage_auth_error,
-            quota_headroom: orch_adapter_agy::quota_headroom,
-        },
-    };
     Ok(Subscription::bind(
         paths,
         card,
         offering,
         orch_adapter_agy::AgyAdapter,
         account,
-        login,
+        google(slots),
         observe,
     )?
-    .map(|worker| Box::new(worker.with_group(entry(group), initialized(group))) as _))
+    .map(|worker| {
+        let worker = worker.with_group(entry(group), initialized(group));
+        Box::new(worker.with_output(output(group))) as _
+    }))
 }
 
 impl Bindings {
@@ -242,6 +324,10 @@ impl Adapter for Bound {
     fn invoke_verifier(&mut self, request: Request<'_>) -> Result<Response, Failure> {
         self.take(request.offering)?.invoke_verifier(request)
     }
+
+    fn invoke_plan(&mut self, request: Request<'_>, schema: &str) -> Result<Response, Failure> {
+        self.take(request.offering)?.invoke_plan(request, schema)
+    }
 }
 
 struct Active {
@@ -323,6 +409,10 @@ impl Pool for ManagedPool {
         self.running.initialized()
     }
 
+    fn heard(&mut self) -> Vec<(String, Output)> {
+        self.running.heard()
+    }
+
     fn cancel(&mut self, attempt_id: &str) {
         self.running.cancel(attempt_id);
     }
@@ -349,6 +439,8 @@ impl Pool for ManagedPool {
 pub struct InFlight {
     paths: StatePaths,
     active: Vec<Active>,
+    /// The last output of joined workers, for the next [`Self::heard`].
+    last: Vec<(String, Output)>,
 }
 
 impl InFlight {
@@ -357,6 +449,7 @@ impl InFlight {
         Self {
             paths: paths.clone(),
             active: Vec::new(),
+            last: Vec::new(),
         }
     }
 
@@ -480,6 +573,15 @@ impl InFlight {
             .collect()
     }
 
+    /// What the CLIs printed since the last call, in each attempt's order.
+    pub fn heard(&mut self) -> Vec<(String, Output)> {
+        let mut heard = std::mem::take(&mut self.last);
+        for active in &self.active {
+            heard.extend(told(active));
+        }
+        heard
+    }
+
     /// End this attempt's worker with the reference's stop sequence. The
     /// completion still arrives through [`Self::try_join`].
     pub fn cancel(&mut self, attempt_id: &str) {
@@ -495,6 +597,7 @@ impl InFlight {
             .iter()
             .position(|entry| entry.thread.is_finished())?;
         let active = self.active.swap_remove(done);
+        self.last.extend(told(&active));
         Some(Completion {
             card_id: active.card_id,
             attempt_id: active.attempt_id,
@@ -502,6 +605,12 @@ impl InFlight {
             result: active.thread.join().unwrap_or(WorkResult::Infra(Transient)),
         })
     }
+}
+
+fn told(active: &Active) -> impl Iterator<Item = (String, Output)> {
+    let id = active.attempt_id.clone();
+    let outputs = active.group.outbox().take().into_iter();
+    outputs.map(move |output| (id.clone(), output))
 }
 
 impl Drop for InFlight {

@@ -179,6 +179,11 @@ pub trait EventSource: Send {
     fn next(&mut self, wait: Duration) -> Option<UxEvent>;
     /// Renews the lease this subscription holds. `false` when it holds none, or lost it.
     fn renew_lease(&mut self) -> bool;
+    /// What to run the moment the peer is gone, while [`Self::next`] may still wait for a
+    /// whole poll: the lease of a closed screen is free from then on (DESIGN.md §22.3).
+    fn on_peer_gone(&self) -> Option<Box<dyn FnOnce() + Send>> {
+        None
+    }
 }
 
 /// What the manager answers with. The server has already checked the peer's level.
@@ -943,6 +948,7 @@ fn stream(
     // the writer answers them (it sends but does not read) is dropped rather than queued
     // without end, and the writer, with the event source behind it, never blocks on it.
     let (tx, rx) = mpsc::sync_channel::<FromPeer>(STREAM_BACKLOG);
+    let mut gone = source.on_peer_gone();
     let reader_thread = std::thread::Builder::new()
         .name("orch-human-lease".into())
         .spawn(move || {
@@ -978,6 +984,10 @@ fn stream(
                     Ok(None) | Err(ReadError::Io) => FromPeer::Closed,
                 };
                 let closed = matches!(msg, FromPeer::Closed);
+                // The writer notices only once its wait for the next event is over.
+                if closed && let Some(gone) = gone.take() {
+                    let _ = catch_unwind(AssertUnwindSafe(gone));
+                }
                 if !send(msg) || closed {
                     return;
                 }

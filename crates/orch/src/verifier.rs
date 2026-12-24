@@ -183,14 +183,14 @@ impl LiveJudge for Verifier {
 /// none, a Claude or agy init refused or never sent included; none when no
 /// leader entered. The group is the run's own, so an earlier run never
 /// counts. Reading it takes neither of the group's reports.
-fn spent(usage: Option<Usage>, group: &Group) -> Option<Usage> {
+pub(crate) fn spent(usage: Option<Usage>, group: &Group) -> Option<Usage> {
     usage.or_else(|| group.entered().then(Usage::default))
 }
 
 /// A review runs on the manager thread. Without this watch, `orch stop` would
 /// wait for the whole review instead of ending it (§11.2), as the reference's
 /// stop of side jobs does. The watch ends as soon as `run` returns or panics.
-fn while_watching<T>(
+pub(crate) fn while_watching<T>(
     stopped: Option<&(dyn Fn() -> bool + Sync)>,
     group: &Arc<Group>,
     run: impl FnOnce() -> T,
