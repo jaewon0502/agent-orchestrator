@@ -24,8 +24,8 @@ use crate::{
 };
 use orch_contract::{
     ActionKind, ActionParams as P, ActionRequest, ActionResponse, ActionResult, ActionStatus,
-    AnswerChoice, BlueprintRef, GoalPhase as Phase, Locale, Phase0Session, Receipt, Snapshot,
-    Violation,
+    AnswerChoice, BlueprintRef, GoalPhase as Phase, Locale, Phase0Session, Question, Receipt,
+    Snapshot, Violation,
     ids::{Kind, parse_id},
 };
 use ratatui::{
@@ -35,7 +35,7 @@ use ratatui::{
 use serde_json::Value;
 use std::{
     cell::{Cell, RefCell},
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     hash::{BuildHasher, RandomState},
     io,
     path::{Path, PathBuf},
@@ -63,6 +63,9 @@ enum Link {
     Opening(Receiver<Result<ForegroundWatch, LinkError>>),
     Waiting(Instant),
 }
+
+/// An answer to a question: the goal, the question and the number.
+type Numbered = (String, String, i64);
 
 /// Which text the input line collects. It is bound to the goal it was opened for.
 #[derive(Clone, PartialEq)]
@@ -224,6 +227,12 @@ pub struct Operate {
     scroll: Cell<u16>,
     /// Whether the last drawing had the selected row in it.
     row_shown: Cell<bool>,
+    /// The questions of each goal as they last came, without their recorded answers.
+    last_questions: HashMap<String, Vec<Question>>,
+    /// Answers whose number changed its meaning and that have not been on the screen since.
+    unseen: RefCell<HashSet<Numbered>>,
+    /// The answer that the next drawing brings into view.
+    wanted: Cell<Option<i64>>,
     cursor: Cell<Option<Position>>,
     /// Whether the content that a key would act on is on the screen now.
     painted: Cell<bool>,
@@ -364,6 +373,9 @@ impl Operate {
             picking: false,
             scroll: Cell::new(0),
             row_shown: Cell::new(true),
+            last_questions: HashMap::new(),
+            unseen: RefCell::default(),
+            wanted: Cell::new(None),
             cursor: Cell::new(None),
             painted: Cell::new(false),
             shown_since: now,
@@ -798,6 +810,11 @@ impl Operate {
             // The person has moved on from it.
             self.unsure = None;
         }
+        let chosen = self
+            .goal
+            .as_ref()
+            .and_then(|goal| self.last_questions.get(goal)?.get(self.row))
+            .map(|q| q.question_id.clone());
         self.frame = Some(frame);
         self.frame_at = now;
         if !self.opened_once {
@@ -840,6 +857,7 @@ impl Operate {
             self.keep_row();
             self.keep_draft();
         }
+        self.note_questions(chosen);
         if self.goal_page && after.is_none() && asks.is_none() {
             self.goal_page = false;
             self.tell(T::MovedOn);
@@ -1550,6 +1568,12 @@ impl Operate {
             (Phase::Questioning, Char('1'..='4' | 's')) if !self.row_shown.get() => {
                 self.show_row(now);
             }
+            (Phase::Questioning, Char(c @ '1'..='3'))
+                if self.unseen_answer(s, i64::from(c as u8 - b'0')) =>
+            {
+                self.show_row(now);
+                self.wanted.set(Some(i64::from(c as u8 - b'0')));
+            }
             (Phase::Questioning, Char('1'..='4' | 's')) => {
                 let Some(q) = s.questions.get(self.row) else {
                     return;
@@ -1666,6 +1690,42 @@ impl Operate {
             }
             _ => {}
         }
+    }
+
+    fn unseen_answer(&self, s: &Phase0Session, n: i64) -> bool {
+        s.questions.get(self.row).is_some_and(|q| {
+            let answer = (s.goal_id.clone(), q.question_id.clone(), n);
+            self.unseen.borrow().contains(&answer)
+        })
+    }
+
+    /// Note the answers whose number means something else than before. `chosen` is the question
+    /// that was selected. The first questions of a goal change nothing.
+    fn note_questions(&mut self, chosen: Option<String>) {
+        let Some(frame) = &self.frame else { return };
+        let mut now = HashMap::new();
+        let mut unseen = self.unseen.borrow_mut();
+        for s in sessions(&frame.snapshot).filter(|s| s.phase == Phase::Questioning) {
+            let new = subject(s).questions;
+            if let Some(old) = self
+                .last_questions
+                .get(&s.goal_id)
+                .filter(|old| **old != new)
+            {
+                let current = self.goal.as_ref() == Some(&s.goal_id);
+                for (i, q) in new.iter().enumerate() {
+                    let moved = current && i == self.row && chosen.as_ref() != Some(&q.question_id);
+                    if moved || !old.contains(q) {
+                        let id = |n| (s.goal_id.clone(), q.question_id.clone(), n);
+                        unseen.extend(q.options.iter().map(|o| id(o.n)));
+                    }
+                }
+            }
+            now.insert(s.goal_id.clone(), new);
+        }
+        unseen.retain(|(goal, ..)| now.contains_key(goal));
+        drop(unseen);
+        self.last_questions = now;
     }
 
     /// Bring the selected row back into view. The key that asked for it does nothing else.
