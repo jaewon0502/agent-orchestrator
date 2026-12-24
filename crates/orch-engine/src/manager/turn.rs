@@ -62,7 +62,11 @@ pub struct Google {
     pub usage_ready: fn(&str) -> bool,
     pub usage_auth_error: fn(&str) -> bool,
     pub quota_headroom: fn(&str, &str, Option<&str>) -> Option<bool>,
+    /// The windows of the model's quota group: name, used share and reset.
+    pub quota_windows: fn(&str, &str) -> Vec<Window>,
 }
+
+type Window = (String, f64, Option<f64>);
 
 /// Read the seat count exclusively from applied policy, never draft files.
 ///
@@ -254,7 +258,10 @@ impl<A: WorkerAdapter, G> Subscription<A, G> {
     /// `LoginRequired` when no seat is logged in; `LimitReached` is a login without quota.
     pub fn check_login(mut self) -> Result<()> {
         match self.google.as_mut() {
-            Some(reserved) => self.session.authenticate(reserved, PROBE_BUDGET),
+            Some(reserved) => self
+                .session
+                .authenticate(reserved, PROBE_BUDGET)
+                .map(|_| ()),
             None => Ok(()),
         }
     }
@@ -301,8 +308,13 @@ impl<A: WorkerAdapter, G> Subscription<A, G> {
         let started = Instant::now();
         let mut lease = self.google.take();
         if let Some(reserved) = &mut lease {
-            run.authenticate(reserved, req.timeout.min(PROBE_BUDGET))
+            let limits = run
+                .authenticate(reserved, req.timeout.min(PROBE_BUDGET))
                 .map_err(Failure::Infra)?;
+            if let Some(heard) = &self.output {
+                let harness = run.adapter.harness();
+                heard(super::live::Output::limits(harness, limits));
+            }
         }
         let google = lease.as_ref().map(|r| (r.provider, &r.seat));
         let temp = run.scratch().map_err(Failure::Infra)?;
@@ -654,17 +666,20 @@ impl<A: WorkerAdapter> Session<A> {
 
     // One budget across all candidate seats. A busy seat may still be
     // logged in, so never disable the route based on the other seats.
-    fn authenticate(&self, reserved: &mut Reservation, budget: Duration) -> Result<()> {
+    // Returns what the account has used.
+    fn authenticate(&self, reserved: &mut Reservation, budget: Duration) -> Result<Vec<Window>> {
         let started = Instant::now();
         let provider = reserved.provider;
         loop {
             let left = budget.checked_sub(started.elapsed()).ok_or(Transient)?;
             match self.probe(provider, &reserved.seat, USAGE, left) {
                 Ok(text) => {
-                    if (provider.quota_headroom)(&text, &self.offering.model, None) == Some(false) {
-                        return Err(WorkerFailure::LimitReached);
+                    let model = &self.offering.model;
+                    let windows = (provider.quota_windows)(&text, model);
+                    if (provider.quota_headroom)(&text, model, None) == Some(false) {
+                        return Err(super::live::used_up(&self.offering, &windows));
                     }
-                    return Ok(());
+                    return Ok(super::live::by_vendor(&self.offering, windows));
                 }
                 Err(LoginRequired) => (),
                 // A probe that printed past a cap says nothing about the account.

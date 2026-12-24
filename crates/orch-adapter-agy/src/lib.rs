@@ -17,7 +17,7 @@ use serde_json::json;
 pub use home::{finish_home, prepare_home};
 pub use orch_harness::{Launch, LaunchError};
 pub use output::usage_auth_error;
-pub use quota::{quota_headroom, usage_ready};
+pub use quota::{quota_headroom, quota_windows, usage_ready};
 
 const EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 

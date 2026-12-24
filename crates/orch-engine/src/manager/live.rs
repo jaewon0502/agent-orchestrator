@@ -13,6 +13,8 @@ use super::ports::{ModelWindow, WorkerFailure};
 use crate::activity::ActivityTracker;
 use crate::policy::control::ControlConfig;
 use crate::quota::AccountSpec;
+use crate::router::Offering;
+use crate::state::epoch_now;
 
 /// Bytes of lines [`Outbox`] keeps for a manager that is busy elsewhere (a check, a judge).
 const MAX_WAITING_BYTES: usize = 4 * 1024 * 1024;
@@ -77,11 +79,10 @@ impl Output {
 /// is no evidence of one and takes the default.
 const MAX_RESET_AHEAD_S: f64 = 32.0 * 24.0 * 3600.0;
 
-/// The reset a rate-limit event names, in whole epoch seconds.
-pub(super) fn reset_of(rate: &RateLimit, now: f64) -> Option<i64> {
+/// A reset a CLI names, in whole epoch seconds.
+pub(super) fn reset(at: Option<f64>, now: f64) -> Option<i64> {
     #[allow(clippy::cast_possible_truncation)]
-    rate.resets_at
-        .filter(|t| t.is_finite() && *t > 0.0 && *t <= now + MAX_RESET_AHEAD_S)
+    at.filter(|t| t.is_finite() && *t > 0.0 && *t <= now + MAX_RESET_AHEAD_S)
         .map(|t| t.ceil() as i64)
 }
 
@@ -97,13 +98,48 @@ pub(super) fn past_limit(output: &Output) -> Option<WorkerFailure> {
         }
         let window = rate.window.as_deref().unwrap_or_default();
         // The reset of the credits themselves is not the plan's.
-        let reset = reset_of(rate, output.at).filter(|_| window != "overage");
+        let reset = reset(rate.resets_at, output.at).filter(|_| window != "overage");
         Some(match (ModelWindow::new(window), reset) {
             (Some(window), reset) => WorkerFailure::ModelLimit(window, reset),
             (None, Some(reset)) => WorkerFailure::LimitUntil(reset),
             (None, None) => WorkerFailure::LimitReached,
         })
     })
+}
+
+/// The windows of the account of `o` by names that keep the quota groups of a shared plan
+/// apart: Google's has one for its own models and one for the other vendors' (§4.4).
+pub(super) fn by_vendor(
+    o: &Offering,
+    mut windows: Vec<(String, f64, Option<f64>)>,
+) -> Vec<(String, f64, Option<f64>)> {
+    if !o.limit_owner.starts_with(&format!("{}:", o.model_vendor)) {
+        for (window, ..) in &mut windows {
+            *window = format!("{window}_{}", o.model_vendor);
+        }
+    }
+    windows
+}
+
+/// The failure of a turn whose quota group has a window with nothing left. It switches off
+/// that group's models until the last such window resets.
+pub(super) fn used_up(o: &Offering, windows: &[(String, f64, Option<f64>)]) -> WorkerFailure {
+    let last = windows
+        .iter()
+        .filter(|(_, used, _)| *used >= 1.0)
+        .map(|(window, _, at)| (reset(*at, epoch_now()), window))
+        .max();
+    let Some((until, window)) = last else {
+        return WorkerFailure::LimitReached;
+    };
+    match (
+        ModelWindow::new(&format!("{window}_{}", o.model_vendor)),
+        until,
+    ) {
+        (Some(window), until) => WorkerFailure::ModelLimit(window, until),
+        (None, Some(until)) => WorkerFailure::LimitUntil(until),
+        (None, None) => WorkerFailure::LimitReached,
+    }
 }
 
 /// The outputs of one turn that the manager has not taken yet. Past its bounds the oldest
@@ -144,16 +180,20 @@ pub fn accounts(config: &ControlConfig) -> Vec<AccountSpec> {
         out.push(AccountSpec {
             account: o.limit_owner.clone(),
             vendor: vendor.to_owned(),
-            // agy says nothing about its account while it works.
-            unobserved_source: if vendor == "google" {
-                QuotaSource::None
-            } else {
-                QuotaSource::Passive
-            },
+            unobserved_source: source_of(vendor == "google"),
             concurrency_cap: None,
         });
     }
     out
+}
+
+/// agy says nothing about its account while it works: a free check before each turn does.
+fn source_of(agy: bool) -> QuotaSource {
+    if agy {
+        QuotaSource::Probe
+    } else {
+        QuotaSource::Passive
+    }
 }
 
 /// What the screens last heard of a card's worker.
@@ -223,7 +263,7 @@ impl Live {
                 used_frac: used.min(1.0),
                 resets_at: rate.resets_at.filter(|t| t.is_finite() && *t > 0.0),
                 observed_at: output.at,
-                source: QuotaSource::Passive,
+                source: source_of(event.harness == "agy"),
             };
             let key = (seen.account.clone(), seen.window.clone());
             let same = self.limits.get(&key).is_some_and(|last| {
@@ -339,6 +379,42 @@ mod tests {
         // Credits that are only switched on, and a full window without them.
         assert_eq!(past("seven_day", Some(0.9), Some(true), Some(false)), None);
         assert_eq!(past("seven_day", Some(1.0), Some(false), None), None);
+    }
+
+    #[test]
+    fn each_quota_group_of_a_shared_plan_has_its_own_windows() {
+        let o = |vendor: &str| Offering {
+            id: "agy.google_plan.a.none".into(),
+            harness: "agy".into(),
+            route: "google_plan".into(),
+            model_alias: "a".into(),
+            model: "a-1".into(),
+            effort: None,
+            model_vendor: vendor.into(),
+            limit_owner: "google:subscription".into(),
+        };
+        let names = |vendor| {
+            let windows = vec![("weekly".to_owned(), 0.4, None)];
+            by_vendor(&o(vendor), windows).remove(0).0
+        };
+        assert_eq!(names("google"), "weekly");
+        assert_eq!(names("anthropic"), "weekly_anthropic");
+
+        let soon = epoch_now().ceil() + 600.0;
+        let windows = [
+            ("five_hour".to_owned(), 1.0, Some(soon)),
+            ("weekly".to_owned(), 1.0, Some(soon + 60.0)),
+            ("other".to_owned(), 0.9, Some(soon + 90.0)),
+        ];
+        let window = ModelWindow::new("weekly_google").unwrap();
+        #[allow(clippy::cast_possible_truncation)]
+        let until = Some(soon as i64 + 60);
+        assert_eq!(
+            used_up(&o("google"), &windows),
+            WorkerFailure::ModelLimit(window, until)
+        );
+        assert!(window.covers(&o("google")) && !window.covers(&o("anthropic")));
+        assert_eq!(used_up(&o("google"), &[]), WorkerFailure::LimitReached);
     }
 
     #[test]

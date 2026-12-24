@@ -693,11 +693,14 @@ fn live_redaction_allows_example_tokens_and_blocks_registered_secrets() {
     }
 }
 
-#[test]
-fn agy_post_tool_timeout_with_sigint_login_prompt_reports_login_required() {
+/// How an agy worker that waits for a login after its tools ends, with the fixture's quota
+/// in `mode`, and the limits it told.
+fn agy_turn(mode: &str) -> (Option<Failure>, Vec<String>) {
     use orch_adapter_agy::{
-        AgyAdapter, finish_home, prepare_home, quota_headroom, usage_auth_error, usage_ready,
+        AgyAdapter, finish_home, prepare_home, quota_headroom, quota_windows, usage_auth_error,
+        usage_ready,
     };
+    use orch_engine::manager::live::Output;
     use orch_engine::manager::turn::{Google, Login, Subscription};
 
     crate::keep_deadlines();
@@ -708,8 +711,7 @@ fn agy_post_tool_timeout_with_sigint_login_prompt_reports_login_required() {
     let paths = StatePaths::new(private_dir(root.0.join("state")));
     let account = private_dir(paths.root.join("account"));
     private_dir(private_dir(paths.root.join("agy-homes")).join("1"));
-    fs::write(paths.root.join("fixture-mode"), "ready").unwrap();
-    install(&paths, "agy", "1.5.25", "");
+    install(&paths, "agy", "1.5.25");
     let workdir = private_dir(paths.root.join("work"));
     let offering = Offering {
         id: "agy.google_plan.default.high".into(),
@@ -721,6 +723,9 @@ fn agy_post_tool_timeout_with_sigint_login_prompt_reports_login_required() {
         model_vendor: "google".into(),
         limit_owner: "google:subscription".into(),
     };
+    fs::write(paths.root.join("fixture-mode"), mode).unwrap();
+    let heard: Arc<std::sync::Mutex<Vec<Output>>> = Arc::default();
+    let told = Arc::clone(&heard);
     let mut sub = Subscription::bind(
         &paths,
         "C1",
@@ -735,12 +740,14 @@ fn agy_post_tool_timeout_with_sigint_login_prompt_reports_login_required() {
                 usage_ready,
                 usage_auth_error,
                 quota_headroom,
+                quota_windows,
             },
         },
         observe,
     )
     .unwrap()
-    .unwrap();
+    .unwrap()
+    .with_output(move |output| told.lock().unwrap().push(output));
     let result = sub.invoke(Request {
         workdir: &workdir,
         offering: &offering,
@@ -750,5 +757,40 @@ fn agy_post_tool_timeout_with_sigint_login_prompt_reports_login_required() {
         // Time for a busy machine to start the CLI and see its tool call.
         timeout: std::time::Duration::from_secs(4),
     });
-    assert!(matches!(result, Err(Failure::Infra(LoginRequired))));
+    let limits: Vec<_> = heard
+        .lock()
+        .unwrap()
+        .iter()
+        .flat_map(|o| &o.events)
+        .map(|e| format!("{:?}", e.body))
+        .filter(|event| event.starts_with("RateLimit"))
+        .collect();
+    (result.err(), limits)
+}
+
+#[test]
+fn agy_post_tool_timeout_with_sigint_login_prompt_reports_login_required() {
+    let (result, limits) = agy_turn("ready");
+    assert!(matches!(result, Some(Failure::Infra(LoginRequired))));
+    assert!(limits.is_empty());
+}
+
+/// What the login check read of the account's limits is told, and a used-up window of the
+/// model's quota group stops the turn under its own name.
+#[test]
+fn agy_tells_its_limits_and_stops_at_a_used_up_window() {
+    use orch_engine::manager::ports::ModelWindow;
+
+    let (_, limits) = agy_turn("weekly-left");
+    assert!(
+        matches!(&limits[..], [told] if told.contains(r#"window: Some("weekly")"#)
+            && told.contains("utilization: Some(0.0)")),
+        "{limits:?}"
+    );
+    let (result, limits) = agy_turn("weekly-full");
+    let window = ModelWindow::new("weekly_google").unwrap();
+    assert!(
+        matches!(result, Some(Failure::Infra(WorkerFailure::ModelLimit(w, None))) if w == window)
+    );
+    assert!(limits.is_empty());
 }

@@ -80,12 +80,12 @@ impl ModelWindow {
         std::str::from_utf8(&self.name[..self.len]).unwrap_or_default()
     }
 
-    /// Whether the window names the model of `o`: a name of another model, or of none, says
-    /// nothing about how far the limit reaches.
+    /// Whether the window names the model of `o`, or its vendor: a name of another model, or
+    /// of none, says nothing about how far the limit reaches.
     #[must_use]
     pub fn covers(&self, o: &Offering) -> bool {
         let family = &self.as_str()[self.family..];
-        [&o.model, &o.model_alias]
+        [&o.model, &o.model_alias, &o.model_vendor]
             .iter()
             .any(|m| m.to_ascii_lowercase().contains(family))
     }

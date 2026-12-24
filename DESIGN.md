@@ -853,7 +853,7 @@ offering에는 `model_vendor`(모델 제작사, §8.4)와 `limit_owner`(돈을 �
 - **원장 단위:** 호출 하나가 한 행이다. 기록 항목은 작업, 시도, offering, 서빙 모델, 입력·출력·캐시 읽기·캐시 쓰기 토큰, 추정 달러, 구독 % 변화, 소요 시간이다.
 - **출처 (CLI별로 정확히):**
   - Claude: `result.modelUsage`(서브에이전트·대체 모델 포함)를 쓴다. `--resume` 결과는 누적값이라, 교체 방식(§10)으로 resume 자체를 피한다.
-  - Antigravity(v3): 결과의 토큰 사용량을 쓴다. 비용 필드가 없으므로 Google 구독은 토큰과 `agy usage` 남은 양으로 기록한다.
+  - Antigravity(v3): 결과의 토큰 사용량을 쓴다. 비용 필드가 없으므로 Google 구독은 토큰과 `agy usage` 남은 양으로 기록한다. (코드로 강제, 2026-12-24) agy 턴을 시작하기 전에 도는 `agy usage` 확인이 그 모델이 속한 그룹의 창마다 사용률과 리셋 시각을 한도 관측(`source = PROBE`)으로 남긴다. 구글이 아닌 회사 모델의 그룹은 창 이름 뒤에 회사를 붙여(`weekly_anthropic`) 따로 둔다. 다 쓴 창이 있으면 그 그룹의 모델만 창이 리셋될 때까지 쉰다.
   - Codex(선택): `--json`에 사용량·모델이 없으므로 rollout의 `token_count`를 쓴다.
   - OpenCode: `export`
   - Gemini CLI(API 키 경로, 선택): stats

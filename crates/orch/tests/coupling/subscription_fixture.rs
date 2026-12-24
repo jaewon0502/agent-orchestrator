@@ -21,6 +21,7 @@ extern "C" fn on_sigint_auth_wait(_: i32) {
 }
 
 fn probe(mode: &Path) -> io::Result<()> {
+    let mut window = "";
     let (label, fraction) = match fs::read_to_string(mode)?.as_str() {
         "empty" => {
             println!(
@@ -33,12 +34,16 @@ fn probe(mode: &Path) -> io::Result<()> {
             std::process::exit(3);
         }
         "exhausted" => ("test-model", 0),
+        named @ ("weekly-full" | "weekly-left") => {
+            window = r#""window":"weekly","reset_time":"2100-01-01T00:00:00Z","#;
+            ("test-model", i32::from(named == "weekly-left"))
+        }
         "mapped" => ("Classic Flash", 0),
         "ready" | "fallback" => ("test-model", 1),
         _ => panic!("unexpected fixture mode"),
     };
     let group = format!(
-        r#"{{"description":"Models within this group: {label}","buckets":[{{"remaining_fraction":{fraction}}}]}}"#
+        r#"{{"description":"Models within this group: {label}","buckets":[{{{window}"remaining_fraction":{fraction}}}]}}"#
     );
     println!(
         r#"{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups":[{group}]}}}}}}"#
