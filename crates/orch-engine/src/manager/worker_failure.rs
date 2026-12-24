@@ -23,7 +23,7 @@ fn disabled(tx: &Transaction<'_>, offering: &str) -> std::result::Result<bool, S
     )?)
 }
 
-const LOGIN_REQUIRED: &str = "worker login required";
+pub(super) const LOGIN_REQUIRED: &str = "worker login required";
 
 /// Try the routes again that had no login: a person logs in outside orch, and only a new
 /// start of the manager tells it so. A route that still has none is disabled again by its

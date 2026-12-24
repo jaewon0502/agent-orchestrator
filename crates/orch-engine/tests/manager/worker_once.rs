@@ -1337,12 +1337,15 @@ fn harness_drift_disables_same_harness_offerings_across_roles_while_login_stays_
     assert_eq!(login_events, vec![WRITER.to_owned()]);
 }
 
-/// What the settings screen sends for `offering_enable`, with its confirmation answered.
-fn enable_offering(conn: &mut Connection, offering: &str) -> orch_contract::ActionResponse {
-    use orch_contract::{ActionKind, ActionParams, ActionRequest, ActionStatus, Expect};
-    let request = |id: &str, action: ActionKind, params: ActionParams| ActionRequest {
+/// What a screen sends for an action, with its confirmation answered.
+fn act(
+    conn: &mut Connection,
+    params: orch_contract::ActionParams,
+) -> orch_contract::ActionResponse {
+    use orch_contract::{ActionParams, ActionRequest, ActionStatus, Expect};
+    let request = |id: &str, params: ActionParams| ActionRequest {
         request_id: id.into(),
-        action,
+        action: params.action(),
         item_id: None,
         target: None,
         params,
@@ -1356,24 +1359,23 @@ fn enable_offering(conn: &mut Connection, offering: &str) -> orch_contract::Acti
     let board = orch_engine::human::handler::Board::new();
     let now = epoch_now();
     let facts = orch_engine::uxview::EngineFacts::new("run-1", now);
-    let enable = request(
-        "r-enable",
-        ActionKind::OfferingEnable,
-        ActionParams::OfferingEnable {
-            offering_id: offering.into(),
-        },
-    );
-    let answer = board.answer(conn, &facts, &enable, 0, now).unwrap();
+    let answer = board
+        .answer(conn, &facts, &request("r-act", params), 0, now)
+        .unwrap();
     if answer.status != ActionStatus::NeedsConfirm {
         return answer;
     }
     let challenge_id = answer.challenge.clone().unwrap().challenge_id;
-    let confirm = request(
-        "r-confirm",
-        ActionKind::Confirm,
-        ActionParams::Confirm { challenge_id },
-    );
+    let confirm = request("r-confirm", ActionParams::Confirm { challenge_id });
     board.answer(conn, &facts, &confirm, 0, now).unwrap()
+}
+
+fn enable_offering(conn: &mut Connection, offering: &str) -> orch_contract::ActionResponse {
+    let offering_id = offering.into();
+    act(
+        conn,
+        orch_contract::ActionParams::OfferingEnable { offering_id },
+    )
 }
 
 fn disabled_reason(conn: &Connection, offering: &str) -> Option<String> {

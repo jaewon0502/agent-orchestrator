@@ -5286,7 +5286,112 @@ fn a_judging_card_without_a_verifier_it_can_use_says_why() {
             ),
         )
         .unwrap();
-    assert_eq!(reason(&f, CARD, until), "environment:no_route");
+    assert_eq!(reason(&f, CARD, until), "environment:no_cross_verifier");
+}
+
+#[test]
+fn one_model_builds_and_judges_only_the_goal_a_person_accepted_it_for() {
+    use orch_contract::{
+        ActionKind, ActionParams, ActionStatus, JudgeDiversity, LandingTarget, TodoKind,
+    };
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let mut f = registered_build();
+    // The critic is now the one model of every role.
+    apply_files_with_routes(&f.conn, "", "", 3, true);
+    f.conn
+        .execute(
+            "UPDATE offerings SET in_config = 0 WHERE harness = 'codex'",
+            [],
+        )
+        .unwrap();
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    let mut measure = available;
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+    let shown = |conn: &Connection| {
+        let facts = orch_engine::uxview::EngineFacts::new("R1", 1.0);
+        let mut versions = orch_engine::uxview::TodoVersions::new();
+        orch_engine::uxview::explained(conn, &facts, Fixed.now(), &mut versions).unwrap()
+    };
+    let error = |answer: orch_contract::ActionResponse| {
+        assert_eq!(answer.status, ActionStatus::Rejected);
+        answer.error.unwrap().message.key.as_str()
+    };
+    let accept = || ActionParams::GoalAcceptSingleJudge {
+        goal_id: "G1".into(),
+    };
+    let land = |target| ActionParams::LandingApply {
+        goal_id: "G1".into(),
+        target,
+        branch: None,
+    };
+
+    for _ in 0..3 {
+        resident.step(&mut judge).unwrap();
+    }
+    assert!(pool.starts.borrow().is_empty());
+    assert_eq!(
+        reason(&f, CARD, Fixed.now()),
+        "environment:no_cross_verifier"
+    );
+    let snap = shown(&f.conn);
+    let row = snap
+        .todo
+        .decide_now
+        .iter()
+        .find(|item| item.kind == TodoKind::NoCrossVerifier)
+        .unwrap();
+    assert_eq!(row.item_id, "no_cross_verifier:G1");
+    assert_eq!(
+        row.actions[0].action,
+        Some(ActionKind::GoalAcceptSingleJudge)
+    );
+
+    let answer = act(&mut f.conn, accept());
+    assert_eq!(answer.status, ActionStatus::Done, "{:?}", answer.error);
+    let snap = shown(&f.conn);
+    assert_eq!(snap.goals[0].single_judge.as_ref().unwrap().by, "human");
+    assert!(
+        !snap
+            .todo
+            .decide_now
+            .iter()
+            .any(|item| item.kind == TodoKind::NoCrossVerifier)
+    );
+    resident.step(&mut judge).unwrap();
+    assert_eq!(pool.starts.borrow().len(), 1);
+    f.conn
+        .execute("UPDATE goals SET phase = 'running'", [])
+        .unwrap();
+    assert_eq!(
+        shown(&f.conn).modes.judge_diversity,
+        JudgeDiversity::SingleModel
+    );
+
+    // Its work goes to a branch only, and nowhere with nobody there.
+    let main = act(&mut f.conn, land(LandingTarget::Main));
+    assert_eq!(error(main), "error.single_judge");
+    let branch = act(&mut f.conn, land(LandingTarget::Branch));
+    assert_eq!(error(branch), "error.conflict", "the goal is not finished");
+    apply_files_with_routes(&f.conn, "", "[run]\nmode = 'unattended'\n", 4, true);
+    let branch = act(&mut f.conn, land(LandingTarget::Branch));
+    assert_eq!(error(branch), "error.single_judge");
+}
+
+/// The person is asked only when no other model is left: nothing to accept is refused.
+#[test]
+fn a_single_judge_is_not_accepted_where_another_model_judges() {
+    use orch_contract::{ActionParams, ActionStatus};
+    let mut f = registered_build();
+    for goal_id in ["G1", "G9"] {
+        let goal_id = goal_id.into();
+        let answer = act(&mut f.conn, ActionParams::GoalAcceptSingleJudge { goal_id });
+        assert_eq!(answer.status, ActionStatus::Rejected);
+    }
+    assert!(orch_store::v4::single_judges(&f.conn).unwrap().is_empty());
 }
 
 /// A card that waits on an undone dependency says so while ready or queued, not only while it

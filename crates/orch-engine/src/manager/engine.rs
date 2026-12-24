@@ -113,7 +113,7 @@ pub struct Engine<'a> {
     pub(super) worktrees: Option<&'a std::path::Path>,
     pub(super) retry_at: BTreeMap<String, f64>,
     pub(super) stops: Vec<StopRow>,
-    unavailable: orch_store::routes::Unavailable,
+    pub(super) unavailable: orch_store::routes::Unavailable,
     pub(super) setup: super::setup::Setup,
     pub(super) recovered: bool,
     pub(super) git_failures: u32,

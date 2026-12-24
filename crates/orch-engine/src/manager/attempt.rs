@@ -19,6 +19,7 @@ use super::engine::{
     Engine, Error, LOCK, Result, event, key, last_success, state, test_ids, tree_paths,
 };
 use super::holds::{hold, strike};
+use super::judging::single::{self, Judged};
 use super::ports::{Check, CheckResult, Facts, Work, WorkResult, WorkerFailure};
 use super::rules;
 use super::snapshot::restart_seed;
@@ -225,19 +226,19 @@ impl Engine<'_> {
         if retry.not_before > self.now() {
             return Ok(None);
         }
-        let mut routes: Vec<_> =
-            self.offerings
-                .iter()
-                .filter(|o| {
-                    self.available(o)
-                        && !retry.blocked_vendors.contains(&o.model_vendor)
-                        && (card.spec.kind != CardKind::Build
-                            || self.verifiers.iter().any(|v| {
-                                self.available(v) && !router::same_model(&o.model, &v.model)
-                            }))
-                })
-                .cloned()
-                .collect();
+        let mut routes = Vec::new();
+        for o in self.offerings {
+            if self.available(o)
+                && !retry.blocked_vendors.contains(&o.model_vendor)
+                && (card.spec.kind != CardKind::Build
+                    || matches!(
+                        self.judge_of(&card.goal_id, o)?,
+                        Judged::Other | Judged::Same
+                    ))
+            {
+                routes.push(o.clone());
+            }
+        }
         if card.spec.kind == CardKind::Build
             && let Some(a) = &card.spec.acceptance
             && let Some(author) = last_success(self.conn, &a.card)?
@@ -261,6 +262,18 @@ impl Engine<'_> {
         }
         let ladder = router::effort_ladder(&routes, card.spec.size_planned);
         Ok(router::ladder_step(&ladder, lin.strikes as usize).cloned())
+    }
+
+    /// Who could judge what this route builds for the goal (§8.4).
+    fn judge_of(&self, goal: &str, o: &Offering) -> Result<Judged> {
+        Ok(single::judged(
+            self.conn,
+            goal,
+            &[(&o.model_vendor, &o.model)],
+            self.verifiers,
+            &self.stops,
+            &self.unavailable,
+        )?)
     }
 
     #[cfg(test)]

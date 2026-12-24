@@ -24,8 +24,10 @@ use crate::model::{Card, CardKind, HoldKind};
 use crate::policy::control;
 use crate::problem_codes::{JUDGE_DIFF_UNREAD, JUDGE_FIX_OUTSIDE_OWNS, JUDGE_PASS_WITH_HIGH};
 use crate::router::{self, Diversity};
+use single::Judged;
 
 mod fix;
+pub(super) mod single;
 
 /// judging.py: the second answer on one candidate that the same rule refuses holds the card.
 const JUDGE_RULE_ERRORS_HOLD: i64 = 2;
@@ -324,19 +326,6 @@ impl Engine<'_> {
         globs: &[String],
     ) -> Result<bool> {
         let prior = work::verdicts_by_patch_id(self.conn, &c.id, &t.patch_id, Some(&t.cid))?;
-        // A durable test PASS survives a lock timeout or a restart before the
-        // pin and card state were committed. Retry only the pin, never the judge.
-        if c.spec.kind == CardKind::Test
-            && let Some(pass) = prior.iter().rev().find(|r| {
-                r.attempt_id == a.id
-                    && r.head_sha == t.head
-                    && r.verdict == "PASS"
-                    && r.diversity != "same_model_fresh"
-            })
-        {
-            self.pin_pass(c, cards, a, t, &pass.id)?;
-            return Ok(true);
-        }
         // An alias can change its model or disappear while checks are running.
         // Only attempts predating the stored request need the live route (S22).
         let saved = read::kv_get(self.conn, &format!("attempt:{}:builder", a.id))?;
@@ -362,6 +351,28 @@ impl Engine<'_> {
         if !requested.is_empty() && !builds.contains(&(vendor, requested)) {
             builds.push((vendor, requested));
         }
+        // One model writes and judges only what the person accepted for this goal (§23.1).
+        let one = single::judged(
+            self.conn,
+            &c.goal_id,
+            &builds,
+            self.verifiers,
+            &self.stops,
+            &self.unavailable,
+        )? == Judged::Same;
+        // A durable test PASS survives a lock timeout or a restart before the
+        // pin and card state were committed. Retry only the pin, never the judge.
+        if c.spec.kind == CardKind::Test
+            && let Some(pass) = prior.iter().rev().find(|r| {
+                r.attempt_id == a.id
+                    && r.head_sha == t.head
+                    && r.verdict == "PASS"
+                    && (one || r.diversity != "same_model_fresh")
+            })
+        {
+            self.pin_pass(c, cards, a, t, &pass.id)?;
+            return Ok(true);
+        }
         let retry = work::get_card_retry(self.conn, &c.id)?.unwrap_or_default();
         let now = self.now();
         let mut available = Vec::new();
@@ -376,13 +387,15 @@ impl Engine<'_> {
             }
             // A same-model PASS excludes this candidate's verifier until the
             // alias points to a different vendor or model (DN-01, S23).
-            if let Some(row) = prior.iter().rev().find(|r| {
-                r.attempt_id == a.id
-                    && r.head_sha == t.head
-                    && r.verdict == "PASS"
-                    && r.diversity == "same_model_fresh"
-                    && r.verifier_offering == o.id
-            }) {
+            if !one
+                && let Some(row) = prior.iter().rev().find(|r| {
+                    r.attempt_id == a.id
+                        && r.head_sha == t.head
+                        && r.verdict == "PASS"
+                        && r.diversity == "same_model_fresh"
+                        && r.verifier_offering == o.id
+                })
+            {
                 let saved = read::kv_get(self.conn, &format!("verdict:{}:verifier", row.id))?;
                 if saved
                     .as_ref()
@@ -397,7 +410,8 @@ impl Engine<'_> {
         let Some((o, rank)) = router::select_verify(available, &builds) else {
             return Ok(false);
         };
-        if rank == Diversity::SameModelFresh || self.expected_verifier.is_some_and(|id| id != o.id)
+        if (rank == Diversity::SameModelFresh && !one)
+            || self.expected_verifier.is_some_and(|id| id != o.id)
         {
             return Ok(false);
         }
@@ -693,7 +707,8 @@ impl Engine<'_> {
             _ => None,
         };
         let raise = read::kv_get(self.conn, &key(c, "size_raised"))?.filter(|v| !v.is_null());
-        let queued = diversity != Diversity::SameModelFresh && c.spec.kind != CardKind::Test;
+        let counts = one || diversity != Diversity::SameModelFresh;
+        let queued = counts && c.spec.kind != CardKind::Test;
         let id = write(self.conn, |tx| {
             let id = work::insert_verdict(tx, &verdict, now)?;
             kv_set(
@@ -752,7 +767,8 @@ impl Engine<'_> {
                     work::enqueue_merge(tx, &c.repo_id, &c.id, Some(&t.patch_id), now)?;
                     state(tx, c, "queued", now)?;
                 }
-                // The tests are pinned below; a judge of the same model decides nothing.
+                // The tests are pinned below. A judge of the same model decides nothing here,
+                // or the person accepted it.
                 Next::Pass => {}
                 Next::Fix => {
                     saved("conditional pass")?;
@@ -777,10 +793,7 @@ impl Engine<'_> {
             }
             Ok(id)
         })?;
-        if v.value == VerdictValue::Pass
-            && c.spec.kind == CardKind::Test
-            && diversity != Diversity::SameModelFresh
-        {
+        if v.value == VerdictValue::Pass && c.spec.kind == CardKind::Test && counts {
             self.pin_pass(c, cards, a, t, &id)?;
         }
         Ok(true)

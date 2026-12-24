@@ -6,10 +6,10 @@ use std::fmt;
 
 use orch_contract::{
     ActivityLine, ActivityVerb, ArtifactForm, AttemptMode, BriefingScope, CONTRACT_VERSION,
-    CardRow, CardState, CommanderState, CommanderView, Counters, DisplayText, EngineHealth,
-    EngineState, GoalPhase, GoalRow, HoldBrief, HoldKind, LandingTarget, LeaseState, MessageRef,
-    Milestone, OrchestrationView, PlaybookKind, PremiseReport, RecoveryBanner, RunMode, Snapshot,
-    StopState, TextOrigin, VerifyShare,
+    CardRow, CardState, CommanderState, CommanderView, ConfirmInfo, Counters, DisplayText,
+    EngineHealth, EngineState, GoalPhase, GoalRow, HoldBrief, HoldKind, JudgeDiversity,
+    LandingTarget, LeaseState, MessageRef, Milestone, OrchestrationView, PlaybookKind,
+    PremiseReport, RecoveryBanner, RunMode, Snapshot, StopState, TextOrigin, VerifyShare,
 };
 use orch_store::read::{self, AttemptRow, LineageRow, StopRow};
 use orch_store::{Connection, StoreError, notices, v4, work};
@@ -22,7 +22,7 @@ use crate::control::PAUSE_KV_KEY;
 use crate::hold_actions::workspace_refusal;
 use crate::human::wire::MAX_MESSAGE_BYTES;
 use crate::manager::previews;
-use crate::manager::stall::{self, Stall};
+use crate::manager::stall::{self, Stall, Stalled};
 use crate::model::{GoalState, parse_kind};
 
 /// §27.1: a snapshot holds every unfinished card and the most recently merged ones.
@@ -89,6 +89,17 @@ pub fn snapshot(
     facts: &EngineFacts,
     now: f64,
     versions: &mut TodoVersions,
+) -> Result<Snapshot, SnapshotError> {
+    with_stalls(conn, facts, now, versions, &HashMap::new())
+}
+
+/// [`snapshot`], with the to-do rows of the cards that wait for a person's word in `stalls`.
+fn with_stalls(
+    conn: &Connection,
+    facts: &EngineFacts,
+    now: f64,
+    versions: &mut TodoVersions,
+    stalls: &HashMap<String, Stalled>,
 ) -> Result<Snapshot, SnapshotError> {
     let stops = read::active_stops(conn)?;
     let pause_info = pause_info(conn, facts)?;
@@ -171,6 +182,21 @@ pub fn snapshot(
     }
     if has_v4 {
         drop_undone_previews(conn, &mut goal_rows)?;
+    }
+    let mut accepted = v4::single_judges(conn)?;
+    for goal in &mut goal_rows {
+        goal.single_judge = accepted
+            .remove(&goal.goal_id)
+            .map(|(at, by)| ConfirmInfo { at, by });
+    }
+    let mut modes = facts.modes.clone();
+    // Another model may still be set up, and only not be there: the badge is about the judge
+    // the running goals get (§23.1).
+    if goal_rows
+        .iter()
+        .any(|g| g.phase == GoalPhase::Running && g.single_judge.is_some())
+    {
+        modes.judge_diversity = JudgeDiversity::SingleModel;
     }
     let goal_playbooks: HashMap<&str, PlaybookKind> = goal_rows
         .iter()
@@ -301,6 +327,17 @@ pub fn snapshot(
         Vec::new()
     };
     let phase0_rows = todo::phase0_rows(conn, &phase0, &goal_rows)?;
+    let mut single_judge: BTreeMap<&str, f64> = BTreeMap::new();
+    for card in &listed_cards {
+        if let Some(stalled) = stalls.get(&card.head.id)
+            && stalled.why == Stall::NoCrossVerifier
+        {
+            let since = single_judge
+                .entry(&card.head.goal_id)
+                .or_insert(stalled.since);
+            *since = since.min(stalled.since);
+        }
+    }
     let todo = todo::board(&Inputs {
         stops: &stops,
         paused_since: human_paused_since,
@@ -314,6 +351,7 @@ pub fn snapshot(
         phase0: phase0_rows,
         failed_proofs: todo::failed_proofs(conn, &goal_rows)?,
         previews: todo::m1_previews(conn, &goal_rows)?,
+        single_judge,
     });
     let count = |states: &[CardState]| {
         i64::try_from(shown.iter().filter(|c| states.contains(&c.state)).count())
@@ -359,7 +397,7 @@ pub fn snapshot(
         run_id: facts.run_id.clone(),
         seq: facts.seq,
         at: now,
-        modes: facts.modes.clone(),
+        modes,
         engine: engine_health,
         orchestration: orchestration(facts),
         counters,
@@ -778,8 +816,8 @@ pub fn explained(
     now: f64,
     versions: &mut TodoVersions,
 ) -> Result<Snapshot, SnapshotError> {
-    let mut snap = snapshot(conn, facts, now, versions)?;
     let stalls = stall::stalls(conn, now)?;
+    let mut snap = with_stalls(conn, facts, now, versions, &stalls)?;
     for card in &mut snap.cards {
         let Some(stalled) = stalls.get(&card.card_id) else {
             continue;

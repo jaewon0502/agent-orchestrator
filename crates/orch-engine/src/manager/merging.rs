@@ -30,6 +30,8 @@ use crate::sizing::effective_size;
 /// acting on its answer so an unreadable FAIL can never authorize a merge.
 struct Lookup<'a> {
     conn: &'a Connection,
+    /// Only a judge of another model counts (§8.4).
+    other_model: bool,
     error: Option<StoreError>,
 }
 
@@ -44,7 +46,7 @@ impl VerdictLookup for Lookup<'_> {
         }
     }
     fn pass(&mut self, card: &str, patch: &str, cid: Option<&str>) -> Option<PassSeen> {
-        match work::find_pass_by_patch_id(self.conn, card, patch, true, cid) {
+        match work::find_pass_by_patch_id(self.conn, card, patch, self.other_model, cid) {
             Ok(row) => row.map(|r| PassSeen {
                 verdict_id: r.id,
                 head_sha: r.head_sha,
@@ -252,6 +254,7 @@ impl Engine<'_> {
                 );
             }
         };
+        let other_model = !super::judging::single::accepted(self.conn, &c.goal_id)?;
         let passed = if c.spec.end_to_end {
             // Queued without a patch: its verdict is the one its tests were pinned on.
             work::latest_verdict_for_card(self.conn, &c.id)?
@@ -260,7 +263,7 @@ impl Engine<'_> {
             row.patch_id
                 .as_deref()
                 .filter(|p| !p.is_empty())
-                .map(|p| work::find_pass_by_patch_id(self.conn, &c.id, p, true, None))
+                .map(|p| work::find_pass_by_patch_id(self.conn, &c.id, p, other_model, None))
                 .transpose()?
                 .flatten()
         };
@@ -358,6 +361,7 @@ impl Engine<'_> {
         };
         let mut lookup = Lookup {
             conn: self.conn,
+            other_model,
             error: None,
         };
         let reuse = mergeq::reuse_decision(c, &cand, size, &mut lookup)

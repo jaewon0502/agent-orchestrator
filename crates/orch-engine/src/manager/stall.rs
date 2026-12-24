@@ -12,6 +12,7 @@ use orch_store::routes::Unavailable;
 use orch_store::{Connection, StoreError, work};
 
 use super::codec::{card_from_row, enum_text};
+use super::judging::single::{self, Judged};
 use super::{applied, backpressure, engine, rules};
 use crate::mergeq;
 use crate::model::{Card, CardKind, CardState, HoldKind, kind_str};
@@ -70,6 +71,9 @@ pub enum Stall {
     Behind(String),
     /// Every route it could use is off or out of quota.
     NoRoute,
+    /// No model but the one that builds is left to judge, and the person has not accepted
+    /// that for the goal (§8.4, §23.1).
+    NoCrossVerifier,
     /// Too many changes wait to be merged.
     MergeQueueFull,
     /// As many workers run as the person set (§7.4): it waits for one of them to end.
@@ -119,6 +123,7 @@ impl Stall {
             Self::LineageHeld => "order:lineage_held".into(),
             Self::Behind(id) => format!("order:behind {id}"),
             Self::NoRoute => "environment:no_route".into(),
+            Self::NoCrossVerifier => "environment:no_cross_verifier".into(),
             Self::MergeQueueFull => "order:merge_queue_full".into(),
             Self::WorkerLimit => "order:worker_limit".into(),
             Self::UndoChecks => "order:undo_checks".into(),
@@ -348,9 +353,14 @@ impl World<'_> {
         if !model.is_empty() {
             builds.push((vendor, model));
         }
+        let judged = self.judged(card, &builds, &config.verifiers)?;
+        if judged == Judged::Ask {
+            return Ok(Some(Stall::NoCrossVerifier));
+        }
         let independent = |verifiers: &[&router::Offering]| {
-            router::select_verify(verifiers.iter().copied(), &builds)
-                .is_some_and(|(_, rank)| rank != router::Diversity::SameModelFresh)
+            router::select_verify(verifiers.iter().copied(), &builds).is_some_and(|(_, rank)| {
+                judged == Judged::Same || rank != router::Diversity::SameModelFresh
+            })
         };
         let on: Vec<_> = config
             .verifiers
@@ -384,15 +394,19 @@ impl World<'_> {
     ) -> Result<Option<Stall>, StoreError> {
         if let Ok(config) = applied::routes(self.conn, kind_str(card.spec.kind)) {
             let build = card.spec.kind == CardKind::Build;
-            let routed = config.workers.iter().any(|o| {
-                self.available(o)
-                    && !retry.blocked_vendors.contains(&o.model_vendor)
-                    && (!build
-                        || config
-                            .verifiers
-                            .iter()
-                            .any(|v| self.available(v) && !router::same_model(&o.model, &v.model)))
-            });
+            let (mut routed, mut unjudged) = (false, false);
+            for o in &config.workers {
+                if !self.available(o) || retry.blocked_vendors.contains(&o.model_vendor) {
+                    continue;
+                }
+                let judged = if build {
+                    self.judged(card, &[(&o.model_vendor, &o.model)], &config.verifiers)?
+                } else {
+                    Judged::Other
+                };
+                routed |= matches!(judged, Judged::Other | Judged::Same);
+                unjudged |= judged == Judged::Ask;
+            }
             let pinned = if orch_store::user_version(self.conn)? >= 4 {
                 orch_store::v4::get_card_v4_fields(self.conn, &card.id)?
                     .and_then(|f| f.pinned_offering)
@@ -405,6 +419,9 @@ impl World<'_> {
                     .iter()
                     .any(|o| o.id == id && self.available(o))
             });
+            if !routed && unjudged {
+                return Ok(Some(Stall::NoCrossVerifier));
+            }
             if !routed || pin_gone {
                 return Ok(Some(Stall::NoRoute));
             }
@@ -431,6 +448,22 @@ impl World<'_> {
             Some(why) => Ok(Some(why)),
             None => self.noted(&card_block_key(&card.id)),
         }
+    }
+
+    fn judged(
+        &self,
+        card: &Card,
+        builds: &[(&str, &str)],
+        verifiers: &[router::Offering],
+    ) -> Result<Judged, StoreError> {
+        single::judged(
+            self.conn,
+            &card.goal_id,
+            builds,
+            verifiers,
+            &self.stops,
+            &self.unavailable,
+        )
     }
 
     fn skipped_dependency(&self, card: &str) -> Result<Option<String>, StoreError> {

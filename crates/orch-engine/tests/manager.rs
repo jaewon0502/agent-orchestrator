@@ -2203,6 +2203,46 @@ fn judgment_retries_a_same_model_pass_only_after_the_verifier_alias_changes() {
 }
 
 #[test]
+fn an_accepted_goal_is_judged_by_the_model_that_built_it_when_no_other_is_left() {
+    let mut f = restart_for_judgment(None);
+    let verifiers = [offering("one", "amber-2026"), offering("two", "cyan")];
+    let accept = |f: &mut Fixture| {
+        orch_store::write(&mut f.conn, |tx| {
+            orch_store::v4::accept_single_judge(tx, "G1", "human", Fixed.now())
+        })
+        .unwrap();
+    };
+    // Its limit is spent: the other model comes back by itself, so it is waited for.
+    orch_store::write(&mut f.conn, |tx| {
+        orch_store::routes::exhaust(tx, "two", 9_999.0, Fixed.now())
+    })
+    .unwrap();
+    accept(&mut f);
+    assert!(!f.engine().with_verifiers(&verifiers).tick().unwrap());
+    assert_eq!(f.state(CARD), "judging");
+
+    // A person switched it off: no judge is left but the builder's own model.
+    f.conn
+        .execute(
+            "INSERT INTO offerings(id,harness,route,model_alias,model,effort,model_vendor, \
+             limit_owner,disabled,updated_at) \
+             VALUES (?,'fake','local','cyan','cyan','high','two','two',1,1)",
+            [&verifiers[1].id],
+        )
+        .unwrap();
+    f.judge
+        .results
+        .push_back(Verdict::new(VerdictValue::Pass, Some("amber-2026".into())));
+    assert!(f.engine().with_verifiers(&verifiers).tick().unwrap());
+    let verdict = work::latest_verdict_for_card(&f.conn, CARD)
+        .unwrap()
+        .unwrap();
+    assert_eq!(verdict.verifier_offering, verifiers[0].id);
+    assert_eq!(verdict.diversity, "same_model_fresh");
+    assert_eq!(f.state(CARD), "merged");
+}
+
+#[test]
 fn judgment_of_a_legacy_attempt_uses_its_live_builder_route() {
     let mut f = restart_for_judgment(None);
     f.conn

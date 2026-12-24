@@ -119,6 +119,8 @@ pub(super) struct Inputs<'a> {
     pub phase0: Vec<Phase0Row>,
     pub failed_proofs: Vec<ProofBundle>,
     pub previews: Vec<(String, Preview)>,
+    /// The goals with a card that no other model can judge, and since when one waits.
+    pub single_judge: BTreeMap<&'a str, f64>,
 }
 
 /// The M1 previews of the running goals among `goals` (§25.5).
@@ -393,6 +395,9 @@ pub(super) fn board(inputs: &Inputs<'_>) -> TodoBoard {
     for bundle in &inputs.failed_proofs {
         add(proof_failed_row(bundle));
     }
+    for (goal_id, since) in &inputs.single_judge {
+        add(single_judge_row(goal_id, *since));
+    }
     let mut decide_now: Vec<TodoItem> = rows.into_values().collect();
     // §26.4: the higher level first, then the older.
     decide_now.sort_by(|a, b| {
@@ -644,6 +649,28 @@ fn skills_confirm_row(summary: PendingSkillsSummary) -> TodoItem {
         covers: None,
         repo_changes: None,
     }
+}
+
+/// No other model is left to judge this goal's cards (§8.4): the person may let the one that
+/// builds judge them too (§23.1).
+fn single_judge_row(goal_id: &str, since: f64) -> TodoItem {
+    let accept = ActionSpec {
+        key: "a".to_owned(),
+        ..action(
+            ActionKind::GoalAcceptSingleJudge,
+            MessageKey::ActionGoalAcceptSingleJudgeLabel,
+            ConfirmNeed::Enter,
+        )
+    };
+    row(
+        item_id(TodoKind::NoCrossVerifier, goal_id),
+        TodoKind::NoCrossVerifier,
+        Level::Warn,
+        TargetRef::new(Kind::Goal, goal_id).ok(),
+        message(MessageKey::TodoNoCrossVerifierTitle, &[], Vec::new()),
+        since,
+        vec![accept],
+    )
 }
 
 fn landing_pending_row(landing: &PendingLanding<'_>) -> TodoItem {

@@ -683,7 +683,7 @@ offering에는 `model_vendor`(모델 제작사, §8.4)와 `limit_owner`(돈을 �
 
 ### 8.4 판정자 선택
 
-다른 회사의 verify offering을 권장한다. 불가능하면 같은 회사의 다른 모델, 그것도 불가능하면 같은 모델 새 세션 순으로 내려간다. 단 같은 모델 새 세션의 판정은 병합 조건(다른 모델의 PASS, 결정 3)을 채우지 못한다. 다른 모델이 하나도 없으면 그 카드는 대기하고 알린다. 다양성은 모델부터 본다. 같은 모델이면 vendor 표기가 달라도 same_model_fresh이고, 같은 모델 별칭에 다른 vendor를 적은 설정은 반영 때 거절한다. build·test·chore offering마다 모델이 다른 verify offering이 없는 `routes.toml`도 반영 때 거절한다. 실행 중 그런 verify offering이 사람이 끄거나 harness drift 같은 이상으로 모두 꺼지면 그 build offering으로는 시작하지 않고 '교차 판정자 없음'을 '지금 할 일'에 띄운다(test·chore 카드는 돌고 판정만 기다린다). 한도 소진과 로그인 대기는 여기에 세지 않는다. 판정 기록에 `diversity: cross_vendor | same_vendor_diff_model | same_model_fresh`를 남긴다. standard 이상에서 cross_vendor가 아닌 판정은 대시보드에 표시한다.
+다른 회사의 verify offering을 권장한다. 불가능하면 같은 회사의 다른 모델, 그것도 불가능하면 같은 모델 새 세션 순으로 내려간다. 단 같은 모델 새 세션의 판정은 병합 조건(다른 모델의 PASS, 결정 3)을 채우지 못한다. 다른 모델이 하나도 없으면 그 카드는 대기하고 알린다. 사람이 그 목표를 모델 하나로 진행하기로 받아들였을 때만(§23.1, `goal_accept_single_judge`) 같은 모델 새 세션의 PASS로 병합하며, 그 목표는 사람이 있는 실행에서 브랜치까지만 착지한다. 다양성은 모델부터 본다. 같은 모델이면 vendor 표기가 달라도 same_model_fresh이고, 같은 모델 별칭에 다른 vendor를 적은 설정은 반영 때 거절한다. build·test·chore offering마다 모델이 다른 verify offering이 없는 `routes.toml`도 반영 때 거절한다. 다만 설정 전체에 모델이 하나뿐이면 받아들이고, 목표마다 사람에게 묻는다. 실행 중 그런 verify offering이 사람이 끄거나 harness drift 같은 이상으로 모두 꺼지면 그 build offering으로는 시작하지 않고 '교차 판정자 없음'을 '지금 할 일'에 띄운다(test·chore 카드는 돌고 판정만 기다린다). 한도 소진과 로그인 대기는 여기에 세지 않는다. 판정 기록에 `diversity: cross_vendor | same_vendor_diff_model | same_model_fresh`를 남긴다. standard 이상에서 cross_vendor가 아닌 판정은 대시보드에 표시한다.
 
 지금 구성의 기본 다른 회사 판정자는 Gemini 모델을 부르는 `agy`다(v3). Google 약관 문구는 이 사용을 허용하지만 아직 정해지지 않았다고 본다(§0, §15). Google 구독이 소진되면 쓴 만큼 돈이 드는 Gemini API 키 경로(P3부터, 키를 등록했을 때만)로, 그것도 없으면 같은 회사 다른 모델로 내려간다.
 
