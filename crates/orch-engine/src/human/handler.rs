@@ -45,7 +45,7 @@ use orch_contract::{
     LandingStateKind, LandingTarget, LeaseState, Locale, LoginState, MessageKey, MessageRef,
     Milestone, OrchestrationView, PersonalSkill, PlanPreview, PlaybookKind, PromoteStep,
     RoleRouteView, RouteOption, RunMode, Scalar, SettingChange, SettingsView, TargetRef,
-    TextOrigin, TodoKind, UxEvent, UxEventBody, Violation,
+    TextOrigin, TodoItem, TodoKind, UxEvent, UxEventBody, Violation,
 };
 use orch_store::Connection;
 use serde_json::{Map, Value};
@@ -850,6 +850,18 @@ impl Board {
     pub fn with_platform(mut self, platform: Arc<Platform>) -> Self {
         self.platform = Some(platform);
         self
+    }
+
+    /// The system's `LANG`, which `[ui] locale = "auto"` follows.
+    pub(crate) fn lang(&self) -> Option<&str> {
+        self.control.as_ref()?.lang.as_deref()
+    }
+
+    /// The rows that wait for a decision, as the screens were last shown them.
+    pub(crate) fn decide_now(&self) -> Vec<TodoItem> {
+        lock(&self.feed)
+            .as_ref()
+            .map_or_else(Vec::new, |feed| feed.snapshot().todo.decide_now.clone())
     }
 
     pub(crate) fn platform(&self) -> Option<&Arc<Platform>> {

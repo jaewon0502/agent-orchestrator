@@ -25,6 +25,7 @@ use super::{applied, pinned, runtime};
 use crate::router::Offering;
 use crate::state::StatePaths;
 use seat::Seat;
+pub(crate) use watch::RUNAWAY;
 pub use watch::Watch;
 
 type Result<T> = std::result::Result<T, WorkerFailure>;

@@ -4,13 +4,18 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::thread::JoinHandle;
 
 use orch_contract::{
-    DaemonBackend as _, MessageKey, MessageRef, PromoteStep, PromoteStepState, Scalar, StepStatus,
+    DaemonBackend as _, Locale, MessageKey, MessageRef, Notification, Notifier, PromoteStep,
+    PromoteStepState, Scalar, StepStatus,
 };
 
 use super::daemon::{Jobs, Services, job_env};
+use super::notify::{Desktop, Render, Webhook};
+use super::secrets::Secrets;
 use super::{Commands, setup_file};
+use crate::policy::schema::AlertsPolicy;
 use crate::state::StatePaths;
 
 /// The manager and the watchdog.
@@ -28,6 +33,8 @@ pub struct Platform {
     pub watchdog: Vec<String>,
     /// The environment the jobs' own is taken from.
     pub env: Vec<(String, String)>,
+    /// Gives the text of a message for a notice.
+    pub render: Arc<Render>,
 }
 
 impl Platform {
@@ -74,6 +81,58 @@ impl Platform {
         }
         setup_file::forget_steps(&self.paths)
             .map_err(|e| format!("cannot write setup.json: {}", e.kind()))
+    }
+
+    /// Send `told` through the channels the person turned on, on a thread of its own: a
+    /// webhook can take seconds.
+    #[must_use]
+    pub fn tell(
+        &self,
+        policy: &AlertsPolicy,
+        locale: Locale,
+        told: Vec<Notification>,
+    ) -> Option<JoinHandle<()>> {
+        let mut channels: Vec<Box<dyn Notifier + Send>> = Vec::new();
+        if policy.desktop {
+            channels.push(Box::new(Desktop {
+                services: self.services,
+                commands: Arc::clone(&self.commands),
+                render: Arc::clone(&self.render),
+                locale,
+            }));
+        }
+        if !policy.webhook_url_keychain_ref.is_empty() {
+            channels.push(Box::new(self.webhook(policy, locale)));
+        }
+        if told.is_empty() || channels.is_empty() {
+            return None;
+        }
+        Some(std::thread::spawn(move || {
+            for channel in &mut channels {
+                for n in &told {
+                    if !channel.send(n) {
+                        eprintln!("notice not sent: {}", channel.kind());
+                        break;
+                    }
+                }
+            }
+        }))
+    }
+
+    fn webhook(&self, policy: &AlertsPolicy, locale: Locale) -> Webhook {
+        Webhook {
+            commands: Arc::clone(&self.commands),
+            secrets: self.secrets(),
+            account: policy.webhook_url_keychain_ref.clone(),
+            render: Arc::clone(&self.render),
+            locale,
+        }
+    }
+
+    /// Where the person's keys are kept.
+    #[must_use]
+    pub fn secrets(&self) -> Secrets {
+        Secrets::new(&self.paths, Arc::clone(&self.commands))
     }
 
     /// Whether a person finished the promotion and has not gone back since.
@@ -184,6 +243,7 @@ pub(crate) mod tests {
             manager: words(&["/opt/orch", "__manager", "--resident-local", "R1", "/py"]),
             watchdog: words(&["/opt/orch", "__manager", "--watch"]),
             env: vec![("PATH".to_owned(), "/bin".to_owned())],
+            render: Arc::new(|m, _| m.key.as_str().to_owned()),
         }
     }
 

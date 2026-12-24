@@ -172,6 +172,9 @@ const UNDO_LANDING_RETRY_INTERVAL: f64 = 10.0;
 /// How soon a waiting manager sees that the checks of an accepted action have ended.
 const CHECKS_POLL: Duration = Duration::from_millis(50);
 
+/// Seconds between two looks for something to tell the person outside the screen.
+const TELL_EVERY: f64 = 5.0;
+
 /// Seconds a foreground manager without a screen or anything to do stays (§26.7).
 const UNWATCHED_END: f64 = 60.0;
 
@@ -226,6 +229,9 @@ pub struct Resident<'a, P> {
     source_guard: FolderGuard,
     /// The run mode the background jobs were last looked at in, and when to look again.
     jobs_seen: Option<(orch_contract::RunMode, f64)>,
+    /// When to look next for something to tell the person outside the screen.
+    tell_at: f64,
+    telling: Option<std::thread::JoinHandle<()>>,
     /// The human socket, once [`Resident::serve_humans`] bound it. Stopped before the lock
     /// goes.
     humans: Option<Humans>,
@@ -562,6 +568,8 @@ impl<'a, P: Pool> Resident<'a, P> {
             undo_landing_retry_after,
             source_guard,
             jobs_seen: None,
+            tell_at: 0.0,
+            telling: None,
             humans: None,
             pgids: BTreeMap::new(),
             groups: Groups::default(),
@@ -994,6 +1002,36 @@ impl<'a, P: Pool> Resident<'a, P> {
         })?)
     }
 
+    /// Tell the person what is new since the last look, through the channels turned on in
+    /// `[alerts]` (§11.3).
+    fn tell(&mut self) -> Result<()> {
+        use crate::platform::notify;
+        let now = self.clock.now();
+        let sending = self.telling.as_ref().is_some_and(|t| !t.is_finished());
+        if sending || now < self.tell_at {
+            return Ok(());
+        }
+        self.tell_at = now + TELL_EVERY;
+        let Some(humans) = &self.humans else {
+            return Ok(());
+        };
+        let board = humans.desk.board();
+        let (Some(platform), Some(policy)) = (
+            board.platform().map(Arc::clone),
+            crate::manager::apply::applied_policy(&self.conn),
+        ) else {
+            return Ok(());
+        };
+        if !notify::wanted(&policy.alerts) {
+            return Ok(notify::forget(&mut self.conn, now)?);
+        }
+        let rows = board.decide_now();
+        let locale = crate::uxview::locale_of(policy.ui.locale, board.lang());
+        let told = notify::due(&mut self.conn, &policy.alerts, &rows, now)?;
+        self.telling = platform.tell(&policy.alerts, locale, told);
+        Ok(())
+    }
+
     /// Whether a full stop leaves this manager running with nothing to do: the system would
     /// start an unattended one again at once.
     fn stays_stopped(&self) -> bool {
@@ -1112,6 +1150,8 @@ impl<'a, P: Pool> Resident<'a, P> {
             result = Ok(Step::Idle);
         }
         self.publish();
+        // A notice that cannot be made is no reason to stop the work.
+        let _ = self.tell();
         result
     }
 
@@ -3111,6 +3151,8 @@ pub(super) mod tests {
 
         assert_eq!(resident.step(&mut judge)?, Step::Progress);
         assert!(row(&db)?.is_some());
+        // Notices are off until the person turns them on.
+        assert!(resident.telling.is_none());
         // Looked at once an hour, not at every step.
         platform.run(PromoteStep::Daemon, true)?;
         platform.run(PromoteStep::Finish, true)?;

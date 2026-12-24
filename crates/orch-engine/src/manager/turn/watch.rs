@@ -124,6 +124,9 @@ fn error_key(raw: Option<&Value>, id: Option<&str>) -> Option<u64> {
     Some(hashed(&folded))
 }
 
+/// How the reason of a turn that made too many calls begins.
+pub(crate) const RUNAWAY: &str = "stopped as a runaway";
+
 /// Why a turn was ended. All but a stall before the first call are the task's own failure.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Hit {
@@ -151,7 +154,7 @@ impl Hit {
             Self::SameError { tool, times } => format!(
                 "stopped as a loop: the same error {times} times with no file change ({tool})"
             ),
-            Self::Calls { cap } => format!("stopped as a runaway: more than {cap} tool calls"),
+            Self::Calls { cap } => format!("{RUNAWAY}: more than {cap} tool calls"),
         }
     }
 }

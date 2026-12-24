@@ -3,8 +3,10 @@
 //! [`Commands`], so that a test records the call and starts nothing.
 
 pub mod daemon;
+pub mod notify;
 pub mod process;
 pub mod promote;
+pub mod secrets;
 pub mod setup_file;
 
 use std::io::{self, Read as _, Seek as _, Write as _};
@@ -34,6 +36,8 @@ pub trait Commands: Send + Sync {
 
     /// Start `argv` in a session of its own and do not wait for it. Whether it started.
     fn leave(&self, argv: &[&str]) -> bool;
+    /// Runs `argv` at this process's own terminal and waits as long as the person takes.
+    fn ask(&self, argv: &[&str]) -> bool;
 }
 
 /// The real tools.
@@ -51,6 +55,13 @@ impl Commands for System {
                 text: String::from_utf8_lossy(&bytes).into_owned(),
             })
             .unwrap_or_default()
+    }
+
+    fn ask(&self, argv: &[&str]) -> bool {
+        argv.split_first().is_some_and(|(program, args)| {
+            let status = Command::new(program).args(args).status();
+            status.is_ok_and(|s| s.success())
+        })
     }
 
     fn leave(&self, argv: &[&str]) -> bool {
@@ -193,6 +204,11 @@ pub(crate) mod tests {
         }
 
         fn leave(&self, argv: &[&str]) -> bool {
+            self.record(argv, "");
+            (self.answer)(argv).ok
+        }
+
+        fn ask(&self, argv: &[&str]) -> bool {
             self.record(argv, "");
             (self.answer)(argv).ok
         }

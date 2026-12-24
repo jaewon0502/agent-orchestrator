@@ -1,0 +1,572 @@
+//! Notices that reach the person outside the screen (DESIGN.md §11.3): a macOS or Linux
+//! desktop notification and a webhook, both off until the person turns them on.
+//!
+//! Each fact is told once. Where the event log was read to and which rows were told of are
+//! kept in the database before anything is sent, so a manager that ends in between says less
+//! rather than the same thing twice. A notice holds a message of the catalog with ids of the
+//! engine only: no card title, no worker text and no secret.
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+use std::time::Duration;
+
+use orch_contract::{
+    Level, Locale, MessageKey, MessageRef, Notification, Notifier, Scalar, SecretStore, TodoItem,
+    TodoKind,
+};
+use orch_store::{Connection, StoreError, read, write};
+use serde_json::{Value, json};
+
+use super::Commands;
+use super::daemon::Services;
+use super::secrets::Secrets;
+use crate::policy::schema::AlertsPolicy;
+
+/// Gives the text of a message in a language. The catalog belongs to the screen's crate.
+pub type Render = dyn Fn(&MessageRef, Locale) -> String + Send + Sync;
+
+const STATE: &str = "alerts:state";
+/// Events read in one look. The next one goes on after them.
+const EVENTS: u32 = 200;
+/// Notices sent in one look. The rest is on the screen.
+const AT_ONCE: usize = 5;
+const TOOL: Duration = Duration::from_secs(15);
+const HOUR: f64 = 3600.0;
+/// An hour's paid spending this many times the mean of the six before it is a spike (§11.3).
+const SPIKE: f64 = 3.0;
+/// Dollars in an hour under which no spending is called a spike.
+const SPIKE_FLOOR: f64 = 1.0;
+
+fn message(key: MessageKey, args: &[(&str, &str)]) -> MessageRef {
+    MessageRef {
+        key,
+        args: args
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), Scalar::Str((*v).to_owned())))
+            .collect(),
+        text_args: std::collections::BTreeMap::new(),
+    }
+}
+
+/// What the person is not told of yet: rows that now wait for a decision, then events, then a
+/// spending spike. The first look only remembers what is there.
+///
+/// # Errors
+/// A database failure.
+pub fn due(
+    conn: &mut Connection,
+    policy: &AlertsPolicy,
+    rows: &[TodoItem],
+    now: f64,
+) -> Result<Vec<Notification>, StoreError> {
+    let last = newest(conn)?;
+    let ids: BTreeSet<&str> = rows.iter().map(|r| r.item_id.as_str()).collect();
+    let old = read::kv_get(conn, STATE)?.filter(Value::is_object);
+    let mut told = Vec::new();
+    let mut read_to = last;
+    let mut spiked = old.as_ref().and_then(|s| s["spiked_at"].as_f64());
+    if let Some(old) = &old {
+        let known: BTreeSet<&str> = old["rows"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        told.extend(
+            rows.iter()
+                .filter(|r| !known.contains(r.item_id.as_str()))
+                .map(row_notice),
+        );
+        let since = old["event"].as_i64().unwrap_or(last);
+        if since < last {
+            let since = (since > 0).then(|| format!("E{since}"));
+            let events = read::list_events(conn, since.as_deref(), None, EVENTS)?;
+            for e in &events {
+                read_to = e.n;
+                told.extend(event_notice(conn, policy, e)?);
+            }
+        }
+        if spiked.is_none_or(|at| now - at >= HOUR) && spike(conn, now)? {
+            spiked = Some(now);
+            told.push(Notification {
+                title: message(MessageKey::NotifySpendSpike, &[]),
+                item_id: String::new(),
+                level: Level::Warn,
+            });
+        }
+    }
+    let next = json!({"event": read_to, "rows": ids, "spiked_at": spiked});
+    if old.as_ref() != Some(&next) {
+        write(conn, |tx| orch_store::write::kv_set(tx, STATE, &next, now))?;
+    }
+    told.sort_by_key(|n| match n.level {
+        Level::High => 0,
+        Level::Warn => 1,
+        _ => 2,
+    });
+    told.truncate(AT_ONCE);
+    Ok(told)
+}
+
+/// Forget what was told: once notices are on again, only what is new then is told.
+///
+/// # Errors
+/// A database failure.
+pub fn forget(conn: &mut Connection, now: f64) -> Result<(), StoreError> {
+    if read::kv_get(conn, STATE)?.is_none_or(|v| v.is_null()) {
+        return Ok(());
+    }
+    write(conn, |tx| {
+        orch_store::write::kv_set(tx, STATE, &Value::Null, now)
+    })
+}
+
+/// Whether the person turned any notice on.
+#[must_use]
+pub fn wanted(policy: &AlertsPolicy) -> bool {
+    policy.desktop || !policy.webhook_url_keychain_ref.is_empty()
+}
+
+fn newest(conn: &Connection) -> Result<i64, StoreError> {
+    Ok(conn.query_row("SELECT COALESCE(MAX(n), 0) FROM events", [], |r| r.get(0))?)
+}
+
+/// A row's own title when it holds engine values alone. One with a card's or a person's words
+/// is told by its id only.
+fn row_notice(row: &TodoItem) -> Notification {
+    let title = match (&row.target, row.kind) {
+        (Some(target), TodoKind::Unhold) => {
+            message(MessageKey::NotifyUnhold, &[("card", &target.id)])
+        }
+        _ if row.title.text_args.is_empty() => row.title.clone(),
+        _ => message(MessageKey::NotifyOpenOrch, &[("item_id", &row.item_id)]),
+    };
+    Notification {
+        title,
+        item_id: row.item_id.clone(),
+        level: row.level,
+    }
+}
+
+fn event_notice(
+    conn: &Connection,
+    policy: &AlertsPolicy,
+    e: &read::EventRow,
+) -> Result<Option<Notification>, StoreError> {
+    let subject = |key: &str| e.subject_ids[key].as_str().unwrap_or("");
+    // `SELECT (…)` gives one row, NULL when nothing is found.
+    let one = |sql: &str, id: &str| -> Result<Option<String>, StoreError> {
+        Ok(conn.query_row(&format!("SELECT ({sql})"), [id], |r| r.get(0))?)
+    };
+    let card = subject("card");
+    let (key, arg, level) = match e.kind.as_str() {
+        // The second event of a goal whose briefing failed says so in `briefing`.
+        "goal_state"
+            if policy.notify_on_goal_complete
+                && e.payload["state"] == "done"
+                && e.payload["briefing"].is_null() =>
+        {
+            (
+                MessageKey::NotifyGoalDone,
+                ("goal_id", subject("goal")),
+                Level::Info,
+            )
+        }
+        "merged" => {
+            let judged = one(
+                "SELECT diversity FROM verdicts WHERE card_id = ?1 AND verdict = 'PASS' \
+                 ORDER BY rowid DESC LIMIT 1",
+                card,
+            )?;
+            if judged.is_none_or(|d| d == "cross_vendor") {
+                return Ok(None);
+            }
+            (
+                MessageKey::NotifyLowDiversityMerge,
+                ("card_id", card),
+                Level::Info,
+            )
+        }
+        "offering_disabled"
+            if e.payload["reason"] == crate::manager::LOGIN_REQUIRED
+                && one(
+                    "SELECT harness FROM offerings WHERE id = ?1",
+                    subject("offering"),
+                )?
+                .as_deref()
+                    == Some("agy") =>
+        {
+            (
+                MessageKey::NotifyAgyLoginLost,
+                ("offering_id", subject("offering")),
+                Level::Warn,
+            )
+        }
+        "attempt_finished" if e.payload["outcome"] == "policy_block" => (
+            MessageKey::NotifyContentBlock,
+            ("card_id", card),
+            Level::Warn,
+        ),
+        "attempt_finished" => {
+            let why = one(
+                "SELECT reason FROM attempts WHERE id = ?1",
+                subject("attempt"),
+            )?;
+            if !why.is_some_and(|w| w.starts_with(crate::manager::turn::RUNAWAY)) {
+                return Ok(None);
+            }
+            return Ok(Some(Notification {
+                title: message(MessageKey::NotifyRunawayStop, &[]),
+                item_id: String::new(),
+                level: Level::Warn,
+            }));
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(Notification {
+        title: message(key, &[arg]),
+        item_id: String::new(),
+        level,
+    }))
+}
+
+/// Whether the last hour cost far more than the six before it, in money paid beyond a
+/// subscription.
+fn spike(conn: &Connection, now: f64) -> Result<bool, StoreError> {
+    let spent = |from: f64, to: f64| -> Result<f64, StoreError> {
+        Ok(conn.query_row(
+            "SELECT COALESCE(SUM(usd_est), 0.0) FROM ledger \
+             WHERE paid = 1 AND ts > ?1 AND ts <= ?2",
+            [from, to],
+            |r| r.get(0),
+        )?)
+    };
+    let hour = spent(now - HOUR, now)?;
+    Ok(hour >= SPIKE_FLOOR && hour > SPIKE * spent(now - 7.0 * HOUR, now - HOUR)? / 6.0)
+}
+
+/// The desktop's own notifications: `osascript` on macOS, `notify-send` on Linux.
+pub struct Desktop {
+    pub services: Services,
+    pub commands: Arc<dyn Commands>,
+    pub render: Arc<Render>,
+    pub locale: Locale,
+}
+
+/// A POST of the text to an address the person keeps in the secret store.
+pub struct Webhook {
+    pub commands: Arc<dyn Commands>,
+    pub secrets: Secrets,
+    /// The name the address is kept under.
+    pub account: String,
+    pub render: Arc<Render>,
+    pub locale: Locale,
+}
+
+/// The title and, for a row, where to find it. Control characters are taken out (§11.3).
+fn texts(n: &Notification, render: &Render, locale: Locale) -> [String; 2] {
+    let clean = |m: &MessageRef| -> String {
+        render(m, locale)
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect()
+    };
+    let body = if n.item_id.is_empty() || n.title.key == MessageKey::NotifyOpenOrch {
+        String::new()
+    } else {
+        clean(&message(
+            MessageKey::NotifyOpenOrch,
+            &[("item_id", &n.item_id)],
+        ))
+    };
+    [clean(&n.title), body]
+}
+
+impl Notifier for Desktop {
+    fn kind(&self) -> &str {
+        match self.services {
+            Services::Launchd => "macos",
+            Services::Systemd => "notify_send",
+        }
+    }
+
+    fn send(&mut self, n: &Notification) -> bool {
+        let [title, body] = texts(n, &*self.render, self.locale);
+        let argv: &[&str] = match self.services {
+            // The texts are arguments and never part of the script. The first argument is
+            // fixed, so no text is taken for an option.
+            Services::Launchd => &[
+                "/usr/bin/osascript",
+                "-e",
+                "on run argv",
+                "-e",
+                "display notification (item 3 of argv) with title (item 1 of argv) subtitle (item 2 of argv)",
+                "-e",
+                "end run",
+                "orch",
+                &title,
+                &body,
+            ],
+            Services::Systemd => &["notify-send", "--app-name=orch", "--", &title, &body],
+        };
+        self.commands.run(argv, "", TOOL).ok
+    }
+}
+
+impl Notifier for Webhook {
+    fn kind(&self) -> &str {
+        "webhook"
+    }
+
+    /// The address is a secret too: it goes to `curl` on its input and not as an argument that
+    /// other programs can read.
+    fn send(&mut self, n: &Notification) -> bool {
+        let Ok(address) = self.secrets.read(&self.account) else {
+            return false;
+        };
+        if !address.starts_with("https://") || address.chars().any(char::is_whitespace) {
+            return false;
+        }
+        let [title, body] = texts(n, &*self.render, self.locale);
+        let text = if body.is_empty() {
+            title
+        } else {
+            format!("{title}\n{body}")
+        };
+        let data = json!({"text": text, "item_id": n.item_id, "level": n.level}).to_string();
+        let quote = |s: &str| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""));
+        let config = format!(
+            "url = {}\nheader = \"Content-Type: application/json\"\ndata-raw = {}\n",
+            quote(&address),
+            quote(&data)
+        );
+        let argv = [
+            "/usr/bin/curl",
+            "--silent",
+            "--fail",
+            "--max-time",
+            "10",
+            "--proto",
+            "=https",
+            "--config",
+            "-",
+        ];
+        self.commands.run(&argv, &config, TOOL).ok
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::Ran;
+    use super::super::tests::{Recorded, ok};
+    use super::*;
+    use crate::state::StatePaths;
+    use orch_contract::SecretsBackend;
+
+    const NOW: f64 = 1_000_000.0;
+
+    fn db() -> Connection {
+        let mut conn = Connection::open_in_memory().unwrap();
+        orch_store::migrate(&mut conn).unwrap();
+        conn
+    }
+
+    fn emit(conn: &mut Connection, kind: &str, subject: (&str, &str), payload: Value) {
+        write(conn, |tx| {
+            crate::events::emit(
+                tx,
+                kind,
+                crate::events::Level::Info,
+                &std::collections::BTreeMap::from([(subject.0.to_owned(), subject.1.to_owned())]),
+                payload.as_object().unwrap(),
+                NOW,
+            )
+            .map_err(|_| StoreError::Invalid("event"))
+        })
+        .unwrap();
+    }
+
+    fn row(id: &str, title: MessageRef) -> TodoItem {
+        TodoItem {
+            item_id: id.to_owned(),
+            version: 1,
+            kind: TodoKind::ResumeAll,
+            urgency: orch_contract::Urgency::DecideNow,
+            level: Level::High,
+            target: None,
+            title,
+            detail: None,
+            created_at: NOW,
+            actions: Vec::new(),
+            premise_report: None,
+            one_way: Vec::new(),
+            package: None,
+            proof: None,
+            control_apply: None,
+            covers: None,
+            repo_changes: None,
+        }
+    }
+
+    fn keys(told: &[Notification]) -> Vec<MessageKey> {
+        told.iter().map(|n| n.title.key).collect()
+    }
+
+    #[test]
+    fn a_row_and_a_finished_goal_are_told_once() {
+        let mut conn = db();
+        let policy = AlertsPolicy::default();
+        emit(
+            &mut conn,
+            "goal_state",
+            ("goal", "G00001"),
+            json!({"state": "done"}),
+        );
+        let first = row("a:1", message(MessageKey::TodoResumeAllTitle, &[]));
+        // What was there before notices existed is not told of afterwards.
+        assert!(
+            due(&mut conn, &policy, std::slice::from_ref(&first), NOW)
+                .unwrap()
+                .is_empty()
+        );
+
+        let mut worded = message(MessageKey::TodoUnholdTitle, &[]);
+        worded.text_args.insert(
+            "title".to_owned(),
+            orch_contract::DisplayText {
+                text: "words of a worker".to_owned(),
+                origin: orch_contract::TextOrigin::Worker,
+                truncated: false,
+                tainted: false,
+            },
+        );
+        let rows = [first, row("b:2", worded)];
+        emit(
+            &mut conn,
+            "goal_state",
+            ("goal", "G00002"),
+            json!({"state": "active"}),
+        );
+        emit(
+            &mut conn,
+            "goal_state",
+            ("goal", "G00002"),
+            json!({"state": "done"}),
+        );
+        let told = due(&mut conn, &policy, &rows, NOW).unwrap();
+        assert_eq!(
+            keys(&told),
+            [MessageKey::NotifyOpenOrch, MessageKey::NotifyGoalDone]
+        );
+        assert_eq!(told[0].item_id, "b:2");
+        assert!(told.iter().all(|n| n.title.text_args.is_empty()));
+        assert!(due(&mut conn, &policy, &rows, NOW).unwrap().is_empty());
+
+        // A row that went and came back waits again.
+        due(&mut conn, &policy, &rows[..1], NOW).unwrap();
+        assert_eq!(due(&mut conn, &policy, &rows, NOW).unwrap().len(), 1);
+
+        let quiet = AlertsPolicy {
+            notify_on_goal_complete: false,
+            ..policy.clone()
+        };
+        emit(
+            &mut conn,
+            "goal_state",
+            ("goal", "G00003"),
+            json!({"state": "done"}),
+        );
+        assert!(due(&mut conn, &quiet, &rows, NOW).unwrap().is_empty());
+
+        // Turned off and on again: what came meanwhile stays on the screen alone.
+        forget(&mut conn, NOW).unwrap();
+        emit(
+            &mut conn,
+            "goal_state",
+            ("goal", "G00004"),
+            json!({"state": "done"}),
+        );
+        assert!(due(&mut conn, &policy, &[], NOW).unwrap().is_empty());
+    }
+
+    #[test]
+    fn paid_spending_far_over_the_last_hours_is_told_once_an_hour() {
+        let mut conn = db();
+        let policy = AlertsPolicy::default();
+        let spend = |conn: &Connection, ago: f64, usd: f64, paid: i64| {
+            conn.execute(
+                "INSERT INTO ledger (ts, offering_id, usd_est, paid) VALUES (?1, 'o', ?2, ?3)",
+                (NOW - ago, usd, paid),
+            )
+            .unwrap();
+        };
+        due(&mut conn, &policy, &[], NOW).unwrap();
+        spend(&conn, 2.0 * HOUR, 6.0, 1);
+        spend(&conn, 60.0, 2.9, 1);
+        // An estimate inside a subscription costs nobody money.
+        spend(&conn, 60.0, 500.0, 0);
+        assert!(due(&mut conn, &policy, &[], NOW).unwrap().is_empty());
+        spend(&conn, 60.0, 0.2, 1);
+        assert_eq!(
+            keys(&due(&mut conn, &policy, &[], NOW).unwrap()),
+            [MessageKey::NotifySpendSpike]
+        );
+        assert!(due(&mut conn, &policy, &[], NOW + 60.0).unwrap().is_empty());
+    }
+
+    fn render() -> Arc<Render> {
+        Arc::new(|m, _| format!("{} \"{:?}\"\u{7}", m.key.as_str(), m.args.values().next()))
+    }
+
+    #[test]
+    fn the_texts_are_arguments_and_the_address_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let address = "https://hooks.example/T0/private-part";
+        let tools = Arc::new(Recorded::new(move |argv| {
+            if argv.contains(&"find-generic-password") {
+                ok(address)
+            } else {
+                Ran {
+                    ok: true,
+                    ..Ran::default()
+                }
+            }
+        }));
+        let n = Notification {
+            title: message(MessageKey::NotifyUnhold, &[("card", "C00001")]),
+            item_id: "unhold:C00001".to_owned(),
+            level: Level::High,
+        };
+        let mut desktop = Desktop {
+            services: Services::Launchd,
+            commands: tools.clone(),
+            render: render(),
+            locale: Locale::En,
+        };
+        assert!(desktop.send(&n));
+        let mut hook = Webhook {
+            commands: tools.clone(),
+            secrets: Secrets::with_backend(
+                SecretsBackend::Keychain,
+                &StatePaths::new(dir.path()),
+                tools.clone(),
+            ),
+            account: "webhook".to_owned(),
+            render: render(),
+            locale: Locale::En,
+        };
+        assert!(hook.send(&n));
+        let calls = tools.calls.lock().unwrap();
+        let (argv, _) = &calls[0];
+        let script: Vec<&String> = argv.iter().skip(1).step_by(2).take(3).collect();
+        assert_eq!(script, ["-e", "-e", "-e"]);
+        assert!(argv[2..7].iter().all(|a| !a.contains("C00001")));
+        assert_eq!(argv[7], "orch");
+        assert!(argv[8].contains("C00001") && argv[9].contains("unhold:C00001"));
+        assert!(!argv.iter().any(|a| a.contains('\u{7}')));
+        let (argv, input) = calls.last().unwrap();
+        assert!(!argv.iter().any(|a| a.contains("private-part")));
+        assert!(input.contains(address) && input.contains("\\\"level\\\":\\\"high\\\""));
+        assert_eq!(input.lines().count(), 3, "{input}");
+    }
+}
