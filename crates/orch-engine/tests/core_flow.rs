@@ -6,6 +6,7 @@ use std::io::{self, Write};
 use std::process::{Command, Stdio};
 use std::{env, fs, path::Path};
 
+use orch_contract::VerdictValue;
 use orch_engine::{
     cards::parse_cards,
     gitops::{Canonical, CollectOpts, Git, GitOptions, Run},
@@ -191,10 +192,12 @@ impl Judge for Fake {
             .unwrap();
         let reply = invoke(dir.path(), "judge", &job.card.id);
         let (decision, model) = reply.split_once(' ').unwrap();
-        Verdict {
-            pass: decision == "PASS",
-            served_model: Some(model.into()),
-        }
+        let value = if decision == "PASS" {
+            VerdictValue::Pass
+        } else {
+            VerdictValue::Fail
+        };
+        Verdict::new(value, Some(model.into()))
     }
 }
 

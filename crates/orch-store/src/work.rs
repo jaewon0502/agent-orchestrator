@@ -1038,20 +1038,72 @@ pub fn record_judge_agy_429(
     outcome: &str,
     now: f64,
 ) -> Result<(), StoreError> {
+    let problem = JudgeProblem {
+        card_id,
+        attempt_id,
+        candidate_sha,
+        offering_id,
+        verdict_id: None,
+        code: JUDGE_AGY_429,
+        detail: outcome,
+    };
+    record_judge_problem(tx, &problem, now)
+}
+
+/// What a rule found in one judge run (§8.6), by its problem code.
+#[derive(Clone, Debug)]
+pub struct JudgeProblem<'a> {
+    pub card_id: &'a str,
+    pub attempt_id: &'a str,
+    /// The merge candidate it judged, or `None` for the attempt's own result.
+    pub candidate_sha: Option<&'a str>,
+    pub offering_id: &'a str,
+    pub verdict_id: Option<&'a str>,
+    pub code: &'a str,
+    pub detail: &'a str,
+}
+
+/// # Errors
+/// A database failure.
+pub fn record_judge_problem(
+    tx: &Transaction<'_>,
+    p: &JudgeProblem<'_>,
+    now: f64,
+) -> Result<(), StoreError> {
     tx.execute(
         "INSERT INTO judge_problems(card_id, attempt_id, candidate_sha, offering_id, \
-         code, detail, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+         verdict_id, code, detail, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         params![
-            card_id,
-            attempt_id,
-            candidate_sha,
-            offering_id,
-            JUDGE_AGY_429,
-            outcome,
+            p.card_id,
+            p.attempt_id,
+            p.candidate_sha,
+            p.offering_id,
+            p.verdict_id,
+            p.code,
+            p.detail,
             now
         ],
     )?;
     Ok(())
+}
+
+/// How often judges had the problem `code` with one candidate of an attempt.
+///
+/// # Errors
+/// A database failure.
+pub fn count_judge_problems(
+    conn: &rusqlite::Connection,
+    card_id: &str,
+    attempt_id: &str,
+    candidate_sha: Option<&str>,
+    code: &str,
+) -> Result<i64, StoreError> {
+    Ok(conn.query_row(
+        "SELECT count(*) FROM judge_problems \
+         WHERE card_id = ? AND attempt_id = ? AND candidate_sha IS ? AND code = ?",
+        params![card_id, attempt_id, candidate_sha, code],
+        |row| row.get(0),
+    )?)
 }
 
 // ---------------------------------------------------------------------------------- verdicts

@@ -263,6 +263,9 @@ fn available() -> Option<MacPoint> {
 enum Action {
     Write,
     Change(&'static str, &'static str, bool),
+    /// The one fix of a conditional pass: the file is there with the first content, the prompt
+    /// has the findings, and the worker leaves the second content.
+    Fix(&'static str, &'static str, &'static str),
     /// Block, after checking that the prompt holds every one of these.
     Told(&'static [&'static str]),
     Block,
@@ -306,6 +309,19 @@ impl Adapter for Fake<'_> {
             Action::Write => {
                 fs::write(req.workdir.join("notes.txt"), "draft\n").unwrap();
                 "done".to_owned()
+            }
+            Action::Fix(name, judged, content) => {
+                let file = req.workdir.join(name);
+                assert_eq!(fs::read_to_string(&file).unwrap(), judged);
+                for text in ["Fix only", "\"fix_list\": ["] {
+                    assert!(req.prompt.contains(text), "{text}: {}", req.prompt);
+                }
+                fs::write(file, content).unwrap();
+                json!({
+                    "status": "done",
+                    "claims": {"done":"fixed", "remaining":"", "caution":"", "ruled_out":[]},
+                })
+                .to_string()
             }
             Action::Change(name, content, blocked) => {
                 fs::write(req.workdir.join(name), content).unwrap();

@@ -4,6 +4,9 @@
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU8, Ordering};
 
+use orch_contract::VerdictValue;
+use orch_harness::event::Problem;
+
 use super::scope::Scope;
 use crate::{gitops::Canonical, model::Card, router::Offering};
 
@@ -71,12 +74,6 @@ pub enum WorkerFailure {
     PolicyBlock,
     Snapshot,
     SensitiveOutput,
-    /// A judge's pass that cannot be shown to cover the whole change: the
-    /// prompt left out a file the judge did not read in the snapshot, or one
-    /// it could not name (DN-26).
-    Unverified,
-    /// A judge's PASS that lists a high finding contradicts itself (DN-08).
-    PassWithHigh,
     /// Deterministic verifier failure (post-tool timeout, tool cap, runaway,
     /// R0 refusal, or missing structured verdict): exclude the verifier route
     /// for 15 minutes (`JUDGE_EXCLUDE_S`) instead of retrying every 60 seconds.
@@ -227,12 +224,42 @@ pub struct Review<'a> {
     pub diff: &'a [u8],
     /// The applied default rubric (control `rubrics/default.md`).
     pub rubric: &'a str,
+    /// The pinned acceptance tests of the card, which none of its workers may change.
+    pub acceptance_paths: &'a [String],
+    /// Set when the one fix of a conditional pass is judged on what it changed.
+    pub fix: Option<&'a FixDelta>,
+}
+
+/// What the judge of a fix is shown instead of the whole change (§8.5).
+#[derive(Debug, Clone, PartialEq)]
+pub struct FixDelta {
+    /// The numbered `fix_list` the fix's worker had. A judge wrote its texts.
+    pub list: Vec<serde_json::Value>,
+    /// From the judged candidate to the fixed one, the pinned tests left out.
+    pub diff: Vec<u8>,
+    /// The files that `diff` changes.
+    pub changed: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Verdict {
-    pub pass: bool,
+    /// `Error` when a rule refused the judge's answer, for a reason in `problems`.
+    pub value: VerdictValue,
+    /// What the rules found in the answer (§8.6), by `problem_codes::JUDGE_*`.
+    pub problems: Vec<Problem>,
     pub served_model: Option<String>,
+}
+
+impl Verdict {
+    /// An answer that no rule has anything against.
+    #[must_use]
+    pub fn new(value: VerdictValue, served_model: Option<String>) -> Self {
+        Self {
+            value,
+            problems: Vec::new(),
+            served_model,
+        }
+    }
 }
 
 pub trait Judge {

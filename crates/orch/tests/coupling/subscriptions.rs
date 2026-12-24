@@ -5,11 +5,12 @@ use super::codex::{Scratch, compile_fake, private_dir, repository};
 use super::ending;
 use WorkerFailure::{
     AgyQuotaLeft, Drift, LimitReached, LimitUntil, LoginRequired, SensitiveOutput, Transient,
-    Unverified, VerifierError,
+    VerifierError,
 };
 use orch::verifier::ManagedJudge;
 use orch::workers::group::Group;
 use orch::workers::{BindingResult, Bindings, Bound, agy_with, claude_with};
+use orch_contract::VerdictValue;
 use orch_engine::gitops::{CollectOpts, WIP_PREFIX};
 use orch_engine::manager::cli::{Adapter, CliWorker, Failure, Request, Response, Usage, Workspace};
 use orch_engine::manager::ports::{
@@ -384,6 +385,8 @@ fn exercise(harness: &str, version: &str, inside: &str, keychain: bool) {
         tree: &tree,
         diff: &diff,
         rubric: "Block a change that breaks the card.",
+        acceptance_paths: &[],
+        fix: None,
     };
     // Review as the manager does: ManagedJudge binds the offering and runs the
     // read-only turn under the stop watch.
@@ -427,10 +430,7 @@ fn exercise(harness: &str, version: &str, inside: &str, keychain: bool) {
     assert_eq!(
         review(""),
         Ok((
-            Verdict {
-                pass: true,
-                served_model: served_model.clone()
-            },
+            Verdict::new(VerdictValue::Pass, served_model.clone()),
             Default::default()
         ))
     );
@@ -449,19 +449,13 @@ fn exercise(harness: &str, version: &str, inside: &str, keychain: bool) {
     .with_groups(groups.clone());
     let (verdict, seen) =
         crate::watching_groups(&groups, || counted.try_judge(job(), "passed SLOW"));
-    assert!(verdict.is_ok_and(|v| v.pass));
+    assert!(verdict.is_ok_and(|v| v.value == VerdictValue::Pass));
     assert!(BOUND.take().is_some());
     assert_eq!(seen.len(), 1, "{seen:?}");
     assert!(seen.iter().all(|&g| g > 1), "{seen:?}");
     assert!(groups.current().is_empty());
     let (verdict, (findings, tests)) = review("FAIL_CASE").unwrap();
-    assert_eq!(
-        verdict,
-        Verdict {
-            pass: false,
-            served_model
-        }
-    );
+    assert_eq!(verdict, Verdict::new(VerdictValue::Fail, served_model));
     assert_eq!(findings[0]["path"], "notes.txt");
     assert_eq!(tests, ["assert False"]);
     assert_eq!(last.take(), (answered.clone(), true));
@@ -483,19 +477,22 @@ fn exercise(harness: &str, version: &str, inside: &str, keychain: bool) {
     fs::write(source.join("zbig.txt"), "big line\n".repeat(20_000)).unwrap();
     let cut = git.collect_tree(&source, &CollectOpts::default()).unwrap();
     let cut_diff = git.diff_text::<&str>(&start, &cut, &[]).unwrap();
-    assert_eq!(review_of("", &cut, &cut_diff), Err(Unverified));
+    let unread = |case: &str| {
+        let (verdict, _) = review_of(case, &cut, &cut_diff).unwrap();
+        assert_eq!(verdict.value, VerdictValue::Error, "{case}");
+        let codes: Vec<_> = verdict.problems.iter().map(|p| p.code.as_str()).collect();
+        assert_eq!(codes, ["judge_diff_unread"], "{case}");
+    };
+    unread("");
     // An empty call id names no call (judge.files_read, `if ev.id`).
-    assert_eq!(
-        review_of("CUT_READ_EMPTY_ID", &cut, &cut_diff),
-        Err(Unverified)
-    );
+    unread("CUT_READ_EMPTY_ID");
     let (verdict, _) = review_of("CUT_READ", &cut, &cut_diff).unwrap();
-    assert!(verdict.pass);
+    assert_eq!(verdict.value, VerdictValue::Pass);
     assert_eq!(last.take(), (answered.clone(), true));
     if !claude {
         // agy's first step, index 0, is an id like any other.
         let (verdict, _) = review_of("CUT_READ_STEP0", &cut, &cut_diff).unwrap();
-        assert!(verdict.pass);
+        assert_eq!(verdict.value, VerdictValue::Pass);
     }
     if claude {
         assert_eq!(review("WRONG_MODEL"), Err(Drift));

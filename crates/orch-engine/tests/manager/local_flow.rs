@@ -4,8 +4,12 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 use orch_engine::criteria::{DoneCriterion, Expect};
-use orch_engine::manager::ports::LiveJudge;
+use orch_engine::manager::ports::{FixDelta, LiveJudge};
 use orch_engine::manager::runtime::{Finish, check_local, finish_once, worker_with_environment};
+use orch_engine::problem_codes::{
+    JUDGE_DIFF_UNREAD, JUDGE_FIX_ON_FIXED_PATHS, JUDGE_FIX_OUTSIDE_OWNS, JUDGE_PASS_WITH_HIGH,
+};
+use orch_harness::event::Problem;
 use serde_json::Value;
 
 use super::*;
@@ -72,10 +76,12 @@ impl LiveJudge for ReviewScript {
         if job.card.spec.kind == CardKind::Build {
             assert!(!String::from_utf8_lossy(job.diff).contains("test_calc.py"));
         }
-        Ok(Verdict {
-            pass: self.verdict.ok_or(WorkerFailure::Transient)?,
-            served_model: Some("other-model".into()),
-        })
+        let value = if self.verdict.ok_or(WorkerFailure::Transient)? {
+            VerdictValue::Pass
+        } else {
+            VerdictValue::Fail
+        };
+        Ok(Verdict::new(value, Some("other-model".into())))
     }
 
     fn details(&self) -> (Vec<serde_json::Value>, Vec<String>) {
@@ -773,34 +779,184 @@ fn reused(f: &Registered) -> Vec<String> {
         .collect()
 }
 
-struct Unread(usize);
+/// A verifier that gives its answers in turn and keeps the diffs it was shown.
+#[derive(Default)]
+struct Answers {
+    next: std::collections::VecDeque<(VerdictValue, &'static [&'static str])>,
+    diffs: Vec<String>,
+    fixes: Vec<Option<FixDelta>>,
+}
 
-impl LiveJudge for Unread {
-    fn try_judge(&mut self, _: Review<'_>, _: &str) -> Result<Verdict, WorkerFailure> {
-        self.0 += 1;
-        Err(WorkerFailure::Unverified)
+impl Answers {
+    fn new(next: &[(VerdictValue, &'static [&'static str])]) -> Self {
+        Self {
+            next: next.iter().copied().collect(),
+            ..Self::default()
+        }
     }
 }
 
+fn note() -> Value {
+    serde_json::json!({"text":"name the writer","severity":"medium","path":"notes.txt:1"})
+}
+
+impl LiveJudge for Answers {
+    fn try_judge(&mut self, job: Review<'_>, _: &str) -> Result<Verdict, WorkerFailure> {
+        self.diffs
+            .push(String::from_utf8(job.diff.to_vec()).unwrap());
+        self.fixes.push(job.fix.cloned());
+        let (value, codes) = self.next.pop_front().expect("unexpected judgment");
+        Ok(Verdict {
+            problems: codes
+                .iter()
+                .map(|c| Problem::new(*c, "notes.txt"))
+                .collect(),
+            ..Verdict::new(value, Some("other-model".into()))
+        })
+    }
+
+    fn details(&self) -> (Vec<Value>, Vec<String>) {
+        (vec![note()], Vec::new())
+    }
+}
+
+const CONDITIONAL: (VerdictValue, &[&str]) = (VerdictValue::PassConditional, &[]);
+
+fn state(f: &Registered) -> String {
+    read::get_card(&f.conn, CARD).unwrap().unwrap().state
+}
+
 #[test]
-fn an_unverified_pass_holds_the_card_without_a_strike() {
+fn a_conditional_pass_gets_one_fix_that_is_judged_on_what_it_changed() {
     let Some(python) = pytest::python() else {
         return;
     };
     let f = Registered::new();
+    let mut judge = Answers::new(&[CONDITIONAL, (VerdictValue::Pass, &[])]);
     assert_eq!(f.dispatch().unwrap(), Turn::Checking);
-    let mut judge = Unread(0);
-    let _ = finish(&f, &python, CARD, &mut judge);
-    let card = read::get_card(&f.conn, CARD).unwrap().unwrap();
-    assert_eq!(card.state, "held");
-    assert_eq!(card.hold_kind.as_deref(), Some("infra"));
-    assert_eq!(judge.0, 1);
+    assert_eq!(finish(&f, &python, CARD, &mut judge).unwrap(), Turn::Retry);
+    let verdict = work::latest_verdict_for_card(&f.conn, CARD)
+        .unwrap()
+        .unwrap();
+    assert_eq!(verdict.verdict, "PASS_CONDITIONAL");
+    assert_eq!(verdict.findings, [note()]);
     assert!(work::open_strikes(&f.conn, "L1").unwrap().is_empty());
-    assert!(
-        work::latest_verdict_for_card(&f.conn, CARD)
-            .unwrap()
-            .is_none()
+
+    let fix = Action::Fix("notes.txt", "draft\n", "draft by Kim\n");
+    assert_eq!(f.run(WRITER, fix, &mut available).unwrap(), Turn::Checking);
+    assert_eq!(finish(&f, &python, CARD, &mut judge).unwrap(), Turn::Merged);
+    assert!(judge.fixes[0].is_none());
+    let delta = judge.fixes[1].as_ref().unwrap();
+    assert_eq!(delta.changed, ["notes.txt"]);
+    assert_eq!(delta.list.len(), 1);
+    assert_eq!(delta.list[0]["id"], 1);
+    assert_eq!(delta.list[0]["path"], "notes.txt:1");
+    let diff = std::str::from_utf8(&delta.diff).unwrap();
+    assert!(diff.contains("\n-draft\n+draft by Kim\n"), "{diff}");
+    // The verdict itself is about the whole change.
+    let verdict = work::latest_verdict_for_card(&f.conn, CARD)
+        .unwrap()
+        .unwrap();
+    assert!(!judge.diffs[1].contains("\n-draft\n"));
+    assert_eq!(
+        verdict.content_id.as_deref(),
+        Some(orch_engine::gitops::content_id(judge.diffs[1].as_bytes()).as_str())
     );
+    assert!(work::open_strikes(&f.conn, "L1").unwrap().is_empty());
+}
+
+#[test]
+fn a_fix_that_does_not_settle_the_findings_counts_once() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let settled = Action::Fix("notes.txt", "draft\n", "draft by Kim\n");
+    let nothing = Action::Fix("notes.txt", "draft\n", "draft\n");
+    let elsewhere = Action::Change("other.txt", "by Kim\n", false);
+    for (fix, turn, judged) in [
+        (settled, Turn::Checking, 2),
+        (nothing, Turn::Retry, 1),
+        (elsewhere, Turn::Checking, 1),
+    ] {
+        let f = Registered::new();
+        let mut judge = Answers::new(&[CONDITIONAL, CONDITIONAL]);
+        assert_eq!(f.dispatch().unwrap(), Turn::Checking);
+        assert_eq!(finish(&f, &python, CARD, &mut judge).unwrap(), Turn::Retry);
+        assert_eq!(f.run(WRITER, fix, &mut available).unwrap(), turn);
+        if turn == Turn::Checking {
+            assert_eq!(finish(&f, &python, CARD, &mut judge).unwrap(), Turn::Retry);
+        }
+        assert_eq!(judge.diffs.len(), judged);
+        assert_eq!(work::open_strikes(&f.conn, "L1").unwrap().len(), 1);
+        assert_eq!(state(&f), "ready");
+    }
+}
+
+#[test]
+fn a_conditional_pass_on_files_no_worker_may_change_holds_the_card() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let f = Registered::new();
+    let mut judge = Answers::new(&[(VerdictValue::PassConditional, &[JUDGE_FIX_ON_FIXED_PATHS])]);
+    assert_eq!(f.dispatch().unwrap(), Turn::Checking);
+    assert_eq!(finish(&f, &python, CARD, &mut judge).unwrap(), Turn::Held);
+    let hold = read::card_hold(&f.conn, CARD).unwrap().unwrap();
+    assert_eq!(hold.kind.as_deref(), Some("card_problem"));
+    assert_eq!(hold.facts.unwrap()["code"], JUDGE_FIX_ON_FIXED_PATHS);
+    assert!(work::open_strikes(&f.conn, "L1").unwrap().is_empty());
+}
+
+#[test]
+fn a_refused_answer_keeps_its_findings_and_the_second_one_holds_the_card() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    for (code, kind) in [
+        (&[JUDGE_DIFF_UNREAD], "infra"),
+        (&[JUDGE_PASS_WITH_HIGH], "infra"),
+        (&[JUDGE_FIX_OUTSIDE_OWNS], "card_problem"),
+    ] {
+        let mut f = Registered::new();
+        let base = one_file(&f.git, "notes.txt", b"one\ntwo\nthree\n");
+        f.git
+            .set_ref(MAIN, &f.git.commit_for_tree(&base, None).unwrap())
+            .unwrap();
+        let change = Action::Change("notes.txt", "one\ntwo\nTHREE\n", false);
+        assert_eq!(
+            f.run(WRITER, change, &mut available).unwrap(),
+            Turn::Checking
+        );
+        let mut judge = Answers::new(&[(VerdictValue::Error, code), (VerdictValue::Error, code)]);
+        let _ = finish(&f, &python, CARD, &mut judge);
+        assert_eq!(state(&f), "judging");
+        let verdict = work::latest_verdict_for_card(&f.conn, CARD)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (verdict.verdict.as_str(), verdict.findings),
+            ("ERROR", vec![note()])
+        );
+
+        // Another judge gets the change, not the one that just answered.
+        let _ = finish(&f, &python, CARD, &mut judge);
+        assert_eq!(judge.diffs.len(), 1);
+        let retry = work::get_card_retry(&f.conn, CARD).unwrap().unwrap();
+        assert!(retry.judge_excluded.contains_key(CRITIC));
+        orch_store::write(&mut f.conn, |tx| {
+            work::save_card_retry(tx, CARD, &work::CardRetry::default(), Fixed.now())
+        })
+        .unwrap();
+        let _ = finish(&f, &python, CARD, &mut judge);
+        let shown = judge.diffs[1].contains("\n two\n");
+        assert!(judge.diffs[0].contains("\n two\n"));
+        assert_eq!(shown, code[0] != JUDGE_DIFF_UNREAD, "{}", judge.diffs[1]);
+        assert_eq!(state(&f), "held");
+        let hold = read::card_hold(&f.conn, CARD).unwrap().unwrap();
+        assert_eq!(hold.kind.as_deref(), Some(kind));
+        assert_eq!(hold.facts.unwrap()["code"], code[0]);
+        assert!(work::open_strikes(&f.conn, "L1").unwrap().is_empty());
+    }
 }
 
 /// A snapshot without the default rubric is not one `orch policy apply` writes: the policy
@@ -832,45 +988,11 @@ fn a_snapshot_without_the_default_rubric_gives_no_routes() {
     let f = Registered::new();
     assert_eq!(f.dispatch().unwrap(), Turn::Checking);
     apply_files(&f.conn, "", 2, false);
-    let mut judge = Unread(0);
+    let mut judge = Answers::default();
     unavailable(finish(&f, &python, CARD, &mut judge));
-    assert_eq!(judge.0, 0);
+    assert!(judge.diffs.is_empty());
     assert_eq!(f.calls.get(), 1);
     assert_eq!(state(&f), "checking");
-    assert!(work::open_strikes(&f.conn, "L1").unwrap().is_empty());
-    assert!(
-        work::latest_verdict_for_card(&f.conn, CARD)
-            .unwrap()
-            .is_none()
-    );
-}
-
-struct Contradicted(usize);
-
-impl LiveJudge for Contradicted {
-    fn try_judge(&mut self, _: Review<'_>, _: &str) -> Result<Verdict, WorkerFailure> {
-        self.0 += 1;
-        Err(WorkerFailure::PassWithHigh)
-    }
-}
-
-#[test]
-fn a_pass_with_a_high_finding_is_judged_again_and_held_on_the_second() {
-    let Some(python) = pytest::python() else {
-        return;
-    };
-    let f = Registered::new();
-    assert_eq!(f.dispatch().unwrap(), Turn::Checking);
-    let mut judge = Contradicted(0);
-    let _ = finish(&f, &python, CARD, &mut judge);
-    let card = read::get_card(&f.conn, CARD).unwrap().unwrap();
-    assert_eq!(judge.0, 1);
-    assert_eq!(card.state, "judging");
-    let _ = finish(&f, &python, CARD, &mut judge);
-    let card = read::get_card(&f.conn, CARD).unwrap().unwrap();
-    assert_eq!(judge.0, 2);
-    assert_eq!(card.state, "held");
-    assert_eq!(card.hold_kind.as_deref(), Some("infra"));
     assert!(work::open_strikes(&f.conn, "L1").unwrap().is_empty());
     assert!(
         work::latest_verdict_for_card(&f.conn, CARD)

@@ -10,6 +10,7 @@ mod worker_once;
 
 use std::collections::VecDeque;
 
+use orch_contract::VerdictValue;
 use orch_engine::gitops::{Canonical, Git, GitOptions, Run};
 use orch_engine::manager::codec::{spec_sha256, spec_to_value};
 use orch_engine::manager::ports::{
@@ -474,10 +475,9 @@ fn worker_check_and_verdict_strikes_escalate_then_hold_the_lineage() {
     ]
     .into();
     f.checker.results = [CheckResult::Fail("red".into()), CheckResult::Pass].into();
-    f.judge.results.push_back(Verdict {
-        pass: false,
-        served_model: Some("cyan-1".into()),
-    });
+    f.judge
+        .results
+        .push_back(Verdict::new(VerdictValue::Fail, Some("cyan-1".into())));
     let cross_vendor = f.offerings[2].id.clone();
     let mut engine = f.engine();
     assert_eq!(run_to_hold(&mut engine).kind.as_deref(), Some("strikes"));
@@ -527,10 +527,9 @@ fn a_cross_vendor_route_serving_the_build_model_cannot_authorize_a_merge() {
     let mut f = Fixture::new(false);
     f.worker.results.push_back(f.success());
     f.checker.results.push_back(CheckResult::Pass);
-    f.judge.results.push_back(Verdict {
-        pass: true,
-        served_model: Some("amber-2026".into()),
-    });
+    f.judge
+        .results
+        .push_back(Verdict::new(VerdictValue::Pass, Some("amber-2026".into())));
     let cross_vendor = f.offerings[2].id.clone();
     let mut engine = f.engine();
     for _ in 0..5 {
@@ -592,10 +591,7 @@ fn a_new_policy_or_rebuilt_check_image_releases_a_card_problem() {
 }
 
 fn pass() -> Verdict {
-    Verdict {
-        pass: true,
-        served_model: Some("cyan-1".into()),
-    }
+    Verdict::new(VerdictValue::Pass, Some("cyan-1".into()))
 }
 
 #[test]
@@ -2096,10 +2092,9 @@ fn judgment_remembers_the_requested_builder_after_its_alias_changes() {
     );
 
     verifiers[0].model = "blue".into();
-    f.judge.results.push_back(Verdict {
-        pass: true,
-        served_model: None,
-    });
+    f.judge
+        .results
+        .push_back(Verdict::new(VerdictValue::Pass, None));
     assert!(f.engine().with_verifiers(&verifiers).tick().unwrap());
     let verdict = work::latest_verdict_for_card(&f.conn, CARD)
         .unwrap()
@@ -2117,10 +2112,9 @@ fn judgment_uses_both_builder_names_even_if_the_worker_route_disappeared() {
         offering("two", "amber"),
         offering("one", "blue"),
     ];
-    f.judge.results.push_back(Verdict {
-        pass: true,
-        served_model: None,
-    });
+    f.judge
+        .results
+        .push_back(Verdict::new(VerdictValue::Pass, None));
     assert!(f.engine().with_verifiers(&verifiers).tick().unwrap());
     let verdict = work::latest_verdict_for_card(&f.conn, CARD)
         .unwrap()
@@ -2135,10 +2129,9 @@ fn judgment_retries_a_same_model_pass_only_after_the_verifier_alias_changes() {
     for change_vendor in [false, true] {
         let mut f = restart_for_judgment(None);
         let mut verifiers = [offering("two", "cyan")];
-        f.judge.results.push_back(Verdict {
-            pass: true,
-            served_model: Some("amber".into()),
-        });
+        f.judge
+            .results
+            .push_back(Verdict::new(VerdictValue::Pass, Some("amber".into())));
         assert!(f.engine().with_verifiers(&verifiers).tick().unwrap());
         assert_eq!(f.state(CARD), "judging");
         f.conn = orch_store::open(f._dir.path().join("manager.db")).unwrap();
@@ -2150,10 +2143,9 @@ fn judgment_retries_a_same_model_pass_only_after_the_verifier_alias_changes() {
         } else {
             verifiers[0].model = "blue".into();
         }
-        f.judge.results.push_back(Verdict {
-            pass: true,
-            served_model: None,
-        });
+        f.judge
+            .results
+            .push_back(Verdict::new(VerdictValue::Pass, None));
         assert!(f.engine().with_verifiers(&verifiers).tick().unwrap());
         let verdict = work::get_verdict(&f.conn, "V2").unwrap().unwrap();
         assert_eq!(verdict.verifier_offering, verifiers[0].id);
@@ -2168,10 +2160,9 @@ fn judgment_of_a_legacy_attempt_uses_its_live_builder_route() {
         .execute("DELETE FROM kv WHERE key = 'attempt:A1:builder'", [])
         .unwrap();
     let verifiers = [offering("two", "amber"), offering("one", "blue")];
-    f.judge.results.push_back(Verdict {
-        pass: true,
-        served_model: None,
-    });
+    f.judge
+        .results
+        .push_back(Verdict::new(VerdictValue::Pass, None));
     assert!(f.engine().with_verifiers(&verifiers).tick().unwrap());
     let verdict = work::latest_verdict_for_card(&f.conn, CARD)
         .unwrap()
@@ -2473,10 +2464,9 @@ fn a_refused_fix_still_tells_the_next_worker_what_the_person_changed() {
     let fixed = one_file(&f.git, "notes.txt", b"by hand\n");
     let fix = hand_in(&mut f, &fixed, clock.now());
     f.checker.results = [CheckResult::Pass].into();
-    f.judge.results.push_back(Verdict {
-        pass: false,
-        served_model: None,
-    });
+    f.judge
+        .results
+        .push_back(Verdict::new(VerdictValue::Fail, None));
     f.worker.results = [WorkResult::Failed("x".into())].into();
     for _ in 0..3 {
         if f.worker.steps.len() == 3 {

@@ -56,8 +56,8 @@ use orch_contract::{
     FolderInfo, FolderKind, GoalPhase, LandingTarget, LimitSafety, Locale, LoginState, Milestone,
     PlanCard, PlanPreview, PlaybookKind, PrepareProgress, PrepareStep, ProofExpect, ProofKind,
     ProofPath, ProofStep, Question, QuestionOption, QuestionTopic, QuotaSource, RunMode, Scalar,
-    SettingKey, SmokeCliCheck, StepStatus, TargetRef, TextOrigin, TodoKind, VerificationSpec,
-    WorkZone,
+    SettingKey, SmokeCliCheck, StepStatus, TargetRef, TextOrigin, TodoKind, VerdictValue,
+    VerificationSpec, WorkZone,
 };
 use orch_engine::admission::MacPoint;
 use orch_engine::gitops::{Canonical, CollectOpts, Git, GitOptions, Run};
@@ -454,10 +454,7 @@ impl Judge for PassingJudge {
             "unexpected diff passed to judge: {diff_text}"
         );
         self.reviewed += 1;
-        Verdict {
-            pass: true,
-            served_model: Some("fake-judge-model".to_owned()),
-        }
+        Verdict::new(VerdictValue::Pass, Some("fake-judge-model".to_owned()))
     }
 }
 
@@ -1375,10 +1372,7 @@ impl Pool for RecordingPool {
 struct NoopJudge;
 impl LiveJudge for NoopJudge {
     fn try_judge(&mut self, _job: Review<'_>, _summary: &str) -> Result<Verdict, WorkerFailure> {
-        Ok(Verdict {
-            pass: true,
-            served_model: None,
-        })
+        Ok(Verdict::new(VerdictValue::Pass, None))
     }
 }
 

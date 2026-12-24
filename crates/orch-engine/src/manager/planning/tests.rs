@@ -6,7 +6,7 @@ use std::sync::Mutex;
 use orch_contract::ids::Kind;
 use orch_contract::{
     ActionKind, ActionParams, ActionRequest, ActionResponse, ActionResult, ActionStatus,
-    AnswerChoice, Expect, FolderInfo, Milestone, TargetRef, TodoKind, UxEventBody,
+    AnswerChoice, Expect, FolderInfo, Milestone, TargetRef, TodoKind, UxEventBody, VerdictValue,
 };
 
 use super::*;
@@ -1816,10 +1816,7 @@ impl crate::manager::ports::Worker for ToldWorker<'_> {
 impl crate::manager::ports::Judge for ToldJudge<'_> {
     fn judge(&mut self, job: Review<'_>) -> Verdict {
         self.0.borrow_mut().judge.push(job.goal_prompt.to_owned());
-        Verdict {
-            pass: true,
-            served_model: None,
-        }
+        Verdict::new(VerdictValue::Pass, None)
     }
 }
 
@@ -2075,10 +2072,7 @@ impl crate::manager::ports::LiveJudge for Summaries {
         check_summary: &str,
     ) -> std::result::Result<Verdict, crate::manager::ports::WorkerFailure> {
         self.0.push(check_summary.to_owned());
-        Ok(Verdict {
-            pass: true,
-            served_model: None,
-        })
+        Ok(Verdict::new(VerdictValue::Pass, None))
     }
 }
 

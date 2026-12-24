@@ -1053,6 +1053,29 @@ impl Canonical {
         tree_b: &str,
         exclude_globs: &[S],
     ) -> Result<Vec<u8>> {
+        self.patch(tree_a, tree_b, exclude_globs, "-U3")
+    }
+
+    /// [`Self::diff_text`] with the changed lines alone, for a reader with little room.
+    ///
+    /// # Errors
+    /// As [`Self::diff_text`].
+    pub fn bare_diff_text<S: AsRef<str>>(
+        &self,
+        tree_a: &str,
+        tree_b: &str,
+        exclude_globs: &[S],
+    ) -> Result<Vec<u8>> {
+        self.patch(tree_a, tree_b, exclude_globs, "-U0")
+    }
+
+    fn patch<S: AsRef<str>>(
+        &self,
+        tree_a: &str,
+        tree_b: &str,
+        exclude_globs: &[S],
+        context: &str,
+    ) -> Result<Vec<u8>> {
         let (a, b) = self.diff_pair(tree_a, tree_b, exclude_globs)?;
         let res = self.run(
             &[
@@ -1067,7 +1090,7 @@ impl Canonical {
                 "--no-color",
                 "--src-prefix=a/",
                 "--dst-prefix=b/",
-                "-U3",
+                context,
                 &a,
                 &b,
             ],

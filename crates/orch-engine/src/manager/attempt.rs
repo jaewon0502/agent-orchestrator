@@ -624,6 +624,11 @@ impl Engine<'_> {
             } else if !changed {
                 failed = Some(super::scope::no_change(facts));
             }
+            if let Some(tree) = tree.as_deref().filter(|_| failed.is_none())
+                && self.fix_changed_nothing(c, start, tree)?
+            {
+                failed = Some("the fix left the judged change as it was".into());
+            }
         }
         let now = self.now();
         let mark = EndMark {

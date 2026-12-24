@@ -1,14 +1,18 @@
 //! Keep a verdict tied to the exact diff, including when main moved and the
 //! queue sent a candidate back for a fresh judgment.
 
+use orch_contract::VerdictValue;
+use orch_harness::event::Problem;
 use orch_store::read::{self, AttemptRow};
-use orch_store::work::{self, NewVerdict};
+use orch_store::work::{self, JudgeProblem, NewVerdict};
 use orch_store::{write, write::kv_set};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use super::attempt::goal_inputs;
+use super::codec::enum_text;
 use super::engine::{Engine, Error, LOCK, Result, event, key, state};
-use super::holds::{reset_answered, strike};
+use super::holds::{hold, reset_answered, strike};
 use super::ports::{Review, WorkerFailure};
 use super::readiness::Place;
 use super::rules;
@@ -18,10 +22,31 @@ use crate::gitops::{EXEC_MODE, FILE_MODE, WIP_PREFIX, content_id};
 use crate::mergeq;
 use crate::model::{Card, CardKind, HoldKind};
 use crate::policy::control;
+use crate::problem_codes::{JUDGE_DIFF_UNREAD, JUDGE_FIX_OUTSIDE_OWNS, JUDGE_PASS_WITH_HIGH};
 use crate::router::{self, Diversity};
 
-/// judging.py: the second self-contradicting verdict on one candidate holds the card.
-const JUDGE_RULE_ERRORS_HOLD: u64 = 2;
+mod fix;
+
+/// judging.py: the second answer on one candidate that the same rule refuses holds the card.
+const JUDGE_RULE_ERRORS_HOLD: i64 = 2;
+/// How long a verifier that failed on a card is passed over for it.
+const JUDGE_EXCLUDE_S: f64 = 900.0;
+
+/// What a recorded verdict leads to.
+enum Next {
+    /// To the merge queue, or for a test card to its pin.
+    Pass,
+    /// Back for the one fix of a conditional pass, from the judged tree.
+    Fix,
+    Strike(&'static str),
+    /// The verdict decides nothing: another judge gets the change.
+    Again,
+    Hold {
+        kind: HoldKind,
+        why: String,
+        problem: Problem,
+    },
+}
 
 struct Target {
     head: String,
@@ -30,6 +55,8 @@ struct Target {
     patch_id: String,
     diff: Vec<u8>,
     cid: String,
+    /// The merge candidate, when it is judged and not the attempt's own result.
+    candidate: Option<String>,
 }
 
 fn identity(snapshot: &Value) -> Option<(&str, &str)> {
@@ -65,7 +92,7 @@ impl Engine<'_> {
             return Ok(false);
         }
         let target = self.target(card, att, &globs)?;
-        self.review(card, cards, att, &target)
+        self.review(card, cards, att, &target, &globs)
     }
 
     // Only a merge candidate may replace the original judgment target. A
@@ -151,7 +178,7 @@ impl Engine<'_> {
     }
 
     fn target(&self, c: &Card, a: &AttemptRow, globs: &[String]) -> Result<Target> {
-        let (from, tree, head, patch_id) =
+        let (from, tree, head, patch_id, merge) =
             if let Some(Value::Object(t)) = read::kv_get(self.conn, &key(c, "judge_target"))? {
                 let get = |k: &str| {
                     t.get(k)
@@ -164,6 +191,7 @@ impl Engine<'_> {
                     get("tree")?,
                     get("head")?,
                     get("patch_id")?,
+                    true,
                 )
             } else {
                 let tree = a
@@ -176,7 +204,7 @@ impl Engine<'_> {
                     .unwrap_or_else(|| tree.clone());
                 let (patch, _) =
                     mergeq::verdict_patch_id(self.git, &a.start_tree, &tree, globs, Some(LOCK))?;
-                (a.start_tree.clone(), tree, head, patch)
+                (a.start_tree.clone(), tree, head, patch, false)
             };
         if self.local.is_some() {
             for oid in [&from, &tree, &head] {
@@ -194,6 +222,7 @@ impl Engine<'_> {
         let diff = self.git.diff_text(&from, &tree, globs)?;
         let cid = content_id(&diff);
         Ok(Target {
+            candidate: merge.then(|| head.clone()),
             head,
             from,
             tree,
@@ -286,7 +315,14 @@ impl Engine<'_> {
         Ok(line)
     }
 
-    fn review(&mut self, c: &Card, cards: &[Card], a: &AttemptRow, t: &Target) -> Result<bool> {
+    fn review(
+        &mut self,
+        c: &Card,
+        cards: &[Card],
+        a: &AttemptRow,
+        t: &Target,
+        globs: &[String],
+    ) -> Result<bool> {
         let prior = work::verdicts_by_patch_id(self.conn, &c.id, &t.patch_id, Some(&t.cid))?;
         // A durable test PASS survives a lock timeout or a restart before the
         // pin and card state were committed. Retry only the pin, never the judge.
@@ -401,6 +437,24 @@ impl Engine<'_> {
             || "default".to_owned(),
             |text| control::rubric_version(control::DEFAULT_RUBRIC, text),
         );
+        // A judge that passed the change without the files cut from its prompt gets no third
+        // look: the second one is shown the changed lines alone, so that more of it fits.
+        let bare = work::count_judge_problems(
+            self.conn,
+            &c.id,
+            &a.id,
+            t.candidate.as_deref(),
+            JUDGE_DIFF_UNREAD,
+        )? > 0;
+        let bare_diff = bare
+            .then(|| fix::shown(self.git, &t.from, &t.tree, globs, true))
+            .transpose()?;
+        let fixed = self.conditional_fix(c, a)?;
+        let delta = match &fixed {
+            Some(mark) => self.fix_delta(mark, t, globs, bare)?,
+            None => None,
+        };
+        let (acceptance_paths, _) = goal_inputs(c, cards);
         let review = Review {
             git: self.git,
             card: c,
@@ -409,8 +463,10 @@ impl Engine<'_> {
             offering: o,
             from_tree: &t.from,
             tree: &t.tree,
-            diff: &t.diff,
+            diff: bare_diff.as_deref().unwrap_or(&t.diff),
             rubric: rubric.as_deref().unwrap_or_default(),
+            acceptance_paths: &acceptance_paths,
+            fix: delta.as_ref(),
         };
         let started = std::time::Instant::now();
         let before = crate::control::newest_event(self.conn)?;
@@ -482,10 +538,7 @@ impl Engine<'_> {
                     };
                     let mut payload = json!({"verdict":null,"outcome":outcome,"reason":reason});
                     if failure == WorkerFailure::AgyQuotaLeft {
-                        // Only a merge recheck has a candidate SHA. A worker's
-                        // own head is already identified by the attempt.
-                        let target = read::kv_get(tx, &key(c, "judge_target"))?;
-                        let candidate = target.as_ref().and_then(|v| v["head"].as_str());
+                        let candidate = t.candidate.as_deref();
                         work::record_judge_agy_429(
                             tx, &c.id, &a.id, candidate, &o.id, outcome, now,
                         )?;
@@ -494,7 +547,9 @@ impl Engine<'_> {
                     }
                     // A judge refusal is not a verdict. Exclude only this
                     // verifier for the card, leaving the tested tree intact.
-                    retry.judge_excluded.insert(o.id.clone(), now + 900.0);
+                    retry
+                        .judge_excluded
+                        .insert(o.id.clone(), now + JUDGE_EXCLUDE_S);
                     work::save_card_retry(tx, &c.id, &retry, now)?;
                     event(
                         tx,
@@ -506,59 +561,6 @@ impl Engine<'_> {
                     )
                 })?;
                 return Ok(false);
-            }
-            Err(WorkerFailure::PassWithHigh) => {
-                // judge.py DN-08: an uncounted error, judged again. The
-                // manager holds the card on the second for one candidate
-                // (judging.py JUDGE_RULE_ERRORS_HOLD).
-                let now = self.now();
-                let seen_key = key(c, "judge_pass_high");
-                let seen = read::kv_get(self.conn, &seen_key)?
-                    .filter(|v| v["head"].as_str() == Some(t.head.as_str()))
-                    .and_then(|v| v["count"].as_u64())
-                    .unwrap_or(0)
-                    + 1;
-                if seen >= JUDGE_RULE_ERRORS_HOLD {
-                    write(self.conn, |tx| {
-                        kv_set(tx, &key(c, "judge_target"), &Value::Null, now)?;
-                        kv_set(tx, &seen_key, &Value::Null, now)
-                    })?;
-                    self.hold(
-                        c,
-                        HoldKind::Infra,
-                        "the judge passed this change again while listing a high finding",
-                    )?;
-                    return Ok(true);
-                }
-                write(self.conn, |tx| {
-                    kv_set(tx, &seen_key, &json!({"head": t.head, "count": seen}), now)?;
-                    event(
-                        tx,
-                        "verdict",
-                        Level::Warn,
-                        &[("card", &c.id), ("attempt", &a.id), ("offering", &o.id)],
-                        json!({"verdict":null,"reason":"pass with a high finding"}),
-                        now,
-                    )
-                })?;
-                self.retry_at.insert(c.id.clone(), now + 60.0);
-                return Ok(false);
-            }
-            Err(WorkerFailure::Unverified) => {
-                // judge.py DN-26 makes this an uncounted ERROR and holds the
-                // card on a repeat. Here the change goes to a person at once,
-                // stricter than judge.py: a cut file the prompt could not name
-                // stays unverified on every run, and Codex reports no reads.
-                let now = self.now();
-                write(self.conn, |tx| {
-                    kv_set(tx, &key(c, "judge_target"), &Value::Null, now)
-                })?;
-                self.hold(
-                    c,
-                    HoldKind::Infra,
-                    "the judge passed a change cut from its prompt without showing it read the rest",
-                )?;
-                return Ok(true);
             }
             Err(failure) if self.pump.is_some() => {
                 let now = self.now();
@@ -579,7 +581,9 @@ impl Engine<'_> {
                             // A verifier can fail before launch or repeat a
                             // deterministic failure. Exclude its route for
                             // this review without disabling unrelated workers.
-                            retry.judge_excluded.insert(o.id.clone(), now + 900.0);
+                            retry
+                                .judge_excluded
+                                .insert(o.id.clone(), now + JUDGE_EXCLUDE_S);
                             work::save_card_retry(tx, &c.id, &retry, now)?;
                         }
                         _ => {}
@@ -625,6 +629,7 @@ impl Engine<'_> {
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect();
+        let value = enum_text(&v.value);
         let verdict = NewVerdict {
             card_id: &c.id,
             attempt_id: &a.id,
@@ -635,20 +640,59 @@ impl Engine<'_> {
             served_model: v.served_model.as_deref(),
             diversity: diversity.as_str(),
             rubric_version: &rubric_version,
-            verdict: if v.pass { "PASS" } else { "FAIL" },
+            verdict: &value,
             findings: &findings,
             repro_tests: &repro_tests,
             cost_usd: None,
             content_id: Some(&t.cid),
         };
-        // The next attempt learns why this change failed (§5, §10), as in the reference.
-        let feedback = if v.pass {
-            None
-        } else {
-            let mut h = self.handoff(c, a, "verifier_fail")?;
-            h.verdict("FAIL", &findings, &repro_tests);
-            Some(h)
+        let next = match v.value {
+            VerdictValue::Pass => Next::Pass,
+            VerdictValue::Fail => Next::Strike("verifier failed the change"),
+            VerdictValue::PassConditional => match v.problems.first() {
+                Some(problem) => Next::Hold {
+                    kind: HoldKind::CardProblem,
+                    why: format!(
+                        "the judge asks for a fix in files that no worker of this card may change: {}",
+                        problem.detail
+                    ),
+                    problem: problem.clone(),
+                },
+                None if fixed.is_some() => {
+                    Next::Strike("the one fix of a conditional pass left something open")
+                }
+                None => Next::Fix,
+            },
+            _ => self
+                .refused_twice(c, a, t, &v.problems)?
+                .unwrap_or(Next::Again),
         };
+        // The next attempt learns what was wrong with this change (§5, §10), as in the reference.
+        let feedback = match next {
+            Next::Pass | Next::Again => None,
+            _ if v.value == VerdictValue::Error => None,
+            _ => {
+                let outcome = if v.value == VerdictValue::Fail {
+                    "verifier_fail"
+                } else {
+                    "pass_conditional"
+                };
+                let mut h = self.handoff(c, a, outcome)?;
+                h.verdict(&value, &findings, &repro_tests);
+                if matches!(next, Next::Fix) {
+                    h.must_fix(&findings);
+                }
+                Some(h)
+            }
+        };
+        let fp = match next {
+            Next::Hold {
+                kind: HoldKind::CardProblem,
+                ..
+            } => Some(self.fingerprint(c, None)?),
+            _ => None,
+        };
+        let queued = diversity != Diversity::SameModelFresh && c.spec.kind != CardKind::Test;
         let id = write(self.conn, |tx| {
             let id = work::insert_verdict(tx, &verdict, now)?;
             kv_set(
@@ -657,37 +701,124 @@ impl Engine<'_> {
                 &json!({"model_vendor":o.model_vendor, "model":o.model}),
                 now,
             )?;
+            let mut payload = json!({"verdict":verdict.verdict,"diversity":verdict.diversity});
+            for problem in &v.problems {
+                let problem = JudgeProblem {
+                    card_id: &c.id,
+                    attempt_id: &a.id,
+                    candidate_sha: t.candidate.as_deref(),
+                    offering_id: &o.id,
+                    verdict_id: Some(&id),
+                    code: &problem.code,
+                    detail: &problem.detail,
+                };
+                work::record_judge_problem(tx, &problem, now)?;
+            }
+            if !v.problems.is_empty() {
+                let codes: Vec<_> = v.problems.iter().map(|p| &p.code).collect();
+                payload["problems"] = json!(codes);
+            }
+            if delta.is_some() {
+                payload["fix_delta"] = json!(true);
+            }
             event(
                 tx,
                 "verdict",
-                if v.pass { Level::Info } else { Level::Warn },
+                if matches!(v.value, VerdictValue::Pass | VerdictValue::PassConditional) {
+                    Level::Info
+                } else {
+                    Level::Warn
+                },
                 &[("card", &c.id), ("attempt", &a.id), ("verdict", &id)],
-                json!({"verdict":verdict.verdict,"diversity":verdict.diversity}),
+                payload,
                 now,
             )?;
-            if let Some(feedback) = feedback {
+            // Any other verdict closes this judgment: neither its target nor an earlier
+            // conditional pass counts any longer.
+            if !matches!(next, Next::Again) && (queued || !matches!(next, Next::Pass)) {
                 kv_set(tx, &key(c, "judge_target"), &Value::Null, now)?;
-                feedback.save(tx, "verifier failed the change", now)?;
-                strike(
-                    tx,
-                    c,
-                    cards,
-                    "verifier failed the change",
-                    Some(&a.id),
-                    Some(&id),
-                    now,
-                )?;
-            } else if diversity != Diversity::SameModelFresh && c.spec.kind != CardKind::Test {
-                kv_set(tx, &key(c, "judge_target"), &Value::Null, now)?;
-                work::enqueue_merge(tx, &c.repo_id, &c.id, Some(&t.patch_id), now)?;
-                state(tx, c, "queued", now)?;
+                fix::forget(tx, c, now)?;
+            }
+            let saved = |why: &str| match feedback {
+                Some(feedback) => feedback.save(tx, why, now),
+                None => Ok(()),
+            };
+            match &next {
+                Next::Pass if queued => {
+                    work::enqueue_merge(tx, &c.repo_id, &c.id, Some(&t.patch_id), now)?;
+                    state(tx, c, "queued", now)?;
+                }
+                // The tests are pinned below; a judge of the same model decides nothing.
+                Next::Pass => {}
+                Next::Fix => {
+                    saved("conditional pass")?;
+                    fix::send_back(tx, c, a, t, &id, now)?;
+                }
+                Next::Strike(why) => {
+                    saved(why)?;
+                    strike(tx, c, cards, why, Some(&a.id), Some(&id), now)?;
+                }
+                Next::Again => {
+                    let mut retry = retry;
+                    retry
+                        .judge_excluded
+                        .insert(o.id.clone(), now + JUDGE_EXCLUDE_S);
+                    work::save_card_retry(tx, &c.id, &retry, now)?;
+                }
+                Next::Hold { kind, why, problem } => {
+                    saved("conditional pass")?;
+                    let facts = json!({"code":problem.code,"detail":problem.detail,"verdict":id});
+                    hold(tx, c, *kind, why, fp.as_ref(), Some(&facts), now)?;
+                }
             }
             Ok(id)
         })?;
-        if v.pass && c.spec.kind == CardKind::Test && diversity != Diversity::SameModelFresh {
+        if v.value == VerdictValue::Pass
+            && c.spec.kind == CardKind::Test
+            && diversity != Diversity::SameModelFresh
+        {
             self.pin_pass(c, cards, a, t, &id)?;
         }
         Ok(true)
+    }
+
+    /// The hold for an answer that a rule refuses, once it refused one on this candidate
+    /// before (judging.py `_hold_repeated_rule_error`).
+    fn refused_twice(
+        &self,
+        c: &Card,
+        a: &AttemptRow,
+        t: &Target,
+        problems: &[Problem],
+    ) -> Result<Option<Next>> {
+        for problem in problems {
+            let (kind, what) = match problem.code.as_str() {
+                JUDGE_FIX_OUTSIDE_OWNS => (
+                    HoldKind::CardProblem,
+                    "judges ask for fixes in files outside the card's owns_paths",
+                ),
+                JUDGE_PASS_WITH_HIGH => (
+                    HoldKind::Infra,
+                    "judges passed this change while listing a high finding",
+                ),
+                JUDGE_DIFF_UNREAD => (
+                    HoldKind::Infra,
+                    "judges passed this change without reading the files cut from their prompt",
+                ),
+                _ => continue,
+            };
+            let candidate = t.candidate.as_deref();
+            let before =
+                work::count_judge_problems(self.conn, &c.id, &a.id, candidate, &problem.code)?;
+            if before + 1 >= JUDGE_RULE_ERRORS_HOLD {
+                return Ok(Some(Next::Hold {
+                    kind,
+                    why: format!("{what}: {}", problem.detail),
+                    problem: problem.clone(),
+                }));
+            }
+        }
+        Ok(None)
     }
 
     fn pin_pass(
