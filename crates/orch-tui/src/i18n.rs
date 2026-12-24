@@ -253,6 +253,7 @@ screen_text! {
     KeysRunning = "keys.running",
     PickAnswer = "run.pick_answer",
     HoldFailed = "run.hold_failed",
+    OwnFix = "run.own_fix",
     KeysHold = "keys.hold",
     Workspace = "run.workspace",
     Tries = "run.tries",
