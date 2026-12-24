@@ -173,6 +173,9 @@ fn record_stop(paths: &StatePaths, conn: &mut Connection, now: f64) -> Result<bo
 /// does not spawn git on every step.
 const UNDO_LANDING_RETRY_INTERVAL: f64 = 10.0;
 
+/// What the Mac swaps without a worker, by hour of the day ([`Places::learned`]).
+const SWAP_HOURS: &str = "place:mac:swap_hours";
+
 /// Seconds between two tries to make git give up what a short disk needs.
 const FREE_DISK_EVERY_S: f64 = 600.0;
 
@@ -564,6 +567,8 @@ impl<'a, P: Pool> Resident<'a, P> {
         if intact {
             recover_left(&mut conn, repo, &git, clock, &left)?;
         }
+        let mut places = Places::new(measure, Mode::Max);
+        places.learn_swap(read::kv_get(&conn, SWAP_HOURS)?.unwrap_or_default());
         Ok(Self {
             pool,
             running: BTreeMap::new(),
@@ -574,7 +579,7 @@ impl<'a, P: Pool> Resident<'a, P> {
             python: python.into(),
             worktrees,
             clock,
-            places: Places::new(measure, Mode::Max),
+            places,
             delays: runtime::Delays::default(),
             setup: super::setup::Setup::for_state(paths),
             cards: CardCache::default(),
@@ -1413,15 +1418,9 @@ impl<'a, P: Pool> Resident<'a, P> {
                 memory_max: None,
             })
             .collect::<Vec<_>>();
-        let due = self.places.due(now);
         let state = self.places.sample(now, &reservations).cloned();
-        if due {
-            // A place that cannot be measured is taken as under pressure.
-            let memory = state.as_ref().is_none_or(ShedState::memory_pressed);
-            let cpu = self.places.cpu_busy();
-            for running in self.running.values_mut() {
-                running.pressure.sampled(memory, cpu);
-            }
+        if let Some(hours) = self.places.learned(now) {
+            orch_store::write(&mut self.conn, |tx| kv_set(tx, SWAP_HOURS, &hours, now))?;
         }
         let Some(state) = state else {
             return Ok(());

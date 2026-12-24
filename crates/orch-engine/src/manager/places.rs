@@ -2,15 +2,16 @@
 //! The resident supervisor supplies outstanding reservations on each tick.
 
 use orch_store::write;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::applied::Config;
 use super::engine::{Engine, Result, event};
 use crate::admission::{
     self, AdmissionGate, MAC_PERIOD_S, MacPoint, Mode, NEW_WORKER_PROCS, NO_BASELINE, Point,
-    Reservation, ShedController, ShedState, Why,
+    Reservation, ShedController, ShedState, SwapHours, Why,
 };
 use crate::events::Level;
+use crate::uxview::day_start;
 
 pub struct Places<'a> {
     measure: &'a mut dyn FnMut() -> Option<MacPoint>,
@@ -25,7 +26,23 @@ pub struct Places<'a> {
     blocked: Vec<&'static str>,
     reported: Vec<&'static str>,
     reservations: Vec<Reservation>,
+    swap: Option<Swap>,
 }
+
+/// What the Mac swaps by itself, for a manager that lives long enough to learn it (§17.2).
+struct Swap {
+    hours: SwapHours,
+    /// Since when no worker runs.
+    quiet_since: Option<f64>,
+    saved: Value,
+    saved_at: f64,
+}
+
+/// Seconds without a worker before a point counts as the Mac's own: a worker that just ended
+/// leaves pages behind that the other apps bring back in.
+const SWAP_LEARN_AFTER_S: f64 = 60.0;
+/// Seconds between two writes of what was learned.
+const SWAP_SAVE_EVERY_S: f64 = 600.0;
 
 impl<'a> Places<'a> {
     /// An unavailable or failed measurement must be returned as None.
@@ -43,7 +60,50 @@ impl<'a> Places<'a> {
             blocked: Vec::new(),
             reported: Vec::new(),
             reservations: Vec::new(),
+            swap: None,
         }
+    }
+
+    /// Learn from now on what the Mac swaps without a worker, beginning with `saved`, which
+    /// an earlier [`Self::learned`] gave.
+    pub(super) fn learn_swap(&mut self, saved: Value) {
+        self.swap = Some(Swap {
+            hours: SwapHours::from_json(&saved),
+            quiet_since: None,
+            saved,
+            saved_at: f64::NEG_INFINITY,
+        });
+    }
+
+    /// What was learned, when it is time to store it and it changed.
+    pub(super) fn learned(&mut self, now: f64) -> Option<Value> {
+        let swap = self.swap.as_mut()?;
+        if now - swap.saved_at < SWAP_SAVE_EVERY_S {
+            return None;
+        }
+        let hours = swap.hours.to_json();
+        if swap.hours == SwapHours::default() || hours == swap.saved {
+            return None;
+        }
+        swap.saved_at = now;
+        swap.saved.clone_from(&hours);
+        Some(hours)
+    }
+
+    fn follow_swap(&mut self, now: f64) {
+        let (Some(swap), Some(point)) = (&mut self.swap, &self.point) else {
+            return;
+        };
+        let hour = ((now - day_start(now)) / 3600.0) as usize;
+        if self.reservations.is_empty() {
+            let since = *swap.quiet_since.get_or_insert(now);
+            if now - since >= SWAP_LEARN_AFTER_S {
+                swap.hours.learn(hour, point);
+            }
+        } else {
+            swap.quiet_since = None;
+        }
+        self.ctl.baseline = swap.hours.at(hour);
     }
 
     /// A place under the applied policy `config`.
@@ -53,8 +113,10 @@ impl<'a> Places<'a> {
         places
     }
 
-    /// Take the memory mode and the number of workers of the applied policy.
+    /// Take the memory mode, the number of workers and the size of the machines inside this
+    /// one of the applied policy.
     pub(super) fn follow(&mut self, config: &Config) {
+        self.vm_size = config.vm_size;
         self.set_mode(config.mode);
         self.set_max_workers(config.max_workers);
     }
@@ -96,6 +158,7 @@ impl<'a> Places<'a> {
         if self.due(now) {
             self.sampled_at = Some(now);
             self.point = (self.measure)();
+            self.follow_swap(now);
             self.state = if let Some(point) = &mut self.point {
                 if point.ts > now {
                     point.ts = now;
@@ -268,5 +331,67 @@ impl Admission for Places<'_> {
             self.reported.clone_from(&self.blocked);
         }
         Ok((false, self.blocked.contains(&LOW_DISK)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A Mac with room for a worker whose own apps read 30 MB/s from swap.
+    fn swapping(ts: f64) -> MacPoint {
+        MacPoint {
+            ts,
+            h: 64 << 30,
+            pressure: "normal".into(),
+            swapin_bps: Some(30e6),
+            swapout_bps: Some(0.0),
+            ..MacPoint::default()
+        }
+    }
+
+    fn worker() -> Reservation {
+        Reservation {
+            attempt_id: "A00001".into(),
+            expected_peak: 0,
+            current: 0,
+            memory_max: None,
+        }
+    }
+
+    #[test]
+    fn the_macs_own_swapping_closes_admission_only_until_it_is_learned() {
+        let start = day_start(1_800_000_000.0) + 10.0 * 3600.0;
+        let clock = std::cell::Cell::new(start);
+        let mut measure = || Some(swapping(clock.get()));
+        let mut places = Places::new(&mut measure, Mode::Max);
+        places.learn_swap(Value::Null);
+        assert_eq!(places.learned(start), None);
+        let admits = |places: &mut Places<'_>, at: f64, running: &[Reservation]| {
+            clock.set(start + at);
+            places.sample(start + at, running);
+            places.admit(start + at, running, 1 << 30)
+        };
+        for at in [0.0, 30.0, 58.0] {
+            assert!(!admits(&mut places, at, &[]), "{at}");
+        }
+        // Learned after a minute; the place opens a minute after the last reason went.
+        admits(&mut places, 60.0, &[]);
+        assert!(!admits(&mut places, 118.0, &[]));
+        assert!(admits(&mut places, 122.0, &[]));
+        let learned = places.learned(start + 122.0).expect("something to store");
+        assert_eq!(learned[10][0], json!([30_000_000, 0, 0]));
+        assert_eq!(places.learned(start + 1000.0), None, "nothing new");
+
+        // A later manager starts with it, also in an hour that has no value of its own.
+        let mut measure = || Some(swapping(clock.get()));
+        let mut places = Places::new(&mut measure, Mode::Max);
+        places.learn_swap(learned);
+        assert!(admits(&mut places, 3.0 * 3600.0, &[]));
+        // What the Mac swaps while a worker runs is not its own.
+        for at in 0..100 {
+            admits(&mut places, 4.0 * 3600.0 + f64::from(at) * 2.0, &[worker()]);
+        }
+        assert_eq!(places.learned(start + 5.0 * 3600.0), None);
     }
 }

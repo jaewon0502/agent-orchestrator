@@ -17,6 +17,7 @@
 use std::collections::{HashMap, VecDeque};
 
 use orch_contract::shared::CardKind;
+use serde_json::{Value, json};
 
 use crate::pystr::py_fsum;
 
@@ -259,6 +260,76 @@ pub const NO_BASELINE: SwapBaseline = SwapBaseline {
     swapout_bps: 0.0,
     growth_per_min: 0.0,
 };
+
+/// What the Mac swaps while no worker of the orchestrator runs, learned for each hour of the
+/// day (§17.2): the person's own apps may swap already.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SwapHours([Option<(SwapBaseline, u32)>; 24]);
+
+/// Points that weigh in one hour's mean: about ten minutes, so that a new habit counts soon.
+const SWAP_LEARN_POINTS: u32 = 300;
+
+impl SwapHours {
+    /// Take in a point measured at `hour` without a worker. One without rates says nothing.
+    pub fn learn(&mut self, hour: usize, point: &MacPoint) {
+        let (Some(swapin), Some(swapout)) = (point.swapin_bps, point.swapout_bps) else {
+            return;
+        };
+        let (mean, n) = self.0[hour % 24].get_or_insert_default();
+        *n = (*n + 1).min(SWAP_LEARN_POINTS);
+        let near = |old: f64, new: f64| old + (new - old) / f64::from(*n);
+        mean.swapin_bps = near(mean.swapin_bps, swapin);
+        mean.swapout_bps = near(mean.swapout_bps, swapout);
+        let growth = point.swap_growth_per_min.unwrap_or(0.0).max(0.0);
+        mean.growth_per_min = near(mean.growth_per_min, growth);
+    }
+
+    /// The value of `hour`, or of the last hour before it that has one.
+    #[must_use]
+    pub fn at(&self, hour: usize) -> SwapBaseline {
+        (0..24)
+            .find_map(|back| self.0[(hour % 24 + 24 - back) % 24])
+            .map_or(NO_BASELINE, |(mean, _)| mean)
+    }
+
+    /// As it is stored: per hour the three rates in whole numbers and the weight, or null.
+    #[must_use]
+    pub fn to_json(&self) -> Value {
+        let hour = |known: &Option<(SwapBaseline, u32)>| {
+            known.map(|(b, n)| {
+                let rates = [b.swapin_bps, b.swapout_bps, b.growth_per_min];
+                json!([rates.map(|r| r.round() as i64), n])
+            })
+        };
+        self.0.iter().map(hour).collect()
+    }
+
+    /// What [`Self::to_json`] gave; an hour that does not read is one not learned yet.
+    #[must_use]
+    pub fn from_json(stored: &Value) -> Self {
+        let mut hours = Self::default();
+        for (hour, stored) in hours
+            .0
+            .iter_mut()
+            .zip(stored.as_array().into_iter().flatten())
+        {
+            let rate = |i: usize| stored[0][i].as_f64().filter(|r| *r >= 0.0);
+            let n = stored[1].as_u64().and_then(|n| u32::try_from(n).ok());
+            *hour = match (rate(0), rate(1), rate(2), n) {
+                (Some(swapin_bps), Some(swapout_bps), Some(growth_per_min), Some(n)) => {
+                    let mean = SwapBaseline {
+                        swapin_bps,
+                        swapout_bps,
+                        growth_per_min,
+                    };
+                    Some((mean, n))
+                }
+                _ => None,
+            };
+        }
+        hours
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Reservations

@@ -1,5 +1,5 @@
-//! One local admission point (measure/mac.py, sample_mac with ps disabled).
-//! Rates need a previous point. Process and VM measurements need a ps view.
+//! One local admission point (measure/mac.py, sample_mac). Rates need a previous point, which
+//! this process keeps.
 //! The point is read from the kernel without starting a process (PORTING.md O2): `reading` gives
 //! the point `parse` got from the text `vm_stat` and `sysctl` print, and `parse` stays as the
 //! reference the tests compare it with.
@@ -41,10 +41,11 @@ fn pretended() -> Option<MacPoint> {
 #[cfg(target_os = "macos")]
 mod host {
     use std::ffi::CStr;
+    use std::sync::{Mutex, PoisonError};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use super::MacPoint;
-    use super::reading::{self, Reading};
+    use super::reading::{self, Reading, Swapped};
 
     fn disk_free() -> Option<i64> {
         [c"/System/Volumes/Data", c"/"]
@@ -90,17 +91,63 @@ mod host {
             proc_limit: int(c"kern.maxprocperuid"),
             segments: uint(c"vm.compressor.segment.total"),
             segment_limit: uint(c"vm.compressor.segment.limit"),
+            swapins: vm.swapins,
+            swapouts: vm.swapouts,
             swap: swap.map(|s| (s.xsu_total, s.xsu_used)),
             load: load.map(|l| (l.ldavg[0], l.fscale)),
         })
     }
+
+    /// What one point keeps for the next.
+    struct Last {
+        swap: Swapped,
+        /// The machines inside this Mac, and when they were looked up: each path is a system
+        /// call, and there are hundreds.
+        vms: Vec<i32>,
+        looked_at: f64,
+    }
+    static LAST: Mutex<Option<Last>> = Mutex::new(None);
+    const LOOK_EVERY_S: f64 = 30.0;
 
     pub(super) fn sample() -> Option<MacPoint> {
         let ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .ok()?
             .as_secs_f64();
-        reading::point(ts, &read()?, disk_free())
+        let read = read()?;
+        let mut point = reading::point(ts, &read, disk_free())?;
+        let swap = Swapped {
+            ts,
+            pages_in: read.swapins,
+            pages_out: read.swapouts,
+            used: point.swap_used,
+        };
+        let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(last) = &*last {
+            reading::rates(&last.swap, &swap, read.page, &mut point);
+        }
+        let pids = sys::own_processes();
+        point.user_procs = pids
+            .as_ref()
+            .and_then(|pids| i64::try_from(pids.len()).ok());
+        let (vms, looked_at) = match last.take() {
+            Some(last) if (0.0..LOOK_EVERY_S).contains(&(ts - last.looked_at)) => {
+                (last.vms, last.looked_at)
+            }
+            _ => {
+                let vm = |pid: &i32| sys::path(*pid).is_some_and(|path| reading::holds_vm(&path));
+                (pids.into_iter().flatten().filter(vm).collect(), ts)
+            }
+        };
+        point.vm_running = Some(!vms.is_empty());
+        let footprints: Vec<i64> = vms.iter().filter_map(|&pid| sys::footprint(pid)).collect();
+        point.vm_footprint = (!footprints.is_empty()).then(|| footprints.iter().sum());
+        *last = Some(Last {
+            swap,
+            vms,
+            looked_at,
+        });
+        Some(point)
     }
 
     /// Every unsafe call of the sampler, each behind a function that returns plain data.
@@ -213,6 +260,48 @@ mod host {
             unsafe { vm_kernel_page_size }
         }
 
+        /// The ids of the processes of this user, as `ps -U` lists them.
+        pub(super) fn own_processes() -> Option<Vec<i32>> {
+            /// <sys/proc_info.h>, not in libc.
+            const PROC_UID_ONLY: u32 = 4;
+            // SAFETY: geteuid has no preconditions. Without a buffer the kernel only says how
+            // many bytes it would fill, with room for some more processes.
+            let (uid, bytes) = unsafe {
+                let uid = libc::geteuid();
+                let none = std::ptr::null_mut();
+                (uid, libc::proc_listpids(PROC_UID_ONLY, uid, none, 0))
+            };
+            let mut pids = vec![0_i32; usize::try_from(bytes).ok()? / size_of::<i32>()];
+            let room = i32::try_from(size_of_val(pids.as_slice())).ok()?;
+            // SAFETY: the buffer is writable and holds `room` bytes.
+            let filled =
+                unsafe { libc::proc_listpids(PROC_UID_ONLY, uid, pids.as_mut_ptr().cast(), room) };
+            let filled = usize::try_from(filled).ok().filter(|&n| n > 0)?;
+            pids.truncate(filled / size_of::<i32>());
+            Some(pids)
+        }
+
+        /// The executable of a process, `None` when it ended or is not this user's to see.
+        pub(super) fn path(pid: i32) -> Option<String> {
+            const MAX: usize = 4 * libc::MAXPATHLEN as usize;
+            let mut path = vec![0_u8; MAX];
+            // SAFETY: the buffer is writable and holds MAX bytes, the most the call takes.
+            let n = unsafe { libc::proc_pidpath(pid, path.as_mut_ptr().cast(), MAX as u32) };
+            path.truncate(usize::try_from(n).ok().filter(|&n| n > 0)?);
+            String::from_utf8(path).ok()
+        }
+
+        /// The memory a process holds, as the pressure of the Mac counts it.
+        pub(super) fn footprint(pid: i32) -> Option<i64> {
+            let mut info = MaybeUninit::<libc::rusage_info_v0>::zeroed();
+            // SAFETY: the buffer is a rusage_info_v0, which this flavor fills; all zero is valid.
+            let info = unsafe {
+                (libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V0, info.as_mut_ptr().cast()) == 0)
+                    .then(|| info.assume_init())
+            }?;
+            i64::try_from(info.ri_phys_footprint).ok()
+        }
+
         pub(super) fn statvfs(path: &CStr) -> Option<libc::statvfs> {
             let mut stat = MaybeUninit::<libc::statvfs>::uninit();
             // SAFETY: path is NUL terminated and stat is writable. Only success initializes the
@@ -256,6 +345,59 @@ mod reading {
         pub(super) swap: Option<(u64, u64)>,
         /// vm.loadavg ldavg[0] and fscale.
         pub(super) load: Option<(u32, i64)>,
+        /// vm_stat's "Swapins" and "Swapouts": pages since the Mac started.
+        pub(super) swapins: u64,
+        pub(super) swapouts: u64,
+    }
+
+    /// The swap counters of one point.
+    #[derive(Clone, Copy, Debug)]
+    pub(super) struct Swapped {
+        pub(super) ts: f64,
+        pub(super) pages_in: u64,
+        pub(super) pages_out: u64,
+        pub(super) used: Option<i64>,
+    }
+
+    /// Put into `point` how fast the Mac swapped from `before` to `now`. A counter that went
+    /// back says nothing.
+    pub(super) fn rates(before: &Swapped, now: &Swapped, page: usize, point: &mut MacPoint) {
+        let seconds = now.ts - before.ts;
+        if seconds <= 0.0 {
+            return;
+        }
+        let rate = |before: u64, now: u64| {
+            let pages = now.checked_sub(before)?;
+            Some(pages as f64 * page as f64 / seconds)
+        };
+        point.swapin_bps = rate(before.pages_in, now.pages_in);
+        point.swapout_bps = rate(before.pages_out, now.pages_out);
+        point.swap_growth_per_min = before
+            .used
+            .zip(now.used)
+            .map(|(before, now)| (now - before) as f64 / seconds * 60.0);
+    }
+
+    /// Whether a program holds the memory of a machine inside this Mac, or runs only while one
+    /// is up (measure/mac.py `_VM_NAMES`). Docker's other programs run while it sleeps.
+    pub(super) fn holds_vm(path: &str) -> bool {
+        let name = path.rsplit('/').next().unwrap_or(path).to_lowercase();
+        name.starts_with("qemu-system-")
+            || matches!(
+                name.as_str(),
+                "com.docker.virtualization"
+                    | "com.docker.krun"
+                    | "com.docker.hyperkit"
+                    | "hyperkit"
+                    | "krunkit"
+                    | "vfkit"
+                    | "com.apple.virtualization.virtualmachine"
+                    | "orbstack helper"
+                    | "limactl"
+                    | "colima"
+                    | "prl_vm_app"
+                    | "vmware-vmx"
+            )
     }
 
     fn headroom(r: &Reading, total: i64) -> Option<i64> {
@@ -445,7 +587,7 @@ mod parse {
 
 #[cfg(test)]
 mod tests {
-    use super::reading::{self, Reading};
+    use super::reading::{self, Reading, Swapped};
     use super::{MacPoint, parse::point};
 
     // The same synthetic input as tests/test_measure_mac.py. Never inspect a live host.
@@ -522,6 +664,7 @@ mod tests {
             segment_limit: Some(800_000),
             swap: Some((8192 << 20, 6144 << 20)),
             load: Some((6 << 11, 1 << 11)),
+            ..Default::default()
         };
         let disk = Some(101 << 30);
         assert_eq!(
@@ -551,6 +694,51 @@ mod tests {
             Reading { page: 0, ..warn },
         ] {
             assert_eq!(reading::point(1., &broken, None), None);
+        }
+    }
+
+    #[test]
+    fn swap_rates_come_from_two_points() {
+        let before = Swapped {
+            ts: 10.0,
+            pages_in: 1000,
+            pages_out: 500,
+            used: Some(1 << 30),
+        };
+        let now = Swapped {
+            ts: 12.0,
+            pages_in: 3000,
+            pages_out: 400,
+            used: Some((1 << 30) + (1 << 20)),
+        };
+        let mut point = MacPoint::default();
+        reading::rates(&before, &now, 16384, &mut point);
+        assert_eq!(point.swapin_bps, Some(2000.0 * 16384.0 / 2.0));
+        assert_eq!(point.swapout_bps, None, "the counter went back");
+        assert_eq!(point.swap_growth_per_min, Some(30.0 * f64::from(1 << 20)));
+        let mut same = MacPoint::default();
+        reading::rates(&now, &now, 16384, &mut same);
+        assert_eq!(same, MacPoint::default());
+    }
+
+    #[test]
+    fn a_machine_inside_the_mac_is_told_by_its_program() {
+        let service = "/System/Library/Frameworks/Virtualization.framework/Versions/A/XPCServices\
+            /com.apple.Virtualization.VirtualMachine.xpc/Contents/MacOS\
+            /com.apple.Virtualization.VirtualMachine";
+        for path in [
+            service,
+            "/opt/homebrew/bin/qemu-system-aarch64",
+            "/opt/x/limactl",
+        ] {
+            assert!(reading::holds_vm(path), "{path}");
+        }
+        // Docker's helpers run while its machine sleeps.
+        for path in [
+            "/Applications/Docker.app/Contents/MacOS/com.docker.backend",
+            "/bin/zsh",
+        ] {
+            assert!(!reading::holds_vm(path), "{path}");
         }
     }
 
@@ -705,6 +893,7 @@ mod tests {
                     let fscale = [2048, 2048, 1000, 0][r.below(4) as usize];
                     (r.below(1 << 20) as u32, fscale)
                 }),
+                ..Default::default()
             };
             let (vm, sc) = printed_by_tools(&r);
             let disk = rng.some(|r| (r.next() >> 1) as i64);
@@ -871,6 +1060,22 @@ mod tests {
                 "direct reading disagrees with vm_stat and sysctl:\n{}",
                 off.join("\n")
             );
+        }
+
+        #[test]
+        fn a_sample_counts_the_users_processes_and_a_second_one_has_rates() {
+            let first = host::sample().unwrap();
+            // SAFETY: geteuid has no preconditions.
+            let uid = unsafe { libc::geteuid() }.to_string();
+            let ps = printed("/bin/ps", &["-A", "-o", "uid="]);
+            let ps = ps.lines().filter(|line| line.trim() == uid).count();
+            let counted = first.user_procs.unwrap();
+            // Others start and end meanwhile, on a busy Mac by the dozen.
+            assert!((counted - ps as i64).abs() <= 100, "{counted} and {ps}");
+            std::thread::sleep(Duration::from_millis(5));
+            let second = host::sample().unwrap();
+            assert!(second.swapin_bps.is_some_and(|rate| rate >= 0.0));
+            assert!(second.vm_running.is_some());
         }
 
         /// Rerun in a child that may not create processes (`ulimit -u 0`, then exec): if a sample

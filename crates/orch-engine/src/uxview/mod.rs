@@ -217,7 +217,7 @@ fn shown(text: &str, origin: TextOrigin) -> DisplayText {
 
 /// The local midnight that starts the day `now` falls in (`Counters.merged_today`). When the
 /// local time cannot be read, the UTC day.
-fn day_start(now: f64) -> f64 {
+pub(crate) fn day_start(now: f64) -> f64 {
     #[allow(clippy::cast_possible_truncation)]
     let t = now.floor() as libc::time_t;
     // SAFETY: `tm` is a plain C struct that `localtime_r` fills; an all-zero one is valid.

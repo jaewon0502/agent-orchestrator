@@ -14,13 +14,16 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use orch_store::Connection;
 
 use super::engine::{Error, Result};
-use crate::admission::Mode;
+use crate::admission::{GIB, Mode};
 use crate::events;
 use crate::policy::control::{ControlConfig, parse_control};
-use crate::policy::hosts::HostKind;
+use crate::policy::hosts::{HostConfig, HostKind};
 use crate::policy::schema::MemoryMode;
 use crate::policy::snapshot::{Files, bundle_hash};
 use crate::router::Offering;
+
+/// What a place inside this Mac takes when hosts.toml does not say.
+const VM_DEFAULT_GIB: f64 = 2.0;
 
 const WORKER_ROLES: [&str; 4] = ["plan", "test", "build", "chore"];
 
@@ -56,6 +59,8 @@ pub(super) struct Config {
     pub mode: Mode,
     /// `[memory] max_workers`: the person's number, `None` for `"auto"` (§7.4).
     pub max_workers: Option<u32>,
+    /// Bytes that the places inside this Mac may take together (§17.4).
+    pub vm_size: i64,
     pub snapshot: Snapshot,
 }
 
@@ -202,8 +207,23 @@ fn applied(conn: &Connection, role: &str, recent: &Recent) -> Option<Config> {
             MemoryMode::Normal => Mode::Normal,
         },
         max_workers: config.policy.memory.max_workers,
+        vm_size: vm_size(&config.hosts),
         snapshot,
     })
+}
+
+/// The memory of the places in use that run inside this Mac; one without a
+/// `memory_gib_hint` counts as [`VM_DEFAULT_GIB`].
+fn vm_size(hosts: &BTreeMap<String, HostConfig>) -> i64 {
+    let mac = |id: &str| hosts.get(id).is_some_and(|h| h.kind == HostKind::Mac);
+    let gib: f64 = hosts
+        .values()
+        .filter(|h| {
+            h.enabled && (h.kind == HostKind::DockerLocal || h.parent.as_deref().is_some_and(mac))
+        })
+        .map(|h| h.memory_gib_hint.unwrap_or(VM_DEFAULT_GIB))
+        .sum();
+    (gib * GIB as f64) as i64
 }
 
 pub(super) fn routes(conn: &Connection, role: &str) -> Result<Config> {
@@ -275,6 +295,42 @@ mod tests {
             (bundle_hash(&files), serde_json::to_string(&files).unwrap()),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn the_places_in_use_inside_this_mac_take_memory_of_it() {
+        let db = fixture();
+        snapshot(
+            &db,
+            &routes_toml(),
+            "[hosts.mac]
+kind = 'mac'
+[hosts.box]
+kind = 'docker_local'
+enabled = true
+memory_gib_hint = 3.5
+r2_image = 'checks:1'
+[hosts.vm]
+kind = 'docker_remote'
+enabled = true
+parent = 'mac'
+ssh_target = 'orch@vm'
+r2_image = 'checks:1'
+[hosts.off]
+kind = 'docker_local'
+memory_gib_hint = 8
+r2_image = 'checks:1'
+[hosts.far]
+kind = 'docker_remote'
+enabled = true
+memory_gib_hint = 16
+ssh_target = 'orch@far'
+r2_image = 'checks:1'
+",
+            "",
+        );
+        // 3.5 GiB as written, and 2 for the one that does not say.
+        assert_eq!(routes(&db, "test").unwrap().vm_size, 11 * GIB / 2);
     }
 
     #[test]
@@ -355,8 +411,10 @@ mod tests {
             workers,
             verifiers,
             mode,
+            vm_size,
             ..
         } = routes(&db, "test").unwrap();
+        assert_eq!(vm_size, 0);
         assert_eq!(mode, Mode::Max);
         assert_eq!(workers[0].id, "codex.codex_chatgpt.writer.high");
         assert_eq!(workers[0].limit_owner, "openai:subscription");
