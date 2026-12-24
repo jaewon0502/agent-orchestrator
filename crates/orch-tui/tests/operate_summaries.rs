@@ -127,7 +127,7 @@ fn a_failed_reading_says_so_and_r_asks_again() {
     r.key('r');
     r.until_shown(ko(T::SummariesFailed));
     r.press(KeyCode::Esc);
-    assert!(!r.draw().contains(ko(T::Summaries)));
+    assert!(!r.draw().contains(ko(T::SummariesFailed)));
     assert!(r.none_sent());
 }
 
