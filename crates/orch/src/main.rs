@@ -8,7 +8,7 @@ use orch::planner::ManagedPlanner;
 use orch::probe::Probe;
 use orch::verifier::ManagedJudge;
 use orch::workers::{Bindings, ManagedPool};
-use orch_contract::Locale;
+use orch_contract::{Locale, MessageRef};
 use orch_engine::human::handler::Board;
 use orch_engine::human::server::ServerOptions;
 use orch_engine::manager::install;
@@ -22,6 +22,7 @@ use orch_engine::platform::daemon::{self, Services};
 use orch_engine::platform::promote::Platform;
 use orch_engine::platform::{System, process};
 use orch_engine::state::StatePaths;
+use orch_tui::i18n;
 use orch_tui::maedeup::terminal;
 
 mod entry;
@@ -231,7 +232,21 @@ fn platform(
         env: env::vars_os()
             .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
             .collect(),
+        render: Arc::new(notice_text),
     }))
+}
+
+/// The text of a notice's message, from the screen's catalog.
+fn notice_text(message: &MessageRef, locale: Locale) -> String {
+    let parts = i18n::message(locale, message).unwrap_or_default();
+    parts
+        .iter()
+        .map(|part| match part {
+            i18n::Part::Literal(text) => (*text).to_owned(),
+            i18n::Part::Value(value) => i18n::format_value(value).into_owned(),
+            i18n::Part::Text(text) => text.text.clone(),
+        })
+        .collect()
 }
 
 /// One look of the watchdog (DESIGN.md §18.1): it ends a manager whose heartbeat stopped, and
