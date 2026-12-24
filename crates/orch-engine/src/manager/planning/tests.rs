@@ -1476,6 +1476,43 @@ fn a_repair_adds_cards_to_the_failed_milestone_and_opens_a_done_goal() -> Test {
     Ok(())
 }
 
+/// A person can skip the goal's end-to-end card. A proof that fails later is repaired all the
+/// same: a repair cannot bring another such card, so none may be asked of it.
+#[test]
+fn a_repair_is_taken_after_the_end_to_end_card_was_skipped() -> Test {
+    let script = Script::default();
+    let mut room = Room::launched(&script)?;
+    room.python_prints("nothing")?;
+    let skipped = room.db.execute(
+        "UPDATE cards SET state = 'cancelled' WHERE json_extract(spec, '$.end_to_end')",
+        [],
+    )?;
+    assert_eq!(skipped, 1);
+    room.merge(Some("M1"), 20.0)?;
+    prove(&mut room, &script);
+    let failed = room.proof(Milestone::M1).ok_or("no proof")?;
+    script.say(
+        &json!({"cards": [
+            card("repair-test", "test", "M2", "repair-test", false),
+            card("repair", "build", "M2", "repair-test", false),
+        ]})
+        .to_string(),
+    );
+    let fix = ActionParams::ProofFixCard {
+        bundle_id: failed.bundle_id,
+    };
+    assert_eq!(room.decide("r-1", fix).status, ActionStatus::Accepted);
+    prove(&mut room, &script);
+    let added: i64 = room.db.query_row(
+        "SELECT count(*) FROM cards WHERE slug IN ('repair-test', 'repair')",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(added, 2);
+    assert!(room.rows().is_empty(), "the repair is under way");
+    Ok(())
+}
+
 #[test]
 fn an_unusable_repair_gives_the_row_back() -> Test {
     let script = Script::default();

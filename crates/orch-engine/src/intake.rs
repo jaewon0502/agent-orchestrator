@@ -759,6 +759,9 @@ pub struct IntakeInput<'a> {
     pub now: f64,
     /// Every file of the repo's main tree; `None`: not read, the base-tree checks are skipped.
     pub base_paths: Option<&'a [String]>,
+    /// The cards repair a goal that launched with its end-to-end card. A person may have
+    /// skipped that card since, so none is asked for.
+    pub repair: bool,
 }
 
 /// §3.2 items 1-5 plus lineage attachment. All or nothing.
@@ -1015,8 +1018,8 @@ pub fn intake(
         .map(|s| s.slug.as_str())
         .collect();
     match e2e_old.len() + e2e_new.len() {
-        0 => err(&mut errors, Code::E2eMissing, None, Why::EndToEndMissing),
-        1 => {}
+        0 if !input.repair => err(&mut errors, Code::E2eMissing, None, Why::EndToEndMissing),
+        0 | 1 => {}
         _ => {
             let names = e2e_old
                 .iter()

@@ -271,6 +271,7 @@ fn intake_matches_python() {
             lineages: &lineages,
             now: case["now"].as_f64().unwrap(),
             base_paths: base.as_deref(),
+            repair: false,
         };
         let res = i::intake(&specs, &input, &mut issue);
         let got = json!({
