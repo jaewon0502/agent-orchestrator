@@ -168,13 +168,17 @@ fn google_admission(paths: &StatePaths, offering: &Offering) {
     assert!(!paths.root.join("observed").exists());
 }
 
-fn exercise(harness: &str, version: &str, inside: &str) {
+fn exercise(harness: &str, version: &str, inside: &str, keychain: bool) {
     let id = RandomState::new().hash_one(());
     let root = Scratch(private_dir(
         std::env::temp_dir().join(format!("orch-turn-{id:016x}")),
     ));
     let paths = StatePaths::new(private_dir(root.0.join("state")));
-    private_dir(private_dir(paths.root.join("account")).join(".claude"));
+    let account = private_dir(paths.root.join("account"));
+    private_dir(account.join(".claude"));
+    if keychain {
+        private_dir(private_dir(account.join("Library")).join("Keychains"));
+    }
     let mode = paths.root.join("fixture-mode");
     fs::write(&mode, "ready").unwrap();
     let claude = harness == "claude";
@@ -529,19 +533,25 @@ fn exercise(harness: &str, version: &str, inside: &str) {
 
 #[test]
 fn claude_managed_worker_and_blind_review() {
-    exercise("claude", "2.1.337", "");
+    exercise("claude", "2.1.337", "", false);
+}
+
+/// macOS keeps the login in the keychain and not in a file of the config directory.
+#[test]
+fn claude_with_its_login_in_the_keychain_works_and_reviews() {
+    exercise("claude", "2.1.337", "", true);
 }
 
 /// A version above the tested ones is taken by its pin alone, so the turn must read the pin's
 /// version and not the folder the executable is in.
 #[test]
 fn a_newer_claude_in_an_app_bundle_works_and_reviews() {
-    exercise("claude", "2.1.353", "claude.app/Contents/MacOS");
+    exercise("claude", "2.1.353", "claude.app/Contents/MacOS", false);
 }
 
 #[test]
 fn gemini_managed_worker_and_blind_review() {
-    exercise("agy", "1.5.25", "");
+    exercise("agy", "1.5.25", "", false);
 }
 
 #[test]
