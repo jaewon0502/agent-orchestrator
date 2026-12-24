@@ -1084,6 +1084,7 @@ pub(super) enum ReviewMode<'a> {
     Named(Finish<'a>),
     Resident {
         judge: &'a mut dyn super::ports::LiveJudge,
+        home: Option<&'a Path>,
         places: &'a mut dyn super::places::Admission,
         delays: &'a mut Delays,
         pump: Option<&'a mut dyn super::ports::Pump>,
@@ -1192,6 +1193,7 @@ pub(super) fn advance(
         took: Default::default(),
     };
     let workers = config.as_ref().map_or(&[][..], |c| &c.workers);
+    let own_home = std::env::var_os("HOME").map(PathBuf::from);
     let mut engine = Engine::for_phase(conn, repo, canonical, workers, None, clock);
     // A shorter-lived engine takes the pump as its own (the object lifetime shrinks).
     engine.pump = match pump {
@@ -1226,6 +1228,7 @@ pub(super) fn advance(
         let mut deadlines = None;
         match finish {
             ReviewMode::Named(finish) => {
+                engine.home = own_home.as_deref();
                 engine.expected_verifier = Some(finish.expected_verifier);
                 engine.live_judge = Some(finish.judge);
                 let mut places = Places::under(finish.measure, config);
@@ -1234,11 +1237,13 @@ pub(super) fn advance(
             }
             ReviewMode::Resident {
                 judge,
+                home,
                 places,
                 delays,
                 pump: _,
             } => {
                 engine.live_judge = Some(judge);
+                engine.home = home;
                 engine.admission = Some(places);
                 engine.git_failures = delays.git_failures;
                 engine.probe_after = delays.probe_after;

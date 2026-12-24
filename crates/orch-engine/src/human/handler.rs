@@ -2109,9 +2109,9 @@ impl Board {
         let guard = &self.folder_guard;
         match prepare_undo_last_merge(
             conn,
-            &canonical,
-            Some(&source),
-            guard,
+            Path::new(&repo.canonical_path),
+            Some(Path::new(&repo.source_path)),
+            &self.folder_guard,
             &goal_id,
             &expected_merge_id,
         ) {

@@ -27,8 +27,8 @@ use regex::Regex;
 use super::{Candidate, conflict_counts, sensitive_reason};
 use crate::clean::clean_text;
 use crate::gitops::{
-    BadGlob, Canonical, CanonicalError, Change, DEFAULT_TEXT_LIMIT, GITLINK_MODE, GitError,
-    LockError, Run, TreeEntry, content_id, glob_text, matches_any,
+    BadGlob, Canonical, CanonicalError, Change, CommitIdentity, DEFAULT_TEXT_LIMIT, GITLINK_MODE,
+    GitError, LockError, Run, TreeEntry, content_id, glob_text, matches_any,
 };
 use crate::model::{Card, CardKind, kind_str};
 use crate::protected::{
@@ -155,13 +155,15 @@ impl From<BadGlob> for CandidateError {
 
 type Result<T, E = CandidateError> = std::result::Result<T, E>;
 
-/// The ids written into the commit message, and when.
+/// The ids written into the commit message, when, and who the commit is by.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Stamp<'a> {
     pub verdict_id: Option<&'a str>,
     pub attempt_id: Option<&'a str>,
     /// Seconds since the epoch for the commit date; the clock when `None`.
     pub now: Option<f64>,
+    /// Author and committer; the runner's when `None`.
+    pub identity: Option<&'a CommitIdentity>,
 }
 
 /// What `build_candidate` builds from.
@@ -652,8 +654,13 @@ fn finish(canonical: &Canonical, f: &Finish<'_>) -> Result<Candidate> {
     if !own.is_empty() {
         let msg = message(&f.subject, &f.card.id, &f.stamp);
         let date = git_date(f.stamp.now);
-        cand.commit =
-            Some(canonical.commit_tree(&tree, &[&f.main_old], &msg, Some(&date), None)?);
+        cand.commit = Some(canonical.commit_tree(
+            &tree,
+            &[&f.main_old],
+            &msg,
+            Some(&date),
+            f.stamp.identity,
+        )?);
     }
     cand.patch_id = pid;
     cand.diff_sha256 = digest;
@@ -674,6 +681,7 @@ pub fn with_verdict(
     candidate: &Candidate,
     verdict_id: &str,
     now: Option<f64>,
+    identity: Option<&CommitIdentity>,
     lock_timeout: Duration,
 ) -> Result<Candidate> {
     let (Some(_), Some(tree)) = (&candidate.commit, &candidate.tree) else {
@@ -686,6 +694,7 @@ pub fn with_verdict(
         verdict_id: Some(verdict_id),
         attempt_id: candidate.attempt_id.as_deref(),
         now,
+        identity,
     };
     let msg = message(&candidate.subject, &candidate.card_id, &stamp);
     let commit = {
@@ -695,7 +704,7 @@ pub fn with_verdict(
             &[&candidate.main_old],
             &msg,
             Some(&git_date(now)),
-            None,
+            identity,
         )?
     };
     Ok(Candidate {

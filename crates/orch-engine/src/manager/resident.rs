@@ -1621,6 +1621,7 @@ impl<'a, P: Pool> Resident<'a, P> {
                 Some(&self.python),
                 Some(ReviewMode::Resident {
                     judge,
+                    home: self.source_guard.home.as_deref(),
                     places: &mut self.places,
                     delays: &mut self.delays,
                     pump: answering.as_mut().map(|a| a as &mut dyn Pump),

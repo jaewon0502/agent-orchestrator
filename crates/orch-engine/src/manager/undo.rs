@@ -31,6 +31,7 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::slice;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -46,7 +47,7 @@ use serde::{Deserialize, Serialize};
 use super::finish::taken_back;
 use super::landing;
 use crate::criteria::{self, DoneCriterion};
-use crate::gitops::TRANSPORT_ENV;
+use crate::gitops::{CommitIdentity, TRANSPORT_ENV};
 use crate::junit::{self, MAX_JUNIT_BYTES, PYTEST};
 use crate::phase0::folder::{self, FolderGuard};
 use crate::uxview::briefing::refresh_landing;
@@ -1357,57 +1358,11 @@ fn execute_undo_last_merge(
     )
 }
 
-/// A reverted tree of `undo_last_merge` in a scratch checkout, before its checks. Neither the
-/// database nor canonical `main` has changed, so dropping it leaves nothing behind.
-pub(crate) struct ReadyLastUndo {
-    target: UndoTarget,
-    prepared: PreparedRevert,
-}
-
-impl ReadyLastUndo {
-    /// The tree the checks run on, and which of them.
-    pub(crate) fn tree(&self) -> (&Path, RevertCheckScope) {
-        (&self.prepared.scratch, self.prepared.check_scope)
-    }
-
-    pub(crate) fn target(&self) -> &UndoTarget {
-        &self.target
-    }
-}
-
-/// Make the reverted tree of `undo_last_merge`, or say why there is none.
-///
-/// # Errors
-/// As [`execute_undo_last_merge_with_check`].
-pub(crate) fn prepare_undo_last_merge(
-    conn: &Connection,
-    canonical_repo: &Path,
-    source_repo: Option<&Path>,
-    guard: &FolderGuard,
-    goal_id: &str,
-    expected_merge_id: &str,
-) -> Result<Result<ReadyLastUndo, UndoLastOutcome>, UndoError> {
-    let target = match plan_undo_last_merge(conn, goal_id, expected_merge_id)? {
-        UndoLastPlan::Ready(t) => t,
-        UndoLastPlan::Stale => return Ok(Err(UndoLastOutcome::Stale)),
-    };
-    if let Some((branch, reason)) = earlier_undo_waits(conn, goal_id)? {
-        return Ok(Err(UndoLastOutcome::LandingBlocked { branch, reason }));
-    }
-    if let Err((branch, reason)) =
-        precheck_landing_at_main(conn, canonical_repo, source_repo, guard, goal_id)?
-    {
-        return Ok(Err(UndoLastOutcome::LandingBlocked { branch, reason }));
-    }
-    Ok(
-        match prepare_revert_commits(canonical_repo, std::slice::from_ref(&target))? {
-            PrepareResult::Ready(prepared) => Ok(ReadyLastUndo { target, prepared }),
-            PrepareResult::Conflict { merge_id, card_id } => {
-                Err(UndoLastOutcome::Conflict { merge_id, card_id })
-            }
-            PrepareResult::CasMismatch => Err(UndoLastOutcome::Stale),
-        },
-    )
+/// Who the revert commits are by: they reach the person's folder with the merges.
+fn reverted_by(source_repo: Option<&Path>, guard: &FolderGuard) -> CommitIdentity {
+    source_repo.map_or_else(CommitIdentity::manager, |source| {
+        folder::person_identity(source, guard.home.as_deref())
+    })
 }
 
 /// Execute `undo_last_merge` with a deterministic check callback invoked on the prepared scratch
@@ -1450,8 +1405,17 @@ where
         Ok(ready) => ready,
         Err(outcome) => return Ok(outcome),
     };
-    let (tree, scope) = ready.tree();
-    if !deterministic_check(tree, scope)? {
+
+    let who = reverted_by(source_repo, guard);
+    let prepared = match prepare_revert_commits(canonical_repo, slice::from_ref(&target), &who)? {
+        PrepareResult::Ready(p) => p,
+        PrepareResult::Conflict { merge_id, card_id } => {
+            return Ok(UndoLastOutcome::Conflict { merge_id, card_id });
+        }
+        PrepareResult::CasMismatch => return Ok(UndoLastOutcome::Stale),
+    };
+
+    if !deterministic_check(&prepared.scratch, prepared.check_scope)? {
         return Ok(UndoLastOutcome::ChecksFailed);
     }
     apply_undo_last_merge(conn, canonical_repo, source_repo, guard, ready, now)
@@ -1718,8 +1682,37 @@ where
         Ok(ready) => ready,
         Err(outcome) => return Ok(outcome),
     };
-    let (tree, scope) = ready.tree();
-    if !deterministic_check(tree, scope)? {
+
+    // Pre-check any active landed target BEFORE touching canonical main or SQLite so blocked
+    // checkouts (e.g. `git switch orch/G3`), symbolic refs, or diverged branches never leave
+    // canonical and source out of sync or turn retries into Stale.
+    let active_landing = active_landing_for_goal(conn, goal_id)?;
+    let prepared_landing = match active_landing {
+        Some(landed) => match precheck_landed_target(canonical_repo, source_repo, guard, &landed) {
+            Ok(prep) => Some(prep),
+            Err(reason) => {
+                return Ok(UndoGoalOutcome::LandingBlocked {
+                    branch: landed.branch,
+                    reason,
+                });
+            }
+        },
+        None => None,
+    };
+
+    let who = reverted_by(source_repo, guard);
+    let prepared = match prepare_revert_commits(canonical_repo, &targets, &who)? {
+        PrepareResult::Ready(p) => p,
+        PrepareResult::Conflict { merge_id, card_id } => {
+            return Ok(UndoGoalOutcome::Conflict {
+                merge_id: Some(merge_id),
+                card_id: Some(card_id),
+            });
+        }
+        PrepareResult::CasMismatch => return Ok(UndoGoalOutcome::Stale),
+    };
+
+    if !deterministic_check(&prepared.scratch, prepared.check_scope)? {
         return Ok(UndoGoalOutcome::ChecksFailed);
     }
     apply_undo_goal(conn, canonical_repo, source_repo, guard, ready, now)
@@ -2328,6 +2321,7 @@ fn apply_landed_target_revert(
 fn prepare_revert_commits(
     canonical_repo: &Path,
     targets: &[UndoTarget],
+    who: &CommitIdentity,
 ) -> Result<PrepareResult, UndoError> {
     let initial_main = rev_parse_commit(canonical_repo, "refs/heads/main")
         .ok_or(UndoError::GitFailed("canonical refs/heads/main missing"))?;
@@ -2378,10 +2372,7 @@ fn prepare_revert_commits(
             false,
             &["revert", "--no-edit", &target.commit_sha],
         )
-        .env("GIT_AUTHOR_NAME", "orch")
-        .env("GIT_AUTHOR_EMAIL", "orch@local")
-        .env("GIT_COMMITTER_NAME", "orch")
-        .env("GIT_COMMITTER_EMAIL", "orch@local")
+        .envs(who.env(None))
         .output()
         .map(|o| o.status.success())
         .unwrap_or(false);
@@ -3500,10 +3491,13 @@ pub(super) mod tests {
             UndoLastPlan::Ready(t) => t,
             other => panic!("expected Ready, got {other:?}"),
         };
-        let prepared = match prepare_revert_commits(&f2.canonical, &[target]).unwrap() {
-            PrepareResult::Ready(p) => p,
-            _ => panic!("expected prepared revert"),
-        };
+        let prepared =
+            match prepare_revert_commits(&f2.canonical, &[target], &CommitIdentity::manager())
+                .unwrap()
+            {
+                PrepareResult::Ready(p) => p,
+                _ => panic!("expected prepared revert"),
+            };
         orch_store::write(&mut f2.conn, |tx| {
             v4::insert_revert_merge(
                 tx,
@@ -3691,6 +3685,44 @@ pub(super) mod tests {
             .unwrap();
         assert_eq!(merge_count, 2);
         assert_eq!(v4::list_landings(&f.conn, "G3").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_revert_is_by_the_person_whose_folder_it_reaches() {
+        let mut f = RepoFixture::new();
+        git_ok(&f.source, &["config", "user.name", "Kim"]);
+        git_ok(&f.source, &["config", "user.email", "kim@example.com"]);
+        let who = |f: &RepoFixture| {
+            git_ok(
+                &f.canonical,
+                &["log", "-1", "--format=%an <%ae>|%cn", "main"],
+            )
+        };
+        let out = execute_undo_last_merge_with_check(
+            &mut f.conn,
+            &f.canonical,
+            Some(&f.source),
+            &FolderGuard::default(),
+            "G3",
+            "M2",
+            NOW + 1.0,
+            |_, _| Ok(true),
+        );
+        assert!(matches!(out, Ok(UndoLastOutcome::Undone { .. })));
+        assert_eq!(who(&f), "Kim <kim@example.com>|Kim");
+
+        git_ok(&f.source, &["config", "user.name", "Lee"]);
+        let out = execute_undo_goal_with_check(
+            &mut f.conn,
+            &f.canonical,
+            Some(&f.source),
+            &FolderGuard::default(),
+            "G3",
+            NOW + 2.0,
+            |_, _| Ok(true),
+        );
+        assert!(matches!(out, Ok(UndoGoalOutcome::Undone { .. })));
+        assert_eq!(who(&f), "Lee <kim@example.com>|Lee");
     }
 
     #[test]
@@ -4386,7 +4418,8 @@ pub(super) mod tests {
                 panic!("{lure:?}: no undo plan");
             };
             let PrepareResult::Ready(prepared) =
-                prepare_revert_commits(&folder.canonical, &targets).unwrap()
+                prepare_revert_commits(&folder.canonical, &targets, &CommitIdentity::manager())
+                    .unwrap()
             else {
                 panic!("{lure:?}: no revert");
             };

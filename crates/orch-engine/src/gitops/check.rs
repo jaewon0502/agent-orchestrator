@@ -84,6 +84,22 @@ impl CommitIdentity {
         }
     }
 
+    /// The name and address a person gave git, in any script. `None` for one that a commit
+    /// header cannot hold as it is.
+    #[must_use]
+    pub fn person(name: &str, email: &str) -> Option<Self> {
+        let fits = |s: &str| {
+            s.len() <= 256
+                && s.chars().any(char::is_alphanumeric)
+                && !s.chars().any(|c| c.is_control() || matches!(c, '<' | '>'))
+        };
+        let (name, email) = (name.trim(), email.trim());
+        (fits(name) && fits(email)).then(|| Self {
+            name: name.to_owned(),
+            email: email.to_owned(),
+        })
+    }
+
     /// [`MANAGER_NAME`] and [`MANAGER_EMAIL`].
     #[must_use]
     pub fn manager() -> Self {
@@ -322,6 +338,26 @@ mod tests {
     fn version_component_past_u64_reads_as_max() {
         let v = parse_git_version(b"git version 1.99999999999999999999999.3");
         assert_eq!(v, Some((1, u64::MAX, 3)));
+    }
+
+    #[test]
+    fn a_persons_name_may_be_in_any_script_but_not_break_the_header() {
+        let who = CommitIdentity::person(" 홍길동 ", "gildong@example.com").unwrap();
+        assert_eq!((who.name(), who.email()), ("홍길동", "gildong@example.com"));
+        for (name, email) in [
+            ("", "a@b"),
+            ("a", ""),
+            ("a <b>", "a@b"),
+            ("a", "a@b>"),
+            ("a\nb", "a@b"),
+            ("...", "a@b"),
+        ] {
+            assert_eq!(
+                CommitIdentity::person(name, email),
+                None,
+                "{name:?} {email:?}"
+            );
+        }
     }
 
     #[test]

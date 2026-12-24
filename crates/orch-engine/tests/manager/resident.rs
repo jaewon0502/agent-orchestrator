@@ -197,6 +197,11 @@ fn resident_runs_red_pin_build_review_and_merge_without_named_commands() {
             [source.to_str().unwrap()],
         )
         .unwrap();
+    for (key, value) in [("name", "홍길동"), ("email", "gildong@example.com")] {
+        let key = format!("user.{key}");
+        let args = ["-C", source.to_str().unwrap(), "config", &key, value];
+        f.git.git.run(&args, &Run::default()).unwrap();
+    }
     let pool = Script::default();
     let mut judge = ReviewScript {
         calls: 0,
@@ -259,6 +264,14 @@ fn resident_runs_red_pin_build_review_and_merge_without_named_commands() {
     assert_eq!(judge.calls, 2);
     assert_eq!(f.records(), 2);
     assert_eq!(f.git.rev_parse("refs/heads/main^").unwrap(), initial);
+    // The commit is by the person whose repository it reaches.
+    let args = ["log", "-1", "--format=%an <%ae>|%cn <%ce>", "main"];
+    let who = f.git.run(&args, Run::default()).unwrap().stdout;
+    let person = "홍길동 <gildong@example.com>";
+    assert_eq!(
+        String::from_utf8(who).unwrap(),
+        format!("{person}|{person}\n")
+    );
     for (path, expected) in [("calc.py", code), ("test_calc.py", TEST)] {
         let blob = f
             .git

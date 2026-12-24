@@ -308,6 +308,8 @@ impl Home {
             dirs.create(home.0.join(dir)).unwrap();
         }
         let at = home.0.to_str().unwrap();
+        let person = "[user]\n\tname = 김하나\n\temail = hana@example.invalid\n";
+        fs::write(home.0.join(".gitconfig"), person).unwrap();
         for name in ["python3", "python"] {
             script(&home.0.join("bin").join(name), "#!/bin/sh\nexit 1\n");
         }
@@ -834,6 +836,12 @@ fn a_goal_goes_from_a_sentence_to_its_landing_and_back_on_the_real_screen() {
     assert_eq!(
         shown("tests/test_whole_test.py"),
         "# needs src/notes/add.py\n"
+    );
+    // The person's own git config names who the landed commits are by.
+    let by = home.git(&["log", "--format=%an <%ae>", "main..orch/G1"]);
+    assert!(
+        by.lines().all(|l| l == "김하나 <hana@example.invalid>"),
+        "{by}"
     );
     let landed = home.git(&["rev-list", "--count", "main..orch/G1"]);
 

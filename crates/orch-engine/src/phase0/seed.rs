@@ -24,9 +24,6 @@ use crate::diff::valid_relative_path;
 use crate::hex;
 
 const ZERO_OID: &str = "0000000000000000000000000000000000000000";
-/// Author and committer of the Seed commit, as `-c` options.
-pub(super) const SEED_IDENTITY: &[&str] = &["user.name=orch", "user.email=orch@local"];
-
 /// Inputs for Screen 2 deterministic repository seeding.
 #[derive(Clone, Copy, Debug)]
 pub struct SeedRequest<'a> {
@@ -252,6 +249,11 @@ pub fn prepare_seed(
             _ => return Err(SeedError::GitFailed("diff of staged seed files failed")),
         };
     let candidate_seed_sha = if has_staged || (seeds && initial_main.is_none()) {
+        let who = folder::person_identity(req.source_repo, req.guard.home.as_deref()).env(None);
+        let who: Vec<_> = who
+            .iter()
+            .map(|(key, value)| (*key, value.as_str()))
+            .collect();
         let commit_ok = git::run(
             &scratch,
             &[
@@ -264,8 +266,8 @@ pub fn prepare_seed(
             Opts {
                 limits: WHOLE_REPO,
                 read_only: false,
-                config: SEED_IDENTITY,
-                env: &[],
+                config: &[],
+                env: &who,
             },
         )
         .is_some();
@@ -989,7 +991,8 @@ mod tests {
             ],
         )
         .unwrap();
-        assert_eq!(who, b"orch <orch@local>|orch <orch@local>\n");
+        let manager = "agent-orchestrator <orch@localhost>";
+        assert_eq!(who, format!("{manager}|{manager}\n").as_bytes());
         assert_eq!(
             rev_parse_commit(&source, "refs/heads/main").as_deref(),
             Some(out.seed_sha.as_str())

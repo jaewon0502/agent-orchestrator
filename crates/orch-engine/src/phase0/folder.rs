@@ -24,6 +24,7 @@ use std::time::Instant;
 use orch_contract::{FolderInfo, FolderKind};
 
 use super::git::{self, Limits, Opts};
+use crate::gitops::CommitIdentity;
 
 /// Maximum entries read per directory when scanning for manifests and languages.
 const MAX_SCAN_ENTRIES: usize = 256;
@@ -845,6 +846,57 @@ fn global_excludes(dir: &Path, home: &Path, xdg: Option<OsString>) -> Option<OsS
     Some(xdg.join("ignore").into_os_string())
 }
 
+/// Who the commits are by that land in the repository `repo` (DESIGN.md §9.1): the `user.name`
+/// and `user.email` its git config gives, with the config of the person at `home` below its
+/// own. [`CommitIdentity::manager`] when git knows none.
+pub(crate) fn person_identity(repo: &Path, home: Option<&Path>) -> CommitIdentity {
+    identity_under(repo, home, std::env::var_os("XDG_CONFIG_HOME"))
+}
+
+fn identity_under(repo: &Path, home: Option<&Path>, xdg: Option<OsString>) -> CommitIdentity {
+    // Each read has the repository's own config over one of the two files of the person, the
+    // stronger one first. Without any, the repository's own config is left.
+    let home = home.and_then(Path::to_str).unwrap_or_default();
+    let mut files = Vec::new();
+    if !home.is_empty() {
+        let xdg = xdg
+            .filter(|v| !v.is_empty())
+            .map_or_else(|| Path::new(home).join(".config"), PathBuf::from);
+        files.extend([Path::new(home).join(".gitconfig"), xdg.join("git/config")]);
+    }
+    let mut reads: Vec<_> = files
+        .iter()
+        .filter(|file| file.exists())
+        .filter_map(|file| Some(vec![("HOME", home), ("GIT_CONFIG_GLOBAL", file.to_str()?)]))
+        .collect();
+    if reads.is_empty() {
+        reads.push(Vec::new());
+    }
+    let (mut name, mut email) = (None, None);
+    for env in &reads {
+        let args = ["config", "-z", "--get-regexp", "^user\\.(name|email)$"];
+        let opts = Opts {
+            env,
+            ..screen0_opts(git::REF, &[])
+        };
+        let out = git::run(repo, &args, opts).unwrap_or_default();
+        let (mut its_name, mut its_email) = (None, None);
+        // The last value of a key is the one that counts.
+        for entry in String::from_utf8_lossy(&out).split('\0') {
+            match entry.split_once('\n') {
+                Some(("user.name", v)) => its_name = Some(v.to_owned()),
+                Some(("user.email", v)) => its_email = Some(v.to_owned()),
+                _ => {}
+            }
+        }
+        name = name.or(its_name);
+        email = email.or(its_email);
+    }
+    name.zip(email)
+        .and_then(|(name, email)| CommitIdentity::person(&name, &email))
+        .unwrap_or_else(CommitIdentity::manager)
+}
+
 /// Make the plain folder `dir` a repository whose one commit on `main` holds its files (§25.1
 /// `git_init`), but not those that the ignore file of the person at `home` lists. `false` when
 /// git failed: the folder is then as it was.
@@ -864,11 +916,17 @@ pub(crate) fn make_repository(dir: &Path, home: Option<&Path>) -> bool {
             },
         };
     let excludes: Vec<&str> = excludes.as_deref().into_iter().collect();
+    let who = person_identity(dir, home).env(None);
+    let env: Vec<(&str, &str)> = SCREEN0_ENV
+        .iter()
+        .copied()
+        .chain(who.iter().map(|(key, value)| (*key, value.as_str())))
+        .collect();
     let opts = |limits, config| Opts {
         limits,
         read_only: false,
         config,
-        env: SCREEN0_ENV,
+        env: &env,
     };
     let steps: [(&[&str], Opts<'_>); 3] = [
         (
@@ -878,7 +936,7 @@ pub(crate) fn make_repository(dir: &Path, home: Option<&Path>) -> bool {
         (&["add", "-A"], opts(git::WHOLE_REPO, &excludes)),
         (
             &["commit", "-q", "--allow-empty", "-m", "Start"],
-            opts(git::WHOLE_REPO, super::seed::SEED_IDENTITY),
+            opts(git::WHOLE_REPO, &[]),
         ),
     ];
     let made = steps
@@ -2656,6 +2714,34 @@ mod tests {
             let found = global_excludes(&dir, &home, None).expect("readable");
             assert_eq!(PathBuf::from(found), home.join(ignore), "{config}: {text}");
         }
+    }
+
+    #[test]
+    fn commits_are_by_the_person_git_knows_in_that_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let dir = tmp.path().join("project");
+        fs::create_dir_all(home.join(".config/git")).unwrap();
+        fs::create_dir(&dir).unwrap();
+        let who = || {
+            let who = identity_under(&dir, Some(&home), None);
+            format!("{} <{}>", who.name(), who.email())
+        };
+        let nobody = "agent-orchestrator <orch@localhost>";
+        assert_eq!(who(), nobody);
+        fs::write(home.join(".config/git/config"), "[user]\n\tname = Xdg\n").unwrap();
+        assert_eq!(who(), nobody, "a name without an address");
+        fs::write(home.join(".gitconfig"), "[user]\n\temail = a@b.kr\n").unwrap();
+        assert_eq!(who(), "Xdg <a@b.kr>");
+        let both = "[user]\n\temail = a@b.kr\n\tname = 김 영희\n";
+        fs::write(home.join(".gitconfig"), both).unwrap();
+        assert_eq!(who(), "김 영희 <a@b.kr>");
+        assert!(make_repository(&dir, Some(&home)));
+        let log = ["log", "-1", "--format=%an <%ae>"];
+        let out = git::run(&dir, &log, screen0_opts(git::REF, &[])).unwrap();
+        assert_eq!(out, "김 영희 <a@b.kr>\n".as_bytes());
+        run_git(&dir, &["config", "user.name", "Work"]);
+        assert_eq!(who(), "Work <a@b.kr>");
     }
 
     #[test]

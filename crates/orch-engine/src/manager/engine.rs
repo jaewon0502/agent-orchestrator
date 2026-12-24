@@ -111,6 +111,8 @@ pub struct Engine<'a> {
     pub(super) places: Option<super::places::Places<'a>>,
     pub(super) admission: Option<&'a mut dyn super::places::Admission>,
     pub(super) worktrees: Option<&'a std::path::Path>,
+    /// The person's home, whose git config names them when a merge is committed.
+    pub(super) home: Option<&'a std::path::Path>,
     pub(super) retry_at: BTreeMap<String, f64>,
     pub(super) stops: Vec<StopRow>,
     unavailable: orch_store::routes::Unavailable,
@@ -164,6 +166,7 @@ impl<'a> Engine<'a> {
             places: None,
             admission: None,
             worktrees: None,
+            home: None,
             retry_at: BTreeMap::new(),
             stops: Vec::new(),
             unavailable: Default::default(),

@@ -2,6 +2,7 @@
 //! re-evaluate the patch, the main it saw, and the lineage's FAILs before CAS.
 
 use std::collections::HashMap;
+use std::path::Path;
 
 use orch_mergeq::{CommitOutcome, RecoveryKind};
 use orch_store::work::{MergeMove, MergeRow};
@@ -22,6 +23,7 @@ use crate::mergeq::{
     ReuseCode, Stamp, VerdictLookup,
 };
 use crate::model::{Card, CardKind, CardState, HoldKind};
+use crate::phase0::folder::person_identity;
 use crate::pystr::py_prefix;
 use crate::redact::redact;
 use crate::sizing::effective_size;
@@ -252,22 +254,21 @@ impl Engine<'_> {
                 );
             }
         };
-        let passed = if c.spec.end_to_end {
-            // Queued without a patch: its verdict is the one its tests were pinned on.
-            work::latest_verdict_for_card(self.conn, &c.id)?
-                .filter(|v| v.attempt_id == a.id && v.verdict == "PASS")
-        } else {
-            row.patch_id
-                .as_deref()
-                .filter(|p| !p.is_empty())
-                .map(|p| work::find_pass_by_patch_id(self.conn, &c.id, p, true, None))
-                .transpose()?
-                .flatten()
-        };
+        let passed = row
+            .patch_id
+            .as_deref()
+            .filter(|p| !p.is_empty())
+            .map(|p| work::find_pass_by_patch_id(self.conn, &c.id, p, true, None))
+            .transpose()?
+            .flatten();
+        let repo =
+            work::get_repo(self.conn, self.repo)?.ok_or(Error::Invalid("unknown repository"))?;
+        let who = person_identity(Path::new(&repo.source_path), self.home);
         let stamp = Stamp {
             attempt_id: Some(&a.id),
             verdict_id: passed.as_ref().map(|v| v.id.as_str()),
             now: Some(self.now()),
+            identity: Some(&who),
         };
         let strip = if c.spec.end_to_end {
             &[][..]
@@ -400,7 +401,7 @@ impl Engine<'_> {
             .verdict_id
             .filter(|id| Some(id) != cand.verdict_id.as_ref())
         {
-            mergeq::with_verdict(self.git, &cand, &id, Some(now), LOCK)?
+            mergeq::with_verdict(self.git, &cand, &id, Some(now), Some(&who), LOCK)?
         } else {
             cand
         };
