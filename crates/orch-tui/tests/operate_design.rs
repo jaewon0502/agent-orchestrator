@@ -97,6 +97,8 @@ fn one_key_each_moves_the_landing_and_the_reserve_on_from_the_shown_version() {
         }]);
         let mut r = Rig::start(&data, 7.0, OPERATE);
         r.key(key);
+        // The request goes out on another thread.
+        r.until("request", |r| !r.sent().is_empty() || !r.screen.busy());
         r.settle();
         let sent = r.sent();
         let Some(request) = sent.first() else {

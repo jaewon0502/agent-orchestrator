@@ -712,6 +712,7 @@ ui.operate.edit.kept = "편집기에서 고친 글이 아직 반영되지 않았
 ui.operate.edit.failed = "편집기를 열거나 읽지 못했습니다. EDITOR 환경 변수를 확인하세요."
 ui.operate.edit.nothing = "바뀐 내용이 없어 보내지 않았습니다. 창이 따로 뜨는 편집기는 닫을 때까지 기다리게 하세요. 예: EDITOR='code --wait'"
 ui.operate.edit.moved = "쓰는 사이에 새 판이 나와 보내지 않았습니다. v를 누르면 새 판과 쓰던 글이 함께 열립니다."
+ui.operate.edit.making = "설계안을 다시 만드는 중이라 보내지 않았습니다. 고친 글은 이 화면을 닫을 때까지 남아 있고, 만들기가 끝나면 v로 다시 열 수 있습니다."
 ui.operate.edit.left = "쓰는 사이에 이 목표가 설계 단계를 지나 보내지 않았습니다. 고친 글은 이 화면을 닫을 때까지 남아 있고, 목표가 설계 단계로 돌아오면 v로 다시 열 수 있습니다."
 ui.operate.edit.folder_closed = "편집기에서 돌아왔습니다. 다 고쳤으면 이 화면에서 끝났다고 알려 주세요."
 ui.operate.connect.done = "연결 명령이 끝났습니다. 확인된 상태는 곧 이 화면에 나옵니다."

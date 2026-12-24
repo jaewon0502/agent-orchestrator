@@ -8,7 +8,7 @@ use crate::{
     interaction::external,
     maedeup::{mapping::plain, terminal::AtKeyboard},
 };
-use orch_contract::{ActionResult, Blueprint, BlueprintRef};
+use orch_contract::{ActionResult, BlueprintRef};
 use std::{collections::HashMap, io, mem, path::PathBuf, process::Command, time::Instant};
 
 pub enum Job {
@@ -90,8 +90,8 @@ pub(super) struct Hand {
 
 impl Hand {
     /// Whether the person's text about this design waits to be opened again.
-    pub fn keeps(&self, bp: &Blueprint) -> bool {
-        self.designs.get(&bp.goal_id).is_some_and(Design::waits)
+    pub fn keeps(&self, goal_id: &str) -> bool {
+        self.designs.get(goal_id).is_some_and(Design::waits)
     }
 
     /// The last request has its answer.
@@ -317,7 +317,16 @@ impl Operate {
         let ready = self.ready(now);
         if self.frame.is_some() {
             match self.changeable() {
-                None => return self.tell(T::DesignLeft),
+                None => {
+                    let making = self
+                        .session()
+                        .is_some_and(|s| s.phase == Phase::Blueprint && s.blueprint.is_none());
+                    return self.tell(if making {
+                        T::DesignMaking
+                    } else {
+                        T::DesignLeft
+                    });
+                }
                 Some(shown) if shown != base => return self.tell(T::DesignMoved),
                 Some(_) => {}
             }

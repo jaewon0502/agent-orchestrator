@@ -346,7 +346,7 @@ impl Operate {
 
     pub(super) fn draw_design(&self, l: Locale, bp: &Blueprint, out: &mut Vec<Line<'static>>) {
         violations(l, &bp.violations, out);
-        if self.hand.keeps(bp) {
+        if self.hand.keeps(&bp.goal_id) {
             out.push(Line::from(span(T::HandKept.text(l), GOLD)));
         }
         let before = self.history.before(bp);

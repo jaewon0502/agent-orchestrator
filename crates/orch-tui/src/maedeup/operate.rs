@@ -1187,7 +1187,10 @@ impl Operate {
                                     q.question_id == *question_id && q.prompt.text == *prompt
                                 })
                         }
-                        Purpose::Blueprint => s.phase == Phase::Blueprint && s.blueprint.is_some(),
+                        Purpose::Blueprint => {
+                            s.phase == Phase::Blueprint
+                                && (s.blueprint.is_some() || self.design_failed(s))
+                        }
                         Purpose::Plan => matches!(s.phase, Phase::Planning | Phase::Launching),
                         Purpose::Goal | Purpose::Page { .. } => false,
                     }

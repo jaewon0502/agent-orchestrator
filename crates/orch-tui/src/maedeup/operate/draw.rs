@@ -510,7 +510,11 @@ impl Operate {
                 }
                 match &s.blueprint {
                     Some(bp) => self.draw_design(l, bp, &mut lines),
-                    None if failed => {}
+                    None if failed => {
+                        if self.hand.keeps(&s.goal_id) {
+                            lines.push(Line::from(span(T::HandKept.text(l), GOLD)));
+                        }
+                    }
                     None => lines.push(self.waiting(l, s, T::MakingBlueprint)),
                 }
             }
