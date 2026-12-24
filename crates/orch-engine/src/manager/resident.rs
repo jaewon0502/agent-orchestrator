@@ -184,6 +184,9 @@ const FREE_DISK_EVERY_S: f64 = 600.0;
 /// Seconds a foreground manager without a screen or anything to do stays (§26.7).
 const UNWATCHED_END: f64 = 60.0;
 
+/// The refused requests kept while the database takes none.
+const REFUSALS_KEPT: usize = 256;
+
 /// The guard of undo recovery before the human socket is bound: the state root, as the human
 /// board's own guard holds it, so recovery runs no git in a source repository inside it.
 fn source_guard(paths: &StatePaths) -> FolderGuard {
@@ -324,6 +327,8 @@ struct Humans {
     facts: EngineFacts,
     /// Requests the socket refused, from its threads, until the manager writes them down.
     refusals: mpsc::Receiver<Refusal>,
+    /// Those of them the database has not taken yet, the newest [`REFUSALS_KEPT`].
+    unwritten: Vec<Refusal>,
     stopper: Stopper,
     thread: Option<std::thread::JoinHandle<std::io::Result<()>>>,
 }
@@ -761,6 +766,7 @@ impl<'a, P: Pool> Resident<'a, P> {
             desk,
             facts,
             refusals,
+            unwritten: Vec::new(),
             stopper,
             thread: Some(thread),
         });
@@ -1020,16 +1026,18 @@ impl<'a, P: Pool> Resident<'a, P> {
     /// Write down what the socket refused or limited (§2.1). The server gives the same refusal
     /// at most once a minute.
     fn note_refusals(&mut self) -> Result<()> {
-        let Some(humans) = self.humans.as_ref() else {
+        let Some(humans) = self.humans.as_mut() else {
             return Ok(());
         };
-        let refusals: Vec<_> = humans.refusals.try_iter().collect();
-        if refusals.is_empty() {
+        humans.unwritten.extend(humans.refusals.try_iter());
+        let over = humans.unwritten.len().saturating_sub(REFUSALS_KEPT);
+        humans.unwritten.drain(..over);
+        if humans.unwritten.is_empty() {
             return Ok(());
         }
         let now = self.clock.now();
         orch_store::write(&mut self.conn, |tx| {
-            for refusal in &refusals {
+            for refusal in &humans.unwritten {
                 let mut about = serde_json::json!({
                     "about": "peer_refused",
                     "reason": refusal.reason,
@@ -1050,6 +1058,7 @@ impl<'a, P: Pool> Resident<'a, P> {
             }
             Ok(())
         })?;
+        humans.unwritten.clear();
         Ok(())
     }
 
@@ -3494,6 +3503,76 @@ pub(super) mod tests {
             );
         }
         Ok(())
+    }
+
+    /// What was refused is written down once the database takes it again.
+    #[test]
+    fn a_refusal_that_could_not_be_written_is_kept_for_later() -> Test {
+        let tmp = tempfile::tempdir()?;
+        let (paths, db) = startable(tmp.path())?;
+        let mut measure = roomy;
+        let mut resident = Resident::open(
+            &paths,
+            "R1",
+            Path::new("/usr/bin/python3"),
+            Seats::default(),
+            &mut measure,
+            &At,
+        )?;
+        resident.serve_humans(operating())?;
+        let (send, refusals) = mpsc::channel();
+        resident.humans.as_mut().ok_or("no screens")?.refusals = refusals;
+        let refuse = |name: String| {
+            send.send(Refusal {
+                reason: "agent_cli_ancestor".to_owned(),
+                level: PeerLevel::Deny,
+                op: None,
+                name: Some(name),
+            })
+        };
+        let names = |db: &Connection| -> Test<Vec<String>> {
+            Ok(db
+                .prepare(
+                    "SELECT payload ->> 'name' FROM events WHERE kind = 'peer_refused' ORDER BY n",
+                )?
+                .query_map([], |r| r.get(0))?
+                .collect::<std::result::Result<_, _>>()?)
+        };
+        db.execute_batch(
+            "CREATE TRIGGER full BEFORE INSERT ON events WHEN NEW.kind = 'peer_refused' \
+             BEGIN SELECT RAISE(ABORT, 'full'); END",
+        )?;
+        refuse("first".to_owned())?;
+        resident.publish();
+        refuse("second".to_owned())?;
+        resident.publish();
+        assert!(names(&db)?.is_empty());
+        db.execute_batch("DROP TRIGGER full")?;
+        resident.publish();
+        resident.publish();
+        assert_eq!(names(&db)?, ["first", "second"]);
+
+        for n in 0..=REFUSALS_KEPT {
+            refuse(n.to_string())?;
+        }
+        resident.publish();
+        let kept = names(&db)?.split_off(2);
+        assert_eq!(kept.len(), REFUSALS_KEPT);
+        assert_eq!(kept[0], "1", "the oldest goes first");
+        Ok(())
+    }
+
+    fn operating() -> ServerOptions {
+        ServerOptions::new(Arc::new(|_| {
+            crate::human::server::PeerContext::new(
+                None,
+                crate::peercheck::PeerVerdict {
+                    level: PeerLevel::Operate,
+                    reasons: Vec::new(),
+                    agent: None,
+                },
+            )
+        }))
     }
 
     #[test]
