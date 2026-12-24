@@ -477,5 +477,12 @@ fn main() -> io::Result<()> {
             r#"{{"event":"result","result":{{"status":"{status}",{answer},"usage":{{"input_tokens":100,"output_tokens":20,"cache_read_tokens":10}}}}}}"#
         );
     }
+    io::stdout().flush()?;
+    if prompt.contains("STAYS_AFTER") {
+        std::thread::sleep(std::time::Duration::from_secs(120));
+    }
+    if prompt.contains("KILLED_AFTER") {
+        std::process::abort();
+    }
     Ok(())
 }

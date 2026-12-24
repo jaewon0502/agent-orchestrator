@@ -181,6 +181,10 @@ struct Rules {
     errors: HashMap<(u64, u64), u32>,
     error: Option<(String, u32, Duration)>,
     hit: Option<Hit>,
+    /// The turn gave its result and has called no tool since.
+    over: bool,
+    /// The CLI stayed for [`STALL`] after that: it is ended, and its result stands.
+    idle: bool,
 }
 
 impl Rules {
@@ -198,11 +202,17 @@ impl Rules {
             errors: HashMap::new(),
             error: None,
             hit: None,
+            over: false,
+            idle: false,
         }
     }
 
     fn hit(&mut self, hit: Hit) {
         self.hit.get_or_insert(hit);
+    }
+
+    fn ends(&self) -> bool {
+        self.hit.is_some() || self.idle
     }
 
     fn active(&mut self, now: Duration) {
@@ -220,6 +230,7 @@ impl Rules {
                 self.streak = None;
                 self.errors.clear();
                 self.error = None;
+                self.over = true;
             }
             _ => {}
         }
@@ -230,6 +241,7 @@ impl Rules {
         if id.is_some_and(|id| !self.seen.insert(id.clone())) {
             return;
         }
+        self.over = false;
         let key = call_key(tool);
         if let Some(id) = id {
             self.pending
@@ -323,7 +335,9 @@ impl Rules {
             self.hit(Hit::NoResult { tool, minutes });
         }
         let quiet = now.saturating_sub(self.active);
-        if quiet >= STALL {
+        if quiet >= STALL && self.over {
+            self.idle = true;
+        } else if quiet >= STALL {
             let minutes = quiet.as_secs() / 60;
             self.hit(Hit::Stall { minutes });
         }
@@ -491,7 +505,7 @@ impl Watch {
     fn collect(&self, pace: Pace, snapshot: &mut impl FnMut() -> Option<String>) {
         let mut next = pace.every;
         let mut state = self.lock();
-        while state.ended.is_none() && state.rules.hit.is_none() {
+        while state.ended.is_none() && !state.rules.ends() {
             let now = self.start.elapsed();
             if now >= next || state.rules.wants_snapshot() {
                 next = now + pace.every;
@@ -515,7 +529,7 @@ impl Watch {
             if state.stop.is_some() {
                 state.rules.tick(self.start.elapsed());
             }
-            if state.rules.hit.is_some() {
+            if state.rules.ends() {
                 break;
             }
             state = self
@@ -528,9 +542,10 @@ impl Watch {
     }
 }
 
-/// Ends the turn of a hit rule, without holding the lock while it does.
+/// Ends the turn of a hit rule, or a CLI that stays after its result, without holding the
+/// lock while it does.
 fn end(mut state: MutexGuard<'_, State>) {
-    if state.ended.is_some() || state.rules.hit.is_none() {
+    if state.ended.is_some() || !state.rules.ends() {
         return;
     }
     let stop = state.stop.take();
@@ -871,6 +886,31 @@ mod tests {
         assert!(!rules.wants_snapshot());
         rules.snapshot("start", Duration::from_secs(1));
         assert_eq!(rules.hit, None);
+    }
+
+    #[test]
+    fn a_cli_that_stays_after_the_result_is_ended_and_the_result_stands() {
+        let watch = Watch::new("start", HOUR);
+        let (stopped, stop) = std::sync::mpsc::channel();
+        watch.on_hit(move || stopped.send(()).unwrap());
+        watch.heard(&[call("a", "Bash", "make"), result()]);
+        let tick = |quiet| {
+            let mut state = watch.lock();
+            let now = state.rules.active + minutes(quiet);
+            state.rules.tick(now);
+            end(state);
+        };
+        tick(9);
+        assert!(stop.try_recv().is_err());
+        tick(10);
+        assert!(stop.try_recv().is_ok());
+        assert!(watch.judge(Ok(())).is_ok() && watch.failure().is_none());
+        // A turn that went on after its result can stall like any other.
+        let mut rules = Rules::new("start", HOUR);
+        rules.event(&result(), Duration::ZERO);
+        rules.event(&call("b", "Bash", "make"), Duration::ZERO);
+        rules.tick(minutes(10));
+        assert_eq!(rules.hit, Some(Hit::Stall { minutes: 10 }));
     }
 
     /// The collector was still reading the worktree when the CLI had ended by itself.

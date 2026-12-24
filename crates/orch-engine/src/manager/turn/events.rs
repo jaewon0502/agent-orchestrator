@@ -383,6 +383,11 @@ fn killed(status: ExitStatus) -> bool {
     status.signal() == Some(libc::SIGKILL) || status.code() == Some(128 + libc::SIGKILL)
 }
 
+/// By any signal, seen here or passed on.
+pub(super) fn signalled(status: ExitStatus) -> bool {
+    matches!(status.code(), None | Some(129..=159))
+}
+
 /// Whether one run of this CLI may take another turn after its result. A Claude worker's does
 /// when a command that it left in the background ends: the same session starts again, with an
 /// init and a result of its own.
@@ -402,6 +407,8 @@ pub(super) struct Stream {
     /// The session of the accepted init.
     session: Option<String>,
     result: Option<ResultEvent>,
+    /// A tool was called after the result: the run is at work again.
+    resumed: bool,
     upgrade: bool,
     auth: bool,
     unavailable: bool,
@@ -449,6 +456,17 @@ impl Stream {
         let result = self.result.as_ref()?;
         result.usage?;
         Some(usage(&result.served_models, result.usage, model)).filter(|u| u.ledger().is_some())
+    }
+
+    /// Whether the CLI gave its answer and does nothing for this turn any more. What ends the
+    /// CLI after that says nothing about the work.
+    pub fn delivered(&self) -> bool {
+        let answer = |r: &ResultEvent| {
+            !r.is_error
+                && matches!(r.subtype.as_deref(), None | Some("success"))
+                && r.structured.is_some()
+        };
+        !self.resumed && self.result.as_ref().is_some_and(answer)
     }
 
     pub fn failure(&self, error: WorkerFailure) -> Failure {
@@ -588,7 +606,10 @@ impl Stream {
                     self.session = init.session_id;
                 }
                 EventBody::ToolUse(_) if over && !again => return Err(Drift),
-                EventBody::ToolUse(tool) => self.tool(launch, &tool)?,
+                EventBody::ToolUse(tool) => {
+                    self.resumed = over;
+                    self.tool(launch, &tool)?;
+                }
                 EventBody::ToolResult(done) => self.done(done)?,
                 EventBody::Result(mut result) => {
                     if live.has_secrets()
@@ -611,6 +632,7 @@ impl Stream {
                         result.structured = earlier.structured;
                     }
                     self.result = Some(result);
+                    self.resumed = false;
                     if over && !again {
                         return Err(Drift);
                     }
@@ -756,7 +778,7 @@ impl Stream {
             WorkerFailure::NotStarted
         } else if !self.rate && !self.transient && killed(status) {
             WorkerFailure::Killed
-        } else if self.rate || self.transient || matches!(status.code(), None | Some(129..=159)) {
+        } else if self.rate || self.transient || signalled(status) {
             Transient
         } else if !self.initialized || (success && missing) {
             Drift
@@ -1661,6 +1683,27 @@ mod tests {
         let mut failed = answer(8, None);
         failed["is_error"] = json!(true);
         assert!(run(failed).is_err());
+    }
+
+    #[test]
+    fn an_answer_is_delivered_until_the_run_calls_a_tool_again() {
+        let init = json!({"type":"init","session":"a"});
+        let tool = json!({"type":"tool"});
+        let first = answer(4, Some("first"));
+        let mut failed = answer(4, None);
+        failed["is_error"] = json!(true);
+        for (delivered, lines) in [
+            (false, vec![&init, &tool]),
+            (true, vec![&init, &tool, &first]),
+            (true, vec![&init, &first, &init]),
+            (false, vec![&init, &first, &init, &tool]),
+            (true, vec![&init, &first, &init, &tool, &first]),
+            (false, vec![&init, &first, &failed]),
+        ] {
+            let lines: Vec<_> = lines.into_iter().cloned().collect();
+            let (s, ended) = run_of("claude", Role::R1, &lines);
+            assert_eq!((ended, s.delivered()), (Ok(()), delivered), "{lines:?}");
+        }
     }
 
     #[test]

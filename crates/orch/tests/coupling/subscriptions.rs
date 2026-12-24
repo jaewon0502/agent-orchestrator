@@ -323,6 +323,20 @@ fn exercise(harness: &str, version: &str, inside: &str, keychain: bool) {
         assert!(matches!(went_on, WorkResult::Collected(_)), "{went_on:?}");
         assert_eq!(delivered(), (true, 1));
         assert!(wip("A14").is_some());
+        // A CLI that does not end by itself after its answer takes nothing from it.
+        let killed = worker("A15", "KILLED_AFTER");
+        assert!(matches!(killed, WorkResult::Collected(_)), "{killed:?}");
+        let workdir = private_dir(paths.root.join("work/limit"));
+        let answered = Observe(reserve().unwrap().unwrap()).invoke(Request {
+            workdir: &workdir,
+            offering: &offering,
+            effort: offering.effort.as_deref(),
+            prompt: "Write notes.txt STAYS_AFTER",
+            write_deny: &[],
+            timeout: std::time::Duration::from_secs(4),
+        });
+        assert!(answered.is_ok());
+        fs::remove_dir_all(workdir).unwrap();
         // The rule for equal errors reads what Claude reported of each: three different ones
         // are no loop.
         let done = worker("A12", "OTHER_ERRORS_CASE");
