@@ -61,8 +61,8 @@ fn d_shows_the_change_of_that_card_alone() {
     assert!(r.none_sent());
 }
 
-#[test]
-fn x_holds_the_change_and_its_release_asks_first() {
+/// The page with the second change put aside and the row of its hold selected.
+fn put_aside() -> Rig {
     let mut r = asked();
     r.press(crossterm::event::KeyCode::Down);
     r.settle();
@@ -79,6 +79,32 @@ fn x_holds_the_change_and_its_release_asks_first() {
         r.press(crossterm::event::KeyCode::Down);
         r.settle();
     }
+    r
+}
+
+#[test]
+fn d_on_the_hold_offers_another_way_than_merging_it() {
+    let mut r = put_aside();
+    r.key('d');
+    r.until_shown("카드 건너뛰기");
+    let page = r.draw();
+    assert!(page.contains("@router.get(\"/orders\")"), "{page}");
+    r.settle();
+    r.key('1');
+    r.until_shown(ko(T::AskHint));
+    "keep the old path".chars().for_each(|c| r.key(c));
+    r.settle();
+    r.enter();
+    r.idle();
+    assert_eq!(
+        r.kinds(),
+        [ActionKind::OneWayHold, ActionKind::HoldRetryHint]
+    );
+}
+
+#[test]
+fn x_holds_the_change_and_its_release_asks_first() {
+    let mut r = put_aside();
     r.enter();
     r.until_shown(ko(T::KeysDialog));
     r.settle();

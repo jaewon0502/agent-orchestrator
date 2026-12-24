@@ -392,12 +392,9 @@ pub(super) fn row_step(s: &Snapshot, row: &TodoItem, key: &str) -> Option<Step> 
     }))
 }
 
-/// A diagnosis exists for a held card, except for a hard-to-undo change a person held back.
+/// A diagnosis exists for a held card.
 fn diagnosable(s: &Snapshot, item: &TodoItem) -> bool {
-    item.kind == TodoKind::Unhold
-        && card(s, item)
-            .and_then(|c| c.hold.as_ref())
-            .is_some_and(|h| h.hold_kind != HoldKind::OneWay)
+    item.kind == TodoKind::Unhold && card(s, item).is_some_and(|c| c.hold.is_some())
 }
 
 /// The page a row's lookup opens.
