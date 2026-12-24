@@ -13,7 +13,8 @@ pub struct Work<'a> {
     pub goal_prompt: &'a str,
     pub full_test: Option<&'a crate::model::DoneCriterion>,
     pub handoff: Option<&'a serde_json::Value>,
-    pub e2e_after_build: bool,
+    /// A test card that starts after a build of its goal merged.
+    pub test_after_build: bool,
     pub attempt_id: &'a str,
     pub offering: &'a Offering,
     pub effort: Option<&'a str>,
