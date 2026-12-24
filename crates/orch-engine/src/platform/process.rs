@@ -115,6 +115,10 @@ fn row(pid: i32) -> Option<ProcRow> {
         return None;
     }
     let cmdline = std::fs::read(dir.join("cmdline")).ok()?;
+    if cmdline.is_empty() {
+        // The kernel sets the arguments a moment after the program is in place.
+        return None;
+    }
     let args = cmdline.strip_suffix(&[0]).unwrap_or(&cmdline);
     Some(ProcRow {
         pid: i64::from(pid),
@@ -226,7 +230,14 @@ mod tests {
             .unwrap();
         let pid = i32::try_from(child.id()).unwrap();
         let mut live = Live::default();
-        let row = live.process(pid).unwrap();
+        let end = Instant::now() + Duration::from_secs(10);
+        let row = loop {
+            if let Some(row) = live.process(pid) {
+                break row;
+            }
+            assert!(Instant::now() < end, "never read");
+            std::thread::sleep(Duration::from_millis(1));
+        };
         assert_eq!((row.pid, row.pgid), (i64::from(pid), i64::from(pid)));
         assert_eq!(row.ppid, i64::from(std::process::id()));
         assert_eq!(row.uid, live.uid());
