@@ -4864,9 +4864,13 @@ impl Handler for EngineHandler {
                     .control
                     .as_ref()
                     .ok_or_else(|| WireError::new(ErrorCode::NotFound))?;
-                let view = lock(&control.settings)
+                let mut view = lock(&control.settings)
                     .clone()
                     .ok_or_else(|| WireError::new(ErrorCode::Busy))?;
+                // A recheck changes the CLIs without a change of the settings.
+                if let Some(report) = lock(&self.board.detect).as_ref() {
+                    view.clis.clone_from(&report.clis);
+                }
                 serde_json::to_value(view).map_err(|_| WireError::new(ErrorCode::Internal))
             }
             "briefing" => {
@@ -6191,6 +6195,45 @@ mod tests {
                     .unwrap();
                 assert_eq!(answer.status, want, "{mode}");
             }
+        }
+
+        #[test]
+        fn settings_query_lists_the_clis_of_the_last_check() {
+            let f = super::Fixture::new();
+            let dir = folder(HOSTS, ROUTES);
+            let board = Board::reading(dir.path().to_owned(), None).with_cli_probe(|harness| {
+                serde_json::from_value(serde_json::json!({
+                    "harness": harness,
+                    "path_display": null,
+                    "version": "2.1.0",
+                    "tested": true,
+                    "adapter": "available",
+                    "login": "ok",
+                    "credential": "ok",
+                    "model_tiers": null,
+                    "quota_source": "none",
+                    "catalog_source": "none",
+                }))
+                .unwrap()
+            });
+            let (handler, desk) = Desk::pair_with(f.stop_file.clone(), || NOW, board);
+            let mut conn = db();
+            let facts = EngineFacts::new("run-1", NOW);
+            desk.board().publish(&conn, &facts, NOW).unwrap();
+            assert!(query_settings(&handler).clis.is_empty());
+
+            let recheck = ActionParams::CliRecheck {
+                harness: "claude".into(),
+            };
+            let done = desk
+                .board()
+                .answer(&mut conn, &facts, &act("r-1", recheck), 0, NOW + 1.0)
+                .unwrap();
+            assert_eq!(done.status, ActionStatus::Done, "{done:?}");
+            let clis = query_settings(&handler).clis;
+            assert_eq!(clis.len(), 1);
+            assert_eq!(clis[0].harness, "claude");
+            assert_eq!(clis[0].version.as_deref(), Some("2.1.0"));
         }
 
         #[test]
