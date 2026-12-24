@@ -556,7 +556,7 @@ pub fn write_stop_file(path: &Path, now: f64) -> io::Result<bool> {
     Ok(true)
 }
 
-fn message(key: MessageKey) -> MessageRef {
+pub(crate) fn message(key: MessageKey) -> MessageRef {
     MessageRef {
         key,
         args: BTreeMap::new(),

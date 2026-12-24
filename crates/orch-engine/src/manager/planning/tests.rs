@@ -6,7 +6,8 @@ use std::sync::Mutex;
 use orch_contract::ids::Kind;
 use orch_contract::{
     ActionKind, ActionParams, ActionRequest, ActionResponse, ActionResult, ActionStatus,
-    AnswerChoice, Expect, FolderInfo, Milestone, TargetRef, TodoKind, UxEventBody, VerdictValue,
+    AnswerChoice, CauseAsk, CauseAskState, Expect, FolderInfo, Milestone, TargetRef, TodoKind,
+    UxEventBody, VerdictValue,
 };
 
 use super::*;
@@ -184,6 +185,13 @@ impl Room {
 
     fn goal(&self) -> Goal {
         load(&self.db, &self.goal).unwrap().unwrap()
+    }
+
+    /// Card C00009 and the handoff its next worker gets.
+    fn card(&self) -> (read::CardRow, Option<serde_json::Value>) {
+        let card = read::get_card(&self.db, "C00009").unwrap().unwrap();
+        let handoff = read::kv_get(&self.db, "card:C00009:handoff").unwrap();
+        (card, handoff)
     }
 
     fn phase(&self) -> GoalPhase {
@@ -916,6 +924,188 @@ fn a_pause_starts_no_call_and_launches_nothing() -> Test {
     run_until_settled(&room, &script);
     assert_eq!(room.phase(), GoalPhase::Intake);
     assert!(script.asked().is_empty());
+    Ok(())
+}
+
+/// A card of the goal that failed often enough to be held, with what its last attempt left. The
+/// queue is paused, so that the only call is the one a person asks for.
+fn held_card(room: &mut Room) -> Test {
+    let goal = room.goal.clone();
+    orch_store::write(&mut room.db, |tx| {
+        tx.execute(
+            "INSERT INTO lineages (id, repo_id, owns_paths, test_ids, strikes, held, created_at, updated_at) \
+             VALUES ('L9', 'R1', '[]', '[]', 3, 1, 1, 1)",
+            [],
+        )?;
+        tx.execute(
+            "INSERT INTO cards (id, goal_id, repo_id, lineage_id, slug, kind, spec, state, \
+                                hold_reason, created_at, updated_at) \
+             VALUES ('C00009', ?1, 'R1', 'L9', 'notes', 'chore', \
+                     '{\"slug\":\"notes\",\"kind\":\"chore\",\"title\":\"Notes\",\
+                      \"instructions\":\"Refuse an empty note\"}', \
+                     'held', 'three failures', 1, 1)",
+            [&goal],
+        )?;
+        let handoff = json!({"attempt": 3, "checks": [{"detail": "test_empty_note failed"}]});
+        kv_set(tx, "card:C00009:handoff", &handoff, 1.0)?;
+        crate::control::pause(tx, 5.0).map_err(|_| orch_store::StoreError::Invalid("pause"))
+    })?;
+    Ok(())
+}
+
+/// `hold_ask_ai` as the screen sends it.
+fn ask_about(room: &mut Room) -> ActionResponse {
+    let now = room.clock.now();
+    let params = ActionParams::HoldAskAi {
+        card_id: "C00009".to_owned(),
+    };
+    answer(&Board::new(), &mut room.db, None, params, now)
+}
+
+/// What the held card's row on the board and its diagnosis say about the question.
+fn asked_about(room: &Room) -> (Option<CauseAskState>, Option<CauseAsk>) {
+    let facts = EngineFacts::new("run", 1.0);
+    let now = room.clock.now();
+    let snapshot = crate::uxview::snapshot(&room.db, &facts, now, &mut Default::default()).unwrap();
+    let row = snapshot.cards.iter().find(|c| c.card_id == "C00009");
+    let report =
+        crate::uxview::diagnosis::load_diagnosis(&room.db, "C00009", None, Vec::new()).unwrap();
+    (
+        row.and_then(|c| c.cause_ask),
+        report.and_then(|r| r.cause_ask),
+    )
+}
+
+const CAUSE: &str = r#"{"summary":"The card never says what an empty note is.","suggested_hint":"Refuse a note of spaces too."}"#;
+
+#[test]
+fn a_question_about_a_held_card_is_asked_once_and_its_answer_changes_nothing() -> Test {
+    let mut room = Room::new(ApprovalMode::ReviewImportant)?;
+    held_card(&mut room)?;
+    let script = Script::new(&[CAUSE]);
+    // Nobody pressed the key yet.
+    run_until_settled(&room, &script);
+    assert!(script.asked().is_empty());
+    assert_eq!(asked_about(&room), (None, None));
+
+    assert_eq!(ask_about(&mut room).status, ActionStatus::Accepted);
+    assert_eq!(asked_about(&room).0, Some(CauseAskState::Asked));
+    room.clock.0.set(11.0);
+    assert_eq!(ask_about(&mut room).status, ActionStatus::Accepted);
+    let before = room.card();
+    run_until_settled(&room, &script);
+
+    let asked = script.asked();
+    assert_eq!(asked.len(), 1, "one question, one call");
+    for said in [
+        "Refuse an empty note",
+        "three failures",
+        "test_empty_note failed",
+    ] {
+        assert!(asked[0].contains(said), "{said}");
+    }
+    assert_eq!(*script.trees.lock().unwrap(), [None], "an empty folder");
+    let (row, ask) = asked_about(&room);
+    let ask = ask.ok_or("no answer")?;
+    assert_eq!(row, Some(CauseAskState::Answered));
+    assert_eq!((ask.state, ask.asked_at), (CauseAskState::Answered, 10.0));
+    let explain = ask.explain.ok_or("no explanation")?;
+    assert_eq!(
+        explain.summary.text(),
+        "The card never says what an empty note is."
+    );
+    assert_eq!(
+        explain.suggested_hint.text(),
+        "Refuse a note of spaces too."
+    );
+    assert!(explain.summary.tainted() && explain.suggested_hint.tainted());
+    assert!(explain.model.requested.is_some());
+    // The card and what its next worker reads are as they were.
+    assert_eq!(room.card(), before);
+    let calls: i64 = room.db.query_row(
+        "SELECT count(*) FROM ledger WHERE attempt_id IS NULL AND role_tag = 'plan'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(calls, 1);
+
+    // The hold is over, and with it what was said about it.
+    room.db.execute(
+        "UPDATE cards SET state = 'cancelled' WHERE id = 'C00009'",
+        [],
+    )?;
+    run_until_settled(&room, &script);
+    room.db
+        .execute("UPDATE cards SET state = 'held' WHERE id = 'C00009'", [])?;
+    assert_eq!(asked_about(&room), (None, None));
+    Ok(())
+}
+
+#[test]
+fn a_question_without_a_usable_answer_says_so_and_can_be_asked_again() -> Test {
+    let mut room = Room::new(ApprovalMode::ReviewImportant)?;
+    held_card(&mut room)?;
+    let long = json!({"summary": "s", "suggested_hint": "h".repeat(2_001)}).to_string();
+    let script = Script::new(&["Try again", &long, CAUSE]);
+    let failed = |room: &Room| {
+        let (row, ask) = asked_about(room);
+        assert_eq!(row, Some(CauseAskState::Failed));
+        ask.and_then(|a| a.failed).map(|m| m.key)
+    };
+    for _ in 0..2 {
+        assert_eq!(ask_about(&mut room).status, ActionStatus::Accepted);
+        run_until_settled(&room, &script);
+        assert_eq!(failed(&room), Some(MessageKey::CauseAskNoAnswer));
+    }
+    room.db.execute("UPDATE offerings SET disabled = 1", [])?;
+    assert_eq!(ask_about(&mut room).status, ActionStatus::Accepted);
+    run_until_settled(&room, &script);
+    assert_eq!(failed(&room), Some(MessageKey::CauseAskNoRoute));
+    assert_eq!(script.asked().len(), 2);
+
+    room.db.execute("UPDATE offerings SET disabled = 0", [])?;
+    assert_eq!(ask_about(&mut room).status, ActionStatus::Accepted);
+    run_until_settled(&room, &script);
+    assert_eq!(asked_about(&room).0, Some(CauseAskState::Answered));
+    Ok(())
+}
+
+#[test]
+fn a_question_a_stop_interrupts_is_asked_by_the_next_manager() -> Test {
+    let mut room = Room::new(ApprovalMode::ReviewImportant)?;
+    held_card(&mut room)?;
+    let script = Script {
+        waits: true,
+        ..Script::default()
+    };
+    assert_eq!(ask_about(&mut room).status, ActionStatus::Accepted);
+    {
+        let mut measure = || None;
+        let mut resident = open(&room, &mut measure, &script);
+        resident.step(&mut Nothing::default())?;
+        assert!(resident.planning_busy());
+        resident.request_stop();
+        while resident.step(&mut Nothing::default())? != Tick::Stopped {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    assert_eq!(asked_about(&room).0, Some(CauseAskState::Asked));
+    script.say(CAUSE);
+    run_until_settled(&room, &script);
+    assert_eq!(script.asked().len(), 2);
+    assert_eq!(asked_about(&room).0, Some(CauseAskState::Answered));
+
+    // A full stop runs no model, and a card that is not held has no cause to ask for.
+    orch_store::write(&mut room.db, |tx| {
+        crate::control::stop(tx, "all", None, 0, 12.0)
+            .map_err(|_| orch_store::StoreError::Invalid("stop"))
+    })?;
+    room.clock.0.set(13.0);
+    assert_eq!(ask_about(&mut room).status, ActionStatus::Rejected);
+    room.db
+        .execute("UPDATE cards SET state = 'ready' WHERE id = 'C00009'", [])?;
+    room.clock.0.set(14.0);
+    assert_eq!(ask_about(&mut room).status, ActionStatus::Stale);
     Ok(())
 }
 

@@ -7,6 +7,7 @@
 //! assembles the design and the card file, and checks both before a screen shows them.
 
 mod brief;
+mod cause;
 mod draft;
 mod prompt;
 
@@ -175,6 +176,9 @@ struct Task {
 pub(super) struct Planning {
     planner: Option<Box<dyn Planner>>,
     task: Option<Task>,
+    /// What a person asked about a held card. It takes the planner as `task` does, so one
+    /// call runs at a time.
+    cause: Option<cause::Task>,
     connected: bool,
     /// When a goal may be tried again after a failure that was not its own.
     retry_at: BTreeMap<String, f64>,
@@ -212,6 +216,9 @@ impl Drop for Planning {
             task.cancel.store(true, Ordering::Relaxed);
             let _ = task.thread.join();
         }
+        if let Some(task) = self.cause.take() {
+            task.end();
+        }
     }
 }
 
@@ -222,13 +229,16 @@ impl Planning {
     }
 
     pub(super) fn busy(&self) -> bool {
-        self.task.is_some()
+        self.task.is_some() || self.cause.is_some()
     }
 
-    /// End the running call; [`Self::collect`] still joins it.
+    /// End the running call; [`Self::collect`] or [`Self::collect_cause`] still joins it.
     pub(super) fn cancel(&self) {
         if let Some(task) = &self.task {
             task.cancel.store(true, Ordering::Relaxed);
+        }
+        if let Some(task) = &self.cause {
+            task.cancel();
         }
     }
 
@@ -254,22 +264,8 @@ impl Planning {
         };
         self.planner = Some(planner);
         let now = cx.clock.now();
-        if let Some(usage) = reply
-            .as_ref()
-            .and_then(|r| r.usage.as_ref())
-            .and_then(Usage::ledger)
-        {
-            let row = work::LedgerRow {
-                attempt_id: None,
-                offering_id: &task.offering.id,
-                usage,
-                duration_s: Some(elapsed),
-            };
-            orch_store::write(conn, |tx| {
-                let id = work::ledger_append(tx, &row, now)?;
-                v4::set_ledger_role_tag(tx, id, Some("plan")).map(|_| ())
-            })?;
-        }
+        let usage = reply.as_ref().and_then(|r| r.usage.as_ref());
+        spent(conn, &task.offering, usage, elapsed, now)?;
         if task.cancel.load(Ordering::Relaxed)
             || current(conn, &task.goal_id, task.step)?.is_none_or(|s| s != task.stamp)
         {
@@ -311,6 +307,17 @@ impl Planning {
         now: f64,
     ) -> Result<()> {
         self.retry_at.insert(goal_id.to_owned(), now + RETRY_S);
+        self.rest(conn, used, failure, now)
+    }
+
+    /// Leave out the route of a call that gave no answer for as long as `failure` says.
+    fn rest(
+        &mut self,
+        conn: &mut Connection,
+        used: &Offering,
+        failure: WorkerFailure,
+        now: f64,
+    ) -> Result<()> {
         match failure {
             WorkerFailure::LimitReached
             | WorkerFailure::LimitUntil(_)
@@ -681,6 +688,29 @@ fn goal_playbook(
         .find(|k| stored.as_deref() == Some(k.as_str()))
         .unwrap_or(picked.playbook);
     Ok((kind, picked.reason, true))
+}
+
+/// Keep what a call used, whether or not anybody wants its answer (§12).
+fn spent(
+    conn: &mut Connection,
+    offering: &Offering,
+    usage: Option<&Usage>,
+    elapsed: f64,
+    now: f64,
+) -> Result<()> {
+    if let Some(usage) = usage.and_then(Usage::ledger) {
+        let row = work::LedgerRow {
+            attempt_id: None,
+            offering_id: &offering.id,
+            usage,
+            duration_s: Some(elapsed),
+        };
+        orch_store::write(conn, |tx| {
+            let id = work::ledger_append(tx, &row, now)?;
+            v4::set_ledger_role_tag(tx, id, Some("plan")).map(|_| ())
+        })?;
+    }
+    Ok(())
 }
 
 /// Say in the log why no planning call gave an answer.

@@ -21,6 +21,7 @@ use serde_json::Value;
 use super::shown;
 use crate::diff::valid_relative_path;
 use crate::manager::pytest_collect::path_args;
+use crate::router::Offering;
 
 /// Inputs needed to synthesize one [`FailureDiagnosis`] for a held card.
 #[derive(Clone, Debug)]
@@ -511,6 +512,18 @@ fn model_info_for_attempt(
         effort,
         mismatch,
     }
+}
+
+/// The model of a call that belongs to no attempt.
+pub(crate) fn model_info(offering: &Offering, served: Option<String>) -> ModelInfo {
+    let meta = OfferingMeta {
+        harness: offering.harness.clone(),
+        model_alias: offering.model_alias.clone(),
+        model: offering.model.clone(),
+        effort: offering.effort.clone(),
+        model_vendor: offering.model_vendor.clone(),
+    };
+    model_info_for_attempt(&offering.id, Some(&meta), None, served, &[])
 }
 
 fn load_attempt_v4_meta(
@@ -1009,6 +1022,7 @@ pub fn load_diagnosis(
         blocked_dependents: blocked,
         premise_report,
     });
+    report.cause_ask = crate::cause_ask::load(conn, card_id)?;
     if dependency_skipped {
         let last_attempt = report
             .attempts

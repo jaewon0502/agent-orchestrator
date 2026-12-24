@@ -254,6 +254,7 @@ fn with_stalls(
         let mut card = card_row(c, attempt, lineage, goal_pb, v4_card, now);
         if let Some(hold) = &mut card.hold {
             hold.since = *held_since.get(&c.row.id).unwrap_or(&hold.since);
+            card.cause_ask = crate::cause_ask::load(conn, &c.row.id)?.map(|ask| ask.state);
         }
         card.size_raised = read::kv_get(conn, &format!("card:{}:size_raised", c.row.id))?
             .and_then(|raise| serde_json::from_value(raise).ok());

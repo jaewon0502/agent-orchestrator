@@ -921,8 +921,8 @@ impl<'a, P: Pool> Resident<'a, P> {
         self.planning.busy()
     }
 
-    /// Collect the finished planning call and, when `go_on`, take goals in screens 0 to 3 a
-    /// step further.
+    /// Collect the finished planning call and the answer to a person's question about a held
+    /// card, ask the next one and, when `go_on`, take goals in screens 0 to 3 a step further.
     fn plan(&mut self, go_on: bool) -> Result<bool> {
         let facts = self.humans.as_ref().map(|h| &h.facts);
         let cx = planning::Context {
@@ -937,6 +937,10 @@ impl<'a, P: Pool> Resident<'a, P> {
             facts,
         };
         let mut changed = self.planning.collect(&mut self.conn, &cx)?;
+        changed |= self.planning.collect_cause(&mut self.conn, &cx)?;
+        if !self.stopping() {
+            changed |= self.planning.ask_cause(&mut self.conn, &cx)?;
+        }
         if go_on {
             changed |= self.planning.advance(&mut self.conn, &cx)?;
         }

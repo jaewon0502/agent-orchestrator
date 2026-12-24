@@ -1258,6 +1258,7 @@ impl Board {
             | ActionParams::HoldSkipCard { .. }
             | ActionParams::HoldOpenWorkspace { .. }
             | ActionParams::HoldWorkspaceDone { .. }
+            | ActionParams::HoldAskAi { .. }
             | ActionParams::GoalFollowup { .. }
             | ActionParams::ProofOpen { .. }
             | ActionParams::TodoDismiss { .. }
@@ -2568,6 +2569,17 @@ impl Board {
         if let Some(rejection) = self.hold_preflight_rejection(conn, req)? {
             return Ok(rejection);
         }
+        if let ActionParams::HoldAskAi { card_id } = &req.params {
+            // The model is asked in a step of the manager, which a full stop has ended.
+            if crate::control::has_full_stop(conn).map_err(drop)? {
+                return Ok(refused(req));
+            }
+            crate::cause_ask::ask(conn, card_id, now).map_err(drop)?;
+            return Ok(ActionResponse {
+                status: ActionStatus::Accepted,
+                ..crate::control::done(req.request_id.clone())
+            });
+        }
         let outcome = match &req.params {
             ActionParams::HoldRetryHint { card_id, hint } => {
                 retry_with_hint(conn, card_id, hint, now)
@@ -3341,6 +3353,7 @@ fn is_hold_action(params: &ActionParams) -> bool {
             | ActionParams::HoldSkipCard { .. }
             | ActionParams::HoldOpenWorkspace { .. }
             | ActionParams::HoldWorkspaceDone { .. }
+            | ActionParams::HoldAskAi { .. }
     )
 }
 
@@ -3352,7 +3365,8 @@ fn hold_card_id(params: &ActionParams) -> Option<&str> {
         | ActionParams::HoldAcceptReplan { card_id }
         | ActionParams::HoldSkipCard { card_id }
         | ActionParams::HoldOpenWorkspace { card_id }
-        | ActionParams::HoldWorkspaceDone { card_id } => Some(card_id.as_str()),
+        | ActionParams::HoldWorkspaceDone { card_id }
+        | ActionParams::HoldAskAi { card_id } => Some(card_id.as_str()),
         _ => None,
     }
 }
