@@ -1539,14 +1539,20 @@ fn an_unstoppable_worker_prevents_recovery_from_sending_a_second_attempt() {
     assert_eq!(pool.starts.borrow().len(), 1);
 }
 
-/// Nothing but a new start tells orch that the person logged in again.
+/// Nothing but a new start tells orch that the person logged in again or that the model is back.
 #[test]
-fn a_route_without_a_login_is_tried_again_after_a_restart() {
+fn a_route_without_a_login_or_a_model_is_tried_again_after_a_restart() {
     let Some(python) = pytest::python() else {
         return;
     };
+    for why in ["worker login required", "requested model unavailable"] {
+        returns_after_a_restart(&python, why);
+    }
+}
+
+fn returns_after_a_restart(python: &Path, why: &str) {
     let f = Registered::new();
-    for (id, why) in [(WRITER, "worker login required"), (SECOND, "worker drift")] {
+    for (id, why) in [(WRITER, why), (SECOND, "unexpected CLI behavior")] {
         let changed = f
             .conn
             .execute(
@@ -1558,13 +1564,13 @@ fn a_route_without_a_login_is_tried_again_after_a_restart() {
     }
     let pool = Script::default();
     let mut measure = available;
-    drop(Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap());
+    drop(Resident::open(&f.paths, "R1", python, &pool, &mut measure, &Fixed).unwrap());
 
     let off = orch_store::routes::unavailable(&f.conn, Fixed.now())
         .unwrap()
         .disabled;
-    assert!(!off.contains(WRITER));
-    assert!(off.contains(SECOND), "only a missing login comes back");
+    assert!(!off.contains(WRITER), "{why}");
+    assert!(off.contains(SECOND), "the same CLI would drift again");
     let told: Vec<String> = f
         .conn
         .prepare(
