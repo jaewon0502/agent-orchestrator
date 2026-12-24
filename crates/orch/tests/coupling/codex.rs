@@ -148,7 +148,7 @@ fn codex_worker_snapshots_only_completed_turns() {
         adapter: Observe(adapter, Arc::clone(&group)),
         worktrees: private_dir(root.0.join("work")),
     };
-    let mut run = |attempt_id: &str, mode: &str| {
+    let run = |worker: &mut CliWorker<Observe>, attempt_id: &str, mode: &str| {
         let mut spec = CardSpec::new(
             "notes",
             CardKind::Chore,
@@ -176,12 +176,12 @@ fn codex_worker_snapshots_only_completed_turns() {
             stop: None,
             scope: None,
         });
-        // The first run finds no seat.
-        ending(result, attempt_id != "A1")
+        // A1 finds no seat and A9 no login, so neither turn began.
+        ending(result, !["A1", "A9"].contains(&attempt_id))
     };
 
     assert!(matches!(
-        run("A1", ""),
+        run(&mut worker, "A1", ""),
         WorkResult::Infra(WorkerFailure::Transient)
     ));
     // No seat, no spawn: nothing settles the admission gate yet.
@@ -194,7 +194,7 @@ fn codex_worker_snapshots_only_completed_turns() {
     ] {
         let _ = group.outbox().take();
         assert!(
-            matches!(run(attempt, mode), WorkResult::Collected(_)),
+            matches!(run(&mut worker, attempt, mode), WorkResult::Collected(_)),
             "{attempt}"
         );
         // Every line the worker printed is there for its card's activity and log.
@@ -233,12 +233,12 @@ fn codex_worker_snapshots_only_completed_turns() {
     assert!(group.take_initialized());
     assert!(!group.take_initialized());
     assert!(matches!(
-        run("A5", "FAKE_LOGIN_REQUIRED"),
+        run(&mut worker, "A5", "FAKE_LOGIN_REQUIRED"),
         WorkResult::Infra(WorkerFailure::LoginRequired)
     ));
     // A turn refused after it reported usage (#142) is the same drift, with no snapshot.
     assert!(matches!(
-        run("A6", "FAKE_NO_CONTEXT"),
+        run(&mut worker, "A6", "FAKE_NO_CONTEXT"),
         WorkResult::Infra(WorkerFailure::Drift)
     ));
     for attempt in ["A1", "A5", "A6"] {
@@ -248,9 +248,33 @@ fn codex_worker_snapshots_only_completed_turns() {
                 .is_none()
         );
     }
+    // One home without a login leaves the turn to the other, and the route stays on. Only when
+    // none has one is the login of the route lost.
+    first.unlock().unwrap();
+    let logged_out = seats.each_ref().map(|p| p.join("logged-out"));
+    fs::write(&logged_out[0], "").unwrap();
+    worker.adapter.0 = Codex::new(&exe, &offering, &seats)
+        .unwrap()
+        .with_group(Arc::clone(&group))
+        .try_reserve_home()
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        run(&mut worker, "A8", ""),
+        WorkResult::Collected(_)
+    ));
+    fs::write(&logged_out[1], "").unwrap();
+    assert!(matches!(
+        run(&mut worker, "A9", ""),
+        WorkResult::Infra(WorkerFailure::LoginRequired)
+    ));
+    for file in logged_out {
+        fs::remove_file(file).unwrap();
+    }
+    first.try_lock().unwrap();
     // A turn that fails the same way again and again is ended by the rule, with its draft
     // kept (§7.3, §10). Its group is stopped, so it is the last turn here.
-    let looped = run("A7", "FAKE_LOOP");
+    let looped = run(&mut worker, "A7", "FAKE_LOOP");
     assert!(
         matches!(&looped, WorkResult::Failed(why) if why.starts_with("stopped as a loop: the same error ")),
         "{looped:?}"

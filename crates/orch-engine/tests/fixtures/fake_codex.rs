@@ -41,6 +41,11 @@ fn tell(thread: &str, report: &str) {
 fn main() -> io::Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
     if args == ["login", "status"] {
+        let home = PathBuf::from(env::var_os("CODEX_HOME").expect("temporary fixture home"));
+        if home.join("logged-out").exists() {
+            eprintln!("Not logged in");
+            process::exit(1);
+        }
         eprintln!("Logged in using ChatGPT");
         return Ok(());
     }

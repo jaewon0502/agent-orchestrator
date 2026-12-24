@@ -232,7 +232,7 @@ impl Codex {
             req,
             role,
             || start.elapsed(),
-            |spec, lease, prompt, remaining| {
+            |spec, lease, prompt, remaining, began| {
                 // Only a worker's lines go to its card. They are untrusted: `PeekStore`
                 // redacts and cleans them before a screen reads them.
                 let heard = &mut |line: &str, events| {
@@ -242,6 +242,7 @@ impl Codex {
                 };
                 let turn = LiveTurn { prompt, heard };
                 spec.run_reserved_live(lease, turn, remaining, &cancel, stop, |pid| {
+                    *began = true;
                     let entered = self.enter(pid);
                     let observed = match role {
                         Role::ReadOnly => None,
@@ -268,12 +269,21 @@ impl Codex {
         }
     }
 
+    /// One turn in the reserved home, else in the first free one. A home that is busy or that
+    /// the free login check finds logged out leaves it to the next. `launch` tells through its
+    /// last argument that the turn itself began.
     fn run(
         &self,
         req: Request<'_>,
         role: Role,
         mut elapsed: impl FnMut() -> Duration,
-        mut launch: impl FnMut(LaunchSpec<'_>, LoginLease, &str, Duration) -> Result<Report, RunFailure>,
+        mut launch: impl FnMut(
+            LaunchSpec<'_>,
+            LoginLease,
+            &str,
+            Duration,
+            &mut bool,
+        ) -> Result<Report, RunFailure>,
     ) -> Result<Response, Failure> {
         let mut reservation = self.take_reservation().map_err(Failure::Infra)?;
         let selected = reservation.as_ref().map(|(index, _)| *index);
@@ -290,10 +300,9 @@ impl Codex {
         {
             return Err(Failure::Infra(Drift));
         }
-        for (index, seat) in self.seats.iter().enumerate() {
-            if selected.is_some_and(|i| i != index) {
-                continue;
-            }
+        let others = (0..self.seats.len()).filter(|i| Some(*i) != selected);
+        let mut logged_out = 0;
+        for seat in selected.into_iter().chain(others).map(|i| &self.seats[i]) {
             self.check(req.offering).map_err(Failure::Infra)?;
             let lease = match reservation.take() {
                 Some((_, lease)) => Ok(lease),
@@ -311,18 +320,24 @@ impl Codex {
                 model: &self.offering.model,
                 effort,
             };
+            let mut began = false;
             match lease
                 .map_err(RunFailure::from)
-                .and_then(|lease| launch(spec, lease, req.prompt, remaining))
+                .and_then(|lease| launch(spec, lease, req.prompt, remaining, &mut began))
             {
                 Ok(report) => return response(report),
-                // HomeBusy precedes any process launch. Never replay a turn
-                // on another seat after an execution failure.
-                Err(e) if e.reason == Refusal::HomeBusy && selected.is_none() => continue,
+                // Never replay a turn on another seat after an execution failure.
+                Err(e) if !began && e.reason == Refusal::HomeBusy => {}
+                Err(e) if !began && e.reason == Refusal::LoginRequired => logged_out += 1,
                 Err(e) => return Err(refused(e)),
             }
         }
-        Err(Failure::Infra(Transient))
+        // A busy home may still be logged in.
+        Err(Failure::Infra(if logged_out == self.seats.len() {
+            LoginRequired
+        } else {
+            Transient
+        }))
     }
 }
 
@@ -353,10 +368,13 @@ impl Adapter for Codex {
             req,
             Role::ReadOnly,
             || start.elapsed(),
-            |spec, lease, prompt, remaining| {
+            |spec, lease, prompt, remaining, began| {
                 let plan = PlanTurn { prompt, schema };
-                spec.run_reserved_plan(lease, plan, remaining, &cancel, stop, |pid| self.enter(pid))
-                    .map(answered)
+                spec.run_reserved_plan(lease, plan, remaining, &cancel, stop, |pid| {
+                    *began = true;
+                    self.enter(pid)
+                })
+                .map(answered)
             },
         )
     }
@@ -617,7 +635,8 @@ mod tests {
             f.request(),
             Role::ReadOnly,
             || Duration::ZERO,
-            |spec, _lease, _, _| {
+            |spec, _lease, _, _, began| {
+                *began = true;
                 assert!(matches!(spec.role, Role::ReadOnly));
                 assert_eq!(spec.login_home, f.seats[1]);
                 assert!(matches!(second.try_lock(), Err(TryLockError::WouldBlock)));
@@ -663,7 +682,7 @@ mod tests {
                 request,
                 Role::WorkspaceWrite,
                 || Duration::ZERO,
-                |_, _, _, _| panic!("unexpected launch"),
+                |_, _, _, _, _| panic!("unexpected launch"),
             )
         };
         assert!(matches!(
@@ -694,15 +713,16 @@ mod tests {
     }
 
     #[test]
-    fn only_busy_moves_to_the_next_seat_with_the_remaining_budget() {
+    fn only_a_turn_that_did_not_begin_moves_to_the_next_seat_with_the_remaining_budget() {
         let f = Fixture::new();
         let binding = f.bind();
-        for (reason, elapsed, calls, expected) in [
-            (Refusal::HomeBusy, 3, 2, Transient),
-            (Refusal::HomeBusy, 10, 1, Timeout),
-            (Refusal::Transient, 3, 1, Transient),
-            (Refusal::LoginRequired, 3, 1, LoginRequired),
-            (Refusal::MalformedOutput, 3, 1, Drift),
+        for (reason, turn, elapsed, calls, expected) in [
+            (Refusal::HomeBusy, false, 3, 2, Transient),
+            (Refusal::HomeBusy, false, 10, 1, Timeout),
+            (Refusal::Transient, true, 3, 1, Transient),
+            (Refusal::LoginRequired, false, 3, 2, LoginRequired),
+            (Refusal::LoginRequired, true, 3, 1, LoginRequired),
+            (Refusal::MalformedOutput, true, 3, 1, Drift),
         ] {
             let mut n = 0;
             let mut times = [0, elapsed].into_iter();
@@ -710,7 +730,8 @@ mod tests {
                 f.request(),
                 Role::WorkspaceWrite,
                 || Duration::from_secs(times.next().unwrap()),
-                |spec, _lease, prompt, remaining| {
+                |spec, _lease, prompt, remaining, began| {
+                    *began = turn;
                     assert!(spec.login_home == f.seats[n]);
                     assert!(matches!(spec.role, Role::WorkspaceWrite));
                     assert_eq!(
@@ -727,6 +748,28 @@ mod tests {
         }
     }
 
+    /// A home that another turn holds may be logged in, so the route is not turned off for it.
+    #[test]
+    fn a_logged_out_home_beside_a_busy_one_is_no_lost_login() {
+        let f = Fixture::new();
+        let reserved = f.bind().try_reserve_home().unwrap().unwrap();
+        let second = File::open(&f.seats[1]).unwrap();
+        second.try_lock().unwrap();
+        let mut n = 0;
+        let result = reserved.run(
+            f.request(),
+            Role::WorkspaceWrite,
+            || Duration::ZERO,
+            |spec, _, _, _, _| {
+                assert_eq!(spec.login_home, f.seats[0]);
+                n += 1;
+                Err(Refusal::LoginRequired.into())
+            },
+        );
+        assert_eq!(n, 1);
+        assert!(matches!(result, Err(Failure::Infra(Transient))));
+    }
+
     #[test]
     fn a_refusal_keeps_its_reason_and_only_the_judge_reports_the_counts() {
         let f = Fixture::new();
@@ -736,7 +779,7 @@ mod tests {
                 f.request(),
                 role,
                 || Duration::ZERO,
-                |_, _, _, _| {
+                |_, _, _, _, _| {
                     Err(RunFailure {
                         usage,
                         ..reason.into()
