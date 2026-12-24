@@ -264,6 +264,7 @@ impl Home {
             )
             .env("SHELL", "/bin/sh")
             .env("TERM", "xterm-256color")
+            .env("LANG", "ko_KR.UTF-8")
             .current_dir(self.0.join("work"))
             .stdin(Stdio::null());
         cmd
