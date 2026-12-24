@@ -317,7 +317,7 @@ fn a_pause_during_a_review_keeps_its_verdict_and_merges_nothing() {
         calls: 0,
         verdict: Some(true),
     };
-    let mut judge = PausedMeanwhile(script, orch_store::open(&f.paths.db()).unwrap());
+    let mut judge = PausedMeanwhile(script, orch_store::open(f.paths.db()).unwrap());
     let _ = finish(&f, &python, CARD, &mut judge);
     assert_eq!(judge.0.calls, 1);
     assert!(
