@@ -988,6 +988,7 @@ pub fn complete_workspace_fix_with_tree(
         ws.insert("result_tree".to_owned(), json!(result_tree));
         kv_set(tx, &key, &Value::Object(ws), now)?;
 
+        drop_failed_pin(tx, &card)?;
         tx.execute(
             "UPDATE cards SET state = 'checking', hold_kind = NULL, hold_reason = NULL, \
              updated_at = ?1 WHERE id = ?2 AND state = 'held'",
@@ -1151,6 +1152,27 @@ fn missing_or_stale(tx: &Transaction<'_>, card_id: &str) -> Result<HoldActionOut
     })
 }
 
+/// Take the pin off an end-to-end card whose tests did not pass on `main`, so that new tests
+/// can be written and pinned. A card still pinned goes back to the merge queue with the same
+/// tests and no worker, and refuses any others. A hold for the environment keeps the pin: its
+/// tests are not at fault. The ref itself stays until the next pin replaces it.
+fn drop_failed_pin(
+    tx: &Transaction<'_>,
+    card: &orch_store::read::CardRow,
+) -> Result<bool, StoreError> {
+    if card.acceptance_ref.is_none()
+        || card.hold_kind.as_deref() != Some("card_problem")
+        || card.spec["end_to_end"] != true
+    {
+        return Ok(false);
+    }
+    tx.execute(
+        "UPDATE cards SET acceptance_ref = NULL, acceptance_hashes = '[]' WHERE id = ?1",
+        [&card.id],
+    )?;
+    Ok(true)
+}
+
 fn release_for_retry(
     tx: &Transaction<'_>,
     card: &orch_store::read::CardRow,
@@ -1159,7 +1181,7 @@ fn release_for_retry(
     now: f64,
     emit_err: &mut Option<EmitError>,
 ) -> Result<String, StoreError> {
-    let next_state = if card.acceptance_ref.is_some() {
+    let next_state = if card.acceptance_ref.is_some() && !drop_failed_pin(tx, card)? {
         "pinned"
     } else {
         "waiting"
@@ -1620,6 +1642,97 @@ mod tests {
             Ok(())
         })
         .unwrap();
+    }
+
+    /// An end-to-end card held after its pinned tests failed on `main` (`kind` card_problem),
+    /// or for the environment (`infra`).
+    fn hold_pinned_end_to_end(conn: &mut Connection, kind: &str) {
+        let mut spec = crate::model::CardSpec::new(
+            "fix-401",
+            crate::model::CardKind::Test,
+            "Whole flow",
+            "Test the whole flow.",
+        );
+        spec.end_to_end = true;
+        let spec = crate::manager::codec::spec_to_value(&spec).to_string();
+        orch_store::write(conn, |tx| {
+            tx.execute(
+                "UPDATE cards SET kind = 'test', spec = ?1, hold_kind = ?2, \
+                 acceptance_ref = 'refs/orch/acceptance/C00014', \
+                 acceptance_hashes = '[[\"tests/e2e/test_flow.py\", \"00\"]]' WHERE id = 'C00014'",
+                (&spec, kind),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    type Release = fn(&mut Connection) -> Result<HoldActionOutcome, HoldActionError>;
+
+    /// The three ways to ask for new work from a worker.
+    const RELEASES: [Release; 3] = [
+        |conn| retry_with_hint(conn, "C00014", "The flow ends at the list", NOW),
+        |conn| retry_with_route(conn, "C00014", "offering-b", NOW),
+        |conn| {
+            edit_card(
+                conn,
+                "C00014",
+                r#"{"instructions":"Stop at the list."}"#,
+                NOW,
+            )
+        },
+    ];
+
+    #[test]
+    fn an_end_to_end_card_whose_tests_failed_on_main_goes_back_to_a_worker() {
+        for release in RELEASES {
+            let (_dir, mut conn) = setup_held_db();
+            hold_pinned_end_to_end(&mut conn, "card_problem");
+            let out = release(&mut conn).unwrap();
+            assert!(
+                matches!(&out, HoldActionOutcome::Applied { next_state, .. } if next_state == "waiting"),
+                "{out:?}"
+            );
+            let card = read::get_card(&conn, "C00014").unwrap().unwrap();
+            assert_eq!(card.state, "waiting");
+            assert_eq!(card.acceptance_ref, None);
+            assert!(card.acceptance_hashes.is_empty());
+        }
+    }
+
+    /// The person's tests are pinned after their judgment, so the failed ones make room.
+    #[test]
+    fn a_persons_fix_of_failed_end_to_end_tests_replaces_their_pin() {
+        let (_dir, mut conn) = setup_held_db();
+        hold_pinned_end_to_end(&mut conn, "card_problem");
+        let source = WorkspaceSource {
+            base_sha: Some("1111111111111111111111111111111111111111"),
+            start_tree: Some("2222222222222222222222222222222222222222"),
+            ..WorkspaceSource::default()
+        };
+        record_workspace_opened_with_tree(&mut conn, "C00014", "/tmp/ws/C00014", &source, NOW)
+            .unwrap();
+        let fixed = "3333333333333333333333333333333333333333";
+        complete_workspace_fix_with_tree(&mut conn, "C00014", fixed, &[], &[], NOW + 1.0).unwrap();
+        let card = read::get_card(&conn, "C00014").unwrap().unwrap();
+        assert_eq!(card.state, "checking");
+        assert_eq!(card.acceptance_ref, None);
+    }
+
+    #[test]
+    fn an_end_to_end_card_held_for_the_environment_keeps_its_tests() {
+        for release in RELEASES {
+            let (_dir, mut conn) = setup_held_db();
+            hold_pinned_end_to_end(&mut conn, "infra");
+            let out = release(&mut conn).unwrap();
+            assert!(
+                matches!(&out, HoldActionOutcome::Applied { next_state, .. } if next_state == "pinned"),
+                "{out:?}"
+            );
+            let card = read::get_card(&conn, "C00014").unwrap().unwrap();
+            assert_eq!(card.state, "pinned");
+            assert!(card.acceptance_ref.is_some() && !card.acceptance_hashes.is_empty());
+        }
     }
 
     /// A card of goal G1 that waits on the held card.

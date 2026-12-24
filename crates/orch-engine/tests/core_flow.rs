@@ -9,7 +9,7 @@ use std::{env, fs, path::Path};
 use orch_engine::{
     cards::parse_cards,
     gitops::{Canonical, CollectOpts, Git, GitOptions, Run},
-    hold_actions::retry_with_hint,
+    hold_actions::{hint_kv_key, retry_with_hint},
     manager::{
         Engine,
         cli::{Adapter, CliWorker, Failure, Request, Response, Usage, Workspace},
@@ -241,6 +241,8 @@ struct Checks {
     attempts: Vec<String>,
     merges: Vec<String>,
     late_red: bool,
+    /// The first recheck of the end-to-end card on main fails.
+    reject_flow: bool,
 }
 
 impl Checker for Checks {
@@ -276,6 +278,9 @@ impl Checker for Checks {
             suite,
             job.card.spec.kind == orch_engine::model::CardKind::Test && !job.recheck,
         );
+        if job.recheck && slug == "E2E" && std::mem::take(&mut self.reject_flow) {
+            return CheckResult::Fail("the flow does not fit main".into());
+        }
         CheckResult::Pass
     }
 }
@@ -428,6 +433,66 @@ fn an_undone_end_to_end_card_is_written_again() {
     assert_eq!(attempts.len(), 2);
     assert_ne!(git.ref_value("refs/orch/acceptance/C00003").unwrap(), first);
     run_suite(&git, MAIN_REF, "tests/e2e", false);
+    assert_eq!(checks.attempts, ["T1", "B1", "E2E", "E2E"]);
+    assert_eq!(checks.merges, ["B1", "E2E", "E2E"]);
+}
+
+/// The end-to-end tests fail on the merged main, and the person's hint reaches a worker who
+/// writes them anew. The failed ones are not merged again.
+#[test]
+fn an_end_to_end_card_that_failed_on_main_takes_a_hint_to_a_worker() {
+    let root = tempdir().unwrap();
+    let (git, mut conn, _) = setup(root.path());
+    let routes = [offering("one", "writer"), offering("two", "reviewer")];
+    let worktrees = tempdir().unwrap();
+    let mut worker = CliWorker {
+        adapter: Fake,
+        worktrees: worktrees.path().to_owned(),
+    };
+    let mut checks = Checks {
+        reject_flow: true,
+        ..Checks::default()
+    };
+    let mut run = |conn: &mut Connection, new: &[CardSpec]| {
+        let ports = Ports {
+            worker: &mut worker,
+            checker: &mut checks,
+            judge: &mut Fake,
+            clock: &Fake,
+        };
+        let mut engine =
+            Engine::new(conn, "R1", &git, &routes[..1], ports).with_verifiers(&routes[1..]);
+        if !new.is_empty() {
+            assert!(engine.add_cards("G1", new).unwrap().ok());
+        }
+        for n in 0..32 {
+            if !engine.tick().unwrap() {
+                break;
+            }
+            assert!(n < 31, "engine did not become idle");
+        }
+    };
+    let mut cards = parse_cards(CARDS).unwrap();
+    cards[2].depends_on.push("B1".into());
+    run(&mut conn, &cards);
+    let card = |conn: &Connection| read::get_card(conn, "C00003").unwrap().unwrap();
+    assert_eq!(card(&conn).hold_kind.as_deref(), Some("card_problem"));
+
+    retry_with_hint(
+        &mut conn,
+        "C00003",
+        "The flow starts with a sum",
+        Fake.now(),
+    )
+    .unwrap();
+    run(&mut conn, &[]);
+    assert_eq!(card(&conn).state, "merged");
+    let attempts = read::list_attempts_for_card(&conn, "C00003").unwrap();
+    assert_eq!(attempts.len(), 2);
+    let hint = read::kv_get(&conn, &hint_kv_key("C00003"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(hint["attempt"], attempts[1].id);
     assert_eq!(checks.attempts, ["T1", "B1", "E2E", "E2E"]);
     assert_eq!(checks.merges, ["B1", "E2E", "E2E"]);
 }
