@@ -885,11 +885,14 @@ fn cards(v: &View, out: &mut Lines) {
             title(T::CardsNow, l, out);
         }
         let (state, why) = standing(s, card);
+        let stage = card.activity.as_ref().and_then(|line| line.stage.as_ref());
+        // A stage that counts stands for the state, one that only names it again is left out.
+        let counted = stage.filter(|stage| counts(card.state, stage.key));
         let mut text = format!(
             "  {} {} · {}",
             plain(&card.card_id),
             labelled(l, &card.title),
-            state.text(l)
+            counted.map_or_else(|| state.text(l).to_owned(), |stage| notice(l, stage))
         );
         // The kind of a hold comes first, but for a hold that no worker asked for.
         let known = why.is_some_and(|why| why != T::NotGiven);
@@ -912,10 +915,10 @@ fn cards(v: &View, out: &mut Lines) {
             if card.state == CardState::Running {
                 text.push_str(&format!(" · {}", doing(line.verb).text(l)));
             }
-            // The stage of a check, a review or a merge can be the state in the same words.
-            let stage = line.stage.as_ref().map(|stage| notice(l, stage));
-            if let Some(stage) = stage.filter(|stage| stage != state.text(l)) {
-                text.push_str(&format!(" · {stage}"));
+            if counted.is_none()
+                && let Some(stage) = stage.filter(|stage| !repeats(card.state, stage.key))
+            {
+                text.push_str(&format!(" · {}", notice(l, stage)));
             }
         } else if card.state == CardState::Running {
             text.push_str(&format!(" · {}", T::NotGiven.text(l)));
@@ -948,6 +951,29 @@ fn concerns(row: &TodoItem, card: &CardRow) -> bool {
             .package
             .as_ref()
             .is_some_and(|p| p.card_id == card.card_id)
+}
+
+/// Whether this stage only names the card's state again, in whatever words of the locale.
+fn repeats(state: CardState, stage: MessageKey) -> bool {
+    matches!(
+        (state, stage),
+        (
+            CardState::Checking | CardState::RedCheck,
+            MessageKey::StageChecking
+        ) | (CardState::Judging, MessageKey::StageJudging)
+            | (CardState::Queued, MessageKey::StageQueued)
+            | (CardState::Merging, MessageKey::StageMerging)
+            | (CardState::WaitingEnv, MessageKey::StageWaitingEnv)
+    )
+}
+
+/// Whether this stage names the card's state and how far it is.
+fn counts(state: CardState, stage: MessageKey) -> bool {
+    matches!(
+        (state, stage),
+        (CardState::Checking, MessageKey::StageCheckProgress)
+            | (CardState::Judging, MessageKey::StageJudgeProgress)
+    )
 }
 
 /// A card's state, and its reason where the state alone does not say it.

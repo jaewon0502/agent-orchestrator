@@ -234,7 +234,8 @@ fn mutate(data: &mut Value, change: &mut impl FnMut(&mut serde_json::Map<String,
 
 /// The line of the card list about this card.
 fn line(shown: &str, card: &str) -> String {
-    let from = shown.find(ko(T::CardsNow)).expect("the card list");
+    let list = [Locale::Ko, Locale::En].map(|l| shown.find(T::CardsNow.text(l)));
+    let from = list.into_iter().flatten().next().expect("the card list");
     let rest = &shown[from..];
     let at = rest
         .find(&format!("  {card} "))
@@ -277,12 +278,17 @@ fn each_card_says_its_state_its_reason_and_who_acts() {
     assert!(seen >= 3, "the scenario shows too little:\n{shown}");
 }
 
-#[test]
-fn a_stage_that_says_the_state_again_is_shown_once() {
+/// The line of one card in `state` whose activity has this stage.
+fn staged(locale: &str, state: &str, stage: &Value) -> String {
     let mut data = scenario("home_running");
+    let mut id = None;
     mutate(&mut data["snapshot"], &mut |map| {
+        if map.contains_key("locale") {
+            map.insert("locale".into(), json!(locale));
+        }
         if map.get("state") == Some(&json!("checking")) && map.contains_key("lineage_id") {
-            let stage = json!({"key": "stage.checking", "args": {}});
+            id = map["card_id"].as_str().map(str::to_owned);
+            map.insert("state".into(), json!(state));
             map.insert(
                 "activity".into(),
                 json!({"at": 1.0, "verb": "checking", "object": null, "stage": stage,
@@ -292,13 +298,53 @@ fn a_stage_that_says_the_state_again_is_shown_once() {
     });
     let mut r = Rig::start(&data, 0.0);
     r.size = (200, 80);
-    let (shown, s) = (r.draw(), r.state());
-    let goal = r.screen.open_goal().map(str::to_owned);
-    let card = s.cards.iter().find(|c| {
-        Some(c.goal_id.as_str()) == goal.as_deref() && c.state == orch_contract::CardState::Checking
-    });
-    let line = line(&shown, &card.expect("a card being checked").card_id);
-    assert_eq!(line.matches(ko(T::CardChecking)).count(), 1, "{line}");
+    line(&r.draw(), &id.expect("a card being checked"))
+}
+
+#[test]
+fn a_stage_that_says_the_state_again_is_shown_once() {
+    for (state, stage, name) in [
+        ("checking", "stage.checking", T::CardChecking),
+        ("red_check", "stage.checking", T::CardRedCheck),
+        ("judging", "stage.judging", T::CardJudging),
+        ("queued", "stage.queued", T::CardQueued),
+        ("merging", "stage.merging", T::CardMerging),
+        ("waiting_env", "stage.waiting_env", T::CardEnv),
+    ] {
+        for (tag, locale) in [("ko", Locale::Ko), ("en", Locale::En)] {
+            let shown = staged(tag, state, &json!({"key": stage, "args": {}}));
+            assert!(shown.contains(name.text(locale)), "{shown}");
+            assert_eq!(shown, staged(tag, state, &Value::Null));
+        }
+    }
+}
+
+#[test]
+fn a_stage_that_tells_more_than_the_state_stays() {
+    for (tag, expected) in [
+        (
+            "ko",
+            ["병합 중 · 병합 전 다시 검사 중", " · 검사 중 · 3/5 · "],
+        ),
+        (
+            "en",
+            [
+                "merging · Rechecking before the merge",
+                " · Running checks · 3/5 · ",
+            ],
+        ),
+    ] {
+        let recheck = json!({"key": "stage.merge_recheck", "args": {}});
+        let shown = staged(tag, "merging", &recheck);
+        assert!(shown.contains(expected[0]), "{shown}");
+        let progress = json!({"key": "stage.check_progress", "args": {"done": 3, "total": 5}});
+        let shown = staged(tag, "checking", &progress);
+        assert!(shown.contains(expected[1]), "{shown}");
+        // The count stands in the place of the state's own words.
+        for twice in ["검사 중 · 검사 중", "checking · "] {
+            assert!(!shown.contains(twice), "{shown}");
+        }
+    }
 }
 
 #[test]
