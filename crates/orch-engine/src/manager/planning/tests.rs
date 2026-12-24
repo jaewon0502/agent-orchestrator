@@ -11,6 +11,7 @@ use orch_contract::{
 
 use super::*;
 use crate::human::handler::Board;
+use crate::manager::apply;
 use crate::manager::engine::Engine;
 use crate::manager::ports::{Check, CheckResult, Checker, Review, Verdict, Work, WorkResult};
 use crate::manager::resident::tests::{Nothing, StepClock, Test, apply_policy, registered};
@@ -1276,7 +1277,8 @@ fn a_draft_becomes_a_design_and_cards_the_engine_accepts() -> Test {
         playbook_reason: plan_violation("x").message,
         playbook_auto: true,
         python: Path::new("/opt/python"),
-        to_main: false,
+        landing: LandingTarget::Branch,
+        available: vec![LandingTarget::Branch],
         now: 1.0,
     };
     let bp = draft::blueprint(&design("Notes"), &base).map_err(|e| e.0)?;
@@ -1657,6 +1659,39 @@ fn the_countdown_follows_the_mode_a_person_changes_the_goal_to() -> Test {
         mode: ApprovalMode::Auto,
     };
     assert_eq!(room.send(None, late).status, ActionStatus::Rejected);
+    Ok(())
+}
+
+/// Applies the test routes, whose judges come from two vendors, with `policy`.
+fn apply_settings(db: &mut Connection, policy: &str) -> Test {
+    let folder = apply::tests::folder("[hosts.mac]\nkind = 'mac'\n", apply::tests::ROUTES);
+    fs::write(folder.path().join("policy.toml"), policy)?;
+    let plan = apply::plan(db, folder.path())?;
+    apply::apply(db, folder.path(), &plan.hash, 1.0)?;
+    Ok(())
+}
+
+#[test]
+fn a_new_goal_lands_where_the_settings_say() -> Test {
+    // A draft PR cannot be made yet, so a policy file that asks for one gives a branch.
+    for (wanted, lands) in [
+        ("main", "main"),
+        ("draft_pr", "branch"),
+        ("branch", "branch"),
+    ] {
+        let mut room = Room::new(ApprovalMode::ReviewImportant)?;
+        apply_settings(&mut room.db, &format!("[landing]\ndefault = '{wanted}'\n"))?;
+        let script = Script::new(&[NO_QUESTIONS, &design("Notes")]);
+        run_until_settled(&room, &script);
+        let landing = room.goal().blueprint.ok_or("no design")?.contracts.work;
+        assert_eq!(landing.landing.target.as_str(), lands, "{wanted}");
+        let stored: String = room.db.query_row(
+            "SELECT landing_target FROM goals WHERE id = ?1",
+            [&room.goal],
+            |r| r.get(0),
+        )?;
+        assert_eq!(stored, lands, "{wanted}");
+    }
     Ok(())
 }
 

@@ -242,8 +242,9 @@ pub(super) struct Base<'a> {
     pub playbook_auto: bool,
     /// The interpreter the manager runs checks with.
     pub python: &'a Path,
-    /// Whether the goal may land on `main` itself.
-    pub to_main: bool,
+    /// Where the goal lands, and every place it may.
+    pub landing: LandingTarget,
+    pub available: Vec<LandingTarget>,
     pub now: f64,
 }
 
@@ -376,18 +377,11 @@ fn assemble(
                 zones,
                 milestones,
                 landing: LandingPlan {
-                    target: LandingTarget::Branch,
+                    target: base.landing,
                     branch: format!("orch/{}", base.goal_id),
                     remote: None,
-                    auto_apply: lands_alone(
-                        base.approval_mode == ApprovalMode::Auto,
-                        LandingTarget::Branch,
-                    ),
-                    available: if base.to_main {
-                        vec![LandingTarget::Branch, LandingTarget::Main]
-                    } else {
-                        vec![LandingTarget::Branch]
-                    },
+                    auto_apply: lands_alone(base.approval_mode == ApprovalMode::Auto, base.landing),
+                    available: base.available.clone(),
                 },
                 limits: LimitPlan {
                     preset: LimitPreset::Reserve20,

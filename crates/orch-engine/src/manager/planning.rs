@@ -21,8 +21,8 @@ use std::time::{Duration, Instant};
 
 use orch_contract::{
     ActionKind, ApprovalMode, Blueprint, BlueprintRef, FolderInfo, GoalPhase, JudgeDiversity,
-    LimitSafety, MessageKey, MessageRef, Phase0Session, PlanPreview, PrepareProgress, PrepareStep,
-    ProofBundle, Scalar, StepStatus, Violation,
+    LandingTarget, LimitSafety, MessageKey, MessageRef, Phase0Session, PlanPreview,
+    PrepareProgress, PrepareStep, ProofBundle, Scalar, StepStatus, Violation,
 };
 use orch_store::write::kv_set;
 use orch_store::{Connection, read, v4, work};
@@ -943,6 +943,7 @@ fn take_blueprint(
     now: f64,
 ) -> Result<()> {
     let s = &goal.session;
+    let (landing, available) = landing_choice(conn);
     let (playbook, playbook_reason, playbook_auto) = goal_playbook(conn, &cx.paths.root, goal)?;
     let base = draft::Base {
         goal_id: &s.goal_id,
@@ -952,7 +953,8 @@ fn take_blueprint(
         playbook_reason,
         playbook_auto,
         python: cx.python,
-        to_main: to_main(conn),
+        landing,
+        available,
         now,
     };
     let state = drive::load(conn, &s.goal_id, Step::Blueprint)?;
@@ -991,14 +993,27 @@ fn take_blueprint(
     forget(conn, &s.goal_id)
 }
 
-/// One model that judges its own work lands on a branch only (§23.1).
-fn to_main(conn: &Connection) -> bool {
-    applied::control_of(conn).is_some_and(|c| {
+/// Where a new design lands by the settings (§32.2 `[landing] default`), and every place it
+/// may. One model that judges its own work lands on a branch only (§23.1), and so does a
+/// default the engine cannot carry out yet.
+fn landing_choice(conn: &Connection) -> (LandingTarget, Vec<LandingTarget>) {
+    let control = applied::control_of(conn);
+    let mut available = vec![LandingTarget::Branch];
+    if control.as_ref().is_some_and(|c| {
         matches!(
-            judge_diversity(&c),
+            judge_diversity(c),
             JudgeDiversity::CrossVendor | JudgeDiversity::SameVendorDiffModel
         )
-    })
+    }) {
+        available.push(LandingTarget::Main);
+    }
+    let wanted = control.map_or(LandingTarget::Branch, |c| c.policy.landing.default);
+    let landing = if available.contains(&wanted) {
+        wanted
+    } else {
+        LandingTarget::Branch
+    };
+    (landing, available)
 }
 
 /// What the person set on screen 1 with a key of its own is no draft's to change.
@@ -1517,8 +1532,8 @@ pub(crate) fn replace_design(
         playbook_reason: last.playbook_reason.clone(),
         playbook_auto: last.playbook_auto,
         python: Path::new(python.ok_or(Error::Invalid("the design has no check"))?),
-        // `keep_choices` puts the last version's landing back.
-        to_main: false,
+        landing: last.contracts.work.landing.target,
+        available: last.contracts.work.landing.available.clone(),
         now,
     };
     let mut next = match draft::edited(toml, markdown, &base) {

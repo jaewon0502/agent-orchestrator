@@ -4711,7 +4711,7 @@ Rust 판의 스키마와 이전은 `orch-store`가 맡고, 이전 폴더(`migrat
 - `policy.toml` 새 키(모두 선택, 생략 시 아래 기본값):
   - `[approval] default = "review_important"` (`"review_important"` | `"auto"`)
   - `[run] mode = "foreground"` (`"foreground"` | `"unattended"`)
-  - `[landing] default = "branch"` (`"branch"` | `"draft_pr"` | `"main"`)
+  - `[landing] default = "branch"` (`"branch"` | `"draft_pr"` | `"main"`). 새 목표의 설계안이 이 값을 받는다. 판정 모델이 하나뿐이면 `main` 대신 `branch`다. 초안 PR 적용이 없는 동안 설정 화면은 `draft_pr`을 내놓지 않고, 파일에 적혀 있으면 `branch`로 본다
   - `[quota] save_order = []` (`U17` 아낄 순서; 기존 `human_reserve_pct`는 파일에 이미 `0`이 적혀 있으면 존중하고, 신규 1단 온보딩 생성 파일에만 `20`을 적는다)
   - `[credits] allow_api_fallback = false`, `api_daily_cap_usd = 5.0`, `api_use_when = "after_subscription"` (`U11`)
   - `[parser] enabled = true`, `pins = {}` (`U6`, `U9`)
