@@ -12,7 +12,7 @@ use super::{nonexec, pytest_collect, rules};
 use crate::acceptance::{self, Pin};
 use crate::criteria::{self, DoneCriterion, FlakyDecision, Reason};
 use crate::gitops::{self, Canonical, CanonicalError, glob_text};
-use crate::junit::{self, CaseStatus, JunitReport, PYTEST};
+use crate::junit::{self, CaseResult, CaseStatus, JunitReport, PYTEST};
 use crate::model::{Card, CardKind, CardState};
 use crate::pystr::py_strip;
 use crate::{protected, testfiles};
@@ -348,18 +348,26 @@ fn without_new_tests(
     Ok(git.write_tree(&entries)?)
 }
 
-/// Skipped tests in `files`, which the build that runs them cannot change. One skipped for a
-/// missing module may wait for that build's own product, so it is not counted.
-fn skipped_in(files: &HashSet<String>, report: &JunitReport) -> u64 {
-    report
-        .cases
+/// A skipped test in one of `files`, which the build that runs them cannot change. One skipped
+/// for a missing module may wait for that build's own product, so it is none.
+fn skipped_in(files: &HashSet<String>, case: &CaseResult) -> bool {
+    case.status == CaseStatus::Skipped
+        && files.contains(file(&case.id))
+        && junit::import_error(&case.message).is_none()
+}
+
+/// The skipped tests of `now` that `before` does not skip.
+fn newly_skipped<'a>(before: &JunitReport, now: &'a JunitReport) -> Vec<&'a CaseResult> {
+    let before = before.by_id();
+    now.cases
         .iter()
         .filter(|c| {
             c.status == CaseStatus::Skipped
-                && files.contains(file(&c.id))
-                && junit::import_error(&c.message).is_none()
+                && before
+                    .get(c.id.as_str())
+                    .is_none_or(|b| b.status != CaseStatus::Skipped)
         })
-        .count() as u64
+        .collect()
 }
 
 /// `pinned` is the files of its pin for a build card, `None` for any other.
@@ -386,7 +394,13 @@ fn evaluate(
         // Missing acceptance IDs still count as a task failure.
         let mut lenient = criterion.clone();
         lenient.expect.tests_min = 0;
-        lenient.expect.skipped += pinned.map_or(0, |p| skipped_in(p, &run.report)) as i64;
+        let fixed = pinned.map_or(0, |p| {
+            run.report.cases.iter().filter(|c| skipped_in(p, c)).count()
+        }) as i64;
+        // With no more of them than it allows, the ones beside them are the build's.
+        if fixed > criterion.expect.skipped {
+            lenient.expect.skipped += fixed;
+        }
         let empty = run.report.collected() == run.report.skipped();
         let code = if criterion.runner == PYTEST && exit == 5 && empty {
             0
@@ -460,10 +474,11 @@ fn compare_full(
             "a pinned test failed or disappeared from the full suite",
         ));
     }
-    let new_skips = candidate
+    let grew = candidate
         .skipped_total()
         .saturating_sub(base.skipped_total());
-    if new_skips > 0 && new_skips <= skipped_in(pinned, &candidate) {
+    let added = newly_skipped(&base, &candidate);
+    if grew > 0 && grew <= added.len() as u64 && added.iter().all(|c| skipped_in(pinned, c)) {
         return Err(problem(FULL, "a pinned test is skipped in the full suite"));
     }
     let reasons = criteria::compare_with_baseline(&base, &candidate);
@@ -872,6 +887,11 @@ fn previews(local: &Local, job: &Check<'_>, builds: &[&Card], red: &Red<'_>) -> 
             &tests.test_ids,
             &pin.paths,
             &build.spec.owns_paths,
+            |c| match local.run(git, job.base_tree, c, true) {
+                Ok(run) => Ok(Some(run.report)),
+                Err(Problem::Infra) => Err(infra(RED)),
+                Err(Problem::Invalid | Problem::Failed) => Ok(None),
+            },
         )?;
     }
     Ok(())
@@ -899,6 +919,8 @@ fn build_can_supply(module: &str, test: &str, owns: &[String]) -> bool {
     })
 }
 
+/// `on_base` runs a criterion on the tree without the card's tests, `None` when that says
+/// nothing.
 fn preview_results(
     preview: &[Run],
     criteria: &[DoneCriterion],
@@ -906,6 +928,7 @@ fn preview_results(
     listed: &[String],
     paths: &[String],
     owns: &[String],
+    on_base: impl Fn(&DoneCriterion) -> Checked<Option<JunitReport>>,
 ) -> Checked<()> {
     let mut listed_files = HashSet::new();
     for id in listed {
@@ -941,15 +964,26 @@ fn preview_results(
         }
     }
     // The build runs these files as they are, so a skip its criterion does not
-    // allow would fail every attempt at it.
-    if preview.iter().zip(criteria).any(|(r, c)| {
-        r.report.skipped_total() as i64 > c.expect.skipped && skipped_in(red.written, &r.report) > 0
-    }) {
-        return Err(failed(
-            RED,
-            "a test this card wrote is skipped, and its build allows fewer skipped tests",
-            1,
-        ));
+    // allow would fail every attempt at it. One that was there before the card is
+    // not the card's to mend.
+    for (r, c) in preview.iter().zip(criteria) {
+        if r.report.skipped_total() as i64 <= c.expect.skipped
+            || !r.report.cases.iter().any(|c| skipped_in(red.written, c))
+        {
+            continue;
+        }
+        let before = on_base(c)?;
+        let wrote = match &before {
+            Some(before) => newly_skipped(before, &r.report),
+            None => r.report.cases.iter().collect(),
+        };
+        if wrote.iter().any(|c| skipped_in(red.written, c)) {
+            return Err(failed(
+                RED,
+                "a test this card wrote is skipped, and its build allows fewer skipped tests",
+                1,
+            ));
+        }
     }
     if preview.iter().zip(criteria).any(|(r, c)| {
         !r.report.collection_errors.is_empty()
@@ -992,7 +1026,6 @@ fn preview_results(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::junit::CaseResult;
     use crate::junit::CaseStatus::{Error, Failed, Passed, Skipped};
     use crate::model::{Acceptance, CardSpec};
 
@@ -1304,6 +1337,7 @@ mod tests {
                 &["test_one".into()],
                 &["test_a.py".into()],
                 &[owns.into()],
+                |_| panic!("no skipped test"),
             )
         };
         assert!(preview("src/calc/*.py").is_ok());
@@ -1326,6 +1360,7 @@ mod tests {
                 &["test_one".into()],
                 &["test_a.py".into()],
                 &[],
+                |_| panic!("no skipped test"),
             )
         };
         assert!(preview(&[("test_a.py::test_one", Failed)]).is_ok());
@@ -1365,6 +1400,7 @@ mod tests {
                 &["test_one".into()],
                 &["test_a.py".into()],
                 &["src/calc/**".into()],
+                |_| Ok(None),
             )
         };
         assert!(task_failure(preview(&wrote, "", 0), RED));
@@ -1392,6 +1428,67 @@ mod tests {
         assert!(task_failure(full(&none), FULL));
     }
 
+    const LISTED: &str = "test_a.py::test_one";
+    /// Skipped on main before the card changed its file.
+    const OLD: &str = "test_a.py::test_old";
+    const NEW: &str = "test_a.py::test_new";
+    const OTHER: &str = "test_b.py::test_other";
+
+    #[test]
+    fn a_skip_from_before_the_card_does_not_fail_the_test_card() {
+        let preview = |cases: &[(&str, CaseStatus)]| {
+            let runs = [sample(cases)];
+            preview_results(
+                &runs,
+                &[criterion(1)],
+                &Red {
+                    runs: &runs,
+                    written: &HashSet::from(["test_a.py".to_string()]),
+                    delivered: &HashSet::new(),
+                },
+                &["test_one".into()],
+                &["test_a.py".into()],
+                &[],
+                |_| Ok(Some(sample(&[(OLD, Skipped)]).report)),
+            )
+        };
+        assert!(preview(&[(LISTED, Failed), (OLD, Skipped)]).is_ok());
+        let wrote = [(LISTED, Failed), (OLD, Skipped), (NEW, Skipped)];
+        assert!(task_failure(preview(&wrote), RED));
+    }
+
+    #[test]
+    fn a_skip_the_build_adds_to_the_full_suite_is_its_own() {
+        let pinned = HashSet::from(["test_a.py".to_string()]);
+        let full = |candidate: &[(&str, CaseStatus)], deselected| {
+            compare_full(&[], &[], &pinned, |baseline| {
+                let mut run = sample(if baseline {
+                    &[(OLD, Skipped), (OTHER, Passed)]
+                } else {
+                    candidate
+                });
+                run.report.deselected = if baseline { 0 } else { deselected };
+                Ok(run.report)
+            })
+        };
+        let build = [(LISTED, Passed), (OLD, Skipped), (OTHER, Skipped)];
+        assert!(task_failure(full(&build, 0), FULL));
+        let card = [(OLD, Skipped), (NEW, Skipped), (OTHER, Passed)];
+        assert!(card_problem(full(&card, 0), FULL));
+        assert!(task_failure(full(&card, 1), FULL));
+    }
+
+    #[test]
+    fn a_skip_the_build_adds_to_its_criterion_is_its_own() {
+        let pinned = HashSet::from(["test_a.py".to_string()]);
+        let mut allows_old = criterion(1);
+        allows_old.expect.skipped = 1;
+        let run = sample(&[(LISTED, Passed), (OLD, Skipped), (OTHER, Skipped)]);
+        let required = ["test_one".to_string()];
+        let built = evaluate(&[allows_old], &[run], &required, Some(&pinned));
+        assert!(task_failure(built, ACCEPTANCE));
+    }
+
     #[test]
     fn a_preview_accepts_only_the_passing_tests_an_earlier_build_delivered() {
         let red = [sample(&[
@@ -1410,6 +1507,7 @@ mod tests {
                 &["test_old".into(), "test_new".into()],
                 &["test_a.py".into()],
                 &[],
+                |_| panic!("no skipped test"),
             )
         };
         assert!(preview(&["test_a.py::test_old"]).is_ok());
