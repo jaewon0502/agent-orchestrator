@@ -539,6 +539,8 @@ pub(crate) fn model_info(offering: &Offering, served: Option<String>) -> ModelIn
         model: offering.model.clone(),
         effort: offering.effort.clone(),
         model_vendor: offering.model_vendor.clone(),
+        limit_owner: offering.limit_owner.clone(),
+        disabled: None,
     };
     model_info_for_attempt(&offering.id, Some(&meta), None, served, &[])
 }

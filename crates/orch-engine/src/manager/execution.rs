@@ -641,7 +641,7 @@ fn red(
     // The tests that may pass now: those an earlier build of the goal delivered, or all of
     // them where they hold today's behaviour.
     let passing = if job.on_base == BasePolarity::MustPass {
-        evaluate(&spec.done_criteria, &runs, job.required_test_ids, false).map_err(|stop| {
+        evaluate(&spec.done_criteria, &runs, job.required_test_ids, None).map_err(|stop| {
             let Stop::Report(report) = stop;
             Stop::Report(Report {
                 result: CheckResult::Fail(format!(
@@ -1721,7 +1721,7 @@ mod tests {
                 &Red {
                     runs: &runs,
                     written,
-                    delivered: &none,
+                    passing: &none,
                 },
                 &["test_one".into()],
                 &["test_a.py".into()],
@@ -1770,7 +1770,7 @@ mod tests {
                 &Red {
                     runs: &runs,
                     written: &HashSet::from(["test_a.py".to_string()]),
-                    delivered: &HashSet::new(),
+                    passing: &HashSet::new(),
                 },
                 &["test_one".into()],
                 &["test_a.py".into()],
@@ -2007,11 +2007,11 @@ mod tests {
     const TODAY: (&str, &str) = ("calc.py", "def add(a, b):\n    return 0\n");
     const DONE: (&str, &str) = ("calc.py", "def add(a, b):\n    return a + b\n");
     /// A test that is there already and passes whatever the card does.
-    const OLD: &str = "def test_old():\n    assert True\n";
+    const KEPT: &str = "def test_old():\n    assert True\n";
     /// Fails today, and passes once `add` adds.
     const ADDS: &str = "from calc import add\n\ndef test_adds():\n    assert add(3, 4) == 7\n";
 
-    /// How the first check of a `kind` card ends that turns `TODAY` and `OLD`, or `base`, into
+    /// How the first check of a `kind` card ends that turns `TODAY` and `KEPT`, or `base`, into
     /// `after`: the reason, unless it passes. A test card has to show `test_adds`.
     fn first_check(
         local: &Local,
@@ -2069,14 +2069,14 @@ mod tests {
         let Some(local) = super::super::local::test_local() else {
             return;
         };
-        let base = [TODAY, ("test_old.py", OLD)];
+        let base = [TODAY, ("test_old.py", KEPT)];
         let check = |after: &[(&str, &str)]| {
             let mut files = vec![TODAY];
             files.extend(after);
             let must_fail = BasePolarity::MustFail;
             first_check(&local, CardKind::Test, must_fail, [&base, &base], &files)
         };
-        let old = ("test_old.py", OLD);
+        let old = ("test_old.py", KEPT);
         assert_eq!(check(&[old, ("test_new.py", ADDS)]), None);
 
         let beside = format!("{ADDS}\ndef test_silent():\n    assert True\n");
@@ -2091,7 +2091,7 @@ mod tests {
         assert!(why.contains(PASSES_ON_BASE), "{why}");
 
         // A test that was there counts only once the card changes what it does.
-        let kept = format!("# Moved up.\n{OLD}\ndef test_more():\n    assert False\n");
+        let kept = format!("# Moved up.\n{KEPT}\ndef test_more():\n    assert False\n");
         assert_eq!(
             check(&[("test_old.py", &kept), ("test_new.py", ADDS)]),
             None
@@ -2175,7 +2175,7 @@ mod tests {
             let must_fail = BasePolarity::MustFail;
             first_check(&local, CardKind::Chore, must_fail, [base, undone], after)
         };
-        let old = ("test_old.py", OLD);
+        let old = ("test_old.py", KEPT);
         let today = [TODAY, old];
         assert_eq!(check(&today, &today, &[DONE, old]), None);
         assert_eq!(

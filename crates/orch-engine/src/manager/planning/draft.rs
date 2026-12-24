@@ -172,6 +172,7 @@ pub(super) fn cause(answer: &str) -> Result<(DisplayText, DisplayText), Malforme
     if draft.suggested_hint.chars().count() > MAX_HINT_CHARS {
         return Err(Malformed("the hint is too long"));
     }
+    let shown = |text: &str| shown(text, TextOrigin::Model);
     Ok((shown(&draft.summary)?, shown(&draft.suggested_hint)?))
 }
 

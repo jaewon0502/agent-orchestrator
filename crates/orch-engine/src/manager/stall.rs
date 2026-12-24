@@ -187,6 +187,7 @@ impl Stall {
             | Self::AwaitsBuild(_)
             | Self::LineageHeld
             | Self::Behind(_)
+            | Self::NoCrossVerifier
             | Self::MergeQueueFull
             | Self::WorkerLimit
             | Self::WaitingEnv
