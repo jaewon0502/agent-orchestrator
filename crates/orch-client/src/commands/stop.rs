@@ -2,7 +2,7 @@
 //! A pending file requests a future stop and is never proof of completion.
 use super::{ancestry, endpoint_exists, human_socket, invalid, now};
 use crate::{ClientError, local, socket};
-use orch_contract::{ActionKind, ActionParams, ActionRequest, ActionResponse, Expect};
+use orch_contract::{ActionParams, ActionRequest, ActionResponse, Expect, TodoItem};
 use rustix::{
     fs::{AtFlags, FileType, Mode, OFlags, open, openat, statat},
     io::Errno,
@@ -38,33 +38,45 @@ pub(super) fn request(
     check: impl FnOnce() -> Result<(), ClientError>,
     clock: impl FnOnce() -> Result<f64, ClientError>,
 ) -> Result<StopOutcome, ClientError> {
-    if endpoint_exists(root)? {
-        let action = ActionRequest {
-            request_id: request_id()?,
-            action: ActionKind::Stop,
-            item_id: None,
-            target: None,
-            params: ActionParams::Stop {
-                scope: "all".into(),
-                target: None,
-            },
-            expect: Expect {
-                snapshot_seq: None,
-                item_version: None,
-                blueprint: None,
-                merge_id: None,
-            },
-        };
-        match socket::stop(&human_socket(root), &action) {
-            Ok(reply) => return Ok(StopOutcome::Answered(Box::new(reply))),
-            // The server could not service the request. Retain the checked,
-            // durable stop path without treating a refusal as a missing reply.
-            Err(ClientError::Offline(_) | ClientError::ServerInternal) => (),
-            Err(other) => return Err(other),
-        }
+    let all = ActionParams::Stop {
+        scope: "all".into(),
+        target: None,
+    };
+    match act(root, all, None) {
+        Ok(reply) => return Ok(StopOutcome::Answered(Box::new(reply))),
+        // The server could not service the request. Retain the checked,
+        // durable stop path without treating a refusal as a missing reply.
+        Err(ClientError::Offline(_) | ClientError::ServerInternal) => (),
+        Err(other) => return Err(other),
     }
     check()?;
     leave_request(root, clock()?)
+}
+
+/// Send one action on a connection of its own, without the lease of a screen (DESIGN §§11.2,
+/// 18.1). `row` is the to-do row it answers: the manager refuses it once that row has changed.
+/// It is sent once, so an error can mean that it was done and only the answer was lost.
+///
+/// # Errors
+/// No manager, a permission or protocol error. A rejected action is returned as an answer.
+pub fn act(
+    root: &Path,
+    params: ActionParams,
+    row: Option<&TodoItem>,
+) -> Result<ActionResponse, ClientError> {
+    if !endpoint_exists(root)? {
+        return Err(ClientError::Offline("manager unavailable".into()));
+    }
+    let expect = Expect {
+        snapshot_seq: None,
+        item_version: row.map(|r| r.version),
+        blueprint: None,
+        merge_id: None,
+    };
+    let item = row.map(|r| r.item_id.clone());
+    let target = row.and_then(|r| r.target.clone());
+    let request = ActionRequest::new(request_id()?, params, item, target, expect);
+    socket::act(&human_socket(root), &request)
 }
 
 // UUIDv4 hex (DESIGN §27.5). The transport id is a different field.

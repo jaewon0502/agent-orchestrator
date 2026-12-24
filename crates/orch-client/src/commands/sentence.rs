@@ -1,10 +1,10 @@
 //! Noninteractive input for a registered project. A sentence creates an
 //! unconfirmed draft. It is never a command, confirmation or path.
 use super::{endpoint_exists, human_socket, invalid};
-use crate::{ClientError, EngineClient, SocketAccess, SocketClient};
+use crate::{ClientError, EngineClient, SocketAccess, SocketClient, intent};
 use orch_contract::{
     ActionParams, ActionRequest, ActionResponse, ActionResult, ActionStatus, ApprovalMode, Expect,
-    FolderInfo, FolderKind, Snapshot, TargetRef, ids::Kind,
+    FailureDiagnosis, FolderInfo, FolderKind, Snapshot, TargetRef, TodoItem, ids::Kind,
 };
 use std::{
     hash::{BuildHasher, RandomState},
@@ -59,6 +59,40 @@ fn accepted(id: &str, result: ActionResponse) -> Result<String, ClientError> {
         return Err(invalid());
     }
     Ok(goal_id)
+}
+
+/// What lifts the hold of `id`, a card or a lineage: a retry on the route the manager recommends,
+/// else on the first it offers, with the row it answers. `None` when nothing one could lift this
+/// way is held there. Nothing is sent: the person sees the route first (DESIGN §18.1).
+///
+/// # Errors
+/// The manager is absent or its answer cannot be read.
+pub fn release(root: &Path, id: &str) -> Result<Option<(ActionParams, TodoItem)>, ClientError> {
+    if !endpoint_exists(root)? {
+        return Err(ClientError::Offline("manager unavailable".into()));
+    }
+    let mut client = SocketClient::new(human_socket(root));
+    client.hello()?;
+    let view: Snapshot = serde_json::from_value(client.query("snapshot", &serde_json::json!({}))?)
+        .map_err(|_| invalid())?;
+    let row = intent::held(&view, id);
+    let Some((row, card)) = row.and_then(|r| Some((r, r.target.as_ref()?.id.clone()))) else {
+        return Ok(None);
+    };
+    let found: FailureDiagnosis =
+        serde_json::from_value(client.query("diagnosis", &serde_json::json!({"card_id": card}))?)
+            .map_err(|_| invalid())?;
+    if found.card_id != card {
+        return Err(invalid());
+    }
+    let route = found.recommended_route.or(found.routes.into_iter().next());
+    Ok(route.map(|route| {
+        let params = ActionParams::HoldRetryRoute {
+            card_id: card,
+            offering_id: route.offering_id,
+        };
+        (params, row.clone())
+    }))
 }
 
 /// Submit one sentence without acquiring a screen lease. Never replay a

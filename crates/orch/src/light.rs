@@ -6,7 +6,7 @@
 //! sentence of either language.
 
 use orch_client::{ClientError, StatusReport, StopOutcome};
-use orch_contract::{ActionResponse, ActionStatus, EngineState, Locale, StatusJson};
+use orch_contract::{ActionParams, ActionResponse, ActionStatus, Locale, StatusJson, TodoItem};
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::process::ExitCode;
@@ -48,6 +48,24 @@ messages! {
     StopNoFile = "stop_no_file",
     StopAgentCli = "stop_agent_cli",
     StopFailed = "stop_failed",
+    ActAskStopAll = "act_ask_stop_all",
+    ActAskStop = "act_ask_stop",
+    ActAskPause = "act_ask_pause",
+    ActAskResumeAll = "act_ask_resume_all",
+    ActAskResume = "act_ask_resume",
+    ActAskRelease = "act_ask_release",
+    ActAskGoal = "act_ask_goal",
+    ActStopped = "act_stopped",
+    ActPaused = "act_paused",
+    ActResumedAll = "act_resumed_all",
+    ActResumed = "act_resumed",
+    ActReleased = "act_released",
+    ActNoHold = "act_no_hold",
+    ActAccepted = "act_accepted",
+    ActRefused = "act_refused",
+    ActUnclear = "act_unclear",
+    ActAgentCli = "act_agent_cli",
+    ActFailed = "act_failed",
     WhyBusy = "why_busy",
     WhyOffline = "why_offline",
     WhyDenied = "why_denied",
@@ -228,7 +246,10 @@ fn status_reply(report: Result<StatusReport, ClientError>, json: bool) -> Reply 
 fn stop_reply(outcome: Result<StopOutcome, ClientError>) -> Reply {
     let l = DEFAULT_LOCALE;
     match outcome {
-        Ok(StopOutcome::Answered(reply)) => answered(&reply),
+        Ok(StopOutcome::Answered(reply)) => {
+            let said = [Msg::StopAccepted, Msg::StopRefused, Msg::StopUnclear];
+            answered(&reply, line(l, Msg::StopDone, &[]), said)
+        }
         Ok(StopOutcome::Requested) => Reply::err(3, line(l, Msg::StopRequested, &[])),
         Ok(StopOutcome::AlreadyRequested) => Reply::err(3, line(l, Msg::StopAlreadyRequested, &[])),
         Err(ClientError::Offline(_)) => Reply::err(3, line(l, Msg::StopNoFile, &[])),
@@ -242,21 +263,99 @@ fn stop_reply(outcome: Result<StopOutcome, ClientError>) -> Reply {
     }
 }
 
-/// §27.5: a stop that was done or accepted carries no error, no challenge
-/// (needs_confirm only) and no result (a stop has none). An answer that does is
-/// not taken as either: exit 1, nothing on stdout, and nothing sent again.
-fn answered(reply: &ActionResponse) -> Reply {
+/// The question before an action the person named runs, and what is said once it ran.
+fn words(params: &ActionParams) -> (Msg, Msg) {
+    use ActionParams as P;
+    match params {
+        P::Stop { target: None, .. } => (Msg::ActAskStopAll, Msg::StopDone),
+        P::Stop { .. } => (Msg::ActAskStop, Msg::ActStopped),
+        P::Pause { .. } => (Msg::ActAskPause, Msg::ActPaused),
+        P::Resume { target: None, .. } => (Msg::ActAskResumeAll, Msg::ActResumedAll),
+        P::Resume { .. } => (Msg::ActAskResume, Msg::ActResumed),
+        // No sentence and no option names any other action than a release.
+        _ => (Msg::ActAskRelease, Msg::ActReleased),
+    }
+}
+
+/// What the words of an action name, as ids only.
+fn names(params: &ActionParams) -> [(&'static str, &str); 2] {
+    use ActionParams as P;
+    let (target, route) = match params {
+        P::Stop { target, .. } | P::Resume { target, .. } => (target.as_deref(), None),
+        P::HoldRetryRoute {
+            card_id,
+            offering_id,
+        } => (Some(card_id.as_str()), Some(offering_id.as_str())),
+        _ => (None, None),
+    };
+    [
+        ("target", target.map_or("", plain)),
+        ("route", route.map_or("", plain)),
+    ]
+}
+
+/// The question that shows `params` to the person before they are sent (§18.1).
+pub(crate) fn question(params: &ActionParams) -> String {
+    say(DEFAULT_LOCALE, words(params).0, &names(params))
+}
+
+/// Run one action the person named (§11.2, §18.1). Where the engine asks for a person's own word
+/// (§27.5), `agree` gets it for the question it is given, or says what to answer instead.
+pub(crate) fn act(
+    params: ActionParams,
+    row: Option<&TodoItem>,
+    agree: impl FnOnce(&str) -> Result<(), Reply>,
+) -> Reply {
     let l = DEFAULT_LOCALE;
+    let asked = question(&params);
+    let done = line(l, words(&params).1, &names(&params));
+    let send = |params, row| {
+        orch_client::state_root().and_then(|root| orch_client::act(&root, params, row))
+    };
+    let mut sent = send(params, row);
+    if let Ok(reply) = &sent
+        && reply.status == ActionStatus::NeedsConfirm
+        && let Some(challenge) = &reply.challenge
+    {
+        if let Err(reply) = agree(&asked) {
+            return reply;
+        }
+        let challenge_id = challenge.challenge_id.clone();
+        sent = send(ActionParams::Confirm { challenge_id }, None);
+    }
+    match sent {
+        Ok(reply) => answered(
+            &reply,
+            done,
+            [Msg::ActAccepted, Msg::ActRefused, Msg::ActUnclear],
+        ),
+        // As for a stop: under an agent CLI the caller check refuses with this kind.
+        Err(ClientError::Protocol(_)) => Reply::err(1, line(l, Msg::ActAgentCli, &[])),
+        Err(error) => {
+            let gone = matches!(error, ClientError::Offline(_)) && !error.is_busy();
+            let why = say(l, why(&error), &[]);
+            Reply::err(
+                if gone { 3 } else { 1 },
+                line(l, Msg::ActFailed, &[("why", &why)]),
+            )
+        }
+    }
+}
+
+/// §27.5: an action that was done or accepted carries no error, no challenge
+/// (needs_confirm only) and no result (none of these has one). An answer that does is
+/// not taken as either: exit 1, nothing on stdout, and nothing sent again.
+fn answered(reply: &ActionResponse, done: String, said: [Msg; 3]) -> Reply {
+    let l = DEFAULT_LOCALE;
+    let [accepted, refused, unclear] = said;
     let clean = reply.error.is_none() && reply.challenge.is_none() && reply.result.is_none();
     match reply.status {
-        ActionStatus::Done if clean => Reply::out(0, line(l, Msg::StopDone, &[])),
-        ActionStatus::Accepted if clean => Reply::out(0, line(l, Msg::StopAccepted, &[])),
-        ActionStatus::Done | ActionStatus::Accepted => {
-            Reply::err(1, line(l, Msg::StopUnclear, &[]))
-        }
+        ActionStatus::Done if clean => Reply::out(0, done),
+        ActionStatus::Accepted if clean => Reply::out(0, line(l, accepted, &[])),
+        ActionStatus::Done | ActionStatus::Accepted => Reply::err(1, line(l, unclear, &[])),
         _ => {
             let code = reply.error.as_ref().map_or("unknown", |e| plain(&e.code));
-            Reply::err(1, line(l, Msg::StopRefused, &[("code", code)]))
+            Reply::err(1, line(l, refused, &[("code", code)]))
         }
     }
 }

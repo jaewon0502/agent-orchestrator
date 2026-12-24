@@ -1,7 +1,8 @@
 use super::*;
 use crate::socket::{self, tests as fixture};
 use orch_contract::{
-    ActionRequest, ActionStatus, CONTRACT_VERSION, EngineState, GoalPhase, StatusJson, TodoKind,
+    ActionParams, ActionRequest, ActionStatus, CONTRACT_VERSION, EngineState, GoalPhase,
+    StatusJson, TodoKind,
 };
 use rustix::event::PollFlags;
 use serde_json::{Value, json};
@@ -396,6 +397,72 @@ fn live_stop_sends_one_typed_request_and_never_turns_any_answer_into_a_file() {
         assert_eq!(response.status, status);
         assert!(!root.join("stop-request").exists());
     }
+}
+
+/// §18.1: what lifts a hold is read before anything is sent, and it answers the row it was read
+/// from, so a row that changed since is refused.
+#[test]
+fn a_release_takes_the_recommended_route_and_answers_the_row_it_read() {
+    let mut running: Value = serde_json::from_str(include_str!(
+        "../../../orch-mock/scenarios/home_running.json"
+    ))
+    .unwrap();
+    running["snapshot"]["contract_version"] = json!(CONTRACT_VERSION);
+    let held: Value = serde_json::from_str(include_str!(
+        "../../../orch-mock/scenarios/hold_three_strikes.json"
+    ))
+    .unwrap();
+    let found = &held["queries"]["diagnosis"];
+    let dir = installation();
+    let server = listener(dir.path());
+    let (released, sent) = thread::scope(|scope| {
+        let task = scope.spawn(|| {
+            // One connection for each hello alone, and one for each request.
+            let mut opening = Vec::new();
+            let mut sent = Vec::new();
+            for _ in 0..4 {
+                let timeout = Duration::from_secs(3);
+                socket::ready(&server, PollFlags::IN, Instant::now() + timeout).unwrap();
+                let (conn, _) = server.accept().unwrap();
+                conn.set_read_timeout(Some(timeout)).unwrap();
+                let mut peer = BufReader::new(conn);
+                assert_eq!(read(&mut peer)["op"], "ux_hello");
+                let mut greeting = fixture::hello();
+                greeting["result"]["level"] = json!("operate");
+                writeln!(peer.get_mut(), "{greeting}").unwrap();
+                if opening.is_empty() {
+                    opening.push(peer);
+                    continue;
+                }
+                let request = read(&mut peer);
+                let result = match (request["op"].as_str(), request["args"]["name"].as_str()) {
+                    (_, Some("snapshot")) => running["snapshot"].clone(),
+                    (_, Some("diagnosis")) => found.clone(),
+                    _ => json!({"request_id": request["args"]["request_id"], "status": "done"}),
+                };
+                let reply = json!({"v":1,"id":request["id"],"ok":true,"result":result});
+                writeln!(peer.get_mut(), "{reply}").unwrap();
+                sent.push(request["args"].clone());
+            }
+            sent
+        });
+        let (params, row) = release(dir.path(), "L14").unwrap().unwrap();
+        act(dir.path(), params.clone(), Some(&row)).unwrap();
+        ((params, row), task.join().unwrap())
+    });
+    let (params, row) = released;
+    let ActionParams::HoldRetryRoute {
+        card_id,
+        offering_id,
+    } = params
+    else {
+        panic!("{params:?}")
+    };
+    assert_eq!(card_id, "C00014");
+    assert_eq!(offering_id, found["recommended_route"]["offering_id"]);
+    assert_eq!(sent[1]["card_id"], "C00014");
+    assert_eq!(sent[2]["item_id"], "unhold:C00014");
+    assert_eq!(sent[2]["expect"]["item_version"], json!(row.version));
 }
 
 #[test]

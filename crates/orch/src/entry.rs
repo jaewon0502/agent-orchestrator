@@ -17,10 +17,11 @@ use orch::probe::{Machine, Probe};
 use orch_adapter_agy::AgyAdapter;
 use orch_adapter_claude::ClaudeAdapter;
 use orch_adapter_codex::CodexAdapter;
+use orch_client::intent::{self, Intent};
 use orch_client::{ClientError, SocketAccess, SocketClient, human_socket};
 use orch_contract::{
-    ActionStatus, CliDetect, DetectReport, FolderInfo, FolderKind, GoalPhase, LeaseState, Level,
-    LoginState, MessageRef, RunMode, Snapshot,
+    ActionParams, ActionStatus, CliDetect, DetectReport, FolderInfo, FolderKind, GoalPhase,
+    LeaseState, Level, LoginState, MessageRef, RunMode, Snapshot,
 };
 use orch_engine::manager::install::{self, Found, InstallError};
 use orch_engine::manager::ports::Clock as _;
@@ -61,6 +62,17 @@ pub(crate) struct Place {
 
 fn at_terminal() -> bool {
     std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
+}
+
+/// Whether the person at the terminal answers `question` with Enter alone; else what to say.
+pub(crate) fn agreed(question: &str) -> Result<(), Reply> {
+    if !at_terminal() {
+        return Err(refuse(Msg::SayNoTerminal, &[]));
+    }
+    match ask(question).as_deref() {
+        Some("") => Ok(()),
+        _ => Err(refuse(Msg::OpenCancelled, &[])),
+    }
 }
 
 /// One line the person typed after `prompt`; `None` when the input ended.
@@ -922,6 +934,9 @@ pub(crate) fn sentence(place: &Place, words: &[String]) -> Reply {
     if !at_terminal() {
         return refuse(Msg::SayNoTerminal, &[]);
     }
+    if let Some(intent) = intent::read(text) {
+        return propose(place, intent).unwrap_or_else(|reply| reply);
+    }
     if let Ok(true) = answering(&place.paths.root)
         && let Some(folder) = place.elsewhere()
     {
@@ -934,6 +949,9 @@ pub(crate) fn sentence(place: &Place, words: &[String]) -> Reply {
     if inspect(&place.cwd.to_string_lossy(), &place.guard()).kind != FolderKind::Git {
         return refuse(Msg::SayNeedsGit, &[]);
     }
+    if let Err(reply) = agreed(&say(L, Msg::ActAskGoal, &[])) {
+        return reply;
+    }
     match orch_client::submit_goal(&place.paths.root, &repo, text) {
         Ok(goal) => Reply::out(0, line(L, Msg::SayTaken, &[("goal", &goal)])),
         Err(ClientError::Offline(_)) if matches!(answering(&place.paths.root), Ok(false)) => {
@@ -941,6 +959,30 @@ pub(crate) fn sentence(place: &Place, words: &[String]) -> Reply {
         }
         Err(error) => refuse(Msg::SayFailed, &[("why", &say(L, why(&error), &[]))]),
     }
+}
+
+/// Show the action a sentence names with its target, and run it once the person agreed (§18.1).
+fn propose(place: &Place, intent: Intent) -> Result<Reply, Reply> {
+    let (params, row) = match intent {
+        Intent::Act(params) => (params, None),
+        Intent::Release(id) => match orch_client::release(&place.paths.root, &id) {
+            Ok(Some((params, row))) => (params, Some(row)),
+            Ok(None) => return Err(refuse(Msg::ActNoHold, &[("target", &id)])),
+            Err(ClientError::Offline(_)) if matches!(answering(&place.paths.root), Ok(false)) => {
+                return Err(refuse(Msg::SayNoManager, &[]));
+            }
+            Err(error) => {
+                let why = say(L, why(&error), &[]);
+                return Err(refuse(Msg::ActFailed, &[("why", &why)]));
+            }
+        },
+    };
+    agreed(&light::question(&params))?;
+    Ok(match params {
+        // It holds even where no manager answers (§11.2).
+        ActionParams::Stop { target: None, .. } => light::stop(),
+        params => light::act(params, row.as_ref(), |_| Ok(())),
+    })
 }
 
 /// A report line in the words of the screens.

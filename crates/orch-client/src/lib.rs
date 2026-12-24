@@ -9,8 +9,9 @@
 mod commands;
 #[cfg(unix)]
 pub use commands::{
-    StatusReport, StopOutcome, human_socket, state_root, status, stop, submit_goal,
+    StatusReport, StopOutcome, act, human_socket, release, state_root, status, stop, submit_goal,
 };
+pub mod intent;
 #[cfg(unix)]
 pub mod local;
 pub mod process;

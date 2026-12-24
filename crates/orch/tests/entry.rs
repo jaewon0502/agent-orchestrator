@@ -24,11 +24,12 @@ fn ko(key: &str) -> String {
     text.split('{').next().unwrap().to_owned()
 }
 
-/// A message about `harness`, as printed in Korean, up to its next placeholder.
-fn about(key: &str, harness: &str) -> String {
+/// A message with `value` in its first placeholder, as printed in Korean, up to the next one.
+fn about(key: &str, value: &str) -> String {
     let table: toml::Table = include_str!("../messages/ko.toml").parse().unwrap();
-    let text = table[key].as_str().unwrap().replace("{harness}", harness);
-    text.split('{').next().unwrap().to_owned()
+    let (before, rest) = table[key].as_str().unwrap().split_once('{').unwrap();
+    let after = rest.split_once('}').unwrap().1;
+    format!("{before}{value}{}", after.split('{').next().unwrap())
 }
 
 /// A text of the screens in Korean, without its spaces.
@@ -551,9 +552,43 @@ fn enter_starts_a_manager_that_outlives_the_screen_and_takes_a_sentence() {
     // The manager answers, without the screen.
     let (code, text) = home.types(&["status"]).ends();
     assert_eq!(code, 0, "{text}");
-    let (code, text) = home.types(&["make a page"]).ends();
-    assert_eq!(code, 0, "{text}");
-    assert!(text.contains(&ko("say_taken")), "{text}");
+    // A sentence is shown for what it was read as, and nothing happens without Enter (§18.1).
+    for (sentence, question) in [
+        ("make a page", "act_ask_goal"),
+        ("\u{ba48}\u{cdb0}", "act_ask_stop_all"),
+        (
+            "\u{c77c}\u{c2dc} \u{c815}\u{c9c0}\u{d574} \u{c918}",
+            "act_ask_pause",
+        ),
+    ] {
+        let mut orch = home.types(&[sentence]);
+        orch.shows(&ko(question));
+        orch.types("q\r");
+        orch.shows(&ko("open_cancelled"));
+        assert_eq!(orch.ends().0, 1);
+    }
+    let (code, text) = home.types(&["release L7"]).ends();
+    assert_eq!(code, 1);
+    assert!(text.contains(&about("act_no_hold", "L7")), "{text}");
+    let mut orch = home.types(&["make a page"]);
+    orch.shows(&ko("act_ask_goal"));
+    orch.types("\r");
+    orch.shows(&ko("say_taken"));
+    assert_eq!(orch.ends().0, 0);
+    for (sentence, question, said) in [
+        ("pause", "act_ask_pause", "act_paused"),
+        (
+            "continue everything",
+            "act_ask_resume_all",
+            "act_resumed_all",
+        ),
+    ] {
+        let mut orch = home.types(&["please", sentence]);
+        orch.shows(&ko(question));
+        orch.types("\r");
+        orch.shows(&ko(said));
+        assert_eq!(orch.ends().0, 0);
+    }
 
     // With a goal under way, leaving asks; `b` lets it go on without a screen.
     for (key, said) in [("b\r", "leave_background"), ("\r", "leave_paused")] {
