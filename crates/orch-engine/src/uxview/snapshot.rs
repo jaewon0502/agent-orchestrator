@@ -20,6 +20,7 @@ use super::todo::{self, HoldRow, Inputs};
 use super::{EngineFacts, TodoVersions, day_start, shown};
 use crate::control::PAUSE_KV_KEY;
 use crate::human::wire::MAX_MESSAGE_BYTES;
+use crate::manager::previews;
 use crate::manager::stall::{self, Stall};
 use crate::model::{GoalState, parse_kind};
 
@@ -159,6 +160,14 @@ pub fn snapshot(
             facts,
             snap_briefings.latest_goal_briefings.get(&g.id).cloned(),
         ));
+    }
+    // A running goal can lose what its proofs showed: a person undoes a merge of M1.
+    if has_v4 {
+        for goal in &mut goal_rows {
+            if goal.preview_ready && goal.phase == GoalPhase::Running {
+                goal.preview_ready = previews::stands(conn, &goal.goal_id)?;
+            }
+        }
     }
     let goal_playbooks: HashMap<&str, PlaybookKind> = goal_rows
         .iter()
@@ -1162,6 +1171,15 @@ mod tests {
                     created_at: Some(now - 400.0),
                 },
                 now - 400.0,
+            )?;
+            tx.execute_batch(
+                "INSERT INTO lineages (id, repo_id, owns_paths, test_ids, created_at, updated_at) \
+                     VALUES ('L1', 'R1', '[]', '[]', 1, 1); \
+                 INSERT INTO cards (id, goal_id, repo_id, lineage_id, slug, kind, spec, state, \
+                     milestone, created_at, updated_at) \
+                     VALUES ('C1', 'G1', 'R1', 'L1', 'cli', 'code', '{}', 'merged', 'M1', 1, 1); \
+                 INSERT INTO merges (id, repo_id, card_id, status, enqueued_at, updated_at, \
+                     merged_at) VALUES ('M1', 'R1', 'C1', 'merged', 1, 1, 1);",
             )?;
             // 1. Empty M1 bundle (no artifacts) must NOT mark preview_ready.
             tx.execute(
