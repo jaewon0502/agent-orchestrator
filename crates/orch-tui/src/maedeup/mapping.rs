@@ -1394,6 +1394,7 @@ mod tests {
                 text_args: Default::default(),
             },
             judge_note: None,
+            approval: None,
         }];
         snap.places[0].blocked_reason = Some(MessageRef {
             key: MessageKey::PlaceBlockedLimit,
