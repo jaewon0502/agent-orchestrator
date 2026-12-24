@@ -31,6 +31,7 @@ pub mod event;
 pub mod ext;
 pub mod message;
 pub mod message_key;
+mod older;
 pub mod phase0;
 pub mod platform;
 pub mod snapshot;
@@ -54,6 +55,7 @@ pub use verify::*;
 pub use views::*;
 
 pub use limits::{LimitAccount, derive_limit_row};
+pub use older::trim_for_older;
 pub use reduce::{ReduceError, is_phase0, prune_expired_banners, reduce, reduce_all};
 pub use shared::{CardKind, CardState, Diversity, HoldKind, Level, Outcome, VerdictValue};
 pub use text::{BriefItemKind, DisplayText, Scalar, TargetRef, TextOrigin};

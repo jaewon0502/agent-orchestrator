@@ -36,6 +36,7 @@ fn landing(id: &str) -> ActionRequest {
         P::LandingApply {
             goal_id: "G1".into(),
             target: LandingTarget::ALL[0],
+            branch: None,
         },
     )
 }

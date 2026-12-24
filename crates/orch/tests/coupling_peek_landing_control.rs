@@ -479,6 +479,7 @@ fn landing_apply_branch_and_dirty_main_fallback_over_real_unix_socket() {
         params: ActionParams::LandingApply {
             goal_id: "G1".into(),
             target: LandingTarget::Branch,
+            branch: None,
         },
         expect: Expect {
             snapshot_seq: Some(screen.snapshot().unwrap().seq),
@@ -545,6 +546,7 @@ fn landing_apply_branch_and_dirty_main_fallback_over_real_unix_socket() {
         params: ActionParams::LandingApply {
             goal_id: "G2".into(),
             target: LandingTarget::Main,
+            branch: None,
         },
         expect: Expect {
             snapshot_seq: Some(screen.snapshot().unwrap().seq),
@@ -718,6 +720,7 @@ fn landing_pending_reappears_and_relands_safely_after_reverted_landing() {
         params: ActionParams::LandingApply {
             goal_id: "G3".into(),
             target: LandingTarget::Branch,
+            branch: None,
         },
         expect: Expect {
             snapshot_seq: Some(screen.snapshot().unwrap().seq),
@@ -998,6 +1001,7 @@ fn landing_confirm_reports_non_main_default_branch_and_commit_count_over_real_un
         params: ActionParams::LandingApply {
             goal_id: "G1".into(),
             target: LandingTarget::Branch,
+            branch: None,
         },
         expect: Expect {
             snapshot_seq: Some(screen.snapshot().unwrap().seq),
@@ -1055,6 +1059,7 @@ fn landing_confirm_reports_non_main_default_branch_and_commit_count_over_real_un
         params: ActionParams::LandingApply {
             goal_id: "G2".into(),
             target: LandingTarget::Main,
+            branch: None,
         },
         expect: Expect {
             snapshot_seq: Some(screen.snapshot().unwrap().seq),
@@ -1164,6 +1169,7 @@ fn landing_confirm_handles_local_source_commits_and_rejects_unrelated_history() 
             params: ActionParams::LandingApply {
                 goal_id: "G1".into(),
                 target: LandingTarget::Branch,
+                branch: None,
             },
             expect: Expect {
                 snapshot_seq: Some(screen.snapshot().unwrap().seq),
@@ -1220,6 +1226,7 @@ fn landing_confirm_handles_local_source_commits_and_rejects_unrelated_history() 
             params: ActionParams::LandingApply {
                 goal_id: "G2".into(),
                 target: LandingTarget::Main,
+                branch: None,
             },
             expect: Expect {
                 snapshot_seq: Some(screen.snapshot().unwrap().seq),
@@ -1279,6 +1286,7 @@ fn landing_confirm_handles_local_source_commits_and_rejects_unrelated_history() 
             params: ActionParams::LandingApply {
                 goal_id: "G3".into(),
                 target: LandingTarget::Branch,
+                branch: None,
             },
             expect: Expect {
                 snapshot_seq: Some(screen.snapshot().unwrap().seq),
@@ -1415,6 +1423,7 @@ fn landing_confirm_still_offers_a_landing_after_the_source_pulled_many_commits()
             params: ActionParams::LandingApply {
                 goal_id: "G1".into(),
                 target: LandingTarget::Branch,
+                branch: None,
             },
             expect: Expect {
                 snapshot_seq: Some(screen.snapshot().unwrap().seq),

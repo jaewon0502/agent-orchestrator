@@ -1063,7 +1063,9 @@ impl Board {
             let _ = self.publish(conn, facts, now);
             return Ok(lock(&self.gate).finish(req, response));
         }
-        if let ActionParams::LandingApply { goal_id, target } = &req.params
+        if let ActionParams::LandingApply {
+            goal_id, target, ..
+        } = &req.params
             && let Some(response) = self
                 .landing_preflight_rejection(conn, req, goal_id, *target)
                 .map_err(|()| WireError::new(ErrorCode::Internal))?
@@ -1105,7 +1107,10 @@ impl Board {
         }
         let has_full_stop =
             crate::control::has_full_stop(conn).map_err(|_| WireError::new(ErrorCode::Internal))?;
-        let confirm_label = if let ActionParams::LandingApply { goal_id, target } = &req.params {
+        let confirm_label = if let ActionParams::LandingApply {
+            goal_id, target, ..
+        } = &req.params
+        {
             match self
                 .landing_confirm_label(conn, goal_id, *target)
                 .map_err(|()| WireError::new(ErrorCode::Internal))?
@@ -1199,6 +1204,10 @@ impl Board {
     /// `recovery_resume`, `exit_choice`), Phase 0 Screen 0–3 actions, `landing_apply`,
     /// `goal_followup`, `proof_open`, `todo_dismiss`, `briefing_mark_read`, `skills_confirm`, `skill_set_excluded`, `feedback_submit`,
     /// `cli_recheck`, and `control_apply` or `settings_*` with a control folder.
+    ///
+    /// `landing_apply` with a branch and card files with a `base_hash` are refused: the engine
+    /// does not obey those two parameters, and to leave them out would do something else than
+    /// the person asked for.
     fn runs(&self, params: &ActionParams) -> bool {
         match params {
             ActionParams::Stop { .. }
@@ -1223,15 +1232,19 @@ impl Board {
             | ActionParams::PrepareCancel {}
             | ActionParams::LaunchNow {}
             | ActionParams::LaunchRevise { .. }
-            | ActionParams::LaunchReplaceCards { .. }
+            | ActionParams::LaunchReplaceCards {
+                base_hash: None, ..
+            }
             | ActionParams::LaunchHold {}
             | ActionParams::LaunchSeedOnly {}
-            | ActionParams::LandingApply { .. }
+            | ActionParams::LandingApply { branch: None, .. }
             | ActionParams::UndoLastMerge { .. }
             | ActionParams::UndoGoal { .. }
             | ActionParams::HoldRetryHint { .. }
             | ActionParams::HoldRetryRoute { .. }
-            | ActionParams::HoldEditCard { .. }
+            | ActionParams::HoldEditCard {
+                base_hash: None, ..
+            }
             | ActionParams::HoldAcceptReplan { .. }
             | ActionParams::HoldSkipCard { .. }
             | ActionParams::HoldOpenWorkspace { .. }
@@ -1271,7 +1284,10 @@ impl Board {
         if let ActionParams::BlueprintHold { goal_id } = &req.params {
             return blueprint_hold_action(conn, req, goal_id);
         }
-        if let ActionParams::LandingApply { goal_id, target } = &req.params {
+        if let ActionParams::LandingApply {
+            goal_id, target, ..
+        } = &req.params
+        {
             return self.landing_apply_action(conn, req, goal_id, *target, now);
         }
         if let Some(done) = self.undo_action(conn, req) {
@@ -1453,7 +1469,7 @@ impl Board {
                 &["planning", "launching"],
                 |conn, goal| drive::revise_plan(conn, goal, text, now),
             )),
-            ActionParams::LaunchReplaceCards { cards_json } => {
+            ActionParams::LaunchReplaceCards { cards_json, .. } => {
                 Some(launch_replace_cards_action(conn, req, cards_json, now))
             }
             ActionParams::PrepareRetry {} => Some(prepare_retry_action(conn, req, now)),
@@ -2468,9 +2484,9 @@ impl Board {
                 card_id,
                 offering_id,
             } => retry_with_route(conn, card_id, offering_id, now),
-            ActionParams::HoldEditCard { card_id, card_json } => {
-                edit_card(conn, card_id, card_json, now)
-            }
+            ActionParams::HoldEditCard {
+                card_id, card_json, ..
+            } => edit_card(conn, card_id, card_json, now),
             ActionParams::HoldAcceptReplan { card_id } => accept_replan(conn, card_id, now),
             ActionParams::HoldSkipCard { card_id } => skip_card(conn, card_id, now),
             ActionParams::HoldOpenWorkspace { card_id } => {
@@ -7052,6 +7068,24 @@ mod tests {
     }
 
     #[test]
+    fn a_parameter_the_engine_does_not_obey_yet_refuses_the_action() {
+        // To leave `base_hash` out would replace cards the person has not seen.
+        for (base_hash, refused) in [(None, false), (Some("sha".to_owned()), true)] {
+            let mut conn = Fixture::new().conn();
+            let req = request(
+                ActionKind::LaunchReplaceCards,
+                ActionParams::LaunchReplaceCards {
+                    cards_json: "[]".into(),
+                    base_hash,
+                },
+            );
+            let response = answer(&mut conn, &Board::new(), &req, 0, 2_000.0).unwrap();
+            assert_eq!(response.status, ActionStatus::Rejected);
+            assert_eq!(response.error.unwrap().code == "refused", refused);
+        }
+    }
+
+    #[test]
     fn the_snapshot_waits_for_the_first_publish() {
         let f = Fixture::new();
         let (handler, desk) = f.pair();
@@ -7693,6 +7727,8 @@ mod tests {
                 limits: Vec::new(),
                 api_usd_est: None,
                 models: Vec::new(),
+                check_counts: None,
+                change_size: None,
             },
             outputs: Vec::new(),
             landing: None,
@@ -7709,6 +7745,8 @@ mod tests {
                 target: 0.7,
                 actual: None,
             },
+            requirements: None,
+            judge_notes: None,
         }
     }
 

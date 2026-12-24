@@ -686,6 +686,9 @@ fn goal_row(
         interrupted,
         preview_ready,
         briefing_id,
+        eta: None,
+        stage: None,
+        single_judge: None,
     }
 }
 
@@ -855,6 +858,9 @@ fn card_row(
         hold_reason: None,
         retry_at: None,
         stall: None,
+        eta: None,
+        size_raised: None,
+        cause_ask: None,
     }
 }
 

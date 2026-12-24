@@ -1029,6 +1029,7 @@ fn a_recovery_choice_counts_only_for_the_row_on_screen() -> Test {
     assert_eq!(other.status, ActionStatus::Rejected);
     let file = ActionParams::LaunchReplaceCards {
         cards_json: r#"[{"slug":"a","kind":"build","title":"t","instructions":"i"}]"#.into(),
+        base_hash: None,
     };
     let file = act(file, |_| ());
     assert_eq!(file.status, ActionStatus::Rejected);

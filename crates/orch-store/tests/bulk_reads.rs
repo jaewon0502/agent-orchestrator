@@ -24,7 +24,10 @@ fn foreign_keys_off(conn: &Connection) {
 fn open_v4() -> (tempfile::TempDir, Connection) {
     let dir = tempfile::tempdir().unwrap();
     let mut conn = orch_store::open(dir.path().join("orch.db")).unwrap();
-    assert_eq!(orch_store::migrate(&mut conn).unwrap(), 4);
+    assert_eq!(
+        orch_store::migrate(&mut conn).unwrap(),
+        orch_store::SCHEMA_VERSION
+    );
     (dir, conn)
 }
 

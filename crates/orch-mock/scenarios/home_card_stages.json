@@ -1,0 +1,3008 @@
+{
+  "about": "Home while a card goes through its gates, with what the engine knows at each step: C00013 is checked (stage.check_progress), proves itself, is judged (stage.judge_progress), is checked once more on the way into main and merges; its change turned out larger than planned, so the row says from which size to which and why. The goal's own stage then counts the M1 proofs before the preview is up. Goal and card rows carry an estimate range from history, a places event brings the row of a full machine to a connected screen, the query events lists the log, and goal_cancel gives the rest of the goal up after an ordinary Enter: what merged stays (DESIGN.md §26.2, §27.3, §27.5 goal_cancel, §27.6 places, §27.10 EventPage, §27.12).",
+  "snapshot": {
+    "contract_version": "current",
+    "run_id": "run-1",
+    "seq": 0,
+    "at": 1765400000.0,
+    "modes": {
+      "run_mode": "foreground",
+      "judge_diversity": "cross_vendor",
+      "approval_default": "review_important",
+      "locale": "ko",
+      "onboarding_tier": 1,
+      "human_reserve_pct": 20
+    },
+    "engine": {
+      "state": "running",
+      "run_id": "run-1",
+      "started_at": 1765399400.0,
+      "heartbeat_age_s": 0.5,
+      "lease": "held",
+      "stops": [],
+      "paused_reason": null
+    },
+    "orchestration": {
+      "engine_version": "0.0.1",
+      "run_mode": "foreground",
+      "commander": {
+        "state": "not_yet",
+        "generation": null,
+        "route": null,
+        "model": null,
+        "context_pct": null,
+        "last_turn_at": null,
+        "actions_pending": 0
+      },
+      "roles": [
+        {
+          "role": "plan",
+          "order": [
+            "claude-plan",
+            "agy-plan"
+          ],
+          "active": [
+            "claude-plan",
+            "agy-plan"
+          ],
+          "models": [
+            {
+              "harness": "claude",
+              "cli_version": "2.1.0",
+              "vendor": "anthropic",
+              "alias": "default",
+              "requested": "model-strong-a",
+              "reported": null,
+              "served": [],
+              "confidence": "requested",
+              "effort": "high",
+              "mismatch": false
+            },
+            {
+              "harness": "agy",
+              "cli_version": "1.5.0",
+              "vendor": "google",
+              "alias": "default",
+              "requested": "model-strong-g",
+              "reported": null,
+              "served": [],
+              "confidence": "requested",
+              "effort": "high",
+              "mismatch": false
+            }
+          ],
+          "skipped": [],
+          "running_attempts": 0
+        },
+        {
+          "role": "test",
+          "order": [
+            "agy-test",
+            "claude-test"
+          ],
+          "active": [
+            "agy-test",
+            "claude-test"
+          ],
+          "models": [
+            {
+              "harness": "agy",
+              "cli_version": "1.5.0",
+              "vendor": "google",
+              "alias": "alt_tier",
+              "requested": "model-g",
+              "reported": "model-g",
+              "served": [],
+              "confidence": "cli_reported",
+              "effort": "high",
+              "mismatch": false
+            },
+            {
+              "harness": "claude",
+              "cli_version": "2.1.0",
+              "vendor": "anthropic",
+              "alias": "alt_tier",
+              "requested": "model-b",
+              "reported": "model-b",
+              "served": [],
+              "confidence": "cli_reported",
+              "effort": "high",
+              "mismatch": false
+            }
+          ],
+          "skipped": [],
+          "running_attempts": 0
+        },
+        {
+          "role": "build",
+          "order": [
+            "claude-build",
+            "agy-build"
+          ],
+          "active": [
+            "claude-build",
+            "agy-build"
+          ],
+          "models": [
+            {
+              "harness": "claude",
+              "cli_version": "2.1.0",
+              "vendor": "anthropic",
+              "alias": "alt_tier",
+              "requested": "model-b",
+              "reported": "model-b",
+              "served": [],
+              "confidence": "cli_reported",
+              "effort": "high",
+              "mismatch": false
+            },
+            {
+              "harness": "agy",
+              "cli_version": "1.5.0",
+              "vendor": "google",
+              "alias": "alt_tier",
+              "requested": "model-g",
+              "reported": "model-g",
+              "served": [],
+              "confidence": "cli_reported",
+              "effort": "high",
+              "mismatch": false
+            }
+          ],
+          "skipped": [],
+          "running_attempts": 2
+        },
+        {
+          "role": "verify",
+          "order": [
+            "agy-verify",
+            "claude-verify"
+          ],
+          "active": [
+            "agy-verify",
+            "claude-verify"
+          ],
+          "models": [
+            {
+              "harness": "agy",
+              "cli_version": "1.5.0",
+              "vendor": "google",
+              "alias": "default",
+              "requested": "model-strong-g",
+              "reported": "model-strong-g",
+              "served": [],
+              "confidence": "cli_reported",
+              "effort": "high",
+              "mismatch": false
+            },
+            {
+              "harness": "claude",
+              "cli_version": "2.1.0",
+              "vendor": "anthropic",
+              "alias": "default",
+              "requested": "model-strong-a",
+              "reported": null,
+              "served": [],
+              "confidence": "requested",
+              "effort": "high",
+              "mismatch": false
+            }
+          ],
+          "skipped": [],
+          "running_attempts": 0
+        }
+      ],
+      "workers_by_model": [
+        {
+          "label": "model-b",
+          "vendor": "anthropic",
+          "running": 2
+        }
+      ],
+      "verify_share": {
+        "target": 0.7,
+        "actual": 0.64
+      }
+    },
+    "counters": {
+      "merged_today": 1,
+      "running": 2,
+      "judging": 0,
+      "merge_queue": 0,
+      "held": 0,
+      "waiting_human": 0
+    },
+    "limits": [],
+    "places": [
+      {
+        "place": "local",
+        "kind": "local",
+        "free_gib": 182.0,
+        "pressure": "normal",
+        "blocked_reason": null
+      }
+    ],
+    "goals": [
+      {
+        "goal_id": "G1",
+        "repo_id": "R1",
+        "title": {
+          "text": "주말 해커톤용 동네 맛집 지도 데모",
+          "origin": "human",
+          "tainted": false,
+          "truncated": false
+        },
+        "phase": "running",
+        "approval_mode": "review_important",
+        "metric_scoring": null,
+        "landing_target": "branch",
+        "form": "web_app",
+        "playbook": "prototype",
+        "verify_share": {
+          "target": 0.7,
+          "actual": 0.64
+        },
+        "milestones": [
+          {
+            "milestone": "M1",
+            "total": 4,
+            "merged": 1,
+            "running": 1,
+            "held": 0
+          },
+          {
+            "milestone": "M2",
+            "total": 2,
+            "merged": 0,
+            "running": 1,
+            "held": 0
+          },
+          {
+            "milestone": "M3",
+            "total": 1,
+            "merged": 0,
+            "running": 0,
+            "held": 0
+          }
+        ],
+        "cards_total": 7,
+        "cards_merged": 1,
+        "started_at": 1765394600.0,
+        "updated_at": 1765399940.0,
+        "interrupted": false,
+        "preview_ready": false,
+        "briefing_id": null,
+        "eta": {
+          "stage": "run",
+          "elapsed_s": 5400,
+          "min_s": 2400,
+          "max_s": 6000,
+          "tier": null,
+          "provisional": false,
+          "overrun_reason": null,
+          "from_history": true
+        }
+      }
+    ],
+    "cards": [
+      {
+        "card_id": "C00011",
+        "goal_id": "G1",
+        "lineage_id": "L11",
+        "lineage_name": {
+          "text": "지도 화면 뼈대",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "title": {
+          "text": "지도 화면 뼈대",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "kind": "build",
+        "playbook": "prototype",
+        "milestone": "M1",
+        "state": "merged",
+        "activity": null,
+        "attempt_id": null,
+        "attempt_mode": null,
+        "arena_peer": null,
+        "one_way": [],
+        "route": null,
+        "model": null,
+        "place": null,
+        "elapsed_s": null,
+        "hold": null
+      },
+      {
+        "card_id": "C00012",
+        "goal_id": "G1",
+        "lineage_id": "L12",
+        "lineage_name": {
+          "text": "지도 화면 수락 테스트",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "title": {
+          "text": "지도 화면 수락 테스트",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "kind": "test",
+        "playbook": "prototype",
+        "milestone": "M1",
+        "state": "pinned",
+        "activity": null,
+        "attempt_id": null,
+        "attempt_mode": null,
+        "arena_peer": null,
+        "one_way": [],
+        "route": null,
+        "model": null,
+        "place": null,
+        "elapsed_s": null,
+        "hold": null
+      },
+      {
+        "card_id": "C00013",
+        "goal_id": "G1",
+        "lineage_id": "L13",
+        "lineage_name": {
+          "text": "가게 목록 API",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "title": {
+          "text": "가게 목록 API",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "kind": "build",
+        "playbook": "prototype",
+        "milestone": "M1",
+        "state": "running",
+        "activity": {
+          "at": 1765399998.0,
+          "verb": "testing",
+          "object": {
+            "text": "npm test",
+            "origin": "worker",
+            "tainted": true,
+            "truncated": false
+          },
+          "stage": null,
+          "idle_s": 0,
+          "tool_calls": 12
+        },
+        "attempt_id": "A00034",
+        "attempt_mode": "normal",
+        "arena_peer": null,
+        "one_way": [],
+        "route": "claude-build",
+        "model": {
+          "harness": "claude",
+          "cli_version": "2.1.0",
+          "vendor": "anthropic",
+          "alias": "alt_tier",
+          "requested": "model-b",
+          "reported": "model-b",
+          "served": [],
+          "confidence": "cli_reported",
+          "effort": "high",
+          "mismatch": false
+        },
+        "place": "local",
+        "elapsed_s": 410,
+        "hold": null,
+        "eta": {
+          "stage": "build",
+          "elapsed_s": 410,
+          "min_s": 60,
+          "max_s": 240,
+          "tier": null,
+          "provisional": false,
+          "overrun_reason": null,
+          "from_history": true
+        }
+      },
+      {
+        "card_id": "C00014",
+        "goal_id": "G1",
+        "lineage_id": "L14",
+        "lineage_name": {
+          "text": "가게 목록 API 수락 테스트",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "title": {
+          "text": "가게 목록 API 수락 테스트",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "kind": "test",
+        "playbook": "prototype",
+        "milestone": "M1",
+        "state": "pinned",
+        "activity": null,
+        "attempt_id": null,
+        "attempt_mode": null,
+        "arena_peer": null,
+        "one_way": [],
+        "route": null,
+        "model": null,
+        "place": null,
+        "elapsed_s": null,
+        "hold": null
+      },
+      {
+        "card_id": "C00015",
+        "goal_id": "G1",
+        "lineage_id": "L15",
+        "lineage_name": {
+          "text": "필터",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "title": {
+          "text": "필터",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "kind": "build",
+        "playbook": "prototype",
+        "milestone": "M2",
+        "state": "running",
+        "activity": {
+          "at": 1765399970.0,
+          "verb": "reading",
+          "object": {
+            "text": "src/MapView.tsx",
+            "origin": "worker",
+            "tainted": true,
+            "truncated": false
+          },
+          "stage": null,
+          "idle_s": 0,
+          "tool_calls": 0
+        },
+        "attempt_id": "A00035",
+        "attempt_mode": "normal",
+        "arena_peer": null,
+        "one_way": [],
+        "route": "claude-build",
+        "model": {
+          "harness": "claude",
+          "cli_version": "2.1.0",
+          "vendor": "anthropic",
+          "alias": "alt_tier",
+          "requested": "model-b",
+          "reported": "model-b",
+          "served": [],
+          "confidence": "cli_reported",
+          "effort": "high",
+          "mismatch": false
+        },
+        "place": "local",
+        "elapsed_s": 300,
+        "hold": null,
+        "eta": {
+          "stage": "build",
+          "elapsed_s": 300,
+          "min_s": 300,
+          "max_s": 900,
+          "tier": null,
+          "provisional": false,
+          "overrun_reason": null,
+          "from_history": true
+        }
+      },
+      {
+        "card_id": "C00016",
+        "goal_id": "G1",
+        "lineage_id": "L16",
+        "lineage_name": {
+          "text": "필터 수락 테스트",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "title": {
+          "text": "필터 수락 테스트",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "kind": "test",
+        "playbook": "prototype",
+        "milestone": "M2",
+        "state": "pinned",
+        "activity": null,
+        "attempt_id": null,
+        "attempt_mode": null,
+        "arena_peer": null,
+        "one_way": [],
+        "route": null,
+        "model": null,
+        "place": null,
+        "elapsed_s": null,
+        "hold": null
+      },
+      {
+        "card_id": "C00017",
+        "goal_id": "G1",
+        "lineage_id": "L17",
+        "lineage_name": {
+          "text": "종단 데모 시나리오",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "title": {
+          "text": "종단 데모 시나리오",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "kind": "test",
+        "playbook": "prototype",
+        "milestone": "M3",
+        "state": "waiting",
+        "activity": null,
+        "attempt_id": null,
+        "attempt_mode": null,
+        "arena_peer": null,
+        "one_way": [],
+        "route": null,
+        "model": null,
+        "place": null,
+        "elapsed_s": null,
+        "hold": null
+      }
+    ],
+    "todo": {
+      "decide_now": [],
+      "fyi": []
+    },
+    "phase0": [],
+    "recovery": null,
+    "banners": [],
+    "unread_briefings": 0
+  },
+  "quota": [
+    {
+      "account": "acct-claude",
+      "vendor": "anthropic",
+      "unobserved_source": "passive",
+      "concurrency_cap": null,
+      "observations": [
+        {
+          "account": "acct-claude",
+          "window": "weekly",
+          "used_frac": 0.42,
+          "resets_at": 1765659200.0,
+          "observed_at": 1765399820.0,
+          "source": "passive"
+        }
+      ]
+    },
+    {
+      "account": "acct-agy",
+      "vendor": "google",
+      "unobserved_source": "probe",
+      "concurrency_cap": null,
+      "observations": [
+        {
+          "account": "acct-agy",
+          "window": "weekly",
+          "used_frac": 0.12,
+          "resets_at": 1765659200.0,
+          "observed_at": 1765399940.0,
+          "source": "probe"
+        }
+      ]
+    }
+  ],
+  "script": [
+    {
+      "after_s": 5,
+      "event": {
+        "kind": "card_upsert",
+        "card": {
+          "card_id": "C00013",
+          "goal_id": "G1",
+          "lineage_id": "L13",
+          "lineage_name": {
+            "text": "가게 목록 API",
+            "origin": "model",
+            "tainted": true,
+            "truncated": false
+          },
+          "title": {
+            "text": "가게 목록 API",
+            "origin": "model",
+            "tainted": true,
+            "truncated": false
+          },
+          "kind": "build",
+          "playbook": "prototype",
+          "milestone": "M1",
+          "state": "checking",
+          "activity": {
+            "at": 1765400005.0,
+            "verb": "checking",
+            "object": null,
+            "stage": {
+              "key": "stage.check_progress",
+              "args": {
+                "done": 0,
+                "total": 5
+              },
+              "text_args": {}
+            },
+            "idle_s": 0,
+            "tool_calls": 14
+          },
+          "attempt_id": "A00034",
+          "attempt_mode": "normal",
+          "arena_peer": null,
+          "one_way": [],
+          "route": "claude-build",
+          "model": {
+            "harness": "claude",
+            "cli_version": "2.1.0",
+            "vendor": "anthropic",
+            "alias": "alt_tier",
+            "requested": "model-b",
+            "reported": "model-b",
+            "served": [],
+            "confidence": "cli_reported",
+            "effort": "high",
+            "mismatch": false
+          },
+          "place": "local",
+          "elapsed_s": 415,
+          "hold": null,
+          "eta": {
+            "stage": "check",
+            "elapsed_s": 5,
+            "min_s": 30,
+            "max_s": 90,
+            "tier": null,
+            "provisional": false,
+            "overrun_reason": null,
+            "from_history": true
+          },
+          "size_raised": {
+            "from": "small",
+            "to": "standard",
+            "reasons": [
+              {
+                "key": "size.lines",
+                "args": {
+                  "count": 214
+                },
+                "text_args": {}
+              },
+              {
+                "key": "size.public_api",
+                "args": {
+                  "count": 1
+                },
+                "text_args": {}
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "after_s": 5,
+      "event": {
+        "kind": "goal_upsert",
+        "goal": {
+          "goal_id": "G1",
+          "repo_id": "R1",
+          "title": {
+            "text": "주말 해커톤용 동네 맛집 지도 데모",
+            "origin": "human",
+            "tainted": false,
+            "truncated": false
+          },
+          "phase": "running",
+          "approval_mode": "review_important",
+          "metric_scoring": null,
+          "landing_target": "branch",
+          "form": "web_app",
+          "playbook": "prototype",
+          "verify_share": {
+            "target": 0.7,
+            "actual": 0.64
+          },
+          "milestones": [
+            {
+              "milestone": "M1",
+              "total": 4,
+              "merged": 1,
+              "running": 0,
+              "held": 0
+            },
+            {
+              "milestone": "M2",
+              "total": 2,
+              "merged": 0,
+              "running": 1,
+              "held": 0
+            },
+            {
+              "milestone": "M3",
+              "total": 1,
+              "merged": 0,
+              "running": 0,
+              "held": 0
+            }
+          ],
+          "cards_total": 7,
+          "cards_merged": 1,
+          "started_at": 1765394600.0,
+          "updated_at": 1765400005.0,
+          "interrupted": false,
+          "preview_ready": false,
+          "briefing_id": null,
+          "eta": {
+            "stage": "run",
+            "elapsed_s": 5400,
+            "min_s": 2400,
+            "max_s": 6000,
+            "tier": null,
+            "provisional": false,
+            "overrun_reason": null,
+            "from_history": true
+          }
+        }
+      }
+    },
+    {
+      "after_s": 5,
+      "event": {
+        "kind": "orchestration",
+        "orchestration": {
+          "engine_version": "0.0.1",
+          "run_mode": "foreground",
+          "commander": {
+            "state": "not_yet",
+            "generation": null,
+            "route": null,
+            "model": null,
+            "context_pct": null,
+            "last_turn_at": null,
+            "actions_pending": 0
+          },
+          "roles": [
+            {
+              "role": "plan",
+              "order": [
+                "claude-plan",
+                "agy-plan"
+              ],
+              "active": [
+                "claude-plan",
+                "agy-plan"
+              ],
+              "models": [
+                {
+                  "harness": "claude",
+                  "cli_version": "2.1.0",
+                  "vendor": "anthropic",
+                  "alias": "default",
+                  "requested": "model-strong-a",
+                  "reported": null,
+                  "served": [],
+                  "confidence": "requested",
+                  "effort": "high",
+                  "mismatch": false
+                },
+                {
+                  "harness": "agy",
+                  "cli_version": "1.5.0",
+                  "vendor": "google",
+                  "alias": "default",
+                  "requested": "model-strong-g",
+                  "reported": null,
+                  "served": [],
+                  "confidence": "requested",
+                  "effort": "high",
+                  "mismatch": false
+                }
+              ],
+              "skipped": [],
+              "running_attempts": 0
+            },
+            {
+              "role": "test",
+              "order": [
+                "agy-test",
+                "claude-test"
+              ],
+              "active": [
+                "agy-test",
+                "claude-test"
+              ],
+              "models": [
+                {
+                  "harness": "agy",
+                  "cli_version": "1.5.0",
+                  "vendor": "google",
+                  "alias": "alt_tier",
+                  "requested": "model-g",
+                  "reported": "model-g",
+                  "served": [],
+                  "confidence": "cli_reported",
+                  "effort": "high",
+                  "mismatch": false
+                },
+                {
+                  "harness": "claude",
+                  "cli_version": "2.1.0",
+                  "vendor": "anthropic",
+                  "alias": "alt_tier",
+                  "requested": "model-b",
+                  "reported": "model-b",
+                  "served": [],
+                  "confidence": "cli_reported",
+                  "effort": "high",
+                  "mismatch": false
+                }
+              ],
+              "skipped": [],
+              "running_attempts": 0
+            },
+            {
+              "role": "build",
+              "order": [
+                "claude-build",
+                "agy-build"
+              ],
+              "active": [
+                "claude-build",
+                "agy-build"
+              ],
+              "models": [
+                {
+                  "harness": "claude",
+                  "cli_version": "2.1.0",
+                  "vendor": "anthropic",
+                  "alias": "alt_tier",
+                  "requested": "model-b",
+                  "reported": "model-b",
+                  "served": [],
+                  "confidence": "cli_reported",
+                  "effort": "high",
+                  "mismatch": false
+                },
+                {
+                  "harness": "agy",
+                  "cli_version": "1.5.0",
+                  "vendor": "google",
+                  "alias": "alt_tier",
+                  "requested": "model-g",
+                  "reported": "model-g",
+                  "served": [],
+                  "confidence": "cli_reported",
+                  "effort": "high",
+                  "mismatch": false
+                }
+              ],
+              "skipped": [],
+              "running_attempts": 1
+            },
+            {
+              "role": "verify",
+              "order": [
+                "agy-verify",
+                "claude-verify"
+              ],
+              "active": [
+                "agy-verify",
+                "claude-verify"
+              ],
+              "models": [
+                {
+                  "harness": "agy",
+                  "cli_version": "1.5.0",
+                  "vendor": "google",
+                  "alias": "default",
+                  "requested": "model-strong-g",
+                  "reported": "model-strong-g",
+                  "served": [],
+                  "confidence": "cli_reported",
+                  "effort": "high",
+                  "mismatch": false
+                },
+                {
+                  "harness": "claude",
+                  "cli_version": "2.1.0",
+                  "vendor": "anthropic",
+                  "alias": "default",
+                  "requested": "model-strong-a",
+                  "reported": null,
+                  "served": [],
+                  "confidence": "requested",
+                  "effort": "high",
+                  "mismatch": false
+                }
+              ],
+              "skipped": [],
+              "running_attempts": 0
+            }
+          ],
+          "workers_by_model": [
+            {
+              "label": "model-b",
+              "vendor": "anthropic",
+              "running": 1
+            }
+          ],
+          "verify_share": {
+            "target": 0.7,
+            "actual": 0.64
+          }
+        }
+      }
+    },
+    {
+      "after_s": 5,
+      "event": {
+        "kind": "counters",
+        "counters": {
+          "merged_today": 1,
+          "running": 1,
+          "judging": 0,
+          "merge_queue": 0,
+          "held": 0,
+          "waiting_human": 0
+        }
+      }
+    },
+    {
+      "after_s": 9,
+      "event": {
+        "kind": "activity",
+        "card_id": "C00013",
+        "attempt_id": "A00034",
+        "line": {
+          "at": 1765400009.0,
+          "verb": "checking",
+          "object": null,
+          "stage": {
+            "key": "stage.check_progress",
+            "args": {
+              "done": 3,
+              "total": 5
+            },
+            "text_args": {}
+          },
+          "idle_s": 0,
+          "tool_calls": 14
+        }
+      }
+    },
+    {
+      "after_s": 14,
+      "event": {
+        "kind": "activity",
+        "card_id": "C00013",
+        "attempt_id": "A00034",
+        "line": {
+          "at": 1765400014.0,
+          "verb": "checking",
+          "object": null,
+          "stage": {
+            "key": "stage.checks_passed",
+            "args": {
+              "total": 5
+            },
+            "text_args": {}
+          },
+          "idle_s": 0,
+          "tool_calls": 14
+        }
+      }
+    },
+    {
+      "after_s": 16,
+      "event": {
+        "kind": "activity",
+        "card_id": "C00013",
+        "attempt_id": "A00034",
+        "line": {
+          "at": 1765400016.0,
+          "verb": "proving",
+          "object": null,
+          "stage": {
+            "key": "proof.progress",
+            "args": {
+              "done": 1,
+              "total": 2
+            },
+            "text_args": {}
+          },
+          "idle_s": 0,
+          "tool_calls": 14
+        }
+      }
+    },
+    {
+      "after_s": 22,
+      "event": {
+        "kind": "card_upsert",
+        "card": {
+          "card_id": "C00013",
+          "goal_id": "G1",
+          "lineage_id": "L13",
+          "lineage_name": {
+            "text": "가게 목록 API",
+            "origin": "model",
+            "tainted": true,
+            "truncated": false
+          },
+          "title": {
+            "text": "가게 목록 API",
+            "origin": "model",
+            "tainted": true,
+            "truncated": false
+          },
+          "kind": "build",
+          "playbook": "prototype",
+          "milestone": "M1",
+          "state": "judging",
+          "activity": {
+            "at": 1765400022.0,
+            "verb": "judging",
+            "object": null,
+            "stage": {
+              "key": "stage.judge_progress",
+              "args": {
+                "done": 0,
+                "total": 2
+              },
+              "text_args": {}
+            },
+            "idle_s": 0,
+            "tool_calls": 14
+          },
+          "attempt_id": "A00034",
+          "attempt_mode": "normal",
+          "arena_peer": null,
+          "one_way": [],
+          "route": "claude-build",
+          "model": {
+            "harness": "claude",
+            "cli_version": "2.1.0",
+            "vendor": "anthropic",
+            "alias": "alt_tier",
+            "requested": "model-b",
+            "reported": "model-b",
+            "served": [],
+            "confidence": "cli_reported",
+            "effort": "high",
+            "mismatch": false
+          },
+          "place": "local",
+          "elapsed_s": 415,
+          "hold": null,
+          "size_raised": {
+            "from": "small",
+            "to": "standard",
+            "reasons": [
+              {
+                "key": "size.lines",
+                "args": {
+                  "count": 214
+                },
+                "text_args": {}
+              },
+              {
+                "key": "size.public_api",
+                "args": {
+                  "count": 1
+                },
+                "text_args": {}
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "after_s": 22,
+      "event": {
+        "kind": "counters",
+        "counters": {
+          "merged_today": 1,
+          "running": 1,
+          "judging": 1,
+          "merge_queue": 0,
+          "held": 0,
+          "waiting_human": 0
+        }
+      }
+    },
+    {
+      "after_s": 22,
+      "event": {
+        "kind": "orchestration",
+        "orchestration": {
+          "engine_version": "0.0.1",
+          "run_mode": "foreground",
+          "commander": {
+            "state": "not_yet",
+            "generation": null,
+            "route": null,
+            "model": null,
+            "context_pct": null,
+            "last_turn_at": null,
+            "actions_pending": 0
+          },
+          "roles": [
+            {
+              "role": "plan",
+              "order": [
+                "claude-plan",
+                "agy-plan"
+              ],
+              "active": [
+                "claude-plan",
+                "agy-plan"
+              ],
+              "models": [
+                {
+                  "harness": "claude",
+                  "cli_version": "2.1.0",
+                  "vendor": "anthropic",
+                  "alias": "default",
+                  "requested": "model-strong-a",
+                  "reported": null,
+                  "served": [],
+                  "confidence": "requested",
+                  "effort": "high",
+                  "mismatch": false
+                },
+                {
+                  "harness": "agy",
+                  "cli_version": "1.5.0",
+                  "vendor": "google",
+                  "alias": "default",
+                  "requested": "model-strong-g",
+                  "reported": null,
+                  "served": [],
+                  "confidence": "requested",
+                  "effort": "high",
+                  "mismatch": false
+                }
+              ],
+              "skipped": [],
+              "running_attempts": 0
+            },
+            {
+              "role": "test",
+              "order": [
+                "agy-test",
+                "claude-test"
+              ],
+              "active": [
+                "agy-test",
+                "claude-test"
+              ],
+              "models": [
+                {
+                  "harness": "agy",
+                  "cli_version": "1.5.0",
+                  "vendor": "google",
+                  "alias": "alt_tier",
+                  "requested": "model-g",
+                  "reported": "model-g",
+                  "served": [],
+                  "confidence": "cli_reported",
+                  "effort": "high",
+                  "mismatch": false
+                },
+                {
+                  "harness": "claude",
+                  "cli_version": "2.1.0",
+                  "vendor": "anthropic",
+                  "alias": "alt_tier",
+                  "requested": "model-b",
+                  "reported": "model-b",
+                  "served": [],
+                  "confidence": "cli_reported",
+                  "effort": "high",
+                  "mismatch": false
+                }
+              ],
+              "skipped": [],
+              "running_attempts": 0
+            },
+            {
+              "role": "build",
+              "order": [
+                "claude-build",
+                "agy-build"
+              ],
+              "active": [
+                "claude-build",
+                "agy-build"
+              ],
+              "models": [
+                {
+                  "harness": "claude",
+                  "cli_version": "2.1.0",
+                  "vendor": "anthropic",
+                  "alias": "alt_tier",
+                  "requested": "model-b",
+                  "reported": "model-b",
+                  "served": [],
+                  "confidence": "cli_reported",
+                  "effort": "high",
+                  "mismatch": false
+                },
+                {
+                  "harness": "agy",
+                  "cli_version": "1.5.0",
+                  "vendor": "google",
+                  "alias": "alt_tier",
+                  "requested": "model-g",
+                  "reported": "model-g",
+                  "served": [],
+                  "confidence": "cli_reported",
+                  "effort": "high",
+                  "mismatch": false
+                }
+              ],
+              "skipped": [],
+              "running_attempts": 1
+            },
+            {
+              "role": "verify",
+              "order": [
+                "agy-verify",
+                "claude-verify"
+              ],
+              "active": [
+                "agy-verify",
+                "claude-verify"
+              ],
+              "models": [
+                {
+                  "harness": "agy",
+                  "cli_version": "1.5.0",
+                  "vendor": "google",
+                  "alias": "default",
+                  "requested": "model-strong-g",
+                  "reported": "model-strong-g",
+                  "served": [],
+                  "confidence": "cli_reported",
+                  "effort": "high",
+                  "mismatch": false
+                },
+                {
+                  "harness": "claude",
+                  "cli_version": "2.1.0",
+                  "vendor": "anthropic",
+                  "alias": "default",
+                  "requested": "model-strong-a",
+                  "reported": null,
+                  "served": [],
+                  "confidence": "requested",
+                  "effort": "high",
+                  "mismatch": false
+                }
+              ],
+              "skipped": [],
+              "running_attempts": 1
+            }
+          ],
+          "workers_by_model": [
+            {
+              "label": "model-b",
+              "vendor": "anthropic",
+              "running": 1
+            }
+          ],
+          "verify_share": {
+            "target": 0.7,
+            "actual": 0.64
+          }
+        }
+      }
+    },
+    {
+      "after_s": 30,
+      "event": {
+        "kind": "activity",
+        "card_id": "C00013",
+        "attempt_id": "A00034",
+        "line": {
+          "at": 1765400030.0,
+          "verb": "judging",
+          "object": null,
+          "stage": {
+            "key": "stage.judge_progress",
+            "args": {
+              "done": 1,
+              "total": 2
+            },
+            "text_args": {}
+          },
+          "idle_s": 0,
+          "tool_calls": 14
+        }
+      }
+    },
+    {
+      "after_s": 35,
+      "event": {
+        "kind": "places",
+        "places": [
+          {
+            "place": "local",
+            "kind": "local",
+            "free_gib": 6.0,
+            "pressure": "high",
+            "blocked_reason": {
+              "key": "place.blocked.memory",
+              "args": {},
+              "text_args": {}
+            }
+          }
+        ]
+      }
+    },
+    {
+      "after_s": 40,
+      "event": {
+        "kind": "activity",
+        "card_id": "C00013",
+        "attempt_id": "A00034",
+        "line": {
+          "at": 1765400040.0,
+          "verb": "judging",
+          "object": null,
+          "stage": {
+            "key": "stage.judge_passed",
+            "args": {},
+            "text_args": {}
+          },
+          "idle_s": 0,
+          "tool_calls": 14
+        }
+      }
+    },
+    {
+      "after_s": 44,
+      "event": {
+        "kind": "card_upsert",
+        "card": {
+          "card_id": "C00013",
+          "goal_id": "G1",
+          "lineage_id": "L13",
+          "lineage_name": {
+            "text": "가게 목록 API",
+            "origin": "model",
+            "tainted": true,
+            "truncated": false
+          },
+          "title": {
+            "text": "가게 목록 API",
+            "origin": "model",
+            "tainted": true,
+            "truncated": false
+          },
+          "kind": "build",
+          "playbook": "prototype",
+          "milestone": "M1",
+          "state": "merging",
+          "activity": {
+            "at": 1765400044.0,
+            "verb": "merging",
+            "object": null,
+            "stage": {
+              "key": "stage.merge_recheck",
+              "args": {},
+              "text_args": {}
+            },
+            "idle_s": 0,
+            "tool_calls": 14
+          },
+          "attempt_id": "A00034",
+          "attempt_mode": "normal",
+          "arena_peer": null,
+          "one_way": [],
+          "route": "claude-build",
+          "model": {
+            "harness": "claude",
+            "cli_version": "2.1.0",
+            "vendor": "anthropic",
+            "alias": "alt_tier",
+            "requested": "model-b",
+            "reported": "model-b",
+            "served": [],
+            "confidence": "cli_reported",
+            "effort": "high",
+            "mismatch": false
+          },
+          "place": "local",
+          "elapsed_s": 415,
+          "hold": null,
+          "size_raised": {
+            "from": "small",
+            "to": "standard",
+            "reasons": [
+              {
+                "key": "size.lines",
+                "args": {
+                  "count": 214
+                },
+                "text_args": {}
+              },
+              {
+                "key": "size.public_api",
+                "args": {
+                  "count": 1
+                },
+                "text_args": {}
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "after_s": 44,
+      "event": {
+        "kind": "counters",
+        "counters": {
+          "merged_today": 1,
+          "running": 1,
+          "judging": 0,
+          "merge_queue": 1,
+          "held": 0,
+          "waiting_human": 0
+        }
+      }
+    },
+    {
+      "after_s": 44,
+      "event": {
+        "kind": "orchestration",
+        "orchestration": {
+          "engine_version": "0.0.1",
+          "run_mode": "foreground",
+          "commander": {
+            "state": "not_yet",
+            "generation": null,
+            "route": null,
+            "model": null,
+            "context_pct": null,
+            "last_turn_at": null,
+            "actions_pending": 0
+          },
+          "roles": [
+            {
+              "role": "plan",
+              "order": [
+                "claude-plan",
+                "agy-plan"
+              ],
+              "active": [
+                "claude-plan",
+                "agy-plan"
+              ],
+              "models": [
+                {
+                  "harness": "claude",
+                  "cli_version": "2.1.0",
+                  "vendor": "anthropic",
+                  "alias": "default",
+                  "requested": "model-strong-a",
+                  "reported": null,
+                  "served": [],
+                  "confidence": "requested",
+                  "effort": "high",
+                  "mismatch": false
+                },
+                {
+                  "harness": "agy",
+                  "cli_version": "1.5.0",
+                  "vendor": "google",
+                  "alias": "default",
+                  "requested": "model-strong-g",
+                  "reported": null,
+                  "served": [],
+                  "confidence": "requested",
+                  "effort": "high",
+                  "mismatch": false
+                }
+              ],
+              "skipped": [],
+              "running_attempts": 0
+            },
+            {
+              "role": "test",
+              "order": [
+                "agy-test",
+                "claude-test"
+              ],
+              "active": [
+                "agy-test",
+                "claude-test"
+              ],
+              "models": [
+                {
+                  "harness": "agy",
+                  "cli_version": "1.5.0",
+                  "vendor": "google",
+                  "alias": "alt_tier",
+                  "requested": "model-g",
+                  "reported": "model-g",
+                  "served": [],
+                  "confidence": "cli_reported",
+                  "effort": "high",
+                  "mismatch": false
+                },
+                {
+                  "harness": "claude",
+                  "cli_version": "2.1.0",
+                  "vendor": "anthropic",
+                  "alias": "alt_tier",
+                  "requested": "model-b",
+                  "reported": "model-b",
+                  "served": [],
+                  "confidence": "cli_reported",
+                  "effort": "high",
+                  "mismatch": false
+                }
+              ],
+              "skipped": [],
+              "running_attempts": 0
+            },
+            {
+              "role": "build",
+              "order": [
+                "claude-build",
+                "agy-build"
+              ],
+              "active": [
+                "claude-build",
+                "agy-build"
+              ],
+              "models": [
+                {
+                  "harness": "claude",
+                  "cli_version": "2.1.0",
+                  "vendor": "anthropic",
+                  "alias": "alt_tier",
+                  "requested": "model-b",
+                  "reported": "model-b",
+                  "served": [],
+                  "confidence": "cli_reported",
+                  "effort": "high",
+                  "mismatch": false
+                },
+                {
+                  "harness": "agy",
+                  "cli_version": "1.5.0",
+                  "vendor": "google",
+                  "alias": "alt_tier",
+                  "requested": "model-g",
+                  "reported": "model-g",
+                  "served": [],
+                  "confidence": "cli_reported",
+                  "effort": "high",
+                  "mismatch": false
+                }
+              ],
+              "skipped": [],
+              "running_attempts": 1
+            },
+            {
+              "role": "verify",
+              "order": [
+                "agy-verify",
+                "claude-verify"
+              ],
+              "active": [
+                "agy-verify",
+                "claude-verify"
+              ],
+              "models": [
+                {
+                  "harness": "agy",
+                  "cli_version": "1.5.0",
+                  "vendor": "google",
+                  "alias": "default",
+                  "requested": "model-strong-g",
+                  "reported": "model-strong-g",
+                  "served": [],
+                  "confidence": "cli_reported",
+                  "effort": "high",
+                  "mismatch": false
+                },
+                {
+                  "harness": "claude",
+                  "cli_version": "2.1.0",
+                  "vendor": "anthropic",
+                  "alias": "default",
+                  "requested": "model-strong-a",
+                  "reported": null,
+                  "served": [],
+                  "confidence": "requested",
+                  "effort": "high",
+                  "mismatch": false
+                }
+              ],
+              "skipped": [],
+              "running_attempts": 0
+            }
+          ],
+          "workers_by_model": [
+            {
+              "label": "model-b",
+              "vendor": "anthropic",
+              "running": 1
+            }
+          ],
+          "verify_share": {
+            "target": 0.7,
+            "actual": 0.64
+          }
+        }
+      }
+    },
+    {
+      "after_s": 60,
+      "event": {
+        "kind": "merged",
+        "merge_id": "M7",
+        "card_id": "C00013",
+        "goal_id": "G1",
+        "repo_id": "R1",
+        "short_sha": "3f2a1c9"
+      }
+    },
+    {
+      "after_s": 60,
+      "event": {
+        "kind": "card_upsert",
+        "card": {
+          "card_id": "C00012",
+          "goal_id": "G1",
+          "lineage_id": "L12",
+          "lineage_name": {
+            "text": "지도 화면 수락 테스트",
+            "origin": "model",
+            "tainted": true,
+            "truncated": false
+          },
+          "title": {
+            "text": "지도 화면 수락 테스트",
+            "origin": "model",
+            "tainted": true,
+            "truncated": false
+          },
+          "kind": "test",
+          "playbook": "prototype",
+          "milestone": "M1",
+          "state": "merged",
+          "activity": null,
+          "attempt_id": null,
+          "attempt_mode": null,
+          "arena_peer": null,
+          "one_way": [],
+          "route": null,
+          "model": null,
+          "place": null,
+          "elapsed_s": null,
+          "hold": null
+        }
+      }
+    },
+    {
+      "after_s": 60,
+      "event": {
+        "kind": "card_upsert",
+        "card": {
+          "card_id": "C00013",
+          "goal_id": "G1",
+          "lineage_id": "L13",
+          "lineage_name": {
+            "text": "가게 목록 API",
+            "origin": "model",
+            "tainted": true,
+            "truncated": false
+          },
+          "title": {
+            "text": "가게 목록 API",
+            "origin": "model",
+            "tainted": true,
+            "truncated": false
+          },
+          "kind": "build",
+          "playbook": "prototype",
+          "milestone": "M1",
+          "state": "merged",
+          "activity": null,
+          "attempt_id": null,
+          "attempt_mode": null,
+          "arena_peer": null,
+          "one_way": [],
+          "route": null,
+          "model": null,
+          "place": null,
+          "elapsed_s": null,
+          "hold": null,
+          "size_raised": {
+            "from": "small",
+            "to": "standard",
+            "reasons": [
+              {
+                "key": "size.lines",
+                "args": {
+                  "count": 214
+                },
+                "text_args": {}
+              },
+              {
+                "key": "size.public_api",
+                "args": {
+                  "count": 1
+                },
+                "text_args": {}
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "after_s": 60,
+      "event": {
+        "kind": "card_upsert",
+        "card": {
+          "card_id": "C00014",
+          "goal_id": "G1",
+          "lineage_id": "L14",
+          "lineage_name": {
+            "text": "가게 목록 API 수락 테스트",
+            "origin": "model",
+            "tainted": true,
+            "truncated": false
+          },
+          "title": {
+            "text": "가게 목록 API 수락 테스트",
+            "origin": "model",
+            "tainted": true,
+            "truncated": false
+          },
+          "kind": "test",
+          "playbook": "prototype",
+          "milestone": "M1",
+          "state": "merged",
+          "activity": null,
+          "attempt_id": null,
+          "attempt_mode": null,
+          "arena_peer": null,
+          "one_way": [],
+          "route": null,
+          "model": null,
+          "place": null,
+          "elapsed_s": null,
+          "hold": null
+        }
+      }
+    },
+    {
+      "after_s": 60,
+      "event": {
+        "kind": "goal_upsert",
+        "goal": {
+          "goal_id": "G1",
+          "repo_id": "R1",
+          "title": {
+            "text": "주말 해커톤용 동네 맛집 지도 데모",
+            "origin": "human",
+            "tainted": false,
+            "truncated": false
+          },
+          "phase": "running",
+          "approval_mode": "review_important",
+          "metric_scoring": null,
+          "landing_target": "branch",
+          "form": "web_app",
+          "playbook": "prototype",
+          "verify_share": {
+            "target": 0.7,
+            "actual": 0.64
+          },
+          "milestones": [
+            {
+              "milestone": "M1",
+              "total": 4,
+              "merged": 4,
+              "running": 0,
+              "held": 0
+            },
+            {
+              "milestone": "M2",
+              "total": 2,
+              "merged": 0,
+              "running": 1,
+              "held": 0
+            },
+            {
+              "milestone": "M3",
+              "total": 1,
+              "merged": 0,
+              "running": 0,
+              "held": 0
+            }
+          ],
+          "cards_total": 7,
+          "cards_merged": 4,
+          "started_at": 1765394600.0,
+          "updated_at": 1765400060.0,
+          "interrupted": false,
+          "preview_ready": false,
+          "briefing_id": null,
+          "eta": {
+            "stage": "run",
+            "elapsed_s": 5460,
+            "min_s": 1800,
+            "max_s": 5400,
+            "tier": null,
+            "provisional": false,
+            "overrun_reason": null,
+            "from_history": true
+          },
+          "stage": {
+            "key": "stage.milestone_proof",
+            "args": {
+              "done": 0,
+              "milestone": "M1",
+              "total": 3
+            },
+            "text_args": {}
+          }
+        }
+      }
+    },
+    {
+      "after_s": 60,
+      "event": {
+        "kind": "counters",
+        "counters": {
+          "merged_today": 4,
+          "running": 1,
+          "judging": 0,
+          "merge_queue": 0,
+          "held": 0,
+          "waiting_human": 0
+        }
+      }
+    },
+    {
+      "after_s": 65,
+      "event": {
+        "kind": "places",
+        "places": [
+          {
+            "place": "local",
+            "kind": "local",
+            "free_gib": 182.0,
+            "pressure": "normal",
+            "blocked_reason": null
+          }
+        ]
+      }
+    },
+    {
+      "after_s": 70,
+      "event": {
+        "kind": "goal_upsert",
+        "goal": {
+          "goal_id": "G1",
+          "repo_id": "R1",
+          "title": {
+            "text": "주말 해커톤용 동네 맛집 지도 데모",
+            "origin": "human",
+            "tainted": false,
+            "truncated": false
+          },
+          "phase": "running",
+          "approval_mode": "review_important",
+          "metric_scoring": null,
+          "landing_target": "branch",
+          "form": "web_app",
+          "playbook": "prototype",
+          "verify_share": {
+            "target": 0.7,
+            "actual": 0.64
+          },
+          "milestones": [
+            {
+              "milestone": "M1",
+              "total": 4,
+              "merged": 4,
+              "running": 0,
+              "held": 0
+            },
+            {
+              "milestone": "M2",
+              "total": 2,
+              "merged": 0,
+              "running": 1,
+              "held": 0
+            },
+            {
+              "milestone": "M3",
+              "total": 1,
+              "merged": 0,
+              "running": 0,
+              "held": 0
+            }
+          ],
+          "cards_total": 7,
+          "cards_merged": 4,
+          "started_at": 1765394600.0,
+          "updated_at": 1765400070.0,
+          "interrupted": false,
+          "preview_ready": false,
+          "briefing_id": null,
+          "eta": {
+            "stage": "run",
+            "elapsed_s": 5460,
+            "min_s": 1800,
+            "max_s": 5400,
+            "tier": null,
+            "provisional": false,
+            "overrun_reason": null,
+            "from_history": true
+          },
+          "stage": {
+            "key": "stage.milestone_proof",
+            "args": {
+              "done": 2,
+              "milestone": "M1",
+              "total": 3
+            },
+            "text_args": {}
+          }
+        }
+      }
+    },
+    {
+      "after_s": 80,
+      "event": {
+        "kind": "goal_upsert",
+        "goal": {
+          "goal_id": "G1",
+          "repo_id": "R1",
+          "title": {
+            "text": "주말 해커톤용 동네 맛집 지도 데모",
+            "origin": "human",
+            "tainted": false,
+            "truncated": false
+          },
+          "phase": "running",
+          "approval_mode": "review_important",
+          "metric_scoring": null,
+          "landing_target": "branch",
+          "form": "web_app",
+          "playbook": "prototype",
+          "verify_share": {
+            "target": 0.7,
+            "actual": 0.64
+          },
+          "milestones": [
+            {
+              "milestone": "M1",
+              "total": 4,
+              "merged": 4,
+              "running": 0,
+              "held": 0
+            },
+            {
+              "milestone": "M2",
+              "total": 2,
+              "merged": 0,
+              "running": 1,
+              "held": 0
+            },
+            {
+              "milestone": "M3",
+              "total": 1,
+              "merged": 0,
+              "running": 0,
+              "held": 0
+            }
+          ],
+          "cards_total": 7,
+          "cards_merged": 4,
+          "started_at": 1765394600.0,
+          "updated_at": 1765400080.0,
+          "interrupted": false,
+          "preview_ready": false,
+          "briefing_id": null,
+          "eta": {
+            "stage": "run",
+            "elapsed_s": 5460,
+            "min_s": 1800,
+            "max_s": 5400,
+            "tier": null,
+            "provisional": false,
+            "overrun_reason": null,
+            "from_history": true
+          },
+          "stage": {
+            "key": "stage.milestone_proof_done",
+            "args": {
+              "milestone": "M1",
+              "total": 3
+            },
+            "text_args": {}
+          }
+        }
+      }
+    },
+    {
+      "after_s": 82,
+      "event": {
+        "kind": "goal_upsert",
+        "goal": {
+          "goal_id": "G1",
+          "repo_id": "R1",
+          "title": {
+            "text": "주말 해커톤용 동네 맛집 지도 데모",
+            "origin": "human",
+            "tainted": false,
+            "truncated": false
+          },
+          "phase": "running",
+          "approval_mode": "review_important",
+          "metric_scoring": null,
+          "landing_target": "branch",
+          "form": "web_app",
+          "playbook": "prototype",
+          "verify_share": {
+            "target": 0.7,
+            "actual": 0.64
+          },
+          "milestones": [
+            {
+              "milestone": "M1",
+              "total": 4,
+              "merged": 4,
+              "running": 0,
+              "held": 0
+            },
+            {
+              "milestone": "M2",
+              "total": 2,
+              "merged": 0,
+              "running": 1,
+              "held": 0
+            },
+            {
+              "milestone": "M3",
+              "total": 1,
+              "merged": 0,
+              "running": 0,
+              "held": 0
+            }
+          ],
+          "cards_total": 7,
+          "cards_merged": 4,
+          "started_at": 1765394600.0,
+          "updated_at": 1765400082.0,
+          "interrupted": false,
+          "preview_ready": false,
+          "briefing_id": null,
+          "eta": {
+            "stage": "run",
+            "elapsed_s": 5460,
+            "min_s": 1800,
+            "max_s": 5400,
+            "tier": null,
+            "provisional": false,
+            "overrun_reason": null,
+            "from_history": true
+          }
+        }
+      }
+    },
+    {
+      "after_s": 82,
+      "event": {
+        "kind": "proof_ready",
+        "goal_id": "G1",
+        "milestone": "M1",
+        "bundle_id": "b3",
+        "card_id": null
+      }
+    },
+    {
+      "after_s": 82,
+      "event": {
+        "kind": "m1_preview_ready",
+        "goal_id": "G1",
+        "preview": {
+          "goal_id": "G1",
+          "path_display": "/work/orch-state/previews/G1",
+          "run": {
+            "argv": [
+              "npm",
+              "run",
+              "dev"
+            ],
+            "cwd": ".",
+            "env": [],
+            "timeout_s": 600,
+            "display": "cd /work/orch-state/previews/G1 && npm run dev"
+          },
+          "url": "http://127.0.0.1:5173",
+          "proof": {
+            "bundle_id": "b3",
+            "goal_id": "G1",
+            "milestone": "M1",
+            "card_id": null,
+            "sha": "3f2a1c9e4b7d2a0c5f81936be04d7a2c19f3e6b5",
+            "playbook": "prototype",
+            "artifacts": [
+              {
+                "artifact_id": "51",
+                "proof_id": "map_first_screen",
+                "kind": "screenshot",
+                "title": {
+                  "key": "proof.title.screenshot_route",
+                  "args": {},
+                  "text_args": {
+                    "route": {
+                      "text": "/",
+                      "origin": "model",
+                      "tainted": true,
+                      "truncated": false
+                    },
+                    "step": {
+                      "text": "지도 첫 화면",
+                      "origin": "model",
+                      "tainted": true,
+                      "truncated": false
+                    }
+                  }
+                },
+                "path": "success",
+                "status": "pass",
+                "required": true,
+                "flaky": false,
+                "sha": "3f2a1c9e4b7d2a0c5f81936be04d7a2c19f3e6b5",
+                "how": {
+                  "key": "proof.how.playwright",
+                  "args": {
+                    "sha": "3f2a1c9"
+                  },
+                  "text_args": {}
+                },
+                "command": null,
+                "file": "proofs/G1/b3/map.png",
+                "excerpt": null,
+                "metric": null
+              },
+              {
+                "artifact_id": "52",
+                "proof_id": null,
+                "kind": "state_chart",
+                "title": {
+                  "key": "proof.title.state_chart",
+                  "args": {
+                    "states": 4,
+                    "unexercised": 1
+                  },
+                  "text_args": {
+                    "edges": {
+                      "text": "로딩 → 오류",
+                      "origin": "model",
+                      "tainted": true,
+                      "truncated": false
+                    },
+                    "states_path": {
+                      "text": "빈 목록 → 로딩 → 결과",
+                      "origin": "model",
+                      "tainted": true,
+                      "truncated": false
+                    }
+                  }
+                },
+                "path": null,
+                "status": "pass",
+                "required": false,
+                "flaky": false,
+                "sha": "3f2a1c9e4b7d2a0c5f81936be04d7a2c19f3e6b5",
+                "how": {
+                  "key": "proof.how.state_chart",
+                  "args": {
+                    "sha": "3f2a1c9"
+                  },
+                  "text_args": {}
+                },
+                "command": null,
+                "file": "proofs/G1/b3/states.mmd",
+                "excerpt": null,
+                "metric": null
+              },
+              {
+                "artifact_id": "53",
+                "proof_id": "places_api",
+                "kind": "http_check",
+                "title": {
+                  "key": "proof.title.http_check",
+                  "args": {
+                    "method": "GET",
+                    "status": 200
+                  },
+                  "text_args": {
+                    "route": {
+                      "text": "/api/places",
+                      "origin": "model",
+                      "tainted": true,
+                      "truncated": false
+                    },
+                    "step": {
+                      "text": "places_api",
+                      "origin": "model",
+                      "tainted": true,
+                      "truncated": false
+                    }
+                  }
+                },
+                "path": "success",
+                "status": "pass",
+                "required": true,
+                "flaky": false,
+                "sha": "3f2a1c9e4b7d2a0c5f81936be04d7a2c19f3e6b5",
+                "how": {
+                  "key": "proof.how.ran",
+                  "args": {
+                    "sha": "3f2a1c9"
+                  },
+                  "text_args": {}
+                },
+                "command": {
+                  "argv": [
+                    "npm",
+                    "run",
+                    "dev",
+                    "--",
+                    "--port",
+                    "5173"
+                  ],
+                  "cwd": ".",
+                  "env": [],
+                  "timeout_s": 600,
+                  "display": "npm run dev -- --port 5173"
+                },
+                "file": null,
+                "excerpt": {
+                  "text": "GET /api/places → 200 · 30곳",
+                  "origin": "worker",
+                  "tainted": true,
+                  "truncated": false
+                },
+                "metric": null
+              },
+              {
+                "artifact_id": "54",
+                "proof_id": "filter_button",
+                "kind": "dom_check",
+                "title": {
+                  "key": "proof.title.later_milestone",
+                  "args": {
+                    "milestone": "M2"
+                  },
+                  "text_args": {
+                    "step": {
+                      "text": "필터 버튼",
+                      "origin": "model",
+                      "tainted": true,
+                      "truncated": false
+                    }
+                  }
+                },
+                "path": null,
+                "status": "skipped",
+                "required": false,
+                "flaky": false,
+                "sha": "3f2a1c9e4b7d2a0c5f81936be04d7a2c19f3e6b5",
+                "how": {
+                  "key": "proof.how.later_milestone",
+                  "args": {
+                    "milestone": "M2"
+                  },
+                  "text_args": {}
+                },
+                "command": null,
+                "file": null,
+                "excerpt": null,
+                "metric": null
+              }
+            ],
+            "unexercised_transitions": [
+              "loading->error"
+            ],
+            "created_at": 1765400020.0
+          },
+          "arena": {
+            "goal_id": "G1",
+            "card_id": "C00011",
+            "question": {
+              "text": "지도 그리기 라이브러리",
+              "origin": "model",
+              "tainted": true,
+              "truncated": false
+            },
+            "attempt_ids": [
+              "A00021",
+              "A00022"
+            ],
+            "bundle_ids": [
+              "b1",
+              "b2"
+            ],
+            "rubric": [
+              {
+                "criterion": {
+                  "text": "첫 화면까지 걸리는 시간",
+                  "origin": "model",
+                  "tainted": true,
+                  "truncated": false
+                },
+                "scores": [
+                  4,
+                  3
+                ]
+              },
+              {
+                "criterion": {
+                  "text": "번들 크기",
+                  "origin": "model",
+                  "tainted": true,
+                  "truncated": false
+                },
+                "scores": [
+                  4,
+                  2
+                ]
+              },
+              {
+                "criterion": {
+                  "text": "지도 확대·이동이 끊기지 않음",
+                  "origin": "model",
+                  "tainted": true,
+                  "truncated": false
+                },
+                "scores": [
+                  3,
+                  3
+                ]
+              }
+            ],
+            "judge": {
+              "harness": "codex",
+              "cli_version": "1.0.0",
+              "vendor": "openai",
+              "alias": null,
+              "requested": "model-c",
+              "reported": "model-c",
+              "served": [
+                "model-c"
+              ],
+              "confidence": "cli_reported",
+              "effort": null,
+              "mismatch": false
+            },
+            "winner": 0,
+            "by": "judge",
+            "graft": []
+          }
+        }
+      }
+    },
+    {
+      "after_s": 82,
+      "event": {
+        "kind": "todo_upsert",
+        "item": {
+          "item_id": "m1_preview:G1",
+          "version": 1,
+          "kind": "m1_preview",
+          "urgency": "fyi",
+          "level": "info",
+          "target": {
+            "kind": "G",
+            "id": "G1"
+          },
+          "title": {
+            "key": "todo.m1_preview.title",
+            "args": {},
+            "text_args": {}
+          },
+          "detail": null,
+          "created_at": 1765400082.0,
+          "actions": [
+            {
+              "query": "proof",
+              "key": "enter",
+              "label": {
+                "key": "view.proof",
+                "args": {}
+              },
+              "human_only": false,
+              "needs_confirm": false,
+              "destructive": false,
+              "params": []
+            },
+            {
+              "copy": {
+                "argv": [
+                  "npm",
+                  "run",
+                  "dev"
+                ],
+                "cwd": ".",
+                "env": [],
+                "timeout_s": 600,
+                "display": "cd /work/orch-state/previews/G1 && npm run dev"
+              },
+              "key": "c",
+              "label": {
+                "key": "copy.run_command",
+                "args": {}
+              },
+              "human_only": false,
+              "needs_confirm": false,
+              "destructive": false,
+              "params": []
+            },
+            {
+              "query": "diff",
+              "key": "d",
+              "label": {
+                "key": "view.diff",
+                "args": {}
+              },
+              "human_only": false,
+              "needs_confirm": false,
+              "destructive": false,
+              "params": []
+            }
+          ],
+          "premise_report": null,
+          "one_way": [],
+          "package": null
+        }
+      }
+    }
+  ],
+  "responses": [
+    {
+      "match": {
+        "action": "goal_cancel",
+        "params": {
+          "goal_id": "G1"
+        }
+      },
+      "response": {
+        "request_id": "",
+        "status": "needs_confirm",
+        "challenge": {
+          "challenge_id": "ch-cancel-1",
+          "op": "goal_cancel",
+          "op_label": {
+            "key": "confirm.goal_cancel",
+            "args": {
+              "goal_id": "G1"
+            },
+            "text_args": {}
+          },
+          "human_only": false,
+          "expires_at": 1765400202.0
+        }
+      }
+    },
+    {
+      "match": {
+        "action": "confirm",
+        "params": {
+          "challenge_id": "ch-cancel-1"
+        }
+      },
+      "response": {
+        "request_id": "",
+        "status": "accepted"
+      },
+      "events": [
+        {
+          "kind": "card_upsert",
+          "card": {
+            "card_id": "C00015",
+            "goal_id": "G1",
+            "lineage_id": "L15",
+            "lineage_name": {
+              "text": "필터",
+              "origin": "model",
+              "tainted": true,
+              "truncated": false
+            },
+            "title": {
+              "text": "필터",
+              "origin": "model",
+              "tainted": true,
+              "truncated": false
+            },
+            "kind": "build",
+            "playbook": "prototype",
+            "milestone": "M2",
+            "state": "stopped",
+            "activity": null,
+            "attempt_id": null,
+            "attempt_mode": null,
+            "arena_peer": null,
+            "one_way": [],
+            "route": null,
+            "model": null,
+            "place": null,
+            "elapsed_s": null,
+            "hold": null
+          }
+        },
+        {
+          "kind": "card_upsert",
+          "card": {
+            "card_id": "C00016",
+            "goal_id": "G1",
+            "lineage_id": "L16",
+            "lineage_name": {
+              "text": "필터 수락 테스트",
+              "origin": "model",
+              "tainted": true,
+              "truncated": false
+            },
+            "title": {
+              "text": "필터 수락 테스트",
+              "origin": "model",
+              "tainted": true,
+              "truncated": false
+            },
+            "kind": "test",
+            "playbook": "prototype",
+            "milestone": "M2",
+            "state": "cancelled",
+            "activity": null,
+            "attempt_id": null,
+            "attempt_mode": null,
+            "arena_peer": null,
+            "one_way": [],
+            "route": null,
+            "model": null,
+            "place": null,
+            "elapsed_s": null,
+            "hold": null
+          }
+        },
+        {
+          "kind": "card_upsert",
+          "card": {
+            "card_id": "C00017",
+            "goal_id": "G1",
+            "lineage_id": "L17",
+            "lineage_name": {
+              "text": "종단 데모 시나리오",
+              "origin": "model",
+              "tainted": true,
+              "truncated": false
+            },
+            "title": {
+              "text": "종단 데모 시나리오",
+              "origin": "model",
+              "tainted": true,
+              "truncated": false
+            },
+            "kind": "test",
+            "playbook": "prototype",
+            "milestone": "M3",
+            "state": "cancelled",
+            "activity": null,
+            "attempt_id": null,
+            "attempt_mode": null,
+            "arena_peer": null,
+            "one_way": [],
+            "route": null,
+            "model": null,
+            "place": null,
+            "elapsed_s": null,
+            "hold": null
+          }
+        },
+        {
+          "kind": "goal_phase",
+          "goal_id": "G1",
+          "phase": "cancelled",
+          "prev": "running"
+        },
+        {
+          "kind": "goal_upsert",
+          "goal": {
+            "goal_id": "G1",
+            "repo_id": "R1",
+            "title": {
+              "text": "주말 해커톤용 동네 맛집 지도 데모",
+              "origin": "human",
+              "tainted": false,
+              "truncated": false
+            },
+            "phase": "cancelled",
+            "approval_mode": "review_important",
+            "metric_scoring": null,
+            "landing_target": "branch",
+            "form": "web_app",
+            "playbook": "prototype",
+            "verify_share": {
+              "target": 0.7,
+              "actual": 0.64
+            },
+            "milestones": [
+              {
+                "milestone": "M1",
+                "total": 4,
+                "merged": 4,
+                "running": 0,
+                "held": 0
+              },
+              {
+                "milestone": "M2",
+                "total": 2,
+                "merged": 0,
+                "running": 0,
+                "held": 0
+              },
+              {
+                "milestone": "M3",
+                "total": 1,
+                "merged": 0,
+                "running": 0,
+                "held": 0
+              }
+            ],
+            "cards_total": 7,
+            "cards_merged": 4,
+            "started_at": 1765394600.0,
+            "updated_at": 1765400082.0,
+            "interrupted": false,
+            "preview_ready": true,
+            "briefing_id": null
+          }
+        },
+        {
+          "kind": "todo_removed",
+          "item_id": "m1_preview:G1"
+        },
+        {
+          "kind": "orchestration",
+          "orchestration": {
+            "engine_version": "0.0.1",
+            "run_mode": "foreground",
+            "commander": {
+              "state": "not_yet",
+              "generation": null,
+              "route": null,
+              "model": null,
+              "context_pct": null,
+              "last_turn_at": null,
+              "actions_pending": 0
+            },
+            "roles": [
+              {
+                "role": "plan",
+                "order": [
+                  "claude-plan",
+                  "agy-plan"
+                ],
+                "active": [
+                  "claude-plan",
+                  "agy-plan"
+                ],
+                "models": [
+                  {
+                    "harness": "claude",
+                    "cli_version": "2.1.0",
+                    "vendor": "anthropic",
+                    "alias": "default",
+                    "requested": "model-strong-a",
+                    "reported": null,
+                    "served": [],
+                    "confidence": "requested",
+                    "effort": "high",
+                    "mismatch": false
+                  },
+                  {
+                    "harness": "agy",
+                    "cli_version": "1.5.0",
+                    "vendor": "google",
+                    "alias": "default",
+                    "requested": "model-strong-g",
+                    "reported": null,
+                    "served": [],
+                    "confidence": "requested",
+                    "effort": "high",
+                    "mismatch": false
+                  }
+                ],
+                "skipped": [],
+                "running_attempts": 0
+              },
+              {
+                "role": "test",
+                "order": [
+                  "agy-test",
+                  "claude-test"
+                ],
+                "active": [
+                  "agy-test",
+                  "claude-test"
+                ],
+                "models": [
+                  {
+                    "harness": "agy",
+                    "cli_version": "1.5.0",
+                    "vendor": "google",
+                    "alias": "alt_tier",
+                    "requested": "model-g",
+                    "reported": "model-g",
+                    "served": [],
+                    "confidence": "cli_reported",
+                    "effort": "high",
+                    "mismatch": false
+                  },
+                  {
+                    "harness": "claude",
+                    "cli_version": "2.1.0",
+                    "vendor": "anthropic",
+                    "alias": "alt_tier",
+                    "requested": "model-b",
+                    "reported": "model-b",
+                    "served": [],
+                    "confidence": "cli_reported",
+                    "effort": "high",
+                    "mismatch": false
+                  }
+                ],
+                "skipped": [],
+                "running_attempts": 0
+              },
+              {
+                "role": "build",
+                "order": [
+                  "claude-build",
+                  "agy-build"
+                ],
+                "active": [
+                  "claude-build",
+                  "agy-build"
+                ],
+                "models": [
+                  {
+                    "harness": "claude",
+                    "cli_version": "2.1.0",
+                    "vendor": "anthropic",
+                    "alias": "alt_tier",
+                    "requested": "model-b",
+                    "reported": "model-b",
+                    "served": [],
+                    "confidence": "cli_reported",
+                    "effort": "high",
+                    "mismatch": false
+                  },
+                  {
+                    "harness": "agy",
+                    "cli_version": "1.5.0",
+                    "vendor": "google",
+                    "alias": "alt_tier",
+                    "requested": "model-g",
+                    "reported": "model-g",
+                    "served": [],
+                    "confidence": "cli_reported",
+                    "effort": "high",
+                    "mismatch": false
+                  }
+                ],
+                "skipped": [],
+                "running_attempts": 0
+              },
+              {
+                "role": "verify",
+                "order": [
+                  "agy-verify",
+                  "claude-verify"
+                ],
+                "active": [
+                  "agy-verify",
+                  "claude-verify"
+                ],
+                "models": [
+                  {
+                    "harness": "agy",
+                    "cli_version": "1.5.0",
+                    "vendor": "google",
+                    "alias": "default",
+                    "requested": "model-strong-g",
+                    "reported": "model-strong-g",
+                    "served": [],
+                    "confidence": "cli_reported",
+                    "effort": "high",
+                    "mismatch": false
+                  },
+                  {
+                    "harness": "claude",
+                    "cli_version": "2.1.0",
+                    "vendor": "anthropic",
+                    "alias": "default",
+                    "requested": "model-strong-a",
+                    "reported": null,
+                    "served": [],
+                    "confidence": "requested",
+                    "effort": "high",
+                    "mismatch": false
+                  }
+                ],
+                "skipped": [],
+                "running_attempts": 0
+              }
+            ],
+            "workers_by_model": [],
+            "verify_share": {
+              "target": 0.7,
+              "actual": 0.64
+            }
+          }
+        },
+        {
+          "kind": "counters",
+          "counters": {
+            "merged_today": 4,
+            "running": 0,
+            "judging": 0,
+            "merge_queue": 0,
+            "held": 0,
+            "waiting_human": 0
+          }
+        }
+      ]
+    }
+  ],
+  "queries": {
+    "events": {
+      "rows": [
+        {
+          "n": 4101,
+          "at": 1765400005.0,
+          "kind": "check.started",
+          "level": "info",
+          "targets": [
+            {
+              "kind": "G",
+              "id": "G1"
+            },
+            {
+              "kind": "C",
+              "id": "C00013"
+            }
+          ],
+          "text": {
+            "text": "C00013 A00034: 5 checks",
+            "origin": "engine",
+            "tainted": false,
+            "truncated": false
+          }
+        },
+        {
+          "n": 4102,
+          "at": 1765400014.0,
+          "kind": "check.done",
+          "level": "info",
+          "targets": [
+            {
+              "kind": "G",
+              "id": "G1"
+            },
+            {
+              "kind": "C",
+              "id": "C00013"
+            }
+          ],
+          "text": {
+            "text": "C00013 A00034: 5 of 5 passed",
+            "origin": "engine",
+            "tainted": false,
+            "truncated": false
+          }
+        },
+        {
+          "n": 4103,
+          "at": 1765400035.0,
+          "kind": "place.blocked",
+          "level": "warn",
+          "targets": [],
+          "text": {
+            "text": "local: 6 GiB free, no new worker",
+            "origin": "engine",
+            "tainted": false,
+            "truncated": false
+          }
+        },
+        {
+          "n": 4104,
+          "at": 1765400040.0,
+          "kind": "verdict.done",
+          "level": "info",
+          "targets": [
+            {
+              "kind": "G",
+              "id": "G1"
+            },
+            {
+              "kind": "C",
+              "id": "C00013"
+            }
+          ],
+          "text": {
+            "text": "C00013 A00034: PASS",
+            "origin": "engine",
+            "tainted": false,
+            "truncated": false
+          }
+        },
+        {
+          "n": 4105,
+          "at": 1765400060.0,
+          "kind": "merge.done",
+          "level": "info",
+          "targets": [
+            {
+              "kind": "G",
+              "id": "G1"
+            },
+            {
+              "kind": "C",
+              "id": "C00013"
+            }
+          ],
+          "text": {
+            "text": "C00013: 3f2a1c9",
+            "origin": "engine",
+            "tainted": false,
+            "truncated": false
+          }
+        }
+      ],
+      "before": 4101
+    }
+  }
+}

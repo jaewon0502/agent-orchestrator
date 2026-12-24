@@ -97,6 +97,9 @@ const TABLE: &[(&str, ConfirmNeed, ConfirmNeed)] = &[
     ("settings_set_list", Enter, Enter),
     ("settings_pin", Enter, Enter),
     ("blueprint_hold", No, No),
+    ("goal_cancel", Enter, Enter),
+    ("goal_accept_single_judge", Enter, Enter),
+    ("hold_retry_group", HumanOnly, HumanOnly),
 ];
 
 fn sample(kind: ActionKind) -> ActionParams {

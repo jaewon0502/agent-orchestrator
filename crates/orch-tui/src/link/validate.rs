@@ -698,7 +698,11 @@ pub(super) fn check(
             let (item, spec) = row.ok_or(invalid)?;
             diagnosis::valid_action(s, item, &r.params, spec, context.is_some())
         }
-        P::LandingApply { goal_id, target } => {
+        P::LandingApply {
+            goal_id,
+            target,
+            branch: None,
+        } => {
             let goal = s
                 .goals
                 .iter()

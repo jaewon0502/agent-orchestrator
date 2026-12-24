@@ -120,6 +120,12 @@ open_list! {
         Admission = "admission",
         /// Main cannot be updated, so nothing merges.
         MergeQueueStopped = "merge_queue_stopped",
+        /// The canonical repository changed outside orch, so nothing merges until a person takes
+        /// the new state (the stop with the scope `repo`).
+        RepoChanged = "repo_changed",
+        /// No second model can judge it, and the person has not accepted a single one
+        /// (`GoalRow.single_judge`).
+        NoCrossVerifier = "no_cross_verifier",
         HeldOverlap = "held_overlap",
         GoalNotActive = "goal_not_active",
         /// Waits for the card in `blocked_by` to merge.
@@ -168,7 +174,9 @@ impl StallCode {
             | Self::BaselineUnusable
             | Self::WorkerUnavailable
             | Self::Admission
-            | Self::MergeQueueStopped => StallClass::Environment,
+            | Self::MergeQueueStopped
+            | Self::RepoChanged
+            | Self::NoCrossVerifier => StallClass::Environment,
             Self::HeldOverlap
             | Self::GoalNotActive
             | Self::Dependency

@@ -143,13 +143,13 @@ fn event_ids_are_e_and_a_positive_number() {
 }
 
 #[test]
-fn fresh_migration_creates_schema_4_without_v3_backup() {
+fn fresh_migration_creates_the_newest_schema_without_v3_backup() {
     let tmp = tempfile::tempdir().unwrap();
     let p = tmp.path().join("orch.db");
     let mut conn = orch_store::open(&p).unwrap();
     let outcome = orch_store::migrate_with_report(&mut conn).unwrap();
     assert_eq!(outcome.from, 0);
-    assert_eq!(outcome.to, 4);
+    assert_eq!(outcome.to, orch_store::SCHEMA_VERSION);
     assert_eq!(outcome.backup, None);
     assert!(!tmp.path().join("orch.db.v3.bak").exists());
 }
@@ -173,7 +173,7 @@ fn v3_upgrade_takes_consistent_private_backup_and_is_idempotent() {
 
     let outcome = orch_store::migrate_with_report(&mut conn).unwrap();
     assert_eq!(outcome.from, 3);
-    assert_eq!(outcome.to, 4);
+    assert_eq!(outcome.to, orch_store::SCHEMA_VERSION);
     let backup = outcome.backup.expect("pre-v4 backup path");
     assert_eq!(backup, canon_dir.join("orch.db.v3.bak"));
     assert_eq!(mode(&backup), 0o600);
@@ -190,15 +190,18 @@ fn v3_upgrade_takes_consistent_private_backup_and_is_idempotent() {
         Some(serde_json::json!("alive"))
     );
 
-    // Main database is at V4 with the data preserved, and re-migrating makes no second backup.
-    assert_eq!(orch_store::user_version(&conn).unwrap(), 4);
+    // Main database is at the newest version with the data preserved, and re-migrating makes no second backup.
+    assert_eq!(
+        orch_store::user_version(&conn).unwrap(),
+        orch_store::SCHEMA_VERSION
+    );
     assert_eq!(
         read::kv_get(&conn, "pre_v4").unwrap(),
         Some(serde_json::json!("alive"))
     );
     let again = orch_store::migrate_with_report(&mut conn).unwrap();
-    assert_eq!(again.from, 4);
-    assert_eq!(again.to, 4);
+    assert_eq!(again.from, orch_store::SCHEMA_VERSION);
+    assert_eq!(again.to, orch_store::SCHEMA_VERSION);
     assert_eq!(again.backup, None);
     assert!(!p.with_file_name("orch.db.v3.bak.1").exists());
 }

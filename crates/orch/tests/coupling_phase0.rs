@@ -226,6 +226,11 @@ fn sample_plan(playbook: PlaybookKind) -> PlanPreview {
                 depends_on: Vec::new(),
                 playbook,
                 arena: false,
+                requirement_ids: None,
+                difficulty: None,
+                route: None,
+                model: None,
+                skills: None,
             },
             PlanCard {
                 card_id: None,
@@ -237,6 +242,11 @@ fn sample_plan(playbook: PlaybookKind) -> PlanPreview {
                 depends_on: vec!["setup".to_owned()],
                 playbook,
                 arena: false,
+                requirement_ids: None,
+                difficulty: None,
+                route: None,
+                model: None,
+                skills: None,
             },
         ],
         review_rounds: 1,
@@ -255,6 +265,7 @@ fn sample_prep_failure() -> (PrepareProgress, FailureMenu) {
         ],
         failed_detail: None,
         log_tail: Vec::new(),
+        skipped_detail: None,
     };
     let failure = FailureMenu {
         menu: "prepare".to_owned(),
@@ -392,6 +403,7 @@ impl LiveEngine {
                                 ],
                                 failed_detail: None,
                                 log_tail: Vec::new(),
+                                skipped_detail: None,
                             };
                             update_prepare(&mut conn, &gid, &prog, None, now).unwrap();
                             desk.board().publish(&conn, &facts, now).unwrap();
