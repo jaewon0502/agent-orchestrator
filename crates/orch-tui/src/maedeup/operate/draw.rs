@@ -383,8 +383,12 @@ impl Operate {
                 facts.extend(f.default_branch.as_deref().map(plain));
                 facts.extend(f.languages.iter().map(|s| plain(s)));
                 say(facts.join(" · "), color);
-                if let Some(n) = f.dirty_files.filter(|&n| n > 0) {
-                    say(format!("{} ({n})", T::FolderDirty.text(l)), GOLD);
+                match f.dirty_files {
+                    Some(n) if n > 0 => say(format!("{} ({n})", T::FolderDirty.text(l)), GOLD),
+                    None if f.kind == FolderKind::Git => {
+                        say(T::FolderUncounted.text(l).into(), GOLD);
+                    }
+                    _ => {}
                 }
             }
             None if self.looking() => say(T::Loading.text(l).into(), MUTED),

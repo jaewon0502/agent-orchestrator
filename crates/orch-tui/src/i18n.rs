@@ -209,6 +209,7 @@ screen_text! {
     FolderPlain = "folder.plain",
     FolderRefused = "folder.refused",
     FolderDirty = "folder.dirty",
+    FolderUncounted = "folder.uncounted",
     PickFolder = "folder.pick",
     PickInit = "folder.init",
     PickSubfolder = "folder.subdir",
