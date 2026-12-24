@@ -640,13 +640,14 @@ pub fn accept_replan(
         )?;
         let _ = work::unhold_card(tx, card_id, Some("cancelled"), now)?;
         // §25.5 U54: preserve the original lineage's strike history when accepting a replan.
-        clear_lineage_hold_preserving_strikes(tx, &card.lineage_id, now)?;
+        let along = clear_lineage_hold_preserving_strikes(tx, &card.lineage_id, now)?;
         reopen_goal(tx, &card.goal_id, now)?;
         emit_unheld(
             tx,
             &card,
             "accept_replan",
             json!({ "replacement_card_ids": created_ids }),
+            &along,
             now,
             &mut emit_err,
         )?;
@@ -666,7 +667,7 @@ pub fn accept_replan(
 }
 
 /// Skip a held card (`ActionParams::HoldSkipCard`), moving it to `"cancelled"` and unholding its
-/// lineage if no other held cards remain on that lineage.
+/// lineage if no other card is held there for failures of its own.
 ///
 /// # Errors
 /// Returns [`HoldActionError::Invalid`] on malformed `card_id` or non-finite `now`, or propagates
@@ -687,8 +688,16 @@ pub fn skip_card(
             return missing_or_stale(tx, card_id);
         };
         let _ = work::unhold_card(tx, card_id, Some("cancelled"), now)?;
-        release_lineage_if_clear(tx, &card.lineage_id, now)?;
-        emit_unheld(tx, &card, "skip_card", json!({}), now, &mut emit_err)?;
+        let along = release_lineage_if_clear(tx, &card.lineage_id, now)?;
+        emit_unheld(
+            tx,
+            &card,
+            "skip_card",
+            json!({}),
+            &along,
+            now,
+            &mut emit_err,
+        )?;
         Ok(HoldActionOutcome::Applied {
             card_id: card.id,
             lineage_id: card.lineage_id,
@@ -1005,7 +1014,7 @@ pub fn complete_workspace_fix_with_tree(
             (now, &card.id),
         )?;
         tx.execute("DELETE FROM card_retry WHERE card_id = ?1", [&card.id])?;
-        release_lineage_if_clear(tx, &card.lineage_id, now)?;
+        let along = release_lineage_if_clear(tx, &card.lineage_id, now)?;
         reopen_goal(tx, &card.goal_id, now)?;
         emit_unheld(
             tx,
@@ -1017,6 +1026,7 @@ pub fn complete_workspace_fix_with_tree(
                 "result_tree": result_tree,
                 "next_state": "checking",
             }),
+            &along,
             now,
             &mut emit_err,
         )?;
@@ -1196,48 +1206,92 @@ fn release_for_retry(
     } else {
         "waiting"
     };
-    let _ = work::unhold_card(tx, &card.id, None, now)?;
+    release_card(tx, &card.id, now)?;
     work::unhold_lineage(tx, &card.lineage_id, now)?;
     work::reset_strikes(tx, &card.lineage_id, now)?;
-    // Match `manager/holds.rs` explicit unhold semantics so stale retry backoff, blocked vendors,
-    // and infra streaks do not silently prevent the human-requested retry or route choice.
-    kv_set(
-        tx,
-        &format!("card:{}:infra_streak", card.id),
-        &json!(0),
-        now,
-    )?;
-    work::save_card_retry(tx, &card.id, &work::CardRetry::default(), now)?;
+    let along = if card.hold_kind.as_deref() == Some("strikes") {
+        release_held_along(tx, &card.lineage_id, now)?
+    } else {
+        Vec::new()
+    };
     reopen_goal(tx, &card.goal_id, now)?;
-    if read::kv_get(tx, &format!("card:{}:hold_lineages", card.id))?.is_some() {
-        kv_set(
-            tx,
-            &format!("card:{}:hold_lineages", card.id),
-            &Value::Null,
-            now,
-        )?;
-    }
-    emit_unheld(tx, card, action, extra, now, emit_err)?;
+    emit_unheld(tx, card, action, extra, &along, now, emit_err)?;
     Ok(next_state.to_owned())
+}
+
+/// Take a card out of its hold. Match `manager/holds.rs` explicit unhold semantics so stale
+/// retry backoff, blocked vendors, and infra streaks do not silently prevent the
+/// human-requested retry or route choice.
+fn release_card(tx: &Transaction<'_>, card_id: &str, now: f64) -> Result<(), StoreError> {
+    let _ = work::unhold_card(tx, card_id, None, now)?;
+    kv_set(tx, &format!("card:{card_id}:infra_streak"), &json!(0), now)?;
+    work::save_card_retry(tx, card_id, &work::CardRetry::default(), now)?;
+    let key = format!("card:{card_id}:hold_lineages");
+    if read::kv_get(tx, &key)?.is_some() {
+        kv_set(tx, &key, &Value::Null, now)?;
+    }
+    Ok(())
+}
+
+/// Release the cards the third failure in a lineage held along with the one that failed. The
+/// person is asked once for all of them (§5), so they go on when that hold is answered. While
+/// a held card has open failures of its own, the question stands and none is released.
+fn release_held_along(
+    tx: &Transaction<'_>,
+    lineage_id: &str,
+    now: f64,
+) -> Result<Vec<String>, StoreError> {
+    let strikes = work::open_strikes(tx, lineage_id)?;
+    let filter = read::CardFilter {
+        lineage_id: Some(lineage_id),
+        ..read::CardFilter::default()
+    };
+    let held: Vec<String> = read::list_cards(tx, filter)?
+        .into_iter()
+        .filter(|c| c.state == "held" && c.hold_kind.as_deref() == Some("strikes"))
+        .map(|c| c.id)
+        .collect();
+    if strikes
+        .iter()
+        .filter_map(|s| s.card_id.as_ref())
+        .any(|id| held.contains(id))
+    {
+        return Ok(Vec::new());
+    }
+    for id in &held {
+        release_card(tx, id, now)?;
+    }
+    Ok(held)
+}
+
+/// Whether nothing holds the lineage any more, and the cards released with it.
+fn release_others(
+    tx: &Transaction<'_>,
+    lineage_id: &str,
+    now: f64,
+) -> Result<(bool, Vec<String>), StoreError> {
+    let along = release_held_along(tx, lineage_id, now)?;
+    let remaining_held: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM cards WHERE lineage_id = ?1 AND state = 'held'",
+        [lineage_id],
+        |r| r.get(0),
+    )?;
+    Ok((remaining_held == 0 || !along.is_empty(), along))
 }
 
 fn clear_lineage_hold_preserving_strikes(
     tx: &Transaction<'_>,
     lineage_id: &str,
     now: f64,
-) -> Result<(), StoreError> {
-    let remaining_held: i64 = tx.query_row(
-        "SELECT COUNT(*) FROM cards WHERE lineage_id = ?1 AND state = 'held'",
-        [lineage_id],
-        |r| r.get(0),
-    )?;
-    if remaining_held == 0 {
+) -> Result<Vec<String>, StoreError> {
+    let (clear, along) = release_others(tx, lineage_id, now)?;
+    if clear {
         tx.execute(
             "UPDATE lineages SET held = 0, hold_reason = NULL, updated_at = ?1 WHERE id = ?2",
             (now, lineage_id),
         )?;
     }
-    Ok(())
+    Ok(along)
 }
 
 fn load_valid_premise_replan(
@@ -1439,17 +1493,13 @@ fn release_lineage_if_clear(
     tx: &Transaction<'_>,
     lineage_id: &str,
     now: f64,
-) -> Result<(), StoreError> {
-    let remaining_held: i64 = tx.query_row(
-        "SELECT COUNT(*) FROM cards WHERE lineage_id = ?1 AND state = 'held'",
-        [lineage_id],
-        |r| r.get(0),
-    )?;
-    if remaining_held == 0 {
+) -> Result<Vec<String>, StoreError> {
+    let (clear, along) = release_others(tx, lineage_id, now)?;
+    if clear {
         work::unhold_lineage(tx, lineage_id, now)?;
         work::reset_strikes(tx, lineage_id, now)?;
     }
-    Ok(())
+    Ok(along)
 }
 
 /// A card that goes on needs its goal: one undone after the goal was done (§25.6) would wait
@@ -1466,6 +1516,7 @@ fn emit_unheld(
     card: &orch_store::read::CardRow,
     action: &str,
     extra: Value,
+    along: &[String],
     now: f64,
     emit_err: &mut Option<EmitError>,
 ) -> Result<(), StoreError> {
@@ -1477,6 +1528,9 @@ fn emit_unheld(
         _ => Map::new(),
     };
     payload.insert("action".to_owned(), Value::String(action.to_owned()));
+    if !along.is_empty() {
+        payload.insert("cards".to_owned(), json!(along));
+    }
     if let Err(err) = events::emit(tx, "unheld", Level::Info, &subjects, &payload, now) {
         *emit_err = Some(err);
         return Err(StoreError::Invalid("failed to emit unheld event"));
@@ -1930,6 +1984,97 @@ mod tests {
             retry_with_hint(&mut conn, "C00014", "again", NOW + 1.0).unwrap(),
             HoldActionOutcome::Stale
         );
+    }
+
+    /// C00014 failed three times. C00015, of the same lineage and never tried, was held with
+    /// it. `own` is how many of the three failures were C00015's.
+    fn hold_sibling_along(conn: &mut Connection, own: usize) {
+        orch_store::write(conn, |tx| {
+            tx.execute(
+                "INSERT INTO cards (id, goal_id, repo_id, lineage_id, slug, kind, spec, state, \
+                 hold_reason, hold_kind, created_at, updated_at) \
+                 SELECT 'C00015', goal_id, repo_id, lineage_id, 'sibling', kind, spec, state, \
+                 hold_reason, hold_kind, created_at, updated_at FROM cards WHERE id = 'C00014'",
+                [],
+            )?;
+            tx.execute("UPDATE lineages SET strikes = 0 WHERE id = 'L1'", [])?;
+            for i in 0..3 {
+                let card = if i < own { "C00015" } else { "C00014" };
+                work::add_strike(
+                    tx,
+                    "L1",
+                    &work::Strike {
+                        card_id: Some(card),
+                        test_ids: &[],
+                        attempt_id: None,
+                        verdict_id: None,
+                        reason: Some("acceptance"),
+                    },
+                    NOW - 10.0,
+                )?;
+            }
+            events::emit(
+                tx,
+                "held",
+                Level::High,
+                &BTreeMap::from([("card".to_owned(), "C00014".to_owned())]),
+                json!({"strikes": 3, "cards": ["C00014", "C00015"]})
+                    .as_object()
+                    .unwrap(),
+                NOW - 10.0,
+            )
+            .unwrap();
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// The person is asked once for a lineage held after three failures. Whatever they
+    /// answer, the cards that only waited behind the failed one go on.
+    #[test]
+    fn an_answered_strike_hold_releases_the_cards_held_along_with_it() {
+        const TREE: &str = "2222222222222222222222222222222222222222";
+        let fixed: Release = |conn| {
+            let source = WorkspaceSource {
+                base_sha: Some("1111111111111111111111111111111111111111"),
+                start_tree: Some("4b825dc642cb6eb9a060e54bf8d69288fbee4904"),
+                ..WorkspaceSource::default()
+            };
+            record_workspace_opened_with_tree(conn, "C00014", "/tmp/ws/C00014", &source, NOW)?;
+            complete_workspace_fix_with_tree(conn, "C00014", TREE, &[], &[], NOW)
+        };
+        let replanned: Release = |conn| {
+            attach_two_card_replan(conn, &[]);
+            accept_replan(conn, "C00014", NOW)
+        };
+        let skipped: Release = |conn| skip_card(conn, "C00014", NOW);
+        for release in RELEASES.into_iter().chain([fixed, replanned, skipped]) {
+            let (_dir, mut conn) = setup_held_db();
+            hold_sibling_along(&mut conn, 0);
+            assert!(events::held_since(&conn).unwrap().contains_key("C00015"));
+            let out = release(&mut conn).unwrap();
+            assert!(matches!(out, HoldActionOutcome::Applied { .. }), "{out:?}");
+            let sibling = read::get_card(&conn, "C00015").unwrap().unwrap();
+            assert_eq!(
+                (sibling.state.as_str(), sibling.hold_kind),
+                ("waiting", None)
+            );
+            assert!(!read::get_lineage(&conn, "L1").unwrap().unwrap().held);
+            assert!(events::held_since(&conn).unwrap().is_empty());
+        }
+    }
+
+    /// Skipping one failed card says nothing about another that failed too.
+    #[test]
+    fn a_card_with_failures_of_its_own_stays_held_when_another_is_skipped() {
+        let (_dir, mut conn) = setup_held_db();
+        hold_sibling_along(&mut conn, 1);
+        skip_card(&mut conn, "C00014", NOW).unwrap();
+        let sibling = read::get_card(&conn, "C00015").unwrap().unwrap();
+        assert_eq!(sibling.state, "held");
+        let lineage = read::get_lineage(&conn, "L1").unwrap().unwrap();
+        assert!(lineage.held);
+        assert_eq!(lineage.strikes, 3);
     }
 
     #[test]
