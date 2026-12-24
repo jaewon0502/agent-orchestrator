@@ -439,7 +439,7 @@ offering에는 `model_vendor`(모델 제작사, §8.4)와 `limit_owner`(돈을 �
 | verifier_fail | 판정 FAIL, breaker 반례 재현 | 예 | 재시도. FAIL은 그 patch-id에 고정(판정자를 바꿔 다시 받지 않음) |
 | verifier_error | 판정 파싱 불가, 판정자 CLI 오류 | 아니오 | 같은 SHA로 다음 verify offering에서 재판정 |
 | quota_exhausted / billing_blocked | 한도, 크레딧 부족 | 아니오 | §4.4 대체 |
-| auth_invalid / model_unavailable | 구독 해지, 키 만료, 404 | 아니오 | 해당 offering 차단, 대체 |
+| auth_invalid / model_unavailable | 구독 해지, 키 만료, 404 | 아니오 | 해당 offering 차단, 대체. auth_invalid로 막힌 것은 관리 프로그램이 다시 시작할 때 풀고 한 번 더 써 본다 |
 | harness_drift | 예상한 이벤트 없음, 플래그 거부, 설정 불일치 | 아니오 | 해당 CLI 버전 차단, 이전 버전으로 |
 | transient / timeout_infra | 5xx, 네트워크, 도구 호출 0회 상태로 시간 초과, 실행 장소가 압박·CPU 과부하인 시간이 시도 시간의 25%를 넘은 시간 초과 | 아니오 | 백오프 후 다른 runner나 offering |
 | superseded (v2) | 지휘관이 판단으로 멈춘 시도. 멈출 때 실패 신호가 없었던 경우 | 아니오 | 다음 시도로 이어짐. 실패 횟수를 초기화하지도 않음 |
@@ -2330,6 +2330,9 @@ briefing 또는 landed ─[4] ② 목표 전체 되돌리기─▶ running
 | git 저장소(기본 브랜치 아무 이름) | "기존 저장소 · `<기본 브랜치>`" | v4처럼 정본으로 가져오되 원본 기본 브랜치의 끝을 정본 `main`으로 삼는다(§30 X2). 커밋하지 않은 변경은 빠진다고 알린다 |
 | 파일이 있는데 git이 아님 | `[1] 여기서 git init(파일 n개 포함) [2] 하위에 새 폴더 [3] 취소` | 1번은 사람이 고른 뒤에만 |
 | orch 상태·설정 루트 안이나 그 위 | 거절(v4 §18.1 1번 규칙) | - |
+| 얕은 복제(shallow clone)나 부분 복제(partial clone)한 git 저장소 | 거절. 얕은 복제에서는 git이 정본으로 가져오지 못하고, 부분 복제에서는 빠진 파일을 원격에서 내려받으려 한다 | - |
+
+**기존 저장소에서 계획할 때 읽는 커밋:** 질문과 설계안은 등록한 사람 브랜치의 끝 커밋을 보고 만든다. 엔진은 그 커밋을 정본 저장소로 읽어 오기만 하고 정본 `main`을 포함해 어떤 ref도 바꾸지 않는다. 그래서 설계안을 확정하기 전에는 사람이 커밋을 고쳐 써도 된다. 정본 `main`은 확정한 뒤 준비 단계에서 옮긴다(§25.3). 같은 저장소의 다른 목표가 준비·시작·실행 중이거나, 정본 `main`에 사람 브랜치에 없는 커밋이 있으면 정본 `main`을 보고 계획한다.
 
 **역질문 생성(엔진):** `plan` 역할의 도구 없는 R0 호출 한 번이고(§18.1 입력 칸 3번과 같은 잠금), 기존 저장소면 판정자와 같은 R0 읽기 전용 스냅숏(§7.1)을 쓴다. 출력은 `--json-schema`로 강제한다.
 
@@ -4673,7 +4676,7 @@ Rust 판의 스키마와 이전은 `orch-store`가 맡고, 이전 폴더(`migrat
   - `blueprints(goal_id → goals, version, hash, form, form_label_json, approval_mode, summary_json, contracts_json, skeleton_json, field_origins_json, quality_json, violations_json, applied_skills_json, origin, made_by_json, confirmed_at, confirmed_by, created_at, PRIMARY KEY(goal_id, version))` — `quality_json`은 설계안의 품질 필드(`playbook`, `playbook_reason`, `playbook_auto`, `arena`, `guardrails`, `layers`, `states`, `transitions`)이고, `hash`는 §27.7 규칙대로 `playbook_reason`·`playbook_auto`를 뺀 나머지로 만든다. 판은 만든 뒤 바뀌지 않으므로 그 판의 위반(`violations_json`)과 적용 스킬(`applied_skills_json`)도 그때 값으로 남기고, 확정할 때는 다시 검사한다. 예상 시간(`eta`)은 지난 시간이 든 파생 값이라 두지 않고 보일 때 `duration_stats`로 만든다
   - `package_requests(id PRIMARY KEY, goal_id → goals, card_id → cards, attempt_id → attempts, ecosystem, name, version_spec, change, reason, state, decided_by, created_at, updated_at)` — id `D…`, `change`는 `add` | `upgrade` | `remove`, `state`는 `pending` | `approved` | `rejected`, `decided_by`는 `human` | `auto_rule`
   - `feedbacks(id PRIMARY KEY, goal_id → goals, text, state, affected_cards_json, created_at, applied_at)` — id `F…`. `state`는 영수증 이벤트와 같은 `received` | `applied` | `archived`
-  - `landings(id INTEGER PRIMARY KEY AUTOINCREMENT, goal_id → goals, repo_id → repos, target, branch, remote, sha, state, undo_of_merge_id → merges, created_at, updated_at)` — 착지 한 번이 한 줄이다. 행은 지우거나 고치지 않는다. 되돌리면 되돌린 착지 행은 그대로 두고, `state`가 `reverted`로 끝나는 행을 새로 더해 `undo_of_merge_id`에 되돌린 병합을 적는다(Mock `s5_undo_goal`). 마지막 병합 하나만 되돌리면 나머지 카드는 착지한 채 남으므로, 그 되돌림을 사람 브랜치에 올린 새 행은 `state`가 `landed`로 끝나고 `undo_of_merge_id`는 똑같이 적는다. 이벤트의 `landing_seq`는 그 목표의 착지 행 가운데 이 행의 `id` 순위다
+  - `landings(id INTEGER PRIMARY KEY AUTOINCREMENT, goal_id → goals, repo_id → repos, target, branch, remote, sha, state, undo_of_merge_id → merges, created_at, updated_at)` — 착지 한 번이 한 줄이다. 행은 지우거나 고치지 않는다. 되돌리면 되돌린 착지 행은 그대로 두고, `state`가 `reverted`로 끝나는 행을 새로 더해 `undo_of_merge_id`에 되돌린 병합을 적는다(Mock `s5_undo_goal`). 마지막 병합 하나만 되돌릴 때는 착지한 브랜치가 지금 정본 `main`과 똑같은 커밋에 있을 때만 그 브랜치에도 되돌림 커밋을 올린다. 나머지 카드는 착지한 채 남으므로 이때 더하는 행은 `state`가 `landed`로 끝나고 `undo_of_merge_id`는 똑같이 적는다. 정본에 아직 착지하지 않은 다른 작업이 더 있거나 사람이 그 브랜치를 옮기거나 지웠으면, 정본에서만 되돌리고 사람 브랜치는 건드리지 않으며 행도 더하지 않는다. 이벤트의 `landing_seq`는 그 목표의 착지 행 가운데 이 행의 `id` 순위다
   - `briefings(id PRIMARY KEY, scope, goal_id → goals, period_from, period_to, payload_json, read_at, created_at)` — id `B…`. away·morning 브리핑은 `goal_id`가 `NULL`이다
   - `duration_stats(id INTEGER PRIMARY KEY AUTOINCREMENT, stage, model_key, difficulty, duration_s, recorded_at)` — `U13` 예상 시간 계산용. 모델이 돌지 않는 단계(환경 준비, 구동 증거)는 `model_key`가, 카드가 아닌 단계는 `difficulty`가 `NULL`이다
   - `personal_skills(id PRIMARY KEY, name, source_kind, path UNIQUE, sha256, confirmed_sha256, state, size_bytes, host_only_hint_json, updated_at)` — id `K…`, `U42`. `path`는 스캔한 파일이고 스캔 사이에 같은 스킬을 알아보는 열쇠다. `state`는 `confirmed` | `pending` | `changed` | `disabled`이고, 지금 `sha256`이 `confirmed_sha256`과 같을 때만 작업자에게 보낸다. 사람이 끈 스킬은 설정 `[skills] disabled`(§32.2)에 있으므로 `state`는 스캔마다 다시 정한다. `host_only_hint_json`은 "이 환경에서 못 씀" 표시(§24.4)다

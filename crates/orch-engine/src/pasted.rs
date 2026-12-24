@@ -5,11 +5,13 @@ use std::fmt::Write;
 use orch_contract::CommandSpec;
 use orch_contract::text::is_terminal_safe;
 
-/// `shlex.join`, as the reference quotes.
+/// `shlex.join`, as the reference quotes, except that a word with `=` at its start is quoted
+/// too: zsh reads it as the path of a command.
 pub(crate) fn join(argv: &[String]) -> String {
     argv.iter()
         .map(|arg| {
             if !arg.is_empty()
+                && !arg.starts_with('=')
                 && arg
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b"_@%+=:,./-".contains(&b))
@@ -28,10 +30,9 @@ pub(crate) fn join(argv: &[String]) -> String {
 /// a terminal draws as it is, so line breaks and control characters are spelled for `printf`.
 pub(crate) fn line(run: &CommandSpec, stdin: Option<&str>) -> String {
     let quoted = |text: &str| join(&[text.to_owned()]);
-    // zsh reads `=` at the start of a word, and after `=` or `:` in a value, as the path of a
-    // command: such a word is quoted although `join` leaves it bare.
-    let kept = |text: &str, open: bool| match quoted(text) {
-        bare if open && bare == text => format!("'{text}'"),
+    // zsh reads `=` after `=` or `:` in a value, too, as the path of a command.
+    let value = |text: &str| match quoted(text) {
+        bare if text.contains('=') && bare == text => format!("'{text}'"),
         done => done,
     };
     let cd = if run.cwd == "." {
@@ -45,14 +46,9 @@ pub(crate) fn line(run: &CommandSpec, stdin: Option<&str>) -> String {
     let env: String = run
         .env
         .iter()
-        .map(|v| format!("{}={} ", v.name, kept(&v.value, v.value.contains('='))))
+        .map(|v| format!("{}={} ", v.name, value(&v.value)))
         .collect();
-    let argv: Vec<_> = run
-        .argv
-        .iter()
-        .map(|arg| kept(arg, arg.starts_with('=')))
-        .collect();
-    let line = format!("{cd}{input}{env}{}", argv.join(" "));
+    let line = format!("{cd}{input}{env}{}", join(&run.argv));
     if line.chars().all(drawn) {
         return line;
     }
@@ -124,6 +120,16 @@ mod tests {
                 (shell, command.args(["-c", pasted]).output().unwrap().stdout)
             })
             .collect()
+    }
+
+    #[test]
+    fn a_word_that_zsh_reads_as_a_command_path_is_quoted() {
+        let argv: Vec<_> = ["echo", "1", "==", "a=b"].map(str::to_owned).into();
+        let shown = join(&argv);
+        assert_eq!(shown, "echo 1 '==' a=b");
+        for (shell, out) in output(&shown) {
+            assert_eq!(out, b"1 == a=b\n", "{shell}");
+        }
     }
 
     #[test]

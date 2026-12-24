@@ -624,7 +624,10 @@ pub(super) fn stop_orphan(
             if trusted_live.is_some_and(|(tpid, _)| row.pid == i64::from(tpid)) {
                 saw_trusted = true;
             }
-            seen(row.pid, pgid, started_at, &dirs, trusted_live)
+            match seen(row.pid, pgid, started_at, &dirs, trusted_live) {
+                Seen::Unknown if login_session(&table, row) => Seen::Other,
+                one => one,
+            }
         })
         .collect();
     // If a live trusted worker did not appear in the snapshot table yet is still
@@ -654,6 +657,18 @@ pub(super) fn stop_orphan(
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
+}
+
+/// Whether `row` is a login someone made, such as over ssh: another user's program forked it
+/// (root's sshd) and it still runs that program. The OS hides the directory of such a process,
+/// so without this the ssh login that starts the manager again would itself look like a worker
+/// left behind. A worker runs a program of its own, and its parent is this manager or whatever
+/// takes in orphans.
+fn login_session(table: &crate::peercheck::ProcTable, row: &crate::peercheck::ProcRow) -> bool {
+    row.ppid > 1
+        && table
+            .get(&row.ppid)
+            .is_some_and(|parent| parent.uid != row.uid && parent.comm == row.comm)
 }
 
 // The OS reports a working directory with its links resolved. Resolve the parent only,
@@ -1269,7 +1284,8 @@ mod tests {
     use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
     use super::{
-        Seen, launched_group, launched_worker, process, resolved, seen, stop_orphan, worker_groups,
+        Seen, launched_group, launched_worker, login_session, process, resolved, seen, stop_orphan,
+        worker_groups,
     };
     use crate::state::{StatePaths, epoch_now};
 
@@ -1301,6 +1317,29 @@ mod tests {
                 None
             );
         }
+    }
+
+    #[test]
+    fn only_the_process_of_a_login_is_told_from_an_unreadable_worker() {
+        // pid, ppid, pgid, tpgid, uid, tty, name, pid, arguments: a login over ssh, the shell in it, and a worker that
+        // hides its directory, first under its manager and then left to init.
+        let table = crate::peercheck::parse_ps(
+            "1 0 1 -1 0 ? systemd 1 systemd\n\
+             20 1 20 -1 0 ? sshd 20 sshd: me [priv]\n\
+             21 20 20 -1 501 ? sshd 21 sshd: me@pts/0\n\
+             22 21 22 30 501 pts/0 bash 22 -bash\n\
+             30 22 30 30 501 pts/0 orch 30 orch start\n\
+             31 30 31 -1 501 ? codex 31 codex exec\n\
+             32 1 32 -1 501 ? codex 32 codex exec\n\
+             33 20 33 -1 501 ? codex 33 codex exec\n",
+        )
+        .unwrap();
+        let logins: Vec<i64> = table
+            .values()
+            .filter(|row| row.uid == 501 && login_session(&table, row))
+            .map(|row| row.pid)
+            .collect();
+        assert_eq!(logins, [21]);
     }
 
     #[test]
