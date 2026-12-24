@@ -87,7 +87,7 @@ use crate::phase0::detect::{
     DetectInputs, build_detect_report, detect_platform, detect_terminal, valid_detect_report,
 };
 use crate::phase0::folder::{
-    FolderGuard, begin_repository, dirty_files, has_branch, inspect as inspect_folder,
+    FolderGuard, begin_repository, dirty_files, has_branch, inspect_soon as inspect_folder,
     make_repository, make_subfolder,
 };
 use crate::phase0::proof::{

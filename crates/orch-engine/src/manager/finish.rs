@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::time::Duration;
 
 use orch_contract::{
     Banner, DisplayText, FolderKind, JudgeDiversity, LandingStateKind, LandingTarget, MessageKey,
@@ -73,7 +74,7 @@ impl Start {
         let filled_up = v4::get_repo_profile(conn, &repo.id)?
             .is_some_and(|p| p.source_kind == FolderKind::Empty.as_str())
             && matches!(
-                folder::inspect(&repo.source_path, guard).kind,
+                folder::inspect_within(&repo.source_path, guard, Duration::ZERO).kind,
                 FolderKind::Empty | FolderKind::Plain
             );
         Ok(Some(Self {
