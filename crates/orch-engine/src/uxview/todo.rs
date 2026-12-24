@@ -182,8 +182,22 @@ pub(super) struct Phase0Row {
     actions: Vec<ActionSpec>,
 }
 
+fn open_screen(query: &str, label: MessageKey) -> ActionSpec {
+    ActionSpec {
+        action: None,
+        query: Some(query.to_owned()),
+        copy: None,
+        key: "enter".to_owned(),
+        label: plain(label),
+        human_only: false,
+        needs_confirm: false,
+        destructive: false,
+        params: Vec::new(),
+    }
+}
+
 /// The goals among `sessions` that wait for a person (§26.4): questions to answer, a design to
-/// confirm, or a recovery menu to choose from.
+/// confirm, a plan to start, or a recovery menu to choose from.
 pub(super) fn phase0_rows(
     conn: &Connection,
     sessions: &[Phase0Session],
@@ -204,17 +218,12 @@ pub(super) fn phase0_rows(
                 {
                     continue;
                 }
-                let open = ActionSpec {
-                    action: None,
-                    query: Some("blueprint".to_owned()),
-                    copy: None,
-                    key: "enter".to_owned(),
-                    label: plain(MessageKey::ViewBlueprint),
-                    human_only: false,
-                    needs_confirm: false,
-                    destructive: false,
-                    params: Vec::new(),
-                };
+                let open = open_screen("blueprint", MessageKey::ViewBlueprint);
+                (TodoKind::Phase0Waiting, vec![open])
+            }
+            // A plan whose countdown stopped, or that never had one, waits for its start.
+            GoalPhase::Launching if s.plan.is_some() && s.countdown_deadline.is_none() => {
+                let open = open_screen("plan", MessageKey::ViewPlan);
                 (TodoKind::Phase0Waiting, vec![open])
             }
             GoalPhase::PrepFailed => (TodoKind::PrepFailed, menu().unwrap_or_default()),
