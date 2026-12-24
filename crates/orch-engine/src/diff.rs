@@ -15,6 +15,7 @@ use std::fmt;
 use std::io::{self, Read};
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use orch_contract::{DiffFile, DiffView, DisplayText, TextOrigin};
 
@@ -28,17 +29,21 @@ pub const MAX_FILES: usize = 64;
 pub const MAX_FILE_HUNK_BYTES: usize = 16 * 1024;
 /// Maximum UTF-8 bytes kept across all [`DiffFile::hunks`] in one [`DiffView`].
 pub const MAX_TOTAL_HUNK_BYTES: usize = 128 * 1024;
+/// Time after which no further file is read for its hunks. git runs once per file, and a screen
+/// waits 2 s for the whole answer.
+pub const MAX_TIME: Duration = Duration::from_secs(1);
 /// Extra raw header slack read from `git diff` before truncating one file's stream.
 const RAW_HEADER_SLACK: usize = 16 * 1024;
 /// Maximum bytes read from `git` stderr for diagnostics.
 const MAX_STDERR_BYTES: usize = 4 * 1024;
 
-/// Size budgets applied while building a [`DiffView`].
+/// Size and time budgets applied while building a [`DiffView`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DiffLimits {
     pub max_files: usize,
     pub max_file_hunk_bytes: usize,
     pub max_total_hunk_bytes: usize,
+    pub max_time: Duration,
 }
 
 impl Default for DiffLimits {
@@ -47,6 +52,7 @@ impl Default for DiffLimits {
             max_files: MAX_FILES,
             max_file_hunk_bytes: MAX_FILE_HUNK_BYTES,
             max_total_hunk_bytes: MAX_TOTAL_HUNK_BYTES,
+            max_time: MAX_TIME,
         }
     }
 }
@@ -104,7 +110,7 @@ pub fn valid_relative_path(path: &str) -> bool {
 }
 
 /// Build a [`DiffView`] between commits `base` and `head` inside `repo`, optionally restricted
-/// to one exact repo-relative file `path`, using the default size budgets.
+/// to one exact repo-relative file `path`, using the default budgets.
 ///
 /// # Errors
 /// Returns [`DiffError`] when `path` is invalid, `base` or `head` does not resolve to a
@@ -118,7 +124,7 @@ pub fn diff_view(
     diff_view_with_limits(repo, base, head, path, DiffLimits::default())
 }
 
-/// Like [`diff_view`], with explicit size budgets.
+/// Like [`diff_view`], with explicit budgets. The first file is read however late it is.
 ///
 /// # Errors
 /// Returns [`DiffError`] when `path` is invalid, `base` or `head` does not resolve to a
@@ -130,6 +136,7 @@ pub fn diff_view_with_limits(
     path: Option<&str>,
     limits: DiffLimits,
 ) -> Result<DiffView, DiffError> {
+    let started = Instant::now();
     if let Some(filter) = path
         && !valid_relative_path(filter)
     {
@@ -199,7 +206,9 @@ pub fn diff_view_with_limits(
         let (hunks, file_truncated) =
             if stat.binary || (stat.added == 0 && stat.removed == 0 && entry.old_path.is_some()) {
                 (DisplayText::new("", TextOrigin::Worker), false)
-            } else if remaining_total == 0 {
+            } else if remaining_total == 0
+                || (!files.is_empty() && started.elapsed() >= limits.max_time)
+            {
                 view_truncated = true;
                 let mut empty = DisplayText::new("", TextOrigin::Worker);
                 empty.truncated = true;
@@ -822,6 +831,7 @@ mod tests {
                 max_files: 10,
                 max_file_hunk_bytes: 200,
                 max_total_hunk_bytes: 250,
+                ..DiffLimits::default()
             },
         )
         .unwrap();
@@ -854,6 +864,24 @@ mod tests {
         .unwrap();
         assert!(capped.truncated);
         assert_eq!(capped.files.len(), 1);
+
+        // Out of time, the list stays whole and only the hunks are left out. A single file is
+        // still read.
+        let limits = DiffLimits {
+            max_time: Duration::ZERO,
+            ..DiffLimits::default()
+        };
+        let late = |path| diff_view_with_limits(repo, &base, &head, path, limits).unwrap();
+        let all = late(None);
+        assert!(all.truncated);
+        let read = all
+            .files
+            .iter()
+            .map(|f| (!f.hunks.text.is_empty(), f.truncated));
+        assert_eq!(read.collect::<Vec<_>>(), [(true, false), (false, true)]);
+        assert_eq!((all.files[1].added, all.files[1].removed), (1, 1));
+        let one = late(Some("b.txt"));
+        assert!(!one.truncated && one.files[0].hunks.text.contains("yyy"));
     }
 
     #[test]
