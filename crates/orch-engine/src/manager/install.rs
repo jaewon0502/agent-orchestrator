@@ -18,6 +18,7 @@ use orch_contract::{
 use orch_store::read;
 use orch_store::work::{self, RepoRow};
 use orch_store::write::{IdKind, kv_set};
+use orch_store::{Connection, StoreError};
 
 use super::apply::{self, ApplyFailure};
 use super::{Error, live, runtime};
@@ -623,19 +624,88 @@ pub fn registered(
     folder: &Path,
     guard: &FolderGuard,
 ) -> Result<Option<String>> {
-    let (source, ..) = source_of(folder, guard)?;
+    let (source, kind, _) = source_of(folder, guard)?;
     let conn = orch_store::open_read_only(paths.db())?;
-    Ok(find(&conn, &source)?)
+    Ok(find(&conn, &source, kind)?.map(|r| r.id))
 }
 
+fn started_from_key(repo_id: &str) -> String {
+    format!("repo:{repo_id}:started_from")
+}
+
+/// Make the new folder `made` in the plain folder of `repo` its folder (§25.1 `subdir`). Who
+/// opens orch in the plain folder again still means this repository ([`find`]).
+///
+/// # Errors
+/// A database failure.
+pub(crate) fn move_into(
+    conn: &mut Connection,
+    repo: &RepoRow,
+    made: &str,
+    now: f64,
+) -> std::result::Result<(), StoreError> {
+    orch_store::write(conn, |tx| {
+        let set = "UPDATE repos SET source_path = ?1 WHERE id = ?2";
+        tx.execute(set, (made, &repo.id))?;
+        let from = repo.source_path.as_str().into();
+        kv_set(tx, &started_from_key(&repo.id), &from, now)
+    })
+}
+
+/// The repository whose folder is `source`, or that was made inside the plain folder `source`
+/// and is still there.
 fn find(
-    conn: &orch_store::Connection,
+    conn: &Connection,
     source: &Path,
-) -> std::result::Result<Option<String>, orch_store::StoreError> {
-    Ok(work::list_repos(conn)?
-        .into_iter()
-        .find(|r| Path::new(&r.source_path) == source)
-        .map(|r| r.id))
+    kind: FolderKind,
+) -> std::result::Result<Option<RepoRow>, StoreError> {
+    let repos = work::list_repos(conn)?;
+    if let Some(at) = repos.iter().find(|r| Path::new(&r.source_path) == source) {
+        return Ok(Some(at.clone()));
+    }
+    if kind != FolderKind::Plain {
+        return Ok(None);
+    }
+    // The last one: a folder is opened as a new project once the one made in it is gone.
+    for repo in repos.into_iter().rev() {
+        let from = read::kv_get(conn, &started_from_key(&repo.id))?;
+        let from = from.as_ref().and_then(|v| v.as_str()).map(Path::new);
+        if from == Some(source) && Path::new(&repo.source_path).is_dir() {
+            return Ok(Some(repo));
+        }
+    }
+    Ok(None)
+}
+
+/// The branch the next goal of `repo` starts from (§25.1), when its folder is a Git repository
+/// whose default branch is `seen` now. The row keeps the branch it was registered with, unless
+/// that is gone from the folder, or no goal took anything from it yet and none is being planned
+/// from it.
+///
+/// # Errors
+/// A database failure.
+pub(crate) fn follow_branch(
+    conn: &mut Connection,
+    repo: &RepoRow,
+    seen: &str,
+) -> std::result::Result<String, StoreError> {
+    let source = Path::new(&repo.source_path);
+    let kept = &repo.default_branch;
+    // A draft without a text was not started.
+    let started = "SELECT EXISTS (SELECT 1 FROM goals \
+                   WHERE repo_id = ?1 AND state = 'active' AND prompt <> '')";
+    let settled = folder::has_branch(source, kept)
+        && (folder::has_branch(Path::new(&repo.canonical_path), "main")
+            || conn.query_row(started, [&repo.id], |row| row.get(0))?);
+    if settled || kept == seen || !folder::has_branch(source, seen) {
+        return Ok(kept.clone());
+    }
+    orch_store::write(conn, |tx| {
+        let set = "UPDATE repos SET default_branch = ?1 WHERE id = ?2";
+        tx.execute(set, (seen, &repo.id))?;
+        Ok(())
+    })?;
+    Ok(seen.to_owned())
 }
 
 /// Register `folder` (§25.1) and give its repository id, the one it has when it is known.
@@ -653,8 +723,11 @@ pub fn register(
 ) -> Result<String> {
     let (source, kind, branch) = source_of(folder, guard)?;
     let (_lock, mut conn) = runtime::lock_state(paths)?;
-    if let Some(id) = find(&conn, &source)? {
-        return Ok(id);
+    if let Some(repo) = find(&conn, &source, kind)? {
+        if kind == FolderKind::Git {
+            follow_branch(&mut conn, &repo, &branch)?;
+        }
+        return Ok(repo.id);
     }
     if kind == FolderKind::Git && !folder::has_branch(&source, &branch) {
         return Err(InstallError::NoCommit);
@@ -1224,6 +1297,116 @@ mod tests {
         let canonical = Path::new(&row.canonical_path);
         assert_eq!(canonical.metadata()?.mode() & 0o777, 0o700);
         assert_eq!(rows(&p.paths), 1);
+        Ok(())
+    }
+
+    /// A folder may get its repository, or another default branch, after orch first saw it.
+    #[test]
+    fn a_known_folder_follows_its_branch_until_a_goal_took_it() -> Test {
+        let p = place()?;
+        prepare(&p.paths, &p.config).map_err(|e| format!("{e:?}"))?;
+        let repo = p.base.join("work");
+        fs::create_dir(&repo)?;
+        let branch = || -> std::result::Result<RepoRow, Box<dyn std::error::Error>> {
+            let id = register(&p.paths, &repo, &p.guard, 100.0).map_err(|e| format!("{e:?}"))?;
+            let conn = orch_store::open_read_only(p.paths.db())?;
+            Ok(work::get_repo(&conn, &id)?.ok_or("no row")?)
+        };
+        assert_eq!(branch()?.default_branch, "main", "an empty folder");
+        git(&repo, &["init", "-q", "-b", "trunk"]);
+        assert_eq!(branch()?.default_branch, "main", "trunk has no commit");
+        git(&repo, &["commit", "-q", "--allow-empty", "-m", "one"]);
+        assert_eq!(branch()?.default_branch, "trunk");
+        git(&repo, &["checkout", "-q", "-b", "side"]);
+        assert_eq!(branch()?.default_branch, "side", "no goal took trunk");
+        git(&repo, &["checkout", "-q", "trunk"]);
+        let row = branch()?;
+        assert_eq!(row.default_branch, "trunk");
+        // Now one did, and the person is on another branch.
+        git(&repo, &["push", "-q", &row.canonical_path, "trunk:main"]);
+        git(&repo, &["checkout", "-q", "side"]);
+        assert_eq!(branch()?.default_branch, "trunk");
+        git(&repo, &["branch", "-q", "-D", "trunk"]);
+        assert_eq!(branch()?.default_branch, "side", "trunk is gone");
+        assert_eq!(rows(&p.paths), 1);
+        Ok(())
+    }
+
+    /// The person does other work on another branch while a design waits for them.
+    #[test]
+    fn a_known_folder_keeps_the_branch_a_waiting_goal_is_planned_from() -> Test {
+        let p = place()?;
+        prepare(&p.paths, &p.config).map_err(|e| format!("{e:?}"))?;
+        let repo = p.base.join("work");
+        fs::create_dir(&repo)?;
+        git(&repo, &["init", "-q", "-b", "trunk"]);
+        git(&repo, &["commit", "-q", "--allow-empty", "-m", "one"]);
+        let open = || register(&p.paths, &repo, &p.guard, 100.0).map_err(|e| format!("{e:?}"));
+        let id = open()?;
+        let set = |sql: &str| -> Test {
+            let (_lock, conn) = runtime::lock_state(&p.paths)?;
+            conn.execute(sql, [&id])?;
+            Ok(())
+        };
+        let branch = || -> std::result::Result<String, Box<dyn std::error::Error>> {
+            open()?;
+            let conn = orch_store::open_read_only(p.paths.db())?;
+            Ok(work::get_repo(&conn, &id)?.ok_or("no row")?.default_branch)
+        };
+        git(&repo, &["checkout", "-q", "-b", "side"]);
+        set(
+            "INSERT INTO goals (id, repo_id, prompt, state, phase, allowed_effects, created_at, \
+             updated_at) VALUES ('G1', ?1, 'add search', 'active', 'blueprint', '[]', 1, 1)",
+        )?;
+        assert_eq!(branch()?, "trunk", "G1 was planned from it");
+        set("UPDATE goals SET prompt = '' WHERE repo_id = ?1")?;
+        assert_eq!(branch()?, "side", "a draft was not started yet");
+        git(&repo, &["checkout", "-q", "trunk"]);
+        set("UPDATE goals SET prompt = 'x', state = 'cancelled' WHERE repo_id = ?1")?;
+        assert_eq!(branch()?, "trunk", "nothing waits any more");
+        Ok(())
+    }
+
+    /// §25.1 `subdir`: the person goes back to the folder they started in, not to the new one.
+    #[test]
+    fn a_folder_whose_project_is_a_new_folder_in_it_still_opens_that_project() -> Test {
+        let p = place()?;
+        prepare(&p.paths, &p.config).map_err(|e| format!("{e:?}"))?;
+        let notes = p.base.join("notes");
+        let made = notes.join("orch-project");
+        fs::create_dir_all(&made)?;
+        fs::write(notes.join("a.txt"), "a\n")?;
+        let id = register(&p.paths, &notes, &p.guard, 100.0).map_err(|e| format!("{e:?}"))?;
+        {
+            let (_lock, mut conn) = runtime::lock_state(&p.paths)?;
+            let repo = work::get_repo(&conn, &id)?.ok_or("no row")?;
+            move_into(&mut conn, &repo, made.to_str().ok_or("no path")?, 101.0)?;
+        }
+        let known = |folder: &Path| registered(&p.paths, folder, &p.guard);
+        for folder in [&notes, &made] {
+            let found = known(folder).map_err(|e| format!("{e:?}"))?;
+            assert_eq!(found.as_deref(), Some(id.as_str()), "{folder:?}");
+            let again = register(&p.paths, folder, &p.guard, 102.0);
+            assert_eq!(again.map_err(|e| format!("{e:?}"))?, id);
+        }
+        assert_eq!(rows(&p.paths), 1);
+        // The new folder is gone: the old one can be opened as a project of its own.
+        fs::remove_dir(&made)?;
+        assert_eq!(known(&notes).map_err(|e| format!("{e:?}"))?, None);
+        let next = register(&p.paths, &notes, &p.guard, 103.0).map_err(|e| format!("{e:?}"))?;
+        assert_ne!(next, id);
+        // That one got a new folder as well: it is the one to go on with, also when there is a
+        // folder at the first place again.
+        let second = notes.join("orch-project-2");
+        fs::create_dir(&second)?;
+        {
+            let (_lock, mut conn) = runtime::lock_state(&p.paths)?;
+            let repo = work::get_repo(&conn, &next)?.ok_or("no row")?;
+            move_into(&mut conn, &repo, second.to_str().ok_or("no path")?, 104.0)?;
+        }
+        fs::create_dir(&made)?;
+        let found = known(&notes).map_err(|e| format!("{e:?}"))?;
+        assert_eq!(found, Some(next));
         Ok(())
     }
 

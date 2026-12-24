@@ -67,6 +67,7 @@ use crate::hold_actions::{
 };
 use crate::manager::apply::ApplyFailure;
 use crate::manager::finish::{self, End, Start};
+use crate::manager::install::{follow_branch, move_into};
 use crate::manager::landing::{
     LandingError, first_commit_count, preview_commit_count as preview_landing_commit_count,
 };
@@ -1686,13 +1687,13 @@ impl Board {
         if let Err(err) = start_prompt(text, attachments) {
             return map_session_error(req, err);
         }
+        let mut left_out = Vec::new();
         match (folder.kind, folder_choice) {
             (FolderKind::Plain, "git_init") => {
-                if !make_repository(
-                    Path::new(&repo.source_path),
-                    self.folder_guard.home.as_deref(),
-                ) {
-                    return Ok(refused(req));
+                let source = Path::new(&repo.source_path);
+                match make_repository(source, self.folder_guard.home.as_deref()) {
+                    Some(secrets) => left_out = secrets,
+                    None => return Ok(refused(req)),
                 }
             }
             (FolderKind::Plain, "subdir") => {
@@ -1700,24 +1701,24 @@ impl Board {
                 if has_branch(Path::new(&repo.canonical_path), "main") {
                     return Ok(refused(req));
                 }
-                let Ok(made) = make_subfolder(Path::new(&repo.source_path)) else {
+                let repos = orch_store::work::list_repos(conn).map_err(drop)?;
+                let known = |path: &Path| repos.iter().any(|r| Path::new(&r.source_path) == path);
+                let Ok(made) = make_subfolder(Path::new(&repo.source_path), known) else {
                     return Ok(refused(req));
                 };
                 let path = made.to_str().ok_or(())?;
-                orch_store::write(conn, |tx| {
-                    tx.execute(
-                        "UPDATE repos SET source_path = ?1 WHERE id = ?2",
-                        (path, &repo.id),
-                    )?;
-                    Ok(())
-                })
-                .map_err(drop)?;
+                move_into(conn, &repo, path, now).map_err(drop)?;
                 folder = inspect_folder(path, &self.folder_guard);
             }
             (FolderKind::Plain, _) => return Ok(bad_request_response(req)),
+            (FolderKind::Git, _) => {
+                if let Some(seen) = &mut folder.default_branch {
+                    *seen = follow_branch(conn, &repo, seen).map_err(drop)?;
+                }
+            }
             _ => {}
         }
-        match start_session(
+        let started = start_session(
             conn,
             &root_path,
             &StartSessionRequest {
@@ -1729,7 +1730,16 @@ impl Board {
                 has_failing_tests: false,
             },
             now,
-        ) {
+        );
+        if let Ok((session, _)) = &started
+            && !left_out.is_empty()
+        {
+            orch_store::write(conn, |tx| {
+                drive::note_left_out(tx, &session.goal_id, &left_out, now)
+            })
+            .map_err(drop)?;
+        }
+        match started {
             Ok((session, _selection)) => Ok(ActionResponse {
                 request_id: req.request_id.clone(),
                 status: ActionStatus::Done,

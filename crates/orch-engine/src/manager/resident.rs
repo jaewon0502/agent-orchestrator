@@ -589,6 +589,8 @@ impl<'a, P: Pool> Resident<'a, P> {
         orch_store::write(&mut conn, |tx| {
             super::worker_failure::retry_routes(tx, clock.now())
         })?;
+        // A screen may be there before the first step, but nobody saw the time since then.
+        crate::phase0::drive::stop_unseen_launches(&mut conn)?;
         if intact {
             recover_left(&mut conn, repo, &git, &worktrees, clock, &left)?;
         }
@@ -908,6 +910,7 @@ impl<'a, P: Pool> Resident<'a, P> {
     /// step further.
     fn plan(&mut self, go_on: bool) -> Result<bool> {
         let facts = self.humans.as_ref().map(|h| &h.facts);
+        let watched = facts.is_some_and(|f| f.lease == orch_contract::LeaseState::Held);
         let cx = planning::Context {
             git: &self.git,
             paths: &self.paths,
@@ -915,13 +918,18 @@ impl<'a, P: Pool> Resident<'a, P> {
             python: &self.python,
             guard: &self.source_guard,
             clock: self.clock,
-            watched: facts.is_some_and(|f| f.lease == orch_contract::LeaseState::Held),
+            watched,
             undoing: self.board().is_some_and(Board::undoing),
             facts,
         };
         let mut changed = self.planning.collect(&mut self.conn, &cx)?;
         if let Some(harness) = self.planning.no_login.take() {
             self.logins.doubt(&harness);
+        }
+        // Also while the queue is paused, as it is after a lost screen: the time runs on, and
+        // the goal would start as soon as someone is back.
+        if !watched {
+            changed |= crate::phase0::drive::stop_unseen_launches(&mut self.conn)?;
         }
         if go_on {
             changed |= self.planning.advance(&mut self.conn, &cx)?;
@@ -3374,6 +3382,74 @@ pub(super) mod tests {
         assert!(ends(&mut resident, Lost)?);
         resident.sync_lease_state(Held)?;
         assert!(crate::control::paused(&db)?);
+        Ok(())
+    }
+
+    /// In review mode no plan starts unseen (DESIGN.md §24.3): its countdown stops with the
+    /// screen, although the queue is paused then, and before a new manager's first step.
+    #[test]
+    fn the_countdown_of_a_launch_stops_when_its_screen_is_gone() -> Test {
+        use orch_contract::LeaseState::{Held, Lost};
+        let tmp = tempfile::tempdir()?;
+        let (paths, mut db) = startable(tmp.path())?;
+        let count_down = |db: &mut Connection, mode: &str| -> Test {
+            Ok(orch_store::write(db, |tx| {
+                orch_store::v4::set_goal_phase(tx, "G1", "launching", 90.0)?;
+                tx.execute("UPDATE goals SET approval_mode = ?1", [mode])?;
+                let row = orch_store::v4::Phase0SessionRow {
+                    goal_id: "G1".into(),
+                    questions: Vec::new(),
+                    attachments: Vec::new(),
+                    folder: serde_json::json!({"path_display": "~/notes", "kind": "empty"}),
+                    prepare: None,
+                    plan: None,
+                    pins: BTreeMap::new(),
+                    failure: None,
+                    countdown_purpose: Some("launch".into()),
+                    countdown_deadline: Some(120.0),
+                    updated_at: 90.0,
+                };
+                orch_store::v4::upsert_phase0_session(tx, &row)
+            })?)
+        };
+        let deadline = |db: &Connection| -> Test<Option<f64>> {
+            let row = orch_store::v4::get_phase0_session(db, "G1")?.ok_or("no session")?;
+            assert_eq!(row.countdown_purpose.as_deref(), Some("launch"));
+            Ok(row.countdown_deadline)
+        };
+        count_down(&mut db, "review_important")?;
+        let clock = StepClock(Cell::new(100.0));
+        let mut measure = roomy;
+        let mut resident = Resident::open(
+            &paths,
+            "R1",
+            Path::new("/usr/bin/python3"),
+            Seats::default(),
+            &mut measure,
+            &clock,
+        )?;
+        assert_eq!(deadline(&db)?, None, "nobody saw it before this manager");
+
+        resident.serve_humans(ServerOptions::new(Arc::new(|_| {
+            crate::human::server::PeerContext::new(
+                None,
+                crate::peercheck::PeerVerdict {
+                    level: crate::peercheck::PeerLevel::Operate,
+                    reasons: Vec::new(),
+                    agent: None,
+                },
+            )
+        })))?;
+        for (mode, left) in [("review_important", None), ("auto", Some(120.0))] {
+            resident.sync_lease_state(Held)?;
+            count_down(&mut db, mode)?;
+            resident.plan(false)?;
+            assert_eq!(deadline(&db)?, Some(120.0), "{mode}: a screen shows it");
+            resident.sync_lease_state(Lost)?;
+            assert!(crate::control::paused(&db)?);
+            resident.plan(false)?;
+            assert_eq!(deadline(&db)?, left, "{mode}");
+        }
         Ok(())
     }
 

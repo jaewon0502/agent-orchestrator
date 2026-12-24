@@ -3,7 +3,7 @@
 //! contract value a check relies on (roles, check commands, landing, limits, ids) is filled in
 //! here, so a draft cannot weaken one.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use orch_contract::{
@@ -20,7 +20,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::cards::{IntakeError, parse_cards};
+use crate::cards::{IntakeError, norm_glob, parse_cards};
 use crate::clean::clean_text;
 use crate::diff::valid_relative_path;
 use crate::intake::{IntakeResult, Note};
@@ -248,6 +248,8 @@ pub(super) struct Base<'a> {
     pub landing: LandingTarget,
     pub available: Vec<LandingTarget>,
     pub limits: LimitPlan,
+    /// Files of the person's folder that hold secrets and are not in its first commit.
+    pub left_out: Vec<String>,
     pub now: f64,
 }
 
@@ -365,7 +367,7 @@ fn assemble(
             })
             .collect::<Result<_, _>>()?,
     };
-    say_python(&mut summary);
+    own_sections(&mut summary, &base.left_out);
     Ok(Blueprint {
         goal_id: base.goal_id.to_owned(),
         version: base.version,
@@ -415,21 +417,36 @@ fn assemble(
     })
 }
 
+/// Longest list of left out files a design names.
+const LEFT_OUT_MAX: usize = 20;
+
+/// What the engine itself tells about every design, in words that need no language: a sentence
+/// of the manager's own would need a message key.
+///
 /// The planner is asked to say in the person's words that the result is a Python program,
-/// since the checks run nothing else. This section is there whether it did or not: that a
-/// design names Python says nothing about what it builds. A sentence of the manager's own
-/// would need a message key.
-fn say_python(design: &mut FreeDesign) {
-    let own = |text| DisplayText::new(text, TextOrigin::Engine);
-    let notice = FreeSection {
-        title: own("Python"),
-        body: own("python -m pytest"),
-    };
-    // A redraft may copy the one before.
-    design
-        .sections
-        .retain(|s| s.title.text != notice.title.text || s.body.text != notice.body.text);
-    design.sections.push(notice);
+/// since the checks run nothing else. That section is there whether it did or not: that a
+/// design names Python says nothing about what it builds. The files `git_init` left out are
+/// there as the command that lists them in the person's folder, and its answer.
+fn own_sections(design: &mut FreeDesign, left_out: &[String]) {
+    let mut own = vec![("Python", "python -m pytest".to_owned())];
+    if !left_out.is_empty() {
+        let mut files = left_out[..left_out.len().min(LEFT_OUT_MAX)].join("\n");
+        if left_out.len() > LEFT_OUT_MAX {
+            files.push_str(&format!("\n+{}", left_out.len() - LEFT_OUT_MAX));
+        }
+        own.push(("git status --ignored", crate::redact::redact(&files)));
+    }
+    for (title, body) in own {
+        let notice = FreeSection {
+            title: DisplayText::new(title, TextOrigin::Engine),
+            body: DisplayText::new(body, TextOrigin::Engine),
+        };
+        // A redraft may copy the one before.
+        design
+            .sections
+            .retain(|s| s.title.text != notice.title.text || s.body.text != notice.body.text);
+        design.sections.push(notice);
+    }
 }
 
 /// The design shown when no draft could be read: the goal's own words and one zone. A person
@@ -455,7 +472,9 @@ pub(super) fn plain_blueprint(goal: &str, base: &Base<'_>) -> Result<Blueprint, 
         "skeleton": [],
         "milestones": stages,
     });
-    blueprint(&draft.to_string(), base)
+    let mut plain = blueprint(&draft.to_string(), base)?;
+    plain.origin = TextOrigin::Engine;
+    Ok(plain)
 }
 
 // ------------------------------------------------------------------------- a person's edit
@@ -879,10 +898,8 @@ pub(super) fn cards(answer: &str) -> Result<Result<Vec<CardSpec>, Vec<IntakeErro
                 "end_to_end": c.end_to_end,
             });
             if let Some(t) = &c.tests {
-                let argv: Vec<&str> = ["python", "-m", "pytest"]
-                    .into_iter()
-                    .chain(t.paths.iter().map(String::as_str))
-                    .collect();
+                let mut argv = ["python", "-m", "pytest"].map(str::to_owned).to_vec();
+                argv.extend(pytest_args(t)?);
                 card["acceptance"] =
                     json!({"card": t.card, "paths": t.paths, "test_ids": t.test_ids});
                 card["done_criteria"] = json!([{
@@ -891,10 +908,37 @@ pub(super) fn cards(answer: &str) -> Result<Result<Vec<CardSpec>, Vec<IntakeErro
                     "expect": {"tests_min": t.test_ids.len().max(1), "failed": 0, "skipped": 0},
                 }]);
             }
-            card
+            Ok(card)
         })
-        .collect();
+        .collect::<Result<_, _>>()?;
     Ok(parse_cards(&json!({"cards": file}).to_string()))
+}
+
+/// The files and folders pytest is given for a card's test paths. Those may also be globs and
+/// the data files a test reads, and one argument pytest cannot collect stops its whole run.
+fn pytest_args(tests: &TestsDraft) -> Result<Vec<String>, Malformed> {
+    let mut args = Vec::new();
+    for path in &tests.paths {
+        let folder = protected::literal_prefix(path);
+        if protected::is_literal(path) {
+            args.extend(path.ends_with(".py").then(|| path.clone()));
+        } else if norm_glob(path) == format!("{folder}/**") {
+            args.push(folder);
+        } else {
+            let files = tests.test_ids.iter().filter_map(|id| id.split("::").next());
+            let named = files.filter(|f| protected::glob_match(f, path, true));
+            args.extend(named.map(str::to_owned));
+        }
+    }
+    let mut seen = BTreeSet::new();
+    args.retain(|a| seen.insert(a.clone()));
+    if args.is_empty() {
+        // Without an argument pytest runs every test of the repository.
+        return Err(Malformed(
+            "the test paths of a card name no Python test file",
+        ));
+    }
+    Ok(args)
 }
 
 /// Intake refusals as the screen's violations: a code, the card, and as `reason` the names and

@@ -8,8 +8,8 @@ use orch_contract::{
     ActivityLine, ActivityVerb, ArtifactForm, AttemptMode, BriefingScope, CONTRACT_VERSION,
     CardRow, CardState, CommanderState, CommanderView, Counters, DisplayText, EngineHealth,
     EngineState, GoalPhase, GoalRow, HoldBrief, HoldKind, LandingTarget, LeaseState, MessageRef,
-    Milestone, MilestoneRow, OrchestrationView, PlaybookKind, PremiseReport, RecoveryBanner,
-    RunMode, Snapshot, StopState, TextOrigin, VerifyShare,
+    Milestone, MilestoneRow, OrchestrationView, Phase0Session, PlaybookKind, PremiseReport,
+    RecoveryBanner, RunMode, Snapshot, StopState, TextOrigin, VerifyShare,
 };
 use orch_store::read::{self, AttemptRow, LineageRow, StopRow};
 use orch_store::{Connection, StoreError, notices, v4, work};
@@ -18,7 +18,9 @@ use serde_json::Value;
 
 use super::orchestration::{Routes, build_orchestration_view};
 use super::todo::{self, HoldRow, Inputs};
-use super::{EngineFacts, TodoVersions, day_start, diagnosis, shown, stage, verify_share_actual};
+use super::{
+    EngineFacts, TodoVersions, cut, day_start, diagnosis, shown, stage, verify_share_actual,
+};
 use crate::control::PAUSE_KV_KEY;
 use crate::hold_actions::workspace_refusal;
 use crate::human::wire::MAX_MESSAGE_BYTES;
@@ -290,6 +292,8 @@ pub fn snapshot(
                     if let Some(goal) = goal_rows.iter().find(|g| g.goal_id == s.goal_id) {
                         s.approval_mode = goal.approval_mode;
                     }
+                    // The planner reads the whole goal from the session itself.
+                    phase0_texts(&mut s).into_iter().for_each(cut);
                     s
                 })
                 .collect(),
@@ -1064,6 +1068,44 @@ fn collect_display_texts(snap: &mut Snapshot) -> Vec<&mut DisplayText> {
             out.push(detail);
         }
     }
+    out.extend(snap.phase0.iter_mut().flat_map(phase0_texts));
+    out
+}
+
+/// What people and the planner wrote for a goal on screens 0 to 3.
+fn phase0_texts(s: &mut Phase0Session) -> Vec<&mut DisplayText> {
+    let mut out = vec![&mut s.input_text];
+    for q in &mut s.questions {
+        out.push(&mut q.prompt);
+        out.extend(q.options.iter_mut().map(|o| &mut o.text));
+        out.extend(q.answer.as_mut().and_then(|a| a.free_text.as_mut()));
+    }
+    if let Some(bp) = &mut s.blueprint {
+        out.push(&mut bp.summary.headline);
+        for section in &mut bp.summary.sections {
+            out.extend([&mut section.title, &mut section.body]);
+        }
+        let work = &mut bp.contracts.work;
+        out.extend(work.zones.iter_mut().map(|z| &mut z.name));
+        out.extend(work.milestones.iter_mut().map(|m| &mut m.goal));
+        out.extend(&mut bp.form_label);
+        out.extend(bp.skeleton.iter_mut().map(|s| &mut s.purpose));
+        if let Some(arena) = &mut bp.arena {
+            out.extend([
+                &mut arena.question,
+                &mut arena.options.0,
+                &mut arena.options.1,
+            ]);
+            out.extend(&mut arena.criteria);
+        }
+        for asked in bp.requirements.iter_mut().flatten() {
+            out.extend(&mut asked.when);
+            out.push(&mut asked.expect);
+        }
+    }
+    out.extend(s.prepare.iter_mut().flat_map(|p| &mut p.log_tail));
+    let cards = s.plan.iter_mut().flat_map(|p| &mut p.cards);
+    out.extend(cards.map(|c| &mut c.title));
     out
 }
 
@@ -1126,6 +1168,58 @@ mod tests {
             assert_eq!(row.item_id, "resume_pause:all");
             assert_eq!(row.detail.as_ref().map(|d| d.text()), Some(detail));
         }
+    }
+
+    /// What the trimmer does not know, it can neither cut nor count. The few words inside a
+    /// message are the engine's own choice.
+    #[test]
+    fn the_trimmer_knows_every_text_of_a_goal_on_screens_0_to_3() {
+        fn left(v: &Value, at: &str, out: &mut Vec<String>) {
+            match v {
+                Value::Object(fields) => {
+                    let text = fields.get("text").and_then(Value::as_str);
+                    if fields.contains_key("origin") && text.is_some_and(|t| !t.is_empty()) {
+                        out.push(at.to_owned());
+                    }
+                    for (name, v) in fields.iter().filter(|(name, _)| *name != "text_args") {
+                        left(v, &format!("{at}.{name}"), out);
+                    }
+                }
+                Value::Array(items) => items.iter().for_each(|v| left(v, at, out)),
+                _ => {}
+            }
+        }
+        let scenario = |raw: &str| -> Phase0Session {
+            let scenario: Value = serde_json::from_str(raw).unwrap();
+            let mut items = scenario["script"].as_array().unwrap().iter();
+            let session = items.find_map(|item| {
+                let session = &item["event"]["session"];
+                (!session["blueprint"].is_null()).then(|| session.clone())
+            });
+            serde_json::from_value(session.unwrap()).unwrap()
+        };
+        let words = |text: &str| DisplayText::new(text, TextOrigin::Model);
+        let mut s = scenario(include_str!(
+            "../../../orch-mock/scenarios/s1_requirements.json"
+        ));
+        let with_arena = scenario(include_str!("../../../orch-mock/scenarios/s3_arena.json"));
+        let bp = s.blueprint.as_mut().unwrap();
+        bp.arena = with_arena.blueprint.unwrap().arena;
+        bp.form_label = Some(words("a form"));
+        bp.skeleton.push(orch_contract::SkeletonEntry {
+            path: "src/a.py".to_owned(),
+            kind: orch_contract::SkeletonKind::File,
+            purpose: words("a purpose"),
+            layer: None,
+        });
+        assert!(bp.arena.is_some() && bp.requirements.is_some());
+
+        for text in phase0_texts(&mut s) {
+            text.text.clear();
+        }
+        let mut unknown = Vec::new();
+        left(&serde_json::to_value(&s).unwrap(), "", &mut unknown);
+        assert_eq!(unknown, Vec::<String>::new());
     }
 
     #[test]

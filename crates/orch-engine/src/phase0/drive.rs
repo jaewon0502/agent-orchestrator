@@ -212,6 +212,25 @@ fn countdown_in(
     v4::upsert_phase0_session(tx, &row)
 }
 
+/// Stop the countdown of every plan that only a person at a screen may see start (§24.3): each
+/// one outside Auto. Those plans then wait for `Enter`.
+pub(crate) fn stop_unseen_launches(conn: &mut Connection) -> Result<bool, StoreError> {
+    const UNSEEN: &str = "countdown_purpose = 'launch' AND countdown_deadline IS NOT NULL \
+         AND goal_id IN (SELECT id FROM goals WHERE approval_mode IS NOT 'auto')";
+    if orch_store::user_version(conn)? < 4 {
+        return Ok(false);
+    }
+    let find = format!("SELECT EXISTS (SELECT 1 FROM phase0_sessions WHERE {UNSEEN})");
+    let any: bool = conn.query_row(&find, [], |r| r.get(0))?;
+    if !any {
+        return Ok(false);
+    }
+    orch_store::write(conn, |tx| {
+        let stop = format!("UPDATE phase0_sessions SET countdown_deadline = NULL WHERE {UNSEEN}");
+        Ok(tx.execute(&stop, [])? > 0)
+    })
+}
+
 fn revised_key(goal_id: &str) -> String {
     format!("goal:{goal_id}:design_revised")
 }
@@ -261,6 +280,27 @@ pub(crate) fn design_is_due(conn: &Connection, goal_id: &str) -> Result<bool, St
 /// is an older one or the engine's plain one (§25.2).
 pub(crate) fn design_failed(drive: &Drive) -> bool {
     drive.step == Step::Blueprint && drive.tries >= DRAFT_TRIES && drive.ask.is_none()
+}
+
+fn left_out_key(goal_id: &str) -> String {
+    format!("goal:{goal_id}:left_out")
+}
+
+/// Remember the files of the person's folder that `git_init` did not commit (§25.1). The design
+/// names them.
+pub(crate) fn note_left_out(
+    tx: &Transaction<'_>,
+    goal_id: &str,
+    files: &[String],
+    now: f64,
+) -> Result<(), StoreError> {
+    kv_set(tx, &left_out_key(goal_id), &files.into(), now)
+}
+
+pub(crate) fn left_out(conn: &Connection, goal_id: &str) -> Result<Vec<String>, StoreError> {
+    Ok(read::kv_get(conn, &left_out_key(goal_id))?
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default())
 }
 
 /// `blueprint_revise`: have the design made again with `text` (§25.2). The version on the

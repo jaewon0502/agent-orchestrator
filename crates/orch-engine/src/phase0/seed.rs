@@ -634,11 +634,11 @@ fn build_repo_profile_row(req: &SeedRequest<'_>, now: f64) -> Result<RepoProfile
 }
 
 /// Bring `branch` of the person's repository into the canonical `main`: `main` starts there, or
-/// moves on to it while it holds nothing of its own.
+/// moves on to it while it holds nothing of its own. A `main` with work of its own stays as it
+/// is, whatever the person committed since: the goal was planned from it ([`planning_commit`]).
 ///
 /// # Errors
-/// When the folder no longer passes the Screen 0 checks, the branch cannot be fetched, or the
-/// two have diverged.
+/// When the folder no longer passes the Screen 0 checks or the branch cannot be fetched.
 pub(crate) fn import_source(
     canonical: &Path,
     source: &Path,
@@ -648,32 +648,20 @@ pub(crate) fn import_source(
     fetch_source(canonical, source, branch, guard, &[])?;
     let source_sha = rev_parse_commit(canonical, "FETCH_HEAD")
         .ok_or(SeedError::GitFailed("fetched source commit missing"))?;
-    match rev_parse_commit(canonical, "refs/heads/main") {
-        None => move_main(
-            canonical,
-            None,
-            &source_sha,
-            "initialize canonical main from source failed",
-        )?,
-        Some(existing_main) if existing_main == source_sha => {}
-        Some(existing_main) => {
-            if is_ancestor(canonical, &source_sha, &existing_main)? {
-                // Canonical already includes source (e.g. retrying after an earlier Seed commit).
-            } else if is_ancestor(canonical, &existing_main, &source_sha)? {
-                move_main(
-                    canonical,
-                    Some(&existing_main),
-                    &source_sha,
-                    "fast-forward canonical main from source failed",
-                )?;
-            } else {
-                return Err(SeedError::GitFailed(
-                    "source default branch diverged from canonical main",
-                ));
-            }
+    let main = rev_parse_commit(canonical, "refs/heads/main");
+    let old = match main.as_deref() {
+        None => None,
+        Some(main) if main != source_sha && is_ancestor(canonical, main, &source_sha)? => {
+            Some(main)
         }
-    }
-    Ok(())
+        Some(_) => return Ok(()),
+    };
+    move_main(
+        canonical,
+        old,
+        &source_sha,
+        "move canonical main to the source failed",
+    )
 }
 
 /// The commit a goal is planned from: the tip of `branch` in the person's repository, or the
@@ -683,7 +671,7 @@ pub(crate) fn import_source(
 /// collects none by itself here (`gc.auto=0`), and the next planning call brings them again.
 ///
 /// # Errors
-/// As [`import_source`], but two that have diverged are no failure here.
+/// As [`import_source`].
 pub(crate) fn planning_commit(
     canonical: &Path,
     source: &Path,
@@ -1361,6 +1349,45 @@ mod tests {
         );
         let extra = format!("{}:extra.py", out2.seed_sha);
         assert!(run_git(&canonical, true, PLUMBING, &["cat-file", "-e", &extra]).is_some());
+    }
+
+    /// The last goal's work was not landed, and the person committed on their own branch. The
+    /// next goal is prepared on the commit it was planned from.
+    #[test]
+    fn a_goal_is_prepared_where_it_was_planned_when_the_person_committed_meanwhile() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = git_source(tmp.path());
+        let canonical = tmp.path().join("canonical.git");
+        let (_db_dir, mut conn) = setup_db(&source, &canonical);
+        let bp = scenario_blueprint();
+        let req = git_request(&source, &canonical, &bp);
+        let first = prepare_seed(&mut conn, &req, NOW, |_| Ok(true)).unwrap();
+
+        fs::write(source.join("theirs.txt"), "theirs\n").unwrap();
+        assert!(run_git(&source, false, WHOLE_REPO, &["add", "."]).is_some());
+        let dev = Opts {
+            limits: WHOLE_REPO,
+            read_only: false,
+            config: &["user.name=dev", "user.email=dev@local"],
+            env: &[],
+        };
+        assert!(git::run(&source, &["commit", "-q", "-m", "theirs"], dev).is_some());
+        let planned = planning_commit(&canonical, &source, "main", &OPEN_GUARD).unwrap();
+        assert_eq!(planned, first.seed_sha);
+
+        let mut grown = scenario_blueprint();
+        grown.skeleton.push(SkeletonEntry {
+            path: "extra.py".into(),
+            kind: SkeletonKind::Stub,
+            purpose: DisplayText::new("extra", TextOrigin::Model),
+            layer: None,
+        });
+        let req = git_request(&source, &canonical, &grown);
+        let second = prepare_seed(&mut conn, &req, NOW + 10.0, |_| Ok(true)).unwrap();
+        assert_eq!(
+            rev_parse_commit(&canonical, &format!("{}^", second.seed_sha)),
+            Some(planned)
+        );
     }
 
     fn retry_under_a_failing_git(case: &str) {

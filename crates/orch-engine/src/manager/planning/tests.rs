@@ -38,7 +38,10 @@ fn design(headline: &str) -> String {
                 "exit_code": 0, "stdout_contains": ["added"],
             }]},
             {"milestone": "M2", "goal": "List notes", "proofs": []},
-            {"milestone": "M3", "goal": "Everything", "proofs": []},
+            {"milestone": "M3", "goal": "Everything", "proofs": [{
+                "path": "success", "argv": ["python", "-m", "notes"], "stdin": null,
+                "exit_code": 0, "stdout_contains": [],
+            }]},
         ],
     })
     .to_string()
@@ -1857,6 +1860,7 @@ fn a_draft_becomes_a_design_and_cards_the_engine_accepts() -> Test {
         landing: LandingTarget::Branch,
         available: vec![LandingTarget::Branch],
         limits: super::limit_choice(&Connection::open_in_memory()?),
+        left_out: Vec::new(),
         now: 1.0,
     };
     let bp = draft::blueprint(&design("Notes"), &base).map_err(|e| e.0)?;
@@ -1883,6 +1887,44 @@ fn a_draft_becomes_a_design_and_cards_the_engine_accepts() -> Test {
         criterion.argv,
         ["python", "-m", "pytest", "tests/test_add_test.py"]
     );
+    Ok(())
+}
+
+/// A test card also owns the data its tests read, and may own a whole folder. Pytest stops at
+/// an argument it cannot collect, so it gets neither the data file nor the glob itself.
+#[test]
+fn pytest_is_given_test_files_and_folders_not_globs_or_data() -> Test {
+    let of = |paths: &[&str], ids: &[&str]| -> Test<(Vec<String>, Vec<String>)> {
+        let mut test = card("add-test", "test", "M1", "add-test", false);
+        test["owns_paths"] = json!(paths);
+        test["tests"]["paths"] = json!(paths);
+        test["tests"]["test_ids"] = json!(ids);
+        let specs = draft::cards(&json!({"cards": [test]}).to_string())
+            .map_err(|e| e.0)?
+            .map_err(|e| format!("{e:?}"))?;
+        let argv = specs[0].done_criteria[0].argv[3..].to_vec();
+        Ok((argv, specs[0].acceptance.clone().ok_or("no tests")?.paths))
+    };
+    let ids = ["tests/test_a.py::test_one", "tests/test_a.py::test_two"];
+    for (paths, args) in [
+        (
+            vec!["tests/test_a.py", "tests/data/a.csv"],
+            "tests/test_a.py",
+        ),
+        (
+            vec!["tests/a/**", "tests/a/test_b.py"],
+            "tests/a tests/a/test_b.py",
+        ),
+        (vec!["tests/a/"], "tests/a"),
+        // The rest of the folder belongs to other cards.
+        (vec!["tests/test_*.py"], "tests/test_a.py"),
+    ] {
+        let (argv, owned) = of(&paths, &ids)?;
+        assert_eq!(argv.join(" "), args, "{paths:?}");
+        assert_eq!(owned.len(), paths.len(), "the card still owns {paths:?}");
+    }
+    // Pytest without an argument runs the whole repository.
+    assert!(of(&["tests/data/a.csv"], &ids).is_err());
     Ok(())
 }
 
@@ -3122,6 +3164,85 @@ fn the_planner_is_asked_to_say_in_words_that_the_result_is_python() -> Test {
     run_until_settled(&room, &script);
     let asked = &script.asked()[1];
     assert!(asked.contains("the result is a Python program"), "{asked}");
+    Ok(())
+}
+
+/// The result of a goal is what was seen to work. A design that proves neither the first
+/// milestone nor the last goes back to the planner. If it stays so, the screen says it, and
+/// neither Auto nor a person can confirm it.
+#[test]
+fn a_design_without_a_success_proof_is_asked_for_again() -> Test {
+    let without = |milestone: usize| -> Test<String> {
+        let mut draft: serde_json::Value = serde_json::from_str(&design("Unproved"))?;
+        draft["milestones"][milestone]["proofs"] = json!([]);
+        Ok(draft.to_string())
+    };
+    let failing = design("Unproved").replace(r#""path":"success""#, r#""path":"error""#);
+    for (bad, named) in [
+        (without(0)?, "contracts.work.milestones[0].proofs"),
+        (without(2)?, "contracts.work.milestones[2].proofs"),
+        (failing, "contracts.work.milestones[0].proofs"),
+    ] {
+        let room = Room::new(ApprovalMode::Auto)?;
+        let script = Script::new(&[NO_QUESTIONS, &bad, &design("Notes")]);
+        run_until_settled(&room, &script);
+        let asked = script.asked();
+        let hint = format!("no_success_proof at {named}");
+        assert!(asked[2].contains(&hint), "{}", asked[2]);
+        let bp = room.goal().blueprint.ok_or("no design")?;
+        assert_eq!(
+            (bp.version, bp.summary.headline.text.as_str()),
+            (1, "Notes")
+        );
+        assert!(
+            room.goal().session.countdown_deadline.is_some(),
+            "Auto goes on"
+        );
+
+        let mut room = Room::new(ApprovalMode::Auto)?;
+        run_until_settled(&room, &Script::new(&[NO_QUESTIONS, &bad, &bad]));
+        let shown = room.goal();
+        assert_eq!(shown.session.phase, GoalPhase::Blueprint);
+        assert_eq!(shown.session.countdown_deadline, None, "Auto stops");
+        let bp = shown.blueprint.ok_or("no design")?;
+        let first = bp.violations.first().ok_or("not said")?;
+        assert_eq!(first.field_path, named);
+        let shown = BlueprintRef {
+            goal_id: bp.goal_id.clone(),
+            version: bp.version,
+            hash: bp.hash.clone(),
+        };
+        let refused = confirm_blueprint(&mut room.db, &bp.goal_id, &shown, "human", 20.0)
+            .map_err(|e| format!("{e:?}"))?;
+        assert_eq!(refused, ConfirmBlueprintOutcome::Violations(bp.violations));
+    }
+    Ok(())
+}
+
+/// The person sees which files `git_init` did not commit before they confirm anything.
+#[test]
+fn a_design_names_the_files_left_out_of_the_first_commit() -> Test {
+    let mut room = Room::new(ApprovalMode::ReviewImportant)?;
+    let id = room.goal.clone();
+    let files: Vec<String> = (0..21).map(|n| format!("keys/{n}.pem")).collect();
+    orch_store::write(&mut room.db, |tx| {
+        drive::note_left_out(tx, &id, &files, 1.0)
+    })?;
+    let script = Script::new(&[NO_QUESTIONS, &design("Notes"), &design("Notes in JSON")]);
+    run_until_settled(&room, &script);
+    drive::revise_blueprint(&mut room.db, &id, None, "Use JSON", 11.0)
+        .map_err(|e| format!("{e:?}"))?;
+    run_until_settled(&room, &script);
+    let bp = room.goal().blueprint.ok_or("no design")?;
+    assert_eq!(bp.version, 2);
+    let sections = bp.summary.sections.iter();
+    let told: Vec<_> = sections
+        .filter(|s| s.title.text == "git status --ignored")
+        .map(|s| s.body.text.lines().collect::<Vec<_>>())
+        .collect();
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert_eq!((told[0].len(), told[0][0]), (21, "keys/0.pem"));
+    assert_eq!(told[0][20], "+1", "a long list is cut and says so");
     Ok(())
 }
 

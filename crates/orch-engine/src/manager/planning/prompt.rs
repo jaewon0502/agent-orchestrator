@@ -59,11 +59,11 @@ const CARDS: &str = "
 Task: split the confirmed design into cards. One agent does one card, without seeing the others.
 - A \"test\" card writes acceptance tests and changes nothing else. A \"build\" card writes product \
 code until the tests of its test card pass, and cannot change those tests.
-- \"tests\" of a test card: \"card\" is its own slug, \"paths\" are its test files, and \"test_ids\" are the \
-pytest ids it must write, such as \"tests/test_app.py::test_adds_item\". \"tests\" of a build card \
-repeats the same card, paths and the ids it must make pass, and the build card depends on that \
-test card. Every card has \"tests\".
-- \"owns_paths\": what the card may change. For a test card its test files; for a build card \
+- \"tests\" of a test card: \"card\" is its own slug, \"paths\" are its Python test files and the data \
+files they read, and \"test_ids\" are the pytest ids it must write, such as \
+\"tests/test_app.py::test_adds_item\". \"tests\" of a build card repeats the same card, paths and \
+the ids it must make pass, and the build card depends on that test card. Every card has \"tests\".
+- \"owns_paths\": what the card may change. For a test card the same \"paths\"; for a build card \
 product files in one zone, never a test file.
 - Each test shows behavior a user can see that is missing today. The manager runs every id in \
 \"test_ids\" before the build card starts and refuses the test card if even one of them passes. \

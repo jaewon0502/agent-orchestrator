@@ -897,23 +897,73 @@ fn identity_under(repo: &Path, home: Option<&Path>, xdg: Option<OsString>) -> Co
         .unwrap_or_else(CommitIdentity::manager)
 }
 
+/// The files that hold secrets by their name and that a project's `.gitignore` usually lists,
+/// as git pathspecs. A Keynote file is a `*.key` too: to leave one out, and say so, is better
+/// than to commit the key of a server.
+const SECRET_FILES: &[&str] = &[
+    ":(glob)**/.env",
+    ":(glob)**/.env.*",
+    ":(glob)**/.envrc",
+    ":(glob)**/.git-credentials",
+    ":(glob)**/.netrc",
+    ":(glob)**/.npmrc",
+    ":(glob)**/.pypirc",
+    ":(glob)**/credentials.json",
+    ":(glob)**/*.key",
+    ":(glob)**/*.pem",
+    ":(glob)**/*.p12",
+    ":(glob)**/*.pfx",
+    ":(glob)**/id_dsa",
+    ":(glob)**/id_rsa",
+    ":(glob)**/id_ecdsa",
+    ":(glob)**/id_ed25519",
+    ":(exclude,glob)**/.env.example",
+    ":(exclude,glob)**/.env.sample",
+    ":(exclude,glob)**/.env.template",
+];
+
+/// Keep the [`SECRET_FILES`] of the new repository at `dir` out of git with its own exclude
+/// file, and give their paths. `None` when that cannot be done.
+fn leave_out_secrets(dir: &Path, opts: Opts<'_>) -> Option<Vec<String>> {
+    let mut args = vec!["ls-files", "-z", "--others", "--exclude-standard", "--"];
+    args.extend_from_slice(SECRET_FILES);
+    let found = git::run(dir, &args, opts)?;
+    let (mut rules, mut names) = (Vec::new(), Vec::new());
+    for path in found.split(|&b| b == 0).filter(|p| !p.is_empty()) {
+        // The exclude file has one rule on each line.
+        if path.iter().any(u8::is_ascii_control) {
+            return None;
+        }
+        rules.push(b'/');
+        for &b in path {
+            if b"\\*?[ ".contains(&b) {
+                rules.push(b'\\');
+            }
+            rules.push(b);
+        }
+        rules.push(b'\n');
+        names.push(String::from_utf8_lossy(path).into_owned());
+    }
+    let info = dir.join(".git/info");
+    fs::create_dir_all(&info).ok()?;
+    fs::write(info.join("exclude"), rules).ok()?;
+    Some(names)
+}
+
 /// Make the plain folder `dir` a repository whose one commit on `main` holds its files (§25.1
-/// `git_init`), but not those that the ignore file of the person at `home` lists. `false` when
-/// git failed: the folder is then as it was.
-pub(crate) fn make_repository(dir: &Path, home: Option<&Path>) -> bool {
+/// `git_init`), but neither those that the ignore file of the person at `home` lists nor the
+/// [`SECRET_FILES`], whose paths it gives. `None` when git failed: the folder is then as it was.
+pub(crate) fn make_repository(dir: &Path, home: Option<&Path>) -> Option<Vec<String>> {
     let dot_git = dir.join(".git");
     if dot_git.symlink_metadata().is_ok() {
-        return false;
+        return None;
     }
     let excludes =
         match home.map(|home| global_excludes(dir, home, std::env::var_os("XDG_CONFIG_HOME"))) {
             None => None,
             // Committing what the person keeps out of git (a `.env`) is worse than no commit.
-            Some(None) => return false,
-            Some(Some(file)) => match file.to_str() {
-                Some(file) => Some(format!("core.excludesFile={file}")),
-                None => return false,
-            },
+            Some(None) => return None,
+            Some(Some(file)) => Some(format!("core.excludesFile={}", file.to_str()?)),
         };
     let excludes: Vec<&str> = excludes.as_deref().into_iter().collect();
     let who = person_identity(dir, home).env(None);
@@ -928,21 +978,17 @@ pub(crate) fn make_repository(dir: &Path, home: Option<&Path>) -> bool {
         config,
         env: &env,
     };
-    let steps: [(&[&str], Opts<'_>); 3] = [
-        (
-            &["init", "-q", "--template=", "-b", "main"],
-            opts(git::PLUMBING, &[]),
-        ),
-        (&["add", "-A"], opts(git::WHOLE_REPO, &excludes)),
-        (
-            &["commit", "-q", "--allow-empty", "-m", "Start"],
-            opts(git::WHOLE_REPO, &[]),
-        ),
-    ];
-    let made = steps
-        .into_iter()
-        .all(|(args, opts)| git::run(dir, args, opts).is_some());
-    if !made {
+    let init = ["init", "-q", "--template=", "-b", "main"];
+    // A `.gitignore` in the folder outranks the exclude file, and may take a secret back in.
+    let unstage = ["rm", "-q", "-f", "--cached", "--ignore-unmatch", "--"];
+    let unstage = [&unstage[..], SECRET_FILES].concat();
+    let commit = ["commit", "-q", "--allow-empty", "-m", "Start"];
+    let made = git::run(dir, &init, opts(git::PLUMBING, &[]))
+        .and_then(|_| leave_out_secrets(dir, opts(git::STATUS, &excludes)))
+        .filter(|_| git::run(dir, &["add", "-A"], opts(git::WHOLE_REPO, &excludes)).is_some())
+        .filter(|_| git::run(dir, &unstage, opts(git::WHOLE_REPO, &[])).is_some())
+        .filter(|_| git::run(dir, &commit, opts(git::WHOLE_REPO, &[])).is_some());
+    if made.is_none() {
         let _ = fs::remove_dir_all(&dot_git);
     }
     made
@@ -965,18 +1011,26 @@ pub(crate) fn begin_repository(dir: &Path, branch: &str) -> bool {
     .is_some()
 }
 
-/// Make a new empty folder in the plain folder `dir` for the project (§25.1 `subdir`).
+/// Make a new empty folder in the plain folder `dir` for the project (§25.1 `subdir`), at a
+/// path that is not `known` as the folder of another project, there or gone.
 ///
 /// # Errors
 /// It cannot be made, or every name is taken.
-pub(crate) fn make_subfolder(dir: &Path) -> std::io::Result<PathBuf> {
+pub(crate) fn make_subfolder(
+    dir: &Path,
+    known: impl Fn(&Path) -> bool,
+) -> std::io::Result<PathBuf> {
     for n in 1..100 {
         let name = match n {
             1 => "orch-project".to_owned(),
             n => format!("orch-project-{n}"),
         };
-        match fs::create_dir(dir.join(&name)) {
-            Ok(()) => return Ok(dir.join(name)),
+        let path = dir.join(name);
+        if known(&path) {
+            continue;
+        }
+        match fs::create_dir(&path) {
+            Ok(()) => return Ok(path),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e),
         }
@@ -2736,7 +2790,7 @@ mod tests {
         let both = "[user]\n\temail = a@b.kr\n\tname = 김 영희\n";
         fs::write(home.join(".gitconfig"), both).unwrap();
         assert_eq!(who(), "김 영희 <a@b.kr>");
-        assert!(make_repository(&dir, Some(&home)));
+        assert!(make_repository(&dir, Some(&home)).is_some());
         let log = ["log", "-1", "--format=%an <%ae>"];
         let out = git::run(&dir, &log, screen0_opts(git::REF, &[])).unwrap();
         assert_eq!(out, "김 영희 <a@b.kr>\n".as_bytes());
@@ -2753,9 +2807,29 @@ mod tests {
         fs::create_dir(&dir).unwrap();
         fs::write(home.join(".gitconfig"), "[core\n").unwrap();
         fs::write(dir.join(".env"), "KEY=1\n").unwrap();
-        assert!(!make_repository(&dir, Some(&home)));
+        assert_eq!(make_repository(&dir, Some(&home)), None);
         assert!(!dir.join(".git").exists());
         fs::remove_file(home.join(".gitconfig")).unwrap();
-        assert!(make_repository(&dir, Some(&home)));
+        let left_out = make_repository(&dir, Some(&home));
+        assert_eq!(left_out.as_deref(), Some(&[".env".to_owned()][..]));
+    }
+
+    /// What the person is told was left out is not in the commit, whatever the folder's rules.
+    #[test]
+    fn a_secret_the_folders_own_rules_take_back_in_is_left_out_too() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        fs::write(dir.join(".gitignore"), ".env*\n!.env.production\n").unwrap();
+        for name in [".env", ".env.production", "app.py"] {
+            fs::write(dir.join(name), "KEY=1\n").unwrap();
+        }
+        let left_out = make_repository(dir, None);
+        assert_eq!(
+            left_out.as_deref(),
+            Some(&[".env.production".to_owned()][..])
+        );
+        let files = git_lookup(dir, &["ls-files"]).flatten();
+        assert_eq!(files.as_deref(), Some(".gitignore\napp.py"));
+        assert!(dir.join(".env.production").exists());
     }
 }

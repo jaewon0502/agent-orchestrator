@@ -7,8 +7,9 @@ use orch_contract::ids::{Kind, parse_canonical_id};
 use orch_contract::{
     ApprovalMode, ArenaSpec, ArtifactForm, Blueprint, BlueprintRef, Check, CommonContracts,
     ConfirmInfo, DisplayText, EstimateTier, EtaEstimate, FieldOrigin, FreeDesign, GuardrailKind,
-    GuardrailSpec, LandingTarget, LimitPreset, LimitSafety, MessageKey, MessageRef, ModelInfo,
-    PlaybookKind, Requirement, Scalar, SkeletonEntry, StateEdge, TextOrigin, Violation,
+    GuardrailSpec, LandingTarget, LimitPreset, LimitSafety, MessageKey, MessageRef, Milestone,
+    ModelInfo, PlaybookKind, ProofPath, Requirement, Scalar, SkeletonEntry, StateEdge, TextOrigin,
+    Violation,
 };
 use orch_store::v4::{self, BlueprintRow};
 use orch_store::{Connection, StoreError};
@@ -79,6 +80,14 @@ fn plain_violation(field_path: impl Into<String>, code: &str, key: MessageKey) -
     }
 }
 
+/// A violation that has no message of its own: the screen shows its code.
+fn coded_violation(field_path: String, code: &str) -> Violation {
+    let mut v = plain_violation(field_path, code, MessageKey::ViolationIntake);
+    let code = Scalar::Str(code.to_owned());
+    v.message.args.insert("code".to_owned(), code);
+    v
+}
+
 /// Validate engine-owned structural and playbook invariants for a [`Blueprint`]
 /// (DESIGN.md §25.2, §27.7, `s1_violations.json`).
 #[must_use]
@@ -91,18 +100,10 @@ pub fn validate_blueprint(bp: &Blueprint) -> Vec<Violation> {
     for (i, z) in zones.iter().enumerate() {
         let valid_id = crate::phase0::session::is_valid_zone_id(&z.zone_id);
         if !valid_id {
-            let mut args = BTreeMap::new();
-            args.insert("code".to_owned(), Scalar::Str("invalid_zone_id".to_owned()));
-            violations.push(Violation {
-                field_path: format!("contracts.work.zones[{i}].zone_id"),
-                code: "invalid_zone_id".to_owned(),
-                message: MessageRef {
-                    key: MessageKey::ViolationIntake,
-                    args,
-                    text_args: BTreeMap::new(),
-                },
-                reason: None,
-            });
+            violations.push(coded_violation(
+                format!("contracts.work.zones[{i}].zone_id"),
+                "invalid_zone_id",
+            ));
         } else if !seen_zone_ids.insert(z.zone_id.as_str()) {
             violations.push(plain_violation(
                 format!("contracts.work.zones[{i}].zone_id"),
@@ -205,7 +206,30 @@ pub fn validate_blueprint(bp: &Blueprint) -> Vec<Violation> {
         }
     }
 
-    // 6. Guardrail specs must reference registered rule IDs matching the chosen stack(s), tool, and kind.
+    // 6. The milestones the §27.8 table names are proved on their success path. Without one the
+    //    goal would finish with nothing run. The engine's own plain design, shown when no draft
+    //    could be read, has no proofs: a person changes it or goes on with it.
+    if bp.origin != TextOrigin::Engine {
+        let proved = |ids: &[String]| {
+            let mut steps = bp.contracts.verification.proofs.iter();
+            steps.any(|p| p.required && p.path == ProofPath::Success && ids.contains(&p.proof_id))
+        };
+        let needed: &[Milestone] = match bp.playbook {
+            PlaybookKind::Feature => &[Milestone::M1, Milestone::M3],
+            PlaybookKind::Prototype => &[Milestone::M1],
+            _ => &[Milestone::M3],
+        };
+        for (i, m) in bp.contracts.work.milestones.iter().enumerate() {
+            if needed.contains(&m.milestone) && !proved(&m.proofs) {
+                violations.push(coded_violation(
+                    format!("contracts.work.milestones[{i}].proofs"),
+                    "no_success_proof",
+                ));
+            }
+        }
+    }
+
+    // 7. Guardrail specs must reference registered rule IDs matching the chosen stack(s), tool, and kind.
     let selected_stacks = blueprint_stacks(bp);
     for (i, g) in bp.guardrails.iter().enumerate() {
         if !is_known_guardrail_rule(g, selected_stacks.as_ref()) {
@@ -224,7 +248,7 @@ pub fn validate_blueprint(bp: &Blueprint) -> Vec<Violation> {
         }
     }
 
-    // 7. State names must be unique, non-empty, and free of control characters; transitions must
+    // 8. State names must be unique, non-empty, and free of control characters; transitions must
     //    reference declared states.
     let mut declared_states = HashSet::new();
     for (i, s) in bp.states.iter().enumerate() {
@@ -1207,13 +1231,17 @@ mod tests {
 
     const NOW: f64 = 1_765_400_000.0;
 
+    /// The first design of a Mock scenario, taken as the engine's own: most of them name no
+    /// proof, which a planner's design must.
     fn scenario_blueprint(raw_json: &str) -> Blueprint {
         let parsed: Value = serde_json::from_str(raw_json).unwrap();
         for item in parsed["script"].as_array().unwrap() {
             if let Some(bp_val) = item["event"]["session"].get("blueprint")
                 && !bp_val.is_null()
             {
-                return serde_json::from_value(bp_val.clone()).unwrap();
+                let mut bp: Blueprint = serde_json::from_value(bp_val.clone()).unwrap();
+                bp.origin = TextOrigin::Engine;
+                return bp;
             }
         }
         panic!("scenario contained no blueprint");
@@ -1246,6 +1274,49 @@ mod tests {
         })
         .unwrap();
         (dir, conn)
+    }
+
+    /// The "must pass" column of the §27.8 table.
+    #[test]
+    fn a_planned_design_proves_the_milestones_its_playbook_names() {
+        let mut bp = scenario_blueprint(include_str!("../../../orch-mock/scenarios/s1_ml.json"));
+        bp.origin = TextOrigin::Model;
+        let mut step = bp.contracts.verification.proofs[0].clone();
+        step.path = ProofPath::Success;
+        step.required = true;
+        let unproved = |bp: &Blueprint| -> Vec<String> {
+            let found = validate_blueprint(bp).into_iter();
+            found
+                .filter(|v| v.code == "no_success_proof")
+                .map(|v| v.field_path)
+                .collect()
+        };
+        let place = |i: usize| format!("contracts.work.milestones[{i}].proofs");
+        for (playbook, needed) in [
+            (PlaybookKind::Feature, &[0, 2][..]),
+            (PlaybookKind::Prototype, &[0]),
+            (PlaybookKind::Bugfix, &[2]),
+            (PlaybookKind::Hillclimb, &[2]),
+            (PlaybookKind::Gardening, &[2]),
+        ] {
+            bp.playbook = playbook;
+            bp.contracts.verification.proofs = vec![step.clone()];
+            for m in &mut bp.contracts.work.milestones {
+                m.proofs.clear();
+            }
+            let all: Vec<String> = needed.iter().map(|&i| place(i)).collect();
+            assert_eq!(unproved(&bp), all, "{playbook:?}");
+            for &i in needed {
+                bp.contracts.work.milestones[i].proofs = vec![step.proof_id.clone()];
+            }
+            assert_eq!(unproved(&bp), Vec::<String>::new(), "{playbook:?}");
+            // An error path, or a step the goal may go on without, shows no result.
+            bp.contracts.verification.proofs[0].path = ProofPath::Error;
+            assert_eq!(unproved(&bp), all, "{playbook:?}");
+            bp.contracts.verification.proofs[0].path = ProofPath::Success;
+            bp.contracts.verification.proofs[0].required = false;
+            assert_eq!(unproved(&bp), all, "{playbook:?}");
+        }
     }
 
     #[test]

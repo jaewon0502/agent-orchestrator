@@ -240,6 +240,14 @@ fn shown(text: &str, origin: TextOrigin) -> DisplayText {
     }
 }
 
+/// Cut a text that is on its way to a screen as [`shown`] does.
+fn cut(text: &mut DisplayText) {
+    if let Some((end, _)) = text.text.char_indices().nth(TEXT_MAX) {
+        text.text.truncate(end);
+        text.truncated = true;
+    }
+}
+
 /// The local midnight that starts the day `now` falls in (`Counters.merged_today`). When the
 /// local time cannot be read, the UTC day.
 pub(crate) fn day_start(now: f64) -> f64 {

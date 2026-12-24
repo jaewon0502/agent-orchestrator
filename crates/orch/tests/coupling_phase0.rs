@@ -180,6 +180,8 @@ fn scenario_blueprint(goal_id: &str, version: i64, overlapping_zones: bool) -> B
         })
         .expect("scenario blueprint");
     bp.goal_id = goal_id.to_owned();
+    // It names no proof, as only the engine's own design may.
+    bp.origin = TextOrigin::Engine;
     bp.version = version;
     bp.created_at = NOW + 10.0;
     bp.confirmed = None;

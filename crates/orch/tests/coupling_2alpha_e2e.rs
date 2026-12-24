@@ -272,6 +272,8 @@ fn e2e_blueprint(goal_id: &str) -> Blueprint {
         })
         .expect("scenario blueprint");
     bp.goal_id = goal_id.to_owned();
+    // It names no proof, as only the engine's own design may.
+    bp.origin = TextOrigin::Engine;
     bp.version = 1;
     bp.hash = String::new();
     bp.created_at = NOW + 10.0;

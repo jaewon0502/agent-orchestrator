@@ -884,6 +884,8 @@ fn main_tree(git: &Canonical) -> Option<String> {
     git.tree_of(&main).ok()
 }
 
+/// The playbook of `goal` and the signal it was picked for (§25.1). The signal is not stored, so
+/// it is looked for again in what the pick was made from.
 fn goal_playbook(
     conn: &Connection,
     state_root: &Path,
@@ -1016,6 +1018,7 @@ fn base<'a>(
         landing,
         available,
         limits: limit_choice(conn),
+        left_out: drive::left_out(conn, &goal.session.goal_id)?,
         now,
     })
 }
@@ -1058,9 +1061,8 @@ fn take_blueprint(
     if let Some(last) = &goal.blueprint {
         keep_choices(&mut next, last);
     }
-    let violations = validate_blueprint(&next);
-    if !violations.is_empty() && !last_try {
-        let problems = violations.iter().map(hint).collect();
+    let problems: Vec<String> = validate_blueprint(&next).iter().map(hint).collect();
+    if !problems.is_empty() && !last_try {
         return note(conn, &s.goal_id, state, problems, now);
     }
     // A design that still breaks a rule is shown with it, and cannot be confirmed.
@@ -1428,18 +1430,13 @@ fn confirm_in_time(
     }
 }
 
-/// Launch when the countdown of screen 3 ran out (§25.4).
+/// Launch when the countdown of screen 3 ran out (§25.4). One that nobody sees was stopped
+/// before this ([`drive::stop_unseen_launches`]).
 fn launch_in_time(conn: &mut Connection, cx: &Context<'_>, goal: &Goal, now: f64) -> Result<bool> {
     let s = &goal.session;
     let Some(at) = s.countdown_deadline else {
         return Ok(false);
     };
-    if !goes_on(cx, s) {
-        // Nobody sees it count: it stops, and a person starts the goal.
-        drive::set_countdown(conn, &s.goal_id, "launching", Some(("launch", None)))
-            .map_err(refused)?;
-        return Ok(true);
-    }
     if at > now {
         return Ok(false);
     }
@@ -1517,6 +1514,7 @@ pub(crate) fn replace_design(
         landing: last.contracts.work.landing.target,
         available: last.contracts.work.landing.available.clone(),
         limits: last.contracts.work.limits.clone(),
+        left_out: drive::left_out(conn, goal_id)?,
         now,
     };
     let mut next = match draft::edited(toml, markdown, &base) {

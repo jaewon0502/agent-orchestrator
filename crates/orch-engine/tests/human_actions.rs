@@ -396,6 +396,8 @@ fn a_plain_folder_starts_only_after_the_chosen_step_was_done() {
     assert!(made.is_dir() && !source.join(".git").exists());
     let repo = orch_store::work::get_repo(&db.conn, "R1").unwrap().unwrap();
     assert_eq!(Path::new(&repo.source_path), made);
+    let from = orch_store::read::kv_get(&db.conn, "repo:R1:started_from").unwrap();
+    assert_eq!(from, Some(serde_json::json!(source.to_str().unwrap())));
     let snap = db.snapshot();
     assert_eq!(snap.phase0[0].folder.kind, orch_contract::FolderKind::Empty);
 }
@@ -427,6 +429,75 @@ fn a_start_without_a_target_is_for_the_repository_the_manager_serves() {
     assert_eq!(reply.status, ActionStatus::Rejected);
 }
 
+/// DESIGN.md §27.1: a text on the wire has at most 2,000 characters. Whole, the texts of a few
+/// long goals did not fit into one message, and no screen got a snapshot any more.
+#[test]
+fn long_goals_do_not_keep_the_snapshot_from_the_screens() {
+    let mut db = Db::new("done");
+    let long = "가나다라 ".repeat(4_600);
+    for n in 0..5 {
+        let r = db.act(&format!("l-{n}"), start(&format!("goal {n}\n{long}")), None);
+        assert_eq!(r.status, ActionStatus::Done, "{r:?}");
+    }
+    let snap = db.snapshot();
+    assert_eq!(snap.phase0.len(), 5);
+    for s in &snap.phase0 {
+        assert_eq!(s.input_text.text.chars().count(), 2_000);
+        assert!(s.input_text.truncated && s.input_text.text.starts_with("goal "));
+        let row = orch_store::read::get_goal(&db.conn, &s.goal_id).unwrap();
+        assert!(row.unwrap().prompt.contains(long.trim()), "kept whole");
+    }
+    assert!(snap.goals.iter().all(|g| g.title.text.len() > 5));
+}
+
+/// The person deleted the folder of an earlier project, and starts another one the same way.
+#[test]
+fn a_new_folder_never_takes_the_place_of_an_earlier_projects_folder() {
+    let mut db = Db::new("done");
+    let source = db.dir.path().join("source");
+    fs::write(source.join("notes.txt"), "keep\n").unwrap();
+    let gone = source.join("orch-project");
+    db.conn
+        .execute(
+            "INSERT INTO repos (id, source_path, canonical_path, default_branch, created_at) \
+             VALUES ('R9', ?1, '/tmp/R9.git', 'main', 9e9)",
+            [gone.to_str().unwrap()],
+        )
+        .unwrap();
+    let r = db.act("n-1", start_in("add search", "subdir"), None);
+    assert_eq!(r.status, ActionStatus::Done, "{r:?}");
+    let repo = orch_store::work::get_repo(&db.conn, "R1").unwrap().unwrap();
+    assert_eq!(
+        Path::new(&repo.source_path),
+        source.join("orch-project-2").as_path()
+    );
+    assert!(!gone.exists(), "no empty folder stays behind");
+}
+
+/// The folder was registered before it had a repository. The goal starts from the branch that
+/// the screen shows, not from a `main` that never was there.
+#[test]
+fn a_start_takes_the_branch_the_folder_has_now() {
+    let mut db = Db::new("done");
+    let source = db.dir.path().join("source");
+    git(&source, &["init", "-q", "-b", "trunk"]);
+    let who = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
+    let commit = ["commit", "-q", "--allow-empty", "-m", "x"];
+    git(&source, &[&who[..], &commit].concat());
+    let r = db.act("b-1", start("add search"), None);
+    assert_eq!(r.status, ActionStatus::Done, "{r:?}");
+    let repo = orch_store::work::get_repo(&db.conn, "R1").unwrap().unwrap();
+    assert_eq!(repo.default_branch, "trunk");
+    let folder = &db.snapshot().phase0[0].folder;
+    assert_eq!(folder.default_branch.as_deref(), Some("trunk"));
+    // The next goal is started from another branch. The first one is still planned from trunk.
+    git(&source, &["checkout", "-q", "-b", "side"]);
+    let r = db.act("b-2", start("add tags"), None);
+    assert_eq!(r.status, ActionStatus::Done, "{r:?}");
+    let repo = orch_store::work::get_repo(&db.conn, "R1").unwrap().unwrap();
+    assert_eq!(repo.default_branch, "trunk");
+}
+
 #[test]
 fn git_init_leaves_out_what_the_persons_global_excludes_file_lists() {
     // The person's own ignore rules: `core.excludesFile` in ~/.gitconfig and the default
@@ -448,6 +519,44 @@ fn git_init_leaves_out_what_the_persons_global_excludes_file_lists() {
     let r = db.act("g-1", start_in("add search", "git_init"), None);
     assert_eq!(r.status, ActionStatus::Done, "{r:?}");
     assert_eq!(git(&source, &["ls-files"]), "app.py");
+}
+
+/// Most people have no such file, and a folder that was never in git has no `.gitignore`.
+#[test]
+fn git_init_leaves_out_the_files_that_hold_secrets_by_their_name() {
+    let mut db = Db::new("done");
+    let home = db.dir.path().join("home");
+    fs::create_dir(&home).unwrap();
+    let state = db.dir.path().join("state");
+    let guard = FolderGuard::new(state.clone(), db.dir.path().join("config"), Some(home));
+    db.board = Board::new().with_folder_guard(guard).with_state_root(state);
+    let source = db.dir.path().join("source");
+    fs::create_dir_all(source.join("keys")).unwrap();
+    let secrets = [
+        ".env",
+        ".env.local",
+        ".envrc",
+        ".git-credentials",
+        ".npmrc",
+        ".pypirc",
+        "credentials.json",
+        "keys/id_dsa",
+        "keys/id_rsa",
+        "keys/my [1]*.pem",
+        "server.key",
+    ];
+    for name in secrets.into_iter().chain([".env.example", "app.py"]) {
+        fs::write(source.join(name), "API_KEY=\n").unwrap();
+    }
+    let r = db.act("s-1", start_in("add search", "git_init"), None);
+    assert_eq!(r.status, ActionStatus::Done, "{r:?}");
+    assert_eq!(git(&source, &["ls-files"]), ".env.example\napp.py");
+    // They stay where they are, and the folder counts as clean.
+    assert_eq!(git(&source, &["status", "--porcelain"]), "");
+    assert!(secrets.iter().all(|name| source.join(name).exists()));
+    let noted = format!("goal:{}:left_out", goal_of(&r));
+    let noted = orch_store::read::kv_get(&db.conn, &noted).unwrap();
+    assert_eq!(noted, Some(serde_json::json!(secrets)));
 }
 
 const CARD: &str = "C00001";
