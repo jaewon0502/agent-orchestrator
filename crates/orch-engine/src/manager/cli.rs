@@ -178,18 +178,27 @@ impl<A: Adapter> Worker for CliWorker<A> {
     fn run(&mut self, job: Work<'_>) -> WorkResult {
         let mut watch = None;
         let mut facts = Facts::default();
-        let result = match self.collect(job, &mut watch, &mut facts) {
-            Ok(turn) if turn.stopped => WorkResult::Stopped { tree: turn.tree },
-            Ok(turn) => {
-                facts.usage = None;
-                WorkResult::Collected(Box::new(turn))
-            }
-            Err(e) => failed(e, watch.as_deref()),
-        };
-        facts.timed_out =
-            matches!(result, WorkResult::Failed(_)) && watch.is_some_and(|watch| watch.timed_out());
-        result.observed(facts)
+        let ended = self.collect(job, &mut watch, &mut facts);
+        observed(ended, watch.as_deref(), facts)
     }
+}
+
+fn observed(
+    ended: Result<Collected, Failure>,
+    watch: Option<&Watch>,
+    mut facts: Facts,
+) -> WorkResult {
+    let result = match ended {
+        Ok(turn) if turn.stopped => WorkResult::Stopped { tree: turn.tree },
+        Ok(turn) => {
+            facts.usage = None;
+            WorkResult::Collected(Box::new(turn))
+        }
+        Err(e) => failed(e, watch),
+    };
+    facts.timed_out =
+        matches!(result, WorkResult::Failed(_)) && watch.is_some_and(Watch::timed_out);
+    result.observed(facts)
 }
 
 fn failed(e: Failure, watch: Option<&Watch>) -> WorkResult {
@@ -461,5 +470,47 @@ impl Files<'_> {
         facts.scope = (!scope.seen.is_empty()).then_some(scope);
         let job = &self.job;
         facts.uncollected = scope::uncollected(job.git, job.card, job.start_tree, self.workdir);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use orch_harness::{Event, EventBody, ToolUse};
+
+    /// The §5 rule for a machine under pressure reads this fact and nothing else.
+    #[test]
+    fn a_run_is_known_to_have_timed_out_when_the_limit_failed_the_task() {
+        let ran = |calls: usize, limit: Duration| {
+            let watch = Watch::new("start", limit);
+            for n in 0..calls {
+                watch.heard(&[Event::new(
+                    "claude",
+                    EventBody::ToolUse(ToolUse {
+                        id: Some(n.to_string()),
+                        name: "Bash".into(),
+                        input: serde_json::json!({"command": n}),
+                    }),
+                )]);
+            }
+            watch.during(|| Ok("start".into()), || ());
+            watch
+        };
+        let past = Duration::ZERO;
+        let hour = Duration::from_secs(3600);
+        let timeout = || Failure::Infra(WorkerFailure::Timeout);
+        for (calls, limit, ended, timed_out) in [
+            (1, past, timeout(), true),
+            // Stopped by the rule against runaway turns, just before its limit.
+            (501, past, timeout(), false),
+            (1, hour, Failure::Task, false),
+            // The login failed it, not the limit.
+            (1, past, Failure::Infra(WorkerFailure::LoginRequired), false),
+        ] {
+            let watch = ran(calls, limit);
+            let ended = watch.judge(Err(ended));
+            let (_, facts) = observed(ended, Some(&watch), Facts::default()).split();
+            assert_eq!(facts.timed_out, timed_out, "{calls} {limit:?}");
+        }
     }
 }
