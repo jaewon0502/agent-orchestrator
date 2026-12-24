@@ -1929,7 +1929,7 @@ impl<'a, P: Pool> Resident<'a, P> {
                 seen: 0,
                 pressure: Pressure::default(),
             };
-            self.places.gate.record_admit(&id, self.clock.now());
+            self.places.started(&id, self.clock.now());
             let seat = bound.ok_or(Error::Invalid("claim has no worker binding"))?;
             match self.pool.start(seat, Arc::clone(&running.claim)) {
                 Ok(()) => {

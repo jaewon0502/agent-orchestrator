@@ -176,7 +176,7 @@ impl Engine<'_> {
             }
             let peak = super::peaks::expected(self.conn, &o.harness, card.spec.kind)?;
             let alone = super::peaks::alone(peak, &o.harness, card.spec.kind);
-            if !self.may_start_worker(peak, alone)? {
+            if !self.may_start_worker(&card.id, peak, alone)? {
                 break;
             }
             match self.attempt(index, &cards, &o, effort.as_deref(), &mut bind)? {
@@ -393,7 +393,7 @@ impl Engine<'_> {
             Ok(id)
         })?;
         if let Some(places) = &mut self.places {
-            places.gate.record_admit(&id, now);
+            places.started(&id, now);
         }
         Ok(Scheduled::Issued(Box::new(Inputs {
             cards: Arc::clone(cards),

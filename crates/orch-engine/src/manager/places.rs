@@ -1,6 +1,8 @@
 //! Sampling and admission for the single local R1 place (§17.2–17.5).
 //! The resident supervisor supplies outstanding reservations on each tick.
 
+use std::collections::HashMap;
+
 use orch_store::write;
 use serde_json::json;
 
@@ -23,7 +25,8 @@ pub struct Places<'a> {
     point: Option<MacPoint>,
     state: Option<ShedState>,
     blocked: Vec<&'static str>,
-    reported: Vec<&'static str>,
+    /// What was last reported for each card that waits, since the last start.
+    reported: HashMap<String, Vec<&'static str>>,
     reservations: Vec<Reservation>,
 }
 
@@ -41,7 +44,7 @@ impl<'a> Places<'a> {
             point: None,
             state: None,
             blocked: Vec::new(),
-            reported: Vec::new(),
+            reported: HashMap::new(),
             reservations: Vec::new(),
         }
     }
@@ -128,6 +131,12 @@ impl<'a> Places<'a> {
         &self.blocked
     }
 
+    /// A worker was let in. What keeps the others waiting now is news again.
+    pub(super) fn started(&mut self, attempt: &str, now: f64) {
+        self.gate.record_admit(attempt, now);
+        self.reported.clear();
+    }
+
     /// Forget the last refusal, so that a refusal seen afterwards is a new one.
     pub(super) fn clear_blocked(&mut self) {
         self.blocked.clear();
@@ -209,16 +218,16 @@ impl<'a> Engine<'a> {
         self
     }
 
-    /// Whether a worker expected to take `peak` may start now, or `alone` when no other one
-    /// runs.
-    pub(super) fn may_start_worker(&mut self, peak: i64, alone: i64) -> Result<bool> {
+    /// Whether a worker expected to take `peak` may start on `card` now, or `alone` when no
+    /// other one runs.
+    pub(super) fn may_start_worker(&mut self, card: &str, peak: i64, alone: i64) -> Result<bool> {
         let now = self.now();
         let limits: &mut dyn Admission = match (&mut self.places, &mut self.admission) {
             (Some(p), _) => p,
             (_, Some(p)) => *p,
             _ => return Ok(true),
         };
-        let (allowed, low_disk) = limits.check(self.conn, now, peak, alone)?;
+        let (allowed, low_disk) = limits.check(self.conn, now, card, peak, alone)?;
         if low_disk {
             self.sweep_kept_worktrees(true)?;
         }
@@ -232,6 +241,7 @@ pub(super) trait Admission {
         &mut self,
         conn: &mut orch_store::Connection,
         now: f64,
+        card: &str,
         peak: i64,
         alone: i64,
     ) -> Result<(bool, bool)>;
@@ -242,6 +252,7 @@ impl Admission for Places<'_> {
         &mut self,
         conn: &mut orch_store::Connection,
         now: f64,
+        card: &str,
         peak: i64,
         alone: i64,
     ) -> Result<(bool, bool)> {
@@ -250,10 +261,12 @@ impl Admission for Places<'_> {
         let allowed = self.admit(now, &reservations, peak);
         self.reservations = reservations;
         if allowed {
-            self.reported.clear();
+            self.reported.remove(card);
             return Ok((true, false));
         }
-        if self.blocked != self.reported {
+        // Each waiting card has reasons of its own, as each asks for its own peak. Cards
+        // that wait for the same are told of once.
+        if !self.reported.values().any(|told| *told == self.blocked) {
             let reasons = self.blocked.iter().take(5).collect::<Vec<_>>();
             write(conn, |tx| {
                 event(
@@ -265,8 +278,57 @@ impl Admission for Places<'_> {
                     now,
                 )
             })?;
-            self.reported.clone_from(&self.blocked);
         }
+        self.reported.insert(card.into(), self.blocked.clone());
         Ok((false, self.blocked.contains(&LOW_DISK)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::manager::resident::tests::{Test, registered};
+
+    #[test]
+    fn cards_refused_for_different_reasons_are_reported_once_each_until_a_start() -> Test {
+        let tmp = tempfile::tempdir()?;
+        let mut db = orch_store::open(registered(tmp.path())?.db())?;
+        let (small, large) = (1 << 30, 3 << 30);
+        // A busy CPU refuses both cards, and only the large one lacks memory too.
+        let mut measure = || {
+            Some(MacPoint {
+                ts: 1.0,
+                h: Mode::Max.reserve() + (2 << 30),
+                pressure: "normal".into(),
+                disk_free: Some(120 << 30),
+                load1: Some(16.0),
+                ncpu: Some(8),
+                ..MacPoint::default()
+            })
+        };
+        let mut places = Places::new(&mut measure, Mode::Max);
+        let running = Reservation {
+            attempt_id: "A00001".into(),
+            expected_peak: 0,
+            current: 0,
+            memory_max: None,
+        };
+        places.sample(1.0, &[running]);
+        let mut round = |places: &mut Places<'_>| -> Test<i64> {
+            for (card, peak) in [("C00002", large), ("C00003", small), ("C00004", small)] {
+                let (allowed, _) = places.check(&mut db, 1.0, card, peak, peak)?;
+                assert!(!allowed);
+            }
+            let count = "SELECT count(*) FROM events WHERE kind = 'admission_blocked'";
+            Ok(db.query_row(count, [], |r| r.get(0))?)
+        };
+        for _ in 0..3 {
+            assert_eq!(round(&mut places)?, 2);
+        }
+        assert_eq!(places.blocked_reasons(), ["CPU busy"]);
+        places.started("A00002", 1.0);
+        places.gate.record_ended("A00002");
+        assert_eq!(round(&mut places)?, 4);
+        Ok(())
     }
 }
