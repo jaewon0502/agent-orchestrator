@@ -439,7 +439,7 @@ offering에는 `model_vendor`(모델 제작사, §8.4)와 `limit_owner`(돈을 �
 | verifier_fail | 판정 FAIL, breaker 반례 재현 | 예 | 재시도. FAIL은 그 patch-id에 고정(판정자를 바꿔 다시 받지 않음) |
 | verifier_error | 판정 파싱 불가, 판정자 CLI 오류 | 아니오 | 같은 SHA로 다음 verify offering에서 재판정 |
 | quota_exhausted / billing_blocked | 한도, 크레딧 부족 | 아니오 | §4.4 대체 |
-| auth_invalid / model_unavailable | 구독 해지, 키 만료, 404 | 아니오 | 해당 offering 차단, 대체 |
+| auth_invalid / model_unavailable | 구독 해지, 키 만료, 404 | 아니오 | 해당 offering 차단, 대체. auth_invalid로 막힌 것은 관리 프로그램이 다시 시작할 때 풀고 한 번 더 써 본다 |
 | harness_drift | 예상한 이벤트 없음, 플래그 거부, 설정 불일치 | 아니오 | 해당 CLI 버전 차단, 이전 버전으로 |
 | transient / timeout_infra | 5xx, 네트워크, 도구 호출 0회 상태로 시간 초과, 실행 장소가 압박·CPU 과부하인 시간이 시도 시간의 25%를 넘은 시간 초과 | 아니오 | 백오프 후 다른 runner나 offering |
 | superseded (v2) | 지휘관이 판단으로 멈춘 시도. 멈출 때 실패 신호가 없었던 경우 | 아니오 | 다음 시도로 이어짐. 실패 횟수를 초기화하지도 않음 |
