@@ -77,8 +77,10 @@ struct Goal {
     total: i64,
     playbook: &'static str,
     flags: Vec<facts::Badge>,
-    /// How far the milestone it works on is.
+    /// What the engine does for the goal itself, else how far the milestone it works on is.
     step: Option<String>,
+    /// How long the rest of it takes.
+    left: Option<String>,
 }
 
 #[derive(Default, Clone, Debug)]

@@ -391,6 +391,7 @@ fn subject(s: &Phase0Session) -> Phase0Session {
 fn content(s: &Phase0Session) -> Phase0Session {
     Phase0Session {
         prepare: None,
+        running: None,
         countdown_deadline: s.countdown_deadline.map(|_| 0.0),
         ..s.clone()
     }

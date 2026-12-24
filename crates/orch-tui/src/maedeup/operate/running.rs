@@ -16,16 +16,16 @@ use super::{
 use crate::{
     link::{Diagnosis, FeedbackState},
     maedeup::{
-        mapping::{ecosystem_label, model_name, notice, plain, skipped, stall, word},
+        mapping::{ecosystem_label, left, model_name, notice, plain, skipped, stall, word},
         theme::*,
     },
 };
 use orch_contract::{
     ActionKind, ActionResult, ActionSpec, ActivityVerb, ApprovalMode, AttemptMode, CardRow,
-    CardState, CauseAsk, CauseAskState, ChoiceOption, DisplayText, EngineState, Expect,
+    CardSize, CardState, CauseAsk, CauseAskState, ChoiceOption, DisplayText, EngineState, Expect,
     FailureDiagnosis, HoldBrief, HoldKind, LeaseState, Locale, MessageKey, MessageRef, Milestone,
     Outcome, PlainMessageRef, PremiseReport, PromoteStep, ProofBundle, ProofFailedRef, RouteOption,
-    RunMode, Scalar, Snapshot, TextOrigin, TodoItem, TodoKind, Urgency, ids::Kind,
+    RunMode, Scalar, SizeRaise, Snapshot, TextOrigin, TodoItem, TodoKind, Urgency, ids::Kind,
 };
 use ratatui::{crossterm::event::KeyCode, style::Color, text::Line};
 use serde_json::{Value, json};
@@ -1029,6 +1029,12 @@ fn draw_list(v: &View, out: &mut Lines) -> Focus {
             if m.held > 0 { GOLD } else { TEXT },
         )));
     }
+    let stage = v.goal.stage.as_ref().map(|stage| notice(l, stage));
+    let left = v.goal.eta.as_ref().and_then(|eta| left(l, eta));
+    let now: Vec<String> = stage.into_iter().chain(left).collect();
+    if !now.is_empty() {
+        out.push(Line::from(span(now.join(" · "), CODEX)));
+    }
     // The engine already went on by itself (§26.6): this only says so.
     if let Some(banner) = s
         .recovery
@@ -1199,6 +1205,9 @@ fn cards(v: &View, out: &mut Lines) -> Focus {
         } else if card.state == CardState::Running {
             text.push_str(&format!(" · {}", T::NotGiven.text(l)));
         }
+        if let Some(left) = card.eta.as_ref().and_then(|eta| left(l, eta)) {
+            text.push_str(&format!(" · {left}"));
+        }
         let asks = rows(s, &v.goal.goal_id).filter(|row| concerns(row, card));
         let (next, color) = asks.fold((T::NoAsk, TEXT), |next, row| {
             if decidable(s, row) {
@@ -1221,6 +1230,9 @@ fn cards(v: &View, out: &mut Lines) -> Focus {
         {
             block(l, reason, out);
         }
+        if let Some(raise) = &card.size_raised {
+            out.push(Line::from(span(format!("    {}", raised(l, raise)), TEXT)));
+        }
         if picked {
             let enter = format!("    Enter  {}", T::CardPeek.text(l));
             out.push(Line::from(span(enter, TEXT)));
@@ -1228,6 +1240,22 @@ fn cards(v: &View, out: &mut Lines) -> Focus {
         }
     }
     focus
+}
+
+/// Why a card is checked and judged as a larger one than it was planned (§8.3).
+fn raised(l: Locale, raise: &SizeRaise) -> String {
+    let [from, to] = [raise.from, raise.to].map(|size| match size {
+        CardSize::Trivial => T::SizeTrivial.text(l),
+        CardSize::Small => T::SizeSmall.text(l),
+        CardSize::Standard => T::SizeStandard.text(l),
+        CardSize::Large => T::SizeLarge.text(l),
+        _ => size.as_str(),
+    });
+    let mut text = T::SizeRaised.fill(l, &[("from", from), ("to", to)]);
+    for why in &raise.reasons {
+        text.push_str(&format!(" · {}", notice(l, why)));
+    }
+    text
 }
 
 fn concerns(row: &TodoItem, card: &CardRow) -> bool {

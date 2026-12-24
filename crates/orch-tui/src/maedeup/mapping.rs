@@ -7,9 +7,10 @@ use super::{
 };
 use crate::i18n::{self, Part, ScreenText as T};
 use orch_contract::{
-    ActivityVerb, CardKind, CardRow, CardState, Ecosystem, EngineState, GoalPhase, GoalRow, Level,
-    LimitRow, Locale, MessageKey, MessageRef, MetricScoring, ModelInfo, PackageChange,
-    PlaybookKind, QuotaKnowledge, RouteSkip, Snapshot, TextOrigin, TodoItem, TodoKind, ids::Kind,
+    ActivityVerb, CardKind, CardRow, CardState, Ecosystem, EngineState, EtaEstimate, GoalPhase,
+    GoalRow, Level, LimitRow, Locale, MessageKey, MessageRef, MetricScoring, ModelInfo,
+    PackageChange, PlaybookKind, QuotaKnowledge, RouteSkip, Snapshot, TextOrigin, TodoItem,
+    TodoKind, ids::Kind,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -620,6 +621,12 @@ fn job(l: Locale, card: &CardRow) -> Option<Job> {
         (Running, Some(line)) if line.verb == ActivityVerb::Idle => Some(line.idle_s),
         _ => card.elapsed_s,
     };
+    let time = seconds.map(|s| T::TimeSeconds.fill(l, &[("s", &s.to_string())]));
+    let left = card.eta.as_ref().and_then(|eta| left(l, eta));
+    let detail: Vec<String> = [Some(action.into()), time, left]
+        .into_iter()
+        .flatten()
+        .collect();
     Some(Job {
         id: plain(&card.card_id),
         memory_key,
@@ -628,13 +635,7 @@ fn job(l: Locale, card: &CardRow) -> Option<Job> {
         stage,
         issue: matches!(card.state, Held | WaitingEnv | Stopped)
             || (card.state == Running && verb == Some(ActivityVerb::WaitingLimit)),
-        detail: seconds.map_or_else(
-            || action.into(),
-            |s| {
-                let time = T::TimeSeconds.fill(l, &[("s", &s.to_string())]);
-                format!("{action} · {time}")
-            },
-        ),
+        detail: detail.join(" · "),
         object: object.map(|o| plain(&o.text)),
         model: card.model.as_ref().and_then(model_name),
     })
@@ -842,7 +843,8 @@ pub(super) fn project(snapshot: &Snapshot) -> Board {
                 total: g.cards_total,
                 playbook: playbook(snapshot.modes.locale, g.playbook),
                 flags: goal_flags(g, snapshot),
-                step: milestone(g),
+                step: (g.stage.as_ref().map(|stage| notice(l, stage))).or_else(|| milestone(g)),
+                left: g.eta.as_ref().and_then(|eta| left(l, eta)),
             })
             .collect(),
         decisions: todos
@@ -946,6 +948,27 @@ pub(super) fn duration(l: Locale, seconds: f64) -> String {
     };
     let [d, h, m] = [d, h, m].map(|n| n.to_string());
     text.fill(l, &[("d", &d), ("h", &h), ("m", &m)])
+}
+
+/// A range of minutes. `None` before there is a record on this computer.
+pub(super) fn minutes(eta: &EtaEstimate) -> Option<String> {
+    let minutes = |s: u64| s.div_ceil(60).max(1);
+    Some(match (eta.min_s, eta.max_s) {
+        (Some(min), Some(max)) if minutes(min) < minutes(max) => {
+            format!("{}~{}", minutes(min), minutes(max))
+        }
+        (Some(s), _) | (_, Some(s)) => format!("~{}", minutes(s)),
+        (None, None) => return None,
+    })
+}
+
+/// How long the rest of some work takes, and why it takes longer than that. `None` where the
+/// engine says neither: then nothing is claimed.
+pub(super) fn left(l: Locale, eta: &EtaEstimate) -> Option<String> {
+    let time = minutes(eta).map(|m| T::TimeLeft.fill(l, &[("m", &m)]));
+    let late = eta.overrun_reason.as_ref().map(|why| notice(l, why));
+    let parts: Vec<String> = time.into_iter().chain(late).collect();
+    (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
 /// A missing value is named as missing. An old observation keeps its age beside it.

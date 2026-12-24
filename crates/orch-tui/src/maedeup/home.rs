@@ -361,7 +361,13 @@ fn goal(l: Locale, b: &mut Buffer, r: Rect, goal: &Goal) {
         let both = T::HomeProgress.fill(l, &values);
         count = state.map_or(both.clone(), |state| format!("{state} · {both}"));
     }
-    let n = Line::from(count.as_str()).width() as u16;
+    let width = |text: &str| Line::from(text).width();
+    if let Some(left) = &goal.left
+        && width(&count) + width(left) + 24 <= usize::from(r.width)
+    {
+        count = format!("{count} · {left}");
+    }
+    let n = width(&count) as u16;
     // What kind of work it is, and what holds for this goal alone, come before the progress bar.
     // They leave the title its first words, and one that does not fit is left out whole. A narrow
     // column belongs to the title: without it nobody can tell the goals apart.
