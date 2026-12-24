@@ -246,7 +246,7 @@ mod tests {
             goal_prompt: "Build",
             full_test: Some(&criterion("full")),
             handoff: None,
-            e2e_after_build: false,
+            test_after_build: false,
             attempt_id: "A1",
             offering: &Offering {
                 id: "fake".into(),

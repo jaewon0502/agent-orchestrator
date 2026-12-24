@@ -63,6 +63,11 @@ fn proved(
     Ok(stands.then_some((bundle.bundle_id, bundle.sha, bundle.created_at)))
 }
 
+/// Whether the latest proofs of M1 passed and still say what main holds.
+pub(crate) fn stands(conn: &Connection, goal_id: &str) -> std::result::Result<bool, StoreError> {
+    Ok(proved(conn, goal_id)?.is_some())
+}
+
 /// The preview of a goal, while the folder is there and the proofs it was made from stand.
 pub(crate) fn published(
     conn: &Connection,
@@ -585,7 +590,7 @@ mod tests {
     use std::ffi::OsStr;
     use std::time::{Duration, Instant};
 
-    use orch_contract::{ActionSpec, Blueprint, TodoItem, TodoKind, Urgency};
+    use orch_contract::{ActionSpec, Blueprint, Snapshot, TodoItem, TodoKind, Urgency};
     use serde_json::Value;
 
     use super::*;
@@ -767,10 +772,25 @@ mod tests {
             fs::read_to_string(self.paths.root.join("previews").join(path)).ok()
         }
 
-        fn rows(&self) -> Test<Vec<TodoItem>> {
+        fn snapshot(&self) -> Test<Snapshot> {
             let facts = EngineFacts::new("run", 1.0);
-            let snap = crate::uxview::snapshot(&self.db, &facts, 40.0, &mut TodoVersions::new())?;
-            Ok(snap
+            let mut versions = TodoVersions::new();
+            Ok(crate::uxview::snapshot(
+                &self.db,
+                &facts,
+                40.0,
+                &mut versions,
+            )?)
+        }
+
+        /// Whether the goal page says that the preview is ready.
+        fn ready(&self) -> Test<bool> {
+            Ok(self.snapshot()?.goals[0].preview_ready)
+        }
+
+        fn rows(&self) -> Test<Vec<TodoItem>> {
+            Ok(self
+                .snapshot()?
                 .todo
                 .fyi
                 .into_iter()
@@ -1003,6 +1023,7 @@ mod tests {
     fn an_undone_card_takes_the_row_with_it() -> Test {
         let room = Room::proved(vec![shows()])?;
         assert_eq!(room.rows()?.len(), 1);
+        assert!(room.ready()?);
 
         room.db.execute(
             "UPDATE cards SET state = 'held', hold_kind = 'human_undo' WHERE id = 'C00001'",
@@ -1010,6 +1031,21 @@ mod tests {
         )?;
 
         assert_eq!(room.rows()?, Vec::new());
+        assert!(!room.ready()?, "main no longer has what was proved");
+        Ok(())
+    }
+
+    /// A card that was undone and merged again is not proved by the proofs from before.
+    #[test]
+    fn a_first_milestone_merged_again_is_not_ready_until_it_is_proved_again() -> Test {
+        let mut room = Room::proved(vec![shows()])?;
+
+        room.db
+            .execute("UPDATE merges SET merged_at = 20 WHERE id = 'M1'", [])?;
+        assert!(!room.ready()?);
+
+        room.merged_again("again\n")?;
+        assert!(room.ready()?);
         Ok(())
     }
 
