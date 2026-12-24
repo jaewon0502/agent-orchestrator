@@ -80,7 +80,7 @@ fn grade<T: PartialOrd>(choice: T, current: T) -> &'static str {
     }
 }
 
-fn message(key: MessageKey, args: &[(&str, Scalar)]) -> MessageRef {
+pub(super) fn message(key: MessageKey, args: &[(&str, Scalar)]) -> MessageRef {
     MessageRef {
         key,
         args: args

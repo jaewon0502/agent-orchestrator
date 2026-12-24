@@ -11,7 +11,7 @@ use super::end_mark::{EndMark, SNAPSHOT_FAILED, Source};
 use super::engine::{Engine, Result, event};
 use super::ports::WorkerFailure;
 use crate::events::Level;
-use crate::hold_actions::DRIFT_REASON;
+use crate::hold_actions::{DRIFT_REASON, LOGIN_REASON};
 use crate::model::Card;
 use crate::router::Offering;
 
@@ -83,7 +83,7 @@ impl WorkerFailure {
             ),
             Self::Killed => (Outcome::Transient, "worker was killed from outside"),
             Self::NotStarted => (Outcome::Transient, "the CLI could not be started"),
-            Self::LoginRequired => (Outcome::AuthInvalid, "worker login required"),
+            Self::LoginRequired => (Outcome::AuthInvalid, LOGIN_REASON),
             Self::ModelUnavailable => (Outcome::ModelUnavailable, "requested model unavailable"),
             Self::BillingBlocked => (Outcome::BillingBlocked, "subscription billing blocked"),
             Self::Drift => (Outcome::HarnessDrift, DRIFT_REASON),

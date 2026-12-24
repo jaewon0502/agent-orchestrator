@@ -43,9 +43,8 @@ use orch_contract::{
     ApprovalMode, AttachmentIn, Banner, BlueprintRef, Briefing, CliDetect, ConfirmState,
     DetectReport, DisplayText, DockerDetect, DoctorReport, FolderInfo, FolderKind, JudgeDiversity,
     LandingStateKind, LandingTarget, LeaseState, Locale, MessageKey, MessageRef, Milestone,
-    OrchestrationView, PersonalSkill, PlanPreview, PlaybookKind, RoleRouteView, RouteOption,
-    RunMode, Scalar, SettingChange, SettingsView, TargetRef, TextOrigin, TodoKind, UxEvent,
-    UxEventBody, Violation,
+    PersonalSkill, PlanPreview, PlaybookKind, RoleRouteView, RouteOption, RunMode, Scalar,
+    SettingChange, SettingsView, TargetRef, TextOrigin, TodoKind, UxEvent, UxEventBody, Violation,
 };
 use orch_store::Connection;
 use serde_json::{Map, Value};
@@ -108,7 +107,6 @@ use crate::uxview::briefing::{
 };
 use crate::uxview::diagnosis::{load_diagnosis, route_option};
 use crate::uxview::doctor::load_last_report as load_doctor_report;
-use crate::uxview::orchestration::build_orchestration_view;
 use crate::uxview::peek::PeekStore;
 use crate::uxview::settings::{
     SettingsInputs, op_label as setting_op_label, promote_pending, refusal as setting_refusal,
@@ -253,9 +251,6 @@ pub struct Board {
     /// [`Self::feed`]. `None` before first publish. Lock after `Board::feed` whenever both
     /// are taken.
     skills: Mutex<Option<Vec<PersonalSkill>>>,
-    /// Latest orchestration status view derived from the store and applied control routes,
-    /// refreshed with [`Self::feed`]. Lock after `Board::feed` whenever both are taken.
-    orchestration: Mutex<Option<OrchestrationView>>,
     /// Cached onboarding detection report served by `ux_query("detect")` and updated by
     /// `cli_recheck`. Lock after `Board::feed` whenever both are taken.
     detect: Mutex<Option<DetectReport>>,
@@ -455,7 +450,7 @@ impl Control {
 
     /// `facts` with the settings and judge diversity of the last applied bundle (§32.2), or
     /// before any the language of the default `auto`, the plan the folder holds now, and the
-    /// matching `SettingsView`. Changes not applied yet show only in the plan. A plan shown
+    /// matching `SettingsView`, and the applied routes. Changes not applied yet show only in the plan. A plan shown
     /// already keeps the time it was first shown; one that cannot be read, or changes nothing,
     /// is no row.
     ///
@@ -467,7 +462,7 @@ impl Control {
         written: Option<&Written>,
         facts: &EngineFacts,
         now: f64,
-    ) -> (EngineFacts, SettingsView, Vec<RoleRouteView>) {
+    ) -> (EngineFacts, SettingsView) {
         // Looked at before it is read, so that a change made meanwhile shows next time.
         let folder = Folder::of(&self.dir);
         let (live, mut read) = self.with_applied(conn, written, |config| {
@@ -494,7 +489,8 @@ impl Control {
         read.note_plan(plan.as_ref(), now);
         shown.clone_from(&read.pending_apply);
         let view = live.view();
-        (read, view, live.roles)
+        read.roles = live.roles;
+        (read, view)
     }
 }
 
@@ -700,7 +696,6 @@ impl Default for Board {
             briefings: Mutex::default(),
             doctor: Mutex::default(),
             skills: Mutex::default(),
-            orchestration: Mutex::default(),
             detect: Mutex::default(),
             cli_probe: None,
             undo_check: None,
@@ -897,14 +892,11 @@ impl Board {
         let written = Written::of(conn);
         let read;
         let mut view = None;
-        let mut live_roles = Vec::new();
         let facts = match &self.control {
             Some(control) => {
-                let (next_facts, next_view, roles) =
-                    control.read(conn, written.as_ref(), facts, now);
+                let (next_facts, next_view) = control.read(conn, written.as_ref(), facts, now);
                 read = next_facts;
                 view = Some(next_view);
-                live_roles = roles;
                 &read
             }
             None => facts,
@@ -917,7 +909,6 @@ impl Board {
                 load_recent_briefings(conn)?,
                 load_doctor_report(conn)?,
                 load_skills_catalog(conn)?,
-                build_orchestration_view(conn, facts, &live_roles)?,
             ))
         } else {
             None
@@ -937,7 +928,7 @@ impl Board {
         if let (Some(control), Some(next_view)) = (&self.control, view) {
             *lock(&control.settings) = Some(next_view);
         }
-        if let Some(((recent, max_rowid), doctor, skills, orchestration)) = loads {
+        if let Some(((recent, max_rowid), doctor, skills)) = loads {
             *lock(&self.briefings) = Some(BriefingsCache {
                 recent,
                 max_rowid,
@@ -945,14 +936,7 @@ impl Board {
             });
             *lock(&self.doctor) = Some(doctor);
             *lock(&self.skills) = Some(skills);
-            *lock(&self.orchestration) = Some(orchestration);
             *lock(&self.loaded) = written;
-        } else if let Some(orch) = lock(&self.orchestration).as_mut() {
-            orch.engine_version.clone_from(&facts.engine_version);
-            orch.run_mode = facts.modes.run_mode;
-            if facts.verify_share_target.is_finite() {
-                orch.verify_share.target = facts.verify_share_target.clamp(0.0, 1.0);
-            }
         }
         if sent > 0 {
             *lock(&self.sent) = Instant::now();
@@ -5033,22 +5017,29 @@ impl Handler for EngineHandler {
                 if !args.is_empty() {
                     return Err(WireError::new(ErrorCode::BadRequest));
                 }
-                if feed.is_none() {
-                    return Err(WireError::new(ErrorCode::Busy));
-                }
-                let cached = lock(&self.board.orchestration);
-                let view = cached
+                let view = &feed
                     .as_ref()
-                    .ok_or_else(|| WireError::new(ErrorCode::Busy))?;
+                    .ok_or_else(|| WireError::new(ErrorCode::Busy))?
+                    .snapshot()
+                    .orchestration;
                 serde_json::to_value(view).map_err(|_| WireError::new(ErrorCode::Internal))
             }
             "peek" => {
                 let (attempt_id, since_index) = parse_peek_args(args)?;
-                if feed.is_none() {
-                    return Err(WireError::new(ErrorCode::Busy));
-                }
+                let model = feed
+                    .as_ref()
+                    .ok_or_else(|| WireError::new(ErrorCode::Busy))?
+                    .snapshot()
+                    .cards
+                    .iter()
+                    .find(|c| c.attempt_id.as_deref() == Some(attempt_id))
+                    .and_then(|c| c.model.clone());
                 drop(feed);
-                let view = lock(&self.board.peek_store)
+                let mut peek = lock(&self.board.peek_store);
+                if model.is_some() {
+                    peek.set_model(attempt_id, model);
+                }
+                let view = peek
                     .peek_view(attempt_id, since_index)
                     .ok_or_else(|| WireError::new(ErrorCode::NotFound))?;
                 serde_json::to_value(view).map_err(|_| WireError::new(ErrorCode::Internal))

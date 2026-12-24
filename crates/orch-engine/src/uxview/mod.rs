@@ -4,16 +4,17 @@
 //! are DESIGN.md's and the Mock scenarios' (`crates/orch-mock/tests/scenarios.rs`).
 //!
 //! This first version reads schema 1 to 3. The fields those schemas have no data for are the
-//! contract's safe defaults: no limits, places, phase 0 sessions, banners or briefings, an empty
-//! orchestration view, no milestones and the `feature` playbook. Later 2-alpha items fill them
-//! from schema 4 (α14, α15) and keep the projection in memory (α08b).
+//! contract's safe defaults: no limits, places, phase 0 sessions, banners or briefings, no
+//! milestones and the `feature` playbook. Later 2-alpha items fill them from schema 4 (α14, α15)
+//! and keep the projection in memory (α08b). What the screens get besides (the models at work,
+//! the orchestration view, why a card waits) is added by [`explained`].
 
 pub mod briefing;
 pub mod diagnosis;
 mod diff;
 pub mod doctor;
 mod feed;
-pub mod orchestration;
+mod orchestration;
 pub mod peek;
 pub mod settings;
 mod snapshot;
@@ -26,8 +27,8 @@ pub use todo::TodoVersions;
 use std::collections::BTreeSet;
 
 use orch_contract::{
-    ApprovalMode, DisplayText, EngineState, JudgeDiversity, LeaseState, Locale, Modes, RunMode,
-    TextOrigin,
+    ApprovalMode, DisplayText, EngineState, JudgeDiversity, LeaseState, Locale, Modes,
+    RoleRouteView, RunMode, TextOrigin,
 };
 
 use crate::policy::schema::{LocaleSetting, Policy};
@@ -75,6 +76,9 @@ pub struct EngineFacts {
     /// Control files that differ from the applied snapshot and could be applied: the
     /// `control_apply` row (§27.4). `None` when they match, or cannot be applied as they are.
     pub pending_apply: Option<PendingApply>,
+    /// The applied routes of each role in their order (§4.3), which `Snapshot.orchestration`
+    /// shows with their models. Empty before anything is applied.
+    pub roles: Vec<RoleRouteView>,
     /// Configured quota accounts projected into `Snapshot.limits` from schema 4
     /// `quota_observations` (DESIGN.md §27.3, U44).
     pub quota_accounts: Vec<AccountSpec>,
@@ -111,6 +115,7 @@ impl EngineFacts {
             engine_version: env!("CARGO_PKG_VERSION").to_owned(),
             verify_share_target: DEFAULT_VERIFY_SHARE_TARGET,
             pending_apply: None,
+            roles: Vec::new(),
             quota_accounts: Vec::new(),
             restarted_goals: BTreeSet::new(),
         }

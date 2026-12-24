@@ -54,10 +54,10 @@ use orch_contract::{
     ApprovalMode, AttachmentIn, Blueprint, BlueprintRef, CardKind, CardState, Check, CliDetect,
     CommandSpec, DisplayText, DockerDetect, EngineState, EstimateTier, EtaEstimate, Expect,
     FolderInfo, FolderKind, GoalPhase, LandingTarget, LimitSafety, Locale, LoginState, Milestone,
-    PlanCard, PlanPreview, PlaybookKind, PrepareProgress, PrepareStep, ProofExpect, ProofKind,
-    ProofPath, ProofStep, Question, QuestionOption, QuestionTopic, QuotaSource, RunMode, Scalar,
-    SettingKey, SmokeCliCheck, StepStatus, TargetRef, TextOrigin, TodoKind, VerificationSpec,
-    WorkZone,
+    ModelConfidence, PlanCard, PlanPreview, PlaybookKind, PrepareProgress, PrepareStep,
+    ProofExpect, ProofKind, ProofPath, ProofStep, Question, QuestionOption, QuestionTopic,
+    QuotaSource, RunMode, Scalar, SettingKey, SmokeCliCheck, StepStatus, TargetRef, TextOrigin,
+    TodoKind, VerificationSpec, WorkZone,
 };
 use orch_engine::admission::MacPoint;
 use orch_engine::gitops::{Canonical, CollectOpts, Git, GitOptions, Run};
@@ -1328,13 +1328,14 @@ struct RecordingPool {
     printed: Vec<(String, Output)>,
 }
 
-/// What a worker printed: a tool call and its account's use of one limit.
+/// What a worker printed: the model it runs on, a tool call and its account's use of one limit.
 fn worker_output() -> Output {
     let body = |v| Event::new("claude", serde_json::from_value::<EventBody>(v).unwrap());
     Output {
         at: NOW + 1.0,
         line: "raw worker line".into(),
         events: vec![
+            body(serde_json::json!({"event": "init", "model": "critic-model-2026"})),
             body(serde_json::json!({
                 "event": "tool_use", "name": "Read", "input": {"file_path": "t.txt"},
             })),
@@ -1596,22 +1597,34 @@ fn resident_foreground_lease_loss_auto_pauses_and_recovery_resume_restores_dispa
     let dispatched: BTreeSet<String> = started.lock().unwrap().iter().cloned().collect();
     assert!(dispatched.contains("C00001"));
 
-    // 4. What the worker prints reaches the screen: its activity, the limit it reports and the
-    //    timeline and raw log of its attempt.
+    // 4. What the worker prints reaches the screen: its activity, the model and the limit it
+    //    reports and the timeline and raw log of its attempt.
     let shown_deadline = Instant::now() + Duration::from_secs(5);
-    let attempt = loop {
+    let (attempt, model) = loop {
         let _ = link3.poll().unwrap();
         let _ = link3.client_mut().renew_lease();
         if let Some(s) = link3.snapshot()
             && let Some(card) = s.cards.iter().find(|c| c.card_id == "C00001")
             && let Some(line) = &card.activity
             && line.object.as_ref().is_some_and(|o| o.text == "t.txt")
+            && let Some(model) = &card.model
+            && model.reported.as_deref() == Some("critic-model-2026")
             && s.limits
                 .iter()
                 .any(|l| l.account == "anthropic:subscription" && l.used_pct == Some(40.0))
         {
             assert_eq!(line.tool_calls, 1);
-            break card.attempt_id.clone().unwrap();
+            assert_eq!(model.requested.as_deref(), Some("critic-model"));
+            assert_eq!(model.confidence, ModelConfidence::CliReported);
+            let chore = s
+                .orchestration
+                .roles
+                .iter()
+                .find(|r| r.role == "chore")
+                .unwrap();
+            assert_eq!(chore.running_attempts, 1);
+            assert_eq!(chore.models, std::slice::from_ref(model));
+            break (card.attempt_id.clone().unwrap(), card.model.clone());
         }
         assert!(
             Instant::now() < shown_deadline,
@@ -1622,6 +1635,7 @@ fn resident_foreground_lease_loss_auto_pauses_and_recovery_resume_restores_dispa
     };
     let peek = link3.peek("C00001", &attempt, Instant::now()).unwrap();
     assert_eq!(peek.view().entries.len(), 2);
+    assert_eq!(peek.view().model, model);
     assert_eq!(
         link3.raw_log(&peek, 0).unwrap().lines[0].text,
         "raw worker line"

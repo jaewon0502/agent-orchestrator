@@ -509,7 +509,7 @@ fn display_capped(text: &str, origin: TextOrigin, max_chars: usize) -> DisplayTe
     }
 }
 
-fn clean_inline_label(raw: &str, redactor: &Redactor) -> String {
+pub(super) fn clean_inline_label(raw: &str, redactor: &Redactor) -> String {
     let cleaned = sanitize_and_redact(raw, redactor);
     collapse_whitespace_line(&cleaned)
 }

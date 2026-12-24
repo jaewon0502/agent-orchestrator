@@ -35,6 +35,8 @@ pub const MAX_CARD_JSON_BYTES: usize = 64 * 1024;
 
 /// The reason [`crate::manager`] writes on the offerings a CLI drift turns off.
 pub(crate) const DRIFT_REASON: &str = "unexpected CLI behavior";
+/// The reason it writes on the offering whose CLI asks for a login.
+pub(crate) const LOGIN_REASON: &str = "worker login required";
 const MAX_CLI_STATE: u64 = 1 << 20;
 
 /// Outcome of [`enable_offering`].

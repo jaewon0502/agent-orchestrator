@@ -8,8 +8,9 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use orch_harness::event::EventBody;
 use orch_store::write::kv_set;
-use orch_store::{Connection, read, work};
+use orch_store::{Connection, read, v4, work};
 
 use super::applied::{self, Config};
 use super::attempt::INFRA_LIMIT;
@@ -34,6 +35,7 @@ use crate::phase0::folder::FolderGuard;
 use crate::router::Offering;
 use crate::state::{ManagerLock, StatePaths, epoch_now, write_heartbeat};
 use crate::uxview::EngineFacts;
+use crate::uxview::diagnosis::model_name;
 use crate::uxview::peek::PeekStore;
 
 /// Identifiers are copied from the issued claim by the supervisor.
@@ -1232,6 +1234,16 @@ impl<'a, P: Pool> Resident<'a, P> {
                 if !output.line.is_empty() {
                     peek.record_raw_chunk(&id, &output.line);
                     peek.record_raw_chunk(&id, "\n");
+                }
+            }
+            for event in &output.events {
+                if let EventBody::Init(init) = &event.body
+                    && let Some(model) = init.model.as_deref().and_then(model_name)
+                {
+                    // Only shown: a database without the column goes without it.
+                    let _ = orch_store::write(&mut self.conn, |tx| {
+                        v4::set_attempt_reported_model(tx, &id, &model)
+                    });
                 }
             }
             self.live.heard(&work.card.id, &id, &output);

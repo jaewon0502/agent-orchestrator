@@ -3,8 +3,8 @@
 //! + the events after it = the next snapshot"), `seq` rising by one per event.
 
 use orch_contract::{
-    ActivityVerb, EngineState, GoalPhase, LeaseState, Snapshot, UxEvent, UxEventBody, reduce,
-    reduce_all,
+    ActivityVerb, EngineState, GoalPhase, LeaseState, ModelConfidence, Snapshot, UxEvent,
+    UxEventBody, reduce, reduce_all,
 };
 use orch_engine::human::wire;
 use orch_engine::manager::codec::spec_to_value;
@@ -338,6 +338,38 @@ fn a_snapshot_could_also_be_built_again_from_the_database() {
     let mut held = feed.snapshot().clone();
     held.at = built.at;
     assert_eq!(held, built, "the feed's snapshot is the database's");
+}
+
+#[test]
+fn a_running_card_carries_the_model_its_cli_reports() {
+    let db = db();
+    db.goal("G00001", "active", "Goal");
+    db.card("C00001", "G00001", "running", None, 50.0);
+    db.attempt("A00001", "C00001", 60.0, None);
+    let mut feed = start(&db);
+    let model = feed.snapshot().cards[0].model.clone().expect("model");
+    assert_eq!(model.vendor, "anthropic");
+    assert_eq!(model.confidence, ModelConfidence::Requested);
+    set(
+        &db,
+        "UPDATE attempts SET reported_model = 'model-a' WHERE id = 'A00001'",
+    );
+    let events = step(&db, &mut feed, NOW + 1.0);
+    assert_eq!(kinds(&events), ["orchestration", "card_upsert"]);
+    let model = feed.snapshot().cards[0].model.clone().expect("model");
+    assert_eq!(model.reported.as_deref(), Some("model-a"));
+    assert_eq!(model.confidence, ModelConfidence::CliReported);
+    // A card with no attempt running shows none.
+    set(
+        &db,
+        "UPDATE attempts SET ended_at = 100.0 WHERE id = 'A00001'",
+    );
+    set(
+        &db,
+        "UPDATE cards SET state = 'checking' WHERE id = 'C00001'",
+    );
+    step(&db, &mut feed, NOW + 2.0);
+    assert_eq!(feed.snapshot().cards[0].model, None);
 }
 
 #[test]

@@ -16,6 +16,7 @@ use orch_store::{Connection, StoreError, notices, v4, work};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
+use super::orchestration::{Routes, build_orchestration_view};
 use super::todo::{self, HoldRow, Inputs};
 use super::{EngineFacts, TodoVersions, day_start, shown, verify_share_actual};
 use crate::control::PAUSE_KV_KEY;
@@ -558,8 +559,8 @@ fn load_card_v4_fields(
     })
 }
 
-/// Before routes and the ledger are read (α15): no commander, roles or workers, and no
-/// measured verify share.
+/// Before routes and the ledger are read ([`explained`]): no commander, roles or workers, and
+/// no measured verify share.
 fn orchestration(facts: &EngineFacts) -> OrchestrationView {
     OrchestrationView {
         engine_version: facts.engine_version.clone(),
@@ -765,8 +766,9 @@ fn holds<'a>(
     Ok(rows)
 }
 
-/// [`snapshot`] as the screens get it: each unfinished card that is not running also carries
-/// why it does not move ([`crate::manager::stall`]) as its activity, the code as the object.
+/// [`snapshot`] as the screens get it: a running card carries the model at work, each other
+/// unfinished one why it does not move ([`crate::manager::stall`]) as its activity, the code
+/// as the object, and the orchestration view is filled.
 ///
 /// # Errors
 /// As [`snapshot`].
@@ -777,6 +779,15 @@ pub fn explained(
     versions: &mut TodoVersions,
 ) -> Result<Snapshot, SnapshotError> {
     let mut snap = snapshot(conn, facts, now, versions)?;
+    let routes = Routes::load(conn)?;
+    snap.orchestration = build_orchestration_view(conn, facts, &routes, now)?;
+    for card in snap.cards.iter_mut().filter(|c| c.attempt_id.is_some()) {
+        card.model = routes
+            .running
+            .iter()
+            .find(|(a, _)| Some(&a.id) == card.attempt_id.as_ref())
+            .map(|(_, model)| model.clone());
+    }
     let stalls = stall::stalls(conn, now)?;
     for card in &mut snap.cards {
         let Some(stalled) = stalls.get(&card.card_id) else {
@@ -801,8 +812,8 @@ pub fn explained(
     Ok(snap)
 }
 
-/// §27.3 `CardRow`. Only a running card shows its attempt; the model, milestone and activity
-/// come with schema 4 (α13, α15).
+/// §27.3 `CardRow`. Only a running card shows its attempt; its model and the activity are
+/// added by [`explained`].
 fn card_row(
     c: &Card<'_>,
     attempt: Option<&AttemptRow>,

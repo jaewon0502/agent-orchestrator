@@ -399,17 +399,24 @@ fn parse_json_enum<T: serde::de::DeserializeOwned>(raw: &str) -> Option<T> {
     serde_json::from_value(Value::String(raw.to_owned())).ok()
 }
 
-struct OfferingMeta {
+pub(super) struct OfferingMeta {
     harness: String,
     model_alias: String,
-    model: String,
+    pub model: String,
     effort: Option<String>,
-    model_vendor: String,
+    pub model_vendor: String,
+    pub limit_owner: String,
+    /// Why the route is off, empty when nothing was written down. `None`: it is on.
+    pub disabled: Option<String>,
 }
 
-fn load_offerings_map(conn: &Connection) -> Result<HashMap<String, OfferingMeta>, StoreError> {
-    let mut stmt = conn
-        .prepare("SELECT id, harness, model_alias, model, effort, model_vendor FROM offerings")?;
+pub(super) fn load_offerings_map(
+    conn: &Connection,
+) -> Result<HashMap<String, OfferingMeta>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT id, harness, model_alias, model, effort, model_vendor, limit_owner, \
+         CASE WHEN disabled THEN COALESCE(disabled_reason, '') END FROM offerings",
+    )?;
     let rows = stmt.query_map([], |r| {
         Ok((
             r.get::<_, String>(0)?,
@@ -419,6 +426,8 @@ fn load_offerings_map(conn: &Connection) -> Result<HashMap<String, OfferingMeta>
                 model: r.get(3)?,
                 effort: r.get(4)?,
                 model_vendor: r.get(5)?,
+                limit_owner: r.get(6)?,
+                disabled: r.get(7)?,
             },
         ))
     })?;
@@ -453,7 +462,20 @@ fn infer_vendor_harness(offering_id: &str, routes: &[RouteOption]) -> (String, S
     }
 }
 
-fn model_info_for_attempt(
+/// The most a model name of [`ModelInfo`] shows (§26.12).
+const MODEL_NAME_CHARS: usize = 80;
+
+/// A model name a CLI or a configuration gave, as a screen shows it: cleaned, on one line and
+/// cut. `None` when nothing is left.
+pub(crate) fn model_name(raw: &str) -> Option<String> {
+    let name: String = super::peek::clean_inline_label(raw, &crate::redact::DEFAULT)
+        .chars()
+        .take(MODEL_NAME_CHARS)
+        .collect();
+    (!name.is_empty()).then_some(name)
+}
+
+pub(super) fn model_info_for_attempt(
     offering_id: &str,
     offering: Option<&OfferingMeta>,
     reported: Option<String>,
@@ -464,8 +486,8 @@ fn model_info_for_attempt(
         (
             off.model_vendor.clone(),
             off.harness.clone(),
-            (!off.model_alias.trim().is_empty()).then(|| off.model_alias.clone()),
-            (!off.model.trim().is_empty()).then(|| off.model.clone()),
+            model_name(&off.model_alias),
+            model_name(&off.model),
             off.effort
                 .as_deref()
                 .map(str::trim)
@@ -476,16 +498,8 @@ fn model_info_for_attempt(
         let (v, h) = infer_vendor_harness(offering_id, routes);
         (v, h, None, None, None)
     };
-    let reported_clean = reported
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    let served_vec: Vec<String> = served
-        .into_iter()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .collect();
+    let reported_clean = reported.as_deref().and_then(model_name);
+    let served_vec: Vec<String> = served.as_deref().and_then(model_name).into_iter().collect();
     let confidence = if !served_vec.is_empty() {
         ModelConfidence::ServedConfirmed
     } else if reported_clean.is_some() {
@@ -496,8 +510,11 @@ fn model_info_for_attempt(
         ModelConfidence::Unknown
     };
     let mismatch = match requested.as_deref() {
-        Some(req_model) if !served_vec.is_empty() => served_vec.iter().any(|s| s != req_model),
-        _ => false,
+        // A dated or shortened name is the same model.
+        Some(req_model) => served_vec
+            .iter()
+            .any(|s| !crate::router::same_model(s, req_model)),
+        None => false,
     };
     ModelInfo {
         harness,
@@ -2134,6 +2151,8 @@ mod tests {
             model: "model-a".into(),
             effort: Some("high".into()),
             model_vendor: "openai".into(),
+            limit_owner: "openai:subscription".into(),
+            disabled: None,
         };
 
         // 1. CLI reported differs from requested, but served_model is NULL -> CliReported, mismatch=false.
@@ -2176,5 +2195,26 @@ mod tests {
         );
         assert_eq!(served_same.confidence, ModelConfidence::ServedConfirmed);
         assert!(!served_same.mismatch);
+
+        // 4. The dated name of the requested model is that model.
+        let dated = model_info_for_attempt(
+            "codex.local.default.high",
+            Some(&offering),
+            None,
+            Some("model-a-20260101".into()),
+            &[],
+        );
+        assert!(!dated.mismatch);
+    }
+
+    #[test]
+    fn a_model_name_is_cleaned_and_cut_for_a_screen() {
+        assert_eq!(model_name(" model-a\n"), Some("model-a".to_owned()));
+        assert_eq!(
+            model_name("\u{1b}[31mmodel\u{7}-a"),
+            Some("model-a".to_owned())
+        );
+        assert_eq!(model_name(" \u{1b}[0m "), None);
+        assert_eq!(model_name(&"m".repeat(200)).unwrap().len(), 80);
     }
 }
