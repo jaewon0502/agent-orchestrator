@@ -2431,6 +2431,7 @@ fn broken_path_rules_are_told_while_the_worker_runs_and_survive_a_crash() {
         let mut measure = available;
         let mut resident =
             Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &Fixed).unwrap();
+        let began = epoch_now();
         resident.step(&mut judge).unwrap();
         let claim = Arc::clone(&pool.starts.borrow()[0]);
         let attempt = claim.work().attempt_id.to_owned();
@@ -2467,6 +2468,7 @@ fn broken_path_rules_are_told_while_the_worker_runs_and_survive_a_crash() {
         pool.busy.set(true);
         if crash {
             drop(resident);
+            began_at(&f, &attempt, began);
             // What the worker of a dead manager leaves, with a file git does not take.
             let left = worktrees.join(&attempt);
             fs::DirBuilder::new().mode(0o700).create(&left).unwrap();
