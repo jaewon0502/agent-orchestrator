@@ -10,7 +10,8 @@
 //!   "script":    [{ "after_s": seconds from the start, "event": a UxEventBody }],
 //!   "responses": [{ "match": { "action": ..., "item_id"?: ..., "params"?: {...} },
 //!                   "response": an ActionResponse (its request_id is replaced),
-//!                   "events": [UxEventBody, ...] sent right after }],
+//!                   "events": [UxEventBody, ...] sent right after,
+//!                   "queries": { "<query name>": the answer from then on } }],
 //!   "queries":   { "<query name>": the answer's JSON },
 //!   "quota":     [{ "account", "vendor", "unobserved_source", "concurrency_cap",
 //!                   "observations": [LimitObservation] }],
@@ -108,6 +109,9 @@ pub struct Response {
     pub response: ActionResponse,
     #[serde(default)]
     pub events: Vec<UxEventBody>,
+    /// Query answers that change with this response. Each replaces the one of its name.
+    #[serde(default, deserialize_with = "strict::queries")]
+    pub queries: BTreeMap<String, serde_json::Value>,
 }
 
 /// An account whose limit rows the Mock derives from observations.
@@ -298,8 +302,10 @@ impl MockEngine {
             )));
         }
         if let Some(name) = scenario
-            .queries
-            .keys()
+            .responses
+            .iter()
+            .flat_map(|r| r.queries.keys())
+            .chain(scenario.queries.keys())
             .find(|n| !orch_contract::QUERIES.contains(&n.as_str()))
         {
             return Err(ScenarioError::Parse(format!(
@@ -733,7 +739,10 @@ impl MockEngine {
         };
         self.used[i] = true;
         let Response {
-            response, events, ..
+            response,
+            events,
+            queries,
+            ..
         } = self.scenario.responses[i].clone();
         if let Some(c) = &response.challenge {
             let Entry::Vacant(slot) = self.challenges.entry(c.challenge_id.clone()) else {
@@ -748,6 +757,7 @@ impl MockEngine {
             self.send_scripted(body, self.now)
                 .map_err(|e| ClientError::Protocol(e.to_string()))?;
         }
+        self.scenario.queries.extend(queries);
         Ok(ActionResponse {
             request_id: request.request_id.clone(),
             ..response

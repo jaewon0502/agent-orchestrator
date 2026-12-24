@@ -7979,20 +7979,20 @@ mod hold_diagnosis_quality {
         assert_eq!(mock.state(), &st, "the diagnosis is read-only");
         let card_id = || "C00014".to_owned();
 
-        // 5 ask the AI (U27): a view-only answer; no event, nothing changes.
+        // 5 ask the AI (U27): accepted, and the row says that the question waits.
         let r = act_item(
             &mut mock,
             "ask",
             item,
             ActionParams::HoldAskAi { card_id: card_id() },
         );
-        assert_eq!(r.status, ActionStatus::Done);
-        let Some(ActionResult::CauseExplain { explain }) = r.result else {
-            panic!("{:?}", r.result)
-        };
-        assert_eq!(explain.card_id, "C00014");
-        assert_eq!(explain.suggested_hint.origin, TextOrigin::Model);
-        assert_eq!(mock.state(), &st, "asking the AI changes nothing");
+        assert_eq!((r.status, r.result), (ActionStatus::Accepted, None));
+        let mut told = st.clone();
+        let row = told.cards.iter_mut().find(|c| c.card_id == "C00014");
+        row.expect("the card").cause_ask = Some(CauseAskState::Asked);
+        told.seq = mock.state().seq;
+        assert_eq!(mock.state(), &told, "asking the AI changes nothing else");
+        let st = told;
 
         // 2 the recommended model and 1 a hint both lift a three-strike hold: human-only (§31 I2).
         let route = challenge_of(act_item(
@@ -8010,7 +8010,7 @@ mod hold_diagnosis_quality {
             item,
             ActionParams::HoldRetryHint {
                 card_id: card_id(),
-                hint: format!("AI 제안 바탕: {}", explain.suggested_hint.text),
+                hint: "AI 제안 바탕: 빈 입력부터 확인하세요".to_owned(),
             },
         ));
         for (c, op) in [
@@ -10328,7 +10328,7 @@ mod hand_off {
     fn ask_the_ai_then_hint(mock: &mut MockEngine) {
         let card_id = || "C00014".to_owned();
         let r = ask(mock, ActionParams::HoldAskAi { card_id: card_id() });
-        assert_eq!(r.status, ActionStatus::Done);
+        assert_eq!(r.status, ActionStatus::Accepted);
         let hint = ActionParams::HoldRetryHint {
             card_id: card_id(),
             hint: "check the empty input first".into(),
@@ -10369,7 +10369,7 @@ mod hand_off {
     fn ask_the_ai_then_send_an_edited_hint(mock: &mut MockEngine) {
         let card_id = || "C00012".to_owned();
         let r = ask(mock, ActionParams::HoldAskAi { card_id: card_id() });
-        assert_eq!(r.status, ActionStatus::Done);
+        assert_eq!(r.status, ActionStatus::Accepted);
         let hint = ActionParams::HoldRetryHint {
             card_id: card_id(),
             hint: "AI 제안 바탕: reject unknown columns; keep the acceptance test".into(),
@@ -10987,18 +10987,22 @@ mod section_27_14 {
                 .all(|m| m.text_args.values().all(|t| t.origin != TextOrigin::Model)),
             "the three summary lines are the engine's, not a model's"
         );
-        let sent = mock.sent().len();
+        assert_eq!(diag.cause_ask, None);
 
-        // 5: one read-only answer, view only: model text, no modal, no receipt, no effect, no event.
+        // 5: accepted without a modal, a receipt or an effect. The card row says how far the
+        // question is, and the diagnosis has the answer: view only, model text.
         let params = ActionParams::HoldAskAi {
             card_id: "C00012".into(),
         };
         let r = send(&mut mock, "ask", params);
-        assert_eq!(r.status, ActionStatus::Done);
+        assert_eq!((r.status, r.result), (ActionStatus::Accepted, None));
         assert!(r.challenge.is_none() && r.receipt.is_none() && r.effects.is_empty());
-        let Some(ActionResult::CauseExplain { explain }) = r.result else {
-            panic!("{:?}", r.result)
-        };
+        let answered: FailureDiagnosis =
+            query_as(&mut mock, "diagnosis", json!({"card_id": "C00012"}));
+        let explain = answered
+            .cause_ask
+            .and_then(|a| a.explain)
+            .expect("an answer");
         assert_eq!(explain.card_id, held.card_id);
         for t in [&explain.summary, &explain.suggested_hint] {
             assert_eq!(
@@ -11008,8 +11012,12 @@ mod section_27_14 {
                 t.text
             );
         }
-        assert_eq!(mock.sent().len(), sent, "asking sends no event");
-        assert_eq!(mock.state(), &st, "asking changes nothing");
+        let mut told = st.clone();
+        let row = told.cards.iter_mut().find(|c| c.card_id == "C00012");
+        row.expect("the card").cause_ask = Some(CauseAskState::Answered);
+        told.seq = mock.state().seq;
+        assert_eq!(mock.state(), &told, "asking changes nothing else");
+        let st = told;
 
         // The suggestion goes to the hint box marked 'AI 제안 바탕'; the person rewrites it (here
         // dropping its advice to skip the failing test), so the hint sent is the person's own.
@@ -11799,6 +11807,9 @@ mod final_contract {
             for r in events(&v["responses"]) {
                 bodies.extend(events(&r["events"]));
                 parts.push(("response".into(), r["response"].clone()));
+                for (q, answer) in r["queries"].as_object().into_iter().flatten() {
+                    parts.push((q.clone(), answer.clone()));
+                }
             }
             for b in bodies {
                 parts.push((b["kind"].as_str().unwrap().to_owned(), b));
