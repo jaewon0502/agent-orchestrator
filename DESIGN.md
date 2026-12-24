@@ -2856,7 +2856,7 @@ ML 목표의 구동 증거 블록 예:
 | `control_apply`(손으로 고친 TOML) | 지금 결정 | 바뀐 내용을 보고 `Enter`로 행의 계획 해시를 보내 반영을 확인한다. 해시가 없으면 보기만 한다(§27.4). | v4 `policy_apply` |
 | `commander_mass_action`, `decision_confirm`(P1b, P2) | 지금 결정 | 첫 판 TUI에는 없음. CLI(`orch veto`·`undo`·`decision confirm`)는 v4 그대로(결정 확정은 tty에서 `Enter` 사람 확인, §30 X25) | v4 지휘관 대량 조치 대기(§16.7)·`orch decision confirm` |
 | `daemon_missing`(무인 상주인데 데몬이 내려감) | 지금 결정 | `Enter` 다시 등록 | v4 `launchd` |
-| `state_root_instructions` | 지금 결정 | `Enter` 안내 | v4 같음 |
+| `state_root_instructions` | 지금 결정 | 제목이 할 일을 말함. `Enter` 찾은 지시 파일을 보여 주는 명령 복사 | v4 같음 |
 | `m1_preview` | 참고·정리 | `Enter` 열기(구동 증거 블록 다음 실행 명령), `c` 복사. 열린 안에서 `o` 증거 열기, `d` diff | 새 항목(`U51`) |
 | `landing_pending` | 참고·정리 | `Enter` 반영 메뉴 | v4 `result_fetch`·`source_ahead` 알림 대체 |
 | `briefing_unread` | 참고·정리 | `Enter` 브리핑(화면 5, 구동 증거가 맨 위) | 새 항목 |
