@@ -1803,6 +1803,8 @@ impl<'a, P: Pool> Resident<'a, P> {
                 let readiness = self.ready();
                 let readiness = self.note_failed_check(readiness)?;
                 if readiness == Readiness::Waits {
+                    // The environment is sound now, whatever was noted before.
+                    self.note_dispatch_block(None)?;
                     return Ok(false);
                 }
                 // Applied while the preflight or the baseline ran: nothing starts with the
@@ -2549,11 +2551,15 @@ pub(super) mod tests {
             // The preflight got as far as the full test.
             assert_eq!(checks(), 1);
         }
+        // An earlier step noted a cause that is gone.
+        resident.note_dispatch_block(Some("environment_check_failed"))?;
         assert!(!hook.exists());
         assert_eq!(resident.active(), 1);
         Ok(())
     }
 
+            let noted = read::kv_get(&db, &stall::dispatch_block_key("R1"))?;
+            assert!(noted.is_none_or(|why| why.is_null()));
     #[test]
     fn an_unusable_baseline_run_that_changes_the_repository_fails_the_step_too() -> Test {
         let Some(python) = local::test_python::python() else {
