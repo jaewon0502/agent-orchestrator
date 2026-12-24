@@ -22,6 +22,7 @@ use crate::gitops::{
 use crate::model::{CardKind, CardSpec, DoneCriterion};
 use crate::pystr::py_lines;
 use crate::sizing::Size;
+use crate::uxview::Turn;
 use crate::{acceptance, protected, testfiles};
 
 /// Longest path a link can hold on the systems orch runs on.
@@ -330,6 +331,8 @@ pub(super) struct Checks<'a> {
     pub full_test: Option<DoneCriterion>,
     pub paths: &'a crate::state::StatePaths,
     pub baselines: super::baseline::Baselines,
+    /// Where the screens read how far the checks are.
+    pub underway: crate::uxview::Shared,
     /// How long the last check that passed took, until it is stored. One that failed did not
     /// run every step.
     pub took: Mutex<Option<(Size, f64)>>,
@@ -456,7 +459,14 @@ impl Checks<'_> {
         builds: &[&crate::model::Card],
     ) -> Result<Option<Report>> {
         let started = Instant::now();
-        let report = self.stages(job, place, builds)?;
+        let card = &job.card.id;
+        let turn = if job.recheck {
+            self.underway.recheck(card)
+        } else {
+            let checks = all_checks(job, self.full_test.as_ref());
+            self.underway.check(card, checks.len())
+        };
+        let report = self.stages(job, place, builds, &turn)?;
         if matches!(&report, Some(r) if matches!(r.result, CheckResult::Pass)) {
             let took = started.elapsed().as_secs_f64();
             *self.took.lock().unwrap_or_else(PoisonError::into_inner) =
@@ -470,6 +480,7 @@ impl Checks<'_> {
         job: &Check<'_>,
         place: &Place,
         builds: &[&crate::model::Card],
+        turn: &Turn,
     ) -> Result<Option<Report>> {
         let spec = &job.card.spec;
         let git = job.git;
@@ -538,6 +549,7 @@ impl Checks<'_> {
                 }));
             }
         }
+        turn.passed();
         if let Some(local) = &self.local {
             return Ok(Some(super::execution::run(
                 local,
@@ -545,6 +557,7 @@ impl Checks<'_> {
                 self.full_test.as_ref(),
                 builds,
                 &self.baselines,
+                turn,
             )));
         }
         // Only the reference's no-criteria, no-full-test case is complete

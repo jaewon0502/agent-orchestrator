@@ -22,6 +22,7 @@ use crate::junit::{self, CaseResult, CaseStatus, JunitReport, PYTEST};
 use crate::model::{Card, CardKind, CardState};
 use crate::pystr::py_strip;
 use crate::stacks::Stack;
+use crate::uxview::Turn;
 use crate::{protected, testfiles};
 
 const RED: &str = "red_check";
@@ -201,14 +202,20 @@ pub(super) fn run(
     full_test: Option<&DoneCriterion>,
     builds: &[&Card],
     baselines: &super::baseline::Baselines,
+    turn: &Turn,
 ) -> Report {
     let result = match job.card.spec.kind {
-        CardKind::Test if !job.recheck => red(local, job, full_test, builds).map(|()| 0),
-        CardKind::Chore if !job.recheck => acceptance_and_full(local, job, full_test, baselines)
-            .and_then(|flaky| chore_tests(local, job, full_test).map(|()| flaky)),
-        _ => acceptance_and_full(local, job, full_test, baselines),
+        CardKind::Test if !job.recheck => red(local, job, full_test, builds).map(|()| {
+            turn.passed();
+            0
+        }),
+        CardKind::Chore if !job.recheck => {
+            acceptance_and_full(local, job, full_test, baselines, turn)
+                .and_then(|flaky| chore_tests(local, job, full_test).map(|()| flaky))
+        }
+        _ => acceptance_and_full(local, job, full_test, baselines, turn),
     }
-    .and_then(|flaky| prove(local, job).map(|()| flaky));
+    .and_then(|flaky| prove(local, job, turn).map(|()| flaky));
     match result {
         Ok(flaky) => Report {
             result: CheckResult::Pass,
@@ -258,11 +265,11 @@ fn stopped(error: Problem, stage: &'static str, runner: &str, baseline: bool) ->
 }
 
 /// The driving proofs come last: the tests passed on this tree (§27.8 rules 8 to 10).
-fn prove(local: &Local, job: &Check<'_>) -> Checked<()> {
+fn prove(local: &Local, job: &Check<'_>, turn: &Turn) -> Checked<()> {
     let Some(proofs) = job.proofs else {
         return Ok(());
     };
-    match proofs.run(job.git, &|| local.interrupted()) {
+    match proofs.run(job.git, &|| local.interrupted(), turn) {
         Ok(Proved::Shown) => Ok(()),
         Ok(Proved::Failed(failed)) => {
             let named: Vec<_> = failed
@@ -327,6 +334,7 @@ fn acceptance_and_full(
     job: &Check<'_>,
     full_test: Option<&DoneCriterion>,
     baselines: &super::baseline::Baselines,
+    turn: &Turn,
 ) -> Checked<usize> {
     let spec = &job.card.spec;
     let git = job.git;
@@ -362,6 +370,9 @@ fn acceptance_and_full(
             .map(|pin| pin.file_hashes.keys().cloned().collect())
             .as_ref(),
     )?;
+    if !runs.is_empty() {
+        turn.passed();
+    }
     if let Some(full) = full_test {
         let paths = job.pin.map_or(&[][..], |pin| pin.paths.as_slice());
         let mut pinned = HashSet::new();
@@ -376,7 +387,7 @@ fn acceptance_and_full(
         // pipeline._full_test: the base tree's runs come from the job's
         // baseline cache, in order, and are measured only once (DN-13).
         let mut base_runs = 0;
-        return compare_full(job.required_test_ids, paths, &pinned, |baseline| {
+        let flaky = compare_full(job.required_test_ids, paths, &pinned, |baseline| {
             if baseline {
                 base_runs += 1;
                 baselines.run(job.base_tree, base_runs - 1, || {
@@ -385,7 +396,9 @@ fn acceptance_and_full(
             } else {
                 execute(local, git, &tree, full, FULL, false).map(|run| run.report)
             }
-        });
+        })?;
+        turn.passed();
+        return Ok(flaky);
     }
     Ok(0)
 }
@@ -1377,6 +1390,10 @@ mod tests {
     use crate::junit::CaseStatus::{Error, Failed, Passed, Skipped};
     use crate::model::{Acceptance, CardSpec};
 
+    fn turn() -> Turn {
+        crate::uxview::Shared::default().check("C00001", 3)
+    }
+
     fn criterion(min: i64) -> DoneCriterion {
         DoneCriterion {
             runner: PYTEST.into(),
@@ -2082,7 +2099,7 @@ mod tests {
             required_test_ids: &ids,
             proofs: None,
         };
-        let report = run(local, &job, None, &[], &Default::default());
+        let report = run(local, &job, None, &[], &Default::default(), &turn());
         match report.result {
             CheckResult::Pass => None,
             CheckResult::Fail(why) => {
@@ -2288,7 +2305,7 @@ mod tests {
                 required_test_ids: &[],
                 proofs: None,
             };
-            let result = run(local, &job, None, &[], &Default::default()).result;
+            let result = run(local, &job, None, &[], &Default::default(), &turn()).result;
             (result, std::fs::read(&runs).map_or(0, |r| r.len()))
         };
         let fails = |why: &str| CheckResult::Fail(why.into());
@@ -2396,7 +2413,14 @@ mod tests {
                 required_test_ids: &ids,
                 proofs: None,
             };
-            run(&local, &job, Some(&criterion(1)), &[], &Default::default())
+            run(
+                &local,
+                &job,
+                Some(&criterion(1)),
+                &[],
+                &Default::default(),
+                &turn(),
+            )
         };
         let missing_fix = check(&snapshot("a", "a - b"));
         assert_eq!(missing_fix.stage, ACCEPTANCE);

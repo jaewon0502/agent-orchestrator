@@ -1,11 +1,16 @@
-//! The step a card is in while no worker is on it (DESIGN.md §26.2): what the manager does with
-//! it now, or does next.
+//! The step a card is in while no worker is on it, and what the manager does for a goal itself
+//! (DESIGN.md §26.2): what it does now, or does next.
 
-use orch_contract::{ActivityVerb, CardRow, CardState, MessageKey, MessageRef, Scalar};
+use std::collections::HashMap;
+
+use orch_contract::{ActivityVerb, CardRow, CardState, MessageKey, MessageRef, Milestone, Scalar};
 use orch_store::read::{self, CardFilter};
 use orch_store::{Connection, StoreError};
+use serde_json::Value;
 
 use super::settings::message;
+use super::snapshot::text_enum;
+use super::underway::{Count, Review, Underway};
 use crate::manager::codec::card_from_row;
 use crate::manager::rules::test_card_ids;
 
@@ -14,17 +19,131 @@ use crate::manager::rules::test_card_ids;
 pub(super) fn step(
     conn: &Connection,
     card: &CardRow,
+    underway: &Underway,
 ) -> Result<Option<(ActivityVerb, MessageRef)>, StoreError> {
+    let turn = underway.review.as_ref();
+    let turn = turn.filter(|(id, _)| *id == card.card_id).map(|(_, r)| *r);
+    if let Some(Review::Prove(count)) = turn {
+        let proving = message(MessageKey::ProofProgress, &counted(count));
+        return Ok(Some((ActivityVerb::Proving, proving)));
+    }
     let (verb, key) = match card.state {
-        CardState::Checking => (ActivityVerb::Checking, MessageKey::StageChecking),
+        CardState::Checking => {
+            if let Some(Review::Check(count)) = turn {
+                let checking = message(MessageKey::StageCheckProgress, &counted(count));
+                return Ok(Some((ActivityVerb::Checking, checking)));
+            }
+            (ActivityVerb::Checking, MessageKey::StageChecking)
+        }
         CardState::RedCheck => return red_check(conn, card).map(Some),
-        CardState::Judging => (ActivityVerb::Judging, MessageKey::StageJudging),
+        CardState::Judging => {
+            // Until its turn comes, the row keeps what came of the last step.
+            let before = match turn {
+                None => before_judge(conn, card)?,
+                Some(_) => None,
+            };
+            let stage = before.unwrap_or_else(|| message(MessageKey::StageJudging, &[]));
+            return Ok(Some((ActivityVerb::Judging, stage)));
+        }
         CardState::Queued => (ActivityVerb::Merging, MessageKey::StageQueued),
+        CardState::Merging if turn == Some(Review::Recheck) => {
+            (ActivityVerb::Merging, MessageKey::StageMergeRecheck)
+        }
         CardState::Merging => (ActivityVerb::Merging, MessageKey::StageMerging),
         CardState::WaitingEnv => (ActivityVerb::WaitingEnv, MessageKey::StageWaitingEnv),
         _ => return Ok(None),
     };
     Ok(Some((verb, message(key, &[]))))
+}
+
+fn int(n: usize) -> Scalar {
+    Scalar::Int(i64::try_from(n).unwrap_or(i64::MAX))
+}
+
+fn counted(count: Count) -> [(&'static str, Scalar); 2] {
+    [("done", int(count.done)), ("total", int(count.total))]
+}
+
+/// What came last of a card that waits for a judge: an answer that decided nothing, or its
+/// checks.
+fn before_judge(conn: &Connection, card: &CardRow) -> Result<Option<MessageRef>, StoreError> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT (SELECT v.verdict FROM verdicts v WHERE v.card_id = a.card_id \
+                 AND v.attempt_id = a.id ORDER BY v.created_at DESC, v.rowid DESC LIMIT 1), \
+             (SELECT r.report FROM check_results r JOIN cards c ON c.repo_id = r.repo_id \
+                 WHERE c.id = a.card_id AND r.purpose = 'attempt' AND r.from_tree = a.start_tree \
+                 AND r.tree = a.result_tree AND r.outcome IN ('pass', 'flaky') \
+                 ORDER BY r.checked_at DESC, r.id DESC LIMIT 1) \
+         FROM attempts a WHERE a.card_id = ?1 ORDER BY a.started_at DESC, a.rowid DESC LIMIT 1",
+    )?;
+    let mut rows = stmt.query([&card.card_id])?;
+    let Some(row) = rows.next()? else {
+        return Ok(None);
+    };
+    if row.get::<_, Option<String>>(0)?.as_deref() == Some("ERROR") {
+        return Ok(Some(message(MessageKey::StageJudgeError, &[])));
+    }
+    let report: Option<Value> = row
+        .get::<_, Option<String>>(1)?
+        .and_then(|report| serde_json::from_str(&report).ok());
+    // A check an older version stored does not say what ran.
+    let ran = report.as_ref().and_then(|r| r["ran"].as_array());
+    Ok(ran.map(|ran| message(MessageKey::StageChecksPassed, &[("total", int(ran.len()))])))
+}
+
+/// The line of a card that goes back to a worker because its last merge met a conflict. A
+/// failure of an attempt after that says more.
+pub(super) fn conflict(conn: &Connection, card_id: &str) -> Result<Option<MessageRef>, StoreError> {
+    let met: bool = conn
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM merges m WHERE m.card_id = ?1 AND m.status = 'conflict' \
+             AND NOT EXISTS (SELECT 1 FROM attempts a WHERE a.card_id = ?1 \
+                 AND a.ended_at > m.updated_at))",
+        )?
+        .query_row([card_id], |r| r.get(0))?;
+    Ok(met.then(|| message(MessageKey::StageMergeConflict, &[])))
+}
+
+/// What the manager does for each goal that runs, and not for one of its cards: the proofs of a
+/// milestone. That they are all there is told until the next merge.
+pub(super) fn goals(
+    conn: &Connection,
+    underway: &Underway,
+) -> Result<HashMap<String, MessageRef>, StoreError> {
+    let mut stages = HashMap::new();
+    if orch_store::user_version(conn)? < 4 {
+        return Ok(stages);
+    }
+    let mut stmt = conn.prepare(
+        "SELECT b.goal_id, b.milestone, COUNT(*) FROM goals g \
+         JOIN proof_bundles b ON b.id = (SELECT l.id FROM proof_bundles l \
+             WHERE l.goal_id = g.id AND l.card_id IS NULL \
+             ORDER BY l.created_at DESC, l.rowid DESC LIMIT 1) \
+         JOIN proof_artifacts a ON a.bundle_id = b.id \
+         WHERE g.phase = 'running' AND NOT EXISTS (SELECT 1 FROM cards c \
+             JOIN merges m ON m.card_id = c.id WHERE c.goal_id = g.id \
+             AND m.status = 'merged' AND m.merged_at > b.created_at) \
+         GROUP BY b.id HAVING MIN(a.status = 'pass' AND NOT a.flaky)",
+    )?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        if let Some(milestone) = text_enum::<Milestone>(&row.get::<_, String>(1)?) {
+            let done = [
+                ("milestone", Scalar::Str(milestone.as_str().to_owned())),
+                ("total", Scalar::Int(row.get(2)?)),
+            ];
+            let done = message(MessageKey::StageMilestoneProofDone, &done);
+            stages.insert(row.get(0)?, done);
+        }
+    }
+    if let Some(run) = underway.proofs.as_ref().filter(|run| run.count.total > 0) {
+        let [done, total] = counted(run.count);
+        let milestone = Scalar::Str(run.milestone.as_str().to_owned());
+        let proving = [done, ("milestone", milestone), total];
+        let proving = message(MessageKey::StageMilestoneProof, &proving);
+        stages.insert(run.goal_id.clone(), proving);
+    }
+    Ok(stages)
 }
 
 /// How many new tests must fail without the work they are for (§30 X34).
@@ -41,9 +160,9 @@ fn red_check(conn: &Connection, card: &CardRow) -> Result<(ActivityVerb, Message
         .iter()
         .find(|c| c.id == card.card_id)
         .map_or(0, |c| test_card_ids(c, &cards).len());
-    let stage = match i64::try_from(tests) {
-        Ok(n) if n > 0 => message(MessageKey::StageRedCheck, &[("tests", Scalar::Int(n))]),
-        _ => message(MessageKey::StageChecking, &[]),
+    let stage = match tests {
+        0 => message(MessageKey::StageChecking, &[]),
+        n => message(MessageKey::StageRedCheck, &[("tests", int(n))]),
     };
     Ok((ActivityVerb::Checking, stage))
 }

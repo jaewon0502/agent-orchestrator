@@ -681,6 +681,10 @@ impl Engine<'_> {
         match outcome {
             CommitOutcome::Merged => {
                 self.after_merge(&c.id)?;
+                // A test card came to its end when it was pinned.
+                if c.spec.kind != CardKind::Test {
+                    crate::estimate::record_card(self.conn, &c.id, now);
+                }
                 self.settle_goals(true, self.local.map(|_| c.goal_id.as_str()))?;
             }
             CommitOutcome::Requeued => {}

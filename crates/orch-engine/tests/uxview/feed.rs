@@ -10,7 +10,7 @@ use orch_contract::{
 use orch_engine::human::wire;
 use orch_engine::manager::codec::spec_to_value;
 use orch_engine::model::{Acceptance, CardKind, CardSpec};
-use orch_engine::uxview::{self, Catchup, EngineFacts, Feed, RING, TodoVersions};
+use orch_engine::uxview::{self, Catchup, Count, EngineFacts, Feed, RING, Review, TodoVersions};
 
 use super::{DAY, Db, NOW, assert_could_send, db, facts, ids};
 
@@ -766,6 +766,190 @@ fn a_card_that_goes_again_says_what_its_last_check_failed() {
     db.goal("G00002", "active", "Other");
     step(&db, &mut feed, NOW + 4.0);
     assert_eq!(feed.snapshot().cards[0].activity, Some(line));
+}
+
+/// §27.12: a card in review says how far its checks, its proofs, its judge and its merge are.
+#[test]
+fn a_card_in_review_says_how_far_it_is() {
+    let db = db();
+    db.goal("G00001", "active", "Goal");
+    db.card("C00001", "G00001", "checking", None, 50.0);
+    spec(
+        &db,
+        "C00001",
+        &CardSpec::new("chore", CardKind::Chore, "t", "g"),
+    );
+    db.attempt("A00001", "C00001", 60.0, Some(90.0));
+    set(&db, "UPDATE attempts SET result_tree = 'r'");
+    let line = |state_now: &str, review: Option<Review>| {
+        state(&db, "C00001", state_now);
+        let mut facts = facts();
+        facts.underway.review = review.map(|review| ("C00001".to_owned(), review));
+        let mut versions = TodoVersions::new();
+        let snap = uxview::explained(&db.conn, &facts, NOW, &mut versions).expect("snapshot");
+        let line = snap.cards[0].activity.clone().expect("a line");
+        let stage = line.stage.expect("a stage");
+        let args = stage.args.into_values().collect::<Vec<_>>();
+        (line.verb, stage.key, args)
+    };
+    let count = |done, total| vec![Scalar::Int(done), Scalar::Int(total)];
+    use ActivityVerb::{Checking, Judging, Merging, Proving};
+    let some = Count { done: 1, total: 3 };
+    for (at, review, shown) in [
+        (
+            "checking",
+            Some(Review::Check(some)),
+            (Checking, MessageKey::StageCheckProgress, count(1, 3)),
+        ),
+        // Another card has its turn.
+        (
+            "checking",
+            None,
+            (Checking, MessageKey::StageChecking, vec![]),
+        ),
+        (
+            "checking",
+            Some(Review::Prove(some)),
+            (Proving, MessageKey::ProofProgress, count(1, 3)),
+        ),
+        (
+            "judging",
+            Some(Review::Judge),
+            (Judging, MessageKey::StageJudging, vec![]),
+        ),
+        (
+            "merging",
+            Some(Review::Recheck),
+            (Merging, MessageKey::StageMergeRecheck, vec![]),
+        ),
+        ("merging", None, (Merging, MessageKey::StageMerging, vec![])),
+    ] {
+        assert_eq!(line(at, review), shown, "{at} {review:?}");
+    }
+
+    // Until a judge takes it, the last result stays (§26.2).
+    set(
+        &db,
+        "INSERT INTO check_results (repo_id, purpose, from_tree, tree, config_key, outcome, \
+         report, card_id, attempt_id, checked_at) VALUES ('R00001', 'attempt', 't', 'r', 'k', \
+         'pass', '{\"ran\": [\"nonexec\", \"full_test\"]}', 'C00001', 'A00001', 91.0)",
+    );
+    let passed = MessageKey::StageChecksPassed;
+    assert_eq!(
+        line("judging", None),
+        (Judging, passed, vec![Scalar::Int(2)])
+    );
+    set(
+        &db,
+        "INSERT INTO verdicts (id, card_id, attempt_id, head_sha, patch_id, diff_sha256, \
+         verifier_offering, diversity, rubric_version, verdict, findings, repro_tests, \
+         created_at) VALUES ('V1', 'C00001', 'A00001', 'h', 'p', 'd', 'v', 'cross_vendor', \
+         'r', 'ERROR', '[]', '[]', 92.0)",
+    );
+    let error = MessageKey::StageJudgeError;
+    assert_eq!(line("judging", None), (Judging, error, vec![]));
+
+    // A conflict sends it back to a worker, until that one ends.
+    db.merge("M1", "C00001", 95.0);
+    set(
+        &db,
+        "UPDATE merges SET status = 'conflict', merged_at = NULL",
+    );
+    assert_eq!(line("ready", None).1, MessageKey::StageMergeConflict);
+    db.attempt("A00002", "C00001", 96.0, None);
+    assert_eq!(line("running", None).1, MessageKey::StageMergeConflict);
+}
+
+/// §26.13: what is left of a goal and of its cards comes from what they took before, and moves
+/// on once a minute, not with every write.
+#[test]
+fn what_is_left_is_told_from_the_records_and_moves_once_a_minute() {
+    let mut db = db();
+    db.goal("G00001", "active", "Goal");
+    set(&db, "UPDATE goals SET phase = 'running'");
+    let chore = CardSpec::new("chore", CardKind::Chore, "t", "g");
+    for (id, card) in [("C00001", "running"), ("C00002", "waiting")] {
+        db.card(id, "G00001", card, None, 50.0);
+        spec(&db, id, &chore);
+    }
+    db.conn
+        .execute("UPDATE cards SET created_at = ?", [NOW - 90.0])
+        .expect("launched");
+    db.attempt("A00001", "C00001", NOW - 70.0, None);
+    let left = |feed: &Feed| {
+        let snap = feed.snapshot();
+        let of = |eta: Option<orch_contract::EtaEstimate>| {
+            let eta = eta?;
+            assert!(eta.from_history && !eta.provisional);
+            Some((eta.elapsed_s, eta.min_s?, eta.max_s?))
+        };
+        (of(snap.goals[0].eta.clone()), of(snap.cards[0].eta.clone()))
+    };
+    let mut feed = start(&db);
+    assert_eq!(left(&feed), (None, None), "nothing was measured");
+
+    let records = |db: &mut Db, stage: &str, size: Option<&str>, n: usize| {
+        orch_store::write(&mut db.conn, |tx| {
+            let model = (stage == "chore_to_end").then_some("claude-opus");
+            for took in [100.0, 300.0, 400.0, 500.0, 9000.0].into_iter().take(n) {
+                orch_store::v4::record_duration_stat(tx, stage, model, size, took, 1.0)?;
+            }
+            Ok(())
+        })
+        .expect("records");
+    };
+    records(&mut db, "goal_card", None, 4);
+    step(&db, &mut feed, NOW);
+    assert_eq!(left(&feed).0, None, "four are too few");
+    set(&db, "DELETE FROM duration_stats");
+    records(&mut db, "goal_card", None, 5);
+    records(&mut db, "chore_to_end", Some("small"), 5);
+    step(&db, &mut feed, NOW);
+    let goal = Some((60, 540, 940));
+    assert_eq!(left(&feed), (goal, Some((60, 240, 440))));
+    assert_eq!(feed.snapshot().cards[1].eta, None, "it did not begin");
+
+    // A write in between tells nothing new of the goal.
+    db.goal("G00002", "active", "Other");
+    let sent = step(&db, &mut feed, NOW + 5.0);
+    let of_goal = |e: &&UxEvent| matches!(&e.body, UxEventBody::GoalUpsert { goal } if goal.goal_id == "G00001");
+    assert_eq!(sent.iter().filter(of_goal).count(), 0);
+    // With nothing written it goes on all the same.
+    assert!(step(&db, &mut feed, NOW + 40.0).is_empty());
+    step(&db, &mut feed, NOW + 70.0);
+    assert_eq!(left(&feed), (Some((120, 480, 880)), Some((120, 180, 380))));
+
+    // In review the time since the end of the attempt counts.
+    records(&mut db, "chore_review", Some("small"), 5);
+    db.conn
+        .execute("UPDATE attempts SET ended_at = ?", [NOW + 70.0])
+        .expect("ended");
+    state(&db, "C00001", "checking");
+    step(&db, &mut feed, NOW + 71.0);
+    let eta = feed.snapshot().cards[0].eta.clone().expect("an estimate");
+    assert_eq!(
+        (eta.stage.as_str(), eta.elapsed_s, eta.min_s, eta.max_s),
+        ("review", 0, Some(300), Some(500))
+    );
+
+    // Past the range only a reason is left, when there is one.
+    step(&db, &mut feed, NOW + 2000.0);
+    assert_eq!(feed.snapshot().goals[0].eta, None);
+    db.attempt("A00000", "C00001", 10.0, Some(20.0));
+    step(&db, &mut feed, NOW + 2001.0);
+    let late = feed.snapshot().goals[0].eta.clone().expect("a reason");
+    assert_eq!((late.min_s, late.max_s), (None, None));
+    let why = late.overrun_reason.expect("why");
+    assert_eq!(why.key, MessageKey::EtaOverrunRetrying);
+    assert_eq!(why.args["retries"], Scalar::Int(1));
+
+    // A person decides: how long that takes is nothing the records know.
+    set(
+        &db,
+        "UPDATE cards SET state = 'held', hold_kind = 'card_problem'",
+    );
+    step(&db, &mut feed, NOW + 2003.0);
+    assert_eq!(feed.snapshot().goals[0].eta, None);
 }
 
 /// §27.6: what finished is told once, by the refresh that first sees it.

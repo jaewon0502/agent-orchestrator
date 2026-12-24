@@ -5,6 +5,7 @@
 //! strictly inside `proof_root`, stripped of control characters, redacted for secrets, and
 //! bounded to protect the human-socket wire limit.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
@@ -552,7 +553,7 @@ pub fn run_cli_proofs(
     if !req.steps.iter().any(|s| s.kind == ProofKind::CliTranscript) {
         return Err(CliProofError::Invalid("no cli_transcript steps to run"));
     }
-    let mut bundle = execute_cli_proofs(req, &|| false)?;
+    let mut bundle = execute_cli_proofs(req, &|| false, &|_, _| {})?;
     let issued_ids = store_bundle(conn, &bundle)?;
     for (artifact, id) in bundle.artifacts.iter_mut().zip(issued_ids) {
         artifact.artifact_id = id;
@@ -564,13 +565,15 @@ pub fn run_cli_proofs(
 /// The part of [`run_cli_proofs`] that needs no database, for a thread of its own: run the
 /// steps and write their transcripts. The artifacts have no stored id yet. A step this engine
 /// cannot run is in the bundle as not run, which is no pass (§27.8 rule 15). Once `stopped`
-/// says so the commands end, and the bundle says nothing.
+/// says so the commands end, and the bundle says nothing. `told` hears how many of the steps that
+/// run here are done, and of how many.
 ///
 /// # Errors
 /// Returns [`CliProofError`] on invalid inputs or an I/O error.
 pub(crate) fn execute_cli_proofs(
     req: &CliProofRunRequest<'_>,
     stopped: &dyn Fn() -> bool,
+    told: &dyn Fn(usize, usize),
 ) -> Result<ProofBundle, CliProofError> {
     if !valid_id(req.bundle_id)
         || parse_id(req.goal_id, Some(Kind::Goal)).is_err()
@@ -594,8 +597,18 @@ pub(crate) fn execute_cli_proofs(
             return Err(CliProofError::Invalid("proof step missing command"));
         }
     }
-    let first = run_round(req, stopped)?;
-    let second = run_round(req, stopped)?;
+    let scored = |s: &ProofStep| req.scores.iter().any(|of| of.proof_id == s.proof_id);
+    let runs = |s: &&ProofStep| drives(s.kind) || (s.kind == ProofKind::Metric && scored(s));
+    let total = req.steps.iter().filter(runs).count();
+    let done = Cell::new(0);
+    let proved = || {
+        done.set(done.get() + 1);
+        told(done.get(), total);
+    };
+    told(0, total);
+    let first = run_round(req, stopped, &|| {})?;
+    // A step is proved by both of its runs.
+    let second = run_round(req, stopped, &proved)?;
 
     let mut artifacts = Vec::with_capacity(req.steps.len());
     let mut used_filenames = HashSet::new();
@@ -610,6 +623,9 @@ pub(crate) fn execute_cli_proofs(
         );
         if step.kind == ProofKind::Metric {
             artifacts.extend(metric::prove(req, step, idx, &safe_name, stopped)?);
+            if scored(step) {
+                proved();
+            }
             continue;
         }
         let Some(cmd) = driven_command(step) else {
@@ -720,10 +736,12 @@ fn driven_command(step: &ProofStep) -> Option<&CommandSpec> {
 
 /// Run every CLI step once, in order, in a fresh copy of the tree with a HOME and TMPDIR of
 /// its own: a later step sees what an earlier one left, but no round sees another's files, so
-/// two rounds that differ mean the product does. A step that is not run has an empty result.
+/// two rounds that differ mean the product does. A step that is not run has an empty result;
+/// each other one calls `ran`.
 fn run_round(
     req: &CliProofRunRequest<'_>,
     stopped: &dyn Fn() -> bool,
+    ran: &dyn Fn(),
 ) -> Result<Vec<CliExecution>, CliProofError> {
     let scratch = tempfile::Builder::new()
         .prefix("orch-proof-run-")
@@ -737,17 +755,20 @@ fn run_round(
             let Some(cmd) = driven_command(step) else {
                 return CliExecution::default();
             };
-            if step.kind == ProofKind::HttpCheck {
-                return http::run(&round, step, cmd, stopped);
-            }
-            run_one_cli_step(
-                &round,
-                cmd,
-                step.stdin.as_deref(),
-                &step.expect,
-                MAX_CLI_TIMEOUT_S,
-                stopped,
-            )
+            let result = if step.kind == ProofKind::HttpCheck {
+                http::run(&round, step, cmd, stopped)
+            } else {
+                run_one_cli_step(
+                    &round,
+                    cmd,
+                    step.stdin.as_deref(),
+                    &step.expect,
+                    MAX_CLI_TIMEOUT_S,
+                    stopped,
+                )
+            };
+            ran();
+            result
         })
         .collect())
 }
@@ -1959,6 +1980,7 @@ mod tests {
                 now: 500.0,
             },
             &|| false,
+            &|_, _| {},
         )
         .unwrap();
         assert!(bundle_gate_passed(&bundle), "{:?}", bundle.artifacts);

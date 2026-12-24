@@ -816,6 +816,8 @@ fn a_goal_goes_from_a_sentence_to_its_landing_and_back_on_the_real_screen() {
     let steps = [
         "blueprint",
         "build",
+        "build_review",
+        "build_to_end",
         "check",
         "goal",
         "goal_card",
@@ -825,6 +827,8 @@ fn a_goal_goes_from_a_sentence_to_its_landing_and_back_on_the_real_screen() {
         "proof",
         "questions",
         "test",
+        "test_review",
+        "test_to_end",
     ];
     assert_eq!(home.timed(), steps);
     // The briefing shows the success and the error path, and all that a proof printed.

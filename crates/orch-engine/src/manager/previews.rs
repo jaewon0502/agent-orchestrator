@@ -610,7 +610,9 @@ pub(super) mod tests {
     use std::ffi::OsStr;
     use std::time::{Duration, Instant};
 
-    use orch_contract::{ActionSpec, Blueprint, Snapshot, TodoItem, TodoKind, Urgency};
+    use orch_contract::{
+        ActionSpec, Blueprint, MessageKey, Scalar, Snapshot, TodoItem, TodoKind, Urgency,
+    };
     use serde_json::Value;
 
     use super::*;
@@ -831,6 +833,59 @@ pub(super) mod tests {
             };
             Ok(row.actions[1].copy.clone().ok_or("no command")?)
         }
+    }
+
+    /// §27.12: after its last card a milestone says how many of its proofs are done.
+    #[test]
+    fn a_goal_says_how_far_the_proofs_of_its_milestone_are() -> Test {
+        let mut room = Room::new(vec![shows()])?;
+        let go = room.paths.root.join("go");
+        let waits = format!("while [ ! -e '{}' ]; do sleep 0.02; done", go.display());
+        let again = step("p2", "success", &["/bin/sh", "-c", &waits], None, 0);
+        save_blueprint(
+            &mut room.db,
+            &Blueprint {
+                version: 2,
+                ..blueprint(vec![shows(), again])?
+            },
+        )
+        .map_err(|e| format!("{e:?}"))?;
+        let underway = crate::uxview::Shared::default();
+        room.proofs = Proofs::telling(underway.clone());
+        let line = |room: &Room| -> Test<_> {
+            let facts = EngineFacts {
+                underway: underway.now(),
+                ..EngineFacts::new("run", 1.0)
+            };
+            let mut versions = TodoVersions::new();
+            let snap = crate::uxview::explained(&room.db, &facts, 40.0, &mut versions)?;
+            let stage = snap.goals[0].stage.clone();
+            Ok(stage.map(|s| (s.key, s.args.into_values().collect::<Vec<_>>())))
+        };
+        assert_eq!(line(&room)?, None);
+
+        room.tick()?;
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while line(&room)?.is_none() {
+            assert!(Instant::now() < deadline, "it never started");
+        }
+        let m1 = Scalar::Str("M1".to_owned());
+        let int = Scalar::Int;
+        let none = (
+            MessageKey::StageMilestoneProof,
+            vec![int(0), m1.clone(), int(2)],
+        );
+        assert_eq!(line(&room)?, Some(none), "one run of a proof shows nothing");
+        fs::write(&go, "")?;
+        room.rest()?;
+        let done = (MessageKey::StageMilestoneProofDone, vec![m1, int(2)]);
+        assert_eq!(line(&room)?, Some(done));
+
+        // The next merge has more to say.
+        room.db
+            .execute("UPDATE merges SET merged_at = 20 WHERE id = 'M1'", [])?;
+        assert_eq!(line(&room)?, None);
+        Ok(())
     }
 
     #[test]

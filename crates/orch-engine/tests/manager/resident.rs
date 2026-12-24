@@ -273,6 +273,19 @@ fn resident_runs_red_pin_build_review_and_merge_without_named_commands() {
     assert_eq!(f.calls.get(), 2);
     assert_eq!(judge.calls, 2);
     assert_eq!(f.records(), 2);
+    // How long each card took to its end teaches what is left of the next one (§26.13).
+    let mut taught = f
+        .conn
+        .prepare(
+            "SELECT stage FROM duration_stats WHERE stage LIKE '%_to_end' \
+             OR stage LIKE '%_review' ORDER BY stage",
+        )
+        .unwrap();
+    let taught = taught.query_map([], |r| r.get::<_, String>(0)).unwrap();
+    assert_eq!(
+        taught.collect::<Result<Vec<_>, _>>().unwrap(),
+        ["build_review", "build_to_end", "test_review", "test_to_end"]
+    );
     assert_eq!(f.git.rev_parse("refs/heads/main^").unwrap(), initial);
     // The commit is by the person whose repository it reaches.
     let args = ["log", "-1", "--format=%an <%ae>|%cn <%ce>", "main"];
@@ -3223,6 +3236,21 @@ fn answers(socket: &std::path::Path, lines: &[&str]) -> Vec<serde_json::Value> {
     lines.iter().map(one).collect()
 }
 
+/// Ask for the snapshot until the first card's line is at the stage `key`. Its arguments.
+fn at_stage(socket: &std::path::Path, key: &str, done: Option<i64>) -> serde_json::Value {
+    let started = std::time::Instant::now();
+    loop {
+        let snapshot = ask(socket, SNAPSHOT);
+        let stage = &snapshot["result"]["cards"][0]["activity"]["stage"];
+        let args = &stage["args"];
+        if stage["key"] == key && done.is_none_or(|n| args["done"] == n) {
+            return args.clone();
+        }
+        assert!(started.elapsed().as_secs() < 30, "never at {key}: {stage}");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 const SNAPSHOT: &str = r#"{"v":1,"id":"q-1","op":"ux_query","args":{"name":"snapshot"}}"#;
 
 fn act_line(action: &str) -> String {
@@ -3617,6 +3645,9 @@ fn a_person_is_answered_while_a_check_runs() {
             assert!(Instant::now() < deadline, "the check never started");
             std::thread::sleep(Duration::from_millis(10));
         }
+        // The change was inspected, and its one criterion runs.
+        let args = at_stage(&socket, "stage.check_progress", Some(1));
+        assert_eq!(args["total"], 2);
         // An action, unlike a query, is answered on the manager thread only.
         let started = Instant::now();
         (ask(&socket, &act_line("pause")), started.elapsed())
@@ -3706,6 +3737,7 @@ fn a_person_is_answered_while_a_merge_recheck_runs() {
             assert!(Instant::now() < deadline, "the recheck never started");
             std::thread::sleep(Duration::from_millis(10));
         }
+        at_stage(&socket, "stage.merge_recheck", None);
         let started = Instant::now();
         (ask(&socket, &act_line("pause")), started.elapsed())
     });

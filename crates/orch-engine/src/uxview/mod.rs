@@ -21,10 +21,14 @@ mod signals;
 mod snapshot;
 mod stage;
 mod todo;
+mod underway;
 
 pub use feed::{Catchup, Feed, HEARTBEAT_S, RING};
+pub(crate) use settings::message;
 pub use snapshot::{RECENT_MERGED, SnapshotError, explained, snapshot};
 pub use todo::TodoVersions;
+pub use underway::{Count, ProofRun, Review, Underway};
+pub(crate) use underway::{Shared, StepRun, Turn};
 
 use std::collections::BTreeSet;
 
@@ -91,6 +95,8 @@ pub struct EngineFacts {
     pub restarted_goals: BTreeSet<String>,
     /// The machines workers run on, as they were last measured (§18).
     pub places: Vec<PlaceRow>,
+    /// What the manager works on beside its own thread.
+    pub underway: Underway,
 }
 
 /// A plan of the control folder that differs from what was applied (§27.4 `control_apply`).
@@ -129,6 +135,7 @@ impl EngineFacts {
             quota_accounts: Vec::new(),
             restarted_goals: BTreeSet::new(),
             places: Vec::new(),
+            underway: Underway::default(),
         }
     }
 

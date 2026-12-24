@@ -27,6 +27,8 @@ use crate::manager::stall;
 
 /// §27.6: the events the engine keeps for a screen catching up; one further behind resyncs.
 pub const RING: usize = 1_000;
+/// How often an estimate of what is left moves on with nothing written (§26.13).
+const LEFT_EVERY_S: f64 = 60.0;
 /// §27.6: a subscribed screen hears from the engine at least this often.
 pub const HEARTBEAT_S: f64 = 5.0;
 
@@ -175,6 +177,13 @@ impl Feed {
         self.quota_deadline.is_some_and(|d| d.due(now))
     }
 
+    /// Whether an estimate on the screens is a minute old.
+    fn left_due(&self, now: f64) -> bool {
+        let goals = self.current.goals.iter().map(|g| &g.eta);
+        let mut left = goals.chain(self.current.cards.iter().map(|c| &c.eta));
+        now - self.last_checked_at >= LEFT_EVERY_S && left.any(Option::is_some)
+    }
+
     /// The snapshot after the last event sent.
     #[must_use]
     pub fn snapshot(&self) -> &Snapshot {
@@ -200,7 +209,8 @@ impl Feed {
     ) -> Result<usize, SnapshotError> {
         let seen = Seen::of(conn, facts, now)?;
         let retry_due = self.retry_deadline.is_some_and(|at| now >= at);
-        if seen == self.seen && !self.quota_due(facts, now) && !retry_due {
+        let waited = retry_due || self.left_due(now);
+        if seen == self.seen && !self.quota_due(facts, now) && !waited {
             return Ok(0);
         }
         let marks = Marks::read(conn)?;

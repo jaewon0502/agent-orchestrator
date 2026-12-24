@@ -1126,6 +1126,7 @@ fn a_checked_merge_goes_back_to_the_queue_for_an_undo() -> Test {
     let mut pump = Answering {
         desk: &desk,
         facts: &facts,
+        underway: &Shared::default(),
         clock: &At,
         running: 0,
         lease: facts.lease,

@@ -2945,6 +2945,92 @@ fn a_choice_of_the_person_does_not_end_the_call_that_writes_the_design() -> Test
     Ok(())
 }
 
+/// §25.1, §26.13: a wait for a model or for the preparation says when it began, and how long
+/// that took before once enough of it was measured.
+#[test]
+fn the_step_that_runs_says_since_when_and_how_long_it_took_before() -> Test {
+    use crate::human::server::{PeerContext, ServerOptions};
+    use crate::peercheck::{PeerLevel, PeerVerdict};
+    let anyone = || {
+        let verdict = || PeerVerdict {
+            level: PeerLevel::Operate,
+            reasons: Vec::new(),
+            agent: None,
+        };
+        ServerOptions::new(Arc::new(move |_| PeerContext::new(None, verdict())))
+    };
+    let mut room = Room::new(ApprovalMode::ReviewImportant)?;
+    let script = Script {
+        waits: true,
+        ..Script::default()
+    };
+    let go = room.python.with_file_name("go");
+    room.python(&format!(
+        "while [ ! -e '{}' ]; do sleep 0.02; done",
+        go.display()
+    ))?;
+    let mut db = orch_store::open(room.paths.db())?;
+    let running = |resident: &Resident<'_, Nothing>| {
+        let snap = resident.shown()?;
+        assert!(snap.phase0.len() < 2);
+        let eta = |eta: orch_contract::EtaEstimate| (eta.stage, eta.min_s, eta.max_s);
+        let run = snap.phase0.into_iter().next()?.running?;
+        Some((run.started_at, run.eta.map(eta)))
+    };
+    let (id, clock) = (room.goal.clone(), room.clock.now());
+    {
+        let mut measure = || None;
+        let mut resident = open(&room, &mut measure, &script);
+        resident.serve_humans(anyone())?;
+        step_until_asked(&mut resident, &script, 1);
+        assert_eq!(
+            running(&resident),
+            Some((clock, None)),
+            "nothing measured yet"
+        );
+
+        script.say(QUESTIONS);
+        settle(&mut resident);
+        assert_eq!(room.phase(), GoalPhase::Questioning);
+        assert_eq!(running(&resident), None, "it waits for the person");
+
+        let model: String = db.query_row(
+            "SELECT model_key FROM duration_stats WHERE stage = 'questions'",
+            [],
+            |r| r.get(0),
+        )?;
+        orch_store::write(&mut db, |tx| {
+            for took in [30.0, 40.0, 50.0, 60.0, 70.0] {
+                v4::record_duration_stat(tx, "blueprint", Some(&model), None, took, 1.0)?;
+                v4::record_duration_stat(tx, "prepare", None, None, 2.0 * took, 1.0)?;
+            }
+            Ok(())
+        })?;
+        room.clock.0.set(50.0);
+        session::finish_questions(&mut db, &id, 50.0).map_err(|e| format!("{e:?}"))?;
+        step_until_asked(&mut resident, &script, 2);
+        let writing = ("blueprint".to_owned(), Some(40), Some(60));
+        assert_eq!(running(&resident), Some((50.0, Some(writing))));
+        script.say(&design("Notes"));
+        settle(&mut resident);
+    }
+    room.confirm();
+    let mut measure = || None;
+    let mut resident = open(&room, &mut measure, &script);
+    resident.serve_humans(anyone())?;
+    step_until(&mut resident, || {
+        status_of(&room, PrepareStep::Baseline) == Some(StepStatus::Running)
+    });
+    let prepare = ("prepare".to_owned(), Some(80), Some(120));
+    assert_eq!(running(&resident), Some((50.0, Some(prepare))));
+    fs::write(&go, "")?;
+    script.say(&cards());
+    settle(&mut resident);
+    assert_eq!(room.phase(), GoalPhase::Launching);
+    assert_eq!(running(&resident), None);
+    Ok(())
+}
+
 /// Applies the test routes, whose judges come from two vendors, with `policy`.
 fn apply_settings(db: &mut Connection, policy: &str) -> Test {
     let folder = apply::tests::folder("[hosts.mac]\nkind = 'mac'\n", apply::tests::ROUTES);

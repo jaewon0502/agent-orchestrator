@@ -11,7 +11,7 @@ use orch_contract::{
     EngineHealth, EngineState, GoalPhase, GoalRow, HoldBrief, HoldKind, JudgeDiversity,
     LandingTarget, LeaseState, MessageRef, Milestone, MilestoneRow, OrchestrationView,
     Phase0Session, PlaybookKind, PremiseReport, RecoveryBanner, RunMode, Scalar, Snapshot,
-    StopState, TextOrigin, VerifyShare,
+    StageRun, StopState, TextOrigin, VerifyShare,
 };
 use orch_store::read::{self, AttemptRow, LineageRow, StopRow};
 use orch_store::{Connection, StoreError, notices, v4, work};
@@ -25,6 +25,7 @@ use super::{
 };
 use crate::activity::MAX_OBJECT_BYTES;
 use crate::control::PAUSE_KV_KEY;
+use crate::estimate;
 use crate::hold_actions::workspace_refusal;
 use crate::human::wire::MAX_MESSAGE_BYTES;
 use crate::manager::previews;
@@ -888,15 +889,58 @@ pub fn explained(
             .map(|(_, model)| model.clone());
     }
     let mut milestones = milestones(conn)?;
+    let mut goal_stages = stage::goals(conn, &facts.underway)?;
+    let mut left = estimate::goals_left(conn, now)?;
+    // No estimate of a wait for a person, for an account or for other work.
+    let goes_on = |card: &CardRow| {
+        let stalled = stalls.get(&card.card_id);
+        stalled.is_some_and(|stalled| stalled.why.goes_on(false))
+    };
+    let mut moving: BTreeSet<&str> = snap
+        .cards
+        .iter()
+        .filter(|c| goes_on(c))
+        .map(|c| c.goal_id.as_str())
+        .collect();
+    moving.extend(facts.underway.proofs.iter().map(|run| run.goal_id.as_str()));
     for goal in &mut snap.goals {
         goal.milestones = milestones.remove(&goal.goal_id).unwrap_or_default();
+        goal.stage = goal_stages.remove(&goal.goal_id);
+        goal.eta = left
+            .remove(&goal.goal_id)
+            .filter(|_| moving.contains(goal.goal_id.as_str()));
+    }
+    for session in &mut snap.phase0 {
+        let run = facts
+            .underway
+            .steps
+            .iter()
+            .find(|run| run.goal_id == session.goal_id);
+        if let Some(run) = run {
+            session.running = Some(StageRun {
+                started_at: run.started_at,
+                eta: estimate::step(conn, run)?,
+            });
+        }
     }
     for card in &mut snap.cards {
         let Some(stalled) = stalls.get(&card.card_id) else {
             continue;
         };
+        let works = matches!(
+            card.state,
+            CardState::Running
+                | CardState::Checking
+                | CardState::RedCheck
+                | CardState::Judging
+                | CardState::Queued
+                | CardState::Merging
+        );
+        if works && stalled.why.goes_on(false) {
+            card.eta = estimate::card_left(conn, &card.card_id, now)?;
+        }
         let step = match stalled.why {
-            Stall::Next | Stall::WaitingEnv => stage::step(conn, card)?,
+            Stall::Next | Stall::WaitingEnv => stage::step(conn, card, &facts.underway)?,
             _ => None,
         };
         let verb = match (&stalled.why, &step) {
@@ -914,7 +958,10 @@ pub fn explained(
         );
         let stage = match step {
             Some((_, stage)) => Some(stage),
-            None if again => diagnosis::last_result(conn, &card.card_id, &routes.offerings)?,
+            None if again => match stage::conflict(conn, &card.card_id)? {
+                None => diagnosis::last_result(conn, &card.card_id, &routes.offerings)?,
+                met => met,
+            },
             None => None,
         };
         let object = match &stalled.why {

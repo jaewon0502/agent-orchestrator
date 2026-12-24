@@ -170,7 +170,7 @@ impl Stall {
     /// Whether the manager takes the card on without a person, now or later. One that waits
     /// for another card does not count: that other card does if it goes on. `limit_ends`:
     /// an account's limit that is used up now has a reset ahead.
-    pub(super) fn goes_on(&self, limit_ends: bool) -> bool {
+    pub(crate) fn goes_on(&self, limit_ends: bool) -> bool {
         match self {
             // The checks of an undo end by themselves.
             Self::Running | Self::Retry { .. } | Self::UndoChecks | Self::Next => true,

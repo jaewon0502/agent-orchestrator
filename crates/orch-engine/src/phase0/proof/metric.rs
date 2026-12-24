@@ -496,6 +496,7 @@ print('trained')
                     now: 1.0,
                 },
                 &|| false,
+                &|_, _| {},
             );
             Ok(bundle.map_err(|e| format!("{e:?}"))?.artifacts)
         }

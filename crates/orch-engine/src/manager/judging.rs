@@ -525,6 +525,7 @@ impl Engine<'_> {
             acceptance_paths: &acceptance_paths,
             fix: delta.as_ref(),
         };
+        let turn = self.local.map(|checks| checks.underway.judge(&c.id));
         let started = std::time::Instant::now();
         let before = crate::control::newest_event(self.conn)?;
         let (outcome, (findings, repro_tests), spend) =
@@ -542,6 +543,7 @@ impl Engine<'_> {
                 (Ok(judge.judge(review)), Default::default(), None)
             };
         let took = started.elapsed().as_secs_f64();
+        drop(turn);
         // As in the reference's `_record_judge_run`, every run whose CLI was spawned
         // (`jr.started`) has one ledger row, whatever happens next: the usage it reported, an
         // answer that was then refused included, or 0 tokens when it never answered. A run
@@ -926,11 +928,14 @@ impl Engine<'_> {
         };
         self.drop_orphan_pins(std::slice::from_ref(c));
         match acceptance::pin(self.git, &input) {
-            Ok(pin) => write(self.conn, |tx| {
-                work::set_acceptance(tx, &c.id, &pin.git_ref, &pin.hashes_record(), now)?;
-                reset_answered(tx, c, cards, now)?;
-                state(tx, c, "pinned", now)
-            })?,
+            Ok(pin) => {
+                write(self.conn, |tx| {
+                    work::set_acceptance(tx, &c.id, &pin.git_ref, &pin.hashes_record(), now)?;
+                    reset_answered(tx, c, cards, now)?;
+                    state(tx, c, "pinned", now)
+                })?;
+                crate::estimate::record_card(self.conn, &c.id, now);
+            }
             Err(PinError::Canonical(_) | PinError::Lock(_)) => {
                 self.retry_at.insert(c.id.clone(), now + 60.0);
             }
