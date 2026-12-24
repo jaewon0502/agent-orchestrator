@@ -1361,16 +1361,19 @@ fn build_summary(inputs: &DiagnosisInputs) -> (MessageRef, MessageRef, MessageRe
         }
     };
 
-    let line3 = inputs.protected_edits.map_or_else(on_hold, |edits| {
-        msg(
+    let line3 = match inputs.protected_edits {
+        Some(edits) => msg(
             MessageKey::DiagnosisDiffSize,
             &[
                 ("files", Scalar::Int(files)),
                 ("protected_edits", Scalar::Int(edits)),
             ],
             Vec::new(),
-        )
-    });
+        ),
+        None if hold_kind == HoldKind::Strikes => on_hold(),
+        // No failures in a row hold it.
+        None => line1.clone(),
+    };
 
     (line1, line2, line3)
 }
@@ -1957,6 +1960,36 @@ mod tests {
         let many: Vec<&str> = many.iter().map(String::as_str).collect();
         let cut = third(Some(changed(&many, true)));
         assert_eq!(cut.key, MessageKey::BriefItemUnhold);
+    }
+
+    #[test]
+    fn a_hold_without_a_streak_and_without_a_change_to_read_names_no_streak() {
+        for (kind, reason, outcome, key) in [
+            (
+                "infra",
+                "the worker did not start",
+                "transient",
+                MessageKey::DiagnosisCheckNotRunRunnerCrashed,
+            ),
+            (
+                "blocked",
+                "blocked: spec_conflict",
+                "succeeded",
+                MessageKey::DiagnosisBlockedSpecConflict,
+            ),
+        ] {
+            let rows = Rows::new(kind, T1);
+            rows.attempt("C00001", 1, "one");
+            rows.conn
+                .execute("UPDATE cards SET hold_reason = ?1", [reason])
+                .unwrap();
+            rows.conn
+                .execute("UPDATE attempts SET outcome = ?1", [outcome])
+                .unwrap();
+            let (held, _, size) = rows.load("C00001").summary;
+            assert_eq!(held.key, key);
+            assert_eq!(size, held, "{kind}");
+        }
     }
 
     fn texts(lines: &[DisplayText]) -> Vec<&str> {
