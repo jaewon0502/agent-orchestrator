@@ -437,6 +437,41 @@ pub fn doctor(
     )?))
 }
 
+/// What the work of the last [`SPENT_DAYS`] days took (§12).
+pub struct Spent {
+    pub merged_cards: i64,
+    /// Tokens of all attempts of those cards, for each of them.
+    pub tokens_per_card: Option<f64>,
+    pub cache_read_share: Option<f64>,
+    /// The share of the tokens that went into work nobody kept.
+    pub waste_share: Option<f64>,
+}
+
+pub const SPENT_DAYS: u32 = 30;
+
+/// Read what the work took, or `None` before any work was measured.
+///
+/// # Errors
+/// The state cannot be read.
+pub fn spent(paths: &StatePaths, now: f64) -> Result<Option<Spent>> {
+    if !paths.db().exists() {
+        return Ok(None);
+    }
+    let conn = orch_store::open_read_only(paths.db())?;
+    let since = now - f64::from(SPENT_DAYS) * 86_400.0;
+    let report = orch_store::slop::report(&conn, Some(since))?;
+    Ok((report.total.tokens > 0)
+        .then(|| {
+            Ok::<_, orch_store::StoreError>(Spent {
+                merged_cards: report.merged_cards,
+                tokens_per_card: report.tokens_per_merged_card(),
+                cache_read_share: orch_store::slop::cache_read_share(&conn, since)?,
+                waste_share: report.waste_share(),
+            })
+        })
+        .transpose()?)
+}
+
 /// [`doctor`] on the manager's own connection.
 pub(super) fn record_doctor(
     conn: &mut orch_store::Connection,

@@ -253,6 +253,23 @@ pub(super) fn work(
     Ok((models(&runs, &offerings), limits))
 }
 
+/// What was paid beyond the subscriptions in the period; `None` when nothing was.
+pub(super) fn paid(
+    conn: &Connection,
+    goal_id: Option<&str>,
+    from: f64,
+    to: f64,
+) -> Result<Option<f64>, StoreError> {
+    Ok(conn.query_row(
+        "SELECT SUM(l.usd_est) FROM ledger l LEFT JOIN attempts a ON a.id = l.attempt_id \
+         LEFT JOIN cards c ON c.id = a.card_id \
+         WHERE l.paid = 1 AND l.ts >= ?2 AND l.ts <= ?3 \
+           AND (?1 IS NULL OR COALESCE(l.goal_id, c.goal_id) = ?1)",
+        (goal_id, from, to),
+        |r| r.get(0),
+    )?)
+}
+
 /// The companies of the judges whose PASS counted: one that can open the merge gate, on the
 /// work of a card that was kept. A PASS on work that was done again afterwards did not count.
 fn judges(
@@ -570,6 +587,37 @@ mod tests {
                 usage("gemini-pro", "google", (1, 1), false),
             ]
         );
+    }
+
+    #[test]
+    fn only_paid_calls_of_the_goal_and_the_period_are_money() {
+        let (_dir, mut conn) = setup();
+        attempt(&conn, "A1", "C00001", "claude-sonnet", None);
+        assert_eq!(goal_done(&mut conn).stats.api_usd_est, None);
+        // The other goal's.
+        conn.execute(
+            "INSERT INTO goals (id, repo_id, prompt, state, allowed_effects, created_at, updated_at) \
+             VALUES ('G9', 'R1', 'p', 'active', '[]', 0, 0)",
+            [],
+        )
+        .unwrap();
+        for (ts, attempt, goal, usd, paid) in [
+            (NOW - 100.0, Some("A1"), None, 0.25, Some(1)),
+            (NOW - 90.0, None, Some("G3"), 0.5, Some(1)),
+            (NOW - 80.0, None, Some("G9"), 4.0, Some(1)),
+            (NOW - 70.0, Some("A1"), None, 8.0, None),
+            (NOW + 10.0, Some("A1"), None, 16.0, Some(1)),
+        ] {
+            conn.execute(
+                "INSERT INTO ledger (ts, attempt_id, goal_id, offering_id, usd_est, paid) \
+                 VALUES (?1, ?2, ?3, 'o', ?4, ?5)",
+                (ts, attempt, goal, usd, paid),
+            )
+            .unwrap();
+        }
+        let spent = |goal| super::paid(&conn, goal, NOW - 200.0, NOW).unwrap();
+        assert_eq!(spent(Some("G3")), Some(0.75));
+        assert_eq!(spent(None), Some(4.75));
     }
 
     #[test]

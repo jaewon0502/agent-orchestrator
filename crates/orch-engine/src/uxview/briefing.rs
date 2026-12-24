@@ -392,6 +392,7 @@ pub fn generate_goal_done_briefing(
 
     let actions = goal_done_actions(undo_merge_id.is_some(), !standing.is_empty());
     let (models, limits) = facts::work(conn, Some(goal_id), period_from, period_to)?;
+    let api_usd_est = facts::paid(conn, Some(goal_id), period_from, period_to)?;
     let outputs = facts::outputs(conn, goal_id)?;
     let trusted_base = facts::trusted_base(conn, goal_id)?;
 
@@ -411,7 +412,7 @@ pub fn generate_goal_done_briefing(
                 holds_new,
                 duration_s,
                 limits,
-                api_usd_est: None,
+                api_usd_est,
                 models,
                 check_counts: None,
                 change_size: None,
@@ -566,6 +567,7 @@ pub fn generate_away_briefing(
     let duration_s = (now - since_at).max(0.0).round() as u64;
 
     let (models, limits) = facts::work(conn, None, since_at, now)?;
+    let api_usd_est = facts::paid(conn, None, since_at, now)?;
 
     let briefing = orch_store::write(conn, |tx| {
         let briefing_id = next_briefing_id(tx)?;
@@ -583,7 +585,7 @@ pub fn generate_away_briefing(
                 holds_new,
                 duration_s,
                 limits,
-                api_usd_est: None,
+                api_usd_est,
                 models,
                 check_counts: None,
                 change_size: None,
