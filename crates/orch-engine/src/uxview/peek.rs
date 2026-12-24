@@ -15,7 +15,7 @@ pub use orch_harness::event as harness_event;
 use orch_harness::event::{ErrorKind, Event, EventBody, RateStatus, ToolUse};
 use serde_json::Value;
 
-use crate::redact::{DEFAULT as DEFAULT_REDACTOR, Redactor};
+use crate::redact::{self, Redactor};
 
 /// Maximum timeline entries kept per attempt (matches `orch-tui` `HISTORY = 200`).
 pub const MAX_PEEK_ENTRIES: usize = 200;
@@ -62,7 +62,7 @@ impl Default for PeekStore {
 }
 
 impl PeekStore {
-    /// Create a store using the default pattern-based secret redactor.
+    /// Create a store using the redactor in force when a line comes.
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -155,8 +155,8 @@ impl PeekStore {
         if !at.is_finite() || !self.attempts.contains_key(attempt_id) {
             return;
         }
-        let redactor = self.redactor.clone();
-        let redactor_ref = redactor.as_deref().unwrap_or(&DEFAULT_REDACTOR);
+        let redactor = self.redactor.clone().unwrap_or_else(redact::current);
+        let redactor_ref = &*redactor;
         let Some(trace) = self.attempts.get_mut(attempt_id) else {
             return;
         };
@@ -283,8 +283,8 @@ impl PeekStore {
         if chunk.is_empty() || !self.attempts.contains_key(attempt_id) {
             return;
         }
-        let redactor = self.redactor.clone();
-        let redactor_ref = redactor.as_deref().unwrap_or(&DEFAULT_REDACTOR);
+        let redactor = self.redactor.clone().unwrap_or_else(redact::current);
+        let redactor_ref = &*redactor;
         let Some(trace) = self.attempts.get_mut(attempt_id) else {
             return;
         };
@@ -323,8 +323,8 @@ impl PeekStore {
 
     /// Flush any trailing incomplete raw log line when the attempt stream closes.
     pub fn finish_attempt(&mut self, attempt_id: &str) {
-        let redactor = self.redactor.clone();
-        let redactor_ref = redactor.as_deref().unwrap_or(&DEFAULT_REDACTOR);
+        let redactor = self.redactor.clone().unwrap_or_else(redact::current);
+        let redactor_ref = &*redactor;
         let Some(trace) = self.attempts.get_mut(attempt_id) else {
             return;
         };

@@ -163,6 +163,21 @@ impl Platform {
         Secrets::with_backend(self.backend, &self.paths, Arc::clone(&self.commands))
     }
 
+    /// Mask the person's kept values from now on in all this process writes and shows
+    /// (§6.4): those `orch cred add` stored and the webhook address `[alerts]` names. What
+    /// cannot be read is left out, and nothing uses it either.
+    pub fn mask_kept(&self, webhook: &str) {
+        let secrets = self.secrets();
+        let stored = setup_file::credentials(&self.paths);
+        let values: Vec<String> = stored
+            .iter()
+            .map(|(kind, _)| kind.as_str())
+            .chain((!webhook.is_empty()).then_some(webhook))
+            .filter_map(|account| secrets.read(account).ok())
+            .collect();
+        crate::redact::register(values.iter().map(String::as_str));
+    }
+
     /// Whether a person finished the promotion and has not gone back since.
     #[must_use]
     pub fn promoted(&self) -> bool {

@@ -232,6 +232,8 @@ pub struct Resident<'a, P> {
     jobs_seen: Option<(orch_contract::RunMode, f64)>,
     /// When to look next for a login that was lost or came back.
     logins_at: f64,
+    /// The kept values that are masked, by their dates, and the webhook's name.
+    masked: Option<(Vec<(String, f64)>, String)>,
     /// When to look next for something to tell the person outside the screen.
     tell_at: f64,
     telling: Option<std::thread::JoinHandle<()>>,
@@ -572,6 +574,7 @@ impl<'a, P: Pool> Resident<'a, P> {
             source_guard,
             jobs_seen: None,
             logins_at: 0.0,
+            masked: None,
             tell_at: 0.0,
             telling: None,
             humans: None,
@@ -1006,6 +1009,24 @@ impl<'a, P: Pool> Resident<'a, P> {
         })?)
     }
 
+    /// Mask the values the person stored, read again only when one was stored or renamed.
+    fn mask_kept(&mut self) {
+        let Some(platform) = self.board().and_then(Board::platform) else {
+            return;
+        };
+        let webhook = crate::manager::apply::applied_policy(&self.conn)
+            .map(|p| p.alerts.webhook_url_keychain_ref)
+            .unwrap_or_default();
+        let kept = (
+            crate::platform::setup_file::credentials(&platform.paths),
+            webhook,
+        );
+        if self.masked.as_ref() != Some(&kept) {
+            platform.mask_kept(&kept.1);
+            self.masked = Some(kept);
+        }
+    }
+
     /// Tell the person what is new since the last look, through the channels turned on in
     /// `[alerts]` (§11.3).
     fn tell(&mut self) -> Result<()> {
@@ -1261,6 +1282,7 @@ impl<'a, P: Pool> Resident<'a, P> {
         if now >= self.logins_at {
             self.logins_at = now + LOOK_EVERY;
             changed |= super::logins::sync(&mut self.conn, &self.paths, now)?;
+            self.mask_kept();
         }
         let paused = crate::control::paused(&self.conn)? || self.lease_loss_pause_pending;
         changed |= self.plan(!paused)?;

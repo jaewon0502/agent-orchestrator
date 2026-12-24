@@ -103,7 +103,7 @@ struct Session<A> {
     account: PathBuf,
     offering: Offering,
     adapter: A,
-    live: crate::redact::Redactor,
+    live: std::sync::Arc<crate::redact::Redactor>,
 }
 
 pub struct Subscription<A, G> {
@@ -218,7 +218,7 @@ impl<A: WorkerAdapter, G> Subscription<A, G> {
             account: account.to_owned(),
             offering: o.clone(),
             adapter,
-            live: crate::redact::Redactor::new([], []).expect("no secrets"),
+            live: crate::redact::current(),
         };
         let google = match login {
             Login::Claude => None,
@@ -281,11 +281,11 @@ impl<A: WorkerAdapter, G> Subscription<A, G> {
         self
     }
 
-    /// Supply registered secrets for live output checks (DESIGN §6.4).
+    /// Supply other registered secrets for live output checks than the process's (§6.4).
     /// Pattern-only matches in repository fixtures never abort a running turn.
     #[must_use]
     pub fn with_redactor(mut self, live: crate::redact::Redactor) -> Self {
-        self.session.live = live;
+        self.session.live = std::sync::Arc::new(live);
         self
     }
 
