@@ -74,7 +74,8 @@ fn wanted(
     now: f64,
 ) -> std::result::Result<BTreeSet<(String, String, String)>, StoreError> {
     let mut lost = conn.prepare(
-        "SELECT DISTINCT harness FROM offerings WHERE disabled = 1 AND disabled_reason = ?1",
+        "SELECT DISTINCT harness FROM offerings \
+         WHERE in_config = 1 AND disabled = 1 AND disabled_reason = ?1",
     )?;
     let mut rows = BTreeSet::new();
     for harness in lost.query_map([LOGIN_REQUIRED], |r| r.get::<_, String>(0))? {
@@ -164,6 +165,12 @@ mod tests {
         .unwrap();
         assert!(sync(&mut conn, &paths, 5.0).unwrap());
         assert_eq!(rows(&conn), [high("credential_missing:codex")]);
+
+        // The person took that CLI out of the routes: nothing needs its login any more.
+        conn.execute("UPDATE offerings SET in_config = 0 WHERE id = 'c1'", [])
+            .unwrap();
+        assert!(sync(&mut conn, &paths, 6.0).unwrap());
+        assert!(rows(&conn).is_empty());
     }
 
     #[test]
