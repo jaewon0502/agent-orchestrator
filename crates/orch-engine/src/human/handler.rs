@@ -61,8 +61,9 @@ use crate::feedback::{SubmitOutcome, submit_feedback};
 use crate::gitops::{Canonical, CollectOpts, Git, GitOptions, WIP_PREFIX, check_attempt_id};
 use crate::hold_actions::{
     EnableOutcome, HoldActionError, HoldActionOutcome, MAX_CARD_JSON_BYTES, MAX_HINT_CHARS,
-    accept_replan, complete_workspace_fix_with_tree, edit_card, record_workspace_opened_with_tree,
-    retry_with_hint, retry_with_route, skip_card, workspace_kv_key,
+    WorkspaceSource, accept_replan, complete_workspace_fix_with_tree, edit_card,
+    record_workspace_opened_with_tree, retry_with_hint, retry_with_route, skip_card,
+    workspace_kv_key,
 };
 use crate::manager::apply::ApplyFailure;
 use crate::manager::landing::{
@@ -2526,24 +2527,27 @@ impl Board {
         let abs_root = self.resolve_abs_state_root(conn)?;
         let git = Git::new(&abs_root.join("gitconfig"), GitOptions::default()).map_err(drop)?;
         let canonical = Canonical::new(git, Path::new(&repo.canonical_path));
-        let (base_sha, start_tree, source_tree) =
-            match orch_store::read::list_attempts_for_card(conn, card_id)
-                .map_err(drop)?
-                .pop()
-            {
-                Some(attempt) => {
-                    let source = attempt
-                        .result_tree
-                        .filter(|t| !t.trim().is_empty())
-                        .unwrap_or_else(|| attempt.start_tree.clone());
-                    (attempt.base_sha, attempt.start_tree, source)
-                }
-                None => {
-                    let main_sha = canonical.rev_parse("refs/heads/main").map_err(drop)?;
-                    let main_tree = canonical.tree_of(&main_sha).map_err(drop)?;
-                    (main_sha, main_tree.clone(), main_tree)
-                }
-            };
+        let last = orch_store::read::list_attempts_for_card(conn, card_id)
+            .map_err(drop)?
+            .pop();
+        let (base_sha, start_tree) = match &last {
+            Some(attempt) => (attempt.base_sha.clone(), attempt.start_tree.clone()),
+            None => {
+                let main_sha = canonical.rev_parse("refs/heads/main").map_err(drop)?;
+                let main_tree = canonical.tree_of(&main_sha).map_err(drop)?;
+                (main_sha, main_tree)
+            }
+        };
+        let submitted = last
+            .as_ref()
+            .and_then(|a| a.result_tree.as_deref())
+            .filter(|t| !t.trim().is_empty());
+        let mut source = WorkspaceSource {
+            base_sha: Some(&base_sha),
+            start_tree: Some(&start_tree),
+            source_tree: submitted.or(Some(&start_tree)),
+            attempt: last.as_ref().map(|a| a.id.as_str()),
+        };
 
         let human_root = abs_root.join("human");
         if human_root.exists() {
@@ -2558,45 +2562,78 @@ impl Board {
         }
         let ws_dir = human_root.join(card_id);
         let ws_str = ws_dir.to_str().ok_or(())?;
-        // Reuse an already-open, incomplete human repair workspace so pressing `4` a second time
-        // (which has no confirmation modal) never wipes unsaved edits.
-        if let Some(Value::Object(existing)) =
-            orch_store::read::kv_get(conn, &workspace_kv_key(card_id)).map_err(drop)?
-            && existing.get("completed_at").is_none_or(Value::is_null)
+        let folder = fs::symlink_metadata(&ws_dir).ok();
+        if folder.as_ref().is_some_and(|m| !m.is_dir()) {
+            return Err(());
+        }
+        // Reuse the folder so pressing `4` a second time (which has no confirmation modal)
+        // never wipes unsaved edits.
+        if folder.is_some()
+            && let Some(Value::Object(existing)) =
+                orch_store::read::kv_get(conn, &workspace_kv_key(card_id)).map_err(drop)?
             && existing
                 .get("path")
                 .and_then(Value::as_str)
                 .is_some_and(|p| p == ws_str)
             && existing.get("base_sha").and_then(Value::as_str).is_some()
             && existing.get("start_tree").and_then(Value::as_str).is_some()
-            && let Ok(meta) = fs::symlink_metadata(&ws_dir)
-            && !meta.file_type().is_symlink()
-            && meta.is_dir()
         {
-            return Ok(Ok(HoldActionOutcome::WorkspaceOpened {
-                card_id: card_id.to_owned(),
-                workspace_path: ws_str.to_owned(),
-            }));
-        }
-        if let Ok(meta) = fs::symlink_metadata(&ws_dir) {
-            if meta.file_type().is_symlink() || !meta.is_dir() {
-                return Err(());
+            if existing.get("completed_at").is_none_or(Value::is_null) {
+                return Ok(Ok(HoldActionOutcome::WorkspaceOpened {
+                    card_id: card_id.to_owned(),
+                    workspace_path: ws_str.to_owned(),
+                }));
             }
-            fs::remove_dir_all(&ws_dir).map_err(drop)?;
+            // The last attempt is what this folder handed back: the person goes on from it.
+            if existing
+                .get("attempt_id")
+                .and_then(Value::as_str)
+                .is_some_and(|id| source.attempt == Some(id))
+            {
+                return Ok(record_workspace_opened_with_tree(
+                    conn, card_id, ws_str, &source, now,
+                ));
+            }
         }
-        let branch = format!("human-{card_id}");
-        canonical
-            .materialize(&source_tree, &ws_dir, &branch, None)
-            .map_err(drop)?;
-        fs::set_permissions(&ws_dir, fs::Permissions::from_mode(0o700)).map_err(drop)?;
+        // A worker ran after this folder was handed back. What the person wrote in it stays
+        // beside the new one.
+        if folder.is_some() {
+            let aside = (1u32..)
+                .map(|n| human_root.join(format!("{card_id}.{n}")))
+                .find(|path| fs::symlink_metadata(path).is_err())
+                .ok_or(())?;
+            fs::rename(&ws_dir, aside).map_err(drop)?;
+        }
+        // An editor may run a file such as `.vscode/tasks.json` as soon as the folder opens.
+        let cleaned = match submitted {
+            Some(tree) => {
+                let rules = hand_over_rules(conn, &card)?;
+                crate::manager::checker::put_back_protected(
+                    &canonical,
+                    &rules.card.spec,
+                    &start_tree,
+                    tree,
+                    &rules.acceptance_paths,
+                    rules.full_test.as_ref(),
+                )
+                .map_err(drop)?
+            }
+            None => start_tree.clone(),
+        };
+        source.source_tree = Some(&cleaned);
+        let made = canonical
+            .materialize(&cleaned, &ws_dir, &format!("human-{card_id}"), None)
+            .map_err(drop)
+            .and_then(|_| {
+                fs::set_permissions(&ws_dir, fs::Permissions::from_mode(0o700)).map_err(drop)
+            });
+        if made.is_err() {
+            // Half a folder is nobody's work.
+            let _ = fs::remove_dir_all(&ws_dir);
+            return Err(());
+        }
         Ok(record_workspace_opened_with_tree(
-            conn,
-            card_id,
-            ws_str,
-            Some(&base_sha),
-            Some(&start_tree),
-            Some(&source_tree),
-            now,
+            conn, card_id, ws_str, &source, now,
         ))
     }
 
@@ -2652,35 +2689,18 @@ impl Board {
             )
             .map_err(drop)?;
 
-        let card_obj = crate::manager::codec::card_from_row(&card).map_err(drop)?;
-        let goal_card_rows = orch_store::read::list_cards(
-            conn,
-            orch_store::read::CardFilter {
-                goal_id: Some(&card.goal_id),
-                ..orch_store::read::CardFilter::default()
-            },
-        )
-        .map_err(drop)?;
-        let mut goal_cards = Vec::with_capacity(goal_card_rows.len());
-        for row in &goal_card_rows {
-            if let Ok(parsed) = crate::manager::codec::card_from_row(row) {
-                goal_cards.push(parsed);
-            }
-        }
-        let (acceptance_paths, test_ids) =
-            crate::manager::attempt::goal_inputs(&card_obj, &goal_cards);
-        let full_test: Option<crate::model::DoneCriterion> =
-            orch_store::read::kv_get(conn, &format!("repo:{}:full_test", card.repo_id))
-                .map_err(drop)?
-                .and_then(|v| crate::manager::codec::criterion(&v).ok());
+        let change = canonical
+            .numstat::<&str>(start_tree, &result_tree, &[])
+            .map_err(drop)?;
+        let rules = hand_over_rules(conn, &card)?;
         let inspection = crate::manager::checker::inspect(
             &canonical,
-            &card_obj.spec,
+            &rules.card.spec,
             start_tree,
             &result_tree,
-            &acceptance_paths,
-            &test_ids,
-            full_test.as_ref(),
+            &rules.acceptance_paths,
+            &rules.test_ids,
+            rules.full_test.as_ref(),
             None,
         )
         .map_err(drop)?;
@@ -2708,6 +2728,7 @@ impl Board {
             conn,
             card_id,
             &result_tree,
+            &change,
             &failures,
             now,
         )))
@@ -3156,6 +3177,42 @@ impl Sent {
 fn full_stop(req: &ActionRequest) -> bool {
     req.target.is_none()
         && matches!(&req.params, ActionParams::Stop { scope, target: None } if scope == "all")
+}
+
+/// What decides which paths of a held card's folder are protected (§9.3).
+struct HandOverRules {
+    card: crate::model::Card,
+    acceptance_paths: Vec<String>,
+    test_ids: Vec<String>,
+    full_test: Option<crate::model::DoneCriterion>,
+}
+
+fn hand_over_rules(
+    conn: &Connection,
+    row: &orch_store::read::CardRow,
+) -> Result<HandOverRules, ()> {
+    let card = crate::manager::codec::card_from_row(row).map_err(drop)?;
+    let goal_cards: Vec<_> = orch_store::read::list_cards(
+        conn,
+        orch_store::read::CardFilter {
+            goal_id: Some(&row.goal_id),
+            ..orch_store::read::CardFilter::default()
+        },
+    )
+    .map_err(drop)?
+    .iter()
+    .filter_map(|r| crate::manager::codec::card_from_row(r).ok())
+    .collect();
+    let (acceptance_paths, test_ids) = crate::manager::attempt::goal_inputs(&card, &goal_cards);
+    let full_test = orch_store::read::kv_get(conn, &format!("repo:{}:full_test", row.repo_id))
+        .map_err(drop)?
+        .and_then(|v| crate::manager::codec::criterion(&v).ok());
+    Ok(HandOverRules {
+        card,
+        acceptance_paths,
+        test_ids,
+        full_test,
+    })
 }
 
 fn is_hold_action(params: &ActionParams) -> bool {

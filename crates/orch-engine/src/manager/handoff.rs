@@ -15,7 +15,7 @@ use super::end_mark::EndMark;
 use super::engine::{Engine, Result, key};
 use super::worker_status::clean_text;
 use crate::criteria::DoneCriterion;
-use crate::gitops::WIP_PREFIX;
+use crate::gitops::{NumStat, WIP_PREFIX, glob_text};
 use crate::model::{Card, CardKind};
 use crate::pystr::py_prefix;
 use crate::redact::{redact, redact_obj};
@@ -34,6 +34,8 @@ const NAMES_MAX: usize = 20;
 const NAME_MAX_CHARS: usize = 200;
 /// Why required tests did not run, in the manager's own words.
 const NOT_LOADED: &str = "A test file could not be loaded, so not every test ran.";
+/// `last_outcome.reason` of a fix a person made by hand.
+const HAND_BACK: &str = "A person changed the files by hand and handed them in.";
 /// `checks[].at` of the re-check just before a merge; the other is the attempt's own check.
 pub(super) const RECHECK: &str = "recheck before merge";
 
@@ -98,12 +100,64 @@ fn summary(prev: &Value) -> Value {
         .as_array()
         .map(|items| items.iter().take(HISTORY_FINDINGS).map(short).collect())
         .unwrap_or_default();
-    json!({
+    let mut line = json!({
         "attempt":prev["attempt"], "outcome":prev["last_outcome"]["outcome"],
         "reason":short(&prev["last_outcome"]["reason"]),
         "verdict":prev["last_verdict"]["verdict"], "findings":findings,
         "check_report":short(&prev["check_report"]),
-    })
+    });
+    if prev["human_change"].is_object() {
+        line["human_change"] = prev["human_change"].clone();
+    }
+    line
+}
+
+/// A person handed back the card's last attempt, made by hand (§25.5). The stored handoff
+/// told of the attempts before it in the words of their workers and judges. The next worker
+/// gets what git counts in the person's change instead, and no snapshot from before it.
+pub(crate) fn hand_back(
+    tx: &Transaction<'_>,
+    card_id: &str,
+    change: &[NumStat],
+    now: f64,
+) -> std::result::Result<(), StoreError> {
+    let n = read::list_attempts_for_card(tx, card_id)?.len();
+    let paths: Vec<Value> = change
+        .iter()
+        .take(NAMES_MAX)
+        .map(|s| {
+            let path: String = clean_text(&glob_text(&s.path))
+                .chars()
+                .take(NAME_MAX_CHARS)
+                .collect();
+            json!({"path":path, "added":s.added, "deleted":s.deleted})
+        })
+        .collect();
+    let mut stats = json!({
+        "files":change.len(),
+        "added":change.iter().filter_map(|s| s.added).sum::<u64>(),
+        "deleted":change.iter().filter_map(|s| s.deleted).sum::<u64>(),
+        "paths":paths,
+    });
+    if change.len() > NAMES_MAX {
+        stats["paths_left_out"] = json!(change.len() - NAMES_MAX);
+    }
+    let data = json!({
+        "card":card_id, "attempt":n, "human_change":stats,
+        "last_outcome":{"outcome":"succeeded", "reason":HAND_BACK},
+    });
+    kv_set(
+        tx,
+        &format!("card:{card_id}:handoff"),
+        &redact_obj(&data),
+        now,
+    )?;
+    kv_set(
+        tx,
+        &format!("card:{card_id}:resume_seed"),
+        &Value::Null,
+        now,
+    )
 }
 
 /// The previous attempts' summaries for the next handoff: the stored history, plus the
@@ -412,6 +466,12 @@ impl Engine<'_> {
             "spent":{"tokens_in":0,"tokens_out":0,"cache_read":0,"usd_est":"0","quota_pct":{}},
             "last_outcome":{"outcome": outcome}
         });
+        // The next worker learns what a person's own attempt changed, however it ends.
+        if let Some(own) = prev.as_ref().filter(|p| p["attempt"] == n)
+            && own["human_change"].is_object()
+        {
+            data["human_change"] = own["human_change"].clone();
+        }
         let past = history(prev.as_ref(), n);
         if !past.is_empty() {
             data["history"] = json!(past);

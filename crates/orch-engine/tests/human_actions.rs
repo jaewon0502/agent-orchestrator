@@ -10,10 +10,13 @@ use orch_contract::{
     ProofBundle, ProofKind, RunMode, Snapshot, TargetRef, TextOrigin, ids::Kind,
 };
 use orch_engine::human::handler::Board;
+use orch_engine::manager::codec::spec_to_value;
+use orch_engine::model::{CardKind, CardSpec};
 use orch_engine::phase0::folder::FolderGuard;
 use orch_engine::phase0::proof::store_bundle;
 use orch_engine::uxview::{self, EngineFacts, TodoVersions};
-use orch_store::Connection;
+use orch_store::{Connection, read, work};
+use serde_json::json;
 
 const NOW: f64 = 1_765_400_000.0;
 
@@ -436,4 +439,206 @@ fn git_init_leaves_out_what_the_persons_global_excludes_file_lists() {
     let r = db.act("g-1", start_in("add search", "git_init"), None);
     assert_eq!(r.status, ActionStatus::Done, "{r:?}");
     assert_eq!(git(&source, &["ls-files"]), "app.py");
+}
+
+const CARD: &str = "C00001";
+
+/// Goal G1 with one held card, whose worker submitted the `worker` branch. Gives the shared
+/// repository.
+fn held_card(db: &mut Db) -> PathBuf {
+    let source = db.dir.path().join("source");
+    let shared = db.dir.path().join("can.git");
+    let write = |path: &str, text: &str| {
+        let path = source.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    };
+    let commit = || {
+        git(&source, &["add", "-A", "-f"]);
+        let who = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
+        git(&source, &[&who[..], &["commit", "-q", "-m", "x"]].concat());
+    };
+    git(&source, &["init", "-q", "-b", "main"]);
+    write("app.txt", "start\n");
+    write(".envrc", "start\n");
+    write(".vscode/tasks.json", "{}\n");
+    commit();
+    git(&source, &["checkout", "-q", "-b", "worker"]);
+    write("app.txt", "worker\n");
+    write("notes.txt", "worker\n");
+    write(".vscode/tasks.json", "{\"planted\": 1}\n");
+    write("AGENTS.md", "planted\n");
+    fs::remove_file(source.join(".envrc")).unwrap();
+    std::os::unix::fs::symlink("/etc", source.join("docs")).unwrap();
+    commit();
+    let to = shared.to_str().unwrap();
+    git(db.dir.path(), &["clone", "-q", "--bare", "source", to]);
+
+    let mut spec = CardSpec::new("fix", CardKind::Chore, "Fix", "Fix it");
+    spec.owns_paths = vec!["*.txt".into()];
+    orch_store::write(&mut db.conn, |tx| {
+        tx.execute("UPDATE repos SET canonical_path = ?1", [to])?;
+        work::insert_lineage(tx, "L1", "R1", &spec.owns_paths, &[], NOW - 80.0)?;
+        work::insert_cards(
+            tx,
+            &[work::NewCard {
+                id: CARD,
+                goal_id: "G1",
+                repo_id: "R1",
+                lineage_id: "L1",
+                slug: "fix",
+                kind: "chore",
+                spec: &spec_to_value(&spec),
+                depends_on: &[],
+                state: "held",
+                acceptance_ref: None,
+                acceptance_hashes: &[],
+                hold_reason: Some("three strikes"),
+                hold_kind: Some("strikes"),
+                created_at: None,
+            }],
+            NOW - 80.0,
+        )
+    })
+    .unwrap();
+    worker_attempt(db, &shared, NOW - 60.0);
+    shared
+}
+
+/// An ended attempt that submitted the `worker` branch, by one of the models.
+fn worker_attempt(db: &mut Db, shared: &Path, at: f64) {
+    let rev = |name: &str| git(shared, &["rev-parse", name]);
+    let (base, start, tree) = (rev("main"), rev("main^{tree}"), rev("worker^{tree}"));
+    orch_store::write(&mut db.conn, |tx| {
+        let id = work::issue_id(tx, orch_store::write::IdKind::Attempt)?;
+        work::insert_attempt(
+            tx,
+            &work::NewAttempt {
+                id: &id,
+                card_id: CARD,
+                lineage_id: "L1",
+                role: "chore",
+                offering_id: "fake",
+                host_id: "local",
+                base_sha: &base,
+                start_tree: &start,
+                started_at: at,
+                pgid: None,
+            },
+        )?;
+        tx.execute(
+            "UPDATE attempts SET ended_at = ?1, outcome = 'succeeded', result_tree = ?2 \
+             WHERE id = ?3",
+            (at + 1.0, &tree, &id),
+        )?;
+        orch_store::write::kv_set(
+            tx,
+            &format!("attempt:{id}:builder"),
+            &json!({"model_vendor": "one", "model": "amber"}),
+            at,
+        )
+    })
+    .unwrap();
+}
+
+fn hold_again(db: &Db) {
+    let held = "UPDATE cards SET state = 'held', hold_kind = 'strikes' WHERE id = ?1";
+    db.conn.execute(held, [CARD]).unwrap();
+}
+
+fn open_folder(db: &mut Db, id: &str) -> PathBuf {
+    let open = ActionParams::HoldOpenWorkspace {
+        card_id: CARD.into(),
+    };
+    let r = db.act(id, open, None);
+    let Some(ActionResult::WorkspacePath { path }) = r.result else {
+        panic!("no folder: {r:?}");
+    };
+    path.into()
+}
+
+fn hand_back(db: &mut Db, id: &str) -> read::AttemptRow {
+    let done = ActionParams::HoldWorkspaceDone {
+        card_id: CARD.into(),
+    };
+    let asked = db.act(id, done, None);
+    assert_eq!(asked.status, ActionStatus::NeedsConfirm, "{asked:?}");
+    let challenge = asked.challenge.unwrap();
+    assert!(challenge.human_only);
+    let confirm = ActionParams::Confirm {
+        challenge_id: challenge.challenge_id,
+    };
+    let r = db.act(&format!("{id}-ok"), confirm, None);
+    assert_eq!(r.status, ActionStatus::Done, "{r:?}");
+    let row = read::list_attempts_for_card(&db.conn, CARD).unwrap().pop();
+    row.filter(|a| a.offering_id == "human").unwrap()
+}
+
+#[test]
+fn a_person_gets_the_workers_tree_without_the_protected_files_it_planted() {
+    let mut db = Db::new("running");
+    held_card(&mut db);
+    let folder = open_folder(&mut db, "o-1");
+    let text = |name: &str| fs::read_to_string(folder.join(name)).unwrap();
+    assert_eq!(
+        (text("app.txt"), text("notes.txt")),
+        ("worker\n".into(), "worker\n".into())
+    );
+    assert_eq!(
+        (text(".envrc"), text(".vscode/tasks.json")),
+        ("start\n".into(), "{}\n".into())
+    );
+    for planted in ["AGENTS.md", "docs"] {
+        assert!(
+            fs::symlink_metadata(folder.join(planted)).is_err(),
+            "{planted}"
+        );
+    }
+
+    // Only the person's own edits decide whether the folder passes the path rules.
+    fs::write(folder.join("app.txt"), "person\n").unwrap();
+    let fix = hand_back(&mut db, "d-1");
+    let builder = read::kv_get(&db.conn, &format!("attempt:{}:builder", fix.id)).unwrap();
+    assert_eq!(
+        builder,
+        Some(json!({"model_vendor": "one", "model": "amber"}))
+    );
+    let handoff = read::kv_get(&db.conn, &format!("card:{CARD}:handoff")).unwrap();
+    assert_eq!(
+        handoff.unwrap()["human_change"],
+        json!({"files": 2, "added": 2, "deleted": 1, "paths": [
+            {"path": "app.txt", "added": 1, "deleted": 1},
+            {"path": "notes.txt", "added": 1, "deleted": 0},
+        ]})
+    );
+}
+
+#[test]
+fn a_folder_a_person_wrote_in_is_never_thrown_away() {
+    let mut db = Db::new("running");
+    let shared = held_card(&mut db);
+    let folder = open_folder(&mut db, "o-1");
+    let app = folder.join("app.txt");
+    fs::write(&app, "draft\n").unwrap();
+    assert_eq!(open_folder(&mut db, "o-2"), folder);
+    assert_eq!(fs::read_to_string(&app).unwrap(), "draft\n");
+
+    // The fix is judged and refused, and the person wrote on meanwhile.
+    let first = hand_back(&mut db, "d-1");
+    fs::write(&app, "second draft\n").unwrap();
+    hold_again(&db);
+    assert_eq!(open_folder(&mut db, "o-3"), folder);
+    assert_eq!(fs::read_to_string(&app).unwrap(), "second draft\n");
+    let second = hand_back(&mut db, "d-2");
+    assert_ne!(first.id, second.id);
+    let text = format!("{}:app.txt", second.result_tree.unwrap());
+    assert_eq!(git(&shared, &["show", &text]), "second draft");
+
+    // A worker tried after that: its tree opens, and the person's folder stays beside it.
+    worker_attempt(&mut db, &shared, NOW + 1.0);
+    hold_again(&db);
+    assert_eq!(open_folder(&mut db, "o-4"), folder);
+    assert_eq!(fs::read_to_string(&app).unwrap(), "worker\n");
+    let aside = folder.with_file_name(format!("{CARD}.1")).join("app.txt");
+    assert_eq!(fs::read_to_string(aside).unwrap(), "second draft\n");
 }

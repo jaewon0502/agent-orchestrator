@@ -342,7 +342,11 @@ impl World<'_> {
         };
         let (vendor, model) = requested.unwrap_or_default();
         let mut builds = Vec::new();
-        if let Some(served) = attempt.served_model.as_deref().filter(|m| !m.is_empty()) {
+        let served = attempt
+            .served_model
+            .as_deref()
+            .or_else(|| saved.as_ref()?.get("served_model")?.as_str());
+        if let Some(served) = served.filter(|m| !m.is_empty()) {
             builds.push((vendor, served));
         }
         if !model.is_empty() {

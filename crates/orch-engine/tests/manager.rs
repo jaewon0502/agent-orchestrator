@@ -2266,3 +2266,189 @@ fn a_second_hint_goes_once_into_the_attempt_after_it() {
     let (x, y) = (Some(HINT.to_owned()), Some("use library Y".to_owned()));
     assert_eq!(hints(&f), [None, None, None, x, None, None, y, None, None]);
 }
+
+/// The folder choice `4` (edit by hand, DESIGN §25.5) opens, without its files: the engine
+/// reads only what the record and the two trees say.
+fn open_by_hand(f: &mut Fixture, now: f64) {
+    use orch_engine::hold_actions::{WorkspaceSource, record_workspace_opened_with_tree};
+    let last = read::list_attempts_for_card(&f.conn, CARD)
+        .unwrap()
+        .pop()
+        .unwrap();
+    let source = WorkspaceSource {
+        base_sha: Some(&last.base_sha),
+        start_tree: Some(&last.start_tree),
+        source_tree: last.result_tree.as_deref(),
+        attempt: Some(&last.id),
+    };
+    record_workspace_opened_with_tree(&mut f.conn, CARD, "/tmp/by-hand", &source, now).unwrap();
+}
+
+fn hand_in(f: &mut Fixture, tree: &str, now: f64) -> read::AttemptRow {
+    use orch_engine::hold_actions::{HoldActionOutcome, complete_workspace_fix_with_tree};
+    let change = f.git.numstat::<&str>(&f.base, tree, &[]).unwrap();
+    assert!(matches!(
+        complete_workspace_fix_with_tree(&mut f.conn, CARD, tree, &change, &[], now).unwrap(),
+        HoldActionOutcome::Applied { .. }
+    ));
+    let row = read::list_attempts_for_card(&f.conn, CARD).unwrap().pop();
+    row.filter(|a| a.offering_id == "human").unwrap()
+}
+
+/// Three submitted changes that fail their checks hold the card on strikes. Each check report
+/// quotes the worker.
+fn hold_on_checks(f: &mut Fixture, clock: &Manual) {
+    f.worker.results = (0..3)
+        .map(|n| WorkResult::Succeeded {
+            tree: one_file(&f.git, "notes.txt", format!("worker {n}\n").as_bytes()),
+            served_model: Some("served".into()),
+        })
+        .collect();
+    f.checker.results = (0..3)
+        .map(|n| CheckResult::Fail(format!("the worker said {n}")))
+        .collect();
+    let held = run_to_hold(&mut f.timed(clock));
+    assert_eq!(held.kind.as_deref(), Some("strikes"));
+}
+
+#[test]
+fn a_persons_fix_is_checked_judged_by_another_model_and_merged() {
+    let mut f = Fixture::new(false);
+    let clock = Manual(std::cell::Cell::new(Fixed.now()));
+    hold_on_checks(&mut f, &clock);
+    let worker = f.worker.steps[2].0.clone();
+    open_by_hand(&mut f, clock.now());
+    let fixed = one_file(&f.git, "notes.txt", b"by hand\n");
+    let fix = hand_in(&mut f, &fixed, clock.now());
+    f.checker.results = [CheckResult::Pass, CheckResult::Pass].into();
+
+    // The model that wrote most of the tree, and the one that answered for it, may not judge.
+    let own = [offering("two", &worker), offering("two", "served")];
+    f.timed(&clock).with_verifiers(&own).tick().unwrap();
+    assert_eq!(f.state(CARD), "judging");
+    assert!(!f.timed(&clock).with_verifiers(&own).tick().unwrap());
+
+    let other = [offering("three", "judge")];
+    f.judge.results.push_back(pass());
+    for _ in 0..3 {
+        if f.state(CARD) != "merged" {
+            f.timed(&clock).with_verifiers(&other).tick().unwrap();
+        }
+    }
+    assert_eq!(f.state(CARD), "merged");
+    let main = f.git.rev_parse(MAIN).unwrap();
+    assert_eq!(f.git.tree_of(&main).unwrap(), fixed);
+    let verdict = work::latest_verdict_for_card(&f.conn, CARD)
+        .unwrap()
+        .unwrap();
+    assert_eq!(verdict.attempt_id, fix.id);
+    assert_eq!(verdict.verifier_offering, other[0].id);
+    assert_eq!(verdict.diversity, "cross_vendor");
+    assert_eq!(f.worker.steps.len(), 3, "no worker ran again");
+}
+
+#[test]
+fn after_a_persons_fix_the_next_worker_gets_its_diff_statistics_and_no_earlier_words() {
+    use orch_engine::hold_actions::retry_with_hint;
+    let mut f = Fixture::new(false);
+    let clock = Manual(std::cell::Cell::new(Fixed.now()));
+    hold_on_checks(&mut f, &clock);
+    assert!(handoff(&f).to_string().contains("the worker said"));
+    orch_store::write(&mut f.conn, |tx| {
+        let seed = serde_json::json!({"attempt": "A3", "start_tree": f.base, "tree": f.changed});
+        orch_store::write::kv_set(tx, &format!("card:{CARD}:resume_seed"), &seed, 1.0)
+    })
+    .unwrap();
+    open_by_hand(&mut f, clock.now());
+    let fixed = one_file(&f.git, "notes.txt", b"by hand\n");
+    hand_in(&mut f, &fixed, clock.now());
+
+    // The check of the fix breaks, so nothing else is said about it, and the person hands the
+    // card back to a worker with a hint.
+    f.checker.results = [CheckResult::CardProblem("no such test".into())].into();
+    f.timed(&clock).tick().unwrap();
+    retry_with_hint(&mut f.conn, CARD, HINT, clock.now()).unwrap();
+    f.worker.results = [
+        WorkResult::Failed("x".into()),
+        WorkResult::Failed("x".into()),
+    ]
+    .into();
+    for _ in 0..2 {
+        clock.0.set(clock.now() + 1000.);
+        assert!(f.timed(&clock).tick().unwrap());
+    }
+
+    let stats = serde_json::json!({"files": 1, "added": 1, "deleted": 0,
+        "paths": [{"path": "notes.txt", "added": 1, "deleted": 0}]});
+    let next = f.worker.handoffs[3].as_ref().unwrap();
+    assert_eq!(next["human_change"], stats);
+    assert_eq!(next["human_hint"], HINT);
+    assert!(f.worker.seeds[3].is_none());
+    // The attempt after that still learns of it, as one line of the history.
+    let later = f.worker.handoffs[4].as_ref().unwrap();
+    assert_eq!(later["history"][0]["human_change"], stats);
+    for handoff in [next, later] {
+        assert!(
+            !handoff.to_string().contains("the worker said"),
+            "{handoff}"
+        );
+    }
+}
+
+#[test]
+fn a_refused_fix_still_tells_the_next_worker_what_the_person_changed() {
+    let mut f = Fixture::new(false);
+    let clock = Manual(std::cell::Cell::new(Fixed.now()));
+    hold_on_checks(&mut f, &clock);
+    open_by_hand(&mut f, clock.now());
+    let fixed = one_file(&f.git, "notes.txt", b"by hand\n");
+    let fix = hand_in(&mut f, &fixed, clock.now());
+    f.checker.results = [CheckResult::Pass].into();
+    f.judge.results.push_back(Verdict {
+        pass: false,
+        served_model: None,
+    });
+    f.worker.results = [WorkResult::Failed("x".into())].into();
+    for _ in 0..3 {
+        if f.worker.steps.len() == 3 {
+            clock.0.set(clock.now() + 1000.);
+            f.timed(&clock).tick().unwrap();
+        }
+    }
+    let verdict = work::latest_verdict_for_card(&f.conn, CARD)
+        .unwrap()
+        .unwrap();
+    assert_eq!((verdict.attempt_id, &*verdict.verdict), (fix.id, "FAIL"));
+    let next = f.worker.handoffs[3].as_ref().unwrap();
+    assert_eq!(next["last_verdict"]["verdict"], "FAIL");
+    assert_eq!(next["human_change"]["files"], 1);
+    assert!(!next.to_string().contains("the worker said"), "{next}");
+}
+
+#[test]
+fn a_folder_handed_in_after_more_worker_attempts_is_the_attempt_that_goes_on() {
+    let mut f = Fixture::new(false);
+    let clock = Manual(std::cell::Cell::new(Fixed.now()));
+    hold_on_checks(&mut f, &clock);
+    open_by_hand(&mut f, clock.now());
+    clock.0.set(clock.now() + 10.);
+    f.timed(&clock).unhold(CARD, false, None).unwrap();
+    hold_on_checks(&mut f, &clock);
+    clock.0.set(clock.now() + 10.);
+
+    let fixed = one_file(&f.git, "notes.txt", b"by hand\n");
+    let fix = hand_in(&mut f, &fixed, clock.now());
+    f.checker.results = [CheckResult::Pass, CheckResult::Pass].into();
+    f.judge.results.push_back(pass());
+    for _ in 0..4 {
+        if f.state(CARD) != "merged" {
+            f.timed(&clock).tick().unwrap();
+        }
+    }
+    let main = f.git.rev_parse(MAIN).unwrap();
+    assert_eq!(f.git.tree_of(&main).unwrap(), fixed);
+    let verdict = work::latest_verdict_for_card(&f.conn, CARD)
+        .unwrap()
+        .unwrap();
+    assert_eq!(verdict.attempt_id, fix.id);
+}

@@ -2,7 +2,9 @@
 //! Never materialize the candidate or interpret a command in this phase.
 //! An incomplete inspection can establish a failure but cannot establish a pass.
 
+use std::collections::HashSet;
 use std::ffi::OsStr;
+use std::path::Path;
 
 use super::added::{self, MAX_SCAN_CHARS};
 use super::engine::{Error, Result};
@@ -54,6 +56,56 @@ pub fn inspect(
         &collect,
         shadow_names,
     )
+}
+
+/// `tree` with every protected path it changed since `start_tree` put back as it was there,
+/// for a folder a person opens in an editor (§25.5). What counts is the list no worker may
+/// change (§9.3), for a plan card too: an editor runs some of these files by itself. Links
+/// and submodules go wherever they are, since a link called `.vscode` turns any other folder
+/// into a protected one. No other change is touched.
+///
+/// # Errors
+/// Propagates Git failures.
+pub fn put_back_protected(
+    git: &Canonical,
+    spec: &CardSpec,
+    start_tree: &str,
+    tree: &str,
+    acceptance_paths: &[String],
+    full_test: Option<&DoneCriterion>,
+) -> std::result::Result<String, CanonicalError> {
+    let start = git.ls_tree(start_tree)?;
+    let collect =
+        pytest_collect::from_entries(git, &start, spec.done_criteria.iter().chain(full_test))?;
+    // Only a card that writes the acceptance tests may keep a change to them.
+    let acceptance = match spec.kind {
+        CardKind::Build | CardKind::Chore => acceptance_paths,
+        _ => &[],
+    };
+    let mut any = CardSpec::new("", CardKind::Chore, "", "");
+    any.owns_paths.push("**".into());
+    let changes = git.changes::<&str>(start_tree, tree, &[])?;
+    let mut back = HashSet::new();
+    for change in &changes {
+        let one = std::slice::from_ref(change);
+        if !nonexec::check(git, one, &any, acceptance, &collect, None)?.is_empty() {
+            back.insert(Path::new(&change.path));
+        }
+    }
+    if back.is_empty() {
+        return Ok(tree.to_owned());
+    }
+    // A link or a file may stand where the start tree has a folder, and the other way round.
+    let put_back = |path: &OsStr| Path::new(path).ancestors().any(|p| back.contains(p));
+    let mut entries = git.ls_tree(tree)?;
+    let restored: Vec<_> = start.iter().filter(|(path, _)| put_back(path)).collect();
+    let folders: HashSet<&Path> = restored
+        .iter()
+        .flat_map(|(path, _)| Path::new(path).ancestors().skip(1))
+        .collect();
+    entries.retain(|path, _| !put_back(path) && !folders.contains(Path::new(path)));
+    entries.extend(restored.into_iter().map(|(p, e)| (p.clone(), e.clone())));
+    git.write_tree(&entries)
 }
 
 fn scan(
@@ -507,6 +559,102 @@ mod tests {
             stored_outcome(&CheckResult::CardProblem("x".into()), 0),
             None
         );
+    }
+
+    #[test]
+    fn a_folder_for_a_person_keeps_only_the_workers_unprotected_changes() {
+        use crate::gitops::{Git, GitOptions, Run, SYMLINK_MODE, TreeEntry};
+        let tmp = tempfile::tempdir().unwrap();
+        let git = Git::new(&tmp.path().join("gitconfig"), GitOptions::default()).unwrap();
+        let dir = tmp.path().join("repo.git");
+        git.run(
+            &["init", "--bare", "-q", dir.to_str().unwrap()],
+            &Run::default(),
+        )
+        .unwrap();
+        let git = Canonical::new(git, &dir);
+        // Each entry is a path and its text; a text that starts with "->" is a link.
+        let tree = |files: &[(&str, &str)]| {
+            let entries = files
+                .iter()
+                .map(|(path, text)| {
+                    let (mode, data) = match text.strip_prefix("->") {
+                        Some(target) => (SYMLINK_MODE, target),
+                        None => (FILE_MODE, *text),
+                    };
+                    let run = Run {
+                        input: Some(data.as_bytes()),
+                        ..Run::default()
+                    };
+                    let res = git.run(&["hash-object", "-w", "--stdin"], run).unwrap();
+                    let entry = TreeEntry {
+                        mode: mode.into(),
+                        kind: "blob".into(),
+                        oid: String::from_utf8(res.stdout).unwrap().trim().into(),
+                    };
+                    ((*path).into(), entry)
+                })
+                .collect();
+            git.write_tree(&entries).unwrap()
+        };
+        let opened = |kind, start: &[(&str, &str)], after: &[(&str, &str)]| {
+            let spec = CardSpec::new("check", kind, "Example", "Example");
+            let acceptance = ["tests/acceptance/**".to_owned()];
+            put_back_protected(&git, &spec, &tree(start), &tree(after), &acceptance, None).unwrap()
+        };
+        let start = [
+            (".envrc", "a"),
+            (".vscode/tasks.json", "a"),
+            ("old.txt", "a"),
+            ("src/app.py", "a"),
+            ("src/lib.py", "a"),
+            ("tests/acceptance/test_a.py", "a"),
+        ];
+
+        // Changed, deleted, added, spelled another way, and an unprotected change of each kind.
+        let after = [
+            (".VSCODE/Tasks.json", "planted"),
+            (".vscode/tasks.json", "planted"),
+            ("AGENTS.md", "planted"),
+            ("new.txt", "b"),
+            ("src/app.py", "b"),
+            ("src/lib.py", "a"),
+            ("web/.claude/settings.json", "planted"),
+        ];
+        let kept = [
+            (".envrc", "a"),
+            (".vscode/tasks.json", "a"),
+            ("new.txt", "b"),
+            ("src/app.py", "b"),
+            ("src/lib.py", "a"),
+        ];
+        for kind in [CardKind::Build, CardKind::Chore] {
+            let mut want = kept.to_vec();
+            want.push(("tests/acceptance/test_a.py", "a"));
+            assert_eq!(opened(kind, &start, &after), tree(&want), "{kind:?}");
+        }
+        // These cards may change the acceptance tests, but nothing an editor runs.
+        for kind in [CardKind::Test, CardKind::Plan] {
+            assert_eq!(opened(kind, &start, &after), tree(&kept), "{kind:?}");
+        }
+
+        // A link or a file in place of a folder, and a folder in place of a file.
+        let after = [
+            (".envrc/run", "planted"),
+            (".vscode", "->evil"),
+            ("evil/tasks.json", "b"),
+            ("old.txt", "a"),
+            ("src", "->/etc"),
+            ("tests/acceptance/test_a.py", "a"),
+        ];
+        let mut want = start.to_vec();
+        want.push(("evil/tasks.json", "b"));
+        assert_eq!(opened(CardKind::Build, &start, &after), tree(&want));
+
+        // Nothing protected changed: the tree is the worker's own.
+        let after = [("src/app.py", "b"), (".envrc", "a")];
+        let whole = [(".envrc", "a")];
+        assert_eq!(opened(CardKind::Build, &whole, &after), tree(&after));
     }
 
     #[test]

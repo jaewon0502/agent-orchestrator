@@ -315,7 +315,12 @@ impl Engine<'_> {
                 .unwrap_or_default()
         };
         let mut builds = Vec::new();
-        if let Some(m) = a.served_model.as_deref().filter(|m| !m.is_empty()) {
+        // A person's fix names the model that answered for the work it was made on.
+        let served = a
+            .served_model
+            .as_deref()
+            .or_else(|| saved.as_ref()?.get("served_model")?.as_str());
+        if let Some(m) = served.filter(|m| !m.is_empty()) {
             builds.push((vendor, m));
         }
         if !requested.is_empty() && !builds.contains(&(vendor, requested)) {
