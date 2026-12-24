@@ -219,9 +219,9 @@ impl Engine<'_> {
             };
             mark.apply(tx, c, cards, id, source, handoff, now)?;
             if mark.leaked {
-                // `_on_leak`: any secret in the output is a high event. The engine
-                // registers no credential values, so `registered` is always false
-                // here and the offering stays on.
+                // `_on_leak`: any secret in the output is a high event. Nothing else
+                // follows (§6.4: the automatic answer to a leak is gone), so `registered`,
+                // which keeps an offering off, stays false.
                 event(
                     tx,
                     "leak_detected",

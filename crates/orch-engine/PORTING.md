@@ -12,8 +12,9 @@
 
 **아직 없는 것.** 2절의 2-beta 목록과 S6(실제 CLI)에 더해, 코드에서 다음이 비어 있다.
 
-- CLI 따라가기와 되돌리기: `manager/pinned.rs`는 첫 사본을 고정하고 그 사본을 읽기만 한다.
-- 알림과 비밀값: 계약의 플랫폼 trait 가운데 `Notifier`와 `SecretStore` 구현이 없다. 상주 작업(`DaemonBackend`)은 `platform/daemon.rs`가 `launchd`와 `systemd --user`로 등록하는데, 진짜 `launchctl`·`systemctl`로는 아직 돌려 보지 않았다.
+- 유료 API 경로: `orch cred add`가 API 키를 보관하지만, 키로 일하는 어댑터와 경로가 없다(`policy/routes.rs`가 P3 전에는 거절한다). 그래서 하루 지출 상한도 멈출 것이 없다.
+- 사람이 CLI 버전을 받아들이는 명령: `manager/pinned/follow.rs`가 무료 확인을 거친 새 버전을 따라가고 되돌리지만, 거절한 버전을 받아들이는 `cli accept`는 `orch-p0`에만 있다.
+- 실제로 돌려 보지 않은 것: `platform/`의 상주 작업(`launchctl`, `systemctl --user`), 알림(`osascript`, `notify-send`, 웹훅), 비밀값(`security`)은 가짜로만 시험했다.
 - Linux 측정: 입장 심사 계산은 `admission.rs`에 있지만, `manager/sample.rs`는 macOS에서만 값을 준다. 값이 없으면 새 작업자를 띄우지 않는다.
 - 로컬 검사: `manager/local.rs`는 pytest만 돌린다.
 - 3·4절의 목표 가운데 R1의 하위 시스템 분리, R3의 작업 결과 메시지, O3의 메모리 투영. R1·R3·O4의 '지금 판'에 적었다.
@@ -51,7 +52,7 @@ Python 참조에서 팀 A가 옮길 몫은 약 5만 3천 줄이다(2026-12-09 �
 
 ## 2. 순서: 결합 지점에 맞춘 조각
 
-[CONTRIBUTING.md](../../CONTRIBUTING.md) '첫 Rust 판 순서와 결합 지점'의 세 지점에 맞춰 자른다. S0a~S5a와 S5b 2-alpha는 끝났고, 남은 것은 2-beta와 S6이다. 끝난 조각의 글은 그때의 계획이라, 적힌 모듈 이름이 지금 파일 이름과 다를 수 있다. S4 목록 가운데 `launchd`와 플랫폼 경계, CLI 따라가기(`cliver`의 `follow_up`), `envbuild`·`envcache`는 옮기지 않았다. 공유·계약 파일(`Cargo.toml`, `Cargo.lock`, `orch-harness`, `orch-store/migrations/`, `orch-client`, `crates/orch/src/`)은 레인 규칙대로 `c/` 브랜치에서 고치고, `a2` 브랜치와 섞지 않는다.
+[CONTRIBUTING.md](../../CONTRIBUTING.md) '첫 Rust 판 순서와 결합 지점'의 세 지점에 맞춰 자른다. S0a~S5a와 S5b 2-alpha는 끝났고, 남은 것은 2-beta와 S6이다. 끝난 조각의 글은 그때의 계획이라, 적힌 모듈 이름이 지금 파일 이름과 다를 수 있다. S4 목록 가운데 `envbuild`·`envcache`는 옮기지 않았다. 공유·계약 파일(`Cargo.toml`, `Cargo.lock`, `orch-harness`, `orch-store/migrations/`, `orch-client`, `crates/orch/src/`)은 레인 규칙대로 `c/` 브랜치에서 고치고, `a2` 브랜치와 섞지 않는다.
 
 **S0a. 엔진 쪽 외부 의존성과 DB V1~V3 이전 (`c/`, `infra` + `contract`).** `c/rust-workspace`가 크레이트 사이 의존을 미리 적어 둔 것처럼, 엔진 쪽 크레이트가 쓸 외부 크레이트(5절)를 한 번에 선언해 `a2` 브랜치에서 `Cargo.lock`이 바뀌지 않게 한다. 같은 PR(또는 별도 작은 `c/` PR)로 `store/db.py`의 V1~V3 DDL을 `crates/orch-store/migrations/`에 그대로 옮긴다(DESIGN §32.1에서 열어 둔 선택지 중 기존 P1a DB 호환과 Python `migrate()` 비교 시험이 가능한 V1~V3 이식을 택한다). 계약 파일 변경이라 `crates/orch-contract/changes/`에 변경 메모가 붙는다. V4(§32.1)는 그 표를 쓰는 S5b 직전에 따로 낸다.
 
@@ -82,7 +83,7 @@ Python 참조에서 팀 A가 옮길 몫은 약 5만 3천 줄이다(2026-12-09 �
   - 설정 읽기·쓰기와 X8 약화 판정, 검증 몫의 `role_tag`·`verify_share`.
 
   팀 B 몫은 따로 연다. Codex 도구 이름과 화면 동사의 대응, Codex 계획 호출의 `json_schema`는 b2이고, 확인 정책의 화면 후속과 스냅숏 수락은 b3이다. 해당 엔진 PR의 'Requests to other lanes'에 적는다. 결함 목록에서 2-alpha PR이 옮기거나 고치는 모듈의 항목은 그 PR에서 함께 고친다. 합격선은 MVP 핵심 흐름 시나리오(화면 0~5, 착지·되돌리기·복구·설정·doctor·CLI 증거)를 실제 엔진에 붙인 결합 시험이 `main`에서 통과하는 것이다. 2-alpha 엔진 PR이 모두 `main`에 들어가고, 이 결합 시험이 통과하고, 열린 팀 A 엔진 브랜치가 없으면 #94를 병합한다.
-- **2-beta (#94 뒤 팀 B, b4).** 나머지 U49~U57 품질 백엔드다. 나머지 플레이북과 수동 선택, `seed/guardrails`와 래칫, HTTP·metric·artifact 검사, 웹 증거, `gate_weakening`, `deslop`, `oneway`, `featuremap`, `lessons`와 규칙 발동 기록, 전제 재점검, arena, `hillclimb`가 여기에 든다. 남은 운영 백엔드도 함께 간다. 전체 away·morning 브리핑, 데몬 승격과 알림, 비밀값 쓰기와 `cred_connect`, 패키지 요청·envcache 전체·피드백, `parser_model`과 라우터 선택, 스킬 매처, quota AIMD·예약·예측, `autocomplete`, CLI 따라가기가 그것이다. 합격선은 공식 Mock 시나리오 73개(2026-12-16 `main` 기준) 전부가 실제 엔진 결합 시험으로 통과하는 것이다. U49~U57 가운데 v1.1로 빼는 항목이 생기면 이 합격선을 함께 고친다. 결함 목록의 남은 항목도 b4가 처리한다.
+- **2-beta (#94 뒤 팀 B, b4).** 나머지 U49~U57 품질 백엔드다. 나머지 플레이북과 수동 선택, `seed/guardrails`와 래칫, HTTP·metric·artifact 검사, 웹 증거, `gate_weakening`, `deslop`, `oneway`, `featuremap`, `lessons`와 규칙 발동 기록, 전제 재점검, arena, `hillclimb`가 여기에 든다. 남은 운영 백엔드도 함께 간다. 패키지 요청·envcache 전체·피드백, `parser_model`과 라우터 선택, 스킬 매처, quota AIMD·예약, `autocomplete`가 그것이다. 이 가운데 전체 away·morning 브리핑, 데몬 승격과 알림, 비밀값 쓰기와 `cred_connect`, 한도 예측, CLI 따라가기는 먼저 들어왔다. 합격선은 공식 Mock 시나리오 73개(2026-12-16 `main` 기준) 전부가 실제 엔진 결합 시험으로 통과하는 것이다. U49~U57 가운데 v1.1로 빼는 항목이 생기면 이 합격선을 함께 고친다. 결함 목록의 남은 항목도 b4가 처리한다.
 
 결합 시험(`crates/orch/tests/coupling*.rs`, DESIGN §29 경계 시험 3)은 `crates/orch-mock/scenarios/`를 실제 엔진과 가짜 CLI에 재생한다. 2-alpha 동안 결합 시험과 공식 Mock 시나리오는 팀 A가 맡는다. 화면 렌더링 단언과 스냅숏은 팀 B의 b3 시험에 둔다. 새 시나리오나 단언이 필요하면 팀 B가 'Requests to other lanes'에 적고 팀 A가 넣는다. [CONTRIBUTING.md](../../CONTRIBUTING.md)의 결합 지점 2(가짜 CLI로 목표 하나가 화면 0부터 화면 5까지)는 2-alpha 결합 시험이 보여 주고, 공식 시나리오 전부의 재생은 2-beta 합격선이다.
 

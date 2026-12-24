@@ -120,7 +120,7 @@ flowchart LR
 | **실측 기반 입장 심사** | 맥에서는 프로세스를 띄우지 않고 `host_statistics64`·`sysctl`로 메모리와 압박을 읽고, 작업자 점유는 RSS 대신 `phys_footprint`로 잼. 위험하면 단계별로 덜어내고, 여유가 돌아와도 바로 다시 채우지 않음 (`§17.3`, `§17.5`) | [`sample.rs`](crates/orch-engine/src/manager/sample.rs)<br>[`admission.rs`](crates/orch-engine/src/admission.rs) |
 | **쓰는 곳이 하나인 SQLite** | WAL + `synchronous=FULL` + `BEGIN IMMEDIATE`. 관리 프로그램이 도는 동안 DB는 그 메인 스레드만 쓰고, 화면의 요청은 메시지로 받아 걸음 사이에 처리함. 시계를 주입하므로 시험에서 시간을 마음대로 정할 수 있음 (`§2.2`) | [`orch-store`](crates/orch-store)<br>[`resident.rs`](crates/orch-engine/src/manager/resident.rs) |
 | **소켓 상대 확인** | 유닉스 소켓 상대를 macOS는 `LOCAL_PEERTOKEN`(PID 재사용 구분), Linux는 `SO_PEERCRED`와 프로세스 트리로 확인하고, 확인하지 못하면 거절함 (`§2.1`) | [`peercheck.rs`](crates/orch-engine/src/peercheck.rs) |
-| **CLI 버전 고정** | 사람의 CLI가 바뀌거나 지워져도 고정한 사본으로 계속 돌고, 띄운 것과 다르게 동작하면(`harness_drift`) 그 경로를 끔. 새 버전을 저절로 따라가고 되돌리는 일은 2-beta (`§4.7`) | [`pinned.rs`](crates/orch-engine/src/manager/pinned.rs) |
+| **CLI 버전 고정** | 사람의 CLI가 바뀌거나 지워져도 고정한 사본으로 계속 돌고, 띄운 것과 다르게 동작하면(`harness_drift`) 그 경로를 끔. 새 버전은 돈이 들지 않는 확인을 거쳐 따라가고, 어긋나면 앞 사본으로 되돌림 (`§4.7`) | [`pinned.rs`](crates/orch-engine/src/manager/pinned.rs) |
 
 ---
 
@@ -154,7 +154,8 @@ cargo build --release --locked -p orch   # target/release/orch
 | `orch "하려는 일"` | 떠 있는 관리 프로그램에 새 목표를 넘깁니다 |
 | `orch stop` | 화면을 거치지 않고 바로 전체 정지합니다 |
 | `orch status [--json]` | 지금 상태를 글이나 JSON으로 보여 줍니다 |
-| `orch doctor` | 이 컴퓨터의 준비 상태를 점검합니다 |
+| `orch doctor` | 이 컴퓨터의 준비 상태와 최근 한 달의 비용 지표를 봅니다 |
+| `orch cred add <종류>` | CLI에 로그인하거나, 웹훅 주소와 토큰을 숨은 입력으로 받아 보관합니다 |
 
 화면을 닫을 때 진행 중인 목표가 있으면 일시정지, 백그라운드로 계속, 모두 멈추기 가운데 고릅니다. 화면이 갑자기 끊겨도 일시정지하고, 다시 열면 이어 갑니다. Python 판에서 쓰던 설치는 `yes`를 입력해야 DB를 백업한 뒤 새 판으로 바꾸며, 그 뒤로 Python 판에서는 열 수 없습니다.
 
@@ -167,8 +168,8 @@ cargo build --release --locked -p orch   # target/release/orch
 | 단계 | 상태 | 주요 내용 |
 |---|---|---|
 | **Python P0·P1a** | 끝(참조 구현) | `claude`·`agy` 어댑터와 측정, 수동 카드 하나의 흐름을 가짜 CLI로 검증 |
-| **Rust 2-alpha** | **현재** | 화면 0~5(폴더 선택부터 완료 브리핑까지), 검사·판정·병합, CLI 증거와 M1 미리 보기, 착지와 되돌리기, 재시작 복구, 설정, doctor |
-| **Rust 2-beta** | 다음 | 나머지 플레이북과 품질 장치(가드레일, 웹 증거, 2안 비교, 교훈 등), 자리 비움 브리핑, 데몬과 알림, CLI 따라가기 |
+| **Rust 2-alpha** | **현재** | 화면 0~5(폴더 선택부터 완료 브리핑까지), 검사·판정·병합, CLI 증거와 M1 미리 보기, 착지와 되돌리기, 재시작 복구, 설정, doctor, 자리 비움 브리핑, 상주 등록과 알림, CLI 따라가기 |
+| **Rust 2-beta** | 다음 | 나머지 플레이북과 품질 장치(가드레일, 웹 증거, 2안 비교, 교훈 등) |
 | **실제 CLI 첫 완주** | 예정 | 사람이 자기 계정으로 목표 하나를 계획부터 `main` 병합까지 돌림. 끝나면 Python 판을 지움 |
 | **P1b** | 다음 판 | 지휘관(Claude 헤드리스부터)과 교체, 대량 조치 2분 대기·취소, 메시지함 |
 | **P1c** | 다음 판 | 한도 묶음별 속도 조절, 주간 한도 경고, 원격 Linux 호스트 등록과 적합성 시험, 재배정 |
