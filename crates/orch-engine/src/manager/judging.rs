@@ -620,7 +620,7 @@ impl Engine<'_> {
             .ok_or(Error::Invalid("missing worker identity"))?;
         let now = self.now();
         let size = Some(c.spec.size_planned);
-        crate::estimate::record(self.conn, "judge", Some(&o.model), size, took, now)?;
+        crate::estimate::record(self.conn, "judge", Some(&o.model), size, took, now);
         let digest: String = Sha256::digest(&t.diff)
             .iter()
             .map(|b| format!("{b:02x}"))

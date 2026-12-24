@@ -1852,6 +1852,32 @@ fn merging_the_last_card_of_a_running_goal_makes_its_briefing_and_a_crash_left_g
     assert!(!f.timed(&clock).tick().unwrap());
 }
 
+/// The stages with a stored duration, and how often each was measured.
+fn timed(f: &Fixture) -> Vec<(String, i64)> {
+    let sql = "SELECT stage, COUNT(*) FROM duration_stats GROUP BY stage ORDER BY stage";
+    let mut stmt = f.conn.prepare(sql).unwrap();
+    let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    rows.collect::<Result<_, _>>().unwrap()
+}
+
+#[test]
+fn a_duration_that_cannot_be_stored_stops_nothing() {
+    let mut f = Fixture::new(false);
+    f.conn
+        .execute_batch(
+            "CREATE TRIGGER no_durations BEFORE INSERT ON duration_stats
+               BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+        )
+        .unwrap();
+    let clock = Manual(std::cell::Cell::new(2_000.0));
+    finish_the_only_card(&mut f, &clock);
+    assert_eq!(timed(&f), []);
+    assert_eq!((goal_phase(&f).as_str(), briefings(&f)), ("briefing", 1));
+    let sql = "SELECT COUNT(*) FROM verdicts";
+    let judged: i64 = f.conn.query_row(sql, [], |r| r.get(0)).unwrap();
+    assert_eq!(judged, 1);
+}
+
 /// The `verify_share.target` the only briefing was stored with.
 fn briefed_target(f: &Fixture) -> f64 {
     let payload: String = f

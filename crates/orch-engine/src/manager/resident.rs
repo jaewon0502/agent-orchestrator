@@ -1485,8 +1485,7 @@ impl<'a, P: Pool> Resident<'a, P> {
             }
             if finished.is_ok() && ran_out {
                 let (spec, model) = (&job.card.spec, &job.offering.model);
-                finished = estimate::record_attempt(&mut self.conn, &done.attempt_id, spec, model)
-                    .map_err(Error::from);
+                estimate::record_attempt(&mut self.conn, &done.attempt_id, spec, model);
             }
             match finished {
                 Ok(()) => changed = true,

@@ -297,7 +297,7 @@ impl Planning {
             None,
             elapsed,
             now,
-        )?;
+        );
         let Some(goal) = load(conn, &task.goal_id)? else {
             return Ok(true);
         };
@@ -1119,7 +1119,7 @@ fn prepare(conn: &mut Connection, cx: &Context<'_>, goal: &Goal, now: f64) -> Re
     }) {
         Ok(outcome) => {
             let took = started.elapsed().as_secs_f64();
-            estimate::record(conn, "prepare", None, None, took, now)?;
+            estimate::record(conn, "prepare", None, None, took, now);
             let progress = finished(outcome.progress);
             let key = format!("repo:{}:full_test", cx.repo);
             if read::kv_get(conn, &key)?.is_none() {

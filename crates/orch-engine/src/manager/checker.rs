@@ -410,7 +410,7 @@ impl Checks<'_> {
             .unwrap_or_else(PoisonError::into_inner)
             .take();
         if let Some((size, took)) = took {
-            crate::estimate::record(conn, "check", None, Some(size), took, now)?;
+            crate::estimate::record(conn, "check", None, Some(size), took, now);
         }
         match self.baseline_key() {
             Some(key) => self.baselines.save(conn, repo, &key, now),

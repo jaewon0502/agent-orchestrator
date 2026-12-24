@@ -1012,7 +1012,7 @@ impl Engine<'_> {
                 now,
             ) {
                 Ok(Some(_)) => {
-                    crate::estimate::record_goal(self.conn, goal_id, now)?;
+                    crate::estimate::record_goal(self.conn, goal_id, now);
                     changed = true;
                 }
                 Ok(None) => {}

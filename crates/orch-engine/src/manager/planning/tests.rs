@@ -559,6 +559,20 @@ fn a_goal_goes_from_its_text_to_a_plan_with_a_person_at_each_gate() -> Test {
 }
 
 #[test]
+fn an_answer_is_kept_when_its_duration_cannot_be_stored() -> Test {
+    let room = Room::new(ApprovalMode::ReviewImportant)?;
+    room.db.execute_batch(
+        "CREATE TRIGGER no_durations BEFORE INSERT ON duration_stats
+           BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+    )?;
+    let script = Script::new(&[QUESTIONS]);
+    run_until_settled(&room, &script);
+    assert_eq!(room.phase(), GoalPhase::Questioning);
+    assert_eq!(script.asked().len(), 1);
+    Ok(())
+}
+
+#[test]
 fn auto_confirms_and_launches_only_after_each_countdown() -> Test {
     let room = Room::new(ApprovalMode::Auto)?;
     let script = Script::new(&[NO_QUESTIONS, &design("Notes"), &cards()]);

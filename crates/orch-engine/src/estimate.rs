@@ -1,6 +1,7 @@
 //! How long the work takes, from what it took on this computer before (DESIGN.md §26.13, `U13`).
 //! No model is asked. A step that ran to its end leaves one record under its stage, its model
-//! and the size of its card (§32.1 `duration_stats`).
+//! and the size of its card (§32.1 `duration_stats`). A record only makes a later estimate
+//! better, so one that cannot be stored is left out and never costs the work it measured.
 
 use orch_contract::{EstimateTier, EtaEstimate, PlanPreview};
 use orch_store::v4;
@@ -24,15 +25,11 @@ pub(crate) fn record(
     size: Option<Size>,
     duration_s: f64,
     now: f64,
-) -> Result<(), StoreError> {
-    // A clock that was set back measured nothing.
-    if duration_s < 0.0 || orch_store::user_version(conn)? < 4 {
-        return Ok(());
-    }
-    write(conn, |tx| {
+) {
+    // The store refuses a negative duration: a clock that was set back measured nothing.
+    let _ = write(conn, |tx| {
         v4::record_duration_stat(tx, stage, model, size.map(Size::as_str), duration_s, now)
-            .map(|_| ())
-    })
+    });
 }
 
 /// Record a worker's attempt that came to its own end.
@@ -41,12 +38,12 @@ pub(crate) fn record_attempt(
     attempt_id: &str,
     spec: &CardSpec,
     model: &str,
-) -> Result<(), StoreError> {
-    let Some(attempt) = read::get_attempt(conn, attempt_id)? else {
-        return Ok(());
+) {
+    let Ok(Some(attempt)) = read::get_attempt(conn, attempt_id) else {
+        return;
     };
     let Some(ended_at) = attempt.ended_at else {
-        return Ok(());
+        return;
     };
     record(
         conn,
@@ -55,26 +52,22 @@ pub(crate) fn record_attempt(
         Some(spec.size_planned),
         ended_at - attempt.started_at,
         ended_at,
-    )
+    );
 }
 
 /// Record a goal that is done.
-pub(crate) fn record_goal(
-    conn: &mut Connection,
-    goal_id: &str,
-    now: f64,
-) -> Result<(), StoreError> {
-    let (cards, launched): (u32, Option<f64>) = conn.query_row(
+pub(crate) fn record_goal(conn: &mut Connection, goal_id: &str, now: f64) {
+    let found: Result<(u32, Option<f64>), _> = conn.query_row(
         "SELECT COUNT(*), MIN(created_at) FROM cards WHERE goal_id = ?1 AND state != 'cancelled'",
         [goal_id],
         |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
-    let Some(launched) = launched else {
-        return Ok(());
+    );
+    let Ok((cards, Some(launched))) = found else {
+        return;
     };
     let took = now - launched;
-    record(conn, GOAL, None, None, took, now)?;
-    record(conn, GOAL_CARD, None, None, took / f64::from(cards), now)
+    record(conn, GOAL, None, None, took, now);
+    record(conn, GOAL_CARD, None, None, took / f64::from(cards), now);
 }
 
 /// The estimate of a goal whose cards are not known yet.
@@ -150,16 +143,16 @@ mod tests {
         let mut db = Connection::open_in_memory().unwrap();
         orch_store::migrate(&mut db).unwrap();
         for took in [600.0, 900.0] {
-            record(&mut db, GOAL, None, None, took, took).unwrap();
+            record(&mut db, GOAL, None, None, took, took);
         }
         // A clock that went back, another stage and another model are no records of it.
-        record(&mut db, GOAL, None, None, -5.0, 1.0).unwrap();
-        record(&mut db, "check", None, Some(Size::Small), 5.0, 1.0).unwrap();
-        record(&mut db, GOAL, Some("model-a"), None, 5.0, 1.0).unwrap();
+        record(&mut db, GOAL, None, None, -5.0, 1.0);
+        record(&mut db, "check", None, Some(Size::Small), 5.0, 1.0);
+        record(&mut db, GOAL, Some("model-a"), None, 5.0, 1.0);
         assert_eq!(goal(&db, first()).unwrap(), first());
 
         for took in [1000.0, 1100.0, 90_000.0] {
-            record(&mut db, GOAL, None, None, took, took).unwrap();
+            record(&mut db, GOAL, None, None, took, took);
         }
         let eta = goal(&db, first()).unwrap();
         assert_eq!((eta.min_s, eta.max_s), (Some(900), Some(1100)));
@@ -180,8 +173,8 @@ mod tests {
                  ('C3', 'G1', 'R1', 'L3', 'c', 'build', '{}', 'cancelled', 50, 1);",
         )
         .unwrap();
-        record_goal(&mut db, "G1", 1300.0).unwrap();
-        record_goal(&mut db, "G2", 1300.0).unwrap();
+        record_goal(&mut db, "G1", 1300.0);
+        record_goal(&mut db, "G2", 1300.0);
         let took = |stage| -> Vec<f64> {
             let rows = v4::list_duration_stats(&db, stage, None, None).unwrap();
             rows.iter().map(|row| row.duration_s).collect()
