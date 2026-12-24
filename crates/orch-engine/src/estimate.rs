@@ -56,14 +56,17 @@ pub(crate) fn record_attempt(
     );
 }
 
-/// Record a goal that is done.
+/// Record a goal that has its first completion briefing. One that is finished again, after an
+/// undo or a repair, would count the days in between as work.
 pub(crate) fn record_goal(conn: &mut Connection, goal_id: &str, now: f64) {
-    let found: Result<(u32, Option<f64>), _> = conn.query_row(
-        "SELECT COUNT(*), MIN(created_at) FROM cards WHERE goal_id = ?1 AND state != 'cancelled'",
+    let found: Result<(u32, Option<f64>, u32), _> = conn.query_row(
+        "SELECT COUNT(*), MIN(created_at), \
+             (SELECT COUNT(*) FROM briefings WHERE goal_id = ?1 AND scope = 'goal_done') \
+         FROM cards WHERE goal_id = ?1 AND state != 'cancelled'",
         [goal_id],
-        |r| Ok((r.get(0)?, r.get(1)?)),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     );
-    let Ok((cards, Some(launched))) = found else {
+    let Ok((cards, Some(launched), 1)) = found else {
         return;
     };
     let took = now - launched;
@@ -182,7 +185,7 @@ mod tests {
     }
 
     #[test]
-    fn a_done_goal_teaches_how_long_a_card_takes() {
+    fn a_goal_teaches_how_long_it_takes_when_it_is_done_for_the_first_time() {
         let mut db = Connection::open_in_memory().unwrap();
         orch_store::migrate(&mut db).unwrap();
         db.execute_batch(
@@ -194,8 +197,17 @@ mod tests {
                  ('C3', 'G1', 'R1', 'L3', 'c', 'build', '{}', 'cancelled', 50, 1);",
         )
         .unwrap();
+        let briefed = |db: &Connection, id: &str| {
+            let sql = "INSERT INTO briefings (id, scope, goal_id, period_from, period_to,
+                 payload_json, created_at) VALUES (?1, 'goal_done', 'G1', 0, 1, '{}', 1)";
+            db.execute(sql, [id]).unwrap();
+        };
+        briefed(&db, "B1");
         record_goal(&mut db, "G1", 1300.0);
         record_goal(&mut db, "G2", 1300.0);
+        // Undone and finished again days later.
+        briefed(&db, "B2");
+        record_goal(&mut db, "G1", 200_000.0);
         let took = |stage| -> Vec<f64> {
             let rows = v4::list_duration_stats(&db, stage, None, None).unwrap();
             rows.iter().map(|row| row.duration_s).collect()

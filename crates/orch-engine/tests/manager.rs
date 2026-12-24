@@ -1861,6 +1861,23 @@ fn timed(f: &Fixture) -> Vec<(String, i64)> {
 }
 
 #[test]
+fn a_goal_finished_again_after_an_undo_is_timed_only_once() {
+    let mut f = Fixture::new(false);
+    let clock = Manual(std::cell::Cell::new(2_000.0));
+    finish_the_only_card(&mut f, &clock);
+    let once = timed(&f);
+    assert!(once.contains(&("goal".into(), 1)) && once.contains(&("goal_card".into(), 1)));
+    // An undo opened the goal again, and days later its last card is merged once more.
+    f.conn
+        .execute_batch("UPDATE goals SET state='active', phase='running' WHERE id='G1';")
+        .unwrap();
+    clock.0.set(200_000.0);
+    assert!(f.timed(&clock).tick().unwrap());
+    assert_eq!((goal_phase(&f).as_str(), briefings(&f)), ("briefing", 2));
+    assert_eq!(timed(&f), once);
+}
+
+#[test]
 fn a_duration_that_cannot_be_stored_stops_nothing() {
     let mut f = Fixture::new(false);
     f.conn
