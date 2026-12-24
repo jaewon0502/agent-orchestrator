@@ -425,6 +425,16 @@ pub fn retry_with_route(
                 "offering or vendor is stopped by policy",
             ));
         }
+        // The scheduler picks from the role of the card's kind alone, so a route of another
+        // role would leave the card waiting for good.
+        if crate::manager::apply::card_routes(tx, &card.kind)
+            .is_some_and(|routes| routes.iter().all(|o| o.id != offering_id))
+        {
+            invalid_err = Some("offering is not in the role of the card's kind");
+            return Err(StoreError::Invalid(
+                "offering is not in the role of the card's kind",
+            ));
+        }
         if is_v4 {
             let _ = v4::set_card_pinned_offering(tx, card_id, Some(offering_id), now)?;
         }
