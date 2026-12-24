@@ -236,7 +236,16 @@ pub(super) fn render(job: &Work<'_>, seed_reset: &[String]) -> String {
             lines.push("\nTest placement".into());
             lines.extend(rules.iter().map(bullet));
         }
-    } else if spec.end_to_end && job.e2e_after_build {
+        if job.test_after_build {
+            lines.push(
+                "\nA build for this goal has already merged, so some of these tests may \
+                        pass already. Write every one of them as asked. The manager accepts a \
+                        test that passes now when it collects and fails with this goal's builds \
+                        undone, and at least one test of this card must fail now."
+                    .into(),
+            );
+        }
+    } else if spec.end_to_end && job.test_after_build {
         lines.push(
             "\nA build for this goal has already merged. For the red check the manager \
                     restores only this goal's build paths on main to their pre-merge versions. \
@@ -425,7 +434,7 @@ mod tests {
                 goal_prompt: "Fix auth",
                 full_test: None,
                 handoff: Some(&handoff),
-                e2e_after_build: false,
+                test_after_build: false,
                 attempt_id: "A00001",
                 offering: &offering,
                 effort: None,
