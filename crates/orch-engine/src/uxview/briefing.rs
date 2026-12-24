@@ -380,8 +380,10 @@ pub fn generate_goal_done_briefing(
         .filter(|newest| standing.first() == Some(newest))
         .cloned();
     let checks_passed = count_passed_checks_for_goal(conn, goal_id)?;
-    let proof =
-        load_bundle(conn, ProofSelector::Goal(goal_id, None))?.filter(|b| b.card_id.is_none());
+    // With every card skipped, proofs of what was there before say nothing about the result.
+    let dropped = !cards.is_empty() && cards.iter().all(|c| c.state == "cancelled");
+    let proof = load_bundle(conn, ProofSelector::Goal(goal_id, None))?
+        .filter(|b| b.card_id.is_none() && !dropped);
     if proof.as_ref().is_some_and(bundle_has_required_failure) {
         return Ok(None);
     }

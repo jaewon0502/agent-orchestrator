@@ -402,6 +402,36 @@ fn a_pinned_test_card_ends_when_its_only_build_is_skipped() {
     );
 }
 
+/// A person can drop a goal by skipping its last card. It is finished then: it gets its
+/// briefing, whatever its proofs had shown, and no longer counts as running.
+#[test]
+fn a_goal_whose_cards_were_all_skipped_is_finished() {
+    let mut f = Fixture::new(false);
+    let sha = "1".repeat(40);
+    let said = r#"{"key":"brief.item.m1_preview","args":{},"text_args":{}}"#;
+    f.conn
+        .execute_batch(&format!(
+            "INSERT INTO phase0_sessions (goal_id, folder_json, updated_at)
+                 VALUES ('G1', '{{}}', 0);
+             INSERT INTO proof_bundles (id, goal_id, milestone, sha, playbook, created_at)
+                 VALUES ('PB1', 'G1', 'M1', '{sha}', 'feature', 1);
+             INSERT INTO proof_artifacts
+                 (bundle_id, proof_id, kind, title_json, how_json, required, status, sha,
+                  created_at)
+                 VALUES ('PB1', 'p1', 'cli_transcript', '{said}', '{said}', 1, 'fail', '{sha}', 1);
+             UPDATE cards SET state='held', hold_kind='human_undo' WHERE id='{CARD}';"
+        ))
+        .unwrap();
+    f.engine().tick().unwrap();
+    let goal = |f: &Fixture| read::get_goal(&f.conn, "G1").unwrap().unwrap().state;
+    assert_eq!(goal(&f), "active");
+
+    orch_engine::hold_actions::skip_card(&mut f.conn, CARD, Fixed.now()).unwrap();
+    f.engine().tick().unwrap();
+    assert_eq!(goal(&f), "done");
+    assert_eq!((goal_phase(&f).as_str(), briefings(&f)), ("briefing", 1));
+}
+
 #[test]
 fn blocked_without_a_change_skips_checks_and_judgment() {
     for same_tree in [false, true] {

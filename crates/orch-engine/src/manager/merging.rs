@@ -943,17 +943,18 @@ impl Engine<'_> {
             if only_goal.is_some_and(|id| goal.id != id) {
                 continue;
             }
-            let active: Vec<_> = read::list_cards(
+            let own = read::list_cards(
                 self.conn,
                 read::CardFilter {
                     goal_id: Some(&goal.id),
                     ..Default::default()
                 },
-            )?
-            .into_iter()
-            .filter(|c| c.state != "cancelled")
-            .collect();
-            if !active.is_empty() && active.iter().all(|c| c.state == "merged") {
+            )?;
+            let of = |state: &str| own.iter().filter(|c| c.state == state).count();
+            let merged = of("merged");
+            // A skipped card is finished too, even when no other is left (§25.6). A goal
+            // without cards is still being planned.
+            if !own.is_empty() && merged + of("cancelled") == own.len() {
                 write(self.conn, |tx| {
                     // `set_goal_state` also moves the phase to `done`, which stays the end of
                     // a goal made without Screen 0. A Screen 0 goal that was `running` stays
@@ -976,7 +977,7 @@ impl Engine<'_> {
                         "goal_state",
                         Level::Info,
                         &[("goal", &goal.id), ("repo", self.repo)],
-                        json!({"state":"done","cards":active.len()}),
+                        json!({"state":"done","cards":merged}),
                         now,
                     )
                 })?;
