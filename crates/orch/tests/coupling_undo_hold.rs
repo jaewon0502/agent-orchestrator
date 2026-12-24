@@ -745,10 +745,10 @@ fn undo_last_merge_and_undo_goal_over_real_unix_socket() {
     assert!(!files_after_goal.lines().any(|l| l == "a.txt"));
 }
 
-/// The person switches to the landed branch while the checks of an undo run: the merge is
-/// undone all the same, so the answer says so, and the branch follows later.
+/// Another git command holds the landed branch when an undo is applied: the merge is undone all
+/// the same, the event log says what is missing, and the branch follows later.
 #[test]
-fn an_undo_whose_landed_branch_must_wait_is_answered_as_done() {
+fn an_undo_whose_landed_branch_must_wait_is_done() {
     let source: Arc<Mutex<Option<PathBuf>>> = Arc::default();
     let seen = Arc::clone(&source);
     let eng = LiveEngine::start_with_board(
@@ -838,7 +838,7 @@ fn an_undo_whose_landed_branch_must_wait_is_answered_as_done() {
         move |board| {
             board.with_undo_check(move |_wt, _scope| {
                 let src = seen.lock().unwrap().clone().unwrap();
-                run_git(&src, &["switch", "-q", "orch/G1"]);
+                fs::write(src.join(".git/refs/heads/orch/G1.lock"), "").unwrap();
                 Ok(true)
             })
         },
@@ -867,17 +867,18 @@ fn an_undo_whose_landed_branch_must_wait_is_answered_as_done() {
         .unwrap();
     assert_eq!(asked.status, ActionStatus::NeedsConfirm);
     let challenge = asked.challenge.unwrap();
-    let done = link
-        .confirm(
-            &challenge.challenge_id,
-            "undo-wait-confirm".into(),
-            NOW + 3.0,
-        )
-        .unwrap();
-    assert_eq!(done.status, ActionStatus::Done);
-    let effects: Vec<Kind> = done.effects.iter().map(|e| e.kind).collect();
-    assert_eq!(effects, [Kind::Goal, Kind::Card, Kind::Merge]);
-    assert_eq!(done.effects[1].id, "C00002");
+    eng.undone(
+        &mut link,
+        &challenge.challenge_id,
+        "undo-wait-confirm",
+        NOW + 3.0,
+    );
+    wait_until(|| !eng.refusals().is_empty());
+    let why = eng.refusals().pop().unwrap();
+    assert!(
+        why.starts_with("undo done, its landed branch not yet: "),
+        "{why}"
+    );
     let ro = orch_store::open_read_only(&eng.db_path).unwrap();
     let card = orch_store::read::get_card(&ro, "C00002").unwrap().unwrap();
     assert_eq!(card.state, "held");

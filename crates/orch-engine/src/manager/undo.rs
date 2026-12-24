@@ -3067,8 +3067,8 @@ pub(super) mod tests {
         assert_eq!(landed_branch(&moved), theirs);
     }
 
-    /// Undo M2 while the person switches to the landed branch during the checks.
-    fn undo_last_with_the_branch_taken(f: &mut RepoFixture) -> UndoLastOutcome {
+    /// Undo M2, with `meanwhile` done in the person's folder while the checks run.
+    fn undo_last_while(f: &mut RepoFixture, meanwhile: impl Fn(&Path)) -> UndoLastOutcome {
         let source = f.source.clone();
         execute_undo_last_merge_with_check(
             &mut f.conn,
@@ -3079,11 +3079,42 @@ pub(super) mod tests {
             "M2",
             NOW + 5.0,
             move |_, _| {
-                git_ok(&source, &["switch", "-q", "orch/G3"]);
+                meanwhile(&source);
                 Ok(true)
             },
         )
         .unwrap()
+    }
+
+    /// Undo M2 while another git command holds the landed branch, which only moving it shows.
+    fn undo_last_with_the_branch_locked(f: &mut RepoFixture) -> PathBuf {
+        let lock = f.source.join(".git/refs/heads/orch/G3.lock");
+        let held = lock.clone();
+        let out = undo_last_while(f, move |_| fs::write(&held, "").unwrap());
+        assert!(
+            matches!(out, UndoLastOutcome::LandingSyncFailed { .. }),
+            "{out:?}"
+        );
+        lock
+    }
+
+    #[test]
+    fn an_undo_changes_nothing_when_the_landed_branch_was_checked_out_during_the_checks() {
+        let mut f = RepoFixture::new();
+        f.land_to_branch();
+        let (main, landed) = (canonical_main(&f), landed_branch(&f));
+        let out = undo_last_while(&mut f, |source| {
+            git_ok(source, &["switch", "-q", "orch/G3"]);
+        });
+        assert_eq!(
+            out,
+            UndoLastOutcome::LandingBlocked {
+                branch: "orch/G3".to_owned(),
+                reason: LandingBlockReason::BranchCheckedOut,
+            }
+        );
+        assert_eq!((canonical_main(&f), landed_branch(&f)), (main, landed));
+        assert!(pending_undo(&f).is_none());
     }
 
     fn recover_now(f: &mut RepoFixture, now: f64) -> RecoveredReverts {
@@ -3101,15 +3132,11 @@ pub(super) mod tests {
     fn a_second_undo_waits_until_the_landed_branch_has_the_first_one() {
         let mut f = RepoFixture::new();
         f.land_to_branch();
-        let out = undo_last_with_the_branch_taken(&mut f);
-        assert!(
-            matches!(out, UndoLastOutcome::LandingSyncFailed { .. }),
-            "{out:?}"
-        );
+        let lock = undo_last_with_the_branch_locked(&mut f);
         let first = canonical_main(&f);
         let intent = pending_undo(&f);
         assert!(intent.is_some());
-        git_ok(&f.source, &["switch", "-q", "main"]);
+        fs::remove_file(lock).unwrap();
 
         // The branch is free again, but recovery has not run yet.
         let rest =
@@ -3157,17 +3184,15 @@ pub(super) mod tests {
     fn recovery_stops_waiting_for_a_landed_branch_the_person_moved_on() {
         let mut f = RepoFixture::new();
         f.land_to_branch();
-        let out = undo_last_with_the_branch_taken(&mut f);
-        assert!(
-            matches!(out, UndoLastOutcome::LandingSyncFailed { .. }),
-            "{out:?}"
-        );
+        let lock = undo_last_with_the_branch_locked(&mut f);
         assert_eq!(
             recover_now(&mut f, NOW + 15.0)
                 .blocked_landing_sync_goals
                 .len(),
             1
         );
+        fs::remove_file(lock).unwrap();
+        git_ok(&f.source, &["switch", "-q", "orch/G3"]);
         fs::write(f.source.join("human.txt"), "extra\n").unwrap();
         git_ok(&f.source, &["add", "."]);
         git_ok(&f.source, &["commit", "-q", "-m", "human commit"]);
