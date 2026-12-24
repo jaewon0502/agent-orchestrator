@@ -1178,6 +1178,7 @@ impl<'a, P: Pool> Resident<'a, P> {
         changed |= engine.promote(None)?;
         let cards = by_creation(engine.cards()?);
         self.delays.later.retain(|_, deadline| *deadline > now);
+        self.places.keep_waiting(&cards);
         self.sample(now)?;
         // One card's failure is reported after the others have had their turn.
         let mut failed = None;

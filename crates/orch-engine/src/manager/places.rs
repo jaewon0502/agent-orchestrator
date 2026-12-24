@@ -13,6 +13,7 @@ use crate::admission::{
     Reservation, ShedController, ShedState, Why,
 };
 use crate::events::Level;
+use crate::model::{Card, CardState};
 
 pub struct Places<'a> {
     measure: &'a mut dyn FnMut() -> Option<MacPoint>,
@@ -25,8 +26,10 @@ pub struct Places<'a> {
     point: Option<MacPoint>,
     state: Option<ShedState>,
     blocked: Vec<&'static str>,
-    /// What was last reported for each card that waits, since the last start.
+    /// The reasons of each card that waits, since the last start. All were reported.
     reported: HashMap<String, Vec<&'static str>>,
+    /// The newest report.
+    latest: Vec<&'static str>,
     reservations: Vec<Reservation>,
 }
 
@@ -45,6 +48,7 @@ impl<'a> Places<'a> {
             state: None,
             blocked: Vec::new(),
             reported: HashMap::new(),
+            latest: Vec::new(),
             reservations: Vec::new(),
         }
     }
@@ -135,6 +139,15 @@ impl<'a> Places<'a> {
     pub(super) fn started(&mut self, attempt: &str, now: f64) {
         self.gate.record_admit(attempt, now);
         self.reported.clear();
+    }
+
+    /// Forget why cards waited that no longer wait for a worker or a verdict.
+    pub(super) fn keep_waiting(&mut self, cards: &[Card]) {
+        self.reported.retain(|id, _| {
+            cards.iter().any(|card| {
+                card.id == *id && matches!(card.state, CardState::Ready | CardState::Judging)
+            })
+        });
     }
 
     /// Forget the last refusal, so that a refusal seen afterwards is a new one.
@@ -265,8 +278,12 @@ impl Admission for Places<'_> {
             return Ok((true, false));
         }
         // Each waiting card has reasons of its own, as each asks for its own peak. Cards
-        // that wait for the same are told of once.
-        if !self.reported.values().any(|told| *told == self.blocked) {
+        // that wait for the same are told of once. A person is shown the newest report, so
+        // one that is true of no waiting card any more is followed by this one.
+        let known = self.reported.values().any(|told| *told == self.blocked);
+        let current = self.latest == self.blocked
+            || (self.reported.iter()).any(|(id, told)| id != card && *told == self.latest);
+        if !known || !current {
             let reasons = self.blocked.iter().take(5).collect::<Vec<_>>();
             write(conn, |tx| {
                 event(
@@ -278,6 +295,7 @@ impl Admission for Places<'_> {
                     now,
                 )
             })?;
+            self.latest.clone_from(&self.blocked);
         }
         self.reported.insert(card.into(), self.blocked.clone());
         Ok((false, self.blocked.contains(&LOW_DISK)))
@@ -288,6 +306,7 @@ impl Admission for Places<'_> {
 mod tests {
     use super::*;
     use crate::manager::resident::tests::{Test, registered};
+    use crate::model::{CardKind, CardSpec};
 
     #[test]
     fn cards_refused_for_different_reasons_are_reported_once_each_until_a_start() -> Test {
@@ -314,8 +333,10 @@ mod tests {
             memory_max: None,
         };
         places.sample(1.0, &[running]);
-        let mut round = |places: &mut Places<'_>| -> Test<i64> {
-            for (card, peak) in [("C00002", large), ("C00003", small), ("C00004", small)] {
+        let ids = ["C00002", "C00003", "C00004"];
+        // Asks for the last cards, one for each peak.
+        let mut round = |places: &mut Places<'_>, peaks: &[i64]| -> Test<i64> {
+            for (card, &peak) in ids[3 - peaks.len()..].iter().zip(peaks) {
                 let (allowed, _) = places.check(&mut db, 1.0, card, peak, peak)?;
                 assert!(!allowed);
             }
@@ -323,12 +344,29 @@ mod tests {
             Ok(db.query_row(count, [], |r| r.get(0))?)
         };
         for _ in 0..3 {
-            assert_eq!(round(&mut places)?, 2);
+            assert_eq!(round(&mut places, &[large, small, small])?, 2);
         }
         assert_eq!(places.blocked_reasons(), ["CPU busy"]);
         places.started("A00002", 1.0);
         places.gate.record_ended("A00002");
-        assert_eq!(round(&mut places)?, 4);
+        assert_eq!(round(&mut places, &[large, small, small])?, 4);
+
+        // The newest report, the CPU alone, is still true of the last card, then of none.
+        assert_eq!(round(&mut places, &[large, large, small])?, 4);
+        for _ in 0..2 {
+            assert_eq!(round(&mut places, &[large; 3])?, 5);
+        }
+        // What was told of a card that is held now says nothing about the others.
+        assert_eq!(round(&mut places, &[large, small, small])?, 6);
+        let cards = [CardState::Held, CardState::Ready, CardState::Judging];
+        let cards: Vec<_> = (ids.into_iter().zip(cards))
+            .map(|(id, state)| {
+                let spec = CardSpec::new(id, CardKind::Chore, "T", "I");
+                Card::new(id, "G1", "R1", "L1", spec, state)
+            })
+            .collect();
+        places.keep_waiting(&cards);
+        assert_eq!(round(&mut places, &[small, large])?, 7);
         Ok(())
     }
 }
