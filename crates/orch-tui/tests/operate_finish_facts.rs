@@ -97,10 +97,12 @@ fn the_moved_branch_stays_on_the_menu() {
     r.key(digit);
     r.until("the request", |r| !r.sent().is_empty());
     let (goal_id, target) = ("G3".to_owned(), LandingTarget::Branch);
+    // Without the name the engine would take the next free one while the branch is still moved.
+    let branch = Some("orch/G3".to_owned());
     let params = P::LandingApply {
         goal_id,
         target,
-        branch: None,
+        branch,
     };
     assert_eq!(r.sent()[0].params, params);
 }
