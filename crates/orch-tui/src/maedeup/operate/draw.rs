@@ -646,7 +646,15 @@ impl Operate {
     }
 
     fn countdown(&self, l: Locale, s: &Phase0Session) -> Option<(String, Color)> {
-        let deadline = s.countdown_deadline.filter(|d| d.is_finite())?;
+        let Some(deadline) = s.countdown_deadline.filter(|d| d.is_finite()) else {
+            let waits = s.phase == Phase::Blueprint
+                && s.approval_mode == ApprovalMode::Auto
+                && s.countdown_deadline.is_none()
+                && s.blueprint
+                    .as_ref()
+                    .is_some_and(|b| b.confirmed.is_none() && b.violations.is_empty());
+            return waits.then(|| (T::AutoWaits.text(l).into(), GOLD));
+        };
         let left = (deadline - self.engine_now(Instant::now())).ceil();
         if left <= 0.0 {
             return Some((T::EngineTurn.text(l).into(), GOLD));
@@ -656,7 +664,17 @@ impl Operate {
         } else {
             T::AutoConfirm
         };
-        Some((format!("{left:.0}s {}", text.text(l)), GOLD))
+        let mut text = format!("{left:.0}s {}", text.text(l));
+        let writable = self.frame.as_ref().is_some_and(|f| f.writable());
+        if writable
+            && self
+                .counting()
+                .is_some_and(|bp| self.hold_asked.as_ref().is_none_or(|(old, _)| *old != bp))
+        {
+            text.push_str(" · ");
+            text.push_str(T::AutoStops.text(l));
+        }
+        Some((text, GOLD))
     }
 
     /// How many rows the status takes. `room` is what the rest of the screen can spare; four

@@ -322,14 +322,14 @@ pub fn inject_junit(criterion: &DoneCriterion, junit_path: &str) -> Result<Comma
 // ---------------------------------------------------------------------------
 // Matching test ids
 
-/// `a.py::test_x[1-2]` -> `a.py::test_x` (only a trailing bracket on the last segment).
+/// `a.py::test_x[1-2]` -> `a.py::test_x`: only a trailing bracket, and not one in the file
+/// name. A parameter may hold `::` itself, as in `a.py::test_x[::1]`.
 pub(crate) fn strip_params(tid: &str) -> &str {
-    let last_start = tid.rfind("::").map_or(0, |i| i + 2);
-    let last = &tid[last_start..];
-    if last.ends_with(']')
-        && let Some(open) = last.find('[')
+    let after_file = tid.find("::").map_or(0, |i| i + 2);
+    if tid.ends_with(']')
+        && let Some(open) = tid[after_file..].find('[')
     {
-        return &tid[..last_start + open];
+        return &tid[..after_file + open];
     }
     tid
 }
@@ -772,6 +772,8 @@ mod tests {
     fn strip_params_only_on_the_last_segment() {
         assert_eq!(strip_params("a.py::t[1-2]"), "a.py::t");
         assert_eq!(strip_params("a[1]::t"), "a[1]::t");
+        assert_eq!(strip_params("a.py::T::t[::1]"), "a.py::T::t");
+        assert_eq!(strip_params("a[1]::t[b::c]"), "a[1]::t");
         assert_eq!(strip_params("t[x"), "t[x");
         assert_eq!(strip_params("[x]"), "");
     }
