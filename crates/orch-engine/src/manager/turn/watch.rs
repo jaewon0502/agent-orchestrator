@@ -138,7 +138,7 @@ enum Hit {
         tool: String,
         times: u32,
     },
-    /// [`Self::Repeat`] in a worktree that is refused as it is.
+    /// [`Self::Repeat`] in a worktree that was refused for [`STALL`].
     Uncollected {
         tool: String,
         times: u32,
@@ -320,14 +320,15 @@ impl Rules {
     }
 
     /// The worktree could not be read from `taken` on, which is not tried again before its
-    /// time. Refused as it is, it will be refused at the end too, so equal calls in a row
-    /// end the turn: whether they change a file makes no difference. Equal errors do not,
-    /// as edits may lie between them.
+    /// time. `refused` for what it holds, it says nothing about changes either: a worker may
+    /// ask again and again for the end of a build whose large file is gone later. A read that
+    /// succeeds settles that, so equal calls in a row end the turn only when none did for
+    /// [`STALL`]. Equal errors do not, as edits may lie between them.
     fn unread(&mut self, refused: bool, taken: Duration) {
         self.snapshot_at = Some(taken);
         if refused
             && let Some(streak) = &self.streak
-            && streak.reached.is_some_and(|at| at <= taken)
+            && streak.reached.is_some_and(|at| at + STALL <= taken)
         {
             let (tool, times) = (label(&streak.tool), streak.len);
             self.hit(Hit::Uncollected { tool, times });
@@ -904,7 +905,7 @@ mod tests {
     }
 
     #[test]
-    fn equal_calls_in_a_refused_worktree_end_the_turn_and_equal_errors_do_not() {
+    fn equal_calls_end_the_turn_once_the_worktree_stays_refused_and_equal_errors_do_not() {
         let mut rules = Rules::new("start", HOUR);
         for n in 0..3 {
             let id = n.to_string();
@@ -920,11 +921,32 @@ mod tests {
             rules.event(&call(&n.to_string(), "Bash", "make"), at);
         }
         assert!(rules.wants_snapshot());
-        rules.unread(false, Duration::from_secs(3));
+        for minute in 1..=10 {
+            rules.unread(true, minutes(minute));
+            assert_eq!(rules.hit, None);
+        }
+        rules.unread(false, minutes(11));
         assert_eq!(rules.hit, None);
-        rules.unread(true, Duration::from_secs(4));
+        rules.unread(true, minutes(12));
         let tool = "Bash".into();
         assert_eq!(rules.hit, Some(Hit::Uncollected { tool, times: 8 }));
+    }
+
+    #[test]
+    fn a_worker_that_polls_a_build_goes_on_once_its_large_file_is_gone() {
+        let mut rules = Rules::new("start", HOUR);
+        for n in 1..=8 {
+            rules.event(&call(&n.to_string(), "Bash", "tail build.log"), minutes(n));
+            rules.unread(true, minutes(n));
+        }
+        assert_eq!(rules.hit, None);
+        // The log has grown.
+        rules.snapshot("built", minutes(9));
+        for n in 9..16 {
+            rules.event(&call(&n.to_string(), "Bash", "tail build.log"), minutes(n));
+        }
+        rules.unread(true, minutes(30));
+        assert_eq!(rules.hit, None);
     }
 
     #[test]
