@@ -1012,6 +1012,32 @@ fn a_goal_without_a_free_account_says_why_and_goes_on_when_one_is_back() -> Test
 }
 
 #[test]
+fn a_goal_whose_first_call_finds_no_login_asks_for_one() -> Test {
+    let room = Room::new(ApprovalMode::ReviewImportant)?;
+    let script = Script::default();
+    let lost = Err(WorkerFailure::LoginRequired);
+    script.answers.lock().unwrap().push_back(lost);
+    let mut measure = || None;
+    let mut resident = open(&room, &mut measure, &script);
+    for now in [10.0, 71.0, 132.0] {
+        room.clock.0.set(now);
+        settle(&mut resident);
+    }
+    assert_eq!(script.asked().len(), 1);
+    let row = room.decide_now().pop().ok_or("no row")?;
+    assert_eq!(row.title.key, MessageKey::RouteSkipLoginNeeded);
+    let wait = drive::load(&room.db, &room.goal, Step::Questions)?.wait;
+    assert_eq!(wait.and_then(|w| w.until), Some(10.0 + ROUTE_REST_S));
+
+    // The route is tried again by itself.
+    script.say(QUESTIONS);
+    room.clock.0.set(11.0 + ROUTE_REST_S);
+    settle(&mut resident);
+    assert_eq!(room.phase(), GoalPhase::Questioning);
+    Ok(())
+}
+
+#[test]
 fn two_unreadable_lists_of_questions_are_named_in_the_log() -> Test {
     let room = Room::new(ApprovalMode::ReviewImportant)?;
     run_until_settled(&room, &Script::new(&["nonsense", "{}", &design("Notes")]));

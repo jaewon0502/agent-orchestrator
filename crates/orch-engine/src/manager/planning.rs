@@ -179,10 +179,9 @@ pub(super) struct Planning {
     connected: bool,
     /// When a goal may be tried again after a failure that was not its own.
     retry_at: BTreeMap<String, f64>,
-    /// How often in a row the person's repository could not be read, by goal.
-    unread: BTreeMap<String, u32>,
-    /// Routes left out for a while, by offering.
-    resting: BTreeMap<String, f64>,
+    /// Routes left out for a while, by offering: until when, and what a goal that waits for one
+    /// says of it.
+    resting: BTreeMap<String, (f64, RouteGap)>,
 }
 
 /// What the steps use of the resident.
@@ -336,7 +335,13 @@ impl Planning {
             // As for a verifier: the failure may repeat, but says nothing about the workers
             // on the same route.
             _ => {
-                self.resting.insert(used.id.clone(), now + ROUTE_REST_S);
+                let gap = if failure == WorkerFailure::LoginRequired {
+                    RouteGap::LoginNeeded
+                } else {
+                    RouteGap::NoRoute
+                };
+                let rest = (now + ROUTE_REST_S, gap);
+                self.resting.insert(used.id.clone(), rest);
             }
         }
         blocked(conn, "planning call failed", now)
@@ -378,7 +383,7 @@ impl Planning {
         }
         let now = cx.clock.now();
         self.retry_at.retain(|_, at| *at > now);
-        self.resting.retain(|_, at| *at > now);
+        self.resting.retain(|_, (at, _)| *at > now);
         let mut ids = Vec::new();
         for s in session::list_active_sessions(conn, |_| None).map_err(refused)? {
             if read::get_goal(conn, &s.goal_id)?.is_some_and(|g| g.repo_id == cx.repo) {
@@ -578,7 +583,8 @@ impl Planning {
             return Ok(Err((RouteGap::NoRoute, None)));
         };
         let stops = read::active_stops(conn)?;
-        let rests = |o: &Offering, at: f64| self.resting.get(&o.id).is_some_and(|end| *end > at);
+        let rests =
+            |o: &Offering, at: f64| self.resting.get(&o.id).is_some_and(|(end, _)| *end > at);
         let free = |at: f64| -> Result<Option<&Offering>> {
             let off = orch_store::routes::unavailable(conn, at)?;
             let mut workers = config.workers.iter();
@@ -601,14 +607,15 @@ impl Planning {
                 ends.push(row.get(0).map_err(orch_store::StoreError::from)?);
             }
         }
-        ends.extend(self.resting.values());
+        ends.extend(self.resting.values().map(|(end, _)| end));
         ends.sort_by(f64::total_cmp);
         for at in ends {
             if let Some(first) = free(at)? {
                 let gap = if limited(first)? {
                     RouteGap::LimitExhausted
                 } else {
-                    RouteGap::NoRoute
+                    let rest = self.resting.get(&first.id);
+                    rest.map_or(RouteGap::NoRoute, |(_, gap)| *gap)
                 };
                 return Ok(Err((gap, Some(at))));
             }
