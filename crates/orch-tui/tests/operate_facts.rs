@@ -4,6 +4,7 @@
 mod rig;
 
 use crossterm::event::KeyCode;
+use orch_contract::Locale;
 use orch_tui::i18n::ScreenText as T;
 use rig::*;
 use serde_json::{Value, json};
@@ -266,4 +267,36 @@ fn the_chips_of_a_goal_leave_room_for_its_title() {
     // No part of a chip that does not fit.
     let part: String = ko(T::BadgeMetricOpen).chars().take(2).collect();
     assert!(!line.contains(&part), "{shown}");
+}
+
+#[test]
+fn the_counts_of_a_milestone_and_of_its_goal_are_told_apart() {
+    let mut r = Rig::home(&still("home_running"));
+    r.size = (130, 50);
+    let shown = r.draw();
+    let values = [("step", "M1 1/9"), ("n", "1"), ("total", "12")];
+    assert!(
+        shown.contains(&ko_with(T::HomeProgress, &values)),
+        "{shown}"
+    );
+}
+
+#[test]
+fn a_goal_keeps_the_first_words_of_its_title() {
+    for language in ["ko", "en"] {
+        let mut data = still("home_metric_isolation_weak");
+        data["snapshot"]["modes"]["locale"] = json!(language);
+        let mut r = Rig::home(&data);
+        r.size = (80, 30);
+        let shown = r.draw();
+        for title in ["G1  리뷰 감정 분", "G2  대회 제", "G3  할 일 목록 "] {
+            assert!(shown.contains(title), "{title}\n{shown}");
+        }
+        // What the goal waits for stays.
+        let state = T::GoalLaunching.text(match language {
+            "ko" => Locale::Ko,
+            _ => Locale::En,
+        });
+        assert!(shown.contains(state), "{shown}");
+    }
 }

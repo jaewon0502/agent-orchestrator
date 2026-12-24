@@ -441,6 +441,7 @@ screen_text! {
     HomeResume = "home.resume",
     HomeStop = "home.stop",
     HomeSummaries = "home.summaries",
+    HomeProgress = "home.progress",
     BadgeNoEngine = "badge.no_engine",
     BadgeStopped = "badge.stopped",
     BadgePaused = "badge.paused",

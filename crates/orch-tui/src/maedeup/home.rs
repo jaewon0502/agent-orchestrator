@@ -327,17 +327,24 @@ fn goal(l: Locale, b: &mut Buffer, r: Rect, goal: &Goal) {
     let state = goal.states.get(1).or(goal.states.first());
     let state = state.filter(|s| **s != T::CardRunning.text(l));
     let mut count = match state {
+        // Without a plan there is nothing to count yet.
+        Some(state) if goal.total == 0 => state.to_string(),
         Some(state) => format!("{state} {}/{}", goal.merged, goal.total),
         None => format!("{}/{}", goal.merged, goal.total),
     };
     if let Some(step) = goal.step.as_ref().filter(|_| r.width >= 44) {
-        count = format!("{step} · {count}");
+        let [n, total] = [goal.merged, goal.total].map(|n| n.to_string());
+        let values = [("step", step.as_str()), ("n", &n), ("total", &total)];
+        let both = T::HomeProgress.fill(l, &values);
+        count = state.map_or(both.clone(), |state| format!("{state} · {both}"));
     }
     let n = Line::from(count.as_str()).width() as u16;
     // What kind of work it is, and what holds for this goal alone, come before the progress bar.
-    // They leave the title its first words, and one that does not fit is left out whole.
+    // They leave the title its first words, and one that does not fit is left out whole. A narrow
+    // column belongs to the title: without it nobody can tell the goals apart.
     let room = r.width.saturating_sub(n + 1);
-    let most = usize::from(room.saturating_sub(11));
+    let title = if r.width >= 36 { 11 } else { 18 };
+    let most = usize::from(room.saturating_sub(title));
     let flags = goal
         .flags
         .iter()
@@ -402,7 +409,7 @@ fn summary(ui: &Maedeup, a: Rect, b: &mut Buffer) {
     let tracks = if !goals {
         0
     } else if a.width >= 118 {
-        56
+        a.width / 2
     } else if a.width >= 96 {
         40
     } else if a.width >= 75 {
