@@ -65,7 +65,8 @@ product files in one zone, never a test file.
 Never plan a test for what already works, also not as a guard against regressions: the manager \
 runs the tests of the repository again after each build.
 - Exactly one card is \"end_to_end\": a test card of M3 that shows the whole goal. Every other card \
-has false.
+has false. The manager runs it alone after all build cards, so no build card names it in \"tests\" \
+or depends on it. A build card of M3, such as one for the README, has a test card of its own.
 - Every card has its milestone. Put at least one test and one build card in M1.
 - \"instructions\" say all the agent needs: the behavior, names and formats that other cards rely \
 on, and what is out of scope. Never put passwords or keys in them.
