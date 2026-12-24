@@ -68,6 +68,8 @@ pub enum Stall {
     NoRoute,
     /// Too many changes wait to be merged.
     MergeQueueFull,
+    /// As many workers run as the person set (§7.4): it waits for one of them to end.
+    WorkerLimit,
     /// It asked for a package and waits for the environment.
     WaitingEnv,
     /// What the manager noted: `environment_check_failed`, `baseline_unusable`,
@@ -112,6 +114,7 @@ impl Stall {
             Self::Behind(id) => format!("order:behind {id}"),
             Self::NoRoute => "environment:no_route".into(),
             Self::MergeQueueFull => "order:merge_queue_full".into(),
+            Self::WorkerLimit => "order:worker_limit".into(),
             Self::WaitingEnv => "environment:waiting_env".into(),
             Self::Dispatch(why) => format!("environment:{why}"),
             Self::Unreadable => "card:unreadable".into(),
@@ -277,7 +280,7 @@ impl World<'_> {
                 } else if let Some(other) = in_the_way(card, cards) {
                     Some(Stall::Behind(other.to_owned()))
                 } else {
-                    self.ready(card, &retry)?
+                    self.ready(card, cards, &retry)?
                 }
             }
             CardState::Pinned => awaits_build(card, cards),
@@ -372,7 +375,12 @@ impl World<'_> {
         ))
     }
 
-    fn ready(&self, card: &Card, retry: &work::CardRetry) -> Result<Option<Stall>, StoreError> {
+    fn ready(
+        &self,
+        card: &Card,
+        cards: &[Card],
+        retry: &work::CardRetry,
+    ) -> Result<Option<Stall>, StoreError> {
         if let Ok(config) = applied::routes(self.conn, kind_str(card.spec.kind)) {
             let build = card.spec.kind == CardKind::Build;
             let routed = config.workers.iter().any(|o| {
@@ -406,6 +414,13 @@ impl World<'_> {
                 .map_or("", String::as_str);
             if build && backpressure::blocked(self.conn, &card.repo_id, policy) != Some(false) {
                 return Ok(Some(Stall::MergeQueueFull));
+            }
+            let running = cards.iter().filter(|c| c.state == CardState::Running);
+            if config
+                .max_workers
+                .is_some_and(|max| running.count() >= max as usize)
+            {
+                return Ok(Some(Stall::WorkerLimit));
             }
         }
         // What stops every card of the repository, else what stopped this card alone. The

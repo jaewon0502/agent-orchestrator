@@ -1276,6 +1276,7 @@ fn critical_memory_pressure_sheds_a_worker_without_counting_it() {
     resident.step(&mut judge).unwrap();
     assert_eq!(resident.active(), 1);
     let attempt = pool.starts.borrow()[0].work().attempt_id.to_owned();
+    pool.samples.borrow_mut().push((attempt.clone(), 100 << 20));
     critical.set(true);
     clock.0.set(Fixed.now() + MAC_PERIOD_S);
     resident.step(&mut judge).unwrap();
@@ -1299,6 +1300,11 @@ fn critical_memory_pressure_sheds_a_worker_without_counting_it() {
     let a = read::get_attempt(&f.conn, &attempt).unwrap().unwrap();
     assert_eq!(a.outcome.as_deref(), Some("resource_pressure"));
     assert!(!a.counts_as_failure);
+    // How large it would have grown is unknown (§17.3).
+    assert_eq!(
+        read::kv_get(&f.conn, "worker_peak:codex:chore").unwrap(),
+        None
+    );
     // The shed worker reported no usage, so the attempt is unmeasured, not free (§12).
     assert_eq!(tokens(&f, &attempt), (None, None));
     assert!(work::open_strikes(&f.conn, "L1").unwrap().is_empty());
@@ -1416,6 +1422,299 @@ fn parallel_admission_accounts_for_unmeasured_peaks_and_drains_out_of_order() {
     pool.finish(0, blocked());
     assert_eq!(resident.step(&mut judge).unwrap(), Step::Stopped);
     assert!(read::list_running_attempts(&f.conn).unwrap().is_empty());
+}
+
+/// §7.4: up to the person's number, workers start where the forecast of their growth would
+/// refuse them, and no card starts beyond it before one ends.
+#[test]
+fn the_persons_number_of_workers_replaces_the_forecast() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let peak = prior_peak("codex", CardKind::Chore, None, None);
+    for (policy, most) in [("", 0), ("[memory]\nmax_workers = 2\n", 2)] {
+        let f = competing_cards();
+        apply_policy(&f.conn, policy, 2);
+        let clock = Manual(Cell::new(Fixed.now()));
+        let mut measure = || {
+            Some(MacPoint {
+                ts: clock.now(),
+                // Room for the reserve, and for less than one expected worker above it.
+                h: Mode::Max.reserve() + peak / 2,
+                ..available().unwrap()
+            })
+        };
+        let pool = Script::default();
+        let mut judge = Judges::default();
+        let mut resident =
+            Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &clock).unwrap();
+        for n in 0..4 {
+            clock.0.set(Fixed.now() + f64::from(n) * MAX_WAIT_S);
+            resident.step(&mut judge).unwrap();
+        }
+        assert_eq!(resident.active(), most, "{policy}");
+        if most == 0 {
+            assert_eq!(reason(&f, CARD, clock.now()), "environment:admission");
+            continue;
+        }
+        assert_eq!(row(&f, "C00004").state, "ready");
+        assert_eq!(reason(&f, "C00004", clock.now()), "order:worker_limit");
+        // The number is reached, which is no lack of memory to report.
+        let blocks: i64 = f
+            .conn
+            .query_row(
+                "SELECT count(*) FROM events WHERE kind='admission_blocked'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(blocks, 0);
+        pool.finish(1, blocked());
+        clock.0.set(clock.now() + 1.);
+        resident.step(&mut judge).unwrap();
+        clock.0.set(clock.now() + MAX_WAIT_S);
+        resident.step(&mut judge).unwrap();
+        assert_eq!(resident.active(), 2);
+        assert_eq!(row(&f, "C00004").state, "running");
+    }
+}
+
+/// §7.4: the number stands in for the forecast alone. What is measured still keeps a worker
+/// from starting.
+#[test]
+fn the_persons_number_does_not_override_what_is_measured() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let short: [fn(&mut MacPoint); 4] = [
+        |p| p.h = Mode::Max.reserve() - 1,
+        |p| p.pressure = "critical".into(),
+        |p| p.compressor_ratio = Some(0.7),
+        |p| p.disk_free = Some(1 << 30),
+    ];
+    for lack in short {
+        let f = Registered::new();
+        apply_policy(&f.conn, "[memory]\nmax_workers = 8\n", 2);
+        let clock = Manual(Cell::new(Fixed.now()));
+        let mut measure = || {
+            let mut point = MacPoint {
+                ts: clock.now(),
+                ..available().unwrap()
+            };
+            lack(&mut point);
+            Some(point)
+        };
+        let pool = Script::default();
+        let mut judge = Judges::default();
+        let mut resident =
+            Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &clock).unwrap();
+        resident.step(&mut judge).unwrap();
+        assert_eq!(resident.active(), 0);
+        assert_eq!(reason(&f, CARD, clock.now()), "environment:admission");
+    }
+}
+
+/// §17.3: what workers of this machine really took decides how many fit, once there are
+/// enough of them. A stopped or cut-short worker is no measurement.
+#[test]
+fn admission_learns_from_the_workers_that_came_to_their_end() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let peaks = |f: &Registered| {
+        read::kv_get(&f.conn, "worker_peak:codex:chore")
+            .unwrap()
+            .map_or(0, |v| v.as_array().unwrap().len())
+    };
+    let small = 100 << 20;
+    let mut f = competing_cards();
+    orch_store::write(&mut f.conn, |tx| {
+        let seen = vec![small; 19];
+        orch_store::write::kv_set(tx, "worker_peak:codex:chore", &serde_json::json!(seen), 1.0)
+    })
+    .unwrap();
+    let clock = Manual(Cell::new(Fixed.now()));
+    let peak = prior_peak("codex", CardKind::Chore, None, None);
+    // Room for one worker of the expected size, or for many of the measured one.
+    let mut measure = || {
+        Some(MacPoint {
+            ts: clock.now(),
+            h: Mode::Max.reserve() + peak + peak / 2,
+            ..available().unwrap()
+        })
+    };
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &clock).unwrap();
+    let mut tick = |resident: &mut Resident<'_, &Script>, seconds: f64| {
+        clock.0.set(clock.now() + seconds);
+        resident.step(&mut judge).unwrap();
+    };
+    tick(&mut resident, 0.);
+    tick(&mut resident, MAX_WAIT_S);
+    assert_eq!(resident.active(), 1);
+    let measured = |index: usize, bytes: i64| {
+        let id = pool.starts.borrow()[index].work().attempt_id.to_owned();
+        *pool.samples.borrow_mut() = vec![(id, bytes)];
+    };
+    // Cut short by its route: not a measurement.
+    measured(0, small);
+    tick(&mut resident, MAC_PERIOD_S);
+    pool.finish(0, WorkResult::Infra(WorkerFailure::Timeout));
+    tick(&mut resident, 1.);
+    assert_eq!(peaks(&f), 19);
+    // The next one ends by itself, and its highest measurement counts, not its last.
+    tick(&mut resident, MAX_WAIT_S);
+    assert_eq!(resident.active(), 1);
+    for bytes in [small / 2, small, small / 4] {
+        measured(1, bytes);
+        tick(&mut resident, MAC_PERIOD_S);
+    }
+    pool.finish(1, blocked());
+    tick(&mut resident, 1.);
+    assert_eq!(peaks(&f), 20);
+    assert_eq!(
+        read::kv_get(&f.conn, "worker_peak:codex:chore")
+            .unwrap()
+            .unwrap()[19],
+        small
+    );
+    pool.samples.borrow_mut().clear();
+    for _ in 0..2 {
+        tick(&mut resident, MAX_WAIT_S);
+    }
+    // All three that share no path or lineage.
+    assert_eq!(resident.active(), 3);
+    // A turn cut at its time limit or output cap ends as a failed one: no measurement either.
+    measured(2, small);
+    tick(&mut resident, MAC_PERIOD_S);
+    pool.finish(2, WorkResult::Failed("worker task failed".into()));
+    tick(&mut resident, 1.);
+    assert_eq!(peaks(&f), 20);
+}
+
+/// §17.3: workers measured larger than all the memory the machine has free do not keep the
+/// first worker from starting, or none would ever end to bring the measurements down.
+#[test]
+fn measurements_larger_than_the_machine_still_let_one_worker_run() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let mut f = competing_cards();
+    orch_store::write(&mut f.conn, |tx| {
+        let seen = vec![64_i64 << 30; 20];
+        orch_store::write::kv_set(tx, "worker_peak:codex:chore", &serde_json::json!(seen), 1.0)
+    })
+    .unwrap();
+    let clock = Manual(Cell::new(Fixed.now()));
+    let mut measure = || {
+        Some(MacPoint {
+            ts: clock.now(),
+            h: 16 << 30,
+            ..available().unwrap()
+        })
+    };
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &clock).unwrap();
+    for n in 0..4 {
+        clock.0.set(Fixed.now() + f64::from(n) * MAX_WAIT_S);
+        resident.step(&mut judge).unwrap();
+    }
+    assert_eq!(resident.active(), 1);
+}
+
+/// §17.5: after a shed the place keeps room for two average workers before it fills again,
+/// under the person's number too.
+#[test]
+fn the_persons_number_keeps_the_gap_after_a_shed() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let peak = prior_peak("codex", CardKind::Chore, None, None);
+    for (spare, again) in [(peak, 0), (3 * peak, 1)] {
+        let f = Registered::new();
+        apply_policy(&f.conn, "[memory]\nmax_workers = 1\n", 2);
+        let clock = Manual(Cell::new(Fixed.now()));
+        let critical = Cell::new(false);
+        let mut measure = || {
+            Some(MacPoint {
+                ts: clock.now(),
+                h: Mode::Max.reserve() + spare,
+                pressure: if critical.get() { "critical" } else { "normal" }.into(),
+                ..available().unwrap()
+            })
+        };
+        let pool = Script::default();
+        let mut judge = Judges::default();
+        let mut resident =
+            Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &clock).unwrap();
+        resident.step(&mut judge).unwrap();
+        assert_eq!(resident.active(), 1);
+        let id = pool.starts.borrow()[0].work().attempt_id.to_owned();
+        *pool.samples.borrow_mut() = vec![(id, 100 << 20)];
+        critical.set(true);
+        clock.0.set(clock.now() + MAC_PERIOD_S);
+        resident.step(&mut judge).unwrap();
+        assert!(pool.starts.borrow()[0].stop_requested());
+        pool.finish(0, WorkResult::Stopped { tree: None });
+        clock.0.set(clock.now() + 1.);
+        resident.step(&mut judge).unwrap();
+        assert_eq!(resident.active(), 0);
+        critical.set(false);
+        // Well past the first rest of five minutes.
+        for _ in 0..250 {
+            clock.0.set(clock.now() + MAC_PERIOD_S);
+            resident.step(&mut judge).unwrap();
+        }
+        assert_eq!(resident.active(), again, "{spare} bytes above the reserve");
+    }
+}
+
+/// §17.3: low disk clears the kept worktrees even while the person's number is reached and no
+/// card asks for admission.
+#[test]
+fn low_disk_clears_kept_worktrees_while_the_number_is_reached() {
+    let Some(python) = pytest::python() else {
+        return;
+    };
+    let mut f = competing_cards();
+    apply_policy(&f.conn, "[memory]\nmax_workers = 1\n", 2);
+    let clock = Manual(Cell::new(Fixed.now()));
+    let low = Cell::new(false);
+    let mut measure = || {
+        Some(MacPoint {
+            ts: clock.now(),
+            disk_free: if low.get() {
+                Some(1 << 30)
+            } else {
+                available().unwrap().disk_free
+            },
+            ..available().unwrap()
+        })
+    };
+    let pool = Script::default();
+    let mut judge = Judges::default();
+    let kept = f.paths.root.join("worktrees").join("A00099");
+    std::fs::create_dir_all(&kept).unwrap();
+    let now = clock.now();
+    orch_store::write(&mut f.conn, |tx| {
+        let rec = serde_json::json!({"A00099": {"card": "C00004", "at": now}});
+        orch_store::write::kv_set(tx, "attempts:kept_worktrees", &rec, now)
+    })
+    .unwrap();
+    let mut resident =
+        Resident::open(&f.paths, "R1", &python, &pool, &mut measure, &clock).unwrap();
+    resident.step(&mut judge).unwrap();
+    assert_eq!(resident.active(), 1);
+    // The card it belongs to is not finished, so only the lack of disk takes it.
+    assert!(kept.exists());
+    low.set(true);
+    clock.0.set(clock.now() + MAX_WAIT_S);
+    resident.step(&mut judge).unwrap();
+    assert!(!kept.exists());
 }
 
 #[test]
