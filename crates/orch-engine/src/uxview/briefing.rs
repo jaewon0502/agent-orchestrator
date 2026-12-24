@@ -365,14 +365,19 @@ pub fn generate_goal_done_briefing(
     let holds_new =
         i64::try_from(cards.iter().filter(|c| c.state == "held").count()).unwrap_or(i64::MAX);
     // A merge that was undone since is no longer part of the result.
-    let mut landed_merges = Vec::new();
-    for merge_id in v4::list_landed_merges_for_undo(conn, goal_id)? {
-        if !has_merged_revert(conn, &merge_id)? {
-            landed_merges.push(merge_id);
+    let landed = v4::list_landed_merges_for_undo(conn, goal_id)?;
+    let mut standing = Vec::new();
+    for merge_id in &landed {
+        if !has_merged_revert(conn, merge_id)? {
+            standing.push(merge_id);
         }
     }
-    let merges = i64::try_from(landed_merges.len()).unwrap_or(i64::MAX);
-    let undo_merge_id = landed_merges.first().cloned();
+    let merges = i64::try_from(standing.len()).unwrap_or(i64::MAX);
+    // Undoing the last merge never falls back to an earlier one (U32).
+    let undo_merge_id = landed
+        .first()
+        .filter(|newest| standing.first() == Some(newest))
+        .cloned();
     let checks_passed = count_passed_checks_for_goal(conn, goal_id)?;
     let proof =
         load_bundle(conn, ProofSelector::Goal(goal_id, None))?.filter(|b| b.card_id.is_none());
@@ -384,7 +389,7 @@ pub fn generate_goal_done_briefing(
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let duration_s = (period_to - period_from).max(0.0).round() as u64;
 
-    let actions = goal_done_actions(undo_merge_id.is_some());
+    let actions = goal_done_actions(undo_merge_id.is_some(), !standing.is_empty());
     let (models, limits) = facts::work(conn, Some(goal_id), period_from, period_to)?;
     let outputs = facts::outputs(conn, goal_id)?;
     let trusted_base = facts::trusted_base(conn, goal_id)?;
@@ -727,7 +732,7 @@ fn plain_label(key: MessageKey) -> PlainMessageRef {
     }
 }
 
-fn goal_done_actions(can_undo: bool) -> Vec<ActionSpec> {
+fn goal_done_actions(can_undo_last: bool, can_undo_goal: bool) -> Vec<ActionSpec> {
     let mut actions = vec![
         ActionSpec {
             action: Some(ActionKind::LandingApply),
@@ -767,7 +772,7 @@ fn goal_done_actions(can_undo: bool) -> Vec<ActionSpec> {
             params: Vec::new(),
         },
     ];
-    if can_undo {
+    if can_undo_last {
         actions.push(ActionSpec {
             action: Some(ActionKind::UndoLastMerge),
             query: None,
@@ -779,6 +784,8 @@ fn goal_done_actions(can_undo: bool) -> Vec<ActionSpec> {
             destructive: true,
             params: Vec::new(),
         });
+    }
+    if can_undo_goal {
         actions.push(ActionSpec {
             action: Some(ActionKind::UndoGoal),
             query: None,
@@ -956,6 +963,27 @@ mod tests {
             .unwrap();
         assert_eq!(again.stats.merges, 1);
         assert_eq!(again.undo_merge_id.as_deref(), Some("M3"));
+    }
+
+    /// The newest merge was undone: undo never falls back to an earlier one (U32), but the
+    /// whole goal can still be undone.
+    #[test]
+    fn an_earlier_merge_is_not_offered_when_the_newest_was_undone() {
+        let (_dir, mut conn) = setup_db();
+        conn.execute_batch(
+            "INSERT INTO merges (id, repo_id, card_id, status, candidate_sha, expected_old_sha, \
+                 revert_of, enqueued_at, updated_at, merged_at) \
+             VALUES ('M2', 'R1', 'C00002', 'merged', 'c2', 'o', NULL, 1, 1, 1765399960), \
+                    ('M3', 'R1', 'C00002', 'merged', 'c3', 'o', 'M2', 1, 1, 1765399970);",
+        )
+        .unwrap();
+        let done = generate_goal_done_briefing(&mut conn, "G3", 0.7, NOW)
+            .unwrap()
+            .unwrap();
+        assert_eq!((done.stats.merges, done.undo_merge_id), (1, None));
+        let offered: Vec<_> = done.actions.iter().filter_map(|a| a.action).collect();
+        assert!(!offered.contains(&ActionKind::UndoLastMerge));
+        assert!(offered.contains(&ActionKind::UndoGoal));
     }
 
     #[test]
