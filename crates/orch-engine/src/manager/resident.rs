@@ -1233,7 +1233,7 @@ impl<'a, P: Pool> Resident<'a, P> {
         self.setup = std::mem::take(&mut engine.setup);
         changed |= setup?;
         changed |= engine.promote(None)?;
-        let cards = by_creation(engine.cards()?);
+        let cards = in_turn(engine.cards()?);
         self.delays.later.retain(|_, deadline| *deadline > now);
         self.sample(now)?;
         // One card's failure is reported after the others have had their turn.
@@ -2049,10 +2049,22 @@ impl<'a, P: Pool> Resident<'a, P> {
     }
 }
 
-/// The cards by creation, then id. They are read in insertion order, which nearly always is
+/// The cards in the order they get their turn: the first milestone first (§25.4) and cards
+/// without one last, then by creation and id. They are read in insertion order, which often is
 /// this one, so only a read out of this order is copied.
-fn by_creation(cards: Arc<[Card]>) -> Arc<[Card]> {
-    let order = |a: &Card, b: &Card| a.created_at.total_cmp(&b.created_at).then(a.id.cmp(&b.id));
+fn in_turn(cards: Arc<[Card]>) -> Arc<[Card]> {
+    let stage = |c: &Card| match c.spec.milestone.as_deref() {
+        Some("M1") => 1,
+        Some("M2") => 2,
+        Some("M3") => 3,
+        _ => 4,
+    };
+    let order = |a: &Card, b: &Card| {
+        stage(a)
+            .cmp(&stage(b))
+            .then(a.created_at.total_cmp(&b.created_at))
+            .then(a.id.cmp(&b.id))
+    };
     if cards.is_sorted_by(|a, b| order(a, b).is_le()) {
         return cards;
     }
@@ -2388,14 +2400,27 @@ pub(super) mod tests {
         assert_eq!(ids(&second), ["C00001", "C00002"]);
         assert_eq!(resident.step(&mut judge)?, Step::Idle);
         assert!(Arc::ptr_eq(&second, &shared(&resident)));
-        assert!(Arc::ptr_eq(&second, &by_creation(Arc::clone(&second))));
+        assert!(Arc::ptr_eq(&second, &in_turn(Arc::clone(&second))));
 
         // Committed by another program, and created before the others.
         card(&mut orch_store::open(paths.db())?, "C00003", "merged", 0.5)?;
         assert_eq!(resident.step(&mut judge)?, Step::Idle);
         let third = shared(&resident);
         assert_eq!(ids(&third), ["C00001", "C00002", "C00003"]);
-        assert_eq!(ids(&by_creation(third)), ["C00003", "C00001", "C00002"]);
+        assert_eq!(
+            ids(&in_turn(Arc::clone(&third))),
+            ["C00003", "C00001", "C00002"]
+        );
+
+        // The first milestone goes first, whenever its cards were made.
+        let mut staged = third.to_vec();
+        for (card, stage) in staged.iter_mut().zip(["M2", "M1", "M3"]) {
+            card.spec.milestone = Some(stage.to_owned());
+        }
+        staged.push(third[2].clone());
+        staged[3].id = "C00004".to_owned();
+        let order = in_turn(staged.into());
+        assert_eq!(ids(&order), ["C00002", "C00001", "C00003", "C00004"]);
         Ok(())
     }
 
