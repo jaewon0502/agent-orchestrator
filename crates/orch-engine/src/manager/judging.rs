@@ -356,11 +356,8 @@ impl Engine<'_> {
         }
         if self.local.is_some() {
             self.refresh_routes()?;
-            if self.interrupted()
-                || !self.due(&c.id)
-                || !self.available(o)
-                || crate::control::paused(self.conn)?
-            {
+            // A pause lets this review finish: its verdict is kept, and the next step waits.
+            if self.interrupted() || !self.due(&c.id) || !self.available(o) {
                 return Ok(false);
             }
         }
