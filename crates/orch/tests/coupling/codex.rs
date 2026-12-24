@@ -498,10 +498,10 @@ fn codex_reviews_only_the_archived_tree_and_drops_stale_details() {
     );
 }
 
-/// A control folder whose `[roles.plan]` names Codex, as the routes template invites, is
-/// refused when it is applied, or Codex takes the planning call (DESIGN.md §25.1, §25.4).
+/// A control folder whose `[roles.plan]` names Codex is applied, and Codex answers the planning
+/// call with the JSON of its schema (DESIGN.md §4.1, §25.1, §25.4).
 #[test]
-fn a_codex_plan_offering_is_refused_at_apply_or_plans() {
+fn a_codex_plan_offering_is_applied_and_plans() {
     use orch_engine::manager::apply;
     let id = RandomState::new().hash_one(());
     let root = Scratch(private_dir(
@@ -548,11 +548,7 @@ fn a_codex_plan_offering_is_refused_at_apply_or_plans() {
     };
     // The same folder with Claude planning is taken: only the planner differs below.
     assert!(take(&mut db, &control("claude", claude)).is_some());
-    if take(&mut db, &control("codex", codex)).is_none() {
-        return;
-    }
-    // Taken: the call the manager makes on the plan role's first offering must not be refused
-    // as a role Codex does not implement.
+    assert!(take(&mut db, &control("codex", codex)).is_some());
     let exe = compile_fake(&root.0, "../orch-engine/tests/fixtures/fake_codex.rs");
     let seats = [private_dir(root.0.join("first"))];
     // The offering as apply recorded it.
@@ -593,8 +589,9 @@ fn a_codex_plan_offering_is_refused_at_apply_or_plans() {
         },
         r#"{"type":"object"}"#,
     );
-    assert!(
-        !matches!(reply, Err(Failure::Infra(WorkerFailure::Drift))),
-        "the plan role's Codex offering was taken at apply, but Codex refuses every planning call"
-    );
+    let Ok(reply) = reply else {
+        panic!("Codex refused the planning call");
+    };
+    assert_eq!(reply.message, r#"{"type":"object"}"#);
+    assert_eq!((reply.usage.input, reply.usage.output), (240, 25));
 }

@@ -207,10 +207,9 @@ impl Found {
             .iter()
             .filter_map(|cli| Some((cli, cli.models(self)?)))
             .collect();
-        let (lead, models) = all.first()?;
+        let (_, models) = all.first()?;
         let two = all.len() > 1 || models.as_ref().is_none_or(|m| m.second.is_some());
-        // Codex takes no planning call yet.
-        (two && lead.harness != "codex").then_some(all)
+        two.then_some(all)
     }
 }
 
@@ -302,16 +301,13 @@ impl Cli {
     /// Its offerings beside another CLI: first where it checks the other's work (§3.1, §8.4),
     /// last where it works.
     fn beside(&self) -> Vec<(&'static str, &'static str, End)> {
-        let mut all = vec![
+        vec![
             ("plan", "high", End::Last),
             ("test", "high", End::First),
             ("build", "high", End::Last),
             ("verify", "high", End::First),
             ("chore", "medium", End::Last),
-        ];
-        // Codex takes no planning call yet.
-        all.retain(|(role, ..)| self.harness != "codex" || *role != "plan");
-        all
+        ]
     }
 
     fn offering(&self, alias: &str, effort: &str) -> toml::Table {
@@ -981,8 +977,14 @@ mod tests {
             (true, None, codex.clone(), vec!["claude", "codex"]),
             (false, gemini.clone(), codex.clone(), vec!["agy", "codex"]),
             (true, gemini.clone(), None, vec!["agy", "claude"]),
-            (true, gemini.clone(), codex, vec!["agy", "claude", "codex"]),
+            (
+                true,
+                gemini.clone(),
+                codex.clone(),
+                vec!["agy", "claude", "codex"],
+            ),
             (false, gemini, None, vec!["agy"]),
+            (false, None, codex, vec!["codex"]),
         ];
         for (claude, agy, codex, want) in cases {
             let p = place()?;
@@ -998,6 +1000,10 @@ mod tests {
             for role in ["plan", "test", "build", "verify", "chore"] {
                 assert!(!config.role(role).is_empty(), "{want:?}: {role}");
             }
+            // Each of them can plan when the others have no room left (§4.1).
+            let mut planners: Vec<_> = config.role("plan").iter().map(|o| &o.harness).collect();
+            planners.sort();
+            assert_eq!(planners, want.iter().collect::<Vec<_>>());
             // Every writer has a verifier of another model (§8.4).
             for role in ["test", "build", "chore"] {
                 for writer in config.role(role) {
@@ -1041,7 +1047,8 @@ mod tests {
             (models("", None), None),
             // One model has nothing that could judge it.
             (models("gemini-test", None), None),
-            (None, models("a\"\nb", None)),
+            (None, models("codex-test", None)),
+            (None, models("a\"\nb", Some("codex-test"))),
         ] {
             let found = Found {
                 claude: false,

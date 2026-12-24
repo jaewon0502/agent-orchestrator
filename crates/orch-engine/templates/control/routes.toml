@@ -2,7 +2,6 @@
 # model 칸에는 aliases.toml의 별칭("default", "alt_tier" 등)만 씁니다. 실제 모델 이름은 aliases.toml에 있습니다.
 # 지금 쓸 수 있는 경로: claude_plan(claude 구독), google_plan(agy, Google 로그인), codex_chatgpt(codex, ChatGPT 구독 로그인).
 # Codex는 ChatGPT 구독 로그인으로 연결합니다. aliases.toml에 모델 별칭을 등록한 뒤 사용할 역할에서 아래 예시의 주석을 풀어 주세요.
-# Codex는 아직 계획을 세우지 못합니다. [roles.plan]에 넣으면 적용이 거절됩니다.
 # API 경로(anthropic_api, gemini_api, openai_api)는 P3부터 지원합니다.
 # 동시 실행 개수를 고정하는 키는 두지 않습니다.
 
