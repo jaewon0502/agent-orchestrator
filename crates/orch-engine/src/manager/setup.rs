@@ -11,9 +11,12 @@ use serde_json::json;
 use super::engine::{Engine, Result, event};
 use super::setup_checks::{SourceCompare, compare_source, instruction_files};
 use crate::events::Level;
+use crate::mergeq::MAIN_REF;
 use crate::state::StatePaths;
 
 const PERIOD_S: f64 = 3600.0;
+/// How long a stored check result is kept (§14 P1a).
+const CHECK_RESULT_MAX_AGE_S: f64 = 14.0 * 86_400.0;
 const INSTRUCTIONS: &str = "state_root_instructions";
 const AHEAD: &str = "source_ahead";
 const FETCH: &str = "result_fetch";
@@ -92,6 +95,11 @@ impl Engine<'_> {
                     break;
                 }
             }
+            let main = self.git.tree_of(MAIN_REF).ok();
+            write(self.conn, |tx| {
+                let before = now - CHECK_RESULT_MAX_AGE_S;
+                work::prune_check_results(tx, self.repo, main.as_deref(), before)
+            })?;
             self.setup.next_at = Some(now + PERIOD_S);
         }
         if self.setup.source_due {
@@ -169,5 +177,50 @@ impl Engine<'_> {
             }
             Ok(changed)
         })?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use orch_store::work::{CheckRecord, put_check_result};
+    use serde_json::Value;
+
+    use super::*;
+    use crate::manager::resident::tests::{StepClock, Test, registered};
+    use crate::manager::runtime;
+
+    #[test]
+    fn check_results_go_after_two_weeks() -> Test {
+        let tmp = tempfile::tempdir()?;
+        let paths = registered(tmp.path())?;
+        let mut db = orch_store::open(paths.db())?;
+        let git = runtime::registered(&paths, &db, "R1")?;
+        let now = CHECK_RESULT_MAX_AGE_S + 100.0;
+        write(&mut db, |tx| {
+            for (tree, checked_at) in [("old", 99.0), ("new", 101.0)] {
+                let row = CheckRecord {
+                    repo_id: "R1",
+                    purpose: "attempt",
+                    from_tree: "",
+                    tree,
+                    config_key: "ck1:one",
+                    outcome: "pass",
+                    report: &Value::Null,
+                    card_id: None,
+                    attempt_id: None,
+                    checked_at,
+                };
+                put_check_result(tx, &row)?;
+            }
+            Ok(())
+        })?;
+        let clock = StepClock(std::cell::Cell::new(now));
+        Engine::for_phase(&mut db, "R1", &git, &[], None, &clock).setup_tick()?;
+        let left: String =
+            db.query_row("SELECT group_concat(tree) FROM check_results", [], |r| {
+                r.get(0)
+            })?;
+        assert_eq!(left, "new");
+        Ok(())
     }
 }

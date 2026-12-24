@@ -24,7 +24,7 @@ use super::planning::{self, Planner, Planning};
 use super::ports::{Clock, Facts, LiveJudge, Pressure, Pump, WorkResult, WorkerFailure};
 use super::proofs::Proofs;
 use super::runtime::{self, PhaseContext, ReviewMode, Turn};
-use super::{backpressure, holds, integrity, peaks, rules, stall};
+use super::{backpressure, holds, integrity, kept, peaks, rules, stall};
 use crate::admission::{MacPoint, Mode, Reservation, ShedCandidate, pick_victim};
 use crate::criteria::DoneCriterion;
 use crate::estimate;
@@ -173,8 +173,8 @@ fn record_stop(paths: &StatePaths, conn: &mut Connection, now: f64) -> Result<bo
 /// does not spawn git on every step.
 const UNDO_LANDING_RETRY_INTERVAL: f64 = 10.0;
 
-/// How soon a waiting manager sees that the checks of an accepted action have ended.
-const CHECKS_POLL: Duration = Duration::from_millis(50);
+/// Seconds between two tries to make git give up what a short disk needs.
+const FREE_DISK_EVERY_S: f64 = 600.0;
 
 /// Seconds a foreground manager without a screen or anything to do stays (§26.7).
 const UNWATCHED_END: f64 = 60.0;
@@ -209,6 +209,8 @@ pub struct Resident<'a, P> {
     cards: CardCache,
     baseline: Option<Baseline>,
     baseline_retry: Option<f64>,
+    /// When git last gave up what it kept for finished cards ([`Self::free_disk`]).
+    disk_freed: Option<f64>,
     binding_retry: BTreeMap<String, f64>,
     /// It ends for good: asked to by the program, or after an error a step cannot recover from.
     ending: bool,
@@ -578,6 +580,7 @@ impl<'a, P: Pool> Resident<'a, P> {
             cards: CardCache::default(),
             baseline: None,
             baseline_retry: None,
+            disk_freed: None,
             binding_retry: BTreeMap::new(),
             ending: false,
             full_stop,
@@ -1776,6 +1779,35 @@ impl<'a, P: Pool> Resident<'a, P> {
         Ok(())
     }
 
+    /// The disk is below its floor (§17.3): the snapshots of finished cards go, then the
+    /// objects that nothing needs any more. Best effort, and tried again only after a while:
+    /// it can take minutes and free nothing.
+    fn free_disk(&mut self) -> Result<()> {
+        let now = self.clock.now();
+        if self
+            .disk_freed
+            .is_some_and(|last| now - last < FREE_DISK_EVERY_S)
+        {
+            return Ok(());
+        }
+        self.disk_freed = Some(now);
+        let (finished, needed) = kept::snapshots(&self.conn, &self.repo)?;
+        let mut answering = self.humans.as_ref().map(|h| Answering {
+            desk: &h.desk,
+            facts: &h.facts,
+            clock: self.clock,
+            running: self.running.len() as i64,
+            lease: h.facts.lease,
+        });
+        let git = &self.git;
+        super::ports::aside(
+            answering.as_mut().map(|a| a as &mut dyn Pump),
+            &mut self.conn,
+            || kept::drop_snapshots(git, &finished, &needed),
+        );
+        Ok(())
+    }
+
     fn ready(&mut self, config: &Config) -> Result<Readiness> {
         // People are answered during the preflight and the baseline run. Workers may be
         // running: a stop answered now reaches them at the next step.
@@ -1891,6 +1923,7 @@ impl<'a, P: Pool> Resident<'a, P> {
                         self.clock,
                     )
                     .sweep_kept_worktrees(true)?;
+                    self.free_disk()?;
                 }
                 return Ok(false);
             }
@@ -2029,6 +2062,9 @@ impl<'a, P: Pool> Resident<'a, P> {
                     self.note_card_block(&card.id, Some("worker_unavailable"))?;
                 } else if !self.places.blocked_reasons().is_empty() {
                     self.note_card_block(&card.id, Some("admission"))?;
+                    if self.places.low_disk() {
+                        self.free_disk()?;
+                    }
                 }
                 continue;
             };
@@ -2465,6 +2501,86 @@ pub(super) mod tests {
                 created_at) VALUES ('R2', 'src2', 'path2', 'main', 1);
             UPDATE cards SET repo_id = 'R2' WHERE id = 'C00002'";
         assert_eq!(kept(&mut db, elsewhere)?, Some(false));
+        Ok(())
+    }
+
+    #[test]
+    fn a_disk_below_its_floor_gives_up_what_git_keeps_for_finished_cards() -> Test {
+        let tmp = tempfile::tempdir()?;
+        let (paths, mut db) = startable(tmp.path())?;
+        let git = runtime::registered(&paths, &db, "R1")?;
+        // C00001 is merged; C00002 is ready and has work of an earlier attempt.
+        let blob = |text: &str| -> Test<String> {
+            let run = Run {
+                input: Some(text.as_bytes()),
+                ..Run::default()
+            };
+            let out = git.run(&["hash-object", "-w", "--stdin"], run)?;
+            Ok(String::from_utf8(out.stdout)?.trim().to_owned())
+        };
+        let tree = |text: &str| -> Test<String> {
+            let entry = format!("100644 blob {}\ta.txt\n", blob(text)?);
+            let run = Run {
+                input: Some(entry.as_bytes()),
+                ..Run::default()
+            };
+            let out = git.run(&["mktree"], run)?;
+            Ok(String::from_utf8(out.stdout)?.trim().to_owned())
+        };
+        let (old, open, start) = (tree("old")?, tree("open")?, tree("start")?);
+        for (id, tree) in [("A00001", &old), ("A00002", &open)] {
+            let commit = git.commit_for_tree(tree, None)?;
+            git.set_ref(&format!("refs/orch/wip/{id}"), &commit)?;
+        }
+        orch_store::write(&mut db, |tx| {
+            for (id, card) in [("A00001", "C00001"), ("A00002", "C00002")] {
+                tx.execute(
+                    "INSERT INTO attempts (id, card_id, lineage_id, role, offering_id, host_id,
+                        base_sha, start_tree, started_at, ended_at, outcome)
+                     VALUES (?1, ?2, 'L1', 'worker', 'o', 'mac', 'b', ?3, 1, 2, 'failed')",
+                    [id, card, start.as_str()],
+                )?;
+            }
+            Ok(())
+        })?;
+        // Objects a minute old may belong to work that is not recorded yet.
+        let objects = git.path.join("objects");
+        for dir in fs::read_dir(&objects)?.flatten() {
+            if dir.file_name().len() == 2 {
+                for file in fs::read_dir(dir.path())?.flatten() {
+                    let file = fs::File::options().read(true).open(file.path())?;
+                    file.set_modified(std::time::SystemTime::now() - Duration::from_secs(7200))?;
+                }
+            }
+        }
+        let recent = tree("recent")?;
+        let mut measure = || {
+            Some(MacPoint {
+                disk_free: Some(1 << 30),
+                ..roomy()?
+            })
+        };
+        let python = paths.root.join("python");
+        let mut resident =
+            Resident::open(&paths, "R1", &python, Nothing::default(), &mut measure, &At)?;
+        resident.sample(At.now())?;
+        assert!(resident.places.low_disk());
+        resident.free_disk()?;
+        let left = git.list_refs("refs/orch/wip")?;
+        let left: Vec<_> = left.keys().map(String::as_str).collect();
+        assert_eq!(left, ["refs/orch/wip/A00002"]);
+        for (tree, there) in [
+            (&old, false),
+            (&open, true),
+            (&start, true),
+            (&recent, true),
+        ] {
+            assert_eq!(git.has_object(tree)?, there, "{tree}");
+        }
+        // Once in a while is enough.
+        git.set_ref("refs/orch/wip/A00001", &git.rev_parse(MAIN_REF)?)?;
+        resident.free_disk()?;
+        assert_eq!(git.list_refs("refs/orch/wip")?.len(), 2);
         Ok(())
     }
 

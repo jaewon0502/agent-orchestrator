@@ -1,14 +1,17 @@
-//! Retain failed final snapshots for inspection until the card ends or their day expires.
+//! Retain failed final snapshots for inspection until the card ends or their day expires,
+//! and give up what git keeps for finished cards once the disk is short.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
 
 use orch_contract::ids::{Kind, parse_id};
-use orch_store::{read, work, write, write::kv_set};
+use orch_store::{Connection, StoreError, read, work, write, write::kv_set};
 use serde_json::Value;
 
-use super::engine::{Engine, Result};
+use super::engine::{Engine, LOCK, Result};
+use crate::gitops::{Canonical, DEFAULT_RECLAIM_EXPIRE};
 
 pub(super) const KEPT: &str = "attempts:kept_worktrees";
 const TTL_S: f64 = 24.0 * 3600.0;
@@ -63,6 +66,64 @@ impl Engine<'_> {
         }
         Ok(dropped.len())
     }
+}
+
+/// The ended attempts of the finished cards of `repo`, and the objects that its other cards
+/// name by id, which no ref may hold.
+pub(super) fn snapshots(
+    conn: &Connection,
+    repo: &str,
+) -> std::result::Result<(Vec<String>, BTreeSet<String>), StoreError> {
+    let filter = read::CardFilter {
+        repo_id: Some(repo),
+        ..Default::default()
+    };
+    let (mut finished, mut needed) = (Vec::new(), BTreeSet::new());
+    let mut verdicts = conn.prepare("SELECT head_sha FROM verdicts WHERE card_id = ?")?;
+    for card in read::list_cards(conn, filter)? {
+        let attempts = read::list_attempts_for_card(conn, &card.id)?;
+        if work::TERMINAL_CARD_STATES.contains(&card.state.as_str()) {
+            let ended = attempts.into_iter().filter(|a| a.ended_at.is_some());
+            finished.extend(ended.map(|a| a.id));
+            continue;
+        }
+        for a in attempts {
+            needed.extend([Some(a.start_tree), a.result_tree].into_iter().flatten());
+        }
+        for name in ["judge_target", "resume_seed"] {
+            if let Some(Value::Object(named)) =
+                read::kv_get(conn, &format!("card:{}:{name}", card.id))?
+            {
+                needed.extend(named.values().filter_map(Value::as_str).map(str::to_owned));
+            }
+        }
+        for head in verdicts.query_map([&card.id], |r| r.get::<_, String>(0))? {
+            needed.insert(head?);
+        }
+    }
+    let mut merges = work::list_queued_merges(conn, repo)?;
+    merges.extend(work::get_committing(conn, Some(repo))?);
+    for m in merges {
+        needed.extend([m.candidate_sha, m.expected_old_sha].into_iter().flatten());
+    }
+    Ok((finished, needed))
+}
+
+/// Delete the snapshot refs of the attempts `finished`, then every older object that no ref
+/// and none of `needed` holds. What fails now is left for the next time.
+pub(super) fn drop_snapshots(git: &Canonical, finished: &[String], needed: &BTreeSet<String>) {
+    let Ok(_lock) = git.lock(LOCK) else {
+        return;
+    };
+    let finished: Vec<&str> = finished.iter().map(String::as_str).collect();
+    let _ = git.drop_wip_refs(&finished);
+    // Git refuses the whole call for a name that is no object here, such as an attempt's id.
+    let needed: Vec<&str> = needed
+        .iter()
+        .map(String::as_str)
+        .filter(|id| git.has_object(id).unwrap_or(false))
+        .collect();
+    let _ = git.reclaim(&needed, DEFAULT_RECLAIM_EXPIRE);
 }
 
 // Never accept a path from a database entry or traverse a link at either boundary.

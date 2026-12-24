@@ -1704,9 +1704,70 @@ pub fn put_check_result(tx: &Transaction<'_>, r: &CheckRecord<'_>) -> Result<i64
     )?)
 }
 
+/// Delete the results of `repo` checked before `before`, except the baselines of the tree
+/// `main`, which count as long as main stays there. Returns how many went.
+///
+/// # Errors
+/// A database failure.
+pub fn prune_check_results(
+    tx: &Transaction<'_>,
+    repo: &str,
+    main: Option<&str>,
+    before: f64,
+) -> Result<usize, StoreError> {
+    Ok(tx.execute(
+        "DELETE FROM check_results WHERE repo_id = ?1 AND checked_at < ?2
+             AND NOT (purpose = 'baseline' AND tree IS ?3)",
+        params![repo, before, main],
+    )?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_checks_go_but_not_the_baselines_of_main() -> Result<(), StoreError> {
+        let mut db = rusqlite::Connection::open_in_memory()?;
+        crate::migrate(&mut db)?;
+        crate::write(&mut db, |tx| {
+            tx.execute_batch(
+                "INSERT INTO repos(id, source_path, canonical_path, default_branch, created_at)
+                     VALUES ('R1', 'src', 'r.git', 'main', 1), ('R2', 'src2', 'r2.git', 'main', 1);",
+            )?;
+            for (repo_id, purpose, tree, checked_at) in [
+                ("R1", "attempt", "main", 9.0),
+                ("R1", "attempt", "late", 10.0),
+                ("R1", "baseline", "main", 9.0),
+                ("R1", "baseline", "old", 9.0),
+                ("R2", "attempt", "other", 9.0),
+            ] {
+                let row = CheckRecord {
+                    repo_id,
+                    purpose,
+                    from_tree: "",
+                    tree,
+                    config_key: "ck1:one",
+                    outcome: "pass",
+                    report: &Value::Null,
+                    card_id: None,
+                    attempt_id: None,
+                    checked_at,
+                };
+                put_check_result(tx, &row)?;
+            }
+            assert_eq!(prune_check_results(tx, "R1", Some("main"), 10.0)?, 2);
+            let mut left =
+                tx.prepare("SELECT purpose || ':' || tree FROM check_results ORDER BY 1")?;
+            let left: Vec<String> = left
+                .query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            assert_eq!(left, ["attempt:late", "attempt:other", "baseline:main"]);
+            // Without a main nothing old is kept.
+            assert_eq!(prune_check_results(tx, "R1", None, 10.0)?, 1);
+            Ok(())
+        })
+    }
 
     #[test]
     fn checks_replace_only_the_exact_input_key() -> Result<(), StoreError> {
