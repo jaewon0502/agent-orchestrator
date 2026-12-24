@@ -187,10 +187,16 @@ fn main() -> io::Result<()> {
     }
     let args: Vec<_> = env::args().skip(1).collect();
     if claude {
-        assert!(
-            env::var_os("CLAUDE_CONFIG_DIR")
-                .is_some_and(|s| Path::new(&s) == root.join("account/.claude"))
-        );
+        let config = env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from);
+        let keychains = root.join("account/Library/Keychains");
+        if keychains.is_dir() {
+            assert!(config.is_none());
+            let found = fs::canonicalize(home.join("Library/Keychains"))?;
+            assert!(found == fs::canonicalize(keychains)?);
+        } else {
+            assert!(config == Some(root.join("account/.claude")));
+            assert!(!home.join("Library").exists());
+        }
         assert!(home.starts_with(root) && !home.starts_with(root.join("account")));
         assert!(env::var("DISABLE_AUTOUPDATER").as_deref() == Ok("1"));
     } else {
