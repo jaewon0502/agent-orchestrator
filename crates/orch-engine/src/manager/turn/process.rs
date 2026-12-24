@@ -115,20 +115,6 @@ struct Group<G> {
 }
 
 impl<G> Group<G> {
-    fn drain_stderr(&mut self, stderr: &mut Stderr) {
-        let mut buf = [0; 8192];
-        let mut drained = 0;
-        while drained < STDERR_TAIL {
-            match read(&mut self.child.stderr, &mut buf) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    stderr.push(&buf[..n]);
-                    drained += n;
-                }
-            }
-        }
-    }
-
     fn wait_for_exit(&mut self, grace: Duration, stderr: &mut Stderr, late: &mut Late<'_>) {
         let start = Instant::now();
         while start.elapsed() < grace && sys::exited(self.child.id()) == Ok(false) {
@@ -178,14 +164,10 @@ impl<G> Group<G> {
         }
         let _ = self.reap();
         // The last line can still be in the pipe of a CLI that has exited.
-        let mut buf = [0; 8192];
-        while grace
-            && let Ok(n) = read(&mut self.child.stdout, &mut buf)
-            && n > 0
-        {
-            late(&buf[..n]);
+        if grace {
+            drain(&mut self.child.stdout, late);
         }
-        self.drain_stderr(stderr);
+        drain(&mut self.child.stderr, |bytes| stderr.push(bytes));
         failure
     }
 
@@ -233,6 +215,20 @@ fn read(pipe: &mut Option<impl Read>, buf: &mut [u8]) -> Result<usize> {
     }
     pipe.take();
     Ok(0)
+}
+
+/// Takes what an ended CLI left in `pipe`. That is bounded, as a descendant that left the
+/// group can hold the pipe and go on writing.
+fn drain(pipe: &mut Option<impl Read>, mut take: impl FnMut(&[u8])) {
+    let mut buf = [0; 8192];
+    let mut drained = 0;
+    while drained < STDERR_TAIL
+        && let Ok(n) = read(pipe, &mut buf)
+        && n > 0
+    {
+        take(&buf[..n]);
+        drained += n;
+    }
 }
 
 fn pipes(child: &Child) -> Result<()> {
@@ -638,6 +634,22 @@ mod tests {
         assert_eq!(outcome.unwrap_err().0, Timeout);
         let lines = [("init", false), ("result", true), ("last", true)];
         assert_eq!(heard, lines.map(|(line, late)| (line.to_owned(), late)));
+    }
+
+    #[test]
+    fn what_never_stops_writing_to_the_pipe_does_not_keep_the_turn() {
+        struct Endless;
+        impl Read for Endless {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                Ok(buf.len())
+            }
+        }
+        let mut taken = 0;
+        drain(&mut Some(Endless), |bytes| {
+            taken += bytes.len();
+            assert!(taken <= STDERR_TAIL, "the end of the turn has to wait");
+        });
+        assert_eq!(taken, STDERR_TAIL);
     }
 
     #[test]
