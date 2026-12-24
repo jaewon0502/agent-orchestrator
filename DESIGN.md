@@ -2833,6 +2833,7 @@ ML 목표의 구동 증거 블록 예:
 | `resume_all`, `resume_pause`, `resume_scope` | 지금 결정 | `Enter` 재개(전체 정지 해제는 사람 전용 확인, 범위 정지·큐 일시정지 해제는 확인 없음, §27.5). 정본 무결성 어긋남으로 멈춘 병합 큐도 정지 항목으로 뜨고, 다시 돌리기는 전체 정지 해제처럼 사람 전용 확인이다(§24.2 1번) | v4 같은 이름 |
 | `unhold`(3회 실패·`blocked`·`human_undo`·`one_way`) | 지금 결정 | `Enter` 3탭 진단(§25.5). `one_way`(사람이 붙잡은 되돌리기 어려운 변경)는 3연속 보류가 아니라서 풀기(다시 병합 대기열로, `one_way_approve{card_id}`)가 보통 확인 모달(`Enter`)이고 사람 전용이 아니다 | v4 `unhold` |
 | `unhold` + `premise_report`(전제 재점검 뒤 3연속 보류) | 지금 결정 | `Enter` 재계획 받기(`hold_accept_replan{card_id}`, 사람 전용 확인), `d` 3탭 진단 | `unhold`의 새 변형(`U54`) |
+| `unhold` + `covers`(같은 이유로 보류된 카드 여럿, §27.4) | 지금 결정 | `Enter` 모두 다시 시도(`hold_retry_group{card_ids}`, 사람 전용 확인), `d` 3탭 진단(카드마다) | `unhold`의 새 변형 |
 | `package_request` | 지금 결정 | `Enter` 승인, `x` 거절, `d` 자세히 | 새 항목 |
 | `one_way_review`(되돌리기 어려운 변경, '중요한 것만 검토'에서만) | 지금 결정 | `Enter` 병합 허락(`one_way_approve{card_id}`, 보통 확인), `x` 붙잡아 두기(`one_way_hold{card_id}`), `d` diff | 새 항목(`U57`, §30 X35) |
 | `proof_failed`(필수 마일스톤 증거가 `main`에서 떨어지거나 못 돎) | 지금 결정. 필수가 아닌 증거 실패·미검증 전이는 참고·정리 메모(`Enter` 증거 보기) | `Enter` 고칠 카드 더하기(`proof_fix_card{bundle_id}`), `r` 다시 돌리기(`proof_rerun{bundle_id}`), `d` 증거 보기 | 새 항목(`U51`) |
@@ -2841,7 +2842,8 @@ ML 목표의 구동 증거 블록 예:
 | `prep_failed`, `plan_failed` | 지금 결정 | `Enter` 복구 메뉴 | 새 항목 |
 | `se4_approval`, `se4_unknown`(P1b 창구, P3 브로커) | 지금 결정 | `Enter` 대상·해시 보기(승인은 사람 전용 확인) | v4 같음 |
 | `credential_missing`, `token_age`, `agy_login`, `offering_token` | 지금 결정 | `Enter` 연결 단계 | v4 `token_*`, `agy_login`, `offering_token` |
-| `no_cross_verifier`, `baseline_blocked`, `cli_stopped` | 지금 결정 | `Enter` 해결 안내 | v4 알림 종류 |
+| `no_cross_verifier`(판정할 다른 모델이 없음) | 지금 결정 | `Enter` 다른 CLI 연결(`cred_connect`). 목표 하나를 대상으로 한 행이면 `a` 모델 하나로 진행(`goal_accept_single_judge{goal_id}`, 보통 확인) | v4 알림 종류 |
+| `baseline_blocked`, `cli_stopped` | 지금 결정 | `Enter` 해결 안내 | v4 알림 종류 |
 | `control_apply`(손으로 고친 TOML) | 지금 결정 | 바뀐 내용을 보고 `Enter`로 행의 계획 해시를 보내 반영을 확인한다. 해시가 없으면 보기만 한다(§27.4). | v4 `policy_apply` |
 | `commander_mass_action`, `decision_confirm`(P1b, P2) | 지금 결정 | 첫 판 TUI에는 없음. CLI(`orch veto`·`undo`·`decision confirm`)는 v4 그대로(결정 확정은 tty에서 `Enter` 사람 확인, §30 X25) | v4 지휘관 대량 조치 대기(§16.7)·`orch decision confirm` |
 | `daemon_missing`(무인 상주인데 데몬이 내려감) | 지금 결정 | `Enter` 다시 등록 | v4 `launchd` |
