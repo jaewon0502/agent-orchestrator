@@ -807,6 +807,8 @@ pub enum LandingBlockReason {
     GitFailed,
     /// An earlier undo of the goal has yet to reach the landed target.
     EarlierUndoWaits,
+    /// Canonical `main` holds work of another goal that the landed target does not have.
+    OtherWorkNotLanded,
 }
 
 impl LandingBlockReason {
@@ -1557,6 +1559,14 @@ where
             Ok(prep) => prep,
             Err((branch, reason)) => return Ok(UndoGoalOutcome::LandingBlocked { branch, reason }),
         };
+    if let Some(prep) = &prepared_landing
+        && other_work_not_landed(conn, canonical_repo, goal_id, &prep.old_sha)?
+    {
+        return Ok(UndoGoalOutcome::LandingBlocked {
+            branch: prep.branch.clone(),
+            reason: LandingBlockReason::OtherWorkNotLanded,
+        });
+    }
 
     let prepared = match prepare_revert_commits(canonical_repo, &targets)? {
         PrepareResult::Ready(p) => p,
@@ -1892,6 +1902,28 @@ fn precheck_landing_at_main(
             Err(reason) => Err((landed.branch, reason)),
         },
     )
+}
+
+/// Whether canonical `main` holds a merge of another goal that `landed_sha` does not. The reverts
+/// of an undo go on top of canonical `main`, so they would bring that work to the person too.
+fn other_work_not_landed(
+    conn: &Connection,
+    canonical_repo: &Path,
+    goal_id: &str,
+    landed_sha: &str,
+) -> Result<bool, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT m.candidate_sha FROM merges m JOIN cards c ON c.id = m.card_id \
+         WHERE m.status = 'merged' AND m.candidate_sha IS NOT NULL AND c.goal_id <> ?1 \
+         AND m.repo_id = (SELECT repo_id FROM goals WHERE id = ?1) \
+         ORDER BY m.merged_at DESC",
+    )?;
+    let commits = stmt
+        .query_map([goal_id], |r| r.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(commits
+        .iter()
+        .any(|sha| !landing::is_ancestor(canonical_repo, sha, landed_sha)))
 }
 
 /// The landed branch that an earlier undo of the goal has yet to reach. Its recorded intent
@@ -2819,6 +2851,35 @@ mod tests {
         assert_eq!(rev_parse_commit(&f.source, "refs/heads/main"), Some(landed));
         assert!(!f.source.join("unfinished.txt").exists());
         assert!(f.source.join("feature_b.txt").exists());
+    }
+
+    #[test]
+    fn undo_goal_never_brings_unlanded_work_of_another_goal_to_the_person() {
+        let mut f = RepoFixture::new();
+        let landed = land_to_main(&mut f);
+        let theirs = merge_on_canonical(&f, "unfinished.txt");
+        f.conn
+            .execute_batch(&format!(
+                "CREATE TEMP TABLE g AS SELECT * FROM goals WHERE id = 'G3';
+                 UPDATE g SET id = 'G4', state = 'active', phase = 'running';
+                 INSERT INTO goals SELECT * FROM g;
+                 CREATE TEMP TABLE c AS SELECT * FROM cards WHERE id = 'C00002';
+                 UPDATE c SET id = 'C00009', goal_id = 'G4', state = 'merged';
+                 INSERT INTO cards SELECT * FROM c;
+                 INSERT INTO merges (id, repo_id, card_id, status, candidate_sha, enqueued_at, \
+                 updated_at, merged_at) VALUES ('M9', 'R1', 'C00009', 'merged', '{theirs}', 1, 1, 1);"
+            ))
+            .unwrap();
+
+        let out =
+            execute_undo_goal(&mut f.conn, &f.canonical, Some(&f.source), "G3", NOW + 5.0).unwrap();
+        assert!(
+            matches!(&out, UndoGoalOutcome::LandingBlocked { branch, .. } if branch == "main"),
+            "{out:?}"
+        );
+        assert_eq!(canonical_main(&f), theirs, "nothing is undone");
+        assert_eq!(rev_parse_commit(&f.source, "refs/heads/main"), Some(landed));
+        assert!(!f.source.join("unfinished.txt").exists());
     }
 
     #[test]
