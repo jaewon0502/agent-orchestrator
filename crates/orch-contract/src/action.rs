@@ -291,10 +291,12 @@ pub enum ActionKind {
     GoalAcceptSingleJudge,
     #[serde(rename = "hold_retry_group")]
     HoldRetryGroup,
+    #[serde(rename = "card_start")]
+    CardStart,
 }
 
 impl ActionKind {
-    pub const ALL: [ActionKind; 71] = [
+    pub const ALL: [ActionKind; 72] = [
         ActionKind::Phase0Start,
         ActionKind::Phase0Answer,
         ActionKind::Phase0QuestionsDone,
@@ -366,6 +368,7 @@ impl ActionKind {
         ActionKind::GoalCancel,
         ActionKind::GoalAcceptSingleJudge,
         ActionKind::HoldRetryGroup,
+        ActionKind::CardStart,
     ];
 
     /// The JSON value.
@@ -442,6 +445,7 @@ impl ActionKind {
             ActionKind::GoalCancel => "goal_cancel",
             ActionKind::GoalAcceptSingleJudge => "goal_accept_single_judge",
             ActionKind::HoldRetryGroup => "hold_retry_group",
+            ActionKind::CardStart => "card_start",
         }
     }
 }
@@ -568,7 +572,14 @@ pub enum ActionParams {
     #[serde(rename = "hold_open_workspace")]
     HoldOpenWorkspace { card_id: String },
     #[serde(rename = "hold_workspace_done")]
-    HoldWorkspaceDone { card_id: String },
+    HoldWorkspaceDone {
+        card_id: String,
+        /// What the person wants the next worker and the judge to know, at most
+        /// `WORKSPACE_NOTE_MAX_CHARS`. Text of the person, which the engine masks before it
+        /// keeps it. Added after the contract was fixed (§27.1).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+    },
     #[serde(rename = "landing_apply")]
     LandingApply {
         goal_id: String,
@@ -676,9 +687,23 @@ pub enum ActionParams {
     /// is no longer held for that cause makes the request `stale`.
     #[serde(rename = "hold_retry_group")]
     HoldRetryGroup { card_ids: Vec<String> },
+    /// Start one card without a goal: no questions, design or plan. `card_json` is the card in
+    /// the form of `hold_edit_card`, the other two are those of `phase0_start`. The engine makes a
+    /// goal of this one card (`GoalOrigin::SingleCard`) and names it in `ActionResult::Goal`; its
+    /// checks, its tests and the judgment by another model stay as for any card.
+    #[serde(rename = "card_start")]
+    CardStart {
+        card_json: String,
+        folder_choice: String,
+        #[serde(default)]
+        approval_mode: Option<ApprovalMode>,
+    },
 }
 
 impl ActionParams {
+    /// The most characters of `HoldWorkspaceDone.note`, as of a hint.
+    pub const WORKSPACE_NOTE_MAX_CHARS: usize = 2000;
+
     /// The action these params belong to (their `kind` tag).
     pub const fn action(&self) -> ActionKind {
         match self {
@@ -753,6 +778,7 @@ impl ActionParams {
             ActionParams::GoalCancel { .. } => ActionKind::GoalCancel,
             ActionParams::GoalAcceptSingleJudge { .. } => ActionKind::GoalAcceptSingleJudge,
             ActionParams::HoldRetryGroup { .. } => ActionKind::HoldRetryGroup,
+            ActionParams::CardStart { .. } => ActionKind::CardStart,
         }
     }
 }
@@ -775,7 +801,20 @@ pub enum ActionResult {
     #[serde(rename = "proof_file_path")]
     ProofFilePath { path: String },
     #[serde(rename = "workspace_path")]
-    WorkspacePath { path: String },
+    WorkspacePath {
+        path: String,
+        /// Protected files that the last work had changed and that are back as they were before
+        /// it, since an editor runs some of them by itself: repository paths, at most
+        /// `PUT_BACK_MAX`. Added after the contract was fixed, as the next two are (§27.1).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        put_back: Option<Vec<String>>,
+        /// How many more there are than `put_back` names.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        put_back_left_out: Option<i64>,
+        /// Where the person's folder of an earlier attempt is now, with what they wrote in it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        moved_to: Option<String>,
+    },
     #[serde(rename = "suspend_command")]
     SuspendCommand { argv: Vec<String>, hint: MessageRef },
     #[serde(rename = "cli_detect")]
@@ -785,6 +824,11 @@ pub enum ActionResult {
     /// §27.14 `hold_ask_ai` (U27): a view-only answer.
     #[serde(rename = "cause_explain")]
     CauseExplain { explain: CauseExplain },
+}
+
+impl ActionResult {
+    /// The most paths in `WorkspacePath.put_back`.
+    pub const PUT_BACK_MAX: usize = 20;
 }
 
 /// DESIGN.md §27.5 `AttachmentIn`.

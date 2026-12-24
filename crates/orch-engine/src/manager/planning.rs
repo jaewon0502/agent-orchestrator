@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 use orch_contract::{
     ApprovalMode, Blueprint, BlueprintRef, GoalPhase, LandingTarget, LimitPlan, LimitPreset,
     LimitSafety, MessageKey, MessageRef, Phase0Session, PlanPreview, ProofBundle, Scalar,
-    Violation,
+    TextOrigin, Violation,
 };
 use orch_store::routes::Unavailable;
 use orch_store::{Connection, read, v4, work};
@@ -40,7 +40,7 @@ use super::ports::{Clock, WorkerFailure};
 use crate::cards::IntakeError;
 use crate::estimate;
 use crate::gitops::Canonical;
-use crate::intake::Note;
+use crate::intake::{IntakeResult, Note};
 use crate::model::{CardKind, CardSpec};
 use crate::phase0::blueprint::{
     BlueprintError, ConfirmBlueprintOutcome, LIMIT_PRESETS, confirm_blueprint, load_blueprint,
@@ -1141,31 +1141,37 @@ fn take_cards(
     };
     let state = drive::load(conn, &s.goal_id, Step::Cards)?;
     let round = state.tries + 1;
+    let mut tried = IntakeResult::default();
     let (specs, violations, problems) = match draft::cards(answer) {
         Err(why) => (Vec::new(), vec![plan_violation("shape")], malformed(&why)),
         Ok(Err(errors)) => {
-            let violations = draft::violations(&errors);
+            let violations = draft::violations(&errors, TextOrigin::Model);
             let problems = errors.iter().map(reason).collect();
             (Vec::new(), violations, problems)
         }
         Ok(Ok(specs)) => {
-            let (errors, more) = plan_errors(conn, Some(cx.git), &s.goal_id, &specs, now)?;
-            let problems = errors.iter().map(reason).chain(more.iter().map(hint));
-            let problems = problems.collect();
-            let mut violations = draft::violations(&errors);
+            let more;
+            (tried, more) = try_plan(conn, cx.git, &s.goal_id, &specs, now)?;
+            let problems = tried.errors.iter().map(reason);
+            let problems = problems.chain(more.iter().map(hint)).collect();
+            let mut violations = draft::violations(&tried.errors, TextOrigin::Model);
             violations.extend(more);
             (specs, violations, problems)
         }
     };
     let rounds = i64::from(round);
     if violations.is_empty() {
-        note_files(conn, cx.git, &s.goal_id, &specs, now)?;
-        return offer(conn, cx, s, bp, &specs, rounds, now);
+        let safety = limit_safety(conn, cx, bp, now)?;
+        note_files(conn, &s.goal_id, &tried, now)?;
+        let mut plan = draft::preview(&specs, bp, rounds, violations, safety, &tried);
+        estimate::plan(conn, &mut plan)?;
+        return offer(conn, cx, s, &plan, &specs, now);
     }
     if round < PLAN_ROUNDS {
         return note(conn, &s.goal_id, state, problems, now);
     }
-    let mut plan = draft::preview(&specs, bp, rounds, violations, LimitSafety::Unknown);
+    let safety = LimitSafety::Unknown;
+    let mut plan = draft::preview(&specs, bp, rounds, violations, safety, &tried);
     estimate::plan(conn, &mut plan)?;
     session::set_plan_preview_with_specs(
         conn,
@@ -1214,12 +1220,12 @@ fn take_fix(
             let has = |kind| specs.iter().any(|s| s.kind == kind);
             if has(CardKind::Test) && has(CardKind::Build) {
                 // The rules about a whole plan's milestones are not for a repair.
-                let (errors, _) = plan_errors(conn, Some(cx.git), id, &specs, now)?;
-                if errors.is_empty() {
+                let (tried, _) = try_plan(conn, cx.git, id, &specs, now)?;
+                if tried.ok() {
                     session::add_cards(conn, id, &specs, failed.milestone, now).map_err(refused)?;
                     return forget(conn, id);
                 }
-                errors.iter().map(reason).collect()
+                tried.errors.iter().map(reason).collect()
             } else {
                 vec!["a repair needs a test card and a build card".to_owned()]
             }
@@ -1250,37 +1256,59 @@ fn plan_violation(code: &str) -> Violation {
             args: BTreeMap::from([("code".to_owned(), Scalar::Str(code.to_owned()))]),
             text_args: BTreeMap::new(),
         },
+        reason: None,
     }
 }
 
-/// What keeps `specs` from launching: intake's rules, then the plan's own. Without `git` the
-/// paths are left to the check before each card runs (DN-14).
+/// What keeps `specs` from launching: intake's rules, then the plan's own, and what intake said
+/// of the cards. The paths of a repository that cannot be read are left to the check before each
+/// card runs (DN-14).
 fn plan_violations(
     conn: &Connection,
-    git: Option<&Canonical>,
+    git: &Canonical,
     goal_id: &str,
-    specs: &[CardSpec],
+    (specs, origin): (&[CardSpec], TextOrigin),
     now: f64,
-) -> Result<Vec<Violation>> {
-    let (errors, more) = plan_errors(conn, git, goal_id, specs, now)?;
-    let mut violations = draft::violations(&errors);
+) -> Result<(Vec<Violation>, IntakeResult)> {
+    let (tried, more) = try_plan(conn, git, goal_id, specs, now)?;
+    let mut violations = draft::violations(&tried.errors, origin);
     violations.extend(more);
-    Ok(violations)
+    Ok((violations, tried))
 }
 
-/// What intake refuses in the cards, and what is wrong with the plan as a whole.
-fn plan_errors(
+/// What intake says of the cards, and what is wrong with the plan as a whole.
+fn try_plan(
     conn: &Connection,
-    git: Option<&Canonical>,
+    git: &Canonical,
     goal_id: &str,
     specs: &[CardSpec],
     now: f64,
-) -> Result<(Vec<IntakeError>, Option<Violation>)> {
-    let paths = git.and_then(main_paths);
-    let intake =
+) -> Result<(IntakeResult, Option<Violation>)> {
+    let paths = main_paths(git);
+    let mut tried =
         session::try_intake(conn, goal_id, specs, paths.as_deref(), now).map_err(refused)?;
-    let more = draft::plan_problem(specs).map(plan_violation);
-    Ok((intake.errors, more))
+    // A person knows a line of work by its first card. One that this plan starts has none yet.
+    let first_card = |lineage: &str| -> Option<String> {
+        conn.query_row(
+            "SELECT slug FROM cards WHERE lineage_id = ?1 ORDER BY created_at, id LIMIT 1",
+            [lineage],
+            |r| r.get(0),
+        )
+        .ok()
+    };
+    for card in &mut tried.cards {
+        card.notes.retain_mut(|note| match note {
+            Note::JoinedOldest(lineage, _) => match first_card(lineage) {
+                Some(slug) => {
+                    *lineage = slug;
+                    true
+                }
+                None => false,
+            },
+            _ => true,
+        });
+    }
+    Ok((tried, draft::plan_problem(specs).map(plan_violation)))
 }
 
 fn main_paths(git: &Canonical) -> Option<Vec<String>> {
@@ -1291,18 +1319,9 @@ fn main_paths(git: &Canonical) -> Option<Vec<String>> {
 
 /// Write down which files of main the instructions of accepted cards name outside what the
 /// card may use (§3.1). The other notes need no main and are written when the cards are stored.
-fn note_files(
-    conn: &mut Connection,
-    git: &Canonical,
-    goal_id: &str,
-    specs: &[CardSpec],
-    now: f64,
-) -> Result<()> {
-    let paths = main_paths(git);
-    let intake =
-        session::try_intake(conn, goal_id, specs, paths.as_deref(), now).map_err(refused)?;
+fn note_files(conn: &mut Connection, goal_id: &str, tried: &IntakeResult, now: f64) -> Result<()> {
     let mut cards = serde_json::Map::new();
-    for a in &intake.cards {
+    for a in &tried.cards {
         let files: Vec<&Note> = (a.notes.iter())
             .filter(|n| {
                 matches!(
@@ -1335,16 +1354,12 @@ fn offer(
     conn: &mut Connection,
     cx: &Context<'_>,
     s: &Phase0Session,
-    bp: &Blueprint,
+    plan: &PlanPreview,
     specs: &[CardSpec],
-    rounds: i64,
     now: f64,
 ) -> Result<()> {
-    let safety = limit_safety(conn, cx, bp, now)?;
-    let mut plan = draft::preview(specs, bp, rounds, Vec::new(), safety);
-    estimate::plan(conn, &mut plan)?;
     let deadline = goes_on(cx, s).then_some(now + COUNTDOWN_S);
-    session::set_plan_preview_with_specs(conn, &s.goal_id, &plan, Some(specs), None, deadline, now)
+    session::set_plan_preview_with_specs(conn, &s.goal_id, plan, Some(specs), None, deadline, now)
         .map_err(refused)?;
     forget(conn, &s.goal_id)
 }
@@ -1438,7 +1453,10 @@ fn launch_in_time(conn: &mut Connection, cx: &Context<'_>, goal: &Goal, now: f64
             };
             let specs = session::load_plan_specs(conn, &s.goal_id)?;
             let mut violations = match &specs {
-                Some(specs) => plan_violations(conn, Some(cx.git), &s.goal_id, specs, now)?,
+                Some(specs) => {
+                    let specs = (&specs[..], TextOrigin::Model);
+                    plan_violations(conn, cx.git, &s.goal_id, specs, now)?.0
+                }
                 None => Vec::new(),
             };
             if violations.is_empty() {
@@ -1516,7 +1534,8 @@ pub(crate) fn replace_design(
 }
 
 /// `launch_replace_cards`: the person's own card file in place of the plan (§25.4). Gives what
-/// is wrong with it, and then nothing changed.
+/// is wrong with it, and then nothing changed. `git` is orch's copy of the goal's repository: the
+/// file is held against the code there as a model's plan is.
 pub(crate) fn replace_cards(
     conn: &mut Connection,
     git: &Canonical,
@@ -1530,9 +1549,10 @@ pub(crate) fn replace_cards(
     };
     let specs = match crate::cards::parse_cards(file) {
         Ok(specs) => specs,
-        Err(errors) => return Ok(draft::violations(&errors)),
+        Err(errors) => return Ok(draft::violations(&errors, TextOrigin::Human)),
     };
-    let violations = plan_violations(conn, None, goal_id, &specs, now)?;
+    let (violations, tried) =
+        plan_violations(conn, git, goal_id, (&specs, TextOrigin::Human), now)?;
     if !violations.is_empty() {
         return Ok(violations);
     }
@@ -1542,12 +1562,12 @@ pub(crate) fn replace_cards(
         .plan
         .as_ref()
         .map_or(LimitSafety::Unknown, |p| p.limit_safety);
-    let mut plan = draft::preview(&specs, bp, rounds, Vec::new(), safety);
+    let mut plan = draft::preview(&specs, bp, rounds, Vec::new(), safety, &tried);
     estimate::plan(conn, &mut plan)?;
     // The person is at the screen and starts it (§25.4 `Enter`).
     session::set_plan_preview_with_specs(conn, goal_id, &plan, Some(&specs), None, None, now)
         .map_err(refused)?;
-    note_files(conn, git, goal_id, &specs, now)?;
+    note_files(conn, goal_id, &tried, now)?;
     forget(conn, goal_id)?;
     Ok(Vec::new())
 }

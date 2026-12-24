@@ -319,6 +319,11 @@ pub struct LandingPlan {
     pub remote: Option<String>,
     pub auto_apply: bool,
     pub available: Vec<LandingTarget>,
+    /// Whether anyone can read `remote`: a Draft PR to it then needs the person's approval.
+    /// `None`: no remote, or nobody could tell. Part of `Blueprint.hash` like the fields above.
+    /// Added after the contract was fixed (§27.1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_public: Option<bool>,
 }
 
 /// DESIGN.md §27.7 `LimitPreset`.
@@ -548,6 +553,15 @@ pub struct Violation {
     pub field_path: String,
     pub code: String,
     pub message: MessageRef,
+    /// What the rule found, as names and paths of the checked file: which cards share which
+    /// path, which file is missing. At most `REASON_MAX_CHARS`. The file can be a model's, so a
+    /// screen shows it as text and acts on `code`. Added after the contract was fixed (§27.1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<DisplayText>,
+}
+
+impl Violation {
+    pub const REASON_MAX_CHARS: usize = 300;
 }
 
 /// DESIGN.md §27.7 `ConfirmInfo`.
@@ -625,6 +639,12 @@ pub struct Blueprint {
     /// nothing that is built. Added after the contract was fixed (§27.1).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub follows_goal: Option<String>,
+    /// The hard-to-undo choices the engine found in this design, at most `OneWayFlag::LIST_MAX`.
+    /// `None`: not checked. Empty: checked, and there are none. Not part of `hash`: it says
+    /// something about the design and its approval, and changes nothing that is built. Added
+    /// after the contract was fixed (§27.1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub one_way: Option<Vec<OneWayFlag>>,
 }
 
 impl Blueprint {
@@ -763,6 +783,14 @@ pub struct PlanCard {
     /// Names of the personal skills the card will be given, as in `Blueprint.applied_skills`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skills: Option<Vec<String>>,
+    /// What the intake noticed about an accepted card and the person may want to change:
+    /// `plan.note.*` lines, at most `NOTES_MAX`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<Vec<MessageRef>>,
+}
+
+impl PlanCard {
+    pub const NOTES_MAX: usize = 7;
 }
 
 /// DESIGN.md §27.7 `PlanPreview`.
@@ -778,6 +806,9 @@ pub struct PlanPreview {
     pub total_eta: EtaEstimate,
     /// §27.14 (U20, U44): the plan's limit verdict; only `may_spill_api` pauses the countdown.
     pub limit_safety: LimitSafety,
+    /// The hard-to-undo changes the engine found in the cards, as `Blueprint.one_way`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub one_way: Option<Vec<OneWayFlag>>,
 }
 
 /// DESIGN.md §27.7 `PlaybookGuess`: the first guess from the person's own words, shown on
@@ -803,6 +834,18 @@ pub struct PlanningWait {
         deserialize_with = "crate::json::nullable"
     )]
     pub retry_at: Option<f64>,
+}
+
+/// DESIGN.md §27.7 `StageRun`: the step before the work that runs now. Which one it is, `phase`
+/// and `prepare.steps` say.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StageRun {
+    #[serde(serialize_with = "crate::json::finite")]
+    pub started_at: f64,
+    /// How long this step takes. `None`: there is nothing yet to estimate it from.
+    #[serde(deserialize_with = "crate::json::nullable")]
+    pub eta: Option<EtaEstimate>,
 }
 
 /// DESIGN.md §27.7 `Phase0Session`.
@@ -835,4 +878,8 @@ pub struct Phase0Session {
     pub playbook_guess: Option<PlaybookGuess>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waiting: Option<PlanningWait>,
+    /// The step the engine works on now: a call for the questions, the design or the plan, or
+    /// the preparation. `None`: it waits, for the person or for a route.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub running: Option<StageRun>,
 }

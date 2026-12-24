@@ -162,7 +162,7 @@ fn contract_sources() -> Vec<(String, String)> {
 
 /// The fields added after the contract was fixed (§27.1), by source file and line: two of one
 /// name in one file are two entries.
-const ADDED_LATER: [(&str, &str); 33] = [
+const ADDED_LATER: [(&str, &str); 53] = [
     ("src/todo.rs", "pub proof: Option<ProofFailedRef>,"),
     ("src/todo.rs", "pub control_apply: Option<ControlApplyRef>,"),
     ("src/todo.rs", "pub covers: Option<Vec<String>>,"),
@@ -205,15 +205,36 @@ const ADDED_LATER: [(&str, &str); 33] = [
     ("src/action.rs", "base_hash: Option<String>,"),
     ("src/action.rs", "base_hash: Option<String>,"),
     ("src/action.rs", "branch: Option<String>,"),
+    ("src/snapshot.rs", "pub approval: Option<ConfirmInfo>,"),
+    ("src/snapshot.rs", "pub origin: Option<GoalOrigin>,"),
+    ("src/snapshot.rs", "pub free_disk_gib: Option<f64>,"),
+    ("src/todo.rs", "pub route_off: Option<RouteSkip>,"),
+    ("src/todo.rs", "pub violations: Option<Vec<Violation>>,"),
+    ("src/phase0.rs", "pub remote_public: Option<bool>,"),
+    ("src/phase0.rs", "pub reason: Option<DisplayText>,"),
+    ("src/phase0.rs", "pub one_way: Option<Vec<OneWayFlag>>,"),
+    ("src/phase0.rs", "pub one_way: Option<Vec<OneWayFlag>>,"),
+    ("src/phase0.rs", "pub notes: Option<Vec<MessageRef>>,"),
+    ("src/phase0.rs", "pub running: Option<StageRun>,"),
+    ("src/views.rs", "pub protected_changes: Option<i64>,"),
+    ("src/views.rs", "pub false_tests_blocked: Option<i64>,"),
+    ("src/views.rs", "pub pairs: Option<Vec<ModelPair>>,"),
+    ("src/views.rs", "pub card_ids: Option<Vec<String>>,"),
+    ("src/views.rs", "pub card_kinds: Option<Vec<CardKind>>,"),
+    ("src/action.rs", "note: Option<String>,"),
+    ("src/action.rs", "put_back: Option<Vec<String>>,"),
+    ("src/action.rs", "put_back_left_out: Option<i64>,"),
+    ("src/action.rs", "moved_to: Option<String>,"),
 ];
 
-/// The four of them the engine does not send to a screen: `orch status --json` has no peer, and
+/// The five of them the engine does not send to a screen: `orch status --json` has no peer, and
 /// the others are in what a screen sends.
-const NOT_SENT_TO_A_SCREEN: [&str; 4] = [
+const NOT_SENT_TO_A_SCREEN: [&str; 5] = [
     "pub stalled: Option<Vec<StalledCard>>,",
     "base_hash: Option<String>,",
     "base_hash: Option<String>,",
     "branch: Option<String>,",
+    "note: Option<String>,",
 ];
 
 /// `v` without what a peer of another version cannot read, and the keys that went, by the path of
@@ -254,7 +275,18 @@ fn an_older_peer_gets_everything_but_the_fields_added_later() {
     // Each type with such a field, in the sample that fills them all, and where the engine sends
     // it: a query's answer or an event's body, and the path there.
     type Sent = &'static [(&'static str, &'static str)];
-    let types: [(&str, Value, Sent); 11] = [
+    // The part of an action's answer that has such a field: the list of `violations`, and the
+    // folder of `workspace_path`. Both in one value, so that one pass sees them.
+    let mut workspace_path = json!({});
+    for r in samples::action_result_all() {
+        if let ActionResult::WorkspacePath { .. } | ActionResult::Violations { .. } = r {
+            let Value::Object(m) = json(serde_json::to_value(r)) else {
+                unreachable!()
+            };
+            workspace_path.as_object_mut().unwrap().extend(m);
+        }
+    }
+    let types: [(&str, Value, Sent); 19] = [
         (
             "GoalRow",
             json(serde_json::to_value(samples::goal_row())),
@@ -303,8 +335,87 @@ fn an_older_peer_gets_everything_but_the_fields_added_later() {
                 ("snapshot", "/phase0/*/plan/cards/*"),
                 ("phase0_update", "/session/plan/cards/*"),
                 ("plan", "/cards/*"),
+                (
+                    "snapshot",
+                    "/todo/decide_now/*/premise_report/replan/cards/*",
+                ),
+                ("snapshot", "/todo/fyi/*/premise_report/replan/cards/*"),
+                ("todo_upsert", "/item/premise_report/replan/cards/*"),
+                ("diagnosis", "/premise_report/replan/cards/*"),
             ],
         ),
+        (
+            "PlanPreview",
+            json(serde_json::to_value(samples::plan_preview())),
+            &[
+                ("snapshot", "/phase0/*/plan"),
+                ("phase0_update", "/session/plan"),
+                ("plan", ""),
+                ("snapshot", "/todo/decide_now/*/premise_report/replan"),
+                ("snapshot", "/todo/fyi/*/premise_report/replan"),
+                ("todo_upsert", "/item/premise_report/replan"),
+                ("diagnosis", "/premise_report/replan"),
+            ],
+        ),
+        (
+            "Violation",
+            json(serde_json::to_value(samples::violation())),
+            &[
+                ("snapshot", "/phase0/*/blueprint/violations/*"),
+                ("phase0_update", "/session/blueprint/violations/*"),
+                ("blueprint", "/violations/*"),
+                ("snapshot", "/phase0/*/plan/violations/*"),
+                ("phase0_update", "/session/plan/violations/*"),
+                ("plan", "/violations/*"),
+                (
+                    "snapshot",
+                    "/todo/decide_now/*/premise_report/replan/violations/*",
+                ),
+                ("snapshot", "/todo/fyi/*/premise_report/replan/violations/*"),
+                ("todo_upsert", "/item/premise_report/replan/violations/*"),
+                ("diagnosis", "/premise_report/replan/violations/*"),
+                ("ux_act", "/violations/*"),
+            ],
+        ),
+        (
+            "LandingPlan",
+            json(serde_json::to_value(samples::landing_plan())),
+            &[
+                ("snapshot", "/phase0/*/blueprint/contracts/work/landing"),
+                ("phase0_update", "/session/blueprint/contracts/work/landing"),
+                ("blueprint", "/contracts/work/landing"),
+            ],
+        ),
+        (
+            "OneWayFlag",
+            json(serde_json::to_value(samples::one_way_flag())),
+            &[
+                ("snapshot", "/todo/decide_now/*/one_way/*"),
+                ("snapshot", "/todo/fyi/*/one_way/*"),
+                ("todo_upsert", "/item/one_way/*"),
+                ("briefing", "/one_way/*"),
+                ("briefings", "/*/one_way/*"),
+            ],
+        ),
+        (
+            "PlaceRow",
+            json(serde_json::to_value(samples::place_row())),
+            &[("snapshot", "/places/*")],
+        ),
+        (
+            "TrustedBase",
+            json(serde_json::to_value(samples::trusted_base())),
+            &[
+                ("briefing", "/trusted_base"),
+                ("briefings", "/*/trusted_base"),
+            ],
+        ),
+        (
+            "DiffFile",
+            json(serde_json::to_value(samples::diff_file())),
+            &[("diff", "/files/*")],
+        ),
+        ("WorkspacePath", workspace_path.clone(), &[("ux_act", "")]),
         (
             "Briefing",
             json(serde_json::to_value(samples::briefing())),
@@ -342,6 +453,8 @@ fn an_older_peer_gets_everything_but_the_fields_added_later() {
             "diagnosis",
             json(serde_json::to_value(samples::failure_diagnosis())),
         ),
+        ("diff", json(serde_json::to_value(samples::diff_view()))),
+        ("ux_act", workspace_path),
     ];
     let bodies: Vec<Value> = samples::ux_event_body_all()
         .iter()
@@ -398,6 +511,7 @@ fn an_older_peer_gets_no_line_action_query_or_setting_added_later() {
         ("key", line("todo.proof_failed.optional.title"), true),
         ("key", line("todo.unhold.group.title"), false),
         ("key", line("view.events"), false),
+        ("key", line("action.card_start.label"), false),
         ("key", line("action.blueprint_hold.label"), false),
         ("key", line("value.vendor.google"), true),
         ("key", line("value.vendor.openai"), false),
@@ -412,6 +526,7 @@ fn an_older_peer_gets_no_line_action_query_or_setting_added_later() {
             action(json!("hold_retry_group"), Value::Null),
             false,
         ),
+        ("action", action(json!("card_start"), Value::Null), false),
         ("op", json!({"op": "resume"}), true),
         ("op", json!({"op": "hold_retry_group"}), false),
         ("query", action(Value::Null, json!("feature_maps")), true),
@@ -441,6 +556,27 @@ fn an_older_peer_gets_no_line_action_query_or_setting_added_later() {
     let line = got.cards[0].activity.as_ref().unwrap();
     assert_eq!(line.stage, None);
     assert_eq!(line.verb, snapshot.cards[0].activity.as_ref().unwrap().verb);
+    // A row whose title only says more than an older one keeps the older one.
+    for (new, former) in [
+        (
+            MessageKey::TodoCredentialMissingCliTitle,
+            MessageKey::TodoCredentialMissingTitle,
+        ),
+        (
+            MessageKey::TodoCliStoppedCliTitle,
+            MessageKey::TodoCliStoppedTitle,
+        ),
+        (
+            MessageKey::TodoCliRefusedCliTitle,
+            MessageKey::TodoCliRefusedTitle,
+        ),
+    ] {
+        assert!(former.args().is_empty() && former.text_args().is_empty());
+        let mut title = json!({"key": new, "args": {"harness": "agy"}, "text_args": {}});
+        assert!(trim_for_older("x", &mut title));
+        let want = json!({"key": former, "args": {}, "text_args": {}});
+        assert_eq!(title, want);
+    }
     // An event that is nothing without the word is not sent.
     let mut row = serde_json::to_value(UxEventBody::TodoUpsert {
         item: snapshot.todo.decide_now[0].clone(),

@@ -1,0 +1,679 @@
+{
+  "about": "Home when nothing can start, with what the engine tells about it (DESIGN.md §27.3, §27.4): this computer takes no more work because too many programs run (`place.blocked.processes`, with the free disk next to the free memory), a route was switched off by itself and can be switched on again from its row (`offering_off`, `route_off`), every account is used up until 18:00 (`limits_exhausted`), and the CLIs that need the person are named in the titles. Then the work goes on with bought credits (`paid_credits`); the row of the used-up limits goes when that begins.",
+  "snapshot": {
+    "contract_version": "current",
+    "run_id": "run-1",
+    "seq": 0,
+    "at": 1765400000.0,
+    "modes": {
+      "run_mode": "foreground",
+      "judge_diversity": "same_vendor_diff_model",
+      "approval_default": "review_important",
+      "locale": "ko",
+      "onboarding_tier": 1,
+      "human_reserve_pct": 20
+    },
+    "engine": {
+      "state": "running",
+      "run_id": "run-1",
+      "started_at": 1765399400.0,
+      "heartbeat_age_s": 0.5,
+      "lease": "held",
+      "stops": [],
+      "paused_reason": null
+    },
+    "orchestration": {
+      "engine_version": "0.0.1",
+      "run_mode": "foreground",
+      "commander": {
+        "state": "not_yet",
+        "generation": null,
+        "route": null,
+        "model": null,
+        "context_pct": null,
+        "last_turn_at": null,
+        "actions_pending": 0
+      },
+      "roles": [
+        {
+          "role": "chore",
+          "order": [
+            "codex.codex_chatgpt.writer.high"
+          ],
+          "active": [],
+          "models": [],
+          "skipped": [
+            {
+              "offering_id": "codex.codex_chatgpt.writer.high",
+              "reason": {
+                "key": "route.skip.limit_exhausted",
+                "args": {},
+                "text_args": {}
+              }
+            }
+          ],
+          "running_attempts": 0
+        },
+        {
+          "role": "verify",
+          "order": [
+            "codex.codex_chatgpt.critic.high"
+          ],
+          "active": [
+            "codex.codex_chatgpt.critic.high"
+          ],
+          "models": [
+            {
+              "harness": "codex",
+              "cli_version": "0.175.0",
+              "vendor": "openai",
+              "alias": "critic",
+              "requested": "test-critic",
+              "reported": null,
+              "served": [],
+              "confidence": "requested",
+              "effort": "high",
+              "mismatch": false
+            }
+          ],
+          "skipped": [],
+          "running_attempts": 0
+        }
+      ],
+      "workers_by_model": [],
+      "verify_share": {
+        "target": 0.7,
+        "actual": null
+      }
+    },
+    "counters": {
+      "merged_today": 0,
+      "running": 0,
+      "judging": 0,
+      "merge_queue": 0,
+      "held": 0,
+      "waiting_human": 2
+    },
+    "limits": [],
+    "places": [
+      {
+        "place": "local",
+        "kind": "local",
+        "free_gib": 21.0,
+        "pressure": "normal",
+        "blocked_reason": {
+          "key": "place.blocked.processes",
+          "args": {},
+          "text_args": {}
+        },
+        "free_disk_gib": 118.5
+      }
+    ],
+    "goals": [
+      {
+        "goal_id": "G1",
+        "repo_id": "R1",
+        "title": {
+          "text": "CSV 도구의 설치, 실행, 내보내기 문서를 정리해 줘",
+          "origin": "human",
+          "tainted": false,
+          "truncated": false
+        },
+        "phase": "running",
+        "approval_mode": "review_important",
+        "metric_scoring": null,
+        "landing_target": "branch",
+        "form": "cli",
+        "playbook": "feature",
+        "verify_share": {
+          "target": 0.7,
+          "actual": null
+        },
+        "milestones": [
+          {
+            "milestone": "M1",
+            "total": 3,
+            "merged": 0,
+            "running": 0,
+            "held": 0
+          }
+        ],
+        "cards_total": 3,
+        "cards_merged": 0,
+        "started_at": 1765399500,
+        "updated_at": 1765399960,
+        "interrupted": false,
+        "preview_ready": false,
+        "briefing_id": null
+      }
+    ],
+    "cards": [
+      {
+        "card_id": "C00011",
+        "goal_id": "G1",
+        "lineage_id": "L11",
+        "lineage_name": {
+          "text": "설치 안내 정리",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "title": {
+          "text": "설치 안내 정리",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "kind": "chore",
+        "playbook": "feature",
+        "milestone": "M1",
+        "state": "ready",
+        "activity": null,
+        "attempt_id": null,
+        "attempt_mode": null,
+        "arena_peer": null,
+        "one_way": [],
+        "route": null,
+        "model": null,
+        "place": null,
+        "elapsed_s": null,
+        "hold": null,
+        "stall": {
+          "class": "environment",
+          "reason": "no_route",
+          "blocked_by": null
+        }
+      },
+      {
+        "card_id": "C00012",
+        "goal_id": "G1",
+        "lineage_id": "L12",
+        "lineage_name": {
+          "text": "실행 예제 확인",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "title": {
+          "text": "실행 예제 확인",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "kind": "chore",
+        "playbook": "feature",
+        "milestone": "M1",
+        "state": "ready",
+        "activity": null,
+        "attempt_id": null,
+        "attempt_mode": null,
+        "arena_peer": null,
+        "one_way": [],
+        "route": null,
+        "model": null,
+        "place": null,
+        "elapsed_s": null,
+        "hold": null,
+        "stall": {
+          "class": "environment",
+          "reason": "no_route",
+          "blocked_by": null
+        }
+      },
+      {
+        "card_id": "C00013",
+        "goal_id": "G1",
+        "lineage_id": "L13",
+        "lineage_name": {
+          "text": "내보내기 옵션 정리",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "title": {
+          "text": "내보내기 옵션 정리",
+          "origin": "model",
+          "tainted": true,
+          "truncated": false
+        },
+        "kind": "chore",
+        "playbook": "feature",
+        "milestone": "M1",
+        "state": "ready",
+        "activity": null,
+        "attempt_id": null,
+        "attempt_mode": null,
+        "arena_peer": null,
+        "one_way": [],
+        "route": null,
+        "model": null,
+        "place": null,
+        "elapsed_s": null,
+        "hold": null,
+        "stall": {
+          "class": "environment",
+          "reason": "no_route",
+          "blocked_by": null
+        }
+      }
+    ],
+    "todo": {
+      "decide_now": [
+        {
+          "item_id": "credential_missing:codex",
+          "version": 1,
+          "kind": "credential_missing",
+          "urgency": "decide_now",
+          "level": "high",
+          "target": null,
+          "title": {
+            "key": "todo.credential_missing.cli.title",
+            "args": {
+              "harness": "codex"
+            },
+            "text_args": {}
+          },
+          "detail": null,
+          "created_at": 1765399500.0,
+          "actions": [],
+          "premise_report": null,
+          "one_way": [],
+          "package": null
+        },
+        {
+          "item_id": "cli_stopped:agy",
+          "version": 1,
+          "kind": "cli_stopped",
+          "urgency": "decide_now",
+          "level": "warn",
+          "target": null,
+          "title": {
+            "key": "todo.cli_stopped.cli.title",
+            "args": {
+              "harness": "agy"
+            },
+            "text_args": {}
+          },
+          "detail": null,
+          "created_at": 1765399600.0,
+          "actions": [],
+          "premise_report": null,
+          "one_way": [],
+          "package": null
+        }
+      ],
+      "fyi": [
+        {
+          "item_id": "cli_refused:claude",
+          "version": 1,
+          "kind": "cli_refused",
+          "urgency": "fyi",
+          "level": "warn",
+          "target": null,
+          "title": {
+            "key": "todo.cli_refused.cli.title",
+            "args": {
+              "harness": "claude"
+            },
+            "text_args": {}
+          },
+          "detail": null,
+          "created_at": 1765399650.0,
+          "actions": [],
+          "premise_report": null,
+          "one_way": [],
+          "package": null
+        },
+        {
+          "item_id": "offering_off:claude.main.writer",
+          "version": 1,
+          "kind": "offering_off",
+          "urgency": "fyi",
+          "level": "warn",
+          "target": null,
+          "title": {
+            "key": "todo.offering_off.title",
+            "args": {
+              "offering_id": "claude.main.writer"
+            },
+            "text_args": {}
+          },
+          "detail": null,
+          "created_at": 1765399700.0,
+          "actions": [
+            {
+              "action": "offering_enable",
+              "key": "enter",
+              "label": {
+                "key": "action.offering_enable.label",
+                "args": {}
+              },
+              "human_only": false,
+              "needs_confirm": true,
+              "destructive": false,
+              "params": []
+            }
+          ],
+          "premise_report": null,
+          "one_way": [],
+          "package": null,
+          "route_off": {
+            "offering_id": "claude.main.writer",
+            "reason": {
+              "key": "route.off.model_gone",
+              "args": {},
+              "text_args": {}
+            }
+          }
+        },
+        {
+          "item_id": "limits_exhausted",
+          "version": 1,
+          "kind": "limits_exhausted",
+          "urgency": "fyi",
+          "level": "warn",
+          "target": null,
+          "title": {
+            "key": "todo.limits_exhausted.title",
+            "args": {
+              "resets_local": "18:00"
+            },
+            "text_args": {}
+          },
+          "detail": null,
+          "created_at": 1765399800.0,
+          "actions": [],
+          "premise_report": null,
+          "one_way": [],
+          "package": null
+        }
+      ]
+    },
+    "phase0": [],
+    "recovery": null,
+    "banners": [],
+    "unread_briefings": 0
+  },
+  "script": [
+    {
+      "after_s": 15,
+      "event": {
+        "kind": "places",
+        "places": [
+          {
+            "place": "local",
+            "kind": "local",
+            "free_gib": 21.0,
+            "pressure": "normal",
+            "blocked_reason": null,
+            "free_disk_gib": 118.5
+          }
+        ]
+      }
+    },
+    {
+      "after_s": 20,
+      "event": {
+        "kind": "todo_removed",
+        "item_id": "limits_exhausted"
+      }
+    },
+    {
+      "after_s": 20,
+      "event": {
+        "kind": "todo_upsert",
+        "item": {
+          "item_id": "paid_credits:codex",
+          "version": 1,
+          "kind": "paid_credits",
+          "urgency": "fyi",
+          "level": "warn",
+          "target": null,
+          "title": {
+            "key": "todo.paid_credits.title",
+            "args": {
+              "harness": "codex"
+            },
+            "text_args": {}
+          },
+          "detail": null,
+          "created_at": 1765400020.0,
+          "actions": [],
+          "premise_report": null,
+          "one_way": [],
+          "package": null
+        }
+      }
+    },
+    {
+      "after_s": 20,
+      "event": {
+        "kind": "card_upsert",
+        "card": {
+          "card_id": "C00011",
+          "goal_id": "G1",
+          "lineage_id": "L11",
+          "lineage_name": {
+            "text": "설치 안내 정리",
+            "origin": "model",
+            "tainted": true,
+            "truncated": false
+          },
+          "title": {
+            "text": "설치 안내 정리",
+            "origin": "model",
+            "tainted": true,
+            "truncated": false
+          },
+          "kind": "chore",
+          "playbook": "feature",
+          "milestone": "M1",
+          "state": "running",
+          "activity": null,
+          "attempt_id": "A00031",
+          "attempt_mode": "normal",
+          "arena_peer": null,
+          "one_way": [],
+          "route": "codex.codex_chatgpt.writer.high",
+          "model": {
+            "harness": "codex",
+            "cli_version": "0.175.0",
+            "vendor": "openai",
+            "alias": "writer",
+            "requested": "test-writer",
+            "reported": null,
+            "served": [],
+            "confidence": "requested",
+            "effort": "high",
+            "mismatch": false
+          },
+          "place": "local",
+          "elapsed_s": 0,
+          "hold": null
+        }
+      }
+    },
+    {
+      "after_s": 20,
+      "event": {
+        "kind": "goal_upsert",
+        "goal": {
+          "goal_id": "G1",
+          "repo_id": "R1",
+          "title": {
+            "text": "CSV 도구의 설치, 실행, 내보내기 문서를 정리해 줘",
+            "origin": "human",
+            "tainted": false,
+            "truncated": false
+          },
+          "phase": "running",
+          "approval_mode": "review_important",
+          "metric_scoring": null,
+          "landing_target": "branch",
+          "form": "cli",
+          "playbook": "feature",
+          "verify_share": {
+            "target": 0.7,
+            "actual": null
+          },
+          "milestones": [
+            {
+              "milestone": "M1",
+              "total": 3,
+              "merged": 0,
+              "running": 1,
+              "held": 0
+            }
+          ],
+          "cards_total": 3,
+          "cards_merged": 0,
+          "started_at": 1765399500,
+          "updated_at": 1765400020.0,
+          "interrupted": false,
+          "preview_ready": false,
+          "briefing_id": null
+        }
+      }
+    },
+    {
+      "after_s": 20,
+      "event": {
+        "kind": "orchestration",
+        "orchestration": {
+          "engine_version": "0.0.1",
+          "run_mode": "foreground",
+          "commander": {
+            "state": "not_yet",
+            "generation": null,
+            "route": null,
+            "model": null,
+            "context_pct": null,
+            "last_turn_at": null,
+            "actions_pending": 0
+          },
+          "roles": [
+            {
+              "role": "chore",
+              "order": [
+                "codex.codex_chatgpt.writer.high"
+              ],
+              "active": [
+                "codex.codex_chatgpt.writer.high"
+              ],
+              "models": [
+                {
+                  "harness": "codex",
+                  "cli_version": "0.175.0",
+                  "vendor": "openai",
+                  "alias": "writer",
+                  "requested": "test-writer",
+                  "reported": null,
+                  "served": [],
+                  "confidence": "requested",
+                  "effort": "high",
+                  "mismatch": false
+                }
+              ],
+              "skipped": [],
+              "running_attempts": 1
+            },
+            {
+              "role": "verify",
+              "order": [
+                "codex.codex_chatgpt.critic.high"
+              ],
+              "active": [
+                "codex.codex_chatgpt.critic.high"
+              ],
+              "models": [
+                {
+                  "harness": "codex",
+                  "cli_version": "0.175.0",
+                  "vendor": "openai",
+                  "alias": "critic",
+                  "requested": "test-critic",
+                  "reported": null,
+                  "served": [],
+                  "confidence": "requested",
+                  "effort": "high",
+                  "mismatch": false
+                }
+              ],
+              "skipped": [],
+              "running_attempts": 0
+            }
+          ],
+          "workers_by_model": [
+            {
+              "label": "test-writer",
+              "vendor": "openai",
+              "running": 1
+            }
+          ],
+          "verify_share": {
+            "target": 0.7,
+            "actual": null
+          }
+        }
+      }
+    },
+    {
+      "after_s": 20,
+      "event": {
+        "kind": "counters",
+        "counters": {
+          "merged_today": 0,
+          "running": 1,
+          "judging": 0,
+          "merge_queue": 0,
+          "held": 0,
+          "waiting_human": 2
+        }
+      }
+    }
+  ],
+  "queries": {},
+  "responses": [
+    {
+      "match": {
+        "action": "offering_enable",
+        "params": {
+          "offering_id": "claude.main.writer"
+        }
+      },
+      "response": {
+        "request_id": "",
+        "status": "needs_confirm",
+        "challenge": {
+          "challenge_id": "ch-1",
+          "op": "offering_enable",
+          "op_label": {
+            "key": "action.offering_enable.label",
+            "args": {},
+            "text_args": {}
+          },
+          "human_only": false,
+          "expires_at": 1765400255.0
+        }
+      }
+    },
+    {
+      "match": {
+        "action": "confirm",
+        "params": {
+          "challenge_id": "ch-1"
+        }
+      },
+      "response": {
+        "request_id": "",
+        "status": "done"
+      },
+      "events": [
+        {
+          "kind": "todo_removed",
+          "item_id": "offering_off:claude.main.writer"
+        }
+      ]
+    }
+  ]
+}

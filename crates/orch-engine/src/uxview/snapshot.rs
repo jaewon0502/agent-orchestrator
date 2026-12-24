@@ -698,6 +698,7 @@ fn goal_row(
         eta: None,
         stage: None,
         single_judge: None,
+        origin: None,
     }
 }
 

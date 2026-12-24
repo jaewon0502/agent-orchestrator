@@ -39,7 +39,9 @@ const ACTED: &[&str] = &[
     "hold_same_cause",
     "hold_three_strikes",
     "home_card_stages",
+    "home_notices",
     "home_repo_changed",
+    "home_single_card",
     "home_single_judge",
     "home_single_judge_accepted",
     "home_stopped",
@@ -67,6 +69,7 @@ const ACTED: &[&str] = &[
     "s2_local_fail",
     "s2_metric_docker_down",
     "s3_arena",
+    "s3_launch_hold",
     "s3_plan_facts",
     "s3_plan_failed",
     "s4_ask_ai_explain",
@@ -84,6 +87,7 @@ const ACTED: &[&str] = &[
     "s5_requirements",
     "s5_undo",
     "s5_undo_goal",
+    "s5_undo_reasons",
     "s5_web",
     "s6_auto_resume_lease",
     "settings_weaken_human_only",
@@ -3464,7 +3468,7 @@ mod screen5 {
             .into_iter()
             .filter(|n| n.starts_with("s5_") || n.starts_with("brief_"))
             .collect();
-        assert_eq!(names.len(), 14, "{names:?}");
+        assert_eq!(names.len(), 15, "{names:?}");
         for name in names {
             let path = orch_mock::scenario_dir().join(format!("{name}.json"));
             let sc: orch_mock::Scenario =
@@ -3637,16 +3641,25 @@ mod screen5 {
                             .collect();
                         match g.phase {
                             GoalPhase::Landed => {
-                                let want = format!("refs/heads/orch/{gid}");
+                                // On main there is no other branch to switch to.
+                                let (want, switch) = match landing.target {
+                                    LandingTarget::Main => ("refs/heads/main".to_owned(), None),
+                                    _ => {
+                                        let branch = format!("orch/{gid}");
+                                        (format!("refs/heads/{branch}"), Some(branch))
+                                    }
+                                };
                                 assert_eq!(
                                     (landing.state, landing.r#ref.as_deref(), applies),
                                     (LandingStateKind::Landed, Some(want.as_str()), 0),
                                     "{name} {id}: landed"
                                 );
-                                let switch = format!("orch/{gid}");
+                                let command = switch.map(|branch| {
+                                    vec!["git".to_owned(), "switch".to_owned(), branch]
+                                });
                                 assert_eq!(
                                     copies,
-                                    [&vec!["git".to_owned(), "switch".to_owned(), switch]],
+                                    command.iter().collect::<Vec<_>>(),
                                     "{name} {id}: the switch command to copy"
                                 );
                             }
@@ -8131,7 +8144,7 @@ mod hold_diagnosis_quality {
             ActionParams::HoldOpenWorkspace { card_id: card_id() },
         );
         assert_eq!(r.status, ActionStatus::Done);
-        let Some(ActionResult::WorkspacePath { path }) = r.result else {
+        let Some(ActionResult::WorkspacePath { path, .. }) = r.result else {
             panic!("{:?}", r.result)
         };
         assert!(path.ends_with("/human/C00012"), "{path}");
@@ -8142,7 +8155,10 @@ mod hold_diagnosis_quality {
             &mut mock,
             "done",
             item,
-            ActionParams::HoldWorkspaceDone { card_id: card_id() },
+            ActionParams::HoldWorkspaceDone {
+                card_id: card_id(),
+                note: None,
+            },
         ));
         assert_eq!(
             (done.op, done.human_only),
@@ -9064,8 +9080,10 @@ mod message_refs {
     const BANNER: &[&str] = &[
         "brief.banner.*",
         "brief.landing.*",
+        "checks.*",
         "phase0.fixed_questions",
         "receipt.*",
+        "undo.landing_behind",
     ];
 
     const FIELDS: &[Field] = &[
@@ -9107,7 +9125,18 @@ mod message_refs {
         ),
         field(&["banner", "message"], "Banner.message", BANNER),
         field(&["banners", "#", "message"], "Banner.message", BANNER),
-        field(&["error", "message"], "ActionError.message", &["error.*"]),
+        field(
+            &["error", "message"],
+            "ActionError.message",
+            &[
+                "error.*",
+                "hold.workspace.no_changes",
+                "hold.workspace.broken_rule",
+                "prepare.detail.check_failed",
+                "prepare.detail.git_error",
+                "undo.refused.*",
+            ],
+        ),
         field(
             &["result", "hint"],
             "ActionResult::SuspendCommand.hint",
@@ -9184,6 +9213,12 @@ mod message_refs {
             "RouteSkip.reason",
             &["route.skip.*"],
         ),
+        field(
+            &["route_off", "reason"],
+            "TodoItem.route_off",
+            &["route.off.*", "route.skip.login_needed"],
+        ),
+        field(&["notes", "#"], "PlanCard.notes", &["plan.note.*"]),
         field(
             &["overrun_reason"],
             "EtaEstimate.overrun_reason",
@@ -9430,8 +9465,13 @@ mod message_refs {
         Some(match name {
             // A path rule names a file of the person's own repository.
             "path" if key == MessageKey::PrepareDetailPathRule => TextOrigin::Human,
-            // The person's default branch is a name in the person's own repository.
-            "branch" | "words" => TextOrigin::Human,
+            // The planner's instructions name the file.
+            "path" if key.as_str().starts_with("plan.note.") => TextOrigin::Model,
+            // The person wrote the control file.
+            "file" if key == MessageKey::ViolationControlFile => TextOrigin::Human,
+            // The person's default branch is a name in the person's own repository, and `paths`
+            // are the files the person changed by hand.
+            "branch" | "paths" | "words" => TextOrigin::Human,
             "edges" | "lineage" | "route" | "selector" | "states_path" | "step" | "stub" => {
                 TextOrigin::Model
             }
@@ -10361,7 +10401,13 @@ mod hand_off {
         let card_id = || "C00012".to_owned();
         let r = ask(mock, ActionParams::HoldOpenWorkspace { card_id: card_id() });
         assert_eq!(r.status, ActionStatus::Done);
-        let asked = ask(mock, ActionParams::HoldWorkspaceDone { card_id: card_id() });
+        let asked = ask(
+            mock,
+            ActionParams::HoldWorkspaceDone {
+                card_id: card_id(),
+                note: None,
+            },
+        );
         assert_eq!(enter(mock, asked), ActionStatus::Accepted);
     }
 
@@ -11763,8 +11809,8 @@ mod proof_open_paths {
     }
 }
 
-/// What the contract of the final design added, as the screens meet it (note
-/// 20261224-final-contract.md).
+/// What the contract of the final design added, as the screens meet it (notes
+/// 20261224-final-contract.md and 20261224-ux-v6-contract.md).
 mod final_contract {
     use super::hold_diagnosis_quality::{
         act_item, agrees_throughout, board_agrees, card_of, challenge_of, confirm_with,
@@ -11934,7 +11980,25 @@ mod final_contract {
                 assert_eq!(kept, r, "an id keeps its behaviour");
             }
         }
-        let r = mock.act(&confirm_request("ok", &second)).unwrap();
+        // The design step said since when it runs; the blueprint ends it.
+        let running = mock.scenario_start().phase0[0].running.clone();
+        assert!(running.is_some_and(|r| r.started_at < mock.now() && r.eta.is_some()));
+        assert!(mock.state().phase0[0].running.is_none());
+        // The person's time box makes another version, with another hash.
+        let r = act(
+            &mut mock,
+            "box",
+            ActionParams::BlueprintSet {
+                field: "limits.time_box_min".into(),
+                value: Scalar::Int(90),
+            },
+        );
+        assert_eq!(r.status, ActionStatus::Done);
+        let boxed = blueprint_of(&mock);
+        assert_eq!(boxed.contracts.work.limits.time_box_min, Some(90));
+        assert_eq!(boxed.version, second.version + 1);
+        assert_ne!(boxed.hash, second.hash);
+        let r = mock.act(&confirm_request("ok", &boxed)).unwrap();
         assert_eq!(r.status, ActionStatus::Accepted);
         let g = mock
             .state()
@@ -12004,6 +12068,27 @@ mod final_contract {
                 assert!(bp.applied_skills.contains(skill), "{}: {skill}", c.slug);
             }
         }
+        let notes: Vec<MessageKey> = plan
+            .cards
+            .iter()
+            .flat_map(|c| keys(c.notes.as_deref().unwrap_or_default()))
+            .collect();
+        assert_eq!(
+            notes,
+            [
+                MessageKey::PlanNoteSizeRaised,
+                MessageKey::PlanNoteJoinedLineage,
+                MessageKey::PlanNoteNamesTestFile,
+                MessageKey::PlanNoteNamesOutsideFile
+            ]
+        );
+        assert!(plan.violations.is_empty(), "a note stops no plan");
+        assert_eq!(bp.one_way, Some(vec![]), "checked, nothing found");
+        assert_eq!(plan.one_way.as_ref().map(Vec::len), Some(1));
+        let landing = &bp.contracts.work.landing;
+        assert!(landing.remote.is_some() && landing.remote_public == Some(true));
+        assert!(mock.scenario_start().phase0[0].running.is_some());
+        assert!(mock.state().phase0[0].running.is_none(), "the plan is made");
         let spec: CardSpecView =
             serde_json::from_value(mock.query("card_spec", &json!({"goal_id": "G1"})).unwrap())
                 .unwrap();
@@ -12199,6 +12284,59 @@ mod final_contract {
             TextOrigin::Model
         );
 
+        // One of them by hand first: what the folder was opened with, and a fix without a change.
+        let r = act(
+            &mut mock,
+            "open",
+            ActionParams::HoldOpenWorkspace {
+                card_id: ids[0].clone(),
+            },
+        );
+        let Some(ActionResult::WorkspacePath {
+            path,
+            put_back,
+            put_back_left_out,
+            moved_to,
+        }) = r.result
+        else {
+            panic!("no folder");
+        };
+        assert!((1..=ActionResult::PUT_BACK_MAX).contains(&put_back.unwrap().len()));
+        assert_eq!(put_back_left_out, None, "the list is whole");
+        assert_eq!(moved_to, Some(format!("{path}.1")));
+        let note = "설정 파일은 그대로 두고 연결 시간만 늘렸어요";
+        let c = challenge_of(act(
+            &mut mock,
+            "fixed",
+            ActionParams::HoldWorkspaceDone {
+                card_id: ids[0].clone(),
+                note: Some(note.into()),
+            },
+        ));
+        assert!(c.human_only);
+        let r = confirm_with(&mut mock, "fixed-yes", &c);
+        assert_eq!(r.status, ActionStatus::Rejected);
+        assert_eq!(
+            r.error.unwrap().message.key,
+            MessageKey::HoldWorkspaceNoChanges
+        );
+        // A change where the card may make none: the rule and the file.
+        let c = challenge_of(act(
+            &mut mock,
+            "elsewhere",
+            ActionParams::HoldWorkspaceDone {
+                card_id: ids[0].clone(),
+                note: None,
+            },
+        ));
+        let r = confirm_with(&mut mock, "elsewhere-yes", &c);
+        assert_eq!(r.status, ActionStatus::Rejected);
+        let why = r.error.unwrap().message;
+        assert_eq!(why.key, MessageKey::HoldWorkspaceBrokenRule);
+        assert_eq!(why.args["code"], Scalar::Str("outside_owns".into()));
+        assert_eq!(why.text_args["paths"].origin, TextOrigin::Human);
+        assert_eq!(mock.state(), &before);
+
         let c = challenge_of(act_item(
             &mut mock,
             "all",
@@ -12349,6 +12487,32 @@ mod final_contract {
         let counts = b.stats.check_counts.expect("how the checks ended");
         assert_eq!(counts.passed, b.stats.checks_passed);
         assert!(b.stats.change_size.is_some_and(|s| s.files > 0));
+        // Who made and who judged: every card once, and never one model alone.
+        let pairs = b.stats.pairs.as_ref().expect("the pairs");
+        assert_eq!(
+            pairs.iter().map(|p| p.cards).sum::<i64>(),
+            b.stats.cards_done
+        );
+        assert!(pairs.iter().all(|p| p.maker.vendor != p.judge.vendor));
+        let base = b.trusted_base.as_ref().expect("the trusted base");
+        assert_eq!(
+            (base.protected_changes, base.false_tests_blocked),
+            (Some(0), Some(1))
+        );
+        let approval = b.one_way[0].approval.as_ref().expect("who approved it");
+        assert_eq!(approval.by, "human");
+        let diff: DiffView =
+            serde_json::from_value(mock.query("diff", &json!({"goal_id": "G3"})).unwrap()).unwrap();
+        for f in &diff.files {
+            let kinds: Vec<CardKind> = f
+                .card_ids
+                .as_ref()
+                .unwrap()
+                .iter()
+                .map(|id| card_of(mock.state(), id).kind)
+                .collect();
+            assert_eq!(f.card_kinds.as_ref(), Some(&kinds), "{}", f.path);
+        }
 
         // The name on the banner is the name that is sent.
         let banner = mock.state().banners.iter().find(|b| b.kind == "landing");
@@ -12375,7 +12539,216 @@ mod final_contract {
         let st = mock.state();
         assert_eq!(st.goals[0].phase, GoalPhase::Landed);
         let banner = st.banners.iter().find(|b| b.kind == "landing").unwrap();
-        assert_eq!(banner.message.args.get("ref"), Some(&Scalar::Str(name)));
+        assert_eq!(
+            banner.message.args.get("ref"),
+            Some(&Scalar::Str(name.clone()))
+        );
+        let r = act(
+            &mut mock,
+            "undo",
+            ActionParams::UndoLastMerge {
+                goal_id: Some("G3".into()),
+                repo_id: None,
+            },
+        );
+        let e = r.error.unwrap();
+        assert_eq!(e.message.key, MessageKey::UndoRefusedBranchCheckedOut);
+        assert_eq!(e.message.text_args["branch"].text, name);
+        all_used(&mock);
+    }
+
+    #[test]
+    fn s3_launch_hold_stops_the_countdown_and_keeps_the_plan_until_launch_now() {
+        let mut mock = play("s3_launch_hold");
+        assert!(session_of(&mock).countdown_deadline.is_some());
+        let plan = session_of(&mock).plan.clone();
+        assert!(plan.is_some());
+        let r = act(&mut mock, "hold", ActionParams::LaunchHold {});
+        assert_eq!(r.status, ActionStatus::Done);
+        assert_eq!(session_of(&mock).countdown_deadline, None);
+        mock.advance(60.0).unwrap();
+        let s = session_of(&mock);
+        assert_eq!((s.phase, &s.plan), (GoalPhase::Launching, &plan));
+        let r = act(&mut mock, "go", ActionParams::LaunchNow {});
+        assert_eq!(r.status, ActionStatus::Accepted);
+        let st = mock.state();
+        assert_eq!(st.goals[0].phase, GoalPhase::Running);
+        assert!(st.phase0.is_empty());
+        all_used(&mock);
+    }
+
+    #[test]
+    fn home_notices_say_what_keeps_the_work_back_and_which_cli_needs_the_person() {
+        let mut mock = play("home_notices");
+        let start = mock.scenario_start();
+        board_agrees(&start);
+        let place = &start.places[0];
+        assert_eq!(
+            place.blocked_reason.as_ref().map(|m| m.key),
+            Some(MessageKey::PlaceBlockedProcesses)
+        );
+        assert!(place.free_disk_gib.is_some() && mock.state().places[0].blocked_reason.is_none());
+        let rows: Vec<&TodoItem> = start
+            .todo
+            .decide_now
+            .iter()
+            .chain(&start.todo.fyi)
+            .collect();
+        for r in &rows {
+            // A row of one CLI names it.
+            let cli = matches!(
+                r.kind,
+                TodoKind::CredentialMissing | TodoKind::CliStopped | TodoKind::CliRefused
+            );
+            assert_eq!(cli, r.title.args.contains_key("harness"), "{}", r.item_id);
+            assert_eq!(
+                r.route_off.is_some(),
+                r.kind == TodoKind::OfferingOff,
+                "{}",
+                r.item_id
+            );
+        }
+        let off = rows
+            .iter()
+            .find(|r| r.kind == TodoKind::OfferingOff)
+            .unwrap();
+        let route = off.route_off.as_ref().unwrap();
+        assert_eq!(route.reason.key, MessageKey::RouteOffModelGone);
+        assert_eq!(
+            off.title.args["offering_id"],
+            Scalar::Str(route.offering_id.clone())
+        );
+        let has = |st: &Snapshot, k: TodoKind| st.todo.fyi.iter().any(|r| r.kind == k);
+        assert!(has(&start, TodoKind::LimitsExhausted) && !has(&start, TodoKind::PaidCredits));
+        assert_eq!(start.counters.running, 0);
+        let end = mock.state().clone();
+        board_agrees(&end);
+        assert!(!has(&end, TodoKind::LimitsExhausted) && has(&end, TodoKind::PaidCredits));
+        assert_eq!(end.counters.running, 1);
+        let r = act(
+            &mut mock,
+            "on",
+            ActionParams::OfferingEnable {
+                offering_id: route.offering_id.clone(),
+            },
+        );
+        let c = challenge_of(r);
+        assert!(!c.human_only && has(mock.state(), TodoKind::OfferingOff));
+        assert_eq!(
+            confirm_with(&mut mock, "on-yes", &c).status,
+            ActionStatus::Done
+        );
+        assert!(!has(mock.state(), TodoKind::OfferingOff));
+        all_used(&mock);
+    }
+
+    #[test]
+    fn control_apply_refused_names_each_problem_and_offers_nothing_until_it_is_corrected() {
+        let mock = play("control_apply_refused");
+        let start = mock.scenario_start();
+        let row = &start.todo.decide_now[0];
+        assert!(row.actions.is_empty() && row.control_apply.is_none());
+        let problems = row.violations.as_ref().unwrap();
+        assert!((1..=TodoItem::VIOLATIONS_MAX).contains(&problems.len()));
+        assert_eq!(
+            row.title.args["problems"],
+            Scalar::Int(problems.len() as i64)
+        );
+        for v in problems {
+            assert_eq!(v.message.key, MessageKey::ViolationControlFile);
+            assert_eq!(v.message.args["code"], Scalar::Str(v.code.clone()));
+            assert!(!v.field_path.is_empty());
+        }
+        let now = &mock.state().todo.decide_now[0];
+        assert_eq!(now.item_id, row.item_id);
+        assert!(now.version > row.version && now.violations.is_none());
+        assert!(now.control_apply.is_some() && !now.actions.is_empty());
+    }
+
+    #[test]
+    fn s5_undo_reasons_tells_each_refusal_and_what_the_landed_branch_does() {
+        let mut mock = play("s5_undo_reasons");
+        let landed = mock.state().clone();
+        assert_eq!(landed.goals[0].landing_target, LandingTarget::Main);
+        let undo = |mock: &mut MockEngine, id: &str| {
+            let params = ActionParams::UndoGoal {
+                goal_id: "G3".into(),
+            };
+            act(mock, id, params)
+        };
+        let r = undo(&mut mock, "first");
+        assert_eq!(r.status, ActionStatus::Rejected);
+        assert_eq!(
+            r.error.unwrap().message.key,
+            MessageKey::UndoRefusedUnsavedChanges
+        );
+        let told = |st: &Snapshot| {
+            let b = st.banners.iter().find(|b| b.banner_id == "landing:G3");
+            b.map(|b| b.message.key)
+        };
+        // Main changed while the checks ran, or they ended early: accepted, then nothing undone.
+        for (id, why) in [
+            ("second", MessageKey::ChecksChanged),
+            ("third", MessageKey::ChecksStopped),
+        ] {
+            let c = challenge_of(undo(&mut mock, id));
+            assert_eq!(
+                confirm_with(&mut mock, &format!("{id}-yes"), &c).status,
+                ActionStatus::Accepted
+            );
+            assert_eq!(told(mock.state()), Some(why));
+            assert_eq!(mock.state().goals, landed.goals);
+        }
+        let c = challenge_of(undo(&mut mock, "fourth"));
+        assert_eq!(
+            confirm_with(&mut mock, "fourth-yes", &c).status,
+            ActionStatus::Accepted
+        );
+        // Undone in orch's own copy first; the person's branch follows when it can.
+        let lines: Vec<Option<MessageKey>> = states(&mock).iter().map(told).collect();
+        assert!(lines.contains(&Some(MessageKey::UndoLandingBehind)));
+        let st = mock.state();
+        assert_eq!(st.goals[0].phase, GoalPhase::Running);
+        assert_eq!(told(st), Some(MessageKey::BriefLandingRevertedMain));
+        all_used(&mock);
+    }
+
+    #[test]
+    fn home_single_card_starts_one_card_without_a_first_screen() {
+        let mut mock = play("home_single_card");
+        assert_eq!(mock.state().goals[0].origin, Some(GoalOrigin::Sentence));
+        let texts: Vec<String> = (0..2)
+            .map(|i| path_of_match("home_single_card", i, "card_json"))
+            .collect();
+        let start = |mock: &mut MockEngine, id: &str, card_json: &str| {
+            let params = ActionParams::CardStart {
+                card_json: card_json.into(),
+                folder_choice: "here".into(),
+                approval_mode: Some(ApprovalMode::ReviewImportant),
+            };
+            act(mock, id, params)
+        };
+        let before = mock.state().clone();
+        let r = start(&mut mock, "wrong", &texts[0]);
+        assert_eq!(r.status, ActionStatus::Rejected);
+        let Some(ActionResult::Violations { violations }) = r.result else {
+            panic!("no reasons");
+        };
+        assert!(violations[0].reason.is_some());
+        assert_eq!(mock.state(), &before);
+        let r = start(&mut mock, "right", &texts[1]);
+        assert_eq!(r.status, ActionStatus::Accepted);
+        let Some(ActionResult::Goal { goal_id }) = r.result else {
+            panic!("no goal");
+        };
+        let st = mock.state();
+        let g = st.goals.iter().find(|g| g.goal_id == goal_id).unwrap();
+        assert_eq!(
+            (g.origin, g.phase, g.cards_total),
+            (Some(GoalOrigin::SingleCard), GoalPhase::Running, 1)
+        );
+        assert!(st.phase0.is_empty());
+        assert_eq!(st.cards.iter().filter(|c| c.goal_id == goal_id).count(), 1);
         all_used(&mock);
     }
 }

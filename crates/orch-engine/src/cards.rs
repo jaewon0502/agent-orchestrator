@@ -410,6 +410,61 @@ pub enum Why {
     EffectAboveGoal(Effect),
 }
 
+impl Why {
+    /// The names and paths of the card file that the rule found, for the person who can change
+    /// them. `None` when the code says all there is: what a JSON reader says of a broken file is
+    /// a sentence in English, not a name in it.
+    #[must_use]
+    pub fn found(&self) -> Option<String> {
+        Some(match self {
+            Self::DuplicateKey(one)
+            | Self::ManagerField(one)
+            | Self::UnknownKey(_, one)
+            | Self::BadPath(_, one, _)
+            | Self::UnknownRunner(one)
+            | Self::Prefix(one)
+            | Self::OutsidePath(one)
+            | Self::GoalClosed(one)
+            | Self::DependencyMissing(one)
+            | Self::DependencyCancelled(one)
+            | Self::AcceptanceCardMissing(one)
+            | Self::AcceptanceCardNotTest(one)
+            | Self::AcceptanceCardCancelled(one)
+            | Self::OwnIdUnclaimed(one)
+            | Self::OnlyTestFiles(one)
+            | Self::TestOwnsOutside(one)
+            | Self::AcceptanceOutsideOwns(one)
+            | Self::ControlFile(one)
+            | Self::ProtectedFile(one, _)
+            | Self::HijackFile(one)
+            | Self::RunnerModule(one)
+            | Self::ContextMissing(one)
+            | Self::NewStdlib(one) => one.clone(),
+            Self::MissingKey(field)
+            | Self::NotText(field)
+            | Self::NotTextList(field)
+            | Self::NotBool(field)
+            | Self::EmptyText(field)
+            | Self::TooLong(field, _)
+            | Self::BadText(field, _)
+            | Self::Secret(field)
+            | Self::TooManyItems(field)
+            | Self::RepeatedPath(field) => (*field).to_owned(),
+            Self::OwnsAcceptance(a, b)
+            | Self::OtherAcceptance(a, b)
+            | Self::AcceptanceOutsideTestCard(a, b) => format!("{a}, {b}"),
+            Self::OwnPathUnclaimed(name, ids) | Self::OwnIdOnlyCases(name, ids) => {
+                format!("{name}: {}", ids.join(", "))
+            }
+            Self::SharedTestCard(glob, other, its) => format!("{glob}, {other}: {its}"),
+            Self::OwnsOverlap(a, b, of_a, of_b) => format!("{a}: {of_a}, {b}: {of_b}"),
+            Self::Cycle(slugs) => slugs.join(" -> "),
+            Self::EndToEndDuplicate(cards) => cards.join(", "),
+            _ => return None,
+        })
+    }
+}
+
 /// One refusal. `slug` names the card (`#n` when it has no valid slug), `None` the file.
 #[derive(Clone, Debug, PartialEq)]
 pub struct IntakeError {

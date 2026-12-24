@@ -38,6 +38,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use orch_contract::ids::{Kind, parse_canonical_id, parse_id};
+use orch_contract::text::strip_terminal_controls;
 use orch_contract::{
     ActionParams, ActionRequest, ActionResponse, ActionResult, ActionStatus, AnswerChoice,
     ApprovalMode, AttachmentIn, Blueprint, BlueprintRef, Briefing, CliDetect, ConfirmState,
@@ -70,9 +71,9 @@ use crate::manager::landing::{
     LandingError, first_commit_count, preview_commit_count as preview_landing_commit_count,
 };
 use crate::manager::undo::{
-    RevertCheckScope, UndoError, UndoGoalOutcome, UndoGoalPlan, UndoLastOutcome, UndoLastPlan,
-    load_configured_undo_checks, plan_undo_goal, plan_undo_last_merge, prepare_undo_goal,
-    prepare_undo_last_merge,
+    LandingBlockReason, RevertCheckScope, UndoError, UndoGoalOutcome, UndoGoalPlan,
+    UndoLastOutcome, UndoLastPlan, load_configured_undo_checks, plan_undo_goal,
+    plan_undo_last_merge, prepare_undo_goal, prepare_undo_last_merge,
 };
 use crate::phase0::blueprint::{
     BlueprintError, ConfirmBlueprintOutcome, UpdateBlueprintOutcome, confirm_blueprint,
@@ -413,9 +414,9 @@ struct Control {
     planned: Mutex<Option<KeptPlan>>,
 }
 
-/// The folder's plan, `None` when it cannot be read, kept with the database's counters and
-/// the folder's [`Folder`] it was read from.
-type KeptPlan = Kept<(Written, Folder), Option<ApplyPlan>>;
+/// The folder's plan, `None` when it cannot be read, or what refuses its files, kept with the
+/// database's counters and the folder's [`Folder`] it was read from.
+type KeptPlan = Kept<(Written, Folder), Result<Option<ApplyPlan>, Vec<Violation>>>;
 
 impl Control {
     /// `f` of the last applied bundle, `None` before any or when it cannot be read. It is
@@ -439,7 +440,7 @@ impl Control {
     /// before any the language of the default `auto`, the plan the folder holds now, and the
     /// matching `SettingsView`, and the applied routes. Changes not applied yet show only in the plan. A plan shown
     /// already keeps the time it was first shown; one that cannot be read, or changes nothing,
-    /// is no row.
+    /// is no row. Files that are refused after a bundle was applied are the row that says why.
     ///
     /// What the database and the folder held when they were last read is used again while
     /// `written` and [`Folder::of`] say neither moved.
@@ -452,7 +453,7 @@ impl Control {
     ) -> (EngineFacts, SettingsView) {
         // Looked at before it is read, so that a change made meanwhile shows next time.
         let folder = Folder::of(&self.dir);
-        let (live, mut read) = self.with_applied(conn, written, |config| {
+        let (live, mut read, applied) = self.with_applied(conn, written, |config| {
             let live = LiveSettings::from_config(config);
             let read = match config {
                 Some(c) => {
@@ -466,17 +467,26 @@ impl Control {
                     ..facts.clone().with_language(self.lang.as_deref())
                 },
             };
-            (live, read)
+            (live, read, config.is_some())
         });
         let mut planned = lock(&self.planned);
         let plan = Kept::reuse(&mut planned, written.cloned().zip(folder), || {
             #[cfg(test)]
             tests::PLANS.with(|n| n.set(n.get() + 1));
-            crate::manager::apply::plan(conn, &self.dir).ok()
+            match crate::manager::apply::plan(conn, &self.dir) {
+                Ok(plan) => Ok(Some(plan)),
+                Err(ApplyFailure::Refused(problems)) if applied => {
+                    Err(crate::manager::apply::refusals(&problems))
+                }
+                Err(_) => Ok(None),
+            }
         });
         let mut shown = lock(&self.shown);
         read.pending_apply = shown.take();
-        read.note_plan(plan.as_ref(), now);
+        match plan {
+            Ok(plan) => read.note_plan(plan.as_ref(), now),
+            Err(refused) => read.note_refusal(refused, now),
+        }
         // Files that wait to be applied bring the routes: confirming them comes first, not a
         // login.
         read.no_route &= read.pending_apply.is_none();
@@ -1553,9 +1563,7 @@ impl Board {
                 |conn, goal| drive::revise_plan(conn, goal, text, now),
             )),
             ActionParams::LaunchReplaceCards { cards_json, .. } => {
-                Some(self.resolve_abs_state_root(conn).and_then(|root| {
-                    launch_replace_cards_action(conn, req, &root, cards_json, now)
-                }))
+                Some(self.launch_replace_cards_action(conn, req, cards_json, now))
             }
             ActionParams::PrepareRetry {} => Some(prepare_retry_action(conn, req, now)),
             ActionParams::PrepareBackToBlueprint {} => {
@@ -1581,6 +1589,32 @@ impl Board {
                 Some(phase0_launch_action(conn, req, LaunchMode::SeedOnly, now))
             }
             _ => None,
+        }
+    }
+
+    fn launch_replace_cards_action(
+        &self,
+        conn: &mut Connection,
+        req: &ActionRequest,
+        cards_json: &str,
+        now: f64,
+    ) -> Result<ActionResponse, ()> {
+        let goal_id = match resolve_phase0_goal(conn, req, &["planning", "launching"], false)? {
+            Ok(gid) => gid,
+            Err(resp) => return Ok(resp),
+        };
+        let Some(goal) = orch_store::read::get_goal(conn, &goal_id).map_err(drop)? else {
+            return Ok(not_found_response(req));
+        };
+        let Some(repo) = orch_store::work::get_repo(conn, &goal.repo_id).map_err(drop)? else {
+            return Ok(not_found_response(req));
+        };
+        let git = canonical_of(&self.resolve_abs_state_root(conn)?, &repo)?;
+        match crate::manager::planning::replace_cards(conn, &git, &goal_id, cards_json, now) {
+            Ok(violations) if violations.is_empty() => Ok(done_with_goal_effect(req, goal_id)),
+            Ok(violations) => Ok(violations_response(req, violations)),
+            Err(crate::manager::engine::Error::Invalid(_)) => Ok(bad_request_response(req)),
+            Err(_) => Err(()),
         }
     }
 
@@ -2072,7 +2106,7 @@ impl Board {
             return Ok(Some(refused(req)));
         };
         if self.undo_checks(conn, &repo_id)?.is_none() {
-            return Ok(Some(refused(req)));
+            return Ok(Some(no_undo_checks(req)));
         }
         self.checks_refusal(conn, req, Some(&repo_id))
     }
@@ -2108,7 +2142,7 @@ impl Board {
             return Ok((refusal, Vec::new()));
         }
         let Some(checks) = self.undo_checks(conn, &goal.repo_id)? else {
-            return Ok((refused(req), Vec::new()));
+            return Ok((no_undo_checks(req), Vec::new()));
         };
         let canonical = PathBuf::from(&repo.canonical_path);
         let source = PathBuf::from(&repo.source_path);
@@ -2129,16 +2163,17 @@ impl Board {
                 };
                 self.accept_undo(req, job, checks)
             }
-            Ok(Err(UndoLastOutcome::Conflict { merge_id, .. })) => Ok((
-                conflict_response(req),
+            Ok(Err(UndoLastOutcome::Conflict { merge_id, card_id })) => Ok((
+                undo_conflict(req, card_id),
                 vec![UxEventBody::Undo {
                     goal_id,
                     merge_id,
                     state: "conflict".to_owned(),
                 }],
             )),
-            Ok(Err(UndoLastOutcome::LandingBlocked { .. })) => {
-                Ok((conflict_response(req), Vec::new()))
+            Ok(Err(UndoLastOutcome::LandingBlocked { branch, reason })) => {
+                let why = blocked(&branch, reason);
+                Ok((refused_for(req, ErrorCode::Conflict, why), Vec::new()))
             }
             Ok(Err(_)) => Ok((crate::control::stale(req.request_id.clone()), Vec::new())),
             Err(error) => undo_error(req, &error),
@@ -2161,7 +2196,7 @@ impl Board {
             return Ok((not_found_response(req), Vec::new()));
         };
         let Some(checks) = self.undo_checks(conn, &goal.repo_id)? else {
-            return Ok((refused(req), Vec::new()));
+            return Ok((no_undo_checks(req), Vec::new()));
         };
         let canonical = PathBuf::from(&repo.canonical_path);
         let source = PathBuf::from(&repo.source_path);
@@ -2177,7 +2212,15 @@ impl Board {
             Ok(Err(UndoGoalOutcome::Stale)) => {
                 Ok((crate::control::stale(req.request_id.clone()), Vec::new()))
             }
-            Ok(Err(_)) => Ok((conflict_response(req), Vec::new())),
+            Ok(Err(UndoGoalOutcome::LandingBlocked { branch, reason })) => {
+                let why = blocked(&branch, reason);
+                Ok((refused_for(req, ErrorCode::Conflict, why), Vec::new()))
+            }
+            Ok(Err(UndoGoalOutcome::Conflict {
+                card_id: Some(card_id),
+                ..
+            })) => Ok((undo_conflict(req, card_id), Vec::new())),
+            Ok(Err(_)) => Ok((undo_in_progress(req), Vec::new())),
             Err(error) => undo_error(req, &error),
         }
     }
@@ -2294,6 +2337,11 @@ impl Board {
                     return Ok(Some(bad_request_response(req)));
                 }
             }
+            ActionParams::HoldWorkspaceDone {
+                note: Some(note), ..
+            } if note.chars().count() > ActionParams::WORKSPACE_NOTE_MAX_CHARS => {
+                return Ok(Some(bad_request_response(req)));
+            }
             ActionParams::HoldWorkspaceDone { .. }
                 if orch_store::read::kv_get(conn, &workspace_kv_key(card_id))
                     .map_err(drop)?
@@ -2315,8 +2363,8 @@ impl Board {
         if !is_hold_action(&req.params) {
             return None;
         }
-        if let ActionParams::HoldWorkspaceDone { card_id } = &req.params {
-            return Some(self.workspace_done_action(conn, req, card_id, now));
+        if let ActionParams::HoldWorkspaceDone { card_id, note } = &req.params {
+            return Some(self.workspace_done_action(conn, req, card_id, note.as_deref(), now));
         }
         Some(
             self.execute_hold_action(conn, req, now)
@@ -2359,13 +2407,15 @@ impl Board {
         conn: &mut Connection,
         req: &ActionRequest,
         card_id: &str,
+        note: Option<&str>,
         now: f64,
     ) -> Result<(ActionResponse, Vec<UxEventBody>), ()> {
         if let Some(rejection) = self.hold_preflight_rejection(conn, req)? {
             return Ok((rejection, Vec::new()));
         }
-        match self.finish_human_workspace(conn, req, card_id, now)? {
+        match self.finish_human_workspace(conn, req, card_id, note, now)? {
             Finish::Now(outcome) => Ok((hold_answer(req, outcome)?, Vec::new())),
+            Finish::Refused(why) => Ok((refused_for(req, ErrorCode::Conflict, why), Vec::new())),
             Finish::Accepted(answer) => Ok(*answer),
         }
     }
@@ -2499,6 +2549,14 @@ impl Board {
             .filter(|t| !t.trim().is_empty());
         let record = orch_store::read::kv_get(conn, &workspace_kv_key(card_id)).map_err(drop)?;
         let recorded = |name: &str| record.as_ref()?.get(name)?.as_str();
+        // What the person was told when the folder was made.
+        let put_back: Vec<String> = record
+            .as_ref()
+            .and_then(|r| r.get("put_back")?.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|path| path.as_str().map(str::to_owned))
+            .collect();
         // An attempt by hand was made in the folder of the record. What a person changed still
         // counts from the worker's tree that folder was first filled with.
         let by_hand = last.as_ref().is_some_and(|a| a.offering_id == "human");
@@ -2511,6 +2569,8 @@ impl Board {
             } else {
                 last.as_ref().map(|a| a.id.as_str())
             },
+            put_back: &put_back,
+            moved_to: recorded("moved_to"),
         };
 
         let human_root = abs_root.join("human");
@@ -2550,18 +2610,12 @@ impl Board {
             return Ok(Ok(HoldActionOutcome::WorkspaceOpened {
                 card_id: card_id.to_owned(),
                 workspace_path: ws_str.to_owned(),
+                moved_to: source.moved_to.map(str::to_owned),
+                put_back,
             }));
         }
-        // What the person wrote in a folder of an older attempt stays beside the new one.
-        if folder.is_some() {
-            let aside = (1u32..)
-                .map(|n| human_root.join(format!("{card_id}.{n}")))
-                .find(|path| fs::symlink_metadata(path).is_err())
-                .ok_or(())?;
-            fs::rename(&ws_dir, aside).map_err(drop)?;
-        }
         // An editor may run a file such as `.vscode/tasks.json` as soon as the folder opens.
-        let cleaned = match submitted {
+        let (cleaned, put_back) = match submitted {
             Some(tree) => {
                 let rules = hand_over_rules(conn, &card)?;
                 crate::manager::checker::put_back_protected(
@@ -2574,23 +2628,43 @@ impl Board {
                 )
                 .map_err(drop)?
             }
-            None => start_tree.clone(),
+            None => (start_tree.clone(), Vec::new()),
         };
         source.source_tree = source.source_tree.or(Some(&cleaned));
+        let put_back: Vec<_> = put_back
+            .iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect();
+        source.put_back = &put_back;
+        // What the person wrote in a folder of an older attempt stays beside the new one.
+        let mut aside = None;
+        if folder.is_some() {
+            let free = (1u32..)
+                .map(|n| human_root.join(format!("{card_id}.{n}")))
+                .find(|path| fs::symlink_metadata(path).is_err())
+                .ok_or(())?;
+            fs::rename(&ws_dir, &free).map_err(drop)?;
+            aside = Some(free);
+        }
+        let moved_to = aside.as_ref().map(|path| path.to_string_lossy());
+        source.moved_to = moved_to.as_deref();
         let made = canonical
             .materialize(&cleaned, &ws_dir, &format!("human-{card_id}"), None)
             .map_err(drop)
             .and_then(|_| {
                 fs::set_permissions(&ws_dir, fs::Permissions::from_mode(0o700)).map_err(drop)
             });
-        if made.is_err() {
-            // Half a folder is nobody's work.
+        let opened =
+            made.map(|()| record_workspace_opened_with_tree(conn, card_id, ws_str, &source, now));
+        if !matches!(opened, Ok(Ok(HoldActionOutcome::WorkspaceOpened { .. }))) {
+            // Half a folder is nobody's work, and the person's own goes back to its place: they
+            // were not told of another.
             let _ = fs::remove_dir_all(&ws_dir);
-            return Err(());
+            if let Some(aside) = &aside {
+                let _ = fs::rename(aside, &ws_dir);
+            }
         }
-        Ok(record_workspace_opened_with_tree(
-            conn, card_id, ws_str, &source, now,
-        ))
+        opened
     }
 
     fn finish_human_workspace(
@@ -2598,6 +2672,7 @@ impl Board {
         conn: &mut Connection,
         req: &ActionRequest,
         card_id: &str,
+        note: Option<&str>,
         now: f64,
     ) -> Result<Finish, ()> {
         let Some(card) = orch_store::read::get_card(conn, card_id).map_err(drop)? else {
@@ -2660,8 +2735,11 @@ impl Board {
             None,
         )
         .map_err(drop)?;
-        let mut failures: Vec<String> =
-            inspection.failures.into_iter().map(str::to_owned).collect();
+        let mut failures: Vec<String> = inspection
+            .failures
+            .iter()
+            .map(|&code| code.to_owned())
+            .collect();
         if !inspection.complete {
             failures.push("incomplete_inspection".to_owned());
         }
@@ -2675,6 +2753,7 @@ impl Board {
                 card_id: card_id.to_owned(),
                 tree: result_tree,
                 change,
+                note: note.map(str::to_owned),
                 opened: opened.clone().unwrap_or_default(),
             };
             let of = (card.goal_id, card.repo_id);
@@ -2682,14 +2761,21 @@ impl Board {
                 .accept_workspace(req, job, of, canonical, checks)
                 .map(|answer| Finish::Accepted(Box::new(answer)));
         }
-        Ok(Finish::Now(complete_workspace_fix_with_tree(
+        let outcome = complete_workspace_fix_with_tree(
             conn,
             card_id,
             &result_tree,
             &change,
+            note,
             &failures,
             now,
-        )))
+        );
+        Ok(match outcome {
+            Ok(HoldActionOutcome::CheckFailed { failures, .. }) => {
+                Finish::Refused(broken_rule(&failures, &inspection.paths))
+            }
+            outcome => Finish::Now(outcome),
+        })
     }
 
     fn confirm_skills_action(
@@ -3198,7 +3284,7 @@ fn hold_card_id(params: &ActionParams) -> Option<&str> {
         | ActionParams::HoldAcceptReplan { card_id }
         | ActionParams::HoldSkipCard { card_id }
         | ActionParams::HoldOpenWorkspace { card_id }
-        | ActionParams::HoldWorkspaceDone { card_id } => Some(card_id.as_str()),
+        | ActionParams::HoldWorkspaceDone { card_id, .. } => Some(card_id.as_str()),
         _ => None,
     }
 }
@@ -3330,7 +3416,7 @@ fn undo_preflight_rejection(
             match plan_undo_goal(conn, goal_id) {
                 Ok(UndoGoalPlan::Ready(_)) => Ok(None),
                 Ok(UndoGoalPlan::Stale) => Ok(Some(crate::control::stale(req.request_id.clone()))),
-                Ok(UndoGoalPlan::Conflict) => Ok(Some(conflict_response(req))),
+                Ok(UndoGoalPlan::Conflict) => Ok(Some(undo_in_progress(req))),
                 Err(UndoError::Invalid(_)) => Ok(Some(bad_request_response(req))),
                 Err(_) => Err(()),
             }
@@ -3386,8 +3472,16 @@ fn parse_plan_args(args: &Map<String, Value>) -> Result<&str, WireError> {
 enum Finish {
     /// Decided without running the repository's checks.
     Now(Result<HoldActionOutcome, HoldActionError>),
+    /// It breaks a rule, and this says which.
+    Refused(MessageRef),
     /// Its checks run aside.
     Accepted(Box<(ActionResponse, Vec<UxEventBody>)>),
+}
+
+/// orch's own copy of `repo`, read with the git settings of the state root.
+fn canonical_of(abs_root: &Path, repo: &orch_store::work::RepoRow) -> Result<Canonical, ()> {
+    let git = Git::new(&abs_root.join("gitconfig"), GitOptions::default()).map_err(drop)?;
+    Ok(Canonical::new(git, Path::new(&repo.canonical_path)))
 }
 
 /// The answer to a hold action that is decided at once.
@@ -3411,6 +3505,8 @@ fn hold_answer(
         Ok(HoldActionOutcome::WorkspaceOpened {
             card_id,
             workspace_path,
+            put_back,
+            moved_to,
         }) => Ok(ActionResponse {
             request_id: req.request_id.clone(),
             status: ActionStatus::Done,
@@ -3423,18 +3519,61 @@ fn hold_answer(
             }],
             result: Some(ActionResult::WorkspacePath {
                 path: workspace_path,
+                put_back_left_out: put_back
+                    .len()
+                    .checked_sub(ActionResult::PUT_BACK_MAX)
+                    .and_then(|more| i64::try_from(more).ok())
+                    .filter(|&more| more > 0),
+                put_back: (!put_back.is_empty()).then(|| {
+                    put_back
+                        .iter()
+                        .take(ActionResult::PUT_BACK_MAX)
+                        .map(|path| strip_terminal_controls(path).into_owned())
+                        .collect()
+                }),
+                moved_to,
             }),
         }),
-        // No contract message key says "nothing changed" yet; until one exists both
-        // refusals reach the screen as a plain conflict.
-        Ok(HoldActionOutcome::CheckFailed { .. } | HoldActionOutcome::NoChanges { .. }) => {
-            Ok(conflict_response(req))
-        }
+        Ok(HoldActionOutcome::CheckFailed { .. }) => Ok(conflict_response(req)),
+        Ok(HoldActionOutcome::NoChanges { .. }) => Ok(refused_for(
+            req,
+            ErrorCode::Conflict,
+            message(MessageKey::HoldWorkspaceNoChanges),
+        )),
         Ok(HoldActionOutcome::Stale) => Ok(crate::control::stale(req.request_id.clone())),
         Ok(HoldActionOutcome::NotFound) => Ok(not_found_response(req)),
         Err(HoldActionError::Invalid(_)) => Ok(bad_request_response(req)),
         Err(HoldActionError::Store(_) | HoldActionError::Emit(_)) => Err(()),
     }
+}
+
+/// The first rule a fix breaks, of all its `failures`, with the first files when it is a rule
+/// about `paths`.
+fn broken_rule(failures: &[String], paths: &[(&'static str, String)]) -> MessageRef {
+    const NAMED: usize = 3;
+    let code = failures.first().map_or("", String::as_str);
+    let mut files = paths.iter().filter(|(of, _)| *of == code);
+    let named: Vec<_> = files
+        .by_ref()
+        .take(NAMED)
+        .map(|(_, path)| strip_terminal_controls(path))
+        .collect();
+    let code = Scalar::Str(code.to_owned());
+    if named.is_empty() {
+        let mut why = message(MessageKey::PrepareDetailCheckFailed);
+        why.args.insert("check_id".to_owned(), code);
+        return why;
+    }
+    let names = named.join(", ");
+    let max = Violation::REASON_MAX_CHARS;
+    let short: String = names.chars().take(max).collect();
+    let cut = short.len() < names.len();
+    let mut told = DisplayText::new(short, TextOrigin::Human);
+    told.truncated = cut || files.next().is_some();
+    let mut why = message(MessageKey::HoldWorkspaceBrokenRule);
+    why.args.insert("code".to_owned(), code);
+    why.text_args.insert("paths".to_owned(), told);
+    why
 }
 
 /// The answer to an undo whose reverted tree could not be made.
@@ -3444,7 +3583,15 @@ fn undo_error(
 ) -> Result<(ActionResponse, Vec<UxEventBody>), ()> {
     match error {
         UndoError::Invalid(_) => Ok((bad_request_response(req), Vec::new())),
-        UndoError::GitFailed(_) => Ok((conflict_response(req), Vec::new())),
+        UndoError::GitFailed(_) => Ok((
+            // All of it happens in orch's own copy, not in the repository of the person.
+            refused_for(
+                req,
+                ErrorCode::Conflict,
+                message(MessageKey::PrepareDetailGitError),
+            ),
+            Vec::new(),
+        )),
         UndoError::Store(_) | UndoError::Io(_) => Err(()),
     }
 }
@@ -3471,6 +3618,69 @@ fn conflict_response(req: &ActionRequest) -> ActionResponse {
         ErrorCode::Conflict.as_str(),
         MessageKey::ErrorConflict,
     )
+}
+
+/// `req` is refused for a reason the person can act on.
+fn refused_for(req: &ActionRequest, code: ErrorCode, why: MessageRef) -> ActionResponse {
+    let mut answer = crate::control::rejected(req.request_id.clone(), code.as_str(), why.key);
+    if let Some(error) = &mut answer.error {
+        error.message = why;
+    }
+    answer
+}
+
+/// No check could tell whether what the undo leaves works.
+fn no_undo_checks(req: &ActionRequest) -> ActionResponse {
+    refused_for(
+        req,
+        ErrorCode::Refused,
+        message(MessageKey::UndoRefusedNoChecks),
+    )
+}
+
+/// A revert of the goal is on its way.
+fn undo_in_progress(req: &ActionRequest) -> ActionResponse {
+    refused_for(
+        req,
+        ErrorCode::Conflict,
+        message(MessageKey::UndoRefusedInProgress),
+    )
+}
+
+/// The merge of `card_id` cannot be taken out of what was merged since.
+fn undo_conflict(req: &ActionRequest, card_id: String) -> ActionResponse {
+    let mut why = message(MessageKey::UndoRefusedConflict);
+    why.args.insert("card_id".to_owned(), Scalar::Str(card_id));
+    refused_for(req, ErrorCode::Conflict, why)
+}
+
+/// Why the `branch` of the person's repository that the goal landed on cannot take the undo.
+fn blocked(branch: &str, reason: LandingBlockReason) -> MessageRef {
+    use LandingBlockReason as R;
+    match reason {
+        R::BranchCheckedOut => about_branch(MessageKey::UndoRefusedBranchCheckedOut, branch),
+        R::DirtyWorktree => about_branch(MessageKey::UndoRefusedUnsavedChanges, branch),
+        R::BranchMissing => about_branch(MessageKey::UndoRefusedBranchMissing, branch),
+        R::BranchDiverged | R::NotFastForward => {
+            about_branch(MessageKey::UndoRefusedBranchMoved, branch)
+        }
+        R::EarlierUndoWaits => message(MessageKey::UndoRefusedInProgress),
+        R::OtherWorkNotLanded => about_branch(MessageKey::UndoRefusedOtherWork, branch),
+        R::SourceRepoMissing | R::InvalidRepository | R::SymbolicRef => {
+            message(MessageKey::UndoRefusedRepository)
+        }
+        R::GitFailed => message(MessageKey::PrepareDetailGitError),
+    }
+}
+
+/// `key` about a `branch` of the person's repository.
+fn about_branch(key: MessageKey, branch: &str) -> MessageRef {
+    let mut line = message(key);
+    line.text_args.insert(
+        "branch".to_owned(),
+        DisplayText::new(branch, TextOrigin::Human),
+    );
+    line
 }
 
 /// What the modal of an action other than `landing_apply` and the settings says it does
@@ -4102,36 +4312,6 @@ fn failed_proof_action(
         status: ActionStatus::Accepted,
         ..crate::control::done(req.request_id.clone())
     })
-}
-
-fn canonical_of(abs_root: &Path, repo: &orch_store::work::RepoRow) -> Result<Canonical, ()> {
-    let git = Git::new(&abs_root.join("gitconfig"), GitOptions::default()).map_err(drop)?;
-    Ok(Canonical::new(git, Path::new(&repo.canonical_path)))
-}
-
-fn launch_replace_cards_action(
-    conn: &mut Connection,
-    req: &ActionRequest,
-    abs_root: &Path,
-    cards_json: &str,
-    now: f64,
-) -> Result<ActionResponse, ()> {
-    let goal_id = match resolve_phase0_goal(conn, req, &["planning", "launching"], false)? {
-        Ok(gid) => gid,
-        Err(resp) => return Ok(resp),
-    };
-    let goal = orch_store::read::get_goal(conn, &goal_id).map_err(drop)?;
-    let repo = goal.map(|g| orch_store::work::get_repo(conn, &g.repo_id));
-    let Some(repo) = repo.transpose().map_err(drop)?.flatten() else {
-        return Ok(not_found_response(req));
-    };
-    let canonical = canonical_of(abs_root, &repo)?;
-    match crate::manager::planning::replace_cards(conn, &canonical, &goal_id, cards_json, now) {
-        Ok(violations) if violations.is_empty() => Ok(done_with_goal_effect(req, goal_id)),
-        Ok(violations) => Ok(violations_response(req, violations)),
-        Err(crate::manager::engine::Error::Invalid(_)) => Ok(bad_request_response(req)),
-        Err(_) => Err(()),
-    }
 }
 
 /// A key of screen 1 that saves the design on it as its next version.
@@ -5846,6 +6026,44 @@ mod tests {
         }
 
         #[test]
+        fn files_that_are_refused_after_an_apply_say_where_to_mend_them() {
+            let dir = folder(HOSTS, ROUTES);
+            let board = Board::reading(dir.path().to_owned(), None);
+            let mut conn = db();
+            let facts = EngineFacts::new("run-1", NOW);
+            let hash = plan(&conn, dir.path()).unwrap().hash;
+            crate::manager::apply::apply(&mut conn, dir.path(), &hash, NOW).unwrap();
+            let row = |conn: &Connection, at: f64| {
+                board.publish(conn, &facts, at).unwrap();
+                let todo = board.shown().expect("a feed").todo;
+                let mut rows = todo.decide_now.into_iter().chain(todo.fyi);
+                rows.find(|i| i.kind == TodoKind::ControlApply)
+            };
+            assert_eq!(row(&conn, NOW + 1.0), None);
+
+            let policy = dir.path().join("policy.toml");
+            fs::write(&policy, "[quota]\nhuman_reserve_pct = 'my secret'\n").unwrap();
+            let refused = row(&conn, NOW + 2.0).expect("a row");
+            assert_eq!(refused.title.key, MessageKey::TodoControlApplyRefusedTitle);
+            assert_eq!(refused.title.args["problems"], Scalar::Int(1));
+            assert!(refused.actions.is_empty() && refused.control_apply.is_none());
+            let [problem] = &refused.violations.as_ref().expect("the problems")[..] else {
+                panic!("{refused:?}");
+            };
+            assert_eq!(problem.field_path, "quota.human_reserve_pct");
+            assert_eq!(problem.message.key, MessageKey::ViolationControlFile);
+            assert_eq!(problem.message.text_args["file"].text(), "policy.toml");
+            assert!(!format!("{refused:?}").contains("my secret"));
+
+            // Mended, the same row offers the plan.
+            fs::write(&policy, "[quota]\nhuman_reserve_pct = 30\n").unwrap();
+            let mended = row(&conn, NOW + 3.0).expect("a row");
+            assert_eq!(mended.item_id, refused.item_id);
+            assert!(mended.control_apply.is_some() && mended.violations.is_none());
+            assert_eq!(mended.created_at, refused.created_at);
+        }
+
+        #[test]
         fn the_screens_show_the_settings_applied_last_not_those_still_in_the_folder() {
             use orch_contract::Locale;
             let dir = folder(HOSTS, ROUTES);
@@ -7296,6 +7514,22 @@ mod tests {
     }
 
     #[test]
+    fn one_card_without_a_goal_is_refused_until_the_engine_starts_it() {
+        let mut conn = Fixture::new().conn();
+        let req = request(
+            ActionKind::CardStart,
+            ActionParams::CardStart {
+                card_json: "{}".into(),
+                folder_choice: "current".into(),
+                approval_mode: None,
+            },
+        );
+        let response = answer(&mut conn, &Board::new(), &req, 0, 2_000.0).unwrap();
+        assert_eq!(response.error.expect("an error").code, "refused");
+        assert!(response.challenge.is_none());
+    }
+
+    #[test]
     fn a_parameter_the_engine_does_not_obey_yet_refuses_the_action() {
         // To leave `base_hash` out would replace cards the person has not seen.
         for (base_hash, refused) in [(None, false), (Some("sha".to_owned()), true)] {
@@ -7957,6 +8191,7 @@ mod tests {
                 models: Vec::new(),
                 check_counts: None,
                 change_size: None,
+                pairs: None,
             },
             outputs: Vec::new(),
             landing: None,

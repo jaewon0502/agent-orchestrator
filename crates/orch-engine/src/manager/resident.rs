@@ -1295,13 +1295,12 @@ impl<'a, P: Pool> Resident<'a, P> {
             } else {
                 self.undo_landing_retry_after = Some(now + UNDO_LANDING_RETRY_INTERVAL);
             }
+            if let Some(board) = self.board() {
+                board.landings_followed(&self.conn, &recovered.synced_landing_goals, now);
+            }
             changed |= !recovered.finalized_merge_ids.is_empty()
                 || !recovered.abandoned_merge_ids.is_empty()
                 || !recovered.synced_landing_goals.is_empty();
-            if let Some(humans) = &self.humans {
-                let board = humans.desk.board();
-                board.emit_events(recovered.landing_events, now);
-            }
         }
         if let Ok(wrote) = self.sync_lease() {
             changed |= wrote;

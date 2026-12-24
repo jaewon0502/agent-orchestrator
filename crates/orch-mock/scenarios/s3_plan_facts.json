@@ -1,5 +1,5 @@
 {
-  "about": "Screen 3 with what the engine knows of each card before it starts: the requirements it covers, how hard it is, the route and the model it will take and the personal skills it gets; screen 2 says why the target folder was not filled. The query card_spec gives the plan as the text a person edits, with its hash; launch_replace_cards sends it back with that hash as base_hash: an older hash is stale, the right one replaces the cards (DESIGN.md §25.3, §25.4, §27.7 PlanCard, §27.10 CardSpecView).",
+  "about": "Screen 3 with what the engine knows of each card before it starts: the requirements it covers, how hard it is, the route and the model it will take and the personal skills it gets; screen 2 says why the target folder was not filled. The query card_spec gives the plan as the text a person edits, with its hash; launch_replace_cards sends it back with that hash as base_hash: an older hash is stale, the right one replaces the cards (DESIGN.md §25.3, §25.4, §27.7 PlanCard, §27.10 CardSpecView). Before that the session says since when the plan is being made and how long it takes (`Phase0Session.running`). The plan tells what the intake did to a card without stopping it (`PlanCard.notes`): a size that was raised, a test file or a file outside the card that its instructions name, a card that joined the oldest line of work. It names one change that is hard to undo (`PlanPreview.one_way`), where the blueprint had none (an empty list: checked, nothing found), and the branch would be pushed to a public remote (`LandingPlan.remote_public`).",
   "snapshot": {
     "contract_version": "current",
     "run_id": "run-1",
@@ -262,8 +262,9 @@
                   "branch"
                 ],
                 "branch": "orch/G1",
-                "remote": null,
-                "auto_apply": false
+                "remote": "origin",
+                "auto_apply": false,
+                "remote_public": true
               },
               "limits": {
                 "preset": "reserve_20",
@@ -345,7 +346,8 @@
                 "truncated": false
               }
             }
-          ]
+          ],
+          "one_way": []
         },
         "prepare": {
           "steps": [
@@ -384,7 +386,20 @@
         },
         "plan": null,
         "countdown_deadline": null,
-        "failure": null
+        "failure": null,
+        "running": {
+          "started_at": 1765399960.0,
+          "eta": {
+            "stage": "plan",
+            "elapsed_s": 40,
+            "min_s": 60,
+            "max_s": 240,
+            "tier": "short",
+            "provisional": false,
+            "overrun_reason": null,
+            "from_history": true
+          }
+        }
       }
     ],
     "recovery": null,
@@ -571,8 +586,9 @@
                     "branch"
                   ],
                   "branch": "orch/G1",
-                  "remote": null,
-                  "auto_apply": false
+                  "remote": "origin",
+                  "auto_apply": false,
+                  "remote_public": true
                 },
                 "limits": {
                   "preset": "reserve_20",
@@ -654,7 +670,8 @@
                   "truncated": false
                 }
               }
-            ]
+            ],
+            "one_way": []
           },
           "prepare": {
             "steps": [
@@ -727,6 +744,25 @@
                 },
                 "skills": [
                   "cli-style"
+                ],
+                "notes": [
+                  {
+                    "key": "plan.note.size_raised",
+                    "args": {},
+                    "text_args": {}
+                  },
+                  {
+                    "key": "plan.note.joined_lineage",
+                    "args": {},
+                    "text_args": {
+                      "lineage": {
+                        "text": "마감일",
+                        "origin": "model",
+                        "tainted": true,
+                        "truncated": false
+                      }
+                    }
+                  }
                 ]
               },
               {
@@ -798,6 +834,32 @@
                 },
                 "skills": [
                   "cli-style"
+                ],
+                "notes": [
+                  {
+                    "key": "plan.note.names_test_file",
+                    "args": {},
+                    "text_args": {
+                      "path": {
+                        "text": "tests/test_sort.py",
+                        "origin": "model",
+                        "tainted": true,
+                        "truncated": false
+                      }
+                    }
+                  },
+                  {
+                    "key": "plan.note.names_outside_file",
+                    "args": {},
+                    "text_args": {
+                      "path": {
+                        "text": "README.md",
+                        "origin": "model",
+                        "tainted": true,
+                        "truncated": false
+                      }
+                    }
+                  }
                 ]
               },
               {
@@ -895,7 +957,41 @@
               "overrun_reason": null,
               "from_history": false
             },
-            "limit_safety": "ok"
+            "limit_safety": "ok",
+            "one_way": [
+              {
+                "kind": "data_format",
+                "paths": [
+                  "src/store.py"
+                ],
+                "why": {
+                  "key": "one_way.data_format.why",
+                  "args": {},
+                  "text_args": {
+                    "field_from": {
+                      "text": "due",
+                      "origin": "worker",
+                      "tainted": true,
+                      "truncated": false
+                    },
+                    "field_to": {
+                      "text": "due_date",
+                      "origin": "worker",
+                      "tainted": true,
+                      "truncated": false
+                    }
+                  }
+                },
+                "undo": {
+                  "key": "one_way.data_format.undo",
+                  "args": {
+                    "cards": 1
+                  },
+                  "text_args": {}
+                },
+                "judge_note": null
+              }
+            ]
           },
           "countdown_deadline": null,
           "failure": null
@@ -1116,8 +1212,9 @@
                       "branch"
                     ],
                     "branch": "orch/G1",
-                    "remote": null,
-                    "auto_apply": false
+                    "remote": "origin",
+                    "auto_apply": false,
+                    "remote_public": true
                   },
                   "limits": {
                     "preset": "reserve_20",
@@ -1199,7 +1296,8 @@
                     "truncated": false
                   }
                 }
-              ]
+              ],
+              "one_way": []
             },
             "prepare": {
               "steps": [
@@ -1272,6 +1370,25 @@
                   },
                   "skills": [
                     "cli-style"
+                  ],
+                  "notes": [
+                    {
+                      "key": "plan.note.size_raised",
+                      "args": {},
+                      "text_args": {}
+                    },
+                    {
+                      "key": "plan.note.joined_lineage",
+                      "args": {},
+                      "text_args": {
+                        "lineage": {
+                          "text": "마감일",
+                          "origin": "model",
+                          "tainted": true,
+                          "truncated": false
+                        }
+                      }
+                    }
                   ]
                 },
                 {
@@ -1343,6 +1460,32 @@
                   },
                   "skills": [
                     "cli-style"
+                  ],
+                  "notes": [
+                    {
+                      "key": "plan.note.names_test_file",
+                      "args": {},
+                      "text_args": {
+                        "path": {
+                          "text": "tests/test_sort.py",
+                          "origin": "model",
+                          "tainted": true,
+                          "truncated": false
+                        }
+                      }
+                    },
+                    {
+                      "key": "plan.note.names_outside_file",
+                      "args": {},
+                      "text_args": {
+                        "path": {
+                          "text": "README.md",
+                          "origin": "model",
+                          "tainted": true,
+                          "truncated": false
+                        }
+                      }
+                    }
                   ]
                 },
                 {
@@ -1440,7 +1583,41 @@
                 "overrun_reason": null,
                 "from_history": false
               },
-              "limit_safety": "ok"
+              "limit_safety": "ok",
+              "one_way": [
+                {
+                  "kind": "data_format",
+                  "paths": [
+                    "src/store.py"
+                  ],
+                  "why": {
+                    "key": "one_way.data_format.why",
+                    "args": {},
+                    "text_args": {
+                      "field_from": {
+                        "text": "due",
+                        "origin": "worker",
+                        "tainted": true,
+                        "truncated": false
+                      },
+                      "field_to": {
+                        "text": "due_date",
+                        "origin": "worker",
+                        "tainted": true,
+                        "truncated": false
+                      }
+                    }
+                  },
+                  "undo": {
+                    "key": "one_way.data_format.undo",
+                    "args": {
+                      "cards": 1
+                    },
+                    "text_args": {}
+                  },
+                  "judge_note": null
+                }
+              ]
             },
             "countdown_deadline": null,
             "failure": null

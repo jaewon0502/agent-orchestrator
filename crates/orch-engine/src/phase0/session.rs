@@ -27,7 +27,7 @@ use serde_json::Value;
 
 use crate::clean::strip_controls;
 use crate::hex;
-use crate::intake::{self, IntakeInput, LineageInfo};
+use crate::intake::{self, IntakeInput, IntakeResult, LineageInfo};
 use crate::model::{CardSpec, Effect};
 use crate::redact::redact;
 
@@ -579,6 +579,7 @@ pub fn start_session(
         failure: None,
         playbook_guess: None,
         waiting: None,
+        running: None,
     };
     Ok((session, selection))
 }
@@ -1371,8 +1372,8 @@ fn run_intake(
     Ok(intake::intake(specs, &input, issue))
 }
 
-/// What intake would say of `specs` if the goal launched now. Nothing is stored and no id
-/// is issued.
+/// What intake would say of `specs` if the goal launched now. Nothing is stored and no id is
+/// issued: those of the accepted cards name nothing.
 ///
 /// # Errors
 /// Returns [`SessionError`] on a missing goal or SQLite error.
@@ -1382,7 +1383,7 @@ pub(crate) fn try_intake(
     specs: &[CardSpec],
     base_paths: Option<&[String]>,
     now: f64,
-) -> Result<intake::IntakeResult, SessionError> {
+) -> Result<IntakeResult, SessionError> {
     let mut goal = read::get_goal(conn, goal_id)?.ok_or(SessionError::NotFound)?;
     // Repair cards open a finished goal again ([`add_cards`]).
     if goal.state == "done"
@@ -1571,6 +1572,7 @@ fn assemble_session(
         failure,
         playbook_guess: None,
         waiting: None,
+        running: None,
     })
 }
 
@@ -2053,6 +2055,7 @@ mod tests {
                     route: None,
                     model: None,
                     skills: None,
+                    notes: None,
                 },
                 PlanCard {
                     card_id: None,
@@ -2069,6 +2072,7 @@ mod tests {
                     route: None,
                     model: None,
                     skills: None,
+                    notes: None,
                 },
             ],
             review_rounds: 1,
@@ -2076,6 +2080,7 @@ mod tests {
             m1_eta: sample_eta("m1"),
             total_eta: sample_eta("total"),
             limit_safety: LimitSafety::MaySpillApi,
+            one_way: None,
         };
         // MaySpillApi automatically pauses countdown even when a deadline is passed.
         let launching = set_plan_preview(
@@ -2215,6 +2220,7 @@ mod tests {
                 route: None,
                 model: None,
                 skills: None,
+                notes: None,
             })
             .collect();
         let plan = PlanPreview {
@@ -2224,6 +2230,7 @@ mod tests {
             m1_eta: sample_eta("m1"),
             total_eta: sample_eta("total"),
             limit_safety: LimitSafety::Ok,
+            one_way: None,
         };
         (plan, specs)
     }
@@ -2359,12 +2366,14 @@ mod tests {
                 route: None,
                 model: None,
                 skills: None,
+                notes: None,
             }],
             review_rounds: 1,
             violations: Vec::new(),
             m1_eta: sample_eta("m1"),
             total_eta: sample_eta("total"),
             limit_safety: LimitSafety::MaySpillApi,
+            one_way: None,
         };
         orch_store::write(&mut conn, |tx| {
             insert_test_blueprint(
@@ -2452,6 +2461,7 @@ mod tests {
                     route: None,
                     model: None,
                     skills: None,
+                    notes: None,
                 },
                 PlanCard {
                     card_id: None,
@@ -2468,6 +2478,7 @@ mod tests {
                     route: None,
                     model: None,
                     skills: None,
+                    notes: None,
                 },
             ],
             review_rounds: 1,
@@ -2475,6 +2486,7 @@ mod tests {
             m1_eta: sample_eta("m1"),
             total_eta: sample_eta("total"),
             limit_safety: LimitSafety::MaySpillApi,
+            one_way: None,
         };
         set_plan_preview(
             &mut conn,
@@ -2522,6 +2534,7 @@ mod tests {
                     route: None,
                     model: None,
                     skills: None,
+                    notes: None,
                 },
                 PlanCard {
                     card_id: None,
@@ -2538,6 +2551,7 @@ mod tests {
                     route: None,
                     model: None,
                     skills: None,
+                    notes: None,
                 },
             ],
             review_rounds: 1,
@@ -2545,6 +2559,7 @@ mod tests {
             m1_eta: sample_eta("m1"),
             total_eta: sample_eta("total"),
             limit_safety: LimitSafety::MaySpillApi,
+            one_way: None,
         };
         set_plan_preview(
             &mut conn,
@@ -2616,6 +2631,7 @@ mod tests {
                     remote: None,
                     auto_apply: false,
                     available: vec![orch_contract::LandingTarget::Branch],
+                    remote_public: None,
                 },
                 limits: orch_contract::LimitPlan {
                     preset: orch_contract::LimitPreset::Reserve20,
@@ -2671,6 +2687,7 @@ mod tests {
                     route: None,
                     model: None,
                     skills: None,
+                    notes: None,
                 },
                 PlanCard {
                     card_id: None,
@@ -2687,6 +2704,7 @@ mod tests {
                     route: None,
                     model: None,
                     skills: None,
+                    notes: None,
                 },
             ],
             review_rounds: 1,
@@ -2694,6 +2712,7 @@ mod tests {
             m1_eta: sample_eta("m1"),
             total_eta: sample_eta("total"),
             limit_safety: LimitSafety::Ok,
+            one_way: None,
         };
         set_plan_preview(&mut conn, &started.goal_id, &plan, None, None, NOW + 2.0).unwrap();
         let launched =
@@ -2745,6 +2764,7 @@ mod tests {
                 remote: None,
                 auto_apply: false,
                 available: vec![orch_contract::LandingTarget::Branch],
+                remote_public: None,
             },
             limits: orch_contract::LimitPlan {
                 preset: orch_contract::LimitPreset::Reserve20,
@@ -2798,12 +2818,14 @@ mod tests {
                 route: None,
                 model: None,
                 skills: None,
+                notes: None,
             }],
             review_rounds: 1,
             violations: Vec::new(),
             m1_eta: sample_eta("m1"),
             total_eta: sample_eta("total"),
             limit_safety: LimitSafety::Ok,
+            one_way: None,
         }
     }
 
@@ -3127,6 +3149,7 @@ mod tests {
                     route: None,
                     model: None,
                     skills: None,
+                    notes: None,
                 },
                 PlanCard {
                     card_id: None,
@@ -3143,6 +3166,7 @@ mod tests {
                     route: None,
                     model: None,
                     skills: None,
+                    notes: None,
                 },
             ],
             review_rounds: 1,
@@ -3150,6 +3174,7 @@ mod tests {
             m1_eta: sample_eta("m1"),
             total_eta: sample_eta("total"),
             limit_safety: LimitSafety::Ok,
+            one_way: None,
         };
         set_plan_preview(&mut conn, &started.goal_id, &plan, None, None, NOW + 2.0).unwrap();
         let launched =

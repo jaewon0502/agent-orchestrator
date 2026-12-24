@@ -37,14 +37,13 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use orch_contract::ids::{Kind, parse_canonical_id};
-use orch_contract::{Check, CheckScope, CommandSpec, EnvVar, UxEventBody, VerificationSpec};
+use orch_contract::{Check, CheckScope, CommandSpec, EnvVar, VerificationSpec};
 use orch_store::v4::{self, NewLanding, NewRevertMerge};
 use orch_store::work::issue_id;
 use orch_store::write::{IdKind, kv_set};
 use orch_store::{Connection, StoreError, read};
 use serde::{Deserialize, Serialize};
 
-use super::finish::taken_back;
 use super::landing;
 use crate::criteria::{self, DoneCriterion};
 use crate::gitops::{CommitIdentity, TRANSPORT_ENV};
@@ -877,8 +876,6 @@ pub struct RecoveredReverts {
     /// Goal IDs whose canonical revert succeeded but whose previously landed source target could
     /// not yet be synced; their pending recovery intent stays recorded so recovery can retry.
     pub blocked_landing_sync_goals: Vec<(String, LandingBlockReason)>,
-    /// What the screens hear about the landings that were taken back only now.
-    pub landing_events: Vec<UxEventBody>,
 }
 
 /// Result of planning `undo_last_merge` before asking for confirmation.
@@ -1228,12 +1225,6 @@ pub fn recover_pending_reverts(
                         .is_some();
                     if !already_recorded {
                         intent.record_landing(tx, now)?;
-                        if !intent.last_merge_only
-                            && let Some(branch) = &intent.landing_branch
-                        {
-                            let back = taken_back(tx, &intent.goal_id, branch.clone(), now)?;
-                            recovered.landing_events.extend(back);
-                        }
                     }
                     recovered.synced_landing_goals.push(intent.goal_id.clone());
                     tx.execute("DELETE FROM kv WHERE key = ?1", [key])?;
@@ -2051,12 +2042,18 @@ fn source_still_allowed(source: &Path, guard: &FolderGuard) -> Result<(), Landin
     }
 }
 
-/// Whether a merge may update the work tree of the source at `source`: `false` when its config
+/// Whether a merge may update the work tree of the source at `source`. Not when its config
 /// defines any filter driver, or the drivers cannot be listed, as checking files out runs their
-/// smudge and process filters. Undo has no branch to fall back to, so it blocks as landing's
-/// fallback says: with a dirty work tree.
-fn checkout_runs_no_filter(source: &Path) -> bool {
-    folder::defines_filter_driver(source) == Some(false)
+/// smudge and process filters: undo has no branch to fall back to, as landing has, and nothing
+/// the person saves or puts away helps. Not over changes that are not committed either.
+fn checkout_allowed(source: &Path) -> Result<(), LandingBlockReason> {
+    if folder::defines_filter_driver(source) != Some(false) {
+        return Err(LandingBlockReason::InvalidRepository);
+    }
+    if landing::worktree_is_dirty(source).map_err(|_| LandingBlockReason::GitFailed)? {
+        return Err(LandingBlockReason::DirtyWorktree);
+    }
+    Ok(())
 }
 
 /// The landed target of `goal_id` when it can take a revert, `None` when the goal has none, or
@@ -2207,12 +2204,8 @@ fn precheck_landed_target(
             return Err(LandingBlockReason::BranchCheckedOut);
         }
         let is_head = landing::symbolic_head(&source_canon).as_deref() == Some(full_ref.as_str());
-        if is_head
-            && (landing::worktree_is_dirty(&source_canon)
-                .map_err(|_| LandingBlockReason::GitFailed)?
-                || !checkout_runs_no_filter(&source_canon))
-        {
-            return Err(LandingBlockReason::DirtyWorktree);
+        if is_head {
+            checkout_allowed(&source_canon)?;
         }
         is_head
     } else {
@@ -2276,12 +2269,7 @@ fn apply_landed_target_revert(
     }
 
     if prep.checked_out_main {
-        if landing::worktree_is_dirty(&prep.source_canon)
-            .map_err(|_| LandingBlockReason::GitFailed)?
-            || !checkout_runs_no_filter(&prep.source_canon)
-        {
-            return Err(LandingBlockReason::DirtyWorktree);
-        }
+        checkout_allowed(&prep.source_canon)?;
         let clear_merge_opts = format!("branch.{}.mergeOptions=", prep.branch);
         if landing::run_git(
             &prep.source_canon,
@@ -4191,7 +4179,6 @@ pub(super) mod tests {
         .unwrap();
         assert_eq!(rec1.finalized_merge_ids.len(), 2);
         assert!(rec1.synced_landing_goals.is_empty());
-        assert!(rec1.landing_events.is_empty());
         assert_eq!(rec1.blocked_landing_sync_goals.len(), 1);
         assert_eq!(rec1.blocked_landing_sync_goals[0].0, "G3");
         assert!(
@@ -4224,12 +4211,13 @@ pub(super) mod tests {
         assert_eq!(rec2.synced_landing_goals, vec!["G3"]);
         assert!(rec2.blocked_landing_sync_goals.is_empty());
         // Whoever undid the goal saw nothing move then, and is told now.
+        let told = crate::manager::finish::taken_back(&f.conn, "G3");
         let [
-            UxEventBody::Landing { state, .. },
-            UxEventBody::Banner { banner },
-        ] = &rec2.landing_events[..]
+            orch_contract::UxEventBody::Landing { state, .. },
+            orch_contract::UxEventBody::Banner { banner },
+        ] = &told[..]
         else {
-            panic!("{:?}", rec2.landing_events);
+            panic!("{told:?}");
         };
         assert_eq!(*state, orch_contract::LandingStateKind::Reverted);
         assert_eq!(
@@ -4366,10 +4354,12 @@ pub(super) mod tests {
             | Lure::HookPostCheckout
             | Lure::HookPostIndexChange
             | Lure::HookInclude => Ok(()),
-            Lure::Clean | Lure::Process | Lure::Smudge | Lure::Include => {
-                Err(LandingBlockReason::DirtyWorktree)
-            }
-            Lure::LfsSymlink
+            // Nothing is unsaved there: what the person cleans up would not help.
+            Lure::Clean
+            | Lure::Process
+            | Lure::Smudge
+            | Lure::Include
+            | Lure::LfsSymlink
             | Lure::PartialClone
             | Lure::FetchHeadSymlink
             | Lure::HookBadName

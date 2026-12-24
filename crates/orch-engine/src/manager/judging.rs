@@ -374,7 +374,11 @@ impl Engine<'_> {
         }
         let goal = read::get_goal(self.conn, &c.goal_id)?.ok_or(Error::Invalid("missing goal"))?;
         // What the person confirmed, the same text the worker got (§8.2).
-        let brief = super::planning::goal_brief(self.conn, &goal)?;
+        let mut brief = super::planning::goal_brief(self.conn, &goal)?;
+        if let Some(note) = crate::hold_actions::fix_note(self.conn, &c.id, &a.id)? {
+            brief.push_str("\n\nThe person made this change by hand and says of it:\n");
+            brief.push_str(&note);
+        }
         let summary = read::kv_get(self.conn, &key(c, "check_summary"))?;
         let summary = summary.as_ref().and_then(Value::as_str).unwrap_or_default();
         if self.local.is_some() {

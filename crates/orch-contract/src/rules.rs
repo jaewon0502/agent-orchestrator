@@ -350,6 +350,7 @@ impl crate::ActionParams {
             | P::CardSetModel { .. }
             | P::GoalSetModels { .. }
             | P::SkillSetExcluded { .. }
+            | P::CardStart { .. }
             | P::Confirm { .. } => None,
         }
     }

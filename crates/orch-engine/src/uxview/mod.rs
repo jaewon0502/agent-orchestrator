@@ -30,7 +30,7 @@ use std::collections::BTreeSet;
 
 use orch_contract::{
     ApprovalMode, DisplayText, EngineState, JudgeDiversity, LeaseState, Locale, Modes, PlaceRow,
-    RoleRouteView, RunMode, TextOrigin,
+    RoleRouteView, RunMode, TextOrigin, Violation,
 };
 
 use crate::policy::schema::{LocaleSetting, Policy};
@@ -76,7 +76,7 @@ pub struct EngineFacts {
     pub engine_version: String,
     pub verify_share_target: f64,
     /// Control files that differ from the applied snapshot and could be applied: the
-    /// `control_apply` row (§27.4). `None` when they match, or cannot be applied as they are.
+    /// `control_apply` row (§27.4), or files that differ and are refused. `None` when they match.
     pub pending_apply: Option<PendingApply>,
     /// The applied routes of each role in their order (§4.3), which `Snapshot.orchestration`
     /// shows with their models. Empty before anything is applied.
@@ -107,6 +107,9 @@ pub struct PendingApply {
     pub diff: String,
     /// When the manager first found the files differing from what was applied.
     pub since: f64,
+    /// What refuses the files as they are now. Then there is no plan: `plan_hash` and `diff`
+    /// are empty, and the row only says what to mend.
+    pub refused: Vec<Violation>,
 }
 
 impl EngineFacts {
@@ -150,6 +153,18 @@ impl EngineFacts {
             plan_hash: p.hash.clone(),
             diff: p.review_text.clone(),
             since,
+            refused: Vec::new(),
+        });
+    }
+
+    /// The control folder as the manager read it at `now` cannot be applied: `refused` says why.
+    pub fn note_refusal(&mut self, refused: &[Violation], now: f64) {
+        let since = self.pending_apply.as_ref().map_or(now, |p| p.since);
+        self.pending_apply = Some(PendingApply {
+            plan_hash: String::new(),
+            diff: String::new(),
+            since,
+            refused: refused.to_vec(),
         });
     }
 

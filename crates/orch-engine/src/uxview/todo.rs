@@ -604,7 +604,30 @@ fn unhold_row(hold: &HoldRow<'_>) -> TodoItem {
 /// changes and carries the same plan's hash, which `Enter` sends after the human-only modal
 /// (§27.5). A plan that changes again is the same row with its new changes and hash, so its
 /// version goes up.
+///
+/// Files that cannot be applied have no plan to send: the row names each place to mend and goes
+/// once the files are right or as they were.
 fn apply_row(pending: &PendingApply) -> TodoItem {
+    if !pending.refused.is_empty() {
+        let problems = Scalar::Int(i64::try_from(pending.refused.len()).unwrap_or(i64::MAX));
+        let mut item = row(
+            item_id(TodoKind::ControlApply, "all"),
+            TodoKind::ControlApply,
+            Level::High,
+            None,
+            message(
+                MessageKey::TodoControlApplyRefusedTitle,
+                &[("problems", problems)],
+                Vec::new(),
+            ),
+            pending.since,
+            Vec::new(),
+        );
+        let mut violations = pending.refused.clone();
+        violations.truncate(TodoItem::VIOLATIONS_MAX);
+        item.violations = Some(violations);
+        return item;
+    }
     let params = ActionParams::ControlApply {
         plan_hash: pending.plan_hash.clone(),
     };
@@ -729,6 +752,8 @@ fn skills_confirm_row(summary: PendingSkillsSummary) -> TodoItem {
         control_apply: None,
         covers: None,
         repo_changes: None,
+        route_off: None,
+        violations: None,
     }
 }
 
@@ -828,6 +853,8 @@ fn row(
         control_apply: None,
         covers: None,
         repo_changes: None,
+        route_off: None,
+        violations: None,
     }
 }
 

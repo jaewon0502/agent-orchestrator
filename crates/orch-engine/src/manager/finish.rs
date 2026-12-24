@@ -230,37 +230,37 @@ fn record(
     Ok(events)
 }
 
-/// What the screens hear after an undone goal took its landing on `branch` back.
-pub(crate) fn taken_back(
-    conn: &Connection,
-    goal_id: &str,
-    branch: String,
-    now: f64,
-) -> Result<Vec<UxEventBody>, StoreError> {
-    let rows = v4::list_landings(conn, goal_id)?;
-    let on_branch = rows
-        .last()
-        .is_some_and(|row| row.target == LandingTarget::Branch.as_str());
-    let (target, banner) = if on_branch {
-        let message = said(
-            MessageKey::BriefLandingRevertedBranch,
-            [("ref", Scalar::Str(branch))],
-        );
-        (LandingTarget::Branch, banner(goal_id, message, None))
+/// What the screens hear once the branch that `goal_id` had landed on has its undo: the landing
+/// row that says so. Nothing for a goal that never landed, or whose other merges stay landed.
+pub(crate) fn taken_back(conn: &Connection, goal_id: &str) -> Vec<UxEventBody> {
+    let last = v4::list_landings(conn, goal_id).map(|mut rows| rows.pop());
+    let Ok(Some(last)) = last else {
+        return Vec::new();
+    };
+    if last.state != LandingStateKind::Reverted.as_str() {
+        return Vec::new();
+    }
+    let (target, message) = if last.target == LandingTarget::Main.as_str() {
+        let key = MessageKey::BriefLandingRevertedMain;
+        let line = MessageRef {
+            key,
+            ..on_main(&last.branch)
+        };
+        (LandingTarget::Main, line)
     } else {
-        // No message says this of `main`, so the one about its landing only goes.
-        (
-            LandingTarget::Main,
-            banner(goal_id, on_main(&branch), Some(now)),
-        )
+        let branch = [("ref", Scalar::Str(last.branch))];
+        let line = said(MessageKey::BriefLandingRevertedBranch, branch);
+        (LandingTarget::Branch, line)
     };
-    let landing = UxEventBody::Landing {
-        goal_id: goal_id.to_owned(),
-        landing_seq: i64::try_from(rows.len()).unwrap_or(i64::MAX),
-        target,
-        state: LandingStateKind::Reverted,
-    };
-    Ok(vec![landing, banner])
+    vec![
+        UxEventBody::Landing {
+            goal_id: goal_id.to_owned(),
+            landing_seq: last.landing_seq,
+            target,
+            state: LandingStateKind::Reverted,
+        },
+        banner(goal_id, message, None),
+    ]
 }
 
 /// Whether the settings leave a goal more than its own model to judge it. With one model it
@@ -633,17 +633,12 @@ mod tests {
     }
 
     #[test]
-    fn taking_a_landing_back_names_the_branch_and_drops_the_notice_of_main() {
+    fn taking_a_landing_back_names_its_branch() {
         let repos = Repos::new("main");
         let (_dir, mut conn) = finished(&repos);
-        for (target, branch, key, expires_at) in [
-            (
-                "branch",
-                "orch/G3",
-                MessageKey::BriefLandingRevertedBranch,
-                None,
-            ),
-            ("main", "main", MessageKey::BriefLandingDoneMain, Some(9.0)),
+        for (target, branch, key) in [
+            ("branch", "orch/G3", MessageKey::BriefLandingRevertedBranch),
+            ("main", "main", MessageKey::BriefLandingRevertedMain),
         ] {
             orch_store::write(&mut conn, |tx| {
                 v4::insert_landing(
@@ -663,7 +658,7 @@ mod tests {
                 .map(drop)
             })
             .unwrap();
-            let events = taken_back(&conn, "G3", branch.to_owned(), 9.0).unwrap();
+            let events = taken_back(&conn, "G3");
             let [
                 UxEventBody::Landing { state, .. },
                 UxEventBody::Banner { banner },
@@ -672,7 +667,7 @@ mod tests {
                 panic!("{events:?}");
             };
             assert_eq!(*state, LandingStateKind::Reverted);
-            assert_eq!((banner.message.key, banner.expires_at), (key, expires_at));
+            assert_eq!((banner.message.key, banner.expires_at), (key, None));
         }
     }
 

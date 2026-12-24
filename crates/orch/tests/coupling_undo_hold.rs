@@ -1020,10 +1020,9 @@ fn undo_without_check_hook_refuses_both_actions_and_preserves_refs_and_db() {
         })
         .unwrap();
     assert_eq!(ulm_resp.status, ActionStatus::Rejected);
-    assert_eq!(
-        ulm_resp.error.as_ref().map(|e| e.code.as_str()),
-        Some("refused")
-    );
+    let why = ulm_resp.error.expect("a reason");
+    assert_eq!(why.code, "refused");
+    assert_eq!(why.message.key, MessageKey::UndoRefusedNoChecks);
 
     let ug_resp = link
         .act(&ActionRequest {
@@ -1046,10 +1045,9 @@ fn undo_without_check_hook_refuses_both_actions_and_preserves_refs_and_db() {
         })
         .unwrap();
     assert_eq!(ug_resp.status, ActionStatus::Rejected);
-    assert_eq!(
-        ug_resp.error.as_ref().map(|e| e.code.as_str()),
-        Some("refused")
-    );
+    let why = ug_resp.error.expect("a reason");
+    assert_eq!(why.code, "refused");
+    assert_eq!(why.message.key, MessageKey::UndoRefusedNoChecks);
 
     assert_eq!(run_git(&can, &["rev-parse", "refs/heads/main"]), head_sha);
     let ro = orch_store::open_read_only(&eng.db_path).unwrap();
@@ -1352,6 +1350,7 @@ fn hold_diagnosis_and_all_seven_recovery_actions_over_real_unix_socket() {
                         route: None,
                         model: None,
                         skills: None,
+                        notes: None,
                     },
                     PlanCard {
                         card_id: None,
@@ -1368,6 +1367,7 @@ fn hold_diagnosis_and_all_seven_recovery_actions_over_real_unix_socket() {
                         route: None,
                         model: None,
                         skills: None,
+                        notes: None,
                     },
                 ],
                 review_rounds: 1,
@@ -1375,6 +1375,7 @@ fn hold_diagnosis_and_all_seven_recovery_actions_over_real_unix_socket() {
                 m1_eta: sample_eta.clone(),
                 total_eta: sample_eta,
                 limit_safety: LimitSafety::Ok,
+                one_way: None,
             }),
             weakens_acceptance: false,
         };
@@ -1419,8 +1420,7 @@ fn hold_diagnosis_and_all_seven_recovery_actions_over_real_unix_socket() {
                     branch: "orch/G1".to_owned(),
                     remote: None,
                     auto_apply: false,
-                    available: vec![orch_contract::LandingTarget::Branch],
-                },
+                    available: vec![orch_contract::LandingTarget::Branch], remote_public: None },
                 limits: orch_contract::LimitPlan {
                     preset: orch_contract::LimitPreset::Reserve20,
                     human_reserve_pct: 20,
@@ -1647,7 +1647,7 @@ fn hold_diagnosis_and_all_seven_recovery_actions_over_real_unix_socket() {
         )
         .unwrap();
     assert_eq!(ws_resp.status, ActionStatus::Done);
-    let Some(ActionResult::WorkspacePath { path: ws_path }) = ws_resp.result else {
+    let Some(ActionResult::WorkspacePath { path: ws_path, .. }) = ws_resp.result else {
         panic!("expected WorkspacePath, got {:?}", ws_resp.result);
     };
     assert_eq!(Path::new(&ws_path), eng.state_root.join("human/C00004"));
@@ -1675,7 +1675,10 @@ fn hold_diagnosis_and_all_seven_recovery_actions_over_real_unix_socket() {
     assert_eq!(
         ws_resp_again.result,
         Some(ActionResult::WorkspacePath {
-            path: ws_path.clone()
+            path: ws_path.clone(),
+            put_back: None,
+            put_back_left_out: None,
+            moved_to: None,
         })
     );
     assert_eq!(
@@ -1701,6 +1704,7 @@ fn hold_diagnosis_and_all_seven_recovery_actions_over_real_unix_socket() {
             &diag4,
             ActionParams::HoldWorkspaceDone {
                 card_id: "C00004".into(),
+                note: None,
             },
         )
         .unwrap();
@@ -1744,6 +1748,7 @@ fn hold_diagnosis_and_all_seven_recovery_actions_over_real_unix_socket() {
             &diag4_retry,
             ActionParams::HoldWorkspaceDone {
                 card_id: "C00004".into(),
+                note: None,
             },
         )
         .unwrap();
@@ -2658,7 +2663,7 @@ fn accepted_checks_run_on_while_the_screen_is_answered_and_say_what_came_of_them
     let card_id = || "C00002".to_owned();
     let open = ActionParams::HoldOpenWorkspace { card_id: card_id() };
     let opened = link.act_on_diagnosis("slow-open".into(), &diagnosis, open);
-    let Some(ActionResult::WorkspacePath { path }) = opened.unwrap().result else {
+    let Some(ActionResult::WorkspacePath { path, .. }) = opened.unwrap().result else {
         panic!("no workspace");
     };
     fs::write(Path::new(&path).join("b.txt"), "by hand\n").unwrap();
@@ -2666,7 +2671,10 @@ fn accepted_checks_run_on_while_the_screen_is_answered_and_say_what_came_of_them
         let _ = fs::remove_file(&go);
         let before = held(link.snapshot().unwrap()).unwrap();
         let diagnosis = link.diagnosis(&before).unwrap();
-        let done = || ActionParams::HoldWorkspaceDone { card_id: card_id() };
+        let done = || ActionParams::HoldWorkspaceDone {
+            card_id: card_id(),
+            note: None,
+        };
         let modal = link
             .act_on_diagnosis(format!("slow-done-{n}"), &diagnosis, done())
             .unwrap();

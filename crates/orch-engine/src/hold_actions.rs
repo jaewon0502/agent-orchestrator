@@ -258,6 +258,10 @@ pub enum HoldActionOutcome {
     WorkspaceOpened {
         card_id: String,
         workspace_path: String,
+        /// Protected files the last work had changed, put back before the folder was filled.
+        put_back: Vec<String>,
+        /// Where an earlier folder of the card was moved.
+        moved_to: Option<String>,
     },
     /// Human workspace submission failed deterministic checks; a failed `offering = "human"`
     /// attempt was recorded and the card stays `held`.
@@ -777,6 +781,10 @@ pub struct WorkspaceSource<'a> {
     pub source_tree: Option<&'a str>,
     /// The worker's attempt that tree came from; `None` when no worker had tried.
     pub attempt: Option<&'a str>,
+    /// Protected files that attempt had changed, put back before the folder was filled.
+    pub put_back: &'a [String],
+    /// Where an earlier folder of the card was moved.
+    pub moved_to: Option<&'a str>,
 }
 
 /// Record a human repair workspace (`ActionParams::HoldOpenWorkspace`) together with what it
@@ -815,10 +823,14 @@ pub fn record_workspace_opened_with_tree(
             ("start_tree", source.start_tree),
             ("source_tree", source.source_tree),
             ("source_attempt", source.attempt),
+            ("moved_to", source.moved_to),
         ] {
             if let Some(value) = value {
                 payload.insert(name.to_owned(), json!(value));
             }
+        }
+        if !source.put_back.is_empty() {
+            payload.insert("put_back".to_owned(), json!(source.put_back));
         }
         kv_set(
             tx,
@@ -829,6 +841,8 @@ pub fn record_workspace_opened_with_tree(
         Ok(HoldActionOutcome::WorkspaceOpened {
             card_id: card.id,
             workspace_path: workspace_path.to_owned(),
+            put_back: source.put_back.to_vec(),
+            moved_to: source.moved_to.map(str::to_owned),
         })
     })
     .map_err(Into::into)
@@ -913,7 +927,8 @@ fn fix_builder(
 /// - When `check_failures` is empty, records the attempt with `role = card.kind`,
 ///   `outcome = "succeeded"`, and a matching `EndMark` so `Resident` / `Engine` can advance it,
 ///   marks the workspace complete, transitions the card `held -> checking`, and emits `"unheld"`.
-///   From here on the next worker is told `change` and nothing of the attempts before it.
+///   From here on the next worker is told `change` and the person's `note`, and nothing of the
+///   attempts before it.
 ///
 /// # Errors
 /// Returns [`HoldActionError::Invalid`] on invalid arguments or propagates SQLite/event errors.
@@ -922,6 +937,7 @@ pub fn complete_workspace_fix_with_tree(
     card_id: &str,
     result_tree: &str,
     change: &[NumStat],
+    note: Option<&str>,
     check_failures: &[String],
     now: f64,
 ) -> Result<HoldActionOutcome, HoldActionError> {
@@ -1037,7 +1053,10 @@ pub fn complete_workspace_fix_with_tree(
         };
         let builder = fix_builder(tx, source)?;
         kv_set(tx, &format!("attempt:{attempt_id}:builder"), &builder, now)?;
-        crate::manager::handoff::hand_back(tx, &card.id, change, now)?;
+        let note = note.map(|note| clean_text(&crate::redact::redact(note)));
+        let note = note.as_deref().map(str::trim).filter(|n| !n.is_empty());
+        crate::manager::handoff::hand_back(tx, &card.id, change, note, now)?;
+        ws.insert("note".to_owned(), json!(note));
         ws.insert("completed_at".to_owned(), json!(now));
         ws.insert("attempt_id".to_owned(), json!(&attempt_id));
         ws.insert("result_tree".to_owned(), json!(result_tree));
@@ -1074,6 +1093,18 @@ pub fn complete_workspace_fix_with_tree(
         return Err(err.into());
     }
     res.map_err(Into::into)
+}
+
+/// What the person said of the fix that is the attempt `attempt_id` of `card_id`, masked.
+pub(crate) fn fix_note(
+    conn: &Connection,
+    card_id: &str,
+    attempt_id: &str,
+) -> Result<Option<String>, StoreError> {
+    let ws = read::kv_get(conn, &workspace_kv_key(card_id))?;
+    Ok(ws
+        .filter(|ws| ws["attempt_id"] == attempt_id)
+        .and_then(|ws| Some(ws["note"].as_str()?.to_owned())))
 }
 
 /// Mark a human repair workspace done (`ActionParams::HoldWorkspaceDone`) and release the held
@@ -1662,6 +1693,7 @@ mod tests {
                         route: None,
                         model: None,
                         skills: None,
+                        notes: None,
                     },
                     orch_contract::PlanCard {
                         card_id: None,
@@ -1681,6 +1713,7 @@ mod tests {
                         route: None,
                         model: None,
                         skills: None,
+                        notes: None,
                     },
                 ],
                 review_rounds: 1,
@@ -1688,6 +1721,7 @@ mod tests {
                 m1_eta: sample_eta.clone(),
                 total_eta: sample_eta,
                 limit_safety: orch_contract::LimitSafety::MaySpillApi,
+                one_way: None,
             }),
             weakens_acceptance: false,
         };
@@ -2049,7 +2083,7 @@ mod tests {
                 .unwrap()
         };
         assert_eq!(
-            complete_workspace_fix_with_tree(&mut conn, "C00014", start, &[], &[], NOW + 1.0)
+            complete_workspace_fix_with_tree(&mut conn, "C00014", start, &[], None, &[], NOW + 1.0)
                 .unwrap(),
             HoldActionOutcome::NoChanges {
                 card_id: "C00014".into()
@@ -2063,8 +2097,16 @@ mod tests {
         // The workspace is still open, so a real change can be submitted afterwards.
         let changed = "2222222222222222222222222222222222222222";
         assert!(matches!(
-            complete_workspace_fix_with_tree(&mut conn, "C00014", changed, &[], &[], NOW + 2.0)
-                .unwrap(),
+            complete_workspace_fix_with_tree(
+                &mut conn,
+                "C00014",
+                changed,
+                &[],
+                None,
+                &[],
+                NOW + 2.0
+            )
+            .unwrap(),
             HoldActionOutcome::Applied { .. }
         ));
         assert_eq!(attempts(&conn), 1);
@@ -2091,11 +2133,13 @@ mod tests {
             start_tree: Some(&id("1")),
             source_tree: Some(&id("2")),
             attempt: Some("A1"),
+            ..WorkspaceSource::default()
         };
         record_workspace_opened_with_tree(&mut conn, "C00014", "/tmp/ws/C00014", &source, NOW)
             .unwrap();
         // No judge could be chosen for it, so it may not leave the hold.
-        let fix = complete_workspace_fix_with_tree(&mut conn, "C00014", &id("3"), &[], &[], NOW);
+        let tree = id("3");
+        let fix = complete_workspace_fix_with_tree(&mut conn, "C00014", &tree, &[], None, &[], NOW);
         assert!(fix.is_err(), "{fix:?}");
         let card = read::get_card(&conn, "C00014").unwrap().unwrap();
         assert_eq!(card.state, "held");
@@ -2156,9 +2200,10 @@ mod tests {
             .unwrap();
         let tree = "2222222222222222222222222222222222222222";
         let failed = ["verification_failed".to_owned()];
-        complete_workspace_fix_with_tree(&mut fixed, "C00014", tree, &[], &failed, NOW).unwrap();
+        complete_workspace_fix_with_tree(&mut fixed, "C00014", tree, &[], None, &failed, NOW)
+            .unwrap();
         assert_eq!(goal(&fixed), done);
-        complete_workspace_fix_with_tree(&mut fixed, "C00014", tree, &[], &[], NOW).unwrap();
+        complete_workspace_fix_with_tree(&mut fixed, "C00014", tree, &[], None, &[], NOW).unwrap();
         assert_eq!(goal(&fixed), running);
 
         // Without the card the goal is as done as it was.
@@ -2181,6 +2226,8 @@ mod tests {
             HoldActionOutcome::WorkspaceOpened {
                 card_id: "C00014".into(),
                 workspace_path: "/tmp/ws/C00014".into(),
+                put_back: Vec::new(),
+                moved_to: None,
             }
         );
         assert_eq!(
@@ -2614,6 +2661,7 @@ mod tests {
                 remote: None,
                 auto_apply: false,
                 available: vec![orch_contract::LandingTarget::Branch],
+                remote_public: None,
             },
             limits: orch_contract::LimitPlan {
                 preset: orch_contract::LimitPreset::Reserve20,
@@ -2683,6 +2731,7 @@ mod tests {
                     m1_eta: sample_eta.clone(),
                     total_eta: sample_eta.clone(),
                     limit_safety: orch_contract::LimitSafety::Ok,
+                    one_way: None,
                 }),
                 weakens_acceptance: false,
             })
@@ -2703,6 +2752,7 @@ mod tests {
             route: None,
             model: None,
             skills: None,
+            notes: None,
         };
 
         // 1. Unknown zone_id must reject without cancelling C00014 or creating replacement cards.

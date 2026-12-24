@@ -1,5 +1,5 @@
 {
-  "about": "Three cards held for the same cause stand in one decide-now row that names them (covers), so one human-only confirmation tries all three again; d opens the diagnosis of the first. Each card row says how far its question for the cause is: answered, whose diagnosis has the answer and a hint the person may send, failed, and asked, which fails after ten seconds because no account could answer (DESIGN.md §25.5, §27.4 covers, §27.5 hold_retry_group, §27.14 CauseAsk).",
+  "about": "Three cards held for the same cause stand in one decide-now row that names them (covers), so one human-only confirmation tries all three again; d opens the diagnosis of the first. Each card row says how far its question for the cause is: answered, whose diagnosis has the answer and a hint the person may send, failed, and asked, which fails after ten seconds because no account could answer (DESIGN.md §25.5, §27.4 covers, §27.5 hold_retry_group, §27.14 CauseAsk). Before that the person opens the working folder of the first card: the answer names it (`workspace_path`), the protected file that was put back (`put_back`) and where an earlier folder of the person is now (`moved_to`). Finishing it with a note but without a change is refused with that reason (`hold.workspace.no_changes`); a change to a file outside the card is refused with the rule and the file (`hold.workspace.broken_rule`).",
   "snapshot": {
     "contract_version": "current",
     "run_id": "run-1",
@@ -693,6 +693,126 @@
     }
   ],
   "responses": [
+    {
+      "match": {
+        "action": "hold_open_workspace",
+        "params": {
+          "card_id": "C00014"
+        }
+      },
+      "response": {
+        "request_id": "",
+        "status": "done",
+        "result": {
+          "kind": "workspace_path",
+          "path": "/work/orch-state/human/C00014",
+          "put_back": [
+            "pyproject.toml"
+          ],
+          "moved_to": "/work/orch-state/human/C00014.1"
+        }
+      }
+    },
+    {
+      "match": {
+        "action": "hold_workspace_done",
+        "params": {
+          "card_id": "C00014",
+          "note": "설정 파일은 그대로 두고 연결 시간만 늘렸어요"
+        }
+      },
+      "response": {
+        "request_id": "",
+        "status": "needs_confirm",
+        "challenge": {
+          "challenge_id": "ch-hand-1",
+          "op": "hold_workspace_done",
+          "op_label": {
+            "key": "confirm.unhold",
+            "args": {
+              "card_id": "C00014"
+            },
+            "text_args": {}
+          },
+          "human_only": true,
+          "expires_at": 1765400132.0
+        }
+      }
+    },
+    {
+      "match": {
+        "action": "confirm",
+        "params": {
+          "challenge_id": "ch-hand-1"
+        }
+      },
+      "response": {
+        "request_id": "",
+        "status": "rejected",
+        "error": {
+          "code": "conflict",
+          "message": {
+            "key": "hold.workspace.no_changes",
+            "args": {},
+            "text_args": {}
+          }
+        }
+      }
+    },
+    {
+      "match": {
+        "action": "hold_workspace_done",
+        "params": {
+          "card_id": "C00014"
+        }
+      },
+      "response": {
+        "request_id": "",
+        "status": "needs_confirm",
+        "challenge": {
+          "challenge_id": "ch-hand-2",
+          "op": "hold_workspace_done",
+          "op_label": {
+            "key": "confirm.unhold",
+            "args": {
+              "card_id": "C00014"
+            },
+            "text_args": {}
+          },
+          "human_only": true,
+          "expires_at": 1765400132.0
+        }
+      }
+    },
+    {
+      "match": {
+        "action": "confirm",
+        "params": {
+          "challenge_id": "ch-hand-2"
+        }
+      },
+      "response": {
+        "request_id": "",
+        "status": "rejected",
+        "error": {
+          "code": "conflict",
+          "message": {
+            "key": "hold.workspace.broken_rule",
+            "args": {
+              "code": "outside_owns"
+            },
+            "text_args": {
+              "paths": {
+                "text": "config/registry.toml",
+                "origin": "human",
+                "tainted": false,
+                "truncated": false
+              }
+            }
+          }
+        }
+      }
+    },
     {
       "match": {
         "action": "hold_retry_group",

@@ -346,12 +346,14 @@ fn e2e_plan() -> PlanPreview {
             route: None,
             model: None,
             skills: None,
+            notes: None,
         }],
         review_rounds: 1,
         violations: Vec::new(),
         m1_eta: eta.clone(),
         total_eta: eta,
         limit_safety: LimitSafety::Ok,
+        one_way: None,
     }
 }
 
@@ -1216,7 +1218,7 @@ fn full_2alpha_mvp_flow_screen0_to_screen5_proof_landing_undo_hold_settings_doct
         )
         .unwrap();
     assert_eq!(ws_open.status, ActionStatus::Done);
-    let Some(ActionResult::WorkspacePath { path: ws_path }) = ws_open.result else {
+    let Some(ActionResult::WorkspacePath { path: ws_path, .. }) = ws_open.result else {
         panic!("expected WorkspacePath, got {:?}", ws_open.result);
     };
     assert_eq!(
@@ -1234,6 +1236,7 @@ fn full_2alpha_mvp_flow_screen0_to_screen5_proof_landing_undo_hold_settings_doct
             &diag,
             ActionParams::HoldWorkspaceDone {
                 card_id: card_id.clone(),
+                note: None,
             },
         )
         .unwrap();

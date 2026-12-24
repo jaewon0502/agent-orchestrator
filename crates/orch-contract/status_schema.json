@@ -573,7 +573,10 @@
         "package_auto_installed",
         "model_plan_changed",
         "lesson_suggest",
-        "arena_result"
+        "arena_result",
+        "offering_off",
+        "limits_exhausted",
+        "paid_credits"
       ],
       "type": "string"
     },

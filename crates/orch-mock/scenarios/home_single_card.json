@@ -1,0 +1,236 @@
+{
+  "about": "One card without a goal (DESIGN.md §27.5 `card_start`): the person gives the file of a single card, the folder choice and the approval mode. A file with a card that breaks a rule is answered with what is wrong with it; the right one is accepted, the answer names the goal orch made for it, and the row says where it comes from (`GoalRow.origin`: `single_card`). It has no first screen and no blueprint. The goal next to it began with a sentence.",
+  "snapshot": {
+    "contract_version": "current",
+    "run_id": "run-1",
+    "seq": 0,
+    "at": 1765400000.0,
+    "modes": {
+      "run_mode": "foreground",
+      "judge_diversity": "cross_vendor",
+      "approval_default": "review_important",
+      "locale": "ko",
+      "onboarding_tier": 1,
+      "human_reserve_pct": 20
+    },
+    "engine": {
+      "state": "running",
+      "run_id": "run-1",
+      "started_at": 1765399400.0,
+      "heartbeat_age_s": 0.5,
+      "lease": "held",
+      "stops": [],
+      "paused_reason": null
+    },
+    "orchestration": {
+      "engine_version": "0.0.1",
+      "run_mode": "foreground",
+      "commander": {
+        "state": "not_yet",
+        "generation": null,
+        "route": null,
+        "model": null,
+        "context_pct": null,
+        "last_turn_at": null,
+        "actions_pending": 0
+      },
+      "roles": [],
+      "workers_by_model": [],
+      "verify_share": {
+        "target": 0.7,
+        "actual": null
+      }
+    },
+    "counters": {
+      "merged_today": 0,
+      "running": 0,
+      "judging": 0,
+      "merge_queue": 0,
+      "held": 0,
+      "waiting_human": 0
+    },
+    "limits": [],
+    "places": [],
+    "goals": [
+      {
+        "goal_id": "G1",
+        "repo_id": "R1",
+        "title": {
+          "text": "할 일 목록 CLI에 마감일을 더해 줘",
+          "origin": "human",
+          "tainted": false,
+          "truncated": false
+        },
+        "phase": "landed",
+        "approval_mode": "review_important",
+        "metric_scoring": null,
+        "landing_target": "branch",
+        "form": "cli",
+        "playbook": "feature",
+        "verify_share": {
+          "target": 0.7,
+          "actual": null
+        },
+        "milestones": [],
+        "cards_total": 0,
+        "cards_merged": 0,
+        "started_at": 1765391000.0,
+        "updated_at": 1765393000.0,
+        "interrupted": false,
+        "preview_ready": false,
+        "briefing_id": null,
+        "origin": "sentence"
+      }
+    ],
+    "cards": [],
+    "todo": {
+      "decide_now": [],
+      "fyi": []
+    },
+    "phase0": [],
+    "recovery": null,
+    "banners": [],
+    "unread_briefings": 0
+  },
+  "script": [],
+  "responses": [
+    {
+      "match": {
+        "action": "card_start",
+        "params": {
+          "card_json": "{\"title\": \"README의 설치 순서 고치기\", \"kind\": \"chore\", \"instructions\": \"설치 절의 두 번째와 세 번째 단계를 바꾼다\"}",
+          "folder_choice": "here",
+          "approval_mode": "review_important"
+        }
+      },
+      "response": {
+        "request_id": "",
+        "status": "rejected",
+        "result": {
+          "kind": "violations",
+          "violations": [
+            {
+              "code": "missing_field",
+              "message": {
+                "key": "violation.intake",
+                "args": {
+                  "code": "missing_field"
+                },
+                "text_args": {}
+              },
+              "field_path": "owns",
+              "reason": {
+                "text": "owns",
+                "origin": "engine",
+                "tainted": false,
+                "truncated": false
+              }
+            }
+          ]
+        },
+        "error": {
+          "code": "bad_request",
+          "message": {
+            "key": "error.bad_request",
+            "args": {},
+            "text_args": {}
+          }
+        }
+      }
+    },
+    {
+      "match": {
+        "action": "card_start",
+        "params": {
+          "card_json": "{\"title\": \"README의 설치 순서 고치기\", \"kind\": \"chore\", \"owns\": [\"README.md\"], \"instructions\": \"설치 절의 두 번째와 세 번째 단계를 바꾼다\"}",
+          "folder_choice": "here",
+          "approval_mode": "review_important"
+        }
+      },
+      "response": {
+        "request_id": "",
+        "status": "accepted",
+        "result": {
+          "kind": "goal",
+          "goal_id": "G2"
+        }
+      },
+      "events": [
+        {
+          "kind": "goal_upsert",
+          "goal": {
+            "goal_id": "G2",
+            "repo_id": "R1",
+            "title": {
+              "text": "README의 설치 순서 고치기",
+              "origin": "human",
+              "tainted": false,
+              "truncated": false
+            },
+            "phase": "running",
+            "approval_mode": "review_important",
+            "metric_scoring": null,
+            "landing_target": "branch",
+            "form": null,
+            "playbook": "feature",
+            "verify_share": {
+              "target": 0.7,
+              "actual": null
+            },
+            "milestones": [
+              {
+                "milestone": "M1",
+                "total": 1,
+                "merged": 0,
+                "running": 0,
+                "held": 0
+              }
+            ],
+            "cards_total": 1,
+            "cards_merged": 0,
+            "started_at": 1765400000.0,
+            "updated_at": 1765400000.0,
+            "interrupted": false,
+            "preview_ready": false,
+            "briefing_id": null,
+            "origin": "single_card"
+          }
+        },
+        {
+          "kind": "card_upsert",
+          "card": {
+            "card_id": "C00031",
+            "goal_id": "G2",
+            "lineage_id": "L31",
+            "lineage_name": {
+              "text": "README의 설치 순서 고치기",
+              "origin": "human",
+              "tainted": false,
+              "truncated": false
+            },
+            "title": {
+              "text": "README의 설치 순서 고치기",
+              "origin": "human",
+              "tainted": false,
+              "truncated": false
+            },
+            "kind": "chore",
+            "playbook": "feature",
+            "milestone": "M1",
+            "state": "ready",
+            "activity": null,
+            "attempt_id": null,
+            "attempt_mode": null,
+            "arena_peer": null,
+            "one_way": [],
+            "route": null,
+            "model": null,
+            "place": null,
+            "elapsed_s": null,
+            "hold": null
+          }
+        }
+      ]
+    }
+  ]
+}
