@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use orch_client::{SocketAccess, SocketClient};
+use orch_client::{EngineClient as _, SocketAccess, SocketClient};
 use orch_contract::{
     ActionParams, ActionRequest, ActionStatus, EngineState, Expect, GoalPhase, LandingTarget,
     LeaseState, MessageKey, RunMode, TargetRef, TextOrigin, TodoKind, ids::Kind,
@@ -596,6 +596,83 @@ fn landing_apply_branch_and_dirty_main_fallback_over_real_unix_socket() {
                     && b.message.key == MessageKey::BriefLandingFallbackDirty
             })
     });
+}
+
+/// §27.5 `landing_apply`: the name that `brief.landing.branch_moved` suggests is the person's to
+/// choose, and only such a name.
+#[test]
+fn landing_on_the_suggested_branch_leaves_the_persons_branch_alone() {
+    let repo_holder = Arc::new(Mutex::new((PathBuf::new(), String::new())));
+    let holder_setup = Arc::clone(&repo_holder);
+    let engine = LiveEngine::start("land-on", RunMode::Unattended, move |conn, repos| {
+        let (src, can, sha) = setup_source_and_canonical_repos(repos);
+        run_git(&src, &["branch", "orch/G1"]);
+        *holder_setup.lock().unwrap() = (src.clone(), sha);
+        orch_store::write(conn, |tx| {
+            tx.execute(
+                "INSERT INTO repos (id, source_path, canonical_path, default_branch, created_at) \
+                 VALUES ('R1', ?1, ?2, 'main', ?3)",
+                (src.to_str().unwrap(), can.to_str().unwrap(), NOW - 500.0),
+            )?;
+            let goal = orch_store::work::NewGoal {
+                id: "G1",
+                repo_id: "R1",
+                prompt: "first goal",
+                state: "done",
+                milestone: Some("M1"),
+                allowed_effects: &[],
+                created_at: Some(NOW - 400.0),
+            };
+            orch_store::work::insert_goal(tx, &goal, NOW - 400.0)?;
+            orch_store::v4::set_goal_phase(tx, "G1", "briefing", NOW - 100.0)
+        })
+        .unwrap();
+    });
+    let (src, sha) = repo_holder.lock().unwrap().clone();
+    let theirs = run_git(&src, &["rev-parse", "refs/heads/orch/G1"]);
+    let mut screen = SocketClient::foreground(engine.socket.clone());
+    screen.hello().unwrap();
+    let request = |id: &str, params, goal| {
+        let expect = Expect {
+            snapshot_seq: None,
+            item_version: None,
+            blueprint: None,
+            merge_id: None,
+        };
+        ActionRequest::new(id, params, None, goal, expect)
+    };
+    let mut ask = |id: &str, target, branch: &str| {
+        let params = ActionParams::LandingApply {
+            goal_id: "G1".into(),
+            target,
+            branch: Some(branch.into()),
+        };
+        let goal = TargetRef::new(Kind::Goal, "G1").unwrap();
+        screen.act(&request(id, params, Some(goal))).unwrap()
+    };
+    for (n, target, branch) in [
+        (1, LandingTarget::Branch, "main"),
+        (2, LandingTarget::Branch, "orch/G2"),
+        (3, LandingTarget::Branch, "orch/G1-02"),
+        (4, LandingTarget::Main, "orch/G1-2"),
+    ] {
+        let answer = ask(&format!("bad-{n}"), target, branch);
+        assert_eq!(answer.error.expect(branch).code, "bad_request", "{branch}");
+    }
+    let asked = ask("land", LandingTarget::Branch, "orch/G1-2");
+    let challenge = asked.challenge.expect("a challenge");
+    assert_eq!(
+        challenge.op_label.args.get("ref"),
+        Some(&orch_contract::Scalar::Str("orch/G1-2".into()))
+    );
+    let yes = ActionParams::Confirm {
+        challenge_id: challenge.challenge_id,
+    };
+    let done = screen.act(&request("land-yes", yes, None)).unwrap();
+    assert_eq!(done.status, ActionStatus::Done);
+    assert_eq!(run_git(&src, &["rev-parse", "refs/heads/orch/G1-2"]), sha);
+    assert_eq!(run_git(&src, &["rev-parse", "refs/heads/orch/G1"]), theirs);
+    assert_ne!(theirs, sha);
 }
 
 #[test]

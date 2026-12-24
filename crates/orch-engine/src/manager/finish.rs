@@ -86,6 +86,19 @@ impl Start {
         }))
     }
 
+    /// The same landing on the branch the person named instead.
+    pub(crate) fn on(mut self, conn: &Connection, branch: &str) -> Result<Self, StoreError> {
+        if self.branch != branch {
+            self.landed = v4::list_landings(conn, &self.goal_id)?
+                .into_iter()
+                .rev()
+                .filter(|row| row.branch == branch)
+                .find_map(|row| row.sha);
+            branch.clone_into(&mut self.branch);
+        }
+        Ok(self)
+    }
+
     pub(crate) fn request<'a>(
         &'a self,
         target: LandingTarget,

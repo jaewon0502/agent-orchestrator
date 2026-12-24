@@ -72,7 +72,8 @@ use crate::manager::cancel;
 use crate::manager::finish::{self, End, Start};
 use crate::manager::install::{follow_branch, move_into};
 use crate::manager::landing::{
-    LandingError, first_commit_count, preview_commit_count as preview_landing_commit_count,
+    LandingError, first_commit_count, is_goal_branch,
+    preview_commit_count as preview_landing_commit_count,
 };
 use crate::manager::nonexec;
 use crate::manager::packages::{self, Decided};
@@ -1113,10 +1114,12 @@ impl Board {
             return Ok(lock(&self.gate).finish(req, response));
         }
         if let ActionParams::LandingApply {
-            goal_id, target, ..
+            goal_id,
+            target,
+            branch,
         } = &req.params
             && let Some(response) = self
-                .landing_preflight_rejection(conn, req, goal_id, *target)
+                .landing_preflight_rejection(conn, req, goal_id, *target, branch.as_deref())
                 .map_err(|()| WireError::new(ErrorCode::Internal))?
         {
             let _ = self.publish(conn, facts, now);
@@ -1190,11 +1193,13 @@ impl Board {
         let has_full_stop =
             crate::control::has_full_stop(conn).map_err(|_| WireError::new(ErrorCode::Internal))?;
         let confirm_label = if let ActionParams::LandingApply {
-            goal_id, target, ..
+            goal_id,
+            target,
+            branch,
         } = &req.params
         {
             match self
-                .landing_confirm_label(conn, goal_id, *target)
+                .landing_confirm_label(conn, goal_id, *target, branch.as_deref())
                 .map_err(|()| WireError::new(ErrorCode::Internal))?
             {
                 Some(label) => Some(label),
@@ -1314,9 +1319,6 @@ impl Board {
     /// `goal_accept_single_judge`, `goal_cancel`, `goal_followup`, `proof_open`, `todo_dismiss`, `briefing_mark_read`, `skills_confirm`, `skill_set_excluded`, `feedback_submit`,
     /// `cli_recheck`, `cred_connect`, `offering_enable`, `offering_disable`, and `control_apply` or
     /// `settings_*` with a control folder.
-    ///
-    /// `landing_apply` with a branch is refused: the engine does not obey it, and to leave it out
-    /// would do something else than the person asked for.
     fn runs(&self, params: &ActionParams) -> bool {
         match params {
             ActionParams::Stop { .. }
@@ -1348,7 +1350,7 @@ impl Board {
             | ActionParams::LaunchReplaceCards { .. }
             | ActionParams::LaunchHold {}
             | ActionParams::LaunchSeedOnly {}
-            | ActionParams::LandingApply { branch: None, .. }
+            | ActionParams::LandingApply { .. }
             | ActionParams::UndoLastMerge { .. }
             | ActionParams::UndoGoal { .. }
             | ActionParams::HoldRetryHint { .. }
@@ -1409,10 +1411,13 @@ impl Board {
             return Ok((conflict_response(req), Vec::new()));
         }
         if let ActionParams::LandingApply {
-            goal_id, target, ..
+            goal_id,
+            target,
+            branch,
         } = &req.params
         {
-            return self.landing_apply_action(conn, req, goal_id, *target, now);
+            let to = (*target, branch.as_deref());
+            return self.landing_apply_action(conn, req, goal_id, to, now);
         }
         if let Some(done) = self.undo_action(conn, req, now) {
             return done;
@@ -1976,8 +1981,13 @@ impl Board {
         req: &ActionRequest,
         goal_id: &str,
         target: LandingTarget,
+        branch: Option<&str>,
     ) -> Result<Option<ActionResponse>, ()> {
-        if parse_canonical_id(goal_id, Some(Kind::Goal)).is_err()
+        // Another branch is only for a landing on one, and only a name orch may have offered.
+        let named =
+            branch.is_none_or(|b| target == LandingTarget::Branch && is_goal_branch(goal_id, b));
+        if !named
+            || parse_canonical_id(goal_id, Some(Kind::Goal)).is_err()
             || req.expect.blueprint.is_some()
             || req.expect.merge_id.is_some()
         {
@@ -2176,10 +2186,14 @@ impl Board {
         conn: &Connection,
         goal_id: &str,
         target: LandingTarget,
+        branch: Option<&str>,
     ) -> Result<Option<MessageRef>, ()> {
-        let start = Start::of(conn, goal_id, &self.folder_guard)
+        let mut start = Start::of(conn, goal_id, &self.folder_guard)
             .map_err(drop)?
             .ok_or(())?;
+        if let Some(branch) = branch {
+            start = start.on(conn, branch).map_err(drop)?;
+        }
         let count = if start.filled_up {
             first_commit_count(Path::new(&start.repo.canonical_path))
         } else {
@@ -2220,16 +2234,21 @@ impl Board {
         conn: &mut Connection,
         req: &ActionRequest,
         goal_id: &str,
-        target: LandingTarget,
+        (target, branch): (LandingTarget, Option<&str>),
         now: f64,
     ) -> Result<(ActionResponse, Vec<UxEventBody>), ()> {
-        if let Some(rejection) = self.landing_preflight_rejection(conn, req, goal_id, target)? {
+        if let Some(rejection) =
+            self.landing_preflight_rejection(conn, req, goal_id, target, branch)?
+        {
             return Ok((rejection, Vec::new()));
         }
         let guard = &self.folder_guard;
-        let Some(start) = Start::of(conn, goal_id, guard).map_err(drop)? else {
+        let Some(mut start) = Start::of(conn, goal_id, guard).map_err(drop)? else {
             return Ok((not_found_response(req), Vec::new()));
         };
+        if let Some(branch) = branch {
+            start = start.on(conn, branch).map_err(drop)?;
+        }
         let folder = Path::new(&start.repo.source_path);
         let (end, events) =
             if start.filled_up && !begin_repository(folder, &start.repo.default_branch) {

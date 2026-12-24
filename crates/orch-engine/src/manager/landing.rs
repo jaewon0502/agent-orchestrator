@@ -152,6 +152,17 @@ pub fn free_branch(
     (!ours).then(|| next_available_branch(&source, &format!("orch/{goal_id}")))
 }
 
+/// Whether [`free_branch`] could have offered `branch` for the goal, or it is the goal's own.
+#[must_use]
+pub fn is_goal_branch(goal_id: &str, branch: &str) -> bool {
+    let own = format!("orch/{goal_id}");
+    branch == own
+        || branch
+            .strip_prefix(&format!("{own}-"))
+            .and_then(|n| n.parse::<u32>().ok().filter(|n| *n >= 2))
+            .is_some_and(|n| branch == format!("{own}-{n}"))
+}
+
 /// Whether orch may move the branch at `current`: no worktree has it checked out or is in the
 /// middle of rebasing it, and it is new or still where orch left it.
 fn may_move(
