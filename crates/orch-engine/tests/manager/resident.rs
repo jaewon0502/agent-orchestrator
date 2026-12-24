@@ -4116,7 +4116,11 @@ fn a_cancelled_goal_ends_its_worker_and_its_cards_and_keeps_what_merged() {
                 facts: None,
             };
             work::hold_card(tx, "C00005", "three strikes", &hold, Fixed.now())?;
-            work::hold_lineage(tx, "L5", "three strikes", Fixed.now())
+            work::hold_lineage(tx, "L5", "three strikes", Fixed.now())?;
+            // Cards a person stopped, one of them while its worker runs.
+            work::set_card_state(tx, "C00003", "stopped", None, Fixed.now())?;
+            let card = orch_store::write::StopScope::Card;
+            orch_store::write::add_stop(tx, card, Some("C00003"), Fixed.now()).map(|_| ())
         })
         .unwrap();
         let pool = Script::default();
@@ -4167,6 +4171,8 @@ fn a_cancelled_goal_ends_its_worker_and_its_cards_and_keeps_what_merged() {
             .unwrap()
             .unwrap();
         assert_eq!(goal.phase, "cancelled");
+        // Nobody is asked to resume a card of it.
+        assert!(read::active_stops(&f.conn).unwrap().is_empty());
         // There is nothing left to give up.
         let line = act_params("r-again", "goal_cancel", "null", r#""goal_id":"G1""#);
         let again = answer_while_waiting(&mut resident, &socket, line);

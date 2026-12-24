@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeSet, HashSet};
 
+use orch_store::write::{StopScope, clear_stop};
 use orch_store::{Connection, StoreError, Transaction, read, work, write};
 use serde_json::json;
 
@@ -111,6 +112,8 @@ fn end_cards(
         } else {
             work::set_card_state(tx, &c.id, "cancelled", None, now)?;
         }
+        // Nothing is left that a person could resume.
+        clear_stop(tx, StopScope::Card, Some(&c.id), now)?;
         event(
             tx,
             "card_state",
