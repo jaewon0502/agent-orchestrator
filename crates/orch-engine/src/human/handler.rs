@@ -2183,17 +2183,24 @@ impl Board {
         let Some(ended) = cancel::cancel_goal(conn, goal_id, now).map_err(drop)? else {
             return Ok(conflict_response(req));
         };
-        let goal = orch_store::read::get_goal(conn, goal_id)
-            .map_err(drop)?
-            .ok_or(())?;
-        if let Some(repo) = orch_store::work::get_repo(conn, &goal.repo_id).map_err(drop)? {
-            let git = canonical_of(&self.resolve_abs_state_root(conn)?, &repo)?;
-            cancel::drop_snapshots(conn, &git, &ended);
-        }
+        // The goal is cancelled whether or not this works.
+        let _ = self.drop_ended(conn, goal_id, &ended);
         Ok(ActionResponse {
             status: ActionStatus::Accepted,
             ..done_with_goal_effect(req, goal_id.to_owned())
         })
+    }
+
+    fn drop_ended(&self, conn: &Connection, goal_id: &str, cards: &[String]) -> Result<(), ()> {
+        let goal = orch_store::read::get_goal(conn, goal_id)
+            .map_err(drop)?
+            .ok_or(())?;
+        let repo = orch_store::work::get_repo(conn, &goal.repo_id)
+            .map_err(drop)?
+            .ok_or(())?;
+        let git = canonical_of(&self.resolve_abs_state_root(conn)?, &repo)?;
+        cancel::drop_snapshots(conn, &git, cards);
+        Ok(())
     }
 
     fn landing_confirm_label(
