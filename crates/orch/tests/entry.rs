@@ -165,6 +165,8 @@ impl Typed<'_> {
     /// what is under way.
     fn leaves(mut self, choice: &str, said: &str) {
         self.until("the goal", |t| t.screen().contains("G1"));
+        // The home may know the goal before the screen may act. Until then the terminal asks.
+        self.draws("ui.operate.keys.new");
         self.types("q");
         self.shows("[1]");
         self.types(choice);
