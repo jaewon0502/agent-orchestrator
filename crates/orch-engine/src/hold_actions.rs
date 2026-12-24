@@ -1393,7 +1393,6 @@ fn materialize_replan_cards(
     let place = plan_cards::Place {
         goal_id: &replaced.goal_id,
         repo_id: &replaced.repo_id,
-        held: false,
         zone_owns: &zone_owns,
     };
     plan_cards::insert(tx, &place, &plan.cards, &issued_ids, existing, now)?;
