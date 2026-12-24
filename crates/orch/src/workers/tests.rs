@@ -535,3 +535,20 @@ fn dropping_the_pool_stops_a_running_worker_before_joining_it() {
     drop(pool);
     assert_eq!(ended.try_recv(), Ok(true));
 }
+
+/// A login check that finds its limit used up finds a login all the same.
+#[test]
+fn a_used_up_limit_is_no_missing_login() {
+    use orch_engine::manager::ports::ModelWindow;
+
+    let window = ModelWindow::new("weekly_google").unwrap();
+    for limit in [
+        WorkerFailure::LimitReached,
+        WorkerFailure::LimitUntil(9),
+        WorkerFailure::ModelLimit(window, Some(9)),
+    ] {
+        assert_eq!(login_state(Err(limit)), LoginState::Ok);
+    }
+    assert_eq!(login_state(Err(LoginRequired)), LoginState::Missing);
+    assert_eq!(login_state(Err(Transient)), LoginState::Unknown);
+}

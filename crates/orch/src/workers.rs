@@ -161,8 +161,18 @@ pub(crate) fn agy_login(paths: &StatePaths, offering: Option<&Offering>) -> Logi
         // Every home is in use by a turn: nothing is known of them now.
         worker.ok_or(Transient)?.check_login()
     };
-    match check() {
-        Ok(()) | Err(WorkerFailure::LimitReached) => LoginState::Ok,
+    login_state(check())
+}
+
+/// What the usage check says of the login: one whose limit is used up is still logged in.
+fn login_state(checked: Result<(), WorkerFailure>) -> LoginState {
+    match checked {
+        Ok(())
+        | Err(
+            WorkerFailure::LimitReached
+            | WorkerFailure::LimitUntil(_)
+            | WorkerFailure::ModelLimit(..),
+        ) => LoginState::Ok,
         Err(LoginRequired) => LoginState::Missing,
         Err(_) => LoginState::Unknown,
     }

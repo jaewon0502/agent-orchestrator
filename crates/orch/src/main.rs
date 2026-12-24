@@ -25,6 +25,7 @@ use orch_tui::maedeup::terminal;
 mod entry;
 mod light;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 fn state_paths() -> Result<StatePaths, Error> {
@@ -147,10 +148,10 @@ fn resident(repo: &str, python: &Path) -> Result<(), Error> {
     // Under the manager lock and before anyone is answered.
     entry::note_serving(&paths, repo);
     let planner = ManagedPlanner::new(&paths, manager.groups());
-    let mut manager = manager.with_planner(Box::new(planner));
-    if cfg!(target_os = "macos") {
-        manager = manager.with_awake(Box::<Caffeinate>::default());
-    }
+    let logins = probe.clone();
+    let mut manager = manager
+        .with_planner(Box::new(planner))
+        .with_login_check(Arc::new(move |harness| logins.cli(harness).login));
     // A review's CLI is the manager's too: the peer check refuses it (DESIGN.md §2.1).
     let mut judge = ManagedJudge::new(&paths).with_groups(manager.groups());
     // DESIGN.md §22.4: `orch status` and `orch stop` ask this manager first.
