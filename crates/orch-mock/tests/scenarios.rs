@@ -88,6 +88,7 @@ const ACTED: &[&str] = &[
     "s5_undo",
     "s5_undo_goal",
     "s5_undo_reasons",
+    "s5_auto_one_judge",
     "s5_web",
     "s6_auto_resume_lease",
     "settings_weaken_human_only",
@@ -3468,7 +3469,7 @@ mod screen5 {
             .into_iter()
             .filter(|n| n.starts_with("s5_") || n.starts_with("brief_"))
             .collect();
-        assert_eq!(names.len(), 15, "{names:?}");
+        assert_eq!(names.len(), 16, "{names:?}");
         for name in names {
             let path = orch_mock::scenario_dir().join(format!("{name}.json"));
             let sc: orch_mock::Scenario =
@@ -9832,6 +9833,9 @@ mod message_refs {
                             && args.get("count") == n.map(|n| Scalar::Int(n as i64)).as_ref()
                     }
                     ActionKind::GoalCancel => label == "confirm.goal_cancel",
+                    ActionKind::GoalSetApprovalMode if param_str("mode") == "auto" => {
+                        label == "confirm.goal_set_auto"
+                    }
                     ActionKind::GoalAcceptSingleJudge => label == "confirm.single_judge",
                     // A human-only unhold names the card it lets go (§27.5).
                     op if c.human_only && op.as_str().starts_with("hold_") => {
@@ -12220,6 +12224,23 @@ mod final_contract {
             "the page before this one"
         );
 
+        // Auto is asked for with what it does by itself.
+        let c = challenge_of(act(
+            &mut mock,
+            "auto",
+            ActionParams::GoalSetApprovalMode {
+                goal_id: "G1".into(),
+                mode: ApprovalMode::Auto,
+            },
+        ));
+        assert_eq!(c.op_label.key, K::ConfirmGoalSetAuto);
+        assert_eq!(
+            confirm_with(&mut mock, "auto-yes", &c).status,
+            ActionStatus::Done
+        );
+        let end = mock.state().clone();
+        assert_eq!(end.goals[0].approval_mode, ApprovalMode::Auto);
+
         // Giving the goal up is an ordinary Enter; what merged stays.
         let merged = end.goals[0].cards_merged;
         let c = challenge_of(act(
@@ -12693,14 +12714,19 @@ mod final_contract {
             r.error.unwrap().message.key,
             MessageKey::UndoRefusedUnsavedChanges
         );
+        let r = undo(&mut mock, "second");
+        assert_eq!(
+            r.error.unwrap().message.key,
+            MessageKey::UndoRefusedMainMoved
+        );
         let told = |st: &Snapshot| {
             let b = st.banners.iter().find(|b| b.banner_id == "landing:G3");
             b.map(|b| b.message.key)
         };
         // Main changed while the checks ran, or they ended early: accepted, then nothing undone.
         for (id, why) in [
-            ("second", MessageKey::ChecksChanged),
-            ("third", MessageKey::ChecksStopped),
+            ("third", MessageKey::ChecksChanged),
+            ("fourth", MessageKey::ChecksStopped),
         ] {
             let c = challenge_of(undo(&mut mock, id));
             assert_eq!(
@@ -12710,9 +12736,9 @@ mod final_contract {
             assert_eq!(told(mock.state()), Some(why));
             assert_eq!(mock.state().goals, landed.goals);
         }
-        let c = challenge_of(undo(&mut mock, "fourth"));
+        let c = challenge_of(undo(&mut mock, "fifth"));
         assert_eq!(
-            confirm_with(&mut mock, "fourth-yes", &c).status,
+            confirm_with(&mut mock, "fifth-yes", &c).status,
             ActionStatus::Accepted
         );
         // Undone in orch's own copy first; the person's branch follows when it can.
@@ -12721,6 +12747,28 @@ mod final_contract {
         let st = mock.state();
         assert_eq!(st.goals[0].phase, GoalPhase::Running);
         assert_eq!(told(st), Some(MessageKey::BriefLandingRevertedMain));
+        all_used(&mock);
+    }
+
+    #[test]
+    fn s5_auto_one_judge_lands_on_a_branch_by_itself_and_says_why() {
+        let mock = play("s5_auto_one_judge");
+        let start = mock.scenario_start();
+        assert_eq!(start.modes.judge_diversity, JudgeDiversity::SingleModel);
+        let goal = &start.goals[0];
+        assert_eq!(
+            (goal.approval_mode, goal.landing_target),
+            (ApprovalMode::Auto, LandingTarget::Main)
+        );
+        let st = mock.state();
+        assert_eq!(st.goals[0].phase, GoalPhase::Landed);
+        let banner = st.banners.iter().find(|b| b.banner_id == "landing:G3");
+        let told = &banner.expect("a banner").message;
+        assert_eq!(told.key, MessageKey::BriefLandingFallbackOneJudge);
+        assert_eq!(
+            told.args.get("fallback"),
+            Some(&Scalar::Str("orch/G3".into()))
+        );
         all_used(&mock);
     }
 

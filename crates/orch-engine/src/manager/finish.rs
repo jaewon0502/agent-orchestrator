@@ -150,11 +150,12 @@ pub(crate) fn land(
                         [("dirty_files", Scalar::Int(dirty)), fallback],
                     )
                 }
-                // No message names the other causes yet. This one is true of them too, while the
-                // one above would have the person look for changes there are none of.
-                FallbackReason::NotFastForward | FallbackReason::NotMovable => {
+                FallbackReason::NotFastForward => {
                     said(MessageKey::BriefLandingFallbackNotFf, [fallback])
                 }
+                FallbackReason::Held => said(MessageKey::BriefLandingFallbackHeld, [fallback]),
+                FallbackReason::Filter => said(MessageKey::BriefLandingFallbackFilter, [fallback]),
+                FallbackReason::GitRefused => said(MessageKey::BriefLandingFallbackGit, [fallback]),
             };
             let tried = vec![
                 (LandingTarget::Main, skipped_default, None),
@@ -293,33 +294,42 @@ pub(super) fn land_alone(
         let Some(start) = Start::of(conn, &goal_id, guard)? else {
             continue;
         };
-        let warn = |tx: &Transaction<'_>, said| {
+        let warn = |tx: &Transaction<'_>, log| {
             let ids = [("goal", goal_id.as_str()), ("repo", repo)];
-            event(tx, "goal_state", Level::Warn, &ids, said, now)
+            event(tx, "goal_state", Level::Warn, &ids, log, now)
         };
-        let to_main = target == LandingTarget::Main;
-        if to_main && !applied::control_of(conn).is_some_and(|c| judged_by_another(&c)) {
+        let alone = target == LandingTarget::Main
+            && !applied::control_of(conn).is_some_and(|c| judged_by_another(&c));
+        if alone {
             target = LandingTarget::Branch;
-            let said = json!({"state": "done", "landing": "branch", "reason": "one_judge_model"});
-            orch_store::write(conn, |tx| warn(tx, said))?;
+            let log = json!({"state": "done", "landing": "branch", "reason": "one_judge_model"});
+            orch_store::write(conn, |tx| warn(tx, log))?;
         }
-        let (end, landed) = land(conn, &start, target, guard, now)?;
+        let (end, mut landed) = land(conn, &start, target, guard, now)?;
+        if alone && matches!(end, End::Landed) {
+            let fallback = [("fallback", Scalar::Str(start.branch.clone()))];
+            let why = said(MessageKey::BriefLandingFallbackOneJudge, fallback);
+            landed.pop();
+            landed.push(banner(&goal_id, why, None));
+        }
         events.extend(landed);
         let End::Refused(why) = end else {
             continue;
         };
         let (reason, detail) = why.reason();
-        let said =
-            json!({"state": "done", "landing": "failed", "reason": reason, "detail": detail});
+        let log = json!({"state": "done", "landing": "failed", "reason": reason, "detail": detail});
         let tried = if target == LandingTarget::Main {
             &start.repo.default_branch
         } else {
             &start.branch
         };
         events.extend(orch_store::write(conn, |tx| {
-            warn(tx, said)?;
+            warn(tx, log)?;
             record(tx, &start, &[(target, tried.clone(), None)], now)
         })?);
+        let goal = [("goal_id", Scalar::Str(goal_id.clone()))];
+        let failed = said(MessageKey::BriefLandingAutoFailed, goal);
+        events.push(banner(&goal_id, failed, None));
     }
     Ok(events)
 }
@@ -501,6 +511,14 @@ mod tests {
         rows.collect::<Result<_, _>>().unwrap()
     }
 
+    /// What the last banner of `events` says.
+    fn last_told(events: &[UxEventBody]) -> MessageRef {
+        match events.last() {
+            Some(UxEventBody::Banner { banner }) => banner.message.clone(),
+            other => panic!("no banner: {other:?}"),
+        }
+    }
+
     #[test]
     fn a_landing_of_auto_that_is_refused_waits_for_the_person() {
         // The person's own branch, and a folder that is gone.
@@ -521,7 +539,13 @@ mod tests {
                 git(&repos.source, &["branch", "orch/G3"]);
             }
             let events = land_alone(&mut conn, "R1", &repos.guard, 4.0).unwrap();
-            assert!(!events.is_empty());
+            // A branch that is the person's own has a name to offer.
+            let told = if gone {
+                MessageKey::BriefLandingAutoFailed
+            } else {
+                MessageKey::BriefLandingBranchMoved
+            };
+            assert_eq!(last_told(&events).key, told);
             assert_eq!(landings(&conn), [row(target, tried, "failed")]);
             assert_eq!(
                 (landing(&conn).state, landing(&conn).r#ref.as_deref()),
@@ -549,14 +573,19 @@ mod tests {
             if judged {
                 apply_policy(&mut conn, "[hosts.mac]\nkind = 'mac'\n").unwrap();
             }
-            land_alone(&mut conn, "R1", &repos.guard, 5.0).unwrap();
+            let events = land_alone(&mut conn, "R1", &repos.guard, 5.0).unwrap();
+            let told = last_told(&events);
             let on_main = git(&repos.source, &["rev-parse", "main"]) == sha;
             assert_eq!(on_main, judged);
             if judged {
+                assert_eq!(told.key, MessageKey::BriefLandingDoneMain);
                 assert_eq!(landings(&conn), [row("main", "main", "landed")]);
                 assert!(reasons(&conn).is_empty());
             } else {
-                // With one model left the goal lands where a new one would, and the log says why.
+                // With one model left the goal lands where a new one would, and the person and
+                // the log are told why.
+                assert_eq!(told.key, MessageKey::BriefLandingFallbackOneJudge);
+                assert_eq!(told.args["fallback"], Scalar::Str("orch/G3".into()));
                 assert_eq!(landings(&conn), [row("branch", "orch/G3", "landed")]);
                 assert_eq!(git(&repos.source, &["rev-parse", "orch/G3"]), sha);
                 let why = ("branch".to_owned(), "one_judge_model".to_owned());

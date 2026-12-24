@@ -2802,10 +2802,12 @@ fn the_countdown_follows_the_mode_a_person_changes_the_goal_to() -> Test {
             },
         );
         let challenge = asked.challenge.ok_or("no question")?;
-        assert_eq!(
-            challenge.op_label.key,
-            MessageKey::ActionGoalSetApprovalModeLabel
-        );
+        // Auto does things by itself, and the question says which.
+        let question = match mode {
+            ApprovalMode::Auto => MessageKey::ConfirmGoalSetAuto,
+            _ => MessageKey::ActionGoalSetApprovalModeLabel,
+        };
+        assert_eq!(challenge.op_label.key, question);
         let challenge_id = challenge.challenge_id;
         let done = act("b", ActionParams::Confirm { challenge_id });
         assert_eq!(done.status, ActionStatus::Done);
